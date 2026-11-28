@@ -55,10 +55,12 @@ func Consumption(seat, provider, actual string, input, output *uint64, at time.T
 	return u, nil
 }
 
-// TurnSample has caller-supplied exclusivity and bracketing assertions. The
-// collector must establish those independently; this model cannot do so.
+// TurnSample has caller-supplied exclusivity, actual-model and bracketing
+// assertions. The collector must establish those independently; this model
+// cannot do so. ModelActual is not the requested model or quota bucket label.
 type TurnSample struct {
 	Before, After      Observation
+	ModelActual        string
 	StartedAt, EndedAt time.Time
 	Exclusive          bool
 }
@@ -69,19 +71,23 @@ type Estimate struct {
 }
 
 // EstimateTurns considers at most sixteen consecutive supplied samples of one
-// seat/model/window/reset epoch. It creates no history store or routing action.
+// seat/actual-model/window/reset epoch. It creates no history store or routing
+// action. Account quota remains account-scoped; explicit ModelActual attributes
+// the exclusive turn without relabelling that quota as a model allowance.
 func EstimateTurns(samples []TurnSample) (Estimate, error) {
 	out := Estimate{Confidence: "unknown"}
 	if len(samples) > 16 {
 		return out, ErrInput
 	}
 	var total float64
-	var previousEnd time.Time
+	var previousReceipt time.Time
 	var previousUsed *float64
 	var baseline *Observation
+	var actualModel string
 	for _, sample := range samples {
 		a, b := sample.Before, sample.After
-		if !sample.Exclusive || sample.StartedAt.IsZero() || sample.EndedAt.Before(sample.StartedAt) || sample.StartedAt.Before(previousEnd) ||
+		if !sample.Exclusive || !modelPattern.MatchString(sample.ModelActual) || !validReceiptTime(sample.StartedAt) || !validReceiptTime(sample.EndedAt) || sample.EndedAt.Before(sample.StartedAt) || a.ObservedAt.Before(previousReceipt) ||
+			!estimateObservation(a, sample.ModelActual) || !estimateObservation(b, sample.ModelActual) ||
 			!seatPattern.MatchString(a.SeatRef) || a.SeatRef != b.SeatRef || a.Provider != b.Provider || a.Scope != b.Scope || a.Model != b.Model || a.Window != b.Window || a.WindowMinutes != b.WindowMinutes ||
 			a.ResetsAt == nil || b.ResetsAt == nil || !a.ResetsAt.Equal(*b.ResetsAt) || !b.ResetsAt.After(b.ObservedAt) ||
 			a.ObservedAt.After(sample.StartedAt) || b.ObservedAt.Before(sample.EndedAt) || sample.StartedAt.Sub(a.ObservedAt) > 120*time.Second || b.ObservedAt.Sub(sample.EndedAt) > 120*time.Second ||
@@ -91,15 +97,16 @@ func EstimateTurns(samples []TurnSample) (Estimate, error) {
 		if previousUsed != nil && *a.UsedPercent < *previousUsed {
 			return out, nil
 		}
-		if baseline != nil && (a.SeatRef != baseline.SeatRef || a.Provider != baseline.Provider || a.Scope != baseline.Scope || a.Model != baseline.Model || a.Window != baseline.Window || a.WindowMinutes != baseline.WindowMinutes || !a.ResetsAt.Equal(*baseline.ResetsAt)) {
+		if baseline != nil && (sample.ModelActual != actualModel || a.SeatRef != baseline.SeatRef || a.Provider != baseline.Provider || a.Scope != baseline.Scope || a.Model != baseline.Model || a.Window != baseline.Window || a.WindowMinutes != baseline.WindowMinutes || !a.ResetsAt.Equal(*baseline.ResetsAt)) {
 			return out, nil
 		}
 		if baseline == nil {
 			copy := a
 			baseline = &copy
+			actualModel = sample.ModelActual
 		}
 		total += *b.UsedPercent - *a.UsedPercent
-		previousEnd = sample.EndedAt
+		previousReceipt = b.ObservedAt
 		value := *b.UsedPercent
 		previousUsed = &value
 	}
@@ -110,4 +117,44 @@ func EstimateTurns(samples []TurnSample) (Estimate, error) {
 		out.Confidence = "derived"
 	}
 	return out, nil
+}
+
+// Only percentage-bearing normalized observations can support a work estimate.
+// Provenance is still a caller assertion, not evidence of a vendor read.
+func estimateObservation(o Observation, actual string) bool {
+	if !validReceiptTime(o.ObservedAt) || o.ResetsAt == nil || !validReceiptTime(*o.ResetsAt) || o.WindowMinutes < 1 || o.WindowMinutes > 5256000 {
+		return false
+	}
+	switch o.Provider {
+	case "codex", "claude", "copilot", "muse":
+	default:
+		return false
+	}
+	switch o.Source {
+	case VendorRead, VendorPush, "turn_side_effect", "error_message":
+	default:
+		return false
+	}
+	switch o.Scope {
+	case "account":
+		if o.Model != "" {
+			return false
+		}
+	case "model":
+		if o.Model != actual {
+			return false
+		}
+	default:
+		return false
+	}
+	switch o.Window {
+	case "five_hour":
+		return o.WindowMinutes == 300
+	case "seven_day", "weekly":
+		return o.WindowMinutes == 10080
+	case "session", "plan_period", "credits":
+		return true
+	default:
+		return false
+	}
 }
