@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/localaudit"
 	"github.com/aceteam-ai/citadel-cli/internal/localviewer"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
@@ -123,9 +124,10 @@ func newSetupFixture(t *testing.T) *setupFixture {
 					defer f.mu.Unlock()
 					return f.connected
 				},
-				workspace: func() string { return filepath.Join(f.home, "citadel-node", "workspace") },
-				busy:      busy,
-				via:       "setup_page",
+				workspace:       func() string { return filepath.Join(f.home, "citadel-node", "workspace") },
+				authorizedRoots: func() []string { return config.LoadRootsFrom(f.nodeDir).Roots },
+				busy:            busy,
+				via:             "setup_page",
 			})
 		},
 		disconnect: func() localviewer.SetupActionResult {

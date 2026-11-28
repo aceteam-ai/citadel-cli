@@ -93,8 +93,9 @@
   <section class="card" id="node-perms" hidden>
     <h2>What AceTeam agents may do on this PC</h2>
     <p id="node-perms-posture" class="muted"></p>
-    <p><label><input type="checkbox" id="perm-files"> Allow agents to read, create and overwrite files in <code id="perm-workspace"></code></label>
-      <span class="muted">(the worker's default folder; a <code>--workspace</code> setting changes it)</span></p>
+    <p><label><input type="checkbox" id="perm-files"> Allow file tools to read, create, overwrite and upload files to web pages</label></p>
+    <p class="muted">Default workspace: <code id="perm-workspace"></code> (a worker's <code>--workspace</code> setting can change it).</p>
+    <p id="perm-read-folders" class="muted"></p>
     <p><label><input type="checkbox" id="perm-shell"> Allow agents to run commands</label>
       <span class="muted">(asks again before turning on; also needs a passcode set with <code>citadel passcode set</code>)</span></p>
     <p id="node-perms-message" role="status"></p>

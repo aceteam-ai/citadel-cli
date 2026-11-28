@@ -210,8 +210,10 @@ type nodePermissionDeps struct {
 	dir func() string
 	// connected reports whether this PC has an AceTeam registration.
 	connected func() bool
-	// workspace names the folder Files covers.
+	// workspace names the default workspace, not a separate worker's override.
 	workspace func() string
+	// authorizedRoots reads the same saved read-folder metadata as file tools.
+	authorizedRoots func() []string
 	// busy refuses a change while an enrollment or disconnect runs.
 	busy func() bool
 	// via names the page in the audit line.
@@ -238,6 +240,9 @@ func nodePermissionState(d nodePermissionDeps) (localviewer.NodePermissionState,
 	}
 	if d.workspace != nil {
 		st.Workspace = d.workspace()
+	}
+	if d.authorizedRoots != nil {
+		st.AuthorizedRoots = append([]string(nil), d.authorizedRoots()...)
 	}
 	if st.Shell && !st.Passcode {
 		st.Message = nodePermsShellLockedCopy
@@ -277,11 +282,12 @@ func newNodePermissionHooks(d nodePermissionDeps) *localviewer.NodePermissionHoo
 // time; via names the page.
 func productionNodePermissionDeps(via string, busy func() bool) nodePermissionDeps {
 	return nodePermissionDeps{
-		dir:       func() string { return nodeConfigDirFn() },
-		connected: hasNodeRegistration,
-		workspace: workspaceDirPath,
-		busy:      busy,
-		via:       via,
+		dir:             func() string { return nodeConfigDirFn() },
+		connected:       hasNodeRegistration,
+		workspace:       workspaceDirPath,
+		authorizedRoots: func() []string { return loadConvergedRoots().Roots },
+		busy:            busy,
+		via:             via,
 	}
 }
 
