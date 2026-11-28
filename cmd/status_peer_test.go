@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/network"
@@ -46,5 +47,28 @@ func TestStatusBindLAN(t *testing.T) {
 	t.Setenv("CITADEL_STATUS_BIND_LAN", "0")
 	if statusBindLAN(false) {
 		t.Fatal("0 must not opt in")
+	}
+}
+
+func TestStatusVPNFailureDescribesConfiguredLocalScope(t *testing.T) {
+	for _, surface := range []string{"Status", "Control"} {
+		for _, tc := range []struct {
+			name, env, want string
+			flag            bool
+		}{
+			{name: "default", want: "local loopback listener only"},
+			{name: "explicit off", env: "0", want: "local loopback listener only"},
+			{name: "flag", flag: true, want: "local listener with LAN opt-in"},
+			{name: "environment", env: "1", want: "local listener with LAN opt-in"},
+		} {
+			t.Run(surface+"/"+tc.name, func(t *testing.T) {
+				t.Setenv("CITADEL_STATUS_BIND_LAN", tc.env)
+				got := statusVPNFailureMessage(surface, statusBindLAN(tc.flag), errors.New("fixture listener unavailable"))
+				want := surface + " server VPN listener failed (" + tc.want + "): fixture listener unavailable"
+				if got != want || strings.Contains(got, "LAN-only") {
+					t.Fatalf("got %q, want %q", got, want)
+				}
+			})
+		}
 	}
 }

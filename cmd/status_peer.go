@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -22,6 +23,16 @@ func statusBindLAN(flag bool) bool {
 		return true
 	}
 	return false
+}
+
+// statusVPNFailureMessage describes the configured local fallback, not the
+// reachability of the unavailable mesh listener.
+func statusVPNFailureMessage(surface string, bindLAN bool, err error) string {
+	scope := "local loopback listener only"
+	if bindLAN {
+		scope = "local listener with LAN opt-in"
+	}
+	return fmt.Sprintf("%s server VPN listener failed (%s): %v", surface, scope, err)
 }
 
 // meshPeerVerifierTimeout bounds one WhoIs lookup on the request path.
