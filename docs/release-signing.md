@@ -94,11 +94,12 @@ No release key is stored in GitHub or given to the CI workflow.
    checksums.
 
 For a macOS maintainer release that needs Developer ID signing and
-notarization, use `scripts/notarize-draft.sh vX.Y.Z` in place of the plain
+notarization, run `scripts/notarize-draft.sh vX.Y.Z` before the plain
 `--sign-draft` command. It verifies the same unsigned CI receipt before signing,
 then replaces only the two Darwin draft archives and manifest with locally
-signed, notarized versions and signs the transformed manifest before
-publication. See [macOS maintainer notarization](macos-notarization.md) for
+signed, notarized versions and signs the transformed manifest. Inspect the
+verified draft, then run `scripts/release.sh --sign-draft vX.Y.Z` to publish.
+See [macOS maintainer notarization](macos-notarization.md) for
 keychain setup, Gatekeeper behavior and partial-draft recovery.
 
 ### Where tags are created

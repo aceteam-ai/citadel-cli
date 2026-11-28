@@ -335,7 +335,11 @@ class ReleaseDraftTests(unittest.TestCase):
         with mock.patch.object(release.notary, 'notarize_archives', side_effect=transform):
             with contextlib.redirect_stdout(io.StringIO()):
                 release.sign_draft(self.fake, TAG, notarize=True)
-        self.assertFalse(self.fake.release['draft'])
+        self.assertTrue(self.fake.release['draft'])
+        self.assertFalse(self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh']))
+        self.assertFalse(self.fake.has_command(['gh', 'api', '--method', 'PATCH',
+                                                 'repos/aceteam-ai/citadel-cli/releases/8',
+                                                 '-F', 'draft=false']))
         self.assertEqual(release.receipt_from(self.fake.release['body']), self.fake.receipt)
         self.assertEqual(
             release.notarized_manifest_digest(self.fake.release['body']),
@@ -346,6 +350,8 @@ class ReleaseDraftTests(unittest.TestCase):
                          original['citadel_' + TAG + '_linux_amd64.tar.gz'])
         with contextlib.redirect_stdout(io.StringIO()):
             release.sign_draft(self.fake, TAG)
+        self.assertFalse(self.fake.release['draft'])
+        self.assertTrue(self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh']))
         self.assertFalse(self.fake.has_command(['gh', 'release', 'upload', TAG, '--clobber']))
 
     def test_archive_and_manifest_tampering_stop_before_key_use(self):

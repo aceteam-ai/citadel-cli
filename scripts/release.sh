@@ -7,7 +7,7 @@
 #
 # Usage:
 #   ./scripts/release.sh --sign-draft vX.Y.Z  # Sign and publish a verified CI draft
-#   ./scripts/notarize-draft.sh vX.Y.Z         # Sign, notarize and publish the draft
+#   ./scripts/notarize-draft.sh vX.Y.Z         # Sign and notarize; leave draft for review
 #   ./scripts/release.sh --legacy ...        # Operator-only old-engine recovery
 #
 # Normal releases use VERSION from the merged PR and ldflags at build time.

@@ -43,10 +43,11 @@ signed binary with `spctl`. It then repacks both tarballs, regenerates all six
 checksum entries, verifies the transformed assets, signs the new manifest with
 the existing offline key, and verifies that signature. Only after those checks
 does it replace the two Darwin draft assets and manifest, upload the signature,
-verify the draft again, and publish through the existing release path.
+and verify the draft again. It stops there: inspect the notarized draft before
+running `scripts/release.sh --sign-draft vX.Y.Z` to verify and publish it.
 The draft body keeps the CI source receipt and adds a digest for the signed,
-notarized manifest. A later tap-only retry verifies both the source receipt
-and the signed transformed manifest.
+notarized manifest. The publishing command, and a later tap-only retry, verify
+both the source receipt and the signed transformed manifest.
 
 A bare Mach-O inside `tar.gz` cannot carry a stapled ticket. Gatekeeper looks
 up the accepted ticket online when a user first runs the binary. This command

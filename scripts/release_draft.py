@@ -736,7 +736,9 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary'):
                 and asset_snapshot(updated, tag) == snapshot,
                 'notarized draft receipt update is uncertain',
             )
-            release = updated
+            print('Notarized draft verified. Review it, then publish with '
+                  f'scripts/release.sh --sign-draft {tag}')
+            return
         elif 'checksums.txt.sig' not in initial:
             runner.run(
                 ['gh', 'release', 'upload', tag, str(signature), '--repo', REPO],
