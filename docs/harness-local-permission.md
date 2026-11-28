@@ -11,7 +11,13 @@ directory. It refuses unreadable or malformed policy rather than rewriting it
 from defaults, and saved policy retains its existing private-file behavior.
 
 `citadel permission` reports the saved setting and explicitly says execution
-is not wired. Enabling it does not start a process, register a job, grant Shell,
+is not wired. The Control Center's Built-in Services panel also shows a
+read-only Harness row with saved enabled/disabled state, the same execution
+qualification, and local CLI guidance. Enter and Space on that row do not write
+the policy. Reopening the panel reloads the saved value. It does not count as an
+enabled service in the existing summary.
+
+Enabling the saved setting does not start a process, register a job, grant Shell,
 open a listener or clear owner, identity, profile or isolation requirements.
 Shell, console, desktop, files and every other permission remain independent.
 
@@ -20,8 +26,8 @@ preserves its current value instead of restoring an older snapshot. Existing
 generic toggles do not gain a harness option. Applying the restrictive setup
 posture clears it along with the other interactive access settings. No remote
 enable field or remote configuration path is added. Heartbeat advertisement and
-the Control Center control remain future integration, not evidence of a live
-capability.
+an editable Control Center control remain future integration, not evidence of a
+live capability.
 
 ## Remaining acceptance
 
@@ -32,6 +38,7 @@ here. They must be implemented and reviewed with the unfinished driver before
 any live operation. The permission bit is not an authorization decision on its
 own, and the checkpoint creates no remote tool or admission surface.
 
-Tests use only synthetic temporary policies and an injected directory resolver.
+Tests use only synthetic temporary policies, an injected directory resolver and
+a simulated terminal with an in-memory policy.
 No actual node settings, vendor process, credential store, live session or
 service is read or changed. Full live acceptance remains held.
