@@ -7,8 +7,10 @@ import (
 
 // ReadCadence is an in-memory, report-only single-flight model for one supplied
 // seat/provider binding. It performs no reads or timers. A future collector must
-// own one instance per trusted seat, persist attempts before I/O, prove idle
-// state and retain identity/isolation checks. This is not execution admission.
+// own one instance per trusted seat, durably persist Checkpoint before I/O,
+// prove idle state and retain identity/isolation checks. The supplied-state
+// restore helper does not provide that storage or prove a previous collector
+// has stopped. This is not execution admission.
 // Do not copy a ReadCadence after use.
 type ReadCadence struct {
 	mu                           sync.Mutex
