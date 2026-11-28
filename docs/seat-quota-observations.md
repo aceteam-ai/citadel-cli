@@ -87,6 +87,41 @@ policy. It is not yet applied by a transport, and therefore does not prove a
 live method boundary. No reset consumption, login, logout, email or model-turn
 method is enabled here.
 
+## Supplied quota-envelope correlation
+
+`NewCodexQuotaRead` binds supplied seat and request aliases to a single-use
+exchange. `Request` returns owned JSON bytes for only `account/rateLimits/read`;
+it accepts no method or parameter override. The supported request explicitly
+sets `excludeResetCreditDetails: true` and `supportsLunaReserve: false`. These
+parameter shapes were checked against static schema output from CLI 0.163.0;
+the helper does not discover or verify an installed version at runtime. This
+does not replace the separately held generated-schema CI checkpoint.
+
+`Complete` accepts only a matching string-ID response with an object result.
+The supported alias subset is at most 64 ASCII characters, not the full native
+numeric-or-string RPC-ID vocabulary. A successful result is normalized through
+`Codex` with `vendor_read` source. Any completion after issuance consumes the
+exchange, including an invalid response, so it cannot later accept a replay.
+Copies share that state and concurrent calls cannot duplicate issuance or
+completion. The future transport must demultiplex unrelated messages before
+completion and use a new ID after a failed exchange or delivery attempt.
+
+`CodexQuotaPush` accepts only the `account/rateLimits/updated` notification with
+an object `params`, normalizing it with `vendor_push` source. Read and push
+envelopes cannot carry each other's fields or RPC error/action fields. Frames
+may omit `jsonrpc` or declare exactly `2.0`. Closed top-level shapes, bounded
+UTF-8 input, structural limits, duplicate-key checks and finite errors apply;
+raw messages and native error text are not retained. Malformed optional quota
+detail still follows the existing unknown-field behavior, without discarding
+an independent valid window. Exchange diagnostics omit the supplied bindings.
+
+These helpers do not send bytes or read a pipe, initialize a process, inspect
+credentials, record cadence, authenticate provenance, establish a seat binding,
+or authorize a probe. No production caller or native collector is wired. Caller
+seat, receipt time and transport incarnation remain assertions; single-use
+correlation does not prove vendor identity or freshness. The existing unknown
+identity, native isolation and live acceptance holds remain unchanged.
+
 Remaining acceptance for #1749 includes trusted native collectors and isolation,
 registry/CLI and live protocol integration, vendor-version schema-diff CI, verified
 formats for the other harnesses and durable bounded history/cadence ownership.
