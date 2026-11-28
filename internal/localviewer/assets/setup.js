@@ -138,6 +138,8 @@
   let enrollTimer = null;
   let qrFor = "";
   let qrURL = "";
+  let presentedCode = "";
+  let presentedLink = "";
 
   function clearQR() {
     if (qrURL) URL.revokeObjectURL(qrURL);
@@ -174,7 +176,17 @@
       $("enroll-user-code").textContent = st.user_code;
       $("enroll-link").href = st.verification_url;
       showQR(st.verification_url);
+      // Bring the approval code into view once, without taking the human's
+      // viewport or keyboard focus back on every background state poll.
+      if (presentedCode !== st.user_code || presentedLink !== st.verification_url) {
+        $("enroll-code").scrollIntoView({ block: "center", behavior: "auto" });
+        $("enroll-link").focus({ preventScroll: true });
+        presentedCode = st.user_code;
+        presentedLink = st.verification_url;
+      }
     } else {
+      presentedCode = "";
+      presentedLink = "";
       clearQR();
     }
     const done = $("enroll-done");
