@@ -51,7 +51,7 @@ func (d *setupUpdateDeps) start() localviewer.SetupStep {
 		return step
 	}
 	if !on {
-		step.Message = "Automatic updates remain off, as you previously chose. Use citadel update enable to turn them on."
+		step.Message = "Automatic updates remain off to preserve this installation's saved setting. Use citadel update enable to turn them on."
 		return step
 	}
 	step.Status, step.Message = stepOK, "Automatic updates are on. You can turn them off below."

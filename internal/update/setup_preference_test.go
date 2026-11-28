@@ -54,3 +54,42 @@ func TestSetupAutoUpdateRefusesCorruptState(t *testing.T) {
 		t.Fatal("corrupt preference changed")
 	}
 }
+
+func TestSetupAutoUpdatePreservesLegacyOff(t *testing.T) {
+	for _, legacy := range []string{
+		`{"auto_update":false,"channel":"stable"}`,
+		`{"auto_update":false,"current_version":"v2.0.0","last_check":"2026-01-01T00:00:00Z"}`,
+	} {
+		t.Run(legacy, func(t *testing.T) {
+			for _, key := range []string{"HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"} {
+				t.Setenv(key, t.TempDir())
+			}
+			if err := EnsureUpdateDir(); err != nil {
+				t.Fatal(err)
+			}
+			path := GetStateFilePath()
+			if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if st, err := LoadState(); err != nil || st.AutoUpdate || st.AutoUpdateConfigured {
+				t.Fatalf("legacy fixture: %+v %v", st, err)
+			}
+			// Older explicit disable and older default-off files are
+			// indistinguishable. Neither may be opted in by setup adoption.
+			for range 3 {
+				if on, err := EnableAutoUpdateForSetup(); err != nil || on {
+					t.Fatalf("legacy off replaced: %t %v", on, err)
+				}
+				if got, err := os.ReadFile(path); err != nil || string(got) != legacy {
+					t.Fatalf("legacy state changed: %s %v", got, err)
+				}
+			}
+			if err := SetAutoUpdate(true); err != nil {
+				t.Fatal(err)
+			}
+			if on, err := EnableAutoUpdateForSetup(); err != nil || !on {
+				t.Fatalf("explicit enable refused: %t %v", on, err)
+			}
+		})
+	}
+}

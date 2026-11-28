@@ -143,14 +143,31 @@ func SetAutoUpdate(enabled bool) error {
 
 // EnableAutoUpdateForSetup is the initial setup-worker choice. The locked
 // transaction preserves explicit CLI/page preferences and refuses corrupt state.
+// Existing legacy off files are ambiguous, so setup preserves them unchanged.
 // No binary is downloaded or installed here.
 func EnableAutoUpdateForSetup() (bool, error) {
 	enabled := false
-	err := MutateState(func(state *State) {
-		if !state.AutoUpdateConfigured {
-			state.AutoUpdate, state.AutoUpdateConfigured = true, true
+	path := GetStateFilePath()
+	err := withStateLock(path, func() error {
+		// Observe existence and preference under the same cross-process lock.
+		// A legacy explicit disable has no marker; never treat an existing off
+		// file as consent merely because that field is missing.
+		_, statErr := os.Lstat(path)
+		missing := os.IsNotExist(statErr)
+		if statErr != nil && !missing {
+			return statErr
 		}
-		enabled = state.AutoUpdate
+		state, err := loadStateFile(path)
+		if err != nil {
+			return err
+		}
+		if state.AutoUpdateConfigured || (!missing && !state.AutoUpdate) {
+			enabled = state.AutoUpdate
+			return nil
+		}
+		state.AutoUpdate, state.AutoUpdateConfigured = true, true
+		enabled = true
+		return writeStateFile(path, state, defaultStateFileOps())
 	})
 	return enabled, err
 }
