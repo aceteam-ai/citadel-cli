@@ -546,7 +546,10 @@ class ReleaseDraftTests(unittest.TestCase):
 
     def test_all_packaged_cli_build_paths_select_the_same_mesh_features(self):
         root = pathlib.Path(__file__).resolve().parent.parent
-        for filename in ('build.sh', 'scripts/release.sh', 'desktop/scripts/stage-sidecar.sh'):
+        for filename in (
+            'build.sh', 'build.ps1', 'scripts/release.sh',
+            'desktop/scripts/stage-sidecar.sh',
+        ):
             text = (root / filename).read_text().replace('\\\n', ' ')
             commands = []
             for line in text.splitlines():
@@ -564,7 +567,9 @@ class ReleaseDraftTests(unittest.TestCase):
 
     def test_nix_package_selects_the_packaged_mesh_tag(self):
         root = pathlib.Path(__file__).resolve().parent.parent
-        package = (root / 'flake.nix').read_text().split('packages.default = pkgs.buildGoModule {', 1)[1]
+        package = (root / 'flake.nix').read_text().split(
+            'packages.default = pkgs.buildGoModule {', 1
+        )[1]
         self.assertIn('tags = [ "ts_omit_peerapiserver" ];', package)
 
     def test_ci_refuses_existing_release_red_checks_or_main_movement(self):
