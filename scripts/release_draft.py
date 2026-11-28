@@ -22,6 +22,7 @@ import zipfile
 REPO = 'aceteam-ai/citadel-cli'
 WORKFLOW = '.github/workflows/release-draft.yml'
 MARKER = 'CITADEL_DRAFT_RECEIPT='
+NOTARIZED_MARKER = 'CITADEL_NOTARIZED_MANIFEST_SHA256='
 PLATFORMS = (
     'linux_amd64',
     'linux_arm64',
@@ -36,6 +37,11 @@ spec = importlib.util.spec_from_file_location(
 )
 version = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(version)
+notary_spec = importlib.util.spec_from_file_location(
+    'notarize_draft', pathlib.Path(__file__).with_name('notarize_draft.py')
+)
+notary = importlib.util.module_from_spec(notary_spec)
+notary_spec.loader.exec_module(notary)
 
 
 class Refused(Exception):
@@ -481,6 +487,16 @@ def receipt_from(text):
     return receipt
 
 
+def notarized_manifest_digest(text):
+    rows = [line.split(NOTARIZED_MARKER, 1)[1]
+            for line in text.splitlines() if line.startswith(NOTARIZED_MARKER)]
+    require(len(rows) <= 1, 'duplicate notarized manifest marker')
+    if not rows:
+        return None
+    require(re.fullmatch('[0-9a-f]{64}', rows[0]), 'invalid notarized manifest marker')
+    return rows[0]
+
+
 def asset_snapshot(release, tag):
     require(
         release.get('tag_name') == tag
@@ -514,8 +530,57 @@ def asset_snapshot(release, tag):
     }
 
 
-def sign_draft(runner, tag):
+def rebuild_manifest(directory, tag):
+    """Bind the original six asset names to the locally transformed bytes."""
+    names = archive_names(tag)
+    manifest = ''.join(f'{digest(directory / name)}  {name}\n' for name in names)
+    (directory / 'checksums.txt').write_text(manifest, encoding='ascii')
+
+
+def replace_notarized_assets(runner, release, initial, directory, tag):
+    """Replace only Darwin assets and manifest on an unchanged draft.
+
+    Each deletion uses the immutable asset ID. A partial remote write stops and
+    requires operator reconciliation; it is never retried automatically.
+    """
+    names = [f'citadel_{tag}_darwin_{arch}.tar.gz' for arch in ('amd64', 'arm64')]
+    names += ['checksums.txt']
+    current = runner.api(f'releases/{release["id"]}')
+    require(
+        current['id'] == release['id']
+        and current['body'] == release['body']
+        and current['draft'] is True
+        and current['target_commitish'] == release['target_commitish']
+        and asset_snapshot(current, tag) == initial,
+        'draft changed before notarized asset replacement',
+    )
+    for name in names:
+        runner.run(['gh', 'api', '--method', 'DELETE',
+                    f'repos/{REPO}/releases/assets/{initial[name][0]}'])
+    runner.run(
+        ['gh', 'release', 'upload', tag,
+         *[str(directory / name) for name in names],
+         str(directory / 'checksums.txt.sig'), '--repo', REPO],
+        timeout=900,
+    )
+    updated = runner.api(f'releases/{release["id"]}')
+    actual = asset_snapshot(updated, tag)
+    require(
+        updated['draft'] is True
+        and updated['body'] == release['body']
+        and updated['target_commitish'] == release['target_commitish']
+        and all(actual[name][2] == 'sha256:' + digest(directory / name)
+                for name in (*names, 'checksums.txt.sig'))
+        and all(actual[name] == initial[name] for name in initial if name not in names),
+        'notarized draft asset replacement is uncertain',
+    )
+    return actual
+
+
+def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary'):
     archive_names(tag)
+    if notarize:
+        notary.valid_profile(notary_profile)
     require(os.environ.get('GITHUB_ACTIONS') != 'true', 'signing is forbidden in CI')
     clean_main(runner)
     require_version_floor(runner, tag)
@@ -523,6 +588,11 @@ def sign_draft(runner, tag):
     require(len(releases) == 1, 'expected one release for the tag')
     release = runner.api(f'releases/{releases[0]["id"]}')
     initial = asset_snapshot(release, tag)
+    if notarize:
+        require(
+            release.get('draft') is True and 'checksums.txt.sig' not in initial,
+            'notarization requires an unsigned draft; reconcile partial work manually',
+        )
     receipt = receipt_from(release['body'])
     require(receipt['tag'] == tag, 'draft tag/source mismatch')
     source = receipt['commit']
@@ -566,9 +636,16 @@ def sign_draft(runner, tag):
         for name in initial:
             runner.download(initial[name][0], directory / name, initial[name][1])
         checksums = directory / 'checksums.txt'
+        notarized_digest = notarized_manifest_digest(release['body'])
+        if notarized_digest is not None:
+            require(
+                not notarize and 'checksums.txt.sig' in initial,
+                'notarized draft is incomplete; reconcile before retrying',
+            )
         require(
-            digest(checksums) == receipt['checksums_sha256'],
-            'checksums differ from the successful CI build',
+            digest(checksums) == (notarized_digest or receipt['checksums_sha256']),
+            'checksums differ from the notarized release manifest'
+            if notarized_digest else 'checksums differ from the successful CI build',
         )
         runner.run(
             [
@@ -585,6 +662,14 @@ def sign_draft(runner, tag):
             ],
             timeout=300,
         )
+        if notarize:
+            notary.notarize_archives(runner, directory, tag, notary_profile)
+            rebuild_manifest(directory, tag)
+            runner.run(
+                ['go', 'run', './scripts/releasesign', 'verify-assets', '--tag', tag,
+                 '--in', str(checksums), '--dir', str(directory)],
+                timeout=300,
+            )
         signature = directory / 'checksums.txt.sig'
         if not signature.exists():
             require(release.get('draft') is True, 'unsigned published release refused')
@@ -634,7 +719,25 @@ def sign_draft(runner, tag):
             and asset_snapshot(current, tag) == initial,
             'draft changed during signing',
         )
-        if 'checksums.txt.sig' not in initial:
+        if notarize:
+            snapshot = replace_notarized_assets(runner, release, initial, directory, tag)
+            notarized_body = (
+                release['body'].rstrip() + '\n' + NOTARIZED_MARKER + digest(checksums) + '\n'
+            )
+            runner.run(
+                ['gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{release["id"]}',
+                 '-f', 'body=' + notarized_body]
+            )
+            updated = runner.api(f'releases/{release["id"]}')
+            require(
+                updated['draft'] is True
+                and updated['body'] == notarized_body
+                and updated['target_commitish'] == release['target_commitish']
+                and asset_snapshot(updated, tag) == snapshot,
+                'notarized draft receipt update is uncertain',
+            )
+            release = updated
+        elif 'checksums.txt.sig' not in initial:
             runner.run(
                 ['gh', 'release', 'upload', tag, str(signature), '--repo', REPO],
                 timeout=120,
@@ -703,14 +806,16 @@ def main():
     ci.add_argument('--run', required=True)
     sign = commands.add_parser('sign')
     sign.add_argument('tag')
+    sign.add_argument('--notarize', action='store_true')
+    sign.add_argument('--notary-profile', default='citadel-notary')
     args = parser.parse_args()
     runner = Runner(pathlib.Path(__file__).resolve().parent.parent)
     try:
         if args.command == 'ci':
             ci_draft(runner, args.commit, args.ci_run, args.run)
         else:
-            sign_draft(runner, args.tag)
-    except (Refused, version.VersionError) as error:
+            sign_draft(runner, args.tag, notarize=args.notarize, notary_profile=args.notary_profile)
+    except (Refused, notary.Refused, version.VersionError) as error:
         print(f'Release refused: {error}. No automatic retries.', file=sys.stderr)
         return 1
     except (OSError, ValueError, KeyError, TypeError):

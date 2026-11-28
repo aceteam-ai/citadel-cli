@@ -7,6 +7,7 @@
 #
 # Usage:
 #   ./scripts/release.sh --sign-draft vX.Y.Z  # Sign and publish a verified CI draft
+#   ./scripts/notarize-draft.sh vX.Y.Z         # Sign, notarize and publish the draft
 #   ./scripts/release.sh --legacy ...        # Operator-only old-engine recovery
 #
 # Normal releases use VERSION from the merged PR and ldflags at build time.
@@ -57,6 +58,9 @@ cd "$REPO_ROOT"
 # Primary release path: CI builds the unsigned draft; the operator performs
 # only verification, local signing, publication and the Homebrew update here.
 if [[ "${1:-}" == "--sign-draft" ]]; then
+  if [[ "${2:-}" == "--notarize" && "$#" -eq 4 ]]; then
+    exec python3 -I -B "$SCRIPT_DIR/release_draft.py" sign "$4" --notarize --notary-profile "$3"
+  fi
   if [[ "$#" -ne 2 ]]; then
     echo "Usage: scripts/release.sh --sign-draft vX.Y.Z" >&2
     exit 1
