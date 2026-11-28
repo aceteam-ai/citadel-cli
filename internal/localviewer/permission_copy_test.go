@@ -7,14 +7,17 @@ import (
 	"testing"
 )
 
-func TestFilePermissionLabelDescribesWrites(t *testing.T) {
+func TestFilePermissionLabelDescribesWritesAndUploads(t *testing.T) {
 	for _, name := range []string{"assets/setup.html", "assets/index.html"} {
 		data, err := assets.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(data), "Allow agents to read, create and overwrite files in") {
-			t.Errorf("%s: file permission label does not describe writes", name)
+		if !strings.Contains(string(data), "Allow file tools to read, create, overwrite and upload files to web pages") {
+			t.Errorf("%s: file permission label does not describe writes and uploads", name)
+		}
+		if !strings.Contains(string(data), `id="perm-read-folders"`) {
+			t.Errorf("%s: missing authorized-folder display", name)
 		}
 	}
 }
@@ -89,12 +92,18 @@ const assertShared = () => assert.equal(element("enroll-posture").textContent, s
   vm.runInContext(` + strconv.Quote(string(permissions)) + `, context);
   await settle();
   assertShared();
-  assert.match(summary(), /can't open files/);
+  assert.match(summary(), /Files-controlled tools, agent web-page uploads and cached-model sharing are off/);
+  assert.match(summary(), /Other enabled features.*meeting.*transcription.*write files/);
+  assert.doesNotMatch(summary(), /can't open files/);
+  assert.match(element("perm-read-folders").textContent, /none reported/);
   assert.equal(writes.length, 0, "loading copy must not change permissions");
   element("perm-files").checked = true;
   await element("perm-files").onchange();
   assertShared();
-  assert.match(summary(), /read, create and overwrite files/);
+  assert.match(summary(), /read files.*create and overwrite files/);
+  assert.match(summary(), /upload workspace files to web pages/);
+  assert.match(summary(), /Cached model files.*other devices.*passcode.*same-owner/);
+  assert.match(summary(), /Worker launch options.*read-only access beyond.*does not report/);
   assert.match(summary(), /C:\\workspace\\<example>/);
   assert.doesNotMatch(summary(), /can't open files/);
   assert.deepEqual(writes, [{confirm: true, surface: "files", enabled: true}]);
@@ -102,19 +111,19 @@ const assertShared = () => assert.equal(element("enroll-posture").textContent, s
   // the current permission summary after a later enrollment refresh.
   await element("posture-retry").onclick();
   assertShared();
-  assert.match(summary(), /read, create and overwrite files/);
+  assert.match(summary(), /read files.*create and overwrite files/);
   refuse = true;
   element("perm-files").checked = false;
   await element("perm-files").onchange();
   assert.equal(element("perm-files").checked, true);
   assertShared();
-  assert.match(summary(), /read, create and overwrite files/);
+  assert.match(summary(), /read files.*create and overwrite files/);
   assert.equal(element("node-perms-message").textContent, "Synthetic refusal");
   refuse = false;
   element("perm-files").checked = false;
   await element("perm-files").onchange();
   assertShared();
-  assert.match(summary(), /can't open files/);
+  assert.match(summary(), /Files-controlled tools, agent web-page uploads and cached-model sharing are off/);
   assert.equal(element("perm-files").checked, false);
   // Exercise every combination, including permission changes from elsewhere
   // observed by the ordinary GET poll. Console/desktop are display-only here.
@@ -124,13 +133,44 @@ const assertShared = () => assert.equal(element("enroll-posture").textContent, s
     assertShared();
     assert.equal(element("perm-files").checked, state.files);
     assert.equal(element("perm-shell").checked, state.shell);
-    assert.equal(summary().includes("read, create and overwrite files"), state.files);
-    assert.equal(summary().includes("can't open files"), !state.files);
+    assert.equal(summary().includes("create and overwrite files"), state.files);
+    assert.equal(summary().includes("Files-controlled tools, agent web-page uploads and cached-model sharing are off"), !state.files);
+    assert.doesNotMatch(summary(), /can't open files/);
     assert.equal(summary().includes("can't run commands"), !state.shell);
     assert.equal(summary().includes("can't use a terminal"), !state.console);
     assert.equal(summary().includes("can't see or control the screen"), !state.desktop);
     assert.match(summary(), /public websites only/);
   }
+  // Configured read folders are live metadata, not an HTML sink. They stay
+  // visible when Files is off, without implying those tools can use them.
+  state.files = true;
+  state.authorized_roots = ["/extra/<img src=x onerror=bad()>", "D:\\shared\\資料"];
+  await timers.get(10000)();
+  assertShared();
+  for (const root of state.authorized_roots) {
+    assert.ok(summary().includes(root));
+    assert.ok(element("perm-read-folders").textContent.includes(root));
+  }
+  state.authorized_roots = ["/changed/read-folder"];
+  state.files = false;
+  await timers.get(10000)();
+  assertShared();
+  assert.match(element("perm-read-folders").textContent, /\/changed\/read-folder/);
+  assert.doesNotMatch(element("perm-read-folders").textContent, /onerror/);
+  assert.match(summary(), /Files-controlled tools, agent web-page uploads and cached-model sharing are off/);
+  assert.match(summary(), /Other enabled features.*write files/);
+  state.authorized_roots = [];
+  await timers.get(10000)();
+  assert.match(element("perm-read-folders").textContent, /none reported/);
+  assert.doesNotMatch(element("perm-read-folders").textContent, /changed/);
+  // This optional metadata cannot break the rest of the permission display.
+  state.authorized_roots = {unexpected: "shape"};
+  await timers.get(10000)();
+  assertShared();
+  assert.match(element("perm-read-folders").textContent, /none reported/);
+  state.authorized_roots = [null, 42, {}, "", "/valid/read-folder"];
+  await timers.get(10000)();
+  assert.equal(element("perm-read-folders").textContent, "Configured extra read folders: /valid/read-folder.");
   state.public_only = false;
   await timers.get(10000)();
   assert.doesNotMatch(summary(), /public websites only/);
@@ -138,7 +178,7 @@ const assertShared = () => assert.equal(element("enroll-posture").textContent, s
   await timers.get(10000)();
   assert.equal(element("node-perms").hidden, true);
   assert.equal(summary(), "");
-  assert.doesNotMatch(element("enroll-posture").textContent, /can't open files|read, create and overwrite/);
+  assert.doesNotMatch(element("enroll-posture").textContent, /can't open files|create and overwrite/);
   assert.equal(writes.length, 3, "display refresh must never submit a permission change");
 })().catch(e => { console.error(e); process.exitCode = 1; });`
 	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
