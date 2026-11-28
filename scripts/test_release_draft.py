@@ -562,6 +562,11 @@ class ReleaseDraftTests(unittest.TestCase):
                 commands[0].count('-tags=ts_omit_peerapiserver'), 1, filename
             )
 
+    def test_nix_package_selects_the_packaged_mesh_tag(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        package = (root / 'flake.nix').read_text().split('packages.default = pkgs.buildGoModule {', 1)[1]
+        self.assertIn('tags = [ "ts_omit_peerapiserver" ];', package)
+
     def test_ci_refuses_existing_release_red_checks_or_main_movement(self):
         candidate = {'candidate': True, 'tag': TAG}
         with mock.patch.object(release.version, 'plan', return_value=candidate):
