@@ -3,12 +3,13 @@
 // "Keep this PC available to AceTeam" on the setup page (citadel-cli#1867 C5).
 // After this page connected the PC and saved its co-browse-only posture, the
 // button turns on sign-in autostart (`citadel worker autostart enable`, with
-// its ownership check) and starts `citadel work --background`. The setup
+// its ownership check), adopts the setup update preference when capable, and
+// starts `citadel work --background`. The setup
 // process first drops its own AceTeam Network connection, which the enrollment
 // left up, so the worker is the only endpoint for this node's key. The page
 // never shows the launcher's output; each step is fixed copy.
 //
-// On macOS (citadel-cli#1903 M3) the same three steps install and start the
+// On macOS (citadel-cli#1903 M3) the same steps install and start the
 // per-user LaunchAgent (service.LaunchAgent, no supervisor of ours: launchd
 // restarts it). On Linux it returns the service guidance instead.
 package cmd

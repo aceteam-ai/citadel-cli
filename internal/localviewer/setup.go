@@ -98,7 +98,10 @@ type SetupConfig struct {
 	Disconnect func() (SetupActionResult, error)
 	// RetryPosture writes the full co-browse-only posture again after it
 	// failed following a connect. Nil answers 404.
-	RetryPosture      func() (SetupActionResult, error)
+	RetryPosture func() (SetupActionResult, error)
+	// UpdateState reads preference status without enabling updates. Nil hides
+	// the update card. DisableAutoUpdate changes only that preference after the
+	// same owner-cookie, CSRF and confirmation checks as other setup actions.
 	UpdateState       func() SetupUpdateState
 	DisableAutoUpdate func() (SetupActionResult, error)
 }

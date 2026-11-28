@@ -1,10 +1,16 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/localviewer"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 )
 
@@ -84,4 +90,88 @@ func TestSetupUpdateErrorsUseFixedCopy(t *testing.T) {
 	if _, err := d.turnOff(); err == nil || strings.Contains(err.Error(), "private detail") {
 		t.Fatal(err)
 	}
+}
+
+func TestManualUserWorkerUpdateNotice(t *testing.T) {
+	for _, goos := range []string{"windows", "darwin", "linux"} {
+		var out bytes.Buffer
+		printManualUserWorkerUpdateNotice(&out, goos)
+		if goos == "linux" {
+			if out.Len() != 0 {
+				t.Fatal(out.String())
+			}
+			continue
+		}
+		for _, want := range []string{"OLD version", "citadel worker stop", "current tasks finish", "sign out"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("%s missing %q: %s", goos, want, out.String())
+			}
+		}
+		if strings.Contains(out.String(), "work --background") != (goos == "windows") {
+			t.Fatal(out.String())
+		}
+		if strings.Contains(out.String(), "citadel worker start") != (goos == "darwin") {
+			t.Fatal(out.String())
+		}
+	}
+}
+
+func TestSetupUpdatePreferenceWiring(t *testing.T) {
+	home := t.TempDir()
+	useCmdFixtureHome(t, home)
+	for _, key := range []string{"HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"} {
+		t.Setenv(key, home)
+	}
+	deps := productionSetupUpdateDeps()
+	// State persistence is real but confined to a temporary home; the binary
+	// capability probe and all worker/network effects are fakes.
+	deps.capability = func() update.SelfUpdateCapability {
+		return update.SelfUpdateCapability{State: update.SelfUpdateAvailable}
+	}
+	f := newSetupFixture(t, deps)
+	f.worker.releaseNetwork = func() error { return nil }
+	f.worker.enableAutostart = func() error { return nil }
+	f.worker.start = func(context.Context) error { return nil }
+	read := func(want bool) {
+		r := f.do("GET", "/api/setup/state", "", f.good(), true)
+		var st struct {
+			AutoUpdate localviewer.SetupUpdateState `json:"auto_update"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&st); err != nil || !st.AutoUpdate.Available || st.AutoUpdate.Enabled != want {
+			t.Fatalf("view %+v %v", st, err)
+		}
+	}
+	read(false)
+	if _, err := os.Stat(update.GetStateFilePath()); !os.IsNotExist(err) {
+		t.Fatalf("view wrote state: %v", err)
+	}
+	f.setEnroll(connectedEnroll)
+	var seen []string
+	f.enrollCall("POST", "/api/setup/enroll/start", &seen)
+	f.waitEnroll(&seen, stageIs(setupEnrollConnected))
+	f.mu.Lock()
+	f.connected = true
+	f.mu.Unlock()
+	if _, err := os.Stat(update.GetStateFilePath()); !os.IsNotExist(err) {
+		t.Fatalf("enrollment wrote update state: %v", err)
+	}
+	if code, body := f.enrollCall("POST", "/api/setup/worker/start", nil); code != http.StatusOK {
+		t.Fatalf("start: %d %s", code, body)
+	}
+	read(true)
+	if code, body := f.enrollCall("POST", "/api/setup/update/disable", nil); code != http.StatusOK {
+		t.Fatalf("off: %d %s", code, body)
+	}
+	read(false)
+	if code, body := f.enrollCall("POST", "/api/setup/worker/start", nil); code != http.StatusOK {
+		t.Fatalf("retry: %d %s", code, body)
+	}
+	read(false)
+	f.mu.Lock()
+	f.disconnect = recordDisconnect(new([]string), nil, nil, nil, true, logoutOutcome{})
+	f.mu.Unlock()
+	if code, body := f.enrollCall("POST", "/api/setup/disconnect", nil); code != http.StatusOK {
+		t.Fatalf("disconnect: %d %s", code, body)
+	}
+	read(false)
 }

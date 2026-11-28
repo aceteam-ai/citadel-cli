@@ -33,7 +33,7 @@ func (d *setupUpdateDeps) view() localviewer.SetupUpdateState {
 	}
 	message := "Automatic updates are off. Use citadel update enable to turn them on."
 	if st.AutoUpdate {
-		message = "Automatic updates are on. Citadel checks for signed releases and installs them when the worker is idle."
+		message = "Automatic updates are enabled in your settings. The worker follows its update policy and installs signed releases when idle."
 	}
 	return localviewer.SetupUpdateState{Available: true, Enabled: st.AutoUpdate, Message: message}
 }
