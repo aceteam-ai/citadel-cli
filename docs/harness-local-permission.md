@@ -64,19 +64,50 @@ and names are configuration content and must not be logged as safe diagnostics.
 Generic formatting and JSON serialization redact profiles, while parse errors
 do not retain supplied content. Concurrent lookups do not mutate retained state.
 
+## Private profile-file reader checkpoint
+
+`harnessdriver.LoadPrivateProfiles` is an unwired local reader. On Linux and
+macOS it opens only the fixed `harness.yaml` leaf, relative to an opened
+directory descriptor. The supplied directory must be canonical and absolute;
+its final component cannot be a symlink. Descriptor checks require directory
+mode 0700 and file mode 0600, both owned by the process's effective user, with
+no extra special mode bits. The file must be regular and have one hard link.
+The fixed leaf is opened without following symlinks and without blocking on a
+FIFO. Private descriptor metadata is checked before reading and again before
+returning a result. A directory pathname replacement after acquisition cannot
+redirect the leaf lookup.
+
+Reads are limited to the parser's 64 KiB bound plus one overflow-detection byte.
+Empty, oversized, unreadable or unsupported files return no profile set. Valid
+bytes still pass through the full supplied-document parser. Missing files or
+directories are not created or repaired; content and modes are never written.
+File errors retain no path, OS error text or supplied content. Other platforms
+refuse rather than treating Unix mode bits as equivalent to their native ACLs.
+Linux fixtures exercise acquisition; macOS compilation alone is not native
+runtime acceptance, and Windows private-file support is not implemented.
+
+The caller must independently establish the authorized owner and the intended
+owner-local directory. Intermediate directory selection is not pinned or
+verified by this helper, and effective-user ownership is not proof that the
+profile's declared OS user owns a vendor login. This is a bounded read, not an
+atomic snapshot against a cooperating owner editing its own file. Workspace
+roots remain unverified syntax. No production caller, native process, directory
+discovery, credential access, permission grant or admission is added.
+
 ## Remaining acceptance
 
 The typed job dispatcher, per-job local-disable checks, first-party remote
-enable with pairing and step-up, owner/seat binding, live profile loading, declared sessions,
+enable with pairing and step-up, owner/seat binding, live profile integration, declared sessions,
 pending human approval correlation and process lifetime are not implemented
 here. They must be implemented and reviewed with the unfinished driver before
 any live operation. The permission bit is not an authorization decision on its
 own, and the checkpoint creates no remote tool or admission surface.
 
-Profile integration still needs an owner-local private file reader with mode and
-ownership checks, safe root/workspace resolution and native isolation, reviewed
-code-table request construction, and binding to the authorized owner and driver.
-The supplied parser establishes none of these. No production caller is wired.
+Profile integration still needs authorized owner-local directory selection,
+Windows private-file validation, safe root/workspace resolution and native
+isolation, reviewed code-table request construction, and binding to the
+authorized owner and driver. The parser and unwired file reader establish none
+of those. No production caller is wired.
 
 Tests use only synthetic temporary policies, an injected directory resolver and
 a simulated terminal with an in-memory policy.
