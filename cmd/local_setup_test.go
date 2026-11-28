@@ -57,7 +57,7 @@ type setupFixture struct {
 	worker      setupWorkerDeps
 }
 
-func newSetupFixture(t *testing.T) *setupFixture {
+func newSetupFixture(t *testing.T, updates ...*setupUpdateDeps) *setupFixture {
 	t.Helper()
 	f := &setupFixture{t: t, home: t.TempDir(), exe: `C:\Users\demo\AppData\Local\Citadel\citadel.exe`}
 	f.nodeDir = filepath.Join(f.home, "node")
@@ -172,6 +172,9 @@ func newSetupFixture(t *testing.T) *setupFixture {
 		return enrollOptions{AuthServiceURL: "https://auth.example.test", ConfigDir: f.nodeDir}
 	}
 	f.already = func(string) (string, string) { return "", "" }
+	if len(updates) != 0 {
+		d.updates = updates[0]
+	}
 	f.srv, f.enroller = newLocalSetupServer(d)
 	t.Cleanup(func() { f.enroller.Shutdown(5 * time.Second) })
 	if err := f.srv.Start(); err != nil {
