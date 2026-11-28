@@ -59,6 +59,11 @@ model. Unknown remains null; consumption is not a plan percentage or entitlement
 `EstimateTurns` accepts at most sixteen supplied turn brackets for the same seat,
 model, window and reset epoch. It requires asserted exclusive use and fresh
 bracketing observations; ambiguous activity or a changed epoch yields unknown.
+The sample's explicit `ModelActual` must be the reported actual model, never a
+requested-model fallback. Account quota keeps its account scope and empty model;
+model-scoped quota must match the actual model. Unknown models, unsupported
+dimensions, consumption-only provenance and overlapping observation brackets
+yield unknown rather than a partial estimate. A real zero delta stays zero.
 Its derived estimate is not an admission decision or verified work-size history.
 
 `CollectionMethodAllowed` allows only the read method as future collection

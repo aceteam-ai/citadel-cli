@@ -34,11 +34,11 @@ func TestSeatQuotaTurnEstimateRequiresBracketsAndSameEpoch(t *testing.T) {
 	at := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	reset := at.Add(time.Hour)
 	before, after := 25.0, 30.0
-	a := Observation{SeatRef: "seat-a", Provider: "codex", Scope: "account", Model: "model-a", Window: "five_hour", WindowMinutes: 300, UsedPercent: &before, ResetsAt: &reset, ObservedAt: at, Confidence: "exact"}
+	a := Observation{SeatRef: "seat-a", Provider: "codex", Scope: "model", Model: "model-a", Window: "five_hour", WindowMinutes: 300, UsedPercent: &before, ResetsAt: &reset, ObservedAt: at, Confidence: "exact", Source: VendorPush}
 	b := a
 	b.UsedPercent = &after
 	b.ObservedAt = at.Add(time.Minute)
-	sample := TurnSample{Before: a, After: b, StartedAt: at.Add(time.Second), EndedAt: at.Add(59 * time.Second), Exclusive: true}
+	sample := TurnSample{Before: a, After: b, ModelActual: "model-a", StartedAt: at.Add(time.Second), EndedAt: at.Add(59 * time.Second), Exclusive: true}
 	e, err := EstimateTurns([]TurnSample{sample})
 	if err != nil || e.PercentPerTurn == nil || *e.PercentPerTurn != 5 || e.Confidence != "derived" {
 		t.Fatal("bracket estimate failed")
