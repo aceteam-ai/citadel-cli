@@ -102,8 +102,8 @@ type Server struct {
 	// listener's /ssh/authorized-keys; see ServerConfig.SSHDeployAllowed.
 	sshDeployAllowed func() bool
 
-	// bindLAN, when true, restores the all-interfaces plaintext bind; the
-	// default is loopback only (see bindAddr).
+	// bindLAN opts the local status and control listeners into all interfaces;
+	// the default is loopback only (see bindAddrForPort).
 	bindLAN bool
 	// peerVerifier backs requireAgentCaller's verified-mesh-identity branch.
 	peerVerifier PeerVerifier
@@ -166,9 +166,10 @@ type ServerConfig struct {
 	// an unreadable or damaged file also refuses.
 	SSHDeployAllowed func() bool
 
-	// BindLAN is the explicit operator opt-in to serve the plaintext status
-	// listener on every interface. Default false: loopback only, with mesh
-	// reachability coming from AddListener. Start logs the opt-in loudly.
+	// BindLAN is the explicit operator opt-in to serve the local status and
+	// control listeners on every interface. Default false: loopback only, with
+	// mesh reachability coming from AddListener/AddControlListener. Start logs
+	// the opt-in loudly. It does not change either listener's authentication.
 	BindLAN bool
 
 	// PeerVerifier reports whether the mesh peer behind remoteAddr is a
@@ -434,7 +435,7 @@ func (s *Server) startControlServer() {
 	cert, report := freezeControlCertificate(*s.controlServerCert)
 	tlsConfig := s.caVerifier.ServerTLSConfig(cert)
 	s.controlHTTPServer = &http.Server{
-		Addr:         fmt.Sprintf(":%d", s.controlPort),
+		Addr:         s.bindAddrForPort(s.controlPort),
 		Handler:      s.buildControlMux(),
 		TLSConfig:    tlsConfig,
 		ReadTimeout:  10 * time.Second,
@@ -448,7 +449,11 @@ func (s *Server) startControlServer() {
 	if ln, err := net.Listen("tcp", s.controlHTTPServer.Addr); err != nil {
 		log.Printf("[status] mTLS control listener bind error (mutating endpoints refused): %v", err)
 	} else {
-		log.Printf("[status] mTLS control listener on :%d (coordinator client cert required)", s.controlPort)
+		if s.bindLAN {
+			log.Printf("[status] WARNING: mTLS control listener on %s (ALL interfaces by operator opt-in; coordinator client cert required)", s.controlHTTPServer.Addr)
+		} else {
+			log.Printf("[status] mTLS control listener on %s (loopback; coordinator client cert required)", s.controlHTTPServer.Addr)
+		}
 		go s.serveControlListener(ln, tlsConfig, report)
 	}
 
@@ -459,13 +464,17 @@ func (s *Server) startControlServer() {
 	}
 }
 
-// bindAddr owns the plaintext listener's bind: loopback unless the operator
-// opted into a LAN bind. Mesh reachability is the separate AddListener path.
+// bindAddr owns the plaintext listener's bind. Both local listeners share
+// bindAddrForPort; their mesh listeners are added separately.
 func (s *Server) bindAddr() string {
+	return s.bindAddrForPort(s.port)
+}
+
+func (s *Server) bindAddrForPort(port int) string {
 	if s.bindLAN {
-		return fmt.Sprintf(":%d", s.port)
+		return fmt.Sprintf(":%d", port)
 	}
-	return fmt.Sprintf("127.0.0.1:%d", s.port)
+	return fmt.Sprintf("127.0.0.1:%d", port)
 }
 
 // Port returns the port the server is configured to listen on.
