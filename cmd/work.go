@@ -1981,8 +1981,9 @@ func runWork(cmd *cobra.Command, args []string) {
 		if network.IsGlobalConnected() {
 			vpnPort := fmt.Sprintf("%d", workStatusPort)
 			if vpnLn, vpnIP, err := network.ListenVPN("tcp", vpnPort); err != nil {
-				Log("status server VPN listener failed (LAN-only): %v", err)
-				fmt.Fprintf(os.Stderr, "   - ⚠️ Status server VPN listener failed (LAN-only): %v\n", err)
+				message := statusVPNFailureMessage("Status", serverCfg.BindLAN, err)
+				Log("%s", message)
+				fmt.Fprintf(os.Stderr, "   - ⚠️ %s\n", message)
 			} else {
 				statusServer.AddListener(vpnLn)
 				Log("status server VPN listener on %s:%s", vpnIP, vpnPort)
@@ -1994,8 +1995,9 @@ func runWork(cmd *cobra.Command, args []string) {
 			if controlPortForVPN > 0 {
 				ctrlPort := fmt.Sprintf("%d", controlPortForVPN)
 				if ctrlLn, ctrlIP, err := network.ListenVPN("tcp", ctrlPort); err != nil {
-					Log("control server VPN listener failed (LAN-only): %v", err)
-					fmt.Fprintf(os.Stderr, "   - ⚠️ Control server VPN listener failed (LAN-only): %v\n", err)
+					message := statusVPNFailureMessage("Control", serverCfg.BindLAN, err)
+					Log("%s", message)
+					fmt.Fprintf(os.Stderr, "   - ⚠️ %s\n", message)
 				} else {
 					statusServer.AddControlListener(ctrlLn)
 					Log("control server VPN listener on %s:%s", ctrlIP, ctrlPort)
