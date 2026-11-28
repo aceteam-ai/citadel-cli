@@ -10,8 +10,8 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
-// statusBindLAN owns the operator opt-in for a LAN bind of the plaintext
-// status listener: the flag, or CITADEL_STATUS_BIND_LAN with a truthy value.
+// statusBindLAN owns the operator opt-in for LAN binds of the local status
+// and control listeners: the flag, or CITADEL_STATUS_BIND_LAN with a truthy value.
 // The default is loopback plus the mesh listener only.
 func statusBindLAN(flag bool) bool {
 	if flag {
