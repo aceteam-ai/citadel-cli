@@ -22,7 +22,10 @@ type State struct {
 	LastCheck       time.Time `json:"last_check"`
 	LastUpdate      time.Time `json:"last_update,omitzero"`
 	AutoUpdate      bool      `json:"auto_update"`
-	Channel         string    `json:"channel"` // "stable" or "rc"
+	// Distinguish an explicit off choice from the legacy default. Setup may
+	// opt in once at the human's worker-start action, never over that choice.
+	AutoUpdateConfigured bool   `json:"auto_update_configured,omitempty"`
+	Channel              string `json:"channel"` // "stable" or "rc"
 
 	// Telemetry fields for the heartbeat auto_update report (citadel-cli#1134).
 	// Written on every attempted check and terminal result through the atomic
@@ -133,7 +136,23 @@ func MutateState(mutate func(*State)) error {
 // updater API that repairs malformed JSON. No prior fields are guessed or
 // salvaged; unreadable files still return an error.
 func SetAutoUpdate(enabled bool) error {
-	return changeState(true, func(state *State) { state.AutoUpdate = enabled })
+	return changeState(true, func(state *State) {
+		state.AutoUpdate, state.AutoUpdateConfigured = enabled, true
+	})
+}
+
+// EnableAutoUpdateForSetup is the initial setup-worker choice. The locked
+// transaction preserves explicit CLI/page preferences and refuses corrupt state.
+// No binary is downloaded or installed here.
+func EnableAutoUpdateForSetup() (bool, error) {
+	enabled := false
+	err := MutateState(func(state *State) {
+		if !state.AutoUpdateConfigured {
+			state.AutoUpdate, state.AutoUpdateConfigured = true, true
+		}
+		enabled = state.AutoUpdate
+	})
+	return enabled, err
 }
 
 func changeState(repair bool, mutate func(*State)) error {

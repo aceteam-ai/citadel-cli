@@ -98,7 +98,16 @@ type SetupConfig struct {
 	Disconnect func() (SetupActionResult, error)
 	// RetryPosture writes the full co-browse-only posture again after it
 	// failed following a connect. Nil answers 404.
-	RetryPosture func() (SetupActionResult, error)
+	RetryPosture      func() (SetupActionResult, error)
+	UpdateState       func() SetupUpdateState
+	DisableAutoUpdate func() (SetupActionResult, error)
+}
+
+// SetupUpdateState contains preference status only, never update paths or keys.
+type SetupUpdateState struct {
+	Available bool   `json:"available"`
+	Enabled   bool   `json:"enabled"`
+	Message   string `json:"message"`
 }
 
 // SetupStep is one step of a setup action and how it went. Status is "ok",
@@ -152,7 +161,8 @@ type setupState struct {
 	// EnrollAvailable shows the Connect to AceTeam section.
 	EnrollAvailable bool `json:"enroll_available"`
 	// DisconnectAvailable shows the Disconnect this PC button.
-	DisconnectAvailable bool `json:"disconnect_available"`
+	DisconnectAvailable bool              `json:"disconnect_available"`
+	AutoUpdate          *SetupUpdateState `json:"auto_update,omitempty"`
 }
 
 func (s *Server) setupRoutes(mux *http.ServeMux) {
@@ -167,6 +177,7 @@ func (s *Server) setupRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/setup/worker/start", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.StartWorker }))))
 	mux.HandleFunc("POST /api/setup/posture/retry", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.RetryPosture }))))
 	mux.HandleFunc("POST /api/setup/disconnect", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.Disconnect }))))
+	mux.HandleFunc("POST /api/setup/update/disable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.DisableAutoUpdate }))))
 }
 
 // handleSetupAction runs one multi-step action after a JSON confirmation. A
@@ -196,6 +207,10 @@ func (s *Server) handleSetupAction(pick func(*SetupConfig) func() (SetupActionRe
 func (s *Server) handleSetupState(w http.ResponseWriter, r *http.Request) {
 	c := s.cfg.Setup
 	st := setupState{MaxSessions: c.MaxSessions, GenericEntry: c.GenericEntry, Sessions: []SetupSession{}, EnrollAvailable: c.enrollAvailable(), DisconnectAvailable: c.Disconnect != nil}
+	if c.UpdateState != nil {
+		state := c.UpdateState()
+		st.AutoUpdate = &state
+	}
 	if c.Doctor != nil {
 		st.Checks = c.Doctor(false)
 	}

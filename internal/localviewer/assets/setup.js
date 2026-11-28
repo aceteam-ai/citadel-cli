@@ -108,6 +108,11 @@
       renderApps(st.apps);
       renderSessions(st);
       $("generic").value = st.generic_entry || "";
+      $("setup-updates").hidden = !st.auto_update;
+      if (st.auto_update) {
+        $("setup-updates-state").textContent = st.auto_update.message || "";
+        $("setup-updates-off").hidden = !(st.auto_update.available && st.auto_update.enabled);
+      }
     } catch (e) {
       $("sessions-note").textContent = "This setup tab is no longer connected. Run citadel local setup to open a new one.";
     }
@@ -237,7 +242,14 @@
     $("posture-retry").disabled = false;
     await pollEnroll();
   };
-  $("worker-start").onclick = () => runAction("/api/setup/worker/start", $("worker-start"), "worker-steps", "worker-message");
+  $("worker-start").onclick = async () => {
+    await runAction("/api/setup/worker/start", $("worker-start"), "worker-steps", "worker-message");
+    await load();
+  };
+  $("setup-updates-off").onclick = async () => {
+    await runAction("/api/setup/update/disable", $("setup-updates-off"), "setup-updates-steps", "setup-updates-message");
+    await load();
+  };
   $("disconnect-start").onclick = async () => {
     const ok = window.confirm("Disconnect this PC from AceTeam?\n\nThe background worker stops, Citadel no longer starts when you sign in, " +
       "this PC is logged out of AceTeam and its AceTeam device key is removed. Local mode keeps working, and your saved logins are not touched.");

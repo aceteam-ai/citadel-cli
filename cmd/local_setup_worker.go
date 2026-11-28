@@ -74,6 +74,7 @@ type setupWorkerDeps struct {
 	releaseNetwork  func() error
 	enableAutostart func() error
 	start           func(ctx context.Context) error
+	keepUpdated     func() localviewer.SetupStep
 }
 
 // startSetupWorker keeps this PC available. It refuses before any step unless
@@ -125,6 +126,10 @@ func startSetupWorker(d setupWorkerDeps) (localviewer.SetupActionResult, error) 
 		return res, nil
 	}
 
+	if d.keepUpdated != nil {
+		step := d.keepUpdated()
+		add(step.Name, step.Status, step.Message)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), workerStartTimeout)
 	defer cancel()
 	if err := d.start(ctx); err != nil {

@@ -186,6 +186,7 @@ type localSetupDeps struct {
 	// worker start's deps (nil hides it).
 	disconnect func() localviewer.SetupActionResult
 	worker     func(offered func() bool) setupWorkerDeps
+	updates    *setupUpdateDeps
 }
 
 func realLocalSetupDeps() (localSetupDeps, error) {
@@ -199,6 +200,7 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 		exe:      exe,
 		openURL:  platform.OpenURL,
 		now:      time.Now,
+		updates:  productionSetupUpdateDeps(),
 		// The node config dir (where the grant is saved) is resolved per
 		// click by productionEnrollOptions; the page's own token stays in
 		// stateDir's private SetupDirName.
@@ -319,8 +321,16 @@ func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller)
 	}
 	if d.worker != nil && enroller != nil {
 		setup.StartWorker = exclusive(func() (localviewer.SetupActionResult, error) {
-			return startSetupWorker(d.worker(enroller.workerOffered))
+			deps := d.worker(enroller.workerOffered)
+			if d.updates != nil {
+				deps.keepUpdated = d.updates.start
+			}
+			return startSetupWorker(deps)
 		})
+	}
+	if d.updates != nil {
+		setup.UpdateState = d.updates.view
+		setup.DisableAutoUpdate = exclusive(d.updates.turnOff)
 	}
 	var nodePerms *localviewer.NodePermissionHooks
 	if d.nodePerms != nil {
