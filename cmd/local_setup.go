@@ -363,6 +363,12 @@ func runLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer) error {
 	if enroller != nil {
 		defer enroller.Shutdown(setupEnrollShutdownWait)
 	}
+	// A browser's first-run UI can cover the setup tab. Keep this conditional
+	// guidance in the console, before opening the browser; do not inspect or
+	// change browser profiles to determine whether welcome screens will appear.
+	if d.env().goos == "windows" {
+		fmt.Fprintln(out, "If Microsoft Edge shows welcome screens, finish them, then return to the Citadel setup tab. Keep this window open.")
+	}
 	if err := srv.Open(); err != nil {
 		link := srv.MintURL()
 		fmt.Fprintln(out, "Could not open a browser. Open this link (it works once, for two minutes):")
