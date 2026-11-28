@@ -7,6 +7,8 @@ import (
 
 var modelPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
 
+const maxTurnSamples = 16
+
 // Usage is a supplied consumption projection, not an account allowance. An
 // absent actual model is never replaced by a requested model or inferred Auto.
 type Usage struct {
@@ -76,7 +78,7 @@ type Estimate struct {
 // the exclusive turn without relabelling that quota as a model allowance.
 func EstimateTurns(samples []TurnSample) (Estimate, error) {
 	out := Estimate{Confidence: "unknown"}
-	if len(samples) > 16 {
+	if len(samples) > maxTurnSamples {
 		return out, ErrInput
 	}
 	var total float64

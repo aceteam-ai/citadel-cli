@@ -66,6 +66,22 @@ dimensions, consumption-only provenance and overlapping observation brackets
 yield unknown rather than a partial estimate. A real zero delta stays zero.
 Its derived estimate is not an admission decision or verified work-size history.
 
+`TurnHistory` owns at most sixteen supplied brackets for one seat, provider,
+actual model, scope, window and reset epoch. Construction requires a valid first
+sample. Append requires compatible non-overlapping brackets and a strictly newer
+receipt; replayed, unknown, mixed or invalid input is refused atomically without
+evicting accepted samples. A successful seventeenth sample drops the oldest.
+Snapshots carry the latest accepted receipt and a copied derived estimate, not
+a fresh-read assertion. Refusing an append does not refresh that receipt.
+
+History owns bounded copies of estimator inputs and does not retain unused
+vendor details. It is in-memory only, has no production caller, and does not
+persist or restore itself, infer identity, run a collector, publish a probe or
+route work. A future owner must bound the number of histories, keep one per
+trusted binding/epoch, and explicitly start a separate history at reset without
+inferring replenished allowance. Caller-supplied exclusivity and actual-model
+attribution are not independently verified by this model.
+
 `CollectionMethodAllowed` allows only the read method as future collection
 policy. It is not yet applied by a transport, and therefore does not prove a
 live method boundary. No reset consumption, login, logout, email or model-turn
