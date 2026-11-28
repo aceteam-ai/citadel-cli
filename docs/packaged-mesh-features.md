@@ -1,8 +1,8 @@
 # Packaged mesh feature selection
 
 Refs #1884. Packaged CLI builds select the dependency's
-`ts_omit_peerapiserver` feature tag. The CI draft builder, legacy recovery builder
-and local packaging script use the same selection. The updater's existing
+`ts_omit_peerapiserver` feature tag. The CI draft builder, legacy recovery builder,
+local packaging script and desktop sidecar staging use the same selection. The updater's existing
 version stamp, CPU limits, archive layout and signing/publication boundaries
 are unchanged. No release or running worker is changed by this source update.
 
@@ -20,7 +20,9 @@ same tag. Source selection does not prove that a shipped artifact has been
 built, installed or accepted on a particular platform.
 
 Offline release tests inspect the actual fake build invocations for all six
-archives and both launcher builds. They also check both shell build paths. A
+archives and both launcher builds. They also check all three shell build paths.
+The desktop staging shim tests check exact arguments for every supported target.
+A
 tagged network test checks the compiled server/client feature constants without
 starting a mesh process or reading configuration. These checks are not native
 setup or connectivity acceptance.

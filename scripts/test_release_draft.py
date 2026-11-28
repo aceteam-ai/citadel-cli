@@ -546,7 +546,7 @@ class ReleaseDraftTests(unittest.TestCase):
 
     def test_all_packaged_cli_build_paths_select_the_same_mesh_features(self):
         root = pathlib.Path(__file__).resolve().parent.parent
-        for filename in ('build.sh', 'scripts/release.sh'):
+        for filename in ('build.sh', 'scripts/release.sh', 'desktop/scripts/stage-sidecar.sh'):
             text = (root / filename).read_text().replace('\\\n', ' ')
             commands = []
             for line in text.splitlines():
