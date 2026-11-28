@@ -39,8 +39,8 @@ func (Profile) String() string               { return "supplied harness profile 
 func (Profile) GoString() string             { return "supplied harness profile (redacted)" }
 func (Profile) MarshalJSON() ([]byte, error) { return []byte("{}"), nil }
 
-// ProfileSet is immutable after parsing. It has no file reader, owner resolver,
-// workspace access, argv builder, permission check or production caller.
+// ProfileSet is immutable after parsing. It establishes no owner identity,
+// workspace access, argv, permission check or production admission.
 type ProfileSet struct {
 	profiles map[string]Profile
 }
