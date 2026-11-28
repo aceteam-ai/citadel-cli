@@ -73,10 +73,8 @@ use this Mac later, connect it separately from the setup page.
 
 ### Let your agent set it up on macOS
 
-Paste the following into Codex or Claude Code. The shell commands are the
-candidate commands for the Apple Silicon gate in [#1903](https://github.com/aceteam-ai/citadel-cli/issues/1903);
-the gate must run this exact block before the text is frozen. You handle any
-macOS security prompt and the optional account connection yourself.
+Paste the following into Codex or Claude Code. You handle any macOS security
+prompt and the optional account connection yourself.
 
 ```text
 Set up Citadel local browse on this Mac. Do not use sudo or change macOS
@@ -107,9 +105,10 @@ back to me and wait. Do not ask for passwords.
 To connect this Mac to AceTeam after local browsing works, I open
 `"$HOME/.local/bin/citadel" local setup` and use the page's account and worker
 buttons myself. The agent setup block does not enroll the Mac or grant file or
-command permissions. A successful install is not the Apple Silicon end-to-end
-gate: that gate also checks deny, approve, handoff, hand back, extraction,
-stop, audit, and the phone path.
+command permissions. Before relying on phone access, try a session with a
+disposable public test page: deny an action, approve one, hand the browser to
+yourself and back, and stop the session. Check its audit trail before using a
+real account.
 
 ## Let your agent set it up
 
