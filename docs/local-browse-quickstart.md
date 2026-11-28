@@ -37,7 +37,7 @@ use this Mac later, connect it separately from the setup page.
    puts `citadel` in `~/.local/bin`:
 
    ```bash
-   curl -fsSL https://get.aceteam.ai/citadel.sh | bash
+   bash -o pipefail -c 'curl -fsSL https://get.aceteam.ai/citadel.sh | bash'
    "$HOME/.local/bin/citadel" local doctor
    "$HOME/.local/bin/citadel" local setup
    ```
@@ -80,7 +80,7 @@ prompt and the optional account connection yourself.
 Set up Citadel local browse on this Mac. Do not use sudo or change macOS
 security settings. Run these commands in bash, one at a time:
 
-  curl -fsSL https://get.aceteam.ai/citadel.sh | bash
+  bash -o pipefail -c 'curl -fsSL https://get.aceteam.ai/citadel.sh | bash'
   "$HOME/.local/bin/citadel" local doctor
 
 If you are Codex, then run:
