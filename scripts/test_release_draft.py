@@ -223,6 +223,56 @@ class Fake(release.Runner):
         )
 
 
+class NotaryFake(Fake):
+    """Model stable GitHub asset IDs and editable draft body for M4."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.asset_ids = {row['name']: row['id'] for row in self.release['assets']}
+        self.next_asset_id = 100
+
+    def sync_assets(self):
+        if not hasattr(self, 'asset_ids'):
+            return super().sync_assets()
+        self.release['assets'] = [
+            {
+                'id': self.asset_ids[name],
+                'name': name,
+                'size': len(data),
+                'state': 'uploaded',
+                'digest': 'sha256:' + hashlib.sha256(data).hexdigest(),
+                'updated_at': 'fixed',
+            }
+            for name, data in self.bytes.items()
+        ]
+
+    def run(self, argv, *, env=None, timeout=60):
+        if argv[:4] == ['gh', 'api', '--method', 'DELETE']:
+            self.calls.append(('run', argv))
+            asset_id = int(argv[4].rsplit('/', 1)[1])
+            name = next(name for name, ident in self.asset_ids.items() if ident == asset_id)
+            del self.asset_ids[name]
+            del self.bytes[name]
+            self.sync_assets()
+            return ''
+        if argv[:4] == ['gh', 'api', '--method', 'PATCH'] and any(
+            item.startswith('body=') for item in argv
+        ):
+            self.calls.append(('run', argv))
+            self.release['body'] = next(item[5:] for item in argv if item.startswith('body='))
+            return ''
+        if argv[:3] == ['gh', 'release', 'upload'] and len(argv) > 7:
+            self.calls.append(('run', argv))
+            for item in argv[4:argv.index('--repo')]:
+                path = pathlib.Path(item)
+                self.bytes[path.name] = path.read_bytes()
+                self.asset_ids[path.name] = self.next_asset_id
+                self.next_asset_id += 1
+            self.sync_assets()
+            return ''
+        return super().run(argv, env=env, timeout=timeout)
+
+
 class ReleaseDraftTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='draft-proof-')
@@ -271,6 +321,32 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertIn('repos/aceteam-ai/citadel-cli/releases/8', publish)
         self.assertIn('make_latest=legacy', publish)
         self.assertFalse(any('--clobber' in command for command in commands))
+
+    def test_notarized_draft_keeps_ci_receipt_and_supports_signed_retry(self):
+        self.fake = NotaryFake(pathlib.Path(self.tmp.name))
+        original = dict(self.fake.bytes)
+
+        def transform(_runner, directory, tag, profile):
+            self.assertEqual((tag, profile), (TAG, 'citadel-notary'))
+            for arch in ('amd64', 'arm64'):
+                archive = directory / f'citadel_{tag}_darwin_{arch}.tar.gz'
+                archive.write_bytes(archive.read_bytes() + b' signed and accepted')
+
+        with mock.patch.object(release.notary, 'notarize_archives', side_effect=transform):
+            with contextlib.redirect_stdout(io.StringIO()):
+                release.sign_draft(self.fake, TAG, notarize=True)
+        self.assertFalse(self.fake.release['draft'])
+        self.assertEqual(release.receipt_from(self.fake.release['body']), self.fake.receipt)
+        self.assertEqual(
+            release.notarized_manifest_digest(self.fake.release['body']),
+            hashlib.sha256(self.fake.bytes['checksums.txt']).hexdigest(),
+        )
+        self.assertNotEqual(self.fake.bytes['checksums.txt'], original['checksums.txt'])
+        self.assertEqual(self.fake.bytes['citadel_' + TAG + '_linux_amd64.tar.gz'],
+                         original['citadel_' + TAG + '_linux_amd64.tar.gz'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.sign_draft(self.fake, TAG)
+        self.assertFalse(self.fake.has_command(['gh', 'release', 'upload', TAG, '--clobber']))
 
     def test_archive_and_manifest_tampering_stop_before_key_use(self):
         for fault in ('tampered-archive', 'tampered-manifest'):
