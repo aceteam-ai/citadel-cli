@@ -82,6 +82,10 @@ type holder struct {
 	screenChild    uint64
 	screenAttempt  uint64
 	screenReason   string
+	resizeSequence uint64
+	resizePending  []resizeDelivery
+	resizeLast     resizeDelivery
+	resizeInvalid  bool
 	inputLedger    *inputLedger
 	inputChild     uint64
 	newInput       func() (*inputLedger, error)
@@ -485,8 +489,10 @@ func (h *holder) run(caller context.Context) error {
 		}
 		parts, requests := h.parts, h.requests
 		var deliveries <-chan inputDelivery
+		var resizes <-chan resizeDelivery
 		if h.terminal != nil && len(h.eventsPending) < maxPendingEvents/2 && !h.exitAfterFlush {
 			deliveries = h.terminal.results
+			resizes = h.terminal.resizes
 		}
 		if h.outputPending != nil || len(h.consolePending) >= maxConsoleBatchBytes || len(h.eventsPending) >= maxPendingEvents/2 || h.exitAfterFlush {
 			parts = nil // Bounded backpressure, never discard captured PTY output.
@@ -511,6 +517,8 @@ func (h *holder) run(caller context.Context) error {
 			h.acceptControl(control)
 		case result := <-deliveries:
 			h.recordDelivery(result)
+		case result := <-resizes:
+			h.recordResize(result)
 		case result := <-h.cleaned:
 			if h.finishCleanup(result) {
 				return h.finalError()

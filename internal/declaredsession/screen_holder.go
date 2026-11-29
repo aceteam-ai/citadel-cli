@@ -10,6 +10,7 @@ import (
 // only bounded metadata. Neither observer nor audit is wake authority.
 func (h *holder) retireObservation(reason string) {
 	h.retireScreen(reason)
+	h.retireResize()
 	h.inputLedger.close()
 	h.inputLedger, h.inputChild = nil, 0
 }
@@ -28,6 +29,8 @@ func (h *holder) startScreen() {
 		return // No mid-generation reset can erase input or resize uncertainty.
 	}
 	h.screenAttempt = h.state.ChildGeneration
+	h.retireResize()
+	h.resizeInvalid = false
 	h.retireScreen("child_starting")
 	if h.inputChild != h.state.ChildGeneration || h.inputLedger == nil {
 		h.inputLedger.close()
@@ -70,6 +73,9 @@ func (h *holder) observeScreen() screenObservation {
 		return screenObservation{InputState: "unknown"}
 	}
 	if h.screen == nil || h.screenChild != h.state.ChildGeneration || h.outputPending != nil || len(h.parts) != 0 {
+		return h.inputLedger.observation()
+	}
+	if len(h.resizePending) != 0 || h.resizeInvalid || h.terminal.resizeLost.Load() {
 		return h.inputLedger.observation()
 	}
 	return h.screen.observe()
@@ -134,10 +140,8 @@ func (h *holder) screenResize(cols, rows uint16) {
 	if h.screen == nil {
 		return
 	}
-	// The serial worker currently has no applied-resize acknowledgement. Never
-	// render using requested dimensions as if the native resize succeeded.
-	// Same-size repaint does not change geometry. Other admitted resizes hold
-	// unknown for this generation until the acknowledgement work is complete.
+	// Requested dimensions are not applied proof. Even after acknowledgement,
+	// separate output reads cannot yet establish a complete ordered repaint.
 	if int(cols) != h.screen.term.Width() || int(rows) != h.screen.term.Height() {
 		h.retireScreen("resize_unconfirmed")
 	}

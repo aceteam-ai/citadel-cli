@@ -95,11 +95,25 @@ no wake path, and an observation never authorizes input.
   existing storage backpressure and ambiguous-write handling. On retirement,
   outcomes not consumed/persisted remain uncertain intents, not inferred writes.
   The generation owner clears outcome history together with its other metadata.
-- Applied-resize acknowledgements are not implemented yet. An admitted
-  nontrivial resize retires the model with `resize_unconfirmed`; its generation
-  stays unknown, even if the native resize subsequently succeeds. Same-size
-  repaint does not change renderer geometry. This limitation must be completed
-  before the feature is considered done.
+- The serial terminal worker returns bounded resize acknowledgements, including
+  the admitted serial, controller epoch, child generation, dimensions and a
+  fixed outcome code. Expired/revoked/cancelled work does not call the adapter;
+  a failed resize is not reported applied or retried. A blocked resize still
+  precedes the controller-transfer barrier. Neither raw adapter diagnostics nor
+  screen contents enter the acknowledgement.
+- Both pending admissions and result queues hold at most 32 resize records.
+  Result loss never blocks a controller barrier or cleanup join: it makes
+  screen evidence unavailable and refuses later resize admission. The actor
+  matches results in admission order; misbound, duplicate or reordered results
+  invalidate the observer. Old-generation results cannot update a new one.
+  Retirement clears the metadata and refuses serial reuse until a new child
+  generation begins. No resize outcome clears input debt or proves submission.
+- Applied-resize acknowledgement is not ordered-repaint proof. An admitted
+  nontrivial resize still retires the model with `resize_unconfirmed`; after
+  success it remains `resize_redraw_unverified` for that generation. Same-size
+  geometry can be observed again only after its acknowledgement. Failed or
+  missing results never leave a current screen claim. Safe ordered repaint
+  recovery remains unfinished and required before the feature is done.
 - Model failure invalidates only the observer and records a finite internal
   reason; it does not turn unsupported terminal evidence into a child/process
   storage failure. Resize, unsupported output, renderer-construction failure,
@@ -222,8 +236,8 @@ wrapper limits do not claim that the entire emulator uses only 8 KiB of memory.
 
 ## Remaining #1656 implementation
 
-1. Complete applied-resize acknowledgement and renderer recovery without
-   inferring geometry from a queued request or erasing input uncertainty.
+1. Complete ordered repaint recovery after applied-resize acknowledgement,
+   without inferring geometry from a queued request or erasing input uncertainty.
 2. Complete producer distinctions only through separately verified admission
    paths; the existing local-peer evidence does not attest a human. Reconcile
    submission only with separately verified harness evidence, not complete

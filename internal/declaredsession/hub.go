@@ -180,10 +180,7 @@ func (h *holder) acceptControl(result controlReady) {
 		return
 	}
 	h.controller = viewer.id
-	if h.terminal.enqueue(inputOperation{epoch: h.epoch, cols: viewer.cols, rows: viewer.rows}) {
-		h.screenResize(viewer.cols, viewer.rows)
-		h.cols, h.rows = viewer.cols, viewer.rows
-	}
+	h.enqueueResize(viewer.cols, viewer.rows)
 	role := frame("role")
 	role.ReadOnly = false
 	h.send(viewer, role)
@@ -240,6 +237,12 @@ func (h *holder) viewerOperation(request holderRequest) holderReply {
 		if len(h.terminal.queue) == cap(h.terminal.queue) {
 			return holderReply{err: ErrBusy}
 		}
+		if request.frame.Op == "resize" {
+			if !h.enqueueResize(request.frame.Cols, request.frame.Rows) {
+				return holderReply{err: ErrBusy}
+			}
+			return holderReply{}
+		}
 		if request.frame.Op == "input" {
 			if err := h.recordInput(viewer, request.frame.Data); err != nil {
 				return holderReply{err: err}
@@ -251,10 +254,6 @@ func (h *holder) viewerOperation(request holderRequest) holderReply {
 		}
 		if !h.terminal.enqueue(op) {
 			return holderReply{err: ErrBusy}
-		}
-		if request.frame.Op == "resize" {
-			h.screenResize(request.frame.Cols, request.frame.Rows)
-			h.cols, h.rows = request.frame.Cols, request.frame.Rows
 		}
 	default:
 		return holderReply{err: ErrProtocol}

@@ -26,6 +26,7 @@ type holderChild interface {
 
 type inputOperation struct {
 	sequence uint64 // nonzero only after durable input intent admission
+	resizeID uint64 // holder-local serial, separate from input accounting
 	epoch    uint64
 	data     []byte
 	cols     uint16
@@ -45,11 +46,13 @@ type terminalIO struct {
 	generation   uint64
 	results      chan inputDelivery
 	deliveryLost atomic.Bool
+	resizes      chan resizeDelivery
+	resizeLost   atomic.Bool
 }
 
 func newTerminalIO(ctx context.Context, child holderChild, generation uint64) *terminalIO {
 	ctx, cancel := context.WithCancel(ctx)
-	t := &terminalIO{child: child, queue: make(chan inputOperation, viewerQueueSize), done: make(chan struct{}), cancel: cancel, generation: generation, results: make(chan inputDelivery, inputHistorySize)}
+	t := &terminalIO{child: child, queue: make(chan inputOperation, viewerQueueSize), done: make(chan struct{}), cancel: cancel, generation: generation, results: make(chan inputDelivery, inputHistorySize), resizes: make(chan resizeDelivery, viewerQueueSize)}
 	go t.run(ctx)
 	return t
 }
@@ -68,9 +71,7 @@ func (t *terminalIO) run(ctx context.Context) {
 			if len(op.data) == 0 {
 				// Resize runs in this same serial worker. A takeover cannot be
 				// granted until its following barrier has passed this operation.
-				if t.inputStopReason(ctx, op) == "" {
-					_ = t.child.Resize(op.cols, op.rows)
-				}
+				t.applyResize(ctx, op)
 				continue
 			}
 			t.writeInput(ctx, op)

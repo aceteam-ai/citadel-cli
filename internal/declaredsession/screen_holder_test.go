@@ -127,15 +127,21 @@ func TestHolderScreenRecordsOnlyAdmittedControllerInput(t *testing.T) {
 	}
 }
 
-func TestHolderScreenResizeIsUnknownUntilAppliedAcknowledgementsExist(t *testing.T) {
+func TestHolderScreenResizeIsUnknownUntilAppliedAndRedrawVerified(t *testing.T) {
 	h := holderScreenFixture(t)
 	holderFrame(t, h, "")
 	viewer := testViewer(strings.Repeat("a", 32), false)
 	h.viewers[viewer.id], h.controller = viewer, viewer.id
 	f := frame("resize")
 	f.Cols, f.Rows = 80, 24
-	if reply := h.viewerOperation(holderRequest{viewer: viewer, frame: f}); reply.err != nil || h.observeScreen().InputState != "empty" {
-		t.Fatal("same-size repaint invalidated geometry")
+	if reply := h.viewerOperation(holderRequest{viewer: viewer, frame: f}); reply.err != nil || h.observeScreen().InputState != "unknown" {
+		t.Fatal("same-size repaint was treated as acknowledged before worker result")
+	}
+	result := h.resizePending[0]
+	result.Outcome = "applied"
+	h.recordResize(result)
+	if h.observeScreen().InputState != "empty" {
+		t.Fatal("acknowledged same-size resize lost unchanged geometry")
 	}
 	f.Cols, f.Rows = 100, 40
 	model := h.screen
