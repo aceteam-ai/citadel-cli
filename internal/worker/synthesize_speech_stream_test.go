@@ -28,6 +28,17 @@ type speechCancelWriter struct {
 	cancel context.CancelFunc
 }
 
+type speechBlockingHandler struct{ started chan struct{} }
+
+func (h *speechBlockingHandler) CanHandle(jobType string) bool {
+	return jobType == JobTypeSynthesizeSpeechStream
+}
+func (h *speechBlockingHandler) Execute(ctx context.Context, _ *Job, _ StreamWriter) (*JobResult, error) {
+	close(h.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 func (w *speechCancelWriter) WriteChunk(content string, index int) error {
 	if err := w.speechChunkWriter.WriteChunk(content, index); err != nil {
 		return err
@@ -231,5 +242,32 @@ func TestSynthesizeSpeechStreamCancellationWatcher(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		stop()
 		t.Fatal("speech cancellation marker was not observed promptly")
+	}
+}
+
+func TestSynthesizeSpeechStreamRunnerPublishesCancelledTerminal(t *testing.T) {
+	job := speechTestJob(streamPCM24K)
+	job.ID = "speech-runner-cancel"
+	source := NewMockJobSource("test", nil)
+	handler := &speechBlockingHandler{started: make(chan struct{})}
+	runner := NewRunner(source, []JobHandler{handler}, RunnerConfig{ActivityFn: func(string, string) {}})
+	stream := &recordingStreamWriter{}
+	done := make(chan bool, 1)
+	go func() { done <- runner.executeJob(context.Background(), job, stream, time.Now(), false, 0) }()
+	<-handler.started
+	source.SetCancelled(job.ID)
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("cancelled speech reported success")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("speech runner did not stop after cancellation")
+	}
+	if !stream.cancelled || stream.errored || stream.ended {
+		t.Fatalf("terminal events: cancelled=%v error=%v end=%v", stream.cancelled, stream.errored, stream.ended)
+	}
+	if len(source.AckedJobs()) != 1 || len(source.NackedJobs()) != 0 || len(source.FailedJobs()) != 0 {
+		t.Fatalf("ack/nack/fail=%d/%d/%d", len(source.AckedJobs()), len(source.NackedJobs()), len(source.FailedJobs()))
 	}
 }
