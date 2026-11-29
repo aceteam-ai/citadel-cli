@@ -246,6 +246,9 @@ func (h *holder) viewerOperation(request holderRequest) holderReply {
 			}
 		}
 		op := inputOperation{epoch: h.epoch, data: append([]byte(nil), request.frame.Data...), cols: request.frame.Cols, rows: request.frame.Rows}
+		if request.frame.Op == "input" {
+			op.sequence = h.inputLedger.sequence
+		}
 		if !h.terminal.enqueue(op) {
 			return holderReply{err: ErrBusy}
 		}

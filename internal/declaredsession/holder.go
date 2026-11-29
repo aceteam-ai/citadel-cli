@@ -307,6 +307,10 @@ func (h *holder) writeState() bool {
 
 func (h *holder) event(kind, reason, viewer, role string) {
 	event := Event{Kind: kind, Reason: reason, At: time.Now().UTC(), Incarnation: h.state.Incarnation, ChildGeneration: h.state.ChildGeneration, ViewerID: viewer, Role: role}
+	h.appendEvent(event)
+}
+
+func (h *holder) appendEvent(event Event) {
 	// Intake pauses at half this cap, leaving room for one actor transition's
 	// bounded viewer-detach fanout and cleanup events. Never grow without bound.
 	if len(h.eventsPending) >= maxPendingEvents {
@@ -480,6 +484,10 @@ func (h *holder) run(caller context.Context) error {
 			exited = h.child.Exited()
 		}
 		parts, requests := h.parts, h.requests
+		var deliveries <-chan inputDelivery
+		if h.terminal != nil && len(h.eventsPending) < maxPendingEvents/2 && !h.exitAfterFlush {
+			deliveries = h.terminal.results
+		}
 		if h.outputPending != nil || len(h.consolePending) >= maxConsoleBatchBytes || len(h.eventsPending) >= maxPendingEvents/2 || h.exitAfterFlush {
 			parts = nil // Bounded backpressure, never discard captured PTY output.
 		}
@@ -501,6 +509,8 @@ func (h *holder) run(caller context.Context) error {
 			h.request(request)
 		case control := <-h.controls:
 			h.acceptControl(control)
+		case result := <-deliveries:
+			h.recordDelivery(result)
 		case result := <-h.cleaned:
 			if h.finishCleanup(result) {
 				return h.finalError()

@@ -71,12 +71,29 @@ its observations.
   controller, epoch, child generation and timestamp and accepts only a keyed
   digest and bounded length; unrelated events cannot carry input metadata.
   This is bounded local history, not an unbounded audit archive or a source of
-  restored live authority. No outcome or submit receipt is implemented yet.
+  restored live authority. A write outcome is separate from a submit receipt.
   Enqueue is not proof of
   a human, a completed write or submission. Controller-transfer barriers,
   lifecycle transitions, missing children, storage failures and EOF all prevent
   current observations. Existing child custody and console bytes are unchanged;
   input now requires successful audit admission before its queue effect.
+- The serial worker returns bounded, metadata-only write outcomes: sequence,
+  controller epoch, child generation, length, accepted byte count, completion
+  time and a finite outcome code. Complete, failed, revoked, cancelled and
+  expired writes retain all input debt. An adapter error never enters metadata.
+  Invalid byte counts refuse progress claims. The native adapter's zero/nil
+  poll result still retries after rechecking authority/deadline, with a short
+  cancellable pause rather than a busy loop.
+- The actor matches each outcome to its retained intent before adding a local
+  `input_outcome` event. A result from a retired generation cannot update current
+  accounting; duplicate, misbound, time-reversed or evicted evidence holds
+  accounting unavailable. Both the result channel and in-memory outcome history
+  hold at most 64 records. A full result channel never blocks takeover barriers
+  or worker retirement: it marks result loss, holds observation unknown and
+  refuses later input admission for that generation. Outcome events retain
+  existing storage backpressure and ambiguous-write handling. On retirement,
+  outcomes not consumed/persisted remain uncertain intents, not inferred writes.
+  The generation owner clears outcome history together with its other metadata.
 - Applied-resize acknowledgements are not implemented yet. An admitted
   nontrivial resize retires the model with `resize_unconfirmed`; its generation
   stays unknown, even if the native resize subsequently succeeds. Same-size
@@ -117,10 +134,10 @@ wrapper limits do not claim that the entire emulator uses only 8 KiB of memory.
    inferring geometry from a queued request or erasing input uncertainty.
 2. Complete producer distinctions only through separately verified admission
    paths; the existing local-peer evidence does not attest a human. Reconcile
-   queued, partially written, cancelled and applied input without inventing
-   submit proof.
-3. Complete delivery/outcome metadata and submit reconciliation on top of the
-   durable pre-effect intent. No terminal response wait or raw input persistence
+   submission only with separately verified harness evidence, not complete
+   terminal writes, Enter or an empty redraw.
+3. Finish lifecycle/submit reconciliation on top of bounded input intents and
+   write outcomes. No terminal response wait or raw input persistence
    belongs in the actor's metadata audit. Keep existing record backpressure and
    never replay an ambiguous append as if it had failed without an effect.
 4. Add live-only input state and draft timing to status without turning a saved

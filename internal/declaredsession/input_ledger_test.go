@@ -134,6 +134,7 @@ func TestInputOriginMetadataIsNotAcceptedOnTheClientWire(t *testing.T) {
 		`{"version":2,"op":"input","data":"eA==","source":"local_peer"}`,
 		`{"version":2,"op":"input","data":"eA==","epoch":7}`,
 		`{"version":2,"op":"input","data":"eA==","generation":1}`,
+		`{"version":2,"op":"input","data":"eA==","input_outcome":{"sequence":1,"outcome":"applied"}}`,
 		`{"version":2,"op":"input","data":"eA==","origin":{"source":"local_peer","peer_pid":3017,"epoch":7,"generation":1}}`,
 	} {
 		if _, err := decodeFrame([]byte(raw)); err == nil {

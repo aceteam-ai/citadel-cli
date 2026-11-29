@@ -42,14 +42,16 @@ func (o inputOrigin) valid() bool {
 // inputLedger is actor-owned and independent of the VT renderer's lifetime.
 // Its history records bounded input intents, not proof of terminal delivery.
 type inputLedger struct {
-	key        [32]byte
-	history    []inputMetadata
-	sequence   uint64
-	inputBytes uint64
-	lastInput  time.Time
-	draftSince time.Time
-	failed     bool
-	closed     bool
+	key          [32]byte
+	history      []inputMetadata
+	deliveries   []inputDelivery
+	lastDelivery uint64
+	sequence     uint64
+	inputBytes   uint64
+	lastInput    time.Time
+	draftSince   time.Time
+	failed       bool
+	closed       bool
 }
 
 func freshInputLedger() (*inputLedger, error) {
@@ -78,7 +80,9 @@ func (l *inputLedger) close() {
 	l.closed = true
 	clear(l.key[:])
 	clear(l.history)
+	clear(l.deliveries)
 	l.history = nil
+	l.deliveries, l.lastDelivery = nil, 0
 	l.sequence, l.inputBytes = 0, 0
 	l.lastInput, l.draftSince = time.Time{}, time.Time{}
 }

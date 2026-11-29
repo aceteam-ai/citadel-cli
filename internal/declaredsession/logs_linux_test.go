@@ -100,4 +100,18 @@ func TestInputAuditFileBackedIntentAndRecordContention(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0600 || info.Size() > 4096 {
 		t.Fatal("input audit escaped owner-private bounded history")
 	}
+	result := deliveryForIntent(h.inputLedger.history[0])
+	h.recordDelivery(result)
+	deadline = time.Now().Add(5 * time.Second)
+	for !h.flushPending() && time.Now().Before(deadline) {
+	}
+	raw, err = session.ReadLogTail(EventsLog, 4096)
+	lines := bytes.Split(bytes.TrimSpace(raw), []byte("\n"))
+	if err != nil || len(lines) != 2 || bytes.Contains(raw, f.Data) || h.storageFailed || len(h.eventsPending) != 0 {
+		t.Fatal("file-backed outcome was lost, replayed or exposed input text")
+	}
+	var outcome Event
+	if json.Unmarshal(lines[1], &outcome) != nil || validateEvent(outcome) != nil || outcome.Kind != "input_outcome" || outcome.InputOutcome == nil || *outcome.InputOutcome != result {
+		t.Fatal("file-backed outcome differs from worker metadata")
+	}
 }

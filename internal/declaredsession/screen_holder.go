@@ -66,7 +66,7 @@ func (h *holder) startScreen() {
 }
 
 func (h *holder) observeScreen() screenObservation {
-	if h.inputLedger == nil || h.inputChild != h.state.ChildGeneration || h.child == nil || h.terminal == nil || h.state.Phase != "running" || h.cleaning || h.quarantined || h.stopRequested || h.controlPending || h.storageFailed || h.readEOF {
+	if h.inputLedger == nil || h.inputChild != h.state.ChildGeneration || h.child == nil || h.terminal == nil || h.terminal.deliveryLost.Load() || h.state.Phase != "running" || h.cleaning || h.quarantined || h.stopRequested || h.controlPending || h.storageFailed || h.readEOF {
 		return screenObservation{InputState: "unknown"}
 	}
 	if h.screen == nil || h.screenChild != h.state.ChildGeneration || h.outputPending != nil || len(h.parts) != 0 {
@@ -85,7 +85,7 @@ func (h *holder) screenOutput(part outputPart) {
 }
 
 func (h *holder) recordInput(viewer *holderViewer, data []byte) error {
-	if h.storageFailed || h.quarantined || h.cleaning || h.stopRequested || h.logs == nil {
+	if h.storageFailed || h.quarantined || h.cleaning || h.stopRequested || h.logs == nil || h.terminal == nil || h.terminal.deliveryLost.Load() {
 		return ErrUnavailable
 	}
 	if h.inputLedger == nil || h.inputChild != h.state.ChildGeneration {

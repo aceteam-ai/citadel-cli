@@ -161,6 +161,7 @@ type Event struct {
 	ResolvedExecutable string         `json:"resolved_executable,omitempty"`
 	EnvironmentHash    string         `json:"environment_hash,omitempty"`
 	Input              *inputMetadata `json:"input,omitempty"`
+	InputOutcome       *inputDelivery `json:"input_outcome,omitempty"`
 }
 
 type Paths struct {
