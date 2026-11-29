@@ -40,6 +40,7 @@ const (
 	ReasonHumanPromptOpen   = "human_prompt_open"
 	ReasonHumanDraftPending = "human_draft_pending"
 	ReasonHumanDriving      = "human_driving"
+	ReasonHarnessBusy       = "harness_busy"
 	ReasonUnknownScreen     = "unknown_screen"
 	ReasonPaneNotFound      = "pane_not_found"
 	ReasonOfferMismatch     = "offer_mismatch"
@@ -355,7 +356,8 @@ func ValidMessage(message string) bool {
 // already has a record returns it without touching tmux; a pending record
 // (an interrupted attempt) reads as submission_unknown. Nothing is typed
 // unless the screen is a recognized, empty input box with no dialog, no copy
-// mode and no recent key press from an attached client.
+// mode, no recognized busy indicator and no recent key press from an attached
+// client.
 func (s *Service) Send(ctx context.Context, req SendRequest) SendResult {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
@@ -477,6 +479,8 @@ func (s *Service) preflight(ctx context.Context, p pane, message string, since t
 		return ReasonHumanDraftPending
 	case !wantEmpty && !draftHolds(screen.Draft, message):
 		return ReasonUnknownScreen
+	case screen.Busy:
+		return ReasonHarnessBusy
 	}
 	return ""
 }
