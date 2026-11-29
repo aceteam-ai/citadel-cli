@@ -620,13 +620,14 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
             require(isinstance(row, dict) and set(row) == {
                 'old_sha256', 'new_sha256', 'binary_sha256', 'notary_submission_id',
                 'notary_status', 'codesign_verified', 'hardened_runtime',
-                'timestamp_requested', 'spctl_accepted'
+                'timestamp_requested', 'spctl_accepted', 'team_id'
             }, 'invalid stage A assessment')
             require(row['old_sha256'] == old[name] and row['notary_status'] == 'Accepted'
                     and all(row[key] is True for key in ('codesign_verified', 'hardened_runtime',
                                                         'timestamp_requested', 'spctl_accepted'))
                     and isinstance(row['notary_submission_id'], str)
                     and re.fullmatch(r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', row['notary_submission_id'])
+                    and isinstance(row['team_id'], str) and re.fullmatch('[A-Z0-9]{10}', row['team_id'])
                     and all(isinstance(row[key], str) and re.fullmatch('[0-9a-f]{64}', row[key])
                             for key in ('new_sha256', 'binary_sha256')),
                     'stage A assessment was not accepted')
@@ -639,8 +640,15 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
                 with archive.extractfile(members[0]) as binary:
                     require(hashlib.file_digest(binary, 'sha256').hexdigest() == row['binary_sha256'],
                             'stage A binary digest mismatch')
+                    try:
+                        team = notary.macho_signature(binary, members[0].size, platform.split('_')[1])
+                    except notary.Refused:
+                        raise Refused('stage A Mach-O signature metadata refused') from None
+                    require(team == row['team_id'], 'stage A Mach-O signing team mismatch')
         else:
             require(digest(directory / name) == old[name], 'non-Darwin asset changed after CI')
+    require(record['darwin']['amd64']['team_id'] == record['darwin']['arm64']['team_id'],
+            'stage A signing teams differ')
     return record
 
 
@@ -759,7 +767,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             apple_receipt_from(directory, tag, source, release['id'], receipt)
             replace_notarized_assets(runner, release, initial, directory, tag)
             print('Apple-only stage complete. Draft retained for manifest signing on the release machine.')
-            print('Stage A receipt SHA256: ' + digest(directory / APPLE_RECEIPT))
+            print('STAGE_A_SHA256=' + digest(directory / APPLE_RECEIPT))
             return
         signature = directory / 'checksums.txt.sig'
         require(not publish or signature.exists(), 'signed manifest is required for publication')

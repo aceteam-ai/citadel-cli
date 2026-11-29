@@ -20,13 +20,15 @@ def load(name):
 
 notary = load('notarize_draft')
 release = load('release_draft')
+signed_macho = load('test_release_macho_signature').signed_macho
 TAG = 'v2.242.0'
 
 
 class AppleCommands:
-    def __init__(self, status='Accepted'):
+    def __init__(self, status='Accepted', arch='arm64'):
         self.calls = []
         self.status = status
+        self.arch = arch
 
     def run(self, argv, *, timeout=60):
         self.calls.append(argv)
@@ -35,8 +37,7 @@ class AppleCommands:
         if argv[:2] == ['security', 'find-identity']:
             return '  1) ' + 'A' * 40 + ' "Developer ID Application: Example"\n'
         if argv[:2] == ['codesign', '--force']:
-            with pathlib.Path(argv[-1]).open('ab') as binary:
-                binary.write(b'SIGNED')
+            pathlib.Path(argv[-1]).write_bytes(signed_macho(self.arch))
         if argv[:3] == ['xcrun', 'notarytool', 'submit']:
             return '{"status":"' + self.status + '","id":"11111111-2222-3333-4444-555555555555"}'
         return ''
@@ -146,9 +147,10 @@ class NotaryTests(unittest.TestCase):
             self._archive(path, 'citadel', b'UNSIGNED')
             runner = AppleCommands()
             keychain, identity = notary.login_identity(runner)
-            notary.notarize_archive(runner, path, 'citadel-notary', keychain, identity)
+            record = notary.notarize_archive(runner, path, 'citadel-notary', keychain, identity)
+            self.assertEqual(record['team_id'], 'TESTTEAM01')
             with tarfile.open(path) as archive:
-                self.assertEqual(archive.extractfile('citadel').read(), b'UNSIGNEDSIGNED')
+                self.assertEqual(archive.extractfile('citadel').read(), signed_macho())
                 member = archive.getmember('citadel')
                 self.assertEqual((member.uid, member.gid, member.uname, member.gname, member.mtime),
                                  (0, 0, '', '', 0))
@@ -168,6 +170,16 @@ class NotaryTests(unittest.TestCase):
                     runner, path, 'citadel-notary', '/login.keychain-db', 'A' * 40
                 )
             self.assertEqual(path.read_bytes(), original)
+
+    def test_accepted_amd64_submission_records_parsed_team(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / f'citadel_{TAG}_darwin_amd64.tar.gz'
+            self._archive(path, 'citadel', b'UNSIGNED')
+            runner = AppleCommands(arch='amd64')
+            record = notary.notarize_archive(runner, path, 'citadel-notary', '/login.keychain-db', 'A' * 40)
+            self.assertEqual(record['team_id'], 'TESTTEAM01')
+            with tarfile.open(path) as archive:
+                self.assertEqual(archive.extractfile('citadel').read(), signed_macho('amd64'))
 
     def test_unexpected_tar_member_is_refused_before_apple_command(self):
         with tempfile.TemporaryDirectory() as root:

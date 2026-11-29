@@ -48,10 +48,13 @@ is intentionally not valid for the transformed Darwin assets until Stage B.
 The script neither reads an Ed25519 key nor creates a manifest signature.
 
 The bounded, versioned receipt binds the release ID, tag and CI source commit,
-all six original digests, both new Darwin archive/binary digests, accepted notary
-submission IDs and the successful code-signature/Gatekeeper checks. It contains
+all six original digests, both new Darwin archive/binary digests, the signing
+team ID, accepted notary submission IDs and successful code-signature/Gatekeeper checks. It contains
 no keychain path, identity subject, credential, or raw tool output. The command
-prints the receipt's SHA256 only after verifying the remote upload.
+prints the receipt's SHA256 only after verifying the remote upload. Its final
+stdout line is `STAGE_A_SHA256=<64 lowercase hex characters>` for a
+machine-readable handoff. Consumers must also require a successful command exit;
+they must not derive the expected digest from an editable draft asset.
 
 Transfer that digest directly from the Stage A operator to the release-machine
 operator through a trusted channel. Do not obtain the expected digest from the
@@ -68,7 +71,11 @@ scripts/release.sh --sign-draft vX.Y.Z
 
 Stage B verifies the CI provenance again, requires the pinned receipt digest
 before key use, checks its closed metadata and archive/binary digests, and
-confirms that the other four archives still match CI. It reconstructs and
+confirms that the other four archives still match CI. A pure Linux-compatible
+parser independently checks both thin Mach-O headers, the CMS-signature slot's
+presence, non-ad-hoc/hardened-runtime CodeDirectories and matching team IDs in
+the primary and any alternate directories. The parsed team must match the
+pinned receipt and be the same for both architectures. It reconstructs and
 checks the original CI manifest from the recorded original digests, then
 regenerates all six current checksum entries, signs with the offline Ed25519
 key and verifies the signature. It replaces only `checksums.txt`, uploads
@@ -76,6 +83,19 @@ key and verifies the signature. It replaces only `checksums.txt`, uploads
 draft again. No Apple tool or Apple credential is used on this machine.
 Recorded Apple outcomes are checked as the pinned operator's attestation;
 Stage B does not claim to repeat Apple's native verification on another OS.
+The parser does not authenticate CMS, certificate trust, code-page hashes,
+timestamps or notarization tickets. These remain the native Apple stage's
+responsibility, bound by the independently transferred receipt digest.
+
+The parser accepts only the expected little-endian, thin 64-bit executables,
+bounded command tables (1 MiB/4096 commands), bounded signing containers
+(16 MiB/64 slots) and supported CodeDirectory versions. Missing or overlapping
+blobs, duplicate signature commands/slots, invalid offsets/hash layouts,
+unsupported scatter layouts, malformed team IDs and inconsistent directories
+refuse before manifest-key use. It never executes a binary or invokes Apple
+tools. Layout references are the upstream
+[Mach-O header](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h)
+and [signing structures](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/cs_blobs.h).
 
 Keep that same digest set for verification retries and the separate publication
 command. A modified receipt refuses even if the manifest was already signed.
