@@ -191,6 +191,7 @@ const (
 // JobTypeFileReadRangeV1 is the bounded binary range contract for large files.
 const JobTypeFileReadRangeV1 = "FILE_READ_BYTES_RANGE_V1"
 const JobTypeFileReadRangeV2 = "FILE_READ_BYTES_RANGE_V2"
+const JobTypeSynthesizeSpeechStream = "SYNTHESIZE_SPEECH_STREAM" // Stream framed voice-clone audio for a live turn.
 
 // Common job types used across sources.
 //
@@ -338,6 +339,7 @@ var allKnownJobTypes = []string{
 	JobTypeCobrowseSession,
 	JobTypeTranscribeAudio,
 	JobTypeSynthesizeSpeech,
+	JobTypeSynthesizeSpeechStream,
 	JobTypeMediaGenerate,
 	JobTypeAgentUpdate,
 	JobTypeWorkerControl,
