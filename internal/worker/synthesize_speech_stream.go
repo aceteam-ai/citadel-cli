@@ -177,8 +177,9 @@ func (h *synthesizeSpeechStreamHandler) Execute(ctx context.Context, job *Job, s
 		"chunk_count":    chunkCount,
 		"audio_format":   format,
 		"receipt": map[string]any{
-			"ttfa_ms": firstAudio.Sub(started).Milliseconds(),
-			"rtf":     synthesisTime.Seconds() / audioDuration,
+			"ttfa_ms":                   firstAudio.Sub(started).Milliseconds(),
+			"rtf":                       synthesisTime.Seconds() / audioDuration,
+			"max_inter_sentence_gap_ms": 0,
 		},
 	}}, nil
 }
@@ -189,18 +190,27 @@ func speechStreamPCM(wav []byte) ([]byte, error) {
 	if len(wav) < 12 || string(wav[:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
 		return nil, errors.New("speech stream sidecar returned invalid WAV")
 	}
-	if int(binary.LittleEndian.Uint32(wav[4:8]))+8 > len(wav) {
+	riffEnd := uint64(binary.LittleEndian.Uint32(wav[4:8])) + 8
+	if riffEnd > uint64(len(wav)) {
 		return nil, errors.New("speech stream sidecar returned truncated WAV")
+	}
+	if riffEnd < 12 {
+		return nil, errors.New("speech stream sidecar returned invalid WAV")
 	}
 	validFormat := false
 	var audio []byte
-	for pos := 12; pos+8 <= len(wav); {
-		size := int(binary.LittleEndian.Uint32(wav[pos+4 : pos+8]))
+	for pos := 12; pos < int(riffEnd); {
+		if int(riffEnd)-pos < 8 {
+			return nil, errors.New("speech stream sidecar returned incomplete WAV chunk header")
+		}
+		size := uint64(binary.LittleEndian.Uint32(wav[pos+4 : pos+8]))
 		start := pos + 8
-		if size < 0 || size > len(wav)-start {
+		chunkEnd := uint64(start) + size
+		paddedEnd := chunkEnd + (size & 1)
+		if paddedEnd > riffEnd {
 			return nil, errors.New("speech stream sidecar returned truncated WAV chunk")
 		}
-		chunk := wav[start : start+size]
+		chunk := wav[start:int(chunkEnd)]
 		switch string(wav[pos : pos+4]) {
 		case "fmt ":
 			validFormat = len(chunk) >= 16 && binary.LittleEndian.Uint16(chunk[:2]) == 1 &&
@@ -209,7 +219,7 @@ func speechStreamPCM(wav []byte) ([]byte, error) {
 		case "data":
 			audio = chunk
 		}
-		pos = start + size + (size & 1)
+		pos = int(paddedEnd)
 	}
 	if !validFormat || len(audio) == 0 || len(audio)%2 != 0 {
 		return nil, errors.New("speech stream sidecar returned unsupported WAV audio")

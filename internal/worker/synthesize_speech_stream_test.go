@@ -133,6 +133,9 @@ func TestSynthesizeSpeechStreamFrames(t *testing.T) {
 			if receipt["ttfa_ms"] == nil || receipt["rtf"] == nil {
 				t.Errorf("missing receipt: %#v", receipt)
 			}
+			if gap, ok := receipt["max_inter_sentence_gap_ms"].(int); !ok || gap != 0 {
+				t.Errorf("single-sentence gap = %#v, want zero", receipt["max_inter_sentence_gap_ms"])
+			}
 		})
 	}
 }
@@ -224,6 +227,41 @@ func TestSynthesizeSpeechStreamRejectsMalformedWAV(t *testing.T) {
 	result, err := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{BaseURL: srv.URL}).Execute(context.Background(), speechTestJob(streamPCM24K), writer)
 	if err == nil || result.Status != JobStatusTerminalFailure || len(writer.chunks) != 0 {
 		t.Fatalf("malformed audio result=%+v err=%v chunks=%d", result, err, len(writer.chunks))
+	}
+}
+
+func TestSynthesizeSpeechStreamRejectsInvalidRIFFLength(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size func([]byte) uint32
+	}{
+		{name: "undersized", size: func([]byte) uint32 { return 4 }},
+		{name: "incomplete chunk header", size: func([]byte) uint32 { return 32 }},
+		{name: "oversized", size: func(wav []byte) uint32 { return uint32(len(wav) - 7) }},
+		{name: "partial data chunk", size: func(wav []byte) uint32 { return uint32(len(wav) - 9) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wav := speechTestWAV(480)
+			binary.LittleEndian.PutUint32(wav[4:8], tc.size(wav))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(wav)
+			}))
+			defer srv.Close()
+			writer := &speechChunkWriter{failAt: -1}
+			result, err := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{BaseURL: srv.URL}).Execute(context.Background(), speechTestJob(streamPCM24K), writer)
+			if err == nil || result.Status != JobStatusTerminalFailure || len(writer.chunks) != 0 {
+				t.Fatalf("invalid RIFF result=%+v err=%v chunks=%d", result, err, len(writer.chunks))
+			}
+		})
+	}
+}
+
+func TestSpeechStreamPCMRejectsMissingChunkPadding(t *testing.T) {
+	wav := speechTestWAV(480)
+	wav = append(wav, []byte{'J', 'U', 'N', 'K', 1, 0, 0, 0, 42}...)
+	binary.LittleEndian.PutUint32(wav[4:8], uint32(len(wav)-8))
+	if _, err := speechStreamPCM(wav); err == nil {
+		t.Fatal("accepted odd-length chunk without its pad byte")
 	}
 }
 
