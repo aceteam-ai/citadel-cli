@@ -252,6 +252,29 @@ operator-owned requirement.
 The wrong-peer engine-binding fixture also fails if its actual peer-PID guard
 is removed. Both negative controls are restored before final verification.
 
+## Shared read transport fixtures
+
+In-memory duplex connections now exercise the actual client, framed codec,
+holder server and request dispatcher together, with serialized synthetic holder
+state. Both host and container custody record shapes are covered. The fixture
+does not open a socket, authenticate a native peer, start the complete holder
+runtime or prove either backend's custody.
+
+The round trips preserve input debt after queued text containing Enter and a
+later empty redraw. Explicit screen text remains separate from legacy status,
+hello, input metadata and intent events. Read operations do not change the
+controller or add terminal input. The same existing connection rechecks local
+read policy, incarnation and current observation boundaries. A client bound to
+an old hello rejects new-generation screen and input samples; a fresh handshake
+can read the new child. Partial/queued/deferred output, control handoff, stop,
+quarantine, storage failure and observer retirement yield no screen and unknown
+metadata rather than stale text. Local readonly policy retains read access.
+
+Removing the actual request-dispatch hook makes the round-trip fixtures fail.
+Removing its per-read local policy check also makes the denied-policy fixture
+fail. Both negative controls are restored. These are shared protocol regressions,
+not native transport, vendor-layout, producer-admission or submission acceptance.
+
 ## Dependency boundary
 
 The renderer is pinned to upstream
