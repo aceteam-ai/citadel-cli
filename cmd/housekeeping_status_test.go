@@ -1,0 +1,78 @@
+package cmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/housekeeping"
+	"github.com/spf13/cobra"
+)
+
+func TestHousekeepingStatusFromRootHasNoNodeStartupOrWrites(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("native private journal reader is unsupported")
+	}
+	prior := nodeConfigDirFn
+	nodeConfigDirFn = func() string { t.Fatal("status reached node configuration"); return "" }
+	t.Cleanup(func() { nodeConfigDirFn = prior })
+	t.Setenv(envProfile, "")
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	command := &cobra.Command{Use: "citadel", PersistentPreRun: rootCmd.PersistentPreRun}
+	command.AddCommand(newHousekeepingCommand(time.Now))
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"housekeeping", "status", "--journal-dir", dir})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var status housekeeping.JournalStatus
+	if err := json.Unmarshal(output.Bytes(), &status); err != nil || status.State != "uninitialized" || status.CleanupEnabled || status.Source != "journal_entry_metadata_only" {
+		t.Fatalf("status: %+v %v", status, err)
+	}
+	if strings.Contains(output.String(), dir) {
+		t.Fatal("status contains selected path")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatal("status created entries", err)
+	}
+}
+
+func TestHousekeepingStatusNeedsExplicitSelectionAndHidesFailures(t *testing.T) {
+	for _, args := range [][]string{{"status"}, {"status", "--journal-dir", "private-relative-path"}, {"status", "extra"}} {
+		command := newHousekeepingCommand(time.Now)
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(&output)
+		command.SetArgs(args)
+		if err := command.Execute(); err == nil || strings.Contains(err.Error(), "private-relative-path") || strings.Contains(output.String(), "private-relative-path") {
+			t.Fatal("missing/invalid selection accepted or reflected", err)
+		}
+	}
+}
+
+func TestHousekeepingStatusOutputFailureIsSanitized(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("native private journal reader is unsupported")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	command := newHousekeepingCommand(time.Now)
+	command.SetArgs([]string{"status", "--journal-dir", dir})
+	command.SetOut(housekeepingFailWriter{})
+	command.SetErr(new(bytes.Buffer))
+	if err := command.Execute(); err == nil || err.Error() != "housekeeping_output_failed" {
+		t.Fatal(err)
+	}
+}
