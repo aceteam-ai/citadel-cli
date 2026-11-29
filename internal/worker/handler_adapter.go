@@ -682,7 +682,7 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		h.refusal = func() *jobs.ShellRefusal { return refusals.RefusalFor(jobType) }
 		result[i] = h
 	}
-	return append(result, refusals)
+	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}), refusals)
 }
 
 // newMeetingJoinHandler wires opts.MeetingProfileDir into the handler so a
