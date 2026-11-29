@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
 	"github.com/spf13/cobra"
@@ -50,6 +51,36 @@ func (f *declaredFakeLifecycle) Stop(_ context.Context, name string) (declaredse
 
 func (f *declaredFakeLifecycle) Restart(_ context.Context, name string) (declaredsession.ManagedStatus, error) {
 	return f.result("restart", name)
+}
+
+type declaredInputStatusFixture struct{ declaredFakeLifecycle }
+
+func (f *declaredInputStatusFixture) Status(_ context.Context, name string) (declaredsession.ManagedStatus, error) {
+	at := time.Unix(1, 0).UTC()
+	return declaredsession.ManagedStatus{Name: name, Classification: "running", InputState: "draft", DraftSince: &at, LastControllerInput: &at, InputObservedAt: &at, UnconfirmedInputBytes: 4}, nil
+}
+
+func TestDeclaredInputStatusMetadataPreservesLocalOnlyStartup(t *testing.T) {
+	dir := declaredCommandTempDir(t)
+	rootCalls, closes := 0, 0
+	root := &cobra.Command{Use: "fixture", PersistentPreRun: func(*cobra.Command, []string) { rootCalls++ }}
+	root.AddCommand(newDeclaredSessionsCommand(func(selected string) (declaredLifecycle, func() error, error) {
+		if selected != dir {
+			t.Fatal("input status changed explicit local selection")
+		}
+		return &declaredInputStatusFixture{}, func() error { closes++; return nil }, nil
+	}))
+	var output bytes.Buffer
+	root.SetOut(&output)
+	root.SetErr(new(bytes.Buffer))
+	root.SetArgs([]string{"sessions", "--node-config-dir", dir, "status", "fixture"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var result declaredsession.ManagedStatus
+	if json.Unmarshal(output.Bytes(), &result) != nil || result.InputState != "draft" || result.DraftSince == nil || result.InputObservedAt == nil || result.UnconfirmedInputBytes != 4 || rootCalls != 0 || closes != 1 {
+		t.Fatal("local status lost metadata or invoked nonlocal startup")
+	}
 }
 
 func TestDeclaredLifecycleLocalOnly(t *testing.T) {

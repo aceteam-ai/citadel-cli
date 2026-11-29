@@ -2,9 +2,9 @@
 
 Refs #1656 and #1442. This branch is **WIP**, not a completed holder feature or
 native acceptance. The holder now owns a generation input ledger separately
-from the shadow renderer for supported harnesses. There is no socket operation,
-status projection, command or wake path that exposes or authorizes action from
-its observations.
+from the shadow renderer for supported harnesses. Explicit host-declared status
+reads now expose live metadata only. There is no raw-screen command or wake path,
+and an observation never authorizes input.
 
 ## Current component
 
@@ -116,6 +116,31 @@ its observations.
   Client frames cannot supply these metadata fields. Existing protocol version,
   peer checks, role grants and readonly refusals are unchanged.
 
+## Live metadata status
+
+The separate optional `input_status` operation returns input state, draft/input
+timing, unconfirmed byte count, sample time and its incarnation/generation. It
+has no screen-text field. Existing v2 `hello`, `status` and persisted `State`
+representations stay unchanged for older strict clients. The holder requires
+the current incarnation and an interactive or readonly local attach policy;
+existing local transport peer admission still applies.
+
+Only explicit host-declared status/inventory reads probe the operation, after
+the ordinary live scope, peer and holder identity checks succeed. Lifecycle and
+readiness observations keep their existing exchange. The optional probe has a
+one-second deadline. Older holders may refuse or close; missing, stale,
+misbound or invalid metadata becomes `input_state: unknown`, not a new holder
+liveness failure. Draft timing is never reconstructed from a saved file.
+Recognized empty layout is still not positive native idle or submit evidence.
+Container-manager status parity and the explicit bounded local screen CLI are
+unfinished.
+
+Synthetic/in-memory tests exercise holder policy, strict request/reply fields,
+sample freshness, generation binding and absence of raw text or persisted live
+evidence. The actual manager and CLI fixture paths are covered without a native
+process, terminal or socket. Removing the manager projection makes its
+regression fail; the restored selection passes repeated race runs.
+
 ## Dependency boundary
 
 The renderer is pinned to upstream
@@ -140,10 +165,10 @@ wrapper limits do not claim that the entire emulator uses only 8 KiB of memory.
    write outcomes. No terminal response wait or raw input persistence
    belongs in the actor's metadata audit. Keep existing record backpressure and
    never replay an ambiguous append as if it had failed without an effect.
-4. Add live-only input state and draft timing to status without turning a saved
-   state file into current input authority. Review protocol compatibility before
-   extending the strict frame decoder. Add the explicit local screen operation
-   and CLI, preserving peer, incarnation, scope and attach-policy checks.
+4. Finish container-manager live status parity and the explicit local screen
+   operation/CLI, preserving peer, incarnation, scope and attach-policy checks.
+   Host-declared metadata-only status is implemented; neither saved state nor
+   an empty-looking screen becomes current input authority.
 5. Add holder/transport/CLI fixture coverage and native canary acceptance. Current
    tests do not prove that a real harness's redraw is idle, or that its inputs
    have been submitted. The issue stays open until its acceptance is satisfied.

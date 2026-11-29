@@ -267,6 +267,17 @@ func (h *holder) request(request holderRequest) {
 		request.reply <- holderReply{frame: f}
 		return
 	}
+	if request.frame.Op == "input_status" {
+		if request.frame.Incarnation != h.state.Incarnation || !oneOf(h.declaration.Attach.Local, "interactive", "readonly") {
+			request.reply <- holderReply{err: ErrRole}
+			return
+		}
+		observation := h.inputStatus()
+		f := frame("input_status")
+		f.InputObservation = &observation
+		request.reply <- holderReply{frame: f}
+		return
+	}
 	if request.frame.Incarnation != h.state.Incarnation || h.quarantined {
 		request.reply <- holderReply{err: ErrConflict}
 		return
