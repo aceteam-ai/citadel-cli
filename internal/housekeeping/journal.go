@@ -12,12 +12,18 @@ import (
 )
 
 var (
-	ErrJournalInput  = errors.New("housekeeping_journal_input_invalid")
-	ErrJournalBusy   = errors.New("housekeeping_journal_busy")
-	ErrJournalHeld   = errors.New("housekeeping_journal_unsettled")
-	ErrJournalIO     = errors.New("housekeeping_journal_io_failed")
-	ErrJournalClosed = errors.New("housekeeping_journal_closed")
+	ErrJournalInput       = errors.New("housekeeping_journal_input_invalid")
+	ErrJournalBusy        = errors.New("housekeeping_journal_busy")
+	ErrJournalHeld        = errors.New("housekeeping_journal_unsettled")
+	ErrJournalIO          = errors.New("housekeeping_journal_io_failed")
+	ErrJournalClosed      = errors.New("housekeeping_journal_closed")
+	ErrJournalFull        = errors.New("housekeeping_journal_capacity_reached")
+	ErrJournalUnsupported = errors.New("housekeeping_journal_platform_unsupported")
 )
+
+// maxJournalReceipts bounds growth from this writer. Exhaustion requires
+// separately reviewed operator maintenance, never automatic receipt deletion.
+const maxJournalReceipts = 256
 
 // CleanupRecord contains aliases and measured allocation only, never paths or
 // command output. FreedBytes must not be populated with logical-size estimates.
@@ -27,7 +33,7 @@ type CleanupRecord struct {
 	TargetID   string    `json:"target_id"`
 	Kind       string    `json:"kind"`
 	StartedAt  time.Time `json:"started_at"`
-	SettledAt  time.Time `json:"settled_at,omitempty"`
+	SettledAt  time.Time `json:"settled_at,omitzero"`
 	Outcome    string    `json:"outcome"`
 	FreedBytes uint64    `json:"freed_bytes"`
 }
@@ -74,6 +80,9 @@ func BeginCleanup(root *os.Root, now time.Time, id, kind string) (*CleanupRun, e
 		}
 		return nil, ErrJournalIO
 	}
+	if err := journalCapacity(root); err != nil {
+		return nil, err
+	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, ErrJournalIO
@@ -84,6 +93,32 @@ func BeginCleanup(root *os.Root, now time.Time, id, kind string) (*CleanupRun, e
 	}
 	ok = true
 	return run, nil
+}
+
+// All entries except the verified lock consume capacity, even unknown ones.
+// Read a bounded number of names without opening receipts or following links.
+// The process lock and exclusive-root contract serialize this reservation with
+// settlement, which can create exactly one terminal receipt for this run.
+func journalCapacity(root *os.Root) error {
+	f, err := root.Open(".")
+	if err != nil {
+		return ErrJournalIO
+	}
+	names, readErr := f.Readdirnames(maxJournalReceipts + 2)
+	closeErr := f.Close()
+	if (readErr != nil && readErr != io.EOF) || closeErr != nil {
+		return ErrJournalIO
+	}
+	count := 0
+	for _, name := range names {
+		if name != "journal.lock" {
+			count++
+		}
+	}
+	if count >= maxJournalReceipts {
+		return ErrJournalFull
+	}
+	return nil
 }
 
 func journalKind(kind string) bool {

@@ -5,6 +5,7 @@ package housekeeping
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,6 +55,10 @@ func TestCleanupJournalSettlesBeforeReentry(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = run.Close() })
 	pending := readCleanupRecord(t, root, "pending.json")
+	data, err := root.ReadFile("pending.json")
+	if err != nil || strings.Contains(string(data), `"settled_at"`) {
+		t.Fatal("pending receipt includes a settlement timestamp", err)
+	}
 	if pending.Outcome != "pending" || pending.FreedBytes != 0 || pending.RunID == "" || !pending.SettledAt.IsZero() {
 		t.Fatal(pending)
 	}
@@ -86,6 +91,86 @@ func TestCleanupJournalSettlesBeforeReentry(t *testing.T) {
 	}
 	if err := run.Settle(now, 0); err != ErrJournalClosed {
 		t.Fatal("old run settled next owner", err)
+	}
+}
+
+func TestCleanupJournalCapacityBeforePendingCreation(t *testing.T) {
+	if maxJournalReceipts != 256 {
+		t.Fatal("receipt capacity changed without updating acceptance")
+	}
+	root, now := journalFixture(t)
+	// Unknown entries consume capacity without being read, adopted or removed.
+	// Preserve arbitrary bytes, rather than pretending these are valid receipts.
+	for i := range maxJournalReceipts - 1 {
+		if err := root.WriteFile(fmt.Sprintf("prior-%03d.json", i), []byte("preserve"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run, err := BeginCleanup(root, now, "cache-a", "uv_cache")
+	if err != nil {
+		t.Fatal("last capacity slot refused", err)
+	}
+	t.Cleanup(func() { _ = run.Close() })
+	if err := run.Settle(now.Add(time.Second), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if next, err := BeginCleanup(root, now, "cache-b", "uv_cache"); next != nil || err != ErrJournalFull {
+			if next != nil {
+				_ = next.Close()
+			}
+			t.Fatal("full journal admitted a new pending run", err)
+		}
+	}
+	if _, err := root.Lstat("pending.json"); !os.IsNotExist(err) {
+		t.Fatal("capacity refusal created a pending marker", err)
+	}
+	for i := range maxJournalReceipts - 1 {
+		data, err := root.ReadFile(fmt.Sprintf("prior-%03d.json", i))
+		if err != nil || string(data) != "preserve" {
+			t.Fatal("capacity handling changed an existing entry", err)
+		}
+	}
+	final := readCleanupRecord(t, root, "run-"+run.record.RunID+".json")
+	if final.Outcome != "completed" || !final.SettledAt.Equal(now.Add(time.Second)) {
+		t.Fatal("last receipt lost", final)
+	}
+}
+
+func TestCleanupJournalCapacityNeverClearsInterruptedHold(t *testing.T) {
+	root, now := journalFixture(t)
+	for i := range maxJournalReceipts + 10 {
+		if err := root.WriteFile(fmt.Sprintf("prior-%03d.json", i), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := root.WriteFile("pending.json", []byte("uncertain"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if run, err := BeginCleanup(root, now, "cache-a", "uv_cache"); run != nil || err != ErrJournalHeld {
+		t.Fatal("capacity obscured interrupted-run hold", err)
+	}
+	data, err := root.ReadFile("pending.json")
+	if err != nil || string(data) != "uncertain" {
+		t.Fatal("capacity handling changed interrupted evidence", err)
+	}
+}
+
+func TestCleanupJournalCapacityCountsSpecialEntriesWithoutOpening(t *testing.T) {
+	root, now := journalFixture(t)
+	for i := range maxJournalReceipts {
+		if err := syscall.Mkfifo(filepath.Join(root.Name(), fmt.Sprintf("prior-%03d", i)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if run, err := BeginCleanup(root, now, "cache-a", "uv_cache"); run != nil || err != ErrJournalFull {
+		t.Fatal("special entries not charged to capacity", err)
+	}
+	if _, err := root.Lstat("pending.json"); !os.IsNotExist(err) {
+		t.Fatal("capacity refusal wrote marker", err)
 	}
 }
 
