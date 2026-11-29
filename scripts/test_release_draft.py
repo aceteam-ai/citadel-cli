@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -534,6 +535,42 @@ class ReleaseDraftTests(unittest.TestCase):
                 else ['citadel']
             )
             self.assertEqual(self.fake.packaged[name], expected)
+
+        builds = [
+            v for k, v in self.fake.calls
+            if k == 'run' and v[:2] == ['go', 'build']
+        ]
+        self.assertEqual(len(builds), 8)
+        for command in builds:
+            self.assertEqual(command.count('-tags=ts_omit_peerapiserver'), 1)
+
+    def test_all_packaged_cli_build_paths_select_the_same_mesh_features(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        for filename in (
+            'build.sh', 'build.ps1', 'scripts/release.sh',
+            'desktop/scripts/stage-sidecar.sh',
+        ):
+            text = (root / filename).read_text().replace('\\\n', ' ')
+            commands = []
+            for line in text.splitlines():
+                if 'go build' not in line:
+                    continue
+                tokens = shlex.split(line, comments=True)
+                if tokens[-1:] == ['./cmd/citadel'] and any(
+                    tokens[i:i + 2] == ['go', 'build'] for i in range(len(tokens) - 1)
+                ):
+                    commands.append(tokens)
+            self.assertEqual(len(commands), 1, filename)
+            self.assertEqual(
+                commands[0].count('-tags=ts_omit_peerapiserver'), 1, filename
+            )
+
+    def test_nix_package_selects_the_packaged_mesh_tag(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        package = (root / 'flake.nix').read_text().split(
+            'packages.default = pkgs.buildGoModule {', 1
+        )[1]
+        self.assertIn('tags = [ "ts_omit_peerapiserver" ];', package)
 
     def test_ci_refuses_existing_release_red_checks_or_main_movement(self):
         candidate = {'candidate': True, 'tag': TAG}
