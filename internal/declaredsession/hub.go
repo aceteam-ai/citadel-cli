@@ -180,6 +180,7 @@ func (h *holder) acceptControl(result controlReady) {
 	}
 	h.controller = viewer.id
 	if h.terminal.enqueue(inputOperation{epoch: h.epoch, cols: viewer.cols, rows: viewer.rows}) {
+		h.screenResize(viewer.cols, viewer.rows)
 		h.cols, h.rows = viewer.cols, viewer.rows
 	}
 	role := frame("role")
@@ -237,7 +238,10 @@ func (h *holder) viewerOperation(request holderRequest) holderReply {
 			return holderReply{err: ErrBusy}
 		}
 		if request.frame.Op == "resize" {
+			h.screenResize(request.frame.Cols, request.frame.Rows)
 			h.cols, h.rows = request.frame.Cols, request.frame.Rows
+		} else {
+			h.screenInput(viewer.id, request.frame.Data)
 		}
 	default:
 		return holderReply{err: ErrProtocol}

@@ -1,9 +1,9 @@
 # Holder input and screen work
 
 Refs #1656 and #1442. This branch is **WIP**, not a completed holder feature or
-native acceptance. The current `holderScreen` is an actor-owned component with
-synthetic callers only. No holder, socket operation, status projection, command,
-service or wake path constructs it yet.
+native acceptance. The holder now constructs one actor-owned shadow model per
+supported child generation. There is no socket operation, status projection,
+command or wake path that exposes or authorizes action from its observations.
 
 ## Current component
 
@@ -23,8 +23,9 @@ service or wake path constructs it yet.
   keyed digest, not content. The in-memory history holds 64 records; it is **not**
   the durable input audit required by the issue. HMAC-SHA256 uses a supplied
   per-model ephemeral key so short inputs do not become reusable plain-hash
-  fingerprints. Production integration must generate a fresh key per model and
-  never persist or expose it. Tests supply deterministic synthetic keys.
+  fingerprints. The holder generates a fresh ephemeral key per child model,
+  never persists or exposes it, and clears the temporary key copy. Tests supply
+  deterministic synthetic keys.
 - A local controller connection is not proof of a human or a remote principal.
   Records deliberately do not make either assertion. Time reversal, sequence
   exhaustion or byte-counter overflow invalidates the model.
@@ -35,6 +36,33 @@ service or wake path constructs it yet.
 - Screen text is excluded from ordinary observation JSON and diagnostic
   formatting. A later explicit local-only screen operation needs its own
   bounded wire representation and existing peer/attach-policy checks.
+
+## Holder shadow integration
+
+- The model starts only after successful child setup, at the native initial
+  80x24 geometry rather than the previous viewer's dimensions. A failed spawn
+  cannot retain an earlier model. Unsupported harnesses do not allocate one.
+- Only current-generation output accepted past the existing console
+  backpressure boundary reaches the renderer. Deferred chunks do not advance
+  the model before their existing stream/console admission, or get fed twice
+  when retried. Queued/deferred output makes observations unknown.
+- Accepted controller input records in-memory queue admission only. Readonly
+  and full-queue refusals do not enter that accounting. Enqueue is not proof of
+  a human, a completed write or submission. Controller-transfer barriers,
+  lifecycle transitions, missing children, storage failures and EOF all prevent
+  current observations. Existing child control and console bytes are unchanged.
+- Applied-resize acknowledgements are not implemented yet. An admitted
+  nontrivial resize retires the model with `resize_unconfirmed`; its generation
+  stays unknown, even if the native resize subsequently succeeds. Same-size
+  repaint does not change renderer geometry. This limitation must be completed
+  before the feature is considered done.
+- Model failure invalidates only the observer and records a finite internal
+  reason; it does not turn unsupported terminal evidence into a child/process
+  storage failure. Cleanup, quarantine and every holder return retire the model
+  and its drain/key/metadata. A same-generation reset cannot clear uncertainty.
+- Input accounting still lives inside the bounded model, so retiring it also
+  retires that history. The complete durable ledger must be independent of
+  renderer availability and must cover unsupported layouts and later input.
 
 ## Dependency boundary
 
@@ -48,12 +76,13 @@ native rendering acceptance remain required for the selected dependency graph.
 
 ## Remaining #1656 implementation
 
-1. Integrate one model per child generation into the holder actor, including
-   output, resize, controller transfer, restart, failure and retirement paths.
+1. Complete applied-resize acknowledgement and renderer recovery without
+   inferring geometry from a queued request or erasing input uncertainty.
 2. Bind sender metadata to the actual local peer and existing controller epoch;
    do not accept caller claims of human or remote identity. Reconcile queued,
    partially written, cancelled and applied input without inventing submit proof.
-3. Persist bounded metadata-only input events with existing record backpressure.
+3. Separate the generation's input ledger from renderer availability and persist
+   bounded metadata-only input events with existing record backpressure.
    Handle audit failure before advertising complete input accounting; do not
    block the actor on a terminal response or discard existing console bytes.
 4. Add live-only input state and draft timing to status without turning a saved
