@@ -30,7 +30,9 @@
 
   function privacyDetail(detail) {
     // The doctor describes local mode, not a separately connected worker.
-    const local = detail.replace("Citadel makes no calls of its own", "Local mode makes no calls of its own");
+    const local = detail
+      .replace("Citadel makes no calls of its own", "Local mode makes no calls of its own")
+      .replace(", with background updates off", "; the co-browse browser's own updater is disabled");
     let updates = "Automatic update settings could not be verified.";
     if (autoUpdateState?.available === true && typeof autoUpdateState.enabled === "boolean") {
       updates = autoUpdateState.enabled === true

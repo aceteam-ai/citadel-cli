@@ -44,6 +44,8 @@ const privacy=()=>element("checks").children[1].textContent;
   assert.match(privacy(),/background worker communicates with AceTeam while it runs/);
   assert.match(privacy(),/Automatic updates are enabled in settings/);
   assert.match(privacy(),/running worker follows its update policy/);
+  assert.doesNotMatch(privacy(),/background updates off/);
+  assert.match(privacy(),/co-browse browser's own updater is disabled/);
   assert.doesNotMatch(privacy(),/Citadel makes no calls of its own/);
   assert.equal(element("checks").children[0].textContent,"Ready: Web browser. Synthetic browser");
   autoUpdate={available:true,enabled:false};
