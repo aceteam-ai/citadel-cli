@@ -19,7 +19,7 @@ func modelFrame(draft string) string {
 func screenFixture(t *testing.T, harness string) *holderScreen {
 	t.Helper()
 	key := [32]byte{1, 2, 3}
-	m, err := newHolderScreen(harness, 80, 12, key)
+	m, err := testScreenWithKey(t, harness, 80, 12, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,6 +29,16 @@ func screenFixture(t *testing.T, harness string) *holderScreen {
 		}
 	})
 	return m
+}
+
+func testScreenWithKey(t *testing.T, harness string, cols, rows int, key [32]byte) (*holderScreen, error) {
+	t.Helper()
+	ledger, err := newInputLedger(key)
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(ledger.close)
+	return newHolderScreenWithLedger(harness, cols, rows, ledger)
 }
 
 func TestScreenModelEmulatesRepaintAndSplitUTF8(t *testing.T) {
@@ -119,7 +129,7 @@ func TestScreenModelInputMetadataIsKeyedBoundedAndNeverClearedByEnter(t *testing
 	if strings.Contains(string(raw), modelRule) || strings.Contains(string(raw), "Text") {
 		t.Fatal("screen text leaked through status JSON")
 	}
-	other, err := newHolderScreen("codex", 80, 12, [32]byte{9})
+	other, err := testScreenWithKey(t, "codex", 80, 12, [32]byte{9})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,6 +189,35 @@ func TestScreenModelKnownModesDoNotInvalidateLayout(t *testing.T) {
 	}
 }
 
+func TestScreenModelBoundsRenderedBytesAndOmitsNonvisualMetadata(t *testing.T) {
+	t.Run("rendered bytes", func(t *testing.T) {
+		m := screenFixture(t, "codex")
+		// Cell count alone does not bound UTF-8 bytes in a combining cluster.
+		data := "A" + strings.Repeat("\u0301", maxScreenText/2+1)
+		if err := m.output([]byte(data)); err == nil || m.observe().InputState != "unknown" {
+			t.Fatal("oversize rendered bytes retained a usable model")
+		}
+	})
+	t.Run("nonvisual metadata", func(t *testing.T) {
+		m := screenFixture(t, "codex")
+		for i, data := range []string{"\x1b]0;fixture-title\a", "\x1b]7;fixture-directory\a", "\x1b]8;fixture-link;fixture-params\x1b\\", modelFrame(""), "\x1b]8;;\x1b\\"} {
+			if err := m.output([]byte(data)); err != nil {
+				t.Fatalf("nonvisual OSC part %d invalidated model: %v", i, err)
+			}
+		}
+		if m.observe().InputState != "empty" {
+			t.Fatal("nonvisual OSC changed recognized layout")
+		}
+		for y := 0; y < m.term.Height(); y++ {
+			for x := 0; x < m.term.Width(); x++ {
+				if cell := m.term.CellAt(x, y); cell != nil && (cell.Link.URL != "" || cell.Link.Params != "") {
+					t.Fatal("plain screen renderer retained hyperlink metadata")
+				}
+			}
+		}
+	})
+}
+
 func TestScreenModelDiscardsRepliesAndClosesDrain(t *testing.T) {
 	m := screenFixture(t, "codex")
 	if _, err := m.input(time.Now(), strings.Repeat("a", 32), []byte("private-fixture")); err != nil {
@@ -186,6 +225,7 @@ func TestScreenModelDiscardsRepliesAndClosesDrain(t *testing.T) {
 	}
 	// Retirement also clears the backing array, not only the slice header.
 	history := m.history
+	ledger := m.inputLedger
 	done := make(chan error, 1)
 	go func() { done <- m.output([]byte("\x1b[6n")) }()
 	select {
@@ -204,11 +244,15 @@ func TestScreenModelDiscardsRepliesAndClosesDrain(t *testing.T) {
 	default:
 		t.Fatal("drain still running")
 	}
-	if m.key != [32]byte{} || m.term != nil || m.parser != nil || m.observe().InputState != "unknown" {
+	if m.inputLedger != nil || m.term != nil || m.parser != nil || m.observe().InputState != "unknown" {
 		t.Fatal("closed model retained active state")
 	}
-	if len(m.history) != 0 || history[0] != (inputMetadata{}) || m.harness != "" || !m.lastInput.IsZero() || !m.draftSince.IsZero() || m.inputBytes != 0 || m.sequence != 0 {
-		t.Fatal("closed model retained input metadata")
+	if ledger.closed || ledger.key == [32]byte{} || len(ledger.history) != 1 {
+		t.Fatal("renderer retired its borrowed input ledger")
+	}
+	ledger.close() // generation owner retires accounting separately
+	if ledger.key != [32]byte{} || len(ledger.history) != 0 || history[0] != (inputMetadata{}) || m.harness != "" || !ledger.lastInput.IsZero() || !ledger.draftSince.IsZero() || ledger.inputBytes != 0 || ledger.sequence != 0 {
+		t.Fatal("retired generation retained input metadata")
 	}
 	if err := m.close(); err != nil {
 		t.Fatal("close not idempotent")

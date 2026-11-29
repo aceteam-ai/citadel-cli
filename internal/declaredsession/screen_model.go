@@ -1,9 +1,6 @@
 package declaredsession
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"strings"
@@ -16,24 +13,12 @@ import (
 )
 
 const (
-	maxScreenCols    = 160
-	maxScreenRows    = 64
-	maxScreenText    = 8 << 10
-	inputHistorySize = 64
+	maxScreenCols = 160
+	maxScreenRows = 64
+	maxScreenText = 8 << 10
 )
 
 var errScreenModel = errors.New("declared session screen unavailable")
-
-// inputMetadata contains no input text. Controller identifies a local holder
-// connection, not an attested human or remote principal. The keyed digest uses
-// a per-model ephemeral key, not a reusable fingerprint of short private input.
-type inputMetadata struct {
-	Sequence   uint64    `json:"sequence"`
-	At         time.Time `json:"at"`
-	Controller string    `json:"controller"`
-	Length     int       `json:"length"`
-	Digest     string    `json:"digest"`
-}
 
 // screenObservation is intentionally separate from persisted State/Event and
 // the wire protocol. This checkpoint does not export screen text through status.
@@ -51,27 +36,30 @@ type screenObservation struct {
 // close when the model is retired. No external logger, callbacks, clipboard or
 // action is installed. The bounded current screen is separate from console logs.
 type holderScreen struct {
+	*inputLedger // borrowed: only the holder retires generation accounting
 	term         *vt.Emulator
 	replyPipe    io.Closer
 	parser       *ansi.Parser
 	partialBytes int
 	drainDone    chan struct{}
 	harness      string
-	key          [32]byte
-	history      []inputMetadata
-	sequence     uint64
-	inputBytes   uint64
-	lastInput    time.Time
-	draftSince   time.Time
 	failed       bool
 	closed       bool
 }
 
-func newHolderScreen(harness string, cols, rows int, key [32]byte) (*holderScreen, error) {
-	if cols < 1 || cols > maxScreenCols || rows < 1 || rows > maxScreenRows || key == [32]byte{} {
+func newHolderScreenWithLedger(harness string, cols, rows int, ledger *inputLedger) (*holderScreen, error) {
+	if cols < 1 || cols > maxScreenCols || rows < 1 || rows > maxScreenRows || ledger == nil || ledger.closed || ledger.failed || ledger.key == [32]byte{} {
 		return nil, errScreenModel
 	}
 	t := vt.NewEmulator(cols, rows)
+	// Plain snapshots need no title, working-directory or hyperlink state.
+	// Override these finite nonvisual handlers without retaining their payloads.
+	for _, command := range []int{0, 1, 2, 7, 8} {
+		t.RegisterOscHandler(command, func([]byte) bool { return true })
+	}
+	// This pinned parser also dispatches the ESC form of ST after ending a
+	// string sequence. It terminates metadata; it has no screen side effect.
+	t.RegisterEscHandler('\\', func() bool { return true })
 	// The pinned revision retains only the current main and alternate buffers,
 	// not an unbounded scrollback history.
 	pipe, ok := t.InputPipe().(io.Closer)
@@ -79,7 +67,7 @@ func newHolderScreen(harness string, cols, rows int, key [32]byte) (*holderScree
 		_ = t.Close()
 		return nil, errScreenModel
 	}
-	m := &holderScreen{term: t, replyPipe: pipe, harness: harness, key: key, drainDone: make(chan struct{})}
+	m := &holderScreen{inputLedger: ledger, term: t, replyPipe: pipe, harness: harness, drainDone: make(chan struct{})}
 	m.parser = ansi.NewParser()
 	m.parser.SetDataSize(1) // parser state only, no duplicate OSC/string history
 	t.SetLogger(m)          // taint-only diagnostic sink; no formatting or logging
@@ -132,12 +120,9 @@ func (m *holderScreen) close() error {
 	termErr := m.term.Close()
 	m.term = nil
 	m.parser = nil
-	clear(m.key[:])
-	clear(m.history)
-	m.history = nil
+	m.inputLedger = nil // generation accounting outlives this renderer
 	m.harness = ""
-	m.partialBytes, m.sequence, m.inputBytes = 0, 0, 0
-	m.lastInput, m.draftSince = time.Time{}, time.Time{}
+	m.partialBytes = 0
 	if pipeErr != nil || termErr != nil {
 		return errScreenModel
 	}
@@ -168,7 +153,8 @@ func (m *holderScreen) output(data []byte) error {
 		m.failed = true
 		return errScreenModel
 	}
-	if m.failed {
+	if m.failed || len(m.term.String()) > maxScreenText {
+		m.failed = true // dimensions alone do not bound UTF-8 bytes per cell
 		return errScreenModel
 	}
 	return nil
@@ -186,40 +172,9 @@ func (m *holderScreen) resize(cols, rows int) error {
 	return nil
 }
 
-func (m *holderScreen) input(at time.Time, controller string, data []byte) (inputMetadata, error) {
-	if m == nil || m.closed || m.failed || at.IsZero() || at.Before(m.lastInput) || len(data) == 0 || len(data) > maxInputBytes || len(controller) != 32 || m.sequence == ^uint64(0) || ^uint64(0)-m.inputBytes < uint64(len(data)) {
-		if m != nil {
-			m.failed = true
-		}
-		return inputMetadata{}, errScreenModel
-	}
-	for _, ch := range controller {
-		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
-			m.failed = true
-			return inputMetadata{}, errScreenModel
-		}
-	}
-	m.sequence++
-	m.inputBytes += uint64(len(data))
-	m.lastInput = at.UTC()
-	if m.draftSince.IsZero() {
-		m.draftSince = m.lastInput
-	}
-	mac := hmac.New(sha256.New, m.key[:])
-	_, _ = mac.Write(data)
-	event := inputMetadata{Sequence: m.sequence, At: m.lastInput, Controller: controller, Length: len(data), Digest: "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil))}
-	if len(m.history) == inputHistorySize {
-		copy(m.history, m.history[1:])
-		m.history[len(m.history)-1] = event
-	} else {
-		m.history = append(m.history, event)
-	}
-	return event, nil
-}
-
 func (m *holderScreen) observe() screenObservation {
 	result := screenObservation{InputState: "unknown"}
-	if m == nil || m.closed || m.failed || m.parser.State() != parser.GroundState {
+	if m == nil || m.closed || m.failed || m.inputLedger == nil || m.inputLedger.closed || m.inputLedger.failed || m.parser.State() != parser.GroundState {
 		return result
 	}
 	select {
@@ -227,8 +182,7 @@ func (m *holderScreen) observe() screenObservation {
 		return result
 	default:
 	}
-	result.LastControllerInput, result.UnconfirmedInputBytes = m.lastInput, m.inputBytes
-	result.DraftSince = m.draftSince
+	result = m.inputLedger.observation()
 	text := m.term.String()
 	if len(text) > maxScreenText {
 		return result

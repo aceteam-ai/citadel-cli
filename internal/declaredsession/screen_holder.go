@@ -1,20 +1,14 @@
 package declaredsession
 
-import (
-	"crypto/rand"
-	"time"
-)
+import "time"
 
 // The holder owns these methods in its actor loop. Observation is live-only:
 // neither screen bytes nor model metadata are added to State, Hello or Event.
 // This integration is not wake authority or the durable input audit.
-func freshHolderScreen(harness string, cols, rows int) (*holderScreen, error) {
-	var key [32]byte
-	defer clear(key[:])
-	if _, err := rand.Read(key[:]); err != nil {
-		return nil, errScreenModel
-	}
-	return newHolderScreen(harness, cols, rows, key)
+func (h *holder) retireObservation(reason string) {
+	h.retireScreen(reason)
+	h.inputLedger.close()
+	h.inputLedger, h.inputChild = nil, 0
 }
 
 func (h *holder) retireScreen(reason string) {
@@ -32,6 +26,21 @@ func (h *holder) startScreen() {
 	}
 	h.screenAttempt = h.state.ChildGeneration
 	h.retireScreen("child_starting")
+	if h.inputChild != h.state.ChildGeneration || h.inputLedger == nil {
+		h.inputLedger.close()
+		h.inputLedger, h.inputChild = nil, h.state.ChildGeneration
+		if h.newInput == nil {
+			h.screenReason = "input_unavailable"
+			return
+		}
+		ledger, err := h.newInput()
+		if err != nil || ledger == nil || ledger.closed || ledger.failed || ledger.key == [32]byte{} {
+			ledger.close()
+			h.screenReason = "input_unavailable"
+			return
+		}
+		h.inputLedger = ledger
+	}
 	// Native children always start at 80x24. Holder/viewer dimensions may still
 	// describe the previous child, and are not initial renderer authority.
 	if !oneOf(h.declaration.Harness, "claude-code", "codex", "qwen", "ace-cli") {
@@ -42,10 +51,10 @@ func (h *holder) startScreen() {
 		h.screenReason = "model_unavailable"
 		return
 	}
-	model, err := h.newScreen(h.declaration.Harness, 80, 24)
-	if err != nil || model == nil {
-		// A factory may return a partially created model on failure. Retain no
-		// drain/key even then; this is not a child/process lifecycle failure.
+	model, err := h.newScreen(h.declaration.Harness, 80, 24, h.inputLedger)
+	if err != nil || model == nil || model.closed || model.failed || model.inputLedger != h.inputLedger {
+		// A factory may return a partial renderer on failure. Retain no renderer
+		// drain/reference then; the holder still owns the generation's ledger.
 		h.screen = model
 		h.retireScreen("model_unavailable")
 		return
@@ -54,8 +63,11 @@ func (h *holder) startScreen() {
 }
 
 func (h *holder) observeScreen() screenObservation {
-	if h.screen == nil || h.screenChild != h.state.ChildGeneration || h.child == nil || h.terminal == nil || h.state.Phase != "running" || h.cleaning || h.quarantined || h.stopRequested || h.controlPending || h.storageFailed || h.readEOF || h.outputPending != nil || len(h.parts) != 0 {
+	if h.inputLedger == nil || h.inputChild != h.state.ChildGeneration || h.child == nil || h.terminal == nil || h.state.Phase != "running" || h.cleaning || h.quarantined || h.stopRequested || h.controlPending || h.storageFailed || h.readEOF {
 		return screenObservation{InputState: "unknown"}
+	}
+	if h.screen == nil || h.screenChild != h.state.ChildGeneration || h.outputPending != nil || len(h.parts) != 0 {
+		return h.inputLedger.observation()
 	}
 	return h.screen.observe()
 }
@@ -69,19 +81,28 @@ func (h *holder) screenOutput(part outputPart) {
 	}
 }
 
-func (h *holder) screenInput(viewer string, data []byte) {
-	if h.screen == nil {
+func (h *holder) recordInput(viewer *holderViewer, data []byte) {
+	if h.inputLedger == nil {
 		return
 	}
-	if h.screenChild != h.state.ChildGeneration {
-		h.retireScreen("generation_mismatch")
+	if h.inputChild != h.state.ChildGeneration {
+		h.retireObservation("generation_mismatch")
 		return
+	}
+	if viewer == nil {
+		h.inputLedger.failed = true
+		h.retireScreen("input_unavailable")
+		return
+	}
+	origin := inputOrigin{Source: "unknown", Epoch: h.epoch, Generation: h.state.ChildGeneration}
+	if viewer.peerPID > 0 {
+		origin.Source, origin.PeerPID = "local_peer", viewer.peerPID
 	}
 	// Record queue admission, not proof of a human, completed terminal write or
 	// submit. Revoked/expired/partially applied writes keep uncertainty until a
 	// separately reviewed reconciliation path exists. Failed queue admissions
 	// never call this method.
-	if _, err := h.screen.input(time.Now(), viewer, data); err != nil {
+	if _, err := h.inputLedger.inputFrom(time.Now(), viewer.id, origin, data); err != nil {
 		h.retireScreen("input_unavailable")
 	}
 }

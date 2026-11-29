@@ -9,7 +9,7 @@ import (
 )
 
 func (h *holder) beginCleanup(stop bool) {
-	h.retireScreen("child_stopping")
+	h.retireObservation("child_stopping")
 	if stop {
 		h.stopRequested = true
 		if h.stopReason == "" {
@@ -87,7 +87,7 @@ func (h *holder) beginCleanup(stop bool) {
 }
 
 func (h *holder) finishCleanup(result cleanupResult) bool {
-	h.retireScreen("child_retired")
+	h.retireObservation("child_retired")
 	h.cleaning = false
 	if result.err != nil {
 		h.quarantined = true

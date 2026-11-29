@@ -17,14 +17,14 @@ func holderScreenFixture(t *testing.T) *holder {
 	h.declaration.Harness = "codex"
 	h.child = newFakeChild()
 	h.terminal = &terminalIO{queue: make(chan inputOperation, 2), generation: h.state.ChildGeneration}
-	h.newScreen = func(harness string, cols, rows int) (*holderScreen, error) {
-		return newHolderScreen(harness, cols, rows, [32]byte{byte(h.state.ChildGeneration)})
+	h.newScreen = func(harness string, cols, rows int, ledger *inputLedger) (*holderScreen, error) {
+		return newHolderScreenWithLedger(harness, cols, rows, ledger)
 	}
 	h.startScreen()
 	if h.screen == nil {
 		t.Fatal("fixture screen unavailable")
 	}
-	t.Cleanup(func() { h.retireScreen("fixture_retired") })
+	t.Cleanup(func() { h.retireObservation("fixture_retired") })
 	return h
 }
 
@@ -197,7 +197,7 @@ func TestHolderScreenFailuresRetireOnlyTheObserver(t *testing.T) {
 				h.output(outputPart{generation: h.state.ChildGeneration, err: io.EOF})
 			case "factory", "partial factory":
 				h.state.ChildGeneration++
-				h.newScreen = func(string, int, int) (*holderScreen, error) {
+				h.newScreen = func(string, int, int, *inputLedger) (*holderScreen, error) {
 					if failure == "partial factory" {
 						partial := screenFixture(t, "codex")
 						return partial, errScreenModel
@@ -210,7 +210,7 @@ func TestHolderScreenFailuresRetireOnlyTheObserver(t *testing.T) {
 				h.declaration.Harness = "other"
 				h.startScreen()
 			}
-			if h.screen != nil || h.screenReason == "" || !model.closed || model.key != [32]byte{} || h.observeScreen().InputState != "unknown" {
+			if h.screen != nil || h.screenReason == "" || !model.closed || model.inputLedger != nil || h.observeScreen().InputState != "unknown" {
 				t.Fatal("failed observer retained current screen or drain/key")
 			}
 			if h.child == nil || h.terminal == nil || h.storageFailed || h.quarantined || h.state.Phase != "running" {
@@ -224,15 +224,16 @@ func TestHolderScreenRestartDoesNotReuseModelKeyOrInputDebt(t *testing.T) {
 	h := holderScreenFixture(t)
 	old := h.screen
 	holderFrame(t, h, "old-screen-fixture")
-	h.screenInput(strings.Repeat("a", 32), []byte("unsubmitted-fixture"))
+	h.recordInput(testViewer(strings.Repeat("a", 32), false), []byte("unsubmitted-fixture"))
 	key := old.key
+	oldLedger := h.inputLedger
 	h.startScreen()
 	if h.screen != old || h.screen.inputBytes == 0 {
 		t.Fatal("same-generation reset erased input debt")
 	}
 	h.state.ChildGeneration++
 	h.startScreen()
-	if h.screen == nil || h.screen == old || h.screen.key == key || !old.closed || old.key != [32]byte{} || len(old.history) != 0 || h.screen.inputBytes != 0 || h.observeScreen().InputState != "unknown" {
+	if h.screen == nil || h.screen == old || h.screen.key == key || !old.closed || old.inputLedger != nil || !oldLedger.closed || oldLedger.key != [32]byte{} || len(oldLedger.history) != 0 || h.screen.inputBytes != 0 || h.observeScreen().InputState != "unknown" {
 		t.Fatal("new generation reused old model, key, input or layout")
 	}
 	if !h.output(outputPart{generation: h.state.ChildGeneration - 1, data: []byte(modelFrame("late-old-fixture"))}) || strings.TrimSpace(h.observeScreen().Text) != "" {
@@ -263,7 +264,7 @@ func TestHolderScreenCleanupRetiresBeforeRecordBackpressure(t *testing.T) {
 	if h.finishCleanup(cleanupResult{exit: Exit{Code: 0}}) || h.cleanupPending == nil || !h.cleaning {
 		t.Fatal("fixture did not defer cleanup on busy records")
 	}
-	if h.screen != nil || !model.closed || model.key != [32]byte{} || h.observeScreen().InputState != "unknown" {
+	if h.screen != nil || !model.closed || model.inputLedger != nil || h.inputLedger != nil || h.observeScreen().InputState != "unknown" {
 		t.Fatal("record wait retained retired child's model")
 	}
 }
@@ -276,7 +277,7 @@ func TestHolderScreenRunEarlyFailureRetiresObserver(t *testing.T) {
 	if err := h.run(context.Background()); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("scope refusal did not terminate fake run")
 	}
-	if h.screen != nil || !model.closed || model.key != [32]byte{} {
+	if h.screen != nil || !model.closed || model.inputLedger != nil || h.inputLedger != nil {
 		t.Fatal("early run return retained model")
 	}
 }
@@ -294,12 +295,12 @@ func TestHolderScreenStartsAtNativeGeometryAndRetiresOnSpawnFailure(t *testing.T
 	h.declaration.Harness = "codex"
 	h.cols, h.rows = 130, 50 // previous viewer geometry is not new-child geometry
 	calls := 0
-	h.newScreen = func(harness string, cols, rows int) (*holderScreen, error) {
+	h.newScreen = func(harness string, cols, rows int, ledger *inputLedger) (*holderScreen, error) {
 		calls++
 		if cols != 80 || rows != 24 {
 			t.Fatal("old viewer dimensions reused for fresh native child")
 		}
-		return newHolderScreen(harness, cols, rows, [32]byte{byte(calls)})
+		return newHolderScreenWithLedger(harness, cols, rows, ledger)
 	}
 	h.spawn = func(Declaration, []string, []string, uint64) (holderChild, error) {
 		return &screenWaitingChild{newFakeChild()}, nil
@@ -312,7 +313,7 @@ func TestHolderScreenStartsAtNativeGeometryAndRetiresOnSpawnFailure(t *testing.T
 		h.terminal.stop()
 		h.readCancel()
 		<-h.readDone
-		h.retireScreen("fixture_retired")
+		h.retireObservation("fixture_retired")
 	})
 	holderFrame(t, h, "")
 	if h.observeScreen().InputState != "empty" {

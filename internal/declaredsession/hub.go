@@ -41,6 +41,7 @@ func (r *replayRing) snapshot() []replayChunk {
 
 type holderViewer struct {
 	id         string
+	peerPID    int // immutable kernel peer credential, never a wire-frame field
 	ceiling    bool
 	queue      chan wireFrame
 	cancel     context.CancelFunc
@@ -241,7 +242,7 @@ func (h *holder) viewerOperation(request holderRequest) holderReply {
 			h.screenResize(request.frame.Cols, request.frame.Rows)
 			h.cols, h.rows = request.frame.Cols, request.frame.Rows
 		} else {
-			h.screenInput(viewer.id, request.frame.Data)
+			h.recordInput(viewer, request.frame.Data)
 		}
 	default:
 		return holderReply{err: ErrProtocol}

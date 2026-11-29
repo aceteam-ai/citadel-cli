@@ -161,6 +161,9 @@ func holderFixture() (*holder, *fakeRecords) {
 	d.Harness = "other"
 	state := State{Version: 1, Name: "test", Incarnation: strings.Repeat("b", 32), Holder: ProcessIdentity{PID: 55, StartTicks: 3, UID: 1000, BootID: "boot"}, DeclarationRevision: d.Revision, Phase: "running", ChildGeneration: 1}
 	h := newHolder(context.Background(), d, state)
+	h.newInput = func() (*inputLedger, error) {
+		return newInputLedger([32]byte{byte(h.state.ChildGeneration), 1})
+	}
 	records := &fakeRecords{}
 	h.session, h.logs, h.scope = records, &fakeHolderLogs{}, &fakeScope{}
 	h.store = fakeConfiguration{snapshot: Snapshot{Sessions: []Declaration{d}}}

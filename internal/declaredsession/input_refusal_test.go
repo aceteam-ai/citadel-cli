@@ -213,7 +213,7 @@ func TestAttachmentDropsRefusedFramesButPreservesRoleOutputPingAndFreshInput(t *
 				attach.Incarnation, attach.Cols, attach.Rows = h.state.Incarnation, 80, 24
 				go func() {
 					defer close(attachmentDone)
-					server.serveAttachment(ctx, cancel, &framedConn{conn: conn}, attach)
+					server.serveAttachment(ctx, cancel, &framedConn{conn: conn}, attach, 0)
 				}()
 				nextRefusalFrame(t, conn, "role")
 				request := frame(op)
@@ -331,7 +331,7 @@ func TestAttachmentStillDisconnectsForHardRefusalsAndMalformedFrames(t *testing.
 			attach.Incarnation, attach.Cols, attach.Rows = h.state.Incarnation, 80, 24
 			go func() {
 				defer close(attachmentDone)
-				server.serveAttachment(ctx, cancel, &framedConn{conn: conn}, attach)
+				server.serveAttachment(ctx, cancel, &framedConn{conn: conn}, attach, 0)
 			}()
 			nextRefusalFrame(t, conn, "role")
 			if test.name == "slow viewer" {

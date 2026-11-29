@@ -1,15 +1,19 @@
 # Holder input and screen work
 
 Refs #1656 and #1442. This branch is **WIP**, not a completed holder feature or
-native acceptance. The holder now constructs one actor-owned shadow model per
-supported child generation. There is no socket operation, status projection,
-command or wake path that exposes or authorizes action from its observations.
+native acceptance. The holder now owns a generation input ledger separately
+from the shadow renderer for supported harnesses. There is no socket operation,
+status projection, command or wake path that exposes or authorizes action from
+its observations.
 
 ## Current component
 
 - A VT renderer keeps current main/alternate screen buffers, bounded to 160
   columns by 64 rows. Output is fed in the existing 16 KiB chunk ceiling, and
-  the plain-text observation is at most 8 KiB. Partial escape/UTF-8 frames hold
+  rendered text is checked against 8 KiB after every admitted output chunk, not
+  just when sampled. Cell count alone does not bound combining-cluster bytes.
+  Nonvisual title/directory/hyperlink OSC payloads are ignored without retention.
+  Partial escape/UTF-8 frames hold
   `unknown`; an overlong sequence, unsupported sequence, invalid resize or lost
   response drain invalidates the observation rather than reusing an old screen.
 - Terminal response bytes go only to a discard drain, never to a real terminal,
@@ -17,18 +21,24 @@ command or wake path that exposes or authorizes action from its observations.
   internal diagnostic sink accepts only the pinned renderer's exact finite
   known-mode notification; every other diagnostic invalidates the model without
   formatting or retaining its arguments. Retirement closes the response pipe,
-  joins the reader, closes the emulator and clears the model's key, retained
-  metadata backing array, parser reference and input timing/counters.
-- An input record contains connection alias, sequence, timestamp, length and a
-  keyed digest, not content. The in-memory history holds 64 records; it is **not**
+  joins the reader, closes the emulator and detaches the borrowed ledger and
+  parser references. Only the generation owner retires input accounting.
+- An input record contains connection alias, sequence, timestamp, length,
+  holder-derived origin and a keyed digest, not content. The origin includes
+  the connection's kernel peer PID plus controller epoch and child generation
+  when known. The in-memory history holds 64 records; it is **not**
   the durable input audit required by the issue. HMAC-SHA256 uses a supplied
-  per-model ephemeral key so short inputs do not become reusable plain-hash
-  fingerprints. The holder generates a fresh ephemeral key per child model,
+  per-generation ephemeral key so short inputs do not become reusable plain-hash
+  fingerprints. The holder generates a fresh ephemeral key per child generation,
   never persists or exposes it, and clears the temporary key copy. Tests supply
   deterministic synthetic keys.
 - A local controller connection is not proof of a human or a remote principal.
-  Records deliberately do not make either assertion. Time reversal, sequence
-  exhaustion or byte-counter overflow invalidates the model.
+  Records deliberately do not make either assertion. The peer PID identifies
+  the connection's kernel credential, not an independently reverified live
+  process or whoever may later receive a passed descriptor. Metadata is not
+  process-control or wake authority. Missing peer evidence remains `unknown`;
+  there is no admitted remote/human source label. Time reversal, sequence
+  exhaustion or byte-counter overflow invalidates accounting and holds unknown.
 - Prompt layout observations reuse the conservative framed-input recognizer.
   Unsupported harness/layout, busy markers and dialogs report `unknown`. A
   recognized empty layout is not native idle evidence. Enter, LF, bracketed
@@ -58,11 +68,20 @@ command or wake path that exposes or authorizes action from its observations.
   before the feature is considered done.
 - Model failure invalidates only the observer and records a finite internal
   reason; it does not turn unsupported terminal evidence into a child/process
-  storage failure. Cleanup, quarantine and every holder return retire the model
-  and its drain/key/metadata. A same-generation reset cannot clear uncertainty.
-- Input accounting still lives inside the bounded model, so retiring it also
-  retires that history. The complete durable ledger must be independent of
-  renderer availability and must cover unsupported layouts and later input.
+  storage failure. Resize, unsupported output, renderer-construction failure,
+  unsupported harnesses and EOF do not clear the independent input ledger;
+  later admitted input still advances its bounded metadata and byte accounting.
+  EOF is not proof of process exit. A same-generation reset cannot clear debt.
+- Cleanup, quarantine, child replacement and every holder return retire both
+  components. The ledger owner clears its key, metadata backing array, timing
+  and counters. A partially constructed renderer cannot retire its borrowed
+  ledger. Failed/zero-key ledger construction admits no renderer and is not
+  silently retried within the generation.
+- Provenance comes from the stored holder viewer, not the caller's request
+  pointer. The connection worker carries the existing same-user kernel peer
+  result into that viewer; the actor adds its current epoch/generation.
+  Client frames cannot supply these metadata fields. Existing protocol version,
+  peer checks, role grants and readonly refusals are unchanged.
 
 ## Dependency boundary
 
@@ -73,18 +92,21 @@ and adds VT/Ultraviolet support modules. The newer VT tag selected ANSI 0.11,
 which did not compile with the existing cell-buffer UI dependency. That trial
 was removed; this slice does not migrate the UI stack. Full repository CI and
 native rendering acceptance remain required for the selected dependency graph.
+The pinned upstream parser has a fixed 4 MiB data buffer per renderer; the 8 KiB
+wrapper limits do not claim that the entire emulator uses only 8 KiB of memory.
 
 ## Remaining #1656 implementation
 
 1. Complete applied-resize acknowledgement and renderer recovery without
    inferring geometry from a queued request or erasing input uncertainty.
-2. Bind sender metadata to the actual local peer and existing controller epoch;
-   do not accept caller claims of human or remote identity. Reconcile queued,
-   partially written, cancelled and applied input without inventing submit proof.
-3. Separate the generation's input ledger from renderer availability and persist
-   bounded metadata-only input events with existing record backpressure.
-   Handle audit failure before advertising complete input accounting; do not
-   block the actor on a terminal response or discard existing console bytes.
+2. Complete producer distinctions only through separately verified admission
+   paths; the existing local-peer evidence does not attest a human. Reconcile
+   queued, partially written, cancelled and applied input without inventing
+   submit proof.
+3. Persist bounded metadata-only input events with existing record backpressure
+   and durable audit admission before terminal effects. Handle audit failure
+   before advertising complete input accounting; do not block the actor on a
+   terminal response or discard existing console bytes.
 4. Add live-only input state and draft timing to status without turning a saved
    state file into current input authority. Review protocol compatibility before
    extending the strict frame decoder. Add the explicit local screen operation

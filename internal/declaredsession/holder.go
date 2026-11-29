@@ -82,7 +82,10 @@ type holder struct {
 	screenChild    uint64
 	screenAttempt  uint64
 	screenReason   string
-	newScreen      func(string, int, int) (*holderScreen, error)
+	inputLedger    *inputLedger
+	inputChild     uint64
+	newInput       func() (*inputLedger, error)
+	newScreen      func(string, int, int, *inputLedger) (*holderScreen, error)
 	readCancel     context.CancelFunc
 	readDone       chan struct{}
 	readEOF        bool
@@ -252,7 +255,7 @@ func pendingLaunchMatches(pending State, options RunHolderOptions, declaration D
 }
 
 func newHolder(ctx context.Context, declaration Declaration, state State) *holder {
-	return &holder{ctx: ctx, declaration: declaration, state: state, requests: make(chan holderRequest, 32), parts: make(chan outputPart, 32), controls: make(chan controlReady, 1), cleaned: make(chan cleanupResult, 1), viewers: map[string]*holderViewer{}, ring: replayRing{limit: declaration.ScrollbackBytes}, cols: 80, rows: 24, resolve: resolveExecutable, await: waitClosed, newScreen: freshHolderScreen}
+	return &holder{ctx: ctx, declaration: declaration, state: state, requests: make(chan holderRequest, 32), parts: make(chan outputPart, 32), controls: make(chan controlReady, 1), cleaned: make(chan cleanupResult, 1), viewers: map[string]*holderViewer{}, ring: replayRing{limit: declaration.ScrollbackBytes}, cols: 80, rows: 24, resolve: resolveExecutable, await: waitClosed, newInput: freshInputLedger, newScreen: newHolderScreenWithLedger}
 }
 
 func holderEnvironment(uid uint32) (OwnerContext, map[string]string, error) {
@@ -414,7 +417,7 @@ func (h *holder) startChild() error {
 		return ErrUnavailable
 	}
 	argv[0] = executable
-	h.retireScreen("child_starting")
+	h.retireObservation("child_starting")
 	h.state.ChildGeneration++
 	child, err := h.spawn(h.declaration, argv, h.environment.Env, h.state.ChildGeneration)
 	if child == nil {
@@ -459,7 +462,7 @@ func (h *holder) startChild() error {
 }
 
 func (h *holder) run(caller context.Context) error {
-	defer h.retireScreen("holder_retired")
+	defer h.retireObservation("holder_retired")
 	callerDone := caller.Done()
 	if h.startChild() != nil && h.child == nil {
 		h.storageFailed = true
@@ -567,7 +570,7 @@ func (h *holder) output(part outputPart) bool {
 		}
 	}
 	if part.err != nil {
-		h.retireScreen("terminal_unavailable")
+		h.retireScreen("terminal_unavailable") // EOF is not child/process retirement.
 		h.readEOF = isTerminalEOF(part.err)
 		if !h.readEOF {
 			h.storageFailed = true
