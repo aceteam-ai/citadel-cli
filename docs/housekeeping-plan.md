@@ -91,6 +91,52 @@ Safe native inventory, run/status, execution locking and receipts, timer/update
 integration, free-space recovery and authorized platform operations remain
 unfinished #1895 scope. No current test or candidate receipt establishes them.
 
+## Durable cleanup journal checkpoint
+
+`BeginCleanup` is an internal, unwired filesystem journal for a future cleanup
+executor. It has no CLI, timer, native cache discovery or deletion caller.
+The existing plan command is unchanged. This checkpoint does **not** complete
+#1895 or prevent disk exhaustion by itself.
+
+The caller supplies an already opened, exclusively owned private journal root.
+Linux and macOS require that directory to belong to the effective user with
+mode 0700. A nonblocking process lock serializes the whole journal; lock files
+must be private, regular, owner-held, singly linked and not symlinks. Other
+platforms refuse before writing. The directory and entries must remain under
+the caller's exclusive control; these checks are not coordination with an
+external writer or a hostile same-user process.
+
+Before returning, the journal creates `pending.json` exclusively, writes a
+bounded alias-only record, fsyncs it, and fsyncs the root. Partial, corrupt or
+old markers are never overwritten, adopted or expired. The marker survives
+`Close` and process death. A new process cannot use the absence of an active
+flock as proof that detached children have stopped using a target.
+
+The original trusted executor may call `Settle` only after all work and handles
+are settled and producers can safely be readmitted. It first persists and
+fsyncs a unique terminal receipt, then removes the pending marker and fsyncs
+the directory. The process lock remains held until `Close`. Uncertain child
+completion, cancellation and errors must use `Close` without settlement, leaving
+the hold in place. A settlement I/O error never reports success; a terminal
+receipt may already exist, and recovery must reconcile it rather than retrying
+destructive work. There is intentionally no automatic recovery or receipt
+garbage collector in this checkpoint.
+
+Neither the journal lock nor a pending receipt establishes native ownership,
+exclusive producer admission, open-handle absence, filesystem boundaries, Git
+safety or cleanup permission. A plan receipt cannot call `Settle`. No supplied
+JSON or platform input is connected to either journal API. The journal accepts
+only known target kinds and bounded aliases, not paths or commands; protected
+model/module/data/image categories are refused. `freed_bytes` is a future
+executor's measured allocation result, never the plan's logical-byte estimate.
+
+Remaining implementation includes independently reviewed native exclusion and
+pruning adapters, filesystem-specific free-space recovery, clean/fully-pushed
+and merged-or-gone worktree checks, status/run commands, build-role admission,
+installation and scheduling. Unsupported or unknown safety evidence must retain
+the target. Until those callers exist, housekeeping is not enabled by default
+on any node and no disk space is reclaimed.
+
 ## Unwired tree metadata inspector
 
 `InspectTree` is a separate internal, read-only helper. There is no CLI or
@@ -136,3 +182,7 @@ sanitized errors, output failure and the narrow offline startup boundary.
 Owned temporary-directory tests cover bounded metadata walking, batch and
 depth boundaries, empty roots, timestamps, symlinks, special entries, closed
 roots and cancellation. They do not inspect live caches or prove cleanup safe.
+Journal tests additionally cover exclusive admission, persisted interrupted-run
+holds across new root handles, corrupt/partial records, private-file checks,
+terminal receipt ordering, non-reused run IDs and failed settlement retention.
+They use only owned temporary fixtures, not native cache or worktree roots.
