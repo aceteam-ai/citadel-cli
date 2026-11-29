@@ -133,6 +133,19 @@ no wake path, and an observation never authorizes input.
 
 ## Live metadata status
 
+The declaration decoder admits the explicit `qwen` label for host-held sessions,
+alongside the existing harness labels. It does not normalize aliases, select a
+vendor executable, invent login/resume flags or inspect credentials. The declared
+command and restart command remain operator-supplied. A decoded Qwen host now
+reaches the same bounded observer through the ordinary holder factory.
+
+Qwen container declarations remain refused: there is no admitted container
+credential/transcript layout for that harness. The container spec and holder
+config decoder retain that boundary. Synthetic framed-layout tests exercise
+draft/empty/unknown states and retained input debt, not native Qwen UI acceptance
+or proof that a submitted prompt has completed. Unknown vendor layouts stay
+unknown; a host label is not positive idle evidence.
+
 The separate optional `input_status` operation returns input state, draft/input
 timing, unconfirmed byte count, sample time and its incarnation/generation. It
 has no screen-text field. Existing v2 `hello`, `status` and persisted `State`
@@ -241,8 +254,8 @@ wrapper limits do not claim that the entire emulator uses only 8 KiB of memory.
 2. Complete producer distinctions only through separately verified admission
    paths; the existing local-peer evidence does not attest a human. Reconcile
    submission only with separately verified harness evidence, not complete
-   terminal writes, Enter or an empty redraw. Qwen declaration admission is not
-   wired yet; a renderer accepting its name is not native harness support.
+   terminal writes, Enter or an empty redraw. Qwen host declaration admission is
+   wired, but container admission and native vendor-layout acceptance remain held.
 3. Finish lifecycle/submit reconciliation on top of bounded input intents and
    write outcomes. No terminal response wait or raw input persistence
    belongs in the actor's metadata audit. Keep existing record backpressure and
