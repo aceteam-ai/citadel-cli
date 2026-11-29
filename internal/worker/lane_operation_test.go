@@ -26,6 +26,7 @@ type laneFakeTmux struct {
 	calls [][]string
 	draft string
 	sent  int
+	busy  bool
 }
 
 func (f *laneFakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]byte, error) {
@@ -38,7 +39,11 @@ func (f *laneFakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]
 	case "display-message":
 		return []byte(args[3] + "|$1|0|0|0|0|0\n"), nil
 	case "capture-pane":
-		return []byte("output\n" + laneRule + "\n> " + f.draft + "\n" + laneRule + "\n"), nil
+		activity := ""
+		if f.busy {
+			activity = "Working (esc to interrupt)\n"
+		}
+		return []byte("output\n" + activity + laneRule + "\n> " + f.draft + "\n" + laneRule + "\n"), nil
 	case "list-clients":
 		return nil, nil
 	case "load-buffer":
@@ -137,6 +142,28 @@ func TestLaneOperationCaptureAndSend(t *testing.T) {
 	out, _ := json.Marshal(r.Output)
 	if strings.Contains(string(out), laneSentinel) {
 		t.Fatal("message echoed in the result")
+	}
+}
+
+func TestLaneOperationBusyDeliveryResult(t *testing.T) {
+	env := &laneEnv{shell: true, set: true, available: true}
+	tmux := &laneFakeTmux{busy: true}
+	h := newLaneHandler(t, env, tmux)
+	result, err := h.Execute(context.Background(), laneJob(sendPayload()), nil)
+	if err != nil || result == nil || result.Status != JobStatusSuccess {
+		t.Fatalf("terminal result: %+v %v", result, err)
+	}
+	if result.Output["status"] != laneop.StatusRejected || result.Output["reason"] != laneop.ReasonHarnessBusy || result.Output["offer_id"] != "offer-1" {
+		t.Fatalf("busy result: %+v", result.Output)
+	}
+	for _, call := range tmux.calls {
+		if call[0] == "load-buffer" || call[0] == "paste-buffer" || call[0] == "send-keys" {
+			t.Fatalf("busy delivery typed: %v", tmux.calls)
+		}
+	}
+	encoded, err := json.Marshal(result.Output)
+	if err != nil || strings.Contains(string(encoded), laneSentinel) || strings.Contains(string(encoded), lanePasscode) {
+		t.Fatalf("result metadata: %s %v", encoded, err)
 	}
 }
 
