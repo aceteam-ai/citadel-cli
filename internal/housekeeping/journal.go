@@ -1,0 +1,189 @@
+package housekeeping
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"sync"
+	"time"
+)
+
+var (
+	ErrJournalInput  = errors.New("housekeeping_journal_input_invalid")
+	ErrJournalBusy   = errors.New("housekeeping_journal_busy")
+	ErrJournalHeld   = errors.New("housekeeping_journal_unsettled")
+	ErrJournalIO     = errors.New("housekeeping_journal_io_failed")
+	ErrJournalClosed = errors.New("housekeeping_journal_closed")
+)
+
+// CleanupRecord contains aliases and measured allocation only, never paths or
+// command output. FreedBytes must not be populated with logical-size estimates.
+type CleanupRecord struct {
+	Version    int       `json:"version"`
+	RunID      string    `json:"run_id"`
+	TargetID   string    `json:"target_id"`
+	Kind       string    `json:"kind"`
+	StartedAt  time.Time `json:"started_at"`
+	SettledAt  time.Time `json:"settled_at,omitempty"`
+	Outcome    string    `json:"outcome"`
+	FreedBytes uint64    `json:"freed_bytes"`
+}
+
+// CleanupRun owns the journal lock, NOT a cache/worktree exclusion lock.
+// A future native executor must separately prevent producers from entering,
+// establish ownership and complete handle-free settlement. The journal alone,
+// an advisory plan, or a process lock never authorizes pruning.
+//
+// No production caller currently exists. The caller must supply an exclusively
+// owned, private journal root and keep it open until Close. Journal entries must
+// not be changed externally while a CleanupRun is held. Unknown/crashed runs
+// deliberately have no automatic recovery path.
+type CleanupRun struct {
+	mu      sync.Mutex
+	root    *os.Root
+	lock    *os.File
+	record  CleanupRecord
+	settled bool
+}
+
+// BeginCleanup fsyncs a pending record and its directory before returning.
+// A surviving pending marker blocks later runs even after the process lock is
+// released. Thus a crashed launcher cannot permit cleanup while detached work
+// might still hold handles. Existing markers are never adopted or overwritten.
+func BeginCleanup(root *os.Root, now time.Time, id, kind string) (*CleanupRun, error) {
+	if root == nil || now.IsZero() || !targetID.MatchString(id) || !journalKind(kind) {
+		return nil, ErrJournalInput
+	}
+	lock, err := lockJournal(root)
+	if err != nil {
+		return nil, err
+	}
+	run := &CleanupRun{root: root, lock: lock}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = run.Close()
+		}
+	}()
+	if _, err := root.Lstat("pending.json"); !os.IsNotExist(err) {
+		if err == nil {
+			return nil, ErrJournalHeld
+		}
+		return nil, ErrJournalIO
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, ErrJournalIO
+	}
+	run.record = CleanupRecord{Version: 1, RunID: hex.EncodeToString(nonce[:]), TargetID: id, Kind: kind, StartedAt: now.UTC(), Outcome: "pending"}
+	if err := writeJournalRecord(root, "pending.json", run.record); err != nil {
+		return nil, err
+	}
+	ok = true
+	return run, nil
+}
+
+func journalKind(kind string) bool {
+	switch kind {
+	case "go_build_cache", "pnpm_store", "npm_cache", "uv_cache", "gradle_cache", "playwright_cache", "docker_builder_cache", "scratch", "worktree":
+		return true
+	}
+	return false
+}
+
+// Settle records a completed, handle-free operation before releasing its pending
+// marker. It must be called ONLY by the original trusted native executor after
+// every child has settled and it is safe to admit producers again. On failure
+// or uncertain settlement, call Close instead; the durable hold remains.
+// This is not exposed through stdin, CLI flags, platform jobs or a timer.
+func (run *CleanupRun) Settle(now time.Time, freedBytes uint64) error {
+	if run == nil {
+		return ErrJournalInput
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.lock == nil || run.settled {
+		return ErrJournalClosed
+	}
+	if now.Before(run.record.StartedAt) || now.IsZero() {
+		return ErrJournalInput
+	}
+	// Verify our exact marker before writing the terminal receipt. This check
+	// is additional corruption detection, not external-writer coordination.
+	f, err := run.root.Open("pending.json")
+	if err != nil {
+		return ErrJournalIO
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, 4097))
+	closeErr := f.Close()
+	expected, _ := json.Marshal(run.record)
+	if readErr != nil || closeErr != nil || string(data) != string(expected)+"\n" {
+		return ErrJournalHeld
+	}
+	final := run.record
+	final.Outcome, final.SettledAt, final.FreedBytes = "completed", now.UTC(), freedBytes
+	if err := writeJournalRecord(run.root, "run-"+final.RunID+".json", final); err != nil {
+		return err
+	}
+	// The terminal receipt is durable first. If removal/directory sync fails,
+	// do not claim success; no other run can enter until Close releases flock.
+	if err := run.root.Remove("pending.json"); err != nil {
+		return ErrJournalIO
+	}
+	if err := syncJournalRoot(run.root); err != nil {
+		return err
+	}
+	run.settled = true
+	return nil
+}
+
+// Close releases only the process lock. It never removes a pending record and
+// never settles a run on defer, cancellation, exception or process exit.
+func (run *CleanupRun) Close() error {
+	if run == nil {
+		return nil
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.lock == nil {
+		return nil
+	}
+	err := run.lock.Close()
+	run.lock = nil
+	if err != nil {
+		return ErrJournalIO
+	}
+	return nil
+}
+
+func writeJournalRecord(root *os.Root, name string, record CleanupRecord) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return ErrJournalIO
+	}
+	// A partial pending file is intentional: failed persistence must hold the
+	// next run, not silently clean up the only evidence of uncertain state.
+	writeErr := json.NewEncoder(f).Encode(record)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		return ErrJournalIO
+	}
+	return syncJournalRoot(root)
+}
+
+func syncJournalRoot(root *os.Root) error {
+	f, err := root.Open(".")
+	if err != nil {
+		return ErrJournalIO
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil || closeErr != nil {
+		return ErrJournalIO
+	}
+	return nil
+}

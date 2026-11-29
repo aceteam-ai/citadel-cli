@@ -36,6 +36,10 @@ So, when adding to this file:
 `isHousekeepingPlanCommand` scopes its startup exemption after profile admission.
 It does not scan, inspect native handles/Git state, delete, install a timer or
 publish remote cleanup authority. See `docs/housekeeping-plan.md` for that boundary.
+`housekeeping.BeginCleanup` owns an unwired durable run journal, not native
+cleanup admission. Closing its process lock preserves unsettled receipts;
+only explicit handle-free settlement may clear a pending run. No caller or
+timer currently invokes it, and no cache/worktree deletion is enabled.
 
 `status.collectCapacityMetrics` owns additive optional heartbeat placement
 signals and per-source unknown handling. `nativeCapacityProbes` owns the

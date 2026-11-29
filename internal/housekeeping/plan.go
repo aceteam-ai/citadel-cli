@@ -1,7 +1,7 @@
-// Package housekeeping evaluates advisory prune policy and provides an unwired
-// metadata inspector for explicitly opened directory roots. It never discovers
-// paths, reads file contents, shells out, changes configuration or deletes data.
-// Observations and inventory estimates are not cleanup authorization.
+// Package housekeeping evaluates advisory prune policy and provides unwired
+// metadata inspection and durable cleanup-journal helpers for explicitly opened
+// directory roots. No production cleanup caller exists. Observations, journal
+// locks and inventory estimates are not cleanup authorization.
 package housekeeping
 
 import (
