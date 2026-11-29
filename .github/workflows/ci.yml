@@ -73,13 +73,18 @@ jobs:
       - name: go build
         run: go build ./cmd/citadel
 
+      # Exercise the same mesh feature selection as packaged CLI builds.
+      # The tagged test asserts both the omitted server and retained client.
+      - name: Packaged mesh feature contract
+        run: go test -race -tags=ts_omit_peerapiserver ./internal/network/ -count=1
+
       - name: Media input contract replay (Python stdlib only)
         run: python3 -I -B -m unittest discover -s internal/mediainput -p test_contract.py
 
       - name: Point-cloud codec replay (Python stdlib only)
         run: python3 -I -B -m unittest discover -s internal/pointcloud -p test_codec.py
 
-      # -race gate for internal/jobs only (not repo-wide: -race is slow and
+      # Scoped -race gate for internal/jobs (not repo-wide: -race is slow and
       # other packages haven't been swept for races yet). This package hit a
       # real intra-test race (#810) that a plain `go test` never caught, so it
       # earns its own scoped, always-on race run rather than a one-off local
