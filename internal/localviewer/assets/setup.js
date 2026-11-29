@@ -26,6 +26,21 @@
     "Passphrase": "Passphrase", "Agent apps": "Other agent apps", "Audit log": "Activity log",
     "Harness": "Agent app settings", "Network": "Privacy",
   };
+  let autoUpdateState;
+
+  function privacyDetail(detail) {
+    // The doctor describes local mode, not a separately connected worker.
+    const local = detail
+      .replace("Citadel makes no calls of its own", "Local mode makes no calls of its own")
+      .replace(", with background updates off", "; the co-browse browser's own updater is disabled");
+    let updates = "Automatic update settings could not be verified.";
+    if (autoUpdateState?.available === true && typeof autoUpdateState.enabled === "boolean") {
+      updates = autoUpdateState.enabled === true
+        ? "Automatic updates are enabled in settings; a running worker follows its update policy and may check for and install signed releases."
+        : "Automatic updates are off in settings.";
+    }
+    return local + " A connected background worker communicates with AceTeam while it runs. " + updates;
+  }
 
   function li(parent, text, cls) {
     const e = document.createElement("li");
@@ -39,7 +54,8 @@
     const ul = $("checks");
     ul.replaceChildren();
     for (const c of checks || []) {
-      const e = li(ul, (LABEL[c.status] || c.status) + ": " + (TITLE[c.what] || c.what) + ". " + c.detail, c.status === "FAIL" ? "danger" : "");
+      const detail = c.what === "Network" ? privacyDetail(c.detail) : c.detail;
+      const e = li(ul, (LABEL[c.status] || c.status) + ": " + (TITLE[c.what] || c.what) + ". " + detail, c.status === "FAIL" ? "danger" : "");
       e.dataset.status = c.status;
     }
   }
@@ -104,10 +120,16 @@
   async function load() {
     try {
       const st = await api("GET", "/api/setup/state");
+      autoUpdateState = st.auto_update;
       renderChecks(st.checks);
       renderApps(st.apps);
       renderSessions(st);
       $("generic").value = st.generic_entry || "";
+      $("setup-updates").hidden = !st.auto_update;
+      if (st.auto_update) {
+        $("setup-updates-state").textContent = st.auto_update.message || "";
+        $("setup-updates-off").hidden = !(st.auto_update.available && st.auto_update.enabled);
+      }
     } catch (e) {
       $("sessions-note").textContent = "This setup tab is no longer connected. Run citadel local setup to open a new one.";
     }
@@ -133,6 +155,8 @@
   let enrollTimer = null;
   let qrFor = "";
   let qrURL = "";
+  let presentedCode = "";
+  let presentedLink = "";
 
   function clearQR() {
     if (qrURL) URL.revokeObjectURL(qrURL);
@@ -169,7 +193,17 @@
       $("enroll-user-code").textContent = st.user_code;
       $("enroll-link").href = st.verification_url;
       showQR(st.verification_url);
+      // Bring the approval code into view once, without taking the human's
+      // viewport or keyboard focus back on every background state poll.
+      if (presentedCode !== st.user_code || presentedLink !== st.verification_url) {
+        $("enroll-code").scrollIntoView({ block: "center", behavior: "auto" });
+        $("enroll-link").focus({ preventScroll: true });
+        presentedCode = st.user_code;
+        presentedLink = st.verification_url;
+      }
     } else {
+      presentedCode = "";
+      presentedLink = "";
       clearQR();
     }
     const done = $("enroll-done");
@@ -240,7 +274,14 @@
     $("posture-retry").disabled = false;
     await pollEnroll();
   };
-  $("worker-start").onclick = () => runAction("/api/setup/worker/start", $("worker-start"), "worker-steps", "worker-message");
+  $("worker-start").onclick = async () => {
+    await runAction("/api/setup/worker/start", $("worker-start"), "worker-steps", "worker-message");
+    await load();
+  };
+  $("setup-updates-off").onclick = async () => {
+    await runAction("/api/setup/update/disable", $("setup-updates-off"), "setup-updates-steps", "setup-updates-message");
+    await load();
+  };
   $("disconnect-start").onclick = async () => {
     const ok = window.confirm("Disconnect this PC from AceTeam?\n\nThe background worker stops, Citadel no longer starts when you sign in, " +
       "this PC is logged out of AceTeam and its AceTeam device key is removed. Local mode keeps working, and your saved logins are not touched.");

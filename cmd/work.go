@@ -1981,8 +1981,9 @@ func runWork(cmd *cobra.Command, args []string) {
 		if network.IsGlobalConnected() {
 			vpnPort := fmt.Sprintf("%d", workStatusPort)
 			if vpnLn, vpnIP, err := network.ListenVPN("tcp", vpnPort); err != nil {
-				Log("status server VPN listener failed (LAN-only): %v", err)
-				fmt.Fprintf(os.Stderr, "   - ⚠️ Status server VPN listener failed (LAN-only): %v\n", err)
+				message := statusVPNFailureMessage("Status", serverCfg.BindLAN, err)
+				Log("%s", message)
+				fmt.Fprintf(os.Stderr, "   - ⚠️ %s\n", message)
 			} else {
 				statusServer.AddListener(vpnLn)
 				Log("status server VPN listener on %s:%s", vpnIP, vpnPort)
@@ -1994,8 +1995,9 @@ func runWork(cmd *cobra.Command, args []string) {
 			if controlPortForVPN > 0 {
 				ctrlPort := fmt.Sprintf("%d", controlPortForVPN)
 				if ctrlLn, ctrlIP, err := network.ListenVPN("tcp", ctrlPort); err != nil {
-					Log("control server VPN listener failed (LAN-only): %v", err)
-					fmt.Fprintf(os.Stderr, "   - ⚠️ Control server VPN listener failed (LAN-only): %v\n", err)
+					message := statusVPNFailureMessage("Control", serverCfg.BindLAN, err)
+					Log("%s", message)
+					fmt.Fprintf(os.Stderr, "   - ⚠️ %s\n", message)
 				} else {
 					statusServer.AddControlListener(ctrlLn)
 					Log("control server VPN listener on %s:%s", ctrlIP, ctrlPort)
@@ -4397,7 +4399,7 @@ func init() {
 
 	// Status flags
 	workCmd.Flags().IntVar(&workStatusPort, "status-port", 0, "Enable status HTTP server on port (0 = disabled)")
-	workCmd.Flags().BoolVar(&workStatusBindLAN, "status-bind-lan", false, "Serve the plaintext status server on ALL interfaces (default: loopback plus the mesh listener only; or set CITADEL_STATUS_BIND_LAN=1)")
+	workCmd.Flags().BoolVar(&workStatusBindLAN, "status-bind-lan", false, "Serve the local status and control servers on ALL interfaces (default: loopback plus separate mesh listeners; or set CITADEL_STATUS_BIND_LAN=1)")
 	workCmd.Flags().StringVar(&workBaseURL, "base-url", "", "AceTeam API base URL (default: https://aceteam.ai, or set ACETEAM_URL env)")
 	workCmd.Flags().StringVar(&workAPIKey, "api-key", "", "API key for authentication (or set CITADEL_API_KEY env)")
 	workCmd.Flags().StringVar(&workNodeName, "node-name", "", "Node name for status reporting (default: hostname)")
@@ -4414,7 +4416,7 @@ func init() {
 	// Terminal server flags
 	workCmd.Flags().BoolVar(&workTerminal, "terminal", true, "Enable terminal WebSocket server (enabled by default; use --no-terminal to disable)")
 	workCmd.Flags().BoolVar(&workNoTerminal, "no-terminal", false, "Disable the terminal WebSocket server")
-	workCmd.Flags().StringVar(&workTerminalHost, "terminal-host", "", "Terminal server bind address (default: 0.0.0.0)")
+	workCmd.Flags().StringVar(&workTerminalHost, "terminal-host", "", "Terminal server bind address (env: CITADEL_TERMINAL_HOST, default: 127.0.0.1)")
 	workCmd.Flags().IntVar(&workTerminalPort, "terminal-port", 7860, "Terminal server port (default: 7860)")
 	workCmd.Flags().BoolVar(&workTerminalDebug, "terminal-debug", false, "Enable verbose debug logging for terminal server")
 

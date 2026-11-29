@@ -269,6 +269,7 @@ def go_build_args(tag, output, package):
         'go',
         'build',
         '-buildvcs=false',
+        '-tags=ts_omit_peerapiserver',
         '-ldflags',
         f'-X github.com/aceteam-ai/citadel-cli/cmd.version={tag[1:]}',
         '-o',

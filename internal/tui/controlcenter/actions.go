@@ -2032,6 +2032,8 @@ type builtinServiceDef struct {
 	desc    string
 	detail  string
 	enabled *bool
+	// readOnly rows describe saved metadata, not an enabled execution surface.
+	readOnly bool
 }
 
 // saveBuiltinPermissions persists a modal toggle and immediately rebuilds the
@@ -2061,7 +2063,8 @@ func (cc *ControlCenter) saveBuiltinPermissions(perms *config.Permissions, name 
 
 // showBuiltinServicesModal displays the unified Built-in Services panel.
 // Combines the old permissions modal with per-service status and details.
-// Each service can be toggled on/off; a detail pane updates as you navigate.
+// Available services can be toggled; saved-only rows are read-only. A detail
+// pane updates as you navigate.
 func (cc *ControlCenter) showBuiltinServicesModal() {
 	if cc.permissions.Load == nil || cc.permissions.Save == nil {
 		cc.AddActivity("warning", "Permissions not configured")
@@ -2116,6 +2119,13 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 			detail:  "Allows dispatched SHELL_COMMAND jobs to run through /bin/sh on this node.\nGoverns the platform node-management tabs (logs/services/docker).\nDisable to make the node refuse all remote shell execution.\n\n[red]Default OFF (opt-in) + passcode-gated:[-] a fresh node\nrefuses shell. When enabled it still requires the node passcode\npresented per command, so enabling alone does not open it.\nInherited secrets are always scrubbed from the command environment.",
 			enabled: &perms.Shell,
 		},
+		{
+			name:     "Harness",
+			desc:     "Saved local setting; execution not wired",
+			detail:   "Read-only saved setting for the future typed harness driver.\nNo harness job or vendor process is enabled by this setting.\n\nUse citadel permission harness enable or\ncitadel permission harness disable at the local CLI to change it.\nIt is independent of Shell, Console, Files and other permissions.\nIdentity, profile and native isolation checks remain outstanding.",
+			enabled:  &perms.Harness,
+			readOnly: true,
+		},
 	}
 
 	// Left: service list table
@@ -2143,6 +2153,11 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 				checkbox = Glyph(MarkerOK)
 				stateColor = "[green]"
 				statusText = "enabled"
+			}
+			if svc.readOnly {
+				checkbox = "-"
+				stateColor = "[gray]"
+				statusText = "saved " + statusText
 			}
 			table.SetCell(i, 0, tview.NewTableCell(fmt.Sprintf(" %s%s[-]", stateColor, checkbox)).SetSelectable(true))
 			table.SetCell(i, 1, tview.NewTableCell(fmt.Sprintf(" [white::b]%s[-:-:-]", svc.name)).SetSelectable(true).SetExpansion(1))
@@ -2173,9 +2188,17 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 		if *svc.enabled {
 			statusLine = "[green]ENABLED[-]"
 		}
+		toggleHint := "[gray]Space/Enter[-] toggle"
+		if svc.readOnly {
+			statusLine = "[gray]SAVED DISABLED[-]"
+			if *svc.enabled {
+				statusLine = "[gray]SAVED ENABLED[-]"
+			}
+			toggleHint = "[gray]Read-only saved setting[-]"
+		}
 		detailView.SetText(fmt.Sprintf(
-			"[yellow::b]%s[-:-:-]  %s\n\n[gray]%s[-]\n\n%s\n\n%s\n\n[gray]Space/Enter[-] toggle  [gray]+[-] add Docker service  [gray]P[-] passcode  [gray]Esc[-] close",
-			svc.name, statusLine, svc.desc, svc.detail, passcodeStatusLine(),
+			"[yellow::b]%s[-:-:-]  %s\n\n[gray]%s[-]\n\n%s\n\n%s\n\n%s  [gray]+[-] add Docker service  [gray]P[-] passcode  [gray]Esc[-] close",
+			svc.name, statusLine, svc.desc, svc.detail, passcodeStatusLine(), toggleHint,
 		))
 	}
 	updateDetail(0)
@@ -2186,6 +2209,10 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 
 	toggle := func(row int) {
 		if row < 0 || row >= len(services) {
+			return
+		}
+		if services[row].readOnly {
+			cc.AddActivity("info", "Harness setting is read-only here; use citadel permission harness at the local CLI. Execution is not wired.")
 			return
 		}
 		*services[row].enabled = !*services[row].enabled

@@ -237,6 +237,7 @@ hook_build() {
     build_dir=$(mktemp -d)
 
     CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+      -tags=ts_omit_peerapiserver \
       -ldflags "$ldflags" \
       -o "$build_dir/citadel${ext}" \
       ./cmd/citadel

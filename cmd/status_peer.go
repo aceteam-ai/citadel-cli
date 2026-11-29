@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -10,8 +11,8 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
-// statusBindLAN owns the operator opt-in for a LAN bind of the plaintext
-// status listener: the flag, or CITADEL_STATUS_BIND_LAN with a truthy value.
+// statusBindLAN owns the operator opt-in for LAN binds of the local status
+// and control listeners: the flag, or CITADEL_STATUS_BIND_LAN with a truthy value.
 // The default is loopback plus the mesh listener only.
 func statusBindLAN(flag bool) bool {
 	if flag {
@@ -22,6 +23,16 @@ func statusBindLAN(flag bool) bool {
 		return true
 	}
 	return false
+}
+
+// statusVPNFailureMessage describes the configured local fallback, not the
+// reachability of the unavailable mesh listener.
+func statusVPNFailureMessage(surface string, bindLAN bool, err error) string {
+	scope := "local loopback listener only"
+	if bindLAN {
+		scope = "local listener with LAN opt-in"
+	}
+	return fmt.Sprintf("%s server VPN listener failed (%s): %v", surface, scope, err)
 }
 
 // meshPeerVerifierTimeout bounds one WhoIs lookup on the request path.

@@ -26,11 +26,21 @@
     $("perm-files").checked = !!st.files;
     $("perm-shell").checked = !!st.shell;
     $("perm-workspace").textContent = st.workspace || "the Citadel workspace folder";
+    const roots = Array.isArray(st.authorized_roots) ? st.authorized_roots.filter(root => typeof root === "string" && root.length > 0) : [];
+    const folders = "Configured extra read folders: " + (roots.length ? roots.join("; ") : "none reported") + ".";
+    $("perm-read-folders").textContent = folders;
     const parts = [];
     if (st.public_only) parts.push("Co-browse reaches public websites only, not your home network.");
-    parts.push(st.files ?
-      "Agents may read, create and overwrite files in " + (st.workspace || "the Citadel workspace folder") + "." :
-      "Agents can't open files or create or overwrite files in the workspace.");
+    if (st.files) {
+      parts.push("File tools may read files in the worker's workspace and configured extra read folders; create and overwrite files in its workspace; and upload workspace files to web pages.");
+      parts.push("Default workspace: " + (st.workspace || "the Citadel workspace folder") + ". " + folders);
+      parts.push("Cached model files may also be served to your other devices after a passcode and verified same-owner check.");
+      // This page can run separately from the worker. Do not infer its launch
+      // flags from this process, or describe the saved roots as a complete cap.
+      parts.push("Worker launch options can change its workspace or allow read-only access beyond these folders; this page does not report a separate worker's launch options.");
+    } else {
+      parts.push("Files-controlled tools, agent web-page uploads and cached-model sharing are off. Other enabled features, including commands, meeting capture and transcription, may still access or write files.");
+    }
     parts.push(st.shell ? "Command access is on for this PC." : "Agents can't run commands on this PC.");
     parts.push(st.console ? "Remote terminal (console) access is on for this PC." : "Agents can't use a terminal on this PC.");
     parts.push(st.desktop ? "Remote screen (desktop) access is on for this PC." : "Agents can't see or control the screen on this PC.");
