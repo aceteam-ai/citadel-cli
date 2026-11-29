@@ -1314,6 +1314,14 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 	// shutdown-interrupted meeting falls through to the ordinary terminal
 	// failure path below, never "Meeting cancelled".
 	if cancelled || job.Type == JobTypeMeetingJoin && errors.Is(err, context.Canceled) && rootErr == nil {
+		if job.Type == JobTypeSynthesizeSpeechStream {
+			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
+			if e := stream.WriteCancelled("Speech synthesis cancelled"); e != nil {
+				r.log("warning", "Failed to publish speech cancellation for job %s: %v", job.ID, e)
+			}
+			r.source.Ack(ctx, job)
+			return false
+		}
 		if job.Type == JobTypeMeetingJoin {
 			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
 			if e := stream.WriteCancelled("Meeting cancelled"); e != nil {
@@ -1638,9 +1646,11 @@ func (r *Runner) deferHuddleTeardown(ctx context.Context, job *Job, err error) {
 // into hard execution cancellation for HUDDLE_JOIN. MEETING_JOIN instead
 // declares a cooperative (graceful) Stop: it leaves the call and still records
 // and transcribes what was captured (#1506).
-// Other job types retain the existing pre-execution-only cancellation check.
+// SYNTHESIZE_SPEECH_STREAM uses the same hard cancellation with a shorter poll
+// interval so barge-in aborts the active sidecar request. Other job types retain
+// the existing pre-execution-only cancellation check.
 func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context.Context, func() bool) {
-	if job.Type != JobTypeHuddleJoin {
+	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream {
 		return ctx, func() bool { return false }
 	}
 	execCtx, cancelExec := context.WithCancel(ctx)
@@ -1651,6 +1661,9 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 	interval := r.huddleCancelPoll
 	if interval <= 0 {
 		interval = 250 * time.Millisecond
+	}
+	if job.Type == JobTypeSynthesizeSpeechStream {
+		interval = 50 * time.Millisecond
 	}
 	go func() {
 		defer close(done)
