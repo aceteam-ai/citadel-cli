@@ -106,6 +106,30 @@ platforms refuse before writing. The directory and entries must remain under
 the caller's exclusive control; these checks are not coordination with an
 external writer or a hostile same-user process.
 
+`journalCapacity` bounds admission before writing a pending record. At most 256
+terminal receipts can be created by this writer in one journal root. Every
+existing entry other than the verified lock consumes a slot, including unknown
+or special entries; names are read in a bounded batch without opening their
+contents or following links. The last available slot is reserved under the
+process lock. A full root refuses with `housekeeping_journal_capacity_reached`
+without creating a pending marker, pruning history or removing any entry.
+An existing unsettled marker still reports its hold before the capacity check.
+This bounds growth by this API, not arbitrary external writers or filesystem
+allocation. It is not automatic retention rotation: a future scheduled caller
+must surface exhaustion and provide separately reviewed operator maintenance,
+rather than hiding it or automatically discarding receipts. No such maintenance
+or scheduler is implemented here.
+
+Pending records omit the zero settlement timestamp; completed receipts include
+it. Unsupported platforms return `housekeeping_journal_platform_unsupported`
+before creating even the lock file. Linux and macOS mode checks intentionally
+refuse a lock whose owner bits were stripped by an unusual process umask. A
+future installer must use an appropriate private-file creation mask and report
+that refusal for operator inspection, not auto-repair or loosen the modes.
+Do not remove an unsettled marker to recover from a mode or capacity refusal.
+Native macOS directory-sync and lock execution acceptance is still outstanding;
+cross-compilation alone does not prove it.
+
 Before returning, the journal creates `pending.json` exclusively, writes a
 bounded alias-only record, fsyncs it, and fsyncs the root. Partial, corrupt or
 old markers are never overwritten, adopted or expired. The marker survives
@@ -185,4 +209,9 @@ roots and cancellation. They do not inspect live caches or prove cleanup safe.
 Journal tests additionally cover exclusive admission, persisted interrupted-run
 holds across new root handles, corrupt/partial records, private-file checks,
 terminal receipt ordering, non-reused run IDs and failed settlement retention.
+Capacity tests cover the last slot, repeated full-root refusal without pending
+creation, preserved arbitrary prior receipts, interrupted-run precedence and
+special entries counted without opening them. A platform fallback test asserts
+the explicit unsupported error and no writes; it must run natively on that OS
+to establish runtime acceptance.
 They use only owned temporary fixtures, not native cache or worktree roots.
