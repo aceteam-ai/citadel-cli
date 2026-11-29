@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -251,7 +252,7 @@ func TestCleanupJournalRefusesProtectedAndMalformedTargets(t *testing.T) {
 }
 
 func TestCleanupJournalRefusesNonPrivateOrLinkedLock(t *testing.T) {
-	for _, variant := range []string{"directory", "permissions", "symlink", "hardlink", "file-mode"} {
+	for _, variant := range []string{"directory", "permissions", "symlink", "hardlink", "file-mode", "fifo"} {
 		t.Run(variant, func(t *testing.T) {
 			dir := t.TempDir()
 			if err := os.Chmod(dir, 0700); err != nil {
@@ -276,6 +277,11 @@ func TestCleanupJournalRefusesNonPrivateOrLinkedLock(t *testing.T) {
 				}
 			case "file-mode":
 				err = root.WriteFile("journal.lock", nil, 0644)
+				if err == nil {
+					err = root.Chmod("journal.lock", 0644)
+				}
+			case "fifo":
+				err = syscall.Mkfifo(filepath.Join(dir, "journal.lock"), 0600)
 			}
 			if err != nil {
 				t.Fatal(err)

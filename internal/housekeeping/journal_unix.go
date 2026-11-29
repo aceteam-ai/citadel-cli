@@ -14,7 +14,14 @@ func lockJournal(root *os.Root) (*os.File, error) {
 	if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0700 || !journalOwner(dir) {
 		return nil, ErrJournalInput
 	}
-	f, err := root.OpenFile("journal.lock", os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+	if entry, err := root.Lstat("journal.lock"); err == nil {
+		if !entry.Mode().IsRegular() || entry.Mode().Perm() != 0600 || !journalOwner(entry) {
+			return nil, ErrJournalInput
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, ErrJournalIO
+	}
+	f, err := root.OpenFile("journal.lock", os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, ErrJournalIO
 	}
