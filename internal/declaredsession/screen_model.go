@@ -90,9 +90,30 @@ func newHolderScreen(harness string, cols, rows int, key [32]byte) (*holderScree
 	return m, nil
 }
 
-// Printf is the emulator's unknown-sequence callback. Arguments can contain
-// private screen bytes; discard them without formatting, logging or retaining.
-func (m *holderScreen) Printf(string, ...any) { m.failed = true }
+// Printf is the pinned emulator's diagnostic callback. It also reports known
+// mode changes, not just unsupported sequences. Accept only that exact format
+// and the finite set of modes whose effects the renderer implements. All other
+// diagnostics taint the observation. Never format or retain the arguments:
+// unsupported-sequence diagnostics can contain private screen bytes.
+func (m *holderScreen) Printf(format string, args ...any) {
+	if format == "setting mode %T(%v) to %v" && len(args) == 3 {
+		mode, ok := args[0].(ansi.Mode)
+		duplicate, duplicateOK := args[1].(ansi.Mode)
+		setting, settingOK := args[2].(ansi.ModeSetting)
+		if ok && duplicateOK && mode == duplicate && settingOK && (setting == ansi.ModeSet || setting == ansi.ModeReset) {
+			switch mode {
+			case ansi.CursorKeysMode, ansi.OriginMode, ansi.AutoWrapMode,
+				ansi.X10MouseMode, ansi.LineFeedNewLineMode, ansi.TextCursorEnableMode,
+				ansi.NumericKeypadMode, ansi.LeftRightMarginMode, ansi.NormalMouseMode,
+				ansi.HighlightMouseMode, ansi.ButtonEventMouseMode, ansi.AnyEventMouseMode,
+				ansi.FocusEventMode, ansi.SgrExtMouseMode, ansi.AltScreenMode,
+				ansi.SaveCursorMode, ansi.AltScreenSaveCursorMode, ansi.BracketedPasteMode:
+				return
+			}
+		}
+	}
+	m.failed = true
+}
 
 func (*holderScreen) String() string       { return "declared session screen model" }
 func (*holderScreen) GoString() string     { return "declared session screen model" }
@@ -110,7 +131,13 @@ func (m *holderScreen) close() error {
 	<-m.drainDone
 	termErr := m.term.Close()
 	m.term = nil
+	m.parser = nil
 	clear(m.key[:])
+	clear(m.history)
+	m.history = nil
+	m.harness = ""
+	m.partialBytes, m.sequence, m.inputBytes = 0, 0, 0
+	m.lastInput, m.draftSince = time.Time{}, time.Time{}
 	if pipeErr != nil || termErr != nil {
 		return errScreenModel
 	}

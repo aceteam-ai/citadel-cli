@@ -131,7 +131,7 @@ func TestScreenModelInputMetadataIsKeyedBoundedAndNeverClearedByEnter(t *testing
 }
 
 func TestScreenModelUnknownSequencesAndBoundsTaintInsteadOfReusingEmpty(t *testing.T) {
-	for _, variant := range []string{"oversize output", "oversize sequence", "unsupported CSI", "resize", "backward clock", "counter overflow"} {
+	for _, variant := range []string{"oversize output", "oversize sequence", "unsupported CSI", "unsupported mode", "resize", "backward clock", "counter overflow"} {
 		t.Run(variant, func(t *testing.T) {
 			m := screenFixture(t, "codex")
 			if err := m.output([]byte(modelFrame(""))); err != nil {
@@ -145,6 +145,8 @@ func TestScreenModelUnknownSequencesAndBoundsTaintInsteadOfReusingEmpty(t *testi
 				err = m.output([]byte("\x1b]0;" + strings.Repeat("x", maxScreenText+1)))
 			case "unsupported CSI":
 				err = m.output([]byte("\x1b[999z"))
+			case "unsupported mode":
+				err = m.output([]byte("\x1b[?99999h"))
 			case "resize":
 				err = m.resize(maxScreenCols+1, 24)
 			case "backward clock":
@@ -161,8 +163,29 @@ func TestScreenModelUnknownSequencesAndBoundsTaintInsteadOfReusingEmpty(t *testi
 	}
 }
 
+func TestScreenModelKnownModesDoNotInvalidateLayout(t *testing.T) {
+	m := screenFixture(t, "codex")
+	if err := m.output([]byte("\x1b[?25l\x1b[?2004h" + modelFrame("fixture-draft") + "\x1b[?25h\x1b[?2004l")); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.observe(); got.InputState != "draft" || !strings.Contains(got.Text, "fixture-draft") {
+		t.Fatal("supported mode invalidated layout")
+	}
+	// A diagnostic from a future dependency revision cannot silently become
+	// trusted, even when it resembles the allowlisted notification.
+	m.Printf("setting mode changed: %v", "private-fixture")
+	if !m.failed || m.observe().InputState != "unknown" {
+		t.Fatal("unrecognized diagnostic retained layout")
+	}
+}
+
 func TestScreenModelDiscardsRepliesAndClosesDrain(t *testing.T) {
 	m := screenFixture(t, "codex")
+	if _, err := m.input(time.Now(), strings.Repeat("a", 32), []byte("private-fixture")); err != nil {
+		t.Fatal(err)
+	}
+	// Retirement also clears the backing array, not only the slice header.
+	history := m.history
 	done := make(chan error, 1)
 	go func() { done <- m.output([]byte("\x1b[6n")) }()
 	select {
@@ -181,11 +204,34 @@ func TestScreenModelDiscardsRepliesAndClosesDrain(t *testing.T) {
 	default:
 		t.Fatal("drain still running")
 	}
-	if m.key != [32]byte{} || m.term != nil || m.observe().InputState != "unknown" {
+	if m.key != [32]byte{} || m.term != nil || m.parser != nil || m.observe().InputState != "unknown" {
 		t.Fatal("closed model retained active state")
+	}
+	if len(m.history) != 0 || history[0] != (inputMetadata{}) || m.harness != "" || !m.lastInput.IsZero() || !m.draftSince.IsZero() || m.inputBytes != 0 || m.sequence != 0 {
+		t.Fatal("closed model retained input metadata")
 	}
 	if err := m.close(); err != nil {
 		t.Fatal("close not idempotent")
+	}
+}
+
+func TestScreenModelAlternateBufferCannotReconcileInput(t *testing.T) {
+	m := screenFixture(t, "codex")
+	if err := m.output([]byte(modelFrame(""))); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	if _, err := m.input(at, strings.Repeat("a", 32), []byte("unsubmitted-fixture")); err != nil {
+		t.Fatal(err)
+	}
+	for _, frame := range []string{"\x1b[?1049h" + modelFrame(""), "\x1b[?1049l"} {
+		if err := m.output([]byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+		got := m.observe()
+		if got.InputState != "unknown" || got.UnconfirmedInputBytes != uint64(len("unsubmitted-fixture")) || !got.DraftSince.Equal(at) {
+			t.Fatal("buffer switch reconciled unconfirmed input")
+		}
 	}
 }
 

@@ -14,9 +14,11 @@ service or wake path constructs it yet.
   response drain invalidates the observation rather than reusing an old screen.
 - Terminal response bytes go only to a discard drain, never to a real terminal,
   harness or clipboard. No external logger or callbacks are installed. An
-  internal diagnostic sink invalidates the model without formatting or retaining
-  unknown-sequence diagnostic arguments. Retirement closes the response pipe,
-  joins the reader, closes the emulator and clears the model's key.
+  internal diagnostic sink accepts only the pinned renderer's exact finite
+  known-mode notification; every other diagnostic invalidates the model without
+  formatting or retaining its arguments. Retirement closes the response pipe,
+  joins the reader, closes the emulator and clears the model's key, retained
+  metadata backing array, parser reference and input timing/counters.
 - An input record contains connection alias, sequence, timestamp, length and a
   keyed digest, not content. The in-memory history holds 64 records; it is **not**
   the durable input audit required by the issue. HMAC-SHA256 uses a supplied
