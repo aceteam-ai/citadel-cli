@@ -26,6 +26,19 @@
     "Passphrase": "Passphrase", "Agent apps": "Other agent apps", "Audit log": "Activity log",
     "Harness": "Agent app settings", "Network": "Privacy",
   };
+  let autoUpdateState;
+
+  function privacyDetail(detail) {
+    // The doctor describes local mode, not a separately connected worker.
+    const local = detail.replace("Citadel makes no calls of its own", "Local mode makes no calls of its own");
+    let updates = "Automatic update settings could not be verified.";
+    if (autoUpdateState?.available === true && typeof autoUpdateState.enabled === "boolean") {
+      updates = autoUpdateState.enabled === true
+        ? "Automatic updates are enabled in settings; a running worker follows its update policy and may check for and install signed releases."
+        : "Automatic updates are off in settings.";
+    }
+    return local + " A connected background worker communicates with AceTeam while it runs. " + updates;
+  }
 
   function li(parent, text, cls) {
     const e = document.createElement("li");
@@ -39,7 +52,8 @@
     const ul = $("checks");
     ul.replaceChildren();
     for (const c of checks || []) {
-      const e = li(ul, (LABEL[c.status] || c.status) + ": " + (TITLE[c.what] || c.what) + ". " + c.detail, c.status === "FAIL" ? "danger" : "");
+      const detail = c.what === "Network" ? privacyDetail(c.detail) : c.detail;
+      const e = li(ul, (LABEL[c.status] || c.status) + ": " + (TITLE[c.what] || c.what) + ". " + detail, c.status === "FAIL" ? "danger" : "");
       e.dataset.status = c.status;
     }
   }
@@ -104,6 +118,7 @@
   async function load() {
     try {
       const st = await api("GET", "/api/setup/state");
+      autoUpdateState = st.auto_update;
       renderChecks(st.checks);
       renderApps(st.apps);
       renderSessions(st);
