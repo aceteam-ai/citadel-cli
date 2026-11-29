@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	streamPCM24K      = "pcm_s16le_24k_mono"
-	streamULaw8K      = "g711_ulaw_8k_mono"
-	streamMaxWAVBytes = 8 << 20
+	streamPCM24K        = "pcm_s16le_24k_mono"
+	streamULaw8K        = "g711_ulaw_8k_mono"
+	streamFrameDuration = 20 * time.Millisecond
+	streamMaxWAVBytes   = 8 << 20
 )
 
 // SynthesizeSpeechStreamConfig permits a loopback test server and clock to be
@@ -140,6 +141,15 @@ func (h *synthesizeSpeechStreamHandler) Execute(ctx context.Context, job *Job, s
 	firstAudio := time.Time{}
 	chunkCount := 0
 	for offset := 0; offset < len(pcm); offset += frameBytes {
+		if chunkCount > 0 {
+			frameDelay := time.NewTimer(streamFrameDuration)
+			select {
+			case <-ctx.Done():
+				frameDelay.Stop()
+				return speechStreamFailure(ctx.Err())
+			case <-frameDelay.C:
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return speechStreamFailure(err)
 		}

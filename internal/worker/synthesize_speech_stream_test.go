@@ -19,7 +19,23 @@ type speechChunkWriter struct {
 	mu      sync.Mutex
 	chunks  [][]byte
 	indexes []int
+	times   []time.Time
 	failAt  int
+}
+
+type speechCancelWriter struct {
+	*speechChunkWriter
+	cancel context.CancelFunc
+}
+
+func (w *speechCancelWriter) WriteChunk(content string, index int) error {
+	if err := w.speechChunkWriter.WriteChunk(content, index); err != nil {
+		return err
+	}
+	if index == 0 {
+		w.cancel()
+	}
+	return nil
 }
 
 func (w *speechChunkWriter) WriteChunk(content string, index int) error {
@@ -34,6 +50,7 @@ func (w *speechChunkWriter) WriteChunk(content string, index int) error {
 	}
 	w.chunks = append(w.chunks, b)
 	w.indexes = append(w.indexes, index)
+	w.times = append(w.times, time.Now())
 	return nil
 }
 
@@ -95,6 +112,9 @@ func TestSynthesizeSpeechStreamFrames(t *testing.T) {
 			if len(writer.chunks) != 3 || len(writer.chunks[0]) != tc.frameSize || writer.indexes[0] != 0 || writer.indexes[2] != 2 {
 				t.Fatalf("chunks=%d indexes=%v first=%d", len(writer.chunks), writer.indexes, len(writer.chunks[0]))
 			}
+			if elapsed := writer.times[2].Sub(writer.times[0]); elapsed < 35*time.Millisecond {
+				t.Fatalf("audio frames were published in a burst: %v", elapsed)
+			}
 			if result.Output["chunk_count"] != 3 || result.Output["sentence_index"] != 2 {
 				t.Errorf("output=%#v", result.Output)
 			}
@@ -142,6 +162,24 @@ func TestSynthesizeSpeechStreamCancelInFlight(t *testing.T) {
 	}
 	if len(writer.chunks) != 0 {
 		t.Fatal("audio published after cancellation")
+	}
+}
+
+func TestSynthesizeSpeechStreamBargeInDropsUnsentFrames(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(speechTestWAV(24000))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	writer := &speechCancelWriter{speechChunkWriter: &speechChunkWriter{failAt: -1}, cancel: cancel}
+	started := time.Now()
+	result, err := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{BaseURL: srv.URL}).Execute(ctx, speechTestJob(streamPCM24K), writer)
+	if !errors.Is(err, context.Canceled) || result.Status != JobStatusTerminalFailure || len(writer.chunks) != 1 {
+		t.Fatalf("barge-in result=%+v err=%v chunks=%d", result, err, len(writer.chunks))
+	}
+	if elapsed := time.Since(started); elapsed > 200*time.Millisecond {
+		t.Fatalf("barge-in stopped after %v", elapsed)
 	}
 }
 
