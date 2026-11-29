@@ -570,7 +570,8 @@ def replace_notarized_assets(runner, release, initial, directory, tag, *, manife
     updated = runner.api(f'releases/{release["id"]}')
     actual = asset_snapshot(updated, tag)
     require(
-        updated['draft'] is True
+        updated['id'] == release['id']
+        and updated['draft'] is True
         and updated['body'] == release['body']
         and updated['target_commitish'] == release['target_commitish']
         and all(actual[name][2] == 'sha256:' + digest(directory / name)
@@ -821,7 +822,8 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             )
             updated = runner.api(f'releases/{release["id"]}')
             require(
-                updated['draft'] is True
+                updated['id'] == release['id']
+                and updated['draft'] is True
                 and updated['body'] == notarized_body
                 and updated['target_commitish'] == release['target_commitish']
                 and asset_snapshot(updated, tag) == snapshot,

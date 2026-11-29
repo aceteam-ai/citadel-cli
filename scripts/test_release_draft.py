@@ -417,6 +417,10 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertEqual(self.fake.bytes['checksums.txt'], original['checksums.txt'])
         self.assertNotIn('checksums.txt.sig', self.fake.bytes)
         self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
+        uploads = [a for k, a in self.fake.calls if k == 'run' and a[:3] == ['gh', 'release', 'upload']]
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual({pathlib.Path(p).name for p in uploads[0][4:uploads[0].index('--repo')]},
+                         {release.APPLE_RECEIPT, f'citadel_{TAG}_darwin_amd64.tar.gz', f'citadel_{TAG}_darwin_arm64.tar.gz'})
         self.assertEqual(self.fake.bytes['citadel_' + TAG + '_linux_amd64.tar.gz'],
                          original['citadel_' + TAG + '_linux_amd64.tar.gz'])
         os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(self.fake.bytes[release.APPLE_RECEIPT]).hexdigest()
@@ -500,6 +504,10 @@ class ReleaseDraftTests(unittest.TestCase):
             release.sign_draft(self.fake, TAG)
         self.assertTrue(self.fake.release['draft'])
         self.assertTrue(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
+        uploads = [a for k, a in self.fake.calls if k == 'run' and a[:3] == ['gh', 'release', 'upload']]
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual({pathlib.Path(p).name for p in uploads[0][4:uploads[0].index('--repo')]},
+                         {'checksums.txt', 'checksums.txt.sig'})
         self.assertFalse(any(k == 'run' and a[0] in ('codesign', 'spctl', 'xcrun', 'security')
                              for k, a in self.fake.calls))
         self.assertFalse(any(k == 'run' and 'draft=false' in a for k, a in self.fake.calls))
