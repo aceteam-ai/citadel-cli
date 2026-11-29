@@ -702,6 +702,17 @@ class ReleaseDraftTests(unittest.TestCase):
                 release.Runner(self.tmp.name).run(['synthetic-private-argument'])
         self.assertNotIn('synthetic-', str(result.exception))
 
+    def test_ci_runs_packaged_mesh_feature_contract(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        workflow = (root / '.github/workflows/ci.yml').read_text()
+        check_job = workflow.split('\n  check:\n', 1)[1].split('\n  test:\n', 1)[0]
+        self.assertIn(
+            '      - name: Packaged mesh feature contract\n'
+            '        run: go test -race -tags=ts_omit_peerapiserver '
+            './internal/network/ -count=1\n',
+            check_job,
+        )
+
     def test_workflow_boundary_and_cpu_cap_are_pinned(self):
         root = pathlib.Path(__file__).resolve().parent.parent
         workflow = (root / '.github/workflows/release-draft.yml').read_text()
