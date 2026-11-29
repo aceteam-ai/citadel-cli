@@ -267,9 +267,20 @@ func (h *holder) request(request holderRequest) {
 		request.reply <- holderReply{frame: f}
 		return
 	}
-	if request.frame.Op == "input_status" {
+	if request.frame.Op == "input_status" || request.frame.Op == "screen" {
 		if request.frame.Incarnation != h.state.Incarnation || !oneOf(h.declaration.Attach.Local, "interactive", "readonly") {
 			request.reply <- holderReply{err: ErrRole}
+			return
+		}
+		if request.frame.Op == "screen" {
+			snapshot, err := h.screenSnapshot()
+			if err != nil {
+				request.reply <- holderReply{err: ErrUnavailable}
+				return
+			}
+			f := frame("screen")
+			f.ScreenSnapshot = &snapshot
+			request.reply <- holderReply{frame: f}
 			return
 		}
 		observation := h.inputStatus()

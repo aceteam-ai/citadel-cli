@@ -46,7 +46,7 @@ func TestHolderScreenOutputIsBoundToCurrentChildAndNotPersistedAsStatus(t *testi
 		t.Fatal("current child did not update screen")
 	}
 	// Existing console bytes are unchanged. No second screen projection enters
-	// State, Hello or metadata events; the explicit screen wire op is unbuilt.
+	// State, Hello or metadata events; text requires the explicit screen read.
 	if string(h.consolePending) != modelFrame("private-screen-fixture") || !h.writeState() || !h.flushPending() {
 		t.Fatal("screen observer changed console/state publication")
 	}

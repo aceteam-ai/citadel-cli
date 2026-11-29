@@ -3,8 +3,9 @@
 Refs #1656 and #1442. This branch is **WIP**, not a completed holder feature or
 native acceptance. The holder now owns a generation input ledger separately
 from the shadow renderer for supported harnesses. Explicit host-declared status
-reads now expose live metadata only. There is no raw-screen command or wake path,
-and an observation never authorizes input.
+reads now expose live metadata only. A separate explicit local screen command
+returns bounded sensitive text. There is no wake path, and an observation never
+authorizes input.
 
 ## Current component
 
@@ -46,8 +47,8 @@ and an observation never authorizes input.
   recognized empty layout is not native idle evidence. Enter, LF, bracketed
   paste and empty redraws do not erase unconfirmed input bytes.
 - Screen text is excluded from ordinary observation JSON and diagnostic
-  formatting. A later explicit local-only screen operation needs its own
-  bounded wire representation and existing peer/attach-policy checks.
+  formatting. Only the separate explicit local screen read returns text, using
+  its bounded representation and existing peer/attach-policy checks.
 
 ## Holder shadow integration
 
@@ -132,14 +133,43 @@ one-second deadline. Older holders may refuse or close; missing, stale,
 misbound or invalid metadata becomes `input_state: unknown`, not a new holder
 liveness failure. Draft timing is never reconstructed from a saved file.
 Recognized empty layout is still not positive native idle or submit evidence.
-Container-manager status parity and the explicit bounded local screen CLI are
-unfinished.
+Container-manager status/screen parity is unfinished.
 
 Synthetic/in-memory tests exercise holder policy, strict request/reply fields,
 sample freshness, generation binding and absence of raw text or persisted live
 evidence. The actual manager and CLI fixture paths are covered without a native
 process, terminal or socket. Removing the manager projection makes its
 regression fail; the restored selection passes repeated race runs.
+
+## Explicit local screen read
+
+`citadel sessions --node-config-dir /absolute/private/config screen NAME`
+returns one JSON snapshot, not a live stream. Its `text` field may contain
+sensitive terminal contents; do not pipe it to telemetry or shared logs. It is
+separate from the metadata-only list/status output and never enters persisted
+State, metadata events or diagnostic formatting. Existing console logging is
+unchanged. The command uses only the existing local manager and does not start
+the worker, log in, install trust or attach a controller.
+
+The manager shares the ordinary live scope/peer/identity proof before requesting
+the separate `screen` operation. Local interactive or readonly read policy,
+current declaration/version, running classification, incarnation/generation
+and fresh sample metadata must agree. The probe deadline is one second within
+a five-second CLI operation. An unsupported old holder, denied policy,
+incomplete output, uncertain resize, retirement or invalid sample refuses the
+read without emitting partial/stale text. No fallback reads saved state or logs.
+
+Text is UTF-8, at most 8 KiB, and uses plain newlines instead of renderer CRLF.
+Other terminal controls are refused. Current main/alternate buffer content is
+used, never scrollback. An unfamiliar layout can still be read locally while
+its input state remains unknown. Snapshot reads do not enqueue input, change
+controller ownership, submit text or prove native idle.
+
+The failing-first explicit-read fixture, strict in-memory wire tests, actual
+fake-manager path and CLI fixtures cover these boundaries. Removing the actual
+manager read hook makes the regression fail. The restored combined race suite
+passes five repetitions; macOS arm64/Windows amd64 package and CLI compile-only
+checks pass. This is not native screen or prompt acceptance.
 
 ## Dependency boundary
 
@@ -165,10 +195,10 @@ wrapper limits do not claim that the entire emulator uses only 8 KiB of memory.
    write outcomes. No terminal response wait or raw input persistence
    belongs in the actor's metadata audit. Keep existing record backpressure and
    never replay an ambiguous append as if it had failed without an effect.
-4. Finish container-manager live status parity and the explicit local screen
-   operation/CLI, preserving peer, incarnation, scope and attach-policy checks.
-   Host-declared metadata-only status is implemented; neither saved state nor
-   an empty-looking screen becomes current input authority.
+4. Finish container-manager live status/screen parity, preserving peer,
+   incarnation, scope and attach-policy checks. Host-declared metadata-only
+   status and the explicit local screen CLI are implemented; neither saved state
+   nor an empty-looking screen becomes current input authority.
 5. Add holder/transport/CLI fixture coverage and native canary acceptance. Current
    tests do not prove that a real harness's redraw is idle, or that its inputs
    have been submitted. The issue stays open until its acceptance is satisfied.

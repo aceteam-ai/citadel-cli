@@ -83,6 +83,68 @@ func TestDeclaredInputStatusMetadataPreservesLocalOnlyStartup(t *testing.T) {
 	}
 }
 
+type declaredScreenFixture struct {
+	declaredFakeLifecycle
+	readErr error
+	reads   int
+}
+
+func (f *declaredScreenFixture) Screen(ctx context.Context, name string) (declaredsession.ScreenSnapshot, error) {
+	f.reads++
+	if name != "fixture" {
+		return declaredsession.ScreenSnapshot{}, errors.New("unexpected fixture name")
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return declaredsession.ScreenSnapshot{}, errors.New("unbounded fixture read")
+	}
+	return declaredsession.ScreenSnapshot{Text: "synthetic-local-screen"}, f.readErr
+}
+
+func TestDeclaredScreenReadIsExplicitLocalBoundedAndHasNoOutputOnRefusal(t *testing.T) {
+	for _, mode := range []string{"valid", "refused", "old reader", "invalid name"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := declaredCommandTempDir(t)
+			rootCalls, closes, opens := 0, 0, 0
+			fake := &declaredScreenFixture{}
+			if mode == "refused" {
+				fake.readErr = declaredsession.ErrUnavailable
+			}
+			root := &cobra.Command{Use: "fixture", PersistentPreRun: func(*cobra.Command, []string) { rootCalls++ }, SilenceErrors: true}
+			root.AddCommand(newDeclaredSessionsCommand(func(selected string) (declaredLifecycle, func() error, error) {
+				opens++
+				if selected != dir {
+					t.Fatal("screen read changed explicit local selection")
+				}
+				closeStore := func() error { closes++; return nil }
+				if mode == "old reader" {
+					return &declaredFakeLifecycle{}, closeStore, nil
+				}
+				return fake, closeStore, nil
+			}))
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(new(bytes.Buffer))
+			name := "fixture"
+			if mode == "invalid name" {
+				name = "../other"
+			}
+			root.SetArgs([]string{"sessions", "--node-config-dir", dir, "screen", name})
+			err := root.Execute()
+			if mode == "valid" {
+				var value declaredsession.ScreenSnapshot
+				if err != nil || json.Unmarshal(output.Bytes(), &value) != nil || value.Text != "synthetic-local-screen" || fake.reads != 1 {
+					t.Fatal("explicit screen CLI did not render its single local snapshot")
+				}
+			} else if err == nil || output.Len() != 0 {
+				t.Fatal("screen CLI emitted partial text on refusal")
+			}
+			if rootCalls != 0 || closes != opens || (mode == "invalid name" && opens != 0) {
+				t.Fatal("screen CLI invoked nonlocal startup or leaked its store")
+			}
+		})
+	}
+}
+
 func TestDeclaredLifecycleLocalOnly(t *testing.T) {
 	for _, action := range []string{"list", "status", "start", "stop", "restart"} {
 		t.Run(action, func(t *testing.T) {

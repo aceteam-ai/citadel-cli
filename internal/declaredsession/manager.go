@@ -133,6 +133,12 @@ func (m *Manager) observe(ctx context.Context, declaration Declaration, session 
 }
 
 func (m *Manager) observeWithInput(ctx context.Context, declaration Declaration, session *SessionStore, withInput bool) (ManagedStatus, managerSocket, error) {
+	return m.observeWithPeer(ctx, declaration, session, withInput, nil)
+}
+
+// read is used only by explicit local reads, after the existing live ownership
+// checks. Lifecycle callers leave it nil and never request sensitive snapshots.
+func (m *Manager) observeWithPeer(ctx context.Context, declaration Declaration, session *SessionStore, withInput bool, read func(managerPeer, ManagedStatus) error) (ManagedStatus, managerSocket, error) {
 	result := ManagedStatus{Name: declaration.Name, Classification: "not_started"}
 	if withInput {
 		result.InputState = "unknown"
@@ -189,6 +195,11 @@ func (m *Manager) observeWithInput(ctx context.Context, declaration Declaration,
 				}
 				if withInput {
 					projectInputStatus(ctx, &result, declaration, peer)
+				}
+				if read != nil {
+					if err := read(peer, result); err != nil {
+						return result, socket, err
+					}
 				}
 				return result, socket, nil
 			}

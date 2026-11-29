@@ -77,6 +77,7 @@ type wireFrame struct {
 	Hello            *Hello            `json:"hello,omitempty"`
 	State            *State            `json:"state,omitempty"`
 	InputObservation *InputObservation `json:"input_observation,omitempty"`
+	ScreenSnapshot   *ScreenSnapshot   `json:"screen_snapshot,omitempty"`
 }
 
 // Reject duplicate and noncanonical fields at every object depth before typed
@@ -138,6 +139,9 @@ func decodeFrame(raw []byte) (wireFrame, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&frame) != nil || frame.Version != ProtocolVersion || frame.Op == "" {
+		return wireFrame{}, ErrProtocol
+	}
+	if (frame.ScreenSnapshot != nil && frame.Op != "screen") || (frame.InputObservation != nil && frame.Op != "input_status") {
 		return wireFrame{}, ErrProtocol
 	}
 	return frame, nil
@@ -237,7 +241,7 @@ func validDimensions(cols, rows uint16) bool {
 func validClientFrame(f wireFrame, attached bool) bool {
 	// No client-supplied state, hello, reason or sequence can become authority
 	// or a reflected diagnostic. Per-operation fields form a closed allowlist.
-	if f.State != nil || f.Hello != nil || f.InputObservation != nil || f.Reason != "" || f.Sequence != 0 {
+	if f.State != nil || f.Hello != nil || f.InputObservation != nil || f.ScreenSnapshot != nil || f.Reason != "" || f.Sequence != 0 {
 		return false
 	}
 	switch f.Op {
@@ -251,7 +255,7 @@ func validClientFrame(f wireFrame, attached bool) bool {
 		return attached && f.Incarnation == "" && !f.ReadOnly && !f.TakeControl && f.Cols == 0 && f.Rows == 0 && len(f.Data) == 0
 	case "status":
 		return !attached && f.Incarnation == "" && !f.ReadOnly && !f.TakeControl && f.Cols == 0 && f.Rows == 0 && len(f.Data) == 0
-	case "input_status":
+	case "input_status", "screen":
 		return !attached && validIncarnation(f.Incarnation) && !f.ReadOnly && !f.TakeControl && f.Cols == 0 && f.Rows == 0 && len(f.Data) == 0
 	case "stop", "restart", "reload":
 		return !attached && f.Incarnation != "" && !f.ReadOnly && !f.TakeControl && f.Cols == 0 && f.Rows == 0 && len(f.Data) == 0

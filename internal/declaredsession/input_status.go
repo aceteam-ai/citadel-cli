@@ -33,8 +33,11 @@ func (o InputObservation) valid(incarnation string, generation uint64, now time.
 
 func (h *holder) inputStatus() InputObservation {
 	now := time.Now().UTC()
+	return h.inputObservation(now, h.observeScreen())
+}
+
+func (h *holder) inputObservation(now time.Time, observation screenObservation) InputObservation {
 	result := InputObservation{Incarnation: h.state.Incarnation, ChildGeneration: h.state.ChildGeneration, ObservedAt: now, InputState: "unknown"}
-	observation := h.observeScreen()
 	result.InputState, result.UnconfirmedInputBytes = observation.InputState, observation.UnconfirmedInputBytes
 	if !observation.DraftSince.IsZero() {
 		at := observation.DraftSince
@@ -54,7 +57,7 @@ func (c *Client) InputStatus(ctx context.Context) (InputObservation, error) {
 	request := frame("input_status")
 	request.Incarnation = c.hello.Incarnation
 	reply, err := c.request(ctx, request)
-	if err != nil || reply.Op != "input_status" || reply.InputObservation == nil || reply.State != nil || reply.Hello != nil || reply.Incarnation != "" || reply.ReadOnly || reply.TakeControl || reply.Cols != 0 || reply.Rows != 0 || len(reply.Data) != 0 || reply.Reason != "" || reply.Sequence != 0 || !reply.InputObservation.valid(c.hello.Incarnation, c.hello.ChildGeneration, time.Now()) {
+	if err != nil || reply.Op != "input_status" || reply.InputObservation == nil || reply.ScreenSnapshot != nil || reply.State != nil || reply.Hello != nil || reply.Incarnation != "" || reply.ReadOnly || reply.TakeControl || reply.Cols != 0 || reply.Rows != 0 || len(reply.Data) != 0 || reply.Reason != "" || reply.Sequence != 0 || !reply.InputObservation.valid(c.hello.Incarnation, c.hello.ChildGeneration, time.Now()) {
 		return InputObservation{}, ErrProtocol
 	}
 	return *reply.InputObservation, nil

@@ -26,6 +26,7 @@ var errScreenModel = errors.New("declared session screen unavailable")
 type screenObservation struct {
 	InputState            string
 	Text                  string `json:"-"`
+	ScreenAvailable       bool   `json:"-"`
 	DraftSince            time.Time
 	LastControllerInput   time.Time
 	UnconfirmedInputBytes uint64
@@ -188,6 +189,7 @@ func (m *holderScreen) observe() screenObservation {
 		return result
 	}
 	result.Text = text
+	result.ScreenAvailable = true
 	if !oneOf(m.harness, "claude-code", "codex", "qwen", "ace-cli") {
 		return result
 	}
