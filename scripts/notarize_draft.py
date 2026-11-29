@@ -5,6 +5,7 @@ checks. This module never reads a credential or creates a notary profile.
 """
 
 import json
+import hashlib
 import pathlib
 import re
 import tarfile
@@ -85,6 +86,10 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
             raise Refused('notary response was invalid') from error
         require(isinstance(outcome, dict) and outcome.get('status') == 'Accepted',
                 'notary submission was not accepted')
+        submission_id = outcome.get('id')
+        require(isinstance(submission_id, str) and re.fullmatch(
+            r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', submission_id),
+            'notary submission id is invalid')
         runner.run(['codesign', '--verify', '--strict', str(binary)], timeout=120)
         # A bare Mach-O in tar.gz cannot be stapled. Gatekeeper finds the
         # accepted ticket online; refuse if that assessment is unavailable.
@@ -93,13 +98,26 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
         with tarfile.open(replacement, 'w:gz') as archive:
             archive.add(binary, arcname='citadel')
         replacement.replace(archive_path)
+        with binary.open('rb') as signed:
+            binary_digest = hashlib.file_digest(signed, 'sha256').hexdigest()
+        return {
+            'notary_submission_id': submission_id,
+            'notary_status': 'Accepted',
+            'codesign_verified': True,
+            'hardened_runtime': True,
+            'timestamp_requested': True,
+            'spctl_accepted': True,
+            'binary_sha256': binary_digest,
+        }
 
 
 def notarize_archives(runner, directory, tag, profile='citadel-notary'):
     valid_profile(profile)
     keychain, identity = login_identity(runner)
+    results = {}
     for arch in ('amd64', 'arm64'):
-        notarize_archive(
+        results[arch] = notarize_archive(
             runner, directory / f'citadel_{tag}_darwin_{arch}.tar.gz',
             profile, keychain, identity,
         )
+    return results

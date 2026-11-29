@@ -37,7 +37,7 @@ class AppleCommands:
             with pathlib.Path(argv[-1]).open('ab') as binary:
                 binary.write(b'SIGNED')
         if argv[:3] == ['xcrun', 'notarytool', 'submit']:
-            return '{"status":"' + self.status + '"}'
+            return '{"status":"' + self.status + '","id":"11111111-2222-3333-4444-555555555555"}'
         return ''
 
 
@@ -179,20 +179,19 @@ class NotaryTests(unittest.TestCase):
                     f'notarized-{arch}'.encode()
                 )
             release.rebuild_manifest(directory, TAG)
-            (directory / 'checksums.txt.sig').write_bytes(b'signed manifest')
+            (directory / release.APPLE_RECEIPT).write_bytes(b'stage A attestation')
             result = release.replace_notarized_assets(runner, original, initial, directory, TAG)
             deleted = [argv[4] for kind, argv in runner.calls if kind == 'run'
                        and argv[:4] == ['gh', 'api', '--method', 'DELETE']]
             expected = [f'citadel_{TAG}_darwin_{arch}.tar.gz' for arch in ('amd64', 'arm64')]
-            expected += ['checksums.txt']
             self.assertEqual(
                 deleted,
                 [f'repos/{release.REPO}/releases/assets/{initial[name][0]}' for name in expected],
             )
             self.assertEqual(result['citadel_' + TAG + '_linux_amd64.tar.gz'],
                              initial['citadel_' + TAG + '_linux_amd64.tar.gz'])
-            self.assertEqual(result['checksums.txt.sig'][2],
-                             'sha256:' + hashlib.sha256(b'signed manifest').hexdigest())
+            self.assertEqual(result[release.APPLE_RECEIPT][2],
+                             'sha256:' + hashlib.sha256(b'stage A attestation').hexdigest())
 
     def test_changed_draft_refuses_before_asset_deletion(self):
         with tempfile.TemporaryDirectory() as root:
