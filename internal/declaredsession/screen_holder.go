@@ -1,10 +1,13 @@
 package declaredsession
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // The holder owns these methods in its actor loop. Observation is live-only:
-// neither screen bytes nor model metadata are added to State, Hello or Event.
-// This integration is not wake authority or the durable input audit.
+// screen bytes are never added to State, Hello or Event. Input intents persist
+// only bounded metadata. Neither observer nor audit is wake authority.
 func (h *holder) retireObservation(reason string) {
 	h.retireScreen(reason)
 	h.inputLedger.close()
@@ -81,30 +84,50 @@ func (h *holder) screenOutput(part outputPart) {
 	}
 }
 
-func (h *holder) recordInput(viewer *holderViewer, data []byte) {
-	if h.inputLedger == nil {
-		return
+func (h *holder) recordInput(viewer *holderViewer, data []byte) error {
+	if h.storageFailed || h.quarantined || h.cleaning || h.stopRequested || h.logs == nil {
+		return ErrUnavailable
 	}
-	if h.inputChild != h.state.ChildGeneration {
+	if h.inputLedger == nil || h.inputChild != h.state.ChildGeneration {
 		h.retireObservation("generation_mismatch")
-		return
+		return ErrUnavailable
 	}
 	if viewer == nil {
 		h.inputLedger.failed = true
 		h.retireScreen("input_unavailable")
-		return
+		return ErrUnavailable
 	}
 	origin := inputOrigin{Source: "unknown", Epoch: h.epoch, Generation: h.state.ChildGeneration}
 	if viewer.peerPID > 0 {
 		origin.Source, origin.PeerPID = "local_peer", viewer.peerPID
 	}
-	// Record queue admission, not proof of a human, completed terminal write or
-	// submit. Revoked/expired/partially applied writes keep uncertainty until a
-	// separately reviewed reconciliation path exists. Failed queue admissions
-	// never call this method.
-	if _, err := h.inputLedger.inputFrom(time.Now(), viewer.id, origin, data); err != nil {
+	intent, err := h.inputLedger.prepare(time.Now(), viewer.id, origin, data)
+	if err != nil {
 		h.retireScreen("input_unavailable")
+		return ErrUnavailable
 	}
+	// Preserve the existing console/lifecycle record order. Contention refuses
+	// this input; it never stores raw input for a later automatic retry.
+	if !h.flushPending() {
+		return ErrBusy
+	}
+	if h.storageFailed {
+		return ErrUnavailable
+	}
+	event := Event{Kind: "input_intent", At: intent.At, Incarnation: h.state.Incarnation, ChildGeneration: h.state.ChildGeneration, ViewerID: viewer.id, Role: "controller", Input: &intent}
+	err = h.logs.AppendEvent(event)
+	if errors.Is(err, ErrBusy) {
+		return ErrBusy // No record lock acquired, no effect, no deferred intent.
+	}
+	if err != nil {
+		// A failed append may have partially persisted. Never replay it or reuse
+		// its accounting to authorize more input after this ambiguous failure.
+		h.storageFailed, h.inputLedger.failed = true, true
+		h.retireScreen("input_unavailable")
+		return ErrUnavailable
+	}
+	h.inputLedger.remember(intent)
+	return nil
 }
 
 func (h *holder) screenResize(cols, rows uint16) {

@@ -151,15 +151,16 @@ type StopMarker struct {
 // Event intentionally has no free-form detail, argv, environment value or
 // console field. Kind/Reason are finite code-owned vocabularies.
 type Event struct {
-	Kind               string    `json:"kind"`
-	At                 time.Time `json:"at"`
-	Incarnation        string    `json:"incarnation"`
-	ChildGeneration    uint64    `json:"child_generation,omitempty"`
-	ViewerID           string    `json:"viewer_id,omitempty"`
-	Role               string    `json:"role,omitempty"`
-	Reason             string    `json:"reason,omitempty"`
-	ResolvedExecutable string    `json:"resolved_executable,omitempty"`
-	EnvironmentHash    string    `json:"environment_hash,omitempty"`
+	Kind               string         `json:"kind"`
+	At                 time.Time      `json:"at"`
+	Incarnation        string         `json:"incarnation"`
+	ChildGeneration    uint64         `json:"child_generation,omitempty"`
+	ViewerID           string         `json:"viewer_id,omitempty"`
+	Role               string         `json:"role,omitempty"`
+	Reason             string         `json:"reason,omitempty"`
+	ResolvedExecutable string         `json:"resolved_executable,omitempty"`
+	EnvironmentHash    string         `json:"environment_hash,omitempty"`
+	Input              *inputMetadata `json:"input,omitempty"`
 }
 
 type Paths struct {

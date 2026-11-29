@@ -26,8 +26,10 @@ its observations.
 - An input record contains connection alias, sequence, timestamp, length,
   holder-derived origin and a keyed digest, not content. The origin includes
   the connection's kernel peer PID plus controller epoch and child generation
-  when known. The in-memory history holds 64 records; it is **not**
-  the durable input audit required by the issue. HMAC-SHA256 uses a supplied
+  when known. The in-memory history holds 64 records; a bounded metadata-only
+  `input_intent` also precedes each terminal input queue admission in the
+  existing owner-private event log. Intent is not delivery or submit proof.
+  HMAC-SHA256 uses a supplied
   per-generation ephemeral key so short inputs do not become reusable plain-hash
   fingerprints. The holder generates a fresh ephemeral key per child generation,
   never persists or exposes it, and clears the temporary key copy. Tests supply
@@ -56,11 +58,25 @@ its observations.
   backpressure boundary reaches the renderer. Deferred chunks do not advance
   the model before their existing stream/console admission, or get fed twice
   when retried. Queued/deferred output makes observations unknown.
-- Accepted controller input records in-memory queue admission only. Readonly
-  and full-queue refusals do not enter that accounting. Enqueue is not proof of
+- Controller input first prepares metadata without mutating accounting,
+  flushes earlier console/lifecycle records, and synchronously appends its exact
+  intent through the existing record lock and synced, rotated event writer.
+  Only a successful append advances the independent ledger and permits enqueue.
+  A busy record lock refuses the batch without retaining input for automatic
+  replay. An ambiguous append failure holds storage/accounting unavailable and
+  admits no further terminal input. Missing accounting also refuses input.
+  Readonly and already-full-queue refusals do not enter that accounting.
+  An intent survives a later enqueue failure as uncertainty, never as delivered
+  bytes, and later intents cannot reuse its sequence. Event validation binds
+  controller, epoch, child generation and timestamp and accepts only a keyed
+  digest and bounded length; unrelated events cannot carry input metadata.
+  This is bounded local history, not an unbounded audit archive or a source of
+  restored live authority. No outcome or submit receipt is implemented yet.
+  Enqueue is not proof of
   a human, a completed write or submission. Controller-transfer barriers,
   lifecycle transitions, missing children, storage failures and EOF all prevent
-  current observations. Existing child control and console bytes are unchanged.
+  current observations. Existing child custody and console bytes are unchanged;
+  input now requires successful audit admission before its queue effect.
 - Applied-resize acknowledgements are not implemented yet. An admitted
   nontrivial resize retires the model with `resize_unconfirmed`; its generation
   stays unknown, even if the native resize subsequently succeeds. Same-size
@@ -103,10 +119,10 @@ wrapper limits do not claim that the entire emulator uses only 8 KiB of memory.
    paths; the existing local-peer evidence does not attest a human. Reconcile
    queued, partially written, cancelled and applied input without inventing
    submit proof.
-3. Persist bounded metadata-only input events with existing record backpressure
-   and durable audit admission before terminal effects. Handle audit failure
-   before advertising complete input accounting; do not block the actor on a
-   terminal response or discard existing console bytes.
+3. Complete delivery/outcome metadata and submit reconciliation on top of the
+   durable pre-effect intent. No terminal response wait or raw input persistence
+   belongs in the actor's metadata audit. Keep existing record backpressure and
+   never replay an ambiguous append as if it had failed without an effect.
 4. Add live-only input state and draft timing to status without turning a saved
    state file into current input authority. Review protocol compatibility before
    extending the strict frame decoder. Add the explicit local screen operation

@@ -234,6 +234,17 @@ func (h *holder) viewerOperation(request holderRequest) holderReply {
 		if viewer.ceiling || h.controller != viewer.id || h.controlPending || h.terminal == nil || h.state.Phase != "running" {
 			return holderReply{err: ErrRole}
 		}
+		if h.storageFailed || h.quarantined || h.cleaning || h.stopRequested || h.terminal.generation != h.state.ChildGeneration {
+			return holderReply{err: ErrUnavailable}
+		}
+		if len(h.terminal.queue) == cap(h.terminal.queue) {
+			return holderReply{err: ErrBusy}
+		}
+		if request.frame.Op == "input" {
+			if err := h.recordInput(viewer, request.frame.Data); err != nil {
+				return holderReply{err: err}
+			}
+		}
 		op := inputOperation{epoch: h.epoch, data: append([]byte(nil), request.frame.Data...), cols: request.frame.Cols, rows: request.frame.Rows}
 		if !h.terminal.enqueue(op) {
 			return holderReply{err: ErrBusy}
@@ -241,8 +252,6 @@ func (h *holder) viewerOperation(request holderRequest) holderReply {
 		if request.frame.Op == "resize" {
 			h.screenResize(request.frame.Cols, request.frame.Rows)
 			h.cols, h.rows = request.frame.Cols, request.frame.Rows
-		} else {
-			h.recordInput(viewer, request.frame.Data)
 		}
 	default:
 		return holderReply{err: ErrProtocol}

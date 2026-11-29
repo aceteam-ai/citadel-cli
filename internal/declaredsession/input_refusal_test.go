@@ -144,6 +144,8 @@ func TestAttachmentDropsRefusedFramesButPreservesRoleOutputPingAndFreshInput(t *
 				h.child = child
 				h.terminal = &terminalIO{queue: make(chan inputOperation, 1), done: make(chan struct{}), generation: h.state.ChildGeneration}
 				h.cols, h.rows = 80, 24
+				h.startScreen()
+				t.Cleanup(func() { h.retireObservation("fixture_retired") })
 				server := &holderServers{holder: h, ctx: ctx}
 				conn := newRefusalConnection()
 				defer conn.Close()

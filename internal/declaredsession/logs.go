@@ -3,6 +3,7 @@ package declaredsession
 import (
 	"encoding/json"
 	"path/filepath"
+	"strings"
 )
 
 type LogKind string
@@ -33,7 +34,21 @@ func (l *Logs) AppendConsole(raw []byte) error {
 }
 
 func (l *Logs) AppendEvent(event Event) error {
-	if !oneOf(event.Kind, "spawn", "exit", "restart_scheduled", "attach", "detach", "controller_changed", "reload", "drift", "lease_result", "stop", "storage_failure") || event.At.IsZero() || !validIncarnation(event.Incarnation) || len(event.ViewerID) > 128 || (event.Role != "" && !oneOf(event.Role, "interactive", "readonly", "controller", "viewer")) || !oneOf(event.Reason, "", "protocol_error", "slow_viewer", "viewer_detached", "controller_transfer", "child_exit", "child_failure", "operator_stop", "operator_restart", "config_changed", "storage_failure", "cleanup_unconfirmed") {
+	if err := validateEvent(event); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(event)
+	if err != nil || len(raw)+1 > MaxEventBytes {
+		return ErrUnsafe
+	}
+	raw = append(raw, '\n')
+	return l.session.withRecord(func() error {
+		return appendLogAt(l.session.dir, string(EventsLog), raw, l.policy, l.session.store.uid)
+	})
+}
+
+func validateEvent(event Event) error {
+	if !oneOf(event.Kind, "spawn", "exit", "restart_scheduled", "attach", "detach", "controller_changed", "reload", "drift", "lease_result", "stop", "storage_failure", "input_intent") || event.At.IsZero() || !validIncarnation(event.Incarnation) || len(event.ViewerID) > 128 || (event.Role != "" && !oneOf(event.Role, "interactive", "readonly", "controller", "viewer")) || !oneOf(event.Reason, "", "protocol_error", "slow_viewer", "viewer_detached", "controller_transfer", "child_exit", "child_failure", "operator_stop", "operator_restart", "config_changed", "storage_failure", "cleanup_unconfirmed") {
 		return ErrUnsafe
 	}
 	for _, ch := range event.ViewerID {
@@ -44,14 +59,17 @@ func (l *Logs) AppendEvent(event Event) error {
 	if (event.ResolvedExecutable != "" && !filepath.IsAbs(event.ResolvedExecutable)) || (event.EnvironmentHash != "" && !validDigest(event.EnvironmentHash)) {
 		return ErrUnsafe
 	}
-	raw, err := json.Marshal(event)
-	if err != nil || len(raw)+1 > MaxEventBytes {
+	if event.Kind != "input_intent" {
+		if event.Input != nil {
+			return ErrUnsafe
+		}
+		return nil
+	}
+	i := event.Input
+	if i == nil || i.Sequence == 0 || !i.At.Equal(event.At) || !validIncarnation(i.Controller) || i.Controller != event.ViewerID || i.Length < 1 || i.Length > maxInputBytes || !i.Origin.valid() || i.Origin.Epoch == 0 || i.Origin.Generation != event.ChildGeneration || event.ChildGeneration == 0 || event.Role != "controller" || event.Reason != "" || event.ResolvedExecutable != "" || event.EnvironmentHash != "" || !strings.HasPrefix(i.Digest, "hmac-sha256:") || !validDigest("sha256:"+strings.TrimPrefix(i.Digest, "hmac-sha256:")) {
 		return ErrUnsafe
 	}
-	raw = append(raw, '\n')
-	return l.session.withRecord(func() error {
-		return appendLogAt(l.session.dir, string(EventsLog), raw, l.policy, l.session.store.uid)
-	})
+	return nil
 }
 
 // Tail reads only the named current log, not arbitrary paths or support bundles.

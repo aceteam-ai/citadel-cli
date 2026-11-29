@@ -121,8 +121,9 @@ func TestHolderScreenRecordsOnlyAdmittedControllerInput(t *testing.T) {
 		t.Fatal("empty redraw cleared queued/partial/expired input uncertainty")
 	}
 	raw, err := json.Marshal(h.screen.history)
-	if err != nil || bytes.Contains(raw, f.Data) || len(h.logs.(*fakeHolderLogs).events) != 0 {
-		t.Fatal("in-memory input audit exposed text or claimed durability")
+	logs := h.logs.(*fakeHolderLogs)
+	if err != nil || bytes.Contains(raw, f.Data) || len(logs.events) != 1 || logs.events[0].Kind != "input_intent" || logs.events[0].Input == nil || *logs.events[0].Input != event {
+		t.Fatal("input intent exposed text or differs from accounting")
 	}
 }
 

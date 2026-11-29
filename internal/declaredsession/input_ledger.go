@@ -40,7 +40,7 @@ func (o inputOrigin) valid() bool {
 }
 
 // inputLedger is actor-owned and independent of the VT renderer's lifetime.
-// It records bounded in-memory queue admissions, not durable audit or delivery.
+// Its history records bounded input intents, not proof of terminal delivery.
 type inputLedger struct {
 	key        [32]byte
 	history    []inputMetadata
@@ -88,6 +88,17 @@ func (l *inputLedger) input(at time.Time, controller string, data []byte) (input
 }
 
 func (l *inputLedger) inputFrom(at time.Time, controller string, origin inputOrigin, data []byte) (inputMetadata, error) {
+	event, err := l.prepare(at, controller, origin, data)
+	if err != nil {
+		return inputMetadata{}, err
+	}
+	l.remember(event)
+	return event, nil
+}
+
+// prepare does not advance accounting. The holder must first persist this
+// exact intent, then remember it, then permit the terminal queue effect.
+func (l *inputLedger) prepare(at time.Time, controller string, origin inputOrigin, data []byte) (inputMetadata, error) {
 	if l == nil || l.closed || l.failed || l.key == [32]byte{} || !origin.valid() || at.IsZero() || at.Before(l.lastInput) || len(data) == 0 || len(data) > maxInputBytes || len(controller) != 32 || l.sequence == ^uint64(0) || ^uint64(0)-l.inputBytes < uint64(len(data)) {
 		if l != nil {
 			l.failed = true
@@ -100,22 +111,26 @@ func (l *inputLedger) inputFrom(at time.Time, controller string, origin inputOri
 			return inputMetadata{}, errInputLedger
 		}
 	}
-	l.sequence++
-	l.inputBytes += uint64(len(data))
-	l.lastInput = at.UTC()
+	mac := hmac.New(sha256.New, l.key[:])
+	_, _ = mac.Write(data)
+	return inputMetadata{Sequence: l.sequence + 1, At: at.UTC(), Controller: controller, Length: len(data), Digest: "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil)), Origin: origin}, nil
+}
+
+// remember is actor-only and consumes the metadata just prepared by this
+// ledger. An intent remains uncertain even if subsequent enqueue/delivery fails.
+func (l *inputLedger) remember(event inputMetadata) {
+	l.sequence = event.Sequence
+	l.inputBytes += uint64(event.Length)
+	l.lastInput = event.At
 	if l.draftSince.IsZero() {
 		l.draftSince = l.lastInput
 	}
-	mac := hmac.New(sha256.New, l.key[:])
-	_, _ = mac.Write(data)
-	event := inputMetadata{Sequence: l.sequence, At: l.lastInput, Controller: controller, Length: len(data), Digest: "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil)), Origin: origin}
 	if len(l.history) == inputHistorySize {
 		copy(l.history, l.history[1:])
 		l.history[len(l.history)-1] = event
 	} else {
 		l.history = append(l.history, event)
 	}
-	return event, nil
 }
 
 func (l *inputLedger) observation() screenObservation {
