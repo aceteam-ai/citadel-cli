@@ -3,9 +3,9 @@
 Refs #1656 and #1442. This branch is **WIP**, not a completed holder feature or
 native acceptance. The holder now owns a generation input ledger separately
 from the shadow renderer for supported harnesses. Explicit host-declared status
-reads now expose live metadata only. A separate explicit local screen command
-returns bounded sensitive text. There is no wake path, and an observation never
-authorizes input.
+reads now expose live metadata only for host and container declarations. A
+separate explicit local screen command returns bounded sensitive text. There is
+no wake path, and an observation never authorizes input.
 
 ## Current component
 
@@ -126,14 +126,14 @@ representations stay unchanged for older strict clients. The holder requires
 the current incarnation and an interactive or readonly local attach policy;
 existing local transport peer admission still applies.
 
-Only explicit host-declared status/inventory reads probe the operation, after
-the ordinary live scope, peer and holder identity checks succeed. Lifecycle and
+Only explicit declared status/inventory reads probe the operation, after
+the backend's live custody, peer and holder identity checks succeed. Lifecycle and
 readiness observations keep their existing exchange. The optional probe has a
 one-second deadline. Older holders may refuse or close; missing, stale,
 misbound or invalid metadata becomes `input_state: unknown`, not a new holder
 liveness failure. Draft timing is never reconstructed from a saved file.
 Recognized empty layout is still not positive native idle or submit evidence.
-Container-manager status/screen parity is unfinished.
+Container read wiring is present, but native engine/holder acceptance is unfinished.
 
 Synthetic/in-memory tests exercise holder policy, strict request/reply fields,
 sample freshness, generation binding and absence of raw text or persisted live
@@ -171,6 +171,43 @@ manager read hook makes the regression fail. The restored combined race suite
 passes five repetitions; macOS arm64/Windows amd64 package and CLI compile-only
 checks pass. This is not native screen or prompt acceptance.
 
+## Container read routing
+
+The same explicit list/status/screen commands now select host or container
+custody from the current declaration. Host lifecycle control remains unchanged:
+start/stop/restart still refuse container declarations. A read never wakes,
+sleeps, recreates or reconciles a container. Runtime selection retains the
+existing preference/override policy but its read-path capability probes share
+the operation's cancellation; cancellation is not evidence for engine fallback.
+
+The container reader uses a runner with no credential store, tmpfs resolver,
+ready wait or mutation callbacks. Its engine observations are fixed `inspect`
+requests, and raw engine errors are replaced by a static refusal. A missing
+container returns `not_started` with unknown input; a non-running one returns
+`not_running`. It does not inspect volumes to guess whether a session is asleep.
+A missing private holder view is refused without creating any directory or
+reading logs. Runtime selection and the read share a five-second context, with
+up to one additional second for subprocess pipe cleanup after cancellation.
+
+Before optional input/screen reads, the source declaration revision, harness,
+image, volume and canonical incarnation must match the engine record. A fresh
+engine check also binds the actual socket peer's host PID to the same running
+incarnation. The saved record, authenticated hello and live state must agree on
+holder, container custody, incarnation, protocol, binary and rendered declaration
+revision. The rendered holder revision is derived from the current source
+configuration, not confused with the source revision stored on the engine.
+Stops, drift, outdated holders and denied local read policy never yield current
+input or screen claims. Older optional-operation failures keep input unknown.
+
+Private-file, injected-peer, fake-engine and CLI fixtures cover these checks,
+mixed inventory and the real factory's lazy router. Removing that factory hook
+makes its regression fail. No native engine, socket, session, service or
+credential action was used for these local tests. Native acceptance remains an
+operator-owned requirement.
+
+The wrong-peer engine-binding fixture also fails if its actual peer-PID guard
+is removed. Both negative controls are restored before final verification.
+
 ## Dependency boundary
 
 The renderer is pinned to upstream
@@ -190,15 +227,15 @@ wrapper limits do not claim that the entire emulator uses only 8 KiB of memory.
 2. Complete producer distinctions only through separately verified admission
    paths; the existing local-peer evidence does not attest a human. Reconcile
    submission only with separately verified harness evidence, not complete
-   terminal writes, Enter or an empty redraw.
+   terminal writes, Enter or an empty redraw. Qwen declaration admission is not
+   wired yet; a renderer accepting its name is not native harness support.
 3. Finish lifecycle/submit reconciliation on top of bounded input intents and
    write outcomes. No terminal response wait or raw input persistence
    belongs in the actor's metadata audit. Keep existing record backpressure and
    never replay an ambiguous append as if it had failed without an effect.
-4. Finish container-manager live status/screen parity, preserving peer,
-   incarnation, scope and attach-policy checks. Host-declared metadata-only
-   status and the explicit local screen CLI are implemented; neither saved state
-   nor an empty-looking screen becomes current input authority.
+4. Complete full host/container transport regressions and operator-owned native
+   status/screen acceptance. Read wiring is implemented; neither saved state nor
+   an empty-looking screen becomes current input authority.
 5. Add holder/transport/CLI fixture coverage and native canary acceptance. Current
    tests do not prove that a real harness's redraw is idle, or that its inputs
    have been submitted. The issue stays open until its acceptance is satisfied.

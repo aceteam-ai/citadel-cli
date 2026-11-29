@@ -55,6 +55,22 @@ func (c *Client) Screen(ctx context.Context) (ScreenSnapshot, error) {
 	return *reply.ScreenSnapshot, nil
 }
 
+func readPeerScreen(ctx context.Context, peer managerPeer, live State) (ScreenSnapshot, error) {
+	reader, ok := peer.(interface {
+		Screen(context.Context) (ScreenSnapshot, error)
+	})
+	if !ok {
+		return ScreenSnapshot{}, ErrUnavailable
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	value, err := reader.Screen(probeCtx)
+	if err != nil || !value.valid(live.Incarnation, live.ChildGeneration, time.Now()) {
+		return ScreenSnapshot{}, ErrUnavailable
+	}
+	return value, nil
+}
+
 // Screen shares status's independent scope/peer proof, but never requests a
 // snapshot on list, status, readiness or lifecycle paths. Failures carry no text.
 func (m *Manager) Screen(ctx context.Context, name string) (ScreenSnapshot, error) {
@@ -73,17 +89,12 @@ func (m *Manager) Screen(ctx context.Context, name string) (ScreenSnapshot, erro
 	var snapshot ScreenSnapshot
 	read := false
 	_, _, err = m.observeWithPeer(ctx, declaration, session, false, func(peer managerPeer, status ManagedStatus) error {
-		reader, ok := peer.(interface {
-			Screen(context.Context) (ScreenSnapshot, error)
-		})
-		if !ok || status.Classification != "running" {
+		if status.Classification != "running" {
 			return ErrUnavailable
 		}
-		probeCtx, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		value, err := reader.Screen(probeCtx)
-		if err != nil || !value.valid(status.State.Incarnation, status.State.ChildGeneration, time.Now()) {
-			return ErrUnavailable
+		value, readErr := readPeerScreen(ctx, peer, status.State)
+		if readErr != nil {
+			return readErr
 		}
 		snapshot, read = value, true
 		return nil

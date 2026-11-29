@@ -74,7 +74,10 @@ func nativeDeclaredManager(nodeDir string) (declaredLifecycle, func() error, err
 	if err != nil {
 		return nil, nil, err
 	}
-	return manager, store.Close, nil
+	return &declaredReadManager{declaredLifecycle: manager, config: store.LoadConfig,
+		container: func(ctx context.Context, declaration declaredsession.Declaration, screen bool) (declaredsession.ManagedStatus, declaredsession.ScreenSnapshot, error) {
+			return nativeContainerSessionRead(ctx, nodeDir, declaration, screen)
+		}}, store.Close, nil
 }
 
 func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {

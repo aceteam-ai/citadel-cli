@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
@@ -355,6 +356,46 @@ func SelectContainerRuntime() ContainerRuntime {
 		})
 	}
 	return rt
+}
+
+// SelectContainerRuntimeContext preserves the ordinary selection policy but
+// binds read-path capability probes to the caller's cancellation. Cancellation
+// is an error, never evidence authorizing fallback to a different engine.
+func SelectContainerRuntimeContext(ctx context.Context) (ContainerRuntime, error) {
+	rt, err := selectContainerRuntimeContext(ctx, defaultRuntimeProbes(), func(ctx context.Context, args ...string) ([]byte, error) {
+		command := (ContainerRuntime{EngineBin: "podman"}).EngineCommandContext(ctx, args...)
+		command.WaitDelay = time.Second // Bound inherited-pipe cleanup after cancellation.
+		return command.Output()
+	})
+	if err == nil && rt.FallbackReason != "" {
+		warnOnce.Do(func() { fmt.Fprintf(os.Stderr, "warning: %s\n", rt.FallbackReason) })
+	}
+	return rt, err
+}
+
+func selectContainerRuntimeContext(ctx context.Context, probes runtimeProbes, run func(context.Context, ...string) ([]byte, error)) (ContainerRuntime, error) {
+	if err := ctx.Err(); err != nil {
+		return ContainerRuntime{}, err
+	}
+	probes.podmanComposeSubcmd = func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		_, err := run(ctx, "compose", "version")
+		return err == nil
+	}
+	probes.podmanSocketLive = func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		out, err := run(ctx, "info", "--format", "{{.Host.RemoteSocket.Exists}}")
+		return err == nil && strings.TrimSpace(string(out)) == "true"
+	}
+	rt := selectContainerRuntime(probes)
+	if err := ctx.Err(); err != nil {
+		return ContainerRuntime{}, err
+	}
+	return rt, nil
 }
 
 // selectContainerRuntime is the pure core (probes injected) so the selection
