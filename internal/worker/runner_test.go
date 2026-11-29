@@ -2861,17 +2861,19 @@ func TestRunnerLongSessionJobDoesNotBlockOtherJobs(t *testing.T) {
 		t.Error("expected a terminal WriteEnd for the meeting job after it completed")
 	}
 
-	if snap := state.Snapshot(); snap.InFlight != 0 {
-		t.Errorf("WorkerState.InFlight = %d, want 0 after both jobs finished", snap.InFlight)
-	}
-
-	// Both jobs are done; cancel rather than wait out the full 5s timeout so
+	// Both jobs are acked; cancel rather than wait out the full 5s timeout so
 	// the test doesn't need to sit through it just to observe clean shutdown.
 	cancel()
 	select {
 	case <-runDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run() did not return after the context was cancelled")
+	}
+	// Ack is published before dispatchLane's deferred exitJob decrements the
+	// in-flight count. Run joins those goroutines, so only its return proves
+	// their final bookkeeping is complete; observing Ack alone does not.
+	if snap := state.Snapshot(); snap.InFlight != 0 {
+		t.Errorf("WorkerState.InFlight = %d, want 0 after both jobs finished", snap.InFlight)
 	}
 }
 
