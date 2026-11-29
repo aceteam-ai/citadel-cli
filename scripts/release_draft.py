@@ -423,7 +423,7 @@ def ci_draft(runner, commit, ci_run, run_id):
         )
         require_version_floor(runner, tag)
         # CI never creates tags (the tag ruleset admits only an admin). The tag
-        # is created when the admin-run sign mode publishes the draft.
+        # is created when the admin-run publish mode publishes the draft.
         require_tag_absent(runner, tag)
         receipt = {
             'tag': tag,
@@ -541,7 +541,7 @@ def rebuild_manifest(directory, tag):
 
 
 def replace_notarized_assets(runner, release, initial, directory, tag, *, manifest=False):
-    """Replace only Darwin assets and manifest on an unchanged draft.
+    """Replace exactly the current stage's assets on an unchanged draft.
 
     Each deletion uses the immutable asset ID. A partial remote write stops and
     requires operator reconciliation; it is never retried automatically.
@@ -830,25 +830,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             print('Signed draft verified. Review it, then publish with '
                   f'scripts/release.sh --publish-draft {tag}')
             return
-        elif 'checksums.txt.sig' not in initial:
-            runner.run(
-                ['gh', 'release', 'upload', tag, str(signature), '--repo', REPO],
-                timeout=120,
-            )
-            uploaded = runner.api(f'releases/{release["id"]}')
-            snapshot = asset_snapshot(uploaded, tag)
-            require(
-                uploaded['draft'] is True
-                and uploaded['body'] == release['body']
-                and uploaded['target_commitish'] == release['target_commitish']
-                and {k: v for k, v in snapshot.items() if k != 'checksums.txt.sig'}
-                == initial
-                and snapshot.get('checksums.txt.sig', (None, None, None))[2]
-                == 'sha256:' + digest(signature),
-                'signature upload or draft state is uncertain',
-            )
-        else:
-            snapshot = initial
+        snapshot = initial
         if release['draft'] and not publish:
             print('Signed draft verified; publication remains a separate operation')
             return

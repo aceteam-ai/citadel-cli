@@ -396,7 +396,15 @@ class ReleaseDraftTests(unittest.TestCase):
                     timestamp_requested=True, spctl_accepted=True)
             return metadata
 
-        with mock.patch.object(release.notary, 'notarize_archives', side_effect=transform), mock.patch.object(release.sys, 'platform', 'darwin'):
+        class AppleEnvironment(dict):
+            def get(self, key, default=None):
+                if key == 'CITADEL_RELEASE_SIGNING_KEY':
+                    raise AssertionError('Apple-only stage read manifest-key configuration')
+                return super().get(key, default)
+        with mock.patch.object(release.notary, 'notarize_archives', side_effect=transform), \
+             mock.patch.object(release.sys, 'platform', 'darwin'), \
+             mock.patch.object(release.os, 'environ', AppleEnvironment(os.environ)), \
+             mock.patch.object(pathlib.Path, 'home', side_effect=AssertionError('Apple stage resolved key home')):
             with contextlib.redirect_stdout(io.StringIO()):
                 release.sign_draft(self.fake, TAG, notarize=True)
         self.assertTrue(self.fake.release['draft'])
@@ -501,6 +509,20 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
         self.assertFalse(self.fake.has_command(['gh', 'release', 'upload']))
         self.assertFalse(self.fake.has_command(['gh', 'api', '--method']))
+
+    def test_receipt_changed_after_signing_refuses_publication(self):
+        stage_a(self.fake)
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.sign_draft(self.fake, TAG)
+        record = json.loads(self.fake.bytes[release.APPLE_RECEIPT])
+        record['darwin']['amd64']['notary_submission_id'] = '66666666-2222-3333-4444-555555555555'
+        self.fake.bytes[release.APPLE_RECEIPT] = json.dumps(record).encode()
+        self.fake.sync_assets()
+        self.fake.calls.clear()
+        with self.assertRaisesRegex(release.Refused, 'Apple-stage operator'):
+            release.sign_draft(self.fake, TAG, publish=True)
+        self.assertFalse(self.fake.has_command(['gh', 'api', '--method']))
+        self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
 
     def test_publish_draft_cannot_sign_or_publish_an_unsigned_stage_b(self):
         stage_a(self.fake)

@@ -182,8 +182,10 @@ owner-controlled backup.
   manifest and signature checks, then finishes the tap without signing,
   uploading or publishing again. A signature uploaded before a failed publish
   is likewise verified and reused, never replaced.
-- Download limits are 512 MiB per archive and 64 KiB per checksum/signature
-  asset, with a 300-second per-asset timeout. There is no extraction step.
+- Download limits are 512 MiB per archive and 64 KiB per checksum/signature or
+  Stage A receipt asset, with a 300-second per-asset timeout. Stage B streams
+  only the bounded fixed Darwin binary member for receipt verification; Stage A
+  extracts that member into a private temporary directory, never archive paths.
 - The final re-read is not a transaction against a compromised GitHub writer.
   Publication uses the original release ID, and nodes still refuse any archive
   or manifest that no longer matches the trusted signature. Compromise of CI,

@@ -1,6 +1,6 @@
 """Local macOS Developer ID signing for a verified unsigned draft.
 
-Called only by the maintainer sign-draft path, after the CI asset and receipt
+Called only by the maintainer Apple-only path, after the CI asset and receipt
 checks. This module never reads a credential or creates a notary profile.
 """
 
@@ -96,7 +96,12 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
         runner.run(['spctl', '--assess', '--type', 'execute', str(binary)], timeout=120)
         replacement = archive_path.with_name(archive_path.name + '.notarized')
         with tarfile.open(replacement, 'w:gz') as archive:
-            archive.add(binary, arcname='citadel')
+            member = tarfile.TarInfo('citadel')
+            member.size = binary.stat().st_size
+            member.mode = 0o755
+            # Never export the operator's account name, uid or file times.
+            with binary.open('rb') as source:
+                archive.addfile(member, source)
         replacement.replace(archive_path)
         with binary.open('rb') as signed:
             binary_digest = hashlib.file_digest(signed, 'sha256').hexdigest()

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import pathlib
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -88,6 +89,43 @@ class DraftAssets:
 
 
 class NotaryTests(unittest.TestCase):
+    def test_wrapper_requires_apple_only_and_forwards_only_profile_and_tag(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = pathlib.Path(root)
+            wrapper = root / 'notarize-draft.sh'
+            wrapper.write_bytes(pathlib.Path(__file__).with_name('notarize-draft.sh').read_bytes())
+            stub = root / 'release.sh'
+            stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+            stub.chmod(0o700)
+            for args, expected in [
+                ([TAG, '--apple-only'], ['--apple-only', TAG, 'citadel-notary']),
+                ([TAG, '--apple-only', '--profile', 'alternate'], ['--apple-only', TAG, 'alternate']),
+            ]:
+                result = subprocess.run(['bash', str(wrapper), *args], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
+            for args in ([TAG], [TAG, '--profile', 'alternate'], [TAG, '--apple-only', '--unexpected', 'x']):
+                result = subprocess.run(['bash', str(wrapper), *args], capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_failed_assessment_or_missing_submission_id_does_not_replace_archive(self):
+        for failure in ('spctl', 'id'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as root:
+                path = pathlib.Path(root) / f'citadel_{TAG}_darwin_arm64.tar.gz'
+                self._archive(path, 'citadel', b'UNSIGNED')
+                original = path.read_bytes()
+                runner = AppleCommands()
+                base = runner.run
+                def run(argv, *, timeout=60):
+                    if failure == 'id' and argv[:3] == ['xcrun', 'notarytool', 'submit']:
+                        return '{"status":"Accepted"}'
+                    if failure == 'spctl' and argv[0] == 'spctl':
+                        raise notary.Refused('assessment failed')
+                    return base(argv, timeout=timeout)
+                with mock.patch.object(runner, 'run', side_effect=run), self.assertRaises(notary.Refused):
+                    notary.notarize_archive(runner, path, 'citadel-notary', '/login.keychain-db', 'A' * 40)
+                self.assertEqual(path.read_bytes(), original)
+
     def test_profile_argument_rejects_empty_and_shell_syntax(self):
         self.assertEqual(notary.valid_profile('citadel-notary'), 'citadel-notary')
         for value in ('', '../other', 'two words', 'x;whoami', 'x' * 65):
@@ -111,6 +149,10 @@ class NotaryTests(unittest.TestCase):
             notary.notarize_archive(runner, path, 'citadel-notary', keychain, identity)
             with tarfile.open(path) as archive:
                 self.assertEqual(archive.extractfile('citadel').read(), b'UNSIGNEDSIGNED')
+                member = archive.getmember('citadel')
+                self.assertEqual((member.uid, member.gid, member.uname, member.gname, member.mtime),
+                                 (0, 0, '', '', 0))
+                self.assertEqual(member.mode, 0o755)
             commands = [call[:3] for call in runner.calls]
             self.assertIn(['xcrun', 'notarytool', 'submit'], commands)
             self.assertIn(['spctl', '--assess', '--type'], commands)
