@@ -170,6 +170,10 @@ func (m *holderScreen) resize(cols, rows int) error {
 		return errScreenModel
 	}
 	m.term.Resize(cols, rows)
+	if len(m.term.String()) > maxScreenText {
+		m.failed = true
+		return errScreenModel
+	}
 	return nil
 }
 

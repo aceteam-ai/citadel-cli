@@ -48,11 +48,16 @@ type terminalIO struct {
 	deliveryLost atomic.Bool
 	resizes      chan resizeDelivery
 	resizeLost   atomic.Bool
+	output       *terminalOutput
 }
 
 func newTerminalIO(ctx context.Context, child holderChild, generation uint64) *terminalIO {
+	return newTerminalIOWithOutput(ctx, child, generation, nil)
+}
+
+func newTerminalIOWithOutput(ctx context.Context, child holderChild, generation uint64, output *terminalOutput) *terminalIO {
 	ctx, cancel := context.WithCancel(ctx)
-	t := &terminalIO{child: child, queue: make(chan inputOperation, viewerQueueSize), done: make(chan struct{}), cancel: cancel, generation: generation, results: make(chan inputDelivery, inputHistorySize), resizes: make(chan resizeDelivery, viewerQueueSize)}
+	t := &terminalIO{child: child, queue: make(chan inputOperation, viewerQueueSize), done: make(chan struct{}), cancel: cancel, generation: generation, results: make(chan inputDelivery, inputHistorySize), resizes: make(chan resizeDelivery, viewerQueueSize), output: output}
 	go t.run(ctx)
 	return t
 }
@@ -168,28 +173,7 @@ type outputPart struct {
 	generation uint64
 	data       []byte
 	err        error
-}
-
-func readTerminal(ctx context.Context, child holderChild, generation uint64, parts chan<- outputPart, done chan<- struct{}) {
-	defer close(done)
-	for {
-		buffer := make([]byte, outputChunkSize)
-		n, err := child.Read(ctx, buffer)
-		if n > 0 {
-			select {
-			case parts <- outputPart{generation: generation, data: buffer[:n]}:
-			case <-ctx.Done():
-				return
-			}
-		}
-		if err != nil {
-			select {
-			case parts <- outputPart{generation: generation, err: err}:
-			case <-ctx.Done():
-			}
-			return
-		}
-	}
+	resize     *resizeDelivery
 }
 
 func waitClosed(ctx context.Context, closed <-chan struct{}, limit time.Duration) error {

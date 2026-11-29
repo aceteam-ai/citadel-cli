@@ -294,7 +294,7 @@ type screenWaitingChild struct{ *fakeHolderChild }
 
 func (*screenWaitingChild) Read(ctx context.Context, _ []byte) (int, error) {
 	<-ctx.Done()
-	return 0, errChildIO
+	return 0, ctx.Err()
 }
 
 func TestHolderScreenStartsAtNativeGeometryAndRetiresOnSpawnFailure(t *testing.T) {

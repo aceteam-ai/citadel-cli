@@ -447,8 +447,9 @@ func (h *holder) startChild() error {
 	h.startScreen()
 	readCtx, cancel := context.WithCancel(h.ctx)
 	h.readCancel, h.readDone, h.readEOF = cancel, make(chan struct{}), false
-	go readTerminal(readCtx, child, h.state.ChildGeneration, h.parts, h.readDone)
-	h.terminal = newTerminalIO(h.ctx, child, h.state.ChildGeneration)
+	output := newTerminalOutput(child, h.state.ChildGeneration, h.parts)
+	h.terminal = newTerminalIOWithOutput(h.ctx, child, h.state.ChildGeneration, output)
+	go output.read(readCtx, h.readDone)
 	h.controlPending, h.controller = false, ""
 	h.epoch++
 	h.terminal.epoch.Store(h.epoch)
@@ -575,6 +576,15 @@ func (h *holder) startDueChild(now time.Time) {
 func (h *holder) output(part outputPart) bool {
 	if part.generation != h.state.ChildGeneration {
 		return true
+	}
+	if part.resize != nil {
+		if len(part.data) != 0 || part.err != nil || part.resize.Generation != part.generation {
+			h.resizeInvalid = true
+			h.retireScreen("resize_result_invalid")
+		} else {
+			h.reconcileResize(*part.resize, true)
+		}
+		return true // Metadata marker never enters console or viewer output.
 	}
 	if len(part.data) != 0 {
 		if len(h.consolePending)+len(part.data) > maxConsoleBatchBytes && !h.flushPending() {

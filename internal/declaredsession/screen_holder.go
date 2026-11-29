@@ -140,6 +140,9 @@ func (h *holder) screenResize(cols, rows uint16) {
 	if h.screen == nil {
 		return
 	}
+	if h.terminal != nil && h.terminal.output != nil {
+		return // Pending admission hides the model until the ordered marker.
+	}
 	// Requested dimensions are not applied proof. Even after acknowledgement,
 	// separate output reads cannot yet establish a complete ordered repaint.
 	if int(cols) != h.screen.term.Width() || int(rows) != h.screen.term.Height() {

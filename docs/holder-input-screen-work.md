@@ -108,12 +108,29 @@ no wake path, and an observation never authorizes input.
   invalidate the observer. Old-generation results cannot update a new one.
   Retirement clears the metadata and refuses serial reuse until a new child
   generation begins. No resize outcome clears input debt or proves submission.
-- Applied-resize acknowledgement is not ordered-repaint proof. An admitted
-  nontrivial resize still retires the model with `resize_unconfirmed`; after
-  success it remains `resize_redraw_unverified` for that generation. Same-size
-  geometry can be observed again only after its acknowledgement. Failed or
-  missing results never leave a current screen claim. Safe ordered repaint
-  recovery remains unfinished and required before the feature is done.
+- The holder factory now shares one cancellable gate between completed reads
+  and resize effects. Prior read bytes enter the existing bounded output queue
+  before the resize marker, and later reads cannot pass that marker. The actor
+  applies geometry only when it consumes the matching successful marker, by
+  resizing the existing model rather than constructing an empty one. Pending
+  admission or queued output hides current screen evidence. Markers never enter
+  console output, replay or persisted records. A legacy unordered worker still
+  retires geometry-changing observations rather than guessing their order.
+- Native reads use 50 ms context slices so an idle reader does not indefinitely
+  hold the ordering gate. Only an explicit deadline result is a poll boundary;
+  EOF, final bytes and arbitrary errors remain terminal evidence. The resize
+  wait shares its existing operation deadline and rechecks authority before the
+  effect. Console backpressure may expire the resize without running it, but
+  cannot strand a controller barrier. A full marker queue holds unknown instead
+  of blocking the worker or replaying the resize. Idle polls reuse their chunk
+  buffer; queued bytes retain independent ownership.
+- Parser fragments, current buffers and the independent input ledger survive
+  an ordered resize. Partial output still holds unknown; neither a resized
+  empty-looking frame nor a completed write clears input debt. Model bounds are
+  checked after geometry changes too. Failed, unordered, lost or misbound
+  evidence cannot revive an observer already retired for another reason. This
+  wiring has synthetic acceptance only; native resize/rendering acceptance is
+  still required before the feature is done.
 - Model failure invalidates only the observer and records a finite internal
   reason; it does not turn unsupported terminal evidence into a child/process
   storage failure. Resize, unsupported output, renderer-construction failure,
@@ -249,7 +266,7 @@ wrapper limits do not claim that the entire emulator uses only 8 KiB of memory.
 
 ## Remaining #1656 implementation
 
-1. Complete ordered repaint recovery after applied-resize acknowledgement,
+1. Complete native resize/rendering acceptance for the ordered marker path,
    without inferring geometry from a queued request or erasing input uncertainty.
 2. Complete producer distinctions only through separately verified admission
    paths; the existing local-peer evidence does not attest a human. Reconcile

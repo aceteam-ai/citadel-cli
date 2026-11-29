@@ -11,16 +11,39 @@ type resizeDelivery struct {
 }
 
 func (t *terminalIO) applyResize(ctx context.Context, op inputOperation) {
+	ctx, cancel := context.WithDeadline(ctx, op.until)
+	defer cancel()
 	result := resizeDelivery{ID: op.resizeID, Epoch: op.epoch, Generation: t.generation, Cols: op.cols, Rows: op.rows}
-	result.Outcome = t.inputStopReason(ctx, op)
-	if result.Outcome == "" {
-		result.Outcome = "applied"
-		if err := t.child.Resize(op.cols, op.rows); err != nil {
+	ordered := false
+	if t.output != nil && op.resizeID != 0 {
+		if t.output.generation != t.generation {
 			result.Outcome = "resize_failed"
+		} else if t.output.acquire(ctx) {
+			ordered = true
+			defer t.output.release()
+		}
+	}
+	if result.Outcome == "" {
+		result.Outcome = t.inputStopReason(ctx, op)
+		if result.Outcome == "" {
+			result.Outcome = "applied"
+			if err := t.child.Resize(op.cols, op.rows); err != nil {
+				result.Outcome = "resize_failed"
+			}
 		}
 	}
 	if op.resizeID == 0 {
 		return // Legacy synthetic operations carry no holder acknowledgement.
+	}
+	if ordered {
+		// Prior reads have been enqueued before this marker; later reads cannot
+		// pass it. Losing a marker is never permission to reuse the old model.
+		select {
+		case t.output.parts <- outputPart{generation: t.generation, resize: &result}:
+		default:
+			t.resizeLost.Store(true)
+		}
+		return
 	}
 	select {
 	case t.resizes <- result:
@@ -46,6 +69,10 @@ func (h *holder) enqueueResize(cols, rows uint16) bool {
 }
 
 func (h *holder) recordResize(result resizeDelivery) {
+	h.reconcileResize(result, false)
+}
+
+func (h *holder) reconcileResize(result resizeDelivery, ordered bool) {
 	if result.Generation != h.state.ChildGeneration {
 		return // Retired worker acknowledgements cannot change a new observer.
 	}
@@ -66,9 +93,21 @@ func (h *holder) recordResize(result resizeDelivery) {
 	h.resizeLast = result
 	if result.Outcome != "applied" {
 		h.retireScreen("resize_failed")
+	} else if ordered {
+		if h.terminal.output == nil || h.terminal.output.generation != result.Generation {
+			h.resizeInvalid = true
+			h.retireScreen("resize_result_invalid")
+		} else if h.screen != nil && h.screenChild == result.Generation {
+			if err := h.screen.resize(int(result.Cols), int(result.Rows)); err != nil {
+				h.retireScreen("resize_model_unavailable")
+			}
+		}
+	} else if h.terminal.output != nil {
+		h.resizeInvalid = true
+		h.retireScreen("resize_result_unordered")
 	} else if h.screenReason == "resize_unconfirmed" {
-		// Separate read/output workers do not yet prove repaint ordering. Even a
-		// successful native resize must not reconstruct a same-generation model.
+		// A legacy worker without the ordered stream cannot establish geometry
+		// order or reconstruct a same-generation model from an acknowledgement.
 		h.screenReason = "resize_redraw_unverified"
 	}
 }
