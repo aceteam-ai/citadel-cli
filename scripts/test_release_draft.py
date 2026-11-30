@@ -51,8 +51,8 @@ def stage_a(fake):
                          binary_sha256=hashlib.sha256(binary).hexdigest(),
                          notary_submission_id='11111111-2222-3333-4444-555555555555',
                          notary_status='Accepted', codesign_verified=True, hardened_runtime=True,
-                         timestamp_requested=True, spctl_accepted=True, team_id='TESTTEAM01')
-    record = dict(version=1, tag=TAG, commit=SHA, release_id=8, original_digests=old, darwin=rows)
+                         timestamp_requested=True, codesign_notarization_verified=True, team_id='TESTTEAM01')
+    record = dict(version=release.APPLE_RECEIPT_VERSION, tag=TAG, commit=SHA, release_id=8, original_digests=old, darwin=rows)
     fake.bytes[release.APPLE_RECEIPT] = json.dumps(record).encode()
     os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(fake.bytes[release.APPLE_RECEIPT]).hexdigest()
     fake.sync_assets()
@@ -397,7 +397,7 @@ class ReleaseDraftTests(unittest.TestCase):
                 metadata[arch] = dict(binary_sha256=hashlib.sha256(binary).hexdigest(),
                     notary_submission_id='11111111-2222-3333-4444-555555555555',
                     notary_status='Accepted', codesign_verified=True, hardened_runtime=True,
-                    timestamp_requested=True, spctl_accepted=True, team_id='TESTTEAM01')
+                    timestamp_requested=True, codesign_notarization_verified=True, team_id='TESTTEAM01')
             return metadata
 
         class AppleEnvironment(dict):
@@ -478,11 +478,15 @@ class ReleaseDraftTests(unittest.TestCase):
     def test_stage_b_refuses_invalid_authenticated_stage_a_metadata(self):
         edits = [
             lambda row: row.update(version=True),
+            lambda row: row.update(version=1),
             lambda row: row.update(release_id=9),
             lambda row: row.update(commit='b' * 40),
             lambda row: row.update(extra='unsupported'),
             lambda row: row['darwin'].pop('arm64'),
-            lambda row: row['darwin']['amd64'].update(spctl_accepted=False),
+            lambda row: row['darwin']['amd64'].update(codesign_notarization_verified=False),
+            lambda row: row['darwin']['amd64'].update(codesign_notarization_verified=1),
+            lambda row: row['darwin']['amd64'].pop('codesign_notarization_verified'),
+            lambda row: row['darwin']['amd64'].update(spctl_accepted=True),
             lambda row: row['darwin']['amd64'].update(codesign_verified=1),
             lambda row: row['darwin']['amd64'].update(hardened_runtime=False),
             lambda row: row['darwin']['amd64'].update(timestamp_requested=False),

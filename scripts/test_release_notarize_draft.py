@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 import pathlib
 import subprocess
 import tarfile
@@ -114,7 +115,7 @@ class NotaryTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
 
     def test_failed_assessment_or_missing_submission_id_does_not_replace_archive(self):
-        for failure in ('spctl', 'id'):
+        for failure in ('notarization', 'missing-tool', 'offline', 'id'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as root:
                 path = pathlib.Path(root) / f'citadel_{TAG}_darwin_arm64.tar.gz'
                 self._archive(path, 'citadel', b'UNSIGNED')
@@ -124,10 +125,17 @@ class NotaryTests(unittest.TestCase):
                 def run(argv, *, timeout=60):
                     if failure == 'id' and argv[:3] == ['xcrun', 'notarytool', 'submit']:
                         return '{"status":"Accepted"}'
-                    if failure == 'spctl' and argv[0] == 'spctl':
-                        raise notary.Refused('assessment failed')
+                    if failure != 'id' and '--check-notarization' in argv:
+                        if failure == 'missing-tool':
+                            raise FileNotFoundError('synthetic private path')
+                        if failure == 'offline':
+                            raise TimeoutError('synthetic private diagnostic')
+                        raise release.Refused('synthetic private diagnostic')
                     return base(argv, timeout=timeout)
-                with mock.patch.object(runner, 'run', side_effect=run), self.assertRaises(notary.Refused):
+                expected = 'notary submission id is invalid' if failure == 'id' else 'CLI notarization assessment failed'
+                with mock.patch.object(runner, 'run', side_effect=run), self.assertRaisesRegex(
+                    notary.Refused, '^' + expected + '$'
+                ):
                     notary.notarize_archive(runner, path, 'citadel-notary', '/login.keychain-db', 'A' * 40)
                 self.assertEqual(path.read_bytes(), original)
 
@@ -244,19 +252,108 @@ class NotaryTests(unittest.TestCase):
                 self.assertEqual(member.mode, 0o755)
             commands = [call[:3] for call in runner.calls]
             self.assertIn(['xcrun', 'notarytool', 'submit'], commands)
-            self.assertIn(['spctl', '--assess', '--type'], commands)
+            self.assertFalse(any(call[0] in ('spctl', 'syspolicy_check') or 'stapler' in call
+                                 for call in runner.calls))
+            checks = [call for call in runner.calls if call[:2] == ['codesign', '--verify']]
+            self.assertEqual([call[:-1] for call in checks], [
+                ['codesign', '--verify', '--strict', '--verbose=2'],
+                ['codesign', '--verify', '--strict', '--verbose=2'],
+                ['codesign', '--verify', '--strict', '-R=notarized', '--check-notarization'],
+            ])
+            self.assertTrue(record['codesign_notarization_verified'])
+            self.assertNotIn('spctl_accepted', record)
+
+    def test_cli_never_uses_app_assessment_even_when_it_would_reject(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / f'citadel_{TAG}_darwin_arm64.tar.gz'
+            self._archive(path, 'citadel', b'UNSIGNED')
+            runner = AppleCommands()
+            base = runner.run
+            def run(argv, *, timeout=60):
+                if argv[0] in ('spctl', 'syspolicy_check'):
+                    raise notary.Refused('valid code is not an app')
+                return base(argv, timeout=timeout)
+            with mock.patch.object(runner, 'run', side_effect=run):
+                record = notary.notarize_archive(
+                    runner, path, 'citadel-notary', '/login.keychain-db', 'A' * 40
+                )
+            self.assertTrue(record['codesign_notarization_verified'])
+
+    def test_post_submission_signature_failure_keeps_original_archive(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / f'citadel_{TAG}_darwin_arm64.tar.gz'
+            self._archive(path, 'citadel', b'UNSIGNED')
+            original = path.read_bytes()
+            runner = AppleCommands()
+            base = runner.run
+            verified = 0
+            def run(argv, *, timeout=60):
+                nonlocal verified
+                if argv[:2] == ['codesign', '--verify']:
+                    verified += 1
+                    if verified == 2:
+                        raise release.Refused('release command failed')
+                return base(argv, timeout=timeout)
+            with mock.patch.object(runner, 'run', side_effect=run), self.assertRaises(release.Refused):
+                notary.notarize_archive(runner, path, 'citadel-notary', '/login.keychain-db', 'A' * 40)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(any('--check-notarization' in call for call in runner.calls))
 
     def test_rejected_submission_keeps_original_archive(self):
+        for status in ('Invalid', 'Rejected', 'In Progress', None, 1, True, [], {}):
+            with self.subTest(status=status):
+                outcome = {'id': '11111111-2222-3333-4444-555555555555'}
+                outcome['status'] = status
+                self._assert_notary_response_refused(
+                    json.dumps(outcome), 'notary submission was not accepted'
+                )
+        with self.subTest(status='missing'):
+            self._assert_notary_response_refused(
+                '{"id":"11111111-2222-3333-4444-555555555555"}',
+                'notary submission was not accepted',
+            )
+
+    def test_malformed_notary_json_keeps_original_archive(self):
+        for raw in ('not JSON', '{"status":', ''):
+            with self.subTest(raw=raw):
+                self._assert_notary_response_refused(raw, 'notary response was invalid')
+        for raw in ('null', '[]', '"Accepted"'):
+            with self.subTest(raw=raw):
+                self._assert_notary_response_refused(raw, 'notary submission was not accepted')
+
+    def test_duplicate_notary_fields_are_invalid_before_archive_replacement(self):
+        submission_id = '11111111-2222-3333-4444-555555555555'
+        for raw in (
+            '{"status":"Invalid","status":"Accepted","id":"' + submission_id + '"}',
+            '{"status":"Accepted","status":"Invalid","id":"' + submission_id + '"}',
+            '{"status":"Accepted","id":"' + submission_id + '","id":"' + submission_id + '"}',
+            '{"status":"Accepted","id":"' + submission_id + '","extra":{"key":1,"key":2}}',
+        ):
+            with self.subTest(raw=raw):
+                self._assert_notary_response_refused(raw, 'notary response was invalid')
+
+    def _assert_notary_response_refused(self, raw, message):
         with tempfile.TemporaryDirectory() as root:
             path = pathlib.Path(root) / f'citadel_{TAG}_darwin_amd64.tar.gz'
             self._archive(path, 'citadel', b'UNSIGNED')
             original = path.read_bytes()
-            runner = AppleCommands(status='Invalid')
-            with self.assertRaises(notary.Refused):
+            runner = AppleCommands(arch='amd64')
+            base = runner.run
+            def run(argv, *, timeout=60):
+                if argv[:3] == ['xcrun', 'notarytool', 'submit']:
+                    runner.calls.append(argv)
+                    return raw
+                return base(argv, timeout=timeout)
+            with mock.patch.object(runner, 'run', side_effect=run), self.assertRaisesRegex(
+                notary.Refused, '^' + message + '$'
+            ):
                 notary.notarize_archive(
                     runner, path, 'citadel-notary', '/login.keychain-db', 'A' * 40
                 )
+            self.assertTrue(any(call[:3] == ['xcrun', 'notarytool', 'submit']
+                                for call in runner.calls))
             self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(any('--check-notarization' in call for call in runner.calls))
 
     def test_accepted_amd64_submission_records_parsed_team(self):
         with tempfile.TemporaryDirectory() as root:

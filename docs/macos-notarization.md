@@ -40,16 +40,24 @@ scripts/notarize-draft.sh vX.Y.Z --apple-only --profile alternate-profile
 The command checks the CI receipt and all six original archive digests before
 opening the Darwin archives. It signs each `citadel` Mach-O with hardened
 runtime and a timestamp, verifies the code signature, submits a temporary ZIP
-to `notarytool` using the stored profile, requires `Accepted`, and checks the
-signed binary with `spctl`. It repacks both tarballs and replaces **only those
+to `notarytool` using the stored profile, requires `Accepted`, and rechecks with
+`codesign --verify --strict --verbose=2`. For the bare CLI it then requires
+`codesign --verify --strict -R=notarized --check-notarization`, following
+[Apple's guidance for non-app code](https://developer.apple.com/forums/thread/130560).
+This performs an online ticket lookup and refuses if unavailable or unsuccessful.
+Neither `spctl` nor `syspolicy_check` app assessment is used for bare executables,
+and the script never attempts to staple them. It repacks both tarballs and replaces **only those
 two Darwin assets**, adding `macos-stage-a.json`. The original `checksums.txt`,
 other four archives and CI receipt remain unchanged. The old checksum manifest
 is intentionally not valid for the transformed Darwin assets until Stage B.
 The script neither reads an Ed25519 key nor creates a manifest signature.
 
-The bounded, versioned receipt binds the release ID, tag and CI source commit,
+The bounded version-2 receipt binds the release ID, tag and CI source commit,
 all six original digests, both new Darwin archive/binary digests, the signing
-team ID, accepted notary submission IDs and successful code-signature/Gatekeeper checks. It contains
+team ID, accepted notary submission IDs and successful strict code-signature and
+notarization-requirement checks (`codesign_notarization_verified=true`). Older
+version-1 assessment receipts refuse; operators must reconcile any existing draft
+before preparing a fresh Stage A receipt, never retry a partial upload blindly. It contains
 no keychain path, identity subject, credential, or raw tool output. The command
 prints the receipt's SHA256 only after verifying the remote upload. Its final
 stdout line is `STAGE_A_SHA256=<64 lowercase hex characters>` for a
@@ -125,7 +133,7 @@ first-run acceptance is required, the bundle/installer work is a separate gate.
 ## Refusal and recovery
 
 An invalid profile, non-macOS Stage A, missing or ambiguous Developer ID identity, failed
-`codesign`/`spctl`, non-`Accepted` notary result, changed draft, or failed
+`codesign` signature or online notarization check, non-`Accepted` notary result, changed draft, or failed
 checksum/signature check stops the operation. Stage B also refuses a missing
 Stage A receipt, missing/mismatched operator digest, wrong source/release,
 unsupported fields, malformed submission ID, failed recorded assessment or
