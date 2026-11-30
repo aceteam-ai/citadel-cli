@@ -12,7 +12,11 @@ import (
 // Keep the startup exception exact and after run-profile admission. Future
 // commands must not inherit an offline exception by subtree name.
 func isHousekeepingReadOnlyCommand(cmd *cobra.Command) bool {
-	return cmd.CommandPath() == "citadel housekeeping plan" || cmd.CommandPath() == "citadel housekeeping status"
+	switch cmd.CommandPath() {
+	case "citadel housekeeping plan", "citadel housekeeping status", "citadel housekeeping receipt":
+		return true
+	}
+	return false
 }
 
 func newHousekeepingCommand(now func() time.Time) *cobra.Command {
@@ -56,6 +60,24 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	}
 	status.Flags().StringVar(&journalDir, "journal-dir", "", "Explicit absolute existing private journal directory (no default or creation)")
 	parent.AddCommand(status)
+	var receiptDir string
+	receipt := &cobra.Command{
+		Use: "receipt RUN_ID", Short: "Read one recorded outcome from an explicit private journal",
+		Long: "Read one bounded, schema-checked cleanup receipt from an existing private journal. This is recorded metadata, not independent freed-space evidence or current cleanup authority. It does not clear pending evidence, acquire a cleanup lock, scan caches or enable cleanup.",
+		Args: cobra.ExactArgs(1), SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			result, err := housekeeping.ReadJournalReceipt(receiptDir, args[0])
+			if err != nil {
+				return err
+			}
+			if err := json.NewEncoder(cmd.OutOrStdout()).Encode(result); err != nil {
+				return errors.New("housekeeping_output_failed")
+			}
+			return nil
+		},
+	}
+	receipt.Flags().StringVar(&receiptDir, "journal-dir", "", "Explicit absolute existing private journal directory (no default or creation)")
+	parent.AddCommand(receipt)
 	return parent
 }
 
