@@ -6,8 +6,10 @@ checks. This module never reads a credential or creates a notary profile.
 
 import json
 import hashlib
+import os
 import pathlib
 import re
+import stat
 import struct
 import tarfile
 import tempfile
@@ -123,8 +125,28 @@ def valid_profile(profile):
 
 def login_identity(runner):
     """Select exactly one valid Developer ID Application identity in login."""
-    keychain = runner.run(['security', 'login-keychain', '-d', 'user']).strip().strip('"')
-    require(keychain and pathlib.Path(keychain).is_absolute(), 'login keychain is unavailable')
+    keychain = ''
+    # Some macOS versions refuse a domain on login-keychain. These are two
+    # bounded read-only discovery queries, not retries of a signing effect.
+    for command in (['security', 'login-keychain'],
+                    ['security', 'default-keychain', '-d', 'user']):
+        try:
+            keychain = runner.run(command).strip().strip('"')
+        except Exception:
+            # The injected runner owns its exception type. Never surface its
+            # raw diagnostic; failed discovery ends in the fixed refusal below.
+            keychain = ''
+        if keychain:
+            break
+    path = pathlib.Path(keychain)
+    require(keychain and path.is_absolute() and path.name == 'login.keychain-db',
+            'login keychain is unavailable')
+    try:
+        info = path.lstat()
+    except OSError:
+        raise Refused('login keychain is unavailable') from None
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
+            'login keychain is unavailable')
     listing = runner.run(['security', 'find-identity', '-v', '-p', 'codesigning', keychain])
     matches = re.findall(
         r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"Developer ID Application: [^"\n]+"',
