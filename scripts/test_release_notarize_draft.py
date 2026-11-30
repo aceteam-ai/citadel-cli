@@ -25,17 +25,21 @@ TAG = 'v2.242.0'
 
 
 class AppleCommands:
-    def __init__(self, status='Accepted', arch='arm64'):
+    def __init__(self, status='Accepted', arch='arm64', keychain='/login.keychain-db'):
         self.calls = []
         self.status = status
         self.arch = arch
+        self.keychain = keychain
 
     def run(self, argv, *, timeout=60):
         self.calls.append(argv)
-        if argv[:2] == ['security', 'login-keychain']:
-            return '"/login.keychain-db"\n'
+        if argv in (['security', 'login-keychain'],
+                    ['security', 'default-keychain', '-d', 'user']):
+            return f'"{self.keychain}"\n'
         if argv[:2] == ['security', 'find-identity']:
             return '  1) ' + 'A' * 40 + ' "Developer ID Application: Example"\n'
+        if argv[0] == 'security':
+            raise AssertionError('unexpected security command')
         if argv[:2] == ['codesign', '--force']:
             pathlib.Path(argv[-1]).write_bytes(signed_macho(self.arch))
         if argv[:3] == ['xcrun', 'notarytool', 'submit']:
@@ -134,18 +138,101 @@ class NotaryTests(unittest.TestCase):
                 notary.valid_profile(value)
 
     def test_login_identity_must_be_unique_in_login_keychain(self):
-        runner = AppleCommands()
-        self.assertEqual(notary.login_identity(runner), ('/login.keychain-db', 'A' * 40))
-        self.assertEqual(runner.calls[1][-1], '/login.keychain-db')
-        with mock.patch.object(runner, 'run', return_value='0 valid identities found'):
-            with self.assertRaises(notary.Refused):
+        with tempfile.TemporaryDirectory() as root:
+            keychain = pathlib.Path(root) / 'login.keychain-db'
+            keychain.write_bytes(b'synthetic fixture, not a keychain')
+            runner = AppleCommands(keychain=str(keychain))
+            self.assertEqual(notary.login_identity(runner), (str(keychain), 'A' * 40))
+            self.assertEqual(runner.calls, [
+                ['security', 'login-keychain'],
+                ['security', 'find-identity', '-v', '-p', 'codesigning', str(keychain)],
+            ])
+            identity = '  1) ' + 'A' * 40 + ' "Developer ID Application: Example"\n'
+            for listing in ('0 valid identities found', identity + identity):
+                with self.subTest(listing=listing), mock.patch.object(
+                    runner, 'run', side_effect=[f'"{keychain}"\n', listing]
+                ), self.assertRaisesRegex(notary.Refused, 'expected one Developer ID'):
+                    notary.login_identity(runner)
+
+    def test_login_identity_falls_back_after_query_failure_or_empty_result(self):
+        with tempfile.TemporaryDirectory() as root:
+            keychain = pathlib.Path(root) / 'login.keychain-db'
+            keychain.write_bytes(b'synthetic fixture, not a keychain')
+            for first in (release.Refused('synthetic command failure'), ''):
+                runner = mock.Mock()
+                runner.run.side_effect = [first, f'"{keychain}"\n',
+                    '  1) ' + 'A' * 40 + ' "Developer ID Application: Example"\n']
+                with self.subTest(first=type(first).__name__):
+                    self.assertEqual(notary.login_identity(runner), (str(keychain), 'A' * 40))
+                    self.assertEqual(runner.run.call_args_list, [
+                        mock.call(['security', 'login-keychain']),
+                        mock.call(['security', 'default-keychain', '-d', 'user']),
+                        mock.call(['security', 'find-identity', '-v', '-p', 'codesigning', str(keychain)]),
+                    ])
+
+    def test_login_identity_refuses_failed_discovery_without_identity_lookup(self):
+        for outcomes in ([release.Refused('private diagnostic'), release.Refused('private diagnostic')],
+                         ['', ''], [release.Refused('private diagnostic'), '']):
+            runner = mock.Mock()
+            runner.run.side_effect = outcomes
+            with self.subTest(outcomes=outcomes), self.assertRaisesRegex(
+                notary.Refused, '^login keychain is unavailable$'
+            ):
                 notary.login_identity(runner)
+            self.assertEqual(runner.run.call_args_list, [
+                mock.call(['security', 'login-keychain']),
+                mock.call(['security', 'default-keychain', '-d', 'user']),
+            ])
+
+    def test_login_identity_refuses_invalid_paths_before_identity_lookup(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = pathlib.Path(root)
+            regular = root / 'login.keychain-db'
+            regular.write_bytes(b'synthetic fixture, not a keychain')
+            wrong_name = root / 'other.keychain-db'
+            wrong_name.write_bytes(b'synthetic fixture')
+            directory = root / 'directory' / 'login.keychain-db'
+            directory.mkdir(parents=True)
+            link = root / 'link' / 'login.keychain-db'
+            link.parent.mkdir()
+            link.symlink_to(regular)
+            for path in ('login.keychain-db', str(root / 'missing' / 'login.keychain-db'),
+                         str(wrong_name), str(directory), str(link)):
+                for fallback in (False, True):
+                    runner = mock.Mock()
+                    runner.run.side_effect = ([release.Refused('synthetic query failure')]
+                                              if fallback else []) + [f'"{path}"\n']
+                    with self.subTest(path=path, fallback=fallback), self.assertRaisesRegex(
+                        notary.Refused, '^login keychain is unavailable$'
+                    ):
+                        notary.login_identity(runner)
+                    expected = [mock.call(['security', 'login-keychain'])]
+                    if fallback:
+                        expected.append(mock.call(['security', 'default-keychain', '-d', 'user']))
+                    self.assertEqual(runner.run.call_args_list, expected)
+
+    def test_login_identity_refuses_other_owner_or_unreadable_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            keychain = pathlib.Path(root) / 'login.keychain-db'
+            keychain.write_bytes(b'synthetic fixture, not a keychain')
+            for unavailable in ('owner', 'stat'):
+                runner = AppleCommands(keychain=str(keychain))
+                patch = (mock.patch.object(notary.os, 'getuid', return_value=keychain.stat().st_uid + 1)
+                         if unavailable == 'owner' else
+                         mock.patch.object(notary.pathlib.Path, 'lstat', side_effect=PermissionError))
+                with self.subTest(unavailable=unavailable), patch, self.assertRaisesRegex(
+                    notary.Refused, '^login keychain is unavailable$'
+                ):
+                    notary.login_identity(runner)
+                self.assertEqual(runner.calls, [['security', 'login-keychain']])
 
     def test_accepted_submission_repackages_signed_binary(self):
         with tempfile.TemporaryDirectory() as root:
             path = pathlib.Path(root) / f'citadel_{TAG}_darwin_arm64.tar.gz'
             self._archive(path, 'citadel', b'UNSIGNED')
-            runner = AppleCommands()
+            keychain_path = pathlib.Path(root) / 'login.keychain-db'
+            keychain_path.write_bytes(b'synthetic fixture, not a keychain')
+            runner = AppleCommands(keychain=str(keychain_path))
             keychain, identity = notary.login_identity(runner)
             record = notary.notarize_archive(runner, path, 'citadel-notary', keychain, identity)
             self.assertEqual(record['team_id'], 'TESTTEAM01')
