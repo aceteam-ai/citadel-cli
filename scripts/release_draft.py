@@ -22,6 +22,8 @@ import zipfile
 REPO = 'aceteam-ai/citadel-cli'
 WORKFLOW = '.github/workflows/release-draft.yml'
 MARKER = 'CITADEL_DRAFT_RECEIPT='
+NOTARIZED_MARKER = 'CITADEL_NOTARIZED_MANIFEST_SHA256='
+APPLE_RECEIPT = 'macos-stage-a.json'
 PLATFORMS = (
     'linux_amd64',
     'linux_arm64',
@@ -36,6 +38,11 @@ spec = importlib.util.spec_from_file_location(
 )
 version = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(version)
+notary_spec = importlib.util.spec_from_file_location(
+    'notarize_draft', pathlib.Path(__file__).with_name('notarize_draft.py')
+)
+notary = importlib.util.module_from_spec(notary_spec)
+notary_spec.loader.exec_module(notary)
 
 
 class Refused(Exception):
@@ -416,7 +423,7 @@ def ci_draft(runner, commit, ci_run, run_id):
         )
         require_version_floor(runner, tag)
         # CI never creates tags (the tag ruleset admits only an admin). The tag
-        # is created when the admin-run sign mode publishes the draft.
+        # is created when the admin-run publish mode publishes the draft.
         require_tag_absent(runner, tag)
         receipt = {
             'tag': tag,
@@ -482,6 +489,16 @@ def receipt_from(text):
     return receipt
 
 
+def notarized_manifest_digest(text):
+    rows = [line.split(NOTARIZED_MARKER, 1)[1]
+            for line in text.splitlines() if line.startswith(NOTARIZED_MARKER)]
+    require(len(rows) <= 1, 'duplicate notarized manifest marker')
+    if not rows:
+        return None
+    require(re.fullmatch('[0-9a-f]{64}', rows[0]), 'invalid notarized manifest marker')
+    return rows[0]
+
+
 def asset_snapshot(release, tag):
     require(
         release.get('tag_name') == tag
@@ -492,16 +509,17 @@ def asset_snapshot(release, tag):
     names = archive_names(tag) + ['checksums.txt']
     assets = release['assets']
     require(
-        len(assets) in (7, 8) and len({a['name'] for a in assets}) == len(assets),
+        len(assets) in (7, 8, 9) and len({a['name'] for a in assets}) == len(assets),
         'unexpected or duplicate release assets',
     )
     require(
         set(a['name'] for a in assets)
-        in (set(names), set(names + ['checksums.txt.sig'])),
+        in (set(names), set(names + ['checksums.txt.sig']),
+            set(names + [APPLE_RECEIPT]), set(names + [APPLE_RECEIPT, 'checksums.txt.sig'])),
         'unexpected release assets',
     )
     for asset in assets:
-        bound = 65536 if asset['name'].startswith('checksums.txt') else MAX_ARCHIVE
+        bound = 65536 if asset['name'].startswith('checksums.txt') or asset['name'] == APPLE_RECEIPT else MAX_ARCHIVE
         require(
             asset.get('state') == 'uploaded'
             and type(asset.get('size')) is int
@@ -515,8 +533,130 @@ def asset_snapshot(release, tag):
     }
 
 
-def sign_draft(runner, tag):
+def rebuild_manifest(directory, tag):
+    """Bind the original six asset names to the locally transformed bytes."""
+    names = archive_names(tag)
+    manifest = ''.join(f'{digest(directory / name)}  {name}\n' for name in names)
+    (directory / 'checksums.txt').write_text(manifest, encoding='ascii')
+
+
+def replace_notarized_assets(runner, release, initial, directory, tag, *, manifest=False):
+    """Replace exactly the current stage's assets on an unchanged draft.
+
+    Each deletion uses the immutable asset ID. A partial remote write stops and
+    requires operator reconciliation; it is never retried automatically.
+    """
+    names = (['checksums.txt'] if manifest else
+             [f'citadel_{tag}_darwin_{arch}.tar.gz' for arch in ('amd64', 'arm64')])
+    added = ['checksums.txt.sig'] if manifest else [APPLE_RECEIPT]
+    current = runner.api(f'releases/{release["id"]}')
+    require(
+        current['id'] == release['id']
+        and current['body'] == release['body']
+        and current['draft'] is True
+        and current['target_commitish'] == release['target_commitish']
+        and asset_snapshot(current, tag) == initial,
+        'draft changed before notarized asset replacement',
+    )
+    for name in names:
+        runner.run(['gh', 'api', '--method', 'DELETE',
+                    f'repos/{REPO}/releases/assets/{initial[name][0]}'])
+    runner.run(
+        ['gh', 'release', 'upload', tag,
+         *[str(directory / name) for name in names],
+         *[str(directory / name) for name in added], '--repo', REPO],
+        timeout=900,
+    )
+    updated = runner.api(f'releases/{release["id"]}')
+    actual = asset_snapshot(updated, tag)
+    require(
+        updated['id'] == release['id']
+        and updated['draft'] is True
+        and updated['body'] == release['body']
+        and updated['target_commitish'] == release['target_commitish']
+        and all(actual[name][2] == 'sha256:' + digest(directory / name)
+                for name in (*names, *added))
+        and all(actual[name] == initial[name] for name in initial if name not in names),
+        'notarized draft asset replacement is uncertain',
+    )
+    return actual
+
+
+def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
+    """Validate the closed Stage A attestation and bind its exact archive bytes.
+
+    Apple assessments are recorded attestations from the maintainer, not an
+    independent Apple-service verification on the manifest-signing machine.
+    """
+    path = directory / APPLE_RECEIPT
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 65536,
+            'stage A receipt is missing or oversized')
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, 'duplicate stage A receipt field')
+            result[key] = value
+        return result
+    record = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
+    require(isinstance(record, dict) and set(record) == {
+        'version', 'tag', 'commit', 'release_id', 'original_digests', 'darwin'
+    }, 'invalid stage A receipt')
+    require(type(record['version']) is int and record['version'] == 1
+            and record['tag'] == tag and record['commit'] == source
+            and type(record['release_id']) is int and record['release_id'] == release_id,
+            'stage A receipt source mismatch')
+    old = record['original_digests']
+    require(isinstance(old, dict) and set(old) == set(archive_names(tag))
+            and all(isinstance(x, str) and re.fullmatch('[0-9a-f]{64}', x) for x in old.values()),
+            'invalid original stage A digests')
+    manifest = ''.join(f'{old[name]}  {name}\n' for name in archive_names(tag)).encode('ascii')
+    require(hashlib.sha256(manifest).hexdigest() == ci_receipt['checksums_sha256'],
+            'stage A original digests differ from the successful CI build')
+    require(isinstance(record['darwin'], dict) and set(record['darwin']) == {'amd64', 'arm64'},
+            'invalid stage A architecture set')
+    for platform, name in zip(PLATFORMS, archive_names(tag)):
+        if platform.startswith('darwin_'):
+            row = record['darwin'][platform.split('_')[1]]
+            require(isinstance(row, dict) and set(row) == {
+                'old_sha256', 'new_sha256', 'binary_sha256', 'notary_submission_id',
+                'notary_status', 'codesign_verified', 'hardened_runtime',
+                'timestamp_requested', 'spctl_accepted', 'team_id'
+            }, 'invalid stage A assessment')
+            require(row['old_sha256'] == old[name] and row['notary_status'] == 'Accepted'
+                    and all(row[key] is True for key in ('codesign_verified', 'hardened_runtime',
+                                                        'timestamp_requested', 'spctl_accepted'))
+                    and isinstance(row['notary_submission_id'], str)
+                    and re.fullmatch(r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', row['notary_submission_id'])
+                    and isinstance(row['team_id'], str) and re.fullmatch('[A-Z0-9]{10}', row['team_id'])
+                    and all(isinstance(row[key], str) and re.fullmatch('[0-9a-f]{64}', row[key])
+                            for key in ('new_sha256', 'binary_sha256')),
+                    'stage A assessment was not accepted')
+            require(digest(directory / name) == row['new_sha256'], 'stage A archive digest mismatch')
+            with tarfile.open(directory / name, 'r:gz') as archive:
+                members = archive.getmembers()
+                require(len(members) == 1 and members[0].name == 'citadel'
+                        and members[0].isfile() and 0 < members[0].size <= MAX_ARCHIVE,
+                        'stage A archive member mismatch')
+                with archive.extractfile(members[0]) as binary:
+                    require(hashlib.file_digest(binary, 'sha256').hexdigest() == row['binary_sha256'],
+                            'stage A binary digest mismatch')
+                    try:
+                        team = notary.macho_signature(binary, members[0].size, platform.split('_')[1])
+                    except notary.Refused:
+                        raise Refused('stage A Mach-O signature metadata refused') from None
+                    require(team == row['team_id'], 'stage A Mach-O signing team mismatch')
+        else:
+            require(digest(directory / name) == old[name], 'non-Darwin asset changed after CI')
+    require(record['darwin']['amd64']['team_id'] == record['darwin']['arm64']['team_id'],
+            'stage A signing teams differ')
+    return record
+
+
+def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', publish=False):
     archive_names(tag)
+    if notarize:
+        notary.valid_profile(notary_profile)
+        require(sys.platform == 'darwin', 'Apple-only stage requires macOS')
     require(os.environ.get('GITHUB_ACTIONS') != 'true', 'signing is forbidden in CI')
     clean_main(runner)
     require_version_floor(runner, tag)
@@ -524,6 +664,12 @@ def sign_draft(runner, tag):
     require(len(releases) == 1, 'expected one release for the tag')
     release = runner.api(f'releases/{releases[0]["id"]}')
     initial = asset_snapshot(release, tag)
+    if notarize:
+        require(
+            release.get('draft') is True and 'checksums.txt.sig' not in initial
+            and APPLE_RECEIPT not in initial,
+            'notarization requires an unsigned draft; reconcile partial work manually',
+        )
     receipt = receipt_from(release['body'])
     require(receipt['tag'] == tag, 'draft tag/source mismatch')
     source = receipt['commit']
@@ -566,11 +712,34 @@ def sign_draft(runner, tag):
         directory = pathlib.Path(temporary)
         for name in initial:
             runner.download(initial[name][0], directory / name, initial[name][1])
+            require(initial[name][2] == 'sha256:' + digest(directory / name),
+                    'downloaded asset differs from the draft snapshot')
         checksums = directory / 'checksums.txt'
+        notarized_digest = notarized_manifest_digest(release['body'])
+        if notarize:
+            require(notarized_digest is None, 'Apple-only stage requires an unsigned CI draft')
+        elif APPLE_RECEIPT in initial:
+            expected = os.environ.get('CITADEL_APPLE_STAGE_A_SHA256', '')
+            require(re.fullmatch('[0-9a-f]{64}', expected) is not None
+                    and digest(directory / APPLE_RECEIPT) == expected,
+                    'stage A receipt requires the digest from the Apple-stage operator')
+            apple_receipt_from(directory, tag, source, release['id'], receipt)
+        else:
+            require(not release['draft'] and 'checksums.txt.sig' in initial,
+                    'stage A receipt is missing; run the Apple-only stage first')
+        if notarized_digest is not None:
+            require(
+                not notarize and 'checksums.txt.sig' in initial,
+                'notarized draft is incomplete; reconcile before retrying',
+            )
         require(
-            digest(checksums) == receipt['checksums_sha256'],
-            'checksums differ from the successful CI build',
+            digest(checksums) == (notarized_digest or receipt['checksums_sha256']),
+            'checksums differ from the notarized release manifest'
+            if notarized_digest else 'checksums differ from the successful CI build',
         )
+        if APPLE_RECEIPT in initial and 'checksums.txt.sig' not in initial:
+            require(not publish, 'sign the staged manifest before publication')
+            rebuild_manifest(directory, tag)
         runner.run(
             [
                 'go',
@@ -586,7 +755,22 @@ def sign_draft(runner, tag):
             ],
             timeout=300,
         )
+        if notarize:
+            originals = {name: digest(directory / name) for name in archive_names(tag)}
+            metadata = notary.notarize_archives(runner, directory, tag, notary_profile)
+            record = {'version': 1, 'tag': tag, 'commit': source, 'release_id': release['id'],
+                      'original_digests': originals, 'darwin': metadata}
+            for arch in ('amd64', 'arm64'):
+                name = f'citadel_{tag}_darwin_{arch}.tar.gz'
+                record['darwin'][arch].update(old_sha256=originals[name], new_sha256=digest(directory / name))
+            (directory / APPLE_RECEIPT).write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
+            apple_receipt_from(directory, tag, source, release['id'], receipt)
+            replace_notarized_assets(runner, release, initial, directory, tag)
+            print('Apple-only stage complete. Draft retained for manifest signing on the release machine.')
+            print('STAGE_A_SHA256=' + digest(directory / APPLE_RECEIPT))
+            return
         signature = directory / 'checksums.txt.sig'
+        require(not publish or signature.exists(), 'signed manifest is required for publication')
         if not signature.exists():
             require(release.get('draft') is True, 'unsigned published release refused')
             key = os.environ.get('CITADEL_RELEASE_SIGNING_KEY') or str(
@@ -635,25 +819,31 @@ def sign_draft(runner, tag):
             and asset_snapshot(current, tag) == initial,
             'draft changed during signing',
         )
-        if 'checksums.txt.sig' not in initial:
+        if APPLE_RECEIPT in initial and 'checksums.txt.sig' not in initial:
+            snapshot = replace_notarized_assets(runner, release, initial, directory, tag, manifest=True)
+            notarized_body = (
+                release['body'].rstrip() + '\n' + NOTARIZED_MARKER + digest(checksums) + '\n'
+            )
             runner.run(
-                ['gh', 'release', 'upload', tag, str(signature), '--repo', REPO],
-                timeout=120,
+                ['gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{release["id"]}',
+                 '-f', 'body=' + notarized_body]
             )
-            uploaded = runner.api(f'releases/{release["id"]}')
-            snapshot = asset_snapshot(uploaded, tag)
+            updated = runner.api(f'releases/{release["id"]}')
             require(
-                uploaded['draft'] is True
-                and uploaded['body'] == release['body']
-                and uploaded['target_commitish'] == release['target_commitish']
-                and {k: v for k, v in snapshot.items() if k != 'checksums.txt.sig'}
-                == initial
-                and snapshot.get('checksums.txt.sig', (None, None, None))[2]
-                == 'sha256:' + digest(signature),
-                'signature upload or draft state is uncertain',
+                updated['id'] == release['id']
+                and updated['draft'] is True
+                and updated['body'] == notarized_body
+                and updated['target_commitish'] == release['target_commitish']
+                and asset_snapshot(updated, tag) == snapshot,
+                'notarized draft receipt update is uncertain',
             )
-        else:
-            snapshot = initial
+            print('Signed draft verified. Review it, then publish with '
+                  f'scripts/release.sh --publish-draft {tag}')
+            return
+        snapshot = initial
+        if release['draft'] and not publish:
+            print('Signed draft verified; publication remains a separate operation')
+            return
         # The release API has no transactional asset-set condition on publish.
         # Minimize the window; immutable publication and updater signature/hash
         # verification still fail closed if another trusted writer races it.
@@ -704,17 +894,24 @@ def main():
     ci.add_argument('--run', required=True)
     sign = commands.add_parser('sign')
     sign.add_argument('tag')
+    apple = commands.add_parser('apple')
+    apple.add_argument('tag')
+    apple.add_argument('--notary-profile', default='citadel-notary')
+    publication = commands.add_parser('publish')
+    publication.add_argument('tag')
     args = parser.parse_args()
     runner = Runner(pathlib.Path(__file__).resolve().parent.parent)
     try:
         if args.command == 'ci':
             ci_draft(runner, args.commit, args.ci_run, args.run)
         else:
-            sign_draft(runner, args.tag)
-    except (Refused, version.VersionError) as error:
+            sign_draft(runner, args.tag, notarize=args.command == 'apple',
+                       notary_profile=getattr(args, 'notary_profile', 'citadel-notary'),
+                       publish=args.command == 'publish')
+    except (Refused, notary.Refused, version.VersionError) as error:
         print(f'Release refused: {error}. No automatic retries.', file=sys.stderr)
         return 1
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError):
         print(
             'Release refused. Inspect CI/draft state before retrying. '
             'No automatic retries.',

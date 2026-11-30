@@ -75,23 +75,40 @@ No release key is stored in GitHub or given to the CI workflow.
    a copy, but the signer requires equality with the successful workflow log.
    This prevents replacement of both the archives and unsigned manifest from
    being mistaken for the original CI output. Missing/deleted logs fail closed.
-4. On the operator's offline-key release host, with a clean current main
-   checkout and authenticated GitHub CLI, run:
+4. Complete the separate Apple-only Stage A described below. On the operator's
+   offline-key release machine, with a clean current-main checkout and
+   authenticated GitHub CLI, use the receipt digest received directly from the
+   Stage A operator:
 
    ```bash
+   export CITADEL_APPLE_STAGE_A_SHA256='paste-stage-a-sha256-here'
    scripts/release.sh --sign-draft vX.Y.Z
    ```
 
    The command checks workflow/source/PR provenance, that the draft targets
    exactly the receipt commit, that the tag does not exist yet, and all
    exact-source gates, downloads assets by immutable ID with byte/time
-   limits, compares the manifest to the CI log digest, and verifies every
+   limits, verifies the pinned Stage A receipt against the CI log digest, and verifies every
    archive against the updater's tag-bound parser. Only then does it load the
    local key and sign. It self-verifies the signature, re-reads the draft to
-   reject changes, uploads the signature, checks the upload, publishes by the
-   original release ID, re-reads the created tag and requires it to point at
-   exactly the receipt commit, and updates the Homebrew tap from verified
-   checksums.
+   reject changes, replaces the manifest and uploads the signature, checks the
+   upload, and leaves a signed draft. After inspecting the draft, run
+   `scripts/release.sh --publish-draft vX.Y.Z` with the same receipt digest still
+   set. Publication re-verifies the existing signature and source, publishes by
+   the original release ID, checks the created tag and updates the package tap.
+
+The draft follows two separate-machine stages before explicit publication.
+On macOS, run `scripts/notarize-draft.sh vX.Y.Z --apple-only` to verify the
+unsigned CI receipt, transform only the two Darwin archives and upload a
+Stage A receipt. That machine never needs the offline Ed25519 key. Transfer the
+printed receipt digest through a trusted operator channel, then set
+`CITADEL_APPLE_STAGE_A_SHA256` to that digest on the separate release machine
+and run `scripts/release.sh --sign-draft vX.Y.Z`. Stage B verifies the pinned
+receipt and all assets, regenerates and signs the checksum manifest, verifies
+the result and leaves a draft. After inspection, the separate
+`scripts/release.sh --publish-draft vX.Y.Z` verifies and publishes it.
+See [macOS maintainer notarization](macos-notarization.md) for
+keychain setup, Gatekeeper behavior and partial-draft recovery.
 
 ### Where tags are created
 
@@ -101,7 +118,7 @@ repository role bypass it. The drafting workflow runs as github-actions[bot],
 so it cannot push a tag. The ruleset stays strict, so CI creates only the
 draft: GitHub allows a draft release for a tag that does not exist yet and
 creates the lightweight tag at `target_commitish` on publication. The admin's
-`--sign-draft` publication is therefore the single place a release tag is
+`--publish-draft` operation is therefore the single place a release tag is
 created. Before publishing, sign mode requires the draft target to equal the
 receipt commit, that commit to be an ancestor of fresh origin/main, and no
 remote tag of that name to exist, checked again immediately before the publish
@@ -160,13 +177,15 @@ owner-controlled backup.
   CI receipt, incomplete assets, changed bytes or an unverifiable signature.
   Do not replace a failed archive or manifest by hand: fix source and rebuild
   through a reviewed bump instead.
-- If publication succeeded but Homebrew failed, rerun the local command. It
+- If publication succeeded but Homebrew failed, rerun `--publish-draft`. It
   accepts an already-published signed release only after the same provenance,
   manifest and signature checks, then finishes the tap without signing,
   uploading or publishing again. A signature uploaded before a failed publish
   is likewise verified and reused, never replaced.
-- Download limits are 512 MiB per archive and 64 KiB per checksum/signature
-  asset, with a 300-second per-asset timeout. There is no extraction step.
+- Download limits are 512 MiB per archive and 64 KiB per checksum/signature or
+  Stage A receipt asset, with a 300-second per-asset timeout. Stage B streams
+  only the bounded fixed Darwin binary member for receipt verification; Stage A
+  extracts that member into a private temporary directory, never archive paths.
 - The final re-read is not a transaction against a compromised GitHub writer.
   Publication uses the original release ID, and nodes still refuse any archive
   or manifest that no longer matches the trusted signature. Compromise of CI,
