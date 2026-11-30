@@ -35,7 +35,7 @@ func TestHousekeepingPlanFromRootIsOfflineAndAdvisory(t *testing.T) {
 }
 
 func TestHousekeepingStartupExceptionIsExactAndHPCStaysClosed(t *testing.T) {
-	for _, name := range []string{"plan", "plan-extra", "planning", "status", "status-extra", "run", "future"} {
+	for _, name := range []string{"plan", "plan-extra", "planning", "status", "status-extra", "receipt", "receipt-extra", "run", "future"} {
 		root := &cobra.Command{Use: "citadel"}
 		parent := &cobra.Command{Use: "housekeeping"}
 		leaf := &cobra.Command{Use: name}
@@ -44,7 +44,7 @@ func TestHousekeepingStartupExceptionIsExactAndHPCStaysClosed(t *testing.T) {
 		if isHousekeepingReadOnlyCommand(parent) {
 			t.Fatal("bare group received startup exemption")
 		}
-		if isHousekeepingReadOnlyCommand(leaf) != (name == "plan" || name == "status") {
+		if isHousekeepingReadOnlyCommand(leaf) != (name == "plan" || name == "status" || name == "receipt") {
 			t.Fatal("broad startup exemption")
 		}
 		if hpcProfileAllowsCommand(leaf.CommandPath()) {
