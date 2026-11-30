@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 import pathlib
 import subprocess
 import tarfile
@@ -299,16 +300,60 @@ class NotaryTests(unittest.TestCase):
             self.assertFalse(any('--check-notarization' in call for call in runner.calls))
 
     def test_rejected_submission_keeps_original_archive(self):
+        for status in ('Invalid', 'Rejected', 'In Progress', None, 1, True, [], {}):
+            with self.subTest(status=status):
+                outcome = {'id': '11111111-2222-3333-4444-555555555555'}
+                outcome['status'] = status
+                self._assert_notary_response_refused(
+                    json.dumps(outcome), 'notary submission was not accepted'
+                )
+        with self.subTest(status='missing'):
+            self._assert_notary_response_refused(
+                '{"id":"11111111-2222-3333-4444-555555555555"}',
+                'notary submission was not accepted',
+            )
+
+    def test_malformed_notary_json_keeps_original_archive(self):
+        for raw in ('not JSON', '{"status":', ''):
+            with self.subTest(raw=raw):
+                self._assert_notary_response_refused(raw, 'notary response was invalid')
+        for raw in ('null', '[]', '"Accepted"'):
+            with self.subTest(raw=raw):
+                self._assert_notary_response_refused(raw, 'notary submission was not accepted')
+
+    def test_duplicate_notary_fields_are_invalid_before_archive_replacement(self):
+        submission_id = '11111111-2222-3333-4444-555555555555'
+        for raw in (
+            '{"status":"Invalid","status":"Accepted","id":"' + submission_id + '"}',
+            '{"status":"Accepted","status":"Invalid","id":"' + submission_id + '"}',
+            '{"status":"Accepted","id":"' + submission_id + '","id":"' + submission_id + '"}',
+            '{"status":"Accepted","id":"' + submission_id + '","extra":{"key":1,"key":2}}',
+        ):
+            with self.subTest(raw=raw):
+                self._assert_notary_response_refused(raw, 'notary response was invalid')
+
+    def _assert_notary_response_refused(self, raw, message):
         with tempfile.TemporaryDirectory() as root:
             path = pathlib.Path(root) / f'citadel_{TAG}_darwin_amd64.tar.gz'
             self._archive(path, 'citadel', b'UNSIGNED')
             original = path.read_bytes()
-            runner = AppleCommands(status='Invalid')
-            with self.assertRaises(notary.Refused):
+            runner = AppleCommands(arch='amd64')
+            base = runner.run
+            def run(argv, *, timeout=60):
+                if argv[:3] == ['xcrun', 'notarytool', 'submit']:
+                    runner.calls.append(argv)
+                    return raw
+                return base(argv, timeout=timeout)
+            with mock.patch.object(runner, 'run', side_effect=run), self.assertRaisesRegex(
+                notary.Refused, '^' + message + '$'
+            ):
                 notary.notarize_archive(
                     runner, path, 'citadel-notary', '/login.keychain-db', 'A' * 40
                 )
+            self.assertTrue(any(call[:3] == ['xcrun', 'notarytool', 'submit']
+                                for call in runner.calls))
             self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(any('--check-notarization' in call for call in runner.calls))
 
     def test_accepted_amd64_submission_records_parsed_team(self):
         with tempfile.TemporaryDirectory() as root:

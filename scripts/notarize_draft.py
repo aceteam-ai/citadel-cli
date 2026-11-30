@@ -199,10 +199,17 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
              '--wait', '--output-format', 'json'],
             timeout=3600,
         )
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError
+                result[key] = value
+            return result
         try:
-            outcome = json.loads(raw)
-        except (ValueError, TypeError) as error:
-            raise Refused('notary response was invalid') from error
+            outcome = json.loads(raw, object_pairs_hook=unique)
+        except (ValueError, TypeError):
+            raise Refused('notary response was invalid') from None
         require(isinstance(outcome, dict) and outcome.get('status') == 'Accepted',
                 'notary submission was not accepted')
         submission_id = outcome.get('id')
