@@ -93,6 +93,31 @@ unfinished #1895 scope. No current test or candidate receipt establishes them.
 
 ## Durable cleanup journal checkpoint
 
+### Read-only journal status
+
+`citadel housekeeping status --journal-dir /absolute/private/journal` observes
+an explicitly selected existing private journal on Linux or macOS. It has no
+default directory and creates nothing, including no lock file. It reports an
+interrupted marker, capacity exhaustion, bounded entry counts and unknown-entry
+counts. Receipt-shaped private regular files are counted as **unverified**;
+their contents are not opened or parsed. No path, entry name, receipt content or
+console output is emitted. Special entries and links are never opened or followed.
+
+The root must be owned by the effective user at mode 0700; a selected root
+symlink is refused. Other platforms refuse. The directory enumeration is bounded,
+and a truncated inventory reports a lower-bound entry count, not an exact total.
+Pending evidence is checked independently of that listing and takes precedence
+over capacity. Even a corrupt, partial or non-file `pending.json` retains the
+unsettled classification. Unknown entries remain in place and count toward
+capacity. Status neither removes history nor recovers an interrupted run.
+
+This is a non-atomic metadata observation, not a validated receipt history,
+cleanup admission or evidence that work/handles have settled. Concurrent writers
+can change it immediately. `cleanup_enabled` remains false. The fixed plan/status
+startup exceptions stay after run-profile admission; `run`, neighboring commands
+and the bare group receive no exception. Native pruning, scheduling, validated
+receipt display and worktree exclusion remain unfinished.
+
 `BeginCleanup` is an internal, unwired filesystem journal for a future cleanup
 executor. It has no CLI, timer, native cache discovery or deletion caller.
 The existing plan command is unchanged. This checkpoint does **not** complete

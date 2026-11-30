@@ -10,9 +10,9 @@ import (
 )
 
 // Keep the startup exception exact and after run-profile admission. Future
-// status/run commands must not inherit an offline exception by subtree name.
-func isHousekeepingPlanCommand(cmd *cobra.Command) bool {
-	return cmd.CommandPath() == "citadel housekeeping plan"
+// commands must not inherit an offline exception by subtree name.
+func isHousekeepingReadOnlyCommand(cmd *cobra.Command) bool {
+	return cmd.CommandPath() == "citadel housekeeping plan" || cmd.CommandPath() == "citadel housekeeping status"
 }
 
 func newHousekeepingCommand(now func() time.Time) *cobra.Command {
@@ -38,6 +38,24 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			return nil
 		},
 	})
+	var journalDir string
+	status := &cobra.Command{
+		Use: "status", Short: "Observe an explicitly selected private journal without changing it",
+		Long: "Report bounded directory-entry counts, interrupted-run evidence and capacity for an existing private journal. Does not read receipt contents, clear holds, create locks, scan caches or enable cleanup. This is a non-atomic observation, not cleanup admission.",
+		Args: cobra.NoArgs, SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			result, err := housekeeping.ReadJournalStatus(journalDir)
+			if err != nil {
+				return err
+			}
+			if err := json.NewEncoder(cmd.OutOrStdout()).Encode(result); err != nil {
+				return errors.New("housekeeping_output_failed")
+			}
+			return nil
+		},
+	}
+	status.Flags().StringVar(&journalDir, "journal-dir", "", "Explicit absolute existing private journal directory (no default or creation)")
+	parent.AddCommand(status)
 	return parent
 }
 
