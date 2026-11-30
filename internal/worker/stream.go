@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -271,6 +272,16 @@ func (w *clockStreamWriter) WriteReasoningChunk(content string, index int) error
 		return writer.WriteReasoningChunk(content, index)
 	}
 	return nil
+}
+
+// Preserve speech provenance through the runner wrapper. Unlike optional
+// reasoning chunks, missing metadata support must fail closed before audio.
+func (w *clockStreamWriter) WriteMetadata(data map[string]any) error {
+	writer, ok := w.StreamWriter.(StreamMetadataWriter)
+	if !ok {
+		return errors.New("speech stream metadata channel unavailable")
+	}
+	return writer.WriteMetadata(data)
 }
 
 func observeStream(writer StreamWriter, clock *deliveryClock) StreamWriter {

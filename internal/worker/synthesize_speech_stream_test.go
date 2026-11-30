@@ -322,6 +322,58 @@ func TestSynthesizeSpeechStreamMetadataPublishFailureDropsAudio(t *testing.T) {
 	}
 }
 
+func TestSynthesizeSpeechStreamRunnerWrappersKeepMetadata(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		speechTestHeaders(w)
+		_, _ = w.Write(speechTestWAV(480))
+	}))
+	defer srv.Close()
+	// The durable fixture intercepts the process default transport for API
+	// calls. Keep the sidecar loopback transport independent of that fixture.
+	h := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{
+		BaseURL: srv.URL, HTTPClient: &http.Client{Transport: http.DefaultTransport},
+	})
+	for _, durable := range []bool{false, true} {
+		name := "ordinary"
+		if durable {
+			name = "durable"
+		}
+		t.Run(name, func(t *testing.T) {
+			job := speechTestJob(streamPCM24K)
+			if durable {
+				fixture := newDeliveryFixture(t, JobTypeSynthesizeSpeechStream, `{}`)
+				job = fixture.job
+				job.Payload = speechTestJob(streamPCM24K).Payload
+				job.SourceQueue = "jobs:node:test"
+			}
+			job.clock = newDeliveryClock(time.Now, nil)
+			writer := &speechChunkWriter{failAt: -1}
+			runner := &Runner{streamWriterFactory: func(*Job) StreamWriter { return writer }}
+			stream := handlerDeliveryStream(job, runner.newStreamWriter(job))
+			result, err := h.Execute(context.Background(), job, stream)
+			if err != nil || result.Status != JobStatusSuccess || len(writer.order) != 2 ||
+				writer.order[0] != "metadata" || writer.order[1] != "chunk" {
+				t.Fatalf("result=%+v err=%v order=%v", result, err, writer.order)
+			}
+		})
+	}
+}
+
+func TestSynthesizeSpeechStreamRunnerUnsupportedMetadataFailsClosed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		speechTestHeaders(w)
+		_, _ = w.Write(speechTestWAV(480))
+	}))
+	defer srv.Close()
+	job := speechTestJob(streamPCM24K)
+	job.clock = newDeliveryClock(time.Now, nil)
+	runner := &Runner{streamWriterFactory: func(*Job) StreamWriter { return &NoOpStreamWriter{} }}
+	result, err := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{BaseURL: srv.URL}).Execute(context.Background(), job, runner.newStreamWriter(job))
+	if err == nil || result.Status != JobStatusTerminalFailure || !strings.Contains(err.Error(), "metadata publication failed") {
+		t.Fatalf("unsupported metadata result=%+v err=%v", result, err)
+	}
+}
+
 func TestSynthesizeSpeechStreamRejectsInvalidRIFFLength(t *testing.T) {
 	for _, tc := range []struct {
 		name string
