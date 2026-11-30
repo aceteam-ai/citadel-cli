@@ -118,6 +118,10 @@ func (h *synthesizeSpeechStreamHandler) Execute(ctx context.Context, job *Job, s
 	if resp.StatusCode != http.StatusOK {
 		return speechStreamFailure(fmt.Errorf("speech stream sidecar returned status %d", resp.StatusCode))
 	}
+	provenance, err := speechStreamProvenance(resp.Header, voice)
+	if err != nil {
+		return speechStreamFailure(err)
+	}
 	wav, err := io.ReadAll(io.LimitReader(resp.Body, streamMaxWAVBytes+1))
 	if err != nil || len(wav) > streamMaxWAVBytes {
 		if ctx.Err() != nil {
@@ -137,6 +141,21 @@ func (h *synthesizeSpeechStreamHandler) Execute(ctx context.Context, job *Job, s
 	frameBytes := 960
 	if format == streamULaw8K {
 		frameBytes = 160
+	}
+	metadataWriter, ok := stream.(StreamMetadataWriter)
+	if !ok {
+		return speechStreamFailure(errors.New("speech stream metadata channel unavailable"))
+	}
+	if err := ctx.Err(); err != nil {
+		return speechStreamFailure(err)
+	}
+	if err := metadataWriter.WriteMetadata(map[string]any{
+		"stream_version": 1,
+		"sentence_index": sentenceIndex,
+		"audio_format":   format,
+		"receipt":        provenance,
+	}); err != nil {
+		return speechStreamFailure(errors.New("speech stream metadata publication failed"))
 	}
 	firstAudio := time.Time{}
 	chunkCount := 0
@@ -180,8 +199,61 @@ func (h *synthesizeSpeechStreamHandler) Execute(ctx context.Context, job *Job, s
 			"ttfa_ms":                   firstAudio.Sub(started).Milliseconds(),
 			"rtf":                       synthesisTime.Seconds() / audioDuration,
 			"max_inter_sentence_gap_ms": 0,
+			"model_license":             provenance["model_license"],
+			"engine":                    provenance["engine"],
+			"voice_id":                  provenance["voice_id"],
+			"commercial_use":            provenance["commercial_use"],
+			"watermark":                 provenance["watermark"],
+			"consent":                   provenance["consent"],
 		},
 	}}, nil
+}
+
+// The sidecar receipt is the only evidence that the selected engine emitted
+// watermarked audio. Do not let a header-only claim or a malformed receipt
+// authorize chunk delivery to the bridge.
+func speechStreamProvenance(headers http.Header, expectedVoice string) (map[string]any, error) {
+	const invalid = "speech stream sidecar provenance is missing or invalid"
+	encoded := headers.Get("X-TTS-Receipt")
+	if encoded == "" || len(encoded) > 16384 {
+		return nil, errors.New(invalid)
+	}
+	decoded, err := base64.URLEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, errors.New(invalid)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(decoded, &raw); err != nil {
+		return nil, errors.New(invalid)
+	}
+	license, licenseOK := raw["model_license"].(string)
+	engine, engineOK := raw["engine"].(string)
+	voice, voiceOK := raw["voice_id"].(string)
+	commercial, commercialOK := raw["commercial_use"].(bool)
+	watermark, watermarkOK := raw["watermark"].(string)
+	consent, consentOK := raw["consent"].(map[string]any)
+	if !licenseOK || strings.TrimSpace(license) == "" || !engineOK || engine != "chatterbox" ||
+		!voiceOK || voice != expectedVoice || !commercialOK || !watermarkOK ||
+		(watermark != "perth-implicit" && watermark != "perth") || !consentOK || len(consent) == 0 {
+		return nil, errors.New(invalid)
+	}
+	for _, field := range []string{"speaker_name", "attested_by", "statement", "attested_at"} {
+		value, ok := consent[field].(string)
+		if !ok || strings.TrimSpace(value) == "" {
+			return nil, errors.New(invalid)
+		}
+	}
+	for name, expected := range map[string]string{
+		"X-TTS-Model-License": license, "X-TTS-Engine": engine, "X-TTS-Voice-Id": voice,
+	} {
+		if value := headers.Get(name); value != "" && value != expected {
+			return nil, errors.New(invalid)
+		}
+	}
+	return map[string]any{
+		"model_license": license, "engine": engine, "voice_id": voice,
+		"commercial_use": commercial, "watermark": watermark, "consent": consent,
+	}, nil
 }
 
 // speechStreamPCM accepts only the exact mono PCM16/24 kHz container the

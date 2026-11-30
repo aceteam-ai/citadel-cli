@@ -49,6 +49,10 @@ func (w *RedisStreamWriter) WriteChunk(content string, index int) error {
 	return w.client.PublishChunk(w.ctx, w.jobID, w.rayID, content, index)
 }
 
+func (w *RedisStreamWriter) WriteMetadata(data map[string]any) error {
+	return w.client.PublishStreamEvent(w.ctx, w.jobID, w.rayID, "metadata", data)
+}
+
 // WriteReasoningChunk keeps reasoning out of the answer-content stream.
 func (w *RedisStreamWriter) WriteReasoningChunk(content string, index int) error {
 	return w.client.PublishStreamEvent(w.ctx, w.jobID, w.rayID, "chunk", map[string]any{
@@ -158,6 +162,10 @@ func (w *APIStreamWriter) WriteStart(message string) error {
 // WriteChunk sends an incremental output chunk (e.g., LLM token).
 func (w *APIStreamWriter) WriteChunk(content string, index int) error {
 	return w.client.PublishChunk(w.ctx, w.jobID, w.rayID, content, index)
+}
+
+func (w *APIStreamWriter) WriteMetadata(data map[string]any) error {
+	return w.client.PublishStreamEvent(w.ctx, w.jobID, w.rayID, "metadata", data)
 }
 
 // WriteReasoningChunk keeps reasoning out of the answer-content stream.
