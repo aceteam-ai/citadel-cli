@@ -16,10 +16,15 @@ var ErrManager = errors.New("declared session ownership or lifecycle unconfirmed
 
 // ManagedStatus is a local observation, never a permission to spawn or signal.
 type ManagedStatus struct {
-	Name           string `json:"name"`
-	Classification string `json:"classification"`
-	State          State  `json:"state"`
-	StopMarker     bool   `json:"stop_marker"`
+	Name                  string     `json:"name"`
+	Classification        string     `json:"classification"`
+	State                 State      `json:"state"`
+	StopMarker            bool       `json:"stop_marker"`
+	InputState            string     `json:"input_state,omitempty"`
+	DraftSince            *time.Time `json:"draft_since,omitempty"`
+	LastControllerInput   *time.Time `json:"last_controller_input,omitempty"`
+	UnconfirmedInputBytes uint64     `json:"unconfirmed_input_bytes,omitempty"`
+	InputObservedAt       *time.Time `json:"input_observed_at,omitempty"`
 }
 
 type managerPeer interface {
@@ -124,7 +129,20 @@ func sameHolderRecord(stored State, hello Hello, live State, scope procscope.Obs
 }
 
 func (m *Manager) observe(ctx context.Context, declaration Declaration, session *SessionStore) (ManagedStatus, managerSocket, error) {
+	return m.observeWithInput(ctx, declaration, session, false)
+}
+
+func (m *Manager) observeWithInput(ctx context.Context, declaration Declaration, session *SessionStore, withInput bool) (ManagedStatus, managerSocket, error) {
+	return m.observeWithPeer(ctx, declaration, session, withInput, nil)
+}
+
+// read is used only by explicit local reads, after the existing live ownership
+// checks. Lifecycle callers leave it nil and never request sensitive snapshots.
+func (m *Manager) observeWithPeer(ctx context.Context, declaration Declaration, session *SessionStore, withInput bool, read func(managerPeer, ManagedStatus) error) (ManagedStatus, managerSocket, error) {
 	result := ManagedStatus{Name: declaration.Name, Classification: "not_started"}
+	if withInput {
+		result.InputState = "unknown"
+	}
 	unit, _ := ScopeName(declaration.Name)
 	observation, err := m.ops.inspect(ctx, unit)
 	if err != nil {
@@ -175,6 +193,14 @@ func (m *Manager) observe(ctx context.Context, declaration Declaration, session 
 				} else if live.BinaryVersion != m.version {
 					result.Classification = "holder_outdated"
 				}
+				if withInput {
+					projectInputStatus(ctx, &result, declaration, peer)
+				}
+				if read != nil {
+					if err := read(peer, result); err != nil {
+						return result, socket, err
+					}
+				}
 				return result, socket, nil
 			}
 		}
@@ -223,18 +249,18 @@ func (m *Manager) observe(ctx context.Context, declaration Declaration, session 
 func (m *Manager) Status(ctx context.Context, name string) (ManagedStatus, error) {
 	_, declaration, err := m.declaration(name)
 	if err != nil {
-		return ManagedStatus{Name: name, Classification: "config_error"}, err
+		return ManagedStatus{Name: name, Classification: "config_error", InputState: "unknown"}, err
 	}
 	session, err := m.store.OpenSession(name, false)
 	if errors.Is(err, os.ErrNotExist) {
-		status, _, err := m.observe(ctx, declaration, nil)
+		status, _, err := m.observeWithInput(ctx, declaration, nil, true)
 		return status, err
 	}
 	if err != nil {
-		return ManagedStatus{Name: name, Classification: "holder_lost"}, ErrManager
+		return ManagedStatus{Name: name, Classification: "holder_lost", InputState: "unknown"}, ErrManager
 	}
 	defer session.Close()
-	status, _, err := m.observe(ctx, declaration, session)
+	status, _, err := m.observeWithInput(ctx, declaration, session, true)
 	return status, err
 }
 
