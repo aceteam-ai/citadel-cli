@@ -24,6 +24,7 @@ WORKFLOW = '.github/workflows/release-draft.yml'
 MARKER = 'CITADEL_DRAFT_RECEIPT='
 NOTARIZED_MARKER = 'CITADEL_NOTARIZED_MANIFEST_SHA256='
 APPLE_RECEIPT = 'macos-stage-a.json'
+APPLE_RECEIPT_VERSION = 2
 PLATFORMS = (
     'linux_amd64',
     'linux_arm64',
@@ -601,7 +602,7 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
     require(isinstance(record, dict) and set(record) == {
         'version', 'tag', 'commit', 'release_id', 'original_digests', 'darwin'
     }, 'invalid stage A receipt')
-    require(type(record['version']) is int and record['version'] == 1
+    require(type(record['version']) is int and record['version'] == APPLE_RECEIPT_VERSION
             and record['tag'] == tag and record['commit'] == source
             and type(record['release_id']) is int and record['release_id'] == release_id,
             'stage A receipt source mismatch')
@@ -620,11 +621,11 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
             require(isinstance(row, dict) and set(row) == {
                 'old_sha256', 'new_sha256', 'binary_sha256', 'notary_submission_id',
                 'notary_status', 'codesign_verified', 'hardened_runtime',
-                'timestamp_requested', 'spctl_accepted', 'team_id'
+                'timestamp_requested', 'codesign_notarization_verified', 'team_id'
             }, 'invalid stage A assessment')
             require(row['old_sha256'] == old[name] and row['notary_status'] == 'Accepted'
                     and all(row[key] is True for key in ('codesign_verified', 'hardened_runtime',
-                                                        'timestamp_requested', 'spctl_accepted'))
+                                                        'timestamp_requested', 'codesign_notarization_verified'))
                     and isinstance(row['notary_submission_id'], str)
                     and re.fullmatch(r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', row['notary_submission_id'])
                     and isinstance(row['team_id'], str) and re.fullmatch('[A-Z0-9]{10}', row['team_id'])
@@ -758,7 +759,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         if notarize:
             originals = {name: digest(directory / name) for name in archive_names(tag)}
             metadata = notary.notarize_archives(runner, directory, tag, notary_profile)
-            record = {'version': 1, 'tag': tag, 'commit': source, 'release_id': release['id'],
+            record = {'version': APPLE_RECEIPT_VERSION, 'tag': tag, 'commit': source, 'release_id': release['id'],
                       'original_digests': originals, 'darwin': metadata}
             for arch in ('amd64', 'arm64'):
                 name = f'citadel_{tag}_darwin_{arch}.tar.gz'

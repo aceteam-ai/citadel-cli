@@ -190,7 +190,7 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
              '--options', 'runtime', '--timestamp', str(binary)],
             timeout=300,
         )
-        runner.run(['codesign', '--verify', '--strict', str(binary)], timeout=120)
+        runner.run(['codesign', '--verify', '--strict', '--verbose=2', str(binary)], timeout=120)
         submission = temporary / 'notary.zip'
         with zipfile.ZipFile(submission, 'w', compression=zipfile.ZIP_DEFLATED) as bundle:
             bundle.write(binary, 'citadel')
@@ -209,10 +209,14 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
         require(isinstance(submission_id, str) and re.fullmatch(
             r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', submission_id),
             'notary submission id is invalid')
-        runner.run(['codesign', '--verify', '--strict', str(binary)], timeout=120)
-        # A bare Mach-O in tar.gz cannot be stapled. Gatekeeper finds the
-        # accepted ticket online; refuse if that assessment is unavailable.
-        runner.run(['spctl', '--assess', '--type', 'execute', str(binary)], timeout=120)
+        runner.run(['codesign', '--verify', '--strict', '--verbose=2', str(binary)], timeout=120)
+        # Bare Mach-O files cannot be stapled or assessed as app bundles.
+        # Require the online notarization ticket, not merely a valid signature.
+        try:
+            runner.run(['codesign', '--verify', '--strict', '-R=notarized',
+                        '--check-notarization', str(binary)], timeout=120)
+        except Exception:
+            raise Refused('CLI notarization assessment failed') from None
         with binary.open('rb') as signed:
             team_id = macho_signature(signed, binary.stat().st_size, arch)
             signed.seek(0)
@@ -232,7 +236,7 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
             'codesign_verified': True,
             'hardened_runtime': True,
             'timestamp_requested': True,
-            'spctl_accepted': True,
+            'codesign_notarization_verified': True,
             'binary_sha256': binary_digest,
             'team_id': team_id,
         }
