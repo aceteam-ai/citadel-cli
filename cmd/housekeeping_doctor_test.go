@@ -162,6 +162,19 @@ func TestHousekeepingDoctorReportsDeclaredPolicyWithoutRoots(t *testing.T) {
 	if got == nil || got.State != "unavailable" || got.TargetCount != nil {
 		t.Fatalf("invalid policy was trusted: %+v", got)
 	}
+	protectedPolicy, err := json.Marshal(housekeeping.Policy{Version: 1, Targets: []housekeeping.PolicyTarget{
+		{ID: "cache-a", Kind: "model_cache", Root: cacheRoot},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, protectedPolicy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got = housekeepingDoctorFromPolicy(policyPath)
+	if got == nil || got.State != "unavailable" || got.TargetCount != nil {
+		t.Fatalf("protected policy was trusted: %+v", got)
+	}
 	if err := os.Remove(policyPath); err != nil {
 		t.Fatal(err)
 	}

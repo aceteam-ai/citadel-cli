@@ -43,7 +43,7 @@ func ReadPolicy(r io.Reader) (Policy, error) {
 	input := Input{Version: 1, Targets: make([]Target, 0, len(policy.Targets))}
 	roots := make([]string, 0, len(policy.Targets))
 	for _, target := range policy.Targets {
-		if !filepath.IsAbs(target.Root) || filepath.Clean(target.Root) != target.Root {
+		if protected(target.Kind) || !filepath.IsAbs(target.Root) || filepath.Clean(target.Root) != target.Root {
 			return Policy{}, ErrInput
 		}
 		for _, prior := range roots {

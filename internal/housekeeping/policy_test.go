@@ -37,6 +37,17 @@ func TestReadPolicyRequiresBoundedExplicitRoots(t *testing.T) {
 			t.Fatalf("accepted invalid policy: %q, %v", input[:min(len(input), 100)], err)
 		}
 	}
+	for _, kind := range []string{"model_cache", "module_store", "data_directory", "container_images"} {
+		data, err := json.Marshal(Policy{Version: 1, Targets: []PolicyTarget{{
+			ID: "protected", Kind: kind, Root: filepath.Join(t.TempDir(), "cache"),
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadPolicy(strings.NewReader(string(data))); err != ErrInput {
+			t.Fatalf("accepted protected policy target %q: %v", kind, err)
+		}
+	}
 	base := t.TempDir()
 	for _, roots := range [][]string{
 		{base, base},
