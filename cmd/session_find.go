@@ -75,7 +75,7 @@ func newSessionFindCommand(selected *string, find sessionFinder, inventory func(
 					}
 					for _, source := range placement.Unavailable {
 						switch source {
-						case "processes", "pane_process", "argv", "thread_fds":
+						case "processes", "pane_process", "argv", "thread_fds", "terminal_scope":
 							Debug("sessions find location source unavailable: %s", source)
 							locationIncomplete = true
 						}

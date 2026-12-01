@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	maxFiles      = 16384
-	maxSessions   = 4096
-	maxFileBytes  = 64 << 20
-	maxTotalBytes = 128 << 20
-	maxLineBytes  = 1 << 20
-	withheld      = "withheld: possible secret"
+	maxFiles       = 16384
+	maxSessions    = 4096
+	maxFileBytes   = 64 << 20
+	maxTotalBytes  = 128 << 20
+	maxLineBytes   = 1 << 20
+	scanChunkBytes = 1 << 20
+	withheld       = "withheld: possible secret"
 )
 
 var ErrUnavailable = errors.New("local session search unavailable")
@@ -501,59 +502,135 @@ func (s *search) scan(file candidate) {
 	if file.history {
 		fileLimit = 16 << 20
 	}
-	limit := min(info.Size(), fileLimit, s.remaining)
-	if limit <= 0 {
-		return
-	}
-	start := info.Size() - limit
-	raw := make([]byte, int(limit))
-	n, err := f.ReadAt(raw, start)
-	s.remaining -= int64(n)
-	if err != nil && err != io.EOF {
-		s.unavailable(file.harness)
-		return
-	}
-	raw = raw[:n]
-	end := len(raw)
+	offset := info.Size()
+	read := int64(0)
+	raw := make([]byte, scanChunkBytes)
+	var suffix []byte // the unfinished line at the newer edge of a chunk
+	oversized := false
+	var oversizedBits uint8
 	windowComplete := false
-	for end > 0 {
+	for offset > 0 && read < fileLimit && s.remaining > 0 && !windowComplete {
 		if s.ctx.Err() != nil {
 			s.bound(file.harness + ": deadline")
-			break
+			return
 		}
-		last := bytes.LastIndexByte(raw[:end], '\n')
-		line := raw[last+1 : end]
-		end = last
-		if len(line) == 0 {
-			continue
-		}
-		if last < 0 && start > 0 {
-			break
-		} // first line may be cut by the tail window
-		if len(line) > maxLineBytes {
+		length := int(min(int64(scanChunkBytes), offset, fileLimit-read, s.remaining))
+		start := offset - int64(length)
+		n, err := f.ReadAt(raw[:length], start)
+		s.remaining -= int64(n)
+		read += int64(n)
+		if err != nil && err != io.EOF || n != length {
 			s.unavailable(file.harness)
-			continue
+			return
 		}
-		if !file.history && !contentCandidate(line, file.harness) {
-			continue
+		offset = start
+		end := n
+		for end > 0 {
+			if s.ctx.Err() != nil {
+				s.bound(file.harness + ": deadline")
+				return
+			}
+			last := bytes.LastIndexByte(raw[:end], '\n')
+			if last < 0 {
+				break
+			}
+			line := raw[last+1 : end]
+			end = last
+			skip := oversized
+			if oversized {
+				oversizedBits |= contentBits(append(append([]byte(nil), line...), suffix...), file.harness)
+				if file.history || candidateBitsMatch(oversizedBits, file.harness) {
+					s.bound(file.harness + ": line too long")
+				}
+				oversized = false
+				oversizedBits = 0
+			} else if len(suffix) > 0 {
+				line = append(append([]byte(nil), line...), suffix...)
+			}
+			suffix = nil
+			if skip || len(line) == 0 {
+				continue
+			}
+			if s.scanLine(file, line) {
+				windowComplete = true
+				break
+			}
 		}
-		at, eligible := s.line(line, file.harness, file.id, file.history)
-		if eligible && !s.opts.Since.IsZero() && !at.IsZero() && at.Before(s.opts.Since) {
-			windowComplete = true
+		if windowComplete {
 			break
+		}
+		if oversized || end+len(suffix) > maxLineBytes {
+			oversizedBits |= contentBits(append(append([]byte(nil), raw[:end]...), suffix...), file.harness)
+			oversized = true
+			if end > 0 {
+				suffix = append([]byte(nil), raw[:min(end, 32)]...)
+			}
+		} else {
+			suffix = append(append([]byte(nil), raw[:end]...), suffix...)
 		}
 	}
-	if start > 0 && !windowComplete {
+	if offset == 0 && !windowComplete {
+		if oversized {
+			if file.history || candidateBitsMatch(oversizedBits, file.harness) {
+				s.bound(file.harness + ": line too long")
+			}
+		} else if len(suffix) > 0 {
+			s.scanLine(file, suffix)
+		}
+	}
+	if offset > 0 && !windowComplete && read >= fileLimit {
 		s.bound(file.harness + ": per-file byte limit")
+	} else if offset > 0 && !windowComplete && s.remaining == 0 {
+		s.bound(file.harness + ": total byte limit")
 	}
 }
-func contentCandidate(line []byte, harness string) bool {
+func contentBits(line []byte, harness string) uint8 {
+	var bits uint8
 	if harness == "claude" {
-		return bytes.Contains(line, []byte("assistant")) && bytes.Contains(line, []byte("text")) ||
-			bytes.Contains(line, []byte("custom-title")) || bytes.Contains(line, []byte("agent-name"))
+		if bytes.Contains(line, []byte("assistant")) {
+			bits |= 1
+		}
+		if bytes.Contains(line, []byte("text")) {
+			bits |= 2
+		}
+		if bytes.Contains(line, []byte("custom-title")) {
+			bits |= 4
+		}
+		if bytes.Contains(line, []byte("agent-name")) {
+			bits |= 8
+		}
+	} else {
+		if bytes.Contains(line, []byte("response_item")) {
+			bits |= 1
+		}
+		if bytes.Contains(line, []byte("text")) {
+			bits |= 2
+		}
+		if bytes.Contains(line, []byte("session_meta")) {
+			bits |= 4
+		}
 	}
-	return bytes.Contains(line, []byte("response_item")) && bytes.Contains(line, []byte("text")) ||
-		bytes.Contains(line, []byte("session_meta"))
+	return bits
+}
+func candidateBitsMatch(bits uint8, harness string) bool {
+	if harness == "claude" {
+		return bits&3 == 3 || bits&12 != 0
+	}
+	return bits&3 == 3 || bits&4 != 0
+}
+func (s *search) scanLine(file candidate, line []byte) bool {
+	if len(line) == 0 || !file.history && !contentCandidate(line, file.harness) {
+		return false
+	}
+	if len(line) > maxLineBytes {
+		s.bound(file.harness + ": line too long")
+		return false
+	}
+	at, eligible := s.line(line, file.harness, file.id, file.history)
+	return eligible && !s.opts.Since.IsZero() && !at.IsZero() && at.Before(s.opts.Since)
+}
+func contentCandidate(line []byte, harness string) bool {
+	return candidateBitsMatch(contentBits(line, harness), harness)
 }
 
 type entry struct {
@@ -586,7 +663,7 @@ type entry struct {
 func (s *search) line(raw []byte, harness, id string, history bool) (at time.Time, eligible bool) {
 	var e entry
 	if json.Unmarshal(raw, &e) != nil {
-		s.unavailable(harness)
+		s.bound(harness + ": invalid line")
 		return
 	}
 	var stamp string
@@ -649,6 +726,7 @@ func (s *search) line(raw []byte, harness, id string, history bool) (at time.Tim
 	eligible = true
 	var blocks []json.RawMessage
 	if json.Unmarshal(content, &blocks) != nil {
+		s.bound(harness + ": invalid content")
 		return
 	}
 	for _, rawBlock := range blocks {
@@ -657,7 +735,7 @@ func (s *search) line(raw []byte, harness, id string, history bool) (at time.Tim
 			Text string `json:"text"`
 		}
 		if json.Unmarshal(rawBlock, &block) != nil {
-			s.unavailable(harness)
+			s.bound(harness + ": invalid block")
 			continue
 		}
 		if block.Type == "text" && harness == "claude" || block.Type == "output_text" && harness == "codex" {
