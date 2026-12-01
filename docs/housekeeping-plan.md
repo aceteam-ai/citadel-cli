@@ -28,6 +28,28 @@ housekeeping directory. The file lists up to 16 canonical absolute roots with
 nonidentifying aliases and policy thresholds. This is a dry-run observation,
 not automatic cache discovery or cleanup admission.
 
+For example, after creating the private policy file through the node's normal
+configuration process, an operator can inspect a declared cache with:
+
+```json
+{
+  "version": 1,
+  "targets": [
+    {
+      "id": "cache-a",
+      "kind": "go_build_cache",
+      "root": "/absolute/owned/cache",
+      "minimum_age_hours": 168,
+      "keep_free_bytes": 21474836480
+    }
+  ]
+}
+```
+
+Native policy accepts the cache, scratch and worktree kinds listed below.
+It refuses protected model, module, data and container-image kinds; those
+can appear only in supplied metadata plans, where they are always skipped.
+
 The live node doctor response reports `housekeeping_policy` as `declared` with
 the target count when that file passes bounded schema validation. An absent
 policy is omitted; an invalid or unreadable policy reports `unavailable`.
@@ -36,17 +58,18 @@ target aliases. It does not inspect roots or authorize cleanup.
 Default `citadel housekeeping status` includes the same summary as `policy`
 alongside journal status; `--journal-dir` keeps its explicit journal-only view.
 
-The explicit-root scan reports total logical file bytes, `age_eligible_files` and
+The explicit-root and declared-policy scans report total logical file bytes,
+`age_eligible_files` and
 `age_eligible_bytes` for regular files whose modification time is at or before
 the configured age cutoff, and available bytes on that directory's filesystem.
 A newer file or directory does not hide older file counts. These age counts
-are estimates, not proof of inactivity or reclaimable allocation. The plan
-still uses the newest entry time for its whole-target age decision. It never
+are estimates, not proof of inactivity or reclaimable allocation. Cache and
+scratch plans use the aged file count; worktrees use whole-target age. It never
 marks a target as a cleanup candidate because neither
 open-handle nor producer exclusion is proven. It has no default roots, shell
-commands, deletion, timer installation, persistent receipt store or remote
-trigger. No node configuration or ordinary agent startup is needed. Profile
-admission still runs first; the HPC command list is unchanged. Only the exact
+commands, deletion, timer installation or remote trigger, and does not persist
+plan receipts. Stdin and explicit-root plans need no node configuration.
+Profile admission still runs first; the HPC command list is unchanged. Only the exact
 `housekeeping plan` leaf receives the startup exemption.
 
 For `--kind worktree`, the explicit-root plan also checks local Git status and
@@ -108,7 +131,9 @@ pressure. A target becomes a candidate only below its keep-free threshold,
 with a fresh observation no more than five minutes old, no open handles or
 in-use state, sufficient age and affirmative clean/pushed assertions for a
 worktree. Future observation timestamps and missing/future entry times skip.
-Age uses the supplied newest entry time, not just a directory's mtime.
+When aged file counts are supplied for caches or scratch, a positive aged count
+passes the age check; worktrees and metadata without aged counts use the newest
+entry time. A directory mtime alone never proves that its files are old.
 
 Every receipt says `mode: dry_run`, `deletion_enabled: false` and
 `freed_bytes: 0`. Stdin receipts have `source: supplied_metadata_only`;
@@ -131,9 +156,9 @@ plan measures the selected filesystem, but does not establish ownership, mount
 boundaries, live open-handle and in-use checks, remote worktree reachability or
 revalidation at execution time.
 
-Full safe native inventory, run/status, execution locking and receipts, timer/update
-integration, free-space recovery and authorized platform operations remain
-unfinished #1895 scope. No current test or candidate receipt establishes them.
+Native exclusion and pruning, scheduled execution, measured free-space recovery,
+and authorized platform operations remain unfinished #1895 scope. The advisory
+plan and read-only status views do not establish cleanup authority.
 
 The private-journal
 `housekeeping status --latest-receipt` option
@@ -175,12 +200,12 @@ This is a non-atomic metadata observation, not a validated receipt history,
 cleanup admission or evidence that work/handles have settled. Concurrent writers
 can change it immediately. `cleanup_enabled` remains false. The fixed plan/status
 startup exceptions stay after run-profile admission; `run`, neighboring commands
-and the bare group receive no exception. Native pruning, scheduling, validated
-receipt display and worktree exclusion remain unfinished.
+and the bare group receive no exception. Native pruning, scheduling and worktree
+exclusion remain unfinished; validated receipt display is opt-in.
 
 `BeginCleanup` is an internal, unwired filesystem journal for a future cleanup
 executor. It has no CLI, timer, native cache discovery or deletion caller.
-The existing plan command is unchanged. This checkpoint does **not** complete
+This checkpoint does **not** complete
 #1895 or prevent disk exhaustion by itself.
 
 The caller supplies an already opened, exclusively owned private journal root.
@@ -249,15 +274,16 @@ executor's measured allocation result, never the plan's logical-byte estimate.
 
 Remaining implementation includes independently reviewed native exclusion and
 pruning adapters, filesystem-specific free-space recovery, clean/fully-pushed
-and merged-or-gone worktree checks, status/run commands, build-role admission,
+and merged-or-gone worktree checks, a run command, build-role admission,
 installation and scheduling. Unsupported or unknown safety evidence must retain
 the target. Until those callers exist, housekeeping is not enabled by default
 on any node and no disk space is reclaimed.
 
-## Unwired tree metadata inspector
+## Read-only tree metadata inspector
 
 `InspectTree` is a separate internal, read-only helper used by explicit-root
-plan. There is no production cleanup caller for it. Its caller must explicitly open an `os.Root` and
+and declared-policy plans. There is no production cleanup caller for it. Its
+caller must explicitly open an `os.Root` and
 provide a context, entry limit (1 through 1,000,000) and depth limit (1 through
 64). The caller owns and closes that root. The helper opens directories only,
 reads entries in batches of 64 and uses metadata without opening regular file
@@ -286,14 +312,15 @@ open handles, in-use state and Git state unknown. Its observation time is a
 caller assertion. The existing planner therefore skips an unmodified converted
 observation. Supplying free space alone still cannot clear the unknown handle
 state. No metadata result authorizes deletion; the same exact command startup
-boundary applies to both stdin and explicit-root plan. Full safe native inventory and all cleanup,
-status, timer and platform integration remain incomplete.
+boundary applies to both stdin and explicit-root plans. Native exclusion,
+cleanup, timer and platform integration remain incomplete.
 
 ## Read-only worktree evidence
 
-`InspectWorktree` is an internal, unwired check for an explicitly supplied
-absolute top-level Git worktree. It refuses a symlink root, a non-repository,
-and a child directory. The Git subprocesses have a five-second deadline,
+`InspectWorktree` checks an explicitly supplied absolute top-level Git
+worktree during `plan --inspect-root` or a declared-policy plan. It refuses a
+symlink root, a non-repository, and a child directory. The Git subprocesses
+have a five-second deadline,
 bounded output, no terminal prompts, no inherited Git environment settings,
 no fsmonitor, and no optional index locks. Errors and results contain only
 fixed reason codes, never worktree paths or Git output.
@@ -304,15 +331,15 @@ reported as `fully_pushed: no`. Even with a clean status and no such commit,
 `fully_pushed` remains `unknown`: local refs cannot prove that a remote still
 has the commit or that all relevant branches are preserved. No result is a
 deletion permit. The check neither contacts a remote nor inspects open handles,
-ownership, age, producer activity or mount boundaries. There is no CLI or
-cleanup caller; native worktree deletion remains unfinished.
+ownership, age, producer activity or mount boundaries. It has no cleanup
+caller; native worktree deletion remains unfinished.
 
 ## Read-only free-space measurement
 
 `AvailableSpace` reads unprivileged available bytes from the filesystem that
-contains an explicitly opened `os.Root` on Linux or macOS. Explicit-root plan
-uses it after tree inspection. It uses the open
-directory descriptor, returns a generic error for read failure or overflow,
+contains an explicitly opened `os.Root` on Linux or macOS. Explicit-root and
+declared-policy plans use it after tree inspection. It uses the open directory
+descriptor, returns a generic error for read failure or overflow,
 and does not expose mount names. Other platforms refuse. There is no default
 target discovery, timer or cleanup caller. A future native adapter must
 measure each actual target filesystem, establish root ownership and exclusions,
