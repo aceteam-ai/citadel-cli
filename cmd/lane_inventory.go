@@ -33,3 +33,14 @@ func newLaneInventoryCommand(selected *string, collect func(context.Context, str
 func collectNativeLaneInventory(ctx context.Context, nodeDir string) (laneinventory.Report, error) {
 	return laneinventory.NewNative(nodeDir).Collect(ctx)
 }
+
+// Search needs only pane identity and the verified thread descriptor. Git
+// inspection and capacity probes add latency but cannot help locate a hit.
+func collectNativeSessionPlacement(ctx context.Context, nodeDir string) (laneinventory.Report, error) {
+	collector := laneinventory.NewNative(nodeDir)
+	collector.Deps.Git = nil
+	collector.Deps.Capacity = func(context.Context) (laneinventory.Capacity, error) {
+		return laneinventory.Capacity{}, nil
+	}
+	return collector.Collect(ctx)
+}

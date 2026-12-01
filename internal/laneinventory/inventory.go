@@ -105,6 +105,7 @@ type Collector struct{ Deps Deps }
 
 var uuid = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 var gitHead = regexp.MustCompile(`^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
+var nativeClaudeVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-z0-9.-]+)?$`)
 
 // Detect recognizes the invoked program, not arbitrary prose mentioning one.
 // Node-based launchers are recognized only at argv[1]. No prompt text returns.
@@ -114,6 +115,13 @@ func Detect(argv []string) (string, string) {
 	}
 	index := 0
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(argv[index])), ".exe")
+	// The native installer runs a versioned executable directly. Its basename
+	// is a version rather than "claude", so recognize only the installer's
+	// exact directory shape. A transcript descriptor still supplies the ID.
+	path := filepath.ToSlash(argv[index])
+	if strings.Contains(path, "/.local/share/claude/versions/") && nativeClaudeVersion.MatchString(base) {
+		base = "claude"
+	}
 	if (base == "node" || base == "nodejs") && len(argv) > 1 {
 		index++
 		base = strings.TrimSuffix(strings.ToLower(filepath.Base(argv[index])), ".js")
