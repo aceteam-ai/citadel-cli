@@ -28,7 +28,13 @@ housekeeping directory. The file lists up to 16 canonical absolute roots with
 nonidentifying aliases and policy thresholds. This is a dry-run observation,
 not automatic cache discovery or cleanup admission.
 
-This mode reports total logical file bytes, `age_eligible_files` and
+The live node doctor response reports `housekeeping_policy` as `declared` with
+the target count when that file passes bounded schema validation. An absent
+policy is omitted; an invalid or unreadable policy reports `unavailable`.
+This health summary reads no cache contents and includes no root paths or
+target aliases. It does not inspect roots or authorize cleanup.
+
+The explicit-root scan reports total logical file bytes, `age_eligible_files` and
 `age_eligible_bytes` for regular files whose modification time is at or before
 the configured age cutoff, and available bytes on that directory's filesystem.
 A newer file or directory does not hide older file counts. These age counts

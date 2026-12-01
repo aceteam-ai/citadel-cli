@@ -109,3 +109,67 @@ func TestHousekeepingDoctorOmitsAbsentAndRedactsInvalidJournal(t *testing.T) {
 		t.Fatal("accepted noncanonical journal base")
 	}
 }
+
+func TestHousekeepingDoctorReportsDeclaredPolicyWithoutRoots(t *testing.T) {
+	nodeDir := t.TempDir()
+	policyPath := housekeepingPolicyPath(nodeDir)
+	if got := housekeepingDoctorFromPolicy(policyPath); got != nil {
+		t.Fatalf("absent policy was advertised: %+v", got)
+	}
+	if _, err := os.Lstat(filepath.Dir(policyPath)); !os.IsNotExist(err) {
+		t.Fatalf("doctor created policy directory: %v", err)
+	}
+	if err := os.Mkdir(filepath.Dir(policyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cacheRoot := t.TempDir()
+	policy, err := json.Marshal(housekeeping.Policy{Version: 1, Targets: []housekeeping.PolicyTarget{
+		{ID: "cache-a", Kind: "scratch", Root: cacheRoot},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, policy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	providers := buildAgentProviders(context.Background(), agentProviderDeps{
+		state: worker.NewWorkerState(), housekeepingPolicyFile: policyPath,
+	})
+	doctor, ok := providers.Doctor().(map[string]any)
+	if !ok {
+		t.Fatal("doctor did not return its expected response")
+	}
+	got, ok := doctor["housekeeping_policy"].(*housekeepingPolicyDoctorStatus)
+	if !ok || got.State != "declared" || got.TargetCount == nil || *got.TargetCount != 1 {
+		t.Fatalf("declared policy summary: %+v", doctor["housekeeping_policy"])
+	}
+	raw, err := json.Marshal(got)
+	if err != nil || strings.Contains(string(raw), nodeDir) || strings.Contains(string(raw), cacheRoot) || strings.Contains(string(raw), "cache-a") {
+		t.Fatalf("doctor exposed private policy data: %s, %v", raw, err)
+	}
+	after, err := os.ReadFile(policyPath)
+	if err != nil || string(after) != string(before) {
+		t.Fatal("doctor changed policy")
+	}
+	if err := os.WriteFile(policyPath, []byte(`{"version":1,"targets":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got = housekeepingDoctorFromPolicy(policyPath)
+	if got == nil || got.State != "unavailable" || got.TargetCount != nil {
+		t.Fatalf("invalid policy was trusted: %+v", got)
+	}
+	if err := os.Remove(policyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cacheRoot, policyPath); err != nil {
+		t.Fatal(err)
+	}
+	got = housekeepingDoctorFromPolicy(policyPath)
+	if got == nil || got.State != "unavailable" || got.TargetCount != nil {
+		t.Fatalf("symlink policy was trusted: %+v", got)
+	}
+}

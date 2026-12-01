@@ -28,6 +28,42 @@ type housekeepingDoctorReceipt struct {
 	SkipReason string    `json:"skip_reason,omitempty"`
 }
 
+// housekeepingPolicyDoctorStatus reports only declaration health and size.
+// Root paths and target aliases stay private to the node.
+type housekeepingPolicyDoctorStatus struct {
+	State       string `json:"state"`
+	TargetCount *int   `json:"target_count,omitempty"`
+}
+
+func housekeepingDoctorFromPolicy(path string) *housekeepingPolicyDoctorStatus {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return &housekeepingPolicyDoctorStatus{State: "unavailable"}
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return &housekeepingPolicyDoctorStatus{State: "unavailable"}
+	}
+	opened, statErr := file.Stat()
+	if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		_ = file.Close()
+		return &housekeepingPolicyDoctorStatus{State: "unavailable"}
+	}
+	policy, readErr := housekeeping.ReadPolicy(file)
+	closeErr := file.Close()
+	if readErr != nil || closeErr != nil {
+		return &housekeepingPolicyDoctorStatus{State: "unavailable"}
+	}
+	count := len(policy.Targets)
+	return &housekeepingPolicyDoctorStatus{State: "declared", TargetCount: &count}
+}
+
 // housekeepingJournalPath is the reserved location for a future node-owned
 // cleanup journal. It does not create the directory or enable cleanup.
 func housekeepingJournalPath(nodeDir string) string {
