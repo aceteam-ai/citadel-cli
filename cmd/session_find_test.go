@@ -71,3 +71,21 @@ func TestSessionFindLocalPaneWithoutInventoryFlag(t *testing.T) {
 		t.Fatalf("local placement missing or unrelated inventory fields polluted coverage: %s", output.String())
 	}
 }
+
+func TestSessionFindReportsTerminalScopeLocationGap(t *testing.T) {
+	dir := "fixture-node"
+	command := newSessionFindCommand(&dir, func(context.Context, sessionsearch.Options, []laneinventory.Pane) (sessionsearch.Report, error) {
+		return sessionsearch.Report{Hits: []sessionsearch.Hit{{ID: "11111111-2222-4333-8444-555555555555", Harness: "claude"}}}, nil
+	}, func(context.Context, string) (laneinventory.Report, error) {
+		return laneinventory.Report{Unavailable: []string{"terminal_scope"}}, nil
+	})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetArgs([]string{"needle", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), `"unavailable":["location"]`) {
+		t.Fatalf("terminal scope gap was not reported: %s", output.String())
+	}
+}

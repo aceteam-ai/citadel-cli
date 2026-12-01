@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -161,6 +162,44 @@ func TestSessionSearchLargeTranscriptTail(t *testing.T) {
 	r := find(t, home, Options{Query: "violet", Since: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)})
 	if len(r.Hits) != 1 || len(r.Hits[0].Snippets) != 1 || !strings.Contains(r.Hits[0].Snippets[0].Text, "violet") {
 		t.Fatalf("large file tail was missed: %+v", r)
+	}
+}
+func TestSessionSearchDateWindowStopsBeforeTailBudget(t *testing.T) {
+	home := t.TempDir()
+	since := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	for i, id := range []string{testID, testOtherID} {
+		path := ".claude/projects/project/" + id + ".jsonl"
+		fixture(t, home, path, "")
+		fullPath := filepath.Join(home, path)
+		if err := os.Truncate(fullPath, maxFileBytes+1); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(fullPath, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString("\n" + `{"type":"assistant","timestamp":"2026-10-01T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"old reply"}]}}` + "\n" +
+			`{"type":"assistant","timestamp":"2026-11-02T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"recent reply"}]}}` + "\n")
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		mtime := since.Add(time.Duration(3-i) * 24 * time.Hour)
+		if err := os.Chtimes(fullPath, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	targetID := "99999999-8888-4777-8666-555555555555"
+	path := ".claude/projects/project/" + targetID + ".jsonl"
+	fixture(t, home, path, `{"type":"assistant","timestamp":"2026-11-01T00:02:00Z","message":{"role":"assistant","content":[{"type":"text","text":"needle reply"}]}}`+"\n")
+	if err := os.Chtimes(filepath.Join(home, path), since.Add(time.Hour), since.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	r := find(t, home, Options{Query: "needle", Since: since})
+	if len(r.Hits) != 1 || r.Hits[0].ID != targetID || r.Partial {
+		t.Fatalf("date-window scan consumed the budget before target: %+v", r)
 	}
 }
 func TestSessionSearchCodexAndFilters(t *testing.T) {
@@ -371,5 +410,27 @@ func TestSessionSearchOversizedLineAndNonRegularSource(t *testing.T) {
 	r = find(t, other, Options{Query: "needle"})
 	if !r.Partial {
 		t.Fatal("non-regular content source accepted")
+	}
+}
+
+func TestSessionSearchOversizedNonCandidateAndMalformedCandidate(t *testing.T) {
+	home := t.TempDir()
+	path := ".claude/projects/project/" + testID + ".jsonl"
+	userLine := `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"` + strings.Repeat("x", maxLineBytes) + `"}]}}`
+	reply := `{"type":"assistant","timestamp":"2026-11-01T00:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"needle reply"}]}}`
+	fixture(t, home, path, userLine+"\n"+reply+"\n")
+	r := find(t, home, Options{Query: "needle"})
+	if len(r.Hits) != 1 || r.Partial {
+		t.Fatalf("oversized non-candidate changed coverage: %+v", r)
+	}
+	fixture(t, home, path, strings.ReplaceAll(userLine, `"user"`, `"assistant"`)+"\n"+reply+"\n")
+	r = find(t, home, Options{Query: "needle"})
+	if len(r.Hits) != 1 || !r.Partial || !slices.Contains(r.Bounds, "claude: line too long") || len(r.Unavailable) != 0 {
+		t.Fatalf("oversized candidate was not a named bound: %+v", r)
+	}
+	fixture(t, home, path, `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text",`+"\n"+reply+"\n")
+	r = find(t, home, Options{Query: "needle"})
+	if len(r.Hits) != 1 || !r.Partial || !slices.Contains(r.Bounds, "claude: invalid line") || len(r.Unavailable) != 0 {
+		t.Fatalf("malformed candidate was not a named bound: %+v", r)
 	}
 }
