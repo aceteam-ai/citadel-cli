@@ -374,8 +374,15 @@ func TestSessionSearchMalformedOptionalBlockAndTitle(t *testing.T) {
 		t.Fatal("title not searchable")
 	}
 	r := find(t, home, Options{Query: "needle"})
-	if len(r.Hits) != 1 || len(r.Hits[0].Snippets) != 1 || !r.Partial {
+	if len(r.Hits) != 1 || len(r.Hits[0].Snippets) != 1 || !r.Partial ||
+		!slices.Contains(r.Bounds, "claude: invalid block") || len(r.Unavailable) != 0 {
 		t.Fatal("malformed optional block discarded valid reply")
+	}
+	fixture(t, home, ".claude/projects/project/"+testID+".jsonl", `{"type":"assistant","message":{"role":"assistant","content":"invalid text"}}`+"\n"+
+		`{"type":"assistant","timestamp":"2026-11-01T00:02:00Z","message":{"role":"assistant","content":[{"type":"text","text":"needle reply"}]}}`+"\n")
+	r = find(t, home, Options{Query: "needle"})
+	if len(r.Hits) != 1 || !slices.Contains(r.Bounds, "claude: invalid content") || len(r.Unavailable) != 0 {
+		t.Fatalf("malformed content coverage was hidden: %+v", r)
 	}
 }
 

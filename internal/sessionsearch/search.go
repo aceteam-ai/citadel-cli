@@ -726,6 +726,7 @@ func (s *search) line(raw []byte, harness, id string, history bool) (at time.Tim
 	eligible = true
 	var blocks []json.RawMessage
 	if json.Unmarshal(content, &blocks) != nil {
+		s.bound(harness + ": invalid content")
 		return
 	}
 	for _, rawBlock := range blocks {
@@ -734,7 +735,7 @@ func (s *search) line(raw []byte, harness, id string, history bool) (at time.Tim
 			Text string `json:"text"`
 		}
 		if json.Unmarshal(rawBlock, &block) != nil {
-			s.unavailable(harness)
+			s.bound(harness + ": invalid block")
 			continue
 		}
 		if block.Type == "text" && harness == "claude" || block.Type == "output_text" && harness == "codex" {
