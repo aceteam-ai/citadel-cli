@@ -211,9 +211,17 @@ receipt may already exist, and recovery must reconcile it rather than retrying
 destructive work. There is intentionally no automatic recovery or receipt
 garbage collector in this checkpoint.
 
+The unwired `Skip` path settles a run only before destructive work starts. It
+records one allowlisted reason code with `outcome: skipped` and `freed_bytes: 0`.
+The strict receipt reader rejects arbitrary reasons, missing reasons and
+skipped records that claim reclaimed bytes. A skip is visible through the
+explicit receipt and validated status readers. An uncertain cleanup failure
+must retain the pending hold; it cannot be recast as a skip. No CLI, timer or
+platform caller uses this path.
+
 Neither the journal lock nor a pending receipt establishes native ownership,
 exclusive producer admission, open-handle absence, filesystem boundaries, Git
-safety or cleanup permission. A plan receipt cannot call `Settle`. No supplied
+safety or cleanup permission. A plan receipt cannot call `Settle` or `Skip`. No supplied
 JSON or platform input is connected to either journal API. The journal accepts
 only known target kinds and bounded aliases, not paths or commands; protected
 model/module/data/image categories are refused. `freed_bytes` is a future

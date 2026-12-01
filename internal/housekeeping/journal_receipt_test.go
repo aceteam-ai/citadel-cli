@@ -93,6 +93,62 @@ func TestJournalReceiptRejectsMalformedOrUnboundRecords(t *testing.T) {
 	}
 }
 
+func TestJournalReceiptRejectsForgedSkipOutcomes(t *testing.T) {
+	root, now := journalFixture(t)
+	id := strings.Repeat("a", 32)
+	name := "run-" + id + ".json"
+	record := CleanupRecord{Version: 1, RunID: id, TargetID: "cache-a", Kind: "uv_cache", StartedAt: now, SettledAt: now.Add(time.Second), Outcome: "skipped", SkipReason: "too_young"}
+	for _, variant := range []struct {
+		name string
+		edit func(*CleanupRecord)
+	}{
+		{"valid", func(*CleanupRecord) {}},
+		{"freed_bytes", func(r *CleanupRecord) { r.FreedBytes = 1 }},
+		{"missing_reason", func(r *CleanupRecord) { r.SkipReason = "" }},
+		{"arbitrary_reason", func(r *CleanupRecord) { r.SkipReason = "private/path" }},
+		{"completed_with_reason", func(r *CleanupRecord) { r.Outcome = "completed" }},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			candidate := record
+			variant.edit(&candidate)
+			raw, err := json.Marshal(candidate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := root.WriteFile(name, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadJournalReceipt(root.Name(), id)
+			if variant.name == "valid" {
+				if err != nil || got.Record.Outcome != "skipped" || got.Record.SkipReason != "too_young" {
+					t.Fatalf("valid skip refused: %+v %v", got, err)
+				}
+			} else if err != ErrJournalReceipt || got.Record.RunID != "" {
+				t.Fatalf("forged skip accepted: %+v %v", got, err)
+			}
+		})
+	}
+	missingFreed, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missing map[string]any
+	if err := json.Unmarshal(missingFreed, &missing); err != nil {
+		t.Fatal(err)
+	}
+	delete(missing, "freed_bytes")
+	missingFreed, err = json.Marshal(missing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(name, missingFreed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadJournalReceipt(root.Name(), id); err != ErrJournalReceipt {
+		t.Fatal("skipped receipt without freed_bytes accepted", err)
+	}
+}
+
 func TestJournalReceiptRefusesUnselectedOrUnsafeFiles(t *testing.T) {
 	for _, variant := range []string{"missing", "directory", "fifo", "symlink", "hardlink", "mode"} {
 		t.Run(variant, func(t *testing.T) {
