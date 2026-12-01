@@ -224,6 +224,7 @@ func TestHousekeepingPlanNodePolicyIsOptInAndAdvisory(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"plan", "--node-policy", "--policy-file", policyPath},
+		{"plan", "--node-policy", "--policy-file", ""},
 		{"plan", "--node-policy", "--inspect-root", cacheRoot},
 		{"plan", "--node-policy", "--minimum-age-hours", "24"},
 	} {

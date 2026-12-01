@@ -40,7 +40,8 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			var err error
 			selectedPolicy := policyFile
 			if nodePolicy {
-				if policyFile != "" || inspectRoot != "" || targetID != "" || targetKind != "" ||
+				if cmd.Flags().Changed("policy-file") || cmd.Flags().Changed("inspect-root") ||
+					cmd.Flags().Changed("id") || cmd.Flags().Changed("kind") ||
 					cmd.Flags().Changed("minimum-age-hours") || cmd.Flags().Changed("keep-free-bytes") {
 					return housekeeping.ErrInput
 				}
