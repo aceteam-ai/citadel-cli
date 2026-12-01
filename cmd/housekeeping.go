@@ -68,12 +68,19 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	plan.Flags().Uint64Var(&keepFreeBytes, "keep-free-bytes", 0, "Only consider cleanup below this free-space threshold; 0 uses the default (requires --inspect-root)")
 	parent.AddCommand(plan)
 	var journalDir string
+	var includeLatestReceipt bool
 	status := &cobra.Command{
 		Use: "status", Short: "Observe an explicitly selected private journal without changing it",
-		Long: "Report bounded directory-entry counts, interrupted-run evidence and capacity for an existing private journal. Does not read receipt contents, clear holds, create locks, scan caches or enable cleanup. This is a non-atomic observation, not cleanup admission.",
+		Long: "Report bounded directory-entry counts, interrupted-run evidence and capacity for an existing private journal. With --latest-receipt, validate the observed receipts and show the most recently settled one. Does not clear holds, create locks, scan caches or enable cleanup. This is a non-atomic observation, not cleanup admission.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			result, err := housekeeping.ReadJournalStatus(journalDir)
+			var result housekeeping.JournalStatus
+			var err error
+			if includeLatestReceipt {
+				result, err = housekeeping.ReadJournalStatusWithLatestReceipt(journalDir)
+			} else {
+				result, err = housekeeping.ReadJournalStatus(journalDir)
+			}
 			if err != nil {
 				return err
 			}
@@ -84,6 +91,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 		},
 	}
 	status.Flags().StringVar(&journalDir, "journal-dir", "", "Explicit absolute existing private journal directory (no default or creation)")
+	status.Flags().BoolVar(&includeLatestReceipt, "latest-receipt", false, "Include the latest observed validated receipt (read only)")
 	parent.AddCommand(status)
 	var receiptDir string
 	receipt := &cobra.Command{

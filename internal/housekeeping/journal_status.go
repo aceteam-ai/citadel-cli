@@ -11,16 +11,18 @@ import (
 // admission or proof that a receipt's contents are valid. Entry names and file
 // contents are deliberately excluded from this projection.
 type JournalStatus struct {
-	Version                  int    `json:"version"`
-	Source                   string `json:"source"`
-	State                    string `json:"state"`
-	CleanupEnabled           bool   `json:"cleanup_enabled"`
-	Capacity                 int    `json:"capacity"`
-	EntriesAtLeast           int    `json:"entries_at_least"`
-	ReceiptEntriesUnverified int    `json:"receipt_entries_unverified"`
-	UnknownEntries           int    `json:"unknown_entries"`
-	Pending                  bool   `json:"pending"`
-	InventoryComplete        bool   `json:"inventory_complete"`
+	Version                  int            `json:"version"`
+	Source                   string         `json:"source"`
+	State                    string         `json:"state"`
+	CleanupEnabled           bool           `json:"cleanup_enabled"`
+	Capacity                 int            `json:"capacity"`
+	EntriesAtLeast           int            `json:"entries_at_least"`
+	ReceiptEntriesUnverified int            `json:"receipt_entries_unverified"`
+	ReceiptEntriesValidated  int            `json:"receipt_entries_validated,omitempty"`
+	UnknownEntries           int            `json:"unknown_entries"`
+	Pending                  bool           `json:"pending"`
+	InventoryComplete        bool           `json:"inventory_complete"`
+	LatestObservedReceipt    *CleanupRecord `json:"latest_observed_receipt,omitempty"`
 }
 
 var journalReceiptName = regexp.MustCompile(`^run-[0-9a-f]{32}\.json$`)

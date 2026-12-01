@@ -60,6 +60,46 @@ func TestHousekeepingStatusNeedsExplicitSelectionAndHidesFailures(t *testing.T) 
 	}
 }
 
+func TestHousekeepingStatusLatestReceiptFlag(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("native private journal reader is unsupported")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	now := time.Date(2030, 1, 2, 12, 0, 0, 0, time.UTC)
+	run, err := housekeeping.BeginCleanup(root, now, "fixture-cache", "uv_cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Settle(now.Add(time.Minute), 42); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Close(); err != nil {
+		t.Fatal(err)
+	}
+	command := newHousekeepingCommand(time.Now)
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"status", "--journal-dir", dir, "--latest-receipt"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var status housekeeping.JournalStatus
+	if err := json.Unmarshal(output.Bytes(), &status); err != nil || status.LatestObservedReceipt == nil ||
+		status.LatestObservedReceipt.TargetID != "fixture-cache" || status.LatestObservedReceipt.FreedBytes != 42 ||
+		strings.Contains(output.String(), dir) {
+		t.Fatalf("latest receipt status: %+v %v", status, err)
+	}
+}
+
 func TestHousekeepingStatusOutputFailureIsSanitized(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("native private journal reader is unsupported")

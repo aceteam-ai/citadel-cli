@@ -113,6 +113,16 @@ Full safe native inventory, run/status, execution locking and receipts, timer/up
 integration, free-space recovery and authorized platform operations remain
 unfinished #1895 scope. No current test or candidate receipt establishes them.
 
+The explicit private-journal
+`housekeeping status --journal-dir ABSOLUTE_DIR --latest-receipt` option
+validates each observed receipt and includes the most recently settled one.
+The default status stays metadata-only. The optional receipt is an observation
+from a bounded scan, not an atomic latest-run claim or proof of reclaimed disk
+allocation. Its validated count is separate from the initial metadata count
+because writers can change the directory between scans. An invalid receipt
+makes the opt-in read fail without exposing its
+contents; no journal entry is changed.
+
 ## Durable cleanup journal checkpoint
 
 ### Read-only journal status
