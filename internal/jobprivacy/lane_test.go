@@ -18,3 +18,14 @@ func TestRetainedDropsLaneMessageOnly(t *testing.T) {
 		t.Fatal("reflected message not redacted")
 	}
 }
+
+func TestSessionSearchQueryIsNeverRetained(t *testing.T) {
+	payload := map[string]any{"query": "private topic", "requester_user_id": "owner"}
+	got, changed := Retained(SessionSearch, payload)
+	if !changed || got["query"] != nil || got["requester_user_id"] != "owner" || payload["query"] != "private topic" {
+		t.Fatal("query survived retained projection")
+	}
+	if text := Text(SessionSearch, payload, "failed for private topic"); text != "failed for [REDACTED]" {
+		t.Fatal("query survived error projection")
+	}
+}

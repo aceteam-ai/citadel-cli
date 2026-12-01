@@ -9,20 +9,26 @@ const FileFetch = "FILE_FETCH"
 // (citadel-cli#1659). It is user content, so it is dropped from every retained
 // copy of that job type, like a credential.
 const LaneOperation = "LANE_OPERATION"
+const SessionSearch = "SESSION_SEARCH"
 
 // LaneMessageKey is the LANE_OPERATION field holding that text.
 const LaneMessageKey = "message"
+const SessionQueryKey = "query"
 
 // Retained returns the payload a retained rendering (DLQ, logs, Job JSON and
 // fmt output) may keep, and whether anything was dropped. When changed is
 // true the caller must also drop the raw stream bytes, which hold the same
 // fields. FILE_FETCH is handled separately: its whole payload is withheld.
 func Retained(kind string, payload map[string]any) (map[string]any, bool) {
-	if kind == LaneOperation {
-		if _, ok := payload[LaneMessageKey]; ok {
+	if kind == LaneOperation || kind == SessionSearch {
+		key := LaneMessageKey
+		if kind == SessionSearch {
+			key = SessionQueryKey
+		}
+		if _, ok := payload[key]; ok {
 			out := make(map[string]any, len(payload))
 			for k, v := range WithoutPasscode(payload) {
-				if k != LaneMessageKey {
+				if k != key {
 					out[k] = v
 				}
 			}
@@ -57,6 +63,11 @@ func Text(kind string, payload map[string]any, text string) string {
 	if kind == LaneOperation {
 		if message, ok := payload[LaneMessageKey].(string); ok && message != "" {
 			text = replaceAll(text, message)
+		}
+	}
+	if kind == SessionSearch {
+		if query, ok := payload[SessionQueryKey].(string); ok && query != "" {
+			text = replaceAll(text, query)
 		}
 	}
 	return redactPasscode(payload, text)
