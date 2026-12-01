@@ -1,0 +1,219 @@
+package jobs
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/coordinatorfetch"
+	"github.com/aceteam-ai/citadel-cli/internal/nexus"
+)
+
+const objectPullMaxBytes int64 = 2 << 30
+
+// ObjectPullHandler streams a private HTTPS object into the workspace. It
+// never includes the URL, destination, response, or transport error in output.
+type ObjectPullHandler struct {
+	WorkspaceDir     string
+	Disabled         bool
+	Enabled          func() bool
+	allowIP          func(net.IP, bool) error // test seam; production uses the public-IP policy
+	testTLSConfig    *tls.Config
+	storageOnce      sync.Once
+	storageAvailable bool
+}
+
+func NewObjectPullHandler(workspace string) *ObjectPullHandler {
+	return &ObjectPullHandler{WorkspaceDir: workspace}
+}
+
+func (h *ObjectPullHandler) Configured() bool {
+	h.storageOnce.Do(func() { h.storageAvailable = fileFetchStorageSupported(h.WorkspaceDir) })
+	return h.storageAvailable
+}
+
+func objectPullRefusal(reason string) error {
+	return fmt.Errorf(`{"reason":%q,"message":"OBJECT_PULL refused"}`, reason)
+}
+
+func objectPullURL(raw string) (*url.URL, error) {
+	if len(raw) == 0 || len(raw) > 8192 {
+		return nil, objectPullRefusal("invalid_url")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
+		return nil, objectPullRefusal("invalid_url")
+	}
+	return u, nil
+}
+
+func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) {
+	if (h.Enabled != nil && !h.Enabled()) || (h.Enabled == nil && h.Disabled) {
+		return nil, objectPullRefusal("files_disabled")
+	}
+	if ctx.Context().Err() != nil || ctx.CancelRequestedNow() {
+		return nil, objectPullRefusal("cancelled_or_timeout")
+	}
+	u, err := objectPullURL(job.Payload["url"])
+	if err != nil {
+		return nil, err
+	}
+	dest := job.Payload["dest_path"]
+	if dest == "." || !filepath.IsLocal(dest) || strings.ContainsAny(dest, "\\:\x00") || filepath.ToSlash(filepath.Clean(dest)) != dest {
+		return nil, objectPullRefusal("invalid_dest_path")
+	}
+	maxBytes, err := strconv.ParseInt(job.Payload["max_bytes"], 10, 64)
+	if err != nil || maxBytes < 1 || maxBytes > objectPullMaxBytes {
+		return nil, objectPullRefusal("invalid_max_bytes")
+	}
+	var expected int64 = -1
+	if raw := job.Payload["expected_size"]; raw != "" {
+		expected, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || expected < 0 || expected > maxBytes {
+			return nil, objectPullRefusal("invalid_expected_size")
+		}
+	}
+	if h.WorkspaceDir == "" {
+		return nil, objectPullRefusal("workspace_unavailable")
+	}
+	workspace, err := filepath.Abs(h.WorkspaceDir)
+	if err != nil {
+		return nil, objectPullRefusal("workspace_unavailable")
+	}
+	if denyBotProfiles(filepath.Join(workspace, filepath.FromSlash(dest))) != nil {
+		return nil, objectPullRefusal("invalid_dest_path")
+	}
+	root, err := os.OpenRoot(workspace)
+	if err != nil {
+		return nil, objectPullRefusal("workspace_unavailable")
+	}
+	defer root.Close()
+	if err := objectPullEnsureParent(root, dest); err != nil {
+		return nil, objectPullRefusal("invalid_dest_path")
+	}
+	if info, err := root.Lstat(dest); err == nil && !info.Mode().IsRegular() {
+		return nil, objectPullRefusal("invalid_dest_path")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, objectPullRefusal("invalid_dest_path")
+	}
+	staging, err := fileFetchOpenStaging(root)
+	if err != nil {
+		return nil, objectPullRefusal("staging_unavailable")
+	}
+	defer staging.Close()
+
+	deadline, cancel := context.WithTimeout(ctx.Context(), 5*time.Minute)
+	defer cancel()
+	if ctx.CancelRequested != nil {
+		go func() {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-deadline.Done():
+					return
+				case <-ticker.C:
+					if ctx.CancelRequestedNow() {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+	req, err := http.NewRequestWithContext(deadline, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, objectPullRefusal("invalid_url")
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	assertPublic := func(ip net.IP, _ bool) error {
+		if h.allowIP != nil {
+			return h.allowIP(ip, false)
+		}
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok || !coordinatorfetch.PublicIP(addr) {
+			return errBlockedDestination
+		}
+		return wfAssertIPAllowed(ip, false)
+	}
+	transport := (&WebFetchHandler{allowIP: assertPublic}).guardedTransport(false)
+	transport.DisableCompression = true
+	transport.TLSClientConfig = h.testTLSConfig
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return objectPullRefusal("redirect_refused")
+		}
+		_, err := objectPullURL(r.URL.String())
+		return err
+	}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, objectPullRefusal("transfer_failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, objectPullRefusal("unexpected_status")
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, objectPullRefusal("size_exceeded")
+	}
+	if expected >= 0 && resp.ContentLength >= 0 && resp.ContentLength != expected {
+		return nil, objectPullRefusal("size_mismatch")
+	}
+	hash := sha256.New()
+	n, err := io.CopyBuffer(io.MultiWriter(staging, hash), io.LimitReader(resp.Body, maxBytes+1), make([]byte, 64<<10))
+	if deadline.Err() != nil || ctx.CancelRequestedNow() {
+		return nil, objectPullRefusal("cancelled_or_timeout")
+	}
+	if err != nil {
+		return nil, objectPullRefusal("transfer_failed")
+	}
+	if n > maxBytes {
+		return nil, objectPullRefusal("size_exceeded")
+	}
+	if expected >= 0 && n != expected {
+		return nil, objectPullRefusal("size_mismatch")
+	}
+	if err := staging.Sync(); err != nil {
+		return nil, objectPullRefusal("write_failed")
+	}
+	if (h.Enabled != nil && !h.Enabled()) || (h.Enabled == nil && h.Disabled) {
+		return nil, objectPullRefusal("files_disabled")
+	}
+	if deadline.Err() != nil || ctx.CancelRequestedNow() {
+		return nil, objectPullRefusal("cancelled_or_timeout")
+	}
+	sum := hash.Sum(nil)
+	if err := objectPullPublish(root, staging, dest); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return nil, objectPullRefusal("publish_failed")
+		}
+		if !objectPullExistingMatches(root, dest, n, sum) {
+			return nil, objectPullRefusal("destination_exists")
+		}
+	}
+	return json.Marshal(map[string]any{"size": n, "sha256": hex.EncodeToString(sum)})
+}
+
+func (*ObjectPullHandler) Capabilities() JobCapabilities {
+	return JobCapabilities{CooperativeCancel: true}
+}
+
+var _ JobHandler = (*ObjectPullHandler)(nil)

@@ -143,7 +143,7 @@ func (a *LegacyHandlerAdapter) Execute(ctx context.Context, job *Job, stream Str
 			// its decimal form instead of fmt.Sprint's scientific notation for
 			// large float64s. The handler rejects fractions, non-finite values
 			// and out-of-range integers. Other job payload semantics are unchanged.
-			if a.jobType == JobTypeFileFetch && k == "max_bytes" {
+			if (a.jobType == JobTypeFileFetch || a.jobType == JobTypeObjectPull) && (k == "max_bytes" || k == "expected_size") {
 				if number, ok := v.(float64); ok {
 					nexusJob.Payload[k] = strconv.FormatFloat(number, 'f', -1, 64)
 					continue
@@ -534,6 +534,17 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 			return files && fetchHandler.Configured()
 		}
 		handlers = append(handlers, newGatedLegacyHandlerAdapter(JobTypeFileFetch, fetchHandler, fetchEnabled))
+		pullHandler := jobs.NewObjectPullHandler(opts.WorkspaceDir)
+		pullHandler.Disabled = opts.FilesDisabled
+		pullHandler.Enabled = opts.FilesEnabled
+		pullEnabled := func() bool {
+			files := !opts.FilesDisabled
+			if opts.FilesEnabled != nil {
+				files = opts.FilesEnabled()
+			}
+			return files && pullHandler.Configured()
+		}
+		handlers = append(handlers, newGatedLegacyHandlerAdapter(JobTypeObjectPull, pullHandler, pullEnabled))
 
 		writeBytesHandler := jobs.NewFileWriteBytesHandler(opts.WorkspaceDir)
 		writeBytesHandler.Disabled = opts.FilesDisabled

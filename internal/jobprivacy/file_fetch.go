@@ -4,6 +4,9 @@ package jobprivacy
 import "strings"
 
 const FileFetch = "FILE_FETCH"
+const ObjectPull = "OBJECT_PULL"
+
+func IsPrivatePayload(kind string) bool { return kind == FileFetch || kind == ObjectPull }
 
 // LaneOperation's send payload carries literal text for an agent pane
 // (citadel-cli#1659). It is user content, so it is dropped from every retained
@@ -39,7 +42,7 @@ func Retained(kind string, payload map[string]any) (map[string]any, bool) {
 // It drops a FILE_FETCH payload entirely and removes the node passcode field
 // from every other job type.
 func Payload(kind string, payload map[string]any) map[string]any {
-	if kind == FileFetch {
+	if IsPrivatePayload(kind) {
 		return nil
 	}
 	retained, _ := Retained(kind, payload)
@@ -49,9 +52,12 @@ func Payload(kind string, payload map[string]any) map[string]any {
 // Text removes a reflected delivery credential or node passcode while
 // preserving safe reasons.
 func Text(kind string, payload map[string]any, text string) string {
-	if kind == FileFetch {
+	if IsPrivatePayload(kind) {
 		if token, ok := payload["capability"].(string); ok && token != "" {
 			text = replaceAll(text, token)
+		}
+		if rawURL, ok := payload["url"].(string); ok && rawURL != "" {
+			text = replaceAll(text, rawURL)
 		}
 	}
 	if kind == LaneOperation {
@@ -92,7 +98,7 @@ func FailureData(kind string, payload map[string]any, err error, data map[string
 		message = Error(kind, payload, err).Error()
 	}
 	fields := map[string]any{"error": message}
-	if kind != FileFetch {
+	if !IsPrivatePayload(kind) {
 		for key, value := range data {
 			fields[key] = value
 		}
