@@ -23,6 +23,11 @@ func isHousekeepingReadOnlyCommand(cmd *cobra.Command) bool {
 	return false
 }
 
+type housekeepingStatusOutput struct {
+	housekeeping.JournalStatus
+	Policy *housekeepingPolicyDoctorStatus `json:"policy,omitempty"`
+}
+
 func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	parent := &cobra.Command{
 		Use: "housekeeping", Short: "Preview housekeeping policy without changing the node",
@@ -103,6 +108,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var result housekeeping.JournalStatus
 			var err error
+			var policyPath string
 			if includeLatestReceipt && includeReceipts {
 				return housekeeping.ErrJournalInput
 			}
@@ -112,10 +118,12 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 				if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 					return housekeeping.ErrJournalUnsupported
 				}
-				selected = housekeepingJournalPath(nodeConfigDirFn())
+				nodeDir := nodeConfigDirFn()
+				selected = housekeepingJournalPath(nodeDir)
 				if selected == "" {
 					return housekeeping.ErrJournalInput
 				}
+				policyPath = housekeepingPolicyPath(nodeDir)
 				if _, statErr := os.Lstat(selected); errors.Is(statErr, os.ErrNotExist) {
 					absent = true
 				} else if statErr != nil {
@@ -134,7 +142,11 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := json.NewEncoder(cmd.OutOrStdout()).Encode(result); err != nil {
+			output := housekeepingStatusOutput{JournalStatus: result}
+			if policyPath != "" {
+				output.Policy = housekeepingDoctorFromPolicy(policyPath)
+			}
+			if err := json.NewEncoder(cmd.OutOrStdout()).Encode(output); err != nil {
 				return errors.New("housekeeping_output_failed")
 			}
 			return nil

@@ -33,6 +33,8 @@ the target count when that file passes bounded schema validation. An absent
 policy is omitted; an invalid or unreadable policy reports `unavailable`.
 This health summary reads no cache contents and includes no root paths or
 target aliases. It does not inspect roots or authorize cleanup.
+Default `citadel housekeeping status` includes the same summary as `policy`
+alongside journal status; `--journal-dir` keeps its explicit journal-only view.
 
 The explicit-root scan reports total logical file bytes, `age_eligible_files` and
 `age_eligible_bytes` for regular files whose modification time is at or before

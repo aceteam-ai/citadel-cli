@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -116,6 +117,66 @@ func TestHousekeepingStatusUsesNodeJournalWithoutCreatingIt(t *testing.T) {
 		status.LatestObservedReceipt == nil || status.LatestObservedReceipt.FreedBytes != 42 ||
 		strings.Contains(output.String(), nodeDir) {
 		t.Fatalf("node journal receipt status: %+v %v", status, err)
+	}
+}
+
+func TestHousekeepingStatusReportsNodePolicyHealth(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("native private journal reader is unsupported")
+	}
+	nodeDir := t.TempDir()
+	prior := nodeConfigDirFn
+	nodeConfigDirFn = func() string { return nodeDir }
+	t.Cleanup(func() { nodeConfigDirFn = prior })
+	readStatus := func() (housekeepingStatusOutput, string) {
+		command := newHousekeepingCommand(time.Now)
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(new(bytes.Buffer))
+		command.SetArgs([]string{"status"})
+		if err := command.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		var status housekeepingStatusOutput
+		if err := json.Unmarshal(output.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		return status, output.String()
+	}
+	status, raw := readStatus()
+	if status.State != "absent" || status.Policy != nil || strings.Contains(raw, nodeDir) {
+		t.Fatalf("absent node policy status: %+v", status)
+	}
+	policyPath := housekeepingPolicyPath(nodeDir)
+	if _, err := os.Lstat(filepath.Dir(policyPath)); !os.IsNotExist(err) {
+		t.Fatalf("status created housekeeping directory: %v", err)
+	}
+	if err := os.Mkdir(filepath.Dir(policyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cacheRoot := t.TempDir()
+	policy, err := json.Marshal(housekeeping.Policy{Version: 1, Targets: []housekeeping.PolicyTarget{
+		{ID: "cache-a", Kind: "scratch", Root: cacheRoot},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, policy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	status, raw = readStatus()
+	if status.State != "absent" || status.Policy == nil || status.Policy.State != "declared" ||
+		status.Policy.TargetCount == nil || *status.Policy.TargetCount != 1 ||
+		strings.Contains(raw, nodeDir) || strings.Contains(raw, cacheRoot) || strings.Contains(raw, "cache-a") {
+		t.Fatalf("declared node policy status: %+v", status)
+	}
+	if err := os.WriteFile(policyPath, []byte(`{"version":1,"targets":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	status, raw = readStatus()
+	if status.State != "absent" || status.Policy == nil || status.Policy.State != "unavailable" ||
+		status.Policy.TargetCount != nil || strings.Contains(raw, nodeDir) {
+		t.Fatalf("invalid node policy status: %+v", status)
 	}
 }
 
