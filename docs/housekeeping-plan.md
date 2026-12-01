@@ -221,6 +221,24 @@ state. No metadata result authorizes deletion or changes the existing command's
 supplied-input startup boundary. Full safe native inventory and all cleanup,
 status, timer and platform integration remain incomplete.
 
+## Read-only worktree evidence
+
+`InspectWorktree` is an internal, unwired check for an explicitly supplied
+absolute top-level Git worktree. It refuses a symlink root, a non-repository,
+and a child directory. The Git subprocesses have a five-second deadline,
+bounded output, no terminal prompts, no inherited Git environment settings,
+no fsmonitor, and no optional index locks. Errors and results contain only
+fixed reason codes, never worktree paths or Git output.
+
+The check treats tracked changes, untracked files, ignored files and submodule
+changes as dirty. A local commit absent from all local remote-tracking refs is
+reported as `fully_pushed: no`. Even with a clean status and no such commit,
+`fully_pushed` remains `unknown`: local refs cannot prove that a remote still
+has the commit or that all relevant branches are preserved. No result is a
+deletion permit. The check neither contacts a remote nor inspects open handles,
+ownership, age, producer activity or mount boundaries. There is no CLI or
+cleanup caller; native worktree deletion remains unfinished.
+
 ## Tests
 
 `go test -race ./internal/housekeeping` exercises policy, unknown/unsafe input,
