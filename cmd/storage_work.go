@@ -106,10 +106,12 @@ type storageFileGate struct {
 	typeName string
 }
 
-func (h storageFileGate) allowed() bool {
-	p, err := config.LoadPermissionsStrict(h.dir)
+func storageFilesAllowed(dir string) bool {
+	p, err := config.LoadPermissionsStrict(dir)
 	return err == nil && p.Files
 }
+
+func (h storageFileGate) allowed() bool { return storageFilesAllowed(h.dir) }
 func (h storageFileGate) CanHandle(t string) bool {
 	return t == h.typeName && h.allowed() && h.inner.CanHandle(t)
 }
@@ -150,6 +152,14 @@ func (h storageDiskSnapshot) Execute(_ jobs.JobContext, _ *nexus.Job) ([]byte, e
 	})
 }
 
+func storageObjectPullHandler(workspace, permissionsDir string) *jobs.ObjectPullHandler {
+	pull := jobs.NewObjectPullHandler(workspace)
+	// The wrapper checks admission and Execute start. The handler must also
+	// recheck Files immediately before publishing an in-flight transfer.
+	pull.Enabled = func() bool { return storageFilesAllowed(permissionsDir) }
+	return pull
+}
+
 func storageJobHandlers(workspace, permissionsDir string) ([]worker.JobHandler, error) {
 	if !artifact.Supported() {
 		return nil, errors.New("storage profile requires conditional file ranges")
@@ -161,7 +171,7 @@ func storageJobHandlers(workspace, permissionsDir string) ([]worker.JobHandler, 
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("--workspace must be an existing non-symlink directory")
 	}
-	pull := jobs.NewObjectPullHandler(workspace)
+	pull := storageObjectPullHandler(workspace, permissionsDir)
 	if !pull.Configured() {
 		return nil, errors.New("workspace does not support safe object staging")
 	}
