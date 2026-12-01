@@ -10,19 +10,19 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/sessionsearch"
+	"github.com/google/uuid"
 )
 
 const JobTypeSessionSearch = "SESSION_SEARCH"
 
-// SessionSearchConfig separates the local, trusted owner identity from the
-// server-authenticated requester in the job. The production handler must not
-// be registered until the owner identity is available independently of the
-// job payload and the server has authenticated its requester field.
+// SessionSearchConfig accepts server-attested identities only from the
+// authenticated, per-node job stream. PinnedOwnerUserID is an optional local
+// enrollment pin; an empty value means that no pin has been saved yet.
 type SessionSearchConfig struct {
-	OrgID, NodeID string
-	OwnerUserID   func(context.Context) (string, error)
-	Enabled       func() bool
-	Search        func(context.Context, sessionsearch.Options) (sessionsearch.Report, error)
+	OrgID, NodeID     string
+	PinnedOwnerUserID func(context.Context) (string, error)
+	Enabled           func() bool
+	Search            func(context.Context, sessionsearch.Options) (sessionsearch.Report, error)
 }
 
 type SessionSearchHandler struct{ cfg SessionSearchConfig }
@@ -32,7 +32,7 @@ func NewSessionSearchHandler(cfg SessionSearchConfig) *SessionSearchHandler {
 }
 
 func (h *SessionSearchHandler) CanHandle(kind string) bool {
-	return kind == JobTypeSessionSearch && h.cfg.OwnerUserID != nil && h.cfg.Enabled != nil && h.cfg.Search != nil
+	return kind == JobTypeSessionSearch && h.cfg.Enabled != nil && h.cfg.Search != nil
 }
 
 var sessionSearchQueueID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -41,9 +41,6 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 	fail := func(code string) (*JobResult, error) {
 		return &JobResult{Status: JobStatusFailure, Error: errors.New("SESSION_SEARCH " + code), Output: map[string]any{"code": code}}, nil
 	}
-	if !h.CanHandle(JobTypeSessionSearch) {
-		return fail("unavailable")
-	}
 	// Only Redis adapters bind SourceQueue to the stream actually read. A
 	// caller-supplied websocket label or a shared pool cannot authorize this read.
 	if !sessionSearchQueueID.MatchString(h.cfg.OrgID) || !sessionSearchQueueID.MatchString(h.cfg.NodeID) ||
@@ -51,13 +48,25 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		job.SourceQueue != "jobs:v1:shell:org_"+h.cfg.OrgID+":node:"+h.cfg.NodeID {
 		return fail("wrong_source")
 	}
-	requester, ok := job.Payload["requester_user_id"].(string)
-	if !ok || requester == "" {
-		return fail("forbidden")
+	if !h.CanHandle(JobTypeSessionSearch) {
+		return fail("unavailable")
 	}
-	owner, err := h.cfg.OwnerUserID(ctx)
-	if err != nil || owner == "" || requester != owner {
-		return fail("forbidden")
+	requester, requesterOK := job.Payload["requester_user_id"].(string)
+	owner, ownerOK := job.Payload["owner_user_id"].(string)
+	if !requesterOK || !ownerOK || !canonicalSessionSearchUUID(requester) || !canonicalSessionSearchUUID(owner) {
+		return fail("owner_identity_missing")
+	}
+	if requester != owner {
+		return fail("requester_not_owner")
+	}
+	if h.cfg.PinnedOwnerUserID != nil {
+		pinned, err := h.cfg.PinnedOwnerUserID(ctx)
+		if err != nil || pinned != "" && !canonicalSessionSearchUUID(pinned) {
+			return fail("owner_identity_missing")
+		}
+		if pinned != "" && pinned != owner {
+			return fail("requester_not_owner")
+		}
 	}
 	if !h.cfg.Enabled() {
 		return fail("disabled")
@@ -110,4 +119,9 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		return fail("search_unavailable")
 	}
 	return &JobResult{Status: JobStatusSuccess, Output: output}, nil
+}
+
+func canonicalSessionSearchUUID(value string) bool {
+	parsed, err := uuid.Parse(value)
+	return err == nil && parsed.String() == value && parsed != uuid.Nil
 }
