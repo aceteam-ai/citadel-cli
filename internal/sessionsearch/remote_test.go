@@ -3,6 +3,7 @@
 package sessionsearch
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -31,5 +32,27 @@ func TestProjectRemoteBoundsAndWithholding(t *testing.T) {
 	local.Hits[0].Open = "tmux switch-client -t %2; invalid"
 	if got := ProjectRemote(local).Hits[0].Open; got != "" {
 		t.Fatal("unvalidated open action projected")
+	}
+}
+
+func TestProjectRemoteRefusesUntrustedLabels(t *testing.T) {
+	secret := "act_" + strings.Repeat("z", 32) // Synthetic detector fixture.
+	local := Report{Hits: []Hit{{
+		ID: testID, Harness: "codex", Snippets: []Snippet{
+			{Kind: secret, Text: "should not appear"},
+			{Kind: "prompt", Text: "visible"},
+		},
+	}}, Unavailable: []string{"codex", "codex", secret},
+		Bounds: []string{"codex: file limit", "codex: file limit", "codex: " + secret}}
+	remote := ProjectRemote(local)
+	raw, err := json.Marshal(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), secret) || strings.Contains(string(raw), "should not appear") ||
+		!remote.Coverage.Partial || len(remote.Coverage.Unavailable) != 1 ||
+		len(remote.Coverage.Bounds) != 1 || len(remote.Hits) != 1 ||
+		len(remote.Hits[0].Snippets) != 1 || remote.Hits[0].Snippets[0].Text != "visible" {
+		t.Fatalf("untrusted labels crossed wire boundary: %s", raw)
 	}
 }

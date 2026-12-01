@@ -35,9 +35,23 @@ type RemoteHit struct {
 func ProjectRemote(report Report) RemoteReport {
 	out := RemoteReport{Hits: []RemoteHit{}, Coverage: RemoteCoverage{
 		Oldest: report.Oldest, Partial: report.Partial,
-		Unavailable: append([]string(nil), report.Unavailable...),
-		Bounds:      append([]string(nil), report.Bounds...),
 	}}
+	for _, source := range report.Unavailable {
+		if (source == "claude" || source == "codex" || source == "location") &&
+			!containsRemoteLabel(out.Coverage.Unavailable, source) {
+			out.Coverage.Unavailable = append(out.Coverage.Unavailable, source)
+		} else if source != "claude" && source != "codex" && source != "location" {
+			out.Coverage.Partial = true
+		}
+	}
+	for _, reason := range report.Bounds {
+		valid := validRemoteBound(reason)
+		if valid && !containsRemoteLabel(out.Coverage.Bounds, reason) {
+			out.Coverage.Bounds = append(out.Coverage.Bounds, reason)
+		} else if !valid {
+			out.Coverage.Partial = true
+		}
+	}
 	for _, hit := range report.Hits {
 		if len(out.Hits) == 20 {
 			out.Coverage.Partial = true
@@ -75,6 +89,10 @@ func ProjectRemote(report Report) RemoteReport {
 			if len(projected.Snippets) == 3 {
 				break
 			}
+			if snippet.Kind != "prompt" && snippet.Kind != "reply" {
+				out.Coverage.Partial = true
+				continue
+			}
 			text := safe(snippet.Text)
 			if text != withheld {
 				runes := []rune(text)
@@ -87,4 +105,30 @@ func ProjectRemote(report Report) RemoteReport {
 		out.Hits = append(out.Hits, projected)
 	}
 	return out
+}
+
+func containsRemoteLabel(labels []string, value string) bool {
+	for _, label := range labels {
+		if label == value {
+			return true
+		}
+	}
+	return false
+}
+
+func validRemoteBound(value string) bool {
+	var reason string
+	switch {
+	case strings.HasPrefix(value, "claude: "):
+		reason = strings.TrimPrefix(value, "claude: ")
+	case strings.HasPrefix(value, "codex: "):
+		reason = strings.TrimPrefix(value, "codex: ")
+	default:
+		return false
+	}
+	switch reason {
+	case "deadline", "file limit", "total byte limit", "line too long", "per-file byte limit", "invalid line", "invalid content", "invalid block":
+		return true
+	}
+	return false
 }
