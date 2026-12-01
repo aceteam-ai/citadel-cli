@@ -29,7 +29,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	var inspectRoot, targetID, targetKind string
 	plan := &cobra.Command{
 		Use: "plan", Short: "Evaluate housekeeping policy (dry run only)",
-		Long: "Evaluate bounded policy and observation metadata from stdin, or inspect one explicitly selected directory with --inspect-root. Native inspection reports logical bytes and filesystem free space but cannot prove open-handle or producer exclusion, so it never authorizes cleanup. No data is deleted.",
+		Long: "Evaluate bounded policy and observation metadata from stdin, or inspect one explicitly selected directory with --inspect-root. Native inspection reports logical bytes and filesystem free space. Worktree inspection also reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability, open-handle or producer exclusion. It never authorizes cleanup. No data is deleted.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var input housekeeping.Input
@@ -137,5 +137,13 @@ func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, ki
 	}
 	observation := tree.Observation(now)
 	observation.AvailableBytes = &free
+	if kind == "worktree" {
+		evidence, err := housekeeping.InspectWorktree(ctx, path)
+		if err != nil {
+			return housekeeping.Input{}, err
+		}
+		observation.WorktreeClean = evidence.Clean
+		observation.FullyPushed = evidence.FullyPushed
+	}
 	return housekeeping.Input{Version: 1, Targets: []housekeeping.Target{{ID: id, Kind: kind, Observation: &observation}}}, nil
 }

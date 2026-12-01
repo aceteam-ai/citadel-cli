@@ -68,6 +68,8 @@ type TargetReceipt struct {
 	Reason          string  `json:"reason"`
 	EstimatedBytes  uint64  `json:"estimated_bytes"`
 	AvailableBytes  *uint64 `json:"available_bytes,omitempty"`
+	WorktreeClean   State   `json:"worktree_clean,omitempty"`
+	FullyPushed     State   `json:"fully_pushed,omitempty"`
 	KeepFreeBytes   uint64  `json:"keep_free_bytes"`
 	MinimumAgeHours int     `json:"minimum_age_hours"`
 }
@@ -153,6 +155,10 @@ func Plan(now time.Time, input Input) (Receipt, error) {
 		row.Reason = skipReason(now, t, age, free)
 		if t.Observation != nil {
 			row.EstimatedBytes = t.Observation.EstimatedBytes
+			if t.Kind == "worktree" {
+				row.WorktreeClean = t.Observation.WorktreeClean
+				row.FullyPushed = t.Observation.FullyPushed
+			}
 			if t.Observation.AvailableBytes != nil {
 				available := *t.Observation.AvailableBytes
 				row.AvailableBytes = &available

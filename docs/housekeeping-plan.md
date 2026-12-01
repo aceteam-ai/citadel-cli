@@ -23,6 +23,12 @@ trigger. No node configuration or ordinary agent startup is needed. Profile
 admission still runs first; the HPC command list is unchanged. Only the exact
 `housekeeping plan` leaf receives the startup exemption.
 
+For `--kind worktree`, the explicit-root plan also checks local Git status and
+reports `worktree_clean` and `fully_pushed` in the target row. Local commits
+absent from remote-tracking refs yield `fully_pushed: no`; otherwise remote
+reachability remains `unknown`. A dirty worktree yields `worktree_clean: no`.
+This remains advisory and never proves the worktree safe to remove.
+
 ## Input contract
 
 The versioned metadata input is limited to 1 MiB and 256 targets. Unknown fields,
@@ -64,7 +70,8 @@ States are `yes`, `no` or `unknown`; omitted states are unknown. Worktrees
 additionally require `worktree_clean: yes` and `fully_pushed: yes`. These are
 input assertions, not results of native verification. A later inventory adapter
 must check all refs and remote reachability under its own safe Git contract;
-`git status --short` alone cannot prove fully pushed work.
+`git status --short` alone cannot prove fully pushed work. Explicit-root
+inspection can rule out some unsafe cases, but never asserts `fully_pushed: yes`.
 
 ## Guard and receipt
 
@@ -94,7 +101,7 @@ The existing `pruneUnreferenced` in `cmd/module_update.go` remains the separate
 module-cache authority; this evaluator never calls its destructive prune path.
 `status.DiskMetricsOnly` owns existing root-filesystem telemetry. Explicit-root
 plan measures the selected filesystem, but does not establish ownership, mount
-boundaries, live open-handle and in-use checks, worktree clean/pushed proof or
+boundaries, live open-handle and in-use checks, remote worktree reachability or
 revalidation at execution time.
 
 Full safe native inventory, run/status, execution locking and receipts, timer/update

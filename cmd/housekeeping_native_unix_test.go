@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -66,5 +67,58 @@ func TestHousekeepingPlanExplicitRootRefusesInvalidPathsAndKinds(t *testing.T) {
 		if err := command.Execute(); err == nil {
 			t.Fatalf("accepted invalid request: %v", args)
 		}
+	}
+}
+
+func TestHousekeepingPlanExplicitWorktreeReportsLocalSafetyEvidence(t *testing.T) {
+	root := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+			"GIT_TERMINAL_PROMPT=0")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("fixture git command failed: %v: %s", err, output)
+		}
+	}
+	git("init", "--initial-branch=main")
+	git("config", "user.name", "Fixture")
+	git("config", "user.email", "fixture@example.invalid")
+	git("config", "commit.gpgsign", "false")
+	tracked := filepath.Join(root, "tracked")
+	if err := os.WriteFile(tracked, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "tracked")
+	git("commit", "-m", "fixture")
+
+	check := func(clean, pushed housekeeping.State) {
+		t.Helper()
+		command := newHousekeepingCommand(time.Now)
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(new(bytes.Buffer))
+		command.SetArgs([]string{"plan", "--inspect-root", root, "--id", "fixture-tree", "--kind", "worktree"})
+		if err := command.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		var receipt housekeeping.Receipt
+		if err := json.Unmarshal(output.Bytes(), &receipt); err != nil {
+			t.Fatal(err)
+		}
+		if len(receipt.Targets) != 1 || receipt.Targets[0].WorktreeClean != clean ||
+			receipt.Targets[0].FullyPushed != pushed || receipt.Targets[0].Decision != "skip" ||
+			receipt.DeletionEnabled || receipt.FreedBytes != 0 || strings.Contains(output.String(), root) {
+			t.Fatalf("unsafe native worktree plan: %+v", receipt)
+		}
+	}
+	check(housekeeping.Yes, housekeeping.No)
+	if err := os.WriteFile(tracked, []byte("modified"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(housekeeping.No, housekeeping.Unknown)
+	content, err := os.ReadFile(tracked)
+	if err != nil || string(content) != "modified" {
+		t.Fatal("native worktree plan changed its fixture")
 	}
 }
