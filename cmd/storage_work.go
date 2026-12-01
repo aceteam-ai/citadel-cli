@@ -113,6 +113,22 @@ func (h storageFileGate) allowed() bool {
 func (h storageFileGate) CanHandle(t string) bool {
 	return t == h.typeName && h.allowed() && h.inner.CanHandle(t)
 }
+
+// Lifecycle routing is static even when the live Files permission is revoked.
+// In particular, OBJECT_PULL needs its cooperative cancellation watch while
+// an already admitted transfer is running.
+func (h storageFileGate) DeclaredCapabilities(t string) (jobs.JobCapabilities, bool) {
+	if t != h.typeName {
+		return jobs.JobCapabilities{}, false
+	}
+	d, ok := h.inner.(interface {
+		DeclaredCapabilities(string) (jobs.JobCapabilities, bool)
+	})
+	if !ok {
+		return jobs.JobCapabilities{}, false
+	}
+	return d.DeclaredCapabilities(t)
+}
 func (h storageFileGate) Execute(ctx context.Context, job *worker.Job, stream worker.StreamWriter) (*worker.JobResult, error) {
 	if !h.allowed() {
 		return &worker.JobResult{Status: worker.JobStatusFailure, Error: errors.New("files permission disabled")}, errors.New("files permission disabled")
