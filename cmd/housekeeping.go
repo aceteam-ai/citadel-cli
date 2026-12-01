@@ -69,14 +69,20 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	parent.AddCommand(plan)
 	var journalDir string
 	var includeLatestReceipt bool
+	var includeReceipts bool
 	status := &cobra.Command{
 		Use: "status", Short: "Observe an explicitly selected private journal without changing it",
-		Long: "Report bounded directory-entry counts, interrupted-run evidence and capacity for an existing private journal. With --latest-receipt, validate the observed receipts and show the most recently settled one. Does not clear holds, create locks, scan caches or enable cleanup. This is a non-atomic observation, not cleanup admission.",
+		Long: "Report bounded directory-entry counts, interrupted-run evidence and capacity for an existing private journal. With --latest-receipt or --receipts, validate observed receipts and show the latest or all settled records. Does not clear holds, create locks, scan caches or enable cleanup. This is a non-atomic observation, not cleanup admission.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var result housekeeping.JournalStatus
 			var err error
-			if includeLatestReceipt {
+			if includeLatestReceipt && includeReceipts {
+				return housekeeping.ErrJournalInput
+			}
+			if includeReceipts {
+				result, err = housekeeping.ReadJournalStatusWithReceipts(journalDir)
+			} else if includeLatestReceipt {
 				result, err = housekeeping.ReadJournalStatusWithLatestReceipt(journalDir)
 			} else {
 				result, err = housekeeping.ReadJournalStatus(journalDir)
@@ -92,6 +98,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	}
 	status.Flags().StringVar(&journalDir, "journal-dir", "", "Explicit absolute existing private journal directory (no default or creation)")
 	status.Flags().BoolVar(&includeLatestReceipt, "latest-receipt", false, "Include the latest observed validated receipt (read only)")
+	status.Flags().BoolVar(&includeReceipts, "receipts", false, "Include all observed validated receipts (read only)")
 	parent.AddCommand(status)
 	var receiptDir string
 	receipt := &cobra.Command{

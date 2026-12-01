@@ -116,7 +116,10 @@ unfinished #1895 scope. No current test or candidate receipt establishes them.
 The explicit private-journal
 `housekeeping status --journal-dir ABSOLUTE_DIR --latest-receipt` option
 validates each observed receipt and includes the most recently settled one.
-The default status stays metadata-only. The optional receipt is an observation
+`--receipts` instead includes every validated settled record, ordered by
+settlement time within the 256-record journal bound. The two options are
+mutually exclusive.
+The default status stays metadata-only. Optional receipt records are observations
 from a bounded scan, not an atomic latest-run claim or proof of reclaimed disk
 allocation. Its validated count is separate from the initial metadata count
 because writers can change the directory between scans. An invalid receipt

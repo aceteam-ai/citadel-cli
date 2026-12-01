@@ -7,22 +7,24 @@ import (
 	"regexp"
 )
 
-// JournalStatus is a bounded, non-atomic metadata observation, never cleanup
-// admission or proof that a receipt's contents are valid. Entry names and file
-// contents are deliberately excluded from this projection.
+// JournalStatus is a bounded, non-atomic observation, never cleanup admission
+// or independent proof of freed allocation. The default projection excludes
+// entry names and file contents; opt-in readers populate validated records
+// from their observed scan.
 type JournalStatus struct {
-	Version                  int            `json:"version"`
-	Source                   string         `json:"source"`
-	State                    string         `json:"state"`
-	CleanupEnabled           bool           `json:"cleanup_enabled"`
-	Capacity                 int            `json:"capacity"`
-	EntriesAtLeast           int            `json:"entries_at_least"`
-	ReceiptEntriesUnverified int            `json:"receipt_entries_unverified"`
-	ReceiptEntriesValidated  int            `json:"receipt_entries_validated,omitempty"`
-	UnknownEntries           int            `json:"unknown_entries"`
-	Pending                  bool           `json:"pending"`
-	InventoryComplete        bool           `json:"inventory_complete"`
-	LatestObservedReceipt    *CleanupRecord `json:"latest_observed_receipt,omitempty"`
+	Version                  int             `json:"version"`
+	Source                   string          `json:"source"`
+	State                    string          `json:"state"`
+	CleanupEnabled           bool            `json:"cleanup_enabled"`
+	Capacity                 int             `json:"capacity"`
+	EntriesAtLeast           int             `json:"entries_at_least"`
+	ReceiptEntriesUnverified int             `json:"receipt_entries_unverified"`
+	ReceiptEntriesValidated  int             `json:"receipt_entries_validated,omitempty"`
+	UnknownEntries           int             `json:"unknown_entries"`
+	Pending                  bool            `json:"pending"`
+	InventoryComplete        bool            `json:"inventory_complete"`
+	LatestObservedReceipt    *CleanupRecord  `json:"latest_observed_receipt,omitempty"`
+	ObservedReceipts         []CleanupRecord `json:"observed_receipts,omitempty"`
 }
 
 var journalReceiptName = regexp.MustCompile(`^run-[0-9a-f]{32}\.json$`)

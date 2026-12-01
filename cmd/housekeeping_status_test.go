@@ -98,6 +98,25 @@ func TestHousekeepingStatusLatestReceiptFlag(t *testing.T) {
 		strings.Contains(output.String(), dir) {
 		t.Fatalf("latest receipt status: %+v %v", status, err)
 	}
+	command = newHousekeepingCommand(time.Now)
+	output.Reset()
+	command.SetOut(&output)
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"status", "--journal-dir", dir, "--receipts"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(output.Bytes(), &status); err != nil || len(status.ObservedReceipts) != 1 ||
+		status.ObservedReceipts[0].FreedBytes != 42 {
+		t.Fatalf("receipt history status: %+v %v", status, err)
+	}
+	command = newHousekeepingCommand(time.Now)
+	command.SetOut(new(bytes.Buffer))
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"status", "--journal-dir", dir, "--receipts", "--latest-receipt"})
+	if err := command.Execute(); err == nil {
+		t.Fatal("accepted both receipt projections")
+	}
 }
 
 func TestHousekeepingStatusOutputFailureIsSanitized(t *testing.T) {
