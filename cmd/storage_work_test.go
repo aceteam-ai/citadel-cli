@@ -82,6 +82,32 @@ func TestStorageProfileHandlerAllowlist(t *testing.T) {
 	}
 }
 
+func TestStorageProfileObjectPullChecksLiveFilesPermission(t *testing.T) {
+	state := t.TempDir()
+	p := config.DefaultPermissions()
+	p.Files = true
+	if err := config.SavePermissions(state, p); err != nil {
+		t.Fatal(err)
+	}
+	pull := storageObjectPullHandler(t.TempDir(), state)
+	if pull.Enabled == nil || !pull.Enabled() {
+		t.Fatal("OBJECT_PULL did not receive the live Files permission")
+	}
+	p.Files = false
+	if err := config.SavePermissions(state, p); err != nil {
+		t.Fatal(err)
+	}
+	if pull.Enabled() {
+		t.Fatal("OBJECT_PULL permission stayed enabled after revocation")
+	}
+	if err := os.Remove(filepath.Join(state, "permissions.yaml")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if pull.Enabled() {
+		t.Fatal("OBJECT_PULL permission failed open on unreadable state")
+	}
+}
+
 type storageCancelSource struct {
 	cancelled atomic.Bool
 	delivered bool

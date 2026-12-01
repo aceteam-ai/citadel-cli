@@ -14,7 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 )
@@ -141,6 +143,55 @@ func TestObjectPullRefusesUnsafeTransferWithoutPartialFile(t *testing.T) {
 				t.Fatalf("partial destination: %v", err)
 			}
 		})
+	}
+}
+
+func TestObjectPullRevokedWhileStreamingDoesNotPublish(t *testing.T) {
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-finish:
+		default:
+			close(finish)
+		}
+	})
+	h, job, _ := objectPullFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("first half"))
+		w.(http.Flusher).Flush()
+		close(started)
+		select {
+		case <-finish:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte("second half"))
+	})
+	var filesEnabled atomic.Bool
+	filesEnabled.Store(true)
+	h.Enabled = filesEnabled.Load
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.Execute(JobContext{}, job)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("transfer did not start streaming")
+	}
+	filesEnabled.Store(false)
+	close(finish)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "files_disabled") {
+			t.Fatalf("revoked transfer: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("revoked transfer did not finish")
+	}
+	if _, err := os.Lstat(filepath.Join(h.WorkspaceDir, "archive", "original.bin")); !os.IsNotExist(err) {
+		t.Fatalf("revoked transfer published destination: %v", err)
 	}
 }
 
