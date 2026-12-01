@@ -1,6 +1,10 @@
 package cmd
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -71,5 +75,49 @@ func TestStorageProfileHandlerAllowlist(t *testing.T) {
 	got = runner.SupportedJobTypes()
 	if !reflect.DeepEqual(got, []string{worker.JobTypeResourceSnapshot}) {
 		t.Fatalf("jobs after file revocation = %v", got)
+	}
+}
+
+func TestStorageProfileFakeCoordinatorDelivery(t *testing.T) {
+	queue := nodeQueueName("synthetic", "fixture")
+	gotQueue := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/fabric/redis/ping":
+			w.WriteHeader(http.StatusOK)
+		case "/api/fabric/redis/jobs/consume":
+			var request struct {
+				Queue string `json:"queue"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+			}
+			gotQueue <- request.Queue
+			_, _ = w.Write([]byte(`{"messages":[{"id":"1-0","data":{"jobId":"synthetic-job","type":"FILE_LIST","payload":"{}"}}]}`))
+		default:
+			t.Errorf("unexpected coordinator path %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	source := worker.NewAPISource(worker.APISourceConfig{
+		BaseURL: server.URL, Token: "synthetic-token",
+		PinnedQueue: queue, QueueNames: []string{queue}, BlockMs: 1,
+		LogFn: func(string, string) {},
+	})
+	defer source.Close()
+	ctx := context.Background()
+	if err := source.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	job, err := source.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job == nil || job.Type != worker.JobTypeFileList {
+		t.Fatalf("delivered job = %v", job)
+	}
+	if got := <-gotQueue; got != queue {
+		t.Fatalf("consumed %q, want %q", got, queue)
 	}
 }
