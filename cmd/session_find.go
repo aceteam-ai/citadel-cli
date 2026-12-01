@@ -56,16 +56,39 @@ func newSessionFindCommand(selected *string, find sessionFinder, inventory func(
 				}
 				return sessionsearch.ErrUnavailable
 			}
+			for _, reason := range report.Bounds {
+				Debug("sessions find coverage bound: %s", reason)
+			}
+			for _, source := range report.Unavailable {
+				Debug("sessions find content source unavailable: %s", source)
+			}
 			if inventory != nil && len(report.Hits) > 0 && ctx.Err() == nil {
-				placementCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+				placementCtx, stop := context.WithTimeout(ctx, 4*time.Second)
 				placement, placementErr := inventory(placementCtx, dir)
+				placementDeadline := errors.Is(placementCtx.Err(), context.DeadlineExceeded)
 				stop()
 				if placementErr == nil {
 					sessionsearch.Locate(&report, placement.Panes)
-					if placement.Truncated || len(placement.Unavailable) > 0 {
+					locationIncomplete := placement.Truncated
+					if placement.Truncated {
+						Debug("sessions find location bound: pane or process limit")
+					}
+					for _, source := range placement.Unavailable {
+						switch source {
+						case "processes", "pane_process", "argv", "thread_fds":
+							Debug("sessions find location source unavailable: %s", source)
+							locationIncomplete = true
+						}
+					}
+					if locationIncomplete {
 						report.Unavailable = append(report.Unavailable, "location")
 					}
 				} else {
+					if placementDeadline {
+						Debug("sessions find location bound: inventory deadline")
+					} else {
+						Debug("sessions find location source unavailable: inventory")
+					}
 					report.Unavailable = append(report.Unavailable, "location")
 				}
 			}

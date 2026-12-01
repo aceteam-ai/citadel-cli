@@ -51,3 +51,23 @@ func TestSessionFindCommandErrorWithholding(t *testing.T) {
 		t.Fatal("raw source error escaped")
 	}
 }
+
+func TestSessionFindLocalPaneWithoutInventoryFlag(t *testing.T) {
+	t.Setenv("CITADEL_LANE_INVENTORY", "0")
+	dir := "fixture-node"
+	const id = "11111111-2222-4333-8444-555555555555"
+	command := newSessionFindCommand(&dir, func(context.Context, sessionsearch.Options, []laneinventory.Pane) (sessionsearch.Report, error) {
+		return sessionsearch.Report{Hits: []sessionsearch.Hit{{ID: id, Harness: "claude", State: "unknown"}}}, nil
+	}, func(context.Context, string) (laneinventory.Report, error) {
+		return laneinventory.Report{Panes: []laneinventory.Pane{{ThreadID: id, Harness: "claude", Target: "%2"}}, Unavailable: []string{"capacity", "git"}}, nil
+	})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetArgs([]string{"needle", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), `"state":"running"`) || !strings.Contains(output.String(), `"location":"%2"`) || strings.Contains(output.String(), `"unavailable"`) {
+		t.Fatalf("local placement missing or unrelated inventory fields polluted coverage: %s", output.String())
+	}
+}

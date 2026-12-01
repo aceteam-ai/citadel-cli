@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	maxFiles      = 4096
+	maxFiles      = 16384
 	maxSessions   = 4096
 	maxFileBytes  = 64 << 20
 	maxTotalBytes = 128 << 20
@@ -131,12 +131,13 @@ func Search(ctx context.Context, home string, uid int, opts Options, panes []lan
 		}
 		s.walk(base, harness, depth)
 	}
-	// A busy machine may have many gigabytes of older transcripts. Spend the
-	// fixed byte budget on the newest eligible files first, across both roots.
+	// Reserve bounded reads for prompt histories before transcripts. A query
+	// can span a prompt and a reply, even when transcript volume is high.
+	// Within each source class, spend the budget on newest eligible files.
 	sort.Slice(s.candidates, func(i, j int) bool {
 		a, b := s.candidates[i], s.candidates[j]
 		if a.history != b.history {
-			return !a.history
+			return a.history
 		}
 		if a.mtime.Equal(b.mtime) {
 			return a.path < b.path
@@ -144,8 +145,12 @@ func Search(ctx context.Context, home string, uid int, opts Options, panes []lan
 		return a.mtime.After(b.mtime)
 	})
 	for _, file := range s.candidates {
-		if s.remaining <= 0 || s.ctx.Err() != nil {
-			s.bound(file.harness + ": byte budget")
+		if s.ctx.Err() != nil {
+			s.bound(file.harness + ": deadline")
+			break
+		}
+		if s.remaining <= 0 {
+			s.bound(file.harness + ": total byte limit")
 			break
 		}
 		s.scan(file)
@@ -340,21 +345,14 @@ func (s *search) record(g *group, kind, text string, at time.Time) {
 	if len(found) > g.cohesion {
 		g.cohesion = len(found)
 	}
-	// Centre the snippet on the first search word, then apply the shared guard.
-	output := safe(text)
-	if output != withheld {
-		runes := []rune(text)
-		index := strings.Index(lower, found[0])
-		start := len([]rune(text[:min(index, len(text))])) - 80
-		if start < 0 {
-			start = 0
-		}
-		output = safe(string(runes[start:min(start+240, len(runes))]))
-	}
-	snippet := Snippet{kind, output, at}
+	// Validate the whole message before choosing a display window. Every word
+	// gets its own centered excerpt when words are far apart in one message.
+	guarded := safe(text)
+	snippet := Snippet{kind, excerpt(text, lower, found[0], guarded), at}
 	for _, word := range found {
+		candidate := Snippet{kind, excerpt(text, lower, word, guarded), at}
 		if previous, ok := g.best[word]; !ok || at.After(previous.Time) {
-			g.best[word] = snippet
+			g.best[word] = candidate
 		}
 	}
 	g.Snippets = append(g.Snippets, snippet)
@@ -362,6 +360,18 @@ func (s *search) record(g *group, kind, text string, at time.Time) {
 	if len(g.Snippets) > 3 {
 		g.Snippets = g.Snippets[:3]
 	}
+}
+func excerpt(text, lower, word, guarded string) string {
+	if guarded == withheld {
+		return withheld
+	}
+	runes := []rune(text)
+	index := strings.Index(lower, word)
+	start := len([]rune(text[:min(index, len(text))])) - 80
+	if start < 0 {
+		start = 0
+	}
+	return safe(string(runes[start:min(start+240, len(runes))]))
 }
 func (s *search) unavailable(component string) {
 	s.report.Partial = true
@@ -382,8 +392,12 @@ func (s *search) bound(reason string) {
 	s.report.Bounds = append(s.report.Bounds, reason)
 }
 func (s *search) walk(path, harness string, depth int) {
-	if s.ctx.Err() != nil || s.files >= maxFiles {
-		s.bound(harness + ": file limit or deadline")
+	if s.ctx.Err() != nil {
+		s.bound(harness + ": deadline")
+		return
+	}
+	if s.files >= maxFiles {
+		s.bound(harness + ": file limit")
 		return
 	}
 	f, err := openOwned(s.root, path, s.uid, true)
@@ -402,8 +416,12 @@ func (s *search) walk(path, harness string, depth int) {
 	}
 	for _, entry := range entries {
 		s.files++
-		if s.files > maxFiles || s.ctx.Err() != nil {
-			s.bound(harness + ": file limit or deadline")
+		if s.ctx.Err() != nil {
+			s.bound(harness + ": deadline")
+			return
+		}
+		if s.files > maxFiles {
+			s.bound(harness + ": file limit")
 			return
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
@@ -452,8 +470,12 @@ func (s *search) add(path, harness, id string, history bool) {
 	s.candidates = append(s.candidates, candidate{path, harness, id, history, info.ModTime()})
 }
 func (s *search) scan(file candidate) {
-	if s.ctx.Err() != nil || s.remaining <= 0 {
-		s.bound(file.harness + ": byte budget or deadline")
+	if s.ctx.Err() != nil {
+		s.bound(file.harness + ": deadline")
+		return
+	}
+	if s.remaining <= 0 {
+		s.bound(file.harness + ": total byte limit")
 		return
 	}
 	f, err := openOwned(s.root, file.path, s.uid, false)
@@ -475,7 +497,11 @@ func (s *search) scan(file candidate) {
 		s.unavailable(file.harness)
 		return
 	}
-	limit := min(info.Size(), int64(maxFileBytes), s.remaining)
+	fileLimit := int64(maxFileBytes)
+	if file.history {
+		fileLimit = 16 << 20
+	}
+	limit := min(info.Size(), fileLimit, s.remaining)
 	if limit <= 0 {
 		return
 	}
@@ -489,6 +515,7 @@ func (s *search) scan(file candidate) {
 	}
 	raw = raw[:n]
 	end := len(raw)
+	windowComplete := false
 	for end > 0 {
 		if s.ctx.Err() != nil {
 			s.bound(file.harness + ": deadline")
@@ -510,9 +537,13 @@ func (s *search) scan(file candidate) {
 		if !file.history && !contentCandidate(line, file.harness) {
 			continue
 		}
-		s.line(line, file.harness, file.id, file.history)
+		at, eligible := s.line(line, file.harness, file.id, file.history)
+		if eligible && !s.opts.Since.IsZero() && !at.IsZero() && at.Before(s.opts.Since) {
+			windowComplete = true
+			break
+		}
 	}
-	if start > 0 {
+	if start > 0 && !windowComplete {
 		s.bound(file.harness + ": per-file byte limit")
 	}
 }
@@ -552,13 +583,12 @@ type entry struct {
 	} `json:"payload"`
 }
 
-func (s *search) line(raw []byte, harness, id string, history bool) {
+func (s *search) line(raw []byte, harness, id string, history bool) (at time.Time, eligible bool) {
 	var e entry
 	if json.Unmarshal(raw, &e) != nil {
 		s.unavailable(harness)
 		return
 	}
-	var at time.Time
 	var stamp string
 	if json.Unmarshal(e.Timestamp, &stamp) == nil {
 		at, _ = time.Parse(time.RFC3339Nano, stamp)
@@ -583,7 +613,7 @@ func (s *search) line(raw []byte, harness, id string, history bool) {
 			g.Cwd = safe(e.Project)
 		}
 		s.record(g, "prompt", text, at)
-		return
+		return at, true
 	}
 	g := s.get(harness, id)
 	if g == nil || e.IsMeta || e.IsSidechain {
@@ -616,6 +646,7 @@ func (s *search) line(raw []byte, harness, id string, history bool) {
 	if role != "assistant" {
 		return
 	}
+	eligible = true
 	var blocks []json.RawMessage
 	if json.Unmarshal(content, &blocks) != nil {
 		return
@@ -633,4 +664,5 @@ func (s *search) line(raw []byte, harness, id string, history bool) {
 			s.record(g, "reply", block.Text, at)
 		}
 	}
+	return
 }

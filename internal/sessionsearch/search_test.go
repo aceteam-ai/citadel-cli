@@ -81,10 +81,53 @@ func TestSessionSearchWordsAcrossMessages(t *testing.T) {
 	}
 }
 
+func TestSessionSearchRanksCooccurrenceBeforeRecency(t *testing.T) {
+	home := t.TempDir()
+	fixture(t, home, ".claude/history.jsonl", strings.Join([]string{
+		`{"display":"alpine violet","sessionId":"` + testID + `","timestamp":1793491200000}`,
+		`{"display":"alpine","sessionId":"` + testOtherID + `","timestamp":1793491320000}`,
+		`{"display":"violet","sessionId":"` + testOtherID + `","timestamp":1793491380000}`,
+	}, "\n")+"\n")
+	r := find(t, home, Options{Query: "alpine violet"})
+	if len(r.Hits) != 2 || r.Hits[0].ID != testID || r.Hits[1].ID != testOtherID {
+		t.Fatalf("cooccurrence ranking lost: %+v", r.Hits)
+	}
+}
+
+func TestSessionSearchSnippetPerSeparatedWord(t *testing.T) {
+	home := t.TempDir()
+	message := "alpine" + strings.Repeat(" padding", 100) + " violet"
+	row, err := json.Marshal(map[string]any{
+		"type": "assistant", "timestamp": "2026-11-01T00:01:00Z",
+		"message": map[string]any{"role": "assistant", "content": []map[string]string{{"type": "text", "text": message}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture(t, home, ".claude/projects/project/"+testID+".jsonl", string(row)+"\n")
+	r := find(t, home, Options{Query: "alpine violet"})
+	if len(r.Hits) != 1 {
+		t.Fatalf("long reply missing: %+v", r)
+	}
+	for _, word := range []string{"alpine", "violet"} {
+		covered := false
+		for _, snippet := range r.Hits[0].Snippets {
+			covered = covered || strings.Contains(snippet.Text, word)
+		}
+		if !covered {
+			t.Fatalf("missing centered excerpt for %s: %+v", word, r.Hits[0].Snippets)
+		}
+	}
+}
+
 func TestSessionSearchPrunesOldFilesBeforeBudget(t *testing.T) {
 	home := t.TempDir()
 	old := ".claude/projects/old/" + testOtherID + ".jsonl"
 	fixture(t, home, old, "{malformed}\n")
+	// Sparse length exceeds the whole content budget without allocating it.
+	if err := os.Truncate(filepath.Join(home, old), maxTotalBytes+1); err != nil {
+		t.Fatal(err)
+	}
 	oldTime := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	if err := os.Chtimes(filepath.Join(home, old), oldTime, oldTime); err != nil {
 		t.Fatal(err)
@@ -93,6 +136,31 @@ func TestSessionSearchPrunesOldFilesBeforeBudget(t *testing.T) {
 	r := find(t, home, Options{Query: "violet", Since: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)})
 	if len(r.Hits) != 1 || r.Partial || r.Hits[0].Snippets[0].Kind != "reply" {
 		t.Fatalf("old file consumed coverage or recent reply was missed: %+v", r)
+	}
+}
+
+func TestSessionSearchLargeTranscriptTail(t *testing.T) {
+	home := t.TempDir()
+	path := ".claude/projects/project/" + testID + ".jsonl"
+	fixture(t, home, path, `{"type":"assistant","timestamp":"2026-10-01T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"old topic"}]}}`+"\n")
+	fullPath := filepath.Join(home, path)
+	if err := os.Truncate(fullPath, maxFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(fullPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("\n" + `{"type":"assistant","timestamp":"2026-11-01T00:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"violet recent reply"}]}}` + "\n")
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := find(t, home, Options{Query: "violet", Since: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)})
+	if len(r.Hits) != 1 || len(r.Hits[0].Snippets) != 1 || !strings.Contains(r.Hits[0].Snippets[0].Text, "violet") {
+		t.Fatalf("large file tail was missed: %+v", r)
 	}
 }
 func TestSessionSearchCodexAndFilters(t *testing.T) {
