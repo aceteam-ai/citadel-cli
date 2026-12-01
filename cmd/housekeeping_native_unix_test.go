@@ -166,6 +166,74 @@ func TestHousekeepingPlanPolicyFileIsBoundedAndAdvisory(t *testing.T) {
 	}
 }
 
+func TestHousekeepingPlanNodePolicyIsOptInAndAdvisory(t *testing.T) {
+	nodeDir := t.TempDir()
+	cacheRoot := t.TempDir()
+	fixture := filepath.Join(cacheRoot, "entry")
+	if err := os.WriteFile(fixture, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prior := nodeConfigDirFn
+	nodeConfigDirFn = func() string { return nodeDir }
+	t.Cleanup(func() { nodeConfigDirFn = prior })
+
+	newCommand := func(args ...string) (*bytes.Buffer, error) {
+		command := newHousekeepingCommand(time.Now)
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(new(bytes.Buffer))
+		command.SetArgs(args)
+		return &output, command.Execute()
+	}
+
+	output, err := newCommand("plan", "--node-policy")
+	if err != housekeeping.ErrInput || output.Len() != 0 {
+		t.Fatalf("absent node policy was accepted: %v, %q", err, output.String())
+	}
+	policyPath := housekeepingPolicyPath(nodeDir)
+	if _, err := os.Lstat(filepath.Dir(policyPath)); !os.IsNotExist(err) {
+		t.Fatalf("plan created node policy directory: %v", err)
+	}
+	if err := os.Mkdir(filepath.Dir(policyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := json.Marshal(housekeeping.Policy{Version: 1, Targets: []housekeeping.PolicyTarget{
+		{ID: "cache-a", Kind: "scratch", Root: cacheRoot, MinimumAgeHours: 24, KeepFreeBytes: 1099511627776},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, policy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	output, err = newCommand("plan", "--node-policy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt housekeeping.Receipt
+	if err := json.Unmarshal(output.Bytes(), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Source != "node_policy_roots_metadata_only" || len(receipt.Targets) != 1 ||
+		receipt.Targets[0].EstimatedBytes != 7 || receipt.DeletionEnabled || receipt.FreedBytes != 0 ||
+		strings.Contains(output.String(), nodeDir) || strings.Contains(output.String(), cacheRoot) {
+		t.Fatalf("unsafe node policy plan: %+v", receipt)
+	}
+	if content, err := os.ReadFile(fixture); err != nil || string(content) != "fixture" {
+		t.Fatal("node policy plan changed its fixture")
+	}
+	for _, args := range [][]string{
+		{"plan", "--node-policy", "--policy-file", policyPath},
+		{"plan", "--node-policy", "--inspect-root", cacheRoot},
+		{"plan", "--node-policy", "--minimum-age-hours", "24"},
+	} {
+		output, err := newCommand(args...)
+		if err != housekeeping.ErrInput || output.Len() != 0 {
+			t.Fatalf("accepted conflicting node policy flags: %v, %v, %q", args, err, output.String())
+		}
+	}
+}
+
 func TestHousekeepingPlanPolicyRefusesResolvedRootAlias(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "cache")

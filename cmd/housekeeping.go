@@ -28,21 +28,33 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 		Use: "housekeeping", Short: "Preview housekeeping policy without changing the node",
 	}
 	var inspectRoot, targetID, targetKind, policyFile string
+	var nodePolicy bool
 	var minimumAgeHours int
 	var keepFreeBytes uint64
 	plan := &cobra.Command{
 		Use: "plan", Short: "Evaluate housekeeping policy (dry run only)",
-		Long: "Evaluate bounded observation metadata from stdin, inspect one explicitly selected directory with --inspect-root, or inspect explicit roots from a bounded JSON --policy-file. Native inspection reports logical bytes and filesystem free space. On Linux it can also report a positively observed open handle; a scan without one remains unknown. Worktree inspection reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability or producer exclusion. It never authorizes cleanup. No data is deleted.",
+		Long: "Evaluate bounded observation metadata from stdin, inspect one explicitly selected directory with --inspect-root, or inspect roots from a bounded JSON --policy-file or the fixed node policy with --node-policy. Native inspection reports logical bytes and filesystem free space. On Linux it can also report a positively observed open handle; a scan without one remains unknown. Worktree inspection reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability or producer exclusion. It never authorizes cleanup. No data is deleted.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var input housekeeping.Input
 			var err error
-			if policyFile != "" {
+			selectedPolicy := policyFile
+			if nodePolicy {
+				if policyFile != "" || inspectRoot != "" || targetID != "" || targetKind != "" ||
+					cmd.Flags().Changed("minimum-age-hours") || cmd.Flags().Changed("keep-free-bytes") {
+					return housekeeping.ErrInput
+				}
+				selectedPolicy = housekeepingPolicyPath(nodeConfigDirFn())
+				if selectedPolicy == "" {
+					return housekeeping.ErrInput
+				}
+			}
+			if selectedPolicy != "" {
 				if inspectRoot != "" || targetID != "" || targetKind != "" ||
 					cmd.Flags().Changed("minimum-age-hours") || cmd.Flags().Changed("keep-free-bytes") {
 					return housekeeping.ErrInput
 				}
-				input, err = inspectHousekeepingPolicy(cmd.Context(), now(), policyFile)
+				input, err = inspectHousekeepingPolicy(cmd.Context(), now(), selectedPolicy)
 			} else if inspectRoot == "" {
 				if targetID != "" || targetKind != "" ||
 					cmd.Flags().Changed("minimum-age-hours") || cmd.Flags().Changed("keep-free-bytes") {
@@ -59,7 +71,9 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if inspectRoot != "" {
+			if nodePolicy {
+				receipt.Source = "node_policy_roots_metadata_only"
+			} else if inspectRoot != "" {
 				receipt.Source = "explicit_root_metadata_only"
 			} else if policyFile != "" {
 				receipt.Source = "explicit_policy_roots_metadata_only"
@@ -72,6 +86,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	}
 	plan.Flags().StringVar(&inspectRoot, "inspect-root", "", "Explicit absolute directory to inspect (read only)")
 	plan.Flags().StringVar(&policyFile, "policy-file", "", "Explicit JSON policy file listing bounded roots (read only)")
+	plan.Flags().BoolVar(&nodePolicy, "node-policy", false, "Inspect the fixed node housekeeping policy (read only)")
 	plan.Flags().StringVar(&targetID, "id", "", "Nonidentifying target alias for --inspect-root")
 	plan.Flags().StringVar(&targetKind, "kind", "", "Housekeeping target kind for --inspect-root")
 	plan.Flags().IntVar(&minimumAgeHours, "minimum-age-hours", 0, "Minimum entry age; 0 uses the default (requires --inspect-root)")
@@ -150,6 +165,14 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 }
 
 func init() { rootCmd.AddCommand(newHousekeepingCommand(time.Now)) }
+
+// housekeepingPolicyPath selects the node's declared policy without creating it.
+func housekeepingPolicyPath(nodeDir string) string {
+	if !filepath.IsAbs(nodeDir) || filepath.Clean(nodeDir) != nodeDir {
+		return ""
+	}
+	return filepath.Join(nodeDir, "housekeeping", "policy.json")
+}
 
 func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, kind string, minimumAgeHours int, keepFreeBytes uint64) (housekeeping.Input, error) {
 	if !filepath.IsAbs(path) || id == "" || kind == "" {

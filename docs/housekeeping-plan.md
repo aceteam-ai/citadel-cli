@@ -20,6 +20,14 @@ policy values for the selected target. Zero uses the defaults; the flags are
 rejected with stdin metadata input. Both the policy and the inspection remain
 read only.
 
+`citadel housekeeping plan --node-policy` is an explicit opt-in to inspect the
+declared JSON policy at `<node config dir>/housekeeping/policy.json`. It uses the
+same bounded policy parser and root inspection as `--policy-file`; the two
+selectors cannot be combined. An absent policy fails without creating the
+housekeeping directory. The file lists up to 16 canonical absolute roots with
+nonidentifying aliases and policy thresholds. This is a dry-run observation,
+not automatic cache discovery or cleanup admission.
+
 This mode reports total logical file bytes, `age_eligible_files` and
 `age_eligible_bytes` for regular files whose modification time is at or before
 the configured age cutoff, and available bytes on that directory's filesystem.
@@ -96,7 +104,8 @@ Age uses the supplied newest entry time, not just a directory's mtime.
 
 Every receipt says `mode: dry_run`, `deletion_enabled: false` and
 `freed_bytes: 0`. Stdin receipts have `source: supplied_metadata_only`;
-explicit-root receipts have `source: explicit_root_metadata_only`. Each target has its policy,
+explicit-root receipts have `source: explicit_root_metadata_only`; declared node
+policy receipts have `source: node_policy_roots_metadata_only`. Each target has its policy,
 estimated logical bytes, available filesystem bytes when known, and one stable
 decision/reason. Candidate rows say
 `native_revalidation_required`. Order is deterministic by alias; input is not
