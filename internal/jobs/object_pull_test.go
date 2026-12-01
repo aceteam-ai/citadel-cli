@@ -2,6 +2,8 @@ package jobs
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -203,5 +205,28 @@ func TestObjectPullRefusesSymlinkParentAndLeaf(t *testing.T) {
 				t.Fatalf("outside file changed: %v", err)
 			}
 		})
+	}
+}
+
+func TestObjectPullRedirectDoesNotForwardSignedURLAsReferer(t *testing.T) {
+	var referer string
+	last := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		referer = r.Header.Get("Referer")
+		_, _ = w.Write([]byte("abc"))
+	}))
+	defer last.Close()
+	h, job, first := objectPullFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", last.URL+"/object")
+		w.WriteHeader(http.StatusFound)
+	})
+	pool := x509.NewCertPool()
+	pool.AddCert(first.Certificate())
+	pool.AddCert(last.Certificate())
+	h.testTLSConfig = &tls.Config{RootCAs: pool}
+	if _, err := h.Execute(JobContext{}, job); err != nil {
+		t.Fatal(err)
+	}
+	if referer != "" {
+		t.Fatal("signed query forwarded to redirect target")
 	}
 }

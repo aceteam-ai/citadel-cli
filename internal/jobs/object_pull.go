@@ -160,6 +160,9 @@ func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, err
 		if len(via) >= 10 {
 			return objectPullRefusal("redirect_refused")
 		}
+		// net/http otherwise adds the previous full URL as Referer. Its query
+		// can contain the signed delivery credential.
+		r.Header.Del("Referer")
 		_, err := objectPullURL(r.URL.String())
 		return err
 	}}
