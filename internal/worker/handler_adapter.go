@@ -535,6 +535,7 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		}
 		handlers = append(handlers, newGatedLegacyHandlerAdapter(JobTypeFileFetch, fetchHandler, fetchEnabled))
 		pullHandler := jobs.NewObjectPullHandler(opts.WorkspaceDir)
+		pullHandler.RequiredQueue = "jobs:v1:shell:org_" + opts.ServiceOrgID + ":node:" + opts.ServiceNodeID
 		pullHandler.Disabled = opts.FilesDisabled
 		pullHandler.Enabled = opts.FilesEnabled
 		pullEnabled := func() bool {
