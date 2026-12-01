@@ -80,8 +80,8 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	var includeLatestReceipt bool
 	var includeReceipts bool
 	status := &cobra.Command{
-		Use: "status", Short: "Observe an explicitly selected private journal without changing it",
-		Long: "Report bounded directory-entry counts, interrupted-run evidence and capacity for an existing private journal. With --latest-receipt or --receipts, validate observed receipts and show the latest or all settled records. Does not clear holds, create locks, scan caches or enable cleanup. This is a non-atomic observation, not cleanup admission.",
+		Use: "status", Short: "Observe the node's private housekeeping journal without changing it",
+		Long: "Report bounded directory-entry counts, interrupted-run evidence and capacity for the node's private journal, or an explicitly selected journal with --journal-dir. An absent node journal is reported without creating it. With --latest-receipt or --receipts, validate observed receipts and show the latest or all settled records. Does not clear holds, create locks, scan caches or enable cleanup. This is a non-atomic observation, not cleanup admission.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var result housekeeping.JournalStatus
@@ -89,12 +89,27 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			if includeLatestReceipt && includeReceipts {
 				return housekeeping.ErrJournalInput
 			}
-			if includeReceipts {
-				result, err = housekeeping.ReadJournalStatusWithReceipts(journalDir)
+			selected := journalDir
+			absent := false
+			if selected == "" {
+				selected = housekeepingJournalPath(nodeConfigDirFn())
+				if selected == "" {
+					return housekeeping.ErrJournalInput
+				}
+				if _, statErr := os.Lstat(selected); errors.Is(statErr, os.ErrNotExist) {
+					absent = true
+				} else if statErr != nil {
+					return housekeeping.ErrJournalInput
+				}
+			}
+			if absent {
+				result = housekeeping.JournalStatus{Version: 1, Source: "node_journal_absent", State: "absent"}
+			} else if includeReceipts {
+				result, err = housekeeping.ReadJournalStatusWithReceipts(selected)
 			} else if includeLatestReceipt {
-				result, err = housekeeping.ReadJournalStatusWithLatestReceipt(journalDir)
+				result, err = housekeeping.ReadJournalStatusWithLatestReceipt(selected)
 			} else {
-				result, err = housekeeping.ReadJournalStatus(journalDir)
+				result, err = housekeeping.ReadJournalStatus(selected)
 			}
 			if err != nil {
 				return err
@@ -105,7 +120,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			return nil
 		},
 	}
-	status.Flags().StringVar(&journalDir, "journal-dir", "", "Explicit absolute existing private journal directory (no default or creation)")
+	status.Flags().StringVar(&journalDir, "journal-dir", "", "Override with an explicit absolute existing private journal directory")
 	status.Flags().BoolVar(&includeLatestReceipt, "latest-receipt", false, "Include the latest observed validated receipt (read only)")
 	status.Flags().BoolVar(&includeReceipts, "receipts", false, "Include all observed validated receipts (read only)")
 	parent.AddCommand(status)

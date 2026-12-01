@@ -118,9 +118,11 @@ Full safe native inventory, run/status, execution locking and receipts, timer/up
 integration, free-space recovery and authorized platform operations remain
 unfinished #1895 scope. No current test or candidate receipt establishes them.
 
-The explicit private-journal
-`housekeeping status --journal-dir ABSOLUTE_DIR --latest-receipt` option
+The private-journal
+`housekeeping status --latest-receipt` option
 validates each observed receipt and includes the most recently settled one.
+Status reads the canonical node journal by default. `--journal-dir ABSOLUTE_DIR`
+selects an existing private journal for inspection instead.
 `--receipts` instead includes every validated settled record, ordered by
 settlement time within the 256-record journal bound. The two options are
 mutually exclusive.
@@ -135,9 +137,10 @@ contents; no journal entry is changed.
 
 ### Read-only journal status
 
-`citadel housekeeping status --journal-dir /absolute/private/journal` observes
-an explicitly selected existing private journal on Linux or macOS. It has no
-default directory and creates nothing, including no lock file. It reports an
+`citadel housekeeping status` observes the canonical node journal on Linux or
+macOS. An absent journal reports `state: absent` without creating it.
+`--journal-dir /absolute/private/journal` selects a different existing private
+journal. Neither mode creates a lock file or journal entry. Status reports an
 interrupted marker, capacity exhaustion, bounded entry counts and unknown-entry
 counts. Receipt-shaped private regular files are counted as **unverified**;
 their contents are not opened or parsed. No path, entry name, receipt content or
