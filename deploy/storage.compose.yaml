@@ -1,0 +1,36 @@
+# Interim storage worker. Supply an existing, architecture-matched release
+# binary and two persistent directories through the Docker Project environment.
+services:
+  citadel-storage:
+    image: docker.io/library/alpine:3.21.3@sha256:a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c
+    init: true
+    user: "65532:65532"
+    entrypoint: ["/opt/citadel/citadel"]
+    command: ["work", "--profile", "storage", "--storage-state-dir", "/data/state", "--workspace", "/data/archive"]
+    environment:
+      HOME: /data/state
+      GOMEMLIMIT: 64MiB
+      CITADEL_NO_AUTO_UPDATE: "1"
+    volumes:
+      - type: bind
+        source: ${CITADEL_BINARY:?set an absolute path to the extracted release binary}
+        target: /opt/citadel/citadel
+        read_only: true
+      - type: bind
+        source: ${CITADEL_STATE_DIR:?set an absolute persistent state directory}
+        target: /data/state
+      - type: bind
+        source: ${CITADEL_ARCHIVE_DIR:?set an absolute archive directory}
+        target: /data/archive
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    privileged: false
+    network_mode: bridge
+    mem_limit: 128m
+    cpus: 0.5
+    oom_score_adj: 500
+    pids_limit: 64
+    restart: unless-stopped
