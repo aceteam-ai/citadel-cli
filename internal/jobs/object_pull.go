@@ -47,9 +47,15 @@ func (h *ObjectPullHandler) Configured() bool {
 	return h.storageAvailable
 }
 
-func objectPullRefusal(reason string) error {
-	return fmt.Errorf(`{"reason":%q,"message":"OBJECT_PULL refused"}`, reason)
+type objectPullError struct{ reason string }
+
+func (e *objectPullError) Error() string {
+	return fmt.Sprintf(`{"reason":%q,"message":"OBJECT_PULL refused"}`, e.reason)
 }
+
+func (e *objectPullError) transferRefusalReason() string { return e.reason }
+
+func objectPullRefusal(reason string) error { return &objectPullError{reason: reason} }
 
 func objectPullURL(raw string) (*url.URL, error) {
 	if len(raw) == 0 || len(raw) > 8192 {

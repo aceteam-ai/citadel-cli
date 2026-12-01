@@ -59,6 +59,8 @@ func NewFileFetchHandler(workspace string, origin func() string) *FileFetchHandl
 
 type fileFetchError struct{ reason string }
 
+func (e *fileFetchError) transferRefusalReason() string { return e.reason }
+
 func (e *fileFetchError) Error() string {
 	// Only static reasons are used. Never return URL parser, transport, response
 	// body or filesystem errors: they can contain tokens or node-local paths.
