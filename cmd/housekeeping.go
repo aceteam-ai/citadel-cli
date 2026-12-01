@@ -1,8 +1,11 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/housekeeping"
@@ -23,12 +26,22 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	parent := &cobra.Command{
 		Use: "housekeeping", Short: "Preview housekeeping policy without changing the node",
 	}
-	parent.AddCommand(&cobra.Command{
-		Use: "plan", Short: "Evaluate a supplied JSON inventory from stdin (dry run only)",
-		Long: "Evaluate bounded policy and observation metadata from stdin and print a JSON receipt. This does not scan directories, inspect processes, verify Git state or delete anything. Candidate estimates require native revalidation before any future cleanup.",
+	var inspectRoot, targetID, targetKind string
+	plan := &cobra.Command{
+		Use: "plan", Short: "Evaluate housekeeping policy (dry run only)",
+		Long: "Evaluate bounded policy and observation metadata from stdin, or inspect one explicitly selected directory with --inspect-root. Native inspection reports logical bytes and filesystem free space but cannot prove open-handle or producer exclusion, so it never authorizes cleanup. No data is deleted.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			input, err := housekeeping.ReadInput(cmd.InOrStdin())
+			var input housekeeping.Input
+			var err error
+			if inspectRoot == "" {
+				if targetID != "" || targetKind != "" {
+					return housekeeping.ErrInput
+				}
+				input, err = housekeeping.ReadInput(cmd.InOrStdin())
+			} else {
+				input, err = inspectHousekeepingRoot(cmd.Context(), now(), inspectRoot, targetID, targetKind)
+			}
 			if err != nil {
 				return err
 			}
@@ -36,12 +49,19 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if inspectRoot != "" {
+				receipt.Source = "explicit_root_metadata_only"
+			}
 			if err := json.NewEncoder(cmd.OutOrStdout()).Encode(receipt); err != nil {
 				return errors.New("housekeeping_output_failed")
 			}
 			return nil
 		},
-	})
+	}
+	plan.Flags().StringVar(&inspectRoot, "inspect-root", "", "Explicit absolute directory to inspect (read only)")
+	plan.Flags().StringVar(&targetID, "id", "", "Nonidentifying target alias for --inspect-root")
+	plan.Flags().StringVar(&targetKind, "kind", "", "Housekeeping target kind for --inspect-root")
+	parent.AddCommand(plan)
 	var journalDir string
 	status := &cobra.Command{
 		Use: "status", Short: "Observe an explicitly selected private journal without changing it",
@@ -82,3 +102,40 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 }
 
 func init() { rootCmd.AddCommand(newHousekeepingCommand(time.Now)) }
+
+func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, kind string) (housekeeping.Input, error) {
+	if !filepath.IsAbs(path) || id == "" || kind == "" {
+		return housekeeping.Input{}, housekeeping.ErrInput
+	}
+	switch kind {
+	case "go_build_cache", "pnpm_store", "npm_cache", "uv_cache", "gradle_cache", "docker_builder_cache", "scratch", "worktree":
+	default:
+		return housekeeping.Input{}, housekeeping.ErrInput
+	}
+	declaration := housekeeping.Input{Version: 1, Targets: []housekeeping.Target{{ID: id, Kind: kind}}}
+	if _, err := housekeeping.Plan(now, declaration); err != nil {
+		return housekeeping.Input{}, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return housekeeping.Input{}, housekeeping.ErrTreeRead
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return housekeeping.Input{}, housekeeping.ErrTreeRead
+	}
+	defer root.Close()
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	tree, err := housekeeping.InspectTree(ctx, root, housekeeping.TreeLimits{MaxEntries: 100000, MaxDepth: 32})
+	if err != nil {
+		return housekeeping.Input{}, err
+	}
+	free, err := housekeeping.AvailableSpace(root)
+	if err != nil {
+		return housekeeping.Input{}, err
+	}
+	observation := tree.Observation(now)
+	observation.AvailableBytes = &free
+	return housekeeping.Input{Version: 1, Targets: []housekeeping.Target{{ID: id, Kind: kind, Observation: &observation}}}, nil
+}

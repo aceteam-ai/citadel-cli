@@ -1,18 +1,27 @@
 # Housekeeping dry-run checkpoint
 
 Refs #1895. This increment provides a pure policy evaluator and
-`citadel housekeeping plan`, not an installed housekeeping module or cleaner.
-It accepts one JSON document on stdin and emits a JSON receipt on stdout:
+`citadel housekeeping plan`, not an installed cleaner. It accepts one JSON
+document on stdin and emits a JSON receipt on stdout:
 
 ```
 citadel housekeeping plan < inventory.json
 ```
 
-The command has no default roots, file arguments, shell commands, native inventory,
-cache/process/Git inspection, deletion, timer installation, persistent receipt
-store or remote trigger. No node configuration or ordinary agent startup is
-needed. Profile admission still runs first; the HPC command list is unchanged.
-Only the exact `housekeeping plan` leaf receives the startup exemption.
+The command also accepts an explicitly selected directory for a bounded,
+read-only metadata scan:
+
+```
+citadel housekeeping plan --inspect-root /absolute/owned/cache --id cache-a --kind go_build_cache
+```
+
+This mode reports logical file bytes and available bytes on that directory's
+filesystem. It never marks a target as a cleanup candidate because neither
+open-handle nor producer exclusion is proven. It has no default roots, shell
+commands, deletion, timer installation, persistent receipt store or remote
+trigger. No node configuration or ordinary agent startup is needed. Profile
+admission still runs first; the HPC command list is unchanged. Only the exact
+`housekeeping plan` leaf receives the startup exemption.
 
 ## Input contract
 
@@ -68,8 +77,9 @@ in-use state, sufficient age and affirmative clean/pushed assertions for a
 worktree. Future observation timestamps and missing/future entry times skip.
 Age uses the supplied newest entry time, not just a directory's mtime.
 
-Every receipt says `mode: dry_run`, `source: supplied_metadata_only`,
-`deletion_enabled: false` and `freed_bytes: 0`. Each target has its policy,
+Every receipt says `mode: dry_run`, `deletion_enabled: false` and
+`freed_bytes: 0`. Stdin receipts have `source: supplied_metadata_only`;
+explicit-root receipts have `source: explicit_root_metadata_only`. Each target has its policy,
 estimated logical bytes and one stable decision/reason. Candidate rows say
 `native_revalidation_required`. Order is deterministic by alias; input is not
 mutated. Estimated candidate bytes are a checked sum of supplied values, not
@@ -81,13 +91,12 @@ permit, authenticated receipt or durable proof. Do not feed it to a shell.
 
 The existing `pruneUnreferenced` in `cmd/module_update.go` remains the separate
 module-cache authority; this evaluator never calls its destructive prune path.
-`status.DiskMetricsOnly` owns existing root-filesystem telemetry. A future
-housekeeping inventory must measure the actual target filesystem, not infer
-its free space from root-disk telemetry, and must independently establish
-ownership, bounded no-follow traversal, mount boundaries, live open-handle and
-in-use checks, worktree clean/pushed proof and revalidation at execution time.
+`status.DiskMetricsOnly` owns existing root-filesystem telemetry. Explicit-root
+plan measures the selected filesystem, but does not establish ownership, mount
+boundaries, live open-handle and in-use checks, worktree clean/pushed proof or
+revalidation at execution time.
 
-Safe native inventory, run/status, execution locking and receipts, timer/update
+Full safe native inventory, run/status, execution locking and receipts, timer/update
 integration, free-space recovery and authorized platform operations remain
 unfinished #1895 scope. No current test or candidate receipt establishes them.
 
@@ -188,8 +197,8 @@ on any node and no disk space is reclaimed.
 
 ## Unwired tree metadata inspector
 
-`InspectTree` is a separate internal, read-only helper. There is no CLI or
-production caller for it. Its caller must explicitly open an `os.Root` and
+`InspectTree` is a separate internal, read-only helper used by explicit-root
+plan. There is no production cleanup caller for it. Its caller must explicitly open an `os.Root` and
 provide a context, entry limit (1 through 1,000,000) and depth limit (1 through
 64). The caller owns and closes that root. The helper opens directories only,
 reads entries in batches of 64 and uses metadata without opening regular file
@@ -210,15 +219,15 @@ race-free no-follow or mount-boundary guarantee: `os.Root` does not exclude
 mounts, directory entries can change, and filesystem calls can block.
 Cancellation is checked between operations, not a deadline on individual
 system calls. Ownership, target category and safe root selection remain the
-responsibility of a future reviewed caller. Do not point this unwired helper
-at live roots as an acceptance test.
+responsibility of a future reviewed cleanup caller. An explicit-root plan on
+a live directory is metadata inspection, not cleanup acceptance.
 
 Conversion through `TreeInventory.Observation` leaves target free space,
 open handles, in-use state and Git state unknown. Its observation time is a
 caller assertion. The existing planner therefore skips an unmodified converted
 observation. Supplying free space alone still cannot clear the unknown handle
-state. No metadata result authorizes deletion or changes the existing command's
-supplied-input startup boundary. Full safe native inventory and all cleanup,
+state. No metadata result authorizes deletion; the same exact command startup
+boundary applies to both stdin and explicit-root plan. Full safe native inventory and all cleanup,
 status, timer and platform integration remain incomplete.
 
 ## Read-only worktree evidence
@@ -242,10 +251,11 @@ cleanup caller; native worktree deletion remains unfinished.
 ## Read-only free-space measurement
 
 `AvailableSpace` reads unprivileged available bytes from the filesystem that
-contains an explicitly opened `os.Root` on Linux or macOS. It uses the open
+contains an explicitly opened `os.Root` on Linux or macOS. Explicit-root plan
+uses it after tree inspection. It uses the open
 directory descriptor, returns a generic error for read failure or overflow,
 and does not expose mount names. Other platforms refuse. There is no default
-target discovery, CLI, timer or cleanup caller. A future native adapter must
+target discovery, timer or cleanup caller. A future native adapter must
 measure each actual target filesystem, establish root ownership and exclusions,
 and remeasure at execution time. This reading alone cannot establish a cleanup
 candidate or be substituted for open-handle and producer checks.
@@ -256,7 +266,8 @@ candidate or be substituted for open-handle and producer checks.
 protected categories, freshness, per-target thresholds, worktree states and
 bounded parsing with synthetic metadata. `go test -race ./cmd -run
 'TestHousekeeping|TestNoSubcommandShadowsRootPersistentPreRun'` exercises stdin,
-sanitized errors, output failure and the narrow offline startup boundary.
+explicit-root metadata scans, sanitized errors, output failure and the narrow
+offline startup boundary.
 Owned temporary-directory tests cover bounded metadata walking, batch and
 depth boundaries, empty roots, timestamps, symlinks, special entries, closed
 roots and cancellation. They do not inspect live caches or prove cleanup safe.
