@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/housekeeping"
@@ -92,6 +93,9 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			selected := journalDir
 			absent := false
 			if selected == "" {
+				if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+					return housekeeping.ErrJournalUnsupported
+				}
 				selected = housekeepingJournalPath(nodeConfigDirFn())
 				if selected == "" {
 					return housekeeping.ErrJournalInput
