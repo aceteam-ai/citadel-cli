@@ -38,7 +38,7 @@ func TestHousekeepingPlanExplicitRootIsAdvisory(t *testing.T) {
 	}
 	if receipt.Source != "explicit_root_metadata_only" || receipt.DeletionEnabled || receipt.FreedBytes != 0 ||
 		len(receipt.Targets) != 1 || receipt.Targets[0].EstimatedBytes != uint64(len(before)) ||
-		receipt.Targets[0].Decision != "skip" || strings.Contains(output.String(), root) {
+		receipt.Targets[0].AvailableBytes == nil || receipt.Targets[0].Decision != "skip" || strings.Contains(output.String(), root) {
 		t.Fatalf("unsafe or unbounded native plan: %+v", receipt)
 	}
 	after, err := os.ReadFile(fixture)

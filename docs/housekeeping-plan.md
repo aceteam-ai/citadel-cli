@@ -80,7 +80,8 @@ Age uses the supplied newest entry time, not just a directory's mtime.
 Every receipt says `mode: dry_run`, `deletion_enabled: false` and
 `freed_bytes: 0`. Stdin receipts have `source: supplied_metadata_only`;
 explicit-root receipts have `source: explicit_root_metadata_only`. Each target has its policy,
-estimated logical bytes and one stable decision/reason. Candidate rows say
+estimated logical bytes, available filesystem bytes when known, and one stable
+decision/reason. Candidate rows say
 `native_revalidation_required`. Order is deterministic by alias; input is not
 mutated. Estimated candidate bytes are a checked sum of supplied values, not
 guaranteed physical reclaimable space: overlapping observations, hard links and

@@ -62,13 +62,14 @@ type Observation struct {
 }
 
 type TargetReceipt struct {
-	ID              string `json:"id"`
-	Kind            string `json:"kind"`
-	Decision        string `json:"decision"`
-	Reason          string `json:"reason"`
-	EstimatedBytes  uint64 `json:"estimated_bytes"`
-	KeepFreeBytes   uint64 `json:"keep_free_bytes"`
-	MinimumAgeHours int    `json:"minimum_age_hours"`
+	ID              string  `json:"id"`
+	Kind            string  `json:"kind"`
+	Decision        string  `json:"decision"`
+	Reason          string  `json:"reason"`
+	EstimatedBytes  uint64  `json:"estimated_bytes"`
+	AvailableBytes  *uint64 `json:"available_bytes,omitempty"`
+	KeepFreeBytes   uint64  `json:"keep_free_bytes"`
+	MinimumAgeHours int     `json:"minimum_age_hours"`
 }
 
 type Receipt struct {
@@ -152,6 +153,10 @@ func Plan(now time.Time, input Input) (Receipt, error) {
 		row.Reason = skipReason(now, t, age, free)
 		if t.Observation != nil {
 			row.EstimatedBytes = t.Observation.EstimatedBytes
+			if t.Observation.AvailableBytes != nil {
+				available := *t.Observation.AvailableBytes
+				row.AvailableBytes = &available
+			}
 		}
 		if row.Reason == "" {
 			row.Decision, row.Reason = "candidate", "native_revalidation_required"

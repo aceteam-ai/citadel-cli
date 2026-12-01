@@ -28,6 +28,13 @@ func TestPlanIsAdvisoryAndNeverReportsFreedBytes(t *testing.T) {
 	if receipt.Targets[0].Reason != "native_revalidation_required" || receipt.Source != "supplied_metadata_only" {
 		t.Fatal("input metadata was presented as native cleanup authority")
 	}
+	if receipt.Targets[0].AvailableBytes == nil || *receipt.Targets[0].AvailableBytes != 1 {
+		t.Fatal("known free space was omitted from the advisory receipt")
+	}
+	*input.Targets[0].Observation.AvailableBytes = 99
+	if *receipt.Targets[0].AvailableBytes != 1 {
+		t.Fatal("receipt retained caller-owned free-space pointer")
+	}
 }
 
 func TestPlanRefusesUnsafeOrUnknownObservations(t *testing.T) {
