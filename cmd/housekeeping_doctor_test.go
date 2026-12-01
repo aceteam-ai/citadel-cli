@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/housekeeping"
+	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
 func TestHousekeepingDoctorShowsValidatedReceiptAndPendingHold(t *testing.T) {
@@ -66,6 +68,17 @@ func TestHousekeepingDoctorShowsValidatedReceiptAndPendingHold(t *testing.T) {
 		got.ReceiptCount == nil || *got.ReceiptCount != 1 ||
 		got.Latest == nil || got.Latest.FreedBytes != 42 {
 		t.Fatalf("pending hold or earlier receipt lost: %+v", got)
+	}
+	providers := buildAgentProviders(context.Background(), agentProviderDeps{
+		state: worker.NewWorkerState(), housekeepingJournalDir: path,
+	})
+	doctor, ok := providers.Doctor().(map[string]any)
+	if !ok {
+		t.Fatal("doctor did not return its expected response")
+	}
+	projected, ok := doctor["housekeeping"].(*housekeepingDoctorStatus)
+	if !ok || projected.State != "unsettled" || projected.Latest == nil || projected.Latest.FreedBytes != 42 {
+		t.Fatalf("live doctor omitted journal status: %+v", doctor["housekeeping"])
 	}
 	if _, err := os.Lstat(filepath.Join(path, "pending.json")); err != nil {
 		t.Fatal("doctor cleared pending hold", err)
