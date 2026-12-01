@@ -125,6 +125,37 @@ func TestHousekeepingPlanPolicyFileIsBoundedAndAdvisory(t *testing.T) {
 	}
 }
 
+func TestHousekeepingPlanPolicyRefusesResolvedRootAlias(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "cache")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	aliasParent := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(base, aliasParent); err != nil {
+		t.Fatal(err)
+	}
+	policyPath := filepath.Join(base, "policy.json")
+	policy, err := json.Marshal(housekeeping.Policy{Version: 1, Targets: []housekeeping.PolicyTarget{
+		{ID: "first", Kind: "scratch", Root: root},
+		{ID: "second", Kind: "uv_cache", Root: filepath.Join(aliasParent, "cache")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, policy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := newHousekeepingCommand(time.Now)
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"plan", "--policy-file", policyPath})
+	if err := command.Execute(); err != housekeeping.ErrInput || output.Len() != 0 {
+		t.Fatalf("accepted duplicate physical root: %v, %q", err, output.String())
+	}
+}
+
 func TestHousekeepingPlanExplicitRootRefusesInvalidPathsAndKinds(t *testing.T) {
 	root := t.TempDir()
 	link := filepath.Join(t.TempDir(), "linked-root")

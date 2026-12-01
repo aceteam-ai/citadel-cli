@@ -47,7 +47,7 @@ func ReadPolicy(r io.Reader) (Policy, error) {
 			return Policy{}, ErrInput
 		}
 		for _, prior := range roots {
-			if policyRootsOverlap(prior, target.Root) {
+			if RootsOverlap(prior, target.Root) {
 				return Policy{}, ErrInput
 			}
 		}
@@ -63,9 +63,9 @@ func ReadPolicy(r io.Reader) (Policy, error) {
 	return policy, nil
 }
 
-// Overlapping declarations can count the same bytes twice in one plan. This
-// lexical check does not prove that bind mounts or other aliases are distinct.
-func policyRootsOverlap(a, b string) bool {
+// RootsOverlap reports lexical path containment. Callers inspecting native
+// roots must also compare resolved paths and directory identities.
+func RootsOverlap(a, b string) bool {
 	for _, pair := range [][2]string{{a, b}, {b, a}} {
 		rel, err := filepath.Rel(pair[0], pair[1])
 		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))) {

@@ -198,7 +198,24 @@ func inspectHousekeepingPolicy(parent context.Context, now time.Time, path strin
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	input := housekeeping.Input{Version: 1, Targets: make([]housekeeping.Target, 0, len(policy.Targets))}
+	resolvedRoots := make([]string, 0, len(policy.Targets))
+	rootInfos := make([]os.FileInfo, 0, len(policy.Targets))
 	for _, target := range policy.Targets {
+		resolved, err := filepath.EvalSymlinks(target.Root)
+		if err != nil {
+			return housekeeping.Input{}, housekeeping.ErrTreeRead
+		}
+		info, err := os.Stat(target.Root)
+		if err != nil {
+			return housekeeping.Input{}, housekeeping.ErrTreeRead
+		}
+		for i, prior := range resolvedRoots {
+			if housekeeping.RootsOverlap(prior, resolved) || os.SameFile(rootInfos[i], info) {
+				return housekeeping.Input{}, housekeeping.ErrInput
+			}
+		}
+		resolvedRoots = append(resolvedRoots, resolved)
+		rootInfos = append(rootInfos, info)
 		one, err := inspectHousekeepingRoot(ctx, now, target.Root, target.ID, target.Kind, target.MinimumAgeHours, target.KeepFreeBytes)
 		if err != nil {
 			return housekeeping.Input{}, err
