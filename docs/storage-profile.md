@@ -7,3 +7,5 @@ The profile serves `FILE_LIST`, `FILE_READ_BYTES_RANGE_V2`, `OBJECT_PULL`, and `
 The worker accepts only `--workspace`, `--poll-ms`, and `--max-retries` among work flags. It uses one execution slot and a 64 MiB Go memory target. No gateway, terminal, managed service, desktop, GPU detection, or mesh startup path is entered. It polls the node's pinned API queue and attempts the outbound WebSocket wake path. A heartbeat advertises only the storage handlers and workspace disk capacity.
 
 The profile requires an existing enrolled device API credential and platform node ID in the state directory. Provision those through the approved enrollment flow before starting the worker. No-mesh platform authorization and storage-appliance RSS must be checked in the deployment environment before changing a production node's mesh configuration.
+
+The existing platform `/nodes/{id}/files/read-binary` route dispatches `FILE_READ_BYTES`. This profile deliberately does not serve that whole-file job. The route needs a range-read variant or a separate decision to permit bounded whole-file reads before binary preview can work on storage nodes. Keep this as a C2 acceptance gate.

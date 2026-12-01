@@ -212,7 +212,10 @@ func runStorageWork(cmd *cobra.Command) error {
 	runner.WithStreamWriterFactory(worker.CreateAPIStreamWriterFactory(ctx, source))
 	storagePermissions := func() *config.Permissions {
 		p, err := config.LoadPermissionsStrict(stateDir)
-		return &config.Permissions{Files: err == nil && p.Files}
+		if err != nil {
+			return &config.Permissions{}
+		}
+		return &config.Permissions{Files: p.Files, PasscodeHash: p.PasscodeHash}
 	}
 	collector := status.NewCollector(status.CollectorConfig{
 		NodeName: dc.FabricNodeID, JobTypes: runner.SupportedJobTypes,
