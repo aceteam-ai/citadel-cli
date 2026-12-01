@@ -30,7 +30,7 @@ type PolicyTarget struct {
 // target must name an absolute root; invalid input never echoes its contents.
 func ReadPolicy(r io.Reader) (Policy, error) {
 	data, err := io.ReadAll(io.LimitReader(r, MaxPolicyBytes+1))
-	if err != nil || len(data) > MaxPolicyBytes {
+	if err != nil || len(data) > MaxPolicyBytes || !uniqueJSONKeys(data) {
 		return Policy{}, ErrInput
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -61,6 +61,69 @@ func ReadPolicy(r io.Reader) (Policy, error) {
 		return Policy{}, ErrInput
 	}
 	return policy, nil
+}
+
+// uniqueJSONKeys rejects ambiguous policy documents before decoding into a
+// struct. encoding/json otherwise accepts repeated fields and keeps the last
+// value, including case variants of a field name. The depth bound is far above
+// this schema's nesting but prevents untrusted arrays from growing the stack.
+func uniqueJSONKeys(data []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if !uniqueJSONValue(decoder, 0) {
+		return false
+	}
+	_, err := decoder.Token()
+	return err == io.EOF
+}
+
+func uniqueJSONValue(decoder *json.Decoder, depth int) bool {
+	if depth > 32 {
+		return false
+	}
+	token, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return true
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			key, err := decoder.Token()
+			name, isString := key.(string)
+			if err != nil || !isString {
+				return false
+			}
+			folded := strings.ToLower(name)
+			if _, duplicate := seen[folded]; duplicate {
+				return false
+			}
+			seen[folded] = struct{}{}
+			if !uniqueJSONValue(decoder, depth+1) {
+				return false
+			}
+		}
+	case '[':
+		for decoder.More() {
+			if !uniqueJSONValue(decoder, depth+1) {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	end, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	if delim == '{' {
+		return end == json.Delim('}')
+	}
+	return end == json.Delim(']')
 }
 
 // RootsOverlap reports lexical path containment. Callers inspecting native

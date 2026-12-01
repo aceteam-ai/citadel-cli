@@ -26,6 +26,10 @@ func TestReadPolicyRequiresBoundedExplicitRoots(t *testing.T) {
 		`{"version":1,"targets":[{"id":"cache","kind":"scratch","root":"/a","unexpected":1}]}`,
 		`{"version":1,"targets":[{"id":"cache","kind":"scratch","root":"/a"},{"id":"cache","kind":"scratch","root":"/b"}]}`,
 		`{"version":1,"targets":[{"id":"cache","kind":"invalid","root":"/a"}]}`,
+		`{"version":1,"version":2,"targets":[{"id":"cache","kind":"scratch","root":"/a"}]}`,
+		`{"version":1,"targets":[{"id":"cache","kind":"scratch","root":"/a","root":"/b"}]}`,
+		`{"version":1,"targets":[{"id":"cache","kind":"scratch","root":"/a","ROOT":"/b"}]}`,
+		`{"version":1,"targets":[{"id":"cache","kind":"scratch","root":"/a","minimum_age_hours":24,"minimum_age_hours":1}]}`,
 		valid + valid,
 		strings.Repeat(" ", MaxPolicyBytes+1),
 	} {
