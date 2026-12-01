@@ -28,8 +28,8 @@ housekeeping directory. The file lists up to 16 canonical absolute roots with
 nonidentifying aliases and policy thresholds. This is a dry-run observation,
 not automatic cache discovery or cleanup admission.
 
-For example, after creating the private policy file through the node's normal
-configuration process, an operator can inspect a declared cache with:
+An explicitly supplied policy file, or one placed at the reserved node path,
+can declare a cache in this format:
 
 ```json
 {
@@ -69,8 +69,9 @@ marks a target as a cleanup candidate because neither
 open-handle nor producer exclusion is proven. It has no default roots, shell
 commands, deletion, timer installation or remote trigger, and does not persist
 plan receipts. Stdin and explicit-root plans need no node configuration.
-Profile admission still runs first; the HPC command list is unchanged. Only the exact
-`housekeeping plan` leaf receives the startup exemption.
+Profile admission still runs first; the HPC command list is unchanged. Only
+the exact read-only `housekeeping plan`, `status` and `receipt` leaves receive
+the startup exemption.
 
 For `--kind worktree`, the explicit-root plan also checks local Git status and
 reports `worktree_clean` and `fully_pushed` in the target row. Local commits
