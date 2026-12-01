@@ -67,6 +67,32 @@ func TestPlanReportsAgeEvidenceWithoutGrantingCleanup(t *testing.T) {
 	}
 }
 
+func TestPlanUsesAgedFilesWithinMixedAgeCacheRoot(t *testing.T) {
+	now, input := fixture(t)
+	input.Targets[0].Observation.NewestEntryAt = now
+	files, bytes := uint64(1), uint64(1024)
+	input.Targets[0].Observation.AgeEligibleFiles = &files
+	input.Targets[0].Observation.AgeEligibleBytes = &bytes
+	got, err := Plan(now, input)
+	if err != nil || got.Targets[0].Decision != "candidate" || got.EstimatedCandidateBytes != bytes ||
+		got.DeletionEnabled || got.FreedBytes != 0 {
+		t.Fatalf("aged cache files hidden by a new entry: %+v, %v", got, err)
+	}
+	files, bytes = 0, 0
+	got, err = Plan(now, input)
+	if err != nil || got.Targets[0].Reason != "too_young" || got.EstimatedCandidateBytes != 0 {
+		t.Fatalf("empty aged set became a candidate: %+v, %v", got, err)
+	}
+	files, bytes = 1, 1024
+	input.Targets[0].Kind = "worktree"
+	input.Targets[0].Observation.WorktreeClean = Yes
+	input.Targets[0].Observation.FullyPushed = Yes
+	got, err = Plan(now, input)
+	if err != nil || got.Targets[0].Reason != "too_young" || got.EstimatedCandidateBytes != 0 {
+		t.Fatalf("whole-worktree age check was bypassed: %+v, %v", got, err)
+	}
+}
+
 func TestPlanRefusesUnsafeOrUnknownObservations(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string

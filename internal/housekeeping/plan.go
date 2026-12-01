@@ -180,10 +180,14 @@ func Plan(now time.Time, input Input) (Receipt, error) {
 		}
 		if row.Reason == "" {
 			row.Decision, row.Reason = "candidate", "native_revalidation_required"
-			if row.EstimatedBytes > math.MaxUint64-receipt.EstimatedCandidateBytes {
+			candidateBytes := row.EstimatedBytes
+			if t.Kind != "worktree" && row.AgeEligibleBytes != nil {
+				candidateBytes = *row.AgeEligibleBytes
+			}
+			if candidateBytes > math.MaxUint64-receipt.EstimatedCandidateBytes {
 				return Receipt{}, ErrInput
 			}
-			receipt.EstimatedCandidateBytes += row.EstimatedBytes
+			receipt.EstimatedCandidateBytes += candidateBytes
 		}
 		receipt.Targets = append(receipt.Targets, row)
 	}
@@ -233,6 +237,12 @@ func skipReason(now time.Time, t Target, age int, keepFree uint64) string {
 	}
 	if o.NewestEntryAt.IsZero() || o.NewestEntryAt.After(o.ObservedAt) {
 		return "age_unknown"
+	}
+	if t.Kind != "worktree" && o.AgeEligibleFiles != nil {
+		if *o.AgeEligibleFiles == 0 {
+			return "too_young"
+		}
+		return ""
 	}
 	if o.ObservedAt.Sub(o.NewestEntryAt) < time.Duration(age)*time.Hour {
 		return "too_young"
