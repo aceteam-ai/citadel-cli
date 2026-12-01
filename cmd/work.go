@@ -367,6 +367,13 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 const workSessionMode = nodesession.Worker
 
 func runWork(cmd *cobra.Command, args []string) {
+	if storageProfileActive() {
+		if err := runStorageWork(cmd); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// The hpc profile (aceteam#12715) has its own entry point built from a
 	// positive list of parts; nothing below this line runs under it.
 	if hpcProfileActive() {

@@ -55,6 +55,7 @@ type Collector struct {
 	appPods          func() []AppInfo                  // live hosted-app pod entries (CRAM A1, aceteam#9672), optional
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
+	storageWorkspace string                            // storage profile: only workspace disk and file jobs
 }
 
 // ServiceConfig holds the configuration for a service from the manifest.
@@ -68,6 +69,9 @@ type ServiceConfig struct {
 // CollectorConfig holds configuration for the status collector.
 type CollectorConfig struct {
 	Role string
+	// StorageWorkspace selects a minimal storage heartbeat with no GPU,
+	// container, desktop, or mesh probes. Empty keeps the ordinary collector.
+	StorageWorkspace string
 	// Cheap cached provider shared with this process's runner. No inline probe.
 	ClockState   clockstate.Provider
 	NodeName     string
@@ -188,6 +192,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		cacheReport:      cfg.CacheReport,
 		jobTypes:         cfg.JobTypes,
 		browseRecovery:   cfg.CobrowseJobRecovery,
+		storageWorkspace: cfg.StorageWorkspace,
 		permissions:      cfg.PermissionsProvider,
 		visibleGPUs:      cfg.VisibleGPUs,
 		appPods:          cfg.AppPods,
@@ -391,6 +396,27 @@ func (c *Collector) statusHeader() *NodeStatus {
 // Collect gathers all status metrics and returns a NodeStatus.
 func (c *Collector) Collect() (*NodeStatus, error) {
 	status := c.statusHeader()
+	if c.storageWorkspace != "" {
+		// The storage worker has no local services or interactive surfaces.
+		// Keep this path separate so a heartbeat cannot start a GPU, desktop,
+		// container, or mesh probe on a small storage appliance.
+		status.Node = NodeInfo{Name: c.nodeName, UptimeSeconds: int64(time.Since(c.startTime).Seconds())}
+		if v, err := mem.VirtualMemory(); err == nil {
+			status.System.MemoryTotalGB = float64(v.Total) / (1 << 30)
+			status.System.MemoryAvailableGB = float64(v.Available) / (1 << 30)
+		}
+		if d, err := disk.Usage(c.storageWorkspace); err == nil {
+			status.System.DiskTotalGB = float64(d.Total) / (1 << 30)
+			status.System.DiskAvailableGB = float64(d.Free) / (1 << 30)
+		}
+		files := c.capabilityPermissions().Files
+		no := false
+		status.Capabilities = &NodeCapabilities{Console: &no, Desktop: &no, Files: &files, GPU: &no, H264: &no}
+		if c.jobTypes != nil {
+			status.Capabilities.JobTypes = c.jobTypes()
+		}
+		return status, nil
+	}
 
 	// Collect node info
 	status.Node = c.collectNodeInfo()
