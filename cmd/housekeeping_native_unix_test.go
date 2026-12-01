@@ -29,7 +29,7 @@ func TestHousekeepingPlanExplicitRootIsAdvisory(t *testing.T) {
 	var output bytes.Buffer
 	command.SetOut(&output)
 	command.SetErr(new(bytes.Buffer))
-	command.SetArgs([]string{"plan", "--inspect-root", root, "--id", "fixture-cache", "--kind", "scratch"})
+	command.SetArgs([]string{"plan", "--inspect-root", root, "--id", "fixture-cache", "--kind", "scratch", "--minimum-age-hours", "24", "--keep-free-bytes", "1099511627776"})
 	if err := command.Execute(); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,9 @@ func TestHousekeepingPlanExplicitRootIsAdvisory(t *testing.T) {
 	}
 	if receipt.Source != "explicit_root_metadata_only" || receipt.DeletionEnabled || receipt.FreedBytes != 0 ||
 		len(receipt.Targets) != 1 || receipt.Targets[0].EstimatedBytes != uint64(len(before)) ||
-		receipt.Targets[0].AvailableBytes == nil || receipt.Targets[0].Decision != "skip" || strings.Contains(output.String(), root) {
+		receipt.Targets[0].AvailableBytes == nil || receipt.Targets[0].Decision != "skip" ||
+		receipt.Targets[0].MinimumAgeHours != 24 || receipt.Targets[0].KeepFreeBytes != 1099511627776 ||
+		strings.Contains(output.String(), root) {
 		t.Fatalf("unsafe or unbounded native plan: %+v", receipt)
 	}
 	after, err := os.ReadFile(fixture)
@@ -59,6 +61,8 @@ func TestHousekeepingPlanExplicitRootRefusesInvalidPathsAndKinds(t *testing.T) {
 		{"plan", "--inspect-root", link, "--id", "fixture", "--kind", "scratch"},
 		{"plan", "--inspect-root", root, "--id", "fixture", "--kind", "model_cache"},
 		{"plan", "--inspect-root", root, "--id", "bad/id", "--kind", "scratch"},
+		{"plan", "--inspect-root", root, "--id", "fixture", "--kind", "scratch", "--minimum-age-hours", "-1"},
+		{"plan", "--inspect-root", root, "--id", "fixture", "--kind", "scratch", "--minimum-age-hours", "8761"},
 	} {
 		command := newHousekeepingCommand(time.Now)
 		command.SetArgs(args)
@@ -67,6 +71,14 @@ func TestHousekeepingPlanExplicitRootRefusesInvalidPathsAndKinds(t *testing.T) {
 		if err := command.Execute(); err == nil {
 			t.Fatalf("accepted invalid request: %v", args)
 		}
+	}
+	command := newHousekeepingCommand(time.Now)
+	command.SetIn(strings.NewReader(`{"version":1,"targets":[]}`))
+	command.SetArgs([]string{"plan", "--minimum-age-hours", "24"})
+	command.SetOut(new(bytes.Buffer))
+	command.SetErr(new(bytes.Buffer))
+	if err := command.Execute(); err == nil {
+		t.Fatal("accepted native-only policy with supplied metadata")
 	}
 }
 

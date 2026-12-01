@@ -27,6 +27,8 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 		Use: "housekeeping", Short: "Preview housekeeping policy without changing the node",
 	}
 	var inspectRoot, targetID, targetKind string
+	var minimumAgeHours int
+	var keepFreeBytes uint64
 	plan := &cobra.Command{
 		Use: "plan", Short: "Evaluate housekeeping policy (dry run only)",
 		Long: "Evaluate bounded policy and observation metadata from stdin, or inspect one explicitly selected directory with --inspect-root. Native inspection reports logical bytes and filesystem free space. Worktree inspection also reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability, open-handle or producer exclusion. It never authorizes cleanup. No data is deleted.",
@@ -35,12 +37,13 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			var input housekeeping.Input
 			var err error
 			if inspectRoot == "" {
-				if targetID != "" || targetKind != "" {
+				if targetID != "" || targetKind != "" ||
+					cmd.Flags().Changed("minimum-age-hours") || cmd.Flags().Changed("keep-free-bytes") {
 					return housekeeping.ErrInput
 				}
 				input, err = housekeeping.ReadInput(cmd.InOrStdin())
 			} else {
-				input, err = inspectHousekeepingRoot(cmd.Context(), now(), inspectRoot, targetID, targetKind)
+				input, err = inspectHousekeepingRoot(cmd.Context(), now(), inspectRoot, targetID, targetKind, minimumAgeHours, keepFreeBytes)
 			}
 			if err != nil {
 				return err
@@ -61,6 +64,8 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	plan.Flags().StringVar(&inspectRoot, "inspect-root", "", "Explicit absolute directory to inspect (read only)")
 	plan.Flags().StringVar(&targetID, "id", "", "Nonidentifying target alias for --inspect-root")
 	plan.Flags().StringVar(&targetKind, "kind", "", "Housekeeping target kind for --inspect-root")
+	plan.Flags().IntVar(&minimumAgeHours, "minimum-age-hours", 0, "Minimum entry age; 0 uses the default (requires --inspect-root)")
+	plan.Flags().Uint64Var(&keepFreeBytes, "keep-free-bytes", 0, "Only consider cleanup below this free-space threshold; 0 uses the default (requires --inspect-root)")
 	parent.AddCommand(plan)
 	var journalDir string
 	status := &cobra.Command{
@@ -103,7 +108,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 
 func init() { rootCmd.AddCommand(newHousekeepingCommand(time.Now)) }
 
-func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, kind string) (housekeeping.Input, error) {
+func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, kind string, minimumAgeHours int, keepFreeBytes uint64) (housekeeping.Input, error) {
 	if !filepath.IsAbs(path) || id == "" || kind == "" {
 		return housekeeping.Input{}, housekeeping.ErrInput
 	}
@@ -112,7 +117,7 @@ func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, ki
 	default:
 		return housekeeping.Input{}, housekeeping.ErrInput
 	}
-	declaration := housekeeping.Input{Version: 1, Targets: []housekeeping.Target{{ID: id, Kind: kind}}}
+	declaration := housekeeping.Input{Version: 1, Targets: []housekeeping.Target{{ID: id, Kind: kind, MinimumAgeHours: minimumAgeHours, KeepFreeBytes: keepFreeBytes}}}
 	if _, err := housekeeping.Plan(now, declaration); err != nil {
 		return housekeeping.Input{}, err
 	}
@@ -145,5 +150,6 @@ func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, ki
 		observation.WorktreeClean = evidence.Clean
 		observation.FullyPushed = evidence.FullyPushed
 	}
-	return housekeeping.Input{Version: 1, Targets: []housekeeping.Target{{ID: id, Kind: kind, Observation: &observation}}}, nil
+	declaration.Targets[0].Observation = &observation
+	return declaration, nil
 }

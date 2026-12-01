@@ -15,6 +15,11 @@ read-only metadata scan:
 citadel housekeeping plan --inspect-root /absolute/owned/cache --id cache-a --kind go_build_cache
 ```
 
+This form accepts optional `--minimum-age-hours` and `--keep-free-bytes`
+policy values for the selected target. Zero uses the defaults; the flags are
+rejected with stdin metadata input. Both the policy and the inspection remain
+read only.
+
 This mode reports logical file bytes and available bytes on that directory's
 filesystem. It never marks a target as a cleanup candidate because neither
 open-handle nor producer exclusion is proven. It has no default roots, shell
