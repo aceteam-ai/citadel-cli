@@ -45,6 +45,9 @@ type agentProviderDeps struct {
 	headscaleNodeID string
 	baseURL         string
 	deviceConfig    *DeviceConfig
+	// Empty outside the node worker. Doctor observes an existing private
+	// journal only; it never creates one or admits cleanup.
+	housekeepingJournalDir string
 	// agentsProbe backs GET /agent/vendor-agents (aceteam #8993 S2). Nil when the
 	// probe is disabled or not constructed, which leaves VendorAgents unwired so
 	// the endpoint returns 503 rather than a null body.
@@ -70,7 +73,11 @@ func buildAgentProviders(ctx context.Context, d agentProviderDeps) *status.Agent
 			return agentNodeInfo(d.nodeName, d.headscaleNodeID, orgID, startedAt)
 		},
 		Doctor: func() any {
-			return agentDoctor(d.state.Snapshot())
+			report := agentDoctor(d.state.Snapshot())
+			if summary := housekeepingDoctorFromJournal(d.housekeepingJournalDir); summary != nil {
+				report["housekeeping"] = summary
+			}
+			return report
 		},
 		Config: func() any {
 			return agentConfig(d.nodeName, d.baseURL, orgID, d.state.Snapshot().Queues)

@@ -1782,13 +1782,14 @@ func runWork(cmd *cobra.Command, args []string) {
 	// live source — never via the Redis job queue, so they work even when job
 	// consumption is broken.
 	agentProviders := buildAgentProviders(ctx, agentProviderDeps{
-		state:           workerState,
-		source:          source,
-		nodeName:        nodeName,
-		headscaleNodeID: headscaleNodeID,
-		baseURL:         baseURL,
-		deviceConfig:    deviceConfig,
-		agentsProbe:     agentsProbeSvc,
+		state:                  workerState,
+		source:                 source,
+		nodeName:               nodeName,
+		headscaleNodeID:        headscaleNodeID,
+		baseURL:                baseURL,
+		deviceConfig:           deviceConfig,
+		agentsProbe:            agentsProbeSvc,
+		housekeepingJournalDir: housekeepingJournalPath(network.GetNodeConfigDir()),
 	})
 
 	// Start status server if enabled
