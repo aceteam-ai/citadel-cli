@@ -2,7 +2,7 @@
 package sessionsearch
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -22,7 +23,7 @@ import (
 const (
 	maxFiles      = 4096
 	maxSessions   = 4096
-	maxFileBytes  = 16 << 20
+	maxFileBytes  = 64 << 20
 	maxTotalBytes = 128 << 20
 	maxLineBytes  = 1 << 20
 	withheld      = "withheld: possible secret"
@@ -61,21 +62,31 @@ type Report struct {
 	Partial     bool      `json:"partial"`
 	Unavailable []string  `json:"unavailable,omitempty"`
 	Oldest      time.Time `json:"oldest"`
+	Bounds      []string  `json:"bounds,omitempty"`
 }
 type group struct {
 	Hit
 	present, matched bool
+	words            map[string]bool
+	best             map[string]Snippet
+	cohesion         int
+}
+type candidate struct {
+	path, harness, id string
+	history           bool
+	mtime             time.Time
 }
 type search struct {
-	ctx       context.Context
-	opts      Options
-	words     []string
-	root      *os.Root
-	uid       int
-	groups    map[string]*group
-	report    Report
-	files     int
-	remaining int64
+	ctx        context.Context
+	opts       Options
+	words      []string
+	root       *os.Root
+	uid        int
+	groups     map[string]*group
+	report     Report
+	files      int
+	remaining  int64
+	candidates []candidate
 }
 
 // Search reads only fixed harness roots below the supplied owner home. Callers
@@ -99,13 +110,19 @@ func Search(ctx context.Context, home string, uid int, opts Options, panes []lan
 	if err != nil || !owned(info, uid) {
 		return Report{}, ErrUnavailable
 	}
-	s := &search{ctx: ctx, opts: opts, words: strings.Fields(strings.ToLower(opts.Query)), root: root, uid: uid,
+	words := []string{}
+	for _, word := range strings.Fields(strings.ToLower(opts.Query)) {
+		if !slices.Contains(words, word) {
+			words = append(words, word)
+		}
+	}
+	s := &search{ctx: ctx, opts: opts, words: words, root: root, uid: uid,
 		groups: make(map[string]*group), remaining: maxTotalBytes, report: Report{Hits: []Hit{}}}
 	for _, harness := range []string{"claude", "codex"} {
 		if opts.Harness != "" && opts.Harness != harness {
 			continue
 		}
-		s.scan(filepath.Join("."+harness, "history.jsonl"), harness, "", true)
+		s.add(filepath.Join("."+harness, "history.jsonl"), harness, "", true)
 		base := filepath.Join(".claude", "projects")
 		depth := 2
 		if harness == "codex" {
@@ -114,7 +131,27 @@ func Search(ctx context.Context, home string, uid int, opts Options, panes []lan
 		}
 		s.walk(base, harness, depth)
 	}
+	// A busy machine may have many gigabytes of older transcripts. Spend the
+	// fixed byte budget on the newest eligible files first, across both roots.
+	sort.Slice(s.candidates, func(i, j int) bool {
+		a, b := s.candidates[i], s.candidates[j]
+		if a.history != b.history {
+			return !a.history
+		}
+		if a.mtime.Equal(b.mtime) {
+			return a.path < b.path
+		}
+		return a.mtime.After(b.mtime)
+	})
+	for _, file := range s.candidates {
+		if s.remaining <= 0 || s.ctx.Err() != nil {
+			s.bound(file.harness + ": byte budget")
+			break
+		}
+		s.scan(file)
+	}
 	for _, g := range s.groups {
+		g.matched = len(g.words) == len(s.words)
 		if !g.matched && !g.LastActive.IsZero() && g.Title != "" && g.Title != withheld {
 			g.matched = true
 			for _, word := range s.words {
@@ -127,6 +164,39 @@ func Search(ctx context.Context, home string, uid int, opts Options, panes []lan
 		if !g.matched {
 			continue
 		}
+		// Keep the newest evidence for every query word, then fill spare slots
+		// with recent messages. One conversation can distribute words across turns.
+		selected := make([]Snippet, 0, len(g.best)+3)
+		for _, word := range s.words {
+			if snippet, ok := g.best[word]; ok {
+				found := false
+				for _, old := range selected {
+					if old == snippet {
+						found = true
+						break
+					}
+				}
+				if !found {
+					selected = append(selected, snippet)
+				}
+			}
+		}
+		used := make(map[Snippet]int, len(selected))
+		for _, snippet := range selected {
+			used[snippet]++
+		}
+		for _, snippet := range g.Snippets {
+			if len(selected) >= max(3, len(s.words)) {
+				break
+			}
+			if used[snippet] > 0 {
+				used[snippet]--
+				continue
+			}
+			selected = append(selected, snippet)
+		}
+		sort.SliceStable(selected, func(i, j int) bool { return selected[i].Time.After(selected[j].Time) })
+		g.Snippets = selected
 		g.State = "pruned"
 		if s.report.Partial {
 			g.State = "unknown"
@@ -145,6 +215,10 @@ func Search(ctx context.Context, home string, uid int, opts Options, panes []lan
 	}
 	sort.Slice(s.report.Hits, func(i, j int) bool {
 		a, b := s.report.Hits[i], s.report.Hits[j]
+		ga, gb := s.groups[a.Harness+":"+a.ID], s.groups[b.Harness+":"+b.ID]
+		if ga.cohesion != gb.cohesion {
+			return ga.cohesion > gb.cohesion
+		}
 		if a.LastActive.Equal(b.LastActive) {
 			return a.Harness+a.ID < b.Harness+b.ID
 		}
@@ -232,7 +306,7 @@ func (s *search) get(harness, id string) *group {
 		s.report.Partial = true
 		return nil
 	}
-	g := &group{Hit: Hit{ID: id, Harness: harness, Snippets: []Snippet{}}}
+	g := &group{Hit: Hit{ID: id, Harness: harness, Snippets: []Snippet{}}, words: map[string]bool{}, best: map[string]Snippet{}}
 	s.groups[key] = g
 	return g
 }
@@ -253,24 +327,37 @@ func (s *search) record(g *group, kind, text string, at time.Time) {
 		g.Title = safe(text)
 	}
 	lower := strings.ToLower(text)
+	var found []string
 	for _, word := range s.words {
-		if !strings.Contains(lower, word) {
-			return
+		if strings.Contains(lower, word) {
+			found = append(found, word)
+			g.words[word] = true
 		}
 	}
-	g.matched = true
+	if len(found) == 0 {
+		return
+	}
+	if len(found) > g.cohesion {
+		g.cohesion = len(found)
+	}
 	// Centre the snippet on the first search word, then apply the shared guard.
 	output := safe(text)
 	if output != withheld {
 		runes := []rune(text)
-		index := strings.Index(lower, s.words[0])
+		index := strings.Index(lower, found[0])
 		start := len([]rune(text[:min(index, len(text))])) - 80
 		if start < 0 {
 			start = 0
 		}
 		output = safe(string(runes[start:min(start+240, len(runes))]))
 	}
-	g.Snippets = append(g.Snippets, Snippet{kind, output, at})
+	snippet := Snippet{kind, output, at}
+	for _, word := range found {
+		if previous, ok := g.best[word]; !ok || at.After(previous.Time) {
+			g.best[word] = snippet
+		}
+	}
+	g.Snippets = append(g.Snippets, snippet)
 	sort.SliceStable(g.Snippets, func(i, j int) bool { return g.Snippets[i].Time.After(g.Snippets[j].Time) })
 	if len(g.Snippets) > 3 {
 		g.Snippets = g.Snippets[:3]
@@ -285,9 +372,18 @@ func (s *search) unavailable(component string) {
 	}
 	s.report.Unavailable = append(s.report.Unavailable, component)
 }
+func (s *search) bound(reason string) {
+	s.report.Partial = true
+	for _, old := range s.report.Bounds {
+		if old == reason {
+			return
+		}
+	}
+	s.report.Bounds = append(s.report.Bounds, reason)
+}
 func (s *search) walk(path, harness string, depth int) {
-	if s.ctx.Err() != nil || s.files >= maxFiles || s.remaining <= 0 {
-		s.report.Partial = true
+	if s.ctx.Err() != nil || s.files >= maxFiles {
+		s.bound(harness + ": file limit or deadline")
 		return
 	}
 	f, err := openOwned(s.root, path, s.uid, true)
@@ -306,8 +402,8 @@ func (s *search) walk(path, harness string, depth int) {
 	}
 	for _, entry := range entries {
 		s.files++
-		if s.files > maxFiles || s.remaining <= 0 || s.ctx.Err() != nil {
-			s.report.Partial = true
+		if s.files > maxFiles || s.ctx.Err() != nil {
+			s.bound(harness + ": file limit or deadline")
 			return
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
@@ -331,15 +427,11 @@ func (s *search) walk(path, harness string, depth int) {
 			id = match[1]
 		}
 		if uuid.MatchString(id) && strings.HasSuffix(entry.Name(), ".jsonl") {
-			s.scan(child, harness, id, false)
+			s.add(child, harness, id, false)
 		}
 	}
 }
-func (s *search) scan(path, harness, id string, history bool) {
-	if s.ctx.Err() != nil || s.remaining <= 0 {
-		s.report.Partial = true
-		return
-	}
+func (s *search) add(path, harness, id string, history bool) {
 	f, err := openOwned(s.root, path, s.uid, false)
 	if os.IsNotExist(err) {
 		return
@@ -348,27 +440,89 @@ func (s *search) scan(path, harness, id string, history bool) {
 		s.unavailable(harness)
 		return
 	}
+	info, err := f.Stat()
+	f.Close()
+	if err != nil {
+		s.unavailable(harness)
+		return
+	}
+	if !s.opts.Since.IsZero() && info.ModTime().Before(s.opts.Since) {
+		return
+	}
+	s.candidates = append(s.candidates, candidate{path, harness, id, history, info.ModTime()})
+}
+func (s *search) scan(file candidate) {
+	if s.ctx.Err() != nil || s.remaining <= 0 {
+		s.bound(file.harness + ": byte budget or deadline")
+		return
+	}
+	f, err := openOwned(s.root, file.path, s.uid, false)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		s.unavailable(file.harness)
+		return
+	}
 	defer f.Close()
-	if !history {
-		if g := s.get(harness, id); g != nil {
+	if !file.history {
+		if g := s.get(file.harness, file.id); g != nil {
 			g.present = true
 		}
 	}
-	limit := min(int64(maxFileBytes), s.remaining)
-	reader := &io.LimitedReader{R: f, N: limit}
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 65536), maxLineBytes)
-	for scanner.Scan() {
+	info, err := f.Stat()
+	if err != nil {
+		s.unavailable(file.harness)
+		return
+	}
+	limit := min(info.Size(), int64(maxFileBytes), s.remaining)
+	if limit <= 0 {
+		return
+	}
+	start := info.Size() - limit
+	raw := make([]byte, int(limit))
+	n, err := f.ReadAt(raw, start)
+	s.remaining -= int64(n)
+	if err != nil && err != io.EOF {
+		s.unavailable(file.harness)
+		return
+	}
+	raw = raw[:n]
+	end := len(raw)
+	for end > 0 {
 		if s.ctx.Err() != nil {
-			s.report.Partial = true
+			s.bound(file.harness + ": deadline")
 			break
 		}
-		s.line(scanner.Bytes(), harness, id, history)
+		last := bytes.LastIndexByte(raw[:end], '\n')
+		line := raw[last+1 : end]
+		end = last
+		if len(line) == 0 {
+			continue
+		}
+		if last < 0 && start > 0 {
+			break
+		} // first line may be cut by the tail window
+		if len(line) > maxLineBytes {
+			s.unavailable(file.harness)
+			continue
+		}
+		if !file.history && !contentCandidate(line, file.harness) {
+			continue
+		}
+		s.line(line, file.harness, file.id, file.history)
 	}
-	s.remaining -= limit - reader.N
-	if scanner.Err() != nil || reader.N == 0 {
-		s.unavailable(harness)
+	if start > 0 {
+		s.bound(file.harness + ": per-file byte limit")
 	}
+}
+func contentCandidate(line []byte, harness string) bool {
+	if harness == "claude" {
+		return bytes.Contains(line, []byte("assistant")) && bytes.Contains(line, []byte("text")) ||
+			bytes.Contains(line, []byte("custom-title")) || bytes.Contains(line, []byte("agent-name"))
+	}
+	return bytes.Contains(line, []byte("response_item")) && bytes.Contains(line, []byte("text")) ||
+		bytes.Contains(line, []byte("session_meta"))
 }
 
 type entry struct {

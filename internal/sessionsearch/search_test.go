@@ -58,6 +58,43 @@ func TestSessionSearchPromptReplySelection(t *testing.T) {
 		t.Fatal("excluded content searchable")
 	}
 }
+
+func TestSessionSearchWordsAcrossMessages(t *testing.T) {
+	home := t.TempDir()
+	fixture(t, home, ".claude/history.jsonl", `{"display":"alpine topic","sessionId":"`+testID+`","timestamp":1793491200000}`+"\n")
+	fixture(t, home, ".claude/projects/project/"+testID+".jsonl", strings.Join([]string{
+		`{"type":"assistant","timestamp":"2026-11-01T00:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"violet response"}]}}`,
+		`{"type":"assistant","timestamp":"2026-11-01T00:02:00Z","message":{"role":"assistant","content":[{"type":"text","text":"compass response"}]}}`,
+	}, "\n")+"\n")
+	r := find(t, home, Options{Query: "alpine violet compass", Since: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)})
+	if len(r.Hits) != 1 || len(r.Hits[0].Snippets) != 3 {
+		t.Fatalf("cross-message match missing: %+v", r)
+	}
+	for _, word := range []string{"alpine", "violet", "compass"} {
+		covered := false
+		for _, snippet := range r.Hits[0].Snippets {
+			covered = covered || strings.Contains(snippet.Text, word)
+		}
+		if !covered {
+			t.Fatalf("missing snippet for %s: %+v", word, r.Hits[0].Snippets)
+		}
+	}
+}
+
+func TestSessionSearchPrunesOldFilesBeforeBudget(t *testing.T) {
+	home := t.TempDir()
+	old := ".claude/projects/old/" + testOtherID + ".jsonl"
+	fixture(t, home, old, "{malformed}\n")
+	oldTime := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(home, old), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	fixture(t, home, ".claude/projects/new/"+testID+".jsonl", `{"type":"assistant","timestamp":"2026-11-01T00:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"violet response"}]}}`+"\n")
+	r := find(t, home, Options{Query: "violet", Since: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)})
+	if len(r.Hits) != 1 || r.Partial || r.Hits[0].Snippets[0].Kind != "reply" {
+		t.Fatalf("old file consumed coverage or recent reply was missed: %+v", r)
+	}
+}
 func TestSessionSearchCodexAndFilters(t *testing.T) {
 	home := t.TempDir()
 	fixture(t, home, ".codex/history.jsonl", `{"text":"violet prompt","session_id":"`+testID+`","ts":1793491200}`+"\n")
