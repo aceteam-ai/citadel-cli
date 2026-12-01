@@ -33,4 +33,21 @@ func TestReadPolicyRequiresBoundedExplicitRoots(t *testing.T) {
 			t.Fatalf("accepted invalid policy: %q, %v", input[:min(len(input), 100)], err)
 		}
 	}
+	base := t.TempDir()
+	for _, roots := range [][]string{
+		{base, base},
+		{base, filepath.Join(base, "nested")},
+		{filepath.Join(base, "nested"), base},
+	} {
+		data, err := json.Marshal(Policy{Version: 1, Targets: []PolicyTarget{
+			{ID: "first", Kind: "scratch", Root: roots[0]},
+			{ID: "second", Kind: "scratch", Root: roots[1]},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadPolicy(strings.NewReader(string(data))); err != ErrInput {
+			t.Fatalf("accepted overlapping roots: %v", err)
+		}
+	}
 }

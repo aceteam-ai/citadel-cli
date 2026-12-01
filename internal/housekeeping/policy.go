@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"path/filepath"
+	"strings"
 )
 
 const MaxPolicyBytes = 64 << 10
@@ -40,10 +41,17 @@ func ReadPolicy(r io.Reader) (Policy, error) {
 		return Policy{}, ErrInput
 	}
 	input := Input{Version: 1, Targets: make([]Target, 0, len(policy.Targets))}
+	roots := make([]string, 0, len(policy.Targets))
 	for _, target := range policy.Targets {
-		if !filepath.IsAbs(target.Root) {
+		if !filepath.IsAbs(target.Root) || filepath.Clean(target.Root) != target.Root {
 			return Policy{}, ErrInput
 		}
+		for _, prior := range roots {
+			if policyRootsOverlap(prior, target.Root) {
+				return Policy{}, ErrInput
+			}
+		}
+		roots = append(roots, target.Root)
 		input.Targets = append(input.Targets, Target{
 			ID: target.ID, Kind: target.Kind,
 			MinimumAgeHours: target.MinimumAgeHours, KeepFreeBytes: target.KeepFreeBytes,
@@ -53,4 +61,16 @@ func ReadPolicy(r io.Reader) (Policy, error) {
 		return Policy{}, ErrInput
 	}
 	return policy, nil
+}
+
+// Overlapping declarations can count the same bytes twice in one plan. This
+// lexical check does not prove that bind mounts or other aliases are distinct.
+func policyRootsOverlap(a, b string) bool {
+	for _, pair := range [][2]string{{a, b}, {b, a}} {
+		rel, err := filepath.Rel(pair[0], pair[1])
+		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))) {
+			return true
+		}
+	}
+	return false
 }
