@@ -14,6 +14,8 @@ func TestTerminalTransferRefusal(t *testing.T) {
 		{"object_invalid", objectPullRefusal("invalid_url"), "invalid_url"},
 		{"object_size", objectPullRefusal("size_exceeded"), "size_exceeded"},
 		{"object_exists", objectPullRefusal("destination_exists"), "destination_exists"},
+		{"object_space", objectPullRefusal("insufficient_space"), "insufficient_space"},
+		{"object_progress_timeout", objectPullRefusal("progress_timeout"), "progress_timeout"},
 		{"object_permission", objectPullRefusal("files_disabled"), "files_disabled"},
 		{"fetch_invalid", fileFetchRefusal("invalid_capability"), "invalid_capability"},
 		{"fetch_exists", fileFetchRefusal("destination_exists"), "destination_exists"},

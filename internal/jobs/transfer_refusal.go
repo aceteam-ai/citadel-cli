@@ -18,7 +18,7 @@ func TerminalTransferRefusal(err error) (string, bool) {
 		return reason, true
 	}
 	switch reason {
-	case "destination_exists", "size_exceeded", "size_mismatch", "sha256_mismatch", "files_disabled", "untrusted_origin", "redirect_refused":
+	case "destination_exists", "size_exceeded", "size_mismatch", "sha256_mismatch", "files_disabled", "untrusted_origin", "redirect_refused", "insufficient_space", "progress_timeout":
 		return reason, true
 	default:
 		return "", false

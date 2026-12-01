@@ -6,18 +6,22 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/coordinatorfetch"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 )
 
@@ -107,7 +111,7 @@ func TestObjectPullRefusesUnsafeTransferWithoutPartialFile(t *testing.T) {
 		{"redirect_to_http", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Location", "http://example.invalid/object?signature=synthetic-secret")
 			w.WriteHeader(http.StatusFound)
-		}, nil, "transfer_failed"},
+		}, nil, "invalid_url"},
 		{"redirect_to_private", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Location", "https://"+net.IPv4(10, 0, 0, 1).String()+"/object?signature=synthetic-secret")
 			w.WriteHeader(http.StatusFound)
@@ -143,6 +147,47 @@ func TestObjectPullRefusesUnsafeTransferWithoutPartialFile(t *testing.T) {
 				t.Fatalf("partial destination: %v", err)
 			}
 		})
+	}
+}
+
+func TestObjectPullRefusesResolvableHTTPRedirect(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("non-HTTPS redirect was followed")
+	}))
+	defer plain.Close()
+	h, job, _ := objectPullFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", plain.URL+"/object")
+		w.WriteHeader(http.StatusFound)
+	})
+	_, err := h.Execute(JobContext{}, job)
+	if reason, terminal := TerminalTransferRefusal(err); !terminal || reason != "invalid_url" {
+		t.Fatalf("non-HTTPS redirect: %v", err)
+	}
+}
+
+func TestObjectPullProductionIPPolicy(t *testing.T) {
+	for _, literal := range []string{
+		"100.64.0.1",             // carrier-grade NAT
+		"169.254.169.254",        // link-local metadata range
+		"::ffff:169.254.169.254", // mapped IPv4
+		"64:ff9b::a9fe:a9fe",     // NAT64 translation of link-local IPv4
+	} {
+		if coordinatorfetch.PublicIP(netip.MustParseAddr(literal)) {
+			t.Fatalf("protected address accepted: %s", literal)
+		}
+	}
+}
+
+func TestObjectPullRequiresConfiguredNodeQueue(t *testing.T) {
+	h, job, _ := objectPullFixture(t, func(http.ResponseWriter, *http.Request) { t.Error("wrong queue reached HTTP") })
+	h.RequiredQueue = "jobs:v1:shell:org_synthetic:node:synthetic"
+	job.SourceQueue = "jobs:v1:shell:org_synthetic"
+	if _, err := h.Execute(JobContext{}, job); err == nil || !strings.Contains(err.Error(), "invalid_source_queue") {
+		t.Fatalf("shared pool accepted: %v", err)
+	}
+	job.SourceQueue = "jobs:v1:shell:org_synthetic:node:other"
+	if _, err := h.Execute(JobContext{}, job); err == nil || !strings.Contains(err.Error(), "invalid_source_queue") {
+		t.Fatalf("different node accepted: %v", err)
 	}
 }
 
@@ -195,6 +240,54 @@ func TestObjectPullRevokedWhileStreamingDoesNotPublish(t *testing.T) {
 	}
 }
 
+func TestObjectPullPreflightsWorkspaceFreeSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		free uint64
+		err  error
+		want string
+	}{
+		{"insufficient", 3, nil, "insufficient_space"},
+		{"probe_error", 0, errors.New("synthetic probe error"), "free_space_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, job, _ := objectPullFixture(t, func(http.ResponseWriter, *http.Request) { t.Error("preflight reached HTTP") })
+			job.Payload["max_bytes"] = "4"
+			h.freeBytes = func(string) (uint64, error) { return tc.free, tc.err }
+			_, err := h.Execute(JobContext{}, job)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "synthetic probe error") {
+				t.Fatalf("preflight refusal: %v", err)
+			}
+			if _, statErr := os.Lstat(filepath.Join(h.WorkspaceDir, "archive", "original.bin")); !os.IsNotExist(statErr) {
+				t.Fatalf("preflight published destination: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestObjectPullTimeoutScalesWithSize(t *testing.T) {
+	if objectPullTimeout(2<<30) <= objectPullTimeout(1<<20) || objectPullTimeout(2<<30) < 30*time.Minute {
+		t.Fatal("large objects have too short a transfer budget")
+	}
+}
+
+func TestObjectPullTimeoutAfterProgressIsTerminal(t *testing.T) {
+	h, job, _ := objectPullFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "2")
+		_, _ = w.Write([]byte("a"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	h.transferTimeout = 100 * time.Millisecond
+	_, err := h.Execute(JobContext{}, job)
+	if reason, terminal := TerminalTransferRefusal(err); !terminal || reason != "progress_timeout" {
+		t.Fatalf("partial timeout classification: %v, %t", err, terminal)
+	}
+	if _, statErr := os.Lstat(filepath.Join(h.WorkspaceDir, "archive", "original.bin")); !os.IsNotExist(statErr) {
+		t.Fatalf("partial timeout published destination: %v", statErr)
+	}
+}
+
 func TestObjectPullStreamsLargeGeneratedObject(t *testing.T) {
 	const total = 101 << 20
 	chunk := make([]byte, 64<<10)
@@ -211,9 +304,18 @@ func TestObjectPullStreamsLargeGeneratedObject(t *testing.T) {
 	})
 	job.Payload["max_bytes"] = fmt.Sprint(total)
 	job.Payload["expected_size"] = fmt.Sprint(total)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	raw, err := h.Execute(JobContext{}, job)
+	runtime.ReadMemStats(&after)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// A whole-response buffer would allocate at least total bytes. The
+	// transfer should instead allocate only a fixed copy buffer and HTTP/TLS
+	// bookkeeping; keep headroom for CI runtime noise.
+	if after.TotalAlloc-before.TotalAlloc > total/2 {
+		t.Fatalf("transfer allocated %d bytes for a %d-byte object", after.TotalAlloc-before.TotalAlloc, total)
 	}
 	var result struct {
 		Size int64 `json:"size"`

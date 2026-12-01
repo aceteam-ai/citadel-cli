@@ -30,10 +30,13 @@ const objectPullMaxBytes int64 = 2 << 30
 // never includes the URL, destination, response, or transport error in output.
 type ObjectPullHandler struct {
 	WorkspaceDir     string
+	RequiredQueue    string // exact transport-bound per-node queue; empty only in direct tests or pinned storage source
 	Disabled         bool
 	Enabled          func() bool
 	allowIP          func(net.IP, bool) error // test seam; production uses the public-IP policy
 	testTLSConfig    *tls.Config
+	freeBytes        func(string) (uint64, error) // test seam; production probes the workspace filesystem
+	transferTimeout  time.Duration                // test seam; production scales with max_bytes
 	storageOnce      sync.Once
 	storageAvailable bool
 }
@@ -69,6 +72,9 @@ func objectPullURL(raw string) (*url.URL, error) {
 }
 
 func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) {
+	if h.RequiredQueue != "" && (job == nil || job.SourceQueue != h.RequiredQueue) {
+		return nil, objectPullRefusal("invalid_source_queue")
+	}
 	if (h.Enabled != nil && !h.Enabled()) || (h.Enabled == nil && h.Disabled) {
 		return nil, objectPullRefusal("files_disabled")
 	}
@@ -122,8 +128,26 @@ func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, err
 		return nil, objectPullRefusal("staging_unavailable")
 	}
 	defer staging.Close()
+	// The unnamed staging inode is on the workspace filesystem. Check that
+	// filesystem before any request; a configured size bound is an upper bound
+	// on bytes we may write, even when the server omits Content-Length.
+	probe := h.freeBytes
+	if probe == nil {
+		probe = defaultAvailableDiskBytes
+	}
+	available, err := probe(workspace)
+	if err != nil {
+		return nil, objectPullRefusal("free_space_unavailable")
+	}
+	if available < uint64(maxBytes) {
+		return nil, objectPullRefusal("insufficient_space")
+	}
 
-	deadline, cancel := context.WithTimeout(ctx.Context(), 5*time.Minute)
+	timeout := h.transferTimeout
+	if timeout <= 0 {
+		timeout = objectPullTimeout(maxBytes)
+	}
+	deadline, cancel := context.WithTimeout(ctx.Context(), timeout)
 	defer cancel()
 	if ctx.CancelRequested != nil {
 		go func() {
@@ -174,6 +198,10 @@ func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, err
 	}}
 	resp, err := client.Do(req)
 	if err != nil {
+		var refusal *objectPullError
+		if errors.As(err, &refusal) {
+			return nil, refusal
+		}
 		return nil, objectPullRefusal("transfer_failed")
 	}
 	defer resp.Body.Close()
@@ -188,7 +216,13 @@ func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, err
 	}
 	hash := sha256.New()
 	n, err := io.CopyBuffer(io.MultiWriter(staging, hash), io.LimitReader(resp.Body, maxBytes+1), make([]byte, 64<<10))
-	if deadline.Err() != nil || ctx.CancelRequestedNow() {
+	if ctx.CancelRequestedNow() || (deadline.Err() != nil && !errors.Is(deadline.Err(), context.DeadlineExceeded)) {
+		return nil, objectPullRefusal("cancelled_or_timeout")
+	}
+	if deadline.Err() != nil {
+		if n > 0 {
+			return nil, objectPullRefusal("progress_timeout")
+		}
 		return nil, objectPullRefusal("cancelled_or_timeout")
 	}
 	if err != nil {
@@ -207,6 +241,9 @@ func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, err
 		return nil, objectPullRefusal("files_disabled")
 	}
 	if deadline.Err() != nil || ctx.CancelRequestedNow() {
+		if errors.Is(deadline.Err(), context.DeadlineExceeded) && !ctx.CancelRequestedNow() {
+			return nil, objectPullRefusal("progress_timeout")
+		}
 		return nil, objectPullRefusal("cancelled_or_timeout")
 	}
 	sum := hash.Sum(nil)
@@ -226,3 +263,11 @@ func (*ObjectPullHandler) Capabilities() JobCapabilities {
 }
 
 var _ JobHandler = (*ObjectPullHandler)(nil)
+
+// Budget at least one MiB/s plus setup time, capped for a two-GiB object.
+// A timeout after any bytes have arrived is terminal: restarting would
+// redownload the entire object from byte zero.
+func objectPullTimeout(maxBytes int64) time.Duration {
+	seconds := (maxBytes + (1 << 20) - 1) / (1 << 20)
+	return 5*time.Minute + time.Duration(seconds)*time.Second
+}
