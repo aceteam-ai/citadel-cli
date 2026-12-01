@@ -10,9 +10,13 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 	"github.com/spf13/pflag"
 )
@@ -75,6 +79,113 @@ func TestStorageProfileHandlerAllowlist(t *testing.T) {
 	got = runner.SupportedJobTypes()
 	if !reflect.DeepEqual(got, []string{worker.JobTypeResourceSnapshot}) {
 		t.Fatalf("jobs after file revocation = %v", got)
+	}
+}
+
+type storageCancelSource struct {
+	cancelled atomic.Bool
+	delivered bool
+	acked     chan struct{}
+}
+
+func (*storageCancelSource) Name() string                                   { return "synthetic" }
+func (*storageCancelSource) Connect(context.Context) error                  { return nil }
+func (*storageCancelSource) Close() error                                   { return nil }
+func (*storageCancelSource) Nack(context.Context, *worker.Job, error) error { return nil }
+func (*storageCancelSource) Fail(context.Context, *worker.Job, error, map[string]any) error {
+	return nil
+}
+func (s *storageCancelSource) Ack(context.Context, *worker.Job) error {
+	close(s.acked)
+	return nil
+}
+func (s *storageCancelSource) IsJobCancelled(context.Context, string) bool {
+	return s.cancelled.Load()
+}
+func (s *storageCancelSource) Next(ctx context.Context) (*worker.Job, error) {
+	if !s.delivered {
+		s.delivered = true
+		return &worker.Job{ID: "synthetic-transfer", Type: worker.JobTypeObjectPull}, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type storageCancelProbe struct {
+	started chan struct{}
+	stopped chan struct{}
+}
+
+func (*storageCancelProbe) Capabilities() jobs.JobCapabilities {
+	return jobs.JobCapabilities{CooperativeCancel: true}
+}
+func (h *storageCancelProbe) Execute(ctx jobs.JobContext, _ *nexus.Job) ([]byte, error) {
+	close(h.started)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if ctx.CancelRequestedNow() {
+			close(h.stopped)
+			return []byte(`{}`), nil
+		}
+		select {
+		case <-ctx.Context().Done():
+			return nil, ctx.Context().Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestStorageProfileRunnerCancelsInFlightObjectPull(t *testing.T) {
+	state := t.TempDir()
+	p := config.DefaultPermissions()
+	p.Files = true
+	if err := config.SavePermissions(state, p); err != nil {
+		t.Fatal(err)
+	}
+	probe := &storageCancelProbe{started: make(chan struct{}), stopped: make(chan struct{})}
+	inner := worker.NewLegacyHandlerAdapter(worker.JobTypeObjectPull, probe)
+	gate := storageFileGate{inner: inner, dir: state, typeName: worker.JobTypeObjectPull}
+	if caps, ok := gate.DeclaredCapabilities(worker.JobTypeObjectPull); !ok || !caps.CooperativeCancel {
+		t.Fatalf("OBJECT_PULL declaration = %+v, %v", caps, ok)
+	}
+	if _, ok := gate.DeclaredCapabilities(worker.JobTypeFileList); ok {
+		t.Fatal("wrapper claimed another job type")
+	}
+	source := &storageCancelSource{acked: make(chan struct{})}
+	runner := worker.NewRunner(source, []worker.JobHandler{gate}, worker.RunnerConfig{WorkerID: "synthetic"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- runner.Run(ctx) }()
+	select {
+	case <-probe.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OBJECT_PULL did not start")
+	}
+	source.cancelled.Store(true)
+	select {
+	case <-probe.stopped:
+	case <-time.After(4 * time.Second):
+		t.Fatal("in-flight OBJECT_PULL did not observe cooperative cancellation")
+	}
+	select {
+	case <-source.acked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled OBJECT_PULL was not acknowledged")
+	}
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("storage runner did not stop")
+	}
+	p.Files = false
+	if err := config.SavePermissions(state, p); err != nil {
+		t.Fatal(err)
+	}
+	if caps, ok := gate.DeclaredCapabilities(worker.JobTypeObjectPull); !ok || !caps.CooperativeCancel {
+		t.Fatal("permission revocation hid the static cancellation declaration")
 	}
 }
 
