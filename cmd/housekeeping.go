@@ -31,7 +31,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	var keepFreeBytes uint64
 	plan := &cobra.Command{
 		Use: "plan", Short: "Evaluate housekeeping policy (dry run only)",
-		Long: "Evaluate bounded observation metadata from stdin, inspect one explicitly selected directory with --inspect-root, or inspect explicit roots from a bounded JSON --policy-file. Native inspection reports logical bytes and filesystem free space. Worktree inspection also reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability, open-handle or producer exclusion. It never authorizes cleanup. No data is deleted.",
+		Long: "Evaluate bounded observation metadata from stdin, inspect one explicitly selected directory with --inspect-root, or inspect explicit roots from a bounded JSON --policy-file. Native inspection reports logical bytes and filesystem free space. On Linux it can also report a positively observed open handle; a scan without one remains unknown. Worktree inspection reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability or producer exclusion. It never authorizes cleanup. No data is deleted.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var input housekeeping.Input
@@ -168,8 +168,13 @@ func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, ki
 	if err != nil {
 		return housekeeping.Input{}, err
 	}
+	// Our inspection descriptor must not count as a held target handle.
+	if err := root.Close(); err != nil {
+		return housekeeping.Input{}, housekeeping.ErrTreeRead
+	}
 	observation := tree.Observation(now)
 	observation.AvailableBytes = &free
+	observation.OpenHandles = housekeeping.ObserveOpenHandles(ctx, path)
 	if kind == "worktree" {
 		evidence, err := housekeeping.InspectWorktree(ctx, path)
 		if err != nil {
