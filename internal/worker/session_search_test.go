@@ -131,3 +131,18 @@ func TestSessionSearchIdentityRefusals(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionSearchSourcePrecedesIdentity(t *testing.T) {
+	h := NewSessionSearchHandler(SessionSearchConfig{
+		OrgID: "org", NodeID: "node",
+		Enabled: func() bool { t.Fatal("read switch before source gate"); return false },
+		Search: func(context.Context, sessionsearch.Options) (sessionsearch.Report, error) {
+			t.Fatal("searched before source gate")
+			return sessionsearch.Report{}, nil
+		},
+	})
+	result, err := h.Execute(context.Background(), &Job{Type: JobTypeSessionSearch, Source: "redis", SourceQueue: "jobs:v1:shell:org_org", Payload: nil}, nil)
+	if err != nil || result.Output["code"] != "wrong_source" {
+		t.Fatalf("source result = %+v, err = %v", result, err)
+	}
+}
