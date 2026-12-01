@@ -54,24 +54,29 @@ type Observation struct {
 	ObservedAt     time.Time `json:"observed_at"`
 	NewestEntryAt  time.Time `json:"newest_entry_at"`
 	EstimatedBytes uint64    `json:"estimated_bytes"`
-	AvailableBytes *uint64   `json:"available_bytes"`
-	OpenHandles    State     `json:"open_handles"`
-	InUse          State     `json:"in_use"`
-	WorktreeClean  State     `json:"worktree_clean,omitempty"`
-	FullyPushed    State     `json:"fully_pushed,omitempty"`
+	// Optional advisory counts. They never establish handle or producer safety.
+	AgeEligibleFiles *uint64 `json:"age_eligible_files,omitempty"`
+	AgeEligibleBytes *uint64 `json:"age_eligible_bytes,omitempty"`
+	AvailableBytes   *uint64 `json:"available_bytes"`
+	OpenHandles      State   `json:"open_handles"`
+	InUse            State   `json:"in_use"`
+	WorktreeClean    State   `json:"worktree_clean,omitempty"`
+	FullyPushed      State   `json:"fully_pushed,omitempty"`
 }
 
 type TargetReceipt struct {
-	ID              string  `json:"id"`
-	Kind            string  `json:"kind"`
-	Decision        string  `json:"decision"`
-	Reason          string  `json:"reason"`
-	EstimatedBytes  uint64  `json:"estimated_bytes"`
-	AvailableBytes  *uint64 `json:"available_bytes,omitempty"`
-	WorktreeClean   State   `json:"worktree_clean,omitempty"`
-	FullyPushed     State   `json:"fully_pushed,omitempty"`
-	KeepFreeBytes   uint64  `json:"keep_free_bytes"`
-	MinimumAgeHours int     `json:"minimum_age_hours"`
+	ID               string  `json:"id"`
+	Kind             string  `json:"kind"`
+	Decision         string  `json:"decision"`
+	Reason           string  `json:"reason"`
+	EstimatedBytes   uint64  `json:"estimated_bytes"`
+	AgeEligibleFiles *uint64 `json:"age_eligible_files,omitempty"`
+	AgeEligibleBytes *uint64 `json:"age_eligible_bytes,omitempty"`
+	AvailableBytes   *uint64 `json:"available_bytes,omitempty"`
+	WorktreeClean    State   `json:"worktree_clean,omitempty"`
+	FullyPushed      State   `json:"fully_pushed,omitempty"`
+	KeepFreeBytes    uint64  `json:"keep_free_bytes"`
+	MinimumAgeHours  int     `json:"minimum_age_hours"`
 }
 
 type Receipt struct {
@@ -128,8 +133,13 @@ func validate(input Input) error {
 				return ErrInput
 			}
 		}
-		if o := t.Observation; o != nil && (!validState(o.OpenHandles) || !validState(o.InUse) || !validState(o.WorktreeClean) || !validState(o.FullyPushed)) {
-			return ErrInput
+		if o := t.Observation; o != nil {
+			if !validState(o.OpenHandles) || !validState(o.InUse) || !validState(o.WorktreeClean) || !validState(o.FullyPushed) ||
+				(o.AgeEligibleFiles == nil) != (o.AgeEligibleBytes == nil) ||
+				(o.AgeEligibleBytes != nil && *o.AgeEligibleBytes > o.EstimatedBytes) ||
+				(o.AgeEligibleFiles != nil && *o.AgeEligibleFiles == 0 && *o.AgeEligibleBytes != 0) {
+				return ErrInput
+			}
 		}
 	}
 	return nil
@@ -155,6 +165,10 @@ func Plan(now time.Time, input Input) (Receipt, error) {
 		row.Reason = skipReason(now, t, age, free)
 		if t.Observation != nil {
 			row.EstimatedBytes = t.Observation.EstimatedBytes
+			if t.Observation.AgeEligibleFiles != nil {
+				files, bytes := *t.Observation.AgeEligibleFiles, *t.Observation.AgeEligibleBytes
+				row.AgeEligibleFiles, row.AgeEligibleBytes = &files, &bytes
+			}
 			if t.Kind == "worktree" {
 				row.WorktreeClean = t.Observation.WorktreeClean
 				row.FullyPushed = t.Observation.FullyPushed

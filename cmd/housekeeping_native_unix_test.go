@@ -50,6 +50,47 @@ func TestHousekeepingPlanExplicitRootIsAdvisory(t *testing.T) {
 	}
 }
 
+func TestHousekeepingPlanReportsOldFilesWithinActiveRoot(t *testing.T) {
+	root := t.TempDir()
+	oldFile, newFile := filepath.Join(root, "old"), filepath.Join(root, "new")
+	if err := os.WriteFile(oldFile, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newFile, []byte("fresh"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2030, 1, 2, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-24 * time.Hour)
+	if err := os.Chtimes(oldFile, cutoff, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newFile, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(root, now, now); err != nil {
+		t.Fatal(err)
+	}
+	command := newHousekeepingCommand(func() time.Time { return now })
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"plan", "--inspect-root", root, "--id", "fixture-cache", "--kind", "scratch", "--minimum-age-hours", "24"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var receipt housekeeping.Receipt
+	if err := json.Unmarshal(output.Bytes(), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if len(receipt.Targets) != 1 || receipt.Targets[0].EstimatedBytes != 12 ||
+		receipt.Targets[0].AgeEligibleFiles == nil || *receipt.Targets[0].AgeEligibleFiles != 1 ||
+		receipt.Targets[0].AgeEligibleBytes == nil || *receipt.Targets[0].AgeEligibleBytes != 7 ||
+		receipt.DeletionEnabled || receipt.FreedBytes != 0 || receipt.Targets[0].Decision != "skip" ||
+		strings.Contains(output.String(), root) {
+		t.Fatalf("unsafe age plan: %+v", receipt)
+	}
+}
+
 func TestHousekeepingPlanPolicyFileIsBoundedAndAdvisory(t *testing.T) {
 	base := t.TempDir()
 	first, second := filepath.Join(base, "cache-a"), filepath.Join(base, "cache-b")

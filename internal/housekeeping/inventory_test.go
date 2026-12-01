@@ -42,6 +42,45 @@ func TestInspectTreeCountsMetadataWithoutCleanupAuthority(t *testing.T) {
 	}
 }
 
+func TestInspectAgedTreeCountsOldFilesInActiveRoot(t *testing.T) {
+	dir := t.TempDir()
+	oldFile := filepath.Join(dir, "old")
+	newFile := filepath.Join(dir, "new")
+	for path, contents := range map[string]string{oldFile: "fixture", newFile: "fresh"} {
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cutoff := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(oldFile, cutoff, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newFile, cutoff.Add(time.Hour), cutoff.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dir, cutoff.Add(time.Hour), cutoff.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	root := openFixtureRoot(t, dir)
+	limits := TreeLimits{MaxEntries: 2, MaxDepth: 1}
+	got, err := InspectAgedTree(context.Background(), root, limits, cutoff)
+	if err != nil || got.RegularFiles != 2 || got.LogicalBytes != 12 ||
+		got.AgedFiles == nil || *got.AgedFiles != 1 || got.AgedBytes == nil || *got.AgedBytes != 7 ||
+		!got.NewestEntryAt.Equal(cutoff.Add(time.Hour)) {
+		t.Fatalf("old file hidden by active root: %+v %v", got, err)
+	}
+	plain, err := InspectTree(context.Background(), root, limits)
+	if err != nil || plain.AgedFiles != nil || plain.AgedBytes != nil {
+		t.Fatalf("plain inventory claimed age evidence: %+v %v", plain, err)
+	}
+	if got, err := InspectAgedTree(context.Background(), root, limits, time.Time{}); err != ErrTreeInput || got != (TreeInventory{}) {
+		t.Fatalf("accepted missing cutoff: %+v %v", got, err)
+	}
+	if got, err := InspectAgedTree(context.Background(), root, TreeLimits{MaxEntries: 1, MaxDepth: 1}, cutoff); err != ErrTreeLimit || got != (TreeInventory{}) {
+		t.Fatalf("partial age counts escaped: %+v %v", got, err)
+	}
+}
+
 func TestInspectTreeRefusesPartialInventory(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"a", "b"} {

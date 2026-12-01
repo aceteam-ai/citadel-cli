@@ -37,6 +37,36 @@ func TestPlanIsAdvisoryAndNeverReportsFreedBytes(t *testing.T) {
 	}
 }
 
+func TestPlanReportsAgeEvidenceWithoutGrantingCleanup(t *testing.T) {
+	now, input := fixture(t)
+	files, bytes := uint64(1), uint64(1024)
+	input.Targets[0].Observation.AgeEligibleFiles = &files
+	input.Targets[0].Observation.AgeEligibleBytes = &bytes
+	receipt, err := Plan(now, input)
+	if err != nil || receipt.DeletionEnabled || receipt.FreedBytes != 0 ||
+		receipt.Targets[0].AgeEligibleFiles == nil || *receipt.Targets[0].AgeEligibleFiles != 1 ||
+		receipt.Targets[0].AgeEligibleBytes == nil || *receipt.Targets[0].AgeEligibleBytes != 1024 {
+		t.Fatalf("age evidence lost or promoted to cleanup authority: %+v %v", receipt, err)
+	}
+	bytes = 2048
+	if *receipt.Targets[0].AgeEligibleBytes != 1024 {
+		t.Fatal("receipt retained caller-owned age count")
+	}
+	for _, edit := range []func(*Observation){
+		func(o *Observation) { o.AgeEligibleFiles = nil },
+		func(o *Observation) { high := o.EstimatedBytes + 1; o.AgeEligibleBytes = &high },
+		func(o *Observation) { zero := uint64(0); o.AgeEligibleFiles = &zero },
+	} {
+		_, invalid := fixture(t)
+		invalid.Targets[0].Observation.AgeEligibleFiles = &files
+		invalid.Targets[0].Observation.AgeEligibleBytes = &bytes
+		edit(invalid.Targets[0].Observation)
+		if _, err := Plan(now, invalid); err != ErrInput {
+			t.Fatal("inconsistent age evidence accepted")
+		}
+	}
+}
+
 func TestPlanRefusesUnsafeOrUnknownObservations(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string

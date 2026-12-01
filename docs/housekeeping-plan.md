@@ -20,8 +20,13 @@ policy values for the selected target. Zero uses the defaults; the flags are
 rejected with stdin metadata input. Both the policy and the inspection remain
 read only.
 
-This mode reports logical file bytes and available bytes on that directory's
-filesystem. It never marks a target as a cleanup candidate because neither
+This mode reports total logical file bytes, `age_eligible_files` and
+`age_eligible_bytes` for regular files whose modification time is at or before
+the configured age cutoff, and available bytes on that directory's filesystem.
+A newer file or directory does not hide older file counts. These age counts
+are estimates, not proof of inactivity or reclaimable allocation. The plan
+still uses the newest entry time for its whole-target age decision. It never
+marks a target as a cleanup candidate because neither
 open-handle nor producer exclusion is proven. It has no default roots, shell
 commands, deletion, timer installation, persistent receipt store or remote
 trigger. No node configuration or ordinary agent startup is needed. Profile

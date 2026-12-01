@@ -156,7 +156,11 @@ func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, ki
 	defer root.Close()
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	tree, err := housekeeping.InspectTree(ctx, root, housekeeping.TreeLimits{MaxEntries: 100000, MaxDepth: 32})
+	age := minimumAgeHours
+	if age == 0 {
+		age = housekeeping.DefaultMinimumAgeHours
+	}
+	tree, err := housekeeping.InspectAgedTree(ctx, root, housekeeping.TreeLimits{MaxEntries: 100000, MaxDepth: 32}, now.Add(-time.Duration(age)*time.Hour))
 	if err != nil {
 		return housekeeping.Input{}, err
 	}
