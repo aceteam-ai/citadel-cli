@@ -239,6 +239,17 @@ deletion permit. The check neither contacts a remote nor inspects open handles,
 ownership, age, producer activity or mount boundaries. There is no CLI or
 cleanup caller; native worktree deletion remains unfinished.
 
+## Read-only free-space measurement
+
+`AvailableSpace` reads unprivileged available bytes from the filesystem that
+contains an explicitly opened `os.Root` on Linux or macOS. It uses the open
+directory descriptor, returns a generic error for read failure or overflow,
+and does not expose mount names. Other platforms refuse. There is no default
+target discovery, CLI, timer or cleanup caller. A future native adapter must
+measure each actual target filesystem, establish root ownership and exclusions,
+and remeasure at execution time. This reading alone cannot establish a cleanup
+candidate or be substituted for open-handle and producer checks.
+
 ## Tests
 
 `go test -race ./internal/housekeeping` exercises policy, unknown/unsafe input,
