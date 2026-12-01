@@ -26,17 +26,23 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	parent := &cobra.Command{
 		Use: "housekeeping", Short: "Preview housekeeping policy without changing the node",
 	}
-	var inspectRoot, targetID, targetKind string
+	var inspectRoot, targetID, targetKind, policyFile string
 	var minimumAgeHours int
 	var keepFreeBytes uint64
 	plan := &cobra.Command{
 		Use: "plan", Short: "Evaluate housekeeping policy (dry run only)",
-		Long: "Evaluate bounded policy and observation metadata from stdin, or inspect one explicitly selected directory with --inspect-root. Native inspection reports logical bytes and filesystem free space. Worktree inspection also reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability, open-handle or producer exclusion. It never authorizes cleanup. No data is deleted.",
+		Long: "Evaluate bounded observation metadata from stdin, inspect one explicitly selected directory with --inspect-root, or inspect explicit roots from a bounded JSON --policy-file. Native inspection reports logical bytes and filesystem free space. Worktree inspection also reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability, open-handle or producer exclusion. It never authorizes cleanup. No data is deleted.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var input housekeeping.Input
 			var err error
-			if inspectRoot == "" {
+			if policyFile != "" {
+				if inspectRoot != "" || targetID != "" || targetKind != "" ||
+					cmd.Flags().Changed("minimum-age-hours") || cmd.Flags().Changed("keep-free-bytes") {
+					return housekeeping.ErrInput
+				}
+				input, err = inspectHousekeepingPolicy(cmd.Context(), now(), policyFile)
+			} else if inspectRoot == "" {
 				if targetID != "" || targetKind != "" ||
 					cmd.Flags().Changed("minimum-age-hours") || cmd.Flags().Changed("keep-free-bytes") {
 					return housekeeping.ErrInput
@@ -54,6 +60,8 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 			}
 			if inspectRoot != "" {
 				receipt.Source = "explicit_root_metadata_only"
+			} else if policyFile != "" {
+				receipt.Source = "explicit_policy_roots_metadata_only"
 			}
 			if err := json.NewEncoder(cmd.OutOrStdout()).Encode(receipt); err != nil {
 				return errors.New("housekeeping_output_failed")
@@ -62,6 +70,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 		},
 	}
 	plan.Flags().StringVar(&inspectRoot, "inspect-root", "", "Explicit absolute directory to inspect (read only)")
+	plan.Flags().StringVar(&policyFile, "policy-file", "", "Explicit JSON policy file listing bounded roots (read only)")
 	plan.Flags().StringVar(&targetID, "id", "", "Nonidentifying target alias for --inspect-root")
 	plan.Flags().StringVar(&targetKind, "kind", "", "Housekeeping target kind for --inspect-root")
 	plan.Flags().IntVar(&minimumAgeHours, "minimum-age-hours", 0, "Minimum entry age; 0 uses the default (requires --inspect-root)")
@@ -167,4 +176,34 @@ func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, ki
 	}
 	declaration.Targets[0].Observation = &observation
 	return declaration, nil
+}
+
+func inspectHousekeepingPolicy(parent context.Context, now time.Time, path string) (housekeeping.Input, error) {
+	if !filepath.IsAbs(path) {
+		return housekeeping.Input{}, housekeeping.ErrInput
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return housekeeping.Input{}, housekeeping.ErrInput
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return housekeeping.Input{}, housekeeping.ErrInput
+	}
+	defer file.Close()
+	policy, err := housekeeping.ReadPolicy(file)
+	if err != nil {
+		return housekeeping.Input{}, err
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	input := housekeeping.Input{Version: 1, Targets: make([]housekeeping.Target, 0, len(policy.Targets))}
+	for _, target := range policy.Targets {
+		one, err := inspectHousekeepingRoot(ctx, now, target.Root, target.ID, target.Kind, target.MinimumAgeHours, target.KeepFreeBytes)
+		if err != nil {
+			return housekeeping.Input{}, err
+		}
+		input.Targets = append(input.Targets, one.Targets[0])
+	}
+	return input, nil
 }

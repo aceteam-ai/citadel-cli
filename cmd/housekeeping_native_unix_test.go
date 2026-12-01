@@ -50,6 +50,81 @@ func TestHousekeepingPlanExplicitRootIsAdvisory(t *testing.T) {
 	}
 }
 
+func TestHousekeepingPlanPolicyFileIsBoundedAndAdvisory(t *testing.T) {
+	base := t.TempDir()
+	first, second := filepath.Join(base, "cache-a"), filepath.Join(base, "cache-b")
+	for _, root := range []string{first, second} {
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "entry"), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policyPath := filepath.Join(base, "policy.json")
+	policy, err := json.Marshal(housekeeping.Policy{Version: 1, Targets: []housekeeping.PolicyTarget{
+		{ID: "cache-a", Kind: "scratch", Root: first, MinimumAgeHours: 24, KeepFreeBytes: 1099511627776},
+		{ID: "cache-b", Kind: "uv_cache", Root: second, MinimumAgeHours: 48, KeepFreeBytes: 1099511627776},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, policy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := newHousekeepingCommand(time.Now)
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"plan", "--policy-file", policyPath})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var receipt housekeeping.Receipt
+	if err := json.Unmarshal(output.Bytes(), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Source != "explicit_policy_roots_metadata_only" || len(receipt.Targets) != 2 ||
+		receipt.DeletionEnabled || receipt.FreedBytes != 0 ||
+		receipt.Targets[0].EstimatedBytes != 7 || receipt.Targets[1].EstimatedBytes != 7 ||
+		receipt.Targets[0].MinimumAgeHours != 24 || receipt.Targets[1].MinimumAgeHours != 48 ||
+		strings.Contains(output.String(), base) {
+		t.Fatalf("unsafe policy plan: %+v", receipt)
+	}
+	for _, root := range []string{first, second} {
+		content, err := os.ReadFile(filepath.Join(root, "entry"))
+		if err != nil || string(content) != "fixture" {
+			t.Fatal("policy plan changed its fixture")
+		}
+	}
+	command = newHousekeepingCommand(time.Now)
+	command.SetOut(new(bytes.Buffer))
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"plan", "--policy-file", policyPath, "--inspect-root", first})
+	if err := command.Execute(); err != housekeeping.ErrInput {
+		t.Fatalf("accepted conflicting roots: %v", err)
+	}
+	brokenPath := filepath.Join(base, "broken.json")
+	broken, err := json.Marshal(housekeeping.Policy{Version: 1, Targets: []housekeeping.PolicyTarget{
+		{ID: "valid", Kind: "scratch", Root: first},
+		{ID: "missing", Kind: "scratch", Root: filepath.Join(base, "absent")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(brokenPath, broken, 0600); err != nil {
+		t.Fatal(err)
+	}
+	command = newHousekeepingCommand(time.Now)
+	output.Reset()
+	command.SetOut(&output)
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"plan", "--policy-file", brokenPath})
+	if err := command.Execute(); err != housekeeping.ErrTreeRead || output.Len() != 0 {
+		t.Fatalf("partial policy plan escaped: %v, %q", err, output.String())
+	}
+}
+
 func TestHousekeepingPlanExplicitRootRefusesInvalidPathsAndKinds(t *testing.T) {
 	root := t.TempDir()
 	link := filepath.Join(t.TempDir(), "linked-root")
