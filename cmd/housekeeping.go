@@ -250,11 +250,15 @@ func inspectHousekeepingPolicy(parent context.Context, now time.Time, path strin
 	if err != nil || !info.Mode().IsRegular() {
 		return housekeeping.Input{}, housekeeping.ErrInput
 	}
-	file, err := os.Open(path)
+	file, err := openHousekeepingPolicy(path)
 	if err != nil {
 		return housekeeping.Input{}, housekeeping.ErrInput
 	}
 	defer file.Close()
+	opened, statErr := file.Stat()
+	if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return housekeeping.Input{}, housekeeping.ErrInput
+	}
 	policy, err := housekeeping.ReadPolicy(file)
 	if err != nil {
 		return housekeeping.Input{}, err

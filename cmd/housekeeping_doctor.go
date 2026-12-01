@@ -46,7 +46,7 @@ func housekeepingDoctorFromPolicy(path string) *housekeepingPolicyDoctorStatus {
 	if err != nil || !info.Mode().IsRegular() {
 		return &housekeepingPolicyDoctorStatus{State: "unavailable"}
 	}
-	file, err := os.Open(path)
+	file, err := openHousekeepingPolicy(path)
 	if err != nil {
 		return &housekeepingPolicyDoctorStatus{State: "unavailable"}
 	}
