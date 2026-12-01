@@ -3,10 +3,14 @@
 package housekeeping
 
 import (
+	"bufio"
 	"context"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestObserveOpenHandlesIsPositiveEvidenceOnly(t *testing.T) {
@@ -51,4 +55,45 @@ func TestObserveOpenHandlesInvalidInputRemainsUnknown(t *testing.T) {
 			t.Fatalf("invalid input: got %q, want unknown", got)
 		}
 	}
+}
+
+func TestObserveOpenHandlesSeesProcessWorkingDirectory(t *testing.T) {
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHousekeepingCWDHelper$")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "CITADEL_HOUSEKEEPING_CWD_HELPER=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("fixture child: %v", err)
+		}
+	}()
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		t.Fatalf("fixture child did not start: %v", err)
+	}
+	if got := ObserveOpenHandles(ctx, root); got != Yes {
+		t.Fatalf("active cwd: got %q, want yes", got)
+	}
+}
+
+func TestHousekeepingCWDHelper(t *testing.T) {
+	if os.Getenv("CITADEL_HOUSEKEEPING_CWD_HELPER") != "1" {
+		return
+	}
+	_, _ = os.Stdout.WriteString("ready\n")
+	_, _ = io.Copy(io.Discard, os.Stdin)
 }

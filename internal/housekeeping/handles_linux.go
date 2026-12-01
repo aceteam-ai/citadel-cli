@@ -48,6 +48,12 @@ func ObserveOpenHandles(ctx context.Context, path string) State {
 		if !decimalProcessID(name) {
 			continue
 		}
+		// A process can be using a worktree as its cwd without retaining a
+		// descriptor beneath it. This is positive evidence only: an unreadable
+		// or changing /proc link never establishes that the root is idle.
+		if processLinkWithinRoot(filepath.Join("/proc", name, "cwd"), root) {
+			return Yes
+		}
 		if observeProcessFDs(ctx, filepath.Join("/proc", name, "fd"), root, &budget) {
 			return Yes
 		}
@@ -89,15 +95,19 @@ func observeProcessFDs(ctx context.Context, dir, root string, budget *int) bool 
 		if !decimalProcessID(name) {
 			continue
 		}
-		link, err := os.Readlink(filepath.Join(dir, name))
-		if err != nil || !filepath.IsAbs(link) {
-			continue
-		}
-		rel, err := filepath.Rel(root, link)
-		if err == nil && (rel == "." || (rel != ".." && !filepath.IsAbs(rel) &&
-			!strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+		if processLinkWithinRoot(filepath.Join(dir, name), root) {
 			return true
 		}
 	}
 	return false
+}
+
+func processLinkWithinRoot(path, root string) bool {
+	link, err := os.Readlink(path)
+	if err != nil || !filepath.IsAbs(link) {
+		return false
+	}
+	rel, err := filepath.Rel(root, link)
+	return err == nil && (rel == "." || (rel != ".." && !filepath.IsAbs(rel) &&
+		!strings.HasPrefix(rel, ".."+string(filepath.Separator))))
 }
