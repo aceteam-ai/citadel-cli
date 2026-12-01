@@ -1,12 +1,21 @@
 package housekeeping
 
 import (
+	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestReadPolicyRequiresBoundedExplicitRoots(t *testing.T) {
-	valid := `{"version":1,"targets":[{"id":"cache","kind":"scratch","root":"/fixture/cache","minimum_age_hours":24,"keep_free_bytes":100}]}`
+	data, err := json.Marshal(Policy{Version: 1, Targets: []PolicyTarget{{
+		ID: "cache", Kind: "scratch", Root: filepath.Join(t.TempDir(), "cache"),
+		MinimumAgeHours: 24, KeepFreeBytes: 100,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := string(data)
 	policy, err := ReadPolicy(strings.NewReader(valid))
 	if err != nil || len(policy.Targets) != 1 || policy.Targets[0].MinimumAgeHours != 24 {
 		t.Fatalf("valid policy refused: %+v, %v", policy, err)
