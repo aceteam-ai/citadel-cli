@@ -73,6 +73,51 @@ func TestFileFetchJobDiagnosticsOmitCredentials(t *testing.T) {
 	}
 }
 
+func TestObjectPullJobDiagnosticsOmitURL(t *testing.T) {
+	privateURL := "https://example.invalid/object?signature=synthetic-secret"
+	payload := map[string]any{"url": privateURL, "dest_path": "archive/original.bin"}
+	raw, _ := json.Marshal(payload)
+	for _, job := range []any{
+		&Job{Type: JobTypeObjectPull, Payload: payload, RawPayload: raw},
+		&redisclient.Job{Type: JobTypeObjectPull, Payload: payload, RawPayload: raw, RawData: map[string]any{"payload": string(raw)}},
+		&redisapi.Job{Type: JobTypeObjectPull, Payload: payload, RawPayload: raw, RawData: map[string]any{"payload": string(raw)}},
+	} {
+		encoded, err := json.Marshal(job)
+		if err != nil || strings.Contains(string(encoded), privateURL) {
+			t.Fatal("retained job envelope contains URL")
+		}
+		for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+			if strings.Contains(fmt.Sprintf(format, job), privateURL) {
+				t.Fatal("job diagnostic contains URL")
+			}
+		}
+	}
+}
+
+func TestObjectPullAckRemovesPrivateStreamEntry(t *testing.T) {
+	raw, url := fileFetchDisposableRedis(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	queue := "jobs:v1:privacy:node:fixture"
+	source := NewRedisSource(RedisSourceConfig{URL: url, QueueName: queue, ConsumerGroup: "workers", BlockMs: 1, LogFn: func(string, string) {}})
+	if err := source.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	privateURL := "https://example.invalid/object?signature=synthetic-secret"
+	id := enqueueTestJob(t, raw, queue, map[string]any{"jobId": "synthetic", "type": JobTypeObjectPull, "payload": `{"url":"` + privateURL + `"}`})
+	job, err := source.Next(ctx)
+	if err != nil || job == nil {
+		t.Fatal("delivery failed")
+	}
+	if err := source.Ack(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := raw.XRange(ctx, queue, id, id).Result(); err != nil || len(rows) != 0 {
+		t.Fatal("private delivery retained after ACK")
+	}
+}
+
 // This starts an isolated real Redis process with no TCP listener or persistence.
 // It never contacts a node or an operator's Redis instance.
 func fileFetchDisposableRedis(t *testing.T) (*goredis.Client, string) {
