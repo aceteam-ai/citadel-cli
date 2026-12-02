@@ -71,12 +71,9 @@ func InspectWorktree(ctx context.Context, path string) (WorktreeEvidence, error)
 
 func gitRead(ctx context.Context, path string, limit int, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", path, "-c", "core.fsmonitor=false", "-c", "maintenance.auto=false"}, args...)...)
-	cmd.Env = make([]string, 0, len(os.Environ())+4)
-	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "GIT_") {
-			cmd.Env = append(cmd.Env, entry)
-		}
-	}
+	// Worktree inspection never needs credentials or the caller's Git settings.
+	// Pass only process-location variables needed to launch git on each host.
+	cmd.Env = gitReadEnv()
 	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
 	var out bytes.Buffer
@@ -86,6 +83,16 @@ func gitRead(ctx context.Context, path string, limit int, args ...string) (strin
 		return "", ErrWorktreeInspect
 	}
 	return out.String(), nil
+}
+
+func gitReadEnv() []string {
+	var env []string
+	for _, key := range []string{"PATH", "SystemRoot", "WINDIR", "TMPDIR", "TMP", "TEMP"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
 }
 
 type limitedOutput struct {
