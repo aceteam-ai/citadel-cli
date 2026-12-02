@@ -241,13 +241,15 @@ func TestObjectPullRevokedWhileStreamingDoesNotPublish(t *testing.T) {
 }
 
 func TestObjectPullPreflightsWorkspaceFreeSpace(t *testing.T) {
+	margin := objectPullHeadroom(4)
 	for _, tc := range []struct {
 		name string
 		free uint64
 		err  error
 		want string
 	}{
-		{"insufficient", 3, nil, "insufficient_space"},
+		{"insufficient_transfer", 3, nil, "insufficient_space"},
+		{"insufficient_headroom", margin + 3, nil, "insufficient_space"},
 		{"probe_error", 0, errors.New("synthetic probe error"), "free_space_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -262,6 +264,139 @@ func TestObjectPullPreflightsWorkspaceFreeSpace(t *testing.T) {
 				t.Fatalf("preflight published destination: %v", statErr)
 			}
 		})
+	}
+}
+
+func TestObjectPullReservationAndHeadroom(t *testing.T) {
+	margin := objectPullHeadroom(4)
+	for _, tc := range []struct {
+		name      string
+		reserve   func(*os.File, int64) (bool, error)
+		remaining uint64
+		want      string
+	}{
+		{"reserve_refused", func(*os.File, int64) (bool, error) { return false, objectPullRefusal("insufficient_space") }, margin, "insufficient_space"},
+		{"post_reserve_headroom", func(*os.File, int64) (bool, error) { return true, nil }, margin - 1, "insufficient_space"},
+		{"post_reserve_probe", func(*os.File, int64) (bool, error) { return true, nil }, 0, "free_space_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, job, _ := objectPullFixture(t, func(http.ResponseWriter, *http.Request) { t.Error("refused reservation reached HTTP") })
+			job.Payload["max_bytes"] = "4"
+			var staging *os.File
+			h.reserveBytes = func(f *os.File, n int64) (bool, error) {
+				staging = f
+				return tc.reserve(f, n)
+			}
+			probes := 0
+			h.freeBytes = func(string) (uint64, error) {
+				probes++
+				if probes == 1 {
+					return margin + 4, nil
+				}
+				if tc.name == "post_reserve_probe" {
+					return 0, errors.New("synthetic probe error")
+				}
+				return tc.remaining, nil
+			}
+			_, err := h.Execute(JobContext{}, job)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || staging == nil {
+				t.Fatalf("reservation refusal: %v", err)
+			}
+			if _, statErr := staging.Stat(); !errors.Is(statErr, os.ErrClosed) {
+				t.Fatalf("staging reservation still open: %v", statErr)
+			}
+			if _, statErr := os.Lstat(filepath.Join(h.WorkspaceDir, "archive", "original.bin")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("refused transfer published destination: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestObjectPullUnsupportedReservationKeepsMargin(t *testing.T) {
+	h, job, _ := objectPullFixture(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("abc")) })
+	job.Payload["max_bytes"] = "4"
+	h.freeBytes = func(string) (uint64, error) { return objectPullHeadroom(4) + 4, nil }
+	h.reserveBytes = func(*os.File, int64) (bool, error) { return false, nil }
+	if _, err := h.Execute(JobContext{}, job); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(h.WorkspaceDir, "archive", "original.bin"))
+	if err != nil || string(got) != "abc" {
+		t.Fatalf("fallback output: %q, %v", got, err)
+	}
+}
+
+func TestObjectPullShrinksReservedStagingBeforePublication(t *testing.T) {
+	h, job, _ := objectPullFixture(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("abc")) })
+	job.Payload["max_bytes"] = "4096"
+	h.freeBytes = func(string) (uint64, error) { return objectPullHeadroom(4096) + 4096, nil }
+	h.reserveBytes = func(staging *os.File, n int64) (bool, error) {
+		if err := staging.Truncate(n); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if _, err := h.Execute(JobContext{}, job); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(h.WorkspaceDir, "archive", "original.bin"))
+	if err != nil || string(got) != "abc" {
+		t.Fatalf("published reserved bytes: length=%d, %v", len(got), err)
+	}
+}
+
+func TestObjectPullConcurrentPreflightsNeedSeparateReservations(t *testing.T) {
+	h, first, _ := objectPullFixture(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("abc")) })
+	first.Payload["max_bytes"] = "4"
+	second := &nexus.Job{Type: first.Type, Payload: map[string]string{
+		"url": first.Payload["url"], "dest_path": "archive/second.bin", "max_bytes": "4",
+	}}
+	margin := objectPullHeadroom(4)
+	ready := make(chan struct{})
+	var probes atomic.Int32
+	h.freeBytes = func(string) (uint64, error) {
+		if n := probes.Add(1); n <= 2 {
+			if n == 2 {
+				close(ready)
+			}
+			select {
+			case <-ready:
+				// Both requests saw the same pre-reservation free space.
+				return margin + 4, nil
+			case <-time.After(3 * time.Second):
+				return 0, errors.New("synthetic probe timeout")
+			}
+		}
+		return margin, nil
+	}
+	var reservations atomic.Int32
+	h.reserveBytes = func(*os.File, int64) (bool, error) {
+		if reservations.Add(1) == 1 {
+			return true, nil
+		}
+		return false, objectPullRefusal("insufficient_space")
+	}
+	results := make(chan error, 2)
+	go func() { _, err := h.Execute(JobContext{}, first); results <- err }()
+	go func() { _, err := h.Execute(JobContext{}, second); results <- err }()
+	successes, refused := 0, 0
+	for range 2 {
+		select {
+		case err := <-results:
+			switch {
+			case err == nil:
+				successes++
+			case strings.Contains(err.Error(), "insufficient_space"):
+				refused++
+			default:
+				t.Fatalf("unexpected transfer result: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent transfers did not settle")
+		}
+	}
+	if successes != 1 || refused != 1 || reservations.Load() != 2 {
+		t.Fatalf("successes=%d refused=%d reservations=%d", successes, refused, reservations.Load())
 	}
 }
 
