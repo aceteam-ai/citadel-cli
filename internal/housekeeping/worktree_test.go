@@ -57,6 +57,14 @@ func TestInspectWorktreeHoldsUnknownAndLocalChanges(t *testing.T) {
 	gitFixture(t, worktree, "remote", "add", "origin", bare)
 	gitFixture(t, worktree, "push", "-u", "origin", "main")
 	check(Yes, Unknown, "remote_reachability_unverified")
+	gitFixture(t, worktree, "switch", "-c", "other")
+	if err := os.WriteFile(filepath.Join(worktree, "tracked"), []byte("other branch"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, worktree, "commit", "-am", "unrelated local work")
+	check(Yes, No, "local_commits_not_on_remote_refs")
+	gitFixture(t, worktree, "switch", "main")
+	check(Yes, Unknown, "remote_reachability_unverified")
 
 	if err := os.WriteFile(filepath.Join(worktree, "tracked"), []byte("changed"), 0600); err != nil {
 		t.Fatal(err)

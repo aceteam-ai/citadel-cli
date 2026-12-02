@@ -329,8 +329,9 @@ no fsmonitor, and no optional index locks. Errors and results contain only
 fixed reason codes, never worktree paths or Git output.
 
 The check treats tracked changes, untracked files, ignored files and submodule
-changes as dirty. A local commit absent from all local remote-tracking refs is
-reported as `fully_pushed: no`. Even with a clean status and no such commit,
+changes as dirty. A commit reachable from this worktree's HEAD but absent from
+all local remote-tracking refs is reported as `fully_pushed: no`; unrelated local
+branches do not affect this evidence. Even with a clean status and no such commit,
 `fully_pushed` remains `unknown`: local refs cannot prove that a remote still
 has the commit or that all relevant branches are preserved. No result is a
 deletion permit. The check neither contacts a remote nor inspects open handles,

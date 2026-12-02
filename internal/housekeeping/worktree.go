@@ -52,9 +52,10 @@ func InspectWorktree(ctx context.Context, path string) (WorktreeEvidence, error)
 	if status != "" {
 		return WorktreeEvidence{Clean: No, FullyPushed: Unknown, Reason: "worktree_not_clean"}, nil
 	}
-	// A local commit absent from every local remote-tracking ref is a reason
-	// to hold the worktree. A zero count is only unknown: refs can be stale.
-	unpushed, err := gitRead(ctx, path, 32, "rev-list", "--count", "--all", "HEAD", "--not", "--remotes")
+	// Only commits reachable from this worktree's HEAD matter. An unrelated
+	// local branch can be unpushed without making this worktree unpushed.
+	// A zero count is only unknown: remote-tracking refs can be stale.
+	unpushed, err := gitRead(ctx, path, 32, "rev-list", "--count", "HEAD", "--not", "--remotes")
 	if err != nil {
 		return WorktreeEvidence{}, ErrWorktreeInspect
 	}
