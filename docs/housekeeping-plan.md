@@ -302,8 +302,10 @@ estimate of physically reclaimable space or evidence of complete live state.
 
 Observed symlinks and special entries, read failures, exceeded limits or
 cancellation return a finite error and no partial result. Opened child
-directories are checked against their observed identity. This is **not** a
-race-free no-follow or mount-boundary guarantee: `os.Root` does not exclude
+directories are checked against their observed identity. On Linux and macOS,
+entries on a different filesystem device are refused, including nested mounted
+directories or files seen during inspection. This is **not** a race-free
+no-follow or mount-boundary guarantee: `os.Root` can cross same-device bind
 mounts, directory entries can change, and filesystem calls can block.
 Cancellation is checked between operations, not a deadline on individual
 system calls. Ownership, target category and safe root selection remain the

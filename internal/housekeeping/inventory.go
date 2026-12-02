@@ -59,10 +59,11 @@ func (t TreeInventory) Observation(observedAt time.Time) Observation {
 //
 // Symlinks and non-regular entries are refused when observed. Directory identity
 // is checked after opening, but this is not a race-free safety proof. os.Root
-// does not exclude mounts. An approved caller must establish appropriate roots,
-// ownership and mount boundaries before any future native integration. There
-// The explicit-root CLI plan is the only caller. There is no default root
-// discovery, cleanup caller or deletion path.
+// can cross mounts; this inspector refuses observed device changes, but cannot
+// prove the absence of same-device bind mounts or concurrent remounts. An
+// approved caller must establish ownership and mount boundaries before any
+// future native integration. The explicit-root CLI plan is the only caller.
+// There is no default root discovery, cleanup caller or deletion path.
 func InspectTree(ctx context.Context, root *os.Root, limits TreeLimits) (TreeInventory, error) {
 	return inspectTree(ctx, root, limits, time.Time{})
 }
@@ -91,7 +92,14 @@ func inspectTree(ctx context.Context, root *os.Root, limits TreeLimits, cutoff t
 	if !cutoff.IsZero() {
 		ages = &agedCounts{}
 	}
-	if err := inspectDirectory(ctx, root, limits, 0, &result, cutoff, ages); err != nil {
+	if ctx.Err() != nil {
+		return TreeInventory{}, ErrTreeCanceled
+	}
+	rootInfo, err := root.Stat(".")
+	if err != nil || !rootInfo.IsDir() {
+		return TreeInventory{}, ErrTreeRead
+	}
+	if err := inspectDirectory(ctx, root, rootInfo, limits, 0, &result, cutoff, ages); err != nil {
 		return TreeInventory{}, err
 	}
 	if ages != nil {
@@ -101,13 +109,16 @@ func inspectTree(ctx context.Context, root *os.Root, limits TreeLimits, cutoff t
 	return result, nil
 }
 
-func inspectDirectory(ctx context.Context, root *os.Root, limits TreeLimits, depth int, result *TreeInventory, cutoff time.Time, ages *agedCounts) (err error) {
+func inspectDirectory(ctx context.Context, root *os.Root, rootInfo os.FileInfo, limits TreeLimits, depth int, result *TreeInventory, cutoff time.Time, ages *agedCounts) (err error) {
 	if ctx.Err() != nil {
 		return ErrTreeCanceled
 	}
 	info, err := root.Stat(".")
 	if err != nil || !info.IsDir() {
 		return ErrTreeRead
+	}
+	if !sameFilesystem(rootInfo, info) {
+		return ErrTreeUnsupported
 	}
 	if info.ModTime().After(result.NewestEntryAt) {
 		result.NewestEntryAt = info.ModTime().UTC()
@@ -143,6 +154,9 @@ func inspectDirectory(ctx context.Context, root *os.Root, limits TreeLimits, dep
 			if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
 				return ErrTreeUnsupported
 			}
+			if !sameFilesystem(rootInfo, info) {
+				return ErrTreeUnsupported
+			}
 			result.Entries++
 			if info.ModTime().After(result.NewestEntryAt) {
 				result.NewestEntryAt = info.ModTime().UTC()
@@ -159,8 +173,10 @@ func inspectDirectory(ctx context.Context, root *os.Root, limits TreeLimits, dep
 				var walkErr error
 				if statErr != nil || !os.SameFile(info, opened) {
 					walkErr = ErrTreeRead
+				} else if !sameFilesystem(rootInfo, opened) {
+					walkErr = ErrTreeUnsupported
 				} else {
-					walkErr = inspectDirectory(ctx, child, limits, depth+1, result, cutoff, ages)
+					walkErr = inspectDirectory(ctx, child, rootInfo, limits, depth+1, result, cutoff, ages)
 				}
 				closeErr := child.Close()
 				if walkErr != nil {
