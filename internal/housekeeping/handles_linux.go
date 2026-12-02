@@ -11,7 +11,7 @@ import (
 )
 
 // ObserveOpenHandles finds positive evidence of a process holding a file
-// descriptor or working directory in an explicitly selected root. A /proc scan
+// descriptor, working directory or executable in an explicitly selected root. A /proc scan
 // is neither atomic nor an exclusion lock, so absence of observed use always
 // remains Unknown. It must never be used to authorize deletion.
 func ObserveOpenHandles(ctx context.Context, path string) State {
@@ -52,6 +52,11 @@ func ObserveOpenHandles(ctx context.Context, path string) State {
 		// descriptor beneath it. This is positive evidence only: an unreadable
 		// or changing /proc link never establishes that the root is idle.
 		if processLinkWithinRoot(filepath.Join("/proc", name, "cwd"), root) {
+			return Yes
+		}
+		// An executable may remain active after its file descriptor has closed
+		// and the process has changed its working directory.
+		if processLinkWithinRoot(filepath.Join("/proc", name, "exe"), root) {
 			return Yes
 		}
 		if observeProcessFDs(ctx, filepath.Join("/proc", name, "fd"), root, &budget) {
