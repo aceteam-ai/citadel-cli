@@ -50,6 +50,45 @@ func TestHousekeepingPlanExplicitRootIsAdvisory(t *testing.T) {
 	}
 }
 
+func TestHousekeepingPlanRootIdentityRejectsReplacement(t *testing.T) {
+	base := t.TempDir()
+	first, second := filepath.Join(base, "first"), filepath.Join(base, "second")
+	for _, path := range []string{first, second} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := os.Lstat(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRoot, err := os.OpenRoot(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstRoot.Close()
+	secondRoot, err := os.OpenRoot(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondRoot.Close()
+	if !sameOpenedHousekeepingRoot(before, firstRoot) || !sameHousekeepingRootPath(first, before) {
+		t.Fatal("selected root did not match its descriptor and path")
+	}
+	if sameOpenedHousekeepingRoot(before, secondRoot) || sameOpenedHousekeepingRoot(nil, firstRoot) {
+		t.Fatal("replacement descriptor matched selected root")
+	}
+	if err := os.Rename(first, filepath.Join(base, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(second, first); err != nil {
+		t.Fatal(err)
+	}
+	if !sameOpenedHousekeepingRoot(before, firstRoot) || sameHousekeepingRootPath(first, before) {
+		t.Fatal("replaced selected path passed final identity check")
+	}
+}
+
 func TestHousekeepingPlanReportsOldFilesWithinActiveRoot(t *testing.T) {
 	root := t.TempDir()
 	oldFile, newFile := filepath.Join(root, "old"), filepath.Join(root, "new")

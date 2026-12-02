@@ -209,6 +209,9 @@ func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, ki
 		return housekeeping.Input{}, housekeeping.ErrTreeRead
 	}
 	defer root.Close()
+	if !sameOpenedHousekeepingRoot(info, root) {
+		return housekeeping.Input{}, housekeeping.ErrTreeRead
+	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	age := minimumAgeHours
@@ -238,8 +241,29 @@ func inspectHousekeepingRoot(parent context.Context, now time.Time, path, id, ki
 		observation.WorktreeClean = evidence.Clean
 		observation.FullyPushed = evidence.FullyPushed
 	}
+	// Path-based handle and Git observations cannot be trusted if the selected
+	// root was replaced while the descriptor-based inventory was collected.
+	if !sameHousekeepingRootPath(path, info) {
+		return housekeeping.Input{}, housekeeping.ErrTreeRead
+	}
 	declaration.Targets[0].Observation = &observation
 	return declaration, nil
+}
+
+func sameOpenedHousekeepingRoot(before os.FileInfo, root *os.Root) bool {
+	if before == nil || root == nil {
+		return false
+	}
+	opened, err := root.Stat(".")
+	return err == nil && opened.IsDir() && os.SameFile(before, opened)
+}
+
+func sameHousekeepingRootPath(path string, before os.FileInfo) bool {
+	if before == nil {
+		return false
+	}
+	current, err := os.Lstat(path)
+	return err == nil && current.IsDir() && current.Mode()&os.ModeSymlink == 0 && os.SameFile(before, current)
 }
 
 func inspectHousekeepingPolicy(parent context.Context, now time.Time, path string) (housekeeping.Input, error) {
