@@ -52,6 +52,23 @@ func InspectWorktree(ctx context.Context, path string) (WorktreeEvidence, error)
 	if status != "" {
 		return WorktreeEvidence{Clean: No, FullyPushed: Unknown, Reason: "worktree_not_clean"}, nil
 	}
+	// Git status intentionally hides tracked changes marked assume-unchanged or
+	// skip-worktree. A future cleaner must not mistake that quiet status for a
+	// clean tree. The index output is bounded; an oversized index fails closed.
+	index, err := gitRead(ctx, path, 16<<20, "ls-files", "-v", "-z", "--cached")
+	if err != nil {
+		return WorktreeEvidence{}, ErrWorktreeInspect
+	}
+	for index != "" {
+		end := strings.IndexByte(index, 0)
+		if end < 3 || index[1] != ' ' {
+			return WorktreeEvidence{}, ErrWorktreeInspect
+		}
+		if index[0] != 'H' {
+			return WorktreeEvidence{Clean: No, FullyPushed: Unknown, Reason: "worktree_index_flags"}, nil
+		}
+		index = index[end+1:]
+	}
 	// Only commits reachable from this worktree's HEAD matter. An unrelated
 	// local branch can be unpushed without making this worktree unpushed.
 	// A zero count is only unknown: remote-tracking refs can be stale.

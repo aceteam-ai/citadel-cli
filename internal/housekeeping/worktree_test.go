@@ -110,3 +110,32 @@ func TestInspectWorktreeRefusesUntrustedRoots(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectWorktreeRejectsHiddenTrackedChanges(t *testing.T) {
+	for _, flag := range []string{"--assume-unchanged", "--skip-worktree"} {
+		t.Run(flag, func(t *testing.T) {
+			worktree := t.TempDir()
+			gitFixture(t, worktree, "init", "--initial-branch=main")
+			gitFixture(t, worktree, "config", "user.name", "Fixture")
+			gitFixture(t, worktree, "config", "user.email", "fixture@example.invalid")
+			gitFixture(t, worktree, "config", "commit.gpgsign", "false")
+			file := filepath.Join(worktree, "tracked")
+			if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			gitFixture(t, worktree, "add", "tracked")
+			gitFixture(t, worktree, "commit", "-m", "fixture")
+			gitFixture(t, worktree, "update-index", flag, "tracked")
+			if err := os.WriteFile(file, []byte("changed tracked content"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := InspectWorktree(context.Background(), worktree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Clean != No || got.FullyPushed != Unknown || got.Reason != "worktree_index_flags" {
+				t.Fatalf("hidden tracked change reported safe: %+v", got)
+			}
+		})
+	}
+}
