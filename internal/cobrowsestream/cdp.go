@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cdpdiscovery"
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 	"github.com/gorilla/websocket"
 )
 
@@ -312,7 +313,11 @@ func (c *cdpClient) Done() <-chan struct{} { return c.done }
 // throttles capture at the source (Chrome only emits every Nth frame), the first
 // coarse backpressure lever before the coalescing holder.
 func (c *cdpClient) startScreencast(quality, maxWidth, maxHeight, everyNth int) error {
-	if err := c.send("Page.enable", nil); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cobrowsemask.Install(func(method string, params map[string]any) (map[string]any, error) {
+		return c.command(ctx, method, params)
+	}); err != nil {
 		return err
 	}
 	return c.send("Page.startScreencast", map[string]any{
@@ -328,6 +333,11 @@ func (c *cdpClient) startScreencast(quality, maxWidth, maxHeight, everyNth int) 
 // dimensions when an idle page has not produced a screencast frame. Input
 // uses CSS coordinates, so JPEG pixel dimensions are not a safe substitute.
 func (c *cdpClient) captureFirstFrame(ctx context.Context, quality int) ([]byte, error) {
+	if err := cobrowsemask.Install(func(method string, params map[string]any) (map[string]any, error) {
+		return c.command(ctx, method, params)
+	}); err != nil {
+		return nil, err
+	}
 	result, err := c.command(ctx, "Page.captureScreenshot", map[string]any{
 		"format":  "jpeg",
 		"quality": quality,

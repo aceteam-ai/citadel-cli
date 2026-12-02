@@ -40,6 +40,7 @@ type fakeChrome struct {
 	pastes        []string
 	conns         []*websocket.Conn
 	started       bool
+	methods       []string
 	evaluateValue func(string) any
 
 	// connReg is signaled once per accepted CDP conn, AFTER it has been appended
@@ -118,7 +119,14 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 		if err := json.Unmarshal(data, &msg); err != nil {
 			continue
 		}
+		f.mu.Lock()
+		f.methods = append(f.methods, msg.Method)
+		f.mu.Unlock()
 		switch msg.Method {
+		case "Page.enable":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
+		case "Page.addScriptToEvaluateOnNewDocument":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
 		case "Page.startScreencast":
 			f.mu.Lock()
 			f.started = true
@@ -172,6 +180,43 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 				"result": map[string]any{"result": map[string]any{"value": value}},
 			})
 		}
+	}
+}
+
+func TestCDPScreencastInstallsMaskBeforeFirstFrame(t *testing.T) {
+	f := newFakeChrome()
+	defer f.close()
+	withFakeCDP(t, f)
+	cdp, err := dialCDP(9222, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdp.Close()
+	if err := cdp.startScreencast(60, 1280, 720, 1); err != nil {
+		t.Fatal(err)
+	}
+	var methods []string
+	deadline := time.Now().Add(time.Second)
+	for {
+		f.mu.Lock()
+		started := f.started
+		methods = append([]string(nil), f.methods...)
+		f.mu.Unlock()
+		if started || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	index := func(method string) int {
+		for i, got := range methods {
+			if got == method {
+				return i
+			}
+		}
+		return -1
+	}
+	if a, e, s := index("Page.addScriptToEvaluateOnNewDocument"), index("Runtime.evaluate"), index("Page.startScreencast"); a < 0 || e <= a || s <= e {
+		t.Fatalf("capture mask did not precede stream start: %v", methods)
 	}
 }
 

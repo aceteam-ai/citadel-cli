@@ -29,6 +29,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 	"net/http"
 	"os"
 	"os/exec"
@@ -981,7 +982,17 @@ func (m *CobrowseManager) navigateLocked(url string) error {
 }
 
 func (m *CobrowseManager) screenshotLocked(debugPort int) (string, error) {
-	res, err := cdpCommand(debugPort, "Page.captureScreenshot", map[string]any{"format": "png"})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := openCDPConn(ctx, pin{port: debugPort})
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	if err := cobrowsemask.Install(conn.Call); err != nil {
+		return "", err
+	}
+	res, err := conn.Call("Page.captureScreenshot", map[string]any{"format": "png"})
 	if err != nil {
 		return "", err
 	}

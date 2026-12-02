@@ -16,11 +16,33 @@ const LaneOperation = "LANE_OPERATION"
 // LaneMessageKey is the LANE_OPERATION field holding that text.
 const LaneMessageKey = "message"
 
+// A browser type action carries user-entered content, including credentials.
+// It is needed for execution only and must not survive in diagnostics.
+const CobrowseSession = "COBROWSE_SESSION"
+const CobrowseTypeAction = "type"
+const CobrowseTypeTextKey = "text"
+
+func IsCobrowseType(kind string, payload map[string]any) bool {
+	action, _ := payload["action"].(string)
+	return kind == CobrowseSession && action == CobrowseTypeAction
+}
+
 // Retained returns the payload a retained rendering (DLQ, logs, Job JSON and
 // fmt output) may keep, and whether anything was dropped. When changed is
 // true the caller must also drop the raw stream bytes, which hold the same
 // fields. FILE_FETCH is handled separately: its whole payload is withheld.
 func Retained(kind string, payload map[string]any) (map[string]any, bool) {
+	if IsCobrowseType(kind, payload) {
+		if _, ok := payload[CobrowseTypeTextKey]; ok {
+			out := make(map[string]any, len(payload))
+			for k, v := range WithoutPasscode(payload) {
+				if k != CobrowseTypeTextKey {
+					out[k] = v
+				}
+			}
+			return out, true
+		}
+	}
 	if kind == LaneOperation {
 		if _, ok := payload[LaneMessageKey]; ok {
 			out := make(map[string]any, len(payload))
@@ -65,6 +87,11 @@ func Text(kind string, payload map[string]any, text string) string {
 			text = replaceAll(text, message)
 		}
 	}
+	if IsCobrowseType(kind, payload) {
+		if typed, ok := payload[CobrowseTypeTextKey].(string); ok && typed != "" {
+			text = replaceAll(text, typed)
+		}
+	}
 	return redactPasscode(payload, text)
 }
 
@@ -98,7 +125,7 @@ func FailureData(kind string, payload map[string]any, err error, data map[string
 		message = Error(kind, payload, err).Error()
 	}
 	fields := map[string]any{"error": message}
-	if !IsPrivatePayload(kind) {
+	if !IsPrivatePayload(kind) && !IsCobrowseType(kind, payload) {
 		for key, value := range data {
 			fields[key] = value
 		}

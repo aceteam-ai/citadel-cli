@@ -1,5 +1,18 @@
 # Co-browse-only appliance
 
+## Browser data retention
+
+The browser session `type` action needs its text only while the job runs. The
+node removes that field from job renderings, failure status and dead-letter
+records, and deletes the original Redis stream entry after terminal
+acknowledgement. A pending retry still needs its original delivery payload.
+The node masks password and `autocomplete="one-time-code"` inputs before
+publishing a screenshot or browser stream frame; a failed mask installation
+refuses capture. The masking does not change the submitted form value.
+
+On upgrade, rotate pre-upgrade node logs and dead-letter records under the
+operator's retention policy: older versions may have retained typed text.
+
 To dedicate a machine to public-web co-browse, run as the account that owns its
 Citadel configuration:
 

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 )
 
 // ExtractResult is the outcome of a session `extract` action: the matched
@@ -538,6 +540,12 @@ func (m *CobrowseSessionManager) ScreenshotStatus(id string) (string, CobrowseSe
 	}
 	defer conn.Close()
 	// Final fence: nothing awaited after this precedes the capture.
+	if err := s.fence(ctx, p); err != nil {
+		return "", CobrowseSessionStatus{}, err
+	}
+	if err := cobrowsemask.Install(conn.Call); err != nil {
+		return "", CobrowseSessionStatus{}, err
+	}
 	if err := s.fence(ctx, p); err != nil {
 		return "", CobrowseSessionStatus{}, err
 	}
