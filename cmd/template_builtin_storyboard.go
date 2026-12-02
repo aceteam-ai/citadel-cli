@@ -37,12 +37,13 @@ const (
 )
 
 var (
-	errStoryboardInput        = errors.New("storyboard_input_invalid")
-	errStoryboardAspect       = errors.New("storyboard_aspect_unsupported")
-	errStoryboardFrames       = errors.New("storyboard_frame_limit")
-	errStoryboardImageSize    = errors.New("storyboard_image_size_exceeded")
-	errStoryboardMediaMissing = errors.New("storyboard_media_missing")
-	errStoryboardOutputSize   = errors.New("storyboard_output_size_exceeded")
+	errStoryboardInput         = errors.New("storyboard_input_invalid")
+	errStoryboardAspect        = errors.New("storyboard_aspect_unsupported")
+	errStoryboardFrames        = errors.New("storyboard_frame_limit")
+	errStoryboardImageSize     = errors.New("storyboard_image_size_exceeded")
+	errStoryboardMediaMissing  = errors.New("storyboard_media_missing")
+	errStoryboardOutputSize    = errors.New("storyboard_output_size_exceeded")
+	errStoryboardOutputInvalid = errors.New("storyboard_output_invalid")
 )
 
 const storyboardSchema = `{
@@ -104,6 +105,7 @@ type storyboardPlan struct {
 type storyboardDeps struct {
 	lookFFmpeg func() (string, error)
 	run        func(context.Context, string, []string) ([]byte, error)
+	verifyMP4  func(string) error
 }
 
 var storyboardMediaName = regexp.MustCompile(`^media/[A-Za-z0-9][A-Za-z0-9_.-]*\.(png|jpg|jpeg)$`)
@@ -117,6 +119,7 @@ func init() {
 func liveStoryboardDeps() storyboardDeps {
 	return storyboardDeps{
 		lookFFmpeg: func() (string, error) { return exec.LookPath("ffmpeg") },
+		verifyMP4:  validateVideoComposeMP4,
 		run: func(ctx context.Context, binary string, args []string) ([]byte, error) {
 			out, err := runVideoComposeCommand(ctx, binary, args)
 			return out.stderr, err
@@ -194,6 +197,9 @@ func runStoryboardBuiltin(ctx context.Context, params json.RawMessage, inputs []
 	// touching the ceiling as oversized even when the measured size equals it.
 	if info.Size() >= plan.MaxBytes {
 		return nil, fmt.Errorf("%w: measured_bytes=%d limit_bytes=%d", errStoryboardOutputSize, info.Size(), plan.MaxBytes)
+	}
+	if deps.verifyMP4 == nil || deps.verifyMP4(output) != nil {
+		return nil, errStoryboardOutputInvalid
 	}
 	return []string{storyboardOutputName}, nil
 }

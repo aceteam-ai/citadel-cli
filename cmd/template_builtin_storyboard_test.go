@@ -70,6 +70,12 @@ func TestStoryboardBuiltinPlansSixFramesWithFakeEncoder(t *testing.T) {
 	var graph string
 	deps := storyboardDeps{
 		lookFFmpeg: func() (string, error) { return "fake-ffmpeg", nil },
+		verifyMP4: func(path string) error {
+			if path != filepath.Join(outDir, storyboardOutputName) {
+				t.Fatalf("verify path=%q", path)
+			}
+			return nil
+		},
 		run: func(_ context.Context, bin string, a []string) ([]byte, error) {
 			if bin != "fake-ffmpeg" {
 				t.Fatalf("binary=%q", bin)
@@ -185,6 +191,21 @@ func TestStoryboardBuiltinOutputLimitMeasured(t *testing.T) {
 	_, err := runStoryboardBuiltin(context.Background(), json.RawMessage(`{"max_bytes":4}`), inputs, outDir, deps)
 	if !errors.Is(err, errStoryboardOutputSize) || !strings.Contains(err.Error(), "measured_bytes=5") {
 		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestStoryboardBuiltinRejectsInvalidMP4AfterFakeEncode(t *testing.T) {
+	inputs, _ := storyboardFixture(t, 1, 1)
+	outDir := t.TempDir()
+	deps := storyboardDeps{
+		lookFFmpeg: func() (string, error) { return "fake", nil },
+		run: func(context.Context, string, []string) ([]byte, error) {
+			return nil, os.WriteFile(filepath.Join(outDir, storyboardOutputName), []byte("not an MP4"), 0o600)
+		},
+		verifyMP4: validateVideoComposeMP4,
+	}
+	if _, err := runStoryboardBuiltin(context.Background(), json.RawMessage(`{}`), inputs, outDir, deps); !errors.Is(err, errStoryboardOutputInvalid) {
+		t.Fatalf("invalid output: %v", err)
 	}
 }
 
