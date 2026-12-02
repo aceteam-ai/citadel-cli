@@ -263,6 +263,12 @@ func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, err
 	if expected >= 0 && n != expected {
 		return nil, objectPullRefusal("size_mismatch")
 	}
+	// Fallocate grows the anonymous inode to maxBytes. Shrinking it to the
+	// measured response both releases unused blocks and prevents zero-filled
+	// reservation bytes from appearing in the published object.
+	if err := staging.Truncate(n); err != nil {
+		return nil, objectPullRefusal("write_failed")
+	}
 	if err := staging.Sync(); err != nil {
 		return nil, objectPullRefusal("write_failed")
 	}

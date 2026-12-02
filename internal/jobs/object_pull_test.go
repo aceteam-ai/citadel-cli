@@ -326,6 +326,25 @@ func TestObjectPullUnsupportedReservationKeepsMargin(t *testing.T) {
 	}
 }
 
+func TestObjectPullShrinksReservedStagingBeforePublication(t *testing.T) {
+	h, job, _ := objectPullFixture(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("abc")) })
+	job.Payload["max_bytes"] = "4096"
+	h.freeBytes = func(string) (uint64, error) { return objectPullHeadroom(4096) + 4096, nil }
+	h.reserveBytes = func(staging *os.File, n int64) (bool, error) {
+		if err := staging.Truncate(n); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if _, err := h.Execute(JobContext{}, job); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(h.WorkspaceDir, "archive", "original.bin"))
+	if err != nil || string(got) != "abc" {
+		t.Fatalf("published reserved bytes: length=%d, %v", len(got), err)
+	}
+}
+
 func TestObjectPullConcurrentPreflightsNeedSeparateReservations(t *testing.T) {
 	h, first, _ := objectPullFixture(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("abc")) })
 	first.Payload["max_bytes"] = "4"

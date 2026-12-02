@@ -7,10 +7,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// KEEP_SIZE allocates blocks without changing the downloaded object's length.
-// Closing the anonymous inode releases every reservation on a failed transfer.
+// Fallocate reserves blocks on the anonymous inode before the HTTPS request.
+// The caller truncates it to the measured download length before publication;
+// closing it releases every reservation on a failed transfer.
 func objectPullReserve(staging *os.File, maxBytes int64) (bool, error) {
-	err := unix.Fallocate(int(staging.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, maxBytes)
+	err := unix.Fallocate(int(staging.Fd()), 0, 0, maxBytes)
 	switch {
 	case err == nil:
 		return true, nil
