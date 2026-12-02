@@ -38,7 +38,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	var keepFreeBytes uint64
 	plan := &cobra.Command{
 		Use: "plan", Short: "Evaluate housekeeping policy (dry run only)",
-		Long: "Evaluate bounded observation metadata from stdin, inspect one explicitly selected directory with --inspect-root, or inspect roots from a bounded JSON --policy-file or the fixed node policy with --node-policy. Native inspection reports logical bytes and filesystem free space. On Linux it can also report a positively observed open handle; a scan without one remains unknown. Worktree inspection reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability or producer exclusion. It never authorizes cleanup. No data is deleted.",
+		Long: "Evaluate bounded observation metadata from stdin, inspect one explicitly selected directory with --inspect-root, or inspect roots from a bounded JSON --policy-file or the fixed node policy with --node-policy. Native inspection reports logical bytes and filesystem free space. On Linux it can also report a positively observed open file descriptor or process working directory; a scan without one remains unknown. Worktree inspection reports local Git changes and commits absent from local remote-tracking refs, but cannot prove remote reachability or producer exclusion. It never authorizes cleanup. No data is deleted.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var input housekeeping.Input

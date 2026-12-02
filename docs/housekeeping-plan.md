@@ -62,7 +62,9 @@ The explicit-root and declared-policy scans report total logical file bytes,
 `age_eligible_files` and
 `age_eligible_bytes` for regular files whose modification time is at or before
 the configured age cutoff, and available bytes on that directory's filesystem.
-A newer file or directory does not hide older file counts. These age counts
+A newer file or directory does not hide older file counts. On Linux the scan
+also reports positive use if a process holds a file descriptor or has its
+working directory inside the target; no match remains `unknown`. These age counts
 are estimates, not proof of inactivity or reclaimable allocation. Cache and
 scratch plans use the aged file count; worktrees use whole-target age. It never
 marks a target as a cleanup candidate because neither

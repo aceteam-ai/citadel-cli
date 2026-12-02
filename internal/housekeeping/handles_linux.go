@@ -10,10 +10,10 @@ import (
 	"strings"
 )
 
-// ObserveOpenHandles finds positive evidence of a process holding an entry in
-// an explicitly selected root. A /proc scan is neither atomic nor an exclusion
-// lock, so absence of an observed handle always remains Unknown. It must never
-// be used to authorize deletion.
+// ObserveOpenHandles finds positive evidence of a process holding a file
+// descriptor or working directory in an explicitly selected root. A /proc scan
+// is neither atomic nor an exclusion lock, so absence of observed use always
+// remains Unknown. It must never be used to authorize deletion.
 func ObserveOpenHandles(ctx context.Context, path string) State {
 	if ctx == nil || ctx.Err() != nil || !filepath.IsAbs(path) {
 		return Unknown
