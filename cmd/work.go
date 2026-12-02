@@ -1788,14 +1788,17 @@ func runWork(cmd *cobra.Command, args []string) {
 	// wraps as citadel_* tools. They read the shared workerState and act on the
 	// live source — never via the Redis job queue, so they work even when job
 	// consumption is broken.
+	nodeConfigDir := network.GetNodeConfigDir()
 	agentProviders := buildAgentProviders(ctx, agentProviderDeps{
-		state:           workerState,
-		source:          source,
-		nodeName:        nodeName,
-		headscaleNodeID: headscaleNodeID,
-		baseURL:         baseURL,
-		deviceConfig:    deviceConfig,
-		agentsProbe:     agentsProbeSvc,
+		state:                  workerState,
+		source:                 source,
+		nodeName:               nodeName,
+		headscaleNodeID:        headscaleNodeID,
+		baseURL:                baseURL,
+		deviceConfig:           deviceConfig,
+		agentsProbe:            agentsProbeSvc,
+		housekeepingJournalDir: housekeepingJournalPath(nodeConfigDir),
+		housekeepingPolicyFile: housekeepingPolicyPath(nodeConfigDir),
 	})
 
 	// Start status server if enabled

@@ -36,6 +36,7 @@ type CleanupRecord struct {
 	SettledAt  time.Time `json:"settled_at,omitzero"`
 	Outcome    string    `json:"outcome"`
 	FreedBytes uint64    `json:"freed_bytes"`
+	SkipReason string    `json:"skip_reason,omitempty"`
 }
 
 // CleanupRun owns the journal lock, NOT a cache/worktree exclusion lock.
@@ -135,6 +136,30 @@ func journalKind(kind string) bool {
 // or uncertain settlement, call Close instead; the durable hold remains.
 // This is not exposed through stdin, CLI flags, platform jobs or a timer.
 func (run *CleanupRun) Settle(now time.Time, freedBytes uint64) error {
+	return run.settle(now, "completed", freedBytes, "")
+}
+
+// Skip records a fixed reason and zero freed bytes. The trusted caller may
+// use this only before any destructive work has started; it must not turn an
+// uncertain or failed cleanup into a settled skip. There is no CLI caller.
+func (run *CleanupRun) Skip(now time.Time, reason string) error {
+	if !journalSkipReason(reason) {
+		return ErrJournalInput
+	}
+	return run.settle(now, "skipped", 0, reason)
+}
+
+func journalSkipReason(reason string) bool {
+	switch reason {
+	case "policy_disabled", "protected_target", "target_missing", "free_space_unknown", "free_space_sufficient",
+		"observation_missing", "observation_stale", "observation_future", "open_handles", "open_handles_unknown",
+		"in_use", "in_use_unknown", "worktree_not_proven_clean", "worktree_not_proven_pushed", "age_unknown", "too_young":
+		return true
+	}
+	return false
+}
+
+func (run *CleanupRun) settle(now time.Time, outcome string, freedBytes uint64, skipReason string) error {
 	if run == nil {
 		return ErrJournalInput
 	}
@@ -159,7 +184,7 @@ func (run *CleanupRun) Settle(now time.Time, freedBytes uint64) error {
 		return ErrJournalHeld
 	}
 	final := run.record
-	final.Outcome, final.SettledAt, final.FreedBytes = "completed", now.UTC(), freedBytes
+	final.Outcome, final.SettledAt, final.FreedBytes, final.SkipReason = outcome, now.UTC(), freedBytes, skipReason
 	if err := writeJournalRecord(run.root, "run-"+final.RunID+".json", final); err != nil {
 		return err
 	}
