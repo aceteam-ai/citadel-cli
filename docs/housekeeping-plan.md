@@ -79,6 +79,9 @@ For `--kind worktree`, the explicit-root plan also checks local Git status and
 reports `worktree_clean` and `fully_pushed` in the target row. Local commits
 absent from remote-tracking refs yield `fully_pushed: no`; otherwise remote
 reachability remains `unknown`. A dirty worktree yields `worktree_clean: no`.
+An assume-unchanged or skip-worktree index marker also yields
+`worktree_clean: no`, because Git status can hide changed tracked files behind
+those markers. Oversized or unreadable index evidence fails the inspection.
 This remains advisory and never proves the worktree safe to remove.
 
 ## Input contract
