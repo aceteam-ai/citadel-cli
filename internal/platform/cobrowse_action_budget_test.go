@@ -128,6 +128,9 @@ func startLatencyCDP(t *testing.T, mutate func(*latencyCDP)) *latencyCDP {
 				delay = d
 			}
 			result := map[string]any{}
+			if msg.Method == "Page.addScriptToEvaluateOnNewDocument" {
+				result = map[string]any{"identifier": "synthetic"}
+			}
 			if msg.Method == "Runtime.evaluate" {
 				expr, _ := msg.Params["expression"].(string)
 				for k, d := range f.evalDelay {
