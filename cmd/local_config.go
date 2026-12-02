@@ -82,16 +82,89 @@ type harnessEnv struct {
 	xdgConfig   string // $XDG_CONFIG_HOME
 	opencodeDir string // $OPENCODE_CONFIG_DIR
 	claudeDir   string // $CLAUDE_CONFIG_DIR
+	// installedExe is where the installer and updater manage the binary. It
+	// is empty in tests that do not care about install-location checks.
+	installedExe string
 }
 
 func systemHarnessEnv() harnessEnv {
 	home, _ := platform.UserHomeDir()
-	return harnessEnv{
+	e := harnessEnv{
 		goos: runtime.GOOS, home: home, appData: os.Getenv("APPDATA"),
 		codexHome: os.Getenv("CODEX_HOME"), copilotDir: os.Getenv("COPILOT_HOME"),
 		xdgConfig: os.Getenv("XDG_CONFIG_HOME"), opencodeDir: os.Getenv("OPENCODE_CONFIG_DIR"),
 		claudeDir: os.Getenv("CLAUDE_CONFIG_DIR"),
 	}
+	e.installedExe = preferredInstallPath(e.goos, os.Getenv("LOCALAPPDATA"), home)
+	return e
+}
+
+// standardInstallPaths lists the locations an installer or package manager
+// manages: %LOCALAPPDATA%\Citadel\citadel.exe on Windows, install.sh's
+// /usr/local/bin/citadel elsewhere, and Homebrew's stable <prefix>/bin/citadel
+// on macOS.
+func standardInstallPaths(goos, localAppData, home string) []string {
+	if goos == "windows" {
+		root := localAppData
+		if root == "" {
+			root = filepath.Join(home, "AppData", "Local")
+		}
+		return []string{filepath.Join(root, "Citadel", "citadel.exe")}
+	}
+	if goos == "darwin" {
+		return []string{"/opt/homebrew/bin/citadel", "/usr/local/bin/citadel"}
+	}
+	return []string{"/usr/local/bin/citadel"}
+}
+
+// preferredInstallPath is the existing standard install to use, or the
+// platform default when nothing is installed there yet.
+func preferredInstallPath(goos, localAppData, home string) string {
+	paths := standardInstallPaths(goos, localAppData, home)
+	for _, p := range paths {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+			return p
+		}
+	}
+	return paths[len(paths)-1]
+}
+
+// sameExecutablePath reports whether a and b name the same file, following
+// symlinks when both exist. Windows paths compare case-insensitively.
+func sameExecutablePath(a, b, goos string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if goos == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	return aerr == nil && berr == nil && os.SameFile(ai, bi)
+}
+
+// localConfigExecutable chooses the path to record in a harness entry. A
+// binary started from a download folder is not where updates go, so when the
+// installed copy exists the entry points there instead. Without an installed
+// copy the entry has to keep the running path, and the warning says updates
+// will not reach it.
+func localConfigExecutable(running string, env harnessEnv) (exe, note string) {
+	installed := env.installedExe
+	if installed == "" {
+		return running, ""
+	}
+	for _, p := range append(standardInstallPaths(env.goos, "", env.home), installed) {
+		if sameExecutablePath(running, p, env.goos) {
+			return running, ""
+		}
+	}
+	if fi, err := os.Stat(installed); err == nil && fi.Mode().IsRegular() {
+		return installed, fmt.Sprintf("Note: this Citadel runs from %s, not the install location. Writing the installed copy %s instead so updates reach this entry.", running, installed)
+	}
+	return running, fmt.Sprintf("Warning: this Citadel runs from %s, not the install location %s. Updates will not reach this entry; install Citadel there and run this command again.", running, installed)
 }
 
 var localArgs = []string{"local", "mcp"}
@@ -720,6 +793,10 @@ func runLocalConfig(name, exe string, env harnessEnv, write, yes, replace bool, 
 	if note := h.unverified(env); note != "" {
 		fmt.Fprintf(out, "  (unverified: %s)\n", note)
 	}
+	exe, installNote := localConfigExecutable(exe, env)
+	if installNote != "" {
+		fmt.Fprintln(out, installNote)
+	}
 	if h.name == "copilot" {
 		fmt.Fprintln(out, "  (VS Code keeps its own MCP servers in mcp.json under a \"servers\" key; this file is the Copilot CLI's.)")
 	}
@@ -790,6 +867,9 @@ type harnessConfigStatus struct {
 	Points bool
 	// Command is that entry's command (for the doctor line).
 	Command string
+	// Warning explains why the entry is stale: it runs a Citadel binary that
+	// is neither the running nor the installed one, or an older version.
+	Warning string
 }
 
 // entryPoints reports whether a server entry runs `<existing exe> local mcp`.
@@ -797,9 +877,56 @@ func entryPoints(command string, args []string, exists func(string) bool) bool {
 	return command != "" && reflect.DeepEqual(args, localArgs) && exists(command)
 }
 
+// harnessBinaries is the running/installed binary identity used to judge a
+// harness entry. readVersion is injectable for tests; nil reads Go build
+// metadata, which never executes the binary.
+type harnessBinaries struct {
+	goos        string
+	running     string
+	installed   string
+	version     string
+	readVersion func(string) (string, error)
+}
+
+// warningFor reports a stale entry, or "" when it points at the running or
+// installed binary at a current version.
+func (b harnessBinaries) warningFor(command string) string {
+	if b.running == "" && b.installed == "" {
+		return ""
+	}
+	running := sameExecutablePath(command, b.running, b.goos)
+	installed := sameExecutablePath(command, b.installed, b.goos)
+	if !running && !installed {
+		return fmt.Sprintf("runs %s, which is not this Citadel or the installed copy; updates will not reach it", command)
+	}
+	if b.version == "" || sameExecutablePath(b.running, b.installed, b.goos) {
+		return ""
+	}
+	read := b.readVersion
+	if read == nil {
+		read = func(path string) (string, error) {
+			v, err := update.ReadExecutableVersion(path)
+			return v.Version, err
+		}
+	}
+	named, err := read(command)
+	if err != nil || named == "" || update.VersionsEqual(named, b.version) {
+		return ""
+	}
+	if rel, err := update.CompareReleaseVersions(b.version, named); err == nil && rel == update.TargetNewer {
+		return fmt.Sprintf("runs an older Citadel (%s) than this one (%s); updates will not reach it", named, b.version)
+	}
+	return ""
+}
+
 // detectHarnessConfigs reports which harness config files exist and whether
 // one of their servers runs `citadel local mcp` from an existing executable.
 func detectHarnessConfigs(env harnessEnv) []harnessConfigStatus {
+	return detectHarnessConfigsWith(env, harnessBinaries{})
+}
+
+// detectHarnessConfigsWith also flags entries that point at a stale binary.
+func detectHarnessConfigsWith(env harnessEnv, bins harnessBinaries) []harnessConfigStatus {
 	exists := func(p string) bool {
 		fi, err := os.Stat(p)
 		return err == nil && fi.Mode().IsRegular()
@@ -846,6 +973,7 @@ func detectHarnessConfigs(env harnessEnv) []harnessConfigStatus {
 			}
 			if entryPoints(cmd, args, exists) {
 				st.Points, st.Command = true, cmd
+				st.Warning = bins.warningFor(cmd)
 				break
 			}
 		}

@@ -54,6 +54,7 @@ func realLocalDoctorDeps(skipLaunch bool) localDoctorDeps {
 	// Saved logins have their own per-user passphrase vault in the local
 	// state dir, separate from the node master PIN (aceteam#13503 S7).
 	stateDir := localStateDir()
+	env := systemHarnessEnv()
 	d := localDoctorDeps{
 		goos:     runtime.GOOS,
 		runner:   platform.CobrowseRunnerName(),
@@ -81,11 +82,14 @@ func realLocalDoctorDeps(skipLaunch bool) localDoctorDeps {
 			return localaudit.Verify(filepath.Join(stateDir, localaudit.DirName))
 		},
 		uploads:   localcobrowse.NewUploadSettings(stateDir, os.Getenv("CITADEL_LOCAL_UPLOADS")).Status,
-		harnesses: detectHarnessConfigs(systemHarnessEnv()),
+		harnesses: detectHarnessConfigs(env),
 		exe:       "citadel",
 	}
 	if exe, err := citadelExecutable(); err == nil {
 		d.exe = quoteExe(exe)
+		d.harnesses = detectHarnessConfigsWith(env, harnessBinaries{
+			goos: env.goos, running: exe, installed: env.installedExe, version: Version,
+		})
 		if runtime.GOOS == "windows" {
 			d.binaryOwner = func() (update.OwnerInfo, string, error) {
 				info, err := update.ExecutableOwnership(exe)
@@ -257,6 +261,9 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 	pointed := 0
 	for _, h := range d.harnesses {
 		switch {
+		case h.Points && h.Warning != "":
+			pointed++
+			warn("Harness", fmt.Sprintf("%s: %s. Fix: %s local config %s --write", h.Harness, h.Warning, d.exe, h.Harness))
 		case h.Points:
 			pointed++
 			ok("Harness", fmt.Sprintf("%s: %s runs %s local mcp", h.Harness, h.Path, h.Command))
