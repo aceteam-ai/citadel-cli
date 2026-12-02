@@ -63,7 +63,7 @@ func ReadPolicy(r io.Reader) (Policy, error) {
 	return policy, nil
 }
 
-// uniqueJSONKeys rejects ambiguous policy documents before decoding into a
+// uniqueJSONKeys rejects ambiguous JSON documents before decoding into a
 // struct. encoding/json otherwise accepts repeated fields and keeps the last
 // value, including case variants of a field name. The depth bound is far above
 // this schema's nesting but prevents untrusted arrays from growing the stack.

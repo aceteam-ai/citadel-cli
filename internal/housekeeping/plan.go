@@ -94,7 +94,7 @@ type Receipt struct {
 // commands. Parser and underlying I/O errors never echo supplied content.
 func ReadInput(r io.Reader) (Input, error) {
 	data, err := io.ReadAll(io.LimitReader(r, MaxInputBytes+1))
-	if err != nil || len(data) > MaxInputBytes {
+	if err != nil || len(data) > MaxInputBytes || !uniqueJSONKeys(data) {
 		return Input{}, ErrInput
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))

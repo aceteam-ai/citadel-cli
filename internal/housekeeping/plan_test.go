@@ -189,6 +189,15 @@ func TestReadInputIsBoundedStrictAndDoesNotReflectContent(t *testing.T) {
 			t.Fatal("unbounded/unknown/trailing input accepted or leaked")
 		}
 	}
+	for _, raw := range []string{
+		`{"version":2,"version":1,"targets":[]}`,
+		`{"version":1,"targets":[{"id":"cache-a","ID":"cache-b","kind":"scratch"}]}`,
+		`{"version":1,"targets":[{"id":"cache-a","kind":"scratch","observation":{"open_handles":"no","Open_Handles":"yes"}}]}`,
+	} {
+		if _, err := ReadInput(strings.NewReader(raw)); err != ErrInput {
+			t.Fatalf("ambiguous JSON accepted: %v", err)
+		}
+	}
 }
 
 func TestPlanBoundaryTimesZeroSpaceAndEstimateOverflow(t *testing.T) {
