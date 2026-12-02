@@ -93,6 +93,10 @@ func TestStorageProfileObjectPullChecksLiveFilesPermission(t *testing.T) {
 	if pull.Enabled == nil || !pull.Enabled() {
 		t.Fatal("OBJECT_PULL did not receive the live Files permission")
 	}
+	gate := storageFileGate{inner: worker.NewLegacyHandlerAdapter(worker.JobTypeObjectPull, pull), dir: state, typeName: worker.JobTypeObjectPull}
+	if caps, ok := gate.DeclaredCapabilities(worker.JobTypeObjectPull); !ok || caps.Lane != jobs.LaneHeavy || !caps.CooperativeCancel {
+		t.Fatalf("OBJECT_PULL lifecycle declaration = %+v, %v", caps, ok)
+	}
 	p.Files = false
 	if err := config.SavePermissions(state, p); err != nil {
 		t.Fatal(err)
