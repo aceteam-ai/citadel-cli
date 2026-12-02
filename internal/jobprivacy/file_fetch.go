@@ -74,6 +74,11 @@ func Payload(kind string, payload map[string]any) map[string]any {
 // Text removes a reflected delivery credential or node passcode while
 // preserving safe reasons.
 func Text(kind string, payload map[string]any, text string) string {
+	if IsCobrowseType(kind, payload) {
+		// An error may quote or encode user input, so literal replacement is
+		// insufficient. Retain no free-form text for a type action.
+		return "cobrowse type action details redacted"
+	}
 	if IsPrivatePayload(kind) {
 		if token, ok := payload["capability"].(string); ok && token != "" {
 			text = replaceAll(text, token)
@@ -85,11 +90,6 @@ func Text(kind string, payload map[string]any, text string) string {
 	if kind == LaneOperation {
 		if message, ok := payload[LaneMessageKey].(string); ok && message != "" {
 			text = replaceAll(text, message)
-		}
-	}
-	if IsCobrowseType(kind, payload) {
-		if typed, ok := payload[CobrowseTypeTextKey].(string); ok && typed != "" {
-			text = replaceAll(text, typed)
 		}
 	}
 	return redactPasscode(payload, text)

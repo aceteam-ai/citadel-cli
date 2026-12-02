@@ -15,6 +15,7 @@ func TestCobrowseTypedTextNeverEntersRetainedPayloadOrFailure(t *testing.T) {
 	}
 	for _, value := range []string{
 		Text(CobrowseSession, payload, "failed to type "+secret),
+		Text(CobrowseSession, payload, `failed to type "SYNTHETIC-TYPED-SECRET-2053"`),
 		Error(CobrowseSession, payload, errors.New("failed to type "+secret)).Error(),
 		FailureData(CobrowseSession, payload, errors.New("failed to type "+secret), map[string]any{"raw": secret})["error"].(string),
 	} {
