@@ -14,6 +14,13 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
+func TestDesiredWorkerInferenceQueuesIncludesAssignedQueue(t *testing.T) {
+	got := desiredWorkerInferenceQueues(nil, "jobs:v1:tag:gpu:synthetic")
+	if !containsStr(got, "jobs:v1:tag:gpu:synthetic") || !containsStr(got, "jobs:v1:gpu-general") {
+		t.Fatalf("desired inference queues = %v", got)
+	}
+}
+
 // TestResolveWorkerQueues_FetchUnavailable pins the boot-time queue set and
 // the InferenceQueueReconciler gap decision when FetchWorkerConfig cannot be
 // reached (WorkQueue and OrgID both stay empty, degrading gracefully to

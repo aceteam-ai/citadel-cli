@@ -201,7 +201,7 @@ func resolveWorkerQueues(ctx context.Context, p workerQueueParams) workerQueueRe
 
 	// The reconciler owns this full inference set so it can leave the queues
 	// when the last engine stops and rejoin when an engine starts again.
-	missing := missingQueues(capabilities.InferenceQueues(p.NodeCaps, true), queueNames)
+	missing := missingQueues(desiredWorkerInferenceQueues(p.NodeCaps, workQueue), queueNames)
 
 	return workerQueueResult{
 		WorkQueue: workQueue,
@@ -209,6 +209,17 @@ func resolveWorkerQueues(ctx context.Context, p workerQueueParams) workerQueueRe
 		Queues:    queueNames,
 		Missing:   missing,
 	}
+}
+
+// desiredWorkerInferenceQueues includes an API-assigned inference work queue
+// alongside the locally derived queues. The reconciler must leave and rejoin
+// both when serving changes.
+func desiredWorkerInferenceQueues(caps *capabilities.NodeCapabilities, workQueue string) []string {
+	queues := capabilities.InferenceQueues(caps, true)
+	if capabilities.IsInferenceQueue(workQueue) {
+		queues = appendUniqueQueues(queues, []string{workQueue})
+	}
+	return queues
 }
 
 // resolveDirectRedisQueues is the authority for the Redis Streams queue set a

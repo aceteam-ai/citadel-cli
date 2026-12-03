@@ -2369,7 +2369,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 			return fmt.Errorf("failed to connect to Redis API: %w", err)
 		}
 
-		if desired := capabilities.InferenceQueues(ccNodeCaps, true); !workerHeld && role != config.WorkerRoleControl && len(desired) > 0 {
+		if desired := desiredWorkerInferenceQueues(ccNodeCaps, ccQueueResult.WorkQueue); !workerHeld && role != config.WorkerRoleControl && len(desired) > 0 {
 			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(
 				desired,
 				nodeIsServingModels,
