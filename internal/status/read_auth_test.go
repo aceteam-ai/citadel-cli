@@ -1,0 +1,46 @@
+package status
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestStatusReadRoutesRequirePeerOrOrgToken(t *testing.T) {
+	s := NewServer(ServerConfig{
+		OrgID:          "org-test",
+		TokenValidator: &mockTokenValidator{validToken: "valid-token"},
+		ReadPeerVerifier: func(_ context.Context, remote string) bool {
+			return remote == "100.64.0.2:1234"
+		},
+	}, nil)
+	mux := s.buildMux()
+	check := func(path, remote, token string, forwarded bool, want int) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.RemoteAddr = remote
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		if forwarded {
+			r.Header.Set("X-Forwarded-For", "127.0.0.1")
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, r)
+		if rec.Code != want {
+			t.Errorf("%s from %s: got %d, want %d", path, remote, rec.Code, want)
+		}
+	}
+	for _, path := range []string{"/status", "/worker", "/services", "/resources"} {
+		check(path, "100.64.0.3:1234", "", false, http.StatusForbidden)
+		check(path, "192.0.2.1:1234", "", false, http.StatusForbidden)
+	}
+	check("/worker", "127.0.0.1:1234", "", false, http.StatusOK)
+	check("/worker", "100.64.0.2:1234", "", false, http.StatusOK)
+	check("/worker", "100.64.0.3:1234", "valid-token", false, http.StatusOK)
+	check("/worker", "100.64.0.2:1234", "", true, http.StatusForbidden)
+	check("/health", "100.64.0.3:1234", "", false, http.StatusOK)
+	check("/ping", "100.64.0.3:1234", "", false, http.StatusOK)
+	check("/gateway-cert.pem", "100.64.0.3:1234", "", false, http.StatusNoContent)
+}

@@ -1826,6 +1826,8 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	// Start status server if enabled
 	var controlTLSProvider func() *status.ControlTLSReport
+	var statusReadValidator terminal.TokenValidator
+	var statusReadOrgID string
 	if workStatusPort > 0 {
 		serverCfg := status.ServerConfig{
 			Port:        workStatusPort,
@@ -1838,7 +1840,8 @@ func runWork(cmd *cobra.Command, args []string) {
 			// Loopback + mesh by default; a LAN bind is an explicit opt-in.
 			BindLAN: statusBindLAN(workStatusBindLAN),
 			// Read-only /agent/* routes admit only a verified same-owner peer.
-			PeerVerifier: meshPeerVerifier(network.WhoIsPeer),
+			PeerVerifier:     meshPeerVerifier(network.WhoIsPeer),
+			ReadPeerVerifier: meshStatusReadVerifier(network.WhoIsPeer, platformAllowedLoginsCached()),
 		}
 
 		// Publish the gateway's self-signed leaf cert at GET /gateway-cert.pem so
@@ -1867,6 +1870,8 @@ func runWork(cmd *cobra.Command, args []string) {
 			serverCfg.TokenValidator = terminal.NewCachingTokenValidator(baseURL, statusOrgID, statusAPIToken, 30*time.Second)
 			serverCfg.OrgID = statusOrgID
 		}
+
+		statusReadValidator, statusReadOrgID = serverCfg.TokenValidator, serverCfg.OrgID
 
 		// Register desktop endpoints when permissions allow and auth is available.
 		// The handlers perform per-request readiness checks, so VNC does not need
@@ -2720,6 +2725,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// the operator's platform-infra allowlist (platform-exposure.json) adds
 		// named platform logins. See internal/gateway/v1_auth.go.
 		gw.SetV1AllowedLogins(platformAllowedLoginsCached())
+		gw.SetStatusReadTokenValidator(statusReadValidator, statusReadOrgID)
 		warnGatewayLANBind("--gateway-bind", workGatewayBind)
 		if key, err := config.LoadOrCreateExposeSigningKey(platform.ConfigDir()); err != nil {
 			Log("warning: gateway link-token signing disabled: %v", err)
