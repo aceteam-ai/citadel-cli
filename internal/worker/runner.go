@@ -1386,6 +1386,9 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		if actualErr == nil {
 			actualErr = errors.New("terminal job failure")
 		}
+		if jobprivacy.CobrowseInputField(job.Type, job.Payload) != "" {
+			r.log("error", "Job %s terminal failure: %v", job.ID, actualErr)
+		}
 		r.recordJob(buildUsageRecord(job, "failed", startTime, endTime, result, actualErr))
 		_ = stream.WriteError(actualErr, false)
 		_ = r.source.Fail(ctx, job, actualErr, map[string]any{"terminal_failure": true})

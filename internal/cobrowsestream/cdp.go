@@ -67,9 +67,11 @@ type cdpClient struct {
 
 	// metaMu guards CSS viewport dimensions used by the input path. A
 	// screencast event or the idle-page fallback supplies them.
-	metaMu sync.Mutex
-	lastW  float64
-	lastH  float64
+	metaMu         sync.Mutex
+	lastW          float64
+	lastH          float64
+	maskMu         sync.Mutex
+	maskRegistered bool
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -315,9 +317,7 @@ func (c *cdpClient) Done() <-chan struct{} { return c.done }
 func (c *cdpClient) startScreencast(quality, maxWidth, maxHeight, everyNth int) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := cobrowsemask.Install(func(method string, params map[string]any) (map[string]any, error) {
-		return c.command(ctx, method, params)
-	}); err != nil {
+	if err := c.ensureCaptureMask(ctx); err != nil {
 		return err
 	}
 	return c.send("Page.startScreencast", map[string]any{
@@ -333,9 +333,7 @@ func (c *cdpClient) startScreencast(quality, maxWidth, maxHeight, everyNth int) 
 // dimensions when an idle page has not produced a screencast frame. Input
 // uses CSS coordinates, so JPEG pixel dimensions are not a safe substitute.
 func (c *cdpClient) captureFirstFrame(ctx context.Context, quality int) ([]byte, error) {
-	if err := cobrowsemask.Install(func(method string, params map[string]any) (map[string]any, error) {
-		return c.command(ctx, method, params)
-	}); err != nil {
+	if err := c.ensureCaptureMask(ctx); err != nil {
 		return nil, err
 	}
 	result, err := c.command(ctx, "Page.captureScreenshot", map[string]any{
@@ -372,6 +370,22 @@ func (c *cdpClient) captureFirstFrame(ctx context.Context, quality int) ([]byte,
 	}
 	c.metaMu.Unlock()
 	return jpeg, nil
+}
+
+func (c *cdpClient) ensureCaptureMask(ctx context.Context) error {
+	c.maskMu.Lock()
+	defer c.maskMu.Unlock()
+	call := func(method string, params map[string]any) (map[string]any, error) {
+		return c.command(ctx, method, params)
+	}
+	if c.maskRegistered {
+		return cobrowsemask.Verify(call)
+	}
+	if err := cobrowsemask.Install(call); err != nil {
+		return err
+	}
+	c.maskRegistered = true
+	return nil
 }
 
 // stopScreencast asks Chrome to stop emitting frames. Best-effort politeness:

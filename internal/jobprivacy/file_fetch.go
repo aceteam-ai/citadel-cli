@@ -180,7 +180,15 @@ func FailureData(kind string, payload map[string]any, err error, data map[string
 		message = Error(kind, payload, err).Error()
 	}
 	fields := map[string]any{"error": message}
-	if !IsPrivatePayload(kind) && CobrowseInputField(kind, payload) == "" {
+	if CobrowseInputField(kind, payload) != "" {
+		// Keep the runner's fixed terminal marker without accepting arbitrary
+		// handler data, which could echo the input in another field.
+		if terminal, ok := data["terminal_failure"].(bool); ok {
+			fields["terminal_failure"] = terminal
+		}
+		return fields
+	}
+	if !IsPrivatePayload(kind) {
 		for key, value := range data {
 			fields[key] = value
 		}

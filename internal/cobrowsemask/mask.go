@@ -74,6 +74,12 @@ func Install(call Command) error {
 	if id, _ := registration["identifier"].(string); id == "" {
 		return fmt.Errorf("capture mask unavailable")
 	}
+	return Verify(call)
+}
+
+// Verify checks the current document before each capture without registering
+// another new-document script or document-wide observer on the CDP session.
+func Verify(call Command) error {
 	result, err := call("Runtime.evaluate", map[string]any{"expression": Script, "returnByValue": true})
 	if err != nil || result["exceptionDetails"] != nil || result["result"] == nil {
 		return fmt.Errorf("capture mask unavailable")

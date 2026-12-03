@@ -465,6 +465,8 @@ func (f *fakeCDPServer) respond(method string, params map[string]any) map[string
 	switch method {
 	case "Page.addScriptToEvaluateOnNewDocument":
 		return map[string]any{"identifier": "synthetic"}
+	case "DOM.getDocument":
+		return map[string]any{"root": map[string]any{"nodeName": "#document"}}
 	case "Runtime.evaluate":
 		expr, _ := params["expression"].(string)
 		var val any

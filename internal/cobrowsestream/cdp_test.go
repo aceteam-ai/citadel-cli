@@ -100,6 +100,40 @@ func TestCaptureFirstFrameRejectsInvalidCSSViewport(t *testing.T) {
 	}
 }
 
+func TestCaptureFirstFrameReusesScreencastMaskRegistration(t *testing.T) {
+	f := newFakeChrome()
+	defer f.close()
+	withFakeCDP(t, f)
+	cdp, err := dialCDP(9222, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdp.Close()
+	if err := cdp.startScreencast(60, 1280, 720, 1); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	methods := append([]string(nil), f.methods...)
+	f.mu.Unlock()
+	registered, verified := 0, 0
+	for _, method := range methods {
+		if method == "Page.addScriptToEvaluateOnNewDocument" {
+			registered++
+		}
+		if method == "DOM.getDocument" {
+			verified++
+		}
+	}
+	if registered != 1 || verified != 2 {
+		t.Fatalf("mask lifecycle registered %d scripts and verified %d captures: %v", registered, verified, methods)
+	}
+}
+
 // wsURL returns the DevTools WebSocket URL cdpTargetURL should resolve to.
 func (f *fakeChrome) wsURL() string {
 	return "ws" + strings.TrimPrefix(f.server.URL, "http") + "/devtools/page/1"
