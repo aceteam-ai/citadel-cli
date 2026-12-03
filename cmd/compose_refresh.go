@@ -244,7 +244,7 @@ func runningPublishedHostPort(engineBin, containerName string) (int, bool) {
 // compose templates were changed to publish on 127.0.0.1 (loopback) instead of
 // 0.0.0.0 by aceteam-ai/aceteam#9523 (PR #1025) and its follow-up sweep
 // aceteam-ai/citadel-cli#1060 (extraction/diffusers/transcribe). These
-// engines have no auth of their own, so a running container left bound to all
+// engines default to loopback, so a running container left bound to all
 // interfaces after an auto-update is the unauthenticated-LLM-on-the-LAN exposure
 // #1025 closed for fresh materializations but could not reach on already-running
 // containers (aceteam-ai/citadel-cli#1030). It is deliberately NARROWER than
@@ -253,6 +253,7 @@ func runningPublishedHostPort(engineBin, containerName string) (int, bool) {
 // pins this set against the actual compose templates so it cannot silently
 // disagree with what #1025/#1060 edited.
 var loopbackDriftEngines = map[string]struct{}{
+	"ollama":        {},
 	"vllm":          {},
 	"llamacpp":      {},
 	"bonsai":        {},

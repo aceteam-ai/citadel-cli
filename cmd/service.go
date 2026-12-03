@@ -202,7 +202,7 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 
 	// Warn (never refuse) when an embedded engine will be published on all
 	// interfaces (aceteam-ai/citadel-cli#1023) -- either an opt-in `bind: all` or
-	// an engine whose compose defaults to all-interfaces (ollama). Reads the
+	// an engine whose compose explicitly publishes on all interfaces. Reads the
 	// materialized compose so a hand-edit is reflected too.
 	if composeContent, readErr := os.ReadFile(composeFilePath); readErr == nil {
 		if warning := engineBindExposureWarning(serviceName, string(composeContent), bindEnv); warning != "" {

@@ -18,12 +18,8 @@
 // CITADEL_<SVC>_BIND ONLY when the manifest `bind:` field is explicitly set, so
 // an unset field falls through to the compose `:-` default:
 //
-//   - the no-auth engines (vllm/llamacpp/bonsai/unlimited-ocr/sglang, and the
-//     #1060 sweep of extraction/diffusers/transcribe) default to
-//     127.0.0.1 (loopback),
-//   - ollama defaults to 0.0.0.0 because at least one catalog app reaches it via
-//     host.docker.internal, which lands on the docker0 bridge gateway a loopback
-//     publish would refuse (see services/compose/ollama.yml).
+//   - the engine templates, including ollama, default to 127.0.0.1 (loopback).
+//     An explicit `bind: all` selects 0.0.0.0 when needed.
 //
 // This file is the single authority both the loopback host-port test parsers
 // (services/embed_test.go, internal/apps/hostport_collision_test.go), the #1030

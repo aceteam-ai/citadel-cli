@@ -1372,7 +1372,7 @@ func printServiceInfo(w *tabwriter.Writer) {
 
 		// aceteam-ai/citadel-cli#1023: warn when an embedded engine is published
 		// on all interfaces with no auth of its own (an opt-in `bind: all`, or an
-		// engine defaulting to all-interfaces like ollama).
+		// an engine explicitly bound to all interfaces).
 		if warning := serviceBindExposureWarning(service, configDir); warning != "" {
 			fmt.Fprintf(w, "    %s %s\n", warnColor.Sprint("⚠️  network exposure:"), warning)
 		}

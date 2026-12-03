@@ -91,3 +91,13 @@ func TestAllAppsHaveRequiredFields(t *testing.T) {
 		}
 	}
 }
+
+func TestOllamaWebUIJoinsComposeNetwork(t *testing.T) {
+	m, ok := Lookup("ollama-webui")
+	if !ok {
+		t.Fatal("missing web UI")
+	}
+	if m.NetworkPeer != "citadel-ollama" || m.Env["OLLAMA_BASE_URL"] != "http://citadel-ollama:11434" {
+		t.Fatalf("web UI network configuration = %q, %q", m.NetworkPeer, m.Env["OLLAMA_BASE_URL"])
+	}
+}

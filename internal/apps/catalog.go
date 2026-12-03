@@ -35,6 +35,7 @@ type AppManifest struct {
 	Ports       map[int]int       // Container port -> suggested host port
 	Volumes     []VolumeMount     // Data volumes to persist
 	Env         map[string]string // Default environment variables
+	NetworkPeer string            // Compose container whose default network this app joins
 	HealthCheck *HealthCheck      // Optional health check configuration
 }
 
@@ -126,8 +127,9 @@ var builtinCatalog = map[string]AppManifest{
 			{HostPath: "data", ContainerPath: "/app/backend/data"},
 		},
 		Env: map[string]string{
-			"OLLAMA_BASE_URL": "http://host.docker.internal:11434",
+			"OLLAMA_BASE_URL": "http://citadel-ollama:11434",
 		},
+		NetworkPeer: "citadel-ollama",
 		HealthCheck: &HealthCheck{
 			HTTPPath:        "/",
 			IntervalSeconds: 3,
