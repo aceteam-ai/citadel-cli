@@ -20,15 +20,10 @@ import (
 // re-checking "am I serving" on the heartbeat's existing ~30s tick (via
 // Reconcile) and subscribing once serving flips false->true.
 //
-// Deliberately subscribe-only: it never removes a queue when serving flips
-// back to false. Redis Streams has no clean "unsubscribe" here (JobSource has
-// no RemoveQueue, and dropping a consumer mid-flight raises a pending-entries
-// question this issue does not need to answer), and a brief period where a
-// now-idle node stays subscribed to gpu-general is the same tradeoff
-// direct-Redis mode already accepts unconditionally. Once subscribed, a
-// reconciler instance is done: it does not re-probe or re-subscribe again
-// (AddQueue is idempotent regardless, but skipping the repeat probe avoids
-// steady-state work on an already-healthy node).
+// When RemoveQueue is configured, each heartbeat also checks for a stopped
+// engine and leaves the inference queues. An already claimed delivery can
+// finish, while the next poll uses a fresh queue snapshot. Without RemoveQueue
+// the legacy subscribe-only behavior remains available to existing callers.
 type InferenceQueueReconciler struct {
 	// IsServing reports whether this node currently has a serving engine. In
 	// production this wraps status.DiscoverLocalEngines under a short timeout
@@ -39,14 +34,29 @@ type InferenceQueueReconciler struct {
 	// production this closes over the concrete *APISource/*RedisSource
 	// AddQueue method (their signatures differ, so cmd/work.go adapts).
 	AddQueue func(ctx context.Context, queue string) error
+	// RemoveQueue leaves an inference queue when the engine stops. Optional for
+	// callers using the older subscribe-only contract.
+	RemoveQueue func(ctx context.Context, queue string) error
 
 	// Log, if set, receives one line per state transition. Optional.
 	Log func(format string, args ...any)
 
 	mu         sync.Mutex
-	queues     []string // the inference queue(s) to add once serving is true
-	subscribed bool     // true once every queue has been added successfully
+	queues     []string // the inference queue(s) to join while serving
+	subscribed bool     // current joined state
 	probing    bool     // true while an IsServing/AddQueue probe is in flight
+}
+
+// SetSubscribed records the boot-time queue state before the first heartbeat.
+// A worker that starts with an engine already serving must still detect a
+// later stop and leave those queues.
+func (r *InferenceQueueReconciler) SetSubscribed(subscribed bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.subscribed = subscribed
+	r.mu.Unlock()
 }
 
 // NewInferenceQueueReconciler builds a reconciler for the given queue set. An
@@ -87,7 +97,7 @@ func (r *InferenceQueueReconciler) Reconcile(ctx context.Context) {
 		return
 	}
 	r.mu.Lock()
-	if r.subscribed || r.probing || len(r.queues) == 0 || r.IsServing == nil || r.AddQueue == nil {
+	if (r.subscribed && r.RemoveQueue == nil) || r.probing || len(r.queues) == 0 || r.IsServing == nil || r.AddQueue == nil {
 		r.mu.Unlock()
 		return
 	}
@@ -104,17 +114,29 @@ func (r *InferenceQueueReconciler) Reconcile(ctx context.Context) {
 	// concurrent Reconcile call (or the run loop) waiting on it. `probing`
 	// above is what actually prevents pile-up; the lock here is only ever
 	// held briefly.
-	if !r.IsServing(ctx) {
-		return
-	}
+	serving := r.IsServing(ctx)
 
 	r.mu.Lock()
-	if r.subscribed { // re-check: another goroutine may have won the race above
+	subscribed := r.subscribed
+	queues := append([]string(nil), r.queues...)
+	r.mu.Unlock()
+	if serving == subscribed {
+		return
+	}
+	if !serving {
+		for _, q := range queues {
+			if err := r.RemoveQueue(ctx, q); err != nil {
+				if r.Log != nil {
+					r.Log("inference-queue reconcile: failed to leave %s: %v (will retry)", q, err)
+				}
+				return
+			}
+		}
+		r.mu.Lock()
+		r.subscribed = false
 		r.mu.Unlock()
 		return
 	}
-	queues := append([]string(nil), r.queues...)
-	r.mu.Unlock()
 
 	for _, q := range queues {
 		if err := r.AddQueue(ctx, q); err != nil {

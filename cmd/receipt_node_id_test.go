@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
@@ -64,7 +65,9 @@ func TestBuildNodeJobHandlersChatReceiptSignsRoutingName(t *testing.T) {
 	if h == nil {
 		t.Fatal("buildNodeJobHandlers returned no LLM inference handler")
 	}
-	h.WithSigner(fakeReceiptSigner{}).WithOnlyBackends(map[string]string{"bonsai": srv.URL}).WithRequestRecorder(func(string) {})
+	h.WithSigner(fakeReceiptSigner{}).WithOnlyBackends(map[string]string{"bonsai": srv.URL}).WithRequestRecorder(func(string) {}).WithLocalEngines(func(context.Context) []status.LocalEngine {
+		return []status.LocalEngine{{Name: "bonsai", Models: []string{"fixture"}}}
+	})
 	job := &worker.Job{ID: "wiring-job", Type: worker.JobTypeLLMInference, Payload: map[string]any{
 		"backend": "bonsai", "model": "fixture",
 		"messages": []map[string]any{{"role": "user", "content": "fixture"}},

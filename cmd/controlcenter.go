@@ -2284,6 +2284,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// Determine job source mode
 	var source worker.JobSource
 	var streamFactory func(job *worker.Job) worker.StreamWriter
+	var queueReporter *apiWorkerQueueReporter
 
 	// inferenceQueueReconciler mirrors cmd/work.go's #612/#824 wiring
 	// (citadel-cli #823): watches for a serving-engine transition and
@@ -2368,16 +2369,25 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		if err := apiSource.Connect(ctx); err != nil {
 			return fmt.Errorf("failed to connect to Redis API: %w", err)
 		}
+		queueReporter = &apiWorkerQueueReporter{
+			source: apiSource, dir: network.GetNodeConfigDir(), pid: os.Getpid(),
+			onError: func(err error) { activity("warning", fmt.Sprintf("worker queue snapshot unavailable: %v", err)) },
+		}
+		queueReporter.Refresh()
 
-		if len(ccMissingQueues) > 0 {
+		if desired := desiredWorkerInferenceQueues(ccNodeCaps, ccQueueResult.WorkQueue); !workerHeld && role != config.WorkerRoleControl && len(desired) > 0 {
 			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(
-				ccMissingQueues,
+				desired,
 				nodeIsServingModels,
 				func(_ context.Context, queue string) error {
-					apiSource.AddQueue(queue) // APISource creates its consumer group lazily; no error to surface
+					queueReporter.AddQueue(queue) // APISource creates its consumer group lazily
 					return nil
 				},
 			)
+			inferenceQueueReconciler.SetSubscribed(ccServing && len(ccMissingQueues) == 0)
+			inferenceQueueReconciler.RemoveQueue = func(_ context.Context, queue string) error {
+				return queueReporter.RemoveQueue(queue)
+			}
 		}
 
 		// Enable WebSocket for real-time pub/sub. Same defect and same fix as
@@ -2446,8 +2456,8 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		}
 		if perNodeOrgID != "" {
 			perNodeQueue := nodeQueueName(perNodeOrgID, headscaleNodeID)
-			if apiSrc, ok := source.(*worker.APISource); ok {
-				apiSrc.AddQueue(perNodeQueue)
+			if queueReporter != nil {
+				queueReporter.AddQueue(perNodeQueue)
 			}
 			activity("info", fmt.Sprintf("Per-node shell stream: %s", perNodeQueue))
 		} else {
