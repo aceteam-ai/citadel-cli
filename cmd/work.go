@@ -991,6 +991,16 @@ func runWork(cmd *cobra.Command, args []string) {
 	// (job counts, poll time) and the status server's /agent/* endpoints, which
 	// answer over the tsnet mesh even when Redis job consumption is broken.
 	workerState := worker.NewWorkerState()
+	var queueMarkerMu sync.Mutex
+	workerState.SetQueueObserver(func(_ []string) {
+		queueMarkerMu.Lock()
+		defer queueMarkerMu.Unlock()
+		// Read inside the write lock: concurrent queue updates cannot finish
+		// with an older snapshot on disk.
+		if err := writeWorkerQueueMarker(network.GetNodeConfigDir(), os.Getpid(), workerState.Snapshot().Queues); err != nil {
+			Debug("worker queue snapshot unavailable: %v", err)
+		}
+	})
 	var platformRedials []func()
 
 	if workRedisURL == "" && deviceConfig != nil && deviceConfig.DeviceAPIToken != "" {

@@ -189,25 +189,14 @@ func printWorkerInfo(w io.Writer) {
 	}
 	fmt.Fprintf(w, "  %s\t%s (%s)\n", labelColor.Sprint("Status:"), goodColor.Sprint("running"), detail)
 	printPubSubInfo(w)
-	printWorkerQueues(w)
+	printWorkerQueues(w, pid)
 	printBackendHealth(w)
 }
 
 // printWorkerQueues reads the live worker's subscribed set, rather than
 // reconstructing it from hardware. The serving gate can change it at runtime.
-func printWorkerQueues(w io.Writer) {
-	port := resolveStatusPort()
-	if port <= 0 {
-		fmt.Fprintln(w, "  Queues:\tunknown (worker status server unavailable)")
-		return
-	}
-	body, err := httpGetBodyErr(&http.Client{Timeout: pubSubProbeCheapTimeout},
-		fmt.Sprintf("http://127.0.0.1:%d/worker", port))
-	if err != nil {
-		fmt.Fprintln(w, "  Queues:\tunknown (worker status server unavailable)")
-		return
-	}
-	queues, ok := parseWorkerQueues(body)
+func printWorkerQueues(w io.Writer, holderPID int) {
+	queues, ok := workerQueuesForStatus(resolveStatusPort(), network.GetNodeConfigDir(), holderPID)
 	if !ok {
 		fmt.Fprintln(w, "  Queues:\tunknown (worker did not report queues)")
 		return
@@ -233,6 +222,24 @@ func printWorkerQueues(w io.Writer) {
 	} else {
 		fmt.Fprintln(w, "  Inference:\tno serving engine; not taking GPU jobs")
 	}
+}
+
+func workerQueuesForStatus(port int, dir string, holderPID int) ([]string, bool) {
+	// The PID-matched snapshot is available even when the default worker has
+	// no HTTP listener. Prefer it to an unrelated process on the fallback port.
+	if queues, ok := readWorkerQueueMarker(dir, holderPID); ok {
+		return queues, true
+	}
+	var queues []string
+	var ok bool
+	if port > 0 {
+		body, err := httpGetBodyErr(&http.Client{Timeout: pubSubProbeCheapTimeout},
+			fmt.Sprintf("http://127.0.0.1:%d/worker", port))
+		if err == nil {
+			queues, ok = parseWorkerQueues(body)
+		}
+	}
+	return queues, ok
 }
 
 func parseWorkerQueues(body []byte) ([]string, bool) {

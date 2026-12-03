@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
 	redisclient "github.com/aceteam-ai/citadel-cli/internal/redis"
@@ -36,13 +37,19 @@ func maskRedisURL(redisURL string) string {
 // Supports consuming from multiple queues simultaneously for tag-based routing.
 type RedisSource struct {
 	deliveryRefusals
-	client *redisclient.Client
-	config RedisSourceConfig
+	client       *redisclient.Client
+	config       RedisSourceConfig
+	primaryQueue string // client's boot-time single-queue read target
 
 	// mu guards queueNames, which is read by the run loop (Next) and may be
 	// appended to at runtime by AddQueue (e.g. /agent/resubscribe, issue #236).
 	mu         sync.RWMutex
 	queueNames []string // resolved list of queues to consume from
+	// A node that just rejected an unpinned inference delivery yields that
+	// shared queue briefly, giving a serving peer the first chance to claim
+	// the atomic replacement entry. The queue remains subscribed and is
+	// polled again after the cooldown if no peer was available.
+	unservedPauseUntil map[string]time.Time
 
 	// wake, when set (via EnableWake), makes Next return immediately on a
 	// per-node Pub/Sub nudge instead of waiting out the blocking poll (issue
@@ -128,10 +135,11 @@ func (s *RedisSource) log(level, format string, args ...interface{}) {
 // Connect establishes connection to Redis.
 func (s *RedisSource) Connect(ctx context.Context) error {
 	// Use first queue as the "primary" for the client config (backwards compat)
+	s.primaryQueue = s.queueNames[0]
 	s.client = redisclient.NewClient(redisclient.ClientConfig{
 		URL:           s.config.URL,
 		Password:      s.config.Password,
-		QueueName:     s.queueNames[0],
+		QueueName:     s.primaryQueue,
 		ConsumerGroup: s.config.ConsumerGroup,
 		BlockMs:       s.config.BlockMs,
 		MaxAttempts:   s.config.MaxAttempts,
@@ -201,11 +209,61 @@ func (s *RedisSource) getWake() *wakePump {
 // core used by both the poll-only path and the wakePump's blocking/non-blocking
 // closures.
 func (s *RedisSource) readOnce(ctx context.Context, blockMs int) (*Job, error) {
-	queues := s.snapshotQueues()
-	if len(queues) == 1 {
+	queues := s.pollQueues(time.Now())
+	if len(queues) == 0 {
+		if blockMs == redisclient.NonBlockingMs {
+			return nil, nil
+		}
+		// All subscribed queues are temporarily yielded. Respect the poll
+		// cadence and cancellation instead of spinning while peers work.
+		wait := time.Duration(blockMs) * time.Millisecond
+		if wait <= 0 || wait > time.Second {
+			wait = time.Second
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, nil
+		}
+	}
+	// nextSingle uses the client's boot-time primary queue. Dynamic removal or
+	// a temporary yield can leave only a different subscribed queue.
+	if len(queues) == 1 && queues[0] == s.primaryQueue {
 		return s.nextSingle(ctx, queues[0], blockMs)
 	}
 	return s.nextMulti(ctx, queues, blockMs)
+}
+
+const unservedQueueYield = 30 * time.Second
+
+func (s *RedisSource) pollQueues(now time.Time) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	queues := make([]string, 0, len(s.queueNames))
+	for _, queue := range s.queueNames {
+		if now.Before(s.unservedPauseUntil[queue]) {
+			continue
+		}
+		queues = append(queues, queue)
+	}
+	return queues
+}
+
+func (s *RedisSource) yieldUnservedQueue(queue string, now time.Time) {
+	if queue == "" {
+		if queues := s.snapshotQueues(); len(queues) > 0 {
+			queue = queues[0]
+		}
+	}
+	s.mu.Lock()
+	if s.unservedPauseUntil == nil {
+		s.unservedPauseUntil = make(map[string]time.Time)
+	}
+	s.unservedPauseUntil[queue] = now.Add(unservedQueueYield)
+	s.mu.Unlock()
 }
 
 // EnableWake subscribes to the node's Pub/Sub wake channel and routes Next
@@ -428,7 +486,14 @@ func (s *RedisSource) Ack(ctx context.Context, job *Job) error {
 func (s *RedisSource) Nack(ctx context.Context, job *Job, err error) error {
 	var unserved *InferenceUnservedError
 	if errors.As(err, &unserved) {
-		return s.client.SetJobStatus(ctx, job.ID, "retry", map[string]any{"reason": "engine_not_serving"})
+		if statusErr := s.client.SetJobStatus(ctx, job.ID, "retry", map[string]any{"reason": "engine_not_serving"}); statusErr != nil {
+			return statusErr
+		}
+		if requeueErr := s.client.RequeueUnservedOnQueue(ctx, job.SourceQueue, job.MessageID); requeueErr != nil {
+			return requeueErr
+		}
+		s.yieldUnservedQueue(job.SourceQueue, time.Now())
+		return nil
 	}
 	s.client.SetJobStatus(ctx, job.ID, "failed", jobprivacy.FailureData(job.Type, job.Payload, err, nil))
 	// Don't ACK - let it retry or go to DLQ on next read
