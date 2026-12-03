@@ -33,7 +33,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: releasesign check|sign|verify|verify-assets [flags]")
+		return errors.New("usage: releasesign check|sign|verify|verify-assets|attest|verify-attest [flags]")
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	keyPath := fs.String("key", "", "PKCS#8 PEM Ed25519 private key")
@@ -42,10 +42,23 @@ func run(args []string) error {
 	out := fs.String("out", "", "signature output path")
 	sigPath := fs.String("sig", "", "signature path")
 	archiveDir := fs.String("dir", "", "directory containing downloaded draft archives")
+	releaseID := fs.Int64("release-id", 0, "draft release ID")
+	commit := fs.String("commit", "", "CI source commit")
+	receipt := fs.String("receipt", "", "stage A receipt path")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	switch args[0] {
+	case "attest":
+		if *keyPath != "" || *receipt == "" || *out == "" {
+			return errors.New("attest requires --receipt and --out; key path flags are refused")
+		}
+		return attestReceipt(*tag, *releaseID, *commit, *receipt, *out)
+	case "verify-attest":
+		if *keyPath != "" || *receipt == "" || *sigPath == "" {
+			return errors.New("verify-attest requires --receipt and --sig; key path flags are refused")
+		}
+		return verifyAttestation(*tag, *releaseID, *commit, *receipt, *sigPath)
 	case "verify-assets":
 		if *in == "" || *archiveDir == "" {
 			return errors.New("verify-assets requires --in and --dir")
