@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -41,6 +42,7 @@ var (
 	initProvision          bool
 	initRelogin            bool
 	initNewDevice          bool // Force fresh registration, ignoring existing machine mapping
+	initExpectedOrg        string
 	userAddedToDockerGroup bool // Legacy non-Linux Docker provisioning
 )
 
@@ -89,6 +91,22 @@ and system user configuration (requires sudo).`,
   # Full provisioning with verbose output (for debugging)
   sudo citadel init --provision --verbose`,
 	Run: func(cmd *cobra.Command, args []string) {
+		if err := validateInitOrgID(initExpectedOrg); err != nil {
+			fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+			os.Exit(1)
+		}
+		if initExpectedOrg != "" && authkey != "" {
+			fmt.Fprintln(os.Stderr, "❌ --org requires device authorization; it cannot verify an --authkey enrollment")
+			os.Exit(1)
+		}
+		if initExpectedOrg != "" && initRelogin && !initNewDevice {
+			if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+				if err := checkInitOrg(initExpectedOrg, current.OrgID); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ %v; run 'citadel logout --yes' before changing organizations\n", err)
+					os.Exit(1)
+				}
+			}
+		}
 		// E5 owns migration of existing system workers. This read-only gate must
 		// precede identity, auth, network and configuration writes.
 		if initProvision && platform.IsLinux() {
@@ -144,6 +162,11 @@ and system user configuration (requires sudo).`,
 		// Handle --relogin: force fresh authentication while preserving network identity
 		// We disconnect but keep tsnet state (machine key) to preserve IP address
 		if initRelogin {
+			if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+				fmt.Printf("Relogin keeps the existing registration with organization %s. To move organizations, run 'citadel logout --yes' first or use --new-device.\n", current.OrgID)
+			} else {
+				fmt.Println("Relogin refreshes authentication while preserving this device's network identity; use logout --yes to change organizations.")
+			}
 			Debug("--relogin flag set, forcing fresh authentication")
 			if network.IsGlobalConnected() {
 				fmt.Print("Disconnecting... ")
@@ -169,6 +192,14 @@ and system user configuration (requires sudo).`,
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "❌ Canceled: %v\n", err)
 			os.Exit(1)
+		}
+		if initExpectedOrg != "" && choice == nexus.NetChoiceVerified {
+			if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+				if err := checkInitOrg(initExpectedOrg, current.OrgID); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ %v; run 'citadel logout --yes' before changing organizations\n", err)
+					os.Exit(1)
+				}
+			}
 		}
 
 		// On macOS, leave a running, self-updating launchd service behind so the
@@ -198,6 +229,9 @@ and system user configuration (requires sudo).`,
 		defer func() { maybeFinishLinuxNodeSetup(choice, nodeName) }()
 
 		if choice == nexus.NetChoiceDevice {
+			if initExpectedOrg != "" {
+				fmt.Printf("Expected organization: %s. Approve the device request in that organization.\n", initExpectedOrg)
+			}
 			// Preflight: verify API is reachable before starting interactive auth
 			Debug("checking API reachability...")
 			if err := nexus.CheckAPIReachable(authServiceURL); err != nil {
@@ -221,6 +255,10 @@ and system user configuration (requires sudo).`,
 					fmt.Fprintf(os.Stderr, "\nAlternative: Generate an authkey at %s/fabric\n", authServiceURL)
 					fmt.Fprintln(os.Stderr, "Then run: citadel init --authkey <your-key>")
 				}
+				os.Exit(1)
+			}
+			if err := checkInitOrg(initExpectedOrg, deviceAuthResult.Token.OrgID); err != nil {
+				fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 				os.Exit(1)
 			}
 
@@ -338,6 +376,10 @@ and system user configuration (requires sudo).`,
 					fmt.Println("⚠️  Device config not found. Authenticating...")
 					deviceAuthResult, err = runDeviceAuthFlow(authServiceURL, initNewDevice)
 					if err != nil {
+						fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+						os.Exit(1)
+					}
+					if err := checkInitOrg(initExpectedOrg, deviceAuthResult.Token.OrgID); err != nil {
 						fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 						os.Exit(1)
 					}
@@ -2106,6 +2148,22 @@ type DockerPsResult struct {
 	Image string `json:"Image"`
 }
 
+var initOrgIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+func validateInitOrgID(expected string) error {
+	if expected != "" && !initOrgIDPattern.MatchString(expected) {
+		return fmt.Errorf("--org must be an organization ID using letters, digits, '-' or '_'")
+	}
+	return nil
+}
+
+func checkInitOrg(expected, actual string) error {
+	if expected == "" || expected == actual {
+		return nil
+	}
+	return fmt.Errorf("device authorization returned a different organization; enrollment stopped before saving credentials")
+}
+
 func init() {
 	rootCmd.AddCommand(initCmd)
 	initCmd.Flags().StringVar(&authkey, "authkey", "", "The pre-authenticated key to join the network")
@@ -2116,6 +2174,7 @@ func init() {
 	initCmd.Flags().BoolVar(&initProvision, "provision", false, "Full provisioning with rootless Podman on Linux, NVIDIA toolkit, and services (requires sudo)")
 	initCmd.Flags().BoolVar(&initRelogin, "relogin", false, "Force re-authentication while preserving IP address")
 	initCmd.Flags().BoolVar(&initNewDevice, "new-device", false, "Force fresh registration, ignoring existing machine mapping")
+	initCmd.Flags().StringVar(&initExpectedOrg, "org", "", "Require device authorization to return this organization ID")
 	// Deprecated: --network-only is now the default behavior
 	initCmd.Flags().BoolVar(&initNetworkOnly, "network-only", false, "Deprecated: network-only is now the default")
 	initCmd.Flags().MarkHidden("network-only")
