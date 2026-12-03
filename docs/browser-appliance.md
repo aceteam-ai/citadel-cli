@@ -8,9 +8,10 @@ dead-letter records. In direct-Redis mode, it deletes the original stream
 entry after terminal acknowledgement. API and WebSocket delivery modes retain
 the original stream entry until the server trims it; those paths need a server
 retention change. A pending retry still needs its original delivery payload.
-The node masks every text entry field before publishing a screenshot or browser
-stream frame, including password and code inputs without autocomplete hints.
-This broad rule also hides search, chat and editor text from the live viewer.
+The node masks password and one-time-code inputs before publishing a screenshot
+or browser stream frame. It recognizes password types, password and code
+autocomplete tokens, and common code or PIN field names; other text fields
+remain visible to the viewer.
 The mask runs in an isolated browser world so page code cannot replace its DOM
 query methods. Reachable child frames are masked in their own isolated worlds.
 An inaccessible frame or existing closed shadow root refuses capture; if a

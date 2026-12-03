@@ -65,7 +65,7 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 		t.Skip("real browser test")
 	}
 	frames := make(chan screencastFrame, 4)
-	cdp, done := maskBrowserSession(t, `<!doctype html><input id="code" value="123456"><input id="switch" type="hidden" value="654321">`,
+	cdp, done := maskBrowserSession(t, `<!doctype html><input id="code" value="123456"><input id="otp-switch" type="hidden" value="654321"><input id="ac" autocomplete="section-synthetic one-time-code" value="246810"><input id="search" value="ordinary">`,
 		func(frame screencastFrame) {
 			select {
 			case frames <- frame:
@@ -79,10 +79,10 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	expression := `(() => {
-      const late = document.createElement('input'); late.value = '112233'; document.body.append(late);
-      document.querySelector('#switch').type = 'text';
+	  const late = document.createElement('input'); late.name = 'otp'; late.value = '112233'; document.body.append(late);
+	  document.querySelector('#otp-switch').type = 'text';
       return new Promise(resolve => requestAnimationFrame(() => resolve(JSON.stringify([
-        document.querySelector('#code'), document.querySelector('#switch'), late
+	    document.querySelector('#code'), document.querySelector('#otp-switch'), document.querySelector('#ac'), late
       ].map(x => getComputedStyle(x).webkitTextFillColor)))));
     })()`
 	res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{"expression": expression, "awaitPromise": true, "returnByValue": true})
@@ -92,13 +92,24 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 	inner, _ := res["result"].(map[string]any)
 	value, _ := inner["value"].(string)
 	var colors []string
-	if err := json.Unmarshal([]byte(value), &colors); err != nil || len(colors) != 3 {
+	if err := json.Unmarshal([]byte(value), &colors); err != nil || len(colors) != 4 {
 		t.Fatalf("mask styles unavailable: %q, %v; CDP result: %v", value, err, res)
 	}
 	for _, color := range colors {
 		if color != "rgba(0, 0, 0, 0)" {
 			t.Fatalf("captured input was visible: %v", colors)
 		}
+	}
+	ordinary, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    "getComputedStyle(document.querySelector('#search')).webkitTextFillColor",
+		"returnByValue": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinaryResult, _ := ordinary["result"].(map[string]any)
+	if ordinaryResult["value"] == "rgba(0, 0, 0, 0)" {
+		t.Fatal("ordinary text field was masked")
 	}
 	// Discard startup frames, then cause another paint after the style check.
 	for {
@@ -243,9 +254,9 @@ drained:
 	// The stream stays open. A forged marker must not stop its live observer.
 	expression := `(() => {
       document.querySelector('#code').setAttribute('style', '-webkit-text-fill-color:red!important');
-      const late = document.createElement('input'); late.value = 'SYNTHETIC-LATE'; document.body.append(late);
+      const late = document.createElement('input'); late.name = 'otp'; late.value = 'SYNTHETIC-LATE'; document.body.append(late);
       const host = document.createElement('div'); document.body.append(host);
-      host.attachShadow({mode:'open'}).innerHTML = '<style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input value="SYNTHETIC-OPEN">';
+      host.attachShadow({mode:'open'}).innerHTML = '<style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input name="otp" value="SYNTHETIC-OPEN">';
       const marker = document.createElement('div');
       marker.style.cssText = 'position:fixed;top:0;right:0;width:120px;height:120px;background:blue';
       document.body.append(marker);

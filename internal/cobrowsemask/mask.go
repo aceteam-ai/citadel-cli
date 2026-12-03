@@ -11,17 +11,32 @@ import (
 )
 
 // Script runs in each new document and in the current document. It keeps the
-// control visible but makes its value invisible, including ordinary code
-// fields without autocomplete hints and type changes. Inaccessible closed
+// control visible but makes its value invisible for password and one-time-code
+// fields, including code fields without autocomplete hints and type changes.
+// Inaccessible closed
 // roots are refused by the CDP capture guard; open roots can be rescanned.
 const Script = `(() => {
-  const selector = 'input, textarea, [contenteditable]';
-  const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
+  const selector = 'input';
+  const sensitiveAC = ac => {
+    const toks = String(ac || '').toLowerCase().split(/[ \t\n\f\r]+/).filter(Boolean);
+    if (toks.at(-1) === 'webauthn') toks.pop();
+    let i = 0;
+    if (toks[i]?.startsWith('section-') && toks[i].length > 8) i++;
+    if (toks[i] === 'shipping' || toks[i] === 'billing') i++;
+    return toks.length - i === 1 && ['current-password', 'new-password', 'one-time-code'].includes(toks[i]);
+  };
+  const sensitive = field => {
+    if (field.type === 'password' || sensitiveAC(field.autocomplete)) return true;
+    if (field.type === 'hidden') return false;
+    const label = String(field.name || '') + ' ' + String(field.id || '');
+    if (/(?:^|[^a-z])(otp|one.?time|verification.?code|auth.?code|pin|code)(?:$|[^a-z])/i.test(label)) return true;
+    const max = Number(field.maxLength);
+    return field.inputMode === 'numeric' && max > 0 && max <= 8;
+  };
   const observed = new WeakSet();
   const mask = (root, observeRoots = true) => {
     for (const field of root.querySelectorAll(selector)) {
-      if (field.localName === 'input' && nonTextTypes.has(field.type.toLowerCase())) continue;
-      if (field.hasAttribute('contenteditable') && field.getAttribute('contenteditable') === 'false') continue;
+      if (!sensitive(field)) continue;
       const style = field.style;
       for (const [name, value] of [
         ['-webkit-text-security', 'disc'],
@@ -46,7 +61,7 @@ const Script = `(() => {
     observed.add(root);
     const observer = new MutationObserver(() => mask(root));
     observer.observe(root, {subtree: true, childList: true, attributes: true,
-      attributeFilter: ['type', 'autocomplete', 'style', 'contenteditable']});
+      attributeFilter: ['type', 'autocomplete', 'name', 'id', 'inputmode', 'maxlength', 'style']});
     mask(root);
   };
   // This marker lives in the isolated world. It prevents duplicate observers,

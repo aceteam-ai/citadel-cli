@@ -49,7 +49,7 @@ func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 	if strings.Join(methods, ",") != "Page.enable,Page.getFrameTree,Page.addScriptToEvaluateOnNewDocument,Page.getFrameTree,Page.createIsolatedWorld,Runtime.evaluate,Page.getFrameTree,DOM.getDocument" {
 		t.Fatalf("capture mask order = %v", methods)
 	}
-	for _, selector := range []string{`input, textarea, [contenteditable]`, `attributeFilter: ['type'`} {
+	for _, selector := range []string{`const selector = 'input'`, `one-time-code`, `attributeFilter: ['type'`} {
 		if !strings.Contains(Script, selector) {
 			t.Fatalf("mask lacks %s", selector)
 		}
