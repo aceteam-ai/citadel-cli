@@ -58,12 +58,16 @@ func Install(ctx context.Context, runner CommandRunner, manifest AppManifest, ho
 			return "", err
 		}
 		args = append(args, "--network", network)
+	} else if manifest.HostNetwork {
+		args = append(args, "--network", "host")
 	}
 
 	// Port mapping: use a single host port mapped to the first container port.
-	for containerPort := range manifest.Ports {
-		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", hostPort, containerPort))
-		break // only map the first port
+	if !manifest.HostNetwork {
+		for containerPort := range manifest.Ports {
+			args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", hostPort, containerPort))
+			break // only map the first port
+		}
 	}
 
 	// Volume mounts.
@@ -78,6 +82,9 @@ func Install(ctx context.Context, runner CommandRunner, manifest AppManifest, ho
 	// Environment variables.
 	for k, v := range manifest.Env {
 		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
+	}
+	if manifest.HostNetwork {
+		args = append(args, "-e", "HOST=127.0.0.1", "-e", fmt.Sprintf("PORT=%d", hostPort))
 	}
 	for k, v := range manifest.Labels {
 		args = append(args, "--label", fmt.Sprintf("%s=%s", k, v))

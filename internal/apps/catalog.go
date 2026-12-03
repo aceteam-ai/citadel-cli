@@ -5,6 +5,7 @@ package apps
 import (
 	"crypto/rand"
 	"math/big"
+	"runtime"
 	"sort"
 )
 
@@ -37,6 +38,7 @@ type AppManifest struct {
 	Env         map[string]string // Default environment variables
 	Labels      map[string]string // Managed metadata added to the container
 	NetworkPeer string            // Compose container whose default network this app joins
+	HostNetwork bool              // Use host networking, binding the app to host loopback
 	HealthCheck *HealthCheck      // Optional health check configuration
 }
 
@@ -143,6 +145,23 @@ var builtinCatalog = map[string]AppManifest{
 func Lookup(name string) (AppManifest, bool) {
 	m, ok := builtinCatalog[name]
 	return m, ok
+}
+
+// OllamaWebUIManifest selects the endpoint for the configured Ollama service.
+// On Linux the native service uses host networking with the UI bound to
+// loopback. Other hosts use the Docker host gateway. Only a Compose service
+// provides the private network peer used by the default catalog entry.
+func OllamaWebUIManifest(native bool) AppManifest {
+	m, _ := Lookup("ollama-webui")
+	if native {
+		m.NetworkPeer = ""
+		m.Env = map[string]string{"OLLAMA_BASE_URL": "http://host.docker.internal:11434"}
+		if runtime.GOOS == "linux" {
+			m.HostNetwork = true
+			m.Env["OLLAMA_BASE_URL"] = "http://127.0.0.1:11434"
+		}
+	}
+	return m
 }
 
 // List returns all app names in sorted order.

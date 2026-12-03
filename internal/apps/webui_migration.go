@@ -10,6 +10,11 @@ import (
 const webUIName = "ollama-webui"
 const webUIMigrationLabel = "ai.aceteam.citadel.webui-migration"
 
+type webUIPortBinding struct {
+	HostIP   string `json:"HostIp"`
+	HostPort string `json:"HostPort"`
+}
+
 type webUIContainer struct {
 	ID     string `json:"Id"`
 	Config struct {
@@ -21,7 +26,8 @@ type webUIContainer struct {
 		Running bool `json:"Running"`
 	} `json:"State"`
 	HostConfig struct {
-		NetworkMode   string `json:"NetworkMode"`
+		NetworkMode   string                        `json:"NetworkMode"`
+		PortBindings  map[string][]webUIPortBinding `json:"PortBindings"`
 		RestartPolicy struct {
 			Name string `json:"Name"`
 		} `json:"RestartPolicy"`
@@ -31,11 +37,8 @@ type webUIContainer struct {
 		Destination string `json:"Destination"`
 	} `json:"Mounts"`
 	NetworkSettings struct {
-		Networks map[string]json.RawMessage `json:"Networks"`
-		Ports    map[string][]struct {
-			HostIP   string `json:"HostIp"`
-			HostPort string `json:"HostPort"`
-		} `json:"Ports"`
+		Networks map[string]json.RawMessage    `json:"Networks"`
+		Ports    map[string][]webUIPortBinding `json:"Ports"`
 	} `json:"NetworkSettings"`
 }
 
@@ -83,13 +86,19 @@ func legacyWebUIShape(container webUIContainer, installed InstalledApp, dataDir 
 		container.Mounts[0].Destination != "/app/backend/data" {
 		return false
 	}
-	ports := container.NetworkSettings.Ports["8080/tcp"]
+	// Docker clears NetworkSettings.Ports on stop, but HostConfig retains the
+	// configured publish. Recovery must recognize a stopped backup.
+	bindings := container.HostConfig.PortBindings
+	if len(bindings) == 0 {
+		bindings = container.NetworkSettings.Ports
+	}
+	ports := bindings["8080/tcp"]
 	if len(ports) != 1 || ports[0].HostIP != "127.0.0.1" ||
 		ports[0].HostPort != fmt.Sprint(installed.HostPort) {
 		return false
 	}
-	for port, bindings := range container.NetworkSettings.Ports {
-		if port != "8080/tcp" && len(bindings) != 0 {
+	for port, entries := range bindings {
+		if port != "8080/tcp" && len(entries) != 0 {
 			return false
 		}
 	}
@@ -100,7 +109,13 @@ func legacyWebUIShape(container webUIContainer, installed InstalledApp, dataDir 
 // engine's private network. The old container is retained until the replacement
 // and state are durable. It never mutates a container that differs from the
 // recorded managed container.
-func ReconcileOllamaWebUI(ctx context.Context, runner CommandRunner, state *State) error {
+func ReconcileOllamaWebUI(ctx context.Context, runner CommandRunner, state *State, native bool) error {
+	if native {
+		// The native engine has no Compose peer. Keep an existing native
+		// installation untouched; both host-network and host-gateway paths
+		// remain valid for their respective host platforms.
+		return nil
+	}
 	installed, ok := state.Get(webUIName)
 	if !ok {
 		return nil

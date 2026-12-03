@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/apps"
+	internalServices "github.com/aceteam-ai/citadel-cli/internal/services"
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 )
@@ -92,9 +93,21 @@ func reconcileInstalledWebUI(ctx context.Context) {
 	if _, installed := state.Get("ollama-webui"); !installed {
 		return
 	}
-	if err := apps.ReconcileOllamaWebUI(ctx, apps.ExecRunner{}, state); err != nil {
+	if err := apps.ReconcileOllamaWebUI(ctx, apps.ExecRunner{}, state, webUIUsesNativeOllama()); err != nil {
 		Log("web UI migration: %v", err)
 	}
+}
+
+func webUIUsesNativeOllama() bool {
+	manifest, _, err := findAndReadManifest()
+	if err == nil && manifest != nil {
+		for _, service := range manifest.Services {
+			if service.Name == "ollama" {
+				return determineServiceType(service) == internalServices.ServiceTypeNative
+			}
+		}
+	}
+	return internalServices.IsNativeServiceServing("ollama")
 }
 
 // runAppList shows the catalog with install status.
@@ -147,6 +160,9 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 	if !ok {
 		return fmt.Errorf("unknown app: %s\nRun 'citadel app list' to see available apps", appName)
 	}
+	if appName == "ollama-webui" {
+		manifest = apps.OllamaWebUIManifest(webUIUsesNativeOllama())
+	}
 
 	ctx := context.Background()
 	runner := apps.ExecRunner{}
@@ -165,7 +181,7 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 	// Check if already installed.
 	if _, installed := state.Get(appName); installed {
 		if appName == "ollama-webui" {
-			if err := apps.ReconcileOllamaWebUI(ctx, runner, state); err != nil {
+			if err := apps.ReconcileOllamaWebUI(ctx, runner, state, webUIUsesNativeOllama()); err != nil {
 				return fmt.Errorf("could not reconcile web UI: %w", err)
 			}
 		}
@@ -180,7 +196,7 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to start app: %w", err)
 		}
 		if appName == "ollama-webui" {
-			if err := apps.ReconcileOllamaWebUI(ctx, runner, state); err != nil {
+			if err := apps.ReconcileOllamaWebUI(ctx, runner, state, webUIUsesNativeOllama()); err != nil {
 				return fmt.Errorf("could not reconcile web UI: %w", err)
 			}
 		}
@@ -373,7 +389,7 @@ func runAppStart(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to start app: %w", err)
 	}
 	if appName == "ollama-webui" {
-		if err := apps.ReconcileOllamaWebUI(ctx, runner, state); err != nil {
+		if err := apps.ReconcileOllamaWebUI(ctx, runner, state, webUIUsesNativeOllama()); err != nil {
 			return fmt.Errorf("could not reconcile web UI: %w", err)
 		}
 	}

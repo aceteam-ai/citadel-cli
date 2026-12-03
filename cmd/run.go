@@ -131,7 +131,7 @@ func runAllServices() {
 			}
 		}
 		fmt.Printf("   ✅ Service %s is up.\n", service.Name)
-		if service.Name == "ollama" {
+		if service.Name == "ollama" && resolveNodeDirOverride() == "" {
 			reconcileInstalledWebUI(context.Background())
 		}
 	}
@@ -186,7 +186,7 @@ func runSingleService(serviceName string) {
 		fmt.Fprintf(os.Stderr, "❌ Failed to start service '%s': %v\n", serviceName, err)
 		os.Exit(1)
 	}
-	if serviceName == "ollama" {
+	if serviceName == "ollama" && resolveNodeDirOverride() == "" {
 		reconcileInstalledWebUI(context.Background())
 	}
 
