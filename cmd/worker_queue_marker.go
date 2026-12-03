@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+
+	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
 // The worker and `citadel status` are separate processes. Keep a small local
@@ -59,4 +62,44 @@ func readWorkerQueueMarker(dir string, holderPID int) ([]string, bool) {
 		return nil, false
 	}
 	return marker.Queues, true
+}
+
+// apiWorkerQueueReporter keeps the Control Center's queue snapshot in step
+// with the same API source that its consume loop uses. It serializes updates
+// so a slower disk write cannot replace a newer membership snapshot.
+type apiWorkerQueueReporter struct {
+	mu      sync.Mutex
+	source  *worker.APISource
+	dir     string
+	pid     int
+	onError func(error)
+}
+
+func (r *apiWorkerQueueReporter) refreshLocked() {
+	if err := writeWorkerQueueMarker(r.dir, r.pid, r.source.QueueNames()); err != nil && r.onError != nil {
+		r.onError(err)
+	}
+}
+
+func (r *apiWorkerQueueReporter) Refresh() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refreshLocked()
+}
+
+func (r *apiWorkerQueueReporter) AddQueue(queue string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.source.AddQueue(queue)
+	r.refreshLocked()
+}
+
+func (r *apiWorkerQueueReporter) RemoveQueue(queue string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.source.RemoveQueue(queue); err != nil {
+		return err
+	}
+	r.refreshLocked()
+	return nil
 }
