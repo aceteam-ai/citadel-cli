@@ -1,9 +1,12 @@
 package cobrowsestream
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -139,40 +142,99 @@ func TestCaptureMaskRefusesExistingClosedRootInRealBrowser(t *testing.T) {
 	}
 }
 
-func TestCaptureMaskRescansWhenPageSetsInstallMarkerInRealBrowser(t *testing.T) {
+func TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser(t *testing.T) {
 	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
 		t.Skip("real browser test")
 	}
-	cdp, done := maskBrowserSession(t, `<!doctype html><body><script>Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true})</script><input id="code" value="SYNTHETIC-CODE">`, nil)
+	frames := make(chan screencastFrame, 8)
+	cdp, done := maskBrowserSession(t, `<!doctype html><body><script>Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true})</script><style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input id="code" value="SYNTHETIC-CODE">`,
+		func(frame screencastFrame) {
+			select {
+			case frames <- frame:
+			default:
+				select {
+				case <-frames:
+				default:
+				}
+				select {
+				case frames <- frame:
+				default:
+				}
+			}
+		})
 	defer done()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	assertColor := func(want string) {
+	redBluePixels := func(jpegBytes []byte) (int, int) {
 		t.Helper()
-		res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
-			"expression":    `getComputedStyle(document.querySelector('#code')).webkitTextFillColor`,
-			"returnByValue": true,
-		})
+		img, err := jpeg.Decode(bytes.NewReader(jpegBytes))
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, _ := res["result"].(map[string]any)
-		if got, _ := result["value"].(string); got != want {
-			t.Fatalf("input color = %q, want %q", got, want)
+		red, blue := 0, 0
+		for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y++ {
+			for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {
+				r, g, b, _ := img.At(x, y).RGBA()
+				if r > 0xb000 && g < 0x6000 && b < 0x6000 {
+					red++
+				}
+				if b > 0xb000 && r < 0x6000 && g < 0x6000 {
+					blue++
+				}
+			}
+		}
+		return red, blue
+	}
+	raw, err := cdp.command(ctx, "Page.captureScreenshot", map[string]any{"format": "jpeg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawJPEG, err := base64.StdEncoding.DecodeString(raw["data"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if red, _ := redBluePixels(rawJPEG); red == 0 {
+		t.Fatal("unmasked synthetic field is not visible")
+	}
+	if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case <-frames:
+		default:
+			goto drained
 		}
 	}
-	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+drained:
+	// The stream stays open. A forged marker must not stop its live observer
+	// or the hook that masks shadow roots created after capture starts.
+	expression := `(() => {
+      document.querySelector('#code').style.setProperty('-webkit-text-fill-color', 'red', 'important');
+      const openHost = document.createElement('div'); document.body.append(openHost);
+      openHost.attachShadow({mode:'open'}).innerHTML = '<style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input value="SYNTHETIC-OPEN">';
+      const closedHost = document.createElement('div'); document.body.append(closedHost);
+      closedHost.attachShadow({mode:'closed'}).innerHTML = '<style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input value="SYNTHETIC-CLOSED">';
+      const marker = document.createElement('div');
+      marker.style.cssText = 'position:fixed;top:0;right:0;width:120px;height:120px;background:blue';
+      document.body.append(marker);
+    })()`
+	if _, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{"expression": expression}); err != nil {
 		t.Fatal(err)
 	}
-	assertColor("rgba(0, 0, 0, 0)")
-	if _, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
-		"expression": `document.querySelector('#code').style.setProperty('-webkit-text-fill-color', 'rgb(255, 0, 0)', 'important')`,
-	}); err != nil {
-		t.Fatal(err)
+	for {
+		select {
+		case frame := <-frames:
+			red, blue := redBluePixels(frame.jpeg)
+			if blue < 100 {
+				continue // a frame from before the mutation
+			}
+			if red != 0 {
+				t.Fatalf("later screencast frame exposed synthetic input color (%d red pixels)", red)
+			}
+			return
+		case <-ctx.Done():
+			t.Fatal("screencast did not emit a frame after the field mutation")
+		}
 	}
-	assertColor("rgb(255, 0, 0)")
-	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
-		t.Fatal(err)
-	}
-	assertColor("rgba(0, 0, 0, 0)")
 }

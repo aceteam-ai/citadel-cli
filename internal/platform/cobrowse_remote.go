@@ -174,7 +174,7 @@ func screenshotPin(p pin) (string, error) {
 		return "", err
 	}
 	defer conn.Close()
-	if err := cobrowsemask.Install(conn.Call); err != nil {
+	if _, err := cobrowsemask.Install(conn.Call); err != nil {
 		return "", err
 	}
 	res, err := conn.Call("Page.captureScreenshot", map[string]any{"format": "png"})

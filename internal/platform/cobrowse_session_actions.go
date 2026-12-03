@@ -543,7 +543,7 @@ func (m *CobrowseSessionManager) ScreenshotStatus(id string) (string, CobrowseSe
 	if err := s.fence(ctx, p); err != nil {
 		return "", CobrowseSessionStatus{}, err
 	}
-	if err := cobrowsemask.Install(conn.Call); err != nil {
+	if _, err := cobrowsemask.Install(conn.Call); err != nil {
 		return "", CobrowseSessionStatus{}, err
 	}
 	if err := s.fence(ctx, p); err != nil {

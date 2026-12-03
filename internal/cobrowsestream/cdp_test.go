@@ -159,6 +159,8 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 		switch msg.Method {
 		case "Page.enable":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
+		case "Page.getFrameTree":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}})
 		case "Page.addScriptToEvaluateOnNewDocument":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
 		case "DOM.getDocument":

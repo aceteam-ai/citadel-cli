@@ -463,6 +463,8 @@ func (f *fakeCDPServer) respond(method string, params map[string]any) map[string
 		}
 	}
 	switch method {
+	case "Page.getFrameTree":
+		return map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}
 	case "Page.addScriptToEvaluateOnNewDocument":
 		return map[string]any{"identifier": "synthetic"}
 	case "DOM.getDocument":

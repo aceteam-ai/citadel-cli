@@ -67,11 +67,11 @@ type cdpClient struct {
 
 	// metaMu guards CSS viewport dimensions used by the input path. A
 	// screencast event or the idle-page fallback supplies them.
-	metaMu         sync.Mutex
-	lastW          float64
-	lastH          float64
-	maskMu         sync.Mutex
-	maskRegistered bool
+	metaMu    sync.Mutex
+	lastW     float64
+	lastH     float64
+	maskMu    sync.Mutex
+	maskGuard *cobrowsemask.Guard
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -378,13 +378,14 @@ func (c *cdpClient) ensureCaptureMask(ctx context.Context) error {
 	call := func(method string, params map[string]any) (map[string]any, error) {
 		return c.command(ctx, method, params)
 	}
-	if c.maskRegistered {
-		return cobrowsemask.Verify(call)
+	if c.maskGuard != nil {
+		return c.maskGuard.Verify(call)
 	}
-	if err := cobrowsemask.Install(call); err != nil {
+	guard, err := cobrowsemask.Install(call)
+	if err != nil {
 		return err
 	}
-	c.maskRegistered = true
+	c.maskGuard = guard
 	return nil
 }
 

@@ -128,6 +128,9 @@ func startLatencyCDP(t *testing.T, mutate func(*latencyCDP)) *latencyCDP {
 				delay = d
 			}
 			result := map[string]any{}
+			if msg.Method == "Page.getFrameTree" {
+				result = map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}
+			}
 			if msg.Method == "Page.addScriptToEvaluateOnNewDocument" {
 				result = map[string]any{"identifier": "synthetic"}
 			}

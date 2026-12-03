@@ -2,7 +2,13 @@
 // leave the node. It never reads those values.
 package cobrowsemask
 
-import "fmt"
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"sync"
+)
 
 // Script runs in each new document and in the current document. It keeps the
 // control visible but makes its value invisible, including ordinary code
@@ -62,33 +68,90 @@ const Script = `(() => {
   Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true});
 })()`
 
+// A page can set any predictable main-world property before attachment. Use a
+// fresh name for each browser document and reuse it across CDP connections to
+// the same document, so repeated still captures do not add observers.
+type Guard struct{ script string }
+
+type documentGuard struct {
+	loaderID string
+	script   string
+}
+
+var guardCache = struct {
+	sync.Mutex
+	byFrame map[string]documentGuard
+	order   []string
+}{byFrame: make(map[string]documentGuard)}
+
+func guardForDocument(call Command) (*Guard, error) {
+	res, err := call("Page.getFrameTree", nil)
+	if err != nil {
+		return nil, fmt.Errorf("capture mask unavailable: %w", err)
+	}
+	tree, _ := res["frameTree"].(map[string]any)
+	frame, _ := tree["frame"].(map[string]any)
+	frameID, _ := frame["id"].(string)
+	loaderID, _ := frame["loaderId"].(string)
+	if frameID == "" || loaderID == "" {
+		return nil, fmt.Errorf("capture mask unavailable: document identity missing")
+	}
+	guardCache.Lock()
+	defer guardCache.Unlock()
+	if cached, ok := guardCache.byFrame[frameID]; ok && cached.loaderID == loaderID {
+		return &Guard{script: cached.script}, nil
+	}
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return nil, fmt.Errorf("capture mask unavailable: %w", err)
+	}
+	marker := "__citadelCaptureMaskInstalled_" + hex.EncodeToString(token[:])
+	script := strings.ReplaceAll(Script, "__citadelCaptureMaskInstalled", marker)
+	if _, exists := guardCache.byFrame[frameID]; !exists {
+		guardCache.order = append(guardCache.order, frameID)
+	}
+	guardCache.byFrame[frameID] = documentGuard{loaderID: loaderID, script: script}
+	if len(guardCache.order) > 1024 {
+		delete(guardCache.byFrame, guardCache.order[0])
+		guardCache.order = guardCache.order[1:]
+	}
+	return &Guard{script: script}, nil
+}
+
 // Command is the small CDP surface needed by both still and stream captures.
 type Command func(method string, params map[string]any) (map[string]any, error)
 
 // Install refuses capture unless Chrome acknowledges the script for future
 // documents and evaluates it in the current document. Page.enable is required
 // by Chrome for the page-domain script registration.
-func Install(call Command) error {
+func Install(call Command) (*Guard, error) {
 	if _, err := call("Page.enable", nil); err != nil {
-		return fmt.Errorf("capture mask unavailable: %w", err)
+		return nil, fmt.Errorf("capture mask unavailable: %w", err)
+	}
+	guard, err := guardForDocument(call)
+	if err != nil {
+		return nil, err
 	}
 	registration, err := call("Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		// Main world is required to intercept page-created closed shadow roots.
-		"source": Script, "runImmediately": true,
+		"source": guard.script, "runImmediately": true,
 	})
 	if err != nil {
-		return fmt.Errorf("capture mask unavailable: %w", err)
+		return nil, fmt.Errorf("capture mask unavailable: %w", err)
 	}
 	if id, _ := registration["identifier"].(string); id == "" {
-		return fmt.Errorf("capture mask unavailable")
+		return nil, fmt.Errorf("capture mask unavailable")
 	}
-	return Verify(call)
+	if err := guard.Verify(call); err != nil {
+		return nil, err
+	}
+	return guard, nil
 }
 
 // Verify checks the current document before each capture without registering
 // another new-document script or document-wide observer on the CDP session.
-func Verify(call Command) error {
-	result, err := call("Runtime.evaluate", map[string]any{"expression": Script, "returnByValue": true})
+func (guard *Guard) Verify(call Command) error {
+	result, err := call("Runtime.evaluate", map[string]any{"expression": guard.script, "returnByValue": true})
 	if err != nil || result["exceptionDetails"] != nil || result["result"] == nil {
 		return fmt.Errorf("capture mask unavailable")
 	}

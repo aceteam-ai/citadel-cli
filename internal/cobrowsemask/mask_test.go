@@ -6,12 +6,22 @@ import (
 	"testing"
 )
 
+func syntheticFrameTree() map[string]any {
+	return map[string]any{"frameTree": map[string]any{"frame": map[string]any{
+		"id": "synthetic-frame", "loaderId": "synthetic-loader",
+	}}}
+}
+
 func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 	var methods []string
 	call := func(method string, params map[string]any) (map[string]any, error) {
 		methods = append(methods, method)
+		if method == "Page.getFrameTree" {
+			return syntheticFrameTree(), nil
+		}
 		if method == "Page.addScriptToEvaluateOnNewDocument" {
-			if params["source"] != Script || params["runImmediately"] != true {
+			source, _ := params["source"].(string)
+			if !strings.Contains(source, "__citadelCaptureMaskInstalled_") || params["runImmediately"] != true {
 				t.Fatal("future-document mask was not installed immediately")
 			}
 			return map[string]any{"identifier": "synthetic"}, nil
@@ -27,10 +37,10 @@ func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 		}
 		return map[string]any{}, nil
 	}
-	if err := Install(call); err != nil {
+	if _, err := Install(call); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(methods, ",") != "Page.enable,Page.addScriptToEvaluateOnNewDocument,Runtime.evaluate,DOM.getDocument" {
+	if strings.Join(methods, ",") != "Page.enable,Page.getFrameTree,Page.addScriptToEvaluateOnNewDocument,Runtime.evaluate,DOM.getDocument" {
 		t.Fatalf("capture mask order = %v", methods)
 	}
 	for _, selector := range []string{`input, textarea, [contenteditable], iframe, frame`, `Element.prototype.attachShadow`, `attributeFilter: ['type'`} {
@@ -40,9 +50,48 @@ func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 	}
 }
 
-func TestInstallRefusesEmbeddedFrame(t *testing.T) {
-	err := Install(func(method string, _ map[string]any) (map[string]any, error) {
+func TestInstallMarkerIsDocumentSpecific(t *testing.T) {
+	loader := "synthetic-loader-one"
+	var installed []string
+	call := func(method string, params map[string]any) (map[string]any, error) {
 		switch method {
+		case "Page.getFrameTree":
+			return map[string]any{"frameTree": map[string]any{"frame": map[string]any{
+				"id": "synthetic-document-specific-frame", "loaderId": loader,
+			}}}, nil
+		case "Page.addScriptToEvaluateOnNewDocument":
+			installed = append(installed, params["source"].(string))
+			return map[string]any{"identifier": "synthetic"}, nil
+		case "Runtime.evaluate":
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+		case "DOM.getDocument":
+			return map[string]any{"root": map[string]any{"nodeName": "#document"}}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	}
+	for range 2 {
+		if _, err := Install(call); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loader = "synthetic-loader-two"
+	if _, err := Install(call); err != nil {
+		t.Fatal(err)
+	}
+	if len(installed) != 3 || installed[0] != installed[1] || installed[1] == installed[2] {
+		t.Fatal("mask marker must be stable within a document and fresh after navigation")
+	}
+	if strings.Contains(installed[0], "if (window.__citadelCaptureMaskInstalled)") {
+		t.Fatal("page-controlled public marker still guards the observer")
+	}
+}
+
+func TestInstallRefusesEmbeddedFrame(t *testing.T) {
+	_, err := Install(func(method string, _ map[string]any) (map[string]any, error) {
+		switch method {
+		case "Page.getFrameTree":
+			return syntheticFrameTree(), nil
 		case "Page.addScriptToEvaluateOnNewDocument":
 			return map[string]any{"identifier": "synthetic"}, nil
 		case "Runtime.evaluate":
@@ -59,8 +108,10 @@ func TestInstallRefusesEmbeddedFrame(t *testing.T) {
 }
 
 func TestInstallRefusesExistingClosedShadowRoot(t *testing.T) {
-	err := Install(func(method string, _ map[string]any) (map[string]any, error) {
+	_, err := Install(func(method string, _ map[string]any) (map[string]any, error) {
 		switch method {
+		case "Page.getFrameTree":
+			return syntheticFrameTree(), nil
 		case "Page.addScriptToEvaluateOnNewDocument":
 			return map[string]any{"identifier": "synthetic"}, nil
 		case "Runtime.evaluate":
@@ -79,11 +130,14 @@ func TestInstallRefusesExistingClosedShadowRoot(t *testing.T) {
 }
 
 func TestInstallRefusesFailedMask(t *testing.T) {
-	for _, failed := range []string{"Page.enable", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"} {
+	for _, failed := range []string{"Page.enable", "Page.getFrameTree", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"} {
 		t.Run(failed, func(t *testing.T) {
-			err := Install(func(method string, _ map[string]any) (map[string]any, error) {
+			_, err := Install(func(method string, _ map[string]any) (map[string]any, error) {
 				if method == failed {
 					return nil, errors.New("synthetic CDP failure")
+				}
+				if method == "Page.getFrameTree" {
+					return syntheticFrameTree(), nil
 				}
 				return map[string]any{}, nil
 			})
@@ -92,7 +146,10 @@ func TestInstallRefusesFailedMask(t *testing.T) {
 			}
 		})
 	}
-	if err := Install(func(method string, _ map[string]any) (map[string]any, error) {
+	if _, err := Install(func(method string, _ map[string]any) (map[string]any, error) {
+		if method == "Page.getFrameTree" {
+			return syntheticFrameTree(), nil
+		}
 		if method == "Runtime.evaluate" {
 			return map[string]any{"exceptionDetails": map[string]any{"text": "synthetic"}}, nil
 		}
