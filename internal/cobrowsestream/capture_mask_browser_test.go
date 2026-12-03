@@ -58,6 +58,38 @@ func maskBrowserSession(t *testing.T, body string, onFrame func(screencastFrame)
 	return cdp, func() { cdp.Close(); _ = m.StopAll(); page.Close() }
 }
 
+func captureMaskObserverCount(t *testing.T, ctx context.Context, cdp *cdpClient) int {
+	t.Helper()
+	frameTree, err := cdp.command(ctx, "Page.getFrameTree", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, _ := frameTree["frameTree"].(map[string]any)
+	frame, _ := tree["frame"].(map[string]any)
+	world, err := cdp.command(ctx, "Page.createIsolatedWorld", map[string]any{
+		"frameId": frame["id"], "worldName": "citadel-capture-mask",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+		"contextId": world["executionContextId"], "returnByValue": true,
+		"expression": `(() => {
+          const key = Object.getOwnPropertyNames(window).find(k => k.startsWith('__citadelCaptureMaskInstalled_'));
+          return key ? window[key].observedCount() : -1;
+        })()`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, _ := res["result"].(map[string]any)
+	count, _ := value["value"].(float64)
+	if count < 1 {
+		t.Fatalf("capture mask observer count unavailable: %v", value)
+	}
+	return int(count)
+}
+
 // A real browser proves an unannotated code field and a type change are
 // masked before the screencast can emit a frame.
 func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
@@ -309,6 +341,15 @@ func TestCaptureMaskObservesFieldsAddedToLateOpenRootInRealBrowser(t *testing.T)
 	if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
 		t.Fatal(err)
 	}
+	initialObservers := captureMaskObserverCount(t, ctx, cdp)
+	for range 3 {
+		if err := cdp.ensureCaptureMask(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count := captureMaskObserverCount(t, ctx, cdp); count != initialObservers {
+		t.Fatalf("repeat verification added observers: got %d, want %d", count, initialObservers)
+	}
 	for {
 		select {
 		case <-frames:
@@ -336,6 +377,17 @@ drained:
 		}
 	}
 remasked:
+	if count := captureMaskObserverCount(t, ctx, cdp); count != initialObservers+1 {
+		t.Fatalf("late open root observer count = %d, want %d", count, initialObservers+1)
+	}
+	for range 3 {
+		if err := cdp.ensureCaptureMask(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count := captureMaskObserverCount(t, ctx, cdp); count != initialObservers+1 {
+		t.Fatalf("repeat verification added open-root observers: got %d", count)
+	}
 	res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
 		"expression": `(() => new Promise(resolve => {
         const late = document.createElement('input'); late.name = 'otp'; late.value = 'SYNTHETIC-LATE';

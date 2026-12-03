@@ -16,6 +16,12 @@ import (
 // Inaccessible closed
 // roots are refused by the CDP capture guard; open roots can be rescanned.
 const Script = `(() => {
+  const installed = window.__citadelCaptureMaskInstalled;
+  if (installed) {
+    if (typeof installed.remask !== 'function') throw new Error('capture mask state unavailable');
+    installed.remask();
+    return;
+  }
   const selector = 'input';
   const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
   const sensitiveAC = ac => {
@@ -35,6 +41,7 @@ const Script = `(() => {
     return field.inputMode === 'numeric' && max > 0 && max <= 8;
   };
   const observed = new WeakSet();
+  let observedCount = 0;
   const mask = (root, observeRoots = true) => {
     for (const field of root.querySelectorAll(selector)) {
       if (!sensitive(field)) continue;
@@ -60,22 +67,21 @@ const Script = `(() => {
   const watch = (root) => {
     if (observed.has(root)) return;
     observed.add(root);
+    observedCount++;
     const observer = new MutationObserver(() => mask(root));
     observer.observe(root, {subtree: true, childList: true, attributes: true,
       attributeFilter: ['type', 'autocomplete', 'name', 'id', 'inputmode', 'maxlength', 'style']});
     mask(root);
   };
-  // This marker lives in the isolated world. It prevents duplicate observers,
-  // while every capture still rescans the current document.
-  if (window.__citadelCaptureMaskInstalled) {
-    mask(document);
-    return;
-  }
+  // This state lives in the isolated world. Repeated captures call the same
+  // remask closure, whose WeakSet also covers roots found after installation.
   // This runs in an isolated world: page scripts cannot replace our DOM
   // methods or MutationObserver. New shadow roots are checked by CDP before
   // any screencast frame is published; inaccessible roots refuse capture.
   watch(document);
-  Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true});
+  Object.defineProperty(window, '__citadelCaptureMaskInstalled', {
+    value: Object.freeze({remask: () => mask(document), observedCount: () => observedCount})
+  });
 })()`
 
 // A frame may be present in the CDP tree while its document is inaccessible
