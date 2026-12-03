@@ -186,7 +186,9 @@ func TestInstallRefusesExistingClosedShadowRoot(t *testing.T) {
 	_, err := Install(func(method string, _ map[string]any) (map[string]any, error) {
 		switch method {
 		case "Page.getFrameTree":
-			return syntheticFrameTree(), nil
+			return map[string]any{"frameTree": map[string]any{"frame": map[string]any{
+				"id": "synthetic-existing-closed", "loaderId": "synthetic-loader",
+			}}}, nil
 		case "Page.addScriptToEvaluateOnNewDocument":
 			return map[string]any{"identifier": "synthetic"}, nil
 		case "Page.createIsolatedWorld":
@@ -203,6 +205,44 @@ func TestInstallRefusesExistingClosedShadowRoot(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("capture accepted an existing closed shadow root")
+	}
+}
+
+func TestInstallAllowsLateClosedRootAcrossCaptureConnections(t *testing.T) {
+	loader := "synthetic-first-loader"
+	closed := false
+	call := func(method string, _ map[string]any) (map[string]any, error) {
+		switch method {
+		case "Page.getFrameTree":
+			return map[string]any{"frameTree": map[string]any{"frame": map[string]any{
+				"id": "synthetic-late-closed-across-connections", "loaderId": loader,
+			}}}, nil
+		case "Page.addScriptToEvaluateOnNewDocument":
+			return map[string]any{"identifier": "synthetic"}, nil
+		case "Page.createIsolatedWorld":
+			return map[string]any{"executionContextId": 7}, nil
+		case "Runtime.evaluate":
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+		case "DOM.getDocument":
+			root := map[string]any{"nodeName": "#document"}
+			if closed {
+				root["children"] = []any{map[string]any{"shadowRoots": []any{map[string]any{"shadowRootType": "closed"}}}}
+			}
+			return map[string]any{"root": root}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	}
+	if _, err := Install(call); err != nil {
+		t.Fatal(err)
+	}
+	closed = true
+	if _, err := Install(call); err != nil {
+		t.Fatalf("later capture refused late closed root: %v", err)
+	}
+	loader = "synthetic-new-document"
+	if _, err := Install(call); err == nil {
+		t.Fatal("new document with preexisting closed root was captured")
 	}
 }
 

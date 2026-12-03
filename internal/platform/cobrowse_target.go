@@ -43,7 +43,7 @@ type FormFile struct {
 // classifier (localcobrowse.Classify) decides what it means. ContentHash binds
 // the text of the form or composer the action would send, so the action
 // fingerprint changes if any of it does; the text itself stays in the page and
-// password and one-time-code fields are excluded.
+// password, one-time-code and payment-card fields are excluded.
 type TargetInfo struct {
 	// Resolved is false when the target could not be identified (nothing at
 	// the point, a canvas, a nested frame). Callers must treat that as a
@@ -143,7 +143,7 @@ const FormDigestScript = `
 // encoded as [name, kind, value] tuples in order; files use
 // [name, "file", fileName, size, type, lastModified]. Unreadable metadata or a
 // FormData constructor that throws makes the target unverifiable (bad).
-// Entries named like a password or one-time-code control are
+// Entries named like a password, one-time-code or payment-card control are
 // dropped, conservatively by name. Composers outside the form (the focused one,
 // or the target) are added from their own text; one whose value cannot be read
 // is bad too. env supplies the DOM reads at prototype level, so a control named

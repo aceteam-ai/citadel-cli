@@ -381,7 +381,7 @@ func TestFormSnapshotBindsEverythingSubmitted(t *testing.T) {
 
 	// Genuine secret tokens, with section and shipping/billing modifiers and any
 	// case, are sensitive: their entry is not bound.
-	for _, ac := range []string{"current-password", "new-password", "one-time-code", "section-a shipping current-password", "billing new-password", "section-x ONE-TIME-CODE", "new-password webauthn", "section-x one-time-code", "section-x shipping current-password", "  CURRENT-PASSWORD  "} {
+	for _, ac := range []string{"current-password", "new-password", "one-time-code", "cc-number", "billing cc-exp", "section-a shipping current-password", "billing new-password", "section-x ONE-TIME-CODE", "new-password webauthn", "section-x one-time-code", "section-x shipping current-password", "  CURRENT-PASSWORD  "} {
 		t.Run("sensitive token "+ac, func(t *testing.T) {
 			mk := func(v string) *fakeForm {
 				e := fel("INPUT", "text", "tok", v)

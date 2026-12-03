@@ -16,8 +16,8 @@ import (
 // Script runs in each new document and in the current document. It keeps the
 // control visible but makes its value invisible for password and one-time-code
 // fields, including code fields without autocomplete hints and type changes.
-// Inaccessible closed
-// roots are refused by the CDP capture guard; open roots can be rescanned.
+// Closed roots present before the first installation are refused by the CDP
+// capture guard; open roots can be rescanned.
 const Script = `(() => {
   const installed = window.__citadelCaptureMaskInstalled;
   if (installed) {
@@ -72,8 +72,8 @@ const Script = `(() => {
   // This state lives in the isolated world. Repeated captures call the same
   // remask closure, whose WeakSet also covers roots found after installation.
   // This runs in an isolated world: page scripts cannot replace our DOM
-  // methods or MutationObserver. New shadow roots are checked by CDP before
-  // any screencast frame is published; inaccessible roots refuse capture.
+  // methods or MutationObserver. New open roots are checked by CDP before
+  // any screencast frame is published.
   watch(document);
   Object.defineProperty(window, '__citadelCaptureMaskInstalled', {
     value: Object.freeze({remask: () => mask(document), observedCount: () => observedCount})
@@ -89,6 +89,8 @@ var ErrMaskNeedsRefresh = errors.New("capture mask refresh required")
 // the same document, so repeated still captures do not add observers.
 type Guard struct {
 	script         string
+	frameID        string
+	loaderID       string
 	mu             sync.Mutex
 	verifiedFrames map[string]string // frame ID to loader ID
 	scanReady      bool
@@ -97,6 +99,7 @@ type Guard struct {
 type documentGuard struct {
 	loaderID string
 	script   string
+	ready    bool
 }
 
 var guardCache = struct {
@@ -120,7 +123,7 @@ func guardForDocument(call Command) (*Guard, error) {
 	guardCache.Lock()
 	defer guardCache.Unlock()
 	if cached, ok := guardCache.byFrame[frameID]; ok && cached.loaderID == loaderID {
-		return &Guard{script: cached.script}, nil
+		return &Guard{script: cached.script, frameID: frameID, loaderID: loaderID, scanReady: cached.ready}, nil
 	}
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
@@ -136,7 +139,7 @@ func guardForDocument(call Command) (*Guard, error) {
 		delete(guardCache.byFrame, guardCache.order[0])
 		guardCache.order = guardCache.order[1:]
 	}
-	return &Guard{script: script}, nil
+	return &Guard{script: script, frameID: frameID, loaderID: loaderID}, nil
 }
 
 // Command is the small CDP surface needed by both still and stream captures.
@@ -165,6 +168,12 @@ func Install(call Command) (*Guard, error) {
 	if err := guard.Verify(call); err != nil {
 		return nil, err
 	}
+	guardCache.Lock()
+	if cached, ok := guardCache.byFrame[guard.frameID]; ok && cached.loaderID == guard.loaderID && cached.script == guard.script {
+		cached.ready = true
+		guardCache.byFrame[guard.frameID] = cached
+	}
+	guardCache.Unlock()
 	return guard, nil
 }
 
@@ -221,7 +230,7 @@ func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, parentOri
 	return nil
 }
 
-// Scan refuses embedded content that the isolated-world mask cannot inspect.
+// Scan checks the same-origin frames and unsupported embedded content.
 // Screencast callers run it after each frame is captured and before forwarding.
 func (guard *Guard) Scan(call Command) error {
 	frameTree, err := call("Page.getFrameTree", nil)
@@ -242,9 +251,8 @@ func (guard *Guard) Scan(call Command) error {
 			return ErrMaskNeedsRefresh
 		}
 	}
-	// A closed root cannot be reached from the isolated world. CDP can see it
-	// with pierce=true; refuse the capture rather than publishing an image
-	// whose fields we cannot verify were masked.
+	// A closed root present at initial installation cannot be reached from the
+	// isolated world. Later closed roots are a documented visibility limit.
 	dom, err := call("DOM.getDocument", map[string]any{"depth": -1, "pierce": true})
 	if err != nil || !captureTreeSafe(dom, current, allowLateClosed) {
 		return fmt.Errorf("capture mask unavailable: unverified embedded content")
