@@ -19,7 +19,7 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 	// File content and typed text are disposable after terminal ack. Retries
 	// remain pending in the stream until the job reaches a terminal outcome.
 	if kind == JobTypeCobrowseSession {
-		if action, _ := payload["action"].(string); action == "stage_file" || jobprivacy.IsCobrowseType(kind, payload) {
+		if action, _ := payload["action"].(string); action == "stage_file" || jobprivacy.CobrowseInputField(kind, payload) != "" {
 			return s.client.AckStagedFileJob(ctx, queue, messageID)
 		}
 	}

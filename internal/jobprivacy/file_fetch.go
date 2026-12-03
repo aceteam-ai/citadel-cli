@@ -22,9 +22,25 @@ const CobrowseSession = "COBROWSE_SESSION"
 const CobrowseTypeAction = "type"
 const CobrowseTypeTextKey = "text"
 
-func IsCobrowseType(kind string, payload map[string]any) bool {
+const CobrowseKeyAction = "key"
+const CobrowseKeyValueKey = "key"
+
+// CobrowseInputField returns the user content field for browser input actions.
+// A sequence of printable key actions can spell a password or code just as a
+// single type action can, so all key values are disposable after execution.
+func CobrowseInputField(kind string, payload map[string]any) string {
+	if kind != CobrowseSession {
+		return ""
+	}
 	action, _ := payload["action"].(string)
-	return kind == CobrowseSession && action == CobrowseTypeAction
+	switch action {
+	case CobrowseTypeAction:
+		return CobrowseTypeTextKey
+	case CobrowseKeyAction:
+		return CobrowseKeyValueKey
+	default:
+		return ""
+	}
 }
 
 // Retained returns the payload a retained rendering (DLQ, logs, Job JSON and
@@ -32,11 +48,11 @@ func IsCobrowseType(kind string, payload map[string]any) bool {
 // true the caller must also drop the raw stream bytes, which hold the same
 // fields. FILE_FETCH is handled separately: its whole payload is withheld.
 func Retained(kind string, payload map[string]any) (map[string]any, bool) {
-	if IsCobrowseType(kind, payload) {
-		if _, ok := payload[CobrowseTypeTextKey]; ok {
+	if field := CobrowseInputField(kind, payload); field != "" {
+		if _, ok := payload[field]; ok {
 			out := make(map[string]any, len(payload))
 			for k, v := range WithoutPasscode(payload) {
-				if k != CobrowseTypeTextKey {
+				if k != field {
 					out[k] = v
 				}
 			}
@@ -74,10 +90,10 @@ func Payload(kind string, payload map[string]any) map[string]any {
 // Text removes a reflected delivery credential or node passcode while
 // preserving safe reasons.
 func Text(kind string, payload map[string]any, text string) string {
-	if IsCobrowseType(kind, payload) {
+	if CobrowseInputField(kind, payload) != "" {
 		// An error may quote or encode user input, so literal replacement is
-		// insufficient. Retain no free-form text for a type action.
-		return "cobrowse type action details redacted"
+		// insufficient. Retain no free-form text for an input action.
+		return "cobrowse input action details redacted"
 	}
 	if IsPrivatePayload(kind) {
 		if token, ok := payload["capability"].(string); ok && token != "" {
@@ -125,7 +141,7 @@ func FailureData(kind string, payload map[string]any, err error, data map[string
 		message = Error(kind, payload, err).Error()
 	}
 	fields := map[string]any{"error": message}
-	if !IsPrivatePayload(kind) && !IsCobrowseType(kind, payload) {
+	if !IsPrivatePayload(kind) && CobrowseInputField(kind, payload) == "" {
 		for key, value := range data {
 			fields[key] = value
 		}

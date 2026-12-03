@@ -25,6 +25,7 @@ func TestSensitiveCobrowseAckRemovesSourceEntry(t *testing.T) {
 	}{
 		{`{"action":"stage_file","session_id":"cb-1","name":"a.pdf","bytes_b64":"QUJD"}`, true},
 		{`{"action":"type","session_id":"cb-1","text":"SYNTHETIC-TYPED-SECRET-2053"}`, true},
+		{`{"action":"key","session_id":"cb-1","key":"Ω"}`, true},
 		{`{"action":"status","session_id":"cb-1"}`, false},
 	} {
 		id := enqueueTestJob(t, raw, queue, map[string]any{"jobId": "j", "type": JobTypeCobrowseSession, "payload": tc.payload})
