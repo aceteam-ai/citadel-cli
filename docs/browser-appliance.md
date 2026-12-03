@@ -13,8 +13,9 @@ stream frame, including password and code inputs without autocomplete hints.
 This broad rule also hides search, chat and editor text from the live viewer.
 The mask runs in an isolated browser world so page code cannot replace its DOM
 query methods. An existing closed shadow root or embedded frame refuses capture;
-if one appears during a stream, the stream stops before another frame is
-published. The node never changes a frame's visibility in the live page. A
+if a closed root or embedded frame appears during a stream, the stream stops
+before another frame is published. A new open root is masked and its first
+frame is dropped. The node never changes a frame's visibility in the live page. A
 failed mask installation or verification refuses capture. Masking does not
 change the submitted form value. A page that deliberately paints a value
 outside its input field (for example in a canvas) is outside this field mask's

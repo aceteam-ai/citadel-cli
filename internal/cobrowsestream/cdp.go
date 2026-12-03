@@ -67,6 +67,7 @@ type cdpClient struct {
 	onFrame       func(screencastFrame)
 	frameQueue    chan screencastFrame
 	unsafeCapture atomic.Bool
+	needsMask     atomic.Bool
 
 	// metaMu guards CSS viewport dimensions used by the input path. A
 	// screencast event or the idle-page fallback supplies them.
@@ -328,9 +329,27 @@ func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool
 	switch method {
 	case "DOM.shadowRootPushed":
 		// A page can borrow the native attachShadow method from a temporary
-		// frame, bypassing any page-world hook. Refuse all new roots until a
-		// new viewer connection verifies the document again.
-		return true
+		// frame. A closed root cannot be inspected; an open root needs a new
+		// isolated-world mask pass before another frame may be published.
+		var event struct {
+			Root struct {
+				Type string `json:"shadowRootType"`
+			} `json:"root"`
+		}
+		if json.Unmarshal(raw, &event) != nil {
+			return true
+		}
+		switch event.Root.Type {
+		case "closed":
+			return true
+		case "open":
+			c.needsMask.Store(true)
+			return false
+		case "user-agent":
+			return false
+		default:
+			return true
+		}
 	case "DOM.childNodeInserted":
 		var event struct {
 			Node struct {
@@ -361,16 +380,23 @@ func (c *cdpClient) forwardVerifiedFrames() {
 				cancel()
 				continue
 			}
-			err := guard.Scan(func(method string, params map[string]any) (map[string]any, error) {
+			call := func(method string, params map[string]any) (map[string]any, error) {
 				return c.command(ctx, method, params)
-			})
+			}
+			remask := c.needsMask.Swap(false)
+			var err error
+			if remask {
+				err = guard.Verify(call)
+			} else {
+				err = guard.Scan(call)
+			}
 			cancel()
 			if err != nil {
 				c.unsafeCapture.Store(true)
 				go c.Close()
 				return
 			}
-			if !c.unsafeCapture.Load() {
+			if !remask && !c.unsafeCapture.Load() && !c.needsMask.Load() {
 				c.onFrame(frame)
 			}
 		}

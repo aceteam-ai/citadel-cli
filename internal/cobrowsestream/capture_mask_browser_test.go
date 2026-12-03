@@ -224,6 +224,8 @@ drained:
 	expression := `(() => {
       document.querySelector('#code').setAttribute('style', '-webkit-text-fill-color:red!important');
       const late = document.createElement('input'); late.value = 'SYNTHETIC-LATE'; document.body.append(late);
+      const host = document.createElement('div'); document.body.append(host);
+      host.attachShadow({mode:'open'}).innerHTML = '<style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input value="SYNTHETIC-OPEN">';
       const marker = document.createElement('div');
       marker.style.cssText = 'position:fixed;top:0;right:0;width:120px;height:120px;background:blue';
       document.body.append(marker);

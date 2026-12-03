@@ -342,6 +342,64 @@ func TestCDPScreencastStopsOnUnverifiedContent(t *testing.T) {
 	}
 }
 
+func TestCDPScreencastKeepsUserAgentRootAndRemasksOpenRoot(t *testing.T) {
+	for _, kind := range []string{"user-agent", "open"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newFakeChrome()
+			f.totalFrames = 0
+			f.startEventMethod = "DOM.shadowRootPushed"
+			f.startEventParams = map[string]any{"root": map[string]any{"shadowRootType": kind}}
+			defer f.close()
+			withFakeCDP(t, f)
+			frames := make(chan screencastFrame, 1)
+			cdp, err := dialCDP(9222, func(frame screencastFrame) { frames <- frame })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cdp.Close()
+			if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "user-agent" {
+				select {
+				case <-frames:
+				case <-time.After(time.Second):
+					t.Fatal("user-agent root stopped ordinary capture")
+				}
+			} else {
+				deadline := time.Now().Add(time.Second)
+				for {
+					f.mu.Lock()
+					count := 0
+					for _, method := range f.methods {
+						if method == "Runtime.evaluate" {
+							count++
+						}
+					}
+					f.mu.Unlock()
+					if count >= 2 {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("open root did not trigger a new isolated-world mask pass")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				select {
+				case <-frames:
+					t.Fatal("frame captured before open-root remask was forwarded")
+				default:
+				}
+			}
+			select {
+			case <-cdp.Done():
+				t.Fatal("safe shadow root closed the stream")
+			default:
+			}
+		})
+	}
+}
+
 // waitConnRegistered blocks until the server handler has accepted and appended
 // at least one CDP conn (see connReg). Callers must do this before killConns:
 // dialCDP returns as soon as the client reads the 101 upgrade response, which

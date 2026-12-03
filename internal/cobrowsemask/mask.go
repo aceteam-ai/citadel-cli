@@ -12,8 +12,8 @@ import (
 
 // Script runs in each new document and in the current document. It keeps the
 // control visible but makes its value invisible, including ordinary code
-// fields without autocomplete hints and type changes. Inaccessible or newly
-// attached shadow roots are refused by the CDP capture guard.
+// fields without autocomplete hints and type changes. Inaccessible closed
+// roots are refused by the CDP capture guard; open roots can be rescanned.
 const Script = `(() => {
   const selector = 'input, textarea, [contenteditable]';
   const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
