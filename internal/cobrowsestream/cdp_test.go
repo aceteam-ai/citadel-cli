@@ -127,6 +127,8 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
 		case "Page.addScriptToEvaluateOnNewDocument":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
+		case "DOM.getDocument":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"root": map[string]any{"nodeName": "#document"}}})
 		case "Page.startScreencast":
 			f.mu.Lock()
 			f.started = true

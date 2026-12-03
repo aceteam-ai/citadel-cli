@@ -1,17 +1,21 @@
-// Package cobrowsemask hides credential and one-time-code input values before
-// a browser image can leave the node. It never reads those values.
+// Package cobrowsemask hides form input values before a browser image can
+// leave the node. It never reads those values.
 package cobrowsemask
 
 import "fmt"
 
 // Script runs in each new document and in the current document. It keeps the
-// control visible but makes its value invisible, including when a page changes
-// the input type or inserts a field after the first capture.
+// control visible but makes its value invisible, including ordinary code
+// fields without autocomplete hints, late shadow roots, and type changes.
 const Script = `(() => {
-  const selector = 'input[type="password" i], input[autocomplete~="one-time-code" i], textarea[autocomplete~="one-time-code" i]';
+  if (window.__citadelCaptureMaskInstalled) return;
+  const selector = 'input, textarea, [contenteditable]';
+  const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
   const observed = new WeakSet();
   const mask = (root) => {
     for (const field of root.querySelectorAll(selector)) {
+      if (field.localName === 'input' && nonTextTypes.has(field.type.toLowerCase())) continue;
+      if (field.hasAttribute('contenteditable') && field.getAttribute('contenteditable') === 'false') continue;
       const style = field.style;
       for (const [name, value] of [
         ['-webkit-text-security', 'disc'],
@@ -33,10 +37,17 @@ const Script = `(() => {
     observed.add(root);
     const observer = new MutationObserver(() => mask(root));
     observer.observe(root, {subtree: true, childList: true, attributes: true,
-      attributeFilter: ['type', 'autocomplete', 'style']});
+      attributeFilter: ['type', 'autocomplete', 'style', 'contenteditable']});
     mask(root);
   };
+  const attachShadow = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function(init) {
+    const root = attachShadow.call(this, init);
+    watch(root); // includes closed roots created after installation
+    return root;
+  };
   watch(document);
+  Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true});
 })()`
 
 // Command is the small CDP surface needed by both still and stream captures.
@@ -50,7 +61,8 @@ func Install(call Command) error {
 		return fmt.Errorf("capture mask unavailable: %w", err)
 	}
 	registration, err := call("Page.addScriptToEvaluateOnNewDocument", map[string]any{
-		"source": Script, "worldName": "citadel-capture-mask", "runImmediately": true,
+		// Main world is required to intercept page-created closed shadow roots.
+		"source": Script, "runImmediately": true,
 	})
 	if err != nil {
 		return fmt.Errorf("capture mask unavailable: %w", err)
@@ -62,5 +74,42 @@ func Install(call Command) error {
 	if err != nil || result["exceptionDetails"] != nil || result["result"] == nil {
 		return fmt.Errorf("capture mask unavailable")
 	}
+	// A closed root that already existed before injection cannot be reached
+	// from page JS. CDP can see it with pierce=true; refuse the capture rather
+	// than publishing an image whose fields we cannot verify were masked.
+	dom, err := call("DOM.getDocument", map[string]any{"depth": -1, "pierce": true})
+	if err != nil || !closedRootsAbsent(dom) {
+		return fmt.Errorf("capture mask unavailable: existing closed shadow root")
+	}
 	return nil
+}
+
+func closedRootsAbsent(dom map[string]any) bool {
+	root, ok := dom["root"].(map[string]any)
+	if !ok {
+		return false
+	}
+	stack := []map[string]any{root}
+	for len(stack) > 0 {
+		node := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if node["shadowRootType"] == "closed" {
+			return false
+		}
+		for _, field := range []string{"children", "shadowRoots", "pseudoElements"} {
+			if children, ok := node[field].([]any); ok {
+				for _, child := range children {
+					if nested, ok := child.(map[string]any); ok {
+						stack = append(stack, nested)
+					}
+				}
+			}
+		}
+		for _, field := range []string{"contentDocument", "templateContent"} {
+			if nested, ok := node[field].(map[string]any); ok {
+				stack = append(stack, nested)
+			}
+		}
+	}
+	return true
 }
