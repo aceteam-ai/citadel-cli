@@ -460,6 +460,9 @@ func TestViewerNativeSelectUsesPageInsteadOfPopupClicks(t *testing.T) {
 	f := newFakeChrome()
 	probes := 0
 	f.evaluateValue = func(expr string) any {
+		if strings.Contains(expr, "citadel-capture-mask") || strings.Contains(expr, "one-time-code") {
+			return nil
+		}
 		if strings.Contains(expr, `"probe" === "probe"`) {
 			probes++
 			if probes == 2 {

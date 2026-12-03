@@ -102,6 +102,12 @@ func (f *fakeCDPPage) serve(conn *websocket.Conn) {
 			}})
 		}
 		switch msg.Method {
+		case "Page.enable":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
+		case "Page.addScriptToEvaluateOnNewDocument":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
+		case "Runtime.evaluate":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"result": map[string]any{"value": nil}}})
 		case "Page.startScreencast":
 			frame(1)
 		case "Page.screencastFrameAck":
