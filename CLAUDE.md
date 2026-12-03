@@ -1852,7 +1852,10 @@ regardless. vllm/llamacpp/bonsai/unlimited-ocr/sglang are now loopback-only
 (`aceteam-ai/aceteam#9523`), as are extraction/diffusers/transcribe
 (the `aceteam-ai/citadel-cli#1060` follow-up sweep — all three are dialed only by
 HOST processes over localhost, so no `host.docker.internal` bridge consumer
-blocks loopback the way it does for ollama); see `TestServiceMapBindSweep` in
+blocks loopback); Ollama now also publishes on loopback. The managed web UI
+uses the Compose network; a native Linux Ollama web UI requires explicit
+`--host-network` opt-in, recorded in `InstalledApp.HostNetwork` and guarded by
+`requireNativeWebUIOptIn`. See `TestServiceMapBindSweep` in
 `services/embed_test.go` for the current bind of every `ServiceMap` entry.
 
 **The per-service `bind:` escape hatch (aceteam-ai/citadel-cli#1023).**
@@ -1865,8 +1868,8 @@ becomes a `CITADEL_<SVC>_BIND` env var (`services.BindEnv`, injected at
 `docker compose up` by `startService`/`serviceStart`, plus the two secondary
 starts the `#1060` follow-up wired — the llama.cpp model-swap restart and the
 `APPLY_DEVICE_CONFIG` compose-up in `internal/jobs`) ONLY when set — unset falls
-through to the compose `:-` default (loopback for the no-auth engines,
-all-interfaces for ollama's `host.docker.internal` catalog-app consumer).
+through to the compose `:-` default (loopback for the no-auth engines and
+Ollama).
 `TestServiceMapBindSweep` and the #1030 drift loop-guard
 (`cmd/compose_refresh.go`'s `composePublishesLoopbackOnly`, now bind-env-aware so
 a `bind: all` engine is never drift-recreated into a boot loop) both resolve

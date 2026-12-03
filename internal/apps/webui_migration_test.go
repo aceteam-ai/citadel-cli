@@ -238,6 +238,43 @@ func TestLegacyNativeWebUINoticeDoesNotMutate(t *testing.T) {
 	}
 }
 
+func TestNativeWebUIStatusNoticeShowsRecordedOptInError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native host networking is Linux-only")
+	}
+	oldID := strings.Repeat("a", 64)
+	state := webUIState(t, oldID)
+	installed, _ := state.Get(webUIName)
+	installed.HostNetwork = true
+	installed.NetworkError = "migration requires manual review"
+	state.Set(installed)
+	dataDir, _ := AppDataDir(webUIName)
+	runner := &migrationRunner{t: t, steps: []migrationStep{{"docker inspect --format {{json .}} citadel-app-ollama-webui", legacyWebUIInspect(oldID, dataDir), nil}}}
+	notice, err := NativeWebUIStatusNotice(context.Background(), runner, state, true)
+	if err != nil || !strings.Contains(notice, "opt-in recorded, not yet migrated") || !strings.Contains(notice, installed.NetworkError) {
+		t.Fatalf("pending opt-in notice = %q, %v", notice, err)
+	}
+	if len(runner.calls) != 1 || len(runner.steps) != 0 {
+		t.Fatalf("notice mutated the container: %v", runner.calls)
+	}
+}
+
+func TestNativeWebUIStatusNoticeShowsInterruptedFreshInstall(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native host networking is Linux-only")
+	}
+	state := webUIState(t, strings.Repeat("a", 64))
+	installed, _ := state.Get(webUIName)
+	installed.HostNetwork = true
+	installed.ContainerID = ""
+	state.Set(installed)
+	runner := &migrationRunner{t: t, steps: []migrationStep{{"docker inspect --format {{json .}} citadel-app-ollama-webui", "", errors.New("not found")}}}
+	notice, err := NativeWebUIStatusNotice(context.Background(), runner, state, true)
+	if err != nil || !strings.Contains(notice, "installation incomplete") {
+		t.Fatalf("interrupted install notice = %q, %v", notice, err)
+	}
+}
+
 func TestNativeWebUIOptInMigrationAndPersistence(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("native host networking is Linux-only")

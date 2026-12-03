@@ -167,8 +167,8 @@ func runDoctorChecks() doctorReport {
 	if resolveNodeDirOverride() == "" {
 		if state, err := apps.LoadState(); err == nil {
 			if _, installed := state.Get("ollama-webui"); installed {
-				if notice, err := apps.LegacyNativeWebUINotice(context.Background(), apps.ExecRunner{}, state, webUIUsesNativeOllama()); err == nil && notice {
-					r.webUINotice = apps.NativeWebUINotice
+				if notice, err := apps.NativeWebUIStatusNotice(context.Background(), apps.ExecRunner{}, state, appNativeOllama()); err == nil {
+					r.webUINotice = notice
 				}
 			}
 		}

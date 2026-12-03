@@ -1,10 +1,25 @@
 package cmd
 
 import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/internal/apps"
 )
+
+type appTestRunner struct {
+	run func(string, ...string) (string, error)
+}
+
+func (r appTestRunner) Run(_ context.Context, name string, args ...string) (string, error) {
+	return r.run(name, args...)
+}
 
 func TestAppNativeHostNetworkRequiresExplicitOptIn(t *testing.T) {
 	if runtime.GOOS != "linux" {
@@ -21,6 +36,210 @@ func TestAppNativeHostNetworkRequiresExplicitOptIn(t *testing.T) {
 	}
 	if err := requireNativeWebUIOptIn(false, false, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAppNativeOptInCommandRefusals(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native host networking is Linux-only")
+	}
+	useCmdFixtureHome(t, t.TempDir())
+	oldRunner, oldNative, oldOptIn := appCommandRunner, appNativeOllama, appHostNetwork
+	t.Cleanup(func() { appCommandRunner, appNativeOllama, appHostNetwork = oldRunner, oldNative, oldOptIn })
+	appCommandRunner = func() apps.CommandRunner {
+		return appTestRunner{run: func(name string, args ...string) (string, error) {
+			if name == "docker" && len(args) == 1 && args[0] == "info" {
+				return "", nil
+			}
+			t.Fatalf("unexpected container command: %s %v", name, args)
+			return "", nil
+		}}
+	}
+	appNativeOllama = func() bool { return true }
+	appHostNetwork = false
+	refusal := requireNativeWebUIOptIn(true, false, false).Error()
+	if err := runAppInstall(appInstallCmd, []string{"ollama-webui"}); err == nil || err.Error() != refusal {
+		t.Fatalf("fresh install refusal = %v", err)
+	}
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Set(apps.InstalledApp{Name: "ollama-webui", Image: "fixture-image", ContainerID: strings.Repeat("a", 12), HostPort: 8103})
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAppInstall(appInstallCmd, []string{"ollama-webui"}); err == nil || err.Error() != refusal {
+		t.Fatalf("existing install refusal = %v", err)
+	}
+	if err := runAppStart(appStartCmd, []string{"ollama-webui"}); err == nil || err.Error() != refusal {
+		t.Fatalf("start refusal = %v", err)
+	}
+}
+
+func TestAppHostNetworkOptInFailedSaveRestoresState(t *testing.T) {
+	home := t.TempDir()
+	useCmdFixtureHome(t, home)
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := apps.InstalledApp{Name: "ollama-webui", HostPort: 8103}
+	state.Set(previous)
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(home, ".citadel", "apps", "state.json.tmp"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveHostNetworkOptIn(state, previous); err == nil {
+		t.Fatal("blocked state save accepted")
+	}
+	if got, _ := state.Get("ollama-webui"); got.HostNetwork {
+		t.Fatal("in-memory opt-in was not restored")
+	}
+	reloaded, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reloaded.Get("ollama-webui"); got.HostNetwork {
+		t.Fatal("failed save persisted the opt-in")
+	}
+}
+
+func TestAppFailedMigrationRecordsStatusError(t *testing.T) {
+	useCmdFixtureHome(t, t.TempDir())
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Set(apps.InstalledApp{Name: "ollama-webui", Image: "fixture-image", ContainerID: strings.Repeat("a", 12), HostPort: 8103, HostNetwork: true})
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	runner := appTestRunner{run: func(name string, args ...string) (string, error) {
+		if name != "docker" || len(args) < 1 || args[0] != "inspect" {
+			t.Fatalf("unexpected command: %s %v", name, args)
+		}
+		return "", errors.New("fixture container absent")
+	}}
+	if err := reconcileWebUIWithStatus(context.Background(), runner, state, true); err == nil {
+		t.Fatal("missing container accepted")
+	}
+	reloaded, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := reloaded.Get("ollama-webui")
+	if !got.HostNetwork || !strings.Contains(got.NetworkError, "does not match managed state") {
+		t.Fatalf("missing persisted migration error: %+v", got)
+	}
+}
+
+func TestAppStatusShowsPendingNativeOptIn(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native host networking is Linux-only")
+	}
+	useCmdFixtureHome(t, t.TempDir())
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Set(apps.InstalledApp{Name: "ollama-webui", Image: "fixture-image", ContainerID: strings.Repeat("a", 12), HostPort: 8103, HostNetwork: true, NetworkError: "migration requires manual review"})
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	oldRunner, oldNative, oldStdout := appCommandRunner, appNativeOllama, os.Stdout
+	appCommandRunner = func() apps.CommandRunner {
+		return appTestRunner{run: func(string, ...string) (string, error) { return "", errors.New("fixture inspect unavailable") }}
+	}
+	appNativeOllama = func() bool { return true }
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = write
+	t.Cleanup(func() {
+		os.Stdout = oldStdout
+		appCommandRunner, appNativeOllama = oldRunner, oldNative
+		_ = read.Close()
+		_ = write.Close()
+	})
+	if err := runAppStatus(appStatusCmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = write.Close()
+	output, err := io.ReadAll(read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(output), "opt-in recorded, not yet migrated") || !strings.Contains(string(output), "migration requires manual review") {
+		t.Fatalf("pending opt-in status missing: %s", output)
+	}
+}
+
+func TestAppFreshHostNetworkInstallRecordsBeforeRun(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native host networking is Linux-only")
+	}
+	useCmdFixtureHome(t, t.TempDir())
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := apps.OllamaWebUIManifest(true)
+	dataDir := t.TempDir()
+	interrupted := errors.New("interrupted after record")
+	runner := appTestRunner{run: func(name string, args ...string) (string, error) {
+		if name != "docker" || len(args) == 0 || args[0] != "run" {
+			t.Fatalf("unexpected interruption point: %s %v", name, args)
+		}
+		reloaded, err := apps.LoadState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := reloaded.Get("ollama-webui")
+		if !ok || !got.HostNetwork || got.HostPort != 8103 || got.ContainerID != "" {
+			t.Fatalf("pending record missing before %s: %+v", name, got)
+		}
+		panic(interrupted)
+	}}
+	func() {
+		defer func() {
+			if recover() != interrupted {
+				t.Fatal("install did not reach interruption point")
+			}
+		}()
+		_ = installAppWithRecord(context.Background(), runner, state, manifest, 8103, dataDir, true)
+	}()
+	reloaded, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reloaded.Get("ollama-webui"); !ok || !got.HostNetwork || got.HostPort != 8103 {
+		t.Fatalf("pending record lost after interruption: %+v", got)
+	}
+}
+
+func TestAppFailedInstallRemovesPendingRecord(t *testing.T) {
+	useCmdFixtureHome(t, t.TempDir())
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := apps.OllamaWebUIManifest(true)
+	runner := appTestRunner{run: func(string, ...string) (string, error) {
+		return "", errors.New("fixture run failure")
+	}}
+	if err := installAppWithRecord(context.Background(), runner, state, manifest, 8103, t.TempDir(), true); err == nil {
+		t.Fatal("failed container start accepted")
+	}
+	reloaded, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.Get("ollama-webui"); ok {
+		t.Fatal("failed install retained pending record")
 	}
 }
 

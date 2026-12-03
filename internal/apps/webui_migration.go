@@ -86,6 +86,50 @@ func webUIHasEnv(container webUIContainer, value string) bool {
 // Linux UI. The old bridge container is left untouched until explicit opt-in.
 const NativeWebUINotice = "Managed web UI cannot reach loopback-only native Ollama from its bridge network. To recreate it with host networking, run: citadel app install ollama-webui --host-network. This shares the host network namespace and can reach other loopback-only services. Alternatively, use citadel-managed Ollama."
 
+// NativeWebUIStatusNotice reports both legacy installs and recorded opt-ins
+// whose container has not reached the intended host-network shape.
+func NativeWebUIStatusNotice(ctx context.Context, runner CommandRunner, state *State, native bool) (string, error) {
+	if !native || runtime.GOOS != "linux" {
+		return "", nil
+	}
+	installed, ok := state.Get(webUIName)
+	if !ok {
+		return "", nil
+	}
+	current, exists, err := inspectWebUI(ctx, runner, ContainerName(webUIName))
+	if err != nil {
+		return "", err
+	}
+	if !installed.HostNetwork {
+		if !exists {
+			return "", nil
+		}
+		dataDir, err := AppDataDir(webUIName)
+		if err != nil {
+			return "", err
+		}
+		if webUIOwned(current, installed) && webUIEnv(current) == "http://host.docker.internal:11434" && legacyWebUIShape(current, installed, dataDir) {
+			return NativeWebUINotice, nil
+		}
+		return "", nil
+	}
+	dataDir, err := AppDataDir(webUIName)
+	if err != nil {
+		return "", err
+	}
+	if exists && webUIOwned(current, installed) && hostWebUIShape(current, installed, dataDir) {
+		return "", nil
+	}
+	notice := "host-network opt-in recorded, not yet migrated"
+	if installed.ContainerID == "" {
+		notice = "host-network opt-in recorded, installation incomplete"
+	}
+	if installed.NetworkError != "" {
+		notice += ": " + installed.NetworkError
+	}
+	return notice, nil
+}
+
 func LegacyNativeWebUINotice(ctx context.Context, runner CommandRunner, state *State, native bool) (bool, error) {
 	if !native || runtime.GOOS != "linux" {
 		return false, nil

@@ -439,19 +439,6 @@ func TestRenderDoctorReport_BindExposureWarns(t *testing.T) {
 
 // TestRenderDoctorReport_NoBindExposure pins the OK line when no engine is
 // exposed on all interfaces.
-func TestRenderDoctorReportLegacyWebUINotice(t *testing.T) {
-	var buf bytes.Buffer
-	r := doctorReport{
-		dockerHealth: platform.DockerHealth{OK: true},
-		doctor:       healthyDoctorPayload(),
-		webUINotice:  "Managed web UI cannot reach loopback-only native Ollama; use --host-network",
-	}
-	renderDoctorReport(&buf, r)
-	if !strings.Contains(buf.String(), "APP NETWORK") || !strings.Contains(buf.String(), "--host-network") {
-		t.Fatalf("legacy web UI notice missing: %s", buf.String())
-	}
-}
-
 func TestRenderDoctorReport_NoBindExposure(t *testing.T) {
 	var buf bytes.Buffer
 	r := doctorReport{
@@ -465,6 +452,19 @@ func TestRenderDoctorReport_NoBindExposure(t *testing.T) {
 	}
 	if !strings.Contains(out, "no embedded engine is published on all interfaces") {
 		t.Errorf("expected the no-exposure OK line:\n%s", out)
+	}
+}
+
+func TestRenderDoctorReportLegacyWebUINotice(t *testing.T) {
+	var buf bytes.Buffer
+	r := doctorReport{
+		dockerHealth: platform.DockerHealth{OK: true},
+		doctor:       healthyDoctorPayload(),
+		webUINotice:  "Managed web UI cannot reach loopback-only native Ollama; use --host-network",
+	}
+	renderDoctorReport(&buf, r)
+	if !strings.Contains(buf.String(), "APP NETWORK") || !strings.Contains(buf.String(), "--host-network") {
+		t.Fatalf("legacy web UI notice missing: %s", buf.String())
 	}
 }
 
