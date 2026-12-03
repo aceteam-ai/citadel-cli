@@ -8,6 +8,6 @@ if [[ "$#" -ne 0 && ( "$#" -ne 2 || "${1:-}" != "--profile" ) ]]; then
 fi
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "$#" -eq 2 ]]; then
-  exec python3 "$script_dir/release_draft.py" preflight --notary-profile "$2"
+  exec python3 -I -B "$script_dir/release_draft.py" preflight --notary-profile "$2"
 fi
-exec python3 "$script_dir/release_draft.py" preflight
+exec python3 -I -B "$script_dir/release_draft.py" preflight
