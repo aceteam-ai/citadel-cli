@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -28,7 +29,8 @@ const Script = `(() => {
   const selector = 'input';
 ` + cobrowsesensitive.AutocompleteScript + `
   const sensitive = field => sensitiveField(field.type, field.autocomplete, field.name, field.id);
-  const observed = new WeakSet();
+  let observed = new WeakSet();
+  let observers = [];
   let observedCount = 0;
   const maskField = field => {
       if (!sensitive(field)) return;
@@ -75,8 +77,9 @@ const Script = `(() => {
         }
       }
     });
+    observers.push(observer);
     observer.observe(root, {subtree: true, childList: true, attributes: true,
-      attributeFilter: ['type', 'autocomplete', 'name', 'id', 'inputmode', 'maxlength', 'style']});
+      attributeFilter: ['type', 'autocomplete', 'name', 'id', 'style']});
     mask(root);
   };
   // This state lives in the isolated world. Repeated captures call the same
@@ -86,7 +89,16 @@ const Script = `(() => {
   // any screencast frame is published.
   watch(document);
   Object.defineProperty(window, '__citadelCaptureMaskInstalled', {
-    value: Object.freeze({remask: () => mask(document), observedCount: () => observedCount})
+    value: Object.freeze({
+      remask: () => { watch(document); mask(document); },
+      stop: () => {
+        for (const observer of observers) observer.disconnect();
+        observers = [];
+        observed = new WeakSet();
+        observedCount = 0;
+      },
+      observedCount: () => observedCount
+    })
   });
 })()`
 
@@ -100,17 +112,24 @@ var ErrMaskNeedsRefresh = errors.New("capture mask refresh required")
 // world; the observer above limits its work to changed nodes.
 type Guard struct {
 	script            string
+	marker            string
+	worldName         string
 	frameID           string
 	loaderID          string
 	mu                sync.Mutex
 	verifiedFrames    map[string]string // frame ID to loader ID
+	contexts          map[string]any    // frame ID to this CDP session's isolated context
 	verifiedOpenRoots map[int]struct{}  // DOM node IDs seen after a mask pass
 	scanReady         bool
 }
 
+// WorldName identifies this guard's isolated browser world for diagnostics.
+func (guard *Guard) WorldName() string { return guard.worldName }
+
 type documentGuard struct {
 	loaderID string
 	script   string
+	marker   string
 	ready    bool
 }
 
@@ -132,26 +151,27 @@ func guardForDocument(call Command) (*Guard, error) {
 	if frameID == "" || loaderID == "" {
 		return nil, fmt.Errorf("capture mask unavailable: document identity missing")
 	}
-	guardCache.Lock()
-	defer guardCache.Unlock()
-	if cached, ok := guardCache.byFrame[frameID]; ok && cached.loaderID == loaderID {
-		return &Guard{script: cached.script, frameID: frameID, loaderID: loaderID, scanReady: cached.ready}, nil
-	}
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, fmt.Errorf("capture mask unavailable: %w", err)
+	}
+	worldName := "citadel-capture-mask-" + hex.EncodeToString(token[:])
+	guardCache.Lock()
+	defer guardCache.Unlock()
+	if cached, ok := guardCache.byFrame[frameID]; ok && cached.loaderID == loaderID {
+		return &Guard{script: cached.script, marker: cached.marker, worldName: worldName, frameID: frameID, loaderID: loaderID, scanReady: cached.ready}, nil
 	}
 	marker := "__citadelCaptureMaskInstalled_" + hex.EncodeToString(token[:])
 	script := strings.ReplaceAll(Script, "__citadelCaptureMaskInstalled", marker)
 	if _, exists := guardCache.byFrame[frameID]; !exists {
 		guardCache.order = append(guardCache.order, frameID)
 	}
-	guardCache.byFrame[frameID] = documentGuard{loaderID: loaderID, script: script}
+	guardCache.byFrame[frameID] = documentGuard{loaderID: loaderID, script: script, marker: marker}
 	if len(guardCache.order) > 1024 {
 		delete(guardCache.byFrame, guardCache.order[0])
 		guardCache.order = guardCache.order[1:]
 	}
-	return &Guard{script: script, frameID: frameID, loaderID: loaderID}, nil
+	return &Guard{script: script, marker: marker, worldName: worldName, frameID: frameID, loaderID: loaderID}, nil
 }
 
 // Command is the small CDP surface needed by both still and stream captures.
@@ -169,7 +189,7 @@ func Install(call Command) (*Guard, error) {
 		return nil, err
 	}
 	registration, err := call("Page.addScriptToEvaluateOnNewDocument", map[string]any{
-		"source": guard.script, "runImmediately": true, "worldName": "citadel-capture-mask",
+		"source": guard.script, "runImmediately": true, "worldName": guard.worldName,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("capture mask unavailable: %w", err)
@@ -178,6 +198,7 @@ func Install(call Command) (*Guard, error) {
 		return nil, fmt.Errorf("capture mask unavailable")
 	}
 	if err := guard.Verify(call); err != nil {
+		guard.Stop(call)
 		return nil, err
 	}
 	guardCache.Lock()
@@ -198,7 +219,12 @@ func (guard *Guard) Verify(call Command) error {
 	}
 	tree, _ := frameTree["frameTree"].(map[string]any)
 	verified := make(map[string]string)
-	if err := guard.verifyFrameTree(call, tree, "", verified); err != nil {
+	contexts := make(map[string]any)
+	err = guard.verifyFrameTree(call, tree, "", verified, contexts)
+	guard.mu.Lock()
+	guard.contexts = contexts
+	guard.mu.Unlock()
+	if err != nil {
 		return fmt.Errorf("capture mask unavailable")
 	}
 	guard.mu.Lock()
@@ -207,7 +233,7 @@ func (guard *Guard) Verify(call Command) error {
 	return guard.scan(call, true)
 }
 
-func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, parentOrigin string, verified map[string]string) error {
+func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, parentOrigin string, verified map[string]string, contexts map[string]any) error {
 	frame, _ := tree["frame"].(map[string]any)
 	frameID, _ := frame["id"].(string)
 	loaderID, _ := frame["loaderId"].(string)
@@ -218,7 +244,7 @@ func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, parentOri
 	if frameID == "" || loaderID == "" {
 		return fmt.Errorf("document identity missing")
 	}
-	world, err := call("Page.createIsolatedWorld", map[string]any{"frameId": frameID, "worldName": "citadel-capture-mask"})
+	world, err := call("Page.createIsolatedWorld", map[string]any{"frameId": frameID, "worldName": guard.worldName})
 	if err != nil {
 		return err
 	}
@@ -226,6 +252,7 @@ func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, parentOri
 	if !ok {
 		return fmt.Errorf("isolated world unavailable")
 	}
+	contexts[frameID] = contextID
 	result, err := call("Runtime.evaluate", map[string]any{"expression": guard.script, "returnByValue": true, "contextId": contextID})
 	if err != nil || result["exceptionDetails"] != nil || result["result"] == nil {
 		return fmt.Errorf("mask evaluation failed")
@@ -234,12 +261,26 @@ func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, parentOri
 	if children, ok := tree["childFrames"].([]any); ok {
 		for _, child := range children {
 			nested, ok := child.(map[string]any)
-			if !ok || guard.verifyFrameTree(call, nested, origin, verified) != nil {
+			if !ok || guard.verifyFrameTree(call, nested, origin, verified, contexts) != nil {
 				return fmt.Errorf("child frame mask failed")
 			}
 		}
 	}
 	return nil
+}
+
+// Stop disconnects this CDP session's observers. Each connection has its own
+// isolated world, so closing one never disables a concurrent capture.
+func (guard *Guard) Stop(call Command) {
+	guard.mu.Lock()
+	contexts := guard.contexts
+	guard.contexts = nil
+	guard.mu.Unlock()
+	for _, id := range contexts {
+		_, _ = call("Runtime.evaluate", map[string]any{
+			"contextId": id, "expression": "window[" + strconv.Quote(guard.marker) + "]?.stop?.()",
+		})
+	}
 }
 
 // Scan checks the same-origin frames and reachable shadow roots.

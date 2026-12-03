@@ -324,6 +324,25 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if hasFileAttach && !sendFileChooser() {
 		return
 	}
+	lastCaptureAvailable := true
+	sendCaptureState := func() bool {
+		c := current.Load()
+		available := c != nil && !c.captureUnavailable.Load()
+		if lastCaptureAvailable == available {
+			return true
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteJSON(map[string]any{"type": "capture_state", "available": available}); err != nil {
+			return false
+		}
+		lastCaptureAvailable = available
+		return true
+	}
+	if !sendCaptureState() {
+		return
+	}
+	captureTick := time.NewTicker(400 * time.Millisecond)
+	defer captureTick.Stop()
 
 	// syncTargets reads the pages, tells the viewer about changes, and moves
 	// the screencast to a new active page. It returns false when the viewer or
@@ -390,6 +409,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
+		case <-captureTick.C:
+			if !sendCaptureState() {
+				return
+			}
 		case msg := <-uiMessages:
 			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := conn.WriteJSON(msg); err != nil {

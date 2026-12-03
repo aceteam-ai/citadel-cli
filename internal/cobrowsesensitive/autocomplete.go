@@ -1,5 +1,4 @@
-// Package cobrowsesensitive holds the browser-side sensitive autocomplete rule
-// shared by form snapshots and capture masking.
+// Package cobrowsesensitive holds browser-side capture and fingerprint rules.
 package cobrowsesensitive
 
 // AutocompleteScript defines browser-side field rules. Capture masking covers
@@ -33,7 +32,10 @@ function sensitiveField(ty, ac, name, id){
   // A browser-supplied autocomplete hint for an ordinary field beats an
   // ambiguous name such as postal_code or country_code.
   if (/(^|\s)(postal-code|bday(?:-[a-z]+)?|tel(?:-[a-z]+)?|address-[a-z-]+|country(?:-name)?)(\s|$)/.test(ac)) return false;
-  var hint = (String(name || "") + " " + String(id || "")).toLowerCase();
+  // Split camelCase before lowercasing, so otpCode and totpPin retain their
+  // semantic tokens rather than becoming opaque lowercase words.
+  var hint = (String(name || "") + " " + String(id || ""))
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
   var tokens = hint.split(/[^a-z0-9]+/).filter(function(x){ return x !== ""; });
   if (tokens.indexOf("otp") >= 0 || tokens.indexOf("totp") >= 0 ||
       tokens.indexOf("mfa") >= 0 || tokens.indexOf("2fa") >= 0) return true;
