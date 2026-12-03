@@ -95,6 +95,7 @@
       $("session-grant").textContent = "";
       $("waiting").hidden = true;
       $("approval").hidden = true;
+      $("reask").hidden = true;
       $("commit").hidden = true;
       $("commit-result").hidden = true;
       $("hint").textContent = "";
@@ -130,6 +131,12 @@
     $("approval").hidden = !showCard;
     $("approval-site").textContent = askedSite;
     $("approval-domain").textContent = "Session: " + (s.goal || s.session_id);
+    const denied = s.approval === "denied" && !showCard && !s.commit;
+    $("reask").hidden = !denied;
+    if (denied) {
+      $("reask-site").textContent = s.domain || domainOf(s.url);
+      $("reask-until").textContent = s.denied_until ? " until " + new Date(s.denied_until).toLocaleTimeString() : "";
+    }
     $("revoke").hidden = !(s.grants && s.grants.length);
     renderCommit(s);
 
@@ -376,6 +383,10 @@
     if (selected && s && s.commit) post(selected, "deny-commit", { commit: s.commit.id });
   };
   $("deny").onclick = () => selected && post(selected, "deny");
+  $("reask-ask").onclick = () => {
+    const s = (state.sessions || []).find((x) => x.session_id === selected);
+    if (selected && s) post(selected, "ask-again", { domain: s.domain || domainOf(s.url) || "" });
+  };
   $("revoke").onclick = () => selected && post(selected, "revoke");
   $("stop").onclick = () => {
     if (!selected) return;

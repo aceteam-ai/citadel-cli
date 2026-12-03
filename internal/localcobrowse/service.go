@@ -50,6 +50,9 @@ const (
 	// a shorter absolute cap and an idle timeout.
 	IdentityGrantDuration = time.Hour
 	IdentityIdleTimeout   = 15 * time.Minute
+	// DefaultDenyCooldown is how long a human's deny on a domain binds every
+	// session, so a new session cannot immediately re-prompt for the same site.
+	DefaultDenyCooldown = 10 * time.Minute
 	// MaxWait caps one local_cobrowse_wait call so it stays inside common
 	// harness tool timeouts.
 	MaxWait = 50 * time.Second
@@ -180,6 +183,9 @@ type Config struct {
 	MaxGrantDuration      time.Duration
 	IdentityGrantDuration time.Duration
 	IdentityIdleTimeout   time.Duration
+	// DenyCooldown is how long a deny on one registrable domain binds every
+	// session for this owner, so a new session cannot re-prompt right away.
+	DenyCooldown time.Duration
 	// URLPolicy decides which URLs may be opened. Nil uses NewURLPolicy with the
 	// system resolver and ViewerPorts.
 	URLPolicy URLPolicy
@@ -287,6 +293,9 @@ type Service struct {
 	// change, waking local_cobrowse_wait callers.
 	changed chan struct{}
 	agent   string
+	// denies records a human's deny per registrable domain for every session
+	// of this owner, until the cooldown expires. A viewer re-ask clears it.
+	denies map[string]time.Time
 }
 
 // New returns a Service.
@@ -321,6 +330,9 @@ func New(cfg Config) *Service {
 	if cfg.IdentityIdleTimeout <= 0 {
 		cfg.IdentityIdleTimeout = IdentityIdleTimeout
 	}
+	if cfg.DenyCooldown <= 0 {
+		cfg.DenyCooldown = DefaultDenyCooldown
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -330,7 +342,7 @@ func New(cfg Config) *Service {
 	if cfg.NewSessionID == nil {
 		cfg.NewSessionID = platform.NewCobrowseSessionID
 	}
-	return &Service{cfg: cfg, sessions: map[string]*session{}, changed: make(chan struct{})}
+	return &Service{cfg: cfg, sessions: map[string]*session{}, changed: make(chan struct{}), denies: map[string]time.Time{}}
 }
 
 // SetAgent records the connected MCP client's name (from initialize) for the
@@ -653,11 +665,37 @@ func (s *Service) humanDriving(id string) bool {
 	return ok && st.Driver == platform.DriverHuman
 }
 
-// grantEvalLocked returns a domain grant's state and effective expiry. On an
-// identity-bearing domain the absolute cap and the idle timeout apply (D4); the
-// check is made at use time, so a domain that becomes identity-bearing after an
-// approval shortens that approval too. Caller holds s.mu.
+// grantEvalLocked returns a domain grant's state and effective expiry. A deny
+// the human made on this domain binds every session of the owner for the
+// cooldown, so a new session cannot re-prompt at once. On an identity-bearing
+// domain the absolute cap and the idle timeout apply (D4); the check is made at
+// use time, so a domain that becomes identity-bearing after an approval
+// shortens that approval too. Caller holds s.mu.
 func (s *Service) grantEvalLocked(ss *session, domain string, now time.Time) (string, time.Time) {
+	state, exp := evalSessionGrantLocked(s, ss, domain, now)
+	if state == "not_requested" {
+		if until, ok := s.ownerDenyLocked(domain, now); ok {
+			return "denied", until
+		}
+	}
+	return state, exp
+}
+
+// ownerDenyLocked returns when the owner-wide deny on domain ends, pruning an
+// expired one. Caller holds s.mu.
+func (s *Service) ownerDenyLocked(domain string, now time.Time) (time.Time, bool) {
+	until, ok := s.denies[domain]
+	if !ok {
+		return time.Time{}, false
+	}
+	if !now.Before(until) {
+		delete(s.denies, domain)
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+func evalSessionGrantLocked(s *Service, ss *session, domain string, now time.Time) (string, time.Time) {
 	g := ss.grants[domain]
 	switch {
 	case g == nil || (g.expires.IsZero() && !g.denied && !g.revoked):
@@ -1394,10 +1432,12 @@ type SessionView struct {
 	Approval string `json:"approval"`
 	// ApprovalAsked is true while an agent write is waiting for an answer, and
 	// AskedDomain is the domain it needs a grant for.
-	ApprovalAsked  bool        `json:"approval_asked,omitempty"`
-	AskedDomain    string      `json:"asked_domain,omitempty"`
-	GrantExpiresAt string      `json:"grant_expires_at,omitempty"`
-	Grants         []GrantView `json:"grants,omitempty"`
+	ApprovalAsked  bool   `json:"approval_asked,omitempty"`
+	AskedDomain    string `json:"asked_domain,omitempty"`
+	GrantExpiresAt string `json:"grant_expires_at,omitempty"`
+	// DeniedUntil is when an owner-wide deny on Domain ends, if one is active.
+	DeniedUntil string      `json:"denied_until,omitempty"`
+	Grants      []GrantView `json:"grants,omitempty"`
 	// Commit is the send, post, submit or payment waiting for the user.
 	Commit        *CommitView   `json:"commit,omitempty"`
 	CommitResult  *CommitResult `json:"commit_result,omitempty"`
@@ -1495,6 +1535,9 @@ func (s *Service) viewLocked(ss *session, st platform.CobrowseSessionStatus, now
 	v.Approval = state
 	if state == "approved" {
 		v.GrantExpiresAt = exp.UTC().Format(time.RFC3339)
+	}
+	if state == "denied" && !exp.IsZero() {
+		v.DeniedUntil = exp.UTC().Format(time.RFC3339)
 	}
 	doms := make([]string, 0, len(ss.grants))
 	for d := range ss.grants {
@@ -1892,6 +1935,7 @@ func (s *Service) ApproveDomain(id, domain string, d time.Duration) error {
 		if ss.humanDrove && d > s.cfg.IdentityGrantDuration {
 			d = s.cfg.IdentityGrantDuration
 		}
+		delete(s.denies, dom)
 		ss.grants[dom] = &grantState{approvedAt: now, expires: now.Add(d), lastUsed: now}
 	}, true)
 }
@@ -1901,6 +1945,47 @@ func (s *Service) Deny(id string) error {
 	return s.setGrant(id, "deny", "", func(ss *session, dom string, _ time.Time) {
 		ss.grants[dom] = &grantState{denied: true}
 	}, true)
+}
+
+// AskAgain lifts a deny on the domain the agent last asked about (or the
+// current page's) so the agent's next write asks for approval again. It is a
+// human-only viewer action and grants nothing by itself.
+func (s *Service) AskAgain(id, domain string) error {
+	if domain == UnknownDomain {
+		return ErrUnknownPage
+	}
+	s.mu.Lock()
+	ss, ok := s.sessions[id]
+	if ok && domain == "" {
+		domain = ss.askedDomain
+	}
+	s.mu.Unlock()
+	if ok && domain == "" {
+		if st, live := s.cfg.Browser.SessionStatus(id); live {
+			domain = RegistrableDomain(st.URL)
+		}
+	}
+	s.mu.Lock()
+	ss, ok = s.sessions[id]
+	if ok {
+		if domain != "" && domain != UnknownDomain {
+			delete(s.denies, domain)
+			if g := ss.grants[domain]; g != nil && g.denied {
+				delete(ss.grants, domain)
+			}
+		}
+		ss.approvalAsked = false
+		ss.askedDomain = ""
+		s.notifyLocked()
+	}
+	s.mu.Unlock()
+	ev := Event{SessionID: id, Action: "ask-again", Class: "H", Domain: domain}
+	if !ok {
+		s.finish(ev, ErrNoSession)
+		return ErrNoSession
+	}
+	s.finish(ev, nil)
+	return nil
 }
 
 // Revoke withdraws every grant in the session and any approved commit.
@@ -1935,7 +2020,11 @@ func (s *Service) setGrant(id, action, domain string, f func(*session, string, t
 	s.mu.Lock()
 	ss, ok = s.sessions[id]
 	if ok {
-		f(ss, dom, s.cfg.Now())
+		now := s.cfg.Now()
+		f(ss, dom, now)
+		if action == "deny" && dom != "" && dom != UnknownDomain {
+			s.denies[dom] = now.Add(s.cfg.DenyCooldown)
+		}
 		ss.approvalAsked = false
 		ss.askedDomain = ""
 		s.notifyLocked()
