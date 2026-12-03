@@ -184,7 +184,7 @@ const FormSnapshotScript = cobrowsesensitive.AutocompleteScript + `
 					if (!nm0) continue; // an unnamed control submits nothing
 					var ty = String(els[i].type || "").toLowerCase(), ac = String(env.attr(els[i], "autocomplete") || "");
 					var key0 = "n:" + nm0;
-					if (ty === "password" || sensitiveAC(ac)) {
+					if (sensitiveField(ty, ac, nm0, els[i].id)) {
 						sens[key0] = true;
 						exp[key0] = exp[key0] || [];
 						// What this control contributes if the submission is the browser's:
@@ -238,7 +238,7 @@ const FormSnapshotScript = cobrowsesensitive.AutocompleteScript + `
 			}
 			if (/^(password|submit|button|reset|image)$/.test(ty)) return;
 			var ac = String(env.attr(c, "autocomplete") || "");
-			if (sensitiveAC(ac)) return;
+			if (sensitiveField(ty, ac, c.name, c.id)) return;
 			var v;
 			if (tag === "select") v = Array.prototype.map.call(c.selectedOptions || [], function(o){ return o.value; }).join("\u0000");
 			else if (c.isContentEditable) v = env.text(c);

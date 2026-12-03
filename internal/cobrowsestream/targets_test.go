@@ -251,6 +251,30 @@ func TestStreamSurvivesPopupClosingItself(t *testing.T) {
 	readTargets(t, conn, "b")
 }
 
+func TestStreamSurvivesPopupClosingDuringMaskSetup(t *testing.T) {
+	a, b := newFakeChrome(), newFakeChrome()
+	defer a.close()
+	defer b.close()
+	// The popup closes while Page.createIsolatedWorld is in progress, before
+	// Page.startScreencast. Recovery must return to the opener.
+	b.closeOnMethod = "Page.createIsolatedWorld"
+	sess := &fakeTargetSession{fakeSession: &fakeSession{port: 9222, attachable: true},
+		pages: map[string]*fakeChrome{"a": a, "b": b}}
+	sess.set("a", "a")
+	ts := newHarness(t, sess, a)
+	conn, _, err := dialViewer(t, ts, "cb-1")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	readTargets(t, conn, "a")
+	sess.set("b", "a", "b")
+	readTargets(t, conn, "b")
+	time.AfterFunc(400*time.Millisecond, func() { sess.set("a", "a") })
+	readTargets(t, conn, "a")
+	waitConns(t, a, 2)
+}
+
 // Only a manager that tracks pages (local mode) offers page frames and
 // switching; recovered legacy sessions still stream the first page.
 func TestNodeWideManagerSessionTracksNewRemotePages(t *testing.T) {

@@ -55,6 +55,7 @@ func TestViewerEnterInRealBrowser(t *testing.T) {
 	t.Run("capture refuses existing closed root", TestCaptureMaskRefusesExistingClosedRootInRealBrowser)
 	t.Run("capture allows late closed root", TestCaptureMaskAllowsLateForeignClosedRootInRealBrowser)
 	t.Run("capture keeps frames visible", TestCaptureMaskKeepsFramesVisibleInRealBrowser)
+	t.Run("capture allows object and PDF embed", TestCaptureMaskAllowsSameOriginObjectAndPDFEmbedInRealBrowser)
 }
 
 // Enter through the stream's CDP key path submits the focused form.

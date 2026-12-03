@@ -44,6 +44,7 @@ type fakeChrome struct {
 	evaluateValue    func(string) any
 	startEventMethod string
 	startEventParams map[string]any
+	closeOnMethod    string
 
 	// connReg is signaled once per accepted CDP conn, AFTER it has been appended
 	// to conns. dialCDP returns to the test the instant the client sees the 101
@@ -157,7 +158,12 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 		}
 		f.mu.Lock()
 		f.methods = append(f.methods, msg.Method)
+		closeNow := msg.Method == f.closeOnMethod && f.closeOnMethod != ""
 		f.mu.Unlock()
+		if closeNow {
+			_ = conn.Close()
+			return
+		}
 		switch msg.Method {
 		case "Page.enable":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
@@ -304,7 +310,7 @@ func (f *fakeChrome) sendFrame(conn *websocket.Conn, seq int) {
 	_ = conn.WriteJSON(ev)
 }
 
-func TestCDPScreencastStopsOnUnverifiedContent(t *testing.T) {
+func TestCDPScreencastKeepsEmbeddedContentUsable(t *testing.T) {
 	for _, event := range []struct {
 		name   string
 		method string
@@ -329,14 +335,11 @@ func TestCDPScreencastStopsOnUnverifiedContent(t *testing.T) {
 				t.Fatal(err)
 			}
 			select {
-			case <-cdp.Done():
-			case <-time.After(time.Second):
-				t.Fatal("capture continued after unverified content")
-			}
-			select {
 			case <-frames:
-				t.Fatal("unverified frame was forwarded")
-			default:
+			case <-cdp.Done():
+				t.Fatal("embedded content ended the stream")
+			case <-time.After(time.Second):
+				t.Fatal("embedded content stopped frame delivery")
 			}
 		})
 	}

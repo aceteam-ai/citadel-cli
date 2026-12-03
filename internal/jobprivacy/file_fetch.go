@@ -173,6 +173,10 @@ func safeCobrowseInputError(err error) string {
 	return "cobrowse input action details redacted"
 }
 
+// SafeCobrowseInputError is the fixed refusal or effects-only rendering for
+// an input action returned as structured partial success rather than an error.
+func SafeCobrowseInputError(err error) string { return safeCobrowseInputError(err) }
+
 // FailureData keeps only a sanitized error for credential-bearing jobs.
 func FailureData(kind string, payload map[string]any, err error, data map[string]any) map[string]any {
 	message := "job failed"

@@ -15,7 +15,7 @@ import (
 
 // Script runs in each new document and in the current document. It keeps the
 // control visible but makes its value invisible for password and one-time-code
-// fields, including code fields without autocomplete hints and type changes.
+// fields, including OTP names without autocomplete hints and type changes.
 // Closed roots present before the first installation are refused by the CDP
 // capture guard; open roots can be rescanned.
 const Script = `(() => {
@@ -26,21 +26,12 @@ const Script = `(() => {
     return;
   }
   const selector = 'input';
-  const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
 ` + cobrowsesensitive.AutocompleteScript + `
-  const sensitive = field => {
-    if (field.type === 'password' || sensitiveAC(field.autocomplete)) return true;
-    if (nonTextTypes.has(field.type)) return false;
-    const label = String(field.name || '') + ' ' + String(field.id || '');
-    if (/(?:^|[^a-z])(otp|one.?time|verification.?code|auth.?code|pin|code)(?:$|[^a-z])/i.test(label)) return true;
-    const max = Number(field.maxLength);
-    return field.inputMode === 'numeric' && max > 0 && max <= 8;
-  };
+  const sensitive = field => sensitiveField(field.type, field.autocomplete, field.name, field.id);
   const observed = new WeakSet();
   let observedCount = 0;
-  const mask = (root, observeRoots = true) => {
-    for (const field of root.querySelectorAll(selector)) {
-      if (!sensitive(field)) continue;
+  const maskField = field => {
+      if (!sensitive(field)) return;
       const style = field.style;
       for (const [name, value] of [
         ['-webkit-text-security', 'disc'],
@@ -52,6 +43,13 @@ const Script = `(() => {
         if (style.getPropertyValue(name) !== value || style.getPropertyPriority(name) !== 'important')
           style.setProperty(name, value, 'important');
       }
+  };
+  const mask = (root, observeRoots = true) => {
+    if (root.nodeType === 1 && root.matches(selector)) maskField(root);
+    for (const field of root.querySelectorAll(selector)) maskField(field);
+    if (root.shadowRoot) {
+      if (observeRoots) watch(root.shadowRoot);
+      else mask(root.shadowRoot, false);
     }
     for (const element of root.querySelectorAll('*')) {
       if (element.shadowRoot) {
@@ -64,7 +62,19 @@ const Script = `(() => {
     if (observed.has(root)) return;
     observed.add(root);
     observedCount++;
-    const observer = new MutationObserver(() => mask(root));
+    // A still capture can use another isolated world. Keep each observer's
+    // mutation work proportional to the changed nodes, not the whole page.
+    const observer = new MutationObserver(records => {
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          if (record.target.matches(selector)) maskField(record.target);
+          continue;
+        }
+        for (const added of record.addedNodes) {
+          if (added.nodeType === 1 || added.nodeType === 11) mask(added);
+        }
+      }
+    });
     observer.observe(root, {subtree: true, childList: true, attributes: true,
       attributeFilter: ['type', 'autocomplete', 'name', 'id', 'inputmode', 'maxlength', 'style']});
     mask(root);
@@ -86,14 +96,16 @@ var ErrMaskNeedsRefresh = errors.New("capture mask refresh required")
 
 // A page can set any predictable main-world property before attachment. Use a
 // fresh name for each browser document and reuse it across CDP connections to
-// the same document, so repeated still captures do not add observers.
+// the same document. A new DevTools session may still create another isolated
+// world; the observer above limits its work to changed nodes.
 type Guard struct {
-	script         string
-	frameID        string
-	loaderID       string
-	mu             sync.Mutex
-	verifiedFrames map[string]string // frame ID to loader ID
-	scanReady      bool
+	script            string
+	frameID           string
+	loaderID          string
+	mu                sync.Mutex
+	verifiedFrames    map[string]string // frame ID to loader ID
+	verifiedOpenRoots map[int]struct{}  // DOM node IDs seen after a mask pass
+	scanReady         bool
 }
 
 type documentGuard struct {
@@ -178,7 +190,7 @@ func Install(call Command) (*Guard, error) {
 }
 
 // Verify checks the current document before each capture without registering
-// another new-document script or document-wide observer on the CDP session.
+// another new-document script on the same CDP session.
 func (guard *Guard) Verify(call Command) error {
 	frameTree, err := call("Page.getFrameTree", nil)
 	if err != nil {
@@ -192,7 +204,7 @@ func (guard *Guard) Verify(call Command) error {
 	guard.mu.Lock()
 	guard.verifiedFrames = verified
 	guard.mu.Unlock()
-	return guard.Scan(call)
+	return guard.scan(call, true)
 }
 
 func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, parentOrigin string, verified map[string]string) error {
@@ -230,9 +242,13 @@ func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, parentOri
 	return nil
 }
 
-// Scan checks the same-origin frames and unsupported embedded content.
+// Scan checks the same-origin frames and reachable shadow roots.
 // Screencast callers run it after each frame is captured and before forwarding.
 func (guard *Guard) Scan(call Command) error {
+	return guard.scan(call, false)
+}
+
+func (guard *Guard) scan(call Command, afterMaskPass bool) error {
 	frameTree, err := call("Page.getFrameTree", nil)
 	if err != nil {
 		return fmt.Errorf("capture mask unavailable: frame tree unavailable")
@@ -254,10 +270,20 @@ func (guard *Guard) Scan(call Command) error {
 	// A closed root present at initial installation cannot be reached from the
 	// isolated world. Later closed roots are a documented visibility limit.
 	dom, err := call("DOM.getDocument", map[string]any{"depth": -1, "pierce": true})
-	if err != nil || !captureTreeSafe(dom, current, allowLateClosed) {
+	openRoots := make(map[int]struct{})
+	if err != nil || !captureTreeSafe(dom, current, allowLateClosed, openRoots) {
 		return fmt.Errorf("capture mask unavailable: unverified embedded content")
 	}
 	guard.mu.Lock()
+	if !afterMaskPass {
+		for id := range openRoots {
+			if _, seen := guard.verifiedOpenRoots[id]; !seen {
+				guard.mu.Unlock()
+				return ErrMaskNeedsRefresh
+			}
+		}
+	}
+	guard.verifiedOpenRoots = openRoots
 	guard.scanReady = true
 	guard.mu.Unlock()
 	return nil
@@ -286,7 +312,7 @@ func collectFrameTree(tree map[string]any, parentOrigin string, frames map[strin
 	return true
 }
 
-func captureTreeSafe(dom map[string]any, verified map[string]string, allowLateClosed bool) bool {
+func captureTreeSafe(dom map[string]any, verified map[string]string, allowLateClosed bool, openRoots map[int]struct{}) bool {
 	root, ok := dom["root"].(map[string]any)
 	if !ok {
 		return false
@@ -298,13 +324,21 @@ func captureTreeSafe(dom map[string]any, verified map[string]string, allowLateCl
 		if node["shadowRootType"] == "closed" && !allowLateClosed {
 			return false
 		}
-		if node["nodeName"] == "IFRAME" || node["nodeName"] == "FRAME" || node["nodeName"] == "FENCEDFRAME" {
+		if node["shadowRootType"] == "open" {
+			if id, ok := node["nodeId"].(float64); ok && id > 0 {
+				openRoots[int(id)] = struct{}{}
+			} else if id, ok := node["nodeId"].(int); ok && id > 0 {
+				openRoots[id] = struct{}{}
+			}
+		}
+		if IsEmbeddedContent(node["nodeName"]) {
 			frameID, _ := node["frameId"].(string)
 			if verified[frameID] == "" {
-				continue // cross-origin frame; do not inspect or change its contents
+				// A PDF plugin or a cross-origin embedded document has no
+				// reachable mask world. Keep its live page and viewer usable;
+				// its pixels are an explicit capture limit.
+				continue
 			}
-		} else if IsEmbeddedContent(node["nodeName"]) {
-			return false
 		}
 		for _, field := range []string{"children", "shadowRoots", "pseudoElements"} {
 			if children, ok := node[field].([]any); ok {

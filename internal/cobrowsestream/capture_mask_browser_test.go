@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +20,17 @@ import (
 
 func maskBrowserSession(t *testing.T, body string, onFrame func(screencastFrame)) (*cdpClient, func()) {
 	t.Helper()
-	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/synthetic-object" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprint(w, `<!doctype html><input type="password" value="synthetic">`)
+			return
+		}
+		if r.URL.Path == "/synthetic.pdf" {
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"))
+			return
+		}
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = fmt.Fprint(w, body)
 	}))
@@ -56,6 +67,52 @@ func maskBrowserSession(t *testing.T, body string, onFrame func(screencastFrame)
 		time.Sleep(50 * time.Millisecond)
 	}
 	return cdp, func() { cdp.Close(); _ = m.StopAll(); page.Close() }
+}
+
+func TestCaptureMaskAllowsSameOriginObjectAndPDFEmbedInRealBrowser(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("real browser test")
+	}
+	cdp, done := maskBrowserSession(t, `<!doctype html><body><object data="/synthetic-object" type="text/html"></object><embed src="/synthetic.pdf" type="application/pdf">`, nil)
+	defer done()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+			"expression":    "!!document.querySelector('object').contentDocument?.querySelector('input')",
+			"returnByValue": true,
+		})
+		inner, _ := res["result"].(map[string]any)
+		if err == nil && inner["value"] == true {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("same-origin object document did not load")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatalf("embedded document refused still capture: %v", err)
+	}
+	if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+		t.Fatalf("embedded document refused viewer stream: %v", err)
+	}
+	select {
+	case <-cdp.Done():
+		t.Fatal("embedded document ended the viewer")
+	case <-time.After(100 * time.Millisecond):
+	}
+	res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    `(() => { const doc=document.querySelector('object').contentDocument; return doc && getComputedStyle(doc.querySelector('input')).webkitTextFillColor; })()`,
+		"returnByValue": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, _ := res["result"].(map[string]any)
+	if inner["value"] != "rgba(0, 0, 0, 0)" {
+		t.Fatalf("same-origin object input was not masked: %v", inner)
+	}
 }
 
 func captureMaskObserverCount(t *testing.T, ctx context.Context, cdp *cdpClient) int {
@@ -97,7 +154,7 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 		t.Skip("real browser test")
 	}
 	frames := make(chan screencastFrame, 4)
-	cdp, done := maskBrowserSession(t, `<!doctype html><input id="code" value="123456"><input id="otp-switch" type="hidden" value="654321"><input id="ac" autocomplete="section-synthetic one-time-code" value="246810"><input id="cc" autocomplete="cc-number" value="synthetic"><input id="search" value="ordinary"><input id="code-button" type="button" value="ordinary">`,
+	cdp, done := maskBrowserSession(t, `<!doctype html><input id="verification-code" value="123456"><input id="otp-switch" type="hidden" value="654321"><input id="ac" autocomplete="section-synthetic one-time-code" value="246810"><input id="cc" autocomplete="cc-number" value="synthetic"><input id="search" value="ordinary"><input id="postal_code" inputmode="numeric" maxlength="6" value="123456"><input id="promo_code" value="ordinary"><input id="code-button" type="button" value="ordinary">`,
 		func(frame screencastFrame) {
 			select {
 			case frames <- frame:
@@ -114,7 +171,7 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 	  const late = document.createElement('input'); late.name = 'otp'; late.value = '112233'; document.body.append(late);
 	  document.querySelector('#otp-switch').type = 'text';
       return new Promise(resolve => requestAnimationFrame(() => resolve(JSON.stringify([
-	    document.querySelector('#code'), document.querySelector('#otp-switch'), document.querySelector('#ac'), document.querySelector('#cc'), late
+	    document.querySelector('#verification-code'), document.querySelector('#otp-switch'), document.querySelector('#ac'), document.querySelector('#cc'), late
       ].map(x => getComputedStyle(x).webkitTextFillColor)))));
     })()`
 	res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{"expression": expression, "awaitPromise": true, "returnByValue": true})
@@ -133,15 +190,15 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 		}
 	}
 	ordinary, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
-		"expression":    "getComputedStyle(document.querySelector('#search')).webkitTextFillColor",
+		"expression":    "JSON.stringify(['#search','#postal_code','#promo_code'].map(s => getComputedStyle(document.querySelector(s)).webkitTextFillColor))",
 		"returnByValue": true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ordinaryResult, _ := ordinary["result"].(map[string]any)
-	if ordinaryResult["value"] == "rgba(0, 0, 0, 0)" {
-		t.Fatal("ordinary text field was masked")
+	if strings.Contains(fmt.Sprint(ordinaryResult["value"]), "rgba(0, 0, 0, 0)") {
+		t.Fatal("ordinary text, postal or promo field was masked")
 	}
 	button, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
 		"expression":    "getComputedStyle(document.querySelector('#code-button')).webkitTextFillColor",
@@ -279,7 +336,7 @@ func TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser(t *testing.T)
       Document.prototype.querySelectorAll = () => [];
       Element.prototype.querySelectorAll = () => [];
       CSSStyleDeclaration.prototype.setProperty = () => {};
-    </script><style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input id="code" value="SYNTHETIC-CODE">`,
+    </script><style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input id="verification-code" value="SYNTHETIC-CODE">`,
 		func(frame screencastFrame) {
 			select {
 			case frames <- frame:
@@ -321,7 +378,7 @@ func TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser(t *testing.T)
 drained:
 	// The stream stays open. A forged marker must not stop its live observer.
 	expression := `(() => {
-      document.querySelector('#code').setAttribute('style', '-webkit-text-fill-color:red!important');
+      document.querySelector('#verification-code').setAttribute('style', '-webkit-text-fill-color:red!important');
       const late = document.createElement('input'); late.name = 'otp'; late.value = 'SYNTHETIC-LATE'; document.body.append(late);
       const host = document.createElement('div'); document.body.append(host);
       host.attachShadow({mode:'open'}).innerHTML = '<style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input name="otp" value="SYNTHETIC-OPEN">';

@@ -158,7 +158,7 @@ func TestInstallMarkerIsDocumentSpecific(t *testing.T) {
 	}
 }
 
-func TestInstallRefusesUnsupportedEmbeddedContent(t *testing.T) {
+func TestInstallAllowsUnreachableEmbeddedContent(t *testing.T) {
 	for _, name := range []string{"OBJECT", "EMBED"} {
 		_, err := Install(func(method string, _ map[string]any) (map[string]any, error) {
 			switch method {
@@ -176,9 +176,81 @@ func TestInstallRefusesUnsupportedEmbeddedContent(t *testing.T) {
 				return map[string]any{}, nil
 			}
 		})
-		if err == nil {
-			t.Fatalf("capture accepted an unverified %s element", name)
+		if err != nil {
+			t.Fatalf("capture refused an unreachable %s element: %v", name, err)
 		}
+	}
+}
+
+func TestInstallVerifiesSameOriginObjectDocument(t *testing.T) {
+	frameTree := map[string]any{"frameTree": map[string]any{
+		"frame":       map[string]any{"id": "synthetic-parent", "loaderId": "parent-loader", "securityOrigin": "https://synthetic.invalid"},
+		"childFrames": []any{map[string]any{"frame": map[string]any{"id": "synthetic-object", "loaderId": "object-loader", "securityOrigin": "https://synthetic.invalid"}}},
+	}}
+	var worlds []string
+	_, err := Install(func(method string, params map[string]any) (map[string]any, error) {
+		switch method {
+		case "Page.getFrameTree":
+			return frameTree, nil
+		case "Page.addScriptToEvaluateOnNewDocument":
+			return map[string]any{"identifier": "synthetic"}, nil
+		case "Page.createIsolatedWorld":
+			worlds = append(worlds, params["frameId"].(string))
+			return map[string]any{"executionContextId": len(worlds)}, nil
+		case "Runtime.evaluate":
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+		case "DOM.getDocument":
+			return map[string]any{"root": map[string]any{"nodeName": "#document", "children": []any{
+				map[string]any{"nodeName": "OBJECT", "frameId": "synthetic-object", "contentDocument": map[string]any{"nodeName": "#document"}},
+			}}}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	})
+	if err != nil || strings.Join(worlds, ",") != "synthetic-parent,synthetic-object" {
+		t.Fatalf("same-origin object was not masked: worlds=%v err=%v", worlds, err)
+	}
+}
+
+func TestScanRefreshesOpenRootAttachedAfterHostInsertion(t *testing.T) {
+	lateRoot := false
+	var evaluations int
+	call := func(method string, _ map[string]any) (map[string]any, error) {
+		switch method {
+		case "Page.getFrameTree":
+			return map[string]any{"frameTree": map[string]any{"frame": map[string]any{
+				"id": "synthetic-late-root", "loaderId": "synthetic-loader",
+			}}}, nil
+		case "Page.addScriptToEvaluateOnNewDocument":
+			return map[string]any{"identifier": "synthetic"}, nil
+		case "Page.createIsolatedWorld":
+			return map[string]any{"executionContextId": 7}, nil
+		case "Runtime.evaluate":
+			evaluations++
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+		case "DOM.getDocument":
+			root := map[string]any{"nodeName": "#document"}
+			if lateRoot {
+				root["shadowRoots"] = []any{map[string]any{"nodeId": 19, "shadowRootType": "open"}}
+			}
+			return map[string]any{"root": root}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	}
+	guard, err := Install(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateRoot = true
+	if err := guard.Scan(call); !errors.Is(err, ErrMaskNeedsRefresh) {
+		t.Fatalf("late root scan = %v, want refresh", err)
+	}
+	if err := guard.Verify(call); err != nil || evaluations != 2 {
+		t.Fatalf("late root was not remasked: evaluations=%d err=%v", evaluations, err)
+	}
+	if err := guard.Scan(call); err != nil {
+		t.Fatalf("verified late root was rejected: %v", err)
 	}
 }
 

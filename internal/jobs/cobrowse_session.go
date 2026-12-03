@@ -637,7 +637,15 @@ func actionFailureResult(err error, reportPartial bool) ([]byte, error) {
 	if !ok || !ae.Reportable() || !reportPartial {
 		return nil, err
 	}
-	out, merr := sessionStatusResult(ae.Status)
+	status := ae.Status
+	if (ae.Action == CobrowseSessionActionType || ae.Action == CobrowseSessionActionKey) && status.Effects != nil {
+		effects := *status.Effects
+		if effects.Focused {
+			effects.FocusTag = "field"
+		}
+		status.Effects = &effects
+	}
+	out, merr := sessionStatusResult(status)
 	if merr != nil {
 		return nil, err
 	}
@@ -647,7 +655,13 @@ func actionFailureResult(err error, reportPartial bool) ([]byte, error) {
 	}
 	m["done"] = false
 	m["timed_out"] = ae.TimedOut
-	m["error"] = ae.Error()
+	if ae.Action == CobrowseSessionActionType || ae.Action == CobrowseSessionActionKey {
+		// A page or transport Cause can echo the input. Keep effects only in
+		// the structured success result, just as the error path does.
+		m["error"] = jobprivacy.SafeCobrowseInputError(ae)
+	} else {
+		m["error"] = ae.Error()
+	}
 	return json.Marshal(m)
 }
 

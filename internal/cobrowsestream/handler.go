@@ -152,7 +152,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if cdp != nil {
 		if err := cdp.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
 			s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
-			return
+			if !hasTargets || !cdpClosedDuringSetup(cdp) {
+				return
+			}
+			current.Store(nil)
+			cdp.Close()
 		}
 	}
 
@@ -351,7 +355,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			sawScreencastFrame.Store(false)
 			if err := nc.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
 				s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
-				return false
+				if !cdpClosedDuringSetup(nc) {
+					return false // a live page whose capture failed is refused
+				}
+				current.Store(nil)
+				nc.Close()
+				activeID, cdpDone = next.Active, nc.Done()
+				return true // enter the normal popup-close recovery path
 			}
 			activeID = next.Active
 			cdpDone = nc.Done()
@@ -465,6 +475,18 @@ const targetPollPeriod = 400 * time.Millisecond
 // targetCloseGrace bounds how long the stream waits, after the active page's
 // socket closes, for the session to move to another page.
 const targetCloseGrace = 2 * time.Second
+
+// A popup may close while the capture guard installs, before screencast starts.
+// Only a closed CDP connection gets the target-switch recovery path; a live
+// page with a mask failure still refuses capture.
+func cdpClosedDuringSetup(c *cdpClient) bool {
+	select {
+	case <-c.Done():
+		return true
+	case <-time.After(100 * time.Millisecond):
+		return false
+	}
+}
 
 // maxTargetReadFailures is how many consecutive page-list reads may fail before
 // the stream gives up on the session.

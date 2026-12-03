@@ -407,6 +407,25 @@ func TestFormSnapshotBindsEverythingSubmitted(t *testing.T) {
 		}
 	})
 
+	t.Run("OTP names are excluded while ordinary codes remain bound", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			excluded bool
+		}{
+			{"otp", true}, {"verification-code", true},
+			{"postal_code", false}, {"promo_code", false}, {"pin_code", false},
+		} {
+			mk := func(v string) *fakeForm {
+				e := fel("INPUT", "text", tc.name, v)
+				return form(nil, ent(tc.name, v), e, send)
+			}
+			r := runInspect(t, scenario{Form: mk("one"), T: 1}, scenario{Form: mk("two"), T: 1})
+			if r[0].Bad != "" || r[1].Bad != "" || (r[0].Digest == r[1].Digest) != tc.excluded {
+				t.Fatalf("%s excluded=%t: %+v %+v", tc.name, tc.excluded, r[0], r[1])
+			}
+		}
+	})
+
 	// The outside-form composer path follows the same rule.
 	t.Run("outside-form composer follows the token rule", func(t *testing.T) {
 		out := func(ac, v string) scenario {

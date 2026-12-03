@@ -368,11 +368,10 @@ func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool
 			} `json:"node"`
 		}
 		if json.Unmarshal(raw, &event) == nil {
-			if event.Node.NodeName == "IFRAME" || event.Node.NodeName == "FRAME" || event.Node.NodeName == "FENCEDFRAME" {
+			if cobrowsemask.IsEmbeddedContent(event.Node.NodeName) {
 				c.needsMask.Store(true)
 				return false
 			}
-			return cobrowsemask.IsEmbeddedContent(event.Node.NodeName)
 		}
 	}
 	return false
