@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsesensitive"
 )
 
 // TargetProbe names the action whose target InspectTarget describes.
@@ -146,27 +148,7 @@ const FormDigestScript = `
 // or the target) are added from their own text; one whose value cannot be read
 // is bad too. env supplies the DOM reads at prototype level, so a control named
 // "elements" or "getAttribute" cannot shadow them.
-const FormSnapshotScript = `
-	// sensitiveAC reports an autocomplete value that the HTML autofill
-	// processing model reads as a secret field name. After lower-casing, ASCII
-	// whitespace splitting and removing one trailing "webauthn", the only
-	// sequences that qualify are [section-<name>]? [shipping|billing]? <field>
-	// with <field> one of current-password, new-password, one-time-code: at most
-	// one section- token and only first, at most one shipping or billing token,
-	// and no contact (home, work, mobile, fax, pager) tokens, which are not valid
-	// with these names. Any other sequence, including a malformed prefix before a
-	// secret word, falls back to default autofill handling and so the value is
-	// bound, never excluded.
-	function sensitiveAC(ac){
-		var toks = String(ac || "").toLowerCase().split(/[ \t\n\f\r]+/).filter(function(x){ return x !== ""; });
-		if (toks.length && toks[toks.length - 1] === "webauthn") toks.pop();
-		var i = 0;
-		if (i < toks.length && toks[i].indexOf("section-") === 0 && toks[i].length > 8) i++;
-		if (i < toks.length && (toks[i] === "shipping" || toks[i] === "billing")) i++;
-		if (toks.length - i !== 1) return false;
-		var f = toks[i];
-		return f === "current-password" || f === "new-password" || f === "one-time-code";
-	}
+const FormSnapshotScript = cobrowsesensitive.AutocompleteScript + `
 	function buildSnapshot(env, form, sub, t, focus, tIsEntry){
 		var tuples = [], files = [], bad = "";
 		function fileTuple(name, val){

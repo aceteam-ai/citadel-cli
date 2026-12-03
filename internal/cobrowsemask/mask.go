@@ -5,9 +5,12 @@ package cobrowsemask
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsesensitive"
 )
 
 // Script runs in each new document and in the current document. It keeps the
@@ -24,14 +27,7 @@ const Script = `(() => {
   }
   const selector = 'input';
   const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
-  const sensitiveAC = ac => {
-    const toks = String(ac || '').toLowerCase().split(/[ \t\n\f\r]+/).filter(Boolean);
-    if (toks.at(-1) === 'webauthn') toks.pop();
-    let i = 0;
-    if (toks[i]?.startsWith('section-') && toks[i].length > 8) i++;
-    if (toks[i] === 'shipping' || toks[i] === 'billing') i++;
-    return toks.length - i === 1 && ['current-password', 'new-password', 'one-time-code'].includes(toks[i]);
-  };
+` + cobrowsesensitive.AutocompleteScript + `
   const sensitive = field => {
     if (field.type === 'password' || sensitiveAC(field.autocomplete)) return true;
     if (nonTextTypes.has(field.type)) return false;
@@ -84,12 +80,9 @@ const Script = `(() => {
   });
 })()`
 
-// A frame may be present in the CDP tree while its document is inaccessible
-// from the parent. Keep those captures closed until frame masking supports an
-// independent target session.
-const reachableFramesScript = `(() => [...document.querySelectorAll('iframe,frame')].every(frame => {
-  try { return !!frame.contentDocument; } catch (_) { return false; }
-}))()`
+// ErrMaskNeedsRefresh tells a stream to mask a newly joined same-origin frame
+// and capture a new image before publishing it.
+var ErrMaskNeedsRefresh = errors.New("capture mask refresh required")
 
 // A page can set any predictable main-world property before attachment. Use a
 // fresh name for each browser document and reuse it across CDP connections to
@@ -98,6 +91,7 @@ type Guard struct {
 	script         string
 	mu             sync.Mutex
 	verifiedFrames map[string]string // frame ID to loader ID
+	scanReady      bool
 }
 
 type documentGuard struct {
@@ -183,7 +177,7 @@ func (guard *Guard) Verify(call Command) error {
 	}
 	tree, _ := frameTree["frameTree"].(map[string]any)
 	verified := make(map[string]string)
-	if err := guard.verifyFrameTree(call, tree, verified); err != nil {
+	if err := guard.verifyFrameTree(call, tree, "", verified); err != nil {
 		return fmt.Errorf("capture mask unavailable")
 	}
 	guard.mu.Lock()
@@ -192,10 +186,14 @@ func (guard *Guard) Verify(call Command) error {
 	return guard.Scan(call)
 }
 
-func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, verified map[string]string) error {
+func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, parentOrigin string, verified map[string]string) error {
 	frame, _ := tree["frame"].(map[string]any)
 	frameID, _ := frame["id"].(string)
 	loaderID, _ := frame["loaderId"].(string)
+	origin, _ := frame["securityOrigin"].(string)
+	if parentOrigin != "" && origin != parentOrigin {
+		return nil // cross-origin pixels remain visible until frame masking supports them
+	}
 	if frameID == "" || loaderID == "" {
 		return fmt.Errorf("document identity missing")
 	}
@@ -211,21 +209,11 @@ func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, verified 
 	if err != nil || result["exceptionDetails"] != nil || result["result"] == nil {
 		return fmt.Errorf("mask evaluation failed")
 	}
-	if children, ok := tree["childFrames"].([]any); ok && len(children) > 0 {
-		access, err := call("Runtime.evaluate", map[string]any{"expression": reachableFramesScript, "returnByValue": true, "contextId": contextID})
-		if err != nil || access["exceptionDetails"] != nil {
-			return fmt.Errorf("frame access check failed")
-		}
-		value, _ := access["result"].(map[string]any)
-		if value["value"] != true {
-			return fmt.Errorf("unreachable child frame")
-		}
-	}
 	verified[frameID] = loaderID
 	if children, ok := tree["childFrames"].([]any); ok {
 		for _, child := range children {
 			nested, ok := child.(map[string]any)
-			if !ok || guard.verifyFrameTree(call, nested, verified) != nil {
+			if !ok || guard.verifyFrameTree(call, nested, origin, verified) != nil {
 				return fmt.Errorf("child frame mask failed")
 			}
 		}
@@ -242,31 +230,39 @@ func (guard *Guard) Scan(call Command) error {
 	}
 	tree, _ := frameTree["frameTree"].(map[string]any)
 	current := make(map[string]string)
-	if !collectFrameTree(tree, current) {
+	if !collectFrameTree(tree, "", current) {
 		return fmt.Errorf("capture mask unavailable: frame identity missing")
 	}
 	guard.mu.Lock()
 	verified := guard.verifiedFrames
+	allowLateClosed := guard.scanReady
 	guard.mu.Unlock()
 	for id, loader := range current {
 		if verified[id] != loader {
-			return fmt.Errorf("capture mask unavailable: unverified frame")
+			return ErrMaskNeedsRefresh
 		}
 	}
 	// A closed root cannot be reached from the isolated world. CDP can see it
 	// with pierce=true; refuse the capture rather than publishing an image
 	// whose fields we cannot verify were masked.
 	dom, err := call("DOM.getDocument", map[string]any{"depth": -1, "pierce": true})
-	if err != nil || !captureTreeSafe(dom, current) {
+	if err != nil || !captureTreeSafe(dom, current, allowLateClosed) {
 		return fmt.Errorf("capture mask unavailable: unverified embedded content")
 	}
+	guard.mu.Lock()
+	guard.scanReady = true
+	guard.mu.Unlock()
 	return nil
 }
 
-func collectFrameTree(tree map[string]any, frames map[string]string) bool {
+func collectFrameTree(tree map[string]any, parentOrigin string, frames map[string]string) bool {
 	frame, _ := tree["frame"].(map[string]any)
 	id, _ := frame["id"].(string)
 	loader, _ := frame["loaderId"].(string)
+	origin, _ := frame["securityOrigin"].(string)
+	if parentOrigin != "" && origin != parentOrigin {
+		return true
+	}
 	if id == "" || loader == "" {
 		return false
 	}
@@ -274,7 +270,7 @@ func collectFrameTree(tree map[string]any, frames map[string]string) bool {
 	if children, ok := tree["childFrames"].([]any); ok {
 		for _, child := range children {
 			nested, ok := child.(map[string]any)
-			if !ok || !collectFrameTree(nested, frames) {
+			if !ok || !collectFrameTree(nested, origin, frames) {
 				return false
 			}
 		}
@@ -282,7 +278,7 @@ func collectFrameTree(tree map[string]any, frames map[string]string) bool {
 	return true
 }
 
-func captureTreeSafe(dom map[string]any, verified map[string]string) bool {
+func captureTreeSafe(dom map[string]any, verified map[string]string, allowLateClosed bool) bool {
 	root, ok := dom["root"].(map[string]any)
 	if !ok {
 		return false
@@ -291,13 +287,13 @@ func captureTreeSafe(dom map[string]any, verified map[string]string) bool {
 	for len(stack) > 0 {
 		node := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if node["shadowRootType"] == "closed" {
+		if node["shadowRootType"] == "closed" && !allowLateClosed {
 			return false
 		}
-		if node["nodeName"] == "IFRAME" || node["nodeName"] == "FRAME" {
+		if node["nodeName"] == "IFRAME" || node["nodeName"] == "FRAME" || node["nodeName"] == "FENCEDFRAME" {
 			frameID, _ := node["frameId"].(string)
-			if frameID == "" || verified[frameID] == "" || node["contentDocument"] == nil {
-				return false
+			if verified[frameID] == "" {
+				continue // cross-origin frame; do not inspect or change its contents
 			}
 		} else if IsEmbeddedContent(node["nodeName"]) {
 			return false

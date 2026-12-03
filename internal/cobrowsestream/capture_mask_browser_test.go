@@ -97,7 +97,7 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 		t.Skip("real browser test")
 	}
 	frames := make(chan screencastFrame, 4)
-	cdp, done := maskBrowserSession(t, `<!doctype html><input id="code" value="123456"><input id="otp-switch" type="hidden" value="654321"><input id="ac" autocomplete="section-synthetic one-time-code" value="246810"><input id="search" value="ordinary"><input id="code-button" type="button" value="ordinary">`,
+	cdp, done := maskBrowserSession(t, `<!doctype html><input id="code" value="123456"><input id="otp-switch" type="hidden" value="654321"><input id="ac" autocomplete="section-synthetic one-time-code" value="246810"><input id="cc" autocomplete="cc-number" value="synthetic"><input id="search" value="ordinary"><input id="code-button" type="button" value="ordinary">`,
 		func(frame screencastFrame) {
 			select {
 			case frames <- frame:
@@ -114,7 +114,7 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 	  const late = document.createElement('input'); late.name = 'otp'; late.value = '112233'; document.body.append(late);
 	  document.querySelector('#otp-switch').type = 'text';
       return new Promise(resolve => requestAnimationFrame(() => resolve(JSON.stringify([
-	    document.querySelector('#code'), document.querySelector('#otp-switch'), document.querySelector('#ac'), late
+	    document.querySelector('#code'), document.querySelector('#otp-switch'), document.querySelector('#ac'), document.querySelector('#cc'), late
       ].map(x => getComputedStyle(x).webkitTextFillColor)))));
     })()`
 	res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{"expression": expression, "awaitPromise": true, "returnByValue": true})
@@ -124,7 +124,7 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 	inner, _ := res["result"].(map[string]any)
 	value, _ := inner["value"].(string)
 	var colors []string
-	if err := json.Unmarshal([]byte(value), &colors); err != nil || len(colors) != 4 {
+	if err := json.Unmarshal([]byte(value), &colors); err != nil || len(colors) != 5 {
 		t.Fatalf("mask styles unavailable: %q, %v; CDP result: %v", value, err, res)
 	}
 	for _, color := range colors {
@@ -189,7 +189,7 @@ func TestCaptureMaskRefusesExistingClosedRootInRealBrowser(t *testing.T) {
 	}
 }
 
-func TestCaptureMaskVerifiesReachableFramesWithoutHidingThemInRealBrowser(t *testing.T) {
+func TestCaptureMaskKeepsFramesVisibleInRealBrowser(t *testing.T) {
 	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
 		t.Skip("real browser test")
 	}
@@ -199,9 +199,9 @@ func TestCaptureMaskVerifiesReachableFramesWithoutHidingThemInRealBrowser(t *tes
 	defer otherOrigin.Close()
 	for _, fixture := range []struct {
 		name, body string
-		reachable  bool
+		sameOrigin bool
 	}{
-		{"same origin", `<!doctype html><body><iframe srcdoc="<input type=password value=synthetic>"></iframe>`, true},
+		{"same origin", `<!doctype html><body><script>window.frameClicks=0</script><iframe srcdoc="<input type=password value=synthetic><script>document.addEventListener('click',()=>parent.frameClicks++)</script>"></iframe>`, true},
 		{"other origin", `<!doctype html><body><iframe src="` + otherOrigin.URL + `"></iframe>`, false},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
@@ -209,14 +209,10 @@ func TestCaptureMaskVerifiesReachableFramesWithoutHidingThemInRealBrowser(t *tes
 			defer done()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			_, captureErr := cdp.captureFirstFrame(ctx, 60)
-			if fixture.reachable && captureErr != nil {
-				t.Fatalf("reachable frame was refused: %v", captureErr)
+			if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+				t.Fatalf("frame refused capture: %v", err)
 			}
-			if !fixture.reachable && captureErr == nil {
-				t.Fatal("unreachable frame was captured")
-			}
-			if fixture.reachable {
+			if fixture.sameOrigin {
 				res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
 					"expression":    "getComputedStyle(document.querySelector('iframe').contentDocument.querySelector('input')).webkitTextFillColor",
 					"returnByValue": true,
@@ -227,6 +223,35 @@ func TestCaptureMaskVerifiesReachableFramesWithoutHidingThemInRealBrowser(t *tes
 				result, _ := res["result"].(map[string]any)
 				if result["value"] != "rgba(0, 0, 0, 0)" {
 					t.Fatalf("reachable frame input was visible: %v", result["value"])
+				}
+				position, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+					"expression":    `(() => { const r=document.querySelector('iframe').getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`,
+					"returnByValue": true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				outer, _ := position["result"].(map[string]any)
+				point, _ := outer["value"].(map[string]any)
+				x, xOK := point["x"].(float64)
+				y, yOK := point["y"].(float64)
+				if !xOK || !yOK {
+					t.Fatalf("frame click point unavailable: %v", point)
+				}
+				for _, kind := range []string{"mousePressed", "mouseReleased"} {
+					if _, err := cdp.command(ctx, "Input.dispatchMouseEvent", map[string]any{
+						"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				clicked, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{"expression": "window.frameClicks", "returnByValue": true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				clickResult, _ := clicked["result"].(map[string]any)
+				if clickResult["value"] != float64(1) {
+					t.Fatalf("frame did not receive click: %v", clickResult["value"])
 				}
 			}
 			res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
@@ -405,10 +430,9 @@ remasked:
 	}
 }
 
-// The page borrows a native method from a temporary same-origin frame, then
-// removes that frame before attachment. A closed root created with that method
-// must stop the stream instead of publishing its unmasked pixels.
-func TestCaptureMaskRefusesLateForeignClosedRootInRealBrowser(t *testing.T) {
+// A closed root created after installation is a documented capture limit, but
+// it must not make an already-running stream unusable.
+func TestCaptureMaskAllowsLateForeignClosedRootInRealBrowser(t *testing.T) {
 	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
 		t.Skip("real browser test")
 	}
@@ -446,20 +470,17 @@ drained:
 		t.Fatal(err)
 	}
 	select {
-	case <-cdp.Done():
+	case <-frames:
 	case <-ctx.Done():
-		t.Fatal("stream continued after an unverified closed root appeared")
+		t.Fatal("late closed root stopped the stream")
 	}
-	for {
-		select {
-		case frame := <-frames:
-			red, _ := redBluePixels(t, frame.jpeg)
-			if red != 0 {
-				t.Fatalf("stream published %d synthetic secret pixels", red)
-			}
-		default:
-			return
-		}
+	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatalf("late closed root refused later capture: %v", err)
+	}
+	select {
+	case <-cdp.Done():
+		t.Fatal("late closed root closed the stream")
+	default:
 	}
 }
 

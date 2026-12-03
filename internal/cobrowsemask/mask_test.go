@@ -58,8 +58,8 @@ func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 
 func TestInstallMasksVerifiedChildFrame(t *testing.T) {
 	frameTree := map[string]any{"frameTree": map[string]any{
-		"frame":       map[string]any{"id": "synthetic-parent", "loaderId": "parent-loader"},
-		"childFrames": []any{map[string]any{"frame": map[string]any{"id": "synthetic-child", "loaderId": "child-loader"}}},
+		"frame":       map[string]any{"id": "synthetic-parent", "loaderId": "parent-loader", "securityOrigin": "https://synthetic.invalid"},
+		"childFrames": []any{map[string]any{"frame": map[string]any{"id": "synthetic-child", "loaderId": "child-loader", "securityOrigin": "https://synthetic.invalid"}}},
 	}}
 	var worlds []string
 	call := func(method string, params map[string]any) (map[string]any, error) {
@@ -72,9 +72,6 @@ func TestInstallMasksVerifiedChildFrame(t *testing.T) {
 			worlds = append(worlds, params["frameId"].(string))
 			return map[string]any{"executionContextId": len(worlds)}, nil
 		case "Runtime.evaluate":
-			if params["expression"] == reachableFramesScript {
-				return map[string]any{"result": map[string]any{"value": true}}, nil
-			}
 			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
 		case "DOM.getDocument":
 			return map[string]any{"root": map[string]any{"nodeName": "#document", "children": []any{
@@ -92,11 +89,12 @@ func TestInstallMasksVerifiedChildFrame(t *testing.T) {
 	}
 }
 
-func TestInstallRefusesInaccessibleChildFrame(t *testing.T) {
+func TestInstallAllowsCrossOriginChildFrame(t *testing.T) {
 	frameTree := map[string]any{"frameTree": map[string]any{
-		"frame":       map[string]any{"id": "synthetic-parent", "loaderId": "parent-loader"},
-		"childFrames": []any{map[string]any{"frame": map[string]any{"id": "synthetic-child", "loaderId": "child-loader"}}},
+		"frame":       map[string]any{"id": "synthetic-parent", "loaderId": "parent-loader", "securityOrigin": "https://parent.invalid"},
+		"childFrames": []any{map[string]any{"frame": map[string]any{"id": "synthetic-child", "loaderId": "child-loader", "securityOrigin": "https://child.invalid"}}},
 	}}
+	var worlds int
 	_, err := Install(func(method string, params map[string]any) (map[string]any, error) {
 		switch method {
 		case "Page.getFrameTree":
@@ -104,18 +102,20 @@ func TestInstallRefusesInaccessibleChildFrame(t *testing.T) {
 		case "Page.addScriptToEvaluateOnNewDocument":
 			return map[string]any{"identifier": "synthetic"}, nil
 		case "Page.createIsolatedWorld":
+			worlds++
 			return map[string]any{"executionContextId": 7}, nil
 		case "Runtime.evaluate":
-			if params["expression"] == reachableFramesScript {
-				return map[string]any{"result": map[string]any{"value": false}}, nil
-			}
 			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+		case "DOM.getDocument":
+			return map[string]any{"root": map[string]any{"nodeName": "#document", "children": []any{
+				map[string]any{"nodeName": "IFRAME", "frameId": "synthetic-child"},
+			}}}, nil
 		default:
 			return map[string]any{}, nil
 		}
 	})
-	if err == nil {
-		t.Fatal("capture accepted a child frame inaccessible from its parent")
+	if err != nil || worlds != 1 {
+		t.Fatalf("cross-origin frame refused or masked: worlds=%d err=%v", worlds, err)
 	}
 }
 
@@ -158,8 +158,8 @@ func TestInstallMarkerIsDocumentSpecific(t *testing.T) {
 	}
 }
 
-func TestInstallRefusesEmbeddedFrame(t *testing.T) {
-	for _, name := range []string{"IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME"} {
+func TestInstallRefusesUnsupportedEmbeddedContent(t *testing.T) {
+	for _, name := range []string{"OBJECT", "EMBED"} {
 		_, err := Install(func(method string, _ map[string]any) (map[string]any, error) {
 			switch method {
 			case "Page.getFrameTree":

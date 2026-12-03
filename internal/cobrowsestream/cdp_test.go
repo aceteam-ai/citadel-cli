@@ -310,8 +310,8 @@ func TestCDPScreencastStopsOnUnverifiedContent(t *testing.T) {
 		method string
 		params map[string]any
 	}{
-		{"closed root", "DOM.shadowRootPushed", map[string]any{"root": map[string]any{"shadowRootType": "closed"}}},
-		{"late frame", "DOM.childNodeInserted", map[string]any{"node": map[string]any{"nodeName": "IFRAME"}}},
+		{"object", "DOM.childNodeInserted", map[string]any{"node": map[string]any{"nodeName": "OBJECT"}}},
+		{"embed", "DOM.childNodeInserted", map[string]any{"node": map[string]any{"nodeName": "EMBED"}}},
 	} {
 		t.Run(event.name, func(t *testing.T) {
 			f := newFakeChrome()
@@ -336,6 +336,43 @@ func TestCDPScreencastStopsOnUnverifiedContent(t *testing.T) {
 			select {
 			case <-frames:
 				t.Fatal("unverified frame was forwarded")
+			default:
+			}
+		})
+	}
+}
+
+func TestCDPScreencastAllowsLateFrameAndClosedRoot(t *testing.T) {
+	for _, event := range []struct {
+		name, method string
+		params       map[string]any
+	}{
+		{"closed root", "DOM.shadowRootPushed", map[string]any{"root": map[string]any{"shadowRootType": "closed"}}},
+		{"late frame", "DOM.childNodeInserted", map[string]any{"node": map[string]any{"nodeName": "IFRAME"}}},
+	} {
+		t.Run(event.name, func(t *testing.T) {
+			f := newFakeChrome()
+			f.totalFrames = 0
+			f.startEventMethod, f.startEventParams = event.method, event.params
+			defer f.close()
+			withFakeCDP(t, f)
+			frames := make(chan screencastFrame, 1)
+			cdp, err := dialCDP(9222, func(frame screencastFrame) { frames <- frame })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cdp.Close()
+			if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-frames:
+			case <-time.After(time.Second):
+				t.Fatal("safe content did not produce a frame")
+			}
+			select {
+			case <-cdp.Done():
+				t.Fatal("safe content closed the stream")
 			default:
 			}
 		})

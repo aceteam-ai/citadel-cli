@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -332,9 +333,8 @@ func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool
 		clear(c.openRootIDs)
 		return false
 	case "DOM.shadowRootPushed":
-		// A page can borrow the native attachShadow method from a temporary
-		// frame. A closed root cannot be inspected; an open root needs a new
-		// isolated-world mask pass before another frame may be published.
+		// A new open root needs an isolated-world mask pass before another
+		// frame may be published. Closed roots are a documented capture limit.
 		var event struct {
 			Root struct {
 				Type string `json:"shadowRootType"`
@@ -346,7 +346,7 @@ func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool
 		}
 		switch event.Root.Type {
 		case "closed":
-			return true
+			return false
 		case "open":
 			if event.Root.ID != 0 {
 				if _, seen := c.openRootIDs[event.Root.ID]; seen {
@@ -368,6 +368,10 @@ func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool
 			} `json:"node"`
 		}
 		if json.Unmarshal(raw, &event) == nil {
+			if event.Node.NodeName == "IFRAME" || event.Node.NodeName == "FRAME" || event.Node.NodeName == "FENCEDFRAME" {
+				c.needsMask.Store(true)
+				return false
+			}
 			return cobrowsemask.IsEmbeddedContent(event.Node.NodeName)
 		}
 	}
@@ -396,6 +400,12 @@ func (c *cdpClient) forwardVerifiedFrames() {
 			}
 			remask := c.needsMask.Swap(false)
 			var err error
+			if !remask {
+				err = guard.Scan(call)
+				if errors.Is(err, cobrowsemask.ErrMaskNeedsRefresh) {
+					remask, err = true, nil
+				}
+			}
 			if remask {
 				err = guard.Verify(call)
 				if err == nil {
@@ -416,8 +426,6 @@ func (c *cdpClient) forwardVerifiedFrames() {
 						}
 					}
 				}
-			} else {
-				err = guard.Scan(call)
 			}
 			cancel()
 			if err != nil {
