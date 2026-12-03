@@ -218,8 +218,7 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 		if appName == "ollama-webui" {
 			previous := existing
 			if nativeWebUI && runtime.GOOS == "linux" && !existing.HostNetwork && !appHostNetwork {
-				fmt.Println(apps.NativeWebUINotice)
-				return nil
+				return fmt.Errorf("%s", apps.NativeWebUINotice)
 			}
 			if appHostNetwork {
 				existing.HostNetwork = true
@@ -455,8 +454,7 @@ func runAppStart(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
 	runner := apps.ExecRunner{}
 	if appName == "ollama-webui" && webUIUsesNativeOllama() && runtime.GOOS == "linux" && !installed.HostNetwork {
-		fmt.Println(apps.NativeWebUINotice)
-		return nil
+		return fmt.Errorf("%s", apps.NativeWebUINotice)
 	}
 
 	fmt.Printf("Starting %s...\n", appName)
