@@ -10,16 +10,21 @@ draft; publication remains a third, explicit human decision.
 ## One-time setup
 
 1. Install a **Developer ID Application** certificate and private key in the
-   maintainer's login keychain. The script requires exactly one valid matching
-   identity in that keychain and never accepts a certificate from another
-   keychain. Verify the identity locally with
+   dedicated `~/Library/Keychains/citadel-signing.keychain-db` keychain. When
+   that keychain exists, the script requires exactly one valid matching identity
+   there and does not search login. Until the dedicated keychain is installed,
+   it uses the current login keychain with a fixed notice; this temporary
+   fallback will be removed after native setup. Verify the identity locally with
    `security find-identity -v -p codesigning`.
-2. Store notary credentials in a keychain profile named `citadel-notary` with
+2. Store notary credentials in the selected keychain under the profile name
+   `citadel-notary` with
    `xcrun notarytool store-credentials citadel-notary`. Use an App Store Connect
    API key (key file, key ID and issuer ID) or an Apple ID, team ID and
    app-specific password. Follow the tool's credential prompts or its documented
    flags. Keep the credentials out of this repository, CI, shell history and
-   release assets. The script neither creates the profile nor reads its secret.
+   release assets. The script passes the selected keychain to `notarytool` for
+   both the preflight history query and submissions; it neither creates the
+   profile nor reads its secret.
 3. Only on the separate release machine, keep the offline Ed25519 release key
    configured as described in [release-signing.md](release-signing.md). No
    Ed25519 key or manifest-signing configuration is needed on the Mac.
@@ -39,12 +44,15 @@ scripts/stage-a-preflight.sh
 scripts/stage-a-preflight.sh --profile alternate-profile
 ```
 
-It checks the current login keychain's owner and unlock state, its one valid
+It checks the selected keychain's owner and unlock state, its one valid
 Developer ID Application identity, signing and verification of a temporary
 copy of a system binary, a read-only notary history query, GitHub release-read
 access and the local Go version against `go.mod` with automatic toolchain
 download disabled. It removes the temporary copy and never selects or changes
 a draft release. Each failure reports a fixed reason without tool output.
+The Apple-only path also takes a fixed per-user stage A lock before it can
+make a network write; a concurrent manual or agent run refuses without
+touching the draft.
 
 ```bash
 scripts/notarize-draft.sh vX.Y.Z --apple-only

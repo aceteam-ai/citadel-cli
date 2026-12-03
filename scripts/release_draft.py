@@ -6,6 +6,7 @@ the remote state before rerunning. Signing keys are never accepted by CI mode.
 """
 
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import importlib.util
@@ -14,6 +15,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -911,6 +913,35 @@ def keychain_unlocked(path):
         core.CFRelease(reference)
 
 
+@contextlib.contextmanager
+def stage_a_lock(path=None):
+    """Exclude concurrent manual and agent Apple stages for this user."""
+    import fcntl
+    path = pathlib.Path(path or stage_a_lock_path())
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError:
+        raise Refused('Apple stage A lock is unavailable') from None
+    try:
+        info = os.fstat(descriptor)
+        require(info.st_uid == os.getuid() and stat.S_ISREG(info.st_mode)
+                and not info.st_mode & 0o077, 'Apple stage A lock is unavailable')
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused('Apple stage A is already running') from None
+        except OSError:
+            raise Refused('Apple stage A lock is unavailable') from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def stage_a_lock_path():
+    return pathlib.Path('/tmp') / f'citadel-stage-a-{os.getuid()}.lock'
+
+
 def apple_preflight(runner, *, notary_profile='citadel-notary'):
     """Check local stage A prerequisites without reading or changing a draft."""
     require(sys.platform == 'darwin', 'Apple preflight requires macOS')
@@ -924,7 +955,7 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
         except (Refused, notary.Refused, OSError, ValueError, TypeError, AttributeError):
             raise Refused(reason) from None
 
-    keychain = checked(lambda: notary.login_keychain(runner),
+    keychain = checked(lambda: notary.selected_keychain(runner),
                        'selected keychain is unavailable or has the wrong owner')
     require(checked(lambda: keychain_unlocked(keychain),
                     'selected keychain is locked or unavailable'),
@@ -946,7 +977,8 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
             'Developer ID signing verification failed')
 
     checked(lambda: runner.run(
-        ['xcrun', 'notarytool', 'history', '--keychain-profile', notary_profile],
+        ['xcrun', 'notarytool', 'history', '--keychain-profile', notary_profile,
+         '--keychain', keychain],
         timeout=60), 'notary profile query failed')
     releases = checked(lambda: runner.api('releases?per_page=1'),
                        'GitHub release read failed')
@@ -997,6 +1029,11 @@ def main():
             ci_draft(runner, args.commit, args.ci_run, args.run)
         elif args.command == 'preflight':
             apple_preflight(runner, notary_profile=args.notary_profile)
+        elif args.command == 'apple':
+            require(sys.platform == 'darwin', 'Apple-only stage requires macOS')
+            with stage_a_lock():
+                sign_draft(runner, args.tag, notarize=True,
+                           notary_profile=args.notary_profile)
         else:
             sign_draft(runner, args.tag, notarize=args.command == 'apple',
                        notary_profile=getattr(args, 'notary_profile', 'citadel-notary'),

@@ -252,6 +252,11 @@ class NotaryTests(unittest.TestCase):
                 self.assertEqual(member.mode, 0o755)
             commands = [call[:3] for call in runner.calls]
             self.assertIn(['xcrun', 'notarytool', 'submit'], commands)
+            submit = next(call for call in runner.calls
+                          if call[:3] == ['xcrun', 'notarytool', 'submit'])
+            self.assertEqual(submit[submit.index('--keychain') + 1], keychain)
+            self.assertEqual(submit[submit.index('--keychain-profile') + 1],
+                             'citadel-notary')
             self.assertFalse(any(call[0] in ('spctl', 'syspolicy_check') or 'stapler' in call
                                  for call in runner.calls))
             checks = [call for call in runner.calls if call[:2] == ['codesign', '--verify']]
