@@ -181,7 +181,7 @@ RELEASE_DEVELOPER_TEAM_ID='JYMBZRY94J'
 
 verify_darwin_binary() {
   local binary="$1"
-  # The release signer uses the executable filename as its identifier. This
+  # The release signer explicitly uses this executable identifier. This
   # requirement binds notarization, the public signing team and that name in
   # one verification step. A stock-Mac check remains post-merge acceptance.
   local requirement

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("install.sh")
 ARCHIVE = "citadel_v1.2.3_linux_amd64.tar.gz"
@@ -159,10 +160,38 @@ verify_darwin_binary "$2"
         self.sig.write_text(self.sig.read_text().rstrip()[:-1] + ',"extra":1}\n')
         self.assertNotEqual(self.verify().returncode, 0)
 
-    def verify_powershell(self, entry="install.ps1"):
-        shell = shutil.which("powershell") or shutil.which("pwsh")
-        if shell is None:
+    def powershell_interpreters(self):
+        required = os.environ.get("CITADEL_REQUIRE_POWERSHELL", "")
+        if required not in ("", "both", "pwsh"):
+            self.fail("invalid CITADEL_REQUIRE_POWERSHELL setting")
+        names = ("powershell", "pwsh") if required == "both" else (
+            ("pwsh",) if required == "pwsh" else ("powershell", "pwsh"))
+        interpreters = []
+        for name in names:
+            shell = shutil.which(name)
+            if shell is None:
+                if required:
+                    self.fail(f"required PowerShell interpreter is missing: {name}")
+                continue
+            interpreters.append((shell, "Desktop" if name == "powershell" else "Core"))
+        if not interpreters:
             self.skipTest("PowerShell is not installed on this test host")
+        return interpreters
+
+    def test_required_powershell_interpreters_fail_when_missing(self):
+        for required in ("both", "pwsh"):
+            with self.subTest(required=required), mock.patch.dict(
+                os.environ, {"CITADEL_REQUIRE_POWERSHELL": required}
+            ), mock.patch("shutil.which", return_value=None):
+                with self.assertRaisesRegex(AssertionError, "required PowerShell interpreter is missing"):
+                    self.powershell_interpreters()
+
+    @staticmethod
+    def powershell_edition_check(edition):
+        return (f"if ($PSVersionTable.PSEdition -cne '{edition}') "
+                f"{{ throw 'expected PowerShell {edition}' }}\n")
+
+    def verify_powershell(self, shell, edition, entry="install.ps1"):
         source = (SCRIPT.parent.parent / entry).read_text()
         source = source[source.index('# Ed25519 verification for Windows PowerShell 5.1.'):
                         source.index('# Colors for output')]
@@ -171,7 +200,7 @@ verify_darwin_binary "$2"
         work = self.root / "work"
         work.mkdir(exist_ok=True)
         helper = self.root / "helper.ps1"
-        helper.write_text(source + '''
+        helper.write_text(self.powershell_edition_check(edition) + source + '''
 function Invoke-WebRequest {
     param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
     $name = [IO.Path]::GetFileName(([Uri]$Uri).AbsolutePath)
@@ -192,32 +221,33 @@ try {
                               capture_output=True, text=True, env=env)
 
     def test_powershell_valid_and_refusals(self):
-        valid = self.verify_powershell()
-        self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
-        self.assertIn(hashlib.sha256(b"archive").hexdigest(), valid.stdout)
-        self.sig.write_text(self.sig.read_text().replace(self.key_id, "0000000000000000"))
-        self.assertNotEqual(self.verify_powershell().returncode, 0)
-        self.write_signed_manifest()
-        self.sig.write_text(self.sig.read_text().rstrip()[:-1] + ',"extra":1}\n')
-        self.assertNotEqual(self.verify_powershell().returncode, 0)
-        self.write_signed_manifest()
-        self.checksums.write_bytes((hashlib.sha256(b"other").hexdigest() + "  " + ARCHIVE + "\n").encode())
-        self.assertNotEqual(self.verify_powershell().returncode, 0)
-        self.write_signed_manifest()
-        other = self.root / "other-powershell.pem"
-        run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", str(other))
-        other_sig = self.root / "other-powershell.sig"
-        run("openssl", "pkeyutl", "-sign", "-inkey", str(other), "-rawin",
-            "-in", str(self.checksums), "-out", str(other_sig))
-        envelope = {"v": 1, "key_id": self.key_id,
-                    "sig": base64.b64encode(other_sig.read_bytes()).decode()}
-        self.sig.write_text(json.dumps(envelope, separators=(",", ":")) + "\n")
-        self.assertNotEqual(self.verify_powershell().returncode, 0)
+        for shell, edition in self.powershell_interpreters():
+            with self.subTest(edition=edition):
+                self.write_signed_manifest()
+                valid = self.verify_powershell(shell, edition)
+                self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+                self.assertIn(hashlib.sha256(b"archive").hexdigest(), valid.stdout)
+                self.sig.write_text(self.sig.read_text().replace(self.key_id, "0000000000000000"))
+                self.assertNotEqual(self.verify_powershell(shell, edition).returncode, 0)
+                self.write_signed_manifest()
+                self.sig.write_text(self.sig.read_text().rstrip()[:-1] + ',"extra":1}\n')
+                self.assertNotEqual(self.verify_powershell(shell, edition).returncode, 0)
+                self.write_signed_manifest()
+                self.checksums.write_bytes((hashlib.sha256(b"other").hexdigest() + "  " + ARCHIVE + "\n").encode())
+                self.assertNotEqual(self.verify_powershell(shell, edition).returncode, 0)
+                self.write_signed_manifest()
+                other = self.root / "other-powershell.pem"
+                run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", str(other))
+                other_sig = self.root / "other-powershell.sig"
+                run("openssl", "pkeyutl", "-sign", "-inkey", str(other), "-rawin",
+                    "-in", str(self.checksums), "-out", str(other_sig))
+                envelope = {"v": 1, "key_id": self.key_id,
+                            "sig": base64.b64encode(other_sig.read_bytes()).decode()}
+                self.sig.write_text(json.dumps(envelope, separators=(",", ":")) + "\n")
+                self.assertNotEqual(self.verify_powershell(shell, edition).returncode, 0)
 
     def test_powershell_rfc8032_vectors_and_published_manifest(self):
-        shell = shutil.which("powershell") or shutil.which("pwsh")
-        if shell is None:
-            self.skipTest("PowerShell is not installed on this test host")
+        interpreters = self.powershell_interpreters()
         source = (SCRIPT.parent.parent / "install.ps1").read_text()
         source = source[source.index('# Ed25519 verification for Windows PowerShell 5.1.'):source.index('# Colors for output')]
         vectors = [
@@ -237,6 +267,15 @@ try {
             (pub, msg, sig[:32] + (int.from_bytes(sig[32:], "little") + order).to_bytes(32, "little"), False),
             (pub, msg, prime.to_bytes(32, "little") + sig[32:], False),
         ])
+        identity = b"\x01" + b"\x00" * 31
+        zero = b"\x00" * 32
+        noncanonical_identity = (prime + 1).to_bytes(32, "little")
+        invalid_identity_sign = identity[:31] + b"\x80"
+        cases.extend([
+            (identity, b"", noncanonical_identity + zero, False),
+            (noncanonical_identity, b"", identity + zero, False),
+            (identity, b"", invalid_identity_sign + zero, False),
+        ])
         fixture = SCRIPT.parent / "testdata" / "release_v2.260.0"
         envelope = json.loads((fixture / "checksums.txt.sig").read_text())
         published_key = base64.b64decode("rTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=")
@@ -252,10 +291,12 @@ try {
                 f"{{ throw 'signature case {index} failed' }}\n"
             )
         helper = self.root / "vectors.ps1"
-        helper.write_text("\n".join(lines))
-        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(helper)],
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for shell, edition in interpreters:
+            with self.subTest(edition=edition):
+                helper.write_text(self.powershell_edition_check(edition) + "\n".join(lines))
+                result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(helper)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

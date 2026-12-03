@@ -61,6 +61,8 @@ jobs:
           fi
 
       - name: Release orchestration offline regressions
+        env:
+          CITADEL_REQUIRE_POWERSHELL: pwsh
         run: python3 -I -B -m unittest discover -s scripts -p 'test_release_*.py'
 
       - name: go vet
@@ -201,6 +203,8 @@ jobs:
 
       - name: Release installer signature verification
         shell: pwsh
+        env:
+          CITADEL_REQUIRE_POWERSHELL: both
         run: python -I -B -m unittest discover -s scripts -p 'test_release_install_signature.py'
 
       - name: Set up Go
