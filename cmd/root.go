@@ -315,7 +315,7 @@ func checkForUpdateOnStartup(silent bool) {
 			if silent {
 				deferredUpdateNotification = state.AvailableUpdate
 			} else {
-				fmt.Printf("\n📦 Update available: %s → %s (run 'citadel update install')\n\n", Version, state.AvailableUpdate)
+				fmt.Printf("\n📦 Update available: %s → %s (run '%s')\n\n", Version, state.AvailableUpdate, update.ManualUpdateCommandFor(update.CurrentBinaryIsHomebrewManaged()))
 			}
 		}
 	}
