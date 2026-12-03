@@ -222,7 +222,8 @@ func TestExecuteUnknownServiceStillErrors(t *testing.T) {
 // absolute CITADEL_WORKSPACE to docker compose. The transcribe sidecar compose
 // uses ${CITADEL_WORKSPACE:?...}; without this injection a worker started via
 // --workspace (or the default path) would have no CITADEL_WORKSPACE in its env
-// and compose would fail, leaving the node-local STT path dead.
+// and compose would fail, leaving the node-local STT path dead. The meeting
+// compose has a `:-` default, but citadel still must not rely on it (#1783).
 func TestComposeEnv_InjectsWorkspace(t *testing.T) {
 	h := NewServiceHandlerWithWorkspace("/etc/citadel", "/home/u/citadel-node/workspace")
 	env := h.composeEnv()
@@ -303,7 +304,7 @@ func TestComposeEnv_PUIDTracksHostGetuid(t *testing.T) {
 
 // TestComposeEnv_NoWorkspaceLeavesEnvUntouched verifies that when no workspace
 // is configured we do not inject an empty CITADEL_WORKSPACE (which would mount
-// the wrong path); compose's :? guard should then fail loudly instead.
+// the wrong path); transcribe's :? guard should then fail loudly instead.
 func TestComposeEnv_NoWorkspaceLeavesEnvUntouched(t *testing.T) {
 	h := NewServiceHandler("/etc/citadel")
 	for _, kv := range h.composeEnv() {

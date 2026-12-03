@@ -55,6 +55,12 @@ type ConfigConsumerConfig struct {
 	// a config push would then write a file the worker never reads.
 	PermissionsDir string
 
+	// WorkspaceDir is the worker's resolved absolute workspace root, exported
+	// to compose as CITADEL_WORKSPACE. A config push can auto-start services,
+	// so it must use the same workspace as the worker rather than a compose
+	// default (#1783).
+	WorkspaceDir string
+
 	// BlockMs is how long to wait for a job before returning (default: 5000)
 	BlockMs int
 }
@@ -83,7 +89,7 @@ func NewConfigConsumer(cfg ConfigConsumerConfig) (*ConfigConsumer, error) {
 		queueName:     ConfigQueueName,
 		consumerGroup: ConfigConsumerGroup,
 		blockMs:       cfg.BlockMs,
-		configHandler: newConfigHandler(cfg.ConfigDir, cfg.PermissionsDir),
+		configHandler: newConfigHandler(cfg.ConfigDir, cfg.PermissionsDir, cfg.WorkspaceDir),
 	}, nil
 }
 
@@ -273,9 +279,10 @@ func (c *ConfigConsumer) QueueName() string {
 }
 
 // newConfigHandler builds the APPLY_DEVICE_CONFIG handler both config paths
-// share, with the worker's permissions directory.
-func newConfigHandler(configDir, permissionsDir string) *jobs.ConfigHandler {
+// share, with the worker's permissions and workspace directories.
+func newConfigHandler(configDir, permissionsDir, workspaceDir string) *jobs.ConfigHandler {
 	h := jobs.NewConfigHandler(configDir)
 	h.PermissionsDir = permissionsDir
+	h.WorkspaceDir = workspaceDir
 	return h
 }

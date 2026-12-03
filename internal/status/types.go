@@ -299,6 +299,8 @@ type GPUReservation struct {
 // LastJobConsumedAt alone is intentionally ambiguous (naturally stale on an idle
 // node with no work), so it is context, not the alarm.
 type WorkerLiveness struct {
+	// Queues is the worker's live subscribed set, updated after dynamic changes.
+	Queues []string `json:"queues,omitempty"`
 	// Consuming is true when a poll cycle completed recently (freshness bound).
 	Consuming bool `json:"consuming"`
 	// LastJobConsumedAt is when a job was most recently pulled off the queue.

@@ -367,6 +367,13 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 const workSessionMode = nodesession.Worker
 
 func runWork(cmd *cobra.Command, args []string) {
+	if storageProfileActive() {
+		if err := runStorageWork(cmd); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// The hpc profile (aceteam#12715) has its own entry point built from a
 	// positive list of parts; nothing below this line runs under it.
 	if hpcProfileActive() {
@@ -974,11 +981,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// inferenceQueueReconciler watches for a serving-engine transition and
 	// self-subscribes the inference queue once one appears, so a node that
 	// boots with no engine does not need a restart to serve inference once one
-	// starts (citadel #612). Wired in API mode only -- see its construction
-	// below for why direct-Redis mode has no equivalent gap. Stays nil (no
-	// reconciler built) unless the boot-time queue set is actually missing the
-	// inference queue -- a GPU node, or any node already serving at boot, has
-	// nothing for it to do and must not get one (see missingQueues). Registered
+	// starts (citadel #612). Wired for both API and direct-Redis workers so
+	// inference queues track the live serving state on every node. Registered
 	// as an OnStatus observer once the heartbeat publisher exists.
 	var inferenceQueueReconciler *worker.InferenceQueueReconciler
 
@@ -987,6 +991,16 @@ func runWork(cmd *cobra.Command, args []string) {
 	// (job counts, poll time) and the status server's /agent/* endpoints, which
 	// answer over the tsnet mesh even when Redis job consumption is broken.
 	workerState := worker.NewWorkerState()
+	var queueMarkerMu sync.Mutex
+	workerState.SetQueueObserver(func(_ []string) {
+		queueMarkerMu.Lock()
+		defer queueMarkerMu.Unlock()
+		// Read inside the write lock: concurrent queue updates cannot finish
+		// with an older snapshot on disk.
+		if err := writeWorkerQueueMarker(network.GetNodeConfigDir(), os.Getpid(), workerState.Snapshot().Queues); err != nil {
+			Debug("worker queue snapshot unavailable: %v", err)
+		}
+	})
 	var platformRedials []func()
 
 	if workRedisURL == "" && deviceConfig != nil && deviceConfig.DeviceAPIToken != "" {
@@ -1062,32 +1076,27 @@ func runWork(cmd *cobra.Command, args []string) {
 			LogFn: func(_ string, msg string) { Log("%s", msg) },
 		})
 
-		// A node with no discrete GPU (GPUInferenceQueues empty) and not yet
-		// serving at boot gets NO inference queue above -- InferenceQueues
-		// returns nil when !serving. If an engine starts later (a platform
-		// SERVICE_START from a console model deploy on a fresh node), the node
-		// would never join jobs:v1:gpu-general without a restart (#612).
-		//
-		// Only wire the reconciler when that gap actually exists. A GPU node's
-		// InferenceQueues(caps, true) is IDENTICAL to InferenceQueues(caps,
-		// false) -- GPUInferenceQueues is unconditional on `serving` -- so the
-		// boot-time apiQueueNames above already contains it regardless of
-		// whether the node happened to be serving yet. Building a reconciler
-		// for that node would find nothing left to add and just re-probe
-		// nodeIsServingModels (a docker ps) forever on every heartbeat tick --
-		// exactly the extra sweep OnStatus reuse was meant to avoid. queueResult.Missing
-		// (resolveWorkerQueues' missingQueues diff against the "if serving" set)
-		// is empty for a GPU node or a node already serving at boot; only a
-		// fresh CPU-only node with no engine yet has one.
-		if missing := queueResult.Missing; len(missing) > 0 {
+		// Reconcile the full inference set on every heartbeat: join after an
+		// engine starts, leave after the last one stops. The API-assigned work
+		// queue participates if it is itself an inference queue.
+		if desired := desiredWorkerInferenceQueues(nodeCaps, workQueue); role != config.WorkerRoleControl && len(desired) > 0 {
 			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(
-				missing,
+				desired,
 				nodeIsServingModels,
 				func(_ context.Context, queue string) error {
 					apiSource.AddQueue(queue) // APISource creates its consumer group lazily; no error to surface
+					workerState.SetQueues(apiSource.QueueNames())
 					return nil
 				},
 			)
+			inferenceQueueReconciler.SetSubscribed(serving && len(queueResult.Missing) == 0)
+			inferenceQueueReconciler.RemoveQueue = func(_ context.Context, queue string) error {
+				if err := apiSource.RemoveQueue(queue); err != nil {
+					return err
+				}
+				workerState.SetQueues(apiSource.QueueNames())
+				return nil
+			}
 		}
 
 		// Connect early so client is available for heartbeat.
@@ -1148,7 +1157,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// set (explicit --queue vs. the capability-routed base). It ALWAYS
 		// includes jobs:v1:cpu-general on the non-explicit path (citadel-cli#1159)
 		// so a CPU/TTS node actually consumes unpinned coordinator dispatch, while
-		// keeping gpu-general unconditional. See its doc comment for the rules.
+		// gating inference queues on a live serving engine.
 		var nodeTags []string
 		if nodeCaps != nil {
 			nodeTags = nodeCaps.Tags
@@ -1167,7 +1176,8 @@ func runWork(cmd *cobra.Command, args []string) {
 			orgID = deviceConfig.OrgID
 		}
 
-		queueResult := resolveDirectRedisQueuesForRole(workerQueueParams{Role: role, NodeID: controlNodeID, OrgID: orgID, WorkQueue: workQueue}, nodeTags, manual)
+		serving := role != config.WorkerRoleControl && nodeIsServingModels(ctx)
+		queueResult := resolveDirectRedisQueuesForRole(workerQueueParams{Role: role, NodeID: controlNodeID, OrgID: orgID, WorkQueue: workQueue, Serving: serving}, nodeTags, manual)
 		if queueResult.Err != nil {
 			fmt.Fprintln(os.Stderr, "Error:", queueResult.Err)
 			os.Exit(1)
@@ -1192,6 +1202,24 @@ func runWork(cmd *cobra.Command, args []string) {
 			// visible in the worker log (issue #3924).
 			LogFn: func(_ string, msg string) { Log("%s", msg) },
 		})
+		if role != config.WorkerRoleControl && workQueue == "" {
+			desired := directInferenceQueues(nodeTags, manual)
+			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(desired, nodeIsServingModels, func(ctx context.Context, queue string) error {
+				if err := redisSource.AddQueue(ctx, queue); err != nil {
+					return err
+				}
+				workerState.SetQueues(redisSource.QueueNames())
+				return nil
+			})
+			inferenceQueueReconciler.SetSubscribed(serving)
+			inferenceQueueReconciler.RemoveQueue = func(_ context.Context, queue string) error {
+				if err := redisSource.RemoveQueue(queue); err != nil {
+					return err
+				}
+				workerState.SetQueues(redisSource.QueueNames())
+				return nil
+			}
+		}
 		source = redisSource
 		streamFactory = worker.CreateRedisStreamWriterFactory(ctx, redisSource)
 		setNodeMeta = func(nodeID, nodeName string) {
@@ -1781,14 +1809,17 @@ func runWork(cmd *cobra.Command, args []string) {
 	// wraps as citadel_* tools. They read the shared workerState and act on the
 	// live source — never via the Redis job queue, so they work even when job
 	// consumption is broken.
+	nodeConfigDir := network.GetNodeConfigDir()
 	agentProviders := buildAgentProviders(ctx, agentProviderDeps{
-		state:           workerState,
-		source:          source,
-		nodeName:        nodeName,
-		headscaleNodeID: headscaleNodeID,
-		baseURL:         baseURL,
-		deviceConfig:    deviceConfig,
-		agentsProbe:     agentsProbeSvc,
+		state:                  workerState,
+		source:                 source,
+		nodeName:               nodeName,
+		headscaleNodeID:        headscaleNodeID,
+		baseURL:                baseURL,
+		deviceConfig:           deviceConfig,
+		agentsProbe:            agentsProbeSvc,
+		housekeepingJournalDir: housekeepingJournalPath(nodeConfigDir),
+		housekeepingPolicyFile: housekeepingPolicyPath(nodeConfigDir),
 	})
 
 	// Start status server if enabled
@@ -2384,6 +2415,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				RedisURL:       workRedisURL,
 				RedisPassword:  workRedisPass,
 				PermissionsDir: nodePermissionsDir(),
+				WorkspaceDir:   wsDir,
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "   - ⚠️ Failed to create config consumer: %v\n", err)
@@ -2402,6 +2434,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				RedisPassword:  workRedisPass,
 				NodeID:         nodeName,
 				PermissionsDir: nodePermissionsDir(),
+				WorkspaceDir:   wsDir,
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "   - ⚠️ Failed to create config subscriber: %v\n", err)
@@ -3486,13 +3519,8 @@ func appendUniqueQueues(base, extra []string) []string {
 	return base
 }
 
-// missingQueues returns the entries of desired not already present in
-// existing, preserving desired's order and de-duplicating. Used to decide
-// whether the inference-queue reconciler (#612) actually has a gap to fill: a
-// GPU node's InferenceQueues(caps, true) is already fully covered by the boot
-// path (capabilities.GPUInferenceQueues is unconditional on `serving`), so
-// this returns empty for it -- the reconciler must not be built in that case,
-// or it would probe nodeIsServingModels forever with nothing left to add.
+// missingQueues returns desired entries absent at boot, preserving order and
+// de-duplicating. The reconciler uses this to set its initial joined state.
 func missingQueues(desired, existing []string) []string {
 	have := make(map[string]bool, len(existing))
 	for _, q := range existing {
@@ -3776,6 +3804,7 @@ func nodeIsServingModels(ctx context.Context) bool {
 // silently loses a field when one side gains one.
 func workerLivenessFrom(snap worker.WorkerSnapshot) *status.WorkerLiveness {
 	return &status.WorkerLiveness{
+		Queues:                 append([]string(nil), snap.Queues...),
 		Consuming:              snap.Consuming,
 		LastJobConsumedAt:      snap.LastJobAt,
 		LastPollAt:             snap.LastPollAt,

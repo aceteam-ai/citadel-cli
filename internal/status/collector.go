@@ -2,7 +2,9 @@ package status
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -55,6 +57,7 @@ type Collector struct {
 	appPods          func() []AppInfo                  // live hosted-app pod entries (CRAM A1, aceteam#9672), optional
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
+	storageWorkspace string                            // storage profile: only workspace disk and file jobs
 }
 
 // ServiceConfig holds the configuration for a service from the manifest.
@@ -68,6 +71,9 @@ type ServiceConfig struct {
 // CollectorConfig holds configuration for the status collector.
 type CollectorConfig struct {
 	Role string
+	// StorageWorkspace selects a minimal storage heartbeat with no GPU,
+	// container, desktop, or mesh probes. Empty keeps the ordinary collector.
+	StorageWorkspace string
 	// Cheap cached provider shared with this process's runner. No inline probe.
 	ClockState   clockstate.Provider
 	NodeName     string
@@ -188,6 +194,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		cacheReport:      cfg.CacheReport,
 		jobTypes:         cfg.JobTypes,
 		browseRecovery:   cfg.CobrowseJobRecovery,
+		storageWorkspace: cfg.StorageWorkspace,
 		permissions:      cfg.PermissionsProvider,
 		visibleGPUs:      cfg.VisibleGPUs,
 		appPods:          cfg.AppPods,
@@ -391,6 +398,27 @@ func (c *Collector) statusHeader() *NodeStatus {
 // Collect gathers all status metrics and returns a NodeStatus.
 func (c *Collector) Collect() (*NodeStatus, error) {
 	status := c.statusHeader()
+	if c.storageWorkspace != "" {
+		// The storage worker has no local services or interactive surfaces.
+		// Keep this path separate so a heartbeat cannot start a GPU, desktop,
+		// container, or mesh probe on a small storage appliance.
+		status.Node = NodeInfo{Name: c.nodeName, UptimeSeconds: int64(time.Since(c.startTime).Seconds())}
+		if v, err := mem.VirtualMemory(); err == nil {
+			status.System.MemoryTotalGB = float64(v.Total) / (1 << 30)
+			status.System.MemoryAvailableGB = float64(v.Available) / (1 << 30)
+		}
+		if d, err := disk.Usage(c.storageWorkspace); err == nil {
+			status.System.DiskTotalGB = float64(d.Total) / (1 << 30)
+			status.System.DiskAvailableGB = float64(d.Free) / (1 << 30)
+		}
+		files := c.capabilityPermissions().Files
+		no := false
+		status.Capabilities = &NodeCapabilities{Console: &no, Desktop: &no, Files: &files, GPU: &no, H264: &no}
+		if c.jobTypes != nil {
+			status.Capabilities.JobTypes = c.jobTypes()
+		}
+		return status, nil
+	}
 
 	// Collect node info
 	status.Node = c.collectNodeInfo()
@@ -870,6 +898,21 @@ func (c *Collector) detectLLMServiceType(serviceName string) string {
 	return EngineTypeFromName(serviceName)
 }
 
+// composeWorkspaceEnv exports the node workspace to compose invocations made
+// from the status collector. Use the process override when present, otherwise
+// the same ~/citadel-node/workspace default the worker resolves. An unresolved
+// home yields no entry rather than an empty CITADEL_WORKSPACE.
+func composeWorkspaceEnv() []string {
+	if dir := os.Getenv("CITADEL_WORKSPACE"); dir != "" {
+		return []string{"CITADEL_WORKSPACE=" + dir}
+	}
+	home, err := platform.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	return []string{"CITADEL_WORKSPACE=" + filepath.Join(home, "citadel-node", "workspace")}
+}
+
 // getDockerComposeStatus checks if a manifest-declared service is running.
 //
 // The `ps` output is PROJECT-wide, not file-wide: citadel passes no `-p` (#528)
@@ -894,6 +937,10 @@ func (c *Collector) getDockerComposeStatus(composeFile, serviceName string) stri
 	args := append([]string{"-f", composeFile}, compose.EnvFileArgs(composeFile)...)
 	args = append(args, "ps", "--format", "json")
 	cmd := catalog.SelectContainerRuntime().ComposeCommand(args...)
+	// `compose ps` interpolates the file, so a workspace-bind compose
+	// (transcribe's :? guard, meeting's :- default) needs CITADEL_WORKSPACE just
+	// like every other citadel compose path (#1783).
+	cmd.Env = append(os.Environ(), composeWorkspaceEnv()...)
 	output, err := cmd.Output()
 	if err != nil {
 		return ServiceStatusError

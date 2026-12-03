@@ -61,6 +61,50 @@ func newAdoptEnv(t *testing.T) *adoptEnv {
 	return e
 }
 
+// joinObserver keeps a re-adopted fake process's poller within the lifetime of
+// its fake process table. Ordinary fake stop callbacks do not close exited.
+// Register immediately after adoption, before Stop can retire the proc pointer.
+func (e *adoptEnv) joinObserver(t *testing.T, m *CobrowseSessionManager, id string) {
+	t.Helper()
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil || s.proc == nil {
+		t.Fatal("adopted fixture has no process observer")
+	}
+	exited, pid := s.proc.exited, s.proc.browserPID
+	t.Cleanup(func() {
+		s.stopChooserWatch()
+		e.mu.Lock()
+		p := e.procs[pid]
+		p.alive = false
+		e.procs[pid] = p
+		e.mu.Unlock()
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+			t.Error("adopted process observer outlived its fake process table")
+		}
+	})
+}
+
+func TestRestartFixtureJoinsObserverBeforeReset(t *testing.T) {
+	var exited <-chan struct{}
+	t.Run("owned fake observer", func(t *testing.T) {
+		env := newAdoptEnv(t)
+		m := adoptMgr(trustedBaseDir(t))
+		proc := adoptedProc(sessionRecord{BrowserPID: 100001, BrowserStart: 11})
+		exited = proc.exited
+		m.sessions["fixture"] = &cobrowseSession{proc: proc}
+		env.joinObserver(t, m, "fixture")
+	})
+	select {
+	case <-exited:
+	default:
+		t.Fatal("fixture restored global process seams before joining its observer")
+	}
+}
+
 // adoptMgr is a node-wide-style manager: the only kind that keeps records or adopts.
 func adoptMgr(base string) *CobrowseSessionManager {
 	m := newCobrowseSessionManager(base, 4)

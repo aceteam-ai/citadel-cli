@@ -196,7 +196,7 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 	// control-center worker route it to the node-local engine (vllm/sglang/
 	// ollama/llamacpp/bonsai). Without it every inference job failed with
 	// "unsupported job type \"llm_inference\": node X has no handler for it".
-	llmHandler := worker.NewLLMInferenceHandler()
+	llmHandler := worker.NewLLMInferenceHandler().WithLocalEngines(status.DiscoverLocalEngines)
 	if opts.ReceiptRoutingNodeID != "" {
 		routing := servingReceiptNodeID(opts.ReceiptRoutingNodeID)
 		llmHandler = llmHandler.WithFabricNodeIDResolver(func() string { return routing })

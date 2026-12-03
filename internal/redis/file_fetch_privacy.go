@@ -28,7 +28,7 @@ if #entries > 0 then
   end
 end
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-if acknowledged == 1 and (kind == 'FILE_FETCH' or kind == 'LANE_OPERATION') then redis.call('XDEL', KEYS[1], ARGV[2]) end
+if acknowledged == 1 and (kind == 'FILE_FETCH' or kind == 'OBJECT_PULL' or kind == 'LANE_OPERATION') then redis.call('XDEL', KEYS[1], ARGV[2]) end
 return acknowledged
 `)
 
@@ -49,7 +49,7 @@ func (c *Client) AckLaneOperationJob(ctx context.Context, queue, messageID strin
 func (job Job) MarshalJSON() ([]byte, error) {
 	type plain Job
 	safe := plain(job)
-	if job.Type == jobprivacy.FileFetch {
+	if jobprivacy.IsPrivatePayload(job.Type) {
 		safe.Payload, safe.RawPayload, safe.RawData = nil, nil, nil
 	} else if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
 		// The raw stream bytes carry the same fields, so drop them.
@@ -60,7 +60,7 @@ func (job Job) MarshalJSON() ([]byte, error) {
 }
 
 func (job Job) Format(state fmt.State, verb rune) {
-	if job.Type == jobprivacy.FileFetch {
+	if jobprivacy.IsPrivatePayload(job.Type) {
 		_, _ = io.WriteString(state, "<FILE_FETCH job; payload omitted>")
 		return
 	}

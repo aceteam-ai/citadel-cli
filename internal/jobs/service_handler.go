@@ -2291,9 +2291,10 @@ func firstPublishedHostEndpoint(portsJSON []byte) string {
 
 // composeEnv returns the environment for docker compose invocations. It starts
 // from the worker's own environment and guarantees CITADEL_WORKSPACE is set to
-// the absolute workspace path. Compose files that bind-mount the workspace use
-// ${CITADEL_WORKSPACE:?...}; without this, a worker started via --workspace (or
-// the default path) has no CITADEL_WORKSPACE in its env and compose would fail.
+// the absolute workspace path. Compose files that bind-mount the workspace
+// (transcribe's ${CITADEL_WORKSPACE:?...} guard, meeting's `:-` default) need
+// it; without this, a worker started via --workspace (or the default path) has
+// no CITADEL_WORKSPACE in its env.
 func (h *ServiceHandler) composeEnv() []string {
 	env := os.Environ()
 	if h.WorkspaceDir != "" {

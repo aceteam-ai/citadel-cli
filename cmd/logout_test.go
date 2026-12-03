@@ -3,9 +3,76 @@ package cmd
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestConfirmLogoutPipedAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  bool
+	}{
+		{"y\n", true}, {"yes\r\n", true}, {"y", true}, {"n\n", false}, {"", false},
+	} {
+		got, err := confirmLogout(strings.NewReader(tc.input), false, "Logout?")
+		if tc.input == "" {
+			if err == nil || !strings.Contains(err.Error(), "--yes") {
+				t.Fatalf("empty input: got %v, %v", got, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("input %q: got %v, %v", tc.input, got, err)
+		}
+	}
+}
+
+func TestConfirmLogoutOpenPipeFailsFast(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	start := time.Now()
+	_, err = confirmLogout(reader, false, "Logout?")
+	if err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("open pipe: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("open pipe blocked for %v", elapsed)
+	}
+}
+
+func TestConfirmLogoutReadsPipedYes(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if _, err := writer.WriteString("y\n"); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	confirmed, err := confirmLogout(reader, false, "Logout?")
+	if err != nil || !confirmed {
+		t.Fatalf("piped yes: confirmed=%v, err=%v", confirmed, err)
+	}
+}
+
+func TestConfirmLogoutBlockingPipeWithoutDeadlines(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	go func() { _, _ = writer.Write([]byte("y\n")) }()
+	confirmed, err := confirmLogout(reader, false, "Logout?")
+	if err != nil || !confirmed {
+		t.Fatalf("blocking pipe: confirmed=%v, err=%v", confirmed, err)
+	}
+}
 
 func TestReadLogoutAPIKeyStdinStrictFraming(t *testing.T) {
 	for _, tt := range []struct {

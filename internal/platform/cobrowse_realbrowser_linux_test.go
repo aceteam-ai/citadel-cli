@@ -14,7 +14,10 @@
 package platform
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +27,58 @@ import (
 	"testing"
 	"time"
 )
+
+// The synthetic red OTP is visible before capture protection and absent from
+// the published screenshot. The test runs only in the isolated browser CI job.
+func TestCobrowseRealBrowserMasksOneTimeCodeScreenshot(t *testing.T) {
+	e := newRealEnv(t)
+	const sentinel = "SYNTHETIC-CODE-2053"
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!doctype html><style>body{background:white}input{font:48px Arial;color:rgb(255,0,0);width:760px;height:90px}</style><input id="otp" autocomplete="one-time-code" value="`+sentinel+`"><input id="pw" type="password" value="`+sentinel+`">`)
+	}))
+	defer page.Close()
+	m := e.manager()
+	st := startReal(t, m, page.URL)
+	if !waitUntilReal(10*time.Second, func() bool {
+		got, err := m.ExtractBounded(st.ID, "#otp", []string{"value"}, 100)
+		return err == nil && got.Attrs["value"] == sentinel
+	}) {
+		t.Fatal("synthetic input did not load")
+	}
+	redPixels := func(encoded string) int {
+		t.Helper()
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		red := 0
+		for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y++ {
+			for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {
+				r, g, b, _ := img.At(x, y).RGBA()
+				if r > 0xc000 && g < 0x6000 && b < 0x6000 {
+					red++
+				}
+			}
+		}
+		return red
+	}
+	before, err := cdpCommand(st.DebugPort, "Page.captureScreenshot", map[string]any{"format": "png"})
+	if err != nil || redPixels(before["data"].(string)) == 0 {
+		t.Fatal("synthetic unmasked value is not visible; test cannot prove masking")
+	}
+	masked, err := m.Screenshot(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if redPixels(masked) != 0 {
+		t.Fatal("published screenshot contains the synthetic one-time-code color")
+	}
+}
 
 // realBrowserEnv opts into the real-browser tests.
 const realBrowserEnv = "CITADEL_REAL_BROWSER_TESTS"

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,14 +34,21 @@ type fakeChrome struct {
 	cssViewportHeight float64
 	jpeg              []byte // raw bytes each frame carries (base64 on the wire)
 
-	mu            sync.Mutex
-	acks          int
-	mouse         []map[string]any
-	keys          []map[string]any
-	pastes        []string
-	conns         []*websocket.Conn
-	started       bool
-	evaluateValue func(string) any
+	mu                sync.Mutex
+	acks              int
+	mouse             []map[string]any
+	keys              []map[string]any
+	pastes            []string
+	conns             []*websocket.Conn
+	started           bool
+	methods           []string
+	evaluateValue     func(string) any
+	startEventMethod  string
+	startEventParams  map[string]any
+	closeOnMethod     string
+	failFrameScanOnce bool
+	domCalls          int
+	frameData         func(int) []byte
 
 	// connReg is signaled once per accepted CDP conn, AFTER it has been appended
 	// to conns. dialCDP returns to the test the instant the client sees the 101
@@ -99,6 +107,40 @@ func TestCaptureFirstFrameRejectsInvalidCSSViewport(t *testing.T) {
 	}
 }
 
+func TestCaptureFirstFrameReusesScreencastMaskRegistration(t *testing.T) {
+	f := newFakeChrome()
+	defer f.close()
+	withFakeCDP(t, f)
+	cdp, err := dialCDP(9222, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdp.Close()
+	if err := cdp.startScreencast(60, 1280, 720, 1); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	methods := append([]string(nil), f.methods...)
+	f.mu.Unlock()
+	registered, verified := 0, 0
+	for _, method := range methods {
+		if method == "Page.addScriptToEvaluateOnNewDocument" {
+			registered++
+		}
+		if method == "DOM.getDocument" {
+			verified++
+		}
+	}
+	if registered != 1 || verified != 2 {
+		t.Fatalf("mask lifecycle registered %d scripts and verified %d captures: %v", registered, verified, methods)
+	}
+}
+
 // wsURL returns the DevTools WebSocket URL cdpTargetURL should resolve to.
 func (f *fakeChrome) wsURL() string {
 	return "ws" + strings.TrimPrefix(f.server.URL, "http") + "/devtools/page/1"
@@ -118,12 +160,45 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 		if err := json.Unmarshal(data, &msg); err != nil {
 			continue
 		}
+		f.mu.Lock()
+		f.methods = append(f.methods, msg.Method)
+		closeNow := msg.Method == f.closeOnMethod && f.closeOnMethod != ""
+		f.mu.Unlock()
+		if closeNow {
+			_ = conn.Close()
+			return
+		}
 		switch msg.Method {
+		case "Page.enable":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
+		case "Page.getFrameTree":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}})
+		case "Page.addScriptToEvaluateOnNewDocument":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
+		case "Page.createIsolatedWorld":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"executionContextId": 7}})
+		case "DOM.getDocument":
+			f.mu.Lock()
+			f.domCalls++
+			fail := f.failFrameScanOnce && f.domCalls == 2
+			f.mu.Unlock()
+			if fail {
+				_ = conn.WriteJSON(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "document changed during scan"}})
+				// A later frame gives the client a chance to reverify the page.
+				f.sendFrame(conn, 2)
+				continue
+			}
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"root": map[string]any{"nodeName": "#document"}}})
 		case "Page.startScreencast":
 			f.mu.Lock()
 			f.started = true
 			total := f.totalFrames
+			eventMethod, eventParams := f.startEventMethod, f.startEventParams
 			f.mu.Unlock()
+			if eventMethod != "" {
+				_ = conn.WriteJSON(map[string]any{"method": eventMethod, "params": eventParams})
+				f.sendFrame(conn, 1)
+			}
 			if total > 0 {
 				f.sendFrame(conn, 1)
 			}
@@ -175,6 +250,43 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 	}
 }
 
+func TestCDPScreencastInstallsMaskBeforeFirstFrame(t *testing.T) {
+	f := newFakeChrome()
+	defer f.close()
+	withFakeCDP(t, f)
+	cdp, err := dialCDP(9222, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdp.Close()
+	if err := cdp.startScreencast(60, 1280, 720, 1); err != nil {
+		t.Fatal(err)
+	}
+	var methods []string
+	deadline := time.Now().Add(time.Second)
+	for {
+		f.mu.Lock()
+		started := f.started
+		methods = append([]string(nil), f.methods...)
+		f.mu.Unlock()
+		if started || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	index := func(method string) int {
+		for i, got := range methods {
+			if got == method {
+				return i
+			}
+		}
+		return -1
+	}
+	if a, e, s := index("Page.addScriptToEvaluateOnNewDocument"), index("Runtime.evaluate"), index("Page.startScreencast"); a < 0 || e <= a || s <= e {
+		t.Fatalf("capture mask did not precede stream start: %v", methods)
+	}
+}
+
 func TestExportedCDPClientWaitsForMatchingResponse(t *testing.T) {
 	f := newFakeChrome()
 	defer f.close()
@@ -198,10 +310,14 @@ func TestExportedCDPClientWaitsForMatchingResponse(t *testing.T) {
 }
 
 func (f *fakeChrome) sendFrame(conn *websocket.Conn, seq int) {
+	jpeg := f.jpeg
+	if f.frameData != nil {
+		jpeg = f.frameData(seq)
+	}
 	ev := map[string]any{
 		"method": "Page.screencastFrame",
 		"params": map[string]any{
-			"data":      base64.StdEncoding.EncodeToString(f.jpeg),
+			"data":      base64.StdEncoding.EncodeToString(jpeg),
 			"sessionId": seq,
 			"metadata": map[string]any{
 				"deviceWidth":  f.deviceWidth,
@@ -210,6 +326,184 @@ func (f *fakeChrome) sendFrame(conn *websocket.Conn, seq int) {
 		},
 	}
 	_ = conn.WriteJSON(ev)
+}
+
+func TestCDPScreencastRetriesFrameMaskFailure(t *testing.T) {
+	f := newFakeChrome()
+	f.totalFrames = 0
+	f.startEventMethod = "Page.frameStartedLoading"
+	f.startEventParams = map[string]any{}
+	f.failFrameScanOnce = true
+	f.frameData = func(seq int) []byte {
+		if seq == 1 {
+			return []byte("unverified frame")
+		}
+		return []byte("later frame")
+	}
+	defer f.close()
+	withFakeCDP(t, f)
+
+	frames := make(chan screencastFrame, 2)
+	cdp, err := dialCDP(9222, func(frame screencastFrame) { frames <- frame })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdp.Close()
+	if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frame := <-frames:
+		if !bytes.Equal(frame.jpeg, f.jpeg) {
+			t.Fatalf("forwarded an unverified frame: %q", frame.jpeg)
+		}
+	case <-cdp.Done():
+		t.Fatal("a frame mask failure ended the viewer")
+	case <-time.After(3 * time.Second):
+		t.Fatal("viewer did not recover after a transient frame mask failure")
+	}
+	select {
+	case <-cdp.Done():
+		t.Fatal("viewer closed after capture recovered")
+	default:
+	}
+	f.mu.Lock()
+	domCalls := f.domCalls
+	methods := append([]string(nil), f.methods...)
+	f.mu.Unlock()
+	if domCalls < 3 || !slices.Contains(methods, "Page.captureScreenshot") {
+		t.Fatalf("capture was not reverified after the failed scan: DOM calls=%d methods=%v", domCalls, methods)
+	}
+}
+
+func TestCDPScreencastKeepsEmbeddedContentUsable(t *testing.T) {
+	for _, event := range []struct {
+		name   string
+		method string
+		params map[string]any
+	}{
+		{"object", "DOM.childNodeInserted", map[string]any{"node": map[string]any{"nodeName": "OBJECT"}}},
+		{"embed", "DOM.childNodeInserted", map[string]any{"node": map[string]any{"nodeName": "EMBED"}}},
+	} {
+		t.Run(event.name, func(t *testing.T) {
+			f := newFakeChrome()
+			f.totalFrames = 0
+			f.startEventMethod, f.startEventParams = event.method, event.params
+			defer f.close()
+			withFakeCDP(t, f)
+			frames := make(chan screencastFrame, 1)
+			cdp, err := dialCDP(9222, func(frame screencastFrame) { frames <- frame })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cdp.Close()
+			if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-frames:
+			case <-cdp.Done():
+				t.Fatal("embedded content ended the stream")
+			case <-time.After(time.Second):
+				t.Fatal("embedded content stopped frame delivery")
+			}
+		})
+	}
+}
+
+func TestCDPScreencastAllowsLateFrameAndClosedRoot(t *testing.T) {
+	for _, event := range []struct {
+		name, method string
+		params       map[string]any
+	}{
+		{"closed root", "DOM.shadowRootPushed", map[string]any{"root": map[string]any{"shadowRootType": "closed"}}},
+		{"late frame", "DOM.childNodeInserted", map[string]any{"node": map[string]any{"nodeName": "IFRAME"}}},
+	} {
+		t.Run(event.name, func(t *testing.T) {
+			f := newFakeChrome()
+			f.totalFrames = 0
+			f.startEventMethod, f.startEventParams = event.method, event.params
+			defer f.close()
+			withFakeCDP(t, f)
+			frames := make(chan screencastFrame, 1)
+			cdp, err := dialCDP(9222, func(frame screencastFrame) { frames <- frame })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cdp.Close()
+			if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-frames:
+			case <-time.After(time.Second):
+				t.Fatal("safe content did not produce a frame")
+			}
+			select {
+			case <-cdp.Done():
+				t.Fatal("safe content closed the stream")
+			default:
+			}
+		})
+	}
+}
+
+func TestCDPScreencastKeepsUserAgentRootAndRemasksOpenRoot(t *testing.T) {
+	for _, kind := range []string{"user-agent", "open"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newFakeChrome()
+			f.totalFrames = 0
+			f.startEventMethod = "DOM.shadowRootPushed"
+			f.startEventParams = map[string]any{"root": map[string]any{"shadowRootType": kind}}
+			defer f.close()
+			withFakeCDP(t, f)
+			frames := make(chan screencastFrame, 1)
+			cdp, err := dialCDP(9222, func(frame screencastFrame) { frames <- frame })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cdp.Close()
+			if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "user-agent" {
+				select {
+				case <-frames:
+				case <-time.After(time.Second):
+					t.Fatal("user-agent root stopped ordinary capture")
+				}
+			} else {
+				deadline := time.Now().Add(time.Second)
+				for {
+					f.mu.Lock()
+					count := 0
+					for _, method := range f.methods {
+						if method == "Runtime.evaluate" {
+							count++
+						}
+					}
+					f.mu.Unlock()
+					if count >= 2 {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("open root did not trigger a new isolated-world mask pass")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				select {
+				case <-frames:
+				case <-time.After(time.Second):
+					t.Fatal("verified open-root screenshot did not reach viewer")
+				}
+			}
+			select {
+			case <-cdp.Done():
+				t.Fatal("safe shadow root closed the stream")
+			default:
+			}
+		})
+	}
 }
 
 // waitConnRegistered blocks until the server handler has accepted and appended
@@ -276,16 +570,28 @@ func TestCDPScreencastAckKeepsFramesFlowing(t *testing.T) {
 		t.Fatalf("startScreencast: %v", err)
 	}
 
-	// Expect exactly totalFrames frames, each decoded back to the raw JPEG bytes.
-	for i := 0; i < f.totalFrames; i++ {
-		select {
-		case fr := <-frames:
-			if string(fr.jpeg) != string(f.jpeg) {
-				t.Fatalf("frame %d jpeg mismatch: got %v", i, fr.jpeg)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for frame %d (ack not driving frames?)", i)
+	// The one-slot verification queue may coalesce images, but the read loop
+	// must ACK every source frame so Chrome keeps producing later frames.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		f.mu.Lock()
+		acks := f.acks
+		f.mu.Unlock()
+		if acks >= f.totalFrames {
+			break
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/%d frames were ACKed", acks, f.totalFrames)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case fr := <-frames:
+		if string(fr.jpeg) != string(f.jpeg) {
+			t.Fatalf("verified frame jpeg mismatch: got %v", fr.jpeg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no verified frame reached the viewer")
 	}
 }
 
@@ -772,17 +1078,29 @@ func TestCDPRawUncompressedUpgradePositiveCounterpart(t *testing.T) {
 		t.Fatalf("raw valid uncompressed upgrade failed: %v", err)
 	}
 	t.Cleanup(client.Close)
-	select {
-	case frame := <-frames:
-		if string(frame.jpeg) != "x" {
-			t.Fatalf("raw fixture frame = %q", frame.jpeg)
+	// The transport must receive and ACK this pre-start frame, but it has no
+	// capture guard yet and must not publish the image.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		client.metaMu.Lock()
+		seen := client.lastW > 0
+		client.metaMu.Unlock()
+		if seen {
+			break
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("raw positive fixture never reached frame callback")
+		if time.Now().After(deadline) {
+			t.Fatal("raw positive fixture frame was not decoded")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	client.Close()
 	report := requireRawCDPTransportClosed(t, reports)
 	if report.receivedBytes == 0 {
 		t.Fatal("raw positive fixture never observed the screencast ACK")
+	}
+	select {
+	case <-frames:
+		t.Fatal("pre-mask frame reached the viewer")
+	default:
 	}
 }

@@ -486,7 +486,12 @@ func composeServiceContainerRunning(project, service string) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, "-p", project, "ps", "-q", service).Output()
+	cmd := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, "-p", project, "ps", "-q", service)
+	// `compose ps` interpolates the service's file too, so a workspace-bind
+	// compose (transcribe's :? guard, meeting's :- default) needs the same env
+	// every other citadel compose path injects (#1783).
+	cmd.Env = composeEnv()
+	out, err := cmd.Output()
 	if err != nil {
 		return false
 	}

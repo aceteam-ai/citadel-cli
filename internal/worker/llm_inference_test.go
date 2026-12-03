@@ -3155,7 +3155,7 @@ func TestApplyTrustEngine_DetectorChecksRegistered(t *testing.T) {
 func TestLLMInferenceOnlyBackendsRefusesUnlistedAndDefaultPorts(t *testing.T) {
 	h := NewLLMInferenceHandler().WithOnlyBackends(map[string]string{})
 	for _, backend := range []string{"vllm", "ollama", "llamacpp", "sglang", "bonsai", "unlimited-ocr"} {
-		job := &Job{ID: "j", Payload: map[string]any{"backend": backend, "model": "m", "prompt": "hi"}}
+		job := &Job{ID: "j", Payload: map[string]any{"backend": backend, "model": "m", "prompt": "hi", "target_node": "synthetic-node"}}
 		res, err := h.Execute(context.Background(), job, &MockStreamWriter{})
 		if err != nil {
 			t.Fatal(err)

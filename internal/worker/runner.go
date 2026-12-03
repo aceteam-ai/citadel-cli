@@ -1386,6 +1386,9 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		if actualErr == nil {
 			actualErr = errors.New("terminal job failure")
 		}
+		if jobprivacy.CobrowseInputField(job.Type, job.Payload) != "" {
+			r.log("error", "Job %s terminal failure: %v", job.ID, actualErr)
+		}
 		r.recordJob(buildUsageRecord(job, "failed", startTime, endTime, result, actualErr))
 		_ = stream.WriteError(actualErr, false)
 		_ = r.source.Fail(ctx, job, actualErr, map[string]any{"terminal_failure": true})
@@ -1450,6 +1453,7 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		// Files permission is captured when handlers are built. A refusal is
 		// terminal even on the first delivery: retries cannot enable Files.
 		isFilesDisabled := errors.Is(actualErr, jobs.ErrFilesDisabled)
+		transferReason, isTerminalTransfer := jobs.TerminalTransferRefusal(actualErr)
 		// A dispatched work job that cannot sign its receipt is terminal on the
 		// first delivery too (aceteam#10876 C7): a retry cannot make a missing node
 		// identity key appear. Fail (DLQ) with reason receipt_signing_unavailable,
@@ -1485,7 +1489,7 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		// publishes, so a job that exhausts its retries still reports failure
 		// exactly once. Mirrors the reasoning #822/#559 already applied to the
 		// JobStatusRetry and no-GPU-slot Nack paths below/above.
-		if isDeadlineExceeded || isFilesDisabled || isReceiptSigningUnavailable || isSandboxedModuleUnavailable || isGateRefusal || isHuddleJoin || isMeetingJoin || !willRetry(job) {
+		if isDeadlineExceeded || isFilesDisabled || isTerminalTransfer || isReceiptSigningUnavailable || isSandboxedModuleUnavailable || isGateRefusal || isHuddleJoin || isMeetingJoin || !willRetry(job) {
 			if werr := stream.WriteError(actualErr, false); werr != nil {
 				r.log("warning", "Failed to publish terminal error event for job %s: %v", job.ID, werr)
 			}
@@ -1507,6 +1511,12 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		if isFilesDisabled {
 			if ferr := r.source.Fail(ctx, job, actualErr, map[string]any{"reason": "files_disabled"}); ferr != nil {
 				r.log("warning", "Failed to ack Files-disabled job %s: %v", job.ID, ferr)
+			}
+			return false
+		}
+		if isTerminalTransfer {
+			if ferr := r.source.Fail(ctx, job, actualErr, map[string]any{"reason": transferReason}); ferr != nil {
+				r.log("warning", "Failed to ack refused transfer job %s: %v", job.ID, ferr)
 			}
 			return false
 		}
