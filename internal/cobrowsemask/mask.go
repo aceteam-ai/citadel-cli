@@ -270,9 +270,12 @@ func (guard *Guard) scan(call Command, afterMaskPass bool) error {
 	// A closed root present at initial installation cannot be reached from the
 	// isolated world. Later closed roots are a documented visibility limit.
 	dom, err := call("DOM.getDocument", map[string]any{"depth": -1, "pierce": true})
+	if err != nil {
+		return fmt.Errorf("capture mask unavailable: DOM scan failed")
+	}
 	openRoots := make(map[int]struct{})
-	if err != nil || !captureTreeSafe(dom, current, allowLateClosed, openRoots) {
-		return fmt.Errorf("capture mask unavailable: unverified embedded content")
+	if !captureTreeSafe(dom, current, allowLateClosed, openRoots) {
+		return fmt.Errorf("capture mask unavailable: inaccessible document content")
 	}
 	guard.mu.Lock()
 	if !afterMaskPass {
@@ -321,6 +324,13 @@ func captureTreeSafe(dom map[string]any, verified map[string]string, allowLateCl
 	for len(stack) > 0 {
 		node := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+		if isPDFPlugin(node) {
+			// Chrome's PDF viewer exposes an EMBED/OBJECT with an internal
+			// document or closed user-agent root. It cannot be inspected as
+			// ordinary page DOM; keep the tab usable under the documented
+			// unmasked-plugin limit.
+			continue
+		}
 		if node["shadowRootType"] == "closed" && !allowLateClosed {
 			return false
 		}
@@ -356,6 +366,21 @@ func captureTreeSafe(dom map[string]any, verified map[string]string, allowLateCl
 		}
 	}
 	return true
+}
+
+func isPDFPlugin(node map[string]any) bool {
+	if node["nodeName"] != "EMBED" && node["nodeName"] != "OBJECT" {
+		return false
+	}
+	attrs, _ := node["attributes"].([]any)
+	for i := 0; i+1 < len(attrs); i += 2 {
+		name, _ := attrs[i].(string)
+		value, _ := attrs[i+1].(string)
+		if strings.EqualFold(name, "type") && strings.EqualFold(value, "application/pdf") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsEmbeddedContent reports DOM nodes whose pixels can come from a document

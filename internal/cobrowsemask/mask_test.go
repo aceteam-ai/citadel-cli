@@ -182,6 +182,16 @@ func TestInstallAllowsUnreachableEmbeddedContent(t *testing.T) {
 	}
 }
 
+func TestPDFPluginClosedRootDoesNotRefuseCapture(t *testing.T) {
+	dom := map[string]any{"root": map[string]any{"nodeName": "#document", "children": []any{
+		map[string]any{"nodeName": "EMBED", "attributes": []any{"type", "application/pdf"},
+			"shadowRoots": []any{map[string]any{"shadowRootType": "closed"}}},
+	}}}
+	if !captureTreeSafe(dom, map[string]string{}, false, make(map[int]struct{})) {
+		t.Fatal("PDF plugin root refused capture")
+	}
+}
+
 func TestInstallVerifiesSameOriginObjectDocument(t *testing.T) {
 	frameTree := map[string]any{"frameTree": map[string]any{
 		"frame":       map[string]any{"id": "synthetic-parent", "loaderId": "parent-loader", "securityOrigin": "https://synthetic.invalid"},
