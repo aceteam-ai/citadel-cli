@@ -230,6 +230,9 @@ func hpcTemplateRunOps(workspaceDir, nodeID string) liveTemplateRunOps {
 		workspaceDir:  workspaceDir,
 		nodeID:        nodeID,
 		builtinPolicy: hpcTemplateBuiltinPolicy,
+		// The HPC worker publishes this enrolled node id through SetNodeMeta, so
+		// its receipts sign the same serving id (citadel-cli#1645).
+		receiptNodeID: func() string { return nodeID },
 	}
 }
 
