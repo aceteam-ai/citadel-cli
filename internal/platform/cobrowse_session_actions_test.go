@@ -540,7 +540,7 @@ func TestCobrowseSessionActions_ScreenshotRefusesFailedMask(t *testing.T) {
 	m, st, f := startSessionOnFakeCDP(t)
 	f.custom = func(method string, params map[string]any) (map[string]any, bool) {
 		if method == "Runtime.evaluate" {
-			if expression, _ := params["expression"].(string); strings.Contains(expression, "citadel-capture-mask") || strings.Contains(expression, "one-time-code") {
+			if expression, _ := params["expression"].(string); strings.Contains(expression, "__citadelCaptureMaskInstalled") {
 				return map[string]any{"exceptionDetails": map[string]any{"text": "synthetic refusal"}}, true
 			}
 		}
