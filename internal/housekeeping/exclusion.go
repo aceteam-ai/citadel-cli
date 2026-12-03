@@ -20,8 +20,9 @@ var (
 // cannot prove that unrelated producers cooperate or that detached children
 // have exited; a lease alone never authorizes deletion.
 type CooperativeLease struct {
-	mu   sync.Mutex
-	file *os.File
+	mu       sync.Mutex
+	file     *os.File
+	producer bool
 }
 
 // AcquireProducerLease admits a cooperating producer for a target alias.
@@ -45,7 +46,24 @@ func acquireCooperativeLease(root *os.Root, id string, exclusive bool) (*Coopera
 	if err != nil {
 		return nil, err
 	}
-	return &CooperativeLease{file: f}, nil
+	return &CooperativeLease{file: f, producer: !exclusive}, nil
+}
+
+// ChildFile duplicates a producer lease for a child launched with exec.Cmd.ExtraFiles.
+// The caller must close the returned file after Start. The child must keep its
+// inherited descriptor open until its own writers and descendants have stopped.
+// Closing the parent lease alone then cannot admit a pruner while that child
+// still holds the shared lock. This does not make unmanaged writers safe.
+func (lease *CooperativeLease) ChildFile() (*os.File, error) {
+	if lease == nil {
+		return nil, ErrExclusionInput
+	}
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if !lease.producer || lease.file == nil {
+		return nil, ErrExclusionInput
+	}
+	return duplicateCooperativeLease(lease.file)
 }
 
 // Close releases this lease. It never settles a pending journal record or
