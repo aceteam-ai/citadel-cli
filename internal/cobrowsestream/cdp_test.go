@@ -387,8 +387,8 @@ func TestCDPScreencastKeepsUserAgentRootAndRemasksOpenRoot(t *testing.T) {
 				}
 				select {
 				case <-frames:
-					t.Fatal("frame captured before open-root remask was forwarded")
-				default:
+				case <-time.After(time.Second):
+					t.Fatal("verified open-root screenshot did not reach viewer")
 				}
 			}
 			select {

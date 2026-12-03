@@ -68,6 +68,7 @@ type cdpClient struct {
 	frameQueue    chan screencastFrame
 	unsafeCapture atomic.Bool
 	needsMask     atomic.Bool
+	openRootIDs   map[int]struct{} // read loop only
 
 	// metaMu guards CSS viewport dimensions used by the input path. A
 	// screencast event or the idle-page fallback supplies them.
@@ -160,7 +161,7 @@ func dialCDPURL(wsURL string, onFrame func(screencastFrame), readLimit int64) (*
 		return nil, fmt.Errorf("CDP extensions are not allowed")
 	}
 	conn.SetReadLimit(readLimit)
-	c := &cdpClient{conn: conn, onFrame: onFrame, done: make(chan struct{}), pending: make(map[int]chan cdpResponse)}
+	c := &cdpClient{conn: conn, onFrame: onFrame, done: make(chan struct{}), pending: make(map[int]chan cdpResponse), openRootIDs: make(map[int]struct{})}
 	if onFrame != nil {
 		c.frameQueue = make(chan screencastFrame, 1)
 		go c.forwardVerifiedFrames()
@@ -327,6 +328,9 @@ func (c *cdpClient) handleScreencastFrame(raw json.RawMessage) {
 
 func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool {
 	switch method {
+	case "DOM.documentUpdated":
+		clear(c.openRootIDs)
+		return false
 	case "DOM.shadowRootPushed":
 		// A page can borrow the native attachShadow method from a temporary
 		// frame. A closed root cannot be inspected; an open root needs a new
@@ -334,6 +338,7 @@ func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool
 		var event struct {
 			Root struct {
 				Type string `json:"shadowRootType"`
+				ID   int    `json:"nodeId"`
 			} `json:"root"`
 		}
 		if json.Unmarshal(raw, &event) != nil {
@@ -343,6 +348,12 @@ func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool
 		case "closed":
 			return true
 		case "open":
+			if event.Root.ID != 0 {
+				if _, seen := c.openRootIDs[event.Root.ID]; seen {
+					return false
+				}
+				c.openRootIDs[event.Root.ID] = struct{}{}
+			}
 			c.needsMask.Store(true)
 			return false
 		case "user-agent":
@@ -387,6 +398,24 @@ func (c *cdpClient) forwardVerifiedFrames() {
 			var err error
 			if remask {
 				err = guard.Verify(call)
+				if err == nil {
+					// The triggering screencast image predates the new mask.
+					// Capture a fresh image after verification so an open root
+					// does not leave the viewer waiting for another repaint.
+					var result map[string]any
+					result, err = call("Page.captureScreenshot", map[string]any{"format": "jpeg", "quality": 60})
+					if err == nil {
+						encoded, _ := result["data"].(string)
+						if len(encoded) == 0 || len(encoded) > 8*1024*1024 {
+							err = fmt.Errorf("masked screenshot unavailable")
+						} else {
+							frame.jpeg, err = base64.StdEncoding.DecodeString(encoded)
+							if len(frame.jpeg) == 0 {
+								err = fmt.Errorf("masked screenshot unavailable")
+							}
+						}
+					}
+				}
 			} else {
 				err = guard.Scan(call)
 			}
@@ -396,7 +425,7 @@ func (c *cdpClient) forwardVerifiedFrames() {
 				go c.Close()
 				return
 			}
-			if !remask && !c.unsafeCapture.Load() && !c.needsMask.Load() {
+			if !c.unsafeCapture.Load() && !c.needsMask.Load() {
 				c.onFrame(frame)
 			}
 		}

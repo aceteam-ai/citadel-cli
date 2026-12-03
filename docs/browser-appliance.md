@@ -15,7 +15,8 @@ The mask runs in an isolated browser world so page code cannot replace its DOM
 query methods. An existing closed shadow root or embedded frame refuses capture;
 if a closed root or embedded frame appears during a stream, the stream stops
 before another frame is published. A new open root is masked and its first
-frame is dropped. The node never changes a frame's visibility in the live page. A
+stream image is replaced with a fresh capture after verification. The node
+never changes a frame's visibility in the live page. A
 failed mask installation or verification refuses capture. Masking does not
 change the submitted form value. A page that deliberately paints a value
 outside its input field (for example in a canvas) is outside this field mask's
