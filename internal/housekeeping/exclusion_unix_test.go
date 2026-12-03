@@ -84,7 +84,12 @@ func TestCooperativeLeaseRefusesUnsafeLockStorage(t *testing.T) {
 		make func(string) error
 	}{
 		{"symlink", func(name string) error { return os.Symlink("outside", name) }},
-		{"world-readable", func(name string) error { return os.WriteFile(name, nil, 0644) }},
+		{"world-readable", func(name string) error {
+			if err := os.WriteFile(name, nil, 0600); err != nil {
+				return err
+			}
+			return os.Chmod(name, 0644)
+		}},
 		{"hardlink", func(name string) error {
 			other := filepath.Join(path, "other")
 			if err := os.WriteFile(other, nil, 0600); err != nil {
