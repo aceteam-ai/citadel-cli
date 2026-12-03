@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -228,7 +229,10 @@ func TestAppFailedInstallRemovesPendingRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest := apps.OllamaWebUIManifest(true)
-	runner := appTestRunner{run: func(string, ...string) (string, error) {
+	runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
+		if args[0] == "inspect" {
+			return "Error: No such object: citadel-app-ollama-webui", errors.New("fixture absent")
+		}
 		return "", errors.New("fixture run failure")
 	}}
 	if err := installAppWithRecord(context.Background(), runner, state, manifest, 8103, t.TempDir(), true); err == nil {
@@ -240,6 +244,194 @@ func TestAppFailedInstallRemovesPendingRecord(t *testing.T) {
 	}
 	if _, ok := reloaded.Get("ollama-webui"); ok {
 		t.Fatal("failed install retained pending record")
+	}
+}
+
+func TestAppLaunchErrorKeepsCreatedContainerRecoverable(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	useCmdFixtureHome(t, t.TempDir())
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
+		switch args[0] {
+		case "run":
+			return "", errors.New("synthetic launch interruption")
+		case "inspect":
+			return "running", nil
+		default:
+			t.Fatalf("unexpected command: %v", args)
+			return "", nil
+		}
+	}}
+	err = installAppWithRecord(context.Background(), runner, state, apps.OllamaWebUIManifest(true), 8103, t.TempDir(), true)
+	if err == nil || !strings.Contains(err.Error(), "pending app state remains") {
+		t.Fatalf("launch error lost recovery path: %v", err)
+	}
+	reloaded, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reloaded.Get("ollama-webui"); !ok || got.ContainerID != "" {
+		t.Fatalf("pending record missing: %+v", got)
+	}
+}
+
+func TestAppFinalSaveFailureReportsCleanup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	home := t.TempDir()
+	useCmdFixtureHome(t, home)
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := filepath.Join(home, ".citadel", "apps", "state.json.tmp")
+	removed := false
+	runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
+		switch args[0] {
+		case "run":
+			if err := os.Mkdir(tmpPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+			return strings.Repeat("a", 64), nil
+		case "rm":
+			removed = true
+			return "", nil
+		default:
+			t.Fatalf("unexpected command: %v", args)
+			return "", nil
+		}
+	}}
+	err = installAppWithRecord(context.Background(), runner, state, apps.OllamaWebUIManifest(true), 8103, t.TempDir(), true)
+	if err == nil || !strings.Contains(err.Error(), "pending record remains") || !removed {
+		t.Fatalf("final-save cleanup = %v, removed=%v", err, removed)
+	}
+	reloaded, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reloaded.Get("ollama-webui"); !ok || got.ContainerID != "" {
+		t.Fatalf("pending record not preserved: %+v", got)
+	}
+}
+
+func TestAppFinalSaveFailureReportsFailedRemoval(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	home := t.TempDir()
+	useCmdFixtureHome(t, home)
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := filepath.Join(home, ".citadel", "apps", "state.json.tmp")
+	runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
+		switch args[0] {
+		case "run":
+			if err := os.Mkdir(tmpPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+			return strings.Repeat("a", 64), nil
+		case "rm":
+			return "", errors.New("synthetic removal failure")
+		default:
+			t.Fatalf("unexpected command: %v", args)
+			return "", nil
+		}
+	}}
+	err = installAppWithRecord(context.Background(), runner, state, apps.OllamaWebUIManifest(true), 8103, t.TempDir(), true)
+	if err == nil || !strings.Contains(err.Error(), "container removal failed") || !strings.Contains(err.Error(), "pending record remains") {
+		t.Fatalf("failed removal reported incorrectly: %v", err)
+	}
+	reloaded, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reloaded.Get("ollama-webui"); !ok || got.ContainerID != "" {
+		t.Fatalf("pending record not preserved: %+v", got)
+	}
+}
+
+func TestAppPendingRecoveryCommands(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	for _, command := range []string{"install", "start", "startup", "uninstall"} {
+		t.Run(command, func(t *testing.T) {
+			useCmdFixtureHome(t, t.TempDir())
+			state, err := apps.LoadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest := apps.OllamaWebUIManifest(true)
+			state.Set(apps.InstalledApp{Name: "ollama-webui", Image: manifest.Image, HostPort: 8103, HostNetwork: true})
+			if err := state.Save(); err != nil {
+				t.Fatal(err)
+			}
+			dataDir, _ := apps.AppDataDir("ollama-webui")
+			id := strings.Repeat("b", 64)
+			containerExists := false
+			inspect := fmt.Sprintf(`{"Id":%q,"Config":{"Image":%q,"Env":["OLLAMA_BASE_URL=http://127.0.0.1:11434","HOST=127.0.0.1","PORT=8103"],"Labels":{"ai.aceteam.citadel.webui-pending":"1"}},"State":{"Running":true},"HostConfig":{"NetworkMode":"host","RestartPolicy":{"Name":"unless-stopped"}},"Mounts":[{"Source":%q,"Destination":"/app/backend/data"}]}`, id, manifest.Image, dataDir+"/data")
+			runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
+				switch args[0] {
+				case "info":
+					return "", nil
+				case "inspect":
+					if args[len(args)-1] == "citadel-app-ollama-webui-migration-backup" || !containerExists {
+						return "", errors.New("not found")
+					}
+					if len(args) >= 3 && args[2] == "{{.State.Status}}" {
+						return "running", nil
+					}
+					return inspect, nil
+				case "run":
+					containerExists = true
+					return id, nil
+				case "rm":
+					containerExists = false
+					return "", nil
+				default:
+					t.Fatalf("unexpected command: %v", args)
+					return "", nil
+				}
+			}}
+			oldRunner, oldNative, oldOptIn := appCommandRunner, appNativeOllama, appHostNetwork
+			t.Cleanup(func() { appCommandRunner, appNativeOllama, appHostNetwork = oldRunner, oldNative, oldOptIn })
+			appCommandRunner = func() apps.CommandRunner { return runner }
+			appNativeOllama = func() bool { return true }
+			appHostNetwork = false
+			switch command {
+			case "install":
+				err = runAppInstall(appInstallCmd, []string{"ollama-webui"})
+			case "start":
+				err = runAppStart(appStartCmd, []string{"ollama-webui"})
+			case "startup":
+				reconcileInstalledWebUI(context.Background())
+			case "uninstall":
+				err = runAppUninstall(appUninstallCmd, []string{"ollama-webui"})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			reloaded, err := apps.LoadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := reloaded.Get("ollama-webui")
+			if command == "uninstall" {
+				if ok {
+					t.Fatalf("uninstall retained pending record: %+v", got)
+				}
+			} else if !ok || got.ContainerID != id[:12] || !containerExists {
+				t.Fatalf("recovery incomplete: %+v, exists=%v", got, containerExists)
+			}
+		})
 	}
 }
 

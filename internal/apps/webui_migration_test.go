@@ -49,6 +49,69 @@ func hostWebUIInspect(id, dataDir string) string {
 	return `{"Id":"` + id + `","Config":{"Image":"ghcr.io/open-webui/open-webui:main","Env":["OLLAMA_BASE_URL=http://127.0.0.1:11434","HOST=127.0.0.1","PORT=8103"],"Labels":{"ai.aceteam.citadel.webui-migration":"1"}},"State":{"Running":true},"HostConfig":{"NetworkMode":"host","RestartPolicy":{"Name":"unless-stopped"}},"Mounts":[{"Source":"` + dataDir + `/data","Destination":"/app/backend/data"}]}`
 }
 
+func pendingWebUIState(t *testing.T) *State {
+	t.Helper()
+	state := webUIState(t, strings.Repeat("a", 64))
+	state.Set(InstalledApp{Name: webUIName, Image: OllamaWebUIManifest(true).Image, HostPort: 8103, HostNetwork: true})
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func TestRecoverPendingWebUI(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	for _, existing := range []bool{false, true} {
+		t.Run(map[bool]string{false: "before_run", true: "after_run"}[existing], func(t *testing.T) {
+			state := pendingWebUIState(t)
+			dataDir, _ := AppDataDir(webUIName)
+			id := strings.Repeat("b", 64)
+			steps := []migrationStep{{"docker inspect --format {{json .}} citadel-app-ollama-webui", "", errors.New("not found")}}
+			if existing {
+				inspected := strings.Replace(hostWebUIInspect(id, dataDir), webUIMigrationLabel, webUIPendingLabel, 1)
+				steps[0] = migrationStep{"docker inspect --format {{json .}} citadel-app-ollama-webui", inspected, nil}
+			} else {
+				steps = append(steps, migrationStep{"docker run -d", id, nil})
+			}
+			runner := &migrationRunner{t: t, steps: steps}
+			if err := RecoverPendingWebUI(context.Background(), runner, state); err != nil {
+				t.Fatal(err)
+			}
+			if len(runner.steps) != 0 {
+				t.Fatalf("unconsumed commands: %+v", runner.steps)
+			}
+			got, _ := state.Get(webUIName)
+			if got.ContainerID != id[:12] {
+				t.Fatalf("recovered ID = %q", got.ContainerID)
+			}
+			if !existing && !strings.Contains(runner.calls[1], webUIPendingLabel+"=1") {
+				t.Fatal("fresh container lacks recovery label")
+			}
+		})
+	}
+}
+
+func TestRecoverPendingWebUIRefusesUnknownContainer(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	state := pendingWebUIState(t)
+	dataDir, _ := AppDataDir(webUIName)
+	runner := &migrationRunner{t: t, steps: []migrationStep{{
+		"docker inspect --format {{json .}} citadel-app-ollama-webui",
+		hostWebUIInspect(strings.Repeat("b", 64), dataDir), nil,
+	}}}
+	err := RecoverPendingWebUI(context.Background(), runner, state)
+	if err == nil || !strings.Contains(err.Error(), "citadel app uninstall ollama-webui") {
+		t.Fatalf("unknown container accepted: %v", err)
+	}
+	if got, _ := state.Get(webUIName); got.ContainerID != "" {
+		t.Fatalf("unknown container adopted: %+v", got)
+	}
+}
+
 func peerInspect() string {
 	return `{"Config":{"Labels":{"com.docker.compose.project":"example"}},"State":{"Running":true},"NetworkSettings":{"Networks":{"example_default":{}}}}`
 }

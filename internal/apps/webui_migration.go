@@ -10,6 +10,81 @@ import (
 
 const webUIName = "ollama-webui"
 const webUIMigrationLabel = "ai.aceteam.citadel.webui-migration"
+const webUIPendingLabel = "ai.aceteam.citadel.webui-pending"
+
+// PendingWebUIManifest marks a fresh host-network install so an interrupted
+// docker run can only be adopted after its settings are checked.
+func PendingWebUIManifest() AppManifest {
+	manifest := OllamaWebUIManifest(true)
+	manifest.Labels = map[string]string{webUIPendingLabel: "1"}
+	return manifest
+}
+
+func pendingWebUIRecoveryError() error {
+	return fmt.Errorf("web UI installation needs manual recovery; run citadel app uninstall ollama-webui")
+}
+
+func inspectPendingWebUI(ctx context.Context, runner CommandRunner) (webUIContainer, bool, error) {
+	output, err := runner.Run(ctx, "docker", "inspect", "--format", "{{json .}}", ContainerName(webUIName))
+	if err != nil {
+		lower := strings.ToLower(output + " " + err.Error())
+		if strings.Contains(lower, "no such object") || strings.Contains(lower, "no such container") || strings.Contains(lower, "not found") {
+			return webUIContainer{}, false, nil
+		}
+		return webUIContainer{}, false, fmt.Errorf("could not inspect pending web UI container")
+	}
+	var current webUIContainer
+	if json.Unmarshal([]byte(output), &current) != nil || current.ID == "" {
+		return webUIContainer{}, false, fmt.Errorf("could not inspect pending web UI container")
+	}
+	return current, true, nil
+}
+
+// RecoverPendingWebUI completes a recorded fresh install after interruption.
+// An existing container is adopted only when its label and full host shape
+// match the pending record. Other containers are never changed here.
+func RecoverPendingWebUI(ctx context.Context, runner CommandRunner, state *State) error {
+	installed, ok := state.Get(webUIName)
+	if !ok || installed.ContainerID != "" {
+		return nil
+	}
+	if !installed.HostNetwork || runtime.GOOS != "linux" {
+		return pendingWebUIRecoveryError()
+	}
+	dataDir, err := AppDataDir(webUIName)
+	if err != nil {
+		return err
+	}
+	current, exists, err := inspectPendingWebUI(ctx, runner)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if current.Config.Labels[webUIPendingLabel] != "1" ||
+			current.Config.Image != installed.Image ||
+			len(current.ID) < 12 || !hostWebUIShape(current, installed, dataDir) {
+			return pendingWebUIRecoveryError()
+		}
+		installed.ContainerID = current.ID[:12]
+	} else {
+		manifest := PendingWebUIManifest()
+		if installed.Image != manifest.Image || installed.HostPort <= 0 {
+			return pendingWebUIRecoveryError()
+		}
+		id, err := Install(ctx, runner, manifest, installed.HostPort, dataDir)
+		if err != nil {
+			return fmt.Errorf("could not resume web UI installation: %w", err)
+		}
+		installed.ContainerID = id
+	}
+	state.Set(installed)
+	if err := state.Save(); err != nil {
+		installed.ContainerID = ""
+		state.Set(installed)
+		return fmt.Errorf("could not save recovered web UI: %w", err)
+	}
+	return nil
+}
 
 type webUIPortBinding struct {
 	HostIP   string `json:"HostIp"`
