@@ -34,7 +34,7 @@ class InstallSignatureTests(unittest.TestCase):
             pem_b64,
         ).replace("acc280898c1b8791", key_id)
         self.helper = self.root / "helper.sh"
-        self.helper.write_text(source)
+        self.helper.write_bytes(source.encode())
         self.key = key
         self.key_id = key_id
         self.public = public[-32:]
@@ -43,7 +43,7 @@ class InstallSignatureTests(unittest.TestCase):
         self.write_signed_manifest()
 
     def write_signed_manifest(self, name=ARCHIVE):
-        self.checksums.write_text(hashlib.sha256(b"archive").hexdigest() + "  " + name + "\n")
+        self.checksums.write_bytes((hashlib.sha256(b"archive").hexdigest() + "  " + name + "\n").encode())
         sig = self.root / "signature"
         run("openssl", "pkeyutl", "-sign", "-inkey", str(self.key), "-rawin",
             "-in", str(self.checksums), "-out", str(sig))
@@ -53,6 +53,8 @@ class InstallSignatureTests(unittest.TestCase):
         self.sig.write_text(json.dumps(envelope, separators=(",", ":")) + "\n")
 
     def verify(self):
+        if os.name == "nt":
+            self.skipTest("Bash installer verification runs on POSIX CI")
         return subprocess.run(
             ["bash", "-c", 'source "$1"; verify_release_manifest "$2" v1.2.3 "$3"',
              "bash", str(self.helper), str(self.root), ARCHIVE],
@@ -84,12 +86,16 @@ class InstallSignatureTests(unittest.TestCase):
         self.assertEqual(result.stdout, hashlib.sha256(b"archive").hexdigest())
 
     def test_openssl_capability_probe_accepts_rfc_vector(self):
+        if os.name == "nt":
+            self.skipTest("Bash installer verification runs on POSIX CI")
         result = subprocess.run(
             ["bash", "-c", 'source "$1"; openssl_ed25519_capable "$2"',
              "bash", str(self.helper), str(self.root)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_macos_identity_and_notarization_gate(self):
+        if os.name == "nt":
+            self.skipTest("macOS identity stub runs on POSIX CI")
         binary = self.root / "citadel"
         binary.write_bytes(b"synthetic")
         script = '''
@@ -126,14 +132,14 @@ verify_darwin_binary "$2"
         self.sig.unlink()
         self.assertNotEqual(self.verify().returncode, 0)
         self.write_signed_manifest()
-        self.checksums.write_text(hashlib.sha256(b"other").hexdigest() + "  " + ARCHIVE + "\n")
+        self.checksums.write_bytes((hashlib.sha256(b"other").hexdigest() + "  " + ARCHIVE + "\n").encode())
         self.assertNotEqual(self.verify().returncode, 0)
 
     def test_signed_manifest_is_bound_to_release_and_archive(self):
         self.write_signed_manifest("citadel_v9.9.9_linux_amd64.tar.gz")
         self.assertNotEqual(self.verify().returncode, 0)
         self.write_signed_manifest(ARCHIVE)
-        self.checksums.write_text(self.checksums.read_text() * 2)
+        self.checksums.write_bytes(self.checksums.read_bytes() * 2)
         self.assertNotEqual(self.verify().returncode, 0)
 
     def test_wrong_key_unknown_id_and_malformed_envelope_refuse(self):
@@ -195,7 +201,7 @@ try {
         self.sig.write_text(self.sig.read_text().rstrip()[:-1] + ',"extra":1}\n')
         self.assertNotEqual(self.verify_powershell().returncode, 0)
         self.write_signed_manifest()
-        self.checksums.write_text(hashlib.sha256(b"other").hexdigest() + "  " + ARCHIVE + "\n")
+        self.checksums.write_bytes((hashlib.sha256(b"other").hexdigest() + "  " + ARCHIVE + "\n").encode())
         self.assertNotEqual(self.verify_powershell().returncode, 0)
         self.write_signed_manifest()
         other = self.root / "other-powershell.pem"
