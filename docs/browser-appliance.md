@@ -8,12 +8,17 @@ dead-letter records. In direct-Redis mode, it deletes the original stream
 entry after terminal acknowledgement. API and WebSocket delivery modes retain
 the original stream entry until the server trims it; those paths need a server
 retention change. A pending retry still needs its original delivery payload.
-The node masks text entry fields before publishing a screenshot or browser
+The node masks every text entry field before publishing a screenshot or browser
 stream frame, including password and code inputs without autocomplete hints.
-An existing closed shadow root or embedded frame refuses capture; roots created
-after the mask is installed are observed, and later frames are hidden. A failed
-mask installation refuses capture. The
-masking does not change the submitted form value.
+This broad rule also hides search, chat and editor text from the live viewer.
+The mask runs in an isolated browser world so page code cannot replace its DOM
+query methods. An existing closed shadow root or embedded frame refuses capture;
+if one appears during a stream, the stream stops before another frame is
+published. The node never changes a frame's visibility in the live page. A
+failed mask installation or verification refuses capture. Masking does not
+change the submitted form value. A page that deliberately paints a value
+outside its input field (for example in a canvas) is outside this field mask's
+scope; cross-origin frames and closed shadow roots are not inspected.
 
 On upgrade, rotate pre-upgrade node logs and dead-letter records under the
 operator's retention policy: older versions may have retained typed text.

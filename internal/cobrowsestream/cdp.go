@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cdpdiscovery"
@@ -61,9 +62,11 @@ type cdpClient struct {
 	pendingMu sync.Mutex
 	pending   map[int]chan cdpResponse
 
-	// onFrame is invoked from the read loop for every screencast frame. It must
-	// not block for long (it feeds the coalescing single-slot holder).
-	onFrame func(screencastFrame)
+	// onFrame is invoked only after the frame worker verifies the captured DOM.
+	// It must not block for long (it feeds the coalescing single-slot holder).
+	onFrame       func(screencastFrame)
+	frameQueue    chan screencastFrame
+	unsafeCapture atomic.Bool
 
 	// metaMu guards CSS viewport dimensions used by the input path. A
 	// screencast event or the idle-page fallback supplies them.
@@ -157,6 +160,10 @@ func dialCDPURL(wsURL string, onFrame func(screencastFrame), readLimit int64) (*
 	}
 	conn.SetReadLimit(readLimit)
 	c := &cdpClient{conn: conn, onFrame: onFrame, done: make(chan struct{}), pending: make(map[int]chan cdpResponse)}
+	if onFrame != nil {
+		c.frameQueue = make(chan screencastFrame, 1)
+		go c.forwardVerifiedFrames()
+	}
 	go c.readLoop()
 	return c, nil
 }
@@ -224,10 +231,10 @@ func (c *cdpClient) command(ctx context.Context, method string, params map[strin
 	}
 }
 
-// readLoop dispatches CDP messages until the conn closes. Events (no id) are
-// routed by method; the only one we act on is Page.screencastFrame, which we ACK
-// immediately (so Chrome keeps producing) and hand to onFrame. Responses to our
-// own sends are drained and ignored.
+// readLoop dispatches CDP messages until the conn closes. It acknowledges
+// screencast frames immediately, queues them for verification, and closes the
+// stream when the DOM reports content the mask cannot inspect. Responses to
+// our own sends are routed to their waiting command calls.
 func (c *cdpClient) readLoop() {
 	defer close(c.done)
 	for {
@@ -259,6 +266,11 @@ func (c *cdpClient) readLoop() {
 			}
 			continue
 		}
+		if c.captureBecameUnsafe(msg.Method, msg.Params) {
+			c.unsafeCapture.Store(true)
+			go c.Close()
+			continue
+		}
 		if msg.Method != "Page.screencastFrame" {
 			continue // event we ignore
 		}
@@ -267,7 +279,7 @@ func (c *cdpClient) readLoop() {
 }
 
 // handleScreencastFrame decodes one frame, ACKs it right away, records its
-// device dimensions for input mapping, and forwards it to onFrame.
+// device dimensions for input mapping, and queues it for verification.
 func (c *cdpClient) handleScreencastFrame(raw json.RawMessage) {
 	var ev struct {
 		Data      string `json:"data"`
@@ -297,12 +309,71 @@ func (c *cdpClient) handleScreencastFrame(raw json.RawMessage) {
 	if err != nil || len(img) == 0 {
 		return
 	}
-	if c.onFrame != nil {
-		c.onFrame(screencastFrame{
+	if c.frameQueue != nil && !c.unsafeCapture.Load() {
+		frame := screencastFrame{
 			jpeg:         img,
 			deviceWidth:  ev.Metadata.DeviceWidth,
 			deviceHeight: ev.Metadata.DeviceHeight,
-		})
+		}
+		// Verification runs off the CDP read loop, which must keep processing
+		// command responses. Keep at most one unverified image in memory.
+		select {
+		case c.frameQueue <- frame:
+		default:
+		}
+	}
+}
+
+func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool {
+	switch method {
+	case "DOM.shadowRootPushed":
+		// A page can borrow the native attachShadow method from a temporary
+		// frame, bypassing any page-world hook. Refuse all new roots until a
+		// new viewer connection verifies the document again.
+		return true
+	case "DOM.childNodeInserted":
+		var event struct {
+			Node struct {
+				NodeName string `json:"nodeName"`
+			} `json:"node"`
+		}
+		if json.Unmarshal(raw, &event) == nil {
+			return cobrowsemask.IsEmbeddedContent(event.Node.NodeName)
+		}
+	}
+	return false
+}
+
+func (c *cdpClient) forwardVerifiedFrames() {
+	for {
+		select {
+		case <-c.done:
+			return
+		case frame := <-c.frameQueue:
+			if c.unsafeCapture.Load() {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			c.maskMu.Lock()
+			guard := c.maskGuard
+			c.maskMu.Unlock()
+			if guard == nil {
+				cancel()
+				continue
+			}
+			err := guard.Scan(func(method string, params map[string]any) (map[string]any, error) {
+				return c.command(ctx, method, params)
+			})
+			cancel()
+			if err != nil {
+				c.unsafeCapture.Store(true)
+				go c.Close()
+				return
+			}
+			if !c.unsafeCapture.Load() {
+				c.onFrame(frame)
+			}
+		}
 	}
 }
 

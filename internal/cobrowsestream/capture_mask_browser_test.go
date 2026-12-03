@@ -58,9 +58,8 @@ func maskBrowserSession(t *testing.T, body string, onFrame func(screencastFrame)
 	return cdp, func() { cdp.Close(); _ = m.StopAll(); page.Close() }
 }
 
-// A real browser proves the main-world hook reaches late open and closed
-// roots, and that an unannotated code field and a type change are masked
-// before the screencast can emit a frame.
+// A real browser proves an unannotated code field and a type change are
+// masked before the screencast can emit a frame.
 func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
 		t.Skip("real browser test")
@@ -80,16 +79,10 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	expression := `(() => {
-      const open = document.createElement('div'); document.body.append(open);
-      const openRoot = open.attachShadow({mode:'open'});
-      openRoot.innerHTML = '<input id="late" value="112233">';
-      const closed = document.createElement('div'); document.body.append(closed);
-      const closedRoot = closed.attachShadow({mode:'closed'});
-      closedRoot.innerHTML = '<input id="late-closed" value="445566">';
+      const late = document.createElement('input'); late.value = '112233'; document.body.append(late);
       document.querySelector('#switch').type = 'text';
       return new Promise(resolve => requestAnimationFrame(() => resolve(JSON.stringify([
-        document.querySelector('#code'), document.querySelector('#switch'),
-        openRoot.querySelector('#late'), closedRoot.querySelector('#late-closed')
+        document.querySelector('#code'), document.querySelector('#switch'), late
       ].map(x => getComputedStyle(x).webkitTextFillColor)))));
     })()`
 	res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{"expression": expression, "awaitPromise": true, "returnByValue": true})
@@ -99,7 +92,7 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 	inner, _ := res["result"].(map[string]any)
 	value, _ := inner["value"].(string)
 	var colors []string
-	if err := json.Unmarshal([]byte(value), &colors); err != nil || len(colors) != 4 {
+	if err := json.Unmarshal([]byte(value), &colors); err != nil || len(colors) != 3 {
 		t.Fatalf("mask styles unavailable: %q, %v; CDP result: %v", value, err, res)
 	}
 	for _, color := range colors {
@@ -142,12 +135,52 @@ func TestCaptureMaskRefusesExistingClosedRootInRealBrowser(t *testing.T) {
 	}
 }
 
+func TestCaptureMaskRefusesEmbeddedFramesWithoutHidingThemInRealBrowser(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("real browser test")
+	}
+	otherOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, "<!doctype html><p>synthetic frame</p>")
+	}))
+	defer otherOrigin.Close()
+	for _, fixture := range []struct{ name, body string }{
+		{"same origin", `<!doctype html><body><iframe srcdoc="<p>synthetic frame</p>"></iframe>`},
+		{"other origin", `<!doctype html><body><iframe src="` + otherOrigin.URL + `"></iframe>`},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			cdp, done := maskBrowserSession(t, fixture.body, nil)
+			defer done()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, err := cdp.captureFirstFrame(ctx, 60); err == nil {
+				t.Fatal("embedded frame was captured")
+			}
+			res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+				"expression":    "getComputedStyle(document.querySelector('iframe')).visibility",
+				"returnByValue": true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, _ := res["result"].(map[string]any)
+			if result["value"] != "visible" {
+				t.Fatalf("capture changed frame visibility: %v", result["value"])
+			}
+		})
+	}
+}
+
 func TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser(t *testing.T) {
 	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
 		t.Skip("real browser test")
 	}
 	frames := make(chan screencastFrame, 8)
-	cdp, done := maskBrowserSession(t, `<!doctype html><body><script>Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true})</script><style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input id="code" value="SYNTHETIC-CODE">`,
+	cdp, done := maskBrowserSession(t, `<!doctype html><body><script>
+      Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true});
+      Document.prototype.querySelectorAll = () => [];
+      Element.prototype.querySelectorAll = () => [];
+      CSSStyleDeclaration.prototype.setProperty = () => {};
+    </script><style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input id="code" value="SYNTHETIC-CODE">`,
 		func(frame screencastFrame) {
 			select {
 			case frames <- frame:
@@ -165,26 +198,6 @@ func TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser(t *testing.T)
 	defer done()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	redBluePixels := func(jpegBytes []byte) (int, int) {
-		t.Helper()
-		img, err := jpeg.Decode(bytes.NewReader(jpegBytes))
-		if err != nil {
-			t.Fatal(err)
-		}
-		red, blue := 0, 0
-		for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y++ {
-			for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {
-				r, g, b, _ := img.At(x, y).RGBA()
-				if r > 0xb000 && g < 0x6000 && b < 0x6000 {
-					red++
-				}
-				if b > 0xb000 && r < 0x6000 && g < 0x6000 {
-					blue++
-				}
-			}
-		}
-		return red, blue
-	}
 	raw, err := cdp.command(ctx, "Page.captureScreenshot", map[string]any{"format": "jpeg"})
 	if err != nil {
 		t.Fatal(err)
@@ -193,7 +206,7 @@ func TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if red, _ := redBluePixels(rawJPEG); red == 0 {
+	if red, _ := redBluePixels(t, rawJPEG); red == 0 {
 		t.Fatal("unmasked synthetic field is not visible")
 	}
 	if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
@@ -207,14 +220,10 @@ func TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser(t *testing.T)
 		}
 	}
 drained:
-	// The stream stays open. A forged marker must not stop its live observer
-	// or the hook that masks shadow roots created after capture starts.
+	// The stream stays open. A forged marker must not stop its live observer.
 	expression := `(() => {
-      document.querySelector('#code').style.setProperty('-webkit-text-fill-color', 'red', 'important');
-      const openHost = document.createElement('div'); document.body.append(openHost);
-      openHost.attachShadow({mode:'open'}).innerHTML = '<style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input value="SYNTHETIC-OPEN">';
-      const closedHost = document.createElement('div'); document.body.append(closedHost);
-      closedHost.attachShadow({mode:'closed'}).innerHTML = '<style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input value="SYNTHETIC-CLOSED">';
+      document.querySelector('#code').setAttribute('style', '-webkit-text-fill-color:red!important');
+      const late = document.createElement('input'); late.value = 'SYNTHETIC-LATE'; document.body.append(late);
       const marker = document.createElement('div');
       marker.style.cssText = 'position:fixed;top:0;right:0;width:120px;height:120px;background:blue';
       document.body.append(marker);
@@ -225,7 +234,7 @@ drained:
 	for {
 		select {
 		case frame := <-frames:
-			red, blue := redBluePixels(frame.jpeg)
+			red, blue := redBluePixels(t, frame.jpeg)
 			if blue < 100 {
 				continue // a frame from before the mutation
 			}
@@ -237,4 +246,83 @@ drained:
 			t.Fatal("screencast did not emit a frame after the field mutation")
 		}
 	}
+}
+
+// The page borrows a native method from a temporary same-origin frame, then
+// removes that frame before attachment. A closed root created with that method
+// must stop the stream instead of publishing its unmasked pixels.
+func TestCaptureMaskRefusesLateForeignClosedRootInRealBrowser(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("real browser test")
+	}
+	frames := make(chan screencastFrame, 8)
+	cdp, done := maskBrowserSession(t, `<!doctype html><body><script>
+      const frame = document.createElement('iframe'); document.body.append(frame);
+      window.rawAttach = frame.contentWindow.Element.prototype.attachShadow;
+      frame.remove();
+    </script>`, func(frame screencastFrame) {
+		select {
+		case frames <- frame:
+		default:
+		}
+	})
+	defer done()
+	if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case <-frames:
+		default:
+			goto drained
+		}
+	}
+drained:
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{"expression": `setTimeout(() => {
+      const host = document.createElement('div'); document.body.append(host);
+      const root = window.rawAttach.call(host, {mode:'closed'});
+      root.innerHTML = '<style>input{font:64px Arial;color:red;width:760px;height:90px}</style><input value="SYNTHETIC-SECRET">';
+    }, 0)`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cdp.Done():
+	case <-ctx.Done():
+		t.Fatal("stream continued after an unverified closed root appeared")
+	}
+	for {
+		select {
+		case frame := <-frames:
+			red, _ := redBluePixels(t, frame.jpeg)
+			if red != 0 {
+				t.Fatalf("stream published %d synthetic secret pixels", red)
+			}
+		default:
+			return
+		}
+	}
+}
+
+func redBluePixels(t *testing.T, jpegBytes []byte) (int, int) {
+	t.Helper()
+	img, err := jpeg.Decode(bytes.NewReader(jpegBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	red, blue := 0, 0
+	for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y++ {
+		for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {
+			r, g, b, _ := img.At(x, y).RGBA()
+			if r > 0xb000 && g < 0x6000 && b < 0x6000 {
+				red++
+			}
+			if b > 0xb000 && r < 0x6000 && g < 0x6000 {
+				blue++
+			}
+		}
+	}
+	return red, blue
 }

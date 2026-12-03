@@ -12,17 +12,14 @@ import (
 
 // Script runs in each new document and in the current document. It keeps the
 // control visible but makes its value invisible, including ordinary code
-// fields without autocomplete hints, late shadow roots, and type changes.
+// fields without autocomplete hints and type changes. Inaccessible or newly
+// attached shadow roots are refused by the CDP capture guard.
 const Script = `(() => {
-  const selector = 'input, textarea, [contenteditable], iframe, frame';
+  const selector = 'input, textarea, [contenteditable]';
   const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
   const observed = new WeakSet();
   const mask = (root, observeRoots = true) => {
     for (const field of root.querySelectorAll(selector)) {
-      if (field.localName === 'iframe' || field.localName === 'frame') {
-        field.style.setProperty('visibility', 'hidden', 'important');
-        continue; // Cross-origin child targets cannot be verified here.
-      }
       if (field.localName === 'input' && nonTextTypes.has(field.type.toLowerCase())) continue;
       if (field.hasAttribute('contenteditable') && field.getAttribute('contenteditable') === 'false') continue;
       const style = field.style;
@@ -52,18 +49,15 @@ const Script = `(() => {
       attributeFilter: ['type', 'autocomplete', 'style', 'contenteditable']});
     mask(root);
   };
-  // This marker lives in the page's world. It may prevent duplicate observers,
-  // but it must never skip masking the document that is about to be captured.
+  // This marker lives in the isolated world. It prevents duplicate observers,
+  // while every capture still rescans the current document.
   if (window.__citadelCaptureMaskInstalled) {
     mask(document, false);
     return;
   }
-  const attachShadow = Element.prototype.attachShadow;
-  Element.prototype.attachShadow = function(init) {
-    const root = attachShadow.call(this, init);
-    watch(root); // includes closed roots created after installation
-    return root;
-  };
+  // This runs in an isolated world: page scripts cannot replace our DOM
+  // methods or MutationObserver. New shadow roots are checked by CDP before
+  // any screencast frame is published; inaccessible roots refuse capture.
   watch(document);
   Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true});
 })()`
@@ -133,8 +127,7 @@ func Install(call Command) (*Guard, error) {
 		return nil, err
 	}
 	registration, err := call("Page.addScriptToEvaluateOnNewDocument", map[string]any{
-		// Main world is required to intercept page-created closed shadow roots.
-		"source": guard.script, "runImmediately": true,
+		"source": guard.script, "runImmediately": true, "worldName": "citadel-capture-mask",
 	})
 	if err != nil {
 		return nil, fmt.Errorf("capture mask unavailable: %w", err)
@@ -151,13 +144,37 @@ func Install(call Command) (*Guard, error) {
 // Verify checks the current document before each capture without registering
 // another new-document script or document-wide observer on the CDP session.
 func (guard *Guard) Verify(call Command) error {
-	result, err := call("Runtime.evaluate", map[string]any{"expression": guard.script, "returnByValue": true})
+	frameTree, err := call("Page.getFrameTree", nil)
+	if err != nil {
+		return fmt.Errorf("capture mask unavailable")
+	}
+	tree, _ := frameTree["frameTree"].(map[string]any)
+	frame, _ := tree["frame"].(map[string]any)
+	frameID, _ := frame["id"].(string)
+	if frameID == "" {
+		return fmt.Errorf("capture mask unavailable")
+	}
+	world, err := call("Page.createIsolatedWorld", map[string]any{"frameId": frameID, "worldName": "citadel-capture-mask"})
+	if err != nil {
+		return fmt.Errorf("capture mask unavailable")
+	}
+	contextID, ok := world["executionContextId"]
+	if !ok {
+		return fmt.Errorf("capture mask unavailable")
+	}
+	result, err := call("Runtime.evaluate", map[string]any{"expression": guard.script, "returnByValue": true, "contextId": contextID})
 	if err != nil || result["exceptionDetails"] != nil || result["result"] == nil {
 		return fmt.Errorf("capture mask unavailable")
 	}
-	// A closed root that already existed before injection cannot be reached
-	// from page JS. CDP can see it with pierce=true; refuse the capture rather
-	// than publishing an image whose fields we cannot verify were masked.
+	return guard.Scan(call)
+}
+
+// Scan refuses embedded content that the isolated-world mask cannot inspect.
+// Screencast callers run it after each frame is captured and before forwarding.
+func (guard *Guard) Scan(call Command) error {
+	// A closed root cannot be reached from the isolated world. CDP can see it
+	// with pierce=true; refuse the capture rather than publishing an image
+	// whose fields we cannot verify were masked.
 	dom, err := call("DOM.getDocument", map[string]any{"depth": -1, "pierce": true})
 	if err != nil || !captureTreeSafe(dom) {
 		return fmt.Errorf("capture mask unavailable: unverified embedded content")
@@ -177,7 +194,7 @@ func captureTreeSafe(dom map[string]any) bool {
 		if node["shadowRootType"] == "closed" {
 			return false
 		}
-		if node["nodeName"] == "IFRAME" || node["nodeName"] == "FRAME" {
+		if IsEmbeddedContent(node["nodeName"]) {
 			return false
 		}
 		for _, field := range []string{"children", "shadowRoots", "pseudoElements"} {
@@ -196,4 +213,15 @@ func captureTreeSafe(dom map[string]any) bool {
 		}
 	}
 	return true
+}
+
+// IsEmbeddedContent reports DOM nodes whose pixels can come from a document
+// outside the isolated-world mask's reach.
+func IsEmbeddedContent(name any) bool {
+	switch name {
+	case "IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME":
+		return true
+	default:
+		return false
+	}
 }

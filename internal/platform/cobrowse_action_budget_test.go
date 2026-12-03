@@ -134,6 +134,9 @@ func startLatencyCDP(t *testing.T, mutate func(*latencyCDP)) *latencyCDP {
 			if msg.Method == "Page.addScriptToEvaluateOnNewDocument" {
 				result = map[string]any{"identifier": "synthetic"}
 			}
+			if msg.Method == "Page.createIsolatedWorld" {
+				result = map[string]any{"executionContextId": 7}
+			}
 			if msg.Method == "DOM.getDocument" {
 				result = map[string]any{"root": map[string]any{"nodeName": "#document"}}
 			}

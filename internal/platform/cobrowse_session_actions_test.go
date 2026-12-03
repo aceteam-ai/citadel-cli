@@ -467,6 +467,8 @@ func (f *fakeCDPServer) respond(method string, params map[string]any) map[string
 		return map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}
 	case "Page.addScriptToEvaluateOnNewDocument":
 		return map[string]any{"identifier": "synthetic"}
+	case "Page.createIsolatedWorld":
+		return map[string]any{"executionContextId": 7}
 	case "DOM.getDocument":
 		return map[string]any{"root": map[string]any{"nodeName": "#document"}}
 	case "Runtime.evaluate":

@@ -33,15 +33,17 @@ type fakeChrome struct {
 	cssViewportHeight float64
 	jpeg              []byte // raw bytes each frame carries (base64 on the wire)
 
-	mu            sync.Mutex
-	acks          int
-	mouse         []map[string]any
-	keys          []map[string]any
-	pastes        []string
-	conns         []*websocket.Conn
-	started       bool
-	methods       []string
-	evaluateValue func(string) any
+	mu               sync.Mutex
+	acks             int
+	mouse            []map[string]any
+	keys             []map[string]any
+	pastes           []string
+	conns            []*websocket.Conn
+	started          bool
+	methods          []string
+	evaluateValue    func(string) any
+	startEventMethod string
+	startEventParams map[string]any
 
 	// connReg is signaled once per accepted CDP conn, AFTER it has been appended
 	// to conns. dialCDP returns to the test the instant the client sees the 101
@@ -163,13 +165,20 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}})
 		case "Page.addScriptToEvaluateOnNewDocument":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
+		case "Page.createIsolatedWorld":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"executionContextId": 7}})
 		case "DOM.getDocument":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"root": map[string]any{"nodeName": "#document"}}})
 		case "Page.startScreencast":
 			f.mu.Lock()
 			f.started = true
 			total := f.totalFrames
+			eventMethod, eventParams := f.startEventMethod, f.startEventParams
 			f.mu.Unlock()
+			if eventMethod != "" {
+				_ = conn.WriteJSON(map[string]any{"method": eventMethod, "params": eventParams})
+				f.sendFrame(conn, 1)
+			}
 			if total > 0 {
 				f.sendFrame(conn, 1)
 			}
@@ -293,6 +302,44 @@ func (f *fakeChrome) sendFrame(conn *websocket.Conn, seq int) {
 		},
 	}
 	_ = conn.WriteJSON(ev)
+}
+
+func TestCDPScreencastStopsOnUnverifiedContent(t *testing.T) {
+	for _, event := range []struct {
+		name   string
+		method string
+		params map[string]any
+	}{
+		{"closed root", "DOM.shadowRootPushed", map[string]any{"root": map[string]any{"shadowRootType": "closed"}}},
+		{"late frame", "DOM.childNodeInserted", map[string]any{"node": map[string]any{"nodeName": "IFRAME"}}},
+	} {
+		t.Run(event.name, func(t *testing.T) {
+			f := newFakeChrome()
+			f.totalFrames = 0
+			f.startEventMethod, f.startEventParams = event.method, event.params
+			defer f.close()
+			withFakeCDP(t, f)
+			frames := make(chan screencastFrame, 1)
+			cdp, err := dialCDP(9222, func(frame screencastFrame) { frames <- frame })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cdp.Close()
+			if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-cdp.Done():
+			case <-time.After(time.Second):
+				t.Fatal("capture continued after unverified content")
+			}
+			select {
+			case <-frames:
+				t.Fatal("unverified frame was forwarded")
+			default:
+			}
+		})
+	}
 }
 
 // waitConnRegistered blocks until the server handler has accepted and appended
@@ -855,17 +902,29 @@ func TestCDPRawUncompressedUpgradePositiveCounterpart(t *testing.T) {
 		t.Fatalf("raw valid uncompressed upgrade failed: %v", err)
 	}
 	t.Cleanup(client.Close)
-	select {
-	case frame := <-frames:
-		if string(frame.jpeg) != "x" {
-			t.Fatalf("raw fixture frame = %q", frame.jpeg)
+	// The transport must receive and ACK this pre-start frame, but it has no
+	// capture guard yet and must not publish the image.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		client.metaMu.Lock()
+		seen := client.lastW > 0
+		client.metaMu.Unlock()
+		if seen {
+			break
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("raw positive fixture never reached frame callback")
+		if time.Now().After(deadline) {
+			t.Fatal("raw positive fixture frame was not decoded")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	client.Close()
 	report := requireRawCDPTransportClosed(t, reports)
 	if report.receivedBytes == 0 {
 		t.Fatal("raw positive fixture never observed the screencast ACK")
+	}
+	select {
+	case <-frames:
+		t.Fatal("pre-mask frame reached the viewer")
+	default:
 	}
 }

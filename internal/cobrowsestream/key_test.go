@@ -50,6 +50,10 @@ func TestKeyParamsEnterIsARealKeyPress(t *testing.T) {
 func TestViewerEnterInRealBrowser(t *testing.T) {
 	t.Run("enter submits", runViewerEnterInRealBrowser)
 	t.Run("capture mask stays live", TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser)
+	t.Run("capture mask handles late fields", TestCaptureMaskLateFieldsInRealBrowser)
+	t.Run("capture refuses existing closed root", TestCaptureMaskRefusesExistingClosedRootInRealBrowser)
+	t.Run("capture refuses foreign closed root", TestCaptureMaskRefusesLateForeignClosedRootInRealBrowser)
+	t.Run("capture refuses embedded frames", TestCaptureMaskRefusesEmbeddedFramesWithoutHidingThemInRealBrowser)
 }
 
 // Enter through the stream's CDP key path submits the focused form.

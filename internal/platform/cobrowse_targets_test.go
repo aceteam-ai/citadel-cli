@@ -150,6 +150,9 @@ func newFakeDevTools(t *testing.T) *fakeDevTools {
 			if msg.Method == "Page.addScriptToEvaluateOnNewDocument" {
 				result["identifier"] = "synthetic"
 			}
+			if msg.Method == "Page.createIsolatedWorld" {
+				result["executionContextId"] = 7
+			}
 			if msg.Method == "DOM.getDocument" {
 				result["root"] = map[string]any{"nodeName": "#document"}
 			}
