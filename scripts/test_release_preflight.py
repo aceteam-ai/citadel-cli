@@ -66,6 +66,11 @@ class StageAPreflightTests(unittest.TestCase):
         self.binary = mock.patch.object(release, 'PREFLIGHT_BINARY', self.system_binary)
         self.binary.start()
         self.addCleanup(self.binary.stop)
+        self.keychain_path = mock.patch.object(
+            release.notary, 'signing_keychain_path',
+            return_value=self.root / 'citadel-signing.keychain-db')
+        self.keychain_path.start()
+        self.addCleanup(self.keychain_path.stop)
         self.unlock = mock.patch.object(release, 'keychain_unlocked', return_value=True)
         self.unlock_check = self.unlock.start()
         self.addCleanup(self.unlock.stop)
@@ -89,7 +94,8 @@ class StageAPreflightTests(unittest.TestCase):
         commands = [call[0] for call in self.runner.calls]
         self.unlock_check.assert_called_once_with(str(self.root / 'login.keychain-db'))
         self.assertIn(('xcrun', 'notarytool', 'history', '--keychain-profile',
-                       'citadel-notary'), commands)
+                       'citadel-notary', '--keychain',
+                       str(self.root / 'login.keychain-db')), commands)
         self.assertIn(('api', 'releases?per_page=1'), commands)
         sign = next(command for command in commands if command[:2] == ('codesign', '--force'))
         self.assertEqual(sign[sign.index('--keychain') + 1],
