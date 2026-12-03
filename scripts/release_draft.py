@@ -703,21 +703,22 @@ def pinned_apple_team_id():
 def _one_darwin_binary(archive_path, output):
     """Extract one bounded regular member from a digest-checked archive."""
     try:
-        with tarfile.open(archive_path, 'r:gz') as archive:
-            members = archive.getmembers()
-            require(len(members) == 1 and members[0].name == 'citadel'
-                    and members[0].isfile() and 32 <= members[0].size <= MAX_ARCHIVE,
+        with tarfile.open(archive_path, 'r|gz') as archive:
+            member = archive.next()
+            require(member is not None and member.name == 'citadel'
+                    and member.isfile() and 32 <= member.size <= MAX_ARCHIVE,
                     'CI Darwin archive member refused')
-            source = archive.extractfile(members[0])
+            source = archive.extractfile(member)
             require(source is not None, 'CI Darwin archive member refused')
             with output.open('xb') as target:
-                remaining = members[0].size
+                remaining = member.size
                 while remaining:
                     block = source.read(min(65536, remaining))
                     require(block, 'CI Darwin archive member truncated')
                     target.write(block)
                     remaining -= len(block)
-            return members[0].size
+            require(archive.next() is None, 'CI Darwin archive has extra members')
+            return member.size
     except (OSError, tarfile.TarError):
         raise Refused('CI Darwin archive could not be read') from None
 

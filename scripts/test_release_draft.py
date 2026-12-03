@@ -24,7 +24,7 @@ fixture_spec = importlib.util.spec_from_file_location('macho_fixtures', pathlib.
 macho_fixtures = importlib.util.module_from_spec(fixture_spec)
 fixture_spec.loader.exec_module(macho_fixtures)
 signed_macho = macho_fixtures.signed_macho
-binding_fixture_spec = importlib.util.spec_from_file_location('binding_fixtures', pathlib.Path(__file__).with_name('test_darwin_code_binding.py'))
+binding_fixture_spec = importlib.util.spec_from_file_location('binding_fixtures', pathlib.Path(__file__).with_name('test_release_darwin_code_binding.py'))
 binding_fixtures = importlib.util.module_from_spec(binding_fixture_spec)
 binding_fixture_spec.loader.exec_module(binding_fixtures)
 darwin_pair = binding_fixtures.pair
@@ -971,6 +971,24 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertEqual(len(builds), 8)
         for command in builds:
             self.assertEqual(command.count('-tags=ts_omit_peerapiserver'), 1)
+
+    def test_ci_retains_exact_darwin_archives_for_stage_b(self):
+        self.fake.listed = False
+        target = pathlib.Path(self.tmp.name) / 'ci-originals'
+        with (mock.patch.object(release.version, 'plan',
+                                return_value={'candidate': True, 'tag': TAG}),
+              mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'CITADEL_CI_DARWIN_COPY_DIR': str(target)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertEqual({path.name for path in target.iterdir()},
+                         {f'citadel_{TAG}_darwin_{arch}.tar.gz'
+                          for arch in ('amd64', 'arm64')})
+        for arch in ('amd64', 'arm64'):
+            name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
+            with tarfile.open(target / name, 'r:gz') as archive:
+                self.assertEqual(archive.getnames(), ['citadel'])
+                self.assertEqual(archive.extractfile('citadel').read(), b'synthetic binary')
 
     def test_all_packaged_cli_build_paths_select_the_same_mesh_features(self):
         root = pathlib.Path(__file__).resolve().parent.parent
