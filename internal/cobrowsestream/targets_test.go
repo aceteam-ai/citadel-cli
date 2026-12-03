@@ -98,6 +98,21 @@ func waitConns(t *testing.T, f *fakeChrome, want int) {
 	t.Fatalf("fake page never saw %d connections", want)
 }
 
+func waitScreencastStarted(t *testing.T, f *fakeChrome) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		started := f.started
+		f.mu.Unlock()
+		if started {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("fake page never started the screencast")
+}
+
 func TestStreamFollowsPopupAndReturnsToOpener(t *testing.T) {
 	a, b := newFakeChrome(), newFakeChrome()
 	defer a.close()
@@ -221,6 +236,10 @@ func TestStreamSurvivesPopupClosingItself(t *testing.T) {
 	sess.set("b", "a", "b")
 	readTargets(t, conn, "b")
 	waitConns(t, b, 1)
+	// A connected CDP socket is not yet a running screencast: the mask now
+	// performs synchronous setup before Page.startScreencast. Close the popup
+	// only after that setup, so this test exercises recovery from a live page.
+	waitScreencastStarted(t, b)
 
 	b.killConns()
 	time.AfterFunc(400*time.Millisecond, func() { sess.set("a", "a") })
