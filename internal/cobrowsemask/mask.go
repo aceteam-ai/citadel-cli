@@ -114,6 +114,7 @@ type Guard struct {
 	script            string
 	marker            string
 	worldName         string
+	registrationID    string
 	frameID           string
 	loaderID          string
 	mu                sync.Mutex
@@ -194,9 +195,11 @@ func Install(call Command) (*Guard, error) {
 	if err != nil {
 		return nil, fmt.Errorf("capture mask unavailable: %w", err)
 	}
-	if id, _ := registration["identifier"].(string); id == "" {
+	id, _ := registration["identifier"].(string)
+	if id == "" {
 		return nil, fmt.Errorf("capture mask unavailable")
 	}
+	guard.registrationID = id
 	if err := guard.Verify(call); err != nil {
 		guard.Stop(call)
 		return nil, err
@@ -275,7 +278,12 @@ func (guard *Guard) Stop(call Command) {
 	guard.mu.Lock()
 	contexts := guard.contexts
 	guard.contexts = nil
+	registrationID := guard.registrationID
+	guard.registrationID = ""
 	guard.mu.Unlock()
+	if registrationID != "" {
+		_, _ = call("Page.removeScriptToEvaluateOnNewDocument", map[string]any{"identifier": registrationID})
+	}
 	for _, id := range contexts {
 		_, _ = call("Runtime.evaluate", map[string]any{
 			"contextId": id, "expression": "window[" + strconv.Quote(guard.marker) + "]?.stop?.()",

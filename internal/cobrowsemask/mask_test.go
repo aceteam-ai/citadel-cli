@@ -60,6 +60,7 @@ func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 func TestConnectionsUseDistinctMaskWorldsAndStopObservers(t *testing.T) {
 	var worlds []string
 	stops := 0
+	removes := 0
 	call := func(method string, params map[string]any) (map[string]any, error) {
 		switch method {
 		case "Page.getFrameTree":
@@ -67,6 +68,9 @@ func TestConnectionsUseDistinctMaskWorldsAndStopObservers(t *testing.T) {
 		case "Page.addScriptToEvaluateOnNewDocument":
 			worlds = append(worlds, params["worldName"].(string))
 			return map[string]any{"identifier": "synthetic"}, nil
+		case "Page.removeScriptToEvaluateOnNewDocument":
+			removes++
+			return map[string]any{}, nil
 		case "Page.createIsolatedWorld":
 			return map[string]any{"executionContextId": 7}, nil
 		case "Runtime.evaluate":
@@ -97,8 +101,8 @@ func TestConnectionsUseDistinctMaskWorldsAndStopObservers(t *testing.T) {
 	first.Stop(call)
 	first.Stop(call)
 	second.Stop(call)
-	if stops != 2 {
-		t.Fatalf("observer cleanup ran %d times, want once per connection", stops)
+	if stops != 2 || removes != 2 {
+		t.Fatalf("observer cleanup ran %d times and registration removal %d times, want once per connection", stops, removes)
 	}
 }
 
