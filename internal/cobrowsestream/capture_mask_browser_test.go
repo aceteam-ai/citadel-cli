@@ -138,3 +138,41 @@ func TestCaptureMaskRefusesExistingClosedRootInRealBrowser(t *testing.T) {
 		t.Fatal("existing closed root was captured")
 	}
 }
+
+func TestCaptureMaskRescansWhenPageSetsInstallMarkerInRealBrowser(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("real browser test")
+	}
+	cdp, done := maskBrowserSession(t, `<!doctype html><body><script>Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true})</script><input id="code" value="SYNTHETIC-CODE">`, nil)
+	defer done()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	assertColor := func(want string) {
+		t.Helper()
+		res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+			"expression":    `getComputedStyle(document.querySelector('#code')).webkitTextFillColor`,
+			"returnByValue": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, _ := res["result"].(map[string]any)
+		if got, _ := result["value"].(string); got != want {
+			t.Fatalf("input color = %q, want %q", got, want)
+		}
+	}
+	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatal(err)
+	}
+	assertColor("rgba(0, 0, 0, 0)")
+	if _, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+		"expression": `document.querySelector('#code').style.setProperty('-webkit-text-fill-color', 'rgb(255, 0, 0)', 'important')`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertColor("rgb(255, 0, 0)")
+	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatal(err)
+	}
+	assertColor("rgba(0, 0, 0, 0)")
+}

@@ -8,11 +8,10 @@ import "fmt"
 // control visible but makes its value invisible, including ordinary code
 // fields without autocomplete hints, late shadow roots, and type changes.
 const Script = `(() => {
-  if (window.__citadelCaptureMaskInstalled) return;
   const selector = 'input, textarea, [contenteditable], iframe, frame';
   const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
   const observed = new WeakSet();
-  const mask = (root) => {
+  const mask = (root, observeRoots = true) => {
     for (const field of root.querySelectorAll(selector)) {
       if (field.localName === 'iframe' || field.localName === 'frame') {
         field.style.setProperty('visibility', 'hidden', 'important');
@@ -33,7 +32,10 @@ const Script = `(() => {
       }
     }
     for (const element of root.querySelectorAll('*')) {
-      if (element.shadowRoot) watch(element.shadowRoot);
+      if (element.shadowRoot) {
+        if (observeRoots) watch(element.shadowRoot);
+        else mask(element.shadowRoot, false);
+      }
     }
   };
   const watch = (root) => {
@@ -44,6 +46,12 @@ const Script = `(() => {
       attributeFilter: ['type', 'autocomplete', 'style', 'contenteditable']});
     mask(root);
   };
+  // This marker lives in the page's world. It may prevent duplicate observers,
+  // but it must never skip masking the document that is about to be captured.
+  if (window.__citadelCaptureMaskInstalled) {
+    mask(document, false);
+    return;
+  }
   const attachShadow = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function(init) {
     const root = attachShadow.call(this, init);
