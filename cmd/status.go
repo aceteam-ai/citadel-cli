@@ -189,7 +189,62 @@ func printWorkerInfo(w io.Writer) {
 	}
 	fmt.Fprintf(w, "  %s\t%s (%s)\n", labelColor.Sprint("Status:"), goodColor.Sprint("running"), detail)
 	printPubSubInfo(w)
+	printWorkerQueues(w)
 	printBackendHealth(w)
+}
+
+// printWorkerQueues reads the live worker's subscribed set, rather than
+// reconstructing it from hardware. The serving gate can change it at runtime.
+func printWorkerQueues(w io.Writer) {
+	port := resolveStatusPort()
+	if port <= 0 {
+		fmt.Fprintln(w, "  Queues:\tunknown (worker status server unavailable)")
+		return
+	}
+	body, err := httpGetBodyErr(&http.Client{Timeout: pubSubProbeCheapTimeout},
+		fmt.Sprintf("http://127.0.0.1:%d/worker", port))
+	if err != nil {
+		fmt.Fprintln(w, "  Queues:\tunknown (worker status server unavailable)")
+		return
+	}
+	queues, ok := parseWorkerQueues(body)
+	if !ok {
+		fmt.Fprintln(w, "  Queues:\tunknown (worker did not report queues)")
+		return
+	}
+	fmt.Fprintf(w, "  Queues:\t%s\n", strings.Join(queues, ", "))
+	var inference, tags []string
+	for _, queue := range queues {
+		if capabilities.IsInferenceQueue(queue) {
+			inference = append(inference, queue)
+			if strings.HasPrefix(queue, "jobs:v1:tag:") {
+				tags = append(tags, strings.TrimPrefix(queue, "jobs:v1:tag:"))
+			}
+		}
+	}
+	if len(inference) > 0 {
+		reason := "serving engine detected"
+		if len(tags) > 0 {
+			reason += "; capability tags: " + strings.Join(tags, ", ")
+		}
+		fmt.Fprintf(w, "  Inference:\t%s\n", reason)
+	} else if detector, err := platform.GetGPUDetector(); err == nil && detector.HasGPU() {
+		fmt.Fprintln(w, "  Inference:\tGPU idle: no engine serving, not taking GPU jobs")
+	} else {
+		fmt.Fprintln(w, "  Inference:\tno serving engine; not taking GPU jobs")
+	}
+}
+
+func parseWorkerQueues(body []byte) ([]string, bool) {
+	var envelope struct {
+		Worker *struct {
+			Queues []string `json:"queues"`
+		} `json:"worker"`
+	}
+	if json.Unmarshal(body, &envelope) != nil || envelope.Worker == nil || envelope.Worker.Queues == nil {
+		return nil, false
+	}
+	return envelope.Worker.Queues, true
 }
 
 // printBackendHealth reports node<->backend connectivity health as a single

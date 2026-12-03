@@ -426,6 +426,10 @@ func (s *RedisSource) Ack(ctx context.Context, job *Job) error {
 // Nack indicates job failure.
 // For Redis, this updates status but does NOT ACK - allowing retry or DLQ.
 func (s *RedisSource) Nack(ctx context.Context, job *Job, err error) error {
+	var unserved *InferenceUnservedError
+	if errors.As(err, &unserved) {
+		return s.client.SetJobStatus(ctx, job.ID, "retry", map[string]any{"reason": "engine_not_serving"})
+	}
 	s.client.SetJobStatus(ctx, job.ID, "failed", jobprivacy.FailureData(job.Type, job.Payload, err, nil))
 	// Don't ACK - let it retry or go to DLQ on next read
 	return nil
@@ -524,6 +528,25 @@ func (s *RedisSource) AddQueue(ctx context.Context, queue string) error {
 	s.queueNames = append(s.queueNames, queue)
 	s.mu.Unlock()
 	s.log("info", "   - Added queue: %s", queue)
+	return nil
+}
+
+// RemoveQueue stops future polls on a shared queue. Pending entries are left
+// in the consumer group for a serving peer to reclaim.
+func (s *RedisSource) RemoveQueue(queue string) error {
+	if s.config.PinnedQueue != "" && queue == s.config.PinnedQueue {
+		return fmt.Errorf("cannot remove pinned control queue")
+	}
+	s.mu.Lock()
+	for i, q := range s.queueNames {
+		if q == queue {
+			s.queueNames = append(s.queueNames[:i], s.queueNames[i+1:]...)
+			s.mu.Unlock()
+			s.log("info", "   - Left queue: %s", queue)
+			return nil
+		}
+	}
+	s.mu.Unlock()
 	return nil
 }
 

@@ -1086,15 +1086,24 @@ func runWork(cmd *cobra.Command, args []string) {
 		// (resolveWorkerQueues' missingQueues diff against the "if serving" set)
 		// is empty for a GPU node or a node already serving at boot; only a
 		// fresh CPU-only node with no engine yet has one.
-		if missing := queueResult.Missing; len(missing) > 0 {
+		if desired := capabilities.InferenceQueues(nodeCaps, true); role != config.WorkerRoleControl && len(desired) > 0 {
 			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(
-				missing,
+				desired,
 				nodeIsServingModels,
 				func(_ context.Context, queue string) error {
 					apiSource.AddQueue(queue) // APISource creates its consumer group lazily; no error to surface
+					workerState.SetQueues(apiSource.QueueNames())
 					return nil
 				},
 			)
+			inferenceQueueReconciler.SetSubscribed(serving && len(queueResult.Missing) == 0)
+			inferenceQueueReconciler.RemoveQueue = func(_ context.Context, queue string) error {
+				if err := apiSource.RemoveQueue(queue); err != nil {
+					return err
+				}
+				workerState.SetQueues(apiSource.QueueNames())
+				return nil
+			}
 		}
 
 		// Connect early so client is available for heartbeat.
@@ -1174,7 +1183,8 @@ func runWork(cmd *cobra.Command, args []string) {
 			orgID = deviceConfig.OrgID
 		}
 
-		queueResult := resolveDirectRedisQueuesForRole(workerQueueParams{Role: role, NodeID: controlNodeID, OrgID: orgID, WorkQueue: workQueue}, nodeTags, manual)
+		serving := role != config.WorkerRoleControl && nodeIsServingModels(ctx)
+		queueResult := resolveDirectRedisQueuesForRole(workerQueueParams{Role: role, NodeID: controlNodeID, OrgID: orgID, WorkQueue: workQueue, Serving: serving}, nodeTags, manual)
 		if queueResult.Err != nil {
 			fmt.Fprintln(os.Stderr, "Error:", queueResult.Err)
 			os.Exit(1)
@@ -1199,6 +1209,24 @@ func runWork(cmd *cobra.Command, args []string) {
 			// visible in the worker log (issue #3924).
 			LogFn: func(_ string, msg string) { Log("%s", msg) },
 		})
+		if role != config.WorkerRoleControl && workQueue == "" {
+			desired := directInferenceQueues(nodeTags, manual)
+			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(desired, nodeIsServingModels, func(ctx context.Context, queue string) error {
+				if err := redisSource.AddQueue(ctx, queue); err != nil {
+					return err
+				}
+				workerState.SetQueues(redisSource.QueueNames())
+				return nil
+			})
+			inferenceQueueReconciler.SetSubscribed(serving)
+			inferenceQueueReconciler.RemoveQueue = func(_ context.Context, queue string) error {
+				if err := redisSource.RemoveQueue(queue); err != nil {
+					return err
+				}
+				workerState.SetQueues(redisSource.QueueNames())
+				return nil
+			}
+		}
 		source = redisSource
 		streamFactory = worker.CreateRedisStreamWriterFactory(ctx, redisSource)
 		setNodeMeta = func(nodeID, nodeName string) {
@@ -3786,6 +3814,7 @@ func nodeIsServingModels(ctx context.Context) bool {
 // silently loses a field when one side gains one.
 func workerLivenessFrom(snap worker.WorkerSnapshot) *status.WorkerLiveness {
 	return &status.WorkerLiveness{
+		Queues:                 append([]string(nil), snap.Queues...),
 		Consuming:              snap.Consuming,
 		LastJobConsumedAt:      snap.LastJobAt,
 		LastPollAt:             snap.LastPollAt,

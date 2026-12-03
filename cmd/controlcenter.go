@@ -2369,15 +2369,19 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 			return fmt.Errorf("failed to connect to Redis API: %w", err)
 		}
 
-		if len(ccMissingQueues) > 0 {
+		if desired := capabilities.InferenceQueues(ccNodeCaps, true); !workerHeld && role != config.WorkerRoleControl && len(desired) > 0 {
 			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(
-				ccMissingQueues,
+				desired,
 				nodeIsServingModels,
 				func(_ context.Context, queue string) error {
 					apiSource.AddQueue(queue) // APISource creates its consumer group lazily; no error to surface
 					return nil
 				},
 			)
+			inferenceQueueReconciler.SetSubscribed(ccServing && len(ccMissingQueues) == 0)
+			inferenceQueueReconciler.RemoveQueue = func(_ context.Context, queue string) error {
+				return apiSource.RemoveQueue(queue)
+			}
 		}
 
 		// Enable WebSocket for real-time pub/sub. Same defect and same fix as

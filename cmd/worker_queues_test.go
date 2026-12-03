@@ -57,11 +57,11 @@ func TestResolveWorkerQueues_FetchUnavailable(t *testing.T) {
 		wantMissing []string
 	}{
 		{
-			name:        "GPU node, no org: base queue survives alongside gpu-general -- no reconciler gap",
+			name:        "idle GPU node keeps the CPU base and has a reconciler gap",
 			nodeCaps:    gpuCaps,
 			serving:     false,
-			wantQueues:  []string{worker.DefaultCPUQueue, "jobs:v1:gpu-general"},
-			wantMissing: nil,
+			wantQueues:  []string{worker.DefaultCPUQueue},
+			wantMissing: []string{"jobs:v1:gpu-general"},
 		},
 		{
 			name:        "CPU-only, not yet serving at boot, no org: base queue alone, gap to fill",
@@ -78,12 +78,12 @@ func TestResolveWorkerQueues_FetchUnavailable(t *testing.T) {
 			wantMissing: nil,
 		},
 		{
-			name:        "GPU node with org: shell queue appended alongside the GPU inference queue",
+			name:        "idle GPU node with org keeps its shell queue but skips inference",
 			nodeCaps:    gpuCaps,
 			serving:     false,
 			orgID:       "org-1",
-			wantQueues:  []string{worker.DefaultCPUQueue, "jobs:v1:shell:org_org-1", "jobs:v1:gpu-general"},
-			wantMissing: nil,
+			wantQueues:  []string{worker.DefaultCPUQueue, "jobs:v1:shell:org_org-1"},
+			wantMissing: []string{"jobs:v1:gpu-general"},
 		},
 	}
 
@@ -303,30 +303,38 @@ func TestResolveDirectRedisQueues(t *testing.T) {
 		nodeTags      []string
 		manual        []capabilities.Capability
 		orgID         string
+		serving       bool
 		wantContains  []string
 		wantMissing   []string
 		wantExact     []string // when set, the full slice must match exactly (order included)
 	}{
 		{
-			name:         "CPU-only linux node: cpu-general present AND gpu-general kept",
+			name:         "idle CPU node keeps non-inference queues",
 			nodeTags:     []string{"cpu:general", "os:linux", "arch:amd64"},
-			wantContains: []string{cpuGeneral, gpuGeneral, "jobs:v1:tag:os:linux", "jobs:v1:tag:arch:amd64"},
+			wantContains: []string{cpuGeneral, "jobs:v1:tag:os:linux", "jobs:v1:tag:arch:amd64"},
 			// cpu:general is absorbed by the base cpu-general queue, never a tag queue.
-			wantMissing: []string{"jobs:v1:tag:cpu:general"},
+			wantMissing: []string{"jobs:v1:tag:cpu:general", gpuGeneral},
 		},
 		{
-			name:         "GPU node: cpu-general added additively alongside gpu-general and tag queues",
+			name:         "idle GPU node skips GPU and engine queues",
 			nodeTags:     []string{"gpu:rtx3090", "engine:vllm", "os:linux", "arch:amd64"},
+			wantContains: []string{cpuGeneral, "jobs:v1:tag:os:linux"},
+			wantMissing:  []string{gpuGeneral, "jobs:v1:tag:gpu:rtx3090", "jobs:v1:tag:engine:vllm"},
+		},
+		{
+			name:         "serving GPU node joins GPU and engine queues",
+			nodeTags:     []string{"gpu:rtx3090", "engine:vllm", "os:linux", "arch:amd64"},
+			serving:      true,
 			wantContains: []string{cpuGeneral, gpuGeneral, "jobs:v1:tag:gpu:rtx3090", "jobs:v1:tag:engine:vllm"},
 		},
 		{
-			name:      "no tags, no manual, no org: cpu-general + gpu-general (pre-#1159 was gpu-general only via redis_source default)",
-			wantExact: []string{cpuGeneral, gpuGeneral},
+			name:      "idle node without tags keeps cpu-general",
+			wantExact: []string{cpuGeneral},
 		},
 		{
-			name:      "no tags, org set: cpu-general + gpu-general + shell queue",
+			name:      "idle node with org keeps cpu-general and shell queue",
 			orgID:     "org-1",
-			wantExact: []string{cpuGeneral, gpuGeneral, "jobs:v1:shell:org_org-1"},
+			wantExact: []string{cpuGeneral, "jobs:v1:shell:org_org-1"},
 		},
 		{
 			name:          "explicit --queue is honored verbatim (workaround/back-compat), cpu-general NOT forced",
@@ -344,13 +352,14 @@ func TestResolveDirectRedisQueues(t *testing.T) {
 			name:         "manual --capabilities duplicating a detected tag is de-duplicated",
 			nodeTags:     []string{"cpu:general", "os:linux"},
 			manual:       []capabilities.Capability{{Tag: "os:linux", Category: "os"}, {Tag: "engine:vllm", Category: "engine"}},
+			serving:      true,
 			wantContains: []string{cpuGeneral, gpuGeneral, "jobs:v1:tag:os:linux", "jobs:v1:tag:engine:vllm"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := resolveDirectRedisQueues(tt.explicitQueue, tt.nodeTags, tt.manual, tt.orgID)
+			got := resolveDirectRedisQueues(tt.explicitQueue, tt.nodeTags, tt.manual, tt.orgID, tt.serving)
 
 			if tt.wantExact != nil {
 				if !reflect.DeepEqual(got, tt.wantExact) {
