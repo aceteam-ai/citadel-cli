@@ -94,24 +94,33 @@ class InstallSignatureTests(unittest.TestCase):
         binary.write_bytes(b"synthetic")
         script = '''
 source "$1"
-RELEASE_DEVELOPER_TEAM_ID=TESTTEAM01
 codesign() {
-  if [ "$1" = '-dv' ]; then
-    printf 'TeamIdentifier=%s\\n' "${MOCK_TEAM:-TESTTEAM01}" >&2
-  elif [ "$3" = '-R=notarized' ] && [ "${MOCK_NOTARY_FAIL:-}" = 1 ]; then
-    return 1
-  fi
+  [ "$1" = '--verify' ] && [ "$2" = '--strict' ] &&
+    [ "$3" = '--check-notarization' ] &&
+    [ "$4" = '-R=notarized and anchor apple generic and certificate leaf[subject.OU] = "JYMBZRY94J" and identifier "citadel"' ] &&
+    [ "$5" = "$_EXPECTED_BINARY" ] &&
+    [ "${MOCK_NOTARY_FAIL:-}" != 1 ]
 }
+_EXPECTED_BINARY="$2"
 verify_darwin_binary "$2"
 '''
         args = ["bash", "-c", script, "bash", str(self.helper), str(binary)]
         valid = subprocess.run(args, capture_output=True, text=True)
         self.assertEqual(valid.returncode, 0, valid.stderr)
-        for env_change in ({"MOCK_TEAM": "OTHERTEAM1"}, {"MOCK_NOTARY_FAIL": "1"}):
+        for env_change in ({"MOCK_NOTARY_FAIL": "1"},):
             env = os.environ.copy()
             env.update(env_change)
             refused = subprocess.run(args, capture_output=True, text=True, env=env)
             self.assertNotEqual(refused.returncode, 0)
+
+    def test_macos_team_id_matches_release_receipt_format(self):
+        source = SCRIPT.read_text()
+        match = re.search(r"^RELEASE_DEVELOPER_TEAM_ID='([^']+)'$", source, re.M)
+        self.assertIsNotNone(match)
+        # scripts/release_draft.py validates each stage-A receipt row with this format.
+        self.assertRegex(match.group(1), r"^[A-Z0-9]{10}$")
+        self.assertIn("re.fullmatch('[A-Z0-9]{10}', row['team_id'])",
+                      (SCRIPT.parent / "release_draft.py").read_text())
 
     def test_missing_or_changed_signature_fails_closed(self):
         self.sig.unlink()
@@ -198,6 +207,49 @@ try {
                     "sig": base64.b64encode(other_sig.read_bytes()).decode()}
         self.sig.write_text(json.dumps(envelope, separators=(",", ":")) + "\n")
         self.assertNotEqual(self.verify_powershell().returncode, 0)
+
+    def test_powershell_rfc8032_vectors_and_published_manifest(self):
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        if shell is None:
+            self.skipTest("PowerShell is not installed on this test host")
+        source = (SCRIPT.parent.parent / "install.ps1").read_text()
+        source = source[source.index('# Ed25519 verification for Windows PowerShell 5.1.'):source.index('# Colors for output')]
+        vectors = [
+            ("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "",
+             "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
+            ("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72",
+             "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"),
+            ("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82",
+             "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"),
+        ]
+        order = 2**252 + 27742317777372353535851937790883648493
+        prime = 2**255 - 19
+        cases = [(bytes.fromhex(pub), bytes.fromhex(msg), bytes.fromhex(sig), True)
+                 for pub, msg, sig in vectors]
+        pub, msg, sig = cases[0][:3]
+        cases.extend([
+            (pub, msg, sig[:32] + (int.from_bytes(sig[32:], "little") + order).to_bytes(32, "little"), False),
+            (pub, msg, prime.to_bytes(32, "little") + sig[32:], False),
+        ])
+        fixture = SCRIPT.parent / "testdata" / "release_v2.260.0"
+        envelope = json.loads((fixture / "checksums.txt.sig").read_text())
+        published_key = base64.b64decode("rTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=")
+        cases.append((published_key, (fixture / "checksums.txt").read_bytes(),
+                      base64.b64decode(envelope["sig"]), True))
+        lines = [source]
+        for index, (public, message, signature, expected) in enumerate(cases):
+            encoded = [base64.b64encode(value).decode() for value in (message, signature, public)]
+            lines.append(
+                f"if ((Test-Ed25519Signature ([Convert]::FromBase64String('{encoded[0]}')) "
+                f"([Convert]::FromBase64String('{encoded[1]}')) "
+                f"([Convert]::FromBase64String('{encoded[2]}'))) -ne ${str(expected).lower()}) "
+                f"{{ throw 'signature case {index} failed' }}\n"
+            )
+        helper = self.root / "vectors.ps1"
+        helper.write_text("\n".join(lines))
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(helper)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

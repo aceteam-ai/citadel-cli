@@ -199,6 +199,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Release installer signature verification
+        shell: pwsh
+        run: python -I -B -m unittest discover -s scripts -p 'test_release_install_signature.py'
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:

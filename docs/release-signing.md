@@ -360,5 +360,8 @@ authenticate the checksum manifest with the compiled release key before
 trusting an archive hash. The macOS shell installer does the same when its
 OpenSSL supports Ed25519; on stock macOS it verifies the extracted command-line
 binary's code signature, notarization status and pinned Developer ID team
-before install, without trusting an unsigned checksum. The root-run node
+and CLI identifier before install, without trusting an unsigned checksum. That
+stock-macOS check binds the team and identifier, not the release version; the
+installer still checks the signed manifest when a capable OpenSSL is present.
+The designated requirement needs a real-Mac check after merge. The root-run node
 installer path, Packer path and Homebrew tap have separate bootstrap paths.

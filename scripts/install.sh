@@ -177,23 +177,17 @@ KEY
 
 # This is the public Developer ID Team ID for the notarized macOS CLI. Keep it
 # pinned to the release identity; never accept an environment override.
-RELEASE_DEVELOPER_TEAM_ID='PENDING_TEAM_ID'
+RELEASE_DEVELOPER_TEAM_ID='JYMBZRY94J'
 
 verify_darwin_binary() {
   local binary="$1"
-  [ "$RELEASE_DEVELOPER_TEAM_ID" != 'PENDING_TEAM_ID' ] ||
-    err "macOS release identity is not configured."
-  codesign --verify --strict --verbose=2 "$binary" >/dev/null 2>&1 ||
-    err "macOS code signature verification failed."
-  # Bare command-line tools use the notarization requirement check rather
-  # than app-bundle assessment. This requires an accepted online ticket.
-  codesign --verify --strict -R=notarized --check-notarization "$binary" >/dev/null 2>&1 ||
-    err "macOS notarization verification failed."
-  local team
-  team=$(codesign -dv --verbose=4 "$binary" 2>&1 | awk -F= '$1 == "TeamIdentifier" { print $2 }') ||
-    err "macOS release identity could not be read."
-  [ "$team" = "$RELEASE_DEVELOPER_TEAM_ID" ] ||
-    err "macOS release identity does not match the pinned team."
+  # The release signer uses the executable filename as its identifier. This
+  # requirement binds notarization, the public signing team and that name in
+  # one verification step. A stock-Mac check remains post-merge acceptance.
+  local requirement
+  requirement="notarized and anchor apple generic and certificate leaf[subject.OU] = \"${RELEASE_DEVELOPER_TEAM_ID}\" and identifier \"citadel\""
+  codesign --verify --strict --check-notarization "-R=${requirement}" "$binary" >/dev/null 2>&1 ||
+    err "macOS release identity or notarization verification failed."
 }
 
 verify_release_manifest() {
@@ -227,7 +221,7 @@ verify_release_manifest() {
   release_public_key > "$dir/release-public.pem"
   if ! openssl pkeyutl -verify -pubin -inkey "$dir/release-public.pem" -rawin \
       -in "$dir/checksums.txt" -sigfile "$dir/signature.raw" >/dev/null 2>&1; then
-    err "Release signature verification failed. OpenSSL with Ed25519 support is required."
+    err "Release signature verification failed."
   fi
 
   # Bind the signed manifest to this release and require one exact archive row.
@@ -343,8 +337,9 @@ install_citadel() {
   fi
 
   msg "Extracting and installing..."
-  # Stream the one expected member into a private file. No archive entry can
-  # write elsewhere in the filesystem before authenticity is checked.
+  # Stage A release archives contain exactly one member. This deliberately
+  # refuses alternate layouts such as the legacy build.sh manual-page archive.
+  # Stream that member into a private file before authenticity is checked.
   if [ "$(tar -tzf "${tmp_dir}/${binary_archive}")" != "$BINARY_NAME" ]; then
     err "Binary archive has an invalid member list."
   fi

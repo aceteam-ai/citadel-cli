@@ -290,9 +290,6 @@ try {
 
     try {
         Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
-        $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actualHash -cne $expectedHash) { throw "Archive checksum verification failed." }
-        Write-Success "Downloaded and verified"
     } catch {
         Write-Error "Failed to download from $downloadUrl"
         Write-Error $_.Exception.Message
@@ -306,6 +303,9 @@ try {
         Write-Host "  https://github.com/aceteam-ai/citadel-cli/releases"
         exit 1
     }
+    $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -cne $expectedHash) { throw "Archive checksum mismatch." }
+    Write-Success "Downloaded and verified"
 
     # Extract archive
     Write-Info "Extracting archive..."
