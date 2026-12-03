@@ -68,7 +68,7 @@ const Script = `(() => {
   // This marker lives in the isolated world. It prevents duplicate observers,
   // while every capture still rescans the current document.
   if (window.__citadelCaptureMaskInstalled) {
-    mask(document, false);
+    mask(document);
     return;
   }
   // This runs in an isolated world: page scripts cannot replace our DOM

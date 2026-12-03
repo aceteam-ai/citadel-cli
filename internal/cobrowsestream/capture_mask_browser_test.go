@@ -292,6 +292,67 @@ drained:
 	}
 }
 
+func TestCaptureMaskObservesFieldsAddedToLateOpenRootInRealBrowser(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("real browser test")
+	}
+	frames := make(chan screencastFrame, 8)
+	cdp, done := maskBrowserSession(t, `<!doctype html><body><div id="host"></div>`, func(frame screencastFrame) {
+		select {
+		case frames <- frame:
+		default:
+		}
+	})
+	defer done()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case <-frames:
+		default:
+			goto drained
+		}
+	}
+drained:
+	_, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{"expression": `(() => {
+      const root = document.querySelector('#host').attachShadow({mode:'open'});
+      root.innerHTML = '<input name="otp" value="SYNTHETIC-FIRST"><div style="width:120px;height:120px;background:blue"></div>';
+    })()`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case frame := <-frames:
+			_, blue := redBluePixels(t, frame.jpeg)
+			if blue >= 100 {
+				goto remasked
+			}
+		case <-ctx.Done():
+			t.Fatal("late open root did not produce a verified frame")
+		}
+	}
+remasked:
+	res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+		"expression": `(() => new Promise(resolve => {
+        const late = document.createElement('input'); late.name = 'otp'; late.value = 'SYNTHETIC-LATE';
+        document.querySelector('#host').shadowRoot.append(late);
+        requestAnimationFrame(() => resolve(getComputedStyle(late).webkitTextFillColor));
+      }))()`,
+		"awaitPromise": true, "returnByValue": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, _ := res["result"].(map[string]any)
+	if value["value"] != "rgba(0, 0, 0, 0)" {
+		t.Fatalf("late open-root input was visible: %v", value["value"])
+	}
+}
+
 // The page borrows a native method from a temporary same-origin frame, then
 // removes that frame before attachment. A closed root created with that method
 // must stop the stream instead of publishing its unmasked pixels.

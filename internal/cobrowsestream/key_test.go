@@ -50,6 +50,7 @@ func TestKeyParamsEnterIsARealKeyPress(t *testing.T) {
 func TestViewerEnterInRealBrowser(t *testing.T) {
 	t.Run("enter submits", runViewerEnterInRealBrowser)
 	t.Run("capture mask stays live", TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser)
+	t.Run("capture mask observes late open root", TestCaptureMaskObservesFieldsAddedToLateOpenRootInRealBrowser)
 	t.Run("capture mask handles late fields", TestCaptureMaskLateFieldsInRealBrowser)
 	t.Run("capture refuses existing closed root", TestCaptureMaskRefusesExistingClosedRootInRealBrowser)
 	t.Run("capture refuses foreign closed root", TestCaptureMaskRefusesLateForeignClosedRootInRealBrowser)
