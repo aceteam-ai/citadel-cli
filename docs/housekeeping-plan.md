@@ -357,6 +357,27 @@ measure each actual target filesystem, establish root ownership and exclusions,
 and remeasure at execution time. This reading alone cannot establish a cleanup
 candidate or be substituted for open-handle and producer checks.
 
+## Cooperative producer exclusion checkpoint
+
+`AcquireProducerLease` and `AcquirePrunerLease` provide a per-alias shared and
+exclusive advisory lock on Linux and macOS. They require an owner-private 0700
+lock directory and a regular, owner-private 0600, single-link lock file. A
+symlink, hard link, unsafe mode or busy lock is refused. Unsupported platforms
+fail closed. Separate aliases do not block each other.
+
+This is an unwired coordination primitive, not a cleanup permit. A future
+trusted integration must bind each alias to one verified root, require every
+producer to take a shared lease *before* opening that root, and keep the lease
+until its children and open handles have settled. The pruner must hold its
+exclusive lease across fresh ownership, mount, age, free-space, open-handle and
+policy checks and through deletion and recovery. The journal's pending marker
+and process lock remain separate requirements. A crashed wrapper can release
+its advisory lock while a detached child still uses the root; recovery must
+retain the pending hold until positive child and handle proof exists. Unmanaged
+Go, package-manager and container-cache writers do not take this lock, so this
+checkpoint does not make those shared stores eligible for pruning. No current
+command, timer, status path or node job acquires either lease or deletes data.
+
 ## Tests
 
 `go test -race ./internal/housekeeping` exercises policy, unknown/unsafe input,
