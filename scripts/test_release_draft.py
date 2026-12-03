@@ -1183,6 +1183,7 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertNotIn('secrets.', workflow)
         self.assertIn('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', workflow)
         self.assertIn('name: darwin-ci-originals', workflow)
+        self.assertIn('path: ci-darwin-originals/*.tar.gz', workflow)
         self.assertNotIn('release.sh', workflow)
         self.assertNotIn('cache: true', workflow)
         self.assertNotIn(
