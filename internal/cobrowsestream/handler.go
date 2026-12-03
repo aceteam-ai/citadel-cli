@@ -111,9 +111,16 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	holder := newFrameHolder()
 	var sawScreencastFrame atomic.Bool
-	onFrame := func(f screencastFrame) {
-		sawScreencastFrame.Store(true)
-		holder.set(f.jpeg)
+	var captureEpoch atomic.Uint64
+	captureEpoch.Store(1)
+	onFrameFor := func(epoch uint64) func(screencastFrame) {
+		return func(f screencastFrame) {
+			if captureEpoch.Load() != epoch {
+				return // an old page must not publish after a target switch
+			}
+			sawScreencastFrame.Store(true)
+			holder.set(f.jpeg)
+		}
 	}
 	fsess, hasFileAttach := s.session.(FileAttachSession)
 	var attachBusy atomic.Bool
@@ -126,16 +133,18 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if hasTargets {
 		snap, err = tsess.Targets(id)
 		if err == nil && snap.ActiveWebSocketURL != "" {
-			cdp, err = dialCDPURL(snap.ActiveWebSocketURL, onFrame, maxCDPMessageBytes)
+			cdp, err = dialCDPURL(snap.ActiveWebSocketURL, onFrameFor(1), maxCDPMessageBytes)
 		}
 		// With no usable page (the only page is refused) nothing is attached;
 		// the stream holds and tells the viewer, and attaches once there is one.
 	} else {
-		cdp, err = dialCDP(debugPort, onFrame)
+		cdp, err = dialCDP(debugPort, onFrameFor(1))
 	}
 	if err != nil {
 		s.logger.Printf("CDP attach failed for session=%s: %v", id, err)
-		return
+		if !hasTargets {
+			return
+		}
 	}
 	// The reader goroutine and the writer loop share the current CDP client;
 	// a page switch replaces it. Order matters on exit: stopScreencast
@@ -152,11 +161,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if cdp != nil {
 		if err := cdp.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
 			s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
-			if !hasTargets || !cdpClosedDuringSetup(cdp) {
+			if !hasTargets {
 				return
 			}
+			captureEpoch.Add(1)
 			current.Store(nil)
 			cdp.Close()
+			holder.take()
+			cdp = nil
 		}
 	}
 
@@ -329,6 +341,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		if next.ActiveWebSocketURL == "" {
 			// No usable page: detach BEFORE telling the viewer, so no input can
 			// reach the refused page while the write is in flight.
+			captureEpoch.Add(1)
 			if old := current.Swap(nil); old != nil {
 				old.stopScreencast()
 				old.Close()
@@ -337,33 +350,38 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			activeID, cdpDone = next.Active, nil
 			return s.sendTargets(conn, next, &lastTargets)
 		}
-		if !s.sendTargets(conn, next, &lastTargets) {
-			return false
-		}
-		if next.Active != activeID || force || current.Load() == nil {
-			nc, err := dialCDPURL(next.ActiveWebSocketURL, onFrame, maxCDPMessageBytes)
-			if err != nil {
-				s.logger.Printf("CDP switch failed for session=%s: %v", id, err)
-				return false
-			}
-			old := current.Swap(nc)
-			if old != nil {
+		needsAttach := next.Active != activeID || force || current.Load() == nil
+		var epoch uint64
+		if needsAttach {
+			// Detach first, including any old frames and input, so a failed
+			// mask pass leaves the viewer waiting rather than on the old page.
+			epoch = captureEpoch.Add(1)
+			if old := current.Swap(nil); old != nil {
 				old.stopScreencast()
 				old.Close()
 			}
+			cdpDone = nil
 			holder.take()
 			sawScreencastFrame.Store(false)
+			activeID = next.Active
+		}
+		if !s.sendTargets(conn, next, &lastTargets) {
+			return false
+		}
+		if needsAttach {
+			nc, err := dialCDPURL(next.ActiveWebSocketURL, onFrameFor(epoch), maxCDPMessageBytes)
+			if err != nil {
+				s.logger.Printf("CDP switch failed for session=%s: %v", id, err)
+				return true // retry on the next target poll
+			}
 			if err := nc.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
 				s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
-				if !cdpClosedDuringSetup(nc) {
-					return false // a live page whose capture failed is refused
-				}
-				current.Store(nil)
+				captureEpoch.Add(1)
 				nc.Close()
-				activeID, cdpDone = next.Active, nc.Done()
-				return true // enter the normal popup-close recovery path
+				holder.take()
+				return true // retry without publishing an unverified frame
 			}
-			activeID = next.Active
+			current.Store(nc)
 			cdpDone = nc.Done()
 			firstFrameFallback.Reset(750 * time.Millisecond)
 		}
@@ -475,18 +493,6 @@ const targetPollPeriod = 400 * time.Millisecond
 // targetCloseGrace bounds how long the stream waits, after the active page's
 // socket closes, for the session to move to another page.
 const targetCloseGrace = 2 * time.Second
-
-// A popup may close while the capture guard installs, before screencast starts.
-// Only a closed CDP connection gets the target-switch recovery path; a live
-// page with a mask failure still refuses capture.
-func cdpClosedDuringSetup(c *cdpClient) bool {
-	select {
-	case <-c.Done():
-		return true
-	case <-time.After(100 * time.Millisecond):
-		return false
-	}
-}
 
 // maxTargetReadFailures is how many consecutive page-list reads may fail before
 // the stream gives up on the session.

@@ -46,6 +46,7 @@ type fakeChrome struct {
 	startEventMethod  string
 	startEventParams  map[string]any
 	closeOnMethod     string
+	failMaskSetupOnce bool
 	failFrameScanOnce bool
 	domCalls          int
 	frameData         func(int) []byte
@@ -180,7 +181,7 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 		case "DOM.getDocument":
 			f.mu.Lock()
 			f.domCalls++
-			fail := f.failFrameScanOnce && f.domCalls == 2
+			fail := (f.failMaskSetupOnce && f.domCalls == 1) || (f.failFrameScanOnce && f.domCalls == 2)
 			f.mu.Unlock()
 			if fail {
 				_ = conn.WriteJSON(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "document changed during scan"}})
