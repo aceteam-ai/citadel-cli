@@ -464,16 +464,28 @@ func TestCDPScreencastAckKeepsFramesFlowing(t *testing.T) {
 		t.Fatalf("startScreencast: %v", err)
 	}
 
-	// Expect exactly totalFrames frames, each decoded back to the raw JPEG bytes.
-	for i := 0; i < f.totalFrames; i++ {
-		select {
-		case fr := <-frames:
-			if string(fr.jpeg) != string(f.jpeg) {
-				t.Fatalf("frame %d jpeg mismatch: got %v", i, fr.jpeg)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for frame %d (ack not driving frames?)", i)
+	// The one-slot verification queue may coalesce images, but the read loop
+	// must ACK every source frame so Chrome keeps producing later frames.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		f.mu.Lock()
+		acks := f.acks
+		f.mu.Unlock()
+		if acks >= f.totalFrames {
+			break
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/%d frames were ACKed", acks, f.totalFrames)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case fr := <-frames:
+		if string(fr.jpeg) != string(f.jpeg) {
+			t.Fatalf("verified frame jpeg mismatch: got %v", fr.jpeg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no verified frame reached the viewer")
 	}
 }
 
