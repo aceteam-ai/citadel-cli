@@ -1,0 +1,222 @@
+package apps
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+const webUIName = "ollama-webui"
+const webUIMigrationLabel = "ai.aceteam.citadel.webui-migration"
+
+type webUIContainer struct {
+	ID     string `json:"Id"`
+	Config struct {
+		Image  string            `json:"Image"`
+		Env    []string          `json:"Env"`
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+	State struct {
+		Running bool `json:"Running"`
+	} `json:"State"`
+	HostConfig struct {
+		NetworkMode   string `json:"NetworkMode"`
+		RestartPolicy struct {
+			Name string `json:"Name"`
+		} `json:"RestartPolicy"`
+	} `json:"HostConfig"`
+	Mounts []struct {
+		Source      string `json:"Source"`
+		Destination string `json:"Destination"`
+	} `json:"Mounts"`
+	NetworkSettings struct {
+		Networks map[string]json.RawMessage `json:"Networks"`
+		Ports    map[string][]struct {
+			HostIP   string `json:"HostIp"`
+			HostPort string `json:"HostPort"`
+		} `json:"Ports"`
+	} `json:"NetworkSettings"`
+}
+
+func inspectWebUI(ctx context.Context, runner CommandRunner, name string) (webUIContainer, bool, error) {
+	output, err := runner.Run(ctx, "docker", "inspect", "--format", "{{json .}}", name)
+	if err != nil {
+		return webUIContainer{}, false, nil
+	}
+	var container webUIContainer
+	if err := json.Unmarshal([]byte(output), &container); err != nil || container.ID == "" {
+		return webUIContainer{}, false, fmt.Errorf("could not inspect managed web UI")
+	}
+	return container, true, nil
+}
+
+func webUIOwned(container webUIContainer, installed InstalledApp) bool {
+	return len(installed.ContainerID) >= 12 && strings.HasPrefix(container.ID, installed.ContainerID) &&
+		container.Config.Image == installed.Image
+}
+
+func webUIMigrationCreated(container webUIContainer) bool {
+	return container.Config.Labels[webUIMigrationLabel] == "1"
+}
+
+func webUIEnv(container webUIContainer) string {
+	for _, entry := range container.Config.Env {
+		if strings.HasPrefix(entry, "OLLAMA_BASE_URL=") {
+			return strings.TrimPrefix(entry, "OLLAMA_BASE_URL=")
+		}
+	}
+	return ""
+}
+
+func legacyWebUIShape(container webUIContainer, installed InstalledApp, dataDir string) bool {
+	if container.HostConfig.NetworkMode != "default" && container.HostConfig.NetworkMode != "bridge" {
+		return false
+	}
+	if container.HostConfig.RestartPolicy.Name != "unless-stopped" || len(container.NetworkSettings.Networks) != 1 {
+		return false
+	}
+	if _, ok := container.NetworkSettings.Networks["bridge"]; !ok {
+		return false
+	}
+	if len(container.Mounts) != 1 || container.Mounts[0].Source != dataDir+"/data" ||
+		container.Mounts[0].Destination != "/app/backend/data" {
+		return false
+	}
+	ports := container.NetworkSettings.Ports["8080/tcp"]
+	if len(ports) != 1 || ports[0].HostIP != "127.0.0.1" ||
+		ports[0].HostPort != fmt.Sprint(installed.HostPort) {
+		return false
+	}
+	for port, bindings := range container.NetworkSettings.Ports {
+		if port != "8080/tcp" && len(bindings) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ReconcileOllamaWebUI moves an existing catalog-managed web UI onto the
+// engine's private network. The old container is retained until the replacement
+// and state are durable. It never mutates a container that differs from the
+// recorded managed container.
+func ReconcileOllamaWebUI(ctx context.Context, runner CommandRunner, state *State) error {
+	installed, ok := state.Get(webUIName)
+	if !ok {
+		return nil
+	}
+	name := ContainerName(webUIName)
+	backup := name + "-migration-backup"
+	dataDir, err := AppDataDir(webUIName)
+	if err != nil {
+		return err
+	}
+	current, currentExists, err := inspectWebUI(ctx, runner, name)
+	if err != nil {
+		return err
+	}
+	previous, backupExists, err := inspectWebUI(ctx, runner, backup)
+	if err != nil {
+		return err
+	}
+	if backupExists {
+		if currentExists && webUIOwned(current, installed) && webUIMigrationCreated(current) &&
+			webUIEnv(previous) == "http://host.docker.internal:11434" &&
+			previous.Config.Image == installed.Image && legacyWebUIShape(previous, installed, dataDir) {
+			// State was committed before the process stopped. The replacement is
+			// authoritative; finish disposal of the retained old container.
+			if _, err := runner.Run(ctx, "docker", "rm", "-f", backup); err != nil {
+				return fmt.Errorf("could not clean old web UI container: %w", err)
+			}
+			return nil
+		}
+		if !webUIOwned(previous, installed) {
+			return fmt.Errorf("web UI migration needs manual recovery")
+		}
+		if currentExists {
+			if !webUIMigrationCreated(current) {
+				return fmt.Errorf("web UI migration needs manual recovery")
+			}
+			if _, err := runner.Run(ctx, "docker", "rm", "-f", name); err != nil {
+				return fmt.Errorf("could not remove incomplete web UI replacement: %w", err)
+			}
+		}
+		if _, err := runner.Run(ctx, "docker", "rename", backup, name); err != nil {
+			return fmt.Errorf("could not restore web UI container: %w", err)
+		}
+		if _, err := runner.Run(ctx, "docker", "start", name); err != nil {
+			return fmt.Errorf("could not restart web UI container: %w", err)
+		}
+		current = previous
+		current.State.Running = true
+		currentExists = true
+	}
+	if !currentExists || !webUIOwned(current, installed) {
+		return fmt.Errorf("web UI container does not match managed state")
+	}
+	if !current.State.Running {
+		return nil // Preserve an operator-stopped app; app start reconciles it later.
+	}
+	manifest, _ := Lookup(webUIName)
+	wantNetwork, err := composeDefaultNetwork(ctx, runner, manifest.NetworkPeer)
+	if err != nil {
+		return err
+	}
+	if webUIEnv(current) == manifest.Env["OLLAMA_BASE_URL"] {
+		if _, ok := current.NetworkSettings.Networks[wantNetwork]; ok {
+			return nil
+		}
+	}
+	if webUIEnv(current) != "http://host.docker.internal:11434" {
+		return fmt.Errorf("web UI has a custom engine endpoint; migration requires manual review")
+	}
+	if !legacyWebUIShape(current, installed, dataDir) {
+		return fmt.Errorf("web UI container has custom settings; migration requires manual review")
+	}
+	if _, err := runner.Run(ctx, "docker", "rename", name, backup); err != nil {
+		return fmt.Errorf("could not retain old web UI container: %w", err)
+	}
+	rollback := func(cause error, replacement bool) error {
+		if replacement {
+			if _, err := runner.Run(ctx, "docker", "rm", "-f", name); err != nil {
+				return fmt.Errorf("web UI migration failed; manual recovery needed: %w", cause)
+			}
+		}
+		if _, err := runner.Run(ctx, "docker", "rename", backup, name); err != nil {
+			return fmt.Errorf("web UI migration failed; manual recovery needed: %w", cause)
+		}
+		if _, err := runner.Run(ctx, "docker", "start", name); err != nil {
+			return fmt.Errorf("web UI migration failed; old container could not restart: %w", cause)
+		}
+		return cause
+	}
+	if _, err := runner.Run(ctx, "docker", "stop", backup); err != nil {
+		return rollback(fmt.Errorf("could not stop old web UI: %w", err), false)
+	}
+	previousState := installed
+	manifest.Labels = map[string]string{webUIMigrationLabel: "1"}
+	newID, err := Install(ctx, runner, manifest, installed.HostPort, dataDir)
+	if err != nil {
+		partial, exists, inspectErr := inspectWebUI(ctx, runner, name)
+		if inspectErr != nil {
+			return fmt.Errorf("web UI migration failed; manual recovery needed: %w", err)
+		}
+		if exists && !webUIMigrationCreated(partial) {
+			return fmt.Errorf("web UI migration failed; manual recovery needed: %w", err)
+		}
+		return rollback(err, exists)
+	}
+	if ContainerStatus(ctx, runner, webUIName) != "running" {
+		return rollback(fmt.Errorf("replacement web UI did not start"), true)
+	}
+	installed.ContainerID = newID
+	state.Set(installed)
+	if err := state.Save(); err != nil {
+		state.Set(previousState)
+		return rollback(fmt.Errorf("could not save web UI migration: %w", err), true)
+	}
+	if _, err := runner.Run(ctx, "docker", "rm", "-f", backup); err != nil {
+		return fmt.Errorf("web UI migrated; old container needs manual cleanup: %w", err)
+	}
+	return nil
+}

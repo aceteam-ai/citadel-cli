@@ -35,6 +35,7 @@ type AppManifest struct {
 	Ports       map[int]int       // Container port -> suggested host port
 	Volumes     []VolumeMount     // Data volumes to persist
 	Env         map[string]string // Default environment variables
+	Labels      map[string]string // Managed metadata added to the container
 	NetworkPeer string            // Compose container whose default network this app joins
 	HealthCheck *HealthCheck      // Optional health check configuration
 }

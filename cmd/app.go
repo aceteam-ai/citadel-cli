@@ -81,6 +81,22 @@ func init() {
 		"Preserve the app's data directory instead of deleting it")
 }
 
+// reconcileInstalledWebUI is best effort during node startup. An app migration
+// failure must not prevent the node from serving its other jobs.
+func reconcileInstalledWebUI(ctx context.Context) {
+	state, err := apps.LoadState()
+	if err != nil {
+		Log("web UI migration: could not load app state: %v", err)
+		return
+	}
+	if _, installed := state.Get("ollama-webui"); !installed {
+		return
+	}
+	if err := apps.ReconcileOllamaWebUI(ctx, apps.ExecRunner{}, state); err != nil {
+		Log("web UI migration: %v", err)
+	}
+}
+
 // runAppList shows the catalog with install status.
 func runAppList(cmd *cobra.Command, args []string) error {
 	state, err := apps.LoadState()
@@ -148,6 +164,11 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 
 	// Check if already installed.
 	if _, installed := state.Get(appName); installed {
+		if appName == "ollama-webui" {
+			if err := apps.ReconcileOllamaWebUI(ctx, runner, state); err != nil {
+				return fmt.Errorf("could not reconcile web UI: %w", err)
+			}
+		}
 		status := apps.ContainerStatus(ctx, runner, appName)
 		if status == "running" {
 			fmt.Printf("App %s is already installed and running.\n", appName)
@@ -157,6 +178,11 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 		fmt.Printf("App %s is installed but not running. Starting...\n", appName)
 		if err := apps.Start(ctx, runner, appName); err != nil {
 			return fmt.Errorf("failed to start app: %w", err)
+		}
+		if appName == "ollama-webui" {
+			if err := apps.ReconcileOllamaWebUI(ctx, runner, state); err != nil {
+				return fmt.Errorf("could not reconcile web UI: %w", err)
+			}
 		}
 		fmt.Printf("Started %s.\n", appName)
 		return nil
@@ -345,6 +371,11 @@ func runAppStart(cmd *cobra.Command, args []string) error {
 	fmt.Printf("Starting %s...\n", appName)
 	if err := apps.Start(ctx, runner, appName); err != nil {
 		return fmt.Errorf("failed to start app: %w", err)
+	}
+	if appName == "ollama-webui" {
+		if err := apps.ReconcileOllamaWebUI(ctx, runner, state); err != nil {
+			return fmt.Errorf("could not reconcile web UI: %w", err)
+		}
 	}
 
 	fmt.Printf("Started %s.\n", appName)

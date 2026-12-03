@@ -79,6 +79,9 @@ func Install(ctx context.Context, runner CommandRunner, manifest AppManifest, ho
 	for k, v := range manifest.Env {
 		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
 	}
+	for k, v := range manifest.Labels {
+		args = append(args, "--label", fmt.Sprintf("%s=%s", k, v))
+	}
 
 	// Add --add-host for host.docker.internal on Linux.
 	args = append(args, "--add-host", "host.docker.internal:host-gateway")
