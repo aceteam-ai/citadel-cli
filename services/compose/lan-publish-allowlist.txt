@@ -1,0 +1,2 @@
+# One compose filename per line, followed by a reviewed reason.
+# Empty by default: every host publish under services/compose binds loopback.
