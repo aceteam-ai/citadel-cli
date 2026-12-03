@@ -50,6 +50,8 @@ type RedisSource struct {
 	// the atomic replacement entry. The queue remains subscribed and is
 	// polled again after the cooldown if no peer was available.
 	unservedPauseUntil map[string]time.Time
+	yielding           map[string]bool // blocks new reads while earlier reads drain
+	activeReads        map[string]int  // reads already in flight when a queue is yielded
 
 	// wake, when set (via EnableWake), makes Next return immediately on a
 	// per-node Pub/Sub nudge instead of waiting out the blocking poll (issue
@@ -209,7 +211,8 @@ func (s *RedisSource) getWake() *wakePump {
 // core used by both the poll-only path and the wakePump's blocking/non-blocking
 // closures.
 func (s *RedisSource) readOnce(ctx context.Context, blockMs int) (*Job, error) {
-	queues := s.pollQueues(time.Now())
+	queues := s.beginPoll(time.Now())
+	defer s.endPoll(queues)
 	if len(queues) == 0 {
 		if blockMs == redisclient.NonBlockingMs {
 			return nil, nil
@@ -239,12 +242,40 @@ func (s *RedisSource) readOnce(ctx context.Context, blockMs int) (*Job, error) {
 
 const unservedQueueYield = 30 * time.Second
 
+func (s *RedisSource) beginPoll(now time.Time) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	queues := make([]string, 0, len(s.queueNames))
+	for _, queue := range s.queueNames {
+		if s.yielding[queue] || now.Before(s.unservedPauseUntil[queue]) {
+			continue
+		}
+		queues = append(queues, queue)
+		if s.activeReads == nil {
+			s.activeReads = make(map[string]int)
+		}
+		s.activeReads[queue]++
+	}
+	return queues
+}
+
+func (s *RedisSource) endPoll(queues []string) {
+	s.mu.Lock()
+	for _, queue := range queues {
+		s.activeReads[queue]--
+		if s.activeReads[queue] == 0 {
+			delete(s.activeReads, queue)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *RedisSource) pollQueues(now time.Time) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	queues := make([]string, 0, len(s.queueNames))
 	for _, queue := range s.queueNames {
-		if now.Before(s.unservedPauseUntil[queue]) {
+		if s.yielding[queue] || now.Before(s.unservedPauseUntil[queue]) {
 			continue
 		}
 		queues = append(queues, queue)
@@ -252,7 +283,7 @@ func (s *RedisSource) pollQueues(now time.Time) []string {
 	return queues
 }
 
-func (s *RedisSource) yieldUnservedQueue(queue string, now time.Time) {
+func (s *RedisSource) yieldUnservedQueue(queue string, now time.Time) string {
 	if queue == "" {
 		if queues := s.snapshotQueues(); len(queues) > 0 {
 			queue = queues[0]
@@ -262,8 +293,40 @@ func (s *RedisSource) yieldUnservedQueue(queue string, now time.Time) {
 	if s.unservedPauseUntil == nil {
 		s.unservedPauseUntil = make(map[string]time.Time)
 	}
+	if s.yielding == nil {
+		s.yielding = make(map[string]bool)
+	}
+	s.yielding[queue] = true
 	s.unservedPauseUntil[queue] = now.Add(unservedQueueYield)
 	s.mu.Unlock()
+	return queue
+}
+
+// A read that began before the pause can still be blocked inside
+// XREADGROUP. Wait for it to finish before publishing the replacement, so
+// this same source cannot claim its own requeue while a serving peer polls.
+func (s *RedisSource) waitForQueueDrain(ctx context.Context, queue string) error {
+	defer func() {
+		s.mu.Lock()
+		delete(s.yielding, queue)
+		s.unservedPauseUntil[queue] = time.Now().Add(unservedQueueYield)
+		s.mu.Unlock()
+	}()
+	for {
+		s.mu.RLock()
+		active := s.activeReads[queue]
+		s.mu.RUnlock()
+		if active == 0 {
+			return nil
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // EnableWake subscribes to the node's Pub/Sub wake channel and routes Next
@@ -489,10 +552,13 @@ func (s *RedisSource) Nack(ctx context.Context, job *Job, err error) error {
 		if statusErr := s.client.SetJobStatus(ctx, job.ID, "retry", map[string]any{"reason": "engine_not_serving"}); statusErr != nil {
 			return statusErr
 		}
+		queue := s.yieldUnservedQueue(job.SourceQueue, time.Now())
+		if drainErr := s.waitForQueueDrain(ctx, queue); drainErr != nil {
+			return drainErr
+		}
 		if requeueErr := s.client.RequeueUnservedOnQueue(ctx, job.SourceQueue, job.MessageID); requeueErr != nil {
 			return requeueErr
 		}
-		s.yieldUnservedQueue(job.SourceQueue, time.Now())
 		return nil
 	}
 	s.client.SetJobStatus(ctx, job.ID, "failed", jobprivacy.FailureData(job.Type, job.Payload, err, nil))

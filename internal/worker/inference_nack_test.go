@@ -69,8 +69,37 @@ func TestRedisUnservedInferenceRedeliversToPeer(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatalf("first claim = %v, %v", job, err)
 	}
-	if err := source.Nack(context.Background(), job, &InferenceUnservedError{Cause: errors.New("synthetic engine unavailable")}); err != nil {
-		t.Fatal(err)
+	// Model a poll that started before the handler refused this job. The
+	// replacement must not be published until that read has finished.
+	inFlight := source.beginPoll(time.Now())
+	nackDone := make(chan error, 1)
+	go func() {
+		nackDone <- source.Nack(context.Background(), job, &InferenceUnservedError{Cause: errors.New("synthetic engine unavailable")})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		source.mu.RLock()
+		yielding := source.yielding[queue]
+		source.mu.RUnlock()
+		if yielding {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("unserved queue was not yielded")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if entries, err := raw.XRange(context.Background(), queue, "-", "+").Result(); err != nil || len(entries) != 1 {
+		t.Fatalf("replacement published before prior read drained: %d, %v", len(entries), err)
+	}
+	source.endPoll(inFlight)
+	select {
+	case err := <-nackDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("unserved Nack did not finish after poll drained")
 	}
 	if queues := source.pollQueues(time.Now()); len(queues) != 0 {
 		t.Fatalf("refusing worker can immediately reclaim its own job: %v", queues)
