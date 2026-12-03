@@ -135,25 +135,45 @@ func TestCaptureMaskRefusesExistingClosedRootInRealBrowser(t *testing.T) {
 	}
 }
 
-func TestCaptureMaskRefusesEmbeddedFramesWithoutHidingThemInRealBrowser(t *testing.T) {
+func TestCaptureMaskVerifiesReachableFramesWithoutHidingThemInRealBrowser(t *testing.T) {
 	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
 		t.Skip("real browser test")
 	}
 	otherOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprint(w, "<!doctype html><p>synthetic frame</p>")
+		_, _ = fmt.Fprint(w, "<!doctype html><input type=password value=synthetic>")
 	}))
 	defer otherOrigin.Close()
-	for _, fixture := range []struct{ name, body string }{
-		{"same origin", `<!doctype html><body><iframe srcdoc="<p>synthetic frame</p>"></iframe>`},
-		{"other origin", `<!doctype html><body><iframe src="` + otherOrigin.URL + `"></iframe>`},
+	for _, fixture := range []struct {
+		name, body string
+		reachable  bool
+	}{
+		{"same origin", `<!doctype html><body><iframe srcdoc="<input type=password value=synthetic>"></iframe>`, true},
+		{"other origin", `<!doctype html><body><iframe src="` + otherOrigin.URL + `"></iframe>`, false},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			cdp, done := maskBrowserSession(t, fixture.body, nil)
 			defer done()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			if _, err := cdp.captureFirstFrame(ctx, 60); err == nil {
-				t.Fatal("embedded frame was captured")
+			_, captureErr := cdp.captureFirstFrame(ctx, 60)
+			if fixture.reachable && captureErr != nil {
+				t.Fatalf("reachable frame was refused: %v", captureErr)
+			}
+			if !fixture.reachable && captureErr == nil {
+				t.Fatal("unreachable frame was captured")
+			}
+			if fixture.reachable {
+				res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+					"expression":    "getComputedStyle(document.querySelector('iframe').contentDocument.querySelector('input')).webkitTextFillColor",
+					"returnByValue": true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, _ := res["result"].(map[string]any)
+				if result["value"] != "rgba(0, 0, 0, 0)" {
+					t.Fatalf("reachable frame input was visible: %v", result["value"])
+				}
 			}
 			res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
 				"expression":    "getComputedStyle(document.querySelector('iframe')).visibility",

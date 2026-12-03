@@ -46,13 +46,76 @@ func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 	if _, err := Install(call); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(methods, ",") != "Page.enable,Page.getFrameTree,Page.addScriptToEvaluateOnNewDocument,Page.getFrameTree,Page.createIsolatedWorld,Runtime.evaluate,DOM.getDocument" {
+	if strings.Join(methods, ",") != "Page.enable,Page.getFrameTree,Page.addScriptToEvaluateOnNewDocument,Page.getFrameTree,Page.createIsolatedWorld,Runtime.evaluate,Page.getFrameTree,DOM.getDocument" {
 		t.Fatalf("capture mask order = %v", methods)
 	}
 	for _, selector := range []string{`input, textarea, [contenteditable]`, `attributeFilter: ['type'`} {
 		if !strings.Contains(Script, selector) {
 			t.Fatalf("mask lacks %s", selector)
 		}
+	}
+}
+
+func TestInstallMasksVerifiedChildFrame(t *testing.T) {
+	frameTree := map[string]any{"frameTree": map[string]any{
+		"frame":       map[string]any{"id": "synthetic-parent", "loaderId": "parent-loader"},
+		"childFrames": []any{map[string]any{"frame": map[string]any{"id": "synthetic-child", "loaderId": "child-loader"}}},
+	}}
+	var worlds []string
+	call := func(method string, params map[string]any) (map[string]any, error) {
+		switch method {
+		case "Page.getFrameTree":
+			return frameTree, nil
+		case "Page.addScriptToEvaluateOnNewDocument":
+			return map[string]any{"identifier": "synthetic"}, nil
+		case "Page.createIsolatedWorld":
+			worlds = append(worlds, params["frameId"].(string))
+			return map[string]any{"executionContextId": len(worlds)}, nil
+		case "Runtime.evaluate":
+			if params["expression"] == reachableFramesScript {
+				return map[string]any{"result": map[string]any{"value": true}}, nil
+			}
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+		case "DOM.getDocument":
+			return map[string]any{"root": map[string]any{"nodeName": "#document", "children": []any{
+				map[string]any{"nodeName": "IFRAME", "frameId": "synthetic-child", "contentDocument": map[string]any{"nodeName": "#document"}},
+			}}}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	}
+	if _, err := Install(call); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(worlds, ",") != "synthetic-parent,synthetic-child" {
+		t.Fatalf("masked worlds = %v", worlds)
+	}
+}
+
+func TestInstallRefusesInaccessibleChildFrame(t *testing.T) {
+	frameTree := map[string]any{"frameTree": map[string]any{
+		"frame":       map[string]any{"id": "synthetic-parent", "loaderId": "parent-loader"},
+		"childFrames": []any{map[string]any{"frame": map[string]any{"id": "synthetic-child", "loaderId": "child-loader"}}},
+	}}
+	_, err := Install(func(method string, params map[string]any) (map[string]any, error) {
+		switch method {
+		case "Page.getFrameTree":
+			return frameTree, nil
+		case "Page.addScriptToEvaluateOnNewDocument":
+			return map[string]any{"identifier": "synthetic"}, nil
+		case "Page.createIsolatedWorld":
+			return map[string]any{"executionContextId": 7}, nil
+		case "Runtime.evaluate":
+			if params["expression"] == reachableFramesScript {
+				return map[string]any{"result": map[string]any{"value": false}}, nil
+			}
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	})
+	if err == nil {
+		t.Fatal("capture accepted a child frame inaccessible from its parent")
 	}
 }
 

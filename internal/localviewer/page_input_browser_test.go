@@ -108,6 +108,8 @@ func (f *fakeCDPPage) serve(conn *websocket.Conn) {
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}})
 		case "Page.addScriptToEvaluateOnNewDocument":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
+		case "Page.createIsolatedWorld":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"executionContextId": 7}})
 		case "DOM.getDocument":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"root": map[string]any{"nodeName": "#document"}}})
 		case "Runtime.evaluate":

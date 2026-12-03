@@ -62,10 +62,21 @@ const Script = `(() => {
   Object.defineProperty(window, '__citadelCaptureMaskInstalled', {value: true});
 })()`
 
+// A frame may be present in the CDP tree while its document is inaccessible
+// from the parent. Keep those captures closed until frame masking supports an
+// independent target session.
+const reachableFramesScript = `(() => [...document.querySelectorAll('iframe,frame')].every(frame => {
+  try { return !!frame.contentDocument; } catch (_) { return false; }
+}))()`
+
 // A page can set any predictable main-world property before attachment. Use a
 // fresh name for each browser document and reuse it across CDP connections to
 // the same document, so repeated still captures do not add observers.
-type Guard struct{ script string }
+type Guard struct {
+	script         string
+	mu             sync.Mutex
+	verifiedFrames map[string]string // frame ID to loader ID
+}
 
 type documentGuard struct {
 	loaderID string
@@ -149,40 +160,107 @@ func (guard *Guard) Verify(call Command) error {
 		return fmt.Errorf("capture mask unavailable")
 	}
 	tree, _ := frameTree["frameTree"].(map[string]any)
+	verified := make(map[string]string)
+	if err := guard.verifyFrameTree(call, tree, verified); err != nil {
+		return fmt.Errorf("capture mask unavailable")
+	}
+	guard.mu.Lock()
+	guard.verifiedFrames = verified
+	guard.mu.Unlock()
+	return guard.Scan(call)
+}
+
+func (guard *Guard) verifyFrameTree(call Command, tree map[string]any, verified map[string]string) error {
 	frame, _ := tree["frame"].(map[string]any)
 	frameID, _ := frame["id"].(string)
-	if frameID == "" {
-		return fmt.Errorf("capture mask unavailable")
+	loaderID, _ := frame["loaderId"].(string)
+	if frameID == "" || loaderID == "" {
+		return fmt.Errorf("document identity missing")
 	}
 	world, err := call("Page.createIsolatedWorld", map[string]any{"frameId": frameID, "worldName": "citadel-capture-mask"})
 	if err != nil {
-		return fmt.Errorf("capture mask unavailable")
+		return err
 	}
 	contextID, ok := world["executionContextId"]
 	if !ok {
-		return fmt.Errorf("capture mask unavailable")
+		return fmt.Errorf("isolated world unavailable")
 	}
 	result, err := call("Runtime.evaluate", map[string]any{"expression": guard.script, "returnByValue": true, "contextId": contextID})
 	if err != nil || result["exceptionDetails"] != nil || result["result"] == nil {
-		return fmt.Errorf("capture mask unavailable")
+		return fmt.Errorf("mask evaluation failed")
 	}
-	return guard.Scan(call)
+	if children, ok := tree["childFrames"].([]any); ok && len(children) > 0 {
+		access, err := call("Runtime.evaluate", map[string]any{"expression": reachableFramesScript, "returnByValue": true, "contextId": contextID})
+		if err != nil || access["exceptionDetails"] != nil {
+			return fmt.Errorf("frame access check failed")
+		}
+		value, _ := access["result"].(map[string]any)
+		if value["value"] != true {
+			return fmt.Errorf("unreachable child frame")
+		}
+	}
+	verified[frameID] = loaderID
+	if children, ok := tree["childFrames"].([]any); ok {
+		for _, child := range children {
+			nested, ok := child.(map[string]any)
+			if !ok || guard.verifyFrameTree(call, nested, verified) != nil {
+				return fmt.Errorf("child frame mask failed")
+			}
+		}
+	}
+	return nil
 }
 
 // Scan refuses embedded content that the isolated-world mask cannot inspect.
 // Screencast callers run it after each frame is captured and before forwarding.
 func (guard *Guard) Scan(call Command) error {
+	frameTree, err := call("Page.getFrameTree", nil)
+	if err != nil {
+		return fmt.Errorf("capture mask unavailable: frame tree unavailable")
+	}
+	tree, _ := frameTree["frameTree"].(map[string]any)
+	current := make(map[string]string)
+	if !collectFrameTree(tree, current) {
+		return fmt.Errorf("capture mask unavailable: frame identity missing")
+	}
+	guard.mu.Lock()
+	verified := guard.verifiedFrames
+	guard.mu.Unlock()
+	for id, loader := range current {
+		if verified[id] != loader {
+			return fmt.Errorf("capture mask unavailable: unverified frame")
+		}
+	}
 	// A closed root cannot be reached from the isolated world. CDP can see it
 	// with pierce=true; refuse the capture rather than publishing an image
 	// whose fields we cannot verify were masked.
 	dom, err := call("DOM.getDocument", map[string]any{"depth": -1, "pierce": true})
-	if err != nil || !captureTreeSafe(dom) {
+	if err != nil || !captureTreeSafe(dom, current) {
 		return fmt.Errorf("capture mask unavailable: unverified embedded content")
 	}
 	return nil
 }
 
-func captureTreeSafe(dom map[string]any) bool {
+func collectFrameTree(tree map[string]any, frames map[string]string) bool {
+	frame, _ := tree["frame"].(map[string]any)
+	id, _ := frame["id"].(string)
+	loader, _ := frame["loaderId"].(string)
+	if id == "" || loader == "" {
+		return false
+	}
+	frames[id] = loader
+	if children, ok := tree["childFrames"].([]any); ok {
+		for _, child := range children {
+			nested, ok := child.(map[string]any)
+			if !ok || !collectFrameTree(nested, frames) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func captureTreeSafe(dom map[string]any, verified map[string]string) bool {
 	root, ok := dom["root"].(map[string]any)
 	if !ok {
 		return false
@@ -194,7 +272,12 @@ func captureTreeSafe(dom map[string]any) bool {
 		if node["shadowRootType"] == "closed" {
 			return false
 		}
-		if IsEmbeddedContent(node["nodeName"]) {
+		if node["nodeName"] == "IFRAME" || node["nodeName"] == "FRAME" {
+			frameID, _ := node["frameId"].(string)
+			if frameID == "" || verified[frameID] == "" || node["contentDocument"] == nil {
+				return false
+			}
+		} else if IsEmbeddedContent(node["nodeName"]) {
 			return false
 		}
 		for _, field := range []string{"children", "shadowRoots", "pseudoElements"} {

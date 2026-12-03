@@ -12,15 +12,16 @@ The node masks every text entry field before publishing a screenshot or browser
 stream frame, including password and code inputs without autocomplete hints.
 This broad rule also hides search, chat and editor text from the live viewer.
 The mask runs in an isolated browser world so page code cannot replace its DOM
-query methods. An existing closed shadow root or embedded frame refuses capture;
-if a closed root or embedded frame appears during a stream, the stream stops
+query methods. Reachable child frames are masked in their own isolated worlds.
+An inaccessible frame or existing closed shadow root refuses capture; if a
+closed root or embedded frame appears during a stream, the stream stops
 before another frame is published. A new open root is masked and its first
 stream image is replaced with a fresh capture after verification. The node
 never changes a frame's visibility in the live page. A
 failed mask installation or verification refuses capture. Masking does not
 change the submitted form value. A page that deliberately paints a value
 outside its input field (for example in a canvas) is outside this field mask's
-scope; cross-origin frames and closed shadow roots are not inspected.
+scope; inaccessible cross-origin frames and closed shadow roots are not inspected.
 
 On upgrade, rotate pre-upgrade node logs and dead-letter records under the
 operator's retention policy: older versions may have retained typed text.
