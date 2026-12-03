@@ -65,7 +65,7 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 		t.Skip("real browser test")
 	}
 	frames := make(chan screencastFrame, 4)
-	cdp, done := maskBrowserSession(t, `<!doctype html><input id="code" value="123456"><input id="otp-switch" type="hidden" value="654321"><input id="ac" autocomplete="section-synthetic one-time-code" value="246810"><input id="search" value="ordinary">`,
+	cdp, done := maskBrowserSession(t, `<!doctype html><input id="code" value="123456"><input id="otp-switch" type="hidden" value="654321"><input id="ac" autocomplete="section-synthetic one-time-code" value="246810"><input id="search" value="ordinary"><input id="code-button" type="button" value="ordinary">`,
 		func(frame screencastFrame) {
 			select {
 			case frames <- frame:
@@ -110,6 +110,17 @@ func TestCaptureMaskLateFieldsInRealBrowser(t *testing.T) {
 	ordinaryResult, _ := ordinary["result"].(map[string]any)
 	if ordinaryResult["value"] == "rgba(0, 0, 0, 0)" {
 		t.Fatal("ordinary text field was masked")
+	}
+	button, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    "getComputedStyle(document.querySelector('#code-button')).webkitTextFillColor",
+		"returnByValue": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buttonResult, _ := button["result"].(map[string]any)
+	if buttonResult["value"] == "rgba(0, 0, 0, 0)" {
+		t.Fatal("button with a code-like name was masked")
 	}
 	// Discard startup frames, then cause another paint after the style check.
 	for {

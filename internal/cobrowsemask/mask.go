@@ -17,6 +17,7 @@ import (
 // roots are refused by the CDP capture guard; open roots can be rescanned.
 const Script = `(() => {
   const selector = 'input';
+  const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
   const sensitiveAC = ac => {
     const toks = String(ac || '').toLowerCase().split(/[ \t\n\f\r]+/).filter(Boolean);
     if (toks.at(-1) === 'webauthn') toks.pop();
@@ -27,7 +28,7 @@ const Script = `(() => {
   };
   const sensitive = field => {
     if (field.type === 'password' || sensitiveAC(field.autocomplete)) return true;
-    if (field.type === 'hidden') return false;
+    if (nonTextTypes.has(field.type)) return false;
     const label = String(field.name || '') + ' ' + String(field.id || '');
     if (/(?:^|[^a-z])(otp|one.?time|verification.?code|auth.?code|pin|code)(?:$|[^a-z])/i.test(label)) return true;
     const max = Number(field.maxLength);
