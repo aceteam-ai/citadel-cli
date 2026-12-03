@@ -2,9 +2,11 @@ package apps
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -41,6 +43,10 @@ func stoppedLegacyWebUIInspect(id, dataDir string) string {
 	inspect := legacyWebUIInspect(id, dataDir)
 	inspect = strings.Replace(inspect, `"Running":true`, `"Running":false`, 1)
 	return strings.Replace(inspect, `"NetworkSettings":{"Networks":{"bridge":{}},"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8103"}]}`, `"NetworkSettings":{"Networks":{"bridge":{}},"Ports":{}`, 1)
+}
+
+func hostWebUIInspect(id, dataDir string) string {
+	return `{"Id":"` + id + `","Config":{"Image":"ghcr.io/open-webui/open-webui:main","Env":["OLLAMA_BASE_URL=http://127.0.0.1:11434","HOST=127.0.0.1","PORT=8103"],"Labels":{"ai.aceteam.citadel.webui-migration":"1"}},"State":{"Running":true},"HostConfig":{"NetworkMode":"host","RestartPolicy":{"Name":"unless-stopped"}},"Mounts":[{"Source":"` + dataDir + `/data","Destination":"/app/backend/data"}]}`
 }
 
 func peerInspect() string {
@@ -212,5 +218,134 @@ func TestReconcileNativeWebUILeavesHostGatewayInstallAlone(t *testing.T) {
 	}
 	if len(runner.calls) != 0 {
 		t.Fatalf("native web UI was changed: %v", runner.calls)
+	}
+}
+
+func TestLegacyNativeWebUINoticeDoesNotMutate(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native host networking is Linux-only")
+	}
+	oldID := strings.Repeat("a", 64)
+	state := webUIState(t, oldID)
+	dataDir, _ := AppDataDir(webUIName)
+	runner := &migrationRunner{t: t, steps: []migrationStep{{"docker inspect --format {{json .}} citadel-app-ollama-webui", legacyWebUIInspect(oldID, dataDir), nil}}}
+	notice, err := LegacyNativeWebUINotice(context.Background(), runner, state, true)
+	if err != nil || !notice || len(runner.steps) != 0 || len(runner.calls) != 1 {
+		t.Fatalf("legacy notice = %v, %v; calls = %v", notice, err, runner.calls)
+	}
+	if !strings.Contains(NativeWebUINotice, "--host-network") || !strings.Contains(NativeWebUINotice, "loopback-only") {
+		t.Fatal("notice omitted the opt-in or isolation reason")
+	}
+}
+
+func TestNativeWebUIOptInMigrationAndPersistence(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native host networking is Linux-only")
+	}
+	oldID, newID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	state := webUIState(t, oldID)
+	old, _ := state.Get(webUIName)
+	old.HostNetwork = true // Explicit operator choice, before migration.
+	state.Set(old)
+	dataDir, _ := AppDataDir(webUIName)
+	runner := &migrationRunner{t: t, steps: []migrationStep{
+		{"docker inspect --format {{json .}} citadel-app-ollama-webui", legacyWebUIInspect(oldID, dataDir), nil},
+		{"docker inspect --format {{json .}} citadel-app-ollama-webui-migration-backup", "", errors.New("not found")},
+		{"docker rename citadel-app-ollama-webui citadel-app-ollama-webui-migration-backup", "", nil},
+		{"docker stop citadel-app-ollama-webui-migration-backup", "", nil},
+		{"docker run -d", newID, nil},
+		{"docker inspect --format {{.State.Status}} citadel-app-ollama-webui", "running", nil},
+		{"docker rm -f citadel-app-ollama-webui-migration-backup", "", nil},
+	}}
+	if err := ReconcileOllamaWebUI(context.Background(), runner, state, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.steps) != 0 || !strings.Contains(runner.calls[4], "--network host") || !strings.Contains(runner.calls[4], "HOST=127.0.0.1") {
+		t.Fatalf("opt-in migration incomplete: %v", runner.calls)
+	}
+	bytes, err := os.ReadFile(state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]InstalledApp
+	if err := json.Unmarshal(bytes, &saved); err != nil {
+		t.Fatal(err)
+	}
+	got := saved[webUIName]
+	if !got.HostNetwork || got.ContainerID != newID[:12] {
+		t.Fatalf("opt-in not durable: %+v", got)
+	}
+}
+
+func TestNativeWebUIOptInRollback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native host networking is Linux-only")
+	}
+	oldID := strings.Repeat("a", 64)
+	state := webUIState(t, oldID)
+	old, _ := state.Get(webUIName)
+	old.HostNetwork = true
+	state.Set(old)
+	dataDir, _ := AppDataDir(webUIName)
+	runner := &migrationRunner{t: t, steps: []migrationStep{
+		{"docker inspect --format {{json .}} citadel-app-ollama-webui", legacyWebUIInspect(oldID, dataDir), nil},
+		{"docker inspect --format {{json .}} citadel-app-ollama-webui-migration-backup", "", errors.New("not found")},
+		{"docker rename citadel-app-ollama-webui citadel-app-ollama-webui-migration-backup", "", nil},
+		{"docker stop citadel-app-ollama-webui-migration-backup", "", nil},
+		{"docker run -d", "", errors.New("run failed")},
+		{"docker inspect --format {{json .}} citadel-app-ollama-webui", "", errors.New("not found")},
+		{"docker rename citadel-app-ollama-webui-migration-backup citadel-app-ollama-webui", "", nil},
+		{"docker start citadel-app-ollama-webui", "", nil},
+	}}
+	if err := ReconcileOllamaWebUI(context.Background(), runner, state, true); err == nil {
+		t.Fatal("failed migration accepted")
+	}
+	if len(runner.steps) != 0 {
+		t.Fatalf("rollback incomplete: %+v", runner.steps)
+	}
+	got, _ := state.Get(webUIName)
+	if got.ContainerID != oldID[:12] {
+		t.Fatalf("state changed after rollback: %+v", got)
+	}
+}
+
+func TestNativeWebUIRecoversCrashBetweenInstallAndSave(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native host networking is Linux-only")
+	}
+	oldID, newID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	state := webUIState(t, oldID)
+	old, _ := state.Get(webUIName)
+	old.HostNetwork = true
+	state.Set(old)
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := &State{Apps: map[string]InstalledApp{}, path: state.path}
+	if err := json.Unmarshal(data, &restarted.Apps); err != nil {
+		t.Fatal(err)
+	}
+	dataDir, _ := AppDataDir(webUIName)
+	runner := &migrationRunner{t: t, steps: []migrationStep{
+		{"docker inspect --format {{json .}} citadel-app-ollama-webui", hostWebUIInspect(newID, dataDir), nil},
+		{"docker inspect --format {{json .}} citadel-app-ollama-webui-migration-backup", stoppedLegacyWebUIInspect(oldID, dataDir), nil},
+		{"docker rm -f citadel-app-ollama-webui", "", nil},
+		{"docker rename citadel-app-ollama-webui-migration-backup citadel-app-ollama-webui", "", nil},
+		{"docker start citadel-app-ollama-webui", "", nil},
+		{"docker rename citadel-app-ollama-webui citadel-app-ollama-webui-migration-backup", "", nil},
+		{"docker stop citadel-app-ollama-webui-migration-backup", "", nil},
+		{"docker run -d", newID, nil},
+		{"docker inspect --format {{.State.Status}} citadel-app-ollama-webui", "running", nil},
+		{"docker rm -f citadel-app-ollama-webui-migration-backup", "", nil},
+	}}
+	if err := ReconcileOllamaWebUI(context.Background(), runner, restarted, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.steps) != 0 {
+		t.Fatalf("recovery incomplete: %+v", runner.steps)
 	}
 }

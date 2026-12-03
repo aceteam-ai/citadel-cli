@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"text/tabwriter"
 	"time"
 
@@ -61,6 +62,7 @@ var appStartCmd = &cobra.Command{
 }
 
 var appUninstallKeepData bool
+var appHostNetwork bool
 
 var appUninstallCmd = &cobra.Command{
 	Use:   "uninstall <name>",
@@ -80,6 +82,8 @@ func init() {
 
 	appUninstallCmd.Flags().BoolVar(&appUninstallKeepData, "keep-data", false,
 		"Preserve the app's data directory instead of deleting it")
+	appInstallCmd.Flags().BoolVar(&appHostNetwork, "host-network", false,
+		"Opt in to host networking for a native Linux Ollama web UI; it shares the host network namespace and can reach other loopback-only services (use citadel-managed Ollama to avoid this)")
 }
 
 // reconcileInstalledWebUI is best effort during node startup. An app migration
@@ -93,12 +97,23 @@ func reconcileInstalledWebUI(ctx context.Context) {
 	if _, installed := state.Get("ollama-webui"); !installed {
 		return
 	}
+	if notice, err := apps.LegacyNativeWebUINotice(ctx, apps.ExecRunner{}, state, webUIUsesNativeOllama()); err == nil && notice {
+		Log("%s", apps.NativeWebUINotice)
+		return
+	}
 	if err := apps.ReconcileOllamaWebUI(ctx, apps.ExecRunner{}, state, webUIUsesNativeOllama()); err != nil {
 		Log("web UI migration: %v", err)
 	}
 }
 
 func webUIUsesNativeOllama() bool {
+	return webUIUsesNativeOllamaWith(
+		func() bool { return apps.ComposeOllamaAvailable(context.Background(), apps.ExecRunner{}) },
+		func() bool { return internalServices.IsNativeServiceServing("ollama") },
+	)
+}
+
+func webUIUsesNativeOllamaWith(composeAvailable, nativeServing func() bool) bool {
 	manifest, _, err := findAndReadManifest()
 	if err == nil && manifest != nil {
 		for _, service := range manifest.Services {
@@ -107,7 +122,17 @@ func webUIUsesNativeOllama() bool {
 			}
 		}
 	}
-	return internalServices.IsNativeServiceServing("ollama")
+	if composeAvailable() {
+		return false
+	}
+	return nativeServing()
+}
+
+func requireNativeWebUIOptIn(native, opted, persisted bool) error {
+	if native && runtime.GOOS == "linux" && !opted && !persisted {
+		return fmt.Errorf("native Linux Ollama web UI requires explicit --host-network: it shares the host network namespace and can reach other loopback-only services; use citadel-managed Ollama instead")
+	}
+	return nil
 }
 
 // runAppList shows the catalog with install status.
@@ -154,14 +179,24 @@ func runAppList(cmd *cobra.Command, args []string) error {
 
 // runAppInstall deploys an app.
 func runAppInstall(cmd *cobra.Command, args []string) error {
+	if override := resolveNodeDirOverride(); override != "" {
+		return fmt.Errorf("app install does not support --node-dir/CITADEL_NODE_DIR")
+	}
 	appName := args[0]
+	if appHostNetwork && appName != "ollama-webui" {
+		return fmt.Errorf("--host-network is only available for ollama-webui")
+	}
 
 	manifest, ok := apps.Lookup(appName)
 	if !ok {
 		return fmt.Errorf("unknown app: %s\nRun 'citadel app list' to see available apps", appName)
 	}
+	nativeWebUI := appName == "ollama-webui" && webUIUsesNativeOllama()
 	if appName == "ollama-webui" {
-		manifest = apps.OllamaWebUIManifest(webUIUsesNativeOllama())
+		manifest = apps.OllamaWebUIManifest(nativeWebUI)
+	}
+	if appHostNetwork && (!nativeWebUI || runtime.GOOS != "linux") {
+		return fmt.Errorf("--host-network requires native Ollama on Linux")
 	}
 
 	ctx := context.Background()
@@ -179,14 +214,32 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 	}
 
 	// Check if already installed.
-	if _, installed := state.Get(appName); installed {
+	if existing, installed := state.Get(appName); installed {
 		if appName == "ollama-webui" {
-			if err := apps.ReconcileOllamaWebUI(ctx, runner, state, webUIUsesNativeOllama()); err != nil {
+			previous := existing
+			if nativeWebUI && runtime.GOOS == "linux" && !existing.HostNetwork && !appHostNetwork {
+				fmt.Println(apps.NativeWebUINotice)
+				return nil
+			}
+			if appHostNetwork {
+				existing.HostNetwork = true
+				state.Set(existing)
+				if err := state.Save(); err != nil {
+					state.Set(previous)
+					return fmt.Errorf("could not save web UI host-network choice: %w", err)
+				}
+			}
+			if err := apps.ReconcileOllamaWebUI(ctx, runner, state, nativeWebUI); err != nil {
 				return fmt.Errorf("could not reconcile web UI: %w", err)
 			}
 		}
 		status := apps.ContainerStatus(ctx, runner, appName)
 		if status == "running" {
+			if appHostNetwork {
+				if err := state.Save(); err != nil {
+					return err
+				}
+			}
 			fmt.Printf("App %s is already installed and running.\n", appName)
 			return nil
 		}
@@ -196,12 +249,20 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to start app: %w", err)
 		}
 		if appName == "ollama-webui" {
-			if err := apps.ReconcileOllamaWebUI(ctx, runner, state, webUIUsesNativeOllama()); err != nil {
+			if err := apps.ReconcileOllamaWebUI(ctx, runner, state, nativeWebUI); err != nil {
 				return fmt.Errorf("could not reconcile web UI: %w", err)
+			}
+		}
+		if appHostNetwork {
+			if err := state.Save(); err != nil {
+				return err
 			}
 		}
 		fmt.Printf("Started %s.\n", appName)
 		return nil
+	}
+	if err := requireNativeWebUIOptIn(nativeWebUI, appHostNetwork, false); err != nil {
+		return err
 	}
 
 	// Allocate a host port.
@@ -271,6 +332,7 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 		Image:       manifest.Image,
 		ContainerID: containerID,
 		HostPort:    hostPort,
+		HostNetwork: appHostNetwork,
 	})
 	if err := state.Save(); err != nil {
 		_ = apps.Stop(ctx, runner, appName)
@@ -339,6 +401,11 @@ func runAppStatus(cmd *cobra.Command, args []string) error {
 		url := fmt.Sprintf("http://localhost:%d", installed.HostPort)
 		fmt.Fprintf(w, "%s\t%s\t%d\t%s\n", name, statusStr, installed.HostPort, url)
 	}
+	if _, installed := state.Get("ollama-webui"); installed {
+		if notice, err := apps.LegacyNativeWebUINotice(ctx, runner, state, webUIUsesNativeOllama()); err == nil && notice {
+			fmt.Fprintln(w, apps.NativeWebUINotice)
+		}
+	}
 
 	return nil
 }
@@ -370,6 +437,9 @@ func runAppStop(cmd *cobra.Command, args []string) error {
 
 // runAppStart starts a previously stopped app.
 func runAppStart(cmd *cobra.Command, args []string) error {
+	if override := resolveNodeDirOverride(); override != "" {
+		return fmt.Errorf("app start does not support --node-dir/CITADEL_NODE_DIR")
+	}
 	appName := args[0]
 
 	state, err := apps.LoadState()
@@ -377,12 +447,17 @@ func runAppStart(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to load app state: %w", err)
 	}
 
-	if _, ok := state.Get(appName); !ok {
+	installed, ok := state.Get(appName)
+	if !ok {
 		return fmt.Errorf("app %s is not installed. Run 'citadel app install %s' first", appName, appName)
 	}
 
 	ctx := context.Background()
 	runner := apps.ExecRunner{}
+	if appName == "ollama-webui" && webUIUsesNativeOllama() && runtime.GOOS == "linux" && !installed.HostNetwork {
+		fmt.Println(apps.NativeWebUINotice)
+		return nil
+	}
 
 	fmt.Printf("Starting %s...\n", appName)
 	if err := apps.Start(ctx, runner, appName); err != nil {

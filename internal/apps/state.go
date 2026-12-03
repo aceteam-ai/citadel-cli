@@ -17,6 +17,7 @@ type InstalledApp struct {
 	Image       string `json:"image"`
 	ContainerID string `json:"container_id"`
 	HostPort    int    `json:"host_port"`
+	HostNetwork bool   `json:"host_network,omitempty"`
 }
 
 // State persists the set of installed apps and their port assignments.

@@ -488,7 +488,6 @@ var bindHatchLiteralHostPortEngines = map[string]struct {
 // copies are the citadel-services catalog modules (services/claudecode,
 // services/hermes), per this repo's CLAUDE.md.
 var nonLoopbackServiceMapAllowlist = map[string]string{
-
 	// extraction/diffusers/transcribe moved to a loopback default in the
 	// aceteam-ai/citadel-cli#1060 sweep (bind hatch), so they are no longer
 	// non-loopback and hit the loopbackOnly early-return in TestServiceMapBindSweep.

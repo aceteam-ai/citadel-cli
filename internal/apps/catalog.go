@@ -148,8 +148,9 @@ func Lookup(name string) (AppManifest, bool) {
 }
 
 // OllamaWebUIManifest selects the endpoint for the configured Ollama service.
-// On Linux the native service uses host networking with the UI bound to
-// loopback. Other hosts use the Docker host gateway. Only a Compose service
+// On Linux the native service requires explicit host-network opt-in, enforced
+// by the app command before this manifest is installed. Other hosts use the
+// Docker host gateway. Only a Compose service
 // provides the private network peer used by the default catalog entry.
 func OllamaWebUIManifest(native bool) AppManifest {
 	m, _ := Lookup("ollama-webui")

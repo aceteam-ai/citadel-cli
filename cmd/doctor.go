@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/apps"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/service"
@@ -71,6 +72,7 @@ type doctorReport struct {
 	updateDiagnostics   []service.WorkerUpdateDiagnostic
 	updateDiagnosisNote string
 	browserReadiness    []browserReadinessCheck
+	webUINotice         string
 }
 
 // ok reports whether doctor found a problem worth a non-zero exit. Engine
@@ -162,6 +164,15 @@ func runDoctorChecks() doctorReport {
 	r := runDoctorChecksFor(platform.IsDarwin(), currentManagedServiceHealth)
 	r.updateDiagnostics, r.updateDiagnosisNote = currentManagedUpdateDiagnostics()
 	r.browserReadiness = cobrowseReadiness(nodePermissionsDir(), productionBrowserReadinessProbes())
+	if resolveNodeDirOverride() == "" {
+		if state, err := apps.LoadState(); err == nil {
+			if _, installed := state.Get("ollama-webui"); installed {
+				if notice, err := apps.LegacyNativeWebUINotice(context.Background(), apps.ExecRunner{}, state, webUIUsesNativeOllama()); err == nil && notice {
+					r.webUINotice = apps.NativeWebUINotice
+				}
+			}
+		}
+	}
 	return r
 }
 
@@ -222,6 +233,10 @@ func runDoctorChecksFor(isDarwin bool, serviceHealthFn func() ([]managedServiceH
 // renderDoctorReport prints a human-readable report to w.
 func renderDoctorReport(w io.Writer, r doctorReport) {
 	headerColor.Fprintln(w, "--- 🩺 Citadel Doctor ---")
+	if r.webUINotice != "" {
+		headerColor.Fprintln(w, "\nAPP NETWORK")
+		fmt.Fprintln(w, "  [WARN] "+r.webUINotice)
+	}
 	if len(r.browserReadiness) > 0 {
 		headerColor.Fprintln(w, "\nCO-BROWSE READINESS")
 		for _, check := range r.browserReadiness {

@@ -188,6 +188,14 @@ func TestEngineBindDriftRequiresRecreate(t *testing.T) {
 			want:     false,
 		},
 		{
+			name:     "ollama bind:all remains intentional and does not recreate",
+			service:  "ollama",
+			content:  services.ServiceMap["ollama"],
+			bindings: []hostBinding{{HostIP: "0.0.0.0", HostPort: 11434}},
+			env:      map[string]string{services.EnvOllamaBind: services.AllInterfacesBindAddr},
+			want:     false,
+		},
+		{
 			// aceteam-ai/citadel-cli#1060 extended the drift set to
 			// extraction/diffusers/transcribe: a running 0.0.0.0
 			// container of one of these (from a pre-#1060 binary) is now recreated.

@@ -140,6 +140,13 @@ func composeDefaultNetwork(ctx context.Context, runner CommandRunner, peer strin
 	return network, nil
 }
 
+// ComposeOllamaAvailable checks the managed peer before a loopback port probe,
+// since a Compose container may also publish its API on host loopback.
+func ComposeOllamaAvailable(ctx context.Context, runner CommandRunner) bool {
+	_, err := composeDefaultNetwork(ctx, runner, "citadel-ollama")
+	return err == nil
+}
+
 // Stop stops a running app container.
 func Stop(ctx context.Context, runner CommandRunner, appName string) error {
 	containerName := ContainerName(appName)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 )
 
@@ -72,6 +73,51 @@ func webUIEnv(container webUIContainer) string {
 	return ""
 }
 
+func webUIHasEnv(container webUIContainer, value string) bool {
+	for _, entry := range container.Config.Env {
+		if entry == value {
+			return true
+		}
+	}
+	return false
+}
+
+// NativeWebUINotice is shown before any start or migration of a legacy native
+// Linux UI. The old bridge container is left untouched until explicit opt-in.
+const NativeWebUINotice = "Managed web UI cannot reach loopback-only native Ollama from its bridge network. To recreate it with host networking, run: citadel app install ollama-webui --host-network. This shares the host network namespace and can reach other loopback-only services. Alternatively, use citadel-managed Ollama."
+
+func LegacyNativeWebUINotice(ctx context.Context, runner CommandRunner, state *State, native bool) (bool, error) {
+	if !native || runtime.GOOS != "linux" {
+		return false, nil
+	}
+	installed, ok := state.Get(webUIName)
+	if !ok || installed.HostNetwork {
+		return false, nil
+	}
+	current, exists, err := inspectWebUI(ctx, runner, ContainerName(webUIName))
+	if err != nil || !exists {
+		return false, err
+	}
+	dataDir, err := AppDataDir(webUIName)
+	if err != nil {
+		return false, err
+	}
+	return webUIOwned(current, installed) &&
+		webUIEnv(current) == "http://host.docker.internal:11434" &&
+		legacyWebUIShape(current, installed, dataDir), nil
+}
+
+func hostWebUIShape(container webUIContainer, installed InstalledApp, dataDir string) bool {
+	return container.HostConfig.NetworkMode == "host" &&
+		len(container.HostConfig.PortBindings) == 0 &&
+		container.HostConfig.RestartPolicy.Name == "unless-stopped" &&
+		len(container.Mounts) == 1 && container.Mounts[0].Source == dataDir+"/data" &&
+		container.Mounts[0].Destination == "/app/backend/data" &&
+		webUIEnv(container) == "http://127.0.0.1:11434" &&
+		webUIHasEnv(container, "HOST=127.0.0.1") &&
+		webUIHasEnv(container, fmt.Sprintf("PORT=%d", installed.HostPort))
+}
+
 func legacyWebUIShape(container webUIContainer, installed InstalledApp, dataDir string) bool {
 	if container.HostConfig.NetworkMode != "default" && container.HostConfig.NetworkMode != "bridge" {
 		return false
@@ -110,14 +156,11 @@ func legacyWebUIShape(container webUIContainer, installed InstalledApp, dataDir 
 // and state are durable. It never mutates a container that differs from the
 // recorded managed container.
 func ReconcileOllamaWebUI(ctx context.Context, runner CommandRunner, state *State, native bool) error {
-	if native {
-		// The native engine has no Compose peer. Keep an existing native
-		// installation untouched; both host-network and host-gateway paths
-		// remain valid for their respective host platforms.
-		return nil
-	}
 	installed, ok := state.Get(webUIName)
 	if !ok {
+		return nil
+	}
+	if native && (runtime.GOOS != "linux" || !installed.HostNetwork) {
 		return nil
 	}
 	name := ContainerName(webUIName)
@@ -134,10 +177,13 @@ func ReconcileOllamaWebUI(ctx context.Context, runner CommandRunner, state *Stat
 	if err != nil {
 		return err
 	}
+	manifest := OllamaWebUIManifest(native)
 	if backupExists {
 		if currentExists && webUIOwned(current, installed) && webUIMigrationCreated(current) &&
 			webUIEnv(previous) == "http://host.docker.internal:11434" &&
-			previous.Config.Image == installed.Image && legacyWebUIShape(previous, installed, dataDir) {
+			previous.Config.Image == installed.Image && legacyWebUIShape(previous, installed, dataDir) &&
+			((native && hostWebUIShape(current, installed, dataDir)) ||
+				(!native && webUIEnv(current) == manifest.Env["OLLAMA_BASE_URL"])) {
 			// State was committed before the process stopped. The replacement is
 			// authoritative; finish disposal of the retained old container.
 			if _, err := runner.Run(ctx, "docker", "rm", "-f", backup); err != nil {
@@ -172,14 +218,19 @@ func ReconcileOllamaWebUI(ctx context.Context, runner CommandRunner, state *Stat
 	if !current.State.Running {
 		return nil // Preserve an operator-stopped app; app start reconciles it later.
 	}
-	manifest, _ := Lookup(webUIName)
-	wantNetwork, err := composeDefaultNetwork(ctx, runner, manifest.NetworkPeer)
-	if err != nil {
-		return err
-	}
-	if webUIEnv(current) == manifest.Env["OLLAMA_BASE_URL"] {
-		if _, ok := current.NetworkSettings.Networks[wantNetwork]; ok {
+	if native {
+		if hostWebUIShape(current, installed, dataDir) {
 			return nil
+		}
+	} else {
+		wantNetwork, err := composeDefaultNetwork(ctx, runner, manifest.NetworkPeer)
+		if err != nil {
+			return err
+		}
+		if webUIEnv(current) == manifest.Env["OLLAMA_BASE_URL"] {
+			if _, ok := current.NetworkSettings.Networks[wantNetwork]; ok {
+				return nil
+			}
 		}
 	}
 	if webUIEnv(current) != "http://host.docker.internal:11434" {
