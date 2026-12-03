@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -59,6 +60,17 @@ func TestConfirmLogoutReadsPipedYes(t *testing.T) {
 	confirmed, err := confirmLogout(reader, false, "Logout?")
 	if err != nil || !confirmed {
 		t.Fatalf("piped yes: confirmed=%v, err=%v", confirmed, err)
+	}
+}
+
+func TestConfirmLogoutBlockingPipeWithoutDeadlines(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	go func() { _, _ = writer.Write([]byte("y\n")) }()
+	confirmed, err := confirmLogout(reader, false, "Logout?")
+	if err != nil || !confirmed {
+		t.Fatalf("blocking pipe: confirmed=%v, err=%v", confirmed, err)
 	}
 }
 

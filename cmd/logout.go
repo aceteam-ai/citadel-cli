@@ -203,16 +203,36 @@ const logoutPromptTimeout = 500 * time.Millisecond
 // confirmLogout reads only one line, so a following --api-key-stdin value stays
 // available. A pipe with no prompt input must not hold a remote shell open.
 func confirmLogout(input io.Reader, isTerminal bool, action string) (bool, error) {
-	if file, ok := input.(*os.File); ok && !isTerminal {
-		if err := file.SetReadDeadline(time.Now().Add(logoutPromptTimeout)); err == nil {
-			defer file.SetReadDeadline(time.Time{})
-		} else if info, statErr := file.Stat(); statErr != nil || !info.Mode().IsRegular() {
-			return false, fmt.Errorf("refusing to prompt: rerun with --yes")
-		}
-	}
 	if isTerminal {
 		fmt.Printf("%s (y/N) ", action)
+		return readLogoutAnswer(input)
 	}
+	// Standard input on some platforms is a blocking pipe that cannot use
+	// SetReadDeadline. The caller exits the process on refusal, so a reader
+	// still blocked after the timeout cannot consume any subsequent input.
+	type result struct {
+		confirmed bool
+		err       error
+	}
+	answer := make(chan result, 1)
+	go func() {
+		confirmed, err := readLogoutAnswer(input)
+		answer <- result{confirmed: confirmed, err: err}
+	}()
+	timer := time.NewTimer(logoutPromptTimeout)
+	defer timer.Stop()
+	select {
+	case got := <-answer:
+		if got.err != nil {
+			return false, fmt.Errorf("refusing to prompt: rerun with --yes")
+		}
+		return got.confirmed, nil
+	case <-timer.C:
+		return false, fmt.Errorf("refusing to prompt: rerun with --yes")
+	}
+}
+
+func readLogoutAnswer(input io.Reader) (bool, error) {
 	var line [32]byte
 	for i := 0; i < len(line); i++ {
 		var one [1]byte
@@ -226,9 +246,6 @@ func confirmLogout(input io.Reader, isTerminal bool, action string) (bool, error
 		if err != nil {
 			if errors.Is(err, io.EOF) && i+n > 0 {
 				return logoutAnswer(line[:i+n]), nil
-			}
-			if !isTerminal {
-				return false, fmt.Errorf("refusing to prompt: rerun with --yes")
 			}
 			return false, err
 		}
