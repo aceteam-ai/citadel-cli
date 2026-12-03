@@ -162,7 +162,9 @@ and system user configuration (requires sudo).`,
 		// Handle --relogin: force fresh authentication while preserving network identity
 		// We disconnect but keep tsnet state (machine key) to preserve IP address
 		if initRelogin {
-			if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+			if initNewDevice {
+				fmt.Println("Relogin will request a fresh device registration; approve it in the intended organization.")
+			} else if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
 				fmt.Printf("Relogin keeps the existing registration with organization %s. To move organizations, run 'citadel logout --yes' first or use --new-device.\n", current.OrgID)
 			} else {
 				fmt.Println("Relogin refreshes authentication while preserving this device's network identity; use logout --yes to change organizations.")

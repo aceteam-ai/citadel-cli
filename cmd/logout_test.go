@@ -46,6 +46,22 @@ func TestConfirmLogoutOpenPipeFailsFast(t *testing.T) {
 	}
 }
 
+func TestConfirmLogoutReadsPipedYes(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if _, err := writer.WriteString("y\n"); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	confirmed, err := confirmLogout(reader, false, "Logout?")
+	if err != nil || !confirmed {
+		t.Fatalf("piped yes: confirmed=%v, err=%v", confirmed, err)
+	}
+}
+
 func TestReadLogoutAPIKeyStdinStrictFraming(t *testing.T) {
 	for _, tt := range []struct {
 		name, input, want string
