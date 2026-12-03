@@ -50,8 +50,17 @@ jobs:
           SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
           CI_RUN_ID: ${{ github.event.workflow_run.id }}
           DRAFT_RUN_ID: ${{ github.run_id }}
+          CITADEL_CI_DARWIN_COPY_DIR: ${{ github.workspace }}/ci-darwin-originals
           GOMAXPROCS: '4'
           GOFLAGS: '-p=4'
         run: >-
           python3 -I -B scripts/release_draft.py ci
           --commit "$SOURCE_SHA" --ci-run "$CI_RUN_ID" --run "$DRAFT_RUN_ID"
+      - name: Retain original Darwin archives for stage B verification
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: darwin-ci-originals
+          path: ci-darwin-originals/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
