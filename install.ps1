@@ -16,6 +16,60 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+
+# This public key must stay in sync with internal/releasesig.
+function Get-SignedArchiveHash([string]$ReleaseBase, [string]$ReleaseTag, [string]$ArchiveName, [string]$WorkDir) {
+    $openssl = Get-Command openssl -ErrorAction SilentlyContinue
+    if (-not $openssl) { throw "OpenSSL with Ed25519 support is required to verify releases." }
+    $checksumsPath = Join-Path $WorkDir "checksums.txt"
+    $signaturePath = Join-Path $WorkDir "checksums.txt.sig"
+    Invoke-WebRequest -Uri "$ReleaseBase/checksums.txt" -OutFile $checksumsPath -UseBasicParsing
+    Invoke-WebRequest -Uri "$ReleaseBase/checksums.txt.sig" -OutFile $signaturePath -UseBasicParsing
+    $checksums = [IO.File]::ReadAllBytes($checksumsPath)
+    $envelopeBytes = [IO.File]::ReadAllBytes($signaturePath)
+    if ($checksums.Length -eq 0 -or $checksums.Length -gt 65536 -or
+        $envelopeBytes.Length -eq 0 -or $envelopeBytes.Length -gt 4096) {
+        throw "Release signature or checksum manifest has an invalid size."
+    }
+    $envelope = [Text.Encoding]::UTF8.GetString($envelopeBytes) | ConvertFrom-Json
+    $fields = @($envelope.PSObject.Properties.Name | Sort-Object)
+    if ($fields.Count -ne 3 -or ($fields -join ",") -cne "key_id,sig,v" -or
+        $envelope.v -ne 1 -or $envelope.key_id -cne "acc280898c1b8791") {
+        throw "Release signature has an invalid format or key."
+    }
+    try { $sig = [Convert]::FromBase64String($envelope.sig) }
+    catch { throw "Release signature is not valid base64." }
+    if ($sig.Length -ne 64) { throw "Release signature has an invalid length." }
+    $rawSigPath = Join-Path $WorkDir "signature.raw"
+    [IO.File]::WriteAllBytes($rawSigPath, $sig)
+    $pubPath = Join-Path $WorkDir "release-public.pem"
+    $pem = "-----BEGIN PUBLIC KEY-----" + [Environment]::NewLine +
+        "MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=" + [Environment]::NewLine +
+        "-----END PUBLIC KEY-----" + [Environment]::NewLine
+    [IO.File]::WriteAllText($pubPath, $pem, [Text.Encoding]::ASCII)
+    & $openssl.Source pkeyutl -verify -pubin -inkey $pubPath -rawin -in $checksumsPath -sigfile $rawSigPath | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Release signature verification failed." }
+
+    $text = [Text.Encoding]::UTF8.GetString($checksums)
+    if (-not $text.EndsWith("`n")) { throw "Signed checksum manifest is malformed." }
+    $seen = @{}
+    $expected = $null
+    foreach ($line in $text.Substring(0, $text.Length - 1).Split("`n")) {
+        if ($line -cnotmatch '^([0-9a-f]{64}) [ *]([A-Za-z0-9._-]+)$') {
+            throw "Signed checksum manifest is malformed."
+        }
+        $digest = $Matches[1]
+        $name = $Matches[2]
+        if (-not $name.StartsWith("citadel_${ReleaseTag}_", [StringComparison]::Ordinal) -or $seen.ContainsKey($name)) {
+            throw "Signed checksum manifest does not match this release."
+        }
+        $seen[$name] = $true
+        if ($name -ceq $ArchiveName) { $expected = $digest }
+    }
+    if (-not $expected) { throw "Signed checksum manifest has no matching archive." }
+    return $expected
+}
+
 # Colors for output
 function Write-ColorOutput($ForegroundColor, $Message) {
     $fc = $host.UI.RawUI.ForegroundColor
@@ -91,7 +145,12 @@ if ($Version -eq "latest") {
 }
 
 # Construct download URL
-$downloadUrl = "https://github.com/aceteam-ai/citadel-cli/releases/download/$Version/citadel_${Version}_windows_${arch}.zip"
+if ($Version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+    throw "Invalid release version."
+}
+$releaseBase = "https://github.com/aceteam-ai/citadel-cli/releases/download/$Version"
+$archiveName = "citadel_${Version}_windows_${arch}.zip"
+$downloadUrl = "$releaseBase/$archiveName"
 Write-Info "Download URL: $downloadUrl"
 
 # Create temporary directory
@@ -100,13 +159,18 @@ New-Item -ItemType Directory -Path $tempDir | Out-Null
 Write-Info "Using temp directory: $tempDir"
 
 try {
+    # Authenticate the manifest before downloading or extracting the archive.
+    $expectedHash = Get-SignedArchiveHash $releaseBase $Version $archiveName $tempDir
+
     # Download release
     $zipPath = Join-Path $tempDir "citadel.zip"
     Write-Info "Downloading Citadel CLI..."
 
     try {
         Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
-        Write-Success "Downloaded successfully"
+        $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -cne $expectedHash) { throw "Archive checksum verification failed." }
+        Write-Success "Downloaded and verified"
     } catch {
         Write-Error "Failed to download from $downloadUrl"
         Write-Error $_.Exception.Message

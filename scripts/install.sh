@@ -3,7 +3,7 @@
 # Citadel CLI Installer
 #
 # Fetches the latest stable version of the Citadel CLI from GitHub,
-# verifies its checksum, and installs it.
+# verifies its signed checksum manifest, and installs it.
 #
 # This script is designed to be idempotent and safe.
 #
@@ -130,7 +130,7 @@ add_to_path() {
 }
 
 check_deps() {
-  local deps=("curl" "tar" "grep" "cut")
+  local deps=("curl" "tar" "grep" "cut" "awk" "base64" "openssl" "wc")
 
   # On Linux, check for sha256sum; on macOS, use shasum
   local os
@@ -146,6 +146,62 @@ check_deps() {
       err "Required command '$dep' is not installed. Please install it and try again."
     fi
   done
+}
+
+# This key matches the compiled release key in internal/releasesig.
+# A key rotation must update both places before the new signer is used.
+release_public_key() {
+  cat <<'KEY'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=
+-----END PUBLIC KEY-----
+KEY
+}
+
+verify_release_manifest() {
+  local dir="$1"
+  local version="$2"
+  local archive="$3"
+  local envelope
+  local signature_b64
+  local expected
+
+  [ -s "$dir/checksums.txt" ] && [ -s "$dir/checksums.txt.sig" ] ||
+    err "Release checksum manifest or signature is missing."
+  if [ "$(wc -c < "$dir/checksums.txt")" -gt 65536 ]; then
+    err "Release checksum manifest is too large."
+  fi
+  # The release signer emits this exact one-line JSON envelope. The strict
+  # shape rejects unknown fields, reordering and trailing data.
+  if [ "$(wc -c < "$dir/checksums.txt.sig")" -gt 4096 ]; then
+    err "Release signature is too large."
+  fi
+  envelope=$(< "$dir/checksums.txt.sig")
+  if [[ ! "$envelope" =~ ^\{\"v\":1,\"key_id\":\"acc280898c1b8791\",\"sig\":\"([A-Za-z0-9+/=]+)\"\}$ ]]; then
+    err "Release signature has an invalid format or key."
+  fi
+  signature_b64="${BASH_REMATCH[1]}"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    printf '%s' "$signature_b64" | base64 -D > "$dir/signature.raw" || err "Release signature is invalid."
+  else
+    printf '%s' "$signature_b64" | base64 -d > "$dir/signature.raw" || err "Release signature is invalid."
+  fi
+  release_public_key > "$dir/release-public.pem"
+  if ! openssl pkeyutl -verify -pubin -inkey "$dir/release-public.pem" -rawin \
+      -in "$dir/checksums.txt" -sigfile "$dir/signature.raw" >/dev/null 2>&1; then
+    err "Release signature verification failed. OpenSSL with Ed25519 support is required."
+  fi
+
+  # Bind the signed manifest to this release and require one exact archive row.
+  expected=$(LC_ALL=C awk -v prefix="citadel_${version}_" -v target="$archive" '
+    {
+      if (NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/ ||
+          index($2, prefix) != 1 || $2 !~ /^[A-Za-z0-9._-]+$/ || seen[$2]++) bad=1
+      if ($2 == target) { count++; digest=$1 }
+    }
+    END { if (bad || count != 1) exit 1; print digest }
+  ' "$dir/checksums.txt") || err "Signed checksums do not match this release."
+  printf '%s' "$expected"
 }
 
 # --- Main Logic ---
@@ -200,26 +256,26 @@ install_citadel() {
 
   msg "Downloading Citadel CLI ${version} for ${arch}..."
 
-  # Download the archive and checksums
-  if ! curl -fsSL -o "${tmp_dir}/${binary_archive}" "${download_url_base}/${binary_archive}"; then
-    err "Failed to download binary archive. Check version and architecture."
+  if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    err "Invalid release version."
   fi
+  # Verify the release signature before trusting any checksum or extracting.
   if ! curl -fsSL -o "${tmp_dir}/${checksum_file}" "${download_url_base}/${checksum_file}"; then
     err "Failed to download checksums file."
   fi
+  if ! curl -fsSL -o "${tmp_dir}/checksums.txt.sig" "${download_url_base}/checksums.txt.sig"; then
+    err "Failed to download release signature."
+  fi
+  msg "Verifying release signature..."
+  local expected_checksum
+  expected_checksum=$(verify_release_manifest "$tmp_dir" "$version" "$binary_archive")
 
+  if ! curl -fsSL -o "${tmp_dir}/${binary_archive}" "${download_url_base}/${binary_archive}"; then
+    err "Failed to download binary archive. Check version and architecture."
+  fi
   msg "Verifying checksum..."
-  # checksums.txt contains hashes for all architectures, so we need to filter for our specific file.
   local os
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
-
-  # Extract just the checksum line for our binary
-  local expected_checksum
-  expected_checksum=$(grep "$binary_archive" "${tmp_dir}/${checksum_file}" | cut -d ' ' -f 1)
-
-  if [ -z "$expected_checksum" ]; then
-    err "Could not find checksum for ${binary_archive} in checksums file."
-  fi
 
   local actual_checksum
   if [ "$os" = "darwin" ]; then
