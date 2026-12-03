@@ -1,7 +1,12 @@
 // Package jobprivacy keeps delivery credentials out of retained job diagnostics.
 package jobprivacy
 
-import "strings"
+import (
+	"errors"
+	"strings"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
+)
 
 const FileFetch = "FILE_FETCH"
 const ObjectPull = "OBJECT_PULL"
@@ -128,10 +133,44 @@ func Error(kind string, payload map[string]any, err error) error {
 	if err == nil {
 		return nil
 	}
+	if CobrowseInputField(kind, payload) != "" {
+		return &redactedError{original: err, text: safeCobrowseInputError(err)}
+	}
 	if safe := Text(kind, payload, err.Error()); safe != err.Error() {
 		return &redactedError{original: err, text: safe}
 	}
 	return err
+}
+
+func safeCobrowseInputError(err error) string {
+	if incomplete, ok := platform.AsActionIncomplete(err); ok {
+		copy := *incomplete
+		copy.Cause = nil // A transport or page error may echo the input.
+		if copy.Action != "type" && copy.Action != "key" {
+			return "cobrowse input action details redacted"
+		}
+		if copy.Effects.Focused {
+			copy.Effects.FocusTag = "field" // The page supplied the tag.
+		}
+		return copy.Error()
+	}
+	for _, safe := range []error{
+		platform.ErrHandedOff, platform.ErrNotStarted, platform.ErrTargetChanged,
+		platform.ErrPageRefused, platform.ErrSelectorTooLong, platform.ErrTypeEmptyText,
+	} {
+		if errors.Is(err, safe) {
+			return safe.Error()
+		}
+	}
+	// These parser refusals are fixed literals and contain no payload values.
+	switch err.Error() {
+	case "type requires a 'session_id' field",
+		"type 'clear' must be true or false",
+		"type requires a 'text' field (empty text is allowed only with clear)",
+		"key requires session_id and key":
+		return err.Error()
+	}
+	return "cobrowse input action details redacted"
 }
 
 // FailureData keeps only a sanitized error for credential-bearing jobs.

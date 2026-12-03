@@ -2,13 +2,18 @@
 
 ## Browser data retention
 
-The browser session `type` action needs its text only while the job runs. The
-node removes that field from job renderings, failure status and dead-letter
-records, and deletes the original Redis stream entry after terminal
-acknowledgement. A pending retry still needs its original delivery payload.
-The node masks password and `autocomplete="one-time-code"` inputs before
-publishing a screenshot or browser stream frame; a failed mask installation
-refuses capture. The masking does not change the submitted form value.
+Browser session `type` and `key` actions need their input only while the job
+runs. The node removes those fields from job renderings, failure status and
+dead-letter records. In direct-Redis mode, it deletes the original stream
+entry after terminal acknowledgement. API and WebSocket delivery modes retain
+the original stream entry until the server trims it; those paths need a server
+retention change. A pending retry still needs its original delivery payload.
+The node masks text entry fields before publishing a screenshot or browser
+stream frame, including password and code inputs without autocomplete hints.
+An existing closed shadow root or embedded frame refuses capture; roots created
+after the mask is installed are observed, and later frames are hidden. A failed
+mask installation refuses capture. The
+masking does not change the submitted form value.
 
 On upgrade, rotate pre-upgrade node logs and dead-letter records under the
 operator's retention policy: older versions may have retained typed text.

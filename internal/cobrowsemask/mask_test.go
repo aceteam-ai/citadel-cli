@@ -33,10 +33,28 @@ func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 	if strings.Join(methods, ",") != "Page.enable,Page.addScriptToEvaluateOnNewDocument,Runtime.evaluate,DOM.getDocument" {
 		t.Fatalf("capture mask order = %v", methods)
 	}
-	for _, selector := range []string{`input, textarea, [contenteditable]`, `Element.prototype.attachShadow`, `attributeFilter: ['type'`} {
+	for _, selector := range []string{`input, textarea, [contenteditable], iframe, frame`, `Element.prototype.attachShadow`, `attributeFilter: ['type'`} {
 		if !strings.Contains(Script, selector) {
 			t.Fatalf("mask lacks %s", selector)
 		}
+	}
+}
+
+func TestInstallRefusesEmbeddedFrame(t *testing.T) {
+	err := Install(func(method string, _ map[string]any) (map[string]any, error) {
+		switch method {
+		case "Page.addScriptToEvaluateOnNewDocument":
+			return map[string]any{"identifier": "synthetic"}, nil
+		case "Runtime.evaluate":
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+		case "DOM.getDocument":
+			return map[string]any{"root": map[string]any{"children": []any{map[string]any{"nodeName": "IFRAME"}}}}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	})
+	if err == nil {
+		t.Fatal("capture accepted an unverified embedded frame")
 	}
 }
 

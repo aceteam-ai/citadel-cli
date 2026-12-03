@@ -9,11 +9,15 @@ import "fmt"
 // fields without autocomplete hints, late shadow roots, and type changes.
 const Script = `(() => {
   if (window.__citadelCaptureMaskInstalled) return;
-  const selector = 'input, textarea, [contenteditable]';
+  const selector = 'input, textarea, [contenteditable], iframe, frame';
   const nonTextTypes = new Set(['hidden', 'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color']);
   const observed = new WeakSet();
   const mask = (root) => {
     for (const field of root.querySelectorAll(selector)) {
+      if (field.localName === 'iframe' || field.localName === 'frame') {
+        field.style.setProperty('visibility', 'hidden', 'important');
+        continue; // Cross-origin child targets cannot be verified here.
+      }
       if (field.localName === 'input' && nonTextTypes.has(field.type.toLowerCase())) continue;
       if (field.hasAttribute('contenteditable') && field.getAttribute('contenteditable') === 'false') continue;
       const style = field.style;
@@ -78,13 +82,13 @@ func Install(call Command) error {
 	// from page JS. CDP can see it with pierce=true; refuse the capture rather
 	// than publishing an image whose fields we cannot verify were masked.
 	dom, err := call("DOM.getDocument", map[string]any{"depth": -1, "pierce": true})
-	if err != nil || !closedRootsAbsent(dom) {
-		return fmt.Errorf("capture mask unavailable: existing closed shadow root")
+	if err != nil || !captureTreeSafe(dom) {
+		return fmt.Errorf("capture mask unavailable: unverified embedded content")
 	}
 	return nil
 }
 
-func closedRootsAbsent(dom map[string]any) bool {
+func captureTreeSafe(dom map[string]any) bool {
 	root, ok := dom["root"].(map[string]any)
 	if !ok {
 		return false
@@ -94,6 +98,9 @@ func closedRootsAbsent(dom map[string]any) bool {
 		node := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if node["shadowRootType"] == "closed" {
+			return false
+		}
+		if node["nodeName"] == "IFRAME" || node["nodeName"] == "FRAME" {
 			return false
 		}
 		for _, field := range []string{"children", "shadowRoots", "pseudoElements"} {
