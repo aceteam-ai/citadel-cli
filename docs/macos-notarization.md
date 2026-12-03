@@ -28,6 +28,14 @@ draft; publication remains a third, explicit human decision.
 3. Only on the separate release machine, keep the offline Ed25519 release key
    configured as described in [release-signing.md](release-signing.md). No
    Ed25519 key or manifest-signing configuration is needed on the Mac.
+4. Stage A uses a separate Ed25519 attestation private key at
+   `~/.config/citadel-release/stage-a-attestation-ed25519.pem` on the Mac.
+   The release machine pins its matching public key at
+   `~/.config/citadel-release/stage-a-attestation-ed25519.pub.pem`, outside
+   the repository. Neither key may be an updater-trusted release key. The
+   private file must be regular and accessible only to its owner. The setup
+   helper in a later slice will provision these files; this slice does not
+   create or install keys.
 
 ## Per-release procedure
 
@@ -69,10 +77,12 @@ to `notarytool` using the stored profile, requires `Accepted`, and rechecks with
 This performs an online ticket lookup and refuses if unavailable or unsuccessful.
 Neither `spctl` nor `syspolicy_check` app assessment is used for bare executables,
 and the script never attempts to staple them. It repacks both tarballs and replaces **only those
-two Darwin assets**, adding `macos-stage-a.json`. The original `checksums.txt`,
+two Darwin assets**, adding `macos-stage-a.json` and its detached attestation
+signature `macos-stage-a.json.sig` in the same upload. The original `checksums.txt`,
 other four archives and CI receipt remain unchanged. The old checksum manifest
 is intentionally not valid for the transformed Darwin assets until Stage B.
-The script neither reads an Ed25519 key nor creates a manifest signature.
+The Mac reads only the separate stage A attestation key. It never reads the
+offline release key or creates a manifest signature.
 
 The bounded version-2 receipt binds the release ID, tag and CI source commit,
 all six original digests, both new Darwin archive/binary digests, the signing
@@ -82,25 +92,23 @@ version-1 assessment receipts refuse; operators must reconcile any existing draf
 before preparing a fresh Stage A receipt, never retry a partial upload blindly. It contains
 no keychain path, identity subject, credential, or raw tool output. The command
 prints the receipt's SHA256 only after verifying the remote upload. Its final
-stdout line is `STAGE_A_SHA256=<64 lowercase hex characters>` for a
-machine-readable handoff. Consumers must also require a successful command exit;
-they must not derive the expected digest from an editable draft asset.
-
-Transfer that digest directly from the Stage A operator to the release-machine
-operator through a trusted channel. Do not obtain the expected digest from the
-downloaded draft itself: the receipt is an operator attestation, not a CI-issued
-or Apple-signed attestation. The independent digest pins that exact attestation
-and its transformed bytes. No private signing material is transferred.
+stdout line is `STAGE_A_SHA256=<64 lowercase hex characters>` for an optional
+manual comparison. The Mac signs a separate domain-bound statement covering
+the tag, release ID, CI source commit and receipt digest. The signature has no
+private key material or credential in its arguments, output or draft asset.
+Consumers must require a successful stage A command exit.
 
 ### Stage B: manifest signing, on the release machine
 
 ```bash
-export CITADEL_APPLE_STAGE_A_SHA256='paste-stage-a-sha256-here'
 scripts/release.sh --sign-draft vX.Y.Z
 ```
 
-Stage B verifies the CI provenance again, requires the pinned receipt digest
-before key use, checks its closed metadata and archive/binary digests, and
+Stage B verifies the CI provenance again, then verifies the detached stage A
+signature against its local pinned public key before using the offline release
+key. If `CITADEL_APPLE_STAGE_A_SHA256` is set, it must match the attested
+receipt digest; the variable is optional. Stage B checks the receipt's closed
+metadata and archive/binary digests, and
 confirms that the other four archives still match CI. A pure Linux-compatible
 parser independently checks both thin Mach-O headers, the CMS-signature slot's
 presence, non-ad-hoc/hardened-runtime CodeDirectories and matching team IDs in
@@ -111,11 +119,14 @@ regenerates all six current checksum entries, signs with the offline Ed25519
 key and verifies the signature. It replaces only `checksums.txt`, uploads
 `checksums.txt.sig`, records the transformed manifest digest and verifies the
 draft again. No Apple tool or Apple credential is used on this machine.
-Recorded Apple outcomes are checked as the pinned operator's attestation;
+Recorded Apple outcomes are checked as the Mac's signed operator attestation;
 Stage B does not claim to repeat Apple's native verification on another OS.
 The parser does not authenticate CMS, certificate trust, code-page hashes,
 timestamps or notarization tickets. These remain the native Apple stage's
-responsibility, bound by the independently transferred receipt digest.
+responsibility, bound by the pinned attestation key and receipt digest. This
+slice does not yet compare signed Darwin code against the CI binary outside
+signature data; that separate release gate is required before unattended
+stage A is enabled.
 
 The parser accepts only the expected little-endian, thin 64-bit executables,
 bounded command tables (1 MiB/4096 commands), bounded signing containers

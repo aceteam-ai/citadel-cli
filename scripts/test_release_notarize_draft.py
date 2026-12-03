@@ -423,6 +423,7 @@ class NotaryTests(unittest.TestCase):
                 )
             release.rebuild_manifest(directory, TAG)
             (directory / release.APPLE_RECEIPT).write_bytes(b'stage A attestation')
+            (directory / release.APPLE_ATTESTATION).write_bytes(b'synthetic signature')
             result = release.replace_notarized_assets(runner, original, initial, directory, TAG)
             deleted = [argv[4] for kind, argv in runner.calls if kind == 'run'
                        and argv[:4] == ['gh', 'api', '--method', 'DELETE']]
