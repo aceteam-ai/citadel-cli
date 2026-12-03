@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,18 +34,21 @@ type fakeChrome struct {
 	cssViewportHeight float64
 	jpeg              []byte // raw bytes each frame carries (base64 on the wire)
 
-	mu               sync.Mutex
-	acks             int
-	mouse            []map[string]any
-	keys             []map[string]any
-	pastes           []string
-	conns            []*websocket.Conn
-	started          bool
-	methods          []string
-	evaluateValue    func(string) any
-	startEventMethod string
-	startEventParams map[string]any
-	closeOnMethod    string
+	mu                sync.Mutex
+	acks              int
+	mouse             []map[string]any
+	keys              []map[string]any
+	pastes            []string
+	conns             []*websocket.Conn
+	started           bool
+	methods           []string
+	evaluateValue     func(string) any
+	startEventMethod  string
+	startEventParams  map[string]any
+	closeOnMethod     string
+	failFrameScanOnce bool
+	domCalls          int
+	frameData         func(int) []byte
 
 	// connReg is signaled once per accepted CDP conn, AFTER it has been appended
 	// to conns. dialCDP returns to the test the instant the client sees the 101
@@ -174,6 +178,16 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 		case "Page.createIsolatedWorld":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"executionContextId": 7}})
 		case "DOM.getDocument":
+			f.mu.Lock()
+			f.domCalls++
+			fail := f.failFrameScanOnce && f.domCalls == 2
+			f.mu.Unlock()
+			if fail {
+				_ = conn.WriteJSON(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "document changed during scan"}})
+				// A later frame gives the client a chance to reverify the page.
+				f.sendFrame(conn, 2)
+				continue
+			}
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"root": map[string]any{"nodeName": "#document"}}})
 		case "Page.startScreencast":
 			f.mu.Lock()
@@ -296,10 +310,14 @@ func TestExportedCDPClientWaitsForMatchingResponse(t *testing.T) {
 }
 
 func (f *fakeChrome) sendFrame(conn *websocket.Conn, seq int) {
+	jpeg := f.jpeg
+	if f.frameData != nil {
+		jpeg = f.frameData(seq)
+	}
 	ev := map[string]any{
 		"method": "Page.screencastFrame",
 		"params": map[string]any{
-			"data":      base64.StdEncoding.EncodeToString(f.jpeg),
+			"data":      base64.StdEncoding.EncodeToString(jpeg),
 			"sessionId": seq,
 			"metadata": map[string]any{
 				"deviceWidth":  f.deviceWidth,
@@ -308,6 +326,54 @@ func (f *fakeChrome) sendFrame(conn *websocket.Conn, seq int) {
 		},
 	}
 	_ = conn.WriteJSON(ev)
+}
+
+func TestCDPScreencastRetriesFrameMaskFailure(t *testing.T) {
+	f := newFakeChrome()
+	f.totalFrames = 0
+	f.startEventMethod = "Page.frameStartedLoading"
+	f.startEventParams = map[string]any{}
+	f.failFrameScanOnce = true
+	f.frameData = func(seq int) []byte {
+		if seq == 1 {
+			return []byte("unverified frame")
+		}
+		return []byte("later frame")
+	}
+	defer f.close()
+	withFakeCDP(t, f)
+
+	frames := make(chan screencastFrame, 2)
+	cdp, err := dialCDP(9222, func(frame screencastFrame) { frames <- frame })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdp.Close()
+	if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frame := <-frames:
+		if !bytes.Equal(frame.jpeg, f.jpeg) {
+			t.Fatalf("forwarded an unverified frame: %q", frame.jpeg)
+		}
+	case <-cdp.Done():
+		t.Fatal("a frame mask failure ended the viewer")
+	case <-time.After(3 * time.Second):
+		t.Fatal("viewer did not recover after a transient frame mask failure")
+	}
+	select {
+	case <-cdp.Done():
+		t.Fatal("viewer closed after capture recovered")
+	default:
+	}
+	f.mu.Lock()
+	domCalls := f.domCalls
+	methods := append([]string(nil), f.methods...)
+	f.mu.Unlock()
+	if domCalls < 3 || !slices.Contains(methods, "Page.captureScreenshot") {
+		t.Fatalf("capture was not reverified after the failed scan: DOM calls=%d methods=%v", domCalls, methods)
+	}
 }
 
 func TestCDPScreencastKeepsEmbeddedContentUsable(t *testing.T) {

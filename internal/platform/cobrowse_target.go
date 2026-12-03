@@ -143,8 +143,9 @@ const FormDigestScript = `
 // encoded as [name, kind, value] tuples in order; files use
 // [name, "file", fileName, size, type, lastModified]. Unreadable metadata or a
 // FormData constructor that throws makes the target unverifiable (bad).
-// Entries named like a password, one-time-code or payment-card control are
-// dropped, conservatively by name. Composers outside the form (the focused one,
+// Password and password/one-time-code autocomplete entries are dropped by
+// control name. Other masked fields remain bound in the in-page digest without
+// returning their values. Composers outside the form (the focused one,
 // or the target) are added from their own text; one whose value cannot be read
 // is bad too. env supplies the DOM reads at prototype level, so a control named
 // "elements" or "getAttribute" cannot shadow them.
@@ -184,7 +185,7 @@ const FormSnapshotScript = cobrowsesensitive.AutocompleteScript + `
 					if (!nm0) continue; // an unnamed control submits nothing
 					var ty = String(els[i].type || "").toLowerCase(), ac = String(env.attr(els[i], "autocomplete") || "");
 					var key0 = "n:" + nm0;
-					if (sensitiveField(ty, ac, nm0, els[i].id)) {
+					if (fingerprintExcludedField(ty, ac)) {
 						sens[key0] = true;
 						exp[key0] = exp[key0] || [];
 						// What this control contributes if the submission is the browser's:
@@ -238,7 +239,7 @@ const FormSnapshotScript = cobrowsesensitive.AutocompleteScript + `
 			}
 			if (/^(password|submit|button|reset|image)$/.test(ty)) return;
 			var ac = String(env.attr(c, "autocomplete") || "");
-			if (sensitiveField(ty, ac, c.name, c.id)) return;
+			if (fingerprintExcludedField(ty, ac)) return;
 			var v;
 			if (tag === "select") v = Array.prototype.map.call(c.selectedOptions || [], function(o){ return o.value; }).join("\u0000");
 			else if (c.isContentEditable) v = env.text(c);

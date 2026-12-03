@@ -12,8 +12,9 @@ The node masks password, one-time-code and payment-card inputs before publishing
 a screenshot or browser stream frame. It recognizes password types, sensitive
 autocomplete tokens (including `cc-*`), and common code or PIN field names; other text fields
 remain visible to the viewer.
-Payment-card fields are also omitted from the form commit fingerprint. Other
-submitted fields, including destination and amount when present, remain bound.
+The form commit fingerprint excludes password and one-time-code controls.
+Payment-card and other masked fields remain bound in a digest computed inside
+the page; their values are never included in the snapshot returned to the node.
 The mask runs in an isolated browser world so page code cannot replace its DOM
 query methods. This field mask protects benign pages only: a page controls its
 own content and can deliberately paint a secret elsewhere or delay styling.
@@ -25,7 +26,8 @@ A new open root is masked and its first stream image is replaced with a fresh
 capture after verification. PDF plugins and cross-origin object or embed
 documents remain visible and are captured unmasked under the #2060 limit.
 The node never changes a frame's visibility in the live page. A
-failed mask installation or verification refuses capture. Masking does not
+failed mask installation at stream start refuses capture. A frame whose mask
+verification fails is dropped while the stream retries. Masking does not
 change the submitted form value. A page that deliberately paints a value
 outside its input field (for example in a canvas) is outside this field mask's
 scope.

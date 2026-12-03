@@ -2,20 +2,28 @@
 // shared by form snapshots and capture masking.
 package cobrowsesensitive
 
-// AutocompleteScript defines the shared field rule in the current JavaScript
-// scope. Capture masking and commit snapshots must agree about which submitted
-// values are sensitive.
+// AutocompleteScript defines browser-side field rules. Capture masking covers
+// additional sensitive fields, while commit snapshots keep those fields bound
+// in the in-page digest unless the original password/one-time-code exclusion
+// applies. Neither rule returns the field value to the caller.
 const AutocompleteScript = `
-function sensitiveAC(ac){
+function autocompleteFieldToken(ac){
   var toks = String(ac || "").toLowerCase().split(/[ \t\n\f\r]+/).filter(function(x){ return x !== ""; });
   if (toks.length && toks[toks.length - 1] === "webauthn") toks.pop();
   var i = 0;
   if (i < toks.length && toks[i].indexOf("section-") === 0 && toks[i].length > 8) i++;
   if (i < toks.length && (toks[i] === "shipping" || toks[i] === "billing")) i++;
-  if (toks.length - i !== 1) return false;
-  var f = toks[i];
+  return toks.length - i === 1 ? toks[i] : "";
+}
+function sensitiveAC(ac){
+  var f = autocompleteFieldToken(ac);
   return f === "current-password" || f === "new-password" || f === "one-time-code" ||
     (f.indexOf("cc-") === 0 && f.length > 3);
+}
+function fingerprintExcludedField(ty, ac){
+  if (String(ty || "").toLowerCase() === "password") return true;
+  var f = autocompleteFieldToken(ac);
+  return f === "current-password" || f === "new-password" || f === "one-time-code";
 }
 function sensitiveField(ty, ac, name, id){
   ty = String(ty || "").toLowerCase();

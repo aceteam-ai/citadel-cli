@@ -428,9 +428,11 @@ func (c *cdpClient) forwardVerifiedFrames() {
 			}
 			cancel()
 			if err != nil {
-				c.unsafeCapture.Store(true)
-				go c.Close()
-				return
+				// This frame has not passed the capture guard. A DOM read may time
+				// out or race an iframe navigation; retry a full mask pass on the
+				// next frame without ending the viewer or forwarding this image.
+				c.needsMask.Store(true)
+				continue
 			}
 			if !c.unsafeCapture.Load() && !c.needsMask.Load() {
 				c.onFrame(frame)
