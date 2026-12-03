@@ -787,9 +787,11 @@ func bridgeComposeArgs(project, composePath, envPath string, rest ...string) []s
 }
 
 // bridgeComposeEnv is the environment for bridge compose subprocesses. It does
-// NOT reuse cmd/service.go's composeEnv: that one injects the citadel-owned
-// host-port and workspace vars the embedded inference composes guard with `:?`,
-// none of which the bridge compose declares.
+// NOT reuse cmd/service.go's composeEnv: that one also injects the citadel-owned
+// host-port vars the embedded inference composes guard with `:?`, none of which
+// the bridge compose declares. It still exports the resolved CITADEL_WORKSPACE
+// like every citadel compose call, so a future bridge workspace bind cannot
+// start depending on a compose default (#1783).
 //
 // COMPOSE_IGNORE_ORPHANS silences the orphan warning. The bridge shares the
 // `services` compose project with every other module on the node (citadel-tei,
@@ -798,7 +800,11 @@ func bridgeComposeArgs(project, composePath, envPath string, rest ...string) []s
 // `bridge` service on the command line does not suppress it. Never pass
 // `--remove-orphans` here: in this shared project it would delete those modules.
 func bridgeComposeEnv() []string {
-	return append(os.Environ(), "COMPOSE_IGNORE_ORPHANS=true")
+	env := append(os.Environ(), "COMPOSE_IGNORE_ORPHANS=true")
+	if ws := resolveWorkspaceDir(); ws != "" {
+		env = append(env, "CITADEL_WORKSPACE="+ws)
+	}
+	return env
 }
 
 // runBridgeCompose executes `docker <args...>` and returns its combined output.
@@ -843,8 +849,10 @@ func bridgeContainerRunning(project string) bool {
 // the `bridge` service's container id(s); `-q` prints ids of containers for the
 // project (running ones), so an empty result means the stack is down.
 func bridgeContainerID(ctx context.Context, project string) (string, error) {
-	out, err := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, "-p", project,
-		"ps", "-q", whatsapp.BridgeService).Output()
+	cmd := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, "-p", project,
+		"ps", "-q", whatsapp.BridgeService)
+	cmd.Env = bridgeComposeEnv()
+	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}
