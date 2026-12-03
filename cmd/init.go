@@ -323,6 +323,7 @@ and system user configuration (requires sudo).`,
 				fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
 				os.Exit(1)
 			}
+			offerSharingAfterEnrollment(context.Background(), enrollmentNodeID, deviceAuthResult.Token.OrgID)
 			ip, _ := network.GetGlobalIPv4()
 			printNetworkSuccessInfo(nodeName, ip)
 			earlyNetworkConnected = true
