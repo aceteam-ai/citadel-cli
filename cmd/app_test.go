@@ -363,75 +363,77 @@ func TestAppPendingRecoveryCommands(t *testing.T) {
 		t.Skip("host networking is Linux-only")
 	}
 	for _, command := range []string{"install", "start", "startup", "uninstall"} {
-		t.Run(command, func(t *testing.T) {
-			useCmdFixtureHome(t, t.TempDir())
-			state, err := apps.LoadState()
-			if err != nil {
-				t.Fatal(err)
-			}
-			manifest := apps.OllamaWebUIManifest(true)
-			state.Set(apps.InstalledApp{Name: "ollama-webui", Image: manifest.Image, HostPort: 8103, HostNetwork: true})
-			if err := state.Save(); err != nil {
-				t.Fatal(err)
-			}
-			dataDir, _ := apps.AppDataDir("ollama-webui")
-			id := strings.Repeat("b", 64)
-			containerExists := false
-			inspect := fmt.Sprintf(`{"Id":%q,"Config":{"Image":%q,"Env":["OLLAMA_BASE_URL=http://127.0.0.1:11434","HOST=127.0.0.1","PORT=8103"],"Labels":{"ai.aceteam.citadel.webui-pending":"1"}},"State":{"Running":true},"HostConfig":{"NetworkMode":"host","RestartPolicy":{"Name":"unless-stopped"}},"Mounts":[{"Source":%q,"Destination":"/app/backend/data"}]}`, id, manifest.Image, dataDir+"/data")
-			runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
-				switch args[0] {
-				case "info":
-					return "", nil
-				case "inspect":
-					if args[len(args)-1] == "citadel-app-ollama-webui-migration-backup" || !containerExists {
-						return "", errors.New("not found")
-					}
-					if len(args) >= 3 && args[2] == "{{.State.Status}}" {
-						return "running", nil
-					}
-					return inspect, nil
-				case "run":
-					containerExists = true
-					return id, nil
-				case "rm":
-					containerExists = false
-					return "", nil
-				default:
-					t.Fatalf("unexpected command: %v", args)
-					return "", nil
+		for _, interruptedAfterRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/after_run=%t", command, interruptedAfterRun), func(t *testing.T) {
+				useCmdFixtureHome(t, t.TempDir())
+				state, err := apps.LoadState()
+				if err != nil {
+					t.Fatal(err)
 				}
-			}}
-			oldRunner, oldNative, oldOptIn := appCommandRunner, appNativeOllama, appHostNetwork
-			t.Cleanup(func() { appCommandRunner, appNativeOllama, appHostNetwork = oldRunner, oldNative, oldOptIn })
-			appCommandRunner = func() apps.CommandRunner { return runner }
-			appNativeOllama = func() bool { return true }
-			appHostNetwork = false
-			switch command {
-			case "install":
-				err = runAppInstall(appInstallCmd, []string{"ollama-webui"})
-			case "start":
-				err = runAppStart(appStartCmd, []string{"ollama-webui"})
-			case "startup":
-				reconcileInstalledWebUI(context.Background())
-			case "uninstall":
-				err = runAppUninstall(appUninstallCmd, []string{"ollama-webui"})
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			reloaded, err := apps.LoadState()
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, ok := reloaded.Get("ollama-webui")
-			if command == "uninstall" {
-				if ok {
-					t.Fatalf("uninstall retained pending record: %+v", got)
+				manifest := apps.OllamaWebUIManifest(true)
+				state.Set(apps.InstalledApp{Name: "ollama-webui", Image: manifest.Image, HostPort: 8103, HostNetwork: true})
+				if err := state.Save(); err != nil {
+					t.Fatal(err)
 				}
-			} else if !ok || got.ContainerID != id[:12] || !containerExists {
-				t.Fatalf("recovery incomplete: %+v, exists=%v", got, containerExists)
-			}
-		})
+				dataDir, _ := apps.AppDataDir("ollama-webui")
+				id := strings.Repeat("b", 64)
+				containerExists := interruptedAfterRun
+				inspect := fmt.Sprintf(`{"Id":%q,"Config":{"Image":%q,"Env":["OLLAMA_BASE_URL=http://127.0.0.1:11434","HOST=127.0.0.1","PORT=8103"],"Labels":{"ai.aceteam.citadel.webui-pending":"1"}},"State":{"Running":true},"HostConfig":{"NetworkMode":"host","RestartPolicy":{"Name":"unless-stopped"}},"Mounts":[{"Source":%q,"Destination":"/app/backend/data"}]}`, id, manifest.Image, dataDir+"/data")
+				runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
+					switch args[0] {
+					case "info":
+						return "", nil
+					case "inspect":
+						if args[len(args)-1] == "citadel-app-ollama-webui-migration-backup" || !containerExists {
+							return "", errors.New("not found")
+						}
+						if len(args) >= 3 && args[2] == "{{.State.Status}}" {
+							return "running", nil
+						}
+						return inspect, nil
+					case "run":
+						containerExists = true
+						return id, nil
+					case "rm":
+						containerExists = false
+						return "", nil
+					default:
+						t.Fatalf("unexpected command: %v", args)
+						return "", nil
+					}
+				}}
+				oldRunner, oldNative, oldOptIn := appCommandRunner, appNativeOllama, appHostNetwork
+				t.Cleanup(func() { appCommandRunner, appNativeOllama, appHostNetwork = oldRunner, oldNative, oldOptIn })
+				appCommandRunner = func() apps.CommandRunner { return runner }
+				appNativeOllama = func() bool { return true }
+				appHostNetwork = false
+				switch command {
+				case "install":
+					err = runAppInstall(appInstallCmd, []string{"ollama-webui"})
+				case "start":
+					err = runAppStart(appStartCmd, []string{"ollama-webui"})
+				case "startup":
+					reconcileInstalledWebUI(context.Background())
+				case "uninstall":
+					err = runAppUninstall(appUninstallCmd, []string{"ollama-webui"})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				reloaded, err := apps.LoadState()
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, ok := reloaded.Get("ollama-webui")
+				if command == "uninstall" {
+					if ok {
+						t.Fatalf("uninstall retained pending record: %+v", got)
+					}
+				} else if !ok || got.ContainerID != id[:12] || !containerExists {
+					t.Fatalf("recovery incomplete: %+v, exists=%v", got, containerExists)
+				}
+			})
+		}
 	}
 }
 
