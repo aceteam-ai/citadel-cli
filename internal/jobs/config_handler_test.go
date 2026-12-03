@@ -409,3 +409,39 @@ func TestApplyEgressRelayConfig_AppliesAndPreservesOtherField(t *testing.T) {
 		t.Fatal("expected allow_lan enabled after second call")
 	}
 }
+
+// TestApplyDeviceConfigComposeEnvInjectsWorkspace: the APPLY_DEVICE_CONFIG
+// compose-up must export the resolved worker workspace, not rely on the meeting
+// compose default (or transcribe's :? guard) (#1783).
+func TestApplyDeviceConfigComposeEnvInjectsWorkspace(t *testing.T) {
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	h := NewConfigHandler(t.TempDir())
+	h.WorkspaceDir = workspace
+
+	env := h.applyDeviceConfigComposeEnv([]string{"PATH=/usr/bin", "CITADEL_WORKSPACE=/stale"})
+	got, found := "", false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CITADEL_WORKSPACE=") {
+			got = strings.TrimPrefix(kv, "CITADEL_WORKSPACE=")
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("applyDeviceConfigComposeEnv did not set CITADEL_WORKSPACE")
+	}
+	if got != workspace {
+		t.Errorf("CITADEL_WORKSPACE = %q, want the resolved workspace %q", got, workspace)
+	}
+}
+
+// TestApplyDeviceConfigComposeEnvOmitsUnsetWorkspace: no workspace configured
+// must not become an empty CITADEL_WORKSPACE (which would mount the wrong path
+// and defeat transcribe's :? guard).
+func TestApplyDeviceConfigComposeEnvOmitsUnsetWorkspace(t *testing.T) {
+	h := NewConfigHandler(t.TempDir())
+	for _, kv := range h.applyDeviceConfigComposeEnv([]string{"PATH=/usr/bin"}) {
+		if strings.HasPrefix(kv, "CITADEL_WORKSPACE=") {
+			t.Fatalf("injected %q when no workspace was configured", kv)
+		}
+	}
+}

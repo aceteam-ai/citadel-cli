@@ -2394,6 +2394,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				RedisURL:       workRedisURL,
 				RedisPassword:  workRedisPass,
 				PermissionsDir: nodePermissionsDir(),
+				WorkspaceDir:   wsDir,
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "   - ⚠️ Failed to create config consumer: %v\n", err)
@@ -2412,6 +2413,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				RedisPassword:  workRedisPass,
 				NodeID:         nodeName,
 				PermissionsDir: nodePermissionsDir(),
+				WorkspaceDir:   wsDir,
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "   - ⚠️ Failed to create config subscriber: %v\n", err)

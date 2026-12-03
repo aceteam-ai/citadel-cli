@@ -2,6 +2,7 @@ package services
 
 import (
 	_ "embed"
+	"strings"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
@@ -15,6 +16,12 @@ import (
 //
 //go:embed meeting-service/service.yaml
 var meetingServiceYAML []byte
+
+// meetingComposeYAML is the on-disk compose file installed alongside the
+// manifest. Embedding it makes the interpolation contract part of the test.
+//
+//go:embed meeting-service/compose.yml
+var meetingComposeYAML []byte
 
 // TestMeetingServiceManifest validates the meeting module manifest against the
 // catalog schema and the load-bearing invariants from the design (#514): a real,
@@ -91,5 +98,23 @@ func TestMeetingServiceManifest(t *testing.T) {
 	// process, nothing should reach this over the mesh.
 	if m.Gateway != nil {
 		t.Errorf("meeting module must not declare a gateway block; it is loopback-only")
+	}
+}
+
+// TestMeetingComposeWorkspaceHasDefault: a manual `docker compose -f
+// <services>/meeting.yml down` runs without citadel's injected environment, so
+// the workspace bind must have a `:-` default. Citadel's own paths still inject
+// the resolved absolute workspace; this default is only for manual read-only
+// compose commands (#1783).
+func TestMeetingComposeWorkspaceHasDefault(t *testing.T) {
+	compose := string(meetingComposeYAML)
+	if !strings.Contains(compose, "${CITADEL_WORKSPACE:-") {
+		t.Error("meeting compose must default CITADEL_WORKSPACE with ${CITADEL_WORKSPACE:-...} so manual `down` interpolates")
+	}
+	if strings.Contains(compose, "${CITADEL_WORKSPACE:?") {
+		t.Error("meeting compose must not use the strict ${CITADEL_WORKSPACE:?...} guard; manual `down` would fail on an unset variable")
+	}
+	if !strings.Contains(compose, "}:/workspace") {
+		t.Error("meeting compose no longer bind-mounts the workspace at /workspace")
 	}
 }

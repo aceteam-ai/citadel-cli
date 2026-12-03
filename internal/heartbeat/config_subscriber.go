@@ -89,6 +89,12 @@ type ConfigSubscriberConfig struct {
 	// a config push would then write a file the worker never reads.
 	PermissionsDir string
 
+	// WorkspaceDir is the worker's resolved absolute workspace root, exported
+	// to compose as CITADEL_WORKSPACE. A real-time config push can auto-start
+	// services, so it must use the same workspace as the worker rather than a
+	// compose default (#1783).
+	WorkspaceDir string
+
 	// LogFn is an optional callback for logging (if nil, prints to stdout)
 	LogFn func(level, msg string)
 }
@@ -121,7 +127,7 @@ func NewConfigSubscriber(cfg ConfigSubscriberConfig) (*ConfigSubscriber, error) 
 		client:        client,
 		nodeID:        cfg.NodeID,
 		channel:       fmt.Sprintf("config:node:%s", cfg.NodeID),
-		configHandler: newConfigHandler(cfg.ConfigDir, cfg.PermissionsDir),
+		configHandler: newConfigHandler(cfg.ConfigDir, cfg.PermissionsDir, cfg.WorkspaceDir),
 		minBackoff:    1 * time.Second,
 		maxBackoff:    5 * time.Minute,
 		backoff:       1 * time.Second,

@@ -393,6 +393,7 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 	shellHandler.Throttle = opts.PasscodeThrottle
 	configHandler := jobs.NewConfigHandler(opts.ConfigDir)
 	configHandler.PermissionsDir = opts.PermissionsDir
+	configHandler.WorkspaceDir = opts.WorkspaceDir
 	goos := opts.GOOS
 	if goos == "" {
 		goos = runtime.GOOS

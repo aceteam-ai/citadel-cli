@@ -39,12 +39,13 @@ var forceRecreate bool
 // environment from this helper. Mirrors internal/jobs.ServiceHandler.composeEnv.
 //
 // It also guarantees CITADEL_WORKSPACE is set to an absolute workspace path so
-// compose files that bind-mount the node workspace via the guarded
-// ${CITADEL_WORKSPACE:?...} form (transcribe, meeting) interpolate on read-only
-// invocations too (`citadel status` ps, logs, down) instead of dying on the :?
-// guard (#525). Resolution mirrors the worker (env > ~/citadel-node/workspace
-// default via resolveWorkspaceDir); an empty value is never injected -- if the
-// path cannot be resolved the :? guard still fails loudly.
+// compose files that bind-mount the node workspace interpolate on read-only
+// invocations too (`citadel status` ps, logs, down) instead of dying on an
+// unset variable (#525, #1783). transcribe still uses the strict
+// ${CITADEL_WORKSPACE:?...} guard, while meeting has a `:-` default only for a
+// manual `docker compose down`; neither is allowed to be the citadel path's
+// source of truth. Resolution mirrors the worker (env > ~/citadel-node/workspace
+// default via resolveWorkspaceDir); an empty value is never injected.
 func composeEnv() []string {
 	env := os.Environ()
 	if ws := resolveWorkspaceDir(); ws != "" {

@@ -2,7 +2,9 @@ package status
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -896,6 +898,21 @@ func (c *Collector) detectLLMServiceType(serviceName string) string {
 	return EngineTypeFromName(serviceName)
 }
 
+// composeWorkspaceEnv exports the node workspace to compose invocations made
+// from the status collector. Use the process override when present, otherwise
+// the same ~/citadel-node/workspace default the worker resolves. An unresolved
+// home yields no entry rather than an empty CITADEL_WORKSPACE.
+func composeWorkspaceEnv() []string {
+	if dir := os.Getenv("CITADEL_WORKSPACE"); dir != "" {
+		return []string{"CITADEL_WORKSPACE=" + dir}
+	}
+	home, err := platform.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	return []string{"CITADEL_WORKSPACE=" + filepath.Join(home, "citadel-node", "workspace")}
+}
+
 // getDockerComposeStatus checks if a manifest-declared service is running.
 //
 // The `ps` output is PROJECT-wide, not file-wide: citadel passes no `-p` (#528)
@@ -920,6 +937,10 @@ func (c *Collector) getDockerComposeStatus(composeFile, serviceName string) stri
 	args := append([]string{"-f", composeFile}, compose.EnvFileArgs(composeFile)...)
 	args = append(args, "ps", "--format", "json")
 	cmd := catalog.SelectContainerRuntime().ComposeCommand(args...)
+	// `compose ps` interpolates the file, so a workspace-bind compose
+	// (transcribe's :? guard, meeting's :- default) needs CITADEL_WORKSPACE just
+	// like every other citadel compose path (#1783).
+	cmd.Env = append(os.Environ(), composeWorkspaceEnv()...)
 	output, err := cmd.Output()
 	if err != nil {
 		return ServiceStatusError

@@ -223,6 +223,11 @@ type ConfigHandler struct {
 	// for embedders. Production workers always pass their resolved node config
 	// directory explicitly.
 	PermissionsDir string
+	// WorkspaceDir is the absolute node workspace root, exported to compose as
+	// CITADEL_WORKSPACE. The worker sets it to the same resolved path
+	// ServiceHandler.WorkspaceDir and cmd's resolveWorkspaceDir use, so an
+	// APPLY_DEVICE_CONFIG compose-up never depends on a compose file's default.
+	WorkspaceDir string
 }
 
 // NewConfigHandler creates a new config handler.
@@ -669,6 +674,21 @@ func (h *ConfigHandler) updateManifest(configDir string, config *DeviceConfig) e
 	return nil
 }
 
+// applyDeviceConfigComposeEnv returns base with the node workspace exported as
+// CITADEL_WORKSPACE. The APPLY_DEVICE_CONFIG start path does not route through
+// ServiceHandler.composeEnv, so without this it would rely on each compose
+// file's default (or fail transcribe's :? guard). Split out so the environment
+// contract is unit-testable without a container runtime.
+func (h *ConfigHandler) applyDeviceConfigComposeEnv(base []string) []string {
+	env := append([]string(nil), base...)
+	if h.WorkspaceDir != "" {
+		// Append (exec.Cmd uses the last duplicate) so the resolved workspace
+		// overrides a stale inherited CITADEL_WORKSPACE.
+		env = append(env, "CITADEL_WORKSPACE="+h.WorkspaceDir)
+	}
+	return env
+}
+
 // startServices starts the configured services using docker compose.
 func (h *ConfigHandler) startServices(configDir string, serviceNames []string) error {
 	servicesDir := filepath.Join(configDir, "services")
@@ -753,8 +773,10 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 
 		// Start from the process env and supply the citadel-owned host ports so
 		// compose files that defer their host publish to ${CITADEL_*_HOST_PORT}
-		// (llamacpp/vllm/extraction) resolve.
-		env := append(os.Environ(), services.HostPortEnv()...)
+		// (llamacpp/vllm/extraction) resolve. Also export the resolved workspace
+		// so the meeting/transcribe workspace bind never falls back to a compose
+		// default (#1783).
+		env := h.applyDeviceConfigComposeEnv(append(os.Environ(), services.HostPortEnv()...))
 		// Honor an operator's aceteam-ai/citadel-cli#1023 `bind:` opt-in here too
 		// (this APPLY_DEVICE_CONFIG compose-up does not route through
 		// ServiceHandler.serviceStart, the primary bind-injection site). Best-effort

@@ -65,6 +65,16 @@ func (h *LlamaCppInferenceHandler) Execute(ctx JobContext, job *nexus.Job) ([]by
 	// (${CITADEL_LLAMACPP_BIND:-127.0.0.1}:${CITADEL_LLAMACPP_HOST_PORT}:8080)
 	// resolves.
 	restartCmd.Env = append(restartCmd.Env, services.HostPortEnv()...)
+	// Keep the CITADEL_WORKSPACE injection contract every citadel compose path
+	// follows. llamacpp's compose has no workspace bind today, but a future one
+	// must not silently depend on a compose default (#1783).
+	workspaceDir := os.Getenv("CITADEL_WORKSPACE")
+	if workspaceDir == "" && homeDir != "" {
+		workspaceDir = filepath.Join(homeDir, "citadel-node", "workspace")
+	}
+	if workspaceDir != "" {
+		restartCmd.Env = append(restartCmd.Env, "CITADEL_WORKSPACE="+workspaceDir)
+	}
 	// Honor an operator's aceteam-ai/citadel-cli#1023 `bind:` opt-in here too
 	// (this force-recreate path does not go through ServiceHandler.serviceStart,
 	// the primary bind-injection site). Best-effort: without it the compose
