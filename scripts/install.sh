@@ -130,15 +130,15 @@ add_to_path() {
 }
 
 check_deps() {
-  local deps=("curl" "tar" "grep" "cut" "awk" "base64" "openssl" "wc")
+  local deps=("curl" "tar" "grep" "cut" "awk" "base64" "wc")
 
   # On Linux, check for sha256sum; on macOS, use shasum
   local os
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
   if [ "$os" = "linux" ]; then
-    deps+=("sha256sum")
+    deps+=("sha256sum" "openssl")
   elif [ "$os" = "darwin" ]; then
-    deps+=("shasum")
+    deps+=("shasum" "codesign")
   fi
 
   for dep in "${deps[@]}"; do
@@ -146,6 +146,23 @@ check_deps() {
       err "Required command '$dep' is not installed. Please install it and try again."
     fi
   done
+}
+
+# RFC 8032's one-byte test vector distinguishes a missing Ed25519 capability
+# from a bad release signature. This never uses a release asset as the probe.
+openssl_ed25519_capable() {
+  local dir="$1"
+  command -v openssl >/dev/null 2>&1 || return 1
+  printf 'r' > "$dir/probe-message"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    printf '%s' 'MCowBQYDK2VwAyEAPUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=' | base64 -D > "$dir/probe-key.der" || return 1
+    printf '%s' 'kqAJqfDUyrhyDoILX2QlQKKye1QWUD+Ps3YiI+vbadoIWsHkPhWZbkWPNhPQ8R2MOHsurrQwKu6wDSkWErsMAA==' | base64 -D > "$dir/probe-signature" || return 1
+  else
+    printf '%s' 'MCowBQYDK2VwAyEAPUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=' | base64 -d > "$dir/probe-key.der" || return 1
+    printf '%s' 'kqAJqfDUyrhyDoILX2QlQKKye1QWUD+Ps3YiI+vbadoIWsHkPhWZbkWPNhPQ8R2MOHsurrQwKu6wDSkWErsMAA==' | base64 -d > "$dir/probe-signature" || return 1
+  fi
+  openssl pkeyutl -verify -pubin -inkey "$dir/probe-key.der" -keyform DER -rawin \
+    -in "$dir/probe-message" -sigfile "$dir/probe-signature" >/dev/null 2>&1
 }
 
 # This key matches the compiled release key in internal/releasesig.
@@ -156,6 +173,27 @@ release_public_key() {
 MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=
 -----END PUBLIC KEY-----
 KEY
+}
+
+# This is the public Developer ID Team ID for the notarized macOS CLI. Keep it
+# pinned to the release identity; never accept an environment override.
+RELEASE_DEVELOPER_TEAM_ID='PENDING_TEAM_ID'
+
+verify_darwin_binary() {
+  local binary="$1"
+  [ "$RELEASE_DEVELOPER_TEAM_ID" != 'PENDING_TEAM_ID' ] ||
+    err "macOS release identity is not configured."
+  codesign --verify --strict --verbose=2 "$binary" >/dev/null 2>&1 ||
+    err "macOS code signature verification failed."
+  # Bare command-line tools use the notarization requirement check rather
+  # than app-bundle assessment. This requires an accepted online ticket.
+  codesign --verify --strict -R=notarized --check-notarization "$binary" >/dev/null 2>&1 ||
+    err "macOS notarization verification failed."
+  local team
+  team=$(codesign -dv --verbose=4 "$binary" 2>&1 | awk -F= '$1 == "TeamIdentifier" { print $2 }') ||
+    err "macOS release identity could not be read."
+  [ "$team" = "$RELEASE_DEVELOPER_TEAM_ID" ] ||
+    err "macOS release identity does not match the pinned team."
 }
 
 verify_release_manifest() {
@@ -254,50 +292,69 @@ install_citadel() {
   tmp_dir=$(mktemp -d)
   trap 'rm -rf "${tmp_dir:-}"' EXIT # Ensure cleanup on exit/error
 
+  local os
+  os=$(uname -s | tr '[:upper:]' '[:lower:]')
+  local signed_manifest=true
+  if ! openssl_ed25519_capable "$tmp_dir"; then
+    if [ "$os" = "darwin" ]; then
+      signed_manifest=false
+      msg "Using macOS notarization and pinned Developer ID verification."
+    else
+      err "OpenSSL with Ed25519 support is required to verify releases."
+    fi
+  fi
+
   msg "Downloading Citadel CLI ${version} for ${arch}..."
 
   if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
     err "Invalid release version."
   fi
-  # Verify the release signature before trusting any checksum or extracting.
-  if ! curl -fsSL -o "${tmp_dir}/${checksum_file}" "${download_url_base}/${checksum_file}"; then
-    err "Failed to download checksums file."
+  # A checksum is trusted only after verifying its release signature. The
+  # stock macOS path instead authenticates the extracted binary with Apple.
+  local expected_checksum=""
+  if [ "$signed_manifest" = true ]; then
+    if ! curl -fsSL -o "${tmp_dir}/${checksum_file}" "${download_url_base}/${checksum_file}"; then
+      err "Failed to download checksums file."
+    fi
+    if ! curl -fsSL -o "${tmp_dir}/checksums.txt.sig" "${download_url_base}/checksums.txt.sig"; then
+      err "Failed to download release signature."
+    fi
+    msg "Verifying release signature..."
+    expected_checksum=$(verify_release_manifest "$tmp_dir" "$version" "$binary_archive")
   fi
-  if ! curl -fsSL -o "${tmp_dir}/checksums.txt.sig" "${download_url_base}/checksums.txt.sig"; then
-    err "Failed to download release signature."
-  fi
-  msg "Verifying release signature..."
-  local expected_checksum
-  expected_checksum=$(verify_release_manifest "$tmp_dir" "$version" "$binary_archive")
 
   if ! curl -fsSL -o "${tmp_dir}/${binary_archive}" "${download_url_base}/${binary_archive}"; then
     err "Failed to download binary archive. Check version and architecture."
   fi
-  msg "Verifying checksum..."
-  local os
-  os=$(uname -s | tr '[:upper:]' '[:lower:]')
-
-  local actual_checksum
-  if [ "$os" = "darwin" ]; then
-    # On macOS, use shasum with -a 256 for SHA-256
-    actual_checksum=$(shasum -a 256 "${tmp_dir}/${binary_archive}" | cut -d ' ' -f 1)
-  else
-    # On Linux, use sha256sum
-    actual_checksum=$(sha256sum "${tmp_dir}/${binary_archive}" | cut -d ' ' -f 1)
+  if [ "$signed_manifest" = true ]; then
+    msg "Verifying checksum..."
   fi
-
-  if [ "$expected_checksum" != "$actual_checksum" ]; then
-    err "Checksum validation failed! The downloaded file may be corrupt or tampered with."
+  if [ "$signed_manifest" = true ]; then
+    local actual_checksum
+    if [ "$os" = "darwin" ]; then
+      actual_checksum=$(shasum -a 256 "${tmp_dir}/${binary_archive}" | cut -d ' ' -f 1)
+    else
+      actual_checksum=$(sha256sum "${tmp_dir}/${binary_archive}" | cut -d ' ' -f 1)
+    fi
+    if [ "$expected_checksum" != "$actual_checksum" ]; then
+      err "Checksum validation failed! The downloaded file may be corrupt or tampered with."
+    fi
+    msg "Checksum valid."
   fi
-  msg "Checksum valid."
 
   msg "Extracting and installing..."
-  tar -xzf "${tmp_dir}/${binary_archive}" -C "$tmp_dir"
-
-  local extracted_binary
-  extracted_binary=$(find "$tmp_dir" -type f -name "$BINARY_NAME")
-  if [ -z "$extracted_binary" ]; then
-    err "Could not find the '${BINARY_NAME}' binary in the downloaded archive."
+  # Stream the one expected member into a private file. No archive entry can
+  # write elsewhere in the filesystem before authenticity is checked.
+  if [ "$(tar -tzf "${tmp_dir}/${binary_archive}")" != "$BINARY_NAME" ]; then
+    err "Binary archive has an invalid member list."
+  fi
+  local extracted_binary="${tmp_dir}/${BINARY_NAME}"
+  tar -xOzf "${tmp_dir}/${binary_archive}" "$BINARY_NAME" > "$extracted_binary" ||
+    err "Could not extract the CLI binary."
+  [ -s "$extracted_binary" ] || err "CLI binary is empty."
+  chmod 755 "$extracted_binary"
+  if [ "$os" = "darwin" ]; then
+    verify_darwin_binary "$extracted_binary"
   fi
 
   # `install` is the proper way to do this. It handles permissions and is atomic.

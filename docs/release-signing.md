@@ -337,6 +337,12 @@ the overlap long enough for the fleet's update cadence. If a key is
 compromised, remove it in a release signed by the other key as soon as one is
 trusted fleet-wide.
 
+The bootstrap installers pin the same public key separately. Update
+`scripts/install.sh`, `install.ps1`, and `scripts/citadel.ps1` before a new
+signer is used; their key-set synchronization test fails if `trustedKeys`
+changes without an installer update. The macOS bootstrap additionally pins
+the public Developer ID team and requires an accepted notarization check.
+
 ## Threat model
 
 This protects against an attacker who can change release assets, release
@@ -349,6 +355,10 @@ It does not protect against compromise of a trusted signing key, of the
 machine that runs the release flow, or of the source tree before a release is
 built. Downgrade refusal is a separate check in the install transaction
 (`update.ApplyRelease`), which refuses a release older than the installed one
-on every path. Installers that fetch the first binary outside the updater (the
-shell and PowerShell installers, the Homebrew tap) are outside this verifier
-and still check only the unsigned checksums.
+on every path. The Linux shell installer and both PowerShell entry points
+authenticate the checksum manifest with the compiled release key before
+trusting an archive hash. The macOS shell installer does the same when its
+OpenSSL supports Ed25519; on stock macOS it verifies the extracted command-line
+binary's code signature, notarization status and pinned Developer ID team
+before install, without trusting an unsigned checksum. The root-run node
+installer path, Packer path and Homebrew tap have separate bootstrap paths.
