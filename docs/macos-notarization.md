@@ -14,7 +14,7 @@ draft; publication remains a third, explicit human decision.
    that keychain exists, the script requires exactly one valid matching identity
    there and does not search login. Until the dedicated keychain is installed,
    it uses the current login keychain with a fixed notice; this temporary
-   fallback will be removed after native setup. Verify the identity locally with
+   fallback remains available for the manual signing flow. Verify the identity locally with
    `security find-identity -v -p codesigning`.
 2. Store notary credentials in the selected keychain under the profile name
    `citadel-notary` with
@@ -33,9 +33,12 @@ draft; publication remains a third, explicit human decision.
    The release machine pins its matching public key at
    `~/.config/citadel-release/stage-a-attestation-ed25519.pub.pem`, outside
    the repository. Neither key may be an updater-trusted release key. The
-   private file must be regular and accessible only to its owner. The setup
-   helper in a later slice will provision these files; this slice does not
-   create or install keys.
+   private file must be regular and accessible only to its owner. Provision
+   these files manually; the release command does not create keys.
+5. On the release machine, pin the expected 10-character Apple team ID in
+   `~/.config/citadel-release/expected-apple-team-id`. Keep the file owned by
+   the release operator and not writable by group or others. The value comes
+   from the approved Developer ID identity, not a draft asset or receipt.
 
 ## Per-release procedure
 
@@ -59,7 +62,7 @@ access and the local Go version against `go.mod` with automatic toolchain
 download disabled. It removes the temporary copy and never selects or changes
 a draft release. Each failure reports a fixed reason without tool output.
 The Apple-only path also takes a fixed per-user stage A lock before it can
-make a network write; a concurrent manual or agent run refuses without
+make a network write; a concurrent manual run refuses without
 touching the draft.
 
 ```bash
@@ -113,7 +116,15 @@ confirms that the other four archives still match CI. A pure Linux-compatible
 parser independently checks both thin Mach-O headers, the CMS-signature slot's
 presence, non-ad-hoc/hardened-runtime CodeDirectories and matching team IDs in
 the primary and any alternate directories. The parsed team must match the
-pinned receipt and be the same for both architectures. It reconstructs and
+local pin and the pinned receipt and be the same for both architectures. The
+drafting workflow retains both original CI Darwin archives as a run-scoped
+artifact for 30 days. Stage B downloads them from the attested drafting run,
+checks their SHA256 digests against the original CI manifest, recomputes every
+signed CodeDirectory page hash against the signed bytes, and compares both
+executables byte for byte outside the signature blob and the specific header
+and load-command fields that signing changes. Missing or expired artifacts,
+changed code, extra files, or a different team ID refuse before release-key use.
+It reconstructs and
 checks the original CI manifest from the recorded original digests, then
 regenerates all six current checksum entries, signs with the offline Ed25519
 key and verifies the signature. It replaces only `checksums.txt`, uploads
@@ -121,12 +132,10 @@ key and verifies the signature. It replaces only `checksums.txt`, uploads
 draft again. No Apple tool or Apple credential is used on this machine.
 Recorded Apple outcomes are checked as the Mac's signed operator attestation;
 Stage B does not claim to repeat Apple's native verification on another OS.
-The parser does not authenticate CMS, certificate trust, code-page hashes,
-timestamps or notarization tickets. These remain the native Apple stage's
-responsibility, bound by the pinned attestation key and receipt digest. This
-slice does not yet compare signed Darwin code against the CI binary outside
-signature data; that separate release gate is required before unattended
-stage A is enabled.
+The parser does not authenticate CMS, certificate trust, timestamps or
+notarization tickets. These remain the native Apple stage's responsibility,
+bound by the pinned attestation key and receipt digest. Older drafts without
+the retained CI artifact refuse; use a new CI draft after this gate lands.
 
 The parser accepts only the expected little-endian, thin 64-bit executables,
 bounded command tables (1 MiB/4096 commands), bounded signing containers

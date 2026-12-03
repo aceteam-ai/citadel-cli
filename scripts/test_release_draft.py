@@ -24,6 +24,10 @@ fixture_spec = importlib.util.spec_from_file_location('macho_fixtures', pathlib.
 macho_fixtures = importlib.util.module_from_spec(fixture_spec)
 fixture_spec.loader.exec_module(macho_fixtures)
 signed_macho = macho_fixtures.signed_macho
+binding_fixture_spec = importlib.util.spec_from_file_location('binding_fixtures', pathlib.Path(__file__).with_name('test_darwin_code_binding.py'))
+binding_fixtures = importlib.util.module_from_spec(binding_fixture_spec)
+binding_fixture_spec.loader.exec_module(binding_fixtures)
+darwin_pair = binding_fixtures.pair
 
 SHA = 'a' * 40
 TAG = 'v2.242.0'
@@ -50,7 +54,7 @@ def stage_a(fake):
     rows = {}
     for arch in ('amd64', 'arm64'):
         name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
-        binary = signed_macho(arch)
+        binary = darwin_pair(arch)[1]
         fake.bytes[name] = darwin_archive(binary)
         rows[arch] = dict(old_sha256=old[name], new_sha256=hashlib.sha256(fake.bytes[name]).hexdigest(),
                          binary_sha256=hashlib.sha256(binary).hexdigest(),
@@ -123,7 +127,7 @@ class Fake(release.Runner):
             name: ('synthetic ' + name).encode() for name in release.archive_names(TAG)
         }
         for arch in ('amd64', 'arm64'):
-            self.bytes[f'citadel_{TAG}_darwin_{arch}.tar.gz'] = darwin_archive(b'synthetic unsigned binary')
+            self.bytes[f'citadel_{TAG}_darwin_{arch}.tar.gz'] = darwin_archive(darwin_pair(arch)[0])
         self.bytes['checksums.txt'] = ''.join(
             f'{hashlib.sha256(data).hexdigest()}  {name}\n'
             for name, data in self.bytes.items()
@@ -177,6 +181,12 @@ class Fake(release.Runner):
 
     def api(self, path):
         self.calls.append(('api', path))
+        if path == f'actions/runs/{self.receipt["run_id"]}/artifacts?per_page=100':
+            return {'total_count': 1, 'artifacts': [{
+                'name': release.CI_DARWIN_ARTIFACT, 'expired': False,
+                'size_in_bytes': sum(len(self.original_bytes[
+                    f'citadel_{TAG}_darwin_{arch}.tar.gz']) for arch in ('amd64', 'arm64')),
+            }]}
         if path.startswith('actions/runs/'):
             return copy.deepcopy(self.runs[path.rsplit('/', 1)[1]])
         if path == 'pulls/5':
@@ -266,6 +276,21 @@ class Fake(release.Runner):
             release.require(signature == expected, 'synthetic attestation mismatch')
         elif argv[:3] == ['gh', 'run', 'view']:
             return self.logs
+        elif argv[:3] == ['gh', 'run', 'download']:
+            release.require(argv[3] == str(self.receipt['run_id'])
+                            and argv[argv.index('--name') + 1] == release.CI_DARWIN_ARTIFACT,
+                            'wrong CI Darwin artifact requested')
+            target = pathlib.Path(argv[argv.index('--dir') + 1])
+            for arch in ('amd64', 'arm64'):
+                name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
+                if self.fault == 'missing-ci-original' and arch == 'arm64':
+                    continue
+                data = self.original_bytes[name]
+                if self.fault == 'tampered-ci-original' and arch == 'arm64':
+                    data += b'changed'
+                (target / name).write_bytes(data)
+            if self.fault == 'extra-ci-original':
+                (target / 'unexpected.txt').write_text('synthetic')
         elif argv[:3] == ['gh', 'release', 'upload']:
             for item in argv[4:argv.index('--repo')]:
                 path = pathlib.Path(item)
@@ -365,6 +390,9 @@ class ReleaseDraftTests(unittest.TestCase):
         )
         self.env.start()
         self.addCleanup(self.env.stop)
+        team_pin = mock.patch.object(release, 'pinned_apple_team_id', return_value='TESTTEAM01')
+        team_pin.start()
+        self.addCleanup(team_pin.stop)
 
     def sign(self):
         if self.fake.release['draft'] and release.APPLE_RECEIPT not in self.fake.bytes and 'checksums.txt.sig' not in self.fake.bytes:
@@ -412,7 +440,7 @@ class ReleaseDraftTests(unittest.TestCase):
             metadata = {}
             for arch in ('amd64', 'arm64'):
                 archive = directory / f'citadel_{tag}_darwin_{arch}.tar.gz'
-                binary = signed_macho(arch)
+                binary = darwin_pair(arch)[1]
                 archive.write_bytes(darwin_archive(binary))
                 metadata[arch] = dict(binary_sha256=hashlib.sha256(binary).hexdigest(),
                     notary_submission_id='11111111-2222-3333-4444-555555555555',
@@ -463,6 +491,25 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertFalse(self.fake.release['draft'])
         self.assertTrue(self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh']))
         self.assertFalse(self.fake.has_command(['gh', 'release', 'upload', TAG, '--clobber']))
+
+    def test_stage_b_refuses_missing_or_changed_ci_original_before_release_key(self):
+        for fault in ('missing-ci-original', 'tampered-ci-original', 'extra-ci-original'):
+            with self.subTest(fault=fault):
+                self.fake = Fake(pathlib.Path(self.tmp.name))
+                stage_a(self.fake)
+                self.fake.fault = fault
+                with self.assertRaises(release.Refused):
+                    release.sign_draft(self.fake, TAG)
+                self.assertFalse(self.fake.has_command(
+                    ['go', 'run', './scripts/releasesign', 'sign']))
+
+    def test_stage_b_refuses_wrong_local_team_before_release_key(self):
+        stage_a(self.fake)
+        with mock.patch.object(release, 'pinned_apple_team_id', return_value='OTHERTEAM1'):
+            with self.assertRaisesRegex(release.Refused, 'local pin'):
+                release.sign_draft(self.fake, TAG)
+        self.assertFalse(self.fake.has_command(
+            ['go', 'run', './scripts/releasesign', 'sign']))
 
     def test_archive_and_manifest_tampering_stop_before_key_use(self):
         for fault in ('tampered-archive', 'tampered-manifest'):
@@ -1116,7 +1163,8 @@ class ReleaseDraftTests(unittest.TestCase):
         ):
             self.assertIn(required, workflow)
         self.assertNotIn('secrets.', workflow)
-        self.assertNotIn('upload-artifact', workflow)
+        self.assertIn('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', workflow)
+        self.assertIn('name: darwin-ci-originals', workflow)
         self.assertNotIn('release.sh', workflow)
         self.assertNotIn('cache: true', workflow)
         self.assertNotIn(
