@@ -74,14 +74,15 @@ type harnessSpec struct {
 
 // harnessEnv is the injected view of the machine harness paths depend on.
 type harnessEnv struct {
-	goos        string
-	home        string
-	appData     string // %APPDATA% on Windows
-	codexHome   string // $CODEX_HOME
-	copilotDir  string // $COPILOT_HOME
-	xdgConfig   string // $XDG_CONFIG_HOME
-	opencodeDir string // $OPENCODE_CONFIG_DIR
-	claudeDir   string // $CLAUDE_CONFIG_DIR
+	goos         string
+	home         string
+	appData      string // %APPDATA% on Windows
+	localAppData string // %LOCALAPPDATA% on Windows
+	codexHome    string // $CODEX_HOME
+	copilotDir   string // $COPILOT_HOME
+	xdgConfig    string // $XDG_CONFIG_HOME
+	opencodeDir  string // $OPENCODE_CONFIG_DIR
+	claudeDir    string // $CLAUDE_CONFIG_DIR
 	// installedExe is where the installer and updater manage the binary. It
 	// is empty in tests that do not care about install-location checks.
 	installedExe string
@@ -90,12 +91,12 @@ type harnessEnv struct {
 func systemHarnessEnv() harnessEnv {
 	home, _ := platform.UserHomeDir()
 	e := harnessEnv{
-		goos: runtime.GOOS, home: home, appData: os.Getenv("APPDATA"),
+		goos: runtime.GOOS, home: home, appData: os.Getenv("APPDATA"), localAppData: os.Getenv("LOCALAPPDATA"),
 		codexHome: os.Getenv("CODEX_HOME"), copilotDir: os.Getenv("COPILOT_HOME"),
 		xdgConfig: os.Getenv("XDG_CONFIG_HOME"), opencodeDir: os.Getenv("OPENCODE_CONFIG_DIR"),
 		claudeDir: os.Getenv("CLAUDE_CONFIG_DIR"),
 	}
-	e.installedExe = preferredInstallPath(e.goos, os.Getenv("LOCALAPPDATA"), home)
+	e.installedExe = preferredInstallPath(e.goos, e.localAppData, home)
 	return e
 }
 
@@ -156,7 +157,7 @@ func localConfigExecutable(running string, env harnessEnv) (exe, note string) {
 	if installed == "" {
 		return running, ""
 	}
-	for _, p := range append(standardInstallPaths(env.goos, "", env.home), installed) {
+	for _, p := range append(standardInstallPaths(env.goos, env.localAppData, env.home), installed) {
 		if sameExecutablePath(running, p, env.goos) {
 			return running, ""
 		}

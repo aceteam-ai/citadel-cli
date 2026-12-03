@@ -120,6 +120,21 @@ func TestLocalConfigDoesNotWarnForInstalledBinary(t *testing.T) {
 	}
 }
 
+func TestLocalConfigWindowsFallbackIsNotManagedWhenLocalAppDataDiffers(t *testing.T) {
+	home := t.TempDir()
+	localAppData := t.TempDir()
+	installed := filepath.Join(localAppData, "Citadel", "citadel.exe")
+	fallback := filepath.Join(home, "AppData", "Local", "Citadel", "citadel.exe")
+	writeTestExecutable(t, installed)
+	writeTestExecutable(t, fallback)
+	env := harnessEnv{goos: "windows", home: home, localAppData: localAppData, installedExe: installed}
+
+	got, note := localConfigExecutable(fallback, env)
+	if got != installed || !strings.Contains(note, "installed copy") {
+		t.Fatalf("stale fallback selected: path=%q note=%q", got, note)
+	}
+}
+
 func detectCopilot(env harnessEnv, bins harnessBinaries) harnessConfigStatus {
 	for _, st := range detectHarnessConfigsWith(env, bins) {
 		if st.Harness == "copilot" {
