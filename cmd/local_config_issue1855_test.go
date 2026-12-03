@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,24 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/localaudit"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
+
+// issue1855BuildCitadel compiles a real Citadel binary so tests can read its
+// version through a symlink with the production version reader.
+func issue1855BuildCitadel(t *testing.T, out, version string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		out += ".exe"
+	}
+	if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "build", "-mod=readonly", "-buildvcs=false", "-o", out,
+		"-ldflags", "-s -w -X github.com/aceteam-ai/citadel-cli/cmd.version="+version, "./cmd/citadel")
+	cmd.Dir = ".."
+	if data, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build citadel fixture %s: %v\n%s", version, err, data)
+	}
+}
 
 func issue1855WriteExe(t *testing.T, path string) {
 	t.Helper()
@@ -387,6 +407,71 @@ func TestIssue1855DoctorFlagsStaleHarnessEntries(t *testing.T) {
 			t.Fatalf("doctor output missing %q:\n%s", want, out.String())
 		}
 	}
+}
+
+func TestIssue1855SymlinkedInstallVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Homebrew-style install symlinks are a Unix shape")
+	}
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	cellarV2 := filepath.Join(root, "opt", "homebrew", "Cellar", "citadel", "2.0.0", "bin", "citadel")
+	cellarV1 := filepath.Join(root, "opt", "homebrew", "Cellar", "citadel", "1.0.0", "bin", "citadel")
+	linkV2 := filepath.Join(root, "opt", "homebrew", "bin", "citadel")
+	linkV1 := filepath.Join(root, "opt", "homebrew", "bin", "citadel-v1")
+	runningV2 := filepath.Join(root, "Downloads", "citadel")
+
+	issue1855BuildCitadel(t, cellarV2, "v2.0.0")
+	data, err := os.ReadFile(cellarV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue1855WriteFile(t, runningV2, data)
+	if err := os.Chmod(runningV2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	issue1855BuildCitadel(t, cellarV1, "v1.0.0")
+	for _, link := range []string{linkV2, linkV1} {
+		if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(cellarV2, linkV2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cellarV1, linkV1); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("write keeps the stable symlink path", func(t *testing.T) {
+		env := harnessEnv{goos: "darwin", home: home, installPaths: []string{linkV2}}
+		var out bytes.Buffer
+		if err := runLocalConfig("copilot", runningV2, env, true, true, false, strings.NewReader(""), &out, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		h, _ := findHarness("copilot")
+		if got := issue1855EntryCommand(t, h.path(env), h); got != linkV2 {
+			t.Fatalf("entry command = %q, want stable symlink %q", got, linkV2)
+		}
+		if !strings.Contains(out.String(), "Using the installed copy at "+linkV2) {
+			t.Fatalf("output must say it used the symlinked install:\n%s", out.String())
+		}
+	})
+
+	t.Run("doctor reads through the symlink", func(t *testing.T) {
+		env := harnessEnv{goos: "darwin", home: home, runningExe: runningV2, installPaths: []string{linkV1}}
+		h, _ := findHarness("claude-code")
+		issue1855WriteFile(t, h.path(env), []byte(renderBlock(h, linkV1)))
+		var got harnessConfigStatus
+		for _, st := range detectHarnessConfigs(env) {
+			if st.Harness == "claude-code" {
+				got = st
+			}
+		}
+		if !got.Points || !strings.Contains(got.Warning, "older") {
+			t.Fatalf("doctor must flag the older symlinked copy: %+v", got)
+		}
+	})
 }
 
 func TestIssue1855InjectedInstallPathsDoNotLeak(t *testing.T) {

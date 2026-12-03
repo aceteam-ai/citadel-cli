@@ -743,6 +743,23 @@ type installedCopy struct {
 	version string
 }
 
+// regularInstallTarget resolves an install path for metadata inspection. A
+// Homebrew install is a stable bin/citadel symlink into the versioned Cellar;
+// version reading refuses symlinks on purpose, so inspect the resolved file
+// while the harness entry keeps the stable symlink path. It reports false when
+// the path or its target is not a regular file.
+func regularInstallTarget(path string) (string, bool) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	return resolved, true
+}
+
 // existingInstalledCopies returns the standard install paths that exist and
 // carry readable Citadel metadata, in preference order.
 func existingInstalledCopies(exe string, env harnessEnv) []installedCopy {
@@ -751,11 +768,11 @@ func existingInstalledCopies(exe string, env harnessEnv) []installedCopy {
 		if sameExecutablePath(exe, p, env.goos) {
 			continue
 		}
-		fi, err := os.Stat(p)
-		if err != nil || !fi.Mode().IsRegular() {
+		target, ok := regularInstallTarget(p)
+		if !ok {
 			continue
 		}
-		version, err := readBinaryVersion(p, env)
+		version, err := readBinaryVersion(target, env)
 		if err != nil {
 			continue
 		}
@@ -987,8 +1004,7 @@ func harnessCommandWarning(command string, env harnessEnv) string {
 	installed := isDarwinAppHelper(command, env.goos)
 	if !installed {
 		for _, p := range env.installPaths {
-			fi, err := os.Stat(p)
-			if err != nil || !fi.Mode().IsRegular() {
+			if _, ok := regularInstallTarget(p); !ok {
 				continue
 			}
 			if sameExecutablePath(command, p, env.goos) {
@@ -1018,7 +1034,11 @@ func olderInstalledCommandWarning(command string, env harnessEnv) string {
 	if err != nil || !knownReleaseVersion(runningVersion) {
 		return ""
 	}
-	commandVersion, err := readBinaryVersion(command, env)
+	commandPath := command
+	if target, ok := regularInstallTarget(command); ok {
+		commandPath = target
+	}
+	commandVersion, err := readBinaryVersion(commandPath, env)
 	if err != nil || commandVersion == "" {
 		return ""
 	}
