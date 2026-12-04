@@ -11,3 +11,10 @@ func TestLocalModelsInstallCommandIsRegistered(t *testing.T) {
 		t.Fatalf("default variant = %q, %v", variant, err)
 	}
 }
+
+func TestLocalModelsRunCommandIsRegistered(t *testing.T) {
+	command, _, err := rootCmd.Find([]string{"local", "models", "run", "model.gguf"})
+	if err != nil || command != localModelsRunCmd {
+		t.Fatalf("local models run resolved to %v, %v", command, err)
+	}
+}
