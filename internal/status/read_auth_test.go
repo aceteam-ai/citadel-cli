@@ -2,8 +2,10 @@ package status
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 )
 
@@ -14,12 +16,24 @@ func TestStatusReadRoutesRequirePeerOrOrgToken(t *testing.T) {
 		ReadPeerVerifier: func(_ context.Context, remote string) bool {
 			return remote == "100.64.0.2:1234"
 		},
+		SelfMeshIPs: func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("100.64.0.9")} },
 	}, nil)
 	mux := s.buildMux()
-	check := func(path, remote, token string, forwarded bool, want int) {
+	check := func(path, remote, token string, forwarded bool, want int, local ...string) {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodGet, path, nil)
 		r.RemoteAddr = remote
+		localAddr := "100.64.0.9:8080"
+		if len(local) > 0 {
+			localAddr = local[0]
+		}
+		if localAddr != "" {
+			la, err := net.ResolveTCPAddr("tcp", localAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r = r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, net.Addr(la)))
+		}
 		if token != "" {
 			r.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -49,11 +63,20 @@ func TestStatusReadRoutesRequirePeerOrOrgToken(t *testing.T) {
 		}
 	}
 	check("/worker", "100.64.0.2:1234", "", false, http.StatusOK)
+	check("/worker", "100.64.0.2:1234", "", false, http.StatusForbidden, "192.168.1.10:8080")
+	check("/worker", "100.64.0.2:1234", "", false, http.StatusForbidden, "127.0.0.1:8080")
+	check("/worker", "100.64.0.2:1234", "", false, http.StatusForbidden, "")
+	check("/worker", "100.64.0.2:1234", "valid-token", false, http.StatusOK, "192.168.1.10:8080")
 	check("/worker", "100.64.0.3:1234", "valid-token", false, http.StatusOK)
 	check("/worker", "100.64.0.2:1234", "", true, http.StatusForbidden)
+	check("/worker", "100.64.0.2:1234", "valid-token", true, http.StatusOK, "192.168.1.10:8080")
 	check("/health", "100.64.0.3:1234", "", false, http.StatusOK)
 	check("/ping", "100.64.0.3:1234", "", false, http.StatusOK)
 	check("/gateway-cert.pem", "100.64.0.3:1234", "", false, http.StatusNoContent)
+	s.selfMeshIPs = nil
+	check("/worker", "100.64.0.2:1234", "", false, http.StatusForbidden)
+	s.selfMeshIPs = func() []netip.Addr { return nil }
+	check("/worker", "100.64.0.2:1234", "", false, http.StatusForbidden)
 }
 
 func TestStatusReadRejectsMeshWithoutVerifier(t *testing.T) {
