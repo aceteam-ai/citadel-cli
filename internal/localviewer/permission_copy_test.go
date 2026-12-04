@@ -13,7 +13,11 @@ func TestFilePermissionLabelDescribesWritesAndUploads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(data), "Allow file tools to read, create, overwrite and upload files to web pages") {
+		label := "Allow file tools to read, create, overwrite and upload files to web pages"
+		if name == "assets/setup.html" {
+			label = "Read, create and overwrite files in the Citadel workspace, and upload them to web pages."
+		}
+		if !strings.Contains(string(data), label) {
 			t.Errorf("%s: file permission label does not describe writes and uploads", name)
 		}
 		if !strings.Contains(string(data), `id="perm-read-folders"`) {
@@ -43,7 +47,8 @@ const elements = new Map();
 const element = id => {
   if (!elements.has(id)) elements.set(id, {
     textContent: "", hidden: true, checked: false, disabled: false, dataset: {},
-    appendChild() {}, replaceChildren() {}, removeAttribute() {},
+    appendChild() {}, replaceChildren() {}, removeAttribute() {}, setAttribute() {},
+    showModal() {}, close() {}, focus() {},
     set innerHTML(v) { throw Error("unexpected HTML rendering"); }
   });
   return elements.get(id);
@@ -107,6 +112,18 @@ const assertShared = () => assert.equal(element("enroll-posture").textContent, s
   assert.match(summary(), /C:\\workspace\\<example>/);
   assert.doesNotMatch(summary(), /can't open files/);
   assert.deepEqual(writes, [{confirm: true, surface: "files", enabled: true}]);
+  element("perm-shell").checked = true;
+  const canceledShell = element("perm-shell").onchange();
+  assert.equal(writes.length, 1, "opening the command dialog changed permission");
+  element("dialog-cancel").onclick();
+  await canceledShell;
+  assert.equal(element("perm-shell").checked, false);
+  assert.equal(writes.length, 1);
+  element("perm-shell").checked = true;
+  const allowedShell = element("perm-shell").onchange();
+  element("dialog-confirm").onclick();
+  await allowedShell;
+  assert.deepEqual(writes[1], {confirm: true, surface: "shell", enabled: true, confirm_shell: true});
   // Enrollment still returns its old initial posture. It must not replace
   // the current permission summary after a later enrollment refresh.
   await element("posture-retry").onclick();
@@ -179,9 +196,9 @@ const assertShared = () => assert.equal(element("enroll-posture").textContent, s
   assert.equal(element("node-perms").hidden, true);
   assert.equal(summary(), "");
   assert.doesNotMatch(element("enroll-posture").textContent, /can't open files|create and overwrite/);
-  assert.equal(writes.length, 3, "display refresh must never submit a permission change");
+  assert.equal(writes.length, 4, "display refresh must never submit a permission change");
 })().catch(e => { console.error(e); process.exitCode = 1; });`
-	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+	if out, err := runNodeFixture(t, node, script); err != nil {
 		t.Fatalf("permission copy: %v\n%s", err, out)
 	}
 }

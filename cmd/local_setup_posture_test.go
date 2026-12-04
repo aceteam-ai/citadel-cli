@@ -304,7 +304,7 @@ func TestSetupPageGrantsFilesAndShell(t *testing.T) {
 		t.Fatal("shell turned on without the second confirmation")
 	}
 	code, body := setupPermsSet(f, `{"confirm":true,"surface":"shell","enabled":true,"confirm_shell":true}`)
-	if code != http.StatusOK || !strings.Contains(body, "citadel passcode set") {
+	if code != http.StatusOK || !strings.Contains(body, "Commands need a passcode first") {
 		t.Fatalf("shell on without a passcode must say it stays locked: %d %s", code, body)
 	}
 	p, err := config.LoadPermissionsStrict(f.nodeDir)
