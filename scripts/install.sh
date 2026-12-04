@@ -17,6 +17,7 @@ set -e -u -o pipefail
 
 REPO="aceteam-ai/citadel-cli"
 BINARY_NAME="citadel"
+RELEASE_OPENSSL=openssl
 
 # Determine install location based on privileges
 if [ "$(id -u)" -eq 0 ]; then
@@ -152,7 +153,6 @@ check_deps() {
 # from a bad release signature. This never uses a release asset as the probe.
 openssl_ed25519_capable() {
   local dir="$1"
-  command -v openssl >/dev/null 2>&1 || return 1
   printf 'r' > "$dir/probe-message"
   if [ "$(uname -s)" = "Darwin" ]; then
     printf '%s' 'MCowBQYDK2VwAyEAPUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=' | base64 -D > "$dir/probe-key.der" || return 1
@@ -161,8 +161,22 @@ openssl_ed25519_capable() {
     printf '%s' 'MCowBQYDK2VwAyEAPUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=' | base64 -d > "$dir/probe-key.der" || return 1
     printf '%s' 'kqAJqfDUyrhyDoILX2QlQKKye1QWUD+Ps3YiI+vbadoIWsHkPhWZbkWPNhPQ8R2MOHsurrQwKu6wDSkWErsMAA==' | base64 -d > "$dir/probe-signature" || return 1
   fi
-  openssl pkeyutl -verify -pubin -inkey "$dir/probe-key.der" -keyform DER -rawin \
+  "$RELEASE_OPENSSL" pkeyutl -verify -pubin -inkey "$dir/probe-key.der" -keyform DER -rawin \
     -in "$dir/probe-message" -sigfile "$dir/probe-signature" >/dev/null 2>&1
+}
+
+select_release_openssl() {
+  local dir="$1" candidate
+  for candidate in "$(command -v openssl || true)" \
+      /opt/homebrew/opt/openssl@3/bin/openssl \
+      /usr/local/opt/openssl@3/bin/openssl; do
+    [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+    RELEASE_OPENSSL="$candidate"
+    if openssl_ed25519_capable "$dir"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 # This key matches the compiled release key in internal/releasesig.
@@ -219,7 +233,7 @@ verify_release_manifest() {
     printf '%s' "$signature_b64" | base64 -d > "$dir/signature.raw" || err "Release signature is invalid."
   fi
   release_public_key > "$dir/release-public.pem"
-  if ! openssl pkeyutl -verify -pubin -inkey "$dir/release-public.pem" -rawin \
+  if ! "$RELEASE_OPENSSL" pkeyutl -verify -pubin -inkey "$dir/release-public.pem" -rawin \
       -in "$dir/checksums.txt" -sigfile "$dir/signature.raw" >/dev/null 2>&1; then
     err "Release signature verification failed."
   fi
@@ -288,14 +302,8 @@ install_citadel() {
 
   local os
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
-  local signed_manifest=true
-  if ! openssl_ed25519_capable "$tmp_dir"; then
-    if [ "$os" = "darwin" ]; then
-      signed_manifest=false
-      msg "Using macOS notarization and pinned Developer ID verification."
-    else
-      err "OpenSSL with Ed25519 support is required to verify releases."
-    fi
+  if ! select_release_openssl "$tmp_dir"; then
+    err "OpenSSL with Ed25519 support is required to verify releases. On macOS, install openssl@3."
   fi
 
   msg "Downloading Citadel CLI ${version} for ${arch}..."
@@ -303,38 +311,31 @@ install_citadel() {
   if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
     err "Invalid release version."
   fi
-  # A checksum is trusted only after verifying its release signature. The
-  # stock macOS path instead authenticates the extracted binary with Apple.
-  local expected_checksum=""
-  if [ "$signed_manifest" = true ]; then
-    if ! curl -fsSL -o "${tmp_dir}/${checksum_file}" "${download_url_base}/${checksum_file}"; then
-      err "Failed to download checksums file."
-    fi
-    if ! curl -fsSL -o "${tmp_dir}/checksums.txt.sig" "${download_url_base}/checksums.txt.sig"; then
-      err "Failed to download release signature."
-    fi
-    msg "Verifying release signature..."
-    expected_checksum=$(verify_release_manifest "$tmp_dir" "$version" "$binary_archive")
+  # A checksum is trusted only after verifying its release signature.
+  if ! curl -fsSL -o "${tmp_dir}/${checksum_file}" "${download_url_base}/${checksum_file}"; then
+    err "Failed to download checksums file."
   fi
+  if ! curl -fsSL -o "${tmp_dir}/checksums.txt.sig" "${download_url_base}/checksums.txt.sig"; then
+    err "Failed to download release signature."
+  fi
+  msg "Verifying release signature..."
+  local expected_checksum
+  expected_checksum=$(verify_release_manifest "$tmp_dir" "$version" "$binary_archive")
 
   if ! curl -fsSL -o "${tmp_dir}/${binary_archive}" "${download_url_base}/${binary_archive}"; then
     err "Failed to download binary archive. Check version and architecture."
   fi
-  if [ "$signed_manifest" = true ]; then
-    msg "Verifying checksum..."
+  msg "Verifying checksum..."
+  local actual_checksum
+  if [ "$os" = "darwin" ]; then
+    actual_checksum=$(shasum -a 256 "${tmp_dir}/${binary_archive}" | cut -d ' ' -f 1)
+  else
+    actual_checksum=$(sha256sum "${tmp_dir}/${binary_archive}" | cut -d ' ' -f 1)
   fi
-  if [ "$signed_manifest" = true ]; then
-    local actual_checksum
-    if [ "$os" = "darwin" ]; then
-      actual_checksum=$(shasum -a 256 "${tmp_dir}/${binary_archive}" | cut -d ' ' -f 1)
-    else
-      actual_checksum=$(sha256sum "${tmp_dir}/${binary_archive}" | cut -d ' ' -f 1)
-    fi
-    if [ "$expected_checksum" != "$actual_checksum" ]; then
-      err "Checksum validation failed! The downloaded file may be corrupt or tampered with."
-    fi
-    msg "Checksum valid."
+  if [ "$expected_checksum" != "$actual_checksum" ]; then
+    err "Checksum validation failed! The downloaded file may be corrupt or tampered with."
   fi
+  msg "Checksum valid."
 
   msg "Extracting and installing..."
   # Stage A release archives contain exactly one member. This deliberately

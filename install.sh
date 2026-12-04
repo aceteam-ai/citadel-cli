@@ -652,6 +652,53 @@ installed_citadel_version() {
         sed -n '1s/^Citadel CLI version[[:space:]]*//p'
 }
 
+# Keep this trust root in sync with internal/releasesig and scripts/install.sh.
+release_public_key() {
+    cat <<'KEY'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=
+-----END PUBLIC KEY-----
+KEY
+}
+
+verify_release_manifest() {
+    local dir="$1" version="$2" archive="$3" envelope signature_b64 expected
+    [ -s "$dir/checksums.txt" ] && [ -s "$dir/checksums.txt.sig" ] || {
+        err "Release checksum manifest or signature is missing"; return 1;
+    }
+    [ "$(wc -c < "$dir/checksums.txt")" -le 65536 ] &&
+        [ "$(wc -c < "$dir/checksums.txt.sig")" -le 4096 ] || {
+        err "Release manifest or signature is too large"; return 1;
+    }
+    envelope=$(< "$dir/checksums.txt.sig")
+    if [[ ! "$envelope" =~ ^\{\"v\":1,\"key_id\":\"acc280898c1b8791\",\"sig\":\"([A-Za-z0-9+/=]+)\"\}$ ]]; then
+        err "Release signature has an invalid format or key"; return 1
+    fi
+    signature_b64="${BASH_REMATCH[1]}"
+    printf '%s' "$signature_b64" | base64 -d > "$dir/signature.raw" || {
+        err "Release signature is invalid"; return 1;
+    }
+    [ "$(wc -c < "$dir/signature.raw")" -eq 64 ] || {
+        err "Release signature has an invalid length"; return 1;
+    }
+    release_public_key > "$dir/release-public.pem"
+    openssl pkeyutl -verify -pubin -inkey "$dir/release-public.pem" -rawin \
+        -in "$dir/checksums.txt" -sigfile "$dir/signature.raw" >/dev/null 2>&1 || {
+        err "Release signature verification failed or OpenSSL lacks Ed25519 support"; return 1;
+    }
+    expected=$(LC_ALL=C awk -v prefix="citadel_${version}_" -v target="$archive" '
+        {
+            if (NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/ ||
+                index($2, prefix) != 1 || $2 !~ /^[A-Za-z0-9._-]+$/ || seen[$2]++) bad=1
+            if ($2 == target) { count++; digest=$1 }
+        }
+        END { if (bad || count != 1) exit 1; print digest }
+    ' "$dir/checksums.txt") || {
+        err "Signed checksums do not match this release"; return 1;
+    }
+    printf '%s' "$expected"
+}
+
 install_citadel_binary() {
     step "Installing Citadel CLI"
 
@@ -672,6 +719,8 @@ install_citadel_binary() {
     if [ -z "$version" ]; then
         die "Could not determine latest version. Check https://github.com/${REPO}/releases"
     fi
+    [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
+        die "Invalid release version"
 
     msg "Latest version: ${version}"
 
@@ -686,32 +735,32 @@ install_citadel_binary() {
     fi
 
     local archive="${BINARY_NAME}_${version}_linux_${ARCH}.tar.gz"
-    local checksum_file="checksums.txt"
     local base_url="https://github.com/${REPO}/releases/download/${version}"
 
     local tmp_dir
     tmp_dir=$(mktemp -d)
 
+    if ! curl -fsSL --max-time 300 --max-filesize 65536 -o "${tmp_dir}/checksums.txt" "${base_url}/checksums.txt"; then
+        rm -rf "$tmp_dir"
+        die "Failed to download checksums"
+    fi
+    if ! curl -fsSL --max-time 300 --max-filesize 4096 -o "${tmp_dir}/checksums.txt.sig" "${base_url}/checksums.txt.sig"; then
+        rm -rf "$tmp_dir"
+        die "Failed to download release signature"
+    fi
+
+    local expected
+    if ! expected=$(verify_release_manifest "$tmp_dir" "$version" "$archive"); then
+        rm -rf "$tmp_dir"
+        die "Release manifest verification failed"
+    fi
     msg "Downloading ${archive}..."
-    if ! curl -fsSL -o "${tmp_dir}/${archive}" "${base_url}/${archive}"; then
+    if ! curl -fsSL --max-time 300 --max-filesize 536870912 -o "${tmp_dir}/${archive}" "${base_url}/${archive}"; then
         rm -rf "$tmp_dir"
         die "Failed to download ${archive}"
     fi
 
-    if ! curl -fsSL -o "${tmp_dir}/${checksum_file}" "${base_url}/${checksum_file}"; then
-        rm -rf "$tmp_dir"
-        die "Failed to download checksums"
-    fi
-
-    # Verify checksum
     msg "Verifying checksum..."
-    local expected
-    expected=$(grep "$archive" "${tmp_dir}/${checksum_file}" | cut -d ' ' -f 1)
-    if [ -z "$expected" ]; then
-        rm -rf "$tmp_dir"
-        die "No checksum found for ${archive}"
-    fi
-
     local actual
     actual=$(sha256sum "${tmp_dir}/${archive}" | cut -d ' ' -f 1)
     if [ "$expected" != "$actual" ]; then
