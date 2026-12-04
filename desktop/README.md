@@ -9,8 +9,8 @@ path requires no AceTeam sign-in. A second app launch focuses the existing
 window. Closing the app closes the setup child's stdin so the local setup
 server and its enrollment helper stop. If the child exits unexpectedly, the
 app starts it again and uses a fresh URL. If WebView2 cannot open, a native
-message includes the WebView2 download link and the app starts the regular
-browser-based `citadel local setup` flow.
+message includes the WebView2 download link and the app exits. The Citadel
+Start menu entry opens browser-based setup separately.
 
 The Windows shell accepts top-level navigation only to its bundled splash or
 the active setup server's exact loopback origin. Other web links open in the
