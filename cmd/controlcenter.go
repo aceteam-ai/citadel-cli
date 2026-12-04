@@ -2192,6 +2192,23 @@ func acquireControlCenterWorkerLock(stateDir string, logf func(string, ...any)) 
 	return nil, false, 0, fmt.Errorf("cannot acquire worker ownership: %w", err)
 }
 
+// controlCenterJobRecordFn records a completed job into the control-center
+// worker's usage store, stamping the serving node id runWork publishes. A nil
+// store leaves records unrecorded; a failed insert is reported but never
+// interrupts job consumption. This replaces the old callback that discarded
+// every record (citadel-cli#1645).
+func controlCenterJobRecordFn(store *usage.Store, nodeName string, warn func(string)) func(usage.UsageRecord) {
+	return func(record usage.UsageRecord) {
+		if store == nil {
+			return
+		}
+		record.NodeID = nodeName
+		if err := store.Insert(record); err != nil && warn != nil {
+			warn(fmt.Sprintf("usage insert error: %v", err))
+		}
+	}
+}
+
 // runTUIWorker runs the worker for the TUI (simplified version of runWork)
 func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error {
 	activity := func(level, msg string) {
@@ -2421,6 +2438,16 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		headscaleNodeID = netStatus.NodeID
 	} else {
 		nodeName, _ = os.Hostname()
+	}
+
+	// Publish this worker's serving identity on every stream event, exactly as
+	// runWork does. The platform verifier records the serving node id from these
+	// events (and the heartbeat/usage records below); receipts sign the same
+	// value (citadel-cli#1638/#1641/#1645). Without this a control-center-only
+	// node's jobs reach the verifier with no serving node id and cannot verify.
+	if apiSource, ok := source.(*worker.APISource); ok && apiSource.Client() != nil {
+		apiSource.Client().SetNodeMeta(nodeName, nodeName)
+		activity("info", fmt.Sprintf("node meta set: node_id=%s, node_name=%s", nodeName, nodeName))
 	}
 
 	// Subscribe to this node's per-node shell stream so node-targeted MCP jobs
@@ -2718,6 +2745,35 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// gaps noted above, and not a P2a requirement.
 	handlers, _ := buildNodeJobHandlers(nodeJobOpts)
 
+	// Record and publish usage for jobs this worker runs. runWork does the same
+	// (cmd/work.go); the control center used to discard every UsageRecord, so a
+	// control-center-only node sent no serving node id or signed receipt bodies
+	// to the verifier (citadel-cli#1645). Best-effort: a missing node dir or
+	// store must never stop job consumption.
+	var ccUsageStore *usage.Store
+	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
+		activity("warning", fmt.Sprintf("usage tracking disabled (no node dir): %v", err))
+	} else if store, err := usage.OpenStore(filepath.Join(nodeDir, "usage.db")); err != nil {
+		activity("warning", fmt.Sprintf("usage tracking disabled: %v", err))
+	} else {
+		ccUsageStore = store
+		defer ccUsageStore.Close()
+		if apiSource, ok := source.(*worker.APISource); ok && apiSource != nil {
+			if publishFn := createUsagePublishFn(true, apiSource, "", ""); publishFn != nil {
+				syncer := usage.NewSyncer(usage.SyncerConfig{
+					Store:     ccUsageStore,
+					PublishFn: publishFn,
+					LogFn:     func(level, msg string) { activity(level, msg) },
+				})
+				go func() {
+					if err := syncer.Start(ctx); err != nil && err != context.Canceled {
+						activity("warning", fmt.Sprintf("usage syncer error: %v", err))
+					}
+				}()
+			}
+		}
+	}
+
 	// Create runner with TUI callbacks
 	runner := worker.NewRunner(source, handlers, worker.RunnerConfig{
 		ClockState:   clockMonitor,
@@ -2726,11 +2782,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		AgentVersion: Version,
 		Verbose:      false,
 		ActivityFn:   activity, // Route logs through TUI
-		JobRecordFn: func(record usage.UsageRecord) {
-			// Job recording callback - could be extended to pass to TUI
-			// For now, the activity log covers job status
-			_ = record
-		},
+		JobRecordFn: controlCenterJobRecordFn(ccUsageStore, nodeName, func(msg string) {
+			activity("warning", msg)
+		}),
 		// RUNNER-signed dispatched work (LLM_INFERENCE, citadel-cli#1287) signs with
 		// the same convergent identity the handler-signed path uses above.
 		WorkReceiptSigner: ccWorkReceiptSigner,

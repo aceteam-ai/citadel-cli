@@ -354,8 +354,19 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 	// Same privilege posture as EXPOSE_SET (per-node stream only, fail closed).
 	// The live ops drive the container runtime seam, the shared expose funnel,
 	// and AEP receipt signing.
+	appOps := liveAppOps{}
+	templateOps := liveTemplateRunOps{workspaceDir: opts.WorkspaceDir, nodeID: runner.NodeID()}
+	// Both receipts sign the serving node id (the same value this worker
+	// publishes through SetNodeMeta/heartbeat/usage records), not the fabric node
+	// id or the key fingerprint (citadel-cli#1645). Empty leaves the aep resolver
+	// fallback for a worker with no resolved serving identity.
+	if opts.ReceiptRoutingNodeID != "" {
+		servingNodeID := servingReceiptNodeID(opts.ReceiptRoutingNodeID)
+		appOps.receiptNodeID = func() string { return servingNodeID }
+		templateOps.receiptNodeID = func() string { return servingNodeID }
+	}
 	runner.RegisterHandler(worker.NewAppHandler(worker.AppHandlerConfig{
-		Ops: liveAppOps{},
+		Ops: appOps,
 		Log: opts.HandlerLog,
 	}))
 
@@ -364,7 +375,7 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 	// only, fail closed). The live ops dispatch to a compiled-in builtin, write
 	// outputs under the node workspace, and sign the AEP receipt.
 	runner.RegisterHandler(worker.NewRunJobTemplateHandler(worker.RunJobTemplateHandlerConfig{
-		Ops:    liveTemplateRunOps{workspaceDir: opts.WorkspaceDir, nodeID: runner.NodeID()},
+		Ops:    templateOps,
 		NodeID: runner.NodeID(),
 		Log:    opts.HandlerLog,
 	}))
