@@ -1,2 +1,6 @@
-# One compose filename per line, followed by a reviewed reason.
-# Empty by default: every host publish under services/compose binds loopback.
+# path|service|port entry or network_mode:host|reviewed reason
+# Exceptions are keyed by exact port entry so another port in the same file
+# still fails the scan until it receives its own review.
+nvr-service/compose.yml|wyze-bridge|network_mode:host|Camera discovery requires host networking and the RTSP listener on the node.
+nvr-service/compose.yml|frigate|short:${CITADEL_FRIGATE_HOST_PORT:?citadel must supply CITADEL_FRIGATE_HOST_PORT}:5000|Frigate web UI is an intentional LAN publish.
+radiology-service/compose.yml|orthanc|short:${RADIOLOGY_DICOM_PORT:-4242}:4242|DICOM listener is an intentional LAN publish.
