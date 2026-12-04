@@ -61,7 +61,12 @@ func runFakeEngine() error {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		w.WriteHeader(http.StatusNotFound)
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"fixture-model"}]}`)
+			return
+		}
+		http.NotFound(w, r)
 	}))
 }
 
@@ -109,7 +114,21 @@ func TestRunWindowsEngineFakeChildReadyAndCleanup(t *testing.T) {
 	}
 	response.Body.Close()
 	if response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated health status = %d", response.StatusCode)
+		t.Fatalf("unauthenticated models status = %d", response.StatusCode)
+	}
+	request, err := http.NewRequest(http.MethodGet,
+		"http://127.0.0.1:"+strconv.Itoa(port)+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer fixture-key")
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated models status = %d", response.StatusCode)
 	}
 	stop()
 	select {
