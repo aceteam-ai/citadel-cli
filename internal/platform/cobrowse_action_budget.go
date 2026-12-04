@@ -596,7 +596,7 @@ func (r *actionRun) clickSequence(x, y float64) error {
 
 // clickSequenceWithCheck rechecks a guarded target after the mouse move,
 // since hover handlers can change the click path before the press.
-func (r *actionRun) clickSequenceWithCheck(x, y float64, beforePress func() error) error {
+func (r *actionRun) clickSequenceWithCheck(x, y float64, beforePress func() (float64, float64, error)) error {
 	if _, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{
 		"type": "mouseMoved", "x": x, "y": y, "button": "none",
 	}); err != nil {
@@ -609,7 +609,9 @@ func (r *actionRun) clickSequenceWithCheck(x, y float64, beforePress func() erro
 		return err
 	}
 	if beforePress != nil {
-		if err := beforePress(); err != nil {
+		var err error
+		x, y, err = beforePress()
+		if err != nil {
 			return err
 		}
 		if err := r.midActionFence(); err != nil {

@@ -614,29 +614,33 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 	return s.runAction(b, p, "click", func(r *actionRun) error {
 		var cx, cy float64
 		if selector != "" {
-			var err error
-			cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
-			if err != nil {
-				return err
+			if !guarded {
+				var err error
+				cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
+				if err != nil {
+					return err
+				}
 			}
 		} else {
 			cx, cy = *x, *y
 		}
 		probe := TargetProbe{Kind: "click", Selector: selector, X: x, Y: y}
 		targetKey := fmt.Sprintf("%d/%s/%s", p.port, p.id, p.ws)
-		checkTarget := func() error {
+		checkTarget := func() (TargetInfo, error) {
 			info, probeErr := inspectTargetCachedOn(r.conn, TargetProbe{
 				Kind: probe.Kind, Selector: probe.Selector, X: probe.X, Y: probe.Y,
 			}, r.fence, &s.formWorld, targetKey)
-			if probeErr != nil || !info.Resolved || info.GuardToken != expected {
-				return ErrTargetChanged
+			if probeErr != nil || !info.Resolved || !info.GuardPoint || info.GuardToken != expected {
+				return TargetInfo{}, ErrTargetChanged
 			}
-			return nil
+			return info, nil
 		}
 		if guarded {
-			if err := checkTarget(); err != nil {
+			info, err := checkTarget()
+			if err != nil {
 				return err
 			}
+			cx, cy = info.GuardX, info.GuardY
 		}
 		// Selector settling awaits page JavaScript, during which a human can
 		// take control or the active page can change. The final fence checks
@@ -646,9 +650,12 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 			return err
 		}
 		r.eff.Dispatched = true
-		var beforePress func() error
+		var beforePress func() (float64, float64, error)
 		if guarded {
-			beforePress = checkTarget
+			beforePress = func() (float64, float64, error) {
+				info, err := checkTarget()
+				return info.GuardX, info.GuardY, err
+			}
 		}
 		if err := r.clickSequenceWithCheck(cx, cy, beforePress); err != nil {
 			return err

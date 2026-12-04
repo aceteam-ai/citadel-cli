@@ -6,17 +6,18 @@ import (
 )
 
 type snapshotCaller struct {
-	calls     []string
-	params    map[string]map[string]any
-	world     any
-	frame     string
-	fail      string
-	loader    string
-	identity  float64
-	hash      string
-	listeners []any
-	evalError error
-	exception bool
+	calls               []string
+	params              map[string]map[string]any
+	world               any
+	frame               string
+	fail                string
+	loader              string
+	identity            float64
+	hash                string
+	listeners           []any
+	navigationListeners []any
+	evalError           error
+	exception           bool
 }
 
 func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]any, error) {
@@ -41,6 +42,9 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 		return map[string]any{"object": map[string]any{"objectId": "document"}}, nil
 	case "DOMDebugger.getEventListeners":
 		listeners := f.listeners
+		if params["objectId"] == "navigation" {
+			listeners = f.navigationListeners
+		}
 		if listeners == nil {
 			listeners = []any{}
 		}
@@ -48,6 +52,12 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 	case "Runtime.evaluate":
 		if params["expression"] == "this" {
 			return map[string]any{"result": map[string]any{"objectId": "window", "className": "Window"}}, nil
+		}
+		if params["expression"] == "window.navigation" {
+			if f.navigationListeners != nil {
+				return map[string]any{"result": map[string]any{"type": "object", "objectId": "navigation"}}, nil
+			}
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
 		}
 		if f.evalError != nil {
 			return nil, f.evalError
@@ -67,16 +77,26 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 	panic("unexpected CDP method")
 }
 
-func TestPageInputListenersFailClosed(t *testing.T) {
-	for _, kind := range []string{"click", "mousedown", "pointermove", "mouseout", "focusin", "blur"} {
+func TestPageListenersAllowlist(t *testing.T) {
+	for _, kind := range []string{"click", "mousedown", "pointermove", "mouseout", "focusin", "blur", "toggle", "change", "navigate", "unknown-event"} {
 		f := &snapshotCaller{listeners: []any{map[string]any{"type": kind}}}
-		if pageInputListenersAbsent(f) {
-			t.Fatalf("%s listener was treated as absent", kind)
+		if pageListenersAllowed(f) {
+			t.Fatalf("%s listener was treated as inert", kind)
+		}
+	}
+	for _, kind := range []string{"load", "error", "DOMContentLoaded", "readystatechange", "beforeunload", "unload", "pagehide", "pageshow", "visibilitychange", "resize", "scroll", "message", "storage", "online", "offline"} {
+		f := &snapshotCaller{listeners: []any{map[string]any{"type": kind}}}
+		if !pageListenersAllowed(f) {
+			t.Fatalf("%s inert listener was refused", kind)
 		}
 	}
 	f := &snapshotCaller{fail: "DOMDebugger.getEventListeners"}
-	if pageInputListenersAbsent(f) {
+	if pageListenersAllowed(f) {
 		t.Fatal("a failed listener inspection was treated as safe")
+	}
+	f = &snapshotCaller{navigationListeners: []any{map[string]any{"type": "navigate"}}}
+	if pageListenersAllowed(f) {
+		t.Fatal("a Navigation API listener was treated as inert")
 	}
 }
 

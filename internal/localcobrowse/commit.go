@@ -231,7 +231,7 @@ func Classify(kind, key string, t platform.TargetInfo) Decision {
 // GuardedTopLevelGET is the narrow link assertion used by a remote session
 // grant. Any uncertain navigation retains per-action approval.
 func GuardedTopLevelGET(t platform.TargetInfo) bool {
-	if !t.Resolved || t.Tag != "a" || t.Href == "" || t.InForm || t.LinkDownload || t.LinkPing || t.LinkScript || t.OuterAction {
+	if !t.Resolved || !t.PlainLink || !t.GuardPoint || t.ShadowUnsafe || t.Tag != "a" || t.Href == "" || t.InForm || t.LinkDownload || t.LinkPing || t.LinkScript || t.OuterAction {
 		return false
 	}
 	if target := strings.TrimSpace(t.LinkTarget); target != "" && !strings.EqualFold(target, "_self") {

@@ -215,61 +215,23 @@ func TestCobrowseSession_GuardedClickMissingTokenFailsClosed(t *testing.T) {
 func TestTargetProbeResultExplicitSafeAssertions(t *testing.T) {
 	token := strings.Repeat("a", 64)
 	base := platform.TargetInfo{Resolved: true, GuardToken: token, PageURL: "https://alice.github.io/start"}
-	tests := []struct {
-		name string
-		info platform.TargetInfo
-		key  string
-		want any
-	}{
-		{"text entry", func() platform.TargetInfo { v := base; v.Tag = "input"; v.Entry = true; v.NativeEntry = true; return v }(), "actionable", false},
-		{"native disclosure", func() platform.TargetInfo {
-			v := base
-			v.Tag = "summary"
-			v.NativeToggle = true
-			v.Name = "Details"
-			v.Actionable = true
-			return v
-		}(), "in_form", false},
-		{"same site link", func() platform.TargetInfo {
-			v := base
-			v.Tag = "a"
-			v.Name = "Next"
-			v.Actionable = true
-			v.Href = "https://alice.github.io/next"
-			return v
-		}(), "top_level_get", true},
-		{"script link", func() platform.TargetInfo {
-			v := base
-			v.Tag = "a"
-			v.Name = "Next"
-			v.Actionable = true
-			v.Href = "https://alice.github.io/next"
-			v.LinkScript = true
-			return v
-		}(), "top_level_get", false},
-	}
+	link := base
+	link.Tag, link.Name, link.Href = "a", "Next", "https://alice.github.io/next"
+	link.Actionable, link.PlainLink, link.GuardPoint = true, true, true
 	for _, tc := range []struct {
 		name string
 		info platform.TargetInfo
-		key  string
+		want bool
 	}{
-		{"role marker without native toggle", platform.TargetInfo{Resolved: true, GuardToken: token, Tag: "button", Role: "tab", Name: "Details", Actionable: true}, "in_form"},
-		{"text entry with focus handler", platform.TargetInfo{Resolved: true, GuardToken: token, Tag: "input", Entry: true, NativeEntry: true, LinkScript: true}, "actionable"},
-		{"role textbox without native entry", platform.TargetInfo{Resolved: true, GuardToken: token, Tag: "div", Role: "textbox", Entry: true}, "actionable"},
+		{"plain link", link, true},
+		{"text entry", func() platform.TargetInfo { v := base; v.Tag = "input"; v.Entry = true; v.NativeEntry = true; return v }(), false},
+		{"native disclosure", func() platform.TargetInfo { v := base; v.Tag = "summary"; v.NativeToggle = true; return v }(), false},
+		{"role marker", func() platform.TargetInfo { v := base; v.Tag = "button"; v.Role = "tab"; return v }(), false},
+		{"script link", func() platform.TargetInfo { v := link; v.LinkScript = true; return v }(), false},
+		{"shadow link", func() platform.TargetInfo { v := link; v.ShadowUnsafe = true; return v }(), false},
+		{"nested link", func() platform.TargetInfo { v := link; v.PlainLink = false; return v }(), false},
+		{"missing hit point", func() platform.TargetInfo { v := link; v.GuardPoint = false; return v }(), false},
 	} {
-		out, err := targetProbeResult(tc.info, "click")
-		if err != nil {
-			t.Fatal(err)
-		}
-		var got map[string]any
-		if err := json.Unmarshal(out, &got); err != nil {
-			t.Fatal(err)
-		}
-		if _, exists := got[tc.key]; exists {
-			t.Fatalf("%s asserted %s: %v", tc.name, tc.key, got)
-		}
-	}
-	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := targetProbeResult(tc.info, "click")
 			if err != nil {
@@ -279,8 +241,23 @@ func TestTargetProbeResultExplicitSafeAssertions(t *testing.T) {
 			if err := json.Unmarshal(out, &got); err != nil {
 				t.Fatal(err)
 			}
-			if got["guard_token"] != token || got[tc.key] != tc.want {
-				t.Fatalf("probe result: %v", got)
+			if got["guard_token"] != token {
+				t.Fatalf("missing guard token: %v", got)
+			}
+			for _, key := range []string{"top_level_get", "in_form", "actionable"} {
+				value, exists := got[key]
+				if tc.want {
+					if key == "top_level_get" && value != true {
+						t.Fatalf("missing safe GET assertion: %v", got)
+					}
+					if key == "in_form" && value != false {
+						t.Fatalf("missing form assertion: %v", got)
+					}
+				} else if exists && value == false {
+					t.Fatalf("%s asserted false for an unsafe target: %v", key, got)
+				} else if exists && key == "top_level_get" {
+					t.Fatalf("unsafe GET assertion: %v", got)
+				}
 			}
 		})
 	}

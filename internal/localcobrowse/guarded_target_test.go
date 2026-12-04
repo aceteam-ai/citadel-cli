@@ -8,7 +8,7 @@ import (
 
 func TestGuardedTopLevelGET(t *testing.T) {
 	base := platform.TargetInfo{
-		Resolved: true, Tag: "a", Name: "Read more", Actionable: true,
+		Resolved: true, Tag: "a", Name: "Read more", Actionable: true, PlainLink: true, GuardPoint: true,
 		PageURL: "https://alice.github.io/start", Href: "https://alice.github.io/next",
 	}
 	tests := []struct {
@@ -22,6 +22,9 @@ func TestGuardedTopLevelGET(t *testing.T) {
 		{"download", func(v *platform.TargetInfo) { v.LinkDownload = true }, false},
 		{"ping request", func(v *platform.TargetInfo) { v.LinkPing = true }, false},
 		{"outer action", func(v *platform.TargetInfo) { v.OuterAction = true }, false},
+		{"shadow path", func(v *platform.TargetInfo) { v.ShadowUnsafe = true }, false},
+		{"nested link", func(v *platform.TargetInfo) { v.PlainLink = false }, false},
+		{"missing click point", func(v *platform.TargetInfo) { v.GuardPoint = false }, false},
 		{"new tab target", func(v *platform.TargetInfo) { v.LinkTarget = "_blank" }, false},
 		{"named target", func(v *platform.TargetInfo) { v.LinkTarget = "popup" }, false},
 		{"new tab rel", func(v *platform.TargetInfo) { v.LinkRel = "noopener" }, false},

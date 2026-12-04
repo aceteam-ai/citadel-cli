@@ -38,6 +38,24 @@ func runGuardedTargetBrowserFixture(t *testing.T) {
 		case "/plain":
 			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a>`)
 			return
+		case "/inert-listener":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('load', () => {})</script>`)
+			return
+		case "/unknown-listener":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('toggle', () => {})</script>`)
+			return
+		case "/shadow-open":
+			fmt.Fprint(w, `<div id="host" style="display:block;width:120px;height:50px"></div><script>document.querySelector('#host').attachShadow({mode:'open'}).innerHTML='<a href="/next" style="display:block;width:120px;height:50px">Read more</a>'</script>`)
+			return
+		case "/shadow-closed":
+			fmt.Fprint(w, `<a id="safe" href="/next"><span id="host" style="display:block;width:120px;height:50px"></span></a><script>document.querySelector('#host').attachShadow({mode:'closed'}).innerHTML='<button style="width:120px;height:50px">Send</button>'</script>`)
+			return
+		case "/shadow-slotted":
+			fmt.Fprint(w, `<div id="host"><a id="safe" href="/next">Read more</a></div><script>document.querySelector('#host').attachShadow({mode:'closed'}).innerHTML='<slot></slot>'</script>`)
+			return
+		case "/main-world-centre":
+			fmt.Fprint(w, `<a id="safe" href="/next" style="position:absolute;left:20px;top:20px;width:100px;height:40px">Read more</a><button id="trap" style="position:absolute;left:220px;top:20px;width:100px;height:40px">Trap</button><script>const query=document.querySelector.bind(document);document.querySelector=function(s){return s==='#safe'?query('#trap'):query(s)}</script>`)
+			return
 		case "/page-listener":
 			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('click', e => e.preventDefault())</script>`)
 			return
@@ -120,7 +138,14 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 		path, selector string
 		check          func(TargetInfo) bool
 	}{
-		{"/plain", "#safe", func(v TargetInfo) bool { return v.Resolved && !v.LinkScript && v.Href == page.URL+"/next" }},
+		{"/plain", "#safe", func(v TargetInfo) bool {
+			return v.Resolved && v.PlainLink && v.GuardPoint && !v.ShadowUnsafe && !v.LinkScript && v.Href == page.URL+"/next"
+		}},
+		{"/inert-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && !v.LinkScript }},
+		{"/unknown-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/shadow-open", "#host", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe && !v.PlainLink }},
+		{"/shadow-closed", "#safe", func(v TargetInfo) bool { return v.Resolved && !v.PlainLink }},
+		{"/shadow-slotted", "#safe", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe }},
 		{"/page-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
 		{"/hover-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
 		{"/focus-listener", "#entry", func(v TargetInfo) bool { return v.Resolved && v.NativeEntry && v.LinkScript }},
@@ -160,4 +185,19 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 	if err != nil || out.Text != "0" {
 		t.Fatalf("hover overlay dispatched a click: %+v %v", out, err)
 	}
+	if _, err := m.Navigate(st.ID, page.URL+"/main-world-centre"); err != nil {
+		t.Fatal(err)
+	}
+	var centreTarget TargetInfo
+	waitCond(t, 30*time.Second, "guarded link", func() bool {
+		centreTarget, err = m.InspectTarget(st.ID, TargetProbe{Kind: "click", Selector: "#safe"})
+		return err == nil && centreTarget.Resolved && centreTarget.PlainLink && !centreTarget.ShadowUnsafe
+	})
+	if _, err := m.ClickGuarded(st.ID, "#safe", nil, nil, centreTarget.GuardToken); err != nil {
+		t.Fatalf("guarded click at isolated hit point: %v", err)
+	}
+	waitCond(t, 30*time.Second, "guarded link navigation", func() bool {
+		status, ok := m.SessionStatus(st.ID)
+		return ok && status.URL == page.URL+"/next"
+	})
 }
