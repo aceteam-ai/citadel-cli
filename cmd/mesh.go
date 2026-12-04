@@ -151,6 +151,7 @@ func runMeshModels(cmd *cobra.Command, args []string) {
 		}
 		return
 	}
+	writeMeshProbeErrors(os.Stderr, inv)
 
 	if len(inv.Models) == 0 {
 		fmt.Println("No models found on reachable mesh nodes.")
@@ -190,6 +191,14 @@ func countReachable(inv *mesh.Inventory) int {
 	return n
 }
 
+func writeMeshProbeErrors(w io.Writer, inv *mesh.Inventory) {
+	for _, node := range inv.Nodes {
+		if node.Error != "" {
+			fmt.Fprintf(w, "%s (%s): %s\n", node.Hostname, node.IP, node.Error)
+		}
+	}
+}
+
 func runMeshChat(cmd *cobra.Command, args []string) {
 	prompt := args[0]
 	for _, a := range args[1:] {
@@ -209,6 +218,7 @@ func runMeshChat(cmd *cobra.Command, args []string) {
 	target, err := inv.FindModel(meshChatNode, meshChatModel)
 	if err != nil {
 		badColor.Fprintf(os.Stderr, "Error: %v\n", err)
+		writeMeshProbeErrors(os.Stderr, inv)
 		if len(inv.Models) > 0 {
 			fmt.Fprintln(os.Stderr, "\nAvailable models:")
 			for _, m := range inv.Models {
