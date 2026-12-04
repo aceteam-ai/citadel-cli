@@ -9,13 +9,15 @@ SetDateSave off
 
 Section "Install"
   SetShellVarContext current
-  ; An in-place install stops the old per-user supervisor before replacing its image.
-  ; Autostart remains configured, but the worker restarts at the next sign-in.
+  ; An in-place install asks the old worker to stop before replacing its image.
+  ; Older binaries may not have this command. The file operation decides success.
   IfFileExists "$INSTDIR\citadel.exe" 0 install_files
     ClearErrors
     ExecWait '"$INSTDIR\citadel.exe" worker stop' $0
-    IfErrors install_failed
-    StrCmp $0 0 install_files install_failed
+    IfErrors install_stop_advisory
+    StrCmp $0 0 install_files install_stop_advisory
+install_stop_advisory:
+  DetailPrint "Existing Citadel did not stop; attempting to replace its binary."
 install_files:
   SetOutPath "$INSTDIR"
   ClearErrors
@@ -32,7 +34,7 @@ install_files:
   Goto install_done
 install_failed:
   SetErrorLevel 1
-  MessageBox MB_ICONSTOP|MB_OK "Citadel could not stop or replace the existing worker. Close it and run setup again." /SD IDOK
+  MessageBox MB_ICONSTOP|MB_OK "Citadel could not replace its binary. It may be in use by a Citadel process. Close it and run setup again." /SD IDOK
   Quit
 install_done:
 SectionEnd
@@ -45,18 +47,28 @@ FunctionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  ; Only disable autostart if this installation owns the Run entry.
+  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CitadelWorker"
+  StrCmp $1 '"$INSTDIR\citadel.exe" work --background' uninstall_own_run remove_files_start
+uninstall_own_run:
+  IfFileExists "$INSTDIR\citadel.exe" 0 remove_own_run
+    ClearErrors
+    ExecWait '"$INSTDIR\citadel.exe" worker autostart disable' $0
+    IfErrors uninstall_autostart_advisory
+    StrCmp $0 0 remove_own_run uninstall_autostart_advisory
+uninstall_autostart_advisory:
+  DetailPrint "Existing Citadel could not disable autostart; removing this installation's Run entry."
+remove_own_run:
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CitadelWorker"
+remove_files_start:
   IfFileExists "$INSTDIR\citadel.exe" 0 remove_files
     ClearErrors
     ExecWait '"$INSTDIR\citadel.exe" worker stop' $0
-    IfErrors uninstall_failed
-    StrCmp $0 0 0 uninstall_failed
-    ClearErrors
-    ExecWait '"$INSTDIR\citadel.exe" worker autostart disable' $0
-    IfErrors uninstall_failed
-    StrCmp $0 0 remove_files uninstall_failed
+    IfErrors uninstall_stop_advisory
+    StrCmp $0 0 remove_files uninstall_stop_advisory
+uninstall_stop_advisory:
+  DetailPrint "Existing Citadel did not stop; attempting to remove its binary."
 remove_files:
-  ; If an earlier partial uninstall removed the binary, clear its owned Run value.
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CitadelWorker"
   ClearErrors
   Delete "$INSTDIR\citadel.exe"
   IfErrors uninstall_failed
@@ -69,7 +81,7 @@ remove_files:
   Goto uninstall_done
 uninstall_failed:
   SetErrorLevel 1
-  MessageBox MB_ICONSTOP|MB_OK "Citadel could not stop or remove its worker. Run the uninstaller again after closing it." /SD IDOK
+  MessageBox MB_ICONSTOP|MB_OK "Citadel could not remove its binary. It may be in use by a Citadel process. Close it and run the uninstaller again." /SD IDOK
   Quit
 uninstall_done:
 SectionEnd

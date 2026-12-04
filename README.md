@@ -266,9 +266,12 @@ or `citadel_vX.Y.Z_windows_arm64_setup.exe` asset for your device from the
 to `%LOCALAPPDATA%\Citadel` without administrator access, adds a Start menu
 shortcut that opens `citadel local setup`, and registers a per-user uninstaller.
 The uninstaller removes the installed binary and shortcut while retaining user
-data. It stops the background worker and removes its sign-in autostart entry.
-Installing again stops an existing worker before replacing the binary; run
+data. It asks the background worker to stop and removes this installation's
+sign-in autostart entry. Installing again asks an existing worker to stop before
+replacing the binary; run
 `citadel work --background` to resume it, or sign in again if autostart is on.
+The version shown in Windows Apps is the setup version and may lag after a CLI
+self-update until setup is run again.
 The setup executable is included in the signed release checksum manifest, but
 is not Authenticode-signed. SmartScreen may warn, and Smart App Control may
 block it without a bypass. The PowerShell installer above is the default

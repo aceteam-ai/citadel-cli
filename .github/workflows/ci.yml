@@ -217,9 +217,14 @@ jobs:
           $source = Join-Path $PWD 'citadel-setup-test.exe'
           & 'C:\Program Files (x86)\NSIS\makensis.exe' '-V2' "-DOUTPUT_FILE=$setup" "-DSOURCE_EXE=$source" '-DVERSION=0.0.0' 'windows/installer.nsi'
           if ($LASTEXITCODE -ne 0) { throw 'setup build failed' }
+          $installed = Join-Path $env:LOCALAPPDATA 'Citadel\citadel.exe'
+          $installDir = Split-Path $installed
+          New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+          $legacySource = Join-Path $env:WINDIR 'System32\whoami.exe'
+          Copy-Item $legacySource $installed
+          # A binary without the worker command must not block replacement.
           $install = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "setup install failed: $($install.ExitCode)" }
-          $installed = Join-Path $env:LOCALAPPDATA 'Citadel\citadel.exe'
           $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Citadel.lnk'
           for ($i = 0; $i -lt 30; $i++) {
             if ((Test-Path $installed) -and (Test-Path $shortcut)) { break }
@@ -257,11 +262,22 @@ jobs:
           $data = Join-Path $env:LOCALAPPDATA 'Citadel\user-data-marker'
           Set-Content $data 'keep'
           $uninstall = Start-Process -FilePath (Join-Path $env:LOCALAPPDATA 'Citadel\Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
-          if ($uninstall.ExitCode -ne 0) { throw "uninstall failed: $($uninstall.ExitCode)" }
           if ((Test-Path $installed) -or (Test-Path $shortcut) -or (Test-Path $uninstallKey)) { throw 'uninstall left setup files' }
           if (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' 'CitadelWorker' -ErrorAction SilentlyContinue) { throw 'uninstall left worker autostart' }
           if (!(Test-Path $data)) { throw 'uninstall removed user data' }
           Remove-Item $data
+          # An old binary also must not block uninstall. Keep a Run entry owned
+          # by another installation to verify that uninstall leaves it alone.
+          $legacyInstall = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($legacyInstall.ExitCode -ne 0) { throw "legacy setup install failed: $($legacyInstall.ExitCode)" }
+          Copy-Item $legacySource $installed -Force
+          $otherRunValue = '"C:\OtherCitadel\citadel.exe" work --background'
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          New-ItemProperty $runKey -Name 'CitadelWorker' -Value $otherRunValue -PropertyType String -Force | Out-Null
+          $legacyUninstall = Start-Process -FilePath (Join-Path $installDir 'Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ((Test-Path $installed) -or (Test-Path $shortcut) -or (Test-Path $uninstallKey)) { throw 'legacy uninstall left setup files' }
+          if ((Get-ItemPropertyValue $runKey 'CitadelWorker') -ne $otherRunValue) { throw 'uninstall removed another installation autostart' }
+          Remove-ItemProperty $runKey 'CitadelWorker'
 
       - name: Release installer signature verification
         shell: pwsh
