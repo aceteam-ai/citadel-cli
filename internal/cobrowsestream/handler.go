@@ -21,23 +21,63 @@ import (
 type frameHolder struct {
 	mu     sync.Mutex
 	latest []byte
+	epoch  uint64
+	seen   bool
 	signal chan struct{}
 }
 
 func newFrameHolder() *frameHolder {
-	return &frameHolder{signal: make(chan struct{}, 1)}
+	return &frameHolder{epoch: 1, signal: make(chan struct{}, 1)}
 }
 
-// set stores b as the latest frame (overwriting any unsent one) and wakes the
-// writer. It never blocks, so the CDP read loop is never stalled by a slow viewer.
-func (h *frameHolder) set(b []byte) {
+// set accepts a frame only while its target is current. The epoch check and
+// publication share the lock with advance, so a detached page cannot publish
+// after the new target clears the buffer.
+func (h *frameHolder) set(epoch uint64, b []byte) {
 	h.mu.Lock()
+	if h.epoch != epoch {
+		h.mu.Unlock()
+		return
+	}
 	h.latest = b
+	h.seen = true
 	h.mu.Unlock()
 	select {
 	case h.signal <- struct{}{}:
 	default:
 	}
+}
+
+func (h *frameHolder) setFallback(epoch uint64, b []byte) {
+	h.mu.Lock()
+	if h.epoch != epoch || h.seen {
+		h.mu.Unlock()
+		return
+	}
+	h.latest = b
+	h.seen = true
+	h.mu.Unlock()
+	select {
+	case h.signal <- struct{}{}:
+	default:
+	}
+}
+
+func (h *frameHolder) advance() uint64 {
+	h.mu.Lock()
+	h.epoch++
+	h.latest = nil
+	h.seen = false
+	epoch := h.epoch
+	h.mu.Unlock()
+	return epoch
+}
+
+func (h *frameHolder) current() (uint64, bool) {
+	h.mu.Lock()
+	epoch, seen := h.epoch, h.seen
+	h.mu.Unlock()
+	return epoch, seen
 }
 
 // take returns and clears the latest frame, or nil if none is pending.
@@ -110,16 +150,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	holder := newFrameHolder()
-	var sawScreencastFrame atomic.Bool
-	var captureEpoch atomic.Uint64
-	captureEpoch.Store(1)
 	onFrameFor := func(epoch uint64) func(screencastFrame) {
 		return func(f screencastFrame) {
-			if captureEpoch.Load() != epoch {
-				return // an old page must not publish after a target switch
-			}
-			sawScreencastFrame.Store(true)
-			holder.set(f.jpeg)
+			holder.set(epoch, f.jpeg)
 		}
 	}
 	fsess, hasFileAttach := s.session.(FileAttachSession)
@@ -164,10 +197,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			if !hasTargets {
 				return
 			}
-			captureEpoch.Add(1)
+			holder.advance()
 			current.Store(nil)
 			cdp.Close()
-			holder.take()
 			cdp = nil
 		}
 	}
@@ -360,11 +392,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		if next.ActiveWebSocketURL == "" {
 			// No usable page: detach BEFORE telling the viewer, so no input can
 			// reach the refused page while the write is in flight.
-			captureEpoch.Add(1)
+			holder.advance()
 			if old := current.Swap(nil); old != nil {
 				old.stopScreencast()
 				old.Close()
-				holder.take()
 			}
 			activeID, cdpDone = next.Active, nil
 			return s.sendTargets(conn, next, &lastTargets)
@@ -374,14 +405,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		if needsAttach {
 			// Detach first, including any old frames and input, so a failed
 			// mask pass leaves the viewer waiting rather than on the old page.
-			epoch = captureEpoch.Add(1)
+			epoch = holder.advance()
 			if old := current.Swap(nil); old != nil {
 				old.stopScreencast()
 				old.Close()
 			}
 			cdpDone = nil
-			holder.take()
-			sawScreencastFrame.Store(false)
 			activeID = next.Active
 		}
 		if !s.sendTargets(conn, next, &lastTargets) {
@@ -395,9 +424,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 			if err := nc.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
 				s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
-				captureEpoch.Add(1)
+				holder.advance()
 				nc.Close()
-				holder.take()
 				return true // retry without publishing an unverified frame
 			}
 			current.Store(nc)
@@ -475,19 +503,20 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-firstFrameFallback.C:
-			if !sawScreencastFrame.Load() {
+			if _, seen := holder.current(); !seen {
 				// Chrome may not emit a screencast event for a static page. Ask
 				// for its current image once, without blocking the stream writer.
 				c := current.Load()
 				if c == nil {
 					break
 				}
+				epoch, _ := holder.current()
 				go func() {
 					captureCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 					defer stop()
 					image, err := c.captureFirstFrame(captureCtx, s.cfg.Quality)
-					if err == nil && !sawScreencastFrame.Load() && ctx.Err() == nil {
-						holder.set(image)
+					if err == nil && ctx.Err() == nil {
+						holder.setFallback(epoch, image)
 					}
 				}()
 			}
