@@ -27,7 +27,15 @@ var (
 	platformConfigDir      = network.GetNodeConfigDir
 	platformInterfaceAddrs = net.InterfaceAddrs
 	platformDialTimeout    = net.DialTimeout
-	platformMode           = func() network.BackendMode {
+	platformMeshAddrs      = func() ([]netip.Addr, bool, error) {
+		server := network.Global()
+		if server == nil {
+			return nil, false, nil
+		}
+		addrs, err := server.GetIPs()
+		return addrs, true, err
+	}
+	platformMode = func() network.BackendMode {
 		if s := network.Global(); s != nil {
 			return s.Mode()
 		}
@@ -93,9 +101,10 @@ func platformTarget(port int, override string) (string, error) {
 	return addr.String(), nil
 }
 
-// A target on any node interface can reach a LAN-bound or mesh-bound listener.
-// If interface enumeration fails, an own-port target cannot be proven remote.
+// A target on any node interface or assigned userspace mesh address can reach
+// a LAN-bound or mesh-bound listener. Unknown own-port targets fail closed.
 func platformLocalAddress(addr netip.Addr) (bool, error) {
+	addr = addr.WithZone("").Unmap()
 	if addr.IsLoopback() || addr.IsUnspecified() {
 		return true, nil
 	}
@@ -103,7 +112,6 @@ func platformLocalAddress(addr netip.Addr) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	addr = addr.WithZone("").Unmap()
 	for _, interfaceAddr := range addrs {
 		var ip net.IP
 		switch value := interfaceAddr.(type) {
@@ -115,6 +123,23 @@ func platformLocalAddress(addr netip.Addr) (bool, error) {
 		if local, ok := netip.AddrFromSlice(ip); ok && local.Unmap() == addr {
 			return true, nil
 		}
+	}
+	meshAddrs, active, err := platformMeshAddrs()
+	if err != nil || active && len(meshAddrs) == 0 {
+		return false, fmt.Errorf("mesh addresses unavailable")
+	}
+	validMeshAddr := false
+	for _, meshAddr := range meshAddrs {
+		if !meshAddr.IsValid() {
+			continue
+		}
+		validMeshAddr = true
+		if meshAddr.WithZone("").Unmap() == addr {
+			return true, nil
+		}
+	}
+	if active && !validMeshAddr {
+		return false, fmt.Errorf("mesh addresses unavailable")
 	}
 	return false, nil
 }
