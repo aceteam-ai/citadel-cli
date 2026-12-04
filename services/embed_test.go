@@ -480,13 +480,10 @@ var bindHatchLiteralHostPortEngines = map[string]struct {
 // not add an entry here without a reason a reviewer can check against the
 // actual compose file.
 //
-// services/compose/claudecode.yml and hermes.yml are NOT covered by this
-// sweep (or listed here) even though they publish a 0.0.0.0 host port on
-// disk: neither is `//go:embed`-ed into ServiceMap (verified: no
-// ClaudecodeCompose/HermesCompose var in embed.go, and no other Go code
-// references either path), so both are dead files in this repo. The live
-// copies are the citadel-services catalog modules (services/claudecode,
-// services/hermes), per this repo's CLAUDE.md.
+// services/compose/claudecode.yml and hermes.yml bind loopback but are NOT
+// covered by this sweep (or listed here): neither is embedded into ServiceMap.
+// They are reference copies in this repo; the live catalog modules live in
+// aceteam-ai/citadel-services and need their own source check.
 var nonLoopbackServiceMapAllowlist = map[string]string{
 	// extraction/diffusers/transcribe moved to a loopback default in the
 	// aceteam-ai/citadel-cli#1060 sweep (bind hatch), so they are no longer
