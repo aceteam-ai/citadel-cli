@@ -207,6 +207,29 @@ func TestHFRepoFoldersDoNotCollideOnUnderscores(t *testing.T) {
 	}
 }
 
+func TestHFPreflightCreditsVerifiedAndPartialBytes(t *testing.T) {
+	root := t.TempDir()
+	payload := []byte("a complete model fixture")
+	sum := sha256.Sum256(payload)
+	file := HFFile{Path: "model-Q4_K_M.gguf", Size: int64(len(payload)), SHA256: hex.EncodeToString(sum[:])}
+	final := filepath.Join(root, file.Path)
+	partial := hfPartialPath(final, file)
+	if err := os.WriteFile(partial, payload[:5], 0600); err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := hfOutstandingBytes(root, []HFFile{file})
+	if err != nil || remaining != uint64(len(payload)-5) {
+		t.Fatalf("partial credit = %d, %v", remaining, err)
+	}
+	if err := os.WriteFile(final, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	remaining, err = hfOutstandingBytes(root, []HFFile{file})
+	if err != nil || remaining != 0 {
+		t.Fatalf("verified file credit = %d, %v", remaining, err)
+	}
+}
+
 func TestHFNextPageKeepsPinnedTree(t *testing.T) {
 	base, _ := url.Parse("https://huggingface.co")
 	path := "/api/models/example/model-GGUF/tree/" + testHFCommit

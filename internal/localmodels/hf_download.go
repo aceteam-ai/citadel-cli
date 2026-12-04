@@ -230,15 +230,14 @@ func (c *hfClient) download(ctx context.Context, root string, ref HFModelRef, qu
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return HFDownloadResult{}, err
 	}
-	var outstanding uint64
-	for _, file := range files {
-		outstanding += uint64(file.Size)
-		if outstanding < uint64(file.Size) {
-			return HFDownloadResult{}, fmt.Errorf("model size overflow")
-		}
-	}
-	if err := c.checkSpace(root, outstanding); err != nil {
+	outstanding, err := hfOutstandingBytes(root, files)
+	if err != nil {
 		return HFDownloadResult{}, err
+	}
+	if outstanding > 0 {
+		if err := c.checkSpace(root, outstanding); err != nil {
+			return HFDownloadResult{}, err
+		}
 	}
 	result := HFDownloadResult{Commit: commit}
 	for _, file := range files {
@@ -254,6 +253,47 @@ func (c *hfClient) download(ctx context.Context, root string, ref HFModelRef, qu
 func hfRepoDirName(repo string) string {
 	parts := strings.Split(repo, "/")
 	return strings.ReplaceAll(parts[0], "_", "%5F") + "__" + strings.ReplaceAll(parts[1], "_", "%5F")
+}
+
+func hfPartialPath(final string, file HFFile) string {
+	digestID := file.SHA256
+	if digestID == "" {
+		digestID = file.GitSHA1
+	}
+	return final + "." + digestID[:16] + ".part"
+}
+
+func hfOutstandingBytes(root string, files []HFFile) (uint64, error) {
+	var outstanding uint64
+	for _, file := range files {
+		final := filepath.Join(root, filepath.FromSlash(file.Path))
+		remaining := file.Size
+		if info, err := os.Lstat(final); err == nil {
+			if !info.Mode().IsRegular() {
+				return 0, fmt.Errorf("model destination is not a regular file")
+			}
+			if info.Size() == file.Size && verifyHFFile(final, file) == nil {
+				remaining = 0
+			}
+		} else if !os.IsNotExist(err) {
+			return 0, err
+		}
+		if remaining > 0 {
+			if info, err := os.Lstat(hfPartialPath(final, file)); err == nil {
+				if !info.Mode().IsRegular() || info.Size() > file.Size {
+					return 0, fmt.Errorf("model partial file is invalid")
+				}
+				remaining -= info.Size()
+			} else if !os.IsNotExist(err) {
+				return 0, err
+			}
+		}
+		if outstanding > ^uint64(0)-uint64(remaining) {
+			return 0, fmt.Errorf("model size overflow")
+		}
+		outstanding += uint64(remaining)
+	}
+	return outstanding, nil
 }
 
 func (c *hfClient) checkSpace(dir string, needed uint64) error {
@@ -294,11 +334,7 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	digestID := file.SHA256
-	if digestID == "" {
-		digestID = file.GitSHA1
-	}
-	partial := final + "." + digestID[:16] + ".part"
+	partial := hfPartialPath(final, file)
 	if info, err := os.Lstat(partial); err == nil && !info.Mode().IsRegular() {
 		return "", fmt.Errorf("model partial file is not regular")
 	} else if err != nil && !os.IsNotExist(err) {
@@ -331,6 +367,9 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 				return "", err
 			}
 			start = 0
+			if err := c.checkSpace(root, uint64(file.Size)); err != nil {
+				return "", err
+			}
 		} else if start > 0 && response.StatusCode == http.StatusPartialContent {
 			if err := checkHFContentRange(response.Header.Get("Content-Range"), start, file.Size); err != nil {
 				return "", err
@@ -353,11 +392,11 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 	if err := output.Sync(); err != nil {
 		return "", err
 	}
-	if err := verifyHFFile(partial, file); err != nil {
-		os.Remove(partial)
+	if err := output.Close(); err != nil {
 		return "", err
 	}
-	if err := output.Close(); err != nil {
+	if err := verifyHFFile(partial, file); err != nil {
+		os.Remove(partial)
 		return "", err
 	}
 	if err := os.Rename(partial, final); err != nil {

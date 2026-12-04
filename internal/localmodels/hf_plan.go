@@ -19,8 +19,8 @@ type HFModelRef struct {
 	Revision string
 }
 
-// ParseHFModelRef accepts a model repository URL or an org/repo identifier.
-// File URLs and other hosts are refused rather than guessed into a repo.
+// ParseHFModelRef accepts a model repository, repository URL, or pinned file
+// link. Other hosts and ambiguous revisions are refused.
 func ParseHFModelRef(input string) (HFModelRef, error) {
 	input = strings.TrimSpace(input)
 	if input == "" {
