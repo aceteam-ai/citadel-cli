@@ -1829,6 +1829,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	var controlTLSProvider func() *status.ControlTLSReport
 	var statusReadValidator terminal.TokenValidator
 	var statusReadOrgID string
+	var runningControlPort int
 	if workStatusPort > 0 {
 		serverCfg := status.ServerConfig{
 			Port:        workStatusPort,
@@ -1953,6 +1954,7 @@ func runWork(cmd *cobra.Command, args []string) {
 					serverCfg.ControlServerCert = &ctrlCert
 					serverCfg.ControlPort = controlPort
 					controlPortForVPN = controlPort
+					runningControlPort = controlPort
 					fmt.Printf("   - Coordinator mTLS control listener enabled on :%d for mutating endpoints\n", controlPort)
 				}
 			}
@@ -2844,9 +2846,9 @@ func runWork(cmd *cobra.Command, args []string) {
 		setProvisionedServiceGateway(gw, workGatewayPort, !workGatewayNoTLS, gwCertPath, workStatusPort)
 		// Persist the live gateway facts so an out-of-process CLI/TUI builds a
 		// reachable mesh URL and verifies against the real cert (landmines a + b).
-		// StatusPort is persisted too so a separate process can build the plaintext
-		// cert_refresh_url (http://<ip>:<status-port>/gateway-cert.pem).
-		if err := writeGatewayFacts(gatewayFacts{Port: workGatewayPort, UseTLS: !workGatewayNoTLS, CertPath: gwCertPath, StatusPort: workStatusPort, MeshIP: meshIPv4()}); err != nil {
+		// StatusPort supports the plaintext cert refresh URL. ControlPort lets a
+		// separate process refuse module routes into the running control listener.
+		if err := writeGatewayFacts(gatewayFacts{Port: workGatewayPort, UseTLS: !workGatewayNoTLS, CertPath: gwCertPath, StatusPort: workStatusPort, ControlPort: runningControlPort, MeshIP: meshIPv4()}); err != nil {
 			Log("could not persist gateway facts (out-of-process URL falls back to defaults): %v", err)
 		}
 		// Watch the registry so a module provisioned via the CLI while this gateway
