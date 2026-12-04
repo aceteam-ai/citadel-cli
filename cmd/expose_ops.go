@@ -156,12 +156,12 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 			Log("warning: exposure %q's epoch high-water was not persisted: %v", req.Name, err)
 		}
 	}
-	// Preserve the existing write order for gateway routes. Platform setup can
-	// still be refused by its allowlist, port collision or listener bind, so
-	// defer its epoch write until the relay is live.
-	if req.Visibility != "platform" {
-		persistEpoch()
-	}
+	// Write the epoch high-water mark only once the route is known to be
+	// programmable. Both source types can still refuse after this point --
+	// platform setup via its allowlist, port collision or listener bind
+	// (#2118), and a gateway route via ValidatePath, ExposeDir or Expose
+	// (#2125) -- and a refusal must leave the ledger at its prior value so it
+	// cannot revoke a token for an exposure that never went live.
 
 	policy := &gateway.ExposePolicy{
 		Visibility: gateway.Visibility(req.Visibility),
@@ -203,12 +203,14 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 			return nil, err
 		}
 		rec.Path = resolvedRoot
+		persistEpoch()
 	} else {
 		addr := fmt.Sprintf("127.0.0.1:%d", req.Port)
 		if err := ref.gw.Expose(req.Name, addr, policy); err != nil {
 			return nil, err
 		}
 		rec.Port = req.Port
+		persistEpoch()
 	}
 	if req.Visibility != "platform" {
 		stopPlatformExposure(req.Name)
