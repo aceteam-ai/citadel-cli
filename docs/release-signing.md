@@ -60,7 +60,8 @@ No release key is stored in GitHub or given to the CI workflow.
    at fresh origin/main, a real increasing version change in that exact commit,
    exactly one same-repository merged PR for it, and green exact-commit checks.
    The initial VERSION baseline and ordinary no-bump main merges draft nothing.
-2. CI builds all six archives, including the Windows launcher, and writes
+2. CI builds all six archives, including the Windows launcher, plus two optional
+   Windows setup executables. It includes every asset in
    `checksums.txt`. Go uses GOMAXPROCS=4 and package parallelism 4, with a hard
    four-CPU container cap. It deliberately does not use `-trimpath`: Go would
    omit the linker flags required by the updater's non-executing version parser.

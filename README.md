@@ -260,6 +260,17 @@ iwr -useb https://raw.githubusercontent.com/aceteam-ai/citadel-cli/main/install.
 
 This will automatically download, install, and add Citadel to your PATH.
 
+**Optional graphical setup:** Download the `citadel_vX.Y.Z_windows_amd64_setup.exe`
+or `citadel_vX.Y.Z_windows_arm64_setup.exe` asset for your device from the
+[releases page](https://github.com/aceteam-ai/citadel-cli/releases). It installs
+to `%LOCALAPPDATA%\Citadel` without administrator access, adds a Start menu
+shortcut that opens `citadel local setup`, and registers a per-user uninstaller.
+The uninstaller removes the installed binary and shortcut while retaining user
+data. The setup executable is included in the signed release checksum manifest.
+If the release asset has no Authenticode signature, Windows SmartScreen may ask
+you to review the publisher warning before opening it. Verify the release
+checksum signature when downloading an unsigned setup file.
+
 **Option 2: Windows Package Manager (winget)**
 
 Once published to winget (coming soon):

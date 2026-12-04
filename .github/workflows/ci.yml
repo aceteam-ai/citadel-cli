@@ -201,6 +201,39 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Optional Windows setup install and uninstall
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y
+          go build -o citadel-setup-test.exe ./cmd/citadel
+          $setup = Join-Path $env:RUNNER_TEMP 'citadel-test-setup.exe'
+          $source = Join-Path $PWD 'citadel-setup-test.exe'
+          & 'C:\Program Files (x86)\NSIS\makensis.exe' '-V2' "-DOUTPUT_FILE=$setup" "-DSOURCE_EXE=$source" '-DVERSION=0.0.0' 'windows/installer.nsi'
+          if ($LASTEXITCODE -ne 0) { throw 'setup build failed' }
+          & $setup /S
+          if ($LASTEXITCODE -ne 0) { throw 'setup install failed' }
+          $installed = Join-Path $env:LOCALAPPDATA 'Citadel\citadel.exe'
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Citadel.lnk'
+          if (!(Test-Path $installed) -or !(Test-Path $shortcut)) { throw 'setup files missing' }
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+          if ($link.Arguments -ne 'local setup' -or $link.TargetPath -ne $installed) { throw 'Start menu command mismatch' }
+          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel'
+          if (!(Test-Path $uninstallKey)) { throw 'uninstall registration missing' }
+          $data = Join-Path $env:LOCALAPPDATA 'Citadel\user-data-marker'
+          Set-Content $data 'keep'
+          & (Join-Path $env:LOCALAPPDATA 'Citadel\Uninstall.exe') /S
+          if ($LASTEXITCODE -ne 0) { throw 'uninstall failed' }
+          if ((Test-Path $installed) -or (Test-Path $shortcut) -or (Test-Path $uninstallKey)) { throw 'uninstall left setup files' }
+          if (!(Test-Path $data)) { throw 'uninstall removed user data' }
+          Remove-Item $data
+          Remove-Item (Join-Path $env:LOCALAPPDATA 'Citadel')
+
       - name: Release installer signature verification
         shell: pwsh
         env:

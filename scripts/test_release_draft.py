@@ -41,7 +41,7 @@ def darwin_archive(data):
 def stage_a(fake):
     """Synthetic maintainer attestation, never Apple or signing commands."""
     old = {name: hashlib.sha256(fake.original_bytes[name]).hexdigest()
-           for name in release.archive_names(TAG)}
+           for name in release.release_asset_names(TAG)}
     rows = {}
     for arch in ('amd64', 'arm64'):
         name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
@@ -114,7 +114,7 @@ class Fake(release.Runner):
             'checksums_sha256': '',
         }
         self.bytes = {
-            name: ('synthetic ' + name).encode() for name in release.archive_names(TAG)
+            name: ('synthetic ' + name).encode() for name in release.release_asset_names(TAG)
         }
         for arch in ('amd64', 'arm64'):
             self.bytes[f'citadel_{TAG}_darwin_{arch}.tar.gz'] = darwin_archive(b'synthetic unsigned binary')
@@ -231,6 +231,9 @@ class Fake(release.Runner):
             assert env['GOMAXPROCS'] == '4' and env['GOFLAGS'] == '-p=4'
             assert env['CGO_ENABLED'] == '0'
             pathlib.Path(argv[argv.index('-o') + 1]).write_bytes(b'synthetic binary')
+        elif argv[0] == 'makensis':
+            output = next(item.split('=', 1)[1] for item in argv if item.startswith('-DOUTPUT_FILE='))
+            pathlib.Path(output).write_bytes(b'synthetic Windows setup')
         elif argv[:4] == ['go', 'run', './scripts/releasesign', 'verify-assets']:
             directory = pathlib.Path(argv[argv.index('--dir') + 1])
             for line in (directory / 'checksums.txt').read_text().splitlines():
@@ -621,7 +624,7 @@ class ReleaseDraftTests(unittest.TestCase):
         self.fake.bytes[next(iter(self.fake.bytes))] = b'forged archive'
         self.fake.bytes['checksums.txt'] = ''.join(
             f'{hashlib.sha256(self.fake.bytes[name]).hexdigest()}  {name}\n'
-            for name in release.archive_names(TAG)
+            for name in release.release_asset_names(TAG)
         ).encode()
         self.fake.sync_assets()
         with self.assertRaisesRegex(release.Refused, 'successful CI build|after CI'):
@@ -853,6 +856,11 @@ class ReleaseDraftTests(unittest.TestCase):
         )
         self.assertIn('--draft', create)
         self.assertEqual(len([x for x in create if x.endswith(('.zip', '.tar.gz'))]), 6)
+        self.assertEqual(len([x for x in create if x.endswith('_setup.exe')]), 2)
+        self.assertEqual(
+            sum(1 for kind, args in self.fake.calls if kind == 'run' and args[0] == 'makensis'),
+            2,
+        )
         self.assertFalse(
             self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign'])
         )
