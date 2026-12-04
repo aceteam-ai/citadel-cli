@@ -58,6 +58,7 @@ type Collector struct {
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
 	storageWorkspace string                            // storage profile: only workspace disk and file jobs
+	hostMemory       hostMemorySampler
 }
 
 // ServiceConfig holds the configuration for a service from the manifest.
@@ -725,6 +726,7 @@ func (c *Collector) getNetworkIP() string {
 // collectSystemMetrics gathers CPU, memory, and disk utilization.
 func (c *Collector) collectSystemMetrics() SystemMetrics {
 	metrics := collectCapacityMetrics(nativeCapacityProbes())
+	collectHostMemoryMetrics(&metrics, &c.hostMemory, nativeHostMemoryProbes())
 
 	// Memory
 	if v, err := mem.VirtualMemory(); err == nil {

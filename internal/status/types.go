@@ -613,6 +613,7 @@ type SystemMetrics struct {
 	// Optional placement signals. Pointers distinguish observed zero from an
 	// unavailable source; pressure avg60 values use the kernel's percent unit.
 	Load1              *float64 `json:"load1,omitempty"`
+	Load1Backend       *float64 `json:"load_1,omitempty"`
 	Load5              *float64 `json:"load5,omitempty"`
 	Load15             *float64 `json:"load15,omitempty"`
 	NCPU               *int     `json:"ncpu,omitempty"`
@@ -620,6 +621,13 @@ type SystemMetrics struct {
 	PSIIOSomeAvg60     *float64 `json:"psi_io_some_avg60,omitempty"`
 	PSIIOFullAvg60     *float64 `json:"psi_io_full_avg60,omitempty"`
 	PSIMemorySomeAvg60 *float64 `json:"psi_mem_some_avg60,omitempty"`
+	PSIMemorySomeAvg10 *float64 `json:"psi_mem_some_avg10,omitempty"`
+	PSIMemoryFullAvg10 *float64 `json:"psi_mem_full_avg10,omitempty"`
+	SwapUsedGB         *float64 `json:"swap_used_gb,omitempty"`
+	SwapTotalGB        *float64 `json:"swap_total_gb,omitempty"`
+	SwapInKBps         *float64 `json:"swap_in_kbps,omitempty"`
+	SwapOutKBps        *float64 `json:"swap_out_kbps,omitempty"`
+	CPUIOWaitPercent   *float64 `json:"cpu_iowait_percent,omitempty"`
 	CPUPercent         float64  `json:"cpu_percent"`
 	MemoryUsedGB       float64  `json:"memory_used_gb"`
 	MemoryTotalGB      float64  `json:"memory_total_gb"`
