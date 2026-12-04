@@ -120,6 +120,7 @@ pub fn run() {
             let allowed = Arc::new(Mutex::new(None::<Url>));
             let allowed_for_nav = allowed.clone();
             let app_for_nav = app.handle().clone();
+            let app_for_popup = app.handle().clone();
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("windows.html".into()))
                 .title("Citadel")
                 .inner_size(1040.0, 720.0)
@@ -140,7 +141,12 @@ pub fn run() {
                     }
                     false
                 })
-                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                .on_new_window(move |url, _| {
+                    if url.scheme() == "http" || url.scheme() == "https" {
+                        let _ = app_for_popup.opener().open_url(url.as_str(), None::<&str>);
+                    }
+                    tauri::webview::NewWindowResponse::Deny
+                })
                 .build();
             if window.is_err() {
                 native_message("The desktop window could not open. Citadel setup will open in your browser. If WebView2 is missing, install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again.");
