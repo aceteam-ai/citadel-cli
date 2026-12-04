@@ -9,17 +9,22 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
+	"github.com/aceteam-ai/citadel-cli/internal/provisionedservice"
 )
 
 // TestGatewayRouteURL covers the pure mesh-URL builder: scheme selection, the
@@ -191,6 +196,157 @@ func TestExposeModuleGatewayRoute_NoGatewayRecordsRegistry(t *testing.T) {
 	cap, ok := provisionedRegistry().CapabilityForPrefix("mymod")
 	if !ok || cap != "provision" {
 		t.Fatalf("registry after expose: (%q,%v), want (provision,true) -- the CLI must record it for the watcher", cap, ok)
+	}
+}
+
+func TestModuleRouteRefusesOwnListenersBeforePublish(t *testing.T) {
+	setProvisionedStateDir(t)
+	oldCommand, oldStatus, oldGateway, oldEnabled := ownServerCommand, workStatusPort, workGatewayPort, workGateway
+	ownServerCommand, workStatusPort, workGatewayPort, workGateway = "work", 18080, 19443, true
+	t.Cleanup(func() {
+		ownServerCommand, workStatusPort, workGatewayPort, workGateway = oldCommand, oldStatus, oldGateway, oldEnabled
+		setProvisionedServiceGateway(nil, 0, false, "", 0)
+	})
+	t.Setenv("CITADEL_CONTROL_PORT", "18444")
+	gw := gateway.NewServer(gateway.Config{ListenAddress: "127.0.0.1:0"})
+	setProvisionedServiceGateway(gw, 19443, false, "", 18080)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("previous route"))
+	}))
+	defer backend.Close()
+	_, portText, err := net.SplitHostPort(strings.TrimPrefix(backend.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exposeModuleGatewayRoute("mymod", "mymod", "provision", port); err != nil {
+		t.Fatal(err)
+	}
+	gw.SetPermissions(&config.Permissions{Provision: true})
+	gw.SetProvisionedRegistry(provisionedRegistry())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- gw.Start(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	client := httptest.NewServer(gw.BuildHandler())
+	defer client.Close()
+	url := client.URL + "/modules/mymod/check"
+	readRoute := func() (string, error) {
+		response, err := (&http.Client{Timeout: time.Second}).Get(url)
+		if err != nil {
+			return "", err
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			return "", errors.New(response.Status)
+		}
+		data, err := io.ReadAll(response.Body)
+		return string(data), err
+	}
+	var body string
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		body, err = readRoute()
+		if err == nil {
+			break
+		}
+	}
+	if err != nil || body != "previous route" {
+		t.Fatalf("initial module route: body %q, error %v", body, err)
+	}
+	for _, ownPort := range []int{18080, 18444, 19443} {
+		if err := exposeModuleGatewayRoute("mymod", "mymod", "provision", ownPort); !errors.Is(err, errOwnServerTarget) {
+			t.Errorf("port %d: error = %v, want own-listener refusal", ownPort, err)
+		}
+		if body, err := readRoute(); err != nil || body != "previous route" {
+			t.Errorf("port %d changed live route: body %q, error %v", ownPort, body, err)
+		}
+	}
+	known := map[string]int{"mymod": port}
+	for _, ownPort := range []int{18080, 18444, 19443} {
+		wireChangedProvisionedRoutes(gw, known, []provisionedservice.Entry{{
+			Name: "mymod", Prefix: "mymod", Port: ownPort, Capability: "provision",
+		}})
+		if body, err := readRoute(); err != nil || body != "previous route" || known["mymod"] != port {
+			t.Errorf("watcher port %d changed live route: body %q, error %v, known %d", ownPort, body, err, known["mymod"])
+		}
+	}
+	backendB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("new route"))
+	}))
+	defer backendB.Close()
+	_, portTextB, err := net.SplitHostPort(strings.TrimPrefix(backendB.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	portB, err := strconv.Atoi(portTextB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireChangedProvisionedRoutes(gw, known, []provisionedservice.Entry{{
+		Name: "mymod", Prefix: "mymod", Port: portB, Capability: "provision",
+	}})
+	if body, err := readRoute(); err != nil || body != "new route" || known["mymod"] != portB {
+		t.Errorf("normal live rewire: body %q, error %v, known %d", body, err, known["mymod"])
+	}
+	entries, err := provisionedRegistry().List()
+	if err != nil || len(entries) != 1 || entries[0].Port != port {
+		t.Errorf("refusal changed saved route: %v, error %v", entries, err)
+	}
+}
+
+func TestModuleRouteRestoreChecksPortsBeforeGatewayRef(t *testing.T) {
+	setProvisionedStateDir(t)
+	setProvisionedServiceGateway(nil, 0, false, "", 0)
+	oldCommand, oldStatus, oldGateway, oldEnabled := ownServerCommand, workStatusPort, workGatewayPort, workGateway
+	ownServerCommand, workStatusPort, workGatewayPort, workGateway = "work", 18080, 19443, true
+	t.Cleanup(func() {
+		ownServerCommand, workStatusPort, workGatewayPort, workGateway = oldCommand, oldStatus, oldGateway, oldEnabled
+	})
+	t.Setenv("CITADEL_CONTROL_PORT", "18444")
+	for _, entry := range []provisionedservice.Entry{
+		{Name: "status", Prefix: "status", Port: 18080, Capability: "provision"},
+		{Name: "control", Prefix: "control", Port: 18444, Capability: "provision"},
+		{Name: "gateway", Prefix: "gateway", Port: 19443, Capability: "provision"},
+		{Name: "normal", Prefix: "normal", Port: 19000, Capability: "provision"},
+	} {
+		if err := provisionedRegistry().Register(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gw := gateway.NewServer(gateway.Config{})
+	wired := registerProvisionedModuleRoutes(gw)
+	if len(wired) != 1 || wired[0].Prefix != "normal" {
+		t.Errorf("restored routes = %+v, want only normal", wired)
+	}
+	for _, prefix := range []string{"status", "control", "gateway"} {
+		if err := gw.SetUpstreamAddress(gateway.ModuleRoutePath(prefix), "127.0.0.1:19000"); err == nil {
+			t.Errorf("own-listener route %q was registered", prefix)
+		}
+	}
+	if err := gw.SetUpstreamAddress(gateway.ModuleRoutePath("normal"), "127.0.0.1:19000"); err != nil {
+		t.Errorf("normal module route was refused: %v", err)
+	}
+}
+
+func TestModuleRouteOutOfProcessChecksSavedListenerPorts(t *testing.T) {
+	setProvisionedStateDir(t)
+	setProvisionedServiceGateway(nil, 0, false, "", 0)
+	oldCommand := ownServerCommand
+	ownServerCommand = ""
+	t.Cleanup(func() { ownServerCommand = oldCommand })
+	if err := writeGatewayFacts(gatewayFacts{Port: 19443, StatusPort: 18080}); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []int{18080, 19443} {
+		if err := exposeModuleGatewayRoute("mymod", "mymod", "provision", port); !errors.Is(err, errOwnServerTarget) {
+			t.Errorf("saved listener port %d: error = %v", port, err)
+		}
+	}
+	if entries, err := provisionedRegistry().List(); err != nil || len(entries) != 0 {
+		t.Errorf("refused out-of-process registration changed registry: %v, error %v", entries, err)
 	}
 }
 

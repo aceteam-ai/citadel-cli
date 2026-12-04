@@ -276,6 +276,22 @@ func meshIPv4() string {
 	return ip
 }
 
+// A module must never proxy back into this node's own listeners. During work
+// startup the command flags cover the interval before the gateway reference is
+// published. A separate CLI process also checks the running node's saved facts.
+func validateModuleRoutePort(port int) error {
+	local := ownServerPort(port)
+	if !local && getProvisionedServiceGateway() == nil && ownServerCommand == "" {
+		if facts, ok := readGatewayFacts(); ok {
+			local = port == facts.Port || facts.StatusPort > 0 && port == facts.StatusPort
+		}
+	}
+	if local {
+		return fmt.Errorf("module route port %d targets this node's status, control, or gateway listener: %w", port, errOwnServerTarget)
+	}
+	return nil
+}
+
 // exposeModuleGatewayRoute points the live gateway's /modules/<prefix> route at
 // the module's loopback host port and records the deployment in the registry
 // (so a later gateway restart or a separate process picks it up). It is the
@@ -289,6 +305,9 @@ func meshIPv4() string {
 // ref is therefore NOT a hard failure here -- Provision's VerifyReachable step
 // still runs, so if no gateway is reachable at all the provision fails loud.
 func exposeModuleGatewayRoute(name, prefix, capability string, bridgePort int) error {
+	if err := validateModuleRoutePort(bridgePort); err != nil {
+		return err
+	}
 	// Persist the exposure first so any gateway (this process's or a separate
 	// `citadel work`) can wire it. This is the single source of truth.
 	if err := provisionedRegistry().Register(provisionedservice.Entry{
@@ -345,14 +364,22 @@ func registerProvisionedModuleRoutes(gw *gateway.Server) []provisionedservice.En
 		Log("provisioned-service registry read failed: %v", err)
 		return nil
 	}
+	wired := make([]provisionedservice.Entry, 0, len(entries))
 	for _, e := range entries {
+		if e.Port > 0 {
+			if err := validateModuleRoutePort(e.Port); err != nil {
+				Log("module %q route not restored: %v", e.Name, err)
+				continue
+			}
+		}
 		routePrefix := gateway.ModuleRoutePath(e.Prefix)
 		gw.AddUpstream(routePrefix, &gateway.Upstream{StripPrefix: true})
 		if e.Port > 0 {
 			_ = gw.SetUpstreamAddress(routePrefix, fmt.Sprintf("127.0.0.1:%d", e.Port))
 		}
+		wired = append(wired, e)
 	}
-	return entries
+	return wired
 }
 
 // backfillWhatsAppRegistryEntry ensures a deployed-but-unregistered WhatsApp
@@ -434,25 +461,30 @@ func watchProvisionedRegistry(ctx context.Context, gw *gateway.Server) {
 			if err != nil {
 				continue
 			}
-			for _, e := range entries {
-				prev, seen := known[e.Prefix]
-				if seen && prev == e.Port {
-					continue
-				}
-				// A new module OR a port change on an existing one: wire it live.
-				// WireModuleRoute mutates the existing upstream (never replaces the
-				// object the proxy handler captured), so a port change actually takes
-				// effect without a restart -- the #449 landmine where the watcher
-				// swapped in a fresh upstream and the update was orphaned.
-				if e.Port > 0 {
-					routePrefix := gateway.ModuleRoutePath(e.Prefix)
-					if err := gw.WireModuleRoute(routePrefix, fmt.Sprintf("127.0.0.1:%d", e.Port), true); err == nil {
-						Log("gateway picked up provisioned module %q on /modules/%s -> 127.0.0.1:%d", e.Name, e.Prefix, e.Port)
-					}
-				}
-				known[e.Prefix] = e.Port
+			wireChangedProvisionedRoutes(gw, known, entries)
+		}
+	}
+}
+
+func wireChangedProvisionedRoutes(gw *gateway.Server, known map[string]int, entries []provisionedservice.Entry) {
+	for _, e := range entries {
+		prev, seen := known[e.Prefix]
+		if seen && prev == e.Port {
+			continue
+		}
+		// WireModuleRoute mutates the existing upstream captured by the live
+		// proxy handler, so a port change takes effect without a restart.
+		if e.Port > 0 {
+			if err := validateModuleRoutePort(e.Port); err != nil {
+				Log("module %q route not rewired: %v", e.Name, err)
+				continue
+			}
+			routePrefix := gateway.ModuleRoutePath(e.Prefix)
+			if err := gw.WireModuleRoute(routePrefix, fmt.Sprintf("127.0.0.1:%d", e.Port), true); err == nil {
+				Log("gateway picked up provisioned module %q on /modules/%s -> 127.0.0.1:%d", e.Name, e.Prefix, e.Port)
 			}
 		}
+		known[e.Prefix] = e.Port
 	}
 }
 
