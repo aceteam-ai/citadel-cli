@@ -27,12 +27,12 @@ var (
 	platformConfigDir      = network.GetNodeConfigDir
 	platformInterfaceAddrs = net.InterfaceAddrs
 	platformDialTimeout    = net.DialTimeout
-	platformMeshAddrs      = func() ([]netip.Addr, bool, error) {
+	platformMeshAddrs      = func(ctx context.Context) ([]netip.Addr, bool, error) {
 		server := network.Global()
 		if server == nil {
 			return nil, false, nil
 		}
-		addrs, err := server.GetIPs()
+		addrs, err := server.GetIPsContext(ctx)
 		return addrs, true, err
 	}
 	platformMode = func() network.BackendMode {
@@ -101,6 +101,8 @@ func platformTarget(port int, override string) (string, error) {
 	return addr.String(), nil
 }
 
+const platformMeshAddressTimeout = 2 * time.Second
+
 // A target on any node interface or assigned userspace mesh address can reach
 // a LAN-bound or mesh-bound listener. Unknown own-port targets fail closed.
 func platformLocalAddress(addr netip.Addr) (bool, error) {
@@ -124,7 +126,9 @@ func platformLocalAddress(addr netip.Addr) (bool, error) {
 			return true, nil
 		}
 	}
-	meshAddrs, active, err := platformMeshAddrs()
+	ctx, cancel := context.WithTimeout(context.Background(), platformMeshAddressTimeout)
+	defer cancel()
+	meshAddrs, active, err := platformMeshAddrs(ctx)
 	if err != nil || active && len(meshAddrs) == 0 {
 		return false, fmt.Errorf("mesh addresses unavailable")
 	}

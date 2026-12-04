@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
@@ -21,6 +22,7 @@ import (
 type fakeBackend struct {
 	status    *ipnstate.Status
 	statusErr error
+	statusFn  func(context.Context) (*ipnstate.Status, error)
 	ip4, ip6  netip.Addr
 	ping      *ipnstate.PingResult
 	pingErr   error
@@ -40,8 +42,40 @@ func (f *fakeBackend) Close() error {
 	return nil
 }
 
-func (f *fakeBackend) Status(context.Context) (*ipnstate.Status, error) {
+func (f *fakeBackend) Status(ctx context.Context) (*ipnstate.Status, error) {
+	if f.statusFn != nil {
+		return f.statusFn(ctx)
+	}
 	return f.status, f.statusErr
+}
+
+func TestGetIPsContextBoundsStatus(t *testing.T) {
+	for _, mode := range []BackendMode{ModeAttached, ModeTUN} {
+		t.Run(string(mode), func(t *testing.T) {
+			backend := &fakeBackend{statusFn: func(ctx context.Context) (*ipnstate.Status, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}}
+			server := &NetworkServer{backend: backend, mode: mode}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			if _, err := server.GetIPsContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("blocked status error = %v, want deadline", err)
+			}
+			if time.Since(started) > time.Second {
+				t.Errorf("blocked status exceeded deadline: %s", time.Since(started))
+			}
+			backend.statusFn = nil
+			backend.status = &ipnstate.Status{Self: &ipnstate.PeerStatus{TailscaleIPs: []netip.Addr{
+				netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9"),
+			}}}
+			addrs, err := server.GetIPsContext(context.Background())
+			if err != nil || len(addrs) != 2 || addrs[0].String() != "100.64.0.9" || addrs[1].String() != "fd00::9" {
+				t.Errorf("healthy status addresses = %v, error = %v", addrs, err)
+			}
+		})
+	}
 }
 
 func (f *fakeBackend) TailscaleIPs() (netip.Addr, netip.Addr) { return f.ip4, f.ip6 }
