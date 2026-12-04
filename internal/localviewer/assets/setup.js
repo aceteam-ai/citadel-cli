@@ -86,8 +86,15 @@
   let serverLost = false;
   window.citadelSetupConnected = available => {
     permissionsAvailable = !!available;
+    updateEnrollControls();
     updateStatus();
   };
+
+  function updateEnrollControls() {
+    const connected = permissionsAvailable || enrollState.stage === "connected" || enrollState.stage === "already";
+    $("enroll-start").hidden = !!ACTIVE[enrollState.stage] || connected;
+    $("enroll-intro").hidden = connected;
+  }
 
   function setNodeText(el, value) {
     if (el.textContent !== value) el.textContent = value;
@@ -330,7 +337,7 @@
     enrollState = st;
     const active = !!ACTIVE[st.stage];
     // The page retains the Connect button for a later retry.
-    $("enroll-start").hidden = active || st.stage === "connected";
+    updateEnrollControls();
     $("enroll-start").disabled = active;
     $("enroll-cancel").hidden = !active || st.stage === "canceling";
     setText("enroll-message", st.message || "");
@@ -375,7 +382,6 @@
     $("posture-retry-row").hidden = !(st.stage === "connected" && st.posture_retry);
     if (active && !enrollTimer) enrollTimer = setInterval(pollEnroll, 1500);
     if (!active && enrollTimer) { clearInterval(enrollTimer); enrollTimer = null; }
-    $("enroll-intro").hidden = st.stage === "connected" || st.stage === "already";
     updateStatus();
   }
 
