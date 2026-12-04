@@ -252,6 +252,10 @@ class NotaryTests(unittest.TestCase):
                 self.assertEqual(member.mode, 0o755)
             commands = [call[:3] for call in runner.calls]
             self.assertIn(['xcrun', 'notarytool', 'submit'], commands)
+            sign = next(call for call in runner.calls if call[:2] == ['codesign', '--force'])
+            identifier = sign[sign.index('--identifier') + 1]
+            requirement = pathlib.Path(__file__).with_name('install.sh').read_text()
+            self.assertIn(f'and identifier \\"{identifier}\\"', requirement)
             self.assertFalse(any(call[0] in ('spctl', 'syspolicy_check') or 'stapler' in call
                                  for call in runner.calls))
             checks = [call for call in runner.calls if call[:2] == ['codesign', '--verify']]
