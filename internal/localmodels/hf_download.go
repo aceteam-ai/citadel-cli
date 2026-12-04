@@ -328,9 +328,6 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 		if info.Size() == file.Size && verifyHFFile(final, file) == nil {
 			return final, nil
 		}
-		if err := os.Remove(final); err != nil {
-			return "", err
-		}
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
@@ -400,7 +397,17 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 		return "", err
 	}
 	if err := os.Rename(partial, final); err != nil {
-		return "", err
+		if !os.IsExist(err) {
+			return "", err
+		}
+		// Windows can refuse a rename over an existing file. Leave the old
+		// model in place until the new bytes have passed verification.
+		if err := os.Remove(final); err != nil {
+			return "", err
+		}
+		if err := os.Rename(partial, final); err != nil {
+			return "", err
+		}
 	}
 	return final, nil
 }

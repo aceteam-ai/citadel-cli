@@ -99,6 +99,32 @@ func TestHFDownloadRejectsTamperBeforePublish(t *testing.T) {
 	}
 }
 
+func TestHFDownloadMismatchKeepsPreviousModel(t *testing.T) {
+	want := []byte("new GGUF")
+	sum := sha256.Sum256(want)
+	server := httptest.NewServer(hfFixtureHandler(t, want, hex.EncodeToString(sum[:]), func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte("bad GGUF"))
+	}))
+	defer server.Close()
+	root := t.TempDir()
+	final := filepath.Join(root, "example__model-GGUF", "model-Q4_K_M.gguf")
+	if err := os.MkdirAll(filepath.Dir(final), 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := []byte("old GGUF")
+	if err := os.WriteFile(final, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakeHFClient(t, server).download(context.Background(), root,
+		HFModelRef{Repo: "example/model-GGUF", Revision: "main"}, "Q4_K_M"); err == nil {
+		t.Fatal("tampered replacement succeeded")
+	}
+	got, err := os.ReadFile(final)
+	if err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("previous model was changed: %q, %v", got, err)
+	}
+}
+
 func TestHFDownloadResumesIncompleteRange(t *testing.T) {
 	payload := []byte("a longer fixture whose interrupted transfer is resumed")
 	sum := sha256.Sum256(payload)
