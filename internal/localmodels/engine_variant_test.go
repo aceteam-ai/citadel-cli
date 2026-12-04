@@ -24,3 +24,13 @@ func TestSelectWindowsEngineVariant(t *testing.T) {
 		})
 	}
 }
+
+func TestParseWindowsNVIDIAProbe(t *testing.T) {
+	probe := ParseWindowsNVIDIAProbe("invalid\n551.78, 6.1\n621.01, 8.6\n", false)
+	if got := SelectWindowsEngineVariant(probe); got != "cuda-13.5" {
+		t.Fatalf("variant = %s, want cuda-13.5", got)
+	}
+	if got := SelectWindowsEngineVariant(ParseWindowsNVIDIAProbe("N/A, N/A\n", true)); got != "vulkan" {
+		t.Fatalf("unknown NVIDIA row variant = %s, want vulkan", got)
+	}
+}

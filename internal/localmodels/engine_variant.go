@@ -5,6 +5,33 @@ import (
 	"strings"
 )
 
+// ParseWindowsNVIDIAProbe chooses the strongest usable GPU from a bounded
+// nvidia-smi CSV response. Malformed or unknown rows cannot enable CUDA.
+func ParseWindowsNVIDIAProbe(output string, vulkan bool) WindowsGPUProbe {
+	chosen := WindowsGPUProbe{VulkanAvailable: vulkan}
+	if len(output) > 16*1024 {
+		return chosen
+	}
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ",")
+		if len(fields) != 2 {
+			continue
+		}
+		candidate := WindowsGPUProbe{
+			NVIDIADriver:      strings.TrimSpace(fields[0]),
+			ComputeCapability: strings.TrimSpace(fields[1]),
+			VulkanAvailable:   vulkan,
+		}
+		switch SelectWindowsEngineVariant(candidate) {
+		case "cuda-13.5":
+			return candidate
+		case "cuda-12.4":
+			chosen = candidate
+		}
+	}
+	return chosen
+}
+
 // WindowsGPUProbe is local hardware information, supplied by the command's
 // trusted GPU probe. Empty values mean that the capability was not confirmed.
 type WindowsGPUProbe struct {

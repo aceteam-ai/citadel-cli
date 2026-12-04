@@ -134,6 +134,10 @@ func smokeWindowsEngine(ctx context.Context, server, variant string) error {
 			!strings.Contains(strings.ToLower(string(output)), "cuda") {
 			return fmt.Errorf("CUDA device unavailable")
 		}
+		if check.arg == "--list-devices" && variant == "vulkan" &&
+			!strings.Contains(strings.ToLower(string(output)), "vulkan") {
+			return fmt.Errorf("Vulkan device unavailable")
+		}
 	}
 	return nil
 }
