@@ -111,9 +111,17 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 	if ref == nil {
 		return nil, fmt.Errorf("no in-process gateway (expose requires the node gateway to be running)")
 	}
-	// Refuse before changing the epoch ledger or programming a route. This
-	// applies to every non-platform port exposure, including link visibility.
-	if req.Visibility != "platform" && req.Path == "" && ownServerPort(req.Port) {
+	// Refuse own-listener targets before changing the epoch ledger or
+	// programming a route. The platform path may name a different loopback
+	// forward target than its mesh listener port.
+	if req.Visibility == "platform" {
+		if req.Path != "" {
+			return nil, fmt.Errorf("platform visibility requires a port")
+		}
+		if _, err := platformTarget(req.Port, req.ForwardTarget); err != nil {
+			return nil, err
+		}
+	} else if req.Path == "" && ownServerPort(req.Port) {
 		return nil, errOwnServerTarget
 	}
 
@@ -161,9 +169,6 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 	}
 	var platformLive *platformExposure
 	if req.Visibility == "platform" {
-		if req.Path != "" {
-			return nil, fmt.Errorf("platform visibility requires a port")
-		}
 		var err error
 		platformLive, err = startPlatformExposure(req.Name, req.Port, req.ForwardTarget)
 		if err != nil {
