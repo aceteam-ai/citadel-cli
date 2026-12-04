@@ -231,6 +231,10 @@ jobs:
           if ($link.Arguments -ne 'local setup' -or $link.TargetPath -ne $installed) { throw 'Start menu command mismatch' }
           $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel'
           if (!(Test-Path $uninstallKey)) { throw 'uninstall registration missing' }
+          # Hosted Windows jobs run as an administrator; model a per-user install owner.
+          $owner = (whoami).Trim()
+          & icacls.exe $installed /setowner $owner | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not set CI installer owner' }
           & $installed worker autostart enable
           if ($LASTEXITCODE -ne 0) { throw 'worker autostart setup failed' }
           & $installed work --background
@@ -246,6 +250,8 @@ jobs:
           if (!$runValue.Contains($installed)) { throw 'worker autostart entry missing' }
           $reinstall = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
           if ($reinstall.ExitCode -ne 0) { throw "setup over running worker failed: $($reinstall.ExitCode)" }
+          & icacls.exe $installed /setowner $owner | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not set CI reinstall owner' }
           & $installed work --background
           if ($LASTEXITCODE -ne 0) { throw 'background worker restart failed' }
           $data = Join-Path $env:LOCALAPPDATA 'Citadel\user-data-marker'
