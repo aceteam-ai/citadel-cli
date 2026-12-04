@@ -883,7 +883,26 @@ func pageListenersAllowed(c cdpCaller, contextID int) bool {
 	}
 	featureResult, _ := feature["result"].(map[string]any)
 	present, ok := featureResult["value"].(bool)
-	return ok && !present
+	if !ok || present {
+		return false
+	}
+	// The API should also be absent from the page world. A page may add an
+	// unrelated property with this name, so withhold safety in that case too.
+	properties, err := c.Call("Runtime.getProperties", map[string]any{"objectId": winID, "ownProperties": true})
+	if err != nil {
+		return false
+	}
+	items, ok := properties["result"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range items {
+		property, ok := item.(map[string]any)
+		if !ok || property["name"] == "navigation" {
+			return false
+		}
+	}
+	return true
 }
 
 var inertPageEvents = map[string]bool{

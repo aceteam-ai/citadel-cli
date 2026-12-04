@@ -6,20 +6,21 @@ import (
 )
 
 type snapshotCaller struct {
-	calls                []string
-	params               map[string]map[string]any
-	world                any
-	frame                string
-	fail                 string
-	loader               string
-	identity             float64
-	hash                 string
-	listeners            []any
-	navigationAvailable  bool
-	navigationProbeError bool
-	windowContext        any
-	evalError            error
-	exception            bool
+	calls                 []string
+	params                map[string]map[string]any
+	world                 any
+	frame                 string
+	fail                  string
+	loader                string
+	identity              float64
+	hash                  string
+	listeners             []any
+	navigationAvailable   bool
+	navigationProbeError  bool
+	navigationOverwritten bool
+	windowContext         any
+	evalError             error
+	exception             bool
 }
 
 func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]any, error) {
@@ -48,6 +49,12 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 			listeners = []any{}
 		}
 		return map[string]any{"listeners": listeners}, nil
+	case "Runtime.getProperties":
+		properties := []any{}
+		if f.navigationOverwritten {
+			properties = append(properties, map[string]any{"name": "navigation", "value": map[string]any{"type": "object"}})
+		}
+		return map[string]any{"result": properties}, nil
 	case "Runtime.evaluate":
 		if params["expression"] == "globalThis" {
 			f.windowContext = params["contextId"]
@@ -107,6 +114,13 @@ func TestPageListenersAllowlist(t *testing.T) {
 	f = &snapshotCaller{navigationProbeError: true}
 	if pageListenersAllowed(f, 17) {
 		t.Fatal("a failed Navigation feature probe was treated as safe")
+	}
+	f = &snapshotCaller{navigationOverwritten: true}
+	if pageListenersAllowed(f, 17) {
+		t.Fatal("a page supplied Navigation property was treated as safe")
+	}
+	if got := f.params["Runtime.getProperties"]["ownProperties"]; got != true {
+		t.Fatalf("Window properties were not checked through CDP: %v", got)
 	}
 }
 
