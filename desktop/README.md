@@ -1,5 +1,24 @@
 # Citadel desktop
 
+## Windows local setup shell
+
+On Windows, `citadel-desktop.exe` runs beside `citadel.exe`. It starts the
+same-folder CLI with `local setup --app-hosted`, receives its one-time loopback
+URL through stdout, and displays the local setup page in the app window. This
+path requires no AceTeam sign-in. A second app launch focuses the existing
+window. Closing the app closes the setup child's stdin so the local setup
+server and its enrollment helper stop. If the child exits unexpectedly, the
+app starts it again and uses a fresh URL. If WebView2 cannot open, a native
+message includes the WebView2 download link and the app starts the regular
+browser-based `citadel local setup` flow.
+
+The Windows shell accepts top-level navigation only to its bundled splash or
+the active setup server's exact loopback origin. Other web links open in the
+system browser, and popup windows are refused. Its remote page has no Tauri
+IPC capability. The Windows build uses `tauri.windows.conf.json` to omit the
+macOS sidecar bundle; the CLI must be installed next to the desktop executable.
+Packaging them together belongs to the installer slice.
+
 One Tauri codebase for the Citadel node app. The first build target is macOS. Windows and Linux use this same shell after #570 lands; their packaging and node-service details are tracked by #619 and #618.
 
 This app uses the bundled `citadel` Go binary for all node work. The UI has fixed commands for `init`, `status --json`, service start/stop/status, and doctor. It does not expose a general shell. Hosted login follows the desktop PKCE and MFA contract in aceteam#10269 with the exact `citadel://auth/callback` route. Session tokens are stored in the operating system credential store, and only a signed-in or MFA summary reaches the web view.
