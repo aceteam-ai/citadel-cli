@@ -213,7 +213,13 @@ func runServe(cmd *cobra.Command, args []string) error {
 	gw.SetMeshResolver(gatewayMeshResolver{})
 	gw.SetV1AllowedLogins(platformAllowedLoginsCached())
 	if dc := getDeviceConfigFromFile(); dc != nil && dc.OrgID != "" && dc.APIBaseURL != "" {
-		gw.SetStatusReadTokenValidator(terminal.NewCachingTokenValidator(dc.APIBaseURL, dc.OrgID, dc.DeviceAPIToken, 30*time.Second), dc.OrgID)
+		validator := terminal.NewCachingTokenValidator(dc.APIBaseURL, dc.OrgID, dc.DeviceAPIToken, 30*time.Second)
+		if err := validator.Start(); err != nil {
+			Log("warning: gateway status token validator could not start: %v", err)
+		} else {
+			defer validator.Stop()
+			gw.SetStatusReadTokenValidator(validator, dc.OrgID)
+		}
 	}
 	warnGatewayLANBind("--bind", serveBind)
 	if key, err := config.LoadOrCreateExposeSigningKey(platform.ConfigDir()); err != nil {

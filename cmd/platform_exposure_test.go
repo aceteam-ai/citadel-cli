@@ -185,8 +185,10 @@ func TestPlatformExposureBindModeAndTargetValidation(t *testing.T) {
 }
 
 // A platform exposure may not forward mesh traffic to loopback on the node's
-// own status or control port, by default target or by forward_target.
+// own status, control, or gateway port, by default target or by forward_target.
 func TestPlatformTargetRefusesOwnServerPorts(t *testing.T) {
+	gw := setupExposeOpsTest(t)
+	setProvisionedServiceGateway(gw, 19443, true, "", 18080)
 	oldPort := workStatusPort
 	defer func() { workStatusPort = oldPort }()
 	workStatusPort = 18080
@@ -198,8 +200,10 @@ func TestPlatformTargetRefusesOwnServerPorts(t *testing.T) {
 	}{
 		{18080, ""},
 		{18444, ""},
+		{19443, ""},
 		{9000, "127.0.0.1:18080"},
 		{9000, "127.0.0.1:18444"},
+		{9000, "127.0.0.1:19443"},
 		{9000, "[::1]:18080"},
 	} {
 		if _, err := platformTarget(c.port, c.override); err == nil {
@@ -213,5 +217,24 @@ func TestPlatformTargetRefusesOwnServerPorts(t *testing.T) {
 	}
 	if _, err := platformTarget(9000, "10.0.0.8:18080"); err != nil {
 		t.Errorf("private address refused: %v", err)
+	}
+	if _, err := platformTarget(8443, ""); err != nil {
+		t.Errorf("nonactive gateway port refused: %v", err)
+	}
+}
+
+func TestOwnServerPortBeforeGatewayReferenceIsPublished(t *testing.T) {
+	setupExposeOpsTest(t)
+	setProvisionedServiceGateway(nil, 0, false, "", 0)
+	oldWorkPort, oldServePort := workGatewayPort, servePort
+	workGatewayPort, servePort = 19443, 20443
+	t.Cleanup(func() { workGatewayPort, servePort = oldWorkPort, oldServePort })
+	for _, port := range []int{19443, 20443} {
+		if !ownServerPort(port) {
+			t.Errorf("startup gateway port %d was not recognized", port)
+		}
+	}
+	if ownServerPort(8443) {
+		t.Error("unconfigured default gateway port was treated as active")
 	}
 }

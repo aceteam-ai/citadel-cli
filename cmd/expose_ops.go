@@ -111,6 +111,11 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 	if ref == nil {
 		return nil, fmt.Errorf("no in-process gateway (expose requires the node gateway to be running)")
 	}
+	// Refuse before changing the epoch ledger or programming a route. This
+	// applies to every non-platform port exposure, including link visibility.
+	if req.Visibility != "platform" && req.Path == "" && ownServerPort(req.Port) {
+		return nil, errOwnServerTarget
+	}
 
 	configDir := platform.ConfigDir()
 	// The high-water store is a FLOOR, not just an absent-record fallback
@@ -430,6 +435,10 @@ func restoreExposures(gw *gateway.Server) {
 			continue
 		}
 
+		if ownServerPort(r.Port) {
+			Log("warning: skipping persisted exposure %q: %v", r.Name, errOwnServerTarget)
+			continue
+		}
 		addr := fmt.Sprintf("127.0.0.1:%d", r.Port)
 		if err := gw.Expose(r.Name, addr, policy); err != nil {
 			// A record the gateway rejects (unknown visibility, bad name) is data

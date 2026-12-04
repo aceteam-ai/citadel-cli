@@ -82,14 +82,27 @@ func platformTarget(port int, override string) (string, error) {
 	return addr.String(), nil
 }
 
-var errOwnServerTarget = errors.New("platform exposure target is this node's own status or control server port")
+var errOwnServerTarget = errors.New("exposure target is this node's own status, control, or gateway port")
 
-// ownServerPort reports whether port is the node's status or mTLS control
-// port, read from the same sources the servers use (the --status-port flag
-// value and resolveControlPort). A platform exposure must never forward
-// mesh traffic to loopback on one of them.
+// ownServerPort reports whether a loopback target would reach this node's own
+// status, mTLS control, or gateway listener. Prefer the live gateway's exact
+// port. During startup restore, before the live reference is published, check
+// both command port settings so an old exposure cannot be reinstalled as a
+// loop to the newly configured gateway.
 func ownServerPort(port int) bool {
-	return (workStatusPort > 0 && port == workStatusPort) || port == resolveControlPort()
+	if port < 1 || port > 65535 {
+		return false
+	}
+	if port == resolveControlPort() ||
+		workStatusPort > 0 && port == workStatusPort ||
+		serveStatusPort > 0 && port == serveStatusPort {
+		return true
+	}
+	if ref := getProvisionedServiceGateway(); ref != nil {
+		return ref.port > 0 && port == ref.port
+	}
+	return workGatewayPort > 0 && port == workGatewayPort ||
+		servePort > 0 && port == servePort
 }
 
 // resolveControlPort owns the mTLS control listener's port: the
