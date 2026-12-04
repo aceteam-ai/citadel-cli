@@ -618,6 +618,9 @@ func (r *actionRun) clickSequenceWithCheck(x, y float64, beforePress func() (flo
 			return err
 		}
 	}
+	// Timers, CSS transitions and inert event handlers can still change the
+	// hit path between this check and the press. The approval claim is scoped
+	// to the probed target; callers must treat later page effects as uncertain.
 	r.pressed, r.px, r.py = true, x, y
 	if _, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{
 		"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1,

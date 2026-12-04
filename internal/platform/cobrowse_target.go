@@ -710,7 +710,7 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 		if p.Kind == "click" {
 			// Page listeners are invisible from the isolated snapshot world. A
 			// failed or incomplete CDP inspection never licenses a safe click.
-			info.LinkScript = !pageListenersAllowed(c)
+			info.LinkScript = !pageListenersAllowed(c, contextID)
 			if info.PlainLink && (!info.GuardPoint || !pointIsLightDOM(c, contextID, info.GuardX, info.GuardY)) {
 				info.ShadowUnsafe = true
 			}
@@ -839,10 +839,10 @@ func pointIsLightDOM(c cdpCaller, contextID int, x, y float64) bool {
 	return false
 }
 
-// pageListenersAllowed asks CDP for listeners in the page's main world.
+// pageListenersAllowed asks CDP for page listeners through the isolated world.
 // Inspecting the document with an unbounded subtree depth also covers
 // delegated handlers on ancestors. Any protocol ambiguity withholds safety.
-func pageListenersAllowed(c cdpCaller) bool {
+func pageListenersAllowed(c cdpCaller, contextID int) bool {
 	root, err := c.Call("DOM.getDocument", map[string]any{"depth": 0, "pierce": true})
 	if err != nil {
 		return false
@@ -864,7 +864,7 @@ func pageListenersAllowed(c cdpCaller) bool {
 	if !objectListenersAllowed(c, docID, -1) {
 		return false
 	}
-	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "this", "returnByValue": false})
+	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "this", "contextId": contextID, "returnByValue": false})
 	if err != nil {
 		return false
 	}
@@ -874,17 +874,17 @@ func pageListenersAllowed(c cdpCaller) bool {
 	if winID == "" || winClass != "Window" || !objectListenersAllowed(c, winID, 0) {
 		return false
 	}
-	// The Navigation API has its own event target, outside the DOM tree.
-	nav, err := c.Call("Runtime.evaluate", map[string]any{"expression": "window.navigation", "returnByValue": false})
+	// The Navigation API has its own event target, outside the DOM tree. Its
+	// page-world Window property is replaceable, so resolve the real binding
+	// through the browser-created isolated world and require its exact class.
+	nav, err := c.Call("Runtime.evaluate", map[string]any{"expression": "window.navigation", "contextId": contextID, "returnByValue": false})
 	if err != nil || nav["exceptionDetails"] != nil {
 		return false
 	}
 	navObject, _ := nav["result"].(map[string]any)
-	if navObject["type"] == "undefined" {
-		return true
-	}
 	navID, _ := navObject["objectId"].(string)
-	return navID != "" && objectListenersAllowed(c, navID, 0)
+	navClass, _ := navObject["className"].(string)
+	return navID != "" && navClass == "Navigation" && objectListenersAllowed(c, navID, 0)
 }
 
 var inertPageEvents = map[string]bool{

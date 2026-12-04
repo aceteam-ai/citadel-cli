@@ -32,6 +32,8 @@ func TestGuardedTopLevelGET(t *testing.T) {
 		{"form", func(v *platform.TargetInfo) { v.InForm = true }, false},
 		{"commit label", func(v *platform.TargetInfo) { v.Name = "Delete" }, false},
 		{"scheme downgrade", func(v *platform.TargetInfo) { v.Href = "http://alice.github.io/next" }, false},
+		{"javascript URL", func(v *platform.TargetInfo) { v.Href = "javascript:void(0)" }, false},
+		{"data URL", func(v *platform.TargetInfo) { v.Href = "data:text/html,unsafe" }, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

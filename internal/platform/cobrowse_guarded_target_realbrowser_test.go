@@ -44,6 +44,12 @@ func runGuardedTargetBrowserFixture(t *testing.T) {
 		case "/unknown-listener":
 			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('toggle', () => {})</script>`)
 			return
+		case "/nav-hidden":
+			fmt.Fprint(w, `<output id="navstate">missing</output><a id="safe" href="/next">Read more</a><script>window.navigation.addEventListener('navigate', () => {});document.querySelector('#navstate').textContent='attached';window.navigation=undefined</script>`)
+			return
+		case "/nav-fake":
+			fmt.Fprint(w, `<output id="navstate">missing</output><a id="safe" href="/next">Read more</a><script>window.navigation.addEventListener('navigate', () => {});document.querySelector('#navstate').textContent='attached';window.navigation=new EventTarget()</script>`)
+			return
 		case "/shadow-open":
 			fmt.Fprint(w, `<div id="host" style="display:block;width:120px;height:50px"></div><script>document.querySelector('#host').attachShadow({mode:'open'}).innerHTML='<a href="/next" style="display:block;width:120px;height:50px">Read more</a>'</script>`)
 			return
@@ -143,6 +149,8 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 		}},
 		{"/inert-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && !v.LinkScript }},
 		{"/unknown-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/nav-hidden", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/nav-fake", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
 		{"/shadow-open", "#host", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe && !v.PlainLink }},
 		{"/shadow-closed", "#safe", func(v TargetInfo) bool { return v.Resolved && !v.PlainLink }},
 		{"/shadow-slotted", "#safe", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe }},
@@ -162,6 +170,12 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 			_, err := m.ExtractBounded(st.ID, tc.selector, nil, 20)
 			return err == nil
 		})
+		if tc.path == "/nav-hidden" || tc.path == "/nav-fake" {
+			state, err := m.ExtractBounded(st.ID, "#navstate", nil, 20)
+			if err != nil || state.Text != "attached" {
+				t.Fatalf("Navigation listener was not installed for %s: %+v %v", tc.path, state, err)
+			}
+		}
 		got, err := m.InspectTarget(st.ID, TargetProbe{Kind: "click", Selector: tc.selector})
 		if err != nil || !tc.check(got) {
 			t.Fatalf("probe %s: %+v %v", tc.path, got, err)

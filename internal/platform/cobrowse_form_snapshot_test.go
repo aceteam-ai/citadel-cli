@@ -16,6 +16,7 @@ type snapshotCaller struct {
 	hash                string
 	listeners           []any
 	navigationListeners []any
+	pageNavigation      string
 	evalError           error
 	exception           bool
 }
@@ -54,10 +55,15 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 			return map[string]any{"result": map[string]any{"objectId": "window", "className": "Window"}}, nil
 		}
 		if params["expression"] == "window.navigation" {
-			if f.navigationListeners != nil {
-				return map[string]any{"result": map[string]any{"type": "object", "objectId": "navigation"}}, nil
+			if params["contextId"] == nil {
+				if f.pageNavigation == "undefined" {
+					return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+				}
+				if f.pageNavigation == "fake" {
+					return map[string]any{"result": map[string]any{"type": "object", "objectId": "fake", "className": "EventTarget"}}, nil
+				}
 			}
-			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+			return map[string]any{"result": map[string]any{"type": "object", "objectId": "navigation", "className": "Navigation"}}, nil
 		}
 		if f.evalError != nil {
 			return nil, f.evalError
@@ -80,23 +86,32 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 func TestPageListenersAllowlist(t *testing.T) {
 	for _, kind := range []string{"click", "mousedown", "pointermove", "mouseout", "focusin", "blur", "toggle", "change", "navigate", "unknown-event"} {
 		f := &snapshotCaller{listeners: []any{map[string]any{"type": kind}}}
-		if pageListenersAllowed(f) {
+		if pageListenersAllowed(f, 17) {
 			t.Fatalf("%s listener was treated as inert", kind)
 		}
 	}
 	for _, kind := range []string{"load", "error", "DOMContentLoaded", "readystatechange", "beforeunload", "unload", "pagehide", "pageshow", "visibilitychange", "resize", "scroll", "message", "storage", "online", "offline"} {
 		f := &snapshotCaller{listeners: []any{map[string]any{"type": kind}}}
-		if !pageListenersAllowed(f) {
+		if !pageListenersAllowed(f, 17) {
 			t.Fatalf("%s inert listener was refused", kind)
 		}
 	}
 	f := &snapshotCaller{fail: "DOMDebugger.getEventListeners"}
-	if pageListenersAllowed(f) {
+	if pageListenersAllowed(f, 17) {
 		t.Fatal("a failed listener inspection was treated as safe")
 	}
 	f = &snapshotCaller{navigationListeners: []any{map[string]any{"type": "navigate"}}}
-	if pageListenersAllowed(f) {
+	if pageListenersAllowed(f, 17) {
 		t.Fatal("a Navigation API listener was treated as inert")
+	}
+	for _, override := range []string{"undefined", "fake"} {
+		f := &snapshotCaller{navigationListeners: []any{map[string]any{"type": "navigate"}}, pageNavigation: override}
+		if pageListenersAllowed(f, 17) {
+			t.Fatalf("a hidden Navigation API listener was treated as inert with %s", override)
+		}
+		if got := f.params["Runtime.evaluate"]["contextId"]; got != 17 {
+			t.Fatalf("Navigation object was not resolved in the isolated world: %v", got)
+		}
 	}
 }
 
