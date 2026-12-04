@@ -38,7 +38,7 @@ func platformTestSeams(t *testing.T, who func(context.Context, string) (*network
 	platformConfigDir = func() string { return dir }
 	platformMode = func() network.BackendMode { return network.ModeUserspace }
 	platformInterfaceAddrs = func() ([]net.Addr, error) { return nil, nil }
-	platformMeshAddrs = func() ([]netip.Addr, bool, error) { return nil, false, nil }
+	platformMeshAddrs = func(context.Context) ([]netip.Addr, bool, error) { return nil, false, nil }
 	t.Cleanup(func() {
 		for name := range platformExposures {
 			stopPlatformExposure(name)
@@ -268,7 +268,7 @@ func TestPlatformExposureRefusesLocalOwnPorts(t *testing.T) {
 			&net.IPAddr{IP: net.ParseIP("172.16.5.2")},
 		}, nil
 	}
-	platformMeshAddrs = func() ([]netip.Addr, bool, error) {
+	platformMeshAddrs = func(context.Context) ([]netip.Addr, bool, error) {
 		return []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}, true, nil
 	}
 	for _, target := range []string{
@@ -290,15 +290,15 @@ func TestPlatformExposureRefusesLocalOwnPorts(t *testing.T) {
 	platformInterfaceAddrs = func() ([]net.Addr, error) {
 		return []net.Addr{&net.IPNet{IP: net.ParseIP("10.23.0.5"), Mask: net.CIDRMask(24, 32)}}, nil
 	}
-	platformMeshAddrs = func() ([]netip.Addr, bool, error) { return nil, true, errors.New("mesh unavailable") }
+	platformMeshAddrs = func(context.Context) ([]netip.Addr, bool, error) { return nil, true, errors.New("mesh unavailable") }
 	if _, err := platformTarget(9000, "10.23.0.6:18080"); err == nil {
 		t.Error("own-port target admitted without mesh addresses")
 	}
-	platformMeshAddrs = func() ([]netip.Addr, bool, error) { return nil, true, nil }
+	platformMeshAddrs = func(context.Context) ([]netip.Addr, bool, error) { return nil, true, nil }
 	if _, err := platformTarget(9000, "10.23.0.6:18080"); err == nil {
 		t.Error("own-port target admitted with an empty active mesh address list")
 	}
-	platformMeshAddrs = func() ([]netip.Addr, bool, error) {
+	platformMeshAddrs = func(context.Context) ([]netip.Addr, bool, error) {
 		return []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}, true, nil
 	}
 
@@ -340,7 +340,7 @@ func TestPlatformExposureRefusesLocalOwnPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	platformMeshAddrs = func() ([]netip.Addr, bool, error) {
+	platformMeshAddrs = func(context.Context) ([]netip.Addr, bool, error) {
 		return []netip.Addr{netip.MustParseAddr("fd00::a")}, true, nil
 	}
 	var dials atomic.Int32
@@ -360,6 +360,36 @@ func TestPlatformExposureRefusesLocalOwnPorts(t *testing.T) {
 	}
 	if got := dials.Load(); got != 0 {
 		t.Errorf("relay dialed local own listener %d times", got)
+	}
+	// A blocked address read must not stall creation or leave an accepted
+	// relay connection open. The same fixture allowed a distinct private host
+	// above while its mesh addresses were available.
+	platformMeshAddrs = func(ctx context.Context) ([]netip.Addr, bool, error) {
+		<-ctx.Done()
+		return nil, true, ctx.Err()
+	}
+	started := time.Now()
+	_, err = (liveExposeOps{}).Expose(context.Background(), worker.ExposeRequest{
+		Name: "blocked", Port: 9003, Visibility: "platform", ForwardTarget: "10.23.0.6:18080",
+	})
+	if err == nil || time.Since(started) > 3*time.Second {
+		t.Errorf("blocked mesh lookup on creation: error = %v, elapsed = %s", err, time.Since(started))
+	}
+	if platformExposures["blocked"] != nil || config.ExposeEpochHighWater(platform.ConfigDir(), "blocked") != 0 {
+		t.Error("blocked mesh lookup created an exposure or advanced its epoch")
+	}
+	started = time.Now()
+	blockedConn, err := net.DialTimeout("tcp", (*listener).Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blockedConn.Close()
+	_ = blockedConn.SetReadDeadline(started.Add(3 * time.Second))
+	if _, err := blockedConn.Read(one[:]); !errors.Is(err, io.EOF) {
+		t.Errorf("blocked mesh lookup left relay connection open: %v", err)
+	}
+	if time.Since(started) > 3*time.Second || dials.Load() != 0 {
+		t.Errorf("blocked relay forwarded or exceeded deadline: elapsed = %s, dials = %d", time.Since(started), dials.Load())
 	}
 }
 

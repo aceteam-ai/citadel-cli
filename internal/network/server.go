@@ -344,6 +344,45 @@ func (s *NetworkServer) GetIPs() ([]netip.Addr, error) {
 	return ips, nil
 }
 
+// GetIPsContext reads assigned addresses with a deadline in attached and TUN
+// modes, where the address lookup may consult the local status API. The
+// userspace backend already has the addresses in process.
+func (s *NetworkServer) GetIPsContext(ctx context.Context) ([]netip.Addr, error) {
+	s.mu.RLock()
+	backend, mode := s.backend, s.mode
+	s.mu.RUnlock()
+	if backend == nil {
+		return nil, fmt.Errorf("not connected to network")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var ip4, ip6 netip.Addr
+	if mode == ModeUserspace {
+		ip4, ip6 = backend.TailscaleIPs()
+	} else {
+		st, err := backend.Status(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if st == nil || st.Self == nil {
+			return nil, fmt.Errorf("mesh addresses unavailable")
+		}
+		ip4, ip6 = firstV4V6(st.Self.TailscaleIPs)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var ips []netip.Addr
+	if ip4.IsValid() {
+		ips = append(ips, ip4)
+	}
+	if ip6.IsValid() {
+		ips = append(ips, ip6)
+	}
+	return ips, nil
+}
+
 // Hostname returns the configured hostname.
 func (s *NetworkServer) Hostname() string {
 	return s.hostname
