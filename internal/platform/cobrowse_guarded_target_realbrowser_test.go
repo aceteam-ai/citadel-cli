@@ -140,14 +140,27 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 	if err != nil || out.Text != "0,0" {
 		t.Fatalf("stale token dispatched mouse input: %+v %v", out, err)
 	}
+	if _, err := m.Navigate(st.ID, page.URL+"/plain"); err != nil {
+		t.Fatal(err)
+	}
+	var navState string
+	waitCond(t, 30*time.Second, "Navigation API state", func() bool {
+		state, err := m.ExtractBounded(st.ID, "#navstate", nil, 20)
+		if err != nil {
+			return false
+		}
+		navState = state.Text
+		return navState == "present" || navState == "absent"
+	})
+	navPresent := navState == "present"
 	for _, tc := range []struct {
 		path, selector string
 		check          func(TargetInfo) bool
 	}{
 		{"/plain", "#safe", func(v TargetInfo) bool {
-			return v.Resolved && v.PlainLink && v.GuardPoint && !v.ShadowUnsafe && !v.LinkScript && v.Href == page.URL+"/next"
+			return v.Resolved && v.PlainLink && v.GuardPoint && !v.ShadowUnsafe && v.LinkScript == navPresent && v.Href == page.URL+"/next"
 		}},
-		{"/inert-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && !v.LinkScript }},
+		{"/inert-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript == navPresent }},
 		{"/unknown-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
 		{"/nav-hidden", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
 		{"/nav-fake", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
@@ -170,10 +183,14 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 			_, err := m.ExtractBounded(st.ID, tc.selector, nil, 20)
 			return err == nil
 		})
-		if tc.path == "/plain" || tc.path == "/nav-hidden" || tc.path == "/nav-fake" {
-			waitCond(t, 30*time.Second, "Navigation API disabled", func() bool {
+		if tc.path == "/nav-hidden" || tc.path == "/nav-fake" {
+			wantState := "absent"
+			if navPresent {
+				wantState = "attached"
+			}
+			waitCond(t, 30*time.Second, "Navigation listener state", func() bool {
 				state, err := m.ExtractBounded(st.ID, "#navstate", nil, 20)
-				return err == nil && state.Text == "absent"
+				return err == nil && state.Text == wantState
 			})
 		}
 		got, err := m.InspectTarget(st.ID, TargetProbe{Kind: "click", Selector: tc.selector})

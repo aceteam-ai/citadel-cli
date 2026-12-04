@@ -235,6 +235,7 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 		// Core anti-automation signal: drop the AutomationControlled Blink
 		// feature so navigator.webdriver is not forced true.
 		disableBlinkFeatures = append(disableBlinkFeatures, "AutomationControlled")
+		args = append(args, "--disable-blink-features="+strings.Join(disableBlinkFeatures, ","))
 		lang := opts.lang
 		if lang == "" {
 			lang = "en-US"
@@ -244,7 +245,7 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 			args = append(args, "--user-agent="+opts.userAgent)
 		}
 	}
-	if len(disableBlinkFeatures) > 0 {
+	if !opts.stealth && len(disableBlinkFeatures) > 0 {
 		args = append(args, "--disable-blink-features="+strings.Join(disableBlinkFeatures, ","))
 	}
 
