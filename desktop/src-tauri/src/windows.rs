@@ -1,5 +1,7 @@
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::Duration;
@@ -52,11 +54,21 @@ fn sibling_cli() -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
-fn browser_fallback() {
-    if let Ok(cli) = sibling_cli() {
-        let _ = Command::new(cli).args(["local", "setup"])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    }
+// Browser-mode setup waits for a signal, so give it a visible console whose
+// Close button owns that lifetime after the desktop app exits.
+const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+
+fn browser_fallback_command(cli: &Path) -> Command {
+    let mut command = Command::new(cli);
+    command.args(["local", "setup"]).creation_flags(CREATE_NEW_CONSOLE);
+    command
+}
+
+fn browser_fallback() -> Result<(), String> {
+    let cli = sibling_cli()?;
+    browser_fallback_command(&cli).spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open browser setup: {error}"))
 }
 
 fn supervise_setup(app: tauri::AppHandle, allowed: Arc<Mutex<Option<Url>>>,
@@ -149,9 +161,11 @@ pub fn run() {
                 })
                 .build();
             if window.is_err() {
-                native_message("The desktop window could not open. Citadel setup will open in your browser. If WebView2 is missing, install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again.");
-                browser_fallback();
-                app.handle().exit(0);
+                native_message("The desktop window could not open. Citadel setup will open in your browser with a console window. Close that console window to stop setup. If WebView2 is missing, install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again.");
+                match browser_fallback() {
+                    Ok(()) => app.handle().exit(0),
+                    Err(error) => { native_message(&error); app.handle().exit(1); }
+                }
                 return Ok(());
             }
             supervise_setup(app.handle().clone(), allowed, stdin.clone(), closing.clone());
@@ -183,5 +197,14 @@ mod tests {
             let line = serde_json::json!({"url": bad, "version": "2.264.0", "pid": 42}).to_string();
             assert!(setup_url(&line, 42).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn browser_fallback_has_a_visible_closeable_lifetime() {
+        let command = browser_fallback_command(Path::new(r"C:\Citadel\citadel.exe"));
+        assert_eq!(command.get_program(), Path::new(r"C:\Citadel\citadel.exe").as_os_str());
+        assert_eq!(command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("local"), std::ffi::OsStr::new("setup")]);
+        assert_eq!(CREATE_NEW_CONSOLE, 0x00000010);
     }
 }
