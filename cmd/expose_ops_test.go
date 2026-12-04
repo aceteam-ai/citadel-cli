@@ -9,8 +9,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -97,6 +99,89 @@ func TestPlatformExposeOwnTargetLeavesEpochAndRouteUnchanged(t *testing.T) {
 			}
 			if rec := config.FindExposure(platform.ConfigDir(), tc.name); rec != nil {
 				t.Errorf("rejected request persisted a record: %+v", rec)
+			}
+		})
+	}
+}
+
+func TestPlatformRotateRefusalPreservesEpochAndRoute(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"allowlist", "allowlist"},
+		{"collision", "already bound"},
+		{"bind", "bind failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := setupExposeOpsTest(t)
+			platformTestSeams(t, nil)
+			ops := liveExposeOps{}
+			const name = "service"
+			const oldEpoch = 7
+			if err := config.SaveExposeEpochHighWater(platform.ConfigDir(), name, oldEpoch); err != nil {
+				t.Fatal(err)
+			}
+			oldRecord := config.ExposureRecord{Name: name, Port: 5000, Visibility: "org", TokenEpoch: oldEpoch}
+			if err := config.SaveExposure(platform.ConfigDir(), oldRecord); err != nil {
+				t.Fatal(err)
+			}
+			if err := gw.Expose(name, "127.0.0.1:5000", &gateway.ExposePolicy{
+				Visibility: gateway.VisibilityOrg, TokenEpoch: oldEpoch,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			originalListen := platformListenVPN
+			switch tc.name {
+			case "allowlist":
+				if err := os.WriteFile(filepath.Join(platformConfigDir(), "platform-exposure.json"), []byte(`{"allowed_logins":`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "collision":
+				if _, err := ops.Expose(context.Background(), worker.ExposeRequest{Name: "occupant", Port: 9010, Visibility: "platform"}); err != nil {
+					t.Fatal(err)
+				}
+			case "bind":
+				platformListenVPN = func(_, _ string) (net.Listener, string, error) {
+					return nil, "", errors.New("permission denied")
+				}
+			}
+			listenerCount := len(platformExposures)
+			request := worker.ExposeRequest{Name: name, Port: 9010, Visibility: "platform", Rotate: true}
+			if _, err := ops.Expose(context.Background(), request); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("refusal error = %v, want %q", err, tc.want)
+			}
+			if got := config.ExposeEpochHighWater(platform.ConfigDir(), name); got != oldEpoch {
+				t.Errorf("refusal advanced epoch to %d", got)
+			}
+			if rec := config.FindExposure(platform.ConfigDir(), name); rec == nil || rec.TokenEpoch != oldEpoch || rec.Port != 5000 || rec.Visibility != "org" {
+				t.Errorf("refusal changed saved route: %+v", rec)
+			}
+			if epoch, ok := gw.ExposureEpoch(name); !ok || epoch != oldEpoch {
+				t.Errorf("refusal changed live route epoch: %d, %t", epoch, ok)
+			}
+			if len(platformExposures) != listenerCount || platformExposures[name] != nil {
+				t.Error("refusal changed platform relay state")
+			}
+			switch tc.name {
+			case "allowlist":
+				if err := os.Remove(filepath.Join(platformConfigDir(), "platform-exposure.json")); err != nil {
+					t.Fatal(err)
+				}
+			case "collision":
+				stopPlatformExposure("occupant")
+			case "bind":
+				platformListenVPN = originalListen
+			}
+			res, err := ops.Expose(context.Background(), request)
+			if err != nil || res.Epoch != oldEpoch+1 {
+				t.Fatalf("successful rotation = %+v, error = %v", res, err)
+			}
+			if got := config.ExposeEpochHighWater(platform.ConfigDir(), name); got != oldEpoch+1 {
+				t.Errorf("successful rotation settled epoch %d, want %d", got, oldEpoch+1)
+			}
+			if rec := config.FindExposure(platform.ConfigDir(), name); rec == nil || rec.TokenEpoch != oldEpoch+1 || rec.Visibility != "platform" {
+				t.Errorf("successful rotation saved route = %+v", rec)
+			}
+			if _, ok := gw.ExposureEpoch(name); ok || platformExposures[name] == nil {
+				t.Error("successful rotation did not replace the gateway route with a platform relay")
 			}
 		})
 	}

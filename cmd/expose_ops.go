@@ -145,14 +145,22 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 		base = hw + 1
 	}
 	effective := resolveEffectiveEpoch(base, req.Epoch, req.Rotate)
-	if err := config.SaveExposeEpochHighWater(configDir, req.Name, effective); err != nil {
-		// Non-fatal (mirrors the persistence-is-best-effort posture below): the
-		// exposure still programs correctly at `effective` for this process's
-		// lifetime, the loss is scoped to future high-water memory surviving a
-		// restart. Logged so it is visible, not returned, for the same "the
-		// exposure IS live, failing the call would be a lie" reasoning as the
-		// SaveExposure failure below.
-		Log("warning: exposure %q's epoch high-water was not persisted: %v", req.Name, err)
+	persistEpoch := func() {
+		if err := config.SaveExposeEpochHighWater(configDir, req.Name, effective); err != nil {
+			// Non-fatal (mirrors the persistence-is-best-effort posture below): the
+			// exposure still programs correctly at `effective` for this process's
+			// lifetime, the loss is scoped to future high-water memory surviving a
+			// restart. Logged so it is visible, not returned, for the same "the
+			// exposure IS live, failing the call would be a lie" reasoning as the
+			// SaveExposure failure below.
+			Log("warning: exposure %q's epoch high-water was not persisted: %v", req.Name, err)
+		}
+	}
+	// Preserve the existing write order for gateway routes. Platform setup can
+	// still be refused by its allowlist, port collision or listener bind, so
+	// defer its epoch write until the relay is live.
+	if req.Visibility != "platform" {
+		persistEpoch()
 	}
 
 	policy := &gateway.ExposePolicy{
@@ -174,6 +182,7 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 		if err != nil {
 			return nil, err
 		}
+		persistEpoch()
 		ref.gw.Unexpose(req.Name)
 		rec.Port = req.Port
 		rec.ForwardTarget = req.ForwardTarget
