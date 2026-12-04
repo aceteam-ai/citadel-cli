@@ -874,7 +874,7 @@ func pageListenersAllowed(c cdpCaller, contextID int) bool {
 	if winID == "" || winClass != "Window" || !objectListenersAllowed(c, winID, 0) {
 		return false
 	}
-	// Guarded sessions disable Navigation API at launch. Check in the isolated
+	// Host guarded sessions disable Navigation API at launch. Check in the isolated
 	// world so page code cannot hide the feature by replacing window.navigation.
 	// If the flag is ineffective on a browser, withhold safe link assertions.
 	feature, err := c.Call("Runtime.evaluate", map[string]any{"expression": "'navigation' in window", "contextId": contextID, "returnByValue": true})

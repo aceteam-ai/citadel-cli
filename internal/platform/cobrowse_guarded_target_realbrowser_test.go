@@ -96,7 +96,7 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 	}))
 	defer page.Close()
 	m := NewCobrowseSessionManager(filepath.Join(t.TempDir(), "sessions"), 1)
-	m.SetLaunchOptions(LaunchOptions{Quiet: true})
+	m.SetLaunchOptions(LaunchOptions{Quiet: true, DisableNavigationAPI: true})
 	defer m.StopAll()
 	st, err := m.StartSession(page.URL)
 	if err != nil {

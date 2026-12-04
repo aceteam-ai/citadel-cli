@@ -43,6 +43,14 @@ func TestBuildChromeArgs_LinuxArgsUnchanged(t *testing.T) {
 	}
 }
 
+func TestBuildChromeArgs_NodeWideGuardedArgs(t *testing.T) {
+	t.Setenv(EnvCobrowseStealth, "")
+	args := buildXvfbChromeArgs(9333, "/p", "http://example.test/", LaunchOptions{DisableNavigationAPI: true})
+	if !containsArg(args, "--disable-blink-features=NavigationApi,AutomationControlled") {
+		t.Fatalf("node-wide guarded launch lost NavigationApi disable flag: %v", args)
+	}
+}
+
 func TestBuildChromeArgs_Headless(t *testing.T) {
 	args := buildChromeArgs(cobrowseLaunchOptions{
 		debugPort:  9444,

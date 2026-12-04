@@ -766,6 +766,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	m.mu.Unlock()
 	lo.Detach = m.useResolver && detachedWorker.Load()
 	lo.UseContainer = useContainer
+	lo.DisableNavigationAPI = lo.DisableNavigationAPI || m.useResolver
 	var guard *browserurl.EgressGuard
 	if publicOnly {
 		g, err := startEgressForLaunch(s.id, &lo)

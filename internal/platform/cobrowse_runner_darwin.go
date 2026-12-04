@@ -95,16 +95,17 @@ func (r darwinHeadlessRunner) Launch(profileDir, startURL string, lo LaunchOptio
 func startHeadless(info BrowserInfo, profileDir, startURL, userAgent string, lo LaunchOptions) (*cobrowseProc, error) {
 	_ = os.Remove(filepath.Join(profileDir, devToolsActivePortFile))
 	args := buildChromeArgs(cobrowseLaunchOptions{
-		debugPort:    0,
-		profileDir:   profileDir,
-		startURL:     startURL,
-		stealth:      stealthEnabled(),
-		userAgent:    userAgent,
-		headless:     true,
-		windowSize:   defaultHeadlessWindowSize,
-		proxyServer:  lo.ProxyServer,
-		quiet:        lo.Quiet,
-		mockKeychain: true,
+		debugPort:            0,
+		profileDir:           profileDir,
+		startURL:             startURL,
+		stealth:              stealthEnabled(),
+		userAgent:            userAgent,
+		headless:             true,
+		windowSize:           defaultHeadlessWindowSize,
+		proxyServer:          lo.ProxyServer,
+		quiet:                lo.Quiet,
+		mockKeychain:         true,
+		disableNavigationAPI: lo.DisableNavigationAPI,
 	})
 
 	// A citadel-owned placeholder leads the session's process group and is

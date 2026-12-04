@@ -145,6 +145,8 @@ type cobrowseLaunchOptions struct {
 	proxyServer string
 	// quiet disables background networking and component updates.
 	quiet bool
+	// disableNavigationAPI is restricted to node-wide guarded co-browse.
+	disableNavigationAPI bool
 }
 
 // stealthEnabled resolves whether stealth launch flags should be applied,
@@ -201,9 +203,11 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 	// occurrence, so appending a second flag would silently drop earlier values
 	// (e.g. Translate). Future stealth additions go in this slice, not a new flag.
 	disableFeatures := []string{"Translate"}
-	// A navigation listener can intercept a plain link even when ordinary DOM
-	// listeners are absent. Disable the API in every guarded browser session.
-	disableBlinkFeatures := []string{"NavigationApi"}
+	disableBlinkFeatures := []string{}
+	if opts.disableNavigationAPI {
+		// A navigation listener can intercept an otherwise plain link.
+		disableBlinkFeatures = append(disableBlinkFeatures, "NavigationApi")
+	}
 
 	args := []string{
 		fmt.Sprintf("--remote-debugging-port=%d", opts.debugPort),
@@ -240,7 +244,9 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 			args = append(args, "--user-agent="+opts.userAgent)
 		}
 	}
-	args = append(args, "--disable-blink-features="+strings.Join(disableBlinkFeatures, ","))
+	if len(disableBlinkFeatures) > 0 {
+		args = append(args, "--disable-blink-features="+strings.Join(disableBlinkFeatures, ","))
+	}
 
 	// Emit the merged disable-features exactly once (see note above).
 	args = append(args, "--disable-features="+strings.Join(disableFeatures, ","))
