@@ -64,8 +64,9 @@ func (s *Server) agentMovedToControl(_ http.HandlerFunc) http.HandlerFunc {
 }
 
 // requireStatusRead keeps loopback CLI reads available. Other connections need
-// a verified peer or a token for this organization. Forwarding headers never
-// grant peer identity on the direct mesh listener. The gateway's proxy hop
+// a verified peer arriving on a mesh destination or a token for this
+// organization. Forwarding headers never grant peer identity on the direct
+// mesh listener. The gateway's proxy hop
 // forwards status reads over loopback with X-Forwarded-For after its own gate,
 // so this listener must continue to admit loopback with that header.
 func (s *Server) requireStatusRead(next http.HandlerFunc) http.HandlerFunc {
@@ -74,7 +75,8 @@ func (s *Server) requireStatusRead(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		if !hasForwardingHeader(r) && isVPNOrigin(r) && s.readPeerVerifier != nil && s.readPeerVerifier(r.Context(), r.RemoteAddr) {
+		if !hasForwardingHeader(r) && isVPNOrigin(r) && s.selfMeshIPs != nil &&
+			meshDestination(r, s.selfMeshIPs()) && s.readPeerVerifier != nil && s.readPeerVerifier(r.Context(), r.RemoteAddr) {
 			next(w, r)
 			return
 		}
