@@ -260,7 +260,7 @@ func hfPartialPath(final string, file HFFile) string {
 	if digestID == "" {
 		digestID = file.GitSHA1
 	}
-	return final + "." + digestID[:16] + ".part"
+	return final + "." + digestID + ".part"
 }
 
 func hfOutstandingBytes(root string, files []HFFile) (uint64, error) {

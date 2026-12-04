@@ -15,6 +15,7 @@ import (
 var localModelsPullCmd = &cobra.Command{
 	Use:   "pull <Hugging Face repository> <GGUF quantization>",
 	Short: "Download and verify one GGUF quantization",
+	Long:  "Download a GGUF quantization on request. Press Ctrl+C to pause; run the same command to resume.",
 	Args:  cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ref, err := localmodels.ParseHFModelRef(args[0])

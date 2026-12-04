@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -93,7 +94,7 @@ func TestHFDownloadRejectsTamperBeforePublish(t *testing.T) {
 	if _, err := os.Stat(final); !os.IsNotExist(err) {
 		t.Fatalf("tampered model was published: %v", err)
 	}
-	if _, err := os.Stat(final + "." + digest[:16] + ".part"); !os.IsNotExist(err) {
+	if _, err := os.Stat(final + "." + digest + ".part"); !os.IsNotExist(err) {
 		t.Fatalf("tampered partial was kept: %v", err)
 	}
 }
@@ -227,6 +228,43 @@ func TestHFPreflightCreditsVerifiedAndPartialBytes(t *testing.T) {
 	remaining, err = hfOutstandingBytes(root, []HFFile{file})
 	if err != nil || remaining != 0 {
 		t.Fatalf("verified file credit = %d, %v", remaining, err)
+	}
+}
+
+type cancelAfterFirstRead struct {
+	cancel context.CancelFunc
+	read   bool
+}
+
+func (r *cancelAfterFirstRead) Read(out []byte) (int, error) {
+	if r.read {
+		return 0, fmt.Errorf("read continued after cancellation")
+	}
+	r.read = true
+	r.cancel()
+	return copy(out, "partial"), nil
+}
+
+func TestHFTransferCancelKeepsPartialBytes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := t.TempDir()
+	part := filepath.Join(root, "model.part")
+	output, err := os.Create(part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &hfClient{freeBytes: func(string) (uint64, error) { return 1 << 40, nil }}
+	err = client.copyModel(ctx, root, output, &cancelAfterFirstRead{cancel: cancel}, 20)
+	if err := output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled transfer = %v", err)
+	}
+	data, err := os.ReadFile(part)
+	if err != nil || string(data) != "partial" {
+		t.Fatalf("partial after cancel = %q, %v", data, err)
 	}
 }
 
