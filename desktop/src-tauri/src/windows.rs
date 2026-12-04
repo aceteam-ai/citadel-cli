@@ -1,8 +1,7 @@
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
@@ -54,21 +53,28 @@ fn sibling_cli() -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
-// Browser-mode setup waits for a signal, so give it a visible console whose
-// Close button owns that lifetime after the desktop app exits.
-const CREATE_NEW_CONSOLE: u32 = 0x00000010;
-
 fn browser_fallback_command(cli: &Path) -> Command {
     let mut command = Command::new(cli);
-    command.args(["local", "setup"]).creation_flags(CREATE_NEW_CONSOLE);
+    command.args(["local", "setup"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     command
 }
 
-fn browser_fallback() -> Result<(), String> {
+fn browser_fallback() -> Result<Child, String> {
     let cli = sibling_cli()?;
     browser_fallback_command(&cli).spawn()
-        .map(|_| ())
         .map_err(|error| format!("Could not open browser setup: {error}"))
+}
+
+fn stop_browser_fallback(mut child: Child) -> std::io::Result<ExitStatus> {
+    // Browser-mode setup waits for a signal, not stdin EOF. Keep its handle
+    // until the user closes the owning dialog, then reap the process.
+    if child.try_wait()?.is_none() {
+        if let Err(error) = child.kill() {
+            if child.try_wait()?.is_none() { return Err(error); }
+        }
+    }
+    child.wait()
 }
 
 fn supervise_setup(app: tauri::AppHandle, allowed: Arc<Mutex<Option<Url>>>,
@@ -161,9 +167,14 @@ pub fn run() {
                 })
                 .build();
             if window.is_err() {
-                native_message("The desktop window could not open. Citadel setup will open in your browser with a console window. Close that console window to stop setup. If WebView2 is missing, install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again.");
                 match browser_fallback() {
-                    Ok(()) => app.handle().exit(0),
+                    Ok(child) => {
+                        native_message("The desktop window could not open. Citadel setup is open in your browser. Keep this message open while using setup; press OK to stop it. If WebView2 is missing, install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again.");
+                        match stop_browser_fallback(child) {
+                            Ok(_) => app.handle().exit(0),
+                            Err(error) => { native_message(&format!("Could not stop browser setup: {error}")); app.handle().exit(1); }
+                        }
+                    }
                     Err(error) => { native_message(&error); app.handle().exit(1); }
                 }
                 return Ok(());
@@ -200,11 +211,29 @@ mod tests {
     }
 
     #[test]
-    fn browser_fallback_has_a_visible_closeable_lifetime() {
+    fn browser_fallback_uses_the_local_setup_command() {
         let command = browser_fallback_command(Path::new(r"C:\Citadel\citadel.exe"));
         assert_eq!(command.get_program(), Path::new(r"C:\Citadel\citadel.exe").as_os_str());
         assert_eq!(command.get_args().collect::<Vec<_>>(),
             [std::ffi::OsStr::new("local"), std::ffi::OsStr::new("setup")]);
-        assert_eq!(CREATE_NEW_CONSOLE, 0x00000010);
+    }
+
+    #[test]
+    fn browser_fallback_child_probe() {
+        if std::env::var_os("CITADEL_FALLBACK_CHILD_PROBE").is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[test]
+    fn closing_browser_fallback_stops_its_child() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("browser_fallback_child_probe")
+            .env("CITADEL_FALLBACK_CHILD_PROBE", "1")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let status = stop_browser_fallback(child).unwrap();
+        assert!(!status.success(), "the supervised child exited before the close action");
     }
 }
