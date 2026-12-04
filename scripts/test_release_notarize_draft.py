@@ -54,7 +54,7 @@ class DraftAssets:
         self.calls = []
         self.assets = {
             name: (index + 1, (directory / name).read_bytes())
-            for index, name in enumerate(release.archive_names(TAG) + ['checksums.txt'])
+            for index, name in enumerate(release.release_asset_names(TAG) + ['checksums.txt'])
         }
         self.next_id = 100
 
@@ -380,15 +380,15 @@ class NotaryTests(unittest.TestCase):
                 )
             self.assertEqual(runner.calls, [])
 
-    def test_rebuilt_manifest_binds_all_six_current_archives(self):
+    def test_rebuilt_manifest_binds_archives_and_installers(self):
         with tempfile.TemporaryDirectory() as root:
             directory = pathlib.Path(root)
-            names = release.archive_names(TAG)
+            names = release.release_asset_names(TAG)
             for index, name in enumerate(names):
                 (directory / name).write_bytes(f'asset-{index}'.encode())
             release.rebuild_manifest(directory, TAG)
             lines = (directory / 'checksums.txt').read_text().splitlines()
-            self.assertEqual(len(lines), 6)
+            self.assertEqual(len(lines), 8)
             for line, name in zip(lines, names):
                 self.assertEqual(
                     line, f'{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}'
@@ -410,7 +410,7 @@ class NotaryTests(unittest.TestCase):
     def test_replacement_uses_exact_old_asset_ids_and_verifies_new_digests(self):
         with tempfile.TemporaryDirectory() as root:
             directory = pathlib.Path(root)
-            for index, name in enumerate(release.archive_names(TAG)):
+            for index, name in enumerate(release.release_asset_names(TAG)):
                 (directory / name).write_bytes(f'archive-{index}'.encode())
             release.rebuild_manifest(directory, TAG)
             runner = DraftAssets(directory)
@@ -438,7 +438,7 @@ class NotaryTests(unittest.TestCase):
     def test_changed_draft_refuses_before_asset_deletion(self):
         with tempfile.TemporaryDirectory() as root:
             directory = pathlib.Path(root)
-            for name in release.archive_names(TAG):
+            for name in release.release_asset_names(TAG):
                 (directory / name).write_bytes(b'archive')
             release.rebuild_manifest(directory, TAG)
             runner = DraftAssets(directory)
