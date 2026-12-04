@@ -13,7 +13,11 @@ func TestFilePermissionLabelDescribesWritesAndUploads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(data), "Allow file tools to read, create, overwrite and upload files to web pages") {
+		label := "Allow file tools to read, create, overwrite and upload files to web pages"
+		if name == "assets/setup.html" {
+			label = "Read, create and overwrite files in the Citadel workspace, and upload them to web pages."
+		}
+		if !strings.Contains(string(data), label) {
 			t.Errorf("%s: file permission label does not describe writes and uploads", name)
 		}
 		if !strings.Contains(string(data), `id="perm-read-folders"`) {

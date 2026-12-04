@@ -522,7 +522,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "app.js", "open.js", "setup.js", "permissions.js":
 		ctype = "text/javascript; charset=utf-8"
-	case "app.css":
+	case "app.css", "setup.css":
 		ctype = "text/css; charset=utf-8"
 	default:
 		http.NotFound(w, r)

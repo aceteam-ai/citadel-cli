@@ -21,13 +21,14 @@ const elements = new Map(), timers = new Map(), events = [], posts = [];
 const element = id => {
   if (!elements.has(id)) elements.set(id, {textContent:"", hidden:true, disabled:false,
     replaceChildren(){}, removeAttribute(){}, appendChild(){}, dataset:{},
+    showModal(){}, close(){},
     scrollIntoView(options){
       assert.equal(id,"enroll-code"); assert.equal(this.hidden,false);
       assert.notEqual(element("enroll-user-code").textContent,"");
       assert.equal(options.block,"center"); assert.equal(options.behavior,"auto");
       events.push("scroll");
     },
-    focus(options){assert.equal(id,"enroll-link");assert.equal(options.preventScroll,true);events.push("focus")},
+    focus(options){if(id==="dialog-cancel")return;assert.equal(id,"enroll-link");assert.equal(options.preventScroll,true);events.push("focus")},
     set innerHTML(v){throw Error("HTML sink")}});
   return elements.get(id);
 };
@@ -54,7 +55,11 @@ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(setImmediate)};
   vm.runInContext(` + strconv.Quote(string(src)) + `,context);
   await settle();
   assert.deepEqual(events,[],"idle page moved focus");
-  await element("enroll-start").onclick();
+  const firstStart=element("enroll-start").onclick();
+  assert.equal(posts.length,0,"opening the in-page dialog must not connect");
+  assert.equal(element("dialog-title").textContent,"Connect this PC to AceTeam?");
+  element("dialog-confirm").onclick();
+  await firstStart;
   assert.deepEqual(events,[],"starting state moved focus before a code exists");
   state=waiting();await timers.get(1500)();await settle();
   assert.deepEqual(events,["scroll","focus"]);
@@ -70,7 +75,9 @@ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(setImmediate)};
   state={stage:"failed",message:"Synthetic stopped attempt"};await timers.get(1500)();
   assert.equal(element("enroll-code").hidden,true);
   assert.equal(events.length,6,"terminal state moved focus");
-  await element("enroll-start").onclick();
+  const secondStart=element("enroll-start").onclick();
+  element("dialog-confirm").onclick();
+  await secondStart;
   state=waiting("NEXT-FAKE");await timers.get(1500)();
   assert.deepEqual(events,["scroll","focus","scroll","focus","scroll","focus","scroll","focus"]);
   assert.deepEqual(posts,[{confirm:true},{confirm:true}],"presentation changed the Connect request");

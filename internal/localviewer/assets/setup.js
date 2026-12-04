@@ -20,118 +20,234 @@
     return data;
   }
 
-  const LABEL = { ok: "Ready", note: "Note", FAIL: "Needs attention" };
-  const TITLE = {
-    "Browser": "Web browser", "Test launch": "Hidden browser test", "Viewer port": "Local viewer",
-    "Passphrase": "Passphrase", "Agent apps": "Other agent apps", "Audit log": "Activity log",
-    "Harness": "Agent app settings", "Network": "Privacy",
-  };
-  let autoUpdateState;
+  // Only the dialog's confirmation sends an action. Escape and Cancel close it.
+  function ask(title, body, confirm, path) {
+    const dialog = $("setup-dialog");
+    if (!dialog?.showModal) return Promise.resolve(false);
+    setText("dialog-title", title);
+    setText("dialog-body", body);
+    $("dialog-confirm").textContent = confirm;
+    $("dialog-confirm").className = confirm === "Disconnect" || confirm === "Allow commands" ? "danger" : "primary";
+    $("dialog-file").hidden = !path;
+    setText("dialog-path", path || "");
+    $("dialog-copy").onclick = () => navigator.clipboard.writeText(path || "");
+    const previous = document.activeElement;
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        dialog.close();
+        if (previous?.focus) previous.focus({ preventScroll: true });
+        resolve(value);
+      };
+      $("dialog-cancel").onclick = () => finish(false);
+      $("dialog-confirm").onclick = () => finish(true);
+      dialog.oncancel = event => { event.preventDefault(); finish(false); };
+      dialog.showModal();
+      $("dialog-cancel").focus();
+    });
+  }
+  window.citadelSetupDialog = ask;
 
-  function privacyDetail(detail) {
-    // The doctor describes local mode, not a separately connected worker.
-    const local = detail
-      .replace("Citadel makes no calls of its own", "Local mode makes no calls of its own")
-      .replace(", with background updates off", "; the co-browse browser's own updater is disabled");
-    let updates = "Automatic update settings could not be verified.";
-    if (autoUpdateState?.available === true && typeof autoUpdateState.enabled === "boolean") {
-      updates = autoUpdateState.enabled === true
-        ? "Automatic updates are enabled in settings; a running worker follows its update policy and may check for and install signed releases."
-        : "Automatic updates are off in settings.";
-    }
-    return local + " A connected background worker communicates with AceTeam while it runs. " + updates;
+  async function askConnect(app) {
+    if (!await ask("Connect " + app.title + "?", "Citadel will add itself to " + app.title + "'s settings. Your other settings stay, and a backup is saved next to the old file.", "Connect", app.path)) return;
+    await connect(app);
   }
 
-  function li(parent, text, cls) {
-    const e = document.createElement("li");
-    e.textContent = text;
-    if (cls) e.className = cls;
-    parent.appendChild(e);
-    return e;
+  const CHECKS = {
+    Browser: ["Browser", "A supported browser is available.", "Citadel needs Microsoft Edge or Google Chrome to browse."],
+    "Test launch": ["Background test", "The browser started in the background.", "The browser didn't start in the background."],
+    "Viewer port": ["Local connection", "The local viewer can open.", "Security software may be blocking Citadel's local connection."],
+    Passphrase: ["Saved logins", "Saved logins are protected on this computer.", "Citadel couldn't read the saved-login setting."],
+    "Agent apps": ["Browser use", "Agent apps can use Citadel's browser.", "Citadel couldn't access its browser lock."],
+    "Audit log": ["Activity log", "The activity log is intact.", "The activity log failed its integrity check."],
+    "Self-update": ["Self-update", "This copy can update itself.", "This copy can't update itself."],
+    Uploads: ["Local uploads setting", "This setting does not enable an upload tool by itself.", "This setting could not be verified."],
+    "Uploads env": ["Local uploads setting", "Check this setting before using local uploads.", "Check this setting before using local uploads."],
+    Autostart: ["Startup", "Citadel can start when you sign in.", "Citadel isn't set to start when you sign in."],
+    Worker: ["Background worker", "The background worker is available.", "The background worker isn't running."],
+    "Worker log": ["Worker log", "The worker log is available.", "The worker log needs attention."],
+    Network: ["Network", "Local mode needs no account or telemetry.", "The network setting needs attention."],
+  };
+  const ATTENTION = {
+    Browser: ["Citadel needs Microsoft Edge or Google Chrome to browse.", "Show details"],
+    "Test launch": ["The browser didn't start in the background.", "Run the check again"],
+    "Viewer port": ["Security software is blocking Citadel's local connection.", "Show details"],
+    "Audit log": ["The activity log failed its integrity check.", "Show details"],
+    "Self-update": ["Citadel can't update itself.", "Show how to fix"],
+  };
+  const rowCache = new Map();
+  let lastChecks = [];
+  let lastState = null;
+  let enrollState = { stage: "idle" };
+  let permissionsAvailable = false;
+  let serverLost = false;
+  window.citadelSetupConnected = available => {
+    permissionsAvailable = !!available;
+    updateStatus();
+  };
+
+  function setText(id, value) {
+    const el = $(id);
+    if (el.textContent !== value) el.textContent = value;
+  }
+
+  // Stable rows keep controls and screen-reader context in place across polls.
+  function syncRows(id, items, key, update) {
+    const list = $(id);
+    let rows = rowCache.get(id);
+    if (!rows) { rows = new Map(); rowCache.set(id, rows); }
+    const seen = new Set();
+    for (const item of items) {
+      const name = key(item);
+      seen.add(name);
+      let row = rows.get(name);
+      if (!row) {
+        row = document.createElement("li");
+        rows.set(name, row);
+        list.appendChild(row);
+      }
+      update(row, item);
+    }
+    for (const [name, row] of rows) {
+      if (seen.has(name)) continue;
+      if (document.activeElement && row.contains && row.contains(document.activeElement)) continue;
+      if (row.remove) row.remove();
+      rows.delete(name);
+    }
+  }
+
+  function showDetails(target) {
+    $("home-view").hidden = true;
+    $("details-view").hidden = false;
+    if (target) target.scrollIntoView({ block: "start" });
+  }
+
+  function updateStatus() {
+    const checks = lastChecks.filter(c => c.status === "FAIL" && c.what !== "Harness");
+    const apps = (lastState?.apps || []).filter(a => a.state !== "not_found");
+    const connected = permissionsAvailable || enrollState.stage === "connected" || enrollState.stage === "already";
+    const active = !!ACTIVE[enrollState.stage];
+    let title = "Ready", summary = "Your agent apps can use Citadel to browse the web for you. Everything stays on this computer.";
+    let pill = connected ? "Connected to AceTeam" : "Local mode";
+    let action = null;
+    if (serverLost) { title = "This page is no longer connected"; summary = "Close this tab and open Citadel again."; }
+    else if (checks.length) { title = "Needs attention"; summary = checks.length + (checks.length === 1 ? " thing needs a look." : " things need a look."); action = ["Show details", () => showDetails($("checks"))]; }
+    else if (active) { title = "Connecting to AceTeam"; summary = "Enter the code on the AceTeam page to finish."; }
+    else if (!connected && apps.length && !apps.some(a => a.state === "connected")) {
+      title = "Almost ready"; summary = "Connect an agent app to start.";
+      const app = apps.find(a => a.state === "available");
+      if (app) action = ["Connect " + app.title, () => askConnect(app)];
+    } else if (connected) summary = "Your agent apps can use Citadel. This PC is connected to AceTeam.";
+    setText("status-title", title);
+    setText("status-summary", summary);
+    setText("status-pill", pill);
+    const button = $("status-action");
+    button.hidden = !action;
+    if (action) { button.textContent = action[0]; button.onclick = action[1]; }
+    $("disconnect").hidden = !connected;
+    $("attention").hidden = !checks.length;
+    syncRows("attention-list", checks, c => c.what, (row, c) => {
+      const [message, label] = ATTENTION[c.what] || ["A Citadel check needs attention.", "Show details"];
+      if (!row._message) {
+        row._message = document.createElement("span"); row.appendChild(row._message);
+        row._button = document.createElement("button"); row.appendChild(row._button);
+      }
+      row._message.textContent = message + " ";
+      row._button.textContent = label;
+      row._button.onclick = c.what === "Test launch" ? () => $("full-check").click() : () => showDetails($("checks"));
+    });
   }
 
   function renderChecks(checks) {
-    const ul = $("checks");
-    ul.replaceChildren();
-    for (const c of checks || []) {
-      const detail = c.what === "Network" ? privacyDetail(c.detail) : c.detail;
-      const e = li(ul, (LABEL[c.status] || c.status) + ": " + (TITLE[c.what] || c.what) + ". " + detail, c.status === "FAIL" ? "danger" : "");
-      e.dataset.status = c.status;
-    }
+    lastChecks = Array.isArray(checks) ? checks : [];
+    const visible = lastChecks.map((c, index) => ({ ...c, index })).filter(c => c.what !== "Harness");
+    syncRows("checks", visible, c => c.what + ":" + c.index, (row, c) => {
+      const [title, good, bad] = CHECKS[c.what] || [c.what, "This check is available.", "This check needs attention."];
+      const word = c.status === "FAIL" ? "Problem" : c.status === "note" ? "Note" : "OK";
+      const copy = c.status === "FAIL" ? bad : good;
+      const value = title + ": " + word + ". " + copy;
+      if (row.textContent !== value) row.textContent = value;
+      row.className = c.status === "FAIL" ? "danger" : "";
+    });
+    updateStatus();
   }
 
   function renderApps(apps) {
-    const ul = $("apps");
-    ul.replaceChildren();
-    for (const a of apps || []) {
-      const row = document.createElement("li");
-      const name = document.createElement("strong");
-      name.textContent = a.title + " ";
-      row.appendChild(name);
-      const where = document.createElement("span");
-      where.className = "muted";
-      if (a.state === "not_found") {
-        where.textContent = "not found on this computer";
-        row.appendChild(where);
-      } else {
-        where.textContent = a.state === "connected" ? "connected (" + a.path + ")" : a.path;
-        row.appendChild(where);
-        if (a.state !== "connected") {
-          const b = document.createElement("button");
-          b.className = "primary";
-          b.textContent = "Connect";
-          b.onclick = () => connect(a, b);
-          row.appendChild(b);
-        }
+    const found = (apps || []).filter(a => a.state !== "not_found");
+    const missing = (apps || []).filter(a => a.state === "not_found");
+    syncRows("apps", found, a => a.name, (row, a) => {
+      if (!row._name) {
+        row._name = document.createElement("strong"); row.appendChild(row._name);
+        row._state = document.createElement("span"); row.appendChild(row._state);
+        row._button = document.createElement("button"); row.appendChild(row._button);
+        row._file = document.createElement("details"); row.appendChild(row._file);
+        const summary = document.createElement("summary"); summary.textContent = "Show settings file"; row._file.appendChild(summary);
+        row._path = document.createElement("code"); row._file.appendChild(row._path);
       }
-      if (a.note) {
-        const n = document.createElement("div");
-        n.className = "muted";
-        n.textContent = "Note: " + a.note;
-        row.appendChild(n);
-      }
-      ul.appendChild(row);
-    }
+      row._name.textContent = a.title + " ";
+      row._state.textContent = a.state === "connected" ? "Connected" : "";
+      row._button.hidden = a.state === "connected";
+      row._button.textContent = "Connect";
+      row._button.onclick = () => askConnect(a);
+      row._path.textContent = a.path || "";
+    });
+    $("other-apps").hidden = !missing.length;
+    setText("other-apps-summary", missing.length + " more supported apps aren't installed");
+    syncRows("missing-apps", missing, a => a.name, (row, a) => { if (row.textContent !== a.title) row.textContent = a.title; });
   }
 
-  async function connect(app, button) {
-    button.disabled = true;
+  async function connect(app) {
     try {
       const res = await api("POST", "/api/setup/connect/" + encodeURIComponent(app.name), { confirm: true, path: app.path });
-      $("connect-result").textContent = res.message + " " + (res.next_step || "");
+      setText("connect-result", res.outcome === "already" ? app.title + " was already connected." :
+        res.outcome === "declined" ? app.title + " already has a different Citadel entry. See Details for how to replace it." :
+          "Connected. Restart " + app.title + ", then ask it to browse a site.");
       await load();
     } catch (e) {
-      $("connect-result").textContent = "Could not connect " + app.title + ": " + e.message;
-      button.disabled = false;
+      setText("connect-result", "Could not connect " + app.title + ": " + e.message);
     }
   }
 
   function renderSessions(st) {
-    $("limit").textContent = "Up to " + st.max_sessions + " sessions at once.";
-    const ul = $("sessions");
-    ul.replaceChildren();
-    for (const s of st.sessions || []) {
-      li(ul, (s.goal || s.id) + (s.domain ? " on " + s.domain : "") + " (" + (s.driver === "human" ? "you are driving" : "agent driving") + ")");
-    }
-    if (!(st.sessions || []).length) li(ul, "No live sessions. Ask your agent to browse a site.");
-    $("sessions-note").textContent = st.sessions_note || "";
+    setText("limit", "Up to " + st.max_sessions + " at once.");
+    const sessions = st.sessions?.length ? st.sessions : [{ id: "empty", goal: "No sessions right now.", empty: true }];
+    syncRows("sessions", sessions, s => s.id, (row, s) => {
+      if (!row._title) {
+        row._title = document.createElement("strong"); row.appendChild(row._title);
+        row._sub = document.createElement("span"); row.appendChild(row._sub);
+        row._button = document.createElement("button"); row.appendChild(row._button);
+      }
+      row._title.textContent = s.empty ? "No sessions right now." : (s.goal || "Session");
+      row._sub.textContent = s.empty ? " Ask your agent app to browse a site." : " On " + (s.domain || "a site") + ". " + (s.driver === "human" ? "You're in control." : "Agent is browsing.");
+      row._button.hidden = !!s.empty;
+      row._button.textContent = "Watch";
+      row._button.onclick = () => $("open-viewer").click();
+    });
+    setText("sessions-note", st.sessions_note && st.sessions?.length ? "Another agent app is using Citadel's browser." : "");
   }
 
   async function load() {
     try {
       const st = await api("GET", "/api/setup/state");
-      autoUpdateState = st.auto_update;
+      serverLost = false;
+      lastState = st;
       renderChecks(st.checks);
       renderApps(st.apps);
       renderSessions(st);
       $("generic").value = st.generic_entry || "";
       $("setup-updates").hidden = !st.auto_update;
       if (st.auto_update) {
-        $("setup-updates-state").textContent = st.auto_update.message || "";
+        setText("setup-updates-state", !st.auto_update.available ? "This copy can't update itself." :
+          typeof st.auto_update.enabled !== "boolean" ? "Couldn't read the update setting." :
+          st.auto_update.enabled ? "Update automatically: On. A running worker installs signed updates when idle." : "Update automatically: Off.");
         $("setup-updates-off").hidden = !(st.auto_update.available && st.auto_update.enabled);
       }
+      updateStatus();
     } catch (e) {
-      $("sessions-note").textContent = "This setup tab is no longer connected. Run citadel local setup to open a new one.";
+      serverLost = true;
+      updateStatus();
     }
   }
 
@@ -144,6 +260,17 @@
     $("generic").select();
     try { await navigator.clipboard.writeText($("generic").value); } catch (e) { document.execCommand("copy"); }
   };
+  $("copy-report").onclick = async () => {
+    const report = lastChecks.filter(c => c.what !== "Harness").map(c => {
+      const [title, good, bad] = CHECKS[c.what] || [c.what, "This check is available.", "This check needs attention."];
+      return title + ": " + (c.status === "FAIL" ? bad : good);
+    }).join("\n");
+    await navigator.clipboard.writeText(report);
+  };
+  $("network-details").onclick = () => showDetails($("network-section"));
+  $("copy-enroll").onclick = () => navigator.clipboard.writeText("citadel enroll");
+  $("enroll-how").onclick = () => showDetails($("advanced-enroll"));
+  $("details-back").onclick = () => { $("details-view").hidden = true; $("home-view").hidden = false; };
   $("open-viewer").onclick = async () => {
     try { await api("POST", "/api/setup/open-viewer", {}); $("viewer-result").textContent = "Opened the viewer in a new tab."; }
     catch (e) { $("viewer-result").textContent = e.message; }
@@ -180,13 +307,17 @@
   }
 
   function renderEnroll(st) {
+    enrollState = st;
     const active = !!ACTIVE[st.stage];
-    // After "already" the button stays, for a try after `citadel logout`.
+    // The page retains the Connect button for a later retry.
     $("enroll-start").hidden = active || st.stage === "connected";
     $("enroll-start").disabled = active;
     $("enroll-cancel").hidden = !active || st.stage === "canceling";
-    $("enroll-message").textContent = st.message || "";
+    setText("enroll-message", st.message || "");
     $("enroll-message").className = st.stage === "failed" ? "refused" : "";
+    const needsAdmin = st.failure === "misconfigured" || st.failure === "untrusted_node_dir" || st.failure === "untrusted_link";
+    $("enroll-how").hidden = !needsAdmin;
+    $("advanced-enroll").hidden = !needsAdmin;
     const waiting = st.stage === "waiting" && st.user_code && st.verification_url;
     $("enroll-code").hidden = !waiting;
     if (waiting) {
@@ -211,11 +342,9 @@
     if (!done.hidden) {
       const node = st.node_name ? "\"" + st.node_name + "\"" : "This PC";
       const org = st.org_name ? " in " + st.org_name : "";
-      done.textContent = st.stage === "connected" ?
-        "This PC is now " + node + org + "." :
-        node + " is already connected" + org + ".";
+      done.textContent = st.stage === "connected" ? "Connected: " + node + org + "." : node + " is already connected" + org + ".";
     }
-    $("enroll-posture").hidden = !(st.stage === "connected" && st.posture);
+    $("enroll-posture").hidden = true;
     // Enrollment state keeps the initial receipt. Permission polling and human
     // changes update this summary; don't restore the receipt's stale denials.
     $("enroll-posture").textContent = $("node-perms-posture").textContent ||
@@ -224,6 +353,8 @@
     $("posture-retry-row").hidden = !(st.stage === "connected" && st.posture_retry);
     if (active && !enrollTimer) enrollTimer = setInterval(pollEnroll, 1500);
     if (!active && enrollTimer) { clearInterval(enrollTimer); enrollTimer = null; }
+    $("enroll-intro").hidden = st.stage === "connected" || st.stage === "already";
+    updateStatus();
   }
 
   async function pollEnroll() {
@@ -231,6 +362,7 @@
   }
 
   $("enroll-start").onclick = async () => {
+    if (!await ask("Connect this PC to AceTeam?", "Citadel will open AceTeam in your browser. Sign in, enter the code shown here, and approve.", "Continue")) return;
     $("enroll-start").disabled = true;
     try { renderEnroll(await api("POST", "/api/setup/enroll/start", { confirm: true })); }
     catch (e) { $("enroll-message").textContent = e.message; await pollEnroll(); }
@@ -239,15 +371,16 @@
     try { renderEnroll(await api("POST", "/api/setup/enroll/cancel", { confirm: true })); } catch (e) { /* next poll */ }
   };
 
-  const STEP = { ok: "Done", failed: "Failed", skipped: "Skipped", not_applicable: "Not needed" };
-
   function renderSteps(listId, msgId, res) {
-    const ul = $(listId);
-    ul.replaceChildren();
-    for (const s of res.steps || []) {
-      li(ul, s.name + ": " + (STEP[s.status] || s.status) + ". " + s.message, s.status === "failed" ? "danger" : "");
-    }
-    $(msgId).textContent = res.message || "";
+    syncRows(listId, res.steps || [], s => s.name, (row, s) => {
+      const copy = s.status === "failed" ? "Try again or show details." : s.status === "ok" ? "Done." : "Not needed.";
+      const value = s.name + ": " + copy;
+      if (row.textContent !== value) row.textContent = value;
+      row.className = s.status === "failed" ? "danger" : "";
+    });
+    $(msgId).textContent = res.ok ? (listId === "disconnect-steps" ? "Disconnected. Local mode keeps working." :
+      listId === "setup-updates-steps" ? "Automatic updates are off." :
+        "This PC is available. AceTeam agents can browse public websites on it.") : "Not every step finished. Show steps for details.";
     $(msgId).className = res.ok ? "" : "refused";
   }
 
@@ -255,14 +388,16 @@
     button.disabled = true;
     $(msgId).textContent = "Working...";
     $(msgId).className = "";
+    let result = null;
     try {
-      renderSteps(listId, msgId, await api("POST", path, { confirm: true }));
+      result = await api("POST", path, { confirm: true });
+      renderSteps(listId, msgId, result);
     } catch (e) {
-      $(listId).replaceChildren();
       $(msgId).textContent = e.message;
       $(msgId).className = "refused";
     }
     button.disabled = false;
+    return result;
   }
 
   $("posture-retry").onclick = async () => {
@@ -283,17 +418,16 @@
     await load();
   };
   $("disconnect-start").onclick = async () => {
-    const ok = window.confirm("Disconnect this PC from AceTeam?\n\nThe background worker stops, Citadel no longer starts when you sign in, " +
-      "this PC is logged out of AceTeam and its AceTeam device key is removed. Local mode keeps working, and your saved logins are not touched.");
+    const ok = await ask("Disconnect this PC from AceTeam?", "AceTeam agents can no longer use this PC. Citadel stops its background worker and won't start at sign-in. Your agent apps and saved logins keep working.", "Disconnect");
     if (!ok) return;
-    await runAction("/api/setup/disconnect", $("disconnect-start"), "disconnect-steps", "disconnect-message");
+    const result = await runAction("/api/setup/disconnect", $("disconnect-start"), "disconnect-steps", "disconnect-message");
+    if (result?.ok) { permissionsAvailable = false; enrollState = { stage: "idle" }; updateStatus(); }
     await pollEnroll();
   };
 
   async function loadEnroll() {
     try {
       const st = await api("GET", "/api/setup/state");
-      $("disconnect").hidden = !st.disconnect_available;
       if (!st.enroll_available) return;
       $("enroll").hidden = false;
       await pollEnroll();

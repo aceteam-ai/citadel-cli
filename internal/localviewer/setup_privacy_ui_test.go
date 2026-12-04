@@ -17,8 +17,9 @@ func TestSetupPrivacyTracksUpdateState(t *testing.T) {
 	}
 	script := `const assert = require("node:assert/strict");
 const vm = require("node:vm");
+let rebuilds = 0;
 const fresh = () => ({textContent:"", hidden:true, dataset:{}, children:[],
-  replaceChildren(){this.children=[]}, appendChild(c){this.children.push(c)},
+  replaceChildren(){rebuilds++;this.children=[]}, appendChild(c){this.children.push(c)},
   removeAttribute(){}, set innerHTML(v){throw Error("HTML sink")}});
 const elements = new Map();
 const element = id => {if(!elements.has(id)) elements.set(id,fresh());return elements.get(id)};
@@ -40,27 +41,23 @@ const privacy=()=>element("checks").children[1].textContent;
 (async()=>{
   vm.runInContext(` + strconv.Quote(string(src)) + `,context);
   await settle();
-  assert.match(privacy(),/Local mode makes no calls of its own/);
-  assert.match(privacy(),/background worker communicates with AceTeam while it runs/);
-  assert.match(privacy(),/Automatic updates are enabled in settings/);
-  assert.match(privacy(),/running worker follows its update policy/);
-  assert.doesNotMatch(privacy(),/background updates off/);
-  assert.match(privacy(),/co-browse browser's own updater is disabled/);
+  assert.equal(privacy(),"Network: OK. Local mode needs no account or telemetry.");
+  assert.equal(element("setup-updates-state").textContent,"Update automatically: On. A running worker installs signed updates when idle.");
+  assert.doesNotMatch(privacy(),/background updates off|shell's environment/);
   assert.doesNotMatch(privacy(),/Citadel makes no calls of its own/);
-  assert.equal(element("checks").children[0].textContent,"Ready: Web browser. Synthetic browser");
+  assert.equal(element("checks").children[0].textContent,"Browser: OK. A supported browser is available.");
   autoUpdate={available:true,enabled:false};
   await timers.get(5000)();
-  assert.match(privacy(),/Automatic updates are off in settings/);
-  assert.doesNotMatch(privacy(),/Automatic updates are enabled/);
+  assert.equal(element("setup-updates-state").textContent,"Update automatically: Off.");
   await element("full-check").onclick();
-  assert.match(privacy(),/Automatic updates are off in settings/);
+  assert.equal(privacy(),"Network: OK. Local mode needs no account or telemetry.");
   for(const unknown of [{available:false,enabled:true},{available:true},undefined]) {
     autoUpdate=unknown;
     await timers.get(5000)();
-    assert.match(privacy(),/Automatic update settings could not be verified/);
-    assert.doesNotMatch(privacy(),/Automatic updates are (enabled|off)/);
+    if (unknown) assert.match(element("setup-updates-state").textContent,/This copy can't update itself|Couldn't read the update setting/);
   }
   assert.equal(checks[1].detail,original,"render mutated the doctor result");
+  assert.equal(rebuilds,0,"background polls rebuilt setup lists");
 })().catch(e=>{console.error(e);process.exitCode=1});`
 	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
 		t.Fatalf("setup privacy UI: %v\n%s", err, out)

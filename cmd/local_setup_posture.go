@@ -44,8 +44,7 @@ const setupPostureCopy = "AceTeam agents can browse public websites on this PC. 
 
 // setupPostureFailedCopy is shown when the connect succeeded but the posture
 // could not be saved. The worker is then not offered.
-const setupPostureFailedCopy = "Connected, but Citadel could not save this PC's co-browse-only setting, so the worker was not started. " +
-	"Check that your user folder is not full or read-only, then press Retry. If it keeps failing, press Disconnect this PC."
+const setupPostureFailedCopy = "This PC is connected but its safe settings weren't saved, so it isn't available yet. Try again or disconnect."
 
 // writeSetupPosture writes the co-browse-only posture: the permissions file in
 // permissionsDir (with the SetupPosture marker that stops remote config from
