@@ -266,10 +266,14 @@ or `citadel_vX.Y.Z_windows_arm64_setup.exe` asset for your device from the
 to `%LOCALAPPDATA%\Citadel` without administrator access, adds a Start menu
 shortcut that opens `citadel local setup`, and registers a per-user uninstaller.
 The uninstaller removes the installed binary and shortcut while retaining user
-data. The setup executable is included in the signed release checksum manifest.
-If the release asset has no Authenticode signature, Windows SmartScreen may ask
-you to review the publisher warning before opening it. Verify the release
-checksum signature when downloading an unsigned setup file.
+data. It stops the background worker and removes its sign-in autostart entry.
+Installing again stops an existing worker before replacing the binary; run
+`citadel work --background` to resume it, or sign in again if autostart is on.
+The setup executable is included in the signed release checksum manifest, but
+is not Authenticode-signed. SmartScreen may warn, and Smart App Control may
+block it without a bypass. The PowerShell installer above is the default
+verified path: it checks the release signature and archive digest before
+installing. Use that path if you cannot verify a downloaded setup executable.
 
 **Option 2: Windows Package Manager (winget)**
 

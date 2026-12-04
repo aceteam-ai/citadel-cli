@@ -633,6 +633,15 @@ class ReleaseDraftTests(unittest.TestCase):
             self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign'])
         )
 
+    def test_stage_a_installer_changed_after_ci_is_refused_before_signing(self):
+        stage_a(self.fake)
+        name = release.installer_names(TAG)[0]
+        self.fake.bytes[name] = b'changed Windows installer'
+        self.fake.sync_assets()
+        with self.assertRaisesRegex(release.Refused, 'Windows installer changed after CI'):
+            self.sign()
+        self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
+
     def test_wrong_ci_identity_or_edited_receipt_stops_before_download(self):
         for field, value in [
             ('head_sha', 'b' * 40),
@@ -945,10 +954,13 @@ class ReleaseDraftTests(unittest.TestCase):
                 release.bumped_pr([pr], SHA)
 
     def test_asset_shape_bounds_and_receipt_ambiguity(self):
+        installer = release.installer_names(TAG)[0]
         for change in (
             lambda r: r['assets'].append(copy.deepcopy(r['assets'][0])),
             lambda r: r['assets'][0].update(size=release.MAX_ARCHIVE + 1),
             lambda r: r['assets'][0].update(name='../escape'),
+            lambda r: r['assets'].__setitem__(slice(None), [a for a in r['assets'] if a['name'] != installer]),
+            lambda r: r['assets'].append({'name': 'unexpected.exe', 'state': 'uploaded', 'size': 1, 'id': 99}),
             lambda r: r.update(prerelease=True),
         ):
             value = copy.deepcopy(self.fake.release)

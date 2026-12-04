@@ -10,12 +10,14 @@ the release flow produces it, how the updater checks it, and how keys rotate.
 Every published release contains these assets before it becomes immutable:
 
 - the platform archives (`citadel_<tag>_<os>_<arch>.tar.gz` / `.zip`);
-- `checksums.txt`: `sha256sum` output, one `<64 hex>  <archive name>` line per
-  archive;
+- the optional Windows setup executables for both supported architectures;
+- `checksums.txt`: `sha256sum` output, one `<64 hex>  <asset name>` line per
+  archive and setup executable;
 - `checksums.txt.sig`: a detached signature over the **exact bytes** of
   `checksums.txt`.
 
-In the primary flow, CI creates the unsigned draft with archives and checksums;
+In the primary flow, CI creates the unsigned draft with archives, setup
+executables and checksums;
 the operator attaches the signature before publication. The emergency legacy
 flow supplies all three asset kinds in its single release-create operation.
 
@@ -43,7 +45,7 @@ OpenSSL 3 by extracting `sig` (base64-decoded) into a file and running
 ## Binding to the release tag
 
 The signature alone does not say which release a `checksums.txt` belongs to.
-`releasesig.ParseChecksums` therefore requires every entry to name an archive
+`releasesig.ParseChecksums` therefore requires every entry to name an asset
 of exactly the tag being installed (`citadel_<tag>_...`), and the updater
 looks up this platform's archive by exact filename. A validly signed
 `checksums.txt` from one release cannot be presented for another: its entries
@@ -66,8 +68,10 @@ No release key is stored in GitHub or given to the CI workflow.
    four-CPU container cap. It deliberately does not use `-trimpath`: Go would
    omit the linker flags required by the updater's non-executing version parser.
    CI verifies archive consistency and each CLI's recorded main package, exact
-   version stamp and OS/architecture using that same parser, rechecks fresh main
-   and the gates, and creates an unsigned **draft** release whose tag name is
+   version stamp and OS/architecture using that same parser. Each setup
+   executable is bound to the successful CI build by its digest in the CI
+   receipt; the release verifier does not unpack its embedded binary. CI
+   rechecks fresh main and the gates, and creates an unsigned **draft** release whose tag name is
    the version and whose `target_commitish` is the exact source commit. CI
    pushes no tag (see "Where tags are created"). It never signs, publishes or
    updates Homebrew.

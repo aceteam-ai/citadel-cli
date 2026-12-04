@@ -210,7 +210,8 @@ jobs:
       - name: Optional Windows setup install and uninstall
         shell: pwsh
         run: |
-          choco install nsis --no-progress -y
+          choco install nsis --version=3.11.0 --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS install failed' }
           go build -o citadel-setup-test.exe ./cmd/citadel
           $setup = Join-Path $env:RUNNER_TEMP 'citadel-test-setup.exe'
           $source = Join-Path $PWD 'citadel-setup-test.exe'
@@ -230,11 +231,29 @@ jobs:
           if ($link.Arguments -ne 'local setup' -or $link.TargetPath -ne $installed) { throw 'Start menu command mismatch' }
           $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel'
           if (!(Test-Path $uninstallKey)) { throw 'uninstall registration missing' }
+          & $installed worker autostart enable
+          if ($LASTEXITCODE -ne 0) { throw 'worker autostart setup failed' }
+          & $installed work --background
+          if ($LASTEXITCODE -ne 0) { throw 'background worker start failed' }
+          $running = @()
+          for ($i = 0; $i -lt 20; $i++) {
+            $running = @(Get-Process -Name citadel -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
+            if ($running.Count -gt 0) { break }
+            Start-Sleep -Seconds 1
+          }
+          if ($running.Count -eq 0) { throw 'installed worker did not stay running' }
+          $runValue = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' 'CitadelWorker'
+          if (!$runValue.Contains($installed)) { throw 'worker autostart entry missing' }
+          $reinstall = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($reinstall.ExitCode -ne 0) { throw "setup over running worker failed: $($reinstall.ExitCode)" }
+          & $installed work --background
+          if ($LASTEXITCODE -ne 0) { throw 'background worker restart failed' }
           $data = Join-Path $env:LOCALAPPDATA 'Citadel\user-data-marker'
           Set-Content $data 'keep'
           $uninstall = Start-Process -FilePath (Join-Path $env:LOCALAPPDATA 'Citadel\Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "uninstall failed: $($uninstall.ExitCode)" }
           if ((Test-Path $installed) -or (Test-Path $shortcut) -or (Test-Path $uninstallKey)) { throw 'uninstall left setup files' }
+          if (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' 'CitadelWorker' -ErrorAction SilentlyContinue) { throw 'uninstall left worker autostart' }
           if (!(Test-Path $data)) { throw 'uninstall removed user data' }
           Remove-Item $data
           Remove-Item (Join-Path $env:LOCALAPPDATA 'Citadel')
@@ -244,12 +263,6 @@ jobs:
         env:
           CITADEL_REQUIRE_POWERSHELL: both
         run: python -I -B -m unittest discover -s scripts -p 'test_release_install_signature.py'
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
 
       - name: go vet (local-mode packages)
         run: go vet ./internal/platform/ ./internal/localcobrowse/ ./internal/localviewer/ ./internal/localaudit/ ./internal/cobrowsestream/ ./internal/cobrowseprofile/ ./internal/nodevault/
