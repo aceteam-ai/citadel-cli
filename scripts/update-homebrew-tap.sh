@@ -53,10 +53,14 @@ trap 'rm -rf "$WORK"' EXIT
 CHECKSUMS="${CHECKSUMS_FILE:-}"
 if [[ -n "$CHECKSUMS" ]]; then
   [[ -f "$CHECKSUMS" ]] || fatal "CHECKSUMS_FILE=$CHECKSUMS does not exist."
-  CHECKSUMS=$(cd "$(dirname "$CHECKSUMS")" && pwd)/$(basename "$CHECKSUMS")
-  SIGNATURE="${CHECKSUMS}.sig"
-  [[ -f "$SIGNATURE" ]] || fatal "The local release signature is missing."
-  info "Using local checksums: $CHECKSUMS"
+  source_checksums=$(cd "$(dirname "$CHECKSUMS")" && pwd)/$(basename "$CHECKSUMS")
+  source_signature="${source_checksums}.sig"
+  [[ -f "$source_signature" ]] || fatal "The local release signature is missing."
+  cp "$source_checksums" "$WORK/checksums.txt" || fatal "Could not copy the local release manifest."
+  cp "$source_signature" "$WORK/checksums.txt.sig" || fatal "Could not copy the local release signature."
+  CHECKSUMS="$WORK/checksums.txt"
+  SIGNATURE="$WORK/checksums.txt.sig"
+  info "Using local checksums: $source_checksums"
 else
   info "Downloading signed checksums from $SOURCE_REPO release $TAG..."
   gh release download "$TAG" --repo "$SOURCE_REPO" --pattern checksums.txt --pattern checksums.txt.sig --dir "$WORK" \

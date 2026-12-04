@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -155,3 +156,55 @@ curl() {
                     self.assertEqual(result.returncode == 0, tamper == "none", result.stderr)
                     self.assertEqual((self.install / "citadel").exists(), tamper == "none")
                     (self.install / "citadel").unlink(missing_ok=True)
+
+    @unittest.skipUnless(platform.system() == "Linux", "tap snapshot regression runs on Linux CI")
+    def test_homebrew_tap_uses_verified_manifest_snapshot(self):
+        real_go = shutil.which("go")
+        self.assertIsNotNone(real_go, "Go is required for the signed release fixture")
+        fixture = ROOT / "scripts/testdata/release_v2.260.0"
+        manifest = self.dir / "checksums.txt"
+        signature = self.dir / "checksums.txt.sig"
+        manifest.write_bytes((fixture / manifest.name).read_bytes())
+        signature.write_bytes((fixture / signature.name).read_bytes())
+        signed_lines = dict(line.split()[::-1] for line in manifest.read_text().splitlines())
+
+        tap = self.dir / "tap"
+        formula = tap / "Formula/citadel.rb"
+        formula.parent.mkdir(parents=True)
+        platforms = ("darwin_arm64", "darwin_amd64", "linux_arm64", "linux_amd64")
+        formula.write_text('version "0.0.0"\n' + "".join(
+            f'url "https://example.invalid/citadel_v#{{version}}_{plat}.tar.gz"\n'
+            'sha256 "placeholder"\n' for plat in platforms
+        ))
+
+        fake_bin = self.dir / "fake-bin"
+        fake_bin.mkdir()
+        for name, source in {
+            "go": '''#!/bin/bash
+"$CITADEL_REAL_GO" "$@" || exit $?
+sed -i "s/^[0-9a-f]\\{64\\}/$CITADEL_BAD_HASH/" "$CITADEL_TEST_MANIFEST"
+''',
+            "gh": '''#!/bin/bash
+[[ "$1" == repo && "$2" == clone ]] || exit 1
+ln -s "$CITADEL_TEST_TAP" "$4"
+''',
+            "git": '''#!/bin/bash
+[[ "$1" == diff && "$2" == --quiet ]] || exit 1
+''',
+        }.items():
+            executable = fake_bin / name
+            executable.write_text(source)
+            executable.chmod(0o755)
+
+        env = os.environ.copy()
+        env.update(PATH=f"{fake_bin}:{env['PATH']}", CITADEL_REAL_GO=real_go,
+                   CITADEL_TEST_MANIFEST=str(manifest), CITADEL_TEST_TAP=str(tap),
+                   CITADEL_BAD_HASH="0" * 64, CHECKSUMS_FILE=str(manifest))
+        result = subprocess.run(["bash", str(ROOT / "scripts/update-homebrew-tap.sh"), "2.260.0"],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("0" * 64, manifest.read_text(), "fixture did not mutate the source")
+        updated = formula.read_text()
+        for plat in platforms:
+            archive = f"citadel_v2.260.0_{plat}.tar.gz"
+            self.assertIn(f'sha256 "{signed_lines[archive]}"', updated)
