@@ -759,7 +759,10 @@ var unsafeClickEvents = map[string]bool{
 	"click": true, "auxclick": true, "mousedown": true, "mouseup": true,
 	"pointerdown": true, "pointerup": true, "touchstart": true, "touchend": true,
 	"mouseover": true, "mouseenter": true, "mousemove": true,
-	"pointerover": true, "pointermove": true, "focus": true, "focusin": true,
+	"mouseout": true, "mouseleave": true,
+	"pointerover": true, "pointerenter": true, "pointermove": true,
+	"pointerout": true, "pointerleave": true,
+	"focus": true, "focusin": true, "blur": true, "focusout": true,
 }
 
 func objectInputListenersAbsent(c cdpCaller, objectID string, depth int) bool {

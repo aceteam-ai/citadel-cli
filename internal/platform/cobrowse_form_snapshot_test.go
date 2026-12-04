@@ -68,7 +68,7 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 }
 
 func TestPageInputListenersFailClosed(t *testing.T) {
-	for _, kind := range []string{"click", "mousedown", "pointermove", "focusin"} {
+	for _, kind := range []string{"click", "mousedown", "pointermove", "mouseout", "focusin", "blur"} {
 		f := &snapshotCaller{listeners: []any{map[string]any{"type": kind}}}
 		if pageInputListenersAbsent(f) {
 			t.Fatalf("%s listener was treated as absent", kind)
