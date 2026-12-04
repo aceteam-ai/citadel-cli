@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -94,6 +95,21 @@ func TestPlatformExposureIdentityAndLifecycle(t *testing.T) {
 	if body, err := request(); err != nil || body != "example.test" {
 		t.Fatalf("same owner: %q, %v", body, err)
 	}
+	_, gatewayPortText, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayPort, err := strconv.Atoi(gatewayPortText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The relay checks its target again for each connection. If it copied to
+	// this reachable listener, the request would return example.test.
+	setProvisionedServiceGateway(gw, gatewayPort, true, "", 8080)
+	if body, err := request(); err == nil {
+		t.Fatalf("gateway-port relay returned %q", body)
+	}
+	setProvisionedServiceGateway(gw, 8443, true, "", 8080)
 	setPeer(&network.PeerIdentity{NodeName: "peer", SameOwner: true}, nil)
 	if body, err := request(); err == nil {
 		t.Fatalf("same-owner claim without a stable owner ID admitted %q", body)

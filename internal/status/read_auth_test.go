@@ -36,6 +36,7 @@ func TestStatusReadRoutesRequirePeerOrOrgToken(t *testing.T) {
 		check(path, "100.64.0.3:1234", "", false, http.StatusForbidden)
 		check(path, "192.0.2.1:1234", "", false, http.StatusForbidden)
 	}
+	// citadel status first reads /worker directly over loopback without a token.
 	check("/worker", "127.0.0.1:1234", "", false, http.StatusOK)
 	for _, header := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP"} {
 		r := httptest.NewRequest(http.MethodGet, "/worker", nil)
