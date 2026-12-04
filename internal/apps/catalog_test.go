@@ -1,6 +1,9 @@
 package apps
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func TestLookup(t *testing.T) {
 	tests := []struct {
@@ -89,5 +92,30 @@ func TestAllAppsHaveRequiredFields(t *testing.T) {
 		if len(m.Ports) == 0 {
 			t.Errorf("app %q has no port mappings", name)
 		}
+	}
+}
+
+func TestOllamaWebUIJoinsComposeNetwork(t *testing.T) {
+	m, ok := Lookup("ollama-webui")
+	if !ok {
+		t.Fatal("missing web UI")
+	}
+	if m.NetworkPeer != "citadel-ollama" || m.Env["OLLAMA_BASE_URL"] != "http://citadel-ollama:11434" {
+		t.Fatalf("web UI network configuration = %q, %q", m.NetworkPeer, m.Env["OLLAMA_BASE_URL"])
+	}
+}
+
+func TestOllamaWebUIManifestNativeDoesNotChangeComposeDefault(t *testing.T) {
+	native := OllamaWebUIManifest(true)
+	wantNativeURL := "http://host.docker.internal:11434"
+	if runtime.GOOS == "linux" {
+		wantNativeURL = "http://127.0.0.1:11434"
+	}
+	if native.NetworkPeer != "" || native.Env["OLLAMA_BASE_URL"] != wantNativeURL || native.HostNetwork != (runtime.GOOS == "linux") {
+		t.Fatalf("native web UI config = %q, %q", native.NetworkPeer, native.Env["OLLAMA_BASE_URL"])
+	}
+	compose := OllamaWebUIManifest(false)
+	if compose.NetworkPeer != "citadel-ollama" || compose.Env["OLLAMA_BASE_URL"] != "http://citadel-ollama:11434" {
+		t.Fatalf("compose web UI config = %q, %q", compose.NetworkPeer, compose.Env["OLLAMA_BASE_URL"])
 	}
 }

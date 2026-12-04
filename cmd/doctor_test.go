@@ -455,6 +455,19 @@ func TestRenderDoctorReport_NoBindExposure(t *testing.T) {
 	}
 }
 
+func TestRenderDoctorReportLegacyWebUINotice(t *testing.T) {
+	var buf bytes.Buffer
+	r := doctorReport{
+		dockerHealth: platform.DockerHealth{OK: true},
+		doctor:       healthyDoctorPayload(),
+		webUINotice:  "Managed web UI cannot reach loopback-only native Ollama; use --host-network",
+	}
+	renderDoctorReport(&buf, r)
+	if !strings.Contains(buf.String(), "APP NETWORK") || !strings.Contains(buf.String(), "--host-network") {
+		t.Fatalf("legacy web UI notice missing: %s", buf.String())
+	}
+}
+
 func TestRenderDoctorReport_EphemeralServiceExecWarns(t *testing.T) {
 	var buf bytes.Buffer
 	r := doctorReport{

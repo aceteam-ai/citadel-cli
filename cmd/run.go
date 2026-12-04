@@ -2,6 +2,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -130,6 +131,9 @@ func runAllServices() {
 			}
 		}
 		fmt.Printf("   ✅ Service %s is up.\n", service.Name)
+		if service.Name == "ollama" && resolveNodeDirOverride() == "" {
+			reconcileInstalledWebUI(context.Background())
+		}
 	}
 
 	fmt.Println("\n🎉 All services are running.")
@@ -181,6 +185,9 @@ func runSingleService(serviceName string) {
 	if err := runSingleServiceApply(configDir, serviceName, func(name, path string) error { return startService(name, path) }); err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Failed to start service '%s': %v\n", serviceName, err)
 		os.Exit(1)
+	}
+	if serviceName == "ollama" && resolveNodeDirOverride() == "" {
+		reconcileInstalledWebUI(context.Background())
 	}
 
 	if detachRun {

@@ -679,9 +679,11 @@ func runWork(cmd *cobra.Command, args []string) {
 		// Skip service startup entirely.
 	case workWaitServices:
 		recordStartedServices(startManagedServices(ctx))
+		reconcileInstalledWebUI(ctx)
 	default:
 		go func() {
 			recordStartedServices(startManagedServices(ctx))
+			reconcileInstalledWebUI(ctx)
 		}()
 	}
 

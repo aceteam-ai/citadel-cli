@@ -488,12 +488,6 @@ var bindHatchLiteralHostPortEngines = map[string]struct {
 // copies are the citadel-services catalog modules (services/claudecode,
 // services/hermes), per this repo's CLAUDE.md.
 var nonLoopbackServiceMapAllowlist = map[string]string{
-	"ollama": "aceteam-ai/citadel-cli#1023: bind hatch DEFAULTS to all-interfaces " +
-		"(${CITADEL_OLLAMA_BIND:-0.0.0.0}) because internal/apps/catalog.go sets " +
-		"OLLAMA_BASE_URL=http://host.docker.internal:11434 for a catalog app; a container reaching " +
-		"the host via host.docker.internal lands on the docker0 bridge gateway, not 127.0.0.1, so a " +
-		"loopback-only default would break that consumer. An operator can tighten it with " +
-		"`bind: loopback` (CITADEL_OLLAMA_BIND=127.0.0.1); doctor/status flag the default as LAN-exposed.",
 	// extraction/diffusers/transcribe moved to a loopback default in the
 	// aceteam-ai/citadel-cli#1060 sweep (bind hatch), so they are no longer
 	// non-loopback and hit the loopbackOnly early-return in TestServiceMapBindSweep.
@@ -516,7 +510,7 @@ func TestServiceMapBindSweep(t *testing.T) {
 			// Resolve the DEFAULT bind (empty env) through the single authority
 			// ComposePublishesLoopbackOnly so the #1023 two-substitution form
 			// ${CITADEL_<SVC>_BIND:-127.0.0.1} reads as loopback-by-default and
-			// ollama's ${...:-0.0.0.0} reads as all-interfaces-by-default.
+			// ollama now also defaults to loopback.
 			loopbackOnly, hasHostPublish := ComposePublishesLoopbackOnly(content, nil)
 			if !hasHostPublish {
 				return // nothing published on the host; nothing to check

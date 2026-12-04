@@ -54,7 +54,7 @@ type Service struct {
 	// defaults to all-interfaces). "all" (or "0.0.0.0") opts the engine into an
 	// all-interfaces (0.0.0.0) host publish; "loopback" (or "127.0.0.1") pins it
 	// to localhost-only. Empty/absent => the compose default applies (loopback for
-	// the 5 engines, all-interfaces for ollama). Only services.BindEnvVarName
+	// all engines, including ollama). Only services.BindEnvVarName
 	// hatch-capable engines honor it; it is injected as CITADEL_<SVC>_BIND at
 	// `docker compose up` via services.BindEnv. See services/bind.go.
 	Bind string `yaml:"bind,omitempty"`
