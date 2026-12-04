@@ -58,18 +58,32 @@ func TestGatewayStatusReadIdentity(t *testing.T) {
 	}
 }
 
-// All proxy read routes use the same gate; forwarding headers are never identity.
+// All proxy read routes use the same gate. A forwarded loopback request must
+// prove its identity through a verified peer or a valid org token.
 func TestGatewayStatusReadPathsFailClosed(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer upstream.Close()
 	gw := NewServer(Config{})
+	gw.SetMeshResolver(&borrowAuthResolver{id: &MeshPeerIdentity{LoginName: "other@example.invalid", StableID: "peer-2", OwnerID: "owner-2"}})
+	gw.SetStatusReadTokenValidator(statusReadTokenStub{}, "org-test")
 	for _, path := range []string{"/status", "/worker", "/services", "/resources", "/services/list"} {
-		gw.registerProxy(path, &Upstream{Address: "127.0.0.1:1"})
-		r := httptest.NewRequest(http.MethodGet, path, nil)
-		r.RemoteAddr = "100.64.0.4:1234"
-		r.Header.Set("X-Forwarded-For", "127.0.0.1")
-		rec := httptest.NewRecorder()
-		gw.BuildHandler().ServeHTTP(rec, r)
-		if rec.Code != http.StatusForbidden {
-			t.Errorf("%s status %d, want 403", path, rec.Code)
+		gw.registerProxy(path, &Upstream{Address: upstream.Listener.Addr().String()})
+		for _, header := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP"} {
+			for _, token := range []string{"", "valid-token"} {
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.RemoteAddr = "127.0.0.1:1234"
+				r.Header.Add(header, "")
+				want := http.StatusForbidden
+				if token != "" {
+					r.Header.Set("Authorization", "Bearer "+token)
+					want = http.StatusOK
+				}
+				rec := httptest.NewRecorder()
+				gw.BuildHandler().ServeHTTP(rec, r)
+				if rec.Code != want {
+					t.Errorf("%s %s token=%v: status %d, want %d", path, header, token != "", rec.Code, want)
+				}
+			}
 		}
 	}
 }

@@ -65,7 +65,9 @@ func (s *Server) agentMovedToControl(_ http.HandlerFunc) http.HandlerFunc {
 
 // requireStatusRead keeps loopback CLI reads available. Other connections need
 // a verified peer or a token for this organization. Forwarding headers never
-// grant peer identity on the direct mesh listener.
+// grant peer identity on the direct mesh listener. The gateway's proxy hop
+// forwards status reads over loopback with X-Forwarded-For after its own gate,
+// so this listener must continue to admit loopback with that header.
 func (s *Server) requireStatusRead(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if ip, ok := addrIP(r.RemoteAddr); ok && ip.IsLoopback() {
