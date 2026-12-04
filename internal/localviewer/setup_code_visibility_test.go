@@ -20,7 +20,7 @@ const vm = require("node:vm");
 const elements = new Map(), timers = new Map(), events = [], posts = [];
 const element = id => {
   if (!elements.has(id)) elements.set(id, {textContent:"", hidden:true, disabled:false,
-    replaceChildren(){}, removeAttribute(){}, appendChild(){}, dataset:{},
+    replaceChildren(){}, removeAttribute(){}, setAttribute(){}, appendChild(){}, dataset:{},
     showModal(){}, close(){},
     scrollIntoView(options){
       assert.equal(id,"enroll-code"); assert.equal(this.hidden,false);

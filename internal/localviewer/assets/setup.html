@@ -20,7 +20,7 @@
 <div class="page">
   <header class="status-header">
     <div class="brand"><svg class="icon"><use href="#i-shield"></use></svg><strong>Citadel</strong><span id="status-pill" class="pill">Local mode</span></div>
-    <div class="status-line" role="status"><h1 id="status-title">Ready</h1><p id="status-summary">Your agent apps can use Citadel to browse the web for you. Everything stays on this computer.</p></div>
+    <div class="status-line" role="status"><h1 id="status-title">Loading</h1><p id="status-summary">Checking this PC's setup state.</p></div>
     <button id="status-action" class="primary" hidden></button>
   </header>
   <main>
@@ -36,7 +36,7 @@
         <details><summary>What connecting does</summary><ul><li>Registers this PC to the AceTeam account you approve on its website.</li><li>AceTeam agents can browse public websites. Files and commands stay off unless you turn them on.</li><li>Your cookies and saved logins stay on this PC.</li><li>You can disconnect at any time.</li></ul></details>
         <button id="enroll-start">Connect to AceTeam...</button><button id="enroll-cancel" hidden>Cancel</button><button id="enroll-how" hidden>Show how</button><p id="enroll-message" role="status"></p>
         <div id="enroll-code" hidden><p>Enter this code on the AceTeam page: <strong id="enroll-user-code" class="user-code"></strong></p><p><a id="enroll-link" target="_blank" rel="noopener noreferrer">Open AceTeam page</a></p><details><summary>Use your phone instead</summary><img id="enroll-qr" alt="QR code of the AceTeam approval page" width="180" height="180" hidden></details></div>
-        <p id="enroll-done" hidden></p><p id="enroll-posture" hidden></p>
+        <p id="enroll-done" hidden></p><p id="enroll-posture" hidden></p><p id="enroll-posture-failure" class="refused" hidden></p>
         <p id="posture-retry-row" hidden><button id="posture-retry">Try again</button> <span id="posture-retry-message" role="status"></span></p>
         <div id="worker" hidden><button id="worker-start" class="primary">Make available</button><ul id="worker-steps" class="rows"></ul><p id="worker-message" role="status"></p></div>
         <div id="disconnect" hidden><button id="disconnect-start" class="quiet">Disconnect...</button><ul id="disconnect-steps" class="rows"></ul><p id="disconnect-message" role="status"></p></div>
@@ -59,7 +59,7 @@
       <section class="card"><h2>Permission details</h2><p id="node-perms-posture"></p></section>
       <section class="card" id="advanced-enroll" hidden><h2>Advanced connection</h2><p>An administrator can connect this PC in a terminal:</p><code>citadel enroll</code> <button id="copy-enroll">Copy command</button></section>
       <section class="card" id="advanced-passcode" hidden><h2>Command passcode</h2><p>Set a node passcode before allowing commands:</p><code>citadel passcode set</code> <button id="copy-passcode">Copy command</button></section>
-      <section class="card"><h2>Linux service</h2><p>On Linux, a service can keep Citadel available:</p><code>citadel service install</code> <button id="copy-service">Copy command</button></section>
+      <section class="card" id="linux-service" hidden><h2>Linux service</h2><p>On Linux, a service can keep Citadel available:</p><code>citadel service install</code> <button id="copy-service">Copy command</button></section>
       <section class="card"><h2>Using another app?</h2><p>Paste this into its MCP settings. It starts Citadel's local tools only.</p><textarea id="generic" readonly rows="8" spellcheck="false" aria-label="Generic MCP entry"></textarea><button id="copy">Copy</button></section>
     </div>
   </main>

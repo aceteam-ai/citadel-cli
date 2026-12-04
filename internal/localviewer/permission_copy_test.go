@@ -47,7 +47,7 @@ const elements = new Map();
 const element = id => {
   if (!elements.has(id)) elements.set(id, {
     textContent: "", hidden: true, checked: false, disabled: false, dataset: {},
-    appendChild() {}, replaceChildren() {}, removeAttribute() {},
+    appendChild() {}, replaceChildren() {}, removeAttribute() {}, setAttribute() {},
     showModal() {}, close() {}, focus() {},
     set innerHTML(v) { throw Error("unexpected HTML rendering"); }
   });

@@ -24,6 +24,7 @@
   function ask(title, body, confirm, path) {
     const dialog = $("setup-dialog");
     if (!dialog?.showModal) return Promise.resolve(false);
+    dialog.setAttribute("aria-describedby", "dialog-body");
     setText("dialog-title", title);
     setText("dialog-body", body);
     $("dialog-confirm").textContent = confirm;
@@ -75,7 +76,7 @@
     "Test launch": ["The browser didn't start in the background.", "Run the check again"],
     "Viewer port": ["Security software is blocking Citadel's local connection.", "Show details"],
     "Audit log": ["The activity log failed its integrity check.", "Show details"],
-    "Self-update": ["Citadel can't update itself.", "Show how to fix"],
+    "Self-update": ["Citadel can't update itself.", "Show check"],
   };
   const rowCache = new Map();
   let lastChecks = [];
@@ -118,22 +119,27 @@
     }
   }
 
+  let homeFocus = null;
   function showDetails(target) {
+    homeFocus = document.activeElement;
     $("home-view").hidden = true;
     $("details-view").hidden = false;
     if (target) target.scrollIntoView({ block: "start" });
+    $("details-back").focus({ preventScroll: true });
   }
 
   function updateStatus() {
     const connected = permissionsAvailable || enrollState.stage === "connected" || enrollState.stage === "already";
     const checks = lastChecks.filter(c => c.status === "FAIL" && c.what !== "Harness" &&
       (connected || !["Autostart", "Worker", "Worker log"].includes(c.what)));
+    if (enrollState.posture_retry) checks.push({ what: "Posture", message: enrollState.posture });
     const apps = (lastState?.apps || []).filter(a => a.state !== "not_found");
     const active = !!ACTIVE[enrollState.stage];
     let title = "Ready", summary = "Your agent apps can use Citadel to browse the web for you. Everything stays on this computer.";
     let pill = connected ? "Connected to AceTeam" : "Local mode";
     let action = null;
     if (serverLost) { title = "This page is no longer connected"; summary = "Close this tab and open Citadel again."; }
+    else if (!lastState) { title = "Loading"; summary = "Checking this PC's setup state."; }
     else if (checks.length) { title = "Needs attention"; summary = checks.length + (checks.length === 1 ? " thing needs a look." : " things need a look."); action = ["Show details", () => showDetails($("checks"))]; }
     else if (active) { title = "Connecting to AceTeam"; summary = "Enter the code on the AceTeam page to finish."; }
     else if (!connected && apps.length && !apps.some(a => a.state === "connected")) {
@@ -150,14 +156,16 @@
     $("disconnect").hidden = !connected;
     $("attention").hidden = !checks.length;
     syncRows("attention-list", checks, c => c.what, (row, c) => {
-      const [message, label] = ATTENTION[c.what] || ["A Citadel check needs attention.", "Show details"];
+      const [message, label] = c.what === "Posture" ? [c.message || "The connection settings could not be saved.", "Try again"] :
+        ATTENTION[c.what] || ["A Citadel check needs attention.", "Show details"];
       if (!row._message) {
         row._message = document.createElement("span"); row.appendChild(row._message);
         row._button = document.createElement("button"); row.appendChild(row._button);
       }
       setNodeText(row._message, message + " ");
       setNodeText(row._button, label);
-      row._button.onclick = c.what === "Test launch" ? () => $("full-check").click() : () => showDetails($("checks"));
+      row._button.onclick = c.what === "Posture" ? () => $("posture-retry").click() :
+        c.what === "Test launch" ? () => $("full-check").click() : () => showDetails($("checks"));
     });
   }
 
@@ -206,7 +214,7 @@
     try {
       const res = await api("POST", "/api/setup/connect/" + encodeURIComponent(app.name), { confirm: true, path: app.path });
       setText("connect-result", res.outcome === "already" ? app.title + " was already connected." :
-        res.outcome === "declined" ? app.title + " already has a different Citadel entry. See Details for how to replace it." :
+        res.outcome === "declined" ? (res.message || app.title + " already has a different Citadel entry. Check its settings file before replacing it.") :
           "Connected. Restart " + app.title + ", then ask it to browse a site.");
       await load();
     } catch (e) {
@@ -242,6 +250,8 @@
       renderSessions(st);
       $("generic").value = st.generic_entry || "";
       $("setup-updates").hidden = !st.auto_update;
+      $("linux-service").hidden = !/Linux/i.test((typeof navigator === "undefined" ? "" :
+        navigator.userAgentData?.platform || navigator.platform || ""));
       if (st.auto_update) {
         setText("setup-updates-state", !st.auto_update.available ? "This copy can't update itself." :
           typeof st.auto_update.enabled !== "boolean" ? "Couldn't read the update setting." :
@@ -276,7 +286,11 @@
   $("copy-passcode").onclick = () => navigator.clipboard.writeText("citadel passcode set");
   $("copy-service").onclick = () => navigator.clipboard.writeText("citadel service install");
   $("enroll-how").onclick = () => showDetails($("advanced-enroll"));
-  $("details-back").onclick = () => { $("details-view").hidden = true; $("home-view").hidden = false; };
+  $("details-back").onclick = () => {
+    $("details-view").hidden = true;
+    $("home-view").hidden = false;
+    if (homeFocus?.focus) homeFocus.focus({ preventScroll: true });
+  };
   $("open-viewer").onclick = async () => {
     try { await api("POST", "/api/setup/open-viewer", {}); $("viewer-result").textContent = "Opened the viewer in a new tab."; }
     catch (e) { $("viewer-result").textContent = e.message; }
@@ -350,7 +364,9 @@
       const org = st.org_name ? " in " + st.org_name : "";
       setNodeText(done, st.stage === "connected" ? "Connected: " + node + org + "." : node + " is already connected" + org + ".");
     }
-    $("enroll-posture").hidden = true;
+    $("enroll-posture").hidden = st.stage !== "connected" && st.stage !== "already";
+    $("enroll-posture-failure").hidden = !st.posture_retry;
+    setText("enroll-posture-failure", st.posture_retry ? st.posture || "The connection settings could not be saved." : "");
     // Enrollment state keeps the initial receipt. Permission polling and human
     // changes update this summary; don't restore the receipt's stale denials.
     $("enroll-posture").textContent = $("node-perms-posture").textContent ||
@@ -379,14 +395,15 @@
 
   function renderSteps(listId, msgId, res) {
     syncRows(listId, res.steps || [], s => s.name, (row, s) => {
-      const copy = s.status === "failed" ? "Try again or show details." : s.status === "ok" ? "Done." : "Not needed.";
+      const copy = s.message || (s.status === "failed" ? "This step failed." :
+        s.status === "skipped" ? "Skipped." : "Done.");
       const value = s.name + ": " + copy;
       if (row.textContent !== value) row.textContent = value;
       row.className = s.status === "failed" ? "danger" : "";
     });
-    $(msgId).textContent = res.ok ? (listId === "disconnect-steps" ? "Disconnected. Local mode keeps working." :
+    $(msgId).textContent = res.message || (res.ok ? (listId === "disconnect-steps" ? "Disconnected. Local mode keeps working." :
       listId === "setup-updates-steps" ? "Automatic updates are off." :
-        "This PC is available. AceTeam agents can browse public websites on it.") : "Not every step finished. Show steps for details.";
+        "This PC is available. AceTeam agents can browse public websites on it.") : "Not every step finished. Review the steps below.");
     $(msgId).className = res.ok ? "" : "refused";
   }
 

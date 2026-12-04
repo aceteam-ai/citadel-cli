@@ -96,6 +96,8 @@
     const dialog = document.createElement("dialog");
     if (!dialog.showModal) return false;
     const heading = document.createElement("h2"); heading.textContent = title;
+    heading.id = "viewer-command-dialog-title";
+    dialog.setAttribute("aria-labelledby", heading.id);
     const text = document.createElement("p"); text.textContent = copy;
     const cancel = document.createElement("button"); cancel.textContent = "Cancel";
     const allow = document.createElement("button"); allow.textContent = "Allow commands";
