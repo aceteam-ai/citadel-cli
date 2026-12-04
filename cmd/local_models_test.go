@@ -21,7 +21,6 @@ func TestLocalModelsRunCommandIsRegistered(t *testing.T) {
 		t.Fatalf("local models run resolved to %v, %v", command, err)
 	}
 }
-
 func TestLocalModelsEngineRootRejectsRelativeConfigDirectory(t *testing.T) {
 	for _, dir := range []string{"", "relative", filepath.Join("relative", "Citadel")} {
 		if root, err := localEngineRoot(dir); err == nil {
@@ -31,5 +30,12 @@ func TestLocalModelsEngineRootRejectsRelativeConfigDirectory(t *testing.T) {
 	want := filepath.Join(t.TempDir(), "engines", "llama.cpp")
 	if got, err := localEngineRoot(filepath.Dir(filepath.Dir(want))); err != nil || got != want {
 		t.Fatalf("absolute engine root = %q, %v; want %q", got, err, want)
+	}
+}
+
+func TestLocalModelsPullCommandIsRegistered(t *testing.T) {
+	command, _, err := rootCmd.Find([]string{"local", "models", "pull", "example/model-GGUF", "Q4_K_M"})
+	if err != nil || command != localModelsPullCmd {
+		t.Fatalf("local models pull resolved to %v, %v", command, err)
 	}
 }

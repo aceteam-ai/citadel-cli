@@ -24,19 +24,48 @@ func ParseHFModelRef(input string) (HFModelRef, error) {
 	if input == "" {
 		return HFModelRef{}, fmt.Errorf("model repository is required")
 	}
+	revision := "main"
 	if strings.Contains(input, "://") {
 		u, err := url.Parse(input)
 		if err != nil || u.Scheme != "https" || u.Host != "huggingface.co" ||
-			u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			u.User != nil || u.Fragment != "" {
 			return HFModelRef{}, fmt.Errorf("model link must be a Hugging Face repository URL")
 		}
-		input = strings.Trim(u.Path, "/")
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) >= 5 && (parts[2] == "blob" || parts[2] == "resolve") {
+			if u.RawQuery != "" && u.RawQuery != "download=true" {
+				return HFModelRef{}, fmt.Errorf("unsupported model file link query")
+			}
+			revision = parts[3]
+			if !safeHFRevision(revision) {
+				return HFModelRef{}, fmt.Errorf("model file link needs main or a commit revision")
+			}
+			for _, part := range parts[4:] {
+				if !safeHFSegment(part) {
+					return HFModelRef{}, fmt.Errorf("unsafe model file link")
+				}
+			}
+			input = parts[0] + "/" + parts[1]
+		} else {
+			if u.RawQuery != "" {
+				return HFModelRef{}, fmt.Errorf("unsupported model repository query")
+			}
+			input = strings.Trim(u.Path, "/")
+		}
 	}
 	parts := strings.Split(input, "/")
 	if len(parts) != 2 || !safeHFSegment(parts[0]) || !safeHFSegment(parts[1]) {
 		return HFModelRef{}, fmt.Errorf("model link must identify one org/repository")
 	}
-	return HFModelRef{Repo: strings.Join(parts, "/"), Revision: "main"}, nil
+	return HFModelRef{Repo: strings.Join(parts, "/"), Revision: revision}, nil
+}
+
+func safeHFRevision(value string) bool {
+	if value == "main" {
+		return true
+	}
+	digest, err := hex.DecodeString(value)
+	return err == nil && len(digest) == 20
 }
 
 func safeHFSegment(value string) bool {
@@ -83,10 +112,20 @@ func SelectGGUFFiles(entries []HFFile, quant string) ([]HFFile, error) {
 	if len(selected) == 0 {
 		return nil, fmt.Errorf("no GGUF files match quantization %q", quant)
 	}
-	if len(projectors) == 1 {
-		selected = append(selected, projectors[0])
-	} else if len(projectors) > 1 {
-		return nil, fmt.Errorf("repository has multiple projectors; choose a specific file")
+	if len(projectors) > 0 {
+		choice := projectors
+		if len(projectors) > 1 {
+			choice = nil
+			for _, projector := range projectors {
+				if strings.EqualFold(path.Base(projector.Path), "mmproj-F16.gguf") {
+					choice = append(choice, projector)
+				}
+			}
+		}
+		if len(choice) != 1 {
+			return nil, fmt.Errorf("repository has ambiguous projectors")
+		}
+		selected = append(selected, choice[0])
 	}
 	if len(selected) > 256 {
 		return nil, fmt.Errorf("too many GGUF files selected")

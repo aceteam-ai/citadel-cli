@@ -7,16 +7,19 @@ import (
 
 func TestParseHFModelRef(t *testing.T) {
 	for _, tc := range []struct {
-		input string
-		repo  string
+		input    string
+		repo     string
+		revision string
 	}{
 		{input: "example/model-GGUF", repo: "example/model-GGUF"},
 		{input: "https://huggingface.co/example/model-GGUF", repo: "example/model-GGUF"},
 		{input: "https://huggingface.co/example/model-GGUF/", repo: "example/model-GGUF"},
+		{input: "https://huggingface.co/example/model-GGUF/blob/main/model-Q4_K_M.gguf", repo: "example/model-GGUF"},
+		{input: "https://huggingface.co/example/model-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.gguf?download=true", repo: "example/model-GGUF", revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 		{input: "https://huggingface.co.evil.test/example/model-GGUF"},
 		{input: "http://huggingface.co/example/model-GGUF"},
 		{input: "https://user@huggingface.co/example/model-GGUF"},
-		{input: "https://huggingface.co/example/model-GGUF/resolve/main/file.gguf"},
+		{input: "https://huggingface.co/example/model-GGUF/resolve/main/../file.gguf"},
 		{input: "example/../model-GGUF"},
 		{input: "example/model-GGUF?revision=main"},
 	} {
@@ -27,7 +30,11 @@ func TestParseHFModelRef(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || got.Repo != tc.repo || got.Revision != "main" {
+		wantRevision := tc.revision
+		if wantRevision == "" {
+			wantRevision = "main"
+		}
+		if err != nil || got.Repo != tc.repo || got.Revision != wantRevision {
 			t.Errorf("ParseHFModelRef(%q) = %+v, %v", tc.input, got, err)
 		}
 	}
@@ -40,6 +47,7 @@ func TestSelectGGUFFilesIncludesShardsAndUniqueProjector(t *testing.T) {
 		{Path: "Qwen-UD-Q4_K_M-00001-of-00002.gguf", Size: 20, SHA256: digest},
 		{Path: "Qwen-UD-Q4_K_M_L.gguf", Size: 30, SHA256: digest},
 		{Path: "mmproj-F16.gguf", Size: 5, SHA256: digest},
+		{Path: "mmproj-F32.gguf", Size: 10, SHA256: digest},
 	}
 	got, err := SelectGGUFFiles(entries, "UD-Q4_K_M")
 	if err != nil || len(got) != 3 {
