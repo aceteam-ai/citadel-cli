@@ -22,10 +22,12 @@ import (
 
 // These seams keep tests off the live mesh and the machine's node config.
 var (
-	platformListenVPN = network.ListenVPN
-	platformWhoIsPeer = network.WhoIsPeer
-	platformConfigDir = network.GetNodeConfigDir
-	platformMode      = func() network.BackendMode {
+	platformListenVPN      = network.ListenVPN
+	platformWhoIsPeer      = network.WhoIsPeer
+	platformConfigDir      = network.GetNodeConfigDir
+	platformInterfaceAddrs = net.InterfaceAddrs
+	platformDialTimeout    = net.DialTimeout
+	platformMode           = func() network.BackendMode {
 		if s := network.Global(); s != nil {
 			return s.Mode()
 		}
@@ -73,36 +75,76 @@ func platformTarget(port int, override string) (string, error) {
 		return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), nil
 	}
 	addr, err := netip.ParseAddrPort(override)
-	if err != nil || addr.Port() == 0 || !(addr.Addr().IsLoopback() || addr.Addr().IsPrivate()) {
+	if err != nil || addr.Port() == 0 {
 		return "", fmt.Errorf("forward_target must be a loopback or private IP:port")
 	}
-	if (addr.Addr().IsLoopback() || addr.Addr().IsUnspecified()) && ownServerPort(int(addr.Port())) {
-		return "", errOwnServerTarget
+	if ownServerPort(int(addr.Port())) {
+		local, err := platformLocalAddress(addr.Addr())
+		if err != nil {
+			return "", fmt.Errorf("check local exposure target: %w", err)
+		}
+		if local {
+			return "", errOwnServerTarget
+		}
+	}
+	if !(addr.Addr().IsLoopback() || addr.Addr().IsPrivate()) {
+		return "", fmt.Errorf("forward_target must be a loopback or private IP:port")
 	}
 	return addr.String(), nil
 }
 
+// A target on any node interface can reach a LAN-bound or mesh-bound listener.
+// If interface enumeration fails, an own-port target cannot be proven remote.
+func platformLocalAddress(addr netip.Addr) (bool, error) {
+	if addr.IsLoopback() || addr.IsUnspecified() {
+		return true, nil
+	}
+	addrs, err := platformInterfaceAddrs()
+	if err != nil {
+		return false, err
+	}
+	addr = addr.WithZone("").Unmap()
+	for _, interfaceAddr := range addrs {
+		var ip net.IP
+		switch value := interfaceAddr.(type) {
+		case *net.IPNet:
+			ip = value.IP
+		case *net.IPAddr:
+			ip = value.IP
+		}
+		if local, ok := netip.AddrFromSlice(ip); ok && local.Unmap() == addr {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 var errOwnServerTarget = errors.New("exposure target is this node's own status, control, or gateway port")
 
-// ownServerPort reports whether a loopback target would reach this node's own
-// status, mTLS control, or gateway listener. Prefer the live gateway's exact
-// port. During startup restore, before the live reference is published, check
-// both command port settings so an old exposure cannot be reinstalled as a
-// loop to the newly configured gateway.
+// ownServerPort reports whether a target on this node would reach its status,
+// mTLS control, or gateway listener. The live work gateway provides exact ports.
+// Before it is published, use only the running command's configured ports.
+var ownServerCommand string
+
 func ownServerPort(port int) bool {
 	if port < 1 || port > 65535 {
 		return false
 	}
-	if port == resolveControlPort() ||
-		workStatusPort > 0 && port == workStatusPort ||
-		serveStatusPort > 0 && port == serveStatusPort {
+	if port == resolveControlPort() {
 		return true
 	}
 	if ref := getProvisionedServiceGateway(); ref != nil {
-		return ref.port > 0 && port == ref.port
+		return ref.port > 0 && port == ref.port || ref.statusPort > 0 && port == ref.statusPort
 	}
-	return workGatewayPort > 0 && port == workGatewayPort ||
-		servePort > 0 && port == servePort
+	switch ownServerCommand {
+	case "work":
+		return workStatusPort > 0 && port == workStatusPort ||
+			workGateway && workGatewayPort > 0 && port == workGatewayPort
+	case "serve":
+		return serveStatusPort > 0 && port == serveStatusPort ||
+			servePort > 0 && port == servePort
+	}
+	return false
 }
 
 // resolveControlPort owns the mTLS control listener's port: the
@@ -272,7 +314,7 @@ func (p *platformExposure) forward(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	upstream, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	upstream, err := platformDialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		return
 	}

@@ -367,6 +367,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 const workSessionMode = nodesession.Worker
 
 func runWork(cmd *cobra.Command, args []string) {
+	ownServerCommand = "work"
 	if storageProfileActive() {
 		if err := runStorageWork(cmd); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)

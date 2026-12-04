@@ -90,6 +90,7 @@ tsnet.ListenTLS for automatic public certs.`,
 }
 
 func runServe(cmd *cobra.Command, args []string) error {
+	ownServerCommand = "serve"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

@@ -12,10 +12,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
@@ -23,6 +26,7 @@ func platformTestSeams(t *testing.T, who func(context.Context, string) (*network
 	t.Helper()
 	dir := t.TempDir()
 	origListen, origWho, origDir, origMode := platformListenVPN, platformWhoIsPeer, platformConfigDir, platformMode
+	origAddrs, origDial := platformInterfaceAddrs, platformDialTimeout
 	var listener net.Listener
 	platformListenVPN = func(_, _ string) (net.Listener, string, error) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -32,11 +36,13 @@ func platformTestSeams(t *testing.T, who func(context.Context, string) (*network
 	platformWhoIsPeer = who
 	platformConfigDir = func() string { return dir }
 	platformMode = func() network.BackendMode { return network.ModeUserspace }
+	platformInterfaceAddrs = func() ([]net.Addr, error) { return nil, nil }
 	t.Cleanup(func() {
 		for name := range platformExposures {
 			stopPlatformExposure(name)
 		}
 		platformListenVPN, platformWhoIsPeer, platformConfigDir, platformMode = origListen, origWho, origDir, origMode
+		platformInterfaceAddrs, platformDialTimeout = origAddrs, origDial
 	})
 	return &listener
 }
@@ -105,11 +111,12 @@ func TestPlatformExposureIdentityAndLifecycle(t *testing.T) {
 	}
 	// The relay checks its target again for each connection. If it copied to
 	// this reachable listener, the request would return example.test.
+	previousGateway := getProvisionedServiceGateway()
 	setProvisionedServiceGateway(gw, gatewayPort, true, "", 8080)
 	if body, err := request(); err == nil {
 		t.Fatalf("gateway-port relay returned %q", body)
 	}
-	setProvisionedServiceGateway(gw, 8443, true, "", 8080)
+	setProvisionedServiceGateway(previousGateway.gw, previousGateway.port, previousGateway.useTLS, previousGateway.certPath, previousGateway.statusPort)
 	setPeer(&network.PeerIdentity{NodeName: "peer", SameOwner: true}, nil)
 	if body, err := request(); err == nil {
 		t.Fatalf("same-owner claim without a stable owner ID admitted %q", body)
@@ -226,7 +233,7 @@ func TestPlatformTargetRefusesOwnServerPorts(t *testing.T) {
 			t.Errorf("platformTarget(%d, %q) must be refused", c.port, c.override)
 		}
 	}
-	// An unrelated loopback port and a private address on the same port number
+	// An unrelated loopback port and a different private host on an own port
 	// stay allowed.
 	if _, err := platformTarget(9000, "127.0.0.1:9001"); err != nil {
 		t.Errorf("unrelated loopback port refused: %v", err)
@@ -239,18 +246,126 @@ func TestPlatformTargetRefusesOwnServerPorts(t *testing.T) {
 	}
 }
 
+func TestPlatformExposureRefusesLocalInterfaceOwnPorts(t *testing.T) {
+	gw := setupExposeOpsTest(t)
+	listener := platformTestSeams(t, func(context.Context, string) (*network.PeerIdentity, error) {
+		return &network.PeerIdentity{OwnerID: "userid:7", SameOwner: true}, nil
+	})
+	setProvisionedServiceGateway(gw, 19443, true, "", 18080)
+	t.Setenv("CITADEL_CONTROL_PORT", "18444")
+	platformInterfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("10.23.0.5"), Mask: net.CIDRMask(24, 32)},
+			&net.IPNet{IP: net.ParseIP("100.64.0.9"), Mask: net.CIDRMask(32, 32)},
+			&net.IPNet{IP: net.ParseIP("fd00::9"), Mask: net.CIDRMask(64, 128)},
+		}, nil
+	}
+	for _, target := range []string{
+		"10.23.0.5:18080", "100.64.0.9:19443", "[fd00::9]:18444",
+		"[::ffff:10.23.0.5]:18080", "0.0.0.0:18080", "[::]:19443",
+	} {
+		if _, err := platformTarget(9000, target); !errors.Is(err, errOwnServerTarget) {
+			t.Errorf("target %q: error = %v, want own-server refusal", target, err)
+		}
+	}
+	if target, err := platformTarget(9000, "10.23.0.6:18080"); err != nil || target != "10.23.0.6:18080" {
+		t.Errorf("other private host: target = %q, error = %v", target, err)
+	}
+	platformInterfaceAddrs = func() ([]net.Addr, error) { return nil, errors.New("interfaces unavailable") }
+	if _, err := platformTarget(9000, "10.23.0.6:18080"); err == nil {
+		t.Error("own-port target admitted without an interface list")
+	}
+	platformInterfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("10.23.0.5"), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+
+	for _, tc := range []struct{ name, target string }{
+		{"private-status", "10.23.0.5:18080"},
+		{"private-gateway", "10.23.0.5:19443"},
+		{"private-control", "10.23.0.5:18444"},
+	} {
+		_, err := (liveExposeOps{}).Expose(context.Background(), worker.ExposeRequest{
+			Name: tc.name, Port: 9000, Visibility: "platform", ForwardTarget: tc.target,
+		})
+		if !errors.Is(err, errOwnServerTarget) {
+			t.Errorf("create %s: error = %v", tc.name, err)
+		}
+		if got := config.ExposeEpochHighWater(platform.ConfigDir(), tc.name); got != 0 {
+			t.Errorf("create %s advanced epoch to %d", tc.name, got)
+		}
+		if platformExposures[tc.name] != nil || config.FindExposure(platform.ConfigDir(), tc.name) != nil {
+			t.Errorf("create %s installed an own-port exposure", tc.name)
+		}
+	}
+	if err := config.SaveExposure(platform.ConfigDir(), config.ExposureRecord{
+		Name: "restored-local", Port: 9001, Visibility: "platform", ForwardTarget: "10.23.0.5:18080", TokenEpoch: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restoreExposures(gw)
+	if platformExposures["restored-local"] != nil {
+		t.Error("persisted local-interface target started a relay")
+	}
+
+	// A remote target that later becomes local is checked again for each connection.
+	_, err := (liveExposeOps{}).Expose(context.Background(), worker.ExposeRequest{
+		Name: "relay", Port: 9002, Visibility: "platform", ForwardTarget: "10.23.0.6:18080",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	platformInterfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("10.23.0.6"), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+	var dials atomic.Int32
+	platformDialTimeout = func(_, _ string, _ time.Duration) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("unexpected upstream dial")
+	}
+	conn, err := net.DialTimeout("tcp", (*listener).Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var one [1]byte
+	if _, err := conn.Read(one[:]); !errors.Is(err, io.EOF) {
+		t.Errorf("relay connection error = %v, want close without forwarding", err)
+	}
+	if got := dials.Load(); got != 0 {
+		t.Errorf("relay dialed local own listener %d times", got)
+	}
+}
+
 func TestOwnServerPortBeforeGatewayReferenceIsPublished(t *testing.T) {
 	setupExposeOpsTest(t)
 	setProvisionedServiceGateway(nil, 0, false, "", 0)
-	oldWorkPort, oldServePort := workGatewayPort, servePort
+	oldCommand, oldWorkPort, oldServePort := ownServerCommand, workGatewayPort, servePort
+	oldWorkStatus, oldServeStatus, oldWorkGateway := workStatusPort, serveStatusPort, workGateway
 	workGatewayPort, servePort = 19443, 20443
-	t.Cleanup(func() { workGatewayPort, servePort = oldWorkPort, oldServePort })
-	for _, port := range []int{19443, 20443} {
-		if !ownServerPort(port) {
-			t.Errorf("startup gateway port %d was not recognized", port)
+	workStatusPort, serveStatusPort, workGateway = 18080, 19080, true
+	t.Cleanup(func() {
+		ownServerCommand, workGatewayPort, servePort = oldCommand, oldWorkPort, oldServePort
+		workStatusPort, serveStatusPort, workGateway = oldWorkStatus, oldServeStatus, oldWorkGateway
+	})
+	for _, tc := range []struct {
+		command string
+		own     []int
+		other   []int
+	}{
+		{"work", []int{19443, 18080}, []int{20443, 19080, 8443}},
+		{"serve", []int{20443, 19080}, []int{19443, 18080, 8443}},
+	} {
+		ownServerCommand = tc.command
+		for _, port := range tc.own {
+			if !ownServerPort(port) {
+				t.Errorf("%s startup port %d was not recognized", tc.command, port)
+			}
 		}
-	}
-	if ownServerPort(8443) {
-		t.Error("unconfigured default gateway port was treated as active")
+		for _, port := range tc.other {
+			if ownServerPort(port) {
+				t.Errorf("%s treated other command port %d as active", tc.command, port)
+			}
+		}
 	}
 }
