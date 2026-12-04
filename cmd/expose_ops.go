@@ -111,6 +111,19 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 	if ref == nil {
 		return nil, fmt.Errorf("no in-process gateway (expose requires the node gateway to be running)")
 	}
+	// Refuse own-listener targets before changing the epoch ledger or
+	// programming a route. The platform path may name a different loopback
+	// forward target than its mesh listener port.
+	if req.Visibility == "platform" {
+		if req.Path != "" {
+			return nil, fmt.Errorf("platform visibility requires a port")
+		}
+		if _, err := platformTarget(req.Port, req.ForwardTarget); err != nil {
+			return nil, err
+		}
+	} else if req.Path == "" && ownServerPort(req.Port) {
+		return nil, errOwnServerTarget
+	}
 
 	configDir := platform.ConfigDir()
 	// The high-water store is a FLOOR, not just an absent-record fallback
@@ -156,9 +169,6 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 	}
 	var platformLive *platformExposure
 	if req.Visibility == "platform" {
-		if req.Path != "" {
-			return nil, fmt.Errorf("platform visibility requires a port")
-		}
 		var err error
 		platformLive, err = startPlatformExposure(req.Name, req.Port, req.ForwardTarget)
 		if err != nil {
@@ -430,6 +440,10 @@ func restoreExposures(gw *gateway.Server) {
 			continue
 		}
 
+		if ownServerPort(r.Port) {
+			Log("warning: skipping persisted exposure %q: %v", r.Name, errOwnServerTarget)
+			continue
+		}
 		addr := fmt.Sprintf("127.0.0.1:%d", r.Port)
 		if err := gw.Expose(r.Name, addr, policy); err != nil {
 			// A record the gateway rejects (unknown visibility, bad name) is data

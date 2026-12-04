@@ -7,6 +7,8 @@ package cmd
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -17,6 +19,117 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
+
+func TestExposeOpsRefusesOwnServerPortsForEveryVisibility(t *testing.T) {
+	gw := setupExposeOpsTest(t)
+	setProvisionedServiceGateway(gw, 19443, true, "", 18080)
+	oldStatus := workStatusPort
+	workStatusPort = 18080
+	t.Cleanup(func() { workStatusPort = oldStatus })
+	t.Setenv("CITADEL_CONTROL_PORT", "18444")
+
+	for _, visibility := range []string{"private", "org", "link"} {
+		for _, port := range []int{18080, 18444, 19443} {
+			name := fmt.Sprintf("%s-%d", visibility, port)
+			_, err := (liveExposeOps{}).Expose(context.Background(), worker.ExposeRequest{
+				Name: name, Port: port, Visibility: visibility,
+			})
+			if !errors.Is(err, errOwnServerTarget) {
+				t.Errorf("%s port %d: error = %v, want own-server refusal", visibility, port, err)
+			}
+			if _, ok := gw.ExposureEpoch(name); ok {
+				t.Errorf("%s port %d wired a live exposure", visibility, port)
+			}
+			if rec := config.FindExposure(platform.ConfigDir(), name); rec != nil {
+				t.Errorf("%s port %d persisted a record: %+v", visibility, port, rec)
+			}
+			if got := config.ExposeEpochHighWater(platform.ConfigDir(), name); got != 0 {
+				t.Errorf("%s port %d advanced epoch to %d", visibility, port, got)
+			}
+		}
+	}
+}
+
+func TestPlatformExposeOwnTargetLeavesEpochAndRouteUnchanged(t *testing.T) {
+	gw := setupExposeOpsTest(t)
+	setProvisionedServiceGateway(gw, 19443, true, "", 18080)
+	oldStatus := workStatusPort
+	workStatusPort = 18080
+	t.Cleanup(func() { workStatusPort = oldStatus })
+	t.Setenv("CITADEL_CONTROL_PORT", "18444")
+
+	for _, tc := range []struct {
+		name   string
+		port   int
+		target string
+	}{
+		{"status-port", 18080, ""},
+		{"control-port", 18444, ""},
+		{"gateway-port", 19443, ""},
+		{"forward-status", 9000, "127.0.0.1:18080"},
+		{"forward-control", 9000, "127.0.0.1:18444"},
+		{"forward-gateway", 9000, "127.0.0.1:19443"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := config.SaveExposeEpochHighWater(platform.ConfigDir(), tc.name, 7); err != nil {
+				t.Fatal(err)
+			}
+			if err := gw.Expose(tc.name, "127.0.0.1:5000", &gateway.ExposePolicy{
+				Visibility: gateway.VisibilityOrg, TokenEpoch: 6,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, err := (liveExposeOps{}).Expose(context.Background(), worker.ExposeRequest{
+				Name: tc.name, Port: tc.port, Visibility: "platform",
+				ForwardTarget: tc.target, Rotate: true,
+			})
+			if !errors.Is(err, errOwnServerTarget) {
+				t.Fatalf("error = %v, want own-server refusal", err)
+			}
+			if got := config.ExposeEpochHighWater(platform.ConfigDir(), tc.name); got != 7 {
+				t.Errorf("rejected request changed epoch from 7 to %d", got)
+			}
+			if epoch, ok := gw.ExposureEpoch(tc.name); !ok || epoch != 6 {
+				t.Errorf("rejected request changed live route epoch: %d, %t", epoch, ok)
+			}
+			if platformExposures[tc.name] != nil {
+				t.Error("rejected request started a platform listener")
+			}
+			if rec := config.FindExposure(platform.ConfigDir(), tc.name); rec != nil {
+				t.Errorf("rejected request persisted a record: %+v", rec)
+			}
+		})
+	}
+}
+
+func TestRestoreExposuresSkipsOwnServerPorts(t *testing.T) {
+	gw := setupExposeOpsTest(t)
+	setProvisionedServiceGateway(gw, 19443, true, "", 18080)
+	oldStatus := workStatusPort
+	workStatusPort = 18080
+	t.Cleanup(func() { workStatusPort = oldStatus })
+	t.Setenv("CITADEL_CONTROL_PORT", "18444")
+
+	for _, rec := range []config.ExposureRecord{
+		{Name: "private-status", Port: 18080, Visibility: "private", TokenEpoch: 1},
+		{Name: "org-control", Port: 18444, Visibility: "org", TokenEpoch: 1},
+		{Name: "link-gateway", Port: 19443, Visibility: "link", TokenEpoch: 1},
+		{Name: "valid-service", Port: 5000, Visibility: "org", TokenEpoch: 1},
+	} {
+		if err := config.SaveExposure(platform.ConfigDir(), rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restoreExposures(gw)
+	for _, name := range []string{"private-status", "org-control", "link-gateway"} {
+		if _, ok := gw.ExposureEpoch(name); ok {
+			t.Errorf("%s restored a loop to an own server", name)
+		}
+	}
+	if _, ok := gw.ExposureEpoch("valid-service"); !ok {
+		t.Error("unrelated service was not restored")
+	}
+}
 
 // setupExposeOpsTest isolates platform.ConfigDir() to a temp dir (mirrors
 // cmd/module_ops_test.go's writeLockfile convention) and wires a fresh

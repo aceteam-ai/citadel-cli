@@ -62,3 +62,31 @@ func (s *Server) agentMovedToControl(_ http.HandlerFunc) http.HandlerFunc {
 		writeJSONError(w, msg, http.StatusForbidden)
 	}
 }
+
+// requireStatusRead keeps loopback CLI reads available. Other connections need
+// a verified peer or a token for this organization. Forwarding headers never
+// grant peer identity on the direct mesh listener. The gateway's proxy hop
+// forwards status reads over loopback with X-Forwarded-For after its own gate,
+// so this listener must continue to admit loopback with that header.
+func (s *Server) requireStatusRead(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if ip, ok := addrIP(r.RemoteAddr); ok && ip.IsLoopback() {
+			next(w, r)
+			return
+		}
+		if !hasForwardingHeader(r) && isVPNOrigin(r) && s.readPeerVerifier != nil && s.readPeerVerifier(r.Context(), r.RemoteAddr) {
+			next(w, r)
+			return
+		}
+		if s.tokenValidator != nil && s.orgID != "" {
+			const prefix = "Bearer "
+			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, prefix) && len(auth) > len(prefix) {
+				if info, err := s.tokenValidator.ValidateToken(strings.TrimPrefix(auth, prefix), s.orgID); err == nil && info != nil && info.OrgID == s.orgID {
+					next(w, r)
+					return
+				}
+			}
+		}
+		writeJSONError(w, "verified peer identity or valid org token required", http.StatusForbidden)
+	}
+}

@@ -9,12 +9,14 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
+	"github.com/aceteam-ai/citadel-cli/internal/terminal"
 	"github.com/aceteam-ai/citadel-cli/internal/tlscert"
 	"github.com/spf13/cobra"
 )
@@ -88,6 +90,7 @@ tsnet.ListenTLS for automatic public certs.`,
 }
 
 func runServe(cmd *cobra.Command, args []string) error {
+	ownServerCommand = "serve"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -210,6 +213,15 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// signed link token. Harmless when nothing is exposed.
 	gw.SetMeshResolver(gatewayMeshResolver{})
 	gw.SetV1AllowedLogins(platformAllowedLoginsCached())
+	if dc := getDeviceConfigFromFile(); dc != nil && dc.OrgID != "" && dc.APIBaseURL != "" {
+		validator := terminal.NewCachingTokenValidator(dc.APIBaseURL, dc.OrgID, dc.DeviceAPIToken, 30*time.Second)
+		if err := validator.Start(); err != nil {
+			Log("warning: gateway status token validator could not start: %v", err)
+		} else {
+			defer validator.Stop()
+			gw.SetStatusReadTokenValidator(validator, dc.OrgID)
+		}
+	}
 	warnGatewayLANBind("--bind", serveBind)
 	if key, err := config.LoadOrCreateExposeSigningKey(platform.ConfigDir()); err != nil {
 		Log("warning: gateway link-token signing disabled: %v", err)

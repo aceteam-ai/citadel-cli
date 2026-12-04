@@ -10,11 +10,9 @@
 // # The gate, in order (fail closed at every step)
 //
 //  1. Same-host callers (the connection's RemoteAddr is a loopback address) are
-//     allowed. Same-host processes are trusted exactly as they are for the
-//     status server's loopback routes: anything that can open a loopback socket
-//     already runs as a local user of the node. The gateway sits behind no
-//     reverse proxy of its own, so RemoteAddr is the real peer; a forwarding
-//     header is never consulted.
+//     allowed. For status reads, forwarding headers prevent this shortcut and
+//     require a token or verified peer. The existing /v1 caller gate does not
+//     consult forwarding headers.
 //  2. Every other caller must resolve, through the injected MeshIdentityResolver
 //     (production: network.WhoIsPeer), to a verified mesh peer with a stable
 //     device id and owner id, and be either same-owner or a login on the
@@ -32,6 +30,7 @@ import (
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/serviceborrow"
+	"github.com/aceteam-ai/citadel-cli/internal/terminal"
 )
 
 // V1AllowedLogins returns the operator-approved platform-infra logins that may
@@ -45,6 +44,24 @@ func (s *Server) SetV1AllowedLogins(f V1AllowedLogins) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.v1Allowed = f
+}
+
+// SetStatusReadTokenValidator enables org-token access to gateway status reads.
+func (s *Server) SetStatusReadTokenValidator(v terminal.TokenValidator, orgID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.statusReadTokenValidator = v
+	s.statusReadOrgID = orgID
+}
+
+func isStatusReadPath(p string) bool {
+	clean := path.Clean("/" + p)
+	for _, prefix := range []string{"/status", "/worker", "/services", "/resources"} {
+		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // isV1Path reports whether a request path addresses the /v1 surface. The path is
@@ -67,10 +84,21 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return ip.Unmap().IsLoopback()
 }
 
-// v1AuthMiddleware gates /v1/* requests; every other path passes through.
-func (s *Server) v1AuthMiddleware(next http.Handler) http.Handler {
+func hasForwardingHeader(r *http.Request) bool {
+	for _, header := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP"} {
+		if len(r.Header.Values(header)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// peerReadMiddleware gates /v1/* and node status reads; other paths pass through.
+func (s *Server) peerReadMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isV1Path(r.URL.Path) || isLoopbackRemote(r.RemoteAddr) {
+		readPath := isStatusReadPath(r.URL.Path)
+		if !isV1Path(r.URL.Path) && !readPath ||
+			isLoopbackRemote(r.RemoteAddr) && (!readPath || !hasForwardingHeader(r)) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -78,8 +106,19 @@ func (s *Server) v1AuthMiddleware(next http.Handler) http.Handler {
 		s.mu.RLock()
 		resolver := s.meshResolver
 		allowedFn := s.v1Allowed
+		validator := s.statusReadTokenValidator
+		orgID := s.statusReadOrgID
 		s.mu.RUnlock()
 
+		if readPath && validator != nil && orgID != "" {
+			const prefix = "Bearer "
+			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, prefix) && len(auth) > len(prefix) {
+				if info, err := validator.ValidateToken(strings.TrimPrefix(auth, prefix), orgID); err == nil && info != nil && info.OrgID == orgID {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+		}
 		mid, ok := resolvePeer(resolver, r)
 		if !ok {
 			exposeDeny(w, http.StatusForbidden, "verified mesh peer required")
