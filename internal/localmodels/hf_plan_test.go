@@ -71,3 +71,15 @@ func TestSelectGGUFFilesRejectsUnsafeOrUnverifiedPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectGGUFFilesRequiresCompleteShardSet(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	first := HFFile{Path: "Qwen-UD-Q4_K_M-00001-of-00002.gguf", Size: 10, SHA256: digest}
+	if _, err := SelectGGUFFiles([]HFFile{first}, "UD-Q4_K_M"); err == nil {
+		t.Fatal("accepted one of two shards")
+	}
+	second := HFFile{Path: "Qwen-UD-Q4_K_M-00002-of-00002.gguf", Size: 10, SHA256: digest}
+	if _, err := SelectGGUFFiles([]HFFile{first, second}, "UD-Q4_K_M"); err != nil {
+		t.Fatal(err)
+	}
+}

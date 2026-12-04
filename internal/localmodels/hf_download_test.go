@@ -3,6 +3,7 @@ package localmodels
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -172,5 +173,53 @@ func TestHFRangeRejectsMismatchedResume(t *testing.T) {
 	}
 	if err := checkHFContentRange("bytes 10-99/100", 10, 100); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHFGitBlobDigest(t *testing.T) {
+	payload := []byte("small GGUF fixture")
+	filename := filepath.Join(t.TempDir(), "small.gguf")
+	if err := os.WriteFile(filename, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitBlob := append([]byte(fmt.Sprintf("blob %d\x00", len(payload))), payload...)
+	digest := sha1.Sum(gitBlob)
+	file := HFFile{Path: "small.gguf", Size: int64(len(payload)), GitSHA1: hex.EncodeToString(digest[:])}
+	if err := validateHFFile(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyHFFile(filename, file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filename, []byte("tampered"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyHFFile(filename, file); err == nil {
+		t.Fatal("accepted a changed git blob")
+	}
+}
+
+func TestHFRepoFoldersDoNotCollideOnUnderscores(t *testing.T) {
+	a := hfRepoDirName("foo__bar/baz")
+	b := hfRepoDirName("foo/bar__baz")
+	if a == b || a != "foo%5F%5Fbar__baz" || b != "foo__bar%5F%5Fbaz" {
+		t.Fatalf("repo folders collide: %q, %q", a, b)
+	}
+}
+
+func TestHFNextPageKeepsPinnedTree(t *testing.T) {
+	base, _ := url.Parse("https://huggingface.co")
+	path := "/api/models/example/model-GGUF/tree/" + testHFCommit
+	good := "<https://huggingface.co" + path + "?recursive=true&expand=true&cursor=next>; rel=\"next\""
+	if next, err := hfNextPage(good, base, path); err != nil || !strings.Contains(next, "cursor=next") {
+		t.Fatalf("pinned pagination = %q, %v", next, err)
+	}
+	for _, link := range []string{
+		"<https://huggingface.co/api/models/example/model-GGUF/tree/main?recursive=true&expand=true&cursor=next>; rel=\"next\"",
+		"<https://example.invalid" + path + "?recursive=true&expand=true&cursor=next>; rel=\"next\"",
+	} {
+		if _, err := hfNextPage(link, base, path); err == nil {
+			t.Errorf("accepted foreign page %q", link)
+		}
 	}
 }

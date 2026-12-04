@@ -6,7 +6,9 @@ import (
 	"math"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -84,10 +86,13 @@ func safeHFSegment(value string) bool {
 
 // HFFile is one file resolved at a pinned repository commit.
 type HFFile struct {
-	Path   string
-	Size   int64
-	SHA256 string
+	Path    string
+	Size    int64
+	SHA256  string
+	GitSHA1 string
 }
+
+var hfShardName = regexp.MustCompile(`(?i)^(.*)-([0-9]{5})-of-([0-9]{5})\.gguf$`)
 
 // SelectGGUFFiles includes every shard of the requested quantization and a
 // unique projector when present. Ambiguous or unverified trees fail closed.
@@ -130,6 +135,9 @@ func SelectGGUFFiles(entries []HFFile, quant string) ([]HFFile, error) {
 	if len(selected) > 256 {
 		return nil, fmt.Errorf("too many GGUF files selected")
 	}
+	if err := validateHFShards(selected); err != nil {
+		return nil, err
+	}
 	seen := make(map[string]bool, len(selected))
 	for _, entry := range selected {
 		if err := validateHFFile(entry); err != nil {
@@ -146,6 +154,48 @@ func SelectGGUFFiles(entries []HFFile, quant string) ([]HFFile, error) {
 	return selected, nil
 }
 
+func validateHFShards(files []HFFile) error {
+	type shardSet struct {
+		total int
+		seen  map[int]bool
+	}
+	sets := map[string]*shardSet{}
+	for _, file := range files {
+		name := path.Base(file.Path)
+		if strings.HasPrefix(strings.ToUpper(name), "MMPROJ-") {
+			continue
+		}
+		match := hfShardName.FindStringSubmatch(name)
+		if match == nil {
+			if strings.Contains(strings.ToLower(name), "-of-") {
+				return fmt.Errorf("invalid GGUF shard name %q", name)
+			}
+			continue
+		}
+		index, _ := strconv.Atoi(match[2])
+		total, _ := strconv.Atoi(match[3])
+		if total < 2 || total > 256 || index < 1 || index > total {
+			return fmt.Errorf("invalid GGUF shard number in %q", name)
+		}
+		key := path.Join(path.Dir(file.Path), strings.ToLower(match[1]))
+		set := sets[key]
+		if set == nil {
+			set = &shardSet{total: total, seen: map[int]bool{}}
+			sets[key] = set
+		}
+		if set.total != total || set.seen[index] {
+			return fmt.Errorf("conflicting GGUF shards for %q", key)
+		}
+		set.seen[index] = true
+	}
+	for name, set := range sets {
+		if len(set.seen) != set.total {
+			return fmt.Errorf("incomplete GGUF shard set %q", name)
+		}
+	}
+	return nil
+}
+
 func validateHFFile(entry HFFile) error {
 	name := entry.Path
 	if name == "" || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\:\x00") ||
@@ -157,11 +207,19 @@ func validateHFFile(entry HFFile) error {
 			return fmt.Errorf("unsafe GGUF path %q", name)
 		}
 	}
-	digest, err := hex.DecodeString(entry.SHA256)
-	if err != nil || len(digest) != 32 {
-		return fmt.Errorf("GGUF file %q lacks a SHA256 digest", name)
+	if entry.SHA256 != "" {
+		digest, err := hex.DecodeString(entry.SHA256)
+		if err == nil && len(digest) == 32 {
+			return nil
+		}
 	}
-	return nil
+	if entry.GitSHA1 != "" {
+		digest, err := hex.DecodeString(entry.GitSHA1)
+		if err == nil && len(digest) == 20 {
+			return nil
+		}
+	}
+	return fmt.Errorf("GGUF file %q lacks a verifiable digest", name)
 }
 
 func containsQuantToken(name, quant string) bool {

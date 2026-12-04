@@ -2,6 +2,7 @@ package localmodels
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -152,6 +153,7 @@ func (c *hfClient) plan(ctx context.Context, ref HFModelRef, quant string) (stri
 			Type string `json:"type"`
 			Path string `json:"path"`
 			Size int64  `json:"size"`
+			SHA  string `json:"sha"`
 			LFS  *struct {
 				OID  string `json:"oid"`
 				Size int64  `json:"size"`
@@ -165,7 +167,7 @@ func (c *hfClient) plan(ctx context.Context, ref HFModelRef, quant string) (stri
 			if item.Type != "file" {
 				continue
 			}
-			file := HFFile{Path: item.Path, Size: item.Size}
+			file := HFFile{Path: item.Path, Size: item.Size, GitSHA1: item.SHA}
 			if item.LFS != nil {
 				file.SHA256 = item.LFS.OID
 				if file.Size <= 0 {
@@ -177,7 +179,7 @@ func (c *hfClient) plan(ctx context.Context, ref HFModelRef, quant string) (stri
 				return "", nil, fmt.Errorf("Hugging Face tree is too large")
 			}
 		}
-		next, err := hfNextPage(head.Get("Link"), c.base)
+		next, err := hfNextPage(head.Get("Link"), c.base, "/api/models/"+ref.Repo+"/tree/"+model.SHA)
 		if err != nil {
 			return "", nil, err
 		}
@@ -190,7 +192,7 @@ func (c *hfClient) plan(ctx context.Context, ref HFModelRef, quant string) (stri
 	return "", nil, fmt.Errorf("Hugging Face tree exceeded %d pages", hfMaxTreePages)
 }
 
-func hfNextPage(header string, base *url.URL) (string, error) {
+func hfNextPage(header string, base *url.URL, treePath string) (string, error) {
 	if header == "" {
 		return "", nil
 	}
@@ -204,7 +206,8 @@ func hfNextPage(header string, base *url.URL) (string, error) {
 			return "", fmt.Errorf("invalid Hugging Face pagination link")
 		}
 		u, err := url.Parse(link[1 : len(link)-1])
-		if err != nil || u.Scheme != base.Scheme || u.Host != base.Host || !strings.HasPrefix(u.Path, "/api/models/") {
+		if err != nil || u.Scheme != base.Scheme || u.Host != base.Host ||
+			u.Path != treePath || u.Query().Get("recursive") != "true" || u.Query().Get("expand") != "true" {
 			return "", fmt.Errorf("Hugging Face pagination left the model API")
 		}
 		return u.String(), nil
@@ -282,7 +285,7 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("model destination is not a regular file")
 		}
-		if info.Size() == file.Size && verifyHFFile(final, file.SHA256) == nil {
+		if info.Size() == file.Size && verifyHFFile(final, file) == nil {
 			return final, nil
 		}
 		if err := os.Remove(final); err != nil {
@@ -291,7 +294,11 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	partial := final + "." + file.SHA256[:16] + ".part"
+	digestID := file.SHA256
+	if digestID == "" {
+		digestID = file.GitSHA1
+	}
+	partial := final + "." + digestID[:16] + ".part"
 	if info, err := os.Lstat(partial); err == nil && !info.Mode().IsRegular() {
 		return "", fmt.Errorf("model partial file is not regular")
 	} else if err != nil && !os.IsNotExist(err) {
@@ -346,7 +353,7 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 	if err := output.Sync(); err != nil {
 		return "", err
 	}
-	if err := verifyHFFile(partial, file.SHA256); err != nil {
+	if err := verifyHFFile(partial, file); err != nil {
 		os.Remove(partial)
 		return "", err
 	}
@@ -400,7 +407,7 @@ func (c *hfClient) copyModel(ctx context.Context, root string, output *os.File, 
 				return writeErr
 			}
 			written += int64(n)
-			if written%(16<<20) < int64(n) {
+			if written%(1<<30) < int64(n) {
 				if err := c.checkSpace(root, uint64(remaining-written)); err != nil {
 					return err
 				}
@@ -420,17 +427,34 @@ func (c *hfClient) copyModel(ctx context.Context, root string, output *os.File, 
 	return nil
 }
 
-func verifyHFFile(filename, expected string) error {
+func verifyHFFile(filename string, expected HFFile) error {
 	input, err := os.Open(filename)
 	if err != nil {
 		return err
 	}
 	defer input.Close()
-	hash := sha256.New()
+	var hash io.Writer
+	var sum func() string
+	if expected.SHA256 != "" {
+		h := sha256.New()
+		hash = h
+		sum = func() string { return hex.EncodeToString(h.Sum(nil)) }
+	} else {
+		h := sha1.New()
+		if _, err := fmt.Fprintf(h, "blob %d\x00", expected.Size); err != nil {
+			return err
+		}
+		hash = h
+		sum = func() string { return hex.EncodeToString(h.Sum(nil)) }
+	}
 	if _, err := io.Copy(hash, input); err != nil {
 		return err
 	}
-	if !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), expected) {
+	digest := expected.SHA256
+	if digest == "" {
+		digest = expected.GitSHA1
+	}
+	if !strings.EqualFold(sum(), digest) {
 		return fmt.Errorf("GGUF checksum mismatch")
 	}
 	return nil
