@@ -357,6 +357,10 @@ const targetProbeScript = `(function(kind, selector, px, py){
 		return String(n).replace(/\s+/g, " ").trim().slice(0, 200);
 	}
 	function abs(u){ try { return new URL(u, document.baseURI).href; } catch (e) { return ""; } }
+	function composedInside(parent, child){
+		for (var n = child; n; n = n.parentNode || n.host) if (n === parent) return true;
+		return false;
+	}
 	function identity(e){
 		var ids = globalThis.__citadelTargetIds;
 		if (!ids) ids = globalThis.__citadelTargetIds = {next: 1, elements: new WeakMap()};
@@ -384,7 +388,7 @@ const targetProbeScript = `(function(kind, selector, px, py){
 				out.reason = "click point is outside the viewport"; return out;
 			}
 			var hit = deepPoint(cx, cy);
-			if (!hit || (hit !== el && !el.contains(hit))) {
+			if (!hit || !composedInside(el, hit)) {
 				out.reason = "another element covers the click point"; return out;
 			}
 			el = hit;
