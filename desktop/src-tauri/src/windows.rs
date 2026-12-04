@@ -1,7 +1,6 @@
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
@@ -53,28 +52,20 @@ fn sibling_cli() -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
-fn browser_fallback_command(cli: &Path) -> Command {
-    let mut command = Command::new(cli);
-    command.args(["local", "setup"])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    command
+fn webview_unavailable(notify: impl FnOnce(&str)) {
+    // Keep this path free of CLI startup. Browser setup has its own visible
+    // lifecycle through the Start menu entry.
+    notify("The Citadel desktop window could not open. The WebView2 runtime is required. Install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again. You can still open setup in your browser from the Citadel Start menu entry.");
 }
 
-fn browser_fallback() -> Result<Child, String> {
-    let cli = sibling_cli()?;
-    browser_fallback_command(&cli).spawn()
-        .map_err(|error| format!("Could not open browser setup: {error}"))
-}
-
-fn stop_browser_fallback(mut child: Child) -> std::io::Result<ExitStatus> {
-    // Browser-mode setup waits for a signal, not stdin EOF. Keep its handle
-    // until the user closes the owning dialog, then reap the process.
-    if child.try_wait()?.is_none() {
-        if let Err(error) = child.kill() {
-            if child.try_wait()?.is_none() { return Err(error); }
-        }
+fn start_after_window(window_opened: bool, start: impl FnOnce(), notify: impl FnOnce(&str),
+    exit: impl FnOnce(i32)) {
+    if !window_opened {
+        webview_unavailable(notify);
+        exit(1);
+        return;
     }
-    child.wait()
+    start();
 }
 
 fn supervise_setup(app: tauri::AppHandle, allowed: Arc<Mutex<Option<Url>>>,
@@ -166,20 +157,9 @@ pub fn run() {
                     tauri::webview::NewWindowResponse::Deny
                 })
                 .build();
-            if window.is_err() {
-                match browser_fallback() {
-                    Ok(child) => {
-                        native_message("The desktop window could not open. Citadel setup is open in your browser. Keep this message open while using setup; press OK to stop it. If WebView2 is missing, install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again.");
-                        match stop_browser_fallback(child) {
-                            Ok(_) => app.handle().exit(0),
-                            Err(error) => { native_message(&format!("Could not stop browser setup: {error}")); app.handle().exit(1); }
-                        }
-                    }
-                    Err(error) => { native_message(&error); app.handle().exit(1); }
-                }
-                return Ok(());
-            }
-            supervise_setup(app.handle().clone(), allowed, stdin.clone(), closing.clone());
+            start_after_window(window.is_ok(),
+                || supervise_setup(app.handle().clone(), allowed, stdin.clone(), closing.clone()),
+                native_message, |code| app.handle().exit(code));
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -211,29 +191,16 @@ mod tests {
     }
 
     #[test]
-    fn browser_fallback_uses_the_local_setup_command() {
-        let command = browser_fallback_command(Path::new(r"C:\Citadel\citadel.exe"));
-        assert_eq!(command.get_program(), Path::new(r"C:\Citadel\citadel.exe").as_os_str());
-        assert_eq!(command.get_args().collect::<Vec<_>>(),
-            [std::ffi::OsStr::new("local"), std::ffi::OsStr::new("setup")]);
-    }
-
-    #[test]
-    fn browser_fallback_child_probe() {
-        if std::env::var_os("CITADEL_FALLBACK_CHILD_PROBE").is_some() {
-            std::thread::sleep(Duration::from_secs(30));
-        }
-    }
-
-    #[test]
-    fn closing_browser_fallback_stops_its_child() {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .arg("browser_fallback_child_probe")
-            .env("CITADEL_FALLBACK_CHILD_PROBE", "1")
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().unwrap();
-        assert!(child.try_wait().unwrap().is_none());
-        let status = stop_browser_fallback(child).unwrap();
-        assert!(!status.success(), "the supervised child exited before the close action");
+    fn missing_webview_shows_help_without_starting_setup() {
+        let mut messages = Vec::new();
+        let mut starts = 0;
+        let mut exits = Vec::new();
+        start_after_window(false, || starts += 1,
+            |message| messages.push(message.to_owned()), |code| exits.push(code));
+        assert_eq!(starts, 0, "missing WebView2 must never start setup");
+        assert_eq!(exits, [1]);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("WebView2 runtime is required"));
+        assert!(messages[0].contains("Citadel Start menu entry"));
     }
 }
