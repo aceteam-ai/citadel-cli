@@ -3,10 +3,14 @@ package cmd
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -408,5 +412,103 @@ func TestWorkerLivenessFromCarriesRateLimitWindow(t *testing.T) {
 	got := workerLivenessFrom(worker.WorkerSnapshot{RateLimitedSince: &since, LastRetryAfterSeconds: 9})
 	if got.RateLimitedSince == nil || !got.RateLimitedSince.Equal(since) || got.LastRetryAfterSeconds != 9 {
 		t.Fatalf("rate-limit window lost in projection: %+v", got)
+	}
+}
+
+// selfMeshIPs feeds the status server's self-origin gate. It must read both
+// assigned mesh addresses through one bounded lookup and fail closed when that
+// lookup cannot produce them (citadel-cli#2123).
+func TestSelfMeshIPsReturnsBothAssignedAddresses(t *testing.T) {
+	orig := selfMeshAddrs
+	t.Cleanup(func() { selfMeshAddrs = orig })
+	selfMeshAddrs = func(ctx context.Context) ([]netip.Addr, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("self mesh address lookup must be bounded")
+		}
+		return []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}, nil
+	}
+
+	got := selfMeshIPs()
+	want := []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("self mesh IPs = %v, want %v", got, want)
+	}
+}
+
+func TestSelfMeshIPsFailsClosed(t *testing.T) {
+	orig := selfMeshAddrs
+	t.Cleanup(func() { selfMeshAddrs = orig })
+	for _, tc := range []struct {
+		name  string
+		addrs []netip.Addr
+		err   error
+	}{
+		{"lookup error", nil, errors.New("mesh unavailable")},
+		{"lookup timeout", nil, context.DeadlineExceeded},
+		{"no assigned address", []netip.Addr{}, nil},
+		{"nil address list", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selfMeshAddrs = func(context.Context) ([]netip.Addr, error) {
+				return tc.addrs, tc.err
+			}
+			if got := selfMeshIPs(); len(got) != 0 {
+				t.Fatalf("self mesh IPs = %v, want none", got)
+			}
+		})
+	}
+}
+
+func TestSelfMeshIPsBoundsSlowLookup(t *testing.T) {
+	orig := selfMeshAddrs
+	t.Cleanup(func() { selfMeshAddrs = orig })
+	selfMeshAddrs = func(ctx context.Context) ([]netip.Addr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	started := time.Now()
+	got := selfMeshIPs()
+	elapsed := time.Since(started)
+	if len(got) != 0 {
+		t.Fatalf("self mesh IPs = %v, want none after a stalled lookup", got)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("stalled lookup was not bounded: took %s", elapsed)
+	}
+}
+
+// Admitting the node's own mesh IPv6 as a self address is only safe while the
+// exposure target guards refuse it on the node's listener ports.
+func TestExposeGuardsRefuseSelfMeshIPv6OnOwnListenerPorts(t *testing.T) {
+	origSelf, origMesh, origAddrs := selfMeshAddrs, platformMeshAddrs, platformInterfaceAddrs
+	oldCommand, oldStatusPort := ownServerCommand, workStatusPort
+	t.Cleanup(func() {
+		selfMeshAddrs, platformMeshAddrs, platformInterfaceAddrs = origSelf, origMesh, origAddrs
+		ownServerCommand, workStatusPort = oldCommand, oldStatusPort
+	})
+	mesh := []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}
+	selfMeshAddrs = func(context.Context) ([]netip.Addr, error) { return mesh, nil }
+	platformMeshAddrs = func(context.Context) ([]netip.Addr, bool, error) { return mesh, true, nil }
+	platformInterfaceAddrs = func() ([]net.Addr, error) { return nil, nil }
+	ownServerCommand = "work"
+	workStatusPort = 18080
+	t.Setenv("CITADEL_CONTROL_PORT", "18444")
+
+	found := false
+	for _, ip := range selfMeshIPs() {
+		found = found || ip == netip.MustParseAddr("fd00::9")
+	}
+	if !found {
+		t.Fatal("mesh IPv6 missing from self addresses")
+	}
+	for _, port := range []int{18080, 18444} {
+		target := net.JoinHostPort("fd00::9", strconv.Itoa(port))
+		if _, err := platformTarget(9000, target); !errors.Is(err, errOwnServerTarget) {
+			t.Errorf("target %q: error = %v, want own-server refusal", target, err)
+		}
+	}
+	if target, err := platformTarget(9000, "[fd00::9]:18081"); err != nil || target != "[fd00::9]:18081" {
+		t.Errorf("non-listener mesh IPv6 target: target = %q, error = %v", target, err)
 	}
 }
