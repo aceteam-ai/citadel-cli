@@ -68,7 +68,7 @@ func TestGatewayFactsForURL_PersistedFile(t *testing.T) {
 	}
 
 	// Persisted file -> its values win over the default.
-	if err := writeGatewayFacts(gatewayFacts{Port: 9443, UseTLS: false, CertPath: "/x/cert.pem"}); err != nil {
+	if err := writeGatewayFacts(gatewayFacts{Port: 9443, UseTLS: false, CertPath: "/x/cert.pem", ControlPort: 18444}); err != nil {
 		t.Fatalf("writeGatewayFacts: %v", err)
 	}
 	f = gatewayFactsForURL()
@@ -77,6 +77,9 @@ func TestGatewayFactsForURL_PersistedFile(t *testing.T) {
 	}
 	if f.CertPath != "/x/cert.pem" {
 		t.Fatalf("cert path = %q, want /x/cert.pem", f.CertPath)
+	}
+	if f.ControlPort != 18444 {
+		t.Fatalf("control port = %d, want 18444", f.ControlPort)
 	}
 }
 
@@ -265,8 +268,9 @@ func TestModuleRouteRefusesOwnListenersBeforePublish(t *testing.T) {
 		}
 	}
 	known := map[string]int{"mymod": port}
+	refused := map[string]moduleRouteRefusal{}
 	for _, ownPort := range []int{18080, 18444, 19443} {
-		wireChangedProvisionedRoutes(gw, known, []provisionedservice.Entry{{
+		wireChangedProvisionedRoutes(gw, known, refused, []provisionedservice.Entry{{
 			Name: "mymod", Prefix: "mymod", Port: ownPort, Capability: "provision",
 		}})
 		if body, err := readRoute(); err != nil || body != "previous route" || known["mymod"] != port {
@@ -285,11 +289,14 @@ func TestModuleRouteRefusesOwnListenersBeforePublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wireChangedProvisionedRoutes(gw, known, []provisionedservice.Entry{{
+	wireChangedProvisionedRoutes(gw, known, refused, []provisionedservice.Entry{{
 		Name: "mymod", Prefix: "mymod", Port: portB, Capability: "provision",
 	}})
 	if body, err := readRoute(); err != nil || body != "new route" || known["mymod"] != portB {
 		t.Errorf("normal live rewire: body %q, error %v, known %d", body, err, known["mymod"])
+	}
+	if len(refused) != 0 {
+		t.Errorf("accepted route left stale refusal state: %v", refused)
 	}
 	entries, err := provisionedRegistry().List()
 	if err != nil || len(entries) != 1 || entries[0].Port != port {
@@ -337,16 +344,31 @@ func TestModuleRouteOutOfProcessChecksSavedListenerPorts(t *testing.T) {
 	oldCommand := ownServerCommand
 	ownServerCommand = ""
 	t.Cleanup(func() { ownServerCommand = oldCommand })
-	if err := writeGatewayFacts(gatewayFacts{Port: 19443, StatusPort: 18080}); err != nil {
+	// The registration process has a different control-port setting from the
+	// running node that wrote these facts.
+	t.Setenv("CITADEL_CONTROL_PORT", "28444")
+	if err := writeGatewayFacts(gatewayFacts{Port: 19443, StatusPort: 18080, ControlPort: 18444}); err != nil {
 		t.Fatal(err)
 	}
-	for _, port := range []int{18080, 19443} {
+	for _, port := range []int{18080, 18444, 19443} {
 		if err := exposeModuleGatewayRoute("mymod", "mymod", "provision", port); !errors.Is(err, errOwnServerTarget) {
 			t.Errorf("saved listener port %d: error = %v", port, err)
 		}
 	}
 	if entries, err := provisionedRegistry().List(); err != nil || len(entries) != 0 {
 		t.Errorf("refused out-of-process registration changed registry: %v, error %v", entries, err)
+	}
+}
+
+func TestModuleRouteRefusalLoggedOncePerEntry(t *testing.T) {
+	refused := map[string]moduleRouteRefusal{}
+	entry := provisionedservice.Entry{Name: "mymod", Prefix: "mymod", Port: 18080}
+	if !newlyRefusedModuleRoute(refused, entry) || newlyRefusedModuleRoute(refused, entry) {
+		t.Fatal("same refused entry should be logged once")
+	}
+	entry.Port = 18444
+	if !newlyRefusedModuleRoute(refused, entry) || newlyRefusedModuleRoute(refused, entry) {
+		t.Fatal("changed refused entry should be logged once")
 	}
 }
 

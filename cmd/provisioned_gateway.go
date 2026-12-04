@@ -52,17 +52,20 @@ const DefaultGatewayPort = 8443
 // port + TLS posture + cert path instead of assuming 8443/https (landmine b).
 const gatewayFactsFileName = "gateway-facts.json"
 
-// gatewayFacts is the persisted {port, useTLS, certPath, statusPort} the gateway
+// gatewayFacts is the persisted listener and TLS configuration the gateway
 // serves. certPath lets the reachability probe trust the gateway's own
 // self-signed cert (landmine a) rather than skipping verification. statusPort is
 // the plaintext status server's port, used to build the cert_refresh_url the
 // backend re-fetches the gateway cert from on rotation (it is served
 // unauthenticated over the mesh by the status server, NOT the TLS gateway).
+// controlPort is the running node's mTLS control listener port, which may
+// differ from an out-of-process CLI's environment.
 type gatewayFacts struct {
-	Port       int    `json:"port"`
-	UseTLS     bool   `json:"use_tls"`
-	CertPath   string `json:"cert_path"`
-	StatusPort int    `json:"status_port,omitempty"`
+	Port        int    `json:"port"`
+	UseTLS      bool   `json:"use_tls"`
+	CertPath    string `json:"cert_path"`
+	StatusPort  int    `json:"status_port,omitempty"`
+	ControlPort int    `json:"control_port,omitempty"`
 	// MeshIP is the node's AceTeam Network IPv4 that the gateway and status
 	// server bind. Persisted because an out-of-process CLI cannot ask the live
 	// tsnet for it: the network state is held by the running `citadel work`
@@ -283,7 +286,8 @@ func validateModuleRoutePort(port int) error {
 	local := ownServerPort(port)
 	if !local && getProvisionedServiceGateway() == nil && ownServerCommand == "" {
 		if facts, ok := readGatewayFacts(); ok {
-			local = port == facts.Port || facts.StatusPort > 0 && port == facts.StatusPort
+			local = port == facts.Port || facts.StatusPort > 0 && port == facts.StatusPort ||
+				facts.ControlPort > 0 && port == facts.ControlPort
 		}
 	}
 	if local {
@@ -443,7 +447,8 @@ func explicitBridgePort(env map[string]string) int {
 // (a small JSON read). It exits when ctx is cancelled.
 func watchProvisionedRegistry(ctx context.Context, gw *gateway.Server) {
 	reg := provisionedRegistry()
-	known := map[string]int{} // prefix -> wired port
+	known := map[string]int{}                  // prefix -> wired port
+	refused := map[string]moduleRouteRefusal{} // prefix -> last refused entry
 	// Seed with what registerProvisionedModuleRoutes already wired at startup.
 	if entries, err := reg.List(); err == nil {
 		for _, e := range entries {
@@ -461,24 +466,42 @@ func watchProvisionedRegistry(ctx context.Context, gw *gateway.Server) {
 			if err != nil {
 				continue
 			}
-			wireChangedProvisionedRoutes(gw, known, entries)
+			wireChangedProvisionedRoutes(gw, known, refused, entries)
 		}
 	}
 }
 
-func wireChangedProvisionedRoutes(gw *gateway.Server, known map[string]int, entries []provisionedservice.Entry) {
+type moduleRouteRefusal struct {
+	name string
+	port int
+}
+
+func newlyRefusedModuleRoute(refused map[string]moduleRouteRefusal, e provisionedservice.Entry) bool {
+	entry := moduleRouteRefusal{name: e.Name, port: e.Port}
+	if refused[e.Prefix] == entry {
+		return false
+	}
+	refused[e.Prefix] = entry
+	return true
+}
+
+func wireChangedProvisionedRoutes(gw *gateway.Server, known map[string]int, refused map[string]moduleRouteRefusal, entries []provisionedservice.Entry) {
 	for _, e := range entries {
 		prev, seen := known[e.Prefix]
 		if seen && prev == e.Port {
+			delete(refused, e.Prefix)
 			continue
 		}
 		// WireModuleRoute mutates the existing upstream captured by the live
 		// proxy handler, so a port change takes effect without a restart.
 		if e.Port > 0 {
 			if err := validateModuleRoutePort(e.Port); err != nil {
-				Log("module %q route not rewired: %v", e.Name, err)
+				if newlyRefusedModuleRoute(refused, e) {
+					Log("module %q route not rewired: %v", e.Name, err)
+				}
 				continue
 			}
+			delete(refused, e.Prefix)
 			routePrefix := gateway.ModuleRoutePath(e.Prefix)
 			if err := gw.WireModuleRoute(routePrefix, fmt.Sprintf("127.0.0.1:%d", e.Port), true); err == nil {
 				Log("gateway picked up provisioned module %q on /modules/%s -> 127.0.0.1:%d", e.Name, e.Prefix, e.Port)
