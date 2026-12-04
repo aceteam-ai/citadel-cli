@@ -69,7 +69,7 @@ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(setImmediate)};
   await timers.get(5000)();
   assert.equal(element("setup-updates-off").hidden,true);
 })().catch(e=>{console.error(e);process.exitCode=1});`
-	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+	if out, err := runNodeFixture(t, node, script); err != nil {
 		t.Fatalf("setup update UI: %v\n%s", err, out)
 	}
 }

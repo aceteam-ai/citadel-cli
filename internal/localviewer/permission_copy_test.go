@@ -198,7 +198,7 @@ const assertShared = () => assert.equal(element("enroll-posture").textContent, s
   assert.doesNotMatch(element("enroll-posture").textContent, /can't open files|create and overwrite/);
   assert.equal(writes.length, 4, "display refresh must never submit a permission change");
 })().catch(e => { console.error(e); process.exitCode = 1; });`
-	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+	if out, err := runNodeFixture(t, node, script); err != nil {
 		t.Fatalf("permission copy: %v\n%s", err, out)
 	}
 }

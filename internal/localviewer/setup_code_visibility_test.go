@@ -82,7 +82,7 @@ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(setImmediate)};
   assert.deepEqual(events,["scroll","focus","scroll","focus","scroll","focus","scroll","focus"]);
   assert.deepEqual(posts,[{confirm:true},{confirm:true}],"presentation changed the Connect request");
 })().catch(e=>{console.error(e);process.exitCode=1});`
-	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+	if out, err := runNodeFixture(t, node, script); err != nil {
 		t.Fatalf("setup approval-card presentation: %v\n%s", err, out)
 	}
 }

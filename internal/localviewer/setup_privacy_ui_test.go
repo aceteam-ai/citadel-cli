@@ -65,7 +65,7 @@ const privacy=()=>element("checks").children[1].textContent;
   assert.equal(checks[1].detail,original,"render mutated the doctor result");
   assert.equal(rebuilds,0,"background polls rebuilt setup lists");
 })().catch(e=>{console.error(e);process.exitCode=1});`
-	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+	if out, err := runNodeFixture(t, node, script); err != nil {
 		t.Fatalf("setup privacy UI: %v\n%s", err, out)
 	}
 }
