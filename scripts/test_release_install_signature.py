@@ -71,8 +71,13 @@ class InstallSignatureTests(unittest.TestCase):
         shell = SCRIPT.read_text()
         root_ps = (SCRIPT.parent.parent / "install.ps1").read_text()
         script_ps = (SCRIPT.parent / "citadel.ps1").read_text()
+        node_shell = (SCRIPT.parent.parent / "install.sh").read_text()
+        packer_shell = (SCRIPT.parent.parent / "packer/scripts/04-citadel.sh").read_text()
         self.assertEqual(shell.count(spki_b64), 1)
         self.assertEqual(shell.count(key_id), 1)
+        for source in (node_shell, packer_shell):
+            self.assertEqual(source.count(spki_b64), 1)
+            self.assertEqual(source.count(key_id), 1)
         for source in (root_ps, script_ps):
             self.assertEqual(source.count(raw_b64), 1)
             self.assertEqual(source.count(key_id), 1)

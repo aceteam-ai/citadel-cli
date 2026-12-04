@@ -338,10 +338,14 @@ compromised, remove it in a release signed by the other key as soon as one is
 trusted fleet-wide.
 
 The bootstrap installers pin the same public key separately. Update
-`scripts/install.sh`, `install.ps1`, and `scripts/citadel.ps1` before a new
+`scripts/install.sh`, root `install.sh`, `packer/scripts/04-citadel.sh`,
+`install.ps1`, and `scripts/citadel.ps1` before a new
 signer is used; their key-set synchronization test fails if `trustedKeys`
 changes without an installer update. The macOS bootstrap additionally pins
 the public Developer ID team and requires an accepted notarization check.
+It requires OpenSSL with Ed25519 support to authenticate the manifest;
+`openssl@3` supplies this on macOS. The tap update helper checks the same
+signed manifest with the compiled verifier before changing formula hashes.
 
 ## Threat model
 
@@ -355,13 +359,11 @@ It does not protect against compromise of a trusted signing key, of the
 machine that runs the release flow, or of the source tree before a release is
 built. Downgrade refusal is a separate check in the install transaction
 (`update.ApplyRelease`), which refuses a release older than the installed one
-on every path. The Linux shell installer and both PowerShell entry points
-authenticate the checksum manifest with the compiled release key before
-trusting an archive hash. The macOS shell installer does the same when its
-OpenSSL supports Ed25519; on stock macOS it verifies the extracted command-line
-binary's code signature, notarization status and pinned Developer ID team
-and CLI identifier before install, without trusting an unsigned checksum. That
-stock-macOS check binds the team and identifier, not the release version; the
-installer still checks the signed manifest when a capable OpenSSL is present.
-The designated requirement needs a real-Mac check after merge. The root-run node
-installer path, Packer path and Homebrew tap have separate bootstrap paths.
+on every path. The CLI shell installers on Linux and macOS, the root-run node
+installer, the Packer provisioner and both PowerShell entry points authenticate
+the checksum manifest with the compiled release key before trusting an archive
+hash. The macOS CLI installer also verifies the extracted binary's code
+signature, notarization status, pinned Developer ID team and CLI identifier.
+If Ed25519 verification is unavailable, installation stops before downloading
+the archive. The Homebrew tap formula pins hashes per version, and its update
+helper authenticates the signed manifest before changing those pins.

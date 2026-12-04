@@ -65,6 +65,9 @@ jobs:
           CITADEL_REQUIRE_POWERSHELL: pwsh
         run: python3 -I -B -m unittest discover -s scripts -p 'test_release_*.py'
 
+      - name: Linux first-install signature flows
+        run: python3 -I -B -m unittest discover -s scripts -p 'test_bootstrap_install_signature.py'
+
       - name: go vet
         run: go vet ./...
 
@@ -153,6 +156,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+
+      - name: macOS first-install signature flow
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          PATH="$(brew --prefix openssl@3)/bin:$PATH" python3 -I -B -m unittest discover -s scripts -p 'test_bootstrap_install_signature.py'
 
       - name: Set up Go
         uses: actions/setup-go@v5
