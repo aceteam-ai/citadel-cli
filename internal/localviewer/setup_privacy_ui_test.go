@@ -56,6 +56,12 @@ const privacy=()=>element("checks").children[1].textContent;
     await timers.get(5000)();
     if (unknown) assert.match(element("setup-updates-state").textContent,/This copy can't update itself|Couldn't read the update setting/);
   }
+  checks[0].status="FAIL";
+  await timers.get(5000)();
+  assert.equal(element("status-title").textContent,"Needs attention");
+  assert.equal(element("attention").hidden,false);
+  assert.equal(element("attention-list").children[0]._message.textContent,"Citadel needs Microsoft Edge or Google Chrome to browse. ");
+  assert.doesNotMatch(element("checks").children[0].textContent,/Synthetic browser/);
   assert.equal(checks[1].detail,original,"render mutated the doctor result");
   assert.equal(rebuilds,0,"background polls rebuilt setup lists");
 })().catch(e=>{console.error(e);process.exitCode=1});`

@@ -88,10 +88,10 @@
     updateStatus();
   };
 
-  function setText(id, value) {
-    const el = $(id);
+  function setNodeText(el, value) {
     if (el.textContent !== value) el.textContent = value;
   }
+  function setText(id, value) { setNodeText($(id), value); }
 
   // Stable rows keep controls and screen-reader context in place across polls.
   function syncRows(id, items, key, update) {
@@ -154,8 +154,8 @@
         row._message = document.createElement("span"); row.appendChild(row._message);
         row._button = document.createElement("button"); row.appendChild(row._button);
       }
-      row._message.textContent = message + " ";
-      row._button.textContent = label;
+      setNodeText(row._message, message + " ");
+      setNodeText(row._button, label);
       row._button.onclick = c.what === "Test launch" ? () => $("full-check").click() : () => showDetails($("checks"));
     });
   }
@@ -185,13 +185,15 @@
         row._file = document.createElement("details"); row.appendChild(row._file);
         const summary = document.createElement("summary"); summary.textContent = "Show settings file"; row._file.appendChild(summary);
         row._path = document.createElement("code"); row._file.appendChild(row._path);
+        row._note = document.createElement("p"); row._file.appendChild(row._note);
       }
-      row._name.textContent = a.title + " ";
-      row._state.textContent = a.state === "connected" ? "Connected" : "";
+      setNodeText(row._name, a.title + " ");
+      setNodeText(row._state, a.state === "connected" ? "Connected" : "");
       row._button.hidden = a.state === "connected";
-      row._button.textContent = "Connect";
+      setNodeText(row._button, "Connect");
       row._button.onclick = () => askConnect(a);
-      row._path.textContent = a.path || "";
+      setNodeText(row._path, a.path || "");
+      setNodeText(row._note, a.note ? "Citadel isn't sure where this app keeps its settings. Check the file before connecting." : "");
     });
     $("other-apps").hidden = !missing.length;
     setText("other-apps-summary", missing.length + " more supported apps aren't installed");
@@ -219,10 +221,10 @@
         row._sub = document.createElement("span"); row.appendChild(row._sub);
         row._button = document.createElement("button"); row.appendChild(row._button);
       }
-      row._title.textContent = s.empty ? "No sessions right now." : (s.goal || "Session");
-      row._sub.textContent = s.empty ? " Ask your agent app to browse a site." : " On " + (s.domain || "a site") + ". " + (s.driver === "human" ? "You're in control." : "Agent is browsing.");
+      setNodeText(row._title, s.empty ? "No sessions right now." : (s.goal || "Session"));
+      setNodeText(row._sub, s.empty ? " Ask your agent app to browse a site." : " On " + (s.domain || "a site") + ". " + (s.driver === "human" ? "You're in control." : "Agent is browsing."));
       row._button.hidden = !!s.empty;
-      row._button.textContent = "Watch";
+      setNodeText(row._button, "Watch");
       row._button.onclick = () => $("open-viewer").click();
     });
     setText("sessions-note", st.sessions_note && st.sessions?.length ? "Another agent app is using Citadel's browser." : "");
@@ -321,7 +323,7 @@
     const waiting = st.stage === "waiting" && st.user_code && st.verification_url;
     $("enroll-code").hidden = !waiting;
     if (waiting) {
-      $("enroll-user-code").textContent = st.user_code;
+      setText("enroll-user-code", st.user_code);
       $("enroll-link").href = st.verification_url;
       showQR(st.verification_url);
       // Bring the approval code into view once, without taking the human's
@@ -342,7 +344,7 @@
     if (!done.hidden) {
       const node = st.node_name ? "\"" + st.node_name + "\"" : "This PC";
       const org = st.org_name ? " in " + st.org_name : "";
-      done.textContent = st.stage === "connected" ? "Connected: " + node + org + "." : node + " is already connected" + org + ".";
+      setNodeText(done, st.stage === "connected" ? "Connected: " + node + org + "." : node + " is already connected" + org + ".");
     }
     $("enroll-posture").hidden = true;
     // Enrollment state keeps the initial receipt. Permission polling and human

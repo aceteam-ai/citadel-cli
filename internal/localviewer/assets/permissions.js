@@ -26,6 +26,8 @@
     if (!st.available) { renderPosture(""); return; }
     $("perm-files").checked = !!st.files;
     $("perm-shell").checked = !!st.shell;
+    if ($("perm-browse-state")) $("perm-browse-state").textContent = st.public_only ? "On" : "Check settings";
+    if ($("perm-other-state")) $("perm-other-state").textContent = st.console || st.desktop ? "On outside this page" : "Off";
     $("perm-workspace").textContent = st.workspace || "the Citadel workspace folder";
     const roots = Array.isArray(st.authorized_roots) ? st.authorized_roots.filter(root => typeof root === "string" && root.length > 0) : [];
     const folders = "Configured extra read folders: " + (roots.length ? roots.join("; ") : "none reported") + ".";
