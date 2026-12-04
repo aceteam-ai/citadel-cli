@@ -622,12 +622,20 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 		} else {
 			cx, cy = *x, *y
 		}
-		if guarded {
+		probe := TargetProbe{Kind: "click", Selector: selector, X: x, Y: y}
+		targetKey := fmt.Sprintf("%d/%s/%s", p.port, p.id, p.ws)
+		checkTarget := func() error {
 			info, probeErr := inspectTargetCachedOn(r.conn, TargetProbe{
-				Kind: "click", Selector: selector, X: x, Y: y,
-			}, r.fence, &s.formWorld, fmt.Sprintf("%d/%s/%s", p.port, p.id, p.ws))
+				Kind: probe.Kind, Selector: probe.Selector, X: probe.X, Y: probe.Y,
+			}, r.fence, &s.formWorld, targetKey)
 			if probeErr != nil || !info.Resolved || info.GuardToken != expected {
 				return ErrTargetChanged
+			}
+			return nil
+		}
+		if guarded {
+			if err := checkTarget(); err != nil {
+				return err
 			}
 		}
 		// Selector settling awaits page JavaScript, during which a human can
@@ -638,7 +646,11 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 			return err
 		}
 		r.eff.Dispatched = true
-		if err := r.clickSequence(cx, cy); err != nil {
+		var beforePress func() error
+		if guarded {
+			beforePress = checkTarget
+		}
+		if err := r.clickSequenceWithCheck(cx, cy, beforePress); err != nil {
 			return err
 		}
 		r.eff.Clicked = true

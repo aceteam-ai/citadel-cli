@@ -527,14 +527,14 @@ func targetProbeResult(info platform.TargetInfo, kind string) ([]byte, error) {
 		return nil, err
 	}
 	if kind == "click" {
-		if info.Entry && !info.Actionable {
+		if info.Entry && info.NativeEntry && !info.Actionable && !info.LinkScript && !info.OuterAction {
 			result["actionable"] = false
 		}
 		get := localcobrowse.GuardedTopLevelGET(info)
 		if info.Tag == "a" {
 			result["top_level_get"] = get
 		}
-		if !info.InForm && (get || ((info.Role == "tab" || info.Role == "menuitem" || info.Disclosure) &&
+		if !info.InForm && !info.LinkScript && !info.OuterAction && (get || (info.NativeToggle &&
 			localcobrowse.Classify("click", "", info).Class == localcobrowse.ClassFill)) {
 			result["in_form"] = false
 		}

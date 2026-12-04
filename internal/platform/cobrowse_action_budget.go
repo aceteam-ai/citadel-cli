@@ -591,6 +591,12 @@ var errReadBackNoDriver = errors.New("input was sent, but control left the agent
 // clickSequence sends move, press and release over the action's connection and
 // records the press so a timeout between press and release can be released.
 func (r *actionRun) clickSequence(x, y float64) error {
+	return r.clickSequenceWithCheck(x, y, nil)
+}
+
+// clickSequenceWithCheck rechecks a guarded target after the mouse move,
+// since hover handlers can change the click path before the press.
+func (r *actionRun) clickSequenceWithCheck(x, y float64, beforePress func() error) error {
 	if _, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{
 		"type": "mouseMoved", "x": x, "y": y, "button": "none",
 	}); err != nil {
@@ -601,6 +607,14 @@ func (r *actionRun) clickSequence(x, y float64) error {
 	// move went out, a lost driver is an incomplete action, not a refusal.
 	if err := r.midActionFence(); err != nil {
 		return err
+	}
+	if beforePress != nil {
+		if err := beforePress(); err != nil {
+			return err
+		}
+		if err := r.midActionFence(); err != nil {
+			return err
+		}
 	}
 	r.pressed, r.px, r.py = true, x, y
 	if _, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{

@@ -221,11 +221,11 @@ func TestTargetProbeResultExplicitSafeAssertions(t *testing.T) {
 		key  string
 		want any
 	}{
-		{"text entry", func() platform.TargetInfo { v := base; v.Tag = "input"; v.Entry = true; return v }(), "actionable", false},
-		{"tab", func() platform.TargetInfo {
+		{"text entry", func() platform.TargetInfo { v := base; v.Tag = "input"; v.Entry = true; v.NativeEntry = true; return v }(), "actionable", false},
+		{"native disclosure", func() platform.TargetInfo {
 			v := base
-			v.Tag = "button"
-			v.Role = "tab"
+			v.Tag = "summary"
+			v.NativeToggle = true
 			v.Name = "Details"
 			v.Actionable = true
 			return v
@@ -247,6 +247,27 @@ func TestTargetProbeResultExplicitSafeAssertions(t *testing.T) {
 			v.LinkScript = true
 			return v
 		}(), "top_level_get", false},
+	}
+	for _, tc := range []struct {
+		name string
+		info platform.TargetInfo
+		key  string
+	}{
+		{"role marker without native toggle", platform.TargetInfo{Resolved: true, GuardToken: token, Tag: "button", Role: "tab", Name: "Details", Actionable: true}, "in_form"},
+		{"text entry with focus handler", platform.TargetInfo{Resolved: true, GuardToken: token, Tag: "input", Entry: true, NativeEntry: true, LinkScript: true}, "actionable"},
+		{"role textbox without native entry", platform.TargetInfo{Resolved: true, GuardToken: token, Tag: "div", Role: "textbox", Entry: true}, "actionable"},
+	} {
+		out, err := targetProbeResult(tc.info, "click")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := got[tc.key]; exists {
+			t.Fatalf("%s asserted %s: %v", tc.name, tc.key, got)
+		}
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

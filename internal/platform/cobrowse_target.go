@@ -94,8 +94,12 @@ type TargetInfo struct {
 	LinkTarget   string `json:"-"`
 	LinkRel      string `json:"-"`
 	LinkDownload bool   `json:"-"`
+	LinkPing     bool   `json:"-"`
 	LinkScript   bool   `json:"-"`
+	OuterAction  bool   `json:"-"`
 	Disclosure   bool   `json:"-"`
+	NativeEntry  bool   `json:"-"`
+	NativeToggle bool   `json:"-"`
 }
 
 // FormDigestScript is the in-page encoding and hash of a form's fields, shared
@@ -360,27 +364,6 @@ const targetProbeScript = `(function(kind, selector, px, py){
 		if (!id) { id = ids.next++; ids.elements.set(e, id); }
 		return id;
 	}
-	function hasScriptHandler(e){
-		// If CDP cannot expose registered listeners, do not assert a safe GET.
-		if (typeof getEventListeners !== "function") return true;
-		for (var n = e; n; n = n.parentNode || (n.host || null)) {
-			if (n.onclick || n.onmousedown || n.onmouseup || n.onpointerdown || n.onpointerup) return true;
-			var listeners;
-			try { listeners = getEventListeners(n); } catch (x) { return true; }
-			if (!listeners) return true;
-			for (var kind of ["click", "auxclick", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend"]) {
-				if (listeners[kind] && listeners[kind].length) return true;
-			}
-		}
-		if (window.onclick || window.onmousedown || window.onmouseup || window.onpointerdown || window.onpointerup) return true;
-		var winListeners;
-		try { winListeners = getEventListeners(window); } catch (x) { return true; }
-		if (!winListeners) return true;
-		for (var kind of ["click", "auxclick", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend"]) {
-			if (winListeners[kind] && winListeners[kind].length) return true;
-		}
-		return false;
-	}
 	var out = {resolved: false, page_url: location.href};
 	var el = null;
 	if (kind === "key" || kind === "type") {
@@ -397,10 +380,14 @@ const targetProbeScript = `(function(kind, selector, px, py){
 			try { el.scrollIntoView({block: "center", inline: "center", behavior: "instant"}); } catch (e) {}
 			var br = el.getBoundingClientRect();
 			var cx = br.x + br.width / 2, cy = br.y + br.height / 2;
-			if (br.width > 0 && br.height > 0 && cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight) {
-				var hit = deepPoint(cx, cy);
-				if (hit && (hit === el || el.contains(hit))) el = hit;
+			if (!(br.width > 0 && br.height > 0 && cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight)) {
+				out.reason = "click point is outside the viewport"; return out;
 			}
+			var hit = deepPoint(cx, cy);
+			if (!hit || (hit !== el && !el.contains(hit))) {
+				out.reason = "another element covers the click point"; return out;
+			}
+			el = hit;
 		}
 	} else if (typeof px === "number" && typeof py === "number") {
 		el = deepPoint(px, py);
@@ -450,6 +437,11 @@ const targetProbeScript = `(function(kind, selector, px, py){
 			if (control.matches(actSel)) act = control;
 		} else if (control && fileInput(control) && (!act || act === lab) && !interactiveDescendant(el, lab)) { t = lab; }
 	}
+	for (var outer = t.parentElement; outer; outer = outer.parentElement) {
+		if (outer.matches("button,a[href],input,summary,[role=button],[role=link],[onclick],[form],form")) {
+			out.outer_action = true; break;
+		}
+	}
 	tag = t.tagName.toLowerCase();
 	var cs = null; try { cs = getComputedStyle(t); } catch (e) {}
 	var role = (t.getAttribute("role") || "").toLowerCase();
@@ -463,14 +455,18 @@ const targetProbeScript = `(function(kind, selector, px, py){
 	out.actionable = !!act || (!isEntry && ((cs && cs.cursor === "pointer") || t.hasAttribute("tabindex")));
 	out.entry = isEntry;
 	out.composer = tag === "textarea" || !!t.isContentEditable || role === "textbox";
+	out.native_entry = tag === "textarea" || !!t.isContentEditable ||
+		(tag === "input" && !/^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/.test(type));
 	out.target_identity = identity(t);
 	out.disclosure = tag === "summary" || t.hasAttribute("aria-expanded");
+	out.native_toggle = tag === "summary" && t.parentElement && t.parentElement.tagName === "DETAILS" && t.parentElement.firstElementChild === t;
 	if (tag === "a" && t.href) {
 		out.href = abs(t.getAttribute("href") || t.href);
-		out.link_target = t.getAttribute("target") || "";
+		var baseTarget = document.querySelector("base[target]");
+		out.link_target = t.getAttribute("target") || (baseTarget ? baseTarget.getAttribute("target") : "") || "";
 		out.link_rel = t.getAttribute("rel") || "";
 		out.link_download = t.hasAttribute("download");
-		out.link_script = hasScriptHandler(t);
+		out.link_ping = t.hasAttribute("ping");
 	}
 	var HF = HTMLFormElement.prototype, EP = Element.prototype;
 	var env = {
@@ -640,7 +636,7 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 	pyj, _ := json.Marshal(py)
 	expr := fmt.Sprintf("%s(%s,%s,%s,%s)", targetProbeScript,
 		jsStringLiteral(p.Kind), jsStringLiteral(p.Selector), pxj, pyj)
-	res, err := c.Call("Runtime.evaluate", map[string]any{"expression": expr, "contextId": contextID, "returnByValue": true, "awaitPromise": false, "includeCommandLineAPI": true})
+	res, err := c.Call("Runtime.evaluate", map[string]any{"expression": expr, "contextId": contextID, "returnByValue": true, "awaitPromise": false})
 	if err != nil {
 		// A lost document is refused now. The next probe obtains a fresh frame
 		// tree and recreates its context; no stale read or action is retried.
@@ -677,8 +673,21 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 		info.LinkTarget, _ = val["link_target"].(string)
 		info.LinkRel, _ = val["link_rel"].(string)
 		info.LinkDownload, _ = val["link_download"].(bool)
-		info.LinkScript, _ = val["link_script"].(bool)
+		info.LinkPing, _ = val["link_ping"].(bool)
+		info.OuterAction, _ = val["outer_action"].(bool)
 		info.Disclosure, _ = val["disclosure"].(bool)
+		info.NativeEntry, _ = val["native_entry"].(bool)
+		info.NativeToggle, _ = val["native_toggle"].(bool)
+		if p.Kind == "click" {
+			// Page listeners are invisible from the isolated snapshot world. A
+			// failed or incomplete CDP inspection never licenses a safe click.
+			info.LinkScript = !pageInputListenersAbsent(c)
+		}
+		if err := fence(); err != nil {
+			return TargetInfo{}, err
+		}
+		hashedInfo := info
+		hashedInfo.Rect = TargetRect{}
 		bound, err := json.Marshal(struct {
 			Target       string
 			Frame        string
@@ -690,9 +699,13 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 			LinkTarget   string
 			LinkRel      string
 			LinkDownload bool
+			LinkPing     bool
 			LinkScript   bool
+			OuterAction  bool
 			Disclosure   bool
-		}{target, frame, loader, contextID, identity, p, info, info.LinkTarget, info.LinkRel, info.LinkDownload, info.LinkScript, info.Disclosure})
+			NativeEntry  bool
+			NativeToggle bool
+		}{target, frame, loader, contextID, identity, p, hashedInfo, info.LinkTarget, info.LinkRel, info.LinkDownload, info.LinkPing, info.LinkScript, info.OuterAction, info.Disclosure, info.NativeEntry, info.NativeToggle})
 		if err != nil {
 			return TargetInfo{}, err
 		}
@@ -700,4 +713,71 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 		info.GuardToken = hex.EncodeToString(digest[:])
 	}
 	return info, nil
+}
+
+// pageInputListenersAbsent asks CDP for listeners in the page's main world.
+// Inspecting the document with an unbounded subtree depth also covers
+// delegated handlers on ancestors and shadow roots. Any protocol ambiguity
+// returns false, so the caller withholds safe click assertions.
+func pageInputListenersAbsent(c cdpCaller) bool {
+	root, err := c.Call("DOM.getDocument", map[string]any{"depth": 0, "pierce": true})
+	if err != nil {
+		return false
+	}
+	doc, _ := root["root"].(map[string]any)
+	nodeID, ok := doc["nodeId"].(float64)
+	if !ok || nodeID <= 0 {
+		return false
+	}
+	resolved, err := c.Call("DOM.resolveNode", map[string]any{"nodeId": int(nodeID)})
+	if err != nil {
+		return false
+	}
+	docObject, _ := resolved["object"].(map[string]any)
+	docID, _ := docObject["objectId"].(string)
+	if docID == "" {
+		return false
+	}
+	if !objectInputListenersAbsent(c, docID, -1) {
+		return false
+	}
+	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "this", "returnByValue": false})
+	if err != nil {
+		return false
+	}
+	winObject, _ := win["result"].(map[string]any)
+	winID, _ := winObject["objectId"].(string)
+	winClass, _ := winObject["className"].(string)
+	return winID != "" && winClass == "Window" && objectInputListenersAbsent(c, winID, 0)
+}
+
+var unsafeClickEvents = map[string]bool{
+	"click": true, "auxclick": true, "mousedown": true, "mouseup": true,
+	"pointerdown": true, "pointerup": true, "touchstart": true, "touchend": true,
+	"mouseover": true, "mouseenter": true, "mousemove": true,
+	"pointerover": true, "pointermove": true, "focus": true, "focusin": true,
+}
+
+func objectInputListenersAbsent(c cdpCaller, objectID string, depth int) bool {
+	result, err := c.Call("DOMDebugger.getEventListeners", map[string]any{
+		"objectId": objectID, "depth": depth, "pierce": true,
+	})
+	if err != nil {
+		return false
+	}
+	listeners, ok := result["listeners"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range listeners {
+		listener, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		kind, ok := listener["type"].(string)
+		if !ok || unsafeClickEvents[kind] {
+			return false
+		}
+	}
+	return true
 }

@@ -14,6 +14,7 @@ type snapshotCaller struct {
 	loader    string
 	identity  float64
 	hash      string
+	listeners []any
 	evalError error
 	exception bool
 }
@@ -34,7 +35,20 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 		return result, nil
 	case "Page.createIsolatedWorld":
 		return map[string]any{"executionContextId": f.world}, nil
+	case "DOM.getDocument":
+		return map[string]any{"root": map[string]any{"nodeId": 1.0}}, nil
+	case "DOM.resolveNode":
+		return map[string]any{"object": map[string]any{"objectId": "document"}}, nil
+	case "DOMDebugger.getEventListeners":
+		listeners := f.listeners
+		if listeners == nil {
+			listeners = []any{}
+		}
+		return map[string]any{"listeners": listeners}, nil
 	case "Runtime.evaluate":
+		if params["expression"] == "this" {
+			return map[string]any{"result": map[string]any{"objectId": "window", "className": "Window"}}, nil
+		}
 		if f.evalError != nil {
 			return nil, f.evalError
 		}
@@ -51,6 +65,19 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 		return map[string]any{"result": map[string]any{"value": map[string]any{"resolved": true, "target_identity": identity, "content_hash": hash, "form_files": []any{map[string]any{"field": "att", "name": "invoice.txt", "size": 8.0, "type": "text/plain", "last_modified": 100.0}}}}}, nil
 	}
 	panic("unexpected CDP method")
+}
+
+func TestPageInputListenersFailClosed(t *testing.T) {
+	for _, kind := range []string{"click", "mousedown", "pointermove", "focusin"} {
+		f := &snapshotCaller{listeners: []any{map[string]any{"type": kind}}}
+		if pageInputListenersAbsent(f) {
+			t.Fatalf("%s listener was treated as absent", kind)
+		}
+	}
+	f := &snapshotCaller{fail: "DOMDebugger.getEventListeners"}
+	if pageInputListenersAbsent(f) {
+		t.Fatal("a failed listener inspection was treated as safe")
+	}
 }
 
 func TestTargetGuardTokenBindsElementDocumentAndFacts(t *testing.T) {
@@ -153,7 +180,7 @@ func TestFormSnapshotRequiresIsolatedWorld(t *testing.T) {
 	if err != nil || !info.Resolved || len(info.GuardToken) != 64 || info.ContentHash != "bound" || len(info.FormFiles) != 1 || info.FormFiles[0].Name != "invoice.txt" {
 		t.Fatalf("snapshot: %+v %v", info, err)
 	}
-	if f.params["Page.createIsolatedWorld"]["frameId"] != "root" || f.params["Runtime.evaluate"]["contextId"] != 17 || checks != 4 {
+	if f.params["Page.createIsolatedWorld"]["frameId"] != "root" || checks != 5 {
 		t.Fatalf("missing frame/context/fences: %+v checks=%d", f.params, checks)
 	}
 	for _, world := range []any{nil, 0.0, -1.0, 1.5, "17"} {

@@ -20,6 +20,8 @@ func TestGuardedTopLevelGET(t *testing.T) {
 		{"different private suffix tenant", func(v *platform.TargetInfo) { v.Href = "https://bob.github.io/next" }, false},
 		{"fragment only", func(v *platform.TargetInfo) { v.Href = "https://alice.github.io/start#next" }, false},
 		{"download", func(v *platform.TargetInfo) { v.LinkDownload = true }, false},
+		{"ping request", func(v *platform.TargetInfo) { v.LinkPing = true }, false},
+		{"outer action", func(v *platform.TargetInfo) { v.OuterAction = true }, false},
 		{"new tab target", func(v *platform.TargetInfo) { v.LinkTarget = "_blank" }, false},
 		{"named target", func(v *platform.TargetInfo) { v.LinkTarget = "popup" }, false},
 		{"new tab rel", func(v *platform.TargetInfo) { v.LinkRel = "noopener" }, false},

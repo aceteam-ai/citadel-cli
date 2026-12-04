@@ -7,20 +7,66 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-// The browser CI jobs opt in to this fixture on Linux and Windows.
-func TestRealBrowserGuardedClickRefusesBeforeMouseEvent(t *testing.T) {
+// Each CI browser job selects one platform-specific name for this fixture.
+func TestCobrowseRealBrowserGuardedTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Windows browser job uses its own test name")
+	}
+	runGuardedTargetBrowserFixture(t)
+}
+
+func TestWindowsRealBrowserGuardedTarget(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("the Linux browser job uses its own test name")
+	}
+	runGuardedTargetBrowserFixture(t)
+}
+
+func runGuardedTargetBrowserFixture(t *testing.T) {
 	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
 		t.Skip("native browser fixture runs in browser CI")
 	}
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/plain":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a>`)
+			return
+		case "/page-listener":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('click', e => e.preventDefault())</script>`)
+			return
+		case "/hover-listener":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('mousemove', () => {})</script>`)
+			return
+		case "/focus-listener":
+			fmt.Fprint(w, `<input id="entry" type="text"><script>document.querySelector('#entry').addEventListener('focus', () => {})</script>`)
+			return
+		case "/role":
+			fmt.Fprint(w, `<button id="tab" role="tab">Details</button>`)
+			return
+		case "/nested":
+			fmt.Fprint(w, `<form id="f" method="post"></form><button form="f"><span id="tab" role="tab">Details</span></button>`)
+			return
+		case "/overlay":
+			fmt.Fprint(w, `<a id="safe" href="/next" style="position:absolute;left:20px;top:20px;width:100px;height:40px">Read</a><button style="position:absolute;left:20px;top:20px;width:100px;height:40px">Send</button>`)
+			return
+		case "/move-overlay":
+			fmt.Fprint(w, `<output id="state">0</output><button id="go" style="position:absolute;left:20px;top:40px;width:100px;height:40px" onmousemove="document.querySelector('#cover').style.display='block'" onclick="document.querySelector('#state').textContent='1'">Open</button><button id="cover" style="display:none;position:absolute;left:20px;top:40px;width:100px;height:40px">Cover</button>`)
+			return
+		case "/base":
+			fmt.Fprint(w, `<base target="_blank"><a id="safe" href="/next">Read more</a>`)
+			return
+		case "/ping":
+			fmt.Fprint(w, `<a id="safe" href="/next" ping="/track">Read more</a>`)
+			return
+		}
 		fmt.Fprint(w, `<output id="state">0,0</output><button id="go" onclick="window.clicks++;show()">Open</button>
-<a id="safe" href="/next">Read more</a><a id="scripted" href="/next" onclick="return false">Read here</a>
 <script>window.moves=0;window.clicks=0;function show(){document.querySelector('#state').textContent=window.moves+','+window.clicks}
 document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 	}))
@@ -39,14 +85,6 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 	info, err := m.InspectTarget(st.ID, TargetProbe{Kind: "click", Selector: "#go"})
 	if err != nil || !info.Resolved || len(info.GuardToken) != 64 {
 		t.Fatalf("target probe: %+v %v", info, err)
-	}
-	safe, err := m.InspectTarget(st.ID, TargetProbe{Kind: "click", Selector: "#safe"})
-	if err != nil || !safe.Resolved || safe.LinkScript || safe.Href != page.URL+"/next" {
-		t.Fatalf("plain GET anchor was not classified: %+v %v", safe, err)
-	}
-	scripted, err := m.InspectTarget(st.ID, TargetProbe{Kind: "click", Selector: "#scripted"})
-	if err != nil || !scripted.Resolved || !scripted.LinkScript {
-		t.Fatalf("script-handled anchor was classified as plain: %+v %v", scripted, err)
 	}
 	for _, token := range []string{"", strings.Repeat("0", 64)} {
 		if _, err := m.ClickGuarded(st.ID, "#go", nil, nil, token); !errors.Is(err, ErrTargetChanged) {
@@ -77,5 +115,49 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 	out, err = m.ExtractBounded(st.ID, "#state", nil, 20)
 	if err != nil || out.Text != "0,0" {
 		t.Fatalf("stale token dispatched mouse input: %+v %v", out, err)
+	}
+	for _, tc := range []struct {
+		path, selector string
+		check          func(TargetInfo) bool
+	}{
+		{"/plain", "#safe", func(v TargetInfo) bool { return v.Resolved && !v.LinkScript && v.Href == page.URL+"/next" }},
+		{"/page-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/hover-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/focus-listener", "#entry", func(v TargetInfo) bool { return v.Resolved && v.NativeEntry && v.LinkScript }},
+		{"/role", "#tab", func(v TargetInfo) bool { return v.Resolved && !v.NativeToggle }},
+		{"/nested", "#tab", func(v TargetInfo) bool { return v.Resolved && v.OuterAction }},
+		{"/overlay", "#safe", func(v TargetInfo) bool { return !v.Resolved }},
+		{"/base", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkTarget == "_blank" }},
+		{"/ping", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkPing }},
+	} {
+		if _, err := m.Navigate(st.ID, page.URL+tc.path); err != nil {
+			t.Fatalf("navigate %s: %v", tc.path, err)
+		}
+		waitCond(t, 30*time.Second, tc.path, func() bool {
+			_, err := m.ExtractBounded(st.ID, tc.selector, nil, 20)
+			return err == nil
+		})
+		got, err := m.InspectTarget(st.ID, TargetProbe{Kind: "click", Selector: tc.selector})
+		if err != nil || !tc.check(got) {
+			t.Fatalf("probe %s: %+v %v", tc.path, got, err)
+		}
+	}
+	if _, err := m.Navigate(st.ID, page.URL+"/move-overlay"); err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 30*time.Second, "move overlay", func() bool {
+		_, err := m.ExtractBounded(st.ID, "#go", nil, 20)
+		return err == nil
+	})
+	moveTarget, err := m.InspectTarget(st.ID, TargetProbe{Kind: "click", Selector: "#go"})
+	if err != nil || !moveTarget.Resolved {
+		t.Fatalf("move target: %+v %v", moveTarget, err)
+	}
+	if _, err := m.ClickGuarded(st.ID, "#go", nil, nil, moveTarget.GuardToken); err == nil {
+		t.Fatal("hover overlay was clicked")
+	}
+	out, err = m.ExtractBounded(st.ID, "#state", nil, 20)
+	if err != nil || out.Text != "0" {
+		t.Fatalf("hover overlay dispatched a click: %+v %v", out, err)
 	}
 }
