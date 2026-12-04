@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -180,6 +181,100 @@ func TestCobrowseSession_ClickRequiresSessionID(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error when click has no session_id")
+	}
+}
+
+func TestCobrowseSession_InspectTargetRequiresAResolvedAddress(t *testing.T) {
+	for _, payload := range []map[string]string{
+		{"action": CobrowseSessionActionInspectTarget, "selector": "#go"},
+		{"action": CobrowseSessionActionInspectTarget, "session_id": "missing"},
+		{"action": CobrowseSessionActionInspectTarget, "session_id": "missing", "selector": "#go", "x": "1", "y": "2"},
+	} {
+		if _, err := runSession(t, payload); err == nil || strings.Contains(err.Error(), "no such browser session") {
+			t.Fatalf("payload %v was not refused before browser lookup: %v", payload, err)
+		}
+	}
+	_, err := runSession(t, map[string]string{
+		"action": CobrowseSessionActionInspectTarget, "session_id": "missing", "selector": "#go",
+	})
+	wantUnknownSessionErr(t, err)
+}
+
+func TestCobrowseSession_GuardedClickMissingTokenFailsClosed(t *testing.T) {
+	for _, token := range []string{"", "not-a-token"} {
+		_, err := runSession(t, map[string]string{
+			"action": CobrowseSessionActionClick, "session_id": "missing", "selector": "#go",
+			"expected_target_token": token,
+		})
+		if !errors.Is(err, platform.ErrTargetChanged) {
+			t.Fatalf("token %q: got %v, want target refusal", token, err)
+		}
+	}
+}
+
+func TestTargetProbeResultExplicitSafeAssertions(t *testing.T) {
+	token := strings.Repeat("a", 64)
+	base := platform.TargetInfo{Resolved: true, GuardToken: token, PageURL: "https://alice.github.io/start"}
+	tests := []struct {
+		name string
+		info platform.TargetInfo
+		key  string
+		want any
+	}{
+		{"text entry", func() platform.TargetInfo { v := base; v.Tag = "input"; v.Entry = true; return v }(), "actionable", false},
+		{"tab", func() platform.TargetInfo {
+			v := base
+			v.Tag = "button"
+			v.Role = "tab"
+			v.Name = "Details"
+			v.Actionable = true
+			return v
+		}(), "in_form", false},
+		{"same site link", func() platform.TargetInfo {
+			v := base
+			v.Tag = "a"
+			v.Name = "Next"
+			v.Actionable = true
+			v.Href = "https://alice.github.io/next"
+			return v
+		}(), "top_level_get", true},
+		{"script link", func() platform.TargetInfo {
+			v := base
+			v.Tag = "a"
+			v.Name = "Next"
+			v.Actionable = true
+			v.Href = "https://alice.github.io/next"
+			v.LinkScript = true
+			return v
+		}(), "top_level_get", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := targetProbeResult(tc.info, "click")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got["guard_token"] != token || got[tc.key] != tc.want {
+				t.Fatalf("probe result: %v", got)
+			}
+		})
+	}
+	unknown, err := targetProbeResult(platform.TargetInfo{PageURL: base.PageURL}, "click")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(unknown, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"guard_token", "actionable", "in_form", "top_level_get"} {
+		if _, exists := got[key]; exists {
+			t.Fatalf("unknown target asserted %s: %v", key, got)
+		}
 	}
 }
 

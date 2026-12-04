@@ -228,6 +228,34 @@ func Classify(kind, key string, t platform.TargetInfo) Decision {
 	return Decision{Class: ClassCommit, Reason: "unknown action"}
 }
 
+// GuardedTopLevelGET is the narrow link assertion used by a remote session
+// grant. Any uncertain navigation retains per-action approval.
+func GuardedTopLevelGET(t platform.TargetInfo) bool {
+	if !t.Resolved || t.Tag != "a" || t.Href == "" || t.InForm || t.LinkDownload || t.LinkScript {
+		return false
+	}
+	if target := strings.TrimSpace(t.LinkTarget); target != "" && !strings.EqualFold(target, "_self") {
+		return false
+	}
+	for _, rel := range strings.Fields(strings.ToLower(t.LinkRel)) {
+		if rel == "external" || rel == "opener" || rel == "noreferrer" || rel == "noopener" {
+			return false
+		}
+	}
+	link, err := url.Parse(t.Href)
+	if err != nil || (link.Scheme != "http" && link.Scheme != "https") || sameDocument(link, t.PageURL) {
+		return false
+	}
+	page, err := url.Parse(t.PageURL)
+	if err != nil || (page.Scheme != "http" && page.Scheme != "https") ||
+		(page.Scheme == "https" && link.Scheme != "https") {
+		return false
+	}
+	site := RegistrableDomain(t.PageURL)
+	return site != UnknownDomain && site == RegistrableDomain(t.Href) &&
+		Classify("click", "", t).Class == ClassNavigate
+}
+
 func activation(t platform.TargetInfo) Decision {
 	label := t.Name
 	var link *url.URL

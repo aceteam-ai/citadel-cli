@@ -8,6 +8,7 @@ package platform
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -579,6 +580,24 @@ func (m *CobrowseSessionManager) ScreenshotStatus(id string) (string, CobrowseSe
 // in, but this also refuses a call that supplies neither, so a direct caller
 // gets the same clear error rather than a confusing CDP failure.
 func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (CobrowseSessionStatus, error) {
+	return m.click(id, selector, x, y, "", false)
+}
+
+// ClickGuarded refuses unless the live target still matches a prior probe.
+// The legacy Click path remains available for actions approved individually.
+func (m *CobrowseSessionManager) ClickGuarded(id, selector string, x, y *float64, expected string) (CobrowseSessionStatus, error) {
+	return m.click(id, selector, x, y, expected, true)
+}
+
+func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expected string, guarded bool) (CobrowseSessionStatus, error) {
+	if guarded {
+		if len(expected) != 64 {
+			return CobrowseSessionStatus{}, ErrTargetChanged
+		}
+		if _, err := hex.DecodeString(expected); err != nil {
+			return CobrowseSessionStatus{}, ErrTargetChanged
+		}
+	}
 	s, err := m.sessionForAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
@@ -602,6 +621,14 @@ func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (Cobr
 			}
 		} else {
 			cx, cy = *x, *y
+		}
+		if guarded {
+			info, probeErr := inspectTargetCachedOn(r.conn, TargetProbe{
+				Kind: "click", Selector: selector, X: x, Y: y,
+			}, r.fence, &s.formWorld, fmt.Sprintf("%d/%s/%s", p.port, p.id, p.ws))
+			if probeErr != nil || !info.Resolved || info.GuardToken != expected {
+				return ErrTargetChanged
+			}
 		}
 		// Selector settling awaits page JavaScript, during which a human can
 		// take control or the active page can change. The final fence checks

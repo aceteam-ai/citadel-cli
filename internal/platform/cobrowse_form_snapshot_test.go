@@ -12,6 +12,8 @@ type snapshotCaller struct {
 	frame     string
 	fail      string
 	loader    string
+	identity  float64
+	hash      string
 	evalError error
 	exception bool
 }
@@ -39,9 +41,40 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 		if f.exception {
 			return map[string]any{"exceptionDetails": map[string]any{"text": "synthetic exception"}, "result": map[string]any{"value": map[string]any{"resolved": true}}}, nil
 		}
-		return map[string]any{"result": map[string]any{"value": map[string]any{"resolved": true, "content_hash": "bound", "form_files": []any{map[string]any{"field": "att", "name": "invoice.txt", "size": 8.0, "type": "text/plain", "last_modified": 100.0}}}}}, nil
+		identity, hash := f.identity, f.hash
+		if identity == 0 {
+			identity = 1
+		}
+		if hash == "" {
+			hash = "bound"
+		}
+		return map[string]any{"result": map[string]any{"value": map[string]any{"resolved": true, "target_identity": identity, "content_hash": hash, "form_files": []any{map[string]any{"field": "att", "name": "invoice.txt", "size": 8.0, "type": "text/plain", "last_modified": 100.0}}}}}, nil
 	}
 	panic("unexpected CDP method")
+}
+
+func TestTargetGuardTokenBindsElementDocumentAndFacts(t *testing.T) {
+	probe := func(frame, loader string, contextID, identity float64, hash string) string {
+		t.Helper()
+		f := &snapshotCaller{frame: frame, loader: loader, world: contextID, identity: identity, hash: hash}
+		info, err := inspectTargetOn(f, TargetProbe{Kind: "click", Selector: "#go"}, func() error { return nil })
+		if err != nil || len(info.GuardToken) != 64 {
+			t.Fatalf("probe: %+v %v", info, err)
+		}
+		return info.GuardToken
+	}
+	base := probe("frame", "loader", 17, 1, "bound")
+	for _, other := range []string{
+		probe("frame", "loader", 17, 2, "bound"),
+		probe("frame", "loader", 17, 1, "changed"),
+		probe("frame", "next-loader", 17, 1, "bound"),
+		probe("next-frame", "loader", 17, 1, "bound"),
+		probe("frame", "loader", 18, 1, "bound"),
+	} {
+		if other == base {
+			t.Fatal("target guard token ignored an identity, document, or fact change")
+		}
+	}
 }
 
 func TestFormSnapshotContextReuseIsDocumentScoped(t *testing.T) {
@@ -72,8 +105,9 @@ func TestFormSnapshotContextReuseIsDocumentScoped(t *testing.T) {
 		t.Fatal("lost context was accepted")
 	}
 	probe("next-target", "next-frame", "next-loader", 22, 1, 22)
-	probe("next-target", "next-frame", "", 23, 1, 23)
-	probe("next-target", "next-frame", "", 24, 1, 24)
+	if _, err := inspectTargetCachedOn(&snapshotCaller{frame: "next-frame", loader: "", world: 23.0}, TargetProbe{}, func() error { return nil }, &cache, "next-target"); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("missing document loader must refuse a guard token: %v", err)
+	}
 }
 
 func TestFormSnapshotRefusesEvaluateException(t *testing.T) {
@@ -113,10 +147,10 @@ func TestFormSnapshotInspectTargetDriverFence(t *testing.T) {
 }
 
 func TestFormSnapshotRequiresIsolatedWorld(t *testing.T) {
-	f := &snapshotCaller{frame: "root", world: 17.0}
+	f := &snapshotCaller{frame: "root", loader: "loader", world: 17.0}
 	checks := 0
 	info, err := inspectTargetOn(f, TargetProbe{Kind: "click", Selector: "#submit"}, func() error { checks++; return nil })
-	if err != nil || !info.Resolved || info.ContentHash != "bound" || len(info.FormFiles) != 1 || info.FormFiles[0].Name != "invoice.txt" {
+	if err != nil || !info.Resolved || len(info.GuardToken) != 64 || info.ContentHash != "bound" || len(info.FormFiles) != 1 || info.FormFiles[0].Name != "invoice.txt" {
 		t.Fatalf("snapshot: %+v %v", info, err)
 	}
 	if f.params["Page.createIsolatedWorld"]["frameId"] != "root" || f.params["Runtime.evaluate"]["contextId"] != 17 || checks != 4 {

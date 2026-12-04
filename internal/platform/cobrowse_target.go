@@ -1,6 +1,8 @@
 package platform
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -84,6 +86,16 @@ type TargetInfo struct {
 	// target is a commit whose approval can never be redeemed.
 	Oversized bool       `json:"oversized,omitempty"`
 	FormFiles []FormFile `json:"form_files,omitempty"`
+	// GuardToken binds a resolved DOM element and its classification to one
+	// document. It is checked again before a guarded click dispatches input.
+	GuardToken string `json:"guard_token,omitempty"`
+	// Link attributes used by the node-side safe navigation classifier. They
+	// are bound into GuardToken but do not need to leave the node.
+	LinkTarget   string `json:"-"`
+	LinkRel      string `json:"-"`
+	LinkDownload bool   `json:"-"`
+	LinkScript   bool   `json:"-"`
+	Disclosure   bool   `json:"-"`
 }
 
 // FormDigestScript is the in-page encoding and hash of a form's fields, shared
@@ -341,12 +353,40 @@ const targetProbeScript = `(function(kind, selector, px, py){
 		return String(n).replace(/\s+/g, " ").trim().slice(0, 200);
 	}
 	function abs(u){ try { return new URL(u, document.baseURI).href; } catch (e) { return ""; } }
+	function identity(e){
+		var ids = globalThis.__citadelTargetIds;
+		if (!ids) ids = globalThis.__citadelTargetIds = {next: 1, elements: new WeakMap()};
+		var id = ids.elements.get(e);
+		if (!id) { id = ids.next++; ids.elements.set(e, id); }
+		return id;
+	}
+	function hasScriptHandler(e){
+		// If CDP cannot expose registered listeners, do not assert a safe GET.
+		if (typeof getEventListeners !== "function") return true;
+		for (var n = e; n; n = n.parentNode || (n.host || null)) {
+			if (n.onclick || n.onmousedown || n.onmouseup || n.onpointerdown || n.onpointerup) return true;
+			var listeners;
+			try { listeners = getEventListeners(n); } catch (x) { return true; }
+			if (!listeners) return true;
+			for (var kind of ["click", "auxclick", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend"]) {
+				if (listeners[kind] && listeners[kind].length) return true;
+			}
+		}
+		if (window.onclick || window.onmousedown || window.onmouseup || window.onpointerdown || window.onpointerup) return true;
+		var winListeners;
+		try { winListeners = getEventListeners(window); } catch (x) { return true; }
+		if (!winListeners) return true;
+		for (var kind of ["click", "auxclick", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend"]) {
+			if (winListeners[kind] && winListeners[kind].length) return true;
+		}
+		return false;
+	}
 	var out = {resolved: false, page_url: location.href};
 	var el = null;
 	if (kind === "key" || kind === "type") {
 		el = deepActive();
 		if (!el || el === document.body || el === document.documentElement) {
-			out.resolved = true; out.tag = "body"; return out;
+			out.resolved = true; out.tag = "body"; out.target_identity = identity(document.body); return out;
 		}
 	} else if (selector) {
 		el = document.querySelector(selector);
@@ -423,7 +463,15 @@ const targetProbeScript = `(function(kind, selector, px, py){
 	out.actionable = !!act || (!isEntry && ((cs && cs.cursor === "pointer") || t.hasAttribute("tabindex")));
 	out.entry = isEntry;
 	out.composer = tag === "textarea" || !!t.isContentEditable || role === "textbox";
-	if (tag === "a" && t.href) out.href = abs(t.getAttribute("href") || t.href);
+	out.target_identity = identity(t);
+	out.disclosure = tag === "summary" || t.hasAttribute("aria-expanded");
+	if (tag === "a" && t.href) {
+		out.href = abs(t.getAttribute("href") || t.href);
+		out.link_target = t.getAttribute("target") || "";
+		out.link_rel = t.getAttribute("rel") || "";
+		out.link_download = t.hasAttribute("download");
+		out.link_script = hasScriptHandler(t);
+	}
 	var HF = HTMLFormElement.prototype, EP = Element.prototype;
 	var env = {
 		attr: function(e, n){ try { return EP.getAttribute.call(e, n); } catch (x) { return null; } },
@@ -592,7 +640,7 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 	pyj, _ := json.Marshal(py)
 	expr := fmt.Sprintf("%s(%s,%s,%s,%s)", targetProbeScript,
 		jsStringLiteral(p.Kind), jsStringLiteral(p.Selector), pxj, pyj)
-	res, err := c.Call("Runtime.evaluate", map[string]any{"expression": expr, "contextId": contextID, "returnByValue": true, "awaitPromise": false})
+	res, err := c.Call("Runtime.evaluate", map[string]any{"expression": expr, "contextId": contextID, "returnByValue": true, "awaitPromise": false, "includeCommandLineAPI": true})
 	if err != nil {
 		// A lost document is refused now. The next probe obtains a fresh frame
 		// tree and recreates its context; no stale read or action is retried.
@@ -620,6 +668,36 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 	var info TargetInfo
 	if err := json.Unmarshal(raw, &info); err != nil {
 		return TargetInfo{}, err
+	}
+	if info.Resolved {
+		identity, ok := val["target_identity"].(float64)
+		if !ok || identity <= 0 || loader == "" {
+			return TargetInfo{}, ErrTargetChanged
+		}
+		info.LinkTarget, _ = val["link_target"].(string)
+		info.LinkRel, _ = val["link_rel"].(string)
+		info.LinkDownload, _ = val["link_download"].(bool)
+		info.LinkScript, _ = val["link_script"].(bool)
+		info.Disclosure, _ = val["disclosure"].(bool)
+		bound, err := json.Marshal(struct {
+			Target       string
+			Frame        string
+			Loader       string
+			ContextID    int
+			Element      float64
+			Probe        TargetProbe
+			Info         TargetInfo
+			LinkTarget   string
+			LinkRel      string
+			LinkDownload bool
+			LinkScript   bool
+			Disclosure   bool
+		}{target, frame, loader, contextID, identity, p, info, info.LinkTarget, info.LinkRel, info.LinkDownload, info.LinkScript, info.Disclosure})
+		if err != nil {
+			return TargetInfo{}, err
+		}
+		digest := sha256.Sum256(bound)
+		info.GuardToken = hex.EncodeToString(digest[:])
 	}
 	return info, nil
 }
