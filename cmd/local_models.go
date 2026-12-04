@@ -103,11 +103,12 @@ var localModelsRunCmd = &cobra.Command{
 		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
-		if _, err := fmt.Fprintf(cmd.OutOrStdout(),
-			"Local model endpoint: http://127.0.0.1:%d/v1\nAPI key file: %s\nPress Ctrl+C to stop.\n", port, key.Name()); err != nil {
-			return err
-		}
-		return localmodels.RunWindowsEngine(ctx, server, model, key.Name(), port, cmd.ErrOrStderr())
+		return localmodels.RunWindowsEngine(ctx, server, model, key.Name(), port, cmd.ErrOrStderr(),
+			func() error {
+				_, err := fmt.Fprintf(cmd.OutOrStdout(),
+					"Local model endpoint: http://127.0.0.1:%d/v1\nAPI key file: %s\nPress Ctrl+C to stop.\n", port, key.Name())
+				return err
+			})
 	},
 }
 
