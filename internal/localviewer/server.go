@@ -66,9 +66,10 @@ const (
 
 // TokenInfo is the content of TokenFile.
 type TokenInfo struct {
-	Port  int    `json:"port"`
-	Token string `json:"token"`
-	PID   int    `json:"pid"`
+	Port      int    `json:"port"`
+	Token     string `json:"token"`
+	PID       int    `json:"pid"`
+	AppHosted bool   `json:"app_hosted,omitempty"`
 }
 
 // Config configures a Server.
@@ -92,6 +93,9 @@ type Config struct {
 	// single-use /open code, with the setup routes in place of the session
 	// routes. Service may then be nil.
 	Setup *SetupConfig
+	// AppHosted marks a setup server owned by the desktop app. Only that
+	// server answers the authenticated handoff probe.
+	AppHosted bool
 	// PrivateDir overrides the private subdir name (default PrivateDirName).
 	PrivateDir string
 	// MaxSessions is reported to the setup page through /api/summary.
@@ -201,12 +205,25 @@ func (s *Server) Close() {
 		_ = srv.Shutdown(ctx)
 	}
 	if s.cfg.TokenDir != "" {
-		_ = os.Remove(filepath.Join(s.privateDir(), TokenFile))
+		s.removeOwnedTokenFile()
 		s.mu.Lock()
 		for code := range s.launchFiles {
 			s.removeLaunchFileLocked(code)
 		}
 		s.mu.Unlock()
+	}
+}
+
+func (s *Server) removeOwnedTokenFile() {
+	path := filepath.Join(s.privateDir(), TokenFile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var info TokenInfo
+	if json.Unmarshal(data, &info) == nil && info.PID == os.Getpid() && info.Port == s.Port() &&
+		subtle.ConstantTimeCompare([]byte(info.Token), []byte(s.mint)) == 1 {
+		_ = os.Remove(path)
 	}
 }
 
@@ -233,7 +250,7 @@ func (s *Server) writeTokenFile() error {
 	if err := platform.EnsurePrivateDir(s.privateDir()); err != nil {
 		return fmt.Errorf("viewer token dir: %w", err)
 	}
-	data, _ := json.Marshal(TokenInfo{Port: s.Port(), Token: s.mint, PID: os.Getpid()})
+	data, _ := json.Marshal(TokenInfo{Port: s.Port(), Token: s.mint, PID: os.Getpid(), AppHosted: s.cfg.Setup != nil && s.cfg.AppHosted})
 	tmp := filepath.Join(s.privateDir(), TokenFile+".tmp")
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -394,6 +411,9 @@ func (s *Server) Handler() http.Handler {
 	s.nodePermissionRoutes(mux)
 	if s.cfg.Setup != nil {
 		s.setupRoutes(mux)
+		if s.cfg.AppHosted {
+			mux.HandleFunc("GET /api/app-hosted", s.handleAppHostedProbe)
+		}
 		return s.guard(mux)
 	}
 	mux.HandleFunc("GET /api/state", s.withCookie(s.withCSRF(s.handleState)))
@@ -404,6 +424,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/mint", s.handleMint)
 	mux.HandleFunc("GET /api/summary", s.handleSummary)
 	return s.guard(mux)
+}
+
+func (s *Server) handleAppHostedProbe(w http.ResponseWriter, r *http.Request) {
+	if !s.mintAuthOK(r) {
+		forbid(w, "bad token")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // guard enforces Host and Origin on every request.

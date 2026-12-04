@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"go/token"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -547,6 +549,155 @@ func TestRunLocalSetupStopsWhenTheWindowCloses(t *testing.T) {
 	}
 	if m, _ := filepath.Glob(filepath.Join(f.home, localviewer.SetupDirName, "open-*.html")); len(m) != 0 {
 		t.Fatalf("launch file left behind: %v", m)
+	}
+}
+
+func TestAppHostedSetupHandshakeAndEOF(t *testing.T) {
+	home := t.TempDir()
+	opened := 0
+	d := localSetupDeps{
+		stateDir: func() string { return home },
+		env:      func() harnessEnv { return harnessEnv{goos: "windows", home: home} },
+		exe:      "citadel.exe",
+		now:      time.Now,
+		openURL:  func(string) error { opened++; return nil },
+		doctor:   func(bool) []localviewer.SetupCheck { return nil },
+	}
+	inReader, inWriter := io.Pipe()
+	outReader, outWriter := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- runAppHostedLocalSetup(context.Background(), d, outWriter, inReader)
+		_ = outWriter.Close()
+	}()
+	reader := bufio.NewReader(outReader)
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var handshake struct {
+		URL     string `json:"url"`
+		Version string `json:"version"`
+		PID     int    `json:"pid"`
+	}
+	if err := json.Unmarshal(line, &handshake); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(handshake.URL)
+	if err != nil || parsed.Hostname() != "127.0.0.1" || parsed.Path != "/open" || parsed.Query().Get("code") == "" ||
+		handshake.Version != Version || handshake.PID != os.Getpid() {
+		t.Fatalf("invalid app handshake: %+v, parse error %v", handshake, err)
+	}
+	if opened != 0 {
+		t.Fatal("app-hosted mode opened a browser")
+	}
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(handshake.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("setup page status = %d", resp.StatusCode)
+	}
+	if files, _ := filepath.Glob(filepath.Join(home, localviewer.SetupDirName, "open-*.html")); len(files) != 0 {
+		t.Fatalf("app-hosted mode wrote browser launch files: %v", files)
+	}
+	_ = inWriter.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("setup did not stop after stdin EOF")
+	}
+	remaining, err := io.ReadAll(reader)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("extra stdout after handshake: %q, error %v", remaining, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, localviewer.SetupDirName, localviewer.TokenFile)); !os.IsNotExist(err) {
+		t.Fatalf("setup token file remains after EOF: %v", err)
+	}
+}
+
+func TestSecondSetupHandsOffToApp(t *testing.T) {
+	home := t.TempDir()
+	opened, focused := 0, 0
+	d := localSetupDeps{
+		stateDir: func() string { return home },
+		env:      func() harnessEnv { return harnessEnv{goos: "windows", home: home} },
+		exe:      "citadel.exe",
+		now:      time.Now,
+		openURL:  func(string) error { opened++; return nil },
+		focusApp: func() error { focused++; return nil },
+		doctor:   func(bool) []localviewer.SetupCheck { return nil },
+	}
+	inReader, inWriter := io.Pipe()
+	outReader, outWriter := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- runAppHostedLocalSetup(context.Background(), d, outWriter, inReader)
+		_ = outWriter.Close()
+	}()
+	reader := bufio.NewReader(outReader)
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var handshake struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(line, &handshake); err != nil {
+		t.Fatal(err)
+	}
+	var normalOut bytes.Buffer
+	if err := runLocalSetup(context.Background(), d, &normalOut); err != nil {
+		t.Fatal(err)
+	}
+	if focused != 1 || opened != 0 || normalOut.Len() != 0 {
+		t.Fatalf("handoff: focused %d, opened %d, output %q", focused, opened, normalOut.String())
+	}
+	if !localviewer.AppHostedSetupActive(context.Background(), home, nil) {
+		t.Fatal("the first app-hosted setup server was replaced")
+	}
+	_ = inWriter.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, reader)
+}
+
+func TestAppHostedSetupCommandUsesTheHiddenMode(t *testing.T) {
+	flag := localSetupCmd.Flags().Lookup("app-hosted")
+	if flag == nil || !flag.Hidden {
+		t.Fatal("app-hosted setup flag must be registered and hidden")
+	}
+	oldDeps, oldInput, oldMode := localSetupDepsFn, localSetupInput, localSetupAppHosted
+	t.Cleanup(func() {
+		localSetupDepsFn, localSetupInput, localSetupAppHosted = oldDeps, oldInput, oldMode
+	})
+	home := t.TempDir()
+	localSetupDepsFn = func() (localSetupDeps, error) {
+		return localSetupDeps{
+			stateDir: func() string { return home },
+			env:      func() harnessEnv { return harnessEnv{goos: "windows", home: home} },
+			exe:      "citadel.exe",
+			now:      time.Now,
+			openURL:  func(string) error { t.Fatal("command opened browser"); return nil },
+			doctor:   func(bool) []localviewer.SetupCheck { return nil },
+		}, nil
+	}
+	localSetupInput = strings.NewReader("")
+	localSetupAppHosted = true
+	var out bytes.Buffer
+	if err := runLocalSetupCommand(&out); err != nil {
+		t.Fatal(err)
+	}
+	var handshake struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &handshake); err != nil || !strings.Contains(handshake.URL, "/open?code=") {
+		t.Fatalf("command handshake: %q, error %v", out.String(), err)
 	}
 }
 
