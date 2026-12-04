@@ -72,6 +72,9 @@ func ExtractWindowsEngineZIP(archive io.ReaderAt, size int64, stagingDir string)
 			return fmt.Errorf("create engine member %q: %w", name, err)
 		}
 		written, copyErr := io.Copy(output, io.LimitReader(input, int64(member.UncompressedSize64)+1))
+		if copyErr == nil && written == int64(member.UncompressedSize64) {
+			copyErr = output.Sync()
+		}
 		closeErr := output.Close()
 		inputErr := input.Close()
 		if copyErr != nil || closeErr != nil || inputErr != nil || written != int64(member.UncompressedSize64) {

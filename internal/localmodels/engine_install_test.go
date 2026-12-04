@@ -64,3 +64,43 @@ func TestInstallEnginePublishesOnlyAfterVerificationAndSmoke(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallEngineRejectsUnsafeArchiveBeforePublish(t *testing.T) {
+	archive := fixtureEngineZIP(t, map[string]string{"../llama-server.exe": "bad"}, "")
+	digest := sha256.Sum256(archive)
+	asset := EngineAsset{Name: "fixture.zip", Size: int64(len(archive)), SHA256: fmt.Sprintf("%x", digest)}
+	root := t.TempDir()
+	download := func(_ context.Context, _ EngineAsset, output io.Writer) error {
+		_, err := output.Write(archive)
+		return err
+	}
+	if _, err := installEngine(context.Background(), root, "cpu", []EngineAsset{asset}, download,
+		func(context.Context, string, string) error { t.Fatal("smoke ran after unsafe extraction"); return nil }); err == nil {
+		t.Fatal("unsafe archive was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(root, EngineBuild+"-cpu")); !os.IsNotExist(err) {
+		t.Fatalf("unsafe archive published: %v", err)
+	}
+}
+
+func TestInstallEngineCleansInterruptedDownload(t *testing.T) {
+	root := t.TempDir()
+	asset := EngineAsset{Name: "fixture.zip", Size: 12, SHA256: fmt.Sprintf("%064x", 1)}
+	download := func(_ context.Context, _ EngineAsset, output io.Writer) error {
+		_, _ = output.Write([]byte("partial"))
+		return context.Canceled
+	}
+	if _, err := installEngine(context.Background(), root, "cpu", []EngineAsset{asset}, download,
+		func(context.Context, string, string) error { t.Fatal("smoke ran after canceled download"); return nil }); err == nil {
+		t.Fatal("interrupted download was accepted")
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Name() != ".install.lock" {
+			t.Fatalf("interrupted download left %q", entry.Name())
+		}
+	}
+}
