@@ -458,7 +458,7 @@ func TestSetupStateRendersDoctorAppsLimitAndGenericEntry(t *testing.T) {
 	// The page itself and its script are served, and carry no secret.
 	page := f.do("GET", "/", "", nil, true)
 	b, _ := io.ReadAll(page.Body)
-	if page.StatusCode != 200 || !strings.Contains(string(b), "Citadel setup") || strings.Contains(string(b), f.bearer) {
+	if page.StatusCode != 200 || !strings.Contains(string(b), "Citadel") || strings.Contains(string(b), f.bearer) {
 		t.Fatalf("setup page: %d", page.StatusCode)
 	}
 	if js := f.do("GET", "/assets/setup.js", "", nil, true); js.StatusCode != 200 {

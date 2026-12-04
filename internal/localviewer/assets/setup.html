@@ -58,6 +58,8 @@
       <section class="card" id="network-section"><h2>Network</h2><p>In local mode Citadel makes no calls of its own: no account, update check or telemetry. The browser only reaches public websites through Citadel's local guard. Citadel contacts AceTeam when you press Connect. A connected PC's background worker talks to AceTeam while it runs.</p></section>
       <section class="card"><h2>Permission details</h2><p id="node-perms-posture"></p></section>
       <section class="card" id="advanced-enroll" hidden><h2>Advanced connection</h2><p>An administrator can connect this PC in a terminal:</p><code>citadel enroll</code> <button id="copy-enroll">Copy command</button></section>
+      <section class="card" id="advanced-passcode" hidden><h2>Command passcode</h2><p>Set a node passcode before allowing commands:</p><code>citadel passcode set</code> <button id="copy-passcode">Copy command</button></section>
+      <section class="card"><h2>Linux service</h2><p>On Linux, a service can keep Citadel available:</p><code>citadel service install</code> <button id="copy-service">Copy command</button></section>
       <section class="card"><h2>Using another app?</h2><p>Paste this into its MCP settings. It starts Citadel's local tools only.</p><textarea id="generic" readonly rows="8" spellcheck="false" aria-label="Generic MCP entry"></textarea><button id="copy">Copy</button></section>
     </div>
   </main>

@@ -22,6 +22,7 @@
 
   function render(st) {
     box.hidden = !st.available;
+    if ($("advanced-passcode")) $("advanced-passcode").hidden = !st.available || !!st.passcode;
     if (window.citadelSetupConnected) window.citadelSetupConnected(st.available);
     if (!st.available) { renderPosture(""); return; }
     $("perm-files").checked = !!st.files;

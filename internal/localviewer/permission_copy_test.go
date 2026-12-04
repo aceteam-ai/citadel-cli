@@ -48,6 +48,7 @@ const element = id => {
   if (!elements.has(id)) elements.set(id, {
     textContent: "", hidden: true, checked: false, disabled: false, dataset: {},
     appendChild() {}, replaceChildren() {}, removeAttribute() {},
+    showModal() {}, close() {}, focus() {},
     set innerHTML(v) { throw Error("unexpected HTML rendering"); }
   });
   return elements.get(id);
@@ -111,6 +112,18 @@ const assertShared = () => assert.equal(element("enroll-posture").textContent, s
   assert.match(summary(), /C:\\workspace\\<example>/);
   assert.doesNotMatch(summary(), /can't open files/);
   assert.deepEqual(writes, [{confirm: true, surface: "files", enabled: true}]);
+  element("perm-shell").checked = true;
+  const canceledShell = element("perm-shell").onchange();
+  assert.equal(writes.length, 1, "opening the command dialog changed permission");
+  element("dialog-cancel").onclick();
+  await canceledShell;
+  assert.equal(element("perm-shell").checked, false);
+  assert.equal(writes.length, 1);
+  element("perm-shell").checked = true;
+  const allowedShell = element("perm-shell").onchange();
+  element("dialog-confirm").onclick();
+  await allowedShell;
+  assert.deepEqual(writes[1], {confirm: true, surface: "shell", enabled: true, confirm_shell: true});
   // Enrollment still returns its old initial posture. It must not replace
   // the current permission summary after a later enrollment refresh.
   await element("posture-retry").onclick();
@@ -183,7 +196,7 @@ const assertShared = () => assert.equal(element("enroll-posture").textContent, s
   assert.equal(element("node-perms").hidden, true);
   assert.equal(summary(), "");
   assert.doesNotMatch(element("enroll-posture").textContent, /can't open files|create and overwrite/);
-  assert.equal(writes.length, 3, "display refresh must never submit a permission change");
+  assert.equal(writes.length, 4, "display refresh must never submit a permission change");
 })().catch(e => { console.error(e); process.exitCode = 1; });`
 	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
 		t.Fatalf("permission copy: %v\n%s", err, out)

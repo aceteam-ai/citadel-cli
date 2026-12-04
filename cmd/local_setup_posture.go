@@ -197,10 +197,10 @@ func onOff(b bool) string {
 // Fixed copy for the toggles.
 const (
 	nodePermsUnavailableCopy = "This PC is not connected to AceTeam, so there is nothing to allow."
-	nodePermsUnreadableCopy  = "Citadel could not read this PC's permission settings, so they cannot be changed here. Run \"citadel permission\" in a terminal."
-	nodePermsSaveFailedCopy  = "Citadel could not save the change. Check that your user folder is not full or read-only, then try again."
+	nodePermsUnreadableCopy  = "Citadel can't read this PC's permission settings. Try again after reopening Citadel."
+	nodePermsSaveFailedCopy  = "Couldn't save the change. Make sure your user folder isn't full, then try again."
 	nodePermsBusyCopy        = "Wait for connecting or disconnecting to finish, then try again."
-	nodePermsShellLockedCopy = "Commands stay refused until this PC has a passcode. To set one, run \"citadel passcode set\" in a terminal."
+	nodePermsShellLockedCopy = "Commands need a passcode first. See Details for how to set one."
 )
 
 // nodePermissionDeps are what the toggles read and change, as seams.

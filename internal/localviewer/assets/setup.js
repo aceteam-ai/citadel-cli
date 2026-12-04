@@ -57,17 +57,17 @@
 
   const CHECKS = {
     Browser: ["Browser", "A supported browser is available.", "Citadel needs Microsoft Edge or Google Chrome to browse."],
-    "Test launch": ["Background test", "The browser started in the background.", "The browser didn't start in the background."],
+    "Test launch": ["Background test", "The browser started in the background.", "The browser didn't start in the background.", "The background test has not run yet."],
     "Viewer port": ["Local connection", "The local viewer can open.", "Security software may be blocking Citadel's local connection."],
-    Passphrase: ["Saved logins", "Saved logins are protected on this computer.", "Citadel couldn't read the saved-login setting."],
-    "Agent apps": ["Browser use", "Agent apps can use Citadel's browser.", "Citadel couldn't access its browser lock."],
+    Passphrase: ["Saved logins", "A passphrase can protect saved logins on this computer.", "Citadel couldn't read the saved-login setting.", "Citadel couldn't verify the saved-login setting."],
+    "Agent apps": ["Browser use", "Agent apps can use Citadel's browser.", "Citadel couldn't access its browser lock.", "Another agent app is using Citadel's browser."],
     "Audit log": ["Activity log", "The activity log is intact.", "The activity log failed its integrity check."],
-    "Self-update": ["Self-update", "This copy can update itself.", "This copy can't update itself."],
-    Uploads: ["Local uploads setting", "This setting does not enable an upload tool by itself.", "This setting could not be verified."],
+    "Self-update": ["Self-update", "This copy can update itself.", "This copy can't update itself.", "Citadel couldn't verify who owns this copy."],
+    Uploads: ["Local uploads setting", "This setting does not enable an upload tool by itself.", "This setting could not be verified.", "Off. No local upload tool is enabled by this setting."],
     "Uploads env": ["Local uploads setting", "Check this setting before using local uploads.", "Check this setting before using local uploads."],
-    Autostart: ["Startup", "Citadel can start when you sign in.", "Citadel isn't set to start when you sign in."],
-    Worker: ["Background worker", "The background worker is available.", "The background worker isn't running."],
-    "Worker log": ["Worker log", "The worker log is available.", "The worker log needs attention."],
+    Autostart: ["Startup", "Citadel can start when you sign in.", "Citadel isn't set to start when you sign in.", "Off. Citadel isn't set to start when you sign in."],
+    Worker: ["Background worker", "The background worker is available.", "The background worker isn't running.", "Off. No background worker is running."],
+    "Worker log": ["Worker log", "The worker log is available.", "The worker log needs attention.", "The worker log needs a look."],
     Network: ["Network", "Local mode needs no account or telemetry.", "The network setting needs attention."],
   };
   const ATTENTION = {
@@ -125,9 +125,10 @@
   }
 
   function updateStatus() {
-    const checks = lastChecks.filter(c => c.status === "FAIL" && c.what !== "Harness");
-    const apps = (lastState?.apps || []).filter(a => a.state !== "not_found");
     const connected = permissionsAvailable || enrollState.stage === "connected" || enrollState.stage === "already";
+    const checks = lastChecks.filter(c => c.status === "FAIL" && c.what !== "Harness" &&
+      (connected || !["Autostart", "Worker", "Worker log"].includes(c.what)));
+    const apps = (lastState?.apps || []).filter(a => a.state !== "not_found");
     const active = !!ACTIVE[enrollState.stage];
     let title = "Ready", summary = "Your agent apps can use Citadel to browse the web for you. Everything stays on this computer.";
     let pill = connected ? "Connected to AceTeam" : "Local mode";
@@ -164,9 +165,10 @@
     lastChecks = Array.isArray(checks) ? checks : [];
     const visible = lastChecks.map((c, index) => ({ ...c, index })).filter(c => c.what !== "Harness");
     syncRows("checks", visible, c => c.what + ":" + c.index, (row, c) => {
-      const [title, good, bad] = CHECKS[c.what] || [c.what, "This check is available.", "This check needs attention."];
-      const word = c.status === "FAIL" ? "Problem" : c.status === "note" ? "Note" : "OK";
-      const copy = c.status === "FAIL" ? bad : good;
+      const [title, good, bad, note] = CHECKS[c.what] || [c.what, "This check is available.", "This check needs attention."];
+      const off = c.status === "note" && ["Autostart", "Worker", "Uploads"].includes(c.what);
+      const word = c.status === "FAIL" ? "Problem" : off ? "Off" : c.status === "note" ? "Note" : "OK";
+      const copy = c.status === "FAIL" ? bad : c.status === "note" && note ? note : good;
       const value = title + ": " + word + ". " + copy;
       if (row.textContent !== value) row.textContent = value;
       row.className = c.status === "FAIL" ? "danger" : "";
@@ -264,13 +266,15 @@
   };
   $("copy-report").onclick = async () => {
     const report = lastChecks.filter(c => c.what !== "Harness").map(c => {
-      const [title, good, bad] = CHECKS[c.what] || [c.what, "This check is available.", "This check needs attention."];
-      return title + ": " + (c.status === "FAIL" ? bad : good);
+      const [title, good, bad, note] = CHECKS[c.what] || [c.what, "This check is available.", "This check needs attention."];
+      return title + ": " + (c.status === "FAIL" ? bad : c.status === "note" && note ? note : good);
     }).join("\n");
     await navigator.clipboard.writeText(report);
   };
   $("network-details").onclick = () => showDetails($("network-section"));
   $("copy-enroll").onclick = () => navigator.clipboard.writeText("citadel enroll");
+  $("copy-passcode").onclick = () => navigator.clipboard.writeText("citadel passcode set");
+  $("copy-service").onclick = () => navigator.clipboard.writeText("citadel service install");
   $("enroll-how").onclick = () => showDetails($("advanced-enroll"));
   $("details-back").onclick = () => { $("details-view").hidden = true; $("home-view").hidden = false; };
   $("open-viewer").onclick = async () => {
