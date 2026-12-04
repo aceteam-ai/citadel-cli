@@ -56,13 +56,7 @@ func RunWindowsEngine(ctx context.Context, server, model, keyFile string, port i
 	}
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
-	key, err := os.ReadFile(keyFile)
-	if err != nil {
-		_ = command.Process.Kill()
-		<-done
-		return fmt.Errorf("read local engine key: %w", err)
-	}
-	if readyErr, exited := waitForWindowsEngine(ctx, port, strings.TrimSpace(string(key)), done); readyErr != nil {
+	if readyErr, exited := waitForWindowsEngine(ctx, port, done); readyErr != nil {
 		if !exited {
 			_ = command.Process.Kill()
 			<-done
@@ -82,7 +76,7 @@ func RunWindowsEngine(ctx context.Context, server, model, keyFile string, port i
 	return nil
 }
 
-func waitForWindowsEngine(ctx context.Context, port int, key string, done <-chan error) (error, bool) {
+func waitForWindowsEngine(ctx context.Context, port int, done <-chan error) (error, bool) {
 	deadline, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
@@ -100,7 +94,6 @@ func waitForWindowsEngine(ctx context.Context, port int, key string, done <-chan
 		if err != nil {
 			return err, false
 		}
-		request.Header.Set("Authorization", "Bearer "+key)
 		response, err := client.Do(request)
 		if err == nil {
 			_ = response.Body.Close()

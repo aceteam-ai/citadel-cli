@@ -34,7 +34,7 @@ func TestWaitForWindowsEngineRequiresReadyHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/health" || r.Header.Get("Authorization") != "Bearer fixture-key" {
+		if r.URL.Path != "/health" || r.Header.Get("Authorization") != "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -44,12 +44,12 @@ func TestWaitForWindowsEngineRequiresReadyHealth(t *testing.T) {
 	server.Start()
 	defer server.Close()
 	port := listener.Addr().(*net.TCPAddr).Port
-	if err, exited := waitForWindowsEngine(t.Context(), port, "fixture-key", make(chan error)); err != nil || exited {
+	if err, exited := waitForWindowsEngine(t.Context(), port, make(chan error)); err != nil || exited {
 		t.Fatalf("readiness error = %v, exited = %v", err, exited)
 	}
 	done := make(chan error, 1)
 	done <- errors.New("child failed")
-	if err, exited := waitForWindowsEngine(t.Context(), port, "fixture-key", done); err == nil || !exited {
+	if err, exited := waitForWindowsEngine(t.Context(), port, done); err == nil || !exited {
 		t.Fatalf("early child exit error = %v, exited = %v", err, exited)
 	}
 }

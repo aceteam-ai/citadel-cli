@@ -53,11 +53,15 @@ func runFakeEngine() error {
 		return err
 	}
 	return http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/health" || r.Header.Get("Authorization") != "Bearer "+strings.TrimSpace(string(key)) {
+		if r.URL.Path == "/health" && r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+strings.TrimSpace(string(key)) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusNotFound)
 	}))
 }
 
@@ -99,7 +103,7 @@ func TestRunWindowsEngineFakeChildReadyAndCleanup(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("fake engine did not become ready")
 	}
-	response, err := http.Get("http://127.0.0.1:" + strconv.Itoa(port) + "/health")
+	response, err := http.Get("http://127.0.0.1:" + strconv.Itoa(port) + "/v1/models")
 	if err != nil {
 		t.Fatal(err)
 	}
