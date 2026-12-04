@@ -262,7 +262,6 @@ jobs:
           if (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' 'CitadelWorker' -ErrorAction SilentlyContinue) { throw 'uninstall left worker autostart' }
           if (!(Test-Path $data)) { throw 'uninstall removed user data' }
           Remove-Item $data
-          Remove-Item (Join-Path $env:LOCALAPPDATA 'Citadel')
 
       - name: Release installer signature verification
         shell: pwsh
