@@ -839,7 +839,7 @@ func pointIsLightDOM(c cdpCaller, contextID int, x, y float64) bool {
 	return false
 }
 
-// pageListenersAllowed asks CDP for page listeners through the isolated world.
+// pageListenersAllowed asks CDP for listeners in the page's world.
 // Inspecting the document with an unbounded subtree depth also covers
 // delegated handlers on ancestors. Any protocol ambiguity withholds safety.
 func pageListenersAllowed(c cdpCaller, contextID int) bool {
@@ -864,7 +864,7 @@ func pageListenersAllowed(c cdpCaller, contextID int) bool {
 	if !objectListenersAllowed(c, docID, -1) {
 		return false
 	}
-	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "this", "contextId": contextID, "returnByValue": false})
+	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "this", "returnByValue": false})
 	if err != nil {
 		return false
 	}
@@ -874,10 +874,43 @@ func pageListenersAllowed(c cdpCaller, contextID int) bool {
 	if winID == "" || winClass != "Window" || !objectListenersAllowed(c, winID, 0) {
 		return false
 	}
-	// The Navigation API has its own event target, outside the DOM tree. Its
-	// page-world Window property is replaceable, so resolve the real binding
-	// through the browser-created isolated world and require its exact class.
-	nav, err := c.Call("Runtime.evaluate", map[string]any{"expression": "window.navigation", "contextId": contextID, "returnByValue": false})
+	// Navigation is a replaceable Window attribute. A page assignment turns
+	// its native accessor into a data property, so inspect the descriptor
+	// through CDP before reading the page-world object and its listeners.
+	properties, err := c.Call("Runtime.getProperties", map[string]any{"objectId": winID, "ownProperties": true})
+	if err != nil {
+		return false
+	}
+	items, ok := properties["result"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range items {
+		property, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		if property["name"] == "navigation" {
+			if _, replaced := property["value"]; replaced {
+				return false
+			}
+			getter, ok := property["get"].(map[string]any)
+			if !ok || getter["type"] != "function" {
+				return false
+			}
+		}
+	}
+	// The isolated world must independently see the native Navigation API.
+	// This also fails closed when the browser lacks that API.
+	isolated, err := c.Call("Runtime.evaluate", map[string]any{"expression": "window.navigation", "contextId": contextID, "returnByValue": false})
+	if err != nil || isolated["exceptionDetails"] != nil {
+		return false
+	}
+	isolatedObject, _ := isolated["result"].(map[string]any)
+	if isolatedObject["className"] != "Navigation" {
+		return false
+	}
+	nav, err := c.Call("Runtime.evaluate", map[string]any{"expression": "window.navigation", "returnByValue": false})
 	if err != nil || nav["exceptionDetails"] != nil {
 		return false
 	}

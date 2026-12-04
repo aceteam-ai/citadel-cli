@@ -50,6 +50,12 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 			listeners = []any{}
 		}
 		return map[string]any{"listeners": listeners}, nil
+	case "Runtime.getProperties":
+		property := map[string]any{"name": "navigation", "get": map[string]any{"type": "function"}}
+		if f.pageNavigation != "" {
+			property = map[string]any{"name": "navigation", "value": map[string]any{"type": "object"}}
+		}
+		return map[string]any{"result": []any{property}}, nil
 	case "Runtime.evaluate":
 		if params["expression"] == "this" {
 			return map[string]any{"result": map[string]any{"objectId": "window", "className": "Window"}}, nil
@@ -109,8 +115,8 @@ func TestPageListenersAllowlist(t *testing.T) {
 		if pageListenersAllowed(f, 17) {
 			t.Fatalf("a hidden Navigation API listener was treated as inert with %s", override)
 		}
-		if got := f.params["Runtime.evaluate"]["contextId"]; got != 17 {
-			t.Fatalf("Navigation object was not resolved in the isolated world: %v", got)
+		if got := f.params["Runtime.getProperties"]["ownProperties"]; got != true {
+			t.Fatalf("Window replacement was not checked through CDP: %v", got)
 		}
 	}
 }
