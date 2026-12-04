@@ -43,8 +43,8 @@ func TestParseHFModelRef(t *testing.T) {
 func TestSelectGGUFFilesIncludesShardsAndUniqueProjector(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	entries := []HFFile{
-		{Path: "Qwen-UD-Q4_K_M-00002-of-00002.gguf", Size: 10, SHA256: digest},
-		{Path: "Qwen-UD-Q4_K_M-00001-of-00002.gguf", Size: 20, SHA256: digest},
+		{Path: "UD-Q4_K_M/Qwen-UD-Q4_K_M-00002-of-00002.gguf", Size: 10, SHA256: digest},
+		{Path: "UD-Q4_K_M/Qwen-UD-Q4_K_M-00001-of-00002.gguf", Size: 20, SHA256: digest},
 		{Path: "Qwen-UD-Q4_K_M_L.gguf", Size: 30, SHA256: digest},
 		{Path: "mmproj-F16.gguf", Size: 5, SHA256: digest},
 		{Path: "mmproj-F32.gguf", Size: 10, SHA256: digest},
@@ -65,6 +65,9 @@ func TestSelectGGUFFilesRejectsUnsafeOrUnverifiedPaths(t *testing.T) {
 		{Path: "Q4_K_M.gguf", Size: 1},
 		{Path: "Q4_K_M.gguf", Size: 0, SHA256: digest},
 		{Path: `C:\Q4_K_M.gguf`, Size: 1, SHA256: digest},
+		{Path: "CON/Q4_K_M.gguf", Size: 1, SHA256: digest},
+		{Path: "NUL/Q4_K_M.gguf", Size: 1, SHA256: digest},
+		{Path: "bad?/Q4_K_M.gguf", Size: 1, SHA256: digest},
 	} {
 		if got, err := SelectGGUFFiles([]HFFile{tc}, "Q4_K_M"); err == nil {
 			t.Errorf("accepted unsafe entry: %+v", got)

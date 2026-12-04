@@ -198,13 +198,19 @@ func validateHFShards(files []HFFile) error {
 
 func validateHFFile(entry HFFile) error {
 	name := entry.Path
-	if name == "" || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\:\x00") ||
+	if name == "" || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\:\x00<>\"|?*") ||
 		path.Clean(name) != name || entry.Size <= 0 {
 		return fmt.Errorf("unsafe or unsized GGUF path %q", name)
 	}
 	for _, part := range strings.Split(name, "/") {
-		if part == "." || part == ".." || part == "" {
+		if part == "." || part == ".." || part == "" || strings.HasSuffix(part, ".") ||
+			strings.HasSuffix(part, " ") || windowsDeviceName(part) {
 			return fmt.Errorf("unsafe GGUF path %q", name)
+		}
+		for _, c := range part {
+			if c < 32 || c == 127 {
+				return fmt.Errorf("unsafe GGUF path %q", name)
+			}
 		}
 	}
 	if entry.SHA256 != "" {
@@ -220,6 +226,16 @@ func validateHFFile(entry HFFile) error {
 		}
 	}
 	return fmt.Errorf("GGUF file %q lacks a verifiable digest", name)
+}
+
+func windowsDeviceName(segment string) bool {
+	base := strings.ToUpper(strings.SplitN(segment, ".", 2)[0])
+	switch base {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	return len(base) == 4 && base[3] >= '1' && base[3] <= '9' &&
+		(base[:3] == "COM" || base[:3] == "LPT")
 }
 
 func containsQuantToken(name, quant string) bool {
