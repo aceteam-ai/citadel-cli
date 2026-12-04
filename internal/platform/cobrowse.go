@@ -201,6 +201,9 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 	// occurrence, so appending a second flag would silently drop earlier values
 	// (e.g. Translate). Future stealth additions go in this slice, not a new flag.
 	disableFeatures := []string{"Translate"}
+	// A navigation listener can intercept a plain link even when ordinary DOM
+	// listeners are absent. Disable the API in every guarded browser session.
+	disableBlinkFeatures := []string{"NavigationApi"}
 
 	args := []string{
 		fmt.Sprintf("--remote-debugging-port=%d", opts.debugPort),
@@ -227,7 +230,7 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 	if opts.stealth {
 		// Core anti-automation signal: drop the AutomationControlled Blink
 		// feature so navigator.webdriver is not forced true.
-		args = append(args, "--disable-blink-features=AutomationControlled")
+		disableBlinkFeatures = append(disableBlinkFeatures, "AutomationControlled")
 		lang := opts.lang
 		if lang == "" {
 			lang = "en-US"
@@ -237,6 +240,7 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 			args = append(args, "--user-agent="+opts.userAgent)
 		}
 	}
+	args = append(args, "--disable-blink-features="+strings.Join(disableBlinkFeatures, ","))
 
 	// Emit the merged disable-features exactly once (see note above).
 	args = append(args, "--disable-features="+strings.Join(disableFeatures, ","))

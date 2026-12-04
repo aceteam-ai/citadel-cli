@@ -6,19 +6,20 @@ import (
 )
 
 type snapshotCaller struct {
-	calls               []string
-	params              map[string]map[string]any
-	world               any
-	frame               string
-	fail                string
-	loader              string
-	identity            float64
-	hash                string
-	listeners           []any
-	navigationListeners []any
-	pageNavigation      string
-	evalError           error
-	exception           bool
+	calls                []string
+	params               map[string]map[string]any
+	world                any
+	frame                string
+	fail                 string
+	loader               string
+	identity             float64
+	hash                 string
+	listeners            []any
+	navigationAvailable  bool
+	navigationProbeError bool
+	windowContext        any
+	evalError            error
+	exception            bool
 }
 
 func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]any, error) {
@@ -43,33 +44,20 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 		return map[string]any{"object": map[string]any{"objectId": "document"}}, nil
 	case "DOMDebugger.getEventListeners":
 		listeners := f.listeners
-		if params["objectId"] == "navigation" {
-			listeners = f.navigationListeners
-		}
 		if listeners == nil {
 			listeners = []any{}
 		}
 		return map[string]any{"listeners": listeners}, nil
-	case "Runtime.getProperties":
-		property := map[string]any{"name": "navigation", "get": map[string]any{"type": "function"}}
-		if f.pageNavigation != "" {
-			property = map[string]any{"name": "navigation", "value": map[string]any{"type": "object"}}
-		}
-		return map[string]any{"result": []any{property}}, nil
 	case "Runtime.evaluate":
-		if params["expression"] == "this" {
+		if params["expression"] == "globalThis" {
+			f.windowContext = params["contextId"]
 			return map[string]any{"result": map[string]any{"objectId": "window", "className": "Window"}}, nil
 		}
-		if params["expression"] == "window.navigation" {
-			if params["contextId"] == nil {
-				if f.pageNavigation == "undefined" {
-					return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
-				}
-				if f.pageNavigation == "fake" {
-					return map[string]any{"result": map[string]any{"type": "object", "objectId": "fake", "className": "EventTarget"}}, nil
-				}
+		if params["expression"] == "'navigation' in window" {
+			if f.navigationProbeError {
+				return nil, errors.New("Navigation feature probe failed")
 			}
-			return map[string]any{"result": map[string]any{"type": "object", "objectId": "navigation", "className": "Navigation"}}, nil
+			return map[string]any{"result": map[string]any{"value": f.navigationAvailable}}, nil
 		}
 		if f.evalError != nil {
 			return nil, f.evalError
@@ -106,18 +94,19 @@ func TestPageListenersAllowlist(t *testing.T) {
 	if pageListenersAllowed(f, 17) {
 		t.Fatal("a failed listener inspection was treated as safe")
 	}
-	f = &snapshotCaller{navigationListeners: []any{map[string]any{"type": "navigate"}}}
+	f = &snapshotCaller{navigationAvailable: true}
 	if pageListenersAllowed(f, 17) {
-		t.Fatal("a Navigation API listener was treated as inert")
+		t.Fatal("an available Navigation API was treated as safe")
 	}
-	for _, override := range []string{"undefined", "fake"} {
-		f := &snapshotCaller{navigationListeners: []any{map[string]any{"type": "navigate"}}, pageNavigation: override}
-		if pageListenersAllowed(f, 17) {
-			t.Fatalf("a hidden Navigation API listener was treated as inert with %s", override)
-		}
-		if got := f.params["Runtime.getProperties"]["ownProperties"]; got != true {
-			t.Fatalf("Window replacement was not checked through CDP: %v", got)
-		}
+	if got := f.params["Runtime.evaluate"]["contextId"]; got != 17 {
+		t.Fatalf("Navigation feature probe did not use the isolated world: %v", got)
+	}
+	if f.windowContext != nil {
+		t.Fatalf("window listeners were read outside the main world: %v", f.windowContext)
+	}
+	f = &snapshotCaller{navigationProbeError: true}
+	if pageListenersAllowed(f, 17) {
+		t.Fatal("a failed Navigation feature probe was treated as safe")
 	}
 }
 

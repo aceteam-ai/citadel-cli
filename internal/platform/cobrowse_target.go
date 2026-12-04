@@ -864,7 +864,7 @@ func pageListenersAllowed(c cdpCaller, contextID int) bool {
 	if !objectListenersAllowed(c, docID, -1) {
 		return false
 	}
-	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "this", "returnByValue": false})
+	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "globalThis", "returnByValue": false})
 	if err != nil {
 		return false
 	}
@@ -874,50 +874,16 @@ func pageListenersAllowed(c cdpCaller, contextID int) bool {
 	if winID == "" || winClass != "Window" || !objectListenersAllowed(c, winID, 0) {
 		return false
 	}
-	// Navigation is a replaceable Window attribute. A page assignment turns
-	// its native accessor into a data property, so inspect the descriptor
-	// through CDP before reading the page-world object and its listeners.
-	properties, err := c.Call("Runtime.getProperties", map[string]any{"objectId": winID, "ownProperties": true})
-	if err != nil {
+	// Guarded sessions disable Navigation API at launch. Check in the isolated
+	// world so page code cannot hide the feature by replacing window.navigation.
+	// If the flag is ineffective on a browser, withhold safe link assertions.
+	feature, err := c.Call("Runtime.evaluate", map[string]any{"expression": "'navigation' in window", "contextId": contextID, "returnByValue": true})
+	if err != nil || feature["exceptionDetails"] != nil {
 		return false
 	}
-	items, ok := properties["result"].([]any)
-	if !ok {
-		return false
-	}
-	for _, item := range items {
-		property, ok := item.(map[string]any)
-		if !ok {
-			return false
-		}
-		if property["name"] == "navigation" {
-			if _, replaced := property["value"]; replaced {
-				return false
-			}
-			getter, ok := property["get"].(map[string]any)
-			if !ok || getter["type"] != "function" {
-				return false
-			}
-		}
-	}
-	// The isolated world must independently see the native Navigation API.
-	// This also fails closed when the browser lacks that API.
-	isolated, err := c.Call("Runtime.evaluate", map[string]any{"expression": "window.navigation", "contextId": contextID, "returnByValue": false})
-	if err != nil || isolated["exceptionDetails"] != nil {
-		return false
-	}
-	isolatedObject, _ := isolated["result"].(map[string]any)
-	if isolatedObject["className"] != "Navigation" {
-		return false
-	}
-	nav, err := c.Call("Runtime.evaluate", map[string]any{"expression": "window.navigation", "returnByValue": false})
-	if err != nil || nav["exceptionDetails"] != nil {
-		return false
-	}
-	navObject, _ := nav["result"].(map[string]any)
-	navID, _ := navObject["objectId"].(string)
-	navClass, _ := navObject["className"].(string)
-	return navID != "" && navClass == "Navigation" && objectListenersAllowed(c, navID, 0)
+	featureResult, _ := feature["result"].(map[string]any)
+	present, ok := featureResult["value"].(bool)
+	return ok && !present
 }
 
 var inertPageEvents = map[string]bool{

@@ -49,7 +49,7 @@ def test_chrome_args_load_bearing_flags():
     # softwareGL: managed Xvfb has no GPU.
     assert "--disable-gpu" in args
     # stealth core signal.
-    assert "--disable-blink-features=AutomationControlled" in args
+    assert "--disable-blink-features=NavigationApi,AutomationControlled" in args
     assert "--user-data-dir=/profile" in args
     assert f"--remote-debugging-port=9223" in args
 
@@ -807,7 +807,7 @@ def test_default_chrome_args_are_byte_identical_to_pre_1788(monkeypatch):
         "--no-first-run",
         "--no-default-browser-check",
         "--start-maximized",
-        "--disable-blink-features=AutomationControlled",
+        "--disable-blink-features=NavigationApi,AutomationControlled",
         "--lang=en-US",
         "--disable-features=Translate",
         "--disable-gpu",

@@ -203,7 +203,7 @@ def build_chrome_args(cdp_port: int, profile_dir: str) -> list[str]:
         "--disable-sync",
         "--start-maximized",
         # stealth (on by default on the host)
-        "--disable-blink-features=AutomationControlled",
+        "--disable-blink-features=NavigationApi,AutomationControlled",
         "--lang=en-US",
         # merged disable-features, emitted once (host builder note)
         "--disable-features=Translate",

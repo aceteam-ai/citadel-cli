@@ -36,7 +36,7 @@ func runGuardedTargetBrowserFixture(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		switch r.URL.Path {
 		case "/plain":
-			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a>`)
+			fmt.Fprint(w, `<output id="navstate">pending</output><a id="safe" href="/next">Read more</a><script>document.querySelector('#navstate').textContent=('navigation' in window)?'present':'absent'</script>`)
 			return
 		case "/inert-listener":
 			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('load', () => {})</script>`)
@@ -45,10 +45,10 @@ func runGuardedTargetBrowserFixture(t *testing.T) {
 			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('toggle', () => {})</script>`)
 			return
 		case "/nav-hidden":
-			fmt.Fprint(w, `<output id="navstate">missing</output><a id="safe" href="/next">Read more</a><script>window.navigation.addEventListener('navigate', () => {});document.querySelector('#navstate').textContent='attached';window.navigation=undefined</script>`)
+			fmt.Fprint(w, `<output id="navstate">pending</output><a id="safe" href="/next">Read more</a><script>var nativeNavigation=window.navigation;if(nativeNavigation){nativeNavigation.addEventListener('navigate',()=>{});document.querySelector('#navstate').textContent='attached'}else{document.querySelector('#navstate').textContent='absent'}window.navigation=undefined</script>`)
 			return
 		case "/nav-fake":
-			fmt.Fprint(w, `<output id="navstate">missing</output><a id="safe" href="/next">Read more</a><script>window.navigation.addEventListener('navigate', () => {});document.querySelector('#navstate').textContent='attached';window.navigation=new EventTarget()</script>`)
+			fmt.Fprint(w, `<output id="navstate">pending</output><a id="safe" href="/next">Read more</a><script>var nativeNavigation=window.navigation;if(nativeNavigation){nativeNavigation.addEventListener('navigate',()=>{});document.querySelector('#navstate').textContent='attached'}else{document.querySelector('#navstate').textContent='absent'}window.navigation=new EventTarget()</script>`)
 			return
 		case "/shadow-open":
 			fmt.Fprint(w, `<div id="host" style="display:block;width:120px;height:50px"></div><script>document.querySelector('#host').attachShadow({mode:'open'}).innerHTML='<a href="/next" style="display:block;width:120px;height:50px">Read more</a>'</script>`)
@@ -149,8 +149,8 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 		}},
 		{"/inert-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && !v.LinkScript }},
 		{"/unknown-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
-		{"/nav-hidden", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
-		{"/nav-fake", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/nav-hidden", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && !v.LinkScript }},
+		{"/nav-fake", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && !v.LinkScript }},
 		{"/shadow-open", "#host", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe && !v.PlainLink }},
 		{"/shadow-closed", "#safe", func(v TargetInfo) bool { return v.Resolved && !v.PlainLink }},
 		{"/shadow-slotted", "#safe", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe }},
@@ -170,11 +170,11 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 			_, err := m.ExtractBounded(st.ID, tc.selector, nil, 20)
 			return err == nil
 		})
-		if tc.path == "/nav-hidden" || tc.path == "/nav-fake" {
-			state, err := m.ExtractBounded(st.ID, "#navstate", nil, 20)
-			if err != nil || state.Text != "attached" {
-				t.Fatalf("Navigation listener was not installed for %s: %+v %v", tc.path, state, err)
-			}
+		if tc.path == "/plain" || tc.path == "/nav-hidden" || tc.path == "/nav-fake" {
+			waitCond(t, 30*time.Second, "Navigation API disabled", func() bool {
+				state, err := m.ExtractBounded(st.ID, "#navstate", nil, 20)
+				return err == nil && state.Text == "absent"
+			})
 		}
 		got, err := m.InspectTarget(st.ID, TargetProbe{Kind: "click", Selector: tc.selector})
 		if err != nil || !tc.check(got) {
