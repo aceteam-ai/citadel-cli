@@ -153,6 +153,9 @@ control center. All other subcommands are for scripting and advanced use.`,
 		// The hpc login-node commands (launch, setup) only write a batch script
 		// or a virtualenv; like local mode they skip CA trust and update checks.
 		if isLocalModeCommand(cmd) || isHPCLoginCommand(cmd.CommandPath()) || isExplorerSetupLaunch(cmd, args) {
+			if cmd == localSetupCmd && localSetupAppHosted {
+				debugToStderr = true
+			}
 			network.SetLogf(Debug)
 			if noColorGlobal || os.Getenv("NO_COLOR") != "" {
 				color.NoColor = true
