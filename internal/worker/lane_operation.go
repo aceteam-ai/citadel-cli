@@ -117,7 +117,7 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 				return nil, laneRefusal("invalid_request")
 			}
 		}
-		icket, okTicket := str("ticket")
+		ticket, okTicket := str("ticket")
 		label, okLabel := str("expected_label")
 		if !okTicket || !okLabel || !laneop.LanePattern.MatchString(label) {
 			return nil, laneRefusal("invalid_request")
