@@ -278,8 +278,7 @@ func isMemoryHookCommand(cmd *cobra.Command) bool {
 }
 
 func isLaneBindCommand(cmd *cobra.Command) bool {
-	return cmd != nil && cmd.Name() == "bind" && cmd.Parent() != nil &&
-		cmd.Parent().Name() == "lane" && cmd.Parent().Parent() == rootCmd
+	return cmd != nil && cmd.CommandPath() == "citadel lane bind"
 }
 
 // checkForUpdateOnStartupFn lets the root invocation path be tested without

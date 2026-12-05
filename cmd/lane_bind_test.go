@@ -1,6 +1,25 @@
 package cmd
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/spf13/cobra"
+)
+
+func TestLaneBindCommandRecognition(t *testing.T) {
+	bind, _, err := rootCmd.Find([]string{"lane", "bind"})
+	if err != nil || !isLaneBindCommand(bind) {
+		t.Fatalf("registered lane bind command not recognized: %v", err)
+	}
+	if isLaneBindCommand(rootCmd) || isLaneBindCommand(bind.Parent()) || isLaneBindCommand(nil) {
+		t.Fatal("lane bind recognition admitted a different command")
+	}
+	other := &cobra.Command{Use: "other"}
+	other.AddCommand(&cobra.Command{Use: "bind"})
+	if isLaneBindCommand(other.Commands()[0]) {
+		t.Fatal("unrelated bind command recognized")
+	}
+}
 
 func TestLaneBindSucceededRequiresBoundToolResult(t *testing.T) {
 	cases := []struct {
