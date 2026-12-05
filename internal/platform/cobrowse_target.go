@@ -864,7 +864,9 @@ func pageListenersAllowed(c cdpCaller, contextID int) bool {
 	if !objectListenersAllowed(c, docID, -1) {
 		return false
 	}
-	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "globalThis", "returnByValue": false})
+	// Top-level this is the main-world Window even if page code rebinds the
+	// writable globalThis property.
+	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "this", "returnByValue": false})
 	if err != nil {
 		return false
 	}

@@ -15,10 +15,12 @@ type snapshotCaller struct {
 	identity              float64
 	hash                  string
 	listeners             []any
+	windowListeners       []any
 	navigationAvailable   bool
 	navigationProbeError  bool
 	navigationOverwritten bool
 	windowContext         any
+	windowExpression      string
 	evalError             error
 	exception             bool
 }
@@ -45,6 +47,9 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 		return map[string]any{"object": map[string]any{"objectId": "document"}}, nil
 	case "DOMDebugger.getEventListeners":
 		listeners := f.listeners
+		if params["objectId"] == "window" {
+			listeners = f.windowListeners
+		}
 		if listeners == nil {
 			listeners = []any{}
 		}
@@ -56,8 +61,9 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 		}
 		return map[string]any{"result": properties}, nil
 	case "Runtime.evaluate":
-		if params["expression"] == "globalThis" {
+		if params["expression"] == "this" || params["expression"] == "globalThis" {
 			f.windowContext = params["contextId"]
+			f.windowExpression, _ = params["expression"].(string)
 			return map[string]any{"result": map[string]any{"objectId": "window", "className": "Window"}}, nil
 		}
 		if params["expression"] == "'navigation' in window" {
@@ -110,6 +116,13 @@ func TestPageListenersAllowlist(t *testing.T) {
 	}
 	if f.windowContext != nil {
 		t.Fatalf("window listeners were read outside the main world: %v", f.windowContext)
+	}
+	if f.windowExpression != "this" {
+		t.Fatalf("window handle used a rebindable expression: %q", f.windowExpression)
+	}
+	f = &snapshotCaller{windowListeners: []any{map[string]any{"type": "click"}}}
+	if pageListenersAllowed(f, 17) {
+		t.Fatal("main-world window click listener was treated as safe")
 	}
 	f = &snapshotCaller{navigationProbeError: true}
 	if pageListenersAllowed(f, 17) {

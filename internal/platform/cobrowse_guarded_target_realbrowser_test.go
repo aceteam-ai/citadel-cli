@@ -47,6 +47,9 @@ func runGuardedTargetBrowserFixture(t *testing.T) {
 		case "/nav-hidden":
 			fmt.Fprint(w, `<output id="navstate">pending</output><a id="safe" href="/next">Read more</a><script>var nativeNavigation=window.navigation;if(nativeNavigation){nativeNavigation.addEventListener('navigate',()=>{});document.querySelector('#navstate').textContent='attached'}else{document.querySelector('#navstate').textContent='absent'}window.navigation=undefined</script>`)
 			return
+		case "/nav-plain":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>if(window.navigation)window.navigation.addEventListener('navigate',()=>{})</script>`)
+			return
 		case "/nav-fake":
 			fmt.Fprint(w, `<output id="navstate">pending</output><a id="safe" href="/next">Read more</a><script>var nativeNavigation=window.navigation;if(nativeNavigation){nativeNavigation.addEventListener('navigate',()=>{});document.querySelector('#navstate').textContent='attached'}else{document.querySelector('#navstate').textContent='absent'}window.navigation=new EventTarget()</script>`)
 			return
@@ -64,6 +67,18 @@ func runGuardedTargetBrowserFixture(t *testing.T) {
 			return
 		case "/page-listener":
 			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('click', e => e.preventDefault())</script>`)
+			return
+		case "/window-listener":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>window.addEventListener('click', e => e.preventDefault())</script>`)
+			return
+		case "/window-rebound-object":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>window.addEventListener('click', e => e.preventDefault());globalThis=Object.create(Window.prototype)</script>`)
+			return
+		case "/window-rebound-tag":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>window.addEventListener('click', e => e.preventDefault());globalThis={[Symbol.toStringTag]:'Window'}</script>`)
+			return
+		case "/window-rebound-frame":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><iframe id="other" style="display:none"></iframe><script>window.addEventListener('click', e => e.preventDefault());globalThis=document.querySelector('#other').contentWindow</script>`)
 			return
 		case "/hover-listener":
 			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>document.addEventListener('mousemove', () => {})</script>`)
@@ -162,12 +177,17 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 		}},
 		{"/inert-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript == navPresent }},
 		{"/unknown-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/nav-plain", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript == navPresent }},
 		{"/nav-hidden", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
 		{"/nav-fake", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
 		{"/shadow-open", "#host", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe && !v.PlainLink }},
 		{"/shadow-closed", "#safe", func(v TargetInfo) bool { return v.Resolved && !v.PlainLink }},
 		{"/shadow-slotted", "#safe", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe }},
 		{"/page-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/window-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/window-rebound-object", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/window-rebound-tag", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
+		{"/window-rebound-frame", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
 		{"/hover-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
 		{"/focus-listener", "#entry", func(v TargetInfo) bool { return v.Resolved && v.NativeEntry && v.LinkScript }},
 		{"/role", "#tab", func(v TargetInfo) bool { return v.Resolved && !v.NativeToggle }},
