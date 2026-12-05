@@ -123,6 +123,10 @@ func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, 
 	if !ok {
 		return
 	}
+	peerIdentity, ok := procIdentityAt(peerPID)
+	if !ok {
+		return
+	}
 	proofCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	facts, err := prove(proofCtx, peerPID)
 	cancel()
@@ -132,6 +136,10 @@ func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, 
 	var connected atomic.Bool
 	connected.Store(true)
 	ticket, err := store.Issue(facts, connected.Load, func(ctx context.Context) bool {
+		currentPeer, live := procIdentityAt(peerPID)
+		if !live || currentPeer != peerIdentity {
+			return false
+		}
 		current, proofErr := prove(ctx, peerPID)
 		return proofErr == nil && current == facts
 	})
