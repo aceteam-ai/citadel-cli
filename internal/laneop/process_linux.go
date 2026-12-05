@@ -287,7 +287,8 @@ func NewHarnessVerifier() func(context.Context, int, string) bool {
 				return
 			}
 			for _, target := range allowed {
-				if harnessProcessAt("/proc", pid, target, uid) && stableDescendant(root, pid) {
+				if harnessProcessAt("/proc", pid, target, uid) && stableDescendant(root, pid) &&
+					harnessProcessAt("/proc", pid, target, uid) {
 					found = true
 					return
 				}
