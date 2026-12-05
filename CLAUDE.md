@@ -632,6 +632,21 @@ symlinks and keeps a timestamped backup. `runLocalDoctor` owns the
 first-run checks, and the windows CI job runs the built binary's
 `citadel local doctor`.
 
+`harnessregistry.Parse` owns the harness registry (#2204): the embedded
+`registry.json` decodes strictly (size cap first, unknown fields, trailing data,
+closed enums, duplicate ids and aliases refused) and `Registry.Lookup` resolves
+an id or an old alias. It is facts only: argv comes from the `transportArgs` code
+table keyed by the entry's `headless` id, never from data, and `Gateway.validate`
+decides when an entry may be `supported` (fully bound, never VERIFY, never the
+responses wire). Anything unconfirmed is the literal VERIFY, which
+`Entry.VerifyPaths` reports. `registry.schema.json` mirrors the Go rules and a
+test validates the embedded file against it, so change both together.
+`cmd.newHarnessListCommand` is the read-only `citadel harness list`;
+`agentsprobe.OptionsForUID` decides its privilege rule (root resolves the node
+owner and drops to it, and runs nothing when that fails) and
+`agentsprobe.ProbeBinary` is the hardened `--version` exec it shares with the
+vendor probe. `TestEmbeddedRegistryHasNoPrivateDetails` guards the public file.
+
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
 **Key Components:**

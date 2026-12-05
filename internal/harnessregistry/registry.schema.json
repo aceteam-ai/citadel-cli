@@ -1,0 +1,638 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.example.invalid/harness-registry/1",
+  "title": "Harness registry v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "harnesses"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "harnesses": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/entry"
+      }
+    }
+  },
+  "$defs": {
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?$"
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "env",
+            "template",
+            "none",
+            "VERIFY"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "slot": {
+          "type": "string"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "env"
+            },
+            "name": {
+              "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "not": {
+            "required": [
+              "slot"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "template"
+            },
+            "name": {
+              "enum": [
+                "opencode_provider_json",
+                "pi_models_json"
+              ]
+            },
+            "slot": {
+              "pattern": "^[A-Za-z][A-Za-z0-9_.]{0,47}$"
+            }
+          },
+          "required": [
+            "name",
+            "slot"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "none",
+                "VERIFY"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "slot"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "switch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "env",
+            "flag",
+            "none",
+            "VERIFY"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{0,32}$"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "env"
+            },
+            "name": {
+              "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "flag"
+            },
+            "name": {
+              "pattern": "^--?[A-Za-z][A-Za-z0-9-]{0,47}$"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "none",
+                "VERIFY"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "value"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "signal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source"
+      ],
+      "properties": {
+        "source": {
+          "enum": [
+            "observed",
+            "VERIFY"
+          ]
+        },
+        "exit_codes": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 255
+          }
+        },
+        "stderr_patterns": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "source": {
+            "const": "VERIFY"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "exit_codes"
+              ]
+            },
+            {
+              "required": [
+                "stderr_patterns"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "display_name",
+        "aliases",
+        "binary",
+        "install",
+        "tested_versions",
+        "headless",
+        "session_transport",
+        "wire",
+        "gateway",
+        "config_isolation",
+        "instructions",
+        "mcp",
+        "permissions",
+        "signals",
+        "usage_source"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "display_name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}$"
+        },
+        "aliases": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+          }
+        },
+        "binary": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        },
+        "install": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "method"
+          ],
+          "properties": {
+            "method": {
+              "enum": [
+                "npm",
+                "manual"
+              ]
+            },
+            "package": {
+              "type": "string",
+              "pattern": "^(@[a-z0-9][a-z0-9._-]{0,63}/)?[a-z0-9][a-z0-9._-]{0,63}$"
+            },
+            "version": {
+              "$ref": "#/$defs/version"
+            }
+          },
+          "if": {
+            "properties": {
+              "method": {
+                "const": "npm"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "package",
+              "version"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "package"
+                  ]
+                },
+                {
+                  "required": [
+                    "version"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "tested_versions": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "version",
+              "date"
+            ],
+            "properties": {
+              "version": {
+                "$ref": "#/$defs/version"
+              },
+              "date": {
+                "type": "string",
+                "pattern": "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+              }
+            }
+          }
+        },
+        "headless": {
+          "enum": [
+            "opencode_run",
+            "qwen_print",
+            "pi_print",
+            "claude_print_stream_json",
+            "codex_exec"
+          ]
+        },
+        "session_transport": {
+          "enum": [
+            "acp",
+            "claude_stream",
+            "codex_app_server",
+            "pi_rpc",
+            "none",
+            "VERIFY"
+          ]
+        },
+        "wire": {
+          "enum": [
+            "openai_chat",
+            "anthropic_messages",
+            "openai_responses"
+          ]
+        },
+        "gateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "base_url",
+            "api_key",
+            "models",
+            "trace_header"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "supported",
+                "unverified",
+                "unsupported"
+              ]
+            },
+            "base_url": {
+              "$ref": "#/$defs/binding"
+            },
+            "api_key": {
+              "$ref": "#/$defs/binding"
+            },
+            "models": {
+              "type": "array",
+              "maxItems": 12,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "role",
+                  "binding"
+                ],
+                "properties": {
+                  "role": {
+                    "enum": [
+                      "primary",
+                      "opus",
+                      "sonnet",
+                      "haiku",
+                      "fable",
+                      "small_fast",
+                      "subagent"
+                    ]
+                  },
+                  "binding": {
+                    "$ref": "#/$defs/binding"
+                  }
+                }
+              }
+            },
+            "trace_header": {
+              "$ref": "#/$defs/binding"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "status": {
+                    "const": "supported"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "base_url": {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "env",
+                          "template"
+                        ]
+                      }
+                    }
+                  },
+                  "api_key": {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "env",
+                          "template"
+                        ]
+                      }
+                    }
+                  },
+                  "models": {
+                    "minItems": 1,
+                    "items": {
+                      "properties": {
+                        "binding": {
+                          "properties": {
+                            "kind": {
+                              "enum": [
+                                "env",
+                                "template"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "contains": {
+                      "properties": {
+                        "role": {
+                          "const": "primary"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "config_isolation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "config_dir",
+            "disable_project_config",
+            "disable_autoupdate"
+          ],
+          "properties": {
+            "config_dir": {
+              "$ref": "#/$defs/switch"
+            },
+            "disable_project_config": {
+              "$ref": "#/$defs/switch"
+            },
+            "disable_autoupdate": {
+              "$ref": "#/$defs/switch"
+            }
+          }
+        },
+        "instructions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reads",
+            "disable"
+          ],
+          "properties": {
+            "reads": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "string",
+                "pattern": "^(VERIFY|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$"
+              }
+            },
+            "disable": {
+              "$ref": "#/$defs/switch"
+            }
+          }
+        },
+        "mcp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "support",
+            "config_shape",
+            "tool_filter"
+          ],
+          "properties": {
+            "support": {
+              "enum": [
+                "yes",
+                "no",
+                "VERIFY"
+              ]
+            },
+            "config_shape": {
+              "enum": [
+                "opencode_flat",
+                "claude_mcp_config",
+                "none",
+                "VERIFY"
+              ]
+            },
+            "tool_filter": {
+              "enum": [
+                "glob",
+                "include_list",
+                "none",
+                "VERIFY"
+              ]
+            }
+          }
+        },
+        "permissions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "prompts",
+            "policy"
+          ],
+          "properties": {
+            "prompts": {
+              "enum": [
+                "yes",
+                "no",
+                "VERIFY"
+              ]
+            },
+            "policy": {
+              "enum": [
+                "config_block",
+                "flag",
+                "none",
+                "VERIFY"
+              ]
+            }
+          }
+        },
+        "signals": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "throttle",
+            "auth",
+            "model_missing",
+            "crash"
+          ],
+          "properties": {
+            "throttle": {
+              "$ref": "#/$defs/signal"
+            },
+            "auth": {
+              "$ref": "#/$defs/signal"
+            },
+            "model_missing": {
+              "$ref": "#/$defs/signal"
+            },
+            "crash": {
+              "$ref": "#/$defs/signal"
+            }
+          }
+        },
+        "usage_source": {
+          "enum": [
+            "json_events",
+            "none",
+            "VERIFY"
+          ]
+        }
+      }
+    }
+  }
+}
