@@ -2,6 +2,7 @@ package compose
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -155,5 +156,63 @@ func TestCPUFlavorFlipIsLoggedExactlyWhenChanged(t *testing.T) {
 	}
 	if changed, err := ReconcileCPUComposeOnDisk(path, "ollama", cpu, "", log); err != nil || changed || calls != 1 {
 		t.Fatal("unchanged flavor logged again", err, calls)
+	}
+}
+
+func TestRefreshStaleKnownCompose(t *testing.T) {
+	current := services.ServiceMap["llamacpp"]
+	old := strings.Replace(current, "      ${"+services.EnvLlamacppExtraArgs+":-}\n", "", 1)
+	if old == current {
+		t.Fatal("fixture did not produce an older template")
+	}
+	sum := sha256.Sum256([]byte(old))
+	hash := hex.EncodeToString(sum[:])
+	services.KnownComposeHashes["llamacpp"][hash] = true
+	t.Cleanup(func() { delete(services.KnownComposeHashes["llamacpp"], hash) })
+
+	write := func(content string) string {
+		path := filepath.Join(t.TempDir(), "llamacpp.yml")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	read := func(path string) string {
+		data, _ := os.ReadFile(path)
+		return string(data)
+	}
+
+	// Known older template, same flavor: replaced.
+	path := write(old)
+	changed, err := RefreshStaleKnownCompose(path, "llamacpp", current, "")
+	if err != nil || !changed || read(path) != current {
+		t.Fatalf("known stale template not refreshed: changed=%v err=%v", changed, err)
+	}
+	// Already current: untouched.
+	if changed, err := RefreshStaleKnownCompose(path, "llamacpp", current, ""); err != nil || changed {
+		t.Fatalf("current template touched: %v %v", changed, err)
+	}
+	// Operator edit (unknown hash): untouched.
+	edited := old + "# edit\n"
+	path = write(edited)
+	if changed, err := RefreshStaleKnownCompose(path, "llamacpp", current, ""); err != nil || changed || read(path) != edited {
+		t.Fatalf("hand-edited template touched: %v %v", changed, err)
+	}
+	// Different GPU flavor: left to ReconcileCPUComposeOnDisk.
+	path = write(old)
+	cpuBytes, err := os.ReadFile(filepath.Join("..", "..", "services", "compose", "llamacpp.darwin.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpu := string(cpuBytes)
+	if services.ComposeDeclaresNvidiaReservation(cpu) == services.ComposeDeclaresNvidiaReservation(old) {
+		t.Fatal("fixture could not change the GPU flavor")
+	}
+	if changed, err := RefreshStaleKnownCompose(path, "llamacpp", cpu, ""); err != nil || changed || read(path) != old {
+		t.Fatalf("flavor change was not left alone: %v %v", changed, err)
+	}
+	// Missing file: nothing to do.
+	if changed, err := RefreshStaleKnownCompose(filepath.Join(t.TempDir(), "none.yml"), "llamacpp", current, ""); err != nil || changed {
+		t.Fatalf("missing file: %v %v", changed, err)
 	}
 }

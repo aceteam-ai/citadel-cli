@@ -28,6 +28,11 @@ func composeEnvForStrictServiceStart(serviceName string, service Service, bindEn
 	if _, err := svcports.OllamaKeepAliveComposeEnv(nil, serviceName, service.OllamaKeepAlive); err != nil {
 		return nil, err
 	}
+	// aceteam-ai/citadel-cli#2200: a refused extra_args flag fails the start
+	// naming the flag, before anything touches the container runtime.
+	if _, err := svcports.ValidateExtraArgs(serviceName, service.ExtraArgs); err != nil {
+		return nil, err
+	}
 	env := append(composeEnv(), bindEnvEntries(bindEnv)...)
 	env, err := svcports.OllamaMaxLoadedModelsComposeEnv(env, serviceName, service.OllamaMaxLoadedModels)
 	if err != nil {
@@ -39,7 +44,8 @@ func composeEnvForStrictServiceStart(serviceName string, service Service, bindEn
 	}
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in
 	// (tei only; nil for every other service).
-	return append(env, teiComposeEnvEntries(serviceName, service.Threads)...), nil
+	env = append(env, teiComposeEnvEntries(serviceName, service.Threads)...)
+	return svcports.ExtraArgsComposeEnv(env, serviceName, service.ExtraArgs)
 }
 
 // warnIfOllamaPolicyIgnoredNative prints a warning when an ollama service carries
@@ -51,6 +57,11 @@ func composeEnvForStrictServiceStart(serviceName string, service Service, bindEn
 // take effect (pin `type: docker` to apply it), rather than silent unlimited
 // residency on a memory-tight node.
 func warnIfOllamaPolicyIgnoredNative(service Service) {
+	// aceteam-ai/citadel-cli#2200: extra_args are rendered into the compose
+	// command, so a native llamacpp/bonsai never sees them.
+	if len(service.ExtraArgs) > 0 {
+		fmt.Printf("   ⚠️  extra_args is set but %s resolved to native (no compose command to render into); pin `type: docker` in citadel.yaml to apply them\n", service.Name)
+	}
 	if service.Name == "ollama" && service.OllamaKeepAlive != nil {
 		fmt.Printf("   ⚠️  ollama_keep_alive is set but %s resolved to native (no compose to inject into); pin `type: docker` in citadel.yaml to apply OLLAMA_KEEP_ALIVE\n", service.Name)
 	}

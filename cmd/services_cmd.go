@@ -6,6 +6,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"text/tabwriter"
@@ -48,9 +49,11 @@ func init() {
 func runServices(_ *cobra.Command, _ []string) error {
 	nodeName := ""
 	var pinned []string
+	var extraArgs map[string]string
 	if manifest, _, err := findAndReadManifest(); err == nil && manifest != nil {
 		nodeName = manifest.Node.Name
 		pinned = manifest.PinnedServices
+		extraArgs = extraArgsByService(manifest)
 	}
 
 	collector := status.NewCollector(status.CollectorConfig{
@@ -79,6 +82,7 @@ func runServices(_ *cobra.Command, _ []string) error {
 	}
 
 	rows := collectServiceRows(nodeStatus, candidates)
+	annotateExtraArgs(rows, extraArgs)
 	if len(rows) == 0 {
 		fmt.Println("No managed services or apps are running on this node.")
 		return nil
@@ -91,6 +95,7 @@ func runServices(_ *cobra.Command, _ []string) error {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.name, r.kind, r.statusStr, r.pin, r.usage, r.footprint, r.note)
 	}
 	w.Flush()
+	printExtraArgsSection(os.Stdout, extraArgs)
 
 	fmt.Printf("\nAuto-stop-when-idle: %s (threshold %ds)\n",
 		enabledLabel(enabled), status.AutoStopThresholdSeconds())
@@ -147,6 +152,42 @@ func collectServiceRows(st *status.NodeStatus, candidates map[string]bool) []ser
 		return rows[i].name < rows[j].name
 	})
 	return rows
+}
+
+// annotateExtraArgs appends the aceteam-ai/citadel-cli#2200 effective extra_args
+// to the NOTE column of each running service row that has them.
+func annotateExtraArgs(rows []serviceRow, extraArgs map[string]string) {
+	for i := range rows {
+		if rows[i].kind != string(status.EntityService) {
+			continue
+		}
+		args, ok := extraArgs[rows[i].name]
+		if !ok {
+			continue
+		}
+		if rows[i].note != "" {
+			rows[i].note += ", "
+		}
+		rows[i].note += "extra_args: " + args
+	}
+}
+
+// printExtraArgsSection lists the effective extra_args of every manifest
+// service that sets them, running or not, so a stopped or refused service is
+// still visible. Prints nothing when no service sets any.
+func printExtraArgsSection(w io.Writer, extraArgs map[string]string) {
+	if len(extraArgs) == 0 {
+		return
+	}
+	names := make([]string, 0, len(extraArgs))
+	for name := range extraArgs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	fmt.Fprintln(w, "\nEffective extra_args (applied at the next start of each service):")
+	for _, name := range names {
+		fmt.Fprintf(w, "  %s: %s\n", name, extraArgs[name])
+	}
 }
 
 // pinLabel renders the PIN column (citadel #577): "pinned" for a pinned service,

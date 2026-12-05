@@ -84,6 +84,14 @@ func (h *LlamaCppInferenceHandler) Execute(ctx JobContext, job *nexus.Job) ([]by
 	manifestPath := filepath.Join(homeDir, "citadel-node/citadel.yaml")
 	restartCmd.Env = append(restartCmd.Env,
 		bindEnvForService("llamacpp", manifestServiceBindFromFile(manifestPath, "llamacpp"))...)
+	// aceteam-ai/citadel-cli#2200: keep the operator's validated extra_args on
+	// this force-recreate too (and pin an explicit empty value otherwise), so a
+	// model swap does not silently drop them or let an ambient value through.
+	var eaErr error
+	restartCmd.Env, eaErr = extraArgsComposeEnvFromManifest(restartCmd.Env, manifestPath, "llamacpp")
+	if eaErr != nil {
+		ctx.Log("warn", "     - [Job %s] extra_args ignored: %v", job.ID, eaErr)
+	}
 
 	if output, err := restartCmd.CombinedOutput(); err != nil {
 		return output, fmt.Errorf("failed to restart llama.cpp service with new model: %w", err)

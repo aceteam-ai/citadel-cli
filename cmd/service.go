@@ -204,6 +204,11 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	// interfaces (aceteam-ai/citadel-cli#1023) -- either an opt-in `bind: all` or
 	// an engine whose compose explicitly publishes on all interfaces. Reads the
 	// materialized compose so a hand-edit is reflected too.
+	if len(manifestSvc.ExtraArgs) > 0 {
+		if err := requireComposeConsumesExtraArgs(serviceName, composeFilePath); err != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, err)
+		}
+	}
 	if composeContent, readErr := os.ReadFile(composeFilePath); readErr == nil {
 		if warning := engineBindExposureWarning(serviceName, string(composeContent), bindEnv); warning != "" {
 			fmt.Printf("   ⚠️  %s\n", warning)

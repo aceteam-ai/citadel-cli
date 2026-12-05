@@ -20,29 +20,9 @@ func ReconcileCPUComposeOnDisk(path, name, selected, override string, log ...fun
 	if !services.HasCPUComposeVariant(name) {
 		return false, nil
 	}
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
+	existing, canonical, known, err := readKnownCompose(path, name, override)
+	if err != nil || !known {
 		return false, err
-	}
-	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("refusing non-regular embedded compose for %q", name)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false, err
-	}
-	existing := string(data)
-	canonical := existing
-	if strings.TrimSpace(override) != "" {
-		// Only this override's exact name can be normalized for the known-hash
-		// check. A foreign namespace never acquires ownership by normalization.
-		canonical = strings.Replace(canonical, "container_name: "+ContainerName(name, override)+"\n", "container_name: "+ContainerName(name, "")+"\n", 1)
-	}
-	if !services.KnownComposeHashes[name][fmt.Sprintf("%x", sha256.Sum256([]byte(canonical)))] {
-		return false, nil
 	}
 	if canonical != selected && services.ComposeDeclaresNvidiaReservation(canonical) == services.ComposeDeclaresNvidiaReservation(selected) {
 		return false, nil
@@ -60,4 +40,59 @@ func ReconcileCPUComposeOnDisk(path, name, selected, override string, log ...fun
 		log[0]("compose: %s switched to %s host template", name, flavor)
 	}
 	return changed, err
+}
+
+// RefreshStaleKnownCompose upgrades an unedited, citadel-written embedded
+// template (its hash is in KnownComposeHashes) to the selected current one of
+// the SAME GPU flavor. It is the narrow start-path complement of the versioned
+// refresh sweep, used when a manifest setting needs a variable the older
+// template does not yet reference (aceteam-ai/citadel-cli#2200 extra_args): a
+// node upgraded by a path that has not yet run the sweep must not be told its
+// untouched file is "hand-edited". An operator-edited file (unknown hash), a
+// file already equal to selected, and a flavor change (ReconcileCPUComposeOnDisk's
+// job) are all left alone. Callers hold the same mutation guard as the other
+// start-path reconcilers; this does not restart a service.
+func RefreshStaleKnownCompose(path, name, selected, override string) (bool, error) {
+	existing, canonical, known, err := readKnownCompose(path, name, override)
+	if err != nil || !known {
+		return false, err
+	}
+	if canonical == selected || services.ComposeDeclaresNvidiaReservation(canonical) != services.ComposeDeclaresNvidiaReservation(selected) {
+		return false, nil
+	}
+	target, _, err := EnsureNamespacedContainerName(selected, name, override)
+	if err != nil {
+		return false, err
+	}
+	return composerefresh.ReplaceManagedCompose(path, name, existing, target)
+}
+
+// readKnownCompose reads an existing embedded compose file and reports whether
+// it is byte-identical (after normalizing this override's own container name)
+// to a template a prior citadel binary shipped. known is false for a missing
+// file or one no citadel binary wrote.
+func readKnownCompose(path, name, override string) (existing, canonical string, known bool, err error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", "", false, fmt.Errorf("refusing non-regular embedded compose for %q", name)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", false, err
+	}
+	existing = string(data)
+	canonical = existing
+	if strings.TrimSpace(override) != "" {
+		// Only this override's exact name can be normalized for the known-hash
+		// check. A foreign namespace never acquires ownership by normalization.
+		canonical = strings.Replace(canonical, "container_name: "+ContainerName(name, override)+"\n", "container_name: "+ContainerName(name, "")+"\n", 1)
+	}
+	known = services.KnownComposeHashes[name][fmt.Sprintf("%x", sha256.Sum256([]byte(canonical)))]
+	return existing, canonical, known, nil
 }

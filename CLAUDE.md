@@ -2829,6 +2829,33 @@ bridge stays `provisioned` with its QR). `TestForceRecreateBridgeStackPullsThenF
 `TestWhatsAppProvisionForceUpgrade` pins `status="upgraded"`. Default path
 (force absent) is byte-identical.
 
+### Per-service llama-server `extra_args` (citadel-cli#2200, slice of #2171)
+
+`services.ValidateExtraArgs` owns which llama-server flags a manifest service
+may pass (`extra_args:` on `llamacpp` and `bonsai` only) and what it refuses:
+listen address, port, API key, model paths outside `/models`, network model
+downloads, non-CPU `-ot` targets, unknown flags, and any list element that is
+not exactly one compose-safe argument. Read the allowlist table there, not here.
+`services.ExtraArgsComposeEnv` turns the list into one `CITADEL_<SVC>_EXTRA_ARGS`
+value and, like the `OLLAMA_*` policy entries, always leaves exactly one such
+entry (explicitly empty when unset or refused), so an ambient shell or `.env`
+value cannot carry unvalidated flags. The templates end their `command:` with
+`${CITADEL_<SVC>_EXTRA_ARGS:-}`; unset, the command is unchanged. Every
+compose-up path normalizes it: `composeEnvForStrictServiceStart` (refuses),
+`composeEnvForServiceValues` (logs), `ServiceHandler.composeEnvForEngineStart`
+(refuses), and the best-effort APPLY_DEVICE_CONFIG and llama.cpp model-swap
+sites through `extraArgsComposeEnvFromManifest`. A materialized compose file
+that never references the variable is first upgraded in place when it is an
+unedited older citadel template (`compose.RefreshStaleKnownCompose`, same GPU
+flavor only); a hand-edited one refuses the start rather than silently ignoring
+the flags (`ComposeConsumesExtraArgs`). A native llamacpp/bonsai warns that the
+flags have no compose command to land in. The field must be
+modeled in `cmd/manifest.go` `Service` AND both `internal/jobs` manifest
+structs (the field-drop failure mode); `TestUpdateManifest_PreservesExtraArgs`
+pins it. `citadel services` and `citadel status` show the effective list or the
+refusal (`extraArgsSummary`). A change only applies at the next start: an
+already-running container is not recreated for an `extra_args` edit.
+
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
 `services.EngineCacheDirs` (`services/caches.go`) is the single source of

@@ -30,7 +30,14 @@ services:
       - "${CITADEL_LLAMACPP_BIND:-127.0.0.1}:${CITADEL_LLAMACPP_HOST_PORT}:8080"
     volumes:
       - ~/citadel-cache/llamacpp:/models
+    # Manifest `extra_args:` (citadel-cli#2200) arrive as ONE validated,
+    # space-joined env var, appended LAST so a flag the operator passes wins
+    # over the fixed ones above. services.ExtraArgsComposeEnv owns the
+    # allowlist and injects the variable (explicitly empty when the manifest
+    # sets none) at every `docker compose up` site, so an ambient shell value
+    # can never carry unvalidated flags. Unset, the command is unchanged.
     command: >-
       --host 0.0.0.0
       --port 8080
       ${LLAMACPP_MODEL:+--model} ${LLAMACPP_MODEL:+/models/}${LLAMACPP_MODEL}
+      ${CITADEL_LLAMACPP_EXTRA_ARGS:-}

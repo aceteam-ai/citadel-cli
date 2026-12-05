@@ -93,6 +93,12 @@ type manifestService struct {
 	// 0 (auto = cores minus headroom). Modeled here for the same #528/#850
 	// field-drop reason as Bind/OllamaMaxLoadedModels above.
 	Threads *int `yaml:"threads,omitempty"`
+	// ExtraArgs mirrors cmd/manifest.go Service.ExtraArgs (aceteam-ai/citadel-cli#2200):
+	// validated llama-server flags for llamacpp/bonsai, injected as
+	// CITADEL_<SVC>_EXTRA_ARGS at `docker compose up` via
+	// services.ExtraArgsComposeEnv. Modeled here for the same #528/#850
+	// field-drop reason as Bind/Threads above.
+	ExtraArgs []string `yaml:"extra_args,omitempty"`
 }
 
 // ServiceHandler manages start/stop/status of services declared in the node's
@@ -416,6 +422,9 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// pulled (idempotent, fast when cached) so the deploy contract holds even
 		// when the preceding MODEL_CACHE_PULL failed or was missed (#543). Other
 		// native engines have no pull mechanism; their model param stays ignored.
+		if len(svc.ExtraArgs) > 0 {
+			ctx.Log("warn", "     - extra_args is set but %s runs natively (no compose command to render into); pin `type: docker` to apply them", svc.Name)
+		}
 		pullModel := ""
 		if model != "" {
 			if svc.Name == "ollama" {
@@ -476,6 +485,12 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		}
 		if _, kaErr := embeddedservices.OllamaKeepAliveComposeEnv(nil, svc.Name, svc.OllamaKeepAlive); kaErr != nil {
 			err = fmt.Errorf("docker compose up failed: %s", kaErr)
+			break
+		}
+		// aceteam-ai/citadel-cli#2200: a refused llama-server extra_args flag
+		// fails the start naming the flag, before any engine-side effect.
+		if _, eaErr := embeddedservices.ValidateExtraArgs(svc.Name, svc.ExtraArgs); eaErr != nil {
+			err = fmt.Errorf("docker compose up failed: %s", eaErr)
 			break
 		}
 		if svc.Name == "vllm" {
@@ -556,6 +571,11 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if composeContent, readErr := os.ReadFile(composePath); readErr == nil {
 			if warning := bindExposureWarning(svc.Name, svc.Bind, string(composeContent)); warning != "" {
 				ctx.Log("warn", "     - %s", warning)
+			}
+		}
+		if len(svc.ExtraArgs) > 0 {
+			if eaErr := h.requireComposeConsumesExtraArgs(svc.Name, composePath); eaErr != nil {
+				return nil, eaErr
 			}
 		}
 		// Resolve the container runtime once for this docker-branch start and drive
@@ -684,7 +704,7 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 			// ollama_max_loaded_models:) so the compose substitution/passthrough
 			// resolve. An invalid value fails the start loudly rather than
 			// silently falling through to the compose/engine default.
-			if env, bindErr := h.composeEnvForEngineStart(svc.Name, svc.Bind, svc.OllamaMaxLoadedModels, svc.OllamaKeepAlive, svc.Threads); bindErr != nil {
+			if env, bindErr := h.composeEnvForEngineStart(svc.Name, svc.Bind, svc.OllamaMaxLoadedModels, svc.OllamaKeepAlive, svc.Threads, svc.ExtraArgs); bindErr != nil {
 				err = fmt.Errorf("docker compose up failed: %s", bindErr)
 			} else {
 				cmd.Env = env
@@ -2325,14 +2345,16 @@ func (h *ServiceHandler) composeEnv() []string {
 //     to the operator's chosen interface;
 //   - the aceteam-ai/citadel-cli#1209 OLLAMA_MAX_LOADED_MODELS entry (from the
 //     manifest ollama_max_loaded_models: value) so the ollama compose key-only
-//     `environment:` entry passes the residency policy through.
+//     `environment:` entry passes the residency policy through;
+//   - the aceteam-ai/citadel-cli#2200 CITADEL_<SVC>_EXTRA_ARGS entry (from the
+//     manifest extra_args: list) for llamacpp/bonsai.
 //
 // A non-hatch service / empty bind leaves its existing behavior unchanged. For
 // ollama, a nil policy becomes an explicit empty entry so shell/.env fallback
 // cannot become policy while Ollama retains automatic concurrency. An invalid
 // bind or negative policy value is a hard error the caller surfaces as a start
 // failure. The policy entry is the final, sole copy of its key.
-func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, ollamaMaxLoaded *int, ollamaKeepAlive *string, threads *int) ([]string, error) {
+func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, ollamaMaxLoaded *int, ollamaKeepAlive *string, threads *int, extraArgs []string) ([]string, error) {
 	entry, inject, err := embeddedservices.BindEnv(serviceName, bind)
 	if err != nil {
 		return nil, err
@@ -2351,7 +2373,11 @@ func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, olla
 	}
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in.
 	// nil for every non-tei service, so this is a no-op elsewhere.
-	return append(env, teiComposeEnvEntries(serviceName, threads)...), nil
+	env = append(env, teiComposeEnvEntries(serviceName, threads)...)
+	// aceteam-ai/citadel-cli#2200: validated llama-server extra_args for
+	// llamacpp/bonsai; an explicit empty entry otherwise so an ambient value
+	// can never reach the engine. A refused flag is a hard error.
+	return embeddedservices.ExtraArgsComposeEnv(env, serviceName, extraArgs)
 }
 
 // bindExposureWarning returns a warning line when an embedded engine will be

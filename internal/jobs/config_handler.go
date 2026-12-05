@@ -572,6 +572,12 @@ type ManifestService struct {
 	// citadel.yaml through this struct, so a field missing here is silently
 	// DROPPED on every APPLY_DEVICE_CONFIG.
 	Threads *int `yaml:"threads,omitempty"`
+	// ExtraArgs mirrors cmd/manifest.go Service.ExtraArgs (aceteam-ai/citadel-cli#2200).
+	// It MUST be modeled here for the same #528/#850 reason as Bind/Threads
+	// above: updateManifest round-trips the whole citadel.yaml through this
+	// struct, so a field missing here is silently DROPPED on every
+	// APPLY_DEVICE_CONFIG.
+	ExtraArgs []string `yaml:"extra_args,omitempty"`
 }
 
 // ManifestConfig represents additional configuration in the manifest.
@@ -789,6 +795,13 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		// compose-up picks the same CUDA image serviceStart would, no recreate
 		// flip-flop) + the manifest `threads:` CPU opt-in. No-op for non-tei.
 		env = append(env, teiComposeEnvEntries(svcName, manifestServiceThreadsFromFile(manifestPath, svcName))...)
+		// aceteam-ai/citadel-cli#2200: the manifest's validated llama-server
+		// extra_args (llamacpp/bonsai), or an explicit empty entry so an ambient
+		// value cannot reach the engine. A refused list degrades to the empty entry.
+		env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, svcName)
+		if eaErr != nil {
+			clilog.Writef("warning", "extra_args for %s ignored: %v", svcName, eaErr)
+		}
 		// PUID/PGID = this node process's uid/gid, so the meeting media stack runs
 		// as the node owner and writes node-owned files into bind-mounted dirs
 		// (see composeEnv in service_handler.go). Guarded so a non-POSIX host never
