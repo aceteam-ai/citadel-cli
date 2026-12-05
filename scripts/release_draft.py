@@ -6,12 +6,14 @@ the remote state before rerunning. Signing keys are never accepted by CI mode.
 """
 
 import argparse
+import ctypes
 import hashlib
 import importlib.util
 import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -25,6 +27,7 @@ MARKER = 'CITADEL_DRAFT_RECEIPT='
 NOTARIZED_MARKER = 'CITADEL_NOTARIZED_MANIFEST_SHA256='
 APPLE_RECEIPT = 'macos-stage-a.json'
 APPLE_RECEIPT_VERSION = 2
+PREFLIGHT_BINARY = pathlib.Path('/usr/bin/true')
 PLATFORMS = (
     'linux_amd64',
     'linux_arm64',
@@ -905,6 +908,91 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
     print('Signed release published; Homebrew tap updated')
 
 
+def keychain_unlocked(path):
+    """Read the file keychain's current unlock bit; do not prompt or unlock."""
+    security = ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security')
+    core = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    security.SecKeychainOpen.argtypes = (ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p))
+    security.SecKeychainOpen.restype = ctypes.c_int32
+    security.SecKeychainGetStatus.argtypes = (ctypes.c_void_p,
+                                              ctypes.POINTER(ctypes.c_uint32))
+    security.SecKeychainGetStatus.restype = ctypes.c_int32
+    core.CFRelease.argtypes = (ctypes.c_void_p,)
+    core.CFRelease.restype = None
+    reference = ctypes.c_void_p()
+    if security.SecKeychainOpen(os.fsencode(path), ctypes.byref(reference)) != 0:
+        return False
+    try:
+        status = ctypes.c_uint32()
+        return (security.SecKeychainGetStatus(reference, ctypes.byref(status)) == 0
+                and bool(status.value & 1))  # kSecUnlockStateStatus
+    finally:
+        core.CFRelease(reference)
+
+
+def apple_preflight(runner, *, notary_profile='citadel-notary'):
+    """Check local stage A prerequisites without reading or changing a draft."""
+    require(sys.platform == 'darwin', 'Apple preflight requires macOS')
+    require(os.environ.get('GITHUB_ACTIONS') != 'true',
+            'Apple preflight is forbidden in CI')
+    notary.valid_profile(notary_profile)
+
+    def checked(action, reason):
+        try:
+            return action()
+        except (Refused, notary.Refused, OSError, ValueError, TypeError, AttributeError):
+            raise Refused(reason) from None
+
+    keychain = checked(lambda: notary.login_keychain(runner),
+                       'selected keychain is unavailable or has the wrong owner')
+    require(checked(lambda: keychain_unlocked(keychain),
+                    'selected keychain is locked or unavailable'),
+            'selected keychain is locked or unavailable')
+    _, identity = checked(lambda: notary.login_identity(runner, keychain),
+                          'expected one Developer ID Application identity in selected keychain')
+
+    with tempfile.TemporaryDirectory(prefix='citadel-apple-preflight-') as temporary:
+        binary = pathlib.Path(temporary) / 'probe'
+        checked(lambda: shutil.copyfile(PREFLIGHT_BINARY, binary),
+                'system signing probe is unavailable')
+        binary.chmod(0o700)
+        checked(lambda: runner.run(
+            ['codesign', '--force', '--sign', identity, '--keychain', keychain,
+             '--options', 'runtime', '--timestamp=none', str(binary)], timeout=60),
+            'Developer ID signing probe failed')
+        checked(lambda: runner.run(
+            ['codesign', '--verify', '--strict', '--verbose=2', str(binary)], timeout=30),
+            'Developer ID signing verification failed')
+
+    checked(lambda: runner.run(
+        ['xcrun', 'notarytool', 'history', '--keychain-profile', notary_profile],
+        timeout=60), 'notary profile query failed')
+    releases = checked(lambda: runner.api('releases?per_page=1'),
+                       'GitHub release read failed')
+    require(isinstance(releases, list), 'GitHub release read failed')
+
+    def go_requirement():
+        directives = (runner.root / 'go.mod').read_text()
+        required = []
+        for name in ('go', 'toolchain'):
+            match = re.search(rf'^{name}\s+(?:go)?(\d+)\.(\d+)(?:\.(\d+))?\s*$',
+                              directives, re.MULTILINE)
+            if name == 'go':
+                require(match is not None, 'Go toolchain does not satisfy go.mod')
+            if match:
+                required.append(tuple(int(part or 0) for part in match.groups()))
+        output = runner.run(['go', 'version'],
+                            env={**os.environ, 'GOTOOLCHAIN': 'local'}, timeout=15)
+        installed = re.fullmatch(r'go version go(\d+)\.(\d+)(?:\.(\d+))?\s+\S+\s*',
+                                 output)
+        require(installed is not None, 'Go toolchain does not satisfy go.mod')
+        actual = tuple(int(part or 0) for part in installed.groups())
+        require(actual >= max(required), 'Go toolchain does not satisfy go.mod')
+
+    checked(go_requirement, 'Go toolchain does not satisfy go.mod')
+    print('Apple stage A preflight passed; no draft was changed.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -917,6 +1005,8 @@ def main():
     apple = commands.add_parser('apple')
     apple.add_argument('tag')
     apple.add_argument('--notary-profile', default='citadel-notary')
+    preflight = commands.add_parser('preflight')
+    preflight.add_argument('--notary-profile', default='citadel-notary')
     publication = commands.add_parser('publish')
     publication.add_argument('tag')
     args = parser.parse_args()
@@ -924,6 +1014,8 @@ def main():
     try:
         if args.command == 'ci':
             ci_draft(runner, args.commit, args.ci_run, args.run)
+        elif args.command == 'preflight':
+            apple_preflight(runner, notary_profile=args.notary_profile)
         else:
             sign_draft(runner, args.tag, notarize=args.command == 'apple',
                        notary_profile=getattr(args, 'notary_profile', 'citadel-notary'),

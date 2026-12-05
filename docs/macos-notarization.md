@@ -32,6 +32,20 @@ GitHub CLI required by the existing signing path:
 
 ### Stage A: Apple-only, on macOS
 
+Run the read-only preflight first:
+
+```bash
+scripts/stage-a-preflight.sh
+scripts/stage-a-preflight.sh --profile alternate-profile
+```
+
+It checks the current login keychain's owner and unlock state, its one valid
+Developer ID Application identity, signing and verification of a temporary
+copy of a system binary, a read-only notary history query, GitHub release-read
+access and the local Go version against `go.mod` with automatic toolchain
+download disabled. It removes the temporary copy and never selects or changes
+a draft release. Each failure reports a fixed reason without tool output.
+
 ```bash
 scripts/notarize-draft.sh vX.Y.Z --apple-only
 scripts/notarize-draft.sh vX.Y.Z --apple-only --profile alternate-profile

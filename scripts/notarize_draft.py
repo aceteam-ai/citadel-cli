@@ -123,8 +123,8 @@ def valid_profile(profile):
     return profile
 
 
-def login_identity(runner):
-    """Select exactly one valid Developer ID Application identity in login."""
+def login_keychain(runner):
+    """Find the current user's regular login keychain without unlocking it."""
     keychain = ''
     # Some macOS versions refuse a domain on login-keychain. These are two
     # bounded read-only discovery queries, not retries of a signing effect.
@@ -147,6 +147,13 @@ def login_identity(runner):
         raise Refused('login keychain is unavailable') from None
     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
             'login keychain is unavailable')
+    return keychain
+
+
+def login_identity(runner, keychain=None):
+    """Select exactly one valid Developer ID Application identity in login."""
+    if keychain is None:
+        keychain = login_keychain(runner)
     listing = runner.run(['security', 'find-identity', '-v', '-p', 'codesigning', keychain])
     matches = re.findall(
         r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"Developer ID Application: [^"\n]+"',
