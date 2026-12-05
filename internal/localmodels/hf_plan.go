@@ -2,6 +2,7 @@ package localmodels
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -94,6 +95,8 @@ type HFFile struct {
 
 var hfShardName = regexp.MustCompile(`(?i)^(.*)-([0-9]{5})-of-([0-9]{5})\.gguf$`)
 
+var errNoGGUF = errors.New("no GGUF files match quantization")
+
 // SelectGGUFFiles includes every shard of the requested quantization and a
 // unique projector when present. Ambiguous or unverified trees fail closed.
 func SelectGGUFFiles(entries []HFFile, quant string) ([]HFFile, error) {
@@ -115,7 +118,7 @@ func SelectGGUFFiles(entries []HFFile, quant string) ([]HFFile, error) {
 		}
 	}
 	if len(selected) == 0 {
-		return nil, fmt.Errorf("no GGUF files match quantization %q", quant)
+		return nil, fmt.Errorf("%w %q", errNoGGUF, quant)
 	}
 	if len(projectors) > 0 {
 		choice := projectors
