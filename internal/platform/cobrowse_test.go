@@ -102,19 +102,6 @@ func TestBuildChromeArgs_StealthToggle(t *testing.T) {
 	}
 }
 
-func TestBuildChromeArgs_GuardedNavigation(t *testing.T) {
-	for _, stealth := range []bool{false, true} {
-		args := buildChromeArgs(cobrowseLaunchOptions{debugPort: 9222, profileDir: "/p", stealth: stealth, disableNavigationAPI: true})
-		want := "--disable-blink-features=NavigationApi"
-		if stealth {
-			want += ",AutomationControlled"
-		}
-		if !containsArg(args, want) || countPrefixArg(args, "--disable-blink-features=") != 1 {
-			t.Fatalf("guarded stealth=%v: missing single merged Blink flag %q in %v", stealth, want, args)
-		}
-	}
-}
-
 // TestBuildChromeArgs_UserAgentAndLang checks optional overrides: a custom UA is
 // emitted only when set, and an empty UA leaves real Chrome's own UA in place.
 func TestBuildChromeArgs_UserAgentAndLang(t *testing.T) {

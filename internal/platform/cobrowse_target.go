@@ -710,7 +710,7 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 		if p.Kind == "click" {
 			// Page listeners are invisible from the isolated snapshot world. A
 			// failed or incomplete CDP inspection never licenses a safe click.
-			info.LinkScript = !pageListenersAllowed(c, contextID)
+			info.LinkScript = !pageListenersAllowed(c)
 			if info.PlainLink && (!info.GuardPoint || !pointIsLightDOM(c, contextID, info.GuardX, info.GuardY)) {
 				info.ShadowUnsafe = true
 			}
@@ -842,7 +842,7 @@ func pointIsLightDOM(c cdpCaller, contextID int, x, y float64) bool {
 // pageListenersAllowed asks CDP for listeners in the page's world.
 // Inspecting the document with an unbounded subtree depth also covers
 // delegated handlers on ancestors. Any protocol ambiguity withholds safety.
-func pageListenersAllowed(c cdpCaller, contextID int) bool {
+func pageListenersAllowed(c cdpCaller) bool {
 	root, err := c.Call("DOM.getDocument", map[string]any{"depth": 0, "pierce": true})
 	if err != nil {
 		return false
@@ -876,35 +876,95 @@ func pageListenersAllowed(c cdpCaller, contextID int) bool {
 	if winID == "" || winClass != "Window" || !objectListenersAllowed(c, winID, 0) {
 		return false
 	}
-	// Host guarded sessions disable Navigation API at launch. Check in the isolated
-	// world so page code cannot hide the feature by replacing window.navigation.
-	// If the flag is ineffective on a browser, withhold safe link assertions.
-	feature, err := c.Call("Runtime.evaluate", map[string]any{"expression": "'navigation' in window", "contextId": contextID, "returnByValue": true})
-	if err != nil || feature["exceptionDetails"] != nil {
-		return false
-	}
-	featureResult, _ := feature["result"].(map[string]any)
-	present, ok := featureResult["value"].(bool)
-	if !ok || present {
-		return false
-	}
-	// The API should also be absent from the page world. A page may add an
-	// unrelated property with this name, so withhold safety in that case too.
+	// Navigation can intercept an otherwise plain anchor. Obtain its native
+	// object in the page world, then inspect that object's page-world listeners.
+	// The page can replace window.navigation, so any ambiguity withholds safety.
+	navigationID, ok := nativeNavigationID(c, winID)
+	return ok && objectListenersAllowed(c, navigationID, 0)
+}
+
+// nativeNavigationID accepts only Window's own prototype getter. CDP returns
+// property descriptors and V8 function descriptions without calling page
+// JavaScript. A direct property read on the real Window then invokes that
+// getter without relying on a page-mutable Function.prototype.call.
+func nativeNavigationID(c cdpCaller, winID string) (string, bool) {
 	properties, err := c.Call("Runtime.getProperties", map[string]any{"objectId": winID, "ownProperties": true})
 	if err != nil {
-		return false
+		return "", false
+	}
+	if properties["exceptionDetails"] != nil {
+		return "", false
 	}
 	items, ok := properties["result"].([]any)
 	if !ok {
-		return false
+		return "", false
 	}
 	for _, item := range items {
 		property, ok := item.(map[string]any)
-		if !ok || property["name"] == "navigation" {
-			return false
+		name, named := property["name"].(string)
+		if !ok || !named || name == "navigation" {
+			return "", false
 		}
 	}
-	return true
+	internals, ok := properties["internalProperties"].([]any)
+	if !ok {
+		return "", false
+	}
+	var protoID string
+	for _, item := range internals {
+		property, ok := item.(map[string]any)
+		if !ok {
+			return "", false
+		}
+		if property["name"] == "[[Prototype]]" {
+			if protoID != "" {
+				return "", false
+			}
+			value, _ := property["value"].(map[string]any)
+			protoID, _ = value["objectId"].(string)
+		}
+	}
+	if protoID == "" {
+		return "", false
+	}
+	prototype, err := c.Call("Runtime.getProperties", map[string]any{"objectId": protoID, "ownProperties": true})
+	if err != nil || prototype["exceptionDetails"] != nil {
+		return "", false
+	}
+	items, ok = prototype["result"].([]any)
+	if !ok {
+		return "", false
+	}
+	var getter map[string]any
+	for _, item := range items {
+		property, ok := item.(map[string]any)
+		name, named := property["name"].(string)
+		if !ok || !named {
+			return "", false
+		}
+		if name == "navigation" {
+			if getter != nil || property["value"] != nil {
+				return "", false
+			}
+			getter, _ = property["get"].(map[string]any)
+		}
+	}
+	if getter == nil || getter["type"] != "function" || getter["className"] != "Function" || getter["objectId"] == "" ||
+		getter["description"] != "function get navigation() { [native code] }" {
+		return "", false
+	}
+	navigation, err := c.Call("Runtime.callFunctionOn", map[string]any{
+		"objectId": winID, "functionDeclaration": "function(){ return this.navigation; }", "returnByValue": false,
+	})
+	if err != nil || navigation["exceptionDetails"] != nil {
+		return "", false
+	}
+	result, _ := navigation["result"].(map[string]any)
+	id, _ := result["objectId"].(string)
+	if result["type"] != "object" || result["className"] != "Navigation" || id == "" {
+		return "", false
+	}
+	return id, true
 }
 
 var inertPageEvents = map[string]bool{

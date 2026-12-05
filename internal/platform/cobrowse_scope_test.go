@@ -344,16 +344,10 @@ func TestScopedLaunchOnlyForDetachRequest(t *testing.T) {
 	if got.Detach {
 		t.Fatal("local mode requested a detached launch")
 	}
-	if got.DisableNavigationAPI {
-		t.Fatal("local mode changed the browser Navigation API")
-	}
 	node := adoptMgr(trustedBaseDir(t))
 	_, _ = node.StartSession("https://a.example")
 	if !got.Detach {
 		t.Fatal("managed worker's node manager must request a detached launch")
-	}
-	if !got.DisableNavigationAPI {
-		t.Fatal("node-wide guarded launch retained the Navigation API")
 	}
 	detachedWorker.Store(false)
 	_, _ = node.StartSession("https://a.example")

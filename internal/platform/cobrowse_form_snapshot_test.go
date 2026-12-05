@@ -16,9 +16,12 @@ type snapshotCaller struct {
 	hash                  string
 	listeners             []any
 	windowListeners       []any
-	navigationAvailable   bool
+	navigationListeners   []any
 	navigationProbeError  bool
 	navigationOverwritten bool
+	navigationGetter      string
+	navigationClass       string
+	missingPrototype      bool
 	windowContext         any
 	windowExpression      string
 	evalError             error
@@ -49,28 +52,52 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 		listeners := f.listeners
 		if params["objectId"] == "window" {
 			listeners = f.windowListeners
+		} else if params["objectId"] == "navigation" {
+			listeners = f.navigationListeners
 		}
 		if listeners == nil {
 			listeners = []any{}
 		}
 		return map[string]any{"listeners": listeners}, nil
 	case "Runtime.getProperties":
-		properties := []any{}
-		if f.navigationOverwritten {
-			properties = append(properties, map[string]any{"name": "navigation", "value": map[string]any{"type": "object"}})
+		if params["objectId"] == "window" {
+			properties := []any{}
+			if f.navigationOverwritten {
+				properties = append(properties, map[string]any{"name": "navigation", "value": map[string]any{"type": "object"}})
+			}
+			internals := []any{}
+			if !f.missingPrototype {
+				internals = append(internals, map[string]any{"name": "[[Prototype]]", "value": map[string]any{"objectId": "window-prototype"}})
+			}
+			return map[string]any{"result": properties, "internalProperties": internals}, nil
 		}
-		return map[string]any{"result": properties}, nil
+		if params["objectId"] == "window-prototype" {
+			description := f.navigationGetter
+			if description == "" {
+				description = "function get navigation() { [native code] }"
+			}
+			return map[string]any{"result": []any{map[string]any{"name": "navigation", "get": map[string]any{
+				"type": "function", "className": "Function", "description": description, "objectId": "native-getter",
+			}}}}, nil
+		}
+		panic("unexpected property object")
+	case "Runtime.callFunctionOn":
+		if params["objectId"] == "window" {
+			if f.navigationProbeError {
+				return nil, errors.New("Navigation getter failed")
+			}
+			class := f.navigationClass
+			if class == "" {
+				class = "Navigation"
+			}
+			return map[string]any{"result": map[string]any{"type": "object", "className": class, "objectId": "navigation"}}, nil
+		}
+		panic("unexpected call target")
 	case "Runtime.evaluate":
 		if params["expression"] == "this" || params["expression"] == "globalThis" {
 			f.windowContext = params["contextId"]
 			f.windowExpression, _ = params["expression"].(string)
 			return map[string]any{"result": map[string]any{"objectId": "window", "className": "Window"}}, nil
-		}
-		if params["expression"] == "'navigation' in window" {
-			if f.navigationProbeError {
-				return nil, errors.New("Navigation feature probe failed")
-			}
-			return map[string]any{"result": map[string]any{"value": f.navigationAvailable}}, nil
 		}
 		if f.evalError != nil {
 			return nil, f.evalError
@@ -93,26 +120,23 @@ func (f *snapshotCaller) Call(method string, params map[string]any) (map[string]
 func TestPageListenersAllowlist(t *testing.T) {
 	for _, kind := range []string{"click", "mousedown", "pointermove", "mouseout", "focusin", "blur", "toggle", "change", "navigate", "unknown-event"} {
 		f := &snapshotCaller{listeners: []any{map[string]any{"type": kind}}}
-		if pageListenersAllowed(f, 17) {
+		if pageListenersAllowed(f) {
 			t.Fatalf("%s listener was treated as inert", kind)
 		}
 	}
 	for _, kind := range []string{"load", "error", "DOMContentLoaded", "readystatechange", "beforeunload", "unload", "pagehide", "pageshow", "visibilitychange", "resize", "scroll", "message", "storage", "online", "offline"} {
 		f := &snapshotCaller{listeners: []any{map[string]any{"type": kind}}}
-		if !pageListenersAllowed(f, 17) {
+		if !pageListenersAllowed(f) {
 			t.Fatalf("%s inert listener was refused", kind)
 		}
 	}
 	f := &snapshotCaller{fail: "DOMDebugger.getEventListeners"}
-	if pageListenersAllowed(f, 17) {
+	if pageListenersAllowed(f) {
 		t.Fatal("a failed listener inspection was treated as safe")
 	}
-	f = &snapshotCaller{navigationAvailable: true}
-	if pageListenersAllowed(f, 17) {
-		t.Fatal("an available Navigation API was treated as safe")
-	}
-	if got := f.params["Runtime.evaluate"]["contextId"]; got != 17 {
-		t.Fatalf("Navigation feature probe did not use the isolated world: %v", got)
+	f = &snapshotCaller{navigationListeners: []any{map[string]any{"type": "navigate"}}}
+	if pageListenersAllowed(f) {
+		t.Fatal("a page-world Navigation listener was treated as safe")
 	}
 	if f.windowContext != nil {
 		t.Fatalf("window listeners were read outside the main world: %v", f.windowContext)
@@ -121,19 +145,32 @@ func TestPageListenersAllowlist(t *testing.T) {
 		t.Fatalf("window handle used a rebindable expression: %q", f.windowExpression)
 	}
 	f = &snapshotCaller{windowListeners: []any{map[string]any{"type": "click"}}}
-	if pageListenersAllowed(f, 17) {
+	if pageListenersAllowed(f) {
 		t.Fatal("main-world window click listener was treated as safe")
 	}
 	f = &snapshotCaller{navigationProbeError: true}
-	if pageListenersAllowed(f, 17) {
-		t.Fatal("a failed Navigation feature probe was treated as safe")
+	if pageListenersAllowed(f) {
+		t.Fatal("a failed Navigation getter was treated as safe")
 	}
 	f = &snapshotCaller{navigationOverwritten: true}
-	if pageListenersAllowed(f, 17) {
+	if pageListenersAllowed(f) {
 		t.Fatal("a page supplied Navigation property was treated as safe")
 	}
-	if got := f.params["Runtime.getProperties"]["ownProperties"]; got != true {
-		t.Fatalf("Window properties were not checked through CDP: %v", got)
+	for _, tc := range []snapshotCaller{
+		{navigationGetter: "function get navigation() { return fake; }"},
+		{navigationClass: "EventTarget"},
+		{missingPrototype: true},
+	} {
+		if pageListenersAllowed(&tc) {
+			t.Fatal("unproven native Navigation object was treated as safe")
+		}
+	}
+	f = &snapshotCaller{}
+	if !pageListenersAllowed(f) {
+		t.Fatal("native Navigation without handlers was refused")
+	}
+	if got := f.params["Runtime.callFunctionOn"]["functionDeclaration"]; got != "function(){ return this.navigation; }" {
+		t.Fatalf("Navigation was not read directly through the native accessor: %v", got)
 	}
 }
 

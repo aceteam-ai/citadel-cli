@@ -53,6 +53,12 @@ func runGuardedTargetBrowserFixture(t *testing.T) {
 		case "/nav-fake":
 			fmt.Fprint(w, `<output id="navstate">pending</output><a id="safe" href="/next">Read more</a><script>var nativeNavigation=window.navigation;if(nativeNavigation){nativeNavigation.addEventListener('navigate',()=>{});document.querySelector('#navstate').textContent='attached'}else{document.querySelector('#navstate').textContent='absent'}window.navigation=new EventTarget()</script>`)
 			return
+		case "/nav-prototype-fake":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>if(window.navigation)window.navigation.addEventListener('navigate',()=>{});try{Object.defineProperty(Window.prototype,'navigation',{get(){return new EventTarget()}})}catch(e){}</script>`)
+			return
+		case "/nav-call-fake":
+			fmt.Fprint(w, `<a id="safe" href="/next">Read more</a><script>if(window.navigation)window.navigation.addEventListener('navigate',()=>{});Function.prototype.call=function(){return new EventTarget()}</script>`)
+			return
 		case "/shadow-open":
 			fmt.Fprint(w, `<div id="host" style="display:block;width:120px;height:50px"></div><script>document.querySelector('#host').attachShadow({mode:'open'}).innerHTML='<a href="/next" style="display:block;width:120px;height:50px">Read more</a>'</script>`)
 			return
@@ -111,7 +117,7 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 	}))
 	defer page.Close()
 	m := NewCobrowseSessionManager(filepath.Join(t.TempDir(), "sessions"), 1)
-	m.SetLaunchOptions(LaunchOptions{Quiet: true, DisableNavigationAPI: true})
+	m.SetLaunchOptions(LaunchOptions{Quiet: true})
 	defer m.StopAll()
 	st, err := m.StartSession(page.URL)
 	if err != nil {
@@ -173,13 +179,15 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 		check          func(TargetInfo) bool
 	}{
 		{"/plain", "#safe", func(v TargetInfo) bool {
-			return v.Resolved && v.PlainLink && v.GuardPoint && !v.ShadowUnsafe && v.LinkScript == navPresent && v.Href == page.URL+"/next"
+			return v.Resolved && v.PlainLink && v.GuardPoint && !v.ShadowUnsafe && v.LinkScript == !navPresent && v.Href == page.URL+"/next"
 		}},
-		{"/inert-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript == navPresent }},
+		{"/inert-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript == !navPresent }},
 		{"/unknown-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
-		{"/nav-plain", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript == navPresent }},
+		{"/nav-plain", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
 		{"/nav-hidden", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
 		{"/nav-fake", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
+		{"/nav-prototype-fake", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
+		{"/nav-call-fake", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
 		{"/shadow-open", "#host", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe && !v.PlainLink }},
 		{"/shadow-closed", "#safe", func(v TargetInfo) bool { return v.Resolved && !v.PlainLink }},
 		{"/shadow-slotted", "#safe", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe }},

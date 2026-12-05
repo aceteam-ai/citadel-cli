@@ -80,9 +80,6 @@ type browserRunner interface {
 
 // LaunchOptions are per-manager browser launch settings.
 type LaunchOptions struct {
-	// DisableNavigationAPI applies only to node-wide guarded co-browse launches.
-	// Meeting bots and local browser sessions retain their normal browser API.
-	DisableNavigationAPI bool
 	// ProxyServer, when set, sends every browser connection (loopback
 	// included, and no direct WebRTC UDP) through this HTTP proxy, so a
 	// destination policy is enforced where the browser connects, not only on
@@ -487,15 +484,14 @@ func cobrowseCDPReadyTimeout() time.Duration {
 // vault-encrypted either way.
 func buildXvfbChromeArgs(debugPort int, profileDir, startURL string, lo LaunchOptions) []string {
 	return buildChromeArgs(cobrowseLaunchOptions{
-		debugPort:            debugPort,
-		profileDir:           profileDir,
-		startURL:             startURL,
-		stealth:              stealthEnabled(),
-		userAgent:            os.Getenv(EnvCobrowseUserAgent),
-		softwareGL:           true,
-		proxyServer:          lo.ProxyServer,
-		quiet:                lo.Quiet,
-		passwordStoreBasic:   true,
-		disableNavigationAPI: lo.DisableNavigationAPI,
+		debugPort:          debugPort,
+		profileDir:         profileDir,
+		startURL:           startURL,
+		stealth:            stealthEnabled(),
+		userAgent:          os.Getenv(EnvCobrowseUserAgent),
+		softwareGL:         true,
+		proxyServer:        lo.ProxyServer,
+		quiet:              lo.Quiet,
+		passwordStoreBasic: true,
 	})
 }
