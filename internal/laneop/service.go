@@ -113,7 +113,7 @@ func (s *Service) VerifyBinding(ctx context.Context, paneID, harness string) (Bi
 	}
 	checker := s.HarnessInTree
 	if checker == nil {
-		checker = harnessInPaneTree
+		return BindingProof{}, &Refusal{Reason: "harness_mismatch"}
 	}
 	if !checker(ctx, pid, harness) {
 		return BindingProof{}, &Refusal{Reason: "harness_mismatch"}

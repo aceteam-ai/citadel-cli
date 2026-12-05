@@ -4,10 +4,19 @@ package laneop
 
 import (
 	"context"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+)
+
+const (
+	maxProcessEntries   = 20000
+	maxProcStatBytes    = 4096
+	maxProcCmdlineBytes = 8192
 )
 
 type procIdentity struct {
@@ -31,46 +40,165 @@ func parseProcIdentity(raw []byte) (procIdentity, bool) {
 	return procIdentity{parent: parent, start: fields[19]}, true
 }
 
-func procIdentityAt(pid int) (procIdentity, bool) {
-	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+func readBoundedFile(path string, limit int) ([]byte, bool) {
+	f, err := os.Open(path)
 	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	return raw, err == nil && len(raw) <= limit
+}
+
+func procIdentityAt(pid int) (procIdentity, bool) {
+	raw, ok := readBoundedFile("/proc/"+strconv.Itoa(pid)+"/stat", maxProcStatBytes)
+	if !ok {
 		return procIdentity{}, false
 	}
 	return parseProcIdentity(raw)
 }
 
-func matchesHarness(exe string, args []string, harness string) bool {
-	base := strings.TrimSuffix(filepath.Base(exe), " (deleted)")
-	switch harness {
-	case "codex":
-		return base == "codex" || strings.HasPrefix(base, "codex-")
-	case "claude-code":
-		if base == "claude" || base == "claude-code" {
-			return true
-		}
-		if base != "node" || len(args) < 2 {
+// installedHarness pins a trusted executable inode at worker startup. For a
+// Node entrypoint, the script and interpreter inodes are both pinned.
+type installedHarness struct {
+	path, interpreter     string
+	info, interpreterInfo os.FileInfo
+}
+
+func procOwner(root string, pid int) (uint32, bool) {
+	info, err := os.Stat(filepath.Join(root, strconv.Itoa(pid)))
+	if err != nil {
+		return 0, false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return stat.Uid, true
+}
+
+func trustedInstallPath(path string, uid uint32) bool {
+	for current := path; ; current = filepath.Dir(current) {
+		info, err := os.Stat(current)
+		if err != nil || info.Mode().Perm()&0022 != 0 {
 			return false
 		}
-		script := filepath.ToSlash(args[1])
-		return strings.Contains(script, "/claude-code/") || filepath.Base(script) == "claude"
-	default:
-		return false
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || (stat.Uid != uid && stat.Uid != 0) {
+			return false
+		}
+		if current == path && !info.Mode().IsRegular() {
+			return false
+		}
+		if current != path && !info.IsDir() {
+			return false
+		}
+		if current == "/" {
+			return true
+		}
 	}
 }
 
-func harnessProcess(pid int, harness string) bool {
-	path, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+func installedTarget(name string, uid uint32) (installedHarness, bool) {
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return installedHarness{}, false
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil || !filepath.IsAbs(path) || !trustedInstallPath(path, uid) {
+		return installedHarness{}, false
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return installedHarness{}, false
+	}
+	target := installedHarness{path: path, info: info}
+	f, err := os.Open(path)
+	if err != nil {
+		return installedHarness{}, false
+	}
+	header := make([]byte, 128)
+	n, readErr := f.Read(header)
+	f.Close()
+	if readErr != nil && readErr != io.EOF {
+		return installedHarness{}, false
+	}
+	if strings.HasPrefix(string(header[:n]), "#!") {
+		line := strings.SplitN(string(header[:n]), "\n", 2)[0]
+		fields := strings.Fields(strings.TrimPrefix(line, "#!"))
+		if len(fields) == 0 || (filepath.Base(fields[0]) != "node" &&
+			(filepath.Base(fields[0]) != "env" || len(fields) != 2 || fields[1] != "node")) {
+			return installedHarness{}, false
+		}
+		interpreter, err := exec.LookPath("node")
+		if err != nil {
+			return installedHarness{}, false
+		}
+		interpreter, err = filepath.EvalSymlinks(interpreter)
+		if err != nil || !trustedInstallPath(interpreter, uid) {
+			return installedHarness{}, false
+		}
+		interpreterInfo, err := os.Stat(interpreter)
+		if err != nil {
+			return installedHarness{}, false
+		}
+		target.interpreter = interpreter
+		target.interpreterInfo = interpreterInfo
+	}
+	return target, true
+}
+
+func installedTargets(harness string) []installedHarness {
+	names := []string{"codex"}
+	if harness == "claude-code" {
+		names = []string{"claude", "claude-code"}
+	} else if harness != "codex" {
+		return nil
+	}
+	var targets []installedHarness
+	for _, name := range names {
+		if target, ok := installedTarget(name, uint32(os.Getuid())); ok {
+			targets = append(targets, target)
+		}
+	}
+	return targets
+}
+
+func samePinnedFile(path string, pinned os.FileInfo) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().Perm()&0022 == 0 && os.SameFile(info, pinned)
+}
+
+func harnessProcessAt(root string, pid int, target installedHarness, uid uint32) bool {
+	owner, ok := procOwner(root, pid)
+	if !ok || owner != uid || !samePinnedFile(target.path, target.info) {
+		return false
+	}
+	proc := filepath.Join(root, strconv.Itoa(pid))
+	exeInfo, err := os.Stat(filepath.Join(proc, "exe"))
 	if err != nil {
 		return false
 	}
-	if harness == "codex" {
-		return matchesHarness(path, nil, harness)
+	if target.interpreter == "" {
+		return os.SameFile(exeInfo, target.info)
 	}
-	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
-	if err != nil {
+	if !samePinnedFile(target.interpreter, target.interpreterInfo) || !os.SameFile(exeInfo, target.interpreterInfo) {
 		return false
 	}
-	return matchesHarness(path, strings.Split(string(raw), "\x00"), harness)
+	raw, ok := readBoundedFile(filepath.Join(proc, "cmdline"), maxProcCmdlineBytes)
+	if !ok || len(raw) == 0 || raw[len(raw)-1] != 0 {
+		return false
+	}
+	args := strings.Split(string(raw[:len(raw)-1]), "\x00")
+	if len(args) < 2 || args[1] == "" {
+		return false
+	}
+	script := args[1]
+	if !filepath.IsAbs(script) {
+		script = filepath.Join(proc, "cwd", script)
+	}
+	scriptInfo, err := os.Stat(script)
+	return err == nil && os.SameFile(scriptInfo, target.info)
 }
 
 // stableDescendant re-reads every process in the ancestry chain. A reused PID
@@ -104,22 +232,67 @@ func stableDescendant(root, child int) bool {
 	return stableDescendantWith(root, child, procIdentityAt)
 }
 
-func harnessInPaneTree(ctx context.Context, root int, harness string) bool {
-	entries, err := os.ReadDir("/proc")
-	if err != nil || len(entries) > 20000 {
+func scanProcNames(ctx context.Context, root string, limit int, visit func(int)) bool {
+	dir, err := os.Open(root)
+	if err != nil {
 		return false
 	}
-	for _, entry := range entries {
+	defer dir.Close()
+	count := 0
+	for {
 		if ctx.Err() != nil {
 			return false
 		}
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid <= 0 || !harnessProcess(pid, harness) {
-			continue
+		names, err := dir.Readdirnames(128)
+		if err != nil && err != io.EOF {
+			return false
 		}
-		if stableDescendant(root, pid) {
+		for _, name := range names {
+			if ctx.Err() != nil {
+				return false
+			}
+			count++
+			if count > limit {
+				return false
+			}
+			if pid, convErr := strconv.Atoi(name); convErr == nil && pid > 0 {
+				visit(pid)
+			}
+		}
+		if err == io.EOF {
 			return true
 		}
 	}
-	return false
+}
+
+// NewHarnessVerifier pins the worker's installed harness inodes at startup.
+// An unknown or replaced install refuses binding until the worker restarts.
+func NewHarnessVerifier() func(context.Context, int, string) bool {
+	targets := map[string][]installedHarness{
+		"codex":       installedTargets("codex"),
+		"claude-code": installedTargets("claude-code"),
+	}
+	return func(ctx context.Context, root int, harness string) bool {
+		allowed := targets[harness]
+		if len(allowed) == 0 {
+			return false
+		}
+		uid, ok := procOwner("/proc", root)
+		if !ok || uid != uint32(os.Getuid()) {
+			return false
+		}
+		found := false
+		complete := scanProcNames(ctx, "/proc", maxProcessEntries, func(pid int) {
+			if found {
+				return
+			}
+			for _, target := range allowed {
+				if harnessProcessAt("/proc", pid, target, uid) && stableDescendant(root, pid) {
+					found = true
+					return
+				}
+			}
+		})
+		return complete && found && ctx.Err() == nil
+	}
 }

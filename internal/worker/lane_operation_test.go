@@ -171,6 +171,10 @@ func TestLaneOperationVerifyRequiresHarnessInPaneTree(t *testing.T) {
 	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "harness_mismatch" {
 		t.Fatal("wrong harness process was accepted")
 	}
+	h.cfg.Service.HarnessInTree = nil
+	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "harness_mismatch" {
+		t.Fatal("missing verifier was accepted")
+	}
 	h.cfg.Service.HarnessInTree = func(context.Context, int, string) bool { return true }
 	tmux.changePIDAfterFirstRead = true
 	tmux.pidReads = 0
