@@ -6,9 +6,10 @@ still a child of the active harness process. The tmux pane root must inherit
 lane name, node ID, pane ID, API URL, or ticket from its caller.
 
 The node worker and hook process must run under the same non-root Linux user.
-The worker creates a mode `0600` Unix socket in the private node configuration
-directory. It checks the socket peer's process ancestry, the installed harness
-executable, the tmux pane and server, and the lane label from the pane root's
+The worker creates a mode `0600` Unix socket in a private mode `0700` child of
+the node configuration directory. It checks the socket peer's process
+ancestry, the installed harness executable, the tmux pane and server, and the
+lane label from the pane root's
 environment. The worker keeps a random ticket in memory for 60 seconds. The
 hook keeps its socket connection open while it calls the `lane_bind` MCP tool.
 

@@ -16,15 +16,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const bindSocketName = "lane-bind.sock"
+const bindSocketName = "bind.sock"
 
 type BindSocketReply struct {
 	Ticket string `json:"ticket"`
 	Label  string `json:"label"`
 }
 
-// BindSocketPath lives in the private, node-level configuration directory.
-func BindSocketPath(dir string) string { return filepath.Join(dir, bindSocketName) }
+func bindSocketDir(dir string) string { return filepath.Join(dir, "lane-bind") }
+
+// BindSocketPath lives in a private child of the node configuration directory.
+func BindSocketPath(dir string) string { return filepath.Join(bindSocketDir(dir), bindSocketName) }
 
 func ownedPrivateDir(dir string) bool {
 	info, err := os.Lstat(dir)
@@ -53,7 +55,14 @@ func bindPeer(conn *net.UnixConn) (int, bool) {
 // ServeBindTickets only serves a peer whose process tree proves one harness
 // in one tmux pane. The socket connection stays open through MCP verification.
 func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove func(context.Context, int) (BindFacts, error)) error {
-	if !ownedPrivateDir(dir) || store == nil || prove == nil {
+	if store == nil || prove == nil {
+		return ErrBindTicket
+	}
+	privateDir := bindSocketDir(dir)
+	if err := os.Mkdir(privateDir, 0700); err != nil && !os.IsExist(err) {
+		return ErrBindTicket
+	}
+	if !ownedPrivateDir(privateDir) {
 		return ErrBindTicket
 	}
 	path := BindSocketPath(dir)
@@ -143,7 +152,7 @@ func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, 
 // DialBindTicket keeps the local process connection alive until the caller
 // closes it after the MCP result. The node ID and API URL are never read here.
 func DialBindTicket(ctx context.Context, dir string) (BindSocketReply, io.Closer, error) {
-	if !ownedPrivateDir(dir) {
+	if !ownedPrivateDir(bindSocketDir(dir)) {
 		return BindSocketReply{}, nil, ErrBindTicket
 	}
 	path := BindSocketPath(dir)
