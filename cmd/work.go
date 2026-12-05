@@ -1750,7 +1750,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		collector = status.NewCollector(status.CollectorConfig{
 			Role:                  role.Report(),
 			EnableMemoryCgroups:   true,
-			MemoryCgroupsStateDir: network.GetStateDir(),
+			MemoryCgroupsStateDir: workerMemoryCgroupStateDir(),
 			ClockState:            clockMonitor,
 			NodeName:              nodeName,
 			// ConfigDir is normally "" on the heartbeat path (engines are probed,
@@ -2121,7 +2121,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			collector = status.NewCollector(status.CollectorConfig{
 				Role:                  role.Report(),
 				EnableMemoryCgroups:   true,
-				MemoryCgroupsStateDir: network.GetStateDir(),
+				MemoryCgroupsStateDir: workerMemoryCgroupStateDir(),
 				ClockState:            clockMonitor,
 				NodeName:              nodeName,
 				ConfigDir:             hotswapConfigDir(workConfigDir),
@@ -4548,4 +4548,10 @@ func splitAndTrim(s string) []string {
 		}
 	}
 	return out
+}
+
+// Keep telemetry outside the tsnet identity directory. Its presence must not
+// make a cleared mesh identity look like saved network state.
+func workerMemoryCgroupStateDir() string {
+	return filepath.Join(network.GetNodeConfigDir(), "memory-cgroups")
 }

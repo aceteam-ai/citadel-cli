@@ -1,15 +1,18 @@
 package status
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const (
-	memoryCgroupStateLimit     = 256 << 10
-	memoryCgroupStateRowsLimit = 256
+	memoryCgroupStateLimit         = 256 << 10
+	memoryCgroupStateRowsLimit     = 256
+	memoryCgroupStateWriteInterval = 30 * time.Second
 )
 
 type memoryCgroupDiskPrevious struct {
@@ -52,25 +55,38 @@ func (s *memoryCgroupSampler) setStateDir(dir string) {
 		len(disk.JournalOrder) > 128 || len(disk.Events) > memoryCgroupEventLimit {
 		return
 	}
+	previous := make(map[string]memoryCgroupPrevious, len(disk.Previous))
 	for key, prior := range disk.Previous {
 		if len(key) == 0 || len(key) > 512 {
 			return
 		}
-		s.previous[key] = memoryCgroupPrevious{
+		previous[key] = memoryCgroupPrevious{
 			identity: prior.Identity, maxEvents: prior.MaxEvents, oomKills: prior.OOMKills,
 			anonBytes: prior.AnonBytes, anonKnown: prior.AnonKnown,
 			atCap: prior.AtCap, eventsKnown: prior.EventsKnown,
 		}
 	}
+	seen := make(map[string]bool, len(disk.JournalOrder))
 	for _, id := range disk.JournalOrder {
-		if id == "" || len(id) > 256 {
+		if id == "" || len(id) > 256 || seen[id] {
 			return
 		}
-		s.journalSeen[id] = true
+		seen[id] = true
 	}
-	s.journalOrder = disk.JournalOrder
+	for _, event := range disk.Events {
+		if event.Seq == 0 || event.Seq > disk.Seq || event.Kind == "" || len(event.Kind) > 32 ||
+			event.Name == "" || len(event.Name) > 64 || len(event.Cause) > 128 {
+			return
+		}
+	}
+	s.previous = previous
+	s.journalSeen = seen
+	s.journalOrder = append([]string(nil), disk.JournalOrder...)
 	s.seq = disk.Seq
-	s.events = disk.Events
+	s.events = append([]MemoryCgroupEvent(nil), disk.Events...)
+	s.lastPersisted = append([]byte(nil), raw...)
+	s.lastPersistSeq = disk.Seq
+	s.lastPersistAt = s.now()
 }
 
 func (s *memoryCgroupSampler) persistState() bool {
@@ -92,6 +108,14 @@ func (s *memoryCgroupSampler) persistState() bool {
 	if err != nil || len(raw) > memoryCgroupStateLimit {
 		return false
 	}
+	if bytes.Equal(raw, s.lastPersisted) {
+		return true
+	}
+	now := s.now()
+	if s.seq == s.lastPersistSeq && !s.lastPersistAt.IsZero() &&
+		!now.Before(s.lastPersistAt) && now.Sub(s.lastPersistAt) < memoryCgroupStateWriteInterval {
+		return true
+	}
 	dir := filepath.Dir(s.statePath)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return false
@@ -112,5 +136,11 @@ func (s *memoryCgroupSampler) persistState() bool {
 	if err := f.Close(); err != nil {
 		return false
 	}
-	return os.Rename(f.Name(), s.statePath) == nil
+	if err := os.Rename(f.Name(), s.statePath); err != nil {
+		return false
+	}
+	s.lastPersisted = raw
+	s.lastPersistSeq = s.seq
+	s.lastPersistAt = now
+	return true
 }

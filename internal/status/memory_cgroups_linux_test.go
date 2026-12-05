@@ -5,6 +5,7 @@ package status
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -117,26 +118,40 @@ func TestScanMemoryCgroupTreeStaysWithinWorkerSubtree(t *testing.T) {
 	}
 }
 
-func TestScanMemoryCgroupTreeCountsRejectedAndFileEntries(t *testing.T) {
-	for _, name := range []string{"ordinary-files", "rejected-names"} {
-		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			if err := os.WriteFile(filepath.Join(root, "memory.current"), []byte("0\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			for i := 0; i < cgroupTreeLimit; i++ {
-				base := "file-"
-				if name == "rejected-names" {
-					base = "invalid name "
-				}
-				path := filepath.Join(root, base+string(rune('a'+i/26))+string(rune('a'+i%26)))
-				if err := os.WriteFile(path, nil, 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, err := scanMemoryCgroupTree(root); err == nil {
-				t.Fatal("oversized directory was accepted")
-			}
-		})
+func TestScanMemoryCgroupTreeCountsOnlyDirectoriesTowardScopeBudget(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "memory.current"), []byte("0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < cgroupTreeLimit; i++ {
+		if err := os.WriteFile(filepath.Join(root, "control-"+strconv.Itoa(i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lane := filepath.Join(root, "lanes.slice", "build.scope")
+	if err := os.MkdirAll(lane, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lane, "memory.current"), []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := scanMemoryCgroupTree(root)
+	if err != nil || len(got.rows) != 3 || got.rows[2].row.Kind != "lane" {
+		t.Fatalf("control files hid a lane scope: %+v, %v", got, err)
+	}
+}
+
+func TestScanMemoryCgroupTreeBoundsAllDirectoryEntries(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "memory.current"), []byte("0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < cgroupTreeEntryLimit; i++ {
+		if err := os.WriteFile(filepath.Join(root, "control-"+strconv.Itoa(i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := scanMemoryCgroupTree(root); err == nil {
+		t.Fatal("unbounded directory entries were accepted")
 	}
 }

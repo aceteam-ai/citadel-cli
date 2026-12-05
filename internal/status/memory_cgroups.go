@@ -94,6 +94,9 @@ type memoryCgroupSampler struct {
 	seq            uint64
 	events         []MemoryCgroupEvent
 	statePath      string
+	lastPersisted  []byte
+	lastPersistSeq uint64
+	lastPersistAt  time.Time
 }
 
 func newMemoryCgroupSampler(probe func() (*memoryCgroupObservation, error)) *memoryCgroupSampler {

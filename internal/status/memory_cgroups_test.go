@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/network"
 )
 
 func TestMemoryCgroupsClassifiesLaneCapBeforeHostPressure(t *testing.T) {
@@ -132,5 +136,101 @@ func TestMemoryCgroupsRestoresWatermarksAndRecognizesRecreatedScope(t *testing.T
 	got = restarted.collect(8)
 	if len(got.Events) != 5 || got.Events[4].Value != 1 {
 		t.Fatalf("counter after reset = %+v", got.Events)
+	}
+}
+
+func TestMemoryCgroupsRejectsInvalidStateAtomically(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		disk memoryCgroupDiskState
+	}{
+		{"bad key", memoryCgroupDiskState{Previous: map[string]memoryCgroupDiskPrevious{"good": {}, "": {}}}},
+		{"bad cursor", memoryCgroupDiskState{Previous: map[string]memoryCgroupDiskPrevious{"good": {}}, JournalOrder: []string{"good", ""}}},
+		{"duplicate cursor", memoryCgroupDiskState{JournalOrder: []string{"same", "same"}}},
+		{"oversized event", memoryCgroupDiskState{Seq: 1, Events: []MemoryCgroupEvent{{Seq: 1, Kind: "oomd_kill", Name: "scope", Cause: string(make([]byte, 129))}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			raw, err := json.Marshal(tc.disk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "memory-cgroups-state.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			sampler := newMemoryCgroupSampler(nil)
+			sampler.setStateDir(dir)
+			if len(sampler.previous) != 0 || len(sampler.journalSeen) != 0 || len(sampler.journalOrder) != 0 ||
+				len(sampler.events) != 0 || sampler.seq != 0 || len(sampler.lastPersisted) != 0 {
+				t.Fatalf("invalid state partially restored: %+v", sampler)
+			}
+		})
+	}
+}
+
+func TestMemoryCgroupsRateLimitsUnchangedEventWatermark(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(100, 0)
+	observation := &memoryCgroupObservation{rows: []memoryCgroupSample{{
+		row: MemoryCgroupRow{Name: "worker.scope", Kind: "worker"}, key: "worker.scope", identity: 1,
+		anonKnown: true, anonBytes: 1, eventsKnown: true,
+	}}}
+	sampler := newMemoryCgroupSampler(func() (*memoryCgroupObservation, error) { return observation, nil })
+	sampler.now = func() time.Time { return now }
+	sampler.setStateDir(dir)
+	if sampler.collect(8) == nil || !sampler.lastPersistAt.Equal(now) {
+		t.Fatal("initial watermark was not persisted")
+	}
+	observation.rows[0].anonBytes = 2
+	now = now.Add(time.Second)
+	if sampler.collect(8) == nil || sampler.lastPersistAt.Equal(now) {
+		t.Fatal("routine status read rewrote the watermark")
+	}
+	now = now.Add(memoryCgroupStateWriteInterval)
+	if sampler.collect(8) == nil || !sampler.lastPersistAt.Equal(now) {
+		t.Fatal("changed watermark was not persisted after the interval")
+	}
+	observation.journal = []memoryJournalKill{{id: "cursor-1", name: "worker.scope", cause: "systemd-oomd kill"}}
+	now = now.Add(time.Second)
+	if sampler.collect(8) == nil || !sampler.lastPersistAt.Equal(now) {
+		t.Fatal("new event was not persisted promptly")
+	}
+}
+
+func TestMemoryCgroupsHeartbeatAfterClearKeepsMeshStateAbsent(t *testing.T) {
+	nodeDir := t.TempDir()
+	machineDir := t.TempDir()
+	restore, err := network.OverrideStateDirectoriesForTesting(nodeDir, machineDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := restore(); err != nil {
+			t.Error(err)
+		}
+	})
+	stateDir := network.GetStateDir()
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "machine-key"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := network.ClearState(); err != nil {
+		t.Fatal(err)
+	}
+	observation := &memoryCgroupObservation{rows: []memoryCgroupSample{{
+		row: MemoryCgroupRow{Name: "worker.scope", Kind: "worker"}, key: "worker.scope", identity: 1,
+	}}}
+	sampler := newMemoryCgroupSampler(func() (*memoryCgroupObservation, error) { return observation, nil })
+	sampler.setStateDir(filepath.Join(network.GetNodeConfigDir(), "memory-cgroups"))
+	if sampler.collect(8) == nil {
+		t.Fatal("fixture heartbeat was not collected")
+	}
+	if network.HasState() {
+		t.Fatal("watermark made cleared mesh state appear present")
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Fatalf("mesh identity directory was recreated: %v", err)
 	}
 }

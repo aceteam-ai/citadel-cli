@@ -21,9 +21,11 @@ import (
 )
 
 const (
-	cgroupTreeLimit = 256
-	cgroupFileLimit = 4096
-	journalLimit    = 64 << 10
+	cgroupTreeLimit      = 256
+	// Control files do not consume the cgroup budget, but enumeration stays bounded.
+	cgroupTreeEntryLimit = 4096
+	cgroupFileLimit      = 4096
+	journalLimit         = 64 << 10
 )
 
 func readCgroupFile(path string) ([]byte, error) {
@@ -236,6 +238,7 @@ func scanMemoryCgroupTree(root string) (*memoryCgroupObservation, error) {
 	queue := []queued{{"", 0}}
 	visited := 0
 	inspected := 0
+	entries := 0
 	for len(queue) > 0 {
 		item := queue[0]
 		queue = queue[1:]
@@ -263,18 +266,22 @@ func scanMemoryCgroupTree(root string) (*memoryCgroupObservation, error) {
 				break
 			}
 			name := names[0]
-			inspected++
-			if inspected > cgroupTreeLimit {
+			entries++
+			if entries > cgroupTreeEntryLimit {
 				dir.Close()
-				return nil, errors.New("cgroup tree exceeds limit")
-			}
-			if !safeCgroupUnit(name) {
-				continue
+				return nil, errors.New("cgroup directory entries exceed limit")
 			}
 			path := filepath.Join(root, item.relative, name)
 			info, statErr := os.Lstat(path)
 			if statErr == nil && info.IsDir() {
-				queue = append(queue, queued{filepath.Join(item.relative, name), item.depth + 1})
+				inspected++
+				if inspected > cgroupTreeLimit {
+					dir.Close()
+					return nil, errors.New("cgroup tree exceeds limit")
+				}
+				if safeCgroupUnit(name) {
+					queue = append(queue, queued{filepath.Join(item.relative, name), item.depth + 1})
+				}
 			}
 			if len(queue)+visited > cgroupTreeLimit {
 				dir.Close()
