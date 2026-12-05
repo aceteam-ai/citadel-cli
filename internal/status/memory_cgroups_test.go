@@ -67,3 +67,30 @@ func TestMemoryCgroupsBoundsPayloadAndFailsOpen(t *testing.T) {
 		t.Fatalf("disabled source fabricated a report: %+v", got)
 	}
 }
+
+func TestMemoryCgroupsHostPressureNamesTopAnonGrowth(t *testing.T) {
+	now := time.Unix(100, 0)
+	observation := &memoryCgroupObservation{rootPressure: 25, rootPressureOK: true,
+		rows: []memoryCgroupSample{
+			{row: MemoryCgroupRow{Name: "build.scope", Kind: "lane", CurrentMB: 400}, key: "lanes.slice/build.scope", anonBytes: 100_000_000, anonKnown: true},
+			{row: MemoryCgroupRow{Name: "chat.scope", Kind: "lane", CurrentMB: 300}, key: "lanes.slice/chat.scope", anonBytes: 200_000_000, anonKnown: true},
+		},
+	}
+	sampler := newMemoryCgroupSampler(func() (*memoryCgroupObservation, error) { return observation, nil })
+	sampler.now = func() time.Time { return now }
+	if got := sampler.collect(1); got == nil || len(got.Events) != 0 {
+		t.Fatalf("pressure must be sustained: %+v", got)
+	}
+	observation.rows[0].anonBytes += 80_000_000
+	observation.rows[1].anonBytes += 10_000_000
+	now = now.Add(30 * time.Second)
+	sampler.collect(1)
+	observation.rows[0].anonBytes += 80_000_000
+	observation.rows[1].anonBytes += 10_000_000
+	now = now.Add(31 * time.Second)
+	got := sampler.collect(1)
+	if got == nil || len(got.Events) != 1 || got.Events[0].Kind != "host_pressure" ||
+		got.Events[0].Name != "build.scope" || got.Events[0].Value != 160_000_000 {
+		t.Fatalf("host pressure attribution = %+v", got)
+	}
+}

@@ -78,7 +78,10 @@ func memoryCgroupRoot() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	uid := strconv.Itoa(os.Getuid())
+	return userMemoryCgroupRoot(raw, strconv.Itoa(os.Getuid()))
+}
+
+func userMemoryCgroupRoot(raw []byte, uid string) (string, error) {
 	prefix := []string{"user.slice", "user-" + uid + ".slice", "user@" + uid + ".service"}
 	for _, line := range strings.Split(string(raw), "\n") {
 		if !strings.HasPrefix(line, "0::/") {
@@ -142,10 +145,11 @@ func readMemoryCgroup(root, relative string) (memoryCgroupSample, bool) {
 	if !safeCgroupUnit(name) {
 		return memoryCgroupSample{}, false
 	}
-	sample := memoryCgroupSample{row: MemoryCgroupRow{Name: name, Kind: memoryCgroupKind(relative), CurrentMB: bytes / 1_000_000}, currentBytes: bytes}
+	sample := memoryCgroupSample{row: MemoryCgroupRow{Name: name, Kind: memoryCgroupKind(relative), CurrentMB: bytes / 1_000_000}, key: filepath.ToSlash(relative), currentBytes: bytes}
 	if raw, err := readCgroupFile(filepath.Join(dir, "memory.stat")); err == nil {
 		stats := parseCgroupValues(raw, "anon", "file")
 		if value, ok := stats["anon"]; ok {
+			sample.anonBytes, sample.anonKnown = value, true
 			mb := value / 1_000_000
 			sample.row.AnonMB = &mb
 		}
@@ -186,8 +190,19 @@ func readMemoryCgroup(root, relative string) (memoryCgroupSample, bool) {
 // scanMemoryCgroupTree walks a fixed local root incrementally. It never reads
 // all directory entries into memory and refuses an oversized tree.
 func scanMemoryCgroupTree(root string) (*memoryCgroupObservation, error) {
-	if _, err := readCgroupFile(filepath.Join(root, "cgroup.controllers")); err != nil {
+	controllers, err := readCgroupFile(filepath.Join(root, "cgroup.controllers"))
+	if err != nil {
 		return nil, err
+	}
+	memoryController := false
+	for _, controller := range strings.Fields(string(controllers)) {
+		if controller == "memory" {
+			memoryController = true
+			break
+		}
+	}
+	if !memoryController {
+		return nil, errors.New("cgroup v2 memory controller unavailable")
 	}
 	result := &memoryCgroupObservation{}
 	if raw, err := readCgroupFile(filepath.Join(root, "memory.pressure")); err == nil {

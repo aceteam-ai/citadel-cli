@@ -43,7 +43,10 @@ type MemoryCgroupEvent struct {
 
 type memoryCgroupSample struct {
 	row           MemoryCgroupRow
+	key           string
 	currentBytes  uint64
+	anonBytes     uint64
+	anonKnown     bool
 	maxBytes      uint64
 	maxEvents     uint64
 	oomKills      uint64
@@ -65,20 +68,29 @@ type memoryCgroupObservation struct {
 type memoryCgroupPrevious struct {
 	maxEvents   uint64
 	oomKills    uint64
+	anonBytes   uint64
+	anonKnown   bool
 	atCap       bool
 	eventsKnown bool
 }
 
+type memoryPressureContributor struct {
+	name   string
+	growth uint64
+}
+
 type memoryCgroupSampler struct {
-	mu           sync.Mutex
-	probe        func() (*memoryCgroupObservation, error)
-	now          func() time.Time
-	previous     map[string]memoryCgroupPrevious
-	journalSeen  map[string]bool
-	journalOrder []string
-	hostPressure bool
-	seq          uint64
-	events       []MemoryCgroupEvent
+	mu             sync.Mutex
+	probe          func() (*memoryCgroupObservation, error)
+	now            func() time.Time
+	previous       map[string]memoryCgroupPrevious
+	journalSeen    map[string]bool
+	journalOrder   []string
+	hostPressure   bool
+	pressureSince  time.Time
+	pressureGrowth map[string]memoryPressureContributor
+	seq            uint64
+	events         []MemoryCgroupEvent
 }
 
 func newMemoryCgroupSampler(probe func() (*memoryCgroupObservation, error)) *memoryCgroupSampler {
@@ -95,26 +107,48 @@ func (s *memoryCgroupSampler) appendEvent(kind, name, cause string, value uint64
 	}
 }
 
+func memorySampleKey(sample memoryCgroupSample) string {
+	if sample.key != "" {
+		return sample.key
+	}
+	return sample.row.Name
+}
+
 // collect uses a fresh bounded observation on each heartbeat. A failed read
 // never reuses an old healthy snapshot or advances the event baseline.
 func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 	if s == nil || s.probe == nil {
 		return nil
 	}
-	observation, err := s.probe()
-	if err != nil || observation == nil {
-		return nil
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	observation, err := s.probe()
+	if err != nil || observation == nil {
+		s.hostPressure = false
+		s.pressureSince = time.Time{}
+		s.pressureGrowth = nil
+		return nil
+	}
 
+	pressure := observation.rootPressureOK && observation.rootPressure >= 20 && availableGB > 0 && availableGB < 4
+	if pressure && s.pressureSince.IsZero() {
+		s.pressureSince = s.now()
+		s.pressureGrowth = make(map[string]memoryPressureContributor)
+	}
 	next := make(map[string]memoryCgroupPrevious, len(observation.rows))
 	for _, sample := range observation.rows {
 		name := sample.row.Name
 		if name == "" || len(name) > 64 {
 			continue
 		}
-		prior, known := s.previous[name]
+		key := memorySampleKey(sample)
+		prior, known := s.previous[key]
+		if pressure && known && prior.anonKnown && sample.anonKnown && sample.anonBytes > prior.anonBytes {
+			contributor := s.pressureGrowth[key]
+			contributor.name = name
+			contributor.growth += sample.anonBytes - prior.anonBytes
+			s.pressureGrowth[key] = contributor
+		}
 		if known && prior.eventsKnown && sample.eventsKnown && sample.oomKills > prior.oomKills {
 			s.appendEvent("kernel_oom_kill", name, "memory.events oom_kill increased", sample.oomKills-prior.oomKills)
 		}
@@ -126,18 +160,32 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 			s.appendEvent("lane_at_cap", name, "scope memory limit with host headroom", sample.maxEvents)
 		}
 		sample.row.AtCap = atCap
-		if sample.eventsKnown {
-			next[name] = memoryCgroupPrevious{sample.maxEvents, sample.oomKills, atCap, true}
-		} else {
-			next[name] = memoryCgroupPrevious{prior.maxEvents, prior.oomKills, atCap, prior.eventsKnown}
+		state := memoryCgroupPrevious{
+			anonBytes: sample.anonBytes, anonKnown: sample.anonKnown, atCap: atCap,
+			maxEvents: prior.maxEvents, oomKills: prior.oomKills, eventsKnown: prior.eventsKnown,
 		}
+		if sample.eventsKnown {
+			state.maxEvents, state.oomKills, state.eventsKnown = sample.maxEvents, sample.oomKills, true
+		}
+		next[key] = state
 	}
 	s.previous = next
-	pressure := observation.rootPressureOK && observation.rootPressure >= 20 && availableGB > 0 && availableGB < 4
-	if pressure && !s.hostPressure {
-		s.appendEvent("host_pressure", "user.slice", "user memory PSI with low host headroom", 0)
+	if pressure && !s.hostPressure && s.now().Sub(s.pressureSince) >= time.Minute {
+		name := "user.slice"
+		var largest uint64
+		for _, contributor := range s.pressureGrowth {
+			if contributor.growth > largest {
+				name, largest = contributor.name, contributor.growth
+			}
+		}
+		s.appendEvent("host_pressure", name, "user memory PSI with low host headroom", largest)
+		s.hostPressure = true
 	}
-	s.hostPressure = pressure
+	if !pressure {
+		s.hostPressure = false
+		s.pressureSince = time.Time{}
+		s.pressureGrowth = nil
+	}
 	for _, kill := range observation.journal {
 		if kill.id == "" || kill.name == "" || len(kill.name) > 64 || s.journalSeen[kill.id] {
 			continue
@@ -161,7 +209,7 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 		if len(rows) == memoryCgroupTopLimit {
 			break
 		}
-		if state, ok := next[sample.row.Name]; ok {
+		if state, ok := next[memorySampleKey(sample)]; ok {
 			sample.row.AtCap = state.atCap
 			rows = append(rows, sample.row)
 		}

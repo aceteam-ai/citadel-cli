@@ -40,6 +40,23 @@ func TestScanMemoryCgroupTreeFixture(t *testing.T) {
 	}
 }
 
+func TestMemoryCgroupRootRejectsV1AndMissingController(t *testing.T) {
+	if _, err := userMemoryCgroupRoot([]byte("11:memory:/user.slice/user-1000.slice\n"), "1000"); err == nil {
+		t.Fatal("cgroup v1 was accepted")
+	}
+	root, err := userMemoryCgroupRoot([]byte("0::/user.slice/user-1000.slice/user@1000.service/app.slice\n"), "1000")
+	if err != nil || root != "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service" {
+		t.Fatalf("cgroup v2 root = %q, %v", root, err)
+	}
+	fixture := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fixture, "cgroup.controllers"), []byte("cpu io\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanMemoryCgroupTree(fixture); err == nil {
+		t.Fatal("missing v2 memory controller was accepted")
+	}
+}
+
 func TestParseOOMDJournalUsesUnitAndFixedCause(t *testing.T) {
 	raw := []byte(`{"__CURSOR":"cursor-1","MESSAGE":"Killed /user.slice/user-1000.slice/user@1000.service/lanes.slice/build.scope due to memory pressure"}` + "\n" +
 		`{"__CURSOR":"cursor-2","MESSAGE":"Killed /tmp/private-secret due to swap pressure"}` + "\n")
