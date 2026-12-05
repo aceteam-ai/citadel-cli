@@ -558,6 +558,12 @@ func TestLaneOperationVerifyFollowsLiveShellPermission(t *testing.T) {
 	if result != nil || refusalOf(t, err) != jobs.ReasonShellDisabled {
 		t.Fatalf("verify after shell revocation: result=%+v err=%v", result, err)
 	}
+	// The refusal came before the ticket was consumed, so it is still usable
+	// once the permission is back. This pins the pre-consume check.
+	env.shell = true
+	if result, err := h.Execute(context.Background(), verify(ticket), nil); err != nil || result.Output["status"] != "verified" {
+		t.Fatalf("ticket burned by a refusal before consumption: result=%+v err=%v", result, err)
+	}
 	// Revoked while the ticket was being rechecked: no facts are returned.
 	env.shell = true
 	ticket, err = h.cfg.Tickets.Issue(facts, func() bool { return true }, func(context.Context) bool {

@@ -443,7 +443,11 @@ func newLaneOperationHandler(opts nodeJobHandlerOpts) *worker.LaneOperationHandl
 	if run == nil {
 		run = nativeLaneExec()
 	}
-	available := sync.OnceValue(func() bool { return laneop.Available(context.Background(), run) })
+	// Every lane operation checks the attested process identity, which only
+	// the Linux rechecker can read, so other platforms never advertise it.
+	available := sync.OnceValue(func() bool {
+		return laneop.AttestedPlatform && laneop.Available(context.Background(), run)
+	})
 	service := &laneop.Service{Exec: run, Settle: laneop.DefaultSettle, Audit: opts.HandlerLog,
 		HarnessInTree: laneop.NewHarnessVerifier(), BoundProcess: laneop.NewBoundProcessRechecker(run),
 		IncumbentDead: laneop.NewIncumbentDead()}
@@ -460,7 +464,7 @@ func newLaneOperationHandler(opts nodeJobHandlerOpts) *worker.LaneOperationHandl
 }
 
 func startNodeLaneBindSocket(ctx context.Context, opts nodeJobHandlerOpts) {
-	if opts.BindTickets == nil || opts.PermissionsDir == "" || opts.LaneExec != nil {
+	if !laneop.AttestedPlatform || opts.BindTickets == nil || opts.PermissionsDir == "" || opts.LaneExec != nil {
 		return
 	}
 	prove := laneop.NewBindProver(nativeLaneExec())

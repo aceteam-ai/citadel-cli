@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -95,6 +96,31 @@ func bindPeer(conn *net.UnixConn, wantPIDFD bool) (int, int, error) {
 	return int(cred.Pid), pidfd, nil
 }
 
+// peerHold owns the peer pidfd for the life of one ticket. Closing it and
+// probing it are serialized, so a probe after the close reports not-alive
+// instead of signalling a descriptor number that may belong to someone else.
+type peerHold struct {
+	mu     sync.Mutex
+	pidfd  int
+	pid    int
+	closed bool
+}
+
+func (h *peerHold) alive() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.closed && peerAlive(h.pidfd, h.pid)
+}
+
+func (h *peerHold) close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.closed {
+		h.closed = true
+		_ = unix.Close(h.pidfd)
+	}
+}
+
 // peerAlive is true only while the exact process behind the pidfd still runs.
 // A missing pidfd is never treated as alive, and a zombie no longer counts.
 func peerAlive(pidfd, pid int) bool {
@@ -171,6 +197,15 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 			if ctx.Err() != nil {
 				return nil
 			}
+			if transientAccept(acceptErr) {
+				// Descriptor or memory pressure ends on its own; keep serving.
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(100 * time.Millisecond):
+				}
+				continue
+			}
 			return ErrBindTicket
 		}
 		select {
@@ -185,6 +220,15 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 	}
 }
 
+func transientAccept(err error) bool {
+	for _, errno := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM, syscall.ECONNABORTED, syscall.EINTR} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
 func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, prove func(context.Context, int) (BindFacts, error)) {
 	defer conn.Close()
 	peerPID, pidfd, err := bindPeer(conn, true)
@@ -195,8 +239,9 @@ func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, 
 		}
 		return
 	}
-	defer unix.Close(pidfd)
-	alive := func() bool { return peerAlive(pidfd, peerPID) }
+	hold := &peerHold{pidfd: pidfd, pid: peerPID}
+	defer hold.close() // the ticket's release also closes it, once
+	alive := hold.alive
 	if !alive() {
 		return
 	}
@@ -212,7 +257,7 @@ func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, 
 	}
 	var connected atomic.Bool
 	connected.Store(true)
-	ticket, err := store.Issue(facts, func() bool { return connected.Load() && alive() }, func(ctx context.Context) bool {
+	ticket, err := store.IssueWithRelease(facts, func() bool { return connected.Load() && alive() }, func(ctx context.Context) bool {
 		if !alive() {
 			return false
 		}
@@ -222,7 +267,7 @@ func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, 
 		}
 		current, proofErr := prove(ctx, peerPID)
 		return proofErr == nil && current == facts && alive()
-	})
+	}, hold.close)
 	if err != nil {
 		return
 	}

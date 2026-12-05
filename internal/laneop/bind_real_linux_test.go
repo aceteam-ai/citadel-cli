@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -76,6 +77,16 @@ func TestBindPeerHelper(t *testing.T) {
 	}
 }
 
+// unavailable skips a real-path test locally but fails it when CI is set, so a
+// green CI run proves these tests executed rather than skipped.
+func unavailable(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatalf("real-path test cannot run in CI: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 func requirePeerPIDFD(t *testing.T) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "lb")
@@ -101,7 +112,7 @@ func requirePeerPIDFD(t *testing.T) {
 	defer server.Close()
 	_, pidfd, err := bindPeer(server, true)
 	if errors.Is(err, errPeerPIDFDUnsupported) {
-		t.Skip("kernel has no SO_PEERPIDFD")
+		unavailable(t, "kernel has no SO_PEERPIDFD")
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -112,16 +123,16 @@ func requirePeerPIDFD(t *testing.T) {
 func requireProofEnvironment(t *testing.T) {
 	t.Helper()
 	if os.Getuid() == 0 {
-		t.Skip("the bind proof refuses root")
+		unavailable(t, "the bind proof refuses root")
 	}
 	for pid := os.Getpid(); pid > 1; {
 		owner, ok := procOwner("/proc", pid)
 		identity, identityOK := procIdentityAt(pid)
 		if !ok || !identityOK {
-			t.Skipf("cannot read ancestor %d", pid)
+			unavailable(t, "cannot read ancestor %d", pid)
 		}
 		if owner != uint32(os.Getuid()) {
-			t.Skipf("ancestor %d belongs to another user", pid)
+			unavailable(t, "ancestor %d belongs to another user", pid)
 		}
 		pid = identity.parent
 	}
@@ -137,6 +148,7 @@ func requireProofEnvironment(t *testing.T) {
 type fixtureOptions struct {
 	paneLabel    string // ACETEAM_SESSION_NAME in the pane root
 	harnessLabel string // overrides the label in the harness, when set
+	shape        string // "", "root-harness" or "nested-root-harness"
 	leafBin      string
 	leafArgs     string
 	env          []string
@@ -169,11 +181,11 @@ func startPaneFixture(t *testing.T, opts fixtureOptions) *paneFixture {
 	dir := t.TempDir()
 	shell, err := exec.LookPath("sh")
 	if err != nil {
-		t.Skip("no sh")
+		unavailable(t, "no sh")
 	}
 	body, err := os.ReadFile(shell)
 	if err != nil {
-		t.Skip("cannot read sh")
+		unavailable(t, "cannot read sh")
 	}
 	harnessPath := filepath.Join(dir, "codex")
 	if err := os.WriteFile(harnessPath, body, 0700); err != nil {
@@ -186,13 +198,20 @@ func startPaneFixture(t *testing.T, opts fixtureOptions) *paneFixture {
 	if opts.leafBin == "" {
 		sleep, lookErr := exec.LookPath("sleep")
 		if lookErr != nil {
-			t.Skip("no sleep")
+			unavailable(t, "no sleep")
 		}
 		opts.leafBin, opts.leafArgs = sleep, "60"
 	}
 	script := `if [ -n "$HLABEL" ]; then export ACETEAM_SESSION_NAME="$HLABEL"; fi
 "$H" -c 'echo $$ > "$HP"; "$LEAFBIN" $LEAFARGS & echo $! > "$LEAF"; wait'; true`
 	cmd := exec.Command("/bin/sh", "-c", script)
+	switch opts.shape {
+	case "root-harness":
+		// The pane was started directly with the harness as its root process.
+		cmd = exec.Command(harnessPath, "-c", `echo $$ > "$HP"; "$LEAFBIN" $LEAFARGS & echo $! > "$LEAF"; wait`)
+	case "nested-root-harness":
+		cmd = exec.Command(harnessPath, "-c", `echo $$ > "$HP"; "$H" -c '"$LEAFBIN" $LEAFARGS & echo $! > "$LEAF"; wait'; true`)
+	}
 	env := []string{}
 	for _, item := range os.Environ() {
 		if !strings.HasPrefix(item, "ACETEAM_SESSION_NAME=") {
@@ -235,42 +254,69 @@ func startPaneFixture(t *testing.T, opts fixtureOptions) *paneFixture {
 
 type tmuxPane struct{ id, pid, session string }
 
-// scriptedTmux answers exactly the tmux calls the prover and the pane binding
-// recheck make.
-func scriptedTmux(serverPID string, panes ...tmuxPane) Exec {
-	byID := map[string]tmuxPane{}
-	for _, p := range panes {
-		byID[p.id] = p
+// mutableTmux answers exactly the tmux calls the prover and the pane binding
+// recheck make, and lets a test change the answers after a ticket exists.
+type mutableTmux struct {
+	mu        sync.Mutex
+	serverPID string
+	panes     []tmuxPane
+}
+
+func (m *mutableTmux) setServerPID(pid string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.serverPID = pid
+}
+
+func (m *mutableTmux) setPanePID(id, pid string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.panes {
+		if m.panes[i].id == id {
+			m.panes[i].pid = pid
+		}
 	}
-	return func(_ context.Context, _ []byte, args ...string) ([]byte, error) {
-		join := strings.Join(args, " ")
-		switch {
-		case join == "list-panes -a -F #{pane_id}|#{pane_pid}|#{session_id}":
-			var lines []string
-			for _, p := range panes {
-				lines = append(lines, p.id+"|"+p.pid+"|"+p.session)
-			}
-			return []byte(strings.Join(lines, "\n") + "\n"), nil
-		case join == "list-panes -a -F #{pane_id}":
-			var lines []string
-			for _, p := range panes {
-				lines = append(lines, p.id)
-			}
-			return []byte(strings.Join(lines, "\n") + "\n"), nil
-		case join == "display-message -p #{pid}":
-			return []byte(serverPID + "\n"), nil
-		case len(args) == 5 && args[0] == "display-message" && args[1] == "-p" && args[2] == "-t":
-			p, ok := byID[args[3]]
-			if !ok {
-				return nil, ErrTmuxUnavailable
+}
+
+func (m *mutableTmux) exec(_ context.Context, _ []byte, args ...string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	join := strings.Join(args, " ")
+	switch {
+	case join == "list-panes -a -F #{pane_id}|#{pane_pid}|#{session_id}":
+		var lines []string
+		for _, p := range m.panes {
+			lines = append(lines, p.id+"|"+p.pid+"|"+p.session)
+		}
+		return []byte(strings.Join(lines, "\n") + "\n"), nil
+	case join == "list-panes -a -F #{pane_id}":
+		var lines []string
+		for _, p := range m.panes {
+			lines = append(lines, p.id)
+		}
+		return []byte(strings.Join(lines, "\n") + "\n"), nil
+	case join == "display-message -p #{pid}":
+		return []byte(m.serverPID + "\n"), nil
+	case len(args) == 5 && args[0] == "display-message" && args[1] == "-p" && args[2] == "-t":
+		for _, p := range m.panes {
+			if p.id != args[3] {
+				continue
 			}
 			if args[4] == "#{pane_pid}" {
 				return []byte(p.pid + "\n"), nil
 			}
 			return []byte(p.id + "|" + p.session + "|0|0|0|0|0\n"), nil
 		}
-		return nil, ErrTmuxUnavailable
 	}
+	return nil, ErrTmuxUnavailable
+}
+
+func newMutableTmux(serverPID string, panes ...tmuxPane) *mutableTmux {
+	return &mutableTmux{serverPID: serverPID, panes: panes}
+}
+
+func scriptedTmux(serverPID string, panes ...tmuxPane) Exec {
+	return newMutableTmux(serverPID, panes...).exec
 }
 
 func TestBindProverProvesRealProcessTree(t *testing.T) {
@@ -360,6 +406,22 @@ func TestBindProverProvesRealProcessTree(t *testing.T) {
 			}
 		})
 	}
+	t.Run("pane root is the harness", func(t *testing.T) {
+		fx := startPaneFixture(t, fixtureOptions{paneLabel: "lane-a", shape: "root-harness"})
+		if fx.root != fx.harness {
+			t.Fatalf("fixture root %d is not the harness %d", fx.root, fx.harness)
+		}
+		facts, err := newBindProver(scriptedTmux("4242", paneOf(fx)), fx.targets)(ctx, fx.leaf)
+		if err != nil || facts.HarnessPID != strconv.Itoa(fx.root) || facts.PanePID != strconv.Itoa(fx.root) || facts.Label != "lane-a" {
+			t.Fatalf("facts=%+v err=%v", facts, err)
+		}
+	})
+	t.Run("harness nested under a harness pane root", func(t *testing.T) {
+		fx := startPaneFixture(t, fixtureOptions{paneLabel: "lane-a", shape: "nested-root-harness"})
+		if facts, err := newBindProver(scriptedTmux("4242", paneOf(fx)), fx.targets)(ctx, fx.leaf); !errors.Is(err, ErrBindTicket) || facts != (BindFacts{}) {
+			t.Fatalf("nested harnesses accepted: facts=%+v err=%v", facts, err)
+		}
+	})
 	t.Run("unsafe ptrace scope", func(t *testing.T) {
 		fx := startPaneFixture(t, fixtureOptions{paneLabel: "lane-a"})
 		if err := os.WriteFile(ptraceScopePath, []byte("0\n"), 0600); err != nil {
@@ -571,5 +633,149 @@ func TestParseProcState(t *testing.T) {
 	}
 	if state, ok := procStateAt(os.Getpid()); !ok || state == 'Z' {
 		t.Errorf("own state=%c ok=%v", state, ok)
+	}
+}
+
+// consumeCase issues a real ticket over the real socket to a peer that keeps
+// its connection open, changes something about the world, and then consumes.
+type consumeCase struct {
+	name string
+	// stubProof replaces the real prover, so only the peer identity
+	// comparison can catch the change.
+	stubProof bool
+	change    func(t *testing.T, fx *paneFixture, tmux *mutableTmux)
+	refused   bool
+}
+
+func killAndWait(t *testing.T, pid int) {
+	t.Helper()
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if state, ok := procStateAt(pid); !ok || state == 'Z' || state == 'X' {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("process %d did not die", pid)
+}
+
+func TestBindTicketConsumeRechecksTheWorldAfterIssue(t *testing.T) {
+	requireProofEnvironment(t)
+	requirePeerPIDFD(t)
+	cases := []consumeCase{
+		{name: "nothing changed", refused: false, change: func(*testing.T, *paneFixture, *mutableTmux) {}},
+		{name: "peer exits", refused: true, change: func(t *testing.T, fx *paneFixture, _ *mutableTmux) { killAndWait(t, fx.leaf) }},
+		{name: "tmux pane process replaced", refused: true, change: func(_ *testing.T, fx *paneFixture, tm *mutableTmux) {
+			tm.setPanePID("%7", strconv.Itoa(fx.root+100000))
+		}},
+		{name: "tmux server restarted", refused: true, change: func(_ *testing.T, _ *paneFixture, tm *mutableTmux) { tm.setServerPID("4243") }},
+		{name: "harness replaced and peer reparented", refused: true, change: func(t *testing.T, fx *paneFixture, _ *mutableTmux) {
+			if err := syscall.Kill(fx.harness, syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				if identity, ok := procIdentityAt(fx.leaf); ok && identity.parent != fx.harness {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatal("peer was never reparented")
+		}},
+		{name: "peer identity changed under a proof that still passes", stubProof: true, refused: true, change: func(t *testing.T, fx *paneFixture, _ *mutableTmux) {
+			if err := syscall.Kill(fx.harness, syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				if identity, ok := procIdentityAt(fx.leaf); ok && identity.parent != fx.harness {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatal("peer was never reparented")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := t.TempDir()
+			tmux := newMutableTmux("4242")
+			var published atomic.Pointer[paneFixture]
+			var real func(context.Context, int) (BindFacts, error)
+			prove := func(ctx context.Context, pid int) (BindFacts, error) {
+				deadline := time.Now().Add(5 * time.Second)
+				for published.Load() == nil && time.Now().Before(deadline) {
+					time.Sleep(5 * time.Millisecond)
+				}
+				fx := published.Load()
+				if fx == nil {
+					return BindFacts{}, ErrBindTicket
+				}
+				if tc.stubProof {
+					return BindFacts{
+						Pane: "%7", PanePID: strconv.Itoa(fx.root), SessionID: "$2", TmuxServerPID: "4242",
+						HarnessType: "codex", HarnessPID: strconv.Itoa(fx.harness), HarnessStart: "91234", Label: "lane-a",
+					}, nil
+				}
+				return real(ctx, pid)
+			}
+			server := startBindServer(t, prove)
+			fx := startPaneFixture(t, helperOptions(helperEnv(server, out, "connect")))
+			tmux.panes = []tmuxPane{{id: "%7", pid: strconv.Itoa(fx.root), session: "$2"}}
+			real = newBindProver(tmux.exec, fx.targets)
+			published.Store(fx)
+			var reply BindSocketReply
+			if err := json.Unmarshal(waitForFile(t, filepath.Join(out, "out")), &reply); err != nil || len(reply.Ticket) != 32 {
+				t.Fatalf("no ticket issued: %v", err)
+			}
+			tc.change(t, fx, tmux)
+			_, err := server.store.Consume(context.Background(), reply.Ticket, "lane-a")
+			if tc.refused && err == nil {
+				t.Fatal("ticket consumed after the process or pane changed")
+			}
+			if !tc.refused && err != nil {
+				t.Fatalf("unchanged world refused: %v", err)
+			}
+			if _, replay := server.store.Consume(context.Background(), reply.Ticket, "lane-a"); replay == nil {
+				t.Fatal("ticket usable twice")
+			}
+		})
+	}
+}
+
+func TestPeerHoldNeverSignalsAfterClose(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	defer write.Close()
+	// A descriptor number that is open but is not a pidfd: if alive() touched
+	// it after the close, it would fail for the wrong reason, so the closed
+	// flag has to be what answers.
+	fd, err := unix.Dup(int(read.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := &peerHold{pidfd: fd, pid: os.Getpid()}
+	hold.close()
+	hold.close() // idempotent, never closes the number twice
+	if hold.alive() {
+		t.Fatal("closed hold reported alive")
+	}
+	if err := unix.Fstat(fd, &unix.Stat_t{}); err == nil {
+		t.Fatal("pidfd still open after close")
+	}
+	var released atomic.Int32
+	store := &BindTickets{}
+	ticket, err := store.IssueWithRelease(sampleBindFacts(), func() bool { return true }, func(context.Context) bool { return true }, func() { released.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Consume(context.Background(), ticket, "lane-a"); err != nil || released.Load() != 1 {
+		t.Fatalf("consume err=%v released=%d", err, released.Load())
 	}
 }

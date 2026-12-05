@@ -40,3 +40,7 @@ func NewBoundProcessRechecker(run Exec) func(context.Context, string, BoundIdent
 		return againOK && again == observed && ctx.Err() == nil
 	}
 }
+
+// AttestedPlatform reports whether this build can read the process identity
+// that capture, send and bind verification are fenced by.
+const AttestedPlatform = true

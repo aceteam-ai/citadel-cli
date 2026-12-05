@@ -35,6 +35,9 @@ type bindTicket struct {
 	expiresAt time.Time
 	connected func() bool
 	recheck   func(context.Context) bool
+	// release frees what the ticket's closures use, such as a pidfd. It runs
+	// once the ticket is consumed or swept as expired.
+	release func()
 }
 
 // BindTickets holds local proof only in process memory. Consumption removes
@@ -53,6 +56,14 @@ func (s *BindTickets) clock() time.Time {
 }
 
 func (s *BindTickets) Issue(facts BindFacts, connected func() bool, recheck func(context.Context) bool) (string, error) {
+	return s.IssueWithRelease(facts, connected, recheck, nil)
+}
+
+// IssueWithRelease also hands the ticket a release function. The store calls
+// it after Consume has finished with the ticket or the ticket
+// expires; the closures must then report not-connected rather than touch the
+// released resource. The caller still releases on its own exit paths.
+func (s *BindTickets) IssueWithRelease(facts BindFacts, connected func() bool, recheck func(context.Context) bool, release func()) (string, error) {
 	if !LanePattern.MatchString(facts.Label) || !PanePattern.MatchString(facts.Pane) ||
 		!ValidPaneBinding(facts.PanePID, facts.SessionID) || !panePIDExpr.MatchString(facts.TmuxServerPID) ||
 		!panePIDExpr.MatchString(facts.HarnessPID) || !processStartPattern.MatchString(facts.HarnessStart) ||
@@ -69,6 +80,9 @@ func (s *BindTickets) Issue(facts BindFacts, connected func() bool, recheck func
 	for ticket, entry := range s.pending {
 		if !now.Before(entry.expiresAt) {
 			delete(s.pending, ticket)
+			if entry.release != nil {
+				entry.release()
+			}
 		}
 	}
 	if len(s.pending) >= MaxBindTickets {
@@ -80,7 +94,7 @@ func (s *BindTickets) Issue(facts BindFacts, connected func() bool, recheck func
 	}
 	ticket := hex.EncodeToString(raw[:])
 	s.pending[ticket] = bindTicket{
-		facts: facts, expiresAt: now.Add(BindTicketLifetime), connected: connected, recheck: recheck,
+		facts: facts, expiresAt: now.Add(BindTicketLifetime), connected: connected, recheck: recheck, release: release,
 	}
 	return ticket, nil
 }
@@ -90,6 +104,9 @@ func (s *BindTickets) Consume(ctx context.Context, ticket, expectedLabel string)
 	entry, ok := s.pending[ticket]
 	delete(s.pending, ticket)
 	s.mu.Unlock()
+	if ok && entry.release != nil {
+		defer entry.release()
+	}
 	if !ok || !LanePattern.MatchString(expectedLabel) || entry.facts.Label != expectedLabel ||
 		!s.clock().Before(entry.expiresAt) || !entry.connected() || !entry.recheck(ctx) {
 		return BindFacts{}, ErrBindTicket

@@ -1154,9 +1154,26 @@ is pressed only when `laneop.ReadScreen` shows an empty, framed input box before
 the paste and exactly the message after it. Unrecognized screens refuse.
 A send refusal is a successful result with `status: rejected`, because the
 server reads send status only from an end event. `jobprivacy.Retained` drops
-the message from every retained rendering. The recognizer fixtures are
-synthetic, so acceptance against a live harness happens after merge. Nothing
-writes `mcp:lane:binding` yet: the server has no authenticated binding verb.
+the message and the bind ticket from every retained rendering. The recognizer
+fixtures are synthetic, so acceptance against a live harness happens after
+merge. `laneop.AttestedPlatform` decides whether the node advertises
+LANE_OPERATION at all (Linux only); capture and send also require the
+node-attested tmux server and harness identity, which
+`laneop.NewBoundProcessRechecker` re-reads before capture and around every
+send mutation.
+
+Local lane binding (#2191): `laneop.ServeBindTickets` owns the private
+same-user socket, `newBindProver` (via `NewBindProver`) owns the process, pane
+and label proof, and `laneop.BindTickets.Consume` owns single use plus the
+consume-time recheck. The peer pidfd (`peerHold`) is the only thing tying a
+process ID to the connection, so a kernel without it refuses; do not add a
+fallback. Verify (`worker.LaneOperationHandler`) is exempt from the passcode but
+follows the live shell permission, before and after the ticket is consumed. The
+real-path tests in `internal/laneop/bind_real_linux_test.go` fail rather than
+skip when `CI` is set. The label is only as trustworthy as the pane root's
+environment, so same-user processes are outside the threat model; see
+`docs/lane-binding.md`. Whether anything writes `mcp:lane:binding` is decided
+by the platform side, not by this repo.
 
 `laneinventory.Collector` owns the read-only #1699 metadata projection and its
 bounded redaction. `worker.LaneInventoryHandler` requires the exact configured

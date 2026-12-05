@@ -21,6 +21,11 @@ const LaneOperation = "LANE_OPERATION"
 // LaneMessageKey is the LANE_OPERATION field holding that text.
 const LaneMessageKey = "message"
 
+// LaneTicketKey is the LANE_OPERATION verify field holding a local bind
+// ticket. It is a live bearer value for up to a minute, so it is dropped from
+// every retained copy, including a verify that was refused before consumption.
+const LaneTicketKey = "ticket"
+
 // A browser type action carries user-entered content, including credentials.
 // It is needed for execution only and must not survive in diagnostics.
 const CobrowseSession = "COBROWSE_SESSION"
@@ -65,10 +70,12 @@ func Retained(kind string, payload map[string]any) (map[string]any, bool) {
 		}
 	}
 	if kind == LaneOperation {
-		if _, ok := payload[LaneMessageKey]; ok {
+		_, hasMessage := payload[LaneMessageKey]
+		_, hasTicket := payload[LaneTicketKey]
+		if hasMessage || hasTicket {
 			out := make(map[string]any, len(payload))
 			for k, v := range WithoutPasscode(payload) {
-				if k != LaneMessageKey {
+				if k != LaneMessageKey && k != LaneTicketKey {
 					out[k] = v
 				}
 			}
@@ -111,6 +118,9 @@ func Text(kind string, payload map[string]any, text string) string {
 	if kind == LaneOperation {
 		if message, ok := payload[LaneMessageKey].(string); ok && message != "" {
 			text = replaceAll(text, message)
+		}
+		if ticket, ok := payload[LaneTicketKey].(string); ok && ticket != "" {
+			text = replaceAll(text, ticket)
 		}
 	}
 	return redactPasscode(payload, text)

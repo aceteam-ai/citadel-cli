@@ -53,7 +53,7 @@ func (h *LaneOperationHandler) RefusalFor(jobType string) *jobs.ShellRefusal {
 		return nil
 	}
 	if !h.wired() {
-		return &jobs.ShellRefusal{Reason: "capability_unavailable", Message: "LANE_OPERATION needs tmux 3.2 or newer on a Unix node, run as the lane's own user"}
+		return &jobs.ShellRefusal{Reason: "capability_unavailable", Message: "LANE_OPERATION needs a Linux node with tmux 3.2 or newer, run as the lane's own user"}
 	}
 	if !h.cfg.Gate.IsEnabled() {
 		return jobs.WorkflowShellRefusal(jobs.ReasonShellDisabled)

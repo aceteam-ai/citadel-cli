@@ -143,10 +143,10 @@ func newBindProver(run Exec, targets map[string][]installedHarness) func(context
 			return refuse()
 		}
 		var matches []harnessCandidate
+		// The scan covers the pane root itself: a pane started directly with
+		// the harness (or a wrapper that exec'd it) has the harness as its
+		// root. Anything above the root is outside the pane and never scanned.
 		for _, pid := range chain {
-			if pid == panePID {
-				break
-			}
 			var candidate harnessCandidate
 			for kind, candidates := range targets {
 				for _, target := range candidates {
@@ -164,6 +164,9 @@ func newBindProver(run Exec, targets map[string][]installedHarness) func(context
 				if len(matches) > 2 {
 					return refuse()
 				}
+			}
+			if pid == panePID {
+				break
 			}
 		}
 		harness, selected := selectHarness(matches, observed)
