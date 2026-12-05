@@ -31,6 +31,8 @@ type laneFakeTmux struct {
 	session                 string
 	pidReads                int
 	changePIDAfterFirstRead bool
+	changePIDOnFinalCapture bool
+	pasted                  bool
 }
 
 func (f *laneFakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]byte, error) {
@@ -58,6 +60,9 @@ func (f *laneFakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]
 		}
 		return []byte(args[3] + "|" + session + "|0|0|0|0|0\n"), nil
 	case "capture-pane":
+		if f.pasted && f.changePIDOnFinalCapture {
+			f.pid = "5678"
+		}
 		activity := ""
 		if f.busy {
 			activity = "Working (esc to interrupt)\n"
@@ -68,7 +73,10 @@ func (f *laneFakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]
 	case "load-buffer":
 		f.draft = string(stdin)
 		return nil, nil
-	case "paste-buffer", "delete-buffer":
+	case "paste-buffer":
+		f.pasted = true
+		return nil, nil
+	case "delete-buffer":
 		return nil, nil
 	case "send-keys":
 		f.sent++
@@ -261,6 +269,18 @@ func TestLaneOperationRechecksBindingImmediatelyBeforePaste(t *testing.T) {
 		if call[0] == "paste-buffer" || call[0] == "send-keys" {
 			t.Fatalf("changed binding reached pane input: %v", tmux.calls)
 		}
+	}
+}
+
+func TestLaneOperationRechecksBindingAfterFinalPreflight(t *testing.T) {
+	tmux := &laneFakeTmux{changePIDOnFinalCapture: true}
+	h := newLaneHandler(t, &laneEnv{shell: true, set: true, available: true}, tmux)
+	result, err := h.Execute(context.Background(), laneJob(sendPayload()), nil)
+	if err != nil || result == nil || result.Output["status"] != "submission_unknown" {
+		t.Fatalf("send %+v %v", result, err)
+	}
+	if tmux.sent != 0 {
+		t.Fatal("Enter was sent after the pane PID changed during final preflight")
 	}
 }
 

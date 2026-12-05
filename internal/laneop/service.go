@@ -613,6 +613,12 @@ func (s *Service) submit(ctx context.Context, p pane, message string, start time
 	if reason := s.preflight(ctx, again, message, start, false); reason != "" {
 		return unknown
 	}
+	if panePID != "" || sessionID != "" {
+		current, err := s.resolvePane(ctx, p.id)
+		if err != nil || current.session != p.session || !s.matchesBinding(ctx, current, panePID, sessionID) {
+			return unknown
+		}
+	}
 	if _, err := s.Exec(ctx, nil, "send-keys", "-t", p.id, "Enter"); err != nil {
 		return unknown
 	}
