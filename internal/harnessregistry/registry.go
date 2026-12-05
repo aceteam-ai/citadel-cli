@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"regexp"
 	"strings"
 )
@@ -242,10 +243,78 @@ func Parse(data []byte) (*Registry, error) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("decode registry: trailing data after the document")
 	}
+	// encoding/json matches keys case-insensitively and keeps the last of a
+	// duplicated key; neither is acceptable in a registry, so check the raw
+	// document against the exact tag names too.
+	if err := checkExactKeys(data, reflect.TypeOf(r)); err != nil {
+		return nil, err
+	}
 	if err := r.validate(); err != nil {
 		return nil, err
 	}
 	return &r, nil
+}
+
+// checkExactKeys walks the raw JSON next to the Go type and refuses any object
+// key that is not an exact (case-sensitive) json tag of the struct, and any
+// key repeated within one object.
+func checkExactKeys(data []byte, t reflect.Type) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	return walkKeys(dec, t, "registry")
+}
+
+func walkKeys(dec *json.Decoder, t reflect.Type, path string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("decode registry: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil // a scalar; its type was already checked by the decoder
+	}
+	switch delim {
+	case '{':
+		if t.Kind() != reflect.Struct {
+			return fmt.Errorf("%s: unexpected object", path)
+		}
+		fields := map[string]reflect.Type{}
+		for i := 0; i < t.NumField(); i++ {
+			name := strings.Split(t.Field(i).Tag.Get("json"), ",")[0]
+			if name != "" && name != "-" {
+				fields[name] = t.Field(i).Type
+			}
+		}
+		seen := map[string]bool{}
+		for dec.More() {
+			kt, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("decode registry: %w", err)
+			}
+			key, _ := kt.(string)
+			ft, known := fields[key]
+			if !known {
+				return fmt.Errorf("%s: field %q is not an exact field name", path, key)
+			}
+			if seen[key] {
+				return fmt.Errorf("%s: field %q is repeated", path, key)
+			}
+			seen[key] = true
+			if err := walkKeys(dec, ft, path+"."+key); err != nil {
+				return err
+			}
+		}
+	case '[':
+		if t.Kind() != reflect.Slice {
+			return fmt.Errorf("%s: unexpected array", path)
+		}
+		for dec.More() {
+			if err := walkKeys(dec, t.Elem(), path+"[]"); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = dec.Token() // the closing delimiter
+	return err
 }
 
 func (r *Registry) validate() error {

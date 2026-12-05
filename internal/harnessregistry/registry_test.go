@@ -176,6 +176,25 @@ func TestParseAndSchemaRefuseBadDocuments(t *testing.T) {
 	}
 }
 
+func TestParseRefusesAlternateCaseAndDuplicateKeys(t *testing.T) {
+	good := string(EmbeddedJSON())
+	for name, doc := range map[string]string{
+		"alternate case": strings.Replace(good, `"display_name"`, `"Display_Name"`, 1),
+		"duplicate key":  strings.Replace(good, `"schema_version": 1,`, `"schema_version": 1, "schema_version": 1,`, 1),
+		"nested upper":   strings.Replace(good, `"method": "npm"`, `"METHOD": "npm"`, 1),
+	} {
+		if doc == good {
+			t.Fatalf("%s: fixture edit did not apply", name)
+		}
+		if _, err := Parse([]byte(doc)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := Parse([]byte(good)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestParseRefusesOversizedAndTrailingData(t *testing.T) {
 	big := append(EmbeddedJSON(), bytes.Repeat([]byte(" "), MaxBytes)...)
 	if _, err := Parse(big); err == nil || !strings.Contains(err.Error(), "limit") {
@@ -274,8 +293,7 @@ func TestLookupResolvesAliases(t *testing.T) {
 func TestEveryEntryHasATransportAndNoArgvInData(t *testing.T) {
 	reg, _ := Default()
 	for _, e := range reg.Harnesses {
-		args, ok := TransportArgs(e.Headless)
-		if !ok || len(args) == 0 {
+		if _, ok := TransportArgs(e.Headless); !ok {
 			t.Errorf("%s: transport %q has no argv in the code table", e.ID, e.Headless)
 		}
 	}

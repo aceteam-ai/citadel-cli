@@ -8,11 +8,15 @@ import "sort"
 // The lane runner (#2205) appends the per-run arguments it owns (prompt, model,
 // approval mode); this table holds only the part that selects the one-shot mode.
 //
+// The qwen prefix is empty because that is what was observed: its prompt is a
+// positional argument and approval mode is a runner-owned policy flag, not part
+// of the transport. An empty prefix is a valid entry; absence is not.
+//
 // A transport id is closed: an entry naming an id that is not here is refused
 // at parse time.
 var transportArgs = map[string][]string{
 	"opencode_run":             {"run"},
-	"qwen_print":               {"-p"},
+	"qwen_print":               {},
 	"pi_print":                 {"-p"},
 	"claude_print_stream_json": {"-p", "--output-format", "stream-json", "--verbose"},
 	"codex_exec":               {"exec"},

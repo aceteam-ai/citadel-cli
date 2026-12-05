@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -63,9 +64,15 @@ func TestHarnessListTableAndJSONWithFakeProbe(t *testing.T) {
 	d := harnessTestDeps(t, 1000, noResolve(t), f)
 
 	table := runHarnessList(t, d)
-	for _, want := range []string{"ID", "opencode", "1.19.6", "tested", "untested", "not_installed", "openai_responses", "unsupported", "VERIFY ("} {
+	for _, want := range []string{"ID", "TESTED_VERSIONS", "not_installed", "openai_responses", "unsupported", "VERIFY ("} {
 		if !strings.Contains(table, want) {
 			t.Errorf("table missing %q:\n%s", want, table)
+		}
+	}
+
+	for _, re := range []string{`opencode\s+true\s+1\.19\.6\s+1\.19\.6\s+tested\s`, `qwen\s+true\s+7\.7\.7\s+0\.29\.2\s+untested\s`} {
+		if !regexp.MustCompile(re).MatchString(table) {
+			t.Errorf("table row does not match %s:\n%s", re, table)
 		}
 	}
 

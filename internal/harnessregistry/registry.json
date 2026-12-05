@@ -78,7 +78,7 @@
         "tool_filter": "glob"
       },
       "permissions": {
-        "prompts": "no",
+        "prompts": "VERIFY",
         "policy": "config_block"
       },
       "signals": {
@@ -383,7 +383,7 @@
       "mcp": {
         "support": "yes",
         "config_shape": "claude_mcp_config",
-        "tool_filter": "include_list"
+        "tool_filter": "VERIFY"
       },
       "permissions": {
         "prompts": "yes",
@@ -403,7 +403,7 @@
           "source": "VERIFY"
         }
       },
-      "usage_source": "json_events"
+      "usage_source": "VERIFY"
     },
     {
       "id": "codex",

@@ -633,7 +633,7 @@ first-run checks, and the windows CI job runs the built binary's
 `citadel local doctor`.
 
 `harnessregistry.Parse` owns the harness registry (#2204): the embedded
-`registry.json` decodes strictly (size cap first, unknown fields, trailing data,
+`registry.json` decodes strictly (size cap first, unknown, alternate-case and repeated fields, trailing data,
 closed enums, duplicate ids and aliases refused) and `Registry.Lookup` resolves
 an id or an old alias. It is facts only: argv comes from the `transportArgs` code
 table keyed by the entry's `headless` id, never from data, and `Gateway.validate`

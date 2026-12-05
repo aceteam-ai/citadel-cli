@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -139,14 +140,18 @@ func writeHarnessJSON(w io.Writer, reg *harnessregistry.Registry, rows []harness
 
 func writeHarnessTable(w io.Writer, rows []harnessregistry.Row) {
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(tw, "ID\tINSTALLED\tVERSION\tTESTED\tWIRE\tGATEWAY\tVERIFY")
+	fmt.Fprintln(tw, "ID\tINSTALLED\tVERSION\tTESTED_VERSIONS\tSTATUS\tWIRE\tGATEWAY\tVERIFY")
 	for _, r := range rows {
 		version := r.InstalledVersion
 		if version == "" {
 			version = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s\t%s\t%s\n",
-			r.ID, r.Installed, version, r.VersionStatus, r.Wire, r.Gateway, verifyCell(r))
+		tested := strings.Join(r.TestedVersions, ",")
+		if tested == "" {
+			tested = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.ID, r.Installed, version, tested, r.VersionStatus, r.Wire, r.Gateway, verifyCell(r))
 	}
 	tw.Flush()
 	for _, r := range rows {
