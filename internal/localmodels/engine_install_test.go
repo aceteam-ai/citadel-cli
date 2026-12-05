@@ -26,6 +26,9 @@ func TestInstallEnginePublishesOnlyAfterVerificationAndSmoke(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
+			if err := os.Chmod(root, 0700); err != nil {
+				t.Fatal(err)
+			}
 			download := func(_ context.Context, _ EngineAsset, output io.Writer) error {
 				payload := archive
 				if tc.corrupt {

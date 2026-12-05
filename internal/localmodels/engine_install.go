@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -156,7 +155,7 @@ func smokeWindowsEngine(ctx context.Context, server, variant string) error {
 		{arg: "--list-devices", want: ""},
 	} {
 		probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		output, err := exec.CommandContext(probeCtx, server, check.arg).CombinedOutput()
+		output, err := windowsEngineCommand(probeCtx, server, check.arg).CombinedOutput()
 		cancel()
 		if err != nil || check.want != "" && !strings.Contains(string(output), check.want) {
 			return fmt.Errorf("%s failed: %v", check.arg, err)

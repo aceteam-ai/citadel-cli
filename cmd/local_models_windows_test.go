@@ -5,6 +5,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
@@ -24,5 +25,19 @@ func TestLocalModelsEngineKeyHasProtectedWindowsACL(t *testing.T) {
 	}
 	if err := platform.ValidatePrivateFile(key); err != nil {
 		t.Fatalf("key file has unsafe ACL: %v", err)
+	}
+}
+
+func TestLocalModelsRunRefusesVariantOutsidePinnedSet(t *testing.T) {
+	model := filepath.Join(t.TempDir(), "model.gguf")
+	if err := os.WriteFile(model, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	previous := localModelsVariant
+	localModelsVariant = "../../outside"
+	t.Cleanup(func() { localModelsVariant = previous })
+	if err := localModelsRunCmd.RunE(localModelsRunCmd, []string{model}); err == nil ||
+		!strings.Contains(err.Error(), "unknown Windows engine variant") {
+		t.Fatalf("outside variant result = %v", err)
 	}
 }
