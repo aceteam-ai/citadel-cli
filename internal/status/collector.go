@@ -173,6 +173,8 @@ type CollectorConfig struct {
 	MemoryCgroupSamples func() (*memoryCgroupObservation, error)
 	// EnableMemoryCgroups limits the local cgroup probe to the worker heartbeat.
 	EnableMemoryCgroups bool
+	// MemoryCgroupsStateDir stores event watermarks across worker restarts.
+	MemoryCgroupsStateDir string
 }
 
 // NewCollector creates a new status collector.
@@ -181,6 +183,8 @@ func NewCollector(cfg CollectorConfig) *Collector {
 	if probe == nil && cfg.EnableMemoryCgroups {
 		probe = nativeMemoryCgroupObservation
 	}
+	memoryCgroups := newMemoryCgroupSampler(probe)
+	memoryCgroups.setStateDir(cfg.MemoryCgroupsStateDir)
 	return &Collector{
 		role:             cfg.Role,
 		clockState:       cfg.ClockState,
@@ -211,7 +215,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		appPods:          cfg.AppPods,
 		sandboxedModules: cfg.SandboxedModules,
 		nvrHealth:        cfg.NVRHealth,
-		memoryCgroups:    newMemoryCgroupSampler(probe),
+		memoryCgroups:    memoryCgroups,
 	}
 }
 

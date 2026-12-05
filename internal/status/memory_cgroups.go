@@ -44,6 +44,7 @@ type MemoryCgroupEvent struct {
 type memoryCgroupSample struct {
 	row           MemoryCgroupRow
 	key           string
+	identity      uint64
 	currentBytes  uint64
 	anonBytes     uint64
 	anonKnown     bool
@@ -66,6 +67,7 @@ type memoryCgroupObservation struct {
 }
 
 type memoryCgroupPrevious struct {
+	identity    uint64
 	maxEvents   uint64
 	oomKills    uint64
 	anonBytes   uint64
@@ -91,6 +93,7 @@ type memoryCgroupSampler struct {
 	pressureGrowth map[string]memoryPressureContributor
 	seq            uint64
 	events         []MemoryCgroupEvent
+	statePath      string
 }
 
 func newMemoryCgroupSampler(probe func() (*memoryCgroupObservation, error)) *memoryCgroupSampler {
@@ -143,24 +146,36 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 		}
 		key := memorySampleKey(sample)
 		prior, known := s.previous[key]
-		if pressure && known && prior.anonKnown && sample.anonKnown && sample.anonBytes > prior.anonBytes {
+		if pressure && known && prior.identity == sample.identity && prior.anonKnown && sample.anonKnown && sample.anonBytes > prior.anonBytes {
 			contributor := s.pressureGrowth[key]
 			contributor.name = name
 			contributor.growth += sample.anonBytes - prior.anonBytes
 			s.pressureGrowth[key] = contributor
 		}
-		if known && prior.eventsKnown && sample.eventsKnown && sample.oomKills > prior.oomKills {
-			s.appendEvent("kernel_oom_kill", name, "memory.events oom_kill increased", sample.oomKills-prior.oomKills)
+		counterReset := known && (sample.identity != prior.identity || sample.oomKills < prior.oomKills || sample.maxEvents < prior.maxEvents)
+		if known && prior.eventsKnown && sample.eventsKnown {
+			var kills uint64
+			if counterReset {
+				kills = sample.oomKills
+			} else if sample.oomKills > prior.oomKills {
+				kills = sample.oomKills - prior.oomKills
+			}
+			if kills > 0 {
+				s.appendEvent("kernel_oom_kill", name, "memory.events oom_kill increased", kills)
+			}
 		}
+		maxAdvanced := known && prior.eventsKnown && sample.eventsKnown &&
+			(counterReset && sample.maxEvents > 0 || !counterReset && sample.maxEvents > prior.maxEvents)
 		atCap := sample.row.Kind == "lane" && sample.maxBytes > 0 &&
 			sample.currentBytes >= sample.maxBytes-sample.maxBytes/20 && availableGB >= 4 &&
 			(sample.pressureKnown && sample.row.PSISomeAvg10 != nil && *sample.row.PSISomeAvg10 >= 5 ||
-				known && prior.eventsKnown && sample.eventsKnown && sample.maxEvents > prior.maxEvents)
-		if atCap && !prior.atCap {
+				maxAdvanced)
+		if atCap && (!prior.atCap || counterReset) {
 			s.appendEvent("lane_at_cap", name, "scope memory limit with host headroom", sample.maxEvents)
 		}
 		sample.row.AtCap = atCap
 		state := memoryCgroupPrevious{
+			identity:  sample.identity,
 			anonBytes: sample.anonBytes, anonKnown: sample.anonKnown, atCap: atCap,
 			maxEvents: prior.maxEvents, oomKills: prior.oomKills, eventsKnown: prior.eventsKnown,
 		}
@@ -197,6 +212,9 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 			delete(s.journalSeen, s.journalOrder[0])
 			s.journalOrder = s.journalOrder[1:]
 		}
+	}
+	if !s.persistState() {
+		return nil
 	}
 	rows := make([]MemoryCgroupRow, 0, len(next))
 	sort.Slice(observation.rows, func(i, j int) bool {

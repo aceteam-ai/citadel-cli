@@ -94,3 +94,43 @@ func TestMemoryCgroupsHostPressureNamesTopAnonGrowth(t *testing.T) {
 		t.Fatalf("host pressure attribution = %+v", got)
 	}
 }
+
+func TestMemoryCgroupsRestoresWatermarksAndRecognizesRecreatedScope(t *testing.T) {
+	dir := t.TempDir()
+	observation := &memoryCgroupObservation{
+		rows: []memoryCgroupSample{{row: MemoryCgroupRow{Name: "build.scope", Kind: "lane"},
+			key: "lanes.slice/build.scope", identity: 10, eventsKnown: true, oomKills: 2}},
+		journal: []memoryJournalKill{{id: "cursor-1", name: "build.scope", cause: "systemd-oomd kill"}},
+	}
+	probe := func() (*memoryCgroupObservation, error) { return observation, nil }
+	first := newMemoryCgroupSampler(probe)
+	first.setStateDir(dir)
+	if got := first.collect(8); got == nil || len(got.Events) != 1 || got.Events[0].Kind != "oomd_kill" {
+		t.Fatalf("initial journal = %+v", got)
+	}
+	observation.rows[0].oomKills = 3
+	observation.journal = append(observation.journal, memoryJournalKill{id: "cursor-2", name: "build.scope", cause: "systemd-oomd kill"})
+	restarted := newMemoryCgroupSampler(probe)
+	restarted.setStateDir(dir)
+	got := restarted.collect(8)
+	if got == nil || len(got.Events) != 3 || got.Events[1].Kind != "kernel_oom_kill" || got.Events[1].Value != 1 ||
+		got.Events[2].Kind != "oomd_kill" || got.Events[2].Seq != 3 {
+		t.Fatalf("restart watermarks = %+v", got)
+	}
+	observation.rows[0].identity = 11
+	observation.rows[0].oomKills = 1
+	got = restarted.collect(8)
+	if len(got.Events) != 4 || got.Events[3].Kind != "kernel_oom_kill" || got.Events[3].Value != 1 {
+		t.Fatalf("recreated scope = %+v", got.Events)
+	}
+	observation.rows[0].oomKills = 0
+	got = restarted.collect(8)
+	if len(got.Events) != 4 {
+		t.Fatalf("counter reset to zero created event: %+v", got.Events)
+	}
+	observation.rows[0].oomKills = 1
+	got = restarted.collect(8)
+	if len(got.Events) != 5 || got.Events[4].Value != 1 {
+		t.Fatalf("counter after reset = %+v", got.Events)
+	}
+}

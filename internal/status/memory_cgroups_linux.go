@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -96,7 +97,12 @@ func userMemoryCgroupRoot(raw []byte, uid string) (string, error) {
 				return "", errors.New("not in the owning user manager")
 			}
 		}
-		return filepath.Join(append([]string{"/sys/fs/cgroup"}, prefix...)...), nil
+		for _, part := range parts {
+			if !safeCgroupUnit(part) {
+				return "", errors.New("invalid worker cgroup path")
+			}
+		}
+		return filepath.Join(append([]string{"/sys/fs/cgroup"}, parts...)...), nil
 	}
 	return "", errors.New("cgroup v2 user manager unavailable")
 }
@@ -142,10 +148,30 @@ func readMemoryCgroup(root, relative string) (memoryCgroupSample, bool) {
 		return memoryCgroupSample{}, false
 	}
 	name := filepath.Base(relative)
+	if relative == "" {
+		name = filepath.Base(root)
+	}
 	if !safeCgroupUnit(name) {
 		return memoryCgroupSample{}, false
 	}
-	sample := memoryCgroupSample{row: MemoryCgroupRow{Name: name, Kind: memoryCgroupKind(relative), CurrentMB: bytes / 1_000_000}, key: filepath.ToSlash(relative), currentBytes: bytes}
+	kindPath := relative
+	if kindPath == "" {
+		kindPath = name
+	}
+	key := filepath.ToSlash(relative)
+	if key == "" {
+		key = "."
+	}
+	sample := memoryCgroupSample{row: MemoryCgroupRow{Name: name, Kind: memoryCgroupKind(kindPath), CurrentMB: bytes / 1_000_000}, key: key, currentBytes: bytes}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return memoryCgroupSample{}, false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || stat.Ino == 0 {
+		return memoryCgroupSample{}, false
+	}
+	sample.identity = stat.Ino
 	if raw, err := readCgroupFile(filepath.Join(dir, "memory.stat")); err == nil {
 		stats := parseCgroupValues(raw, "anon", "file")
 		if value, ok := stats["anon"]; ok {
@@ -190,19 +216,12 @@ func readMemoryCgroup(root, relative string) (memoryCgroupSample, bool) {
 // scanMemoryCgroupTree walks a fixed local root incrementally. It never reads
 // all directory entries into memory and refuses an oversized tree.
 func scanMemoryCgroupTree(root string) (*memoryCgroupObservation, error) {
-	controllers, err := readCgroupFile(filepath.Join(root, "cgroup.controllers"))
-	if err != nil {
+	// A leaf can have an empty cgroup.controllers even while memory accounting
+	// is active. Require the actual memory source at the worker's cgroup.
+	if raw, err := readCgroupFile(filepath.Join(root, "memory.current")); err != nil {
 		return nil, err
-	}
-	memoryController := false
-	for _, controller := range strings.Fields(string(controllers)) {
-		if controller == "memory" {
-			memoryController = true
-			break
-		}
-	}
-	if !memoryController {
-		return nil, errors.New("cgroup v2 memory controller unavailable")
+	} else if _, err := parseCgroupNumber(raw); err != nil {
+		return nil, err
 	}
 	result := &memoryCgroupObservation{}
 	if raw, err := readCgroupFile(filepath.Join(root, "memory.pressure")); err == nil {
@@ -216,6 +235,7 @@ func scanMemoryCgroupTree(root string) (*memoryCgroupObservation, error) {
 	}
 	queue := []queued{{"", 0}}
 	visited := 0
+	inspected := 0
 	for len(queue) > 0 {
 		item := queue[0]
 		queue = queue[1:]
@@ -223,10 +243,8 @@ func scanMemoryCgroupTree(root string) (*memoryCgroupObservation, error) {
 		if visited > cgroupTreeLimit {
 			return nil, errors.New("cgroup tree exceeds limit")
 		}
-		if item.relative != "" {
-			if sample, ok := readMemoryCgroup(root, item.relative); ok {
-				result.rows = append(result.rows, sample)
-			}
+		if sample, ok := readMemoryCgroup(root, item.relative); ok {
+			result.rows = append(result.rows, sample)
 		}
 		if item.depth >= 6 {
 			continue
@@ -245,6 +263,11 @@ func scanMemoryCgroupTree(root string) (*memoryCgroupObservation, error) {
 				break
 			}
 			name := names[0]
+			inspected++
+			if inspected > cgroupTreeLimit {
+				dir.Close()
+				return nil, errors.New("cgroup tree exceeds limit")
+			}
 			if !safeCgroupUnit(name) {
 				continue
 			}
@@ -275,6 +298,7 @@ type cappedJournalBuffer struct{ bytes.Buffer }
 var oomdJournalCache struct {
 	sync.Mutex
 	at    time.Time
+	root  string
 	kills []memoryJournalKill
 }
 
@@ -285,13 +309,14 @@ func (b *cappedJournalBuffer) Write(data []byte) (int, error) {
 	return b.Buffer.Write(data)
 }
 
-func readOOMDJournal() []memoryJournalKill {
+func readOOMDJournal(root string) []memoryJournalKill {
 	oomdJournalCache.Lock()
 	defer oomdJournalCache.Unlock()
-	if time.Since(oomdJournalCache.at) < 30*time.Second {
+	if oomdJournalCache.root == root && time.Since(oomdJournalCache.at) < 30*time.Second {
 		return append([]memoryJournalKill(nil), oomdJournalCache.kills...)
 	}
 	oomdJournalCache.at = time.Now()
+	oomdJournalCache.root = root
 	oomdJournalCache.kills = nil
 	binary := "/usr/bin/journalctl"
 	if _, err := os.Stat(binary); err != nil {
@@ -309,13 +334,13 @@ func readOOMDJournal() []memoryJournalKill {
 	if err := command.Run(); err != nil {
 		return nil
 	}
-	oomdJournalCache.kills = parseOOMDJournal(output.Bytes(), strconv.Itoa(os.Getuid()))
+	oomdJournalCache.kills = parseOOMDJournal(output.Bytes(), root)
 	return append([]memoryJournalKill(nil), oomdJournalCache.kills...)
 }
 
-func parseOOMDJournal(raw []byte, uid string) []memoryJournalKill {
+func parseOOMDJournal(raw []byte, root string) []memoryJournalKill {
 	var kills []memoryJournalKill
-	prefix := "/user.slice/user-" + uid + ".slice/user@" + uid + ".service/"
+	prefix := strings.TrimPrefix(root, "/sys/fs/cgroup")
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 4096), 8192)
 	for scanner.Scan() {
@@ -330,7 +355,7 @@ func parseOOMDJournal(raw []byte, uid string) []memoryJournalKill {
 		name := ""
 		for _, field := range strings.Fields(entry.Message) {
 			field = strings.Trim(field, "\"'.,:;()[]")
-			if !strings.HasPrefix(field, prefix) {
+			if field != prefix && !strings.HasPrefix(field, prefix+"/") {
 				continue
 			}
 			candidate := filepath.Base(field)
@@ -362,6 +387,6 @@ func nativeMemoryCgroupObservation() (*memoryCgroupObservation, error) {
 	if err != nil {
 		return nil, err
 	}
-	result.journal = readOOMDJournal()
+	result.journal = readOOMDJournal(root)
 	return result, nil
 }

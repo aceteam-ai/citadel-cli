@@ -1748,10 +1748,11 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	if workStatusPort > 0 {
 		collector = status.NewCollector(status.CollectorConfig{
-			Role:                role.Report(),
-			EnableMemoryCgroups: true,
-			ClockState:          clockMonitor,
-			NodeName:            nodeName,
+			Role:                  role.Report(),
+			EnableMemoryCgroups:   true,
+			MemoryCgroupsStateDir: network.GetStateDir(),
+			ClockState:            clockMonitor,
+			NodeName:              nodeName,
 			// ConfigDir is normally "" on the heartbeat path (engines are probed,
 			// not read from the manifest). Model hotswap (#632) needs it to
 			// enumerate installed-but-stopped engines, so pass it only when enabled.
@@ -2118,28 +2119,29 @@ func runWork(cmd *cobra.Command, args []string) {
 		// Create collector if not already created
 		if collector == nil {
 			collector = status.NewCollector(status.CollectorConfig{
-				Role:                role.Report(),
-				EnableMemoryCgroups: true,
-				ClockState:          clockMonitor,
-				NodeName:            nodeName,
-				ConfigDir:           hotswapConfigDir(workConfigDir),
-				Services:            nil,
-				Capabilities:        statusCaps,
-				WorkerLiveness:      workerLivenessFn,
-				SwapStats:           swapStatsFn,
-				ReconcileHealth:     reconcileHealthFn,
-				PinnedServices:      manifestPinnedServices(workManifest),
-				ModelHotswap:        status.ModelHotswapEnabled(),
-				Reservations:        reservationsFn,
-				LaneActivity:        laneActivityFn,
-				PairingDisplay:      pairingDisplayFn,
-				CacheReport:         cacheReportFn,
-				JobTypes:            jobTypesFn,
-				CobrowseJobRecovery: cobrowseRecoveryFn,
-				AppPods:             appPodListings,
-				SandboxedModules:    sandboxedModuleCapability,
-				NVRHealth:           nvrHealthFn,
-				PermissionsProvider: loadNodePermissions,
+				Role:                  role.Report(),
+				EnableMemoryCgroups:   true,
+				MemoryCgroupsStateDir: network.GetStateDir(),
+				ClockState:            clockMonitor,
+				NodeName:              nodeName,
+				ConfigDir:             hotswapConfigDir(workConfigDir),
+				Services:              nil,
+				Capabilities:          statusCaps,
+				WorkerLiveness:        workerLivenessFn,
+				SwapStats:             swapStatsFn,
+				ReconcileHealth:       reconcileHealthFn,
+				PinnedServices:        manifestPinnedServices(workManifest),
+				ModelHotswap:          status.ModelHotswapEnabled(),
+				Reservations:          reservationsFn,
+				LaneActivity:          laneActivityFn,
+				PairingDisplay:        pairingDisplayFn,
+				CacheReport:           cacheReportFn,
+				JobTypes:              jobTypesFn,
+				CobrowseJobRecovery:   cobrowseRecoveryFn,
+				AppPods:               appPodListings,
+				SandboxedModules:      sandboxedModuleCapability,
+				NVRHealth:             nvrHealthFn,
+				PermissionsProvider:   loadNodePermissions,
 			})
 		}
 
