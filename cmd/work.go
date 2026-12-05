@@ -1748,9 +1748,10 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	if workStatusPort > 0 {
 		collector = status.NewCollector(status.CollectorConfig{
-			Role:       role.Report(),
-			ClockState: clockMonitor,
-			NodeName:   nodeName,
+			Role:                role.Report(),
+			EnableMemoryCgroups: true,
+			ClockState:          clockMonitor,
+			NodeName:            nodeName,
 			// ConfigDir is normally "" on the heartbeat path (engines are probed,
 			// not read from the manifest). Model hotswap (#632) needs it to
 			// enumerate installed-but-stopped engines, so pass it only when enabled.
@@ -2118,6 +2119,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		if collector == nil {
 			collector = status.NewCollector(status.CollectorConfig{
 				Role:                role.Report(),
+				EnableMemoryCgroups: true,
 				ClockState:          clockMonitor,
 				NodeName:            nodeName,
 				ConfigDir:           hotswapConfigDir(workConfigDir),

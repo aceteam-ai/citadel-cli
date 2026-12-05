@@ -23,16 +23,17 @@ type NodeStatus struct {
 	// Cached daemon report. Unknown is explicit null, never false/synced.
 	NTPSynced *bool `json:"ntp_synced"`
 	// Optional S5 placeholder; nil means no measurement, not zero recordings.
-	Recordings   *RecordingsSummary    `json:"recordings,omitempty"`
-	Version      string                `json:"version"`
-	Timestamp    time.Time             `json:"timestamp"`
-	Node         NodeInfo              `json:"node"`
-	System       SystemMetrics         `json:"system"`
-	GPU          []GPUMetrics          `json:"gpu,omitempty"`
-	Services     []ServiceInfo         `json:"services,omitempty"`
-	Apps         []AppInfo             `json:"apps,omitempty"`
-	Capabilities *NodeCapabilities     `json:"capabilities,omitempty"`
-	Desktop      *desktop.Capabilities `json:"desktop,omitempty"`
+	Recordings    *RecordingsSummary    `json:"recordings,omitempty"`
+	Version       string                `json:"version"`
+	Timestamp     time.Time             `json:"timestamp"`
+	Node          NodeInfo              `json:"node"`
+	System        SystemMetrics         `json:"system"`
+	MemoryCgroups *MemoryCgroups        `json:"memory_cgroups,omitempty"`
+	GPU           []GPUMetrics          `json:"gpu,omitempty"`
+	Services      []ServiceInfo         `json:"services,omitempty"`
+	Apps          []AppInfo             `json:"apps,omitempty"`
+	Capabilities  *NodeCapabilities     `json:"capabilities,omitempty"`
+	Desktop       *desktop.Capabilities `json:"desktop,omitempty"`
 	// DesktopCapabilities is a flat capability map advertised to the control
 	// plane so the server can persist it and the frontend can gate desktop
 	// affordances (VNC/screenshot/input/terminal buttons) on a per-node basis.

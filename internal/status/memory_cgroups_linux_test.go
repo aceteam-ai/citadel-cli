@@ -1,0 +1,66 @@
+//go:build linux
+
+package status
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestScanMemoryCgroupTreeFixture(t *testing.T) {
+	root := t.TempDir()
+	write := func(relative, value string) {
+		t.Helper()
+		path := filepath.Join(root, relative)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("cgroup.controllers", "memory cpu")
+	write("memory.pressure", "some avg10=4.00 avg60=25.00 total=1\nfull avg10=0.00 total=0\n")
+	write("lanes.slice/build.scope/memory.current", "990000000\n")
+	write("lanes.slice/build.scope/memory.max", "1000000000\n")
+	write("lanes.slice/build.scope/memory.stat", "anon 800000000\nfile 100000000\n")
+	write("lanes.slice/build.scope/memory.swap.current", "0\n")
+	write("lanes.slice/build.scope/memory.pressure", "some avg10=12.00 avg60=0.00 total=1\n")
+	write("lanes.slice/build.scope/memory.events.local", "max 4\noom_kill 2\n")
+	observation, err := scanMemoryCgroupTree(root)
+	if err != nil || !observation.rootPressureOK || observation.rootPressure != 25 || len(observation.rows) != 1 {
+		t.Fatalf("fixture scan = %+v, %v", observation, err)
+	}
+	row := observation.rows[0]
+	if row.row.Kind != "lane" || row.row.CurrentMB != 990 || row.row.AnonMB == nil || *row.row.AnonMB != 800 ||
+		row.row.SwapMB == nil || *row.row.SwapMB != 0 || !row.eventsKnown || row.oomKills != 2 {
+		t.Fatalf("fixture lane = %+v", row)
+	}
+}
+
+func TestParseOOMDJournalUsesUnitAndFixedCause(t *testing.T) {
+	raw := []byte(`{"__CURSOR":"cursor-1","MESSAGE":"Killed /user.slice/user-1000.slice/user@1000.service/lanes.slice/build.scope due to memory pressure"}` + "\n" +
+		`{"__CURSOR":"cursor-2","MESSAGE":"Killed /tmp/private-secret due to swap pressure"}` + "\n")
+	kills := parseOOMDJournal(raw, "1000")
+	if len(kills) != 1 || kills[0].name != "build.scope" || kills[0].cause != "systemd-oomd memory pressure" || strings.Contains(kills[0].cause, "/") {
+		t.Fatalf("journal projection = %+v", kills)
+	}
+}
+
+func TestScanMemoryCgroupTreeRefusesOversizedDirectory(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "cgroup.controllers"), []byte("memory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < cgroupTreeLimit+1; i++ {
+		name := filepath.Join(root, "lane-"+strings.Repeat("0", 3)+"-"+string(rune('a'+i/26))+string(rune('a'+i%26))+".scope")
+		if err := os.Mkdir(name, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := scanMemoryCgroupTree(root); err == nil {
+		t.Fatal("oversized tree was accepted")
+	}
+}
