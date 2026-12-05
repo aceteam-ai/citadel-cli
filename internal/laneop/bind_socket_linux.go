@@ -68,7 +68,7 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 	}
 	listener.SetUnlinkOnClose(false)
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() && info.Mode()&os.ModeSocket == 0 || os.Chmod(path, 0600) != nil {
+	if err != nil {
 		_ = listener.Close()
 		return ErrBindTicket
 	}
@@ -78,6 +78,13 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 			_ = os.Remove(path)
 		}
 	}()
+	if info.Mode()&os.ModeSocket == 0 || os.Chmod(path, 0600) != nil {
+		return ErrBindTicket
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, current) || current.Mode().Perm() != 0600 {
+		return ErrBindTicket
+	}
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	seats := make(chan struct{}, MaxBindTickets)

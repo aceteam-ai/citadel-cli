@@ -106,19 +106,11 @@ func NewBindProver(run Exec) func(context.Context, int) (BindFacts, error) {
 			return refuse()
 		}
 		environ, ok := readBoundedFile("/proc/"+strconv.Itoa(panePID)+"/environ", maxPaneEnvironmentBytes)
-		if !ok || len(environ) == 0 || environ[len(environ)-1] != 0 {
+		if !ok {
 			return refuse()
 		}
-		label := ""
-		for _, item := range strings.Split(string(environ[:len(environ)-1]), "\x00") {
-			if strings.HasPrefix(item, "ACETEAM_SESSION_NAME=") {
-				if label != "" {
-					return refuse()
-				}
-				label = strings.TrimPrefix(item, "ACETEAM_SESSION_NAME=")
-			}
-		}
-		if !LanePattern.MatchString(label) {
+		label, labelOK := laneLabelFromEnviron(environ)
+		if !labelOK {
 			return refuse()
 		}
 		for pid, identity := range observed {
@@ -141,4 +133,22 @@ func NewBindProver(run Exec) func(context.Context, int) (BindFacts, error) {
 		}
 		return facts, nil
 	}
+}
+
+func laneLabelFromEnviron(environ []byte) (string, bool) {
+	if len(environ) == 0 || len(environ) > maxPaneEnvironmentBytes || environ[len(environ)-1] != 0 {
+		return "", false
+	}
+	label := ""
+	seen := false
+	for _, item := range strings.Split(string(environ[:len(environ)-1]), "\x00") {
+		if strings.HasPrefix(item, "ACETEAM_SESSION_NAME=") {
+			if seen {
+				return "", false
+			}
+			seen = true
+			label = strings.TrimPrefix(item, "ACETEAM_SESSION_NAME=")
+		}
+	}
+	return label, LanePattern.MatchString(label)
 }
