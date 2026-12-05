@@ -110,6 +110,10 @@ func newLaneHandler(t *testing.T, env *laneEnv, tmux *laneFakeTmux) *LaneOperati
 		},
 		Service: &laneop.Service{
 			Exec: tmux.exec, Ledger: laneop.NewLedger(t.TempDir()),
+			BoundProcess: func(_ context.Context, panePID string, identity laneop.BoundIdentity) bool {
+				return panePID == "1234" && identity.TmuxServerPID == "800" &&
+					identity.HarnessPID == "1235" && identity.HarnessStart == "91234"
+			},
 			Sleep: func(context.Context, time.Duration) error { return nil },
 		},
 		Available: func() bool { return env.available },
@@ -119,7 +123,9 @@ func newLaneHandler(t *testing.T, env *laneEnv, tmux *laneFakeTmux) *LaneOperati
 func laneJob(payload map[string]any) *Job {
 	// Exactly what aceteam's LaneJobEnvelope.to_wire() plus _dispatch_file_job
 	// put on the stream: every value a string, target_node and timeout_ms added.
-	base := map[string]any{"lane": "lane-a", "lease_id": "lease-1", "node_id": "42", "pane": "%7", "pane_pid": "1234", "session_id": "$1", "target_node": "42", "timeout_ms": "28000", "passcode": lanePasscode}
+	base := map[string]any{"lane": "lane-a", "lease_id": "lease-1", "node_id": "42", "pane": "%7", "pane_pid": "1234", "session_id": "$1",
+		"tmux_server_pid": "800", "harness_pid": "1235", "harness_start": "91234",
+		"target_node": "42", "timeout_ms": "28000", "passcode": lanePasscode}
 	for k, v := range payload {
 		if v == nil {
 			delete(base, k)
@@ -137,52 +143,74 @@ func sendPayload() map[string]any {
 	return map[string]any{"operation": "send", "message": laneSentinel, "offer_id": "offer-1"}
 }
 
-func verifyPayload(harness string) map[string]any {
-	return map[string]any{
-		"operation": "verify", "harness": harness,
-		"pane_pid": nil, "session_id": nil,
-	}
-}
-
-func TestLaneOperationVerifyRequiresHarnessInPaneTree(t *testing.T) {
+func TestLaneOperationVerifyConsumesLocalProofWithoutPasscode(t *testing.T) {
 	env := &laneEnv{shell: true, set: true, available: true}
 	tmux := &laneFakeTmux{}
 	h := newLaneHandler(t, env, tmux)
-	checked := false
-	h.cfg.Service.HarnessInTree = func(_ context.Context, pid int, harness string) bool {
-		checked = true
-		return pid == 1234 && harness == "codex"
+	h.cfg.Tickets = &laneop.BindTickets{}
+	facts := laneop.BindFacts{
+		Pane: "%7", PanePID: "1234", SessionID: "$1", TmuxServerPID: "800",
+		HarnessType: "codex", HarnessPID: "1235", HarnessStart: "91234", Label: "lane-a",
 	}
-	result, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil)
-	if err != nil || result.Output["verified"] != true || result.Output["pane_pid"] != "1234" || result.Output["session_id"] != "$1" || !checked {
-		t.Fatalf("verified result=%+v err=%v checked=%v", result, err, checked)
+	checked := 0
+	issue := func() string {
+		t.Helper()
+		ticket, err := h.cfg.Tickets.Issue(facts, func() bool { return true }, func(context.Context) bool {
+			checked++
+			return true
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ticket
 	}
-	for _, payload := range []map[string]any{
-		verifyPayload("other"),
-		{"operation": "verify", "harness": "codex", "session_id": "$1"},
-		{"operation": "verify", "harness": "codex", "pane_pid": "1234"},
-	} {
-		_, err := h.Execute(context.Background(), laneJob(payload), nil)
-		if err == nil {
-			t.Fatalf("accepted invalid verification payload: %v", payload)
+	verify := func(ticket string) *Job {
+		return &Job{ID: "verify-1", Type: JobTypeLaneOperation, Source: "redis-api", SourceQueue: laneQueue,
+			Payload: map[string]any{"operation": "verify", "node_id": "42", "target_node": "42",
+				"ticket": ticket, "expected_label": "lane-a", "timeout_ms": "28000"}}
+	}
+	ticket := issue()
+	result, err := h.Execute(context.Background(), verify(ticket), nil)
+	if err != nil || result.Output["status"] != "verified" || result.Output["facts"] != facts || checked != 1 {
+		t.Fatalf("verified result=%+v err=%v checked=%d", result, err, checked)
+	}
+	if _, err := h.Execute(context.Background(), verify(ticket), nil); refusalOf(t, err) != "binding_ticket_invalid" {
+		t.Fatal("replay accepted")
+	}
+	for _, field := range []string{"pane", "harness", "passcode", "message"} {
+		job := verify(issue())
+		job.Payload[field] = "attacker"
+		if _, err := h.Execute(context.Background(), job, nil); refusalOf(t, err) != "invalid_request" {
+			t.Fatalf("caller supplied %s accepted", field)
 		}
 	}
-	h.cfg.Service.HarnessInTree = func(context.Context, int, string) bool { return false }
-	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "harness_mismatch" {
-		t.Fatal("wrong harness process was accepted")
+	job := verify(issue())
+	job.Payload["incumbent_harness_start"] = "91234"
+	if _, err := h.Execute(context.Background(), job, nil); refusalOf(t, err) != "invalid_request" {
+		t.Fatal("partial incumbent accepted")
 	}
-	h.cfg.Service.HarnessInTree = nil
-	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "harness_mismatch" {
-		t.Fatal("missing verifier was accepted")
+	incumbent := func(ticket string) *Job {
+		job := verify(ticket)
+		job.Payload["incumbent_pane"] = "%8"
+		job.Payload["incumbent_pane_pid"] = "8888"
+		job.Payload["incumbent_session_id"] = "$2"
+		job.Payload["incumbent_tmux_server_pid"] = "800"
+		job.Payload["incumbent_harness_pid"] = "8889"
+		job.Payload["incumbent_harness_start"] = "99999"
+		return job
 	}
-	h.cfg.Service.HarnessInTree = func(context.Context, int, string) bool { return true }
-	tmux.changePIDAfterFirstRead = true
-	tmux.pidReads = 0
-	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "binding_mismatch" {
-		t.Fatal("replaced pane was accepted")
+	if _, err := h.Execute(context.Background(), incumbent(issue()), nil); refusalOf(t, err) != "lane_live_elsewhere" {
+		t.Fatal("unproven incumbent death accepted")
 	}
-	if tmux.sent != 0 {
-		t.Fatal("verification typed into the pane")
+	h.cfg.Service.IncumbentDead = func(identity laneop.BoundIdentity) bool {
+		return identity.HarnessPID == "8889" && identity.HarnessStart == "99999"
+	}
+	result, err = h.Execute(context.Background(), incumbent(issue()), nil)
+	if err != nil || result.Output["incumbent_alive"] != false {
+		t.Fatalf("definitely dead incumbent: result=%+v err=%v", result, err)
+	}
+	if len(tmux.calls) != 0 || tmux.sent != 0 {
+		t.Fatal("verification touched tmux or typed into the pane")
 	}
 }
 
@@ -218,6 +246,33 @@ func TestLaneOperationCaptureAndSend(t *testing.T) {
 	out, _ := json.Marshal(r.Output)
 	if strings.Contains(string(out), laneSentinel) {
 		t.Fatal("message echoed in the result")
+	}
+}
+
+func TestLaneOperationAttestedProcessFieldsFailClosed(t *testing.T) {
+	for _, field := range []string{"tmux_server_pid", "harness_pid", "harness_start"} {
+		t.Run(field, func(t *testing.T) {
+			for _, operation := range []string{"capture", "send"} {
+				tmux := &laneFakeTmux{}
+				h := newLaneHandler(t, &laneEnv{shell: true, set: true, available: true}, tmux)
+				payload := capturePayload()
+				if operation == "send" {
+					payload = sendPayload()
+				}
+				payload[field] = "9999"
+				result, err := h.Execute(context.Background(), laneJob(payload), nil)
+				if operation == "send" {
+					if err != nil || result.Output["status"] != "rejected" || result.Output["reason"] != "binding_mismatch" {
+						t.Fatalf("send with changed %s: result=%+v err=%v", field, result, err)
+					}
+				} else if refusalOf(t, err) != "binding_mismatch" {
+					t.Fatalf("capture with changed %s was accepted", field)
+				}
+				if tmux.sent != 0 {
+					t.Fatal("changed process identity reached Enter")
+				}
+			}
+		})
 	}
 }
 
