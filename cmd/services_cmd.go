@@ -85,6 +85,7 @@ func runServices(_ *cobra.Command, _ []string) error {
 	annotateExtraArgs(rows, extraArgs)
 	if len(rows) == 0 {
 		fmt.Println("No managed services or apps are running on this node.")
+		printExtraArgsSection(os.Stdout, extraArgs)
 		return nil
 	}
 

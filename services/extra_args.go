@@ -230,12 +230,12 @@ func ValidateExtraArgs(service string, args []string) ([]string, error) {
 		tok := args[i]
 		flag := tok
 		if eq := strings.IndexByte(tok, '='); eq > 0 && strings.HasPrefix(tok, "-") {
-			// llama-server takes `--flag value`, not `--flag=value`. Name a
-			// refused flag as refused even when written that way.
+			// Only the separate `--flag value` form is accepted here. Name a
+			// refused flag as refused even when written with `=`.
 			if reason, refused := extraArgRefusals[tok[:eq]]; refused {
 				return nil, fmt.Errorf("extra_args: flag %s is refused: it %s", tok[:eq], reason)
 			}
-			return nil, fmt.Errorf("extra_args: entry %q uses the --flag=value form; pass the flag and its value as separate list entries", tok)
+			return nil, fmt.Errorf("extra_args: entry %q uses the --flag=value form, which is not accepted here; pass the flag and its value as separate list entries", tok)
 		}
 		if !strings.HasPrefix(flag, "-") {
 			return nil, fmt.Errorf("extra_args: unexpected argument %q (expected a flag; pass each flag and its value as separate list entries)", tok)
