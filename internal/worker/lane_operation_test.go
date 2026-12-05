@@ -23,10 +23,16 @@ const (
 
 // laneFakeTmux serves one pane with an empty input box and records every call.
 type laneFakeTmux struct {
-	calls [][]string
-	draft string
-	sent  int
-	busy  bool
+	calls                   [][]string
+	draft                   string
+	sent                    int
+	busy                    bool
+	pid                     string
+	session                 string
+	pidReads                int
+	changePIDAfterFirstRead bool
+	changePIDOnFinalCapture bool
+	pasted                  bool
 }
 
 func (f *laneFakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]byte, error) {
@@ -37,8 +43,26 @@ func (f *laneFakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]
 	case "list-panes":
 		return []byte("%7\n"), nil
 	case "display-message":
-		return []byte(args[3] + "|$1|0|0|0|0|0\n"), nil
+		pid := f.pid
+		if pid == "" {
+			pid = "1234"
+		}
+		session := f.session
+		if session == "" {
+			session = "$1"
+		}
+		if args[4] == "#{pane_pid}" {
+			f.pidReads++
+			if f.changePIDAfterFirstRead && f.pidReads > 1 {
+				pid = "5678"
+			}
+			return []byte(pid + "\n"), nil
+		}
+		return []byte(args[3] + "|" + session + "|0|0|0|0|0\n"), nil
 	case "capture-pane":
+		if f.pasted && f.changePIDOnFinalCapture {
+			f.pid = "5678"
+		}
 		activity := ""
 		if f.busy {
 			activity = "Working (esc to interrupt)\n"
@@ -49,7 +73,10 @@ func (f *laneFakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]
 	case "load-buffer":
 		f.draft = string(stdin)
 		return nil, nil
-	case "paste-buffer", "delete-buffer":
+	case "paste-buffer":
+		f.pasted = true
+		return nil, nil
+	case "delete-buffer":
 		return nil, nil
 	case "send-keys":
 		f.sent++
@@ -92,7 +119,7 @@ func newLaneHandler(t *testing.T, env *laneEnv, tmux *laneFakeTmux) *LaneOperati
 func laneJob(payload map[string]any) *Job {
 	// Exactly what aceteam's LaneJobEnvelope.to_wire() plus _dispatch_file_job
 	// put on the stream: every value a string, target_node and timeout_ms added.
-	base := map[string]any{"lane": "lane-a", "lease_id": "lease-1", "node_id": "42", "pane": "%7", "target_node": "42", "timeout_ms": "28000", "passcode": lanePasscode}
+	base := map[string]any{"lane": "lane-a", "lease_id": "lease-1", "node_id": "42", "pane": "%7", "pane_pid": "1234", "session_id": "$1", "target_node": "42", "timeout_ms": "28000", "passcode": lanePasscode}
 	for k, v := range payload {
 		if v == nil {
 			delete(base, k)
@@ -108,6 +135,55 @@ func capturePayload() map[string]any {
 }
 func sendPayload() map[string]any {
 	return map[string]any{"operation": "send", "message": laneSentinel, "offer_id": "offer-1"}
+}
+
+func verifyPayload(harness string) map[string]any {
+	return map[string]any{
+		"operation": "verify", "harness": harness,
+		"pane_pid": nil, "session_id": nil,
+	}
+}
+
+func TestLaneOperationVerifyRequiresHarnessInPaneTree(t *testing.T) {
+	env := &laneEnv{shell: true, set: true, available: true}
+	tmux := &laneFakeTmux{}
+	h := newLaneHandler(t, env, tmux)
+	checked := false
+	h.cfg.Service.HarnessInTree = func(_ context.Context, pid int, harness string) bool {
+		checked = true
+		return pid == 1234 && harness == "codex"
+	}
+	result, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil)
+	if err != nil || result.Output["verified"] != true || result.Output["pane_pid"] != "1234" || result.Output["session_id"] != "$1" || !checked {
+		t.Fatalf("verified result=%+v err=%v checked=%v", result, err, checked)
+	}
+	for _, payload := range []map[string]any{
+		verifyPayload("other"),
+		{"operation": "verify", "harness": "codex", "session_id": "$1"},
+		{"operation": "verify", "harness": "codex", "pane_pid": "1234"},
+	} {
+		_, err := h.Execute(context.Background(), laneJob(payload), nil)
+		if err == nil {
+			t.Fatalf("accepted invalid verification payload: %v", payload)
+		}
+	}
+	h.cfg.Service.HarnessInTree = func(context.Context, int, string) bool { return false }
+	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "harness_mismatch" {
+		t.Fatal("wrong harness process was accepted")
+	}
+	h.cfg.Service.HarnessInTree = nil
+	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "harness_mismatch" {
+		t.Fatal("missing verifier was accepted")
+	}
+	h.cfg.Service.HarnessInTree = func(context.Context, int, string) bool { return true }
+	tmux.changePIDAfterFirstRead = true
+	tmux.pidReads = 0
+	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "binding_mismatch" {
+		t.Fatal("replaced pane was accepted")
+	}
+	if tmux.sent != 0 {
+		t.Fatal("verification typed into the pane")
+	}
 }
 
 func refusalOf(t *testing.T, err error) string {
@@ -142,6 +218,73 @@ func TestLaneOperationCaptureAndSend(t *testing.T) {
 	out, _ := json.Marshal(r.Output)
 	if strings.Contains(string(out), laneSentinel) {
 		t.Fatal("message echoed in the result")
+	}
+}
+
+func TestLaneOperationRefusesChangedPaneBinding(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Job, *laneFakeTmux)
+		reason string
+	}{
+		{"missing pid", func(j *Job, _ *laneFakeTmux) { delete(j.Payload, "pane_pid") }, "invalid_request"},
+		{"missing session", func(j *Job, _ *laneFakeTmux) { delete(j.Payload, "session_id") }, "invalid_request"},
+		{"malformed pid", func(j *Job, _ *laneFakeTmux) { j.Payload["pane_pid"] = "0" }, "invalid_request"},
+		{"malformed session", func(j *Job, _ *laneFakeTmux) { j.Payload["session_id"] = "1" }, "invalid_request"},
+		{"reused pane pid", func(_ *Job, tmux *laneFakeTmux) { tmux.pid = "5678" }, "binding_mismatch"},
+		{"changed tmux session", func(_ *Job, tmux *laneFakeTmux) { tmux.session = "$2" }, "binding_mismatch"},
+	}
+	for _, tc := range cases {
+		for _, operation := range []map[string]any{capturePayload(), sendPayload()} {
+			t.Run(tc.name+"/"+operation["operation"].(string), func(t *testing.T) {
+				tmux := &laneFakeTmux{}
+				job := laneJob(operation)
+				tc.mutate(job, tmux)
+				h := newLaneHandler(t, &laneEnv{shell: true, set: true, available: true}, tmux)
+				result, err := h.Execute(context.Background(), job, nil)
+				if operation["operation"] == "send" {
+					if err != nil || result == nil || result.Output["status"] != "rejected" || result.Output["reason"] != tc.reason {
+						t.Fatalf("send %+v %v, want %s", result, err, tc.reason)
+					}
+				} else if got := refusalOf(t, err); got != tc.reason {
+					t.Fatalf("capture refusal %s, want %s", got, tc.reason)
+				}
+				for _, call := range tmux.calls {
+					if call[0] == "capture-pane" || call[0] == "load-buffer" || call[0] == "paste-buffer" || call[0] == "send-keys" {
+						t.Fatalf("binding refusal touched pane content or input: %v", tmux.calls)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestLaneOperationRechecksBindingImmediatelyBeforePaste(t *testing.T) {
+	tmux := &laneFakeTmux{changePIDAfterFirstRead: true}
+	h := newLaneHandler(t, &laneEnv{shell: true, set: true, available: true}, tmux)
+	result, err := h.Execute(context.Background(), laneJob(sendPayload()), nil)
+	if err != nil || result == nil || result.Output["status"] != "rejected" || result.Output["reason"] != "binding_mismatch" {
+		t.Fatalf("send %+v %v", result, err)
+	}
+	if tmux.pidReads < 2 {
+		t.Fatalf("binding checked %d times, want initial and pre-paste checks", tmux.pidReads)
+	}
+	for _, call := range tmux.calls {
+		if call[0] == "paste-buffer" || call[0] == "send-keys" {
+			t.Fatalf("changed binding reached pane input: %v", tmux.calls)
+		}
+	}
+}
+
+func TestLaneOperationRechecksBindingAfterFinalPreflight(t *testing.T) {
+	tmux := &laneFakeTmux{changePIDOnFinalCapture: true}
+	h := newLaneHandler(t, &laneEnv{shell: true, set: true, available: true}, tmux)
+	result, err := h.Execute(context.Background(), laneJob(sendPayload()), nil)
+	if err != nil || result == nil || result.Output["status"] != "submission_unknown" {
+		t.Fatalf("send %+v %v", result, err)
+	}
+	if tmux.sent != 0 {
+		t.Fatal("Enter was sent after the pane PID changed during final preflight")
 	}
 }
 
