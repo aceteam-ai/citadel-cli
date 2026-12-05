@@ -5,6 +5,8 @@ package laneop
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -20,9 +22,15 @@ const bindSocketName = "bind.sock"
 const bindLockName = "bind.lock"
 
 type BindSocketReply struct {
-	Ticket string `json:"ticket"`
-	Label  string `json:"label"`
+	Ticket string `json:"ticket,omitempty"`
+	Label  string `json:"label,omitempty"`
+	// Error is one fixed refusal code, never free text.
+	Error string `json:"error,omitempty"`
 }
+
+// ErrBindPIDFDUnsupported is the refusal returned when the kernel cannot prove
+// which process connected to the bind socket.
+var ErrBindPIDFDUnsupported = fmt.Errorf("%w: this kernel cannot identify the connecting process (SO_PEERPIDFD, Linux 6.5 or newer); lane binding is refused", ErrBindTicket)
 
 func bindSocketDir(dir string) string { return filepath.Join(dir, "lane-bind") }
 
@@ -38,22 +46,40 @@ func ownedPrivateDir(dir string) bool {
 	return ok && stat.Uid == uint32(os.Getuid()) && os.Getuid() != 0
 }
 
-func bindPeer(conn *net.UnixConn) (int, int, bool) {
+// errPeerPIDFDUnsupported means the kernel cannot hand out a pidfd for the
+// socket peer. Without one a numeric PID cannot be tied to the connecting
+// process, so the bind is refused rather than guessed.
+var errPeerPIDFDUnsupported = errors.New("socket peer pidfd unsupported")
+
+// replyPeerPIDFDUnsupported is the only refusal code the socket reports.
+const replyPeerPIDFDUnsupported = "peer_pidfd_unsupported"
+
+// peerPIDFDOption reads SO_PEERPIDFD. Tests replace it to model older kernels.
+var peerPIDFDOption = func(fd int) (int, error) {
+	return unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+}
+
+// bindPeer reads the connecting process's credentials. With wantPIDFD it also
+// returns a pidfd for that exact process, or errPeerPIDFDUnsupported when the
+// kernel cannot provide one. Without it the returned pidfd is -1.
+func bindPeer(conn *net.UnixConn, wantPIDFD bool) (int, int, error) {
 	raw, err := conn.SyscallConn()
 	if err != nil {
-		return 0, -1, false
+		return 0, -1, ErrBindTicket
 	}
 	var cred *unix.Ucred
 	var inspectErr error
 	pidfd := -1
 	if raw.Control(func(fd uintptr) {
 		cred, inspectErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-		if inspectErr != nil || cred == nil || cred.Uid != uint32(os.Getuid()) || cred.Pid <= 0 {
+		if inspectErr != nil || cred == nil || cred.Uid != uint32(os.Getuid()) || cred.Pid <= 0 || !wantPIDFD {
 			return
 		}
-		pidfd, inspectErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+		pidfd, inspectErr = peerPIDFDOption(int(fd))
 		if inspectErr == unix.ENOPROTOOPT || inspectErr == unix.EOPNOTSUPP || inspectErr == unix.EINVAL {
-			pidfd, inspectErr = -1, nil // Older kernels retain the start-time checks.
+			pidfd, inspectErr = -1, errPeerPIDFDUnsupported
+		} else if inspectErr == nil && pidfd < 0 {
+			inspectErr = errPeerPIDFDUnsupported
 		} else if inspectErr == nil {
 			unix.CloseOnExec(pidfd)
 		}
@@ -61,13 +87,22 @@ func bindPeer(conn *net.UnixConn) (int, int, bool) {
 		if pidfd >= 0 {
 			_ = unix.Close(pidfd)
 		}
-		return 0, -1, false
+		if errors.Is(inspectErr, errPeerPIDFDUnsupported) {
+			return 0, -1, errPeerPIDFDUnsupported
+		}
+		return 0, -1, ErrBindTicket
 	}
-	return int(cred.Pid), pidfd, true
+	return int(cred.Pid), pidfd, nil
 }
 
-func peerPIDFDAlive(pidfd int) bool {
-	return pidfd < 0 || unix.PidfdSendSignal(pidfd, 0, nil, 0) == nil
+// peerAlive is true only while the exact process behind the pidfd still runs.
+// A missing pidfd is never treated as alive, and a zombie no longer counts.
+func peerAlive(pidfd, pid int) bool {
+	if pidfd < 0 || unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
+		return false
+	}
+	state, ok := procStateAt(pid)
+	return ok && state != 'Z' && state != 'X'
 }
 
 // ServeBindTickets only serves a peer whose process tree proves one harness
@@ -152,14 +187,17 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 
 func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, prove func(context.Context, int) (BindFacts, error)) {
 	defer conn.Close()
-	peerPID, pidfd, ok := bindPeer(conn)
-	if !ok {
+	peerPID, pidfd, err := bindPeer(conn, true)
+	if err != nil {
+		if errors.Is(err, errPeerPIDFDUnsupported) {
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_ = json.NewEncoder(conn).Encode(BindSocketReply{Error: replyPeerPIDFDUnsupported})
+		}
 		return
 	}
-	if pidfd >= 0 {
-		defer unix.Close(pidfd)
-	}
-	if !peerPIDFDAlive(pidfd) {
+	defer unix.Close(pidfd)
+	alive := func() bool { return peerAlive(pidfd, peerPID) }
+	if !alive() {
 		return
 	}
 	peerIdentity, ok := procIdentityAt(peerPID)
@@ -169,13 +207,13 @@ func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, 
 	proofCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	facts, err := prove(proofCtx, peerPID)
 	cancel()
-	if err != nil || !peerPIDFDAlive(pidfd) {
+	if err != nil || !alive() {
 		return
 	}
 	var connected atomic.Bool
 	connected.Store(true)
-	ticket, err := store.Issue(facts, func() bool { return connected.Load() && peerPIDFDAlive(pidfd) }, func(ctx context.Context) bool {
-		if !peerPIDFDAlive(pidfd) {
+	ticket, err := store.Issue(facts, func() bool { return connected.Load() && alive() }, func(ctx context.Context) bool {
+		if !alive() {
 			return false
 		}
 		currentPeer, live := procIdentityAt(peerPID)
@@ -183,7 +221,7 @@ func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, 
 			return false
 		}
 		current, proofErr := prove(ctx, peerPID)
-		return proofErr == nil && current == facts && peerPIDFDAlive(pidfd)
+		return proofErr == nil && current == facts && alive()
 	})
 	if err != nil {
 		return
@@ -223,17 +261,21 @@ func DialBindTicket(ctx context.Context, dir string) (BindSocketReply, io.Closer
 		_ = conn.Close()
 		return BindSocketReply{}, nil, ErrBindTicket
 	}
-	_, pidfd, ok := bindPeer(peer)
-	if pidfd >= 0 {
-		_ = unix.Close(pidfd)
-	}
-	if !ok {
+	if _, _, err := bindPeer(peer, false); err != nil {
 		_ = conn.Close()
 		return BindSocketReply{}, nil, ErrBindTicket
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var reply BindSocketReply
-	if json.NewDecoder(io.LimitReader(conn, 512)).Decode(&reply) != nil ||
+	if json.NewDecoder(io.LimitReader(conn, 512)).Decode(&reply) != nil {
+		_ = conn.Close()
+		return BindSocketReply{}, nil, ErrBindTicket
+	}
+	if reply.Error == replyPeerPIDFDUnsupported {
+		_ = conn.Close()
+		return BindSocketReply{}, nil, ErrBindPIDFDUnsupported
+	}
+	if reply.Error != "" ||
 		!LanePattern.MatchString(reply.Label) || len(reply.Ticket) != 32 {
 		_ = conn.Close()
 		return BindSocketReply{}, nil, ErrBindTicket

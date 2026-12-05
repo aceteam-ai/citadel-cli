@@ -31,6 +31,9 @@ func newLaneBindCommand() *cobra.Command {
 				return errLaneBind
 			}
 			reply, connection, err := laneop.DialBindTicket(cmd.Context(), nodePermissionsDir())
+			if errors.Is(err, laneop.ErrBindPIDFDUnsupported) {
+				return fmt.Errorf("%w: %v", errLaneBind, err)
+			}
 			if err != nil {
 				return errLaneBind
 			}

@@ -8,9 +8,12 @@ import (
 )
 
 type BindSocketReply struct {
-	Ticket string `json:"ticket"`
-	Label  string `json:"label"`
+	Ticket string `json:"ticket,omitempty"`
+	Label  string `json:"label,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
+
+var ErrBindPIDFDUnsupported = ErrBindTicket
 
 func BindSocketPath(dir string) string { return "" }
 

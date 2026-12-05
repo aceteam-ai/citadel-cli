@@ -534,3 +534,41 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(raw)
 }
+
+func TestLaneOperationVerifyFollowsLiveShellPermission(t *testing.T) {
+	env := &laneEnv{shell: true, set: true, available: true}
+	h := newLaneHandler(t, env, &laneFakeTmux{})
+	h.cfg.Tickets = &laneop.BindTickets{}
+	facts := laneop.BindFacts{
+		Pane: "%7", PanePID: "1234", SessionID: "$1", TmuxServerPID: "800",
+		HarnessType: "codex", HarnessPID: "1235", HarnessStart: "91234", Label: "lane-a",
+	}
+	verify := func(ticket string) *Job {
+		return &Job{ID: "verify-1", Type: JobTypeLaneOperation, Source: "redis-api", SourceQueue: laneQueue,
+			Payload: map[string]any{"operation": "verify", "node_id": "42", "target_node": "42",
+				"ticket": ticket, "expected_label": "lane-a", "timeout_ms": "28000"}}
+	}
+	// Permission revoked after the handler was selected and before verify ran.
+	ticket, err := h.cfg.Tickets.Issue(facts, func() bool { return true }, func(context.Context) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.shell = false
+	result, err := h.Execute(context.Background(), verify(ticket), nil)
+	if result != nil || refusalOf(t, err) != jobs.ReasonShellDisabled {
+		t.Fatalf("verify after shell revocation: result=%+v err=%v", result, err)
+	}
+	// Revoked while the ticket was being rechecked: no facts are returned.
+	env.shell = true
+	ticket, err = h.cfg.Tickets.Issue(facts, func() bool { return true }, func(context.Context) bool {
+		env.shell = false
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = h.Execute(context.Background(), verify(ticket), nil)
+	if result != nil || refusalOf(t, err) != jobs.ReasonShellDisabled {
+		t.Fatalf("verify revoked during recheck: result=%+v err=%v", result, err)
+	}
+}

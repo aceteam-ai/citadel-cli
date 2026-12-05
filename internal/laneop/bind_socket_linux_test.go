@@ -4,6 +4,7 @@ package laneop
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"testing"
@@ -33,15 +34,19 @@ func TestBindPeerUsesLivePIDFDWhenAvailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	pid, pidfd, ok := bindPeer(server)
-	if !ok || pid != os.Getpid() {
-		t.Fatalf("peer pid=%d ok=%v", pid, ok)
+	pid, pidfd, err := bindPeer(server, true)
+	if errors.Is(err, errPeerPIDFDUnsupported) {
+		t.Skip("kernel has no SO_PEERPIDFD")
 	}
-	if pidfd >= 0 {
-		if !peerPIDFDAlive(pidfd) {
-			t.Fatal("live peer pidfd refused")
-		}
-		_ = unix.Close(pidfd)
+	if err != nil || pid != os.Getpid() || pidfd < 0 {
+		t.Fatalf("peer pid=%d pidfd=%d err=%v", pid, pidfd, err)
+	}
+	defer unix.Close(pidfd)
+	if !peerAlive(pidfd, pid) {
+		t.Fatal("live peer pidfd refused")
+	}
+	if peerAlive(-1, pid) {
+		t.Fatal("a missing pidfd was treated as a live peer")
 	}
 }
 
@@ -49,6 +54,7 @@ func TestBindSocketHoldsOneUseTicketUntilClientCloses(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("the local bind socket refuses root")
 	}
+	requirePeerPIDFD(t)
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)

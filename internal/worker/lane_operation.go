@@ -112,6 +112,12 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		if h.cfg.Tickets == nil {
 			return nil, laneRefusal("capability_unavailable")
 		}
+		// Verification discloses process facts, so it follows the live shell
+		// permission even though a local proof ticket needs no passcode. The
+		// permission is read again after the ticket is consumed.
+		if !h.cfg.Gate.IsEnabled() {
+			return nil, jobs.WorkflowShellRefusal(jobs.ReasonShellDisabled)
+		}
 		for key := range job.Payload {
 			if !laneVerifyKeys[key] {
 				return nil, laneRefusal("invalid_request")
@@ -153,6 +159,9 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 					return nil, laneRefusal("invalid_request")
 				}
 			}
+		}
+		if !h.cfg.Gate.IsEnabled() {
+			return nil, jobs.WorkflowShellRefusal(jobs.ReasonShellDisabled)
 		}
 		return &JobResult{Status: JobStatusSuccess, Output: output}, nil
 	}

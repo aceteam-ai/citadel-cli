@@ -40,6 +40,23 @@ func parseProcIdentity(raw []byte) (procIdentity, bool) {
 	return procIdentity{parent: parent, start: fields[19]}, true
 }
 
+// procStateAt returns the scheduler state letter from /proc/<pid>/stat.
+func procStateAt(pid int) (byte, bool) {
+	raw, ok := readBoundedFile("/proc/"+strconv.Itoa(pid)+"/stat", maxProcStatBytes)
+	if !ok {
+		return 0, false
+	}
+	return parseProcState(raw)
+}
+
+func parseProcState(raw []byte) (byte, bool) {
+	end := strings.LastIndexByte(string(raw), ')')
+	if end < 0 || end+2 >= len(raw) {
+		return 0, false
+	}
+	return raw[end+2], true
+}
+
 func readBoundedFile(path string, limit int) ([]byte, bool) {
 	f, err := os.Open(path)
 	if err != nil {
