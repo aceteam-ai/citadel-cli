@@ -2,6 +2,8 @@ package localmodels
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 )
 
@@ -39,8 +42,11 @@ func installEngine(ctx context.Context, root, variant string, assets []EngineAss
 	if len(assets) == 0 || variant == "" || strings.ContainsAny(variant, `/\:`) {
 		return "", fmt.Errorf("invalid engine variant")
 	}
-	if err := os.MkdirAll(root, 0700); err != nil {
-		return "", fmt.Errorf("create engine directory: %w", err)
+	if !filepath.IsAbs(root) {
+		return "", fmt.Errorf("engine directory must be absolute")
+	}
+	if err := platform.EnsurePrivateDir(root); err != nil {
+		return "", fmt.Errorf("secure engine directory: %w", err)
 	}
 	lock, err := worklock.AcquireFile(filepath.Join(root, ".install.lock"), EngineBuild, nil)
 	if err != nil {
@@ -53,7 +59,7 @@ func installEngine(ctx context.Context, root, variant string, assets []EngineAss
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("inspect existing engine: %w", err)
 	}
-	stage, err := os.MkdirTemp(root, ".stage-")
+	stage, err := privateEngineStage(root)
 	if err != nil {
 		return "", fmt.Errorf("stage engine: %w", err)
 	}
@@ -64,7 +70,7 @@ func installEngine(ctx context.Context, root, variant string, assets []EngineAss
 		}
 	}()
 	bin := filepath.Join(stage, "bin")
-	if err := os.Mkdir(bin, 0700); err != nil {
+	if err := platform.EnsurePrivateDir(bin); err != nil {
 		return "", fmt.Errorf("stage engine binaries: %w", err)
 	}
 	for _, asset := range assets {
@@ -73,6 +79,11 @@ func installEngine(ctx context.Context, root, variant string, assets []EngineAss
 			return "", fmt.Errorf("stage engine archive: %w", err)
 		}
 		archivePath := archive.Name()
+		if err := platform.SecurePrivateFile(archivePath); err != nil {
+			_ = archive.Close()
+			_ = os.Remove(archivePath)
+			return "", fmt.Errorf("secure engine archive: %w", err)
+		}
 		if err = download(ctx, asset, archive); err == nil {
 			err = archive.Sync()
 		}
@@ -114,6 +125,26 @@ func installEngine(ctx context.Context, root, variant string, assets []EngineAss
 	}
 	published = true
 	return filepath.Join(final, "bin", "llama-server.exe"), nil
+}
+
+// The private root makes choosing a fresh random child safe from another
+// account. EnsurePrivateDir creates it with a protected ACL before any archive
+// bytes are written, which MkdirTemp alone cannot guarantee on Windows.
+func privateEngineStage(root string) (string, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	stage := filepath.Join(root, ".stage-"+hex.EncodeToString(nonce[:]))
+	if _, err := os.Lstat(stage); err == nil {
+		return "", fmt.Errorf("engine staging directory already exists")
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := platform.EnsurePrivateDir(stage); err != nil {
+		return "", err
+	}
+	return stage, nil
 }
 
 func smokeWindowsEngine(ctx context.Context, server, variant string) error {

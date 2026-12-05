@@ -36,7 +36,13 @@ var localModelsEngineInstallCmd = &cobra.Command{
 		if variant == "auto" {
 			variant = localmodels.SelectWindowsEngineVariant(localmodels.ProbeWindowsGPU(cmd.Context()))
 		}
-		root := filepath.Join(platform.ConfigDir(), "engines", "llama.cpp")
+		root, err := localEngineRoot(platform.ConfigDir())
+		if err != nil {
+			return err
+		}
+		if err := prepareLocalEngineParent(root); err != nil {
+			return err
+		}
 		server, err := localmodels.InstallWindowsEngine(cmd.Context(), root, variant)
 		if err != nil {
 			return err
@@ -66,33 +72,28 @@ var localModelsRunCmd = &cobra.Command{
 		if variant == "auto" {
 			variant = localmodels.SelectWindowsEngineVariant(localmodels.ProbeWindowsGPU(cmd.Context()))
 		}
-		server := filepath.Join(platform.ConfigDir(), "engines", "llama.cpp",
+		root, err := localEngineRoot(platform.ConfigDir())
+		if err != nil {
+			return err
+		}
+		if err := prepareLocalEngineParent(root); err != nil {
+			return err
+		}
+		if err := platform.ValidatePrivateDir(root); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("verify private engine directory: %w", err)
+		}
+		server := filepath.Join(root,
 			localmodels.EngineBuild+"-"+variant, "bin", "llama-server.exe")
 		serverInfo, err := os.Stat(server)
 		if err != nil || !serverInfo.Mode().IsRegular() {
 			return fmt.Errorf("verified %s engine is not installed; run citadel local models engine install", variant)
 		}
 		stateDir := filepath.Join(localStateDir(), "models")
-		if err := os.MkdirAll(stateDir, 0700); err != nil {
-			return err
-		}
-		key, err := os.CreateTemp(stateDir, "engine-key-")
+		keyPath, err := createLocalEngineKey(stateDir)
 		if err != nil {
 			return err
 		}
-		defer os.Remove(key.Name())
-		var random [32]byte
-		if _, err := rand.Read(random[:]); err != nil {
-			key.Close()
-			return err
-		}
-		if _, err := fmt.Fprintln(key, hex.EncodeToString(random[:])); err != nil {
-			key.Close()
-			return err
-		}
-		if err := key.Close(); err != nil {
-			return err
-		}
+		defer os.Remove(keyPath)
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return err
@@ -103,13 +104,70 @@ var localModelsRunCmd = &cobra.Command{
 		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
-		return localmodels.RunWindowsEngine(ctx, server, model, key.Name(), port, cmd.ErrOrStderr(),
+		return localmodels.RunWindowsEngine(ctx, server, model, keyPath, port, cmd.ErrOrStderr(),
 			func() error {
 				_, err := fmt.Fprintf(cmd.OutOrStdout(),
-					"Local model endpoint: http://127.0.0.1:%d/v1\nAPI key file: %s\nPress Ctrl+C to stop.\n", port, key.Name())
+					"Local model endpoint: http://127.0.0.1:%d/v1\nAPI key file: %s\nPress Ctrl+C to stop.\n", port, keyPath)
 				return err
 			})
 	},
+}
+
+func localEngineRoot(configDir string) (string, error) {
+	if !filepath.IsAbs(configDir) {
+		return "", fmt.Errorf("local engine config directory must be absolute")
+	}
+	return filepath.Join(configDir, "engines", "llama.cpp"), nil
+}
+
+func prepareLocalEngineParent(root string) error {
+	configDir := filepath.Dir(filepath.Dir(root))
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		return fmt.Errorf("create local config directory: %w", err)
+	}
+	if err := platform.ValidateSettingsParent(configDir); err != nil {
+		return fmt.Errorf("verify local config directory: %w", err)
+	}
+	if err := platform.EnsurePrivateDir(filepath.Dir(root)); err != nil {
+		return fmt.Errorf("secure engine parent directory: %w", err)
+	}
+	return nil
+}
+
+func createLocalEngineKey(stateDir string) (string, error) {
+	if !filepath.IsAbs(stateDir) {
+		return "", fmt.Errorf("local model state directory must be absolute")
+	}
+	if err := platform.EnsurePrivateDir(filepath.Dir(stateDir)); err != nil {
+		return "", fmt.Errorf("secure local state directory: %w", err)
+	}
+	if err := platform.EnsurePrivateDir(stateDir); err != nil {
+		return "", fmt.Errorf("secure local model state directory: %w", err)
+	}
+	key, err := os.CreateTemp(stateDir, "engine-key-")
+	if err != nil {
+		return "", err
+	}
+	path := key.Name()
+	cleanup := func(err error) (string, error) {
+		_ = key.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := platform.SecurePrivateFile(path); err != nil {
+		return cleanup(fmt.Errorf("secure local engine key: %w", err))
+	}
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return cleanup(err)
+	}
+	if _, err := fmt.Fprintln(key, hex.EncodeToString(random[:])); err != nil {
+		return cleanup(err)
+	}
+	if err := key.Close(); err != nil {
+		return cleanup(err)
+	}
+	return path, nil
 }
 
 func init() {

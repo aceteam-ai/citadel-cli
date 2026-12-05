@@ -76,3 +76,28 @@ func TestExtractWindowsEngineZIPRejectsDuplicateWindowsNames(t *testing.T) {
 		t.Fatal("expected case-insensitive duplicate refusal")
 	}
 }
+
+func TestExtractWindowsEngineZIPPinnedCPULayoutSkipsLicense(t *testing.T) {
+	archive := fixtureEngineZIP(t, map[string]string{
+		"build/bin/Release/llama-server.exe":    "server",
+		"build/bin/Release/ggml.dll":            "library",
+		"build/bin/Release/LICENSE-LLVM-OpenMP": "license",
+	}, "")
+	dir := t.TempDir()
+	if err := ExtractWindowsEngineZIP(bytes.NewReader(archive), int64(len(archive)), dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"llama-server.exe", "ggml.dll"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("missing %s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "LICENSE-LLVM-OpenMP")); !os.IsNotExist(err) {
+		t.Fatalf("license was extracted: %v", err)
+	}
+
+	onlyLicense := fixtureEngineZIP(t, map[string]string{"LICENSE-LLVM-OpenMP": "license"}, "")
+	if err := ExtractWindowsEngineZIP(bytes.NewReader(onlyLicense), int64(len(onlyLicense)), t.TempDir()); err == nil {
+		t.Fatal("license-only archive was accepted")
+	}
+}
