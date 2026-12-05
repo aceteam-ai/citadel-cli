@@ -1,0 +1,172 @@
+//go:build linux
+
+package laneop
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const bindSocketName = "lane-bind.sock"
+
+type BindSocketReply struct {
+	Ticket string `json:"ticket"`
+	Label  string `json:"label"`
+}
+
+// BindSocketPath lives in the private, node-level configuration directory.
+func BindSocketPath(dir string) string { return filepath.Join(dir, bindSocketName) }
+
+func ownedPrivateDir(dir string) bool {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Getuid()) && os.Getuid() != 0
+}
+
+func bindPeer(conn *net.UnixConn) (int, bool) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return 0, false
+	}
+	var cred *unix.Ucred
+	var inspectErr error
+	if raw.Control(func(fd uintptr) {
+		cred, inspectErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}) != nil || inspectErr != nil || cred == nil || cred.Uid != uint32(os.Getuid()) || cred.Pid <= 0 {
+		return 0, false
+	}
+	return int(cred.Pid), true
+}
+
+// ServeBindTickets only serves a peer whose process tree proves one harness
+// in one tmux pane. The socket connection stays open through MCP verification.
+func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove func(context.Context, int) (BindFacts, error)) error {
+	if !ownedPrivateDir(dir) || store == nil || prove == nil {
+		return ErrBindTicket
+	}
+	path := BindSocketPath(dir)
+	if _, err := os.Lstat(path); err != nil && !os.IsNotExist(err) {
+		return ErrBindTicket
+	} else if err == nil {
+		return ErrBindTicket
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return ErrBindTicket
+	}
+	listener.SetUnlinkOnClose(false)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() && info.Mode()&os.ModeSocket == 0 || os.Chmod(path, 0600) != nil {
+		_ = listener.Close()
+		return ErrBindTicket
+	}
+	defer func() {
+		_ = listener.Close()
+		if current, statErr := os.Lstat(path); statErr == nil && os.SameFile(info, current) {
+			_ = os.Remove(path)
+		}
+	}()
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stop()
+	seats := make(chan struct{}, MaxBindTickets)
+	for {
+		conn, acceptErr := listener.AcceptUnix()
+		if acceptErr != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return ErrBindTicket
+		}
+		select {
+		case seats <- struct{}{}:
+			go func() {
+				defer func() { <-seats }()
+				serveBindPeer(ctx, conn, store, prove)
+			}()
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func serveBindPeer(ctx context.Context, conn *net.UnixConn, store *BindTickets, prove func(context.Context, int) (BindFacts, error)) {
+	defer conn.Close()
+	peerPID, ok := bindPeer(conn)
+	if !ok {
+		return
+	}
+	proofCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	facts, err := prove(proofCtx, peerPID)
+	cancel()
+	if err != nil {
+		return
+	}
+	var connected atomic.Bool
+	connected.Store(true)
+	ticket, err := store.Issue(facts, connected.Load, func(ctx context.Context) bool {
+		current, proofErr := prove(ctx, peerPID)
+		return proofErr == nil && current == facts
+	})
+	if err != nil {
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if json.NewEncoder(conn).Encode(BindSocketReply{Ticket: ticket, Label: facts.Label}) != nil {
+		connected.Store(false)
+		return
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(BindTicketLifetime))
+	var one [1]byte
+	_, _ = conn.Read(one[:])
+	connected.Store(false)
+}
+
+// DialBindTicket keeps the local process connection alive until the caller
+// closes it after the MCP result. The node ID and API URL are never read here.
+func DialBindTicket(ctx context.Context, dir string) (BindSocketReply, io.Closer, error) {
+	if !ownedPrivateDir(dir) {
+		return BindSocketReply{}, nil, ErrBindTicket
+	}
+	path := BindSocketPath(dir)
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 {
+		return BindSocketReply{}, nil, ErrBindTicket
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Getuid()) {
+		return BindSocketReply{}, nil, ErrBindTicket
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
+	if err != nil {
+		return BindSocketReply{}, nil, ErrBindTicket
+	}
+	peer, ok := conn.(*net.UnixConn)
+	if !ok {
+		_ = conn.Close()
+		return BindSocketReply{}, nil, ErrBindTicket
+	}
+	if _, ok := bindPeer(peer); !ok {
+		_ = conn.Close()
+		return BindSocketReply{}, nil, ErrBindTicket
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var reply BindSocketReply
+	if json.NewDecoder(io.LimitReader(conn, 512)).Decode(&reply) != nil ||
+		!LanePattern.MatchString(reply.Label) || len(reply.Ticket) != 32 {
+		_ = conn.Close()
+		return BindSocketReply{}, nil, ErrBindTicket
+	}
+	return reply, conn, nil
+}

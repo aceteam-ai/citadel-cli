@@ -12,6 +12,8 @@ import (
 // a missing one leaves the type unadvertised and every job refused.
 type LaneOperationConfig struct {
 	OrgID, NodeID string
+	// Tickets are issued over the node-local socket after process proof.
+	Tickets *laneop.BindTickets
 	// Gate is the live shell permission plus node passcode, the same gate
 	// SHELL_COMMAND uses. Enabled, State and Throttle must all be set.
 	Gate    jobs.ShellGate
@@ -71,6 +73,15 @@ var laneWireKeys = map[string]bool{
 	"harness":   true,
 	"max_bytes": true, "message": true, "offer_id": true, jobs.ShellPasscodePayloadKey: true,
 	"target_node": true, "timeout_ms": true, "rayId": true,
+	"tmux_server_pid": true, "harness_pid": true, "harness_start": true, "harness_type": true,
+}
+
+var laneVerifyKeys = map[string]bool{
+	"operation": true, "ticket": true, "expected_label": true, "node_id": true,
+	"target_node": true, "timeout_ms": true, "rayId": true,
+	"incumbent_pane": true, "incumbent_pane_pid": true, "incumbent_session_id": true,
+	"incumbent_tmux_server_pid": true, "incumbent_harness_pid": true,
+	"incumbent_harness_start": true,
 }
 
 func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWriter) (*JobResult, error) {
@@ -97,6 +108,32 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		return nil, laneRefusal("node_mismatch")
 	}
 	operation, _ := str("operation")
+	if operation == "verify" {
+		if h.cfg.Tickets == nil {
+			return nil, laneRefusal("capability_unavailable")
+		}
+		for key := range job.Payload {
+			if !laneVerifyKeys[key] {
+				return nil, laneRefusal("invalid_request")
+			}
+			if len(key) >= len("incumbent_") && key[:len("incumbent_")] == "incumbent_" {
+				// A previous binding needs a separate live-process proof.
+				return nil, laneRefusal("lane_live_elsewhere")
+			}
+		}
+		icket, okTicket := str("ticket")
+		label, okLabel := str("expected_label")
+		if !okTicket || !okLabel || !laneop.LanePattern.MatchString(label) {
+			return nil, laneRefusal("invalid_request")
+		}
+		facts, err := h.cfg.Tickets.Consume(ctx, ticket, label)
+		if err != nil {
+			return nil, laneRefusal("binding_ticket_invalid")
+		}
+		return &JobResult{Status: JobStatusSuccess, Output: map[string]any{
+			"status": "verified", "facts": facts,
+		}}, nil
+	}
 	passcode, _ := str(jobs.ShellPasscodePayloadKey)
 	rejectSend := func(reason string) (*JobResult, error) {
 		offer, _ := str("offer_id")
@@ -127,31 +164,13 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 	panePID, _ := str("pane_pid")
 	sessionID, _ := str("session_id")
 	if !laneop.LanePattern.MatchString(lane) || !laneop.PanePattern.MatchString(pane) || !validLease(lease) ||
-		(operation != "verify" && !laneop.ValidPaneBinding(panePID, sessionID)) {
+		!laneop.ValidPaneBinding(panePID, sessionID) {
 		if operation == "send" {
 			return rejectSend("invalid_request")
 		}
 		return nil, laneRefusal("invalid_request")
 	}
 	switch operation {
-	case "verify":
-		harness, _ := str("harness")
-		for _, key := range []string{"pane_pid", "session_id", "max_bytes", "message", "offer_id"} {
-			if _, present := job.Payload[key]; present {
-				return nil, laneRefusal("invalid_request")
-			}
-		}
-		proof, err := h.cfg.Service.VerifyBinding(ctx, pane, harness)
-		if err != nil {
-			reason := "harness_mismatch"
-			if refusal, ok := err.(*laneop.Refusal); ok {
-				reason = refusal.Reason
-			}
-			return nil, laneRefusal(reason)
-		}
-		return &JobResult{Status: JobStatusSuccess, Output: map[string]any{
-			"verified": true, "pane_pid": proof.PanePID, "session_id": proof.SessionID,
-		}}, nil
 	case "capture":
 		if _, present := job.Payload["harness"]; present {
 			return nil, laneRefusal("invalid_request")

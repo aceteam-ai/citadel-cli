@@ -41,6 +41,8 @@ type nodeJobHandlerOpts struct {
 	// LaneExec is an optional tmux seam for tests. Production leaves it nil
 	// and LANE_OPERATION resolves tmux lazily, once.
 	LaneExec laneop.Exec
+	// BindTickets are shared with this process's private local bind socket.
+	BindTickets *laneop.BindTickets
 	// WorkspaceDir is the sandbox root for file-operation handlers.
 	WorkspaceDir string
 	// ConfigDir is the citadel.yaml manifest directory (enables service handlers).
@@ -448,10 +450,23 @@ func newLaneOperationHandler(opts nodeJobHandlerOpts) *worker.LaneOperationHandl
 	}
 	return worker.NewLaneOperationHandler(worker.LaneOperationConfig{
 		OrgID: opts.OrgID, NodeID: opts.NodeID,
+		Tickets:   opts.BindTickets,
 		Gate:      jobs.ShellGate{Enabled: opts.ShellEnabled, State: opts.ShellPasscodeState, Throttle: opts.PasscodeThrottle},
 		Service:   service,
 		Available: available,
 	})
+}
+
+func startNodeLaneBindSocket(ctx context.Context, opts nodeJobHandlerOpts) {
+	if opts.BindTickets == nil || opts.PermissionsDir == "" || opts.LaneExec != nil {
+		return
+	}
+	prove := laneop.NewBindProver(nativeLaneExec())
+	go func() {
+		if err := laneop.ServeBindTickets(ctx, opts.PermissionsDir, opts.BindTickets, prove); err != nil && opts.HandlerLog != nil {
+			opts.HandlerLog("local lane bind socket unavailable: %v", err)
+		}
+	}()
 }
 
 // nativeTmuxSessions performs TMUX_SESSION actions against the node's tmux. It
