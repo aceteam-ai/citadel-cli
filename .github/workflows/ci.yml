@@ -300,6 +300,11 @@ jobs:
       - name: Local co-browse service, owner lock, viewer and audit log
         run: go test ./internal/localcobrowse/... ./internal/localviewer/ ./internal/localaudit/ -count=1
 
+      - name: Local model engine manager and foreground runner
+        run: |
+          go test ./internal/localmodels/ -count=1
+          go test ./cmd/ -count=1 -run '^TestLocalModels'
+
       # Saved logins (aceteam#13503 S7): the profile store, its cross-process
       # LockFileEx lock and the #820 at-rest refusal.
       - name: Saved-logins profile store and at-rest passphrase
