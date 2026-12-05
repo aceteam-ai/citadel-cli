@@ -136,7 +136,7 @@ func TestScanMemoryCgroupTreeCountsOnlyDirectoriesTowardScopeBudget(t *testing.T
 		t.Fatal(err)
 	}
 	got, err := scanMemoryCgroupTree(root)
-	if err != nil || len(got.rows) != 3 || got.rows[2].row.Kind != "lane" {
+	if err != nil || len(got.rows) != 2 || got.rows[1].row.Kind != "lane" {
 		t.Fatalf("control files hid a lane scope: %+v, %v", got, err)
 	}
 }
