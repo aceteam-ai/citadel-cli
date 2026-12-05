@@ -113,6 +113,35 @@ func TestFileReadBytes_MaxBytesAllowsWithinCap(t *testing.T) {
 	}
 }
 
+func TestFileReadBytes_HonorsLowerHardCap(t *testing.T) {
+	ws := setupWorkspace(t)
+	small := writeTestFile(t, ws, "small.bin", strings.Repeat("A", 8))
+	h := NewFileReadBytesHandler(ws)
+	h.MaxBytes = 8
+
+	out, err := h.Execute(JobContext{}, makeJob(map[string]string{"path": small}))
+	if err != nil {
+		t.Fatalf("read within lower cap: %v", err)
+	}
+	var result fileReadBytesResult
+	if err := json.Unmarshal(out, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Size != 8 {
+		t.Fatalf("size = %d, want 8", result.Size)
+	}
+
+	big := writeTestFile(t, ws, "big.bin", strings.Repeat("A", 9))
+	if _, err := h.Execute(JobContext{}, makeJob(map[string]string{"path": big})); err == nil {
+		t.Fatal("file above lower hard cap was accepted")
+	}
+	if _, err := h.Execute(JobContext{}, makeJob(map[string]string{
+		"path": big, "max_bytes": "9",
+	})); err == nil {
+		t.Fatal("payload max_bytes raised the lower hard cap")
+	}
+}
+
 func TestFileReadBytes_RangeRoundTrip(t *testing.T) {
 	ws := setupWorkspace(t)
 	raw := []byte("0123456789abcdef")
