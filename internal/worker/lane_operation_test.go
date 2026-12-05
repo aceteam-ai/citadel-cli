@@ -129,6 +129,51 @@ func sendPayload() map[string]any {
 	return map[string]any{"operation": "send", "message": laneSentinel, "offer_id": "offer-1"}
 }
 
+func verifyPayload(harness string) map[string]any {
+	return map[string]any{
+		"operation": "verify", "harness": harness,
+		"pane_pid": nil, "session_id": nil,
+	}
+}
+
+func TestLaneOperationVerifyRequiresHarnessInPaneTree(t *testing.T) {
+	env := &laneEnv{shell: true, set: true, available: true}
+	tmux := &laneFakeTmux{}
+	h := newLaneHandler(t, env, tmux)
+	checked := false
+	h.cfg.Service.HarnessInTree = func(_ context.Context, pid int, harness string) bool {
+		checked = true
+		return pid == 1234 && harness == "codex"
+	}
+	result, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil)
+	if err != nil || result.Output["verified"] != true || result.Output["pane_pid"] != "1234" || result.Output["session_id"] != "$1" || !checked {
+		t.Fatalf("verified result=%+v err=%v checked=%v", result, err, checked)
+	}
+	for _, payload := range []map[string]any{
+		verifyPayload("other"),
+		{"operation": "verify", "harness": "codex", "session_id": "$1"},
+		{"operation": "verify", "harness": "codex", "pane_pid": "1234"},
+	} {
+		_, err := h.Execute(context.Background(), laneJob(payload), nil)
+		if err == nil {
+			t.Fatalf("accepted invalid verification payload: %v", payload)
+		}
+	}
+	h.cfg.Service.HarnessInTree = func(context.Context, int, string) bool { return false }
+	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "harness_mismatch" {
+		t.Fatal("wrong harness process was accepted")
+	}
+	h.cfg.Service.HarnessInTree = func(context.Context, int, string) bool { return true }
+	tmux.changePIDAfterFirstRead = true
+	tmux.pidReads = 0
+	if _, err := h.Execute(context.Background(), laneJob(verifyPayload("codex")), nil); refusalOf(t, err) != "binding_mismatch" {
+		t.Fatal("replaced pane was accepted")
+	}
+	if tmux.sent != 0 {
+		t.Fatal("verification typed into the pane")
+	}
+}
+
 func refusalOf(t *testing.T, err error) string {
 	t.Helper()
 	var refusal *jobs.ShellRefusal

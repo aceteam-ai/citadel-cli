@@ -68,14 +68,61 @@ func (r *Refusal) Error() string { return "lane operation refused: " + r.Reason 
 type Service struct {
 	Exec   Exec
 	Ledger *Ledger
-	Now    func() time.Time
-	Settle time.Duration
-	Sleep  func(context.Context, time.Duration) error
+	// HarnessInTree verifies that a live harness process descends from the
+	// pane's process. Production uses the operating system process table.
+	HarnessInTree func(context.Context, int, string) bool
+	Now           func() time.Time
+	Settle        time.Duration
+	Sleep         func(context.Context, time.Duration) error
 	// Audit receives one line per send: lane, pane, offer and outcome only.
 	Audit func(format string, args ...any)
 	// sendMu serializes callers of this Service. A separate OS pane lock below
 	// also covers other worker processes sharing this user's tmux server.
 	sendMu sync.Mutex
+}
+
+// BindingProof is returned only after the node verifies the live pane and
+// finds the declared harness in its process tree.
+type BindingProof struct {
+	PanePID   string
+	SessionID string
+}
+
+// VerifyBinding derives the durable pane identity from tmux. The caller may
+// choose a pane id but cannot supply the PID or session identity stored by the
+// server. A second tmux read fences pane replacement during the process scan.
+func (s *Service) VerifyBinding(ctx context.Context, paneID, harness string) (BindingProof, error) {
+	if harness != "codex" && harness != "claude-code" {
+		return BindingProof{}, &Refusal{Reason: "invalid_harness"}
+	}
+	p, err := s.resolvePane(ctx, paneID)
+	if err != nil {
+		return BindingProof{}, err
+	}
+	raw, err := s.Exec(ctx, nil, "display-message", "-p", "-t", p.id, "#{pane_pid}")
+	if err != nil {
+		return BindingProof{}, &Refusal{Reason: ReasonPaneNotFound}
+	}
+	pidText := strings.TrimSuffix(string(raw), "\n")
+	if !panePIDExpr.MatchString(pidText) || p.dead {
+		return BindingProof{}, &Refusal{Reason: ReasonPaneNotFound}
+	}
+	pid, err := strconv.Atoi(pidText)
+	if err != nil {
+		return BindingProof{}, &Refusal{Reason: ReasonPaneNotFound}
+	}
+	checker := s.HarnessInTree
+	if checker == nil {
+		checker = harnessInPaneTree
+	}
+	if !checker(ctx, pid, harness) {
+		return BindingProof{}, &Refusal{Reason: "harness_mismatch"}
+	}
+	again, err := s.resolvePane(ctx, paneID)
+	if err != nil || again.session != p.session || !s.matchesBinding(ctx, again, pidText, p.session) {
+		return BindingProof{}, &Refusal{Reason: "binding_mismatch"}
+	}
+	return BindingProof{PanePID: pidText, SessionID: p.session}, nil
 }
 
 func (s *Service) now() time.Time {
