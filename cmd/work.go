@@ -32,6 +32,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
 	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/laneop"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
@@ -1391,7 +1392,6 @@ func runWork(cmd *cobra.Command, args []string) {
 				"node-targeted jobs will fall back to the shared org stream")
 		}
 	}
-
 	// Log the final registration outcome for post-mortem diagnosis (issue #246).
 	if role == config.WorkerRoleControl && headscaleNodeID != controlNodeID {
 		fmt.Fprintln(os.Stderr, "Error: control worker identity changed during startup; restart to select the current per-node stream")
@@ -2958,6 +2958,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		WorkspaceDir:   wsDir,
 		ConfigDir:      workConfigDir,
 		PermissionsDir: nodePermissionsDir(),
+		BindTickets:    &laneop.BindTickets{},
 		IndexesDir:     jobs.IndexesDirFor(network.GetNodeConfigDir()),
 		// Injected here (never resolved inside internal/worker) so a worker test
 		// never signs with this box's real node identity.
@@ -2983,6 +2984,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		InstanceEnabled:           instanceProvisioningEnabled(workConfigDir),
 	}
 	handlers, swapMgr := buildNodeJobHandlers(nodeJobOpts)
+	startNodeLaneBindSocket(ctx, nodeJobOpts)
 	// Published via atomic.Store, not a plain assignment: status-publisher
 	// goroutines started earlier in this function may already be calling
 	// swapStatsFn's nodeSwapManager.Load() concurrently with this write
