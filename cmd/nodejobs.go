@@ -444,7 +444,9 @@ func newLaneOperationHandler(opts nodeJobHandlerOpts) *worker.LaneOperationHandl
 		run = nativeLaneExec()
 	}
 	available := sync.OnceValue(func() bool { return laneop.Available(context.Background(), run) })
-	service := &laneop.Service{Exec: run, Settle: laneop.DefaultSettle, Audit: opts.HandlerLog, HarnessInTree: laneop.NewHarnessVerifier()}
+	service := &laneop.Service{Exec: run, Settle: laneop.DefaultSettle, Audit: opts.HandlerLog,
+		HarnessInTree: laneop.NewHarnessVerifier(), BoundProcess: laneop.NewBoundProcessRechecker(run),
+		IncumbentDead: laneop.NewIncumbentDead()}
 	if ledger := laneop.NewLedger(opts.PermissionsDir); ledger != nil {
 		service.Ledger = ledger
 	}

@@ -110,6 +110,10 @@ func newLaneHandler(t *testing.T, env *laneEnv, tmux *laneFakeTmux) *LaneOperati
 		},
 		Service: &laneop.Service{
 			Exec: tmux.exec, Ledger: laneop.NewLedger(t.TempDir()),
+			BoundProcess: func(_ context.Context, panePID string, identity laneop.BoundIdentity) bool {
+				return panePID == "1234" && identity.TmuxServerPID == "800" &&
+					identity.HarnessPID == "1235" && identity.HarnessStart == "91234"
+			},
 			Sleep: func(context.Context, time.Duration) error { return nil },
 		},
 		Available: func() bool { return env.available },
@@ -119,7 +123,9 @@ func newLaneHandler(t *testing.T, env *laneEnv, tmux *laneFakeTmux) *LaneOperati
 func laneJob(payload map[string]any) *Job {
 	// Exactly what aceteam's LaneJobEnvelope.to_wire() plus _dispatch_file_job
 	// put on the stream: every value a string, target_node and timeout_ms added.
-	base := map[string]any{"lane": "lane-a", "lease_id": "lease-1", "node_id": "42", "pane": "%7", "pane_pid": "1234", "session_id": "$1", "target_node": "42", "timeout_ms": "28000", "passcode": lanePasscode}
+	base := map[string]any{"lane": "lane-a", "lease_id": "lease-1", "node_id": "42", "pane": "%7", "pane_pid": "1234", "session_id": "$1",
+		"tmux_server_pid": "800", "harness_pid": "1235", "harness_start": "91234",
+		"target_node": "42", "timeout_ms": "28000", "passcode": lanePasscode}
 	for k, v := range payload {
 		if v == nil {
 			delete(base, k)
@@ -180,8 +186,28 @@ func TestLaneOperationVerifyConsumesLocalProofWithoutPasscode(t *testing.T) {
 	}
 	job := verify(issue())
 	job.Payload["incumbent_harness_start"] = "91234"
-	if _, err := h.Execute(context.Background(), job, nil); refusalOf(t, err) != "lane_live_elsewhere" {
-		t.Fatal("incumbent without liveness proof accepted")
+	if _, err := h.Execute(context.Background(), job, nil); refusalOf(t, err) != "invalid_request" {
+		t.Fatal("partial incumbent accepted")
+	}
+	incumbent := func(ticket string) *Job {
+		job := verify(ticket)
+		job.Payload["incumbent_pane"] = "%8"
+		job.Payload["incumbent_pane_pid"] = "8888"
+		job.Payload["incumbent_session_id"] = "$2"
+		job.Payload["incumbent_tmux_server_pid"] = "800"
+		job.Payload["incumbent_harness_pid"] = "8889"
+		job.Payload["incumbent_harness_start"] = "99999"
+		return job
+	}
+	if _, err := h.Execute(context.Background(), incumbent(issue()), nil); refusalOf(t, err) != "lane_live_elsewhere" {
+		t.Fatal("unproven incumbent death accepted")
+	}
+	h.cfg.Service.IncumbentDead = func(identity laneop.BoundIdentity) bool {
+		return identity.HarnessPID == "8889" && identity.HarnessStart == "99999"
+	}
+	result, err = h.Execute(context.Background(), incumbent(issue()), nil)
+	if err != nil || result.Output["incumbent_alive"] != false {
+		t.Fatalf("definitely dead incumbent: result=%+v err=%v", result, err)
 	}
 	if len(tmux.calls) != 0 || tmux.sent != 0 {
 		t.Fatal("verification touched tmux or typed into the pane")
@@ -220,6 +246,33 @@ func TestLaneOperationCaptureAndSend(t *testing.T) {
 	out, _ := json.Marshal(r.Output)
 	if strings.Contains(string(out), laneSentinel) {
 		t.Fatal("message echoed in the result")
+	}
+}
+
+func TestLaneOperationAttestedProcessFieldsFailClosed(t *testing.T) {
+	for _, field := range []string{"tmux_server_pid", "harness_pid", "harness_start"} {
+		t.Run(field, func(t *testing.T) {
+			for _, operation := range []string{"capture", "send"} {
+				tmux := &laneFakeTmux{}
+				h := newLaneHandler(t, &laneEnv{shell: true, set: true, available: true}, tmux)
+				payload := capturePayload()
+				if operation == "send" {
+					payload = sendPayload()
+				}
+				payload[field] = "9999"
+				result, err := h.Execute(context.Background(), laneJob(payload), nil)
+				if operation == "send" {
+					if err != nil || result.Output["status"] != "rejected" || result.Output["reason"] != "binding_mismatch" {
+						t.Fatalf("send with changed %s: result=%+v err=%v", field, result, err)
+					}
+				} else if refusalOf(t, err) != "binding_mismatch" {
+					t.Fatalf("capture with changed %s was accepted", field)
+				}
+				if tmux.sent != 0 {
+					t.Fatal("changed process identity reached Enter")
+				}
+			}
+		})
 	}
 }
 

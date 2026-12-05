@@ -68,6 +68,11 @@ func (r *Refusal) Error() string { return "lane operation refused: " + r.Reason 
 type Service struct {
 	Exec   Exec
 	Ledger *Ledger
+	// BoundProcess rechecks the node-attested tmux server and harness
+	// incarnation for capture and before every send mutation.
+	BoundProcess func(context.Context, string, BoundIdentity) bool
+	// IncumbentDead returns true only for a definitively ended prior harness.
+	IncumbentDead func(BoundIdentity) bool
 	// HarnessInTree verifies that a live harness process descends from the
 	// pane's process. Production uses the operating system process table.
 	HarnessInTree func(context.Context, int, string) bool
@@ -86,6 +91,12 @@ type Service struct {
 type BindingProof struct {
 	PanePID   string
 	SessionID string
+}
+
+type BoundIdentity struct {
+	TmuxServerPID string
+	HarnessPID    string
+	HarnessStart  string
 }
 
 // VerifyBinding derives the durable pane identity from tmux. The caller may
@@ -165,12 +176,25 @@ type pane struct {
 
 // matchesBinding checks the process and session recorded when the pane was
 // bound. A pane id alone is reusable after a tmux restart.
-func (s *Service) matchesBinding(ctx context.Context, p pane, pid, session string) bool {
+func (s *Service) matchesBinding(ctx context.Context, p pane, pid, session string, identity ...BoundIdentity) bool {
 	if !ValidPaneBinding(pid, session) || p.session != session {
 		return false
 	}
 	raw, err := s.Exec(ctx, nil, "display-message", "-p", "-t", p.id, "#{pane_pid}")
-	return err == nil && strings.TrimSuffix(string(raw), "\n") == pid
+	if err != nil || strings.TrimSuffix(string(raw), "\n") != pid {
+		return false
+	}
+	if len(identity) == 0 {
+		return true
+	}
+	return len(identity) == 1 && s.BoundProcess != nil && s.BoundProcess(ctx, pid, identity[0])
+}
+
+func (s *Service) matchesBound(ctx context.Context, p pane, pid, session string, identity *BoundIdentity) bool {
+	if identity == nil {
+		return s.matchesBinding(ctx, p, pid, session)
+	}
+	return s.matchesBinding(ctx, p, pid, session, *identity)
 }
 
 // ValidPaneBinding checks the canonical tmux fields supplied by the server.
@@ -280,7 +304,7 @@ func (r CaptureResult) Map() map[string]any {
 // a cut can only drop text, never expose part of a credential. extra holds
 // literal values that must also never leave the node (the job's passcode).
 func (s *Service) Capture(ctx context.Context, paneID string, maxBytes int, extra ...string) (CaptureResult, error) {
-	return s.capture(ctx, paneID, maxBytes, "", "", extra...)
+	return s.capture(ctx, paneID, maxBytes, "", "", nil, extra...)
 }
 
 // CaptureBound refuses a pane whose live process or session differs from the
@@ -289,10 +313,17 @@ func (s *Service) CaptureBound(ctx context.Context, paneID string, maxBytes int,
 	if !ValidPaneBinding(panePID, sessionID) {
 		return CaptureResult{}, &Refusal{Reason: "binding_mismatch"}
 	}
-	return s.capture(ctx, paneID, maxBytes, panePID, sessionID, extra...)
+	return s.capture(ctx, paneID, maxBytes, panePID, sessionID, nil, extra...)
 }
 
-func (s *Service) capture(ctx context.Context, paneID string, maxBytes int, panePID, sessionID string, extra ...string) (CaptureResult, error) {
+func (s *Service) CaptureAttested(ctx context.Context, paneID string, maxBytes int, panePID, sessionID string, identity BoundIdentity, extra ...string) (CaptureResult, error) {
+	if !ValidPaneBinding(panePID, sessionID) {
+		return CaptureResult{}, &Refusal{Reason: "binding_mismatch"}
+	}
+	return s.capture(ctx, paneID, maxBytes, panePID, sessionID, &identity, extra...)
+}
+
+func (s *Service) capture(ctx context.Context, paneID string, maxBytes int, panePID, sessionID string, identity *BoundIdentity, extra ...string) (CaptureResult, error) {
 	if maxBytes <= 0 || maxBytes > MaxCaptureBytes {
 		return CaptureResult{}, &Refusal{Reason: "invalid_bound"}
 	}
@@ -301,13 +332,16 @@ func (s *Service) capture(ctx context.Context, paneID string, maxBytes int, pane
 		return CaptureResult{}, err
 	}
 	if panePID != "" || sessionID != "" {
-		if !s.matchesBinding(ctx, p, panePID, sessionID) {
+		if !s.matchesBound(ctx, p, panePID, sessionID, identity) {
 			return CaptureResult{}, &Refusal{Reason: "binding_mismatch"}
 		}
 	}
 	text, err := s.captureText(ctx, p)
 	if err != nil {
 		return CaptureResult{}, err
+	}
+	if identity != nil && !s.matchesBound(ctx, p, panePID, sessionID, identity) {
+		return CaptureResult{}, &Refusal{Reason: "binding_mismatch"}
 	}
 	capturedAt := s.now().UTC().Format(time.RFC3339)
 	text = trimScreen(text)
@@ -391,6 +425,7 @@ func Scrub(text string, extra ...string) string {
 // SendRequest is one send. Message is literal text, already validated.
 type SendRequest struct {
 	Lane, LeaseID, NodeID, Pane, PanePID, SessionID, OfferID, Message string
+	Identity                                                          *BoundIdentity
 }
 
 // SendResult is the send wire result (aceteam PR #13047).
@@ -414,7 +449,12 @@ func (r SendResult) Map(offerID string) map[string]any {
 // Fingerprint binds an offer to its exact destination and message bytes.
 func Fingerprint(req SendRequest) string {
 	digest := sha256.Sum256([]byte(req.Message))
-	raw, _ := json.Marshal([]string{req.OfferID, req.Lane, req.LeaseID, req.NodeID, req.Pane, req.PanePID, req.SessionID, hex.EncodeToString(digest[:])})
+	identity := BoundIdentity{}
+	if req.Identity != nil {
+		identity = *req.Identity
+	}
+	raw, _ := json.Marshal([]string{req.OfferID, req.Lane, req.LeaseID, req.NodeID, req.Pane, req.PanePID, req.SessionID,
+		identity.TmuxServerPID, identity.HarnessPID, identity.HarnessStart, hex.EncodeToString(digest[:])})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -506,7 +546,7 @@ func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResu
 		return reject(refusalReason(err))
 	}
 	if req.PanePID != "" || req.SessionID != "" {
-		if !s.matchesBinding(ctx, p, req.PanePID, req.SessionID) {
+		if !s.matchesBound(ctx, p, req.PanePID, req.SessionID, req.Identity) {
 			return reject("binding_mismatch")
 		}
 	}
@@ -523,7 +563,7 @@ func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResu
 	case existed:
 		return replay(prior, fp)
 	}
-	outcome := s.submit(ctx, p, req.Message, start, req.PanePID, req.SessionID)
+	outcome := s.submit(ctx, p, req.Message, start, req.PanePID, req.SessionID, req.Identity)
 	if err := s.Ledger.Settle(req.OfferID, fp, outcome.Status, outcome.Reason, s.now()); err != nil {
 		// The pending record stays, and it already reads as unknown.
 		if outcome.Status == StatusSubmitted {
@@ -571,7 +611,7 @@ func (s *Service) preflight(ctx context.Context, p pane, message string, since t
 	return ""
 }
 
-func (s *Service) submit(ctx context.Context, p pane, message string, start time.Time, panePID, sessionID string) SendResult {
+func (s *Service) submit(ctx context.Context, p pane, message string, start time.Time, panePID, sessionID string, identity *BoundIdentity) SendResult {
 	unknown := SendResult{Status: StatusUnknown}
 	buffer, err := bufferName()
 	if err != nil {
@@ -584,7 +624,7 @@ func (s *Service) submit(ctx context.Context, p pane, message string, start time
 	}
 	if panePID != "" || sessionID != "" {
 		current, err := s.resolvePane(ctx, p.id)
-		if err != nil || current.session != p.session || !s.matchesBinding(ctx, current, panePID, sessionID) {
+		if err != nil || current.session != p.session || !s.matchesBound(ctx, current, panePID, sessionID, identity) {
 			_, _ = s.Exec(context.WithoutCancel(ctx), nil, "delete-buffer", "-b", buffer)
 			return SendResult{Status: StatusRejected, Reason: "binding_mismatch"}
 		}
@@ -604,7 +644,7 @@ func (s *Service) submit(ctx context.Context, p pane, message string, start time
 		return unknown
 	}
 	if panePID != "" || sessionID != "" {
-		if !s.matchesBinding(ctx, again, panePID, sessionID) {
+		if !s.matchesBound(ctx, again, panePID, sessionID, identity) {
 			return unknown
 		}
 	}
@@ -615,7 +655,7 @@ func (s *Service) submit(ctx context.Context, p pane, message string, start time
 	}
 	if panePID != "" || sessionID != "" {
 		current, err := s.resolvePane(ctx, p.id)
-		if err != nil || current.session != p.session || !s.matchesBinding(ctx, current, panePID, sessionID) {
+		if err != nil || current.session != p.session || !s.matchesBound(ctx, current, panePID, sessionID, identity) {
 			return unknown
 		}
 	}
