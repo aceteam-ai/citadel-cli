@@ -17,6 +17,7 @@ import (
 )
 
 const bindSocketName = "bind.sock"
+const bindLockName = "bind.lock"
 
 type BindSocketReply struct {
 	Ticket string `json:"ticket"`
@@ -65,10 +66,25 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 	if !ownedPrivateDir(privateDir) {
 		return ErrBindTicket
 	}
-	path := BindSocketPath(dir)
-	if _, err := os.Lstat(path); err != nil && !os.IsNotExist(err) {
+	lockFD, err := unix.Open(filepath.Join(privateDir, bindLockName), unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
 		return ErrBindTicket
-	} else if err == nil {
+	}
+	defer unix.Close(lockFD)
+	var lockStat unix.Stat_t
+	if unix.Fstat(lockFD, &lockStat) != nil || lockStat.Mode&unix.S_IFMT != unix.S_IFREG ||
+		lockStat.Mode&0777 != 0600 || lockStat.Uid != uint32(os.Getuid()) || lockStat.Nlink != 1 ||
+		unix.Flock(lockFD, unix.LOCK_EX|unix.LOCK_NB) != nil {
+		return ErrBindTicket
+	}
+	defer unix.Flock(lockFD, unix.LOCK_UN)
+	path := BindSocketPath(dir)
+	if stale, statErr := os.Lstat(path); statErr == nil {
+		owner, ownerOK := stale.Sys().(*syscall.Stat_t)
+		if stale.Mode()&os.ModeSocket == 0 || !ownerOK || owner.Uid != uint32(os.Getuid()) || owner.Nlink != 1 || os.Remove(path) != nil {
+			return ErrBindTicket
+		}
+	} else if !os.IsNotExist(statErr) {
 		return ErrBindTicket
 	}
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
