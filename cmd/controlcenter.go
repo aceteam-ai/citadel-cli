@@ -27,6 +27,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
 	"github.com/aceteam-ai/citadel-cli/internal/instance"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/laneop"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
@@ -2705,6 +2706,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		WorkspaceDir:   wsDir,
 		ConfigDir:      ccConfigDir,
 		PermissionsDir: nodePermissionsDir(),
+		BindTickets:    &laneop.BindTickets{},
 		IndexesDir:     jobs.IndexesDirFor(network.GetNodeConfigDir()),
 		// The control-center worker is also a dispatched-work path, so it signs
 		// FILE_INDEX/embedding receipts fail-closed too (aceteam#10876 C7), via the
@@ -2744,6 +2746,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// contract) -- consistent with, not worse than, the other TUI-collector
 	// gaps noted above, and not a P2a requirement.
 	handlers, _ := buildNodeJobHandlers(nodeJobOpts)
+	startNodeLaneBindSocket(ctx, nodeJobOpts)
 
 	// Record and publish usage for jobs this worker runs. runWork does the same
 	// (cmd/work.go); the control center used to discard every UsageRecord, so a

@@ -1,0 +1,62 @@
+# Local lane binding
+
+Linux only. Every other operating system refuses all lane operations (verify,
+capture and send), and the node does not advertise `LANE_OPERATION` there.
+
+`citadel lane bind` is intended to run as a SessionStart command hook that is
+still a child of the active harness process. The tmux pane root must inherit
+`ACETEAM_SESSION_NAME` before the harness starts. The command does not accept a
+lane name, node ID, pane ID, API URL, or ticket from its caller.
+
+The node worker and hook process must run under the same non-root Linux user.
+The worker creates a mode `0600` Unix socket in a private mode `0700` child of
+the node configuration directory. It checks the socket peer's process
+ancestry, the installed harness executable, the tmux pane and server, and the
+lane label from the pane root's environment. A readable harness environment
+must carry the same label. The harness may be a descendant of the pane root or
+the pane root itself (a pane started directly with the harness, or a wrapper
+that exec'd it). Two harnesses between the peer and the pane root are refused.
+
+Linux Yama `ptrace_scope` must exist and be between 1 and 3. A missing file or
+a value of 0 refuses binding.
+
+The worker holds the socket peer's pidfd (`SO_PEERPIDFD`, Linux 6.5 or newer)
+for the life of the ticket. It refuses to issue a ticket if that process has
+exited, even if its socket is still held open by a child, and the pidfd is
+closed when the ticket is consumed, expires, or its connection ends. A kernel
+without `SO_PEERPIDFD` cannot tie a process ID to the connection, so binding is
+refused on it and `citadel lane bind` says so. The worker keeps a random ticket
+in memory for 60 seconds. The hook keeps its socket connection open while it
+calls the `lane_bind` MCP tool. When the ticket is consumed the worker checks
+again that the peer is alive and unchanged, that the process proof still holds
+and that the tmux pane and server are the same.
+
+Installed harness executables are pinned from the worker's own `PATH` at
+startup. If the service unit's `PATH` does not include the harness directory,
+or the harness replaces itself, every bind refuses until the worker restarts.
+
+The hook needs `ACETEAM_API_KEY` for the current lane lease. The CLI reads the
+node ID and API base URL from the saved device configuration. The backend
+requires an active owner-approved `lane:operate` grant for that exact key and
+node. A missing proof, grant, or lease leaves the binding unchanged.
+
+Capture and send jobs carry the node-attested tmux server and harness process
+identity (`tmux_server_pid`, `harness_pid` and `harness_start`), and a job
+without them is refused. The worker checks that identity again before capture
+and before each send mutation. Shell permission and the node passcode continue
+to gate capture and send. Verification of a local bind ticket is exempt from
+the passcode but not from the live shell permission, which is read before the
+ticket is consumed and again before facts are returned. The ticket is a
+retained-payload secret and is dropped from every retained copy.
+
+## Trust boundary
+
+The lane label proves what the pane root's environment says, not the owner's
+intent. Any process running as the same user can open a pane with any
+`ACETEAM_SESSION_NAME` and run the pinned harness there, and then bind that
+label. This feature does not defend against a hostile same-user process. The
+protection against taking over a lane rests on the backend grant and lease, and
+on the incumbent fields the backend sends with verify (`NewIncumbentDead`
+accepts a replacement only when the previous harness is definitively gone).
+The same user can also fill the 64 ticket seats for 60 seconds at a time and
+delay other lanes' binds.
