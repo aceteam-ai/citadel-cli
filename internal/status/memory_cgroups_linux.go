@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	cgroupTreeLimit      = 256
+	cgroupTreeLimit = 256
 	// Control files do not consume the cgroup budget, but enumeration stays bounded.
 	cgroupTreeEntryLimit = 4096
 	cgroupFileLimit      = 4096
