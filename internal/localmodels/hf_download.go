@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/shirou/gopsutil/v3/disk"
 )
 
@@ -33,10 +34,11 @@ type HFDownloadResult struct {
 }
 
 type hfClient struct {
-	base      *url.URL
-	http      *http.Client
-	freeBytes func(string) (uint64, error)
-	token     string
+	base       *url.URL
+	http       *http.Client
+	freeBytes  func(string) (uint64, error)
+	token      string
+	cachePaths []string
 }
 
 func productionHFClient() *hfClient {
@@ -217,8 +219,10 @@ func hfNextPage(header string, base *url.URL, treePath string) (string, error) {
 
 // DownloadGGUF resolves a commit, selects a quantization, and publishes only
 // fully verified GGUF files. It is called solely by an explicit CLI action.
-func DownloadGGUF(ctx context.Context, root string, ref HFModelRef, quant string) (HFDownloadResult, error) {
-	return productionHFClient().download(ctx, root, ref, quant)
+func DownloadGGUF(ctx context.Context, root string, ref HFModelRef, quant string, cachePaths ...string) (HFDownloadResult, error) {
+	client := productionHFClient()
+	client.cachePaths = cachePaths
+	return client.download(ctx, root, ref, quant)
 }
 
 func (c *hfClient) download(ctx context.Context, root string, ref HFModelRef, quant string) (HFDownloadResult, error) {
@@ -227,7 +231,13 @@ func (c *hfClient) download(ctx context.Context, root string, ref HFModelRef, qu
 		return HFDownloadResult{}, err
 	}
 	root = filepath.Join(root, hfRepoDirName(ref.Repo))
-	if err := os.MkdirAll(root, 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(root), 0700); err != nil {
+		return HFDownloadResult{}, err
+	}
+	if err := platform.ValidateSettingsParent(filepath.Dir(root)); err != nil {
+		return HFDownloadResult{}, fmt.Errorf("model store parent is not trusted: %w", err)
+	}
+	if err := platform.EnsurePrivateDir(root); err != nil {
 		return HFDownloadResult{}, err
 	}
 	outstanding, err := hfOutstandingBytes(root, files)
@@ -318,7 +328,7 @@ func hfResolveURL(base *url.URL, repo, commit, name string) string {
 
 func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, file HFFile) (string, error) {
 	final := filepath.Join(root, filepath.FromSlash(file.Path))
-	if err := os.MkdirAll(filepath.Dir(final), 0700); err != nil {
+	if err := platform.EnsurePrivateDir(filepath.Dir(final)); err != nil {
 		return "", err
 	}
 	if info, err := os.Lstat(final); err == nil {
@@ -326,10 +336,23 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 			return "", fmt.Errorf("model destination is not a regular file")
 		}
 		if info.Size() == file.Size && verifyHFFile(final, file) == nil {
+			if err := platform.SecurePrivateFile(final); err != nil {
+				return "", err
+			}
 			return final, nil
 		}
 	} else if !os.IsNotExist(err) {
 		return "", err
+	}
+	if file.SHA256 != "" {
+		hit, err := c.copyFromCache(ctx, root, final, repo, commit, file)
+		if err != nil {
+			return "", err
+		}
+		if hit {
+			_ = os.Remove(hfPartialPath(final, file))
+			return final, nil
+		}
 	}
 	partial := hfPartialPath(final, file)
 	if info, err := os.Lstat(partial); err == nil && !info.Mode().IsRegular() {
@@ -342,6 +365,9 @@ func (c *hfClient) downloadFile(ctx context.Context, root, repo, commit string, 
 		return "", err
 	}
 	defer output.Close()
+	if err := platform.SecurePrivateFile(partial); err != nil {
+		return "", err
+	}
 	info, err := output.Stat()
 	if err != nil {
 		return "", err

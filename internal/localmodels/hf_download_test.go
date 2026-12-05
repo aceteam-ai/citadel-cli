@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
 const testHFCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -108,7 +110,7 @@ func TestHFDownloadMismatchKeepsPreviousModel(t *testing.T) {
 	defer server.Close()
 	root := t.TempDir()
 	final := filepath.Join(root, "example__model-GGUF", "model-Q4_K_M.gguf")
-	if err := os.MkdirAll(filepath.Dir(final), 0700); err != nil {
+	if err := platform.EnsurePrivateDir(filepath.Dir(final)); err != nil {
 		t.Fatal(err)
 	}
 	old := []byte("old GGUF")

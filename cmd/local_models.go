@@ -43,7 +43,11 @@ var localModelsEngineInstallCmd = &cobra.Command{
 		if err := prepareLocalEngineParent(root); err != nil {
 			return err
 		}
-		server, err := localmodels.InstallWindowsEngine(cmd.Context(), root, variant)
+		cachePaths, err := localmodels.LoadCacheSources(localModelsCacheSettingsPath())
+		if err != nil {
+			return err
+		}
+		server, err := localmodels.InstallWindowsEngine(cmd.Context(), root, variant, cachePaths...)
 		if err != nil {
 			return err
 		}

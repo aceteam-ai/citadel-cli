@@ -27,9 +27,13 @@ var localModelsPullCmd = &cobra.Command{
 			return fmt.Errorf("find model cache home: %w", err)
 		}
 		root := filepath.Join(home, "citadel-cache", services.LlamaCppCacheDirName)
+		cachePaths, err := localmodels.LoadCacheSources(localModelsCacheSettingsPath())
+		if err != nil {
+			return err
+		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
-		result, err := localmodels.DownloadGGUF(ctx, root, ref, args[1])
+		result, err := localmodels.DownloadGGUF(ctx, root, ref, args[1], cachePaths...)
 		if err != nil {
 			return err
 		}
