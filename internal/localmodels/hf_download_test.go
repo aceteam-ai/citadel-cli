@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -159,6 +160,54 @@ func TestHFDownloadResumesIncompleteRange(t *testing.T) {
 	got, err := os.ReadFile(result.Files[0])
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("resumed bytes = %q, %v", got, err)
+	}
+}
+
+type finalEOFReader struct {
+	data []byte
+}
+
+func (r *finalEOFReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestHFCopyModelHandlesFinalBytesWithEOF(t *testing.T) {
+	payload := []byte("complete model")
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{name: "complete", data: payload},
+		{name: "truncated", data: payload[:len(payload)-1], want: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			output, err := os.CreateTemp(root, "model-partial-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer output.Close()
+			err = (&hfClient{}).copyModel(context.Background(), root, output,
+				&finalEOFReader{data: append([]byte(nil), tc.data...)}, int64(len(payload)))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("copyModel error = %v, want %v", err, tc.want)
+			}
+			if tc.want == nil {
+				got, err := os.ReadFile(output.Name())
+				if err != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("copied bytes = %q, %v", got, err)
+				}
+			}
+		})
 	}
 }
 

@@ -487,6 +487,9 @@ func (c *hfClient) copyModel(ctx context.Context, root string, output *os.File, 
 		}
 		if err != nil {
 			if err == io.EOF {
+				if written == remaining {
+					break
+				}
 				return io.ErrUnexpectedEOF
 			}
 			return err
