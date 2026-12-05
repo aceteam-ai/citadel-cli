@@ -67,6 +67,8 @@ func laneRefusal(reason string) *jobs.ShellRefusal {
 // dispatcher's transport metadata. Anything else is refused.
 var laneWireKeys = map[string]bool{
 	"operation": true, "lane": true, "lease_id": true, "node_id": true, "pane": true,
+	"pane_pid": true, "session_id": true,
+	"harness":   true,
 	"max_bytes": true, "message": true, "offer_id": true, jobs.ShellPasscodePayloadKey: true,
 	"target_node": true, "timeout_ms": true, "rayId": true,
 }
@@ -122,14 +124,38 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 	lane, _ := str("lane")
 	lease, _ := str("lease_id")
 	pane, _ := str("pane")
-	if !laneop.LanePattern.MatchString(lane) || !laneop.PanePattern.MatchString(pane) || !validLease(lease) {
+	panePID, _ := str("pane_pid")
+	sessionID, _ := str("session_id")
+	if !laneop.LanePattern.MatchString(lane) || !laneop.PanePattern.MatchString(pane) || !validLease(lease) ||
+		(operation != "verify" && !laneop.ValidPaneBinding(panePID, sessionID)) {
 		if operation == "send" {
 			return rejectSend("invalid_request")
 		}
 		return nil, laneRefusal("invalid_request")
 	}
 	switch operation {
+	case "verify":
+		harness, _ := str("harness")
+		for _, key := range []string{"pane_pid", "session_id", "max_bytes", "message", "offer_id"} {
+			if _, present := job.Payload[key]; present {
+				return nil, laneRefusal("invalid_request")
+			}
+		}
+		proof, err := h.cfg.Service.VerifyBinding(ctx, pane, harness)
+		if err != nil {
+			reason := "harness_mismatch"
+			if refusal, ok := err.(*laneop.Refusal); ok {
+				reason = refusal.Reason
+			}
+			return nil, laneRefusal(reason)
+		}
+		return &JobResult{Status: JobStatusSuccess, Output: map[string]any{
+			"verified": true, "pane_pid": proof.PanePID, "session_id": proof.SessionID,
+		}}, nil
 	case "capture":
+		if _, present := job.Payload["harness"]; present {
+			return nil, laneRefusal("invalid_request")
+		}
 		raw, _ := str("max_bytes")
 		limit, err := strconv.Atoi(raw)
 		if err != nil || strconv.Itoa(limit) != raw || limit <= 0 || limit > laneop.MaxCaptureBytes {
@@ -138,7 +164,7 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		if _, present := job.Payload["message"]; present {
 			return nil, laneRefusal("invalid_request")
 		}
-		result, err := h.cfg.Service.Capture(ctx, pane, limit, passcode)
+		result, err := h.cfg.Service.CaptureBound(ctx, pane, limit, panePID, sessionID, passcode)
 		if err != nil {
 			reason := "tmux_unavailable"
 			if refusal, ok := err.(*laneop.Refusal); ok {
@@ -148,12 +174,15 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		}
 		return &JobResult{Status: JobStatusSuccess, Output: result.Map()}, nil
 	case "send":
+		if _, present := job.Payload["harness"]; present {
+			return rejectSend("invalid_request")
+		}
 		message, okMessage := str("message")
 		offer, _ := str("offer_id")
 		if _, present := job.Payload["max_bytes"]; present || !okMessage || !laneop.ValidMessage(message) || !laneop.OfferPattern.MatchString(offer) {
 			return rejectSend("invalid_request")
 		}
-		result := h.cfg.Service.Send(ctx, laneop.SendRequest{Lane: lane, LeaseID: lease, NodeID: h.cfg.NodeID, Pane: pane, OfferID: offer, Message: message})
+		result := h.cfg.Service.Send(ctx, laneop.SendRequest{Lane: lane, LeaseID: lease, NodeID: h.cfg.NodeID, Pane: pane, PanePID: panePID, SessionID: sessionID, OfferID: offer, Message: message})
 		return &JobResult{Status: JobStatusSuccess, Output: result.Map(offer)}, nil
 	default:
 		return nil, laneRefusal("invalid_request")
