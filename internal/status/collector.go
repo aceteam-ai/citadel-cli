@@ -59,6 +59,7 @@ type Collector struct {
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
 	storageWorkspace string                            // storage profile: only workspace disk and file jobs
 	hostMemory       hostMemorySampler
+	memoryCgroups    *memoryCgroupSampler
 }
 
 // ServiceConfig holds the configuration for a service from the manifest.
@@ -167,10 +168,23 @@ type CollectorConfig struct {
 	// Optional: nil on any node without the nvr module installed, with
 	// self-heal disabled, or a legacy build leaves NodeStatus.NVR omitted.
 	NVRHealth func() *NVRHealth
+	// MemoryCgroupSamples is a fixture seam. Production reads only the local
+	// cgroup v2 tree and systemd-oomd journal; nil uses that bounded reader.
+	MemoryCgroupSamples func() (*memoryCgroupObservation, error)
+	// EnableMemoryCgroups limits the local cgroup probe to the worker heartbeat.
+	EnableMemoryCgroups bool
+	// MemoryCgroupsStateDir stores event watermarks across worker restarts.
+	MemoryCgroupsStateDir string
 }
 
 // NewCollector creates a new status collector.
 func NewCollector(cfg CollectorConfig) *Collector {
+	probe := cfg.MemoryCgroupSamples
+	if probe == nil && cfg.EnableMemoryCgroups {
+		probe = nativeMemoryCgroupObservation
+	}
+	memoryCgroups := newMemoryCgroupSampler(probe)
+	memoryCgroups.setStateDir(cfg.MemoryCgroupsStateDir)
 	return &Collector{
 		role:             cfg.Role,
 		clockState:       cfg.ClockState,
@@ -201,6 +215,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		appPods:          cfg.AppPods,
 		sandboxedModules: cfg.SandboxedModules,
 		nvrHealth:        cfg.NVRHealth,
+		memoryCgroups:    memoryCgroups,
 	}
 }
 
@@ -426,6 +441,7 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 
 	// Collect system metrics
 	status.System = c.collectSystemMetrics()
+	status.MemoryCgroups = c.memoryCgroups.collect(status.System.MemoryAvailableGB)
 
 	// Collect GPU metrics
 	status.GPU = c.collectGPUMetrics()
