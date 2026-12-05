@@ -67,6 +67,7 @@ func laneRefusal(reason string) *jobs.ShellRefusal {
 // dispatcher's transport metadata. Anything else is refused.
 var laneWireKeys = map[string]bool{
 	"operation": true, "lane": true, "lease_id": true, "node_id": true, "pane": true,
+	"pane_pid": true, "session_id": true,
 	"max_bytes": true, "message": true, "offer_id": true, jobs.ShellPasscodePayloadKey: true,
 	"target_node": true, "timeout_ms": true, "rayId": true,
 }
