@@ -42,6 +42,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/power"
 	"github.com/aceteam-ai/citadel-cli/internal/provision"
+	"github.com/aceteam-ai/citadel-cli/internal/provisionedservice"
 	"github.com/aceteam-ai/citadel-cli/internal/pulse"
 	"github.com/aceteam-ai/citadel-cli/internal/rag"
 	"github.com/aceteam-ai/citadel-cli/internal/reconcile"
@@ -1686,6 +1687,17 @@ func runWork(cmd *cobra.Command, args []string) {
 		}
 		return nvrHealthFrom(nvrMonitor.Snapshot())
 	}
+	// Declared-integration monitor (citadel-cli#1598). Built lazily: with no
+	// declaration the provider returns nil and no goroutine starts. The monitor
+	// re-derives declarations from the provisioned-service registry and the
+	// bridge env on every pass, so a later provision or key rotation is picked up
+	// without a worker restart. The gateway registry watcher and the first
+	// heartbeat both call ensure() so a bridge provisioned after startup still
+	// starts it.
+	integrationMonitorState := newWorkIntegrationMonitor(ctx)
+	integrationHealthFn := func() []status.IntegrationHealth {
+		return integrationMonitorState.health()
+	}
 	// Pairing-display capability probe for the heartbeat (citadel-cli#659
 	// P0): can this node render a platform-pushed node:exec pairing code
 	// right now? Independent of the pairingdisplay.Manager singleton's
@@ -1751,6 +1763,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			Role:                  role.Report(),
 			EnableMemoryCgroups:   true,
 			MemoryCgroupsStateDir: workerMemoryCgroupStateDir(),
+			Integrations:          integrationHealthFn,
 			ClockState:            clockMonitor,
 			NodeName:              nodeName,
 			// ConfigDir is normally "" on the heartbeat path (engines are probed,
@@ -2122,6 +2135,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				Role:                  role.Report(),
 				EnableMemoryCgroups:   true,
 				MemoryCgroupsStateDir: workerMemoryCgroupStateDir(),
+				Integrations:          integrationHealthFn,
 				ClockState:            clockMonitor,
 				NodeName:              nodeName,
 				ConfigDir:             hotswapConfigDir(workConfigDir),
@@ -2847,6 +2861,9 @@ func runWork(cmd *cobra.Command, args []string) {
 		provReg := provisionedRegistry()
 		gw.SetProvisionedRegistry(provReg)
 		provisionedEntries := registerProvisionedModuleRoutes(gw)
+		// The backfill above has now run, so this is the first point at which all
+		// provisioned integrations are visible to the monitor.
+		integrationMonitorState.ensure()
 		setProvisionedServiceGateway(gw, workGatewayPort, !workGatewayNoTLS, gwCertPath, workStatusPort)
 		// Persist the live gateway facts so an out-of-process CLI/TUI builds a
 		// reachable mesh URL and verifies against the real cert (landmines a + b).
@@ -2857,7 +2874,9 @@ func runWork(cmd *cobra.Command, args []string) {
 		}
 		// Watch the registry so a module provisioned via the CLI while this gateway
 		// is already running gets wired without a restart (landmine c).
-		go watchProvisionedRegistry(ctx, gw)
+		go watchProvisionedRegistry(ctx, gw, func(provisionedservice.Entry) {
+			integrationMonitorState.ensure()
+		})
 
 		// Add VPN listener (TLS-wrapped) so the gateway is reachable over tsnet.
 		// Bind to the explicit assigned VPN IP (not ":port"); see network.ListenVPN

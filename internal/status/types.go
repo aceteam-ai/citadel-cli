@@ -113,6 +113,13 @@ type NodeStatus struct {
 	// nvrHealthFrom (internal/status cannot import internal/nvr);
 	// TestNVRHealthShapeParity pins the two shapes.
 	NVR *NVRHealth `json:"nvr,omitempty"`
+	// Integrations carries the per-integration health of every bridge this node
+	// hosts (citadel-cli#1598). Each entry is integration-health/1 metadata only
+	// (no message text, contacts, numbers, or pairing secrets), plus this node's
+	// additive self-heal restart counters. Additive/omitempty: nil on a node that
+	// declares no integration or a legacy build, so the heartbeat payload is
+	// unchanged there. Projected from status.IntegrationMonitor by cmd.
+	Integrations []IntegrationHealth `json:"integrations,omitempty"`
 }
 
 type RecordingsSummary struct {

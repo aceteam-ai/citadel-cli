@@ -445,7 +445,7 @@ func explicitBridgePort(env map[string]string) int {
 // otherwise never get wired until a restart). A lightweight poll is used rather
 // than a file-watch dependency: the registry changes rarely and the poll is cheap
 // (a small JSON read). It exits when ctx is cancelled.
-func watchProvisionedRegistry(ctx context.Context, gw *gateway.Server) {
+func watchProvisionedRegistry(ctx context.Context, gw *gateway.Server, onChange func(provisionedservice.Entry)) {
 	reg := provisionedRegistry()
 	known := map[string]int{}                  // prefix -> wired port
 	refused := map[string]moduleRouteRefusal{} // prefix -> last refused entry
@@ -466,7 +466,7 @@ func watchProvisionedRegistry(ctx context.Context, gw *gateway.Server) {
 			if err != nil {
 				continue
 			}
-			wireChangedProvisionedRoutes(gw, known, refused, entries)
+			wireChangedProvisionedRoutes(gw, known, refused, entries, onChange)
 		}
 	}
 }
@@ -485,19 +485,26 @@ func newlyRefusedModuleRoute(refused map[string]moduleRouteRefusal, e provisione
 	return true
 }
 
-func wireChangedProvisionedRoutes(gw *gateway.Server, known map[string]int, refused map[string]moduleRouteRefusal, entries []provisionedservice.Entry) {
+// wireChangedProvisionedRoutes wires every new or changed registry entry. The
+// onChange hook fires once for each such entry, including one whose route was
+// refused, so a consumer (the integration monitor) can react to a newly
+// provisioned module without polling the registry itself.
+func wireChangedProvisionedRoutes(gw *gateway.Server, known map[string]int, refused map[string]moduleRouteRefusal, entries []provisionedservice.Entry, onChange func(provisionedservice.Entry)) {
 	for _, e := range entries {
 		prev, seen := known[e.Prefix]
 		if seen && prev == e.Port {
 			delete(refused, e.Prefix)
 			continue
 		}
-		// WireModuleRoute mutates the existing upstream captured by the live
-		// proxy handler, so a port change takes effect without a restart.
+		// A refused entry is only reported when it becomes newly refused, so a
+		// permanently-refused route does not fire the hook on every poll.
 		if e.Port > 0 {
 			if err := validateModuleRoutePort(e.Port); err != nil {
 				if newlyRefusedModuleRoute(refused, e) {
 					Log("module %q route not rewired: %v", e.Name, err)
+					if onChange != nil {
+						onChange(e)
+					}
 				}
 				continue
 			}
@@ -508,6 +515,9 @@ func wireChangedProvisionedRoutes(gw *gateway.Server, known map[string]int, refu
 			}
 		}
 		known[e.Prefix] = e.Port
+		if onChange != nil {
+			onChange(e)
+		}
 	}
 }
 
