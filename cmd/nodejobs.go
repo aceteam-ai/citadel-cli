@@ -2,25 +2,30 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/aep"
 	"github.com/aceteam-ai/citadel-cli/internal/cacheindex"
+	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
 	"github.com/aceteam-ai/citadel-cli/internal/finetunesafety"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/laneinventory"
 	"github.com/aceteam-ai/citadel-cli/internal/laneop"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/pairingdisplay"
+	"github.com/aceteam-ai/citadel-cli/internal/sessionsearch"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/tmux"
 	"github.com/aceteam-ai/citadel-cli/internal/whatsapp"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 	"github.com/aceteam-ai/citadel-cli/internal/workflow"
 	"github.com/aceteam-ai/citadel-cli/services"
+	"gopkg.in/yaml.v3"
 )
 
 // nodeJobHandlerOpts bundles the node/environment edges the node-job handler set
@@ -227,7 +232,85 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 		Ops: pairingdisplay.Get(),
 		Log: opts.HandlerLog,
 	}))
+	if handler := nodeSessionSearchHandler(opts); handler != nil {
+		handlers = append(handlers, handler)
+	}
 	return handlers, swapper
+}
+
+// nodeSessionSearchHandler is advertised only on a Redis-backed worker with a
+// concrete per-node stream. The handler itself verifies the actual stream and
+// both server-attested identities before invoking either local callback.
+func nodeSessionSearchHandler(opts nodeJobHandlerOpts) worker.JobHandler {
+	if opts.OrgID == "" || opts.NodeID == "" || opts.PermissionsDir == "" {
+		return nil
+	}
+	switch opts.Source.(type) {
+	case *worker.RedisSource, *worker.APISource:
+	default:
+		return nil
+	}
+	return worker.NewSessionSearchHandler(worker.SessionSearchConfig{
+		OrgID: opts.OrgID, NodeID: opts.NodeID,
+		PinnedOwnerUserID: func(context.Context) (string, error) {
+			return loadSessionSearchOwnerPin(opts.PermissionsDir, opts.OrgID)
+		},
+		Enabled: func() bool {
+			snapshot, err := declaredsession.LoadConfig(opts.PermissionsDir)
+			return err == nil && snapshot.RemoteSearchEnabled()
+		},
+		Search: func(ctx context.Context, request sessionsearch.Options) (sessionsearch.Report, error) {
+			// Native search is scoped to the worker's Unix user. A root worker
+			// cannot establish that root's home belongs to the account owner.
+			if os.Geteuid() == 0 {
+				return sessionsearch.Report{}, sessionsearch.ErrUnavailable
+			}
+			contentCtx, stop := context.WithTimeout(ctx, 8*time.Second)
+			defer stop()
+			report, err := sessionsearch.Native(contentCtx, request, nil)
+			if err != nil || len(report.Hits) == 0 {
+				return report, err
+			}
+			if contentCtx.Err() != nil {
+				report.Unavailable = append(report.Unavailable, "location")
+				return report, nil
+			}
+			placementCtx, stopPlacement := context.WithTimeout(contentCtx, 4*time.Second)
+			placement, placementErr := collectNativeSessionPlacement(placementCtx, opts.PermissionsDir)
+			stopPlacement()
+			if placementErr == nil {
+				sessionsearch.Locate(&report, placement.Panes)
+				locationIncomplete := placement.Truncated
+				for _, source := range placement.Unavailable {
+					switch source {
+					case "processes", "pane_process", "argv", "thread_fds", "terminal_scope":
+						locationIncomplete = true
+					}
+				}
+				if locationIncomplete {
+					report.Unavailable = append(report.Unavailable, "location")
+				}
+			} else {
+				report.Unavailable = append(report.Unavailable, "location")
+			}
+			return report, nil
+		},
+	})
+}
+
+func loadSessionSearchOwnerPin(nodeDir, orgID string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(nodeDir, "config.yaml"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var dc DeviceConfig
+	if err := yaml.Unmarshal(raw, &dc); err != nil || dc.OrgID != orgID {
+		return "", errors.New("invalid device configuration for session search")
+	}
+	return sessionSearchPinnedOwner(&dc), nil
 }
 
 // registerPrivilegedNodeJobHandlers registers the node-targeted privileged handlers

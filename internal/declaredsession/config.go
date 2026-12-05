@@ -59,14 +59,33 @@ func DecodeConfig(raw []byte) (Snapshot, error) {
 		return Snapshot{}, ErrConfig
 	}
 	root := doc.Content[0]
-	if !mappingKeys(root, "sessions") || len(root.Content) != 2 {
+	if !mappingKeys(root, "sessions", "remote_search") {
 		return Snapshot{}, ErrConfig
 	}
-	list := root.Content[1]
+	var list *yaml.Node
+	var remoteSearch *bool
+	for i := 0; i < len(root.Content); i += 2 {
+		switch root.Content[i].Value {
+		case "sessions":
+			list = root.Content[i+1]
+		case "remote_search":
+			if !scalar(root.Content[i+1], "!!bool") {
+				return Snapshot{}, ErrConfig
+			}
+			var value bool
+			if root.Content[i+1].Decode(&value) != nil {
+				return Snapshot{}, ErrConfig
+			}
+			remoteSearch = &value
+		}
+	}
+	if list == nil {
+		return Snapshot{}, ErrConfig
+	}
 	if list.Kind != yaml.SequenceNode || list.Tag != "!!seq" || len(list.Content) > MaxSessions {
 		return Snapshot{}, ErrConfig
 	}
-	snapshot := Snapshot{FileRevision: digest(raw), Sessions: make([]Declaration, 0, len(list.Content))}
+	snapshot := Snapshot{FileRevision: digest(raw), Sessions: make([]Declaration, 0, len(list.Content)), RemoteSearch: remoteSearch}
 	seen := map[string]bool{}
 	for _, node := range list.Content {
 		if !declarationNode(node) {
