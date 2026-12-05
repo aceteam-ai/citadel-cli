@@ -84,7 +84,12 @@ type Declaration struct {
 type Snapshot struct {
 	FileRevision string
 	Sessions     []Declaration
+	RemoteSearch *bool
 }
+
+// RemoteSearchEnabled defaults on for the local owner when the setting is
+// absent. The remote handler must still enforce its requester identity gate.
+func (s Snapshot) RemoteSearchEnabled() bool { return s.RemoteSearch == nil || *s.RemoteSearch }
 
 func (s Snapshot) Lookup(name string) (Declaration, bool) {
 	for _, d := range s.Sessions {

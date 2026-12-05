@@ -4082,10 +4082,13 @@ type DeviceConfig struct {
 	DeviceAPIToken string            `yaml:"device_api_token"`
 	APIBaseURL     string            `yaml:"api_base_url"`
 	OrgID          string            `yaml:"org_id"`
-	OrgName        string            `yaml:"org_name"`
-	RedisURL       string            `yaml:"redis_url"`
-	UserEmail      string            `yaml:"user_email"`
-	UserName       string            `yaml:"user_name"`
+	// OwnerUserID is an optional local pin saved by enrollment. Older device
+	// configs have no pin and rely on the server-attested job identities.
+	OwnerUserID string `yaml:"owner_user_id,omitempty"`
+	OrgName     string `yaml:"org_name"`
+	RedisURL    string `yaml:"redis_url"`
+	UserEmail   string `yaml:"user_email"`
+	UserName    string `yaml:"user_name"`
 	// AceteamAPIKey is an optional user act_ API key for surfaces the
 	// device token cannot reach (Team Chat, MCP). Set manually by the user;
 	// device auth never writes it. See aceteam-ai/citadel-cli#495.
@@ -4109,6 +4112,15 @@ type DeviceConfig struct {
 	BrowserSlots      int    `yaml:"browser_slots"`
 	BrowserAppliance  bool   `yaml:"browser_appliance"`
 	BrowserWindowSize string `yaml:"browser_window_size"`
+}
+
+// sessionSearchPinnedOwner reads the optional enrollment pin without mutating
+// the device config. The handler validates a nonempty value before use.
+func sessionSearchPinnedOwner(dc *DeviceConfig) string {
+	if dc == nil {
+		return ""
+	}
+	return dc.OwnerUserID
 }
 
 // getDeviceConfigFromFile reads device authentication config from the
