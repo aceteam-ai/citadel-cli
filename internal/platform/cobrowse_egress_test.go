@@ -733,7 +733,13 @@ func TestAdoptedUnguardedSessionIsSwept(t *testing.T) {
 	var on atomicBool
 	setNodeEgress(t, on.get)
 	base := trustedBaseDir(t)
-	id := startOne(t, base)
+	launcher, id := startOneMgr(t, base)
+	// The session was launched by the process that is now restarting. That
+	// process's sweep would otherwise still run in this test and record the
+	// public-only end reason for a manager whose own map has not yet dropped
+	// the session. Quiesce it so only the re-adopted manager sweeps.
+	launcher.stopEgressSweep()
+	defer launcher.StopAll()
 
 	m2 := adoptMgr(base)
 	defer m2.StopAll()
