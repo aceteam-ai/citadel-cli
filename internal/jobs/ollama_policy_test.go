@@ -117,7 +117,7 @@ func TestComposeEnvForEngineStart_InjectsOllamaPolicyOnlyWhenSet(t *testing.T) {
 	}
 
 	one := 1
-	env, err := h.composeEnvForEngineStart("ollama", "", &one, nil, nil)
+	env, err := h.composeEnvForEngineStart("ollama", "", &one, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("set: unexpected error: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestComposeEnvForEngineStart_InjectsOllamaPolicyOnlyWhenSet(t *testing.T) {
 		t.Errorf("set: policy entry must precede keep_alive (so it wins), got %q", env[len(env)-2])
 	}
 
-	envNil, err := h.composeEnvForEngineStart("ollama", "", nil, nil, nil)
+	envNil, err := h.composeEnvForEngineStart("ollama", "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("unset: unexpected error: %v", err)
 	}
@@ -140,13 +140,13 @@ func TestComposeEnvForEngineStart_InjectsOllamaPolicyOnlyWhenSet(t *testing.T) {
 	}
 
 	neg := -1
-	if _, err := h.composeEnvForEngineStart("ollama", "", &neg, nil, nil); err == nil {
+	if _, err := h.composeEnvForEngineStart("ollama", "", &neg, nil, nil, nil); err == nil {
 		t.Errorf("negative: want a hard error, got nil")
 	}
 
 	// A non-ollama engine remains byte-for-byte outside this policy authority;
 	// the hostile inherited value therefore remains present and unchanged.
-	envVLLM, err := h.composeEnvForEngineStart("vllm", "", &one, nil, nil)
+	envVLLM, err := h.composeEnvForEngineStart("vllm", "", &one, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("vllm: unexpected error: %v", err)
 	}
@@ -277,10 +277,10 @@ func TestOllamaKeepAliveRoundTripAndAppliedEnv(t *testing.T) {
 		t.Fatalf("invalid must error + explicit empty: %v %v", env, err)
 	}
 	h := &ServiceHandler{ConfigDir: t.TempDir()}
-	if _, err := h.composeEnvForEngineStart("ollama", "", nil, sp("bogus"), nil); err == nil {
+	if _, err := h.composeEnvForEngineStart("ollama", "", nil, sp("bogus"), nil, nil); err == nil {
 		t.Error("engine start must refuse invalid keep_alive")
 	}
-	env, err = h.composeEnvForEngineStart("ollama", "", nil, nil, nil)
+	env, err = h.composeEnvForEngineStart("ollama", "", nil, nil, nil, nil)
 	if err != nil || env[len(env)-1] != "OLLAMA_KEEP_ALIVE=" {
 		t.Errorf("unset must be explicit empty and last: %v %v", env, err)
 	}

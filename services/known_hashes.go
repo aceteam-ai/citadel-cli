@@ -88,6 +88,10 @@ var KnownComposeHashes = map[string]map[string]bool{
 		// image). Registered for CPU-template refresh; pinned by
 		// TestKnownComposeHashesCoverDarwinVariants.
 		"097cdb8500b3f9b5e2c2f018a5124578744e2e0364a5b9c3e390239af8ef12c3": true,
+		// aceteam-ai/citadel-cli#2200: manifest extra_args via
+		// ${CITADEL_LLAMACPP_EXTRA_ARGS:-} (CUDA template, then CPU variant).
+		"52f28350072b40e8f945961ce30cc64143a494880aded9d38a72d47b5b80a240": true,
+		"82c7e082ff1276a1a70cdc10b8558eae23516acf972997f8fc30506bb30acfa5": true,
 	},
 	"sglang": {
 		"2531d9e78484785543f196082ce38e46ef21dd1d6cd380b69665c331bc21acfb": true,
@@ -148,6 +152,9 @@ var KnownComposeHashes = map[string]map[string]bool{
 		"3eebefe135279f62e56d984de0454c9ba69c20c3d8c9af848a78861c738948af": true,
 		// citadel-cli#1188: explicit localhost/ tag for the local build.
 		"73bb0598090577df97ef92d568b8744920c82a0ea1bfdd0c45ccc3ec00db1168": true,
+		// aceteam-ai/citadel-cli#2200: manifest extra_args via
+		// ${CITADEL_BONSAI_EXTRA_ARGS:-}.
+		"d7e1de9323ea18612ee9b45f01394485bec2e40e8ca7427baab721d4fc6eceec": true,
 	},
 	"kokoro": {
 		"3ce764e232b286c75f776872bb3554e15b2e03b229863abce271324a815ab777": true,

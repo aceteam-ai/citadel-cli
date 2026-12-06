@@ -1370,6 +1370,12 @@ func printServiceInfo(w *tabwriter.Writer) {
 			}
 		}
 
+		// aceteam-ai/citadel-cli#2200: show the llama-server extra_args a start of
+		// this service applies (or the refusal it would hit).
+		if summary := extraArgsSummary(service); summary != "" {
+			fmt.Fprintf(w, "    extra_args: %s\n", summary)
+		}
+
 		// aceteam-ai/citadel-cli#1023: warn when an embedded engine is published
 		// on all interfaces with no auth of its own (an opt-in `bind: all`, or an
 		// an engine explicitly bound to all interfaces).

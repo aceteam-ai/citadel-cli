@@ -69,6 +69,12 @@ services:
     # --flash-attn on is mandatory here (verified: the PrismML fork's llama-server
     # accepts -fa/-ctk/-ctv, and -fa takes an [on|off|auto] value). Net: ~5-6GB VRAM
     # at the default 8192 context. Override the context with BONSAI_CTX.
+    # Manifest `extra_args:` (citadel-cli#2200) arrive as ONE validated,
+    # space-joined env var, appended LAST so a flag the operator passes wins
+    # over the fixed ones above (llama-server keeps the last occurrence).
+    # services.ExtraArgsComposeEnv owns the allowlist and injects the variable
+    # (explicitly empty when the manifest sets none) at every `docker compose
+    # up` site. Unset, the command is unchanged.
     command: >-
       --host 0.0.0.0
       --port 8080
@@ -78,6 +84,7 @@ services:
       --flash-attn on
       --cache-type-k q4_0
       --cache-type-v q4_0
+      ${CITADEL_BONSAI_EXTRA_ARGS:-}
     restart: unless-stopped
     deploy:
       resources:

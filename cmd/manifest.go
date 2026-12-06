@@ -90,6 +90,15 @@ type Service struct {
 	// manifest rewrite does not silently drop it -- the #528/#850 field-drop
 	// failure mode.
 	Threads *int `yaml:"threads,omitempty"`
+	// ExtraArgs (aceteam-ai/citadel-cli#2200) are extra llama-server flags for
+	// the embedded llamacpp and bonsai engines, one argument per list entry
+	// (e.g. ["--jinja", "-c", "65536", "-ot", "per_layer_token_embd=CPU"]).
+	// services.ValidateExtraArgs owns the allowlist; a refused flag fails the
+	// start naming the flag. Injected as CITADEL_<SVC>_EXTRA_ARGS at `docker
+	// compose up` via services.ExtraArgsComposeEnv. Modeled here (and in
+	// internal/jobs' two manifest structs) so a manifest rewrite does not
+	// silently drop it -- the #528/#850 field-drop failure mode.
+	ExtraArgs []string `yaml:"extra_args,omitempty"`
 }
 
 // serviceStartDisabled reports whether a service is marked "stopped" and must be

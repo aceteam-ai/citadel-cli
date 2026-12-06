@@ -107,6 +107,14 @@ func composeEnvForServiceValues(serviceName string, svc Service) []string {
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in.
 	// No-op for every non-tei service.
 	env = append(env, teiComposeEnvEntries(serviceName, svc.Threads)...)
+	// aceteam-ai/citadel-cli#2200: validated llama-server extra_args for
+	// llamacpp/bonsai. An invalid list still yields an explicit empty entry (so
+	// no ambient value leaks through) and is logged here; the strict start
+	// paths refuse it instead.
+	env, eaErr := svcports.ExtraArgsComposeEnv(env, serviceName, svc.ExtraArgs)
+	if eaErr != nil {
+		Log("extra_args: %s: %v; starting without extra args", serviceName, eaErr)
+	}
 	return env
 }
 
