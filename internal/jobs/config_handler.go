@@ -533,6 +533,13 @@ type CitadelManifest struct {
 	// otherwise be silently dropped by the next APPLY_DEVICE_CONFIG.
 	ModelStore                  map[string]string `yaml:"model_store,omitempty"`
 	ModelStoreAllowForeignOwner []string          `yaml:"model_store_allow_foreign_owner,omitempty"`
+	// PinnedModels and AgentsProbeUser mirror cmd/manifest.go CitadelManifest
+	// (citadel #682 P5 and aceteam #8993). They were missing here, so every
+	// APPLY_DEVICE_CONFIG silently removed a node's pinned cache models and its
+	// explicit agents-probe user (citadel-cli#2232). APPLY_DEVICE_CONFIG only
+	// preserves them; DeviceConfig has no field that sets either.
+	PinnedModels    []string `yaml:"pinned_models,omitempty"`
+	AgentsProbeUser string   `yaml:"agents_probe_user,omitempty"`
 }
 
 // ManifestService represents a service entry in the manifest. DesiredStatus is
