@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
 func TestPrintMeshControlPlane(t *testing.T) {
@@ -123,5 +125,84 @@ func TestGatherStatusDataReportsStaleMeshControl(t *testing.T) {
 	if data.MeshControlConnected || data.MeshControlState != string(network.MeshControlStale) {
 		t.Fatalf("mesh control = connected:%t state:%q, want false/stale",
 			data.MeshControlConnected, data.MeshControlState)
+	}
+}
+
+func TestGatherStatusDataReportsUnknownMeshControl(t *testing.T) {
+	cases := []struct {
+		name  string
+		write func(t *testing.T, dir string, now time.Time)
+	}{
+		{
+			name:  "no marker file",
+			write: func(*testing.T, string, time.Time) {},
+		},
+		{
+			name: "marker from a dead worker",
+			write: func(t *testing.T, dir string, now time.Time) {
+				t.Helper()
+				if err := network.RecordMeshSessionObservation(dir, network.MeshSessionMarker{
+					LastCheckAt:     now.Add(-3 * time.Minute),
+					LastMapUpdateAt: now.Add(-3 * time.Minute),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := network.GetNodeConfigDir()
+			markerPath := filepath.Join(dir, "mesh_session.json")
+			t.Cleanup(func() { _ = os.Remove(markerPath) })
+			_ = os.Remove(markerPath)
+
+			tc.write(t, dir, time.Now())
+
+			data, err := gatherStatusData()
+			if err != nil {
+				t.Fatalf("gather status: %v", err)
+			}
+			if data.MeshControlConnected || data.MeshControlState != string(network.MeshControlUnknown) {
+				t.Fatalf("mesh control = connected:%t state:%q, want false/unknown",
+					data.MeshControlConnected, data.MeshControlState)
+			}
+			raw, err := json.Marshal(data)
+			if err != nil {
+				t.Fatalf("marshal status: %v", err)
+			}
+			for _, want := range []string{`"meshControlConnected":false`, `"meshControlState":"unknown"`} {
+				if !strings.Contains(string(raw), want) {
+					t.Fatalf("status JSON missing %s: %s", want, raw)
+				}
+			}
+		})
+	}
+}
+
+func TestMeshPlatformHealthy(t *testing.T) {
+	now := time.Date(2026, 10, 27, 21, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *time.Time {
+		v := now.Add(d)
+		return &v
+	}
+	cases := []struct {
+		name    string
+		snap    worker.WorkerSnapshot
+		apiMode bool
+		want    bool
+	}{
+		{"direct mode is always open", worker.WorkerSnapshot{}, false, true},
+		{"no platform success yet", worker.WorkerSnapshot{}, true, false},
+		{"platform failing", worker.WorkerSnapshot{PlatformOKAt: at(-10 * time.Second), PlatformFailingSince: at(-5 * time.Second)}, true, false},
+		{"recent platform success", worker.WorkerSnapshot{PlatformOKAt: at(-30 * time.Second)}, true, true},
+		{"platform success too old", worker.WorkerSnapshot{PlatformOKAt: at(-61 * time.Second)}, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := meshPlatformHealthy(tc.snap, tc.apiMode, now); got != tc.want {
+				t.Fatalf("meshPlatformHealthy = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }

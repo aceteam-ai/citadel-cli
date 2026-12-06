@@ -44,11 +44,7 @@ func startMeshHealer(ctx context.Context, deviceConfig *DeviceConfig, state *wor
 			if state == nil {
 				return false
 			}
-			snap := state.Snapshot()
-			if snap.PlatformOKAt == nil || snap.PlatformFailingSince != nil {
-				return false
-			}
-			return time.Since(*snap.PlatformOKAt) <= 2*network.MeshHealCheckInterval
+			return meshPlatformHealthy(state.Snapshot(), apiMode, time.Now())
 		}
 	}
 
@@ -59,4 +55,18 @@ func startMeshHealer(ctx context.Context, deviceConfig *DeviceConfig, state *wor
 		Reauth:          reauth,
 		Logf:            func(format string, args ...any) { Log(format, args...) },
 	})
+}
+
+// meshPlatformHealthy is the healer's platform gate. In direct-Redis mode
+// there is no platform API to gate on, so it is open. In API mode the worker
+// must have a recent successful platform call (within two check intervals)
+// and no ongoing failure streak.
+func meshPlatformHealthy(snap worker.WorkerSnapshot, apiMode bool, now time.Time) bool {
+	if !apiMode {
+		return true
+	}
+	if snap.PlatformOKAt == nil || snap.PlatformFailingSince != nil {
+		return false
+	}
+	return now.Sub(*snap.PlatformOKAt) <= 2*network.MeshHealCheckInterval
 }

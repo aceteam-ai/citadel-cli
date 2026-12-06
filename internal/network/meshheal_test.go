@@ -149,6 +149,7 @@ func TestMeshSessionMarkerJitterNeverReadsUnknown(t *testing.T) {
 	// Includes later ticks with smaller positive/schedule-relative offsets than
 	// the tick that last wrote, plus the no-jitter case.
 	jitter := []time.Duration{0, time.Second, -time.Second, time.Second, -time.Second, 0}
+	const ticks = 20
 
 	for _, writeDelay := range []time.Duration{0, 5 * time.Second} {
 		t.Run("writeDelay="+writeDelay.String(), func(t *testing.T) {
@@ -161,21 +162,32 @@ func TestMeshSessionMarkerJitterNeverReadsUnknown(t *testing.T) {
 				Now:     func() time.Time { return now },
 			})
 
-			for i := 0; i < 20; i++ {
+			writeAt := func(i int) time.Time {
 				tick := base.Add(time.Duration(i) * MeshHealCheckInterval)
-				now = tick.Add(jitter[i%len(jitter)]).Add(writeDelay)
-				healer.Tick(context.Background())
+				return tick.Add(jitter[i%len(jitter)]).Add(writeDelay)
+			}
 
-				for at := tick; at.Before(tick.Add(MeshHealCheckInterval)); at = at.Add(time.Second) {
+			// The reader clock advances in real time, one second per step.
+			// At each step it first reads the marker as it exists on disk at
+			// that instant, then runs any tick whose write time it has
+			// reached. A read at a write instant therefore sees the previous
+			// marker, which is the oldest a concurrent reader can observe.
+			next := 0
+			for reader := writeAt(0); reader.Before(writeAt(ticks)); reader = reader.Add(time.Second) {
+				if next > 0 {
 					marker := LoadMeshSessionMarker(dir)
-					state := MeshControlStateFor(marker, at)
-					if state == MeshControlUnknown {
-						t.Fatalf("tick %d: marker read unknown at %s (marker %+v)", i, at, marker)
-					}
-					if state != MeshControlConnected {
-						t.Fatalf("tick %d: healthy session read %q at %s (marker %+v)", i, state, at, marker)
+					if state := MeshControlStateFor(marker, reader); state != MeshControlConnected {
+						t.Fatalf("after tick %d: healthy session read %q at %s (marker %+v)", next-1, state, reader, marker)
 					}
 				}
+				for next < ticks && !reader.Before(writeAt(next)) {
+					now = writeAt(next)
+					healer.Tick(context.Background())
+					next++
+				}
+			}
+			if next != ticks {
+				t.Fatalf("ran %d ticks, want %d", next, ticks)
 			}
 		})
 	}
@@ -359,6 +371,83 @@ func TestMeshHealerFallsBackToAuthkeyWhenNeedsLogin(t *testing.T) {
 	}
 	if len(backend.keys) != 1 || backend.keys[0] != "hskey-fixture" {
 		t.Fatalf("reauth keys = %v", backend.keys)
+	}
+}
+
+func TestMeshHealerDoesNotReauthOnStatusErrorText(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &fakeMeshBackend{
+		statusErr: errors.New("needs login; key expired; not authorized"),
+		redialErr: errors.New("control unavailable"),
+	}
+	reauthCalls := 0
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Reauth: func(context.Context) (string, error) {
+			reauthCalls++
+			return "hskey-fixture", nil
+		},
+		Now: func() time.Time { return now },
+	})
+
+	// Status is never available, only error text. Error text alone must
+	// never mint or apply an authkey.
+	for i := 0; i < 20; i++ {
+		healer.Tick(context.Background())
+		now = now.Add(MeshHealCheckInterval)
+	}
+	redials, reauths := backend.counts()
+	if redials < 1 {
+		t.Fatalf("redials = %d, want >= 1", redials)
+	}
+	if reauthCalls != 0 || reauths != 0 {
+		t.Fatalf("status error text triggered reauth: reauthFetches=%d reauths=%d", reauthCalls, reauths)
+	}
+}
+
+func TestMeshHealerFallsBackToAuthkeyWhenKeyExpired(t *testing.T) {
+	start := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	redialAt := start.Add(meshHealStaleAfter)
+	keyExpiry := redialAt.Add(-time.Minute)
+	cases := []struct {
+		name string
+		self *ipnstate.PeerStatus
+	}{
+		{"self expired", &ipnstate.PeerStatus{Online: false, Expired: true}},
+		{"key expiry passed", &ipnstate.PeerStatus{Online: false, Expired: false, KeyExpiry: &keyExpiry}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := start
+			backend := &fakeMeshBackend{status: runningOfflineStatus(), redialErr: errors.New("control unavailable")}
+			backend.redialFn = func() {
+				backend.setStatus(&ipnstate.Status{BackendState: "Running", Self: tc.self})
+			}
+			reauthCalls := 0
+			healer := NewMeshHealer(MeshHealerConfig{
+				Dir:     t.TempDir(),
+				Backend: backend,
+				Reauth: func(context.Context) (string, error) {
+					reauthCalls++
+					return "hskey-fixture", nil
+				},
+				Now: func() time.Time { return now },
+			})
+
+			healer.Tick(context.Background())
+			now = redialAt
+			healer.Tick(context.Background())
+
+			redials, reauths := backend.counts()
+			if redials != 1 || reauthCalls != 1 || reauths != 1 {
+				t.Fatalf("redials=%d reauthFetches=%d reauths=%d, want 1/1/1", redials, reauthCalls, reauths)
+			}
+			if len(backend.keys) != 1 || backend.keys[0] != "hskey-fixture" {
+				t.Fatalf("reauth keys = %v", backend.keys)
+			}
+		})
 	}
 }
 

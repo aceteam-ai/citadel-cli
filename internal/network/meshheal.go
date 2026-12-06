@@ -11,7 +11,6 @@ package network
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"tailscale.com/ipn/ipnstate"
@@ -265,12 +264,6 @@ func meshNeedsCredential(status *ipnstate.Status, err error, now time.Time) bool
 				return true
 			}
 		}
-	}
-	if err != nil {
-		msg := strings.ToLower(err.Error())
-		return strings.Contains(msg, "needs login") ||
-			strings.Contains(msg, "key expired") ||
-			strings.Contains(msg, "not authorized")
 	}
 	return false
 }
