@@ -188,6 +188,9 @@ func Render(in RenderInput) (*Rendered, *Refusal) {
 		}
 	}
 
+	if harnessregistry.PromptMustFollowPrefix(e.Headless) && (len(flags) > 0 || len(approvalArgs[e.ID]) > 0) {
+		return nil, refuse(ReasonRenderInvalid, "this transport needs the prompt directly after its prefix")
+	}
 	args := append([]string(nil), prefix...)
 	args = append(args, flags...)
 	args = append(args, approvalArgs[e.ID]...)

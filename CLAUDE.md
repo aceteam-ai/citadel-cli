@@ -108,6 +108,14 @@ custody and signed-event boundaries for #1381 are tracked in
 does not prove those boundaries. `publish_linux_test.go` pins late collisions
 and competing publishers with synthetic fake executors.
 
+`acpsession.New` owns which harness may run as an ACP session: a seat-authenticated
+registry entry with an ACP declaration, started with only `Entry.ACPLaunchArgs` and
+`Identity.Env`. `acpsession.Supervisor.Run` owns the pull loop, restart backoff, stop
+sequence and permission decisions; `acpclient.Client` owns the line and message caps and
+refuses hostile input without stopping. `lane run` still refuses seat entries; only the
+hidden `lane acp-run` command runs one. The quota signal is the `BlockClassifier` hook
+and has no default. See `docs/lane-run.md`; tests use a re-exec fake server.
+
 `jobs.FileFetchHandler` owns large-document staging policy. Its endpoint prefix
 is pinned by `FileFetchEndpointPath`; `worker.CreateLegacyHandlersWithOpts`
 advertises `FILE_FETCH` only with supported Linux anonymous staging, a workspace,

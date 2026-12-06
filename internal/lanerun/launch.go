@@ -35,3 +35,9 @@ type Process interface {
 type Launcher interface {
 	Start(Spec) (Process, error)
 }
+
+// ResolveBinary finds name on the absolute entries of searchPath and returns
+// the symlink-resolved path that must be the one executed: a regular
+// executable, owned by this user or root, not writable by group or others. It
+// reports false off Linux, where no run is supported.
+func ResolveBinary(name, searchPath string) (string, bool) { return resolveBinary(name, searchPath) }
