@@ -425,9 +425,10 @@ func runWork(cmd *cobra.Command, args []string) {
 	// ensureOllamaModel's #543 native-ollama pull) and well before the job
 	// dispatch loop (MODEL_CACHE_PULL/MODEL_CACHE_EVICT). See
 	// jobs.InitCacheIndexStore's doc comment for why this is an explicit call
-	// rather than an implicit lazy-open default -- only `citadel work` makes
-	// this call, so every other CLI entry point and every test binary sees a
-	// nil store and skips index writes safely.
+	// rather than an implicit lazy-open default -- this store lives for the whole
+	// process, while the control-center worker opens its own after taking the
+	// worker lock (aceteam-ai/citadel-cli#2229); every other CLI entry point and
+	// every test binary sees a nil store and skips index writes safely.
 	jobs.InitCacheIndexStore(filepath.Join(network.GetNodeConfigDir(), cacheindex.FileName), Log)
 
 	// Single-instance guard (issues #443 / #435). Refuse to start a second worker

@@ -38,6 +38,115 @@ func TestCacheIndexFnDefaultsToNil(t *testing.T) {
 	}
 }
 
+// TestResetCacheIndexStoreReloadsPersistedEntries pins the control-center
+// worker's per-run store lifecycle (aceteam-ai/citadel-cli#2229): after
+// ResetCacheIndexStore, the next InitCacheIndexStore call must reload the file
+// from disk, including writes a separate Store made while no process-wide
+// store was open. A no-op Reset would keep the first run's in-memory snapshot
+// and its next flush would clobber B.
+func TestResetCacheIndexStoreReloadsPersistedEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), cacheindex.FileName)
+	t.Cleanup(ResetCacheIndexStore)
+
+	upsert := func(store *cacheindex.Store, model string) {
+		t.Helper()
+		if err := store.Upsert(cacheindex.Entry{
+			CacheDir: services.LlamaCppCacheDirName,
+			Family:   services.CacheFamilyGGUFDir,
+			Model:    model,
+			Engine:   "llamacpp",
+			Files:    []string{model + ".gguf"},
+		}); err != nil {
+			t.Fatalf("upsert %q: %v", model, err)
+		}
+	}
+
+	upsert(InitCacheIndexStore(path, nil), "a")
+	ResetCacheIndexStore()
+
+	// A separate Store (another writer that held the file while this process
+	// had no store open) records B.
+	upsert(cacheindex.Open(path, nil), "b")
+
+	// The next control-center worker run opens fresh and records C.
+	upsert(InitCacheIndexStore(path, nil), "c")
+
+	loaded, err := cacheindex.Load(path)
+	if err != nil {
+		t.Fatalf("load %s: %v", path, err)
+	}
+	for _, model := range []string{"a", "b", "c"} {
+		if _, ok := loaded.Lookup(services.LlamaCppCacheDirName, model); !ok {
+			t.Errorf("persisted index lost entry %q after a store reset/reopen", model)
+		}
+	}
+}
+
+// TestControlCenterLlamaCppPullThenStartResolvesRepoID is the real control-center
+// sequence from aceteam-ai/citadel-cli#2229: MODEL_CACHE_PULL for llamacpp with a
+// repo id, then SERVICE_START with that same repo id, in one process. The pull
+// must write the cache index entry the start resolves through, and a later
+// worker run reloading the persisted store must resolve the same file.
+func TestControlCenterLlamaCppPullThenStartResolvesRepoID(t *testing.T) {
+	const repo = "org/repo-GGUF"
+	const modelFile = "model-Q4_K_M.gguf"
+	tree := []hfTreeEntry{{Type: "file", Path: modelFile, Size: 8}}
+	useModelStore(t, services.ModelStoreConfig{}, tree, nil)
+	if err := os.MkdirAll(llamaCppCacheDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fake `hf download <repo> --local-dir <dir>`: materialize the file the
+	// repo tree names, exactly the raw-GGUF layout a real pull produces.
+	_, write := fakeBinDir(t)
+	write("hf", `dir=
+prev=
+for arg in "$@"; do
+  if [ "$prev" = "--local-dir" ]; then dir="$arg"; fi
+  prev="$arg"
+done
+[ -n "$dir" ] || exit 1
+printf 'ggufdata' > "$dir/model-Q4_K_M.gguf"
+`)
+
+	pull := func() {
+		t.Helper()
+		out, err := (&ModelCachePullHandler{}).Execute(JobContext{}, pullJob("llamacpp", repo, nil))
+		if err != nil {
+			t.Fatalf("MODEL_CACHE_PULL %q: %v\n%s", repo, err, out)
+		}
+	}
+
+	// Before the fix a control-center worker had no store open, so the pull
+	// recorded nothing and the catalog deploy's SERVICE_START could not resolve
+	// the repo id. Keep this as the regression witness.
+	pull()
+	if got, err := resolveServiceModelFile("llamacpp", repo); err == nil {
+		t.Fatalf("resolved repo id %q to %q without a cache index; the next SERVICE_START must fail when the pull record was dropped", repo, got)
+	}
+
+	// The fixed sequence: open the store the way runTUIWorker does (after the
+	// worker lock, before jobs are handled), then pull and start in one process.
+	path := filepath.Join(t.TempDir(), cacheindex.FileName)
+	InitCacheIndexStore(path, nil)
+	t.Cleanup(ResetCacheIndexStore)
+	pull()
+
+	got, err := resolveServiceModelFile("llamacpp", repo)
+	if err != nil || got != modelFile {
+		t.Fatalf("repo id resolved to (%q, %v), want %q", got, err, modelFile)
+	}
+
+	// A later control-center worker run drops this run's store and reloads the
+	// file from disk; it must resolve the same file as `citadel work` does.
+	ResetCacheIndexStore()
+	InitCacheIndexStore(path, nil)
+	got, err = resolveServiceModelFile("llamacpp", repo)
+	if err != nil || got != modelFile {
+		t.Fatalf("repo id after store reopen resolved to (%q, %v), want %q", got, err, modelFile)
+	}
+}
+
 // TestUpsertCacheIndexEntry_NilStoreIsSilentNoOp exercises the actual
 // call-site helper (not just the seam default) with no store configured: it
 // must neither panic nor log a "warn" (there is nothing to warn about --

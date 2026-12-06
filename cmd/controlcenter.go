@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cacheindex"
 	"github.com/aceteam-ai/citadel-cli/internal/capabilities"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
@@ -2738,13 +2739,20 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// on the control-center-only heartbeat is a documented follow-up, not
 	// silently regressed by this change.
 	//
-	// Same gap for the cache index (citadel #682 P2a): this path never calls
-	// jobs.InitCacheIndexStore, unlike runWork (cmd/work.go). A
-	// MODEL_CACHE_PULL/MODEL_CACHE_EVICT/SERVICE_START dispatched through the
-	// control-center's own consume loop therefore gets a nil cache index
-	// store and skips the write safely (jobs.CacheIndexStore()'s nil
-	// contract) -- consistent with, not worse than, the other TUI-collector
-	// gaps noted above, and not a P2a requirement.
+	// Cache index (citadel #682 P2a, aceteam-ai/citadel-cli#2229): the
+	// control-center worker records MODEL_CACHE_PULL results and resolves
+	// repo-id SERVICE_STARTs through the same store `citadel work` opens, so a
+	// catalog llamacpp deploy resolves the same file here as there. The store
+	// is opened per worker run, after the worker lock above and before the node
+	// job handlers are built, and dropped again before the lock is released.
+	// That lock is the same worklock `citadel work` takes, so the two processes
+	// never hold writable stores on the file at once; the monitor-only branch
+	// returned above, so it never opens the store.
+	jobs.InitCacheIndexStore(filepath.Join(network.GetNodeConfigDir(), cacheindex.FileName),
+		func(format string, args ...any) { activity("info", fmt.Sprintf(format, args...)) })
+	defer jobs.ResetCacheIndexStore()
+	// Defers run in reverse order: the reset above drops the store before
+	// ccWorkerLock.Release, which was deferred earlier in this function.
 	handlers, _ := buildNodeJobHandlers(nodeJobOpts)
 	startNodeLaneBindSocket(ctx, nodeJobOpts)
 
