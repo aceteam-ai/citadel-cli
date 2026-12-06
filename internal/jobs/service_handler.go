@@ -734,7 +734,9 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 				cmd.Env = env
 				out, cmdErr := cmd.CombinedOutput()
 				if cmdErr != nil {
-					err = fmt.Errorf("docker compose up failed: %s", strings.TrimSpace(string(out)))
+					// citadel-cli#1782: when the publish collided on a host port, name
+					// the container holding it and whether citadel manages it.
+					err = serviceStartComposeFailure(rt.EngineBin, string(out), h.ConfigDir)
 				} else {
 					// citadel-cli#1560: best-effort async preload; never blocks or fails the start.
 					startOllamaPreload(svc.Name, svc.OllamaKeepAlive, svc.OllamaPreload, func(f string, a ...any) { ctx.Log("info", "     - "+f, a...) })

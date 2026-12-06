@@ -152,7 +152,7 @@ func InstallFromManifest(manifest *ServiceManifest, composeSrcPath, servicesDir 
 		}
 	}
 	if len(conflicts) > 0 {
-		return nil, fmt.Errorf("port conflict: port(s) %v already in use", conflicts)
+		return nil, portConflictError(conflicts, servicesDir)
 	}
 
 	// 4b/4c. Read the resolved compose once for the container-name collision
@@ -489,4 +489,17 @@ func writeEnvFile(path string, values map[string]string) error {
 	}
 	content := strings.Join(lines, "\n") + "\n"
 	return os.WriteFile(path, []byte(content), 0600)
+}
+
+// portConflictError renders the install-time host-port conflict error, naming the
+// container that holds each port when the runtime can attribute it
+// (aceteam-ai/citadel-cli#1782). Ownership is judged against the node's
+// installed-services manifest, so the module being installed -- which is not in
+// the manifest yet -- can never be reported as its own managed owner.
+func portConflictError(ports []int, servicesDir string) error {
+	msg := fmt.Sprintf("port conflict: port(s) %v already in use", ports)
+	if hint := PortConflictHint(ports, servicesDir, ""); hint != "" {
+		msg += "\n" + hint
+	}
+	return errors.New(msg)
 }
