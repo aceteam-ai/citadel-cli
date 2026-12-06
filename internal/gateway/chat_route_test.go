@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -503,4 +504,77 @@ func TestResolveChatModel(t *testing.T) {
 func serveLoopback(gw *Server, w http.ResponseWriter, req *http.Request) {
 	req.RemoteAddr = "127.0.0.1:40000"
 	gw.mux.ServeHTTP(w, req)
+}
+
+// hostCheckingEngine mimics Ollama: an empty 403 unless the Host header names
+// a loopback address.
+func hostCheckingEngine(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host = r.Host
+		}
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A mesh caller's Host header must not reach the engine: the chat proxy
+// presents the engine's own loopback host:port.
+func TestChatCompletionsSendsEngineHostNotCallerHost(t *testing.T) {
+	engine := hostCheckingEngine(t)
+	port := portOf(t, engine)
+
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions"} {
+		t.Run(path, func(t *testing.T) {
+			gw := newChatGateway(func() []ChatUpstream {
+				return []ChatUpstream{{Engine: "ollama", Port: port, Models: []string{"llama3"}}}
+			})
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"llama3"}`))
+			req.Host = "gateway.example:8443"
+			w := httptest.NewRecorder()
+			serveLoopback(gw, w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (engine saw the caller's Host); body=%q", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// The embeddings upstream is a local engine too and opts in to the same rewrite;
+// an upstream without RewriteHost keeps the caller's Host.
+func TestUpstreamRewriteHost(t *testing.T) {
+	engine := hostCheckingEngine(t)
+	addr := engine.URL[len("http://"):]
+
+	cases := []struct {
+		name    string
+		rewrite bool
+		want    int
+	}{
+		{"rewrite", true, http.StatusOK},
+		{"preserve", false, http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := NewServer(Config{Port: 0, NodeName: "test-node"})
+			gw.AddUpstream("/v1/embeddings", &Upstream{Address: addr, RewriteHost: tc.rewrite})
+			for prefix, up := range gw.config.Upstreams {
+				gw.registerProxy(prefix, up)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", nil)
+			req.Host = "gateway.example:8443"
+			w := httptest.NewRecorder()
+			gw.mux.ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d, want %d", w.Code, tc.want)
+			}
+		})
+	}
 }

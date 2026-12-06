@@ -292,6 +292,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		Director: func(req *http.Request) {
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
+			// Present the engine's own host:port, not the caller's. Ollama
+			// answers an empty 403 to any non-loopback Host header, which
+			// every mesh caller would otherwise send.
+			req.Host = target.Host
 			// Path (/v1/chat/completions or /v1/completions) is forwarded
 			// unchanged — the engine serves the identical path.
 			if sess != nil {

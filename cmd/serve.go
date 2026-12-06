@@ -266,7 +266,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// /v1/embeddings path to the local TEI service (default 127.0.0.1:8102).
 	// TEI exposes the OpenAI-compatible endpoint at the same path, so no prefix
 	// stripping is needed.
-	gw.AddUpstream("/v1/embeddings", &gateway.Upstream{Address: embeddingAddr})
+	gw.AddUpstream("/v1/embeddings", &gateway.Upstream{Address: embeddingAddr, RewriteHost: true})
 
 	// Chat routing (issue #581): expose /v1/chat/completions (+ /v1/completions
 	// and /v1/models) with model->engine resolution so mesh-direct chat to this
