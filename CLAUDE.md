@@ -632,6 +632,30 @@ symlinks and keeps a timestamped backup. `runLocalDoctor` owns the
 first-run checks, and the windows CI job runs the built binary's
 `citadel local doctor`.
 
+`harnessregistry.Parse` owns the harness registry (#2204): the embedded
+`registry.json` decodes strictly (size cap first, unknown, alternate-case and
+repeated fields, trailing data, closed enums, duplicate ids and aliases refused)
+and `Registry.Lookup` resolves an id or an old alias. The data carries no command,
+but two kinds of name in it still become argv and environment once a runner
+renders them, so both are closed: `allowedFlags` is the only flag table and
+`deniedEnvName` refuses loader and runtime variables. The fixed argv prefix comes
+from the `transportArgs` code table keyed by the entry's `headless` id.
+`Entry.validate` decides when an entry may be `supported` (fully bound, no
+VERIFY, config dir and autoupdate switches bound, never the responses wire); no
+entry ships supported until a gateway run is observed. Anything unconfirmed is
+the literal VERIFY, which `Entry.VerifyPaths` reports. `registry.schema.json` is
+a shape check, not a mirror: `Parse` owns cross-entry and cross-field rules, and
+a test runs each bad-document case through both wherever the schema can express
+it. `cmd.newHarnessListCommand` is `citadel harness list`; it writes nothing and
+execs only a version query, though the root pre-run still happens.
+`agentsprobe.OptionsForUID` decides its privilege rule (root resolves the node
+owner and drops to it, and runs nothing when that fails),
+`agentsprobe.ProbeBinary` is the hardened `--version` exec it shares with the
+vendor probe (root with no drop refuses a binary or parent that is not
+root-owned or is writable by others), and `harnessregistry.List` strips control
+characters from probed text. `TestEmbeddedRegistryHasNoPrivateDetails` guards the
+public file.
+
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
 **Key Components:**
