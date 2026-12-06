@@ -2943,7 +2943,10 @@ func runWork(cmd *cobra.Command, args []string) {
 	// user reach a peer's model through this node without mesh access of its own.
 	// Needs no gateway; it only reads mesh-chat.yaml from the node config dir.
 	meshChatCfgDir := network.GetNodeConfigDir()
-	startMeshChatClientSocket(ctx, meshChatCfgDir, newMeshClientHandler(meshGatewayPortFor(loadMeshChatQuiet(meshChatCfgDir))), Log)
+	meshChatHandler := newMeshClientHandler(meshGatewayPortFor(loadMeshChatQuiet(meshChatCfgDir)))
+	startMeshChatClientSocket(ctx, meshChatCfgDir, meshChatHandler, Log)
+	// Per-lane loopback HTTP endpoints (client_http), same lifecycle and handler.
+	startMeshChatClientHTTP(ctx, meshChatCfgDir, meshChatHandler, nil, Log)
 
 	// Start usage syncer if store is available
 	if usageStore != nil {

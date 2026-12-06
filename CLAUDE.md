@@ -2041,6 +2041,13 @@ uid (SO_PEERCRED) may use the client socket, from the explicit allowlist
 `config.LoadMeshChat` reads (empty admits nobody); `cmd.planMeshChatSocket` is the
 one decision the worker and `citadel doctor` share; `serviceborrow.MeshGateway`
 verifies and pins the peer before anything is forwarded.
+Per-lane loopback HTTP (`client_http` in `mesh-chat.yaml`) reuses that handler:
+`meshclient.PeerUID` owns admission, deciding the owning uid of the connecting
+socket from the kernel table (exactly one established match, else refuse; the table
+is the `SocketTable` seam), `meshclient.NewPinnedHandler` fixes the lane's target
+and model so a request cannot override them, and `cmd.planMeshChatHTTP` is the one
+decision the worker and `citadel doctor` share. `config.LoadMeshChat` owns the
+strict validation and rejects the whole file on any error.
 
 ```bash
 citadel mesh models                 # list model -> node/engine/addr across the mesh

@@ -32,6 +32,33 @@ type meshChatDoctorStatus struct {
 	// Warn marks lines worth a [WARN] (a configured thing that is not working).
 	ServingWarn bool
 	ClientWarn  bool
+	// HTTP has one line per configured loopback HTTP lane.
+	HTTP     []string
+	HTTPWarn bool
+}
+
+// meshChatHTTPDoctor describes the configured client_http lanes. reason is why
+// they cannot run on this machine (empty when they can, or none are configured).
+func meshChatHTTPDoctor(plans []meshChatHTTPPlan, reason string, listening func(port int) bool) (lines []string, warn bool) {
+	if reason != "" {
+		return []string{"disabled: " + reason}, true
+	}
+	for _, p := range plans {
+		ids := make([]string, 0, len(p.UIDs))
+		for _, u := range p.UIDs {
+			ids = append(ids, strconv.FormatUint(uint64(u), 10))
+		}
+		model := "any model"
+		if p.Model != "" {
+			model = "model " + p.Model
+		}
+		state := "not listening yet (starts with `citadel work`)"
+		if listening(p.Port) {
+			state = "listening"
+		}
+		lines = append(lines, fmt.Sprintf("127.0.0.1:%d -> %s (%s) for user id(s) %s; %s", p.Port, p.Target, model, strings.Join(ids, ", "), state))
+	}
+	return lines, false
 }
 
 // meshChatDoctorFrom assembles the status from injected observations.
@@ -84,6 +111,9 @@ func renderMeshChatDoctor(w io.Writer, st *meshChatDoctorStatus) {
 	}
 	fmt.Fprintf(w, "  %s serving: %s\n", label(st.ServingWarn), st.Serving)
 	fmt.Fprintf(w, "  %s caller client: %s\n", label(st.ClientWarn), st.Client)
+	for _, l := range st.HTTP {
+		fmt.Fprintf(w, "  %s client HTTP: %s\n", label(st.HTTPWarn), l)
+	}
 }
 
 func loopbackListening(port int) bool {
@@ -105,5 +135,12 @@ func socketExists(path string) bool {
 func currentMeshChatDoctor() *meshChatDoctorStatus {
 	facts, ok := readGatewayFacts()
 	plan := planMeshChatSocket(network.GetNodeConfigDir(), meshclient.Supported)
-	return meshChatDoctorFrom(facts, ok, loopbackListening, plan, socketExists)
+	st := meshChatDoctorFrom(facts, ok, loopbackListening, plan, socketExists)
+	httpPlans, reason := planMeshChatHTTP(network.GetNodeConfigDir(), meshclient.Supported)
+	// A refused file is already reported on the client socket line.
+	if plan.Reason != "" {
+		reason = ""
+	}
+	st.HTTP, st.HTTPWarn = meshChatHTTPDoctor(httpPlans, reason, loopbackListening)
+	return st
 }

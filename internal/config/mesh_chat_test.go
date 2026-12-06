@@ -2,9 +2,11 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -103,5 +105,101 @@ func TestMeshChatDirectoryWritableByOthersIsNotTrusted(t *testing.T) {
 	}
 	if c, err := LoadMeshChat(dir); err != nil || len(c.ClientSocketUIDs) != 1 {
 		t.Fatalf("a 0755 directory is fine: %+v %v", c, err)
+	}
+}
+
+func writeMeshChat(t *testing.T, body string) string {
+	t.Helper()
+	dir := trustedDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "mesh-chat.yaml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestMeshChatClientHTTPLoads(t *testing.T) {
+	dir := writeMeshChat(t, `
+client_socket_uids: [1001]
+client_http:
+  - port: 18080
+    uids: [2001, 2002]
+    target: gpu-node-1
+    model: llama3
+  - port: 18081
+    uids: [2003]
+    target: 7f3a9
+`)
+	c, err := LoadMeshChat(dir)
+	if err != nil || len(c.ClientHTTP) != 2 {
+		t.Fatalf("%+v %v", c, err)
+	}
+	e := c.ClientHTTP[0]
+	if e.Port != 18080 || len(e.UIDs) != 2 || e.Target != "gpu-node-1" || e.Model != "llama3" || c.ClientHTTP[1].Model != "" {
+		t.Errorf("entry wrong: %+v", e)
+	}
+}
+
+func TestMeshChatClientHTTPIsValidatedStrictly(t *testing.T) {
+	for name, body := range map[string]string{
+		"port zero":        "client_http: [{port: 0, uids: [1], target: a}]",
+		"port too high":    "client_http: [{port: 70000, uids: [1], target: a}]",
+		"no uids":          "client_http: [{port: 8080, target: a}]",
+		"empty uids":       "client_http: [{port: 8080, uids: [], target: a}]",
+		"no target":        "client_http: [{port: 8080, uids: [1]}]",
+		"address target":   "client_http: [{port: 8080, uids: [1], target: '100.64.0.2'}]",
+		"v6 target":        "client_http: [{port: 8080, uids: [1], target: '::1'}]",
+		"slash target":     "client_http: [{port: 8080, uids: [1], target: 'a/b'}]",
+		"space target":     "client_http: [{port: 8080, uids: [1], target: 'a b'}]",
+		"duplicate port":   "client_http: [{port: 8080, uids: [1], target: a}, {port: 8080, uids: [2], target: b}]",
+		"control in model": "client_http: [{port: 8080, uids: [1], target: a, model: \"m\\n\"}]",
+		"misspelled key":   "client_http: [{port: 8080, uids: [1], target: a, modle: m}]",
+		"unknown top key":  "client_socket_uid: [1]",
+	} {
+		dir := writeMeshChat(t, body)
+		c, err := LoadMeshChat(dir)
+		if err == nil || len(c.ClientHTTP) != 0 || len(c.ClientSocketUIDs) != 0 {
+			t.Errorf("%s: must fail closed to the deny-all default with an error: %+v %v", name, c, err)
+		}
+	}
+}
+
+func TestMeshChatClientHTTPHonoursTheSameTrustRules(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no unix modes")
+	}
+	dir := writeMeshChat(t, "client_http: [{port: 8080, uids: [1], target: a}]")
+	p := filepath.Join(dir, "mesh-chat.yaml")
+	if err := os.Chmod(p, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := LoadMeshChat(dir); !errors.Is(err, ErrMeshChatConfigUntrusted) || len(c.ClientHTTP) != 0 {
+		t.Fatalf("a writable file must not enable a lane: %+v %v", c, err)
+	}
+	if err := os.Chmod(p, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := LoadMeshChat(dir); !errors.Is(err, ErrMeshChatConfigUntrusted) || len(c.ClientHTTP) != 0 {
+		t.Fatalf("a writable directory must not enable a lane: %+v %v", c, err)
+	}
+}
+
+func TestMeshChatClientHTTPCapsEntries(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("client_http:\n")
+	for i := 0; i < 17; i++ {
+		fmt.Fprintf(&b, "  - {port: %d, uids: [1], target: a}\n", 9000+i)
+	}
+	if _, err := LoadMeshChat(writeMeshChat(t, b.String())); err == nil {
+		t.Fatal("more than the maximum number of lanes must be refused")
+	}
+}
+
+func TestMeshChatEmptyFileIsTheDefault(t *testing.T) {
+	c, err := LoadMeshChat(writeMeshChat(t, ""))
+	if err != nil || len(c.ClientSocketUIDs) != 0 || len(c.ClientHTTP) != 0 {
+		t.Fatalf("%+v %v", c, err)
 	}
 }

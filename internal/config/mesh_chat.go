@@ -1,9 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 
@@ -28,6 +31,83 @@ type MeshChat struct {
 	// PeerGatewayPort is the port peers run their gateway on. Zero means the
 	// gateway default (8443).
 	PeerGatewayPort int `yaml:"peer_gateway_port" json:"peer_gateway_port"`
+
+	// ClientHTTP lists per-lane loopback HTTP endpoints for callers that cannot
+	// use a unix socket. Each entry fixes its own port, admitted users, target
+	// peer and optional model; none of those can be chosen by a request. Absent
+	// or empty means no HTTP listener.
+	ClientHTTP []MeshChatHTTP `yaml:"client_http" json:"client_http"`
+}
+
+// MeshChatHTTP is one per-lane loopback HTTP endpoint (see internal/meshclient).
+type MeshChatHTTP struct {
+	// Port is the 127.0.0.1 port to listen on.
+	Port int `yaml:"port" json:"port"`
+	// UIDs are the local user ids admitted to this endpoint. Never empty.
+	UIDs []uint32 `yaml:"uids" json:"uids"`
+	// Target is the peer every request is sent to: a node name or stable node
+	// id, never an address.
+	Target string `yaml:"target" json:"target"`
+	// Model, when set, is the only model a request may name.
+	Model string `yaml:"model" json:"model"`
+}
+
+const (
+	maxMeshChatHTTPEntries = 16
+	maxMeshChatTargetLen   = 128
+	maxMeshChatModelLen    = 256
+)
+
+// ValidMeshChatTarget reports whether t is acceptable as a mesh chat target: a
+// bounded, printable node name or stable id that is not an address and has no path
+// separators. It owns the form for the config file and for the request header.
+func ValidMeshChatTarget(t string) bool {
+	if t == "" || len(t) > maxMeshChatTargetLen {
+		return false
+	}
+	if _, err := netip.ParseAddr(t); err == nil {
+		return false
+	}
+	for _, r := range t {
+		if r <= ' ' || r == 0x7f || r == '/' || r == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// validate checks the client_http list strictly. Any problem rejects the whole
+// file (the caller falls back to the deny-all default), so a typo can never leave
+// a lane more open than written.
+func (c *MeshChat) validate() error {
+	if len(c.ClientHTTP) > maxMeshChatHTTPEntries {
+		return fmt.Errorf("client_http: at most %d entries", maxMeshChatHTTPEntries)
+	}
+	ports := map[int]bool{}
+	for i, e := range c.ClientHTTP {
+		if e.Port < 1 || e.Port > 65535 {
+			return fmt.Errorf("client_http[%d]: port must be 1-65535", i)
+		}
+		if ports[e.Port] {
+			return fmt.Errorf("client_http[%d]: duplicate port %d", i, e.Port)
+		}
+		ports[e.Port] = true
+		if len(e.UIDs) == 0 {
+			return fmt.Errorf("client_http[%d]: uids must not be empty", i)
+		}
+		if !ValidMeshChatTarget(e.Target) {
+			return fmt.Errorf("client_http[%d]: target must be a node name or stable id (not an address)", i)
+		}
+		if len(e.Model) > maxMeshChatModelLen {
+			return fmt.Errorf("client_http[%d]: model is too long", i)
+		}
+		for _, r := range e.Model {
+			if r < ' ' || r == 0x7f {
+				return fmt.Errorf("client_http[%d]: model contains a control character", i)
+			}
+		}
+	}
+	return nil
 }
 
 const meshChatFile = "mesh-chat.yaml"
@@ -66,8 +146,15 @@ func LoadMeshChat(configDir string) (*MeshChat, error) {
 		return DefaultMeshChat(), fmt.Errorf("read %s: %w", meshChatFile, err)
 	}
 	c := DefaultMeshChat()
-	if err := yaml.Unmarshal(data, c); err != nil {
+	// Unknown keys are refused: a misspelled model or uids key must not silently
+	// loosen a lane.
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
 		return DefaultMeshChat(), fmt.Errorf("parse %s: %w", meshChatFile, err)
+	}
+	if err := c.validate(); err != nil {
+		return DefaultMeshChat(), fmt.Errorf("%s: %w", meshChatFile, err)
 	}
 	return c, nil
 }
