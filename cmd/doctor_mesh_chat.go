@@ -32,9 +32,60 @@ type meshChatDoctorStatus struct {
 	// Warn marks lines worth a [WARN] (a configured thing that is not working).
 	ServingWarn bool
 	ClientWarn  bool
+	// HTTP has one line per configured loopback HTTP lane.
+	HTTP []meshChatLine
 }
 
-// meshChatDoctorFrom assembles the status from injected observations.
+// meshChatLine is one doctor line and whether it deserves a [WARN].
+type meshChatLine struct {
+	Text string
+	Warn bool
+}
+
+// meshChatHTTPDoctor describes the configured client_http lanes. reason is why
+// they cannot run on this machine (empty when they can, or none are configured).
+// listeners reports the sockets listening for connections to the lane's loopback
+// port, read from the kernel table, so a port held by another user is a warning
+// instead of "listening". own is the user id of whoever runs doctor, which is
+// the node's user.
+func meshChatHTTPDoctor(plans []meshChatHTTPPlan, reason string, own uint32, listeners func(port int) ([]meshclient.SocketEntry, error)) []meshChatLine {
+	if reason != "" {
+		return []meshChatLine{{Text: "disabled: " + reason, Warn: true}}
+	}
+	var lines []meshChatLine
+	for _, p := range plans {
+		ids := make([]string, 0, len(p.UIDs))
+		for _, u := range p.UIDs {
+			ids = append(ids, strconv.FormatUint(uint64(u), 10))
+		}
+		model := "any model"
+		if p.Model != "" {
+			model = "model " + p.Model
+		}
+		head := fmt.Sprintf("127.0.0.1:%d -> %s (%s) for user id(s) %s", p.Port, p.Target, model, strings.Join(ids, ", "))
+		rows, err := listeners(p.Port)
+		var foreign []string
+		seen := map[uint32]bool{}
+		for _, r := range rows {
+			if r.UID != own && !seen[r.UID] {
+				seen[r.UID] = true
+				foreign = append(foreign, strconv.FormatUint(uint64(r.UID), 10))
+			}
+		}
+		switch {
+		case err != nil:
+			lines = append(lines, meshChatLine{Text: fmt.Sprintf("%s; cannot tell who holds the port (%v)", head, err), Warn: true})
+		case len(foreign) > 0:
+			lines = append(lines, meshChatLine{Text: fmt.Sprintf("%s; WARNING port %d is held by user id(s) %s, not this node's user (%d): requests to this lane would reach that process. Stop it and restart `citadel work`", head, p.Port, strings.Join(foreign, ", "), own), Warn: true})
+		case len(rows) == 0:
+			lines = append(lines, meshChatLine{Text: head + "; not listening yet (starts with `citadel work`)"})
+		default:
+			lines = append(lines, meshChatLine{Text: head + "; listening (held by this node's user)"})
+		}
+	}
+	return lines
+}
+
 func meshChatDoctorFrom(facts gatewayFacts, haveFacts bool, listening func(port int) bool, plan meshChatSocketPlan, socketPresent func(path string) bool) *meshChatDoctorStatus {
 	st := &meshChatDoctorStatus{}
 	switch {
@@ -84,6 +135,9 @@ func renderMeshChatDoctor(w io.Writer, st *meshChatDoctorStatus) {
 	}
 	fmt.Fprintf(w, "  %s serving: %s\n", label(st.ServingWarn), st.Serving)
 	fmt.Fprintf(w, "  %s caller client: %s\n", label(st.ClientWarn), st.Client)
+	for _, l := range st.HTTP {
+		fmt.Fprintf(w, "  %s client HTTP: %s\n", label(l.Warn), l.Text)
+	}
 }
 
 func loopbackListening(port int) bool {
@@ -105,5 +159,14 @@ func socketExists(path string) bool {
 func currentMeshChatDoctor() *meshChatDoctorStatus {
 	facts, ok := readGatewayFacts()
 	plan := planMeshChatSocket(network.GetNodeConfigDir(), meshclient.Supported)
-	return meshChatDoctorFrom(facts, ok, loopbackListening, plan, socketExists)
+	st := meshChatDoctorFrom(facts, ok, loopbackListening, plan, socketExists)
+	httpPlans, reason := planMeshChatHTTP(network.GetNodeConfigDir(), meshclient.Supported)
+	// A refused file is already reported on the client socket line.
+	if plan.Reason != "" {
+		reason = ""
+	}
+	st.HTTP = meshChatHTTPDoctor(httpPlans, reason, uint32(os.Getuid()), func(port int) ([]meshclient.SocketEntry, error) {
+		return meshclient.LoopbackListeners(meshclient.ProcSocketTable{}, uint16(port))
+	})
+	return st
 }

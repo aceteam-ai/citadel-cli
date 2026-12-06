@@ -100,8 +100,90 @@ The target is a node name or a stable node id, never an address. Only
 and only `Content-Type` and `Accept` set; streaming works. The serving node
 meters the call against the caller node.
 
-`citadel doctor` has a MESH CHAT section: whether this node serves mesh chat and
-whether the client socket is enabled, for which user ids.
+`citadel doctor` has a MESH CHAT section: whether this node serves mesh chat,
+whether the client socket is enabled for which user ids, and each configured
+loopback HTTP lane.
+
+## Calling a peer over loopback HTTP (one lane per user)
+
+Some harnesses speak the OpenAI API over HTTP and cannot use a unix socket as a
+base URL. For them the node can listen on `127.0.0.1`, one port per lane, and admit
+only the local users named for that lane. The lane is served by the same forwarding
+handler as the socket (same discovery, same verified, pinned, mesh-only dial, same
+fresh outbound request), so everything above about headers and paths holds.
+
+```yaml
+client_http:
+  - port: 18080                  # 127.0.0.1 only
+    uids: [1001]                 # who may use this lane; never empty
+    target: gpu-node-1           # node name or stable id, fixed for the lane
+    model: llama3                # optional: the only model a request may name
+```
+
+Then restart `citadel work`. Linux only; other systems refuse to start the listener
+and `citadel doctor` says so. The harness uses `http://127.0.0.1:18080/v1` as its
+base URL. It needs no credential: if its client insists on an API key, any dummy
+value works, because the listener never reads `Authorization`.
+
+- **Admission is by the owner of the connecting socket, not by anything the client
+  sends.** For each accepted connection the node finds the client's own socket in
+  the kernel's table (`/proc/net/tcp` and `tcp6`), by the connection's address and
+  port pair, and reads the user id the kernel records for it. The connection is
+  closed before a byte is read unless that id is in the lane's `uids`. Exactly one
+  established entry must match: none (the client already left), several, or an
+  unreadable table all refuse. IPv4-mapped addresses are matched as IPv4. The id
+  is that of the user who created the socket; a process that inherited or was
+  passed a descriptor created by an admitted user is that user's for this purpose,
+  so keep the lane's user to processes you intend.
+- **The request cannot steer the call.** The target is the lane's `target`;
+  `X-Citadel-Mesh-Target` from the request is overwritten. When `model` is set, a
+  request body must be one JSON object with exactly one key spelled `model`
+  whose string value is that model. A different, missing, repeated (in any letter
+  case), differently cased or non-string `model`, or anything but whitespace after
+  the object, gets `403 model_not_permitted` before any peer is contacted.
+  Without `model`, the body is not inspected beyond what the forwarding handler
+  does.
+- **Loopback only.** The listener binds `127.0.0.1`; there is no setting for
+  another address. Other users on the machine can reach the port but are closed
+  immediately unless they are in `uids`. While the lane is up the node also holds
+  `[::1]` on the same port (when the host has IPv6 loopback) and applies the same
+  admission there, so no one else can bind the IPv6 port. If that port is already
+  taken the node logs who holds it and still serves IPv4.
+- Only `POST /v1/chat/completions` and `/v1/completions` are forwarded (no model
+  list endpoint); streaming is relayed. At most a few requests are in flight across
+  all lanes and the socket.
+
+### Keep the lane port from being taken
+
+A lane port is only reserved while `citadel work` holds it. During an update
+restart, a crash restart or a reboot, another local user can bind
+`127.0.0.1:<port>` first. The worker then cannot serve the lane, logs a refusal that
+names the user id holding the port, and anything configured to use that port
+talks to the other user's listener instead of the node. Three things protect you:
+
+- `citadel doctor` reads the kernel's socket table for each lane port and warns
+  when the listener is not owned by the user running the node (run it as that
+  user). A bare "something answers" is never reported as healthy. Check it after
+  every restart or reboot of the node.
+- Configure the harness with the literal `http://127.0.0.1:<port>/v1`, never
+  `localhost`: a resolver that prefers `::1` would otherwise reach whoever holds
+  that address.
+- Where the node's worker can bind a port below `net.ipv4.ip_unprivileged_port_start`
+  (it runs as root or has `CAP_NET_BIND_SERVICE`; the default threshold is 1024),
+  choose a port there: unprivileged users cannot bind it at all. Ports citadel
+  already uses for its own listeners and managed services are refused in the file.
+
+Do not allowlist a user id that falls inside another user's subordinate id range
+(`/etc/subuid`): that user can create sockets owned by that id through a user
+namespace and would be admitted as the lane's user. Use ids outside every range.
+
+`mesh-chat.yaml` is read with the same rules as above (regular file, not writable
+by others, directory not writable by others). The `client_http` list is validated
+strictly: a port outside 1-65535, an empty `uids`, a target that is not a node name
+or stable id, a repeated port, or more than 16 lanes rejects the whole file, as does
+any unknown key, so a typo can never leave a lane more open than written. A
+rejected file enables nothing, including the client socket, and `citadel doctor`
+shows the reason.
 
 ## A known loopback caveat
 

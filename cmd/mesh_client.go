@@ -17,9 +17,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
@@ -150,6 +152,75 @@ func startMeshChatClientSocket(ctx context.Context, cfgDir string, handler http.
 		close(done)
 	}()
 	return done
+}
+
+// meshChatHTTPPlan is one per-lane loopback HTTP endpoint from mesh-chat.yaml.
+type meshChatHTTPPlan struct {
+	Port   int
+	UIDs   []uint32
+	Target string
+	Model  string
+}
+
+// planMeshChatHTTP reads the client_http lanes from cfgDir. A refused or invalid
+// file yields no lanes and the reason (planMeshChatSocket reports the same
+// refusal for the socket). On an OS that cannot
+// serve them the lanes are not returned and the reason says why. It is shared by
+// the worker and `citadel doctor` so they cannot disagree.
+func planMeshChatHTTP(cfgDir string, supported bool) ([]meshChatHTTPPlan, string) {
+	cfg, err := config.LoadMeshChat(cfgDir)
+	if err != nil {
+		return nil, err.Error()
+	}
+	if len(cfg.ClientHTTP) == 0 {
+		return nil, ""
+	}
+	if !supported {
+		return nil, "the client HTTP endpoint is only supported on Linux"
+	}
+	plans := make([]meshChatHTTPPlan, 0, len(cfg.ClientHTTP))
+	for _, e := range cfg.ClientHTTP {
+		plans = append(plans, meshChatHTTPPlan{Port: e.Port, UIDs: e.UIDs, Target: e.Target, Model: e.Model})
+	}
+	return plans, ""
+}
+
+// startMeshChatClientHTTP starts one loopback HTTP listener per configured lane,
+// each wrapping the shared forwarding handler with that lane's fixed target and
+// model. table is the kernel socket table (nil means the real one; tests inject
+// one). It returns one channel per started listener (nil when none start).
+func startMeshChatClientHTTP(ctx context.Context, cfgDir string, handler http.Handler, table meshclient.SocketTable, logf func(string, ...any)) []<-chan error {
+	plans, reason := planMeshChatHTTP(cfgDir, meshclient.Supported)
+	if len(plans) == 0 {
+		if reason != "" {
+			logf("mesh chat client HTTP endpoints disabled: %s", reason)
+		}
+		return nil
+	}
+	var dones []<-chan error
+	for _, p := range plans {
+		done := make(chan error, 1)
+		dones = append(dones, done)
+		go func(p meshChatHTTPPlan) {
+			err := meshclient.ServeLoopback(ctx, meshclient.LoopbackConfig{
+				Addr:        net.JoinHostPort("127.0.0.1", strconv.Itoa(p.Port)),
+				AllowedUIDs: p.UIDs,
+				Table:       table,
+				Handler:     meshclient.NewPinnedHandler(handler, p.Target, p.Model),
+				Logf:        logf,
+			})
+			var held *meshclient.PortHeldError
+			switch {
+			case errors.As(err, &held):
+				logf("mesh chat client HTTP endpoint REFUSED on port %d: %v; `citadel doctor` shows the holder", p.Port, err)
+			case err != nil:
+				logf("mesh chat client HTTP endpoint on port %d stopped: %v", p.Port, err)
+			}
+			done <- err
+			close(done)
+		}(p)
+	}
+	return dones
 }
 
 // resolveMeshClientSocket picks the socket a caller should use: the --socket

@@ -23,10 +23,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/netip"
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/mesh"
 	"github.com/aceteam-ai/citadel-cli/internal/serviceborrow"
 )
@@ -39,7 +39,6 @@ const (
 	// MaxRequestBytes bounds a forwarded request body (the gateway applies the
 	// same bound on its side).
 	MaxRequestBytes = 8 << 20
-	maxTargetLen    = 128
 	maxInFlight     = 8
 	// connectTimeout bounds peer verification and the gateway certificate
 	// bootstrap (a TLS handshake blocks until a deadline).
@@ -77,21 +76,8 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 }
 
 // validTarget accepts a node name or stable id: bounded, printable, and not an
-// address.
-func validTarget(t string) bool {
-	if t == "" || len(t) > maxTargetLen {
-		return false
-	}
-	if _, err := netip.ParseAddr(t); err == nil {
-		return false
-	}
-	for _, r := range t {
-		if r <= ' ' || r == 0x7f || r == '/' || r == '\\' {
-			return false
-		}
-	}
-	return true
-}
+// address. The rule lives in config so the file and the request agree.
+func validTarget(t string) bool { return config.ValidMeshChatTarget(t) }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !allowedPaths[r.URL.Path] {
