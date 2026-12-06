@@ -83,6 +83,11 @@ type tunBackend struct {
 	srvStop  context.CancelFunc
 	srvDone  chan struct{}
 	devClose func()
+
+	// statusFn overrides the in-process LocalBackend status call in tests,
+	// which need to simulate a lookup that blocks. Production leaves it nil
+	// and Status uses lb.Status.
+	statusFn func() *ipnstate.Status
 }
 
 // DefaultTUNName is the interface citadel asks the OS for. On macOS the name
@@ -348,13 +353,37 @@ func (b *tunBackend) Close() error {
 }
 
 func (b *tunBackend) Status(ctx context.Context) (*ipnstate.Status, error) {
-	b.mu.Lock()
-	lb := b.lb
-	b.mu.Unlock()
-	if lb == nil {
-		return nil, fmt.Errorf("not connected to network")
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return lb.Status(), nil
+	b.mu.Lock()
+	lb, statusFn := b.lb, b.statusFn
+	b.mu.Unlock()
+	if statusFn == nil {
+		if lb == nil {
+			return nil, fmt.Errorf("not connected to network")
+		}
+		statusFn = lb.Status
+	}
+	return statusWithContext(ctx, statusFn)
+}
+
+// statusWithContext runs an in-process status lookup that cannot itself be
+// canceled, returning as soon as ctx is done instead of waiting on the
+// backend lock. The lookup goroutine may finish later; there is no way to
+// interrupt it, but the caller is no longer blocked by it.
+func statusWithContext(ctx context.Context, status func() *ipnstate.Status) (*ipnstate.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	done := make(chan *ipnstate.Status, 1)
+	go func() { done <- status() }()
+	select {
+	case st := <-done:
+		return st, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (b *tunBackend) TailscaleIPs() (netip.Addr, netip.Addr) {
