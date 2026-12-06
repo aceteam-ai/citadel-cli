@@ -35,15 +35,16 @@ func NewPinnedHandler(next http.Handler, target, model string) http.Handler {
 }
 
 // requestModel returns the top-level "model" string of a JSON object. It reports
-// false when the body is not an object, has no model, has the key more than once
-// (including with different letter case, which Go's decoder would also match), or
-// the value is not a string: anything the peer could read differently.
+// false when the body is not exactly one object, has no key spelled exactly
+// "model", has that key (in any letter case) more than once, has a non-string
+// value, or has anything but whitespace after the object: each of those is
+// something the peer could read differently from what was checked.
 func requestModel(body []byte) (string, bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
 		return "", false
 	}
-	model, seen := "", 0
+	model, seen, exact := "", 0, false
 	for dec.More() {
 		kt, err := dec.Token()
 		if err != nil {
@@ -56,13 +57,17 @@ func requestModel(body []byte) (string, bool) {
 		}
 		if strings.EqualFold(key, "model") {
 			seen++
+			exact = key == "model"
 			if err := json.Unmarshal(raw, &model); err != nil {
 				return "", false
 			}
 		}
 	}
-	if _, err := dec.Token(); err != nil || seen != 1 {
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
 		return "", false
 	}
-	return model, true
+	if _, err := dec.Token(); err != io.EOF {
+		return "", false
+	}
+	return model, seen == 1 && exact
 }

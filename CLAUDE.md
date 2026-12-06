@@ -2047,7 +2047,11 @@ socket from the kernel table (exactly one established match, else refuse; the ta
 is the `SocketTable` seam), `meshclient.NewPinnedHandler` fixes the lane's target
 and model so a request cannot override them, and `cmd.planMeshChatHTTP` is the one
 decision the worker and `citadel doctor` share. `config.LoadMeshChat` owns the
-strict validation and rejects the whole file on any error.
+strict validation (including refusing ports in `services.ClaimedHostPorts`) and
+rejects the whole file on any error. A lane port another user holds is a refusal,
+not a degraded start: `meshclient.ServeLoopback` returns `PortHeldError` naming the
+holder, and doctor judges the port from `meshclient.LoopbackListeners` (the same
+table), never from a bare dial.
 
 ```bash
 citadel mesh models                 # list model -> node/engine/addr across the mesh

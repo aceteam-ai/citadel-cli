@@ -16,6 +16,9 @@ import (
 // stateEstablished is TCP_ESTABLISHED in the kernel's socket table.
 const stateEstablished = 0x01
 
+// stateListen is TCP_LISTEN.
+const stateListen = 0x0a
+
 // SocketEntry is one row of the kernel's TCP socket table.
 type SocketEntry struct {
 	Local, Remote netip.AddrPort
@@ -68,6 +71,27 @@ func PeerUID(table SocketTable, local, remote netip.AddrPort) (uint32, error) {
 	return found.UID, nil
 }
 
+// LoopbackListeners returns the LISTEN rows a connection to 127.0.0.1:port or
+// [::1]:port would reach: a socket bound to exactly that address or to the
+// wildcard of either family. It is how a lane port taken by another user is seen.
+func LoopbackListeners(table SocketTable, port uint16) ([]SocketEntry, error) {
+	entries, err := table.Snapshot()
+	if err != nil {
+		return nil, fmt.Errorf("read socket table: %w", err)
+	}
+	var out []SocketEntry
+	for _, e := range entries {
+		a := e.Local.Addr().Unmap()
+		if e.State != stateListen || e.Local.Port() != port {
+			continue
+		}
+		if a.IsUnspecified() || a == netip.AddrFrom4([4]byte{127, 0, 0, 1}) || a == netip.IPv6Loopback() {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
 func norm(a netip.AddrPort) netip.AddrPort {
 	return netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
 }
@@ -75,36 +99,45 @@ func norm(a netip.AddrPort) netip.AddrPort {
 // ProcSocketTable reads /proc/net/tcp and /proc/net/tcp6 of the calling
 // process's network namespace.
 type ProcSocketTable struct {
-	// Paths overrides the files read; empty means the two /proc/net files. A
-	// missing tcp6 file (IPv6 disabled) is not an error; a missing tcp file is.
-	Paths []string
+	// TCP and TCP6 override the files read; empty means the /proc/net files. A
+	// missing TCP6 file (IPv6 disabled) is not an error; a missing TCP file is.
+	TCP, TCP6 string
 }
 
 // Snapshot implements SocketTable.
 func (t ProcSocketTable) Snapshot() ([]SocketEntry, error) {
-	paths := t.Paths
-	optional := false
-	if len(paths) == 0 {
-		paths = []string{"/proc/net/tcp", "/proc/net/tcp6"}
-		optional = true
+	v4, v6 := t.TCP, t.TCP6
+	if v4 == "" {
+		v4 = "/proc/net/tcp"
 	}
-	var all []SocketEntry
-	for i, p := range paths {
-		f, err := os.Open(p)
-		if err != nil {
-			if optional && i > 0 && errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			return nil, err
-		}
-		es, err := parseProcNet(f, binary.NativeEndian)
-		_ = f.Close()
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", p, err)
-		}
-		all = append(all, es...)
+	if v6 == "" {
+		v6 = "/proc/net/tcp6"
 	}
-	return all, nil
+	all, err := readProcNet(v4)
+	if err != nil {
+		return nil, err
+	}
+	more, err := readProcNet(v6)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return all, nil
+		}
+		return nil, err
+	}
+	return append(all, more...), nil
+}
+
+func readProcNet(path string) ([]SocketEntry, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	es, err := parseProcNet(f, binary.NativeEndian)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return es, nil
 }
 
 // parseProcNet parses the /proc/net/tcp{,6} format. Addresses are printed as hex

@@ -159,11 +159,71 @@ func TestProcSocketTableReadsFilesAndToleratesNoIPv6(t *testing.T) {
 	if err := os.WriteFile(v4, []byte(procHeader+rowV4Client), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	es, err := ProcSocketTable{Paths: []string{v4}}.Snapshot()
+	es, err := ProcSocketTable{TCP: v4, TCP6: filepath.Join(dir, "missing6")}.Snapshot()
 	if err != nil || len(es) != 1 {
 		t.Fatalf("%v %v", es, err)
 	}
-	if _, err := (ProcSocketTable{Paths: []string{filepath.Join(dir, "missing")}}).Snapshot(); err == nil {
+	if _, err := (ProcSocketTable{TCP: filepath.Join(dir, "missing")}).Snapshot(); err == nil {
 		t.Fatal("a missing explicit table file must be an error")
+	}
+}
+
+func TestProcSocketTableMissingIPv4FileIsFatalEvenWhenIPv6Exists(t *testing.T) {
+	dir := t.TempDir()
+	v6 := filepath.Join(dir, "tcp6")
+	if err := os.WriteFile(v6, []byte(procHeader+rowV6Client), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (ProcSocketTable{TCP: filepath.Join(dir, "missing"), TCP6: v6}).Snapshot(); err == nil {
+		t.Fatal("without the IPv4 table the read must fail, not return a partial view")
+	}
+	// A present IPv4 file with a malformed IPv6 file is also an error.
+	v4 := filepath.Join(dir, "tcp")
+	if err := os.WriteFile(v4, []byte(procHeader+rowV4Client), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(dir, "bad6")
+	if err := os.WriteFile(bad, []byte(procHeader+"   0: junk\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (ProcSocketTable{TCP: v4, TCP6: bad}).Snapshot(); err == nil {
+		t.Fatal("a malformed IPv6 table must fail the read")
+	}
+}
+
+func TestLoopbackListenersFindsWhoCouldReceiveALaneConnection(t *testing.T) {
+	lsn := func(local string, uid uint32) SocketEntry {
+		return SocketEntry{Local: ap(local), Remote: ap("0.0.0.0:0"), State: stateListen, UID: uid}
+	}
+	tb := &fakeTable{entries: []SocketEntry{
+		lsn("127.0.0.1:18080", 1000), // the lane itself
+		lsn("0.0.0.0:18080", 2000),   // wildcard squatter
+		lsn("[::]:18080", 3000),      // v6 wildcard squatter
+		lsn("[::1]:18080", 4000),     // v6 loopback squatter
+		lsn("[::ffff:127.0.0.1]:18080", 5000),
+		lsn("127.0.0.2:18080", 6000),                         // a different loopback address: cannot receive 127.0.0.1
+		lsn("192.0.2.9:18080", 7000),                         // a LAN address: cannot receive loopback
+		lsn("127.0.0.1:18081", 8000),                         // another port
+		entry("127.0.0.1:18080", "127.0.0.1:50000", 1, 9000), // not a listener
+	}}
+	rows, err := LoopbackListeners(tb, 18080)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []uint32
+	for _, r := range rows {
+		got = append(got, r.UID)
+	}
+	want := []uint32{1000, 2000, 3000, 4000, 5000}
+	if len(got) != len(want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	}
+	if _, err := LoopbackListeners(&fakeTable{err: errors.New("x")}, 1); err == nil {
+		t.Fatal("an unreadable table must be an error")
 	}
 }

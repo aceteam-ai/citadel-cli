@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/aceteam-ai/citadel-cli/services"
 )
 
 // MeshChat is the operator's configuration of the caller-node mesh chat client
@@ -76,6 +78,14 @@ func ValidMeshChatTarget(t string) bool {
 	return true
 }
 
+// reservedMeshChatPort reports whether port is claimed by a listener or managed
+// service citadel itself runs (services.ClaimedHostPorts), so a lane never
+// collides with one at bind time.
+func reservedMeshChatPort(port int) (string, bool) {
+	owner, ok := services.ClaimedHostPorts()[port]
+	return owner, ok
+}
+
 // validate checks the client_http list strictly. Any problem rejects the whole
 // file (the caller falls back to the deny-all default), so a typo can never leave
 // a lane more open than written.
@@ -92,6 +102,9 @@ func (c *MeshChat) validate() error {
 			return fmt.Errorf("client_http[%d]: duplicate port %d", i, e.Port)
 		}
 		ports[e.Port] = true
+		if owner, ok := reservedMeshChatPort(e.Port); ok {
+			return fmt.Errorf("client_http[%d]: port %d is already claimed by citadel (%s)", i, e.Port, owner)
+		}
 		if len(e.UIDs) == 0 {
 			return fmt.Errorf("client_http[%d]: uids must not be empty", i)
 		}

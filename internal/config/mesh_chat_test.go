@@ -143,16 +143,16 @@ func TestMeshChatClientHTTPIsValidatedStrictly(t *testing.T) {
 	for name, body := range map[string]string{
 		"port zero":        "client_http: [{port: 0, uids: [1], target: a}]",
 		"port too high":    "client_http: [{port: 70000, uids: [1], target: a}]",
-		"no uids":          "client_http: [{port: 8080, target: a}]",
-		"empty uids":       "client_http: [{port: 8080, uids: [], target: a}]",
-		"no target":        "client_http: [{port: 8080, uids: [1]}]",
-		"address target":   "client_http: [{port: 8080, uids: [1], target: '100.64.0.2'}]",
-		"v6 target":        "client_http: [{port: 8080, uids: [1], target: '::1'}]",
-		"slash target":     "client_http: [{port: 8080, uids: [1], target: 'a/b'}]",
-		"space target":     "client_http: [{port: 8080, uids: [1], target: 'a b'}]",
-		"duplicate port":   "client_http: [{port: 8080, uids: [1], target: a}, {port: 8080, uids: [2], target: b}]",
-		"control in model": "client_http: [{port: 8080, uids: [1], target: a, model: \"m\\n\"}]",
-		"misspelled key":   "client_http: [{port: 8080, uids: [1], target: a, modle: m}]",
+		"no uids":          "client_http: [{port: 18080, target: a}]",
+		"empty uids":       "client_http: [{port: 18080, uids: [], target: a}]",
+		"no target":        "client_http: [{port: 18080, uids: [1]}]",
+		"address target":   "client_http: [{port: 18080, uids: [1], target: '100.64.0.2'}]",
+		"v6 target":        "client_http: [{port: 18080, uids: [1], target: '::1'}]",
+		"slash target":     "client_http: [{port: 18080, uids: [1], target: 'a/b'}]",
+		"space target":     "client_http: [{port: 18080, uids: [1], target: 'a b'}]",
+		"duplicate port":   "client_http: [{port: 18080, uids: [1], target: a}, {port: 18080, uids: [2], target: b}]",
+		"control in model": "client_http: [{port: 18080, uids: [1], target: a, model: \"m\\n\"}]",
+		"misspelled key":   "client_http: [{port: 18080, uids: [1], target: a, modle: m}]",
 		"unknown top key":  "client_socket_uid: [1]",
 	} {
 		dir := writeMeshChat(t, body)
@@ -167,7 +167,7 @@ func TestMeshChatClientHTTPHonoursTheSameTrustRules(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("no unix modes")
 	}
-	dir := writeMeshChat(t, "client_http: [{port: 8080, uids: [1], target: a}]")
+	dir := writeMeshChat(t, "client_http: [{port: 18080, uids: [1], target: a}]")
 	p := filepath.Join(dir, "mesh-chat.yaml")
 	if err := os.Chmod(p, 0o666); err != nil {
 		t.Fatal(err)
@@ -201,5 +201,34 @@ func TestMeshChatEmptyFileIsTheDefault(t *testing.T) {
 	c, err := LoadMeshChat(writeMeshChat(t, ""))
 	if err != nil || len(c.ClientSocketUIDs) != 0 || len(c.ClientHTTP) != 0 {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestMeshChatClientHTTPRefusesPortsCitadelAlreadyUses(t *testing.T) {
+	for _, port := range []int{8080, 8443, 8444, 7860, 8101} {
+		body := fmt.Sprintf("client_http: [{port: %d, uids: [1], target: a}]", port)
+		if c, err := LoadMeshChat(writeMeshChat(t, body)); err == nil || len(c.ClientHTTP) != 0 {
+			t.Errorf("port %d belongs to a citadel listener and must be refused: %+v %v", port, c, err)
+		}
+	}
+	if _, err := LoadMeshChat(writeMeshChat(t, "client_http: [{port: 18080, uids: [1], target: a}]")); err != nil {
+		t.Errorf("an unclaimed port must load: %v", err)
+	}
+}
+
+func TestMeshChatClientHTTPCapsModelLength(t *testing.T) {
+	ok := "client_http: [{port: 18080, uids: [1], target: a, model: " + strings.Repeat("m", 256) + "}]"
+	if _, err := LoadMeshChat(writeMeshChat(t, ok)); err != nil {
+		t.Fatalf("a model at the cap must load: %v", err)
+	}
+	long := "client_http: [{port: 18080, uids: [1], target: a, model: " + strings.Repeat("m", 257) + "}]"
+	if c, err := LoadMeshChat(writeMeshChat(t, long)); err == nil || len(c.ClientHTTP) != 0 {
+		t.Fatalf("a model over the cap must be refused: %+v %v", c, err)
+	}
+}
+
+func TestMeshChatTargetLengthCap(t *testing.T) {
+	if !ValidMeshChatTarget(strings.Repeat("a", 128)) || ValidMeshChatTarget(strings.Repeat("a", 129)) {
+		t.Error("target length cap not enforced at 128")
 	}
 }

@@ -1,8 +1,10 @@
 package meshclient
 
 import (
+	"fmt"
 	"net"
 	"net/http"
+	"syscall"
 )
 
 // LoopbackConfig configures ServeLoopback: one per-lane HTTP endpoint on
@@ -24,3 +26,21 @@ type LoopbackConfig struct {
 	// Ready, when set, is called with the bound address once listening.
 	Ready func(net.Addr)
 }
+
+// PortHeldError means the lane port is already bound by another socket, so this
+// lane is not served and clients of that port would reach whoever holds it.
+type PortHeldError struct {
+	Port int
+	// UIDs are the owners of the LISTEN rows found for the port (empty when the
+	// table could not say).
+	UIDs []uint32
+}
+
+func (e *PortHeldError) Error() string {
+	if len(e.UIDs) == 0 {
+		return fmt.Sprintf("mesh chat HTTP endpoint: port %d is already in use by another socket, so this lane is NOT served; whatever holds it receives that lane's requests", e.Port)
+	}
+	return fmt.Sprintf("mesh chat HTTP endpoint: port %d is already held by user id(s) %v, so this lane is NOT served; whatever holds it receives that lane's requests", e.Port, e.UIDs)
+}
+
+func (e *PortHeldError) Unwrap() error { return syscall.EADDRINUSE }

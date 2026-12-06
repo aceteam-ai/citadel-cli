@@ -59,6 +59,12 @@ func TestPinnedModelRefusesAnythingButTheModel(t *testing.T) {
 		"not an object": `["m"]`,
 		"garbage":       `{"model":`,
 		"prefix":        `{"model":"m2"}`,
+		"second object": `{"model":"m"}{"model":"other"}`,
+		"trailing junk": `{"model":"m"} junk`,
+		"trailing json": `{"model":"m"} []`,
+		"last wins":     `{"model":"other","model":"m"}`,
+		"sole variant":  `{"Model":"m"}`,
+		"upper variant": `{"MODEL":"m"}`,
 	} {
 		next := &recorder{}
 		rec := pinnedDo(NewPinnedHandler(next, "p", "m"), body, nil)
@@ -80,5 +86,13 @@ func TestUnpinnedModelDoesNotInspectTheBody(t *testing.T) {
 	next := &recorder{}
 	if rec := pinnedDo(NewPinnedHandler(next, "p", ""), `not json`, nil); rec.Code != 200 || next.body != "not json" {
 		t.Fatalf("code %d body %q", rec.Code, next.body)
+	}
+}
+
+func TestPinnedModelAllowsOnlyWhitespaceAfterTheObject(t *testing.T) {
+	next := &recorder{}
+	h := NewPinnedHandler(next, "p", "m")
+	if rec := pinnedDo(h, "{\"model\":\"m\"} \n\t", nil); rec.Code != 200 {
+		t.Fatalf("trailing whitespace must be accepted: %d", rec.Code)
 	}
 }

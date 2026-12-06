@@ -209,7 +209,11 @@ func startMeshChatClientHTTP(ctx context.Context, cfgDir string, handler http.Ha
 				Handler:     meshclient.NewPinnedHandler(handler, p.Target, p.Model),
 				Logf:        logf,
 			})
-			if err != nil {
+			var held *meshclient.PortHeldError
+			switch {
+			case errors.As(err, &held):
+				logf("mesh chat client HTTP endpoint REFUSED on port %d: %v; `citadel doctor` shows the holder", p.Port, err)
+			case err != nil:
 				logf("mesh chat client HTTP endpoint on port %d stopped: %v", p.Port, err)
 			}
 			done <- err

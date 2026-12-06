@@ -334,3 +334,99 @@ func TestLoopbackLaneRefusesAnotherModelWithoutContactingAPeer(t *testing.T) {
 		t.Fatalf("response %q, resolves %d, connects %v", b, resolves.Load(), gw.connects)
 	}
 }
+
+func TestLoopbackRefusesWhenAnEntryIsMissingEvenForUIDZero(t *testing.T) {
+	// A failed lookup yields uid 0 alongside its error. If the error were ignored,
+	// a lane that lists root would admit every connection it could not identify.
+	s, tb := startWithFake(t, []uint32{0, 4001}, 4001, "none", nil)
+	out, _ := roundTrip(t, dialRegistered(t, s, tb))
+	if out != "" || s.hits.Load() != 0 {
+		t.Fatalf("a connection with no table entry was served: %q", out)
+	}
+}
+
+func TestLoopbackAdmitAddrsRefusesANonLoopbackClient(t *testing.T) {
+	local := netip.MustParseAddrPort("127.0.0.1:18080")
+	for _, client := range []string{"192.0.2.5:50000", "100.64.0.9:50000", "[2001:db8::1]:50000"} {
+		remote := netip.MustParseAddrPort(client)
+		// A table row exists and the owner is allowlisted: only the address
+		// check can refuse.
+		tb := &fakeTable{entries: []SocketEntry{{Local: remote, Remote: local, State: 1, UID: 4001}}}
+		l := &admitTCPListener{allowed: []uint32{4001}, table: tb}
+		if l.admitAddrs(local, remote) {
+			t.Errorf("client %s is not on loopback and must be refused", client)
+		}
+	}
+	remote := netip.MustParseAddrPort("127.0.0.1:50000")
+	tb := &fakeTable{entries: []SocketEntry{{Local: remote, Remote: local, State: 1, UID: 4001}}}
+	if !(&admitTCPListener{allowed: []uint32{4001}, table: tb}).admitAddrs(local, remote) {
+		t.Error("control: a loopback client with a matching listed row must be admitted")
+	}
+}
+
+func TestLoopbackNamesTheHolderWhenThePortIsTaken(t *testing.T) {
+	squatter, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer squatter.Close()
+	port := squatter.Addr().(*net.TCPAddr).Port
+	tb := &fakeTable{entries: []SocketEntry{{Local: netip.MustParseAddrPort(squatter.Addr().String()), Remote: netip.MustParseAddrPort("0.0.0.0:0"), State: stateListen, UID: 9999}}}
+	err = ServeLoopback(context.Background(), LoopbackConfig{Addr: fmt.Sprintf("127.0.0.1:%d", port), AllowedUIDs: []uint32{1}, Table: tb, Handler: http.NotFoundHandler()})
+	var held *PortHeldError
+	if !errors.As(err, &held) || held.Port != port || len(held.UIDs) != 1 || held.UIDs[0] != 9999 {
+		t.Fatalf("got %v, want a PortHeldError naming uid 9999", err)
+	}
+	if !strings.Contains(err.Error(), "9999") || !strings.Contains(err.Error(), "NOT served") {
+		t.Errorf("message must name the holder and say the lane is not served: %v", err)
+	}
+	// A table that cannot be read still refuses, just without a name.
+	err = ServeLoopback(context.Background(), LoopbackConfig{Addr: fmt.Sprintf("127.0.0.1:%d", port), AllowedUIDs: []uint32{1}, Table: &fakeTable{err: errors.New("x")}, Handler: http.NotFoundHandler()})
+	if !errors.As(err, &held) || len(held.UIDs) != 0 {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func ipv6Loopback() bool {
+	l, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		return false
+	}
+	_ = l.Close()
+	return true
+}
+
+// While the lane is up another user must not be able to take the IPv6 loopback
+// port, and a client reaching it over ::1 is admitted by the same rule.
+func TestLoopbackAlsoHoldsTheIPv6PortAndAdmitsByUIDThere(t *testing.T) {
+	if !ipv6Loopback() {
+		t.Skip("no IPv6 loopback on this host")
+	}
+	if _, err := (ProcSocketTable{}).Snapshot(); err != nil {
+		t.Skipf("/proc/net/tcp not readable here: %v", err)
+	}
+	own := uint32(os.Getuid())
+	s := startLoopback(t, []uint32{own}, nil, nil)
+	if l, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", s.addr.Port())); err == nil {
+		_ = l.Close()
+		t.Fatal("another user could bind the IPv6 loopback port while the lane is up")
+	}
+	c, err := net.Dial("tcp6", fmt.Sprintf("[::1]:%d", s.addr.Port()))
+	if err != nil {
+		t.Fatalf("the lane does not answer on ::1: %v", err)
+	}
+	if out, _ := roundTrip(t, c); !strings.HasSuffix(out, "served") {
+		t.Errorf("listed uid over ::1 not served: %q", out)
+	}
+	_ = c.Close()
+
+	s2 := startLoopback(t, []uint32{own + 1}, nil, nil)
+	c, err = net.Dial("tcp6", fmt.Sprintf("[::1]:%d", s2.addr.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := roundTrip(t, c); out != "" || s2.hits.Load() != 0 {
+		t.Errorf("an unlisted uid over ::1 was served: %q", out)
+	}
+	_ = c.Close()
+}
