@@ -589,3 +589,68 @@ func TestIntentionalManualUpdatePolicyIsInformational(t *testing.T) {
 		t.Fatalf("doctor policy not informational: %q", out.String())
 	}
 }
+
+func TestDoctorMeshChatSection(t *testing.T) {
+	yes := func(int) bool { return true }
+	no := func(int) bool { return false }
+	present := func(string) bool { return true }
+	absent := func(string) bool { return false }
+	off := meshChatSocketPlan{}
+
+	t.Run("serving gateway and enabled client socket", func(t *testing.T) {
+		plan := meshChatSocketPlan{Enabled: true, Path: "/run/mc/client.sock", UIDs: []uint32{1001, 1002}}
+		st := meshChatDoctorFrom(gatewayFacts{Port: 8443, MeshIP: "100.64.0.9"}, true, yes, plan, present)
+		var buf bytes.Buffer
+		renderMeshChatDoctor(&buf, st)
+		out := buf.String()
+		for _, want := range []string{"MESH CHAT", "serves mesh chat", "port 8443", "metered", "client socket enabled at /run/mc/client.sock", "1001, 1002", "socket present"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing %q in:\n%s", want, out)
+			}
+		}
+		if st.ServingWarn || st.ClientWarn {
+			t.Errorf("a healthy node must not warn: %+v", st)
+		}
+	})
+	t.Run("no gateway recorded", func(t *testing.T) {
+		st := meshChatDoctorFrom(gatewayFacts{}, false, yes, off, absent)
+		if !strings.Contains(st.Serving, "does not serve mesh chat") || st.ServingWarn {
+			t.Errorf("%+v", st)
+		}
+		if !strings.Contains(st.Client, "not enabled") || !strings.Contains(st.Client, "client_socket_uids") {
+			t.Errorf("%+v", st)
+		}
+	})
+	t.Run("recorded but not listening or no mesh listener", func(t *testing.T) {
+		if st := meshChatDoctorFrom(gatewayFacts{Port: 8443, MeshIP: "100.64.0.9"}, true, no, off, absent); !st.ServingWarn || !strings.Contains(st.Serving, "nothing answers") {
+			t.Errorf("%+v", st)
+		}
+		if st := meshChatDoctorFrom(gatewayFacts{Port: 8443}, true, yes, off, absent); !st.ServingWarn || !strings.Contains(st.Serving, "no mesh listener") {
+			t.Errorf("%+v", st)
+		}
+	})
+	t.Run("client socket refused config and not yet created", func(t *testing.T) {
+		st := meshChatDoctorFrom(gatewayFacts{}, false, yes, meshChatSocketPlan{Reason: "mesh-chat.yaml is writable by another user"}, absent)
+		if !st.ClientWarn || !strings.Contains(st.Client, "disabled: mesh-chat.yaml is writable") {
+			t.Errorf("%+v", st)
+		}
+		st = meshChatDoctorFrom(gatewayFacts{}, false, yes, meshChatSocketPlan{Enabled: true, Path: "/p", UIDs: []uint32{7}}, absent)
+		if !strings.Contains(st.Client, "not present yet") {
+			t.Errorf("%+v", st)
+		}
+	})
+	t.Run("section never changes the exit decision", func(t *testing.T) {
+		r := doctorReport{dockerHealth: platform.DockerHealth{OK: true}, meshChat: &meshChatDoctorStatus{ServingWarn: true, ClientWarn: true}}
+		if !r.ok() {
+			t.Error("informational mesh chat warnings must not fail doctor")
+		}
+	})
+}
+
+func TestDoctorReportRendersMeshChatSection(t *testing.T) {
+	var buf bytes.Buffer
+	renderDoctorReport(&buf, doctorReport{meshChat: &meshChatDoctorStatus{Serving: "serves mesh chat: x", Client: "client socket enabled: y"}})
+	if !strings.Contains(buf.String(), "MESH CHAT") || !strings.Contains(buf.String(), "serves mesh chat: x") {
+		t.Errorf("section missing from the full report:\n%s", buf.String())
+	}
+}

@@ -220,6 +220,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &probe)
 	model := strings.TrimSpace(probe.Model)
 
+	// A call from a verified mesh peer is metered: the usage record is reserved
+	// BEFORE any engine is contacted, and the call is refused if it cannot be
+	// (see mesh_chat_meter.go). A loopback caller gets a nil session.
+	sess, w, admitted := s.admitMeshChat(w, r, model, len(body))
+	if !admitted {
+		return
+	}
+	if sess != nil {
+		defer sess.finish()
+	}
+
 	port, engine, ok, wrote := s.resolveWithFallback(r.Context(), w, model, lister(), installedLister, swapper)
 	if wrote {
 		// resolveWithFallback already wrote a 503 (model_warming or a swap
@@ -230,6 +241,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeChatError(w, http.StatusNotFound, "model_not_found",
 			fmt.Sprintf("model %q not served on this node", model))
 		return
+	}
+
+	if sess != nil {
+		sess.engine = engine
 	}
 
 	// Record the dispatch against the resolved engine (citadel #691) before
@@ -257,6 +272,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			req.URL.Host = target.Host
 			// Path (/v1/chat/completions or /v1/completions) is forwarded
 			// unchanged — the engine serves the identical path.
+			if sess != nil {
+				// A compressed body would hide the usage object from the meter.
+				req.Header.Del("Accept-Encoding")
+			}
 			req.Header.Set("X-Forwarded-For", req.RemoteAddr)
 			req.Header.Set("X-Forwarded-Proto", "https")
 			if nodeName != "" {

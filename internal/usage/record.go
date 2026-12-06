@@ -74,6 +74,13 @@ type UsageRecord struct {
 	Receipts          []map[string]any
 	ReceiptsTruncated int
 
+	// Verified caller identity of a call served to a mesh peer (mesh chat):
+	// the peer's stable device id and owner id as vouched by the coordination
+	// server's WhoIs, never a client-supplied value. Empty for work this node
+	// ran for itself.
+	CallerStableID string
+	CallerOwnerID  string
+
 	// Sync status
 	Synced bool
 }

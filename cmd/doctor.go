@@ -73,6 +73,7 @@ type doctorReport struct {
 	updateDiagnosisNote string
 	browserReadiness    []browserReadinessCheck
 	webUINotice         string
+	meshChat            *meshChatDoctorStatus
 }
 
 // ok reports whether doctor found a problem worth a non-zero exit. Engine
@@ -164,6 +165,7 @@ func runDoctorChecks() doctorReport {
 	r := runDoctorChecksFor(platform.IsDarwin(), currentManagedServiceHealth)
 	r.updateDiagnostics, r.updateDiagnosisNote = currentManagedUpdateDiagnostics()
 	r.browserReadiness = cobrowseReadiness(nodePermissionsDir(), productionBrowserReadinessProbes())
+	r.meshChat = currentMeshChatDoctor()
 	if resolveNodeDirOverride() == "" {
 		if state, err := apps.LoadState(); err == nil {
 			if _, installed := state.Get("ollama-webui"); installed {
@@ -349,6 +351,8 @@ func renderDoctorReport(w io.Writer, r doctorReport) {
 			fmt.Fprintf(w, "  %s %s\n", warnColor.Sprint("[WARN]"), warning)
 		}
 	}
+
+	renderMeshChatDoctor(w, r.meshChat)
 
 	headerColor.Fprintln(w, "\nWORKER UPDATE INSTALL")
 	fmt.Fprintln(w, "  (informational: privilege-separated installs are supported; effective permissions require the worker's own preflight)")
