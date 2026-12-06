@@ -686,3 +686,9 @@ func (e *Entry) HasTestedVersion(v string) bool {
 	}
 	return false
 }
+
+// Validate re-runs the parse-time checks on one entry. A runner that is handed
+// a registry value it did not decode itself calls this before rendering from it,
+// so a hand-built entry cannot name a variable, flag or transport that Parse
+// would have refused.
+func (e *Entry) Validate() error { return e.validate() }

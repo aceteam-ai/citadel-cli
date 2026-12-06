@@ -1211,6 +1211,49 @@ not something pane/process metadata can prove. The CLI and worker share
 `laneinventory.Encode`; native acceptance and limits are in
 `docs/lane-inventory.md`. Do not run native inventory to test fixture source.
 
+`lanerun.Run` owns `citadel lane run` (#2205): one task, one harness, one run, as
+a quarantined lane. `lanerun.ParseProfiles` owns the per-repo lane profile
+(class `quarantined`, its own file read through `harnessdriver.ReadPrivateLeaf`,
+not harness.yaml, whose parser stays unchanged). It refuses unknown keys, soft
+limits, free-text commands, an unknown toolchain id and any harness whose
+registry gateway status is not `supported` (`gateway_wire_unsupported`, rechecked
+by `lanerun.CheckRenderable` at run time), and `Profile.Digest` (written into
+every run.json) covers the toolchain row. `lanerun.toolchainTable` owns the
+closed setup, test template and target rule rows; this package does not execute
+them (#2206 does). `lanerun.Render` builds the child from the registry entry
+alone: env names come from its bindings, argv is `harnessregistry.TransportArgs`,
+the closed flag switches, `lanerun.approvalArgs` and one fixed prompt, and the
+task text goes in a file in the checkout, never argv. `approvalArgs` gets its first
+row with the live verification that first marks an entry supported (until then
+`TestRenderRefusesWithoutAVerifiedApprovalRow` pins the refusal), and a
+template-bound entry is refused until a renderer exists.
+`lanerun.prepareWorkspace` leaves history up to the base only. `workspace.diff`
+owns the patch boundary: after the kill sweep it creates a fresh directory
+(repository without templates, index, empty home, and a copy of the checkout made
+by `snapshotTree` through `os.Root`) and runs git there with the attributes read
+from the empty tree, so nothing the contained harness tree could write except
+plain file contents reaches a git the runner starts. That holds only while no
+same-user process survived the kill (one started through a user service or
+multiplexer can write into the fresh directory), which is what #2207's separate
+uid fixes. `treeProcess.Kill` (Linux only; other
+platforms refuse) kills by process tree under child-subreaper, so a setsid or
+double-forked descendant dies too; it does not reach a process started by a
+service outside the tree, and it kills every descendant that was not already a
+child when the harness started, so it is for a dedicated process. Until the
+identity separation of #2207 the harness runs as the runner's own user and can
+reach the node's credentials, the profile file, the bundle past the base and
+earlier outboxes; an outbox directory is not an authority until then (see
+`docs/lane-run.md`). `lanerun.Classify` owns the outcome order (runner exit and
+timers, registry signals, gateway receipts, then the gate); content with no
+gateway receipt is not publishable. `lanerun.EvaluateGate` covers added lines
+and REPORT.md. The seams other slices fill are `lanerun.Gateway` (sealed key
+store and forwarder, #2207; the production `UnwiredGateway` fails closed as a
+credential outcome), `lanerun.EgressLock` (#2208; told the harness uid) and
+`lanerun.IdentityCheck` (#2207); a private repo profile refuses without a proven
+lock and a wired identity check. The worktree cap covers the whole per-run
+directory. Memory and process-count caps are not in the schema until they can be
+enforced. See `docs/lane-run.md`.
+
 `meetingcapacity.Capacity` owns the inactive #1505 meeting-intake custody
 model: one shared reservation, exact incarnation/job binding, uncertain-read
 quarantine and post-executor-exit resource confirmation. It has no wire or
