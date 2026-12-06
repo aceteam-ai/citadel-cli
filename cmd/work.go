@@ -1852,6 +1852,9 @@ func runWork(cmd *cobra.Command, args []string) {
 			Version:     Version,
 			Agent:       agentProviders,
 			SelfMeshIPs: selfMeshIPs,
+			// Loopback-only peer list carrying this worker's own WireGuard
+			// session protocol per peer.
+			MeshPeers: workerMeshPeers,
 			// The control listener's SSH-key deployment honors the operator's
 			// live SSH permission, read strictly per request.
 			SSHDeployAllowed: nodeSSHDeployAllowed,

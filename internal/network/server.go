@@ -666,6 +666,44 @@ type PeerInfo struct {
 	LatencyMs  float64 `json:"latency_ms,omitempty"` // Ping latency in milliseconds
 	Connection string  `json:"connection,omitempty"` // "direct" or "relay"
 	Relay      string  `json:"relay,omitempty"`      // DERP region code if relay
+	// Protocol is the WireGuard session protocol of this process's current
+	// session with the peer: "wg-v1" or "wg-v1-ts-pqh-v1" (hybrid
+	// post-quantum handshake). Empty when no session exists yet or the
+	// library does not report one. It describes the session of the process
+	// that built this value; another process negotiates its own sessions.
+	Protocol string `json:"protocol,omitempty"`
+}
+
+// peerInfoFromStatus maps one tsnet peer to PeerInfo. The same-owner filter is
+// the caller's job; this only translates fields.
+func peerInfoFromStatus(peer *ipnstate.PeerStatus) PeerInfo {
+	info := PeerInfo{
+		Hostname: peer.HostName,
+		DNSName:  peer.DNSName,
+		Online:   peer.Online,
+		OS:       peer.OS,
+		ExitNode: peer.ExitNode,
+		Protocol: peer.Protocol,
+	}
+
+	// Get the first IPv4 address if available
+	for _, ip := range peer.TailscaleIPs {
+		if ip.Is4() {
+			info.IP = ip.String()
+			break
+		}
+	}
+
+	// Format last seen time
+	if !peer.LastSeen.IsZero() {
+		info.LastSeen = peer.LastSeen.Format("2006-01-02 15:04:05")
+	}
+
+	// Check if shared by another user
+	if peer.ShareeNode {
+		info.ShareeFor = "shared"
+	}
+	return info
 }
 
 // GetPeers returns a list of peer nodes on the network.
@@ -701,31 +739,7 @@ func (s *NetworkServer) GetPeers(ctx context.Context) ([]PeerInfo, error) {
 			continue
 		}
 
-		info := PeerInfo{
-			Hostname: peer.HostName,
-			DNSName:  peer.DNSName,
-			Online:   peer.Online,
-			OS:       peer.OS,
-			ExitNode: peer.ExitNode,
-		}
-
-		// Get the first IPv4 address if available
-		for _, ip := range peer.TailscaleIPs {
-			if ip.Is4() {
-				info.IP = ip.String()
-				break
-			}
-		}
-
-		// Format last seen time
-		if !peer.LastSeen.IsZero() {
-			info.LastSeen = peer.LastSeen.Format("2006-01-02 15:04:05")
-		}
-
-		// Check if shared by another user
-		if peer.ShareeNode {
-			info.ShareeFor = "shared"
-		}
+		info := peerInfoFromStatus(peer)
 
 		peers = append(peers, info)
 	}

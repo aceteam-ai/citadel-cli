@@ -42,6 +42,10 @@ type StatusData struct {
 
 	// Peers
 	Peers []PeerInfo `json:"peers,omitempty"`
+	// PeersSource says whose WireGuard sessions the peers' protocol values
+	// describe: "worker" (the running worker's own) or "local" (this command's
+	// own, which a separate process negotiates for itself).
+	PeersSource string `json:"peersSource,omitempty"`
 
 	// Job queue (optional)
 	JobQueueEnabled bool   `json:"jobQueueEnabled,omitempty"`
@@ -471,6 +475,9 @@ func (m StatusModel) formatPeerLine(peer PeerInfo) string {
 		if peer.ConnType != "" {
 			extra += " " + tui.MutedStyle.Render("["+peer.ConnType+"]")
 		}
+	}
+	if peer.Protocol != "" {
+		extra += " " + tui.MutedStyle.Render("{"+peer.Protocol+"}")
 	}
 
 	return fmt.Sprintf("  %s %s %s", indicator, name, extra)
