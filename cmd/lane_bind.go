@@ -17,7 +17,7 @@ import (
 var errLaneBind = errors.New("lane binding refused")
 
 func newLaneBindCommand() *cobra.Command {
-	parent := &cobra.Command{Use: "lane", Short: "Manage this process's lane binding", Args: cobra.NoArgs}
+	parent := &cobra.Command{Use: "lane", Short: "Bind a harness to its node lane and run lane tasks", Args: cobra.NoArgs}
 	parent.AddCommand(&cobra.Command{
 		Use: "bind", Short: "Bind this live harness to its node lane", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -68,6 +68,7 @@ func newLaneBindCommand() *cobra.Command {
 			return nil
 		},
 	})
+	parent.AddCommand(newLaneRunCommand(liveLaneRunDeps()))
 	return parent
 }
 

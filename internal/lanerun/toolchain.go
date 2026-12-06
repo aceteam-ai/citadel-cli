@@ -1,0 +1,71 @@
+package lanerun
+
+import "sort"
+
+// TargetsToken is the one placeholder a test command template may carry. The
+// consumer (citadel lane score, #2206) replaces it with the packages or files
+// its target rule selects; nothing from a profile, task or patch reaches it.
+const TargetsToken = "{targets}"
+
+// Toolchain is one row of the closed toolchain table. A repository profile names
+// a row by id and can say nothing else about commands: the setup argv, the test
+// command template and the target selection rule are code, so a profile (data
+// supplied by a platform or an operator) can never declare a command.
+//
+// This package owns the table and its digest; it does not execute the setup or
+// test rows. They are consumed by the validation and scoring commands (#2206).
+type Toolchain struct {
+	ID string `json:"id"`
+	// SetupArgv builds the checkout from its lock file.
+	SetupArgv []string `json:"setup_argv"`
+	// TestTemplate is the test command with TargetsToken where targets go.
+	TestTemplate []string `json:"test_template"`
+	// TargetRule names the code that selects test targets for a patch.
+	TargetRule string `json:"target_rule"`
+	// OfflineArgs and OfflineEnv are applied when the profile's repo block says
+	// offline, so a pre-warmed cache is the only source.
+	OfflineArgs []string `json:"offline_args"`
+	OfflineEnv  []string `json:"offline_env"`
+}
+
+// toolchainTable is the closed list of toolchain ids.
+var toolchainTable = map[string]Toolchain{
+	"go": {
+		ID:           "go",
+		SetupArgv:    []string{"go", "mod", "download"},
+		TestTemplate: []string{"go", "test", "-race", "-count=1", TargetsToken},
+		TargetRule:   "go_changed_packages",
+		OfflineEnv:   []string{"GOPROXY=off", "GOFLAGS=-mod=readonly", "GOTOOLCHAIN=local"},
+	},
+	"python_uv": {
+		ID:           "python_uv",
+		SetupArgv:    []string{"uv", "sync", "--frozen"},
+		TestTemplate: []string{"uv", "run", "--frozen", "pytest", TargetsToken},
+		TargetRule:   "python_changed_tests",
+		OfflineArgs:  []string{"--offline"},
+		OfflineEnv:   []string{"UV_OFFLINE=1"},
+	},
+}
+
+// ToolchainIDs returns the closed list of toolchain ids, sorted.
+func ToolchainIDs() []string {
+	ids := make([]string, 0, len(toolchainTable))
+	for id := range toolchainTable {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// LookupToolchain returns a copy of the table row for id.
+func LookupToolchain(id string) (Toolchain, bool) {
+	t, ok := toolchainTable[id]
+	if !ok {
+		return Toolchain{}, false
+	}
+	t.SetupArgv = append([]string(nil), t.SetupArgv...)
+	t.TestTemplate = append([]string(nil), t.TestTemplate...)
+	t.OfflineArgs = append([]string(nil), t.OfflineArgs...)
+	t.OfflineEnv = append([]string(nil), t.OfflineEnv...)
+	return t, true
+}
