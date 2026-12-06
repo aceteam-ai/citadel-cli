@@ -1,0 +1,434 @@
+package harnessregistry
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/santhosh-tekuri/jsonschema/v5"
+)
+
+func embeddedMap(t *testing.T) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(EmbeddedJSON(), &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func harnessAt(m map[string]any, i int) map[string]any {
+	return m["harnesses"].([]any)[i].(map[string]any)
+}
+
+func byID(t *testing.T, m map[string]any, id string) map[string]any {
+	t.Helper()
+	for _, h := range m["harnesses"].([]any) {
+		if hm := h.(map[string]any); hm["id"] == id {
+			return hm
+		}
+	}
+	t.Fatalf("no harness %q", id)
+	return nil
+}
+
+// supportedMap returns the embedded document with claude (which binds every
+// variable and both isolation switches) marked supported. The shipped registry
+// has no supported entry yet, so rules about supported entries run on this.
+func supportedMap(t *testing.T) map[string]any {
+	t.Helper()
+	m := embeddedMap(t)
+	byID(t, m, "claude")["gateway"].(map[string]any)["status"] = "supported"
+	return m
+}
+
+func compileSchema(t *testing.T) *jsonschema.Schema {
+	t.Helper()
+	c := jsonschema.NewCompiler()
+	c.Draft = jsonschema.Draft2020
+	if err := c.AddResource("registry.schema.json", bytes.NewReader(SchemaJSON())); err != nil {
+		t.Fatal(err)
+	}
+	s, err := c.Compile("registry.schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestEmbeddedRegistryParsesAndMatchesSchema(t *testing.T) {
+	reg, err := Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, e := range reg.Harnesses {
+		ids = append(ids, e.ID)
+	}
+	if got, want := strings.Join(ids, ","), "opencode,qwen,pi,claude,codex"; got != want {
+		t.Fatalf("ids = %s, want %s", got, want)
+	}
+	if err := compileSchema(t).Validate(embeddedMap(t)); err != nil {
+		t.Fatalf("embedded registry violates its schema: %v", err)
+	}
+}
+
+type mutation struct {
+	name string
+	edit func(m map[string]any)
+	// parseOnly marks rules the JSON Schema cannot express (cross-entry or
+	// cross-field), so only Parse is expected to refuse them.
+	parseOnly bool
+}
+
+func TestParseAndSchemaRefuseBadDocuments(t *testing.T) {
+	cases := []mutation{
+		{name: "unknown top-level field", edit: func(m map[string]any) { m["extra"] = 1 }},
+		{name: "unknown entry field", edit: func(m map[string]any) { harnessAt(m, 0)["argv"] = []any{"rm"} }},
+		{name: "unknown nested field", edit: func(m map[string]any) {
+			harnessAt(m, 0)["gateway"].(map[string]any)["command"] = "x"
+		}},
+		{name: "bad schema version", edit: func(m map[string]any) { m["schema_version"] = 2 }},
+		{name: "unknown wire", edit: func(m map[string]any) { harnessAt(m, 0)["wire"] = "grpc" }},
+		{name: "unknown gateway status", edit: func(m map[string]any) {
+			harnessAt(m, 0)["gateway"].(map[string]any)["status"] = "maybe"
+		}},
+		{name: "unknown transport id", edit: func(m map[string]any) { harnessAt(m, 0)["headless"] = "bash_c" }},
+		{name: "curl install method", edit: func(m map[string]any) {
+			harnessAt(m, 0)["install"] = map[string]any{"method": "curl_bash"}
+		}},
+		{name: "npm without pinned version", edit: func(m map[string]any) {
+			delete(harnessAt(m, 0)["install"].(map[string]any), "version")
+		}},
+		{name: "manual install with package", edit: func(m map[string]any) {
+			harnessAt(m, 2)["install"] = map[string]any{"method": "manual", "package": "pi"}
+		}},
+		{name: "binary with a path", edit: func(m map[string]any) { harnessAt(m, 0)["binary"] = "/usr/bin/opencode" }},
+		{name: "bad tested date", edit: func(m map[string]any) {
+			harnessAt(m, 0)["tested_versions"] = []any{map[string]any{"version": "1.0.0", "date": "2026-13-45"}}
+		}},
+		{name: "bad tested version", edit: func(m map[string]any) {
+			harnessAt(m, 0)["tested_versions"] = []any{map[string]any{"version": "latest", "date": "2026-12-02"}}
+		}},
+		{name: "exit code out of range", edit: func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "observed", "exit_codes": []any{256}}
+		}},
+		{name: "VERIFY signal with patterns", edit: func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "VERIFY", "stderr_patterns": []any{"x"}}
+		}},
+		{name: "unknown template id", edit: func(m map[string]any) {
+			harnessAt(m, 0)["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "template", "name": "evil", "slot": "baseURL"}
+		}},
+		{name: "env binding with lowercase name", edit: func(m map[string]any) {
+			harnessAt(m, 1)["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "env", "name": "base url"}
+		}},
+		{name: "flag with whitespace", edit: func(m map[string]any) {
+			harnessAt(m, 2)["instructions"].(map[string]any)["disable"] = map[string]any{"kind": "flag", "name": "--a --b"}
+		}},
+		{name: "supported with VERIFY base url", edit: func(m map[string]any) {
+			e := byID(t, m, "claude")
+			e["gateway"].(map[string]any)["status"] = "supported"
+			e["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "VERIFY"}
+		}},
+		{name: "supported without primary model", edit: func(m map[string]any) {
+			e := byID(t, m, "claude")
+			e["gateway"].(map[string]any)["status"] = "supported"
+			e["gateway"].(map[string]any)["models"] = []any{}
+		}},
+		{name: "supported with VERIFY config_dir", edit: func(m map[string]any) {
+			e := byID(t, m, "claude")
+			e["gateway"].(map[string]any)["status"] = "supported"
+			e["config_isolation"].(map[string]any)["config_dir"] = map[string]any{"kind": "VERIFY"}
+		}},
+		{name: "supported with VERIFY disable_autoupdate", edit: func(m map[string]any) {
+			e := byID(t, m, "claude")
+			e["gateway"].(map[string]any)["status"] = "supported"
+			e["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "VERIFY"}
+		}},
+		{name: "supported with none disable_autoupdate", edit: func(m map[string]any) {
+			e := byID(t, m, "claude")
+			e["gateway"].(map[string]any)["status"] = "supported"
+			e["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "none"}
+		}},
+		{name: "loader env as a binding", edit: func(m map[string]any) {
+			harnessAt(m, 1)["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "env", "name": "NODE_OPTIONS"}
+		}},
+		{name: "loader env as a switch", edit: func(m map[string]any) {
+			harnessAt(m, 0)["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "env", "name": "LD_PRELOAD", "value": "1"}
+		}},
+		{name: "dyld env as a switch", edit: func(m map[string]any) {
+			harnessAt(m, 0)["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "env", "name": "DYLD_INSERT_LIBRARIES"}
+		}},
+		{name: "PATH as a switch", edit: func(m map[string]any) {
+			harnessAt(m, 0)["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "env", "name": "PATH", "value": "x"}
+		}},
+		{name: "flag outside the allowed table", edit: func(m map[string]any) {
+			harnessAt(m, 2)["instructions"].(map[string]any)["disable"] = map[string]any{"kind": "flag", "name": "--dangerously-skip-permissions"}
+		}},
+		{name: "switch value starting with a dash", edit: func(m map[string]any) {
+			harnessAt(m, 0)["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "env", "name": "OPENCODE_DISABLE_AUTOUPDATE", "value": "--inspect"}
+		}},
+		{name: "repeated tested version", parseOnly: true, edit: func(m map[string]any) {
+			tv := map[string]any{"version": "1.0.0", "date": "2026-12-02"}
+			harnessAt(m, 0)["tested_versions"] = []any{tv, tv}
+		}},
+		{name: "too many entries", edit: func(m map[string]any) {
+			hs := m["harnesses"].([]any)
+			for i := 0; i < MaxEntries; i++ {
+				c := map[string]any{}
+				b, _ := json.Marshal(hs[0])
+				_ = json.Unmarshal(b, &c)
+				c["id"] = fmt.Sprintf("h%d", i)
+				c["aliases"] = []any{}
+				hs = append(hs, c)
+			}
+			m["harnesses"] = hs
+		}},
+		{name: "duplicate id", parseOnly: true, edit: func(m map[string]any) { harnessAt(m, 1)["id"] = "opencode" }},
+		{name: "alias collides with id", parseOnly: true, edit: func(m map[string]any) { harnessAt(m, 1)["aliases"] = []any{"pi"} }},
+		{name: "alias collides with alias", parseOnly: true, edit: func(m map[string]any) {
+			harnessAt(m, 1)["aliases"] = []any{"same"}
+			harnessAt(m, 3)["aliases"] = []any{"same"}
+		}},
+		{name: "responses wire marked supported", parseOnly: true, edit: func(m map[string]any) {
+			e := byID(t, m, "codex")
+			e["gateway"] = map[string]any{
+				"status":       "supported",
+				"base_url":     map[string]any{"kind": "env", "name": "OPENAI_BASE_URL"},
+				"api_key":      map[string]any{"kind": "env", "name": "OPENAI_API_KEY"},
+				"models":       []any{map[string]any{"role": "primary", "binding": map[string]any{"kind": "env", "name": "OPENAI_MODEL"}}},
+				"trace_header": map[string]any{"kind": "none"},
+			}
+		}},
+	}
+	schema := compileSchema(t)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := embeddedMap(t)
+			tc.edit(m)
+			data, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Parse(data); err == nil {
+				t.Fatal("Parse accepted a bad document")
+			}
+			if !tc.parseOnly {
+				var generic any
+				_ = json.Unmarshal(data, &generic)
+				if err := schema.Validate(generic); err == nil {
+					t.Fatal("schema accepted a bad document")
+				}
+			}
+		})
+	}
+}
+
+func TestParseRefusesAlternateCaseAndDuplicateKeys(t *testing.T) {
+	good := string(EmbeddedJSON())
+	for name, doc := range map[string]string{
+		"alternate case": strings.Replace(good, `"display_name"`, `"Display_Name"`, 1),
+		"duplicate key":  strings.Replace(good, `"schema_version": 1,`, `"schema_version": 1, "schema_version": 1,`, 1),
+		"nested upper":   strings.Replace(good, `"method": "npm"`, `"METHOD": "npm"`, 1),
+	} {
+		if doc == good {
+			t.Fatalf("%s: fixture edit did not apply", name)
+		}
+		if _, err := Parse([]byte(doc)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := Parse([]byte(good)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParseRefusesOversizedAndTrailingData(t *testing.T) {
+	big := append(EmbeddedJSON(), bytes.Repeat([]byte(" "), MaxBytes)...)
+	if _, err := Parse(big); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("oversized file: err = %v", err)
+	}
+	if _, err := Parse(append(EmbeddedJSON(), []byte(`{"schema_version":1}`)...)); err == nil {
+		t.Fatal("trailing document accepted")
+	}
+	if _, err := Parse([]byte(`not json`)); err == nil {
+		t.Fatal("garbage accepted")
+	}
+}
+
+func TestSupportedGatewayEntriesNameEveryVariable(t *testing.T) {
+	data, _ := json.Marshal(supportedMap(t))
+	reg, err := Parse(data)
+	if err != nil {
+		t.Fatalf("a fully bound supported entry must parse: %v", err)
+	}
+	if err := compileSchema(t).Validate(supportedMap(t)); err != nil {
+		t.Fatalf("schema refuses a fully bound supported entry: %v", err)
+	}
+	supported := 0
+	for _, e := range reg.Harnesses {
+		if e.Gateway.Status != GatewaySupported {
+			continue
+		}
+		supported++
+		g := e.Gateway
+		for name, b := range map[string]Binding{"base_url": g.BaseURL, "api_key": g.APIKey} {
+			if b.Kind != BindingEnv && b.Kind != BindingTemplate {
+				t.Errorf("%s: supported but %s is %q", e.ID, name, b.Kind)
+			}
+		}
+		if len(g.Models) == 0 {
+			t.Errorf("%s: supported but binds no model variable", e.ID)
+		}
+		for _, m := range g.Models {
+			if m.Binding.Kind != BindingEnv && m.Binding.Kind != BindingTemplate {
+				t.Errorf("%s: model %s is unbound", e.ID, m.Role)
+			}
+		}
+	}
+	if supported != 1 {
+		t.Fatalf("fixture has %d supported entries, want 1", supported)
+	}
+}
+
+// No entry ships as supported until a gateway run has been observed. Flip an
+// entry in the change that records that run, together with this test.
+func TestNoShippedEntryIsSupportedYet(t *testing.T) {
+	reg, _ := Default()
+	for _, e := range reg.Harnesses {
+		if e.Gateway.Status == GatewaySupported {
+			t.Errorf("%s is supported without an observed gateway run", e.ID)
+		}
+	}
+}
+
+func TestDefaultReturnsIndependentCopies(t *testing.T) {
+	a, _ := Default()
+	a.Harnesses[0].ID = "mutated"
+	a.Harnesses[0].Gateway.Models = nil
+	b, _ := Default()
+	if b.Harnesses[0].ID == "mutated" || len(b.Harnesses[0].Gateway.Models) == 0 {
+		t.Fatal("Default shares state between callers")
+	}
+}
+
+func TestClaudeListsEveryModelVariable(t *testing.T) {
+	reg, _ := Default()
+	e, ok := reg.Lookup("claude")
+	if !ok {
+		t.Fatal("no claude entry")
+	}
+	got := map[string]bool{}
+	for _, m := range e.Gateway.Models {
+		if m.Binding.Kind != BindingEnv {
+			t.Errorf("claude model %s is not an env binding", m.Role)
+		}
+		got[m.Binding.Name] = true
+	}
+	for _, want := range []string{
+		"ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+		"ANTHROPIC_DEFAULT_FABLE_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_DEFAULT_MODEL",
+		"CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL", "CLAUDE_CODE_BG_CLASSIFIER_MODEL",
+		"CLAUDE_CODE_USER_DELEGATED_SESSION_ANY_CHECK_MODEL",
+	} {
+		if !got[want] {
+			t.Errorf("claude does not list %s", want)
+		}
+	}
+	if e.Wire != WireAnthropicMessages {
+		t.Errorf("claude wire = %s", e.Wire)
+	}
+}
+
+func TestCodexGatewayUnsupported(t *testing.T) {
+	reg, _ := Default()
+	e, ok := reg.Lookup("codex")
+	if !ok {
+		t.Fatal("no codex entry")
+	}
+	if e.Gateway.Status != GatewayUnsupported || e.Wire != WireOpenAIResponses {
+		t.Fatalf("codex gateway=%s wire=%s", e.Gateway.Status, e.Wire)
+	}
+}
+
+func TestLookupResolvesAliases(t *testing.T) {
+	reg, _ := Default()
+	for name, want := range map[string]string{"claude-code": "claude", "Claude": "claude", " qwen-code ": "qwen", "pi": "pi"} {
+		e, ok := reg.Lookup(name)
+		if !ok || e.ID != want {
+			t.Errorf("Lookup(%q) = %v, %v; want %s", name, e, ok, want)
+		}
+	}
+	if _, ok := reg.Lookup("nope"); ok {
+		t.Error("unknown name resolved")
+	}
+}
+
+func TestEveryEntryHasATransportAndNoArgvInData(t *testing.T) {
+	reg, _ := Default()
+	for _, e := range reg.Harnesses {
+		if _, ok := TransportArgs(e.Headless); !ok {
+			t.Errorf("%s: transport %q has no argv in the code table", e.ID, e.Headless)
+		}
+	}
+	a, _ := TransportArgs("opencode_run")
+	a[0] = "mutated"
+	if b, _ := TransportArgs("opencode_run"); b[0] == "mutated" {
+		t.Error("TransportArgs exposes the table")
+	}
+	if len(TransportIDs()) != len(transportArgs) {
+		t.Error("TransportIDs is incomplete")
+	}
+}
+
+func TestVerifyPaths(t *testing.T) {
+	reg, _ := Default()
+	e, _ := reg.Lookup("pi")
+	paths := strings.Join(e.VerifyPaths(), ",")
+	for _, want := range []string{"session_transport", "gateway.api_key.kind", "instructions.reads[]", "signals.crash.source"} {
+		if !strings.Contains(paths, want) {
+			t.Errorf("pi VerifyPaths missing %q in %s", want, paths)
+		}
+	}
+	if e.VerifyStatus() != VerifyStatusNeedVerify {
+		t.Error("pi should need verification")
+	}
+	clean := Entry{ID: "x"}
+	if clean.VerifyStatus() != VerifyStatusVerified {
+		t.Error("an entry with no VERIFY is verified")
+	}
+	// A supported entry never carries VERIFY in the fields the runner needs.
+	for _, e := range reg.Harnesses {
+		if e.Gateway.Status != GatewaySupported {
+			continue
+		}
+		for _, p := range e.VerifyPaths() {
+			if strings.HasPrefix(p, "gateway.base_url") || strings.HasPrefix(p, "gateway.api_key") || strings.HasPrefix(p, "gateway.models") {
+				t.Errorf("%s: supported entry has VERIFY at %s", e.ID, p)
+			}
+		}
+	}
+}
+
+// The registry is a public file of generic facts. It must name no host, user,
+// home path, key or provider.
+func TestEmbeddedRegistryHasNoPrivateDetails(t *testing.T) {
+	forbidden := []*regexp.Regexp{
+		regexp.MustCompile(`/home/|/Users/|/root|~/|C:\\`),
+		regexp.MustCompile(`(?i)\b[a-z0-9-]+\.(com|dev|ai|net|org|io|internal|local|lan)\b`),
+		regexp.MustCompile(`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`),
+		regexp.MustCompile(`(sk-|act_|ghp_|tskey|AKIA|xox[bp]-|eyJ)[A-Za-z0-9]`),
+		regexp.MustCompile(`(?i)token|secret|password|bearer`),
+		regexp.MustCompile(`[^\x00-\x7f]`),
+	}
+	data := string(EmbeddedJSON())
+	for _, re := range forbidden {
+		if loc := re.FindStringIndex(data); loc != nil {
+			t.Errorf("registry matches %s at %q", re, data[loc[0]:loc[1]])
+		}
+	}
+}

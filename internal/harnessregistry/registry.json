@@ -1,0 +1,515 @@
+{
+  "schema_version": 1,
+  "harnesses": [
+    {
+      "id": "opencode",
+      "display_name": "OpenCode",
+      "aliases": [],
+      "binary": "opencode",
+      "install": {
+        "method": "npm",
+        "package": "opencode-ai",
+        "version": "1.19.6"
+      },
+      "tested_versions": [
+        {
+          "version": "1.19.6",
+          "date": "2026-12-02"
+        }
+      ],
+      "headless": "opencode_run",
+      "session_transport": "VERIFY",
+      "wire": "openai_chat",
+      "gateway": {
+        "status": "unverified",
+        "base_url": {
+          "kind": "template",
+          "name": "opencode_provider_json",
+          "slot": "baseURL"
+        },
+        "api_key": {
+          "kind": "template",
+          "name": "opencode_provider_json",
+          "slot": "apiKey"
+        },
+        "models": [
+          {
+            "role": "primary",
+            "binding": {
+              "kind": "template",
+              "name": "opencode_provider_json",
+              "slot": "model"
+            }
+          }
+        ],
+        "trace_header": {
+          "kind": "VERIFY"
+        }
+      },
+      "config_isolation": {
+        "config_dir": {
+          "kind": "VERIFY"
+        },
+        "disable_project_config": {
+          "kind": "env",
+          "name": "OPENCODE_DISABLE_PROJECT_CONFIG",
+          "value": "1"
+        },
+        "disable_autoupdate": {
+          "kind": "env",
+          "name": "OPENCODE_DISABLE_AUTOUPDATE",
+          "value": "1"
+        }
+      },
+      "instructions": {
+        "reads": [
+          "AGENTS.md",
+          "CLAUDE.md"
+        ],
+        "disable": {
+          "kind": "env",
+          "name": "OPENCODE_DISABLE_CLAUDE_CODE",
+          "value": "1"
+        }
+      },
+      "mcp": {
+        "support": "yes",
+        "config_shape": "opencode_flat",
+        "tool_filter": "glob"
+      },
+      "permissions": {
+        "prompts": "VERIFY",
+        "policy": "config_block"
+      },
+      "signals": {
+        "throttle": {
+          "source": "VERIFY"
+        },
+        "auth": {
+          "source": "VERIFY"
+        },
+        "model_missing": {
+          "source": "VERIFY"
+        },
+        "crash": {
+          "source": "VERIFY"
+        }
+      },
+      "usage_source": "VERIFY"
+    },
+    {
+      "id": "qwen",
+      "display_name": "Qwen Code",
+      "aliases": [
+        "qwen-code"
+      ],
+      "binary": "qwen",
+      "install": {
+        "method": "npm",
+        "package": "@qwen-code/qwen-code",
+        "version": "0.29.2"
+      },
+      "tested_versions": [
+        {
+          "version": "0.29.2",
+          "date": "2026-12-02"
+        }
+      ],
+      "headless": "qwen_print",
+      "session_transport": "VERIFY",
+      "wire": "openai_chat",
+      "gateway": {
+        "status": "unverified",
+        "base_url": {
+          "kind": "env",
+          "name": "OPENAI_BASE_URL"
+        },
+        "api_key": {
+          "kind": "env",
+          "name": "OPENAI_API_KEY"
+        },
+        "models": [
+          {
+            "role": "primary",
+            "binding": {
+              "kind": "env",
+              "name": "OPENAI_MODEL"
+            }
+          }
+        ],
+        "trace_header": {
+          "kind": "VERIFY"
+        }
+      },
+      "config_isolation": {
+        "config_dir": {
+          "kind": "VERIFY"
+        },
+        "disable_project_config": {
+          "kind": "VERIFY"
+        },
+        "disable_autoupdate": {
+          "kind": "VERIFY"
+        }
+      },
+      "instructions": {
+        "reads": [
+          "QWEN.md"
+        ],
+        "disable": {
+          "kind": "VERIFY"
+        }
+      },
+      "mcp": {
+        "support": "yes",
+        "config_shape": "VERIFY",
+        "tool_filter": "VERIFY"
+      },
+      "permissions": {
+        "prompts": "yes",
+        "policy": "flag"
+      },
+      "signals": {
+        "throttle": {
+          "source": "VERIFY"
+        },
+        "auth": {
+          "source": "VERIFY"
+        },
+        "model_missing": {
+          "source": "VERIFY"
+        },
+        "crash": {
+          "source": "VERIFY"
+        }
+      },
+      "usage_source": "VERIFY"
+    },
+    {
+      "id": "pi",
+      "display_name": "Pi",
+      "aliases": [],
+      "binary": "pi",
+      "install": {
+        "method": "manual"
+      },
+      "tested_versions": [
+        {
+          "version": "1.7.0",
+          "date": "2026-12-02"
+        }
+      ],
+      "headless": "pi_print",
+      "session_transport": "VERIFY",
+      "wire": "openai_chat",
+      "gateway": {
+        "status": "unverified",
+        "base_url": {
+          "kind": "template",
+          "name": "pi_models_json",
+          "slot": "baseUrl"
+        },
+        "api_key": {
+          "kind": "VERIFY"
+        },
+        "models": [
+          {
+            "role": "primary",
+            "binding": {
+              "kind": "VERIFY"
+            }
+          }
+        ],
+        "trace_header": {
+          "kind": "VERIFY"
+        }
+      },
+      "config_isolation": {
+        "config_dir": {
+          "kind": "VERIFY"
+        },
+        "disable_project_config": {
+          "kind": "VERIFY"
+        },
+        "disable_autoupdate": {
+          "kind": "VERIFY"
+        }
+      },
+      "instructions": {
+        "reads": [
+          "VERIFY"
+        ],
+        "disable": {
+          "kind": "flag",
+          "name": "--no-context-files"
+        }
+      },
+      "mcp": {
+        "support": "VERIFY",
+        "config_shape": "VERIFY",
+        "tool_filter": "VERIFY"
+      },
+      "permissions": {
+        "prompts": "VERIFY",
+        "policy": "VERIFY"
+      },
+      "signals": {
+        "throttle": {
+          "source": "VERIFY"
+        },
+        "auth": {
+          "source": "VERIFY"
+        },
+        "model_missing": {
+          "source": "VERIFY"
+        },
+        "crash": {
+          "source": "VERIFY"
+        }
+      },
+      "usage_source": "VERIFY"
+    },
+    {
+      "id": "claude",
+      "display_name": "Claude Code",
+      "aliases": [
+        "claude-code"
+      ],
+      "binary": "claude",
+      "install": {
+        "method": "npm",
+        "package": "@anthropic-ai/claude-code",
+        "version": "2.1.334"
+      },
+      "tested_versions": [
+        {
+          "version": "2.1.334",
+          "date": "2026-12-02"
+        }
+      ],
+      "headless": "claude_print_stream_json",
+      "session_transport": "claude_stream",
+      "wire": "anthropic_messages",
+      "gateway": {
+        "status": "unverified",
+        "base_url": {
+          "kind": "env",
+          "name": "ANTHROPIC_BASE_URL"
+        },
+        "api_key": {
+          "kind": "env",
+          "name": "ANTHROPIC_API_KEY"
+        },
+        "models": [
+          {
+            "role": "primary",
+            "binding": {
+              "kind": "env",
+              "name": "ANTHROPIC_MODEL"
+            }
+          },
+          {
+            "role": "small_fast",
+            "binding": {
+              "kind": "env",
+              "name": "ANTHROPIC_SMALL_FAST_MODEL"
+            }
+          },
+          {
+            "role": "haiku",
+            "binding": {
+              "kind": "env",
+              "name": "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+            }
+          },
+          {
+            "role": "sonnet",
+            "binding": {
+              "kind": "env",
+              "name": "ANTHROPIC_DEFAULT_SONNET_MODEL"
+            }
+          },
+          {
+            "role": "opus",
+            "binding": {
+              "kind": "env",
+              "name": "ANTHROPIC_DEFAULT_OPUS_MODEL"
+            }
+          },
+          {
+            "role": "fable",
+            "binding": {
+              "kind": "env",
+              "name": "ANTHROPIC_DEFAULT_FABLE_MODEL"
+            }
+          },
+          {
+            "role": "subagent",
+            "binding": {
+              "kind": "env",
+              "name": "CLAUDE_CODE_SUBAGENT_MODEL"
+            }
+          },
+          {
+            "role": "default",
+            "binding": {
+              "kind": "env",
+              "name": "ANTHROPIC_DEFAULT_MODEL"
+            }
+          },
+          {
+            "role": "workflow_subagent",
+            "binding": {
+              "kind": "env",
+              "name": "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL"
+            }
+          },
+          {
+            "role": "auto_mode",
+            "binding": {
+              "kind": "env",
+              "name": "CLAUDE_CODE_AUTO_MODE_MODEL"
+            }
+          },
+          {
+            "role": "bg_classifier",
+            "binding": {
+              "kind": "env",
+              "name": "CLAUDE_CODE_BG_CLASSIFIER_MODEL"
+            }
+          },
+          {
+            "role": "delegated_check",
+            "binding": {
+              "kind": "env",
+              "name": "CLAUDE_CODE_USER_DELEGATED_SESSION_ANY_CHECK_MODEL"
+            }
+          }
+        ],
+        "trace_header": {
+          "kind": "env",
+          "name": "ANTHROPIC_CUSTOM_HEADERS"
+        }
+      },
+      "config_isolation": {
+        "config_dir": {
+          "kind": "env",
+          "name": "CLAUDE_CONFIG_DIR"
+        },
+        "disable_project_config": {
+          "kind": "VERIFY"
+        },
+        "disable_autoupdate": {
+          "kind": "env",
+          "name": "DISABLE_AUTOUPDATER",
+          "value": "1"
+        }
+      },
+      "instructions": {
+        "reads": [
+          "CLAUDE.md"
+        ],
+        "disable": {
+          "kind": "flag",
+          "name": "--bare"
+        }
+      },
+      "mcp": {
+        "support": "yes",
+        "config_shape": "claude_mcp_config",
+        "tool_filter": "VERIFY"
+      },
+      "permissions": {
+        "prompts": "yes",
+        "policy": "flag"
+      },
+      "signals": {
+        "throttle": {
+          "source": "VERIFY"
+        },
+        "auth": {
+          "source": "VERIFY"
+        },
+        "model_missing": {
+          "source": "VERIFY"
+        },
+        "crash": {
+          "source": "VERIFY"
+        }
+      },
+      "usage_source": "VERIFY"
+    },
+    {
+      "id": "codex",
+      "display_name": "Codex",
+      "aliases": [
+        "codex-cli"
+      ],
+      "binary": "codex",
+      "install": {
+        "method": "manual"
+      },
+      "tested_versions": [],
+      "headless": "codex_exec",
+      "session_transport": "codex_app_server",
+      "wire": "openai_responses",
+      "gateway": {
+        "status": "unsupported",
+        "base_url": {
+          "kind": "none"
+        },
+        "api_key": {
+          "kind": "none"
+        },
+        "models": [],
+        "trace_header": {
+          "kind": "none"
+        }
+      },
+      "config_isolation": {
+        "config_dir": {
+          "kind": "env",
+          "name": "CODEX_HOME"
+        },
+        "disable_project_config": {
+          "kind": "VERIFY"
+        },
+        "disable_autoupdate": {
+          "kind": "VERIFY"
+        }
+      },
+      "instructions": {
+        "reads": [
+          "AGENTS.md"
+        ],
+        "disable": {
+          "kind": "VERIFY"
+        }
+      },
+      "mcp": {
+        "support": "VERIFY",
+        "config_shape": "VERIFY",
+        "tool_filter": "VERIFY"
+      },
+      "permissions": {
+        "prompts": "VERIFY",
+        "policy": "VERIFY"
+      },
+      "signals": {
+        "throttle": {
+          "source": "VERIFY"
+        },
+        "auth": {
+          "source": "VERIFY"
+        },
+        "model_missing": {
+          "source": "VERIFY"
+        },
+        "crash": {
+          "source": "VERIFY"
+        }
+      },
+      "usage_source": "VERIFY"
+    }
+  ]
+}
