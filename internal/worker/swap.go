@@ -181,6 +181,10 @@ type SwapManager struct {
 	// this on every on-demand swap, not once per ~30s heartbeat tick like the
 	// collector. Defaults to status.DiskMetricsOnly (disk.Usage("/") alone).
 	diskMetrics func() status.SystemMetrics
+	// ensureImage fetches a digest-pinned engine image that is not in the
+	// local store yet (citadel-cli#2233), before preemption so a failed pull
+	// never costs a resident engine. Defaults to status.EnsureEngineImagePulled.
+	ensureImage func(ctx context.Context, backend string) error
 
 	// cacheDirSize resolves the total bytes on disk for an engine's canonical
 	// cache directory, and whether the engine has a services.EngineCacheDirs
@@ -260,6 +264,7 @@ func NewSwapManager(ctrl SwapController, opts ...SwapManagerOption) *SwapManager
 		now:                  time.Now,
 		preflight:            defaultSwapPreflight,
 		diskMetrics:          status.DiskMetricsOnly,
+		ensureImage:          status.EnsureEngineImagePulled,
 		cacheDirSize:         status.EngineCacheDirSize,
 		waitBudget:           swapWaitBudget,
 		minResidency:         swapMinResidency,
@@ -424,6 +429,17 @@ func (m *SwapManager) runSwap(op *swapOp) {
 	if blocked, reason := m.preflight(op.backend, m.diskMetrics()); blocked {
 		op.err = &SwapPreflightBlockedError{Backend: op.backend, Reason: reason}
 		return
+	}
+
+	// A digest-pinned engine image that is merely not pulled yet (an upgraded
+	// node still holds the previous build) is fetched here, before anything is
+	// evicted: a failed pull is a failed swap that left the node untouched, and
+	// the old floating-tag image is never substituted (citadel-cli#2233).
+	if m.ensureImage != nil {
+		if err := m.ensureImage(ctx, op.backend); err != nil {
+			op.err = fmt.Errorf("failed to fetch the %s engine image for swap: %w", op.backend, err)
+			return
+		}
 	}
 
 	// Plan and execute non-durable preemption to free VRAM.

@@ -8,7 +8,9 @@
 package status
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -543,5 +545,144 @@ func TestDiskMetricsOnly_ReturnsUsableDiskFields(t *testing.T) {
 	}
 	if got.DiskPercent < 0 || got.DiskPercent > 100 {
 		t.Errorf("DiskPercent = %v, want within [0,100]", got.DiskPercent)
+	}
+}
+
+// --- digest-pinned images (citadel-cli#2233) --------------------------------
+
+func TestImagePinnedByDigest(t *testing.T) {
+	cases := map[string]bool{
+		"ghcr.io/ggml-org/llama.cpp:server-cuda-b13004@sha256:" + strings.Repeat("a", 64): true,
+		"ghcr.io/ggml-org/llama.cpp:server-cuda":                                          false,
+		"localhost/citadel-bonsai:local":                                                  false,
+		"localhost/x:local@sha256:" + strings.Repeat("a", 64):                             false,
+	}
+	for ref, want := range cases {
+		if got := imagePinnedByDigest(ref); got != want {
+			t.Errorf("imagePinnedByDigest(%q) = %v, want %v", ref, got, want)
+		}
+	}
+}
+
+// stubInspect replaces runImageInspect with a fake that reports present only
+// for refs in have, and records every ref asked about.
+func stubInspect(t *testing.T, have ...string) *[]string {
+	t.Helper()
+	var asked []string
+	orig := runImageInspect
+	runImageInspect = func(_, ref string) bool {
+		asked = append(asked, ref)
+		for _, h := range have {
+			if h == ref {
+				return true
+			}
+		}
+		return false
+	}
+	t.Cleanup(func() { runImageInspect = orig })
+	return &asked
+}
+
+// An upgraded node holds only the old floating-tag image. That never satisfies
+// the pin: the inspect is by the full pinned ref, and its absence is
+// "pullable", not "missing", so the swap is not refused.
+func TestEngineImageState_PinnedAbsentIsPullableAndOldImageDoesNotSatisfy(t *testing.T) {
+	pinned := engineImageRef("llamacpp")
+	if !imagePinnedByDigest(pinned) {
+		t.Fatalf("llamacpp image %q is expected to be digest pinned", pinned)
+	}
+	floating := pinned[:strings.Index(pinned, "@")]
+	floating = floating[:strings.LastIndex(floating, ":")] + ":server-cuda"
+	asked := stubInspect(t, floating) // only the old floating ref is local
+
+	if got := engineImageStateFor("llamacpp"); got != imagePullable {
+		t.Fatalf("state = %v, want imagePullable", got)
+	}
+	if len(*asked) != 1 || (*asked)[0] != pinned {
+		t.Errorf("inspected %v, want exactly the full pinned ref %q", *asked, pinned)
+	}
+	if !defaultEngineImagePresent("llamacpp") {
+		t.Errorf("a pullable pinned image must not read as image_missing")
+	}
+	if blocked, reason := engineImageBlockedForTest("llamacpp"); blocked {
+		t.Errorf("preflight blocked a pullable pinned image: %s", reason)
+	}
+}
+
+func engineImageBlockedForTest(name string) (bool, string) {
+	origW := engineWeightsPresentFn
+	engineWeightsPresentFn = func(string) bool { return true }
+	defer func() { engineWeightsPresentFn = origW }()
+	return EngineServeablePreflight(name, SystemMetrics{})
+}
+
+func TestEngineImageState_PinnedPresent(t *testing.T) {
+	stubInspect(t, engineImageRef("llamacpp"))
+	if got := engineImageStateFor("llamacpp"); got != imagePresent {
+		t.Errorf("state = %v, want imagePresent", got)
+	}
+}
+
+// A non-pinned image (bonsai builds locally) that is absent is still a miss.
+func TestEngineImageState_UnpinnedAbsentStaysMissing(t *testing.T) {
+	stubInspect(t)
+	if got := engineImageStateFor("bonsai"); got != imageMissing {
+		t.Errorf("state = %v, want imageMissing", got)
+	}
+	if blocked, reason := engineImageBlockedForTest("bonsai"); !blocked || reason != "image_missing" {
+		t.Errorf("preflight = %v %q, want blocked image_missing", blocked, reason)
+	}
+}
+
+func TestEnsureEngineImagePulled(t *testing.T) {
+	pinned := engineImageRef("llamacpp")
+	origPull := runImagePull
+	t.Cleanup(func() { runImagePull = origPull })
+
+	t.Run("absent pinned image is pulled by its full ref", func(t *testing.T) {
+		stubInspect(t)
+		var pulled []string
+		runImagePull = func(_ context.Context, _, ref string) error { pulled = append(pulled, ref); return nil }
+		if err := EnsureEngineImagePulled(context.Background(), "llamacpp"); err != nil {
+			t.Fatal(err)
+		}
+		if len(pulled) != 1 || pulled[0] != pinned {
+			t.Errorf("pulled %v, want [%s]", pulled, pinned)
+		}
+	})
+	t.Run("pull failure is returned", func(t *testing.T) {
+		stubInspect(t)
+		runImagePull = func(context.Context, string, string) error { return errors.New("pull access denied") }
+		err := EnsureEngineImagePulled(context.Background(), "llamacpp")
+		if err == nil || !strings.Contains(err.Error(), "pull access denied") {
+			t.Errorf("err = %v, want the pull failure", err)
+		}
+	})
+	t.Run("present image is not pulled", func(t *testing.T) {
+		stubInspect(t, pinned)
+		runImagePull = func(context.Context, string, string) error { t.Error("unexpected pull"); return nil }
+		if err := EnsureEngineImagePulled(context.Background(), "llamacpp"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("unpinned absent image is not pulled", func(t *testing.T) {
+		stubInspect(t)
+		runImagePull = func(context.Context, string, string) error { t.Error("unexpected pull"); return nil }
+		if err := EnsureEngineImagePulled(context.Background(), "bonsai"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// A real engine binary that fails the pull: the error carries its output.
+func TestDefaultRunImagePull_FailureCarriesOutput(t *testing.T) {
+	bin := writeFakeCommand(t, t.TempDir(), "fake-docker", "denied: requested access to the resource is denied", 1)
+	err := defaultRunImagePull(context.Background(), bin, "example.invalid/x:t@sha256:"+strings.Repeat("b", 64))
+	if err == nil || !strings.Contains(err.Error(), "requested access") {
+		t.Errorf("err = %v, want it to carry the engine output", err)
+	}
+	okBin := writeFakeCommand(t, t.TempDir(), "fake-docker", "", 0)
+	if err := defaultRunImagePull(context.Background(), okBin, "r"); err != nil {
+		t.Errorf("successful pull returned %v", err)
 	}
 }

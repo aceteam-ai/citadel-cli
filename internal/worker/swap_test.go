@@ -131,6 +131,8 @@ func newTestManager(ctrl SwapController) *SwapManager {
 	m.backgroundMax = 2 * time.Second
 	m.readyPoll = 2 * time.Millisecond
 	m.preflight = func(string, status.SystemMetrics) (bool, string) { return false, "" }
+	// citadel-cli#2233: never run a real image pull from a unit test.
+	m.ensureImage = func(context.Context, string) error { return nil }
 	// citadel-cli#835: default to "no mapping" (unknown) rather than the real
 	// status.EngineCacheDirSize, which would stat this machine's actual
 	// ~/citadel-cache for any test backend that happens to collide with a

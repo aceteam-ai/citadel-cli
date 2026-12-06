@@ -242,3 +242,51 @@ func TestSwapPreflightBlockedError_Error(t *testing.T) {
 		t.Errorf("Error() = %q, want it to name both the backend and the reason", msg)
 	}
 }
+
+// citadel-cli#2233: a digest-pinned image that is not pulled yet is fetched
+// before anything is evicted.
+func TestSwap_ImagePulledBeforeEviction(t *testing.T) {
+	ctrl, m := fullGPUWith(t, "vllm")
+	m.waitBudget = 2 * time.Second
+	var pulled []string
+	m.ensureImage = func(_ context.Context, backend string) error {
+		if names := ctrl.stoppedNames(); len(names) != 0 {
+			t.Errorf("image fetch ran after eviction: %v", names)
+		}
+		pulled = append(pulled, backend)
+		return nil
+	}
+
+	if _, err := m.EnsureResident(context.Background(), "llamacpp", "m"); err != nil {
+		t.Fatalf("swap failed: %v", err)
+	}
+	if len(pulled) != 1 || pulled[0] != "llamacpp" {
+		t.Errorf("pulled = %v, want [llamacpp]", pulled)
+	}
+	if ctrl.startCountVal() != 1 {
+		t.Errorf("starts = %d, want 1", ctrl.startCountVal())
+	}
+}
+
+// A genuine pull failure is an error on the swap result, leaves the resident
+// engine alone, and never starts anything.
+func TestSwap_ImagePullFailureSurfacesWithoutEvicting(t *testing.T) {
+	ctrl, m := fullGPUWith(t, "vllm")
+	m.waitBudget = 2 * time.Second
+	m.ensureImage = func(context.Context, string) error { return errors.New("pull access denied") }
+
+	_, err := m.EnsureResident(context.Background(), "llamacpp", "m")
+	if err == nil || !strings.Contains(err.Error(), "pull access denied") {
+		t.Fatalf("err = %v, want the pull failure", err)
+	}
+	var preflightErr *SwapPreflightBlockedError
+	if errors.As(err, &preflightErr) {
+		t.Errorf("a pull failure must not read as a preflight refusal: %v", err)
+	}
+	if ctrl.startCountVal() != 0 {
+		t.Errorf("starts = %d, want 0", ctrl.startCountVal())
+	}
+	if names := ctrl.stoppedNames(); len(names) != 0 {
+		t.Errorf("evicted %v for a swap whose image could not be fetched", names)
+	}
+}

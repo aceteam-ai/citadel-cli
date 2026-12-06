@@ -28,6 +28,7 @@ package status
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -163,18 +164,102 @@ var engineImagePresentFn = defaultEngineImagePresent
 // built image), so the same inspect call answers "was it ever built" exactly
 // as it answers "was it ever pulled" for a prebuilt-image engine.
 func defaultEngineImagePresent(name string) bool {
+	return engineImageStateFor(name) != imageMissing
+}
+
+// engineImageState classifies an engine's compose-declared image for the swap
+// preflight (citadel-cli#2233).
+type engineImageState int
+
+const (
+	// imagePresent: the exact declared ref is in the local store, or the
+	// check could not determine otherwise (fail open, see runImageInspect).
+	imagePresent engineImageState = iota
+	// imagePullable: the exact declared ref is absent locally but it is pinned
+	// by digest, so the start's compose up (or EnsureEngineImagePulled) fetches
+	// precisely that content. An upgraded node always passes through this
+	// state once: it still holds the previous floating-tag image, which never
+	// satisfies a digest pin (the inspect is by the full tag@digest ref, and
+	// both Docker and Podman resolve that by digest).
+	imagePullable
+	// imageMissing: absent and not something a start can fetch (a locally
+	// built image, a floating tag that was garbage collected, ...), the
+	// citadel-cli#683 case.
+	imageMissing
+)
+
+// engineImageStateFor is the single decision behind defaultEngineImagePresent
+// and EnsureEngineImagePulled. An engine with no resolvable image ref carries
+// no signal and is imagePresent.
+func engineImageStateFor(name string) engineImageState {
 	ref := engineImageRef(name)
 	if ref == "" {
 		// No fixed image ref to check against -- an engine not in ServiceMap,
 		// or a compose file with no `image:` line at all. No signal, so this
 		// clause never blocks on its own (fail open, matching the disk clause).
-		return true
+		return imagePresent
 	}
-	engineBin := catalog.SelectContainerRuntime().EngineBin
-	if engineBin == "" {
-		engineBin = "docker"
+	if runImageInspect(engineBinary(), ref) {
+		return imagePresent
 	}
-	return runImageInspect(engineBin, ref)
+	if imagePinnedByDigest(ref) {
+		return imagePullable
+	}
+	return imageMissing
+}
+
+// engineBinary is the container engine executable the node uses (docker or
+// podman).
+func engineBinary() string {
+	if bin := catalog.SelectContainerRuntime().EngineBin; bin != "" {
+		return bin
+	}
+	return "docker"
+}
+
+// imagePinnedByDigest reports whether ref names a remote image by digest
+// (`repo:tag@sha256:...`). A localhost/ ref is a compose-built local image and
+// is never fetchable, whatever its shape.
+func imagePinnedByDigest(ref string) bool {
+	return strings.Contains(ref, "@sha256:") && !strings.HasPrefix(ref, "localhost/")
+}
+
+// imagePullTailBytes bounds how much engine output an image pull error
+// carries.
+const imagePullTailBytes = 2048
+
+// runImagePull runs `<engineBin> pull <ref>`. A package var so tests fake the
+// engine without a daemon or registry.
+var runImagePull = defaultRunImagePull
+
+func defaultRunImagePull(ctx context.Context, engineBin, ref string) error {
+	cmd := exec.CommandContext(ctx, engineBin, "pull", ref)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	tail := strings.TrimSpace(string(out))
+	if len(tail) > imagePullTailBytes {
+		tail = tail[len(tail)-imagePullTailBytes:]
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("pulling %s: %w", ref, ctx.Err())
+	}
+	return fmt.Errorf("pulling %s: %w: %s", ref, err, tail)
+}
+
+// EnsureEngineImagePulled fetches an engine's digest-pinned image when the
+// exact pinned ref is not in the local store, so a swap can fail on an
+// unavailable image BEFORE it evicts a resident engine (citadel-cli#2233).
+// It does nothing, and returns nil, when the image is present, when the
+// presence check could not determine (fail open), or when the ref is not
+// pullable (the preflight owns refusing those). A pull failure is returned
+// as an error: the swap must report it, never fall back to another image.
+func EnsureEngineImagePulled(ctx context.Context, name string) error {
+	if engineImageStateFor(name) != imagePullable {
+		return nil
+	}
+	return runImagePull(ctx, engineBinary(), engineImageRef(name))
 }
 
 // imageInspectTimeout bounds the docker/podman `image inspect` subprocess.
