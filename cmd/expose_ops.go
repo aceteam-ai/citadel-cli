@@ -156,12 +156,18 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 			Log("warning: exposure %q's epoch high-water was not persisted: %v", req.Name, err)
 		}
 	}
-	// Write the epoch high-water mark only once the route is known to be
-	// programmable. Both source types can still refuse after this point --
-	// platform setup via its allowlist, port collision or listener bind
-	// (#2118), and a gateway route via ValidatePath, ExposeDir or Expose
-	// (#2125) -- and a refusal must leave the ledger at its prior value so it
-	// cannot revoke a token for an exposure that never went live.
+	// Write the epoch high-water mark only after the route is programmed. This
+	// is the last step of a successful exposure, so a refusal from any earlier
+	// step leaves the ledger at its prior value and cannot revoke a token for
+	// an exposure that never went live: platform setup can refuse via its
+	// allowlist, port collision or listener bind (#2118), and a gateway route
+	// via ValidatePath, ExposeDir or Expose (#2125).
+	//
+	// Accepted trade-off: a crash after the route is programmed but before the
+	// mark is saved restarts at the old epoch (no token at the new epoch was
+	// ever minted), so the requested rotation did not take effect. The stronger
+	// order (validate, save, program) would need the directory checks moved out
+	// of the gateway.
 
 	policy := &gateway.ExposePolicy{
 		Visibility: gateway.Visibility(req.Visibility),
