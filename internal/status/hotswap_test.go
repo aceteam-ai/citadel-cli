@@ -17,7 +17,7 @@ import (
 func stubHotswapPreflightPass(t *testing.T) {
 	t.Helper()
 	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string) bool { return true }
+	engineImagePresentFn = func(string, string) bool { return true }
 	engineWeightsPresentFn = func(string) bool { return true }
 	t.Cleanup(func() {
 		engineImagePresentFn = origImg

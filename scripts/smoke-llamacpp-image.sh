@@ -70,9 +70,11 @@ echo "image:   $IMAGE"
 echo "variant: $VARIANT"
 echo "model:   $MODEL_DIR/$MODEL_FILE"
 
-docker run -d --name "$NAME" "${GPU_ARGS[@]}" \
+# The ${arr[@]+...} form keeps an empty GPU_ARGS valid under set -u on bash
+# older than 4.4 (stock macOS). Only the model file is mounted, read-only.
+docker run -d --name "$NAME" ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
   -p "127.0.0.1:${PORT}:8080" \
-  -v "${MODEL_DIR}:/models:ro" \
+  -v "${MODEL_DIR}/${MODEL_FILE}:/models/${MODEL_FILE}:ro" \
   "$IMAGE" \
   --host 0.0.0.0 --port 8080 --model "/models/${MODEL_FILE}" -c 512 >/dev/null
 

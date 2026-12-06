@@ -2883,8 +2883,10 @@ already-running container is not recreated for an `extra_args` edit.
 ### llama.cpp engine image pin (citadel-cli#2202, slice of #2171)
 
 Both `llamacpp` compose files (the CUDA one and the shared CPU one) name their
-upstream image by digest, so a node cannot keep serving from an old build that
-lacks a newly released model family. `thirdPartyDigestPinnedComposeFiles` and
+upstream image by digest, so a start never silently runs an older build than the
+pin. A container already running keeps its old build until it is next recreated
+(a stop and start, or a swap's compose up); the boot refresh only rewrites the
+template and recreates nothing unless a host port moves. `thirdPartyDigestPinnedComposeFiles` and
 `TestThirdPartyEngineImagesArePinnedByDigest` (`services/image_refs_test.go`)
 own which files are guarded and the accepted ref shape;
 `TestLlamaCppImagesShareOneBuild` keeps the two flavors on one upstream build.
@@ -2897,6 +2899,33 @@ runs `scripts/smoke-llamacpp-image.sh` with a small local GGUF before the
 `VERSION` bump merges; the procedure, current build and how Qwen4 support was
 verified are in `docs/llamacpp-image-pin.md`. Bonsai builds its own image and
 is out of scope.
+
+An upgraded node holds only the old floating-tag image, so the pinned ref is
+absent locally. `status.effectiveEngineImageRef` owns which ref that is
+(citadel-cli#2233): the image of the compose file the swap will START, not the
+build-time template. The materialized `<configDir>/services/<name>.yml` wins
+(a hand-edited or preserved file included), except a file identical to a known
+template of the other GPU flavor, which the start rewrites to the host
+selection (`services.SelectComposeForHost`, the rule `ensureEmbeddedComposeFile`
+and `compose.ReconcileCPUComposeOnDisk` apply); with no file the host selection
+is used, so a GPU-less Linux node judges and pulls the CPU ref, never the CUDA
+one. `engineImageStateFor` inspects that one full `tag@digest` ref, so an older
+build never satisfies the pin, and an absent digest-pinned remote ref is
+`imagePullable`, not `image_missing` (`imagePinnedByDigest`; a `localhost/`
+build, a variable ref or an unpinned ref that is gone is still a miss). The
+preflight, the hotswap advertisement and the pull all take the same ref;
+`SwapManager` gets the config dir from `worker.WithComposeDir`.
+`SwapManager.runSwap` calls `status.EnsureEngineImagePulled` after the
+preflight and before any eviction, so an unreachable registry or refused pull
+fails the swap with that error while the resident engine keeps running. A
+failed pull of a ref is remembered for `imagePullCooldown` and the same error
+returned without another pull. The pull runs under the swap's own
+`backgroundMax` context, with a tail-capped output buffer and `WaitDelay`, so
+it cannot hold the single swap slot past that ceiling. The pull is
+`<engine> pull`, the same for Docker and rootless Podman (both resolve
+`tag@digest` by digest). Tests: `TestSwapImage_*`, `TestEngineImageState_*`,
+`TestEnsureEngineImagePulled*`, `TestSwap_ImagePull*`,
+`TestSwap_LongImagePullIsBoundedByTheCeiling`.
 
 ### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
 

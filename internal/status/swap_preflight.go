@@ -28,10 +28,15 @@ package status
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
@@ -102,14 +107,14 @@ func diskHeadroomBlocked(sys SystemMetrics) bool {
 // the same direction every check below is individually documented to take. A
 // false block here fails a healthy inference request, which is worse than the
 // doomed pull this preflight exists to prevent.
-func EngineServeablePreflight(name string, sys SystemMetrics) (blocked bool, reason string) {
+func EngineServeablePreflight(configDir, name string, sys SystemMetrics) (blocked bool, reason string) {
 	if !engineWeightsPresentFn(name) {
 		return true, "weights_missing"
 	}
 	if diskHeadroomBlocked(sys) {
 		return true, "disk_pressure"
 	}
-	if !engineImagePresentFn(name) {
+	if !engineImagePresentFn(configDir, name) {
 		return true, "image_missing"
 	}
 	return false, ""
@@ -162,19 +167,173 @@ var engineImagePresentFn = defaultEngineImagePresent
 // and a fixed `image: localhost/citadel-bonsai:local` (the tag compose assigns to the
 // built image), so the same inspect call answers "was it ever built" exactly
 // as it answers "was it ever pulled" for a prebuilt-image engine.
-func defaultEngineImagePresent(name string) bool {
-	ref := engineImageRef(name)
+func defaultEngineImagePresent(configDir, name string) bool {
+	return engineImageStateFor(configDir, name) != imageMissing
+}
+
+// engineImageState classifies an engine's compose-declared image for the swap
+// preflight (citadel-cli#2233).
+type engineImageState int
+
+const (
+	// imagePresent: the exact declared ref is in the local store, or the
+	// check could not determine otherwise (fail open, see runImageInspect).
+	imagePresent engineImageState = iota
+	// imagePullable: the exact declared ref is absent locally but it is pinned
+	// by digest, so the start's compose up (or EnsureEngineImagePulled) fetches
+	// precisely that content. An upgraded node always passes through this
+	// state once: it still holds the previous floating-tag image, which never
+	// satisfies a digest pin (the inspect is by the full tag@digest ref, and
+	// both Docker and Podman resolve that by digest).
+	imagePullable
+	// imageMissing: absent and not something a start can fetch (a locally
+	// built image, a floating tag that was garbage collected, ...), the
+	// citadel-cli#683 case.
+	imageMissing
+)
+
+// engineImageStateFor is the single decision behind defaultEngineImagePresent
+// and EnsureEngineImagePulled. An engine with no resolvable image ref carries
+// no signal and is imagePresent.
+func engineImageStateFor(configDir, name string) engineImageState {
+	state, _ := engineImageStateAndRef(configDir, name)
+	return state
+}
+
+// engineImageStateAndRef is engineImageStateFor plus the one ref it judged,
+// so a caller that pulls pulls exactly that ref.
+func engineImageStateAndRef(configDir, name string) (engineImageState, string) {
+	ref := effectiveEngineImageRef(configDir, name)
 	if ref == "" {
 		// No fixed image ref to check against -- an engine not in ServiceMap,
 		// or a compose file with no `image:` line at all. No signal, so this
 		// clause never blocks on its own (fail open, matching the disk clause).
-		return true
+		return imagePresent, ""
 	}
-	engineBin := catalog.SelectContainerRuntime().EngineBin
-	if engineBin == "" {
-		engineBin = "docker"
+	if runImageInspect(engineBinary(), ref) {
+		return imagePresent, ref
 	}
-	return runImageInspect(engineBin, ref)
+	if imagePinnedByDigest(ref) {
+		return imagePullable, ref
+	}
+	return imageMissing, ref
+}
+
+// engineBinary is the container engine executable the node uses (docker or
+// podman).
+func engineBinary() string {
+	if bin := catalog.SelectContainerRuntime().EngineBin; bin != "" {
+		return bin
+	}
+	return "docker"
+}
+
+// imagePinnedByDigest reports whether ref names a remote image by digest
+// (`repo:tag@sha256:...`). A localhost/ ref is a compose-built local image and
+// is never fetchable, whatever its shape, and neither is a ref that
+// interpolates a variable.
+func imagePinnedByDigest(ref string) bool {
+	return strings.Contains(ref, "@sha256:") && !strings.HasPrefix(ref, "localhost/") && !strings.Contains(ref, "$")
+}
+
+// imagePullTailBytes bounds how much engine output is kept for a pull error,
+// both in memory and in the message.
+const imagePullTailBytes = 2048
+
+// imagePullWaitDelay bounds how long a pull waits for its output pipes after
+// the context kills it, so a helper process holding a pipe cannot outlive the
+// swap's own ceiling.
+const imagePullWaitDelay = 5 * time.Second
+
+// imagePullCooldown is how long a failed pull of one ref is remembered, so a
+// registry that is down or refusing is not retried by every routed request.
+var imagePullCooldown = 5 * time.Minute
+
+// tailBuffer keeps only the last max bytes written to it.
+type tailBuffer struct {
+	max int
+	buf []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if len(p) >= t.max {
+		t.buf = append(t.buf[:0], p[len(p)-t.max:]...)
+		return n, nil
+	}
+	if over := len(t.buf) + len(p) - t.max; over > 0 {
+		t.buf = append(t.buf[:0], t.buf[over:]...)
+	}
+	t.buf = append(t.buf, p...)
+	return n, nil
+}
+
+// runImagePull runs `<engineBin> pull <ref>`. A package var so tests fake the
+// engine without a daemon or registry.
+var runImagePull = defaultRunImagePull
+
+func defaultRunImagePull(ctx context.Context, engineBin, ref string) error {
+	cmd := exec.CommandContext(ctx, engineBin, "pull", ref)
+	out := &tailBuffer{max: imagePullTailBytes}
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.WaitDelay = imagePullWaitDelay
+	err := cmd.Run()
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("pulling %s: %w", ref, ctx.Err())
+	}
+	return fmt.Errorf("pulling %s: %w: %s", ref, err, strings.TrimSpace(string(out.buf)))
+}
+
+// pullFailures remembers the last failed pull per ref.
+var pullFailures = struct {
+	sync.Mutex
+	m map[string]pullFailure
+}{m: map[string]pullFailure{}}
+
+type pullFailure struct {
+	err   error
+	until time.Time
+}
+
+// pullNow is a seam so tests move the clock.
+var pullNow = time.Now
+
+// EnsureEngineImagePulled fetches an engine's digest-pinned image when the
+// exact pinned ref is not in the local store, so a swap can fail on an
+// unavailable image BEFORE it evicts a resident engine (citadel-cli#2233).
+// The ref is the one the swap will start (effectiveEngineImageRef), never the
+// built-in template's. It does nothing, and returns nil, when the image is
+// present, when the presence check could not determine (fail open), or when
+// the ref is not pullable (the preflight owns refusing those). A pull failure
+// is returned as an error and remembered for imagePullCooldown: until then the
+// same error is returned without another pull. The swap must report it, never
+// fall back to another image.
+func EnsureEngineImagePulled(ctx context.Context, configDir, name string) error {
+	state, ref := engineImageStateAndRef(configDir, name)
+	if state != imagePullable {
+		return nil
+	}
+	pullFailures.Lock()
+	if f, ok := pullFailures.m[ref]; ok && pullNow().Before(f.until) {
+		pullFailures.Unlock()
+		return fmt.Errorf("%w (not retried until %s)", f.err, f.until.UTC().Format(time.RFC3339))
+	}
+	pullFailures.Unlock()
+
+	err := runImagePull(ctx, engineBinary(), ref)
+
+	pullFailures.Lock()
+	defer pullFailures.Unlock()
+	switch {
+	case err == nil:
+		delete(pullFailures.m, ref)
+	case !errors.Is(err, context.Canceled):
+		pullFailures.m[ref] = pullFailure{err: err, until: pullNow().Add(imagePullCooldown)}
+	}
+	return err
 }
 
 // imageInspectTimeout bounds the docker/podman `image inspect` subprocess.
@@ -240,22 +399,25 @@ func imageGenuinelyMissing(stderrOutput string) bool {
 	return strings.Contains(s, "no such image") || strings.Contains(s, "image not known")
 }
 
-// engineImageRef returns the `image:` value declared in an engine's embedded
-// compose file (services.ServiceMap[name]), or "" if the engine or the field
-// is absent. Every current ServiceMap entry, including build-based bonsai,
-// declares a fixed image tag with no env-var interpolation, so this is a
-// compile-time-embedded, static lookup -- no on-node file read.
+// engineImageRef returns the `image:` value declared in an engine's built-in
+// template (services.ServiceMap[name]), or "" if the engine or the field is
+// absent. The ref a swap actually starts comes from effectiveEngineImageRef.
 func engineImageRef(name string) string {
 	compose, ok := services.ServiceMap[name]
 	if !ok {
 		return ""
 	}
+	return composeImageRef(compose)
+}
+
+// composeImageRef returns the first `image:` value in compose content.
+func composeImageRef(content string) string {
 	var doc struct {
 		Services map[string]struct {
 			Image string `yaml:"image"`
 		} `yaml:"services"`
 	}
-	if err := yaml.Unmarshal([]byte(compose), &doc); err != nil {
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
 		return ""
 	}
 	for _, svc := range doc.Services {
@@ -264,6 +426,52 @@ func engineImageRef(name string) string {
 		}
 	}
 	return ""
+}
+
+// maxComposeFileBytes bounds the materialized compose file this reads.
+const maxComposeFileBytes = 1 << 20
+
+// hostGPUCountFn is the host's NVIDIA GPU evidence (negative: unknown). A
+// package var so tests pick the host.
+var hostGPUCountFn = platform.NvidiaGPUCountForCompose
+
+// hostGOOS is a seam for the same reason.
+var hostGOOS = runtime.GOOS
+
+// effectiveEngineImageRef returns the image ref the compose file a swap will
+// START declares (citadel-cli#2233), which is not always the built-in
+// template: ServiceHandler.ensureEmbeddedComposeFile materializes the host's
+// CPU or GPU flavor (services.SelectComposeForHost) and leaves an existing
+// file alone. So: the materialized <configDir>/services/<name>.yml wins,
+// whatever it names (a hand-edited or preserved file included), except that a
+// file identical to a known template of the other GPU flavor is read as the
+// host selection, because the start rewrites it to that (the same rule as
+// compose.ReconcileCPUComposeOnDisk). With no materialized file the host
+// selection is used. The preflight, the heartbeat and the pull all use this one
+// ref, so the image pulled is the image started.
+func effectiveEngineImageRef(configDir, name string) string {
+	var onDisk string
+	if configDir != "" {
+		path := filepath.Join(configDir, "services", name+".yml")
+		if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() && fi.Size() <= maxComposeFileBytes {
+			if data, err := os.ReadFile(path); err == nil {
+				onDisk = string(data)
+			}
+		}
+	}
+	selection := services.SelectComposeForHost(name, hostGOOS, hostGPUCountFn)
+	if onDisk == "" {
+		if !selection.Embedded {
+			return ""
+		}
+		return composeImageRef(selection.Content)
+	}
+	known := services.KnownComposeHashes[name][fmt.Sprintf("%x", sha256.Sum256([]byte(onDisk)))]
+	if known && selection.Embedded && !selection.PreserveExisting && hostGOOS == "linux" &&
+		services.ComposeDeclaresNvidiaReservation(onDisk) != services.ComposeDeclaresNvidiaReservation(selection.Content) {
+		return composeImageRef(selection.Content)
+	}
+	return composeImageRef(onDisk)
 }
 
 // engineWeightsPresentFn checks whether an engine's canonical cache directory
