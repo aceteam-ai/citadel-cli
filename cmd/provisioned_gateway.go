@@ -498,6 +498,8 @@ func wireChangedProvisionedRoutes(gw *gateway.Server, known map[string]int, refu
 		}
 		// A refused entry is only reported when it becomes newly refused, so a
 		// permanently-refused route does not fire the hook on every poll.
+		// WireModuleRoute mutates the existing upstream captured by the live
+		// proxy handler, so a port change takes effect without a restart.
 		if e.Port > 0 {
 			if err := validateModuleRoutePort(e.Port); err != nil {
 				if newlyRefusedModuleRoute(refused, e) {
