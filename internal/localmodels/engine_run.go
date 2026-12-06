@@ -1,0 +1,115 @@
+package localmodels
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// WindowsEngineRunArgs fixes the local server's network and tool posture.
+// The key lives in an owner-only file so it does not appear in process args.
+func WindowsEngineRunArgs(model, keyFile string, port int) ([]string, error) {
+	if model == "" || keyFile == "" || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid local engine launch settings")
+	}
+	return []string{
+		"--model", model,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--api-key-file", keyFile,
+		"--cors-origins", "localhost",
+		"--no-cors-credentials",
+		"--no-webui",
+		"--no-agent",
+		"--no-ui-mcp-proxy",
+		"--ctx-size", "32768",
+	}, nil
+}
+
+// RunWindowsEngine runs a verified installed binary in the foreground. The
+// command's context owns its lifetime, including interruption by the user.
+func RunWindowsEngine(ctx context.Context, server, model, keyFile string, port int,
+	output io.Writer, ready func() error) error {
+	args, err := WindowsEngineRunArgs(model, keyFile, port)
+	if err != nil {
+		return err
+	}
+	command := exec.CommandContext(ctx, server, args...)
+	command.Stdout = output
+	command.Stderr = output
+	command.Env = make([]string, 0, len(os.Environ()))
+	for _, item := range os.Environ() {
+		key, _, _ := strings.Cut(item, "=")
+		if strings.HasPrefix(strings.ToUpper(key), "LLAMA_") {
+			continue
+		}
+		command.Env = append(command.Env, item)
+	}
+	if err := command.Start(); err != nil {
+		return fmt.Errorf("start local engine: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	if readyErr, exited := waitForWindowsEngine(ctx, port, done); readyErr != nil {
+		if !exited {
+			_ = command.Process.Kill()
+			<-done
+		}
+		return readyErr
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			_ = command.Process.Kill()
+			<-done
+			return err
+		}
+	}
+	if err := <-done; err != nil && ctx.Err() == nil {
+		return fmt.Errorf("local engine stopped: %w", err)
+	}
+	return nil
+}
+
+func waitForWindowsEngine(ctx context.Context, port int, done <-chan error) (error, bool) {
+	deadline, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	defer client.CloseIdleConnections()
+	endpoint := "http://127.0.0.1:" + strconv.Itoa(port) + "/health"
+	for {
+		select {
+		case err := <-done:
+			return fmt.Errorf("local engine exited before readiness: %v", err), true
+		case <-deadline.Done():
+			return fmt.Errorf("local engine did not become ready: %w", deadline.Err()), false
+		default:
+		}
+		request, err := http.NewRequestWithContext(deadline, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return err, false
+		}
+		response, err := client.Do(request)
+		if err == nil {
+			_ = response.Body.Close()
+			if response.StatusCode == http.StatusOK {
+				return nil, false
+			}
+		}
+		timer := time.NewTimer(500 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case err := <-done:
+			timer.Stop()
+			return fmt.Errorf("local engine exited before readiness: %v", err), true
+		case <-deadline.Done():
+			timer.Stop()
+			return fmt.Errorf("local engine did not become ready: %w", deadline.Err()), false
+		}
+	}
+}
