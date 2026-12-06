@@ -2898,6 +2898,34 @@ runs `scripts/smoke-llamacpp-image.sh` with a small local GGUF before the
 verified are in `docs/llamacpp-image-pin.md`. Bonsai builds its own image and
 is out of scope.
 
+### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
+
+`services.ResolveGGUFModel` owns how a SERVICE_START `model` for `llamacpp` or
+`bonsai` (`services.IsGGUFModelEngine`) becomes the one GGUF file the container
+loads; read it for the exact rules and refusals, they are not restated here.
+It decides: an exact relative `.gguf` path is used as is; a repo id (through the
+files its pull recorded in the cache index, since `--local-dir` pulls keep no
+repo id in the path), a directory or file stem, or a quantization token with an
+optional `name:quant` narrowing resolves to the single file or to shard 00001 of
+a complete sharded set; more than one candidate refuses and lists them; absolute
+paths, `..`, symlinks leaving the store (every access goes through `os.Root`)
+and incomplete shard sets refuse. `internal/jobs.resolveServiceModelFile` is the
+job-side wrapper (store dir from `ggufStoreDir`, the same directory the compose
+file mounts at `/models`), called by `serviceStart` BEFORE `persistServiceModel`,
+so `<name>.env` holds the resolved file, not the reference, and a refused
+reference leaves the previous selection untouched. `serviceModelEnvVar` maps
+the engines to their compose variable, `citadel run` and the boot path only read
+that env file, and `internal/status.resolveInstalledModel` reports the same
+persisted value, so what hotswap advertises is what a start loads
+(`TestServiceModelEnvVarAgreesWithHotswap`). `citadel services` shows the file
+in the NOTE column (`servedModelFileFor`). A native llamacpp has no compose env
+to persist into, so its model is still ignored with a log line.
+`ggufRepoFiles` maps the bonsai catalog repo id to its one default file with or
+without a cache index (a catalog deploy sends the repo id as the model); other
+repo ids need the cache index, which the control-center worker does not open.
+`swapStartModel` (`cmd/hotswap.go`) makes a hotswap start pass the persisted
+file for these engines rather than the inference request's model string.
+
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
 `services.EngineCacheDirs` (`services/caches.go`) is the single source of
@@ -4022,7 +4050,8 @@ follow-up), each pinned by a test rather than restated here:
   default GGUF (bring-your-own-model, deferred-load/router mode when unset) —
   fabricating one would advertise a model the engine cannot actually serve.
   `services/compose/llamacpp.yml`'s `${LLAMACPP_MODEL:+...}` idiom is what makes
-  the env var meaningful; it did not exist before.
+  the env var meaningful; it did not exist before. SERVICE_START now writes it
+  (see "llama.cpp model selection by SERVICE_START").
 - `internal/status.managedProbeEngines` (`engines.go`) is the list the
   heartbeat's model/health probe iterates; it was missing `sglang` entirely,
   making it invisible to that probe, `EngineTypeFromName`/`DiscoverModels`/
