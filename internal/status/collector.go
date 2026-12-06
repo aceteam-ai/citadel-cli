@@ -57,6 +57,7 @@ type Collector struct {
 	appPods          func() []AppInfo                  // live hosted-app pod entries (CRAM A1, aceteam#9672), optional
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
+	integrations     func() []IntegrationHealth        // declared integration health (citadel-cli#1598), optional
 	storageWorkspace string                            // storage profile: only workspace disk and file jobs
 	hostMemory       hostMemorySampler
 	memoryCgroups    *memoryCgroupSampler
@@ -168,6 +169,13 @@ type CollectorConfig struct {
 	// Optional: nil on any node without the nvr module installed, with
 	// self-heal disabled, or a legacy build leaves NodeStatus.NVR omitted.
 	NVRHealth func() *NVRHealth
+	// Integrations, when set, returns the declared integration health block
+	// (citadel-cli#1598), attached to NodeStatus.Integrations. Injected from cmd
+	// (projected from status.IntegrationMonitor.Snapshot) so internal/status stays
+	// free of the provisioned-service registry / bridge packages. Optional: nil
+	// on a node that declares no integration or a legacy build leaves the field
+	// omitted.
+	Integrations func() []IntegrationHealth
 	// MemoryCgroupSamples is a fixture seam. Production reads only the local
 	// cgroup v2 tree and systemd-oomd journal; nil uses that bounded reader.
 	MemoryCgroupSamples func() (*memoryCgroupObservation, error)
@@ -215,6 +223,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		appPods:          cfg.AppPods,
 		sandboxedModules: cfg.SandboxedModules,
 		nvrHealth:        cfg.NVRHealth,
+		integrations:     cfg.Integrations,
 		memoryCgroups:    memoryCgroups,
 	}
 }
@@ -678,6 +687,13 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// NodeStatus.NVR omitted exactly as before this change.
 	if c.nvrHealth != nil {
 		status.NVR = c.nvrHealth()
+	}
+
+	// Attach declared integration health (citadel-cli#1598). Additive: a nil
+	// provider (no integration declared) leaves NodeStatus.Integrations omitted
+	// exactly as before this change.
+	if c.integrations != nil {
+		status.Integrations = c.integrations()
 	}
 
 	return status, nil
