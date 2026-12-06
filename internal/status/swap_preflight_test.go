@@ -9,8 +9,10 @@ package status
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -83,7 +85,7 @@ func TestEngineImageRef_UnknownEngineReturnsEmpty(t *testing.T) {
 func TestDefaultEngineImagePresent_NoRefFailsOpen(t *testing.T) {
 	// An engine with no resolvable image ref carries no signal -- the check
 	// must never manufacture a block from nothing.
-	if !defaultEngineImagePresent("no-such-engine") {
+	if !defaultEngineImagePresent("", "no-such-engine") {
 		t.Errorf("expected fail-open (true) for an engine with no image ref")
 	}
 }
@@ -270,7 +272,7 @@ func TestCollectInstalledEngines_ImageMissingBlocksSwap(t *testing.T) {
 	writeInstalledEngine(t, dir, "bonsai", "")
 
 	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string) bool { return false } // "GC'd"
+	engineImagePresentFn = func(string, string) bool { return false } // "GC'd"
 	engineWeightsPresentFn = func(string) bool { return true }
 	t.Cleanup(func() {
 		engineImagePresentFn = origImg
@@ -313,7 +315,7 @@ func TestCollectInstalledEngines_WeightsMissingBlocksSwap(t *testing.T) {
 	writeInstalledEngine(t, dir, "bonsai", "")
 
 	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string) bool { return true }
+	engineImagePresentFn = func(string, string) bool { return true }
 	engineWeightsPresentFn = func(string) bool { return false } // cache swept
 	t.Cleanup(func() {
 		engineImagePresentFn = origImg
@@ -425,14 +427,14 @@ func TestCollectInstalledEngines_AllChecksPassAdvertisedAsBefore(t *testing.T) {
 
 func TestEngineServeablePreflight_WeightsMissingBlocks(t *testing.T) {
 	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string) bool { return true }
+	engineImagePresentFn = func(string, string) bool { return true }
 	engineWeightsPresentFn = func(string) bool { return false } // cache swept
 	t.Cleanup(func() {
 		engineImagePresentFn = origImg
 		engineWeightsPresentFn = origWeights
 	})
 
-	blocked, reason := EngineServeablePreflight("bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 100, DiskPercent: 40})
+	blocked, reason := EngineServeablePreflight("", "bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 100, DiskPercent: 40})
 	if !blocked {
 		t.Fatalf("expected blocked=true")
 	}
@@ -443,14 +445,14 @@ func TestEngineServeablePreflight_WeightsMissingBlocks(t *testing.T) {
 
 func TestEngineServeablePreflight_DiskPressureBlocks(t *testing.T) {
 	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string) bool { return true }
+	engineImagePresentFn = func(string, string) bool { return true }
 	engineWeightsPresentFn = func(string) bool { return true }
 	t.Cleanup(func() {
 		engineImagePresentFn = origImg
 		engineWeightsPresentFn = origWeights
 	})
 
-	blocked, reason := EngineServeablePreflight("bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 1, DiskPercent: 95})
+	blocked, reason := EngineServeablePreflight("", "bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 1, DiskPercent: 95})
 	if !blocked {
 		t.Fatalf("expected blocked=true")
 	}
@@ -461,14 +463,14 @@ func TestEngineServeablePreflight_DiskPressureBlocks(t *testing.T) {
 
 func TestEngineServeablePreflight_ImageMissingBlocks(t *testing.T) {
 	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string) bool { return false } // "GC'd"
+	engineImagePresentFn = func(string, string) bool { return false } // "GC'd"
 	engineWeightsPresentFn = func(string) bool { return true }
 	t.Cleanup(func() {
 		engineImagePresentFn = origImg
 		engineWeightsPresentFn = origWeights
 	})
 
-	blocked, reason := EngineServeablePreflight("bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 100, DiskPercent: 40})
+	blocked, reason := EngineServeablePreflight("", "bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 100, DiskPercent: 40})
 	if !blocked {
 		t.Fatalf("expected blocked=true")
 	}
@@ -480,7 +482,7 @@ func TestEngineServeablePreflight_ImageMissingBlocks(t *testing.T) {
 func TestEngineServeablePreflight_AllPassNotBlocked(t *testing.T) {
 	stubHotswapPreflightPass(t)
 
-	blocked, reason := EngineServeablePreflight("bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 100, DiskPercent: 40})
+	blocked, reason := EngineServeablePreflight("", "bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 100, DiskPercent: 40})
 	if blocked {
 		t.Errorf("expected blocked=false, got reason %q", reason)
 	}
@@ -499,7 +501,7 @@ func TestEngineServeablePreflight_AllPassNotBlocked(t *testing.T) {
 func TestEngineServeablePreflight_CouldntDetermineFailsOpen(t *testing.T) {
 	stubHotswapPreflightPass(t) // both underlying seams report "no signal -> present"
 
-	blocked, reason := EngineServeablePreflight("bonsai", SystemMetrics{}) // no disk signal either
+	blocked, reason := EngineServeablePreflight("", "bonsai", SystemMetrics{}) // no disk signal either
 	if blocked {
 		t.Errorf("expected blocked=false on an undeterminable signal (fail open), got reason %q", reason)
 	}
@@ -513,14 +515,14 @@ func TestEngineServeablePreflight_OrderingWeightsBeforeImage(t *testing.T) {
 	// pins the cheap-first ordering (weights/disk before the docker-shelling
 	// image check) rather than asserting it only by code inspection.
 	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string) bool { return false }
+	engineImagePresentFn = func(string, string) bool { return false }
 	engineWeightsPresentFn = func(string) bool { return false }
 	t.Cleanup(func() {
 		engineImagePresentFn = origImg
 		engineWeightsPresentFn = origWeights
 	})
 
-	blocked, reason := EngineServeablePreflight("bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 100, DiskPercent: 40})
+	blocked, reason := EngineServeablePreflight("", "bonsai", SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 100, DiskPercent: 40})
 	if !blocked {
 		t.Fatalf("expected blocked=true")
 	}
@@ -583,67 +585,216 @@ func stubInspect(t *testing.T, have ...string) *[]string {
 	return &asked
 }
 
+// setHost pins the host the compose selection sees: goos and the NVIDIA GPU
+// count (negative: unknown). It also clears the pull-failure memo.
+func setHost(t *testing.T, goos string, gpus int) {
+	t.Helper()
+	origOS, origGPU := hostGOOS, hostGPUCountFn
+	hostGOOS, hostGPUCountFn = goos, func() int { return gpus }
+	pullFailures.Lock()
+	pullFailures.m = map[string]pullFailure{}
+	pullFailures.Unlock()
+	t.Cleanup(func() { hostGOOS, hostGPUCountFn = origOS, origGPU })
+}
+
+func cudaRef() string { return engineImageRef("llamacpp") }
+
+func cpuRef() string {
+	return composeImageRef(services.SelectComposeForHost("llamacpp", "linux", func() int { return 0 }).Content)
+}
+
+// materialize writes content as <dir>/services/llamacpp.yml and returns dir.
+func materialize(t *testing.T, content string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "services"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "services", "llamacpp.yml"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func composeNaming(ref string) string {
+	return "services:\n  llamacpp:\n    image: " + ref + "\n"
+}
+
+func TestHostFlavorRefsAreDistinctPins(t *testing.T) {
+	if cudaRef() == cpuRef() || !imagePinnedByDigest(cudaRef()) || !imagePinnedByDigest(cpuRef()) {
+		t.Fatalf("expected two distinct pinned refs, got %q and %q", cudaRef(), cpuRef())
+	}
+}
+
 // An upgraded node holds only the old floating-tag image. That never satisfies
 // the pin: the inspect is by the full pinned ref, and its absence is
 // "pullable", not "missing", so the swap is not refused.
 func TestEngineImageState_PinnedAbsentIsPullableAndOldImageDoesNotSatisfy(t *testing.T) {
-	pinned := engineImageRef("llamacpp")
-	if !imagePinnedByDigest(pinned) {
-		t.Fatalf("llamacpp image %q is expected to be digest pinned", pinned)
-	}
-	floating := pinned[:strings.Index(pinned, "@")]
-	floating = floating[:strings.LastIndex(floating, ":")] + ":server-cuda"
+	setHost(t, "linux", 1)
+	pinned := cudaRef()
+	floating := pinned[:strings.LastIndex(pinned[:strings.Index(pinned, "@")], ":")] + ":server-cuda"
 	asked := stubInspect(t, floating) // only the old floating ref is local
 
-	if got := engineImageStateFor("llamacpp"); got != imagePullable {
+	dir := materialize(t, composeNaming(pinned))
+	if got := engineImageStateFor(dir, "llamacpp"); got != imagePullable {
 		t.Fatalf("state = %v, want imagePullable", got)
 	}
 	if len(*asked) != 1 || (*asked)[0] != pinned {
 		t.Errorf("inspected %v, want exactly the full pinned ref %q", *asked, pinned)
 	}
-	if !defaultEngineImagePresent("llamacpp") {
-		t.Errorf("a pullable pinned image must not read as image_missing")
-	}
-	if blocked, reason := engineImageBlockedForTest("llamacpp"); blocked {
+	if blocked, reason := engineImageBlockedForTest(dir, "llamacpp"); blocked {
 		t.Errorf("preflight blocked a pullable pinned image: %s", reason)
 	}
 }
 
-func engineImageBlockedForTest(name string) (bool, string) {
+func engineImageBlockedForTest(dir, name string) (bool, string) {
 	origW := engineWeightsPresentFn
 	engineWeightsPresentFn = func(string) bool { return true }
 	defer func() { engineWeightsPresentFn = origW }()
-	return EngineServeablePreflight(name, SystemMetrics{})
+	return EngineServeablePreflight(dir, name, SystemMetrics{})
 }
 
 func TestEngineImageState_PinnedPresent(t *testing.T) {
-	stubInspect(t, engineImageRef("llamacpp"))
-	if got := engineImageStateFor("llamacpp"); got != imagePresent {
+	setHost(t, "linux", 1)
+	stubInspect(t, cudaRef())
+	if got := engineImageStateFor("", "llamacpp"); got != imagePresent {
 		t.Errorf("state = %v, want imagePresent", got)
 	}
 }
 
 // A non-pinned image (bonsai builds locally) that is absent is still a miss.
 func TestEngineImageState_UnpinnedAbsentStaysMissing(t *testing.T) {
+	setHost(t, "linux", 1)
 	stubInspect(t)
-	if got := engineImageStateFor("bonsai"); got != imageMissing {
+	if got := engineImageStateFor("", "bonsai"); got != imageMissing {
 		t.Errorf("state = %v, want imageMissing", got)
 	}
-	if blocked, reason := engineImageBlockedForTest("bonsai"); !blocked || reason != "image_missing" {
+	if blocked, reason := engineImageBlockedForTest("", "bonsai"); !blocked || reason != "image_missing" {
 		t.Errorf("preflight = %v %q, want blocked image_missing", blocked, reason)
 	}
 }
 
+// A kept or hand-edited file naming a floating tag is not pullable.
+func TestEngineImageState_FloatingTagInMaterializedFileIsMissing(t *testing.T) {
+	setHost(t, "linux", 1)
+	asked := stubInspect(t)
+	dir := materialize(t, composeNaming("ghcr.io/ggml-org/llama.cpp:server-cuda"))
+	if got := engineImageStateFor(dir, "llamacpp"); got != imageMissing {
+		t.Errorf("state = %v, want imageMissing", got)
+	}
+	if len(*asked) != 1 || (*asked)[0] != "ghcr.io/ggml-org/llama.cpp:server-cuda" {
+		t.Errorf("inspected %v", *asked)
+	}
+}
+
+// A GPU-less Linux host runs the CPU template, so that is the ref inspected
+// and pulled, never the CUDA one.
+func TestSwapImage_CPUHostInspectsAndPullsCPURef(t *testing.T) {
+	setHost(t, "linux", 0)
+	asked := stubInspect(t)
+	var pulled []string
+	orig := runImagePull
+	t.Cleanup(func() { runImagePull = orig })
+	runImagePull = func(_ context.Context, _, ref string) error { pulled = append(pulled, ref); return nil }
+
+	// No materialized file: the host selection decides.
+	if err := EnsureEngineImagePulled(context.Background(), t.TempDir(), "llamacpp"); err != nil {
+		t.Fatal(err)
+	}
+	// A materialized CPU template decides the same.
+	cpuTemplate := services.SelectComposeForHost("llamacpp", "linux", func() int { return 0 }).Content
+	if err := EnsureEngineImagePulled(context.Background(), materialize(t, cpuTemplate), "llamacpp"); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range append(append([]string{}, *asked...), pulled...) {
+		if r != cpuRef() {
+			t.Errorf("touched %q, want only the CPU ref %q", r, cpuRef())
+		}
+	}
+	if len(pulled) != 2 {
+		t.Errorf("pulled %v, want two CPU pulls", pulled)
+	}
+}
+
+func TestSwapImage_GPUHostUsesCUDARef(t *testing.T) {
+	setHost(t, "linux", 2)
+	if got := effectiveEngineImageRef(t.TempDir(), "llamacpp"); got != cudaRef() {
+		t.Errorf("ref = %q, want %q", got, cudaRef())
+	}
+}
+
+// A materialized file naming a different pinned ref wins over the template,
+// on either kind of host.
+func TestSwapImage_MaterializedFileWins(t *testing.T) {
+	other := "registry.example/engine:t@sha256:" + strings.Repeat("c", 64)
+	dir := materialize(t, composeNaming(other))
+	for _, gpus := range []int{0, 1, -1} {
+		setHost(t, "linux", gpus)
+		if got := effectiveEngineImageRef(dir, "llamacpp"); got != other {
+			t.Errorf("gpus=%d: ref = %q, want %q", gpus, got, other)
+		}
+	}
+}
+
+// A known template of the other GPU flavor is rewritten by the start, so the
+// ref follows the host selection; unknown GPU evidence preserves the file.
+func TestSwapImage_KnownOtherFlavorFollowsHost(t *testing.T) {
+	cudaTemplate := services.ServiceMap["llamacpp"]
+	cpuTemplate := services.SelectComposeForHost("llamacpp", "linux", func() int { return 0 }).Content
+	if !services.KnownComposeHashes["llamacpp"][fmt.Sprintf("%x", sha256.Sum256([]byte(cudaTemplate)))] {
+		t.Skip("current CUDA template is not a known hash on this build")
+	}
+	cudaDir, cpuDir := materialize(t, cudaTemplate), materialize(t, cpuTemplate)
+
+	setHost(t, "linux", 0)
+	if got := effectiveEngineImageRef(cudaDir, "llamacpp"); got != cpuRef() {
+		t.Errorf("CUDA file on a CPU host: ref = %q, want the CPU ref", got)
+	}
+	setHost(t, "linux", 1)
+	if got := effectiveEngineImageRef(cpuDir, "llamacpp"); got != cudaRef() {
+		t.Errorf("CPU file on a GPU host: ref = %q, want the CUDA ref", got)
+	}
+	setHost(t, "linux", -1)
+	if got := effectiveEngineImageRef(cudaDir, "llamacpp"); got != cudaRef() {
+		t.Errorf("unknown GPU evidence must keep the file's own ref, got %q", got)
+	}
+}
+
+// A CUDA pull failure cannot fail a swap that runs the CPU image.
+func TestSwapImage_CUDAPullFailureDoesNotAffectCPUSwap(t *testing.T) {
+	setHost(t, "linux", 0)
+	stubInspect(t) // nothing local
+	orig := runImagePull
+	t.Cleanup(func() { runImagePull = orig })
+	runImagePull = func(_ context.Context, _, ref string) error {
+		if ref == cudaRef() {
+			return errors.New("cuda registry unreachable")
+		}
+		return nil
+	}
+	if err := EnsureEngineImagePulled(context.Background(), t.TempDir(), "llamacpp"); err != nil {
+		t.Errorf("a CPU host failed on the CUDA image: %v", err)
+	}
+	// And with the CPU image already local nothing is pulled at all.
+	stubInspect(t, cpuRef())
+	runImagePull = func(context.Context, string, string) error { t.Error("unexpected pull"); return nil }
+	if err := EnsureEngineImagePulled(context.Background(), t.TempDir(), "llamacpp"); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestEnsureEngineImagePulled(t *testing.T) {
-	pinned := engineImageRef("llamacpp")
+	setHost(t, "linux", 1)
+	pinned := cudaRef()
 	origPull := runImagePull
 	t.Cleanup(func() { runImagePull = origPull })
 
 	t.Run("absent pinned image is pulled by its full ref", func(t *testing.T) {
+		setHost(t, "linux", 1)
 		stubInspect(t)
 		var pulled []string
 		runImagePull = func(_ context.Context, _, ref string) error { pulled = append(pulled, ref); return nil }
-		if err := EnsureEngineImagePulled(context.Background(), "llamacpp"); err != nil {
+		if err := EnsureEngineImagePulled(context.Background(), "", "llamacpp"); err != nil {
 			t.Fatal(err)
 		}
 		if len(pulled) != 1 || pulled[0] != pinned {
@@ -651,27 +802,82 @@ func TestEnsureEngineImagePulled(t *testing.T) {
 		}
 	})
 	t.Run("pull failure is returned", func(t *testing.T) {
+		setHost(t, "linux", 1)
 		stubInspect(t)
 		runImagePull = func(context.Context, string, string) error { return errors.New("pull access denied") }
-		err := EnsureEngineImagePulled(context.Background(), "llamacpp")
+		err := EnsureEngineImagePulled(context.Background(), "", "llamacpp")
 		if err == nil || !strings.Contains(err.Error(), "pull access denied") {
 			t.Errorf("err = %v, want the pull failure", err)
 		}
 	})
 	t.Run("present image is not pulled", func(t *testing.T) {
+		setHost(t, "linux", 1)
 		stubInspect(t, pinned)
 		runImagePull = func(context.Context, string, string) error { t.Error("unexpected pull"); return nil }
-		if err := EnsureEngineImagePulled(context.Background(), "llamacpp"); err != nil {
+		if err := EnsureEngineImagePulled(context.Background(), "", "llamacpp"); err != nil {
 			t.Fatal(err)
 		}
 	})
 	t.Run("unpinned absent image is not pulled", func(t *testing.T) {
+		setHost(t, "linux", 1)
 		stubInspect(t)
 		runImagePull = func(context.Context, string, string) error { t.Error("unexpected pull"); return nil }
-		if err := EnsureEngineImagePulled(context.Background(), "bonsai"); err != nil {
+		if err := EnsureEngineImagePulled(context.Background(), "", "bonsai"); err != nil {
 			t.Fatal(err)
 		}
 	})
+}
+
+// A failed pull of one ref is remembered, so the next request gets the same
+// error without another pull; the memo expires and a success clears it.
+func TestEnsureEngineImagePulled_FailureBackoff(t *testing.T) {
+	setHost(t, "linux", 1)
+	stubInspect(t)
+	origPull, origNow := runImagePull, pullNow
+	t.Cleanup(func() { runImagePull, pullNow = origPull, origNow })
+	now := time.Unix(1_000_000, 0)
+	pullNow = func() time.Time { return now }
+	calls := 0
+	var fail error = errors.New("registry down")
+	runImagePull = func(context.Context, string, string) error { calls++; return fail }
+
+	for i := 0; i < 3; i++ {
+		err := EnsureEngineImagePulled(context.Background(), "", "llamacpp")
+		if err == nil || !strings.Contains(err.Error(), "registry down") {
+			t.Fatalf("attempt %d: err = %v", i, err)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("pulls = %d, want 1 within the cooldown", calls)
+	}
+	now = now.Add(imagePullCooldown + time.Second)
+	fail = nil
+	if err := EnsureEngineImagePulled(context.Background(), "", "llamacpp"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Errorf("pulls = %d, want a retry after the cooldown", calls)
+	}
+	runImagePull = func(context.Context, string, string) error { calls++; return errors.New("again") }
+	_ = EnsureEngineImagePulled(context.Background(), "", "llamacpp")
+	if calls != 3 {
+		t.Errorf("a success must clear the memo; pulls = %d", calls)
+	}
+}
+
+func TestTailBufferKeepsOnlyTheTail(t *testing.T) {
+	b := &tailBuffer{max: 8}
+	for _, chunk := range []string{"abc", "defg", "hijklmnopqrstuvwxyz", "1", "23"} {
+		if n, err := b.Write([]byte(chunk)); err != nil || n != len(chunk) {
+			t.Fatalf("Write(%q) = %d, %v", chunk, n, err)
+		}
+		if len(b.buf) > 8 {
+			t.Fatalf("buffer grew to %d", len(b.buf))
+		}
+	}
+	if got := string(b.buf); got != "vwxyz123" {
+		t.Errorf("tail = %q, want vwxyz123", got)
+	}
 }
 
 // A real engine binary that fails the pull: the error carries its output.

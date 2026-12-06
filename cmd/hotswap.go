@@ -271,6 +271,7 @@ func newModelSwapManager(configDir, workspaceDir string, pinned []string, logf f
 	return worker.NewSwapManager(
 		newSwapController(configDir, workspaceDir, pinned, logf),
 		worker.WithPersistence(lruPath, logf),
+		worker.WithComposeDir(configDir),
 	)
 }
 

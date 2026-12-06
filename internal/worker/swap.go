@@ -185,6 +185,9 @@ type SwapManager struct {
 	// local store yet (citadel-cli#2233), before preemption so a failed pull
 	// never costs a resident engine. Defaults to status.EnsureEngineImagePulled.
 	ensureImage func(ctx context.Context, backend string) error
+	// composeDir is the node config dir whose services/<name>.yml the swap's
+	// start runs; the image preflight and pull read the ref from it.
+	composeDir string
 
 	// cacheDirSize resolves the total bytes on disk for an engine's canonical
 	// cache directory, and whether the engine has a services.EngineCacheDirs
@@ -262,9 +265,7 @@ func NewSwapManager(ctrl SwapController, opts ...SwapManagerOption) *SwapManager
 		requiredVRAM:         func(b string) uint64 { return uint64(status.EngineVRAMEstimateMB(b)) * 1024 * 1024 },
 		loadEstimate:         defaultLoadEstimate,
 		now:                  time.Now,
-		preflight:            defaultSwapPreflight,
 		diskMetrics:          status.DiskMetricsOnly,
-		ensureImage:          status.EnsureEngineImagePulled,
 		cacheDirSize:         status.EngineCacheDirSize,
 		waitBudget:           swapWaitBudget,
 		minResidency:         swapMinResidency,
@@ -279,10 +280,21 @@ func NewSwapManager(ctrl SwapController, opts ...SwapManagerOption) *SwapManager
 		loadMeasured:         map[string]time.Duration{},
 		vramMeasured:         map[string]uint64{},
 	}
+	m.preflight = m.defaultSwapPreflight
+	m.ensureImage = func(ctx context.Context, backend string) error {
+		return status.EnsureEngineImagePulled(ctx, m.composeDir, backend)
+	}
 	for _, opt := range opts {
 		opt(m)
 	}
 	return m
+}
+
+// WithComposeDir sets the node config dir whose services/<name>.yml a swap
+// starts, so the image preflight and pull judge the image that compose runs
+// (citadel-cli#2233) rather than the built-in template.
+func WithComposeDir(dir string) SwapManagerOption {
+	return func(m *SwapManager) { m.composeDir = dir }
 }
 
 // defaultLoadEstimate is a coarse per-engine cold-start estimate for the warming

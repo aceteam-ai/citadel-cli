@@ -331,7 +331,7 @@ func (c *Collector) collectInstalledEngines(reported, claimed map[string]struct{
 		// the issue's explicit warning against replacing a wrong boolean with a
 		// confidently wrong number.
 		switch {
-		case !engineImagePresentFn(name):
+		case !engineImagePresentFn(c.configDir, name):
 			info.SwapBlocked = true
 			info.SwapBlockedReason = "image_missing"
 		case !engineWeightsPresentFn(name):
