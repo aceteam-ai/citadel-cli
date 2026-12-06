@@ -1610,6 +1610,10 @@ func runWork(cmd *cobra.Command, args []string) {
 			usageStore = store
 			defer usageStore.Close()
 			Debug("usage store: %s", usageDBPath)
+			// A reservation left held by a previous process is a mesh call that
+			// may have been served; the sweep makes it visible once it is old
+			// enough that no live process can still own it, and keeps sweeping.
+			startHeldMeshChatSweeper(ctx, usageStore, heldMeshChatBound, heldMeshChatSweepInterval)
 		}
 	}
 
@@ -2742,6 +2746,9 @@ func runWork(cmd *cobra.Command, args []string) {
 		// the operator's platform-infra allowlist (platform-exposure.json) adds
 		// named platform logins. See internal/gateway/v1_auth.go.
 		gw.SetV1AllowedLogins(platformAllowedLoginsCached())
+		// Calls served to a verified mesh peer are metered through the usage
+		// outbox; with no usage store they are refused, never served unseen.
+		gw.SetMeshChatMeter(newUsageMeshChatMeter(usageStore, nodeName))
 		gw.SetStatusReadTokenValidator(statusReadValidator, statusReadOrgID)
 		warnGatewayLANBind("--gateway-bind", workGatewayBind)
 		if key, err := config.LoadOrCreateExposeSigningKey(platform.ConfigDir()); err != nil {
@@ -2931,6 +2938,12 @@ func runWork(cmd *cobra.Command, args []string) {
 			}
 		}()
 	}
+
+	// Caller-node mesh chat client socket (deny-by-default): lets a listed local
+	// user reach a peer's model through this node without mesh access of its own.
+	// Needs no gateway; it only reads mesh-chat.yaml from the node config dir.
+	meshChatCfgDir := network.GetNodeConfigDir()
+	startMeshChatClientSocket(ctx, meshChatCfgDir, newMeshClientHandler(meshGatewayPortFor(loadMeshChatQuiet(meshChatCfgDir))), Log)
 
 	// Start usage syncer if store is available
 	if usageStore != nil {
@@ -4313,6 +4326,11 @@ type usageRecordJSON struct {
 	// count dropped to keep the record under the stream bound (0/absent when none).
 	Receipts          []map[string]any `json:"receipts,omitempty"`
 	ReceiptsTruncated int              `json:"receiptsTruncated,omitempty"`
+	// Verified caller of a call served to a mesh peer: the peer's stable device
+	// id and owner id from the coordination server's WhoIs. Additive; a consumer
+	// that does not read them ignores them.
+	CallerNodeID  string `json:"callerNodeId,omitempty"`
+	CallerOwnerID string `json:"callerOwnerId,omitempty"`
 }
 
 func usageRecordPayload(r usage.UsageRecord) usageRecordJSON {
@@ -4343,6 +4361,8 @@ func usageRecordPayload(r usage.UsageRecord) usageRecordJSON {
 		ReceiptIDs:            r.ReceiptIDs,
 		Receipts:              r.Receipts,
 		ReceiptsTruncated:     r.ReceiptsTruncated,
+		CallerNodeID:          r.CallerStableID,
+		CallerOwnerID:         r.CallerOwnerID,
 	}
 }
 

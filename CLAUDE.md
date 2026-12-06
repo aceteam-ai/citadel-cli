@@ -2015,9 +2015,32 @@ allowlist-loader error is refused (the loader error narrows to same-owner only).
 `cmd.defaultGatewayBind` is the `--gateway-bind` / `serve --bind` default, the mesh
 listener is added separately, and a non-loopback value is the explicit LAN opt-in,
 announced by `cmd.warnGatewayLANBind` and `Server.Start` (the notice says plainly that loopback-proxied routes are LAN-reachable on such a bind). `citadel gateway` (the metering proxy) follows the same rule through `cmd.gatewayListenAddr`. The gateway does NOT
-wire `SetMetering`, so chat is not metered. A single chat response is bounded by
+wire the ACET-ledger `SetMetering`; a call served to a mesh peer is metered by
+`SetMeshChatMeter` instead (next paragraph). A single chat response is bounded by
 the gateway `http.Server` `WriteTimeout` (120s), a pre-existing server-wide cap.
 Tests: `internal/gateway/v1_auth_test.go`, `cmd/gateway_bind_test.go`.
+
+**Mesh chat is metered and refused when it cannot be** (`docs/mesh-chat.md`).
+`gateway.Server.admitMeshChat` decides, from `isLoopbackRemote` and not from
+whether an identity exists, whether a chat/completions call is metered: loopback
+is never, every other caller must carry the identity `peerReadMiddleware` put in
+the context after the gate passed (never a header) and a wired
+`gateway.MeshChatMeter`, or it is refused before the engine is contacted.
+`cmd.usageMeshChatMeter` is the production meter: `Begin` reserves the record with
+`usage.Store.Reserve` (a row the syncer skips), `End` finalizes it, and
+`sweepHeldMeshChat` (run at start and periodically by `startHeldMeshChatSweeper`)
+releases reservations older than a bound as interrupted calls, so each call is one
+record and a live `citadel serve` reservation is never released under it. The
+reservation is made only for a call that will reach an engine, after the model
+bound check (`willReachEngine`); `OpenStore` puts its pragmas in the DSN and uses
+one connection, so concurrent calls queue instead of failing with SQLITE_BUSY. Both gateway entry points must wire it
+(`TestEveryChatGatewayWiresTheMeshChatMeter`). Only the usage record is written; a
+signed receipt needs an action the platform agrees to attest and is not guessed.
+The caller side is `internal/meshclient`: `meshclient.Admit` decides which local
+uid (SO_PEERCRED) may use the client socket, from the explicit allowlist
+`config.LoadMeshChat` reads (empty admits nobody); `cmd.planMeshChatSocket` is the
+one decision the worker and `citadel doctor` share; `serviceborrow.MeshGateway`
+verifies and pins the peer before anything is forwarded.
 
 ```bash
 citadel mesh models                 # list model -> node/engine/addr across the mesh

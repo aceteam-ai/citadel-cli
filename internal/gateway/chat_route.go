@@ -220,7 +220,36 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &probe)
 	model := strings.TrimSpace(probe.Model)
 
-	port, engine, ok, wrote := s.resolveWithFallback(r.Context(), w, model, lister(), installedLister, swapper)
+	// A call from a verified mesh peer is metered: its usage record is reserved
+	// BEFORE any engine is contacted or swapped in, and the call is refused if it
+	// cannot be (see mesh_chat_meter.go). A loopback caller gets a nil admission.
+	admission, admitted := s.admitMeshChat(w, r, model)
+	if !admitted {
+		return
+	}
+
+	running := lister()
+	if admission != nil && model != "" {
+		// A call the node answers locally (an unknown model, nothing to swap in)
+		// never touches an engine and writes no usage row. Only a call that will
+		// run on, or swap in, an engine is reserved. The installed lister runs at
+		// most once so the decision and the swap below see the same answer.
+		if _, _, hit := resolveChatModel(model, running); !hit && installedLister != nil && swapper != nil {
+			inst := installedLister()
+			installedLister = func() []ChatUpstream { return inst }
+		}
+	}
+	var sess *meshChatSession
+	if admission != nil && s.willReachEngine(model, running, installedLister, swapper) {
+		var ok bool
+		sess, w, ok = admission.begin(w, int64(len(body)))
+		if !ok {
+			return
+		}
+		defer sess.finish()
+	}
+
+	port, engine, ok, wrote := s.resolveWithFallback(r.Context(), w, model, running, installedLister, swapper)
 	if wrote {
 		// resolveWithFallback already wrote a 503 (model_warming or a swap
 		// error) directly to w; nothing more to do.
@@ -230,6 +259,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeChatError(w, http.StatusNotFound, "model_not_found",
 			fmt.Sprintf("model %q not served on this node", model))
 		return
+	}
+	if admission != nil && sess == nil {
+		// Resolution disagreed with the pre-check: never serve an unreserved call.
+		writeChatError(w, http.StatusServiceUnavailable, "usage_unavailable", errMeshChatMeterUnavailable)
+		return
+	}
+	if sess != nil {
+		sess.engine = engine
 	}
 
 	// Record the dispatch against the resolved engine (citadel #691) before
@@ -257,6 +294,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			req.URL.Host = target.Host
 			// Path (/v1/chat/completions or /v1/completions) is forwarded
 			// unchanged — the engine serves the identical path.
+			if sess != nil {
+				// A compressed body would hide the usage object from the meter.
+				req.Header.Del("Accept-Encoding")
+			}
 			req.Header.Set("X-Forwarded-For", req.RemoteAddr)
 			req.Header.Set("X-Forwarded-Proto", "https")
 			if nodeName != "" {
@@ -272,6 +313,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	proxy.ServeHTTP(w, r)
+}
+
+// willReachEngine reports whether a request for model will run on a running
+// engine or swap an installed one in, i.e. whether the call will use engine
+// resources. It mirrors resolveWithFallback's own decision.
+func (s *Server) willReachEngine(model string, running []ChatUpstream, installedLister ChatModelLister, swapper ModelSwapper) bool {
+	if _, _, ok := resolveChatModel(model, running); ok {
+		return true
+	}
+	if model == "" || installedLister == nil || swapper == nil {
+		return false
+	}
+	_, _, ok := resolveChatModel(model, installedLister())
+	return ok
 }
 
 // warmingRetryAfter is the standard Retry-After hint (seconds) when a swap
