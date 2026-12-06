@@ -56,39 +56,79 @@ target selection rule. A profile can name a row and nothing else about commands.
 5. The child is rendered from the registry entry: the environment is built from
    scratch (registry env names, runner values), argv is the transport prefix,
    closed flag switches, the approval row and one fixed prompt.
-6. The wall cap, log cap and worktree cap are supervised; everything below the
-   harness is killed when the run ends, including setsid and orphaned
-   descendants.
-7. The patch is computed from the runner's own repository, then the output gate
-   runs over added lines and REPORT.md, then the outcome is classified: runner
-   exit and timers first, registry signals second, gateway receipts third, then
-   the gate, then the content.
+6. The wall cap, log cap and run-directory cap (checkout, home, tmp and config
+   together) are supervised; the wall timer and cancellation never wait on a
+   directory scan. Everything below the harness is killed when the run ends,
+   including setsid and orphaned descendants (see the limits below for what this
+   does not cover).
+7. The patch is computed after the kill sweep, from a fresh directory the
+   harness never saw: a new git repository (no templates, so no hooks), a new
+   index, an empty home, and a copy of the checkout's files made through
+   `os.Root` (no link followed out, the checkout's own `.git`, any nested `.git`,
+   devices and pipes not copied). The base objects are fetched into the new
+   repository from the bundle, and git verifies each object by hash, so an edited
+   bundle cannot change what the base commit contains. Attributes are read from
+   the empty tree, so no `.gitattributes` can select a filter or rewrite
+   content, and config comes only from the new repository. The result is
+   protected from the harness's repository metadata, objects, index, config,
+   commondir, hooks, attributes and home, because none of them is read. The
+   output gate then runs over added lines and REPORT.md, and the outcome is
+   classified: runner exit and timers first, registry signals second, gateway
+   receipts third, then the gate, then the content. Content with no gateway
+   receipt at all is `receipts_unavailable`, not publishable.
 
 ## Outbox
 
-`<outbox>/<run id>/` holds `patch.diff`, `patch.sha256`, `REPORT.md` (when the
+`<outbox>/<run id>/` is written into a staging directory (the `UNPUBLISHABLE`
+marker first, `run.json` last) and renamed into place, replacing anything already
+there under that name. It holds `patch.diff`, `patch.sha256`, `REPORT.md` (when the
 harness wrote one), `run.json` and, for any run that is not publishable, an
-`UNPUBLISHABLE` marker. `run.json` carries the profile digest, the run id, the
+`UNPUBLISHABLE` marker. A publisher takes the result the runner returned, or
+accepts a directory only when `run.json` is present and says `publishable`,
+there is no marker and the patch digest matches; it never trusts a directory it
+did not just receive from the runner (see the limits below). `run.json` carries the profile digest, the run id, the
 outcome and class, a host class (never a host name), counts and gate findings
 (kind, repository-relative path, line; never matched text).
 
-## Known limits
+## Known limits (until #2207 separates the identities)
 
-- The harness runs as the runner's own user until the identity separation of
-  #2207 exists, so it can reach the node's own files. Containment of descendants
-  is by process tree, not by cgroup, and memory and process-count caps are not
-  part of the schema until they can be enforced.
-- A gate-refused outbox keeps the offending patch and report for audit by design.
-- No harness transcript is kept (the outbox carries a patch and a report), and
-  there is no sweep of run directories left behind by a SIGKILLed runner.
-- Template-bound harness configs (no renderer yet) and approval-mode rows (added
-  with the first live verification) are refused.
+The harness runs as the runner's own OS user. Until the identity separation of
+#2207 exists it can:
+
+- start processes outside the contained tree by asking any service the user
+  already runs (a user service manager, a terminal multiplexer server, the
+  user's scheduler); those are not descendants and are not killed;
+- read the node's own credentials and identity material in the node config
+  directory, which is also where this command keeps its profiles and outbox by
+  default;
+- rewrite `lane-profiles.yaml` to weaken protected paths and caps for later
+  runs;
+- read the bundle, including commits after the base;
+- read and tamper with earlier outboxes, and create its own outbox directory
+  early (it knows its run id from its environment). The runner replaces such a
+  directory, but an outbox directory is not an authority: only the runner's own
+  result is, and any publisher must follow the rule above.
+
+Containment of descendants is by process tree, not cgroup (#2243), and the
+launcher is for a dedicated process: it kills every descendant that was not
+already a child when the harness started, so a forwarder or any other child
+(#2206, #2207) must exist before the harness starts. Memory and process-count
+caps are not in the schema until they can be enforced. The run-directory cap
+covers the checkout, home, tmp and config directories together.
+
+Other limits: a gate-refused outbox keeps the offending patch and report for
+audit, so a later sync must never upload an unpublishable directory; no harness
+transcript is kept; a SIGKILLed runner leaves its run directory and harness
+behind (#2246); SIGINT, SIGTERM and SIGHUP are handled; template-bound harness
+configs and approval-mode rows are refused until they exist (#2244).
 
 ## Seams for later slices
 
 - Sealed key store and loopback forwarder (#2207): `lanerun.Gateway`. Until it
   exists the production gateway reports the credential as unavailable.
-- Egress lock (#2208): `lanerun.EgressLock`. A profile with `private_repo: true`
-  refuses without a proven lock.
-- Identity separation (#2207): `lanerun.IdentityCheck`.
+- Egress lock (#2208): `lanerun.EgressLock`, told the harness uid. A profile with
+  `private_repo: true` refuses without a proven lock for that uid.
+- Identity separation (#2207): `lanerun.IdentityCheck`. A private repository
+  profile refuses while no check is wired, because the harness would otherwise
+  run as the runner's user.
 - Validation and scoring (#2206) consume the toolchain table.

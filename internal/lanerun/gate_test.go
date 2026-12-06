@@ -39,7 +39,7 @@ func TestGateCleanOutputPasses(t *testing.T) {
 func TestGateProtectedPaths(t *testing.T) {
 	for _, path := range []string{
 		"go.mod", "GO.MOD", ".github/workflows/ci.yml", ".GitHub/x", "sub/dir/go.sum", "go.sum", ".gitmodules", ".gitattributes",
-		".git/config", ".lane/TASK.md",
+		".git/config", ".lane/TASK.md", "pkg/.gitattributes", "a/b/.gitmodules", "sub/.git/config",
 	} {
 		got := EvaluateGate(baseGate(), fileFacts(path), nil)
 		if kinds(got)[GateProtectedPath] != 1 || got[0].Path != path {
@@ -182,5 +182,18 @@ func TestParseDiffMarksUnknownPathsAndTruncationInvalid(t *testing.T) {
 	}
 	if !ParseDiff([]byte("--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n-a\n"), []ChangedFile{{Path: "x"}}).Invalid {
 		t.Fatal("a truncated hunk was accepted")
+	}
+}
+
+func TestGateRefusesAFileThatBecomesExecutable(t *testing.T) {
+	p := PatchFacts{Files: []ChangedFile{
+		{Path: "run.sh", OldMode: "000000", NewMode: "100755"},
+		{Path: "tool.sh", OldMode: "100644", NewMode: "100755"},
+		{Path: "already.sh", OldMode: "100755", NewMode: "100755"},
+		{Path: "plain.txt", OldMode: "000000", NewMode: "100644"},
+	}}
+	got := EvaluateGate(baseGate(), p, nil)
+	if kinds(got)[GateModeChange] != 2 {
+		t.Fatalf("%+v", got)
 	}
 }

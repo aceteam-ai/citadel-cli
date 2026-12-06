@@ -23,7 +23,7 @@ const (
 	OutcomeStaleBase          Outcome = "stale_base"
 	OutcomeCredential         Outcome = "credential"
 	OutcomeSecondModelSeen    Outcome = "second_model_seen"
-	OutcomeReceiptsMissing    Outcome = "receipts_unavailable"
+	OutcomeReceiptsMissing    Outcome = "receipts_unavailable" // unreadable, or none for a run that produced content
 	OutcomeGatewayDown        Outcome = "gateway_unavailable"
 	OutcomeCancelled          Outcome = "cancelled"
 	OutcomeSetupFailed        Outcome = "setup_failed"
@@ -131,7 +131,10 @@ func Classify(sig harnessregistry.Signals, o Observation) Outcome {
 		}
 		return OutcomeCrash
 	}
-	if o.ReceiptsErr {
+	// A run that produced anything must be backed by gateway receipts. None at
+	// all means the harness may have talked to some other endpoint or model, so
+	// the content is not publishable.
+	if o.ReceiptsErr || (len(o.Receipts) == 0 && (o.PatchNonEmpty || o.HasReport)) {
 		return OutcomeReceiptsMissing
 	}
 	for _, r := range o.Receipts {

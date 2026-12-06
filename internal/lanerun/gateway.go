@@ -80,13 +80,17 @@ func (s EgressState) String() string {
 }
 
 // EgressLock is the seam for the quarantine user's egress lock (#2208) and its
-// doctor check. A profile marked private_repo refuses to start unless the lock
-// is proven active; a public profile may start with the state recorded.
+// doctor check. harnessUID is the uid the harness will actually run as, so a
+// lock reported for some other user does not count. A profile marked
+// private_repo refuses to start unless the lock is proven active for that uid;
+// a public profile may start with the state recorded.
 type EgressLock interface {
-	State(ctx context.Context, p Profile) (EgressState, error)
+	State(ctx context.Context, p Profile, harnessUID int) (EgressState, error)
 }
 
 // IdentityCheck is the seam for the harness-versus-key-store identity rule
 // (#2207): it returns an error when the harness identity could read the sealed
-// store or the forwarder's state. A nil check means none is enforced yet.
+// store or the forwarder's state. A nil check is not "allowed": a private
+// repository run is refused without one, a public run records nothing and the
+// harness runs as the runner's own user.
 type IdentityCheck func(ctx context.Context, p Profile) error

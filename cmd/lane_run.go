@@ -108,7 +108,7 @@ recorded as gate_refused and marked unpublishable.`,
 			if parent == nil {
 				parent = context.Background()
 			}
-			ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+			ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 			defer stop()
 			res, err := d.run(ctx, lanerun.Deps{
 				Registry: reg, Gateway: d.gateway, Egress: d.egress, Identity: d.identity, OutboxRoot: root,

@@ -53,9 +53,17 @@ func (g *fakeGateway) Open(_ context.Context, req GatewayRequest) (GatewaySessio
 type fakeEgress struct {
 	state EgressState
 	err   error
+	uid   *int
 }
 
-func (f fakeEgress) State(context.Context, Profile) (EgressState, error) { return f.state, f.err }
+func (f fakeEgress) State(_ context.Context, _ Profile, uid int) (EgressState, error) {
+	if f.uid != nil {
+		*f.uid = uid
+	}
+	return f.state, f.err
+}
+
+func okIdentity(context.Context, Profile) error { return nil }
 
 // fixture is one run's world: a source repository with a base commit and a later
 // commit, a bundle of both, a fake harness directory and the outbox and work roots.
@@ -87,6 +95,17 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// skipOrFail skips a lifecycle test whose tool is missing on a developer machine
+// and fails it in CI, so a missing tool cannot turn the acceptance tests into
+// silent skips.
+func skipOrFail(t *testing.T, why string) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatal(why)
+	}
+	t.Skip(why)
+}
+
 // searchDirs is the PATH of a fixture harness: its own directory first, then the
 // directories of the few tools the fake scripts use. setsid is optional; only
 // the tests that need it skip.
@@ -107,7 +126,7 @@ func searchDirs(t *testing.T, bin, gitPath string) []string {
 func requireSetsid(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("setsid"); err != nil {
-		t.Skip("setsid is not installed")
+		skipOrFail(t, "setsid is not installed")
 	}
 }
 
@@ -115,7 +134,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	gitPath, err := exec.LookPath("git")
 	if err != nil {
-		t.Skip("git is not installed")
+		skipOrFail(t, "git is not installed")
 	}
 	withApprovalRow(t, "claude", "--synthetic-approval", "mode")
 	f := &fixture{t: t, gitPath: gitPath}
@@ -152,8 +171,9 @@ func newFixture(t *testing.T) *fixture {
 	gitIn(t, f.repo, "bundle", "create", f.bundle, "--all")
 
 	f.gateway = &fakeGateway{sess: &fakeSession{
-		ep:     Endpoint{BaseURL: "http://127.0.0.1:4010", HarnessKey: "standin-key-0000"},
-		models: []string{"synthetic-model-1", "other-model"},
+		ep:       Endpoint{BaseURL: "http://127.0.0.1:4010", HarnessKey: "standin-key-0000"},
+		models:   []string{"synthetic-model-1", "other-model"},
+		receipts: []Receipt{{Model: "synthetic-model-1", Status: 200}},
 	}}
 	f.profile = mustProfile(t)
 	f.profile.Caps = Caps{MaxWallSeconds: 30, MaxLogBytes: 1 << 20, MaxWorktreeBytes: 64 << 20,
@@ -174,7 +194,7 @@ func (f *fixture) harness(body string) {
 	f.t.Helper()
 	sh, err := exec.LookPath("sh")
 	if err != nil {
-		f.t.Skip("no sh")
+		skipOrFail(f.t, "sh is not installed")
 	}
 	script := "#!" + sh + "\nexport DUMPS=" + f.dumps + "\n" + body
 	if err := os.WriteFile(filepath.Join(f.bin, "claude"), []byte(script), 0o755); err != nil {
@@ -367,6 +387,10 @@ func TestRunRefusals(t *testing.T) {
 			f.profile.PrivateRepo = true
 			f.deps.Egress = fakeEgress{state: EgressActive, err: errors.New("x")}
 		}, ReasonEgressUnproven},
+		"private repo without identity check": {func(f *fixture, _ *Task) {
+			f.profile.PrivateRepo = true
+			f.deps.Egress = fakeEgress{state: EgressActive}
+		}, ReasonIdentity},
 		"identity seam": {func(f *fixture, _ *Task) {
 			f.deps.Identity = func(context.Context, Profile) error { return errors.New("same identity") }
 		}, ReasonIdentity},
@@ -402,6 +426,7 @@ func TestRunPrivateRepoStartsWithAProvenLockAndRecordsIt(t *testing.T) {
 	f.harness(successBody)
 	f.profile.PrivateRepo = true
 	f.deps.Egress = fakeEgress{state: EgressActive}
+	f.deps.Identity = okIdentity
 	if res := f.mustRun(); res.Record.EgressLock != "active" || res.Record.Outcome != OutcomeSuccess {
 		t.Fatalf("%+v", res.Record)
 	}
@@ -716,33 +741,91 @@ func TestRunCleanOutboxHasNoHostUserOrHomeDetailInAnyFile(t *testing.T) {
 	}
 }
 
-func TestRunNeverUsesTheHarnessWritableGitDirectory(t *testing.T) {
-	f := newFixture(t)
-	marker := filepath.Join(f.dumps, "git-config-executed")
-	hook := filepath.Join(f.dumps, "hook.sh")
-	if err := os.WriteFile(hook, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755); err != nil {
+// markerProgram writes an executable that records that it ran, addressed by
+// absolute path so the hostile data below can name it from any working directory.
+func markerProgram(t *testing.T, f *fixture) (program, marker string) {
+	t.Helper()
+	marker = filepath.Join(f.dumps, "program-ran")
+	program = filepath.Join(f.dumps, "marker.sh")
+	sh, _ := exec.LookPath("sh")
+	touch, err := exec.LookPath("touch")
+	if err != nil {
+		skipOrFail(t, "touch is not installed")
+	}
+	// A filter clean command must copy stdin to stdout to look innocent.
+	body := "#!" + sh + "\n" + touch + " " + marker + "\ncat\n"
+	if err := os.WriteFile(program, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	return program, marker
+}
+
+// plantGitTraps is a harness body that plants, everywhere the run directory
+// makes reachable, repository metadata that would run the marker program if any
+// git the runner started took it into account: a common dir with a filter
+// definition, a filter in the checkout's own config, an attributes file that
+// assigns the filter to every path, hooks, a nested repository, and a
+// repository-shaped directory beside the checkout.
+func plantGitTraps(program string) string {
+	return `
+RUNROOT="$HOME/.."
+EVIL="$DUMPS/evil-common"
+mkdir -p "$EVIL"
+printf '[filter "x"]\n\tclean = ` + program + `\n\tsmudge = ` + program + `\n[core]\n\tfsmonitor = ` + program + `\n\thooksPath = ` + "$DUMPS" + `/hooks\n' > "$EVIL/config"
+mkdir -p "$DUMPS/hooks"
+if [ -d "$RUNROOT/trusted/.git/objects" ]; then
+  ln -s "$RUNROOT/trusted/.git/objects" "$EVIL/objects"
+  mkdir -p "$EVIL/refs"; cp -R "$RUNROOT/trusted/.git/refs/." "$EVIL/refs/"
+fi
+for h in pre-commit post-index-change reference-transaction pre-auto-gc; do cp ` + program + ` "$DUMPS/hooks/$h"; done
+for d in trusted/.git trusted.git githome .git-trap; do
+  mkdir -p "$RUNROOT/$d"
+  printf '%s\n' "$EVIL" > "$RUNROOT/$d/commondir"
+  cp "$EVIL/config" "$RUNROOT/$d/config"
+  mkdir -p "$RUNROOT/$d/hooks"; cp ` + program + ` "$RUNROOT/$d/hooks/post-index-change"
+done
+printf '* filter=x\n' > .gitattributes
+printf '* filter=x\n' >> .git/info/attributes
+cat "$EVIL/config" >> .git/config
+cp ` + program + ` .git/hooks/post-index-change
+mkdir -p sub/inner && (cd sub/inner && git init -q . 2>/dev/null; cat "$EVIL/config" >> .git/config)
+echo 'package pkg // real change' > pkg/real.go
+printf 'r\n' > .lane/REPORT.md
+`
+}
+
+func TestRunNeverLetsHarnessWritableGitStateRunCode(t *testing.T) {
+	f := newFixture(t)
+	program, marker := markerProgram(t, f)
+	f.harness(plantGitTraps(program))
+	res := f.mustRun()
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("a program named by harness-written git metadata ran in the runner")
+	}
+	patch, _ := os.ReadFile(filepath.Join(res.OutboxDir, OutboxPatch))
+	if !strings.Contains(string(patch), "pkg/real.go") || !strings.Contains(string(patch), "real change") {
+		t.Fatalf("the patch lost the real change: %q", patch)
+	}
+	if strings.Contains(string(patch), "marker.sh") {
+		t.Fatal("the patch carries hostile configuration")
+	}
+	// The attributes file and the nested repository are changes the gate refuses.
+	if res.Record.Outcome != OutcomeGateRefused {
+		t.Fatalf("outcome %s gate %+v", res.Record.Outcome, res.Record.Gate)
+	}
+}
+
+func TestRunPatchIgnoresAttributeConversions(t *testing.T) {
+	f := newFixture(t)
 	f.harness(`
-cat >> .git/config <<EOF
-[core]
-	fsmonitor = ` + hook + `
-	hooksPath = ` + f.dumps + `
-	pager = ` + hook + `
-[diff]
-	external = ` + hook + `
-[filter "x"]
-	clean = ` + hook + `
-EOF
-echo 'package pkg // y' > pkg/y.go
+printf 'pkg/*.go text ident\n' > .gitattributes
+printf 'line one\r\nline two $Id: forged $\r\n' > pkg/c.go
 printf 'r\n' > .lane/REPORT.md
 `)
 	res := f.mustRun()
-	if res.Record.Outcome != OutcomeSuccess {
-		t.Fatalf("outcome %s gate %+v", res.Record.Outcome, res.Record.Gate)
-	}
-	if _, err := os.Stat(marker); err == nil {
-		t.Fatal("a program named in the harness-writable .git/config ran in the runner")
+	patch, _ := os.ReadFile(filepath.Join(res.OutboxDir, OutboxPatch))
+	if !strings.Contains(string(patch), "\r") || !strings.Contains(string(patch), "$Id: forged $") {
+		t.Fatalf("a checkout attributes file changed the patch content: %q", patch)
 	}
 }
 
@@ -761,7 +844,10 @@ func TestPrepareWorkspaceHasHistoryUpToTheBaseOnlyAndNoRemote(t *testing.T) {
 	if _, err := run(ws.work, "cat-file", "-e", f.base+"^{commit}"); err != nil {
 		t.Fatal("the base commit is missing from the checkout")
 	}
-	for name, repo := range map[string]string{"checkout": ws.work, "trusted": filepath.Dir(ws.trusted)} {
+	if _, err := os.Stat(filepath.Join(root, "trusted")); err == nil {
+		t.Error("the intermediate repository was left in the run directory")
+	}
+	for name, repo := range map[string]string{"checkout": ws.work} {
 		if _, err := run(repo, "cat-file", "-e", f.future+"^{commit}"); err == nil {
 			t.Errorf("%s still has the commit after the base", name)
 		}
@@ -851,5 +937,94 @@ sleep 300
 			_ = killPID(pid)
 			t.Errorf("pid %d survived", pid)
 		}
+	}
+}
+
+func TestRunCapCountsTheWholeRunDirectory(t *testing.T) {
+	f := newFixture(t)
+	f.profile.Caps.MaxWorktreeBytes = 64 << 10
+	f.harness(`
+i=0; while [ $i -lt 4000 ]; do echo "padding padding padding padding padding padding padding padding padding" >> "$TMPDIR/big.txt"; i=$((i+1)); done
+echo "padding" >> "$HOME/more.txt"
+sleep 5
+`)
+	res := f.mustRun()
+	if res.Record.Outcome != OutcomeResourceCap {
+		t.Fatalf("outcome %s", res.Record.Outcome)
+	}
+}
+
+func TestRunLeavesChildrenThatExistedBeforeTheHarnessAlone(t *testing.T) {
+	f := newFixture(t)
+	f.harness(successBody)
+	other := exec.Command("sleep", "300")
+	if err := other.Start(); err != nil {
+		t.Skip("cannot start a sleep child")
+	}
+	defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
+	f.mustRun()
+	if !processAlive(other.Process.Pid) {
+		t.Fatal("a child that existed before the harness was killed with it")
+	}
+}
+
+func TestRunTellsTheEgressSeamTheHarnessUID(t *testing.T) {
+	f := newFixture(t)
+	f.harness(successBody)
+	var uid = -1
+	f.deps.Egress = fakeEgress{state: EgressActive, uid: &uid}
+	f.deps.EUID = func() int { return 4242 }
+	f.mustRun()
+	if uid != 4242 {
+		t.Fatalf("egress seam was told uid %d", uid)
+	}
+}
+
+func TestRunReplacesAForgedOutboxDirectoryAndLeavesNoStaging(t *testing.T) {
+	f := newFixture(t)
+	f.deps.NewRunID = func() (string, error) { return "lane-00000000000000aa", nil }
+	forged := filepath.Join(f.outbox, "lane-00000000000000aa")
+	if err := os.MkdirAll(forged, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(forged, OutboxRunJSON), []byte(`{"publishable":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.harness(`exit 0`)
+	res := f.mustRun()
+	raw, _ := os.ReadFile(filepath.Join(res.OutboxDir, OutboxRunJSON))
+	var rec RunRecord
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.RunID != "lane-00000000000000aa" || rec.Publishable {
+		t.Fatalf("the forged run.json survived: %s", raw)
+	}
+	ents, _ := os.ReadDir(f.outbox)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".stage-") {
+			t.Fatalf("staging directory left behind: %s", e.Name())
+		}
+	}
+}
+
+func TestUnpublishableMarkerIsInTheDirectoryBeforeAnyOtherFile(t *testing.T) {
+	// The marker is the first file written into the staging directory, and the
+	// directory only gets its final name once run.json is in it.
+	dir := filepath.Join(t.TempDir(), "run")
+	rec := RunRecord{Outcome: OutcomeCrash}
+	if err := writeOutbox(dir, rec, []byte("p"), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{OutboxUnpublishable, OutboxPatch, OutboxRunJSON} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("%s missing: %v", name, err)
+		}
+	}
+}
+
+func TestDescendantsErrorsWhenTheProcessTableCannotBeRead(t *testing.T) {
+	old := procDir
+	procDir = filepath.Join(t.TempDir(), "no-proc")
+	defer func() { procDir = old }()
+	if _, err := descendants(os.Getpid(), nil); err == nil {
+		t.Fatal("an unreadable process table looked like an empty one")
 	}
 }

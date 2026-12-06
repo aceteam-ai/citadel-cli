@@ -18,7 +18,7 @@ import (
 
 // alwaysProtected are paths no profile can unprotect: the repository's own
 // control files and the runner's per-run directory.
-var alwaysProtected = []string{".git/**", ".gitmodules", ".gitattributes", LaneDirName + "/**"}
+var alwaysProtected = []string{"**/.git/**", "**/.gitmodules", "**/.gitattributes", LaneDirName + "/**"}
 
 // LaneDirName is the run-private directory inside the checkout that carries the
 // task, the instruction overlay and the harness's report. It is never part of
@@ -36,6 +36,7 @@ const (
 	GatePublicDetail  GateKind = "public_detail"
 	GateSpecialFile   GateKind = "special_file"
 	GateBinaryChange  GateKind = "binary_change"
+	GateModeChange    GateKind = "mode_change"
 	GateInvalidPath   GateKind = "invalid_path"
 	GateReportTooBig  GateKind = "report_too_large"
 	GatePatchUnread   GateKind = "patch_unparseable"
@@ -126,6 +127,10 @@ func EvaluateGate(cfg GateConfig, p PatchFacts, report []byte) []GateFinding {
 		}
 		if specialMode(f.OldMode) || specialMode(f.NewMode) {
 			out = append(out, GateFinding{Kind: GateSpecialFile, Path: shown})
+		}
+		// A file that becomes executable is a change the patch hides in a mode line.
+		if f.NewMode == "100755" && f.OldMode != "100755" {
+			out = append(out, GateFinding{Kind: GateModeChange, Path: shown})
 		}
 		if f.Binary {
 			out = append(out, GateFinding{Kind: GateBinaryChange, Path: shown})

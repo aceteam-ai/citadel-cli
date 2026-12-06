@@ -19,7 +19,13 @@ func sigs() harnessregistry.Signals {
 }
 
 func TestClassifyEveryOutcomeInTheDocumentedOrder(t *testing.T) {
-	ok := func(o Observation) Observation { o.PinnedModel = "m"; return o }
+	ok := func(o Observation) Observation {
+		o.PinnedModel = "m"
+		if o.Receipts == nil && !o.ReceiptsErr {
+			o.Receipts = []Receipt{{Model: "m", Status: 200}}
+		}
+		return o
+	}
 	cases := []struct {
 		name string
 		obs  Observation
@@ -47,6 +53,9 @@ func TestClassifyEveryOutcomeInTheDocumentedOrder(t *testing.T) {
 		{"throttled by receipt", ok(Observation{ExitCode: 1, Receipts: []Receipt{{Model: "m", Status: 429}}}), OutcomeThrottled},
 		{"credential by receipt", ok(Observation{ExitCode: 1, Receipts: []Receipt{{Model: "m", Status: 401}}}), OutcomeCredential},
 		{"second model seen", ok(Observation{PatchNonEmpty: true, Receipts: []Receipt{{Model: "m", Status: 200}, {Model: "other", Status: 200}}}), OutcomeSecondModelSeen},
+		{"no receipts for a patch", Observation{PinnedModel: "m", PatchNonEmpty: true}, OutcomeReceiptsMissing},
+		{"no receipts for a report", Observation{PinnedModel: "m", HasReport: true}, OutcomeReceiptsMissing},
+		{"no receipts and nothing produced", Observation{PinnedModel: "m"}, OutcomeEmpty},
 		{"receipts unavailable", ok(Observation{PatchNonEmpty: true, ReceiptsErr: true}), OutcomeReceiptsMissing},
 		{"pinned model only is fine", ok(Observation{PatchNonEmpty: true, Receipts: []Receipt{{Model: "m", Status: 200}}}), OutcomeSuccess},
 	}

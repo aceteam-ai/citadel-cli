@@ -94,16 +94,16 @@ func (w *boundedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// workspace is one run's checkout. trusted is a runner-owned repository holding
-// history up to the base only; work is the checkout the harness edits, with its
-// own .git the harness may use and the runner never trusts.
+// workspace is one run's checkout: history up to the base only, with its own
+// .git that the harness may use and the runner never reads after the harness
+// starts. The patch is computed from a snapshot of the files in a repository
+// the runner creates after the harness is dead (see diff).
 type workspace struct {
-	g       gitTool
-	root    string
-	trusted string // path of the trusted .git directory
-	work    string
-	index   string
-	base    string
+	g      gitTool
+	root   string
+	work   string
+	base   string
+	bundle string
 }
 
 // prepareWorkspace builds the checkout from a bundle at the base commit. The
@@ -114,11 +114,10 @@ type workspace struct {
 // the base, no remote and no ref.
 func prepareWorkspace(ctx context.Context, g gitTool, root, bundle, base string, sizeCap int64) (*workspace, error) {
 	w := &workspace{
-		g: g, root: root, base: base,
-		trusted: filepath.Join(root, "trusted", ".git"),
-		work:    filepath.Join(root, "work"),
-		index:   filepath.Join(root, "trusted.index"),
+		g: g, root: root, base: base, bundle: bundle,
+		work: filepath.Join(root, "work"),
 	}
+	trustedGit := filepath.Join(root, "trusted", ".git")
 	if err := os.MkdirAll(filepath.Join(root, "trusted"), 0o700); err != nil {
 		return nil, err
 	}
@@ -130,7 +129,7 @@ func prepareWorkspace(ctx context.Context, g gitTool, root, bundle, base string,
 	if err := step(troot, "init", "--quiet", "--template=", "."); err != nil {
 		return nil, err
 	}
-	gd := "--git-dir=" + w.trusted
+	gd := "--git-dir=" + trustedGit
 	if err := step(troot, gd, "fetch", "--quiet", "--no-tags", bundle, "+refs/*:refs/lane-src/*"); err != nil {
 		return nil, err
 	}
@@ -177,54 +176,193 @@ func prepareWorkspace(ctx context.Context, g gitTool, root, bundle, base string,
 	if err := step(w.work, "update-ref", "-d", "refs/lane/base"); err != nil {
 		return nil, err
 	}
-	if size, _ := scanTree(w.work); size > sizeCap {
+	// The intermediate repository served its purpose; nothing reads it again.
+	if err := os.RemoveAll(filepath.Join(root, "trusted")); err != nil {
+		return nil, err
+	}
+	if size, _ := scanTree(w.work, w.work); size > sizeCap {
 		return nil, errCheckoutLarge
 	}
 	return w, nil
 }
 
-// diff computes the patch of the work tree against the base using the trusted
-// repository only. The index lives outside both trees, the trusted repository's
-// config is rewritten to a fixed minimal one first, and no filter, textconv,
-// external diff or hook can run. The harness's own .git is ignored by git.
-// maxPatch bounds the returned diff; a larger one reports tooBig.
-func (w *workspace) diff(ctx context.Context, maxPatch int64) (diff []byte, files []ChangedFile, tooBig bool, err error) {
-	if err := os.WriteFile(filepath.Join(w.trusted, "config"),
-		[]byte("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tsymlinks = true\n"), 0o600); err != nil {
-		return nil, nil, false, err
+// diff computes the patch of the final checkout against the base. It runs after
+// the harness and everything it started are dead, and it takes nothing from
+// anywhere the harness could have written except file contents:
+//
+//   - a fresh directory is created now (random name, 0700) and holds a fresh git
+//     repository (no templates, so no hooks), a fresh index, a fresh empty home
+//     and a snapshot of the checkout;
+//   - the base objects are fetched into that repository from the bundle; git
+//     verifies every object by its hash, so a bundle edited by the harness cannot
+//     change the tree behind the base commit;
+//   - the snapshot is copied through os.Root (no link is followed out of the
+//     checkout, no special file or nested repository is copied, the checkout's
+//     own .git and the run directory are skipped), so git never sees the
+//     harness's repository metadata, commondir, hooks, config, attributes files
+//     outside the snapshot, or any path that is not plain file data;
+//   - attributes are read from the empty tree (--attr-source), never from the
+//     snapshot, so no .gitattributes can select a filter, an end-of-line
+//     conversion or an ident rewrite, and config comes only from the fresh
+//     repository, which defines no filter, textconv or external diff.
+//
+// maxPatch bounds the returned diff; a larger one reports tooBig. The returned
+// findings are things the snapshot refused to copy.
+func (w *workspace) diff(ctx context.Context, parent string, maxPatch, maxSnapshot int64) (diff []byte, files []ChangedFile, tooBig bool, findings []GateFinding, err error) {
+	dir, err := os.MkdirTemp(parent, "lane-diff-")
+	if err != nil {
+		return nil, nil, false, nil, err
 	}
-	for _, p := range []string{"hooks", filepath.Join("info", "attributes"), filepath.Join("info", "exclude"), "objects/info/alternates"} {
-		_ = os.RemoveAll(filepath.Join(w.trusted, p))
+	defer removeAll(dir)
+	home := filepath.Join(dir, "home")
+	snap := filepath.Join(dir, "snap")
+	repo := filepath.Join(dir, "repo")
+	for _, d := range []string{home, snap, repo} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			return nil, nil, false, nil, err
+		}
 	}
-	env := []string{"GIT_DIR=" + w.trusted, "GIT_WORK_TREE=" + w.work, "GIT_INDEX_FILE=" + w.index}
+	g := gitTool{bin: w.g.bin, home: home}
+	gitDir := filepath.Join(repo, ".git")
+	step := func(cwd string, extra []string, limit int64, args ...string) ([]byte, bool, error) {
+		return g.run(ctx, cwd, extra, limit, args...)
+	}
+	if _, _, err := step(repo, nil, 1<<20, "init", "--quiet", "--template=", "."); err != nil {
+		return nil, nil, false, nil, err
+	}
+	gd := "--git-dir=" + gitDir
+	if _, _, err := step(repo, nil, 1<<20, gd, "fetch", "--quiet", "--no-tags", w.bundle, "+refs/*:refs/lane-src/*"); err != nil {
+		return nil, nil, false, nil, err
+	}
+	if _, _, err := step(repo, nil, 1<<20, gd, "cat-file", "-e", w.base+"^{commit}"); err != nil {
+		return nil, nil, false, nil, errBaseMissing
+	}
+	emptyTree, _, err := step(repo, nil, 1<<10, gd, "hash-object", "-t", "tree", "/dev/null")
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+	findings, err = snapshotTree(w.work, snap, maxSnapshot)
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+	env := []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + snap, "GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
+	attr := "--attr-source=" + strings.TrimSpace(string(emptyTree))
 	run := func(limit int64, args ...string) ([]byte, bool, error) {
-		return w.g.run(ctx, w.work, env, limit, args...)
+		return step(snap, env, limit, append([]string{attr}, args...)...)
 	}
 	if _, _, err := run(1<<20, "read-tree", w.base); err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, nil, err
 	}
-	if _, _, err := run(1<<20, "add", "-A", "--", ".", ":(exclude)"+LaneDirName); err != nil {
-		return nil, nil, false, err
+	if _, _, err := run(1<<20, "add", "-A", "--", "."); err != nil {
+		return nil, nil, false, nil, err
 	}
 	common := []string{"diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--full-index",
 		"--src-prefix=a/", "--dst-prefix=b/"}
 	raw, rawCut, err := run(8<<20, append(append([]string(nil), common...), "--raw", "-z", w.base)...)
 	if err != nil || rawCut {
-		return nil, nil, false, errors.New("diff metadata unavailable")
+		return nil, nil, false, nil, errors.New("diff metadata unavailable")
 	}
 	num, numCut, err := run(8<<20, append(append([]string(nil), common...), "--numstat", "-z", w.base)...)
 	if err != nil || numCut {
-		return nil, nil, false, errors.New("diff metadata unavailable")
+		return nil, nil, false, nil, errors.New("diff metadata unavailable")
 	}
 	files, err = parseRawNumstat(raw, num)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, nil, err
 	}
 	diff, tooBig, err = run(maxPatch, append(append([]string(nil), common...), "-U3", w.base)...)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, nil, err
 	}
-	return diff, files, tooBig, nil
+	return diff, files, tooBig, findings, nil
+}
+
+// snapshotTree copies the plain files of the checkout at src into dst through
+// os.Root. It skips the checkout's own .git and the run-private directory at the
+// top, and refuses (with a finding, not a copy) a nested .git, a device, socket
+// or pipe, and anything it cannot read. Symbolic links are recreated as links,
+// never followed. The total size is bounded.
+func snapshotTree(src, dst string, maxBytes int64) ([]GateFinding, error) {
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	var findings []GateFinding
+	var total int64
+	note := func(kind GateKind, rel string) { findings = append(findings, GateFinding{Kind: kind, Path: rel}) }
+	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if rel == "." {
+			return walkErr
+		}
+		if walkErr != nil {
+			note(GateInvalidPath, rel)
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		top := !strings.Contains(rel, "/")
+		if top && (name == ".git" || name == LaneDirName) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if name == ".git" {
+			note(GateSpecialFile, rel)
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dst, filepath.FromSlash(rel))
+		switch {
+		case d.IsDir():
+			return os.Mkdir(target, 0o700)
+		case d.Type()&fs.ModeSymlink != 0:
+			link, err := root.Readlink(rel)
+			if err != nil {
+				note(GateInvalidPath, rel)
+				return nil
+			}
+			return os.Symlink(link, target)
+		case d.Type().IsRegular():
+			f, err := root.Open(rel)
+			if err != nil {
+				note(GateInvalidPath, rel)
+				return nil
+			}
+			defer f.Close()
+			info, err := f.Stat()
+			if err != nil || !info.Mode().IsRegular() {
+				note(GateSpecialFile, rel)
+				return nil
+			}
+			total += info.Size()
+			if total > maxBytes {
+				return errCheckoutLarge
+			}
+			mode := os.FileMode(0o644)
+			if info.Mode()&0o111 != 0 {
+				mode = 0o755
+			}
+			out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+			if err != nil {
+				return err
+			}
+			_, cerr := io.Copy(out, io.LimitReader(f, info.Size()+1))
+			if err := out.Close(); cerr == nil {
+				cerr = err
+			}
+			return cerr
+		default:
+			note(GateSpecialFile, rel)
+			return nil
+		}
+	})
+	return findings, err
 }
 
 // parseRawNumstat reads git's NUL-delimited --raw and --numstat output (taken
@@ -302,16 +440,14 @@ func (w *workspace) readReport(max int64) (body []byte, found, bad bool) {
 }
 
 // scanTree returns the total size of regular files under root and a fingerprint
-// of names, sizes and modification times outside .git, used as a progress
-// signal. It does not follow links.
-func scanTree(root string) (size int64, fingerprint uint64) {
+// of names, sizes and modification times of the files under work (outside its
+// .git), used as a progress signal. work is a path inside root or equal to it.
+// It does not follow links.
+func scanTree(root, work string) (size int64, fingerprint uint64) {
+	gitDir := filepath.Join(work, ".git")
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
-		}
-		inGit := false
-		if rel, rerr := filepath.Rel(root, p); rerr == nil {
-			inGit = rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator))
 		}
 		info, ierr := d.Info()
 		if ierr != nil {
@@ -320,7 +456,9 @@ func scanTree(root string) (size int64, fingerprint uint64) {
 		if info.Mode().IsRegular() {
 			size += info.Size()
 		}
-		if !inGit {
+		inWork := p == work || strings.HasPrefix(p, work+string(filepath.Separator))
+		inGit := p == gitDir || strings.HasPrefix(p, gitDir+string(filepath.Separator))
+		if inWork && !inGit {
 			h := uint64(len(p))*1099511628211 ^ uint64(info.Size()) ^ uint64(info.ModTime().UnixNano())
 			for i := 0; i < len(p); i++ {
 				h = h*1099511628211 + uint64(p[i])

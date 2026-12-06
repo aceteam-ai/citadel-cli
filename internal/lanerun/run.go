@@ -110,17 +110,23 @@ func Run(ctx context.Context, d Deps, p Profile, t Task) (*Result, error) {
 	}
 	egress := EgressUnknown
 	if d.Egress != nil {
-		if s, err := d.Egress.State(ctx, p); err == nil {
+		if s, err := d.Egress.State(ctx, p, euid()); err == nil {
 			egress = s
 		}
 	}
 	if p.PrivateRepo && egress != EgressActive {
 		return nil, refuse(ReasonEgressUnproven, "a private repository needs a proven egress lock")
 	}
+	// Until the identity separation of #2207 exists the harness runs as the
+	// runner's own user, so a private repository needs a check that says
+	// otherwise; a missing check fails closed for it. A public profile may start
+	// without one.
 	if d.Identity != nil {
 		if err := d.Identity(ctx, p); err != nil {
 			return nil, refuse(ReasonIdentity, "harness identity check failed")
 		}
+	} else if p.PrivateRepo {
+		return nil, refuse(ReasonIdentity, "a private repository needs an identity check")
 	}
 	searchPath := d.SearchPath
 	if searchPath == "" {
@@ -134,9 +140,15 @@ func Run(ctx context.Context, d Deps, p Profile, t Task) (*Result, error) {
 	if gitBin == "" {
 		g, found := resolveBinary("git", searchPath)
 		if !found {
-			g, _ = exec.LookPath("git")
+			// A lookup on the process PATH gets the same ownership and mode
+			// checks as the injected path.
+			if lp, err := exec.LookPath("git"); err == nil && filepath.IsAbs(lp) {
+				g, found = resolveBinary("git", filepath.Dir(lp))
+			}
 		}
-		gitBin = g
+		if found {
+			gitBin = g
+		}
 	}
 	if gitBin == "" || !filepath.IsAbs(gitBin) {
 		return nil, refuse(ReasonBinaryUnavailable, "git was not found")
@@ -246,12 +258,15 @@ type runner struct {
 }
 
 func (r *runner) finalize(o Outcome) (*Result, error) {
+	// The per-run directory goes first, and a failure to remove it is recorded
+	// and makes the run unpublishable: it may still hold harness material.
+	cleanupFailed := removeAll(r.root) != nil
 	rec := RunRecord{
 		SchemaVersion: RunSchemaVersion, RunID: r.runID, Profile: r.p.Name, ProfileDigest: r.p.Digest(),
 		Harness: r.p.Harness, Model: r.p.Model, BaseCommit: r.t.Base,
 		HostClass: runtime.GOOS + "_" + runtime.GOARCH, EgressLock: r.egress.String(),
 		StartedAt: nowUTC(r.started), DurationMS: r.now().Sub(r.started).Milliseconds(),
-		Outcome: o, OutcomeClass: ClassOf(o), Publishable: Publishable(o),
+		Outcome: o, OutcomeClass: ClassOf(o), Publishable: Publishable(o) && !cleanupFailed, CleanupFailed: cleanupFailed,
 		Exit: r.exit, TimedOut: r.timedOut, Progressing: r.progress,
 		ModelsSeen: modelsSeen(r.obs.Receipts), ReportBytes: len(r.report),
 		Patch: PatchRecord{SHA256: sha256Hex(r.patch), Bytes: len(r.patch), Files: len(r.files), OverCap: r.patchOver},
@@ -321,8 +336,10 @@ func (r *runner) run(ctx context.Context) (*Result, error) {
 }
 
 // execute starts the harness and supervises it: the wall cap, the log and
-// worktree caps, cancellation and a progress signal. It always ends with a
-// sweep that kills anything still alive below the harness.
+// run-directory caps, cancellation and a progress signal. The wall timer and
+// cancellation are never behind a directory scan: a slow scan can delay a
+// sample but not a kill. It always ends with a sweep that kills anything still
+// alive below the harness.
 func (r *runner) execute(ctx context.Context, ws *workspace, rendered *Rendered) {
 	logs := &logCounter{limit: r.p.Caps.MaxLogBytes}
 	stderr := &tailBuffer{c: logs}
@@ -356,55 +373,60 @@ func (r *runner) execute(ctx context.Context, ws *workspace, rendered *Rendered)
 		stall = max(wall/10, 3*poll)
 	}
 
-	var killed atomic.Bool
-	kill := func() {
-		if killed.CompareAndSwap(false, true) {
-			_ = proc.Kill()
-		}
-	}
-	monitorDone := make(chan struct{})
-	go func() {
-		defer close(monitorDone)
-		timer := time.NewTimer(wall)
-		defer timer.Stop()
+	var killOnce sync.Once
+	kill := func() { killOnce.Do(func() { _ = proc.Kill() }) }
+	var lastProgress atomic.Int64 // unix nanoseconds of the last observed change
+	lastProgress.Store(time.Now().UnixNano())
+	capHit := make(chan struct{}, 1)
+	stopSampler := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { // sampler: caps and progress; it may be slow, it never kills
+		defer wg.Done()
 		ticker := time.NewTicker(poll)
 		defer ticker.Stop()
-		_, lastFP := scanTree(ws.work)
-		lastLog, lastProgress := logs.total.Load(), time.Now()
+		_, lastFP := scanTree(r.root, ws.work)
+		lastLog := logs.total.Load()
 		for {
 			select {
-			case <-waited:
-				return
-			case <-ctx.Done():
-				r.obs.Cancelled = true
-				kill()
-				return
-			case <-timer.C:
-				_, fp := scanTree(ws.work)
-				if fp != lastFP || logs.total.Load() != lastLog {
-					lastProgress = time.Now()
-				}
-				p := time.Since(lastProgress) <= stall
-				r.progress = &p
-				r.timedOut = true
-				r.obs.TimedOut, r.obs.Progressing = true, p
-				kill()
+			case <-stopSampler:
 				return
 			case <-ticker.C:
-				size, fp := scanTree(ws.work)
+				size, fp := scanTree(r.root, ws.work)
 				if fp != lastFP || logs.total.Load() != lastLog {
-					lastFP, lastLog, lastProgress = fp, logs.total.Load(), time.Now()
+					lastFP, lastLog = fp, logs.total.Load()
+					lastProgress.Store(time.Now().UnixNano())
 				}
 				if size > r.p.Caps.MaxWorktreeBytes || logs.over.Load() {
-					r.obs.CapExceeded = true
-					kill()
+					select {
+					case capHit <- struct{}{}:
+					default:
+					}
 					return
 				}
 			}
 		}
 	}()
+	timer := time.NewTimer(wall)
+	defer timer.Stop()
+	select {
+	case <-waited:
+	case <-ctx.Done():
+		r.obs.Cancelled = true
+		kill()
+	case <-capHit:
+		r.obs.CapExceeded = true
+		kill()
+	case <-timer.C:
+		kill() // first; progress is judged from the samples already taken
+		p := time.Since(time.Unix(0, lastProgress.Load())) <= stall
+		r.progress = &p
+		r.timedOut = true
+		r.obs.TimedOut, r.obs.Progressing = true, p
+	}
 	<-waited
-	<-monitorDone
+	close(stopSampler)
+	wg.Wait()
 	// Whatever the harness left running is killed before anything reads the
 	// checkout, so nothing can change it while the patch is computed.
 	if err := proc.Kill(); err != nil {
@@ -433,7 +455,15 @@ func (r *runner) collect(ctx context.Context, ws *workspace, sess GatewaySession
 	r.obs.Receipts, r.obs.ReceiptsErr = receipts, rerr != nil
 
 	gctx := context.WithoutCancel(ctx)
-	diff, files, tooBig, err := ws.diff(gctx, r.p.Caps.MaxPatchBytes)
+	diff, files, tooBig, snapFindings, err := ws.diff(gctx, r.d.WorkRoot, r.p.Caps.MaxPatchBytes, r.p.Caps.MaxWorktreeBytes)
+	if errors.Is(err, errCheckoutLarge) {
+		// The run directory outgrew its cap; the snapshot refuses to copy it. The
+		// run is recorded without a patch and the cap outcome decides.
+		r.patchOver = true
+		r.findings = append(r.findings, GateFinding{Kind: GatePatchTooLarge})
+		r.obs.GateRefused, r.obs.PatchNonEmpty = true, true
+		return r.finalize(Classify(r.entry.Signals, r.obs))
+	}
 	if err != nil {
 		return r.finalize(OutcomeSetupFailed)
 	}
@@ -453,7 +483,7 @@ func (r *runner) collect(ctx context.Context, ws *workspace, sess GatewaySession
 		MaxReportBytes: r.p.Caps.MaxReportBytes,
 		Literals:       append(append(HostLiterals(), r.d.Literals...), ep.HarnessKey),
 	}
-	r.findings = EvaluateGate(cfg, facts, report)
+	r.findings = append(snapFindings, EvaluateGate(cfg, facts, report)...)
 	if bad {
 		r.findings = append(r.findings, GateFinding{Kind: GateInvalidPath, Path: OutboxReport})
 	}

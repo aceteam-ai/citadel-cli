@@ -46,6 +46,7 @@ type RunRecord struct {
 	Patch         PatchRecord   `json:"patch"`
 	ReportBytes   int           `json:"report_bytes"`
 	Gate          []GateFinding `json:"gate"`
+	CleanupFailed bool          `json:"cleanup_failed,omitempty"`
 }
 
 // Exit is how the harness process ended.
@@ -67,16 +68,34 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// writeOutbox writes one run's files into dir (which must not exist yet). The
-// patch and its digest are written even when the run is unpublishable, so an
-// audit can read what was refused; only the marker and run.json say not to
-// publish.
+// writeOutbox writes one run's files and publishes them under dir with a single
+// rename. The files are written into a fresh staging directory first, the
+// UNPUBLISHABLE marker before anything else, and run.json last, so an
+// interrupted write leaves either nothing under dir or a directory whose marker
+// already says not to publish.
+//
+// The harness knows its run id and runs as the runner's user until #2207, so it
+// can create dir first. The runner is the only legitimate creator of that name,
+// so anything already there is removed and replaced. An outbox directory is
+// still not an authority: a publisher takes the result the runner returned, or
+// checks that run.json is present, says publishable, has no marker and matches
+// the patch digest, and never trusts a directory it did not just receive.
+//
+// The patch and its digest are written even when the run is unpublishable, so an
+// audit can read what was refused.
 func writeOutbox(dir string, rec RunRecord, patch, report []byte, haveReport bool) error {
-	if err := os.Mkdir(dir, 0o700); err != nil {
+	stage, err := os.MkdirTemp(filepath.Dir(dir), ".stage-")
+	if err != nil {
 		return err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(stage)
+		}
+	}()
 	write := func(name string, data []byte) error {
-		f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := os.OpenFile(filepath.Join(stage, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			return err
 		}
@@ -85,6 +104,11 @@ func writeOutbox(dir string, rec RunRecord, patch, report []byte, haveReport boo
 			return err
 		}
 		return f.Close()
+	}
+	if !rec.Publishable {
+		if err := write(OutboxUnpublishable, []byte("not publishable: "+string(rec.Outcome)+"\n")); err != nil {
+			return err
+		}
 	}
 	if err := write(OutboxPatch, patch); err != nil {
 		return err
@@ -97,16 +121,26 @@ func writeOutbox(dir string, rec RunRecord, patch, report []byte, haveReport boo
 			return err
 		}
 	}
-	if !rec.Publishable {
-		if err := write(OutboxUnpublishable, []byte("not publishable: "+string(rec.Outcome)+"\n")); err != nil {
-			return err
-		}
-	}
 	buf, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return errors.New("run record does not marshal")
 	}
-	return write(OutboxRunJSON, append(buf, '\n'))
+	if err := write(OutboxRunJSON, append(buf, '\n')); err != nil {
+		return err
+	}
+	if err := os.Rename(stage, dir); err != nil {
+		if _, statErr := os.Lstat(dir); statErr != nil {
+			return err
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+		if err := os.Rename(stage, dir); err != nil {
+			return err
+		}
+	}
+	committed = true
+	return nil
 }
 
 // nowUTC formats a time as RFC 3339 in UTC.

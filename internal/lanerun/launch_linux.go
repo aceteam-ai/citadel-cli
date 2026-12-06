@@ -20,16 +20,30 @@ import (
 // PlatformSupported is true on Linux.
 func PlatformSupported() bool { return true }
 
+// procDir is the process table; a variable so a test can point it nowhere.
+var procDir = "/proc"
+
 var subreaperOnce sync.Once
 var subreaperErr error
 
 // NewLauncher returns the Linux launcher. It makes this process a child
 // subreaper, so a descendant that double-forks, calls setsid or orphans itself
 // is reparented to this process instead of to init and stays in its process
-// tree. Kill then walks that tree, which no child can opt out of by changing
-// group, session or environment. The launcher assumes it is the only code in
-// the process that starts children while a run is live (the CLI process does
-// nothing else; steps that start git run before and after the harness).
+// tree, and Kill walks that tree. Changing group, session or environment does
+// not leave it.
+//
+// What this does not contain: a process the harness gets started by something
+// outside the tree (a user service manager, a terminal multiplexer server the
+// user already runs, the user's scheduler) is not a descendant and is not
+// killed. The harness runs as the runner's own user until #2207, so it can ask
+// any such service to start work. Containment by cgroup (#2243) and a separate
+// OS identity (#2207) are what close that.
+//
+// Kill acts on every descendant of this process that was not already a child
+// when the harness started, so the launcher is for a dedicated process: any
+// other child started during a run (a forwarder, an unrelated job) must exist
+// before the harness starts, or it will be killed with it. #2206 and #2207 must
+// keep to that.
 func NewLauncher() (Launcher, error) {
 	subreaperOnce.Do(func() {
 		subreaperErr = unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
@@ -54,6 +68,13 @@ func (treeLauncher) Start(s Spec) (Process, error) {
 	// exits even if a descendant still holds the pipe open; the copiers below
 	// drain until every holder is gone (Kill ensures they are).
 	p := &treeProcess{cmd: cmd}
+	// Children the runner already had (a forwarder started before the harness,
+	// say) are not the harness's and are never killed by Kill.
+	existing, err := descendants(os.Getpid(), nil)
+	if err != nil {
+		return nil, err
+	}
+	p.exempt = existing
 	var writers []*os.File
 	closeAll := func() {
 		for _, f := range append(writers, p.readers...) {
@@ -99,6 +120,7 @@ type treeProcess struct {
 	cmd     *exec.Cmd
 	mu      sync.Mutex
 	done    bool
+	exempt  map[int]bool // pre-existing children of this process, left alone
 	readers []*os.File
 	copiers sync.WaitGroup
 	drained sync.Once
@@ -147,7 +169,10 @@ func (p *treeProcess) Kill() error {
 	leader := p.cmd.Process.Pid
 	var stopped map[int]bool
 	for pass := 0; pass < 32; pass++ {
-		now := descendants(self)
+		now, err := descendants(self, p.exempt)
+		if err != nil {
+			return err
+		}
 		fresh := false
 		for pid := range now {
 			if !stopped[pid] {
@@ -172,7 +197,10 @@ func (p *treeProcess) Kill() error {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		live := descendants(self)
+		live, err := descendants(self, p.exempt)
+		if err != nil {
+			return err
+		}
 		if len(live) == 0 {
 			p.drain()
 			return nil
@@ -205,11 +233,13 @@ func (p *treeProcess) leaderGone() bool {
 }
 
 // descendants returns every process below root in the process table, mapped to
-// whether it is a zombie. root itself is excluded.
-func descendants(root int) map[int]bool {
-	entries, err := os.ReadDir("/proc")
+// whether it is a zombie. root itself is excluded, and so are the processes in
+// skip and everything below them. An unreadable process table is an error:
+// "found nothing" must never be confused with "could not look".
+func descendants(root int, skip map[int]bool) (map[int]bool, error) {
+	entries, err := os.ReadDir(procDir)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	type info struct {
 		ppid   int
@@ -222,7 +252,7 @@ func descendants(root int) map[int]bool {
 		if err != nil {
 			continue
 		}
-		raw, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		raw, err := os.ReadFile(procDir + "/" + e.Name() + "/stat")
 		if err != nil {
 			continue
 		}
@@ -253,11 +283,14 @@ func descendants(root int) map[int]bool {
 			if _, seen := out[c]; seen {
 				continue
 			}
+			if _, skipped := skip[c]; skipped {
+				continue
+			}
 			out[c] = table[c].zombie
 			queue = append(queue, c)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // resolveBinary finds name on the absolute entries of searchPath and returns the
