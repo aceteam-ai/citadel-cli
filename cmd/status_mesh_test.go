@@ -304,9 +304,11 @@ func TestStartMeshHealerRequiresSingleInstanceLock(t *testing.T) {
 	if network.LoadMeshSessionMarker(dir) != nil {
 		t.Fatal("healer without the single-instance lock wrote a marker")
 	}
-	if h := startMeshHealer(ctx, nil, nil, false, true); h == nil {
+	h := startMeshHealer(ctx, nil, nil, false, true)
+	if h == nil {
 		t.Fatal("healer did not start with the single-instance lock")
 	}
+	defer h.Stop()
 	// Wait for the first tick's marker so the healer is idle (next tick is a
 	// full check interval away) before the context is cancelled.
 	deadline := time.Now().Add(5 * time.Second)

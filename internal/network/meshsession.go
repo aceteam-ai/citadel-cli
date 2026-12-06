@@ -43,6 +43,10 @@ const (
 	// hung LocalAPI request cannot wedge the healer forever.
 	meshHealTickTimeout = 30 * time.Second
 
+	// meshHealStopWait bounds how long Stop waits for the healer loop to
+	// exit. It stays inside the worker's shutdown grace period.
+	meshHealStopWait = 2 * time.Second
+
 	// meshSessionMarkerRecent is how old a worker marker may be and still be
 	// treated as live. It covers the marker throttle plus two check intervals
 	// of scheduling jitter: with today's constants that is two minutes.

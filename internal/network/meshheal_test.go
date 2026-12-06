@@ -591,6 +591,126 @@ func TestRecordMeshSessionObservationFileMode(t *testing.T) {
 	}
 }
 
+func TestMeshHealerStopJoinsLoopAndWritesNoMarker(t *testing.T) {
+	dir := t.TempDir()
+	entered := make(chan struct{})
+	var once sync.Once
+	healer := StartMeshHealer(context.Background(), MeshHealerConfig{
+		Dir: dir,
+		Observe: func(ctx context.Context) (*ipnstate.Status, error) {
+			once.Do(func() { close(entered) })
+			<-ctx.Done()
+			// Return late, as a slow LocalAPI call would.
+			time.Sleep(200 * time.Millisecond)
+			return nil, ctx.Err()
+		},
+		CheckInterval: time.Hour,
+		TickTimeout:   time.Minute,
+	})
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("healer never observed")
+	}
+	if !healer.Stop() {
+		t.Fatal("Stop timed out")
+	}
+	select {
+	case <-healer.done:
+	default:
+		t.Fatal("Stop returned before the healer loop exited")
+	}
+
+	assertNoMarker := func() {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("healer wrote %d file(s) after stop, first %q", len(entries), entries[0].Name())
+		}
+	}
+	assertNoMarker()
+	time.Sleep(100 * time.Millisecond)
+	assertNoMarker()
+	if !healer.Stop() {
+		t.Fatal("second Stop timed out")
+	}
+}
+
+func TestMeshHealerStopDuringRedialMakesNoFurtherCalls(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	var calls sync.Mutex
+	clockCalls := 0
+	now := func() time.Time {
+		calls.Lock()
+		defer calls.Unlock()
+		clockCalls++
+		// Each tick advances past the stale window.
+		return base.Add(time.Duration(clockCalls) * 2 * meshHealStaleAfter)
+	}
+
+	redialEntered := make(chan struct{})
+	releaseRedial := make(chan struct{})
+	backend := &fakeMeshBackend{status: expiredKeyStatus(), redialErr: errors.New("control unavailable")}
+	var enteredOnce sync.Once
+	backend.redialFn = func() {
+		// Like the TUN backend's Start, this ignores the context.
+		enteredOnce.Do(func() { close(redialEntered) })
+		<-releaseRedial
+	}
+	var fetches sync.Mutex
+	reauthCalls := 0
+	healer := StartMeshHealer(context.Background(), MeshHealerConfig{
+		Dir:     dir,
+		Backend: backend,
+		Reauth: func(context.Context) (string, error) {
+			fetches.Lock()
+			defer fetches.Unlock()
+			reauthCalls++
+			return "hskey-fixture", nil
+		},
+		Now:           now,
+		CheckInterval: 10 * time.Millisecond,
+	})
+
+	select {
+	case <-redialEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("healer never re-dialed")
+	}
+	before, err := os.ReadFile(filepath.Join(dir, meshSessionMarkerFile))
+	if err != nil {
+		t.Fatalf("marker before stop: %v", err)
+	}
+	if healer.Stop() {
+		t.Fatal("Stop reported a clean exit while Redial was still blocked")
+	}
+	close(releaseRedial)
+	select {
+	case <-healer.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("healer loop did not exit after Redial returned")
+	}
+
+	fetches.Lock()
+	gotFetches := reauthCalls
+	fetches.Unlock()
+	if _, reauths := backend.counts(); gotFetches != 0 || reauths != 0 {
+		t.Fatalf("stopped healer kept recovering: reauthFetches=%d reauths=%d", gotFetches, reauths)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, meshSessionMarkerFile))
+	if err != nil {
+		t.Fatalf("marker after stop: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("stopped healer rewrote the marker")
+	}
+}
+
 func TestMeshHealerTickIsBoundedWhenObserveBlocks(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)

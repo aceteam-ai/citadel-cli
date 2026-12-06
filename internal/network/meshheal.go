@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/client/local"
@@ -91,6 +92,12 @@ type MeshHealer struct {
 	// Counters are test/diagnostic only.
 	redials int
 	reauths int
+
+	// stopping is set by Stop. Once set, Tick records no marker and makes no
+	// recovery call, even if a backend call returns late.
+	stopping atomic.Bool
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 // NewMeshHealer builds a healer. It performs no I/O until Tick or Run.
@@ -115,11 +122,47 @@ func NewMeshHealer(cfg MeshHealerConfig) *MeshHealer {
 	return h
 }
 
-// StartMeshHealer launches the healer loop and returns it. It stops with ctx.
+// StartMeshHealer launches the healer loop and returns it. It stops with ctx
+// or Stop.
 func StartMeshHealer(ctx context.Context, cfg MeshHealerConfig) *MeshHealer {
 	h := NewMeshHealer(cfg)
-	go h.Run(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	h.cancel = cancel
+	h.done = make(chan struct{})
+	go func() {
+		defer close(h.done)
+		h.Run(runCtx)
+	}()
 	return h
+}
+
+// Stop ends a healer started with StartMeshHealer and waits for its loop to
+// exit. After Stop returns, the healer writes no marker and makes no recovery
+// call. The wait is bounded by meshHealStopWait because the TUN backend's
+// Start takes no context and can outlive a cancel; it reports whether the
+// loop exited in time. Stop is safe on a nil healer and may be called twice.
+func (h *MeshHealer) Stop() bool {
+	if h == nil {
+		return true
+	}
+	h.stopping.Store(true)
+	if h.cancel == nil {
+		return true
+	}
+	h.cancel()
+	select {
+	case <-h.done:
+		return true
+	case <-time.After(meshHealStopWait):
+		h.logf("mesh healer: loop still in a backend call %s after stop", meshHealStopWait)
+		return false
+	}
+}
+
+// stopped reports whether the healer must not act any more: Stop was called or
+// the loop's context is done.
+func (h *MeshHealer) stopped(ctx context.Context) bool {
+	return h.stopping.Load() || ctx.Err() != nil
 }
 
 // Run samples immediately and then every check interval until ctx is done.
@@ -133,6 +176,9 @@ func (h *MeshHealer) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
 			h.Tick(ctx)
 		}
 	}
@@ -146,6 +192,11 @@ func (h *MeshHealer) Tick(ctx context.Context) {
 	defer cancel()
 
 	status, statusErr := h.status(tickCtx)
+	if h.stopped(ctx) {
+		// A status call that ended because the healer is stopping says
+		// nothing about the session; record nothing.
+		return
+	}
 	now := h.now()
 	healthy := meshSessionHealthy(status, statusErr)
 
@@ -216,6 +267,9 @@ func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstat
 	h.lastAttempt = now
 	h.redials++
 	err := h.cfg.Backend.Redial(ctx)
+	if h.stopping.Load() {
+		return
+	}
 	if err != nil {
 		h.logf("mesh healer: redial failed: %v", err)
 		// Re-observe: Redial's error does not tell us whether the node key is
