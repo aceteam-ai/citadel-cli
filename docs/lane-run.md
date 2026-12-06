@@ -34,7 +34,7 @@ profiles:
     repo:
       toolchain: go               # go or python_uv, a row of a closed code table
       size_cap_bytes: 1073741824
-      offline: true               # recorded in the digest; consumed by #2206 (scoring) and #2208 (egress lock), not by lane run itself
+      offline: true               # recorded in the digest; consumed by lane score and lane task validate ([lane-score.md](lane-score.md)) and the egress lock (#2208), not by lane run itself
 ```
 
 The toolchain table owns the setup argv, the test command template and the
@@ -146,4 +146,4 @@ configs and approval-mode rows are refused until they exist (#2244).
 - Identity separation (#2207): `lanerun.IdentityCheck`. A private repository
   profile refuses while no check is wired, because the harness would otherwise
   run as the runner's user.
-- Validation and scoring (#2206) consume the toolchain table.
+- Validation and scoring (`citadel lane task validate`, `citadel lane score`) consume the toolchain table; see [lane-score.md](lane-score.md).

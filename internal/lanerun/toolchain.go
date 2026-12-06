@@ -12,8 +12,9 @@ const TargetsToken = "{targets}"
 // command template and the target selection rule are code, so a profile (data
 // supplied by a platform or an operator) can never declare a command.
 //
-// This package owns the table and its digest; it does not execute the setup or
-// test rows. They are consumed by the validation and scoring commands (#2206).
+// This package owns the table and its digest. The setup and test rows are
+// executed only by the validation and scoring code (score.go), through the
+// toolchain adapter of the same id.
 type Toolchain struct {
 	ID string `json:"id"`
 	// SetupArgv builds the checkout from its lock file.
@@ -22,6 +23,10 @@ type Toolchain struct {
 	TestTemplate []string `json:"test_template"`
 	// TargetRule names the code that selects test targets for a patch.
 	TargetRule string `json:"target_rule"`
+	// ResultArgs make the test command print one machine-readable record per
+	// test, which the scoring adapter parses. They are placed immediately before
+	// the targets.
+	ResultArgs []string `json:"result_args"`
 	// OfflineArgs and OfflineEnv are applied when the profile's repo block says
 	// offline, so a pre-warmed cache is the only source.
 	OfflineArgs []string `json:"offline_args"`
@@ -34,6 +39,7 @@ var toolchainTable = map[string]Toolchain{
 		ID:           "go",
 		SetupArgv:    []string{"go", "mod", "download"},
 		TestTemplate: []string{"go", "test", "-race", "-count=1", TargetsToken},
+		ResultArgs:   []string{"-json"},
 		TargetRule:   "go_changed_packages",
 		OfflineEnv:   []string{"GOPROXY=off", "GOFLAGS=-mod=readonly", "GOTOOLCHAIN=local"},
 	},
@@ -41,6 +47,7 @@ var toolchainTable = map[string]Toolchain{
 		ID:           "python_uv",
 		SetupArgv:    []string{"uv", "sync", "--frozen"},
 		TestTemplate: []string{"uv", "run", "--frozen", "pytest", TargetsToken},
+		ResultArgs:   []string{"-q", "-rA", "-p", "no:cacheprovider"},
 		TargetRule:   "python_changed_tests",
 		OfflineArgs:  []string{"--offline"},
 		OfflineEnv:   []string{"UV_OFFLINE=1"},
@@ -65,6 +72,7 @@ func LookupToolchain(id string) (Toolchain, bool) {
 	}
 	t.SetupArgv = append([]string(nil), t.SetupArgv...)
 	t.TestTemplate = append([]string(nil), t.TestTemplate...)
+	t.ResultArgs = append([]string(nil), t.ResultArgs...)
 	t.OfflineArgs = append([]string(nil), t.OfflineArgs...)
 	t.OfflineEnv = append([]string(nil), t.OfflineEnv...)
 	return t, true
