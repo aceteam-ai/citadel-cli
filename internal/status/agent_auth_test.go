@@ -1,10 +1,29 @@
 package status
 
 import (
+	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"strings"
 	"testing"
 )
+
+const agentMeshIP = "100.64.0.42"
+
+// agentSelfIPs is the node's own mesh address in the agent auth tests.
+func agentSelfIPs() []netip.Addr { return []netip.Addr{netip.MustParseAddr(agentMeshIP)} }
+
+// withLocalAddr pins the connection's local (destination) address, which is how
+// a request proves it arrived on a mesh destination rather than a LAN one.
+func withLocalAddr(r *http.Request, local string) *http.Request {
+	la, err := net.ResolveTCPAddr("tcp", local)
+	if err != nil {
+		panic(err)
+	}
+	return r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, net.Addr(la)))
+}
 
 func allAgentProviders(calls *int) *AgentProviders {
 	bump := func() { *calls++ }
@@ -44,7 +63,7 @@ func TestAgentRefusesUnverifiedMeshSource(t *testing.T) {
 	var calls int
 	_, mux := newAgentMux(allAgentProviders(&calls))
 	for _, path := range append(append([]string{}, readOnlyAgentPaths...), sensitiveAgentPaths...) {
-		r := httptest.NewRequest(agentMethod(path), path, nil)
+		r := vpnReq(agentMethod(path), path)
 		r.RemoteAddr = "100.64.0.99:4000"
 		if code := serve(mux, r); code != http.StatusForbidden {
 			t.Errorf("%s: want 403 for unverified mesh source, got %d", path, code)
@@ -58,7 +77,7 @@ func TestAgentRefusesUnverifiedMeshSource(t *testing.T) {
 // With no verifier configured, mesh origin never admits anyone (fail closed).
 func TestAgentNilVerifierFailsClosed(t *testing.T) {
 	var calls int
-	s := NewServer(ServerConfig{Port: 8080, Agent: allAgentProviders(&calls)}, NewCollector(CollectorConfig{NodeName: "n"}))
+	s := NewServer(ServerConfig{Port: 8080, Agent: allAgentProviders(&calls), SelfMeshIPs: agentSelfIPs}, NewCollector(CollectorConfig{NodeName: "n"}))
 	mux := http.NewServeMux()
 	s.registerAgentRoutes(mux)
 	if code := serve(mux, vpnReq(http.MethodGet, "/agent/worker-status")); code != http.StatusForbidden {
@@ -94,10 +113,52 @@ func TestAgentForwardedRequestRefused(t *testing.T) {
 	for _, remote := range []string{"100.64.0.5:1", "127.0.0.1:1"} {
 		r := httptest.NewRequest(http.MethodGet, "/agent/worker-status", nil)
 		r.RemoteAddr = remote
+		if strings.HasPrefix(remote, "100.64.0.5:") {
+			r = withLocalAddr(r, agentMeshIP+":8080")
+		}
 		r.Header.Set("X-Forwarded-For", "203.0.113.9")
 		if code := serve(mux, r); code != http.StatusForbidden {
 			t.Errorf("%s forwarded: want 403, got %d", remote, code)
 		}
+	}
+}
+
+// A verified peer is admitted only when the connection arrived on one of this
+// node's mesh destinations. A LAN destination, an unknown set of self IPs, or a
+// SelfMeshIPs func returning nil all fail closed, even for a vouched peer.
+func TestAgentRequiresMeshDestination(t *testing.T) {
+	cases := []struct {
+		name     string
+		self     func() []netip.Addr
+		local    string
+		wantCode int
+	}{
+		{"verified peer on mesh destination", agentSelfIPs, agentMeshIP + ":8080", http.StatusOK},
+		{"verified peer on LAN destination", agentSelfIPs, "192.168.1.10:8080", http.StatusForbidden},
+		{"no self IPs configured", nil, agentMeshIP + ":8080", http.StatusForbidden},
+		{"self IPs func returns nil", func() []netip.Addr { return nil }, agentMeshIP + ":8080", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			s := NewServer(ServerConfig{Port: 8080, Agent: allAgentProviders(&calls), SelfMeshIPs: tc.self, PeerVerifier: testPeerVerifier}, NewCollector(CollectorConfig{NodeName: "n"}))
+			mux := http.NewServeMux()
+			s.registerAgentRoutes(mux)
+			for _, path := range readOnlyAgentPaths {
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.RemoteAddr = "100.64.0.5:4000"
+				r = withLocalAddr(r, tc.local)
+				if code := serve(mux, r); code != tc.wantCode {
+					t.Errorf("%s: want %d, got %d", path, tc.wantCode, code)
+				}
+			}
+			if tc.wantCode == http.StatusForbidden && calls != 0 {
+				t.Fatalf("providers ran %d time(s) for a refused request", calls)
+			}
+			if tc.wantCode == http.StatusOK && calls != len(readOnlyAgentPaths) {
+				t.Fatalf("providers ran %d time(s), want %d", calls, len(readOnlyAgentPaths))
+			}
+		})
 	}
 }
 
