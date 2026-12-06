@@ -628,13 +628,10 @@ func gatherStatusData() (dashboard.StatusData, error) {
 		// Get peers
 		myIP, _ := network.GetGlobalIPv4()
 		if peers, err := network.GetGlobalPeers(ctx); err == nil {
+			peers, data.PeersSource = applyPeerProtocols(peers)
 			for _, peer := range peers {
 				if peer.IP != myIP {
-					peerInfo := dashboard.PeerInfo{
-						Hostname: peer.Hostname,
-						IP:       peer.IP,
-						Online:   peer.Online,
-					}
+					peerInfo := dashboardPeerFrom(peer)
 
 					// Ping online peers
 					if peer.Online {
@@ -672,6 +669,16 @@ func gatherStatusData() (dashboard.StatusData, error) {
 	}
 
 	return data, nil
+}
+
+// dashboardPeerFrom projects a mesh peer onto the status/JSON peer entry.
+func dashboardPeerFrom(peer network.PeerInfo) dashboard.PeerInfo {
+	return dashboard.PeerInfo{
+		Hostname: peer.Hostname,
+		IP:       peer.IP,
+		Online:   peer.Online,
+		Protocol: peer.Protocol,
+	}
 }
 
 func dashboardServiceStatus(check managedServiceHealth) dashboard.ServiceStatus {
@@ -1201,6 +1208,7 @@ func printPeerInfo(w *tabwriter.Writer) {
 	}
 
 	// Filter out ourselves from the peer list
+	peers, peersSource := applyPeerProtocols(peers)
 	var otherPeers []network.PeerInfo
 	for _, peer := range peers {
 		if peer.IP != myIP {
@@ -1214,6 +1222,7 @@ func printPeerInfo(w *tabwriter.Writer) {
 	}
 
 	fmt.Fprintf(w, "  %s:\n", labelColor.Sprint("Peers"))
+	fmt.Fprintf(w, "    (%s)\n", peersSourceNote(peersSource))
 	for _, peer := range otherPeers {
 		statusStr := badColor.Sprint("⚫")
 		extraInfo := ""
@@ -1245,6 +1254,10 @@ func printPeerInfo(w *tabwriter.Writer) {
 		peerDisplay := peer.Hostname
 		if peer.IP != "" {
 			peerDisplay = fmt.Sprintf("%s %s", peer.Hostname, peer.IP)
+		}
+
+		if peer.Protocol != "" {
+			extraInfo += fmt.Sprintf(" {%s}", peer.Protocol)
 		}
 
 		fmt.Fprintf(w, "    %s %s%s\n", statusStr, peerDisplay, extraInfo)

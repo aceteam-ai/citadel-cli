@@ -312,7 +312,7 @@ func (d *TviewDashboard) updatePeers() {
 	}
 
 	// Header
-	headers := []string{"STATUS", "HOSTNAME", "IP", "LATENCY", "TYPE"}
+	headers := []string{"STATUS", "HOSTNAME", "IP", "LATENCY", "TYPE", "PROTOCOL"}
 	for i, h := range headers {
 		cell := tview.NewTableCell(" [yellow::b]" + h + "[-:-:-]").
 			SetSelectable(false).
@@ -352,6 +352,13 @@ func (d *TviewDashboard) updatePeers() {
 			connType = "-"
 		}
 		d.peers.SetCell(row, 4, tview.NewTableCell("[gray]"+connType+"[-]").SetSelectable(false))
+
+		// WireGuard session protocol
+		protocol := peer.Protocol
+		if protocol == "" {
+			protocol = "-"
+		}
+		d.peers.SetCell(row, 5, tview.NewTableCell("[gray]"+protocol+"[-]").SetSelectable(false))
 	}
 }
 
