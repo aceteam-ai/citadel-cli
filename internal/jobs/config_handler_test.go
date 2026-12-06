@@ -445,3 +445,43 @@ func TestApplyDeviceConfigComposeEnvOmitsUnsetWorkspace(t *testing.T) {
 		}
 	}
 }
+
+// TestUpdateManifest_PreservesPinnedModelsAndAgentsProbeUser pins
+// citadel-cli#2232: both keys are operator-set in citadel.yaml and must
+// survive an APPLY_DEVICE_CONFIG rewrite of the whole file.
+func TestUpdateManifest_PreservesPinnedModelsAndAgentsProbeUser(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "citadel.yaml")
+
+	initial := `node:
+  name: existing-node
+  tags: [gpu]
+pinned_models:
+  - org/model-a
+  - model-b.gguf
+agents_probe_user: operator
+`
+	if err := os.WriteFile(manifestPath, []byte(initial), 0600); err != nil {
+		t.Fatalf("seed manifest: %v", err)
+	}
+
+	h := NewConfigHandler(dir)
+	if err := h.updateManifest(dir, &DeviceConfig{DeviceName: "existing-node"}); err != nil {
+		t.Fatalf("updateManifest: %v", err)
+	}
+
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var got CitadelManifest
+	if err := yaml.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal round-tripped manifest: %v", err)
+	}
+	if want := []string{"org/model-a", "model-b.gguf"}; !reflect.DeepEqual(got.PinnedModels, want) {
+		t.Fatalf("pinned_models lost in round-trip: got %v, want %v\n%s", got.PinnedModels, want, data)
+	}
+	if got.AgentsProbeUser != "operator" {
+		t.Fatalf("agents_probe_user lost in round-trip: got %q\n%s", got.AgentsProbeUser, data)
+	}
+}
