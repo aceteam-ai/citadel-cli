@@ -89,3 +89,18 @@ func (c *Client) ChatCompletion(ctx context.Context, ip string, port int, body [
 func (c *Client) ChatCompletionTo(ctx context.Context, target ServedModel, body []byte) (*http.Response, error) {
 	return c.ChatCompletion(ctx, target.IP, target.Port, body)
 }
+
+// PostChat POSTs a raw OpenAI request body to a peer's GATEWAY over an already
+// verified connection (httpc and baseURL come from serviceborrow's MeshGateway:
+// pinned certificate, mesh-only dialing). The gateway, not the engine, is the
+// reachable and metered endpoint on the mesh. path is ChatEndpointPath or
+// "/v1/completions". The caller owns the response body.
+func PostChat(ctx context.Context, httpc *http.Client, baseURL, path string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	return httpc.Do(req)
+}

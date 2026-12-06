@@ -1,0 +1,97 @@
+# Mesh chat
+
+A process on one node can use a model served by another node in the same account
+over the mesh, with no platform API key. The serving node meters each call so the
+platform sees it. A local process that has no mesh access of its own (for example
+a separate, restricted local user) can do the same through its own node.
+
+## Serving a model to peers
+
+`citadel work --gateway` (or `citadel serve`) routes `/v1/chat/completions` and
+`/v1/completions` by model to the local engine, on the gateway's mesh listener
+(port 8443 by default, TLS). A peer is admitted by its verified mesh identity
+(same owner, or a login on the operator's allowlist); no key or header is ever a
+credential.
+
+Every call from a peer is metered: exactly one usage record per call, naming the
+caller's stable node id and owner id, the model, the engine, token counts taken from
+the engine's own `usage` object (including the last chunk of a stream when the
+engine sends one), duration and outcome. Records go through the usage outbox that
+`citadel work` already drains, exactly once. A response without a usage object is
+recorded with `usage_reported: 0`, so zero tokens is distinguishable from unknown.
+
+A call whose usage cannot be recorded is refused with `503 usage_unavailable`
+before the engine is contacted. The record is reserved first and completed after,
+so a crash in between still yields one record (marked interrupted) at the next
+worker start. Calls from the node itself (loopback) are not metered.
+
+`citadel serve` writes the same records, but only a running `citadel work` drains
+them to the platform.
+
+## Calling a peer from the same account
+
+```bash
+citadel mesh models
+citadel mesh chat --node gpu-node-1 --model llama3 "hello"
+```
+
+The request goes to the peer's gateway (`--gateway-port`, default 8443) after the
+peer's identity and certificate are verified. If the peer does not run the gateway
+the command says so.
+
+## Calling a peer from a process with no mesh access
+
+The caller node can open a local unix socket. A local process posts an
+OpenAI-compatible request to it and names the target node; the node verifies the
+peer and forwards the request under the node's own identity. The local process
+never receives mesh access, node credentials or tokens.
+
+Enable it in `mesh-chat.yaml` in the node config directory (owner-only file; the
+node refuses a file other users can write):
+
+```yaml
+client_socket_uids: [1001]          # explicit local user ids; empty or absent = no socket
+client_socket_path: /run/citadel-mesh/client.sock   # optional
+peer_gateway_port: 8443             # optional
+```
+
+Then restart `citadel work`. Linux only. The kernel-reported user id of each
+connecting process (`SO_PEERCRED`) is checked against `client_socket_uids`; the
+node's own user is not implied, and a connection from anyone else is closed before
+a byte is read. When only the node's own user is listed the socket is owner-only
+(0600 in a 0700 directory). When another user is listed the socket has to be
+connectable by them (0666 in a 0711 directory), so the user id check, not the file
+mode, is the boundary. The default path is under the node config directory, which a
+home directory often keeps other users out of: set `client_socket_path` to a
+location they can traverse.
+
+From the local process:
+
+```bash
+export CITADEL_MESH_CHAT_SOCKET=/run/citadel-mesh/client.sock
+citadel mesh chat --local --node gpu-node-1 --model llama3 "hello"
+```
+
+or any HTTP client over the socket:
+
+```bash
+curl --unix-socket "$CITADEL_MESH_CHAT_SOCKET" http://x/v1/chat/completions \
+  -H 'X-Citadel-Mesh-Target: gpu-node-1' -H 'Content-Type: application/json' \
+  -d '{"model":"llama3","messages":[{"role":"user","content":"hello"}]}'
+```
+
+The target is a node name or a stable node id, never an address. Only
+`/v1/chat/completions` and `/v1/completions` are forwarded, with the body verbatim
+and only `Content-Type` and `Accept` set; streaming works. The serving node
+meters the call against the caller node.
+
+`citadel doctor` has a MESH CHAT section: whether this node serves mesh chat and
+whether the client socket is enabled, for which user ids.
+
+## Not covered yet
+
+- Admission by organization membership beyond the existing same-owner and
+  operator-allowlist rule: it needs a membership source delivered to the node.
+- Serving mesh chat without the full gateway.
+- A signed work receipt for a served call (usage record only today).
+- Metering on the caller side.

@@ -263,6 +263,7 @@ type Server struct {
 	// v1Allowed is the optional platform-infra allowlist for /v1/* callers
 	// (SetV1AllowedLogins). Nil means same-owner mesh peers only.
 	v1Allowed                V1AllowedLogins
+	meshChatMeter            MeshChatMeter
 	statusReadTokenValidator terminal.TokenValidator
 	statusReadOrgID          string
 }

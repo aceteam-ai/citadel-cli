@@ -144,6 +144,8 @@ func (s *Server) peerReadMiddleware(next http.Handler) http.Handler {
 			exposeDeny(w, http.StatusForbidden, "caller not authorized")
 			return
 		}
-		next.ServeHTTP(w, r)
+		// The verified identity travels in the context, so metering reads what
+		// the gate decided on and never a request header.
+		next.ServeHTTP(w, r.WithContext(withMeshCaller(r.Context(), mid)))
 	})
 }

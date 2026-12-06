@@ -20,7 +20,7 @@ import (
 // migrateSchema. This is a node-local SQLite file — no external migration tooling
 // is involved, and every added column is NOT NULL DEFAULT ” so an OLDER binary
 // reopening a newer DB still reads and writes cleanly.
-const schemaVersion = 4
+const schemaVersion = 5
 
 // schema is the full current-version table (applied to a fresh DB). An existing
 // older DB is upgraded by migrateSchema's ADD COLUMN path, not by re-running this.
@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS job_usage (
     receipt_ids             TEXT NOT NULL DEFAULT '',
     receipts_json           TEXT NOT NULL DEFAULT '',
     receipts_truncated      INTEGER NOT NULL DEFAULT 0,
+    caller_stable_id        TEXT NOT NULL DEFAULT '',
+    caller_owner_id         TEXT NOT NULL DEFAULT '',
     synced                  INTEGER NOT NULL DEFAULT 0,
     created_at              TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -91,6 +93,22 @@ var v4Columns = []struct{ name, ddl string }{
 	{"receipts_json", "ALTER TABLE job_usage ADD COLUMN receipts_json TEXT NOT NULL DEFAULT ''"},
 	{"receipts_truncated", "ALTER TABLE job_usage ADD COLUMN receipts_truncated INTEGER NOT NULL DEFAULT 0"},
 }
+
+// v5Columns are the verified-caller columns added in schema v5: the stable device
+// id and owner id of the mesh peer a served call was made for. Both NOT NULL
+// DEFAULT ” so old rows and an older binary reopening the DB stay readable.
+var v5Columns = []struct{ name, ddl string }{
+	{"caller_stable_id", "ALTER TABLE job_usage ADD COLUMN caller_stable_id TEXT NOT NULL DEFAULT ''"},
+	{"caller_owner_id", "ALTER TABLE job_usage ADD COLUMN caller_owner_id TEXT NOT NULL DEFAULT ''"},
+}
+
+// synced states. QueryUnsynced reads only syncedNo, so a held reservation is
+// never published until Finalize (or ReleaseHeld) moves it to syncedNo.
+const (
+	syncedNo   = 0
+	syncedYes  = 1
+	syncedHeld = 2
+)
 
 // Store provides SQLite-backed storage for usage records.
 type Store struct {
@@ -152,11 +170,12 @@ func migrateSchema(db *sql.DB) error {
 	}
 	// Each added column is check-then-ADD against table_info (SQLite errors on a
 	// duplicate ADD COLUMN and older SQLite lacks ADD COLUMN IF NOT EXISTS), so a
-	// v1->v4 / v2->v4 / v3->v4 upgrade applies only the columns actually missing.
+	// v1->v5 / v2->v5 / v3->v5 upgrade applies only the columns actually missing.
 	var toAdd []struct{ name, ddl string }
 	toAdd = append(toAdd, v2Columns...)
 	toAdd = append(toAdd, v3Columns...)
 	toAdd = append(toAdd, v4Columns...)
+	toAdd = append(toAdd, v5Columns...)
 	for _, col := range toAdd {
 		if _, ok := existing[col.name]; ok {
 			continue
@@ -202,11 +221,84 @@ func tableColumns(db *sql.DB, table string) (map[string]struct{}, error) {
 // (INSERT OR IGNORE on the unique job_id) — the dedup that makes outbox replay
 // exactly-once at the ledger.
 func (s *Store) Insert(r UsageRecord) error {
+	_, err := s.insertRow(r, syncedNo, true)
+	return err
+}
+
+// Reserve stores r as a HELD record and returns its row id. A held record is
+// durable but invisible to QueryUnsynced, so the syncer never publishes a
+// half-finished call. It exists for work whose outcome is only known after it
+// ran (a served mesh call): writing the reservation BEFORE the work starts is
+// what lets the caller refuse to start when the store cannot take the write.
+// Finalize turns the reservation into a normal unsynced record; ReleaseHeld
+// does the same for reservations a crashed process left behind. A duplicate
+// job_id is an error, never a silent drop.
+func (s *Store) Reserve(r UsageRecord) (int64, error) {
+	return s.insertRow(r, syncedHeld, false)
+}
+
+// Finalize replaces a held reservation's mutable outcome fields with r's and
+// releases it to the outbox. It fails (and changes nothing) when id is not a
+// held reservation, so a record cannot be finalized twice.
+func (s *Store) Finalize(id int64, r UsageRecord) error {
+	res, err := s.db.Exec(`
+		UPDATE job_usage SET
+			backend = ?, model = ?, status = ?,
+			started_at = ?, completed_at = ?, duration_ms = ?,
+			prompt_tokens = ?, completion_tokens = ?, total_tokens = ?,
+			request_bytes = ?, response_bytes = ?, error_message = ?,
+			units_json = ?, synced = ?
+		WHERE id = ? AND synced = ?`,
+		r.Backend, r.Model, r.Status,
+		r.StartedAt.UTC().Format(time.RFC3339), r.CompletedAt.UTC().Format(time.RFC3339), r.DurationMs,
+		r.PromptTokens, r.CompletionTokens, r.TotalTokens,
+		r.RequestBytes, r.ResponseBytes, r.ErrorMessage,
+		marshalUnitsOrEmpty(r.Units), syncedNo,
+		id, syncedHeld)
+	if err != nil {
+		return fmt.Errorf("finalize usage record: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("finalize usage record: id %d is not a held reservation", id)
+	}
+	return nil
+}
+
+// ReleaseHeld releases every held reservation to the outbox as a failed,
+// interrupted call, stamping completedAt. A held row after a restart means the
+// process died between Reserve and Finalize; the call may have been served, so
+// the platform must still see it (with unknown tokens) rather than lose it. Call
+// it once at startup, before anything can Reserve. Returns the number released.
+func (s *Store) ReleaseHeld(completedAt time.Time) (int, error) {
+	res, err := s.db.Exec(`
+		UPDATE job_usage SET
+			status = 'failed', error_message = 'interrupted', completed_at = ?, synced = ?
+		WHERE synced = ?`,
+		completedAt.UTC().Format(time.RFC3339), syncedNo, syncedHeld)
+	if err != nil {
+		return 0, fmt.Errorf("release held usage records: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+func marshalUnitsOrEmpty(units map[string]int64) string {
+	if len(units) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(units)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func (s *Store) insertRow(r UsageRecord, synced int, orIgnore bool) (int64, error) {
 	unitsJSON := ""
 	if len(r.Units) > 0 {
 		b, err := json.Marshal(r.Units)
 		if err != nil {
-			return fmt.Errorf("marshal units: %w", err)
+			return 0, fmt.Errorf("marshal units: %w", err)
 		}
 		unitsJSON = string(b)
 	}
@@ -214,7 +306,7 @@ func (s *Store) Insert(r UsageRecord) error {
 	if len(r.ReceiptIDs) > 0 {
 		b, err := json.Marshal(r.ReceiptIDs)
 		if err != nil {
-			return fmt.Errorf("marshal receipt_ids: %w", err)
+			return 0, fmt.Errorf("marshal receipt_ids: %w", err)
 		}
 		receiptIDsJSON = string(b)
 	}
@@ -222,12 +314,15 @@ func (s *Store) Insert(r UsageRecord) error {
 	if len(r.Receipts) > 0 {
 		b, err := json.Marshal(r.Receipts)
 		if err != nil {
-			return fmt.Errorf("marshal receipts: %w", err)
+			return 0, fmt.Errorf("marshal receipts: %w", err)
 		}
 		receiptsJSON = string(b)
 	}
-	_, err := s.db.Exec(`
-		INSERT OR IGNORE INTO job_usage (
+	verb := "INSERT"
+	if orIgnore {
+		verb = "INSERT OR IGNORE"
+	}
+	res, err := s.db.Exec(verb+` INTO job_usage (
 			job_id, job_type, backend, model, status,
 			started_at, completed_at, duration_ms,
 			prompt_tokens, completion_tokens, total_tokens,
@@ -236,8 +331,9 @@ func (s *Store) Insert(r UsageRecord) error {
 			origin, org_id, work_action, units_json,
 			receipt_manifest_sha256, receipt_signed,
 			flow_run_id, flow_node_id, delegated_node_id, node_uid, receipt_ids,
-			receipts_json, receipts_truncated
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			receipts_json, receipts_truncated,
+			caller_stable_id, caller_owner_id, synced
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.JobID, r.JobType, r.Backend, r.Model, r.Status,
 		r.StartedAt.UTC().Format(time.RFC3339), r.CompletedAt.UTC().Format(time.RFC3339), r.DurationMs,
 		r.PromptTokens, r.CompletionTokens, r.TotalTokens,
@@ -247,11 +343,13 @@ func (s *Store) Insert(r UsageRecord) error {
 		r.ReceiptManifestSHA256, boolToInt(r.ReceiptSigned),
 		r.FlowRunID, r.FlowNodeID, r.DelegatedNodeID, r.NodeUID, receiptIDsJSON,
 		receiptsJSON, r.ReceiptsTruncated,
+		r.CallerStableID, r.CallerOwnerID, synced,
 	)
 	if err != nil {
-		return fmt.Errorf("insert usage record: %w", err)
+		return 0, fmt.Errorf("insert usage record: %w", err)
 	}
-	return nil
+	id, _ := res.LastInsertId()
+	return id, nil
 }
 
 func boolToInt(b bool) int {
@@ -272,7 +370,8 @@ func (s *Store) QueryUnsynced(limit int) ([]UsageRecord, error) {
 		       origin, org_id, work_action, units_json,
 		       receipt_manifest_sha256, receipt_signed,
 		       flow_run_id, flow_node_id, delegated_node_id, node_uid, receipt_ids,
-		       receipts_json, receipts_truncated
+		       receipts_json, receipts_truncated,
+		       caller_stable_id, caller_owner_id
 		FROM job_usage
 		WHERE synced = 0
 		ORDER BY id ASC
@@ -297,6 +396,7 @@ func (s *Store) QueryUnsynced(limit int) ([]UsageRecord, error) {
 			&r.ReceiptManifestSHA256, &receiptSigned,
 			&r.FlowRunID, &r.FlowNodeID, &r.DelegatedNodeID, &r.NodeUID, &receiptIDsJSON,
 			&receiptsJSON, &r.ReceiptsTruncated,
+			&r.CallerStableID, &r.CallerOwnerID,
 		); err != nil {
 			return nil, fmt.Errorf("scan row: %w", err)
 		}
@@ -342,7 +442,7 @@ func (s *Store) MarkSynced(ids []int64) error {
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.Prepare("UPDATE job_usage SET synced = 1 WHERE id = ?")
+	stmt, err := tx.Prepare("UPDATE job_usage SET synced = 1 WHERE id = ? AND synced = 0")
 	if err != nil {
 		return fmt.Errorf("prepare update: %w", err)
 	}

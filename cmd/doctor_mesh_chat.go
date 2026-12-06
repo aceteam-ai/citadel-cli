@@ -1,0 +1,109 @@
+// cmd/doctor_mesh_chat.go
+//
+// The `citadel doctor` MESH CHAT section: can this node serve a model to a mesh
+// peer, and can a local process use a peer's model through this node. Both lines
+// are informational (they never affect the exit code): a node that serves nothing
+// or opens no client socket is a valid configuration.
+//
+// Serving is judged from the gateway facts the running `citadel work` persists
+// (gateway-facts.json) plus a loopback probe of the recorded port, and worded as
+// "recorded": the file outlives the worker, so a standalone doctor cannot prove a
+// live mesh listener, only that one was started and something still answers.
+// The client socket is judged from planMeshChatSocket, the same decision the
+// worker makes, so doctor and worker cannot disagree.
+package cmd
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/meshclient"
+	"github.com/aceteam-ai/citadel-cli/internal/network"
+)
+
+type meshChatDoctorStatus struct {
+	Serving string
+	Client  string
+	// Warn marks lines worth a [WARN] (a configured thing that is not working).
+	ServingWarn bool
+	ClientWarn  bool
+}
+
+// meshChatDoctorFrom assembles the status from injected observations.
+func meshChatDoctorFrom(facts gatewayFacts, haveFacts bool, listening func(port int) bool, plan meshChatSocketPlan, socketPresent func(path string) bool) *meshChatDoctorStatus {
+	st := &meshChatDoctorStatus{}
+	switch {
+	case !haveFacts:
+		st.Serving = "this node does not serve mesh chat: no gateway has been recorded (start it with `citadel work --gateway`; peers' calls are metered here)"
+	case facts.MeshIP == "":
+		st.Serving = "the last recorded gateway had no mesh listener, so peers cannot reach it; check that the node is connected and restart `citadel work --gateway`"
+		st.ServingWarn = true
+	case !listening(facts.Port):
+		st.Serving = fmt.Sprintf("a gateway on the mesh listener (port %d) was recorded, but nothing answers on this machine now; `citadel work --gateway` is probably not running", facts.Port)
+		st.ServingWarn = true
+	default:
+		st.Serving = fmt.Sprintf("serves mesh chat: gateway on the mesh listener, port %d (as last recorded); calls from verified peers are metered into the usage outbox", facts.Port)
+	}
+
+	switch {
+	case plan.Reason != "":
+		st.Client = "client socket disabled: " + plan.Reason
+		st.ClientWarn = true
+	case !plan.Enabled:
+		st.Client = "client socket not enabled (deny by default; list local user ids in client_socket_uids in mesh-chat.yaml to enable it)"
+	default:
+		ids := make([]string, 0, len(plan.UIDs))
+		for _, u := range plan.UIDs {
+			ids = append(ids, strconv.FormatUint(uint64(u), 10))
+		}
+		state := "not present yet (starts with `citadel work`)"
+		if socketPresent(plan.Path) {
+			state = "present"
+		}
+		st.Client = fmt.Sprintf("client socket enabled at %s for user id(s) %s; socket %s", plan.Path, strings.Join(ids, ", "), state)
+	}
+	return st
+}
+
+func renderMeshChatDoctor(w io.Writer, st *meshChatDoctorStatus) {
+	if st == nil {
+		return
+	}
+	headerColor.Fprintln(w, "\nMESH CHAT")
+	fmt.Fprintln(w, faintColor.Sprint("  (informational: does not affect exit code)"))
+	label := func(warn bool) string {
+		if warn {
+			return warnColor.Sprint("[WARN]")
+		}
+		return "[INFO]"
+	}
+	fmt.Fprintf(w, "  %s serving: %s\n", label(st.ServingWarn), st.Serving)
+	fmt.Fprintf(w, "  %s caller client: %s\n", label(st.ClientWarn), st.Client)
+}
+
+func loopbackListening(port int) bool {
+	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 400*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+func socketExists(path string) bool {
+	st, err := os.Lstat(path)
+	return err == nil && st.Mode()&os.ModeSocket != 0
+}
+
+// currentMeshChatDoctor reads the real node state. The config dir is the
+// machine-convergent node config dir, the same one the worker reads.
+func currentMeshChatDoctor() *meshChatDoctorStatus {
+	facts, ok := readGatewayFacts()
+	plan := planMeshChatSocket(network.GetNodeConfigDir(), meshclient.Supported)
+	return meshChatDoctorFrom(facts, ok, loopbackListening, plan, socketExists)
+}
