@@ -49,11 +49,12 @@ func init() {
 func runServices(_ *cobra.Command, _ []string) error {
 	nodeName := ""
 	var pinned []string
-	var extraArgs map[string]string
-	if manifest, _, err := findAndReadManifest(); err == nil && manifest != nil {
+	var extraArgs, modelFiles map[string]string
+	if manifest, configDir, err := findAndReadManifest(); err == nil && manifest != nil {
 		nodeName = manifest.Node.Name
 		pinned = manifest.PinnedServices
 		extraArgs = extraArgsByService(manifest)
+		modelFiles = servedModelFilesByService(manifest, configDir)
 	}
 
 	collector := status.NewCollector(status.CollectorConfig{
@@ -83,6 +84,7 @@ func runServices(_ *cobra.Command, _ []string) error {
 
 	rows := collectServiceRows(nodeStatus, candidates)
 	annotateExtraArgs(rows, extraArgs)
+	annotateModelFiles(rows, modelFiles)
 	if len(rows) == 0 {
 		fmt.Println("No managed services or apps are running on this node.")
 		printExtraArgsSection(os.Stdout, extraArgs)

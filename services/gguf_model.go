@@ -1,0 +1,430 @@
+// services/gguf_model.go
+//
+// Model-file selection for the llama-server engines (aceteam-ai/citadel-cli#2201,
+// slice of #2171). llamacpp and bonsai are bring-your-own-GGUF engines: the
+// compose command is `--model /models/${LLAMACPP_MODEL}` (BONSAI_MODEL), so the
+// value persisted for a SERVICE_START must be a path RELATIVE to the engine's
+// model store, and for a sharded GGUF it must be shard 00001 (llama-server
+// loads the remaining shards from the same directory itself).
+//
+// ResolveGGUFModel is the one authority that turns whatever reference a job
+// carries into that persisted value. It is pure over a store directory (plus an
+// optional repo-to-files lookup), so the job path and any later caller agree.
+package services
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// ggufModelEngines are the engines whose served model is a GGUF file under
+// their model store (EngineCacheDirs family CacheFamilyGGUFDir).
+var ggufModelEngines = map[string]bool{
+	"llamacpp": true,
+	"bonsai":   true,
+}
+
+// IsGGUFModelEngine reports whether name serves a GGUF file selected by a path
+// under its model store, so a SERVICE_START model goes through ResolveGGUFModel.
+func IsGGUFModelEngine(name string) bool { return ggufModelEngines[name] }
+
+// Refusal classes, wrapped (errors.Is) by the errors ResolveGGUFModel returns.
+var (
+	ErrGGUFInvalidRef   = errors.New("invalid model reference")
+	ErrGGUFOutsideStore = errors.New("model path is outside the model store")
+	ErrGGUFNotFound     = errors.New("model not found in the model store")
+	ErrGGUFAmbiguous    = errors.New("model reference is ambiguous")
+	ErrGGUFIncomplete   = errors.New("sharded model is incomplete")
+)
+
+const (
+	// ggufScanMaxEntries bounds the store walk so a huge or hostile tree cannot
+	// stall a job; a store past the bound needs an exact path.
+	ggufScanMaxEntries = 20000
+	// ggufScanMaxDepth bounds directory nesting below the store root.
+	ggufScanMaxDepth = 8
+	// ggufListMax caps how many candidates an ambiguity error names.
+	ggufListMax = 10
+)
+
+var (
+	// ggufRefPattern is the accepted reference charset: it keeps the value safe
+	// in an env file and in compose's whitespace-split command. ':' separates an
+	// optional quantization (repo:Q4_K_M).
+	ggufRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+/:-]*$`)
+	// ggufRelPattern is the same charset without ':', for the file actually
+	// persisted (a file whose name falls outside it cannot be passed safely).
+	ggufRelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+/-]*$`)
+	ggufQuantRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
+	// ggufShardRe splits a shard stem: <prefix>-00001-of-00003.
+	ggufShardRe = regexp.MustCompile(`^(.+)-(\d{5})-of-(\d{5})$`)
+)
+
+// ggufUnit is one loadable model: a single .gguf file, or a complete sharded
+// set represented by its first shard.
+type ggufUnit struct {
+	rel   string   // the path to persist: the single file or shard 00001
+	files []string // every file of the unit (all shards)
+	dir   string   // directory of rel, "" at the store root
+	stem  string   // file stem without extension or shard suffix
+}
+
+// scopeKey is the unit's path without extension or shard suffix.
+func (u ggufUnit) scopeKey() string {
+	if u.dir == "" {
+		return u.stem
+	}
+	return u.dir + "/" + u.stem
+}
+
+// ResolveGGUFModel resolves ref to the file llama-server should load, returned
+// as a slash path relative to storeDir.
+//
+//   - An exact relative path to a .gguf file is used as is. A shard other than
+//     00001 is refused (name the first shard), as is an incomplete sharded set.
+//   - Otherwise ref names a model: a repo id (resolved through repoFiles, the
+//     files recorded for that pull, when it returns any), a directory or file
+//     stem under the store, or a quantization token such as Q4_K_M. A sharded
+//     set resolves to its shard 00001, a single file to itself. "name:quant"
+//     narrows a name to the files carrying that quantization.
+//   - More than one candidate is ErrGGUFAmbiguous and the candidates are listed.
+//
+// A reference with an absolute path, a ".." segment or a charset outside the
+// accepted set is ErrGGUFInvalidRef. Every file access goes through os.Root, so
+// a symlink leaving the store is refused (ErrGGUFOutsideStore) rather than
+// followed. mmproj (vision projector) files are never candidates.
+func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string) (string, error) {
+	name, quant, err := parseGGUFRef(ref)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(storeDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("%w: the model store does not exist yet (pull the model first)", ErrGGUFNotFound)
+		}
+		return "", fmt.Errorf("open model store: %w", err)
+	}
+	defer root.Close()
+
+	if quant == "" && strings.HasSuffix(strings.ToLower(name), ".gguf") {
+		return resolveExactGGUF(root, name)
+	}
+	if strings.HasSuffix(strings.ToLower(name), ".gguf") {
+		return "", fmt.Errorf("%w: %q names a file, so a quantization cannot be added", ErrGGUFInvalidRef, ref)
+	}
+
+	units, unusable, incomplete, err := scanGGUFUnits(root)
+	if err != nil {
+		return "", err
+	}
+	var repoSet map[string]bool
+	if repoFiles != nil {
+		if files := repoFiles(name); len(files) > 0 {
+			repoSet = map[string]bool{}
+			for _, f := range files {
+				repoSet[f] = true
+			}
+		}
+	}
+
+	inScope := func(u ggufUnit) bool {
+		if repoSet != nil {
+			for _, f := range u.files {
+				if repoSet[f] {
+					return true
+				}
+			}
+			return false
+		}
+		return u.dir == name || strings.HasPrefix(u.dir, name+"/") ||
+			hasNamePrefix(u.scopeKey(), name) ||
+			(!strings.Contains(name, "/") && hasNamePrefix(u.stem, name))
+	}
+
+	var matches []ggufUnit
+	for _, u := range units {
+		if !inScope(u) {
+			continue
+		}
+		if quant != "" && !hasQuantToken(u.scopeKey(), quant) {
+			continue
+		}
+		matches = append(matches, u)
+	}
+	// A bare reference that names nothing as a scope is tried as a
+	// quantization token across the whole store.
+	if len(matches) == 0 && quant == "" && repoSet == nil {
+		for _, u := range units {
+			if hasQuantToken(u.scopeKey(), name) {
+				matches = append(matches, u)
+			}
+		}
+	}
+
+	switch len(matches) {
+	case 0:
+		return "", notFoundGGUF(ref, incomplete, unusable)
+	case 1:
+		return finishGGUF(root, matches[0])
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].rel < matches[j].rel })
+	list := make([]string, 0, len(matches))
+	for _, m := range matches {
+		list = append(list, m.rel)
+	}
+	shown := list
+	more := ""
+	if len(shown) > ggufListMax {
+		more = fmt.Sprintf(" (and %d more)", len(shown)-ggufListMax)
+		shown = shown[:ggufListMax]
+	}
+	return "", fmt.Errorf("%w: %q matches %d models: %s%s; name the quantization (for example %q) or give the exact file path",
+		ErrGGUFAmbiguous, ref, len(list), strings.Join(shown, ", "), more, name+":Q4_K_M")
+}
+
+// parseGGUFRef validates ref and splits an optional ":quant" suffix.
+func parseGGUFRef(ref string) (name, quant string, err error) {
+	name = ref
+	if i := strings.Index(ref, ":"); i >= 0 {
+		name = ref[:i]
+	}
+	if strings.HasPrefix(ref, "/") || strings.Contains(ref, `\`) || strings.HasPrefix(ref, "~") {
+		return "", "", fmt.Errorf("%w: %q must be a relative path inside the model store", ErrGGUFOutsideStore, ref)
+	}
+	if name != "" {
+		for _, seg := range strings.Split(name, "/") {
+			if seg == ".." {
+				return "", "", fmt.Errorf("%w: %q must be a relative path inside the model store", ErrGGUFOutsideStore, ref)
+			}
+		}
+	}
+	if ref == "" || !ggufRefPattern.MatchString(ref) {
+		return "", "", fmt.Errorf("%w: %q (use letters, digits and . _ + - / with an optional :quantization)", ErrGGUFInvalidRef, ref)
+	}
+	if i := strings.Index(ref, ":"); i >= 0 {
+		quant = ref[i+1:]
+		if strings.Contains(quant, ":") || !ggufQuantRe.MatchString(quant) || name == "" {
+			return "", "", fmt.Errorf("%w: %q (expected name:quantization)", ErrGGUFInvalidRef, ref)
+		}
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." {
+			return "", "", fmt.Errorf("%w: %q has an empty or . path segment", ErrGGUFInvalidRef, ref)
+		}
+	}
+	return name, quant, nil
+}
+
+// resolveExactGGUF validates an exact relative file path.
+func resolveExactGGUF(root *os.Root, rel string) (string, error) {
+	if !ggufRelPattern.MatchString(rel) {
+		return "", fmt.Errorf("%w: %q", ErrGGUFInvalidRef, rel)
+	}
+	if err := requireRegularInStore(root, rel); err != nil {
+		return "", err
+	}
+	stem := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
+	if m := ggufShardRe.FindStringSubmatch(stem); m != nil {
+		shard, _ := strconv.Atoi(m[2])
+		total, _ := strconv.Atoi(m[3])
+		if shard != 1 {
+			first := path.Join(path.Dir(rel), fmt.Sprintf("%s-%05d-of-%05d.gguf", m[1], 1, total))
+			return "", fmt.Errorf("%w: %q is shard %d of a sharded set; name the first shard %q", ErrGGUFInvalidRef, rel, shard, first)
+		}
+		u := ggufUnit{rel: rel, dir: dirOrEmpty(rel), stem: m[1]}
+		for i := 1; i <= total; i++ {
+			u.files = append(u.files, path.Join(path.Dir(rel), fmt.Sprintf("%s-%05d-of-%05d.gguf", m[1], i, total)))
+		}
+		return finishGGUF(root, u)
+	}
+	return rel, nil
+}
+
+func dirOrEmpty(rel string) string {
+	if d := path.Dir(rel); d != "." {
+		return d
+	}
+	return ""
+}
+
+// requireRegularInStore stats rel through the root: an escaping symlink is
+// ErrGGUFOutsideStore, a missing file ErrGGUFNotFound, a non-file is refused.
+func requireRegularInStore(root *os.Root, rel string) error {
+	fi, err := root.Stat(rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %q", ErrGGUFNotFound, rel)
+		}
+		return fmt.Errorf("%w: %q", ErrGGUFOutsideStore, rel)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: %q is not a regular file", ErrGGUFInvalidRef, rel)
+	}
+	return nil
+}
+
+// finishGGUF verifies every file of the chosen unit is a regular file inside
+// the store and that the persisted path is safe to pass through env and compose.
+func finishGGUF(root *os.Root, u ggufUnit) (string, error) {
+	if !ggufRelPattern.MatchString(u.rel) {
+		return "", fmt.Errorf("%w: %q has characters that cannot be passed to the engine", ErrGGUFInvalidRef, u.rel)
+	}
+	files := u.files
+	if len(files) == 0 {
+		files = []string{u.rel}
+	}
+	for _, f := range files {
+		if err := requireRegularInStore(root, f); err != nil {
+			if errors.Is(err, ErrGGUFNotFound) {
+				return "", fmt.Errorf("%w: %q is missing %q", ErrGGUFIncomplete, u.rel, f)
+			}
+			return "", err
+		}
+	}
+	return u.rel, nil
+}
+
+// scanGGUFUnits walks the store and groups files into loadable units. It
+// returns the names of files it could not use and of incomplete shard sets.
+func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable, incomplete []string, err error) {
+	type group struct {
+		dir, prefix string
+		total       int
+		shards      map[int]string
+	}
+	groups := map[string]*group{}
+	seen := 0
+	walkErr := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return nil // unreadable entry: not a candidate
+		}
+		if p == "." {
+			return nil
+		}
+		base := d.Name()
+		if strings.HasPrefix(base, ".") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if strings.Count(p, "/") >= ggufScanMaxDepth {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		seen++
+		if seen > ggufScanMaxEntries {
+			return fmt.Errorf("model store has more than %d entries; give the exact file path", ggufScanMaxEntries)
+		}
+		if !strings.HasSuffix(strings.ToLower(base), ".gguf") || strings.HasPrefix(strings.ToLower(base), "mmproj") {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			if fi, serr := root.Stat(p); serr != nil || !fi.Mode().IsRegular() {
+				unusable = append(unusable, p+" (symlink outside the store)")
+				return nil
+			}
+		} else if !d.Type().IsRegular() {
+			return nil
+		}
+		stem := strings.TrimSuffix(base, path.Ext(base))
+		dir := dirOrEmpty(p)
+		if m := ggufShardRe.FindStringSubmatch(stem); m != nil {
+			shard, _ := strconv.Atoi(m[2])
+			total, _ := strconv.Atoi(m[3])
+			key := dir + "|" + m[1] + "|" + m[3]
+			g := groups[key]
+			if g == nil {
+				g = &group{dir: dir, prefix: m[1], total: total, shards: map[int]string{}}
+				groups[key] = g
+			}
+			g.shards[shard] = p
+			return nil
+		}
+		if !ggufRelPattern.MatchString(p) {
+			unusable = append(unusable, p+" (unsupported characters in the name)")
+			return nil
+		}
+		units = append(units, ggufUnit{rel: p, files: []string{p}, dir: dir, stem: stem})
+		return nil
+	})
+	if walkErr != nil {
+		return nil, nil, nil, walkErr
+	}
+	for _, g := range groups {
+		var files []string
+		complete := g.total > 0
+		for i := 1; i <= g.total; i++ {
+			f, ok := g.shards[i]
+			if !ok {
+				complete = false
+				break
+			}
+			files = append(files, f)
+		}
+		label := path.Join(g.dir, g.prefix)
+		if !complete {
+			incomplete = append(incomplete, label)
+			continue
+		}
+		if !ggufRelPattern.MatchString(files[0]) {
+			unusable = append(unusable, files[0]+" (unsupported characters in the name)")
+			continue
+		}
+		units = append(units, ggufUnit{rel: files[0], files: files, dir: g.dir, stem: g.prefix})
+	}
+	sort.Strings(unusable)
+	sort.Strings(incomplete)
+	return units, unusable, incomplete, nil
+}
+
+func notFoundGGUF(ref string, incomplete, unusable []string) error {
+	if len(incomplete) > 0 {
+		return fmt.Errorf("%w: sharded sets without every shard present: %s", ErrGGUFIncomplete, strings.Join(incomplete, ", "))
+	}
+	extra := ""
+	if len(unusable) > 0 {
+		extra = "; unusable files: " + strings.Join(unusable, ", ")
+	}
+	return fmt.Errorf("%w: no GGUF matches %q%s", ErrGGUFNotFound, ref, extra)
+}
+
+// hasNamePrefix reports whether key equals name or continues it at a - or .
+// boundary (name "Qwen3-8B" selects "Qwen3-8B-Q4_K_M" but not "Qwen3-8Bx").
+func hasNamePrefix(key, name string) bool {
+	if key == name {
+		return true
+	}
+	return strings.HasPrefix(key, name) && strings.ContainsRune("-.", rune(key[len(name)]))
+}
+
+// hasQuantToken reports whether key (a path without extension or shard suffix)
+// carries quant as a whole token: bounded by the start or end of the path or by
+// one of - . / (so Q4_K does not match Q4_K_M). The comparison ignores case.
+func hasQuantToken(key, quant string) bool {
+	k, q := strings.ToLower(key), strings.ToLower(quant)
+	for from := 0; from <= len(k)-len(q); {
+		i := strings.Index(k[from:], q)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(q)
+		if (i == 0 || strings.ContainsRune("-./", rune(k[i-1]))) &&
+			(end == len(k) || strings.ContainsRune("-./", rune(k[end]))) {
+			return true
+		}
+		from = i + 1
+	}
+	return false
+}

@@ -526,6 +526,17 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		}
 		modelChanged := false
 		if model != "" {
+			// llamacpp/bonsai: turn the reference into the exact file under the
+			// engine's model store (shard 00001 of a sharded set) BEFORE it is
+			// persisted, so what is recorded is what the container loads.
+			resolved, rErr := resolveServiceModelFile(svc.Name, model)
+			if rErr != nil {
+				return nil, fmt.Errorf("cannot select model %q for %s: %w", model, svc.Name, rErr)
+			}
+			if resolved != model {
+				ctx.Log("info", "     - Resolved model %q to %s for %s", model, resolved, svc.Name)
+			}
+			model = resolved
 			envVar, changed, mErr := h.persistServiceModel(ctx, svc, model)
 			if mErr != nil {
 				return nil, fmt.Errorf("failed to persist model for %s: %w", svc.Name, mErr)
@@ -1403,10 +1414,56 @@ func buildPreemptCandidates(st *status.NodeStatus, exclude string, pinned map[st
 // variable that selects its served model (#530). Engines absent from this map
 // take no serve-time model parameter: ollama loads models on demand at request
 // time (nothing to configure at serve time), and llamacpp/sglang are driven by
-// a whole command line (LLAMACPP_COMMAND / SGLANG_COMMAND) rather than a bare
-// model id — wiring a model into those is deliberately out of scope here.
+// a whole command line (SGLANG_COMMAND) rather than a bare model id.
+//
+// llamacpp and bonsai (aceteam-ai/citadel-cli#2201) take a GGUF file path
+// relative to their model store, so a SERVICE_START model for them goes through
+// resolveServiceModelFile first and what is persisted is the resolved file.
+// status.EngineModelEnvVars lists the same variables for the hotswap resolver
+// (TestServiceModelEnvVarAgreesWithHotswap pins the agreement).
 var serviceModelEnvVar = map[string]string{
-	"vllm": "VLLM_MODEL",
+	"vllm":     "VLLM_MODEL",
+	"llamacpp": "LLAMACPP_MODEL",
+	"bonsai":   "BONSAI_MODEL",
+}
+
+// ggufStoreDir returns the host directory the engine's compose file mounts at
+// /models (the same directory MODEL_CACHE_PULL writes into).
+func ggufStoreDir(engineName string) string {
+	if engineName == "bonsai" {
+		return bonsaiCacheDir()
+	}
+	return llamaCppCacheDir()
+}
+
+// ggufRepoFiles returns the lookup resolveServiceModelFile hands to
+// services.ResolveGGUFModel so a repo id resolves to the files its pull
+// recorded. It is nil when no cache index is open (every test, and any CLI
+// entry point other than citadel work).
+func ggufRepoFiles(engineName string) func(string) []string {
+	store := cacheIndexFn()
+	if store == nil {
+		return nil
+	}
+	snap := store.Snapshot()
+	return func(name string) []string {
+		e, ok := snap.LookupForEngine(engineName, name)
+		if !ok {
+			return nil
+		}
+		return e.Files
+	}
+}
+
+// resolveServiceModelFile maps a SERVICE_START model reference to the value to
+// persist. Engines that do not select a GGUF file keep the reference unchanged.
+// For llamacpp/bonsai, services.ResolveGGUFModel owns the rules (exact relative
+// path, repo/quantization name, shard 00001, ambiguity and escape refusals).
+func resolveServiceModelFile(engineName, model string) (string, error) {
+	if !embeddedservices.IsGGUFModelEngine(engineName) {
+		return model, nil
+	}
+	return embeddedservices.ResolveGGUFModel(ggufStoreDir(engineName), model, ggufRepoFiles(engineName))
 }
 
 // modelIDPattern is the conservative allowlist for model identifiers persisted
@@ -1431,7 +1488,7 @@ var modelIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]*$`)
 func (h *ServiceHandler) persistServiceModel(ctx JobContext, svc manifestService, model string) (string, bool, error) {
 	envVar, ok := serviceModelEnvVar[svc.Name]
 	if !ok {
-		ctx.Log("info", "     - Service %s has no serve-time model parameter; model %q not applied (ollama loads on demand; llamacpp/sglang use command-line env)", svc.Name, model)
+		ctx.Log("info", "     - Service %s has no serve-time model parameter; model %q not applied (ollama loads on demand; sglang uses command-line env)", svc.Name, model)
 		return "", false, nil
 	}
 	if !modelIDPattern.MatchString(model) {

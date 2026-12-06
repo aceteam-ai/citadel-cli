@@ -153,6 +153,21 @@ func TestResolveInstalledModel_LlamaCppEnvOverrideResolves(t *testing.T) {
 	}
 }
 
+// TestResolveInstalledModel_LlamaCppShardedPathAgreesWithPersisted pins
+// aceteam-ai/citadel-cli#2201: SERVICE_START persists the resolved GGUF file
+// (shard 00001 of a sharded set, a relative path under the model store), and
+// the hotswap resolver must report exactly that value as the model a stopped
+// llamacpp would load.
+func TestResolveInstalledModel_LlamaCppShardedPathAgreesWithPersisted(t *testing.T) {
+	dir := t.TempDir()
+	const persisted = "UD-Q4_K_XL/Big-UD-Q4_K_XL-00001-of-00003.gguf"
+	writeInstalledEngine(t, dir, "llamacpp", "LLAMACPP_MODEL="+persisted+"\n")
+	c := NewCollector(CollectorConfig{ConfigDir: dir, ModelHotswap: true})
+	if got := c.resolveInstalledModel("llamacpp"); got != persisted {
+		t.Errorf("resolveInstalledModel = %q, want %q", got, persisted)
+	}
+}
+
 // TestResolveInstalledModel_LlamaCppNoDefaultWithoutOverride pins the other
 // half of the same fix: unlike bonsai/unlimited-ocr, llamacpp has no compose-
 // level default model (services/compose/llamacpp.yml starts in router/
