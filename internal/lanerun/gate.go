@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/trust"
 )
 
@@ -359,7 +360,7 @@ func HostLiterals() []string {
 			out = append(out, u.HomeDir)
 		}
 	}
-	if h, err := os.UserHomeDir(); err == nil && h != "" {
+	if h, err := platform.UserHomeDir(); err == nil && h != "" {
 		out = append(out, h)
 	}
 	return out
