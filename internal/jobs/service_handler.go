@@ -1438,15 +1438,24 @@ func ggufStoreDir(engineName string) string {
 
 // ggufRepoFiles returns the lookup resolveServiceModelFile hands to
 // services.ResolveGGUFModel so a repo id resolves to the files its pull
-// recorded. It is nil when no cache index is open (every test, and any CLI
-// entry point other than citadel work).
+// recorded. The bonsai catalog repo id is built in: MODEL_CACHE_PULL fetches the
+// one default GGUF for it, so it maps to that file with or without a cache index
+// (the platform's catalog deploy sends the repo id as the model). Any other
+// repo id needs the cache index, which only citadel work opens; without one the
+// lookup finds nothing and the reference is tried as a store name instead.
 func ggufRepoFiles(engineName string) func(string) []string {
 	store := cacheIndexFn()
-	if store == nil {
-		return nil
+	var snap *cacheindex.Index
+	if store != nil {
+		snap = store.Snapshot()
 	}
-	snap := store.Snapshot()
 	return func(name string) []string {
+		if engineName == "bonsai" && name == bonsaiRepo {
+			return []string{bonsaiGGUFFile}
+		}
+		if snap == nil {
+			return nil
+		}
 		e, ok := snap.LookupForEngine(engineName, name)
 		if !ok {
 			return nil

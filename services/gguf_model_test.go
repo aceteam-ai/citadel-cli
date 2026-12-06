@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -117,7 +118,8 @@ func TestResolveGGUFModelRefusesTraversalAndAbsolute(t *testing.T) {
 	touchGGUF(t, dir, "ok.gguf")
 	for _, ref := range []string{
 		"../x.gguf", "a/../../x.gguf", "/etc/passwd.gguf", "a//b.gguf", "./ok.gguf",
-		"..", "ok.gguf/", `a\b.gguf`, "ok gguf", "ok$HOME.gguf", "", filepath.ToSlash(filepath.Join(outside, "secret.gguf")),
+		"..", "ok.gguf/", `a\b.gguf`, "ok gguf", "ok$HOME.gguf", "",
+		"ok\n.gguf", "ok\nfoo", "ok'x.gguf", `ok"x.gguf`, "-flag.gguf", "-x", "a+b.gguf", "a+b", filepath.ToSlash(filepath.Join(outside, "secret.gguf")),
 	} {
 		if _, err := ResolveGGUFModel(dir, ref, nil); err == nil {
 			t.Errorf("ref %q was accepted", ref)
@@ -187,6 +189,79 @@ func TestIsGGUFModelEngine(t *testing.T) {
 	for name := range ggufModelEngines {
 		if EngineCacheDirs[name].Family != CacheFamilyGGUFDir {
 			t.Errorf("%s is not a gguf-dir engine", name)
+		}
+	}
+}
+
+func TestResolveGGUFModelUnrelatedIncompleteSetDoesNotMaskNotFound(t *testing.T) {
+	dir := t.TempDir()
+	touchGGUF(t, dir, "bar-00001-of-00003.gguf", "bar-00003-of-00003.gguf", "ok-Q4_K_M.gguf")
+	_, err := ResolveGGUFModel(dir, "foo", nil)
+	if !errors.Is(err, ErrGGUFNotFound) || errors.Is(err, ErrGGUFIncomplete) {
+		t.Errorf("unrelated incomplete set: %v", err)
+	}
+	if _, err := ResolveGGUFModel(dir, "bar", nil); !errors.Is(err, ErrGGUFIncomplete) {
+		t.Errorf("the incomplete set itself: %v", err)
+	}
+	if _, err := ResolveGGUFModel(dir, "bar:Q4_K_M", nil); errors.Is(err, ErrGGUFIncomplete) {
+		t.Errorf("a quantization the partial set does not carry: %v", err)
+	}
+}
+
+func TestResolveGGUFModelScanBoundCountsDirectories(t *testing.T) {
+	dir := t.TempDir()
+	touchGGUF(t, dir, "m-Q4_K_M.gguf")
+	for i := 0; i <= ggufScanMaxEntries; i++ {
+		if err := os.Mkdir(filepath.Join(dir, "d"+strconv.Itoa(i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := ResolveGGUFModel(dir, "m", nil)
+	if !errors.Is(err, ErrGGUFScanBound) {
+		t.Fatalf("directories past the bound: %v", err)
+	}
+	// An exact path still resolves past the bound.
+	if got, err := ResolveGGUFModel(dir, "m-Q4_K_M.gguf", nil); err != nil || got != "m-Q4_K_M.gguf" {
+		t.Errorf("exact path past the bound = %q, %v", got, err)
+	}
+}
+
+func TestResolveGGUFModelExactMmprojRefused(t *testing.T) {
+	dir := t.TempDir()
+	touchGGUF(t, dir, "mmproj-F16.gguf", "sub/MMPROJ-x.gguf")
+	for _, ref := range []string{"mmproj-F16.gguf", "sub/MMPROJ-x.gguf"} {
+		if _, err := ResolveGGUFModel(dir, ref, nil); !errors.Is(err, ErrGGUFInvalidRef) {
+			t.Errorf("%s: %v", ref, err)
+		}
+	}
+}
+
+func TestResolveGGUFModelStatErrorLabels(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks and modes differ on windows")
+	}
+	dir := t.TempDir()
+	touchGGUF(t, dir, "ok.gguf")
+	if err := os.Symlink("loop-b.gguf", filepath.Join(dir, "loop-a.gguf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("loop-a.gguf", filepath.Join(dir, "loop-b.gguf")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ResolveGGUFModel(dir, "loop-a.gguf", nil)
+	if err == nil || errors.Is(err, ErrGGUFOutsideStore) {
+		t.Errorf("symlink loop must not be reported as outside the store: %v", err)
+	}
+	if os.Geteuid() != 0 {
+		sub := filepath.Join(dir, "locked")
+		touchGGUF(t, sub, "x.gguf")
+		if err := os.Chmod(sub, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+		_, err := ResolveGGUFModel(dir, "locked/x.gguf", nil)
+		if err == nil || errors.Is(err, ErrGGUFOutsideStore) || !strings.Contains(err.Error(), "permission") {
+			t.Errorf("permission error mislabeled: %v", err)
 		}
 	}
 }

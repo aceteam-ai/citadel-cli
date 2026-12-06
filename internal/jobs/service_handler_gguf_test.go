@@ -110,8 +110,8 @@ func TestResolveServiceModelFile(t *testing.T) {
 func TestGGUFRepoIDResolvesThroughCacheIndex(t *testing.T) {
 	_, _, llama, _ := newGGUFTestHandler(t)
 	writeStoreFiles(t, llama, "a-Q4_K_M.gguf", "other-Q4_K_M.gguf")
-	if f := ggufRepoFiles("llamacpp"); f != nil {
-		t.Fatalf("no cache index is open in tests, got a lookup")
+	if f := ggufRepoFiles("llamacpp"); f != nil && f("org/a-GGUF") != nil {
+		t.Fatalf("no cache index is open in tests, got a repo lookup result")
 	}
 	store := withTestCacheIndex(t)
 	if err := store.Upsert(cacheindex.Entry{
@@ -197,5 +197,53 @@ func TestServiceModelEnvVarAgreesWithHotswap(t *testing.T) {
 		if embeddedservices.IsGGUFModelEngine(name) && !strings.Contains(embeddedservices.ServiceMap[name], "${"+serviceModelEnvVar[name]) {
 			t.Errorf("%s compose does not interpolate %s", name, serviceModelEnvVar[name])
 		}
+	}
+}
+
+// TestServiceStartBonsaiCatalogRepoIDResolvesToDefaultFile: the platform's
+// catalog deploy sends the bonsai repo id as the model. It must resolve to the
+// default GGUF (what MODEL_CACHE_PULL fetches) with no cache index open, as on a
+// control-center worker, and with one whose entry is keyed by the file name
+// (how pullBonsai records it).
+func TestServiceStartBonsaiCatalogRepoIDResolvesToDefaultFile(t *testing.T) {
+	for _, withIndex := range []bool{false, true} {
+		h, cfg, _, bonsai := newGGUFTestHandler(t)
+		t.Setenv("PATH", t.TempDir())
+		h.gpuCount = func() int { return 1 }
+		h.externalEngineServingFn = func(context.Context, string, int) ([]string, bool) { return nil, false }
+		writeStoreFiles(t, bonsai, bonsaiGGUFFile)
+		if withIndex {
+			store := withTestCacheIndex(t)
+			if err := store.Upsert(cacheindex.Entry{
+				CacheDir: embeddedservices.BonsaiCacheDirName,
+				Family:   embeddedservices.CacheFamilyGGUFDir,
+				Model:    bonsaiGGUFFile,
+				Engine:   "bonsai",
+				Files:    []string{bonsaiGGUFFile},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := h.Execute(JobContext{}, &nexus.Job{ID: "bonsai-deploy", Type: "SERVICE_START",
+			Payload: map[string]string{"service": "bonsai", "model": bonsaiRepo}})
+		if err != nil && strings.Contains(err.Error(), "cannot select model") {
+			t.Fatalf("index=%v: catalog repo id refused: %v", withIndex, err)
+		}
+		envPath := filepath.Join(cfg, "services", "bonsai.env")
+		if v, ok := compose.ReadEnvVar(envPath, "BONSAI_MODEL"); !ok || v != bonsaiGGUFFile {
+			t.Errorf("index=%v: persisted BONSAI_MODEL = %q, %v", withIndex, v, ok)
+		}
+	}
+}
+
+// With the file absent the repo id is refused (nothing to load), not mapped.
+func TestBonsaiRepoIDRefusedWhenFileMissing(t *testing.T) {
+	newGGUFTestHandler(t)
+	if _, err := resolveServiceModelFile("bonsai", bonsaiRepo); !errors.Is(err, embeddedservices.ErrGGUFNotFound) {
+		t.Errorf("err = %v, want not found", err)
+	}
+	// The built-in mapping is bonsai-only.
+	if f := ggufRepoFiles("llamacpp"); f != nil && f(bonsaiRepo) != nil {
+		t.Errorf("llamacpp must not map the bonsai repo id")
 	}
 }

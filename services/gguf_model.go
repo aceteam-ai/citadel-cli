@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // ggufModelEngines are the engines whose served model is a GGUF file under
@@ -42,11 +43,13 @@ var (
 	ErrGGUFNotFound     = errors.New("model not found in the model store")
 	ErrGGUFAmbiguous    = errors.New("model reference is ambiguous")
 	ErrGGUFIncomplete   = errors.New("sharded model is incomplete")
+	ErrGGUFScanBound    = errors.New("model store is too large to scan")
 )
 
 const (
-	// ggufScanMaxEntries bounds the store walk so a huge or hostile tree cannot
-	// stall a job; a store past the bound needs an exact path.
+	// ggufScanMaxEntries bounds the store walk (files and directories both) so a
+	// huge or hostile tree cannot stall a job; a store past the bound needs an
+	// exact path.
 	ggufScanMaxEntries = 20000
 	// ggufScanMaxDepth bounds directory nesting below the store root.
 	ggufScanMaxDepth = 8
@@ -56,13 +59,15 @@ const (
 
 var (
 	// ggufRefPattern is the accepted reference charset: it keeps the value safe
-	// in an env file and in compose's whitespace-split command. ':' separates an
-	// optional quantization (repo:Q4_K_M).
-	ggufRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+/:-]*$`)
+	// in an env file and in compose's whitespace-split command, and it is a
+	// subset of the persisted-model allowlist (modelIDPattern in internal/jobs),
+	// so a reference accepted here is never refused at persistence. ':' separates
+	// an optional quantization (repo:Q4_K_M).
+	ggufRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:-]*$`)
 	// ggufRelPattern is the same charset without ':', for the file actually
 	// persisted (a file whose name falls outside it cannot be passed safely).
-	ggufRelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+/-]*$`)
-	ggufQuantRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
+	ggufRelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+	ggufQuantRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	// ggufShardRe splits a shard stem: <prefix>-00001-of-00003.
 	ggufShardRe = regexp.MustCompile(`^(.+)-(\d{5})-of-(\d{5})$`)
 )
@@ -149,29 +154,34 @@ func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string
 			(!strings.Contains(name, "/") && hasNamePrefix(u.stem, name))
 	}
 
-	var matches []ggufUnit
-	for _, u := range units {
-		if !inScope(u) {
-			continue
+	// pick selects the units (complete or not) the reference names.
+	pick := func(all []ggufUnit) []ggufUnit {
+		var out []ggufUnit
+		for _, u := range all {
+			if !inScope(u) {
+				continue
+			}
+			if quant != "" && !hasQuantToken(u.scopeKey(), quant) {
+				continue
+			}
+			out = append(out, u)
 		}
-		if quant != "" && !hasQuantToken(u.scopeKey(), quant) {
-			continue
-		}
-		matches = append(matches, u)
-	}
-	// A bare reference that names nothing as a scope is tried as a
-	// quantization token across the whole store.
-	if len(matches) == 0 && quant == "" && repoSet == nil {
-		for _, u := range units {
-			if hasQuantToken(u.scopeKey(), name) {
-				matches = append(matches, u)
+		// A bare reference that names nothing as a scope is tried as a
+		// quantization token across the whole store.
+		if len(out) == 0 && quant == "" && repoSet == nil {
+			for _, u := range all {
+				if hasQuantToken(u.scopeKey(), name) {
+					out = append(out, u)
+				}
 			}
 		}
+		return out
 	}
+	matches := pick(units)
 
 	switch len(matches) {
 	case 0:
-		return "", notFoundGGUF(ref, incomplete, unusable)
+		return "", notFoundGGUF(ref, pick(incomplete), unusable)
 	case 1:
 		return finishGGUF(root, matches[0])
 	}
@@ -207,7 +217,7 @@ func parseGGUFRef(ref string) (name, quant string, err error) {
 		}
 	}
 	if ref == "" || !ggufRefPattern.MatchString(ref) {
-		return "", "", fmt.Errorf("%w: %q (use letters, digits and . _ + - / with an optional :quantization)", ErrGGUFInvalidRef, ref)
+		return "", "", fmt.Errorf("%w: %q (use letters, digits and . _ - / with an optional :quantization)", ErrGGUFInvalidRef, ref)
 	}
 	if i := strings.Index(ref, ":"); i >= 0 {
 		quant = ref[i+1:]
@@ -227,6 +237,9 @@ func parseGGUFRef(ref string) (name, quant string, err error) {
 func resolveExactGGUF(root *os.Root, rel string) (string, error) {
 	if !ggufRelPattern.MatchString(rel) {
 		return "", fmt.Errorf("%w: %q", ErrGGUFInvalidRef, rel)
+	}
+	if strings.HasPrefix(strings.ToLower(path.Base(rel)), "mmproj") {
+		return "", fmt.Errorf("%w: %q is a vision projector, not a model", ErrGGUFInvalidRef, rel)
 	}
 	if err := requireRegularInStore(root, rel); err != nil {
 		return "", err
@@ -260,10 +273,17 @@ func dirOrEmpty(rel string) string {
 func requireRegularInStore(root *os.Root, rel string) error {
 	fi, err := root.Stat(rel)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			return fmt.Errorf("%w: %q", ErrGGUFNotFound, rel)
+		case errors.Is(err, fs.ErrPermission):
+			return fmt.Errorf("cannot read %q: permission denied", rel)
+		case errors.Is(err, syscall.ELOOP):
+			return fmt.Errorf("%w: %q is a symlink loop", ErrGGUFInvalidRef, rel)
+		case strings.Contains(err.Error(), "escapes"):
+			return fmt.Errorf("%w: %q", ErrGGUFOutsideStore, rel)
 		}
-		return fmt.Errorf("%w: %q", ErrGGUFOutsideStore, rel)
+		return fmt.Errorf("cannot stat %q in the model store: %w", rel, err)
 	}
 	if !fi.Mode().IsRegular() {
 		return fmt.Errorf("%w: %q is not a regular file", ErrGGUFInvalidRef, rel)
@@ -294,7 +314,7 @@ func finishGGUF(root *os.Root, u ggufUnit) (string, error) {
 
 // scanGGUFUnits walks the store and groups files into loadable units. It
 // returns the names of files it could not use and of incomplete shard sets.
-func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable, incomplete []string, err error) {
+func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable []string, incomplete []ggufUnit, err error) {
 	type group struct {
 		dir, prefix string
 		total       int
@@ -309,6 +329,10 @@ func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable, incomplete []stri
 		if p == "." {
 			return nil
 		}
+		seen++
+		if seen > ggufScanMaxEntries {
+			return fmt.Errorf("%w: more than %d entries; give the exact file path", ErrGGUFScanBound, ggufScanMaxEntries)
+		}
 		base := d.Name()
 		if strings.HasPrefix(base, ".") {
 			if d.IsDir() {
@@ -321,10 +345,6 @@ func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable, incomplete []stri
 				return fs.SkipDir
 			}
 			return nil
-		}
-		seen++
-		if seen > ggufScanMaxEntries {
-			return fmt.Errorf("model store has more than %d entries; give the exact file path", ggufScanMaxEntries)
 		}
 		if !strings.HasSuffix(strings.ToLower(base), ".gguf") || strings.HasPrefix(strings.ToLower(base), "mmproj") {
 			return nil
@@ -372,9 +392,13 @@ func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable, incomplete []stri
 			}
 			files = append(files, f)
 		}
-		label := path.Join(g.dir, g.prefix)
 		if !complete {
-			incomplete = append(incomplete, label)
+			present := make([]string, 0, len(g.shards))
+			for _, f := range g.shards {
+				present = append(present, f)
+			}
+			sort.Strings(present)
+			incomplete = append(incomplete, ggufUnit{rel: path.Join(g.dir, g.prefix), files: present, dir: g.dir, stem: g.prefix})
 			continue
 		}
 		if !ggufRelPattern.MatchString(files[0]) {
@@ -384,13 +408,20 @@ func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable, incomplete []stri
 		units = append(units, ggufUnit{rel: files[0], files: files, dir: g.dir, stem: g.prefix})
 	}
 	sort.Strings(unusable)
-	sort.Strings(incomplete)
+	sort.Slice(incomplete, func(i, j int) bool { return incomplete[i].rel < incomplete[j].rel })
 	return units, unusable, incomplete, nil
 }
 
-func notFoundGGUF(ref string, incomplete, unusable []string) error {
+// notFoundGGUF builds the no-match error. incomplete is only the incomplete
+// shard sets the reference itself names; an unrelated partial set elsewhere in
+// the store must not mask a plain not-found.
+func notFoundGGUF(ref string, incomplete []ggufUnit, unusable []string) error {
 	if len(incomplete) > 0 {
-		return fmt.Errorf("%w: sharded sets without every shard present: %s", ErrGGUFIncomplete, strings.Join(incomplete, ", "))
+		labels := make([]string, 0, len(incomplete))
+		for _, u := range incomplete {
+			labels = append(labels, u.rel)
+		}
+		return fmt.Errorf("%w: sharded sets without every shard present: %s", ErrGGUFIncomplete, strings.Join(labels, ", "))
 	}
 	extra := ""
 	if len(unusable) > 0 {

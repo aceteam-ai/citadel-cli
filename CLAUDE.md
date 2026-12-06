@@ -2920,6 +2920,11 @@ persisted value, so what hotswap advertises is what a start loads
 (`TestServiceModelEnvVarAgreesWithHotswap`). `citadel services` shows the file
 in the NOTE column (`servedModelFileFor`). A native llamacpp has no compose env
 to persist into, so its model is still ignored with a log line.
+`ggufRepoFiles` maps the bonsai catalog repo id to its one default file with or
+without a cache index (a catalog deploy sends the repo id as the model); other
+repo ids need the cache index, which the control-center worker does not open.
+`swapStartModel` (`cmd/hotswap.go`) makes a hotswap start pass the persisted
+file for these engines rather than the inference request's model string.
 
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
