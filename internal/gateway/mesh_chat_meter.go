@@ -29,6 +29,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -125,31 +126,56 @@ type meshChatSession struct {
 	engine string
 }
 
-// admitMeshChat decides whether the call is metered and, if it is, reserves the
-// record. It returns a nil session for a loopback caller (unmetered). When ok is
-// false the refusal has already been written.
-func (s *Server) admitMeshChat(w http.ResponseWriter, r *http.Request, model string, bodyLen int) (*meshChatSession, http.ResponseWriter, bool) {
+// maxMeshChatModelLen bounds the model name of a metered call. Real model ids are
+// short; a longer one is refused before anything is stored, so a peer cannot put
+// megabytes of its own choosing into the usage record.
+const maxMeshChatModelLen = 256
+
+// meshChatAdmission is a metered caller that has passed the cheap checks
+// (identity, meter, model bound) but has not reserved a record yet.
+type meshChatAdmission struct {
+	meter  MeshChatMeter
+	caller MeshPeerIdentity
+	r      *http.Request
+	model  string
+}
+
+// admitMeshChat decides whether the call is metered. It returns a nil admission
+// for a loopback caller (unmetered). When ok is false the refusal has already been
+// written. It reserves nothing: the handler reserves (begin) once it knows the
+// call will actually reach an engine.
+func (s *Server) admitMeshChat(w http.ResponseWriter, r *http.Request, model string) (*meshChatAdmission, bool) {
 	if isLoopbackRemote(r.RemoteAddr) {
-		return nil, w, true
+		return nil, true
 	}
 	caller := meshCallerFrom(r.Context())
 	if caller == nil {
 		// Reached without passing the gate's identity step: never serve it.
 		writeChatError(w, http.StatusForbidden, "permission_denied", "verified mesh peer required")
-		return nil, w, false
+		return nil, false
 	}
 	s.mu.RLock()
 	meter := s.meshChatMeter
 	s.mu.RUnlock()
 	if meter == nil {
 		writeChatError(w, http.StatusServiceUnavailable, "usage_unavailable", errMeshChatMeterUnavailable)
-		return nil, w, false
+		return nil, false
 	}
-	span, err := meter.Begin(r.Context(), MeshChatCall{
-		Caller:       *caller,
-		Path:         r.URL.Path,
-		Model:        model,
-		RequestBytes: int64(bodyLen),
+	if len(model) > maxMeshChatModelLen {
+		writeChatError(w, http.StatusBadRequest, "invalid_request_error", "model name too long")
+		return nil, false
+	}
+	return &meshChatAdmission{meter: meter, caller: *caller, r: r, model: model}, true
+}
+
+// begin reserves the usage record and wraps the writer. On failure the refusal is
+// written and ok is false.
+func (a *meshChatAdmission) begin(w http.ResponseWriter, bodyLen int64) (*meshChatSession, http.ResponseWriter, bool) {
+	span, err := a.meter.Begin(a.r.Context(), MeshChatCall{
+		Caller:       a.caller,
+		Path:         a.r.URL.Path,
+		Model:        a.model,
+		RequestBytes: bodyLen,
 		Started:      time.Now(),
 	})
 	if err != nil || span == nil {
@@ -157,7 +183,7 @@ func (s *Server) admitMeshChat(w http.ResponseWriter, r *http.Request, model str
 		return nil, w, false
 	}
 	mw := &meterWriter{ResponseWriter: w}
-	return &meshChatSession{span: span, mw: mw, req: r}, mw, true
+	return &meshChatSession{span: span, mw: mw, req: a.r}, mw, true
 }
 
 // finish ends the span with whatever the response writer observed. It is
@@ -217,6 +243,12 @@ type meterWriter struct {
 }
 
 func (m *meterWriter) WriteHeader(code int) {
+	// A 1xx informational response (for example 103 Early Hints) is forwarded but
+	// is not the response: the final status and headers come later.
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		m.ResponseWriter.WriteHeader(code)
+		return
+	}
 	if m.status == 0 {
 		m.status = code
 		h := m.Header()
@@ -285,13 +317,14 @@ func (m *meterWriter) Flush() {
 func (m *meterWriter) Unwrap() http.ResponseWriter { return m.ResponseWriter }
 
 // settle parses the buffered non-streaming body. Called once, before the result
-// is read.
+// is read. A usage object counts as reported even when every value is zero.
 func (m *meterWriter) settle() {
 	if m.sse || m.skipParse || m.jsonOverrun || m.jsonBuf.Len() == 0 {
 		return
 	}
-	if u := extractUsageFromBody(m.jsonBuf.Bytes()); u.PromptTokens != 0 || u.CompletionTokens != 0 || u.TotalTokens != 0 {
-		m.usage, m.haveUsage = u, true
+	var resp openAIResponse
+	if err := json.Unmarshal(m.jsonBuf.Bytes(), &resp); err == nil && resp.Usage != nil {
+		m.usage, m.haveUsage = *resp.Usage, true
 	}
 	m.jsonBuf.Reset()
 }

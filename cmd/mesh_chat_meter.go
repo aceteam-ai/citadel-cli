@@ -61,7 +61,7 @@ func newUsageMeshChatMeter(store *usage.Store, nodeName string) gateway.MeshChat
 		nodeName: nodeName,
 		now:      time.Now,
 		newJobID: randomMeshChatJobID,
-		logf:     Debug,
+		logf:     Log,
 	}
 }
 
@@ -90,7 +90,7 @@ func (m *usageMeshChatMeter) Begin(_ context.Context, c gateway.MeshChatCall) (g
 	rec := usage.UsageRecord{
 		JobID:          id,
 		JobType:        meshChatJobType,
-		Model:          c.Model,
+		Model:          clipMeshChatField(c.Model),
 		Status:         "pending",
 		StartedAt:      started,
 		CompletedAt:    started,
@@ -99,8 +99,8 @@ func (m *usageMeshChatMeter) Begin(_ context.Context, c gateway.MeshChatCall) (g
 		Origin:         meshChatOrigin,
 		WorkAction:     meshChatWorkAction,
 		Units:          map[string]int64{"requests": 1},
-		CallerStableID: c.Caller.StableID,
-		CallerOwnerID:  c.Caller.OwnerID,
+		CallerStableID: clipMeshChatField(c.Caller.StableID),
+		CallerOwnerID:  clipMeshChatField(c.Caller.OwnerID),
 	}
 	rowID, err := m.store.Reserve(rec)
 	if err != nil {
@@ -113,6 +113,18 @@ type usageMeshChatSpan struct {
 	meter *usageMeshChatMeter
 	rowID int64
 	base  usage.UsageRecord
+}
+
+// maxMeshChatFieldLen bounds every caller-influenced string stored or published
+// for a served call. The gateway already refuses an oversized model; this is the
+// second guard, so a record can never carry a large string whatever calls Begin.
+const maxMeshChatFieldLen = 256
+
+func clipMeshChatField(s string) string {
+	if len(s) > maxMeshChatFieldLen {
+		return s[:maxMeshChatFieldLen]
+	}
+	return s
 }
 
 func b2i(b bool) int64 {
@@ -157,25 +169,56 @@ func (s *usageMeshChatSpan) End(res gateway.MeshChatResult) error {
 		err = s.meter.store.Finalize(s.rowID, rec)
 	}
 	if err != nil {
-		s.meter.logf("mesh chat: usage record %s left held for release at next start: %v", s.base.JobID, err)
+		s.meter.logf("mesh chat: usage record %s could not be finalized and stays held until the sweep releases it as interrupted: %v", s.base.JobID, err)
 	}
 	return err
 }
 
-// releaseHeldMeshChat is the startup sweep: any reservation left held by a
-// previous process becomes a visible, interrupted call. Only the single-instance
-// worker calls it, so it cannot release a reservation another process is still
-// serving.
-func releaseHeldMeshChat(store *usage.Store, now time.Time) {
+// heldMeshChatBound is how old a held reservation must be before the sweep
+// releases it. It is well above the longest a served call can run (the gateway's
+// write timeout bounds a response), so a reservation a live process is still
+// serving, including one owned by a concurrent `citadel serve`, is never released
+// under it.
+const heldMeshChatBound = 15 * time.Minute
+
+// heldMeshChatSweepInterval is how often the running worker sweeps.
+const heldMeshChatSweepInterval = time.Minute
+
+// sweepHeldMeshChat releases reservations older than bound as interrupted calls,
+// so a call whose process died, or whose Finalize failed, still appears once
+// instead of staying invisible until a restart. Returns the number released.
+func sweepHeldMeshChat(store *usage.Store, now time.Time, bound time.Duration) int {
+	if store == nil {
+		return 0
+	}
+	n, err := store.ReleaseHeldBefore(now.Add(-bound), now)
+	if err != nil {
+		Debug("mesh chat: releasing held usage records failed: %v", err)
+		return 0
+	}
+	if n > 0 {
+		Log("released %d interrupted mesh chat usage record(s)", n)
+	}
+	return n
+}
+
+// startHeldMeshChatSweeper sweeps once now (a reservation a crashed process left
+// behind) and then every interval until ctx ends.
+func startHeldMeshChatSweeper(ctx context.Context, store *usage.Store, bound, interval time.Duration) {
 	if store == nil {
 		return
 	}
-	n, err := store.ReleaseHeld(now)
-	if err != nil {
-		Debug("mesh chat: releasing held usage records failed: %v", err)
-		return
-	}
-	if n > 0 {
-		Log("released %d interrupted mesh chat usage record(s) from a previous run", n)
-	}
+	sweepHeldMeshChat(store, time.Now(), bound)
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-t.C:
+				sweepHeldMeshChat(store, now, bound)
+			}
+		}
+	}()
 }

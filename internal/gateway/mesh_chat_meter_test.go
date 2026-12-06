@@ -2,14 +2,20 @@ package gateway
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/usage"
 )
 
 // fakeMeter records every Begin/End the gateway makes.
@@ -257,7 +263,9 @@ func TestMeshChat_UpstreamFailureIsRecordedAsFailed(t *testing.T) {
 	}
 }
 
-func TestMeshChat_UnknownModelStillYieldsOneRecord(t *testing.T) {
+// A call the node answers locally (no engine, nothing to swap in) writes no row,
+// so a peer cannot grow the usage store with calls that cost nothing.
+func TestMeshChat_UnknownModelWritesNoRecord(t *testing.T) {
 	meter := &fakeMeter{}
 	gw, hits := meteredGateway(t, jsonEngine(""), meter)
 	rec := httptest.NewRecorder()
@@ -265,9 +273,222 @@ func TestMeshChat_UnknownModelStillYieldsOneRecord(t *testing.T) {
 	if rec.Code != http.StatusNotFound || atomic.LoadInt32(hits) != 0 {
 		t.Fatalf("want 404 without engine contact, got %d", rec.Code)
 	}
-	if len(meter.results) != 1 || meter.results[0].Success || meter.results[0].Engine != "" {
-		t.Errorf("a refused-by-resolution call must still be one failed record: %+v", meter.results)
+	if len(meter.calls) != 0 || len(meter.results) != 0 {
+		t.Errorf("a locally refused call must not reserve a record: %+v", meter.calls)
 	}
+}
+
+// A model name past the bound is refused before anything is reserved or stored.
+func TestMeshChat_OversizedModelIsRefusedBeforeReserve(t *testing.T) {
+	meter := &fakeMeter{}
+	gw, hits := meteredGateway(t, jsonEngine(""), meter)
+	big := strings.Repeat("m", maxMeshChatModelLen+1)
+	rec := httptest.NewRecorder()
+	gw.BuildHandler().ServeHTTP(rec, peerChat(`{"model":"`+big+`","messages":[]}`))
+	if rec.Code != http.StatusBadRequest || len(meter.calls) != 0 || atomic.LoadInt32(hits) != 0 {
+		t.Fatalf("oversized model: status %d, reservations %d, engine hits %d", rec.Code, len(meter.calls), atomic.LoadInt32(hits))
+	}
+	// Exactly at the bound is still a valid (if unknown) name: refused as 404, not 400.
+	rec = httptest.NewRecorder()
+	gw.BuildHandler().ServeHTTP(rec, peerChat(`{"model":"`+strings.Repeat("m", maxMeshChatModelLen)+`","messages":[]}`))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("model at the bound: %d", rec.Code)
+	}
+	// A loopback caller is unaffected by the peer bound.
+	req := peerChat(`{"model":"` + big + `","messages":[]}`)
+	req.RemoteAddr = "127.0.0.1:1"
+	rec = httptest.NewRecorder()
+	gw.BuildHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("loopback: %d", rec.Code)
+	}
+}
+
+// An installed-but-stopped engine that WOULD be swapped in uses resources, so
+// that call is reserved before the swap.
+func TestMeshChat_SwapInCallIsReservedBeforeTheSwap(t *testing.T) {
+	meter := &fakeMeter{}
+	var reservedAtSwap int
+	swapper := &fakeModelSwapper{onEnsure: func() { reservedAtSwap = len(meter.calls) }}
+	gw := newChatGatewayWithFallback(
+		func() []ChatUpstream { return nil },
+		func() []ChatUpstream { return []ChatUpstream{{Engine: "vllm", Port: 1, Models: []string{"cold"}}} },
+		swapper)
+	gw.SetMeshResolver(&borrowAuthResolver{id: sameOwnerID()})
+	gw.SetMeshChatMeter(meter)
+	rec := httptest.NewRecorder()
+	gw.BuildHandler().ServeHTTP(rec, peerChat(`{"model":"cold","messages":[]}`))
+	if reservedAtSwap != 1 {
+		t.Fatalf("the swap ran with %d reservation(s); it must run after one", reservedAtSwap)
+	}
+	if len(meter.results) != 1 || meter.results[0].Success {
+		t.Errorf("a warming call is one failed record: %+v", meter.results)
+	}
+}
+
+func TestMeshChat_ZeroUsageObjectIsReportedNotUnknown(t *testing.T) {
+	meter := &fakeMeter{}
+	gw, _ := meteredGateway(t, jsonEngine(`,"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}`), meter)
+	gw.BuildHandler().ServeHTTP(httptest.NewRecorder(), peerChat(chatBody))
+	if len(meter.results) != 1 || !meter.results[0].UsageReported {
+		t.Fatalf("an all-zero usage object is a report of zero, not unknown: %+v", meter.results)
+	}
+}
+
+// Informational 1xx responses are not the call's status.
+func TestMeterWriterIgnoresInformationalResponses(t *testing.T) {
+	rec := &informationalWriter{header: http.Header{}}
+	mw := &meterWriter{ResponseWriter: rec}
+	mw.WriteHeader(http.StatusEarlyHints)
+	mw.Header().Set("Content-Type", "text/event-stream")
+	mw.WriteHeader(http.StatusOK)
+	_, _ = mw.Write([]byte("data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n"))
+	if len(rec.codes) != 2 || rec.codes[0] != 103 || rec.codes[1] != 200 {
+		t.Errorf("1xx must still be forwarded to the caller: %v", rec.codes)
+	}
+	if mw.status != 200 || !mw.sse || !mw.haveUsage || mw.usage.PromptTokens != 2 {
+		t.Fatalf("1xx latched the response: status %d sse %v usage %+v", mw.status, mw.sse, mw.usage)
+	}
+}
+
+// informationalWriter records every status code it is given, including 1xx,
+// which httptest.ResponseRecorder does not model.
+type informationalWriter struct {
+	header http.Header
+	codes  []int
+	body   strings.Builder
+}
+
+func (w *informationalWriter) Header() http.Header { return w.header }
+func (w *informationalWriter) WriteHeader(c int)   { w.codes = append(w.codes, c) }
+func (w *informationalWriter) Write(b []byte) (int, error) {
+	return w.body.Write(b)
+}
+
+func TestMeterWriterFlushReachesTheClient(t *testing.T) {
+	rec := httptest.NewRecorder()
+	mw := &meterWriter{ResponseWriter: rec}
+	mw.Flush()
+	if !rec.Flushed {
+		t.Fatal("Flush was swallowed: streamed chunks would be held back from the caller")
+	}
+}
+
+func TestMeterWriterBoundsWhatItBuffers(t *testing.T) {
+	// Non-streaming: a body past the bound is passed through, not buffered.
+	rec := httptest.NewRecorder()
+	mw := &meterWriter{ResponseWriter: rec}
+	mw.Header().Set("Content-Type", "application/json")
+	chunk := make([]byte, 1<<20)
+	for i := 0; i <= maxMeterJSONBody/len(chunk); i++ {
+		_, _ = mw.Write(chunk)
+	}
+	if !mw.jsonOverrun || mw.jsonBuf.Len() != 0 {
+		t.Errorf("JSON buffer not bounded: overrun=%v len=%d", mw.jsonOverrun, mw.jsonBuf.Len())
+	}
+	if rec.Body.Len() != (maxMeterJSONBody/len(chunk)+1)*len(chunk) {
+		t.Errorf("the response must still reach the caller in full, got %d bytes", rec.Body.Len())
+	}
+
+	// Streaming: one line without a newline past the bound is dropped, not held.
+	rec = httptest.NewRecorder()
+	mw = &meterWriter{ResponseWriter: rec}
+	mw.Header().Set("Content-Type", "text/event-stream")
+	_, _ = mw.Write(make([]byte, maxMeterSSELine+1))
+	if len(mw.line) != 0 {
+		t.Errorf("an oversized SSE line was retained (%d bytes)", len(mw.line))
+	}
+}
+
+// Many peer calls at once through the real handler chain and a real usage store:
+// none may be refused for a database lock, and each yields exactly one record.
+func TestMeshChat_ConcurrentPeerCallsAreAllServedAndRecorded(t *testing.T) {
+	store, err := usage.OpenStore(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	gw, hits := meteredGateway(t, jsonEngine(`,"usage":{"prompt_tokens":1,"completion_tokens":1}`), storeMeter{store})
+
+	const concurrency, rounds = 8, 6
+	var mu sync.Mutex
+	codes := map[int]int{}
+	for r := 0; r < rounds; r++ {
+		var wg sync.WaitGroup
+		for i := 0; i < concurrency; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rec := httptest.NewRecorder()
+				gw.BuildHandler().ServeHTTP(rec, peerChat(chatBody))
+				mu.Lock()
+				codes[rec.Code]++
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+	}
+	total := concurrency * rounds
+	if codes[200] != total {
+		t.Fatalf("concurrent calls were refused: %v", codes)
+	}
+	if got := atomic.LoadInt32(hits); int(got) != total {
+		t.Errorf("engine saw %d requests, want %d", got, total)
+	}
+	recs, err := store.QueryUnsynced(total + 10)
+	if err != nil || len(recs) != total {
+		t.Fatalf("want %d records, got %d (%v)", total, len(recs), err)
+	}
+	for _, r := range recs {
+		if r.Status != "success" || r.CallerStableID != "nodekey:a" || r.TotalTokens != 2 {
+			t.Fatalf("bad record: %+v", r)
+		}
+	}
+}
+
+// storeMeter is a minimal usage.Store-backed MeshChatMeter for the concurrency test.
+type storeMeter struct{ store *usage.Store }
+
+func (m storeMeter) Begin(_ context.Context, c MeshChatCall) (MeshChatSpan, error) {
+	now := time.Now()
+	id, err := randomID()
+	if err != nil {
+		return nil, err
+	}
+	rec := usage.UsageRecord{
+		JobID: id, JobType: "mesh_chat", Model: c.Model, Status: "pending",
+		StartedAt: now, CompletedAt: now,
+		CallerStableID: c.Caller.StableID, CallerOwnerID: c.Caller.OwnerID,
+	}
+	row, err := m.store.Reserve(rec)
+	if err != nil {
+		return nil, err
+	}
+	return storeSpan{m.store, row, rec}, nil
+}
+
+type storeSpan struct {
+	store *usage.Store
+	row   int64
+	rec   usage.UsageRecord
+}
+
+func (s storeSpan) End(r MeshChatResult) error {
+	s.rec.Status = "failed"
+	if r.Success {
+		s.rec.Status = "success"
+	}
+	s.rec.TotalTokens = r.TotalTokens
+	s.rec.CompletedAt = time.Now()
+	return s.store.Finalize(s.row, s.rec)
+}
+
+func randomID() (string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 func TestMeshChat_CompressionRequestIsNotForwardedSoUsageStaysReadable(t *testing.T) {

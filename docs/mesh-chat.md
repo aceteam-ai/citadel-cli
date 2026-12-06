@@ -18,12 +18,22 @@ caller's stable node id and owner id, the model, the engine, token counts taken 
 the engine's own `usage` object (including the last chunk of a stream when the
 engine sends one), duration and outcome. Records go through the usage outbox that
 `citadel work` already drains, exactly once. A response without a usage object is
-recorded with `usage_reported: 0`, so zero tokens is distinguishable from unknown.
+recorded with `usage_reported: 0`; a usage object whose values are all zero is
+recorded as reported (`usage_reported: 1`, zero tokens), so zero is
+distinguishable from unknown.
 
 A call whose usage cannot be recorded is refused with `503 usage_unavailable`
-before the engine is contacted. The record is reserved first and completed after,
-so a crash in between still yields one record (marked interrupted) at the next
-worker start. Calls from the node itself (loopback) are not metered.
+before the engine is contacted. The record is reserved first and completed after.
+If the process dies, or completing the record fails, the worker's periodic sweep
+releases the reservation as an interrupted call (unknown tokens) once it is older
+than 15 minutes, so the call still shows up exactly once. The age bound keeps the
+sweep from releasing a call another process (a concurrent `citadel serve`) is
+still serving.
+
+A call the node answers without touching an engine (an unknown model, nothing to
+swap in) writes no record. A model name longer than 256 bytes is refused before
+anything is stored, and every caller-influenced string in a record is bounded.
+Calls from the node itself (loopback) are not metered.
 
 `citadel serve` writes the same records, but only a running `citadel work` drains
 them to the platform.
@@ -63,7 +73,12 @@ a byte is read. When only the node's own user is listed the socket is owner-only
 connectable by them (0666 in a 0711 directory), so the user id check, not the file
 mode, is the boundary. The default path is under the node config directory, which a
 home directory often keeps other users out of: set `client_socket_path` to a
-location they can traverse.
+location they can traverse. Prefer a dedicated directory used only for the socket
+(the node creates it, one level deep, if it is missing). The node never changes
+the mode of a directory it did not create or that holds other files, such as
+`/run` or a home directory: it uses one that already fits (owned by the node's
+user, not writable by others, traversable by others when another user is listed)
+and otherwise refuses to start and says why.
 
 From the local process:
 
@@ -87,6 +102,15 @@ meters the call against the caller node.
 
 `citadel doctor` has a MESH CHAT section: whether this node serves mesh chat and
 whether the client socket is enabled, for which user ids.
+
+## A known loopback caveat
+
+The gateway treats a loopback source as this node's own process, which is neither
+gated nor metered. The node's exposure relays refuse the node's own gateway port.
+The SOCKS5 egress relay does not when `allow-lan` is on: that setting disables its
+whole destination deny-list, so a same-account peer allowed to use the relay could
+reach the gateway as loopback. Leave `allow-lan` off on a node that serves mesh
+chat. Tracked in #2262.
 
 ## Not covered yet
 

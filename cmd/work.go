@@ -1611,8 +1611,9 @@ func runWork(cmd *cobra.Command, args []string) {
 			defer usageStore.Close()
 			Debug("usage store: %s", usageDBPath)
 			// A reservation left held by a previous process is a mesh call that
-			// may have been served; make it visible before serving anything new.
-			releaseHeldMeshChat(usageStore, time.Now())
+			// may have been served; the sweep makes it visible once it is old
+			// enough that no live process can still own it, and keeps sweeping.
+			startHeldMeshChatSweeper(ctx, usageStore, heldMeshChatBound, heldMeshChatSweepInterval)
 		}
 	}
 

@@ -2028,8 +2028,12 @@ the context after the gate passed (never a header) and a wired
 `gateway.MeshChatMeter`, or it is refused before the engine is contacted.
 `cmd.usageMeshChatMeter` is the production meter: `Begin` reserves the record with
 `usage.Store.Reserve` (a row the syncer skips), `End` finalizes it, and
-`releaseHeldMeshChat` publishes reservations a crashed worker left as interrupted
-calls, so each call is one record. Both gateway entry points must wire it
+`sweepHeldMeshChat` (run at start and periodically by `startHeldMeshChatSweeper`)
+releases reservations older than a bound as interrupted calls, so each call is one
+record and a live `citadel serve` reservation is never released under it. The
+reservation is made only for a call that will reach an engine, after the model
+bound check (`willReachEngine`); `OpenStore` puts its pragmas in the DSN and uses
+one connection, so concurrent calls queue instead of failing with SQLITE_BUSY. Both gateway entry points must wire it
 (`TestEveryChatGatewayWiresTheMeshChatMeter`). Only the usage record is written; a
 signed receipt needs an action the platform agrees to attest and is not guessed.
 The caller side is `internal/meshclient`: `meshclient.Admit` decides which local

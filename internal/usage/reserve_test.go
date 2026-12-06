@@ -2,6 +2,8 @@ package usage
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -115,35 +117,116 @@ func TestReserveDuplicateJobIDIsAnError(t *testing.T) {
 	}
 }
 
-// A crash between Reserve and Finalize must still yield one visible record.
-func TestReleaseHeldPublishesInterruptedCalls(t *testing.T) {
+// A crash between Reserve and Finalize must still yield one visible record, but
+// only once the reservation is older than the bound: a reservation another live
+// process is still serving must not be released under it.
+func TestReleaseHeldBeforeOnlyReleasesStaleReservations(t *testing.T) {
 	store, err := OpenStore(tempDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	if _, err := store.Reserve(reservedRecord("crashed")); err != nil {
-		t.Fatal(err)
-	}
-	n, err := store.ReleaseHeld(time.Now())
-	if err != nil || n != 1 {
-		t.Fatalf("ReleaseHeld = %d, %v; want 1", n, err)
-	}
-	got, _ := store.QueryUnsynced(10)
-	var found bool
-	for _, r := range got {
-		if r.JobID == "crashed" {
-			found = true
-			if r.Status != "failed" || r.ErrorMessage != "interrupted" || r.CallerStableID != "node-stable-1" {
-				t.Errorf("interrupted record malformed: %+v", r)
-			}
+	now := time.Now().UTC().Truncate(time.Second)
+	stale := reservedRecord("crashed")
+	stale.StartedAt, stale.CompletedAt = now.Add(-time.Hour), now.Add(-time.Hour)
+	fresh := reservedRecord("live")
+	fresh.StartedAt, fresh.CompletedAt = now, now
+	for _, r := range []UsageRecord{stale, fresh} {
+		if _, err := store.Reserve(r); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if !found {
-		t.Fatalf("interrupted reservation not released: %+v", got)
+	n, err := store.ReleaseHeldBefore(now.Add(-10*time.Minute), now)
+	if err != nil || n != 1 {
+		t.Fatalf("ReleaseHeldBefore = %d, %v; want 1", n, err)
 	}
-	if n, _ := store.ReleaseHeld(time.Now()); n != 0 {
-		t.Errorf("second ReleaseHeld released %d rows", n)
+	got, _ := store.QueryUnsynced(10)
+	if len(got) != 1 || got[0].JobID != "crashed" {
+		t.Fatalf("only the stale reservation may be released: %+v", got)
+	}
+	if r := got[0]; r.Status != "failed" || r.ErrorMessage != "interrupted" || r.CallerStableID != "node-stable-1" {
+		t.Errorf("interrupted record malformed: %+v", r)
+	}
+	if n, _ := store.ReleaseHeldBefore(now.Add(-10*time.Minute), now); n != 0 {
+		t.Errorf("second release freed %d rows", n)
+	}
+	// The live one can still finish normally.
+	var liveID int64
+	if err := store.db.QueryRow(`SELECT id FROM job_usage WHERE job_id='live'`).Scan(&liveID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Finalize(liveID, fresh); err != nil {
+		t.Errorf("a live reservation was released under its owner: %v", err)
+	}
+}
+
+// Many writers at once, through a pool of connections: every Reserve and
+// Finalize must succeed (busy_timeout applies to every pooled connection), or a
+// served call is refused for a lock that would have cleared in milliseconds.
+func TestConcurrentReserveFinalizeNeverFailsOnLock(t *testing.T) {
+	store, err := OpenStore(tempDBPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const workers, rounds = 16, 5
+	errs := make(chan error, workers*rounds*2)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				r := reservedRecord(fmt.Sprintf("c-%d-%d", w, i))
+				id, err := store.Reserve(r)
+				if err != nil {
+					errs <- fmt.Errorf("reserve: %w", err)
+					continue
+				}
+				if err := store.Finalize(id, r); err != nil {
+					errs <- fmt.Errorf("finalize: %w", err)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	var n int
+	for err := range errs {
+		n++
+		if n <= 3 {
+			t.Error(err)
+		}
+	}
+	if n > 0 {
+		t.Fatalf("%d of %d operations failed", n, workers*rounds*2)
+	}
+	got, _ := store.QueryUnsynced(workers * rounds * 2)
+	if len(got) != workers*rounds {
+		t.Errorf("want %d records, got %d", workers*rounds, len(got))
+	}
+}
+
+// A connection the pool opens later (after the idle one is dropped) must still
+// carry the busy timeout and WAL: the pragmas live in the DSN, not in a one-off
+// Exec that only configured the first connection.
+func TestEveryNewConnectionHasBusyTimeoutAndWAL(t *testing.T) {
+	store, err := OpenStore(tempDBPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.db.SetMaxIdleConns(0) // every statement now opens a fresh connection
+	for i := 0; i < 4; i++ {
+		var bt int
+		if err := store.db.QueryRow("PRAGMA busy_timeout").Scan(&bt); err != nil || bt != 5000 {
+			t.Errorf("connection %d busy_timeout = %d, %v; want 5000", i, bt, err)
+		}
+		var mode string
+		if err := store.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
+			t.Errorf("connection %d journal_mode = %q, %v", i, mode, err)
+		}
 	}
 }
 

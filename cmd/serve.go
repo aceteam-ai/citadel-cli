@@ -226,6 +226,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	} else {
 		serveUsageStore = store
 		defer store.Close()
+		startHeldMeshChatSweeper(ctx, store, heldMeshChatBound, heldMeshChatSweepInterval)
 	}
 	gw.SetMeshChatMeter(newUsageMeshChatMeter(serveUsageStore, nodeName))
 	if dc := getDeviceConfigFromFile(); dc != nil && dc.OrgID != "" && dc.APIBaseURL != "" {

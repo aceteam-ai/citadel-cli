@@ -214,3 +214,96 @@ func TestServeReplacesAStaleSocket(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func modeOf(t *testing.T, p string) os.FileMode {
+	t.Helper()
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Mode().Perm()
+}
+
+func serveBriefly(t *testing.T, path string, allowed []uint32) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, Config{Path: path, AllowedUIDs: allowed, Handler: http.NotFoundHandler()})
+	}()
+	select {
+	case err := <-done:
+		cancel()
+		return err
+	case <-time.After(300 * time.Millisecond):
+		cancel()
+		return <-done
+	}
+}
+
+// A shared directory (here: one holding other files, like /run or a home dir)
+// must never have its mode changed by serving a socket in it.
+func TestServeNeverChangesAnExistingSharedDirectoryMode(t *testing.T) {
+	own := uint32(os.Getuid())
+	for name, allowed := range map[string][]uint32{
+		"owner only":        {own},
+		"another user too":  {own, own + 5},
+		"only another user": {own + 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := shortDir(t)
+			if err := os.WriteFile(filepath.Join(dir, "unrelated"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := serveBriefly(t, filepath.Join(dir, "c.sock"), allowed); err != nil {
+				t.Fatalf("a shared 0755 directory already fits and must be usable: %v", err)
+			}
+			if got := modeOf(t, dir); got != 0o755 {
+				t.Fatalf("shared directory mode changed to %o", got)
+			}
+		})
+	}
+}
+
+func TestServeRefusesASharedDirectoryOthersCannotTraverseWithoutChangingIt(t *testing.T) {
+	own := uint32(os.Getuid())
+	dir := shortDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "unrelated"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := serveBriefly(t, filepath.Join(dir, "c.sock"), []uint32{own + 5})
+	if !errors.Is(err, ErrSocketUnsafe) || !strings.Contains(err.Error(), "dedicated") {
+		t.Fatalf("want a clear refusal naming a dedicated directory, got %v", err)
+	}
+	if got := modeOf(t, dir); got != 0o700 {
+		t.Fatalf("refused directory mode changed to %o", got)
+	}
+}
+
+// A directory used only for the socket (left by an earlier start) may be
+// re-moded when the allowlist changes.
+func TestServeAdjustsADedicatedSocketDirectory(t *testing.T) {
+	own := uint32(os.Getuid())
+	dir := shortDir(t)
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := serveBriefly(t, filepath.Join(dir, "c.sock"), []uint32{own}); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, dir); got != 0o700 {
+		t.Errorf("dedicated dir for owner-only: %o", got)
+	}
+	if err := serveBriefly(t, filepath.Join(dir, "c.sock"), []uint32{own, own + 5}); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, dir); got != 0o711 {
+		t.Errorf("dedicated dir for another user: %o", got)
+	}
+}

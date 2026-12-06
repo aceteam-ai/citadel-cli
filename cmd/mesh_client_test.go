@@ -65,7 +65,7 @@ func TestMeshChatGatewayHintSeparatesNoGatewayFromUnverifiedPeer(t *testing.T) {
 }
 
 func TestPlanMeshChatSocketIsDenyByDefault(t *testing.T) {
-	dir := t.TempDir()
+	dir := trustedCfgDir(t)
 	if p := planMeshChatSocket(dir, true); p.Enabled || p.Reason != "" {
 		t.Errorf("no config must mean disabled and unremarkable: %+v", p)
 	}
@@ -85,13 +85,13 @@ func TestPlanMeshChatSocketIsDenyByDefault(t *testing.T) {
 	if p := planMeshChatSocket(dir, false); p.Enabled || !strings.Contains(p.Reason, "Linux") {
 		t.Errorf("unsupported OS must refuse with a reason: %+v", p)
 	}
-	if got := planMeshChatSocket(t.TempDir(), true).Path; !strings.HasSuffix(got, filepath.Join("mesh-chat", "client.sock")) {
+	if got := planMeshChatSocket(trustedCfgDir(t), true).Path; !strings.HasSuffix(got, filepath.Join("mesh-chat", "client.sock")) {
 		t.Errorf("default path %q", got)
 	}
 }
 
 func TestPlanMeshChatSocketRefusesAnAllowlistOthersCanEdit(t *testing.T) {
-	dir := t.TempDir()
+	dir := trustedCfgDir(t)
 	p := filepath.Join(dir, "mesh-chat.yaml")
 	if err := os.WriteFile(p, []byte("client_socket_uids: [4242]\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -208,11 +208,21 @@ func TestMeshChatLocalThroughTheClientSocket(t *testing.T) {
 }
 
 func TestStartMeshChatClientSocketDoesNothingWithoutAnAllowlist(t *testing.T) {
-	dir := t.TempDir()
+	dir := trustedCfgDir(t)
 	if done := startMeshChatClientSocket(context.Background(), dir, http.NotFoundHandler(), func(string, ...any) {}); done != nil {
 		t.Fatal("started a socket with no allowlist")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "mesh-chat")); !os.IsNotExist(err) {
 		t.Errorf("created the socket directory with no allowlist: %v", err)
 	}
+}
+
+// trustedCfgDir is a temp config dir only this user can write, whatever the umask.
+func trustedCfgDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

@@ -117,23 +117,32 @@ type Store struct {
 
 // OpenStore opens (or creates) the usage database at dbPath and runs migrations.
 func OpenStore(dbPath string) (*Store, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	// Connection-level pragmas MUST ride in the DSN: database/sql pools
+	// connections, and a PRAGMA run with db.Exec only configures whichever
+	// connection happened to serve it. busy_timeout in particular has to be on
+	// every connection, or two overlapping writers make the second one fail
+	// immediately with SQLITE_BUSY instead of waiting for the lock. `citadel work`
+	// holds this DB open (WAL) while a separate `citadel rag index` or `citadel
+	// serve` process writes to it, and every served mesh call now writes a record
+	// from its own request goroutine. journal_mode=WAL is a
+	// property of the database file but is set per connection here too, so a fresh
+	// pooled connection never reopens in rollback-journal mode.
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		return nil, fmt.Errorf("open usage db: %w", err)
 	}
 
-	// Enable WAL mode for concurrent reads during sync
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+	// One connection: every writer in this process queues in Go instead of racing
+	// for SQLite's single write lock, so concurrent served calls cannot fail each
+	// other with SQLITE_BUSY. busy_timeout (above) still covers other processes.
+	// Nothing here holds a result set open while issuing another statement.
+	db.SetMaxOpenConns(1)
+
+	// Fail now if the file cannot be opened or WAL cannot be enabled.
+	var mode string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("enable WAL: %w", err)
-	}
-
-	// `citadel work` holds this DB open (WAL) while a separate `citadel rag index`
-	// process inserts a local_cli record; a busy_timeout lets that insert wait for
-	// the writer lock instead of failing with SQLITE_BUSY (aceteam#10876 C7).
-	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("set busy_timeout: %w", err)
 	}
 
 	// Create the table at the current version (no-op if it already exists), then
@@ -264,17 +273,19 @@ func (s *Store) Finalize(id int64, r UsageRecord) error {
 	return nil
 }
 
-// ReleaseHeld releases every held reservation to the outbox as a failed,
-// interrupted call, stamping completedAt. A held row after a restart means the
-// process died between Reserve and Finalize; the call may have been served, so
-// the platform must still see it (with unknown tokens) rather than lose it. Call
-// it once at startup, before anything can Reserve. Returns the number released.
-func (s *Store) ReleaseHeld(completedAt time.Time) (int, error) {
+// ReleaseHeldBefore releases held reservations that started before cutoff to the
+// outbox as failed, interrupted calls, stamping completedAt. A reservation that
+// is still held long after any call could still be running means the process
+// that owned it died, or its Finalize failed; the call may have been served, so
+// the platform must still see it (with unknown tokens) rather than lose it. The
+// cutoff keeps a reservation another live process (a concurrent `citadel serve`)
+// is still serving from being released under it. Returns the number released.
+func (s *Store) ReleaseHeldBefore(cutoff, completedAt time.Time) (int, error) {
 	res, err := s.db.Exec(`
 		UPDATE job_usage SET
 			status = 'failed', error_message = 'interrupted', completed_at = ?, synced = ?
-		WHERE synced = ?`,
-		completedAt.UTC().Format(time.RFC3339), syncedNo, syncedHeld)
+		WHERE synced = ? AND started_at < ?`,
+		completedAt.UTC().Format(time.RFC3339), syncedNo, syncedHeld, cutoff.UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, fmt.Errorf("release held usage records: %w", err)
 	}

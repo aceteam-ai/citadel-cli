@@ -81,25 +81,67 @@ func (l *admitListener) Accept() (net.Conn, error) {
 	}
 }
 
-func checkSocketDir(dir string, mode os.FileMode) error {
-	if err := os.Mkdir(dir, mode); err != nil && !os.IsExist(err) {
+// checkSocketDir makes sure the socket's directory exists and is usable by the
+// admitted users, and never changes a directory this call did not create.
+//
+//   - Missing: created (one level) with the intended mode.
+//   - Existing and dedicated (empty, or holding only the socket itself): it is
+//     this feature's own directory from an earlier start, so its mode may be
+//     brought to the intended one.
+//   - Existing and anything else (for example /run or a home directory): left
+//     exactly as it is. It must already be owned by this user, not writable by
+//     others, and, when another user must reach the socket, traversable by
+//     others; otherwise the start is refused with a message saying so. Putting
+//     the socket in a shared directory is allowed only if it already fits.
+func checkSocketDir(dir, sockName string, mode os.FileMode, needOthers bool) error {
+	created := false
+	if err := os.Mkdir(dir, mode); err == nil {
+		created = true
+	} else if !os.IsExist(err) {
 		return fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
 	}
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() {
-		return ErrSocketUnsafe
+		return fmt.Errorf("%w: %s is not a directory", ErrSocketUnsafe, dir)
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() || info.Mode().Perm()&0o022 != 0 {
-		return ErrSocketUnsafe
+	if !ok || int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("%w: %s is not owned by the user running the node", ErrSocketUnsafe, dir)
 	}
-	// The directory is ours and not writable by others, so its mode is ours to set.
-	if info.Mode().Perm() != mode {
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%w: %s is writable by other users", ErrSocketUnsafe, dir)
+	}
+	if created {
+		// Mkdir honors the umask; set the exact mode on the directory we made.
 		if err := os.Chmod(dir, mode); err != nil {
 			return fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
 		}
+		return nil
+	}
+	if info.Mode().Perm() != mode && dedicatedSocketDir(dir, sockName) {
+		if err := os.Chmod(dir, mode); err != nil {
+			return fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
+		}
+		return nil
+	}
+	if needOthers && info.Mode().Perm()&0o001 == 0 {
+		return fmt.Errorf("%w: %s (mode %o) cannot be traversed by the other admitted users, and it is not a dedicated socket directory so its mode is left alone; use a directory used only for the socket", ErrSocketUnsafe, dir, info.Mode().Perm())
 	}
 	return nil
+}
+
+// dedicatedSocketDir reports whether dir holds nothing but (possibly) the socket.
+func dedicatedSocketDir(dir, sockName string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Name() != sockName {
+			return false
+		}
+	}
+	return true
 }
 
 // Serve listens on cfg.Path and serves cfg.Handler until ctx ends, admitting only
@@ -117,7 +159,13 @@ func Serve(ctx context.Context, cfg Config) error {
 		logf = func(string, ...any) {}
 	}
 	dirMode, sockMode := SocketModes(cfg.AllowedUIDs, uint32(os.Getuid()))
-	if err := checkSocketDir(filepath.Dir(cfg.Path), dirMode); err != nil {
+	needOthers := false
+	for _, u := range cfg.AllowedUIDs {
+		if u != uint32(os.Getuid()) {
+			needOthers = true
+		}
+	}
+	if err := checkSocketDir(filepath.Dir(cfg.Path), filepath.Base(cfg.Path), dirMode, needOthers); err != nil {
 		return err
 	}
 	if st, err := os.Lstat(cfg.Path); err == nil {
@@ -132,11 +180,10 @@ func Serve(ctx context.Context, cfg Config) error {
 		return ErrSocketUnsafe
 	}
 
-	// Create the socket under a restrictive umask so there is no window in which
-	// it is more reachable than intended, then set its final mode.
-	old := syscall.Umask(0o177)
+	// No umask juggling (it is process-wide): the socket is chmodded right after
+	// it is created, before the accept loop starts, and admission is by peer uid
+	// at accept, so a connection made in that instant is still checked.
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: cfg.Path, Net: "unix"})
-	syscall.Umask(old)
 	if err != nil {
 		return fmt.Errorf("mesh chat client socket: listen: %w", err)
 	}

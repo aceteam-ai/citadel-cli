@@ -35,7 +35,7 @@ const meshChatFile = "mesh-chat.yaml"
 // ErrMeshChatConfigUntrusted is returned when mesh-chat.yaml could be edited by a
 // user other than the node's own, which would let that user grant themselves
 // access to the client socket.
-var ErrMeshChatConfigUntrusted = errors.New("mesh-chat.yaml is writable by another user or owned by one; refusing to trust it")
+var ErrMeshChatConfigUntrusted = errors.New("mesh-chat.yaml (or its directory) is writable by another user or owned by one; refusing to trust it")
 
 // DefaultMeshChat is the fail-closed default: no socket, nobody admitted.
 func DefaultMeshChat() *MeshChat { return &MeshChat{} }
@@ -54,6 +54,11 @@ func LoadMeshChat(configDir string) (*MeshChat, error) {
 		return DefaultMeshChat(), fmt.Errorf("stat %s: %w", meshChatFile, err)
 	}
 	if !info.Mode().IsRegular() || !meshChatFileTrusted(info) {
+		return DefaultMeshChat(), ErrMeshChatConfigUntrusted
+	}
+	// Someone who can write the directory can replace the file between the
+	// checks above and the read below, so the directory must be ours too.
+	if dirInfo, err := os.Stat(configDir); err != nil || !meshChatDirTrusted(dirInfo) {
 		return DefaultMeshChat(), ErrMeshChatConfigUntrusted
 	}
 	data, err := os.ReadFile(path)

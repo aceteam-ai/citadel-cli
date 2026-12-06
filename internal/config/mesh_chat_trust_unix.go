@@ -19,3 +19,10 @@ func meshChatFileTrusted(info os.FileInfo) bool {
 	}
 	return int(st.Uid) == os.Getuid() || st.Uid == 0
 }
+
+// meshChatDirTrusted reports whether only this user (or root) can add, remove or
+// rename entries in the directory: no group/other write bit and an owner that is
+// this user or root.
+func meshChatDirTrusted(info os.FileInfo) bool {
+	return meshChatFileTrusted(info)
+}
