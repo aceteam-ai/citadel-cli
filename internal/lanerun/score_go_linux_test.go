@@ -134,6 +134,7 @@ func newGoScoreFx(t *testing.T) *goScoreFx {
 	fx.deps = ScoreDeps{
 		Launcher: fx.rec, SearchPath: os.Getenv("PATH"), GitBinary: gitPath, WorkRoot: t.TempDir(),
 		GoBuildCache: sharedGoCache, EUID: func() int { return 1000 },
+		Diagnose: func(s string) { t.Log("setup failed: " + s) },
 	}
 	fx.spec = &TaskSpec{
 		Version: 1, Base: repo.base, IssueText: "Add returns the wrong value.", Targets: []string{"."},

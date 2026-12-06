@@ -3,12 +3,12 @@ package lanerun
 import (
 	"context"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,8 +31,62 @@ type ScoreDeps struct {
 	// empty directory inside the per-score directory.
 	GoModCache, GoBuildCache, UVCache string
 
+	// Diagnose, when set, receives a bounded, redacted tail of the stderr of a
+	// setup command that failed, so an operator can tell why. It is never part of
+	// a record.
+	Diagnose func(string)
+
 	EUID     func() int
 	WallUnit time.Duration // one profile wall second; default one second
+}
+
+// Closed codes for why a setup command failed.
+const (
+	SetupBinaryUnavailable = "binary_unavailable"
+	SetupStartFailed       = "start_failed"
+	SetupTimedOut          = "timed_out"
+	SetupSignaled          = "signaled"
+	SetupExitNonzero       = "exit_nonzero"
+)
+
+const diagTailSize = 2048
+
+// stderrTail keeps the last diagTailSize bytes written to it.
+type stderrTail struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *stderrTail) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > diagTailSize {
+		b.buf = append([]byte(nil), b.buf[len(b.buf)-diagTailSize:]...)
+	}
+	return len(p), nil
+}
+
+func (b *stderrTail) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+// redactTail makes a stderr tail safe to print: host details and the stand-in
+// literals are replaced and anything that is not printable text is dropped.
+func redactTail(literals []string, tail string) string {
+	for _, lit := range literals {
+		if len(lit) >= 3 {
+			tail = strings.ReplaceAll(tail, lit, "(redacted)")
+		}
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r < 0x7f) {
+			return r
+		}
+		return '?'
+	}, tail)
 }
 
 // cmdResult is how one command ended.
@@ -42,6 +96,9 @@ type cmdResult struct {
 	Truncated   bool
 	TimedOut    bool
 	StartFailed bool
+	// NoBinary: the program was not found or is not trustworthy.
+	NoBinary bool
+	Stderr   string
 }
 
 // testRun is one test command's parsed result.
@@ -277,12 +334,13 @@ func (s *scorer) env() []string {
 func (s *scorer) exec(ctx context.Context, dir string, argv []string) cmdResult {
 	bin, ok := resolveBinary(argv[0], s.searchPath)
 	if !ok {
-		return cmdResult{StartFailed: true}
+		return cmdResult{StartFailed: true, NoBinary: true}
 	}
 	out := &boundedBuffer{limit: s.p.Caps.MaxLogBytes}
+	errTail := &stderrTail{}
 	cctx, cancel := context.WithTimeout(ctx, s.wall)
 	defer cancel()
-	proc, err := s.launcher.Start(Spec{Path: bin, Args: argv[1:], Env: s.env(), Dir: dir, Stdout: out, Stderr: io.Discard})
+	proc, err := s.launcher.Start(Spec{Path: bin, Args: argv[1:], Env: s.env(), Dir: dir, Stdout: out, Stderr: errTail})
 	if err != nil {
 		return cmdResult{StartFailed: true}
 	}
@@ -310,14 +368,32 @@ func (s *scorer) exec(ctx context.Context, dir string, argv []string) cmdResult 
 		res.StartFailed = true
 	}
 	res.Out, res.Truncated = out.b, out.truncated
+	res.Stderr = errTail.String()
 	return res
 }
 
 // setup builds the toolchain's environment from the lock file as it is at the
 // base. It runs in a pristine base checkout, before any patch exists.
-func (s *scorer) setup(ctx context.Context, ws *workspace) bool {
+// It returns "" on success and a closed failure code otherwise.
+func (s *scorer) setup(ctx context.Context, ws *workspace) string {
 	r := s.exec(ctx, ws.work, buildSetup(s.tc, s.p.Repo.Offline))
-	return !r.StartFailed && !r.TimedOut && r.Exit.Code == 0 && !r.Exit.Signaled
+	code := ""
+	switch {
+	case r.NoBinary:
+		code = SetupBinaryUnavailable
+	case r.StartFailed:
+		code = SetupStartFailed
+	case r.TimedOut:
+		code = SetupTimedOut
+	case r.Exit.Signaled:
+		code = SetupSignaled
+	case r.Exit.Code != 0:
+		code = SetupExitNonzero
+	}
+	if code != "" && s.d.Diagnose != nil {
+		s.d.Diagnose(code + ": " + redactTail(s.literals, r.Stderr))
+	}
+	return code
 }
 
 // runTests runs the row's test command over targets in the checkout and parses

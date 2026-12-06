@@ -58,7 +58,9 @@ type ScoreRecord struct {
 	// LockSHA256 are the base lock files the environment was built from.
 	LockSHA256 map[string]string `json:"lock_sha256"`
 	SetupOK    bool              `json:"setup_ok"`
-	Targets    []string          `json:"targets"`
+	// SetupFailure is a closed code for why the environment could not be built.
+	SetupFailure string   `json:"setup_failure,omitempty"`
+	Targets      []string `json:"targets"`
 
 	BuildOK      *bool       `json:"build_ok,omitempty"`
 	TestsOK      *bool       `json:"tests_ok,omitempty"`
@@ -164,7 +166,8 @@ func Score(ctx context.Context, d ScoreDeps, p Profile, in ScoreInput) (*ScoreRe
 	s.readBaseLocks(baseWS)
 	s.meta = s.ad.meta(baseWS.work)
 	rec.LockSHA256 = s.lockHashes()
-	rec.SetupOK = s.setup(ctx, baseWS)
+	rec.SetupFailure = s.setup(ctx, baseWS)
+	rec.SetupOK = rec.SetupFailure == ""
 
 	candWS, err := s.newState(ctx)
 	if err != nil {
@@ -466,6 +469,7 @@ type ValidateResult struct {
 	SchemaVersion int               `json:"schema_version"`
 	Valid         bool              `json:"valid"`
 	Findings      []ValidateFinding `json:"findings"`
+	SetupFailure  string            `json:"setup_failure,omitempty"`
 	Runs          int               `json:"runs"`
 	Toolchain     string            `json:"toolchain"`
 	ProfileDigest string            `json:"profile_digest"`
@@ -509,7 +513,8 @@ func ValidateTask(ctx context.Context, d ScoreDeps, p Profile, spec *TaskSpec, b
 	}
 	s.readBaseLocks(baseWS)
 	s.meta = s.ad.meta(baseWS.work)
-	if !s.setup(ctx, baseWS) {
+	if code := s.setup(ctx, baseWS); code != "" {
+		res.SetupFailure = code
 		return reject(VSetupFailed, ""), ctxOr(ctx)
 	}
 
