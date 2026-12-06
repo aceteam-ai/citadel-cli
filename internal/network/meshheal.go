@@ -10,9 +10,12 @@ package network
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
+	"tailscale.com/client/local"
 	"tailscale.com/ipn/ipnstate"
 )
 
@@ -45,9 +48,10 @@ type MeshHealerConfig struct {
 	PlatformHealthy func(ctx context.Context) bool
 
 	// Reauth fetches a fresh authkey from the platform. It is called only if
-	// Redial returned an error AND a subsequent status reports NeedsLogin or
-	// an expired key. It is never used on the ordinary stale-session path.
-	// Nil disables the credential fallback.
+	// Redial returned an error that is not an access-denied error AND a
+	// subsequent status reports NeedsLogin or an expired key. It is called at
+	// most once per unhealthy streak, and never on the ordinary stale-session
+	// path. Nil disables the credential fallback.
 	Reauth func(ctx context.Context) (string, error)
 
 	// Now is the clock used for the marker and backoff. Nil means time.Now.
@@ -78,6 +82,11 @@ type MeshHealer struct {
 	lastMapUpdate time.Time
 	retryInterval time.Duration
 	lastAttempt   time.Time
+
+	// mintedThisStreak is set once Reauth has been asked for an authkey in
+	// the current unhealthy streak. Only a healthy sample clears it, so a
+	// Start that keeps failing cannot leave a trail of unused authkeys.
+	mintedThisStreak bool
 
 	// Counters are test/diagnostic only.
 	redials int
@@ -147,6 +156,7 @@ func (h *MeshHealer) Tick(ctx context.Context) {
 		h.lastMapUpdate = now
 		h.retryInterval = 0
 		h.lastAttempt = time.Time{}
+		h.mintedThisStreak = false
 	} else if h.unhealthyFrom.IsZero() {
 		h.unhealthyFrom = now
 	}
@@ -184,6 +194,11 @@ func (h *MeshHealer) status(ctx context.Context) (*ipnstate.Status, error) {
 // fresh authkey. LocalBackend.Start does not error on NeedsLogin; it parks the
 // backend there, so the status must be checked after Redial rather than
 // inferred from its error.
+//
+// Two limits keep the fallback from minting keys that can never be used: at
+// most one authkey per unhealthy streak, and none when Redial was refused for
+// lack of permission (for example a read-only LocalAPI connection), since
+// Reauth goes through the same Start call and would be refused too.
 func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstate.Status, beforeErr error) {
 	if h.cfg.Backend == nil || h.unhealthyFrom.IsZero() {
 		return
@@ -211,7 +226,15 @@ func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstat
 		if status == nil {
 			status, statusErr = before, beforeErr
 		}
-		if h.cfg.Reauth != nil && meshNeedsCredential(status, statusErr, now) {
+		switch {
+		case h.cfg.Reauth == nil:
+			// Credential fallback disabled.
+		case meshRedialAccessDenied(err):
+			h.logf("mesh healer: redial was refused for lack of permission; not fetching an authkey")
+		case h.mintedThisStreak:
+			// One authkey per unhealthy streak; wait for a healthy sample.
+		case meshNeedsCredential(status, statusErr, now):
+			h.mintedThisStreak = true
 			key, fetchErr := h.cfg.Reauth(ctx)
 			if fetchErr != nil {
 				h.logf("mesh healer: fetch fresh authkey: %v", fetchErr)
@@ -266,4 +289,13 @@ func meshNeedsCredential(status *ipnstate.Status, err error, now time.Time) bool
 		}
 	}
 	return false
+}
+
+// meshRedialAccessDenied reports whether Redial was refused for lack of
+// permission: a LocalAPI 403 (for example a read-only connection to a daemon
+// this process does not operate) or an OS permission error on its socket.
+// Reauth would be refused the same way, so no authkey may be fetched. This
+// check can only withhold a credential, never cause one to be fetched.
+func meshRedialAccessDenied(err error) bool {
+	return local.IsAccessDeniedError(err) || errors.Is(err, os.ErrPermission)
 }

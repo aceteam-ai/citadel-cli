@@ -1437,8 +1437,9 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	// Start the mesh-session healer (issue #1497). It records the worker's
 	// control/map state for `citadel status` and re-dials a session that stays
-	// unhealthy past the stale window, with the platform API as a gate.
-	startMeshHealer(ctx, deviceConfig, workerState, useAPIMode)
+	// unhealthy past the stale window, with the platform API as a gate. Only
+	// the worker holding the single-instance lock runs it.
+	startMeshHealer(ctx, deviceConfig, workerState, useAPIMode, workerLockHeld)
 
 	// Default consumer group to node identity when --group is not explicitly set.
 	workGroup = resolveConsumerGroup(workGroup, headscaleNodeID, nodeName)

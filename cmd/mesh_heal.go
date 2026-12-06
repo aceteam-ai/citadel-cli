@@ -11,50 +11,75 @@ import (
 )
 
 // startMeshHealer starts the background control/map-session healer for the
-// worker's live network server. It no-ops when there is no global server.
-//
-// Platform health is taken from the worker's own API observations: the healer
-// may only re-dial or re-auth while the platform API is actually healthy. In
-// direct-Redis mode there is no platform API to gate on, so the gate is open.
-func startMeshHealer(ctx context.Context, deviceConfig *DeviceConfig, state *worker.WorkerState, apiMode bool) {
+// worker's live network server and returns it. It returns nil, starting
+// nothing, when this worker does not hold the single-instance lock (a second
+// worker must not redial or reauth the same node) or when there is no global
+// server.
+func startMeshHealer(ctx context.Context, deviceConfig *DeviceConfig, state *worker.WorkerState, apiMode, lockHeld bool) *network.MeshHealer {
+	if !lockHeld {
+		Debug("mesh healer disabled (single-instance lock not held)")
+		return nil
+	}
 	server := network.Global()
 	if server == nil {
-		return
+		return nil
 	}
 
-	apiBaseURL, token := "", ""
-	if deviceConfig != nil {
-		apiBaseURL = deviceConfig.APIBaseURL
-		token = deviceConfig.DeviceAPIToken
+	cfg := meshHealerConfig(deviceConfig, state, apiMode, meshHealerKeyMintAllowed(), time.Now)
+	cfg.Dir = network.GetNodeConfigDir()
+	cfg.Backend = server
+	cfg.Logf = func(format string, args ...any) { Log(format, args...) }
+	return network.StartMeshHealer(ctx, cfg)
+}
+
+// meshHealerKeyMintAllowed applies the key renewer's operator opt-outs
+// (--no-key-renew, or a non-positive CITADEL_KEY_RENEW_INTERVAL) to the
+// healer's authkey fallback. Redial stays on either way.
+func meshHealerKeyMintAllowed() bool {
+	if workNoKeyRenew {
+		return false
 	}
+	_, enabled := keyRenewIntervalFromEnv()
+	return enabled
+}
+
+// meshHealerConfig builds the healer's platform gate and credential fallback.
+//
+// In API mode the healer may only re-dial or re-auth while the worker's own
+// platform API observations are healthy, and the authkey fallback is armed
+// only when a device token exists and the operator has not opted out of key
+// minting. In direct-Redis mode there is no platform API health to gate on,
+// so the gate is open for Redial, and the authkey fallback is off: it would
+// call the platform API with nothing showing that API is healthy.
+func meshHealerConfig(deviceConfig *DeviceConfig, state *worker.WorkerState, apiMode, allowKeyMint bool, now func() time.Time) network.MeshHealerConfig {
+	cfg := network.MeshHealerConfig{
+		PlatformHealthy: func(context.Context) bool { return true },
+	}
+	if !apiMode {
+		return cfg
+	}
+	cfg.PlatformHealthy = func(context.Context) bool {
+		if state == nil {
+			return false
+		}
+		return meshPlatformHealthy(state.Snapshot(), apiMode, now())
+	}
+
+	if !allowKeyMint || deviceConfig == nil || deviceConfig.DeviceAPIToken == "" {
+		return cfg
+	}
+	token := deviceConfig.DeviceAPIToken
+	apiBaseURL := deviceConfig.APIBaseURL
 	if apiBaseURL == "" {
 		apiBaseURL = authServiceURL
 	}
-
-	var reauth func(context.Context) (string, error)
-	if token != "" && apiBaseURL != "" {
-		reauth = func(fetchCtx context.Context) (string, error) {
-			return network.FetchFreshAuthkey(fetchCtx, apiBaseURL, token)
-		}
+	if apiBaseURL == "" {
+		return cfg
 	}
-
-	platformHealthy := func(context.Context) bool { return true }
-	if apiMode {
-		platformHealthy = func(context.Context) bool {
-			if state == nil {
-				return false
-			}
-			return meshPlatformHealthy(state.Snapshot(), apiMode, time.Now())
-		}
+	cfg.Reauth = func(fetchCtx context.Context) (string, error) {
+		return network.FetchFreshAuthkey(fetchCtx, apiBaseURL, token)
 	}
-
-	network.StartMeshHealer(ctx, network.MeshHealerConfig{
-		Dir:             network.GetNodeConfigDir(),
-		Backend:         server,
-		PlatformHealthy: platformHealthy,
-		Reauth:          reauth,
-		Logf:            func(format string, args ...any) { Log(format, args...) },
-	})
+	return cfg
 }
 
 // meshPlatformHealthy is the healer's platform gate. In direct-Redis mode

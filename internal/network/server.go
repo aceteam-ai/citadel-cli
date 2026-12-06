@@ -64,6 +64,11 @@ type NetworkServer struct {
 
 	mu        sync.RWMutex
 	connected bool
+
+	// startMu serializes Redial and Reauth. Both end in the backend's Start,
+	// and concurrent Start calls race: the loser can shut down the control
+	// client the winner just started, discarding a freshly applied authkey.
+	startMu sync.Mutex
 }
 
 // Mode reports which transport this server ended up on. Commands print it so
@@ -600,6 +605,8 @@ func (s *NetworkServer) Redial(ctx context.Context) error {
 	if s.backend == nil {
 		return fmt.Errorf("not connected to network")
 	}
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
 	return s.backend.Redial(ctx)
 }
 
@@ -612,6 +619,8 @@ func (s *NetworkServer) Reauth(ctx context.Context, authKey string) error {
 	if s.backend == nil {
 		return fmt.Errorf("not connected to network")
 	}
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
 	return s.backend.Reauth(ctx, authKey)
 }
 

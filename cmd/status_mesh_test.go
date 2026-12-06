@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/platformhttp"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
@@ -204,5 +206,114 @@ func TestMeshPlatformHealthy(t *testing.T) {
 				t.Fatalf("meshPlatformHealthy = %t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMeshHealerConfigPlatformGateWiring(t *testing.T) {
+	base := time.Date(2026, 10, 27, 21, 0, 0, 0, time.UTC)
+	now := base
+	clock := func() time.Time { return now }
+	ctx := context.Background()
+
+	if !meshHealerConfig(nil, nil, false, true, clock).PlatformHealthy(ctx) {
+		t.Fatal("direct mode: gate closed, want open")
+	}
+	if meshHealerConfig(nil, nil, true, true, clock).PlatformHealthy(ctx) {
+		t.Fatal("API mode with no worker state: gate open, want closed")
+	}
+
+	state := worker.NewWorkerState()
+	gate := meshHealerConfig(nil, state, true, true, clock).PlatformHealthy
+	if gate(ctx) {
+		t.Fatal("API mode with no platform success yet: gate open, want closed")
+	}
+	state.ObservePlatform(platformhttp.Observation{At: base.Add(-10 * time.Second), Outcome: platformhttp.HTTPHealthy, Status: 200})
+	if !gate(ctx) {
+		t.Fatal("API mode with a recent platform success: gate closed, want open")
+	}
+	now = base.Add(51 * time.Second) // last success is now 61 s old
+	if gate(ctx) {
+		t.Fatal("API mode with a stale platform success: gate open, want closed")
+	}
+}
+
+func TestMeshHealerConfigCredentialFallback(t *testing.T) {
+	withToken := &DeviceConfig{DeviceAPIToken: "fixture-device-token", APIBaseURL: "https://platform.example"}
+	cases := []struct {
+		name         string
+		device       *DeviceConfig
+		apiMode      bool
+		allowKeyMint bool
+		wantReauth   bool
+	}{
+		{"API mode with token", withToken, true, true, true},
+		{"key minting opted out", withToken, true, false, false},
+		{"direct mode with token", withToken, false, true, false},
+		{"no device token", &DeviceConfig{APIBaseURL: "https://platform.example"}, true, true, false},
+		{"no device config", nil, true, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := meshHealerConfig(tc.device, worker.NewWorkerState(), tc.apiMode, tc.allowKeyMint, time.Now)
+			if got := cfg.Reauth != nil; got != tc.wantReauth {
+				t.Fatalf("authkey fallback armed = %t, want %t", got, tc.wantReauth)
+			}
+		})
+	}
+}
+
+func TestMeshHealerKeyMintAllowed(t *testing.T) {
+	prev := workNoKeyRenew
+	t.Cleanup(func() { workNoKeyRenew = prev })
+
+	workNoKeyRenew = false
+	t.Setenv(keyRenewEnvInterval, "")
+	if !meshHealerKeyMintAllowed() {
+		t.Fatal("default: key minting disallowed, want allowed")
+	}
+
+	workNoKeyRenew = true
+	if meshHealerKeyMintAllowed() {
+		t.Fatal("--no-key-renew: key minting allowed, want disallowed")
+	}
+
+	workNoKeyRenew = false
+	t.Setenv(keyRenewEnvInterval, "0")
+	if meshHealerKeyMintAllowed() {
+		t.Fatalf("%s=0: key minting allowed, want disallowed", keyRenewEnvInterval)
+	}
+}
+
+func TestStartMeshHealerRequiresSingleInstanceLock(t *testing.T) {
+	prev := network.Global()
+	t.Cleanup(func() { network.SetGlobal(prev) })
+	network.SetGlobal(&network.NetworkServer{})
+
+	dir := network.GetNodeConfigDir()
+	markerPath := filepath.Join(dir, "mesh_session.json")
+	t.Cleanup(func() { _ = os.Remove(markerPath) })
+
+	_ = os.Remove(markerPath)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if h := startMeshHealer(ctx, nil, nil, false, false); h != nil {
+		t.Fatal("healer started without the single-instance lock")
+	}
+	if network.LoadMeshSessionMarker(dir) != nil {
+		t.Fatal("healer without the single-instance lock wrote a marker")
+	}
+	if h := startMeshHealer(ctx, nil, nil, false, true); h == nil {
+		t.Fatal("healer did not start with the single-instance lock")
+	}
+	// Wait for the first tick's marker so the healer is idle (next tick is a
+	// full check interval away) before the context is cancelled.
+	deadline := time.Now().Add(5 * time.Second)
+	for network.LoadMeshSessionMarker(dir) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("healer with the single-instance lock never wrote a marker")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -3,12 +3,16 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"tailscale.com/client/local"
 	"tailscale.com/ipn/ipnstate"
 )
 
@@ -448,6 +452,142 @@ func TestMeshHealerFallsBackToAuthkeyWhenKeyExpired(t *testing.T) {
 				t.Fatalf("reauth keys = %v", backend.keys)
 			}
 		})
+	}
+}
+
+func expiredKeyStatus() *ipnstate.Status {
+	return &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{Online: false, Expired: true}}
+}
+
+func TestMeshHealerMintsAtMostOneAuthkeyPerUnhealthyStreak(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &fakeMeshBackend{status: expiredKeyStatus(), redialErr: errors.New("control unavailable")}
+	reauthCalls := 0
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Reauth: func(context.Context) (string, error) {
+			reauthCalls++
+			return "hskey-fixture", nil
+		},
+		Now: func() time.Time { return now },
+	})
+
+	// Two hours of 30 s ticks: Redial fails fast on every backoff attempt and
+	// the key stays expired, so every attempt would qualify for a fallback.
+	for i := 0; i < 240; i++ {
+		healer.Tick(context.Background())
+		now = now.Add(MeshHealCheckInterval)
+	}
+	redials, reauths := backend.counts()
+	if redials < 5 {
+		t.Fatalf("redials = %d, want repeated attempts across the streak", redials)
+	}
+	if reauthCalls != 1 || reauths != 1 {
+		t.Fatalf("one unhealthy streak: reauthFetches=%d reauths=%d, want 1/1", reauthCalls, reauths)
+	}
+
+	// A healthy sample ends the streak; a new outage may fetch one more key.
+	backend.setStatus(runningOnlineStatus())
+	healer.Tick(context.Background())
+	backend.setStatus(expiredKeyStatus())
+	for i := 0; i < 240; i++ {
+		now = now.Add(MeshHealCheckInterval)
+		healer.Tick(context.Background())
+	}
+	if _, reauths = backend.counts(); reauthCalls != 2 || reauths != 2 {
+		t.Fatalf("two unhealthy streaks: reauthFetches=%d reauths=%d, want 2/2", reauthCalls, reauths)
+	}
+}
+
+func TestMeshHealerDoesNotMintWhenRedialAccessDenied(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"localapi access denied", fmt.Errorf("start: %w", &local.AccessDeniedError{})},
+		{"socket permission denied", fmt.Errorf("dial local socket: %w", syscall.EACCES)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+			backend := &fakeMeshBackend{status: expiredKeyStatus(), redialErr: tc.err}
+			reauthCalls := 0
+			healer := NewMeshHealer(MeshHealerConfig{
+				Dir:             t.TempDir(),
+				Backend:         backend,
+				PlatformHealthy: func(context.Context) bool { return true },
+				Reauth: func(context.Context) (string, error) {
+					reauthCalls++
+					return "hskey-fixture", nil
+				},
+				Now: func() time.Time { return now },
+			})
+
+			for i := 0; i < 40; i++ {
+				healer.Tick(context.Background())
+				now = now.Add(MeshHealCheckInterval)
+			}
+			redials, reauths := backend.counts()
+			if redials < 1 {
+				t.Fatalf("redials = %d, want >= 1", redials)
+			}
+			if reauthCalls != 0 || reauths != 0 {
+				t.Fatalf("access-denied redial fetched an authkey: reauthFetches=%d reauths=%d", reauthCalls, reauths)
+			}
+		})
+	}
+}
+
+func TestMeshHealerSuccessfulRedialNeverMints(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &fakeMeshBackend{status: runningOfflineStatus()}
+	// Even if the backend reports NeedsLogin right after a successful Redial,
+	// the healer must not fetch an authkey: only a failed Redial may.
+	backend.redialFn = func() {
+		backend.setStatus(&ipnstate.Status{BackendState: "NeedsLogin"})
+	}
+	reauthCalls := 0
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Reauth: func(context.Context) (string, error) {
+			reauthCalls++
+			return "hskey-fixture", nil
+		},
+		Now: func() time.Time { return now },
+	})
+
+	for i := 0; i < 40; i++ {
+		healer.Tick(context.Background())
+		now = now.Add(MeshHealCheckInterval)
+	}
+	redials, reauths := backend.counts()
+	if redials < 1 {
+		t.Fatalf("redials = %d, want >= 1", redials)
+	}
+	if reauthCalls != 0 || reauths != 0 {
+		t.Fatalf("successful redial fetched an authkey: reauthFetches=%d reauths=%d", reauthCalls, reauths)
+	}
+}
+
+func TestRecordMeshSessionObservationFileMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes")
+	}
+	dir := t.TempDir()
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	if err := RecordMeshSessionObservation(dir, MeshSessionMarker{LastCheckAt: now, LastMapUpdateAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(dir, meshSessionMarkerFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o644 {
+		t.Fatalf("marker mode = %o, want 644", got)
 	}
 }
 
