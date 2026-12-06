@@ -2880,6 +2880,24 @@ pins it. `citadel services` and `citadel status` show the effective list or the
 refusal (`extraArgsSummary`). A change only applies at the next start: an
 already-running container is not recreated for an `extra_args` edit.
 
+### llama.cpp engine image pin (citadel-cli#2202, slice of #2171)
+
+Both `llamacpp` compose files (the CUDA one and the shared CPU one) name their
+upstream image by digest, so a node cannot keep serving from an old build that
+lacks a newly released model family. `thirdPartyDigestPinnedComposeFiles` and
+`TestThirdPartyEngineImagesArePinnedByDigest` (`services/image_refs_test.go`)
+own which files are guarded and the accepted ref shape;
+`TestLlamaCppImagesShareOneBuild` keeps the two flavors on one upstream build.
+`darwinVariants` in `services/darwin_variants_test.go` carries the expected
+refs. A bump also needs the two new template hashes in
+`KnownComposeHashes["llamacpp"]` (old ones stay, so an unedited older file is
+refreshed in place); `TestKnownComposeHashesCoverCurrentTemplates` and
+`TestKnownComposeHashesCoverDarwinVariants` fail otherwise. The release operator
+runs `scripts/smoke-llamacpp-image.sh` with a small local GGUF before the
+`VERSION` bump merges; the procedure, current build and how Qwen4 support was
+verified are in `docs/llamacpp-image-pin.md`. Bonsai builds its own image and
+is out of scope.
+
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
 `services.EngineCacheDirs` (`services/caches.go`) is the single source of
@@ -5545,7 +5563,7 @@ Docker Desktop for macOS exposes **no GPU to Linux containers** at all — Metal
 
 Consequence, owned by `services.darwinCapableServices` / `linuxOnlyServices` (`services/embed.go`) plus the build-tagged `services.OllamaCompose`/`LlamacppCompose` embeds (`services/compose_variants_{other,darwin}.go`):
 - CUDA-only engines (vllm, sglang, bonsai, diffusers, unlimited-ocr, omnivoice) are not advertised on darwin.
-- ollama and llamacpp ship a **darwin CPU/arm64 compose variant** (`compose/{ollama,llamacpp}.darwin.yml`) that drops the reservation (and, for llamacpp, uses the native-arm64 `:server` CPU image instead of `:server-cuda`). `TestDarwinComposeVariantsOnlyDropGPU` pins that the variant differs from its linux original by exactly that.
+- ollama and llamacpp ship a **darwin CPU/arm64 compose variant** (`compose/{ollama,llamacpp}.darwin.yml`) that drops the reservation (and, for llamacpp, uses the native-arm64 `server` CPU image instead of `server-cuda`, both pinned by digest). `TestDarwinComposeVariantsOnlyDropGPU` pins that the variant differs from its linux original by exactly that.
 - lmstudio was retired from `ServiceMap` entirely (citadel-cli#1066): its pinned image `technovangelist/lm-studio:latest` does not exist on Docker Hub ("object not found"), so it could never pull on any OS, and LM Studio ships no maintained multi-arch headless *server* image (`linuxserver/lm-studio` is an amd64-only Selkies desktop-GUI container, not a headless OpenAI server). Removed rather than left dead. If a real, pullable server image lands, re-add it.
 - The CPU utility services (transcribe, kokoro, tei, extraction) carry no reservation and stay advertised, but their images are amd64-only, so on Apple Silicon they run under Rosetta/QEMU emulation.
 

@@ -2,7 +2,16 @@
 
 services:
   llamacpp:
-    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    # Pinned by digest (citadel-cli#2202). `docker compose up` pulls only a
+    # missing image, so the floating `:server-cuda` tag left a node on whatever
+    # build it first pulled, which cannot load a model family released after
+    # that. The tag stays for readability; the digest is what is pulled. It is
+    # the multi-arch index (linux/amd64 and linux/arm64) for build b13004
+    # (llama.cpp a105b1924, published 2026-12-05), which contains the Qwen4
+    # architecture (merged upstream 2026-12-03). Bump procedure and the release
+    # smoke step: docs/llamacpp-image-pin.md. services/image_refs_test.go
+    # (TestThirdPartyEngineImagesArePinnedByDigest) fails on a floating tag.
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda-b13004@sha256:17fc3f82732424c3c12f015838fdfa1ddf3b61340e11c15872a8685364362df8
     container_name: citadel-llamacpp
     # Host port is owned by citadel (services/ports.go), supplied via
     # CITADEL_LLAMACPP_HOST_PORT. Loopback-only publish (127.0.0.1),
