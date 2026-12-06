@@ -32,6 +32,7 @@ const (
 	ReasonTaskInvalid            Reason = "task_invalid"
 	ReasonBinaryUnavailable      Reason = "harness_binary_unavailable"
 	ReasonRenderInvalid          Reason = "render_invalid"
+	ReasonToolchainUnknown       Reason = "toolchain_unknown"
 	ReasonInternal               Reason = "internal_error"
 )
 

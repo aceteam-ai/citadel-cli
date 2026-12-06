@@ -69,6 +69,8 @@ func newLaneBindCommand() *cobra.Command {
 		},
 	})
 	parent.AddCommand(newLaneRunCommand(liveLaneRunDeps()))
+	parent.AddCommand(newLaneScoreCommand(liveLaneScoreDeps()))
+	parent.AddCommand(newLaneTaskCommand(liveLaneScoreDeps()))
 	return parent
 }
 

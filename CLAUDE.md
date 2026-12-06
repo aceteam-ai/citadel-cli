@@ -606,6 +606,20 @@ crypto-shreds every bot profile.
 The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `jobprivacy` redaction. `internal/botprofile` tests pin the construction.
 
+`lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
+task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
+nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
+per-toolchain parser and target rule by the row's id, and `checkScoreInputs` refuses a
+profile that is not offline. `gate_ok` is `EvaluateGate` over the patch recomputed by
+`workspace.diff`, with the adapter's `lockFiles` added as protected paths, and it is decided
+before any candidate test starts. `scorer.setup` builds the environment from the base checkout
+before any patch exists, `restoreLocks` puts base lock files back before every command, and
+`overlay` writes the key tests through `os.Root` after the candidate's own tests have run.
+`testRun.passed` counts only an explicit pass record. `ScanHarnessLog` owns contamination,
+which excludes a run from `resolved` but not from the record. Tests: `score_*_test.go` (a real
+Go toolchain on synthetic repos, a stand-in `uv` for Python) and `adapter_test.go` (parsers
+pinned to captured output). See `docs/lane-score.md`.
+
 `localaudit.Log` owns the local co-browse audit chain under
 `<local state dir>/cobrowse-audit`, an owner-only dir with one JSONL file per UTC
 month. `cmd.localStateDir` owns where local mode keeps its owner lock, audit

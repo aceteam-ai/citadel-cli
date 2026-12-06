@@ -11,3 +11,5 @@ func NewLauncher() (Launcher, error) {
 func PlatformSupported() bool { return false }
 
 func resolveBinary(string, string) (string, bool) { return "", false }
+
+func describeBinary(string, string) string { return "unsupported platform" }
