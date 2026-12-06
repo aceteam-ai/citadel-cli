@@ -195,6 +195,7 @@ func startPaneFixture(t *testing.T, opts fixtureOptions) *paneFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	targets := []installedHarness{{path: harnessPath, info: info}}
 	if opts.leafBin == "" {
 		sleep, lookErr := exec.LookPath("sleep")
 		if lookErr != nil {
@@ -211,6 +212,29 @@ func startPaneFixture(t *testing.T, opts fixtureOptions) *paneFixture {
 		cmd = exec.Command(harnessPath, "-c", `echo $$ > "$HP"; "$LEAFBIN" $LEAFARGS & echo $! > "$LEAF"; wait`)
 	case "nested-root-harness":
 		cmd = exec.Command(harnessPath, "-c", `echo $$ > "$HP"; "$H" -c '"$LEAFBIN" $LEAFARGS & echo $! > "$LEAF"; wait'; true`)
+	case "wrapped-root-harness":
+		// The pane root is a script of the same kind whose direct child is the
+		// native harness. The pair counts as one harness.
+		interpreterPath := filepath.Join(dir, "sh-wrapper")
+		if err := os.WriteFile(interpreterPath, body, 0700); err != nil {
+			t.Fatal(err)
+		}
+		interpreterInfo, err := os.Stat(interpreterPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapperPath := filepath.Join(dir, "codex-wrapper")
+		if err := os.WriteFile(wrapperPath, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		wrapperInfo, err := os.Stat(wrapperPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targets = append(targets, installedHarness{
+			path: wrapperPath, info: wrapperInfo, interpreter: interpreterPath, interpreterInfo: interpreterInfo,
+		})
+		cmd = exec.Command(interpreterPath, wrapperPath)
 	}
 	env := []string{}
 	for _, item := range os.Environ() {
@@ -236,7 +260,7 @@ func startPaneFixture(t *testing.T, opts fixtureOptions) *paneFixture {
 		root: cmd.Process.Pid, harnessPath: harnessPath,
 		harness: readPIDFile(t, filepath.Join(dir, "harness.pid")),
 		leaf:    readPIDFile(t, filepath.Join(dir, "leaf.pid")),
-		targets: map[string][]installedHarness{"codex": {{path: harnessPath, info: info}}},
+		targets: map[string][]installedHarness{"codex": targets},
 	}
 	// The background child is the harness's fork until it execs the leaf.
 	deadline := time.Now().Add(10 * time.Second)
@@ -413,6 +437,16 @@ func TestBindProverProvesRealProcessTree(t *testing.T) {
 		}
 		facts, err := newBindProver(scriptedTmux("4242", paneOf(fx)), fx.targets)(ctx, fx.leaf)
 		if err != nil || facts.HarnessPID != strconv.Itoa(fx.root) || facts.PanePID != strconv.Itoa(fx.root) || facts.Label != "lane-a" {
+			t.Fatalf("facts=%+v err=%v", facts, err)
+		}
+	})
+	t.Run("script wrapper pane root with a native harness child", func(t *testing.T) {
+		fx := startPaneFixture(t, fixtureOptions{paneLabel: "lane-a", shape: "wrapped-root-harness"})
+		if fx.root == fx.harness {
+			t.Fatalf("fixture root %d is the harness; want a wrapper parent", fx.root)
+		}
+		facts, err := newBindProver(scriptedTmux("4242", paneOf(fx)), fx.targets)(ctx, fx.leaf)
+		if err != nil || facts.HarnessPID != strconv.Itoa(fx.harness) || facts.PanePID != strconv.Itoa(fx.root) || facts.Label != "lane-a" {
 			t.Fatalf("facts=%+v err=%v", facts, err)
 		}
 	})
@@ -753,18 +787,27 @@ func TestPeerHoldNeverSignalsAfterClose(t *testing.T) {
 	}
 	defer read.Close()
 	defer write.Close()
-	// A descriptor number that is open but is not a pidfd: if alive() touched
-	// it after the close, it would fail for the wrong reason, so the closed
-	// flag has to be what answers.
 	fd, err := unix.Dup(int(read.Fd()))
 	if err != nil {
 		t.Fatal(err)
 	}
+	saved := pidfdSignal
+	var probes atomic.Int32
+	pidfdSignal = func(int, unix.Signal, *unix.Siginfo, int) error {
+		probes.Add(1)
+		return unix.EBADF
+	}
+	t.Cleanup(func() { pidfdSignal = saved })
 	hold := &peerHold{pidfd: fd, pid: os.Getpid()}
 	hold.close()
 	hold.close() // idempotent, never closes the number twice
+	// The closed flag has to answer, not a syscall on a descriptor number
+	// that may already belong to someone else.
 	if hold.alive() {
 		t.Fatal("closed hold reported alive")
+	}
+	if probes.Load() != 0 {
+		t.Fatalf("alive probed the pidfd %d time(s) after close", probes.Load())
 	}
 	if err := unix.Fstat(fd, &unix.Stat_t{}); err == nil {
 		t.Fatal("pidfd still open after close")

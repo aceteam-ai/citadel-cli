@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,7 +37,7 @@ func TestBindPeerUsesLivePIDFDWhenAvailable(t *testing.T) {
 	defer server.Close()
 	pid, pidfd, err := bindPeer(server, true)
 	if errors.Is(err, errPeerPIDFDUnsupported) {
-		t.Skip("kernel has no SO_PEERPIDFD")
+		unavailable(t, "kernel has no SO_PEERPIDFD")
 	}
 	if err != nil || pid != os.Getpid() || pidfd < 0 {
 		t.Fatalf("peer pid=%d pidfd=%d err=%v", pid, pidfd, err)
@@ -52,7 +53,7 @@ func TestBindPeerUsesLivePIDFDWhenAvailable(t *testing.T) {
 
 func TestBindSocketHoldsOneUseTicketUntilClientCloses(t *testing.T) {
 	if os.Getuid() == 0 {
-		t.Skip("the local bind socket refuses root")
+		unavailable(t, "the local bind socket refuses root")
 	}
 	requirePeerPIDFD(t)
 	dir := t.TempDir()
@@ -100,5 +101,18 @@ func TestBindSocketHoldsOneUseTicketUntilClientCloses(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("socket did not close")
+	}
+}
+
+func TestTransientAcceptClassification(t *testing.T) {
+	for _, err := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM, syscall.ECONNABORTED, syscall.EINTR} {
+		if !transientAccept(err) {
+			t.Errorf("%v was not classified as transient", err)
+		}
+	}
+	for _, err := range []error{syscall.EINVAL, syscall.EBADF, syscall.EPERM, nil} {
+		if transientAccept(err) {
+			t.Errorf("%v was classified as transient", err)
+		}
 	}
 }
