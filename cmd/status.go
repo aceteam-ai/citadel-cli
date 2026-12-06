@@ -46,6 +46,7 @@ var (
 	labelColor    = color.New(color.Bold)
 	interactiveUI bool // Flag to enable interactive TUI dashboard
 	statusJSON    bool // Flag to output JSON format
+	statusSharing bool // Flag to include the node-sharing section
 )
 
 var statusCmd = &cobra.Command{
@@ -142,6 +143,10 @@ func runStandardStatus(commandCtx context.Context) {
 
 	headerColor.Fprintln(w, "\n🌐 NETWORK STATUS")
 	printNetworkInfo(w, manifest)
+	if statusSharing {
+		headerColor.Fprintln(w, "\n🔗 NODE SHARING")
+		printStatusSharing(w)
+	}
 	// Reuse the existing network probe's live identity; the warning lookup
 	// itself never reconnects or reads saved identity as proof.
 	printDeviceLinkDiagnosticContext(commandCtx, w, getDeviceConfigFromFile())
@@ -1467,4 +1472,5 @@ func init() {
 	rootCmd.AddCommand(statusCmd)
 	statusCmd.Flags().BoolVarP(&interactiveUI, "interactive", "i", false, "Launch interactive dashboard with live updates")
 	statusCmd.Flags().BoolVar(&statusJSON, "json", false, "Output in JSON format")
+	statusCmd.Flags().BoolVar(&statusSharing, "sharing", false, "Include organizations this node is shared with (one network request)")
 }
