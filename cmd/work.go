@@ -2774,7 +2774,7 @@ func runWork(cmd *cobra.Command, args []string) {
 
 		// Embedding upstream (issue #351): route the already-metered
 		// /v1/embeddings path to the local TEI service (default 127.0.0.1:8102).
-		gw.AddUpstream("/v1/embeddings", &gateway.Upstream{Address: embeddingAddr})
+		gw.AddUpstream("/v1/embeddings", &gateway.Upstream{Address: embeddingAddr, RewriteHost: true})
 
 		// Chat routing (issue #581): expose /v1/chat/completions (+ /v1/completions
 		// and /v1/models) with model->engine resolution so mesh-direct chat to this

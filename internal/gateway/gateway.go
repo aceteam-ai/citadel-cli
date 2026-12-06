@@ -104,6 +104,12 @@ type Upstream struct {
 	// WebSocket indicates this upstream handles WebSocket connections.
 	WebSocket bool
 
+	// RewriteHost makes the proxy send the upstream's own host:port as the
+	// Host header instead of the caller's. Set it for a local engine that
+	// rejects a non-loopback Host (Ollama does). Leave it unset for exposed
+	// services, which may build absolute URLs from the Host they were reached by.
+	RewriteHost bool
+
 	// IngressPath, when non-empty, is sent to the upstream as the X-Ingress-Path
 	// request header: the external prefix this app is served under.
 	//
@@ -707,6 +713,9 @@ func (s *Server) registerProxy(prefix string, upstream *Upstream) {
 			} else {
 				req.URL.Scheme = target.Scheme
 				req.URL.Host = target.Host
+				if upstream.RewriteHost {
+					req.Host = target.Host
+				}
 			}
 			req.Header.Set("X-Forwarded-For", req.RemoteAddr)
 			req.Header.Set("X-Forwarded-Proto", "https")

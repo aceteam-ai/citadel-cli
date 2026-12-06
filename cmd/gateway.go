@@ -108,6 +108,9 @@ func runGateway(cmd *cobra.Command, args []string) error {
 		Director: func(req *http.Request) {
 			req.URL.Scheme = upstreamURL.Scheme
 			req.URL.Host = upstreamURL.Host
+			// The upstream is an inference engine; Ollama refuses a
+			// non-loopback Host header with an empty 403.
+			req.Host = upstreamURL.Host
 			req.Header.Set("X-Forwarded-For", req.RemoteAddr)
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
