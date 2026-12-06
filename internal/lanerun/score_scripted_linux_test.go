@@ -5,9 +5,11 @@ package lanerun
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -339,5 +341,57 @@ func TestScoreCommandsComeOnlyFromTheToolchainRow(t *testing.T) {
 				t.Fatalf("an argument that is not in the row or a target: %q (%v)", a, s.Args)
 			}
 		}
+	}
+}
+
+// The key run must exit cleanly and build: pass records beside a failing exit or
+// a package that did not build do not resolve.
+func TestScoreKeyRunMustExitCleanlyAndBuild(t *testing.T) {
+	for name, reply := range map[string]func(int, Spec) (string, int){
+		"pass records and exit 1": func(int, Spec) (string, int) { return goEvents(allPass), 1 },
+		"pass records and a package that did not build": func(int, Spec) (string, int) {
+			return goEvents(allPass) + `{"Action":"fail","Package":"example.test/calc/sub","FailedBuild":"x"}` + "\n", 0
+		},
+	} {
+		fx := newScriptedFx(t, reply)
+		rec := fx.score(ScoreInput{Patch: []byte(fx.spec.FixPatch)})
+		if !isFalse(rec.Resolved) || !isFalse(rec.KeyTestsPass) {
+			t.Fatalf("%s: %+v", name, rec)
+		}
+	}
+}
+
+// A candidate whose tree makes a key test path unwritable is not resolved and
+// still gets a record.
+func TestScoreAnUnwritableKeyPathIsNotResolvedAndStillRecorded(t *testing.T) {
+	fx := newScriptedFx(t, passAll)
+	patch := fx.repo.patch(t, map[string]string{"calc_test.go/x.go": "package calc\n"}, "calc_test.go")
+	rec := fx.score(ScoreInput{Patch: patch})
+	if !rec.GateOK || !isFalse(rec.Resolved) || !isFalse(rec.KeyTestsPass) {
+		t.Fatalf("record: %+v", rec)
+	}
+}
+
+// A toolchain the trust rule refuses is a closed setup failure with a diagnostic
+// that says why, not a silent not-resolved.
+func TestScoreSetupFailureNamesAnUntrustedToolchain(t *testing.T) {
+	fx := newScriptedFx(t, passAll)
+	var diag []string
+	fx.deps.Diagnose = func(s string) { diag = append(diag, s) }
+	if err := os.Chmod(filepath.Join(fx.deps.SearchPath, "go"), 0o775); err != nil {
+		t.Fatal(err)
+	}
+	rec := fx.score(ScoreInput{Patch: []byte(fx.spec.FixPatch)})
+	if rec.SetupOK || rec.SetupFailure != SetupBinaryUnavailable || !isFalse(rec.Resolved) {
+		t.Fatalf("record: %+v", rec)
+	}
+	if len(diag) != 1 || !strings.Contains(diag[0], "writable by group or others") {
+		t.Fatalf("diagnostic: %q", diag)
+	}
+	if fx.sl.calls != 0 {
+		t.Fatal("an untrusted toolchain was started")
+	}
+	if out, _ := json.Marshal(rec); strings.Contains(string(out), fx.deps.SearchPath) {
+		t.Fatal("a host path is in the record")
 	}
 }

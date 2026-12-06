@@ -49,7 +49,7 @@ func TestBuildCommandPlacesOfflineResultAndTargetArguments(t *testing.T) {
 	}
 	py, _ := LookupToolchain("python_uv")
 	got = buildTest(py, true, []string{"tests/test_a.py"})
-	want = []string{"uv", "run", "--offline", "--frozen", "pytest", "-q", "-rA", "-p", "no:cacheprovider", "tests/test_a.py"}
+	want = []string{"uv", "run", "--offline", "--frozen", "pytest", "-q", "-rA", "-p", "no:cacheprovider", "--", "tests/test_a.py"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("python argv: %v", got)
 	}
@@ -158,5 +158,38 @@ func TestDiffStats(t *testing.T) {
 	files, n := diffStats([]byte(diff))
 	if !reflect.DeepEqual(files, []string{"a.go", "b.go"}) || n != 3 {
 		t.Fatalf("files %v changed %d", files, n)
+	}
+}
+
+// A record that says fail is never overridden by a later pass record: a test
+// that prints a line shaped like one cannot turn a failure into a pass.
+func TestParsersLetAnyFailRecordWin(t *testing.T) {
+	goOut := `{"Action":"fail","Package":"m","Test":"TestAdd"}
+{"Action":"pass","Package":"m","Test":"TestAdd"}
+{"Action":"pass","Package":"m","Test":"TestSub"}
+{"Action":"fail","Package":"m","Test":"TestSub"}
+`
+	run := goAdapter{}.parse([]byte(goOut), 1, "m")
+	if run.Results[".::TestAdd"] != statusFail || run.Results[".::TestSub"] != statusFail {
+		t.Fatalf("go: %v", run.Results)
+	}
+	pyOut := "PASSED t.py::test_a\n=== short test summary info ===\nPASSED t.py::test_a\nFAILED t.py::test_a - boom\nPASSED t.py::test_a\n"
+	run = pyAdapter{}.parse([]byte(pyOut), 1, "")
+	if run.Results["t.py::test_a"] != statusFail {
+		t.Fatalf("pytest: %v", run.Results)
+	}
+}
+
+func TestPatchChosenTargetsNeverStartWithADash(t *testing.T) {
+	// The adapter's own rule would pass this through; the scorer's filter does not.
+	changed := []string{"--basetemp=..x/tests/test_y.py", "tests/test_ok.py"}
+	always := func(string) bool { return true }
+	raw := pyAdapter{}.selectTargets(changed, always)
+	if len(raw) != 2 {
+		t.Fatalf("setup of the test: %v", raw)
+	}
+	s := &scorer{ad: pyAdapter{}}
+	if got := s.selectTargets(changed, always); !reflect.DeepEqual(got, []string{"tests/test_ok.py"}) {
+		t.Fatalf("targets: %v", got)
 	}
 }

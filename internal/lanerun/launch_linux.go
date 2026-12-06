@@ -4,6 +4,7 @@ package lanerun
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -337,3 +338,39 @@ func resolveBinary(name, searchPath string) (string, bool) {
 }
 
 var evalSymlinks = filepath.EvalSymlinks
+
+// describeBinary says why resolveBinary refuses (or finds) name, for an
+// operator's diagnostic: one entry per PATH directory that holds it, with the
+// resolved path, mode and owner. It is never part of a record.
+func describeBinary(name, searchPath string) string {
+	uid := uint32(os.Geteuid())
+	var out []string
+	for _, dir := range strings.Split(searchPath, string(os.PathListSeparator)) {
+		if dir == "" || !strings.HasPrefix(dir, "/") {
+			continue
+		}
+		resolved, err := evalSymlinks(dir + "/" + name)
+		if err != nil {
+			continue
+		}
+		st, err := os.Stat(resolved)
+		if err != nil {
+			continue
+		}
+		why := "acceptable"
+		sys, ok := st.Sys().(*syscall.Stat_t)
+		switch {
+		case !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0:
+			why = "not a regular executable"
+		case st.Mode().Perm()&0o022 != 0:
+			why = "writable by group or others"
+		case !ok || (sys.Uid != uid && sys.Uid != 0):
+			why = "owned by another user"
+		}
+		out = append(out, fmt.Sprintf("%s mode=%04o: %s", resolved, st.Mode().Perm(), why))
+	}
+	if len(out) == 0 {
+		return "not found on the search path"
+	}
+	return strings.Join(out, "; ")
+}

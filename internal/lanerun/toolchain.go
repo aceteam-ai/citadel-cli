@@ -25,7 +25,8 @@ type Toolchain struct {
 	TargetRule string `json:"target_rule"`
 	// ResultArgs make the test command print one machine-readable record per
 	// test, which the scoring adapter parses. They are placed immediately before
-	// the targets.
+	// the targets, and end with "--" where the tool would otherwise read a
+	// target as an option.
 	ResultArgs []string `json:"result_args"`
 	// OfflineArgs and OfflineEnv are applied when the profile's repo block says
 	// offline, so a pre-warmed cache is the only source.
@@ -47,7 +48,7 @@ var toolchainTable = map[string]Toolchain{
 		ID:           "python_uv",
 		SetupArgv:    []string{"uv", "sync", "--frozen"},
 		TestTemplate: []string{"uv", "run", "--frozen", "pytest", TargetsToken},
-		ResultArgs:   []string{"-q", "-rA", "-p", "no:cacheprovider"},
+		ResultArgs:   []string{"-q", "-rA", "-p", "no:cacheprovider", "--"},
 		TargetRule:   "python_changed_tests",
 		OfflineArgs:  []string{"--offline"},
 		OfflineEnv:   []string{"UV_OFFLINE=1"},

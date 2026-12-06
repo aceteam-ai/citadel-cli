@@ -230,7 +230,7 @@ func Score(ctx context.Context, d ScoreDeps, p Profile, in ScoreInput) (*ScoreRe
 		keySet[k] = true
 	}
 	exists := existsIn(candWS)
-	targets := unionTargets(in.Spec.Targets, s.ad.selectTargets(append(changed, keyPaths...), func(rel string) bool {
+	targets := unionTargets(in.Spec.Targets, s.selectTargets(append(changed, keyPaths...), func(rel string) bool {
 		return keySet[rel] || exists(rel) || dirHasKey(keySet, rel)
 	}))
 	rec.Targets = targets
@@ -255,7 +255,11 @@ func Score(ctx context.Context, d ScoreDeps, p Profile, in ScoreInput) (*ScoreRe
 	}
 
 	if err := s.overlay(candWS, in.Spec.KeyTests); err != nil {
-		return nil, refuse(ReasonInternal, "key tests could not be written")
+		// The candidate's own tree can make the key tests unwritable (a key path
+		// that is a directory there). That is a candidate that cannot be scored
+		// against the key, not an internal error.
+		rec.KeyTestsPass = ptr(false)
+		return finish()
 	}
 	if err := s.restoreLocks(candWS); err != nil {
 		return nil, refuse(ReasonInternal, "lock files could not be restored")
@@ -265,7 +269,7 @@ func Score(ctx context.Context, d ScoreDeps, p Profile, in ScoreInput) (*ScoreRe
 	rec.TestsOK = ptr(kRun.reliable() && kRun.ExitOK && !kRun.BuildFailed)
 	rec.F2P.Passed = countPassed(kRun, in.Spec.F2P)
 	rec.P2P.Passed = countPassed(kRun, in.Spec.P2P)
-	keyPass := kRun.reliable() && rec.F2P.Passed == rec.F2P.Total && rec.P2P.Passed == rec.P2P.Total
+	keyPass := kRun.reliable() && kRun.ExitOK && !kRun.BuildFailed && rec.F2P.Passed == rec.F2P.Total && rec.P2P.Passed == rec.P2P.Total
 	rec.KeyTestsPass = ptr(keyPass)
 	rec.Resolved = ptr(rec.GateOK && keyPass && !rec.ContaminationSuspect)
 	return finish()
@@ -526,7 +530,7 @@ func ValidateTask(ctx context.Context, d ScoreDeps, p Profile, spec *TaskSpec, b
 	for _, k := range keyPaths {
 		keySet[k] = true
 	}
-	targets := unionTargets(spec.Targets, s.ad.selectTargets(keyPaths, func(rel string) bool { return keySet[rel] || dirHasKey(keySet, rel) }))
+	targets := unionTargets(spec.Targets, s.selectTargets(keyPaths, func(rel string) bool { return keySet[rel] || dirHasKey(keySet, rel) }))
 	res.Targets = targets
 	if len(targets) == 0 {
 		return reject(VRunFailed, ""), nil

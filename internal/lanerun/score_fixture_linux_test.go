@@ -72,12 +72,12 @@ func buildScoreRepo(t *testing.T, files map[string]string) *scoreRepo {
 // leaves the repository as it was.
 func (r *scoreRepo) patch(t *testing.T, edits map[string]string, deletes ...string) []byte {
 	t.Helper()
-	writeFiles(t, r.dir, edits)
 	for _, d := range deletes {
 		if err := os.Remove(filepath.Join(r.dir, d)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	writeFiles(t, r.dir, edits)
 	gitRaw(t, r.dir, "add", "-A")
 	out := gitRaw(t, r.dir, "diff", "--cached", "--no-color", "--no-ext-diff", "--full-index")
 	gitRaw(t, r.dir, "reset", "-q", "--hard", "HEAD")

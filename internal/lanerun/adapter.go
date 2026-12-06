@@ -247,7 +247,12 @@ func (goAdapter) parse(out []byte, exitCode int, module string) parsedRun {
 		if ev.Test != "" {
 			switch ev.Action {
 			case "pass", "fail", "skip":
-				res.Results[goTestID(module, ev.Package, ev.Test)] = ev.Action
+				id := goTestID(module, ev.Package, ev.Test)
+				// Any fail record fails the test: a later pass record (a line a test
+				// printed that looks like one) never overrides it.
+				if res.Results[id] != statusFail {
+					res.Results[id] = ev.Action
+				}
 			}
 			continue
 		}
@@ -381,7 +386,9 @@ func (pyAdapter) parse(out []byte, exitCode int, _ string) parsedRun {
 			continue
 		}
 		if m[1] == "PASSED" {
-			res.Results[id] = statusPass
+			if res.Results[id] != statusFail {
+				res.Results[id] = statusPass
+			}
 		} else {
 			res.Results[id] = statusFail
 		}

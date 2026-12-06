@@ -148,7 +148,7 @@ func (s *TaskSpec) check(ad adapter) *Refusal {
 	seen := map[string]bool{}
 	locks := ad.lockFiles()
 	for _, k := range s.KeyTests {
-		if !cleanRelPath(k.Path) || seen[strings.ToLower(k.Path)] || !ad.isTestFile(k.Path) ||
+		if !cleanRelPath(k.Path) || !pathChars.MatchString(k.Path) || seen[strings.ToLower(k.Path)] || !ad.isTestFile(k.Path) ||
 			matchesProtected(alwaysProtected, k.Path) || matchesProtected(lockPatterns(locks), k.Path) ||
 			len(k.Content) > maxKeyTestBytes || strings.ContainsRune(k.Content, 0) {
 			return bad("a key test is not a test file, repeats a path or is too large")

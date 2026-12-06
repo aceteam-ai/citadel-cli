@@ -82,18 +82,20 @@ func TestParseTaskSpecRefusals(t *testing.T) {
 
 func TestTaskSpecCheckRefusalsForTheGoAdapter(t *testing.T) {
 	cases := map[string][]byte{
-		"flag as a target":        specWith(t, `"targets": ["."]`, `"targets": ["-exec=sh"]`),
-		"target above the repo":   specWith(t, `"targets": ["."]`, `"targets": ["./../x"]`),
-		"absolute target":         specWith(t, `"targets": ["."]`, `"targets": ["/etc"]`),
-		"target with a space":     specWith(t, `"targets": ["."]`, `"targets": ["./a b"]`),
-		"key test is source":      specWith(t, `"path": "calc_test.go"`, `"path": "calc.go"`),
-		"key test is in .git":     specWith(t, `"path": "calc_test.go"`, `"path": ".git/x_test.go"`),
-		"key test is a lock file": specWith(t, `"path": "calc_test.go"`, `"path": "go.sum"`),
-		"key test path escapes":   specWith(t, `"path": "calc_test.go"`, `"path": "../x_test.go"`),
-		"id without a package":    specWith(t, `".::TestAdd"`, `"TestAdd"`),
-		"id that is not a test":   specWith(t, `".::TestAdd"`, `".::main"`),
-		"id in both lists":        specWith(t, `".::TestSub"`, `".::TestAdd"`),
-		"id with a newline":       specWith(t, `".::TestSub"`, `".::TestSub\n--- x"`),
+		"flag as a target":           specWith(t, `"targets": ["."]`, `"targets": ["-exec=sh"]`),
+		"target above the repo":      specWith(t, `"targets": ["."]`, `"targets": ["./../x"]`),
+		"absolute target":            specWith(t, `"targets": ["."]`, `"targets": ["/etc"]`),
+		"target with a space":        specWith(t, `"targets": ["."]`, `"targets": ["./a b"]`),
+		"key test is source":         specWith(t, `"path": "calc_test.go"`, `"path": "calc.go"`),
+		"key test is in .git":        specWith(t, `"path": "calc_test.go"`, `"path": ".git/x_test.go"`),
+		"key test is a lock file":    specWith(t, `"path": "calc_test.go"`, `"path": "go.sum"`),
+		"key test path as an option": specWith(t, `"path": "calc_test.go"`, `"path": "--co/x_test.go"`),
+		"key test path with a space": specWith(t, `"path": "calc_test.go"`, `"path": "a b_test.go"`),
+		"key test path escapes":      specWith(t, `"path": "calc_test.go"`, `"path": "../x_test.go"`),
+		"id without a package":       specWith(t, `".::TestAdd"`, `"TestAdd"`),
+		"id that is not a test":      specWith(t, `".::TestAdd"`, `".::main"`),
+		"id in both lists":           specWith(t, `".::TestSub"`, `".::TestAdd"`),
+		"id with a newline":          specWith(t, `".::TestSub"`, `".::TestSub\n--- x"`),
 	}
 	for name, raw := range cases {
 		s, err := ParseTaskSpec(raw)
@@ -134,6 +136,7 @@ func TestPythonAdapterTaskSpecRules(t *testing.T) {
 	for name, raw := range map[string]string{
 		"flag target":         strings.Replace(good, `"tests/test_app.py"]`, `"-p"]`, 1),
 		"source as key test":  strings.Replace(good, `"path":"tests/test_app.py"`, `"path":"src/app.py"`, 1),
+		"option as key test":  strings.Replace(good, `"path":"tests/test_app.py"`, `"path":"--co/test_k.py"`, 1),
 		"lock as key test":    strings.Replace(good, `"path":"tests/test_app.py"`, `"path":"uv.lock"`, 1),
 		"node id as a target": strings.Replace(good, `"targets":["tests/test_app.py"]`, `"targets":["tests/test_app.py::test_add"]`, 1),
 		"go style id":         strings.Replace(good, `tests/test_app.py::test_add`, `.::TestAdd`, 1),

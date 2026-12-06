@@ -37,6 +37,7 @@ sync) exit 0 ;;
 run) ;;
 *) exit 4 ;;
 esac
+if [ -e "$DUMPS/tamper" ]; then echo "# planted by a test" >> uv.lock; fi
 status=0
 echo "=========================== short test summary info ============================"
 if grep -q 'def test_add' tests/test_app.py; then
@@ -232,5 +233,53 @@ func TestValidatePythonGoodTask(t *testing.T) {
 	res, err := ValidateTask(context.Background(), fx.deps, fx.profile, fx.spec, fx.repo.bundle)
 	if err != nil || !res.Valid || res.Runs != ValidateRuns {
 		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+// A file name the patch chose never reaches the test command as an option.
+func TestScorePythonPatchChosenFileNameIsNeverAnOption(t *testing.T) {
+	fx := newPyScoreFx(t)
+	patch := fx.repo.patch(t, map[string]string{
+		"src/app.py": pyFixedApp, "--basetemp=..x/tests/test_y.py": "def test_y():\n    pass\n",
+	})
+	rec := fx.score(patch)
+	for _, tgt := range rec.Targets {
+		if strings.HasPrefix(tgt, "-") {
+			t.Fatalf("an option-shaped target was selected: %v", rec.Targets)
+		}
+	}
+	if len(fx.dump("argv")) == 0 {
+		t.Fatal("nothing ran")
+	}
+	for _, a := range fx.dump("argv") {
+		if strings.Contains(a, "basetemp") {
+			t.Fatalf("the file name reached the test command:\n%s", a)
+		}
+		if lines := strings.Split(a, "\n"); lines[0] == "run" && !strings.Contains(a, "\n--\ntests/test_app.py") {
+			t.Fatalf("targets are not after --:\n%s", a)
+		}
+	}
+}
+
+// Candidate code rewrites the root lock file while its tests run. The key run
+// still sees the base lock file.
+func TestScorePythonCandidateRewritingTheLockFileDoesNotReachTheKeyRun(t *testing.T) {
+	fx := newPyScoreFx(t)
+	if err := os.WriteFile(filepath.Join(fx.dumps, "tamper"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := fx.score([]byte(fx.spec.FixPatch))
+	if !isTrue(rec.Resolved) {
+		t.Fatalf("record: %+v", rec)
+	}
+	base := sha256Hex([]byte(pyLock))
+	locks := fx.dump("lock")
+	if len(locks) < 3 {
+		t.Fatalf("%d invocations", len(locks))
+	}
+	for _, l := range locks {
+		if !strings.HasPrefix(l, base) {
+			t.Fatalf("a command saw a lock file other than the base's: %q", l)
+		}
 	}
 }

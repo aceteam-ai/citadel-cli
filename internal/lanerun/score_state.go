@@ -376,7 +376,8 @@ func (s *scorer) exec(ctx context.Context, dir string, argv []string) cmdResult 
 // base. It runs in a pristine base checkout, before any patch exists.
 // It returns "" on success and a closed failure code otherwise.
 func (s *scorer) setup(ctx context.Context, ws *workspace) string {
-	r := s.exec(ctx, ws.work, buildSetup(s.tc, s.p.Repo.Offline))
+	argv := buildSetup(s.tc, s.p.Repo.Offline)
+	r := s.exec(ctx, ws.work, argv)
 	code := ""
 	switch {
 	case r.NoBinary:
@@ -391,7 +392,11 @@ func (s *scorer) setup(ctx context.Context, ws *workspace) string {
 		code = SetupExitNonzero
 	}
 	if code != "" && s.d.Diagnose != nil {
-		s.d.Diagnose(code + ": " + redactTail(s.literals, r.Stderr))
+		detail := r.Stderr
+		if r.NoBinary {
+			detail = argv[0] + ": " + describeBinary(argv[0], s.searchPath)
+		}
+		s.d.Diagnose(code + ": " + redactTail(s.literals, detail))
 	}
 	return code
 }
@@ -471,4 +476,17 @@ func removeRootedFile(work, rel string) error {
 		return errors.New("cannot remove the path")
 	}
 	return r.Remove(rel)
+}
+
+// selectTargets is the adapter's target rule with every selected target held to
+// the same syntax a task spec's targets are: a file name the patch chose can
+// never reach the test command as an option.
+func (s *scorer) selectTargets(changed []string, exists func(string) bool) []string {
+	var out []string
+	for _, t := range s.ad.selectTargets(changed, exists) {
+		if s.ad.validTarget(t) {
+			out = append(out, t)
+		}
+	}
+	return out
 }

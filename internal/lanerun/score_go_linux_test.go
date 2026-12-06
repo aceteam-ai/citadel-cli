@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -127,12 +128,28 @@ func newGoScoreFx(t *testing.T) *goScoreFx {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The toolchain is found through the same trust rule as any tool (owned by
+	// this user or root, not writable by others). A hosted toolcache can break
+	// that rule without being the thing under test, so the fixture puts a small
+	// wrapper that execs the real go in a directory of its own.
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		skipOrFail(t, "go is not installed")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		skipOrFail(t, "sh is not installed")
+	}
+	wrapDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wrapDir, "go"), []byte("#!"+sh+"\nexec "+realGo+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	fx := &goScoreFx{t: t, repo: repo, rec: &recordingLauncher{inner: launcher}, profile: mustProfile(t)}
 	fx.profile.Caps = Caps{MaxWallSeconds: 600, MaxLogBytes: 16 << 20, MaxWorktreeBytes: 64 << 20,
 		MaxPatchBytes: 64 << 10, MaxReportBytes: 1 << 14, MaxChangedFiles: 10}
 	fx.profile.Repo.SizeCapBytes = 64 << 20
 	fx.deps = ScoreDeps{
-		Launcher: fx.rec, SearchPath: os.Getenv("PATH"), GitBinary: gitPath, WorkRoot: t.TempDir(),
+		Launcher: fx.rec, SearchPath: wrapDir + ":" + os.Getenv("PATH"), GitBinary: gitPath, WorkRoot: t.TempDir(),
 		GoBuildCache: sharedGoCache, EUID: func() int { return 1000 },
 		Diagnose: func(s string) { t.Log("setup failed: " + s) },
 	}
@@ -349,4 +366,15 @@ func TestValidateGoFindsUnsoundTasks(t *testing.T) {
 		s.FixPatch = string(fx.repo.patch(t, map[string]string{"calc.go": calcSource + "\n// nothing\n"}))
 	}, VF2PFailsAtFix, ".::TestAdd")
 	check("p2p test that fails at the base", func(s *TaskSpec) { s.P2P = []string{".::TestAdd"}; s.F2P = []string{".::TestSub"} }, VP2PFailsAtBase, ".::TestAdd")
+}
+
+// A test that prints a line shaped like a pass record cannot turn the real
+// failure into a pass.
+func TestScoreGoForgedPassLineDoesNotResolve(t *testing.T) {
+	fx := newGoScoreFx(t)
+	forge := "package calc\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nfunc TestZZZForge(t *testing.T) {\n\tfmt.Println(\"\\x16--- PASS: TestAdd (0.00s)\")\n}\n"
+	rec := fx.score(fx.repo.patch(t, map[string]string{"zz_forge_test.go": forge}))
+	if !rec.GateOK || !isFalse(rec.Resolved) || rec.F2P.Passed != 0 {
+		t.Fatalf("forged pass line: %+v", rec)
+	}
 }
