@@ -32,7 +32,8 @@ func hasForwardingHeader(r *http.Request) bool {
 // everyone else (a CGNAT source with no verified identity, any loopback source).
 func (s *Server) requireAgentCaller(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !hasForwardingHeader(r) && isVPNOrigin(r) && s.peerVerifier != nil && s.peerVerifier(r.Context(), r.RemoteAddr) {
+		if !hasForwardingHeader(r) && isVPNOrigin(r) && s.selfMeshIPs != nil &&
+			meshDestination(r, s.selfMeshIPs()) && s.peerVerifier != nil && s.peerVerifier(r.Context(), r.RemoteAddr) {
 			next(w, r)
 			return
 		}
