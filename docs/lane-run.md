@@ -99,8 +99,9 @@ renders a seat credential. Because such an entry can never be gateway `supported
 the stricter supported rule (every variable bound, config relocatable) does not
 apply to it, and it is not loosened for gateway entries either. `lane run` and
 profile parsing refuse a seat entry with `seat_auth_unsupported`: a run starts the
-harness in a fresh per-run home, which is a signed-out harness, so driving a seat
-(and the ACP session below) belongs to a later slice. `citadel harness list`
+harness in a fresh per-run home, which is a signed-out harness. That refusal is
+unchanged; a seat entry runs only under the ACP supervisor described below
+(`citadel lane acp-run`). `citadel harness list`
 shows the `AUTH` column.
 
 An entry may also declare `acp`: stdio Agent Client Protocol support, with a
@@ -108,6 +109,83 @@ closed `launch` id. The argv for that id is a code table
 (`harnessregistry.acpLaunchArgs`), never registry data, and nothing from a
 profile, task or platform message is added to it. `session_transport: acp` and
 `acp.support: yes` must agree.
+
+### The ACP supervisor (experimental, hidden `citadel lane acp-run`)
+
+`internal/acpsession` drives a harness's ACP stdio server as a supervised
+session (citadel-cli#2265, slice 1); `internal/acpclient` is its bounded
+JSON-RPC client. This slice is the node side only: the command takes one prompt
+from `--prompt-file` (or `-` for stdin), runs one turn and prints events and
+lane states as JSON lines. The platform session inbox, heartbeat and channel
+wiring are a later slice, so nothing here talks to the platform.
+
+- **Seat only.** `acpsession.New` accepts a seat-authenticated entry with an ACP
+  declaration and refuses everything else (`ErrNotSeat`). The harness runs as
+  the invoking OS user with that user's home, where it is already signed in
+  (`--home` may name another directory, which must be owned by the user and not world-writable; root is refused). There
+  is no privilege drop and no other user in this slice. Nothing under the home
+  is opened, read, copied or rendered by the supervisor.
+- **Argv and environment.** The child's argv is the registry's code-table row
+  for the entry's ACP launch id (`Entry.ACPLaunchArgs`) and nothing else. Its
+  entire environment is `acpsession.EnvNames` (HOME, PATH, USER, LOGNAME, LANG,
+  TERM, NO_COLOR); no value comes from a prompt, a message or the ACP stream.
+  The session is opened with an empty `mcpServers` list, and the client
+  advertises no fs or terminal capability, so an agent's fs or terminal request
+  is answered method-not-found.
+- **Pull, not poll.** A `WorkSource` yields the next prompt and blocks when there
+  is none. The harness is not started until there is a prompt and an idle lane
+  makes no harness calls. Turns run one at a time. A prompt is never re-sent
+  after a crash: `WorkSource.Done` reports `child_crashed` and the source decides.
+- **Events and states.** Updates map to the closed `acpsession.EventKind` set
+  (message, thought, tool_call, tool_update, plan, permission, other, ...); an
+  update kind the client does not know is `other`. The lane state is `busy`
+  while a turn runs, `idle`, or `blocked` with a reason (`quota_exhausted`,
+  `auth_required`, `crash_loop`). Event text and every harness-provided
+  string is bounded. Every harness-driven event (updates, unknown
+  notifications, refusals, permission requests) counts against
+  `MaxEventsPerTurn` during a turn and `MaxIdleEvents` per `IdleWindow` while
+  idle; past the bound the rest are dropped and one summary event is reported.
+  There is no internal queue: a slow sink slows the harness's output.
+- **Permissions (advisory).** Each `session/request_permission` is decided by a
+  `PermissionPolicy` over the closed tool-kind enum, never the title. The
+  default denies. This is advisory, not a sandbox: the tool kind is reported
+  by the harness, which runs its own tools and may label a request wrongly or
+  never ask, so the policy constrains a cooperative harness only. Allow picks an `allow_once` option only (never a remembered
+  grant); deny picks `reject_once`, then `reject_always`, else answers
+  `cancelled`.
+- **Quota is a hook, not a guess.** ACP defines no quota or usage signal, and the
+  registry's throttle and auth signals for the Antigravity entry are still
+  `VERIFY`, so the default `BlockClassifier` never blocks. A classifier passed
+  in `Config.Classify` turns a prompt or session/new failure into
+  `quota_exhausted` or `auth_required`; once a real signal is observed it is
+  added as a code-table classifier next to the registry signal. After a quota
+  block the supervisor waits `QuotaCooldown` before taking more work.
+- **Hostile input.** A line over 1 MiB is discarded to its newline, a malformed
+  line, a response to an unknown id, a request whose id is over 256 bytes or not
+  a string or number (never echoed; answered with a null id), an update for
+  another session and an unknown agent request are refused (the last with method-not-found) and
+  reported as `refused` events; none stops the supervisor.
+- **A stuck harness cannot wedge the supervisor.** Writes to the child wait only
+  as long as their context: a deadline that passes while the child has stopped
+  reading closes its stdin, and setup is bounded by `InitTimeout` and by a stop,
+  both ending in terminate then kill. A `session/cancel` that cannot be written
+  within a short deadline is dropped.
+- **Directories.** The working directory (`--cwd`) and the home (`--home`) must
+  be clean absolute paths to directories owned by the invoking user and not
+  writable by others.
+- **Supervision.** A crash (mid-turn or while idle) restarts the child on the
+  next prompt after a capped exponential delay (`Backoff`); a completed turn or
+  a long-lived child resets the count, and `MaxConsecutiveFailures` in a row
+  ends the run with a `crash_loop` block. On Linux the child also carries a parent-death SIGKILL, so a killed supervisor
+  does not leave the harness running. A stop sends `session/cancel`, waits
+  `StopGrace` for the turn to end, then SIGTERM to the child's process group, then
+  SIGKILL after another grace. The supervisor opens no listener.
+- **Containment is not claimed.** The child gets its own process group; the group
+  is signalled on stop and is killed as soon as the leader is reaped; a descendant that leaves it with `setsid` is not
+  contained (a setsid escape, #2243), and the lane-run launcher's subreaper tree kill is not used because
+  it kills every non-exempt descendant of the whole process and owns the stdio
+  of a one-shot run. Cgroup containment and a separate OS identity (#2243,
+  #2207) are what would close that.
 
 ### What was observed of the Antigravity CLI entry
 

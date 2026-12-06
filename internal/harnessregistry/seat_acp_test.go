@@ -230,6 +230,12 @@ func TestRegistryACPDeclarationRefusals(t *testing.T) {
 		{"argv field", func(a map[string]any) { a["acp"].(map[string]any)["args"] = []any{"--dangerously-skip-permissions"} }, "unknown field"},
 		{"support yes without launch", func(a map[string]any) { delete(a["acp"].(map[string]any), "launch") }, "not in the launch table"},
 		{"support no with launch", func(a map[string]any) { a["acp"].(map[string]any)["support"] = "no" }, "acp launch is only for support yes"},
+		// Only the schema's else-branch (a launch id without support yes) refuses
+		// this one: the transport is not acp, so no transport rule applies.
+		{"support no with launch on another transport", func(a map[string]any) {
+			a["acp"].(map[string]any)["support"] = "no"
+			a["session_transport"] = "VERIFY"
+		}, "acp launch is only for support yes"},
 		{"VERIFY support with launch", func(a map[string]any) { a["acp"].(map[string]any)["support"] = "VERIFY" }, "acp launch is only for support yes"},
 		{"support yes on another transport", func(a map[string]any) { a["session_transport"] = "VERIFY" }, "needs session_transport acp"},
 		{"acp transport without a declaration", func(a map[string]any) { delete(a, "acp") }, "needs an acp declaration"},
@@ -339,5 +345,43 @@ func TestRegistrySchemaEnumsMatchTables(t *testing.T) {
 		if !found {
 			t.Errorf("schema headless enum lacks %s", id)
 		}
+	}
+}
+
+// ACPLaunchArgs answers only for support yes: a hand-built entry that carries a
+// valid launch id with any other support, or no declaration at all, gets no argv.
+func TestACPLaunchArgsRequiresSupportYes(t *testing.T) {
+	reg, _ := Default()
+	base, _ := reg.Lookup("antigravity")
+	if args, ok := base.ACPLaunchArgs(); !ok || len(args) != 1 {
+		t.Fatalf("control: %v %v", args, ok)
+	}
+	for _, support := range []string{"no", Verify, "", "YES", "yes "} {
+		e := *base
+		e.ACP = &ACP{Support: support, Launch: "antigravity_acp"}
+		if args, ok := e.ACPLaunchArgs(); ok || args != nil {
+			t.Errorf("support %q with a valid launch id returned %v", support, args)
+		}
+	}
+	e := *base
+	e.ACP = nil
+	if args, ok := e.ACPLaunchArgs(); ok || args != nil {
+		t.Errorf("no declaration returned %v", args)
+	}
+}
+
+// A transport that needs its prompt directly after the prefix says so in the
+// code table, and no other transport claims it.
+func TestPromptAdjacencyIsDeclaredForTheAntigravityPrintTransport(t *testing.T) {
+	if !PromptMustFollowPrefix("antigravity_print") {
+		t.Error("antigravity_print must keep the prompt directly after --print")
+	}
+	for _, id := range TransportIDs() {
+		if id != "antigravity_print" && PromptMustFollowPrefix(id) {
+			t.Errorf("%s unexpectedly claims prompt adjacency", id)
+		}
+	}
+	if PromptMustFollowPrefix("no_such_transport") {
+		t.Error("an unknown transport claims adjacency")
 	}
 }

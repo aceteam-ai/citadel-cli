@@ -140,7 +140,7 @@ control center. All other subcommands are for scripting and advanced use.`,
 		// RecoverInterruptedSwap() below (citadel#934: it used to run before
 		// this check, so its Debug()/Log() calls could land on stdout and
 		// corrupt the JSON-RPC stream under `--debug citadel mcp`).
-		if cmd.Name() == "mcp" || isMemoryHookCommand(cmd) || isLaneBindCommand(cmd) {
+		if cmd.Name() == "mcp" || isMemoryHookCommand(cmd) || isLaneBindCommand(cmd) || isLaneACPRunCommand(cmd) {
 			debugToStderr = true
 		}
 
@@ -235,7 +235,7 @@ control center. All other subcommands are for scripting and advanced use.`,
 		skipUpdateCheck := bareNonInteractive ||
 			cmdName == "update" || parentName == "update" ||
 			cmdName == "version" || cmdName == "help" ||
-			isMemoryHookCommand(cmd) || isLaneBindCommand(cmd) ||
+			isMemoryHookCommand(cmd) || isLaneBindCommand(cmd) || isLaneACPRunCommand(cmd) ||
 			autoUpdateOptedOut()
 
 		// Detect if we're about to launch TUI control center
@@ -275,6 +275,12 @@ func isMemoryHookCommand(cmd *cobra.Command) bool {
 		return false
 	}
 	return cmd.Parent() != nil && cmd.Parent().Name() == "memory"
+}
+
+// isLaneACPRunCommand: stdout is the event stream, and a session must not be
+// interrupted by a startup update check.
+func isLaneACPRunCommand(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.CommandPath() == "citadel lane acp-run"
 }
 
 func isLaneBindCommand(cmd *cobra.Command) bool {

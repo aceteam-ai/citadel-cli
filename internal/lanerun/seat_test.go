@@ -88,3 +88,45 @@ func TestLaneACPDeclarationNeverReachesARenderedRun(t *testing.T) {
 		}
 	}
 }
+
+// A transport that needs its prompt directly after the prefix refuses any flag
+// or approval argument between them, instead of rendering an argv the harness
+// may read differently. The seat entry itself is refused earlier, so this uses
+// a hand-built gateway entry that names the print transport.
+func TestRenderKeepsThePromptRightAfterAdjacentPrefix(t *testing.T) {
+	in := testInput(t)
+	e := *in.Entry
+	e.Headless = "antigravity_print"
+	in.Entry = &e
+
+	// The claude fixture disables repository instructions with a flag; keeping
+	// them leaves no flag, so only the approval row decides.
+	in.KeepRepoInstructions = true
+	withApprovalRow(t, "claude") // present but empty: nothing between prefix and prompt
+	out, r := Render(in)
+	if r != nil {
+		t.Fatal(r)
+	}
+	if len(out.Args) != 2 || out.Args[0] != "--print" || out.Args[1] != fixedPrompt {
+		t.Fatalf("args = %v, want [--print <prompt>]", out.Args)
+	}
+
+	withApprovalRow(t, "claude", "--synthetic-approval", "mode")
+	if out, r := Render(in); out != nil || r == nil || r.Reason != ReasonRenderInvalid {
+		t.Fatalf("an approval argument between prefix and prompt: %v %v", out, r)
+	}
+
+	// A flag switch between them is refused the same way.
+	withApprovalRow(t, "claude")
+	in.KeepRepoInstructions = false
+	if out, r := Render(in); out != nil || r == nil || r.Reason != ReasonRenderInvalid {
+		t.Fatalf("a flag between prefix and prompt: %v %v", out, r)
+	}
+
+	// Control: a transport without the requirement renders the flag.
+	in2 := testInput(t)
+	withApprovalRow(t, "claude", "--synthetic-approval")
+	if _, r := Render(in2); r != nil {
+		t.Fatalf("control: %v", r)
+	}
+}

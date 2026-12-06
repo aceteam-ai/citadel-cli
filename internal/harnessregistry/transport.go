@@ -29,6 +29,19 @@ var transportArgs = map[string][]string{
 	"antigravity_print": {"--print"},
 }
 
+// promptAdjacent lists the transports whose one-shot prompt must be the very
+// next argument after the prefix, because the harness's help does not say
+// whether the prompt is the flag's value or a positional argument. A runner
+// that would put a flag or an approval argument between them must refuse
+// instead (lanerun.Render does). Absence means no such requirement.
+var promptAdjacent = map[string]bool{
+	"antigravity_print": true,
+}
+
+// PromptMustFollowPrefix reports whether transport id requires the prompt to
+// come immediately after its fixed prefix, with nothing between.
+func PromptMustFollowPrefix(id string) bool { return promptAdjacent[id] }
+
 // acpLaunchArgs is the code table of argv that starts a harness's ACP stdio
 // server, keyed by the closed launch id an entry's acp declaration names. Like
 // transportArgs it is code: no data file, platform message or task can add a
