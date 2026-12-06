@@ -604,6 +604,13 @@ func gatherStatusData() (dashboard.StatusData, error) {
 	}
 
 	// Network status
+	meshState, meshMarker := meshControlSnapshot(network.GetNodeConfigDir(), time.Now())
+	data.MeshControlState = string(meshState)
+	data.MeshControlConnected = meshState == network.MeshControlConnected
+	if meshMarker != nil {
+		data.MeshControlLastCheckAt = meshMarker.LastCheckAt
+		data.MeshControlLastMapUpdateAt = meshMarker.LastMapUpdateAt
+	}
 	if network.HasState() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1120,6 +1127,10 @@ func manifestToNodeCapabilities(mc *ManifestCapabilities) *capabilities.NodeCapa
 }
 
 func printNetworkInfo(w *tabwriter.Writer, manifest *CitadelManifest) {
+	// The worker's marker is the authority for the control-plane session; the
+	// status process's own backend is not (issue #1497).
+	printMeshControlPlane(w, network.GetNodeConfigDir(), time.Now())
+
 	// Check if we have network state
 	if !network.HasState() {
 		fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Connection"), badColor.Sprint("🔴 OFFLINE (Not logged in)"))

@@ -1435,6 +1435,15 @@ func runWork(cmd *cobra.Command, args []string) {
 	// No-op in direct-Redis mode (no device token) or when disabled.
 	startNodeKeyRenewer(ctx, deviceConfig)
 
+	// Start the mesh-session healer (issue #1497). It records the worker's
+	// control/map state for `citadel status` and re-dials a session that stays
+	// unhealthy past the stale window, with the platform API as a gate. Only
+	// the worker holding the single-instance lock runs it. It is stopped and
+	// joined before runWork returns, so it never writes the marker after the
+	// worker has exited.
+	meshHealer := startMeshHealer(ctx, deviceConfig, workerState, useAPIMode, workerLockHeld)
+	defer meshHealer.Stop()
+
 	// Default consumer group to node identity when --group is not explicitly set.
 	workGroup = resolveConsumerGroup(workGroup, headscaleNodeID, nodeName)
 	Debug("consumer group: %s", workGroup)

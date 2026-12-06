@@ -102,6 +102,12 @@ func (b *attachedBackend) WhoIs(ctx context.Context, remoteAddr string) (*apityp
 	return b.lc.WhoIs(ctx, remoteAddr)
 }
 
+// Redial re-establishes the running backend's control/map session using its
+// existing node key and prefs. No credential is minted or applied.
+func (b *attachedBackend) Redial(ctx context.Context) error {
+	return b.lc.Start(ctx, ipn.Options{})
+}
+
 // Reauth re-authorizes the node key of the backend we are attached to. That
 // is the correct target: there is one node identity for the machine, and this
 // process is a consumer of it, so a key renewal here must renew that one.

@@ -71,6 +71,19 @@ type Backend interface {
 	// "allowed" — see NetworkServer.WhoIs for the fail-safe contract.
 	WhoIs(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
 
+	// Redial asks the running backend to re-establish its control/map
+	// session without changing credentials. It is the first recovery step for
+	// a session that is still Running locally but has stopped updating: the
+	// backend's local API Start reconnects with its existing node key and
+	// prefs, so the machine key (and node IP) and open listeners survive.
+	//
+	// Redial never mints an authkey. If it returns an error, a caller may
+	// inspect Status and fall back to Reauth, but only when the backend
+	// reports NeedsLogin or an expired key. LocalBackend.Start does not error
+	// on NeedsLogin; it parks the backend there, which is why that fallback
+	// is a separate decision rather than an error type.
+	Redial(ctx context.Context) error
+
 	// Reauth applies a fresh authkey to the already-running backend,
 	// re-authorizing the node key in place. The machine key (and therefore
 	// the node's IP) and all open listeners survive. This is the mechanism

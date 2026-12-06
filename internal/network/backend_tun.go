@@ -435,6 +435,18 @@ func (b *tunBackend) WhoIs(ctx context.Context, remoteAddr string) (*apitype.Who
 	return lc.WhoIs(ctx, remoteAddr)
 }
 
+// Redial re-establishes the running LocalBackend's control/map session with
+// its existing node key and prefs. No credential is minted or applied.
+func (b *tunBackend) Redial(ctx context.Context) error {
+	b.mu.Lock()
+	lb := b.lb
+	b.mu.Unlock()
+	if lb == nil {
+		return fmt.Errorf("not connected to network")
+	}
+	return lb.Start(ipn.Options{})
+}
+
 func (b *tunBackend) Reauth(ctx context.Context, authKey string) error {
 	b.mu.Lock()
 	lb := b.lb
