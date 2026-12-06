@@ -535,15 +535,11 @@ var selfMeshAddrs = func(ctx context.Context) ([]netip.Addr, error) {
 	return server.GetIPsContext(ctx)
 }
 
-// selfMeshIPs returns this node's own AceTeam Network addresses (IPv4 and
-// IPv6) for the status server's self-origin gate (citadel-cli#1318). It is
-// read per request, so a re-addressed node is honored without a restart. A
-// failed or timed-out lookup returns no addresses, and the gate then refuses
-// (fail closed).
-//
-// IPv6 is included because the exposure target guards refuse this node's own
-// mesh addresses on its listener ports (see platformLocalAddress), so a relay
-// to the node's own mesh IPv6 cannot look like a self-origin request.
+// selfMeshIPs returns this node's own AceTeam Network addresses for the
+// status server's self-origin gate (citadel-cli#1318). It is read per request,
+// so a re-addressed node is honored without a restart. The lookup is bounded
+// to selfMeshIPTimeout, and an error, a timeout or an empty result yields no
+// addresses, which the gate treats as fail closed.
 func selfMeshIPs() []netip.Addr {
 	ctx, cancel := context.WithTimeout(context.Background(), selfMeshIPTimeout)
 	defer cancel()

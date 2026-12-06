@@ -444,6 +444,9 @@ func TestSelfMeshIPsFailsClosed(t *testing.T) {
 		err   error
 	}{
 		{"lookup error", nil, errors.New("mesh unavailable")},
+		// Addresses returned together with an error must be discarded: an
+		// incomplete or failed lookup yields no trusted self addresses.
+		{"lookup error with addresses", []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}, errors.New("mesh unavailable")},
 		{"lookup timeout", nil, context.DeadlineExceeded},
 		{"no assigned address", []netip.Addr{}, nil},
 		{"nil address list", nil, nil},
