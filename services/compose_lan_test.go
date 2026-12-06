@@ -294,6 +294,7 @@ func TestComposeLANScanRejectsImplicitHostPublishes(t *testing.T) {
 		{"long form port range without IP", "app", `{target: 80-81, published: 9999-10000}`, true},
 		{"long form all IPv4 interfaces", "app", `{target: 80, published: 9999, host_ip: 0.0.0.0}`, true},
 		{"long form all IPv6 interfaces", "app", `{target: 80, published: 9999, host_ip: "::"}`, true},
+		{"loopback IP with no host port", "app", `"127.0.0.1:80"`, true},
 		{"loopback short", "app", `"127.0.0.1:9999:80"`, false},
 		{"loopback short port range", "app", `"127.0.0.1:9999-10000:80-81"`, false},
 		{"loopback IPv6 short", "app", `"[::1]:9999:80"`, false},
