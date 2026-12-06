@@ -41,6 +41,8 @@ type Row struct {
 	TestedVersions   []string `json:"tested_versions"`
 	VersionStatus    string   `json:"version_status"`
 	Wire             string   `json:"wire"`
+	Auth             string   `json:"auth"`
+	ACP              bool     `json:"acp"`
 	Gateway          string   `json:"gateway"`
 	VerifyStatus     string   `json:"verify_status"`
 	VerifyCount      int      `json:"verify_count"`
@@ -55,7 +57,8 @@ func List(ctx context.Context, r *Registry, probe ProbeFunc) []Row {
 		row := Row{
 			ID: e.ID, DisplayName: e.DisplayName, Binary: e.Binary,
 			TestedVersions: make([]string, 0, len(e.TestedVersions)),
-			Wire:           e.Wire, Gateway: e.Gateway.Status,
+			Wire:           e.Wire, Auth: e.AuthMode(), ACP: e.ACP != nil && e.ACP.Support == "yes",
+			Gateway:      e.Gateway.Status,
 			VerifyStatus: e.VerifyStatus(), VerifyCount: len(e.VerifyPaths()),
 		}
 		for _, t := range e.TestedVersions {

@@ -93,7 +93,8 @@ func newHarnessListCommand(d harnessListDeps) *cobra.Command {
 		Use:   "list",
 		Short: "List registry harnesses and whether they are installed",
 		Long: `Lists every harness in the embedded harness registry: its wire protocol,
-whether it can be pointed at the AceTeam gateway, how many registry facts are
+whether it can be pointed at the AceTeam gateway (or authenticates with its own
+signed-in seat instead), how many registry facts are
 still marked VERIFY, and whether it is installed here with a version the
 registry has tested.
 
@@ -142,7 +143,7 @@ func writeHarnessJSON(w io.Writer, reg *harnessregistry.Registry, rows []harness
 
 func writeHarnessTable(w io.Writer, rows []harnessregistry.Row) {
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(tw, "ID\tINSTALLED\tVERSION\tTESTED_VERSIONS\tSTATUS\tWIRE\tGATEWAY\tVERIFY")
+	fmt.Fprintln(tw, "ID\tINSTALLED\tVERSION\tTESTED_VERSIONS\tSTATUS\tWIRE\tAUTH\tGATEWAY\tVERIFY")
 	for _, r := range rows {
 		version := r.InstalledVersion
 		if version == "" {
@@ -152,8 +153,8 @@ func writeHarnessTable(w io.Writer, rows []harnessregistry.Row) {
 		if tested == "" {
 			tested = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.ID, r.Installed, version, tested, r.VersionStatus, r.Wire, r.Gateway, verifyCell(r))
+		fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.ID, r.Installed, version, tested, r.VersionStatus, r.Wire, r.Auth, r.Gateway, verifyCell(r))
 	}
 	tw.Flush()
 	for _, r := range rows {

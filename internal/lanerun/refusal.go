@@ -17,6 +17,7 @@ type Reason string
 
 const (
 	ReasonGatewayWireUnsupported Reason = "gateway_wire_unsupported"
+	ReasonSeatAuthUnsupported    Reason = "seat_auth_unsupported"
 	ReasonProfileInvalid         Reason = "profile_invalid"
 	ReasonProfileUnknown         Reason = "profile_unknown"
 	ReasonProfileClass           Reason = "profile_class_unsupported"

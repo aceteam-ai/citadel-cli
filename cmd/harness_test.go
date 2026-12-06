@@ -70,7 +70,9 @@ func TestHarnessListTableAndJSONWithFakeProbe(t *testing.T) {
 		}
 	}
 
-	for _, re := range []string{`opencode\s+true\s+1\.19\.6\s+1\.19\.6\s+tested\s`, `qwen\s+true\s+7\.7\.7\s+0\.29\.2\s+untested\s`} {
+	for _, re := range []string{`opencode\s+true\s+1\.19\.6\s+1\.19\.6\s+tested\s`, `qwen\s+true\s+7\.7\.7\s+0\.29\.2\s+untested\s`,
+		`antigravity\s+false\s+-\s+1\.5\.25\s+not_installed\s+none\s+seat\s+unsupported\s`,
+		`claude\s+false\s+-\s+2\.1\.334\s+not_installed\s+anthropic_messages\s+gateway\s+unverified\s`} {
 		if !regexp.MustCompile(re).MatchString(table) {
 			t.Errorf("table row does not match %s:\n%s", re, table)
 		}
@@ -86,13 +88,15 @@ func TestHarnessListTableAndJSONWithFakeProbe(t *testing.T) {
 			VersionStatus    string   `json:"version_status"`
 			Wire             string   `json:"wire"`
 			Gateway          string   `json:"gateway"`
+			Auth             string   `json:"auth"`
+			ACP              bool     `json:"acp"`
 			VerifyStatus     string   `json:"verify_status"`
 		} `json:"harnesses"`
 	}
 	if err := json.Unmarshal([]byte(runHarnessList(t, d, "--json")), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.SchemaVersion != 1 || len(got.Harnesses) != 5 {
+	if got.SchemaVersion != 1 || len(got.Harnesses) != 6 {
 		t.Fatalf("json = %+v", got)
 	}
 	by := map[string]int{}
@@ -102,6 +106,12 @@ func TestHarnessListTableAndJSONWithFakeProbe(t *testing.T) {
 	oc := got.Harnesses[by["opencode"]]
 	if !oc.Installed || oc.InstalledVersion != "1.19.6" || oc.VersionStatus != "tested" || len(oc.TestedVersions) != 1 || oc.Wire != "openai_chat" || oc.Gateway != "unverified" {
 		t.Errorf("opencode = %+v", oc)
+	}
+	if a := got.Harnesses[by["antigravity"]]; a.Auth != "seat" || !a.ACP || a.Wire != "none" || a.Gateway != "unsupported" {
+		t.Errorf("antigravity = %+v", a)
+	}
+	if c := got.Harnesses[by["claude"]]; c.Auth != "gateway" || c.ACP {
+		t.Errorf("claude auth/acp = %q/%v, want the gateway default", c.Auth, c.ACP)
 	}
 	if q := got.Harnesses[by["qwen"]]; q.VersionStatus != "untested" || q.InstalledVersion != "7.7.7" {
 		t.Errorf("qwen = %+v", q)
@@ -117,8 +127,8 @@ func TestHarnessListAsRootDropsToTargetAndNeverUsesRootEnvironment(t *testing.T)
 		return agentsprobe.Target{Username: "owner", UID: 1234, GID: 5678, HomeDir: "/home/owner", PathEnv: "/home/owner/.npm-global/bin"}, nil
 	}
 	runHarnessList(t, harnessTestDeps(t, 0, resolve, f))
-	if len(f.calls) != 5 {
-		t.Fatalf("probed %d binaries, want 5", len(f.calls))
+	if len(f.calls) != 6 {
+		t.Fatalf("probed %d binaries, want 6", len(f.calls))
 	}
 	for i, o := range f.opts {
 		if o.DropTo == nil || o.DropTo.UID != 1234 || o.PathEnv != "/home/owner/.npm-global/bin" {

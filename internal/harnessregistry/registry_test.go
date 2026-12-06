@@ -82,7 +82,7 @@ func TestEmbeddedRegistryParsesAndMatchesSchema(t *testing.T) {
 	for _, e := range reg.Harnesses {
 		ids = append(ids, e.ID)
 	}
-	if got, want := strings.Join(ids, ","), "opencode,qwen,pi,claude,codex"; got != want {
+	if got, want := strings.Join(ids, ","), "opencode,qwen,pi,claude,codex,antigravity"; got != want {
 		t.Fatalf("ids = %s, want %s", got, want)
 	}
 	if err := compileSchema(t).Validate(embeddedMap(t)); err != nil {

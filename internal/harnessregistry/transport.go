@@ -20,6 +20,32 @@ var transportArgs = map[string][]string{
 	"pi_print":                 {"-p"},
 	"claude_print_stream_json": {"-p", "--output-format", "stream-json", "--verbose"},
 	"codex_exec":               {"exec"},
+	// antigravity_print selects the one-shot print mode of the Antigravity CLI.
+	// Its help text reads "--print  Run a single prompt non-interactively and
+	// print the response", which does not say whether the prompt is the flag's
+	// value or a positional argument. A runner must therefore place the prompt
+	// immediately after this prefix with no switch between them, and no runner
+	// renders a seat entry yet (see lanerun.CheckRenderable).
+	"antigravity_print": {"--print"},
+}
+
+// acpLaunchArgs is the code table of argv that starts a harness's ACP stdio
+// server, keyed by the closed launch id an entry's acp declaration names. Like
+// transportArgs it is code: no data file, platform message or task can add a
+// word to it. Each row is the arguments after the binary and carries no value
+// that comes from data.
+var acpLaunchArgs = map[string][]string{
+	"antigravity_acp": {"acp"},
+}
+
+// ACPLaunchIDs returns the known ACP launch ids, sorted.
+func ACPLaunchIDs() []string {
+	ids := make([]string, 0, len(acpLaunchArgs))
+	for id := range acpLaunchArgs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // TransportIDs returns the known headless transport ids, sorted.

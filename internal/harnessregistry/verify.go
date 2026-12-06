@@ -27,6 +27,10 @@ func walkVerify(v reflect.Value, path string, out *[]string) {
 		if v.String() == Verify {
 			*out = append(*out, path)
 		}
+	case reflect.Ptr:
+		if !v.IsNil() {
+			walkVerify(v.Elem(), path, out)
+		}
 	case reflect.Struct:
 		t := v.Type()
 		for i := 0; i < v.NumField(); i++ {

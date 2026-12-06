@@ -675,6 +675,22 @@ others, and execs exactly that resolved path), and `harnessregistry.List` strips
 characters from probed text. `TestEmbeddedRegistryHasNoPrivateDetails` guards the
 public file.
 
+`Entry.validateAuthAndACP` owns how a harness authenticates and whether it serves
+ACP (#2255). `auth` is a closed enum, absent meaning `gateway` (`Entry.AuthMode`),
+so every older entry is unchanged. `seat` means the harness uses its own
+signed-in seat: the entry then has wire `none` (only a seat entry may), gateway
+status `unsupported`, no gateway or model binding and no config-dir env switch
+(the seat lives in that directory), so it can never be gateway `supported` and the
+supported rule never applies to it. `lanerun.ParseProfiles` and
+`lanerun.CheckRenderable` refuse it with `seat_auth_unsupported` before any
+credential is rendered: a lane run starts the harness in a fresh home, which would
+be a signed-out harness, and driving a seat is #2265's job. `acp` declares stdio
+ACP support by naming a closed launch id; the argv is only the
+`acpLaunchArgs` code table (`Entry.ACPLaunchArgs`), and `session_transport: acp`
+and `acp.support: yes` must agree. `TestRegistry*` in `seat_acp_test.go` and
+`TestLaneSeat*` in `internal/lanerun/seat_test.go` pin it; `docs/lane-run.md`
+records what was observed of the real CLI.
+
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
 **Key Components:**

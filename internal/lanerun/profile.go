@@ -183,7 +183,8 @@ type rawDocument struct {
 // every profile against reg. It refuses unknown keys, anchors, aliases and
 // custom tags, free-text commands, soft limits, an unknown toolchain id, a
 // credential value, an unknown harness, and any harness whose registry gateway
-// status is not supported (reason gateway_wire_unsupported). Parsing is
+// status is not supported (reason gateway_wire_unsupported), or that
+// authenticates with its own seat (reason seat_auth_unsupported). Parsing is
 // atomic: one bad profile refuses the whole document.
 func ParseProfiles(raw []byte, reg *harnessregistry.Registry) (*ProfileSet, error) {
 	if reg == nil {
@@ -329,6 +330,9 @@ func resolveProfile(rp *rawProfile, reg *harnessregistry.Registry) (Profile, *Re
 	entry, ok := reg.Lookup(rp.Harness)
 	if !ok {
 		return Profile{}, refuse(ReasonHarnessUnknown, "harness is not in the registry")
+	}
+	if entry.AuthMode() == harnessregistry.AuthSeat {
+		return Profile{}, refuse(ReasonSeatAuthUnsupported, "harness "+entry.ID+" authenticates with its own seat, which a gateway lane run does not drive")
 	}
 	if entry.Gateway.Status != harnessregistry.GatewaySupported {
 		return Profile{}, refuse(ReasonGatewayWireUnsupported, "harness "+entry.ID+" is not gateway supported")

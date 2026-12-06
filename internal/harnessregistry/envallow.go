@@ -37,6 +37,9 @@ var allowedEnv = map[string]map[envClass][]string{
 		classModel:   {"OPENAI_MODEL"},
 	},
 	"pi": {},
+	// antigravity authenticates with its own seat and binds no gateway or
+	// isolation variable: no name was observed, so none is allowed.
+	"antigravity": {},
 	"claude": {
 		classBaseURL: {"ANTHROPIC_BASE_URL"},
 		classAPIKey:  {"ANTHROPIC_API_KEY"},
