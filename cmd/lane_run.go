@@ -121,7 +121,9 @@ recorded as gate_refused and marked unpublishable.`,
 			if err != nil {
 				return err
 			}
-			if !lanerun.Publishable(res.Record.Outcome) {
+			// The record's own flag, not the outcome alone: it also reflects a failed
+			// cleanup of the run directory.
+			if !res.Record.Publishable {
 				return fmt.Errorf("lane run ended %s (%s); the outbox is kept for audit and is not publishable",
 					res.Record.Outcome, res.Record.OutcomeClass)
 			}

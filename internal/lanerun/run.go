@@ -436,6 +436,11 @@ func (r *runner) execute(ctx context.Context, ws *workspace, rendered *Rendered)
 	if err := proc.Kill(); err != nil {
 		r.obs.ContainmentFailed = true
 	}
+	// One last look at the whole run directory: a harness that exits faster than
+	// the sampler's first tick must not slip past the cap.
+	if size, _ := scanTree(r.root, ws.work); size > r.p.Caps.MaxWorktreeBytes {
+		r.obs.CapExceeded = true
+	}
 	if waitErr != nil {
 		r.obs.SpawnFailed = true
 		return
@@ -462,8 +467,8 @@ func (r *runner) collect(ctx context.Context, ws *workspace, sess GatewaySession
 	diff, files, tooBig, snapFindings, err := ws.diff(gctx, r.d.WorkRoot, r.p.Caps.MaxPatchBytes, r.p.Caps.MaxWorktreeBytes)
 	r.diffCleanupFailed = ws.diffCleanupFailed
 	if errors.Is(err, errCheckoutLarge) {
-		// The run directory outgrew its cap; the snapshot refuses to copy it. The
-		// run is recorded without a patch and the cap outcome decides.
+		// The checkout outgrew the cap, so the snapshot refuses to copy it. The run
+		// is recorded without a patch and the cap outcome decides.
 		r.patchOver = true
 		r.findings = append(r.findings, GateFinding{Kind: GatePatchTooLarge})
 		r.obs.GateRefused, r.obs.PatchNonEmpty = true, true
@@ -488,7 +493,7 @@ func (r *runner) collect(ctx context.Context, ws *workspace, sess GatewaySession
 		MaxReportBytes: r.p.Caps.MaxReportBytes,
 		Literals:       append(append(HostLiterals(), r.d.Literals...), ep.HarnessKey),
 	}
-	r.findings = append(snapFindings, EvaluateGate(cfg, facts, report)...)
+	r.findings = append(RedactFindings(cfg.Literals, snapFindings), EvaluateGate(cfg, facts, report)...)
 	if bad {
 		r.findings = append(r.findings, GateFinding{Kind: GateInvalidPath, Path: OutboxReport})
 	}

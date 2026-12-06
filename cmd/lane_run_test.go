@@ -145,6 +145,15 @@ func TestLaneRunPrintsTheOutcomeAndFailsForAnUnpublishableRun(t *testing.T) {
 	if _, err = runLaneRunCmd(d, args...); err == nil || !strings.Contains(err.Error(), "gate_refused") {
 		t.Fatalf("an unpublishable run exited cleanly: %v", err)
 	}
+	// A success whose run directory could not be removed is not publishable, and
+	// the exit status must say so even though the outcome alone would not.
+	d.run = func(_ context.Context, deps lanerun.Deps, _ lanerun.Profile, _ lanerun.Task) (*lanerun.Result, error) {
+		return &lanerun.Result{RunID: "lane-0123456789abcdef", OutboxDir: filepath.Join(deps.OutboxRoot, "x"),
+			Record: lanerun.RunRecord{Outcome: lanerun.OutcomeSuccess, OutcomeClass: lanerun.ClassSuccess, Publishable: false, CleanupFailed: true}}, nil
+	}
+	if _, err = runLaneRunCmd(d, args...); err == nil {
+		t.Fatal("a success with a failed cleanup exited zero")
+	}
 }
 
 func TestLaneRunRequiresItsFlagsAndRefusesAnUnknownProfile(t *testing.T) {

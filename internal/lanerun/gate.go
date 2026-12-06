@@ -393,3 +393,30 @@ func containsToken(text, lit string) bool {
 func isWordByte(b byte) bool {
 	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }
+
+// RedactFindings makes findings that name a path (the ones the snapshot makes for
+// files it refused to copy, whose names the harness chose) safe to store: a name
+// that is not a clean relative path is dropped from the finding, and a name that
+// carries a host detail or the stand-in key is never echoed; it is replaced by
+// "(redacted)" and a public_detail finding is added, exactly as for the names in
+// a patch.
+func RedactFindings(literals []string, in []GateFinding) []GateFinding {
+	out := make([]GateFinding, 0, len(in))
+	for _, f := range in {
+		if f.Path == "" {
+			out = append(out, f)
+			continue
+		}
+		if !cleanRelPath(f.Path) {
+			f.Path = ""
+			out = append(out, GateFinding{Kind: GateInvalidPath})
+			continue
+		}
+		if len(scanText(literals, f.Path, "", 0)) > 0 {
+			f.Path = "(redacted)"
+			out = append(out, GateFinding{Kind: GatePublicDetail})
+		}
+		out = append(out, f)
+	}
+	return out
+}

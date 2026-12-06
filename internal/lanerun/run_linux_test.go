@@ -86,7 +86,8 @@ type fixture struct {
 
 func gitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"}, args...)...)
+	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false",
+		"-c", "gc.auto=0", "-c", "maintenance.auto=false"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
@@ -113,7 +114,7 @@ func skipOrFail(t *testing.T, why string) {
 func searchDirs(t *testing.T, bin, gitPath string) []string {
 	t.Helper()
 	dirs := []string{bin}
-	for _, tool := range []string{"sh", "sleep", "mkdir", "cat", "env", "printf", "touch", "ln", "pwd", "echo", "kill"} {
+	for _, tool := range []string{"sh", "sleep", "mkdir", "cat", "env", "printf", "touch", "ln", "pwd", "echo", "kill", "mkfifo"} {
 		if p, err := exec.LookPath(tool); err == nil {
 			dirs = append(dirs, filepath.Dir(p))
 		}
@@ -1113,10 +1114,21 @@ func TestSnapshotTreeStopsOnACancelledContext(t *testing.T) {
 	}
 }
 
-func TestSnapshotTreeRefusesAPipeWithoutBlocking(t *testing.T) {
+func TestSnapshotTreeDoesNotBlockOnAFileSwappedForAPipeAfterTheWalk(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
-	if err := syscall.Mkfifo(filepath.Join(src, "pipe"), 0o644); err != nil {
-		t.Skip("cannot make a pipe")
+	file := filepath.Join(src, "swap")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := snapshotBeforeOpen
+	defer func() { snapshotBeforeOpen = old }()
+	snapshotBeforeOpen = func(rel string) {
+		if rel == "swap" {
+			_ = os.Remove(file)
+			if err := syscall.Mkfifo(file, 0o644); err != nil {
+				t.Errorf("mkfifo: %v", err)
+			}
+		}
 	}
 	done := make(chan []GateFinding, 1)
 	go func() {
@@ -1129,7 +1141,100 @@ func TestSnapshotTreeRefusesAPipeWithoutBlocking(t *testing.T) {
 			t.Fatalf("findings %+v", fs)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("the snapshot blocked on a pipe")
+		// Unblock the stuck open so the goroutine does not outlive the test.
+		if f, err := os.OpenFile(file, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			f.Close()
+		}
+		t.Fatal("the snapshot blocked opening a file swapped for a pipe")
+	}
+}
+
+func TestRunRedactsSnapshotFindingNames(t *testing.T) {
+	f := newFixture(t)
+	f.deps.Literals = []string{"synthhost-77"}
+	f.harness(`
+mkfifo "pkg/synthhost-77-standin-key-0000"
+printf 'r\n' > .lane/REPORT.md
+`)
+	res := f.mustRun()
+	if res.Record.Outcome != OutcomeGateRefused {
+		t.Fatalf("outcome %s gate %+v", res.Record.Outcome, res.Record.Gate)
+	}
+	raw, _ := os.ReadFile(filepath.Join(res.OutboxDir, OutboxRunJSON))
+	for _, bad := range []string{"synthhost-77", "standin-key-0000"} {
+		if strings.Contains(string(raw), bad) {
+			t.Fatalf("run.json echoes %q from a refused file name: %s", bad, raw)
+		}
+	}
+	var special, detail bool
+	for _, g := range res.Record.Gate {
+		special = special || g.Kind == GateSpecialFile
+		detail = detail || g.Kind == GatePublicDetail
+	}
+	if !special || !detail {
+		t.Fatalf("findings %+v", res.Record.Gate)
+	}
+}
+
+func TestRunFinalScanCatchesAFastHarnessOverTheCap(t *testing.T) {
+	for name, body := range map[string]string{
+		"run directory": `
+i=0; while [ $i -lt 4000 ]; do echo "padding padding padding padding padding padding padding padding padding" >> "$HOME/big.txt"; i=$((i+1)); done
+echo 'package pkg' > pkg/small.go
+printf 'r\n' > .lane/REPORT.md
+`,
+		"checkout": `
+i=0; while [ $i -lt 4000 ]; do echo "padding padding padding padding padding padding padding padding padding" >> pkg/big.txt; i=$((i+1)); done
+printf 'r\n' > .lane/REPORT.md
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.deps.PollInterval = time.Hour // the sampler never gets a tick
+			f.profile.Caps.MaxWorktreeBytes = 64 << 10
+			f.harness(body)
+			res := f.mustRun()
+			if res.Record.Outcome != OutcomeResourceCap || res.Record.Publishable {
+				t.Fatalf("outcome %s publishable=%v", res.Record.Outcome, res.Record.Publishable)
+			}
+		})
+	}
+}
+
+func TestRunRefusesWhenGitLacksTheAttributeSourceOption(t *testing.T) {
+	f := newFixture(t)
+	f.harness(successBody)
+	old := filepath.Join(t.TempDir(), "git")
+	sh, _ := exec.LookPath("sh")
+	if err := os.WriteFile(old, []byte("#!"+sh+"\nfor a in \"$@\"; do case \"$a\" in --attr-source*) exit 129;; esac; done\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.deps.GitBinary = old
+	_, err := f.run()
+	if err == nil || reasonOf(t, err) != ReasonBinaryUnavailable {
+		t.Fatalf("got %v", err)
+	}
+	f.workRootEmpty()
+	if _, statErr := os.Stat(filepath.Join(f.dumps, "env.txt")); statErr == nil {
+		t.Fatal("the harness ran")
+	}
+}
+
+func TestRunRecordsAFailedDiffDirectoryRemoval(t *testing.T) {
+	f := newFixture(t)
+	f.harness(successBody)
+	old := removeDiffDir
+	defer func() { removeDiffDir = old }()
+	removeDiffDir = func(dir string) error {
+		_ = removeAll(dir)
+		return errors.New("removal failed")
+	}
+	res := f.mustRun()
+	if !res.Record.CleanupFailed || res.Record.Publishable {
+		t.Fatalf("a failed diff directory removal was not recorded: %+v", res.Record)
+	}
+	if res.Record.Outcome != OutcomeSuccess {
+		t.Fatalf("outcome %s", res.Record.Outcome)
 	}
 }
 
@@ -1147,10 +1252,8 @@ func TestDescendantsExemptionNeedsTheStartTimeToMatch(t *testing.T) {
 	if !ok || info.start == "" {
 		t.Fatalf("child not found with a start time: %+v", all)
 	}
-	// Other tests leave reparented zombies behind in this process; only the
-	// pid under test matters.
-	if got, _ := descendants(os.Getpid(), map[int]string{other.Process.Pid: info.start}); got[other.Process.Pid] != (procInfo{}) {
-		t.Fatal("a matching exemption did not skip the child")
+	if got, _ := descendants(os.Getpid(), map[int]string{other.Process.Pid: info.start}); len(got) != 0 {
+		t.Fatalf("a matching exemption did not skip the child: %+v", got)
 	}
 	if got, _ := descendants(os.Getpid(), map[int]string{other.Process.Pid: "1"}); got[other.Process.Pid].start == "" {
 		t.Fatal("a reused pid (different start time) was spared")

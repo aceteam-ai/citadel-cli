@@ -28,6 +28,16 @@ var commitPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 const gitStepTimeout = 2 * time.Minute
 
+// snapshotTimeout bounds the copy of the checkout. A var so a test can shorten it.
+var snapshotTimeout = 2 * time.Minute
+
+// removeDiffDir removes the directory diff works in; a seam for tests.
+var removeDiffDir = removeAll
+
+// snapshotBeforeOpen runs just before the snapshot opens a regular file it saw
+// in the walk. It does nothing in production; a test uses it to swap the file.
+var snapshotBeforeOpen = func(rel string) {}
+
 // gitTool runs git with a scrubbed environment. Git is the runner's own tool: it
 // never runs against the harness-writable .git directory (see workspace.diff).
 type gitTool struct {
@@ -231,7 +241,7 @@ func (w *workspace) diff(ctx context.Context, parent string, maxPatch, maxSnapsh
 	}
 	// The fresh directory holds a copy of the checkout; failing to remove it is
 	// recorded like a failed run directory removal.
-	defer func() { w.diffCleanupFailed = removeAll(dir) != nil }()
+	defer func() { w.diffCleanupFailed = removeDiffDir(dir) != nil }()
 	home := filepath.Join(dir, "home")
 	snap := filepath.Join(dir, "snap")
 	repo := filepath.Join(dir, "repo")
@@ -259,7 +269,9 @@ func (w *workspace) diff(ctx context.Context, parent string, maxPatch, maxSnapsh
 	if err != nil {
 		return nil, nil, false, nil, err
 	}
-	findings, err = snapshotTree(ctx, w.work, snap, maxSnapshot)
+	sctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
+	defer cancel()
+	findings, err = snapshotTree(sctx, w.work, snap, maxSnapshot)
 	if err != nil {
 		return nil, nil, false, nil, err
 	}
@@ -354,6 +366,7 @@ func snapshotTree(ctx context.Context, src, dst string, maxBytes int64) ([]GateF
 		case d.Type().IsRegular():
 			// O_NONBLOCK, so a file swapped for a pipe after the walk cannot hang
 			// the runner; the type is checked on the opened descriptor.
+			snapshotBeforeOpen(rel)
 			f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				note(GateInvalidPath, rel)

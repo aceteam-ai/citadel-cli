@@ -5,6 +5,8 @@ import (
 	"os/user"
 	"strings"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
 func kinds(fs []GateFinding) map[GateKind]int {
@@ -195,5 +197,35 @@ func TestGateRefusesAFileThatBecomesExecutable(t *testing.T) {
 	got := EvaluateGate(baseGate(), p, nil)
 	if kinds(got)[GateModeChange] != 2 {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func TestHostLiteralsIncludeThePlatformHomeResolver(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	want, err := platform.UserHomeDir()
+	if err != nil || want == "" {
+		t.Skip("no platform home")
+	}
+	if !contains(HostLiterals(), want) {
+		t.Fatalf("the platform home %q is not among the host literals", want)
+	}
+}
+
+func TestRedactFindingsNeverEchoesAHostDetailOrAnUncleanName(t *testing.T) {
+	in := []GateFinding{
+		{Kind: GateSpecialFile, Path: "pkg/ok"},
+		{Kind: GateSpecialFile, Path: "pkg/hostlit-9"},
+		{Kind: GateSpecialFile, Path: "../escape"},
+		{Kind: GateModeChange},
+	}
+	out := RedactFindings([]string{"hostlit-9"}, in)
+	for _, f := range out {
+		if strings.Contains(f.Path, "hostlit") || strings.Contains(f.Path, "..") {
+			t.Fatalf("finding echoes a name: %+v", f)
+		}
+	}
+	if kinds(out)[GatePublicDetail] != 1 || kinds(out)[GateInvalidPath] != 1 || kinds(out)[GateSpecialFile] != 2 {
+		t.Fatalf("%+v", out)
 	}
 }
