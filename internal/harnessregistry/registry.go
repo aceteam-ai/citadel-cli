@@ -8,9 +8,12 @@
 // keyed by a closed transport id. Two kinds of name in the data still reach a
 // harness's argv or environment once a runner renders them: a Switch flag and an
 // env variable name. Both are therefore closed too: flag names must be in
-// allowedFlags, and env names must not be a loader or runtime variable
-// (deniedEnvName). Values are bounded and cannot start with a dash. Anything not
-// yet verified is the literal VERIFY, never a guess.
+// allowedFlags (and a flag switch carries no value), and an env name must be in
+// the per-harness, per-class allowlist in envallow.go, so a proxy, CA bundle,
+// git, editor, shell hook, Electron or command-interpreter variable can never be
+// named. Values are bounded and cannot start with a dash. Anything not yet
+// verified is the literal VERIFY, never a guess; a field with nothing to turn
+// off is the literal not_applicable.
 //
 // Decoding is strict, in the style of the harness-driver profile parsers: the
 // file size is capped before decoding, unknown fields and trailing data are
@@ -60,6 +63,7 @@ const (
 	BindingEnv             = "env"
 	BindingTemplate        = "template"
 	BindingNone            = "none"
+	NotApplicable          = "not_applicable"
 	SwitchEnv              = "env"
 	SwitchFlag             = "flag"
 	SwitchNone             = "none"
@@ -206,8 +210,8 @@ var (
 	installMethods   = set(InstallNPM, InstallManual)
 	sessionTransport = setV("acp", "claude_stream", "codex_app_server", "pi_rpc", "none")
 	usageSources     = setV("json_events", "none")
-	bindingKinds     = setV(BindingEnv, BindingTemplate, BindingNone)
-	switchKinds      = setV(SwitchEnv, SwitchFlag, SwitchNone)
+	bindingKinds     = setV(BindingEnv, BindingTemplate, BindingNone, NotApplicable)
+	switchKinds      = setV(SwitchEnv, SwitchFlag, SwitchNone, NotApplicable)
 	modelRoles       = set("primary", "opus", "sonnet", "haiku", "fable", "small_fast", "subagent",
 		"default", "workflow_subagent", "auto_mode", "bg_classifier", "delegated_check")
 	// allowedFlags is the closed set of flag names a Switch may carry. A new
@@ -234,23 +238,6 @@ func setV(v ...string) map[string]bool {
 	m := set(v...)
 	m[Verify] = true
 	return m
-}
-
-// deniedEnvName reports whether name is a loader, interpreter or shell variable
-// that must never be set from data: setting any of them would change what a
-// harness (or the tools it starts) executes rather than how it is configured.
-func deniedEnvName(name string) bool {
-	switch name {
-	case "PATH", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "CDPATH", "TMPDIR", "PWD", "OLDPWD",
-		"USER", "LOGNAME", "GCONV_PATH", "LOCPATH", "NLSPATH":
-		return true
-	}
-	for _, p := range []string{"NODE_", "LD_", "DYLD_", "PYTHON", "PERL", "RUBY", "MALLOC_"} {
-		if strings.HasPrefix(name, p) {
-			return true
-		}
-	}
-	return false
 }
 
 // Parse strictly decodes and validates a registry document.
@@ -410,22 +397,30 @@ func (e *Entry) validate() error {
 	if !usageSources[e.UsageSource] {
 		return fmt.Errorf("unknown usage_source %q", e.UsageSource)
 	}
-	if err := e.Gateway.validate(e.Wire); err != nil {
+	if err := e.Gateway.validate(e.ID, e.Wire); err != nil {
 		return fmt.Errorf("gateway: %w", err)
 	}
-	if err := e.ConfigIsolation.validate(); err != nil {
+	if err := e.ConfigIsolation.validate(e.ID); err != nil {
 		return fmt.Errorf("config_isolation: %w", err)
 	}
 	if e.Gateway.Status == GatewaySupported {
-		// A run needs a config dir it can relocate and a way to stop the harness
-		// updating itself; without both, the gateway binding is not a fact the
-		// runner can rely on.
+		// A run needs a config dir it can relocate, a way to stop the harness
+		// updating itself, and a way to keep the repository's own settings and
+		// instruction files out of the run (or an explicit statement that there
+		// is nothing to turn off). VERIFY and none are not facts a runner can
+		// rely on.
 		if e.ConfigIsolation.ConfigDir.Kind != SwitchEnv ||
-			(e.ConfigIsolation.DisableAutoupdate.Kind != SwitchEnv && e.ConfigIsolation.DisableAutoupdate.Kind != SwitchFlag) {
+			!switchBound(e.ConfigIsolation.DisableAutoupdate, false) {
 			return errors.New("supported gateway must bind config_dir and disable_autoupdate")
 		}
+		if !switchBound(e.ConfigIsolation.DisableProjectCfg, true) {
+			return errors.New("supported gateway must bind disable_project_config or mark it not_applicable")
+		}
+		if !switchBound(e.Instructions.Disable, true) {
+			return errors.New("supported gateway must bind instructions.disable or mark it not_applicable")
+		}
 	}
-	if err := e.Instructions.validate(); err != nil {
+	if err := e.Instructions.validate(e.ID); err != nil {
 		return fmt.Errorf("instructions: %w", err)
 	}
 	if !mcpSupport[e.MCP.Support] || !mcpShapes[e.MCP.ConfigShape] || !mcpFilters[e.MCP.ToolFilter] {
@@ -443,6 +438,28 @@ func (e *Entry) validate() error {
 		}
 	}
 	return nil
+}
+
+// switchBound reports whether s names a real switch (an env variable or a flag),
+// or, when allowNA, is explicitly marked not applicable.
+func switchBound(s Switch, allowNA bool) bool {
+	switch s.Kind {
+	case SwitchEnv, SwitchFlag:
+		return true
+	case NotApplicable:
+		return allowNA
+	}
+	return false
+}
+
+func bindingBound(b Binding, allowNA bool) bool {
+	switch b.Kind {
+	case BindingEnv, BindingTemplate:
+		return true
+	case NotApplicable:
+		return allowNA
+	}
+	return false
 }
 
 func (i Install) validate() error {
@@ -464,20 +481,20 @@ func (i Install) validate() error {
 	return nil
 }
 
-func (g Gateway) validate(wire string) error {
+func (g Gateway) validate(id, wire string) error {
 	if !gatewayStatuses[g.Status] {
 		return fmt.Errorf("unknown status %q", g.Status)
 	}
 	if len(g.Models) > maxModels {
 		return errors.New("too many model bindings")
 	}
-	if err := g.BaseURL.validate(); err != nil {
+	if err := g.BaseURL.validate(id, classBaseURL); err != nil {
 		return fmt.Errorf("base_url: %w", err)
 	}
-	if err := g.APIKey.validate(); err != nil {
+	if err := g.APIKey.validate(id, classAPIKey); err != nil {
 		return fmt.Errorf("api_key: %w", err)
 	}
-	if err := g.TraceHeader.validate(); err != nil {
+	if err := g.TraceHeader.validate(id, classTrace); err != nil {
 		return fmt.Errorf("trace_header: %w", err)
 	}
 	roles := map[string]bool{}
@@ -489,7 +506,7 @@ func (g Gateway) validate(wire string) error {
 			return fmt.Errorf("model role %q listed twice", m.Role)
 		}
 		roles[m.Role] = true
-		if err := m.Binding.validate(); err != nil {
+		if err := m.Binding.validate(id, classModel); err != nil {
 			return fmt.Errorf("model %s: %w", m.Role, err)
 		}
 	}
@@ -506,6 +523,9 @@ func (g Gateway) validate(wire string) error {
 			return fmt.Errorf("supported gateway must name %s", name)
 		}
 	}
+	if !bindingBound(g.TraceHeader, true) {
+		return errors.New("supported gateway must bind trace_header or mark it not_applicable")
+	}
 	if !roles["primary"] {
 		return errors.New("supported gateway must bind the primary model variable")
 	}
@@ -517,7 +537,7 @@ func (g Gateway) validate(wire string) error {
 	return nil
 }
 
-func (b Binding) validate() error {
+func (b Binding) validate(id string, class envClass) error {
 	if !bindingKinds[b.Kind] {
 		return fmt.Errorf("unknown binding kind %q", b.Kind)
 	}
@@ -526,8 +546,8 @@ func (b Binding) validate() error {
 		if !envPattern.MatchString(b.Name) || b.Slot != "" {
 			return errors.New("env binding needs a variable name and no slot")
 		}
-		if deniedEnvName(b.Name) {
-			return fmt.Errorf("env variable %q is a loader or runtime variable", b.Name)
+		if !envAllowed(id, class, b.Name) {
+			return fmt.Errorf("env variable %q is not an allowed %s variable for %q", b.Name, class, id)
 		}
 	case BindingTemplate:
 		if !templates[b.Name] || !slotPattern.MatchString(b.Slot) {
@@ -535,13 +555,13 @@ func (b Binding) validate() error {
 		}
 	default:
 		if b.Name != "" || b.Slot != "" {
-			return errors.New("a none or VERIFY binding carries no name or slot")
+			return errors.New("a none, not_applicable or VERIFY binding carries no name or slot")
 		}
 	}
 	return nil
 }
 
-func (s Switch) validate() error {
+func (s Switch) validate(id string, class envClass) error {
 	if !switchKinds[s.Kind] {
 		return fmt.Errorf("unknown switch kind %q", s.Kind)
 	}
@@ -553,27 +573,32 @@ func (s Switch) validate() error {
 		if !envPattern.MatchString(s.Name) {
 			return errors.New("env switch needs a variable name")
 		}
-		if deniedEnvName(s.Name) {
-			return fmt.Errorf("env variable %q is a loader or runtime variable", s.Name)
+		if !envAllowed(id, class, s.Name) {
+			return fmt.Errorf("env variable %q is not an allowed %s variable for %q", s.Name, class, id)
 		}
 	case SwitchFlag:
 		if !flagPattern.MatchString(s.Name) || !allowedFlags[s.Name] {
 			return fmt.Errorf("flag %q is not in the allowed flag table", s.Name)
 		}
+		// A flag switch is valueless: a value could be rendered as the next argv
+		// token, which for these harnesses is the prompt.
+		if s.Value != "" {
+			return errors.New("a flag switch carries no value")
+		}
 	default:
 		if s.Name != "" || s.Value != "" {
-			return errors.New("a none or VERIFY switch carries no name or value")
+			return errors.New("a none, not_applicable or VERIFY switch carries no name or value")
 		}
 	}
 	return nil
 }
 
-func (c ConfigIsolation) validate() error {
-	for name, s := range map[string]Switch{
-		"config_dir": c.ConfigDir, "disable_project_config": c.DisableProjectCfg, "disable_autoupdate": c.DisableAutoupdate,
+func (c ConfigIsolation) validate(id string) error {
+	for class, s := range map[envClass]Switch{
+		classConfigDir: c.ConfigDir, classProjectConfig: c.DisableProjectCfg, classAutoupdate: c.DisableAutoupdate,
 	} {
-		if err := s.validate(); err != nil {
-			return fmt.Errorf("%s: %w", name, err)
+		if err := s.validate(id, class); err != nil {
+			return fmt.Errorf("%s: %w", class, err)
 		}
 	}
 	if c.ConfigDir.Kind == SwitchFlag {
@@ -582,7 +607,7 @@ func (c ConfigIsolation) validate() error {
 	return nil
 }
 
-func (i Instructions) validate() error {
+func (i Instructions) validate(id string) error {
 	if len(i.Reads) > maxReads {
 		return errors.New("too many instruction files")
 	}
@@ -591,7 +616,7 @@ func (i Instructions) validate() error {
 			return fmt.Errorf("instruction file %q is not a bare file name", f)
 		}
 	}
-	return i.Disable.validate()
+	return i.Disable.validate(id, classInstructions)
 }
 
 func (s Signal) validate() error {

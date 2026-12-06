@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -36,12 +37,25 @@ func byID(t *testing.T, m map[string]any, id string) map[string]any {
 }
 
 // supportedMap returns the embedded document with claude (which binds every
-// variable and both isolation switches) marked supported. The shipped registry
-// has no supported entry yet, so rules about supported entries run on this.
+// variable, the config dir and the autoupdate switch) marked supported. The
+// shipped registry has no supported entry yet and claude's project-config switch
+// is still VERIFY, so the fixture marks that one not_applicable to satisfy the
+// supported rule; rules about supported entries run on this.
 func supportedMap(t *testing.T) map[string]any {
 	t.Helper()
 	m := embeddedMap(t)
-	byID(t, m, "claude")["gateway"].(map[string]any)["status"] = "supported"
+	e := byID(t, m, "claude")
+	e["gateway"].(map[string]any)["status"] = "supported"
+	e["config_isolation"].(map[string]any)["disable_project_config"] = map[string]any{"kind": "not_applicable"}
+	return m
+}
+
+// supportedMapInto applies the supported-fixture edits to m and returns it.
+func supportedMapInto(t *testing.T, m map[string]any) map[string]any {
+	t.Helper()
+	e := byID(t, m, "claude")
+	e["gateway"].(map[string]any)["status"] = "supported"
+	e["config_isolation"].(map[string]any)["disable_project_config"] = map[string]any{"kind": "not_applicable"}
 	return m
 }
 
@@ -129,29 +143,74 @@ func TestParseAndSchemaRefuseBadDocuments(t *testing.T) {
 			harnessAt(m, 2)["instructions"].(map[string]any)["disable"] = map[string]any{"kind": "flag", "name": "--a --b"}
 		}},
 		{name: "supported with VERIFY base url", edit: func(m map[string]any) {
-			e := byID(t, m, "claude")
-			e["gateway"].(map[string]any)["status"] = "supported"
+			e := byID(t, supportedMapInto(t, m), "claude")
 			e["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "VERIFY"}
 		}},
 		{name: "supported without primary model", edit: func(m map[string]any) {
-			e := byID(t, m, "claude")
-			e["gateway"].(map[string]any)["status"] = "supported"
+			e := byID(t, supportedMapInto(t, m), "claude")
 			e["gateway"].(map[string]any)["models"] = []any{}
 		}},
 		{name: "supported with VERIFY config_dir", edit: func(m map[string]any) {
-			e := byID(t, m, "claude")
-			e["gateway"].(map[string]any)["status"] = "supported"
+			e := byID(t, supportedMapInto(t, m), "claude")
 			e["config_isolation"].(map[string]any)["config_dir"] = map[string]any{"kind": "VERIFY"}
 		}},
 		{name: "supported with VERIFY disable_autoupdate", edit: func(m map[string]any) {
-			e := byID(t, m, "claude")
-			e["gateway"].(map[string]any)["status"] = "supported"
+			e := byID(t, supportedMapInto(t, m), "claude")
 			e["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "VERIFY"}
 		}},
 		{name: "supported with none disable_autoupdate", edit: func(m map[string]any) {
-			e := byID(t, m, "claude")
-			e["gateway"].(map[string]any)["status"] = "supported"
+			e := byID(t, supportedMapInto(t, m), "claude")
 			e["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "none"}
+		}},
+		{name: "supported with VERIFY disable_project_config", edit: func(m map[string]any) {
+			e := byID(t, supportedMapInto(t, m), "claude")
+			e["config_isolation"].(map[string]any)["disable_project_config"] = map[string]any{"kind": "VERIFY"}
+		}},
+		{name: "supported with none disable_project_config", edit: func(m map[string]any) {
+			e := byID(t, supportedMapInto(t, m), "claude")
+			e["config_isolation"].(map[string]any)["disable_project_config"] = map[string]any{"kind": "none"}
+		}},
+		{name: "supported with VERIFY instructions.disable", edit: func(m map[string]any) {
+			e := byID(t, supportedMapInto(t, m), "claude")
+			e["instructions"].(map[string]any)["disable"] = map[string]any{"kind": "VERIFY"}
+		}},
+		{name: "supported with none instructions.disable", edit: func(m map[string]any) {
+			e := byID(t, supportedMapInto(t, m), "claude")
+			e["instructions"].(map[string]any)["disable"] = map[string]any{"kind": "none"}
+		}},
+		{name: "supported with VERIFY trace_header", edit: func(m map[string]any) {
+			e := byID(t, supportedMapInto(t, m), "claude")
+			e["gateway"].(map[string]any)["trace_header"] = map[string]any{"kind": "VERIFY"}
+		}},
+		{name: "supported with none trace_header", edit: func(m map[string]any) {
+			e := byID(t, supportedMapInto(t, m), "claude")
+			e["gateway"].(map[string]any)["trace_header"] = map[string]any{"kind": "none"}
+		}},
+		{name: "not_applicable config_dir on a supported entry", edit: func(m map[string]any) {
+			e := byID(t, supportedMapInto(t, m), "claude")
+			e["config_isolation"].(map[string]any)["config_dir"] = map[string]any{"kind": "not_applicable"}
+		}},
+		{name: "not_applicable disable_autoupdate on a supported entry", edit: func(m map[string]any) {
+			e := byID(t, supportedMapInto(t, m), "claude")
+			e["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "not_applicable"}
+		}},
+		{name: "not_applicable with a name", edit: func(m map[string]any) {
+			harnessAt(m, 0)["gateway"].(map[string]any)["trace_header"] = map[string]any{"kind": "not_applicable", "name": "X"}
+		}},
+		{name: "flag switch with a value", edit: func(m map[string]any) {
+			harnessAt(m, 3)["instructions"].(map[string]any)["disable"] = map[string]any{"kind": "flag", "name": "--bare", "value": "x"}
+		}},
+		{name: "flag switch with a value on another entry", edit: func(m map[string]any) {
+			harnessAt(m, 2)["instructions"].(map[string]any)["disable"] = map[string]any{"kind": "flag", "name": "--no-context-files", "value": "1"}
+		}},
+		{name: "allowed env name in the wrong class", edit: func(m map[string]any) {
+			harnessAt(m, 3)["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "env", "name": "ANTHROPIC_API_KEY"}
+		}},
+		{name: "env name of another harness", parseOnly: true, edit: func(m map[string]any) {
+			harnessAt(m, 3)["gateway"].(map[string]any)["api_key"] = map[string]any{"kind": "env", "name": "OPENAI_API_KEY"}
+		}},
+		{name: "env binding on a harness with no env names", parseOnly: true, edit: func(m map[string]any) {
+			harnessAt(m, 2)["gateway"].(map[string]any)["api_key"] = map[string]any{"kind": "env", "name": "OPENAI_API_KEY"}
 		}},
 		{name: "loader env as a binding", edit: func(m map[string]any) {
 			harnessAt(m, 1)["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "env", "name": "NODE_OPTIONS"}
@@ -224,6 +283,90 @@ func TestParseAndSchemaRefuseBadDocuments(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// refusedEnvNames are variables that change what runs or where traffic goes. No
+// binding or switch of any class may name one.
+var refusedEnvNames = []string{
+	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "SOCKS_PROXY",
+	"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+	"GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_EXEC_PATH", "GIT_PAGER",
+	"EDITOR", "VISUAL", "PAGER", "BROWSER",
+	"PROMPT_COMMAND", "PS1", "PS4", "BASH_ENV", "ENV", "ZDOTDIR", "SHELL", "IFS",
+	"ELECTRON_RUN_AS_NODE", "ELECTRON_ENABLE_LOGGING", "NODE_OPTIONS", "NODE_PATH",
+	"COMSPEC", "PATHEXT", "SYSTEMROOT", "WINDIR", "USERPROFILE", "TEMP", "TMP", "APPDATA",
+	"LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "PATH", "HOME", "XDG_CONFIG_HOME",
+	"JAVA_TOOL_OPTIONS", "PYTHONPATH", "BUN_INSTALL", "NPM_CONFIG_PREFIX", "CLAUDE_CODE_SHELL_PREFIX",
+}
+
+// Each refused name is refused at every binding and switch position, by Parse
+// and by the schema.
+func TestEnvNameAllowlistRefusesEveryDangerousClass(t *testing.T) {
+	positions := map[string]func(m map[string]any, name string){
+		"base_url": func(m map[string]any, n string) {
+			byID(t, m, "claude")["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "env", "name": n}
+		},
+		"api_key": func(m map[string]any, n string) {
+			byID(t, m, "claude")["gateway"].(map[string]any)["api_key"] = map[string]any{"kind": "env", "name": n}
+		},
+		"trace_header": func(m map[string]any, n string) {
+			byID(t, m, "claude")["gateway"].(map[string]any)["trace_header"] = map[string]any{"kind": "env", "name": n}
+		},
+		"model": func(m map[string]any, n string) {
+			byID(t, m, "claude")["gateway"].(map[string]any)["models"] = []any{
+				map[string]any{"role": "primary", "binding": map[string]any{"kind": "env", "name": n}}}
+		},
+		"config_dir": func(m map[string]any, n string) {
+			byID(t, m, "claude")["config_isolation"].(map[string]any)["config_dir"] = map[string]any{"kind": "env", "name": n}
+		},
+		"disable_autoupdate": func(m map[string]any, n string) {
+			byID(t, m, "claude")["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "env", "name": n, "value": "1"}
+		},
+		"disable_project_config": func(m map[string]any, n string) {
+			byID(t, m, "opencode")["config_isolation"].(map[string]any)["disable_project_config"] = map[string]any{"kind": "env", "name": n, "value": "1"}
+		},
+		"instructions.disable": func(m map[string]any, n string) {
+			byID(t, m, "opencode")["instructions"].(map[string]any)["disable"] = map[string]any{"kind": "env", "name": n, "value": "1"}
+		},
+	}
+	schema := compileSchema(t)
+	for pos, set := range positions {
+		for _, name := range refusedEnvNames {
+			m := embeddedMap(t)
+			set(m, name)
+			data, _ := json.Marshal(m)
+			if _, err := Parse(data); err == nil {
+				t.Errorf("%s: Parse accepted env name %s", pos, name)
+			}
+			var generic any
+			_ = json.Unmarshal(data, &generic)
+			if schema.Validate(generic) == nil {
+				t.Errorf("%s: schema accepted env name %s", pos, name)
+			}
+		}
+	}
+}
+
+// Every name the Go table allows parses where it belongs, and the schema's
+// per-class enums list exactly the table's names.
+func TestEnvAllowlistMatchesSchemaEnums(t *testing.T) {
+	var doc struct {
+		Defs map[string]struct {
+			Enum []string `json:"enum"`
+		} `json:"$defs"`
+	}
+	if err := json.Unmarshal(SchemaJSON(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, class := range []envClass{classBaseURL, classAPIKey, classModel, classTrace, classConfigDir,
+		classAutoupdate, classProjectConfig, classInstructions} {
+		got := append([]string(nil), doc.Defs["envName_"+string(class)].Enum...)
+		want := envNamesForClass(class)
+		sort.Strings(got)
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: schema enum %v, table %v", class, got, want)
+		}
 	}
 }
 

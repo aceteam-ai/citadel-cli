@@ -87,18 +87,143 @@ func TestProbeBinaryRefusesUnsafeBinaryAsRootWithoutDrop(t *testing.T) {
 	}
 }
 
-func TestUnsafeForRootExecAcceptsRootOwnedSystemBinary(t *testing.T) {
+func TestResolveForRootExecAcceptsRootOwnedSystemBinary(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("owner check is only meaningful for the file's real owner")
 	}
-	if r := unsafeForRootExec("/bin/sh"); r != "" {
+	if _, r := resolveForRootExec("/bin/sh"); r != "" {
 		t.Skipf("/bin/sh is not root-owned and private on this host: %s", r)
 	}
 	tmp := filepath.Join(t.TempDir(), "x")
 	if err := os.WriteFile(tmp, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if unsafeForRootExec(tmp) == "" {
+	if _, r := resolveForRootExec(tmp); r == "" {
 		t.Error("a binary owned by a non-root user must be refused for root")
+	}
+}
+
+// rootOwnedBinary returns a resolved, root-owned, non-writable system binary,
+// or skips the test.
+func rootOwnedBinary(t *testing.T) string {
+	t.Helper()
+	if os.Getuid() == 0 {
+		t.Skip("owner check is only meaningful for the file's real owner")
+	}
+	resolved, r := resolveForRootExec("/bin/sh")
+	if r != "" {
+		t.Skipf("no root-owned private binary on this host: %s", r)
+	}
+	return resolved
+}
+
+func asRoot(t *testing.T) {
+	t.Helper()
+	old := geteuid
+	geteuid = func() int { return 0 }
+	t.Cleanup(func() { geteuid = old })
+}
+
+func capturePath(t *testing.T) *string {
+	t.Helper()
+	var got string
+	old := probeExec
+	probeExec = func(_ context.Context, path string, _ Options) (string, string) {
+		got = path
+		return "9.9.9", ""
+	}
+	t.Cleanup(func() { probeExec = old })
+	return &got
+}
+
+// A link in a user-writable directory that points at a root-owned binary passes
+// the root check on its target, and the probe then runs the resolved target, not
+// the link: the link's directory is never part of what root executes.
+func TestProbeBinaryAsRootExecsTheResolvedPathOnly(t *testing.T) {
+	target := rootOwnedBinary(t)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "linkedharness")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	asRoot(t)
+	got := capturePath(t)
+
+	res, err := ProbeBinary(context.Background(), "linkedharness", Options{PathEnv: dir})
+	if err != nil || !res.Installed || res.Version != "9.9.9" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if *got != target {
+		t.Fatalf("executed %q, want the resolved path %q", *got, target)
+	}
+	if strings.HasPrefix(*got, dir) {
+		t.Fatalf("executed a path under the writable link directory: %q", *got)
+	}
+}
+
+// A link whose target is not root-owned is refused and nothing runs.
+func TestProbeBinaryAsRootRefusesLinkToUserOwnedTarget(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "real", "echo x")
+	link := filepath.Join(dir, "linkedharness")
+	if err := os.Symlink(filepath.Join(dir, "real"), link); err != nil {
+		t.Fatal(err)
+	}
+	asRoot(t)
+	got := capturePath(t)
+	res, _ := ProbeBinary(context.Background(), "linkedharness", Options{PathEnv: dir})
+	if !strings.Contains(res.VersionError, "refused") || *got != "" {
+		t.Fatalf("res=%+v executed=%q", res, *got)
+	}
+}
+
+// Non-root callers (and root that drops) still exec the path the lookup found.
+func TestProbeBinaryNonRootExecsTheLookupPath(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "plain", "echo x")
+	link := filepath.Join(dir, "linkedharness")
+	if err := os.Symlink(filepath.Join(dir, "plain"), link); err != nil {
+		t.Fatal(err)
+	}
+	got := capturePath(t)
+	if _, err := ProbeBinary(context.Background(), "linkedharness", Options{PathEnv: dir}); err != nil {
+		t.Fatal(err)
+	}
+	if *got != link {
+		t.Fatalf("executed %q, want %q", *got, link)
+	}
+}
+
+func TestProbeBinarySkipsRelativePathEntries(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBinary(t, dir, "relharness", `echo "relharness 1.2.3"`)
+	t.Chdir(filepath.Dir(dir))
+	rel := filepath.Base(dir)
+
+	// Only relative entries: nothing is found, with an explicit PATH or the process PATH.
+	for name, opts := range map[string]Options{
+		"explicit relative":     {PathEnv: rel},
+		"dot":                   {PathEnv: "."},
+		"empty entry":           {PathEnv: ":"},
+		"relative before empty": {PathEnv: rel + string(os.PathListSeparator) + "./" + rel},
+	} {
+		res, err := ProbeBinary(context.Background(), "relharness", opts)
+		if err != nil || res.Installed {
+			t.Errorf("%s: res=%+v err=%v, want not installed", name, res, err)
+		}
+	}
+	t.Setenv("PATH", rel)
+	if res, _ := ProbeBinary(context.Background(), "relharness", Options{}); res.Installed {
+		t.Error("process PATH relative entry was searched")
+	}
+
+	// An absolute entry later in the list is still found, and via an absolute path.
+	got := capturePath(t)
+	res, _ := ProbeBinary(context.Background(), "relharness", Options{PathEnv: rel + string(os.PathListSeparator) + dir})
+	if !res.Installed || !filepath.IsAbs(*got) || *got != filepath.Join(dir, "relharness") {
+		t.Fatalf("res=%+v executed=%q", res, *got)
 	}
 }
