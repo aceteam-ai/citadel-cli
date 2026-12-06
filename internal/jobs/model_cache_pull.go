@@ -262,12 +262,40 @@ func (h *ModelCachePullHandler) pullBonsai(ctx JobContext, jobID string, payload
 		return nil, storeErr
 	}
 	if store.Custom {
-		reqs := []storeRequest{{Path: bonsaiGGUFFile}}
-		if handled, out, err := gateModelStore(ctx, jobID, store, bonsaiRepo, bonsaiGGUFFile, payload, reqs, false); handled {
+		// The single file's size comes from the repo tree like llamacpp's; without a
+		// size or a pinned sha256 nothing can be verified, so a read-only store
+		// refuses rather than call a zero-byte or truncated file present.
+		var reqs []storeRequest
+		unknown := true
+		reqCtx, cancel := context.WithTimeout(ctx.Context(), hfMetadataTimeout)
+		entries, treeErr := hfRepoTreeFn(reqCtx, bonsaiRepo)
+		cancel()
+		if treeErr != nil {
+			ctx.Log("warn", "     - [Job %s] could not fetch repo metadata for '%s' (%v); cannot verify the model store contents", jobID, bonsaiRepo, treeErr)
+		} else {
+			for _, e := range entries {
+				if e.Type == "file" && e.Path == bonsaiGGUFFile && e.fileSize() > 0 {
+					reqs = []storeRequest{{Path: bonsaiGGUFFile, Size: e.fileSize(), SizeKnown: true}}
+					unknown = false
+				}
+			}
+		}
+		if unknown {
+			// A payload sha256 pin can still verify without a tree size.
+			if _, pins, perr := storePullOptions(payload); perr == nil && pins[bonsaiGGUFFile] != "" {
+				reqs = []storeRequest{{Path: bonsaiGGUFFile}}
+				unknown = false
+			}
+		}
+		if handled, out, err := gateModelStore(ctx, jobID, store, bonsaiRepo, bonsaiGGUFFile, payload, reqs, unknown); handled {
 			return out, err
 		}
 	}
-	localDir := bonsaiCacheDir()
+	if store.ReadOnly() {
+		return nil, fmt.Errorf("%w: %s (%s)", ErrModelStoreReadOnly, store.Root, store.ReadOnlyReason)
+	}
+	// The exact root the gate approved; never re-resolved.
+	localDir := store.Root
 
 	bin, err := resolveHFDownloader()
 	if err != nil {
@@ -458,6 +486,13 @@ func llamaCppPullSucceeded(before, after int64) (sizeBytes int64, ok bool) {
 // describe a GGUF repo, so it is left out rather than risk mis-filtering a
 // llamacpp pull.
 func runGGUFDiskPreflight(ctx JobContext, modelName string, allowPatterns, ignorePatterns []string, marginBytes int64) (finalAllow, finalIgnore []string, err error) {
+	return runGGUFDiskPreflightIn(ctx, llamaCppCacheDir(), modelName, allowPatterns, ignorePatterns, marginBytes)
+}
+
+// runGGUFDiskPreflightIn is runGGUFDiskPreflight against an explicit store root:
+// the pull passes the exact root the model-store gate approved, so the space
+// check and the download can never target different directories.
+func runGGUFDiskPreflightIn(ctx JobContext, dir, modelName string, allowPatterns, ignorePatterns []string, marginBytes int64) (finalAllow, finalIgnore []string, err error) {
 	reqCtx, cancel := context.WithTimeout(ctx.Context(), hfMetadataTimeout)
 	defer cancel()
 
@@ -467,7 +502,6 @@ func runGGUFDiskPreflight(ctx JobContext, modelName string, allowPatterns, ignor
 		return allowPatterns, ignorePatterns, nil
 	}
 
-	dir := llamaCppCacheDir()
 	requiredBytes := sumFilteredSize(entries, allowPatterns, ignorePatterns)
 	if cached := alreadyCachedGGUFBytes(dir, entries, allowPatterns, ignorePatterns); cached > 0 {
 		requiredBytes -= cached
@@ -519,8 +553,8 @@ func runGGUFDiskPreflight(ctx JobContext, modelName string, allowPatterns, ignor
 func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelName string, payload map[string]string) ([]byte, error) {
 	// aceteam-ai/citadel-cli#2203: resolve the engine's model store before
 	// anything else, so a refused store fails the pull and a satisfied one is a
-	// no-op that needs no downloader. llamaCppCacheDir() below is that store's
-	// root; only a store Citadel owns is ever written.
+	// no-op that needs no downloader. store.Root below is the only directory this
+	// pull writes; only a store Citadel owns is ever written.
 	store, storeErr := modelStoreFor("llamacpp")
 	if storeErr != nil {
 		ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL refused for '%s': %v", jobID, modelName, storeErr)
@@ -551,13 +585,21 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 
 	marginBytes := parseMinHeadroomBytes(payload, diskSafetyMarginBytes)
 
-	finalAllow, finalIgnore, blockErr := runGGUFDiskPreflight(ctx, modelName, allowPatterns, ignorePatterns, marginBytes)
+	// Defense in depth: nothing below runs against a store Citadel may not write.
+	if store.ReadOnly() {
+		return nil, fmt.Errorf("%w: %s (%s)", ErrModelStoreReadOnly, store.Root, store.ReadOnlyReason)
+	}
+	// The download target is the exact root the gate approved: never re-resolved
+	// (a manifest or ownership change in between must not redirect the write), and
+	// never the default directory after a refusal.
+	localDir := store.Root
+
+	finalAllow, finalIgnore, blockErr := runGGUFDiskPreflightIn(ctx, localDir, modelName, allowPatterns, ignorePatterns, marginBytes)
 	if blockErr != nil {
 		ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL blocked for '%s': %v", jobID, modelName, blockErr)
 		return nil, blockErr
 	}
 
-	localDir := llamaCppCacheDir()
 	ctx.Log("info", "     - [Job %s] Pulling llamacpp GGUF repo '%s' into %s via %s", jobID, modelName, localDir, bin)
 
 	// No-op detection (citadel #566, generalized) -- see llamaCppPullSucceeded's

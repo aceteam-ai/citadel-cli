@@ -99,7 +99,7 @@ var KnownComposeHashes = map[string]map[string]bool{
 		"1bc2b6190ae85cf4731f5b347902bf96c2954426a50d67ac52a49a91e9c5a89a": true,
 		// aceteam-ai/citadel-cli#2203: operator-configurable model store via
 		// ${CITADEL_LLAMACPP_MODEL_STORE:-~/citadel-cache/llamacpp} (CUDA template,
-		// then CPU variant).
+		// then the shared CPU/darwin variant).
 		"f74436175f07a68980eeb1e098718e99530786e7297c8f7ba84567b3b99ed173": true,
 		"5f4ea6e2d4e41ae7946aca5055de614cca6369c7666a255129907d790828d486": true,
 	},

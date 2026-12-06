@@ -79,13 +79,13 @@ func bindEnvEntries(bindEnv map[string]string) []string {
 // refuse loudly instead.
 func composeEnvForService(serviceName string) []string {
 	svc, _ := manifestServiceFor(serviceName)
-	return composeEnvForServiceValues(serviceName, svc)
+	return composeEnvForServiceValues(serviceName, svc, nodeModelStoreConfig())
 }
 
 // composeEnvForServiceValues is the hermetic core of composeEnvForService. It
 // keeps the port-drift/restart builder testable without resolving the live node
 // manifest, while production still supplies the one entry read above.
-func composeEnvForServiceValues(serviceName string, svc Service) []string {
+func composeEnvForServiceValues(serviceName string, svc Service, storeCfg svcports.ModelStoreConfig) []string {
 	env := composeEnv()
 	bindEnv, err := serviceBindEnvMap(serviceName, svc.Bind)
 	if err != nil {
@@ -111,7 +111,7 @@ func composeEnvForServiceValues(serviceName string, svc Service) []string {
 	// llamacpp/bonsai (explicit empty entries otherwise), BEFORE the extra-args
 	// entry so that stays the final one. A refused store degrades to the default
 	// mount here; the pull refuses the same store and the strict start refuses it.
-	env, msErr := modelStoreEnvFor(env, serviceName, nodeModelStoreConfig())
+	env, msErr := modelStoreEnvFor(env, serviceName, storeCfg)
 	if msErr != nil {
 		Log("model_store: %s: %v; mounting the default directory", serviceName, msErr)
 	}

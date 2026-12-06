@@ -19,7 +19,7 @@ import (
 // process environment before any runtime selection, inspection, adoption, or
 // stale-container removal can occur. A negative manifest policy returns an
 // error here so startService remains side-effect-free on invalid input.
-func composeEnvForStrictServiceStart(serviceName string, service Service, bindEnv map[string]string) ([]string, error) {
+func composeEnvForStrictServiceStart(serviceName string, service Service, bindEnv map[string]string, storeCfg svcports.ModelStoreConfig) ([]string, error) {
 	// Validate against an empty slice first: composeEnv resolves/creates the
 	// workspace, so it must not run for a policy that will be refused.
 	if _, err := svcports.OllamaMaxLoadedModelsComposeEnv(nil, serviceName, service.OllamaMaxLoadedModels); err != nil {
@@ -35,7 +35,7 @@ func composeEnvForStrictServiceStart(serviceName string, service Service, bindEn
 	}
 	// aceteam-ai/citadel-cli#2203: likewise refuse a model_store the resolver
 	// rejects before composeEnv creates anything.
-	if _, err := modelStoreEnvFor(nil, serviceName, nodeModelStoreConfig()); err != nil {
+	if _, err := modelStoreEnvFor(nil, serviceName, storeCfg); err != nil {
 		return nil, err
 	}
 	env := append(composeEnv(), bindEnvEntries(bindEnv)...)
@@ -52,7 +52,7 @@ func composeEnvForStrictServiceStart(serviceName string, service Service, bindEn
 	env = append(env, teiComposeEnvEntries(serviceName, service.Threads)...)
 	// aceteam-ai/citadel-cli#2203: a refused model_store fails the start naming
 	// the reason, before anything touches the container runtime.
-	env, err = modelStoreEnvFor(env, serviceName, nodeModelStoreConfig())
+	env, err = modelStoreEnvFor(env, serviceName, storeCfg)
 	if err != nil {
 		return nil, err
 	}

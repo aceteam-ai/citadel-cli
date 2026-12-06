@@ -1441,12 +1441,15 @@ var serviceModelEnvVar = map[string]string{
 }
 
 // ggufStoreDir returns the host directory the engine's compose file mounts at
-// /models (the same directory MODEL_CACHE_PULL writes into).
-func ggufStoreDir(engineName string) string {
-	if engineName == "bonsai" {
-		return bonsaiCacheDir()
+// /models (the same directory MODEL_CACHE_PULL writes into): the resolved model
+// store (aceteam-ai/citadel-cli#2203). A refused configured store is an error,
+// never a silent scan of the default directory.
+func ggufStoreDir(engineName string) (string, error) {
+	store, err := modelStoreFor(engineName)
+	if err != nil {
+		return "", err
 	}
-	return llamaCppCacheDir()
+	return store.Root, nil
 }
 
 // ggufRepoFiles returns the lookup resolveServiceModelFile hands to
@@ -1462,7 +1465,31 @@ func ggufRepoFiles(engineName string) func(string) []string {
 	if store != nil {
 		snap = store.Snapshot()
 	}
+	// A configured Hugging Face hub layout holds a repo's files in its snapshot,
+	// not at the store top level, so a repo id resolves through the hub lookup
+	// (refs/main, else the only snapshot) before the index or the built-in name.
+	var hub func(string) []string
+	if ms, err := modelStoreFor(engineName); err == nil && ms.Custom && ms.Layout != embeddedservices.StoreLayoutGGUFDir {
+		hub = func(name string) []string {
+			files, err := ms.SnapshotFiles(name, "")
+			if err != nil {
+				return nil
+			}
+			var ggufs []string
+			for _, f := range files {
+				if strings.HasSuffix(strings.ToLower(f), ".gguf") {
+					ggufs = append(ggufs, f)
+				}
+			}
+			return ggufs
+		}
+	}
 	return func(name string) []string {
+		if hub != nil {
+			if files := hub(name); len(files) > 0 {
+				return files
+			}
+		}
 		if engineName == "bonsai" && name == bonsaiRepo {
 			return []string{bonsaiGGUFFile}
 		}
@@ -1485,7 +1512,11 @@ func resolveServiceModelFile(engineName, model string) (string, error) {
 	if !embeddedservices.IsGGUFModelEngine(engineName) {
 		return model, nil
 	}
-	return embeddedservices.ResolveGGUFModel(ggufStoreDir(engineName), model, ggufRepoFiles(engineName))
+	dir, err := ggufStoreDir(engineName)
+	if err != nil {
+		return "", err
+	}
+	return embeddedservices.ResolveGGUFModel(dir, model, ggufRepoFiles(engineName))
 }
 
 // modelIDPattern is the conservative allowlist for model identifiers persisted

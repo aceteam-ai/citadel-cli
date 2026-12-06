@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -282,21 +283,211 @@ func TestPullCustomStoreWithUnreachableRepoMetadata(t *testing.T) {
 func TestPullBonsaiCustomStoreNoOpAndReadOnly(t *testing.T) {
 	root := newJobStore(t)
 	writeStoreFile(t, root, bonsaiGGUFFile, []byte("bonsai"))
-	useModelStore(t, services.ModelStoreConfig{Roots: map[string]string{"bonsai": root}}, nil, nil)
+	tree := []hfTreeEntry{{Type: "file", Path: bonsaiGGUFFile, Size: 6}}
+	useModelStore(t, services.ModelStoreConfig{Roots: map[string]string{"bonsai": root}}, tree, nil)
 	h := &ModelCachePullHandler{}
-	out, err := h.Execute(JobContext{}, makeJob(map[string]string{"engine": "bonsai", "model_name": "x"}))
+	job := func() *nexus.Job {
+		return makeJob(map[string]string{"engine": "bonsai", "model_name": "x"})
+	}
+	out, err := h.Execute(JobContext{}, job())
 	if err != nil || !strings.Contains(string(out), "nothing downloaded") {
 		t.Fatalf("out = %s, err = %v", out, err)
 	}
-	if err := os.Remove(filepath.Join(root, bonsaiGGUFFile)); err != nil {
+
+	// A truncated or zero-byte file is not verified, even though it exists.
+	if err := os.WriteFile(filepath.Join(root, bonsaiGGUFFile), []byte("bon"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(root, 0o555); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
-	if _, err := h.Execute(JobContext{}, makeJob(map[string]string{"engine": "bonsai", "model_name": "x"})); !errors.Is(err, ErrModelStoreReadOnly) {
-		t.Fatalf("err = %v, want a read-only refusal", err)
+	if _, err := h.Execute(JobContext{}, job()); !errors.Is(err, ErrModelStoreReadOnly) {
+		t.Fatalf("truncated file err = %v, want a read-only refusal", err)
+	}
+
+	// With no repo metadata and no pin there is nothing to verify against.
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, bonsaiGGUFFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	hfRepoTreeFn = func(context.Context, string) ([]hfTreeEntry, error) { return nil, errors.New("offline") }
+	if _, err := h.Execute(JobContext{}, job()); !errors.Is(err, ErrModelStoreReadOnly) {
+		t.Fatalf("zero-byte file with no metadata err = %v, want a refusal", err)
+	}
+	// A sha256 pin verifies without a tree size.
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("bonsai")
+	if err := os.WriteFile(filepath.Join(root, bonsaiGGUFFile), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	pinned := makeJob(map[string]string{"engine": "bonsai", "model_name": "x", "sha256": `{"` + bonsaiGGUFFile + `":"` + hex.EncodeToString(sum[:]) + `"}`})
+	if out, err := h.Execute(JobContext{}, pinned); err != nil || !strings.Contains(string(out), "nothing downloaded") {
+		t.Fatalf("pinned out = %s, err = %v", out, err)
+	}
+}
+
+// writeFakeHF installs an `hf` stand-in on PATH that records its arguments and
+// writes one file into its --local-dir. It downloads nothing.
+func writeFakeHF(t *testing.T) (argsFile string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub")
+	}
+	bin := t.TempDir()
+	argsFile = filepath.Join(t.TempDir(), "args")
+	script := "#!/bin/sh\necho \"$@\" >> " + argsFile + "\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --local-dir ]; then printf 0123456789 > \"$2/m.gguf\"; fi\n  shift\ndone\n"
+	if err := os.WriteFile(filepath.Join(bin, "hf"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	return argsFile
+}
+
+func TestPullDownloadsIntoTheApprovedStoreRootOnly(t *testing.T) {
+	root := newJobStore(t)
+	tree := []hfTreeEntry{{Type: "file", Path: "m.gguf", Size: 10}}
+	def := useModelStore(t, storeCfg("llamacpp", root), tree, nil)
+	argsFile := writeFakeHF(t)
+	want, _ := filepath.EvalSymlinks(root)
+
+	out, err := (&ModelCachePullHandler{}).Execute(JobContext{}, makeJob(map[string]string{"engine": "llamacpp", "model_name": "org/repo"}))
+	if err != nil {
+		t.Fatalf("pull: %v (%s)", err, out)
+	}
+	args, _ := os.ReadFile(argsFile)
+	if !strings.Contains(string(args), "--local-dir "+want) || strings.Contains(string(args), def) {
+		t.Fatalf("downloader args = %q, want --local-dir %s and nothing for the default dir", args, want)
+	}
+	if _, err := os.Stat(filepath.Join(root, "m.gguf")); err != nil {
+		t.Fatalf("the file must land in the store: %v", err)
+	}
+	if _, err := os.Stat(def); err == nil {
+		t.Fatal("the default directory must stay untouched")
+	}
+}
+
+func TestPullNeverInvokesTheDownloaderForARefusedOrReadOnlyStore(t *testing.T) {
+	tree := []hfTreeEntry{{Type: "file", Path: "m.gguf", Size: 10}}
+	root := newJobStore(t)
+	if err := os.Chmod(root, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+	for name, cfg := range map[string]services.ModelStoreConfig{
+		"read-only": storeCfg("llamacpp", root),
+		"refused":   storeCfg("llamacpp", "relative/store"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			def := useModelStore(t, cfg, tree, nil)
+			argsFile := writeFakeHF(t)
+			if _, err := (&ModelCachePullHandler{}).Execute(JobContext{}, makeJob(map[string]string{"engine": "llamacpp", "model_name": "org/repo"})); err == nil {
+				t.Fatal("must be refused")
+			}
+			if _, err := os.Stat(argsFile); err == nil {
+				t.Fatal("the downloader ran")
+			}
+			if _, err := os.Stat(def); err == nil {
+				t.Fatal("a refusal must not fall back to the default directory")
+			}
+		})
+	}
+}
+
+func TestPinnedRevisionIgnoresTreeSizesAndFlatFiles(t *testing.T) {
+	root := newJobStore(t)
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	data := []byte("pinned-snapshot")
+	sum := sha256.Sum256(data)
+	repoDir := filepath.Join(root, "models--org--repo")
+	writeStoreFile(t, repoDir, "blobs/"+hex.EncodeToString(sum[:]), data)
+	snap := filepath.Join(repoDir, "snapshots", commit)
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../blobs/"+hex.EncodeToString(sum[:]), filepath.Join(snap, "m.gguf")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	// The tree describes main, whose file has a different size.
+	tree := []hfTreeEntry{{Type: "file", Path: "m.gguf", Size: 999}}
+	useModelStore(t, storeCfg("llamacpp", root), tree, nil)
+	h := &ModelCachePullHandler{}
+	if _, err := h.Execute(JobContext{}, pullJob("llamacpp", "org/repo", map[string]string{"revision": commit})); err != nil {
+		t.Fatalf("a correct pinned snapshot must not fail on the main-branch size: %v", err)
+	}
+	// Without the pin the same request compares against the tree size.
+	if _, err := h.Execute(JobContext{}, pullJob("llamacpp", "org/repo", nil)); err == nil {
+		t.Fatal("an unpinned request must verify the size")
+	}
+	// A top-level impostor does not satisfy a pinned revision with no snapshot.
+	other := newJobStore(t)
+	writeStoreFile(t, other, "m.gguf", make([]byte, 999))
+	if err := os.Chmod(other, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(other, 0o755) })
+	SetModelStoreConfigProvider(func() services.ModelStoreConfig { return storeCfg("llamacpp", other) })
+	if _, err := h.Execute(JobContext{}, pullJob("llamacpp", "org/repo", map[string]string{"revision": commit})); !errors.Is(err, ErrModelStoreReadOnly) {
+		t.Fatalf("flat impostor err = %v, want a refusal", err)
+	}
+}
+
+func TestGGUFSelectionFollowsTheConfiguredStore(t *testing.T) {
+	// A refused store errors instead of scanning the default directory.
+	def := useModelStore(t, storeCfg("llamacpp", "relative/store"), nil, nil)
+	if err := os.MkdirAll(def, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeStoreFile(t, def, "d.gguf", []byte("default"))
+	if _, err := resolveServiceModelFile("llamacpp", "d.gguf"); !errors.Is(err, services.ErrModelStoreRefused) {
+		t.Fatalf("err = %v, want the store refusal, not the default directory's file", err)
+	}
+
+	// A configured hub-layout store resolves a repo id and a quantization.
+	root := newJobStore(t)
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	for _, f := range []string{"m-Q4_K_M.gguf", "m-Q8_0.gguf"} {
+		writeHubFixture(t, root, "org/repo", commit, f, []byte(f))
+	}
+	writeStoreFile(t, filepath.Join(root, "models--org--repo"), "refs/main", []byte(commit))
+	SetModelStoreConfigProvider(func() services.ModelStoreConfig { return storeCfg("llamacpp", root) })
+	base := "models--org--repo/snapshots/" + commit + "/"
+	got, err := resolveServiceModelFile("llamacpp", "org/repo:Q4_K_M")
+	if err != nil || got != base+"m-Q4_K_M.gguf" {
+		t.Fatalf("hub repo:quant = %q, %v", got, err)
+	}
+	if _, err := resolveServiceModelFile("llamacpp", "org/repo"); !errors.Is(err, services.ErrGGUFAmbiguous) {
+		t.Fatalf("two quants in one snapshot err = %v, want ambiguity", err)
+	}
+	if got, err = resolveServiceModelFile("llamacpp", base+"m-Q8_0.gguf"); err != nil || got != base+"m-Q8_0.gguf" {
+		t.Fatalf("hub exact path = %q, %v", got, err)
+	}
+}
+
+// writeHubFixture lays a hub snapshot file down as a relative symlink into blobs/.
+func writeHubFixture(t *testing.T, root, repo, commit, file string, data []byte) {
+	t.Helper()
+	repoDir := filepath.Join(root, "models--"+strings.ReplaceAll(repo, "/", "--"))
+	sum := sha256.Sum256(data)
+	blob := hex.EncodeToString(sum[:])
+	writeStoreFile(t, repoDir, "blobs/"+blob, data)
+	snap := filepath.Join(repoDir, "snapshots", commit)
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../blobs/"+blob, filepath.Join(snap, file)); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
 	}
 }
 

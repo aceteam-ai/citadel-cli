@@ -14,15 +14,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// useModelStoreConfig installs a fixture model-store configuration through the
-// seam, so no test reads or writes a real node manifest.
-func useModelStoreConfig(t *testing.T, cfg svcports.ModelStoreConfig) {
-	t.Helper()
-	orig := nodeModelStoreConfig
-	t.Cleanup(func() { nodeModelStoreConfig = orig })
-	nodeModelStoreConfig = func() svcports.ModelStoreConfig { return cfg }
-}
-
 func newCmdStore(t *testing.T) (dir, real string) {
 	t.Helper()
 	dir = filepath.Join(t.TempDir(), "store")
@@ -90,9 +81,8 @@ func TestComposeEnvForStrictServiceStartModelStore(t *testing.T) {
 	dir, real := newCmdStore(t)
 
 	// Unset: explicit empty entries replace ambient values, extra args stay last.
-	useModelStoreConfig(t, svcports.ModelStoreConfig{})
 	t.Setenv(svcports.EnvLlamacppModelStore, "/etc")
-	env, err := composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp"}, nil)
+	env, err := composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp"}, nil, svcports.ModelStoreConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,8 +94,7 @@ func TestComposeEnvForStrictServiceStartModelStore(t *testing.T) {
 	}
 
 	// Configured: the validated, resolved path.
-	useModelStoreConfig(t, svcports.ModelStoreConfig{Roots: map[string]string{"llamacpp": dir}})
-	env, err = composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp"}, nil)
+	env, err = composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp"}, nil, svcports.ModelStoreConfig{Roots: map[string]string{"llamacpp": dir}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +105,7 @@ func TestComposeEnvForStrictServiceStartModelStore(t *testing.T) {
 		t.Fatalf("owned store mode = %q", v)
 	}
 	// A different engine's start is untouched by llamacpp's store.
-	env, err = composeEnvForStrictServiceStart("vllm", Service{Name: "vllm"}, nil)
+	env, err = composeEnvForStrictServiceStart("vllm", Service{Name: "vllm"}, nil, svcports.ModelStoreConfig{Roots: map[string]string{"llamacpp": dir}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,8 +114,7 @@ func TestComposeEnvForStrictServiceStartModelStore(t *testing.T) {
 	}
 
 	// A refused store refuses the start.
-	useModelStoreConfig(t, svcports.ModelStoreConfig{Roots: map[string]string{"llamacpp": "relative/path"}})
-	if _, err := composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp"}, nil); !errors.Is(err, svcports.ErrModelStoreRefused) {
+	if _, err := composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp"}, nil, svcports.ModelStoreConfig{Roots: map[string]string{"llamacpp": "relative/path"}}); !errors.Is(err, svcports.ErrModelStoreRefused) {
 		t.Fatalf("err = %v, want the store refusal", err)
 	}
 }
@@ -134,14 +122,12 @@ func TestComposeEnvForStrictServiceStartModelStore(t *testing.T) {
 func TestComposeEnvForServiceValuesModelStoreBestEffort(t *testing.T) {
 	t.Setenv("CITADEL_WORKSPACE", t.TempDir())
 	t.Setenv(svcports.EnvBonsaiModelStore, "/etc")
-	useModelStoreConfig(t, svcports.ModelStoreConfig{Roots: map[string]string{"bonsai": "relative"}})
-	env := composeEnvForServiceValues("bonsai", Service{Name: "bonsai"})
+	env := composeEnvForServiceValues("bonsai", Service{Name: "bonsai"}, svcports.ModelStoreConfig{Roots: map[string]string{"bonsai": "relative"}})
 	if v, n := envEntry(env, svcports.EnvBonsaiModelStore); v != "" || n != 1 {
 		t.Fatalf("a refused store must degrade to the default mount, got %q (x%d)", v, n)
 	}
 	dir, real := newCmdStore(t)
-	useModelStoreConfig(t, svcports.ModelStoreConfig{Roots: map[string]string{"bonsai": dir}})
-	env = composeEnvForServiceValues("bonsai", Service{Name: "bonsai"})
+	env = composeEnvForServiceValues("bonsai", Service{Name: "bonsai"}, svcports.ModelStoreConfig{Roots: map[string]string{"bonsai": dir}})
 	if v, _ := envEntry(env, svcports.EnvBonsaiModelStore); v != real {
 		t.Fatalf("path = %q, want %q", v, real)
 	}

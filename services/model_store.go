@@ -162,6 +162,7 @@ func refuseStore(engine, format string, args ...any) error {
 // processUID) let tests simulate a foreign owner without chown.
 type storeDirStat struct {
 	Perm       fs.FileMode
+	Sticky     bool
 	PermsKnown bool
 	UID        int
 	OwnerKnown bool
@@ -235,12 +236,25 @@ func ResolveModelStore(engine string, cfg ModelStoreConfig, defaultRoot string) 
 	if err != nil {
 		return ModelStore{}, refuseStore(engine, "cannot resolve %s: %v", root, err)
 	}
+	// The resolved path, not the configured string, is what reaches the compose
+	// volume entry, so it gets the same character and root checks: an ancestor
+	// symlink may point somewhere whose name carries a ':' (which would turn
+	// `<dir>:/models` into a different bind) or a control character.
+	if err := checkStoreRootChars(engine, real); err != nil {
+		return ModelStore{}, err
+	}
+	if filepath.Dir(real) == real {
+		return ModelStore{}, refuseStore(engine, "%s resolves to a filesystem root", root)
+	}
 	st, err := statStoreDir(real)
 	if err != nil {
 		return ModelStore{}, refuseStore(engine, "%s is not a usable directory: %v", real, err)
 	}
 	if st.PermsKnown && st.Perm&0o002 != 0 {
 		return ModelStore{}, refuseStore(engine, "%s is world-writable (mode %04o); anyone on this host could replace the weights it serves", real, st.Perm)
+	}
+	if err := checkStoreAncestors(engine, real); err != nil {
+		return ModelStore{}, err
 	}
 
 	store := ModelStore{Engine: engine, Root: real, Custom: true}
@@ -271,15 +285,8 @@ func checkStoreRootPath(engine, raw string) (string, error) {
 	if raw != strings.TrimSpace(raw) || raw == "" {
 		return "", refuseStore(engine, "path %q has leading or trailing whitespace or is empty", raw)
 	}
-	for _, r := range raw {
-		if r < ' ' || r == 0x7f {
-			return "", refuseStore(engine, "path contains a control character")
-		}
-	}
-	// A colon would split the compose short-syntax volume entry (a drive letter
-	// on Windows is the one legitimate use, and only at index 1).
-	if i := strings.IndexByte(raw, ':'); i >= 0 && !(runtime.GOOS == "windows" && i == 1) {
-		return "", refuseStore(engine, "path %q contains ':', which the compose volume syntax cannot carry", raw)
+	if err := checkStoreRootChars(engine, raw); err != nil {
+		return "", err
 	}
 	if !filepath.IsAbs(raw) {
 		return "", refuseStore(engine, "path %q is not absolute", raw)
@@ -294,6 +301,47 @@ func checkStoreRootPath(engine, raw string) (string, error) {
 		return "", refuseStore(engine, "path %q is a filesystem root", raw)
 	}
 	return clean, nil
+}
+
+// checkStoreRootChars refuses control characters (including a newline) and a
+// colon, either of which would corrupt or re-split the compose volume entry.
+// A drive-letter colon at index 1 is the one legitimate use, on Windows only.
+// It runs on the configured string and again on the symlink-resolved path.
+func checkStoreRootChars(engine, p string) error {
+	for _, r := range p {
+		if r < ' ' || r == 0x7f {
+			return refuseStore(engine, "path contains a control character")
+		}
+	}
+	if i := strings.IndexByte(p, ':'); i >= 0 && !(runtime.GOOS == "windows" && i == 1) {
+		return refuseStore(engine, "path %q contains ':', which the compose volume syntax cannot carry", p)
+	}
+	return nil
+}
+
+// checkStoreAncestors refuses a store whose parent directories could be
+// swapped by another user between this check and the bind: an ancestor that is
+// other-writable without the sticky bit, or group-writable without the sticky
+// bit and owned by someone other than the running user. A group-writable
+// ancestor the running user owns is accepted (the common private-group setup
+// creates every directory that way); group membership is not inspected. Where
+// permission bits are unknown (Windows) nothing is checked.
+func checkStoreAncestors(engine, real string) error {
+	for dir := filepath.Dir(real); ; dir = filepath.Dir(dir) {
+		st, err := statStoreDir(dir)
+		if err != nil {
+			return refuseStore(engine, "cannot inspect parent directory %s: %v", dir, err)
+		}
+		if st.PermsKnown && !st.Sticky {
+			mine := st.OwnerKnown && st.UID == processUID()
+			if st.Perm&0o002 != 0 || (st.Perm&0o020 != 0 && !mine) {
+				return refuseStore(engine, "parent directory %s is writable by others (mode %04o) and not sticky; another user could replace the store", dir, st.Perm)
+			}
+		}
+		if filepath.Dir(dir) == dir {
+			return nil
+		}
+	}
 }
 
 // detectStoreLayout classifies a store root from its top level only.
@@ -427,10 +475,14 @@ func (s ModelStore) LocateFile(repo, revision, rel string) (StoreFile, error) {
 	}
 	defer root.Close()
 
-	if sf, err := statStoreFile(root, rel, StoreLayoutGGUFDir); err == nil {
-		return sf, nil
-	} else if !errors.Is(err, ErrStoreFileNotFound) {
-		return StoreFile{}, err
+	// A pinned revision names a hub snapshot; a top-level file of the same name
+	// must never satisfy it, so the flat lookup only runs without one.
+	if revision == "" {
+		if sf, err := statStoreFile(root, rel, StoreLayoutGGUFDir); err == nil {
+			return sf, nil
+		} else if !errors.Is(err, ErrStoreFileNotFound) {
+			return StoreFile{}, err
+		}
 	}
 	if repo == "" {
 		return StoreFile{}, fmt.Errorf("%w: %s", ErrStoreFileNotFound, rel)
@@ -457,32 +509,48 @@ func statStoreFile(root *os.Root, rel string, layout StoreLayout) (StoreFile, er
 }
 
 // hubSnapshotDir resolves the snapshot directory (relative to the root) for
-// repo at revision.
+// repo at revision. Only a genuinely absent directory or ref is "not found": a
+// symlink leaving the store or any other failure is returned as an error, the
+// same as at file level.
 func hubSnapshotDir(root *os.Root, repo, revision string) (string, error) {
 	repoDir := "models--" + strings.ReplaceAll(repo, "/", "--")
 	snapshots := repoDir + "/snapshots"
 	notFound := func() (string, error) {
 		return "", fmt.Errorf("%w: no snapshot of %s", ErrStoreFileNotFound, repo)
 	}
-	existsDir := func(rel string) bool {
+	isDir := func(rel string) (bool, error) {
 		info, err := root.Stat(filepath.FromSlash(rel))
-		return err == nil && info.IsDir()
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return false, nil
+			}
+			return false, fmt.Errorf("model store entry %s: %w", rel, err)
+		}
+		return info.IsDir(), nil
+	}
+	snapshotAt := func(commit string) (string, error) {
+		ok, err := isDir(snapshots + "/" + commit)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return notFound()
+		}
+		return snapshots + "/" + commit, nil
 	}
 	if revision != "" && reStoreCommit.MatchString(revision) {
-		if existsDir(snapshots + "/" + revision) {
-			return snapshots + "/" + revision, nil
-		}
-		return notFound()
+		return snapshotAt(revision)
 	}
 	ref := revision
 	if ref == "" {
 		ref = "main"
 	}
-	if commit, err := readStoreRef(root, repoDir+"/refs/"+ref); err == nil {
-		if existsDir(snapshots + "/" + commit) {
-			return snapshots + "/" + commit, nil
-		}
-		return notFound()
+	commit, found, err := readStoreRef(root, repoDir+"/refs/"+ref)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		return snapshotAt(commit)
 	}
 	if revision != "" {
 		return notFound()
@@ -490,7 +558,10 @@ func hubSnapshotDir(root *os.Root, repo, revision string) (string, error) {
 	// No refs/main: use the only snapshot when there is exactly one.
 	d, err := root.Open(filepath.FromSlash(snapshots))
 	if err != nil {
-		return notFound()
+		if errors.Is(err, fs.ErrNotExist) {
+			return notFound()
+		}
+		return "", fmt.Errorf("model store entry %s: %w", snapshots, err)
 	}
 	defer d.Close()
 	entries, _ := d.ReadDir(8)
@@ -506,21 +577,86 @@ func hubSnapshotDir(root *os.Root, repo, revision string) (string, error) {
 	return snapshots + "/" + dirs[0], nil
 }
 
-func readStoreRef(root *os.Root, rel string) (string, error) {
+// readStoreRef reads a hub ref file. A missing file or one that does not hold a
+// commit hash is "not found" (false, nil); any other failure is an error.
+func readStoreRef(root *os.Root, rel string) (commit string, found bool, err error) {
 	f, err := root.Open(filepath.FromSlash(rel))
 	if err != nil {
-		return "", err
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("model store entry %s: %w", rel, err)
 	}
 	defer f.Close()
 	buf, err := io.ReadAll(io.LimitReader(f, 128))
 	if err != nil {
-		return "", err
+		return "", false, fmt.Errorf("model store entry %s: %w", rel, err)
 	}
-	commit := strings.TrimSpace(string(buf))
+	commit = strings.TrimSpace(string(buf))
 	if !reStoreCommit.MatchString(commit) {
-		return "", fmt.Errorf("ref %s does not hold a commit hash", rel)
+		return "", false, nil
 	}
-	return commit, nil
+	return commit, true, nil
+}
+
+// maxSnapshotFiles bounds SnapshotFiles.
+const maxSnapshotFiles = 4096
+
+// SnapshotFiles lists the regular files of repo's hub snapshot (revision as in
+// LocateFile; empty means refs/main, else the only snapshot) as store-relative
+// slash paths, which are also their paths under /models. Symlinks resolving
+// inside the store (the hub layout's own blobs links) count as the files they
+// name; one leaving the store is an error. An absent repo is
+// ErrStoreFileNotFound. Nothing is written.
+func (s ModelStore) SnapshotFiles(repo, revision string) ([]string, error) {
+	if !reStoreRepo.MatchString(repo) {
+		return nil, fmt.Errorf("invalid repo id %q", repo)
+	}
+	if revision != "" && !reStoreRevision.MatchString(revision) {
+		return nil, fmt.Errorf("invalid revision %q", revision)
+	}
+	root, err := os.OpenRoot(s.Root)
+	if err != nil {
+		return nil, fmt.Errorf("open model store: %w", err)
+	}
+	defer root.Close()
+	snap, err := hubSnapshotDir(root, repo, revision)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	var walkErr error
+	_ = fs.WalkDir(root.FS(), snap, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			walkErr = fmt.Errorf("model store entry %s: %w", p, werr)
+			return fs.SkipAll
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, serr := root.Stat(filepath.FromSlash(p))
+		if serr != nil {
+			if errors.Is(serr, fs.ErrNotExist) {
+				return nil // dangling link: not a file
+			}
+			walkErr = fmt.Errorf("model store entry %s: %w", p, serr)
+			return fs.SkipAll
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		if len(files) >= maxSnapshotFiles {
+			walkErr = fmt.Errorf("snapshot of %s has more than %d files", repo, maxSnapshotFiles)
+			return fs.SkipAll
+		}
+		files = append(files, p)
+		return nil
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	sort.Strings(files)
+	return files, nil
 }
 
 // VerifySHA256 hashes the store file at rel and compares it with want. It reads

@@ -65,8 +65,10 @@ func modelStoreFor(engine string) (services.ModelStore, error) {
 }
 
 // modelStoreRoot returns the resolved store root, or fallback when the store is
-// refused. Read-only callers use it; anything that writes or deletes must call
-// modelStoreFor and honor the error and Owned.
+// refused. It is for read-only display and lookup callers ONLY: it never checks
+// Owned and silently falls back to the default. Anything that writes or deletes
+// must call modelStoreFor once, honor the error and Owned, and keep using that
+// store's Root rather than resolving again.
 func modelStoreRoot(engine, fallback string) string {
 	store, err := modelStoreFor(engine)
 	if err != nil {
@@ -126,12 +128,14 @@ var (
 	reStorePullRevision = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
-// storeRequest is one file a pull needs: Size 0 means the size is not known,
-// SHA256 empty means the request pins no digest.
+// storeRequest is one file a pull needs. SizeKnown says Size is a verified
+// expectation (a zero Size with SizeKnown set means an empty file); SHA256 empty
+// means the request pins no digest.
 type storeRequest struct {
-	Path   string
-	Size   int64
-	SHA256 string
+	Path      string
+	Size      int64
+	SizeKnown bool
+	SHA256    string
 }
 
 // storePullOptions reads the optional `revision` and `sha256` payload keys:
@@ -170,6 +174,10 @@ type storeCheck struct {
 // requested size when one is known, and match its pinned sha256. A file the
 // store cannot read safely (a symlink leaving the root, not a regular file) is
 // an error, not "missing", so it is never overwritten or trusted.
+//
+// A request with neither a known size nor a pinned sha256 is "unverified" and
+// counts as missing, except under a pinned revision, where the snapshot's commit
+// identity is the verification.
 func checkStoreFiles(ctx context.Context, store services.ModelStore, repo, revision string, reqs []storeRequest) (storeCheck, error) {
 	var out storeCheck
 	for _, r := range reqs {
@@ -181,8 +189,12 @@ func checkStoreFiles(ctx context.Context, store services.ModelStore, repo, revis
 			}
 			return storeCheck{}, err
 		}
-		if r.Size > 0 && sf.Size != r.Size {
+		if r.SizeKnown && sf.Size != r.Size {
 			out.Missing = append(out.Missing, fmt.Sprintf("%s (size %d, want %d)", r.Path, sf.Size, r.Size))
+			continue
+		}
+		if !r.SizeKnown && r.SHA256 == "" && revision == "" {
+			out.Missing = append(out.Missing, fmt.Sprintf("%s (unverified: no size or sha256 to check against)", r.Path))
 			continue
 		}
 		if r.SHA256 != "" {
@@ -240,6 +252,12 @@ func gateModelStore(ctx JobContext, jobID string, store services.ModelStore, rep
 		}
 		for i := range reqs {
 			reqs[i].SHA256 = pins[reqs[i].Path]
+			if revision != "" {
+				// The tree describes the default branch, not the pinned snapshot, so
+				// its sizes do not apply; the snapshot's commit (and any sha256 pin)
+				// is the verification.
+				reqs[i].Size, reqs[i].SizeKnown = 0, false
+			}
 		}
 	}
 
@@ -296,7 +314,7 @@ func llamaCppStoreRequests(entries []hfTreeEntry, allow, ignore []string) []stor
 		if e.Type != "file" || !patternsInclude(e.Path, allow, ignore) {
 			continue
 		}
-		reqs = append(reqs, storeRequest{Path: e.Path, Size: e.fileSize()})
+		reqs = append(reqs, storeRequest{Path: e.Path, Size: e.fileSize(), SizeKnown: true})
 	}
 	return reqs
 }

@@ -2939,23 +2939,37 @@ and `cmd.describeModelStore`), so they cannot disagree. Read its refusals there,
 not here. Unset means the Citadel-owned default under `~/citadel-cache`, untouched.
 
 A store is refused unless it is an absolute, existing directory that is not a
-symlink and not world-writable and is owned by the user running Citadel (or
-allowed by the flag). An owned, writable store is `Owned`; anything else (a
+symlink, whose symlink-resolved path (the one that reaches the compose volume
+entry, so it is checked again for `:`, control characters and a filesystem root)
+is not world-writable and is owned by the user running Citadel (or allowed by the
+flag), and whose ancestors are not other-writable and non-sticky (or
+group-writable, non-sticky and owned by someone else; group membership is not
+inspected). An owned, writable store is `Owned`; anything else (a
 foreign owner, or a directory its owner cannot write) is mounted read-only and
 never written, indexed, garbage-collected or evicted. Windows has no uid or
 meaningful mode bits (`model_store_stat_windows.go`), so there the flag is
 always required and the store is always read-only. Lookups go through
-`ModelStore.LocateFile`, which reads via `os.Root` (a symlink leaving the store is
-an error, not "missing") and accepts a flat GGUF directory or a Hugging Face hub
-layout (`models--org--repo/snapshots/<rev>/...`, revision from the request, else
+`ModelStore.LocateFile`, which reads via `os.Root` (a symlink leaving the store,
+including a symlinked repo directory, is an error, not "missing") and accepts a
+flat GGUF directory or a Hugging Face hub layout
+(`models--org--repo/snapshots/<rev>/...`, revision from the request, else
 `refs/main`, else the only snapshot); a hub file's `Rel` is its path under
-`/models`. `jobs.gateModelStore` makes `MODEL_CACHE_PULL` a no-op when every
-requested file is present and verified (size from the repo tree when no revision
-is pinned, sha256 where the payload's `sha256` map pins it), refuses when the
-store is read-only, and lets only an owned flat store reach the downloader.
-`llamaCppCacheDir()` and `bonsaiCacheDir()` return the resolved store root, so a
-later caller (the GGUF selection's `ggufStoreDir`) follows without changes; the
-default dirs remain `llamaCppCacheDirFn` and `defaultBonsaiCacheDir`.
+`/models`. A pinned `revision` resolves only in the hub snapshot (a top-level
+file of the same name never satisfies it) and the repo tree's sizes, which
+describe the default branch, are not applied to it. `ModelStore.SnapshotFiles`
+lists a snapshot's files so GGUF selection (`ggufStoreDir`, `ggufRepoFiles`)
+resolves a repo id in a hub store; `ggufStoreDir` goes through `modelStoreFor`, so
+a refused store errors instead of scanning the default directory.
+`jobs.gateModelStore` makes `MODEL_CACHE_PULL` a no-op when every requested file
+is present and verified (a known size from the repo tree when no revision is
+pinned, or a sha256 the payload's `sha256` map pins; a file with neither is
+unverified, which is how a zero-byte bonsai file is caught), refuses when the
+store is read-only, and lets only an owned flat store reach the downloader. The
+pull passes the gated `store.Root` to the disk preflight and the downloader and
+never re-resolves it. `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
+resolved root for read-only callers (they fall back to the default on a refusal,
+so nothing that writes may use them); the default dirs remain
+`llamaCppCacheDirFn` and `defaultBonsaiCacheDir`.
 
 The templates mount `${CITADEL_<SVC>_MODEL_STORE:-~/citadel-cache/<dir>}:/models`
 plus a `${CITADEL_<SVC>_MODEL_STORE_MODE:+:ro}` suffix. `ModelStoreComposeEnv`

@@ -528,3 +528,151 @@ func TestModelStoreMountRendersTheOldMountWhenUnset(t *testing.T) {
 		t.Error("a pre-#2203 compose file does not consume the store")
 	}
 }
+
+// TestResolveModelStoreChecksTheResolvedPath: an ancestor symlink can resolve
+// to a path the configured string does not show, and the resolved path is what
+// reaches the compose volume entry, so it gets the same checks.
+func TestResolveModelStoreChecksTheResolvedPath(t *testing.T) {
+	tmp := t.TempDir()
+	mk := func(parts ...string) string {
+		p := filepath.Join(append([]string{tmp}, parts...)...)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	link := func(name, target string) string {
+		l := filepath.Join(tmp, name)
+		if err := os.Symlink(target, l); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		return l
+	}
+	colon := mk("host:data", "store")
+	newline := mk("line\nbreak", "store")
+	// `<dir>:/models` as the RESOLVED path: dir "victim:" containing "models".
+	trick := mk("victim:", "models")
+
+	for name, target := range map[string]string{"colon": colon, "newline": newline, "bind trick": trick} {
+		t.Run(name, func(t *testing.T) {
+			l := link("via-"+strings.ReplaceAll(name, " ", "-"), filepath.Dir(target))
+			configured := filepath.Join(l, filepath.Base(target))
+			if strings.ContainsAny(configured, ":\n") {
+				t.Fatalf("fixture: the configured path must look clean, got %q", configured)
+			}
+			_, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", configured), "unused")
+			if err == nil || !errors.Is(err, ErrModelStoreRefused) || !strings.Contains(err.Error(), "path") {
+				t.Fatalf("err = %v, want a refusal on the resolved path", err)
+			}
+			if _, err := ModelStoreComposeEnv(nil, "llamacpp", cfgFor("llamacpp", configured), "unused"); err == nil {
+				t.Fatal("the compose env must carry no path for a refused store")
+			}
+		})
+	}
+}
+
+func TestResolveModelStoreRefusesWritableAncestors(t *testing.T) {
+	tmp := t.TempDir()
+	open := filepath.Join(tmp, "open")
+	if err := os.MkdirAll(filepath.Join(open, "store"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(open, "store")), "unused")
+	if err == nil || !errors.Is(err, ErrModelStoreRefused) || !strings.Contains(err.Error(), "parent directory") {
+		t.Fatalf("other-writable ancestor: err = %v", err)
+	}
+
+	// A group-writable ancestor the running user owns is the private-group norm.
+	mine := filepath.Join(tmp, "mine")
+	if err := os.MkdirAll(filepath.Join(mine, "store"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(mine, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(mine, "store")), "unused"); err != nil {
+		t.Fatalf("own group-writable ancestor refused: %v", err)
+	}
+	// ...but not one owned by someone else.
+	orig := statStoreDir
+	t.Cleanup(func() { statStoreDir = orig })
+	statStoreDir = func(p string) (storeDirStat, error) {
+		st, err := orig(p)
+		if err == nil && p == mine {
+			st.UID = processUID() + 1
+		}
+		return st, err
+	}
+	if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(mine, "store"), "llamacpp"), "unused"); err == nil || !strings.Contains(err.Error(), "parent directory") {
+		t.Fatalf("foreign group-writable ancestor: err = %v", err)
+	}
+}
+
+func TestLocateFilePinnedRevisionIgnoresFlatFiles(t *testing.T) {
+	dir := newStoreDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "m.gguf"), []byte("flat impostor"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	writeHubSnapshot(t, dir, "org/repo", commit, "m.gguf", []byte("pinned"))
+	s := openStore(t, dir)
+
+	f, err := s.LocateFile("org/repo", "", "m.gguf")
+	if err != nil || f.Layout != StoreLayoutGGUFDir {
+		t.Fatalf("unpinned lookup = %+v, %v; the flat file wins without a revision", f, err)
+	}
+	f, err = s.LocateFile("org/repo", commit, "m.gguf")
+	if err != nil || f.Layout != StoreLayoutHFHub || f.Size != int64(len("pinned")) {
+		t.Fatalf("pinned lookup = %+v, %v; the snapshot must win", f, err)
+	}
+	// With no matching snapshot a flat file must not satisfy the pin.
+	if _, err := s.LocateFile("org/repo", "fedcba9876543210fedcba9876543210fedcba98", "m.gguf"); !errors.Is(err, ErrStoreFileNotFound) {
+		t.Fatalf("pin with no snapshot err = %v", err)
+	}
+}
+
+func TestSnapshotFiles(t *testing.T) {
+	dir := newStoreDir(t)
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	writeHubSnapshot(t, dir, "org/repo", commit, "m-Q4.gguf", []byte("a"))
+	writeHubSnapshot(t, dir, "org/repo", commit, "sub/tok.json", []byte("b"))
+	if err := os.WriteFile(filepath.Join(dir, "models--org--repo", "refs-placeholder"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := openStore(t, dir)
+	got, err := s.SnapshotFiles("org/repo", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "models--org--repo/snapshots/" + commit + "/"
+	if len(got) != 2 || got[0] != base+"m-Q4.gguf" || got[1] != base+"sub/tok.json" {
+		t.Fatalf("files = %v", got)
+	}
+	if _, err := s.SnapshotFiles("org/none", ""); !errors.Is(err, ErrStoreFileNotFound) {
+		t.Fatalf("absent repo err = %v", err)
+	}
+}
+
+func TestHubLookupReportsASymlinkedRepoDirEscape(t *testing.T) {
+	dir := newStoreDir(t)
+	outside := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.MkdirAll(filepath.Join(outside, "snapshots", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "models--org--repo")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	s := openStore(t, dir)
+	for _, rev := range []string{"", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"} {
+		_, err := s.LocateFile("org/repo", rev, "m.gguf")
+		if err == nil || errors.Is(err, ErrStoreFileNotFound) {
+			t.Fatalf("revision %q: err = %v, want an escape error that is not 'not found'", rev, err)
+		}
+	}
+	if _, err := s.SnapshotFiles("org/repo", ""); err == nil || errors.Is(err, ErrStoreFileNotFound) {
+		t.Fatalf("SnapshotFiles err = %v", err)
+	}
+}

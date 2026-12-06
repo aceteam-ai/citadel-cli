@@ -189,7 +189,8 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	if bindErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, bindErr)
 	}
-	composeProcessEnv, policyErr := composeEnvForStrictServiceStart(serviceName, manifestSvc, bindEnv)
+	storeCfg := nodeModelStoreConfig()
+	composeProcessEnv, policyErr := composeEnvForStrictServiceStart(serviceName, manifestSvc, bindEnv, storeCfg)
 	if policyErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, policyErr)
 	}
@@ -209,7 +210,7 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
 		}
 	}
-	if _, hasStore := nodeModelStoreConfig().Roots[serviceName]; hasStore {
+	if _, hasStore := storeCfg.Roots[serviceName]; hasStore {
 		if err := requireComposeConsumesModelStore(serviceName, composeFilePath); err != nil {
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
 		}

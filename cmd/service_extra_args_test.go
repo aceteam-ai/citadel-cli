@@ -47,7 +47,7 @@ func TestComposeEnvForStrictServiceStartExtraArgs(t *testing.T) {
 	t.Setenv("CITADEL_WORKSPACE", t.TempDir())
 	t.Setenv(svcports.EnvLlamacppExtraArgs, "--host 0.0.0.0")
 
-	env, err := composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp", ExtraArgs: extraArgsFixture}, nil)
+	env, err := composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp", ExtraArgs: extraArgsFixture}, nil, svcports.ModelStoreConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestComposeEnvForStrictServiceStartExtraArgs(t *testing.T) {
 	}
 
 	// Unset manifest value still pins an explicit empty value over the ambient one.
-	env, err = composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp"}, nil)
+	env, err = composeEnvForStrictServiceStart("llamacpp", Service{Name: "llamacpp"}, nil, svcports.ModelStoreConfig{})
 	if err != nil || env[len(env)-1] != svcports.EnvLlamacppExtraArgs+"=" {
 		t.Fatalf("unset: %q %v", env[len(env)-1], err)
 	}
@@ -83,7 +83,7 @@ func TestComposeEnvForStrictServiceStartExtraArgs(t *testing.T) {
 		{"llamacpp", []string{"-ot", "x=CUDA0"}, "CUDA0"},
 		{"vllm", []string{"--jinja"}, "vllm"},
 	} {
-		_, err := composeEnvForStrictServiceStart(tc.svc, Service{Name: tc.svc, ExtraArgs: tc.args}, nil)
+		_, err := composeEnvForStrictServiceStart(tc.svc, Service{Name: tc.svc, ExtraArgs: tc.args}, nil, svcports.ModelStoreConfig{})
 		if err == nil || !strings.Contains(err.Error(), tc.flag) {
 			t.Errorf("%s %v: want a refusal naming %q, got %v", tc.svc, tc.args, tc.flag, err)
 		}
@@ -93,11 +93,11 @@ func TestComposeEnvForStrictServiceStartExtraArgs(t *testing.T) {
 func TestComposeEnvForServiceValuesExtraArgsBestEffort(t *testing.T) {
 	t.Setenv("CITADEL_WORKSPACE", t.TempDir())
 	t.Setenv(svcports.EnvBonsaiExtraArgs, "--host 0.0.0.0")
-	env := composeEnvForServiceValues("bonsai", Service{Name: "bonsai", ExtraArgs: []string{"-c", "4096"}})
+	env := composeEnvForServiceValues("bonsai", Service{Name: "bonsai", ExtraArgs: []string{"-c", "4096"}}, svcports.ModelStoreConfig{})
 	if env[len(env)-1] != svcports.EnvBonsaiExtraArgs+"=-c 4096" {
 		t.Fatalf("last entry = %q", env[len(env)-1])
 	}
-	env = composeEnvForServiceValues("bonsai", Service{Name: "bonsai", ExtraArgs: []string{"--host", "x"}})
+	env = composeEnvForServiceValues("bonsai", Service{Name: "bonsai", ExtraArgs: []string{"--host", "x"}}, svcports.ModelStoreConfig{})
 	if env[len(env)-1] != svcports.EnvBonsaiExtraArgs+"=" {
 		t.Fatalf("refused list must degrade to an explicit empty value, got %q", env[len(env)-1])
 	}
