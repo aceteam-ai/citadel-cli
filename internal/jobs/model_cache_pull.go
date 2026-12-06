@@ -191,7 +191,7 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 		// pullLlamaCppGGUF's doc comment.
 		return h.pullLlamaCppGGUF(ctx, job.ID, modelName, job.Payload)
 	case "bonsai":
-		return h.pullBonsai(ctx, job.ID)
+		return h.pullBonsai(ctx, job.ID, job.Payload)
 	default:
 		if _, selfProvisioned := selfProvisioningEngines[engine]; selfProvisioned {
 			return skipSelfProvisioned(ctx, job.ID, engine, modelName)
@@ -233,7 +233,15 @@ const (
 // Sourced from services.BonsaiCacheDirName (citadel #906 / #682 P1) rather
 // than a second hardcoded "bonsai" literal, so this and
 // services/caches_test.go's compose-mount check can never disagree.
+//
+// aceteam-ai/citadel-cli#2203: like llamaCppCacheDir it returns the resolved
+// model store (the manifest's `model_store.bonsai` when set and accepted).
 func bonsaiCacheDir() string {
+	return modelStoreRoot("bonsai", defaultBonsaiCacheDir())
+}
+
+// defaultBonsaiCacheDir is the Citadel-owned default ~/citadel-cache/bonsai.
+func defaultBonsaiCacheDir() string {
 	home, err := platform.UserHomeDir()
 	if err != nil {
 		return filepath.Join("citadel-cache", services.BonsaiCacheDirName)
@@ -245,7 +253,20 @@ func bonsaiCacheDir() string {
 // CLI into bonsaiCacheDir(). Deviates from a bare download by adding --local-dir
 // so the file lands at a predictable path the compose mount can serve (the HF
 // hub cache path carries an unpredictable snapshot hash).
-func (h *ModelCachePullHandler) pullBonsai(ctx JobContext, jobID string) ([]byte, error) {
+func (h *ModelCachePullHandler) pullBonsai(ctx JobContext, jobID string, payload map[string]string) ([]byte, error) {
+	// aceteam-ai/citadel-cli#2203: see pullLlamaCppGGUF; bonsai's single file is
+	// the only request, with no tree to size it.
+	store, storeErr := modelStoreFor("bonsai")
+	if storeErr != nil {
+		ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL refused for bonsai: %v", jobID, storeErr)
+		return nil, storeErr
+	}
+	if store.Custom {
+		reqs := []storeRequest{{Path: bonsaiGGUFFile}}
+		if handled, out, err := gateModelStore(ctx, jobID, store, bonsaiRepo, bonsaiGGUFFile, payload, reqs, false); handled {
+			return out, err
+		}
+	}
 	localDir := bonsaiCacheDir()
 
 	bin, err := resolveHFDownloader()
@@ -269,14 +290,16 @@ func (h *ModelCachePullHandler) pullBonsai(ctx JobContext, jobID string) ([]byte
 		return output, fmt.Errorf("bonsai pull reported success but produced no file (%w); output: %s", err, strings.TrimSpace(string(output)))
 	}
 
-	upsertCacheIndexEntry(ctx, jobID, cacheindex.Entry{
-		CacheDir:  services.BonsaiCacheDirName,
-		Family:    services.CacheFamilyGGUFDir,
-		Model:     bonsaiGGUFFile,
-		Engine:    "bonsai",
-		Files:     []string{bonsaiGGUFFile},
-		SizeBytes: sizeBytes,
-	})
+	if !store.Custom {
+		upsertCacheIndexEntry(ctx, jobID, cacheindex.Entry{
+			CacheDir:  services.BonsaiCacheDirName,
+			Family:    services.CacheFamilyGGUFDir,
+			Model:     bonsaiGGUFFile,
+			Engine:    "bonsai",
+			Files:     []string{bonsaiGGUFFile},
+			SizeBytes: sizeBytes,
+		})
+	}
 
 	result := modelCachePullResult{
 		Status:    "cached",
@@ -322,8 +345,14 @@ func defaultLlamaCppCacheDir() string {
 
 // llamaCppCacheDir is the call-site wrapper around llamaCppCacheDirFn, mirroring
 // hfCacheBaseDir/bonsaiCacheDir's shape.
+//
+// aceteam-ai/citadel-cli#2203: it returns the engine's resolved model store
+// (services.ResolveModelStore): the manifest's `model_store.llamacpp` when set
+// and accepted, the default directory otherwise. A refused store falls back to
+// the default here so a read-only lookup never panics; MODEL_CACHE_PULL and the
+// strict start paths surface the refusal instead of acting on it.
 func llamaCppCacheDir() string {
-	return llamaCppCacheDirFn()
+	return modelStoreRoot("llamacpp", llamaCppCacheDirFn())
 }
 
 // dirTotalSize sums the sizes of every regular file under dir, recursively.
@@ -488,12 +517,38 @@ func runGGUFDiskPreflight(ctx JobContext, modelName string, allowPatterns, ignor
 // of pulling every sibling quant in the repo. Absent patterns pull everything
 // in the repo, same as an unfiltered pullHuggingFace call.
 func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelName string, payload map[string]string) ([]byte, error) {
+	// aceteam-ai/citadel-cli#2203: resolve the engine's model store before
+	// anything else, so a refused store fails the pull and a satisfied one is a
+	// no-op that needs no downloader. llamaCppCacheDir() below is that store's
+	// root; only a store Citadel owns is ever written.
+	store, storeErr := modelStoreFor("llamacpp")
+	if storeErr != nil {
+		ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL refused for '%s': %v", jobID, modelName, storeErr)
+		return nil, storeErr
+	}
+	allowPatterns, ignorePatterns := parseModelCachePullPatterns(payload)
+	if store.Custom {
+		var reqs []storeRequest
+		unknown := false
+		reqCtx, cancel := context.WithTimeout(ctx.Context(), hfMetadataTimeout)
+		entries, treeErr := hfRepoTreeFn(reqCtx, modelName)
+		cancel()
+		if treeErr != nil {
+			ctx.Log("warn", "     - [Job %s] could not fetch repo metadata for '%s' (%v); cannot verify the model store contents", jobID, modelName, treeErr)
+			unknown = true
+		} else if reqs = llamaCppStoreRequests(entries, allowPatterns, ignorePatterns); len(reqs) == 0 {
+			return nil, fmt.Errorf("no files of '%s' match the requested patterns", modelName)
+		}
+		if handled, out, err := gateModelStore(ctx, jobID, store, modelName, modelName, payload, reqs, unknown); handled {
+			return out, err
+		}
+	}
+
 	bin, err := resolveHFDownloader()
 	if err != nil {
 		return nil, err
 	}
 
-	allowPatterns, ignorePatterns := parseModelCachePullPatterns(payload)
 	marginBytes := parseMinHeadroomBytes(payload, diskSafetyMarginBytes)
 
 	finalAllow, finalIgnore, blockErr := runGGUFDiskPreflight(ctx, modelName, allowPatterns, ignorePatterns, marginBytes)
@@ -523,7 +578,11 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 		return output, fmt.Errorf("hf download reported success but %s is empty — the CLI likely no-oped (deprecated huggingface-cli on huggingface_hub >= 1.x); output: %s", localDir, strings.TrimSpace(string(output)))
 	}
 
-	recordLlamaCppCacheIndexEntry(ctx, jobID, modelName, finalAllow, finalIgnore, localDir, beforeFiles, sizeBytes)
+	// The cache index and GC resolve CacheDir against the default cache root, so
+	// a configured (operator-managed) store is never recorded in them.
+	if !store.Custom {
+		recordLlamaCppCacheIndexEntry(ctx, jobID, modelName, finalAllow, finalIgnore, localDir, beforeFiles, sizeBytes)
+	}
 
 	result := modelCachePullResult{
 		Status:    "cached",

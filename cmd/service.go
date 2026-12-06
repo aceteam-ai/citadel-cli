@@ -209,6 +209,11 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
 		}
 	}
+	if _, hasStore := nodeModelStoreConfig().Roots[serviceName]; hasStore {
+		if err := requireComposeConsumesModelStore(serviceName, composeFilePath); err != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, err)
+		}
+	}
 	if composeContent, readErr := os.ReadFile(composeFilePath); readErr == nil {
 		if warning := engineBindExposureWarning(serviceName, string(composeContent), bindEnv); warning != "" {
 			fmt.Printf("   ⚠️  %s\n", warning)

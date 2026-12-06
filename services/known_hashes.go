@@ -97,6 +97,11 @@ var KnownComposeHashes = map[string]map[string]bool{
 		// unedited template from the previous release is refreshed in place.
 		"d4f6f3ef9ba8b04c6e9d54d4dcaf93173e35a27cde8c79439ad44bbc0ef479cb": true,
 		"1bc2b6190ae85cf4731f5b347902bf96c2954426a50d67ac52a49a91e9c5a89a": true,
+		// aceteam-ai/citadel-cli#2203: operator-configurable model store via
+		// ${CITADEL_LLAMACPP_MODEL_STORE:-~/citadel-cache/llamacpp} (CUDA template,
+		// then CPU variant).
+		"f74436175f07a68980eeb1e098718e99530786e7297c8f7ba84567b3b99ed173": true,
+		"5f4ea6e2d4e41ae7946aca5055de614cca6369c7666a255129907d790828d486": true,
 	},
 	"sglang": {
 		"2531d9e78484785543f196082ce38e46ef21dd1d6cd380b69665c331bc21acfb": true,
@@ -160,6 +165,9 @@ var KnownComposeHashes = map[string]map[string]bool{
 		// aceteam-ai/citadel-cli#2200: manifest extra_args via
 		// ${CITADEL_BONSAI_EXTRA_ARGS:-}.
 		"d7e1de9323ea18612ee9b45f01394485bec2e40e8ca7427baab721d4fc6eceec": true,
+		// aceteam-ai/citadel-cli#2203: operator-configurable model store via
+		// ${CITADEL_BONSAI_MODEL_STORE:-~/citadel-cache/bonsai}.
+		"9ffe1eb03eca71597eb27a4698e9bc17496ac77f0976ca8f43c4df90ff00a50c": true,
 	},
 	"kokoro": {
 		"3ce764e232b286c75f776872bb3554e15b2e03b229863abce271324a815ab777": true,

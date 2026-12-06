@@ -58,7 +58,12 @@ services:
       - "${CITADEL_BONSAI_BIND:-127.0.0.1}:${CITADEL_BONSAI_HOST_PORT}:8080"
     volumes:
       # MODEL_CACHE_PULL (engine=bonsai) drops Bonsai-27B-Q1_0.gguf here.
-      - ~/citadel-cache/bonsai:/models
+      # aceteam-ai/citadel-cli#2203: the host directory is the manifest's
+      # model_store (services.ModelStoreComposeEnv injects both variables at
+      # every `up`, explicitly empty when unset, so the default below renders
+      # the same mount as before; the second adds `:ro` for a store Citadel
+      # does not own).
+      - "${CITADEL_BONSAI_MODEL_STORE:-~/citadel-cache/bonsai}:/models${CITADEL_BONSAI_MODEL_STORE_MODE:+:ro}"
     # -ngl 99 offloads all layers to the GPU (the card's recommended command).
     #
     # VRAM tuning (citadel #567): without --ctx-size, llama-server allocates the
