@@ -1457,8 +1457,9 @@ func ggufStoreDir(engineName string) (string, error) {
 // recorded. The bonsai catalog repo id is built in: MODEL_CACHE_PULL fetches the
 // one default GGUF for it, so it maps to that file with or without a cache index
 // (the platform's catalog deploy sends the repo id as the model). Any other
-// repo id needs the cache index, which only citadel work opens; without one the
-// lookup finds nothing and the reference is tried as a store name instead.
+// repo id needs the cache index, which the worker entry points (`citadel work`
+// and the control-center worker) open; without one the lookup finds nothing and
+// the reference is tried as a store name instead.
 func ggufRepoFiles(engineName string) func(string) []string {
 	store := cacheIndexFn()
 	var snap *cacheindex.Index
