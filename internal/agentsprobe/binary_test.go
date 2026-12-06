@@ -3,6 +3,8 @@ package agentsprobe
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -57,5 +59,38 @@ func TestOptionsForUIDRootWithUnresolvedTargetRefuses(t *testing.T) {
 	_, err := OptionsForUID(0, func() (Target, error) { return Target{}, errors.New("no such user") })
 	if !errors.Is(err, ErrTargetUnresolved) {
 		t.Fatalf("err = %v, want ErrTargetUnresolved", err)
+	}
+}
+
+// On Windows the PATH is passed through untouched (exec.LookPath applies PATHEXT
+// and refuses a relative match itself); elsewhere empty and relative entries are
+// dropped. Runs on every OS: the selection is a pure function of its inputs.
+func TestAbsolutePathEnvForWindowsKeepsPathUnchanged(t *testing.T) {
+	for _, in := range []string{``, `C:\a;;rel`, `C:\a;`, `.;C:\a`} {
+		if got := absolutePathEnvFor("windows", in, `C:\proc;;rel`); got != in {
+			t.Errorf("windows: absolutePathEnvFor(%q) = %q, want it unchanged", in, got)
+		}
+	}
+}
+
+func TestAbsolutePathEnvForUnixDropsEmptyAndRelative(t *testing.T) {
+	sep := string(os.PathListSeparator)
+	abs1, abs2 := filepath.Join(string(filepath.Separator), "abs1"), filepath.Join(string(filepath.Separator), "abs2")
+	for _, goos := range []string{"linux", "darwin"} {
+		if got := absolutePathEnvFor(goos, abs1+sep+abs2, ""); got != abs1+sep+abs2 {
+			t.Errorf("%s: clean list changed: %q", goos, got)
+		}
+		if got := absolutePathEnvFor(goos, "rel"+sep+abs1+sep+sep+"./x", ""); got != abs1 {
+			t.Errorf("%s: got %q, want %q", goos, got, abs1)
+		}
+		if got := absolutePathEnvFor(goos, "rel", ""); got != sep {
+			t.Errorf("%s: all-relative list = %q, want a separator-only list", goos, got)
+		}
+		if got := absolutePathEnvFor(goos, "", "rel"+sep+abs2); got != abs2 {
+			t.Errorf("%s: process PATH not filtered: %q", goos, got)
+		}
+		if got := absolutePathEnvFor(goos, "", ""); got != "" {
+			t.Errorf("%s: empty stays empty, got %q", goos, got)
+		}
 	}
 }

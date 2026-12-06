@@ -26,7 +26,7 @@
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?$"
     },
-    "binding": {
+    "bindingBaseURL": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -55,7 +55,7 @@
               "const": "env"
             },
             "name": {
-              "$ref": "#/$defs/envName"
+              "$ref": "#/$defs/envName_base_url"
             }
           },
           "required": [
@@ -113,7 +113,270 @@
         }
       ]
     },
-    "switch": {
+    "bindingAPIKey": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "env",
+            "template",
+            "none",
+            "VERIFY"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "slot": {
+          "type": "string"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "env"
+            },
+            "name": {
+              "$ref": "#/$defs/envName_api_key"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "not": {
+            "required": [
+              "slot"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "template"
+            },
+            "name": {
+              "enum": [
+                "opencode_provider_json",
+                "pi_models_json"
+              ]
+            },
+            "slot": {
+              "pattern": "^[A-Za-z][A-Za-z0-9_.]{0,47}$"
+            }
+          },
+          "required": [
+            "name",
+            "slot"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "none",
+                "VERIFY"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "slot"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "bindingModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "env",
+            "template",
+            "none",
+            "VERIFY"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "slot": {
+          "type": "string"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "env"
+            },
+            "name": {
+              "$ref": "#/$defs/envName_model"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "not": {
+            "required": [
+              "slot"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "template"
+            },
+            "name": {
+              "enum": [
+                "opencode_provider_json",
+                "pi_models_json"
+              ]
+            },
+            "slot": {
+              "pattern": "^[A-Za-z][A-Za-z0-9_.]{0,47}$"
+            }
+          },
+          "required": [
+            "name",
+            "slot"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "none",
+                "VERIFY"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "slot"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "bindingTraceHeader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "env",
+            "template",
+            "none",
+            "VERIFY",
+            "not_applicable"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "slot": {
+          "type": "string"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "env"
+            },
+            "name": {
+              "$ref": "#/$defs/envName_trace_header"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "not": {
+            "required": [
+              "slot"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "template"
+            },
+            "name": {
+              "enum": [
+                "opencode_provider_json",
+                "pi_models_json"
+              ]
+            },
+            "slot": {
+              "pattern": "^[A-Za-z][A-Za-z0-9_.]{0,47}$"
+            }
+          },
+          "required": [
+            "name",
+            "slot"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "none",
+                "VERIFY",
+                "not_applicable"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "slot"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "switchConfigDir": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -143,7 +406,96 @@
               "const": "env"
             },
             "name": {
-              "$ref": "#/$defs/envName"
+              "$ref": "#/$defs/envName_config_dir"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "flag"
+            },
+            "name": {
+              "enum": [
+                "--bare",
+                "--no-context-files"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "none",
+                "VERIFY"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "value"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "switchDisableAutoupdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "env",
+            "flag",
+            "none",
+            "VERIFY"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9._][A-Za-z0-9._-]{0,31})?$"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "env"
+            },
+            "name": {
+              "$ref": "#/$defs/envName_disable_autoupdate"
             }
           },
           "required": [
@@ -164,7 +516,12 @@
           },
           "required": [
             "name"
-          ]
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
         },
         {
           "properties": {
@@ -172,6 +529,178 @@
               "enum": [
                 "none",
                 "VERIFY"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "value"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "switchDisableProjectConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "env",
+            "flag",
+            "none",
+            "VERIFY",
+            "not_applicable"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9._][A-Za-z0-9._-]{0,31})?$"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "env"
+            },
+            "name": {
+              "$ref": "#/$defs/envName_disable_project_config"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "flag"
+            },
+            "name": {
+              "enum": [
+                "--bare",
+                "--no-context-files"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "none",
+                "VERIFY",
+                "not_applicable"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "name"
+                ]
+              },
+              {
+                "required": [
+                  "value"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "switchInstructionsDisable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "env",
+            "flag",
+            "none",
+            "VERIFY",
+            "not_applicable"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9._][A-Za-z0-9._-]{0,31})?$"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "env"
+            },
+            "name": {
+              "$ref": "#/$defs/envName_instructions_disable"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "flag"
+            },
+            "name": {
+              "enum": [
+                "--bare",
+                "--no-context-files"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "none",
+                "VERIFY",
+                "not_applicable"
               ]
             }
           },
@@ -407,10 +936,10 @@
               ]
             },
             "base_url": {
-              "$ref": "#/$defs/binding"
+              "$ref": "#/$defs/bindingBaseURL"
             },
             "api_key": {
-              "$ref": "#/$defs/binding"
+              "$ref": "#/$defs/bindingAPIKey"
             },
             "models": {
               "type": "array",
@@ -440,13 +969,13 @@
                     ]
                   },
                   "binding": {
-                    "$ref": "#/$defs/binding"
+                    "$ref": "#/$defs/bindingModel"
                   }
                 }
               }
             },
             "trace_header": {
-              "$ref": "#/$defs/binding"
+              "$ref": "#/$defs/bindingTraceHeader"
             }
           },
           "allOf": [
@@ -503,6 +1032,17 @@
                         }
                       }
                     }
+                  },
+                  "trace_header": {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "env",
+                          "template",
+                          "not_applicable"
+                        ]
+                      }
+                    }
                   }
                 }
               }
@@ -519,13 +1059,13 @@
           ],
           "properties": {
             "config_dir": {
-              "$ref": "#/$defs/switch"
+              "$ref": "#/$defs/switchConfigDir"
             },
             "disable_project_config": {
-              "$ref": "#/$defs/switch"
+              "$ref": "#/$defs/switchDisableProjectConfig"
             },
             "disable_autoupdate": {
-              "$ref": "#/$defs/switch"
+              "$ref": "#/$defs/switchDisableAutoupdate"
             }
           }
         },
@@ -546,7 +1086,7 @@
               }
             },
             "disable": {
-              "$ref": "#/$defs/switch"
+              "$ref": "#/$defs/switchInstructionsDisable"
             }
           }
         },
@@ -674,6 +1214,32 @@
                         ]
                       }
                     }
+                  },
+                  "disable_project_config": {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "env",
+                          "flag",
+                          "not_applicable"
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "instructions": {
+                "properties": {
+                  "disable": {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "env",
+                          "flag",
+                          "not_applicable"
+                        ]
+                      }
+                    }
                   }
                 }
               }
@@ -682,12 +1248,77 @@
         }
       ]
     },
-    "envName": {
+    "envName_base_url": {
       "type": "string",
       "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
-      "not": {
-        "pattern": "^(PATH|HOME|SHELL|IFS|ENV|BASH_ENV|CDPATH|TMPDIR|PWD|OLDPWD|USER|LOGNAME|NODE_[A-Z0-9_]*|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|PYTHON[A-Z0-9_]*|PERL5?[A-Z0-9_]*|RUBY[A-Z0-9_]*|GCONV_PATH|LOCPATH|NLSPATH|MALLOC_[A-Z0-9_]*)$"
-      }
+      "enum": [
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_BASE_URL"
+      ]
+    },
+    "envName_api_key": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+      "enum": [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY"
+      ]
+    },
+    "envName_model": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+      "enum": [
+        "ANTHROPIC_DEFAULT_FABLE_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+        "CLAUDE_CODE_AUTO_MODE_MODEL",
+        "CLAUDE_CODE_BG_CLASSIFIER_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+        "CLAUDE_CODE_USER_DELEGATED_SESSION_ANY_CHECK_MODEL",
+        "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL",
+        "OPENAI_MODEL"
+      ]
+    },
+    "envName_trace_header": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+      "enum": [
+        "ANTHROPIC_CUSTOM_HEADERS"
+      ]
+    },
+    "envName_config_dir": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+      "enum": [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME"
+      ]
+    },
+    "envName_disable_autoupdate": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+      "enum": [
+        "DISABLE_AUTOUPDATER",
+        "OPENCODE_DISABLE_AUTOUPDATE"
+      ]
+    },
+    "envName_disable_project_config": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+      "enum": [
+        "OPENCODE_DISABLE_PROJECT_CONFIG"
+      ]
+    },
+    "envName_instructions_disable": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+      "enum": [
+        "OPENCODE_DISABLE_CLAUDE_CODE"
+      ]
     }
   }
 }

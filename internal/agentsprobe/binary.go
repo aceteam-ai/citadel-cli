@@ -12,7 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
+	"strings"
 )
 
 // ErrTargetUnresolved is returned by OptionsForUID when the process is root and
@@ -25,6 +28,9 @@ var ErrTargetUnresolved = errors.New("probe target user could not be resolved")
 // separator would turn the probe into "exec this path", which a registry (data)
 // must never be able to request.
 var binaryNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// probeExec is a seam so a test can observe the exact path that is executed.
+var probeExec = probeVersion
 
 // geteuid is a seam so the root-exec rule is testable without being root.
 var geteuid = os.Geteuid
@@ -48,21 +54,62 @@ func ProbeBinary(ctx context.Context, binary string, opts Options) (BinaryProbe,
 	if !binaryNamePattern.MatchString(binary) {
 		return BinaryProbe{}, fmt.Errorf("invalid binary name %q", binary)
 	}
-	path, err := lookPath(binary, opts.PathEnv)
+	path, err := lookPath(binary, absolutePathEnvFor(runtime.GOOS, opts.PathEnv, os.Getenv("PATH")))
 	if err != nil {
 		return BinaryProbe{}, nil
 	}
 	res := BinaryProbe{Installed: true}
 	// Running as root with no drop (the target is root itself, or the process
-	// tier): refuse a binary a non-root account could have planted or edited.
+	// tier): refuse a binary a non-root account could have planted or edited,
+	// and exec exactly the resolved path that was checked, never the PATH entry
+	// the lookup returned. Every component of that path is root-owned and not
+	// writable by others, so nobody else can swap it between check and exec.
 	if opts.DropTo == nil && geteuid() == 0 {
-		if reason := unsafeForRootExec(path); reason != "" {
+		resolved, reason := resolveForRootExec(path)
+		if reason != "" {
 			res.VersionError = reason
 			return res, nil
 		}
+		path = resolved
 	}
-	res.Version, res.VersionError = probeVersion(ctx, path, opts)
+	res.Version, res.VersionError = probeExec(ctx, path, opts)
 	return res, nil
+}
+
+// absolutePathEnvFor returns the PATH list the probe may search on goos. On
+// Windows the input is returned unchanged: exec.LookPath applies PATHEXT and
+// already refuses a relative match, and the override walk in lookPath cannot
+// find a Windows binary (no execute bit, no extension search). Elsewhere the
+// empty string (meaning the process PATH, processPath) is expanded and every
+// empty or relative entry is dropped, because a relative entry depends on the
+// current directory and would end the parent-directory walk of the root check
+// early. When nothing is dropped the input is returned unchanged so the lookup
+// behaves exactly as before. When every entry is dropped the result is a
+// separator-only string that matches nothing.
+func absolutePathEnvFor(goos, pathEnv, processPath string) string {
+	if goos == "windows" {
+		return pathEnv
+	}
+	orig := pathEnv
+	if orig == "" {
+		orig = processPath
+	}
+	var keep []string
+	dropped := false
+	for _, dir := range filepath.SplitList(orig) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			dropped = true
+			continue
+		}
+		keep = append(keep, dir)
+	}
+	if !dropped {
+		return pathEnv
+	}
+	if len(keep) == 0 {
+		return string(os.PathListSeparator) // searches nothing: lookPath skips empty entries
+	}
+	return strings.Join(keep, string(os.PathListSeparator))
 }
 
 // OptionsForUID decides the Options a caller running as processUID must use to
