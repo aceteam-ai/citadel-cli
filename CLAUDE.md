@@ -2926,6 +2926,67 @@ repo ids need the cache index, which the control-center worker does not open.
 `swapStartModel` (`cmd/hotswap.go`) makes a hotswap start pass the persisted
 file for these engines rather than the inference request's model string.
 
+### Operator-configured model store root per engine (citadel-cli#2203, slice of #2174 and #682)
+
+The manifest's top-level `model_store:` (engine to absolute host path, `llamacpp`
+and `bonsai` only) moves the directory the engine mounts at `/models`, so weights
+already on a mounted shared cache are not copied. `model_store_allow_foreign_owner:`
+lists engines whose store may belong to another user. `services.ResolveModelStore`
+is the ONE authority for what a configured path means; the compose mount, the
+`MODEL_CACHE_PULL` gate, the eviction refusal and `citadel services` all call it
+(through `services.ModelStoreComposeEnv`, `jobs.modelStoreFor`/`modelStoreRoot`
+and `cmd.describeModelStore`), so they cannot disagree. Read its refusals there,
+not here. Unset means the Citadel-owned default under `~/citadel-cache`, untouched.
+
+A store is refused unless it is an absolute, existing directory that is not a
+symlink, whose symlink-resolved path (the one that reaches the compose volume
+entry, so it is checked again for `:`, control characters and a filesystem root)
+is not world-writable and is owned by the user running Citadel (or allowed by the
+flag), and whose ancestors are not other-writable and non-sticky (or
+group-writable, non-sticky and owned by someone else; group membership is not
+inspected). An owned, writable store is `Owned`; anything else (a
+foreign owner, or a directory its owner cannot write) is mounted read-only and
+never written, indexed, garbage-collected or evicted. Windows has no uid or
+meaningful mode bits (`model_store_stat_windows.go`), so there the flag is
+always required and the store is always read-only. Lookups go through
+`ModelStore.LocateFile`, which reads via `os.Root` (a symlink leaving the store,
+including a symlinked repo directory, is an error, not "missing") and accepts a
+flat GGUF directory or a Hugging Face hub layout
+(`models--org--repo/snapshots/<rev>/...`, revision from the request, else
+`refs/main`, else the only snapshot); a hub file's `Rel` is its path under
+`/models`. A pinned `revision` resolves only in the hub snapshot (a top-level
+file of the same name never satisfies it) and the repo tree's sizes, which
+describe the default branch, are not applied to it. `ModelStore.SnapshotFiles`
+lists a snapshot's files so GGUF selection (`ggufStoreDir`, `ggufRepoFiles`)
+resolves a repo id in a hub store; `ggufStoreDir` goes through `modelStoreFor`, so
+a refused store errors instead of scanning the default directory.
+`jobs.gateModelStore` makes `MODEL_CACHE_PULL` a no-op when every requested file
+is present and verified (a known size from the repo tree when no revision is
+pinned, or a sha256 the payload's `sha256` map pins; a file with neither is
+unverified, which is how a zero-byte bonsai file is caught), refuses when the
+store is read-only, and lets only an owned flat store reach the downloader. The
+pull passes the gated `store.Root` to the disk preflight and the downloader and
+never re-resolves it. `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
+resolved root for read-only callers (they fall back to the default on a refusal,
+so nothing that writes may use them); the default dirs remain
+`llamaCppCacheDirFn` and `defaultBonsaiCacheDir`.
+
+The templates mount `${CITADEL_<SVC>_MODEL_STORE:-~/citadel-cache/<dir>}:/models`
+plus a `${CITADEL_<SVC>_MODEL_STORE_MODE:+:ro}` suffix. `ModelStoreComposeEnv`
+leaves exactly one entry for each variable at every compose-up site (explicitly
+empty when unset or refused, so an ambient value cannot redirect a mount), and
+runs before the extra-args entry so that stays last. Strict starts refuse a refused
+store (`composeEnvForStrictServiceStart`, `ServiceHandler.composeEnvForEngineStart`);
+best-effort sites log it and mount the default (`composeEnvForServiceValues`,
+the APPLY_DEVICE_CONFIG and llama.cpp model-swap sites through
+`modelStoreComposeEnvFromManifest`), and the pull refuses the same store. A compose
+file that never references the variables is upgraded in place when it is an
+unedited older template, else the start refuses (`ComposeConsumesModelStore`).
+The fields must be modeled in `cmd.CitadelManifest` AND both `internal/jobs`
+manifest structs; `TestUpdateManifest_PreservesModelStore` pins it. Not done yet:
+download into an owned hub-layout store, hub-aware GGUF selection, and cache
+index, GC or hotswap sizing for a configured store (all treat it as unmanaged).
+
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
 `services.EngineCacheDirs` (`services/caches.go`) is the single source of

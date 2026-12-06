@@ -19,7 +19,7 @@ import (
 // process environment before any runtime selection, inspection, adoption, or
 // stale-container removal can occur. A negative manifest policy returns an
 // error here so startService remains side-effect-free on invalid input.
-func composeEnvForStrictServiceStart(serviceName string, service Service, bindEnv map[string]string) ([]string, error) {
+func composeEnvForStrictServiceStart(serviceName string, service Service, bindEnv map[string]string, storeCfg svcports.ModelStoreConfig) ([]string, error) {
 	// Validate against an empty slice first: composeEnv resolves/creates the
 	// workspace, so it must not run for a policy that will be refused.
 	if _, err := svcports.OllamaMaxLoadedModelsComposeEnv(nil, serviceName, service.OllamaMaxLoadedModels); err != nil {
@@ -31,6 +31,11 @@ func composeEnvForStrictServiceStart(serviceName string, service Service, bindEn
 	// aceteam-ai/citadel-cli#2200: a refused extra_args flag fails the start
 	// naming the flag, before anything touches the container runtime.
 	if _, err := svcports.ValidateExtraArgs(serviceName, service.ExtraArgs); err != nil {
+		return nil, err
+	}
+	// aceteam-ai/citadel-cli#2203: likewise refuse a model_store the resolver
+	// rejects before composeEnv creates anything.
+	if _, err := modelStoreEnvFor(nil, serviceName, storeCfg); err != nil {
 		return nil, err
 	}
 	env := append(composeEnv(), bindEnvEntries(bindEnv)...)
@@ -45,6 +50,12 @@ func composeEnvForStrictServiceStart(serviceName string, service Service, bindEn
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in
 	// (tei only; nil for every other service).
 	env = append(env, teiComposeEnvEntries(serviceName, service.Threads)...)
+	// aceteam-ai/citadel-cli#2203: a refused model_store fails the start naming
+	// the reason, before anything touches the container runtime.
+	env, err = modelStoreEnvFor(env, serviceName, storeCfg)
+	if err != nil {
+		return nil, err
+	}
 	return svcports.ExtraArgsComposeEnv(env, serviceName, service.ExtraArgs)
 }
 
@@ -59,6 +70,9 @@ func composeEnvForStrictServiceStart(serviceName string, service Service, bindEn
 func warnIfOllamaPolicyIgnoredNative(service Service) {
 	// aceteam-ai/citadel-cli#2200: extra_args are rendered into the compose
 	// command, so a native llamacpp/bonsai never sees them.
+	if _, ok := nodeModelStoreConfig().Roots[service.Name]; ok {
+		fmt.Printf("   ⚠️  model_store is set but %s resolved to native (no compose volume to mount it into); pin `type: docker` in citadel.yaml to apply it\n", service.Name)
+	}
 	if len(service.ExtraArgs) > 0 {
 		fmt.Printf("   ⚠️  extra_args is set but %s resolved to native (no compose command to render into); pin `type: docker` in citadel.yaml to apply them\n", service.Name)
 	}

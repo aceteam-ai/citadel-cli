@@ -92,6 +92,13 @@ func (h *LlamaCppInferenceHandler) Execute(ctx JobContext, job *nexus.Job) ([]by
 	if eaErr != nil {
 		ctx.Log("warn", "     - [Job %s] extra_args ignored: %v", job.ID, eaErr)
 	}
+	// aceteam-ai/citadel-cli#2203: keep the configured model store mounted
+	// across this force-recreate (explicit empty entries otherwise).
+	var msErr error
+	restartCmd.Env, msErr = modelStoreComposeEnvFromManifest(restartCmd.Env, manifestPath, "llamacpp")
+	if msErr != nil {
+		ctx.Log("warn", "     - [Job %s] model_store ignored: %v", job.ID, msErr)
+	}
 
 	if output, err := restartCmd.CombinedOutput(); err != nil {
 		return output, fmt.Errorf("failed to restart llama.cpp service with new model: %w", err)

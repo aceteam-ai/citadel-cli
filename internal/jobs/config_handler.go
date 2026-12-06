@@ -526,6 +526,13 @@ type CitadelManifest struct {
 	// citadel.yaml through, so an operator-set default_serve: true key would
 	// otherwise be silently dropped by the next APPLY_DEVICE_CONFIG.
 	DefaultServe bool `yaml:"default_serve,omitempty"`
+	// ModelStore / ModelStoreAllowForeignOwner mirror cmd/manifest.go
+	// CitadelManifest (aceteam-ai/citadel-cli#2203). Modeled here for the same
+	// #850 reason as PinnedServices: updateManifest round-trips the whole
+	// citadel.yaml through this struct, so an operator-set model_store would
+	// otherwise be silently dropped by the next APPLY_DEVICE_CONFIG.
+	ModelStore                  map[string]string `yaml:"model_store,omitempty"`
+	ModelStoreAllowForeignOwner []string          `yaml:"model_store_allow_foreign_owner,omitempty"`
 }
 
 // ManifestService represents a service entry in the manifest. DesiredStatus is
@@ -801,6 +808,13 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, svcName)
 		if eaErr != nil {
 			clilog.Writef("warning", "extra_args for %s ignored: %v", svcName, eaErr)
+		}
+		// aceteam-ai/citadel-cli#2203: the manifest's model_store mount (explicit
+		// empty entries otherwise). A refused store degrades to the default mount
+		// here; MODEL_CACHE_PULL refuses the same store.
+		env, msErr := modelStoreComposeEnvFromManifest(env, manifestPath, svcName)
+		if msErr != nil {
+			clilog.Writef("warning", "model_store for %s ignored: %v", svcName, msErr)
 		}
 		// PUID/PGID = this node process's uid/gid, so the meeting media stack runs
 		// as the node owner and writes node-owned files into bind-mounted dirs

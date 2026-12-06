@@ -43,7 +43,12 @@ services:
     ports:
       - "${CITADEL_LLAMACPP_BIND:-127.0.0.1}:${CITADEL_LLAMACPP_HOST_PORT}:8080"
     volumes:
-      - ~/citadel-cache/llamacpp:/models
+      # aceteam-ai/citadel-cli#2203: the host directory is the manifest's
+      # model_store (services.ModelStoreComposeEnv injects both variables at
+      # every `up`, explicitly empty when unset, so the default below renders
+      # the same mount as before; the second adds `:ro` for a store Citadel
+      # does not own).
+      - "${CITADEL_LLAMACPP_MODEL_STORE:-~/citadel-cache/llamacpp}:/models${CITADEL_LLAMACPP_MODEL_STORE_MODE:+:ro}"
     # LLAMACPP_MODEL (citadel-cli#685 §1a) optionally points the server at a
     # specific GGUF under /models (the cache mount above), mirroring bonsai's
     # BONSAI_MODEL / vllm's VLLM_MODEL. Unlike those, llamacpp is a

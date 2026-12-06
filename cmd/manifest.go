@@ -170,6 +170,17 @@ type CitadelManifest struct {
 	// missing from passwd is an honest resolve error (probe reports Unknown), never
 	// a silent fallback to another account.
 	AgentsProbeUser string `yaml:"agents_probe_user,omitempty"`
+	// ModelStore (aceteam-ai/citadel-cli#2203) maps an engine name (llamacpp,
+	// bonsai) to the absolute host directory it serves models from, instead of
+	// the Citadel-owned ~/citadel-cache/<engine>. services.ResolveModelStore is
+	// the one authority for what a configured path means (refusals, layout,
+	// ownership); the compose mount and MODEL_CACHE_PULL both read it. Unset =>
+	// the default, unchanged. Modeled here and in internal/jobs' manifest structs
+	// so a manifest rewrite does not silently drop it (the #528/#850 failure).
+	ModelStore map[string]string `yaml:"model_store,omitempty"`
+	// ModelStoreAllowForeignOwner lists engines whose model_store may be owned
+	// by another user. Citadel never writes such a store and mounts it read-only.
+	ModelStoreAllowForeignOwner []string `yaml:"model_store_allow_foreign_owner,omitempty"`
 }
 
 // manifestPinnedServices returns the pinned_services allowlist for a manifest,

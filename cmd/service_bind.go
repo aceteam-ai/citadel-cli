@@ -79,13 +79,13 @@ func bindEnvEntries(bindEnv map[string]string) []string {
 // refuse loudly instead.
 func composeEnvForService(serviceName string) []string {
 	svc, _ := manifestServiceFor(serviceName)
-	return composeEnvForServiceValues(serviceName, svc)
+	return composeEnvForServiceValues(serviceName, svc, nodeModelStoreConfig())
 }
 
 // composeEnvForServiceValues is the hermetic core of composeEnvForService. It
 // keeps the port-drift/restart builder testable without resolving the live node
 // manifest, while production still supplies the one entry read above.
-func composeEnvForServiceValues(serviceName string, svc Service) []string {
+func composeEnvForServiceValues(serviceName string, svc Service, storeCfg svcports.ModelStoreConfig) []string {
 	env := composeEnv()
 	bindEnv, err := serviceBindEnvMap(serviceName, svc.Bind)
 	if err != nil {
@@ -107,6 +107,14 @@ func composeEnvForServiceValues(serviceName string, svc Service) []string {
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in.
 	// No-op for every non-tei service.
 	env = append(env, teiComposeEnvEntries(serviceName, svc.Threads)...)
+	// aceteam-ai/citadel-cli#2203: the manifest's model_store mount for
+	// llamacpp/bonsai (explicit empty entries otherwise), BEFORE the extra-args
+	// entry so that stays the final one. A refused store degrades to the default
+	// mount here; the pull refuses the same store and the strict start refuses it.
+	env, msErr := modelStoreEnvFor(env, serviceName, storeCfg)
+	if msErr != nil {
+		Log("model_store: %s: %v; mounting the default directory", serviceName, msErr)
+	}
 	// aceteam-ai/citadel-cli#2200: validated llama-server extra_args for
 	// llamacpp/bonsai. An invalid list still yields an explicit empty entry (so
 	// no ambient value leaks through) and is logged here; the strict start

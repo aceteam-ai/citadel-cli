@@ -59,12 +59,30 @@ func extraArgsComposeEnvFromManifest(env []string, manifestPath, serviceName str
 // citadel (its hash is a known one) is first upgraded in place to the current
 // template of the same GPU flavor; a genuinely hand-edited file is refused.
 func (h *ServiceHandler) requireComposeConsumesExtraArgs(serviceName, composePath string) error {
+	ok, err := h.composeConsumes(serviceName, composePath, func(content string) bool {
+		return services.ComposeConsumesExtraArgs(content, serviceName)
+	})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		name, _ := services.ExtraArgsEnvVarName(serviceName)
+		return fmt.Errorf("extra_args is set for %s but its compose file does not reference %s (a hand-edited compose file); remove the edit so citadel can re-materialize it, or remove extra_args", serviceName, name)
+	}
+	return nil
+}
+
+// composeConsumes reports whether the compose file at composePath satisfies
+// consumes, first upgrading an unedited stale template of an embedded service
+// in place (shared by the extra_args and model_store checks). A false result
+// with a nil error means the file is genuinely hand-edited.
+func (h *ServiceHandler) composeConsumes(serviceName, composePath string, consumes func(content string) bool) (bool, error) {
 	data, err := os.ReadFile(composePath)
 	if err != nil {
-		return fmt.Errorf("cannot read compose file for %s: %w", serviceName, err)
+		return false, fmt.Errorf("cannot read compose file for %s: %w", serviceName, err)
 	}
-	if services.ComposeConsumesExtraArgs(string(data), serviceName) {
-		return nil
+	if consumes(string(data)) {
+		return true, nil
 	}
 	if _, ok := services.ServiceMap[serviceName]; ok && composePath == filepath.Join(h.ConfigDir, "services", serviceName+".yml") {
 		gpuCount := h.gpuCount
@@ -75,13 +93,12 @@ func (h *ServiceHandler) requireComposeConsumesExtraArgs(serviceName, composePat
 		override := strings.TrimSpace(os.Getenv("CITADEL_NODE_DIR"))
 		if selected.Embedded {
 			if _, err := compose.RefreshStaleKnownCompose(composePath, serviceName, selected.Content, override); err != nil {
-				return fmt.Errorf("refresh stale compose file for %s: %w", serviceName, err)
+				return false, fmt.Errorf("refresh stale compose file for %s: %w", serviceName, err)
 			}
-			if data, err = os.ReadFile(composePath); err == nil && services.ComposeConsumesExtraArgs(string(data), serviceName) {
-				return nil
+			if data, err = os.ReadFile(composePath); err == nil && consumes(string(data)) {
+				return true, nil
 			}
 		}
 	}
-	name, _ := services.ExtraArgsEnvVarName(serviceName)
-	return fmt.Errorf("extra_args is set for %s but its compose file does not reference %s (a hand-edited compose file); remove the edit so citadel can re-materialize it, or remove extra_args", serviceName, name)
+	return false, nil
 }

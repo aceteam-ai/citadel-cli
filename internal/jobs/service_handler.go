@@ -37,6 +37,11 @@ type serviceManifest struct {
 	// preempted to make room for another deploy (citadel-cli#577). Mirrors
 	// cmd/manifest.go CitadelManifest.PinnedServices.
 	PinnedServices []string `yaml:"pinned_services,omitempty"`
+	// ModelStore / ModelStoreAllowForeignOwner mirror cmd/manifest.go
+	// CitadelManifest (aceteam-ai/citadel-cli#2203): the operator-configured
+	// model store root per engine, read by modelStoreConfigFromManifestFile.
+	ModelStore                  map[string]string `yaml:"model_store,omitempty"`
+	ModelStoreAllowForeignOwner []string          `yaml:"model_store_allow_foreign_owner,omitempty"`
 }
 
 // pinnedSet returns the pinned_services allowlist as a set for O(1) lookup,
@@ -587,6 +592,14 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if len(svc.ExtraArgs) > 0 {
 			if eaErr := h.requireComposeConsumesExtraArgs(svc.Name, composePath); eaErr != nil {
 				return nil, eaErr
+			}
+		}
+		// aceteam-ai/citadel-cli#2203: a configured model_store needs a compose
+		// file that mounts it, else the engine would serve the default directory
+		// while MODEL_CACHE_PULL fills the configured one.
+		if _, hasStore := h.configuredModelStore(svc.Name); hasStore {
+			if msErr := h.requireComposeConsumesModelStore(svc.Name, composePath); msErr != nil {
+				return nil, msErr
 			}
 		}
 		// Resolve the container runtime once for this docker-branch start and drive
@@ -1428,12 +1441,15 @@ var serviceModelEnvVar = map[string]string{
 }
 
 // ggufStoreDir returns the host directory the engine's compose file mounts at
-// /models (the same directory MODEL_CACHE_PULL writes into).
-func ggufStoreDir(engineName string) string {
-	if engineName == "bonsai" {
-		return bonsaiCacheDir()
+// /models (the same directory MODEL_CACHE_PULL writes into): the resolved model
+// store (aceteam-ai/citadel-cli#2203). A refused configured store is an error,
+// never a silent scan of the default directory.
+func ggufStoreDir(engineName string) (string, error) {
+	store, err := modelStoreFor(engineName)
+	if err != nil {
+		return "", err
 	}
-	return llamaCppCacheDir()
+	return store.Root, nil
 }
 
 // ggufRepoFiles returns the lookup resolveServiceModelFile hands to
@@ -1449,7 +1465,31 @@ func ggufRepoFiles(engineName string) func(string) []string {
 	if store != nil {
 		snap = store.Snapshot()
 	}
+	// A configured Hugging Face hub layout holds a repo's files in its snapshot,
+	// not at the store top level, so a repo id resolves through the hub lookup
+	// (refs/main, else the only snapshot) before the index or the built-in name.
+	var hub func(string) []string
+	if ms, err := modelStoreFor(engineName); err == nil && ms.Custom && ms.Layout != embeddedservices.StoreLayoutGGUFDir {
+		hub = func(name string) []string {
+			files, err := ms.SnapshotFiles(name, "")
+			if err != nil {
+				return nil
+			}
+			var ggufs []string
+			for _, f := range files {
+				if strings.HasSuffix(strings.ToLower(f), ".gguf") {
+					ggufs = append(ggufs, f)
+				}
+			}
+			return ggufs
+		}
+	}
 	return func(name string) []string {
+		if hub != nil {
+			if files := hub(name); len(files) > 0 {
+				return files
+			}
+		}
 		if engineName == "bonsai" && name == bonsaiRepo {
 			return []string{bonsaiGGUFFile}
 		}
@@ -1472,7 +1512,11 @@ func resolveServiceModelFile(engineName, model string) (string, error) {
 	if !embeddedservices.IsGGUFModelEngine(engineName) {
 		return model, nil
 	}
-	return embeddedservices.ResolveGGUFModel(ggufStoreDir(engineName), model, ggufRepoFiles(engineName))
+	dir, err := ggufStoreDir(engineName)
+	if err != nil {
+		return "", err
+	}
+	return embeddedservices.ResolveGGUFModel(dir, model, ggufRepoFiles(engineName))
 }
 
 // modelIDPattern is the conservative allowlist for model identifiers persisted
@@ -2440,6 +2484,13 @@ func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, olla
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in.
 	// nil for every non-tei service, so this is a no-op elsewhere.
 	env = append(env, teiComposeEnvEntries(serviceName, threads)...)
+	// aceteam-ai/citadel-cli#2203: the manifest's model_store for
+	// llamacpp/bonsai (explicit empty entries otherwise). A refused store fails
+	// the start rather than mounting a directory the operator did not mean.
+	env, err = modelStoreComposeEnvFromManifest(env, filepath.Join(h.ConfigDir, "citadel.yaml"), serviceName)
+	if err != nil {
+		return nil, err
+	}
 	// aceteam-ai/citadel-cli#2200: validated llama-server extra_args for
 	// llamacpp/bonsai; an explicit empty entry otherwise so an ambient value
 	// can never reach the engine. A refused flag is a hard error.
