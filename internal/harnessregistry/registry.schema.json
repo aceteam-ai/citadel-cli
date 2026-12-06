@@ -897,7 +897,8 @@
             "qwen_print",
             "pi_print",
             "claude_print_stream_json",
-            "codex_exec"
+            "codex_exec",
+            "antigravity_print"
           ]
         },
         "session_transport": {
@@ -914,7 +915,58 @@
           "enum": [
             "openai_chat",
             "anthropic_messages",
-            "openai_responses"
+            "openai_responses",
+            "none"
+          ]
+        },
+        "auth": {
+          "enum": [
+            "gateway",
+            "seat"
+          ]
+        },
+        "acp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "support"
+          ],
+          "properties": {
+            "support": {
+              "enum": [
+                "yes",
+                "no",
+                "VERIFY"
+              ]
+            },
+            "launch": {
+              "enum": [
+                "antigravity_acp"
+              ]
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "support": {
+                    "const": "yes"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "launch"
+                ]
+              },
+              "else": {
+                "not": {
+                  "required": [
+                    "launch"
+                  ]
+                }
+              }
+            }
           ]
         },
         "gateway": {
@@ -1242,6 +1294,139 @@
                     }
                   }
                 }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "auth"
+            ],
+            "properties": {
+              "auth": {
+                "const": "seat"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "wire": {
+                "const": "none"
+              },
+              "gateway": {
+                "properties": {
+                  "status": {
+                    "const": "unsupported"
+                  },
+                  "base_url": {
+                    "properties": {
+                      "kind": {
+                        "const": "none"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  "api_key": {
+                    "properties": {
+                      "kind": {
+                        "const": "none"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  "trace_header": {
+                    "properties": {
+                      "kind": {
+                        "const": "none"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  "models": {
+                    "maxItems": 0
+                  }
+                }
+              },
+              "config_isolation": {
+                "properties": {
+                  "config_dir": {
+                    "properties": {
+                      "kind": {
+                        "not": {
+                          "const": "env"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "wire": {
+                "not": {
+                  "const": "none"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "session_transport": {
+                "const": "acp"
+              }
+            },
+            "required": [
+              "session_transport"
+            ]
+          },
+          "then": {
+            "required": [
+              "acp"
+            ],
+            "properties": {
+              "acp": {
+                "properties": {
+                  "support": {
+                    "const": "yes"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "acp"
+            ],
+            "properties": {
+              "acp": {
+                "properties": {
+                  "support": {
+                    "const": "yes"
+                  }
+                },
+                "required": [
+                  "support"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "session_transport": {
+                "const": "acp"
               }
             }
           }

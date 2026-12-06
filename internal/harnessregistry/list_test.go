@@ -13,18 +13,20 @@ func TestListReportsInstalledAndTestedVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	probes := map[string]Probe{
-		"opencode": {Installed: true, Version: "1.19.6"},           // tested
-		"qwen":     {Installed: true, Version: "9.9.9"},            // untested
-		"pi":       {Installed: true},                              // version unreadable
-		"claude":   {Installed: false},                             // missing
-		"codex":    {Installed: true, Version: "0.1.0", Note: "x"}, // no tested versions at all
+		"opencode":    {Installed: true, Version: "1.19.6"},           // tested
+		"qwen":        {Installed: true, Version: "9.9.9"},            // untested
+		"pi":          {Installed: true},                              // version unreadable
+		"claude":      {Installed: false},                             // missing
+		"codex":       {Installed: true, Version: "0.1.0", Note: "x"}, // no tested versions at all
+		"agy":         {Installed: true, Version: "1.5.25"},           // tested; probed by binary name
+		"antigravity": {Installed: true, Version: "1.5.25"},           // the same, read back by id in the checks below
 	}
 	rows := List(context.Background(), reg, func(_ context.Context, binary string) (Probe, error) {
 		return probes[binary], nil
 	})
 	want := map[string]string{
 		"opencode": VersionTested, "qwen": VersionUntested, "pi": VersionUnknown,
-		"claude": VersionNotInstalled, "codex": VersionUntested,
+		"claude": VersionNotInstalled, "codex": VersionUntested, "antigravity": VersionTested,
 	}
 	for _, r := range rows {
 		if r.VersionStatus != want[r.ID] {
@@ -35,6 +37,14 @@ func TestListReportsInstalledAndTestedVersions(t *testing.T) {
 		}
 		if r.TestedVersions == nil {
 			t.Errorf("%s: tested_versions must be an empty list, not null", r.ID)
+		}
+	}
+	if rows[5].ID != "antigravity" || rows[5].Auth != AuthSeat || rows[5].Wire != WireNone || !rows[5].ACP {
+		t.Errorf("antigravity row = %+v", rows[5])
+	}
+	for _, r := range rows[:5] {
+		if r.Auth != AuthGateway || r.ACP {
+			t.Errorf("%s: auth %q acp %v, want the gateway default and no ACP", r.ID, r.Auth, r.ACP)
 		}
 	}
 	if rows[4].Note != "x" || rows[4].InstalledVersion != "0.1.0" {

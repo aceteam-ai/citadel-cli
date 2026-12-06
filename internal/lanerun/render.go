@@ -69,6 +69,9 @@ func CheckRenderable(e *harnessregistry.Entry) *Refusal {
 	if err := e.Validate(); err != nil {
 		return refuse(ReasonRegistryInvalid, "entry fails registry validation")
 	}
+	if e.AuthMode() == harnessregistry.AuthSeat {
+		return refuse(ReasonSeatAuthUnsupported, "harness "+e.ID+" authenticates with its own seat; no credential is rendered")
+	}
 	if e.Gateway.Status != harnessregistry.GatewaySupported {
 		return refuse(ReasonGatewayWireUnsupported, "harness "+e.ID+" is not gateway supported")
 	}

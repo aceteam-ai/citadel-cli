@@ -510,6 +510,87 @@
         }
       },
       "usage_source": "VERIFY"
+    },
+    {
+      "id": "antigravity",
+      "display_name": "Antigravity CLI",
+      "aliases": [
+        "agy"
+      ],
+      "binary": "agy",
+      "install": {
+        "method": "manual"
+      },
+      "tested_versions": [
+        {
+          "version": "1.5.25",
+          "date": "2026-12-06"
+        }
+      ],
+      "headless": "antigravity_print",
+      "session_transport": "acp",
+      "wire": "none",
+      "auth": "seat",
+      "acp": {
+        "support": "yes",
+        "launch": "antigravity_acp"
+      },
+      "gateway": {
+        "status": "unsupported",
+        "base_url": {
+          "kind": "none"
+        },
+        "api_key": {
+          "kind": "none"
+        },
+        "models": [],
+        "trace_header": {
+          "kind": "none"
+        }
+      },
+      "config_isolation": {
+        "config_dir": {
+          "kind": "VERIFY"
+        },
+        "disable_project_config": {
+          "kind": "VERIFY"
+        },
+        "disable_autoupdate": {
+          "kind": "VERIFY"
+        }
+      },
+      "instructions": {
+        "reads": [
+          "VERIFY"
+        ],
+        "disable": {
+          "kind": "VERIFY"
+        }
+      },
+      "mcp": {
+        "support": "yes",
+        "config_shape": "VERIFY",
+        "tool_filter": "VERIFY"
+      },
+      "permissions": {
+        "prompts": "yes",
+        "policy": "flag"
+      },
+      "signals": {
+        "throttle": {
+          "source": "VERIFY"
+        },
+        "auth": {
+          "source": "VERIFY"
+        },
+        "model_missing": {
+          "source": "VERIFY"
+        },
+        "crash": {
+          "source": "VERIFY"
+        }
+      },
+      "usage_source": "VERIFY"
     }
   ]
 }

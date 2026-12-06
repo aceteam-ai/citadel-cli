@@ -55,6 +55,9 @@ const (
 	WireOpenAIChat         = "openai_chat"
 	WireAnthropicMessages  = "anthropic_messages"
 	WireOpenAIResponses    = "openai_responses"
+	WireNone               = "none"
+	AuthGateway            = "gateway"
+	AuthSeat               = "seat"
 	GatewaySupported       = "supported"
 	GatewayUnverified      = "unverified"
 	GatewayUnsupported     = "unsupported"
@@ -104,13 +107,29 @@ type Entry struct {
 	Headless         string          `json:"headless"`
 	SessionTransport string          `json:"session_transport"`
 	Wire             string          `json:"wire"`
-	Gateway          Gateway         `json:"gateway"`
-	ConfigIsolation  ConfigIsolation `json:"config_isolation"`
-	Instructions     Instructions    `json:"instructions"`
-	MCP              MCP             `json:"mcp"`
-	Permissions      Permissions     `json:"permissions"`
-	Signals          Signals         `json:"signals"`
-	UsageSource      string          `json:"usage_source"`
+	// Auth says where the harness gets its credential. Absent means gateway
+	// (the AceTeam gateway through the entry's own bindings); seat means the
+	// harness authenticates with its own signed-in seat and the gateway is not
+	// used at all. See AuthMode and the seat rule in validate.
+	Auth *string `json:"auth,omitempty"`
+	// ACP says whether the harness serves the Agent Client Protocol on stdio
+	// and names the fixed launch row. Absent means ACP is not declared.
+	ACP             *ACP            `json:"acp,omitempty"`
+	Gateway         Gateway         `json:"gateway"`
+	ConfigIsolation ConfigIsolation `json:"config_isolation"`
+	Instructions    Instructions    `json:"instructions"`
+	MCP             MCP             `json:"mcp"`
+	Permissions     Permissions     `json:"permissions"`
+	Signals         Signals         `json:"signals"`
+	UsageSource     string          `json:"usage_source"`
+}
+
+// ACP declares stdio Agent Client Protocol support. Launch is a closed id into
+// the code table in transport.go (acpLaunchArgs); the registry never carries
+// argv. Launch is present exactly when Support is yes.
+type ACP struct {
+	Support string `json:"support"`
+	Launch  string `json:"launch,omitempty"`
 }
 
 // Install says how the binary is obtained. A pipe-to-shell installer is never
@@ -205,7 +224,9 @@ type Signal struct {
 // Closed enums. Each also admits the literal VERIFY where the field can be
 // unverified.
 var (
-	wires            = set(WireOpenAIChat, WireAnthropicMessages, WireOpenAIResponses)
+	wires            = set(WireOpenAIChat, WireAnthropicMessages, WireOpenAIResponses, WireNone)
+	authModes        = set(AuthGateway, AuthSeat)
+	acpSupport       = setV("yes", "no")
 	gatewayStatuses  = set(GatewaySupported, GatewayUnverified, GatewayUnsupported)
 	installMethods   = set(InstallNPM, InstallManual)
 	sessionTransport = setV("acp", "claude_stream", "codex_app_server", "pi_rpc", "none")
@@ -281,7 +302,14 @@ func walkKeys(dec *json.Decoder, t reflect.Type, path string) error {
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
+		if tok == nil {
+			// null would leave an optional field looking absent.
+			return fmt.Errorf("%s: null is not allowed", path)
+		}
 		return nil // a scalar; its type was already checked by the decoder
+	}
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
 	}
 	switch delim {
 	case '{':
@@ -397,6 +425,9 @@ func (e *Entry) validate() error {
 	if !usageSources[e.UsageSource] {
 		return fmt.Errorf("unknown usage_source %q", e.UsageSource)
 	}
+	if err := e.validateAuthAndACP(); err != nil {
+		return err
+	}
 	if err := e.Gateway.validate(e.ID, e.Wire); err != nil {
 		return fmt.Errorf("gateway: %w", err)
 	}
@@ -438,6 +469,86 @@ func (e *Entry) validate() error {
 		}
 	}
 	return nil
+}
+
+// validateAuthAndACP checks the closed auth enum, the seat rule and the ACP
+// declaration together with session_transport.
+//
+// The seat rule: an entry that authenticates with its own signed-in seat has no
+// gateway at all. It must carry wire none, gateway status unsupported, no
+// base_url, api_key or trace_header binding and no model binding, so there is
+// nothing for a runner to render and no credential it could be handed. It also
+// cannot relocate its config directory by environment variable, because the
+// seat lives in that directory and a fresh one would be a signed-out harness.
+// A seat entry therefore can never be gateway supported, and the stricter
+// supported rule (every variable bound, config relocatable) never applies to
+// it. Conversely wire none is only for a seat entry.
+func (e *Entry) validateAuthAndACP() error {
+	if e.Auth != nil && !authModes[*e.Auth] {
+		return fmt.Errorf("unknown auth %q", *e.Auth)
+	}
+	seat := e.AuthMode() == AuthSeat
+	if seat != (e.Wire == WireNone) {
+		return errors.New("wire none is for, and only for, an entry with auth seat")
+	}
+	if seat {
+		g := e.Gateway
+		if g.Status != GatewayUnsupported {
+			return errors.New("a seat entry cannot have a gateway: status must be unsupported")
+		}
+		if g.BaseURL.Kind != BindingNone || g.APIKey.Kind != BindingNone || g.TraceHeader.Kind != BindingNone || len(g.Models) != 0 {
+			return errors.New("a seat entry binds no gateway base_url, api_key, trace_header or model")
+		}
+		if e.ConfigIsolation.ConfigDir.Kind == SwitchEnv {
+			return errors.New("a seat entry cannot relocate its config dir: the seat lives there")
+		}
+	}
+	if e.ACP == nil {
+		if e.SessionTransport == "acp" {
+			return errors.New("session_transport acp needs an acp declaration")
+		}
+		return nil
+	}
+	if !acpSupport[e.ACP.Support] {
+		return fmt.Errorf("unknown acp support %q", e.ACP.Support)
+	}
+	if e.ACP.Support == "yes" {
+		if _, ok := acpLaunchArgs[e.ACP.Launch]; !ok {
+			return fmt.Errorf("acp launch %q is not in the launch table", e.ACP.Launch)
+		}
+		if e.SessionTransport != "acp" {
+			return errors.New("acp support yes needs session_transport acp")
+		}
+	} else if e.ACP.Launch != "" {
+		return errors.New("acp launch is only for support yes")
+	}
+	if e.SessionTransport == "acp" && e.ACP.Support != "yes" {
+		return errors.New("session_transport acp needs acp support yes")
+	}
+	return nil
+}
+
+// AuthMode returns the entry's authentication mode: AuthSeat or, when the field
+// is absent (every entry that predates it), AuthGateway.
+func (e *Entry) AuthMode() string {
+	if e.Auth == nil {
+		return AuthGateway
+	}
+	return *e.Auth
+}
+
+// ACPLaunchArgs returns a copy of the fixed argv that starts the harness's ACP
+// stdio server (after the binary), and false when the entry declares no ACP
+// support. The argv comes only from the code table.
+func (e *Entry) ACPLaunchArgs() ([]string, bool) {
+	if e.ACP == nil || e.ACP.Support != "yes" {
+		return nil, false
+	}
+	a, ok := acpLaunchArgs[e.ACP.Launch]
+	if !ok {
+		return nil, false
+	}
+	return append([]string(nil), a...), true
 }
 
 // switchBound reports whether s names a real switch (an env variable or a flag),

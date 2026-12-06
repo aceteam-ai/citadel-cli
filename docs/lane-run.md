@@ -37,9 +37,102 @@ profiles:
       offline: true               # recorded in the digest; consumed by lane score and lane task validate ([lane-score.md](lane-score.md)) and the egress lock (#2208), not by lane run itself
 ```
 
+### Example: a quarantined profile for an OpenAI-compatible gateway harness
+
+This is a documentation example and a parser test fixture
+(`internal/lanerun/testdata/lane-profile-example.yaml`, kept identical to this
+block by a test). It is not shipped node config and nothing installs it. It
+names the OpenAI-compatible harness `qwen`, which the shipped registry does not
+mark `supported` yet, so today `lane run` refuses it with
+`gateway_wire_unsupported`; it runs once that entry is verified and marked
+supported, and every other field below already passes the strict parser.
+
+<!-- lane-profile-example:begin -->
+```yaml
+# Example only: not shipped node config. Copy it to lane-profiles.yaml in the
+# owner-only node config directory and edit the names.
+version: 1
+profiles:
+  - name: gateway-example
+    class: quarantined
+    # An OpenAI-compatible harness reached through the gateway. It runs only
+    # once its registry entry is marked supported.
+    harness: qwen
+    model: example-model-1
+    credential_ref: example-lane-key   # a sealed-store name, never a value
+    private_repo: true                 # needs a proven egress lock
+    keep_repo_instructions: false
+    protected_paths:
+      - ".github/**"
+      - go.mod
+      - "**/*.sum"
+    caps:
+      max_wall_seconds: 1800
+      max_log_bytes: 16777216
+      max_worktree_bytes: 536870912
+      max_patch_bytes: 262144
+      max_report_bytes: 32768
+      max_changed_files: 30
+    repo:
+      toolchain: go
+      size_cap_bytes: 536870912
+      offline: true
+```
+<!-- lane-profile-example:end -->
+
 The toolchain table owns the setup argv, the test command template and the
 target selection rule. A profile can name a row and nothing else about commands.
 `.git`, `.gitmodules`, `.gitattributes` and `.lane` are always protected.
+
+## Harness authentication: gateway or seat
+
+A registry entry's `auth` field says where the harness gets its credential.
+Absent (every entry that predates the field) means `gateway`: the harness is
+pointed at the AceTeam gateway through the entry's own bindings, and a lane
+profile may name it only once the entry is gateway `supported`.
+
+`auth: seat` is for a harness that authenticates with its own signed-in seat. The
+registry then requires wire `none`, gateway status `unsupported`, no base URL, key,
+trace-header or model binding, and no environment variable that relocates the
+config directory (the seat lives there). The runner never reads, copies or
+renders a seat credential. Because such an entry can never be gateway `supported`,
+the stricter supported rule (every variable bound, config relocatable) does not
+apply to it, and it is not loosened for gateway entries either. `lane run` and
+profile parsing refuse a seat entry with `seat_auth_unsupported`: a run starts the
+harness in a fresh per-run home, which is a signed-out harness, so driving a seat
+(and the ACP session below) belongs to a later slice. `citadel harness list`
+shows the `AUTH` column.
+
+An entry may also declare `acp`: stdio Agent Client Protocol support, with a
+closed `launch` id. The argv for that id is a code table
+(`harnessregistry.acpLaunchArgs`), never registry data, and nothing from a
+profile, task or platform message is added to it. `session_transport: acp` and
+`acp.support: yes` must agree.
+
+### What was observed of the Antigravity CLI entry
+
+Observed with read-only probes (`--version` and `--help` output only; no prompt,
+login or network call) against version 1.5.25 on Linux:
+
+- Binary name `agy`; `agy --version` prints the bare version, `1.5.25`.
+- Headless transport: print mode, `--print` (alias `-p`), with
+  `--output-format text|json|stream-json` and `--input-format text|stream-json`.
+  The help text does not say whether the prompt is the flag's value or a
+  positional argument, so the transport row is only `--print` and a runner must
+  put the prompt immediately after it. The stream-json event shapes were not
+  observed, so `usage_source` and every signal stay `VERIFY`.
+- `agy acp` is documented as "Start the Agent Client Protocol (ACP) stdio server"
+  and `--stdio` is its default transport, so the entry declares ACP with launch
+  argv `acp` and nothing else. The ACP message shapes were not observed.
+- Permissions: a permission prompt exists, with `--dangerously-skip-permissions`
+  to auto-approve and `--mode accept-edits|auto|plan` (`permissions.policy: flag`).
+  Not bound by the registry (the flag table is closed).
+- `agy mcp` manages MCP servers (`mcp.support: yes`); the config shape and any
+  tool filter were not observed.
+- Authentication: sign-in is Google account based (`agy acp --login`), and quota is
+  shown by `agy usage`. No environment variable for the config directory,
+  autoupdate, project config or instruction files was observed, so those stay
+  `VERIFY` and the allowlist names none.
 
 ## How a run is assembled
 
