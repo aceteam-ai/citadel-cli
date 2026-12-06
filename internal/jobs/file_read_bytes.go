@@ -28,6 +28,10 @@ const maxReadChunkBytes int64 = 8 * 1024 * 1024
 // faithful bytes of PDFs/xlsx/CSV-with-NULs must cross the VPN mesh intact.
 type FileReadBytesHandler struct {
 	WorkspaceDir string
+	// MaxBytes, when positive, lowers the hard whole-file ceiling below the
+	// default 50 MiB. It cannot raise the ceiling. The storage profile uses
+	// 8 MiB so the platform binary-read route stays bounded on an appliance.
+	MaxBytes int64
 	// AllowOutsideWorkspace, when true, permits reading files outside the
 	// workspace sandbox. Bounded by OS file permissions and size caps.
 	AllowOutsideWorkspace bool
@@ -42,11 +46,21 @@ func NewFileReadBytesHandler(workspace string) *FileReadBytesHandler {
 	return &FileReadBytesHandler{WorkspaceDir: workspace}
 }
 
+// hardCap is the whole-file ceiling for this handler. The default contract is
+// 50 MiB; a positive MaxBytes may only tighten it.
+func (h *FileReadBytesHandler) hardCap() int64 {
+	if h.MaxBytes > 0 && h.MaxBytes < defaultMaxReadBytes {
+		return h.MaxBytes
+	}
+	return defaultMaxReadBytes
+}
+
 // Execute reads the requested file as raw bytes and returns it base64-encoded.
 //
 // Payload fields (all strings via nexus.Job):
 //   - path: absolute or workspace-relative path to read
-//   - max_bytes: requested size cap as a decimal string (hard limit 50 MiB)
+//   - max_bytes: requested size cap as a decimal string (hard limit 50 MiB, or
+//     a lower handler MaxBytes bound such as the storage profile's 8 MiB)
 //   - offset: optional zero-based byte offset; requires length
 //   - length: optional requested byte count, capped at 8 MB; requires offset
 //
@@ -68,15 +82,16 @@ func (h *FileReadBytesHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, 
 		return nil, fmt.Errorf("path validation failed: %w", err)
 	}
 
-	maxBytes := defaultMaxReadBytes
+	cap := h.hardCap()
+	maxBytes := cap
 	if v, ok := job.Payload["max_bytes"]; ok && v != "" {
 		maxBytes, err = strconv.ParseInt(v, 10, 64)
 		if err != nil || maxBytes <= 0 {
 			return nil, fmt.Errorf("invalid max_bytes: %q", v)
 		}
 	}
-	if maxBytes > defaultMaxReadBytes {
-		maxBytes = defaultMaxReadBytes
+	if maxBytes > cap {
+		maxBytes = cap
 	}
 
 	info, err := os.Stat(validated)
