@@ -40,6 +40,7 @@ type laneACPRunDeps struct {
 	identity  func(homeOverride string) (acpsession.Identity, error)
 	resolve   func(name, searchPath string) (string, bool)
 	getwd     func() (string, error)
+	checkDir  func(string) error
 	run       func(ctx context.Context, cfg acpsession.Config) error
 }
 
@@ -50,8 +51,9 @@ func liveLaneACPRunDeps() laneACPRunDeps {
 		identity: func(home string) (acpsession.Identity, error) {
 			return acpsession.CurrentIdentity(home, os.Getenv("PATH"))
 		},
-		resolve: lanerun.ResolveBinary,
-		getwd:   os.Getwd,
+		resolve:  lanerun.ResolveBinary,
+		getwd:    os.Getwd,
+		checkDir: acpsession.CheckDir,
 		run: func(ctx context.Context, cfg acpsession.Config) error {
 			s, err := acpsession.New(cfg)
 			if err != nil {
@@ -78,6 +80,12 @@ Only seat-authenticated harnesses are served: the harness runs as the invoking
 user, with that user's home, where it is already signed in. The argv is the
 registry's fixed launch row and the environment is a short allowlist. Every
 permission request is refused unless --allow-tool-kind names its tool kind.
+The permission policy is advisory: the tool kind in a permission request is
+reported by the harness, which runs its own tools and may label a request
+wrongly or never ask. It constrains a cooperative harness only; the node does
+not sandbox what the harness does.
+
+The working directory must be owned by you and not writable by others.
 Experimental: platform wiring (session inbox, heartbeat) is not part of it.`,
 		Example: `  citadel lane acp-run --harness agy --prompt-file task.txt`,
 		Args:    cobra.NoArgs,
@@ -124,6 +132,9 @@ Experimental: platform wiring (session inbox, heartbeat) is not part of it.`,
 			if dir, err = filepath.Abs(dir); err != nil {
 				return err
 			}
+			if err := d.checkDir(dir); err != nil {
+				return fmt.Errorf("working directory %w", err)
+			}
 			id, err := d.identity(home)
 			if err != nil {
 				return err
@@ -159,7 +170,7 @@ Experimental: platform wiring (session inbox, heartbeat) is not part of it.`,
 	}
 	c.Flags().StringVar(&harness, "harness", "", "Registry id or alias of a seat-authenticated harness (required)")
 	c.Flags().StringVar(&promptFile, "prompt-file", "", "File holding the prompt, or - to read it from stdin (required)")
-	c.Flags().StringVar(&cwd, "cwd", "", "Working directory of the session (default: the current directory)")
+	c.Flags().StringVar(&cwd, "cwd", "", "Working directory of the session; must be owned by you and not world-writable (default: the current directory)")
 	c.Flags().StringVar(&home, "home", "", "Home directory holding the harness's seat (default: the invoking user's home)")
 	c.Flags().StringSliceVar(&kinds, "allow-tool-kind", nil, "Tool kind whose permission requests are allowed (default: none; all are refused)")
 	c.Flags().DurationVar(&turnTimeout, "turn-timeout", 0, "Longest a turn may run before it is cancelled (default 30m)")

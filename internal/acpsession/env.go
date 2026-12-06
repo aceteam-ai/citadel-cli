@@ -2,6 +2,7 @@ package acpsession
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -22,13 +23,16 @@ type Identity struct {
 	Path string
 }
 
+// geteuid is a seam so the root refusal can be tested.
+var geteuid = os.Geteuid
+
 // CurrentIdentity returns the invoking user's identity. The home is the
 // user's passwd home unless homeOverride is set, and the override must be an
 // absolute, existing directory that others cannot write. A root process is
 // refused: a seat belongs to a person, and running a harness as root would
 // make the harness's reach root's reach.
 func CurrentIdentity(homeOverride, processPath string) (Identity, error) {
-	if os.Geteuid() == 0 {
+	if geteuid() == 0 {
 		return Identity{}, errors.New("the ACP supervisor must not run as root")
 	}
 	u, err := user.Current()
@@ -52,18 +56,28 @@ func (id Identity) Validate() error {
 	if !clean(id.User) || !clean(id.Home) || strings.ContainsAny(id.Path, "\x00\r\n") || id.Path == "" {
 		return errors.New("identity has an empty or malformed user, home or PATH")
 	}
-	if !filepath.IsAbs(id.Home) || filepath.Clean(id.Home) != id.Home {
-		return errors.New("home must be a clean absolute path")
+	if err := CheckDir(id.Home); err != nil {
+		return fmt.Errorf("home: %w", err)
 	}
-	st, err := os.Stat(id.Home)
+	return nil
+}
+
+// CheckDir refuses a directory the harness should not be pointed at: it must be
+// a clean absolute path to an existing directory that the invoking user owns and
+// that others cannot write (so no one else can plant files the harness reads).
+func CheckDir(dir string) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || strings.ContainsAny(dir, "\x00\r\n") {
+		return errors.New("must be a clean absolute path")
+	}
+	st, err := os.Stat(dir)
 	if err != nil || !st.IsDir() {
-		return errors.New("home is not a directory")
+		return errors.New("is not a directory")
 	}
 	if st.Mode().Perm()&0o002 != 0 {
-		return errors.New("home is writable by everyone")
+		return errors.New("is writable by everyone")
 	}
 	if !ownedByCurrentUser(st) {
-		return errors.New("home is not owned by the invoking user")
+		return errors.New("is not owned by the invoking user")
 	}
 	return nil
 }

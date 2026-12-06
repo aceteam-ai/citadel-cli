@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -37,7 +38,8 @@ func testACPRunDeps(t *testing.T, cap *acpRunCapture, runErr error) laneACPRunDe
 			}
 			return "", false
 		},
-		getwd: func() (string, error) { return "/work/dir", nil },
+		getwd:    func() (string, error) { return "/work/dir", nil },
+		checkDir: func(string) error { return nil },
 		run: func(ctx context.Context, cfg acpsession.Config) error {
 			cap.cfg, cap.ran = cfg, true
 			p, err := cfg.Work.Next(ctx)
@@ -198,5 +200,30 @@ func TestLaneACPRunIsExemptFromStartupOutput(t *testing.T) {
 	}
 	if isLaneACPRunCommand(nil) {
 		t.Fatal("nil command matched")
+	}
+}
+
+func TestLaneACPRunChecksTheWorkingDirectory(t *testing.T) {
+	open := t.TempDir()
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	var cap acpRunCapture
+	d := testACPRunDeps(t, &cap, nil)
+	d.checkDir = liveLaneACPRunDeps().checkDir
+	_, err := execACP(t, d, "", "--harness", "agy", "--prompt-file", promptFile(t, "x"), "--cwd", open)
+	if err == nil || !strings.Contains(err.Error(), "working directory") || cap.ran {
+		t.Fatalf("err = %v ran = %v", err, cap.ran)
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := execACP(t, d, "", "--harness", "agy", "--prompt-file", promptFile(t, "x"), "--cwd", filepath.Join(t.TempDir(), "missing")); err == nil {
+			t.Fatal("a missing working directory was accepted")
+		}
+	}
+}
+
+func TestLaneACPRunHelpSaysThePolicyIsAdvisory(t *testing.T) {
+	if !strings.Contains(newLaneACPRunCommand(liveLaneACPRunDeps()).Long, "advisory") {
+		t.Fatal("the help does not say the permission policy is advisory")
 	}
 }

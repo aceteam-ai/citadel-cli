@@ -140,12 +140,17 @@ wiring are a later slice, so nothing here talks to the platform.
   (message, thought, tool_call, tool_update, plan, permission, other, ...); an
   update kind the client does not know is `other`. The lane state is `busy`
   while a turn runs, `idle`, or `blocked` with a reason (`quota_exhausted`,
-  `auth_required`, `crash_loop`). Event text is bounded, a turn reports at most
-  `MaxEventsPerTurn` updates, and there is no internal queue: a slow sink slows
-  the harness's output.
-- **Permissions.** Each `session/request_permission` is decided by a
+  `auth_required`, `crash_loop`). Event text and every harness-provided
+  string is bounded. Every harness-driven event (updates, unknown
+  notifications, refusals, permission requests) counts against
+  `MaxEventsPerTurn` during a turn and `MaxIdleEvents` per `IdleWindow` while
+  idle; past the bound the rest are dropped and one summary event is reported.
+  There is no internal queue: a slow sink slows the harness's output.
+- **Permissions (advisory).** Each `session/request_permission` is decided by a
   `PermissionPolicy` over the closed tool-kind enum, never the title. The
-  default denies. Allow picks an `allow_once` option only (never a remembered
+  default denies. This is advisory, not a sandbox: the tool kind is reported
+  by the harness, which runs its own tools and may label a request wrongly or
+  never ask, so the policy constrains a cooperative harness only. Allow picks an `allow_once` option only (never a remembered
   grant); deny picks `reject_once`, then `reject_always`, else answers
   `cancelled`.
 - **Quota is a hook, not a guess.** ACP defines no quota or usage signal, and the
@@ -156,18 +161,28 @@ wiring are a later slice, so nothing here talks to the platform.
   added as a code-table classifier next to the registry signal. After a quota
   block the supervisor waits `QuotaCooldown` before taking more work.
 - **Hostile input.** A line over 1 MiB is discarded to its newline, a malformed
-  line, a response to an unknown id, an update for another session and an
-  unknown agent request are refused (the last with method-not-found) and
+  line, a response to an unknown id, a request whose id is over 256 bytes or not
+  a string or number (never echoed; answered with a null id), an update for
+  another session and an unknown agent request are refused (the last with method-not-found) and
   reported as `refused` events; none stops the supervisor.
+- **A stuck harness cannot wedge the supervisor.** Writes to the child wait only
+  as long as their context: a deadline that passes while the child has stopped
+  reading closes its stdin, and setup is bounded by `InitTimeout` and by a stop,
+  both ending in terminate then kill. A `session/cancel` that cannot be written
+  within a short deadline is dropped.
+- **Directories.** The working directory (`--cwd`) and the home (`--home`) must
+  be clean absolute paths to directories owned by the invoking user and not
+  writable by others.
 - **Supervision.** A crash (mid-turn or while idle) restarts the child on the
   next prompt after a capped exponential delay (`Backoff`); a completed turn or
   a long-lived child resets the count, and `MaxConsecutiveFailures` in a row
-  ends the run with a `crash_loop` block. A stop sends `session/cancel`, waits
+  ends the run with a `crash_loop` block. On Linux the child also carries a parent-death SIGKILL, so a killed supervisor
+  does not leave the harness running. A stop sends `session/cancel`, waits
   `StopGrace` for the turn to end, then SIGTERM to the child's process group, then
   SIGKILL after another grace. The supervisor opens no listener.
 - **Containment is not claimed.** The child gets its own process group; the group
   is signalled on stop and is killed as soon as the leader is reaped; a descendant that leaves it with `setsid` is not
-  contained, and the lane-run launcher's subreaper tree kill is not used because
+  contained (a setsid escape, #2243), and the lane-run launcher's subreaper tree kill is not used because
   it kills every non-exempt descendant of the whole process and owns the stdio
   of a one-shot run. Cgroup containment and a separate OS identity (#2243,
   #2207) are what would close that.

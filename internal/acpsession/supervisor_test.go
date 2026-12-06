@@ -163,7 +163,18 @@ func (f *fixture) run(ctx context.Context) <-chan error {
 		f.t.Fatal(err)
 	}
 	ch := make(chan error, 1)
-	go func() { ch <- s.Run(ctx) }()
+	ctx, cancel := context.WithCancel(ctx)
+	finished := make(chan struct{})
+	go func() { ch <- s.Run(ctx); close(finished) }()
+	// Whatever the test did, stop the supervisor (which ends the child) when it
+	// ends, and wait for it, so no fake harness outlives a failing test.
+	f.t.Cleanup(func() {
+		cancel()
+		select {
+		case <-finished:
+		case <-time.After(20 * time.Second):
+		}
+	})
 	return ch
 }
 
@@ -1071,5 +1082,280 @@ func TestStaticWorkEndsTheRunCleanlyWhenDrained(t *testing.T) {
 	}
 	if !pidGone(childPid(t, f)) {
 		t.Fatal("the harness outlived Run")
+	}
+}
+
+// ---- wedged setup, hostile floods, bounds ----
+
+func firstPid(f *fixture) int {
+	for _, l := range f.log() {
+		if l.Kind == "start" {
+			return l.Pid
+		}
+	}
+	return 0
+}
+
+// A child that floods requests and then stops reading cannot hold session setup
+// past InitTimeout, and a stop is not blocked by it either; the child is killed
+// even though it ignores SIGTERM.
+func TestSetupCannotBeWedgedByAChildThatFloodsAndStopsReading(t *testing.T) {
+	for _, flood := range []string{"big_id", "small"} {
+		t.Run(flood, func(t *testing.T) {
+			f := newFixture(t, scenario{Incarnations: []incarnation{{StartupFlood: flood, IgnoreTerm: true}}})
+			f.cfg.InitTimeout = 500 * time.Millisecond
+			f.cfg.Backoff.MaxConsecutiveFailures = 1
+			w := newChanWork()
+			f.cfg.Work = w
+			w.ch <- Prompt{ID: "p", Text: "x"}
+			start := time.Now()
+			err := waitRun(t, f.run(context.Background()))
+			took := time.Since(start)
+			if !errors.Is(err, ErrCrashLoop) {
+				t.Fatalf("Run = %v", err)
+			}
+			if limit := f.cfg.InitTimeout + 3*f.cfg.StopGrace + 3*time.Second; took > limit {
+				t.Fatalf("setup took %v, limit %v", took, limit)
+			}
+			if !pidGone(firstPid(f)) {
+				t.Fatal("the flooding child survived")
+			}
+		})
+	}
+}
+
+func TestStopDuringWedgedSetupDoesNotWait(t *testing.T) {
+	f := newFixture(t, scenario{Incarnations: []incarnation{{StartupFlood: "small", IgnoreTerm: true}}})
+	w := newChanWork()
+	f.cfg.Work = w
+	w.ch <- Prompt{ID: "p", Text: "x"}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := f.run(ctx)
+	eventually(t, "the child to start", func() bool { return f.logCount("start", "") == 1 })
+	time.Sleep(300 * time.Millisecond)
+	start := time.Now()
+	cancel()
+	if err := waitRun(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 3*f.cfg.StopGrace+3*time.Second {
+		t.Fatalf("stop took %v", took)
+	}
+	if !pidGone(firstPid(f)) {
+		t.Fatal("the child survived the stop")
+	}
+}
+
+func childDriven(evs []Event) int {
+	n := 0
+	for _, e := range evs {
+		switch e.Kind {
+		case EventOther, EventRefused, EventPermission, EventMessage, EventToolCall, EventToolUpdate, EventPlan, EventThought:
+			n++
+		}
+	}
+	return n
+}
+
+// Every harness-driven event is bounded, not just session/update: unknown
+// notifications, refusals, foreign-session updates and permission requests, in
+// a turn and while idle.
+func TestEveryHarnessDrivenEventIsBoundedInATurnAndWhileIdle(t *testing.T) {
+	sc := scenario{Incarnations: []incarnation{{IdleFlood: 100, Turns: [][]step{{{Op: "flood", Code: 100}}}}}}
+	f := newFixture(t, sc)
+	f.cfg.MaxEventsPerTurn = 10
+	f.cfg.MaxIdleEvents = 10
+	w := newChanWork()
+	f.cfg.Work = w
+	ctx, cancel := context.WithCancel(context.Background())
+	done := f.run(ctx)
+	w.ch <- Prompt{ID: "p", Text: "x"}
+	eventually(t, "the turn", func() bool { return len(w.res()) == 1 })
+	eventually(t, "the idle flood to be sent", func() bool { return f.logCount("flood_done", "") == 1 })
+	time.Sleep(700 * time.Millisecond) // let the client drain what was sent
+	cancel()
+	waitRun(t, done)
+
+	evs := f.sink.evs()
+	var inTurn, afterTurn []Event
+	var in bool
+	for _, e := range evs {
+		switch e.Kind {
+		case EventTurnStart:
+			in = true
+			continue
+		case EventTurnEnd:
+			in = false
+			continue
+		}
+		if in {
+			inTurn = append(inTurn, e)
+		} else {
+			afterTurn = append(afterTurn, e)
+		}
+	}
+	if n := childDriven(inTurn); n > 10 {
+		t.Errorf("%d harness-driven events in one turn, bound 10", n)
+	}
+	if n := childDriven(afterTurn); n > 10 {
+		t.Errorf("%d harness-driven events while idle, bound 10", n)
+	}
+	trunc := 0
+	for _, e := range evs {
+		if e.Kind == EventTruncated {
+			trunc++
+		}
+	}
+	if trunc != 2 {
+		t.Errorf("truncation summaries = %d, want one for the turn and one for the idle window", trunc)
+	}
+	// Both floods were large: the bound is what held them.
+	if f.logCount("flood_done", "") != 1 {
+		t.Error("idle flood did not run")
+	}
+}
+
+// A permission request for a session other than the open one is answered
+// cancelled, whatever the policy says.
+func TestPermissionRequestForAnotherSessionIsCancelled(t *testing.T) {
+	f := newFixture(t, oneTurn(step{Op: "permission", ToolKind: "read", Session: "someone-else"}, step{Op: "permission", ToolKind: "read"}))
+	p, _ := NewKindPolicy("read")
+	f.cfg.Policy = p
+	w := newChanWork()
+	f.cfg.Work = w
+	ctx, cancel := context.WithCancel(context.Background())
+	done := f.run(ctx)
+	w.ch <- Prompt{ID: "p", Text: "x"}
+	eventually(t, "the turn", func() bool { return len(w.res()) == 1 })
+	cancel()
+	waitRun(t, done)
+	var got []logLine
+	for _, l := range f.log() {
+		if l.Method == "session/request_permission" {
+			got = append(got, l)
+		}
+	}
+	if len(got) != 2 || got[0].Outcome != "cancelled" || got[0].Option != "" {
+		t.Fatalf("foreign-session request answered %+v", got)
+	}
+	if got[1].Option != "allow1" {
+		t.Fatalf("control: own-session request answered %+v", got[1])
+	}
+}
+
+// The client advertises no capability the supervisor does not serve.
+func TestInitializeAdvertisesNoFileOrTerminalCapability(t *testing.T) {
+	f := newFixture(t, oneTurn())
+	w := newChanWork()
+	f.cfg.Work = w
+	ctx, cancel := context.WithCancel(context.Background())
+	done := f.run(ctx)
+	w.ch <- Prompt{ID: "p", Text: "x"}
+	eventually(t, "the turn", func() bool { return len(w.res()) == 1 })
+	cancel()
+	waitRun(t, done)
+	for _, l := range f.log() {
+		if l.Method == "initialize" {
+			var caps struct {
+				FS       map[string]bool `json:"fs"`
+				Terminal bool            `json:"terminal"`
+			}
+			if err := json.Unmarshal([]byte(l.Caps), &caps); err != nil {
+				t.Fatalf("caps %q: %v", l.Caps, err)
+			}
+			if caps.Terminal || caps.FS["readTextFile"] || caps.FS["writeTextFile"] {
+				t.Fatalf("capabilities advertised: %s", l.Caps)
+			}
+			return
+		}
+	}
+	t.Fatal("no initialize call")
+}
+
+func TestChildProvidedStringsInEventsAreBounded(t *testing.T) {
+	f := newFixture(t, oneTurn(step{Op: "stop", StopReason: strings.Repeat("é", 5000)}))
+	w := newChanWork()
+	f.cfg.Work = w
+	ctx, cancel := context.WithCancel(context.Background())
+	done := f.run(ctx)
+	w.ch <- Prompt{ID: "p", Text: "x"}
+	eventually(t, "the turn", func() bool { return len(w.res()) == 1 })
+	cancel()
+	waitRun(t, done)
+	if got := w.res()[0].StopReason; len(got) > 64 || got == "" {
+		t.Fatalf("result stop reason is %d bytes", len(got))
+	}
+	for _, e := range f.sink.evs() {
+		if e.Kind == EventTurnEnd && len(e.StopReason) > 64 {
+			t.Fatalf("event stop reason is %d bytes", len(e.StopReason))
+		}
+	}
+}
+
+func TestNewRefusesAnUnsafeWorkingDirectory(t *testing.T) {
+	f := newFixture(t, oneTurn())
+	f.cfg.Work = newChanWork()
+	open := t.TempDir()
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, dir := range map[string]string{"world-writable": open, "missing": "/nonexistent-cwd-dir", "file": file} {
+		c := f.cfg
+		c.Dir = dir
+		if _, err := New(c); err == nil {
+			t.Errorf("%s working directory was accepted", name)
+		}
+	}
+	if os.Geteuid() != 0 {
+		c := f.cfg
+		c.Dir = "/"
+		if _, err := New(c); err == nil {
+			t.Error("a working directory owned by another user was accepted")
+		}
+	}
+}
+
+func TestCurrentIdentityRefusesRoot(t *testing.T) {
+	old := geteuid
+	geteuid = func() int { return 0 }
+	t.Cleanup(func() { geteuid = old })
+	if _, err := CurrentIdentity("", "/usr/bin"); err == nil || !strings.Contains(err.Error(), "root") {
+		t.Fatalf("err = %v", err)
+	}
+	geteuid = old
+	if os.Geteuid() != 0 {
+		if _, err := CurrentIdentity("", "/usr/bin"); err != nil {
+			t.Fatalf("control: %v", err)
+		}
+	}
+}
+
+// The idle bound is per window: it resets when the window has passed.
+func TestIdleEventWindowRollsOver(t *testing.T) {
+	f := newFixture(t, oneTurn())
+	f.cfg.Work = newChanWork()
+	f.cfg.MaxIdleEvents = 3
+	f.cfg.IdleWindow = time.Minute
+	now := time.Unix(1_800_000_000, 0)
+	f.cfg.Now = func() time.Time { return now }
+	s, err := New(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		s.childEvent(Event{Kind: EventOther})
+	}
+	if got := f.sink.kinds(); len(got) != 4 || got[3] != EventTruncated {
+		t.Fatalf("first window: %v", got)
+	}
+	now = now.Add(2 * time.Minute)
+	s.childEvent(Event{Kind: EventOther})
+	s.childEvent(Event{Kind: EventOther})
+	if got := f.sink.kinds(); len(got) != 6 {
+		t.Fatalf("after the window rolled over: %v", got)
 	}
 }

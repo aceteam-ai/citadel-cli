@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -293,5 +295,135 @@ func TestClientWithoutAHandlerStillAnswersRequests(t *testing.T) {
 	_ = json.Unmarshal(resp["error"], &e)
 	if string(resp["id"]) != "4" || e.Code != CodeMethodNotFound {
 		t.Fatalf("response = %v", resp)
+	}
+}
+
+func TestOversizedOrOddIDsAreNeverEchoed(t *testing.T) {
+	r := newRig(t, 0, &recHandler{})
+	long := strings.Repeat("i", 5000)
+	for _, id := range []string{`"` + long + `"`, `{"a":1}`, `[1]`, `true`} {
+		r.agentLine(`{"jsonrpc":"2.0","id":` + id + `,"method":"echo"}`)
+		resp := r.readFromClient()
+		var e RPCError
+		_ = json.Unmarshal(resp["error"], &e)
+		if string(resp["id"]) != "null" || e.Code != CodeInvalidRequest {
+			t.Fatalf("id %.20s answered %v", id, resp)
+		}
+	}
+	if r.c.Refusals()[RefusedMalformed] != 4 {
+		t.Fatalf("refusals = %v", r.c.Refusals())
+	}
+	// A number and a short string are echoed as they came.
+	r.agentLine(`{"jsonrpc":"2.0","id":-12,"method":"echo"}`)
+	if resp := r.readFromClient(); string(resp["id"]) != "-12" {
+		t.Fatalf("numeric id answered %v", resp)
+	}
+}
+
+// A late or foreign response must never complete a call that is waiting for a
+// different id.
+func TestResponseWithAnUnknownIDDoesNotCompleteAPendingCall(t *testing.T) {
+	r := newRig(t, 0, &recHandler{})
+	got := make(chan error, 1)
+	go func() { got <- r.c.Call(context.Background(), "x", nil, nil) }()
+	req := r.readFromClient()
+	r.agentLine(`{"jsonrpc":"2.0","id":987654,"result":{}}`)
+	waitFor(t, "foreign response refused", func() bool { return r.c.Refusals()[RefusedUnknownResponse] == 1 })
+	select {
+	case err := <-got:
+		t.Fatalf("the call completed on a foreign id: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	r.agentLine(`{"jsonrpc":"2.0","id":` + string(req["id"]) + `,"result":{}}`)
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A peer that floods requests and then stops reading must not be able to hold
+// the write lock past a caller's deadline: the call returns, and the writer is
+// aborted so the stuck replies are released.
+func TestCallGivesUpWhenThePeerStoppedReading(t *testing.T) {
+	for name, flood := range map[string]func(i int) string{
+		"short-ids": func(i int) string {
+			return `{"jsonrpc":"2.0","id":"` + strings.Repeat("k", 200) + `","method":"unknown"}`
+		},
+		"numeric": func(i int) string {
+			return `{"jsonrpc":"2.0","id":` + strings.Repeat("7", 150) + `,"method":"unknown"}`
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inR, inW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			outR, outW, err := os.Pipe() // the "child" never reads outR
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { inW.Close(); inR.Close(); outR.Close(); outW.Close() })
+			// Fill the pipe the child never reads, so any client write blocks.
+			chunk := make([]byte, 4096)
+			for {
+				_ = outW.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+				if _, err := outW.Write(chunk); err != nil {
+					break
+				}
+			}
+			_ = outW.SetWriteDeadline(time.Time{})
+			var aborted atomic.Bool
+			c := New(inR, outW, Options{Handler: &recHandler{}, Abort: func() { aborted.Store(true); _ = outW.Close() }})
+			c.Start(context.Background())
+			go func() {
+				for i := 0; i < 300; i++ {
+					if _, err := io.WriteString(inW, flood(i)+"\n"); err != nil {
+						return
+					}
+				}
+			}()
+			// Let the first replies block holding the write lock.
+			time.Sleep(300 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- c.Call(ctx, "initialize", nil, nil) }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("the call succeeded against a peer that never answers")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the call is stuck behind a blocked write")
+			}
+			waitFor(t, "the stuck writer to be aborted", aborted.Load)
+		})
+	}
+}
+
+func TestNotifyGivesUpOnAStuckWrite(t *testing.T) {
+	inR, inW, _ := os.Pipe()
+	outR, outW, _ := os.Pipe()
+	t.Cleanup(func() { inW.Close(); inR.Close(); outR.Close(); outW.Close() })
+	c := New(inR, outW, Options{NotifyTimeout: 200 * time.Millisecond, Abort: func() { _ = outW.Close() }})
+	c.Start(context.Background())
+	// Fill the pipe the peer never reads (a notify is bigger than what is left).
+	if f, err := outW.Stat(); err != nil || f == nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		big := strings.Repeat("n", 1<<16)
+		for i := 0; i < 4; i++ {
+			if err := c.Notify("x", map[string]string{"pad": big}); err != nil {
+				return
+			}
+		}
+		t.Error("four 64 KiB notifications fit into an unread pipe")
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Notify is stuck")
 	}
 }

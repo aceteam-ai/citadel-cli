@@ -14,5 +14,8 @@ func TestMain(m *testing.M) {
 		fakeMain()
 		os.Exit(0)
 	}
+	if runPdeathParent() {
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
 }

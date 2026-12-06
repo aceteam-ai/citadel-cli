@@ -7,11 +7,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 )
 
-// NewStarter returns the process starter. It is separate from the one-shot
+// NewStarter returns the process starter. On Linux the child also gets a
+// parent-death SIGKILL, so a killed supervisor does not leave the harness
+// running. It is separate from the one-shot
 // launcher in internal/lanerun on purpose: that launcher owns the stdio of a
 // run and kills every non-exempt descendant of this whole process, which a
 // long-lived session with restarts cannot share. This one gives the child its
@@ -28,7 +31,7 @@ func (unixStarter) Start(s Spec) (Proc, error) {
 	cmd := exec.Command(s.Path, s.Args...)
 	cmd.Env = s.Env
 	cmd.Dir = s.Dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = procAttr()
 	inR, inW, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -40,7 +43,7 @@ func (unixStarter) Start(s Spec) (Proc, error) {
 		return nil, err
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, nil
-	if err := cmd.Start(); err != nil {
+	if err := startLocked(cmd); err != nil {
 		for _, f := range []*os.File{inR, inW, outR, outW} {
 			_ = f.Close()
 		}
@@ -105,3 +108,29 @@ func (p *unixProc) signal(sig syscall.Signal) error {
 
 func (p *unixProc) Terminate() error { return p.signal(syscall.SIGTERM) }
 func (p *unixProc) Kill() error      { return p.signal(syscall.SIGKILL) }
+
+// startLocked runs cmd.Start on one OS thread that never exits. On Linux the
+// parent-death signal is tied to the thread that forked, so forking from an
+// arbitrary goroutine's thread could kill the harness when the runtime retires
+// that thread.
+var (
+	startOnce sync.Once
+	startCh   chan func()
+)
+
+func startLocked(cmd *exec.Cmd) error {
+	startOnce.Do(func() {
+		startCh = make(chan func())
+		go func() {
+			runtime.LockOSThread()
+			for f := range startCh {
+				f()
+			}
+		}()
+	})
+	var err error
+	done := make(chan struct{})
+	startCh <- func() { err = cmd.Start(); close(done) }
+	<-done
+	return err
+}

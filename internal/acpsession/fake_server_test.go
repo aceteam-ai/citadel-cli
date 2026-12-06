@@ -32,6 +32,7 @@ type step struct {
 	Message    string          `json:"message,omitempty"`
 	Data       json.RawMessage `json:"data,omitempty"`
 	StopReason string          `json:"stopReason,omitempty"`
+	Session    string          `json:"session,omitempty"`
 }
 
 type incarnation struct {
@@ -40,8 +41,14 @@ type incarnation struct {
 	SessionNewError int  `json:"sessionNewError,omitempty"`
 	IgnoreTerm      bool `json:"ignoreTerm,omitempty"`
 	// DeafAfterSession: answer initialize and session/new, then never read stdin again.
-	DeafAfterSession bool     `json:"deafAfterSession,omitempty"`
-	Turns            [][]step `json:"turns,omitempty"`
+	DeafAfterSession bool `json:"deafAfterSession,omitempty"`
+	// StartupFlood ("big_id" or "small") makes the server flood the client with
+	// requests the moment it starts and then never read stdin.
+	StartupFlood string `json:"startupFlood,omitempty"`
+	// IdleFlood: after answering the first prompt, send this many of each kind
+	// of unsolicited message.
+	IdleFlood int      `json:"idleFlood,omitempty"`
+	Turns     [][]step `json:"turns,omitempty"`
 }
 
 type scenario struct {
@@ -61,6 +68,7 @@ type logLine struct {
 	Outcome string   `json:"outcome,omitempty"`
 	Option  string   `json:"option,omitempty"`
 	ErrCode int      `json:"errCode,omitempty"`
+	Caps    string   `json:"caps,omitempty"`
 }
 
 func fakeMain() {
@@ -121,7 +129,24 @@ func fakeMain() {
 		}
 		select {}
 	}
-	in := make(chan map[string]json.RawMessage, 64)
+	if inc.StartupFlood != "" {
+		w := bufio.NewWriter(os.Stdout)
+		for i := 0; i < 5000; i++ {
+			id := fmt.Sprintf(`"%s%d"`, strings.Repeat("k", 100), i)
+			if inc.StartupFlood == "big_id" && i == 0 {
+				id = `"` + strings.Repeat("b", 200<<10) + `"`
+			}
+			if _, err := w.WriteString(`{"jsonrpc":"2.0","id":` + id + `,"method":"fs/read_text_file","params":{}}` + "\n"); err != nil {
+				break
+			}
+			if i%50 == 0 {
+				_ = w.Flush()
+			}
+		}
+		_ = w.Flush()
+		select {} // never reads stdin
+	}
+	in := make(chan map[string]json.RawMessage, 8192)
 	go func() {
 		sc := bufio.NewScanner(os.Stdin)
 		sc.Buffer(make([]byte, 0, 64*1024), 8<<20)
@@ -158,6 +183,17 @@ func fakeMain() {
 	cancelled := false
 	turn := 0
 	reqSeq := 100
+	flood := func(n int) {
+		for i := 0; i < n; i++ {
+			sendRaw(`{"jsonrpc":"2.0","method":"vendor/x","params":{}}`)
+			sendRaw(`garbage`)
+			sendRaw(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"plan"}}}`)
+			reqSeq++
+			send(map[string]any{"jsonrpc": "2.0", "id": reqSeq, "method": "session/request_permission", "params": map[string]any{
+				"sessionId": "sess-1", "toolCall": map[string]any{"toolCallId": "tc1", "kind": "read"},
+				"options": []any{map[string]any{"optionId": "a", "kind": "allow_once"}}}})
+		}
+	}
 
 	// waitResponse reads until the response to our request id arrives, handling a
 	// cancel that comes in meanwhile.
@@ -179,7 +215,11 @@ func fakeMain() {
 	for m := range in {
 		switch method(m) {
 		case "initialize":
-			record(logLine{Kind: "request", Method: "initialize"})
+			var ip struct {
+				ClientCapabilities json.RawMessage `json:"clientCapabilities"`
+			}
+			_ = json.Unmarshal(m["params"], &ip)
+			record(logLine{Kind: "request", Method: "initialize", Caps: string(ip.ClientCapabilities)})
 			pv := inc.ProtocolVersion
 			if pv == 0 {
 				pv = 1
@@ -246,8 +286,12 @@ func fakeMain() {
 					if !s.NoReject {
 						opts = append(opts, map[string]any{"optionId": "reject1", "name": "Reject", "kind": "reject_once"})
 					}
+					sess := "sess-1"
+					if s.Session != "" {
+						sess = s.Session
+					}
 					send(map[string]any{"jsonrpc": "2.0", "id": reqSeq, "method": "session/request_permission", "params": map[string]any{
-						"sessionId": "sess-1", "toolCall": map[string]any{"toolCallId": "tc1", "title": "do thing", "kind": s.ToolKind}, "options": opts}})
+						"sessionId": sess, "toolCall": map[string]any{"toolCallId": "tc1", "title": "do thing", "kind": s.ToolKind}, "options": opts}})
 					r := waitResponse(reqSeq)
 					var res struct {
 						Outcome struct{ Outcome, OptionID string }
@@ -270,6 +314,8 @@ func fakeMain() {
 					for range in { // ignores cancel; ends only when killed or stdin closes
 					}
 					os.Exit(0)
+				case "flood":
+					flood(s.Code)
 				case "sleep":
 					time.Sleep(time.Duration(s.Code) * time.Millisecond)
 				case "crash":
@@ -283,6 +329,10 @@ func fakeMain() {
 			}
 			if !answered {
 				reply(m["id"], map[string]any{"stopReason": stop})
+			}
+			if inc.IdleFlood > 0 && turn == 1 {
+				flood(inc.IdleFlood)
+				record(logLine{Kind: "flood_done"})
 			}
 		default:
 			record(logLine{Kind: "other", Method: method(m)})

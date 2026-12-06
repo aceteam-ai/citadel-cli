@@ -46,11 +46,15 @@ type Config struct {
 	Starter Starter // nil means NewStarter()
 	Backoff Backoff
 
-	InitTimeout      time.Duration
-	TurnTimeout      time.Duration
-	StopGrace        time.Duration
-	QuotaCooldown    time.Duration
+	InitTimeout   time.Duration
+	TurnTimeout   time.Duration
+	StopGrace     time.Duration
+	QuotaCooldown time.Duration
+	// MaxEventsPerTurn bounds the harness-driven events of one turn;
+	// MaxIdleEvents bounds them per IdleWindow while no turn is running.
 	MaxEventsPerTurn int
+	MaxIdleEvents    int
+	IdleWindow       time.Duration
 
 	// Sleep and Now are test seams.
 	Sleep func(context.Context, time.Duration) error
@@ -65,15 +69,18 @@ type Supervisor struct {
 	sinkMu sync.Mutex
 	state  LaneState
 
-	mu          sync.Mutex
-	turn        int
-	promptID    string
-	turnActive  bool
-	turnEvents  int
-	truncated   bool
-	child       *child
-	failures    int
-	lastFailure time.Time
+	mu            sync.Mutex
+	turn          int
+	promptID      string
+	turnActive    bool
+	turnEvents    int
+	truncated     bool
+	idleStart     time.Time
+	idleEvents    int
+	idleTruncated bool
+	child         *child
+	failures      int
+	lastFailure   time.Time
 }
 
 // New validates cfg and returns a Supervisor. The child's argv is the registry
@@ -98,6 +105,9 @@ func New(cfg Config) (*Supervisor, error) {
 	}
 	if err := cfg.Identity.Validate(); err != nil {
 		return nil, err
+	}
+	if err := CheckDir(cfg.Dir); err != nil {
+		return nil, fmt.Errorf("working directory: %w", err)
 	}
 	if cfg.Work == nil || cfg.Sink == nil {
 		return nil, errors.New("a work source and an event sink are required")
@@ -140,6 +150,10 @@ func New(cfg Config) (*Supervisor, error) {
 	if cfg.MaxEventsPerTurn <= 0 {
 		cfg.MaxEventsPerTurn = 4096
 	}
+	if cfg.MaxIdleEvents <= 0 {
+		cfg.MaxIdleEvents = 256
+	}
+	def(&cfg.IdleWindow, time.Minute)
 	if cfg.Sleep == nil {
 		cfg.Sleep = sleepCtx
 	}
@@ -188,7 +202,7 @@ func (s *Supervisor) setState(k LaneStateKind, reason string) {
 }
 
 func (s *Supervisor) onRefused(r acpclient.Refusal) {
-	s.emit(Event{Kind: EventRefused, Detail: string(r)})
+	s.childEvent(Event{Kind: EventRefused, Detail: string(r)})
 }
 
 // ---- child ----
@@ -217,19 +231,16 @@ func (c *child) session() string {
 func (c *child) Notification(method string, params json.RawMessage) {
 	s := c.s
 	if method != "session/update" {
-		s.emit(Event{Kind: EventOther, Detail: sanitizeName(method)})
+		s.childEvent(Event{Kind: EventOther, Detail: sanitizeName(method)})
 		return
 	}
 	u, err := acpclient.ParseUpdate(params)
 	if err != nil {
-		s.emit(Event{Kind: EventRefused, Detail: string(acpclient.RefusedMalformed)})
+		s.childEvent(Event{Kind: EventRefused, Detail: string(acpclient.RefusedMalformed)})
 		return
 	}
 	if sid := c.session(); sid == "" || u.SessionID != sid {
-		s.emit(Event{Kind: EventRefused, Detail: "session_mismatch"})
-		return
-	}
-	if !s.countEvent() {
+		s.childEvent(Event{Kind: EventRefused, Detail: "session_mismatch"})
 		return
 	}
 	ev := Event{Text: u.Text, ToolCallID: u.ToolCallID, ToolKind: u.ToolKind, Status: u.Status}
@@ -247,24 +258,48 @@ func (c *child) Notification(method string, params json.RawMessage) {
 	default:
 		ev.Kind, ev.Detail = EventOther, u.RawKind
 	}
-	s.emit(ev)
+	s.childEvent(ev)
 }
 
-// countEvent enforces the per-turn event cap; past it updates are dropped and
-// one truncation event is reported.
-func (s *Supervisor) countEvent() bool {
+// childEvent reports an event the child caused (an update, a refusal, an
+// unknown notification, a permission request). Every one is counted: against
+// MaxEventsPerTurn during a turn, and against MaxIdleEvents per IdleWindow
+// while idle. Past the bound the rest are dropped and one summary event is
+// reported, so a misbehaving harness cannot turn its own output into unbounded
+// event volume. Supervisor-originated events (turn start and end, child
+// start and exit, errors) are not counted.
+func (s *Supervisor) childEvent(e Event) {
 	s.mu.Lock()
-	s.turnEvents++
-	over := s.turnEvents > s.cfg.MaxEventsPerTurn
-	first := over && !s.truncated
-	if first {
-		s.truncated = true
+	var over, first bool
+	var limit int
+	if s.turnActive {
+		limit = s.cfg.MaxEventsPerTurn
+		s.turnEvents++
+		over = s.turnEvents > limit
+		first = over && !s.truncated
+		if first {
+			s.truncated = true
+		}
+	} else {
+		limit = s.cfg.MaxIdleEvents
+		now := s.cfg.Now()
+		if s.idleEvents == 0 || now.Sub(s.idleStart) >= s.cfg.IdleWindow {
+			s.idleStart, s.idleEvents, s.idleTruncated = now, 0, false
+		}
+		s.idleEvents++
+		over = s.idleEvents > limit
+		first = over && !s.idleTruncated
+		if first {
+			s.idleTruncated = true
+		}
 	}
 	s.mu.Unlock()
 	if first {
-		s.emit(Event{Kind: EventTruncated, Detail: fmt.Sprintf("more than %d updates in one turn", s.cfg.MaxEventsPerTurn)})
+		s.emit(Event{Kind: EventTruncated, Detail: fmt.Sprintf("more than %d harness-driven events; the rest are dropped", limit)})
 	}
-	return !over
+	if !over {
+		s.emit(e)
+	}
 }
 
 // Request implements acpclient.Handler. Only session/request_permission is
@@ -283,12 +318,22 @@ func (c *child) Request(_ context.Context, method string, params json.RawMessage
 	active := s.turnActive
 	s.mu.Unlock()
 	if !active || req.SessionID != c.session() {
-		s.emit(Event{Kind: EventPermission, ToolCallID: req.ToolCall.ToolCallID, ToolKind: req.ToolCall.Kind, Detail: "cancelled"})
+		s.childEvent(Event{Kind: EventPermission, ToolCallID: req.ToolCall.ToolCallID, ToolKind: req.ToolCall.Kind, Detail: "cancelled"})
 		return acpclient.Cancelled(), nil
 	}
 	resp, detail := decide(s.cfg.Policy.Allow(req), req.Options)
-	s.emit(Event{Kind: EventPermission, ToolCallID: req.ToolCall.ToolCallID, ToolKind: req.ToolCall.Kind, Detail: detail})
+	s.childEvent(Event{Kind: EventPermission, ToolCallID: req.ToolCall.ToolCallID, ToolKind: req.ToolCall.Kind, Detail: detail})
 	return resp, nil
+}
+
+func truncateText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
 }
 
 func sanitizeName(s string) string {
@@ -322,7 +367,7 @@ func (s *Supervisor) startChild(ctx context.Context) (*child, error) {
 	}
 	s.emit(Event{Kind: EventChildStart})
 	c := &child{s: s, proc: proc, started: s.cfg.Now()}
-	c.client = acpclient.New(proc.Stdout(), proc.Stdin(), acpclient.Options{Handler: c, OnRefused: s.onRefused})
+	c.client = acpclient.New(proc.Stdout(), proc.Stdin(), acpclient.Options{Handler: c, OnRefused: s.onRefused, Abort: func() { _ = proc.Stdin().Close() }})
 	c.client.Start(context.Background())
 
 	fail := func(stage, reason string, err error) (*child, error) {
@@ -350,7 +395,7 @@ func (s *Supervisor) startChild(ctx context.Context) (*child, error) {
 		}
 		return fail("session_new", reason, err)
 	}
-	if ns.SessionID == "" {
+	if ns.SessionID == "" || len(ns.SessionID) > 128 {
 		return fail("session_new", "", errors.New("no session id"))
 	}
 	c.mu.Lock()
@@ -599,8 +644,8 @@ func (s *Supervisor) finishTurn(c *child, p Prompt, res acpclient.PromptResult, 
 	var re *acpclient.RPCError
 	switch {
 	case err == nil:
-		out.StopReason = res.StopReason
-		if r := s.classify(Failure{Stage: "prompt", StopReason: res.StopReason}); r != "" {
+		out.StopReason = truncateText(res.StopReason, 64)
+		if r := s.classify(Failure{Stage: "prompt", StopReason: out.StopReason}); r != "" {
 			out.Outcome, out.Reason = TurnBlocked, r
 		} else if res.StopReason == "cancelled" || stopped {
 			out.Outcome = TurnCancelled
