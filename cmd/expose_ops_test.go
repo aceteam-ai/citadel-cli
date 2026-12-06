@@ -351,9 +351,65 @@ func TestNonPlatformRotateRefusedDirectoryExposeErrorPreservesEpochAndRoute(t *t
 	}
 }
 
+// TestNonPlatformRotateRefusedDirectoryToPortPreservesEpochAndRoute covers the
+// production refusal: a name exposed as a directory cannot be re-exposed as a
+// port. The gateway's cross-source guard rejects the port Expose, so the
+// durable epoch, saved record and live route must all stay on the directory
+// exposure.
+func TestNonPlatformRotateRefusedDirectoryToPortPreservesEpochAndRoute(t *testing.T) {
+	gw := setupExposeOpsTest(t)
+	workspace := t.TempDir()
+	prevWorkspace := workWorkspaceDir
+	workWorkspaceDir = workspace
+	t.Cleanup(func() { workWorkspaceDir = prevWorkspace })
+
+	const name = "files"
+	const oldEpoch = 7
+	seededRoot := filepath.Join(workspace, "seeded")
+	if err := os.MkdirAll(seededRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedDirExposureState(t, gw, name, seededRoot, oldEpoch)
+
+	_, err := (liveExposeOps{}).Expose(context.Background(), worker.ExposeRequest{
+		Name: name, Port: 9010, Visibility: "org", Rotate: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "already registered as a directory source") {
+		t.Fatalf("refusal error = %v, want a directory-to-port refusal", err)
+	}
+	assertExposeRefusalPreserved(t, gw, config.ExposureRecord{
+		Name: name, Path: seededRoot, Visibility: "org", TokenEpoch: oldEpoch,
+	})
+
+	// A directory rotation still succeeds at the next epoch, so the refusal did
+	// not permanently wedge the name.
+	freshRoot := filepath.Join(workspace, "fresh")
+	if err := os.MkdirAll(freshRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := (liveExposeOps{}).Expose(context.Background(), worker.ExposeRequest{
+		Name: name, Path: freshRoot, Visibility: "org", Rotate: true,
+	})
+	if err != nil || res.Epoch != oldEpoch+1 {
+		t.Fatalf("successful rotation = %+v, error = %v", res, err)
+	}
+	if got := config.ExposeEpochHighWater(platform.ConfigDir(), name); got != oldEpoch+1 {
+		t.Errorf("high-water after successful rotation = %d, want %d", got, oldEpoch+1)
+	}
+	if rec := config.FindExposure(platform.ConfigDir(), name); rec == nil || rec.TokenEpoch != oldEpoch+1 || rec.Path != filepath.Clean(freshRoot) {
+		t.Errorf("saved exposure after successful rotation = %+v", rec)
+	}
+	if epoch, ok := gw.ExposureEpoch(name); !ok || epoch != oldEpoch+1 {
+		t.Errorf("live epoch after successful rotation = %d (live=%t), want %d", epoch, ok, oldEpoch+1)
+	}
+}
+
 // TestNonPlatformRotateRefusedGatewayExposeErrorPreservesEpochAndRoute covers
-// a refusal from the gateway itself (here an invalid visibility): gw.Expose
-// errors, so the epoch write must not have happened yet.
+// a refusal from the gateway itself (here an invalid visibility). The
+// EXPOSE_SET job parser rejects an invalid visibility before dispatch, but the
+// local /agent/expose control path still reaches liveExposeOps.Expose with it,
+// so the gateway refusal must also leave the epoch ledger and live route
+// unchanged.
 func TestNonPlatformRotateRefusedGatewayExposeErrorPreservesEpochAndRoute(t *testing.T) {
 	gw := setupExposeOpsTest(t)
 
