@@ -34,21 +34,23 @@ type fakeChrome struct {
 	cssViewportHeight float64
 	jpeg              []byte // raw bytes each frame carries (base64 on the wire)
 
-	mu                sync.Mutex
-	acks              int
-	mouse             []map[string]any
-	keys              []map[string]any
-	pastes            []string
-	conns             []*websocket.Conn
-	started           bool
-	methods           []string
-	evaluateValue     func(string) any
-	startEventMethod  string
-	startEventParams  map[string]any
-	closeOnMethod     string
-	failFrameScanOnce bool
-	domCalls          int
-	frameData         func(int) []byte
+	mu                  sync.Mutex
+	acks                int
+	mouse               []map[string]any
+	keys                []map[string]any
+	pastes              []string
+	conns               []*websocket.Conn
+	started             bool
+	methods             []string
+	evaluateValue       func(string) any
+	startEventMethod    string
+	startEventParams    map[string]any
+	closeOnMethod       string
+	failMaskSetupOnce   bool
+	failFrameScanOnce   bool
+	failFrameScanAlways bool
+	domCalls            int
+	frameData           func(int) []byte
 
 	// connReg is signaled once per accepted CDP conn, AFTER it has been appended
 	// to conns. dialCDP returns to the test the instant the client sees the 101
@@ -175,12 +177,14 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}})
 		case "Page.addScriptToEvaluateOnNewDocument":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
+		case "Page.removeScriptToEvaluateOnNewDocument":
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
 		case "Page.createIsolatedWorld":
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"executionContextId": 7}})
 		case "DOM.getDocument":
 			f.mu.Lock()
 			f.domCalls++
-			fail := f.failFrameScanOnce && f.domCalls == 2
+			fail := (f.failMaskSetupOnce && f.domCalls == 1) || (f.failFrameScanOnce && f.domCalls == 2) || (f.failFrameScanAlways && f.domCalls >= 2)
 			f.mu.Unlock()
 			if fail {
 				_ = conn.WriteJSON(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "document changed during scan"}})
