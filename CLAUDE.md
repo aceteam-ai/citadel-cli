@@ -638,14 +638,14 @@ repeated fields, trailing data, closed enums, duplicate ids and aliases refused)
 and `Registry.Lookup` resolves an id or an old alias. The data carries no command,
 but two kinds of name in it still become argv and environment once a runner
 renders them, so both are closed: `allowedFlags` is the only flag table (a flag
-switch carries no value), and `allowedEnv` (`envallow.go`) is the per-harness,
+switch and the config_dir env switch carry no value), and `allowedEnv` (`envallow.go`) is the per-harness,
 per-class allowlist of env names, so a proxy, CA bundle, git, editor, shell hook,
 Electron or command-interpreter variable is refused by construction. The fixed
 argv prefix comes from the `transportArgs` code table keyed by the entry's
 `headless` id. `Entry.validate` decides when an entry may be `supported` (fully
 bound, no VERIFY; config dir, autoupdate, project-config and instruction switches
 and the trace header bound, or the closed literal `not_applicable` where there is
-nothing to turn off; never the responses wire); no entry ships supported until a
+nothing to turn off (only at those three positions, on any entry); never the responses wire); no entry ships supported until a
 gateway run is observed. Anything unconfirmed is
 the literal VERIFY, which `Entry.VerifyPaths` reports. `registry.schema.json` is
 a shape check, not a mirror: `Parse` owns cross-entry and cross-field rules, and
@@ -655,7 +655,7 @@ execs only a version query, though the root pre-run still happens.
 `agentsprobe.OptionsForUID` decides its privilege rule (root resolves the node
 owner and drops to it, and runs nothing when that fails),
 `agentsprobe.ProbeBinary` is the hardened `--version` exec it shares with the
-vendor probe (it searches absolute PATH entries only; root with no drop resolves the
+vendor probe (on Unix it searches absolute PATH entries only, on Windows `exec.LookPath` as before; root with no drop resolves the
 path once, refuses a file or parent that is not root-owned or is writable by
 others, and execs exactly that resolved path), and `harnessregistry.List` strips control
 characters from probed text. `TestEmbeddedRegistryHasNoPrivateDetails` guards the

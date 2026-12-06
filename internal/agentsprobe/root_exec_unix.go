@@ -3,10 +3,27 @@
 package agentsprobe
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 )
+
+// statOwner is a seam so tests can pin the uid and mode predicates on their own
+// (a non-root test cannot create a file another account owns).
+var statOwner = func(p string) (uid uint32, perm os.FileMode, err error) {
+	info, err := os.Stat(p)
+	if err != nil {
+		return 0, 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, errNoOwner
+	}
+	return st.Uid, info.Mode().Perm(), nil
+}
+
+var errNoOwner = errors.New("no owner information")
 
 // rootExecRefusal is the fixed text reported when a root exec is refused. It
 // names no path, so it is safe to show.
@@ -27,12 +44,8 @@ func resolveForRootExec(path string) (string, string) {
 		return "", rootExecRefusal
 	}
 	for p := resolved; ; p = filepath.Dir(p) {
-		info, err := os.Stat(p)
-		if err != nil {
-			return "", rootExecRefusal
-		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || st.Uid != 0 || info.Mode().Perm()&0o022 != 0 {
+		uid, perm, err := statOwner(p)
+		if err != nil || uid != 0 || perm&0o022 != 0 {
 			return "", rootExecRefusal
 		}
 		if p == filepath.Dir(p) {

@@ -162,6 +162,34 @@ func TestParseAndSchemaRefuseBadDocuments(t *testing.T) {
 			e := byID(t, supportedMapInto(t, m), "claude")
 			e["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "none"}
 		}},
+		{name: "not_applicable base_url", edit: func(m map[string]any) {
+			byID(t, m, "claude")["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "not_applicable"}
+		}},
+		{name: "not_applicable api_key", edit: func(m map[string]any) {
+			byID(t, m, "claude")["gateway"].(map[string]any)["api_key"] = map[string]any{"kind": "not_applicable"}
+		}},
+		{name: "not_applicable model binding", edit: func(m map[string]any) {
+			byID(t, m, "claude")["gateway"].(map[string]any)["models"] = []any{
+				map[string]any{"role": "primary", "binding": map[string]any{"kind": "not_applicable"}}}
+		}},
+		{name: "not_applicable config_dir on an unverified entry", edit: func(m map[string]any) {
+			byID(t, m, "claude")["config_isolation"].(map[string]any)["config_dir"] = map[string]any{"kind": "not_applicable"}
+		}},
+		{name: "not_applicable disable_autoupdate on an unverified entry", edit: func(m map[string]any) {
+			byID(t, m, "claude")["config_isolation"].(map[string]any)["disable_autoupdate"] = map[string]any{"kind": "not_applicable"}
+		}},
+		{name: "config_dir value dot", edit: func(m map[string]any) {
+			byID(t, m, "claude")["config_isolation"].(map[string]any)["config_dir"] = map[string]any{"kind": "env", "name": "CLAUDE_CONFIG_DIR", "value": "."}
+		}},
+		{name: "config_dir value dotdot", edit: func(m map[string]any) {
+			byID(t, m, "claude")["config_isolation"].(map[string]any)["config_dir"] = map[string]any{"kind": "env", "name": "CLAUDE_CONFIG_DIR", "value": ".."}
+		}},
+		{name: "config_dir relative value", edit: func(m map[string]any) {
+			byID(t, m, "claude")["config_isolation"].(map[string]any)["config_dir"] = map[string]any{"kind": "env", "name": "CLAUDE_CONFIG_DIR", "value": "repo"}
+		}},
+		{name: "config_dir value with a separator", edit: func(m map[string]any) {
+			byID(t, m, "claude")["config_isolation"].(map[string]any)["config_dir"] = map[string]any{"kind": "env", "name": "CLAUDE_CONFIG_DIR", "value": "a/b"}
+		}},
 		{name: "supported with VERIFY disable_project_config", edit: func(m map[string]any) {
 			e := byID(t, supportedMapInto(t, m), "claude")
 			e["config_isolation"].(map[string]any)["disable_project_config"] = map[string]any{"kind": "VERIFY"}
@@ -253,14 +281,8 @@ func TestParseAndSchemaRefuseBadDocuments(t *testing.T) {
 			harnessAt(m, 3)["aliases"] = []any{"same"}
 		}},
 		{name: "responses wire marked supported", parseOnly: true, edit: func(m map[string]any) {
-			e := byID(t, m, "codex")
-			e["gateway"] = map[string]any{
-				"status":       "supported",
-				"base_url":     map[string]any{"kind": "env", "name": "OPENAI_BASE_URL"},
-				"api_key":      map[string]any{"kind": "env", "name": "OPENAI_API_KEY"},
-				"models":       []any{map[string]any{"role": "primary", "binding": map[string]any{"kind": "env", "name": "OPENAI_MODEL"}}},
-				"trace_header": map[string]any{"kind": "none"},
-			}
+			e := byID(t, supportedMapInto(t, m), "claude")
+			e["wire"] = "openai_responses"
 		}},
 	}
 	schema := compileSchema(t)
@@ -367,6 +389,41 @@ func TestEnvAllowlistMatchesSchemaEnums(t *testing.T) {
 		if strings.Join(got, ",") != strings.Join(want, ",") {
 			t.Errorf("%s: schema enum %v, table %v", class, got, want)
 		}
+	}
+}
+
+// not_applicable is a fact only for the project-config switch, the instruction
+// switch and the trace header, on any entry.
+func TestNotApplicableAcceptedOnlyAtItsThreePositions(t *testing.T) {
+	m := embeddedMap(t)
+	e := byID(t, m, "pi")
+	e["gateway"].(map[string]any)["trace_header"] = map[string]any{"kind": "not_applicable"}
+	e["config_isolation"].(map[string]any)["disable_project_config"] = map[string]any{"kind": "not_applicable"}
+	e["instructions"].(map[string]any)["disable"] = map[string]any{"kind": "not_applicable"}
+	data, _ := json.Marshal(m)
+	if _, err := Parse(data); err != nil {
+		t.Fatalf("not_applicable at its three positions: %v", err)
+	}
+	var generic any
+	_ = json.Unmarshal(data, &generic)
+	if err := compileSchema(t).Validate(generic); err != nil {
+		t.Fatalf("schema refuses not_applicable at its three positions: %v", err)
+	}
+}
+
+// The wire rule alone refuses this fixture: a fully bound, otherwise supported
+// entry on the responses wire.
+func TestResponsesWireCannotBeSupported(t *testing.T) {
+	m := supportedMapInto(t, embeddedMap(t))
+	data, _ := json.Marshal(m)
+	if _, err := Parse(data); err != nil {
+		t.Fatalf("control fixture must parse: %v", err)
+	}
+	byID(t, m, "claude")["wire"] = "openai_responses"
+	data, _ = json.Marshal(m)
+	_, err := Parse(data)
+	if err == nil || !strings.Contains(err.Error(), "openai_responses wire") {
+		t.Fatalf("err = %v, want the responses wire refusal", err)
 	}
 }
 

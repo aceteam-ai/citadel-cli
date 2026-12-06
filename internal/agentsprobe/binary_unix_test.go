@@ -227,3 +227,62 @@ func TestProbeBinarySkipsRelativePathEntries(t *testing.T) {
 		t.Fatalf("res=%+v executed=%q", res, *got)
 	}
 }
+
+// fakeOwners makes statOwner report the given (uid, mode) per path and a
+// root-owned 0755 entry for everything else.
+func fakeOwners(t *testing.T, owners map[string][2]uint32) {
+	t.Helper()
+	old := statOwner
+	statOwner = func(p string) (uint32, os.FileMode, error) {
+		if o, ok := owners[p]; ok {
+			return o[0], os.FileMode(o[1]), nil
+		}
+		return 0, 0o755, nil
+	}
+	t.Cleanup(func() { statOwner = old })
+}
+
+func resolvedTempFile(t *testing.T) (string, string) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "bin")
+	if err := os.WriteFile(file, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, file
+}
+
+// Each predicate of the root check refuses on its own: only one thing is wrong
+// in each case, and the control case with nothing wrong passes.
+func TestResolveForRootExecEachPredicateRefusesAlone(t *testing.T) {
+	dir, file := resolvedTempFile(t)
+	parent := filepath.Dir(dir)
+
+	fakeOwners(t, nil)
+	if got, r := resolveForRootExec(file); r != "" || got != file {
+		t.Fatalf("control: got=%q reason=%q", got, r)
+	}
+	cases := map[string]map[string][2]uint32{
+		"file owned by another uid in a private dir": {file: {1000, 0o755}},
+		"file group-writable":                        {file: {0, 0o775}},
+		"file world-writable":                        {file: {0, 0o757}},
+		"parent dir owned by another uid":            {dir: {1000, 0o755}},
+		"parent dir group-writable":                  {dir: {0, 0o775}},
+		"grandparent group-writable":                 {parent: {0, 0o775}},
+		"grandparent owned by another uid":           {parent: {1000, 0o755}},
+	}
+	for name, owners := range cases {
+		fakeOwners(t, owners)
+		if _, r := resolveForRootExec(file); r == "" {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	fakeOwners(t, nil)
+	statOwner = func(string) (uint32, os.FileMode, error) { return 0, 0, errNoOwner }
+	if _, r := resolveForRootExec(file); r == "" {
+		t.Error("a stat failure must refuse")
+	}
+}

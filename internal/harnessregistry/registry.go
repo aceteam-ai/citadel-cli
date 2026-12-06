@@ -541,6 +541,9 @@ func (b Binding) validate(id string, class envClass) error {
 	if !bindingKinds[b.Kind] {
 		return fmt.Errorf("unknown binding kind %q", b.Kind)
 	}
+	if b.Kind == NotApplicable && class != classTrace {
+		return fmt.Errorf("%s cannot be %s", class, NotApplicable)
+	}
 	switch b.Kind {
 	case BindingEnv:
 		if !envPattern.MatchString(b.Name) || b.Slot != "" {
@@ -568,6 +571,9 @@ func (s Switch) validate(id string, class envClass) error {
 	if !valuePattern.MatchString(s.Value) {
 		return errors.New("switch value has unsupported characters")
 	}
+	if s.Kind == NotApplicable && class != classProjectConfig && class != classInstructions {
+		return fmt.Errorf("%s cannot be %s", class, NotApplicable)
+	}
 	switch s.Kind {
 	case SwitchEnv:
 		if !envPattern.MatchString(s.Name) {
@@ -575,6 +581,12 @@ func (s Switch) validate(id string, class envClass) error {
 		}
 		if !envAllowed(id, class, s.Name) {
 			return fmt.Errorf("env variable %q is not an allowed %s variable for %q", s.Name, class, id)
+		}
+		// The runner supplies the config directory; data must not name one
+		// (a "." or ".." value would aim a harness at the working tree, where
+		// repository settings and hooks live).
+		if class == classConfigDir && s.Value != "" {
+			return errors.New("the config_dir switch carries no value")
 		}
 	case SwitchFlag:
 		if !flagPattern.MatchString(s.Name) || !allowedFlags[s.Name] {

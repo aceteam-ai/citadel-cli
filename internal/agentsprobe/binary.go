@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 )
 
@@ -53,7 +54,7 @@ func ProbeBinary(ctx context.Context, binary string, opts Options) (BinaryProbe,
 	if !binaryNamePattern.MatchString(binary) {
 		return BinaryProbe{}, fmt.Errorf("invalid binary name %q", binary)
 	}
-	path, err := lookPath(binary, absolutePathEnv(opts.PathEnv))
+	path, err := lookPath(binary, absolutePathEnvFor(runtime.GOOS, opts.PathEnv, os.Getenv("PATH")))
 	if err != nil {
 		return BinaryProbe{}, nil
 	}
@@ -75,17 +76,23 @@ func ProbeBinary(ctx context.Context, binary string, opts Options) (BinaryProbe,
 	return res, nil
 }
 
-// absolutePathEnv returns the PATH list the probe may search: the empty string
-// (meaning the process PATH) is expanded, and every empty or relative entry is
-// dropped, because a relative entry names a directory that depends on the
+// absolutePathEnvFor returns the PATH list the probe may search on goos. On
+// Windows the input is returned unchanged: exec.LookPath applies PATHEXT and
+// already refuses a relative match, and the override walk in lookPath cannot
+// find a Windows binary (no execute bit, no extension search). Elsewhere the
+// empty string (meaning the process PATH, processPath) is expanded and every
+// empty or relative entry is dropped, because a relative entry depends on the
 // current directory and would end the parent-directory walk of the root check
 // early. When nothing is dropped the input is returned unchanged so the lookup
 // behaves exactly as before. When every entry is dropped the result is a
 // separator-only string that matches nothing.
-func absolutePathEnv(pathEnv string) string {
+func absolutePathEnvFor(goos, pathEnv, processPath string) string {
+	if goos == "windows" {
+		return pathEnv
+	}
 	orig := pathEnv
 	if orig == "" {
-		orig = os.Getenv("PATH")
+		orig = processPath
 	}
 	var keep []string
 	dropped := false
