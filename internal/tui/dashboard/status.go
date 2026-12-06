@@ -73,6 +73,14 @@ type StatusData struct {
 	BackendConsecutiveFailures int       `json:"backendConsecutiveFailures,omitempty"`
 	BackendLastError           string    `json:"backendLastError,omitempty"`
 
+	// Mesh control session, read from the worker's marker (citadel-cli#1497).
+	// A status process's own backend can look ONLINE while the worker's
+	// control/map session is wedged, so these are marker-derived only.
+	MeshControlState           string    `json:"meshControlState"`
+	MeshControlConnected       bool      `json:"meshControlConnected"`
+	MeshControlLastCheckAt     time.Time `json:"meshControlLastCheckAt,omitempty"`
+	MeshControlLastMapUpdateAt time.Time `json:"meshControlLastMapUpdateAt,omitempty"`
+
 	// Link state is a separate local observation, never inferred from a
 	// successful heartbeat, mesh connection, or stored credential.
 	DeviceLinkState  string `json:"deviceLinkState,omitempty"`

@@ -31,6 +31,8 @@ type fakeBackend struct {
 	whoisErr error
 
 	closed      bool
+	redialed    int
+	redialErr   error
 	reauthedKey string
 	reauthErr   error
 }
@@ -101,6 +103,11 @@ func (f *fakeBackend) WhoIs(context.Context, string) (*apitype.WhoIsResponse, er
 		return nil, errors.New("not implemented")
 	}
 	return f.whois, f.whoisErr
+}
+
+func (f *fakeBackend) Redial(context.Context) error {
+	f.redialed++
+	return f.redialErr
 }
 
 func (f *fakeBackend) Reauth(_ context.Context, authKey string) error {
@@ -384,5 +391,25 @@ func TestDisconnectClosesBackend(t *testing.T) {
 	}
 	if s.backend != nil {
 		t.Error("backend reference survived Disconnect")
+	}
+}
+
+func TestRedial(t *testing.T) {
+	fake := &fakeBackend{}
+	server := serverWith(fake)
+	if err := server.Redial(context.Background()); err != nil {
+		t.Fatalf("Redial: %v", err)
+	}
+	if fake.redialed != 1 {
+		t.Fatalf("backend redials = %d, want 1", fake.redialed)
+	}
+
+	fake.redialErr = errors.New("fixture control unavailable")
+	if err := server.Redial(context.Background()); !errors.Is(err, fake.redialErr) {
+		t.Fatalf("Redial error = %v, want fixture error", err)
+	}
+
+	if err := (&NetworkServer{}).Redial(context.Background()); err == nil {
+		t.Fatal("Redial without a backend succeeded")
 	}
 }
