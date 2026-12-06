@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -104,6 +105,8 @@ type workspace struct {
 	work   string
 	base   string
 	bundle string
+	// diffCleanupFailed is set when the directory diff created could not be removed.
+	diffCleanupFailed bool
 }
 
 // prepareWorkspace builds the checkout from a bundle at the base commit. The
@@ -206,14 +209,29 @@ func prepareWorkspace(ctx context.Context, g gitTool, root, bundle, base string,
 //     conversion or an ident rewrite, and config comes only from the fresh
 //     repository, which defines no filter, textconv or external diff.
 //
+// This holds against the contained process tree, which is dead and swept before
+// diff runs. It does NOT hold against a same-user process that survived the kill
+// (one a user service, a terminal multiplexer or the scheduler started for the
+// harness): the fresh directory is owned by the same uid, so such a process can
+// list it, write into the repository between init and add, and change the
+// checkout during the snapshot, and the runner's own git would then run what it
+// planted. Until the harness runs as a different uid (#2207), the runner-owned
+// 0700 directory is out of its reach only in the sense of being unknown, not
+// unreachable; after #2207 the boundary holds unconditionally.
+//
 // maxPatch bounds the returned diff; a larger one reports tooBig. The returned
 // findings are things the snapshot refused to copy.
 func (w *workspace) diff(ctx context.Context, parent string, maxPatch, maxSnapshot int64) (diff []byte, files []ChangedFile, tooBig bool, findings []GateFinding, err error) {
+	if err := checkBundle(w.bundle); err != nil {
+		return nil, nil, false, nil, err
+	}
 	dir, err := os.MkdirTemp(parent, "lane-diff-")
 	if err != nil {
 		return nil, nil, false, nil, err
 	}
-	defer removeAll(dir)
+	// The fresh directory holds a copy of the checkout; failing to remove it is
+	// recorded like a failed run directory removal.
+	defer func() { w.diffCleanupFailed = removeAll(dir) != nil }()
 	home := filepath.Join(dir, "home")
 	snap := filepath.Join(dir, "snap")
 	repo := filepath.Join(dir, "repo")
@@ -241,7 +259,7 @@ func (w *workspace) diff(ctx context.Context, parent string, maxPatch, maxSnapsh
 	if err != nil {
 		return nil, nil, false, nil, err
 	}
-	findings, err = snapshotTree(w.work, snap, maxSnapshot)
+	findings, err = snapshotTree(ctx, w.work, snap, maxSnapshot)
 	if err != nil {
 		return nil, nil, false, nil, err
 	}
@@ -282,7 +300,7 @@ func (w *workspace) diff(ctx context.Context, parent string, maxPatch, maxSnapsh
 // top, and refuses (with a finding, not a copy) a nested .git, a device, socket
 // or pipe, and anything it cannot read. Symbolic links are recreated as links,
 // never followed. The total size is bounded.
-func snapshotTree(src, dst string, maxBytes int64) ([]GateFinding, error) {
+func snapshotTree(ctx context.Context, src, dst string, maxBytes int64) ([]GateFinding, error) {
 	root, err := os.OpenRoot(src)
 	if err != nil {
 		return nil, err
@@ -292,6 +310,9 @@ func snapshotTree(src, dst string, maxBytes int64) ([]GateFinding, error) {
 	var total int64
 	note := func(kind GateKind, rel string) { findings = append(findings, GateFinding{Kind: kind, Path: rel}) }
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if rel == "." {
 			return walkErr
 		}
@@ -310,7 +331,9 @@ func snapshotTree(src, dst string, maxBytes int64) ([]GateFinding, error) {
 			}
 			return nil
 		}
-		if name == ".git" {
+		// Any case variant of .git (a case-insensitive file system treats it as
+		// the repository directory) is refused rather than copied.
+		if strings.EqualFold(name, ".git") {
 			note(GateSpecialFile, rel)
 			if d.IsDir() {
 				return fs.SkipDir
@@ -329,7 +352,9 @@ func snapshotTree(src, dst string, maxBytes int64) ([]GateFinding, error) {
 			}
 			return os.Symlink(link, target)
 		case d.Type().IsRegular():
-			f, err := root.Open(rel)
+			// O_NONBLOCK, so a file swapped for a pipe after the walk cannot hang
+			// the runner; the type is checked on the opened descriptor.
+			f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				note(GateInvalidPath, rel)
 				return nil
@@ -337,6 +362,12 @@ func snapshotTree(src, dst string, maxBytes int64) ([]GateFinding, error) {
 			defer f.Close()
 			info, err := f.Stat()
 			if err != nil || !info.Mode().IsRegular() {
+				note(GateSpecialFile, rel)
+				return nil
+			}
+			// A file with other hard links may be the same inode as something
+			// outside the checkout; it is refused, not copied.
+			if linkCount(info) > 1 {
 				note(GateSpecialFile, rel)
 				return nil
 			}
@@ -479,4 +510,23 @@ func removeAll(root string) error {
 		return nil
 	})
 	return os.RemoveAll(root)
+}
+
+// checkBundle requires the bundle to be a regular file (not a link or a
+// directory) owned by this user or root and not writable by group or others. It
+// runs when the task is checked and again just before the patch is computed.
+func checkBundle(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o022 != 0 || !trustedOwner(st) {
+		return errors.New("bundle is not a private regular file")
+	}
+	return nil
+}
+
+// checkGitSupport confirms that git accepts the attribute source option the
+// patch computation depends on, so an older git is refused before anything runs.
+func checkGitSupport(ctx context.Context, bin string) error {
+	g := gitTool{bin: bin, home: os.TempDir()}
+	_, _, err := g.run(ctx, os.TempDir(), nil, 1<<10, "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904", "version")
+	return err
 }

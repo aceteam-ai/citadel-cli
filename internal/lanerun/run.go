@@ -153,6 +153,9 @@ func Run(ctx context.Context, d Deps, p Profile, t Task) (*Result, error) {
 	if gitBin == "" || !filepath.IsAbs(gitBin) {
 		return nil, refuse(ReasonBinaryUnavailable, "git was not found")
 	}
+	if err := checkGitSupport(ctx, gitBin); err != nil {
+		return nil, refuse(ReasonBinaryUnavailable, "git does not support the attribute source option")
+	}
 	launcher := d.Launcher
 	if launcher == nil {
 		l, err := NewLauncher()
@@ -221,9 +224,8 @@ func checkTask(t Task) *Refusal {
 	if !filepath.IsAbs(t.Bundle) {
 		return refuse(ReasonTaskInvalid, "bundle path must be absolute")
 	}
-	st, err := os.Lstat(t.Bundle)
-	if err != nil || !st.Mode().IsRegular() {
-		return refuse(ReasonTaskInvalid, "bundle is not a regular file")
+	if err := checkBundle(t.Bundle); err != nil {
+		return refuse(ReasonTaskInvalid, "bundle is not a private regular file")
 	}
 	return nil
 }
@@ -255,12 +257,14 @@ type runner struct {
 	exit       *Exit
 	progress   *bool
 	timedOut   bool
+	// diffCleanupFailed: the directory holding the diff copy could not be removed.
+	diffCleanupFailed bool
 }
 
 func (r *runner) finalize(o Outcome) (*Result, error) {
 	// The per-run directory goes first, and a failure to remove it is recorded
 	// and makes the run unpublishable: it may still hold harness material.
-	cleanupFailed := removeAll(r.root) != nil
+	cleanupFailed := removeAll(r.root) != nil || r.diffCleanupFailed
 	rec := RunRecord{
 		SchemaVersion: RunSchemaVersion, RunID: r.runID, Profile: r.p.Name, ProfileDigest: r.p.Digest(),
 		Harness: r.p.Harness, Model: r.p.Model, BaseCommit: r.t.Base,
@@ -456,6 +460,7 @@ func (r *runner) collect(ctx context.Context, ws *workspace, sess GatewaySession
 
 	gctx := context.WithoutCancel(ctx)
 	diff, files, tooBig, snapFindings, err := ws.diff(gctx, r.d.WorkRoot, r.p.Caps.MaxPatchBytes, r.p.Caps.MaxWorktreeBytes)
+	r.diffCleanupFailed = ws.diffCleanupFailed
 	if errors.Is(err, errCheckoutLarge) {
 		// The run directory outgrew its cap; the snapshot refuses to copy it. The
 		// run is recorded without a patch and the cap outcome decides.

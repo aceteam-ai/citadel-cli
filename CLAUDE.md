@@ -1231,8 +1231,11 @@ template-bound entry is refused until a renderer exists.
 owns the patch boundary: after the kill sweep it creates a fresh directory
 (repository without templates, index, empty home, and a copy of the checkout made
 by `snapshotTree` through `os.Root`) and runs git there with the attributes read
-from the empty tree, so nothing the harness could write except plain file
-contents reaches a git the runner starts. `treeProcess.Kill` (Linux only; other
+from the empty tree, so nothing the contained harness tree could write except
+plain file contents reaches a git the runner starts. That holds only while no
+same-user process survived the kill (one started through a user service or
+multiplexer can write into the fresh directory), which is what #2207's separate
+uid fixes. `treeProcess.Kill` (Linux only; other
 platforms refuse) kills by process tree under child-subreaper, so a setsid or
 double-forked descendant dies too; it does not reach a process started by a
 service outside the tree, and it kills every descendant that was not already a

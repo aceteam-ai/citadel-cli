@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -169,6 +170,9 @@ func newFixture(t *testing.T) *fixture {
 	f.future = gitIn(t, f.repo, "rev-parse", "HEAD")
 	f.bundle = filepath.Join(root, "repo.bundle")
 	gitIn(t, f.repo, "bundle", "create", f.bundle, "--all")
+	if err := os.Chmod(f.bundle, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	f.gateway = &fakeGateway{sess: &fakeSession{
 		ep:       Endpoint{BaseURL: "http://127.0.0.1:4010", HarnessKey: "standin-key-0000"},
@@ -399,6 +403,7 @@ func TestRunRefusals(t *testing.T) {
 		"bad base":                         {func(f *fixture, tk *Task) { tk.Base = "HEAD" }, ReasonTaskInvalid},
 		"relative bundle":                  {func(f *fixture, tk *Task) { tk.Bundle = "repo.bundle" }, ReasonTaskInvalid},
 		"missing bundle":                   {func(f *fixture, tk *Task) { tk.Bundle = filepath.Join(f.dumps, "none") }, ReasonTaskInvalid},
+		"group-writable bundle":            {func(f *fixture, tk *Task) { _ = os.Chmod(tk.Bundle, 0o664) }, ReasonTaskInvalid},
 		"empty task":                       {func(f *fixture, tk *Task) { tk.Text = "" }, ReasonTaskInvalid},
 		"invalid profile":                  {func(f *fixture, _ *Task) { f.profile.Caps.MaxWallSeconds = 0 }, ReasonProfileInvalid},
 		"unknown harness":                  {func(f *fixture, _ *Task) { f.profile.Harness = "nope" }, ReasonHarnessUnknown},
@@ -761,35 +766,50 @@ func markerProgram(t *testing.T, f *fixture) (program, marker string) {
 }
 
 // plantGitTraps is a harness body that plants, everywhere the run directory
-// makes reachable, repository metadata that would run the marker program if any
-// git the runner started took it into account: a common dir with a filter
-// definition, a filter in the checkout's own config, an attributes file that
-// assigns the filter to every path, hooks, a nested repository, and a
-// repository-shaped directory beside the checkout.
+// makes reachable, repository metadata that would run the marker program or hide
+// the change if any git the runner started took it into account: a common dir
+// with a filter definition and an info/attributes file (in the checkout's own
+// .git, where the runner must never look), a replace ref that makes the base
+// already contain the change, a filter in the checkout's own config, attributes
+// files, hooks, a nested repository, and repository-shaped directories beside
+// the checkout. The script stops at the first failed write, so a trap that could
+// not be planted fails the test instead of silently weakening it.
 func plantGitTraps(program string) string {
 	return `
+set -e
 RUNROOT="$HOME/.."
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.test GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.test
+echo 'package pkg // real change' > pkg/real.go
+# A replace ref: the base is replaced by a commit that already has the change.
+git add pkg/real.go
+TREE=$(git write-tree)
+BASE=$(git rev-parse HEAD)
+NEW=$(git commit-tree "$TREE" -m replaced)
+git update-ref "refs/replace/$BASE" "$NEW"
+git reset -q
+# Common dirs: one with a filter definition and attributes, planted in the
+# checkout's own .git and in every repository-shaped place next to the checkout.
 EVIL="$DUMPS/evil-common"
-mkdir -p "$EVIL"
+mkdir -p "$EVIL/info" "$DUMPS/hooks"
+printf '* filter=x\n' > "$EVIL/info/attributes"
 printf '[filter "x"]\n\tclean = ` + program + `\n\tsmudge = ` + program + `\n[core]\n\tfsmonitor = ` + program + `\n\thooksPath = ` + "$DUMPS" + `/hooks\n' > "$EVIL/config"
-mkdir -p "$DUMPS/hooks"
-if [ -d "$RUNROOT/trusted/.git/objects" ]; then
-  ln -s "$RUNROOT/trusted/.git/objects" "$EVIL/objects"
-  mkdir -p "$EVIL/refs"; cp -R "$RUNROOT/trusted/.git/refs/." "$EVIL/refs/"
-fi
+ln -s "$PWD/.git/objects" "$EVIL/objects"
+mkdir -p "$EVIL/refs"; cp -R .git/refs/. "$EVIL/refs/"
 for h in pre-commit post-index-change reference-transaction pre-auto-gc; do cp ` + program + ` "$DUMPS/hooks/$h"; done
-for d in trusted/.git trusted.git githome .git-trap; do
-  mkdir -p "$RUNROOT/$d"
-  printf '%s\n' "$EVIL" > "$RUNROOT/$d/commondir"
-  cp "$EVIL/config" "$RUNROOT/$d/config"
-  mkdir -p "$RUNROOT/$d/hooks"; cp ` + program + ` "$RUNROOT/$d/hooks/post-index-change"
-done
-printf '* filter=x\n' > .gitattributes
+mkdir -p .git/info .git/hooks
 printf '* filter=x\n' >> .git/info/attributes
 cat "$EVIL/config" >> .git/config
 cp ` + program + ` .git/hooks/post-index-change
-mkdir -p sub/inner && (cd sub/inner && git init -q . 2>/dev/null; cat "$EVIL/config" >> .git/config)
-echo 'package pkg // real change' > pkg/real.go
+printf '%s\n' "$EVIL" > .git/commondir
+for d in trusted/.git trusted.git githome .git-trap; do
+  mkdir -p "$RUNROOT/$d/hooks"
+  printf '%s\n' "$EVIL" > "$RUNROOT/$d/commondir"
+  cp "$EVIL/config" "$RUNROOT/$d/config"
+  cp ` + program + ` "$RUNROOT/$d/hooks/post-index-change"
+done
+printf '* filter=x\n' > .gitattributes
+mkdir -p sub/inner
+(cd sub/inner && git init -q . && cat "$EVIL/config" >> .git/config)
 printf 'r\n' > .lane/REPORT.md
 `
 }
@@ -799,6 +819,9 @@ func TestRunNeverLetsHarnessWritableGitStateRunCode(t *testing.T) {
 	program, marker := markerProgram(t, f)
 	f.harness(plantGitTraps(program))
 	res := f.mustRun()
+	if res.Record.Exit == nil || res.Record.Exit.Code != 0 {
+		t.Fatalf("a trap could not be planted, so the test proves nothing: exit %+v", res.Record.Exit)
+	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("a program named by harness-written git metadata ran in the runner")
 	}
@@ -812,6 +835,30 @@ func TestRunNeverLetsHarnessWritableGitStateRunCode(t *testing.T) {
 	// The attributes file and the nested repository are changes the gate refuses.
 	if res.Record.Outcome != OutcomeGateRefused {
 		t.Fatalf("outcome %s gate %+v", res.Record.Outcome, res.Record.Gate)
+	}
+}
+
+func TestRunPatchIgnoresAReplaceRefInTheCheckout(t *testing.T) {
+	f := newFixture(t)
+	f.harness(`
+set -e
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.test GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.test
+echo 'package pkg // real change' > pkg/real.go
+git add pkg/real.go
+TREE=$(git write-tree)
+BASE=$(git rev-parse HEAD)
+NEW=$(git commit-tree "$TREE" -m replaced)
+git update-ref "refs/replace/$BASE" "$NEW"
+git reset -q
+printf 'r\n' > .lane/REPORT.md
+`)
+	res := f.mustRun()
+	if res.Record.Exit == nil || res.Record.Exit.Code != 0 {
+		t.Fatalf("the replace ref could not be planted: %+v", res.Record.Exit)
+	}
+	patch, _ := os.ReadFile(filepath.Join(res.OutboxDir, OutboxPatch))
+	if !strings.Contains(string(patch), "real change") || res.Record.Outcome != OutcomeSuccess {
+		t.Fatalf("a replace ref hid the change: outcome %s patch %q", res.Record.Outcome, patch)
 	}
 }
 
@@ -1026,5 +1073,104 @@ func TestDescendantsErrorsWhenTheProcessTableCannotBeRead(t *testing.T) {
 	defer func() { procDir = old }()
 	if _, err := descendants(os.Getpid(), nil); err == nil {
 		t.Fatal("an unreadable process table looked like an empty one")
+	}
+}
+
+func TestRunRefusesAHardLinkedFileAndACaseVariantOfDotGit(t *testing.T) {
+	f := newFixture(t)
+	f.harness(`
+ln README.md pkg/linked.txt
+mkdir -p pkg/.GIT && echo x > pkg/.GIT/config
+printf 'r\n' > .lane/REPORT.md
+`)
+	res := f.mustRun()
+	if res.Record.Outcome != OutcomeGateRefused {
+		t.Fatalf("outcome %s gate %+v", res.Record.Outcome, res.Record.Gate)
+	}
+	var link, variant bool
+	for _, g := range res.Record.Gate {
+		if g.Kind == GateSpecialFile && strings.HasSuffix(g.Path, "linked.txt") {
+			link = true
+		}
+		if g.Kind == GateSpecialFile && strings.HasSuffix(g.Path, ".GIT") {
+			variant = true
+		}
+	}
+	if !link || !variant {
+		t.Fatalf("findings %+v", res.Record.Gate)
+	}
+}
+
+func TestSnapshotTreeStopsOnACancelledContext(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "a"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := snapshotTree(ctx, src, dst, 1<<20); err == nil {
+		t.Fatal("a cancelled snapshot completed")
+	}
+}
+
+func TestSnapshotTreeRefusesAPipeWithoutBlocking(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(src, "pipe"), 0o644); err != nil {
+		t.Skip("cannot make a pipe")
+	}
+	done := make(chan []GateFinding, 1)
+	go func() {
+		fs, _ := snapshotTree(context.Background(), src, dst, 1<<20)
+		done <- fs
+	}()
+	select {
+	case fs := <-done:
+		if len(fs) != 1 || fs[0].Kind != GateSpecialFile {
+			t.Fatalf("findings %+v", fs)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the snapshot blocked on a pipe")
+	}
+}
+
+func TestDescendantsExemptionNeedsTheStartTimeToMatch(t *testing.T) {
+	other := exec.Command("sleep", "300")
+	if err := other.Start(); err != nil {
+		t.Skip("cannot start a sleep child")
+	}
+	defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
+	all, err := descendants(os.Getpid(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, ok := all[other.Process.Pid]
+	if !ok || info.start == "" {
+		t.Fatalf("child not found with a start time: %+v", all)
+	}
+	// Other tests leave reparented zombies behind in this process; only the
+	// pid under test matters.
+	if got, _ := descendants(os.Getpid(), map[int]string{other.Process.Pid: info.start}); got[other.Process.Pid] != (procInfo{}) {
+		t.Fatal("a matching exemption did not skip the child")
+	}
+	if got, _ := descendants(os.Getpid(), map[int]string{other.Process.Pid: "1"}); got[other.Process.Pid].start == "" {
+		t.Fatal("a reused pid (different start time) was spared")
+	}
+}
+
+func TestCheckGitSupportRefusesAGitWithoutTheAttributeSourceOption(t *testing.T) {
+	old := filepath.Join(t.TempDir(), "git")
+	sh, _ := exec.LookPath("sh")
+	if err := os.WriteFile(old, []byte("#!"+sh+"\nfor a in \"$@\"; do case \"$a\" in --attr-source*) echo 'unknown option' >&2; exit 129;; esac; done\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkGitSupport(context.Background(), old); err == nil {
+		t.Fatal("a git without --attr-source was accepted")
+	}
+	real, err := exec.LookPath("git")
+	if err != nil {
+		skipOrFail(t, "git is not installed")
+	}
+	if err := checkGitSupport(context.Background(), real); err != nil {
+		t.Fatalf("the installed git was refused: %v", err)
 	}
 }

@@ -74,7 +74,10 @@ func (treeLauncher) Start(s Spec) (Process, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.exempt = existing
+	p.exempt = make(map[int]string, len(existing))
+	for pid, info := range existing {
+		p.exempt[pid] = info.start
+	}
 	var writers []*os.File
 	closeAll := func() {
 		for _, f := range append(writers, p.readers...) {
@@ -120,7 +123,7 @@ type treeProcess struct {
 	cmd     *exec.Cmd
 	mu      sync.Mutex
 	done    bool
-	exempt  map[int]bool // pre-existing children of this process, left alone
+	exempt  map[int]string // pre-existing children (pid to start time), left alone
 	readers []*os.File
 	copiers sync.WaitGroup
 	drained sync.Once
@@ -169,9 +172,13 @@ func (p *treeProcess) Kill() error {
 	leader := p.cmd.Process.Pid
 	var stopped map[int]bool
 	for pass := 0; pass < 32; pass++ {
-		now, err := descendants(self, p.exempt)
+		found, err := descendants(self, p.exempt)
 		if err != nil {
 			return err
+		}
+		now := make(map[int]bool, len(found))
+		for pid := range found {
+			now[pid] = true
 		}
 		fresh := false
 		for pid := range now {
@@ -206,8 +213,8 @@ func (p *treeProcess) Kill() error {
 			return nil
 		}
 		allZombie := true
-		for pid, zombie := range live {
-			if zombie {
+		for pid, info := range live {
+			if info.zombie {
 				if pid != leader {
 					var ws syscall.WaitStatus
 					_, _ = syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
@@ -232,20 +239,26 @@ func (p *treeProcess) leaderGone() bool {
 	return p.done
 }
 
-// descendants returns every process below root in the process table, mapped to
-// whether it is a zombie. root itself is excluded, and so are the processes in
-// skip and everything below them. An unreadable process table is an error:
+// procInfo is what descendants records about a process.
+type procInfo struct {
+	zombie bool
+	start  string // start time in clock ticks since boot, from /proc/<pid>/stat
+}
+
+// descendants returns every process below root in the process table. root
+// itself is excluded, and so are the processes in skip (matched by pid and start
+// time, so a reused pid is not spared) and everything below them. An unreadable process table is an error:
 // "found nothing" must never be confused with "could not look".
-func descendants(root int, skip map[int]bool) (map[int]bool, error) {
+func descendants(root int, skip map[int]string) (map[int]procInfo, error) {
 	entries, err := os.ReadDir(procDir)
 	if err != nil {
 		return nil, err
 	}
-	type info struct {
-		ppid   int
-		zombie bool
+	type entry struct {
+		ppid int
+		procInfo
 	}
-	table := map[int]info{}
+	table := map[int]entry{}
 	children := map[int][]int{}
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
@@ -264,17 +277,17 @@ func descendants(root int, skip map[int]bool) (map[int]bool, error) {
 			continue
 		}
 		f := strings.Fields(s[i+1:])
-		if len(f) < 2 {
+		if len(f) < 20 {
 			continue
 		}
 		ppid, err := strconv.Atoi(f[1])
 		if err != nil {
 			continue
 		}
-		table[pid] = info{ppid: ppid, zombie: f[0] == "Z"}
+		table[pid] = entry{ppid: ppid, procInfo: procInfo{zombie: f[0] == "Z", start: f[19]}}
 		children[ppid] = append(children[ppid], pid)
 	}
-	out := map[int]bool{}
+	out := map[int]procInfo{}
 	queue := []int{root}
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -283,10 +296,10 @@ func descendants(root int, skip map[int]bool) (map[int]bool, error) {
 			if _, seen := out[c]; seen {
 				continue
 			}
-			if _, skipped := skip[c]; skipped {
+			if start, skipped := skip[c]; skipped && start == table[c].start {
 				continue
 			}
-			out[c] = table[c].zombie
+			out[c] = table[c].procInfo
 			queue = append(queue, c)
 		}
 	}

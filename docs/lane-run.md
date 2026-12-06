@@ -71,8 +71,18 @@ target selection rule. A profile can name a row and nothing else about commands.
    the empty tree, so no `.gitattributes` can select a filter or rewrite
    content, and config comes only from the new repository. The result is
    protected from the harness's repository metadata, objects, index, config,
-   commondir, hooks, attributes and home, because none of them is read. The
-   output gate then runs over added lines and REPORT.md, and the outcome is
+   commondir, hooks, attributes and home, because none of them is read.
+   This holds against the contained process tree, which is dead before the
+   patch is computed. It holds only if no same-user process survived the kill:
+   a process started through a user service, a terminal multiplexer or the
+   scheduler is not in the tree, runs as the same uid, can list and write into
+   the fresh directory between the repository's creation and the add, and can
+   change the checkout during the copy, and the runner's own git would then
+   run what it planted. Until #2207 gives the harness a separate uid, the
+   boundary is a defence against the tree, not against that process; after
+   #2207 the runner-owned 0700 directory is out of the harness's reach and the
+   boundary holds.
+   The output gate then runs over added lines and REPORT.md, and the outcome is
    classified: runner exit and timers first, registry signals second, gateway
    receipts third, then the gate, then the content. Content with no gateway
    receipt at all is `receipts_unavailable`, not publishable.
@@ -104,6 +114,11 @@ The harness runs as the runner's own OS user. Until the identity separation of
 - rewrite `lane-profiles.yaml` to weaken protected paths and caps for later
   runs;
 - read the bundle, including commits after the base;
+- change the patch or run code through the runner's own git by writing into the
+  fresh directory the patch is computed in, if a process it started survives the
+  kill (see step 7);
+- hard-link a file from outside the checkout into it (refused as a finding when
+  the link count is above one, but only on files the snapshot sees);
 - read and tamper with earlier outboxes, and create its own outbox directory
   early (it knows its run id from its environment). The runner replaces such a
   directory, but an outbox directory is not an authority: only the runner's own
