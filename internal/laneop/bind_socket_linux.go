@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -121,10 +122,14 @@ func (h *peerHold) close() {
 	}
 }
 
+// pidfdSignal probes the pidfd. Tests replace it to prove that a closed hold
+// never attempts a syscall on a descriptor number that may have been reused.
+var pidfdSignal = unix.PidfdSendSignal
+
 // peerAlive is true only while the exact process behind the pidfd still runs.
 // A missing pidfd is never treated as alive, and a zombie no longer counts.
 func peerAlive(pidfd, pid int) bool {
-	if pidfd < 0 || unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
+	if pidfd < 0 || pidfdSignal(pidfd, 0, nil, 0) != nil {
 		return false
 	}
 	state, ok := procStateAt(pid)
@@ -191,6 +196,7 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	seats := make(chan struct{}, MaxBindTickets)
+	retrying := false
 	for {
 		conn, acceptErr := listener.AcceptUnix()
 		if acceptErr != nil {
@@ -199,6 +205,12 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 			}
 			if transientAccept(acceptErr) {
 				// Descriptor or memory pressure ends on its own; keep serving.
+				// Log once per streak so a persistent condition stays visible
+				// without flooding the log every 100 ms.
+				if !retrying {
+					retrying = true
+					acceptLogf("lane bind: transient accept error, retrying: %v", acceptErr)
+				}
 				select {
 				case <-ctx.Done():
 					return nil
@@ -208,6 +220,7 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 			}
 			return ErrBindTicket
 		}
+		retrying = false
 		select {
 		case seats <- struct{}{}:
 			go func() {
@@ -219,6 +232,10 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 		}
 	}
 }
+
+// acceptLogf reports a transient accept failure once per streak. Tests may
+// replace it to observe the log call.
+var acceptLogf = log.Printf
 
 func transientAccept(err error) bool {
 	for _, errno := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM, syscall.ECONNABORTED, syscall.EINTR} {

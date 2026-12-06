@@ -15,15 +15,20 @@ ancestry, the installed harness executable, the tmux pane and server, and the
 lane label from the pane root's environment. A readable harness environment
 must carry the same label. The harness may be a descendant of the pane root or
 the pane root itself (a pane started directly with the harness, or a wrapper
-that exec'd it). Two harnesses between the peer and the pane root are refused.
+that exec'd it). A pinned native harness whose direct parent is a pinned script
+wrapper of the same kind counts as one harness (any third harness in the chain
+is still refused).
 
 Linux Yama `ptrace_scope` must exist and be between 1 and 3. A missing file or
 a value of 0 refuses binding.
 
 The worker holds the socket peer's pidfd (`SO_PEERPIDFD`, Linux 6.5 or newer)
 for the life of the ticket. It refuses to issue a ticket if that process has
-exited, even if its socket is still held open by a child, and the pidfd is
-closed when the ticket is consumed, expires, or its connection ends. A kernel
+exited, even if its socket is still held open by a child. The pidfd is closed
+when the ticket is consumed or its connection ends. An expired ticket's pidfd
+usually closes at about expiry, when the connection's read deadline (set to the
+ticket lifetime) ends the connection. It also closes at the next issue sweep or
+when a consume attempt rejects the ticket, if either comes first. A kernel
 without `SO_PEERPIDFD` cannot tie a process ID to the connection, so binding is
 refused on it and `citadel lane bind` says so. The worker keeps a random ticket
 in memory for 60 seconds. The hook keeps its socket connection open while it
@@ -59,4 +64,6 @@ protection against taking over a lane rests on the backend grant and lease, and
 on the incumbent fields the backend sends with verify (`NewIncumbentDead`
 accepts a replacement only when the previous harness is definitively gone).
 The same user can also fill the 64 ticket seats for 60 seconds at a time and
-delay other lanes' binds.
+delay other lanes' binds. A per-peer seat cap would not add protection: any
+process running as that user can open more connections, so the limit is on the
+user, not on a peer identity.
