@@ -7,13 +7,20 @@
 # TWO deliberate differences from llamacpp.yml, and ONLY these two (pinned by
 # TestDarwinComposeVariantsOnlyDropGPU in services/darwin_variants_test.go):
 #
-#  1. image: `ghcr.io/ggml-org/llama.cpp:server` (the CPU server build) instead
-#     of `:server-cuda`. The CUDA image needs the nvidia container runtime,
-#     which Docker Desktop for macOS does not provide; the plain `:server` tag is
-#     multi-arch and ships a native linux/arm64 manifest, so it runs natively on
+#  1. image: `ghcr.io/ggml-org/llama.cpp:server-b13004` (the CPU server build,
+#     pinned by digest, see below) instead of `:server-cuda-b13004`. The CUDA
+#     image needs the nvidia container runtime, which Docker Desktop for macOS
+#     does not provide; the plain `server` tags are multi-arch and ship a native
+#     linux/arm64 manifest, so the image runs natively on
 #     Apple Silicon rather than under emulation. The server binary, its CLI
 #     flags, and the /models mount are identical between the two tags, so the
 #     command/ports/volumes below are unchanged.
+#
+#     The image is pinned by digest (citadel-cli#2202) at the same upstream
+#     build as the CUDA file: the multi-arch index (linux/amd64, linux/arm64,
+#     linux/s390x) for build b13004 (llama.cpp a105b1924, published
+#     2026-12-05), which contains the Qwen4 architecture (merged upstream
+#     2026-12-03). Bump both files together; see docs/llamacpp-image-pin.md.
 #
 #  2. the mandatory `deploy.resources.reservations.devices: [{driver: nvidia,
 #     ...}]` block is dropped. macOS exposes no GPU to Linux containers, so that
@@ -24,7 +31,7 @@
 # All bind/port/model comments in llamacpp.yml apply verbatim; see that file.
 services:
   llamacpp:
-    image: ghcr.io/ggml-org/llama.cpp:server
+    image: ghcr.io/ggml-org/llama.cpp:server-b13004@sha256:6b0fd6310fcc703a1a28159848a4c34f4342b739c0bbe3d6ad681ed9b561faca
     container_name: citadel-llamacpp
     ports:
       - "${CITADEL_LLAMACPP_BIND:-127.0.0.1}:${CITADEL_LLAMACPP_HOST_PORT}:8080"

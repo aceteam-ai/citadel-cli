@@ -92,6 +92,11 @@ var KnownComposeHashes = map[string]map[string]bool{
 		// ${CITADEL_LLAMACPP_EXTRA_ARGS:-} (CUDA template, then CPU variant).
 		"52f28350072b40e8f945961ce30cc64143a494880aded9d38a72d47b5b80a240": true,
 		"82c7e082ff1276a1a70cdc10b8558eae23516acf972997f8fc30506bb30acfa5": true,
+		// aceteam-ai/citadel-cli#2202: engine image pinned by digest (CUDA
+		// template, then CPU variant). The two hashes above stay known so an
+		// unedited template from the previous release is refreshed in place.
+		"d4f6f3ef9ba8b04c6e9d54d4dcaf93173e35a27cde8c79439ad44bbc0ef479cb": true,
+		"1bc2b6190ae85cf4731f5b347902bf96c2954426a50d67ac52a49a91e9c5a89a": true,
 	},
 	"sglang": {
 		"2531d9e78484785543f196082ce38e46ef21dd1d6cd380b69665c331bc21acfb": true,
