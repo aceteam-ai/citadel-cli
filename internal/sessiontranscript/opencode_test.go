@@ -818,3 +818,148 @@ func TestOpencodeBusyHelperRetriesOnlyBusy(t *testing.T) {
 	}
 	var _ sql.Scanner
 }
+
+// bigMessage inserts an assistant message whose parts are each under the part
+// cap but together over a small read budget.
+func bigMessage(f *ocFix, ord int, created int64, parts, partBytes int) {
+	id := fmt.Sprintf("msg_%08d", ord)
+	f.message(id, created, ocMsgJSON("assistant", true))
+	for i := 0; i < parts; i++ {
+		f.part(id, fmt.Sprintf("prt_%08d_%d", ord, i), `{"type":"text","text":"`+strings.Repeat("b", partBytes)+`"}`)
+	}
+}
+
+// overBudget is a session with a message bigger than the whole read budget,
+// with older and newer messages around it.
+func overBudget(t *testing.T, budget int64) *Reader {
+	f := newOcFix(t)
+	f.turn(1, 1000, "user", "first")
+	bigMessage(f, 2, 2000, 3, 3<<20)
+	f.turn(3, 3000, "user", "third")
+	f.turn(4, 4000, "user", "fourth")
+	r := f.reader()
+	if err := r.SetReadBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+var overBudgets = map[string]int64{"8 MiB job budget": 8 << 20, "smallest budget": MinReadBudget}
+
+// A message larger than the whole read budget must not stop paging: the first
+// row of a walk is always returned, so a cursor always advances.
+func TestOpencodeBeforePagesPastAMessageOverTheBudget(t *testing.T) {
+	for name, budget := range overBudgets {
+		t.Run(name, func(t *testing.T) {
+			r := overBudget(t, budget)
+			// The newest page stops before the big message (it is not the
+			// first row of its walk), and the next page returns it and goes on.
+			tail, err := r.Tail(ctxBG)
+			if err != nil || fmt.Sprint(texts(tail)) != "[third fourth]" || tail.Older == "" || !tail.Bounded {
+				t.Fatalf("tail: %v %+v", err, tail)
+			}
+			var got []string
+			cur := tail.Older
+			for i := 0; cur != ""; i++ {
+				if i > 5 {
+					t.Fatal("Before did not terminate")
+				}
+				p, err := r.Before(ctxBG, cur)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if p.Older == cur {
+					t.Fatalf("cursor did not move: %q", cur)
+				}
+				if len(p.Turns) == 0 && p.Older == "" && !p.StartReached {
+					t.Fatalf("Before stopped short of the start: %+v", p)
+				}
+				if i == 0 && !(p.Bounded && p.Truncated) {
+					t.Fatalf("first page not marked: %+v", p)
+				}
+				got = append(ids(p), got...)
+				cur = p.Older
+			}
+			if !strings.Contains(strings.Join(got, ","), "msg_00000001") {
+				t.Fatalf("never reached the oldest message: %v", got)
+			}
+			if budget == 8<<20 && !strings.Contains(strings.Join(got, ","), "msg_00000002") {
+				t.Fatalf("big message not returned: %v", got)
+			}
+		})
+	}
+}
+
+func TestOpencodeAfterFollowsPastAMessageOverTheBudget(t *testing.T) {
+	for name, budget := range overBudgets {
+		t.Run(name, func(t *testing.T) {
+			r := overBudget(t, budget)
+			cur := encodeRowCursor("opencode", ocSession, ocPos{t: 1000, id: "msg_00000001"})
+			var fwd []string
+			for i := 0; ; i++ {
+				if i > 6 {
+					t.Fatal("After did not terminate")
+				}
+				p, err := r.After(ctxBG, cur)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if p.Newer == cur && p.More {
+					t.Fatalf("After made no progress and asked to be called again: %+v", p)
+				}
+				if i == 0 && !(p.Bounded && p.Truncated) {
+					t.Fatalf("first page not marked: %+v", p)
+				}
+				fwd = append(fwd, ids(p)...)
+				cur = p.Newer
+				if !p.More {
+					break
+				}
+			}
+			joined := strings.Join(fwd, ",")
+			if !strings.HasSuffix(joined, "msg_00000004") || !strings.Contains(joined, "msg_00000003") {
+				t.Fatalf("follower stopped at %v", fwd)
+			}
+			if budget == 8<<20 && !strings.Contains(joined, "msg_00000002") {
+				t.Fatalf("big message not returned: %v", fwd)
+			}
+		})
+	}
+}
+
+// The size cap is in bytes, answered by SQLite from the stored length. A part
+// of multi byte characters is over the cap by bytes even when its character
+// count is under it.
+func TestOpencodeSizeCheckCountsBytesOnLargePartsWithoutLoadingThem(t *testing.T) {
+	f := newOcFix(t)
+	f.turn(1, 1000, "user", "small")
+	f.message("msg_00000002", 1001, ocMsgJSON("assistant", true))
+	// 2.5 Mi characters of two bytes each: 5 MiB, over the 4 MiB cap.
+	f.part("msg_00000002", "prt_00000002_0", `{"type":"text","text":"`+strings.Repeat("é", 5<<19)+`"}`)
+	f.part("msg_00000002", "prt_00000002_1", `{"type":"text","text":"kept"}`)
+	d := f.db()
+	rows, err := d.db.QueryContext(ctxBG, partsQuery, int64(maxOpencodePartBytes), "msg_00000002", 10)
+	if err != nil {
+		t.Fatalf("octet_length is not available: %v", err)
+	}
+	type row struct {
+		n    int64
+		data sql.NullString
+	}
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.n, &r.data); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, r)
+	}
+	rows.Close()
+	if len(got) != 2 || got[0].n < 5<<20 || got[0].data.Valid || !got[1].data.Valid {
+		t.Fatalf("size check: %+v", got)
+	}
+	page, err := f.reader().Tail(ctxBG)
+	if err != nil || page.Skipped != 1 || fmt.Sprint(texts(page)) != "[small kept]" {
+		t.Fatalf("%v %+v", err, page)
+	}
+}

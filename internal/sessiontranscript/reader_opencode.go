@@ -59,6 +59,7 @@ type ocItem struct {
 	oc        outcome
 	skipped   bool // the row was too large or malformed and was counted
 	held      bool // the newest row, still being written
+	partial   bool // parts beyond the read budget were left out
 	carriable bool // pos can be written into a cursor
 }
 
@@ -125,6 +126,7 @@ func (it *ocIter) next() (ocItem, bool, error) {
 	p := row.pos()
 	it.pos = &p
 	it.scanned++
+	prior := it.yielded // rows this walk already returned
 	it.yielded++
 	first := it.fresh
 	it.fresh = false
@@ -150,11 +152,17 @@ func (it *ocIter) next() (ocItem, bool, error) {
 	if err != nil {
 		return ocItem{}, false, ErrUnavailable
 	}
-	if over && it.yielded > 0 {
+	if over && prior > 0 {
 		// The rest of the read budget cannot hold this message. Stop before
-		// it, so a cursor that excludes it returns it whole next time.
+		// it, so the next call starts at it.
 		it.done, it.bounded = true, true
 		return ocItem{}, false, nil
+	}
+	if over {
+		// The first row of a walk is always returned, with the parts that fit,
+		// so the cursor always advances: a message larger than the whole budget
+		// cannot stop paging in either direction.
+		item.partial = true
 	}
 	it.b.left -= size
 	if more {
@@ -246,6 +254,9 @@ func (r *Reader) dbBefore(ctx context.Context, cur string) (Page, error) {
 		if item.oc == outShape && !item.skipped {
 			page.Skipped++
 			page.degrade(ReasonShape)
+		}
+		if item.partial {
+			page.Truncated, page.Bounded = true, true
 		}
 		if item.oc == outTurn {
 			t := finalize(item.raw)
@@ -346,6 +357,9 @@ func (r *Reader) dbAfter(ctx context.Context, cur string) (Page, error) {
 			page.Skipped++
 			page.degrade(ReasonShape)
 		}
+		if item.partial {
+			page.Truncated, page.Bounded = true, true
+		}
 		if item.oc == outTurn {
 			t := finalize(item.raw)
 			sz := marshaledLen(t) + 1
@@ -371,7 +385,7 @@ func (r *Reader) dbAfter(ctx context.Context, cur string) (Page, error) {
 	if it.degrade != "" {
 		page.degrade(it.degrade)
 	}
-	page.Bounded = it.bounded
+	page.Bounded = page.Bounded || it.bounded
 	page.Newer = encodeRowCursor(r.harness, r.id, last)
 	page.More = full || page.Bounded
 	return page, nil

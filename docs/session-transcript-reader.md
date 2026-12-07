@@ -113,7 +113,9 @@ subtasks and compaction parts are skipped. A message with nothing left is not a 
 Selection. The node never scans sessions. The session is the one named by the
 harness argv, `--session <id>` or `-s <id>` (also `=` forms), where the id is
 opencode's `ses_` identifier. That identifier is mixed case and is never case
-folded, anywhere. `--fork` binds nothing (the argv id would be the parent), and
+folded, anywhere. Binding comes from argv only: a session switched inside the TUI
+(`/new`, the session picker) is not seen, and the lane keeps reporting the session named on
+argv until the process is restarted with another id. `--fork` binds nothing (the argv id would be the parent), and
 `--continue` or a bare `opencode` names no session, so such a lane resolves to
 `session_not_bound`. opencode's open descriptors name no session (the one database
 holds all of them), so they are not consulted, and recency is never used.
@@ -129,8 +131,12 @@ a keyset seek on an index with a `LIMIT`: messages by
 `(session_id, time_created, id)` and parts by `(message_id, id)`. If those indexes
 are absent the database is reported degraded, not scanned. Each page reads inside
 one read transaction. A message row over 64 KiB, a part over 4 MiB or beyond the 256th
-part of a message is counted in `skipped` and never loaded; a call looks at most at
-2000 message rows and at most its read budget in bytes, and then says `bounded`.
+part of a message is counted in `skipped` and never copied into Go memory (the size is
+`octet_length`, which SQLite answers without reading the value); a call looks at most at
+2000 message rows and at most its read budget in bytes, and then says `bounded`. The first
+message of every call is always returned, with the parts that fit and `truncated` and
+`bounded` set, so a message larger than the whole budget cannot stop paging in either
+direction.
 
 Cursor. A cursor is `o1.<time_created>.<row id>.<check>`: the position of a row, ordered
 by creation time and then row id, so rows sharing a time are neither skipped nor repeated

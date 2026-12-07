@@ -345,7 +345,9 @@ type ocPos struct {
 func (p ocPos) less(q ocPos) bool { return p.t < q.t || (p.t == q.t && p.id < q.id) }
 
 // ocRow is one message row as read. data is nil for a row whose JSON was over
-// the cap, which is counted and skipped, never loaded.
+// the cap, which is counted and skipped, and never copied into Go memory.
+// The size comes from octet_length, which SQLite answers without reading the
+// value, so an over-cap row is not read at all.
 type ocRow struct {
 	id      string
 	created int64
@@ -358,7 +360,7 @@ func (r ocRow) pos() ocPos { return ocPos{r.created, r.id} }
 // messageQuery is the one message query. Its parameters are the row size cap,
 // the session, the bound's time and id when bounded, and the limit.
 func messageQuery(desc, bounded bool) string {
-	q := `SELECT id, time_created, length(CAST(data AS BLOB)), CASE WHEN length(CAST(data AS BLOB)) <= ? THEN data END FROM message WHERE session_id = ?`
+	q := `SELECT id, time_created, octet_length(data), CASE WHEN octet_length(data) <= ? THEN data END FROM message WHERE session_id = ?`
 	op, order := ">", " ORDER BY time_created ASC, id ASC"
 	if desc {
 		op, order = "<", " ORDER BY time_created DESC, id DESC"
@@ -371,7 +373,7 @@ func messageQuery(desc, bounded bool) string {
 
 // partsQuery reads one message's parts on the (message_id, id) index. Its
 // parameters are the part size cap, the message and the limit.
-const partsQuery = `SELECT length(CAST(data AS BLOB)), CASE WHEN length(CAST(data AS BLOB)) <= ? THEN data END FROM part WHERE message_id = ? ORDER BY id LIMIT ?`
+const partsQuery = `SELECT octet_length(data), CASE WHEN octet_length(data) <= ? THEN data END FROM part WHERE message_id = ? ORDER BY id LIMIT ?`
 
 // messages returns up to limit rows beyond pos in the given direction, from the
 // session's (session_id, time_created, id) index. The comparison is a row
