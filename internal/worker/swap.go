@@ -313,6 +313,13 @@ func WithComposeDir(dir string) SwapManagerOption {
 	return func(m *SwapManager) { m.composeDir = dir }
 }
 
+// ComposeDir returns the node config dir the swap's start runs out of, as set
+// by WithComposeDir ("" when unset). Exposed so callers can pin the wiring
+// between the manager and the node manifest they hand its start controller.
+func (m *SwapManager) ComposeDir() string {
+	return m.composeDir
+}
+
 // defaultLoadEstimate is a coarse per-engine cold-start estimate for the warming
 // ETA. Bonsai can build its image on first start (~7min per CLAUDE.md); the
 // others are cached-image loads of tens of seconds to a couple minutes.

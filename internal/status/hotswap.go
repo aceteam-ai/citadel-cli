@@ -358,19 +358,33 @@ func (c *Collector) collectInstalledEngines(reported, claimed map[string]struct{
 	return out
 }
 
+// engineComposePath is the compose file the engine's start will run: the
+// manifest's compose_file when it names one, else the canonical
+// services/<name>.yml (the same resolution the swap image check uses).
+func (c *Collector) engineComposePath(name string) string {
+	spec, found := manifestServiceForSwap(c.configDir, name)
+	path, _ := composeFileFor(c.configDir, name, spec, found, "")
+	if path == "" {
+		return canonicalComposePath(c.configDir, name)
+	}
+	return path
+}
+
 // engineComposeMaterialized reports whether the engine's compose file exists on
 // disk under the collector's config dir (the marker that it was deployed here).
 func (c *Collector) engineComposeMaterialized(name string) bool {
-	path := filepath.Join(c.configDir, "services", name+".yml")
-	info, err := os.Stat(path)
+	info, err := os.Stat(c.engineComposePath(name))
 	return err == nil && !info.IsDir()
 }
 
 // resolveInstalledModel returns the served model id a stopped engine would serve:
-// the first present <name>.env override for the engine's model env var(s), else
-// the compose default. Empty when neither resolves.
+// the first present sibling .env override for the engine's model env var(s), else
+// the compose default. Empty when neither resolves. The env file is read next to
+// the compose file the start will run (manifest compose_file included), matching
+// where persistServiceModel writes it.
 func (c *Collector) resolveInstalledModel(name string) string {
-	envPath := filepath.Join(c.configDir, "services", name+".env")
+	composePath := c.engineComposePath(name)
+	envPath := strings.TrimSuffix(composePath, filepath.Ext(composePath)) + ".env"
 	env := readEnvFile(envPath)
 	for _, key := range engineModelEnvVars[name] {
 		if v := strings.TrimSpace(env[key]); v != "" {
