@@ -24,6 +24,7 @@ type mockSwapController struct {
 
 	startCount int
 	started    []string // backends passed to Start (in order)
+	models     []string // models passed to Start (in order, parallel to started)
 	stopped    []string // names passed to StopNonDurable
 
 	readyAfterStart bool // Ready returns true once the backend has been started
@@ -75,12 +76,13 @@ func (m *mockSwapController) StopNonDurable(name string) error {
 	return nil
 }
 
-func (m *mockSwapController) Start(_ context.Context, backend, _ string) error {
+func (m *mockSwapController) Start(_ context.Context, backend, model string) error {
 	// Count the ATTEMPT before any gate, so an in-flight (blocked) swap is still
 	// observable as a started swap.
 	m.mu.Lock()
 	m.startCount++
 	m.started = append(m.started, backend)
+	m.models = append(m.models, model)
 	gate := m.startGate
 	startErr := m.startErr
 	m.mu.Unlock()

@@ -159,6 +159,35 @@ func ModelAllowed(engineName, model string) bool {
 	return false
 }
 
+// modelAliasByEngine maps the short size names an operator types (and the
+// device-config push carries) to full model ids. It exists only for engines in
+// modelAllowlistByEngine: every alias must resolve to an allowed model
+// (TestModelAliasesResolveToAllowedModels).
+var modelAliasByEngine = map[string]map[string]string{
+	"granite-docling": {
+		"2b":   GraniteDoclingModel2B,
+		"500m": GraniteDoclingModel500M,
+	},
+}
+
+// ResolveModel turns a short alias or a full model id into the full model id
+// engineName serves, and reports whether it is selectable. Only an engine with
+// a model allowlist is selectable: any other engine takes the model its
+// install already carries, so naming one is refused rather than guessed at. The
+// match is exact (aliases lower-cased); nothing else is normalized.
+func ResolveModel(engineName, model string) (string, bool) {
+	if _, restricted := modelAllowlistByEngine[engineName]; !restricted {
+		return "", false
+	}
+	if full, ok := modelAliasByEngine[engineName][strings.ToLower(model)]; ok {
+		return full, true
+	}
+	if ModelAllowed(engineName, model) {
+		return model, true
+	}
+	return "", false
+}
+
 // ModelVRAMEstimateMB returns the provisioning-budget estimate (MB) for engine
 // serving model, falling back to the engine-level estimate when the model has
 // no entry of its own, and 0 when the engine has none.

@@ -1803,6 +1803,8 @@ func runWork(cmd *cobra.Command, args []string) {
 			// The status process may run as a different user than an interactive
 			// invoker. Advertise the same machine-level policy the worker enforces.
 			PermissionsProvider: loadNodePermissions,
+			// The node's default document-parse engine (citadel-cli#2298).
+			DocumentParseDefault: nodeDocumentParseDefault,
 		})
 	}
 
@@ -2173,6 +2175,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				SandboxedModules:      sandboxedModuleCapability,
 				NVRHealth:             nvrHealthFn,
 				PermissionsProvider:   loadNodePermissions,
+				DocumentParseDefault:  nodeDocumentParseDefault,
 			})
 		}
 

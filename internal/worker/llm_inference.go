@@ -237,9 +237,17 @@ func (e *InferenceUnservedError) Error() string { return "engine not serving: " 
 func (e *InferenceUnservedError) Unwrap() error { return e.Cause }
 
 func (h *LLMInferenceHandler) unserved(job *Job, reason string, err error) *JobResult {
+	return engineUnservedResult(job, reason, err)
+}
+
+// engineUnservedResult answers a job this node cannot serve right now. A job
+// that targeted this node by name fails terminally (nobody else will take it);
+// any other is a non-terminal retry so another node may. Shared by llm_inference
+// and DOCUMENT_PARSE so both refuse the same way.
+func engineUnservedResult(job *Job, reason string, err error) *JobResult {
 	if target, _ := job.Payload["target_node"].(string); target != "" {
 		model, _ := job.Payload["model"].(string)
-		return h.unavailable(model, reason, fmt.Errorf("engine not serving on targeted node: %w", err))
+		return modelUnavailableResult(model, reason, fmt.Errorf("engine not serving on targeted node: %w", err))
 	}
 	return &JobResult{Status: JobStatusRetry, Error: &InferenceUnservedError{Cause: err}, Output: map[string]any{"reason": reason}}
 }
@@ -2218,6 +2226,12 @@ func groundingReceiptMap(result trust.GroundingResult) map[string]any {
 // warmingFor == "" omits `warming_for` from the output entirely, so a caller
 // parsing the pre-#681 contract sees no change.
 func (h *LLMInferenceHandler) warming(model string, etaSeconds, retryAfterSeconds int, warmingFor string) *JobResult {
+	return modelWarmingResult(model, etaSeconds, retryAfterSeconds, warmingFor)
+}
+
+// modelWarmingResult is the model_warming success contract the platform
+// retries on, shared by llm_inference and DOCUMENT_PARSE.
+func modelWarmingResult(model string, etaSeconds, retryAfterSeconds int, warmingFor string) *JobResult {
 	if etaSeconds < 0 {
 		etaSeconds = 0
 	}
@@ -2282,6 +2296,10 @@ func (h *LLMInferenceHandler) engineRequestFailure(
 // consumer that exists today; the structured `reason` is additive on top, for a
 // consumer that later wants to render "this node is at its swap limit" specially.
 func (h *LLMInferenceHandler) unavailable(model, reason string, err error) *JobResult {
+	return modelUnavailableResult(model, reason, err)
+}
+
+func modelUnavailableResult(model, reason string, err error) *JobResult {
 	return &JobResult{
 		Status: JobStatusFailure,
 		Error:  err,

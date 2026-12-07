@@ -37,6 +37,10 @@ type UnlimitedOCRConfig struct {
 	// redirects. A supplied client is copied and the copy refuses redirects
 	// too. Its Timeout is not relied on; the context carries the deadline.
 	HTTPClient *http.Client
+	// Node marks the adapter as serving this node's own engine (see
+	// NodeBackend): it may dial only the engine's loopback port, BaseURL must
+	// be empty or exactly that address, and HTTPClient must be nil.
+	Node bool
 }
 
 // UnlimitedOCR adapts the unlimited-ocr engine (vLLM, OpenAI chat with a
@@ -62,11 +66,7 @@ var _ Backend = (*UnlimitedOCR)(nil)
 
 // NewUnlimitedOCR builds the adapter.
 func NewUnlimitedOCR(cfg UnlimitedOCRConfig) (*UnlimitedOCR, error) {
-	base := cfg.BaseURL
-	if base == "" {
-		base = fmt.Sprintf("http://127.0.0.1:%d", services.UnlimitedOCRHostPort)
-	}
-	base, err := validateBaseURL(UnlimitedOCREngine, base)
+	base, client, err := resolveEndpoint(UnlimitedOCREngine, cfg.BaseURL, services.UnlimitedOCRHostPort, cfg.Node, cfg.HTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func NewUnlimitedOCR(cfg UnlimitedOCRConfig) (*UnlimitedOCR, error) {
 	if prompt == "" {
 		prompt = DefaultUnlimitedOCRPrompt
 	}
-	return &UnlimitedOCR{baseURL: base, model: model, prompt: prompt, client: guardedClient(cfg.HTTPClient)}, nil
+	return &UnlimitedOCR{baseURL: base, model: model, prompt: prompt, client: client}, nil
 }
 
 // Engine implements Backend.

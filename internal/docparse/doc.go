@@ -12,12 +12,11 @@
 // into the contract and says honestly, through Response.Degraded, where it
 // could not.
 //
-// Nothing calls this package yet: no job type or route is wired to it. The
-// UnlimitedOCR and GraniteDocling adapters (citadel-cli#2298, slices 1 and 2)
-// sit behind the same Backend interface, and slice 3 adds node-default and
-// per-request selection (Set.Parse already validates a named engine against
-// the registry, but with several backends installed and no engine named it
-// refuses instead of picking a default).
+// The node's DOCUMENT_PARSE job handler (internal/worker) is the caller. It
+// picks the engine with ResolveEngine (request, then node default, then the
+// single installed parser), builds that engine's adapter with NodeBackend, which
+// dials only the engine's own loopback port, and runs it through ParseWith. Set
+// is the same routing for an embedder holding several adapters at once.
 //
 // Bounds: input is capped at MaxInputBytes, an engine's output at
 // MaxOutputBytes and MaxBlocks, and every call runs under a deadline (the

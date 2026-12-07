@@ -5,11 +5,17 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // Shared plumbing for backends that call an engine's OpenAI-compatible chat
@@ -24,6 +30,89 @@ func validateBaseURL(engineName, base string) (string, error) {
 		return "", fmt.Errorf("docparse: invalid %s base URL %q", engineName, base)
 	}
 	return strings.TrimRight(base, "/"), nil
+}
+
+// resolveEndpoint returns the base URL and client an adapter calls with.
+//
+// With node false (tests and embedders) the base URL may be any http(s) URL and
+// a supplied client is kept (copied, with redirects refused). With node true the
+// adapter is serving the node's own engine, so it may reach only that engine's
+// loopback port: base must be empty (the default http://127.0.0.1:<port>) or
+// exactly that address, the client is built here, and a supplied client is
+// refused because it could carry a proxy or a dialer that goes elsewhere.
+func resolveEndpoint(engineName, base string, port int, node bool, c *http.Client) (string, *http.Client, error) {
+	if base == "" {
+		base = "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	}
+	if !node {
+		base, err := validateBaseURL(engineName, base)
+		if err != nil {
+			return "", nil, err
+		}
+		return base, guardedClient(c), nil
+	}
+	if c != nil {
+		return "", nil, fmt.Errorf("docparse: %s node adapter does not take a caller HTTP client", engineName)
+	}
+	base, err := nodeBaseURL(engineName, base, port)
+	if err != nil {
+		return "", nil, err
+	}
+	return base, nodeClient(), nil
+}
+
+// nodeBaseURL accepts only http://<loopback IP literal>:<the engine's port>,
+// with no credentials, path, query or fragment. A name such as "localhost" is
+// refused: it resolves through the host's resolver and could point elsewhere.
+func nodeBaseURL(engineName, base string, port int) (string, error) {
+	bad := func(why string) (string, error) {
+		return "", fmt.Errorf("docparse: %s base URL %q refused: %s", engineName, base, why)
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return bad("not a URL")
+	}
+	if u.Scheme != "http" {
+		return bad("the node's engine is plain http on loopback")
+	}
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return bad("must be a bare host and port")
+	}
+	addr, err := netip.ParseAddr(u.Hostname())
+	if err != nil || !addr.IsLoopback() {
+		return bad("host must be a loopback IP address")
+	}
+	if p, err := strconv.Atoi(u.Port()); err != nil || p != port {
+		return bad(fmt.Sprintf("port must be the engine's own port %d", port))
+	}
+	return "http://" + net.JoinHostPort(addr.String(), strconv.Itoa(port)), nil
+}
+
+var errNotLoopback = errors.New("docparse: refusing to dial a non-loopback address")
+
+// loopbackControl runs after name resolution and before connect on every dial,
+// so even a redirect-free request cannot reach another address through a
+// resolver answer or a proxy-less transport mistake.
+func loopbackControl(_, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil || !ap.Addr().IsLoopback() {
+		return errNotLoopback
+	}
+	return nil
+}
+
+// nodeClient is the client for a node engine: no proxy (an HTTP(S)_PROXY
+// environment variable must not carry a page elsewhere), loopback-only dials and
+// no redirects.
+func nodeClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DialContext:       (&net.Dialer{Timeout: 5 * time.Second, Control: loopbackControl}).DialContext,
+			DisableKeepAlives: true,
+		},
+		CheckRedirect: refuseRedirects,
+	}
 }
 
 // refuseRedirects stops an engine reply from steering the adapter (and the

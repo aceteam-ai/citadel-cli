@@ -40,6 +40,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/engine"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
@@ -174,12 +175,15 @@ type swapOp struct {
 type SwapManager struct {
 	ctrl SwapController
 
-	// requiredVRAM is the coarse per-engine PROVISIONING ESTIMATE (bytes) — the
-	// table (status.EngineVRAMEstimateMB), unavoidable for a backend this node
-	// has never actually measured. requiredVRAMBytes (below) is what callers
+	// requiredVRAM is the coarse PROVISIONING ESTIMATE (bytes) for an (engine,
+	// model) pair — the table (status.EngineModelVRAMEstimateMB, which falls back
+	// to the engine-level figure for an engine with one size), unavoidable for a
+	// pair this node has never actually measured. The model matters for an engine
+	// that ships in more than one size (granite-docling's 500M node must not be
+	// planned at the 2B's budget). requiredVRAMBytes (below) is what callers
 	// should use: it prefers vramMeasured over this when a measurement exists
 	// (citadel-cli#689).
-	requiredVRAM func(backend string) uint64
+	requiredVRAM func(backend, model string) uint64
 	// loadEstimate returns the expected cold-start time for `backend`, used for
 	// the warming ETA.
 	loadEstimate func(backend string) time.Duration
@@ -278,7 +282,7 @@ type SwapManager struct {
 func NewSwapManager(ctrl SwapController, opts ...SwapManagerOption) *SwapManager {
 	m := &SwapManager{
 		ctrl:                 ctrl,
-		requiredVRAM:         func(b string) uint64 { return uint64(status.EngineVRAMEstimateMB(b)) * 1024 * 1024 },
+		requiredVRAM:         func(b, model string) uint64 { return uint64(status.EngineModelVRAMEstimateMB(b, model)) * 1024 * 1024 },
 		loadEstimate:         defaultLoadEstimate,
 		now:                  time.Now,
 		diskMetrics:          status.DiskMetricsOnly,
@@ -609,6 +613,7 @@ func (m *SwapManager) preempt(ctx context.Context, op *swapOp) error {
 		op.transient = true // blocked only by residency protection; retry soon
 		return nil
 	}
+	plan = m.preferSameRole(op.backend, eligible, required, freeVRAM, plan)
 
 	// This swap needs to take VRAM away from a resident engine, so it is the kind
 	// the rate bound governs (citadel-cli#687). Checked HERE rather than before
@@ -629,6 +634,48 @@ func (m *SwapManager) preempt(ctx context.Context, op *swapOp) error {
 		m.forget(name)
 	}
 	return nil
+}
+
+// preferSameRole narrows an evicting plan for a document parser (citadel-cli
+// #2298): when making room for a parser is going to stop something, a parser
+// already resident is stopped before a chat engine is, so a node does not keep
+// two parsers warm at the expense of its chat model. It is a preference, not an
+// exclusivity rule: it applies only when the plan already has to evict, the peer
+// parsers alone must free enough (same PlanPreemption, same residency
+// protections), and when VRAM fits both parsers nothing is evicted at all.
+// Anything else keeps the ordinary plan.
+//
+// It ranks by role, not by idleness: a busy resident parser can be stopped in
+// preference to an idle chat engine. That is deliberate (the node is being asked
+// for a parser, and PlanPreemption's own residency and pinned-service rules still
+// apply to the parsers it considers), but it is the one place the idle-first
+// ordering does not decide.
+func (m *SwapManager) preferSameRole(backend string, eligible []status.PreemptCandidate, required, freeVRAM uint64, plan status.PreemptPlan) status.PreemptPlan {
+	if len(plan.Stop) == 0 || engineRole(backend) != engine.RoleDocumentParse {
+		return plan
+	}
+	var peers []status.PreemptCandidate
+	for _, c := range eligible {
+		if engineRole(c.Name) == engine.RoleDocumentParse {
+			peers = append(peers, c)
+		}
+	}
+	if len(peers) == 0 {
+		return plan
+	}
+	if peerPlan := status.PlanPreemption(peers, required, freeVRAM); peerPlan.Fits {
+		return peerPlan
+	}
+	return plan
+}
+
+// engineRole is the registry role of an engine ("" when it has none or is not
+// in the registry).
+func engineRole(name string) engine.Role {
+	if e, ok := engine.Default().Lookup(name); ok {
+		return e.Spec().Role
+	}
+	return ""
 }
 
 // checkSwapRate refuses an evicting swap once the node has spent its allowance
@@ -833,7 +880,7 @@ func (m *SwapManager) requiredVRAMBytes(backend, model string) uint64 {
 	if measured, ok := m.MeasuredVRAMBytes(backend, model); ok {
 		return vramFitBytes(measured)
 	}
-	return m.requiredVRAM(backend)
+	return m.requiredVRAM(backend, model)
 }
 
 // swapRecord builds the ledger entry for a finished swap. The outcome ordering

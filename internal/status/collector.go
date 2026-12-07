@@ -61,6 +61,8 @@ type Collector struct {
 	storageWorkspace string                            // storage profile: only workspace disk and file jobs
 	hostMemory       hostMemorySampler
 	memoryCgroups    *memoryCgroupSampler
+
+	documentParseDefault func() (engine, model string) // node default document-parse engine (citadel-cli#2298), optional
 }
 
 // ServiceConfig holds the configuration for a service from the manifest.
@@ -100,6 +102,12 @@ type CollectorConfig struct {
 	// currently refused is what keeps NodeStatus.Reconcile omitted for the
 	// healthy/common case; Collect() attaches whatever it returns unconditionally.
 	ReconcileHealth func() *ReconcileHealth
+	// DocumentParseDefault, when set, returns the node's default document-parse
+	// engine and the model it was configured to start with (citadel-cli#2298),
+	// read per collection so a changed default shows on the next heartbeat. It
+	// is a provider, not a path, so this package reads no node config itself.
+	// Return "" when there is no default or the config cannot be read.
+	DocumentParseDefault func() (engine, model string)
 	// PinnedServices is the node's pinned_services allowlist (citadel #577). Each
 	// running service whose name is listed is marked ServiceInfo.Pinned=true so
 	// the heartbeat and `citadel services` show pinned vs preemptible. Optional.
@@ -228,6 +236,8 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		nvrHealth:        cfg.NVRHealth,
 		integrations:     cfg.Integrations,
 		memoryCgroups:    memoryCgroups,
+
+		documentParseDefault: cfg.DocumentParseDefault,
 	}
 }
 

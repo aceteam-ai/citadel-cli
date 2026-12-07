@@ -51,6 +51,7 @@ var (
 	ErrInvalidOptions         = errors.New("docparse: invalid options")
 	ErrUnknownEngine          = errors.New("docparse: not a document_parse engine")
 	ErrEngineNotInstalled     = errors.New("docparse: document_parse engine has no backend on this node")
+	ErrDefaultNotInstalled    = errors.New("docparse: the node's default document_parse engine is not installed")
 	ErrEngineRequired         = errors.New("docparse: several backends available, name an engine")
 	ErrNoBackend              = errors.New("docparse: no document_parse backend")
 	ErrOutputTooLarge         = errors.New("docparse: engine output too large")
