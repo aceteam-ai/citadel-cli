@@ -845,3 +845,101 @@ func TestPortConflictHintFor_ProtocolAware(t *testing.T) {
 		})
 	}
 }
+
+// TestParseContainerPublications_JSONProtocolSpecs pins the protocol that the
+// ps JSON decoding keeps in the additive Specs field: the /udp suffix after
+// the container port survives, and a /tcp suffix stays tcp.
+func TestParseContainerPublications_JSONProtocolSpecs(t *testing.T) {
+	out := `{"Names":"udp-holder","Ports":"0.0.0.0:8207->8207/udp","Labels":""}` + "\n" +
+		`{"Names":"tcp-holder","Ports":"0.0.0.0:8207->8207/tcp","Labels":""}`
+	pubs := parseContainerPublications(out)
+	if len(pubs) != 2 {
+		t.Fatalf("parseContainerPublications = %+v, want 2 rows", pubs)
+	}
+	want := map[string][]PortSpec{
+		"udp-holder": {{Port: 8207, Proto: "udp"}},
+		"tcp-holder": {{Port: 8207, Proto: "tcp"}},
+	}
+	for _, pub := range pubs {
+		expect, ok := want[pub.Name]
+		if !ok {
+			t.Fatalf("unexpected publication %+v", pub)
+		}
+		if len(pub.Specs) != len(expect) {
+			t.Errorf("%s Specs = %v, want exactly %v", pub.Name, pub.Specs, expect)
+			continue
+		}
+		for i := range expect {
+			if pub.Specs[i] != expect[i] {
+				t.Errorf("%s Specs = %v, want exactly %v", pub.Name, pub.Specs, expect)
+			}
+		}
+	}
+}
+
+// TestPortConflictHintFor_ParseToHintProtocol builds the stubbed publications
+// from JSON ps lines (not hand-built Specs) and checks that the protocol kept
+// by parseContainerPublications decides which holder a hint names. Removing the
+// Specs assignment from parseContainerPublications makes the UDP holder look
+// TCP and fails the first assertion.
+func TestPortConflictHintFor_ParseToHintProtocol(t *testing.T) {
+	configDir := t.TempDir()
+	servicesDir := filepath.Join(configDir, "services")
+	writeNodeManifest(t, configDir, "node:\n  name: test\nservices: []\n")
+
+	ps := `{"Names":"udp-holder","Ports":"0.0.0.0:8207->8207/udp","Labels":""}` + "\n" +
+		`{"Names":"tcp-holder","Ports":"0.0.0.0:8208->8208/tcp","Labels":""}`
+	stubPortPublications(t, parseContainerPublications(ps))
+
+	tcpSpecs := HostPortSpecsInComposeError("Bind for 0.0.0.0:8207 failed: port is already allocated")
+	if hint := PortConflictHintFor(tcpSpecs, servicesDir, "docker"); strings.Contains(hint, "udp-holder") {
+		t.Errorf("a tcp bind conflict must not name the udp holder:\n%s", hint)
+	}
+
+	udpSpecs := HostPortSpecsInComposeError("listen udp 0.0.0.0:8207: bind: address already in use")
+	if hint := PortConflictHintFor(udpSpecs, servicesDir, "docker"); !strings.Contains(hint, "udp-holder") {
+		t.Errorf("a udp bind conflict must name the udp holder:\n%s", hint)
+	}
+}
+
+// TestPortConflictError_ProtocolAware exercises the install-path error directly
+// with publications parsed from JSON ps lines. It fails if portConflictError
+// falls back to the protocol-blind PortConflictHint, which would blame the UDP
+// holder for a TCP install.
+func TestPortConflictError_ProtocolAware(t *testing.T) {
+	configDir := t.TempDir()
+	servicesDir := filepath.Join(configDir, "services")
+	writeNodeManifest(t, configDir, "node:\n  name: test\nservices: []\n")
+
+	ps := `{"Names":"udp-holder","Ports":"0.0.0.0:8207->8207/udp","Labels":""}`
+	stubPortPublications(t, parseContainerPublications(ps))
+
+	tcpErr := portConflictError([]PortSpec{{Port: 8207, Proto: "tcp"}}, servicesDir)
+	if strings.Contains(tcpErr.Error(), "udp-holder") {
+		t.Errorf("a tcp install conflict must not name the udp holder:\n%s", tcpErr.Error())
+	}
+
+	udpErr := portConflictError([]PortSpec{{Port: 8207, Proto: "udp"}}, servicesDir)
+	if !strings.Contains(udpErr.Error(), "udp-holder") {
+		t.Errorf("a udp install conflict must name the udp holder:\n%s", udpErr.Error())
+	}
+}
+
+// TestPortMappingProto pins the catalog mapping protocol normalization used by
+// the install path: only an explicit udp (case-insensitive) is UDP.
+func TestPortMappingProto(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{in: "udp", want: "udp"},
+		{in: "UDP", want: "udp"},
+		{in: "", want: "tcp"},
+		{in: "tcp", want: "tcp"},
+	}
+	for _, tt := range tests {
+		if got := portMappingProto(tt.in); got != tt.want {
+			t.Errorf("portMappingProto(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
