@@ -209,6 +209,14 @@ func Detect(argv []string) (string, string) {
 			}
 		}
 		if base == "claude" {
+			// --fork-session makes a resume continue into a NEW session, so the id
+			// on argv is the parent, which may belong to another live pane. Claude
+			// Code's parser (commander) is case-sensitive and does not accept a
+			// camelCase spelling. A value after the flag is not valid for it, but a
+			// lane that carried one still binds nothing rather than the parent.
+			if arg == "--fork-session" || strings.HasPrefix(arg, "--fork-session=") {
+				forked = true
+			}
 			for _, option := range []string{"--resume", "--session-id"} {
 				if arg == option && i+1 < len(argv) && uuid.MatchString(argv[i+1]) {
 					thread = argv[i+1]
