@@ -187,17 +187,24 @@ func Detect(argv []string) (string, string) {
 			break
 		}
 		if base == "qwen" {
-			// --resume <id> with --fork-session continues into a NEW session, so
-			// the id on the command line is the parent and must not be returned.
-			if arg == "--fork-session" || strings.HasPrefix(arg, "--fork-session=") {
+			// yargs accepts both --fork-session and --forkSession, so option names
+			// are compared in kebab case. --resume <id> with --fork-session
+			// continues into a NEW session: the id on the command line is the
+			// parent and must not be returned. Any value on the fork flag counts.
+			name, value, hasValue := strings.Cut(arg, "=")
+			name = qwenOptionName(name)
+			if name == "--fork-session" {
 				forked = true
 			}
 			for _, option := range []string{"--resume", "-r", "--session-id"} {
-				if arg == option && i+1 < len(argv) && uuid.MatchString(argv[i+1]) {
-					thread = argv[i+1]
+				if name != option {
+					continue
 				}
-				if value, ok := strings.CutPrefix(arg, option+"="); ok && uuid.MatchString(value) {
+				if hasValue && uuid.MatchString(value) {
 					thread = value
+				}
+				if !hasValue && i+1 < len(argv) && uuid.MatchString(argv[i+1]) {
+					thread = argv[i+1]
 				}
 			}
 		}
@@ -216,6 +223,24 @@ func Detect(argv []string) (string, string) {
 		thread = ""
 	}
 	return base, thread
+}
+
+// qwenOptionName returns a long option name in kebab case, the spelling Qwen
+// Code's argument parser also accepts in camelCase (--forkSession). Anything
+// that is not a long option is returned unchanged.
+func qwenOptionName(arg string) string {
+	if !strings.HasPrefix(arg, "--") {
+		return arg
+	}
+	var b strings.Builder
+	for _, r := range arg[2:] {
+		if r >= 'A' && r <= 'Z' {
+			b.WriteByte('-')
+			r += 'a' - 'A'
+		}
+		b.WriteRune(r)
+	}
+	return "--" + b.String()
 }
 
 func argvSecrets(argv []string) []string {

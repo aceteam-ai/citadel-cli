@@ -24,6 +24,19 @@ func TestInventoryQwenThreadFromArgv(t *testing.T) {
 		{[]string{"qwen", "--resume", threadFixture, "--fork-session"}, ""},
 		{[]string{"qwen", "--fork-session", "-r", threadFixture}, ""},
 		{[]string{"qwen", "--resume=" + threadFixture, "--fork-session=true"}, ""},
+		// yargs also accepts camelCase option names, for the fork flag and the
+		// session flags alike.
+		{[]string{"qwen", "--resume", threadFixture, "--forkSession"}, ""},
+		{[]string{"qwen", "--resume", threadFixture, "--forkSession=true"}, ""},
+		{[]string{"qwen", "--resume", threadFixture, "--forkSession=false"}, ""},
+		{[]string{"qwen", "--resume", threadFixture, "--fork-session=true"}, ""},
+		{[]string{"qwen", "--forkSession", "--resume=" + threadFixture}, ""},
+		{[]string{"qwen", "--sessionId", threadFixture}, threadFixture},
+		{[]string{"qwen", "--sessionId=" + threadFixture}, threadFixture},
+		{[]string{"qwen", "--sessionId", threadFixture, "--forkSession"}, ""},
+		{[]string{"qwen", "--Resume", threadFixture}, ""},
+		{[]string{"qwen", "--sandboxSessionId", threadFixture}, ""},
+		{[]string{"qwen", "--sandbox-session-id", threadFixture}, ""},
 		// Anything that is not an exact session id is not a thread.
 		{[]string{"qwen", "--resume", "planted-opaque-secret"}, ""},
 		{[]string{"qwen", "--resume"}, ""},
