@@ -59,38 +59,42 @@ retained-payload secret and is dropped from every retained copy.
 `laneop.harnessExecutables` is the list of harnesses a binding can name, and
 the executable names each is pinned from on the worker's `PATH`. Codex, Claude
 Code and Qwen Code take the same path: the same process, pane and label proof,
-the same pinned-inode process check (an installed `qwen` is the npm script
-`@qwen-code/qwen-code` run by `node`, so the process must be that node binary
-running that exact script, as for the other node-based harnesses), the same
-ticket, and the same bound-process recheck around capture and send. The Qwen
-executable name is the harness registry's `binary` for the `qwen` entry. The
-harness name is `qwen` (the registry id); aliases such as `qwen-code` and any
-unknown name are refused, and a pinned Qwen process never satisfies a Codex or
-Claude Code binding.
+the same pinned-inode process check, the same ticket, and the same
+bound-process recheck around capture and send. A Qwen Code install is the npm
+script `@qwen-code/qwen-code` (the harness registry's `binary` for the `qwen`
+entry is `qwen`), so the process must be the pinned `node` binary running that
+exact script, as for the other node-based harnesses. A pinned Qwen process never
+satisfies a Codex or Claude Code binding, or the other way round.
 
-If a Qwen Code process starts a child whose command line no longer names the
-pinned script as its first argument, that child does not match. Only a process
-that does match can be the bound harness, so such a lane binds to the matching
-parent or refuses; it never binds on a looser check. This has not been
-observed against a live Qwen Code.
+The harness name is `qwen`. That matches the harness name the transcript reader
+and the lane inventory already use for Qwen Code. It is a node-side choice: the
+platform's lane vocabulary today is `codex` and `claude-code`, and the platform
+side has to learn `qwen` before it can bind a Qwen lane. The registry alias
+`qwen-code` and any unknown name are refused.
+
+If a Qwen Code process starts a child whose command line also names the pinned
+script, two processes of the same chain match; `selectHarness` accepts that only
+for a script wrapper whose direct child is a pinned native binary, so any other
+shape refuses. A child that does not name the pinned script as its first
+argument does not match and is not a candidate. Neither shape has been observed
+against a live Qwen Code.
 
 ### Screen recognition for Qwen Code lanes
 
-`ReadScreen` has no fixtures captured from a live Qwen Code terminal. Sends
-into a Qwen lane are safe but mostly refuse:
+`ReadScreen` is harness-agnostic and has no fixtures captured from a live Qwen
+Code terminal. What is pinned (`TestQwenSendRefusesWhatItCannotRecognize`, with
+synthetic screens): a send into a screen the recognizer cannot prove is an input
+box refuses with `unknown_screen` and types nothing, and a box that shows text
+refuses with `human_draft_pending`. What is not established: how Qwen Code's
+real input box, placeholder text, busy marker and confirmation dialogs look in a
+plain capture. If its box matches the generic framed-box rule with an empty
+draft, a send would type into it; if its busy marker is not `esc to interrupt`,
+the busy flag will read false.
 
-- Qwen Code draws its input in a rounded box with a dim placeholder ("Type
-  your message or @path/to/file"). A plain capture carries no attributes, so
-  the placeholder reads as a draft and the send refuses with
-  `human_draft_pending`. An idle Qwen lane therefore refuses sends until a
-  recognizer is added.
-- A tool confirmation without an input box, a startup banner or a shell prompt
-  is not recognized and refuses with `unknown_screen`. Nothing is typed.
-  `TestQwenSendRefusesWhatItCannotRecognize` pins both.
-
-Capture works on any bound lane. A Qwen screen recognizer needs synthetic
-fixtures reviewed against a live terminal first, which is native acceptance
-work after merge.
+Remaining before Qwen Code lanes are fully supported for send: capture real
+screens (idle, busy, confirmation) from a live Qwen Code, add reviewed fixtures
+and recognizer rules for them, and confirm the busy wording. That is native
+acceptance after merge. Capture needs no recognizer.
 
 ## Trust boundary
 

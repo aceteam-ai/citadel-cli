@@ -109,9 +109,11 @@ func TestBindTicketHarnessTypes(t *testing.T) {
 	}
 }
 
-// ReadScreen has no Qwen Code fixtures from a live terminal. These synthetic
-// screens pin that a Qwen lane is safe anyway: a send into anything the
-// recognizer cannot prove is an empty input box refuses, and types nothing.
+// ReadScreen has no Qwen Code fixtures from a live terminal; every screen here
+// is synthetic and their wording is a guess. They pin only that a send into a
+// screen the recognizer cannot prove is an empty input box (or that shows a
+// draft) refuses and types nothing. They do not establish how a real Qwen Code
+// input box reads.
 func TestQwenSendRefusesWhatItCannotRecognize(t *testing.T) {
 	const placeholderBox = "╭──────────────────────────────────────────────╮\n" +
 		"│ > Type your message or @path/to/file         │\n" +
@@ -121,9 +123,8 @@ func TestQwenSendRefusesWhatItCannotRecognize(t *testing.T) {
 		screen string
 		reason string
 	}{
-		// The dim placeholder in an idle box reads as a draft in a plain
-		// capture, so an idle Qwen lane refuses until a fixture exists.
-		{"idle box with placeholder text", placeholderBox, ReasonHumanDraftPending},
+		// A box showing text reads as a draft.
+		{"box showing placeholder-like text", placeholderBox, ReasonHumanDraftPending},
 		{"tool confirmation with no input box", "Apply this change?\n● 1. Yes, allow once\n  2. Modify with external editor\n  3. No (esc)\n", ReasonUnknownScreen},
 		{"startup banner", "  Qwen Code (v0.29.2)\n  Tips for getting started:\n  1. Ask questions, edit files, or run commands.\n", ReasonUnknownScreen},
 		{"shell prompt after qwen exited", "user@host:~/src$ ", ReasonUnknownScreen},

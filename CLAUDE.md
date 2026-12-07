@@ -1266,10 +1266,12 @@ by the platform side, not by this repo.
 Claude Code and Qwen Code, #2309) and the executable names pinned for each;
 `supportedHarness` gates `VerifyBinding` and `BindTickets.Issue`, and
 `pinnedTargets` builds the pins for `NewBindProver` and `NewHarnessVerifier`.
-Qwen Code is `qwen`, the registry binary (`TestHarnessKindsMatchRegistry`), and
-goes through the same pinned-inode check as the others; the bound-process
-recheck is harness-agnostic. `ReadScreen` has no Qwen fixtures, so a Qwen send
-refuses (its placeholder reads as a draft); see `docs/lane-binding.md`.
+Qwen Code is `qwen` (its pinned executable is the registry binary,
+`TestHarnessKindsMatchRegistry`) and goes through the same pinned-inode check as
+the others; the bound-process recheck is harness-agnostic. The platform's lane
+vocabulary does not name `qwen` yet. `ReadScreen` has no live Qwen fixtures:
+only that unrecognized screens refuse and type nothing is pinned, and send
+acceptance against a live Qwen Code is pending; see `docs/lane-binding.md`.
 
 `worker.SessionTranscriptReadHandler` owns `SESSION_TRANSCRIPT_READ`: a bounded
 page of a bound lane's Claude Code, Codex or Qwen Code conversation (`sessiontranscript.qwenAdapter`, `docs/session-transcript-reader.md`). It takes the same exact

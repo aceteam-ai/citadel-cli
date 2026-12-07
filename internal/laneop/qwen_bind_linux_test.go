@@ -91,6 +91,22 @@ func TestQwenLaneProofAndRecheckOnRealProcessTree(t *testing.T) {
 		}
 	})
 
+	// The pinned qwen is running, but it is the leaf's parent: the pane root
+	// named here does not contain it.
+	t.Run("the pinned qwen is outside the pane", func(t *testing.T) {
+		if newHarnessVerifier(qwen)(ctx, fx.leaf, "qwen") {
+			t.Fatal("a qwen process outside the pane root verified")
+		}
+		elsewhere := tmuxPane{id: "%7", pid: strconv.Itoa(fx.leaf), session: "$2"}
+		s := &Service{Exec: scriptedTmux("4242", elsewhere), HarnessInTree: newHarnessVerifier(qwen)}
+		if _, err := s.VerifyBinding(ctx, "%7", "qwen"); err == nil {
+			t.Fatal("bound a pane that does not contain the qwen process")
+		}
+		if facts, err := newBindProver(scriptedTmux("4242", elsewhere), qwen)(ctx, fx.leaf); err == nil || facts != (BindFacts{}) {
+			t.Fatalf("proved a lane whose pane root is below the qwen process: %+v", facts)
+		}
+	})
+
 	t.Run("verify binding with the real process check", func(t *testing.T) {
 		s := &Service{Exec: scriptedTmux("4242", pane), HarnessInTree: newHarnessVerifier(qwen)}
 		proof, err := s.VerifyBinding(ctx, "%7", "qwen")
