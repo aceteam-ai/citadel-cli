@@ -247,6 +247,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer sess.finish()
+		// From here the call runs under a deadline below the sweep bound, so the
+		// reservation is always finalized by this handler before anything could
+		// release it as interrupted.
+		d := MeshChatHandlerDeadline
+		if s.meshChatDeadline > 0 {
+			d = s.meshChatDeadline
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), d)
+		defer cancel()
+		r = r.WithContext(ctx)
+		sess.ctx = ctx
 	}
 
 	port, engine, ok, wrote := s.resolveWithFallback(r.Context(), w, model, running, installedLister, swapper)

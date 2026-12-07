@@ -39,7 +39,6 @@ const (
 	// MaxRequestBytes bounds a forwarded request body (the gateway applies the
 	// same bound on its side).
 	MaxRequestBytes = 8 << 20
-	maxInFlight     = 8
 	// connectTimeout bounds peer verification and the gateway certificate
 	// bootstrap (a TLS handshake blocks until a deadline).
 	connectTimeout = 15 * time.Second
@@ -61,12 +60,12 @@ type Resolver func(ctx context.Context, target string) (mesh.Peer, error)
 type Handler struct {
 	Resolve Resolver
 	Gateway serviceborrow.MeshGateway
-	sem     chan struct{}
 }
 
-// NewHandler builds a Handler.
+// NewHandler builds a Handler. It does not limit concurrency itself: Serve and
+// ServeLoopback give each listener its own limit.
 func NewHandler(resolve Resolver, gw serviceborrow.MeshGateway) *Handler {
-	return &Handler{Resolve: resolve, Gateway: gw, sem: make(chan struct{}, maxInFlight)}
+	return &Handler{Resolve: resolve, Gateway: gw}
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
@@ -94,13 +93,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_target", "set "+TargetHeader+" to a node name or stable id (not an address)")
 		return
 	}
-	select {
-	case h.sem <- struct{}{}:
-		defer func() { <-h.sem }()
-	default:
-		writeErr(w, http.StatusTooManyRequests, "busy", "too many mesh chat requests in flight")
-		return
-	}
+	// In-flight limits and the body read deadline belong to each listener (Serve,
+	// ServeLoopback wrap this handler), so one lane cannot take another's slots.
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBytes))
 	if err != nil {
 		writeErr(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body too large or unreadable")

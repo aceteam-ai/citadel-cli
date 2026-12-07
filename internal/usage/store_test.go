@@ -3,9 +3,11 @@ package usage
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -609,5 +611,130 @@ func TestInsertWithErrorMessage(t *testing.T) {
 	}
 	if records[0].ErrorMessage != "out of memory" {
 		t.Errorf("ErrorMessage = %q, want %q", records[0].ErrorMessage, "out of memory")
+	}
+}
+
+// oldSchemaDB writes a v1-shaped database (no later columns, user_version 0).
+func oldSchemaDB(t *testing.T) string {
+	t.Helper()
+	path := tempDBPath(t)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE job_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL UNIQUE,
+    job_type TEXT NOT NULL,
+    backend TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    request_bytes INTEGER NOT NULL DEFAULT 0,
+    response_bytes INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT NOT NULL DEFAULT '',
+    node_id TEXT NOT NULL DEFAULT '',
+    synced INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);`); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Two processes (here: two openers) that both find an old schema and both try to
+// add the same columns must both succeed. The hook holds each opener between its
+// column check and its ADD until the other has also checked, so both see the old
+// columns and both ADD every one of them.
+func TestConcurrentMigrationOfAnOldSchemaSucceedsForBothOpeners(t *testing.T) {
+	path := oldSchemaDB(t)
+
+	var mu sync.Mutex
+	arrived := 0
+	release := make(chan struct{})
+	afterColumnCheck = func() {
+		mu.Lock()
+		arrived++
+		if arrived == 2 {
+			close(release)
+		}
+		mu.Unlock()
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	t.Cleanup(func() { afterColumnCheck = nil })
+
+	errs := make(chan error, 2)
+	stores := make(chan *Store, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			s, err := OpenStore(path)
+			errs <- err
+			stores <- s
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("concurrent opener failed: %v", err)
+		}
+		if s := <-stores; s != nil {
+			defer s.Close()
+		}
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cols, err := tableColumns(db, "job_usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"origin", "caller_stable_id", "caller_owner_id"} {
+		if _, ok := cols[c]; !ok {
+			t.Errorf("missing column %q after concurrent migration", c)
+		}
+	}
+}
+
+func TestIsDuplicateColumn(t *testing.T) {
+	if !isDuplicateColumn(errors.New("SQL logic error: duplicate column name: origin (1)")) {
+		t.Error("a duplicate column error was not recognized")
+	}
+	if isDuplicateColumn(errors.New("database is locked")) || isDuplicateColumn(nil) {
+		t.Error("an unrelated error was treated as a duplicate column")
+	}
+}
+
+func TestCheckJournalModeRequiresWAL(t *testing.T) {
+	for _, ok := range []string{"wal", "WAL"} {
+		if err := checkJournalMode(ok); err != nil {
+			t.Errorf("%q refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"delete", "memory", "", "truncate"} {
+		if err := checkJournalMode(bad); err == nil {
+			t.Errorf("%q accepted as WAL", bad)
+		}
+	}
+}
+
+func TestOpenStoreReportsWALOnARealFile(t *testing.T) {
+	store, err := OpenStore(tempDBPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var mode string
+	if err := store.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("journal_mode = %q, %v", mode, err)
 	}
 }

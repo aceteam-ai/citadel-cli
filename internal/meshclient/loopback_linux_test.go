@@ -116,6 +116,12 @@ func dialRegistered(t *testing.T, s *loopbackSrv, tb *regTable) net.Conn {
 // startWithFake starts a server whose fake table needs the endpoint address,
 // which is only known after listening: the table is told once Ready fires.
 func startWithFake(t *testing.T, allowed []uint32, uid uint32, mode string, h http.Handler) (*loopbackSrv, *regTable) {
+	return startWithFakeLimits(t, allowed, uid, mode, h, 0, 0)
+}
+
+// startWithFakeLimits is startWithFake with the lane's own in-flight cap and body
+// read deadline (zero selects the defaults).
+func startWithFakeLimits(t *testing.T, allowed []uint32, uid uint32, mode string, h http.Handler, maxInFlight int, bodyTimeout time.Duration) (*loopbackSrv, *regTable) {
 	t.Helper()
 	tb := &regTable{uid: uid, mode: mode, reg: make(chan netip.AddrPort, 4)}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -129,7 +135,7 @@ func startWithFake(t *testing.T, allowed []uint32, uid uint32, mode string, h ht
 		})
 	}
 	go func() {
-		done <- ServeLoopback(ctx, LoopbackConfig{Addr: "127.0.0.1:0", AllowedUIDs: allowed, Table: tb, Handler: h, Ready: func(a net.Addr) {
+		done <- ServeLoopback(ctx, LoopbackConfig{Addr: "127.0.0.1:0", AllowedUIDs: allowed, Table: tb, Handler: h, MaxInFlight: maxInFlight, BodyReadTimeout: bodyTimeout, Ready: func(a net.Addr) {
 			tb.addr = netip.MustParseAddrPort(a.String())
 			ready <- a
 		}})
@@ -508,4 +514,42 @@ func TestLoopbackReadyIsAfterTheIPv6Bind(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// Each lane has its own in-flight cap: a lane whose slots are all held does not
+// take slots from another lane that shares the same forwarding handler.
+func TestLoopbackLanesDoNotShareInFlightSlots(t *testing.T) {
+	hold := make(chan struct{})
+	entered := make(chan struct{}, 4)
+	shared := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Hold") != "" {
+			entered <- struct{}{}
+			<-hold
+		}
+		_, _ = io.WriteString(w, "served")
+	})
+	laneA, tbA := startWithFakeLimits(t, []uint32{4001}, 4001, "", shared, 1, 0)
+	laneB, tbB := startWithFakeLimits(t, []uint32{4001}, 4001, "", shared, 1, 0)
+	t.Cleanup(func() { close(hold) })
+
+	// Fill lane A's only slot.
+	ca := dialRegistered(t, laneA, tbA)
+	_ = ca.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(ca, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nX-Hold: 1\r\nContent-Length: 2\r\n\r\n{}")
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("lane A's first request never reached the handler")
+	}
+
+	// Lane A is full.
+	out, err := roundTrip(t, dialRegistered(t, laneA, tbA))
+	if err != nil || !strings.Contains(out, "429") || !strings.Contains(out, "busy") {
+		t.Fatalf("a full lane must answer busy: %q %v", out, err)
+	}
+	// Lane B is unaffected.
+	out, err = roundTrip(t, dialRegistered(t, laneB, tbB))
+	if err != nil || !strings.Contains(out, "200 OK") || !strings.HasSuffix(out, "served") {
+		t.Fatalf("a saturated lane A starved lane B: %q %v", out, err)
+	}
 }

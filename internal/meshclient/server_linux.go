@@ -29,10 +29,20 @@ type Config struct {
 	// AllowedUIDs is the explicit allowlist. Empty refuses to serve at all.
 	AllowedUIDs []uint32
 	Handler     http.Handler
+	// MaxInFlight is the socket's own concurrent-request cap (default
+	// DefaultMaxInFlight) and BodyReadTimeout how long a client may take to send
+	// its body (default DefaultBodyReadTimeout). Loopback lanes have their own.
+	MaxInFlight     int
+	BodyReadTimeout time.Duration
 	// Logf receives one line per refused connection streak and each lifecycle
 	// event. Never receives request content.
 	Logf func(format string, args ...any)
 }
+
+// afterDirCheck is a test seam: it runs after the socket's directory has been
+// opened and verified, the window in which a path-based implementation could be
+// redirected by replacing the directory.
+var afterDirCheck func()
 
 // peerUID reads the connecting process's uid from the kernel. A variable so the
 // admission wrapper can be exercised with a fixed answer.
@@ -81,8 +91,14 @@ func (l *admitListener) Accept() (net.Conn, error) {
 	}
 }
 
-// checkSocketDir makes sure the socket's directory exists and is usable by the
-// admitted users, and never changes a directory this call did not create.
+// openSocketDir makes sure the socket's directory exists and is usable by the
+// admitted users, and returns an open handle to it. Every later step (the stale
+// socket removal, the bind, the chmod, the cleanup) goes through that handle, so
+// replacing the directory or one of its ancestors with a symlink after this
+// check cannot redirect them: the checks below were made on the very directory
+// the handle refers to.
+//
+// It never changes a directory this call did not create.
 //
 //   - Missing: created (one level) with the intended mode.
 //   - Existing and dedicated (empty, or holding only the socket itself): it is
@@ -90,49 +106,62 @@ func (l *admitListener) Accept() (net.Conn, error) {
 //     brought to the intended one.
 //   - Existing and anything else (for example /run or a home directory): left
 //     exactly as it is. It must already be owned by this user, not writable by
-//     others, and, when another user must reach the socket, traversable by
-//     others; otherwise the start is refused with a message saying so. Putting
+//     group or others, and, when another user must reach the socket, traversable
+//     by others; otherwise the start is refused with a message saying so. Putting
 //     the socket in a shared directory is allowed only if it already fits.
-func checkSocketDir(dir, sockName string, mode os.FileMode, needOthers bool) error {
+//
+// A directory another user owns or can write to is refused: that user could
+// otherwise swap the socket for a link between our checks and our calls.
+func openSocketDir(dir, sockName string, mode os.FileMode, needOthers bool) (*os.File, error) {
 	created := false
 	if err := os.Mkdir(dir, mode); err == nil {
 		created = true
 	} else if !os.IsExist(err) {
-		return fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
+		return nil, fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
 	}
-	info, err := os.Lstat(dir)
+	// O_NOFOLLOW: a symlink at the final component is refused, not followed.
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s is not a directory this node can use (is it a symlink?): %v", ErrSocketUnsafe, dir, err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+		}
+	}()
+	info, err := f.Stat()
 	if err != nil || !info.IsDir() {
-		return fmt.Errorf("%w: %s is not a directory", ErrSocketUnsafe, dir)
+		return nil, fmt.Errorf("%w: %s is not a directory", ErrSocketUnsafe, dir)
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() {
-		return fmt.Errorf("%w: %s is not owned by the user running the node", ErrSocketUnsafe, dir)
+	st, isStat := info.Sys().(*syscall.Stat_t)
+	if !isStat || int(st.Uid) != os.Getuid() {
+		return nil, fmt.Errorf("%w: %s is not owned by the user running the node", ErrSocketUnsafe, dir)
 	}
 	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%w: %s is writable by other users", ErrSocketUnsafe, dir)
+		return nil, fmt.Errorf("%w: %s is writable by group or other users", ErrSocketUnsafe, dir)
 	}
-	if created {
+	switch {
+	case created:
 		// Mkdir honors the umask; set the exact mode on the directory we made.
-		if err := os.Chmod(dir, mode); err != nil {
-			return fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
+		if err := f.Chmod(mode); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
 		}
-		return nil
-	}
-	if info.Mode().Perm() != mode && dedicatedSocketDir(dir, sockName) {
-		if err := os.Chmod(dir, mode); err != nil {
-			return fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
+	case info.Mode().Perm() != mode && dedicatedSocketDir(f, sockName):
+		if err := f.Chmod(mode); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
 		}
-		return nil
+	case needOthers && info.Mode().Perm()&0o001 == 0:
+		return nil, fmt.Errorf("%w: %s (mode %o) cannot be traversed by the other admitted users, and it is not a dedicated socket directory so its mode is left alone; use a directory used only for the socket", ErrSocketUnsafe, dir, info.Mode().Perm())
 	}
-	if needOthers && info.Mode().Perm()&0o001 == 0 {
-		return fmt.Errorf("%w: %s (mode %o) cannot be traversed by the other admitted users, and it is not a dedicated socket directory so its mode is left alone; use a directory used only for the socket", ErrSocketUnsafe, dir, info.Mode().Perm())
-	}
-	return nil
+	ok = true
+	return f, nil
 }
 
-// dedicatedSocketDir reports whether dir holds nothing but (possibly) the socket.
-func dedicatedSocketDir(dir, sockName string) bool {
-	entries, err := os.ReadDir(dir)
+// dedicatedSocketDir reports whether the open directory holds nothing but
+// (possibly) the socket.
+func dedicatedSocketDir(dir *os.File, sockName string) bool {
+	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return false
 	}
@@ -143,6 +172,16 @@ func dedicatedSocketDir(dir, sockName string) bool {
 	}
 	return true
 }
+
+// fdPath names name inside the open directory through procfs. A unix socket bind
+// resolves it to the directory the descriptor refers to, wherever that directory
+// is now linked.
+func fdPath(dir *os.File, name string) string {
+	return fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), name)
+}
+
+// sameInode reports whether a and b are the same file.
+func sameInode(a, b *unix.Stat_t) bool { return a.Dev == b.Dev && a.Ino == b.Ino }
 
 // Serve listens on cfg.Path and serves cfg.Handler until ctx ends, admitting only
 // users in cfg.AllowedUIDs. An empty allowlist returns an error without creating
@@ -165,42 +204,61 @@ func Serve(ctx context.Context, cfg Config) error {
 			needOthers = true
 		}
 	}
-	if err := checkSocketDir(filepath.Dir(cfg.Path), filepath.Base(cfg.Path), dirMode, needOthers); err != nil {
+	name := filepath.Base(cfg.Path)
+	dir, err := openSocketDir(filepath.Dir(cfg.Path), name, dirMode, needOthers)
+	if err != nil {
 		return err
 	}
-	if st, err := os.Lstat(cfg.Path); err == nil {
-		owner, ok := st.Sys().(*syscall.Stat_t)
-		if st.Mode()&os.ModeSocket == 0 || !ok || int(owner.Uid) != os.Getuid() {
+	defer dir.Close()
+	if afterDirCheck != nil {
+		afterDirCheck()
+	}
+	dfd := int(dir.Fd())
+
+	// A leftover socket from an earlier run is removed, relative to the verified
+	// directory and without following a link at the name. Anything else there is
+	// left alone and refused.
+	var old unix.Stat_t
+	switch err := unix.Fstatat(dfd, name, &old, unix.AT_SYMLINK_NOFOLLOW); {
+	case err == nil:
+		if old.Mode&unix.S_IFMT != unix.S_IFSOCK || int(old.Uid) != os.Getuid() {
 			return ErrSocketUnsafe
 		}
-		if err := os.Remove(cfg.Path); err != nil {
+		if err := unix.Unlinkat(dfd, name, 0); err != nil {
 			return fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
 		}
-	} else if !os.IsNotExist(err) {
+	case !errors.Is(err, unix.ENOENT):
 		return ErrSocketUnsafe
 	}
 
 	// No umask juggling (it is process-wide): the socket is chmodded right after
 	// it is created, before the accept loop starts, and admission is by peer uid
 	// at accept, so a connection made in that instant is still checked.
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: cfg.Path, Net: "unix"})
+	bindPath := fdPath(dir, name)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: bindPath, Net: "unix"})
 	if err != nil {
 		return fmt.Errorf("mesh chat client socket: listen: %w", err)
 	}
 	ln.SetUnlinkOnClose(false)
-	created, statErr := os.Lstat(cfg.Path)
+	var created unix.Stat_t
+	statErr := unix.Fstatat(dfd, name, &created, unix.AT_SYMLINK_NOFOLLOW)
 	defer func() {
 		_ = ln.Close()
-		if cur, err := os.Lstat(cfg.Path); err == nil && statErr == nil && os.SameFile(created, cur) {
-			_ = os.Remove(cfg.Path)
+		// Remove only the socket this call created.
+		var cur unix.Stat_t
+		if statErr == nil && unix.Fstatat(dfd, name, &cur, unix.AT_SYMLINK_NOFOLLOW) == nil && sameInode(&created, &cur) {
+			_ = unix.Unlinkat(dfd, name, 0)
 		}
 	}()
-	if err := os.Chmod(cfg.Path, sockMode); err != nil {
+	if statErr != nil || created.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		return fmt.Errorf("%w: the socket was not created where expected", ErrSocketUnsafe)
+	}
+	if err := chmodSocketAt(dfd, name, &created, sockMode); err != nil {
 		return fmt.Errorf("mesh chat client socket: chmod: %w", err)
 	}
 
 	srv := &http.Server{
-		Handler:           cfg.Handler,
+		Handler:           newLimitHandler(cfg.Handler, cfg.MaxInFlight, cfg.BodyReadTimeout),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		// No WriteTimeout: a model stream can run for minutes.
@@ -217,3 +275,23 @@ func Serve(ctx context.Context, cfg Config) error {
 
 // Supported reports whether this build can serve the client socket.
 const Supported = true
+
+// chmodSocketAt sets the mode of the socket name inside the directory dfd without
+// following a link: the name is opened O_PATH|O_NOFOLLOW, shown to be the socket
+// this call created, and changed through that descriptor, so a replacement of the
+// name after the check changes nothing else.
+func chmodSocketAt(dfd int, name string, want *unix.Stat_t, mode os.FileMode) error {
+	pfd, err := unix.Openat(dfd, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(pfd)
+	var got unix.Stat_t
+	if err := unix.Fstat(pfd, &got); err != nil {
+		return err
+	}
+	if got.Mode&unix.S_IFMT != unix.S_IFSOCK || !sameInode(want, &got) {
+		return fmt.Errorf("%w: the socket was replaced while it was being set up", ErrSocketUnsafe)
+	}
+	return os.Chmod(fmt.Sprintf("/proc/self/fd/%d", pfd), mode)
+}

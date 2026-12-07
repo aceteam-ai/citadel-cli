@@ -510,3 +510,44 @@ func TestMeshChat_CompressionRequestIsNotForwardedSoUsageStaysReadable(t *testin
 		t.Errorf("usage not read: %+v", meter.results)
 	}
 }
+
+// A metered call that never gets an answer from its engine ends at the handler
+// deadline and its record is finalized by the handler, rather than staying held
+// for the sweep to release as interrupted.
+func TestMeshChat_HandlerDeadlineEndsAStuckCallAndFinalizesItsRecord(t *testing.T) {
+	meter := &fakeMeter{}
+	unblock := make(chan struct{})
+	engine := func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	}
+	gw, hits := meteredGateway(t, engine, meter)
+	// Registered after the engine server's own cleanup, so it runs first and
+	// lets a still-blocked engine handler return before the server closes.
+	t.Cleanup(func() { close(unblock) })
+	gw.meshChatDeadline = 200 * time.Millisecond
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	gw.BuildHandler().ServeHTTP(rec, peerChat(chatBody))
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("stuck call ran %v, want it cut at the deadline", took)
+	}
+	if atomic.LoadInt32(hits) != 1 {
+		t.Fatalf("engine hit %d times, want 1", atomic.LoadInt32(hits))
+	}
+	if len(meter.results) != 1 {
+		t.Fatalf("want one finalized record, got %d", len(meter.results))
+	}
+	if r := meter.results[0]; r.Success || r.Err != "deadline_exceeded" {
+		t.Errorf("deadline not recorded: %+v", r)
+	}
+}
+
+func TestMeshChatHandlerDeadlineIsBounded(t *testing.T) {
+	if MeshChatHandlerDeadline <= 0 || MeshChatHandlerDeadline > 12*time.Minute {
+		t.Fatalf("MeshChatHandlerDeadline = %v", MeshChatHandlerDeadline)
+	}
+}

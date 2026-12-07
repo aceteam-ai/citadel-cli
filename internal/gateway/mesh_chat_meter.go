@@ -30,6 +30,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -118,12 +119,24 @@ func meshCallerFrom(ctx context.Context) *MeshPeerIdentity {
 // no storage detail.
 const errMeshChatMeterUnavailable = "this node cannot record usage for mesh calls right now, so the call was refused"
 
+// MeshChatHandlerDeadline bounds how long a metered call may run once its usage
+// record is reserved: the swap wait, the engine call and the copy of the response
+// all share it. The gateway's server WriteTimeout does not bound this (it only
+// fails a write, and a call still waiting on its engine writes nothing), so the
+// bound is enforced on the request context. The node's sweep of reservations that
+// were never finalized waits strictly longer than this (see heldMeshChatBound in
+// cmd), so a call that is still running is never released as interrupted.
+const MeshChatHandlerDeadline = 10 * time.Minute
+
 // meshChatSession is one metered call in flight.
 type meshChatSession struct {
 	span   MeshChatSpan
 	mw     *meterWriter
 	req    *http.Request
 	engine string
+	// ctx is the deadline-bounded context the call runs under; nil when the
+	// session was built without one.
+	ctx context.Context
 }
 
 // maxMeshChatModelLen bounds the model name of a metered call. Real model ids are
@@ -207,6 +220,9 @@ func (m *meshChatSession) finish() {
 		res.TotalTokens = res.PromptTokens + res.CompletionTokens
 	}
 	switch {
+	case m.ctx != nil && errors.Is(m.ctx.Err(), context.DeadlineExceeded):
+		// Checked first: a stream cut by the deadline already sent a 200.
+		res.Err = "deadline_exceeded"
 	case status < 200 || status > 299:
 		res.Err = "http_" + strconv.Itoa(status)
 	case m.req.Context().Err() != nil:

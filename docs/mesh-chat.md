@@ -26,9 +26,11 @@ A call whose usage cannot be recorded is refused with `503 usage_unavailable`
 before the engine is contacted. The record is reserved first and completed after.
 If the process dies, or completing the record fails, the worker's periodic sweep
 releases the reservation as an interrupted call (unknown tokens) once it is older
-than 15 minutes, so the call still shows up exactly once. The age bound keeps the
-sweep from releasing a call another process (a concurrent `citadel serve`) is
-still serving.
+than 15 minutes, so the call still shows up exactly once. A served call is itself
+bounded to 10 minutes (a deadline on the request, covering the engine and any model
+swap), so the age bound always exceeds how long a live call can run and the sweep
+never releases a call another process (a concurrent `citadel serve`) is still
+serving.
 
 A call the node answers without touching an engine (an unknown model, nothing to
 swap in) writes no record. A model name longer than 256 bytes is refused before
@@ -77,8 +79,11 @@ location they can traverse. Prefer a dedicated directory used only for the socke
 (the node creates it, one level deep, if it is missing). The node never changes
 the mode of a directory it did not create or that holds other files, such as
 `/run` or a home directory: it uses one that already fits (owned by the node's
-user, not writable by others, traversable by others when another user is listed)
-and otherwise refuses to start and says why.
+user, not writable by group or others, traversable by others when another user is
+listed) and otherwise refuses to start and says why (the worker logs it and keeps
+running without the socket). The directory is opened without following a link and
+verified once; the stale-socket removal, the bind and the chmod then go through that
+open handle, so swapping the directory for a symlink afterwards redirects nothing.
 
 From the local process:
 
@@ -150,8 +155,10 @@ value works, because the listener never reads `Authorization`.
   admission there, so no one else can bind the IPv6 port. If that port is already
   taken the node logs who holds it and still serves IPv4.
 - Only `POST /v1/chat/completions` and `/v1/completions` are forwarded (no model
-  list endpoint); streaming is relayed. At most a few requests are in flight across
-  all lanes and the socket.
+  list endpoint); streaming is relayed. Each lane, and the socket, has its own cap of
+  8 requests in flight, so one lane cannot starve another. A slot is held while the
+  body is read, which must finish within 30 seconds (otherwise `408` and the slot is
+  freed), and while the call is forwarded.
 
 ### Keep the lane port from being taken
 

@@ -13,8 +13,9 @@
 // only known after the response, so the record is reserved (usage.Store.Reserve)
 // before the engine is contacted and completed afterwards (Finalize). A failed
 // reservation is a refusal; a failed finalize leaves the reservation in place, and
-// a worker restart releases it as an interrupted call (ReleaseHeld) with unknown
-// tokens, so the call still appears exactly once. No store at all is the same
+// the sweep (sweepHeldMeshChat: once at start, then every minute while the worker
+// or `citadel serve` runs) releases it as an interrupted call with unknown tokens
+// once it is older than heldMeshChatBound, so the call still appears exactly once. No store at all is the same
 // refusal: newUsageMeshChatMeter(nil, ...) refuses every Begin.
 //
 // # Receipt
@@ -165,7 +166,7 @@ func (s *usageMeshChatSpan) End(res gateway.MeshChatResult) error {
 	err := s.meter.store.Finalize(s.rowID, rec)
 	if err != nil {
 		// One retry for a transient lock; after that the reservation stays held
-		// and the next worker start releases it as an interrupted call.
+		// and the sweep releases it as an interrupted call once it is old enough.
 		err = s.meter.store.Finalize(s.rowID, rec)
 	}
 	if err != nil {
@@ -175,11 +176,15 @@ func (s *usageMeshChatSpan) End(res gateway.MeshChatResult) error {
 }
 
 // heldMeshChatBound is how old a held reservation must be before the sweep
-// releases it. It is well above the longest a served call can run (the gateway's
-// write timeout bounds a response), so a reservation a live process is still
-// serving, including one owned by a concurrent `citadel serve`, is never released
-// under it.
-const heldMeshChatBound = 15 * time.Minute
+// releases it. It is strictly above gateway.MeshChatHandlerDeadline, which bounds
+// how long a metered call may run (the gateway enforces it on the request
+// context; the server WriteTimeout does not bound a call still waiting on its
+// engine). So a reservation a live handler is still serving, including one owned
+// by a concurrent `citadel serve`, is finalized by that handler before the sweep
+// can reach it, and the margin covers the finalize itself and clock skew between
+// the two processes. TestHeldMeshChatBoundIsAboveTheHandlerDeadline pins the
+// relationship.
+const heldMeshChatBound = gateway.MeshChatHandlerDeadline + 5*time.Minute
 
 // heldMeshChatSweepInterval is how often the running worker sweeps.
 const heldMeshChatSweepInterval = time.Minute
