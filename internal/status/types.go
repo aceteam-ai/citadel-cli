@@ -83,6 +83,12 @@ type NodeStatus struct {
 	// worker.LaneSnapshot by cmd/work.go's laneActivityFrom (internal/status
 	// cannot import internal/worker); TestLaneShapeParity pins the two shapes.
 	Lanes []LaneActivity `json:"lanes,omitempty"`
+	// DocumentParse lists the installed document-parse engines (registry role
+	// document_parse, citadel-cli#2298) with their served model, native output
+	// format and whether each is running, so the platform can route document
+	// parsing by role. Additive/omitempty: nil on a node with none installed or
+	// a legacy build.
+	DocumentParse []DocumentParseEngine `json:"document_parse,omitempty"`
 	// PairingDisplay advertises which surfaces this node can currently render
 	// a platform-pushed node:exec pairing code on (citadel-cli#659 P0). Nil
 	// means no capability -- the backend's `_node_screen_delivery` falls

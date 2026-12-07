@@ -36,6 +36,28 @@ func (r *Registry) All() []Engine {
 	return out
 }
 
+// NewRegistry builds a Registry from explicit specs, for callers (tests of
+// code that consumes the registry) that need a shape the real ServiceMap does
+// not have, such as two document-parse engines. Production code uses Default.
+func NewRegistry(specs ...EngineSpec) *Registry {
+	engines := make(map[string]Engine, len(specs))
+	for _, spec := range specs {
+		engines[spec.Name] = specEngine{spec: spec}
+	}
+	return &Registry{engines: engines}
+}
+
+// WithRole returns every registered Engine whose Role is role, sorted by name.
+func (r *Registry) WithRole(role Role) []Engine {
+	var out []Engine
+	for _, e := range r.All() {
+		if e.Spec().Role == role {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 var defaultRegistry = buildRegistry()
 
 // Default returns the package's Registry, built once at init from the
@@ -192,6 +214,8 @@ func buildSpec(name string) EngineSpec {
 		ManagedProbe:     stringInSlice(managedProbeEngineNames, name),
 		MetricsPort:      services.InferenceMetricsPorts()[name],
 		SelfProvisioning: selfProvisioningEngines[name],
+		Role:             roleByEngine[name],
+		OutputFormat:     outputFormatByEngine[name],
 	}
 }
 

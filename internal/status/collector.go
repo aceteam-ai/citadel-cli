@@ -562,6 +562,12 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 		c.applyModelHotswap(status, reported)
 	}
 
+	// Advertise the installed document-parse engines (citadel-cli#2298),
+	// derived from the registry role plus what this pass found running or
+	// materialized. Runs after hotswap so an installed-but-stopped engine it
+	// already listed is classified, not duplicated.
+	status.DocumentParse = c.documentParseEngines(status)
+
 	// Include cached capabilities if available. Copy the cached struct rather
 	// than aliasing it, so populating the per-heartbeat capability flags below
 	// does not mutate the shared cached value (Collect may run concurrently for
