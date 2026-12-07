@@ -297,3 +297,30 @@ func TestHotswapAdvertisesPerModelVRAMEstimate(t *testing.T) {
 		t.Fatalf("running 500M estimate = %d, want %d", st.Services[0].VRAMEstimateMB, got.VRAMEstimateMB)
 	}
 }
+
+// Collect must pass the provider through: fails if the CollectorConfig field is
+// not wired into the collector.
+func TestCollectCarriesTheDocumentParseDefault(t *testing.T) {
+	dir := t.TempDir()
+	installParser(t, dir, "unlimited-ocr", "")
+	installParser(t, dir, "granite-docling", "")
+	st, err := NewCollector(CollectorConfig{
+		ConfigDir:            dir,
+		DocumentParseDefault: func() (string, string) { return "unlimited-ocr", "" },
+	}).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := 0
+	for _, e := range st.DocumentParse {
+		if e.Default {
+			defaults++
+			if e.Engine != "unlimited-ocr" {
+				t.Errorf("default marked on %s", e.Engine)
+			}
+		}
+	}
+	if defaults != 1 {
+		t.Fatalf("document_parse = %+v", st.DocumentParse)
+	}
+}

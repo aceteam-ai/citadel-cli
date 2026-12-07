@@ -28,11 +28,13 @@ if #entries > 0 then
   end
 end
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-if acknowledged == 1 and (kind == 'FILE_FETCH' or kind == 'OBJECT_PULL' or kind == 'LANE_OPERATION' or kind == 'SESSION_TRANSCRIPT_READ') then redis.call('XDEL', KEYS[1], ARGV[2]) end
+if acknowledged == 1 and (kind == 'FILE_FETCH' or kind == 'OBJECT_PULL' or kind == 'LANE_OPERATION' or kind == 'SESSION_TRANSCRIPT_READ' or kind == 'DOCUMENT_PARSE') then redis.call('XDEL', KEYS[1], ARGV[2]) end
 return acknowledged
 `)
 
 // AckFileFetchJob atomically acknowledges and removes a FILE_FETCH delivery.
+// The same removal applies to every other kind in the script above, including
+// DOCUMENT_PARSE (citadel-cli#2298), whose entry carries the page bytes.
 func (c *Client) AckFileFetchJob(ctx context.Context, queue, messageID string) error {
 	if queue == "" {
 		queue = c.queueName

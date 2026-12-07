@@ -215,6 +215,21 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 		llmHandler = llmHandler.WithSwapper(swapper)
 	}
 	handlers = append(handlers, llmHandler)
+	// DOCUMENT_PARSE (citadel-cli#2298): parse a page with an installed
+	// document_parse engine (unlimited-ocr, granite-docling). Registered
+	// unconditionally; it advertises itself only while a parser is installed
+	// (CanHandle). It shares llm_inference's SwapManager so a parser swap and a
+	// chat swap are one single-flight on the node, and reads the node default
+	// from the machine-convergent node config dir.
+	docParse := worker.NewDocumentParseHandler(worker.DocumentParseConfig{
+		ConfigDir: opts.ConfigDir,
+		NodeDir:   network.GetNodeConfigDir,
+		Log:       opts.HandlerLog,
+	})
+	if swapper != nil {
+		docParse = docParse.WithSwapper(swapper)
+	}
+	handlers = append(handlers, docParse)
 	// document_rasterize (issue #675): render selected PDF pages to images so a
 	// scanned document can reach an OCR model, which only accepts raster images.
 	// Registered unconditionally alongside llm_inference: it needs no workspace

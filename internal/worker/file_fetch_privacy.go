@@ -16,6 +16,10 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 	if kind == JobTypeLaneOperation {
 		return s.client.AckLaneOperationJob(ctx, queue, messageID)
 	}
+	// A document page rides the entry as base64; remove it once terminal.
+	if kind == JobTypeDocumentParse {
+		return s.client.AckFileFetchJob(ctx, queue, messageID)
+	}
 	if kind == JobTypeSessionTranscriptRead {
 		return s.client.AckSessionTranscriptReadJob(ctx, queue, messageID)
 	}
