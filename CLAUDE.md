@@ -1262,6 +1262,17 @@ environment, so same-user processes are outside the threat model; see
 `docs/lane-binding.md`. Whether anything writes `mcp:lane:binding` is decided
 by the platform side, not by this repo.
 
+`laneop.harnessExecutables` owns which harnesses a lane binding can name (Codex,
+Claude Code and Qwen Code, #2309) and the executable names pinned for each;
+`supportedHarness` gates `VerifyBinding` and `BindTickets.Issue`, and
+`pinnedTargets` builds the pins for `NewBindProver` and `NewHarnessVerifier`.
+Qwen Code is `qwen` (its pinned executable is the registry binary,
+`TestHarnessKindsMatchRegistry`) and goes through the same pinned-inode check as
+the others; the bound-process recheck is harness-agnostic. The platform's lane
+vocabulary does not name `qwen` yet. `ReadScreen` has no live Qwen fixtures:
+only that unrecognized screens refuse and type nothing is pinned, and send
+acceptance against a live Qwen Code is pending; see `docs/lane-binding.md`.
+
 `worker.SessionTranscriptReadHandler` owns `SESSION_TRANSCRIPT_READ`: a bounded
 page of a bound lane's Claude Code, Codex or Qwen Code conversation (`sessiontranscript.qwenAdapter`, `docs/session-transcript-reader.md`). It takes the same exact
 per-node stream, payload node id, live shell permission with passcode and

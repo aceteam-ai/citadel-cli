@@ -165,20 +165,18 @@ func installedTarget(name string, uid uint32) (installedHarness, bool) {
 	return target, true
 }
 
-func installedTargets(harness string) []installedHarness {
-	names := []string{"codex"}
-	if harness == "claude-code" {
-		names = []string{"claude", "claude-code"}
-	} else if harness != "codex" {
-		return nil
-	}
-	var targets []installedHarness
-	for _, name := range names {
-		if target, ok := installedTarget(name, uint32(os.Getuid())); ok {
-			targets = append(targets, target)
+// pinnedTargets pins every supported harness through lookup. A harness whose
+// executable is not installed has an empty list, which refuses every bind.
+func pinnedTargets(lookup func(name string, uid uint32) (installedHarness, bool)) map[string][]installedHarness {
+	pinned := map[string][]installedHarness{}
+	for harness, names := range harnessExecutables {
+		for _, name := range names {
+			if target, ok := lookup(name, uint32(os.Getuid())); ok {
+				pinned[harness] = append(pinned[harness], target)
+			}
 		}
 	}
-	return targets
+	return pinned
 }
 
 func samePinnedFile(path string, pinned os.FileInfo) bool {
@@ -285,10 +283,10 @@ func scanProcNames(ctx context.Context, root string, limit int, visit func(int))
 // NewHarnessVerifier pins the worker's installed harness inodes at startup.
 // An unknown or replaced install refuses binding until the worker restarts.
 func NewHarnessVerifier() func(context.Context, int, string) bool {
-	targets := map[string][]installedHarness{
-		"codex":       installedTargets("codex"),
-		"claude-code": installedTargets("claude-code"),
-	}
+	return newHarnessVerifier(pinnedTargets(installedTarget))
+}
+
+func newHarnessVerifier(targets map[string][]installedHarness) func(context.Context, int, string) bool {
 	return func(ctx context.Context, root int, harness string) bool {
 		allowed := targets[harness]
 		if len(allowed) == 0 {

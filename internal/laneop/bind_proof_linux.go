@@ -69,9 +69,7 @@ func matchingLaneLabels(root string, panePID int, matches []harnessCandidate) (s
 // A proof starts at the Unix socket peer, walks to one tmux pane root and
 // derives the lane label from that root's environment.
 func NewBindProver(run Exec) func(context.Context, int) (BindFacts, error) {
-	return newBindProver(run, map[string][]installedHarness{
-		"codex": installedTargets("codex"), "claude-code": installedTargets("claude-code"),
-	})
+	return newBindProver(run, pinnedTargets(installedTarget))
 }
 
 // ptraceScopePath is the Yama setting a proof requires. Tests point it at a

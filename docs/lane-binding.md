@@ -54,6 +54,48 @@ the passcode but not from the live shell permission, which is read before the
 ticket is consumed and again before facts are returned. The ticket is a
 retained-payload secret and is dropped from every retained copy.
 
+## Supported harnesses
+
+`laneop.harnessExecutables` is the list of harnesses a binding can name, and
+the executable names each is pinned from on the worker's `PATH`. Codex, Claude
+Code and Qwen Code take the same path: the same process, pane and label proof,
+the same pinned-inode process check, the same ticket, and the same
+bound-process recheck around capture and send. A Qwen Code install is the npm
+script `@qwen-code/qwen-code` (the harness registry's `binary` for the `qwen`
+entry is `qwen`), so the process must be the pinned `node` binary running that
+exact script, as for the other node-based harnesses. A pinned Qwen process never
+satisfies a Codex or Claude Code binding, or the other way round.
+
+The harness name is `qwen`. That matches the harness name the transcript reader
+and the lane inventory already use for Qwen Code. It is a node-side choice: the
+platform's lane vocabulary today is `codex` and `claude-code`, and the platform
+side has to learn `qwen` before it can bind a Qwen lane. The registry alias
+`qwen-code` and any unknown name are refused.
+
+If a Qwen Code process starts a child whose command line also names the pinned
+script, two processes of the same chain match; `selectHarness` accepts that only
+for a script wrapper whose direct child is a pinned native binary, so any other
+shape refuses. A child that does not name the pinned script as its first
+argument does not match and is not a candidate. Neither shape has been observed
+against a live Qwen Code.
+
+### Screen recognition for Qwen Code lanes
+
+`ReadScreen` is harness-agnostic and has no fixtures captured from a live Qwen
+Code terminal. What is pinned (`TestQwenSendRefusesWhatItCannotRecognize`, with
+synthetic screens): a send into a screen the recognizer cannot prove is an input
+box refuses with `unknown_screen` and types nothing, and a box that shows text
+refuses with `human_draft_pending`. What is not established: how Qwen Code's
+real input box, placeholder text, busy marker and confirmation dialogs look in a
+plain capture. If its box matches the generic framed-box rule with an empty
+draft, a send would type into it; if its busy marker is not `esc to interrupt`,
+the busy flag will read false.
+
+Remaining before Qwen Code lanes are fully supported for send: capture real
+screens (idle, busy, confirmation) from a live Qwen Code, add reviewed fixtures
+and recognizer rules for them, and confirm the busy wording. That is native
+acceptance after merge. Capture needs no recognizer.
+
 ## Trust boundary
 
 The lane label proves what the pane root's environment says, not the owner's
