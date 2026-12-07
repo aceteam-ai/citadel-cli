@@ -484,7 +484,7 @@ func startBindServer(t *testing.T, prove func(context.Context, int) (BindFacts, 
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &socketHarness{dir: dir, store: &BindTickets{}, done: make(chan error, 1), stop: cancel}
-	go func() { h.done <- ServeBindTickets(ctx, dir, h.store, prove) }()
+	go func() { h.done <- ServeBindTickets(ctx, dir, h.store, prove, t.Logf) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -791,14 +791,11 @@ func TestPeerHoldNeverSignalsAfterClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved := pidfdSignal
 	var probes atomic.Int32
-	pidfdSignal = func(int, unix.Signal, *unix.Siginfo, int) error {
+	hold := &peerHold{pidfd: fd, pid: os.Getpid(), probe: func(int, int) bool {
 		probes.Add(1)
-		return unix.EBADF
-	}
-	t.Cleanup(func() { pidfdSignal = saved })
-	hold := &peerHold{pidfd: fd, pid: os.Getpid()}
+		return false
+	}}
 	hold.close()
 	hold.close() // idempotent, never closes the number twice
 	// The closed flag has to answer, not a syscall on a descriptor number

@@ -67,7 +67,7 @@ func TestBindSocketHoldsOneUseTicketUntilClientCloses(t *testing.T) {
 	go func() {
 		served <- ServeBindTickets(ctx, dir, store, func(context.Context, int) (BindFacts, error) {
 			return sampleBindFacts(), nil
-		})
+		}, t.Logf)
 	}()
 	var reply BindSocketReply
 	var conn interface{ Close() error }
@@ -114,5 +114,92 @@ func TestTransientAcceptClassification(t *testing.T) {
 		if transientAccept(err) {
 			t.Errorf("%v was classified as transient", err)
 		}
+	}
+}
+
+// scriptedAcceptor returns its steps in order, then blocks until ctx ends.
+type scriptedAcceptor struct {
+	steps []acceptStep
+	ctx   context.Context
+}
+
+type acceptStep struct {
+	conn *net.UnixConn
+	err  error
+}
+
+func (a *scriptedAcceptor) AcceptUnix() (*net.UnixConn, error) {
+	if len(a.steps) == 0 {
+		<-a.ctx.Done()
+		return nil, net.ErrClosed
+	}
+	step := a.steps[0]
+	a.steps = a.steps[1:]
+	return step.conn, step.err
+}
+
+func TestBindAcceptLoopLogsOncePerEMFILEStreak(t *testing.T) {
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unixConn := func(fd int, name string) *net.UnixConn {
+		file := os.NewFile(uintptr(fd), name)
+		defer file.Close()
+		conn, err := net.FileConn(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn.(*net.UnixConn)
+	}
+	accepted := unixConn(pair[0], "accepted")
+	peer := unixConn(pair[1], "peer")
+	defer peer.Close()
+
+	emfile := &net.OpError{Op: "accept", Net: "unix", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
+	refused := &net.OpError{Op: "accept", Net: "unix", Err: os.NewSyscallError("accept4", syscall.EBADF)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	acceptor := &scriptedAcceptor{ctx: ctx, steps: []acceptStep{
+		{err: emfile}, {err: emfile}, {err: emfile},
+		{conn: accepted},
+		{err: emfile}, {err: emfile},
+		{err: refused},
+	}}
+	served := make(chan *net.UnixConn, 1)
+	serve := func(conn *net.UnixConn) {
+		defer conn.Close()
+		served <- conn
+	}
+	var logged []error
+	logf := func(format string, args ...any) {
+		for _, arg := range args {
+			if err, ok := arg.(error); ok {
+				logged = append(logged, err)
+			}
+		}
+	}
+	err = serveBindListener(ctx, acceptor, make(chan struct{}, MaxBindTickets), serve, logf, time.Millisecond)
+	if !errors.Is(err, ErrBindTicket) {
+		t.Fatalf("non-transient accept error returned %v, want ErrBindTicket", err)
+	}
+	if len(logged) != 2 {
+		t.Fatalf("logged %d transient accept errors, want one per streak (2): %v", len(logged), logged)
+	}
+	for _, err := range logged {
+		if !errors.Is(err, syscall.EMFILE) {
+			t.Fatalf("logged %v, want EMFILE", err)
+		}
+	}
+	select {
+	case conn := <-served:
+		if conn != accepted {
+			t.Fatal("served a connection other than the accepted one")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the successful accept was not served")
+	}
+	if len(acceptor.steps) != 0 {
+		t.Fatalf("%d scripted accept steps left unused", len(acceptor.steps))
 	}
 }

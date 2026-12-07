@@ -15,9 +15,13 @@ ancestry, the installed harness executable, the tmux pane and server, and the
 lane label from the pane root's environment. A readable harness environment
 must carry the same label. The harness may be a descendant of the pane root or
 the pane root itself (a pane started directly with the harness, or a wrapper
-that exec'd it). A pinned native harness whose direct parent is a pinned script
-wrapper of the same kind counts as one harness (any third harness in the chain
-is still refused).
+that exec'd it).
+
+As a rule, the bind is refused when two harnesses appear in the chain from the
+peer up to and including the pane root: a harness started inside another
+harness does not get a binding. There is one exception. A pinned native
+harness whose direct parent is a pinned script wrapper of the same kind counts
+as one harness. A third harness in the chain is always refused, wrapper or not.
 
 Linux Yama `ptrace_scope` must exist and be between 1 and 3. A missing file or
 a value of 0 refuses binding.

@@ -526,7 +526,7 @@ func startNodeLaneBindSocket(ctx context.Context, opts nodeJobHandlerOpts) {
 	// harness updates itself.
 	prove := laneop.RecordBoundKinds(laneop.NewBindProver(nativeLaneExec()), opts.PermissionsDir)
 	go func() {
-		if err := laneop.ServeBindTickets(ctx, opts.PermissionsDir, opts.BindTickets, prove); err != nil && opts.HandlerLog != nil {
+		if err := laneop.ServeBindTickets(ctx, opts.PermissionsDir, opts.BindTickets, prove, opts.HandlerLog); err != nil && opts.HandlerLog != nil {
 			opts.HandlerLog("local lane bind socket unavailable: %v", err)
 		}
 	}()
