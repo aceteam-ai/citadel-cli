@@ -302,7 +302,10 @@ func TestDocLangRandomTagSoup(t *testing.T) {
 		"<list_item>", "</list_item>", "<unordered_list>", "</unordered_list>", "<picture>", "</picture>", "<caption>", "</caption>",
 		"<loc_1>", "<loc_250>", "<loc_9999999999999999999999>", "<", ">", "</", "/>", "&amp;", "&bogus;", "word ", "\n\n", "`", "|",
 		"<section_header_level_3>", "</section_header_level_3>", "<code>", "</code>", "<unknown_tag>", "<doclang>", "</doclang>",
-		"<end_of_utterance>", "<|end_of_text|>", "<formula>", "</formula>", "<x/>", "<br/>"}
+		"<end_of_utterance>", "<|end_of_text|>", "<formula>", "</formula>", "<x/>", "<br/>",
+		`<location value="1"/>`, `<location value="250"/>`, `<location value="x"/>`, `<location value="-3"/>`, "<location/>", "</location>",
+		`<layer value="furniture"/>`, `<heading level="2">`, "</heading>", `<heading level="x">`,
+		"<list>", `<list class="ordered">`, "</list>", "<ldiv>", "</ldiv>", "<ldiv/>", "<marker>", "</marker>", "<page_header>", "</page_header>"}
 	for i := 0; i < 3000; i++ {
 		var sb strings.Builder
 		for j, n := 0, rng.Intn(60); j < n; j++ {
@@ -346,6 +349,9 @@ func TestDocLangScanTag(t *testing.T) {
 		{"<text", "", false, false, 0, false},
 		{"<text <b>", "", false, false, 0, false},
 		{"<|end_of_text|>", "", false, false, 0, false},
+		{`<location value="50"/>`, "location", false, true, 22, true},
+		{`<heading level="2">`, "heading", false, false, 19, true},
+		{`</location value="1">`, "", false, false, 0, false},
 	}
 	for _, c := range cases {
 		name, closing, self, n, ok := scanTag(c.in)
