@@ -92,13 +92,21 @@ func hostsOverlap(want, have []string) bool {
 	return true
 }
 
+// hostAddrsOverlap reports whether the compose-bound address a and the
+// engine-reported address b can be the same bind.
 func hostAddrsOverlap(a, b string) bool {
 	if isWildcardHost(a) || isWildcardHost(b) {
 		return true
 	}
 	pa, errA := netip.ParseAddr(a)
 	pb, errB := netip.ParseAddr(b)
-	if errA != nil || errB != nil {
+	// a is the address the incoming compose binds. When it is not a literal IP
+	// (an unresolved ${VAR:-default} or any other text) it cannot be compared:
+	// it is unknown, which overlaps, never a mismatch.
+	if errA != nil {
+		return true
+	}
+	if errB != nil {
 		return strings.EqualFold(a, b)
 	}
 	return pa.Unmap() == pb.Unmap()
@@ -171,6 +179,9 @@ func ModuleContainerNames(module, servicesDir string) []string {
 	if !found {
 		add("citadel-" + module)
 	}
+	// The pinned or default name above is added without label evidence (the same
+	// exposure as assuming citadel-<module>); only the engine-listed names below
+	// are backed by the project label and name match.
 	for _, pub := range containerInventoryFn() {
 		if svc, ok := managedServiceFor(pub, services, project); ok && svc == module {
 			add(pub.Name)

@@ -81,12 +81,21 @@ func TestComposePublishedHosts(t *testing.T) {
         published: 8210
         host_ip: 10.0.0.5
         protocol: udp
+      - "${BIND:-127.0.0.1}:8211:80"
+      - "${B}:8212:80/udp"
+      - "${BIND:-/run}:${PORT:-8213}:80"
+      - target: 80
+        published: 8214
+        host_ip: "${LONG_IP:-10.0.0.9}"
 `)
 	want := map[PortSpec][]string{
 		{8207, "tcp"}: {""},
 		{8208, "udp"}: {"127.0.0.1"},
 		{8209, "udp"}: {"::1"},
 		{8210, "udp"}: {"10.0.0.5"},
+		{8211, "tcp"}: {"${BIND:-127.0.0.1}"},
+		{8212, "udp"}: {"${B}"},
+		{8214, "tcp"}: {"${LONG_IP:-10.0.0.9}"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("hosts = %+v, want %+v", got, want)
@@ -107,6 +116,10 @@ func TestUpdateInPlace_OwnershipMatchesHostAddress(t *testing.T) {
 		{"compose wildcard overlaps", "", "127.0.0.1", false},
 		{"engine reports no address", "127.0.0.1", "", false},
 		{"different specific address", "127.0.0.1", "192.168.1.5", true},
+		// An address that is interpolated cannot be compared: it is unknown, so
+		// the module's own container is still own.
+		{"interpolated address with default", "${BIND:-127.0.0.1}", "127.0.0.1", false},
+		{"interpolated address without default", "${B}", "192.168.1.5", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

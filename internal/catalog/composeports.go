@@ -108,7 +108,11 @@ func composePublishedBinds(composeText string) []portBind {
 // field, host IP (empty when none is named) and protocol suffix. ok is false
 // when the entry names no host port (a bare container port).
 func splitShortPort(entry string) (host, ip, proto string, ok bool) {
-	entry = strings.TrimSpace(entry)
+	// An interpolation such as ${BIND:-127.0.0.1} carries colons (and may carry
+	// a slash) of its own. Mask them so it stays one field, and restore them in
+	// the host IP, which is then unresolved text rather than a mangled fragment.
+	entry, restore := maskInterpolations(strings.TrimSpace(entry))
+	defer func() { ip = restore(ip) }()
 	if i := strings.LastIndex(entry, "/"); i >= 0 {
 		entry, proto = entry[:i], entry[i+1:]
 	}
@@ -130,6 +134,39 @@ func splitShortPort(entry string) (host, ip, proto string, ok bool) {
 		ip = fields[0]
 	}
 	return fields[len(fields)-2], ip, proto, true
+}
+
+// maskInterpolations replaces ':' and '/' inside each ${...} of s with
+// placeholder bytes so the entry can be split on those characters, and returns
+// a function that puts them back.
+func maskInterpolations(s string) (string, func(string) string) {
+	const colon, slash = "\x00", "\x01"
+	if !strings.Contains(s, "${") {
+		return s, func(v string) string { return v }
+	}
+	var b strings.Builder
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '$' && i+1 < len(s) && s[i+1] == '{':
+			depth++
+			b.WriteString("${")
+			i++
+		case c == '}' && depth > 0:
+			depth--
+			b.WriteByte(c)
+		case depth > 0 && c == ':':
+			b.WriteString(colon)
+		case depth > 0 && c == '/':
+			b.WriteString(slash)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), func(v string) string {
+		return strings.NewReplacer(colon, ":", slash, "/").Replace(v)
+	}
 }
 
 // CheckPortConflictProto is CheckPortConflict for either transport. TCP is
