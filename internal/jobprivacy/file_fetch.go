@@ -67,6 +67,9 @@ func CobrowseInputField(kind string, payload map[string]any) string {
 // true the caller must also drop the raw stream bytes, which hold the same
 // fields. FILE_FETCH is handled separately: its whole payload is withheld.
 func Retained(kind string, payload map[string]any) (map[string]any, bool) {
+	if out, changed := withoutVNCInput(kind, payload); changed {
+		return out, true
+	}
 	if field := CobrowseInputField(kind, payload); field != "" {
 		if _, ok := payload[field]; ok {
 			out := make(map[string]any, len(payload))
@@ -122,6 +125,9 @@ func Payload(kind string, payload map[string]any) map[string]any {
 // Text removes a reflected delivery credential or node passcode while
 // preserving safe reasons.
 func Text(kind string, payload map[string]any, text string) string {
+	if safe, ok := vncRedactionText(kind, payload); ok {
+		return safe
+	}
 	if CobrowseInputField(kind, payload) != "" {
 		// An error may quote or encode user input, so literal replacement is
 		// insufficient. Retain no free-form text for an input action.
@@ -219,6 +225,14 @@ func FailureData(kind string, payload map[string]any, err error, data map[string
 		message = Error(kind, payload, err).Error()
 	}
 	fields := map[string]any{"error": message}
+	if _, _, ok := vncInput(kind, payload); ok {
+		// Keep the runner's fixed terminal marker without accepting arbitrary
+		// handler data, which could echo the input in another field.
+		if terminal, ok := data["terminal_failure"].(bool); ok {
+			fields["terminal_failure"] = terminal
+		}
+		return fields
+	}
 	if CobrowseInputField(kind, payload) != "" {
 		// Keep the runner's fixed terminal marker without accepting arbitrary
 		// handler data, which could echo the input in another field.
