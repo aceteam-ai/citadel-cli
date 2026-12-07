@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // deadOwner names a process that has already exited and been reaped, so there is
@@ -330,4 +332,91 @@ func TestARefusedRunDoesNotSweep(t *testing.T) {
 		t.Fatal("a refused run reported a sweep")
 	}
 	mustExist(t, stale)
+}
+
+func TestWriteRunOwnerWritesAPrivateRegularMarker(t *testing.T) {
+	root, err := os.MkdirTemp(t.TempDir(), runDirPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRunOwner(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, runOwnerFile+".tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the temporary marker was left behind: %v", err)
+	}
+	info, err := os.Lstat(filepath.Join(root, runOwnerFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Fatalf("owner marker mode = %v, want a private regular file", info.Mode())
+	}
+	if _, ok := readRunOwner(root); !ok {
+		t.Fatal("the marker writeRunOwner wrote does not read back")
+	}
+}
+
+func TestSweepKeepsAnOwnerMarkerThatIsNotPrivate(t *testing.T) {
+	work := t.TempDir()
+	dir := makeRunDir(t, work, deadOwner(t), true)
+	if err := os.Chmod(filepath.Join(dir, runOwnerFile), 0o660); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := SweepStaleRuns(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Removed) != 0 {
+		t.Fatalf("a group-writable marker removed %v", rep.Removed)
+	}
+	mustExist(t, dir)
+}
+
+func TestSweepKeepsAnOwnerMarkerWithAnotherHardLink(t *testing.T) {
+	work := t.TempDir()
+	dir := makeRunDir(t, work, deadOwner(t), true)
+	if err := os.Link(filepath.Join(dir, runOwnerFile), filepath.Join(dir, runOwnerFile+"-link")); err != nil {
+		t.Skipf("hard links are unavailable: %v", err)
+	}
+
+	rep, err := SweepStaleRuns(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Removed) != 0 {
+		t.Fatalf("a hard-linked marker removed %v", rep.Removed)
+	}
+	mustExist(t, dir)
+}
+
+func TestSweepKeepsAFIFOOwnerMarkerWithoutBlocking(t *testing.T) {
+	work := t.TempDir()
+	dir := makeRunDir(t, work, deadOwner(t), false)
+	if err := syscall.Mkfifo(filepath.Join(dir, runOwnerFile), 0o600); err != nil {
+		t.Skipf("mkfifo is unavailable: %v", err)
+	}
+
+	type result struct {
+		rep SweepReport
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rep, err := SweepStaleRuns(work)
+		done <- result{rep: rep, err: err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if len(got.rep.Removed) != 0 {
+			t.Fatalf("a FIFO owner marker removed %v", got.rep.Removed)
+		}
+		mustExist(t, dir)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweep blocked on a FIFO owner marker")
+	}
 }
