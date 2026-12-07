@@ -1773,6 +1773,9 @@ func ccStopService(name string) error {
 			// under the legacy "citadel-<name>" project, which the no-`-p` down
 			// above cannot see.
 			removeLegacyCitadelProject(name)
+			if runErr == nil {
+				afterOperatorStop(configDir, name, true)
+			}
 			return runErr
 		}
 	}

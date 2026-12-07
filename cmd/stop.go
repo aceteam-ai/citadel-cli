@@ -150,6 +150,13 @@ func stopAllServices() {
 		removeLegacyCitadelProject(service.Name)
 	}
 
+	// Every service is now desired-stopped, so this only clears preemption
+	// markers; nothing is restarted. Done after the loop so stopping a
+	// preemptor does not briefly restart a service about to be stopped.
+	for _, service := range manifest.Services {
+		afterOperatorStop(configDir, service.Name, false)
+	}
+
 	fmt.Println("\n🎉 All services stopped.")
 	fmt.Println("   Services stay stopped across restarts. Use 'citadel run <service>' to start one again.")
 }
@@ -232,6 +239,9 @@ func stopSingleService(serviceName string) {
 			}
 		}
 		stopNativeAndReport(serviceName)
+		if foundInManifest {
+			afterOperatorStop(configDir, serviceName, false)
+		}
 		return
 	}
 
@@ -252,6 +262,7 @@ func stopSingleService(serviceName string) {
 		// the legacy "citadel-<name>" compose project, invisible to the no-`-p`
 		// down above.
 		removeLegacyCitadelProject(serviceName)
+		afterOperatorStop(configDir, serviceName, false)
 	} else {
 		// Fallback to direct container stop
 		if err := stopServiceByContainer(serviceName); err != nil {

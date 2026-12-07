@@ -47,6 +47,7 @@ type Collector struct {
 	pinnedServices   map[string]bool                   // node pinned_services allowlist -> ServiceInfo.Pinned (citadel #577)
 	modelHotswap     bool                              // advertise installed-vs-resident models (citadel #632)
 	reservations     func() []GPUReservation           // live job-scoped GPU reservations (citadel #832), optional
+	gpuArbitration   func() []GPUServiceState          // per-service GPU priority/reservation/preemption state, optional
 	laneActivity     func() []LaneActivity             // live bounded-execution-lane activity (citadel #908), optional
 	pairingDisplay   func() *PairingDisplayCapability  // live pairing-display capability probe (citadel #659), optional
 	cacheReport      func() *CacheReport               // live cache-index attribution (citadel #682 P3), optional
@@ -123,6 +124,11 @@ type CollectorConfig struct {
 	// (citadel #832). Optional: nil when no reservation provider is wired
 	// (legacy build, or a heartbeat path that predates #832).
 	Reservations func() []GPUReservation
+	// GPUArbitration, when set, returns the manifest's GPU arbitration state
+	// (gpu blocks and preemption markers). Collect fills each entry's live
+	// VRAM use from the service footprints and attaches the result as
+	// NodeStatus.GPUArbitration. Optional.
+	GPUArbitration func() []GPUServiceState
 	// LaneActivity, when set, returns the node's live bounded-execution-lane
 	// activity attached to each heartbeat as NodeStatus.Lanes (citadel #908) so a
 	// dispatcher can see a saturated-but-healthy node. Optional: nil when no
@@ -223,6 +229,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		pinnedServices:   toStringSet(cfg.PinnedServices),
 		modelHotswap:     cfg.ModelHotswap,
 		reservations:     cfg.Reservations,
+		gpuArbitration:   cfg.GPUArbitration,
 		laneActivity:     cfg.LaneActivity,
 		pairingDisplay:   cfg.PairingDisplay,
 		cacheReport:      cfg.CacheReport,
@@ -675,6 +682,9 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// which services are durably held down by a reservation, not just a plain
 	// #577 preemption (citadel-cli#832). Additive: nil provider leaves the
 	// field omitted exactly as before this change.
+	if c.gpuArbitration != nil {
+		status.GPUArbitration = AttachGPUUsage(c.gpuArbitration(), status.Services)
+	}
 	if c.reservations != nil {
 		status.GPUReservations = c.reservations()
 	}

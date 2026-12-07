@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	internalServices "github.com/aceteam-ai/citadel-cli/internal/services"
@@ -101,6 +103,12 @@ func runAllServices() {
 			fmt.Printf("⏸️  Skipping stopped service: %s (desired_status: stopped)\n", service.Name)
 			continue
 		}
+		// A service GPU admission preempted stays down while its preemptor
+		// holds the GPU; it is restarted when the preemptor stops.
+		if by, held := servicePreemptionHeld(manifest, service); held {
+			fmt.Printf("⏸️  Skipping preempted service: %s (GPU held by %s)\n", service.Name, by)
+			continue
+		}
 
 		serviceType := determineServiceType(service)
 
@@ -125,6 +133,13 @@ func runAllServices() {
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
 				return startService(service.Name, fullComposePath)
 			}); err != nil {
+				// A GPU admission refusal leaves this one service down; the
+				// rest of the node still starts.
+				var refused *jobs.GPUAdmissionError
+				if errors.As(err, &refused) {
+					fmt.Fprintf(os.Stderr, "   ⚠️  Not starting %s: %v\n", service.Name, err)
+					continue
+				}
 				fmt.Fprintf(os.Stderr, "   ❌ Failed to start service %s: %v\n", service.Name, err)
 				fmt.Fprintf(os.Stderr, "   Hint: Run 'citadel logs %s' to see detailed output.\n", service.Name)
 				os.Exit(1)

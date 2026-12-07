@@ -348,6 +348,13 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 		}
 	}
 
+	// GPU admission for a service with a gpu block: stop lower-priority
+	// preemptible services on the GPU, or refuse with the shortfall instead
+	// of starting an engine that would spill to the CPU.
+	if err := admitGPUForStart(serviceName, manifestSvc); err != nil {
+		return err
+	}
+
 	// Start the service (container either doesn't exist or was just removed)
 	sandboxOverridePath := sandboxOverridePathFor(composeFilePath)
 	requiredControllers, limitsErr := compose.RequiredLimitControllersFromFiles(composeFilePath, sandboxOverridePath)
@@ -425,6 +432,7 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 		}
 	}
 	startOllamaPreload(serviceName, manifestSvc)
+	clearGPUPreemptionAfterStart(serviceName, manifestSvc)
 	return nil
 }
 

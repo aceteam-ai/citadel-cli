@@ -105,6 +105,12 @@ type manifestService struct {
 	// services.ExtraArgsComposeEnv. Modeled here for the same #528/#850
 	// field-drop reason as Bind/Threads above.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service: the
+	// per-service GPU arbitration block and the preemption markers that
+	// gpu_arbitration.go reads and writes (markers via yaml.Node surgery).
+	GPU           *status.GPURequirement `yaml:"gpu,omitempty"`
+	PreemptedBy   string                 `yaml:"preempted_by,omitempty"`
+	PreemptReason string                 `yaml:"preempt_reason,omitempty"`
 }
 
 // ServiceHandler manages start/stop/status of services declared in the node's
@@ -338,10 +344,23 @@ func (h *ServiceHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error)
 			if err := h.setEvictedMarkersInManifestFile(svc.Name, "", ""); err != nil {
 				ctx.Log("warning", "     - [Job %s] could not clear reservation marker for %s: %v", job.ID, svc.Name, err)
 			}
+			// Same for a GPU preemption marker: the operator stop is now the
+			// reason this service is down, and restore must not undo it.
+			if err := h.ClearPreemption(svc.Name); err != nil {
+				ctx.Log("warning", "     - [Job %s] could not clear preemption marker for %s: %v", job.ID, svc.Name, err)
+			}
 			var stopErr error
 			result, stopErr = h.serviceStop(ctx, svc)
 			return stopErr
 		})
+		// Restore services this one preempted for the GPU. Outside the held
+		// service guard: each restore takes it again through
+		// StartServiceByName. A failed restore never fails the stop.
+		if err == nil && stopSucceeded(result) {
+			if _, restoreErr := h.RestorePreempted(ctx, svc.Name); restoreErr != nil {
+				ctx.Log("warning", "     - [Job %s] %v", job.ID, restoreErr)
+			}
+		}
 		return result, err
 	default:
 		return nil, fmt.Errorf("unknown service job type: %s", job.Type)
@@ -656,8 +675,16 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// applyRAMIsolation's RAM-preflight doc comment for the fail-open/
 		// fail-closed contract).
 		if !h.dockerServiceRunning(svc.Name) {
-			if err := h.preemptForVRAM(ctx, svc, requiredVRAMBytes); err != nil {
-				return nil, err
+			// A service with a gpu block goes through priority-aware GPU
+			// admission (gpu_arbitration.go); others keep #577's preemption.
+			handled, admitErr := h.admitGPU(ctx, svc, requiredVRAMBytes)
+			if admitErr != nil {
+				return nil, admitErr
+			}
+			if !handled {
+				if err := h.preemptForVRAM(ctx, svc, requiredVRAMBytes); err != nil {
+					return nil, err
+				}
 			}
 			var ramErr error
 			ramOverridePath, ramErr = h.applyRAMIsolation(ctx, svc, composePath, requiredRAMBytes)
@@ -758,6 +785,12 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		})
 	}
 
+	// A successful start ends any GPU preemption of this service.
+	if svc.PreemptedBy != "" {
+		if clearErr := h.setPreemptedMarkersInManifestFile(svc.Name, "", ""); clearErr != nil {
+			ctx.Log("warning", "     - could not clear preemption marker for %s: %v", svc.Name, clearErr)
+		}
+	}
 	msg := fmt.Sprintf("%s started successfully", svc.Name)
 	if appliedModel != "" {
 		msg = fmt.Sprintf("%s started successfully serving %s", svc.Name, appliedModel)
@@ -1298,7 +1331,7 @@ func (h *ServiceHandler) preemptForVRAM(ctx JobContext, svc manifestService, req
 	if err != nil {
 		return fmt.Errorf("failed to load manifest for preemption: %w", err)
 	}
-	pinned := manifest.pinnedSet()
+	pinned := manifest.neverPreemptSet()
 
 	candidates := buildPreemptCandidates(st, svc.Name, pinned)
 	plan := status.PlanPreemption(candidates, requiredVRAMBytes, freeVRAM)

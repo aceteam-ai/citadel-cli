@@ -352,7 +352,11 @@ func (o *liveModuleOps) Stop(ctx context.Context, name string) error {
 	if _, statErr := os.Stat(composePath); statErr != nil {
 		return nil
 	}
-	return o.composeDown(composePath, false)
+	if err := o.composeDown(composePath, false); err != nil {
+		return err
+	}
+	afterOperatorStop(configDir, name, true)
+	return nil
 }
 
 // ListInstalled reports the actual on-node state of every MODULE-MANAGED

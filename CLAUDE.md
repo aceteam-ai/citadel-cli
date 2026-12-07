@@ -4047,6 +4047,38 @@ and `citadel services`).
 - The TUI control center collector is not yet fed `PinnedServices` (heartbeat and
   `citadel services` are); low-priority follow-up.
 
+### GPU arbitration: per-service `gpu:` block, priority preemption, restore
+
+A service may declare `gpu: {vram_mb, priority, preemptible}`
+(`status.GPURequirement`; defaults priority 0, preemptible true, vram from
+`status.EngineVRAMEstimateMB` when `vram_mb` is unset). It is modeled on all
+three manifest structs (`cmd.Service`, `jobs.manifestService`,
+`jobs.ManifestService`) together with the `preempted_by` / `preempt_reason`
+markers, so no rewrite drops them.
+
+- `status.PlanGPUAdmission` owns the pure per-GPU decision: which strictly
+  lower-priority preemptible holders to stop, or a refusal naming the
+  shortfall in MB. Equal priority never preempts.
+- `jobs.ServiceHandler.admitGPU` executes it for a target with a `gpu:` block
+  (SERVICE_START docker branch, and `cmd.admitGPUForStart` in
+  `startServiceForHost`). Targets without a block keep `preemptForVRAM`.
+  Victims are tagged `preempted_by` BEFORE the stop and their
+  `desired_status` is never written.
+- `jobs.ServiceHandler.RestorePreempted` owns restore after the preemptor's
+  operator stop (SERVICE_STOP job, `cmd.afterOperatorStop` from `citadel
+  stop`, module stop and the TUI). A victim that is now desired-stopped only
+  loses its tag.
+- `cmd.servicePreemptionHeld` is the boot/health predicate: a tagged service
+  stays down only while its preemptor is installed and not desired-stopped.
+- `neverPreemptSet` makes `preemptible: false` behave like `pinned_services`
+  for the older eviction paths too (`preemptForVRAM`, `Reserve*`).
+- Per-GPU placement of running services comes from
+  `ServiceFootprint.VRAMMBByGPU` (compute-apps `gpu_uuid`). Without it, a
+  holder is placed only on a single-GPU node.
+
+Tests: `internal/status/gpu_admission_test.go`,
+`internal/jobs/gpu_arbitration_test.go`, `cmd/gpu_arbitration_test.go`.
+
 ### Per-job resource isolation: RAM cgroup ceiling + citadel-side VRAM preflight estimate (citadel #831)
 
 Design doc: [docs/design-resource-isolation.md](docs/design-resource-isolation.md)
