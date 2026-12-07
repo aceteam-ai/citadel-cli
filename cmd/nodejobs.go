@@ -471,7 +471,7 @@ func newLaneRuntime(opts nodeJobHandlerOpts) (*laneop.Service, func() bool) {
 		return laneop.AttestedPlatform && laneop.Available(context.Background(), run)
 	})
 	service := &laneop.Service{Exec: run, Settle: laneop.DefaultSettle, Audit: opts.HandlerLog,
-		HarnessInTree: laneop.NewHarnessVerifier(), BoundProcess: laneop.NewBoundProcessRechecker(run),
+		HarnessInTree: laneop.NewHarnessVerifier(), HarnessKind: laneop.NewHarnessKindResolver(), BoundProcess: laneop.NewBoundProcessRechecker(run),
 		IncumbentDead: laneop.NewIncumbentDead()}
 	if ledger := laneop.NewLedger(opts.PermissionsDir); ledger != nil {
 		service.Ledger = ledger

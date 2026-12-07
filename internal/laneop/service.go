@@ -46,7 +46,19 @@ const (
 	ReasonOfferMismatch     = "offer_mismatch"
 	ReasonLedgerFull        = "offer_ledger_full"
 	ReasonTmuxUnavailable   = "tmux_unavailable"
+	// ReasonHarnessSendUnsupported refuses a send to a harness that has no
+	// reviewed screen recognizer. Capture is unaffected.
+	ReasonHarnessSendUnsupported = "harness_send_unsupported"
+	// ReasonHarnessUnverified refuses a send whose bound process the node
+	// cannot positively identify as one harness kind.
+	ReasonHarnessUnverified = "harness_unverified"
 )
+
+// sendableHarnesses are the harness kinds whose screens ReadScreen has been
+// reviewed against. A kind joins this set only together with reviewed fixtures
+// in screen_test.go; until then a send to it refuses before anything is typed.
+// Qwen Code is deliberately absent (see docs/lane-binding.md).
+var sendableHarnesses = map[string]bool{"codex": true, "claude-code": true}
 
 // Server-side value patterns (aceteam utils/shell_dispatch.py), rechecked here.
 var (
@@ -76,9 +88,14 @@ type Service struct {
 	// HarnessInTree verifies that a live harness process descends from the
 	// pane's process. Production uses the operating system process table.
 	HarnessInTree func(context.Context, int, string) bool
-	Now           func() time.Time
-	Settle        time.Duration
-	Sleep         func(context.Context, time.Duration) error
+	// HarnessKind names which supported harness the bound process is, read
+	// from the node's own process table and pinned installs, never from the
+	// job payload. It returns "" when the process cannot be positively
+	// identified, and a send then refuses. A nil hook identifies nothing.
+	HarnessKind func(context.Context, BoundIdentity) string
+	Now         func() time.Time
+	Settle      time.Duration
+	Sleep       func(context.Context, time.Duration) error
 	// Audit receives one line per send: lane, pane, offer and outcome only.
 	Audit func(format string, args ...any)
 	// sendMu serializes callers of this Service. A separate OS pane lock below
@@ -556,6 +573,28 @@ func replay(entry Entry, fp string) SendResult {
 	return SendResult{Status: status, Reason: entry.Reason, Replayed: true}
 }
 
+// sendRefusal returns the refusal reason for a send whose bound harness is
+// unknown or has no reviewed screen recognizer, or "". The kind comes from
+// the node's own process check on the attested identity, never from the
+// caller's payload.
+func (s *Service) sendRefusal(ctx context.Context, identity *BoundIdentity) string {
+	var bound BoundIdentity
+	if identity != nil {
+		bound = *identity
+	}
+	kind := ""
+	if s.HarnessKind != nil {
+		kind = s.HarnessKind(ctx, bound)
+	}
+	switch {
+	case kind == "":
+		return ReasonHarnessUnverified
+	case !sendableHarnesses[kind]:
+		return ReasonHarnessSendUnsupported
+	}
+	return ""
+}
+
 func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResult {
 	unknown := SendResult{Status: StatusUnknown}
 	if s.Ledger == nil {
@@ -565,6 +604,11 @@ func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResu
 		return unknown
 	} else if ok {
 		return replay(prior, fp)
+	}
+	// Before any ledger write or tmux call: an unsupported harness is refused
+	// without leaving a record, so lifting the refusal later can send the offer.
+	if reason := s.sendRefusal(ctx, req.Identity); reason != "" {
+		return SendResult{Status: StatusRejected, Reason: reason}
 	}
 	reject := func(reason string) SendResult {
 		prior, existed, err := s.Ledger.Reserve(req.OfferID, Entry{Fingerprint: fp, Status: StatusRejected, Reason: reason}, s.now())
@@ -665,6 +709,12 @@ func (s *Service) submit(ctx context.Context, p pane, message string, start time
 			_, _ = s.Exec(context.WithoutCancel(ctx), nil, "delete-buffer", "-b", buffer)
 			return SendResult{Status: StatusRejected, Reason: "binding_mismatch"}
 		}
+	}
+	// The process kind is read again right before the paste: an exec keeps the
+	// pid and start time, so the identity recheck alone would not notice it.
+	if reason := s.sendRefusal(ctx, identity); reason != "" {
+		_, _ = s.Exec(context.WithoutCancel(ctx), nil, "delete-buffer", "-b", buffer)
+		return SendResult{Status: StatusRejected, Reason: reason}
 	}
 	// -p wraps the text in bracketed-paste markers when the harness asked for
 	// them, and -r keeps LF as LF, so a newline inside the message is text,

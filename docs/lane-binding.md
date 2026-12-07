@@ -109,3 +109,25 @@ The same user can also fill the 64 ticket seats for 60 seconds at a time and
 delay other lanes' binds. A per-peer seat cap would not add protection: any
 process running as that user can open more connections, so the limit is on the
 user, not on a peer identity.
+
+## Send is refused for Qwen Code lanes
+
+A Qwen Code lane binds and can be captured, but `lane_send` refuses it with
+`harness_send_unsupported` (a successful result with `status: rejected`, like
+every other send refusal). `ReadScreen` has no reviewed Qwen recognizer: the
+empty Qwen box always shows a placeholder, the busy guard looks for
+`esc to interrupt` where Qwen shows `esc to cancel`, and an input holding only
+whitespace during a turn reads as empty. Nothing is typed, and no ledger
+record is written, so the same offer can be sent once the refusal is lifted.
+
+The harness kind is never read from the job. `laneop.Service.HarnessKind`
+(production: `laneop.NewHarnessKindResolver`) identifies the attested
+`harness_pid` from the worker's own process table against the install inodes
+pinned at startup, and `sendableHarnesses` lists the kinds whose screens are
+reviewed (`codex`, `claude-code`). A process the node cannot identify as
+exactly one kind refuses with `harness_unverified`, so a replaced install
+fails closed instead of being sent to. The kind is read again right before
+the paste, since an `exec` keeps the pid and start time.
+
+Lifting the refusal for Qwen needs live-capture fixtures and a recognizer in
+`screen.go`, then adding `qwen` to `sendableHarnesses`.
