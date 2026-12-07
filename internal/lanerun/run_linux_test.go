@@ -1114,6 +1114,62 @@ func TestSnapshotTreeStopsOnACancelledContext(t *testing.T) {
 	}
 }
 
+func TestRunSnapshotDeadlineIsSetupFailureWithoutAPatch(t *testing.T) {
+	old := snapshotTimeout
+	defer func() { snapshotTimeout = old }()
+	snapshotTimeout = time.Nanosecond
+
+	t.Run("alone", func(t *testing.T) {
+		f := newFixture(t)
+		f.harness(successBody)
+		res := f.mustRun()
+		if res.Record.Outcome != OutcomeSetupFailed || res.Record.Publishable {
+			t.Fatalf("outcome %s publishable %v", res.Record.Outcome, res.Record.Publishable)
+		}
+		if res.Record.Patch.Bytes != 0 {
+			t.Fatalf("patch bytes %d", res.Record.Patch.Bytes)
+		}
+		if patch, err := os.ReadFile(filepath.Join(res.OutboxDir, OutboxPatch)); err != nil || len(patch) != 0 {
+			t.Fatalf("patch file = %q, %v", patch, err)
+		}
+		f.workRootEmpty()
+	})
+
+	t.Run("cap wins", func(t *testing.T) {
+		f := newFixture(t)
+		f.profile.Caps.MaxWorktreeBytes = 1024
+		f.harness(`i=0; while [ $i -lt 200 ]; do echo "padding padding padding padding" >> "$HOME/big.txt"; i=$((i+1)); done`)
+		res := f.mustRun()
+		if res.Record.Outcome != OutcomeResourceCap || res.Record.Publishable {
+			t.Fatalf("outcome %s publishable %v", res.Record.Outcome, res.Record.Publishable)
+		}
+		f.workRootEmpty()
+	})
+
+	t.Run("cancel wins", func(t *testing.T) {
+		f := newFixture(t)
+		f.harness(`touch "$DUMPS/started"; sleep 300`)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			for i := 0; i < 200; i++ {
+				if _, err := os.Stat(filepath.Join(f.dumps, "started")); err == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+		}()
+		res, err := Run(ctx, f.deps, f.profile, f.task())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Record.Outcome != OutcomeCancelled || res.Record.Publishable {
+			t.Fatalf("outcome %s publishable %v", res.Record.Outcome, res.Record.Publishable)
+		}
+		f.workRootEmpty()
+	})
+}
+
 func TestSnapshotTreeDoesNotBlockOnAFileSwappedForAPipeAfterTheWalk(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	file := filepath.Join(src, "swap")

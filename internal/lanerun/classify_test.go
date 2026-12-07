@@ -57,7 +57,28 @@ func TestClassifyEveryOutcomeInTheDocumentedOrder(t *testing.T) {
 		{"no receipts for a report", Observation{PinnedModel: "m", HasReport: true}, OutcomeReceiptsMissing},
 		{"no receipts and nothing produced", Observation{PinnedModel: "m"}, OutcomeEmpty},
 		{"receipts unavailable", ok(Observation{PatchNonEmpty: true, ReceiptsErr: true}), OutcomeReceiptsMissing},
+		{"setup failure", ok(Observation{SetupFailed: true, PatchNonEmpty: true}), OutcomeSetupFailed},
 		{"pinned model only is fine", ok(Observation{PatchNonEmpty: true, Receipts: []Receipt{{Model: "m", Status: 200}}}), OutcomeSuccess},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Classify(sigs(), c.obs); got != c.want {
+				t.Fatalf("got %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+func TestClassifySetupFailureYieldsToRunnerFacts(t *testing.T) {
+	cases := []struct {
+		name string
+		obs  Observation
+		want Outcome
+	}{
+		{"cancelled", Observation{Cancelled: true, SetupFailed: true}, OutcomeCancelled},
+		{"timeout stalled", Observation{TimedOut: true, SetupFailed: true}, OutcomeTimeoutStalled},
+		{"timeout progressing", Observation{TimedOut: true, Progressing: true, SetupFailed: true}, OutcomeTimeoutProgressing},
+		{"cap exceeded", Observation{CapExceeded: true, SetupFailed: true}, OutcomeResourceCap},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

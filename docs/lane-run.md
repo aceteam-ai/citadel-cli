@@ -365,7 +365,9 @@ accepts a directory only when `run.json` is present and says `publishable`,
 there is no marker and the patch digest matches; it never trusts a directory it
 did not just receive from the runner (see the limits below). `run.json` carries the profile digest, the run id, the
 outcome and class, a host class (never a host name), counts and gate findings
-(kind, repository-relative path, line; never matched text).
+(kind, repository-relative path, line; never matched text). A finding's path may
+be shown as `(redacted)`, or omitted when it is not a clean repository-relative
+path.
 
 ## Known limits (until #2207 separates the identities)
 
