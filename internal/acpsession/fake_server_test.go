@@ -33,6 +33,9 @@ type step struct {
 	Data       json.RawMessage `json:"data,omitempty"`
 	StopReason string          `json:"stopReason,omitempty"`
 	Session    string          `json:"session,omitempty"`
+	// WaitReplies (flood): do not go on until the client has answered every
+	// request of the flood, so none is still being handled when the turn ends.
+	WaitReplies bool `json:"waitReplies,omitempty"`
 }
 
 type incarnation struct {
@@ -47,8 +50,12 @@ type incarnation struct {
 	StartupFlood string `json:"startupFlood,omitempty"`
 	// IdleFlood: after answering the first prompt, send this many of each kind
 	// of unsolicited message.
-	IdleFlood int      `json:"idleFlood,omitempty"`
-	Turns     [][]step `json:"turns,omitempty"`
+	IdleFlood int `json:"idleFlood,omitempty"`
+	// IdleFloodGate holds the idle flood back until $HOME/idle-go exists, so a
+	// test decides when the supervisor is idle instead of racing the reply.
+	// The server keeps reading (and logging) what the client sends meanwhile.
+	IdleFloodGate bool     `json:"idleFloodGate,omitempty"`
+	Turns         [][]step `json:"turns,omitempty"`
 }
 
 type scenario struct {
@@ -316,6 +323,23 @@ func fakeMain() {
 					os.Exit(0)
 				case "flood":
 					flood(s.Code)
+					if s.WaitReplies {
+						for n := 0; n < s.Code; {
+							mm, ok := <-in
+							if !ok {
+								os.Exit(0)
+							}
+							if method(mm) == "session/cancel" {
+								record(logLine{Kind: "notification", Method: "session/cancel"})
+								cancelled = true
+								continue
+							}
+							record(logLine{Kind: "other", Method: method(mm)})
+							if mm["method"] == nil {
+								n++
+							}
+						}
+					}
 				case "sleep":
 					time.Sleep(time.Duration(s.Code) * time.Millisecond)
 				case "crash":
@@ -331,6 +355,19 @@ func fakeMain() {
 				reply(m["id"], map[string]any{"stopReason": stop})
 			}
 			if inc.IdleFlood > 0 && turn == 1 {
+				for inc.IdleFloodGate {
+					if _, err := os.Stat(home + "/idle-go"); err == nil {
+						break
+					}
+					select {
+					case mm, ok := <-in:
+						if !ok {
+							os.Exit(0)
+						}
+						record(logLine{Kind: "other", Method: method(mm)})
+					case <-time.After(5 * time.Millisecond):
+					}
+				}
 				flood(inc.IdleFlood)
 				record(logLine{Kind: "flood_done"})
 			}
