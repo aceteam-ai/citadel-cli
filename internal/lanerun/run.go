@@ -475,7 +475,8 @@ func (r *runner) collect(ctx context.Context, ws *workspace, sess GatewaySession
 		return r.finalize(Classify(r.entry.Signals, r.obs))
 	}
 	if err != nil {
-		return r.finalize(OutcomeSetupFailed)
+		r.obs.SetupFailed = true
+		return r.finalize(Classify(r.entry.Signals, r.obs))
 	}
 	report, found, bad := ws.readReport(r.p.Caps.MaxReportBytes)
 	r.files, r.report, r.haveReport = files, report, found
