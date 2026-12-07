@@ -26,8 +26,9 @@ func withTestCacheIndex(t *testing.T) *cacheindex.Store {
 
 // TestCacheIndexFnDefaultsToNil pins the safety property the whole package
 // doc comment in cache_index.go exists to guarantee: absent an explicit
-// InitCacheIndexStore call (made only by cmd/work.go's runWork in
-// production), cacheIndexFn must return nil -- never a lazily-constructed
+// InitCacheIndexStore call (made by the production job-dispatch entry points
+// cmd/work.go's runWork and cmd/controlcenter.go's runTUIWorker), cacheIndexFn
+// must return nil -- never a lazily-constructed
 // real Store pointed at this machine's actual node config dir. This is what
 // keeps every OTHER test in this package (many of which exercise a real
 // pull/evict success path) side-effect-free without needing to know this
@@ -416,6 +417,43 @@ func TestRecordLlamaCppCacheIndexEntry_TreeFetchSucceeds(t *testing.T) {
 	}
 	if e.SizeBytes != 100 {
 		t.Errorf("expected SizeBytes=100, got %d", e.SizeBytes)
+	}
+}
+
+// TestRecordLlamaCppCacheIndexEntry_UsesStoreOpenAtWrite pins the #2257 fix:
+// the bounded repo-tree fetch can outlive this handler's watchdog run, during
+// which the control-center worker resets (and a later run reopens) the
+// process-wide store. The entry must be written through the store current at
+// write time, not the handle captured before the fetch -- writing the stale one
+// would flush its snapshot over the newer store's file.
+func TestRecordLlamaCppCacheIndexEntry_UsesStoreOpenAtWrite(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "model.gguf"), []byte("w"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stale := cacheindex.Open(filepath.Join(t.TempDir(), cacheindex.FileName), nil)
+	fresh := cacheindex.Open(filepath.Join(t.TempDir(), cacheindex.FileName), nil)
+	orig := cacheIndexFn
+	t.Cleanup(func() { cacheIndexFn = orig })
+	origTree := hfRepoTreeFn
+	t.Cleanup(func() { hfRepoTreeFn = origTree })
+
+	// Before the fetch the store is `stale`; while the fetch is "in flight" a
+	// worker run ends and a later run opens `fresh`.
+	cacheIndexFn = func() *cacheindex.Store { return stale }
+	hfRepoTreeFn = func(context.Context, string) ([]hfTreeEntry, error) {
+		cacheIndexFn = func() *cacheindex.Store { return fresh }
+		return []hfTreeEntry{{Type: "file", Path: "model.gguf", Size: 1}}, nil
+	}
+
+	recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+
+	if _, ok := fresh.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo"); !ok {
+		t.Fatal("entry was not written through the store current at write time")
+	}
+	if _, ok := stale.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo"); ok {
+		t.Fatal("entry was written through the stale pre-fetch store handle")
 	}
 }
 

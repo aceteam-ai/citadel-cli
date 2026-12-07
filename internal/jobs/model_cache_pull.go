@@ -723,6 +723,16 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 		sort.Strings(files)
 	}
 
+	// Re-read the store here, immediately before the write. The bounded tree
+	// re-fetch above can outlive this handler's watchdog run; by the time it
+	// returns the control-center worker may have reset (and a later run
+	// reopened) the process-wide store. Writing through the handle captured at
+	// entry would then flush a stale snapshot over the new store's file, so use
+	// whatever is current now -- or skip the write if the index was dropped.
+	store = cacheIndexFn()
+	if store == nil {
+		return
+	}
 	if err := store.Upsert(cacheindex.Entry{
 		CacheDir:  services.LlamaCppCacheDirName,
 		Family:    services.CacheFamilyGGUFDir,

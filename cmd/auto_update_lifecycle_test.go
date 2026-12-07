@@ -184,6 +184,43 @@ func TestRunnerReturnWaitsForUpdaterBeforeReleasingOwner(t *testing.T) {
 	next.Release()
 }
 
+// TestAfterCancelRunsBeforeWorkerLockRelease pins why the control-center cache
+// index reset is wired through runWorkerWithAutoUpdater's afterCancel hook
+// rather than a defer in runTUIWorker: the owner lock is released inside
+// runWorkerWithAutoUpdater, so a later deferred reset would observe it already
+// free. A competing acquire succeeding from inside the hook would mean another
+// worker could open the cache index beside this process's still-open store.
+func TestAfterCancelRunsBeforeWorkerLockRelease(t *testing.T) {
+	setLifecycleUpdatePolicy(t)
+	stateDir := filepath.Join(t.TempDir(), "network")
+	owner, held, _, err := acquireControlCenterWorkerLock(stateDir, nil)
+	if err != nil || held || owner == nil {
+		t.Fatalf("control-center acquire = (%v, held=%v, %v)", owner, held, err)
+	}
+	defer owner.Release()
+
+	runner := newLifecycleUpdateRunner()
+	runner.returnC <- nil // Runner.Run returns without cancelling the parent.
+	lockHeldInHook := false
+	err = runWorkerWithAutoUpdater(context.Background(), owner, autoUpdatePolicyInputs{}, runner,
+		func(string, ...any) {}, autoUpdateRuntime{
+			checker: &updaterTestChecker{},
+			ticks:   make(chan time.Time),
+			apply:   func(string) error { return nil },
+			restart: func() error { return nil },
+			afterCancel: func() {
+				_, acquireErr := worklock.Acquire(stateDir, "probe", nil)
+				lockHeldInHook = acquireErr != nil
+			},
+		})
+	if err != nil {
+		t.Fatalf("runWorkerWithAutoUpdater: %v", err)
+	}
+	if !lockHeldInHook {
+		t.Fatal("afterCancel ran after the worker lock was released; the cache index reset could race a new worker")
+	}
+}
+
 func TestControlCenterAttachOnlyDoesNotAcquireOwner(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "network")
 	dedicated, err := worklock.Acquire(stateDir, "v1.0.0", nil)
