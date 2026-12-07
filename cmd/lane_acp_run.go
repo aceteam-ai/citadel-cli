@@ -1,6 +1,6 @@
 // cmd/lane_acp_run.go
 //
-// `citadel lane acp-run` is the experimental, hidden entry point for the ACP
+// `citadel lane acp-run` is the experimental entry point for the ACP
 // harness adapter (citadel-cli#2265). internal/acpsession owns the
 // supervision; this file only resolves the node-local inputs (registry entry,
 // invoking user, harness binary) and prints the supervisor's events and lane
@@ -102,9 +102,8 @@ func newLaneACPRunCommand(d laneACPRunDeps) *cobra.Command {
 	var kinds []string
 	var turnTimeout time.Duration
 	c := &cobra.Command{
-		Use:    "acp-run",
-		Short:  "Experimental: run one prompt through a harness's ACP server",
-		Hidden: true,
+		Use:   "acp-run",
+		Short: "Experimental: run a harness's ACP server as a supervised lane (one prompt, or a platform session)",
 		Long: `Starts the harness's Agent Client Protocol server as a supervised child, opens
 one session, sends the prompt as one turn and prints the events and lane states
 as JSON lines on stdout.

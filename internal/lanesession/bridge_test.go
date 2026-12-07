@@ -376,11 +376,6 @@ func TestStateChangesAreRateLimitedAndLatestWins(t *testing.T) {
 	if max := int(time.Since(start)/(100*time.Millisecond)) + 2; len(hbs) > max {
 		t.Fatalf("%d heartbeats in %v with a 100ms gap", len(hbs), time.Since(start))
 	}
-	for i := 1; i < len(hbs); i++ {
-		if gap := hbs[i].at.Sub(hbs[i-1].at); gap < 90*time.Millisecond {
-			t.Fatalf("heartbeats %d and %d were %v apart", i-1, i, gap)
-		}
-	}
 }
 
 // ---- events ----

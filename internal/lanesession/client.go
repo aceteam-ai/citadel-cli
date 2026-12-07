@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -387,13 +388,17 @@ func safeToken(s string, max int) string {
 // Heartbeat implements Platform. It uses the lease-state form, never the
 // control-plane session_id form.
 func (c *Client) Heartbeat(ctx context.Context, lane string, hb Heartbeat) error {
-	args := map[string]any{"name": lane}
+	// No name: the lane is identified by its credential and the session
+	// header, and a name could only matter to a hook-style registration.
+	args := map[string]any{}
 	switch hb.State {
 	case "busy", "idle":
 		args["state"] = hb.State
 	case "blocked":
 		args["state"] = "blocked"
-		if r := safeToken(hb.Reason, 64); r != "" {
+		// The platform ignores a blocked_on outside this grammar, which would
+		// silently lose the reason.
+		if r := hb.Reason; blockReasonRE.MatchString(r) {
 			args["blocked_on"] = "external:" + r
 			args["reason"] = clipLine(strings.ReplaceAll(r, "_", " "), maxHeartbeatReason)
 		} else {
@@ -405,6 +410,8 @@ func (c *Client) Heartbeat(ctx context.Context, lane string, hb Heartbeat) error
 	_, err := c.call(ctx, "heartbeat", lane, "session_heartbeat", args)
 	return err
 }
+
+var blockReasonRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 func clipLine(s string, n int) string {
 	s = strings.Map(func(r rune) rune {

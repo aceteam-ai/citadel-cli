@@ -170,6 +170,11 @@ func TestClientMapsEachOperationToItsSessionTool(t *testing.T) {
 	if err := c.Heartbeat(ctx, "lane-a", Heartbeat{State: "blocked", Reason: "quota_exhausted"}); err != nil {
 		t.Fatal(err)
 	}
+	for _, reason := range []string{"auth_required", "crash_loop", "Quota Exhausted"} {
+		if err := c.Heartbeat(ctx, "lane-a", Heartbeat{State: "blocked", Reason: reason}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := c.AppendEvents(ctx, "lane-a", testUUID, []map[string]any{{"type": "progress", "text": "x"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -214,8 +219,18 @@ func TestClientMapsEachOperationToItsSessionTool(t *testing.T) {
 	if hb[0].Args["state"] != "busy" || hb[0].Args["session_id"] != nil {
 		t.Fatalf("busy heartbeat args = %v", hb[0].Args)
 	}
+	if hb[0].Args["name"] != nil {
+		t.Fatalf("a heartbeat must not carry a name: %v", hb[0].Args)
+	}
 	if hb[1].Args["state"] != "blocked" || hb[1].Args["blocked_on"] != "external:quota_exhausted" || hb[1].Args["session_id"] != nil {
 		t.Fatalf("blocked heartbeat args = %v", hb[1].Args)
+	}
+	// Every block reason the lane reports is in the platform's accepted grammar;
+	// one outside it is sent as "unknown" rather than silently ignored.
+	for i, want := range []string{"external:auth_required", "external:crash_loop", "external:unknown"} {
+		if got := hb[2+i].Args["blocked_on"]; got != want {
+			t.Fatalf("blocked_on for reason %d = %v, want %s", i, got, want)
+		}
 	}
 	ev := f.calls("session_event_append")[0].Args
 	if ev["session_id"] != testUUID {

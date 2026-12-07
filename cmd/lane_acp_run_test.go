@@ -80,9 +80,10 @@ func promptFile(t *testing.T, text string) string {
 	return p
 }
 
-func TestLaneACPRunIsHiddenAndRegistered(t *testing.T) {
-	if !newLaneACPRunCommand(liveLaneACPRunDeps()).Hidden {
-		t.Fatal("the experimental command must be hidden")
+func TestLaneACPRunIsExperimentalAndRegistered(t *testing.T) {
+	c := newLaneACPRunCommand(liveLaneACPRunDeps())
+	if c.Hidden || !strings.Contains(c.Short, "Experimental") {
+		t.Fatalf("the command must be visible and say it is experimental: hidden=%v short=%q", c.Hidden, c.Short)
 	}
 	found := false
 	for _, sub := range newLaneBindCommand().Commands() {

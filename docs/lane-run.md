@@ -110,7 +110,7 @@ closed `launch` id. The argv for that id is a code table
 profile, task or platform message is added to it. `session_transport: acp` and
 `acp.support: yes` must agree.
 
-### The ACP supervisor (experimental, hidden `citadel lane acp-run`)
+### The ACP supervisor (experimental `citadel lane acp-run`)
 
 `internal/acpsession` drives a harness's ACP stdio server as a supervised
 session (citadel-cli#2265); `internal/acpclient` is its bounded JSON-RPC
