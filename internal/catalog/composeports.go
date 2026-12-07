@@ -1,0 +1,117 @@
+package catalog
+
+import (
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// ComposePublishedSpecs returns the literal host ports a compose file publishes,
+// each with its protocol: the short syntax ("8207:8207/udp",
+// "127.0.0.1:53:53/udp", "[::1]:53:53/udp") and the long syntax
+// (target/published/protocol). An entry with no protocol is TCP, as in compose.
+//
+// Only a plain numeric host port counts. A ${VAR} expansion, a host port range
+// and a container-only entry publish nothing checkable here, so they are skipped:
+// the result is a lower bound, and a caller that uses it to refuse an install
+// must treat a missing entry as "unknown", never as "free". Any protocol other
+// than tcp or udp (sctp) is skipped as well.
+func ComposePublishedSpecs(composeText string) []PortSpec {
+	var doc struct {
+		Services map[string]struct {
+			Ports []yaml.Node `yaml:"ports"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(composeText), &doc); err != nil {
+		return nil
+	}
+	seen := map[PortSpec]bool{}
+	var specs []PortSpec
+	add := func(host, proto string) {
+		port, err := strconv.Atoi(strings.TrimSpace(host))
+		if err != nil || port < 1 || port > 65535 {
+			return
+		}
+		proto = strings.ToLower(strings.TrimSpace(proto))
+		if proto == "" {
+			proto = "tcp"
+		}
+		if proto != "tcp" && proto != "udp" {
+			return
+		}
+		spec := PortSpec{Port: port, Proto: proto}
+		if !seen[spec] {
+			seen[spec] = true
+			specs = append(specs, spec)
+		}
+	}
+	for _, svc := range doc.Services {
+		for i := range svc.Ports {
+			node := &svc.Ports[i]
+			switch node.Kind {
+			case yaml.ScalarNode:
+				if host, proto, ok := splitShortPort(node.Value); ok {
+					add(host, proto)
+				}
+			case yaml.MappingNode:
+				var long struct {
+					Published string `yaml:"published"`
+					Protocol  string `yaml:"protocol"`
+				}
+				if err := node.Decode(&long); err == nil {
+					add(long.Published, long.Protocol)
+				}
+			}
+		}
+	}
+	sort.Slice(specs, func(i, j int) bool {
+		if specs[i].Port != specs[j].Port {
+			return specs[i].Port < specs[j].Port
+		}
+		return specs[i].Proto < specs[j].Proto
+	})
+	return specs
+}
+
+// splitShortPort splits a compose short-syntax port entry into its host-port
+// field and protocol suffix. ok is false when the entry names no host port (a
+// bare container port).
+func splitShortPort(entry string) (host, proto string, ok bool) {
+	entry = strings.TrimSpace(entry)
+	if i := strings.LastIndex(entry, "/"); i >= 0 {
+		entry, proto = entry[:i], entry[i+1:]
+	}
+	// The host IP may be a bracketed IPv6 literal that carries colons of its own.
+	if strings.HasPrefix(entry, "[") {
+		end := strings.Index(entry, "]")
+		if end < 0 {
+			return "", "", false
+		}
+		entry = strings.TrimPrefix(entry[end+1:], ":")
+		entry = "0:" + entry // a stand-in for the IP field
+	}
+	fields := strings.Split(entry, ":")
+	if len(fields) < 2 {
+		return "", "", false
+	}
+	return fields[len(fields)-2], proto, true
+}
+
+// CheckPortConflictProto is CheckPortConflict for either transport. TCP is
+// exactly CheckPortConflict; UDP binds a datagram socket on the port, which is
+// what a second published UDP mapping would collide with. Any other protocol is
+// treated as TCP, matching the engine's default.
+func CheckPortConflictProto(port int, proto string) bool {
+	if !strings.EqualFold(strings.TrimSpace(proto), "udp") {
+		return CheckPortConflict(port)
+	}
+	pc, err := net.ListenPacket("udp", ":"+strconv.Itoa(port))
+	if err != nil {
+		return true // port is in use
+	}
+	pc.Close()
+	return false
+}

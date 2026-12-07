@@ -3,6 +3,8 @@ package jobs
 import (
 	"strings"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 )
 
 // TestServiceStartComposeFailure_AppendsPortOwnerHint pins the SERVICE_START
@@ -14,7 +16,7 @@ func TestServiceStartComposeFailure_AppendsPortOwnerHint(t *testing.T) {
 	t.Cleanup(func() { composePortConflictHintFn = prev })
 
 	var gotEngine, gotConfigDir string
-	composePortConflictHintFn = func(engineBin, output, configDir string) string {
+	composePortConflictHintFn = func(engineBin, output, configDir string, _ []catalog.PortSpec) string {
 		gotEngine, gotConfigDir = engineBin, configDir
 		return "  port 8207 is held by container \"citadel-meeting\" (unmanaged: not a citadel service on this node)\n" +
 			"  to free it: podman stop citadel-meeting && podman rm citadel-meeting"
@@ -59,7 +61,26 @@ func TestServiceStartComposeFailure_NoHintForUnrelatedFailure(t *testing.T) {
 // collision?" gate of composePortConflictHint without a live container engine:
 // a non-collision output never reaches the runtime lookup.
 func TestComposePortConflictHint_IgnoresNonPortErrors(t *testing.T) {
-	if hint := composePortConflictHint("docker", "Error: something else broke", t.TempDir()); hint != "" {
+	if hint := composePortConflictHint("docker", "Error: something else broke", t.TempDir(), nil); hint != "" {
 		t.Errorf("expected no hint for a non-port error, got %q", hint)
+	}
+}
+
+// TestServiceStartComposeFailure_PassesPublishedPortsToHint pins that what the
+// failing compose publishes reaches the hint lookup: Docker's "Bind for" text
+// names no protocol, so the lookup needs it to tell a UDP conflict from a TCP one.
+func TestServiceStartComposeFailure_PassesPublishedPortsToHint(t *testing.T) {
+	prev := composePortConflictHintFn
+	t.Cleanup(func() { composePortConflictHintFn = prev })
+
+	var got []catalog.PortSpec
+	composePortConflictHintFn = func(_, _, _ string, published []catalog.PortSpec) string {
+		got = published
+		return ""
+	}
+	want := catalog.PortSpec{Port: 8207, Proto: "udp"}
+	_ = serviceStartComposeFailure("docker", "Bind for 0.0.0.0:8207 failed: port is already allocated", "/node", want)
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("hint lookup got published=%v, want [%v]", got, want)
 	}
 }

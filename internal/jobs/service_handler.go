@@ -737,7 +737,11 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 				if cmdErr != nil {
 					// citadel-cli#1782: when the publish collided on a host port, name
 					// the container holding it and whether citadel manages it.
-					err = serviceStartComposeFailure(rt.EngineBin, string(out), h.ConfigDir)
+					var published []catalog.PortSpec
+					if composeText, readErr := os.ReadFile(composePath); readErr == nil {
+						published = catalog.ComposePublishedSpecs(string(composeText))
+					}
+					err = serviceStartComposeFailure(rt.EngineBin, string(out), h.ConfigDir, published...)
 				} else {
 					// citadel-cli#1560: best-effort async preload; never blocks or fails the start.
 					startOllamaPreload(svc.Name, svc.OllamaKeepAlive, svc.OllamaPreload, func(f string, a ...any) { ctx.Log("info", "     - "+f, a...) })
