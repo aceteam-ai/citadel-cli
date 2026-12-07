@@ -1,8 +1,13 @@
+// cmd/docparse_bench_ctl.go
+//
+// The production engine controller behind `citadel docparse bench` managed mode.
 package cmd
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,8 +27,8 @@ import (
 // start path behind model hotswap (a SERVICE_START job carrying the service and
 // model), so the harness runs the same compose file, env and start code a node
 // does. It reads engine state and image facts through the container runtime
-// seam and puts back the one thing a start persists: the engine's model
-// selection in its sibling env file.
+// seam and puts back what a start changes on the node: the engine's persisted
+// model selection and its boot-time stop marker.
 type docparseBenchController struct {
 	configDir string
 	swap      *swapController
@@ -31,13 +36,19 @@ type docparseBenchController struct {
 	logf      func(string, ...any)
 
 	mu    sync.Mutex
-	saved map[string]savedModelEnv
+	saved map[string]savedEngineState
 }
 
-// savedModelEnv is an engine's persisted model selection before the first start.
-type savedModelEnv struct {
-	path, key, value string
-	had              bool
+// savedEngineState is what an engine's node state was before the first start.
+type savedEngineState struct {
+	// The persisted model selection in the sibling env file (restricted-model
+	// engines only; envKey is empty otherwise).
+	envPath, envKey, envValue string
+	envHad                    bool
+	// inManifest and stopped are the manifest entry's state: SERVICE_START adds a
+	// missing entry and clears a stop marker, so the next boot would start the
+	// engine unless the marker is put back.
+	inManifest, stopped bool
 }
 
 func newDocparseBenchController(configDir string, logf func(string, ...any)) *docparseBenchController {
@@ -46,7 +57,7 @@ func newDocparseBenchController(configDir string, logf func(string, ...any)) *do
 		swap:      newSwapController(configDir, "", nil, logf),
 		rt:        catalog.SelectContainerRuntime(),
 		logf:      logf,
-		saved:     map[string]savedModelEnv{},
+		saved:     map[string]savedEngineState{},
 	}
 }
 
@@ -64,9 +75,9 @@ func (c *docparseBenchController) Running(ctx context.Context, name string) bool
 	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
 
-// Start records the engine's persisted model selection, then starts it.
+// Start records the engine's node state, then starts it.
 func (c *docparseBenchController) Start(ctx context.Context, name, model string) error {
-	c.snapshotModelEnv(name)
+	c.snapshotNodeState(name)
 	return c.swap.Start(ctx, name, model)
 }
 
@@ -81,51 +92,88 @@ func (c *docparseBenchController) ServedModels(ctx context.Context, name string)
 	return nil, false
 }
 
-func (c *docparseBenchController) snapshotModelEnv(name string) {
-	vars := status.EngineModelEnvVars(name)
-	if len(vars) == 0 || engine.AllowedModels(name) == nil {
-		return
-	}
+func (c *docparseBenchController) snapshotNodeState(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, done := c.saved[name]; done {
 		return
 	}
-	path := compose.SiblingEnvPath(c.composePath(name))
-	v, had := compose.ReadEnvVar(path, vars[0])
-	c.saved[name] = savedModelEnv{path: path, key: vars[0], value: v, had: had}
-}
-
-// Restore puts each engine's persisted model selection back. A selection that
-// was absent is restored as the registry default, which is what an absent one
-// means to the compose file.
-func (c *docparseBenchController) Restore() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var firstErr error
-	for name, s := range c.saved {
-		want := s.value
-		if !s.had {
-			if e, ok := engine.Default().Lookup(name); ok && e.Spec().DefaultModel != nil {
-				want = *e.Spec().DefaultModel
-			} else {
-				continue
+	var st savedEngineState
+	if vars := status.EngineModelEnvVars(name); len(vars) > 0 && engine.AllowedModels(name) != nil {
+		st.envPath = compose.SiblingEnvPath(c.composePath(name))
+		st.envKey = vars[0]
+		st.envValue, st.envHad = compose.ReadEnvVar(st.envPath, st.envKey)
+	}
+	if m, err := readManifestAt(c.configDir); err == nil {
+		for _, s := range m.Services {
+			if s.Name == name {
+				st.inManifest, st.stopped = true, s.DesiredStatus == "stopped"
 			}
 		}
-		if _, err := os.Stat(s.path); err != nil {
+	}
+	c.saved[name] = st
+}
+
+// Restore puts node state back for every engine the harness started, except
+// keep (left running on purpose, so its config still matches its container):
+//
+//   - The model selection a start persisted returns to what it was; an absent
+//     selection is restored as the registry default, which is what absent means
+//     to the compose file.
+//   - SERVICE_START adds a missing manifest entry and clears a stop marker. An
+//     engine that was absent or marked stopped before is marked stopped again, so
+//     the next worker boot does not start an engine the harness introduced. (Its
+//     compose file stays, so the node still counts it as installed.)
+func (c *docparseBenchController) Restore(keep string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var errs []error
+	for name, st := range c.saved {
+		if name == keep {
 			continue
 		}
-		if cur, present := compose.ReadEnvVar(s.path, s.key); present && cur == want {
-			continue
+		if st.envKey != "" {
+			want := st.envValue
+			if !st.envHad {
+				if e, ok := engine.Default().Lookup(name); ok && e.Spec().DefaultModel != nil {
+					want = *e.Spec().DefaultModel
+				} else {
+					want = ""
+				}
+			}
+			if _, err := os.Stat(st.envPath); err == nil && want != "" {
+				if cur, present := compose.ReadEnvVar(st.envPath, st.envKey); !present || cur != want {
+					if err := compose.UpsertEnvVar(st.envPath, st.envKey, want); err != nil {
+						errs = append(errs, err)
+					} else {
+						c.logf("restored %s=%s in %s", st.envKey, want, st.envPath)
+					}
+				}
+			}
 		}
-		if err := compose.UpsertEnvVar(s.path, s.key, want); err != nil && firstErr == nil {
-			firstErr = err
-		} else if err == nil {
-			c.logf("restored %s=%s in %s", s.key, want, s.path)
+		if (!st.inManifest || st.stopped) && c.manifestHas(name) {
+			if err := setServiceDesiredStatus(c.configDir, name, "stopped"); err != nil {
+				errs = append(errs, fmt.Errorf("mark %s stopped: %w", name, err))
+			} else {
+				c.logf("marked %s stopped so the next boot does not start it", name)
+			}
 		}
 		delete(c.saved, name)
 	}
-	return firstErr
+	return errors.Join(errs...)
+}
+
+func (c *docparseBenchController) manifestHas(name string) bool {
+	m, err := readManifestAt(c.configDir)
+	if err != nil {
+		return false
+	}
+	for _, s := range m.Services {
+		if s.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // Image reads the engine's image facts. Nothing is inferred: a digest is

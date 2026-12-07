@@ -214,7 +214,7 @@ type Report struct {
 // A Spec whose engine never becomes ready gets a Summary carrying Error and the
 // run continues; Run returns an error only for a bad Config, a failed write or a
 // cancelled context.
-func Run(ctx context.Context, cfg Config) (*Report, error) {
+func Run(ctx context.Context, cfg Config) (rep *Report, err error) {
 	if cfg.Pages == nil || len(cfg.Pages.Pages) == 0 {
 		return nil, errors.New("bench: no pages")
 	}
@@ -247,7 +247,14 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 			progress("no GPU facts: %v", err)
 		}
 	}
-	rep := &Report{Run: runRecord(cfg, gpu)}
+	rep = &Report{Run: runRecord(cfg, gpu)}
+	// However the run ends, the target puts back what it changed.
+	defer func() {
+		if ferr := cfg.Target.Finish(context.WithoutCancel(ctx)); ferr != nil {
+			progress("cleanup: %v", ferr)
+			err = errors.Join(err, ferr)
+		}
+	}()
 	if err := enc.write(rep.Run); err != nil {
 		return nil, err
 	}
@@ -260,7 +267,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		progress("[%d/%d] %s", i+1, len(cfg.Specs), spec)
 		pages, err := runSpec(ctx, cfg, spec, sum, enc, progress)
 		rep.Pages = append(rep.Pages, pages...)
-		last := i == len(cfg.Specs)-1 || ctx.Err() != nil
+		last := i == len(cfg.Specs)-1 && err == nil && ctx.Err() == nil
 		// Cleanup survives a cancelled run: an engine this harness started must
 		// not be left behind by Ctrl-C.
 		if rerr := cfg.Target.Release(context.WithoutCancel(ctx), spec, last); rerr != nil {
@@ -310,6 +317,13 @@ func runRecord(cfg Config, gpu *GPUInfo) RunRecord {
 // runSpec measures one Spec and fills sum. A non-nil error is a cancelled
 // context or failed write, not a failing engine.
 func runSpec(ctx context.Context, cfg Config, spec Spec, sum *Summary, enc *recordWriter, progress func(string, ...any)) ([]PageRecord, error) {
+	// Quiesce first: the VRAM baseline must be read after anything left over from
+	// an earlier engine (or the machine's own state) has been stopped.
+	if err := cfg.Target.Quiesce(ctx, spec); err != nil {
+		sum.Error = sanitize(err.Error())
+		progress("  not ready: %s", sum.Error)
+		return nil, ctx.Err()
+	}
 	sampler := startVRAMSampler(ctx, cfg.GPU, cfg.VRAMInterval)
 	finish := func() {
 		sum.VRAM = sampler.stop(context.WithoutCancel(ctx), cfg.GPU)

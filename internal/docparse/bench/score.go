@@ -16,22 +16,25 @@ import (
 const MaxSimilarityRunes = 12000
 
 var (
-	htmlTagRE     = regexp.MustCompile(`(?s)<[^>]*>`)
+	htmlTagRE     = regexp.MustCompile(`</?[A-Za-z][A-Za-z0-9_:.-]*(\s[^<>\n]*)?/?>|<![^<>\n]*>`)
 	tableSepRowRE = regexp.MustCompile(`(?m)^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(\|[ \t]*:?-{2,}:?[ \t]*)*\|?[ \t]*$`)
 	listMarkerRE  = regexp.MustCompile(`(?m)^[ \t]*([-*+]|[0-9]+[.)])[ \t]+`)
 	escapeRE      = regexp.MustCompile("\\\\([\\\\`*_{}\\[\\]()#+\\-.!|<>~])")
-	mdPunctRE     = regexp.MustCompile("[#*_|>`~]")
+	blockQuoteRE  = regexp.MustCompile(`(?m)^[ \t]*(>[ \t]?)+`)
+	mdPunctRE     = regexp.MustCompile("[#*_|`~]")
 )
 
 // NormalizeText reduces Markdown (or an engine's table markup) to plain words
 // so that the same content written with different markup compares equal: HTML
-// and DocLang-style tags are dropped, table separator rows, list markers and
+// and DocLang-style tags are dropped (only tag-shaped tokens on one line, so a
+// literal "a < b" in prose survives), table separator rows, list markers and
 // Markdown punctuation are removed, text is lower-cased and runs of whitespace
 // become one space. It deliberately ignores structure, which is why the
 // similarity score is a text proxy and not a layout score.
 func NormalizeText(s string) string {
 	s = htmlTagRE.ReplaceAllString(s, " ")
 	s = tableSepRowRE.ReplaceAllString(s, " ")
+	s = blockQuoteRE.ReplaceAllString(s, "")
 	s = listMarkerRE.ReplaceAllString(s, "")
 	s = escapeRE.ReplaceAllString(s, "$1")
 	s = mdPunctRE.ReplaceAllString(s, " ")

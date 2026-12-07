@@ -222,21 +222,43 @@ func TestImageFactsNeverInfersADigest(t *testing.T) {
 	}
 }
 
+func writeBenchManifest(t *testing.T, dir string, services ...Service) {
+	t.Helper()
+	if err := writeManifest(filepath.Join(dir, "citadel.yaml"), &CitadelManifest{Services: services}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func benchDesired(t *testing.T, dir, name string) (present bool, desired string) {
+	t.Helper()
+	m, err := readManifestAt(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range m.Services {
+		if s.Name == name {
+			return true, s.DesiredStatus
+		}
+	}
+	return false, ""
+}
+
 // TestBenchControllerRestoresModelSelection: a start persists the model into
 // the engine's env file; the harness puts the prior selection back.
 func TestBenchControllerRestoresModelSelection(t *testing.T) {
 	dir := t.TempDir()
 	envPath := compose.SiblingEnvPath(filepath.Join(dir, "services", "granite-docling.yml"))
-	c := &docparseBenchController{configDir: dir, saved: map[string]savedModelEnv{}, logf: func(string, ...any) {}}
+	c := &docparseBenchController{configDir: dir, saved: map[string]savedEngineState{}, logf: func(string, ...any) {}}
 	key := "GRANITE_DOCLING_MODEL"
+	writeBenchManifest(t, dir, Service{Name: "granite-docling", ComposeFile: "services/granite-docling.yml"})
 
 	// The node was set to 500M; a bench start switches it to 2B; restore returns 500M.
 	if err := compose.UpsertEnvVar(envPath, key, engine.GraniteDoclingModel500M); err != nil {
 		t.Fatal(err)
 	}
-	c.snapshotModelEnv("granite-docling")
+	c.snapshotNodeState("granite-docling")
 	compose.UpsertEnvVar(envPath, key, engine.GraniteDoclingModel2B)
-	if err := c.Restore(); err != nil {
+	if err := c.Restore(""); err != nil {
 		t.Fatal(err)
 	}
 	if v, _ := compose.ReadEnvVar(envPath, key); v != engine.GraniteDoclingModel500M {
@@ -245,18 +267,67 @@ func TestBenchControllerRestoresModelSelection(t *testing.T) {
 
 	// No prior selection: restore leaves the registry default (what absent means).
 	os.Remove(envPath)
-	c.snapshotModelEnv("granite-docling")
+	c.snapshotNodeState("granite-docling")
 	compose.UpsertEnvVar(envPath, key, engine.GraniteDoclingModel500M)
-	if err := c.Restore(); err != nil {
+	if err := c.Restore(""); err != nil {
 		t.Fatal(err)
 	}
 	if v, _ := compose.ReadEnvVar(envPath, key); v != engine.GraniteDoclingModel2B {
 		t.Errorf("restored default = %q", v)
 	}
 
-	// An engine without a model allowlist is never snapshotted.
-	c.snapshotModelEnv("unlimited-ocr")
-	if len(c.saved) != 0 {
-		t.Errorf("saved = %v", c.saved)
+	// An engine without a model allowlist has no env selection to restore.
+	c.snapshotNodeState("unlimited-ocr")
+	if st := c.saved["unlimited-ocr"]; st.envKey != "" {
+		t.Errorf("saved = %+v", st)
+	}
+
+	// The engine left running keeps what its start set.
+	os.Remove(envPath)
+	c.saved = map[string]savedEngineState{}
+	c.snapshotNodeState("granite-docling")
+	compose.UpsertEnvVar(envPath, key, engine.GraniteDoclingModel500M)
+	if err := c.Restore("granite-docling"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := compose.ReadEnvVar(envPath, key); v != engine.GraniteDoclingModel500M {
+		t.Errorf("a kept engine's selection must stay as started, got %q", v)
+	}
+}
+
+// TestBenchControllerRestoresBootStopMarker: SERVICE_START adds a missing
+// manifest entry and clears a stop marker; without restoring it the next boot
+// would start engines the harness introduced.
+func TestBenchControllerRestoresBootStopMarker(t *testing.T) {
+	dir := t.TempDir()
+	c := &docparseBenchController{configDir: dir, saved: map[string]savedEngineState{}, logf: func(string, ...any) {}}
+
+	// Before: unlimited-ocr absent, granite-docling stopped, a third engine unmarked.
+	writeBenchManifest(t, dir,
+		Service{Name: "granite-docling", ComposeFile: "services/granite-docling.yml", DesiredStatus: "stopped"},
+		Service{Name: "other", ComposeFile: "services/other.yml"})
+	c.snapshotNodeState("unlimited-ocr")
+	c.snapshotNodeState("granite-docling")
+	c.snapshotNodeState("other")
+
+	// After the starts: all present, no markers (what SERVICE_START leaves).
+	writeBenchManifest(t, dir,
+		Service{Name: "granite-docling", ComposeFile: "services/granite-docling.yml"},
+		Service{Name: "other", ComposeFile: "services/other.yml"},
+		Service{Name: "unlimited-ocr", ComposeFile: "services/unlimited-ocr.yml"})
+	if err := c.Restore(""); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"unlimited-ocr": "stopped", "granite-docling": "stopped", "other": ""} {
+		if present, got := benchDesired(t, dir, name); !present || got != want {
+			t.Errorf("%s: present=%v desired=%q, want %q", name, present, got, want)
+		}
+	}
+
+	// An engine whose start failed before it reached the manifest is not an error.
+	c2 := &docparseBenchController{configDir: dir, saved: map[string]savedEngineState{}, logf: func(string, ...any) {}}
+	c2.snapshotNodeState("never-added")
+	if err := c2.Restore(""); err != nil {
+		t.Errorf("an engine that never reached the manifest: %v", err)
 	}
 }

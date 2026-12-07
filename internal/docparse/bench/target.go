@@ -63,11 +63,18 @@ type Prepared struct {
 
 // Target makes an engine ready for a Spec and cleans up after it.
 type Target interface {
+	// Quiesce brings the machine to the state a measurement of spec should start
+	// from (for a managed target: no benchmarked engine running). It runs before
+	// the VRAM baseline is read, so the baseline is the idle card.
+	Quiesce(ctx context.Context, spec Spec) error
 	// Prepare makes the engine for spec resident and ready, or returns why not.
 	Prepare(ctx context.Context, spec Spec) (*Prepared, error)
 	// Release is called once after spec's pages, whether or not they ran. last is
-	// true for the final Spec of the run.
+	// true only for the final Spec of a run that is ending normally.
 	Release(ctx context.Context, spec Spec, last bool) error
+	// Finish is called exactly once when the run ends, however it ends, to put
+	// back anything the run changed.
+	Finish(ctx context.Context) error
 }
 
 // resolveServed decides which model id requests are sent with, from what the
@@ -163,8 +170,14 @@ func checkImageRef(ref string) error {
 	return nil
 }
 
+// Quiesce implements Target: nothing to change.
+func (t *URLTarget) Quiesce(context.Context, Spec) error { return nil }
+
 // Release implements Target: nothing was started, nothing is stopped.
 func (t *URLTarget) Release(context.Context, Spec, bool) error { return nil }
+
+// Finish implements Target.
+func (t *URLTarget) Finish(context.Context) error { return nil }
 
 // ServedModels reads the model ids an OpenAI-compatible engine lists on
 // /v1/models.
@@ -226,16 +239,18 @@ type Controller interface {
 	// Image reads the image facts of the running engine, best effort: a failed
 	// read yields a digest source of unknown, never an error.
 	Image(ctx context.Context, engineName string) ImageFacts
-	// Restore puts back what the harness changed in node config (the persisted
-	// model selection). It is called once, at the end of the run.
-	Restore() error
+	// Restore puts back what the harness changed in node config: the persisted
+	// model selection and the boot-time stop marker. keep names an engine left
+	// running on purpose, whose selection is left as the start set it (or ""), so
+	// the node's config still matches the container.
+	Restore(keep string) error
 }
 
 // ManagedTarget starts each Spec's engine through a Controller, one at a time.
-// Before every start it stops any benchmarked engine that is running, so each
-// measurement begins from a cold, otherwise idle engine: that is also what makes
-// the VRAM baseline meaningful. Every engine is stopped when its Spec is done
-// and not restarted afterwards.
+// Before every Spec (Quiesce, ahead of the VRAM baseline) it stops any
+// benchmarked engine that is running, so each measurement begins from a cold,
+// otherwise idle engine and the baseline is the idle card. Every engine is
+// stopped when its Spec is done and not restarted afterwards.
 type ManagedTarget struct {
 	Ctl Controller
 	// Engines are the distinct engines of the run: all are stopped before a start.
@@ -255,6 +270,8 @@ type ManagedTarget struct {
 	Sleep func(ctx context.Context, d time.Duration)
 	// Log receives progress lines.
 	Log func(format string, args ...any)
+
+	kept string // engine Release left running (KeepRunning)
 }
 
 func (t *ManagedTarget) logf(format string, args ...any) {
@@ -263,19 +280,24 @@ func (t *ManagedTarget) logf(format string, args ...any) {
 	}
 }
 
+// Quiesce implements Target: stop every benchmarked engine that is running.
+func (t *ManagedTarget) Quiesce(ctx context.Context, _ Spec) error {
+	for _, name := range t.Engines {
+		if t.Ctl.Running(ctx, name) {
+			t.logf("stopping %s before the next measurement", name)
+			if err := t.Ctl.Stop(name); err != nil {
+				return fmt.Errorf("stop %s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
 // Prepare implements Target.
 func (t *ManagedTarget) Prepare(ctx context.Context, spec Spec) (*Prepared, error) {
 	now := t.Now
 	if now == nil {
 		now = time.Now
-	}
-	for _, name := range t.Engines {
-		if t.Ctl.Running(ctx, name) {
-			t.logf("stopping %s before the next measurement", name)
-			if err := t.Ctl.Stop(name); err != nil {
-				return nil, fmt.Errorf("stop %s: %w", name, err)
-			}
-		}
 	}
 	timeout := t.StartTimeout
 	if timeout <= 0 {
@@ -327,21 +349,27 @@ func (t *ManagedTarget) Prepare(ctx context.Context, spec Spec) (*Prepared, erro
 	}, nil
 }
 
-// Release implements Target: stop the engine this Spec started (unless
-// KeepRunning and it was the last), and on the last call restore node config.
+// Release implements Target: stop the engine this Spec started, unless
+// KeepRunning and this is the last Spec of a normal run.
 func (t *ManagedTarget) Release(ctx context.Context, spec Spec, last bool) error {
-	var errs []error
-	if !(last && t.KeepRunning) && t.Ctl.Running(ctx, spec.Engine) {
+	if last && t.KeepRunning {
+		t.kept = spec.Engine
+		return nil
+	}
+	if t.Ctl.Running(ctx, spec.Engine) {
 		if err := t.Ctl.Stop(spec.Engine); err != nil {
-			errs = append(errs, fmt.Errorf("stop %s: %w", spec.Engine, err))
+			return fmt.Errorf("stop %s: %w", spec.Engine, err)
 		}
 	}
-	if last {
-		if err := t.Ctl.Restore(); err != nil {
-			errs = append(errs, fmt.Errorf("restore node config: %w", err))
-		}
+	return nil
+}
+
+// Finish implements Target: restore node config.
+func (t *ManagedTarget) Finish(context.Context) error {
+	if err := t.Ctl.Restore(t.kept); err != nil {
+		return fmt.Errorf("restore node config: %w", err)
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) {

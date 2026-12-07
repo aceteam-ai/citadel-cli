@@ -319,7 +319,15 @@ type fakeTarget struct {
 	prepared   []Spec
 	released   []string
 	image      ImageFacts
+	quiesced   []Spec
+	finished   int
 }
+
+func (f *fakeTarget) Quiesce(_ context.Context, s Spec) error {
+	f.quiesced = append(f.quiesced, s)
+	return nil
+}
+func (f *fakeTarget) Finish(context.Context) error { f.finished++; return nil }
 
 func (f *fakeTarget) Prepare(_ context.Context, s Spec) (*Prepared, error) {
 	f.prepared = append(f.prepared, s)
@@ -443,6 +451,9 @@ func TestRunMeasuresAndSummarizes(t *testing.T) {
 	if len(good.calls) != 9 {
 		t.Errorf("good backend saw %d calls, want 9 (1 warm-up + 8)", len(good.calls))
 	}
+	if tgt.finished != 1 || len(tgt.quiesced) != 2 {
+		t.Errorf("finish=%d quiesced=%v", tgt.finished, tgt.quiesced)
+	}
 	if got := strings.Join(tgt.released, "; "); !strings.Contains(got, "granite-docling:ibm-granite/granite-docling-v2-2b last=false") || !strings.HasSuffix(got, "last=true") {
 		t.Errorf("released = %q", got)
 	}
@@ -514,7 +525,7 @@ func TestRunTimeoutIsAFailureNotAHang(t *testing.T) {
 	}
 }
 
-func TestRunCancelStillReleases(t *testing.T) {
+func TestRunCancelStillReleasesAndFinishes(t *testing.T) {
 	set := samplePageSet(t)
 	spec := Spec{Engine: "granite-docling", Model: engine.GraniteDoclingModel2B}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -527,8 +538,8 @@ func TestRunCancelStillReleases(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
-	if len(tgt.released) != 1 || !strings.HasSuffix(tgt.released[0], "last=true") {
-		t.Errorf("a cancelled run must release with last=true, got %v", tgt.released)
+	if len(tgt.released) != 1 || !strings.HasSuffix(tgt.released[0], "last=false") || tgt.finished != 1 {
+		t.Errorf("a cancelled run releases (not as last) and finishes once, got %v finished=%d", tgt.released, tgt.finished)
 	}
 }
 
@@ -674,6 +685,7 @@ type fakeController struct {
 	pending  int // ServedModels answers "not yet" this many times
 	startErr error
 	restored int
+	kept     string
 }
 
 func (c *fakeController) log(s string) { c.mu.Lock(); c.order = append(c.order, s); c.mu.Unlock() }
@@ -712,7 +724,11 @@ func (c *fakeController) ServedModels(_ context.Context, e string) ([]string, bo
 func (c *fakeController) Image(context.Context, string) ImageFacts {
 	return ImageFacts{DigestSource: DigestUnknown}
 }
-func (c *fakeController) Restore() error { c.restored++; return nil }
+func (c *fakeController) Restore(keep string) error {
+	c.restored++
+	c.kept = keep
+	return nil
+}
 
 func TestManagedTargetStartsOneEngineAtATime(t *testing.T) {
 	ctl := &fakeController{running: map[string]bool{"unlimited-ocr": true}, served: map[string][]string{}, pending: 2}
@@ -726,6 +742,9 @@ func TestManagedTargetStartsOneEngineAtATime(t *testing.T) {
 		Sleep: func(context.Context, time.Duration) {},
 	}
 	spec := Spec{Engine: "granite-docling", Model: engine.GraniteDoclingModel500M}
+	if err := tgt.Quiesce(context.Background(), spec); err != nil {
+		t.Fatal(err)
+	}
 	p, err := tgt.Prepare(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
@@ -739,11 +758,22 @@ func TestManagedTargetStartsOneEngineAtATime(t *testing.T) {
 	if err := tgt.Release(context.Background(), spec, false); err != nil || ctl.running["granite-docling"] || ctl.restored != 0 {
 		t.Errorf("release (not last): running=%v restored=%d err=%v", ctl.running, ctl.restored, err)
 	}
-	// KeepRunning leaves the last engine up but still restores config.
+	// KeepRunning leaves the last engine up; Finish restores config and says
+	// which engine to leave alone.
 	ctl.running["granite-docling"] = true
 	tgt.KeepRunning = true
-	if err := tgt.Release(context.Background(), spec, true); err != nil || !ctl.running["granite-docling"] || ctl.restored != 1 {
-		t.Errorf("release (last, keep): running=%v restored=%d err=%v", ctl.running, ctl.restored, err)
+	if err := tgt.Release(context.Background(), spec, true); err != nil || !ctl.running["granite-docling"] {
+		t.Errorf("release (last, keep): running=%v err=%v", ctl.running, err)
+	}
+	if err := tgt.Finish(context.Background()); err != nil || ctl.restored != 1 || ctl.kept != "granite-docling" {
+		t.Errorf("finish: restored=%d kept=%q err=%v", ctl.restored, ctl.kept, err)
+	}
+	// KeepRunning does not keep an engine when the run did not end normally.
+	ctl2 := &fakeController{running: map[string]bool{"granite-docling": true}, served: map[string][]string{}}
+	t2 := &ManagedTarget{Ctl: ctl2, Engines: []string{"granite-docling"}, KeepRunning: true}
+	t2.Release(context.Background(), spec, false)
+	if ctl2.running["granite-docling"] {
+		t.Error("an aborted run must stop the engine even with --keep-running")
 	}
 }
 
@@ -774,4 +804,96 @@ type wrongModelController struct{ *fakeController }
 
 func (c *wrongModelController) Start(ctx context.Context, e, m string) error {
 	return c.fakeController.Start(ctx, e, engine.GraniteDoclingModel500M)
+}
+
+// TestBaselineIsTakenAfterTheOldEngineStops: an engine left resident from before
+// the run must not inflate the first measurement's baseline.
+func TestBaselineIsTakenAfterTheOldEngineStops(t *testing.T) {
+	set := samplePageSet(t)
+	spec := Spec{Engine: "granite-docling", Model: engine.GraniteDoclingModel2B}
+	var mu sync.Mutex
+	used := 9000 // another parser is resident when the run begins
+	ctl := &gpuController{
+		fakeController: &fakeController{running: map[string]bool{"unlimited-ocr": true}, served: map[string][]string{}},
+		set:            func(v int) { mu.Lock(); used = v; mu.Unlock() },
+	}
+	tgt := &ManagedTarget{
+		Ctl: ctl, Engines: []string{"unlimited-ocr", "granite-docling"}, PollInterval: time.Millisecond,
+		Build: func(e, m string) (docparse.Backend, error) {
+			return &fakeBackend{engine: e, reply: perfectReply(set)}, nil
+		},
+	}
+	gpu := func(context.Context) ([]GPUSample, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return []GPUSample{{Name: "g", Driver: "1", UsedMiB: used, TotalMiB: 24000}}, nil
+	}
+	rep, err := Run(context.Background(), Config{Pages: set, Specs: []Spec{spec}, Target: tgt, GPU: gpu, VRAMInterval: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := rep.Summaries[0].VRAM
+	if v == nil || v.BaselineUsedMiB != 400 || v.PeakUsedMiB < 5400 || v.DeltaMiB != v.PeakUsedMiB-400 {
+		t.Errorf("vram = %+v (the old engine's 9000 MiB must not be in the baseline)", v)
+	}
+	if ctl.restored != 1 {
+		t.Errorf("restore called %d times", ctl.restored)
+	}
+}
+
+// gpuController moves a fake GPU's used memory with engine stops and starts.
+type gpuController struct {
+	*fakeController
+	set func(int)
+}
+
+func (c *gpuController) Stop(e string) error { c.set(400); return c.fakeController.Stop(e) }
+func (c *gpuController) Start(ctx context.Context, e, m string) error {
+	c.set(5400)
+	return c.fakeController.Start(ctx, e, m)
+}
+
+// failingWriter fails after n writes, to end a run early.
+type failingWriter struct{ n int }
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	if w.n--; w.n < 0 {
+		return 0, errors.New("disk full")
+	}
+	return len(p), nil
+}
+
+// TestEarlyReturnStillFinishes: a write error part-way must still stop the
+// engine and put node config back.
+func TestEarlyReturnStillFinishes(t *testing.T) {
+	set := samplePageSet(t)
+	spec := Spec{Engine: "granite-docling", Model: engine.GraniteDoclingModel2B}
+	be := &fakeBackend{engine: spec.Engine, reply: perfectReply(set)}
+	tgt := &fakeTarget{backends: map[Spec]*fakeBackend{spec: be}}
+	_, err := Run(context.Background(), Config{Pages: set, Specs: []Spec{spec, spec}, Target: tgt, Out: &failingWriter{n: 2}})
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("err = %v", err)
+	}
+	if tgt.finished != 1 {
+		t.Errorf("finish ran %d times", tgt.finished)
+	}
+	for _, r := range tgt.released {
+		if strings.HasSuffix(r, "last=true") {
+			t.Errorf("an aborted run must not release as last: %v", tgt.released)
+		}
+	}
+}
+
+func TestNormalizeKeepsLiteralAngleBrackets(t *testing.T) {
+	text := "Values where a < b hold.\nLater we show that c > d too."
+	got := NormalizeText(text)
+	if got != "values where a < b hold. later we show that c > d too." {
+		t.Errorf("literal < and > must survive, got %q", got)
+	}
+	if got := NormalizeText("<doclang><loc_1><text>word</text></doclang>"); got != "word" {
+		t.Errorf("tags must go, got %q", got)
+	}
+	if got := NormalizeText("<!-- note --> kept <br/> text"); got != "kept text" {
+		t.Errorf("comment and self-closing tag: %q", got)
+	}
 }

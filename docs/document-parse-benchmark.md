@@ -46,29 +46,45 @@ through the node's own start path (the same code behind a `SERVICE_START` job an
 model hotswap), so it uses the node's compose file, env and cache. For each
 engine it:
 
-1. stops any benchmarked engine that is running (so each measurement starts from
-   a cold engine and an otherwise idle benchmark GPU);
+1. stops any benchmarked engine that is running, then reads the GPU's idle
+   memory as the baseline (so each measurement starts from a cold engine and the
+   baseline is the card without any benchmarked engine on it);
 2. starts it and waits, up to `--start-timeout` (default 20 minutes, which
    covers a first model download), until the engine serves the model;
 3. refuses to measure an engine serving a different Granite size than the one
    asked for;
 4. runs the pages;
-5. stops it. `--keep-running` leaves the last engine up instead.
+5. stops it. `--keep-running` leaves the last engine of a normal run up instead.
 
 Consequences to know before running it on a node that is serving work:
 
 - It stops the benchmarked engines and does not restart the ones that were
   running before.
 - A start persists the chosen model in the engine's env file next to its compose
-  file, as it does for a node; the harness puts the earlier selection back when
-  it finishes (an absent selection is restored as the default 2B, which is what
-  absent means).
-- It adds missing engines to the node's manifest, as the node does.
+  file, as it does for a node. When the run ends, however it ends, the harness
+  puts the earlier selection back (an absent selection is restored as the
+  default 2B, which is what absent means). The exception is an engine left
+  running by `--keep-running`: its selection stays as the start set it, so the
+  node's setting matches the running container. If that is not the size the
+  node's default asks for, `DOCUMENT_PARSE` refuses until you restart the engine
+  or change the setting.
+- A start adds a missing engine to the node's manifest and clears a stop marker,
+  which would make the next worker boot start it. When the run ends the harness
+  marks an engine stopped again if it was absent from the manifest or marked
+  stopped before. An engine that was in the manifest and unmarked is left
+  unmarked, as it was. The engine's compose file stays in the node's services
+  directory, so the node still counts a newly benchmarked parser as installed
+  (and advertises it); remove the manifest entry and file by hand if that is not
+  wanted.
 - `--node-dir` as a flag is refused here, for the reason given by every command
   that drives the service handler directly. Set `CITADEL_NODE_DIR` instead.
 - Stop other GPU engines first. Granite Docling reserves its configured share of
   the card (`GRANITE_DOCLING_GPU_UTIL`, 0.40 by default), and a start that
   does not fit fails.
+
+If the harness is killed rather than interrupted (SIGKILL, power loss), none of
+the restoring happens; the engine and the node settings are as the last start
+left them.
 
 **Already running (`--base-url`).** `--base-url http://127.0.0.1:PORT` benchmarks
 one engine you started yourself and starts and stops nothing. The address must be
@@ -138,7 +154,7 @@ tag, so without a successful inspect it has no digest.
 | Similarity (n) | Mean text similarity over successful pages that have ground truth, with the number of runs averaged. |
 | Similarity counting failures as 0 | The same mean with failed runs counted as 0, so an engine cannot look better by failing its hard pages. Shown in the reproduction facts. |
 | Tables found / expected | Over runs of pages whose ground truth contains a table: how many responses contained one, as a table block or as table markup. Failed runs count as not found. Table blocks alone are also recorded, and the false-positive runs (a table where the ground truth has none). |
-| VRAM peak (delta) | Peak `memory.used` seen on the GPU(s) while the engine started and ran, and the peak minus the reading just before it started. |
+| VRAM peak (delta) | Peak `memory.used` seen on the GPU(s) while the engine started and ran, and the peak minus the baseline read after the previous engine was stopped and before this one started. |
 
 ### Similarity
 
