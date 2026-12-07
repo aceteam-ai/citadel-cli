@@ -104,15 +104,44 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		s.gracefulStop(srv)
 		return nil
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
 		return err
+	}
+}
+
+// shutdownGrace bounds how long gracefulStop waits for in-flight requests to
+// drain before forcing the remaining connections closed. Shutdown closes the
+// listener and idle connections immediately, but it waits indefinitely on
+// ACTIVE connections (in-flight proxied streams, SSE, keep-alives mid-write);
+// on a loaded runner one such connection could stall Serve past any caller
+// deadline. After the grace period the server is force-closed, so Serve always
+// returns promptly after ctx cancellation.
+const shutdownGrace = 2 * time.Second
+
+func (s *Server) gracefulStop(srv *http.Server) {
+	// Shutdown with no deadline: it is bounded by the grace timer below, and a
+	// deadline here would only swallow into the force-close path anyway.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Shutdown(context.Background())
+	}()
+	select {
+	case <-done:
+		// Drained cleanly; in-flight requests finished on their own.
+		return
+	case <-time.After(shutdownGrace):
+		// Lingering active connections would hold Shutdown open forever; close
+		// them (which also cancels their request contexts, tearing down any
+		// upstream proxy connections), then wait for Shutdown to return.
+		s.logf("[ingress] shutdown grace expired; forcing close of in-flight connections")
+		_ = srv.Close()
+		<-done
 	}
 }
 

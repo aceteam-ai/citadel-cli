@@ -117,6 +117,69 @@ func TestServer_EndToEndTLS_HealthAndProxy(t *testing.T) {
 	}
 }
 
+// TestServer_ShutdownBoundsStalledConnections pins the shutdown contract:
+// Serve must return promptly after ctx cancellation even when a connection is
+// stuck in-flight (the condition that made TestServer_EndToEndTLS_HealthAndProxy
+// flaky under CI load). It must not wait on the stalled handler.
+func TestServer_ShutdownBoundsStalledConnections(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	s := NewServer(ServerConfig{
+		AppsDomain: "apps.example.com",
+		Proxy: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release // simulate a stalled in-flight (SSE-style) request
+		}),
+		Cert:        &SelfSignedCertProvider{AppsDomain: "apps.example.com"},
+		IsConnected: func() bool { return true },
+		RoutesReady: func() bool { return true },
+	})
+	if err := s.cert.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- s.Serve(ctx, ln) }()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
+			},
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+		Timeout: 5 * time.Second,
+	}
+	go func() {
+		resp, err := client.Get("https://app.apps.example.com/")
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request never reached the handler")
+	}
+
+	cancel()
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("Serve returned error on shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return promptly with a stalled in-flight connection")
+	}
+}
+
 func waitForServer(t *testing.T, client *http.Client, url string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
