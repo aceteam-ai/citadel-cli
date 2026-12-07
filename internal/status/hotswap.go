@@ -162,6 +162,14 @@ func EngineVRAMEstimateMB(eng string) int {
 	return engineVRAMEstimateMB[eng]
 }
 
+// EngineModelVRAMEstimateMB returns the coarse VRAM estimate (MB) for an engine
+// serving a specific model, for engines that ship in more than one size
+// (granite-docling). It falls back to EngineVRAMEstimateMB when the model has
+// no entry of its own. Estimates, not measurements.
+func EngineModelVRAMEstimateMB(eng, model string) int {
+	return engine.ModelVRAMEstimateMB(eng, model)
+}
+
 // LargestGPUTotalVRAMMB returns the largest single GPU's total VRAM (MB)
 // across gpus, and whether any GPU with a known (>0) total VRAM was found.
 // Used by the "default-serve" appliance-mode reconcile (citadel-cli#628) to

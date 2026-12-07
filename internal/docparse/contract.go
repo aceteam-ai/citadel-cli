@@ -132,6 +132,20 @@ const (
 	// ReasonTruncated: the engine stopped at its token limit, so the page is
 	// incomplete.
 	ReasonTruncated = "output_truncated"
+	// ReasonBadGeometry: some geometry the engine gave could not be used
+	// (unreadable or out-of-range coordinates, or the wrong number of corner
+	// values), so the affected blocks have no box or a clamped one.
+	ReasonBadGeometry = "bad_geometry"
+	// ReasonUnknownTags: the engine's output used markup tags this adapter does
+	// not know. Their text is kept as ordinary text.
+	ReasonUnknownTags = "unknown_tags"
+	// ReasonMalformedMarkup: the engine's markup was not well formed (unclosed
+	// or stray tags, nesting beyond the parser's bound). What could be read was
+	// kept.
+	ReasonMalformedMarkup = "malformed_markup"
+	// ReasonNotNative: the engine returned text with none of its native markup,
+	// so the page is coarse paragraphs.
+	ReasonNotNative = "not_native_format"
 )
 
 // Response is the engine-independent result for one page.

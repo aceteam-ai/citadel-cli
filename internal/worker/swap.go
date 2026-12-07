@@ -320,7 +320,7 @@ func defaultLoadEstimate(backend string) time.Duration {
 	switch backend {
 	case "bonsai":
 		return 3 * time.Minute
-	case "vllm", "sglang", "unlimited-ocr":
+	case "vllm", "sglang", "unlimited-ocr", "granite-docling":
 		return 90 * time.Second
 	default:
 		return 60 * time.Second

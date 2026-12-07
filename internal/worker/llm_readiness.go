@@ -65,12 +65,13 @@ const (
 // already uses (internal/status/models.go), so they are proven against every
 // engine this fleet actually runs rather than guessed.
 var engineReadyPath = map[string]string{
-	"vllm":          "/health",
-	"sglang":        "/health",
-	"unlimited-ocr": "/v1/models",
-	"llamacpp":      "/v1/models",
-	"bonsai":        "/v1/models",
-	"ollama":        "/api/tags",
+	"vllm":            "/health",
+	"sglang":          "/health",
+	"unlimited-ocr":   "/v1/models",
+	"granite-docling": "/v1/models",
+	"llamacpp":        "/v1/models",
+	"bonsai":          "/v1/models",
+	"ollama":          "/api/tags",
 }
 
 // EngineReadyPath returns engineReadyPath[backend] and whether an entry is

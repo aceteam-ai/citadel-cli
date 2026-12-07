@@ -53,8 +53,10 @@ const (
 	EnvLlamacppBind     = "CITADEL_LLAMACPP_BIND"
 	EnvBonsaiBind       = "CITADEL_BONSAI_BIND"
 	EnvUnlimitedOCRBind = "CITADEL_UNLIMITED_OCR_BIND"
-	EnvSGLangBind       = "CITADEL_SGLANG_BIND"
-	EnvOllamaBind       = "CITADEL_OLLAMA_BIND"
+	// citadel-cli#2298: the granite-docling document_parse engine.
+	EnvGraniteDoclingBind = "CITADEL_GRANITE_DOCLING_BIND"
+	EnvSGLangBind         = "CITADEL_SGLANG_BIND"
+	EnvOllamaBind         = "CITADEL_OLLAMA_BIND"
 	// The aceteam-ai/citadel-cli#1060 sweep: extraction/diffusers/transcribe
 	// moved from an all-interfaces publish to the same loopback-default
 	// hatch as the engines above.
@@ -71,15 +73,16 @@ const (
 // aceteam-ai/citadel-cli#1060 sweep (each defaults to loopback like the no-auth
 // engines above; their only consumers are HOST processes dialing localhost).
 var serviceBindEnv = map[string]string{
-	"vllm":          EnvVLLMBind,
-	"llamacpp":      EnvLlamacppBind,
-	"bonsai":        EnvBonsaiBind,
-	"unlimited-ocr": EnvUnlimitedOCRBind,
-	"sglang":        EnvSGLangBind,
-	"ollama":        EnvOllamaBind,
-	"extraction":    EnvExtractionBind,
-	"diffusers":     EnvDiffusersBind,
-	"transcribe":    EnvTranscribeBind,
+	"vllm":            EnvVLLMBind,
+	"llamacpp":        EnvLlamacppBind,
+	"bonsai":          EnvBonsaiBind,
+	"unlimited-ocr":   EnvUnlimitedOCRBind,
+	"granite-docling": EnvGraniteDoclingBind,
+	"sglang":          EnvSGLangBind,
+	"ollama":          EnvOllamaBind,
+	"extraction":      EnvExtractionBind,
+	"diffusers":       EnvDiffusersBind,
+	"transcribe":      EnvTranscribeBind,
 }
 
 // BindEnvVarName returns the compose bind env var for a hatch-supporting

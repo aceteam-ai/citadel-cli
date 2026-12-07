@@ -146,7 +146,7 @@ func embeddedServiceType(name string) string {
 	switch name {
 	case "tei":
 		return ServiceTypeEmbedding
-	case "vllm", "ollama", "llamacpp", "sglang", "bonsai", "unlimited-ocr":
+	case "vllm", "ollama", "llamacpp", "sglang", "bonsai", "unlimited-ocr", "granite-docling":
 		return ServiceTypeLLM
 	default:
 		return ServiceTypeOther

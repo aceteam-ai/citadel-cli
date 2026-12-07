@@ -196,4 +196,8 @@ var KnownComposeHashes = map[string]map[string]bool{
 	"omnivoice": {
 		"5a58ceded5200f2dd1d67a199b407edddd3bfe1bd91dd2700cbbed55ee2abe39": true,
 	},
+	// citadel-cli#2298: the granite-docling document_parse engine.
+	"granite-docling": {
+		"257fc6b57c5e8fb8c60698054c6d1457f3d0742d4c5a0661d7bd81c727e10006": true,
+	},
 }

@@ -1438,6 +1438,8 @@ var serviceModelEnvVar = map[string]string{
 	"vllm":     "VLLM_MODEL",
 	"llamacpp": "LLAMACPP_MODEL",
 	"bonsai":   "BONSAI_MODEL",
+	// citadel-cli#2298: how the 500M size is selected on a node.
+	"granite-docling": "GRANITE_DOCLING_MODEL",
 }
 
 // ggufStoreDir returns the host directory the engine's compose file mounts at

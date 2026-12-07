@@ -72,21 +72,84 @@ func TestChatBackendsKeepARole(t *testing.T) {
 	}
 }
 
-func TestUnlimitedOCRIsTheOnlyDocumentParseEngine(t *testing.T) {
+// The document_parse engines are a pinned set: adding one is a deliberate
+// change to this test, with its own output format and default model.
+func TestDocumentParseEngines(t *testing.T) {
 	got := Default().WithRole(RoleDocumentParse)
-	if len(got) != 1 || got[0].Name() != "unlimited-ocr" {
-		names := []string{}
-		for _, e := range got {
-			names = append(names, e.Name())
+	var names []string
+	for _, e := range got {
+		names = append(names, e.Name())
+	}
+	if want := []string{"granite-docling", "unlimited-ocr"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("document_parse engines = %v, want %v", names, want)
+	}
+	want := map[string]struct {
+		format OutputFormat
+		model  string
+	}{
+		"unlimited-ocr":   {OutputMarkdown, "baidu/Unlimited-OCR"},
+		"granite-docling": {OutputDocLang, "ibm-granite/granite-docling-v2-2b"},
+	}
+	for _, e := range got {
+		s := e.Spec()
+		w := want[s.Name]
+		if s.OutputFormat != w.format {
+			t.Errorf("%s OutputFormat = %q, want %q", s.Name, s.OutputFormat, w.format)
 		}
-		t.Fatalf("document_parse engines = %v, want [unlimited-ocr]", names)
+		if s.DefaultModel == nil || *s.DefaultModel != w.model {
+			t.Errorf("%s default model = %v, want %q", s.Name, s.DefaultModel, w.model)
+		}
 	}
-	s := got[0].Spec()
-	if s.OutputFormat != OutputMarkdown {
-		t.Errorf("unlimited-ocr OutputFormat = %q, want markdown", s.OutputFormat)
+}
+
+// granite-docling's registry row, field by field: the tables a swap candidate
+// reads (citadel-cli#2298).
+func TestGraniteDoclingRegistryEntry(t *testing.T) {
+	e, ok := Default().Lookup("granite-docling")
+	if !ok {
+		t.Fatal("granite-docling is not registered")
 	}
-	if s.DefaultModel == nil || *s.DefaultModel == "" {
-		t.Errorf("unlimited-ocr must have a default model")
+	s := e.Spec()
+	if s.Kind != ComposeService || s.HostPort != services.GraniteDoclingHostPort ||
+		s.HostPortEnvVar != services.EnvGraniteDoclingHostPort {
+		t.Errorf("kind/port = %v %d %q", s.Kind, s.HostPort, s.HostPortEnvVar)
+	}
+	if s.CacheFamily != services.CacheFamilyHFHub || s.CacheDir != services.HFHubCacheDirName {
+		t.Errorf("cache = %q %v, want the HF hub layout", s.CacheDir, s.CacheFamily)
+	}
+	if !reflect.DeepEqual(s.ModelEnvVar, []string{"GRANITE_DOCLING_MODEL"}) {
+		t.Errorf("ModelEnvVar = %v", s.ModelEnvVar)
+	}
+	if s.SelfProvisioning {
+		t.Error("granite-docling pulls through MODEL_CACHE_PULL; it is not self-provisioning")
+	}
+	if !s.ManagedProbe || s.ReadyPath != "/v1/models" || s.Dialect != OpenAIChat {
+		t.Errorf("probe wiring = managed=%v ready=%q dialect=%q", s.ManagedProbe, s.ReadyPath, s.Dialect)
+	}
+	if s.VRAMEstimateMB <= 0 {
+		t.Error("a swap candidate needs a VRAM estimate")
+	}
+	if _, ok := services.BindEnvVarName("granite-docling"); !ok {
+		t.Error("granite-docling should carry the bind escape hatch")
+	}
+}
+
+// Both sizes have their own VRAM estimate, the 500M below the 2B, and an
+// unknown model falls back to the engine-level figure.
+func TestGraniteDoclingModelVRAMEstimates(t *testing.T) {
+	big := ModelVRAMEstimateMB("granite-docling", GraniteDoclingModel2B)
+	small := ModelVRAMEstimateMB("granite-docling", GraniteDoclingModel500M)
+	if big <= 0 || small <= 0 || small >= big {
+		t.Errorf("estimates 2b=%d 500m=%d, want 0 < 500m < 2b", big, small)
+	}
+	if got, want := ModelVRAMEstimateMB("granite-docling", "someone/else"), vramEstimateMBByEngine["granite-docling"]; got != want {
+		t.Errorf("unknown model = %d, want engine-level %d", got, want)
+	}
+	if got, want := vramEstimateMBByEngine["granite-docling"], big; got != want {
+		t.Errorf("engine-level estimate %d should equal the default (2B) model's %d", got, want)
+	}
+	if got := ModelVRAMEstimateMB("nonexistent", "x"); got != 0 {
+		t.Errorf("unknown engine = %d, want 0", got)
 	}
 }
 

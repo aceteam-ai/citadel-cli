@@ -167,7 +167,7 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 
 	// HuggingFace-backed pulls use model_name as a repo id and derive cache
 	// paths from it, so it must be a plain "org/name" (or "name").
-	if engine == "vllm" || engine == "llamacpp" {
+	if engine == "vllm" || engine == "llamacpp" || engine == "granite-docling" {
 		if !validHFRepoID(modelName) {
 			return nil, ErrUnsafeModelPath
 		}
@@ -182,7 +182,9 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 	switch engine {
 	case "ollama":
 		return h.pullOllama(ctx, job.ID, modelName)
-	case "vllm":
+	case "vllm", "granite-docling":
+		// granite-docling (citadel-cli#2298) serves through vLLM from the same
+		// shared HF hub cache, so it takes the vllm path for either model size.
 		return h.pullHuggingFace(ctx, job.ID, modelName, engine, job.Payload)
 	case "llamacpp":
 		// Routed separately from vllm (citadel #906 / #682 P1): llamacpp's
@@ -196,7 +198,7 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 		if _, selfProvisioned := selfProvisioningEngines[engine]; selfProvisioned {
 			return skipSelfProvisioned(ctx, job.ID, engine, modelName)
 		}
-		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, llamacpp and bonsai; "+
+		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, granite-docling, llamacpp and bonsai; "+
 			"engines whose compose owns its weights (%s) are a no-op", engine, strings.Join(sortedSelfProvisioningEngines(), ", "))
 	}
 }
