@@ -14,8 +14,10 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"strconv"
@@ -68,7 +70,7 @@ func meshChatHTTPDoctor(plans []meshChatHTTPPlan, reason string, holder meshChat
 		var foreign []string
 		seen := map[uint32]bool{}
 		for _, r := range rows {
-			if r.UID != own && !seen[r.UID] {
+			if (holder.Unknown || r.UID != own) && !seen[r.UID] {
 				seen[r.UID] = true
 				foreign = append(foreign, strconv.FormatUint(uint64(r.UID), 10))
 			}
@@ -76,6 +78,8 @@ func meshChatHTTPDoctor(plans []meshChatHTTPPlan, reason string, holder meshChat
 		switch {
 		case err != nil:
 			lines = append(lines, meshChatLine{Text: fmt.Sprintf("%s; cannot tell who holds the port (%v)", head, err), Warn: true})
+		case len(foreign) > 0 && holder.Unknown:
+			lines = append(lines, meshChatLine{Text: fmt.Sprintf("%s; port %d is held by user id(s) %s but this user cannot tell whether that is the worker's user (%s)", head, p.Port, strings.Join(foreign, ", "), holder.Source), Warn: true})
 		case len(foreign) > 0:
 			lines = append(lines, meshChatLine{Text: fmt.Sprintf("%s; WARNING port %d is held by user id(s) %s, not this node's user (%d, %s): requests to this lane would reach that process. Stop it and restart `citadel work`", head, p.Port, strings.Join(foreign, ", "), own, holder.Source), Warn: true})
 		case len(rows) == 0:
@@ -88,26 +92,37 @@ func meshChatHTTPDoctor(plans []meshChatHTTPPlan, reason string, holder meshChat
 }
 
 // meshChatLaneHolder is the user id a healthy lane port belongs to, and where
-// that came from.
+// that came from. Unknown means the worker's user could not be found because the
+// node's state directory is not readable by whoever runs doctor (a root worker's
+// owner-only directory): a listener on a lane port then cannot be judged.
 type meshChatLaneHolder struct {
-	UID    uint32
-	Source string
+	UID     uint32
+	Source  string
+	Unknown bool
 }
 
 // meshChatLaneHolderFor decides whose listener on a lane port is the node's own.
 // The lane is served by the running worker, which can run as another user than
 // whoever runs doctor (a system unit as root, say), so the worker's user is used
-// when it can be found: the holder of the worker lock, by the owner of its process.
-// With no running worker, or where a process owner cannot be read, it falls back
-// to the user running doctor, which is correct when doctor is run as the node's
+// when it can be found: the owner of the process holding the worker lock, else the
+// owner of the lock file itself (the user that created it). A lock file that exists
+// but cannot be read by this user leaves the answer unknown, not the doctor's own
+// uid, which would flag the worker's own listener. With no worker lock at all it
+// falls back to the user running doctor, correct when doctor is run as the node's
 // user.
-func meshChatLaneHolderFor(stateDir string, doctorUID uint32, held func(string) (bool, int), ownerOf func(pid int) (uint32, bool)) meshChatLaneHolder {
+func meshChatLaneHolderFor(stateDir string, doctorUID uint32, held func(string) (bool, int), ownerOf func(pid int) (uint32, bool), fileOwner func(path string) (uint32, error)) meshChatLaneHolder {
 	if ok, pid := held(stateDir); ok && pid > 0 {
 		if uid, found := ownerOf(pid); found {
 			return meshChatLaneHolder{UID: uid, Source: "the running worker's user"}
 		}
 	}
-	return meshChatLaneHolder{UID: doctorUID, Source: "the user running doctor; no running worker was found, so run doctor as the node's user"}
+	switch uid, err := fileOwner(worklock.LockPathForStateDir(stateDir)); {
+	case err == nil:
+		return meshChatLaneHolder{UID: uid, Source: "the user that owns the worker lock"}
+	case errors.Is(err, fs.ErrPermission):
+		return meshChatLaneHolder{UID: doctorUID, Source: "unknown: the node's state directory is not readable by this user, so the worker's user cannot be found; run doctor as the node's user or as root", Unknown: true}
+	}
+	return meshChatLaneHolder{UID: doctorUID, Source: "the user running doctor; no worker lock was found, so run doctor as the node's user"}
 }
 
 func meshChatDoctorFrom(facts gatewayFacts, haveFacts bool, listening func(port int) bool, plan meshChatSocketPlan, socketPresent func(path string) bool) *meshChatDoctorStatus {
@@ -189,7 +204,7 @@ func currentMeshChatDoctor() *meshChatDoctorStatus {
 	if plan.Reason != "" {
 		reason = ""
 	}
-	holder := meshChatLaneHolderFor(network.GetStateDir(), uint32(os.Getuid()), worklock.IsHeld, processOwnerUID)
+	holder := meshChatLaneHolderFor(network.GetStateDir(), uint32(os.Getuid()), worklock.IsHeld, processOwnerUID, fileOwnerUID)
 	st.HTTP = meshChatHTTPDoctor(httpPlans, reason, holder, func(port int) ([]meshclient.SocketEntry, error) {
 		return meshclient.LoopbackListeners(meshclient.ProcSocketTable{}, uint16(port))
 	})

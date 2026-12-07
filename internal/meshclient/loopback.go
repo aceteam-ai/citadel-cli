@@ -56,9 +56,12 @@ func (e *PortHeldError) Unwrap() error { return syscall.EADDRINUSE }
 // address families use it, so a log search for REFUSED finds either: a lane that
 // cannot take its IPv6 port is as much a refusal as one that cannot take IPv4.
 func (e *PortHeldError) RefusalLine(ipv6 bool) string {
-	family := ""
-	if ipv6 {
-		family = " (IPv6 loopback)"
+	if !ipv6 {
+		return fmt.Sprintf("mesh chat client HTTP endpoint REFUSED on port %d: %v; `citadel doctor` shows the holder", e.Port, e)
 	}
-	return fmt.Sprintf("mesh chat client HTTP endpoint REFUSED on port %d%s: %v; `citadel doctor` shows the holder", e.Port, family, e)
+	holder := "another socket"
+	if len(e.UIDs) > 0 {
+		holder = fmt.Sprintf("user id(s) %v", e.UIDs)
+	}
+	return fmt.Sprintf("mesh chat client HTTP endpoint REFUSED on port %d (IPv6 loopback): [::1]:%d is already held by %s, so the lane does not hold ::1 (it still serves 127.0.0.1; a client that resolves localhost to ::1 would reach the holder); `citadel doctor` shows the holder", e.Port, e.Port, holder)
 }

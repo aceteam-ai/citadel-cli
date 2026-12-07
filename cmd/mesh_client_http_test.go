@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/netip"
@@ -267,6 +268,8 @@ type fakeListenerTable struct{ entries []meshclient.SocketEntry }
 
 func (f fakeListenerTable) Snapshot() ([]meshclient.SocketEntry, error) { return f.entries, nil }
 
+func noLockFile(string) (uint32, error) { return 0, fs.ErrNotExist }
+
 func laneHolder(uid uint32) meshChatLaneHolder {
 	return meshChatLaneHolder{UID: uid, Source: "test"}
 }
@@ -283,7 +286,7 @@ func TestMeshChatLaneHolderIsTheRunningWorkersUser(t *testing.T) {
 		}
 		return worker, true
 	}
-	holder := meshChatLaneHolderFor("/state", doctor, held, ownerOf)
+	holder := meshChatLaneHolderFor("/state", doctor, held, ownerOf, noLockFile)
 	if holder.UID != worker || !strings.Contains(holder.Source, "worker") {
 		t.Fatalf("holder = %+v, want the worker's user", holder)
 	}
@@ -312,7 +315,7 @@ func TestMeshChatLaneHolderFallsBackToTheDoctorUser(t *testing.T) {
 		"owner cannot be read": {func(string) (bool, int) { return true, 7 }, func(int) (uint32, bool) { return 0, false }},
 		"worker pid not known": {func(string) (bool, int) { return true, 0 }, func(int) (uint32, bool) { return 0, true }},
 	} {
-		if h := meshChatLaneHolderFor("/state", 1000, tc.held, tc.ownerOf); h.UID != 1000 {
+		if h := meshChatLaneHolderFor("/state", 1000, tc.held, tc.ownerOf, noLockFile); h.UID != 1000 {
 			t.Errorf("%s: holder %+v, want the doctor's uid", name, h)
 		}
 	}
@@ -348,5 +351,36 @@ func TestPlanMeshChatSocketRefusesATooLongPath(t *testing.T) {
 	plan := planMeshChatSocket(dir, true)
 	if plan.Enabled || !strings.Contains(plan.Reason, "too long") {
 		t.Fatalf("plan = %+v", plan)
+	}
+}
+
+// A root-run worker whose owner-only state directory the doctor user cannot read:
+// IsHeld cannot see the lock, so the worker's user is not found. The doctor user's
+// own uid must not be assumed (it would flag the worker's own listener as a
+// squatter); the lane is reported as unjudgeable instead. Where the lock file's
+// owner can be read, that owner is used.
+func TestMeshChatLaneHolderWithAnUnreadableWorkerLock(t *testing.T) {
+	notHeld := func(string) (bool, int) { return false, 0 }
+	noPID := func(int) (uint32, bool) { return 0, false }
+
+	unreadable := func(string) (uint32, error) { return 0, fs.ErrPermission }
+	h := meshChatLaneHolderFor("/state", 1000, notHeld, noPID, unreadable)
+	if !h.Unknown {
+		t.Fatalf("an unreadable lock must leave the holder unknown, got %+v", h)
+	}
+	plans := []meshChatHTTPPlan{{Port: 18080, UIDs: []uint32{2001}, Target: "gpu-a"}}
+	rows := func(int) ([]meshclient.SocketEntry, error) { return []meshclient.SocketEntry{listenRow(18080, 0)}, nil }
+	lines := meshChatHTTPDoctor(plans, "", h, rows)
+	if len(lines) != 1 || !lines[0].Warn || strings.Contains(lines[0].Text, "would reach that process") || !strings.Contains(lines[0].Text, "cannot tell whether") {
+		t.Errorf("an unjudgeable listener must say so, not claim a squatter: %+v", lines)
+	}
+
+	owned := func(string) (uint32, error) { return 0, nil }
+	h = meshChatLaneHolderFor("/state", 1000, notHeld, noPID, owned)
+	if h.Unknown || h.UID != 0 {
+		t.Fatalf("a readable lock file's owner is the worker's user, got %+v", h)
+	}
+	if lines := meshChatHTTPDoctor(plans, "", h, rows); len(lines) != 1 || lines[0].Warn {
+		t.Errorf("the worker's own (root) listener was flagged: %+v", lines)
 	}
 }

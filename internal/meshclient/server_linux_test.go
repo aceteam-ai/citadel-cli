@@ -666,3 +666,47 @@ func TestServeCleanupLeavesAReplacementSocketAlone(t *testing.T) {
 		t.Error("the socket at the path is not the replacement")
 	}
 }
+
+// The parent only needs to be searchable: a socket directory under a parent this
+// user can traverse but not list (mode 0311) is served, created or existing.
+func TestServeWorksUnderAParentThatCannotBeListed(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	for _, existing := range []bool{false, true} {
+		parent := shortDir(t)
+		sockDir := filepath.Join(parent, "sock")
+		if existing {
+			if err := os.Mkdir(sockDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(parent, 0o311); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+		path := filepath.Join(sockDir, "c.sock")
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- Serve(ctx, Config{Path: path, AllowedUIDs: []uint32{uint32(os.Getuid())}, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "served") })})
+		}()
+		var got string
+		var err error
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			select {
+			case serr := <-done:
+				t.Fatalf("existing=%v: Serve returned %v", existing, serr)
+			default:
+			}
+			if got, err = get(path); err == nil {
+				break
+			}
+		}
+		if err != nil || got != "served" {
+			t.Errorf("existing=%v: %q %v", existing, got, err)
+		}
+		cancel()
+		<-done
+	}
+}

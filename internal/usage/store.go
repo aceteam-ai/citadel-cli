@@ -159,7 +159,7 @@ func OpenStore(dbPath string) (*Store, error) {
 	// Nothing here holds a result set open while issuing another statement.
 	db.SetMaxOpenConns(1)
 
-	// Fail now if the file cannot be opened or WAL cannot be enabled.
+	// Fail now if the file cannot be opened or its journal mode cannot be read.
 	mode, err := readJournalModeFn(db)
 	if err != nil {
 		db.Close()

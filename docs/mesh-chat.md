@@ -181,8 +181,9 @@ value works, because the listener never reads `Authorization`.
   and while the call is forwarded. The body is read once per request and kept in
   memory (up to 8 MiB per slot), so the node's worst case is the number of
   listeners times `max_in_flight` times 8 MiB. Forwarding to a peer is bounded too:
-  a peer that does not start answering within 150 seconds, or a response that is
-  still running after 10 minutes, ends the call (`504`) and frees the slot.
+  a peer that does not start answering within 150 seconds ends the call with
+  `504` and frees the slot, and a response still running after 10 minutes is cut
+  off.
 
 ### Keep the lane port from being taken
 

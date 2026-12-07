@@ -125,13 +125,14 @@ func openSocketDir(dir, sockName string, mode os.FileMode, needOthers bool) (*os
 	// Create the directory through a handle on its parent rather than by path:
 	// the parent is resolved once, and the mkdir and the open below both go
 	// through that one handle, so the parent cannot be swapped between them.
-	parent, err := os.OpenFile(filepath.Dir(dir), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	// O_PATH: mkdirat and openat need only search permission on the parent, as the
+	// path-based calls this replaces did, not read permission.
+	pfd, err := unix.Open(filepath.Dir(dir), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
 	}
-	defer parent.Close()
+	defer unix.Close(pfd)
 	base := filepath.Base(dir)
-	pfd := int(parent.Fd())
 	created := false
 	if err := unix.Mkdirat(pfd, base, uint32(mode.Perm())); err == nil {
 		created = true
