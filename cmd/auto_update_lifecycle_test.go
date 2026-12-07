@@ -201,7 +201,7 @@ func TestAfterCancelRunsBeforeWorkerLockRelease(t *testing.T) {
 
 	runner := newLifecycleUpdateRunner()
 	runner.returnC <- nil // Runner.Run returns without cancelling the parent.
-	lockHeldInHook := false
+	hookRan := false
 	err = runWorkerWithAutoUpdater(context.Background(), owner, autoUpdatePolicyInputs{}, runner,
 		func(string, ...any) {}, autoUpdateRuntime{
 			checker: &updaterTestChecker{},
@@ -209,15 +209,15 @@ func TestAfterCancelRunsBeforeWorkerLockRelease(t *testing.T) {
 			apply:   func(string) error { return nil },
 			restart: func() error { return nil },
 			afterCancel: func() {
-				_, acquireErr := worklock.Acquire(stateDir, "probe", nil)
-				lockHeldInHook = acquireErr != nil
+				hookRan = true
+				requireCompetingWorkerRefused(t, stateDir)
 			},
 		})
 	if err != nil {
 		t.Fatalf("runWorkerWithAutoUpdater: %v", err)
 	}
-	if !lockHeldInHook {
-		t.Fatal("afterCancel ran after the worker lock was released; the cache index reset could race a new worker")
+	if !hookRan {
+		t.Fatal("afterCancel hook did not run")
 	}
 }
 

@@ -53,4 +53,14 @@ func TestControlCenterWorkerOpensAndResetsCacheIndexStore(t *testing.T) {
 	if !strings.Contains(body, "afterCancel: jobs.ResetCacheIndexStore") {
 		t.Fatal("runTUIWorker does not reset the cache index via the afterCancel hook")
 	}
+
+	// The store must still be opened before the node job handlers are built, so
+	// every handler this run dispatches sees it already initialized.
+	build := strings.Index(body, "handlers, _ := buildNodeJobHandlers(nodeJobOpts)")
+	if build < 0 {
+		t.Fatal("node job handler construction missing")
+	}
+	if init > build {
+		t.Fatal("cache index store is opened after buildNodeJobHandlers")
+	}
 }
