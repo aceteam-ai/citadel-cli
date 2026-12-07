@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/internal/compose"
 )
 
 // stubPortPublications replaces the runtime-query seam for one test.
@@ -24,6 +26,16 @@ func writeNodeManifest(t *testing.T, configDir, body string) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(configDir, "citadel.yaml"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -99,6 +111,61 @@ func TestHostPortsInComposeError(t *testing.T) {
 			in:   "Bind for 0.0.0.0:8207-8208 failed: address already in use",
 			want: []int{8207, 8208},
 		},
+		{
+			name: "udp bind still reports the host port",
+			in:   "listen udp 0.0.0.0:8207: bind: address already in use",
+			want: []int{8207},
+		},
+		{
+			name: "image pull line before bind ignores the registry port",
+			in:   "pulling 10.0.0.5:5000/img\nBind for 0.0.0.0:8207 failed: port is already allocated",
+			want: []int{8207},
+		},
+		{
+			name: "registry image pull ignores its port",
+			in:   "Image registry.local:5000/app Pulling\nfailed to bind host port for 0.0.0.0:8207:172.18.0.2:8102/tcp: address already in use",
+			want: []int{8207},
+		},
+		{
+			name: "timestamped warning line before bind",
+			in:   "time=\"2026-12-06T01:02:03Z\" level=warning\nBind for 0.0.0.0:8207 failed: port is already allocated",
+			want: []int{8207},
+		},
+		{
+			name: "unrelated url port is ignored",
+			in:   "listen tcp 0.0.0.0:8207: bind: address already in use (see https://docs.example:8443/x)",
+			want: []int{8207},
+		},
+		{
+			name: "container-side port is skipped",
+			in:   "failed to bind host port for 0.0.0.0:8207:172.18.0.2:8102/tcp: address already in use",
+			want: []int{8207},
+		},
+		{
+			name: "bare double-colon host",
+			in:   "Bind for :::8207 failed: port is already allocated",
+			want: []int{8207},
+		},
+		{
+			name: "bracketed ipv6 loopback",
+			in:   "listen tcp [::1]:8207: bind: address already in use",
+			want: []int{8207},
+		},
+		{
+			name: "bracketed ipv6 tcp6",
+			in:   "listen tcp6 [fd00::1]:8207: bind: address already in use",
+			want: []int{8207},
+		},
+		{
+			name: "bracketed ipv6 host in host-port form skips container side",
+			in:   "failed to bind host port for [fd00:1234:5678::1]:8207:172.18.0.2:8102/tcp: address already in use",
+			want: []int{8207},
+		},
+		{
+			name: "bracketed ipv6 host without for",
+			in:   "failed to bind host port [fd00::1]:8207/tcp: address already in use",
+			want: []int{8207},
+		},
 		{name: "unrelated failure", in: "Error response from daemon: pull access denied", want: nil},
 		{name: "image ref port is not a conflict", in: "failed to pull registry:5000/app", want: nil},
 	}
@@ -117,6 +184,39 @@ func TestHostPortsInComposeError(t *testing.T) {
 	}
 }
 
+func TestParseContainerPublications_JSON(t *testing.T) {
+	out := `{"Names":"citadel-vllm","Ports":"0.0.0.0:8207->8102/tcp","Labels":"com.docker.compose.project=services,com.docker.compose.project.config_files=/x/a.yml,/x/b.yml,com.docker.compose.project.working_dir=/x"}` + "\n" +
+		`{"Names":"other","Ports":"0.0.0.0:8208->8103/tcp","Labels":{"com.docker.compose.project":"services"}}` + "\n"
+	pubs := parseContainerPublications(out)
+	if len(pubs) != 2 {
+		t.Fatalf("parseContainerPublications = %+v, want 2 rows", pubs)
+	}
+	first := pubs[0]
+	if first.Name != "citadel-vllm" || first.Project != "services" ||
+		first.ConfigFiles != "/x/a.yml,/x/b.yml" || first.WorkingDir != "/x" ||
+		len(first.Ports) != 1 || first.Ports[0] != 8207 {
+		t.Errorf("first publication = %+v, want the config_files value kept intact", first)
+	}
+	if pubs[1].Name != "other" || pubs[1].Project != "services" {
+		t.Errorf("second publication = %+v, want object-form labels decoded", pubs[1])
+	}
+}
+
+func TestParseContainerPublications_RejectsUnsafeNamesAndLabels(t *testing.T) {
+	out := `{"Names":"evil; rm -rf /","Ports":"0.0.0.0:8207->8102/tcp","Labels":""}` + "\n" +
+		`{"Names":"ok","Ports":"0.0.0.0:8208->8103/tcp","Labels":"com.docker.compose.project=services\nbad=1"}` + "\n"
+	pubs := parseContainerPublications(out)
+	if len(pubs) != 1 {
+		t.Fatalf("parseContainerPublications = %+v, want only the safe-name row", pubs)
+	}
+	if pubs[0].Name != "ok" {
+		t.Errorf("publication name = %q, want ok", pubs[0].Name)
+	}
+	if pubs[0].Project != "" {
+		t.Errorf("label containing a newline must be dropped, got Project %q", pubs[0].Project)
+	}
+}
+
 func TestFindPortOwners_OwnershipClassification(t *testing.T) {
 	configDir := t.TempDir()
 	servicesDir := filepath.Join(configDir, "services")
@@ -128,29 +228,27 @@ services:
   - name: whatsapp
     compose_file: ./services/whatsapp.yml
 `)
-	if err := os.WriteFile(filepath.Join(servicesDir, "vllm.yml"),
-		[]byte("services:\n  vllm:\n    container_name: citadel-vllm\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(servicesDir, "vllm.yml"),
+		"services:\n  vllm:\n    container_name: citadel-vllm\n")
 	// The WhatsApp bridge's real container is <project>-bridge-N, i.e. NOT a
-	// manifest-declared container_name -- only its compose labels identify it.
-	if err := os.WriteFile(filepath.Join(servicesDir, "whatsapp.yml"),
-		[]byte("services:\n  bridge:\n    image: ghcr.io/x/bridge:latest\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	// manifest-declared container_name -- its generated name needs the
+	// config-file label as corroboration.
+	writeFile(t, filepath.Join(servicesDir, "whatsapp.yml"),
+		"services:\n  bridge:\n    image: ghcr.io/x/bridge:latest\n")
 
 	stubPortPublications(t, []containerPublication{
-		// Manifest container_name match -> managed.
-		{Name: "citadel-vllm", Ports: []int{8000}},
-		// Compose labels inside the services dir -> managed, service from the
-		// compose file name.
-		{Name: "myproj-bridge-1", Ports: []int{8100}, ConfigFiles: filepath.Join(servicesDir, "whatsapp.yml")},
-		// Name-only lookalike: not in the manifest, no citadel labels -> unmanaged.
+		// Pinned container_name match under citadel's project -> managed.
+		{Name: "citadel-vllm", Ports: []int{8000}, Project: "services"},
+		// Compose-generated name plus the config-file label -> managed.
+		{Name: "services-bridge-1", Ports: []int{8100}, Project: "services",
+			ConfigFiles: filepath.Join(servicesDir, "whatsapp.yml"), WorkingDir: servicesDir},
+		// Name-only lookalike: not in the manifest, no project label -> unmanaged.
 		// This is the #1782 review case: the module being installed is never in
 		// the manifest yet, so a hand-run `citadel-meeting` is unmanaged.
 		{Name: "citadel-meeting", Ports: []int{8207, 8208}},
 		// Compose labels pointing OUTSIDE the node services dir -> unmanaged.
-		{Name: "elsewhere", Ports: []int{8300}, ConfigFiles: "/opt/other/compose.yml", WorkingDir: "/opt/other"},
+		{Name: "elsewhere", Ports: []int{8300}, Project: "other",
+			ConfigFiles: "/opt/other/compose.yml", WorkingDir: "/opt/other"},
 	})
 
 	owners := FindPortOwners([]int{8000, 8100, 8207, 8300}, servicesDir)
@@ -162,14 +260,140 @@ services:
 	if o, ok := byName["citadel-vllm"]; !ok || !o.Managed || o.Service != "vllm" {
 		t.Errorf("citadel-vllm = %+v, want managed service vllm", o)
 	}
-	if o, ok := byName["myproj-bridge-1"]; !ok || !o.Managed || o.Service != "whatsapp" {
-		t.Errorf("myproj-bridge-1 = %+v, want managed service whatsapp (label evidence)", o)
+	if o, ok := byName["services-bridge-1"]; !ok || !o.Managed || o.Service != "whatsapp" {
+		t.Errorf("services-bridge-1 = %+v, want managed service whatsapp (generated name + label)", o)
 	}
 	if o, ok := byName["citadel-meeting"]; !ok || o.Managed || o.Service != "" {
 		t.Errorf("citadel-meeting = %+v, want unmanaged (not in the manifest)", o)
 	}
 	if o, ok := byName["elsewhere"]; !ok || o.Managed {
 		t.Errorf("elsewhere = %+v, want unmanaged (labels outside the services dir)", o)
+	}
+}
+
+// TestFindPortOwners_ProjectLabelRequired covers the P1-b review point: a name
+// that equals a manifest service's container_name is NOT enough. The compose
+// project label must be exactly citadel's project, so an image-inherited or
+// stale label cannot make a foreign container look managed.
+func TestFindPortOwners_ProjectLabelRequired(t *testing.T) {
+	configDir := t.TempDir()
+	servicesDir := filepath.Join(configDir, "services")
+	writeNodeManifest(t, configDir, `node:
+  name: test
+services:
+  - name: vllm
+    compose_file: ./services/vllm.yml
+  - name: oldtool
+    compose_file: ./services/oldtool.yml
+`)
+	writeFile(t, filepath.Join(servicesDir, "vllm.yml"),
+		"services:\n  vllm:\n    container_name: citadel-vllm\n")
+	writeFile(t, filepath.Join(servicesDir, "oldtool.yml"),
+		"services:\n  oldtool:\n    container_name: citadel-oldtool\n")
+
+	stubPortPublications(t, []containerPublication{
+		// Correct container_name, but no project label -> unmanaged.
+		{Name: "citadel-vllm", Ports: []int{8000}},
+		// Correct container_name, wrong project -> unmanaged.
+		{Name: "citadel-oldtool", Ports: []int{8001}, Project: "other"},
+	})
+
+	owners := FindPortOwners([]int{8000, 8001}, servicesDir)
+	for _, o := range owners {
+		if o.Managed {
+			t.Errorf("%s = %+v, want unmanaged without citadel's exact project label", o.Name, o)
+		}
+	}
+}
+
+// TestFindPortOwners_NodedirProjectMustMatch covers the exact citadel-nodedir-
+// hash check: a different override dir's project is not this node's.
+func TestFindPortOwners_NodedirProjectMustMatch(t *testing.T) {
+	configDir := t.TempDir()
+	servicesDir := filepath.Join(configDir, "services")
+	writeNodeManifest(t, configDir, `node:
+  name: test
+services:
+  - name: vllm
+    compose_file: ./services/vllm.yml
+`)
+	writeFile(t, filepath.Join(servicesDir, "vllm.yml"),
+		"services:\n  vllm:\n    container_name: citadel-vllm\n")
+
+	t.Setenv("CITADEL_NODE_DIR", configDir)
+	wrongProject := "citadel-nodedir-" + compose.NodeDirHash(t.TempDir())
+	stubPortPublications(t, []containerPublication{
+		{Name: "citadel-vllm", Ports: []int{8000}, Project: wrongProject},
+	})
+	owners := FindPortOwners([]int{8000}, servicesDir)
+	if len(owners) != 1 || owners[0].Managed {
+		t.Fatalf("owner = %+v, want unmanaged (foreign nodedir hash)", owners)
+	}
+
+	// Sanity: the correct override project IS accepted.
+	stubPortPublications(t, []containerPublication{
+		{Name: "citadel-vllm", Ports: []int{8000}, Project: "citadel-nodedir-" + compose.NodeDirHash(configDir)},
+	})
+	owners = FindPortOwners([]int{8000}, servicesDir)
+	if len(owners) != 1 || !owners[0].Managed || owners[0].Service != "vllm" {
+		t.Fatalf("owner = %+v, want managed vllm under this node's override project", owners)
+	}
+}
+
+// TestFindPortOwners_CitadelServiceNameFallback covers matchesContainer's
+// citadel-<service> fallback for a manifest service with no pinned
+// container_name, and the wrong-project half.
+func TestFindPortOwners_CitadelServiceNameFallback(t *testing.T) {
+	configDir := t.TempDir()
+	servicesDir := filepath.Join(configDir, "services")
+	writeNodeManifest(t, configDir, `node:
+  name: test
+services:
+  - name: legacy
+    compose_file: ./services/legacy.yml
+`)
+	writeFile(t, filepath.Join(servicesDir, "legacy.yml"),
+		"services:\n  legacy:\n    image: ghcr.io/x/legacy:latest\n")
+
+	stubPortPublications(t, []containerPublication{
+		{Name: "citadel-legacy", Ports: []int{8000}, Project: "services"},
+	})
+	owners := FindPortOwners([]int{8000}, servicesDir)
+	if len(owners) != 1 || !owners[0].Managed || owners[0].Service != "legacy" {
+		t.Fatalf("owner = %+v, want managed legacy via citadel-<service> fallback", owners)
+	}
+
+	stubPortPublications(t, []containerPublication{
+		{Name: "citadel-legacy", Ports: []int{8000}, Project: "other"},
+	})
+	owners = FindPortOwners([]int{8000}, servicesDir)
+	if len(owners) != 1 || owners[0].Managed {
+		t.Fatalf("owner = %+v, want unmanaged under the wrong project", owners)
+	}
+}
+
+// TestFindPortOwners_ImageInheritedLabelIsUnmanaged covers the case where a
+// container inherited a matching project + config-file label from its image but
+// its name is not citadel's naming for that service.
+func TestFindPortOwners_ImageInheritedLabelIsUnmanaged(t *testing.T) {
+	configDir := t.TempDir()
+	servicesDir := filepath.Join(configDir, "services")
+	writeNodeManifest(t, configDir, `node:
+  name: test
+services:
+  - name: vllm
+    compose_file: ./services/vllm.yml
+`)
+	composePath := filepath.Join(servicesDir, "vllm.yml")
+	writeFile(t, composePath, "services:\n  vllm:\n    container_name: citadel-vllm\n")
+
+	stubPortPublications(t, []containerPublication{
+		{Name: "foreign-vllm", Ports: []int{8000}, Project: "services",
+			ConfigFiles: composePath, WorkingDir: servicesDir},
+	})
+	owners := FindPortOwners([]int{8000}, servicesDir)
+	if len(owners) != 1 || owners[0].Managed {
+		t.Fatalf("owner = %+v, want unmanaged (label inherited, name not citadel's)", owners)
 	}
 }
 
@@ -203,10 +427,10 @@ func TestFormatPortOwners_Suggestions(t *testing.T) {
 		"citadel stop vllm",
 		`"citadel-meeting"`,
 		"unmanaged",
-		"podman stop citadel-meeting",
-		"podman rm citadel-meeting",
-		"podman stop odd-managed",
-		"podman rm odd-managed",
+		"podman stop 'citadel-meeting'",
+		"podman rm 'citadel-meeting'",
+		"podman stop 'odd-managed'",
+		"podman rm 'odd-managed'",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("hint missing %q:\n%s", want, got)
@@ -217,6 +441,15 @@ func TestFormatPortOwners_Suggestions(t *testing.T) {
 	}
 	if strings.Contains(got, "citadel stop citadel-meeting") {
 		t.Errorf("an unmanaged container must not be stopped via citadel, got:\n%s", got)
+	}
+}
+
+func TestFormatPortOwners_OmitsCommandForUnsafeName(t *testing.T) {
+	got := FormatPortOwners([]PortOwner{
+		{Name: "evil; rm -rf /", Ports: []int{8207}},
+	}, "docker")
+	if strings.Contains(got, "docker stop") || strings.Contains(got, "docker rm") {
+		t.Errorf("must not render a shell command for an out-of-charset name:\n%s", got)
 	}
 }
 
@@ -243,9 +476,7 @@ services:
     compose_file: ./services/vllm.yml
 `)
 	composePath := filepath.Join(dir, "compose.yml")
-	if err := os.WriteFile(composePath, []byte("services:\n  meeting:\n    image: ghcr.io/x/meeting:latest\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, composePath, "services:\n  meeting:\n    image: ghcr.io/x/meeting:latest\n")
 
 	stubPortPublications(t, []containerPublication{
 		{Name: "citadel-meeting", Ports: []int{port}},
@@ -264,8 +495,8 @@ services:
 		"port conflict",
 		`"citadel-meeting"`,
 		"unmanaged",
-		"stop citadel-meeting",
-		"rm citadel-meeting",
+		"stop 'citadel-meeting'",
+		"rm 'citadel-meeting'",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("error missing %q:\n%s", want, msg)
@@ -278,10 +509,11 @@ services:
 
 // TestPortConflict_LabelIntoInServicesDirIsUnmanagedWhenNotInManifest covers the
 // review round 2 case: an empty manifest, and an owner whose ConfigFiles names
-// <servicesDir>/meeting.yml with WorkingDir <servicesDir>. Label evidence alone
-// must NOT make it managed when meeting is not in citadel.yaml -- it is a
-// hand-run copy indistinguishable from an unmanaged container, and the install
-// error must offer the engine stop/rm commands, not `citadel stop`.
+// <servicesDir>/meeting.yml with WorkingDir <servicesDir> but which carries no
+// citadel project label. Label evidence alone must NOT make it managed when
+// meeting is not in citadel.yaml -- it is a hand-run copy indistinguishable from
+// an unmanaged container, and the install error must offer the engine stop/rm
+// commands, not `citadel stop`.
 func TestPortConflict_LabelIntoInServicesDirIsUnmanagedWhenNotInManifest(t *testing.T) {
 	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
@@ -294,15 +526,9 @@ func TestPortConflict_LabelIntoInServicesDirIsUnmanagedWhenNotInManifest(t *test
 	servicesDir := filepath.Join(dir, "services")
 	writeNodeManifest(t, dir, "node:\n  name: test\nservices: []\n")
 	manifestCompose := filepath.Join(servicesDir, "meeting.yml")
-	if err := os.WriteFile(manifestCompose,
-		[]byte("services:\n  meeting:\n    container_name: citadel-meeting\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, manifestCompose, "services:\n  meeting:\n    container_name: citadel-meeting\n")
 	composePath := filepath.Join(dir, "meeting-source.yml")
-	if err := os.WriteFile(composePath,
-		[]byte("services:\n  meeting:\n    image: ghcr.io/x/meeting:latest\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, composePath, "services:\n  meeting:\n    image: ghcr.io/x/meeting:latest\n")
 
 	stubPortPublications(t, []containerPublication{{
 		Name:        "citadel-meeting",
@@ -331,8 +557,8 @@ func TestPortConflict_LabelIntoInServicesDirIsUnmanagedWhenNotInManifest(t *test
 	msg := err.Error()
 	for _, want := range []string{
 		"unmanaged",
-		"docker stop citadel-meeting",
-		"docker rm citadel-meeting",
+		"docker stop 'citadel-meeting'",
+		"docker rm 'citadel-meeting'",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("error missing %q:\n%s", want, msg)
@@ -346,7 +572,8 @@ func TestPortConflict_LabelIntoInServicesDirIsUnmanagedWhenNotInManifest(t *test
 }
 
 // TestInstallFromManifest_PortConflictManagedOwner checks the other half: an
-// owner that IS a manifest service is reported as managed with `citadel stop`.
+// owner that IS a manifest service under citadel's exact compose project is
+// reported as managed with `citadel stop`.
 func TestInstallFromManifest_PortConflictManagedOwner(t *testing.T) {
 	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
@@ -363,16 +590,12 @@ services:
   - name: oldtool
     compose_file: ./services/oldtool.yml
 `)
-	if err := os.WriteFile(filepath.Join(servicesDir, "oldtool.yml"),
-		[]byte("services:\n  oldtool:\n    container_name: citadel-oldtool\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(servicesDir, "oldtool.yml"),
+		"services:\n  oldtool:\n    container_name: citadel-oldtool\n")
 	composePath := filepath.Join(dir, "compose.yml")
-	if err := os.WriteFile(composePath, []byte("services:\n  newtool:\n    image: ghcr.io/x/new:latest\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, composePath, "services:\n  newtool:\n    image: ghcr.io/x/new:latest\n")
 	stubPortPublications(t, []containerPublication{
-		{Name: "citadel-oldtool", Ports: []int{port}},
+		{Name: "citadel-oldtool", Ports: []int{port}, Project: "services"},
 	})
 	manifest := &ServiceManifest{
 		Name:  "newtool",
@@ -387,5 +610,34 @@ services:
 	if !strings.Contains(msg, `citadel-managed service "oldtool"`) ||
 		!strings.Contains(msg, "citadel stop oldtool") {
 		t.Errorf("managed owner should be stopped via citadel, got:\n%s", msg)
+	}
+}
+
+// TestPortConflictHint_NamesOnlyConflictingPortOwner is the round-3 review
+// test: a compose-up output that mentions a registry port in an image-pull line
+// and a real bind conflict on 8207 must produce a hint naming only the 8207
+// holder, not the container that happens to publish 5000.
+func TestPortConflictHint_NamesOnlyConflictingPortOwner(t *testing.T) {
+	configDir := t.TempDir()
+	servicesDir := filepath.Join(configDir, "services")
+	writeNodeManifest(t, configDir, "node:\n  name: test\nservices: []\n")
+
+	stubPortPublications(t, []containerPublication{
+		{Name: "registry-holder", Ports: ParsePublishedPorts("0.0.0.0:5000->5000/tcp")},
+		{Name: "meeting-holder", Ports: ParsePublishedPorts("0.0.0.0:8207->8102/tcp")},
+	})
+
+	output := "Image registry.local:5000/app Pulling\n" +
+		"failed to bind host port for 0.0.0.0:8207:172.18.0.2:8102/tcp: address already in use"
+	ports := HostPortsInComposeError(output)
+	if len(ports) != 1 || ports[0] != 8207 {
+		t.Fatalf("HostPortsInComposeError = %v, want exactly [8207]", ports)
+	}
+	hint := PortConflictHint(ports, servicesDir, "docker")
+	if !strings.Contains(hint, "meeting-holder") {
+		t.Errorf("hint must name the 8207 holder:\n%s", hint)
+	}
+	if strings.Contains(hint, "registry-holder") {
+		t.Errorf("hint must not name the 5000 registry holder:\n%s", hint)
 	}
 }

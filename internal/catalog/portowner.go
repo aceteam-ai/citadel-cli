@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,20 +27,26 @@ import (
 // resolved container runtime, classifies it as citadel-managed or not, and
 // renders the exact command that frees the port.
 //
-// Ownership is judged conservatively, from two independent pieces of evidence:
+// Ownership is judged conservatively. A container is citadel-managed only when
+// BOTH of these hold:
 //
-//  1. the container name matches the `container_name:` of a compose file that a
-//     service in the node's installed-services manifest (<configDir>/citadel.yaml,
-//     the file cmd's hasService reads) points at; or
-//  2. the container carries a compose project config-file label
-//     (com.docker.compose.project.config_files) naming the compose file of a
-//     service in that same manifest.
+//  1. its compose project label (com.docker.compose.project) is EXACTLY the
+//     project citadel derives for this node: the sanitized services-dir
+//     basename, or "citadel-nodedir-"+compose.NodeDirHash(nodeDir) under a
+//     --node-dir/CITADEL_NODE_DIR override; and
+//  2. its container name matches citadel's naming for a service in the node's
+//     installed-services manifest (<configDir>/citadel.yaml, the file cmd's
+//     hasService reads): the service's pinned container_name, the
+//     citadel-<service> fallback when no container_name is pinned, or -- when
+//     the compose config-file label also names that service's compose file --
+//     compose's generated <project>-<service>-N name.
 //
-// A label that merely points into the node's services dir is NOT enough: the
-// module currently being installed is not in the manifest yet, so a hand-run
-// container using the same file is still unmanaged. Everything else -- including
-// a container whose name merely follows the citadel-<name> convention -- is
-// reported as unmanaged.
+// The project-label check stops an image-inherited compose label from making a
+// foreign container look managed. A config-file label that merely points into
+// the node's services dir is NOT enough on its own: the module currently being
+// installed is not in the manifest yet, so a hand-run copy of that stack stays
+// unmanaged. Everything else -- including a container whose name merely
+// follows the citadel-<name> convention -- is reported as unmanaged.
 
 // PortOwner is one container publishing a host port that an install or start
 // needs. Managed is true only on the evidence described in the file comment;
@@ -50,20 +58,22 @@ type PortOwner struct {
 	Service string
 }
 
-// containerPublication is one row of the runtime's running-container `ps`
-// listing: the container name, the host ports it publishes, and the compose
-// project labels that reveal which compose file created it.
+// containerPublication is one row of the runtime's running-container listing:
+// the container name, the host ports it publishes, and the compose project
+// labels that reveal which compose file created it.
 type containerPublication struct {
 	Name        string
 	Ports       []int
+	Project     string
 	ConfigFiles string
 	WorkingDir  string
 }
 
 // containerPublicationFormat is the `--format` template for the owner lookup.
-// The label columns resolve to an empty value when the label is absent (docker)
-// or to "<no value>" (podman), normalized by templateLabelValue.
-const containerPublicationFormat = `{{.Names}}\t{{.Ports}}\t{{.Label "com.docker.compose.project.config_files"}}\t{{.Label "com.docker.compose.project.working_dir"}}`
+// `{{json .}}` emits one JSON object per line, so a label value containing a
+// comma (as the compose config_files label does) cannot be confused with a
+// column separator the way a tab/space-separated template can.
+const containerPublicationFormat = `{{json .}}`
 
 // portOwnerPublicationsFn is the runtime-query seam. Tests replace it so owner
 // reporting is exercised without a live container engine.
@@ -82,6 +92,17 @@ type installedServicesManifest struct {
 	Services []installedService `yaml:"services"`
 }
 
+// manifestService is one installed service resolved enough to decide whether a
+// container belongs to it: its module name, resolved compose path, pinned
+// container_name (empty when compose generates the name), and the compose
+// service keys used for compose's generated <project>-<service>-N names.
+type manifestService struct {
+	Name        string
+	ComposePath string
+	Container   string
+	ServiceKeys []string
+}
+
 // FindPortOwners reports every container publishing any of ports, with its
 // ownership classification. servicesDir is the node's services directory
 // (<configDir>/services); the manifest is read from its parent. Best-effort: an
@@ -95,19 +116,14 @@ func FindPortOwners(ports []int, servicesDir string) []PortOwner {
 		want[p] = true
 	}
 
-	manifest := readInstalledServices(servicesDir)
-	manifestNames := map[string]bool{}
-	if manifest != nil {
-		for _, svc := range manifest.Services {
-			if name := strings.TrimSpace(svc.Name); name != "" {
-				manifestNames[name] = true
-			}
-		}
-	}
-	byContainerName := managedServiceByContainerName(manifest, servicesDir)
+	project := citadelProject(servicesDir)
+	services := readManifestServices(servicesDir)
 
 	var owners []PortOwner
 	for _, pub := range portOwnerPublicationsFn() {
+		if !validEngineName(pub.Name) {
+			continue
+		}
 		var held []int
 		for _, p := range pub.Ports {
 			if want[p] {
@@ -119,15 +135,114 @@ func FindPortOwners(ports []int, servicesDir string) []PortOwner {
 		}
 		sort.Ints(held)
 		owner := PortOwner{Name: pub.Name, Ports: held}
-		if svc, ok := byContainerName[pub.Name]; ok {
-			owner.Managed, owner.Service = true, svc
-		} else if svc, ok := composeLabelOwner(pub, servicesDir, manifestNames); ok {
+		if svc, ok := managedServiceFor(pub, services, project); ok {
 			owner.Managed, owner.Service = true, svc
 		}
 		owners = append(owners, owner)
 	}
 	sort.SliceStable(owners, func(i, j int) bool { return owners[i].Name < owners[j].Name })
 	return owners
+}
+
+// managedServiceFor classifies a publication. The compose project label must be
+// exactly citadel's project for this node; the name must then match a manifest
+// service (directly, or -- for compose-generated names -- with the config-file
+// label as extra evidence). Anything else is unmanaged.
+func managedServiceFor(pub containerPublication, services []manifestService, project string) (string, bool) {
+	if project == "" || pub.Project != project {
+		return "", false
+	}
+	for _, svc := range services {
+		if matchesContainer(pub.Name, svc, project) {
+			return svc.Name, true
+		}
+	}
+	for _, svc := range services {
+		if composeFileMatches(pub, svc) && matchesGeneratedContainer(pub.Name, svc, project) {
+			return svc.Name, true
+		}
+	}
+	return "", false
+}
+
+// matchesContainer reports whether name is the name citadel would give svc:
+// its pinned container_name, or the citadel-<service> fallback when no
+// container_name is pinned.
+func matchesContainer(name string, svc manifestService, project string) bool {
+	if !validEngineName(name) {
+		return false
+	}
+	if svc.Container != "" {
+		return name == svc.Container
+	}
+	return name == "citadel-"+svc.Name
+}
+
+// matchesGeneratedContainer reports whether name is compose's generated
+// <project>-<service>-N (or underscore variant) name for svc, for services
+// that do not pin a container_name. Callers must also require the config-file
+// label to point at svc's compose file: the generated name alone is not
+// distinctive enough.
+func matchesGeneratedContainer(name string, svc manifestService, project string) bool {
+	if svc.Container != "" {
+		return false
+	}
+	for _, key := range svc.ServiceKeys {
+		if nameMatchesGenerated(name, project, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// nameMatchesGenerated reports whether name is <project><sep><service><sep><N>
+// for sep in "-" or "_", with N a non-empty run of digits.
+func nameMatchesGenerated(name, project, service string) bool {
+	if project == "" || service == "" {
+		return false
+	}
+	for _, sep := range []string{"-", "_"} {
+		prefix := project + sep + service + sep
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		tail := strings.TrimPrefix(name, prefix)
+		if tail == "" {
+			continue
+		}
+		allDigits := true
+		for _, r := range tail {
+			if r < '0' || r > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return true
+		}
+	}
+	return false
+}
+
+// composeFileMatches reports whether pub's compose config-file label names svc's
+// resolved compose file.
+func composeFileMatches(pub containerPublication, svc manifestService) bool {
+	if pub.ConfigFiles == "" || svc.ComposePath == "" {
+		return false
+	}
+	for _, raw := range strings.Split(pub.ConfigFiles, ",") {
+		path := strings.TrimSpace(raw)
+		if path == "" {
+			continue
+		}
+		if !filepath.IsAbs(path) && pub.WorkingDir != "" {
+			path = filepath.Join(pub.WorkingDir, path)
+		}
+		if samePath(path, svc.ComposePath) {
+			return true
+		}
+	}
+	return false
 }
 
 // PortConflictHint looks up the containers publishing ports and renders the
@@ -148,7 +263,10 @@ func PortConflictHint(ports []int, servicesDir, engineBin string) string {
 // FormatPortOwners renders the hint text for already-resolved owners. Each owner
 // is named, marked managed or unmanaged, and followed by the exact command that
 // frees the port: `citadel stop <service>` for a managed service (the CLI knows
-// how to stop it), or `<engine> stop/rm <name>` for an unmanaged container.
+// how to stop it), or `<engine> stop/rm '<name>'` for an unmanaged container.
+// Container names are only rendered inside a shell command when they are in the
+// engine name charset, and are single-quoted so a hostile name can never inject
+// shell syntax.
 func FormatPortOwners(owners []PortOwner, engineBin string) string {
 	if len(owners) == 0 {
 		return ""
@@ -159,25 +277,42 @@ func FormatPortOwners(owners []PortOwner, engineBin string) string {
 	var b strings.Builder
 	for _, o := range owners {
 		ports := formatPortList(o.Ports)
-		switch {
-		case o.Managed && o.Service != "":
+		if o.Managed && o.Service != "" && validEngineName(o.Service) {
 			fmt.Fprintf(&b, "  port %s is held by container %q (citadel-managed service %q)\n", ports, o.Name, o.Service)
 			fmt.Fprintf(&b, "  to free it, stop the service: citadel stop %s\n", o.Service)
-		case o.Managed:
-			fmt.Fprintf(&b, "  port %s is held by container %q (citadel-managed; service name could not be resolved)\n", ports, o.Name)
-			fmt.Fprintf(&b, "  to free it: %s stop %s && %s rm %s\n", engineBin, o.Name, engineBin, o.Name)
-		default:
-			fmt.Fprintf(&b, "  port %s is held by container %q (unmanaged: not a citadel service on this node)\n", ports, o.Name)
-			fmt.Fprintf(&b, "  to free it: %s stop %s && %s rm %s\n", engineBin, o.Name, engineBin, o.Name)
+			continue
+		}
+		fmt.Fprintf(&b, "  port %s is held by container %q (unmanaged: not a citadel service on this node)\n", ports, o.Name)
+		if validEngineName(o.Name) {
+			quoted := shellQuote(o.Name)
+			fmt.Fprintf(&b, "  to free it: %s stop %s && %s rm %s\n", engineBin, quoted, engineBin, quoted)
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// hostPortInErrorRe matches a host-port bind target inside a compose/engine
-// error, e.g. "0.0.0.0:8207", "[::]:8207", "127.0.0.1:8207-8208". The host
-// part is only used to locate the port; attribution goes through the runtime.
-var hostPortInErrorRe = regexp.MustCompile(`(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[[0-9a-fA-F:]+\]|::):([0-9]{1,5})(?:-([0-9]{1,5}))?`)
+// shellQuote single-quotes an engine-safe name for display inside a shell
+// command. validEngineName restricts the name to [a-z0-9][a-z0-9_.-]*, so a
+// single-quoted value cannot contain a quote or any other shell metacharacter.
+func shellQuote(s string) string {
+	return "'" + s + "'"
+}
+
+// bindHostPortRe matches a host-port bind target ONLY when it directly follows
+// one of Docker's bind-failure phrases. Anchoring on the phrase is what keeps
+// unrelated IP:port text (an image registry, a URL) and the container-side
+// port of "failed to bind host port for HOST:PORT:CONTAINER:PORT/tcp" out of
+// the result. The host may be a bracketed IPv6 literal, the bare "::" address,
+// or a colon-free IPv4/hostname; the port must be followed by ":", "/",
+// whitespace or the end of the text (an optional -HIGH range is allowed).
+var bindHostPortRe = regexp.MustCompile(`(?i)(?:` +
+	`failed to bind host port for |` +
+	`failed to bind host port |` +
+	`Bind for |` +
+	`listen tcp4 |listen tcp6 |listen tcp |` +
+	`listen udp4 |listen udp6 |listen udp |` +
+	`exposing port TCP |exposing port UDP ` +
+	`)(?:\[[0-9A-Fa-f:.%a-zA-Z]*\]|::|[0-9A-Za-z_.%-]+):([0-9]{1,5})(?:-([0-9]{1,5}))?(?:[:/\s]|$)`)
 
 // HostPortsInComposeError extracts the host ports from a compose/engine error
 // that reports a host-port bind failure. It returns nil for any other error, so
@@ -189,7 +324,7 @@ func HostPortsInComposeError(text string) []int {
 	}
 	var ports []int
 	seen := map[int]bool{}
-	for _, m := range hostPortInErrorRe.FindAllStringSubmatch(text, -1) {
+	for _, m := range bindHostPortRe.FindAllStringSubmatch(text, -1) {
 		lo, err := strconv.Atoi(m[1])
 		if err != nil {
 			continue
@@ -234,40 +369,103 @@ func listContainerPublications() []containerPublication {
 	return parseContainerPublications(string(out))
 }
 
-// parseContainerPublications parses the tab-separated `ps --format` output.
+// psJSONRow is the subset of `ps --format '{{json .}}'` this file needs. Labels
+// is kept raw because Docker renders it as a comma-separated "k=v,k=v" string
+// while podman may render it as a JSON object.
+type psJSONRow struct {
+	Names  string          `json:"Names"`
+	Ports  string          `json:"Ports"`
+	Labels json.RawMessage `json:"Labels"`
+}
+
+// parseContainerPublications parses the newline-delimited JSON output of
+// `ps --format '{{json .}}'`.
 func parseContainerPublications(out string) []containerPublication {
 	var pubs []containerPublication
 	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if strings.TrimSpace(line) == "" {
+		line = strings.TrimSpace(line)
+		if line == "" {
 			continue
 		}
-		fields := strings.Split(line, "\t")
-		name := strings.TrimSpace(fields[0])
-		if name == "" {
+		var row psJSONRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			continue
 		}
-		pub := containerPublication{Name: name}
-		if len(fields) > 1 {
-			pub.Ports = ParsePublishedPorts(fields[1])
+		name := strings.TrimSpace(row.Names)
+		if i := strings.IndexByte(name, ','); i >= 0 {
+			name = strings.TrimSpace(name[:i])
 		}
-		if len(fields) > 2 {
-			pub.ConfigFiles = templateLabelValue(fields[2])
+		// Refuse any name outside the engine charset: it is later interpolated
+		// into a hinted shell command, and belongs in no error/job result.
+		if !validEngineName(name) {
+			continue
 		}
-		if len(fields) > 3 {
-			pub.WorkingDir = templateLabelValue(fields[3])
-		}
-		pubs = append(pubs, pub)
+		labels := parseContainerLabels(row.Labels)
+		pubs = append(pubs, containerPublication{
+			Name:        name,
+			Ports:       ParsePublishedPorts(row.Ports),
+			Project:     sanitizeLabelValue(labels["com.docker.compose.project"]),
+			ConfigFiles: sanitizeLabelValue(labels["com.docker.compose.project.config_files"]),
+			WorkingDir:  sanitizeLabelValue(labels["com.docker.compose.project.working_dir"]),
+		})
 	}
 	return pubs
 }
 
-// templateLabelValue normalizes a `{{.Label "k"}}` column: docker prints an
-// empty string for an unset label while podman prints "<no value>".
-func templateLabelValue(v string) string {
+// parseContainerLabels decodes a `ps` Labels field in either form: a
+// comma-separated "k=v,k=v" string (Docker) or a JSON object (podman).
+func parseContainerLabels(raw json.RawMessage) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return splitLabelString(s)
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err == nil {
+		return m
+	}
+	return nil
+}
+
+// labelEntryRe locates "key=" boundaries in a comma-separated label string.
+var labelEntryRe = regexp.MustCompile(`(?:^|,)([A-Za-z0-9._-]+)=`)
+
+// splitLabelString splits Docker's comma-separated label string. It finds each
+// key= boundary so a value that itself contains commas (the compose
+// config_files label lists multiple files) is kept intact up to the next key.
+func splitLabelString(s string) map[string]string {
+	out := map[string]string{}
+	matches := labelEntryRe.FindAllStringSubmatchIndex(s, -1)
+	for i, m := range matches {
+		key := s[m[2]:m[3]]
+		valStart := m[1]
+		valEnd := len(s)
+		if i+1 < len(matches) {
+			valEnd = matches[i+1][0]
+		}
+		if valStart > valEnd {
+			continue
+		}
+		out[key] = strings.TrimSpace(s[valStart:valEnd])
+	}
+	return out
+}
+
+// sanitizeLabelValue drops a label value that is unusable or unsafe to keep:
+// docker's empty value and podman's "<no value>" placeholder become "", and a
+// value containing a control character (newline, tab, escape) is discarded
+// rather than allowed to leak into a path match or the terminal.
+func sanitizeLabelValue(v string) string {
 	v = strings.TrimSpace(v)
 	if v == "<no value>" {
 		return ""
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
 	}
 	return v
 }
@@ -342,18 +540,19 @@ func readInstalledServices(servicesDir string) *installedServicesManifest {
 	return &m
 }
 
-// managedServiceByContainerName maps each manifest service's compose
-// container_name to the service name. A service with no compose file, no
-// container_name, or a missing/unreadable compose contributes nothing.
-func managedServiceByContainerName(m *installedServicesManifest, servicesDir string) map[string]string {
-	out := map[string]string{}
+// readManifestServices resolves each installed service's compose path, pinned
+// container_name and compose service keys. A service with an invalid name or no
+// usable compose contributes only what can be resolved safely.
+func readManifestServices(servicesDir string) []manifestService {
+	m := readInstalledServices(servicesDir)
 	if m == nil {
-		return out
+		return nil
 	}
 	configDir := filepath.Dir(filepath.Clean(servicesDir))
+	var out []manifestService
 	for _, svc := range m.Services {
 		name := strings.TrimSpace(svc.Name)
-		if name == "" {
+		if !validEngineName(name) {
 			continue
 		}
 		composePath := strings.TrimSpace(svc.ComposeFile)
@@ -363,76 +562,97 @@ func managedServiceByContainerName(m *installedServicesManifest, servicesDir str
 		if !filepath.IsAbs(composePath) {
 			composePath = filepath.Join(configDir, composePath)
 		}
-		data, err := os.ReadFile(composePath)
-		if err != nil {
-			continue
-		}
-		if cn := ParseComposeContainerName(string(data)); cn != "" {
-			if _, exists := out[cn]; !exists {
-				out[cn] = name
+		ms := manifestService{Name: name, ComposePath: filepath.Clean(composePath)}
+		if data, err := os.ReadFile(ms.ComposePath); err == nil {
+			text := string(data)
+			if cn := ParseComposeContainerName(text); cn != "" && validEngineName(cn) {
+				ms.Container = cn
 			}
+			ms.ServiceKeys = ParseComposeServiceKeys(text)
 		}
+		out = append(out, ms)
 	}
 	return out
 }
 
-// composeLabelOwner reports whether pub's compose project labels name the
-// compose file of a service in the node's installed-services manifest. This
-// catches modules whose container_name is generated, e.g. the WhatsApp bridge's
-// <project>-bridge-N. A config-file label that points into the services dir but
-// names a module not in the manifest is NOT managed: it is indistinguishable
-// from a hand-run copy of the same stack (the module being installed is not in
-// the manifest yet).
-func composeLabelOwner(pub containerPublication, servicesDir string, manifestNames map[string]bool) (string, bool) {
-	for _, raw := range strings.Split(pub.ConfigFiles, ",") {
-		path := strings.TrimSpace(raw)
-		if path == "" {
-			continue
-		}
-		if !filepath.IsAbs(path) && pub.WorkingDir != "" {
-			path = filepath.Join(pub.WorkingDir, path)
-		}
-		if !pathWithinDir(path, servicesDir) {
-			continue
-		}
-		if svc := serviceNameFromComposePath(path); svc != "" && manifestNames[svc] {
-			return svc, true
+// ParseComposeServiceKeys returns the compose `services:` keys of a compose
+// file, sorted. They are the <service> part of compose's generated
+// <project>-<service>-N container name.
+func ParseComposeServiceKeys(composeText string) []string {
+	var doc struct {
+		Services map[string]any `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(composeText), &doc); err != nil {
+		return nil
+	}
+	keys := make([]string, 0, len(doc.Services))
+	for k := range doc.Services {
+		if validEngineName(k) {
+			keys = append(keys, k)
 		}
 	}
-	return "", false
+	sort.Strings(keys)
+	return keys
 }
 
-// serviceNameFromComposePath derives the service (module) name from a compose
-// file path: "<name>.yml", plus the "<name>.sandbox.yml" / ".gpu.yml" /
-// ".ram.yml" override variants the install path can add as a second -f.
-func serviceNameFromComposePath(path string) string {
-	base := filepath.Base(path)
-	base = strings.TrimSuffix(base, filepath.Ext(base))
-	for _, suffix := range []string{".sandbox", ".gpu", ".ram"} {
-		base = strings.TrimSuffix(base, suffix)
+// composeProjectName mirrors docker compose's default project name for
+// servicesDir: its sanitized basename (lowercase, only [a-z0-9_-], other runes
+// collapsed to '-'), falling back to "services". This is the project a no-`-p`
+// citadel compose invocation uses.
+func composeProjectName(servicesDir string) string {
+	base := filepath.Base(filepath.Clean(servicesDir))
+	var b strings.Builder
+	for _, r := range strings.ToLower(base) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
 	}
-	return base
+	name := strings.Trim(b.String(), "-_")
+	if name == "" {
+		return "services"
+	}
+	return name
 }
 
-// pathWithinDir reports whether path is dir or below it, after making both
-// absolute.
-func pathWithinDir(path, dir string) bool {
-	if path == "" || dir == "" {
+// citadelProject returns the exact compose project label citadel would use for
+// this node's services dir: "citadel-nodedir-"+compose.NodeDirHash(nodeDir) when
+// an active CITADEL_NODE_DIR override points at this node dir, otherwise the
+// compose default (sanitized services-dir basename). Only an exact match counts
+// as managed evidence.
+func citadelProject(servicesDir string) string {
+	nodeDir := filepath.Dir(filepath.Clean(servicesDir))
+	if override := strings.TrimSpace(os.Getenv("CITADEL_NODE_DIR")); override != "" && samePath(override, nodeDir) {
+		return "citadel-nodedir-" + compose.NodeDirHash(nodeDir)
+	}
+	return composeProjectName(servicesDir)
+}
+
+// samePath reports whether a and b resolve to the same absolute cleaned path.
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
 		return false
 	}
-	absPath, err := filepath.Abs(path)
+	absA, err := filepath.Abs(a)
 	if err != nil {
 		return false
 	}
-	absDir, err := filepath.Abs(dir)
+	absB, err := filepath.Abs(b)
 	if err != nil {
 		return false
 	}
-	rel, err := filepath.Rel(absDir, absPath)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	return filepath.Clean(absA) == filepath.Clean(absB)
+}
+
+// engineNameRe is the charset citadel accepts for a container or service name
+// that may appear in a shell-command hint.
+var engineNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
+
+// validEngineName reports whether s is safe to name in a shell command hint.
+func validEngineName(s string) bool {
+	return engineNameRe.MatchString(s)
 }
 
 // formatPortList renders a port list for the hint ("8207" or "8207, 8208").
