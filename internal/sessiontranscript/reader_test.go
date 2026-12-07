@@ -599,7 +599,7 @@ func TestTranscriptRedactsQuotedToolCallSecrets(t *testing.T) {
 	check := func(name string, p Page) {
 		t.Helper()
 		raw, _ := json.Marshal(p)
-		for _, frag := range []string{"planted-pw-123", "planted-pw-456", "planted-pw-789", "planted-pw-000"} {
+		for _, frag := range []string{"planted-pw-123", "planted-pw-456", "planted-pw-789", "planted-pw-000", "planted-key-zzz"} {
 			if strings.Contains(string(raw), frag) {
 				t.Fatalf("%s leaked %q: %s", name, frag, raw)
 			}
@@ -616,7 +616,7 @@ func TestTranscriptRedactsQuotedToolCallSecrets(t *testing.T) {
 			"message": m{"role": "user", "content": []m{{"type": "tool_result", "tool_use_id": "t", "content": "ran: " + c}}}}))
 		// The same value as an input field, and a result that is an encoded document.
 		claude.append(jsonLine(m{"type": "assistant", "timestamp": stamp(i), "version": "2.1.332",
-			"message": m{"role": "assistant", "content": []m{{"type": "tool_use", "name": "Env", "input": m{"password": "planted-pw-789", "nested": []m{{"api_token": "planted-pw-000"}}}}}}}))
+			"message": m{"role": "assistant", "content": []m{{"type": "tool_use", "name": "Env", "input": m{"password": "planted-pw-789", "auth": "planted-key-zzz", "nested": []m{{"api_token": "planted-pw-000"}}}}}}}))
 		claude.append(jsonLine(m{"type": "user", "timestamp": stamp(i), "version": "2.1.332",
 			"message": m{"role": "user", "content": []m{{"type": "tool_result", "tool_use_id": "t", "content": jsonString(m{"output": c})}}}}))
 	}
