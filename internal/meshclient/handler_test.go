@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/mesh"
 	"github.com/aceteam-ai/citadel-cli/internal/meshtransfer"
@@ -197,4 +198,105 @@ func TestHandlerNeverDialsANonMeshOrUnverifiedPeer(t *testing.T) {
 	if dials != 0 {
 		t.Fatalf("the node dialed %d time(s) toward an unverified or non-mesh peer", dials)
 	}
+}
+
+func shortForwardTimeouts(t *testing.T, header, whole time.Duration) {
+	t.Helper()
+	ph, fd := peerHeaderTimeout, forwardDeadline
+	peerHeaderTimeout, forwardDeadline = header, whole
+	t.Cleanup(func() { peerHeaderTimeout, forwardDeadline = ph, fd })
+}
+
+// runBounded fails the test instead of hanging when the handler never returns.
+func runBounded(t *testing.T, h http.Handler, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { h.ServeHTTP(rec, req); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler is still waiting on the peer: its slot would never be released")
+	}
+	return rec
+}
+
+// A peer that accepts the request and never answers releases the call at the
+// header timeout, with a clear 504, instead of holding the slot forever.
+func TestHandlerGivesUpOnAPeerThatNeverAnswers(t *testing.T) {
+	shortForwardTimeouts(t, 100*time.Millisecond, time.Minute)
+	release := make(chan struct{})
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }))
+	defer func() { close(release); peer.Close() }()
+	h := NewHandler(resolveTo("100.64.0.2"), &fakeGateway{conn: &serviceborrow.PeerConn{HTTP: peer.Client(), BaseURL: peer.URL}})
+	rec := runBounded(t, h, localReq("/v1/chat/completions", "gpu-a", `{}`))
+	if rec.Code != http.StatusGatewayTimeout || !strings.Contains(rec.Body.String(), "peer_timeout") {
+		t.Fatalf("want 504 peer_timeout, got %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A stream that starts and then stops is cut at the overall forward deadline.
+func TestHandlerCutsAStreamThatStalls(t *testing.T) {
+	shortForwardTimeouts(t, time.Minute, 150*time.Millisecond)
+	release := make(chan struct{})
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: one\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer func() { close(release); peer.Close() }()
+	h := NewHandler(resolveTo("100.64.0.2"), &fakeGateway{conn: &serviceborrow.PeerConn{HTTP: peer.Client(), BaseURL: peer.URL}})
+	rec := runBounded(t, h, localReq("/v1/chat/completions", "gpu-a", `{}`))
+	if !strings.Contains(rec.Body.String(), "data: one") {
+		t.Errorf("the part of the stream that arrived was lost: %q", rec.Body)
+	}
+}
+
+// A caller that goes away is not a peer timeout.
+func TestHandlerCallerCancelIsNotAPeerTimeout(t *testing.T) {
+	shortForwardTimeouts(t, time.Minute, time.Minute)
+	release := make(chan struct{})
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }))
+	defer func() { close(release); peer.Close() }()
+	h := NewHandler(resolveTo("100.64.0.2"), &fakeGateway{conn: &serviceborrow.PeerConn{HTTP: peer.Client(), BaseURL: peer.URL}})
+	ctx, cancel := context.WithCancel(context.Background())
+	req := localReq("/v1/chat/completions", "gpu-a", `{}`).WithContext(ctx)
+	time.AfterFunc(100*time.Millisecond, cancel)
+	rec := runBounded(t, h, req)
+	if rec.Code == http.StatusGatewayTimeout {
+		t.Errorf("a caller disconnect was reported as a peer timeout")
+	}
+}
+
+// A listener's slot holds one copy of the body: the stages behind the limit
+// handler (the pinned-model check, the forwarder) use the bytes it already read
+// under its deadline instead of reading the body again.
+func TestBodyIsReadOncePerSlot(t *testing.T) {
+	const body = `{"model":"m","messages":[]}`
+	var calls int32
+	var sawBody string
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Whatever is left of r.Body is of no use to later stages: they must get
+		// the copy the limit handler made.
+		r.Body = io.NopCloser(failingReader{&calls})
+		b, err := readBody(w, r)
+		if err != nil {
+			t.Errorf("readBody: %v", err)
+		}
+		sawBody = string(b)
+	})
+	h := newLimitHandler(NewPinnedHandler(next, "gpu-a", "m"), 1, time.Second)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, localReq("/v1/chat/completions", "", body))
+	if sawBody != body || atomic.LoadInt32(&calls) != 0 {
+		t.Fatalf("body read again (saw %q, %d extra reads)", sawBody, calls)
+	}
+}
+
+type failingReader struct{ n *int32 }
+
+func (f failingReader) Read([]byte) (int, error) {
+	atomic.AddInt32(f.n, 1)
+	return 0, errors.New("body read a second time")
 }

@@ -44,6 +44,15 @@ type Config struct {
 // redirected by replacing the directory.
 var afterDirCheck func()
 
+// afterMkdir is a test seam: it runs between creating the socket directory and
+// opening it, the window in which the new name could be swapped for another
+// directory.
+var afterMkdir func()
+
+// nodeUID is the user the directory must belong to. A variable so a test can
+// stand in for a directory owned by someone else without needing root.
+var nodeUID = os.Getuid
+
 // peerUID reads the connecting process's uid from the kernel. A variable so the
 // admission wrapper can be exercised with a fixed answer.
 var peerUID = func(c *net.UnixConn) (uint32, error) {
@@ -113,17 +122,31 @@ func (l *admitListener) Accept() (net.Conn, error) {
 // A directory another user owns or can write to is refused: that user could
 // otherwise swap the socket for a link between our checks and our calls.
 func openSocketDir(dir, sockName string, mode os.FileMode, needOthers bool) (*os.File, error) {
-	created := false
-	if err := os.Mkdir(dir, mode); err == nil {
-		created = true
-	} else if !os.IsExist(err) {
+	// Create the directory through a handle on its parent rather than by path:
+	// the parent is resolved once, and the mkdir and the open below both go
+	// through that one handle, so the parent cannot be swapped between them.
+	parent, err := os.OpenFile(filepath.Dir(dir), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
 	}
+	defer parent.Close()
+	base := filepath.Base(dir)
+	pfd := int(parent.Fd())
+	created := false
+	if err := unix.Mkdirat(pfd, base, uint32(mode.Perm())); err == nil {
+		created = true
+	} else if !errors.Is(err, unix.EEXIST) {
+		return nil, fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
+	}
+	if created && afterMkdir != nil {
+		afterMkdir()
+	}
 	// O_NOFOLLOW: a symlink at the final component is refused, not followed.
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := unix.Openat(pfd, base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s is not a directory this node can use (is it a symlink?): %v", ErrSocketUnsafe, dir, err)
 	}
+	f := os.NewFile(uintptr(fd), dir)
 	ok := false
 	defer func() {
 		if !ok {
@@ -135,7 +158,7 @@ func openSocketDir(dir, sockName string, mode os.FileMode, needOthers bool) (*os
 		return nil, fmt.Errorf("%w: %s is not a directory", ErrSocketUnsafe, dir)
 	}
 	st, isStat := info.Sys().(*syscall.Stat_t)
-	if !isStat || int(st.Uid) != os.Getuid() {
+	if !isStat || int(st.Uid) != nodeUID() {
 		return nil, fmt.Errorf("%w: %s is not owned by the user running the node", ErrSocketUnsafe, dir)
 	}
 	if info.Mode().Perm()&0o022 != 0 {
@@ -143,6 +166,16 @@ func openSocketDir(dir, sockName string, mode os.FileMode, needOthers bool) (*os
 	}
 	switch {
 	case created:
+		// The name was ours a moment ago, but only the open handle proves what
+		// it now refers to: it must be the empty directory just made (owned by
+		// the node user, checked above, with no more permission than asked for;
+		// the umask can only remove bits). Anything else was swapped in.
+		if info.Mode().Perm()&^mode.Perm() != 0 {
+			return nil, fmt.Errorf("%w: %s is not the directory that was just created (unexpected mode %o)", ErrSocketUnsafe, dir, info.Mode().Perm())
+		}
+		if empty, err := dirIsEmpty(f); err != nil || !empty {
+			return nil, fmt.Errorf("%w: %s is not the directory that was just created (it is not empty)", ErrSocketUnsafe, dir)
+		}
 		// Mkdir honors the umask; set the exact mode on the directory we made.
 		if err := f.Chmod(mode); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrSocketUnsafe, err)
@@ -156,6 +189,12 @@ func openSocketDir(dir, sockName string, mode os.FileMode, needOthers bool) (*os
 	}
 	ok = true
 	return f, nil
+}
+
+// dirIsEmpty reports whether the open directory has no entries.
+func dirIsEmpty(dir *os.File) (bool, error) {
+	entries, err := dir.ReadDir(-1)
+	return len(entries) == 0, err
 }
 
 // dedicatedSocketDir reports whether the open directory holds nothing but
@@ -192,6 +231,9 @@ func Serve(ctx context.Context, cfg Config) error {
 	}
 	if cfg.Handler == nil || cfg.Path == "" {
 		return errors.New("mesh chat client socket: handler and path required")
+	}
+	if err := CheckSocketPath(cfg.Path); err != nil {
+		return err
 	}
 	logf := cfg.Logf
 	if logf == nil {

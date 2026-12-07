@@ -24,6 +24,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/meshclient"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 )
 
 type meshChatDoctorStatus struct {
@@ -46,9 +47,9 @@ type meshChatLine struct {
 // they cannot run on this machine (empty when they can, or none are configured).
 // listeners reports the sockets listening for connections to the lane's loopback
 // port, read from the kernel table, so a port held by another user is a warning
-// instead of "listening". own is the user id of whoever runs doctor, which is
-// the node's user.
-func meshChatHTTPDoctor(plans []meshChatHTTPPlan, reason string, own uint32, listeners func(port int) ([]meshclient.SocketEntry, error)) []meshChatLine {
+// instead of "listening". holder is the user id a healthy lane port is held by.
+func meshChatHTTPDoctor(plans []meshChatHTTPPlan, reason string, holder meshChatLaneHolder, listeners func(port int) ([]meshclient.SocketEntry, error)) []meshChatLine {
+	own := holder.UID
 	if reason != "" {
 		return []meshChatLine{{Text: "disabled: " + reason, Warn: true}}
 	}
@@ -76,7 +77,7 @@ func meshChatHTTPDoctor(plans []meshChatHTTPPlan, reason string, own uint32, lis
 		case err != nil:
 			lines = append(lines, meshChatLine{Text: fmt.Sprintf("%s; cannot tell who holds the port (%v)", head, err), Warn: true})
 		case len(foreign) > 0:
-			lines = append(lines, meshChatLine{Text: fmt.Sprintf("%s; WARNING port %d is held by user id(s) %s, not this node's user (%d): requests to this lane would reach that process. Stop it and restart `citadel work`", head, p.Port, strings.Join(foreign, ", "), own), Warn: true})
+			lines = append(lines, meshChatLine{Text: fmt.Sprintf("%s; WARNING port %d is held by user id(s) %s, not this node's user (%d, %s): requests to this lane would reach that process. Stop it and restart `citadel work`", head, p.Port, strings.Join(foreign, ", "), own, holder.Source), Warn: true})
 		case len(rows) == 0:
 			lines = append(lines, meshChatLine{Text: head + "; not listening yet (starts with `citadel work`)"})
 		default:
@@ -84,6 +85,29 @@ func meshChatHTTPDoctor(plans []meshChatHTTPPlan, reason string, own uint32, lis
 		}
 	}
 	return lines
+}
+
+// meshChatLaneHolder is the user id a healthy lane port belongs to, and where
+// that came from.
+type meshChatLaneHolder struct {
+	UID    uint32
+	Source string
+}
+
+// meshChatLaneHolderFor decides whose listener on a lane port is the node's own.
+// The lane is served by the running worker, which can run as another user than
+// whoever runs doctor (a system unit as root, say), so the worker's user is used
+// when it can be found: the holder of the worker lock, by the owner of its process.
+// With no running worker, or where a process owner cannot be read, it falls back
+// to the user running doctor, which is correct when doctor is run as the node's
+// user.
+func meshChatLaneHolderFor(stateDir string, doctorUID uint32, held func(string) (bool, int), ownerOf func(pid int) (uint32, bool)) meshChatLaneHolder {
+	if ok, pid := held(stateDir); ok && pid > 0 {
+		if uid, found := ownerOf(pid); found {
+			return meshChatLaneHolder{UID: uid, Source: "the running worker's user"}
+		}
+	}
+	return meshChatLaneHolder{UID: doctorUID, Source: "the user running doctor; no running worker was found, so run doctor as the node's user"}
 }
 
 func meshChatDoctorFrom(facts gatewayFacts, haveFacts bool, listening func(port int) bool, plan meshChatSocketPlan, socketPresent func(path string) bool) *meshChatDoctorStatus {
@@ -165,7 +189,8 @@ func currentMeshChatDoctor() *meshChatDoctorStatus {
 	if plan.Reason != "" {
 		reason = ""
 	}
-	st.HTTP = meshChatHTTPDoctor(httpPlans, reason, uint32(os.Getuid()), func(port int) ([]meshclient.SocketEntry, error) {
+	holder := meshChatLaneHolderFor(network.GetStateDir(), uint32(os.Getuid()), worklock.IsHeld, processOwnerUID)
+	st.HTTP = meshChatHTTPDoctor(httpPlans, reason, holder, func(port int) ([]meshclient.SocketEntry, error) {
 		return meshclient.LoopbackListeners(meshclient.ProcSocketTable{}, uint16(port))
 	})
 	return st

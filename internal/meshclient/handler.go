@@ -44,6 +44,19 @@ const (
 	connectTimeout = 15 * time.Second
 )
 
+// Forwarding to the peer is bounded so a peer that accepts the connection and
+// never answers, or a stream that stops, releases the listener's slot. They are
+// variables so a test need not wait minutes.
+var (
+	// peerHeaderTimeout is how long the peer has to start its response. The peer's
+	// gateway cuts any response at its own 120s write timeout, so a peer that has
+	// said nothing after this is not working on the call.
+	peerHeaderTimeout = 150 * time.Second
+	// forwardDeadline bounds the whole forward, response copy included. It matches
+	// the serving gateway's handler deadline (the outer bound on a metered call).
+	forwardDeadline = 10 * time.Minute
+)
+
 // allowedPaths are the only paths the node will call on a peer.
 var allowedPaths = map[string]bool{
 	"/v1/chat/completions": true,
@@ -95,7 +108,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// In-flight limits and the body read deadline belong to each listener (Serve,
 	// ServeLoopback wrap this handler), so one lane cannot take another's slots.
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBytes))
+	body, err := readBody(w, r)
 	if err != nil {
 		writeErr(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body too large or unreadable")
 		return
@@ -130,7 +143,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A fresh request: fixed path, body verbatim, and only the two headers that
 	// shape the response. No caller header (Authorization, forwarding headers, the
 	// target) crosses the mesh.
-	out, err := http.NewRequestWithContext(r.Context(), http.MethodPost, pc.BaseURL+r.URL.Path, bytes.NewReader(body))
+	fctx, fcancel := context.WithTimeout(r.Context(), forwardDeadline)
+	defer fcancel()
+	out, err := http.NewRequestWithContext(fctx, http.MethodPost, pc.BaseURL+r.URL.Path, bytes.NewReader(body))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", "could not build the request")
 		return
@@ -141,8 +156,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		out.Header.Set("Accept", "application/json")
 	}
+	// No answer within peerHeaderTimeout cancels the call, which fails Do below.
+	headerTimer := time.AfterFunc(peerHeaderTimeout, fcancel)
 	resp, err := pc.HTTP.Do(out)
+	headerTimer.Stop()
 	if err != nil {
+		if fctx.Err() != nil && r.Context().Err() == nil {
+			writeErr(w, http.StatusGatewayTimeout, "peer_timeout", "the peer's gateway did not answer in time")
+			return
+		}
 		writeErr(w, http.StatusBadGateway, "peer_unavailable", "the peer's gateway did not answer")
 		return
 	}

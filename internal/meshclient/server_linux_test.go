@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // shortDir returns a short temp dir: unix socket paths are limited to ~108 bytes
@@ -215,6 +217,15 @@ func TestServeReplacesAStaleSocket(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// serveRefusing runs Serve for at most 2s. A refused location returns its error
+// at once; a Serve that was wrongly accepted is stopped at the deadline and
+// returns nil, so a missing refusal fails the caller's check instead of hanging.
+func serveRefusing(cfg Config) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return Serve(ctx, cfg)
 }
 
 func modeOf(t *testing.T, p string) os.FileMode {
@@ -465,5 +476,193 @@ func TestServeLimitsInFlightRequestsOnTheSocketItself(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("second request on a full socket = %d, want 429", resp.StatusCode)
+	}
+}
+
+// A path of 108 bytes or more binds (the bind goes through a short descriptor
+// path) but no client could connect to it, so it is refused up front and nothing
+// is created.
+func TestServeRefusesASocketPathClientsCannotConnectTo(t *testing.T) {
+	base := shortDir(t)
+	dir := filepath.Join(base, "d")
+	pathOfLen := func(n int) string {
+		name := strings.Repeat("s", n-len(dir)-1)
+		return filepath.Join(dir, name)
+	}
+	long := pathOfLen(MaxSocketPathBytes + 1)
+	if len(long) != 108 {
+		t.Fatalf("test path is %d bytes", len(long))
+	}
+	err := serveRefusing(Config{Path: long, AllowedUIDs: []uint32{uint32(os.Getuid())}, Handler: http.NotFoundHandler()})
+	if !errors.Is(err, ErrSocketPathTooLong) || !strings.Contains(err.Error(), "108") {
+		t.Fatalf("want a clear too-long error, got %v", err)
+	}
+	if _, statErr := os.Lstat(dir); !os.IsNotExist(statErr) {
+		t.Errorf("a refused path still created %s", dir)
+	}
+
+	// The longest path a client can use is served, and a client can connect to it.
+	ok := pathOfLen(MaxSocketPathBytes)
+	if len(ok) != 107 {
+		t.Fatalf("test path is %d bytes", len(ok))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, Config{Path: ok, AllowedUIDs: []uint32{uint32(os.Getuid())}, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "served") })})
+	}()
+	defer func() { cancel(); <-done }()
+	var got string
+	var gerr error
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if got, gerr = get(ok); gerr == nil {
+			break
+		}
+	}
+	if gerr != nil || got != "served" {
+		t.Fatalf("107-byte path: %q %v", got, gerr)
+	}
+}
+
+// In the newly-created branch the name is not trusted after Mkdir: whatever is
+// opened must be the empty directory just made, with no more permission than
+// asked for. Each case swaps a different directory in between the two.
+func TestServeRefusesADirectorySwappedInAfterItWasCreated(t *testing.T) {
+	own := []uint32{uint32(os.Getuid())}
+	for name, prepare := range map[string]func(t *testing.T, dir string){
+		"not empty": func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "planted"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"wider mode": func(t *testing.T, dir string) {
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := shortDir(t)
+			sockDir := filepath.Join(base, "sock")
+			afterMkdir = func() {
+				if err := os.Rename(sockDir, filepath.Join(base, "made")); err != nil {
+					t.Error(err)
+				}
+				if err := os.Mkdir(sockDir, 0o700); err != nil {
+					t.Error(err)
+				}
+				prepare(t, sockDir)
+			}
+			t.Cleanup(func() { afterMkdir = nil })
+			err := serveRefusing(Config{Path: filepath.Join(sockDir, "c.sock"), AllowedUIDs: own, Handler: http.NotFoundHandler()})
+			if !errors.Is(err, ErrSocketUnsafe) || !strings.Contains(err.Error(), "just created") {
+				t.Fatalf("want a refusal saying the directory is not the one just created, got %v", err)
+			}
+			if _, statErr := os.Lstat(filepath.Join(sockDir, "c.sock")); !os.IsNotExist(statErr) {
+				t.Error("a socket was created in the swapped-in directory")
+			}
+		})
+	}
+}
+
+// The directory must belong to the node user. A directory owned by anyone else is
+// refused (the owner lookup is a seam so this needs no root).
+func TestServeRefusesADirectoryOwnedBySomeoneElse(t *testing.T) {
+	prev := nodeUID
+	nodeUID = func() int { return os.Getuid() + 1 }
+	t.Cleanup(func() { nodeUID = prev })
+
+	for name, prepare := range map[string]func(dir string){
+		"existing directory": func(dir string) {},
+		"created directory":  nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(shortDir(t), "sock")
+			if prepare != nil {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := serveRefusing(Config{Path: filepath.Join(dir, "c.sock"), AllowedUIDs: []uint32{uint32(os.Getuid())}, Handler: http.NotFoundHandler()})
+			if !errors.Is(err, ErrSocketUnsafe) || !strings.Contains(err.Error(), "not owned") {
+				t.Fatalf("want a refusal naming the owner, got %v", err)
+			}
+			if _, statErr := os.Lstat(filepath.Join(dir, "c.sock")); !os.IsNotExist(statErr) {
+				t.Error("a socket was created in a directory owned by someone else")
+			}
+		})
+	}
+}
+
+// chmodSocketAt changes only the socket this call created: a different socket at
+// the name (swapped in after the bind) keeps its mode.
+func TestChmodSocketAtRefusesAReplacedSocket(t *testing.T) {
+	dir := shortDir(t)
+	name := "c.sock"
+	path := filepath.Join(dir, name)
+	makeStaleSocket(t, path)
+	var want unix.Stat_t
+	if err := unix.Lstat(path, &want); err != nil {
+		t.Fatal(err)
+	}
+	// Replace it with another socket (a different inode) and a distinctive mode.
+	// The first is kept (renamed) so its inode number cannot be handed out again.
+	if err := os.Rename(path, filepath.Join(dir, "kept.sock")); err != nil {
+		t.Fatal(err)
+	}
+	if other := makeStaleSocket(t, path); other == want.Ino {
+		t.Fatal("the replacement has the same inode")
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	df, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer df.Close()
+
+	err = chmodSocketAt(int(df.Fd()), name, &want, 0o666)
+	if !errors.Is(err, ErrSocketUnsafe) {
+		t.Fatalf("a replaced socket must be refused, got %v", err)
+	}
+	if got := modeOf(t, path); got != 0o640 {
+		t.Errorf("the replacement socket was re-moded to %o", got)
+	}
+
+	// The matching inode is changed.
+	var cur unix.Stat_t
+	if err := unix.Lstat(path, &cur); err != nil {
+		t.Fatal(err)
+	}
+	if err := chmodSocketAt(int(df.Fd()), name, &cur, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if got := modeOf(t, path); got != 0o666 {
+		t.Errorf("mode %o, want 666", got)
+	}
+}
+
+// On exit only the socket this call created is removed: one that replaced it
+// while serving is left alone.
+func TestServeCleanupLeavesAReplacementSocketAlone(t *testing.T) {
+	s := startServer(t, []uint32{uint32(os.Getuid())})
+	if err := os.Remove(s.path); err != nil {
+		t.Fatal(err)
+	}
+	replacement := makeStaleSocket(t, s.path)
+
+	s.cancel()
+	select {
+	case <-s.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not stop")
+	}
+	st, err := os.Lstat(s.path)
+	if err != nil {
+		t.Fatalf("the replacement socket was removed on exit: %v", err)
+	}
+	if st.Sys().(*syscall.Stat_t).Ino != replacement {
+		t.Error("the socket at the path is not the replacement")
 	}
 }

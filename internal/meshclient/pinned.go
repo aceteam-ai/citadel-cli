@@ -18,7 +18,7 @@ func NewPinnedHandler(next http.Handler, target, model string) http.Handler {
 		r.Header.Del(TargetHeader)
 		r.Header.Set(TargetHeader, target)
 		if model != "" && r.Method == http.MethodPost && allowedPaths[r.URL.Path] {
-			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBytes))
+			body, err := readBody(w, r)
 			if err != nil {
 				writeErr(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body too large or unreadable")
 				return

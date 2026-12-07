@@ -51,3 +51,14 @@ func (e *PortHeldError) Error() string {
 }
 
 func (e *PortHeldError) Unwrap() error { return syscall.EADDRINUSE }
+
+// RefusalLine is the log line for a lane port that is held by someone else. Both
+// address families use it, so a log search for REFUSED finds either: a lane that
+// cannot take its IPv6 port is as much a refusal as one that cannot take IPv4.
+func (e *PortHeldError) RefusalLine(ipv6 bool) string {
+	family := ""
+	if ipv6 {
+		family = " (IPv6 loopback)"
+	}
+	return fmt.Sprintf("mesh chat client HTTP endpoint REFUSED on port %d%s: %v; `citadel doctor` shows the holder", e.Port, family, e)
+}

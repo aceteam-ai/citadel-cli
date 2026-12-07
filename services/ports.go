@@ -581,6 +581,19 @@ func AllocateAppPodPort(inUse func(int) bool) (int, error) {
 		AppPodPortRangeStart, AppPodPortRangeEnd, AppPodPortRangeEnd-AppPodPortRangeStart+1)
 }
 
+// InstancePortRange is the host-port range the platform assigns verbatim to
+// BYOC instances (internal/jobs instance records); it is documented, not
+// allocated here, so it is a constant only for consumers that must stay clear
+// of it.
+const (
+	InstancePortRangeStart = 18800
+	InstancePortRangeEnd   = 18899
+)
+
+// OllamaHostPort is the native Ollama port (a managed or host-supervised
+// Ollama listens here).
+const OllamaHostPort = 11434
+
 // fixedComposeHostPorts are embedded compose services that publish a FIXED,
 // well-known host port NOT managed through the ${CITADEL_*_HOST_PORT} registry
 // and deliberately NOT listed in ReservedCitadelPorts -- they are owned by their
@@ -624,4 +637,36 @@ func InRangeReservedHostPorts() map[int]bool {
 		}
 	}
 	return reserved
+}
+
+// LaneUnavailableHostPort reports whether port is one a mesh chat loopback lane
+// must not use, and what owns it. ClaimedHostPorts alone is not enough for a lane:
+// a lane binds a loopback port that must stay free for good, so it also avoids
+// every managed engine/module host port (ServiceHostPorts, which resolves any
+// operator override), sglang and Ollama's native ports, and the ranges citadel or
+// the platform allocate from at run time (catalog apps, hosted-app pods, BYOC
+// instances). The module block has no range constant: its registered ports are
+// the ServiceHostPorts entries.
+func LaneUnavailableHostPort(port int) (string, bool) {
+	if owner, ok := ClaimedHostPorts()[port]; ok {
+		return owner, true
+	}
+	for name, p := range ServiceHostPorts {
+		if p == port {
+			return "managed service " + name, true
+		}
+	}
+	switch {
+	case port == SGLangHostPort:
+		return "sglang", true
+	case port == OllamaHostPort:
+		return "ollama", true
+	case port >= AppsPortRangeStart && port <= AppsPortRangeEnd:
+		return "catalog app port range", true
+	case port >= AppPodPortRangeStart && port <= AppPodPortRangeEnd:
+		return "hosted-app pod port range", true
+	case port >= InstancePortRangeStart && port <= InstancePortRangeEnd:
+		return "instance port range", true
+	}
+	return "", false
 }
