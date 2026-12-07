@@ -1048,6 +1048,11 @@ func resourceIsolationEnabled() bool {
 	}
 }
 
+// ResourceIsolationEnabled is resourceIsolationEnabled for callers outside the
+// package that must refuse to run where a start could durably evict services
+// (the document-parse benchmark).
+func ResourceIsolationEnabled() bool { return resourceIsolationEnabled() }
+
 // parseRequiredRAMBytes reads the optional RAM budget a SERVICE_START job
 // declares, in bytes. Deliberately mirrors parseRequiredVRAMBytes's shape and
 // naming exactly (ram_mb preferred, else ram_gb; a missing/blank/non-numeric/

@@ -65,6 +65,13 @@ func resolveEndpoint(engineName, base string, port int, node bool, c *http.Clien
 // with no credentials, path, query or fragment. A name such as "localhost" is
 // refused: it resolves through the host's resolver and could point elsewhere.
 func nodeBaseURL(engineName, base string, port int) (string, error) {
+	return loopbackBaseURL(engineName, base, port)
+}
+
+// loopbackBaseURL is nodeBaseURL's rule with the port optional: port > 0 pins
+// the engine's own port, port == 0 accepts any valid port (a benchmark aimed at
+// a loopback engine it did not start).
+func loopbackBaseURL(engineName, base string, port int) (string, error) {
 	bad := func(why string) (string, error) {
 		return "", fmt.Errorf("docparse: %s base URL %q refused: %s", engineName, base, why)
 	}
@@ -82,10 +89,14 @@ func nodeBaseURL(engineName, base string, port int) (string, error) {
 	if err != nil || !addr.IsLoopback() {
 		return bad("host must be a loopback IP address")
 	}
-	if p, err := strconv.Atoi(u.Port()); err != nil || p != port {
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p < 1 || p > 65535 {
+		return bad("port must be a number from 1 to 65535")
+	}
+	if port > 0 && p != port {
 		return bad(fmt.Sprintf("port must be the engine's own port %d", port))
 	}
-	return "http://" + net.JoinHostPort(addr.String(), strconv.Itoa(port)), nil
+	return "http://" + net.JoinHostPort(addr.String(), strconv.Itoa(p)), nil
 }
 
 var errNotLoopback = errors.New("docparse: refusing to dial a non-loopback address")
