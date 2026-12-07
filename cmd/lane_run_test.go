@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -231,5 +232,76 @@ func TestLaneRunReportsTheSweepOnStderrAndKeepsStdoutJSONValid(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "\nforged") {
 		t.Fatalf("stderr %q contains an unescaped path", stderr.String())
+	}
+}
+
+func TestLaneRunGatewayURLSelectsTheForwarderAndItsIdentityCheck(t *testing.T) {
+	dir, task, bundle := laneRunFixture(t)
+	reg := laneRunSupportedRegistry(t)
+	var got lanerun.Deps
+	d := laneRunDeps{
+		registry:    func() (*harnessregistry.Registry, error) { return reg, nil },
+		profilesDir: func() string { return dir },
+		outboxRoot:  func() string { return filepath.Join(dir, "out") },
+		gateway:     lanerun.UnwiredGateway{},
+		run: func(_ context.Context, deps lanerun.Deps, _ lanerun.Profile, _ lanerun.Task) (*lanerun.Result, error) {
+			got = deps
+			return &lanerun.Result{RunID: "lane-0123456789abcdef", OutboxDir: filepath.Join(deps.OutboxRoot, "x"),
+				Record: lanerun.RunRecord{Outcome: lanerun.OutcomeSuccess, OutcomeClass: lanerun.ClassSuccess, Publishable: true}}, nil
+		},
+	}
+	args := []string{"--profile", "lane-a", "--task-file", task, "--bundle", bundle, "--base", strings.Repeat("b", 40)}
+	if _, err := runLaneRunCmd(d, args...); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.Gateway.(lanerun.UnwiredGateway); !ok || got.Identity != nil {
+		t.Fatalf("without --gateway-url the gateway must stay unwired: %T", got.Gateway)
+	}
+	// With the flag but no forwarder wiring, the command refuses.
+	if _, err := runLaneRunCmd(d, append(args, "--gateway-url", "https://gateway.example.test")...); err == nil {
+		t.Fatal("--gateway-url was accepted without a forwarder")
+	}
+	var upstream string
+	marker := lanerun.ForwarderGateway{Upstream: "marker"}
+	d.forwarder = func(u string) (lanerun.Gateway, lanerun.IdentityCheck) {
+		upstream = u
+		return marker, func(context.Context, lanerun.Profile) error { return nil }
+	}
+	if _, err := runLaneRunCmd(d, append(args, "--gateway-url", "https://gateway.example.test")...); err != nil {
+		t.Fatal(err)
+	}
+	if upstream != "https://gateway.example.test" || got.Identity == nil {
+		t.Fatalf("upstream %q identity %v", upstream, got.Identity)
+	}
+	if g, ok := got.Gateway.(lanerun.ForwarderGateway); !ok || g.Upstream != "marker" {
+		t.Fatalf("gateway = %T", got.Gateway)
+	}
+}
+
+// TestLiveLaneForwarderRefusesWhileTheHarnessIsTheKeyHolder pins the production
+// wiring: the real forwarder gateway and the identity check on the run are both
+// present, and both refuse because today the harness runs as this process's own
+// user. The refusal comes before any path is inspected.
+func TestLiveLaneForwarderRefusesWhileTheHarnessIsTheKeyHolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root")
+	}
+	forwarder := liveLaneRunDeps().forwarder
+	if forwarder == nil {
+		t.Fatal("no production forwarder wiring")
+	}
+	gw, identity := forwarder("https://gateway.example.test")
+	g, ok := gw.(lanerun.ForwarderGateway)
+	if !ok || g.Keys == nil || g.Identity == nil || identity == nil {
+		t.Fatalf("wiring = %T identity=%v", gw, identity)
+	}
+	if err := g.Identity(); err == nil {
+		t.Fatal("the gateway's own identity check passed for a harness that is the key holder")
+	}
+	if err := identity(context.Background(), lanerun.Profile{}); err == nil {
+		t.Fatal("the run's identity check passed for a harness that is the key holder")
+	}
+	if _, err := g.Open(context.Background(), lanerun.GatewayRequest{RunID: "lane-0123456789abcdef", CredentialRef: "x", Model: "m", Wire: "anthropic_messages"}); !errors.Is(err, lanerun.ErrCredentialUnavailable) {
+		t.Fatalf("Open = %v", err)
 	}
 }
