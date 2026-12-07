@@ -203,6 +203,46 @@ func TestIntegrationMonitorLegacyFallback(t *testing.T) {
 	}
 }
 
+// TestIntegrationMonitorLegacyRedirectIsUnhealthy pins the legacy branch of the
+// no-redirect guard: a 404 on /integration/health falls back to /health, and a
+// 3xx answer there is unhealthy without being parsed. The redirect target must
+// never receive the probe (and so never the tenant key).
+func TestIntegrationMonitorLegacyRedirectIsUnhealthy(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = w.Write([]byte(`{"connected":true,"logged_in":true}`))
+	}))
+	defer target.Close()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/integration/health":
+			http.NotFound(w, r)
+		case "/health":
+			// Answer 302 with a legacy body that would otherwise look healthy.
+			w.Header().Set("Location", target.URL+"/health")
+			w.WriteHeader(http.StatusFound)
+			_, _ = w.Write([]byte(`{"connected":true,"logged_in":true}`))
+		default:
+			t.Errorf("unexpected probe path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	got := runIntegrationPass(t, integrationTestDeclaration(server.URL), nil)
+	if n := targetHits.Load(); n != 0 {
+		t.Fatalf("redirect target received %d probe(s), want 0", n)
+	}
+	if len(got) != 1 {
+		t.Fatalf("integrations = %+v, want one", got)
+	}
+	h := got[0]
+	if h.Process != IntegrationProcessDown || h.DetailCode != IntegrationDetailProbeHTTP3xx {
+		t.Errorf("legacy redirect = %s/%s, want down/%s", h.Process, h.DetailCode, IntegrationDetailProbeHTTP3xx)
+	}
+}
+
 func TestIntegrationMonitorLegacyConnectedFalse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/integration/health" {
@@ -551,6 +591,29 @@ func TestIntegrationMonitorBaselineSanitizesDeclaration(t *testing.T) {
 	}
 	if got[0].BridgeVersion != "v131m" {
 		t.Errorf("bridge_version = %q, want control bytes dropped", got[0].BridgeVersion)
+	}
+}
+
+// TestIntegrationMonitorSanitizesAccountRefCharset pins that account_ref is
+// filtered to the safe opaque-reference charset. A control byte or ANSI escape
+// from the environment or registry must never reach the heartbeat or a log line.
+func TestIntegrationMonitorSanitizesAccountRefCharset(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"schema":"integration-health/1","process":"up","upstream":"logged_in"}`))
+	}))
+	defer server.Close()
+
+	d := integrationTestDeclaration(server.URL)
+	d.AccountRef = "tenant\x1b[31mred\x07-1"
+	got := runIntegrationPass(t, d, nil)
+	if len(got) != 1 {
+		t.Fatalf("integrations = %+v, want one", got)
+	}
+	if got[0].AccountRef != "tenant31mred-1" {
+		t.Errorf("account_ref = %q, want %q", got[0].AccountRef, "tenant31mred-1")
+	}
+	if strings.ContainsAny(got[0].AccountRef, "\x1b\x07[") {
+		t.Errorf("account_ref = %q still contains an ESC, BEL or '['", got[0].AccountRef)
 	}
 }
 
