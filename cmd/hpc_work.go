@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -377,6 +378,22 @@ type hpcWorkOptions struct {
 	// Ready, when set, is called once the worker is serving. The launcher
 	// uses it; it is optional.
 	Ready func(creds hpcCredentials)
+	// background is a test seam for the heartbeat publisher and usage syncer
+	// loops. Nil runs each loop directly inside its goroutine.
+	background backgroundLoop
+}
+
+// backgroundLoop runs one background loop and returns when it finishes. The
+// default runs it inline; join tests substitute a wrapper that lingers past
+// cancellation to prove the loop is joined before the worker returns.
+type backgroundLoop func(run func())
+
+func (o hpcWorkOptions) runBackground(run func()) {
+	if o.background != nil {
+		o.background(run)
+		return
+	}
+	run()
 }
 
 // enrollHPCWorkWithSignals keeps the clean-interruption decision adjacent to
@@ -492,6 +509,7 @@ func runHPCWorkProcess(parent context.Context, layout hpc.Layout, opts hpcWorkOp
 	fmt.Printf("   - Node: %s\n", creds.NodeID)
 	fmt.Printf("   - Job root: %s\n", layout.Root)
 
+	var background sync.WaitGroup
 	var usageStore *usage.Store
 	if store, err := usage.OpenStore(filepath.Join(layout.NodeDir, "usage.db")); err != nil {
 		fmt.Fprintf(os.Stderr, "   - Warning: usage tracking disabled: %v\n", err)
@@ -500,13 +518,26 @@ func runHPCWorkProcess(parent context.Context, layout hpc.Layout, opts hpcWorkOp
 		defer usageStore.Close()
 		if publishFn := createUsagePublishFn(true, source, "", ""); publishFn != nil {
 			syncer := usage.NewSyncer(usage.SyncerConfig{Store: usageStore, PublishFn: publishFn})
+			background.Add(1)
 			go func() {
-				if err := syncer.Start(ctx); err != nil && err != context.Canceled {
-					fmt.Fprintf(os.Stderr, "   - Warning: usage syncer error: %v\n", err)
-				}
+				defer background.Done()
+				opts.runBackground(func() {
+					if err := syncer.Start(ctx); err != nil && err != context.Canceled {
+						fmt.Fprintf(os.Stderr, "   - Warning: usage syncer error: %v\n", err)
+					}
+				})
 			}()
 		}
 	}
+
+	// The syncer drains on cancel and the publisher's failure path writes the
+	// heartbeat marker into the node dir. Join both before the usage store is
+	// closed and runHPCWorkProcess returns, or those writes race the caller
+	// (and TempDir cleanup) after the worker is gone.
+	defer func() {
+		cancel()
+		background.Wait()
+	}()
 
 	var nodeRunner atomic.Pointer[worker.Runner]
 	collector := hpcHeartbeatCollector(creds.NodeID, &nodeRunner, state, client.PubSubTransport)
@@ -542,10 +573,14 @@ func runHPCWorkProcess(parent context.Context, layout hpc.Layout, opts hpcWorkOp
 				opts.Ready(creds)
 			}
 			startStatusPublisherAfterRunner(&nodeRunner, runner, func() {
+				background.Add(1)
 				go func() {
-					if err := publisher.Start(ctx); err != nil && err != context.Canceled {
-						fmt.Fprintf(os.Stderr, "   - Warning: heartbeat publisher error: %v\n", err)
-					}
+					defer background.Done()
+					opts.runBackground(func() {
+						if err := publisher.Start(ctx); err != nil && err != context.Canceled {
+							fmt.Fprintf(os.Stderr, "   - Warning: heartbeat publisher error: %v\n", err)
+						}
+					})
 				}()
 			})
 		},
