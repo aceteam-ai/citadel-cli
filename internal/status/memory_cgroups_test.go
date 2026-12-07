@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -197,6 +198,91 @@ func TestMemoryCgroupsRateLimitsUnchangedEventWatermark(t *testing.T) {
 	}
 }
 
+func TestMemoryCgroupsReportsUnwritableStateDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions are not enforced for root")
+	}
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "memory-cgroups")
+	if err := os.Mkdir(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	observation := &memoryCgroupObservation{rows: []memoryCgroupSample{{
+		row: MemoryCgroupRow{Name: "worker.scope", Kind: "worker"}, key: "worker.scope", identity: 1,
+		eventsKnown: true, oomKills: 2,
+	}}}
+	sampler := newMemoryCgroupSampler(func() (*memoryCgroupObservation, error) { return observation, nil })
+	sampler.setStateDir(locked)
+	got := sampler.collect(8)
+	if got == nil || len(got.Top) != 1 || got.Reason == "" {
+		t.Fatalf("unwritable state directory was not reported: %+v", got)
+	}
+	if !strings.Contains(got.Reason, "re-own") {
+		t.Fatalf("reason does not document the fix: %q", got.Reason)
+	}
+	if _, err := os.Stat(filepath.Join(locked, "memory-cgroups-state.json")); !os.IsNotExist(err) {
+		t.Fatalf("watermark file appeared in a locked directory: %v", err)
+	}
+	// A kill delta is only reported once its watermark is persisted, so the
+	// locked directory must not surface a kill that cannot survive a restart.
+	observation.rows[0].oomKills = 3
+	got = sampler.collect(8)
+	if got == nil || got.Reason == "" {
+		t.Fatalf("unwritable state directory stopped being reported: %+v", got)
+	}
+	for _, event := range got.Events {
+		if event.Kind == "kernel_oom_kill" {
+			t.Fatalf("kill reported without a persisted watermark: %+v", event)
+		}
+	}
+	if err := os.Chmod(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got = sampler.collect(8)
+	if got == nil || got.Reason != "" {
+		t.Fatalf("reason survived a writable directory: %+v", got)
+	}
+}
+
+func TestMemoryCgroupsPersistsKillWatermarkBeforeReport(t *testing.T) {
+	dir := t.TempDir()
+	observation := &memoryCgroupObservation{rows: []memoryCgroupSample{{
+		row: MemoryCgroupRow{Name: "build.scope", Kind: "lane"},
+		key: "lanes.slice/build.scope", identity: 10, eventsKnown: true, oomKills: 2,
+	}}}
+	probe := func() (*memoryCgroupObservation, error) { return observation, nil }
+	first := newMemoryCgroupSampler(probe)
+	first.setStateDir(dir)
+	if got := first.collect(8); got == nil || len(got.Events) != 0 {
+		t.Fatalf("baseline heartbeat = %+v", got)
+	}
+	observation.rows[0].oomKills = 3
+	got := first.collect(8)
+	if got == nil || len(got.Events) != 1 || got.Events[0].Kind != "kernel_oom_kill" || got.Events[0].Value != 1 {
+		t.Fatalf("kill delta = %+v", got)
+	}
+	// The watermark must reach disk before the kill is reported, so a restart
+	// inside the write window cannot repeat one delta.
+	var disk memoryCgroupDiskState
+	raw, err := os.ReadFile(filepath.Join(dir, "memory-cgroups-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatal(err)
+	}
+	if prior := disk.Previous["lanes.slice/build.scope"]; prior.OOMKills != 3 || !prior.EventsKnown {
+		t.Fatalf("watermark on disk lagged the reported kill: %+v", prior)
+	}
+	restarted := newMemoryCgroupSampler(probe)
+	restarted.setStateDir(dir)
+	got = restarted.collect(8)
+	if len(got.Events) != 1 || got.Events[0].Kind != "kernel_oom_kill" {
+		t.Fatalf("restart repeated the kill delta: %+v", got.Events)
+	}
+}
+
 func TestMemoryCgroupsHeartbeatAfterClearKeepsMeshStateAbsent(t *testing.T) {
 	nodeDir := t.TempDir()
 	machineDir := t.TempDir()
@@ -223,7 +309,7 @@ func TestMemoryCgroupsHeartbeatAfterClearKeepsMeshStateAbsent(t *testing.T) {
 		row: MemoryCgroupRow{Name: "worker.scope", Kind: "worker"}, key: "worker.scope", identity: 1,
 	}}}
 	sampler := newMemoryCgroupSampler(func() (*memoryCgroupObservation, error) { return observation, nil })
-	sampler.setStateDir(filepath.Join(network.GetNodeConfigDir(), "memory-cgroups"))
+	sampler.setStateDir(network.MemoryCgroupsStateDir())
 	if sampler.collect(8) == nil {
 		t.Fatal("fixture heartbeat was not collected")
 	}

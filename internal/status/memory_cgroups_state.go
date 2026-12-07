@@ -89,7 +89,14 @@ func (s *memoryCgroupSampler) setStateDir(dir string) {
 	s.lastPersistAt = s.now()
 }
 
-func (s *memoryCgroupSampler) persistState() bool {
+// persistState writes the watermark snapshot to disk, at most once per
+// memoryCgroupStateWriteInterval unless force is set. force is used to
+// persist a watermark before reporting a new kernel OOM kill, so a restart
+// inside the write window cannot repeat the delta. Every filesystem failure
+// marks the state directory unwritable so telemetry can report a reason
+// instead of silently dropping the block; the fix is to re-own the directory
+// to the worker user.
+func (s *memoryCgroupSampler) persistState(force bool) bool {
 	if s.statePath == "" {
 		return true
 	}
@@ -112,33 +119,40 @@ func (s *memoryCgroupSampler) persistState() bool {
 		return true
 	}
 	now := s.now()
-	if s.seq == s.lastPersistSeq && !s.lastPersistAt.IsZero() &&
+	if !force && s.seq == s.lastPersistSeq && !s.lastPersistAt.IsZero() &&
 		!now.Before(s.lastPersistAt) && now.Sub(s.lastPersistAt) < memoryCgroupStateWriteInterval {
 		return true
 	}
 	dir := filepath.Dir(s.statePath)
 	if err := os.MkdirAll(dir, 0700); err != nil {
+		s.stateUnwritable = true
 		return false
 	}
 	f, err := os.CreateTemp(dir, ".memory-cgroups-state-")
 	if err != nil {
+		s.stateUnwritable = true
 		return false
 	}
 	defer os.Remove(f.Name())
 	if _, err := f.Write(raw); err != nil {
 		f.Close()
+		s.stateUnwritable = true
 		return false
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
+		s.stateUnwritable = true
 		return false
 	}
 	if err := f.Close(); err != nil {
+		s.stateUnwritable = true
 		return false
 	}
 	if err := os.Rename(f.Name(), s.statePath); err != nil {
+		s.stateUnwritable = true
 		return false
 	}
+	s.stateUnwritable = false
 	s.lastPersisted = raw
 	s.lastPersistSeq = s.seq
 	s.lastPersistAt = now
