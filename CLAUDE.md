@@ -4285,8 +4285,7 @@ PDF page in; Markdown, blocks on a 0..1000 grid, page metadata and a degraded
 flag out). `docparse.UnlimitedOCR` owns the Unlimited-OCR mapping, including
 when a response is degraded; `docparse.Set` owns validation, engine routing and
 the output bounds. `status.Collector.documentParseEngines` owns the
-`document_parse` heartbeat field. Nothing dispatches to `docparse` yet;
-node-default/per-request selection and hotswap are later slices.
+`document_parse` heartbeat field.
 
 `docparse.GraniteDocling` (slice 2) owns the `granite-docling` engine's request
 and degraded-reason policy; `parseDocLang` (`doclang.go`) owns the DocLang to
@@ -4297,6 +4296,28 @@ pinned by digest and its compose hash is registered; the benchmark slice owns
 confirming the image's transformers version and the tag coverage against real
 output. `engine.ModelVRAMEstimateMB` holds the per-size estimates.
 `scripts/granite-docling-smoke.sh` is the manual GPU-host check.
+
+Selection and dispatch (slice 3). `worker.DocumentParseHandler` owns the
+`DOCUMENT_PARSE` job: why it is its own job type rather than a route on
+`llm_inference`, why the page rides the payload inline, and its gating are in
+that file's header. `docparse.ResolveEngine` owns the order (request engine,
+node default, single installed parser) and refuses a stale default rather than
+substituting another parser. `status.InstalledDocumentParseEngines` is the live
+"is a parser installed" answer (a compose-file stat, no probe) behind both
+`CanHandle` and the resolution, so the job is advertised exactly while one is.
+`config.DocumentParse` (`document-parse.yaml` in the node config dir) owns the
+node default: strict load, atomic save, set by the `documentParse`
+APPLY_DEVICE_CONFIG field; `status.CollectorConfig.DocumentParseDefault` feeds
+the heartbeat's `default` marker. `engine.ResolveModel` owns the `2b`/`500m`
+aliases. The handler asks the node's one `SwapManager` to make the selected
+engine resident; `SwapManager.preferSameRole` is the only parser-specific swap
+rule (a resident parser is evicted before a chat engine, and only when VRAM
+does not fit both), and the planner now sizes by `(engine, model)`. A resident
+engine serving a different size than the node asks for is refused, not
+restarted. `docparse.NodeBackend` builds the adapters with `Node` set, which
+confines them to the engine's own loopback port, with no proxy. A new
+direct-Redis `DOCUMENT_PARSE` entry is deleted from the stream at terminal ack
+(API and WebSocket delivery have no equivalent yet).
 
 ### Per-engine tables are hand-synced, not generated (citadel #685, #686)
 
