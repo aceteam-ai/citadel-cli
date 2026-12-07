@@ -553,3 +553,68 @@ func TestLoopbackLanesDoNotShareInFlightSlots(t *testing.T) {
 		t.Fatalf("a saturated lane A starved lane B: %q %v", out, err)
 	}
 }
+
+// A lane that cannot take its IPv6 port logs the same REFUSED marker as one that
+// cannot take IPv4, with the family and the port, so one search finds either.
+func TestLoopbackIPv6PortHeldLogsRefused(t *testing.T) {
+	if !ipv6Loopback() {
+		t.Skip("no IPv6 loopback on this host")
+	}
+	var port int
+	var lines []string
+	var mu sync.Mutex
+	for attempt := 0; attempt < 20; attempt++ {
+		holder, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port = holder.Addr().(*net.TCPAddr).Port
+		ctx, cancel := context.WithCancel(context.Background())
+		ready := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- ServeLoopback(ctx, LoopbackConfig{
+				Addr: fmt.Sprintf("127.0.0.1:%d", port), AllowedUIDs: []uint32{uint32(os.Getuid())},
+				Handler: http.NotFoundHandler(),
+				Logf: func(f string, a ...any) {
+					mu.Lock()
+					lines = append(lines, fmt.Sprintf(f, a...))
+					mu.Unlock()
+				},
+				Ready: func(net.Addr) { close(ready) },
+			})
+		}()
+		select {
+		case <-ready:
+		case err := <-done:
+			// The IPv4 side of that port is taken by something else: try another.
+			cancel()
+			_ = holder.Close()
+			var held *PortHeldError
+			if errors.As(err, &held) {
+				continue
+			}
+			t.Fatalf("ServeLoopback: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("lane never became ready")
+		}
+		cancel()
+		<-done
+		_ = holder.Close()
+		break
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var line string
+	for _, l := range lines {
+		if strings.Contains(l, "IPv6 loopback") {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Fatalf("no IPv6 line logged: %q", lines)
+	}
+	if !strings.Contains(line, "REFUSED") || !strings.Contains(line, fmt.Sprint(port)) {
+		t.Errorf("IPv6 refusal line lacks the REFUSED marker or the port: %s", line)
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/services"
 )
 
 // trustedDir is a temp dir only this user can write, whatever the umask
@@ -230,5 +232,54 @@ func TestMeshChatClientHTTPCapsModelLength(t *testing.T) {
 func TestMeshChatTargetLengthCap(t *testing.T) {
 	if !ValidMeshChatTarget(strings.Repeat("a", 128)) || ValidMeshChatTarget(strings.Repeat("a", 129)) {
 		t.Error("target length cap not enforced at 128")
+	}
+}
+
+// A lane port is refused when it sits on a managed engine or module port or in a
+// range citadel or the platform allocate from, not just on a fixed listener.
+func TestMeshChatClientHTTPRefusesDynamicAndEnginePorts(t *testing.T) {
+	for name, port := range map[string]int{
+		"engine (llamacpp)":      services.LlamacppHostPort,
+		"module block (meeting)": services.MeetingdHostPort,
+		"sglang":                 services.SGLangHostPort,
+		"ollama":                 services.OllamaHostPort,
+		"catalog apps, first":    services.AppsPortRangeStart,
+		"catalog apps, last":     services.AppsPortRangeEnd,
+		"app pods, first":        services.AppPodPortRangeStart,
+		"app pods, last":         services.AppPodPortRangeEnd,
+		"instances, first":       services.InstancePortRangeStart,
+		"instances, last":        services.InstancePortRangeEnd,
+	} {
+		body := fmt.Sprintf("client_http: [{port: %d, uids: [1], target: a}]", port)
+		if c, err := LoadMeshChat(writeMeshChat(t, body)); err == nil || len(c.ClientHTTP) != 0 {
+			t.Errorf("%s: port %d must be refused: %+v %v", name, port, c, err)
+		}
+	}
+	for _, port := range []int{services.AppsPortRangeStart - 1, services.AppPodPortRangeEnd + 1, services.InstancePortRangeStart - 1} {
+		body := fmt.Sprintf("client_http: [{port: %d, uids: [1], target: a}]", port)
+		if _, err := LoadMeshChat(writeMeshChat(t, body)); err != nil {
+			t.Errorf("port %d just outside the ranges must load: %v", port, err)
+		}
+	}
+}
+
+func TestMeshChatLimitsAreBounded(t *testing.T) {
+	c, err := LoadMeshChat(writeMeshChat(t, "max_in_flight: 16\nbody_read_timeout_seconds: 60\n"))
+	if err != nil || c.MaxInFlight != 16 || c.BodyReadTimeoutSeconds != 60 {
+		t.Fatalf("valid limits: %+v %v", c, err)
+	}
+	c, err = LoadMeshChat(writeMeshChat(t, fmt.Sprintf("max_in_flight: %d\nbody_read_timeout_seconds: %d\n", MaxMeshChatInFlight, MaxMeshChatBodyReadSeconds)))
+	if err != nil || c.MaxInFlight != MaxMeshChatInFlight {
+		t.Fatalf("limits at the bound must load: %+v %v", c, err)
+	}
+	for _, body := range []string{
+		"max_in_flight: -1",
+		fmt.Sprintf("max_in_flight: %d", MaxMeshChatInFlight+1),
+		"body_read_timeout_seconds: -5",
+		fmt.Sprintf("body_read_timeout_seconds: %d", MaxMeshChatBodyReadSeconds+1),
+	} {
+		if c, err := LoadMeshChat(writeMeshChat(t, body)); err == nil || c.MaxInFlight != 0 || c.BodyReadTimeoutSeconds != 0 {
+			t.Errorf("%q must be refused with the deny-all default: %+v %v", body, c, err)
+		}
 	}
 }

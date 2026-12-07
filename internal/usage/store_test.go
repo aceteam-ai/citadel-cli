@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -714,16 +715,116 @@ func TestIsDuplicateColumn(t *testing.T) {
 	}
 }
 
-func TestCheckJournalModeRequiresWAL(t *testing.T) {
+func TestJournalModeWarningOnlyForNonWAL(t *testing.T) {
 	for _, ok := range []string{"wal", "WAL"} {
-		if err := checkJournalMode(ok); err != nil {
-			t.Errorf("%q refused: %v", ok, err)
+		if w := journalModeWarning(ok); w != "" {
+			t.Errorf("%q warned: %s", ok, w)
 		}
 	}
 	for _, bad := range []string{"delete", "memory", "", "truncate"} {
-		if err := checkJournalMode(bad); err == nil {
-			t.Errorf("%q accepted as WAL", bad)
+		if w := journalModeWarning(bad); w == "" {
+			t.Errorf("%q gave no warning", bad)
 		}
+	}
+}
+
+// A database that does not come back in WAL (a network filesystem) opens in that
+// mode with a warning instead of being refused: refusing the store would turn off
+// usage tracking and, with it, every metered mesh chat call. The wiring is
+// exercised through OpenStore with the journal read replaced.
+func TestOpenStoreWarnsAndContinuesInRollbackMode(t *testing.T) {
+	prevRead, prevWarn := readJournalModeFn, warnf
+	t.Cleanup(func() { readJournalModeFn, warnf = prevRead, prevWarn })
+	readJournalModeFn = func(*sql.DB) (string, error) { return "delete", nil }
+	var warned []string
+	warnf = func(format string, args ...any) { warned = append(warned, fmt.Sprintf(format, args...)) }
+
+	store, err := OpenStore(tempDBPath(t))
+	if err != nil {
+		t.Fatalf("a non-WAL journal mode must not refuse the store: %v", err)
+	}
+	defer store.Close()
+	if store.JournalMode() != "delete" {
+		t.Errorf("JournalMode = %q, want delete", store.JournalMode())
+	}
+	if len(warned) != 1 || !strings.Contains(warned[0], `"delete"`) {
+		t.Errorf("want one warning naming the mode, got %q", warned)
+	}
+
+	// The metering path (Reserve then Finalize, then one drainable row) works.
+	id, err := store.Reserve(reservedRecord("job-rollback"))
+	if err != nil {
+		t.Fatalf("Reserve in rollback mode: %v", err)
+	}
+	done := reservedRecord("job-rollback")
+	done.Status = "success"
+	if err := store.Finalize(id, done); err != nil {
+		t.Fatalf("Finalize in rollback mode: %v", err)
+	}
+	if got, err := store.QueryUnsynced(10); err != nil || len(got) != 1 {
+		t.Fatalf("record not drainable: %v %v", got, err)
+	}
+}
+
+// A real database file answers WAL, so no warning is logged.
+func TestOpenStoreDoesNotWarnInWAL(t *testing.T) {
+	prevWarn := warnf
+	t.Cleanup(func() { warnf = prevWarn })
+	var warned []string
+	warnf = func(format string, args ...any) { warned = append(warned, format) }
+	store, err := OpenStore(tempDBPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if store.JournalMode() != "wal" || len(warned) != 0 {
+		t.Errorf("mode %q, warnings %q", store.JournalMode(), warned)
+	}
+}
+
+// A failure to read the journal mode at all (not a lock) still refuses the open.
+func TestOpenStoreRefusesWhenTheJournalCannotBeRead(t *testing.T) {
+	prevRead := readJournalModeFn
+	t.Cleanup(func() { readJournalModeFn = prevRead })
+	readJournalModeFn = func(*sql.DB) (string, error) { return "", errors.New("disk I/O error") }
+	if _, err := OpenStore(tempDBPath(t)); err == nil {
+		t.Fatal("an unreadable journal mode must refuse the store")
+	}
+}
+
+func TestRetryJournalModeIsBounded(t *testing.T) {
+	prevSleep := journalRetrySleep
+	t.Cleanup(func() { journalRetrySleep = prevSleep })
+	var slept []time.Duration
+	journalRetrySleep = func(d time.Duration) { slept = append(slept, d) }
+
+	// Always locked: gives up after journalRetryLimit attempts.
+	calls := 0
+	_, err := retryJournalMode(func() (string, error) { calls++; return "", errors.New("database is locked (5)") })
+	if err == nil || calls != journalRetryLimit {
+		t.Fatalf("locked forever: calls=%d err=%v, want %d calls and an error", calls, err, journalRetryLimit)
+	}
+	if len(slept) != journalRetryLimit-1 {
+		t.Errorf("slept %d times, want %d", len(slept), journalRetryLimit-1)
+	}
+
+	// Locked twice, then fine.
+	calls = 0
+	mode, err := retryJournalMode(func() (string, error) {
+		calls++
+		if calls < 3 {
+			return "", errors.New("SQLITE_BUSY")
+		}
+		return "wal", nil
+	})
+	if err != nil || mode != "wal" || calls != 3 {
+		t.Fatalf("recovering: mode=%q calls=%d err=%v", mode, calls, err)
+	}
+
+	// Any other error is not retried.
+	calls = 0
+	if _, err := retryJournalMode(func() (string, error) { calls++; return "", errors.New("disk I/O error") }); err == nil || calls != 1 {
+		t.Fatalf("non-lock error: calls=%d err=%v, want 1 call", calls, err)
 	}
 }
 

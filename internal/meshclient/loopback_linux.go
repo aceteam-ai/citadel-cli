@@ -129,7 +129,7 @@ func ServeLoopback(ctx context.Context, cfg LoopbackConfig) error {
 		defer ln6.Close()
 	case errors.Is(err6, syscall.EADDRINUSE):
 		ln6 = nil
-		logf("%v (IPv6 loopback)", &PortHeldError{Port: port, UIDs: holdersOf(table, port)})
+		logf("%s", (&PortHeldError{Port: port, UIDs: holdersOf(table, port)}).RefusalLine(true))
 	default:
 		ln6 = nil
 		logf("mesh chat HTTP endpoint: not listening on the IPv6 loopback: %v", err6)

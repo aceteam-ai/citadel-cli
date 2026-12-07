@@ -39,7 +39,25 @@ type MeshChat struct {
 	// peer and optional model; none of those can be chosen by a request. Absent
 	// or empty means no HTTP listener.
 	ClientHTTP []MeshChatHTTP `yaml:"client_http" json:"client_http"`
+
+	// MaxInFlight is how many requests the client socket, and each loopback lane,
+	// serves at once (each has its own count). Zero means the default (8). A request
+	// body is buffered while it holds a slot, so a higher value raises the memory
+	// the node may use: up to 8 MiB per slot.
+	MaxInFlight int `yaml:"max_in_flight" json:"max_in_flight"`
+
+	// BodyReadTimeoutSeconds is how long a client may take to send its request
+	// body before the request is refused with 408 and its slot freed. Zero means
+	// the default (30).
+	BodyReadTimeoutSeconds int `yaml:"body_read_timeout_seconds" json:"body_read_timeout_seconds"`
 }
+
+// Bounds for the two limits above. A cap of zero or an unbounded wait would turn
+// a typo into a node that serves nothing or holds slots for good.
+const (
+	MaxMeshChatInFlight        = 64
+	MaxMeshChatBodyReadSeconds = 300
+)
 
 // MeshChatHTTP is one per-lane loopback HTTP endpoint (see internal/meshclient).
 type MeshChatHTTP struct {
@@ -79,17 +97,23 @@ func ValidMeshChatTarget(t string) bool {
 }
 
 // reservedMeshChatPort reports whether port is claimed by a listener or managed
-// service citadel itself runs (services.ClaimedHostPorts), so a lane never
-// collides with one at bind time.
+// service citadel itself runs, or falls in a range citadel or the platform
+// allocate from (services.LaneUnavailableHostPort), so a lane never collides with
+// one at bind time or later.
 func reservedMeshChatPort(port int) (string, bool) {
-	owner, ok := services.ClaimedHostPorts()[port]
-	return owner, ok
+	return services.LaneUnavailableHostPort(port)
 }
 
 // validate checks the client_http list strictly. Any problem rejects the whole
 // file (the caller falls back to the deny-all default), so a typo can never leave
 // a lane more open than written.
 func (c *MeshChat) validate() error {
+	if c.MaxInFlight < 0 || c.MaxInFlight > MaxMeshChatInFlight {
+		return fmt.Errorf("max_in_flight must be between 1 and %d (or absent for the default)", MaxMeshChatInFlight)
+	}
+	if c.BodyReadTimeoutSeconds < 0 || c.BodyReadTimeoutSeconds > MaxMeshChatBodyReadSeconds {
+		return fmt.Errorf("body_read_timeout_seconds must be between 1 and %d (or absent for the default)", MaxMeshChatBodyReadSeconds)
+	}
 	if len(c.ClientHTTP) > maxMeshChatHTTPEntries {
 		return fmt.Errorf("client_http: at most %d entries", maxMeshChatHTTPEntries)
 	}

@@ -26,11 +26,20 @@ A call whose usage cannot be recorded is refused with `503 usage_unavailable`
 before the engine is contacted. The record is reserved first and completed after.
 If the process dies, or completing the record fails, the worker's periodic sweep
 releases the reservation as an interrupted call (unknown tokens) once it is older
-than 15 minutes, so the call still shows up exactly once. A served call is itself
-bounded to 10 minutes (a deadline on the request, covering the engine and any model
-swap), so the age bound always exceeds how long a live call can run and the sweep
-never releases a call another process (a concurrent `citadel serve`) is still
-serving.
+than 15 minutes, so the call still shows up exactly once. The 10-minute handler
+deadline (on the request, covering the engine, any model swap and the response
+copy) is the outer bound on a call, so the age bound always exceeds how long a live
+call can run and the sweep never releases a call another process (a concurrent
+`citadel serve`) is still serving. In practice a response is cut sooner: the
+gateway's own write timeout (120 seconds) ends any response, a stream included, so
+a long stream is cut at 120 seconds, and the 10-minute deadline only matters if
+that timeout is ever raised.
+
+The usage database prefers WAL journaling. A filesystem that cannot provide it (a
+network home directory, say) is not a reason to stop recording: the store logs a
+warning and carries on in the mode the filesystem gave (rollback journal, less
+concurrency between processes). Whether a call is served depends on the store
+working, not on its journal mode.
 
 A call the node answers without touching an engine (an unknown model, nothing to
 swap in) writes no record. A model name longer than 256 bytes is refused before
@@ -65,6 +74,8 @@ node refuses a file other users can write):
 client_socket_uids: [1001]          # explicit local user ids; empty or absent = no socket
 client_socket_path: /run/citadel-mesh/client.sock   # optional
 peer_gateway_port: 8443             # optional
+max_in_flight: 8                    # optional: per listener, 1-64 (default 8)
+body_read_timeout_seconds: 30       # optional: 1-300 (default 30)
 ```
 
 Then restart `citadel work`. Linux only. The kernel-reported user id of each
@@ -84,6 +95,14 @@ listed) and otherwise refuses to start and says why (the worker logs it and keep
 running without the socket). The directory is opened without following a link and
 verified once; the stale-socket removal, the bind and the chmod then go through that
 open handle, so swapping the directory for a symlink afterwards redirects nothing.
+
+The socket path may be at most 107 bytes (a unix socket address holds 108 including
+the terminating NUL). A longer path would bind but no client could connect to it, so
+the node refuses to start the socket, says so, and `citadel doctor` shows the same
+reason; set `client_socket_path` to a shorter path. When the node creates the
+directory it checks, on the opened handle, that it is the empty directory it just
+made (owned by the node user, with no more permission than asked for) and refuses to
+use anything else that appeared at that name.
 
 From the local process:
 
@@ -156,9 +175,15 @@ value works, because the listener never reads `Authorization`.
   taken the node logs who holds it and still serves IPv4.
 - Only `POST /v1/chat/completions` and `/v1/completions` are forwarded (no model
   list endpoint); streaming is relayed. Each lane, and the socket, has its own cap of
-  8 requests in flight, so one lane cannot starve another. A slot is held while the
-  body is read, which must finish within 30 seconds (otherwise `408` and the slot is
-  freed), and while the call is forwarded.
+  requests in flight (`max_in_flight`, default 8, at most 64), so one lane cannot
+  starve another. A slot is held while the body is read, which must finish within
+  `body_read_timeout_seconds` (default 30; otherwise `408` and the slot is freed),
+  and while the call is forwarded. The body is read once per request and kept in
+  memory (up to 8 MiB per slot), so the node's worst case is the number of
+  listeners times `max_in_flight` times 8 MiB. Forwarding to a peer is bounded too:
+  a peer that does not start answering within 150 seconds ends the call with
+  `504` and frees the slot, and a response still running after 10 minutes is cut
+  off.
 
 ### Keep the lane port from being taken
 
@@ -169,8 +194,9 @@ names the user id holding the port, and anything configured to use that port
 talks to the other user's listener instead of the node. Three things protect you:
 
 - `citadel doctor` reads the kernel's socket table for each lane port and warns
-  when the listener is not owned by the user running the node (run it as that
-  user). A bare "something answers" is never reported as healthy. Check it after
+  when the listener is not owned by the user the worker runs as (found from the
+  running worker's process; with no running worker it falls back to the user
+  running doctor, so run it as the node's user then). A bare "something answers" is never reported as healthy. Check it after
   every restart or reboot of the node.
 - Configure the harness with the literal `http://127.0.0.1:<port>/v1`, never
   `localhost`: a resolver that prefers `::1` would otherwise reach whoever holds
@@ -178,7 +204,9 @@ talks to the other user's listener instead of the node. Three things protect you
 - Where the node's worker can bind a port below `net.ipv4.ip_unprivileged_port_start`
   (it runs as root or has `CAP_NET_BIND_SERVICE`; the default threshold is 1024),
   choose a port there: unprivileged users cannot bind it at all. Ports citadel
-  already uses for its own listeners and managed services are refused in the file.
+  already uses for its own listeners and managed services, and the ranges it and the
+  platform allocate from (catalog apps, hosted-app pods, instances), are refused in
+  the file.
 
 Do not allowlist a user id that falls inside another user's subordinate id range
 (`/etc/subuid`): that user can create sockets owned by that id through a user

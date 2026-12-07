@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 )
 
 // ErrSocketUnsafe exists for API parity with the Linux build.
@@ -16,7 +17,10 @@ type Config struct {
 	Path        string
 	AllowedUIDs []uint32
 	Handler     http.Handler
-	Logf        func(format string, args ...any)
+	// MaxInFlight and BodyReadTimeout exist for API parity with the Linux build.
+	MaxInFlight     int
+	BodyReadTimeout time.Duration
+	Logf            func(format string, args ...any)
 }
 
 // Supported reports whether this build can serve the client socket.

@@ -2,6 +2,7 @@ package meshclient
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -80,5 +81,21 @@ func (h *limitHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
-	h.next.ServeHTTP(w, r)
+	// Later stages (the pinned-model check, the forwarder) use these bytes
+	// instead of reading the body again, so a slot holds one copy of it.
+	h.next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), bodyKey{}, body)))
+}
+
+// bodyKey carries the request body already read under the listener's deadline.
+type bodyKey struct{}
+
+// readBody returns the request body, bounded by MaxRequestBytes. When the
+// listener's limitHandler has already read it (under its deadline and slot), that
+// copy is returned and the body is not read again. A caller that is not behind a
+// limitHandler (a unit test) reads it here.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	if b, ok := r.Context().Value(bodyKey{}).([]byte); ok {
+		return b, nil
+	}
+	return io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBytes))
 }
