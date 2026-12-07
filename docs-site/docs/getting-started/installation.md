@@ -29,6 +29,10 @@ This downloads the latest release, places the binary in your PATH, and verifies 
 brew install aceteam-ai/tap/citadel
 ```
 
+:::note
+The sign-in autostart (the setup page's LaunchAgent, `citadel worker autostart enable`) refuses an executable whose install path has a group- or other-writable ancestor folder -- including an Intel Homebrew `/usr/local/bin` (typically `user:admin` 775). Install under `~/.local/bin` instead if that happens.
+:::
+
 </TabItem>
 <TabItem value="windows" label="Windows">
 
