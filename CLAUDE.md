@@ -100,6 +100,19 @@ public endpoints and only the exact built-in Ollama endpoint; other private
 targets require grants, and hard-denied ranges cannot be granted. See
 `docs/workflow-llm-policy.md` for operator configuration and transport limits.
 
+`lanesession.Bridge` owns the platform side of an ACP lane (`citadel lane acp-run
+--session`): it is the supervisor's `WorkSource` and `EventSink`, with every
+platform write on one background goroutine behind bounded queues. The only
+credential it can use is the one `lanesession.CredentialProvider` returns for
+the lane's own session name; `lanesession.CheckCredential` runs before anything
+else, the production provider is `NotProvisioned` until the sealed lane store
+exists, and `TestPackageCannotReachAnyOtherCredential` and
+`TestLaneACPRunSourceNamesNoOtherCredential` pin that no device token or API key
+is reachable. `lanesession.Client` calls the session tools as MCP tools and asks
+the platform not to drain the inbox onto results. `acpsession.OpenDir` owns the
+working-directory check and `Dir.Recheck` re-verifies it before each child start.
+See `docs/lane-run.md` (platform mode).
+
 `reconstruct.Runner` is the trusted-operator engine, not a registered dispatched
 job. `publishDirectory` owns its create-only Linux bundle rename; unsupported
 publication primitives fail closed. The remaining workspace, SPZ, container

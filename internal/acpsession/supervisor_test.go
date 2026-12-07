@@ -102,6 +102,7 @@ type fixture struct {
 	cwd   string
 	sink  *recSink
 	cfg   Config
+	sup   *Supervisor
 	sleep []time.Duration
 	smu   sync.Mutex
 }
@@ -162,6 +163,7 @@ func (f *fixture) run(ctx context.Context) <-chan error {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	f.sup = s
 	ch := make(chan error, 1)
 	ctx, cancel := context.WithCancel(ctx)
 	finished := make(chan struct{})

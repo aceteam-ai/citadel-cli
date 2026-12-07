@@ -385,3 +385,26 @@ func TestPromptAdjacencyIsDeclaredForTheAntigravityPrintTransport(t *testing.T) 
 		t.Error("an unknown transport claims adjacency")
 	}
 }
+
+// A hand-built entry that names a real launch id without support yes (or with no
+// declaration at all) has no ACP argv: the code table is only reached through a
+// declared "yes".
+func TestACPLaunchArgsRequiresSupportYesEvenWhenHandBuilt(t *testing.T) {
+	reg, _ := Default()
+	e, _ := reg.Lookup("antigravity")
+	if _, ok := e.ACPLaunchArgs(); !ok {
+		t.Fatal("control: the shipped entry has no ACP argv")
+	}
+	for _, support := range []string{"no", "VERIFY", "", "Yes"} {
+		forged := *e
+		forged.ACP = &ACP{Support: support, Launch: e.ACP.Launch}
+		if args, ok := forged.ACPLaunchArgs(); ok || args != nil {
+			t.Errorf("support %q produced argv %v", support, args)
+		}
+	}
+	forged := *e
+	forged.ACP = nil
+	if args, ok := forged.ACPLaunchArgs(); ok || args != nil {
+		t.Errorf("an entry without a declaration produced argv %v", args)
+	}
+}

@@ -13,8 +13,11 @@ import (
 )
 
 // NewStarter returns the process starter. On Linux the child also gets a
-// parent-death SIGKILL, so a killed supervisor does not leave the harness
-// running. It is separate from the one-shot
+// parent-death SIGKILL, so a killed supervisor does not leave the harness's own
+// process running. Only that process gets the signal: whatever it started in
+// turn is not signalled by the kernel and lives on after a supervisor that was
+// killed outright (a clean stop sweeps the whole process group instead). It is
+// separate from the one-shot
 // launcher in internal/lanerun on purpose: that launcher owns the stdio of a
 // run and kills every non-exempt descendant of this whole process, which a
 // long-lived session with restarts cannot share. This one gives the child its

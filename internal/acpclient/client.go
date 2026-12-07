@@ -334,9 +334,11 @@ func errorReply(id json.RawMessage, e *RPCError) replyEnvelope {
 
 // write encodes one message and writes it with its newline in a single Write.
 // It waits for the write lock and for the peer to read only as long as ctx
-// lives: when ctx ends while the Write is blocked the writer is aborted (the
-// peer has stopped reading), and when it ends while waiting for the lock the
-// write is simply abandoned.
+// lives. The abort is armed before the lock wait, so it fires whenever ctx ends
+// before the write has finished, whether the write was blocked in Write (the
+// peer stopped reading) or still waiting for the lock behind a blocked writer
+// (writes are stuck). Either way the writer is aborted so the holder is
+// released, and the abandoned write returns ctx's error.
 func (c *Client) write(ctx context.Context, msg any) error {
 	b, err := json.Marshal(msg)
 	if err != nil {
