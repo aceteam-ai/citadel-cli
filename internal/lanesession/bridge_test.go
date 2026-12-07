@@ -529,3 +529,78 @@ func TestSlowPlatformNeverBlocksTheSupervisor(t *testing.T) {
 		return false
 	})
 }
+
+// A heartbeat the platform keeps refusing is retried with a growing delay.
+
+func TestFailedHeartbeatsBackOff(t *testing.T) {
+	p := &fakePlatform{hbErr: newErr(KindTransient, "heartbeat"), hbDelay: 60 * time.Millisecond}
+	b := newBridge(t, p, func(c *Config) { c.MinStateGap = 10 * time.Millisecond; c.HeartbeatInterval = time.Hour })
+	_ = b.Start(context.Background())
+	runTurn(t, b, p, msg("m1", "ann", "", "hi"), []string{"ok"}, acpsession.TurnResult{Outcome: acpsession.TurnCompleted})
+	eventually(t, "the reply", func() bool { return len(p.sent()) == 1 })
+	time.Sleep(600 * time.Millisecond)
+	attempts := p.hbAttemptTimes()
+	// A 10ms base gap and 60ms calls would make about ten attempts in 600ms
+	// without backoff; doubling keeps it to a handful.
+	if len(attempts) > 6 {
+		t.Fatalf("%d heartbeat attempts in about 600ms: no backoff", len(attempts))
+	}
+}
+
+// A queued reply is sent before a due heartbeat is even attempted.
+func TestQueuedReplyIsSentBeforeADueHeartbeat(t *testing.T) {
+	p := &fakePlatform{}
+	b := newBridge(t, p, func(c *Config) { c.MinStateGap = time.Hour; c.HeartbeatInterval = time.Hour })
+	b.mu.Lock()
+	b.replies = append(b.replies, queuedReply{to: "ann", body: "r", replyTo: "m1"})
+	b.mu.Unlock()
+	act, _ := b.next(time.Now()) // the first heartbeat is due too (never sent)
+	if act == nil {
+		t.Fatal("nothing to do")
+	}
+	act()
+	if len(p.sent()) != 1 || len(p.hbAttemptTimes()) != 0 {
+		t.Fatalf("the first action was not the reply: sent=%d heartbeats=%d", len(p.sent()), len(p.hbAttemptTimes()))
+	}
+}
+
+// A credential refused mid-turn (here by a heartbeat) fails the lane at once:
+// Failed closes without waiting for the next Next.
+func TestRefusedCredentialInTheWorkerFailsTheLanePromptly(t *testing.T) {
+	p := &fakePlatform{hbErr: newErr(KindUnauthorized, "heartbeat")}
+	b := newBridge(t, p, nil)
+	_ = b.Start(context.Background())
+	select {
+	case <-b.Failed():
+	case <-time.After(2 * time.Second):
+		t.Fatal("the lane kept going after the platform refused its credential")
+	}
+	if err := b.Err(); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("Err = %v", err)
+	}
+}
+
+// Messages that were claimed but will not run are logged, not dropped silently.
+func TestClaimedMessagesThatWillNotRunAreLogged(t *testing.T) {
+	for _, how := range []string{"close", "fatal"} {
+		t.Run(how, func(t *testing.T) {
+			p := &fakePlatform{inbox: []Inbox{{Messages: []InboxMessage{msg("m1", "ann", "", "a"), msg("m2", "ann", "", "b"), msg("m3", "ann", "", "c")}}}}
+			lg := &logRec{}
+			b := newBridge(t, p, func(c *Config) { c.Logf = lg.Logf })
+			_ = b.Start(context.Background())
+			if _, err := nextWithin(t, b, 2*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if how == "close" {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				b.Close(ctx)
+			} else {
+				b.setFatal(errors.New("boom"))
+			}
+			if !strings.Contains(lg.all(), "2 claimed message(s) were not run") {
+				t.Fatalf("log = %q", lg.all())
+			}
+		})
+	}
+}

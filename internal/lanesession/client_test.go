@@ -21,7 +21,32 @@ type fixedCreds struct {
 	err error
 }
 
-func (f fixedCreds) Bearer(context.Context, string) (Bearer, error) { return f.b, f.err }
+func (f fixedCreds) Bearer(context.Context, string, string) (Bearer, error) { return f.b, f.err }
+
+// originCreds is issued for one origin and refuses any other, as a real
+// provider must. It records every origin it is asked about.
+type originCreds struct {
+	mu     sync.Mutex
+	issued string
+	b      Bearer
+	asked  []string
+}
+
+func (o *originCreds) Bearer(_ context.Context, origin, lane string) (Bearer, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.asked = append(o.asked, origin)
+	if origin != o.issued {
+		return Bearer{}, ErrOriginRefused
+	}
+	return o.b, nil
+}
+
+func (o *originCreds) origins() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.asked...)
+}
 
 // recorded is one HTTP request the fake platform saw.
 type recorded struct {
@@ -272,10 +297,10 @@ func TestNoCredentialMeansNoRequestAtAll(t *testing.T) {
 			}
 		})
 	}
-	if err := CheckCredential(context.Background(), NotProvisioned{}, "lane-a"); !errors.Is(err, ErrNotProvisioned) {
+	if err := CheckCredential(context.Background(), NotProvisioned{}, "https://aceteam.example", "lane-a"); !errors.Is(err, ErrNotProvisioned) {
 		t.Fatalf("CheckCredential = %v", err)
 	}
-	if err := CheckCredential(context.Background(), fixedCreds{b: NewBearer(secretBearer)}, "lane-a"); err != nil {
+	if err := CheckCredential(context.Background(), fixedCreds{b: NewBearer(secretBearer)}, "https://aceteam.example", "lane-a"); err != nil {
 		t.Fatalf("CheckCredential control = %v", err)
 	}
 }
@@ -408,10 +433,16 @@ func TestEveryCallHasADeadline(t *testing.T) {
 
 func TestResponsesAreBounded(t *testing.T) {
 	f := newFakeMCP(t)
-	f.tools["session_inbox"] = toolReply{huge: 5000}
-	c := f.client(t, func(h *HTTPConfig) { h.MaxResponseBytes = 1000 })
-	if _, err := c.Inbox(context.Background(), "lane-a"); KindOf(err) != KindProtocol {
+	// Otherwise valid inbox JSON, so only the size limit can refuse it.
+	f.tools["session_inbox"] = toolReply{text: `{"messages":[{"msg_id":"m1","from_name":"ann","body":"` + strings.Repeat("x", 5000) + `"}]}`}
+	small := f.client(t, func(h *HTTPConfig) { h.MaxResponseBytes = 1000 })
+	if _, err := small.Inbox(context.Background(), "lane-a"); KindOf(err) != KindProtocol {
 		t.Fatalf("err = %v, want a protocol error for an oversized response", err)
+	}
+	// Control: the same response is accepted under a larger limit.
+	big := f.client(t, func(h *HTTPConfig) { h.MaxResponseBytes = 1 << 20 })
+	if in, err := big.Inbox(context.Background(), "lane-a"); err != nil || len(in.Messages) != 1 {
+		t.Fatalf("control: %+v %v", in, err)
 	}
 }
 
@@ -514,5 +545,91 @@ func TestNewClientValidatesTheBaseURL(t *testing.T) {
 	}
 	if _, err := NewClient(HTTPConfig{BaseURL: "https://aceteam.example"}); err == nil {
 		t.Error("a client without a credential provider was accepted")
+	}
+}
+
+// The provider is asked about exactly the configured origin, for the start
+// check and for every call.
+func TestProviderReceivesExactlyTheConfiguredOrigin(t *testing.T) {
+	f := newFakeMCP(t)
+	f.tools["session_register"] = toolReply{text: `{"lease":{}}`}
+	creds := &originCreds{issued: f.srv.URL, b: NewBearer(secretBearer)}
+	c := f.client(t, func(h *HTTPConfig) { h.Credentials = creds })
+	if c.Origin() != f.srv.URL {
+		t.Fatalf("Origin = %q, want %q", c.Origin(), f.srv.URL)
+	}
+	ctx := context.Background()
+	if err := CheckCredential(ctx, creds, c.Origin(), "lane-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Register(ctx, "lane-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Heartbeat(ctx, "lane-a", Heartbeat{State: "idle"}); err != nil {
+		t.Fatal(err)
+	}
+	got := creds.origins()
+	if len(got) < 3 {
+		t.Fatalf("asked %v", got)
+	}
+	for _, o := range got {
+		if o != f.srv.URL {
+			t.Fatalf("the provider was asked about %q, want exactly %q", o, f.srv.URL)
+		}
+	}
+}
+
+func TestOriginIsNormalizedToSchemeAndHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://Aceteam.Example":      "https://aceteam.example",
+		"https://aceteam.example/":     "https://aceteam.example",
+		"HTTPS://aceteam.example:8443": "https://aceteam.example:8443",
+		"http://127.0.0.1:9":           "http://127.0.0.1:9",
+	} {
+		got, err := Origin(in)
+		if err != nil || got != want {
+			t.Errorf("Origin(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
+
+// A provider that was issued the credential for another origin stops the lane:
+// nothing is sent anywhere, not even a handshake.
+func TestProviderRefusingTheOriginStopsTheLaneWithZeroRequests(t *testing.T) {
+	f := newFakeMCP(t)
+	creds := &originCreds{issued: "https://the-issued-origin.example", b: NewBearer(secretBearer)}
+	c := f.client(t, func(h *HTTPConfig) { h.Credentials = creds })
+	ctx := context.Background()
+	if err := CheckCredential(ctx, creds, c.Origin(), "lane-a"); !errors.Is(err, ErrOriginRefused) || !errors.Is(err, ErrNotProvisioned) {
+		t.Fatalf("CheckCredential = %v", err)
+	}
+	errs := []error{c.Register(ctx, "lane-a"), c.Heartbeat(ctx, "lane-a", Heartbeat{State: "idle"}), c.Send(ctx, "lane-a", Outgoing{To: "a", Body: "b"})}
+	_, e := c.Inbox(ctx, "lane-a")
+	for _, err := range append(errs, e) {
+		if !errors.Is(err, ErrOriginRefused) {
+			t.Fatalf("err = %v, want ErrOriginRefused", err)
+		}
+	}
+	if n := len(f.requests()); n != 0 {
+		t.Fatalf("%d requests reached a platform the credential was not issued for", n)
+	}
+}
+
+// A bearer held in an unexported struct field, where fmt cannot call its
+// methods, still does not print.
+func TestBearerInAStructFieldDoesNotPrint(t *testing.T) {
+	type holder struct {
+		b Bearer
+		p *Bearer
+	}
+	b := NewBearer(secretBearer)
+	h := holder{b: b, p: &b}
+	for _, s := range []string{fmt.Sprintf("%v", h), fmt.Sprintf("%+v", h), fmt.Sprintf("%#v", h), fmt.Sprintf("%v", []any{h})} {
+		if strings.Contains(s, secretBearer) {
+			t.Fatalf("a struct holding a Bearer printed it: %s", s)
+		}
+	}
+	if (Bearer{}).Valid() || (Bearer{}).Reveal() != "" {
+		t.Fatal("the zero Bearer must be unusable")
 	}
 }

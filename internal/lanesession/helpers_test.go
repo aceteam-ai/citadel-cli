@@ -32,6 +32,10 @@ type fakePlatform struct {
 	sendErr     error
 	gate        chan struct{}
 	onRegister  func() error
+	hbErr       error
+	hbDelay     time.Duration
+	hbAttempts  []time.Time
+	sendTimes   []time.Time
 }
 
 func (f *fakePlatform) wait(ctx context.Context) error {
@@ -78,6 +82,16 @@ func (f *fakePlatform) Inbox(ctx context.Context, lane string) (Inbox, error) {
 }
 
 func (f *fakePlatform) Heartbeat(ctx context.Context, lane string, hb Heartbeat) error {
+	f.mu.Lock()
+	f.hbAttempts = append(f.hbAttempts, time.Now())
+	delay, herr := f.hbDelay, f.hbErr
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if herr != nil {
+		return herr
+	}
 	if err := f.wait(ctx); err != nil {
 		return err
 	}
@@ -85,6 +99,12 @@ func (f *fakePlatform) Heartbeat(ctx context.Context, lane string, hb Heartbeat)
 	f.hbs = append(f.hbs, hbRec{hb, time.Now()})
 	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakePlatform) hbAttemptTimes() []time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Time(nil), f.hbAttempts...)
 }
 
 func (f *fakePlatform) AppendEvents(ctx context.Context, lane, sid string, events []map[string]any) error {
@@ -104,6 +124,7 @@ func (f *fakePlatform) Send(ctx context.Context, lane string, m Outgoing) error 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sends = append(f.sends, m)
+	f.sendTimes = append(f.sendTimes, time.Now())
 	return f.sendErr
 }
 

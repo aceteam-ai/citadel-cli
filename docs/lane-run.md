@@ -205,7 +205,12 @@ It is not live: it needs the platform to issue a lane-scoped credential and the
 node to hold it in a sealed lane credential store, and neither exists yet.
 
 - **Credential.** One lane-scoped bearer for exactly the lane's session name,
-  from a `CredentialProvider`. The production provider (`NotProvisioned`) never
+  from a `CredentialProvider.Bearer(ctx, origin, lane)`. `origin` is the
+  scheme://host[:port] the client will send the bearer to (`lanesession.Origin`
+  normalizes it), asked for at start and on every call. A provider returns a
+  bearer only for the origin it was issued for and refuses any other with
+  `ErrOriginRefused`, because the origin comes from a flag or the environment.
+  The production provider (`NotProvisioned`) never
   supplies one, so `--session` stops at "lane credential not provisioned"
   before any request is made and before the registry, the binary or the
   harness is touched. The node's device token, an API key variable and any
@@ -250,7 +255,33 @@ node to hold it in a sealed lane credential store, and neither exists yet.
   the lane credential, so events stream only when `--events-session` is given;
   without it only heartbeats and replies flow.
 - **Close.** On stop, queued replies and the last state are flushed within a
-  bounded time; queued events are dropped.
+  bounded time; queued events are dropped. Claimed messages that will not run
+  (held when the lane ends) and a read whose response may have been lost after
+  the platform claimed the message are logged, since a claimed message is not
+  delivered again. A failed heartbeat is retried with a growing delay, and a
+  queued reply is sent ahead of a heartbeat. A credential refused at any point
+  fails the lane, and the command stops the supervisor at once.
+- **Trust boundary.** Every message the platform lets reach the lane's session
+  name runs as a prompt in the user's harness, with the user's own seat and the
+  working directory the lane was started in. The permission policy is advisory
+  (above), so it does not limit what an accepted message can ask for.
+
+#### Not yet live: activation gates
+
+Platform mode stays inert until all of these hold:
+
+1. The platform issues a lane-scoped credential (scope `session:<lane-name>`,
+   accepted only by the session tools for that name) and the node's sealed lane
+   credential store holds it.
+2. **Origin binding.** The store's provider returns the bearer only for the
+   origin it was issued for and refuses any other (`ErrOriginRefused`); a
+   stray `--api-url` or `ACETEAM_URL` must not be able to receive it.
+3. **Sender restriction.** Who may message a lane is restricted before going
+   live, for example to senders with the same owner, by the credential, the
+   platform or the bridge. Today any sender that can reach the session name
+   runs a prompt as the user.
+4. A way to obtain the control-plane session id for `--events-session` with the
+   lane credential, if event streaming is wanted.
 
 ### What was observed of the Antigravity CLI entry
 

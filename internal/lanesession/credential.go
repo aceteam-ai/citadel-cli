@@ -15,13 +15,22 @@ var ErrNotProvisioned = errors.New("lane credential not provisioned")
 // Bearer is a lane-scoped credential. It prints as a placeholder however it is
 // formatted or encoded; only Reveal returns the secret, and only the HTTP
 // client calls it, to set the Authorization header.
-type Bearer struct{ v string }
+//
+// The secret is held behind a closure, not in a string field, so even a
+// reflection-based print of a struct that embeds a Bearer in an unexported field
+// (where fmt cannot call the methods below) shows an address, never the value.
+type Bearer struct{ get func() string }
 
 // NewBearer wraps a credential value.
-func NewBearer(v string) Bearer { return Bearer{v: v} }
+func NewBearer(v string) Bearer { return Bearer{get: func() string { return v }} }
 
 // Reveal returns the secret.
-func (b Bearer) Reveal() string { return b.v }
+func (b Bearer) Reveal() string {
+	if b.get == nil {
+		return ""
+	}
+	return b.get()
+}
 
 // String implements fmt.Stringer.
 func (Bearer) String() string { return "[redacted lane credential]" }
@@ -43,22 +52,35 @@ const maxBearerBytes = 4096
 
 // Valid reports whether the value can be put in an Authorization header safely.
 func (b Bearer) Valid() bool {
-	if b.v == "" || len(b.v) > maxBearerBytes {
+	v := b.Reveal()
+	if v == "" || len(v) > maxBearerBytes {
 		return false
 	}
-	for i := 0; i < len(b.v); i++ {
-		if c := b.v[i]; c <= 0x20 || c >= 0x7f {
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; c <= 0x20 || c >= 0x7f {
 			return false
 		}
 	}
 	return true
 }
 
-// CredentialProvider returns the bearer for one lane session name. It is asked
-// for each request, so a rotated credential is picked up. An error means the
-// lane has no credential; callers must not look elsewhere.
+// ErrOriginRefused means the provider holds a credential for the lane but was
+// not issued it for the origin asked about. It is a not-provisioned error: the
+// lane does not start and no request is made.
+var ErrOriginRefused = fmt.Errorf("%w: the credential was not issued for this platform origin", ErrNotProvisioned)
+
+// CredentialProvider returns the bearer for one lane session name at one
+// platform origin. It is asked for each request, so a rotated credential is
+// picked up. An error means the lane has no credential; callers must not look
+// elsewhere.
+//
+// origin is the scheme://host[:port] the client will send the bearer to. A
+// provider must return a bearer only for the origin it was issued for and
+// refuse any other with ErrOriginRefused: the origin comes from a flag or the
+// environment, and a bearer must never follow it to a host it was not issued
+// for.
 type CredentialProvider interface {
-	Bearer(ctx context.Context, lane string) (Bearer, error)
+	Bearer(ctx context.Context, origin, lane string) (Bearer, error)
 }
 
 // NotProvisioned is the production provider until the node's sealed lane
@@ -66,7 +88,7 @@ type CredentialProvider interface {
 type NotProvisioned struct{}
 
 // Bearer implements CredentialProvider.
-func (NotProvisioned) Bearer(context.Context, string) (Bearer, error) {
+func (NotProvisioned) Bearer(context.Context, string, string) (Bearer, error) {
 	return Bearer{}, ErrNotProvisioned
 }
 
@@ -87,15 +109,21 @@ func checkLane(name string) error {
 
 // CheckCredential asks the provider for the lane's bearer and checks it is
 // usable, without making any request. Callers run it before anything else.
-func CheckCredential(ctx context.Context, p CredentialProvider, lane string) error {
+func CheckCredential(ctx context.Context, p CredentialProvider, origin, lane string) error {
 	if err := checkLane(lane); err != nil {
+		return err
+	}
+	if _, err := Origin(origin); err != nil {
 		return err
 	}
 	if p == nil {
 		return ErrNotProvisioned
 	}
-	b, err := p.Bearer(ctx, lane)
+	b, err := p.Bearer(ctx, origin, lane)
 	if err != nil {
+		if errors.Is(err, ErrOriginRefused) {
+			return ErrOriginRefused
+		}
 		if errors.Is(err, ErrNotProvisioned) {
 			return ErrNotProvisioned
 		}

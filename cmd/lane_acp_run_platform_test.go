@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/acpsession"
 	"github.com/aceteam-ai/citadel-cli/internal/lanesession"
@@ -24,7 +25,27 @@ const (
 
 type fixedLaneCreds struct{ b lanesession.Bearer }
 
-func (f fixedLaneCreds) Bearer(context.Context, string) (lanesession.Bearer, error) { return f.b, nil }
+func (f fixedLaneCreds) Bearer(context.Context, string, string) (lanesession.Bearer, error) {
+	return f.b, nil
+}
+
+// originLaneCreds is issued for one origin and refuses any other.
+type originLaneCreds struct {
+	issued string
+	b      lanesession.Bearer
+	mu     sync.Mutex
+	asked  []string
+}
+
+func (o *originLaneCreds) Bearer(_ context.Context, origin, _ string) (lanesession.Bearer, error) {
+	o.mu.Lock()
+	o.asked = append(o.asked, origin)
+	o.mu.Unlock()
+	if origin != o.issued {
+		return lanesession.Bearer{}, lanesession.ErrOriginRefused
+	}
+	return o.b, nil
+}
 
 // laneMCP is a fake platform: a counting MCP endpoint.
 type laneMCP struct {
@@ -33,6 +54,8 @@ type laneMCP struct {
 	reqs []laneReq
 	// inbox is served once, then empty.
 	inbox string
+	// heartbeatStatus, when set, is the HTTP status of session_heartbeat calls.
+	heartbeatStatus int
 }
 
 type laneReq struct {
@@ -59,6 +82,7 @@ func newLaneMCP(t *testing.T) *laneMCP {
 		m.mu.Lock()
 		m.reqs = append(m.reqs, laneReq{r.Header.Get("Authorization"), q.Method, q.Params.Name, q.Params.Arguments, string(raw)})
 		inbox := m.inbox
+		hbStatus := m.heartbeatStatus
 		if q.Params.Name == "session_inbox" {
 			m.inbox = `{"messages":[]}`
 		}
@@ -70,6 +94,10 @@ func newLaneMCP(t *testing.T) *laneMCP {
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/call":
+			if q.Params.Name == "session_heartbeat" && hbStatus != 0 {
+				w.WriteHeader(hbStatus)
+				return
+			}
 			text := `{}`
 			switch q.Params.Name {
 			case "session_register":
@@ -166,7 +194,7 @@ func TestLaneACPRunPlatformModeServesTheInboxWithOnlyTheLaneBearer(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var tools []string
+	var tools []string // heartbeats race the inbox read, so they are left out
 	var send map[string]any
 	for _, r := range m.requests() {
 		if r.auth != "Bearer "+laneTestBearer {
@@ -175,15 +203,23 @@ func TestLaneACPRunPlatformModeServesTheInboxWithOnlyTheLaneBearer(t *testing.T)
 		if strings.Contains(r.body, laneTestSentinel) || strings.Contains(r.body, laneTestBearer) {
 			t.Fatalf("a credential was sent in a body: %s", r.body)
 		}
-		if r.rpc == "tools/call" {
+		if r.rpc == "tools/call" && r.tool != "session_heartbeat" {
 			tools = append(tools, r.tool)
 			if r.tool == "session_send" {
 				send = r.args
 			}
 		}
 	}
-	if len(tools) < 2 || tools[0] != "session_register" || tools[1] != "session_inbox" {
-		t.Fatalf("tool calls = %v, want register then inbox first", tools)
+	idx := func(name string) int {
+		for i, n := range tools {
+			if n == name {
+				return i
+			}
+		}
+		return -1
+	}
+	if len(tools) == 0 || tools[0] != "session_register" || idx("session_inbox") < 0 || idx("session_send") < idx("session_inbox") {
+		t.Fatalf("tool calls = %v, want register first and the inbox read before the send", tools)
 	}
 	if send == nil || send["to"] != "ann~1" || send["message"] != "echo:do the thing" || send["reply_to"] != "sm_1" {
 		t.Fatalf("reply = %v (tools %v)", send, tools)
@@ -234,5 +270,70 @@ func TestLaneACPRunSourceNamesNoOtherCredential(t *testing.T) {
 		if strings.Contains(string(src), w) {
 			t.Errorf("lane_acp_run.go mentions %q", w)
 		}
+	}
+}
+
+// The origin the provider is asked about is the one the bearer would go to, and
+// a provider issued for a different origin stops the lane with zero requests.
+func TestLaneACPRunPlatformModeBindsTheBearerToItsOrigin(t *testing.T) {
+	m := newLaneMCP(t)
+	m.inbox = `{"messages":[]}`
+	var cap acpRunCapture
+	creds := &originLaneCreds{issued: "https://issued-for.example", b: lanesession.NewBearer(laneTestBearer)}
+	d := platformDeps(t, &cap, m, creds)
+	_, err := execACP(t, d, "", "--harness", "agy", "--session", "lane-a")
+	if err == nil || !errors.Is(err, lanesession.ErrOriginRefused) {
+		t.Fatalf("err = %v, want ErrOriginRefused", err)
+	}
+	if cap.ran || len(m.requests()) != 0 {
+		t.Fatalf("the lane went on (ran=%v, requests=%d) against an origin the credential was not issued for", cap.ran, len(m.requests()))
+	}
+	creds.mu.Lock()
+	asked := append([]string(nil), creds.asked...)
+	creds.mu.Unlock()
+	if len(asked) != 1 || asked[0] != m.srv.URL {
+		t.Fatalf("the provider was asked about %v, want exactly [%s]", asked, m.srv.URL)
+	}
+	// An origin the flag names is the one asked about, not the default.
+	creds2 := &originLaneCreds{issued: "https://flag.example", b: lanesession.NewBearer(laneTestBearer)}
+	d2 := platformDeps(t, &cap, m, creds2)
+	d2.newPlatform = func(lanesession.HTTPConfig) (lanesession.Platform, error) {
+		return nil, errors.New("no network in this test")
+	}
+	_, err = execACP(t, d2, "", "--harness", "agy", "--session", "lane-a", "--api-url", "https://flag.example/")
+	if errors.Is(err, lanesession.ErrOriginRefused) {
+		t.Fatalf("the flag's origin was not the one asked about: %v", err)
+	}
+	creds2.mu.Lock()
+	defer creds2.mu.Unlock()
+	if len(creds2.asked) == 0 || creds2.asked[0] != "https://flag.example" {
+		t.Fatalf("asked %v", creds2.asked)
+	}
+}
+
+// A credential refused while a turn is running stops the supervisor at once.
+func TestLaneACPRunPlatformModeStopsWhenTheCredentialIsRefusedMidTurn(t *testing.T) {
+	m := newLaneMCP(t)
+	m.inbox = `{"messages":[{"msg_id":"sm_1","from_name":"ann","body":"work"}]}`
+	m.heartbeatStatus = http.StatusUnauthorized
+	var cap acpRunCapture
+	d := platformDeps(t, &cap, m, fixedLaneCreds{lanesession.NewBearer(laneTestBearer)})
+	d.run = func(ctx context.Context, cfg acpsession.Config) error {
+		cap.ran = true
+		if _, err := cfg.Work.Next(ctx); err != nil {
+			return err
+		}
+		<-ctx.Done() // a long turn: only the lane failing can end it
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { _, err := execACP(t, d, "", "--harness", "agy", "--session", "lane-a"); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "refused") {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the lane kept running after its credential was refused")
 	}
 }

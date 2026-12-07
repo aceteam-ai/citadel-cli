@@ -53,6 +53,7 @@ type HTTPConfig struct {
 
 // Client is the HTTP Platform. It is safe for concurrent use.
 type Client struct {
+	origin   string
 	endpoint string
 	creds    CredentialProvider
 	hc       *http.Client
@@ -71,18 +72,9 @@ func NewClient(cfg HTTPConfig) (*Client, error) {
 	if cfg.Credentials == nil {
 		return nil, ErrNotProvisioned
 	}
-	u, err := url.Parse(cfg.BaseURL)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return nil, errors.New("the platform URL must be an origin without credentials, path or query")
-	}
-	switch u.Scheme {
-	case "https":
-	case "http":
-		if !isLoopbackHost(u.Hostname()) {
-			return nil, errors.New("the platform URL must be https (http is only allowed to a loopback host)")
-		}
-	default:
-		return nil, errors.New("the platform URL must be https")
+	origin, err := Origin(cfg.BaseURL)
+	if err != nil {
+		return nil, err
 	}
 	server := cfg.Server
 	if server == "" {
@@ -92,7 +84,8 @@ func NewClient(cfg HTTPConfig) (*Client, error) {
 		return nil, errors.New("invalid MCP server name")
 	}
 	c := &Client{
-		endpoint: strings.TrimRight(u.Scheme+"://"+u.Host, "/") + "/api/mcp/" + server + "/mcp",
+		origin:   origin,
+		endpoint: origin + "/api/mcp/" + server + "/mcp",
 		creds:    cfg.Credentials,
 		timeout:  cfg.CallTimeout,
 		maxResp:  cfg.MaxResponseBytes,
@@ -114,6 +107,28 @@ func NewClient(cfg HTTPConfig) (*Client, error) {
 	c.hc = hc
 	return c, nil
 }
+
+// Origin validates a platform URL and returns its origin, scheme://host[:port],
+// the exact value credential providers are asked about.
+func Origin(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", errors.New("the platform URL must be an origin without credentials, path or query")
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(u.Hostname()) {
+			return "", errors.New("the platform URL must be https (http is only allowed to a loopback host)")
+		}
+	default:
+		return "", errors.New("the platform URL must be https")
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), nil
+}
+
+// Origin is the origin this client sends its bearer to.
+func (c *Client) Origin() string { return c.origin }
 
 func isLoopbackHost(h string) bool {
 	if strings.EqualFold(h, "localhost") {
@@ -271,8 +286,11 @@ func (c *Client) call(ctx context.Context, op, lane, tool string, args map[strin
 		return "", newErr(KindInvalid, op)
 	}
 	// The credential is checked before any request is made.
-	bearer, err := c.creds.Bearer(ctx, lane)
+	bearer, err := c.creds.Bearer(ctx, c.origin, lane)
 	if err != nil || !bearer.Valid() {
+		if errors.Is(err, ErrOriginRefused) {
+			return "", ErrOriginRefused
+		}
 		return "", ErrNotProvisioned
 	}
 	sid, err := c.ensureSession(ctx, op, lane, bearer)

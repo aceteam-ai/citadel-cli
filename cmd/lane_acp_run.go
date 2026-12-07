@@ -144,14 +144,21 @@ credential is provisioned.`,
 				parent = context.Background()
 			}
 			var creds lanesession.CredentialProvider
+			var origin string
 			if session != "" {
 				if d.credentials == nil || d.newPlatform == nil || d.apiURL == nil {
 					return fmt.Errorf("platform mode is not available")
 				}
 				// Before anything else: no lane credential, no lane. Nothing is
 				// started, resolved or sent.
+				// The bearer is only ever offered to the origin the provider was
+				// issued it for; the origin comes from a flag or the environment.
+				var oerr error
+				if origin, oerr = lanesession.Origin(d.apiURL(apiURL)); oerr != nil {
+					return fmt.Errorf("--api-url: %w", oerr)
+				}
 				creds = d.credentials()
-				if err := lanesession.CheckCredential(parent, creds, session); err != nil {
+				if err := lanesession.CheckCredential(parent, creds, origin, session); err != nil {
 					if errors.Is(err, lanesession.ErrBadLaneName) {
 						return fmt.Errorf("--session: %w", err)
 					}
@@ -213,7 +220,7 @@ credential is provisioned.`,
 			defer stop()
 			sink := newJSONLaneSink(cmd.OutOrStdout())
 			if session != "" {
-				return runPlatformLane(ctx, cmd, d, creds, sink, session, apiURL, eventsSession, replyTo, acpsession.Config{
+				return runPlatformLane(ctx, cmd, d, creds, sink, session, origin, eventsSession, replyTo, acpsession.Config{
 					Entry: entry, Binary: binary, Identity: id, Dir: dir, Policy: policy, TurnTimeout: turnTimeout,
 				})
 			}
@@ -253,9 +260,9 @@ credential is provisioned.`,
 // lane registers first (a lane that cannot register does not start), replies
 // and state go out through the bridge, and Close flushes what is queued.
 func runPlatformLane(ctx context.Context, cmd *cobra.Command, d laneACPRunDeps, creds lanesession.CredentialProvider,
-	sink *jsonLaneSink, lane, apiURL, eventsSession, replyTo string, cfg acpsession.Config) error {
+	sink *jsonLaneSink, lane, origin, eventsSession, replyTo string, cfg acpsession.Config) error {
 	plat, err := d.newPlatform(lanesession.HTTPConfig{
-		BaseURL:     d.apiURL(apiURL),
+		BaseURL:     origin,
 		Credentials: creds,
 		OnAnomaly:   sink.warn,
 	})
@@ -280,7 +287,22 @@ func runPlatformLane(ctx context.Context, cmd *cobra.Command, d laneACPRunDeps, 
 	}()
 	cfg.Work = bridge
 	cfg.Sink = teeLaneSink{json: sink, bridge: bridge}
-	return d.run(ctx, cfg)
+	// A lane that can no longer continue (its credential was refused, say) stops
+	// the supervisor at once instead of at the next message.
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+	go func() {
+		select {
+		case <-bridge.Failed():
+			stopRun()
+		case <-runCtx.Done():
+		}
+	}()
+	err = d.run(runCtx, cfg)
+	if ferr := bridge.Err(); ferr != nil {
+		return ferr
+	}
+	return err
 }
 
 // teeLaneSink prints events and states and also hands them to the bridge.

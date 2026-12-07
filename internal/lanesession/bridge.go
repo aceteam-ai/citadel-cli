@@ -112,6 +112,7 @@ type Bridge struct {
 	state    acpsession.LaneState
 	dirty    bool
 	lastHB   time.Time
+	hbFails  int
 	events   []queuedEvent
 	dropped  int
 	replies  []queuedReply
@@ -240,6 +241,7 @@ func (b *Bridge) Close(ctx context.Context) {
 		started := b.started
 		b.mu.Unlock()
 		close(b.closing)
+		defer b.logUnrun("the lane closed")
 		if !started {
 			b.cancel()
 			return
@@ -263,11 +265,39 @@ func (b *Bridge) Stats() Stats {
 
 func (b *Bridge) setFatal(err error) {
 	b.mu.Lock()
-	if b.fatalErr == nil {
+	first := b.fatalErr == nil
+	if first {
 		b.fatalErr = err
 		close(b.failed)
 	}
 	b.mu.Unlock()
+	if first {
+		b.logUnrun("the lane ended")
+	}
+}
+
+// logUnrun reports claimed messages that will never run, rather than dropping
+// them silently. They are already claimed on the platform, so they are not
+// delivered again.
+func (b *Bridge) logUnrun(why string) {
+	b.mu.Lock()
+	n := len(b.local)
+	b.local = nil
+	b.mu.Unlock()
+	if n > 0 {
+		b.cfg.Logf("%s: %d claimed message(s) were not run and will not be delivered again", why, n)
+	}
+}
+
+// Failed is closed when the lane can no longer continue (for example the
+// platform refused its credential). The supervisor's owner should stop it.
+func (b *Bridge) Failed() <-chan struct{} { return b.failed }
+
+// Err is why the lane failed; nil until Failed is closed.
+func (b *Bridge) Err() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.fatalErr
 }
 
 func (b *Bridge) poke() {
@@ -332,7 +362,11 @@ func (b *Bridge) Next(ctx context.Context) (acpsession.Prompt, error) {
 				}
 				continue
 			}
-			b.cfg.Logf("inbox read failed (%s); retrying in %v", KindOf(err), delay)
+			if k := KindOf(err); k == KindProtocol || k == KindTransient {
+				b.cfg.Logf("inbox read failed (%s); retrying in %v (a message the platform claimed in a lost response is not delivered again)", k, delay)
+			} else {
+				b.cfg.Logf("inbox read failed (%s); retrying in %v", k, delay)
+			}
 			if serr := b.cfg.Sleep(ctx, delay); serr != nil {
 				return acpsession.Prompt{}, serr
 			}
@@ -571,22 +605,31 @@ func (b *Bridge) next(now time.Time) (func(), time.Duration) {
 			wait = d
 		}
 	}
+	// A queued reply goes ahead of a heartbeat, so a platform that is slow to
+	// answer heartbeats cannot hold replies back.
+	if len(b.replies) > 0 {
+		r := b.replies[0]
+		b.replies = b.replies[1:]
+		return func() { b.sendReply(r) }, 0
+	}
 	since := now.Sub(b.lastHB)
-	if b.lastHB.IsZero() || (b.dirty && since >= b.cfg.MinStateGap) || since >= b.cfg.HeartbeatInterval {
+	gap := b.cfg.MinStateGap
+	for i := 0; i < b.hbFails && gap < b.cfg.HeartbeatInterval; i++ {
+		gap *= 2 // failed heartbeats back off, up to the fixed interval
+	}
+	if gap > b.cfg.HeartbeatInterval {
+		gap = b.cfg.HeartbeatInterval
+	}
+	if b.lastHB.IsZero() || (b.dirty && since >= gap) || since >= b.cfg.HeartbeatInterval {
 		st := b.state
 		b.dirty = false
 		b.lastHB = now
 		return func() { b.heartbeat(st) }, 0
 	}
 	if b.dirty {
-		narrow(b.cfg.MinStateGap - since)
+		narrow(gap - since)
 	} else {
 		narrow(b.cfg.HeartbeatInterval - since)
-	}
-	if len(b.replies) > 0 {
-		r := b.replies[0]
-		b.replies = b.replies[1:]
-		return func() { b.sendReply(r) }, 0
 	}
 	if len(b.events) > 0 || b.dropped > 0 {
 		if since := now.Sub(b.lastEv); since >= b.cfg.EventInterval {
@@ -623,7 +666,10 @@ func (b *Bridge) heartbeat(st acpsession.LaneState) {
 	b.mu.Lock()
 	b.stats.Heartbeats++
 	if err != nil {
-		b.dirty = true // report it again at the next gap
+		b.dirty = true // report it again at the next (backed-off) gap
+		b.hbFails++
+	} else {
+		b.hbFails = 0
 	}
 	b.mu.Unlock()
 	if err != nil {
