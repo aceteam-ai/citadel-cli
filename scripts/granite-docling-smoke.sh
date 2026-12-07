@@ -26,6 +26,45 @@
 # Needs: docker with the compose plugin and the nvidia runtime, curl, base64.
 set -euo pipefail
 
+# Compose-file edits are plain string surgery, never sed: a value (an image, a
+# cache directory) may contain any character, including sed's `|`, `&` and
+# backslash, and must land in the copy exactly as given.
+
+# set_yaml_value FILE KEY VALUE: rewrite every `KEY: ...` line, keeping its indent.
+set_yaml_value() {
+  local file="$1" key="$2" value="$3" line indent out="$1.new"
+  : > "$out"
+  while IFS= read -r line || [ -n "$line" ]; do
+    indent="${line%%[![:space:]]*}"
+    if [[ "${line#"$indent"}" == "$key:"* ]]; then
+      line="$indent$key: $value"
+    fi
+    printf '%s\n' "$line" >> "$out"
+  done < "$file"
+  mv "$out" "$file"
+}
+
+# replace_literal FILE OLD NEW: replace the first occurrence of OLD on each line
+# with NEW, both taken literally.
+replace_literal() {
+  local file="$1" old="$2" new="$3" line before out="$1.new"
+  : > "$out"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" == *"$old"* ]]; then
+      before="${line%%"$old"*}"
+      line="$before$new${line#*"$old"}"
+    fi
+    printf '%s\n' "$line" >> "$out"
+  done < "$file"
+  mv "$out" "$file"
+}
+
+# Sourced by the tests for the two helpers above: stop before doing anything.
+if [ "${GRANITE_DOCLING_SMOKE_SOURCE_ONLY:-}" = 1 ]; then
+  # shellcheck disable=SC2317
+  return 0 2>/dev/null || exit 0
+fi
+
 MODEL="ibm-granite/granite-docling-v2-2b"
 IMAGE=""
 CACHE_DIR=""
@@ -67,6 +106,7 @@ PINNED="$(sed -n 's/^[[:space:]]*image:[[:space:]]*\([^[:space:]]*\)[[:space:]]*
 [ -n "$PINNED" ] || { echo "could not read the image from $COMPOSE_SRC" >&2; exit 2; }
 [ -n "$IMAGE" ] || IMAGE="$PINNED"
 case "$IMAGE" in
+  *[!A-Za-z0-9._/:@-]*) echo "--image has characters that are not valid in an image reference: $IMAGE" >&2; exit 2 ;;
   *@sha256:*) ;;
   *) echo "refusing an image that is not pinned by digest: $IMAGE" >&2; exit 2 ;;
 esac
@@ -88,12 +128,18 @@ trap cleanup EXIT
 # A private copy of the compose file: the pinned container name would collide
 # with a real node's, so it is replaced; the image is replaced when --image was
 # given; and the cache mount when --cache-dir was given. Nothing else changes.
-sed -e "s|^\([[:space:]]*container_name:\).*|\1 $CONTAINER|" \
-    -e "s|^\([[:space:]]*image:\).*|\1 $IMAGE|" "$COMPOSE_SRC" > "$COMPOSE"
+cp "$COMPOSE_SRC" "$COMPOSE"
+set_yaml_value "$COMPOSE" container_name "$CONTAINER"
+set_yaml_value "$COMPOSE" image "$IMAGE"
 if [ -n "$CACHE_DIR" ]; then
   mkdir -p "$CACHE_DIR"
   CACHE_ABS="$(cd "$CACHE_DIR" && pwd)"
-  sed -i.bak "s|~/citadel-cache/huggingface:|$CACHE_ABS:|" "$COMPOSE" && rm -f "$COMPOSE.bak"
+  nl=$'\n'
+  case "$CACHE_ABS" in
+    *:*|*\"*|*\'*|*"$nl"*) echo "--cache-dir may not contain ':', quotes or newlines (it becomes a compose volume source)" >&2; exit 2 ;;
+  esac
+  # shellcheck disable=SC2088 # the compose file contains a literal ~
+  replace_literal "$COMPOSE" "~/citadel-cache/huggingface:" "$CACHE_ABS:"
 fi
 
 echo "image:     $IMAGE"

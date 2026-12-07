@@ -362,3 +362,87 @@ func TestDocLangScanTag(t *testing.T) {
 		}
 	}
 }
+
+// parseWithin runs parseDocLang and fails the test if it has not returned in d.
+// A quadratic regression would otherwise hang the whole test binary for
+// minutes; this turns it into a prompt failure.
+func parseWithin(t *testing.T, in string, d time.Duration) docLangResult {
+	t.Helper()
+	done := make(chan docLangResult, 1)
+	go func() { done <- parseDocLang(in, docLangOptions{}) }()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(d):
+		t.Fatalf("parseDocLang on %d bytes still running after %v", len(in), d)
+		return docLangResult{}
+	}
+}
+
+func countNodes(n *dlNode) int {
+	c := 1
+	for _, ch := range n.children {
+		c += countNodes(ch)
+	}
+	return c
+}
+
+// The depth cap is what keeps the close-tag search short: a close tag walks the
+// open-element stack, so without the cap, many opens followed by many close
+// tags that match nothing is quadratic (100k opens x 800k closes). With the cap
+// the stack never exceeds maxDocLangDepth and this takes milliseconds.
+func TestDocLangDepthCapKeepsCloseTagSearchLinear(t *testing.T) {
+	in := strings.Repeat("<text>", 100_000) + strings.Repeat("</b>", 800_000)
+	if len(in) > MaxOutputBytes {
+		t.Fatalf("fixture is %d bytes, over the %d the adapter would ever pass in", len(in), MaxOutputBytes)
+	}
+	start := time.Now()
+	r := parseWithin(t, in, 2*time.Second)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %v", d)
+	}
+	if !r.malformed {
+		t.Error("dropped opens and stray closes must degrade the page as malformed")
+	}
+	if len(r.blocks) > MaxBlocks+1 {
+		t.Errorf("%d blocks", len(r.blocks))
+	}
+	// The same bound holds for the tree itself.
+	tree := buildDocLangTree(in, false)
+	depth := 0
+	for n := tree.root; len(n.children) > 0 && n.children[len(n.children)-1].name != ""; n = n.children[len(n.children)-1] {
+		depth++
+	}
+	if depth > maxDocLangDepth {
+		t.Errorf("tree depth %d exceeds the cap %d", depth, maxDocLangDepth)
+	}
+}
+
+// 600k void tokens fit in 3.6 MB, well past the node cap, so the cap (not the
+// input size) is what bounds the tree. The cap's value is pinned here as a
+// literal: raising it widens the per-page memory and work bound.
+func TestDocLangNodeCapIsReachableAndBoundsTheTree(t *testing.T) {
+	in := "<otsl>" + strings.Repeat("<fcel>", 600_000) + "</otsl>"
+	if len(in) > MaxOutputBytes {
+		t.Fatalf("fixture is %d bytes, over %d", len(in), MaxOutputBytes)
+	}
+	tree := buildDocLangTree(in, false)
+	if !tree.malformed {
+		t.Error("hitting the node cap must degrade the page as malformed")
+	}
+	if got := countNodes(tree.root); got > 200_000+2 { // root and the otsl element sit outside the count
+		t.Errorf("tree has %d nodes, want at most 200000 (the cap)", got)
+	}
+	if maxDocLangNodes != 200_000 {
+		t.Errorf("maxDocLangNodes = %d; changing the cap is a deliberate change to this test", maxDocLangNodes)
+	}
+	r := parseWithin(t, in, 2*time.Second)
+	if !r.malformed {
+		t.Error("parse result not malformed at the node cap")
+	}
+	// Text runs count toward the cap too.
+	tree = buildDocLangTree(strings.Repeat("</x>a", MaxOutputBytes/5), false)
+	if got := countNodes(tree.root); got > 200_000+1 {
+		t.Errorf("text-run tree has %d nodes", got)
+	}
+}

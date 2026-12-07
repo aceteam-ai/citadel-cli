@@ -148,3 +148,44 @@ func TestServiceStartModelSelectionForGraniteDocling(t *testing.T) {
 		}
 	}
 }
+
+// A well-formed repo id that is not one of the two sizes is refused before any
+// download starts, on the pull path and on the SERVICE_START persist path.
+func TestGraniteDoclingModelAllowlistPullAndPersist(t *testing.T) {
+	for _, bad := range []string{"someone/else-model", "ibm-granite/granite-docling-v2-2b-extra", "ibm-granite/granite-docling-v2-8b", "ibm-granite/granite-docling"} {
+		t.Run("pull/"+bad, func(t *testing.T) {
+			_, argvLog := graniteDoclingPullFixture(t)
+			_, err := (&ModelCachePullHandler{}).Execute(JobContext{}, makeJob(map[string]string{
+				"model_name": bad,
+				"engine":     "granite-docling",
+			}))
+			if !errors.Is(err, ErrModelNotAllowed) {
+				t.Fatalf("err = %v, want ErrModelNotAllowed", err)
+			}
+			if _, statErr := os.Stat(argvLog); statErr == nil {
+				t.Error("the downloader ran for a refused model")
+			}
+		})
+		t.Run("persist/"+bad, func(t *testing.T) {
+			h, dir := newModelTestHandler(t)
+			if err := os.WriteFile(filepath.Join(dir, "services", "granite-docling.yml"),
+				[]byte(services.ServiceMap["granite-docling"]), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			svc := manifestService{Name: "granite-docling", Type: "docker", ComposeFile: "services/granite-docling.yml"}
+			if _, _, err := h.persistServiceModel(JobContext{}, svc, bad); !errors.Is(err, ErrModelNotAllowed) {
+				t.Fatalf("err = %v, want ErrModelNotAllowed", err)
+			}
+			if _, present := compose.ReadEnvVar(filepath.Join(dir, "services", "granite-docling.env"), "GRANITE_DOCLING_MODEL"); present {
+				t.Error("a refused model was persisted")
+			}
+		})
+	}
+	// vllm keeps taking any valid repo id.
+	h, dir := newModelTestHandler(t)
+	svc := manifestService{Name: "vllm", Type: "docker", ComposeFile: "services/vllm.yml"}
+	if _, changed, err := h.persistServiceModel(JobContext{}, svc, "someone/else-model"); err != nil || !changed {
+		t.Errorf("vllm persist = (%v, %v)", changed, err)
+	}
+	_ = dir
+}

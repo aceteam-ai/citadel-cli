@@ -125,6 +125,40 @@ var vramEstimateMBByModel = map[string]map[string]int{
 	},
 }
 
+// modelAllowlistByEngine restricts the models an engine may be told to pull or
+// serve. An engine absent here takes any model its other validation accepts.
+// granite-docling is a document parser with two supported sizes: the adapter,
+// the VRAM estimates and the benchmark are written for those, and the engine
+// has no auth of its own, so a node is not told to pull or serve anything else.
+var modelAllowlistByEngine = map[string][]string{
+	"granite-docling": {GraniteDoclingModel2B, GraniteDoclingModel500M},
+}
+
+// AllowedModels returns the models engineName is restricted to, or nil when it
+// is not restricted.
+func AllowedModels(engineName string) []string {
+	out := modelAllowlistByEngine[engineName]
+	if out == nil {
+		return nil
+	}
+	return append([]string(nil), out...)
+}
+
+// ModelAllowed reports whether model may be pulled or served by engineName:
+// always true for an unrestricted engine, otherwise an exact match.
+func ModelAllowed(engineName, model string) bool {
+	list, restricted := modelAllowlistByEngine[engineName]
+	if !restricted {
+		return true
+	}
+	for _, m := range list {
+		if m == model {
+			return true
+		}
+	}
+	return false
+}
+
 // ModelVRAMEstimateMB returns the provisioning-budget estimate (MB) for engine
 // serving model, falling back to the engine-level estimate when the model has
 // no entry of its own, and 0 when the engine has none.

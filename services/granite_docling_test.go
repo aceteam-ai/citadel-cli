@@ -1,6 +1,9 @@
 package services
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -109,5 +112,40 @@ func TestGraniteDoclingIsCUDAOnlyAndHFHubLayout(t *testing.T) {
 	}
 	if c := EngineCacheDirs["granite-docling"]; c.Dir != HFHubCacheDirName || c.Family != CacheFamilyHFHub {
 		t.Errorf("cache = %+v, want the HF hub layout", c)
+	}
+}
+
+// The smoke script rewrites a private copy of the compose file with plain
+// string surgery. A cache directory or image containing sed metacharacters
+// (`|`, `&`, backslash) must land in the copy exactly as given.
+func TestSmokeScriptSubstitutionsAreLiteral(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	dir := t.TempDir()
+	compose := filepath.Join(dir, "c.yml")
+	src := "services:\n  granite-docling:\n    image: old/image:1\n    container_name: citadel-granite-docling\n" +
+		"    volumes:\n      - ~/citadel-cache/huggingface:/root/.cache/huggingface\n    # image: stays\n"
+	if err := os.WriteFile(compose, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nasty := `/data/a|b&c\1 d/$HOME/*`
+	script := `set -euo pipefail
+export GRANITE_DOCLING_SMOKE_SOURCE_ONLY=1
+. "$1"
+set_yaml_value "$2" container_name "$3"
+set_yaml_value "$2" image "$4"
+replace_literal "$2" "~/citadel-cache/huggingface:" "$5:"
+`
+	out, err := exec.Command(bash, "-c", script, "bash", "../scripts/granite-docling-smoke.sh", compose, "citadel-smoke-1", `reg|x&y/img:tag@sha256:`+strings.Repeat("a", 64), nasty).CombinedOutput()
+	if err != nil {
+		t.Fatalf("script helpers failed: %v\n%s", err, out)
+	}
+	got, _ := os.ReadFile(compose)
+	want := "services:\n  granite-docling:\n    image: reg|x&y/img:tag@sha256:" + strings.Repeat("a", 64) +
+		"\n    container_name: citadel-smoke-1\n    volumes:\n      - " + nasty + ":/root/.cache/huggingface\n    # image: stays\n"
+	if string(got) != want {
+		t.Errorf("compose copy =\n%s\nwant\n%s", got, want)
 	}
 }

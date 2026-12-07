@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/engine"
 	"github.com/aceteam-ai/citadel-cli/services"
@@ -25,6 +26,11 @@ const GraniteDoclingEngine = "granite-docling"
 // compose default.
 const GraniteDoclingMaxTokens = 4096
 
+// MaxLocationResolution bounds GraniteDoclingConfig.LocationResolution. Real
+// grids are a few hundred to a few thousand units; the cap keeps the box
+// arithmetic far from int64 overflow and rejects a nonsense config early.
+const MaxLocationResolution = 1 << 20
+
 // DefaultGraniteDoclingPrompt is the literal prompt the model cards give: the
 // page image plus `<doclang>`.
 const DefaultGraniteDoclingPrompt = "<doclang>"
@@ -34,14 +40,14 @@ type GraniteDoclingConfig struct {
 	// BaseURL is the engine's OpenAI-compatible root, e.g.
 	// http://127.0.0.1:8218. Default: the citadel-owned loopback host port.
 	BaseURL string
-	// Model is the served model id sent as "model": either
+	// Model is the served model id sent as "model": exactly one of
 	// engine.GraniteDoclingModel2B or engine.GraniteDoclingModel500M.
 	// Default: the registry's default model for granite-docling (the 2B).
 	Model string
 	// Prompt overrides DefaultGraniteDoclingPrompt.
 	Prompt string
 	// LocationResolution is the side of the grid <loc_N> tokens use; 0 means
-	// DefaultDocLangResolution.
+	// DefaultDocLangResolution, and it may not exceed MaxLocationResolution.
 	LocationResolution int
 	// HTTPClient is used for the call. Default: a client that refuses
 	// redirects. A supplied client is copied and the copy refuses redirects
@@ -94,8 +100,11 @@ func NewGraniteDocling(cfg GraniteDoclingConfig) (*GraniteDocling, error) {
 	if model == "" {
 		return nil, errors.New("docparse: no model for granite-docling")
 	}
-	if cfg.LocationResolution < 0 {
-		return nil, fmt.Errorf("docparse: negative location resolution %d", cfg.LocationResolution)
+	if !engine.ModelAllowed(GraniteDoclingEngine, model) {
+		return nil, fmt.Errorf("docparse: %q is not a granite-docling model (allowed: %s)", model, strings.Join(engine.AllowedModels(GraniteDoclingEngine), ", "))
+	}
+	if cfg.LocationResolution < 0 || cfg.LocationResolution > MaxLocationResolution {
+		return nil, fmt.Errorf("docparse: location resolution %d outside 0..%d", cfg.LocationResolution, MaxLocationResolution)
 	}
 	prompt := cfg.Prompt
 	if prompt == "" {

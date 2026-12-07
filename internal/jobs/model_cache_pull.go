@@ -15,6 +15,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/cacheindex"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	engineregistry "github.com/aceteam-ai/citadel-cli/internal/engine"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/services"
@@ -174,6 +175,12 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 		if !validModelCachePullPatterns(job.Payload) {
 			return nil, ErrUnsafeModelArgument
 		}
+	}
+	// Engines with a model allowlist (granite-docling: its two sizes) pull
+	// nothing else.
+	if !engineregistry.ModelAllowed(engine, modelName) {
+		return nil, fmt.Errorf("%w: %q is not a model %s serves (allowed: %s)",
+			ErrModelNotAllowed, modelName, engine, strings.Join(engineregistry.AllowedModels(engine), ", "))
 	}
 	if engine == "ollama" && !validModelArgument(modelName) {
 		return nil, ErrUnsafeModelArgument

@@ -167,3 +167,36 @@ func TestWithRoleIsSortedAndFiltered(t *testing.T) {
 		t.Errorf("unknown role should match nothing")
 	}
 }
+
+// Only granite-docling is restricted, and exactly to its two sizes.
+func TestModelAllowlist(t *testing.T) {
+	want := []string{GraniteDoclingModel2B, GraniteDoclingModel500M}
+	if got := AllowedModels("granite-docling"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("AllowedModels = %v, want %v", got, want)
+	}
+	AllowedModels("granite-docling")[0] = "mutated"
+	if got := AllowedModels("granite-docling"); got[0] != GraniteDoclingModel2B {
+		t.Error("AllowedModels returned the internal slice")
+	}
+	for _, m := range want {
+		if !ModelAllowed("granite-docling", m) {
+			t.Errorf("%s refused", m)
+		}
+	}
+	for _, m := range []string{"", "someone/else", GraniteDoclingModel2B + "x", "ibm-granite/granite-docling-v2"} {
+		if ModelAllowed("granite-docling", m) {
+			t.Errorf("%q allowed", m)
+		}
+	}
+	// Other engines are unrestricted here, whatever their model.
+	for _, name := range []string{"vllm", "unlimited-ocr", "unknown-engine"} {
+		if AllowedModels(name) != nil || !ModelAllowed(name, "any/model") {
+			t.Errorf("%s should be unrestricted", name)
+		}
+	}
+	for name := range modelAllowlistByEngine {
+		if _, ok := Default().Lookup(name); !ok {
+			t.Errorf("allowlist names unregistered engine %q", name)
+		}
+	}
+}

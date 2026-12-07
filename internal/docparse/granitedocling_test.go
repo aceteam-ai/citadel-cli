@@ -372,3 +372,32 @@ func TestSmokeScriptSendsTheAdapterDefaultMaxTokens(t *testing.T) {
 		t.Errorf("smoke script does not send the %s prompt", DefaultGraniteDoclingPrompt)
 	}
 }
+
+// LocationResolution is config, never model output, but it feeds int64 box
+// arithmetic: an absurd value is refused at construction.
+func TestNewGraniteDoclingBoundsLocationResolution(t *testing.T) {
+	for _, ok := range []int{0, 1, 500, 1000, MaxLocationResolution} {
+		if _, err := NewGraniteDocling(GraniteDoclingConfig{LocationResolution: ok}); err != nil {
+			t.Errorf("resolution %d refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []int{-1, MaxLocationResolution + 1, 1 << 40, int(^uint(0) >> 1)} {
+		if _, err := NewGraniteDocling(GraniteDoclingConfig{LocationResolution: bad}); err == nil {
+			t.Errorf("resolution %d accepted", bad)
+		}
+	}
+}
+
+// Only the two Granite Docling sizes may be configured.
+func TestNewGraniteDoclingModelAllowlist(t *testing.T) {
+	for _, m := range []string{"", engine.GraniteDoclingModel2B, engine.GraniteDoclingModel500M} {
+		if _, err := NewGraniteDocling(GraniteDoclingConfig{Model: m}); err != nil {
+			t.Errorf("model %q refused: %v", m, err)
+		}
+	}
+	for _, m := range []string{"someone/else-model", "ibm-granite/granite-docling-v2-2b-extra", "IBM-GRANITE/granite-docling-v2-2b"} {
+		if _, err := NewGraniteDocling(GraniteDoclingConfig{Model: m}); err == nil {
+			t.Errorf("model %q accepted", m)
+		}
+	}
+}
