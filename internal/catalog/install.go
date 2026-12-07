@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -145,14 +146,14 @@ func InstallFromManifest(manifest *ServiceManifest, composeSrcPath, servicesDir 
 	}
 
 	// 4. Check port conflicts.
-	var conflicts []int
+	var conflicts []PortSpec
 	for _, p := range manifest.Ports {
 		if CheckPortConflict(p.Host) {
-			conflicts = append(conflicts, p.Host)
+			conflicts = append(conflicts, PortSpec{Port: p.Host, Proto: portMappingProto(p.Protocol)})
 		}
 	}
 	if len(conflicts) > 0 {
-		return nil, fmt.Errorf("port conflict: port(s) %v already in use", conflicts)
+		return nil, portConflictError(conflicts, servicesDir)
 	}
 
 	// 4b/4c. Read the resolved compose once for the container-name collision
@@ -489,4 +490,37 @@ func writeEnvFile(path string, values map[string]string) error {
 	}
 	content := strings.Join(lines, "\n") + "\n"
 	return os.WriteFile(path, []byte(content), 0600)
+}
+
+// portConflictError renders the install-time host-port conflict error, naming the
+// container that holds each port when the runtime can attribute it
+// (aceteam-ai/citadel-cli#1782). Ownership is judged against the node's
+// installed-services manifest, so the module being installed -- which is not in
+// the manifest yet -- can never be reported as its own managed owner. The
+// protocol is kept so a UDP holder is not blamed for a TCP install (or the
+// reverse).
+func portConflictError(specs []PortSpec, servicesDir string) error {
+	var ports []int
+	seen := map[int]bool{}
+	for _, spec := range specs {
+		if spec.Port > 0 && !seen[spec.Port] {
+			seen[spec.Port] = true
+			ports = append(ports, spec.Port)
+		}
+	}
+	sort.Ints(ports)
+	msg := fmt.Sprintf("port conflict: port(s) %v already in use", ports)
+	if hint := PortConflictHintFor(specs, servicesDir, ""); hint != "" {
+		msg += "\n" + hint
+	}
+	return errors.New(msg)
+}
+
+// portMappingProto normalizes a catalog port mapping's protocol: anything that
+// is not explicitly udp is tcp, matching the engine's default.
+func portMappingProto(proto string) string {
+	if strings.EqualFold(strings.TrimSpace(proto), "udp") {
+		return "udp"
+	}
+	return "tcp"
 }
