@@ -28,6 +28,8 @@ func TestDetectClaudeForkSessionBindsNoSession(t *testing.T) {
 		{[]string{"claude", "--resume", threadFixture, "--fork-session=false"}, ""},
 		{[]string{"claude", "--resume", threadFixture, "--fork-session="}, ""},
 		{[]string{"node", "/pkg/@anthropic-ai/claude-code/cli.js", "--resume", threadFixture, "--fork-session"}, ""},
+		{[]string{"claude", "-r", threadFixture, "--session-id", other, "--fork-session"}, ""},
+		{[]string{"node", "/pkg/@anthropic-ai/claude-code/cli.js", "-r", threadFixture, "--fork-session"}, ""},
 		// Without the flag, binding is unchanged.
 		{[]string{"claude", "--resume", threadFixture}, threadFixture},
 		{[]string{"claude", "--resume=" + threadFixture}, threadFixture},
@@ -39,6 +41,43 @@ func TestDetectClaudeForkSessionBindsNoSession(t *testing.T) {
 		{[]string{"claude", "--resume", threadFixture, "--fork"}, threadFixture},
 		// Not a camelCase parser: this spelling is an unknown option, not the flag.
 		{[]string{"claude", "--resume", threadFixture, "--forkSession"}, threadFixture},
+	} {
+		t.Run(fmt.Sprint(tc.args), func(t *testing.T) {
+			h, id := Detect(tc.args)
+			if h != "claude" || id != tc.thread {
+				t.Fatalf("got %q/%q, want claude/%q", h, id, tc.thread)
+			}
+		})
+	}
+}
+
+// -r is the short form of --resume. Its value is optional, so a bare -r or one
+// followed by another option resumes nothing identifiable.
+func TestDetectClaudeShortResume(t *testing.T) {
+	const other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	for _, tc := range []struct {
+		args   []string
+		thread string
+	}{
+		{[]string{"claude", "-r", threadFixture}, threadFixture},
+		{[]string{"claude", "-r", threadFixture, "--continue"}, threadFixture},
+		{[]string{"claude", "--continue", "-r", threadFixture}, threadFixture},
+		{[]string{"node", "/pkg/@anthropic-ai/claude-code/cli.js", "-r", threadFixture}, threadFixture},
+		{[]string{"claude", "-r", threadFixture, "--session-id", other}, other},
+		{[]string{"claude", "--session-id", other, "-r", threadFixture}, threadFixture},
+		// No value, or another option in the value position: nothing to bind.
+		{[]string{"claude", "-r"}, ""},
+		{[]string{"claude", "-r", "--continue"}, ""},
+		{[]string{"claude", "-r", "--fork-session"}, ""},
+		{[]string{"claude", "-r", "--fork-session", threadFixture}, ""},
+		// A value that is not a session id is a search term.
+		{[]string{"claude", "-r", "planted-opaque-secret"}, ""},
+		// commander passes "=<id>" as the value of -r=<id>, which is not an id.
+		{[]string{"claude", "-r=" + threadFixture}, ""},
+		{[]string{"claude", "-r=" + threadFixture, "--fork-session"}, ""},
+		// Only the exact short name counts.
+		{[]string{"claude", "-R", threadFixture}, ""},
+		{[]string{"claude", "-rr", threadFixture}, ""},
 	} {
 		t.Run(fmt.Sprint(tc.args), func(t *testing.T) {
 			h, id := Detect(tc.args)
