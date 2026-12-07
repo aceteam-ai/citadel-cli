@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -54,9 +55,22 @@ type incarnation struct {
 	// IdleFloodGate holds the idle flood back until $HOME/idle-go exists, so a
 	// test decides when the supervisor is idle instead of racing the reply.
 	// The server keeps reading (and logging) what the client sends meanwhile.
-	IdleFloodGate bool     `json:"idleFloodGate,omitempty"`
-	Turns         [][]step `json:"turns,omitempty"`
+	IdleFloodGate bool `json:"idleFloodGate,omitempty"`
+	// FloodAfterInit: answer initialize, then flood requests and stop reading
+	// (so the flood arrives after initialize was written, while session/new is
+	// still to be sent).
+	FloodAfterInit bool `json:"floodAfterInit,omitempty"`
+	// IdleDeafFlood: after answering the first prompt, flood requests and stop
+	// reading stdin, without exiting and without noticing EOF.
+	IdleDeafFlood bool `json:"idleDeafFlood,omitempty"`
+	// LongSession makes session/new answer with a sessionId of this many bytes.
+	LongSession int      `json:"longSession,omitempty"`
+	Turns       [][]step `json:"turns,omitempty"`
 }
+
+// deaf stops the stdin reader after the line it is on: what the supervisor
+// writes next stays in the pipe.
+var deaf atomic.Bool
 
 type scenario struct {
 	// Incarnations[i] scripts the i+1th start of the server; the last one repeats.
@@ -162,6 +176,9 @@ func fakeMain() {
 			if json.Unmarshal(sc.Bytes(), &m) == nil {
 				in <- m
 			}
+			for deaf.Load() {
+				time.Sleep(10 * time.Millisecond)
+			}
 		}
 		close(in)
 	}()
@@ -190,6 +207,14 @@ func fakeMain() {
 	cancelled := false
 	turn := 0
 	reqSeq := 100
+	// deafFlood floods requests and then never reads again nor exits.
+	deafFlood := func() {
+		deaf.Store(true)
+		for i := 0; i < 5000; i++ {
+			sendRaw(fmt.Sprintf(`{"jsonrpc":"2.0","id":"%s%d","method":"fs/read_text_file","params":{}}`, strings.Repeat("k", 100), i))
+		}
+		select {}
+	}
 	flood := func(n int) {
 		for i := 0; i < n; i++ {
 			sendRaw(`{"jsonrpc":"2.0","method":"vendor/x","params":{}}`)
@@ -232,13 +257,20 @@ func fakeMain() {
 				pv = 1
 			}
 			reply(m["id"], map[string]any{"protocolVersion": pv, "agentCapabilities": map[string]any{}, "authMethods": []any{}})
+			if inc.FloodAfterInit {
+				deafFlood()
+			}
 		case "session/new":
 			record(logLine{Kind: "request", Method: "session/new"})
 			if inc.SessionNewError != 0 {
 				replyErr(m["id"], inc.SessionNewError, "sign in first", nil)
 				continue
 			}
-			reply(m["id"], map[string]any{"sessionId": "sess-1"})
+			sid := "sess-1"
+			if inc.LongSession > 0 {
+				sid = strings.Repeat("s", inc.LongSession)
+			}
+			reply(m["id"], map[string]any{"sessionId": sid})
 		case "session/cancel":
 			record(logLine{Kind: "notification", Method: "session/cancel"})
 			cancelled = true
@@ -353,6 +385,9 @@ func fakeMain() {
 			}
 			if !answered {
 				reply(m["id"], map[string]any{"stopReason": stop})
+			}
+			if inc.IdleDeafFlood && turn == 1 {
+				deafFlood()
 			}
 			if inc.IdleFlood > 0 && turn == 1 {
 				for inc.IdleFloodGate {

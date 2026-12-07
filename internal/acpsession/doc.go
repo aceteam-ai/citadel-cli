@@ -18,6 +18,7 @@
 // (see EnvNames). Nothing from a platform message, prompt or ACP stream reaches
 // the child's argv or environment.
 //
-// Slice 1 has no listener and no platform wiring: the platform session inbox,
-// heartbeat and channel integration are slice 2.
+// This package has no listener and no platform wiring (it imports no
+// networking); internal/lanesession connects a WorkSource and an EventSink to
+// the platform's session tools.
 package acpsession

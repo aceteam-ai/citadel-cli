@@ -427,3 +427,70 @@ func TestNotifyGivesUpOnAStuckWrite(t *testing.T) {
 		t.Fatal("Notify is stuck")
 	}
 }
+
+// stuckWriterClient returns a client whose writer is a pipe nobody reads,
+// already full, so any write blocks, plus the agent's side for feeding it lines.
+func stuckWriterClient(t *testing.T, o Options) (*Client, io.Writer, *atomic.Bool) {
+	t.Helper()
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { inW.Close(); inR.Close(); outR.Close(); outW.Close() })
+	chunk := make([]byte, 4096)
+	for {
+		_ = outW.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, err := outW.Write(chunk); err != nil {
+			break
+		}
+	}
+	_ = outW.SetWriteDeadline(time.Time{})
+	var aborted atomic.Bool
+	o.Abort = func() { aborted.Store(true); _ = outW.Close() }
+	c := New(inR, outW, o)
+	c.Start(context.Background())
+	return c, inW, &aborted
+}
+
+// The write deadlines are part of the contract: a reply to an agent request
+// waits up to 10s for the peer to read, a notification or bounded reply 2s.
+func TestWriteDeadlineDefaults(t *testing.T) {
+	c := New(strings.NewReader(""), io.Discard, Options{})
+	if c.replyTimeout != 10*time.Second || c.notifyTimeout != 2*time.Second {
+		t.Fatalf("defaults reply=%v notify=%v, want 10s and 2s", c.replyTimeout, c.notifyTimeout)
+	}
+}
+
+// A reply to an agent request that the peer will not read is abandoned at the
+// reply timeout and the writer aborted, rather than held for ever.
+func TestReplyToAnAgentRequestIsAbandonedAtTheReplyTimeout(t *testing.T) {
+	_, inW, aborted := stuckWriterClient(t, Options{Handler: &recHandler{}, ReplyTimeout: 250 * time.Millisecond})
+	start := time.Now()
+	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"echo"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the stuck reply to abort the writer", aborted.Load)
+	if took := time.Since(start); took < 200*time.Millisecond || took > 5*time.Second {
+		t.Fatalf("the reply was abandoned after %v, want about the 250ms reply timeout", took)
+	}
+}
+
+// The reader's own replies (an invalid id here) are bounded: a peer that stops
+// reading cannot hold the reader past the notify timeout, so the next message
+// is still handled.
+func TestBoundedReplyDoesNotHoldTheReaderOnAStuckPeer(t *testing.T) {
+	h := &recHandler{}
+	_, inW, aborted := stuckWriterClient(t, Options{Handler: h, NotifyTimeout: 250 * time.Millisecond})
+	lines := `{"jsonrpc":"2.0","id":{"a":1},"method":"echo"}` + "\n" + `{"jsonrpc":"2.0","method":"after"}` + "\n"
+	if _, err := io.WriteString(inW, lines); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the message after the stuck reply to be handled", func() bool { return len(h.notesCopy()) == 1 })
+	if !aborted.Load() {
+		t.Fatal("the stuck bounded reply did not abort the writer")
+	}
+}
