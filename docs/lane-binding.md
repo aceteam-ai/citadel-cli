@@ -109,3 +109,63 @@ The same user can also fill the 64 ticket seats for 60 seconds at a time and
 delay other lanes' binds. A per-peer seat cap would not add protection: any
 process running as that user can open more connections, so the limit is on the
 user, not on a peer identity.
+
+## Send is refused for Qwen Code lanes
+
+A Qwen Code lane binds and can be captured, but `lane_send` refuses it with
+`harness_send_unsupported` (a successful result with `status: rejected`, like
+every other send refusal). `ReadScreen` has no reviewed Qwen recognizer: the
+empty Qwen box always shows a placeholder, the busy guard looks for
+`esc to interrupt` where Qwen shows `esc to cancel`, and an input holding only
+whitespace during a turn reads as empty. Nothing is typed.
+
+The harness kind is never read from the job. `laneop.Service.HarnessKind`
+(production: `laneop.NewHarnessKindResolver`) identifies the attested
+`harness_pid` from the worker's own process table, and `sendableHarnesses`
+lists the kinds whose screens are reviewed (`codex`, `claude-code`). A process
+the node cannot positively identify as exactly one kind refuses with
+`harness_unverified`; nothing is ever allowed because it is not recognized as
+Qwen.
+
+Ordering: the pane and process-identity checks run first, so a dead or
+restarted harness is still a recorded `binding_mismatch`. The first kind check
+comes next, before preflight, the ledger `Reserve` and any buffer load, so a
+refusal there writes no record and the same offer can be sent once the refusal
+is lifted (at the node layer; the platform keeps its own per-offer receipt).
+The kind is read again right before the paste, because an `exec` keeps the pid
+and start time. That second refusal happens after the `Reserve`, so it is
+recorded as `rejected` and the same offer replays it.
+
+### Identification across harness self-updates
+
+Codex and Claude Code update themselves while their old process keeps
+running, so identification cannot depend on the install being unchanged. The
+resolver identifies a process in two ways:
+
+- A record of a positive identification: the pid, start time and boot id, the
+  kind, the executable's device and inode (read from `/proc/<pid>/exe`, which
+  still works after the file is deleted) and, for an interpreted entrypoint,
+  the script's device and inode. It is accepted only while the same
+  incarnation still shows that executable and script, so an `exec` into
+  another binary or script is a miss. The record is made at bind proof and at
+  the first send, kept in memory, and written to `lane-harness-kinds.json`
+  (mode 0600, bounded, pruned when the process is gone) next to the lane
+  ledger, so it survives a worker restart. A missing, damaged or unwritable
+  file is only a miss.
+- On a miss, the same pinned-install check run against both the startup pins
+  and the installs as they are now. This recovers a script replaced in place
+  (after the replace, the script path no longer names the file the process
+  loaded, so its inode cannot match the record) without a worker restart.
+
+Residuals, which refuse with `harness_unverified` rather than send:
+
+- A process never identified while its install was still pinned (no bind proof
+  and no send before the old version was removed), on a versioned install
+  whose old version is gone.
+- A versioned interpreted install whose old script is gone and whose launcher
+  no longer names it.
+- A record lost to a reboot, a deleted record file, or a process that was
+  bound before this record existed and has not sent since.
+
+Lifting the Qwen refusal needs live-capture fixtures and a recognizer in
+`screen.go`, then adding `qwen` to `sendableHarnesses`.

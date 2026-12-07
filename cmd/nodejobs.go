@@ -471,7 +471,7 @@ func newLaneRuntime(opts nodeJobHandlerOpts) (*laneop.Service, func() bool) {
 		return laneop.AttestedPlatform && laneop.Available(context.Background(), run)
 	})
 	service := &laneop.Service{Exec: run, Settle: laneop.DefaultSettle, Audit: opts.HandlerLog,
-		HarnessInTree: laneop.NewHarnessVerifier(), BoundProcess: laneop.NewBoundProcessRechecker(run),
+		HarnessInTree: laneop.NewHarnessVerifier(), HarnessKind: laneop.NewHarnessKindResolver(opts.PermissionsDir), BoundProcess: laneop.NewBoundProcessRechecker(run),
 		IncumbentDead: laneop.NewIncumbentDead()}
 	if ledger := laneop.NewLedger(opts.PermissionsDir); ledger != nil {
 		service.Ledger = ledger
@@ -522,7 +522,9 @@ func startNodeLaneBindSocket(ctx context.Context, opts nodeJobHandlerOpts) {
 	if !laneop.AttestedPlatform || opts.BindTickets == nil || opts.PermissionsDir == "" || opts.LaneExec != nil {
 		return
 	}
-	prove := laneop.NewBindProver(nativeLaneExec())
+	// A harness the prover pins is recorded, so the lane keeps sending after the
+	// harness updates itself.
+	prove := laneop.RecordBoundKinds(laneop.NewBindProver(nativeLaneExec()), opts.PermissionsDir)
 	go func() {
 		if err := laneop.ServeBindTickets(ctx, opts.PermissionsDir, opts.BindTickets, prove); err != nil && opts.HandlerLog != nil {
 			opts.HandlerLog("local lane bind socket unavailable: %v", err)

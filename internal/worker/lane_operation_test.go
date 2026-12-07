@@ -90,6 +90,9 @@ type laneEnv struct {
 	shell     bool
 	set       bool
 	available bool
+	// kind is what the node's own process check reports for the bound harness:
+	// empty means codex, "unidentified" means the check names nothing.
+	kind string
 }
 
 func newLaneHandler(t *testing.T, env *laneEnv, tmux *laneFakeTmux) *LaneOperationHandler {
@@ -115,6 +118,16 @@ func newLaneHandler(t *testing.T, env *laneEnv, tmux *laneFakeTmux) *LaneOperati
 					identity.HarnessPID == "1235" && identity.HarnessStart == "91234"
 			},
 			Sleep: func(context.Context, time.Duration) error { return nil },
+			// The node-side process check: tests choose what it reports.
+			HarnessKind: func(context.Context, laneop.BoundIdentity) string {
+				switch env.kind {
+				case "":
+					return "codex"
+				case "unidentified":
+					return ""
+				}
+				return env.kind
+			},
 		},
 		Available: func() bool { return env.available },
 	})
@@ -576,5 +589,93 @@ func TestLaneOperationVerifyFollowsLiveShellPermission(t *testing.T) {
 	result, err = h.Execute(context.Background(), verify(ticket), nil)
 	if result != nil || refusalOf(t, err) != jobs.ReasonShellDisabled {
 		t.Fatalf("verify revoked during recheck: result=%+v err=%v", result, err)
+	}
+}
+
+func TestLaneOperationSendRefusesQwenAndLeavesNoRecord(t *testing.T) {
+	env := &laneEnv{shell: true, set: true, available: true, kind: "qwen"}
+	tmux := &laneFakeTmux{}
+	h := newLaneHandler(t, env, tmux)
+	typed := func() bool {
+		for _, call := range tmux.calls {
+			if call[0] == "load-buffer" || call[0] == "paste-buffer" || call[0] == "send-keys" {
+				return true
+			}
+		}
+		return false
+	}
+	result, err := h.Execute(context.Background(), laneJob(sendPayload()), nil)
+	if err != nil || result == nil || result.Status != JobStatusSuccess {
+		t.Fatalf("a refused send must be a successful result: %+v %v", result, err)
+	}
+	if result.Output["status"] != laneop.StatusRejected || result.Output["reason"] != laneop.ReasonHarnessSendUnsupported || result.Output["offer_id"] != "offer-1" {
+		t.Fatalf("qwen send: %+v", result.Output)
+	}
+	if typed() || tmux.sent != 0 {
+		t.Fatalf("a qwen send typed: %v", tmux.calls)
+	}
+	// A caller cannot name a different harness to get past the check.
+	payload := sendPayload()
+	payload["harness"] = "codex"
+	result, _ = h.Execute(context.Background(), laneJob(payload), nil)
+	if result.Output["status"] != laneop.StatusRejected || result.Output["reason"] != "invalid_request" || typed() {
+		t.Fatalf("payload harness: %+v typed=%v", result.Output, typed())
+	}
+	// No ledger record was written: once the node's own check names codex the
+	// same offer is sent, not replayed as a refusal.
+	env.kind = "codex"
+	result, _ = h.Execute(context.Background(), laneJob(sendPayload()), nil)
+	if result.Output["status"] != laneop.StatusSubmitted || result.Output["replayed"] == true || tmux.sent != 1 {
+		t.Fatalf("a refusal left a ledger record: %+v sent=%d", result.Output, tmux.sent)
+	}
+}
+
+func TestLaneOperationQwenCaptureStillWorks(t *testing.T) {
+	env := &laneEnv{shell: true, set: true, available: true, kind: "qwen"}
+	tmux := &laneFakeTmux{}
+	h := newLaneHandler(t, env, tmux)
+	r, err := h.Execute(context.Background(), laneJob(capturePayload()), nil)
+	if err != nil || r.Status != JobStatusSuccess || r.Output["busy_evidence"] != "prompt_visible" {
+		t.Fatalf("qwen capture: %+v %v", r, err)
+	}
+}
+
+func TestLaneOperationSendRefusesUnidentifiedHarness(t *testing.T) {
+	env := &laneEnv{shell: true, set: true, available: true, kind: "unidentified"}
+	tmux := &laneFakeTmux{}
+	h := newLaneHandler(t, env, tmux)
+	result, err := h.Execute(context.Background(), laneJob(sendPayload()), nil)
+	if err != nil || result.Output["status"] != laneop.StatusRejected || result.Output["reason"] != laneop.ReasonHarnessUnverified || tmux.sent != 0 {
+		t.Fatalf("unidentified send: %+v %v sent=%d", result, err, tmux.sent)
+	}
+}
+
+func TestLaneOperationSendProceedsForReviewedHarnesses(t *testing.T) {
+	for _, kind := range []string{"codex", "claude-code"} {
+		env := &laneEnv{shell: true, set: true, available: true, kind: kind}
+		tmux := &laneFakeTmux{}
+		h := newLaneHandler(t, env, tmux)
+		result, err := h.Execute(context.Background(), laneJob(sendPayload()), nil)
+		if err != nil || result.Output["status"] != laneop.StatusSubmitted || tmux.sent != 1 {
+			t.Fatalf("%s send: %+v %v sent=%d", kind, result, err, tmux.sent)
+		}
+	}
+}
+
+// The kind check follows the pane and identity checks, so a restarted harness
+// is still a recorded binding_mismatch, not an unrecorded harness_unverified.
+func TestLaneOperationSendBindingMismatchOutranksUnidentifiedHarness(t *testing.T) {
+	env := &laneEnv{shell: true, set: true, available: true, kind: "unidentified"}
+	tmux := &laneFakeTmux{}
+	h := newLaneHandler(t, env, tmux)
+	payload := sendPayload()
+	payload["harness_start"] = "99999"
+	first, err := h.Execute(context.Background(), laneJob(payload), nil)
+	if err != nil || first.Output["status"] != laneop.StatusRejected || first.Output["reason"] != "binding_mismatch" {
+		t.Fatalf("restarted harness: %+v %v", first, err)
+	}
+	again, _ := h.Execute(context.Background(), laneJob(payload), nil)
+	if again.Output["replayed"] != true || again.Output["reason"] != "binding_mismatch" {
+		t.Fatalf("the mismatch was not recorded: %+v", again.Output)
 	}
 }

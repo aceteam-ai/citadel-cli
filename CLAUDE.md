@@ -1249,6 +1249,15 @@ node-attested tmux server and harness identity, which
 `laneop.NewBoundProcessRechecker` re-reads before capture and around every
 send mutation.
 
+`laneop.Service.sendRefusal` owns which bound harness a send may reach (#2323): the kind comes from
+`Service.HarnessKind` (`laneop.NewHarnessKindResolver`, the node's own process table, never the payload), and
+only `sendableHarnesses` kinds proceed. Qwen refuses `harness_send_unsupported` and a process the node cannot
+positively identify refuses `harness_unverified`. The first check runs after the pane and identity checks and
+before preflight and the ledger `Reserve`, so it writes no record; the recheck before the paste is recorded.
+Capture is unaffected. `kindResolver` keeps a record per process incarnation (executable and script inode,
+persisted next to the ledger) and re-pins the installs on a miss, so a harness that updates itself keeps
+sending. See `docs/lane-binding.md`.
+
 Local lane binding (#2191): `laneop.ServeBindTickets` owns the private
 same-user socket, `newBindProver` (via `NewBindProver`) owns the process, pane
 and label proof, and `laneop.BindTickets.Consume` owns single use plus the
