@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -837,5 +838,90 @@ func TestOpenStoreReportsWALOnARealFile(t *testing.T) {
 	var mode string
 	if err := store.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
 		t.Fatalf("journal_mode = %q, %v", mode, err)
+	}
+}
+
+// The store serialises this process's writers on one connection; that is the
+// property that keeps concurrent served calls from failing each other with
+// SQLITE_BUSY.
+func TestOpenStoreUsesOneConnection(t *testing.T) {
+	store, err := OpenStore(tempDBPath(t))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+	if got := store.db.Stats().MaxOpenConnections; got != 1 {
+		t.Fatalf("MaxOpenConnections = %d, want 1", got)
+	}
+}
+
+func rowExists(t *testing.T, store *Store, jobID string) bool {
+	t.Helper()
+	var n int
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM job_usage WHERE job_id = ?", jobID).Scan(&n); err != nil {
+		t.Fatalf("count %q: %v", jobID, err)
+	}
+	return n > 0
+}
+
+// Pruning deletes only synced rows older than the cutoff: an unsynced record is
+// still in the outbox, a held reservation may belong to a live call, and a
+// recent synced row stays inspectable.
+func TestPruneSyncedBefore(t *testing.T) {
+	store, err := OpenStore(tempDBPath(t))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-31 * 24 * time.Hour)
+	cutoff := now.Add(-30 * 24 * time.Hour)
+
+	insert := func(jobID string, completed time.Time) {
+		t.Helper()
+		if err := store.Insert(UsageRecord{
+			JobID: jobID, JobType: "test", Status: "success",
+			StartedAt: completed, CompletedAt: completed, NodeID: "node1",
+		}); err != nil {
+			t.Fatalf("insert %s: %v", jobID, err)
+		}
+	}
+	insert("old-synced", old)
+	insert("recent-synced", now)
+	insert("old-unsynced", old)
+	if _, err := store.Reserve(UsageRecord{
+		JobID: "old-held", JobType: "test", Status: "pending",
+		StartedAt: old, CompletedAt: old, NodeID: "node1",
+	}); err != nil {
+		t.Fatalf("reserve held: %v", err)
+	}
+
+	ids := func(jobID string) int64 {
+		t.Helper()
+		var id int64
+		if err := store.db.QueryRow("SELECT id FROM job_usage WHERE job_id = ?", jobID).Scan(&id); err != nil {
+			t.Fatalf("id %s: %v", jobID, err)
+		}
+		return id
+	}
+	if err := store.MarkSynced([]int64{ids("old-synced"), ids("recent-synced")}); err != nil {
+		t.Fatalf("MarkSynced: %v", err)
+	}
+
+	n, err := store.PruneSyncedBefore(context.Background(), cutoff)
+	if err != nil {
+		t.Fatalf("PruneSyncedBefore: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("pruned %d rows, want 1", n)
+	}
+	if rowExists(t, store, "old-synced") {
+		t.Error("an old synced row survived pruning")
+	}
+	for _, keep := range []string{"recent-synced", "old-unsynced", "old-held"} {
+		if !rowExists(t, store, keep) {
+			t.Errorf("%s was pruned but must survive", keep)
+		}
 	}
 }

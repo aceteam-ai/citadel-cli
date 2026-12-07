@@ -22,6 +22,7 @@ import (
 type fakeMeter struct {
 	mu       sync.Mutex
 	beginErr error
+	nilSpan  bool
 	calls    []MeshChatCall
 	results  []MeshChatResult
 }
@@ -31,6 +32,9 @@ func (f *fakeMeter) Begin(_ context.Context, c MeshChatCall) (MeshChatSpan, erro
 	defer f.mu.Unlock()
 	if f.beginErr != nil {
 		return nil, f.beginErr
+	}
+	if f.nilSpan {
+		return nil, nil
 	}
 	f.calls = append(f.calls, c)
 	return fakeSpan{f}, nil
@@ -549,5 +553,57 @@ func TestMeshChat_HandlerDeadlineEndsAStuckCallAndFinalizesItsRecord(t *testing.
 func TestMeshChatHandlerDeadlineIsBounded(t *testing.T) {
 	if MeshChatHandlerDeadline <= 0 || MeshChatHandlerDeadline > 12*time.Minute {
 		t.Fatalf("MeshChatHandlerDeadline = %v", MeshChatHandlerDeadline)
+	}
+}
+
+func TestMeshChatModelLengthBoundValue(t *testing.T) {
+	if maxMeshChatModelLen != 256 {
+		t.Fatalf("maxMeshChatModelLen = %d, want 256", maxMeshChatModelLen)
+	}
+}
+
+// A meter that returns (nil, nil) violates the Begin contract; the handler must
+// still refuse the call rather than serve it with no span to end.
+func TestMeshChat_NilSpanWithNoErrorDoesNotServe(t *testing.T) {
+	meter := &fakeMeter{nilSpan: true}
+	gw, hits := meteredGateway(t, jsonEngine(""), meter)
+	rec := httptest.NewRecorder()
+	gw.BuildHandler().ServeHTTP(rec, peerChat(chatBody))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503 for a nil span", rec.Code)
+	}
+	if got := atomic.LoadInt32(hits); got != 0 {
+		t.Fatalf("engine was contacted %d time(s) with no reservation", got)
+	}
+}
+
+// The installed-model lister is memoized per metered call: the admission
+// pre-check and the swap resolution must see one answer, not two.
+func TestMeshChat_InstalledListerIsConsultedOncePerMeteredCall(t *testing.T) {
+	engine := httptest.NewServer(jsonEngine(`,"usage":{"prompt_tokens":1,"completion_tokens":1}`))
+	t.Cleanup(engine.Close)
+	port := portOf(t, engine)
+
+	var consulted int32
+	installed := func() []ChatUpstream {
+		atomic.AddInt32(&consulted, 1)
+		return []ChatUpstream{{Engine: "vllm", Port: port, Models: []string{"cold"}}}
+	}
+	swapper := &fakeModelSwapper{outcome: SwapOutcome{Ready: true}}
+	gw := newChatGatewayWithFallback(func() []ChatUpstream { return nil }, installed, swapper)
+	gw.SetMeshResolver(&borrowAuthResolver{id: sameOwnerID()})
+	meter := &fakeMeter{}
+	gw.SetMeshChatMeter(meter)
+
+	rec := httptest.NewRecorder()
+	gw.BuildHandler().ServeHTTP(rec, peerChat(`{"model":"cold","messages":[]}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if got := atomic.LoadInt32(&consulted); got != 1 {
+		t.Fatalf("installed lister consulted %d times for one metered call, want 1", got)
+	}
+	if len(meter.calls) != 1 || len(meter.results) != 1 {
+		t.Fatalf("want one reservation and result, got %d/%d", len(meter.calls), len(meter.results))
 	}
 }

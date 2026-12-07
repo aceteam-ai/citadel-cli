@@ -253,3 +253,16 @@ func TestEveryChatGatewayWiresTheMeshChatMeter(t *testing.T) {
 		t.Fatalf("expected the work and serve gateways, found %d chat-routing site(s)", sites)
 	}
 }
+
+// serve.go opens the usage store itself, so it must also start the sweeper that
+// releases reservations a dead process left behind. work.go has the same wiring;
+// this pins the standalone gateway path.
+func TestServeWiresTheHeldMeshChatSweeper(t *testing.T) {
+	src, err := os.ReadFile("serve.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "startHeldMeshChatSweeper(ctx, store, heldMeshChatBound, heldMeshChatSweepInterval)") {
+		t.Error("serve.go opens the usage store but does not start the held mesh chat sweeper")
+	}
+}
