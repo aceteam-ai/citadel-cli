@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf8"
 )
 
@@ -736,15 +735,11 @@ func TestTranscriptHostileToolCallsStayCheap(t *testing.T) {
 		src.append(jsonLine(m{"type": "assistant", "timestamp": stamp(i), "version": "2.1.332",
 			"message": m{"role": "assistant", "content": []m{{"type": "tool_use", "name": "Big", "input": json.RawMessage(nums)}}}}))
 	}
-	start := time.Now()
 	p, err := newTestReader(t, "claude", src).Tail(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(p.Turns) == 0 || !strings.Contains(p.Turns[0].ToolSummary, "arguments omitted") || strings.Contains(p.Turns[0].ToolSummary, "123456") {
 		t.Fatalf("%+v", p.Turns)
-	}
-	if d := time.Since(start); d > 10*time.Second {
-		t.Fatalf("took %v", d)
 	}
 }

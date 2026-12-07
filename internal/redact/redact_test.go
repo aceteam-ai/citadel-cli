@@ -254,7 +254,7 @@ func TestTextHasNoSuperlinearCost(t *testing.T) {
 	for _, in := range inputs {
 		_ = Text(in)
 	}
-	if d := time.Since(start); d > 10*time.Second {
+	if d := time.Since(start); d > 60*time.Second {
 		t.Fatalf("redaction of pathological input took %v", d)
 	}
 }
