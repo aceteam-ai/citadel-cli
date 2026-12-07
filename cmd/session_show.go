@@ -38,7 +38,7 @@ func openNativeTranscript(harness, id string) (*sessiontranscript.Reader, func()
 // session id is whatever the lane inventory attributed to that pane. The
 // inventory takes it from the pane's open transcript descriptors or, when the
 // harness holds none open, from the harness process arguments (a resume or
-// session-id flag; for opencode, --session). Either way it is the invoking
+// session-id flag; for opencode and pi, --session). Either way it is the invoking
 // user's own process, and sessiontranscript.OpenSession (or OpenOpencode, for
 // the one opencode database) confines it to that user's session files by exact
 // id, so a name cannot select an arbitrary file.
@@ -85,7 +85,7 @@ func newSessionShowCommand(selected *string, open transcriptOpener, inventory fu
 	var before, after string
 	command := &cobra.Command{
 		Use:   "show <lane>",
-		Short: "Show the last turns of a lane's Claude Code, Codex, Qwen Code or opencode conversation without ssh",
+		Short: "Show the last turns of a lane's Claude Code, Codex, Qwen Code, opencode or pi conversation without ssh",
 		Long: "Reads the bound lane's own transcript on this node, newest 50 turns at most, redacted and size capped.\n" +
 			"Use --before with the cursor from a page to go further back, and --after with newer_cursor to follow new turns.",
 		Args: cobra.ExactArgs(1), SilenceErrors: true, SilenceUsage: true,
