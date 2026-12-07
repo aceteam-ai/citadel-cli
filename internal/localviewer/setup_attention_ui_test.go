@@ -56,10 +56,20 @@ func TestSetupHeaderPointsAtPostureFailure(t *testing.T) {
   row._button.focus = () => { focused++; };
   row.scrollIntoView = () => { scrolled++; };
   assert.equal(element("status-action").hidden,false);
+  await element("network-details").onclick();
+  assert.equal(element("details-view").hidden,false);
+  assert.equal(element("home-view").hidden,true);
   await element("status-action").onclick();
-  assert.equal(element("details-view").hidden,true,"the header must not open the Checks list for a posture save");
+  assert.equal(element("details-view").hidden,true,"the header action must leave details-view even when the user is on it");
+  assert.equal(element("home-view").hidden,false,"the header action must return to home-view");
   assert.equal(scrolled,1,"the header must point at the row that carries the failure");
   assert.equal(focused,1,"the header must point at its Try again action");
+  state.checks=[{what:"Network",status:"FAIL",message:"The browser proxy is unreachable."}];
+  await timers.get(5000)();
+  assert.equal(element("status-title").textContent,"Needs attention");
+  await element("status-action").onclick();
+  assert.equal(element("details-view").hidden,false,"a failed doctor check still opens the Checks list");
+  assert.equal(element("home-view").hidden,true);
 })().catch(e=>{console.error(e);process.exitCode=1});`
 	if out, err := runNodeFixture(t, node, script); err != nil {
 		t.Fatalf("setup header attention: %v\n%s", err, out)

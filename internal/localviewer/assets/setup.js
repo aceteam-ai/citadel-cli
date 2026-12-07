@@ -140,6 +140,8 @@
   // attention row that carries it and its Try again action.
   function showPostureAttention() {
     if (!postureRow) return showDetails($("checks"));
+    $("details-view").hidden = true;
+    $("home-view").hidden = false;
     if (postureRow.scrollIntoView) postureRow.scrollIntoView({ block: "start" });
     postureRow._button?.focus({ preventScroll: true });
   }
