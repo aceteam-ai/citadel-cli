@@ -485,6 +485,36 @@ func TestRecordLlamaCppCacheIndexEntry_UsesStoreOpenAtWrite(t *testing.T) {
 		}
 	})
 
+	t.Run("reset during failed fetch writes nothing", func(t *testing.T) {
+		stale, _ := setup(t)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "new.gguf"), []byte("n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := stale.Upsert(cacheindex.Entry{
+			CacheDir: services.LlamaCppCacheDirName,
+			Family:   services.CacheFamilyGGUFDir,
+			Model:    "org/repo",
+			Engine:   "llamacpp",
+			Files:    []string{"stale-only.gguf"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		cacheIndexFn = func() *cacheindex.Store { return stale }
+		hfRepoTreeFn = func(context.Context, string) ([]hfTreeEntry, error) {
+			cacheIndexFn = func() *cacheindex.Store { return nil }
+			return nil, errors.New("network unavailable")
+		}
+
+		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+
+		e, ok := stale.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo")
+		if !ok || len(e.Files) != 1 || e.Files[0] != "stale-only.gguf" {
+			t.Fatalf("stale store was updated after a mid-fetch reset on the fallback path: %+v (ok=%v)", e, ok)
+		}
+	})
+
 	t.Run("fallback reads and writes through the store open after the fetch", func(t *testing.T) {
 		stale, fresh := setup(t)
 		dir := t.TempDir()
