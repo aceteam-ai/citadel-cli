@@ -20,3 +20,11 @@ func trustedOwner(info os.FileInfo) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	return ok && (st.Uid == uint32(os.Geteuid()) || st.Uid == 0)
 }
+
+// userOwner reports whether the file is owned by this user exactly, not by root
+// and not by anyone else. The startup sweep only removes what this user's own
+// processes created.
+func userOwner(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == uint32(os.Geteuid())
+}
