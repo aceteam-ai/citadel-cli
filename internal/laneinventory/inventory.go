@@ -144,10 +144,31 @@ var uuid = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-
 var gitHead = regexp.MustCompile(`^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
 var nativeClaudeVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-z0-9.-]+)?$`)
 
+// opencodeSession is opencode's SessionID: "ses_" and a mixed case identifier.
+// It is not a UUID and is never case folded.
+var opencodeSession = regexp.MustCompile(`^ses_[0-9A-Za-z]{16,40}$`)
+
 // TranscriptHarness reports whether a lane of this harness can have its
-// conversation read from a local transcript file.
+// conversation read from a local transcript: a file for most harnesses, a
+// SQLite database for opencode.
 func TranscriptHarness(harness string) bool {
-	return harness == "claude" || harness == "codex" || harness == "qwen"
+	return harness == "claude" || harness == "codex" || harness == "qwen" || harness == "opencode"
+}
+
+// NormalizeThreadID returns the canonical form of a harness thread id, or ""
+// when it is not a well formed id for that harness. UUID harnesses fold to
+// lower case. An opencode id is case sensitive and is returned as it is.
+func NormalizeThreadID(harness, id string) string {
+	if harness == "opencode" {
+		if opencodeSession.MatchString(id) {
+			return id
+		}
+		return ""
+	}
+	if uuid.MatchString(id) {
+		return strings.ToLower(id)
+	}
+	return ""
 }
 
 // Detect recognizes the invoked program, not arbitrary prose mentioning one.
@@ -174,8 +195,13 @@ func Detect(argv []string) (string, string) {
 		if strings.Contains(filepath.ToSlash(argv[index]), "/@qwen-code/qwen-code/") && base == "cli" {
 			base = "qwen"
 		}
+		// The npm package's launcher is a node script named opencode. Any
+		// other node script that happens to share the name is not the harness.
+		if base == "opencode" && !strings.Contains(filepath.ToSlash(argv[index]), "/opencode-ai/") {
+			base = "other"
+		}
 	}
-	if base != "codex" && base != "claude" && base != "qwen" && base != "ace" {
+	if base != "codex" && base != "claude" && base != "qwen" && base != "opencode" && base != "ace" {
 		return "other", ""
 	}
 	thread := ""
@@ -204,6 +230,25 @@ func Detect(argv []string) (string, string) {
 					thread = value
 				}
 				if !hasValue && i+1 < len(argv) && uuid.MatchString(argv[i+1]) {
+					thread = argv[i+1]
+				}
+			}
+		}
+		if base == "opencode" {
+			// --session/-s names the session to open. --fork continues into a NEW
+			// session, so the id on argv is the parent and nothing is bound. The
+			// option parser (yargs) is case sensitive and has no camelCase form
+			// of these names. --continue, which opens the newest session, names
+			// no id and binds nothing.
+			name, value, hasValue := strings.Cut(arg, "=")
+			if name == "--fork" || name == "--no-fork" {
+				forked = true
+			}
+			if name == "--session" || name == "-s" {
+				if hasValue && opencodeSession.MatchString(value) {
+					thread = value
+				}
+				if !hasValue && i+1 < len(argv) && opencodeSession.MatchString(argv[i+1]) {
 					thread = argv[i+1]
 				}
 			}
@@ -259,14 +304,22 @@ func qwenOptionName(arg string) string {
 func argvSecrets(argv []string) []string {
 	var result []string
 	for i, arg := range argv {
-		if key, value, ok := strings.Cut(arg, "="); ok && redact.IsSensitiveName(key) && key != "--session-id" && value != "" {
+		if key, value, ok := strings.Cut(arg, "="); ok && redact.IsSensitiveName(key) && key != "--session-id" && !opencodeSessionArg(key, value) && value != "" {
 			result = append(result, value)
 		}
-		if strings.HasPrefix(arg, "-") && redact.IsSensitiveName(arg) && arg != "--session-id" && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") {
+		if strings.HasPrefix(arg, "-") && redact.IsSensitiveName(arg) && arg != "--session-id" && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") && !opencodeSessionArg(arg, argv[i+1]) {
 			result = append(result, argv[i+1])
 		}
 	}
 	return result
+}
+
+// opencodeSessionArg reports whether an option and value are opencode's session
+// flag holding an exact session id. Like --session-id, that value is an
+// identifier the inventory reports, not a credential; any other value after
+// --session is still scrubbed.
+func opencodeSessionArg(option, value string) bool {
+	return (option == "--session" || option == "-s") && opencodeSession.MatchString(value)
 }
 
 func clean(text string, secrets []string) string {
@@ -440,29 +493,31 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 			} else if harnessTree[observed.Parent] && (harness == "other" || harness == p.Harness) {
 				harnessTree[pid] = true
 			}
-			supported := p.Harness == "claude" || p.Harness == "codex" || p.Harness == "qwen"
+			supported := TranscriptHarness(p.Harness)
 			if harnessTree[pid] && supported && harness == p.Harness && thread != "" {
-				pidThreads[pid] = strings.ToLower(thread)
+				pidThreads[pid] = NormalizeThreadID(p.Harness, thread)
 			}
 			// A harness process nested under the first one is read for its own
 			// session too, even when the first named its session on argv, so a
 			// job bound to the nested process is not handed the outer one.
 			nested := pid != rootHarness && pidThreads[pid] == ""
-			if d.ThreadID != nil && (p.ThreadID == "" || nested) && harnessTree[pid] && supported {
+			// opencode holds one database for every session, so its descriptors
+			// name no session: only argv does.
+			if d.ThreadID != nil && (p.ThreadID == "" || nested) && harnessTree[pid] && supported && p.Harness != "opencode" {
 				fdProcesses++
 				if fdProcesses > maxThreadProcesses {
 					fdFailed = true
 					r.Truncated = true
 				} else {
 					id, err := d.ThreadID(ctx, observed, p.Harness)
-					if err != nil || (id != "" && !uuid.MatchString(id)) {
+					if err != nil || (id != "" && NormalizeThreadID(p.Harness, id) == "") {
 						if p.ThreadID == "" {
 							fdFailed = true
 						}
 					} else if id != "" {
-						pidThreads[pid] = strings.ToLower(id)
+						pidThreads[pid] = NormalizeThreadID(p.Harness, id)
 						if p.ThreadID == "" {
-							fdThreads[strings.ToLower(id)] = true
+							fdThreads[NormalizeThreadID(p.Harness, id)] = true
 						}
 					}
 				}
@@ -521,7 +576,7 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 		summarized := 0
 		for i := range r.Panes {
 			p := &r.Panes[i]
-			if !TranscriptHarness(p.Harness) || !uuid.MatchString(p.ThreadID) {
+			if !TranscriptHarness(p.Harness) || NormalizeThreadID(p.Harness, p.ThreadID) == "" {
 				continue
 			}
 			if ctx.Err() != nil {
@@ -533,7 +588,7 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 				continue
 			}
 			summarized++
-			info, err := d.Transcript(ctx, p.Harness, strings.ToLower(p.ThreadID))
+			info, err := d.Transcript(ctx, p.Harness, NormalizeThreadID(p.Harness, p.ThreadID))
 			if err != nil {
 				p.Transcript = &Transcript{}
 				continue
@@ -615,10 +670,10 @@ func Encode(r Report) ([]byte, error) {
 		p.Command = clean(p.Command, nil)
 		p.Cwd = clean(p.Cwd, nil)
 		p.DeclaredSession = clean(p.DeclaredSession, nil)
-		if p.Harness != "codex" && p.Harness != "claude" && p.Harness != "qwen" && p.Harness != "ace" {
+		if p.Harness != "codex" && p.Harness != "claude" && p.Harness != "qwen" && p.Harness != "opencode" && p.Harness != "ace" {
 			p.Harness = "other"
 		}
-		if !uuid.MatchString(p.ThreadID) {
+		if NormalizeThreadID(p.Harness, p.ThreadID) == "" {
 			p.ThreadID = ""
 		}
 		p.Transcript = cleanTranscript(p.Harness, p.ThreadID, p.Transcript)

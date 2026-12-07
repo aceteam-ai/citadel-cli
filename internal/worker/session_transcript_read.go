@@ -18,7 +18,7 @@ import (
 const JobTypeSessionTranscriptRead = "SESSION_TRANSCRIPT_READ"
 
 // ErrSessionUnbound is what a SessionTranscriptConfig.Resolve returns when the
-// node observes no Claude Code, Codex or Qwen Code session for the bound pane.
+// node observes no Claude Code, Codex, Qwen Code or opencode session for the bound pane.
 var ErrSessionUnbound = errors.New("no harness session is observed for the bound pane")
 
 // LaneBinding rechecks a lane job's binding against the live node. The
@@ -111,7 +111,9 @@ var transcriptSelectorKeys = map[string]bool{
 	"id": true, "dir": true, "root": true,
 }
 
-var transcriptCursorPattern = regexp.MustCompile(`^t1\.[0-9]{1,19}\.[ls]\.[0-9a-f]{8}$`)
+// A cursor is a file offset (t1) or, for opencode's database, a row position:
+// creation time and row id (o1). Both end in a checksum the reader verifies.
+var transcriptCursorPattern = regexp.MustCompile(`^(t1\.[0-9]{1,19}\.[ls]|o1\.[0-9]{1,19}\.[A-Za-z0-9_~-]{1,128})\.[0-9a-f]{8}$`)
 
 // JobReadBudget is the file bytes one remote read may touch, a quarter of the
 // local command's. A first page also reads at most the reader's 4 MiB summary

@@ -107,7 +107,9 @@ func readThreadFDs(ctx context.Context, procRoot, home string, pid int32, harnes
 // nativeThreadID shares the before/after UID and process-birth check used by
 // argv observation. A replaced process cannot inherit descriptor metadata.
 func nativeThreadID(ctx context.Context, uid int32, expected Process, home, procRoot, harness string, identity func(context.Context) ([]int32, int64, error)) (string, error) {
-	if !TranscriptHarness(harness) {
+	// opencode keeps every session in one database, so its descriptors name no
+	// session; only its argv does.
+	if !TranscriptHarness(harness) || harness == "opencode" {
 		return "", nil
 	}
 	ids, err := nativeArgv(ctx, uid, expected, identity, func(ctx context.Context) ([]string, error) {

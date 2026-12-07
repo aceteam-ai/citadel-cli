@@ -16,8 +16,10 @@ var sessionUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 type Reader struct {
 	harness, id string
 	src         Source
-	ad          *adapter
-	readBudget  int64
+	// db is the backend of an opencode reader; src is nil then.
+	db         *OpencodeDB
+	ad         *adapter
+	readBudget int64
 	// turnCap and pageCap are the per call page caps. They start at the
 	// package maxima and SetLimits can only lower them.
 	turnCap, pageCap int
@@ -35,6 +37,10 @@ func NewReader(harness, id string, src Source) (*Reader, error) {
 	ad, err := adapterFor(harness)
 	if err != nil {
 		return nil, err
+	}
+	if ad.parse == nil {
+		// A database harness has no line parser; NewDBReader opens it.
+		return nil, ErrHarness
 	}
 	id = strings.ToLower(id)
 	if !sessionUUID.MatchString(id) || src == nil {
@@ -255,6 +261,9 @@ func (r *Reader) Tail(ctx context.Context) (Page, error) { return r.Before(ctx, 
 // Before returns the page that ends where cursor starts. An empty cursor
 // means the end of the file.
 func (r *Reader) Before(ctx context.Context, cur string) (Page, error) {
+	if r.db != nil {
+		return r.dbBefore(ctx, cur)
+	}
 	page := r.newPage()
 	r.checkHead()
 	size, err := r.src.Size()
@@ -396,6 +405,9 @@ func (r *Reader) applyHead(p *Page) {
 // cursor comes from Page.Newer or an earlier After page. A final line without
 // its newline is left for a later call.
 func (r *Reader) After(ctx context.Context, cur string) (Page, error) {
+	if r.db != nil {
+		return r.dbAfter(ctx, cur)
+	}
 	page := r.newPage()
 	r.checkHead()
 	c, err := decodeCursor(r.harness, r.id, cur)
@@ -513,6 +525,9 @@ scan:
 // Summary builds the index entry from a bounded window at the tail. Turns is
 // exact only when the whole file fit in the window.
 func (r *Reader) Summary(ctx context.Context) (Index, error) {
+	if r.db != nil {
+		return r.dbSummary(ctx)
+	}
 	idx := Index{Harness: r.harness, SessionID: r.id, AdapterVersion: r.ad.tag}
 	r.checkHead()
 	size, err := r.src.Size()

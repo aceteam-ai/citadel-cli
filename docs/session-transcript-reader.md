@@ -1,7 +1,7 @@
 # Local session transcript reader
 
 `citadel sessions show <lane>` prints the newest turns of a bound Claude Code,
-Codex or Qwen Code lane from this node's own harness files. `--json` prints the page and
+Codex, Qwen Code or opencode lane from this node's own harness files. `--json` prints the page and
 an index entry; `--before <cursor>` pages further back and `--after
 <newer_cursor>` returns turns appended since a page was read. It is local and
 read only: no network, no backend, no logger.
@@ -38,7 +38,7 @@ opening, requires the descriptor to be the file it checked. Lookup reads directo
 fixed bounds (a version 7 Codex id names its date), opens just the one match,
 and refuses an id that matches twice.
 
-Each adapter carries a version tag (`claude/1`, `codex/1`, `qwen/1`) and the release
+Each adapter carries a version tag (`claude/1`, `codex/1`, `qwen/1`, `opencode/1`) and the release
 line its synthetic fixtures were modelled on. A harness version outside that
 line sets `degraded` with a fixed reason; turns that still parse are returned,
 and the raw version text is never echoed. The fixtures are synthetic and no
@@ -89,6 +89,79 @@ Limits specific to Qwen Code:
 - No real Qwen Code file was read to build this: the shape comes from the public
   source, so acceptance against a live session happens after merge.
 
+## opencode (`opencode/1`)
+
+opencode keeps every session in one SQLite database, so there is no file per
+session and no byte offset to tail. `sessiontranscript.OpenOpencode` opens
+`~/.local/share/opencode/opencode.db` read only and `NewDBReader` gives the same
+`Reader` surface (`Tail`, `Before`, `After`, `Summary`, the same caps and
+redaction). The mapping follows the opencode source at release v1.19.6 (commit
+`f4e363c8295fa90a03dddc451882fffe8fbce357`): the `session`, `message` and `part`
+tables in `packages/core/src/session/sql.ts`, the JSON in their `data` columns
+from `packages/schema/src/v1/session.ts`, and the two indexes created by
+migration `20260312043431_session_message_cursor`. The fixtures under
+`internal/sessiontranscript/testdata/opencode` are synthetic databases built from
+that DDL and record the same release. No real opencode database was read. This is
+also the version the harness registry lists as tested.
+
+Turns. A `user` or `assistant` message is one turn. Its `text` parts (not
+`synthetic` or `ignored`) are the text and its `tool` parts are calls, with the
+result of a completed tool, or the error of a failed one. `reasoning` parts are
+never read into a turn, and files, patches, snapshots, step markers, retries,
+subtasks and compaction parts are skipped. A message with nothing left is not a turn.
+
+Selection. The node never scans sessions. The session is the one named by the
+harness argv, `--session <id>` or `-s <id>` (also `=` forms), where the id is
+opencode's `ses_` identifier. That identifier is mixed case and is never case
+folded, anywhere. `--fork` binds nothing (the argv id would be the parent), and
+`--continue` or a bare `opencode` names no session, so such a lane resolves to
+`session_not_bound`. opencode's open descriptors name no session (the one database
+holds all of them), so they are not consulted, and recency is never used.
+
+Reading. The connection is opened with the SQLite `mode=ro` flag and, separately,
+`query_only`, with every pragma in the DSN so any pooled connection has it. It never
+writes, checkpoints or vacuums, and does not use `immutable`, so a running opencode's
+WAL is read in place. If the database has no live writer and its `-shm` file is
+missing, SQLite builds that index file beside the database; the database and WAL
+bytes are never changed (`TestOpencodeReadLeavesTheDatabaseByteIdentical`). A busy
+or locked reply is retried a few times with a short wait, then fails. Every query is
+a keyset seek on an index with a `LIMIT`: messages by
+`(session_id, time_created, id)` and parts by `(message_id, id)`. If those indexes
+are absent the database is reported degraded, not scanned. Each page reads inside
+one read transaction. A message row over 64 KiB, a part over 4 MiB or beyond the 256th
+part of a message is counted in `skipped` and never loaded; a call looks at most at
+2000 message rows and at most its read budget in bytes, and then says `bounded`.
+
+Cursor. A cursor is `o1.<time_created>.<row id>.<check>`: the position of a row, ordered
+by creation time and then row id, so rows sharing a time are neither skipped nor repeated
+at a page boundary, whatever the writer inserts meanwhile. `Older` continues strictly
+before the oldest row a page covered and `Newer` strictly after the newest. As with the
+other adapters the check ties a cursor to a session; it is not authentication.
+
+Rows being written. opencode updates rows in place while a turn streams. A newest message
+that has no parts yet, or an assistant message with neither a completion time nor an error,
+is not returned and not passed by a cursor, so a later call returns it once, complete. Once
+a newer message exists the older one is final whatever it holds, so an abandoned turn never
+blocks what follows.
+
+Path. `allowedRel` accepts exactly `.local/share/opencode/opencode.db` under the owner's
+home. The credentials file (`auth.json`), the config under `~/.config/opencode`, the WAL and
+`-shm` names, other databases and any other name never match, and nothing in that directory
+but the database is opened. The path is checked as for the other adapters (owned parents, no
+links, an owned regular file, pinned through `os.Root`), SQLite then opens it by name because
+it must derive the sidecar names, and after the open the name must still be the file that was
+checked. That last window is reachable only by the same account. A channel database
+(`opencode-<channel>.db`), an `OPENCODE_DB` override and an `XDG_DATA_HOME` override are not
+found, and the read fails closed.
+
+Schema. A database that lacks one of the three tables, a column or an index above reports
+`degraded` with `unrecognized_shape` and no turns. A database in the later layout
+(`session_v2`, `session_message`, `session_part`, opencode 2.x) reports
+`unsupported_schema_version`. A session whose recorded opencode version is not a 1.x release
+returns the turns that parse with `unsupported_schema_version`. A message row or part that does
+not decode is counted in `skipped` and degrades the page. Supporting the 2.x layout is a
+separate adapter.
+
 ## SESSION_TRANSCRIPT_READ
 
 `worker.SessionTranscriptReadHandler` serves one bounded page of a bound lane's
@@ -111,11 +184,11 @@ Gating, in order (every refusal is a typed `reason`, with no content in it):
    the file was read. A changed binding returns `binding_mismatch` and the page is
    discarded.
 4. The node resolves the harness and session id itself, from its own observation
-   of the pane (the lane inventory). A pane with no observed Claude Code, Codex or Qwen Code
+   of the pane (the lane inventory). A pane with no observed Claude Code, Codex, Qwen Code or opencode
    session returns `session_not_bound`. Only then is the file opened, by
    `sessiontranscript.OpenSession`.
 
-Request: `cursor` (from an earlier result), `direction` (`older`, the default, or
+Request: `cursor` (from an earlier result; `t1.` for a file, `o1.` for opencode), `direction` (`older`, the default, or
 `newer`, which needs a cursor), `max_bytes` (4096 to 65536) and `max_turns` (1 to
 50). A caller can lower the page caps and never raise them. A first page (older,
 no cursor) also carries the session's `index` and gives up 2 KiB of the page for
@@ -159,7 +232,7 @@ session and shares a pane with exactly one session is still served that session.
 ## Lane inventory index
 
 `laneinventory.Collector` adds a `transcript` object to each lane with an
-observed Claude Code, Codex or Qwen Code session: `available`, `turns`, `turns_exact`,
+observed Claude Code, Codex, Qwen Code or opencode session: `available`, `turns`, `turns_exact`,
 `last_turn_at`, `bytes`, `adapter_version` and `digest`. The digest is the
 reader's scrubbed digest, scrubbed again and cut to 280 characters on encode.
 At most 16 lanes per report get a summary (others report `available: false` and

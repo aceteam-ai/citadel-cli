@@ -1283,7 +1283,7 @@ only that unrecognized screens refuse and type nothing is pinned, and send
 acceptance against a live Qwen Code is pending; see `docs/lane-binding.md`.
 
 `worker.SessionTranscriptReadHandler` owns `SESSION_TRANSCRIPT_READ`: a bounded
-page of a bound lane's Claude Code, Codex or Qwen Code conversation (`sessiontranscript.qwenAdapter`, `docs/session-transcript-reader.md`). It takes the same exact
+page of a bound lane's Claude Code, Codex, Qwen Code or opencode conversation (`sessiontranscript.qwenAdapter`, `sessiontranscript.opencodeAdapter`, `docs/session-transcript-reader.md`). It takes the same exact
 per-node stream, payload node id, live shell permission with passcode and
 `laneop.Service.VerifyBound` fence (before and after the read) as `LANE_OPERATION`
 capture. The harness and session id come from `cmd.newTranscriptResolver`'s
@@ -1295,6 +1295,18 @@ API mode can only acknowledge through the proxy. `laneinventory` adds a bounded
 `transcript` summary per lane through `Deps.Transcript`. See
 `docs/session-transcript-reader.md`. Tests: `internal/worker/session_transcript_read*_test.go`,
 `internal/laneinventory/transcript_test.go`.
+
+`sessiontranscript.OpenOpencode` owns the opencode reader's one allowed path (`allowedRel`:
+the default data directory's `opencode.db`, nothing beside it) and opens it read only
+(`mode=ro` and `query_only`, two independent pins; `TestOpencodeReaderCannotWrite`,
+`TestOpencodeReadLeavesTheDatabaseByteIdentical`). `OpenReader` is the one opener for every
+harness; the opencode `Reader` (`NewDBReader`) pages by a row cursor (`o1.<time>.<row id>`),
+queried by keyset on the `(session_id, time_created, id)` index (`messageQuery`,
+`TestOpencodeQueriesUseTheIndexes`). The session is selected by the `--session`/`-s` id on
+the harness argv (`laneinventory.Detect`) and never by a scan or by recency; an opencode id
+is case sensitive, so every stage folds ids through `laneinventory.NormalizeThreadID`. A
+newest message that is still being written is held back by `opencodeHeld`. The mapping
+follows opencode v1.19.6 (`opencodeSchemaSource`); another layout reports `degraded`.
 
 `laneinventory.Collector` owns the read-only #1699 metadata projection and its
 bounded redaction. `worker.LaneInventoryHandler` requires the exact configured

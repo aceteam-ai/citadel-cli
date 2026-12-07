@@ -1,0 +1,10 @@
+Synthetic fixtures. No real opencode database was read and no real conversation text is used.
+The DDL in schema.sql follows the opencode source at release
+v1.19.6 f4e363c8295fa90a03dddc451882fffe8fbce357:
+  packages/core/src/session/sql.ts (tables session, message, part)
+  packages/core/src/database/migration/20260127222353_familiar_lady_ursula.ts (create tables)
+  packages/core/src/database/migration/20260312043431_session_message_cursor.ts (the two indexes
+    message_session_time_created_id_idx and part_message_id_id_idx)
+JSON in message.data and part.data follows packages/schema/src/v1/session.ts at the same release;
+the id columns are omitted from it, as the opencode projector writes them.
+The database lives at ~/.local/share/opencode/opencode.db. Sessions carry version "1.19.6".
