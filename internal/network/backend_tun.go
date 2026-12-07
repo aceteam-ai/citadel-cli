@@ -15,6 +15,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/catrust"
 	"github.com/tailscale/wireguard-go/tun"
+	"golang.org/x/sync/singleflight"
 	"tailscale.com/client/local"
 
 	"tailscale.com/client/tailscale/apitype"
@@ -88,6 +89,11 @@ type tunBackend struct {
 	// which need to simulate a lookup that blocks. Production leaves it nil
 	// and Status uses lb.Status.
 	statusFn func() *ipnstate.Status
+
+	// statusGroup collapses concurrent status lookups onto one in-flight call.
+	// The lookup cannot be canceled, so a stalled backend would otherwise
+	// accumulate one waiting goroutine per timed-out caller.
+	statusGroup singleflight.Group
 }
 
 // DefaultTUNName is the interface citadel asks the OS for. On macOS the name
@@ -365,21 +371,26 @@ func (b *tunBackend) Status(ctx context.Context) (*ipnstate.Status, error) {
 		}
 		statusFn = lb.Status
 	}
-	return statusWithContext(ctx, statusFn)
+	return b.statusWithContext(ctx, statusFn)
 }
 
 // statusWithContext runs an in-process status lookup that cannot itself be
 // canceled, returning as soon as ctx is done instead of waiting on the
-// backend lock. The lookup goroutine may finish later; there is no way to
-// interrupt it, but the caller is no longer blocked by it.
-func statusWithContext(ctx context.Context, status func() *ipnstate.Status) (*ipnstate.Status, error) {
+// backend lock. Concurrent callers share one in-flight lookup, so a stuck
+// backend leaves at most one waiting goroutine rather than one per caller.
+func (b *tunBackend) statusWithContext(ctx context.Context, status func() *ipnstate.Status) (*ipnstate.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	done := make(chan *ipnstate.Status, 1)
-	go func() { done <- status() }()
+	ch := b.statusGroup.DoChan("status", func() (any, error) {
+		return status(), nil
+	})
 	select {
-	case st := <-done:
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		st, _ := res.Val.(*ipnstate.Status)
 		return st, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -387,7 +398,9 @@ func statusWithContext(ctx context.Context, status func() *ipnstate.Status) (*ip
 }
 
 func (b *tunBackend) TailscaleIPs() (netip.Addr, netip.Addr) {
-	st, err := b.Status(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), meshIPsTimeout)
+	defer cancel()
+	st, err := b.Status(ctx)
 	if err != nil || st == nil || st.Self == nil {
 		return netip.Addr{}, netip.Addr{}
 	}

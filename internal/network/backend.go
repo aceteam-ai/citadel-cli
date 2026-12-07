@@ -6,11 +6,18 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"time"
 
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 )
+
+// meshIPsTimeout bounds a mesh-address read that cannot honor a caller's
+// deadline itself (TailscaleIPs has no context parameter). It is deliberately
+// short: the caller needs this only to decide whether the node has addresses
+// yet, and failing closed (no addresses) is always safe.
+const meshIPsTimeout = 2 * time.Second
 
 // Backend is the mesh transport a NetworkServer runs on.
 //
@@ -48,7 +55,9 @@ type Backend interface {
 	Status(ctx context.Context) (*ipnstate.Status, error)
 
 	// TailscaleIPs returns the node's assigned mesh addresses. Either may
-	// be invalid before the netmap arrives.
+	// be invalid before the netmap arrives. It has no context parameter, so
+	// an implementation that must consult the control plane (attached, TUN)
+	// bounds that lookup itself and fails closed (no addresses) on timeout.
 	TailscaleIPs() (ip4, ip6 netip.Addr)
 
 	// Dial opens a connection to a mesh address.

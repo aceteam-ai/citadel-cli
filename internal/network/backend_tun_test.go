@@ -7,7 +7,10 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,6 +68,94 @@ func TestTunBackendStatusHealthy(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("healthy Status = %p, want %p", got, want)
+	}
+}
+
+func TestTunBackendTailscaleIPsBounded(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	b := &tunBackend{statusFn: func() *ipnstate.Status {
+		<-release
+		return &ipnstate.Status{}
+	}}
+
+	type result struct{ v4, v6 netip.Addr }
+	done := make(chan result, 1)
+	go func() {
+		v4, v6 := b.TailscaleIPs()
+		done <- result{v4: v4, v6: v6}
+	}()
+
+	select {
+	case got := <-done:
+		if got.v4.IsValid() || got.v6.IsValid() {
+			t.Fatalf("stalled TailscaleIPs returned %v/%v, want invalid addresses", got.v4, got.v6)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("TailscaleIPs did not return while the backend was stalled")
+	}
+}
+
+func TestTunBackendStatusCoalescesConcurrent(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var once sync.Once
+
+	b := &tunBackend{statusFn: func() *ipnstate.Status {
+		calls.Add(1)
+		once.Do(func() { close(started) })
+		<-release
+		return &ipnstate.Status{BackendState: "Running"}
+	}}
+
+	const callers = 8
+	ready := make(chan struct{}, callers)
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			ready <- struct{}{}
+			st, err := b.Status(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			if st == nil || st.BackendState != "Running" {
+				errs <- fmt.Errorf("unexpected status %v", st)
+			}
+		}()
+	}
+	for i := 0; i < callers; i++ {
+		<-ready
+	}
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(release)
+		wg.Wait()
+		t.Fatal("status lookup never started")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		close(release)
+		wg.Wait()
+		t.Fatalf("concurrent Status calls invoked the backend %d times, want 1", got)
+	}
+
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("backend invoked %d times, want exactly 1", got)
 	}
 }
 
