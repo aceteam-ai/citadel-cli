@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/provisionedservice"
 	"github.com/aceteam-ai/citadel-cli/internal/whatsapp"
@@ -135,5 +136,59 @@ func TestRestartWhatsAppBridgeOnlyRestartsService(t *testing.T) {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("compose args = %q contains %q; self-heal must not tear down state", joined, forbidden)
 		}
+	}
+}
+
+// TestIntegrationAccountRefFiltersTenantID pins that a control character or ANSI
+// escape in TENANT_ID is filtered before the value reaches the heartbeat or any
+// log line.
+func TestIntegrationAccountRefFiltersTenantID(t *testing.T) {
+	nodeDir := t.TempDir()
+	t.Setenv("CITADEL_NODE_DIR", nodeDir)
+	servicesDir := writeIntegrationNodeFixture(t, nodeDir, 19099)
+	registerWhatsAppFixture(t, 19099)
+	if err := whatsapp.SaveEnv(servicesDir, map[string]string{
+		"BRIDGE_PORT":    "19099",
+		"TENANT_API_KEY": "tenant-key-1",
+		"TENANT_ID":      "tenant\x1b[31mred\x07-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	decls := integrationDeclarations()
+	if len(decls) != 1 {
+		t.Fatalf("declarations = %+v, want one", decls)
+	}
+	if got := decls[0].AccountRef; got != "tenant31mred-1" {
+		t.Errorf("account_ref = %q, want unsafe bytes filtered", got)
+	}
+	for _, bad := range []string{"\x1b", "\x07", "["} {
+		if strings.Contains(decls[0].AccountRef, bad) {
+			t.Errorf("account_ref %q still contains %q", decls[0].AccountRef, bad)
+		}
+	}
+}
+
+// TestContainerRunningTimesOutOnHungDocker pins that the inspect call is bounded
+// so a hung Docker daemon cannot freeze the monitor.
+func TestContainerRunningTimesOutOnHungDocker(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "docker")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CITADEL_CONTAINER_RUNTIME", "docker")
+
+	prev := containerInspectTimeout
+	containerInspectTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { containerInspectTimeout = prev })
+
+	start := time.Now()
+	if containerRunning("hung-container") {
+		t.Fatal("containerRunning() = true for a hung inspect, want false")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("containerRunning took %s, want the inspect bounded by the timeout", elapsed)
 	}
 }

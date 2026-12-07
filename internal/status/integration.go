@@ -40,6 +40,7 @@ const (
 	IntegrationDetailBridgeUnreachable  = "bridge_unreachable"
 	IntegrationDetailProbeHTTP5xx       = "probe_http_5xx"
 	IntegrationDetailProbeHTTP4xx       = "probe_http_4xx"
+	IntegrationDetailProbeHTTP3xx       = "probe_http_3xx"
 	IntegrationDetailProbeBadBody       = "probe_bad_body"
 	IntegrationDetailBridgeNotConnected = "bridge_not_connected"
 	IntegrationDetailWCFConnectFailed   = "wcf_connect_failed"
@@ -54,6 +55,7 @@ var integrationDetailCodes = map[string]struct{}{
 	IntegrationDetailBridgeUnreachable:  {},
 	IntegrationDetailProbeHTTP5xx:       {},
 	IntegrationDetailProbeHTTP4xx:       {},
+	IntegrationDetailProbeHTTP3xx:       {},
 	IntegrationDetailProbeBadBody:       {},
 	IntegrationDetailBridgeNotConnected: {},
 	IntegrationDetailWCFConnectFailed:   {},
@@ -358,10 +360,20 @@ func (m *IntegrationMonitor) runPass(ctx context.Context) {
 		// synchronous Collect path. A stopped container (an explicit `down`, or
 		// one that already exited) is not "supposed to be running", so it is
 		// excluded from restart even though the compose file still exists.
+		stopped := false
 		if d.Managed && d.Running != nil && !d.Running() {
 			d.Managed = false
+			stopped = true
 		}
-		h, failed := m.probe(ctx, d)
+		var h IntegrationHealth
+		var failed bool
+		if stopped {
+			// Do not touch the network (and therefore do not send the tenant
+			// key) for a bridge whose container is known stopped.
+			h = integrationBaseline(d, m.now(), IntegrationProcessDown, IntegrationUpstreamUnknown, "")
+		} else {
+			h, failed = m.probe(ctx, d)
+		}
 		h = m.selfHeal(ctx, d, h, failed)
 		results = append(results, h)
 	}
@@ -386,6 +398,11 @@ func (m *IntegrationMonitor) probe(ctx context.Context, d IntegrationDeclaration
 	statusCode, body, err := m.get(ctx, base+"/integration/health", d.APIKey)
 	if err != nil {
 		return m.transportOutcome(d, now, err), true
+	}
+	if statusCode >= 300 && statusCode < 400 {
+		// The client does not follow redirects, and a redirect is not a usable
+		// health answer. Treat it as unhealthy without parsing its body.
+		return integrationBaseline(d, now, IntegrationProcessDown, IntegrationUpstreamUnknown, IntegrationDetailProbeHTTP3xx), true
 	}
 	if statusCode == http.StatusNotFound {
 		// Older bridges only expose the legacy /health body. A 4xx there still
@@ -484,6 +501,9 @@ func integrationProbeTimedOut(err error) bool {
 // failure, while logged_in=false is a normal logged-out upstream that must
 // never trigger a restart.
 func (m *IntegrationMonitor) legacyOutcome(d IntegrationDeclaration, now time.Time, statusCode int, body []byte) (IntegrationHealth, bool) {
+	if statusCode >= 300 && statusCode < 400 {
+		return integrationBaseline(d, now, IntegrationProcessDown, IntegrationUpstreamUnknown, IntegrationDetailProbeHTTP3xx), true
+	}
 	if statusCode >= 500 {
 		return integrationBaseline(d, now, IntegrationProcessDown, IntegrationUpstreamUnknown, IntegrationDetailProbeHTTP5xx), true
 	}
@@ -554,7 +574,7 @@ func (m *IntegrationMonitor) normalizeRich(d IntegrationDeclaration, now time.Ti
 	out.Integration = d.Integration
 	out.AccountRef = capIntegrationAccountRef(d.AccountRef)
 	out.NeedsHuman = sanitizeNeedsHuman(h.NeedsHuman)
-	out.LastEventAt = h.LastEventAt
+	out.LastEventAt = sanitizeIntegrationTime(h.LastEventAt)
 	out.BridgeVersion = sanitizeBridgeVersion(h.BridgeVersion)
 	if out.BridgeVersion == "" {
 		out.BridgeVersion = sanitizeBridgeVersion(d.BridgeVersion)
@@ -682,8 +702,28 @@ func sanitizeNeedsHuman(n *IntegrationNeedsHuman) *IntegrationNeedsHuman {
 	out := *n
 	if out.ExpiresAt != nil && out.ExpiresAt.IsZero() {
 		out.ExpiresAt = nil
+	} else {
+		out.ExpiresAt = sanitizeIntegrationTime(out.ExpiresAt)
 	}
 	return &out
+}
+
+// sanitizeIntegrationTime normalizes a bridge-supplied timestamp to UTC and
+// drops any value that still cannot be marshalled by encoding/json (for example
+// a timezone offset outside RFC 3339's range) or whose year is outside 1..9999.
+// A single bad timestamp must never make the whole heartbeat un-marshalable.
+func sanitizeIntegrationTime(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	utc := t.UTC()
+	if utc.Year() < 1 || utc.Year() > 9999 {
+		return nil
+	}
+	if _, err := json.Marshal(utc); err != nil {
+		return nil
+	}
+	return &utc
 }
 
 // sanitizeDetailCode keeps detail_code a closed enum. Unknown values are dropped
@@ -711,9 +751,19 @@ func sanitizeBridgeVersion(s string) string {
 	return b.String()
 }
 
+// capIntegrationAccountRef keeps account_ref to the same safe character set as
+// bridge_version (letters, digits, '.', '_', '+', '-') and caps it at 64 bytes.
+// The value is supposed to be an opaque tenant reference, so a control byte or
+// ANSI escape from the environment/registry must never reach the heartbeat or a
+// log line.
 func capIntegrationAccountRef(s string) string {
-	if len(s) <= integrationMaxAccountRefLen {
-		return s
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < integrationMaxAccountRefLen; i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '_' || c == '+' || c == '-' {
+			b.WriteByte(c)
+		}
 	}
-	return strings.ToValidUTF8(s[:integrationMaxAccountRefLen], "")
+	return b.String()
 }

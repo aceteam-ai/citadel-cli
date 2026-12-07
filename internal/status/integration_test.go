@@ -661,3 +661,146 @@ func TestIntegrationMonitorStoppedBridgeResetsFailureStreak(t *testing.T) {
 		t.Fatalf("restarts = %d after 3 failing probes, want 1", n)
 	}
 }
+
+// TestIntegrationMonitorTimestampsWithInvalidOffsetStayMarshalable pins that a
+// bridge timestamp with a non-RFC3339-marshalable offset (like +24:00) cannot
+// make the whole heartbeat un-marshalable. Both timestamps are normalized to UTC;
+// any value that still fails is dropped.
+func TestIntegrationMonitorTimestampsWithInvalidOffsetStayMarshalable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"schema":"integration-health/1","process":"up","upstream":"logged_in",` +
+			`"last_event_at":"2026-12-04T12:00:00+24:00",` +
+			`"needs_human":{"kind":"qr","prepared":true,"expires_at":"2026-12-04T12:00:00+24:00"}}`))
+	}))
+	defer server.Close()
+
+	got := runIntegrationPass(t, integrationTestDeclaration(server.URL), nil)
+	if len(got) != 1 {
+		t.Fatalf("integrations = %+v, want one", got)
+	}
+	h := got[0]
+	if h.Process != IntegrationProcessUp || h.Upstream != IntegrationUpstreamLoggedIn {
+		t.Errorf("health = %s/%s, want up/logged_in", h.Process, h.Upstream)
+	}
+	want := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	if h.LastEventAt == nil || !h.LastEventAt.Equal(want) {
+		t.Errorf("last_event_at = %v, want UTC-normalized %s", h.LastEventAt, want)
+	}
+	if h.NeedsHuman == nil || h.NeedsHuman.ExpiresAt == nil || !h.NeedsHuman.ExpiresAt.Equal(want) {
+		t.Errorf("needs_human = %+v, want expires_at UTC-normalized %s", h.NeedsHuman, want)
+	}
+
+	payload, err := json.Marshal(struct {
+		Integrations []IntegrationHealth `json:"integrations"`
+	}{Integrations: got})
+	if err != nil {
+		t.Fatalf("heartbeat marshal failed on a bridge timestamp offset: %v", err)
+	}
+	if !strings.Contains(string(payload), `"integrations"`) {
+		t.Fatalf("heartbeat payload missing integrations: %s", payload)
+	}
+}
+
+// TestIntegrationMonitorDropsOutOfRangeTimestamp pins the year-range guard: a
+// value outside year 1..9999 is dropped instead of being forwarded.
+func TestIntegrationMonitorDropsOutOfRangeTimestamp(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"schema":"integration-health/1","process":"up","upstream":"logged_in",` +
+			`"last_event_at":"0000-01-01T00:00:00Z"}`))
+	}))
+	defer server.Close()
+
+	got := runIntegrationPass(t, integrationTestDeclaration(server.URL), nil)
+	if len(got) != 1 {
+		t.Fatalf("integrations = %+v, want one", got)
+	}
+	if got[0].LastEventAt != nil {
+		t.Errorf("last_event_at = %v, want out-of-range timestamp dropped", got[0].LastEventAt)
+	}
+}
+
+// TestIntegrationMonitorDoesNotFollowRedirect pins the no-redirect guard: a
+// loopback bridge answering 302 must not cause the tenant key (or any probe) to
+// reach the redirect target. A 3xx reply is unhealthy and is not parsed.
+func TestIntegrationMonitorDoesNotFollowRedirect(t *testing.T) {
+	var targetHits atomic.Int32
+	var targetKey atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		if r.Header.Get("X-API-Key") != "" {
+			targetKey.Store(true)
+		}
+		_, _ = w.Write([]byte(`{"schema":"integration-health/1","process":"up","upstream":"logged_in"}`))
+	}))
+	defer target.Close()
+
+	var redirectKey atomic.Bool
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") != "" {
+			redirectKey.Store(true)
+		}
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer redirect.Close()
+
+	got := runIntegrationPass(t, integrationTestDeclaration(redirect.URL), nil)
+	if n := targetHits.Load(); n != 0 {
+		t.Fatalf("redirect target received %d probe(s), want 0", n)
+	}
+	if targetKey.Load() {
+		t.Fatal("the tenant key was sent to the redirect target")
+	}
+	if !redirectKey.Load() {
+		t.Fatal("the redirecting bridge did not receive the tenant key; the test did not exercise the guard")
+	}
+	if len(got) != 1 {
+		t.Fatalf("integrations = %+v, want one", got)
+	}
+	if got[0].Process != IntegrationProcessDown || got[0].DetailCode != IntegrationDetailProbeHTTP3xx {
+		t.Errorf("redirect = %s/%s, want down/%s", got[0].Process, got[0].DetailCode, IntegrationDetailProbeHTTP3xx)
+	}
+}
+
+// TestIntegrationMonitorStoppedContainerSkipsProbe pins that a bridge whose
+// container is known stopped is not probed at all, so the tenant key never
+// leaves the node while the operator has it stopped.
+func TestIntegrationMonitorStoppedContainerSkipsProbe(t *testing.T) {
+	var hits atomic.Int32
+	var keySeen atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("X-API-Key") != "" {
+			keySeen.Store(true)
+		}
+		_, _ = w.Write([]byte(`{"schema":"integration-health/1","process":"up","upstream":"logged_in"}`))
+	}))
+	defer server.Close()
+
+	var restarts atomic.Int32
+	d := integrationTestDeclaration(server.URL)
+	d.Running = func() bool { return false }
+	d.Restart = func(context.Context) error {
+		restarts.Add(1)
+		return nil
+	}
+	m := NewIntegrationMonitor(IntegrationMonitorConfig{
+		Declarations: func() []IntegrationDeclaration { return []IntegrationDeclaration{d} },
+		Now:          func() time.Time { return integrationTestNow },
+		ProbeTimeout: time.Second,
+	})
+	for i := 0; i < 6; i++ {
+		m.RunOnce(context.Background())
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("probes = %d for a stopped container, want 0", n)
+	}
+	if keySeen.Load() {
+		t.Fatal("the tenant key was sent while the container was stopped")
+	}
+	if n := restarts.Load(); n != 0 {
+		t.Fatalf("restarts = %d, want 0", n)
+	}
+	if snap := m.Snapshot(); len(snap) != 1 || snap[0].Process != IntegrationProcessDown {
+		t.Fatalf("snapshot = %+v, want one down entry", snap)
+	}
+}

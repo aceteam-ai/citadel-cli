@@ -140,12 +140,30 @@ var (
 
 // whatsappAccountRef returns the opaque tenant id persisted by provisioning. It
 // deliberately falls back to "default" rather than any bridge/WhatsApp identity,
-// so the heartbeat never carries a phone number or wxid.
+// so the heartbeat never carries a phone number or wxid. The env value is
+// filtered to the safe account-ref character set before it can reach the
+// heartbeat or a log line.
 func whatsappAccountRef(env map[string]string) string {
-	if id := strings.TrimSpace(env["TENANT_ID"]); id != "" {
+	if id := sanitizeTenantID(strings.TrimSpace(env["TENANT_ID"])); id != "" {
 		return id
 	}
 	return "default"
+}
+
+// sanitizeTenantID keeps only letters, digits, '.', '_', '+' and '-' (the same
+// rule as bridge_version) and caps the result at 64 bytes. Anything else,
+// including control characters and ANSI escapes, is dropped.
+func sanitizeTenantID(s string) string {
+	const maxLen = 64
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < maxLen; i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '_' || c == '+' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // restartWhatsAppBridge restarts the managed bridge's compose service. It never
