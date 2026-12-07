@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/provisionedservice"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/whatsapp"
 )
 
@@ -190,5 +192,107 @@ func TestContainerRunningTimesOutOnHungDocker(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("containerRunning took %s, want the inspect bounded by the timeout", elapsed)
+	}
+}
+
+func stubBridgeObservation(t *testing.T, fn func(context.Context, string) (bridgeContainerObservation, error)) {
+	t.Helper()
+	prev := observeBridgeContainer
+	observeBridgeContainer = fn
+	t.Cleanup(func() { observeBridgeContainer = prev })
+}
+
+func writeBridgeManifest(t *testing.T, servicesDir, body string) {
+	t.Helper()
+	if err := os.MkdirAll(servicesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(servicesDir), "citadel.yaml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBridgeRuntimeStateSeparatesOperatorStopFromCrash pins the split the
+// self-heal depends on: the durable desired_status marker or an explicit down
+// (no container left) is an operator stop that stays down, an exited container
+// with no marker is a crash that is restarted, and a runtime-check error is
+// unknown rather than a stop.
+func TestBridgeRuntimeStateSeparatesOperatorStopFromCrash(t *testing.T) {
+	const stoppedManifest = "services:\n  - name: whatsapp-bridge\n    desired_status: stopped\n"
+	const runningManifest = "services:\n  - name: whatsapp-bridge\n"
+	tests := []struct {
+		name     string
+		manifest string
+		obs      bridgeContainerObservation
+		err      error
+		want     status.IntegrationRuntimeState
+	}{
+		{"marker wins over an exited container", stoppedManifest, bridgeContainerObservation{Exists: true, State: "exited"}, nil, status.IntegrationRuntimeStopped},
+		{"explicit down removed the container", runningManifest, bridgeContainerObservation{}, nil, status.IntegrationRuntimeStopped},
+		{"exited with no marker is a crash", runningManifest, bridgeContainerObservation{Exists: true, State: "exited"}, nil, status.IntegrationRuntimeCrashed},
+		{"dead with no manifest entry is a crash", "services: []\n", bridgeContainerObservation{Exists: true, State: "dead"}, nil, status.IntegrationRuntimeCrashed},
+		{"running", runningManifest, bridgeContainerObservation{Exists: true, State: "running"}, nil, status.IntegrationRuntimeRunning},
+		{"runtime error is unknown, not a stop", runningManifest, bridgeContainerObservation{}, errors.New("docker unavailable"), status.IntegrationRuntimeUnknown},
+		{"unrecognised state is unknown", runningManifest, bridgeContainerObservation{Exists: true, State: "weird"}, nil, status.IntegrationRuntimeUnknown},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			servicesDir := filepath.Join(t.TempDir(), "services")
+			writeBridgeManifest(t, servicesDir, tc.manifest)
+			stubBridgeObservation(t, func(context.Context, string) (bridgeContainerObservation, error) {
+				return tc.obs, tc.err
+			})
+			if got := bridgeRuntimeState(context.Background(), "proj", servicesDir); got != tc.want {
+				t.Fatalf("bridgeRuntimeState() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestBridgeRuntimeStateUsesCallerContext pins that the runtime check runs under
+// the context the monitor pass hands it, so shutdown cancels the compose and
+// inspect calls instead of waiting them out.
+func TestBridgeRuntimeStateUsesCallerContext(t *testing.T) {
+	servicesDir := filepath.Join(t.TempDir(), "services")
+	writeBridgeManifest(t, servicesDir, "services: []\n")
+	var seen context.Context
+	stubBridgeObservation(t, func(ctx context.Context, _ string) (bridgeContainerObservation, error) {
+		seen = ctx
+		return bridgeContainerObservation{Exists: true, State: "running"}, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	bridgeRuntimeState(ctx, "proj", servicesDir)
+	if seen == nil {
+		t.Fatal("the runtime check was not consulted")
+	}
+	cancel()
+	if seen.Err() == nil {
+		t.Fatal("the observation context is not derived from the caller's context")
+	}
+}
+
+// TestBridgeContainerRunningCancelsWithCaller pins that bridgeContainerRunning
+// derives its deadline from the caller: a cancelled caller returns at once
+// instead of waiting out a hung container runtime.
+func TestBridgeContainerRunningCancelsWithCaller(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "docker")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CITADEL_CONTAINER_RUNTIME", "docker")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	if bridgeContainerRunning(ctx, "proj") {
+		t.Fatal("bridgeContainerRunning() = true for a hung runtime, want false")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("bridgeContainerRunning took %s after the caller was cancelled, want it to return promptly", elapsed)
 	}
 }

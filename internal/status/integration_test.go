@@ -628,7 +628,7 @@ func TestIntegrationMonitorDoesNotRestartStoppedBridge(t *testing.T) {
 
 	var restarts atomic.Int32
 	d := integrationTestDeclaration(server.URL)
-	d.Running = func() bool { return false }
+	d.Runtime = func(context.Context) IntegrationRuntimeState { return IntegrationRuntimeStopped }
 	d.Restart = func(context.Context) error {
 		restarts.Add(1)
 		return nil
@@ -660,7 +660,12 @@ func TestIntegrationMonitorDoesNotCountNoOpRestart(t *testing.T) {
 	var restarts atomic.Int32
 	var runningCalls atomic.Int32
 	d := integrationTestDeclaration(server.URL)
-	d.Running = func() bool { return runningCalls.Add(1) <= 3 }
+	d.Runtime = func(context.Context) IntegrationRuntimeState {
+		if runningCalls.Add(1) <= 3 {
+			return IntegrationRuntimeRunning
+		}
+		return IntegrationRuntimeCrashed
+	}
 	d.Restart = func(context.Context) error {
 		restarts.Add(1)
 		return nil
@@ -694,7 +699,12 @@ func TestIntegrationMonitorStoppedBridgeResetsFailureStreak(t *testing.T) {
 	var restarts atomic.Int32
 	var running atomic.Bool
 	d := integrationTestDeclaration(server.URL)
-	d.Running = func() bool { return running.Load() }
+	d.Runtime = func(context.Context) IntegrationRuntimeState {
+		if running.Load() {
+			return IntegrationRuntimeRunning
+		}
+		return IntegrationRuntimeStopped
+	}
 	d.Restart = func(context.Context) error {
 		restarts.Add(1)
 		return nil
@@ -841,7 +851,7 @@ func TestIntegrationMonitorStoppedContainerSkipsProbe(t *testing.T) {
 
 	var restarts atomic.Int32
 	d := integrationTestDeclaration(server.URL)
-	d.Running = func() bool { return false }
+	d.Runtime = func(context.Context) IntegrationRuntimeState { return IntegrationRuntimeStopped }
 	d.Restart = func(context.Context) error {
 		restarts.Add(1)
 		return nil
@@ -865,5 +875,128 @@ func TestIntegrationMonitorStoppedContainerSkipsProbe(t *testing.T) {
 	}
 	if snap := m.Snapshot(); len(snap) != 1 || snap[0].Process != IntegrationProcessDown {
 		t.Fatalf("snapshot = %+v, want one down entry", snap)
+	}
+}
+
+// TestIntegrationMonitorRestartsCrashedBridge pins the operator-stop versus
+// crash split: a container that exited with no operator stop recorded is a
+// crash, so self-heal restarts it (within the failure threshold and cap) instead
+// of leaving it down. It is reported down in the meantime and is never probed.
+func TestIntegrationMonitorRestartsCrashedBridge(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"schema":"integration-health/1","process":"up","upstream":"logged_in"}`))
+	}))
+	defer server.Close()
+
+	var restarts atomic.Int32
+	d := integrationTestDeclaration(server.URL)
+	d.Runtime = func(context.Context) IntegrationRuntimeState {
+		if restarts.Load() == 0 {
+			return IntegrationRuntimeCrashed
+		}
+		return IntegrationRuntimeRunning
+	}
+	d.Restart = func(context.Context) error {
+		restarts.Add(1)
+		return nil
+	}
+	m := NewIntegrationMonitor(IntegrationMonitorConfig{
+		Declarations: func() []IntegrationDeclaration { return []IntegrationDeclaration{d} },
+		Now:          func() time.Time { return integrationTestNow },
+		ProbeTimeout: time.Second,
+	})
+	for i := 0; i < 2; i++ {
+		m.RunOnce(context.Background())
+		if snap := m.Snapshot(); len(snap) != 1 || snap[0].Process != IntegrationProcessDown ||
+			snap[0].DetailCode != IntegrationDetailBridgeUnreachable {
+			t.Fatalf("pass %d snapshot = %+v, want a down bridge_unreachable entry", i, snap)
+		}
+	}
+	if n := restarts.Load(); n != 0 {
+		t.Fatalf("restarts = %d before failThreshold, want 0", n)
+	}
+	m.RunOnce(context.Background())
+	if n := restarts.Load(); n != 1 {
+		t.Fatalf("restarts = %d after a crashed bridge failed 3 passes, want 1", n)
+	}
+	if snap := m.Snapshot(); len(snap) != 1 || snap[0].RestartCount != 1 {
+		t.Fatalf("snapshot = %+v, want the crash restart recorded", snap)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("probes = %d for a crashed container, want 0", n)
+	}
+}
+
+// TestIntegrationMonitorRuntimeErrorReportsUnknown pins that a runtime-check
+// error (compose ps/inspect failed or timed out) reads as process unknown, not
+// down, and never restarts the bridge. Unknown stays distinct from the down
+// reported for an operator stop.
+func TestIntegrationMonitorRuntimeErrorReportsUnknown(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	var restarts atomic.Int32
+	d := integrationTestDeclaration(server.URL)
+	d.Runtime = func(context.Context) IntegrationRuntimeState { return IntegrationRuntimeUnknown }
+	d.Restart = func(context.Context) error {
+		restarts.Add(1)
+		return nil
+	}
+	m := NewIntegrationMonitor(IntegrationMonitorConfig{
+		Declarations: func() []IntegrationDeclaration { return []IntegrationDeclaration{d} },
+		Now:          func() time.Time { return integrationTestNow },
+		ProbeTimeout: time.Second,
+	})
+	for i := 0; i < 6; i++ {
+		m.RunOnce(context.Background())
+	}
+	snap := m.Snapshot()
+	if len(snap) != 1 || snap[0].Process != IntegrationProcessUnknown {
+		t.Fatalf("snapshot = %+v, want one entry with process %q", snap, IntegrationProcessUnknown)
+	}
+	if n := restarts.Load(); n != 0 {
+		t.Fatalf("restarts = %d after runtime-check errors, want 0", n)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("probes = %d while the runtime was unknown, want 0", n)
+	}
+}
+
+// TestIntegrationMonitorRuntimeCheckHonorsPassContext pins that the runtime check
+// runs under a context derived from the pass: cancelling the pass (shutdown)
+// returns promptly instead of waiting out the check's own timeout.
+func TestIntegrationMonitorRuntimeCheckHonorsPassContext(t *testing.T) {
+	d := integrationTestDeclaration("http://127.0.0.1:1")
+	entered := make(chan struct{})
+	d.Runtime = func(ctx context.Context) IntegrationRuntimeState {
+		close(entered)
+		<-ctx.Done()
+		return IntegrationRuntimeUnknown
+	}
+	m := NewIntegrationMonitor(IntegrationMonitorConfig{
+		Declarations:   func() []IntegrationDeclaration { return []IntegrationDeclaration{d} },
+		Now:            func() time.Time { return integrationTestNow },
+		ProbeTimeout:   time.Second,
+		RuntimeTimeout: time.Minute,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.RunOnce(ctx)
+	}()
+	<-entered
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunOnce did not return after the pass context was cancelled")
 	}
 }

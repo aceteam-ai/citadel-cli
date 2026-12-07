@@ -56,10 +56,10 @@ func registerWhatsAppFixture(t *testing.T, port int) {
 	}
 }
 
-func stubWhatsAppBridgeRuntime(t *testing.T, running func(string) bool) *atomic.Int32 {
+func stubWhatsAppBridgeRuntime(t *testing.T, state status.IntegrationRuntimeState) *atomic.Int32 {
 	t.Helper()
-	prevRunning := whatsappBridgeRunning
-	whatsappBridgeRunning = running
+	prevRuntime := whatsappBridgeRuntime
+	whatsappBridgeRuntime = func(context.Context, string, string) status.IntegrationRuntimeState { return state }
 	var restarts atomic.Int32
 	prevRestart := whatsappRestartBridge
 	whatsappRestartBridge = func(context.Context, string) error {
@@ -67,7 +67,7 @@ func stubWhatsAppBridgeRuntime(t *testing.T, running func(string) bool) *atomic.
 		return nil
 	}
 	t.Cleanup(func() {
-		whatsappBridgeRunning = prevRunning
+		whatsappBridgeRuntime = prevRuntime
 		whatsappRestartBridge = prevRestart
 	})
 	return &restarts
@@ -94,13 +94,13 @@ func TestIntegrationSelfHealSkipsStoppedBridge(t *testing.T) {
 	t.Setenv("CITADEL_NODE_DIR", nodeDir)
 	writeIntegrationNodeFixture(t, nodeDir, 19095)
 	registerWhatsAppFixture(t, 19095)
-	restarts := stubWhatsAppBridgeRuntime(t, func(string) bool { return false })
+	restarts := stubWhatsAppBridgeRuntime(t, status.IntegrationRuntimeStopped)
 
 	decls := integrationDeclarations()
 	if len(decls) != 1 {
 		t.Fatalf("declarations = %+v, want one", decls)
 	}
-	if !decls[0].Managed || decls[0].Running == nil || decls[0].Restart == nil {
+	if !decls[0].Managed || decls[0].Runtime == nil || decls[0].Restart == nil {
 		t.Fatalf("declaration = %+v, want a managed bridge with running/restart hooks", decls[0])
 	}
 	m := status.NewIntegrationMonitor(status.IntegrationMonitorConfig{
@@ -129,12 +129,15 @@ func TestIntegrationCollectDoesNotCheckRunningOnHeartbeatPath(t *testing.T) {
 	registerWhatsAppFixture(t, 19098)
 
 	block := make(chan struct{})
-	prevRunning := whatsappBridgeRunning
-	whatsappBridgeRunning = func(string) bool { <-block; return true }
+	prevRuntime := whatsappBridgeRuntime
+	whatsappBridgeRuntime = func(context.Context, string, string) status.IntegrationRuntimeState {
+		<-block
+		return status.IntegrationRuntimeRunning
+	}
 	prevRestart := whatsappRestartBridge
 	whatsappRestartBridge = func(context.Context, string) error { return nil }
 	t.Cleanup(func() {
-		whatsappBridgeRunning = prevRunning
+		whatsappBridgeRuntime = prevRuntime
 		whatsappRestartBridge = prevRestart
 	})
 
@@ -174,7 +177,7 @@ func TestIntegrationCollectUnderPointerLockIsReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	registerWhatsAppFixture(t, 19096)
-	stubWhatsAppBridgeRuntime(t, func(string) bool { return true })
+	stubWhatsAppBridgeRuntime(t, status.IntegrationRuntimeRunning)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	holder := newWorkIntegrationMonitor(ctx)
@@ -207,6 +210,25 @@ func TestIntegrationCollectUnderPointerLockIsReadOnly(t *testing.T) {
 		Integrations: holder.health,
 	})
 	before := snapshotHomeTree(t, home)
+	// The declaration emitted while the pointer lock is held must be the full
+	// one, not a degraded one (default account, no key, unmanaged).
+	decls := integrationDeclarations()
+	if len(decls) != 1 {
+		t.Fatalf("declarations under the lock = %+v, want one", decls)
+	}
+	d := decls[0]
+	if d.Integration != "whatsapp" || d.AccountRef != "tenant-1" {
+		t.Errorf("identity under the lock = %s/%s, want whatsapp/tenant-1 (not the default account)", d.Integration, d.AccountRef)
+	}
+	if d.APIKey != "tenant-key-1" {
+		t.Errorf("api key under the lock = %q, want the provisioned tenant key", d.APIKey)
+	}
+	if d.BaseURL != "http://127.0.0.1:19096" {
+		t.Errorf("base url under the lock = %q, want loopback 19096", d.BaseURL)
+	}
+	if !d.Managed || d.Runtime == nil || d.Restart == nil {
+		t.Errorf("declaration under the lock = %+v, want a managed bridge with runtime and restart hooks", d)
+	}
 	collected := make(chan error, 1)
 	go func() {
 		_, err := collector.Collect()
@@ -225,6 +247,18 @@ func TestIntegrationCollectUnderPointerLockIsReadOnly(t *testing.T) {
 	}
 	if m := holderMonitor(holder); m == nil {
 		t.Fatal("the declared integration did not start the monitor")
+	}
+	// The block the monitor publishes while the lock is still held carries the
+	// same full declaration, so a degraded one fails here too.
+	var got []status.IntegrationHealth
+	deadline := time.Now().Add(30 * time.Second)
+	for len(got) == 0 && time.Now().Before(deadline) {
+		if got = holder.health(); len(got) == 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if len(got) != 1 || got[0].Integration != "whatsapp" || got[0].AccountRef != "tenant-1" {
+		t.Fatalf("health under the lock = %+v, want one whatsapp/tenant-1 entry", got)
 	}
 	if changes := diffHomeSnapshots(before, snapshotHomeTree(t, home)); len(changes) > 0 {
 		t.Fatalf("Collect changed files under HOME: %s", strings.Join(changes, ", "))
