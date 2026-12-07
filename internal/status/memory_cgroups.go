@@ -111,6 +111,9 @@ type memoryCgroupSampler struct {
 	lastPersistSeq  uint64
 	lastPersistAt   time.Time
 	stateUnwritable bool
+	// lastWriteOK is true only after a write succeeded and no failure has
+	// happened since, so a no-op persist may clear a stale unwritable flag.
+	lastWriteOK bool
 }
 
 func newMemoryCgroupSampler(probe func() (*memoryCgroupObservation, error)) *memoryCgroupSampler {
@@ -156,7 +159,8 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 		s.pressureGrowth = make(map[string]memoryPressureContributor)
 	}
 	next := make(map[string]memoryCgroupPrevious, len(observation.rows))
-	var pendingKills []memoryCgroupKillDelta
+	pending := make(map[string]memoryCgroupKillDelta)
+	heldBaseline := make(map[string]uint64)
 	for _, sample := range observation.rows {
 		name := sample.row.Name
 		if name == "" || len(name) > 64 {
@@ -179,7 +183,8 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 				kills = sample.oomKills - prior.oomKills
 			}
 			if kills > 0 {
-				pendingKills = append(pendingKills, memoryCgroupKillDelta{name: name, kills: kills})
+				pending[key] = memoryCgroupKillDelta{name: name, kills: kills}
+				heldBaseline[key] = prior.oomKills
 			}
 		}
 		maxAdvanced := known && prior.eventsKnown && sample.eventsKnown &&
@@ -204,10 +209,21 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 	}
 	s.previous = next
 	// Report a kernel OOM delta only after its watermark is persisted, so a
-	// restart inside the write window cannot repeat one delta.
-	if len(pendingKills) > 0 && s.persistState(true) {
-		for _, kill := range pendingKills {
-			s.appendEvent("kernel_oom_kill", kill.name, "memory.events oom_kill increased", kill.kills)
+	// restart inside the write window cannot repeat one delta. When the
+	// persist fails, keep the old oom_kill baseline so the delta is
+	// recomputed and retried on the next heartbeat instead of being lost.
+	if len(pending) > 0 {
+		if !s.persistState(true) {
+			for key, baseline := range heldBaseline {
+				if state, ok := s.previous[key]; ok {
+					state.oomKills = baseline
+					s.previous[key] = state
+				}
+			}
+		} else {
+			for _, kill := range pending {
+				s.appendEvent("kernel_oom_kill", kill.name, "memory.events oom_kill increased", kill.kills)
+			}
 		}
 	}
 	if pressure && !s.hostPressure && s.now().Sub(s.pressureSince) >= time.Minute {

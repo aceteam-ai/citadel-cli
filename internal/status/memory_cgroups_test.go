@@ -243,42 +243,90 @@ func TestMemoryCgroupsReportsUnwritableStateDir(t *testing.T) {
 	if got == nil || got.Reason != "" {
 		t.Fatalf("reason survived a writable directory: %+v", got)
 	}
+	// The held kill delta must be retried exactly once the watermark can be
+	// persisted again.
+	kills := 0
+	for _, event := range got.Events {
+		if event.Kind == "kernel_oom_kill" {
+			kills++
+			if event.Value != 1 {
+				t.Fatalf("deferred kill delta = %+v", event)
+			}
+		}
+	}
+	if kills != 1 {
+		t.Fatalf("deferred kill was not retried exactly once: %+v", got.Events)
+	}
 }
 
-func TestMemoryCgroupsPersistsKillWatermarkBeforeReport(t *testing.T) {
+func TestMemoryCgroupsNonPermissionStateFailureHasNoReownReason(t *testing.T) {
 	dir := t.TempDir()
+	blocker := filepath.Join(dir, "blocker")
+	if err := os.WriteFile(blocker, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	observation := &memoryCgroupObservation{rows: []memoryCgroupSample{{
+		row: MemoryCgroupRow{Name: "worker.scope", Kind: "worker"}, key: "worker.scope",
+	}}}
+	sampler := newMemoryCgroupSampler(func() (*memoryCgroupObservation, error) { return observation, nil })
+	// The state path's parent is a regular file, so MkdirAll fails with
+	// ENOTDIR. That is not a permission failure: it must not produce the
+	// re-own reason and the collect fails open instead.
+	sampler.setStateDir(filepath.Join(blocker, "memory-cgroups"))
+	if got := sampler.collect(8); got != nil {
+		t.Fatalf("non-permission state failure returned a report: %+v", got)
+	}
+	if sampler.stateUnwritable {
+		t.Fatal("non-permission failure marked the state directory unwritable")
+	}
+}
+
+func TestMemoryCgroupsDefersKillReportUntilWatermarkPersists(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions are not enforced for root")
+	}
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "memory-cgroups")
+	if err := os.Mkdir(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
 	observation := &memoryCgroupObservation{rows: []memoryCgroupSample{{
 		row: MemoryCgroupRow{Name: "build.scope", Kind: "lane"},
 		key: "lanes.slice/build.scope", identity: 10, eventsKnown: true, oomKills: 2,
 	}}}
 	probe := func() (*memoryCgroupObservation, error) { return observation, nil }
-	first := newMemoryCgroupSampler(probe)
-	first.setStateDir(dir)
-	if got := first.collect(8); got == nil || len(got.Events) != 0 {
+	sampler := newMemoryCgroupSampler(probe)
+	sampler.setStateDir(locked)
+	if got := sampler.collect(8); got == nil || len(got.Events) != 0 {
 		t.Fatalf("baseline heartbeat = %+v", got)
 	}
+	// The kill delta must not be reported while its watermark cannot be
+	// persisted; it is held and retried once the directory becomes writable
+	// instead of being lost or repeated after a restart. The old code
+	// appended the kill to the event log before persisting anything, so the
+	// locked round must leave the log free of kill events.
 	observation.rows[0].oomKills = 3
-	got := first.collect(8)
-	if got == nil || len(got.Events) != 1 || got.Events[0].Kind != "kernel_oom_kill" || got.Events[0].Value != 1 {
-		t.Fatalf("kill delta = %+v", got)
+	sampler.collect(8)
+	for _, event := range sampler.events {
+		if event.Kind == "kernel_oom_kill" {
+			t.Fatalf("kill reported without a persisted watermark: %+v", event)
+		}
 	}
-	// The watermark must reach disk before the kill is reported, so a restart
-	// inside the write window cannot repeat one delta.
-	var disk memoryCgroupDiskState
-	raw, err := os.ReadFile(filepath.Join(dir, "memory-cgroups-state.json"))
-	if err != nil {
+	if err := os.Chmod(locked, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(raw, &disk); err != nil {
-		t.Fatal(err)
+	got := sampler.collect(8)
+	if got == nil || len(got.Events) != 1 || got.Events[0].Kind != "kernel_oom_kill" ||
+		got.Events[0].Value != 1 || got.Reason != "" {
+		t.Fatalf("deferred kill after unlock = %+v", got)
 	}
-	if prior := disk.Previous["lanes.slice/build.scope"]; prior.OOMKills != 3 || !prior.EventsKnown {
-		t.Fatalf("watermark on disk lagged the reported kill: %+v", prior)
-	}
+	// The reported kill is restored from the persisted watermark; a restart
+	// must not recompute the delta and report it a second time.
 	restarted := newMemoryCgroupSampler(probe)
-	restarted.setStateDir(dir)
+	restarted.setStateDir(locked)
 	got = restarted.collect(8)
-	if len(got.Events) != 1 || got.Events[0].Kind != "kernel_oom_kill" {
+	if got == nil || len(got.Events) != 1 || got.Events[0].Kind != "kernel_oom_kill" || got.Events[0].Value != 1 {
 		t.Fatalf("restart repeated the kill delta: %+v", got.Events)
 	}
 }
