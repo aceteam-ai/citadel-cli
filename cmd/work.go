@@ -3344,6 +3344,10 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 		fmt.Printf("   - %s is running\n", service.Name)
 	}
 
+	if ctx.Err() == nil {
+		restoreStaleGPUPreemptions(configDir)
+	}
+
 	fmt.Printf("--- Service startup: %d started, %d failed, %d skipped ---\n", len(started), failed, skipped)
 	return started
 }

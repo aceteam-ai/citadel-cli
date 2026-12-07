@@ -166,7 +166,7 @@ func startService(serviceName, composeFilePath string, gpuCount ...func() int) e
 
 // launched is notified only after a successful compose-up, never for adoption
 // or an already-running shortcut. Boot uses it to record teardown ownership.
-func startServiceForHost(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), launched ...func()) error {
+func startServiceForHost(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), launched ...func()) (retErr error) {
 	if adopted, err := serviceStartAdmissionForHost(serviceName, probe, adopt); adopted || err != nil {
 		return err
 	}
@@ -351,8 +351,16 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	// GPU admission for a service with a gpu block: stop lower-priority
 	// preemptible services on the GPU, or refuse with the shortfall instead
 	// of starting an engine that would spill to the CPU.
-	if err := admitGPUForStart(serviceName, manifestSvc); err != nil {
-		return err
+	preempted, admitErr := admitGPUForStart(serviceName, manifestSvc)
+	if admitErr != nil {
+		return admitErr
+	}
+	if len(preempted) > 0 {
+		defer func() {
+			if retErr != nil {
+				rollbackGPUPreemption(serviceName, preempted)
+			}
+		}()
 	}
 
 	// Start the service (container either doesn't exist or was just removed)

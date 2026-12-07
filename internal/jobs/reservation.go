@@ -278,7 +278,7 @@ func (h *ServiceHandler) Reserve(ctx JobContext, jobID string, requiredVRAMBytes
 	if err != nil {
 		return nil, fmt.Errorf("reserve %s: failed to load manifest: %w", jobID, err)
 	}
-	pinned := manifest.neverPreemptSet()
+	pinned := manifest.pinnedSet()
 
 	// No exclusion: unlike preemptForVRAM (which excludes the deploy target
 	// itself), a reservation is not necessarily a manifest service — it is a
@@ -350,7 +350,7 @@ func (h *ServiceHandler) ReserveNamed(ctx JobContext, jobID string, names []stri
 		prior[svc.Name] = svc.DesiredStatus
 	}
 	var stop []string
-	for _, candidate := range buildPreemptCandidates(st, "", manifest.neverPreemptSet()) {
+	for _, candidate := range buildPreemptCandidates(st, "", manifest.pinnedSet()) {
 		if !wanted[candidate.Name] {
 			continue
 		}

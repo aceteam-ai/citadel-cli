@@ -151,6 +151,8 @@ func runAllServices() {
 		}
 	}
 
+	restoreStaleGPUPreemptions(configDir)
+
 	fmt.Println("\n🎉 All services are running.")
 
 	// Try to sync SSH keys if configured

@@ -85,7 +85,7 @@ func mustService(t *testing.T, h *ServiceHandler, name string) manifestService {
 
 func TestAdmitGPUPreemptsLowerPriorityWithoutTouchingDesiredStatus(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
-	handled, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
+	handled, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
 	if err != nil || !handled {
 		t.Fatalf("admitGPU = %v, %v; want handled, nil", handled, err)
 	}
@@ -106,7 +106,7 @@ func TestAdmitGPUPreemptsLowerPriorityWithoutTouchingDesiredStatus(t *testing.T)
 
 func TestAdmitGPUPreemptsSeveral(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(9000, running("voice", 6000), running("image", 5000)))
-	if _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
+	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(exec.stopped, []string{"voice", "image"}) {
@@ -121,7 +121,7 @@ func TestAdmitGPUPreemptsSeveral(t *testing.T) {
 
 func TestAdmitGPURefusesWithShortfallAndStopsNothing(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(2000, running("voice", 6000)))
-	_, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
+	_, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
 	if err == nil || !strings.Contains(err.Error(), "short by 12000 MB") {
 		t.Fatalf("want refusal naming 12000 MB shortfall, got %v", err)
 	}
@@ -139,7 +139,7 @@ func TestAdmitGPURefusesWithShortfallAndStopsNothing(t *testing.T) {
 
 func TestAdmitGPUNonPreemptibleBlocks(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(12000, running("ocr", 10000)))
-	_, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
+	_, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
 	if err == nil || !strings.Contains(err.Error(), "ocr (not preemptible)") || !strings.Contains(err.Error(), "short by 8000 MB") {
 		t.Fatalf("want refusal blocked by ocr, got %v", err)
 	}
@@ -153,7 +153,7 @@ func TestAdmitGPULowerPriorityCannotEvictHigher(t *testing.T) {
 	// reconciler) while the engine still runs, is refused rather than
 	// evicting the engine.
 	h, exec := arbitrationHandler(t, oneGPU(3000, running("engine", 20000)))
-	_, err := h.admitGPU(testCtx(), mustService(t, h, "voice"), 0)
+	_, _, err := h.admitGPU(testCtx(), mustService(t, h, "voice"), 0)
 	if err == nil || !strings.Contains(err.Error(), "engine (priority 10)") {
 		t.Fatalf("want refusal held by engine, got %v", err)
 	}
@@ -164,7 +164,7 @@ func TestAdmitGPULowerPriorityCannotEvictHigher(t *testing.T) {
 
 func TestAdmitGPUWithoutGPUBlockIsNotHandled(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(0, running("voice", 6000)))
-	handled, err := h.admitGPU(testCtx(), manifestService{Name: "plain"}, 8<<30)
+	handled, _, err := h.admitGPU(testCtx(), manifestService{Name: "plain"}, 8<<30)
 	if handled || err != nil || len(exec.stopped) != 0 {
 		t.Fatalf("no gpu block: handled=%v err=%v stopped=%v", handled, err, exec.stopped)
 	}
@@ -172,7 +172,7 @@ func TestAdmitGPUWithoutGPUBlockIsNotHandled(t *testing.T) {
 
 func TestAdmitGPUUnknownInventoryAdmits(t *testing.T) {
 	h, exec := arbitrationHandler(t, &status.NodeStatus{Services: []status.ServiceInfo{running("voice", 6000)}})
-	handled, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
+	handled, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
 	if !handled || err != nil || len(exec.stopped) != 0 {
 		t.Fatalf("no GPU reported: handled=%v err=%v stopped=%v", handled, err, exec.stopped)
 	}
@@ -180,7 +180,7 @@ func TestAdmitGPUUnknownInventoryAdmits(t *testing.T) {
 
 func TestAdmitGPUServiceOutsideManifestIsNeverPreempted(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(2000, running("stranger", 20000)))
-	_, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
+	_, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
 	if err == nil || len(exec.stopped) != 0 {
 		t.Fatalf("an unmanifested holder must block, got err=%v stopped=%v", err, exec.stopped)
 	}
@@ -198,7 +198,7 @@ func TestAdmitGPUMultiGPUUsesPerGPUFootprint(t *testing.T) {
 		Services: []status.ServiceInfo{voice, image},
 	}
 	h, exec := arbitrationHandler(t, st)
-	if _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
+	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(exec.stopped, []string{"voice"}) {
@@ -208,7 +208,7 @@ func TestAdmitGPUMultiGPUUsesPerGPUFootprint(t *testing.T) {
 
 func TestRestorePreemptedRestartsAfterRelease(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(9000, running("voice", 6000), running("image", 5000)))
-	if _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
+	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
 	restored, err := h.RestorePreempted(testCtx(), "engine")
@@ -232,7 +232,7 @@ func TestRestorePreemptedRestartsAfterRelease(t *testing.T) {
 
 func TestRestorePreemptedLeavesOperatorStoppedServiceStopped(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
-	if _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
+	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.setDesiredStatusInManifestFile("voice", "stopped"); err != nil {
@@ -250,7 +250,7 @@ func TestRestorePreemptedLeavesOperatorStoppedServiceStopped(t *testing.T) {
 
 func TestRestorePreemptedFailureKeepsMarker(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
-	if _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
+	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
 	exec.failStart = map[string]bool{"voice": true}
@@ -264,7 +264,7 @@ func TestRestorePreemptedFailureKeepsMarker(t *testing.T) {
 
 func TestServiceStopJobRestoresPreemptedServices(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
-	if _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
+	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
 	stop := &nexus.Job{ID: "j-stop", Type: "SERVICE_STOP", Payload: map[string]string{"service": "engine"}}
@@ -281,7 +281,7 @@ func TestServiceStopJobRestoresPreemptedServices(t *testing.T) {
 
 func TestServiceStopJobOnVictimMakesItOperatorStopped(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
-	if _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
+	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
 	// The operator stops the (already preempted) voice service.
@@ -330,7 +330,7 @@ func TestNeverPreemptSetIncludesPreemptibleFalse(t *testing.T) {
 
 func TestGPUArbitrationStatesReportPreemption(t *testing.T) {
 	h, _ := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
-	if _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
+	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
 	states, err := h.GPUArbitrationStates()
@@ -385,6 +385,108 @@ func TestConfigApplyManifestRoundTripKeepsGPUBlockAndMarkers(t *testing.T) {
 			if s.PreemptedBy != "engine" || s.PreemptReason != "why" {
 				t.Fatalf("voice markers lost: %q %q", s.PreemptedBy, s.PreemptReason)
 			}
+		}
+	}
+}
+
+func TestAdmitGPUHeldVictimWithoutGPUBlockIsRefused(t *testing.T) {
+	// A victim with no gpu block was preempted as priority 0. While its
+	// preemptor runs, a restart (reconciler, boot, operator) must not put it
+	// back on the GPU unchecked.
+	const manifest = arbitrationManifestYAML + `  - name: plain
+    type: native
+    compose_file: ./services/plain.yml
+    preempted_by: engine
+`
+	h, exec := newReservationTestHandlerWithManifest(t, manifest, oneGPU(3000, running("engine", 20000)))
+	h.serviceRunningFn = func(name string) bool { return name == "engine" }
+	handled, _, err := h.admitGPU(testCtx(), mustService(t, h, "plain"), 0)
+	var refused *GPUAdmissionError
+	if !handled || !errors.As(err, &refused) || !strings.Contains(err.Error(), "preempted for the GPU by engine") {
+		t.Fatalf("want refusal while engine runs, got handled=%v err=%v", handled, err)
+	}
+	if len(exec.stopped) != 0 {
+		t.Fatalf("stopped %v", exec.stopped)
+	}
+
+	// Once the engine is down the marker is stale: legacy path, start allowed.
+	h.serviceRunningFn = func(string) bool { return false }
+	handled, _, err = h.admitGPU(testCtx(), mustService(t, h, "plain"), 0)
+	if handled || err != nil {
+		t.Fatalf("stale marker without gpu block: handled=%v err=%v", handled, err)
+	}
+}
+
+func TestAdmitGPUHeldVictimWithUnknownInventoryIsRefused(t *testing.T) {
+	h, _ := arbitrationHandler(t, &status.NodeStatus{})
+	if err := h.setPreemptedMarkersInManifestFile("voice", "engine", "why"); err != nil {
+		t.Fatal(err)
+	}
+	h.serviceRunningFn = func(name string) bool { return name == "engine" }
+	_, _, err := h.admitGPU(testCtx(), mustService(t, h, "voice"), 0)
+	if err == nil {
+		t.Fatal("a held victim must not start fail-open when the GPU inventory is unknown")
+	}
+}
+
+func TestAdmitGPUMidPlanStopFailureRollsBack(t *testing.T) {
+	h, exec := arbitrationHandler(t, oneGPU(9000, running("voice", 6000), running("image", 5000)))
+	exec.failStop = map[string]bool{"image": true}
+	_, preempted, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
+	if err == nil || len(preempted) != 0 {
+		t.Fatalf("want error and nothing left preempted, got %v %v", preempted, err)
+	}
+	if !reflect.DeepEqual(exec.started, []string{"voice", "image"}) {
+		t.Fatalf("rollback should restart both tagged services, started %v", exec.started)
+	}
+	for _, name := range []string{"voice", "image"} {
+		if got := mustService(t, h, name).PreemptedBy; got != "" {
+			t.Fatalf("%s still tagged %q after rollback", name, got)
+		}
+	}
+}
+
+func TestRollbackPreemptionAfterFailedTargetStart(t *testing.T) {
+	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
+	_, preempted, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
+	if err != nil || !reflect.DeepEqual(preempted, []string{"voice"}) {
+		t.Fatalf("admit: %v %v", preempted, err)
+	}
+	// The engine's own start fails; the caller rolls back.
+	if err := h.RollbackPreemption(testCtx(), "engine", preempted); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(exec.started, []string{"voice"}) || mustService(t, h, "voice").PreemptedBy != "" {
+		t.Fatalf("voice not restored: started %v", exec.started)
+	}
+}
+
+func TestRestoreStalePreemptionsAfterPreemptorFailedToStart(t *testing.T) {
+	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
+	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
+		t.Fatal(err)
+	}
+	h.serviceRunningFn = func(name string) bool { return name == "engine" }
+	if restored, err := h.RestoreStalePreemptions(testCtx()); err != nil || len(restored) != 0 {
+		t.Fatalf("engine still holds the GPU: restored=%v err=%v", restored, err)
+	}
+	h.serviceRunningFn = func(string) bool { return false }
+	restored, err := h.RestoreStalePreemptions(testCtx())
+	if err != nil || !reflect.DeepEqual(restored, []string{"voice"}) || !reflect.DeepEqual(exec.started, []string{"voice"}) {
+		t.Fatalf("engine is down: restored=%v started=%v err=%v", restored, exec.started, err)
+	}
+}
+
+func TestStopSucceededRequiresNotRunning(t *testing.T) {
+	cases := map[string]bool{
+		`{"name":"e","running":false,"action":"stop"}`:                true,
+		`{"name":"e","running":true,"action":"stop","message":"ext"}`: false,
+		`{"name":"e","running":false,"action":"stop","error":"boom"}`: false,
+		``: false,
+	}
+	for in, want := range cases {
+		if got := stopSucceeded([]byte(in)); got != want {
+			t.Errorf("stopSucceeded(%q) = %v, want %v", in, got, want)
 		}
 	}
 }

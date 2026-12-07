@@ -30,16 +30,49 @@ var gpuArbitrationConfigDir = func() string {
 }
 
 // admitGPUForStart runs GPU admission before a CLI or boot start of a service
-// that declares a gpu block. Services without one are untouched.
-func admitGPUForStart(serviceName string, svc Service) error {
-	if svc.GPU == nil {
-		return nil
+// that declares a gpu block or is still marked preempted, returning the
+// services it stopped. Other services are untouched.
+func admitGPUForStart(serviceName string, svc Service) ([]string, error) {
+	if svc.GPU == nil && svc.PreemptedBy == "" {
+		return nil, nil
 	}
 	configDir := gpuArbitrationConfigDir()
 	if configDir == "" {
-		return nil
+		return nil, nil
 	}
 	return jobs.NewServiceHandler(configDir).AdmitGPUStart(cliGPUJobContext(), serviceName)
+}
+
+// rollbackGPUPreemption restarts the services admission stopped for
+// serviceName when its start then failed and it is not running.
+func rollbackGPUPreemption(serviceName string, preempted []string) {
+	configDir := gpuArbitrationConfigDir()
+	if configDir == "" || len(preempted) == 0 {
+		return
+	}
+	h := jobs.NewServiceHandler(configDir)
+	if h.ServiceRunning(serviceName) {
+		return
+	}
+	if err := h.RollbackPreemption(cliGPUJobContext(), serviceName, preempted); err != nil {
+		fmt.Printf("   ⚠️  %v\n", err)
+	}
+}
+
+// restoreStaleGPUPreemptions runs after a boot pass: services whose
+// preemptor did not come up (or is gone or operator-stopped) are restarted
+// instead of staying down until the next operator action.
+func restoreStaleGPUPreemptions(configDir string) {
+	if configDir == "" {
+		return
+	}
+	restored, err := jobs.NewServiceHandler(configDir).RestoreStalePreemptions(cliGPUJobContext())
+	for _, name := range restored {
+		fmt.Printf("   Restarted %s: the service that preempted it is not holding the GPU\n", name)
+	}
+	if err != nil {
+		fmt.Printf("   ⚠️  %v\n", err)
+	}
 }
 
 // clearGPUPreemptionAfterStart ends a preemption once the service is up.

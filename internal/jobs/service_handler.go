@@ -149,6 +149,9 @@ type ServiceHandler struct {
 	// StopServiceByName / StartServiceByName.
 	stopServiceFn  func(name string) error
 	startServiceFn func(name string) error
+	// serviceRunningFn, when non-nil, overrides the running probe GPU
+	// arbitration uses to decide whether a preemptor still holds the GPU.
+	serviceRunningFn func(name string) bool
 	// startWithModelFn overrides only the local exclusive start transaction in
 	// tests, avoiding a live container runtime while exercising rollback order.
 	startWithModelFn func(JobContext, string, string, uint64) ([]byte, error)
@@ -426,6 +429,9 @@ func (h *ServiceHandler) serviceStatus(ctx context.Context, svc manifestService)
 // which always fits (fail-safe on an absent signal).
 func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model string, requiredVRAMBytes, requiredRAMBytes uint64, trustRemoteCode trustRemoteCodeIntent) ([]byte, error) {
 	kind := h.resolveKind(svc)
+	// startedOK is set once the start succeeds; a GPU preemption rollback
+	// registered below runs only when it stays false.
+	startedOK := false
 
 	var err error
 	// appliedModel is the model this start serves via compose env interpolation;
@@ -675,11 +681,23 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// applyRAMIsolation's RAM-preflight doc comment for the fail-open/
 		// fail-closed contract).
 		if !h.dockerServiceRunning(svc.Name) {
-			// A service with a gpu block goes through priority-aware GPU
-			// admission (gpu_arbitration.go); others keep #577's preemption.
-			handled, admitErr := h.admitGPU(ctx, svc, requiredVRAMBytes)
+			// A service with a gpu block (or a live preemption marker) goes
+			// through priority-aware GPU admission (gpu_arbitration.go);
+			// others keep #577's preemption.
+			handled, preempted, admitErr := h.admitGPU(ctx, svc, requiredVRAMBytes)
 			if admitErr != nil {
 				return nil, admitErr
+			}
+			if len(preempted) > 0 {
+				// If this start does not end with the target running, put the
+				// services it displaced back rather than leave them down.
+				defer func() {
+					if !startedOK && !h.dockerServiceRunning(svc.Name) {
+						if rbErr := h.RollbackPreemption(ctx, svc.Name, preempted); rbErr != nil {
+							ctx.Log("warning", "     - [gpu] %v", rbErr)
+						}
+					}
+				}()
 			}
 			if !handled {
 				if err := h.preemptForVRAM(ctx, svc, requiredVRAMBytes); err != nil {
@@ -785,6 +803,7 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		})
 	}
 
+	startedOK = true
 	// A successful start ends any GPU preemption of this service.
 	if svc.PreemptedBy != "" {
 		if clearErr := h.setPreemptedMarkersInManifestFile(svc.Name, "", ""); clearErr != nil {

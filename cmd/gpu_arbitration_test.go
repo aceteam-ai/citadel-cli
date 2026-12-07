@@ -128,7 +128,7 @@ func TestAdmitGPUForStartSkipsServicesWithoutGPUBlock(t *testing.T) {
 	defer func() { gpuArbitrationConfigDir = old }()
 	called := false
 	gpuArbitrationConfigDir = func() string { called = true; return "" }
-	if err := admitGPUForStart("plain", Service{Name: "plain"}); err != nil || called {
+	if _, err := admitGPUForStart("plain", Service{Name: "plain"}); err != nil || called {
 		t.Fatalf("no gpu block must not even resolve the manifest: err=%v called=%v", err, called)
 	}
 }

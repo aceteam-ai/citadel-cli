@@ -4063,15 +4063,21 @@ markers, so no rewrite drops them.
   (SERVICE_START docker branch, and `cmd.admitGPUForStart` in
   `startServiceForHost`). Targets without a block keep `preemptForVRAM`.
   Victims are tagged `preempted_by` BEFORE the stop and their
-  `desired_status` is never written.
+  `desired_status` is never written. If the target's start then fails, the
+  caller hands the stopped victims to `RollbackPreemption`. A service still
+  tagged by a running preemptor is refused unless admission proves it fits,
+  so a block-less victim cannot be restarted beside the engine.
 - `jobs.ServiceHandler.RestorePreempted` owns restore after the preemptor's
   operator stop (SERVICE_STOP job, `cmd.afterOperatorStop` from `citadel
   stop`, module stop and the TUI). A victim that is now desired-stopped only
   loses its tag.
 - `cmd.servicePreemptionHeld` is the boot/health predicate: a tagged service
   stays down only while its preemptor is installed and not desired-stopped.
+  After each boot pass `RestoreStalePreemptions` restarts victims whose
+  preemptor is not running.
 - `neverPreemptSet` makes `preemptible: false` behave like `pinned_services`
-  for the older eviction paths too (`preemptForVRAM`, `Reserve*`).
+  in `preemptForVRAM` too. Job-scoped reservations (`Reserve*`) still honor
+  only `pinned_services`.
 - Per-GPU placement of running services comes from
   `ServiceFootprint.VRAMMBByGPU` (compute-apps `gpu_uuid`). Without it, a
   holder is placed only on a single-GPU node.

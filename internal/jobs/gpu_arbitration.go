@@ -19,7 +19,9 @@ package jobs
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,8 +35,9 @@ import (
 const mib = 1 << 20
 
 // neverPreemptSet is pinned_services plus every service whose gpu block sets
-// preemptible: false. The VRAM eviction paths (preemptForVRAM, Reserve,
-// ReserveExclusive, ReserveNamed) treat both as pinned.
+// preemptible: false. preemptForVRAM (the SERVICE_START path for targets
+// without a gpu block) treats both as pinned. Job-scoped reservations
+// (Reserve, ReserveExclusive, ReserveNamed) keep using pinned_services only.
 func (m *serviceManifest) neverPreemptSet() map[string]bool {
 	set := m.pinnedSet()
 	for _, s := range m.Services {
@@ -129,42 +132,61 @@ func gpuHoldersFrom(st *status.NodeStatus, exclude string, manifest *serviceMani
 	return out
 }
 
-// admitGPU runs GPU admission for svc when it declares a gpu block. handled
-// is false for a service without one, so the caller keeps the legacy
-// preemptForVRAM path. An unknown requirement or an unreadable GPU inventory
-// admits the start (never evict on an absent signal); a start that cannot fit
-// even after preemption is refused with the shortfall in MB, before anything
-// is stopped.
-func (h *ServiceHandler) admitGPU(ctx JobContext, svc manifestService, payloadVRAMBytes uint64) (handled bool, err error) {
-	if svc.GPU == nil {
-		return false, nil
+// admitGPU runs GPU admission for svc. handled is false for a service with
+// no gpu block and no live preemption marker, so the caller keeps the legacy
+// preemptForVRAM path. preempted lists the services this call stopped, so a
+// caller whose start then fails can hand them to RollbackPreemption.
+//
+// An unknown requirement or an unreadable GPU inventory admits the start
+// (never evict on an absent signal), with one exception: a service still
+// preempted by a running preemptor is refused unless admission can prove it
+// fits, so a restart of a block-less or unsized victim cannot land back on
+// the GPU beside the engine that displaced it. A start that cannot fit even
+// after preemption is refused with the shortfall in MB before anything is
+// stopped.
+func (h *ServiceHandler) admitGPU(ctx JobContext, svc manifestService, payloadVRAMBytes uint64) (handled bool, preempted []string, err error) {
+	if svc.GPU == nil && svc.PreemptedBy == "" {
+		return false, nil, nil
 	}
 	if err := svc.GPU.Validate(); err != nil {
-		return true, fmt.Errorf("cannot start %s: %w", svc.Name, err)
-	}
-	need := gpuRequirementMB(svc, payloadVRAMBytes)
-	if need <= 0 {
-		ctx.Log("info", "     - [gpu] %s declares no vram_mb and has no engine estimate; admission skipped", svc.Name)
-		return true, nil
-	}
-	st, err := h.collectNodeStatus()
-	if err != nil {
-		ctx.Log("warning", "     - [gpu] could not collect node status: %v; admission skipped for %s", err, svc.Name)
-		return true, nil
-	}
-	inventory := gpuInventoryFrom(st.GPU)
-	if len(inventory) == 0 {
-		ctx.Log("info", "     - [gpu] no GPU memory reported; admission skipped for %s", svc.Name)
-		return true, nil
-	}
-	for _, s := range st.Services {
-		if s.Name == svc.Name && s.Status == status.ServiceStatusRunning {
-			return true, nil // already holds its VRAM
-		}
+		return true, nil, fmt.Errorf("cannot start %s: %w", svc.Name, err)
 	}
 	manifest, err := h.loadManifest()
 	if err != nil {
-		return true, fmt.Errorf("cannot start %s: load manifest for GPU admission: %w", svc.Name, err)
+		return true, nil, fmt.Errorf("cannot start %s: load manifest for GPU admission: %w", svc.Name, err)
+	}
+	held := svc.PreemptedBy != "" && h.preemptorHolds(manifest, svc.PreemptedBy)
+	unproven := func(why string) (bool, []string, error) {
+		if held {
+			return true, nil, &GPUAdmissionError{Service: svc.Name, Reason: fmt.Sprintf(
+				"cannot start %s: it was preempted for the GPU by %s, which is still running, and %s; stop %s first or declare gpu.vram_mb",
+				svc.Name, svc.PreemptedBy, why, svc.PreemptedBy)}
+		}
+		if svc.GPU == nil {
+			return false, nil, nil // stale marker, no block: legacy path
+		}
+		ctx.Log("info", "     - [gpu] %s; admission skipped for %s", why, svc.Name)
+		return true, nil, nil
+	}
+	if svc.GPU == nil {
+		return unproven("it declares no gpu block")
+	}
+	need := gpuRequirementMB(svc, payloadVRAMBytes)
+	if need <= 0 {
+		return unproven("its VRAM requirement is unknown")
+	}
+	st, err := h.collectNodeStatusForAdmission(manifest)
+	if err != nil {
+		return unproven(fmt.Sprintf("node status is unavailable (%v)", err))
+	}
+	inventory := gpuInventoryFrom(st.GPU)
+	if len(inventory) == 0 {
+		return unproven("no GPU memory is reported")
+	}
+	for _, s := range st.Services {
+		if s.Name == svc.Name && s.Status == status.ServiceStatusRunning {
+			return true, nil, nil // already holds its VRAM
+		}
 	}
 	plan := status.PlanGPUAdmission(inventory, gpuHoldersFrom(st, svc.Name, manifest, inventory), status.GPUAdmissionRequest{
 		Name:     svc.Name,
@@ -172,26 +194,30 @@ func (h *ServiceHandler) admitGPU(ctx JobContext, svc manifestService, payloadVR
 		Priority: svc.GPU.Priority,
 	})
 	if !plan.Fits {
-		return true, &GPUAdmissionError{Service: svc.Name, ShortfallMB: plan.ShortfallMB, Reason: plan.Reason}
+		return true, nil, &GPUAdmissionError{Service: svc.Name, ShortfallMB: plan.ShortfallMB, Reason: plan.Reason}
 	}
 	ctx.Log("info", "     - [gpu] %s", plan.Reason)
 	for _, victim := range plan.Preempt {
 		// Record first, then stop: a crash between the two leaves a tagged
-		// service that RestorePreempted or a later boot can still recover.
+		// service that a restore or the next boot can still recover.
 		if err := h.setPreemptedMarkersInManifestFile(victim, svc.Name, plan.Reason); err != nil {
-			return true, fmt.Errorf("cannot start %s: could not record preemption of %s: %w", svc.Name, victim, err)
+			err = fmt.Errorf("cannot start %s: could not record preemption of %s: %w", svc.Name, victim, err)
+			return true, nil, errors.Join(err, h.RollbackPreemption(ctx, svc.Name, preempted))
 		}
 		ctx.Log("info", "     - [gpu] stopping %s for %s", victim, svc.Name)
+		preempted = append(preempted, victim)
 		if err := h.stopByName(victim); err != nil {
-			return true, fmt.Errorf("cannot start %s: failed to preempt %s: %w", svc.Name, victim, err)
+			err = fmt.Errorf("cannot start %s: failed to preempt %s: %w", svc.Name, victim, err)
+			return true, nil, errors.Join(err, h.RollbackPreemption(ctx, svc.Name, preempted))
 		}
 	}
-	return true, nil
+	return true, preempted, nil
 }
 
 // GPUAdmissionError is a start refused by GPU admission: the service does not
-// fit on any GPU even after every eligible preemption. Boot paths treat it as
-// a skip rather than a fatal error.
+// fit on any GPU even after every eligible preemption, or it is still held
+// down by a running preemptor. Boot paths treat it as a skip rather than a
+// fatal error.
 type GPUAdmissionError struct {
 	Service     string
 	ShortfallMB int
@@ -201,22 +227,131 @@ type GPUAdmissionError struct {
 func (e *GPUAdmissionError) Error() string { return e.Reason }
 
 // AdmitGPUStart runs GPU admission for a manifest service about to be started
-// outside a SERVICE_START job (boot, `citadel service start`, module start).
-// A service with no gpu block, or a node with no manifest, is a no-op.
-func (h *ServiceHandler) AdmitGPUStart(ctx JobContext, name string) error {
+// outside a SERVICE_START job (boot, `citadel service start`, module start),
+// returning the services it preempted. A service with no gpu block and no
+// preemption marker, or a node with no manifest, is a no-op.
+func (h *ServiceHandler) AdmitGPUStart(ctx JobContext, name string) ([]string, error) {
 	manifest, err := h.loadManifest()
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("cannot start %s: load manifest for GPU admission: %w", name, err)
+		return nil, fmt.Errorf("cannot start %s: load manifest for GPU admission: %w", name, err)
 	}
 	svc, ok := h.findService(manifest, name)
-	if !ok || svc.GPU == nil {
-		return nil
+	if !ok {
+		return nil, nil
 	}
-	_, err = h.admitGPU(ctx, svc, 0)
-	return err
+	_, preempted, err := h.admitGPU(ctx, svc, 0)
+	return preempted, err
+}
+
+// RollbackPreemption restarts victims that admission stopped for by when
+// by's own start then failed, and clears their markers. It starts them
+// without taking the held-service guard: callers are either already inside
+// it (CLI starts) or restoring the state that existed before this start.
+// Failures keep the marker; the next boot's RestoreStalePreemptions retries.
+func (h *ServiceHandler) RollbackPreemption(ctx JobContext, by string, victims []string) error {
+	var errs []error
+	for _, name := range victims {
+		ctx.Log("info", "     - [gpu] %s did not start; restarting %s", by, name)
+		if err := h.startByName(name); err != nil {
+			errs = append(errs, fmt.Errorf("restart %s after failed start of %s: %w", name, by, err))
+			continue
+		}
+		if err := h.setPreemptedMarkersInManifestFile(name, "", ""); err != nil {
+			errs = append(errs, fmt.Errorf("clear preemption marker on %s: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// RestoreStalePreemptions restores services whose preemptor no longer holds
+// the GPU: it is gone from the manifest, operator-stopped, or not running
+// (for example its own start failed at boot). Boot paths call it after
+// starting the manifest, outside the held-service guard.
+func (h *ServiceHandler) RestoreStalePreemptions(ctx JobContext) ([]string, error) {
+	manifest, err := h.loadManifest()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var restored []string
+	var errs []error
+	for _, s := range manifest.Services {
+		by := s.PreemptedBy
+		if by == "" || seen[by] {
+			continue
+		}
+		seen[by] = true
+		if h.preemptorHolds(manifest, by) {
+			continue
+		}
+		r, err := h.RestorePreempted(ctx, by)
+		restored = append(restored, r...)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return restored, errors.Join(errs...)
+}
+
+// ServiceRunning reports whether the named manifest service is running.
+func (h *ServiceHandler) ServiceRunning(name string) bool {
+	manifest, err := h.loadManifest()
+	if err != nil {
+		return false
+	}
+	svc, ok := h.findService(manifest, name)
+	return ok && h.serviceRunning(svc)
+}
+
+// preemptorHolds reports whether by still holds the GPU it preempted for: it
+// is in the manifest, not operator-stopped, and running.
+func (h *ServiceHandler) preemptorHolds(manifest *serviceManifest, by string) bool {
+	svc, ok := h.findService(manifest, by)
+	if !ok || strings.EqualFold(strings.TrimSpace(svc.DesiredStatus), "stopped") {
+		return false
+	}
+	return h.serviceRunning(svc)
+}
+
+// serviceRunning reports whether a manifest service is running, through the
+// serviceRunningFn test seam or the SERVICE_STATUS probe.
+func (h *ServiceHandler) serviceRunning(svc manifestService) bool {
+	if h.serviceRunningFn != nil {
+		return h.serviceRunningFn(svc.Name)
+	}
+	out, err := h.serviceStatus(context.Background(), svc)
+	if err != nil {
+		return false
+	}
+	var parsed serviceResult
+	return json.Unmarshal(out, &parsed) == nil && parsed.Running
+}
+
+// collectNodeStatusForAdmission collects node status with the manifest's
+// services listed, so module services that are not embedded engines still
+// appear (with footprints) as GPU holders. Tests inject collectStatus.
+func (h *ServiceHandler) collectNodeStatusForAdmission(manifest *serviceManifest) (*status.NodeStatus, error) {
+	if h.collectStatus != nil {
+		return h.collectStatus()
+	}
+	var configs []status.ServiceConfig
+	for _, s := range manifest.Services {
+		if s.ComposeFile == "" {
+			continue
+		}
+		path := s.ComposeFile
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(h.ConfigDir, path)
+		}
+		configs = append(configs, status.ServiceConfig{Name: s.Name, Type: s.Type, ComposeFile: path})
+	}
+	return status.NewCollector(status.CollectorConfig{ConfigDir: h.ConfigDir, Services: configs}).Collect()
 }
 
 // ClearPreemption removes name's preemption markers after it started
@@ -406,11 +541,12 @@ func (h *ServiceHandler) setPreemptedMarkersInManifestFile(name, by, reason stri
 }
 
 // stopSucceeded reports whether a serviceStop result describes a completed
-// stop (no Error field).
+// stop: no error, and not still running (an adopted or host-managed engine
+// reports Running with no error, and still holds its GPU).
 func stopSucceeded(result []byte) bool {
 	var parsed serviceResult
 	if len(result) == 0 || json.Unmarshal(result, &parsed) != nil {
 		return false
 	}
-	return parsed.Error == ""
+	return parsed.Error == "" && !parsed.Running
 }

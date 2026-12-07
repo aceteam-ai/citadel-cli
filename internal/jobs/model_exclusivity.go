@@ -199,7 +199,7 @@ func (h *ServiceHandler) ReserveExclusive(ctx JobContext, jobID, exclude string)
 	if err != nil {
 		return nil, fmt.Errorf("reserve exclusive %s: failed to load manifest: %w", jobID, err)
 	}
-	pinned := manifest.neverPreemptSet()
+	pinned := manifest.pinnedSet()
 
 	candidates := buildPreemptCandidates(st, exclude, pinned)
 	var stop []string
