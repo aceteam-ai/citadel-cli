@@ -1,0 +1,286 @@
+package sessiontranscript
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/sessionsearch"
+)
+
+const (
+	maxProjectDirs  = 4096
+	maxDayDirs      = 2048
+	maxDirNames     = 4096
+	claudeProjects  = ".claude/projects"
+	codexSessionDir = ".codex/sessions"
+)
+
+var (
+	slugName    = regexp.MustCompile(`^[A-Za-z0-9._-]{1,255}$`)
+	claudeFile  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$`)
+	codexRollup = regexp.MustCompile(`^rollout-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$`)
+	digits      = regexp.MustCompile(`^[0-9]+$`)
+)
+
+// File is an opened transcript. It is a Source.
+type File struct{ f *os.File }
+
+func (f *File) ReadAt(p []byte, off int64) (int, error) { return f.f.ReadAt(p, off) }
+
+// Size stats the open descriptor, so growth is visible and a replaced path is not.
+func (f *File) Size() (int64, error) {
+	info, err := f.f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
+// Close releases the descriptor.
+func (f *File) Close() error { return f.f.Close() }
+
+// allowedRel is the per-adapter path allowlist. A path is acceptable only
+// when it has exactly the shape of that harness's session file for this id.
+// Credential and auth files that sit beside transcripts never match.
+func allowedRel(harness, id, rel string) bool {
+	if !sessionUUID.MatchString(id) || rel != path.Clean(rel) || strings.Contains(rel, "\\") {
+		return false
+	}
+	switch harness {
+	case "claude":
+		dir, name := path.Split(rel)
+		slug, ok := strings.CutPrefix(dir, claudeProjects+"/")
+		slug = strings.TrimSuffix(slug, "/")
+		return ok && slug != "." && slug != ".." && slugName.MatchString(slug) &&
+			name == id+".jsonl" && claudeFile.MatchString(name)
+	case "codex":
+		rest, ok := strings.CutPrefix(rel, codexSessionDir+"/")
+		if !ok {
+			return false
+		}
+		parts := strings.Split(rest, "/")
+		if len(parts) != 4 || !digits.MatchString(parts[0]) || len(parts[0]) != 4 ||
+			!digits.MatchString(parts[1]) || len(parts[1]) != 2 || !digits.MatchString(parts[2]) || len(parts[2]) != 2 {
+			return false
+		}
+		m := codexRollup.FindStringSubmatch(parts[3])
+		return len(m) == 2 && m[1] == id
+	}
+	return false
+}
+
+// OpenSession finds and opens the one transcript file named by a session id
+// from a lane binding. The id selects the file; nothing here picks by recency,
+// working directory or content, and no file other than the match is opened.
+//
+// home and uid come from the caller; a remote request must never supply them.
+// The directory lookups read names only, within fixed bounds, and a name that
+// matches more than once is refused as ambiguous.
+func OpenSession(home string, uid int, harness, id string) (*File, error) {
+	id = strings.ToLower(id)
+	if harness != "claude" && harness != "codex" {
+		return nil, ErrHarness
+	}
+	if !sessionUUID.MatchString(id) {
+		return nil, ErrRefused
+	}
+	if !sessionsearch.OwnerSupported(uid) || !pathIsAbs(home) {
+		return nil, ErrUnavailable
+	}
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	defer root.Close()
+	var rels []string
+	var refused bool
+	switch harness {
+	case "claude":
+		rels, refused, err = claudeCandidates(root, uid, id)
+	case "codex":
+		rels, refused, err = codexCandidates(root, uid, id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var matches []string
+	for _, rel := range rels {
+		if !allowedRel(harness, id, rel) {
+			refused = true
+			continue
+		}
+		info, err := root.Lstat(rel)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			refused = true
+			continue
+		}
+		matches = append(matches, rel)
+	}
+	switch {
+	case len(matches) > 1:
+		return nil, ErrAmbiguous
+	case len(matches) == 0 && refused:
+		return nil, ErrRefused
+	case len(matches) == 0:
+		return nil, ErrNotFound
+	}
+	return openAllowed(root, uid, harness, id, matches[0])
+}
+
+// openAllowed re-checks the allowlist and opens with the owner and symlink
+// discipline shared with session search.
+func openAllowed(root *os.Root, uid int, harness, id, rel string) (*File, error) {
+	if !allowedRel(harness, id, rel) {
+		return nil, ErrRefused
+	}
+	f, err := sessionsearch.OpenOwned(root, rel, uid, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, ErrRefused
+	}
+	return &File{f: f}, nil
+}
+
+func pathIsAbs(p string) bool { return filepath.IsAbs(p) }
+
+// dirNames lists up to max names of an owned directory. ok is false when the
+// directory does not exist.
+func dirNames(root *os.Root, uid int, rel string, max int) (names []os.DirEntry, ok bool, err error) {
+	d, err := sessionsearch.OpenOwned(root, rel, uid, true)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, ErrRefused
+	}
+	defer d.Close()
+	entries, err := d.ReadDir(max + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, false, ErrUnavailable
+	}
+	if len(entries) > max {
+		return nil, false, ErrUnavailable
+	}
+	return entries, true, nil
+}
+
+func claudeCandidates(root *os.Root, uid int, id string) (rels []string, refused bool, err error) {
+	entries, ok, err := dirNames(root, uid, claudeProjects, maxProjectDirs)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 || !e.IsDir() {
+			if e.Type()&os.ModeSymlink != 0 {
+				refused = true
+			}
+			continue
+		}
+		rels = append(rels, claudeProjects+"/"+e.Name()+"/"+id+".jsonl")
+	}
+	return rels, refused, nil
+}
+
+// uuidV7Time returns the creation time embedded in a version 7 identifier.
+func uuidV7Time(id string) (time.Time, bool) {
+	if len(id) != 36 || id[14] != '7' {
+		return time.Time{}, false
+	}
+	ms, err := strconv.ParseInt(id[0:8]+id[9:13], 16, 64)
+	if err != nil || ms <= 0 {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(ms).UTC(), true
+}
+
+func codexCandidates(root *os.Root, uid int, id string) (rels []string, refused bool, err error) {
+	var days []string
+	if t, ok := uuidV7Time(id); ok {
+		for _, d := range []int{-1, 0, 1} {
+			days = append(days, t.AddDate(0, 0, d).Format("2006/01/02"))
+		}
+	} else {
+		days, err = codexDayDirs(root, uid)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	for _, day := range days {
+		dir := codexSessionDir + "/" + day
+		entries, ok, err := dirNames(root, uid, dir, maxDirNames)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		for _, e := range entries {
+			m := codexRollup.FindStringSubmatch(e.Name())
+			if len(m) == 2 && m[1] == id {
+				rels = append(rels, dir+"/"+e.Name())
+			}
+		}
+	}
+	return rels, false, nil
+}
+
+// codexDayDirs lists date directories by name, bounded, for an identifier
+// that carries no creation time.
+func codexDayDirs(root *os.Root, uid int) ([]string, error) {
+	var days []string
+	visited := 0
+	years, ok, err := dirNames(root, uid, codexSessionDir, 256)
+	if err != nil || !ok {
+		return nil, err
+	}
+	for _, y := range years {
+		if !y.IsDir() || !digits.MatchString(y.Name()) || len(y.Name()) != 4 {
+			continue
+		}
+		months, ok, err := dirNames(root, uid, codexSessionDir+"/"+y.Name(), 64)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		for _, m := range months {
+			if !m.IsDir() || !digits.MatchString(m.Name()) || len(m.Name()) != 2 {
+				continue
+			}
+			ds, ok, err := dirNames(root, uid, codexSessionDir+"/"+y.Name()+"/"+m.Name(), 64)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			for _, d := range ds {
+				if !d.IsDir() || !digits.MatchString(d.Name()) || len(d.Name()) != 2 {
+					continue
+				}
+				if visited++; visited > maxDayDirs {
+					return nil, ErrUnavailable
+				}
+				days = append(days, fmt.Sprintf("%s/%s/%s", y.Name(), m.Name(), d.Name()))
+			}
+		}
+	}
+	return days, nil
+}

@@ -152,3 +152,29 @@ func TestSensitiveCredentialAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestTextRedactsSecretShapes(t *testing.T) {
+	secrets := map[string]string{
+		"github":   "ghp_" + strings.Repeat("a1B2", 9),
+		"aws":      "AKIA" + strings.Repeat("Q", 16),
+		"bearer":   "Authorization: Bearer abcdefghijklmnop0123456789",
+		"jwt":      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r",
+		"password": `{"password": "hunter2hunter2"}`,
+		"url":      "postgres://admin:s3cr3tpw@db.internal/app",
+		"pem":      "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----",
+	}
+	for name, secret := range secrets {
+		got := Text("before " + secret + " after")
+		if !strings.Contains(got, Redacted) || !strings.HasPrefix(got, "before ") {
+			t.Fatalf("%s not redacted: %q", name, got)
+		}
+		for _, frag := range []string{"hunter2", "s3cr3tpw", "MIIEvQ", "abcdefghijklmnop", "ghp_a1B2", "AKIAQQ", "dBjftJeZ"} {
+			if strings.Contains(got, frag) {
+				t.Fatalf("%s leaked %q: %q", name, frag, got)
+			}
+		}
+	}
+	if got := Text("plain words only"); got != "plain words only" {
+		t.Fatalf("clean text altered: %q", got)
+	}
+}

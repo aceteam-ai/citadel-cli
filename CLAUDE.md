@@ -41,6 +41,13 @@ cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit handle-free settlement may clear a pending run. No caller or
 timer currently invokes it, and no cache/worktree deletion is enabled.
 
+`sessiontranscript.Reader` owns local, tail-first transcript paging for bound Claude Code
+and Codex lanes (`citadel sessions show`), and `sessiontranscript.OpenSession` owns which
+file may be opened: only the lane's observed session id selects it, and `allowedRel`
+is the path allowlist. The package has no logger and no network, `redact.Text` runs
+before any clip, and an unsupported harness version sets `degraded` without echoing it.
+Its fixtures are synthetic. See `docs/session-transcript-reader.md`.
+
 `status.collectCapacityMetrics` owns additive optional heartbeat placement
 signals and per-source unknown handling. `nativeCapacityProbes` owns the
 build-tagged OS readers; `TestCapacity*` exercises bounded procfs parsing and
