@@ -32,6 +32,10 @@ type DocumentParse struct {
 
 const documentParseFile = "document-parse.yaml"
 
+// documentParseKeepOwner is a seam so a test can observe the call without
+// needing a second user.
+var documentParseKeepOwner = keepOwner
+
 // Validate checks d against the engine registry and normalizes Model to its full
 // id. It does not look at what is installed: a default may be set before its
 // engine is deployed.
@@ -102,6 +106,13 @@ func SaveDocumentParse(configDir string, d *DocumentParse) error {
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
+	// Keep the existing file's owner, as SavePermissions does, so a save by root
+	// (APPLY_DEVICE_CONFIG in a root worker) does not leave a file the node's own
+	// user can no longer replace.
+	if err := documentParseKeepOwner(tmp, filepath.Join(configDir, documentParseFile)); err != nil {
+		tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return fmt.Errorf("write %s: %w", documentParseFile, err)

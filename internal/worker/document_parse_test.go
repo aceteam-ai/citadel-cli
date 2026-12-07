@@ -282,11 +282,10 @@ func TestDocumentParseSelectionOrder(t *testing.T) {
 		if !errors.As(res.Error, &unserved) {
 			t.Fatalf("error %T", res.Error)
 		}
-		// Aimed at this node by name, nobody else will take it.
+		// Aimed at this node by name, nobody else will take it, and a Nack would
+		// leave the page pending for hours: a terminal refusal instead.
 		res = h.run(t, dpJob(t, map[string]any{"engine": "granite-docling", "target_node": "n1"}))
-		if res.Status != JobStatusFailure || res.Output["status"] != "model_unavailable" {
-			t.Fatalf("targeted: %+v", res)
-		}
+		wantRefusal(t, res, docParseReasonNotInstalled)
 	})
 	t.Run("a stale default is refused, not replaced by the other parser", func(t *testing.T) {
 		h := newDPHarness(t, dpOpts{installed: inst("unlimited-ocr"), def: &config.DocumentParse{Default: "granite-docling"}})
@@ -525,6 +524,7 @@ func TestDocumentParseRefusesBadInputTerminally(t *testing.T) {
 		"max_tokens too big":   {"max_tokens": float64(docparse.MaxTokensCeiling + 1)},
 		"engine not a string":  {"engine": 7},
 		"engine too long":      {"engine": strings.Repeat("e", 200)},
+		"content_type long":    {"content_type": strings.Repeat("x", 5000)},
 	}
 	for name, extra := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -592,5 +592,113 @@ func TestDocumentParseDefaultsReadTheNodeAndBuildNodeAdapters(t *testing.T) {
 		if err != nil || b.Engine() != name {
 			t.Fatalf("%s: %v %v", name, b, err)
 		}
+	}
+}
+
+// Every unserved path is a terminal refusal for a job aimed at this node.
+func TestDocumentParseTargetedUnservedIsTerminalOnEveryPath(t *testing.T) {
+	target := map[string]any{"target_node": "n1"}
+	t.Run("swap error", func(t *testing.T) {
+		h := newDPHarness(t, dpOpts{installed: inst("granite-docling")})
+		h.swapper.err = &SwapRateLimitedError{Backend: "granite-docling", Swaps: 4, Max: 4, Window: time.Hour}
+		wantRefusal(t, h.run(t, dpJob(t, target)), "swap_rate_limited")
+	})
+	t.Run("hotswap off and stopped", func(t *testing.T) {
+		h := newDPHarness(t, dpOpts{installed: inst("granite-docling"), noSwapper: true})
+		wantRefusal(t, h.run(t, dpJob(t, target)), "backend_unavailable")
+	})
+	t.Run("untargeted stays a retry", func(t *testing.T) {
+		h := newDPHarness(t, dpOpts{installed: inst("granite-docling"), noSwapper: true})
+		if res := h.run(t, dpJob(t, nil)); res.Status != JobStatusRetry {
+			t.Fatalf("%+v", res)
+		}
+	})
+}
+
+// ---- an explicit request for the default engine gets the default's model ----
+
+func TestDocumentParseExplicitRequestForTheDefaultEngineUsesTheDefaultModel(t *testing.T) {
+	def := &config.DocumentParse{Default: "granite-docling", Model: engine.GraniteDoclingModel500M}
+	installed := []status.DocumentParseEngine{{Engine: "granite-docling", Model: engine.GraniteDoclingModel2B}, {Engine: "unlimited-ocr", Model: "baidu/Unlimited-OCR"}}
+	running500 := []status.LocalEngine{{Name: "granite-docling", Models: []string{engine.GraniteDoclingModel500M}}}
+
+	t.Run("500M running: the request succeeds", func(t *testing.T) {
+		h := newDPHarness(t, dpOpts{installed: installed, def: def, local: running500})
+		res := h.run(t, dpJob(t, map[string]any{"engine": "granite-docling"}))
+		if res.Status != JobStatusSuccess {
+			t.Fatalf("%+v", res)
+		}
+		if got := *h.built; len(got) != 1 || got[0][1] != engine.GraniteDoclingModel500M {
+			t.Fatalf("adapter built for %v", got)
+		}
+	})
+	t.Run("stopped: the swap starts 500M, not the installed 2B", func(t *testing.T) {
+		h := newDPHarness(t, dpOpts{installed: installed, def: def})
+		h.swapper.outcome = SwapOutcome{Ready: false, ETASeconds: 60}
+		h.run(t, dpJob(t, map[string]any{"engine": "granite-docling"}))
+		if len(h.swapper.calls) != 1 || h.swapper.calls[0] != [2]string{"granite-docling", engine.GraniteDoclingModel500M} {
+			t.Fatalf("EnsureResident calls = %v", h.swapper.calls)
+		}
+	})
+	t.Run("naming the other engine does not use the default's model", func(t *testing.T) {
+		h := newDPHarness(t, dpOpts{installed: installed, def: def})
+		h.run(t, dpJob(t, map[string]any{"engine": "unlimited-ocr"}))
+		if h.swapper.calls[0] != [2]string{"unlimited-ocr", "baidu/Unlimited-OCR"} {
+			t.Fatalf("calls = %v", h.swapper.calls)
+		}
+	})
+	t.Run("a damaged default falls back to the installed model", func(t *testing.T) {
+		h := newDPHarness(t, dpOpts{installed: installed, defErr: errors.New("parse document-parse.yaml: bad")})
+		h.run(t, dpJob(t, map[string]any{"engine": "granite-docling"}))
+		if len(h.swapper.calls) != 1 || h.swapper.calls[0] != [2]string{"granite-docling", engine.GraniteDoclingModel2B} {
+			t.Fatalf("EnsureResident calls = %v", h.swapper.calls)
+		}
+	})
+}
+
+// The refusal says what was actually asked for and by whom.
+func TestDocumentParseMismatchTextNamesTheRealSource(t *testing.T) {
+	running2B := []status.LocalEngine{{Name: "granite-docling", Models: []string{engine.GraniteDoclingModel2B}}}
+	t.Run("from the node default", func(t *testing.T) {
+		h := newDPHarness(t, dpOpts{installed: inst("granite-docling"), local: running2B,
+			def: &config.DocumentParse{Default: "granite-docling", Model: engine.GraniteDoclingModel500M}})
+		res := h.run(t, dpJob(t, map[string]any{"engine": "granite-docling"}))
+		wantRefusal(t, res, docParseReasonModelMismatch)
+		msg := res.Output["error"].(string)
+		if !strings.Contains(msg, "default asks for "+engine.GraniteDoclingModel500M) || strings.Contains(msg, "default asks for "+engine.GraniteDoclingModel2B) {
+			t.Fatalf("message = %q", msg)
+		}
+	})
+	t.Run("from the install", func(t *testing.T) {
+		h := newDPHarness(t, dpOpts{installed: []status.DocumentParseEngine{{Engine: "granite-docling", Model: engine.GraniteDoclingModel500M}}, local: running2B})
+		res := h.run(t, dpJob(t, nil))
+		wantRefusal(t, res, docParseReasonModelMismatch)
+		msg := res.Output["error"].(string)
+		if strings.Contains(msg, "default") || !strings.Contains(msg, "install") {
+			t.Fatalf("message = %q", msg)
+		}
+	})
+}
+
+// An oversize base64 string is refused before it is decoded: it is not valid
+// base64, so a decode attempt would have reported that instead.
+func TestDocumentParseRefusesOversizeBase64BeforeDecoding(t *testing.T) {
+	h := newDPHarness(t, dpOpts{installed: inst("unlimited-ocr")})
+	huge := strings.Repeat("!", base64.StdEncoding.EncodedLen(docparse.MaxInputBytes)+1)
+	res := h.run(t, dpJob(t, map[string]any{jobprivacy.BytesKey: huge}))
+	wantRefusal(t, res, docParseReasonInvalid)
+	if msg := res.Output["error"].(string); !strings.Contains(msg, "too large") {
+		t.Fatalf("message = %q, want the size refusal", msg)
+	}
+}
+
+// content_type is echoed in refusal text, so it is capped first.
+func TestDocumentParseCapsContentTypeBeforeEchoingIt(t *testing.T) {
+	h := newDPHarness(t, dpOpts{installed: inst("unlimited-ocr")})
+	long := strings.Repeat("x", 5000)
+	res := h.run(t, dpJob(t, map[string]any{"content_type": long}))
+	wantRefusal(t, res, docParseReasonInvalid)
+	if strings.Contains(fmt.Sprint(res.Output)+fmt.Sprint(res.Error), long[:200]) {
+		t.Fatal("the oversize content_type was echoed")
 	}
 }

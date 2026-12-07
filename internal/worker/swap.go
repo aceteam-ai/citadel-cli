@@ -644,6 +644,12 @@ func (m *SwapManager) preempt(ctx context.Context, op *swapOp) error {
 // parsers alone must free enough (same PlanPreemption, same residency
 // protections), and when VRAM fits both parsers nothing is evicted at all.
 // Anything else keeps the ordinary plan.
+//
+// It ranks by role, not by idleness: a busy resident parser can be stopped in
+// preference to an idle chat engine. That is deliberate (the node is being asked
+// for a parser, and PlanPreemption's own residency and pinned-service rules still
+// apply to the parsers it considers), but it is the one place the idle-first
+// ordering does not decide.
 func (m *SwapManager) preferSameRole(backend string, eligible []status.PreemptCandidate, required, freeVRAM uint64, plan status.PreemptPlan) status.PreemptPlan {
 	if len(plan.Stop) == 0 || engineRole(backend) != engine.RoleDocumentParse {
 		return plan

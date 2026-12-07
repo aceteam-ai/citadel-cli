@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,5 +104,32 @@ func TestSaveDocumentParseLeavesNoTempFiles(t *testing.T) {
 	}
 	if len(entries) != 1 {
 		t.Errorf("entries = %v", entries)
+	}
+}
+
+// A save keeps the existing file's owner through the same helper SavePermissions
+// uses; the helper itself is covered by ownerDecision's tests.
+func TestSaveDocumentParseKeepsTheExistingOwner(t *testing.T) {
+	dir := t.TempDir()
+	var gotExisting string
+	old := documentParseKeepOwner
+	documentParseKeepOwner = func(tmp *os.File, existing string) error {
+		gotExisting = existing
+		return nil
+	}
+	t.Cleanup(func() { documentParseKeepOwner = old })
+	if err := SaveDocumentParse(dir, &DocumentParse{Default: "unlimited-ocr"}); err != nil {
+		t.Fatal(err)
+	}
+	if gotExisting != filepath.Join(dir, documentParseFile) {
+		t.Fatalf("keepOwner called with %q", gotExisting)
+	}
+	// A refusal to keep the owner refuses the save and leaves the old file.
+	documentParseKeepOwner = func(*os.File, string) error { return errors.New("cannot keep owner") }
+	if err := SaveDocumentParse(dir, &DocumentParse{Default: "granite-docling"}); err == nil {
+		t.Fatal("save succeeded although the owner could not be kept")
+	}
+	if got, _ := LoadDocumentParse(dir); got == nil || got.Default != "unlimited-ocr" {
+		t.Fatalf("old file lost: %+v", got)
 	}
 }

@@ -4315,9 +4315,14 @@ rule (a resident parser is evicted before a chat engine, and only when VRAM
 does not fit both), and the planner now sizes by `(engine, model)`. A resident
 engine serving a different size than the node asks for is refused, not
 restarted. `docparse.NodeBackend` builds the adapters with `Node` set, which
-confines them to the engine's own loopback port, with no proxy. A new
-direct-Redis `DOCUMENT_PARSE` entry is deleted from the stream at terminal ack
-(API and WebSocket delivery have no equivalent yet).
+confines them to the engine's own loopback port, with no proxy. On direct
+Redis a `DOCUMENT_PARSE` entry is deleted from the stream at terminal ack or
+fail, and `RequeueUnservedOnQueue` deletes the original entry it requeues from
+(for every job type) so an unserved retry strands no copy of the page; a job
+aimed at this node that cannot be served is a terminal refusal
+(`docParseUnserved`), not a Nack. API and WebSocket delivery have no deletion
+yet. The node default's model applies to any request that selects the default
+engine, named or not.
 
 ### Per-engine tables are hand-synced, not generated (citadel #685, #686)
 

@@ -188,8 +188,11 @@ type documentParsePayload struct {
 	maxTokens   int
 }
 
-// maxDocParseEngineNameLen bounds the engine field before it is looked up.
-const maxDocParseEngineNameLen = 64
+// Bounds on the short string fields, checked before either is echoed or looked up.
+const (
+	maxDocParseEngineNameLen  = 64
+	maxDocParseContentTypeLen = 100
+)
 
 // parseDocumentParsePayload reads the payload. Its errors name the offending
 // field and never quote a value: the payload carries a user's document.
@@ -210,6 +213,10 @@ func parseDocumentParsePayload(payload map[string]any) (*documentParsePayload, e
 	p.contentType, _ = payload["content_type"].(string)
 	if p.contentType == "" {
 		return nil, errors.New("content_type is required")
+	}
+	// The value is echoed in refusal text; a media type is short.
+	if len(p.contentType) > maxDocParseContentTypeLen {
+		return nil, errors.New("content_type is too long")
 	}
 	if v, present := payload["engine"]; present {
 		name, ok := v.(string)
@@ -279,37 +286,40 @@ func (h *DocumentParseHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		byName[e.Engine] = e
 	}
 
-	// The node default is consulted only when the request names no engine, so a
-	// damaged document-parse.yaml cannot block an explicit request but is never
-	// guessed around for an unspecific one.
+	// The node default always supplies the model for the engine it names, so an
+	// explicit request for the default engine gets the same model as an
+	// unspecific one. It decides the engine only when the request names none, so
+	// a damaged document-parse.yaml refuses just that case: an explicit request
+	// proceeds on the installed model, and the file is never guessed around for
+	// an unspecific one.
 	var def config.DocumentParse
-	if p.engine == "" {
-		d, err := h.cfg.Default()
-		if err != nil {
-			return docParseRefusal(docParseReasonConfig, fmt.Errorf("the node's document parse default cannot be read: %w", err)), nil
-		}
+	d, defErr := h.cfg.Default()
+	if defErr == nil && d != nil {
 		def = *d
+	}
+	if p.engine == "" && defErr != nil {
+		return docParseRefusal(docParseReasonConfig, fmt.Errorf("the node's document parse default cannot be read: %w", defErr)), nil
 	}
 	selected, err := docparse.ResolveEngine(nil, p.engine, def.Default, names)
 	if err != nil {
 		switch {
 		case errors.Is(err, docparse.ErrEngineNotInstalled), errors.Is(err, docparse.ErrDefaultNotInstalled), errors.Is(err, docparse.ErrNoBackend):
 			// Another node may have it; a job aimed at this node fails.
-			return engineUnservedResult(job, docParseReasonNotInstalled, err), nil
+			return docParseUnserved(job, docParseReasonNotInstalled, err), nil
 		default:
 			return docParseRefusal(docParseReasonEngine, err), nil
 		}
 	}
 
-	model := byName[selected].Model
+	model, asked := byName[selected].Model, "this node's "+selected+" install is set up for"
 	if def.Default == selected && def.Model != "" {
-		model = def.Model
+		model, asked = def.Model, "the node's document parse default asks for"
 	}
 
 	if res := h.makeResident(ctx, job, selected, model); res != nil {
 		return res, nil
 	}
-	served, mismatch := h.servedModel(ctx, selected, model)
+	served, mismatch := h.servedModel(ctx, selected, model, asked)
 	if mismatch != nil {
 		return docParseRefusal(docParseReasonModelMismatch, mismatch), nil
 	}
@@ -350,19 +360,19 @@ func (h *DocumentParseHandler) makeResident(ctx context.Context, job *Job, selec
 				return nil
 			}
 		}
-		return engineUnservedResult(job, "backend_unavailable", fmt.Errorf("%s is installed but not running and model hotswap is off", selected))
+		return docParseUnserved(job, "backend_unavailable", fmt.Errorf("%s is installed but not running and model hotswap is off", selected))
 	}
 	outcome, err := h.cfg.Swapper.EnsureResident(ctx, selected, model)
 	if err != nil {
 		var rateErr *SwapRateLimitedError
 		if errors.As(err, &rateErr) {
-			return engineUnservedResult(job, "swap_rate_limited", err)
+			return docParseUnserved(job, "swap_rate_limited", err)
 		}
 		var preflightErr *SwapPreflightBlockedError
 		if errors.As(err, &preflightErr) {
-			return engineUnservedResult(job, preflightErr.Reason, err)
+			return docParseUnserved(job, preflightErr.Reason, err)
 		}
-		return engineUnservedResult(job, "model_unavailable", fmt.Errorf("model hotswap failed: %w", err))
+		return docParseUnserved(job, "model_unavailable", fmt.Errorf("model hotswap failed: %w", err))
 	}
 	if !outcome.Ready {
 		return modelWarmingResult(model, outcome.ETASeconds, outcome.RetryAfterSeconds, outcome.WarmingFor)
@@ -380,7 +390,9 @@ func (h *DocumentParseHandler) makeResident(ctx context.Context, job *Job, selec
 // (mismatch != nil) rather than served silently, and the engine is not
 // restarted. Any other engine takes the one model it reports. served is the model
 // the adapter should send ("" keeps model).
-func (h *DocumentParseHandler) servedModel(ctx context.Context, selected, model string) (served string, mismatch error) {
+//
+// asked says where model came from, for the refusal text.
+func (h *DocumentParseHandler) servedModel(ctx context.Context, selected, model, asked string) (served string, mismatch error) {
 	var reported []string
 	for _, e := range h.cfg.LocalEngines(ctx) {
 		if e.Name == selected {
@@ -397,8 +409,8 @@ func (h *DocumentParseHandler) servedModel(ctx context.Context, selected, model 
 		}
 	}
 	if engine.AllowedModels(selected) != nil {
-		return "", fmt.Errorf("%s is running %s, but the node's document parse default asks for %s; restart it with that model or change the default",
-			selected, strings.Join(reported, ", "), model)
+		return "", fmt.Errorf("%s is running %s, but %s %s; restart it with that model or change the setting",
+			selected, strings.Join(reported, ", "), asked, model)
 	}
 	if len(reported) == 1 {
 		return reported[0], nil
@@ -421,7 +433,7 @@ func (h *DocumentParseHandler) waitReady(ctx context.Context, job *Job, selected
 	case errors.Is(err, errEngineWarming):
 		return modelWarmingResult(model, engineWarmETA(selected), 0, model)
 	default:
-		return engineUnservedResult(job, "engine_unavailable", err)
+		return docParseUnserved(job, "engine_unavailable", err)
 	}
 }
 
@@ -446,6 +458,21 @@ func (h *DocumentParseHandler) parseFailure(selected, model string, err error) *
 		Error:  fmt.Errorf("document parse with %s failed: %w", selected, err),
 		Output: map[string]any{"status": "document_parse_failed", "reason": docParseReasonEngineFailed, "engine": selected},
 	}
+}
+
+// docParseUnserved is engineUnservedResult with one difference for a job aimed
+// at this node by name (payload target_node): it is a terminal refusal, not the
+// Nack engineUnservedResult returns. Nobody else will take such a job and a retry
+// presents the same payload to the same node, so on direct Redis a Nack would
+// leave the page in the pending list until the stale-reclaim floor (hours) before
+// the DLQ. A refusal is acknowledged now, which also deletes the entry. An
+// untargeted job stays a retry another node may take (and the requeue deletes the
+// entry it leaves behind). llm_inference keeps its own behavior.
+func docParseUnserved(job *Job, reason string, err error) *JobResult {
+	if target, _ := job.Payload["target_node"].(string); target != "" {
+		return docParseRefusal(reason, fmt.Errorf("engine not serving on targeted node: %w", err))
+	}
+	return engineUnservedResult(job, reason, err)
 }
 
 // docParseRefusal is a terminal refusal: a retry presents the same payload and
