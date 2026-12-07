@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -545,6 +547,10 @@ func TestTranscriptPackageHasNoLoggerOrPrinter(t *testing.T) {
 				t.Fatalf("%s uses %s", f.name, banned)
 			}
 		}
+		// The print and println builtins write to stderr.
+		if builtinPrint.MatchString(f.src) {
+			t.Fatalf("%s calls a print builtin", f.name)
+		}
 	}
 }
 
@@ -563,5 +569,182 @@ func TestTranscriptForwardPageSkipsOversizedLine(t *testing.T) {
 	}
 	if strings.Join(turnsOf(p), ",") != "after" || p.Skipped != 1 {
 		t.Fatalf("turns %v skipped %d", turnsOf(p), p.Skipped)
+	}
+}
+
+var builtinPrint = regexp.MustCompile(`(^|[^\w.])print(ln)?\(`)
+
+func TestTranscriptBuiltinPrintBanPattern(t *testing.T) {
+	for _, bad := range []string{"\tprintln(x)", "print(x)", "a; print(y)"} {
+		if !builtinPrint.MatchString(bad) {
+			t.Fatalf("%q not matched", bad)
+		}
+	}
+	for _, ok := range []string{"fmt.Sprintf(x)", "Sprint(x)", "r.fingerprint(x)", "marshaledPrint(x)"} {
+		if builtinPrint.MatchString(ok) {
+			t.Fatalf("%q matched", ok)
+		}
+	}
+}
+
+// Quoted credential values reach transcripts through shell commands. In a
+// tool call they are JSON-escaped (\"), which text patterns cannot see through,
+// so calls and results are redacted on the decoded value.
+func TestTranscriptRedactsQuotedToolCallSecrets(t *testing.T) {
+	commands := []string{
+		`export DB_PASSWORD="planted-pw-123"`,
+		`curl -d '{"password":"planted-pw-456"}' https://x.example`,
+		`export DB_PASSWORD="planted-pw-123"; curl -d '{"password":"planted-pw-456"}'`,
+	}
+	check := func(name string, p Page) {
+		t.Helper()
+		raw, _ := json.Marshal(p)
+		for _, frag := range []string{"planted-pw-123", "planted-pw-456", "planted-pw-789", "planted-pw-000"} {
+			if strings.Contains(string(raw), frag) {
+				t.Fatalf("%s leaked %q: %s", name, frag, raw)
+			}
+		}
+		if len(p.Turns) == 0 {
+			t.Fatalf("%s: no turns", name)
+		}
+	}
+	claude := &memSource{}
+	for i, c := range commands {
+		claude.append(jsonLine(m{"type": "assistant", "timestamp": stamp(i), "version": "2.1.332",
+			"message": m{"role": "assistant", "content": []m{{"type": "tool_use", "name": "Bash", "input": m{"command": c}}}}}))
+		claude.append(jsonLine(m{"type": "user", "timestamp": stamp(i), "version": "2.1.332",
+			"message": m{"role": "user", "content": []m{{"type": "tool_result", "tool_use_id": "t", "content": "ran: " + c}}}}))
+		// The same value as an input field, and a result that is an encoded document.
+		claude.append(jsonLine(m{"type": "assistant", "timestamp": stamp(i), "version": "2.1.332",
+			"message": m{"role": "assistant", "content": []m{{"type": "tool_use", "name": "Env", "input": m{"password": "planted-pw-789", "nested": []m{{"api_token": "planted-pw-000"}}}}}}}))
+		claude.append(jsonLine(m{"type": "user", "timestamp": stamp(i), "version": "2.1.332",
+			"message": m{"role": "user", "content": []m{{"type": "tool_result", "tool_use_id": "t", "content": jsonString(m{"output": c})}}}}))
+	}
+	cp, err := newTestReader(t, "claude", claude).Tail(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("claude", cp)
+
+	codex := &memSource{}
+	codex.append(codexHead("0.158.0"))
+	for i, c := range commands {
+		codex.append(jsonLine(m{"timestamp": stamp(i), "type": "response_item", "payload": m{"type": "function_call", "name": "shell", "call_id": "c",
+			"arguments": jsonString(m{"cmd": []string{"bash", "-lc", c}})}}))
+		codex.append(jsonLine(m{"timestamp": stamp(i), "type": "response_item", "payload": m{"type": "function_call", "name": "shell", "call_id": "c",
+			"arguments": m{"command": c, "password": "planted-pw-789", "x": m{"api_token": "planted-pw-000"}}}}))
+		codex.append(jsonLine(m{"timestamp": stamp(i), "type": "response_item", "payload": m{"type": "function_call", "name": "shell", "call_id": "c",
+			"arguments": c}})) // arguments that are plain text, not JSON
+		codex.append(jsonLine(m{"timestamp": stamp(i), "type": "response_item", "payload": m{"type": "local_shell_call", "call_id": "c",
+			"action": m{"type": "exec", "command": []string{"bash", "-lc", c}}}}))
+		codex.append(jsonLine(m{"timestamp": stamp(i), "type": "response_item", "payload": m{"type": "function_call_output", "call_id": "c", "output": jsonString(m{"output": c, "metadata": m{"exit_code": 0}})}}))
+		codex.append(jsonLine(m{"timestamp": stamp(i), "type": "response_item", "payload": m{"type": "function_call_output", "call_id": "c", "output": "plain: " + c}}))
+	}
+	xp, err := newTestReader(t, "codex", codex).Tail(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("codex", xp)
+	if !strings.Contains(xp.Turns[0].ToolSummary, "shell") && !strings.Contains(xp.Turns[len(xp.Turns)-1].ToolSummary, "result") {
+		t.Fatal("tool summaries were dropped instead of redacted")
+	}
+}
+
+func jsonString(v any) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}
+
+func TestTranscriptRedactsBeforeClippingToolCallsAndResults(t *testing.T) {
+	secret := "ghp_" + repeat("aB3dE5gH7", 4) // 40 bytes
+	fragment := "aB3dE5gH7aB3"
+	var summaries []string
+	// A call whose secret straddles the 512 byte display cut.
+	call := repeat("c", maxToolCallBytes-len(TruncationMarker)-10) + secret
+	// A result whose secret straddles the head cut and one that straddles the tail cut.
+	head := repeat("h", ToolEdgeBytes-10) + secret + repeat("m", 20000)
+	tail := secret + repeat("y", ToolEdgeBytes-30)
+	src := &memSource{}
+	src.append(jsonLine(m{"type": "assistant", "timestamp": stamp(1), "version": "2.1.332",
+		"message": m{"role": "assistant", "content": []m{{"type": "tool_use", "name": "Bash", "input": call}}}}))
+	src.append(jsonLine(m{"type": "user", "timestamp": stamp(2), "version": "2.1.332",
+		"message": m{"role": "user", "content": []m{{"type": "tool_result", "tool_use_id": "t", "content": head + tail}}}}))
+	// Text longer than a turn, with a secret across its cut.
+	src.append(claudeText(3, "assistant", repeat("a", MaxTurnTextBytes-len(TruncationMarker)-10)+secret+repeat("z", 20000)))
+	p, err := newTestReader(t, "claude", src).Tail(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tn := range p.Turns {
+		summaries = append(summaries, tn.Text+tn.ToolSummary)
+	}
+	all := strings.Join(summaries, "\n")
+	for _, bad := range []string{"ghp_", fragment, "E5gH7aB3dE5"} {
+		if strings.Contains(all, bad) {
+			t.Fatalf("fragment %q survived a clip", bad)
+		}
+	}
+	if strings.Count(all, "[redacted]") < 4 {
+		t.Fatalf("expected each straddling secret replaced whole: %d", strings.Count(all, "[redacted]"))
+	}
+	if !strings.Contains(all, "bytes omitted") {
+		t.Fatal("result was not collapsed")
+	}
+}
+
+func TestTranscriptDigestRechecksAfterClipping(t *testing.T) {
+	old := digestRedact
+	defer func() { digestRedact = old }()
+	digestRedact = func(s string) string { return s } // the first pass found nothing
+	secret := "ghp_" + repeat("aB3dE5gH7", 4)
+	if got := Digest("note " + secret); got != withheld {
+		t.Fatalf("recheck did not withhold: %q", got)
+	}
+}
+
+func TestTranscriptForwardBufferIsCapped(t *testing.T) {
+	src := &memSource{}
+	src.append(claudeText(1, "user", "first"))
+	r := newTestReader(t, "claude", src)
+	first, err := r.Tail(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 12 MiB of one unfinished line must not be held in memory.
+	for i := 0; i < 12; i++ {
+		src.append(repeat("x", 1<<20))
+	}
+	p, err := r.After(context.Background(), first.Newer)
+	if err != nil || len(p.Turns) != 0 {
+		t.Fatalf("%v %v", turnsOf(p), err)
+	}
+	if r.bufHigh > maxLineBytes+chunkBytes {
+		t.Fatalf("held %d bytes of one line", r.bufHigh)
+	}
+	src.append("\n" + claudeText(2, "user", "second"))
+	q, err := r.After(context.Background(), p.Newer)
+	if err != nil || strings.Join(turnsOf(q), ",") != "second" || q.Skipped != 1 {
+		t.Fatalf("%v %v skipped %d", turnsOf(q), err, q.Skipped)
+	}
+}
+
+func TestTranscriptHostileToolCallsStayCheap(t *testing.T) {
+	// Tool calls with megabytes of arguments are shown as a note, not decoded.
+	nums := "[" + repeat("123456,", 500000) + "0]" // about 3.5 MB
+	src := &memSource{}
+	for i := 0; i < 8; i++ {
+		src.append(jsonLine(m{"type": "assistant", "timestamp": stamp(i), "version": "2.1.332",
+			"message": m{"role": "assistant", "content": []m{{"type": "tool_use", "name": "Big", "input": json.RawMessage(nums)}}}}))
+	}
+	start := time.Now()
+	p, err := newTestReader(t, "claude", src).Tail(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Turns) == 0 || !strings.Contains(p.Turns[0].ToolSummary, "arguments omitted") || strings.Contains(p.Turns[0].ToolSummary, "123456") {
+		t.Fatalf("%+v", p.Turns)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("took %v", d)
 	}
 }

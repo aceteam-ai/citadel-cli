@@ -97,26 +97,18 @@ func parseCodex(line []byte) (rawTurn, outcome) {
 			args = p.Input
 		}
 		r.role = "assistant"
-		r.calls = []string{p.Name + " " + argumentText(args)}
+		r.calls = []string{callText(p.Name, args)}
 	case "local_shell_call":
 		r.role = "assistant"
-		r.calls = []string{"shell " + compactJSON(p.Action)}
+		r.calls = []string{callText("shell", p.Action)}
 	case "function_call_output", "custom_tool_call_output":
 		r.role = "tool"
-		r.results = []string{outputText(p.Output)}
+		r.results = []string{toolText(outputText(p.Output))}
 	default:
 		// reasoning and everything else are dropped on purpose.
 		return rawTurn{}, outIgnore
 	}
 	return r, outTurn
-}
-
-func argumentText(raw json.RawMessage) string {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return s
-	}
-	return compactJSON(raw)
 }
 
 func outputText(raw json.RawMessage) string {

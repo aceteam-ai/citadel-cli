@@ -46,8 +46,12 @@ func openNativeTranscript(harness, id string) (*sessiontranscript.Reader, func()
 }
 
 // resolveLane maps a lane name to the harness session observed for it. The
-// session id comes from the inventory's verified process descriptors, never
-// from the caller, so a name cannot select an arbitrary file.
+// session id is whatever the lane inventory attributed to that pane. The
+// inventory takes it from the pane's open transcript descriptors or, when the
+// harness holds none open, from the harness process arguments (a resume or
+// session-id flag). Either way it is the invoking user's own process, and
+// sessiontranscript.OpenSession confines it to that user's session files by
+// exact id, so a name cannot select an arbitrary file.
 func resolveLane(panes []laneinventory.Pane, lane string) (harness, id string, err error) {
 	if lane == "" || len(lane) > 128 {
 		return "", "", errLaneNotFound

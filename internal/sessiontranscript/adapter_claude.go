@@ -77,10 +77,10 @@ func parseClaude(line []byte) (rawTurn, outcome) {
 			case "text":
 				texts = append(texts, b.Text)
 			case "tool_use":
-				r.calls = append(r.calls, b.Name+" "+compactJSON(b.Input))
+				r.calls = append(r.calls, callText(b.Name, b.Input))
 			case "tool_result":
 				body, _ := textOf(b.Content, "text")
-				r.results = append(r.results, body)
+				r.results = append(r.results, toolText(body))
 			}
 			// thinking, redacted_thinking, images and unknown blocks are dropped.
 		}

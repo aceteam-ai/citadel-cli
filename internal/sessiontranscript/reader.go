@@ -21,6 +21,9 @@ type Reader struct {
 
 	headDone bool
 	headBad  bool
+	// bufHigh is the most bytes After ever held for one unfinished line. Tests
+	// read it to prove the buffer cap.
+	bufHigh int
 }
 
 // NewReader binds a source to one harness session. The id must be the
@@ -417,6 +420,9 @@ scan:
 			data = data[i+1:]
 		}
 		buf = append(buf, data...)
+		if len(buf) > r.bufHigh {
+			r.bufHigh = len(buf)
+		}
 		for {
 			i := bytes.IndexByte(buf, '\n')
 			if i < 0 {

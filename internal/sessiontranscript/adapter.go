@@ -1,9 +1,12 @@
 package sessiontranscript
 
 import (
+	"bytes"
 	"encoding/json"
 	"strconv"
 	"strings"
+
+	"github.com/aceteam-ai/citadel-cli/internal/redact"
 )
 
 type outcome int
@@ -78,14 +81,83 @@ func textOf(content json.RawMessage, blockTypes ...string) (string, bool) {
 	return strings.Join(parts, "\n"), true
 }
 
-func compactJSON(raw json.RawMessage) string {
+// maxStructuredBytes bounds the JSON a tool call or result may have for the
+// structured redaction path. Larger payloads are not decoded at all: a tool
+// call is shown in at most 512 bytes, so decoding megabytes to show a prefix
+// is cost without benefit.
+const maxStructuredBytes = 64 << 10
+
+// redactJSONValue redacts every string leaf of a decoded JSON value, and the
+// whole value of any string stored under a credential-looking key.
+func redactJSONValue(v any, key string) any {
+	switch x := v.(type) {
+	case string:
+		if key != "" && redact.IsSensitiveName(key) {
+			return redact.Redacted
+		}
+		return redact.Text(x)
+	case map[string]any:
+		for k, e := range x {
+			x[k] = redactJSONValue(e, k)
+		}
+		return x
+	case []any:
+		for i, e := range x {
+			x[i] = redactJSONValue(e, key)
+		}
+		return x
+	}
+	return v
+}
+
+// redactedJSON decodes a JSON document, redacts it leaf by leaf, and renders
+// it compactly. Redacting the decoded strings matters: in the encoded form a
+// quote inside a value is spelled \" and no text pattern sees through that.
+// ok is false when the input is too large or is not JSON.
+func redactedJSON(raw []byte) (string, bool) {
+	if len(raw) > maxStructuredBytes {
+		return "", false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return ""
+	if dec.Decode(&v) != nil || dec.More() {
+		return "", false
 	}
-	out, err := json.Marshal(v)
-	if err != nil {
-		return ""
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(redactJSONValue(v, "")) != nil {
+		return "", false
 	}
-	return string(out)
+	return strings.TrimSpace(out.String()), true
+}
+
+// toolText prepares text that may itself be a JSON document, such as tool
+// arguments or an encoded tool result. A document is redacted structurally;
+// anything else is returned unchanged for the text patterns in finalize.
+func toolText(s string) string {
+	t := strings.TrimSpace(s)
+	if len(t) > 1 && (t[0] == '{' || t[0] == '[') {
+		if out, ok := redactedJSON([]byte(t)); ok {
+			return out
+		}
+	}
+	return s
+}
+
+// callText renders one tool call. arguments is either a JSON object or array,
+// or a JSON string that holds text (often a JSON document).
+func callText(name string, arguments json.RawMessage) string {
+	if len(arguments) > maxStructuredBytes {
+		return name + " [arguments omitted: " + strconv.Itoa(len(arguments)) + " bytes]"
+	}
+	var s string
+	if json.Unmarshal(arguments, &s) == nil {
+		return name + " " + toolText(s)
+	}
+	if out, ok := redactedJSON(arguments); ok {
+		return name + " " + out
+	}
+	return name
 }

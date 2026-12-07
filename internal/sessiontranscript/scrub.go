@@ -13,6 +13,10 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/trust"
 )
 
+// digestRedact is a seam so a test can prove the post-clip recheck stands on
+// its own.
+var digestRedact = redact.Text
+
 const withheld = "withheld: possible secret"
 
 var messageID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -44,22 +48,47 @@ func cutBytes(s string, max int) (string, bool) {
 	return s[:keep] + TruncationMarker, true
 }
 
-func headTail(s string, edge int) string {
-	if len(s) <= 2*edge {
-		return s
+// redactMargin is how far past a kept range the redaction window reaches. A
+// secret that starts inside the range is replaced whole as long as it is no
+// longer than this. Redaction therefore costs a bounded amount per turn no
+// matter how large the harness line is.
+const redactMargin = 8 << 10
+
+func runeStart(s string, i int) int {
+	if i >= len(s) {
+		return len(s)
 	}
-	head, tail := edge, len(s)-edge
-	for head > 0 && !utf8.RuneStart(s[head]) {
-		head--
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
 	}
-	for tail < len(s) && !utf8.RuneStart(s[tail]) {
-		tail++
-	}
-	return s[:head] + fmt.Sprintf("…[%d bytes omitted]…", tail-head) + s[tail:]
+	return i
 }
 
-// finalize redacts first and clips second, so a clip can never leave a
-// fragment of a secret that straddled the cut.
+// redactHead returns the redacted first keep bytes of s and whether s was cut.
+// Spans that touch the cut are replaced whole, so redaction always comes
+// before the clip.
+func redactHead(s string, keep int) (string, bool) {
+	if len(s) <= keep {
+		return redact.Text(s), false
+	}
+	to := runeStart(s, keep)
+	window := s[:runeStart(s, min(len(s), keep+redactMargin))]
+	return redact.Range(window, 0, to), true
+}
+
+// redactTail returns the redacted last keep bytes of s and whether s was cut.
+func redactTail(s string, keep int) (string, bool) {
+	if len(s) <= keep {
+		return redact.Text(s), false
+	}
+	lo := runeStart(s, max(0, len(s)-keep-redactMargin))
+	from := runeStart(s, len(s)-keep) - lo
+	return redact.Range(s[lo:], from, len(s)-lo), true
+}
+
+// finalize is the only way a rawTurn becomes a Turn. Every string is redacted
+// before it is clipped or collapsed, so a clip can never leave part of a
+// secret behind.
 func finalize(r rawTurn) Turn {
 	t := Turn{Role: r.role}
 	if at, err := time.Parse(time.RFC3339Nano, r.at); err == nil {
@@ -68,16 +97,30 @@ func finalize(r rawTurn) Turn {
 	if messageID.MatchString(r.messageID) {
 		t.HarnessMessageID = r.messageID
 	}
-	var cut bool
-	t.Text, cut = cutBytes(redact.Text(r.text), MaxTurnTextBytes)
-	t.Truncated = cut
+	if len(r.text) <= MaxTurnTextBytes {
+		t.Text, t.Truncated = cutBytes(redact.Text(r.text), MaxTurnTextBytes)
+	} else {
+		head, _ := redactHead(r.text, MaxTurnTextBytes-len(TruncationMarker))
+		t.Text, _ = cutBytes(head+TruncationMarker, MaxTurnTextBytes)
+		t.Truncated = true
+	}
 	var parts []string
 	for _, call := range r.calls {
-		c, _ := cutBytes(redact.Text(call), maxToolCallBytes)
+		c, cut := redactHead(call, maxToolCallBytes-len(TruncationMarker))
+		if cut {
+			c += TruncationMarker
+		}
 		parts = append(parts, "call: "+c)
 	}
 	for _, res := range r.results {
-		body := headTail(redact.Text(res), ToolEdgeBytes)
+		var body string
+		if len(res) <= 2*ToolEdgeBytes {
+			body = redact.Text(res)
+		} else {
+			head, _ := redactHead(res, ToolEdgeBytes)
+			tail, _ := redactTail(res, ToolEdgeBytes)
+			body = head + fmt.Sprintf("…[%d bytes omitted]…", len(res)-2*ToolEdgeBytes) + tail
+		}
 		parts = append(parts, fmt.Sprintf("result (%d bytes): %s", len(res), body))
 	}
 	if len(parts) > 0 {
@@ -119,7 +162,7 @@ func fit(t Turn, budget int) Turn {
 // DigestRunes runes. The input should already have passed redact.Text; the
 // result is checked again after clipping.
 func Digest(text string) string {
-	text = redact.Text(text)
+	text = digestRedact(text)
 	text = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return ' '

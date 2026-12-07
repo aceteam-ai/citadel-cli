@@ -253,3 +253,123 @@ func TestTranscriptSparseGigabyteFileReadsOnlyTheTail(t *testing.T) {
 		t.Fatalf("read %d bytes of a %d byte file", cs.read, size)
 	}
 }
+
+// The cases above point outside the home directory, which os.Root refuses by
+// itself. These stay inside the tree, where os.Root follows a leaf link even
+// with O_NOFOLLOW, so only this package's own leaf controls (the Lstat
+// classification and the descriptor identity check) can stop them.
+func TestTranscriptRefusesInTreeSymlinks(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".claude/projects/slug")
+	put(t, home, ".claude/projects/slug/"+testOtherID+".jsonl", claudeText(1, "user", "PLANTED-SIBLING-SESSION"))
+	put(t, home, ".claude/.credentials.json", `{"accessToken":"PLANTED-CRED"}`)
+	link := filepath.Join(dir, testID+".jsonl")
+
+	// A relative link to a sibling session in the same directory.
+	if err := os.Symlink(testOtherID+".jsonl", link); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenSession(home, os.Getuid(), "claude", testID); !errors.Is(err, ErrRefused) {
+		if f != nil {
+			f.Close()
+		}
+		t.Fatalf("sibling symlink: %v", err)
+	}
+	// openAllowed checks the leaf itself, so a link that appears after the
+	// lookup is still refused. Only a link within the same directory gets
+	// past os.Root, so this uses the sibling link.
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	rel := ".claude/projects/slug/" + testID + ".jsonl"
+	if f, err := openAllowed(root, os.Getuid(), "claude", testID, rel); !errors.Is(err, ErrRefused) {
+		if f != nil {
+			f.Close()
+		}
+		t.Fatalf("openAllowed followed a symlink: %v", err)
+	}
+	// Relative links to a credential file: one beside the transcript, one
+	// reached through the tree.
+	put(t, home, ".claude/projects/slug/.credentials.json", `{"accessToken":"PLANTED-CRED"}`)
+	for _, target := range []string{".credentials.json", "../../.credentials.json"} {
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := OpenSession(home, os.Getuid(), "claude", testID); !errors.Is(err, ErrRefused) {
+			if f != nil {
+				f.Close()
+			}
+			t.Fatalf("credential symlink %s: %v", target, err)
+		}
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(testOtherID+".jsonl", link); err != nil {
+		t.Fatal(err)
+	}
+	// Codex: a rollout that links to another rollout in the same day directory.
+	at := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	id, other := v7ID(at, 1), v7ID(at, 2)
+	day := ".codex/sessions/2026/11/05/"
+	put(t, home, day+"rollout-2026-11-05T12-00-00-"+other+".jsonl", codexMsg(1, "user", "PLANTED-SIBLING-ROLLOUT"))
+	if err := os.Symlink("rollout-2026-11-05T12-00-00-"+other+".jsonl", filepath.Join(home, day, "rollout-2026-11-05T12-00-00-"+id+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenSession(home, os.Getuid(), "codex", id); !errors.Is(err, ErrRefused) {
+		if f != nil {
+			f.Close()
+		}
+		t.Fatalf("codex sibling symlink: %v", err)
+	}
+}
+
+// A symlink alias must not turn a real session into an "ambiguous" one, and
+// must never be the file that is read: the leaf check classifies it as a
+// refused candidate, and the real file is still found.
+func TestTranscriptSymlinkAliasDoesNotShadowTheRealSession(t *testing.T) {
+	home := t.TempDir()
+	put(t, home, ".claude/projects/real/"+testID+".jsonl", claudeText(1, "user", "the real one"))
+	put(t, home, ".claude/projects/alias/"+testOtherID+".jsonl", claudeText(1, "user", "PLANTED-ALIAS-TARGET"))
+	if err := os.Symlink(testOtherID+".jsonl", filepath.Join(home, ".claude/projects/alias", testID+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenSession(home, os.Getuid(), "claude", testID)
+	if err != nil {
+		t.Fatalf("real session not found beside an alias: %v", err)
+	}
+	defer f.Close()
+	if got := tailText(t, f, "claude"); strings.Join(got, ",") != "the real one" {
+		t.Fatalf("read %v", got)
+	}
+}
+
+// A path replaced by a link after the leaf check opens the link's target. The
+// descriptor identity check refuses it.
+func TestTranscriptRefusesALeafSwappedAfterTheCheck(t *testing.T) {
+	home := t.TempDir()
+	real := put(t, home, ".claude/projects/slug/"+testID+".jsonl", claudeText(1, "user", "mine"))
+	put(t, home, ".claude/projects/slug/"+testOtherID+".jsonl", claudeText(1, "user", "PLANTED-SWAP-TARGET"))
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	beforeOpen = func() {
+		_ = os.Remove(real)
+		_ = os.Symlink(testOtherID+".jsonl", real)
+	}
+	defer func() { beforeOpen = nil }()
+	f, err := openAllowed(root, os.Getuid(), "claude", testID, ".claude/projects/slug/"+testID+".jsonl")
+	if f != nil {
+		f.Close()
+	}
+	if !errors.Is(err, ErrRefused) {
+		t.Fatalf("swap not refused: %v", err)
+	}
+}

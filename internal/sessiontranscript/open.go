@@ -141,17 +141,41 @@ func OpenSession(home string, uid int, harness, id string) (*File, error) {
 	return openAllowed(root, uid, harness, id, matches[0])
 }
 
-// openAllowed re-checks the allowlist and opens with the owner and symlink
-// discipline shared with session search.
+// beforeOpen is a test seam for the window between the leaf check and the open.
+var beforeOpen func()
+
+// openAllowed re-checks the allowlist and opens with the owner discipline
+// shared with session search. os.Root follows a symlink leaf inside the root
+// whatever the open flags say, so the leaf is classified with Lstat first and,
+// after the open, the descriptor must be that same file: a path swapped for a
+// link in between opens something else and is refused.
 func openAllowed(root *os.Root, uid int, harness, id, rel string) (*File, error) {
 	if !allowedRel(harness, id, rel) {
 		return nil, ErrRefused
+	}
+	before, err := root.Lstat(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	if before.Mode()&os.ModeSymlink != 0 || !before.Mode().IsRegular() {
+		return nil, ErrRefused
+	}
+	if beforeOpen != nil {
+		beforeOpen()
 	}
 	f, err := sessionsearch.OpenOwned(root, rel, uid, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotFound
 		}
+		return nil, ErrRefused
+	}
+	after, err := f.Stat()
+	if err != nil || !os.SameFile(before, after) {
+		_ = f.Close()
 		return nil, ErrRefused
 	}
 	return &File{f: f}, nil
