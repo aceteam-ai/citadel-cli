@@ -4,7 +4,9 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
@@ -67,7 +69,76 @@ func oneGPU(freeMB int, services ...status.ServiceInfo) *status.NodeStatus {
 
 func arbitrationHandler(t *testing.T, st *status.NodeStatus) (*ServiceHandler, *fakeReservationExec) {
 	t.Helper()
-	return newReservationTestHandlerWithManifest(t, arbitrationManifestYAML, st)
+	h, exec := newReservationTestHandlerWithManifest(t, arbitrationManifestYAML, st)
+	installFakeGPUNode(h, exec, st)
+	return h, exec
+}
+
+// gpuFakeClock is the GPU transition's clock in tests: sleeping advances it, so
+// every wait and backoff runs without real time passing.
+type gpuFakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *gpuFakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *gpuFakeClock) Sleep(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// installFakeGPUNode makes st behave like a node: a stopped service leaves
+// st.Services and its VRAM returns to its GPU's free memory. It also gives h
+// a fake clock.
+func installFakeGPUNode(h *ServiceHandler, exec *fakeReservationExec, st *status.NodeStatus) *gpuFakeClock {
+	clock := &gpuFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	h.gpuNowFn, h.gpuSleepFn = clock.Now, clock.Sleep
+	var mu sync.Mutex
+	h.collectStatus = func() (*status.NodeStatus, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := *st
+		cp.GPU = append([]status.GPUMetrics(nil), st.GPU...)
+		cp.Services = append([]status.ServiceInfo(nil), st.Services...)
+		return &cp, nil
+	}
+	h.stopServiceFn = func(name string) error {
+		if err := exec.stop(name); err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		kept := st.Services[:0]
+		for _, s := range st.Services {
+			if s.Name != name {
+				kept = append(kept, s)
+				continue
+			}
+			if s.Footprint == nil {
+				continue
+			}
+			if len(s.Footprint.VRAMMBByGPU) > 0 {
+				for idx, mb := range s.Footprint.VRAMMBByGPU {
+					for i := range st.GPU {
+						if st.GPU[i].Index == idx {
+							st.GPU[i].MemoryFreeMB += mb
+						}
+					}
+				}
+			} else if len(st.GPU) == 1 {
+				st.GPU[0].MemoryFreeMB += int(s.Footprint.VRAMBytes / mib)
+			}
+		}
+		st.Services = kept
+		return nil
+	}
+	return clock
 }
 
 func mustService(t *testing.T, h *ServiceHandler, name string) manifestService {
@@ -105,7 +176,7 @@ func TestAdmitGPUPreemptsLowerPriorityWithoutTouchingDesiredStatus(t *testing.T)
 }
 
 func TestAdmitGPUPreemptsSeveral(t *testing.T) {
-	h, exec := arbitrationHandler(t, oneGPU(9000, running("voice", 6000), running("image", 5000)))
+	h, exec := arbitrationHandler(t, oneGPU(10500, running("voice", 6000), running("image", 5000)))
 	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -122,11 +193,11 @@ func TestAdmitGPUPreemptsSeveral(t *testing.T) {
 func TestAdmitGPURefusesWithShortfallAndStopsNothing(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(2000, running("voice", 6000)))
 	_, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
-	if err == nil || !strings.Contains(err.Error(), "short by 12000 MB") {
-		t.Fatalf("want refusal naming 12000 MB shortfall, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "short by 13228 MB") {
+		t.Fatalf("want refusal naming 13228 MB shortfall (20000 + 1228 headroom - 2000 free - 6000 reclaimable), got %v", err)
 	}
 	var refused *GPUAdmissionError
-	if !errors.As(err, &refused) || refused.ShortfallMB != 12000 || refused.Service != "engine" {
+	if !errors.As(err, &refused) || refused.ShortfallMB != 13228 || refused.Service != "engine" {
 		t.Fatalf("want a typed GPUAdmissionError, got %#v", err)
 	}
 	if len(exec.stopped) != 0 {
@@ -140,7 +211,7 @@ func TestAdmitGPURefusesWithShortfallAndStopsNothing(t *testing.T) {
 func TestAdmitGPUNonPreemptibleBlocks(t *testing.T) {
 	h, exec := arbitrationHandler(t, oneGPU(12000, running("ocr", 10000)))
 	_, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
-	if err == nil || !strings.Contains(err.Error(), "ocr (not preemptible)") || !strings.Contains(err.Error(), "short by 8000 MB") {
+	if err == nil || !strings.Contains(err.Error(), "ocr (not preemptible)") || !strings.Contains(err.Error(), "short by 9228 MB") {
 		t.Fatalf("want refusal blocked by ocr, got %v", err)
 	}
 	if len(exec.stopped) != 0 {
@@ -207,7 +278,7 @@ func TestAdmitGPUMultiGPUUsesPerGPUFootprint(t *testing.T) {
 }
 
 func TestRestorePreemptedRestartsAfterRelease(t *testing.T) {
-	h, exec := arbitrationHandler(t, oneGPU(9000, running("voice", 6000), running("image", 5000)))
+	h, exec := arbitrationHandler(t, oneGPU(10500, running("voice", 6000), running("image", 5000)))
 	if _, _, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -430,13 +501,14 @@ func TestAdmitGPUHeldVictimWithUnknownInventoryIsRefused(t *testing.T) {
 }
 
 func TestAdmitGPUMidPlanStopFailureRollsBack(t *testing.T) {
-	h, exec := arbitrationHandler(t, oneGPU(9000, running("voice", 6000), running("image", 5000)))
+	h, exec := arbitrationHandler(t, oneGPU(10500, running("voice", 6000), running("image", 5000)))
 	exec.failStop = map[string]bool{"image": true}
 	_, preempted, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
 	if err == nil || len(preempted) != 0 {
 		t.Fatalf("want error and nothing left preempted, got %v %v", preempted, err)
 	}
-	if !reflect.DeepEqual(exec.started, []string{"voice", "image"}) {
+	// Equal priority: restarted by name.
+	if !reflect.DeepEqual(exec.started, []string{"image", "voice"}) {
 		t.Fatalf("rollback should restart both tagged services, started %v", exec.started)
 	}
 	for _, name := range []string{"voice", "image"} {

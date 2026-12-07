@@ -1,6 +1,7 @@
 package status
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -57,14 +58,37 @@ type GPUInventory struct {
 	Index   int
 	TotalMB int
 	FreeMB  int
+	// HeadroomMB is kept free on top of every request on this card, for CUDA
+	// context, KV cache growth and allocator fragmentation that a declared
+	// vram_mb does not cover. See GPUAdmissionHeadroomMB.
+	HeadroomMB int
+}
+
+// GPUAdmissionHeadroomMB is the safety margin admission keeps free on a card
+// of totalMB: 5% of the card, at least 512 MB and at most 2048 MB.
+func GPUAdmissionHeadroomMB(totalMB int) int {
+	h := totalMB / 20
+	if h < 512 {
+		h = 512
+	}
+	if h > 2048 {
+		h = 2048
+	}
+	return h
 }
 
 // GPUHolder is a running service holding VRAM on one GPU.
 type GPUHolder struct {
-	Name     string
-	GPU      int
-	VRAMMB   int
-	Priority int
+	Name   string
+	GPU    int
+	VRAMMB int
+	// ReservedMB is the holder's declared peak on this GPU (its gpu.vram_mb).
+	// When it exceeds VRAMMB, the difference is VRAM the holder has not
+	// allocated yet (still loading weights, or an idle engine that unloaded
+	// them) but will: admission charges it against the card's free memory,
+	// and stopping the holder credits max(VRAMMB, ReservedMB).
+	ReservedMB int
+	Priority   int
 	// Preemptible is the effective flag: false for preemptible: false and for
 	// services in pinned_services.
 	Preemptible bool
@@ -104,6 +128,10 @@ type GPUAdmission struct {
 //
 // Contract:
 //   - req.VRAMMB <= 0 is an unknown requirement: Fits, no preemption.
+//   - The request must fit together with the card's HeadroomMB.
+//   - Free memory is the card's reported free memory minus every running
+//     holder's unallocated reservation (ReservedMB - VRAMMB when positive),
+//     so a service that started but has not loaded yet still counts.
 //   - A holder is eligible only when it is Preemptible AND its priority is
 //     strictly lower than req.Priority. Equal priority never preempts, so a
 //     preempted service restarted at its own priority cannot evict the
@@ -161,15 +189,29 @@ func PlanGPUAdmission(gpus []GPUInventory, holders []GPUHolder, req GPUAdmission
 		return a.gpu.Index < b.gpu.Index
 	}
 
+	held := func(h GPUHolder) int {
+		if h.ReservedMB > h.VRAMMB {
+			return h.ReservedMB
+		}
+		return h.VRAMMB
+	}
+	freeOf := map[int]int{}
 	for _, g := range gpus {
 		free := g.FreeMB
+		for _, h := range holders {
+			if h.GPU == g.Index && h.ReservedMB > h.VRAMMB {
+				free -= h.ReservedMB - max(h.VRAMMB, 0)
+			}
+		}
 		if free < 0 {
 			free = 0
 		}
+		freeOf[g.Index] = free
+		need := req.VRAMMB + max(g.HeadroomMB, 0)
 		opt := &option{gpu: g}
 		var eligible []GPUHolder
 		for _, h := range holders {
-			if h.GPU != g.Index || h.VRAMMB <= 0 {
+			if h.GPU != g.Index || held(h) <= 0 {
 				continue
 			}
 			if h.Preemptible && h.Priority < req.Priority {
@@ -191,24 +233,24 @@ func PlanGPUAdmission(gpus []GPUInventory, holders []GPUHolder, req GPUAdmission
 			if a.Idle != b.Idle {
 				return a.Idle
 			}
-			if a.VRAMMB != b.VRAMMB {
-				return a.VRAMMB > b.VRAMMB
+			if held(a) != held(b) {
+				return held(a) > held(b)
 			}
 			return a.Name < b.Name
 		})
 		for _, h := range eligible {
-			opt.reclaimMB += h.VRAMMB
+			opt.reclaimMB += held(h)
 		}
-		if free < req.VRAMMB {
+		if free < need {
 			for _, h := range eligible {
-				if free+opt.freedMB >= req.VRAMMB {
+				if free+opt.freedMB >= need {
 					break
 				}
 				opt.stop = append(opt.stop, h.Name)
-				opt.freedMB += h.VRAMMB
+				opt.freedMB += held(h)
 			}
 		}
-		if gap := req.VRAMMB - free - opt.freedMB; gap > 0 {
+		if gap := need - free - opt.freedMB; gap > 0 {
 			opt.shortfallMB = gap
 		}
 		if better(opt, best) {
@@ -217,21 +259,23 @@ func PlanGPUAdmission(gpus []GPUInventory, holders []GPUHolder, req GPUAdmission
 	}
 
 	g := best.gpu
+	free := freeOf[g.Index]
+	required := fmt.Sprintf("%d MB required + %d MB headroom", req.VRAMMB, max(g.HeadroomMB, 0))
 	if best.shortfallMB == 0 {
 		plan := GPUAdmission{Fits: true, GPU: g.Index, Preempt: best.stop}
 		if len(best.stop) == 0 {
-			plan.Reason = fmt.Sprintf("%s fits on GPU %d: %d MB free >= %d MB required", req.Name, g.Index, g.FreeMB, req.VRAMMB)
+			plan.Reason = fmt.Sprintf("%s fits on GPU %d: %d MB free >= %s", req.Name, g.Index, free, required)
 		} else {
-			plan.Reason = fmt.Sprintf("preempted by %s (priority %d) to free %d MB on GPU %d (%d MB free + %d MB reclaimed >= %d MB required)",
-				req.Name, req.Priority, best.freedMB, g.Index, g.FreeMB, best.freedMB, req.VRAMMB)
+			plan.Reason = fmt.Sprintf("preempted by %s (priority %d) to free %d MB on GPU %d (%d MB free + %d MB reclaimed >= %s)",
+				req.Name, req.Priority, best.freedMB, g.Index, free, best.freedMB, required)
 		}
 		return plan
 	}
 
 	sort.Strings(best.blocked)
 	sort.Strings(best.blockedDesc)
-	reason := fmt.Sprintf("cannot start %s: needs %d MB on one GPU; best is GPU %d with %d MB free + %d MB reclaimable from lower-priority preemptible services; short by %d MB",
-		req.Name, req.VRAMMB, g.Index, g.FreeMB, best.reclaimMB, best.shortfallMB)
+	reason := fmt.Sprintf("cannot start %s: needs %s on one GPU; best is GPU %d with %d MB free + %d MB reclaimable from lower-priority preemptible services; short by %d MB",
+		req.Name, required, g.Index, free, best.reclaimMB, best.shortfallMB)
 	if len(best.blockedDesc) > 0 {
 		reason += "; held by " + strings.Join(best.blockedDesc, ", ")
 	}
@@ -287,4 +331,61 @@ func AttachGPUUsage(states []GPUServiceState, services []ServiceInfo) []GPUServi
 		}
 	}
 	return states
+}
+
+// collectFootprintsFn is CollectFootprints, swappable in tests.
+var collectFootprintsFn = CollectFootprints
+
+// gpuArbitrationWithUsage attaches live usage to the arbitration states. The
+// heartbeat collector lists only embedded engines in services, so a module
+// or custom service with a gpu block is looked up here by its container
+// ("citadel-<name>" or "<name>") and given a footprint of its own. These
+// lookups feed only the arbitration states; the services list is unchanged.
+func gpuArbitrationWithUsage(states []GPUServiceState, services []ServiceInfo) []GPUServiceState {
+	if len(states) == 0 {
+		return nil
+	}
+	known := make(map[string]bool, len(services))
+	for _, s := range services {
+		known[s.Name] = true
+	}
+	var missing []string
+	for _, st := range states {
+		if !known[st.Name] {
+			missing = append(missing, st.Name)
+		}
+	}
+	if len(missing) == 0 {
+		return AttachGPUUsage(states, services)
+	}
+	running := map[string]bool{}
+	for _, cn := range runningContainerNames(containerRuntimeBin()) {
+		running[cn] = true
+	}
+	owner := map[string]string{}
+	var names []string
+	for _, name := range missing {
+		for _, cn := range serviceContainerNames(name) {
+			if running[cn] {
+				owner[cn] = name
+				names = append(names, cn)
+				break
+			}
+		}
+	}
+	all := append([]ServiceInfo(nil), services...)
+	if len(names) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), footprintCollectTimeout)
+		fps := collectFootprintsFn(ctx, names)
+		cancel()
+		for _, cn := range names {
+			info := ServiceInfo{Name: owner[cn], Status: ServiceStatusRunning}
+			if fp, ok := fps[cn]; ok {
+				fpCopy := fp
+				info.Footprint = &fpCopy
+			}
+			all = append(all, info)
+		}
+	}
+	return AttachGPUUsage(states, all)
 }

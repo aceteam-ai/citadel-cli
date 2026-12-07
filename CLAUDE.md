@@ -4059,18 +4059,39 @@ markers, so no rewrite drops them.
 - `status.PlanGPUAdmission` owns the pure per-GPU decision: which strictly
   lower-priority preemptible holders to stop, or a refusal naming the
   shortfall in MB. Equal priority never preempts.
-- `jobs.ServiceHandler.admitGPU` executes it for a target with a `gpu:` block
-  (SERVICE_START docker branch, and `cmd.admitGPUForStart` in
-  `startServiceForHost`). Targets without a block keep `preemptForVRAM`.
-  Victims are tagged `preempted_by` BEFORE the stop and their
-  `desired_status` is never written. If the target's start then fails, the
-  caller hands the stopped victims to `RollbackPreemption`. A service still
-  tagged by a running preemptor is refused unless admission proves it fits,
-  so a block-less victim cannot be restarted beside the engine.
+- Every request must fit with per-card headroom
+  (`status.GPUAdmissionHeadroomMB`: 5% of the card, 512 to 2048 MB). A
+  running holder that declares `vram_mb` is charged its declared peak
+  (`GPUHolder.ReservedMB`): the part it has not allocated yet is subtracted
+  from free memory, so a service still loading (or an idle engine that
+  unloaded) is not invisible to the next admission.
+- Every admitted start is a GPU transition (`internal/jobs/gpu_transition.go`):
+  `beginGPUStart` takes a node-wide lock in `<config>/gpu-arbitration/`
+  (taken AFTER the fine-tune reservation lock, never before; rollback starts
+  inside it re-enter through a context marker), runs `admitGPUDetailed`,
+  stops victims with `stopVictim` (verified down: an adopted or host-managed
+  engine that reports running fails the preemption) and waits for their VRAM
+  to show as free. `commit` / `abort` end it; `confirm` is the post-start
+  placement check (an exit within the settle window fails the start, running
+  without VRAM on the card only warns, because lazy loaders hold none). An
+  aborted start that had preempted rolls its victims back
+  (`RollbackPreemption`, highest priority first, operator-stopped victims only
+  lose the tag) and enters a doubling restart backoff (30 s to 15 min, side
+  file `backoff.json`) during which it may not preempt.
+- Entry points: SERVICE_START (docker and native branches of
+  `serviceStart`), and in cmd `beginGPUStart` / `gpuAdmittedStart`
+  (`startServiceForHost`, `startNativeServiceWithOwnership`, the TUI start and
+  restart, `citadel run --restart`). Targets without a block keep
+  `preemptForVRAM`. Victims are tagged `preempted_by` BEFORE the stop and
+  their `desired_status` is never written. A service still tagged by a
+  running preemptor is refused unless admission proves it fits, so a
+  block-less victim cannot be restarted beside the engine;
+  `liveModuleOps.Start` answers a held victim without a manifest write.
 - `jobs.ServiceHandler.RestorePreempted` owns restore after the preemptor's
   operator stop (SERVICE_STOP job, `cmd.afterOperatorStop` from `citadel
   stop`, module stop and the TUI). A victim that is now desired-stopped only
-  loses its tag.
+  loses its tag. It waits for the stopped preemptor's VRAM to clear and
+  retries a refused restore until the release window ends.
 - `cmd.servicePreemptionHeld` is the boot/health predicate: a tagged service
   stays down only while its preemptor is installed and not desired-stopped.
   After each boot pass `RestoreStalePreemptions` restarts victims whose
@@ -4080,10 +4101,13 @@ markers, so no rewrite drops them.
   only `pinned_services`.
 - Per-GPU placement of running services comes from
   `ServiceFootprint.VRAMMBByGPU` (compute-apps `gpu_uuid`). Without it, a
-  holder is placed only on a single-GPU node.
+  holder is placed only on a single-GPU node. The heartbeat's
+  `gpu_arbitration` looks up module services the heartbeat collector does not
+  list by container name, without adding them to `services`.
 
 Tests: `internal/status/gpu_admission_test.go`,
-`internal/jobs/gpu_arbitration_test.go`, `cmd/gpu_arbitration_test.go`.
+`internal/jobs/gpu_arbitration_test.go`, `internal/jobs/gpu_transition_test.go`,
+`cmd/gpu_arbitration_test.go`.
 
 ### Per-job resource isolation: RAM cgroup ceiling + citadel-side VRAM preflight estimate (citadel #831)
 

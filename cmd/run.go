@@ -118,6 +118,11 @@ func runAllServices() {
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
 				return startNativeService(service.Name, configDir)
 			}); err != nil {
+				var refused *jobs.GPUAdmissionError
+				if errors.As(err, &refused) {
+					fmt.Fprintf(os.Stderr, "   ⚠️  Not starting %s: %v\n", service.Name, err)
+					continue
+				}
 				fmt.Fprintf(os.Stderr, "   ❌ Failed to start service %s: %v\n", service.Name, err)
 				fmt.Fprintf(os.Stderr, "   Hint: Run 'citadel logs %s' to see detailed output.\n", service.Name)
 				os.Exit(1)
@@ -319,6 +324,12 @@ func restartAllServices() {
 	}
 
 	for _, service := range manifest.Services {
+		// A service GPU admission preempted stays down while its preemptor
+		// holds the GPU, as on boot.
+		if by, held := servicePreemptionHeld(manifest, service); held {
+			fmt.Printf("⏸️  Skipping preempted service: %s (GPU held by %s)\n", service.Name, by)
+			continue
+		}
 		// Validate that compose file path stays within config directory (prevent path traversal)
 		fullComposePath, err := platform.ValidatePathWithinDir(configDir, service.ComposeFile)
 		if err != nil {
@@ -331,9 +342,11 @@ func restartAllServices() {
 		composeCmd := composeCommandFor(rt, restartArgs...)
 		var output []byte
 		err = withLocalServiceStartGuard(configDir, service.Name, func() error {
-			var startErr error
-			output, startErr = composeCmd.CombinedOutput()
-			return startErr
+			return gpuAdmittedStart(configDir, service.Name, service, false, func() error {
+				var startErr error
+				output, startErr = composeCmd.CombinedOutput()
+				return startErr
+			})
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "   ❌ Failed to restart service %s: %v %s\n", service.Name, err, string(output))

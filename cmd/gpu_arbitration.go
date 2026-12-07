@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/internal/clilog"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
@@ -29,34 +30,39 @@ var gpuArbitrationConfigDir = func() string {
 	return configDir
 }
 
-// admitGPUForStart runs GPU admission before a CLI or boot start of a service
-// that declares a gpu block or is still marked preempted, returning the
-// services it stopped. Other services are untouched.
-func admitGPUForStart(serviceName string, svc Service) ([]string, error) {
+// beginGPUStart runs GPU admission before a CLI, boot or TUI start of a
+// service that declares a gpu block or is still marked preempted. It holds
+// the node's GPU transition lock until Finish, which runs the post-start
+// placement check, restores the services it preempted when the start fails,
+// and clears the service's own preemption marker when it succeeds. Other
+// services get a nil *jobs.GPUStart, whose Finish only returns its argument.
+// quiet routes progress to the CLI log instead of stdout, for the TUI.
+func beginGPUStart(configDir, serviceName string, svc Service, quiet bool) (*jobs.GPUStart, error) {
 	if svc.GPU == nil && svc.PreemptedBy == "" {
 		return nil, nil
 	}
-	configDir := gpuArbitrationConfigDir()
+	if configDir == "" {
+		configDir = gpuArbitrationConfigDir()
+	}
 	if configDir == "" {
 		return nil, nil
 	}
-	return jobs.NewServiceHandler(configDir).AdmitGPUStart(cliGPUJobContext(), serviceName)
+	ctx := cliGPUJobContext()
+	if quiet {
+		ctx = jobs.JobContext{LogFn: func(level, msg string) {
+			clilog.Writef(level, "%s", strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(msg), "-")))
+		}}
+	}
+	return jobs.NewServiceHandler(configDir).BeginGPUStart(ctx, serviceName)
 }
 
-// rollbackGPUPreemption restarts the services admission stopped for
-// serviceName when its start then failed and it is not running.
-func rollbackGPUPreemption(serviceName string, preempted []string) {
-	configDir := gpuArbitrationConfigDir()
-	if configDir == "" || len(preempted) == 0 {
-		return
+// gpuAdmittedStart runs start between beginGPUStart and Finish.
+func gpuAdmittedStart(configDir, serviceName string, svc Service, quiet bool, start func() error) error {
+	gs, err := beginGPUStart(configDir, serviceName, svc, quiet)
+	if err != nil {
+		return err
 	}
-	h := jobs.NewServiceHandler(configDir)
-	if h.ServiceRunning(serviceName) {
-		return
-	}
-	if err := h.RollbackPreemption(cliGPUJobContext(), serviceName, preempted); err != nil {
-		fmt.Printf("   ⚠️  %v\n", err)
-	}
+	return gs.Finish(start())
 }
 
 // restoreStaleGPUPreemptions runs after a boot pass: services whose
@@ -72,20 +78,6 @@ func restoreStaleGPUPreemptions(configDir string) {
 	}
 	if err != nil {
 		fmt.Printf("   ⚠️  %v\n", err)
-	}
-}
-
-// clearGPUPreemptionAfterStart ends a preemption once the service is up.
-func clearGPUPreemptionAfterStart(serviceName string, svc Service) {
-	if svc.PreemptedBy == "" {
-		return
-	}
-	configDir := gpuArbitrationConfigDir()
-	if configDir == "" {
-		return
-	}
-	if err := jobs.NewServiceHandler(configDir).ClearPreemption(serviceName); err != nil {
-		fmt.Printf("   could not clear preemption marker for %s: %v\n", serviceName, err)
 	}
 }
 

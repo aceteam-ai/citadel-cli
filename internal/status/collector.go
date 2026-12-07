@@ -683,7 +683,7 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// #577 preemption (citadel-cli#832). Additive: nil provider leaves the
 	// field omitted exactly as before this change.
 	if c.gpuArbitration != nil {
-		status.GPUArbitration = AttachGPUUsage(c.gpuArbitration(), status.Services)
+		status.GPUArbitration = gpuArbitrationWithUsage(c.gpuArbitration(), status.Services)
 	}
 	if c.reservations != nil {
 		status.GPUReservations = c.reservations()

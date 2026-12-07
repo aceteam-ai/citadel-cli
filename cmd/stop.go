@@ -238,8 +238,9 @@ func stopSingleService(serviceName string) {
 				fmt.Fprintf(os.Stderr, "⚠️  Could not record stopped state for %s: %v\n", serviceName, err)
 			}
 		}
-		stopNativeAndReport(serviceName)
-		if foundInManifest {
+		// A host-managed engine that was not stopped still holds the GPU:
+		// restoring the services it preempted would put them beside it.
+		if down := stopNativeAndReport(serviceName); down && foundInManifest {
 			afterOperatorStop(configDir, serviceName, false)
 		}
 		return
@@ -280,20 +281,22 @@ var stopNativeServiceFn = internalServices.StopNativeService
 
 // stopNativeAndReport runs the native-engine stop for `citadel stop` and prints
 // the operator-facing result. A host-systemd-owned engine (#1144) yields
-// guidance, not the compose path's false success.
-func stopNativeAndReport(serviceName string) {
+// guidance, not the compose path's false success. It reports whether the
+// engine is down afterwards (false for an externally managed engine).
+func stopNativeAndReport(serviceName string) (down bool) {
 	// Deliberately the PROCESS check, not the serving probe (#649/#677): a wedged
 	// engine that answers nothing is still a live process citadel should stop.
 	if !internalServices.IsNativeServiceRunning(serviceName) {
 		fmt.Printf("✅ Service '%s' is not running.\n", serviceName)
-		return
+		return true
 	}
-	line, _, failed := nativeStopOutcome(serviceName, stopNativeServiceFn(serviceName))
+	line, stopped, failed := nativeStopOutcome(serviceName, stopNativeServiceFn(serviceName))
 	if failed {
 		fmt.Fprintln(os.Stderr, line)
 		os.Exit(1)
 	}
 	fmt.Println(line)
+	return stopped
 }
 
 // nativeStopOutcome maps a StopNativeService result to the CLI's operator-facing

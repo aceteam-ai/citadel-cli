@@ -1,6 +1,7 @@
 package status
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -210,5 +211,72 @@ func TestParseComputeAppsByGPU(t *testing.T) {
 	// A driver without gpu_uuid yields no placement, never a wrong one.
 	if len(parseComputeAppsByGPU("100, 6000\n", index)) != 0 {
 		t.Fatal("two-column rows must not be placed")
+	}
+}
+
+func TestPlanGPUAdmission_KeepsHeadroomFree(t *testing.T) {
+	gpus := []GPUInventory{{Index: 0, TotalMB: 24576, FreeMB: 20000, HeadroomMB: GPUAdmissionHeadroomMB(24576)}}
+	plan := PlanGPUAdmission(gpus, nil, GPUAdmissionRequest{Name: "engine", VRAMMB: 19800, Priority: 10})
+	if plan.Fits || plan.ShortfallMB != 1028 {
+		t.Fatalf("19800 MB + 1228 MB headroom must not fit in 20000 MB free, got %+v", plan)
+	}
+	if !strings.Contains(plan.Reason, "1228 MB headroom") {
+		t.Fatalf("reason must name the headroom: %q", plan.Reason)
+	}
+	if got := GPUAdmissionHeadroomMB(4096); got != 512 {
+		t.Fatalf("small card headroom = %d, want 512", got)
+	}
+	if got := GPUAdmissionHeadroomMB(81920); got != 2048 {
+		t.Fatalf("large card headroom = %d, want 2048", got)
+	}
+}
+
+func TestPlanGPUAdmission_ChargesUnallocatedReservation(t *testing.T) {
+	// The engine started but has loaded only 1000 of its declared 20000 MB:
+	// the 19000 MB it will still allocate is not free for voice.
+	plan := PlanGPUAdmission(oneGPU24(22000), []GPUHolder{
+		{Name: "engine", GPU: 0, VRAMMB: 1000, ReservedMB: 20000, Priority: 10, Preemptible: true},
+	}, GPUAdmissionRequest{Name: "voice", VRAMMB: 6000, Priority: 0})
+	if plan.Fits || plan.ShortfallMB != 3000 {
+		t.Fatalf("want refusal short by 3000 MB (22000 free - 19000 pending), got %+v", plan)
+	}
+}
+
+func TestPlanGPUAdmission_VictimCreditIsItsReservation(t *testing.T) {
+	// voice holds 1000 MB now but reserves 6000: 10000 free - 5000 pending
+	// leaves 5000, and stopping voice gives back the full 6000.
+	plan := PlanGPUAdmission(oneGPU24(10000), []GPUHolder{
+		{Name: "voice", GPU: 0, VRAMMB: 1000, ReservedMB: 6000, Priority: 0, Preemptible: true},
+	}, GPUAdmissionRequest{Name: "engine", VRAMMB: 10000, Priority: 10})
+	if !plan.Fits || !reflect.DeepEqual(plan.Preempt, []string{"voice"}) {
+		t.Fatalf("want fit after preempting voice, got %+v", plan)
+	}
+}
+
+func TestGPUArbitrationWithUsageFindsModuleContainers(t *testing.T) {
+	oldNames, oldFP := runningContainerNames, collectFootprintsFn
+	defer func() { runningContainerNames, collectFootprintsFn = oldNames, oldFP }()
+	runningContainerNames = func(string) []string { return []string{"citadel-voice", "unrelated"} }
+	var asked []string
+	collectFootprintsFn = func(_ context.Context, names []string) map[string]ServiceFootprint {
+		asked = names
+		return map[string]ServiceFootprint{"citadel-voice": {VRAMBytes: 6000 << 20, VRAMMBByGPU: map[int]int{0: 6000}}}
+	}
+	services := []ServiceInfo{{Name: "engine", Status: ServiceStatusRunning, Footprint: &ServiceFootprint{VRAMBytes: 20000 << 20}}}
+	states := gpuArbitrationWithUsage([]GPUServiceState{{Name: "engine"}, {Name: "voice"}, {Name: "ocr"}}, services)
+	if !reflect.DeepEqual(asked, []string{"citadel-voice"}) {
+		t.Fatalf("footprints collected for %v, want only the running module container", asked)
+	}
+	if !states[0].Running || states[0].VRAMUsedMB != 20000 {
+		t.Fatalf("engine state = %+v", states[0])
+	}
+	if !states[1].Running || states[1].VRAMUsedMB != 6000 || states[1].VRAMMBByGPU[0] != 6000 {
+		t.Fatalf("module voice state = %+v, want running with 6000 MB", states[1])
+	}
+	if states[2].Running || states[2].VRAMUsedMB != 0 {
+		t.Fatalf("stopped ocr state = %+v", states[2])
+	}
+	if len(services) != 1 {
+		t.Fatalf("the services list must not grow, got %d", len(services))
 	}
 }

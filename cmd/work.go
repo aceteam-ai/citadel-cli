@@ -3313,6 +3313,12 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 				launched, err = nativeStart(service.Name, configDir)
 				return err
 			}); err != nil {
+				var refused *jobs.GPUAdmissionError
+				if errors.As(err, &refused) {
+					skipped++
+					fmt.Printf("   - Not starting %s: %v\n", service.Name, err)
+					continue
+				}
 				failed++
 				fmt.Fprintf(os.Stderr, "     Error: %s: %v\n", service.Name, err)
 				continue
@@ -3333,6 +3339,14 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
 				return startServiceForHost(service.Name, fullComposePath, once, adopt, func() { launched = true })
 			}); err != nil {
+				// A GPU admission refusal leaves this one service down by
+				// design: a skip, not a failure.
+				var refused *jobs.GPUAdmissionError
+				if errors.As(err, &refused) {
+					skipped++
+					fmt.Printf("   - Not starting %s: %v\n", service.Name, err)
+					continue
+				}
 				failed++
 				fmt.Fprintf(os.Stderr, "     Error: %s: %v\n", service.Name, err)
 				continue

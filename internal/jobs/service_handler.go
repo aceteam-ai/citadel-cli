@@ -152,6 +152,10 @@ type ServiceHandler struct {
 	// serviceRunningFn, when non-nil, overrides the running probe GPU
 	// arbitration uses to decide whether a preemptor still holds the GPU.
 	serviceRunningFn func(name string) bool
+	// gpuNowFn / gpuSleepFn, when non-nil, replace the clock and the sleep
+	// used by the GPU transition's waits, placement check and backoff.
+	gpuNowFn   func() time.Time
+	gpuSleepFn func(time.Duration)
 	// startWithModelFn overrides only the local exclusive start transaction in
 	// tests, avoiding a live container runtime while exercising rollback order.
 	startWithModelFn func(JobContext, string, string, uint64) ([]byte, error)
@@ -429,9 +433,12 @@ func (h *ServiceHandler) serviceStatus(ctx context.Context, svc manifestService)
 // which always fits (fail-safe on an absent signal).
 func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model string, requiredVRAMBytes, requiredRAMBytes uint64, trustRemoteCode trustRemoteCodeIntent) ([]byte, error) {
 	kind := h.resolveKind(svc)
-	// startedOK is set once the start succeeds; a GPU preemption rollback
-	// registered below runs only when it stays false.
-	startedOK := false
+	// gpuTx is the GPU admission of this start (gpu_transition.go), begun
+	// right before the engine is launched. It holds the GPU transition lock;
+	// a start that does not reach commit below is aborted, which restores
+	// the services it preempted.
+	var gpuTx *gpuStartTx
+	defer func() { gpuTx.abort() }()
 
 	var err error
 	// appliedModel is the model this start serves via compose env interpolation;
@@ -479,6 +486,12 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if !alreadyRunning {
 			if reason := h.cudaStartRefusal(svc.Name); reason != "" {
 				return nil, fmt.Errorf("cannot start %s", reason)
+			}
+			// A native engine with a gpu block arbitrates VRAM like a
+			// container does.
+			var admitErr error
+			if gpuTx, admitErr = h.beginGPUStart(ctx, svc, requiredVRAMBytes); admitErr != nil {
+				return nil, admitErr
 			}
 			logDir := filepath.Join(h.ConfigDir, "logs")
 			_, err = nativeStart(svc.Name, logDir)
@@ -684,22 +697,11 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 			// A service with a gpu block (or a live preemption marker) goes
 			// through priority-aware GPU admission (gpu_arbitration.go);
 			// others keep #577's preemption.
-			handled, preempted, admitErr := h.admitGPU(ctx, svc, requiredVRAMBytes)
-			if admitErr != nil {
+			var admitErr error
+			if gpuTx, admitErr = h.beginGPUStart(ctx, svc, requiredVRAMBytes); admitErr != nil {
 				return nil, admitErr
 			}
-			if len(preempted) > 0 {
-				// If this start does not end with the target running, put the
-				// services it displaced back rather than leave them down.
-				defer func() {
-					if !startedOK && !h.dockerServiceRunning(svc.Name) {
-						if rbErr := h.RollbackPreemption(ctx, svc.Name, preempted); rbErr != nil {
-							ctx.Log("warning", "     - [gpu] %v", rbErr)
-						}
-					}
-				}()
-			}
-			if !handled {
+			if gpuTx == nil {
 				if err := h.preemptForVRAM(ctx, svc, requiredVRAMBytes); err != nil {
 					return nil, err
 				}
@@ -803,9 +805,19 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		})
 	}
 
-	startedOK = true
-	// A successful start ends any GPU preemption of this service.
-	if svc.PreemptedBy != "" {
+	// Post-start placement check: a service that exits while loading fails
+	// the start (the deferred abort restores what it preempted).
+	if confirmErr := gpuTx.confirm(); confirmErr != nil {
+		return json.Marshal(serviceResult{
+			Name: svc.Name, Running: false, Kind: kind,
+			Action: "start", Error: confirmErr.Error(),
+			Message: fmt.Sprintf("failed to start %s: %s", svc.Name, confirmErr),
+		})
+	}
+	gpuTx.commit()
+	// A successful start ends any GPU preemption of this service, including
+	// one that did not need admission (already running, legacy path).
+	if svc.PreemptedBy != "" && gpuTx == nil {
 		if clearErr := h.setPreemptedMarkersInManifestFile(svc.Name, "", ""); clearErr != nil {
 			ctx.Log("warning", "     - could not clear preemption marker for %s: %v", svc.Name, clearErr)
 		}
@@ -982,6 +994,10 @@ func (h *ServiceHandler) StartServiceByName(name string) error {
 // Called by Release while it owns the reservation lock and has already
 // checked either hold absence or verified fine-tune termination.
 func (h *ServiceHandler) startServiceByNameUnchecked(name string) error {
+	return h.startServiceByNameWith(JobContext{LogFn: func(string, string) {}}, name)
+}
+
+func (h *ServiceHandler) startServiceByNameWith(ctx JobContext, name string) error {
 	manifest, err := h.loadManifest()
 	if err != nil {
 		return fmt.Errorf("failed to load manifest: %w", err)
@@ -1000,7 +1016,7 @@ func (h *ServiceHandler) startServiceByNameUnchecked(name string) error {
 	// trustRemoteCodeUnspecified leaves any already-persisted trust setting
 	// untouched (see parseTrustRemoteCodeIntent) -- restoring a reservation
 	// must not itself change trust posture.
-	res, err := h.serviceStart(JobContext{LogFn: func(string, string) {}}, svc, "", 0, 0, trustRemoteCodeUnspecified)
+	res, err := h.serviceStart(ctx, svc, "", 0, 0, trustRemoteCodeUnspecified)
 	if err != nil {
 		return err
 	}
@@ -1408,6 +1424,16 @@ func (h *ServiceHandler) startByName(name string) error {
 		return h.startServiceFn(name)
 	}
 	return h.startServiceByNameUnchecked(name)
+}
+
+// startByNameCtx is startByName for a start inside a GPU transition: it keeps
+// ctx's context so the start does not wait on the transition lock its caller
+// already holds.
+func (h *ServiceHandler) startByNameCtx(ctx JobContext, name string) error {
+	if h.startServiceFn != nil {
+		return h.startServiceFn(name)
+	}
+	return h.startServiceByNameWith(JobContext{LogFn: func(string, string) {}, Ctx: ctx.Ctx}, name)
 }
 
 // writeManifestBytes performs the final write in every yaml.Node-surgery

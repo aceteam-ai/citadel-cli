@@ -351,17 +351,13 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	// GPU admission for a service with a gpu block: stop lower-priority
 	// preemptible services on the GPU, or refuse with the shortfall instead
 	// of starting an engine that would spill to the CPU.
-	preempted, admitErr := admitGPUForStart(serviceName, manifestSvc)
+	// Finish runs the post-start placement check and, when the start fails,
+	// restarts the services admission stopped for it.
+	gpuStart, admitErr := beginGPUStart("", serviceName, manifestSvc, false)
 	if admitErr != nil {
 		return admitErr
 	}
-	if len(preempted) > 0 {
-		defer func() {
-			if retErr != nil {
-				rollbackGPUPreemption(serviceName, preempted)
-			}
-		}()
-	}
+	defer func() { retErr = gpuStart.Finish(retErr) }()
 
 	// Start the service (container either doesn't exist or was just removed)
 	sandboxOverridePath := sandboxOverridePathFor(composeFilePath)
@@ -440,7 +436,6 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 		}
 	}
 	startOllamaPreload(serviceName, manifestSvc)
-	clearGPUPreemptionAfterStart(serviceName, manifestSvc)
 	return nil
 }
 
@@ -819,7 +814,7 @@ func startNativeService(serviceName, configDir string) error {
 
 // A successful already-serving shortcut does not transfer process ownership to
 // the caller. Report a launch only after our new process becomes ready.
-func startNativeServiceWithOwnership(serviceName, configDir string) (bool, error) {
+func startNativeServiceWithOwnership(serviceName, configDir string) (launched bool, retErr error) {
 	// Check if it is already SERVING, not merely that a matching process exists
 	// (issue #649). A dead engine with a lingering process match used to take
 	// this branch and report success, leaving the node advertising an engine
@@ -828,6 +823,15 @@ func startNativeServiceWithOwnership(serviceName, configDir string) (bool, error
 		fmt.Printf("   ✅ Service %s is already running.\n", serviceName)
 		return false, nil
 	}
+
+	// A native engine with a gpu block goes through GPU admission like a
+	// container does.
+	manifestSvc, _ := manifestServiceFor(serviceName)
+	gpuStart, admitErr := beginGPUStart(configDir, serviceName, manifestSvc, false)
+	if admitErr != nil {
+		return false, admitErr
+	}
+	defer func() { retErr = gpuStart.Finish(retErr) }()
 
 	// Get log directory
 	homeDir, err := platform.HomeDir("")

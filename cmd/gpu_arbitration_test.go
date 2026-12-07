@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,7 +129,29 @@ func TestAdmitGPUForStartSkipsServicesWithoutGPUBlock(t *testing.T) {
 	defer func() { gpuArbitrationConfigDir = old }()
 	called := false
 	gpuArbitrationConfigDir = func() string { called = true; return "" }
-	if _, err := admitGPUForStart("plain", Service{Name: "plain"}); err != nil || called {
+	if gs, err := beginGPUStart("", "plain", Service{Name: "plain"}, false); err != nil || gs != nil || called {
 		t.Fatalf("no gpu block must not even resolve the manifest: err=%v called=%v", err, called)
+	}
+}
+
+func TestModuleStartOfHeldVictimDoesNothing(t *testing.T) {
+	configDir := writeManifestWithServices(t, []Service{
+		{Name: "engine", Type: "docker", ComposeFile: filepath.Join("services", "engine.yml")},
+		{Name: "voice", Type: "docker", ComposeFile: filepath.Join("services", "voice.yml"), PreemptedBy: "engine", PreemptReason: "test"},
+	})
+	before, err := os.ReadFile(filepath.Join(configDir, "citadel.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, calls := newControlTestOps(map[string]bool{})
+	if err := ops.Start(context.Background(), "voice"); err != nil {
+		t.Fatalf("reconcile start of a held victim: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("held victim must not be started, calls %v", *calls)
+	}
+	after, err := os.ReadFile(filepath.Join(configDir, "citadel.yaml"))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("held victim start rewrote citadel.yaml: %v", err)
 	}
 }

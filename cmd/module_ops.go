@@ -315,9 +315,21 @@ func (o *liveModuleOps) uninstallUnlocked(ctx context.Context, configDir, name s
 // Start brings an already-installed module up and clears its durable stopped
 // marker so it also starts on the next boot.
 func (o *liveModuleOps) Start(ctx context.Context, name string) error {
-	_, configDir, err := findAndReadManifest()
+	manifest, configDir, err := findAndReadManifest()
 	if err != nil {
 		return fmt.Errorf("read manifest: %w", err)
+	}
+	// A module GPU admission preempted stays down while its preemptor holds
+	// the GPU, and is restored when the preemptor stops. The reconcile loop
+	// sees it as stopped and asks for a start on every pass: answer without
+	// rewriting citadel.yaml or attempting a start that admission refuses.
+	for _, s := range manifest.Services {
+		if s.Name == name {
+			if _, held := servicePreemptionHeld(manifest, s); held {
+				return nil
+			}
+			break
+		}
 	}
 	return withLocalServiceStartGuard(configDir, name, func() error {
 		if err := setServiceDesiredStatus(configDir, name, ""); err != nil {
@@ -346,10 +358,13 @@ func (o *liveModuleOps) Stop(ctx context.Context, name string) error {
 	}
 	composePath := o.composePathFor(configDir, name)
 	if composePath == "" {
-		// Installed but no compose file recorded: the marker alone makes it durable.
+		// Installed but no compose file recorded: the marker alone makes it
+		// durable. The operator stop still ends any preemption state.
+		afterOperatorStop(configDir, name, true)
 		return nil
 	}
 	if _, statErr := os.Stat(composePath); statErr != nil {
+		afterOperatorStop(configDir, name, true)
 		return nil
 	}
 	if err := o.composeDown(composePath, false); err != nil {

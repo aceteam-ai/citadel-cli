@@ -1737,7 +1737,9 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				// from the TUI is not silently reverted to loopback.
 				ccCmd := composeCommandFor(rt, composeArgs...)
 				ccCmd.Env = composeEnvForService(name)
-				return ccCmd.Run()
+				// GPU admission and the post-start placement check, as on
+				// every other start path.
+				return gpuAdmittedStart(configDir, name, service, true, ccCmd.Run)
 			})
 		}
 	}
@@ -1841,7 +1843,7 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")
 				cmd := composeCommandFor(rt, restartArgs...)
 				cmd.Env = composeEnvForService(name)
-				return cmd.Run()
+				return gpuAdmittedStart(configDir, name, service, true, cmd.Run)
 			})
 		}
 	}
