@@ -609,3 +609,52 @@ func TestSetSelectionWithSeveralParsers(t *testing.T) {
 		t.Errorf("Engines() = %v", got)
 	}
 }
+
+// TestLoopbackBackendAcceptsAnyLoopbackPort: the benchmark aims at an engine it
+// did not start, on a port of the operator's choosing, but never off loopback.
+func TestLoopbackBackendAcceptsAnyLoopbackPort(t *testing.T) {
+	for _, name := range NodeEngines() {
+		for _, ok := range []string{"http://127.0.0.1:41999", "http://127.0.0.1:41999/", "http://[::1]:41999"} {
+			if _, err := LoopbackBackend(name, "", ok); err != nil {
+				t.Errorf("%s %s: %v", name, ok, err)
+			}
+		}
+		for _, bad := range []string{
+			"", "http://localhost:8000", "http://example.com:8000", "https://127.0.0.1:8000",
+			"http://10.1.2.3:8000", "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:99999",
+			"http://127.0.0.1:8000/v1", "http://127.0.0.1:8000?x=1", "http://user@127.0.0.1:8000",
+		} {
+			if _, err := LoopbackBackend(name, "", bad); err == nil {
+				t.Errorf("%s %q must be refused", name, bad)
+			}
+		}
+	}
+	if _, err := LoopbackBackend("vllm", "", "http://127.0.0.1:8000"); !errors.Is(err, ErrUnknownEngine) {
+		t.Errorf("a non-parse engine must be refused, got %v", err)
+	}
+	if _, err := LoopbackBackend(GraniteDoclingEngine, "ibm-granite/not-a-size", "http://127.0.0.1:8000"); err == nil {
+		t.Error("granite model allowlist must still apply")
+	}
+}
+
+// TestLoopbackBackendRefusesRedirects: a reply cannot steer the page elsewhere.
+func TestLoopbackBackendRefusesRedirects(t *testing.T) {
+	var hit bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true }))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	b, err := LoopbackBackend(UnlimitedOCREngine, "", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	png := []byte("\x89PNG\r\n\x1a\n" + strings.Repeat("\x00", 40))
+	if _, err := b.Parse(context.Background(), Request{Data: png, ContentType: ContentTypePNG}); err == nil {
+		t.Error("a redirect must fail the call")
+	}
+	if hit {
+		t.Error("the redirect target must not be called")
+	}
+}
