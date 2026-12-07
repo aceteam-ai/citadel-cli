@@ -429,6 +429,34 @@ func TestEtaSeconds_PrefersMeasuredLoad(t *testing.T) {
 	}
 }
 
+// TestEtaSeconds_AddsImagePullAllowanceWhileFetching pins citadel-cli#2240's
+// ETA half: while the swap is downloading a digest-pinned engine image, the
+// quoted wait must include the pull allowance, not only the load estimate.
+// Once the fetch phase ends the allowance disappears again.
+func TestEtaSeconds_AddsImagePullAllowanceWhileFetching(t *testing.T) {
+	m := newTestManager(newMockController())
+	base := time.Now()
+	m.now = func() time.Time { return base.Add(20 * time.Second) }
+	op := &swapOp{backend: "ollama", startedAt: base, loadEst: 30 * time.Second}
+
+	m.setFetching(op, true)
+	want := int((30*time.Second + swapImagePullAllowance - 20*time.Second).Seconds())
+	if got := m.etaSeconds(op); got != want {
+		t.Fatalf("eta during fetch = %d, want %d (load + pull allowance)", got, want)
+	}
+	// The retry hint is paced to the quoted wait but still capped, so a caller
+	// is not told to disappear for the whole download in one step.
+	out := m.warmingOutcome(op)
+	if out.ETASeconds != want || out.RetryAfterSeconds != warmingRetryAfterMax {
+		t.Fatalf("outcome eta/retry = %d/%d, want %d/%d", out.ETASeconds, out.RetryAfterSeconds, want, warmingRetryAfterMax)
+	}
+
+	m.setFetching(op, false)
+	if got := m.etaSeconds(op); got != warmingRetryAfter {
+		t.Fatalf("eta after fetch = %d, want the load-only floor %d", got, warmingRetryAfter)
+	}
+}
+
 func TestWarming_ETAFlooredAtRetryAfter(t *testing.T) {
 	h := NewLLMInferenceHandler()
 	res := h.warming("m", 0, 0, "m")

@@ -152,11 +152,17 @@ func DiskMetricsOnly() SystemMetrics {
 	return metrics
 }
 
-// engineImagePresentFn checks whether an engine's compose-declared image
-// exists in the local container image store. A package var (like
-// runningContainerNames in running_services.go) so tests fake it directly
-// rather than requiring a real docker/podman daemon. Overridden in tests via
+// engineImageStateFn classifies an engine's compose-declared image. A package
+// var (like engineImagePresentFn below) so tests fake it directly rather than
+// requiring a real docker/podman daemon. Overridden in tests via
 // t.Cleanup-guarded reassignment.
+var engineImageStateFn = engineImageStateFor
+
+// engineImagePresentFn checks whether an engine's compose-declared image
+// exists in the local container image store. Kept as a separate bool seam for
+// the serveability preflight; its production wiring still goes through
+// engineImageStateFn so the preflight and the heartbeat's image_pull_required
+// marker can never disagree about a ref.
 var engineImagePresentFn = defaultEngineImagePresent
 
 // defaultEngineImagePresent is engineImagePresentFn's production wiring: a
@@ -168,7 +174,7 @@ var engineImagePresentFn = defaultEngineImagePresent
 // built image), so the same inspect call answers "was it ever built" exactly
 // as it answers "was it ever pulled" for a prebuilt-image engine.
 func defaultEngineImagePresent(configDir, name string) bool {
-	return engineImageStateFor(configDir, name) != imageMissing
+	return engineImageStateFn(configDir, name) != imageMissing
 }
 
 // engineImageState classifies an engine's compose-declared image for the swap

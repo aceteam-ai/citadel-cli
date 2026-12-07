@@ -53,6 +53,14 @@ const (
 	swapReadyPollEvery   = 1 * time.Second
 	warmingRetryAfter    = 10 // seconds; the platform's retry_after hint
 	warmingRetryAfterMax = 60 // seconds; ceiling on a paced retry hint
+	// swapImagePullAllowance is added to the warming ETA while the swap is in
+	// its image-fetch phase (citadel-cli#2240). A digest-pinned image that is
+	// not local yet is pulled before anything is evicted, and that one-time
+	// download can take minutes; quoting only the load estimate would tell the
+	// caller the model is nearly ready while the node is still downloading the
+	// engine. Deliberately a coarse allowance, not a measured time: the pull
+	// size is not known locally before it starts.
+	swapImagePullAllowance = 5 * time.Minute
 )
 
 // SwapController abstracts the node side-effects a swap performs, so the swap
@@ -152,6 +160,14 @@ type swapOp struct {
 	// then, and nil forever if the engine has no services.EngineCacheDirs
 	// mapping.
 	pulled *bool
+
+	// fetching is true while runSwap is in the image-fetch phase, i.e. while
+	// ensureImage may be downloading a digest-pinned engine image before
+	// preemption (citadel-cli#2240). Guarded by SwapManager.mu, not the done
+	// channel: etaSeconds reads it from the observing goroutine while the swap
+	// is still running, whereas the fields above are read only after done
+	// closes.
+	fetching bool
 }
 
 // SwapManager serializes and observes model swaps on a node.
@@ -448,7 +464,10 @@ func (m *SwapManager) runSwap(op *swapOp) {
 	// evicted: a failed pull is a failed swap that left the node untouched, and
 	// the old floating-tag image is never substituted (citadel-cli#2233).
 	if m.ensureImage != nil {
-		if err := m.ensureImage(ctx, op.backend); err != nil {
+		m.setFetching(op, true)
+		err := m.ensureImage(ctx, op.backend)
+		m.setFetching(op, false)
+		if err != nil {
 			op.err = fmt.Errorf("failed to fetch the %s engine image for swap: %w", op.backend, err)
 			return
 		}
@@ -960,6 +979,7 @@ func (m *SwapManager) etaSeconds(op *swapOp) int {
 	if measured, ok := m.MeasuredLoad(op.backend); ok && measured > 0 {
 		total = measured
 	}
+	total += m.pullAllowance(op)
 	secs := int((total - m.now().Sub(op.startedAt)).Seconds())
 	if secs < warmingRetryAfter {
 		secs = warmingRetryAfter
@@ -985,6 +1005,29 @@ func (m *SwapManager) inflightSnapshot() *swapOp {
 	return m.inflight
 }
 
+// setFetching marks whether op is currently in its image-fetch phase. Guarded
+// by m.mu because etaSeconds (observing goroutine) and runSwap (swap goroutine)
+// run concurrently.
+func (m *SwapManager) setFetching(op *swapOp, fetching bool) {
+	m.mu.Lock()
+	op.fetching = fetching
+	m.mu.Unlock()
+}
+
+// pullAllowance is the extra wait to quote for op's image-fetch phase: the
+// coarse download allowance while fetching, zero afterwards (citadel-cli#2240).
+func (m *SwapManager) pullAllowance(op *swapOp) time.Duration {
+	if op == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !op.fetching {
+		return 0
+	}
+	return swapImagePullAllowance
+}
+
 // blockedETASeconds estimates the wait for a backend whose swap cannot start
 // because a DIFFERENT swap holds the single-flight slot: the in-flight swap's
 // remaining time plus this backend's own cold start. Without the first term the
@@ -1000,7 +1043,7 @@ func (m *SwapManager) blockedETASeconds(backend string, blocking *swapOp) int {
 		return own
 	}
 
-	remaining := int((blocking.loadEst - m.now().Sub(blocking.startedAt)).Seconds())
+	remaining := int((blocking.loadEst + m.pullAllowance(blocking) - m.now().Sub(blocking.startedAt)).Seconds())
 	if remaining < 0 {
 		remaining = 0
 	}

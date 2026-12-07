@@ -330,8 +330,15 @@ func (c *Collector) collectInstalledEngines(reported, claimed map[string]struct{
 		// machine-readable SwapBlockedReason instead, and no VRAM number --
 		// the issue's explicit warning against replacing a wrong boolean with a
 		// confidently wrong number.
+		//
+		// citadel-cli#2240: a digest-pinned image that is merely absent locally
+		// is pullable, not missing -- the swap fetches it before evicting
+		// anything -- so it stays a candidate and carries an ADDITIVE
+		// image_pull_required marker for the one-time cost. It must never set
+		// SwapBlocked.
+		imageState := engineImageStateFn(c.configDir, name)
 		switch {
-		case !engineImagePresentFn(c.configDir, name):
+		case imageState == imageMissing:
 			info.SwapBlocked = true
 			info.SwapBlockedReason = "image_missing"
 		case !engineWeightsPresentFn(name):
@@ -342,6 +349,9 @@ func (c *Collector) collectInstalledEngines(reported, claimed map[string]struct{
 			info.SwapBlockedReason = "disk_pressure"
 		default:
 			info.VRAMEstimateMB = engineVRAMEstimateMB[name]
+			if imageState == imagePullable {
+				info.ImagePullRequired = true
+			}
 		}
 		out = append(out, info)
 	}
