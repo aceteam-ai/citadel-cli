@@ -29,6 +29,10 @@ var nvidiaGPUCountProbe = func() int {
 	}, os.Stat, os.ReadFile)
 }
 
+// nvidiaGPUCountNow is the clock seam for the cache TTL, so a test can advance
+// time past nvidiaGPUCountCacheTTL without sleeping.
+var nvidiaGPUCountNow = time.Now
+
 var nvidiaGPUCountCache struct {
 	mu    sync.Mutex
 	at    time.Time
@@ -44,12 +48,12 @@ func NvidiaGPUCountForCompose() int {
 	cache := &nvidiaGPUCountCache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	now := time.Now()
+	now := nvidiaGPUCountNow()
 	if cache.valid && now.Sub(cache.at) < nvidiaGPUCountCacheTTL {
 		return cache.count
 	}
 	cache.count = nvidiaGPUCountProbe()
-	cache.at = now
+	cache.at = nvidiaGPUCountNow()
 	cache.valid = true
 	return cache.count
 }

@@ -210,8 +210,8 @@ func engineImageStateFor(configDir, name string) engineImageState {
 
 // engineImageStateAndRef is engineImageStateFor plus the one ref it judged,
 // so a caller that pulls pulls exactly that ref.
-func engineImageStateAndRef(configDir, name string, composePath ...string) (engineImageState, string) {
-	ref := effectiveEngineImageRef(configDir, name, composePath...)
+func engineImageStateAndRef(configDir, name string) (engineImageState, string) {
+	ref := effectiveEngineImageRef(configDir, name)
 	if ref == "" {
 		// No fixed image ref to check against -- an engine not in ServiceMap,
 		// or a compose file with no `image:` line at all. No signal, so this
@@ -319,8 +319,8 @@ var pullNow = time.Now
 // is returned as an error and remembered for imagePullCooldown: until then the
 // same error is returned without another pull. The swap must report it, never
 // fall back to another image.
-func EnsureEngineImagePulled(ctx context.Context, configDir, name string, composePath ...string) error {
-	state, ref := engineImageStateAndRef(configDir, name, composePath...)
+func EnsureEngineImagePulled(ctx context.Context, configDir, name string) error {
+	state, ref := engineImageStateAndRef(configDir, name)
 	if state != imagePullable {
 		return nil
 	}
@@ -501,16 +501,14 @@ func canonicalComposePath(configDir, name string) string {
 	return filepath.Join(configDir, "services", name+".yml")
 }
 
-// composeFileFor resolves the compose file the start will run. An explicit
-// path (the worker can pass the manifest's own) wins, then the manifest's
-// compose_file, then the canonical path. custom reports that the file is not
-// the canonical services/<name>.yml, so the start leaves it untouched (no
-// host-flavor rewrite) and its declared image is authoritative.
-func composeFileFor(configDir, name string, spec swapManifestService, found bool, explicit string) (path string, custom bool) {
+// composeFileFor resolves the compose file the start will run: the manifest's
+// compose_file when it names one, else the canonical path. custom reports that
+// the file is not the canonical services/<name>.yml, so the start leaves it
+// untouched (no host-flavor rewrite) and its declared image is authoritative.
+// A rejected (escaping) compose_file is ("", true): the caller must not fall
+// back to the canonical file, because the start would not run it either.
+func composeFileFor(configDir, name string, spec swapManifestService, found bool) (path string, custom bool) {
 	canonical := canonicalComposePath(configDir, name)
-	if explicit != "" {
-		return explicit, filepath.Clean(explicit) != filepath.Clean(canonical)
-	}
 	if found {
 		composeFile := strings.TrimSpace(spec.ComposeFile)
 		if composeFile != "" {
@@ -518,7 +516,7 @@ func composeFileFor(configDir, name string, spec swapManifestService, found bool
 				return "", true
 			}
 			if p, err := platform.ValidatePathWithinDir(configDir, composeFile); err == nil {
-				return p, filepath.Clean(p) != filepath.Clean(canonical)
+				return p, !sameComposePath(p, canonical)
 			}
 			return "", true
 		}
@@ -527,6 +525,20 @@ func composeFileFor(configDir, name string, spec swapManifestService, found bool
 		return "", false
 	}
 	return canonical, false
+}
+
+// sameComposePath compares two compose paths the way ValidatePathWithinDir
+// normalizes them (filepath.Abs, NOT EvalSymlinks), so a manifest compose_file
+// that names the canonical file is not mistaken for a custom one. Resolution of
+// symlinks is deliberately left to readComposeFileForImage's Lstat: a symlinked
+// canonical file must still read as unusable, not as its target.
+func sameComposePath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return absA == absB
 }
 
 // readComposeFileForImage reads the compose file at path and reports whether
@@ -556,11 +568,15 @@ func readComposeFileForImage(path string) (content string, present bool) {
 }
 
 // engineStartsNatively reports whether the start for name will run a native
-// binary instead of a compose container: the manifest service is not pinned to
-// docker and the engine's native binary is on PATH. That is ServiceHandler's
-// own resolveKind rule, so a native engine must not pull a container image.
-func engineStartsNatively(name string, spec swapManifestService, found bool) bool {
-	if spec.Type == "docker" {
+// binary instead of a compose container: type: native always does, type: docker
+// never does, and an unpinned type follows ServiceHandler's own resolveKind rule
+// (the engine's native binary is on PATH). A native engine must not pull a
+// container image.
+func engineStartsNatively(name string, spec swapManifestService) bool {
+	switch spec.Type {
+	case "native":
+		return true
+	case "docker":
 		return false
 	}
 	return nativeEngineAvailableFn(name)
@@ -579,19 +595,18 @@ func engineStartsNatively(name string, spec swapManifestService, found bool) boo
 // selection is used, unless the engine starts natively (no image at all). The
 // preflight, the heartbeat and the pull all use this one ref, so the image
 // pulled is the image started.
-func effectiveEngineImageRef(configDir, name string, composePath ...string) string {
+func effectiveEngineImageRef(configDir, name string) string {
 	spec, found := manifestServiceForSwap(configDir, name)
-	if engineStartsNatively(name, spec, found) {
+	if engineStartsNatively(name, spec) {
 		return ""
 	}
-	explicit := ""
-	if len(composePath) > 0 {
-		explicit = composePath[0]
-	}
-	path, custom := composeFileFor(configDir, name, spec, found, explicit)
+	path, custom := composeFileFor(configDir, name, spec, found)
 	onDisk, present := readComposeFileForImage(path)
 	if present && onDisk == "" {
 		return "" // unusable file: fail open to no pull signal
+	}
+	if !present && custom {
+		return "" // manifest points at a missing (or rejected) custom compose file
 	}
 	if present && custom {
 		return composeImageRef(onDisk, name) // operator-owned file, used verbatim
@@ -604,9 +619,6 @@ func effectiveEngineImageRef(configDir, name string, composePath ...string) stri
 			return composeImageRef(selection.Content, name)
 		}
 		return composeImageRef(onDisk, name)
-	}
-	if custom {
-		return "" // manifest points at a missing custom compose file
 	}
 	if !selection.Embedded {
 		return ""

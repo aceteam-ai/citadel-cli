@@ -4,7 +4,7 @@ import "testing"
 
 // newModelSwapManager must hand the node config dir to the swap manager so the
 // image preflight and pull read the same compose files the start runs.
-func TestNewModelSwapManagerWiresComposeDir_Lane2242(t *testing.T) {
+func TestNewModelSwapManagerWiresComposeDir(t *testing.T) {
 	t.Setenv("CITADEL_MODEL_HOTSWAP", "1")
 	dir := writeManifestWithServices(t, []Service{{
 		Name:        "llamacpp",
