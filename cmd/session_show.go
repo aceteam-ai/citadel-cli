@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -21,7 +20,6 @@ var (
 	errLaneAmbiguous  = errors.New("more than one lane matches that name")
 	errLaneUnbound    = errors.New("that lane has no observed harness session")
 	errTranscriptRead = errors.New("transcript unavailable")
-	laneThreadID      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
 // transcriptOpener opens the transcript for one harness session id. The
@@ -33,25 +31,17 @@ func openNativeTranscript(harness, id string) (*sessiontranscript.Reader, func()
 	if err != nil {
 		return nil, nil, err
 	}
-	file, err := sessiontranscript.OpenSession(home, uid, harness, id)
-	if err != nil {
-		return nil, nil, err
-	}
-	reader, err := sessiontranscript.NewReader(harness, id, file)
-	if err != nil {
-		_ = file.Close()
-		return nil, nil, err
-	}
-	return reader, file.Close, nil
+	return sessiontranscript.OpenReader(home, uid, harness, id)
 }
 
 // resolveLane maps a lane name to the harness session observed for it. The
 // session id is whatever the lane inventory attributed to that pane. The
 // inventory takes it from the pane's open transcript descriptors or, when the
 // harness holds none open, from the harness process arguments (a resume or
-// session-id flag). Either way it is the invoking user's own process, and
-// sessiontranscript.OpenSession confines it to that user's session files by
-// exact id, so a name cannot select an arbitrary file.
+// session-id flag; for opencode, --session). Either way it is the invoking
+// user's own process, and sessiontranscript.OpenSession (or OpenOpencode, for
+// the one opencode database) confines it to that user's session files by exact
+// id, so a name cannot select an arbitrary file.
 func resolveLane(panes []laneinventory.Pane, lane string) (harness, id string, err error) {
 	if lane == "" || len(lane) > 128 {
 		return "", "", errLaneNotFound
@@ -63,13 +53,14 @@ func resolveLane(panes []laneinventory.Pane, lane string) (harness, id string, e
 			continue
 		}
 		matched = true
-		if !laneinventory.TranscriptHarness(p.Harness) || !laneThreadID.MatchString(strings.ToLower(p.ThreadID)) {
+		thread := laneinventory.NormalizeThreadID(p.Harness, p.ThreadID)
+		if !laneinventory.TranscriptHarness(p.Harness) || thread == "" {
 			continue
 		}
-		key := p.Harness + ":" + strings.ToLower(p.ThreadID)
+		key := p.Harness + ":" + thread
 		if !seen[key] {
 			seen[key] = true
-			harness, id = p.Harness, strings.ToLower(p.ThreadID)
+			harness, id = p.Harness, thread
 		}
 	}
 	switch {
@@ -94,7 +85,7 @@ func newSessionShowCommand(selected *string, open transcriptOpener, inventory fu
 	var before, after string
 	command := &cobra.Command{
 		Use:   "show <lane>",
-		Short: "Show the last turns of a lane's Claude Code, Codex or Qwen Code conversation without ssh",
+		Short: "Show the last turns of a lane's Claude Code, Codex, Qwen Code or opencode conversation without ssh",
 		Long: "Reads the bound lane's own transcript on this node, newest 50 turns at most, redacted and size capped.\n" +
 			"Use --before with the cursor from a page to go further back, and --after with newer_cursor to follow new turns.",
 		Args: cobra.ExactArgs(1), SilenceErrors: true, SilenceUsage: true,

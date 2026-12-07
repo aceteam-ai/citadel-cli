@@ -52,10 +52,15 @@ func (f *File) Close() error { return f.f.Close() }
 // when it has exactly the shape of that harness's session file for this id.
 // Credential and auth files that sit beside transcripts never match.
 func allowedRel(harness, id, rel string) bool {
-	if !sessionUUID.MatchString(id) || rel != path.Clean(rel) || strings.Contains(rel, "\\") {
+	if !idShape(harness, id) || rel != path.Clean(rel) || strings.Contains(rel, "\\") {
 		return false
 	}
 	switch harness {
+	case "opencode":
+		// One database, at exactly this path. The credentials file and the
+		// WAL sidecars in the same directory never match, nor does a channel
+		// database (opencode-<channel>.db).
+		return rel == opencodeDBRel
 	case "claude":
 		dir, name := path.Split(rel)
 		slug, ok := strings.CutPrefix(dir, claudeProjects+"/")
@@ -87,6 +92,16 @@ func allowedRel(harness, id, rel string) bool {
 		return len(m) == 2 && m[1] == id
 	}
 	return false
+}
+
+// idShape is the exact, canonical form of a session id for a harness. The
+// other harnesses' ids are lowercase UUIDs. An opencode id is mixed case and
+// must never be lowercased.
+func idShape(harness, id string) bool {
+	if harness == "opencode" {
+		return opencodeSessionID.MatchString(id)
+	}
+	return sessionUUID.MatchString(id)
 }
 
 // OpenSession finds and opens the one transcript file named by a session id
@@ -353,4 +368,33 @@ func codexDayDirs(root *os.Root, uid int) ([]string, error) {
 		}
 	}
 	return days, nil
+}
+
+// OpenReader opens the transcript of one bound session for any supported
+// harness: a session file for most, the one opencode database for opencode. It
+// is what the node's own opener calls after resolving the owner. The returned
+// close function releases the file or the database connection.
+func OpenReader(home string, uid int, harness, id string) (*Reader, func() error, error) {
+	if harness == "opencode" {
+		db, err := OpenOpencode(home, uid, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		reader, err := NewDBReader(id, db)
+		if err != nil {
+			_ = db.Close()
+			return nil, nil, err
+		}
+		return reader, db.Close, nil
+	}
+	file, err := OpenSession(home, uid, harness, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	reader, err := NewReader(harness, id, file)
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	return reader, file.Close, nil
 }

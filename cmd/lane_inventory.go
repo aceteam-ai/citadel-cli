@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/laneinventory"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
@@ -124,7 +123,7 @@ func newTranscriptResolver(collect func(context.Context) (laneinventory.Report, 
 				return "", "", worker.ErrSessionUnbound
 			}
 			id := boundThread(p, int32(harness))
-			if !laneinventory.TranscriptHarness(p.Harness) || !laneThreadID.MatchString(id) {
+			if !laneinventory.TranscriptHarness(p.Harness) || laneinventory.NormalizeThreadID(p.Harness, id) == "" {
 				return "", "", worker.ErrSessionUnbound
 			}
 			return p.Harness, id, nil
@@ -151,15 +150,18 @@ func collectNativeSessionPlacement(ctx context.Context, nodeDir string) (laneinv
 // the pane's session only when every session observed in the pane is that one;
 // two different sessions make it ambiguous and the result is empty.
 func boundThread(p laneinventory.Pane, harness int32) string {
+	// Ids are folded the way their harness folds them: UUIDs to lower case,
+	// an opencode id not at all.
+	norm := func(id string) string { return laneinventory.NormalizeThreadID(p.Harness, id) }
 	if own := p.PIDThreads[harness]; own != "" {
-		return strings.ToLower(own)
+		return norm(own)
 	}
 	seen := map[string]bool{}
 	if p.ThreadID != "" {
-		seen[strings.ToLower(p.ThreadID)] = true
+		seen[norm(p.ThreadID)] = true
 	}
 	for _, id := range p.PIDThreads {
-		seen[strings.ToLower(id)] = true
+		seen[norm(id)] = true
 	}
 	if len(seen) != 1 {
 		return ""
