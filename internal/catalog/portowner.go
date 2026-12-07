@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aceteam-ai/citadel-cli/internal/compose"
+	"github.com/aceteam-ai/citadel-cli/internal/nodedirhash"
 	"gopkg.in/yaml.v3"
 )
 
@@ -32,7 +32,7 @@ import (
 //
 //  1. its compose project label (com.docker.compose.project) is EXACTLY the
 //     project citadel derives for this node: the sanitized services-dir
-//     basename, or "citadel-nodedir-"+compose.NodeDirHash(nodeDir) under a
+//     basename, or "citadel-nodedir-"+nodedirhash.NodeDirHash(nodeDir) under a
 //     --node-dir/CITADEL_NODE_DIR override; and
 //  2. its container name matches citadel's naming for a service in the node's
 //     installed-services manifest (<configDir>/citadel.yaml, the file cmd's
@@ -841,14 +841,14 @@ func composeProjectName(servicesDir string) string {
 }
 
 // citadelProject returns the exact compose project label citadel would use for
-// this node's services dir: "citadel-nodedir-"+compose.NodeDirHash(nodeDir) when
+// this node's services dir: "citadel-nodedir-"+nodedirhash.NodeDirHash(nodeDir) when
 // an active CITADEL_NODE_DIR override points at this node dir, otherwise the
 // compose default (sanitized services-dir basename). Only an exact match counts
 // as managed evidence.
 func citadelProject(servicesDir string) string {
 	nodeDir := filepath.Dir(filepath.Clean(servicesDir))
 	if override := strings.TrimSpace(os.Getenv("CITADEL_NODE_DIR")); override != "" && samePath(override, nodeDir) {
-		return "citadel-nodedir-" + compose.NodeDirHash(nodeDir)
+		return "citadel-nodedir-" + nodedirhash.NodeDirHash(nodeDir)
 	}
 	return composeProjectName(servicesDir)
 }

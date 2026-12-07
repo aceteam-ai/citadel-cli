@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aceteam-ai/citadel-cli/internal/compose"
+	"github.com/aceteam-ai/citadel-cli/internal/nodedirhash"
 )
 
 // stubPortPublications replaces the runtime-query seam for one test.
@@ -415,7 +415,7 @@ services:
 		"services:\n  vllm:\n    container_name: citadel-vllm\n")
 
 	t.Setenv("CITADEL_NODE_DIR", configDir)
-	wrongProject := "citadel-nodedir-" + compose.NodeDirHash(t.TempDir())
+	wrongProject := "citadel-nodedir-" + nodedirhash.NodeDirHash(t.TempDir())
 	stubPortPublications(t, []containerPublication{
 		{Name: "citadel-vllm", Ports: []int{8000}, Project: wrongProject},
 	})
@@ -426,7 +426,7 @@ services:
 
 	// Sanity: the correct override project IS accepted.
 	stubPortPublications(t, []containerPublication{
-		{Name: "citadel-vllm", Ports: []int{8000}, Project: "citadel-nodedir-" + compose.NodeDirHash(configDir)},
+		{Name: "citadel-vllm", Ports: []int{8000}, Project: "citadel-nodedir-" + nodedirhash.NodeDirHash(configDir)},
 	})
 	owners = FindPortOwners([]int{8000}, servicesDir)
 	if len(owners) != 1 || !owners[0].Managed || owners[0].Service != "vllm" {
