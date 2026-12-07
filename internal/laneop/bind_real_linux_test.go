@@ -794,8 +794,15 @@ func TestPeerHoldNeverSignalsAfterClose(t *testing.T) {
 	var probes atomic.Int32
 	hold := &peerHold{pidfd: fd, pid: os.Getpid(), probe: func(int, int) bool {
 		probes.Add(1)
-		return false
+		return true
 	}}
+	// While open, alive has to ask the probe.
+	if !hold.alive() {
+		t.Fatal("open hold reported not alive")
+	}
+	if probes.Load() != 1 {
+		t.Fatalf("alive probed the pidfd %d time(s) while open, want 1", probes.Load())
+	}
 	hold.close()
 	hold.close() // idempotent, never closes the number twice
 	// The closed flag has to answer, not a syscall on a descriptor number
@@ -803,8 +810,8 @@ func TestPeerHoldNeverSignalsAfterClose(t *testing.T) {
 	if hold.alive() {
 		t.Fatal("closed hold reported alive")
 	}
-	if probes.Load() != 0 {
-		t.Fatalf("alive probed the pidfd %d time(s) after close", probes.Load())
+	if probes.Load() != 1 {
+		t.Fatalf("alive probed the pidfd %d more time(s) after close", probes.Load()-1)
 	}
 	if err := unix.Fstat(fd, &unix.Stat_t{}); err == nil {
 		t.Fatal("pidfd still open after close")

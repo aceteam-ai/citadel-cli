@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -525,9 +526,16 @@ func startNodeLaneBindSocket(ctx context.Context, opts nodeJobHandlerOpts) {
 	// A harness the prover pins is recorded, so the lane keeps sending after the
 	// harness updates itself.
 	prove := laneop.RecordBoundKinds(laneop.NewBindProver(nativeLaneExec()), opts.PermissionsDir)
+	// ServeBindTickets refuses a nil logger. Fall back to stderr rather than
+	// failing closed with nothing logged (the standard logger can be
+	// discarded while the TUI owns the terminal).
+	logf := opts.HandlerLog
+	if logf == nil {
+		logf = func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) }
+	}
 	go func() {
-		if err := laneop.ServeBindTickets(ctx, opts.PermissionsDir, opts.BindTickets, prove, opts.HandlerLog); err != nil && opts.HandlerLog != nil {
-			opts.HandlerLog("local lane bind socket unavailable: %v", err)
+		if err := laneop.ServeBindTickets(ctx, opts.PermissionsDir, opts.BindTickets, prove, logf); err != nil {
+			logf("local lane bind socket unavailable: %v", err)
 		}
 	}()
 }
