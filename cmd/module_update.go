@@ -177,7 +177,9 @@ func updateOne(entry catalog.LockEntry, src catalog.Source, servicesDir string) 
 	err = withModuleUpdateTransaction(configDir, entry.Name, resolved.Manifest, resolved.ComposePath, func() error {
 		// Replacement, lockfile mutation and restart are one transaction. A
 		// guarded CPU start cannot classify the old file then race this copy.
-		res, installErr := catalog.InstallFromManifest(resolved.Manifest, resolved.ComposePath, servicesDir, nil, false, false, entry.Sandboxed, false)
+		// UpdateInPlace: the running module is not stopped first, so its own
+		// container must not count as a port/name conflict (#2335).
+		res, installErr := catalog.InstallFromManifestWithOptions(resolved.Manifest, resolved.ComposePath, servicesDir, nil, false, false, entry.Sandboxed, false, catalog.InstallOptions{UpdateInPlace: true})
 		if installErr != nil {
 			return fmt.Errorf("re-install %s: %w", entry.Name, installErr)
 		}
@@ -249,7 +251,7 @@ func rollback(prev catalog.LockEntry, servicesDir string) {
 	}
 	configDir := filepath.Dir(servicesDir)
 	if err := withModuleUpdateTransaction(configDir, prev.Name, resolved.Manifest, resolved.ComposePath, func() error {
-		if _, err := catalog.InstallFromManifest(resolved.Manifest, resolved.ComposePath, servicesDir, nil, false, true, prev.Sandboxed, false); err != nil {
+		if _, err := catalog.InstallFromManifestWithOptions(resolved.Manifest, resolved.ComposePath, servicesDir, nil, false, true, prev.Sandboxed, false, catalog.InstallOptions{UpdateInPlace: true}); err != nil {
 			return fmt.Errorf("rollback re-install: %w", err)
 		}
 		if err := catalog.UpsertLockEntry(prev); err != nil {

@@ -557,13 +557,24 @@ func bindSpecProto(phrase, specRest string) string {
 // conflict it does not cause. Best-effort: a missing engine or a failed query
 // yields nil.
 func listContainerPublications() []containerPublication {
+	return listContainers(false)
+}
+
+// listContainers is listContainerPublications, optionally including stopped
+// containers (`ps -a`): the name and labels of a stopped container are still the
+// engine's evidence of who created it, although it publishes no ports.
+func listContainers(all bool) []containerPublication {
 	rt := SelectContainerRuntime()
 	if _, err := exec.LookPath(rt.EngineBin); err != nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, err := rt.EngineCommandContext(ctx, "ps", "--format", containerPublicationFormat).Output()
+	args := []string{"ps", "--format", containerPublicationFormat}
+	if all {
+		args = []string{"ps", "-a", "--format", containerPublicationFormat}
+	}
+	out, err := rt.EngineCommandContext(ctx, args...).Output()
 	if err != nil {
 		return nil
 	}
