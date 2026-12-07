@@ -54,6 +54,44 @@ the passcode but not from the live shell permission, which is read before the
 ticket is consumed and again before facts are returned. The ticket is a
 retained-payload secret and is dropped from every retained copy.
 
+## Supported harnesses
+
+`laneop.harnessExecutables` is the list of harnesses a binding can name, and
+the executable names each is pinned from on the worker's `PATH`. Codex, Claude
+Code and Qwen Code take the same path: the same process, pane and label proof,
+the same pinned-inode process check (an installed `qwen` is the npm script
+`@qwen-code/qwen-code` run by `node`, so the process must be that node binary
+running that exact script, as for the other node-based harnesses), the same
+ticket, and the same bound-process recheck around capture and send. The Qwen
+executable name is the harness registry's `binary` for the `qwen` entry. The
+harness name is `qwen` (the registry id); aliases such as `qwen-code` and any
+unknown name are refused, and a pinned Qwen process never satisfies a Codex or
+Claude Code binding.
+
+If a Qwen Code process starts a child whose command line no longer names the
+pinned script as its first argument, that child does not match. Only a process
+that does match can be the bound harness, so such a lane binds to the matching
+parent or refuses; it never binds on a looser check. This has not been
+observed against a live Qwen Code.
+
+### Screen recognition for Qwen Code lanes
+
+`ReadScreen` has no fixtures captured from a live Qwen Code terminal. Sends
+into a Qwen lane are safe but mostly refuse:
+
+- Qwen Code draws its input in a rounded box with a dim placeholder ("Type
+  your message or @path/to/file"). A plain capture carries no attributes, so
+  the placeholder reads as a draft and the send refuses with
+  `human_draft_pending`. An idle Qwen lane therefore refuses sends until a
+  recognizer is added.
+- A tool confirmation without an input box, a startup banner or a shell prompt
+  is not recognized and refuses with `unknown_screen`. Nothing is typed.
+  `TestQwenSendRefusesWhatItCannotRecognize` pins both.
+
+Capture works on any bound lane. A Qwen screen recognizer needs synthetic
+fixtures reviewed against a live terminal first, which is native acceptance
+work after merge.
+
 ## Trust boundary
 
 The lane label proves what the pane root's environment says, not the owner's

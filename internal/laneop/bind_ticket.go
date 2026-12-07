@@ -67,7 +67,7 @@ func (s *BindTickets) IssueWithRelease(facts BindFacts, connected func() bool, r
 	if !LanePattern.MatchString(facts.Label) || !PanePattern.MatchString(facts.Pane) ||
 		!ValidPaneBinding(facts.PanePID, facts.SessionID) || !panePIDExpr.MatchString(facts.TmuxServerPID) ||
 		!panePIDExpr.MatchString(facts.HarnessPID) || !processStartPattern.MatchString(facts.HarnessStart) ||
-		(facts.HarnessType != "codex" && facts.HarnessType != "claude-code") ||
+		!supportedHarness(facts.HarnessType) ||
 		connected == nil || recheck == nil || !connected() {
 		return "", ErrBindTicket
 	}

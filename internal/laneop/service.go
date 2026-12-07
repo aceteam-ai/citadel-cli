@@ -93,6 +93,25 @@ type BindingProof struct {
 	SessionID string
 }
 
+// harnessExecutables is the one list of lane harnesses a binding can name and
+// the executable names each is pinned from on the worker's PATH. Qwen Code is
+// the registry entry "qwen" (internal/harnessregistry, binary "qwen"; the npm
+// package @qwen-code/qwen-code installs a node script). A harness is only
+// recognized as a process by the same pinned-inode check as the others, so
+// adding a name here never loosens an existing kind. TestHarnessKindsMatchRegistry
+// pins the Qwen name to the registry.
+var harnessExecutables = map[string][]string{
+	"codex":       {"codex"},
+	"claude-code": {"claude", "claude-code"},
+	"qwen":        {"qwen"},
+}
+
+// supportedHarness reports whether a binding may name this harness.
+func supportedHarness(harness string) bool {
+	_, ok := harnessExecutables[harness]
+	return ok
+}
+
 type BoundIdentity struct {
 	TmuxServerPID string
 	HarnessPID    string
@@ -103,7 +122,7 @@ type BoundIdentity struct {
 // choose a pane id but cannot supply the PID or session identity stored by the
 // server. A second tmux read fences pane replacement during the process scan.
 func (s *Service) VerifyBinding(ctx context.Context, paneID, harness string) (BindingProof, error) {
-	if harness != "codex" && harness != "claude-code" {
+	if !supportedHarness(harness) {
 		return BindingProof{}, &Refusal{Reason: "invalid_harness"}
 	}
 	p, err := s.resolvePane(ctx, paneID)
