@@ -78,6 +78,12 @@ func TestResolveGGUFModelTwoQuantsAmbiguousUnlessNamed(t *testing.T) {
 			t.Errorf("candidates missing %s: %v", c, err)
 		}
 	}
+	// The deploy path gets an actionable hint: name the quant or filter the pull.
+	for _, hint := range []string{"<repo>:<QUANT>", "allow_patterns"} {
+		if !strings.Contains(err.Error(), hint) {
+			t.Errorf("ambiguity error missing deploy hint %q: %v", hint, err)
+		}
+	}
 	for ref, want := range map[string]string{
 		"Repo:Q8_0":   "Repo/Repo-Q8_0.gguf",
 		"Repo:q4_k_m": "Repo/Repo-Q4_K_M.gguf",
