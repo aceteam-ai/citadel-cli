@@ -231,6 +231,9 @@ func TestBridgeRuntimeStateSeparatesOperatorStopFromCrash(t *testing.T) {
 		{"explicit down removed the container", runningManifest, bridgeContainerObservation{}, nil, status.IntegrationRuntimeStopped},
 		{"exited with no marker is a crash", runningManifest, bridgeContainerObservation{Exists: true, State: "exited"}, nil, status.IntegrationRuntimeCrashed},
 		{"dead with no manifest entry is a crash", "services: []\n", bridgeContainerObservation{Exists: true, State: "dead"}, nil, status.IntegrationRuntimeCrashed},
+		{"created with no marker is a failed start", runningManifest, bridgeContainerObservation{Exists: true, State: "created"}, nil, status.IntegrationRuntimeCrashed},
+		{"created with the marker stays stopped", stoppedManifest, bridgeContainerObservation{Exists: true, State: "created"}, nil, status.IntegrationRuntimeStopped},
+		{"paused is an operator action", runningManifest, bridgeContainerObservation{Exists: true, State: "paused"}, nil, status.IntegrationRuntimeStopped},
 		{"running", runningManifest, bridgeContainerObservation{Exists: true, State: "running"}, nil, status.IntegrationRuntimeRunning},
 		{"runtime error is unknown, not a stop", runningManifest, bridgeContainerObservation{}, errors.New("docker unavailable"), status.IntegrationRuntimeUnknown},
 		{"unrecognised state is unknown", runningManifest, bridgeContainerObservation{Exists: true, State: "weird"}, nil, status.IntegrationRuntimeUnknown},
@@ -294,5 +297,143 @@ func TestBridgeContainerRunningCancelsWithCaller(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("bridgeContainerRunning took %s after the caller was cancelled, want it to return promptly", elapsed)
+	}
+}
+
+// fakeBridgeDocker installs a docker script that logs every argv line to the
+// returned file. `compose ... ps` prints composeOut; `inspect` prints the
+// content of <dir>/inspect-<last arg>, or exits 1 when there is none.
+func fakeBridgeDocker(t *testing.T, composeOut string, inspect map[string]string) (argvLog string) {
+	t.Helper()
+	dir := t.TempDir()
+	argvLog = filepath.Join(dir, "argv.log")
+	if err := os.WriteFile(filepath.Join(dir, "ps.out"), []byte(composeOut), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for id, out := range inspect {
+		if err := os.WriteFile(filepath.Join(dir, "inspect-"+id), []byte(out+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := "#!/bin/sh\n" +
+		"echo \"$@\" >> '" + argvLog + "'\n" +
+		"for a; do last=$a; done\n" +
+		"case \"$1\" in\n" +
+		"compose) cat '" + dir + "/ps.out';;\n" +
+		"inspect) cat \"" + dir + "/inspect-$last\" 2>/dev/null || exit 1;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CITADEL_CONTAINER_RUNTIME", "docker")
+	return argvLog
+}
+
+func readArgvLog(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+const (
+	bridgeIDA = "aaaaaaaaaaaa1111"
+	bridgeIDB = "bbbbbbbbbbbb2222"
+)
+
+// TestObserveBridgeContainerListsStoppedContainers pins the `-a` flag on the
+// bridge ps call. Without it a crashed (exited) bridge is not listed, so every
+// crash would read as an explicit down.
+func TestObserveBridgeContainerListsStoppedContainers(t *testing.T) {
+	log := fakeBridgeDocker(t, bridgeIDA+"\n", map[string]string{bridgeIDA: "exited|"})
+	obs, err := observeBridgeContainerState(context.Background(), "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := readArgvLog(t, log)
+	want := "compose -p proj ps -a -q " + whatsapp.BridgeService
+	if lines[0] != want {
+		t.Fatalf("ps argv = %q, want %q", lines[0], want)
+	}
+	if !obs.Exists || obs.State != "exited" {
+		t.Fatalf("observation = %+v, want an exited container", obs)
+	}
+}
+
+// TestObserveBridgeContainerChoosesRunningOverLeftover pins that a leftover
+// exited container beside the running bridge does not read as a crash, in
+// either listing order, and that a one-off container is never the bridge.
+func TestObserveBridgeContainerChoosesRunningOverLeftover(t *testing.T) {
+	tests := []struct {
+		name    string
+		ps      string
+		inspect map[string]string
+		want    bridgeContainerObservation
+	}{
+		{"leftover first", bridgeIDB + "\n" + bridgeIDA + "\n",
+			map[string]string{bridgeIDA: "running|False", bridgeIDB: "exited|True"},
+			bridgeContainerObservation{Exists: true, State: "running"}},
+		{"running first", bridgeIDA + "\n" + bridgeIDB + "\n",
+			map[string]string{bridgeIDA: "running|", bridgeIDB: "exited|True"},
+			bridgeContainerObservation{Exists: true, State: "running"}},
+		{"unlabelled leftover exited, running replica wins", bridgeIDB + "\n" + bridgeIDA + "\n",
+			map[string]string{bridgeIDA: "running|", bridgeIDB: "exited|"},
+			bridgeContainerObservation{Exists: true, State: "running"}},
+		{"only a one-off exists", bridgeIDB + "\n",
+			map[string]string{bridgeIDB: "exited|True"},
+			bridgeContainerObservation{}},
+		{"real exited bridge beside a running one-off", bridgeIDA + "\n" + bridgeIDB + "\n",
+			map[string]string{bridgeIDA: "exited|False", bridgeIDB: "running|True"},
+			bridgeContainerObservation{Exists: true, State: "exited"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeBridgeDocker(t, tc.ps, tc.inspect)
+			got, err := observeBridgeContainerState(context.Background(), "proj")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("observation = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestObserveBridgeContainerRefusesNonHexID pins the guard on the id handed to
+// inspect: an id that could be read as a flag never reaches the engine.
+func TestObserveBridgeContainerRefusesNonHexID(t *testing.T) {
+	for _, id := range []string{"--format=x", "-aaaaaaaaaaaa", "ABCDEF123456", "aaaaaaaaaaa", "aaaaaaaaaaaa; ls", strings.Repeat("a", 65)} {
+		t.Run(id, func(t *testing.T) {
+			log := fakeBridgeDocker(t, id+"\n", nil)
+			if _, err := observeBridgeContainerState(context.Background(), "proj"); err == nil {
+				t.Fatal("want an error for a non-hex container id")
+			}
+			for _, line := range readArgvLog(t, log) {
+				if strings.HasPrefix(line, "inspect") {
+					t.Fatalf("inspect was run with a bad id: %q", line)
+				}
+			}
+		})
+	}
+}
+
+func TestValidContainerID(t *testing.T) {
+	for id, want := range map[string]bool{
+		"0123456789ab":          true,
+		strings.Repeat("f", 64): true,
+		"":                      false,
+		"-0123456789a":          false,
+		"0123456789ag":          false,
+		"0123456789a":           false,
+		strings.Repeat("a", 65): false,
+		"my-bridge-container":   false,
+	} {
+		if got := validContainerID(id); got != want {
+			t.Errorf("validContainerID(%q) = %v, want %v", id, got, want)
+		}
 	}
 }
