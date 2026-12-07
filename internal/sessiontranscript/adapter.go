@@ -41,6 +41,8 @@ func adapterFor(harness string) (*adapter, error) {
 		return claudeAdapter, nil
 	case "codex":
 		return codexAdapter, nil
+	case "qwen":
+		return qwenAdapter, nil
 	}
 	return nil, ErrHarness
 }

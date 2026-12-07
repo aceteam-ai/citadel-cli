@@ -20,6 +20,7 @@ const (
 	maxDayDirs      = 2048
 	maxDirNames     = 4096
 	claudeProjects  = ".claude/projects"
+	qwenProjects    = ".qwen/projects"
 	codexSessionDir = ".codex/sessions"
 )
 
@@ -61,6 +62,17 @@ func allowedRel(harness, id, rel string) bool {
 		slug = strings.TrimSuffix(slug, "/")
 		return ok && slug != "." && slug != ".." && slugName.MatchString(slug) &&
 			name == id+".jsonl" && claudeFile.MatchString(name)
+	case "qwen":
+		// .qwen/projects/<slug>/chats/<id>.jsonl, and nothing else in that
+		// home: settings, oauth_creds.json and the *.runtime.json and title
+		// sidecars beside a chat never match.
+		rest, ok := strings.CutPrefix(rel, qwenProjects+"/")
+		if !ok {
+			return false
+		}
+		parts := strings.Split(rest, "/")
+		return len(parts) == 3 && parts[0] != "." && parts[0] != ".." && slugName.MatchString(parts[0]) &&
+			parts[1] == "chats" && parts[2] == id+".jsonl" && claudeFile.MatchString(parts[2])
 	case "codex":
 		rest, ok := strings.CutPrefix(rel, codexSessionDir+"/")
 		if !ok {
@@ -86,7 +98,7 @@ func allowedRel(harness, id, rel string) bool {
 // matches more than once is refused as ambiguous.
 func OpenSession(home string, uid int, harness, id string) (*File, error) {
 	id = strings.ToLower(id)
-	if harness != "claude" && harness != "codex" {
+	if harness != "claude" && harness != "codex" && harness != "qwen" {
 		return nil, ErrHarness
 	}
 	if !sessionUUID.MatchString(id) {
@@ -107,6 +119,8 @@ func OpenSession(home string, uid int, harness, id string) (*File, error) {
 		rels, refused, err = claudeCandidates(root, uid, id)
 	case "codex":
 		rels, refused, err = codexCandidates(root, uid, id)
+	case "qwen":
+		rels, refused, err = qwenCandidates(root, uid, id)
 	}
 	if err != nil {
 		return nil, err
@@ -217,6 +231,38 @@ func claudeCandidates(root *os.Root, uid int, id string) (rels []string, refused
 			continue
 		}
 		rels = append(rels, claudeProjects+"/"+e.Name()+"/"+id+".jsonl")
+	}
+	return rels, refused, nil
+}
+
+// qwenCandidates lists project directory names and names the one chat file each
+// could hold. The chats directory is classified with Lstat so a link there is
+// refused, and cannot turn a real session into an ambiguous one.
+func qwenCandidates(root *os.Root, uid int, id string) (rels []string, refused bool, err error) {
+	entries, ok, err := dirNames(root, uid, qwenProjects, maxProjectDirs)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 || !e.IsDir() {
+			if e.Type()&os.ModeSymlink != 0 {
+				refused = true
+			}
+			continue
+		}
+		chats := qwenProjects + "/" + e.Name() + "/chats"
+		info, err := root.Lstat(chats)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, false, ErrUnavailable
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			refused = true
+			continue
+		}
+		rels = append(rels, chats+"/"+id+".jsonl")
 	}
 	return rels, refused, nil
 }

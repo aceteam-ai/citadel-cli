@@ -124,7 +124,7 @@ func newTranscriptResolver(collect func(context.Context) (laneinventory.Report, 
 				return "", "", worker.ErrSessionUnbound
 			}
 			id := boundThread(p, int32(harness))
-			if (p.Harness != "claude" && p.Harness != "codex") || !laneThreadID.MatchString(id) {
+			if !laneinventory.TranscriptHarness(p.Harness) || !laneThreadID.MatchString(id) {
 				return "", "", worker.ErrSessionUnbound
 			}
 			return p.Harness, id, nil

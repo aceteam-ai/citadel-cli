@@ -60,7 +60,7 @@ same organization/shared-node access alone is not sufficient.
 - `worktree` on each pane, when observed: repository root, remote **names**,
   branch or detached status, HEAD, optional ahead count and dirty-entry count.
   It is the worktree containing the pane cwd, not a scan of other directories.
-- `transcript`, on a pane with an observed Claude Code or Codex session and only
+- `transcript`, on a pane with an observed Claude Code, Codex or Qwen Code session and only
   when the collector has the transcript seam (the inventory command and the
   `LANE_INVENTORY` job do; the placement collector behind `sessions find` and
   `sessions show` does not): `available`, `turns` (a lower bound unless
@@ -85,7 +85,9 @@ argv reads recheck UID and process birth both before and after reading, using
 fresh process observers rather than a cached birth value.
 Detection recognizes an invoked executable or a known
 Node launcher entrypoint, not prompt text mentioning a harness. Only UUID-shaped
-Codex resume/fork or Claude resume/session identifiers are emitted. Other argv
+Codex resume/fork, Claude resume/session and Qwen Code resume/session identifiers
+are emitted (a Qwen Code `--resume` with `--fork-session` names the parent, so no
+identifier is emitted for it). Other argv
 is discarded. There is no process environment, prompt, credential file,
 working-file content or console/scrollback read. The one conversation read is
 the bounded `transcript` summary above, taken only from the session the pane's

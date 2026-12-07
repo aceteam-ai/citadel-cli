@@ -18,7 +18,7 @@ import (
 const JobTypeSessionTranscriptRead = "SESSION_TRANSCRIPT_READ"
 
 // ErrSessionUnbound is what a SessionTranscriptConfig.Resolve returns when the
-// node observes no Claude Code or Codex session for the bound pane.
+// node observes no Claude Code, Codex or Qwen Code session for the bound pane.
 var ErrSessionUnbound = errors.New("no harness session is observed for the bound pane")
 
 // LaneBinding rechecks a lane job's binding against the live node. The
