@@ -117,6 +117,23 @@ func Install(name string, servicesDir string, configOverrides map[string]string)
 // An empty composeSrcPath means the service is host-provisioned (no container)
 // and InstallFromManifest returns ErrNotInstallable.
 func InstallFromManifest(manifest *ServiceManifest, composeSrcPath, servicesDir string, configOverrides map[string]string, interactive, allowPrivileged, untrusted, skipHardening bool) (*InstallResult, error) {
+	return InstallFromManifestWithOptions(manifest, composeSrcPath, servicesDir, configOverrides, interactive, allowPrivileged, untrusted, skipHardening, InstallOptions{})
+}
+
+// InstallOptions carries the caller's knowledge about the install's context.
+type InstallOptions struct {
+	// UpdateInPlace marks a re-install of a module that is already installed and
+	// may still be running (`module update` and its rollback), where the module's
+	// current container is not torn down first. The pre-start host-port and
+	// container-name checks then do not count that module's OWN container as a
+	// conflict. The engine decides ownership (see withoutOwnPorts); a container
+	// that is not provably this module's still conflicts. MODULE_SET does not set
+	// this: it uninstalls the module before it installs.
+	UpdateInPlace bool
+}
+
+// InstallFromManifestWithOptions is InstallFromManifest with caller context.
+func InstallFromManifestWithOptions(manifest *ServiceManifest, composeSrcPath, servicesDir string, configOverrides map[string]string, interactive, allowPrivileged, untrusted, skipHardening bool, opts InstallOptions) (*InstallResult, error) {
 	name := manifest.Name
 
 	// 1. Reject host-provisioned services up front (no compose.yml).
@@ -152,6 +169,9 @@ func InstallFromManifest(manifest *ServiceManifest, composeSrcPath, servicesDir 
 			conflicts = append(conflicts, spec)
 		}
 	}
+	if opts.UpdateInPlace {
+		conflicts = withoutOwnPorts(conflicts, name, servicesDir)
+	}
 	if len(conflicts) > 0 {
 		return nil, portConflictError(conflicts, servicesDir)
 	}
@@ -176,7 +196,8 @@ func InstallFromManifest(manifest *ServiceManifest, composeSrcPath, servicesDir 
 		// container matching this compose's container_name is a foreign collision
 		// -- refuse with a clear escape hatch. Best-effort (skipped if docker is
 		// unavailable).
-		if cn := ParseComposeContainerName(composeText); cn != "" && ContainerNameConflict(cn) {
+		if cn := ParseComposeContainerName(composeText); cn != "" && containerNameConflictFn(cn) &&
+			!(opts.UpdateInPlace && ownContainerNamed(cn, name, servicesDir)) {
 			return nil, fmt.Errorf("container name '%s' is already in use by another container; "+
 				"remove it (docker rm -f %s) or override the name via the module's compose before installing '%s'",
 				cn, cn, name)
