@@ -60,6 +60,13 @@ same organization/shared-node access alone is not sufficient.
 - `worktree` on each pane, when observed: repository root, remote **names**,
   branch or detached status, HEAD, optional ahead count and dirty-entry count.
   It is the worktree containing the pane cwd, not a scan of other directories.
+- `transcript`, on a pane with an observed Claude Code or Codex session and only
+  when the collector has the transcript seam (the inventory command and the
+  `LANE_INVENTORY` job do; the placement collector behind `sessions find` and
+  `sessions show` does not): `available`, `turns` (a lower bound unless
+  `turns_exact`), `last_turn_at`, `bytes`, `adapter_version` and `digest`, a
+  scrubbed summary of the last turn of at most 280 characters. See
+  `docs/session-transcript-reader.md`.
 - `capacity`: load1/load5, logical CPU count, available memory bytes and free
   bytes on the selected node configuration filesystem. Unavailable numbers are
   omitted, not made up as zero.
@@ -79,8 +86,11 @@ fresh process observers rather than a cached birth value.
 Detection recognizes an invoked executable or a known
 Node launcher entrypoint, not prompt text mentioning a harness. Only UUID-shaped
 Codex resume/fork or Claude resume/session identifiers are emitted. Other argv
-is discarded. There is no process environment, prompt, conversation, rollout,
-credential file, working-file content or console/scrollback read.
+is discarded. There is no process environment, prompt, credential file,
+working-file content or console/scrollback read. The one conversation read is
+the bounded `transcript` summary above, taken only from the session the pane's
+own harness holds open, with `redact.Text` and the credential detector applied
+and the result cut to 280 characters.
 
 Declared-session names are observation hints only. The native adapter reads the
 existing private sessions declaration/state metadata without creating anything;
@@ -91,6 +101,15 @@ Unavailable declarations stay explicitly unknown. The process may exit or
 change after this non-atomic snapshot, so it is not a custody or placement proof.
 
 ## Privacy and bounds
+
+The `transcript` objects add at most 16 summaries per report
+(`MaxTranscriptLanes`), each about 2 KiB at its JSON worst case; other lanes
+report `available: false` and the report is marked truncated. When a report
+would pass 64 KiB, digests are removed from every lane before any lane row is
+shed. `TestTranscriptReportStaysWithinItsSizeBound` pins both.
+`LANE_INVENTORY` is gated by its env flag and the exact per-node stream, not by
+the shell permission, so the digest is published under a weaker gate than
+`SESSION_TRANSCRIPT_READ`.
 
 Both CLI and job publication use `Encode`: one valid JSON document including
 its CLI newline fits 65,536 bytes. The largest encoded pane row is removed first

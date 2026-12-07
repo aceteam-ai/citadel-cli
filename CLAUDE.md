@@ -1262,6 +1262,20 @@ environment, so same-user processes are outside the threat model; see
 `docs/lane-binding.md`. Whether anything writes `mcp:lane:binding` is decided
 by the platform side, not by this repo.
 
+`worker.SessionTranscriptReadHandler` owns `SESSION_TRANSCRIPT_READ`: a bounded
+page of a bound lane's Claude Code or Codex conversation. It takes the same exact
+per-node stream, payload node id, live shell permission with passcode and
+`laneop.Service.VerifyBound` fence (before and after the read) as `LANE_OPERATION`
+capture. The harness and session id come from `cmd.newTranscriptResolver`'s
+observation of the pane, so a payload key naming a path or session is refused.
+The answer is only the terminal event: it is never retained or logged, and the
+request's cursor and passcode are dropped from retained copies. Acknowledgment
+deletes the request entry in direct Redis (the `acknowledgeFileFetch` script);
+API mode can only acknowledge through the proxy. `laneinventory` adds a bounded
+`transcript` summary per lane through `Deps.Transcript`. See
+`docs/session-transcript-reader.md`. Tests: `internal/worker/session_transcript_read*_test.go`,
+`internal/laneinventory/transcript_test.go`.
+
 `laneinventory.Collector` owns the read-only #1699 metadata projection and its
 bounded redaction. `worker.LaneInventoryHandler` requires the exact configured
 own-node stream; paired platform key-bound session-read admission is #14139,

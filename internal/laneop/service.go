@@ -323,6 +323,24 @@ func (s *Service) CaptureAttested(ctx context.Context, paneID string, maxBytes i
 	return s.capture(ctx, paneID, maxBytes, panePID, sessionID, &identity, extra...)
 }
 
+// VerifyBound refuses unless the pane named by a lane job still carries the
+// recorded tmux session, pane process, tmux server and harness incarnation. It
+// reads nothing from the pane. Callers recheck it after any read they gate, so
+// a binding that changed mid-call discards the result.
+func (s *Service) VerifyBound(ctx context.Context, paneID, panePID, sessionID string, identity BoundIdentity) error {
+	if !ValidPaneBinding(panePID, sessionID) {
+		return &Refusal{Reason: "binding_mismatch"}
+	}
+	p, err := s.resolvePane(ctx, paneID)
+	if err != nil {
+		return err
+	}
+	if !s.matchesBound(ctx, p, panePID, sessionID, &identity) {
+		return &Refusal{Reason: "binding_mismatch"}
+	}
+	return nil
+}
+
 func (s *Service) capture(ctx context.Context, paneID string, maxBytes int, panePID, sessionID string, identity *BoundIdentity, extra ...string) (CaptureResult, error) {
 	if maxBytes <= 0 || maxBytes > MaxCaptureBytes {
 		return CaptureResult{}, &Refusal{Reason: "invalid_bound"}
