@@ -799,6 +799,17 @@ type ServiceInfo struct {
 	// genuinely swappable engine -- overloading it with a failure reason would
 	// make the happy and blocked cases indistinguishable by string alone.
 	SwapBlockedReason string `json:"swap_blocked_reason,omitempty"`
+
+	// ImagePullRequired reports whether this installed-but-stopped engine's
+	// effective image is pinned by digest but absent from the local image
+	// store, so its FIRST swap pays a one-time fetch (citadel-cli#2240). It is
+	// deliberately NOT a block: the engine is still advertised as a
+	// warm-on-demand candidate with its normal VRAM estimate, because the swap
+	// pulls the image before evicting anything. The platform uses this marker
+	// to tell a genuinely fast swap from one whose first attempt also has to
+	// download the engine image. Omitted when false, so the pre-#2240 payload
+	// for a present image is byte-identical.
+	ImagePullRequired bool `json:"image_pull_required,omitempty"`
 }
 
 // HealthResponse is the response for /health endpoint.

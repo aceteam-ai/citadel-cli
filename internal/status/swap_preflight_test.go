@@ -271,11 +271,11 @@ func TestCollectInstalledEngines_ImageMissingBlocksSwap(t *testing.T) {
 	dir := t.TempDir()
 	writeInstalledEngine(t, dir, "bonsai", "")
 
-	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string, string) bool { return false } // "GC'd"
+	origState, origWeights := engineImageStateFn, engineWeightsPresentFn
+	engineImageStateFn = func(string, string) engineImageState { return imageMissing } // "GC'd"
 	engineWeightsPresentFn = func(string) bool { return true }
 	t.Cleanup(func() {
-		engineImagePresentFn = origImg
+		engineImageStateFn = origState
 		engineWeightsPresentFn = origWeights
 	})
 
@@ -314,11 +314,11 @@ func TestCollectInstalledEngines_WeightsMissingBlocksSwap(t *testing.T) {
 	dir := t.TempDir()
 	writeInstalledEngine(t, dir, "bonsai", "")
 
-	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string, string) bool { return true }
+	origState, origWeights := engineImageStateFn, engineWeightsPresentFn
+	engineImageStateFn = func(string, string) engineImageState { return imagePresent }
 	engineWeightsPresentFn = func(string) bool { return false } // cache swept
 	t.Cleanup(func() {
-		engineImagePresentFn = origImg
+		engineImageStateFn = origState
 		engineWeightsPresentFn = origWeights
 	})
 
@@ -403,6 +403,9 @@ func TestCollectInstalledEngines_AllChecksPassAdvertisedAsBefore(t *testing.T) {
 	if bonsai.SwapBlockedReason != "" {
 		t.Errorf("SwapBlockedReason = %q, want empty", bonsai.SwapBlockedReason)
 	}
+	if bonsai.ImagePullRequired {
+		t.Errorf("ImagePullRequired = true, want false when the exact image ref is present")
+	}
 	if want := engineVRAMEstimateMB["bonsai"]; bonsai.VRAMEstimateMB != want {
 		t.Errorf("VRAMEstimateMB = %d, want the table estimate %d", bonsai.VRAMEstimateMB, want)
 	}
@@ -414,6 +417,70 @@ func TestCollectInstalledEngines_AllChecksPassAdvertisedAsBefore(t *testing.T) {
 	s := string(b)
 	if strings.Contains(s, "swap_blocked") {
 		t.Errorf("flag-off-equivalent JSON must not contain a swap_blocked key: %s", s)
+	}
+	if strings.Contains(s, "image_pull_required") {
+		t.Errorf("JSON for a present image must not contain image_pull_required: %s", s)
+	}
+}
+
+// TestCollectInstalledEngines_PinnedImageNotPulledAdvertisedWithMarker is the
+// citadel-cli#2240 follow-up to #2236: a digest-pinned image that is absent
+// locally is PULLABLE, not missing, so the engine stays a warm-on-demand
+// candidate (VRAM estimate attached, no swap_blocked) and carries the
+// additive image_pull_required marker for the one-time fetch.
+func TestCollectInstalledEngines_PinnedImageNotPulledAdvertisedWithMarker(t *testing.T) {
+	dir := t.TempDir()
+	writeInstalledEngine(t, dir, "llamacpp", "LLAMACPP_MODEL=my-model.gguf\n")
+
+	origState, origWeights := engineImageStateFn, engineWeightsPresentFn
+	engineImageStateFn = func(string, string) engineImageState { return imagePullable }
+	engineWeightsPresentFn = func(string) bool { return true }
+	t.Cleanup(func() {
+		engineImageStateFn = origState
+		engineWeightsPresentFn = origWeights
+	})
+
+	c := NewCollector(CollectorConfig{ConfigDir: dir, ModelHotswap: true})
+	got := c.collectInstalledEngines(map[string]struct{}{}, map[string]struct{}{}, SystemMetrics{})
+
+	var llamacpp *ServiceInfo
+	for i := range got {
+		if got[i].Name == "llamacpp" {
+			llamacpp = &got[i]
+		}
+	}
+	if llamacpp == nil {
+		t.Fatalf("expected llamacpp advertised with a pullable image, got %+v", got)
+	}
+	if llamacpp.SwapBlocked {
+		t.Errorf("SwapBlocked = true, want false: a pullable pinned image must not block the swap")
+	}
+	if llamacpp.SwapBlockedReason != "" {
+		t.Errorf("SwapBlockedReason = %q, want empty", llamacpp.SwapBlockedReason)
+	}
+	if !llamacpp.ImagePullRequired {
+		t.Errorf("ImagePullRequired = false, want true for an absent pinned image")
+	}
+	if want := engineVRAMEstimateMB["llamacpp"]; llamacpp.VRAMEstimateMB != want {
+		t.Errorf("VRAMEstimateMB = %d, want the normal estimate %d (still a fast-swap candidate)", llamacpp.VRAMEstimateMB, want)
+	}
+	if llamacpp.Status != ServiceStatusStopped {
+		t.Errorf("Status = %q, want stopped", llamacpp.Status)
+	}
+	if llamacpp.Resident == nil || *llamacpp.Resident {
+		t.Errorf("Resident = %v, want non-nil false", llamacpp.Resident)
+	}
+
+	b, err := json.Marshal(llamacpp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if !strings.Contains(s, `"image_pull_required":true`) {
+		t.Errorf("JSON must carry the additive image_pull_required marker: %s", s)
+	}
+	if strings.Contains(s, "swap_blocked") {
+		t.Errorf("a pullable image must not set swap_blocked: %s", s)
 	}
 }
 
