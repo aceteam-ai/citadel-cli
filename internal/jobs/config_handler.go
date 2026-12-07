@@ -78,6 +78,31 @@ func applyEgressRelayConfig(relayConfigDir string, config *DeviceConfig) string 
 	return result
 }
 
+// applyDocumentParseConfig applies the DocumentParse device-config setting
+// (citadel-cli#2298) to document-parse.yaml in nodeDir and returns a
+// job-result line ("" when the request carried none). The setting replaces the
+// whole file: an absent object leaves it untouched, {"default":""} clears the
+// node default, and an invalid value (not a document_parse engine, a model the
+// engine does not offer) is refused with a warning and leaves the file as it
+// was. Like applyEgressRelayConfig, nodeDir is a parameter so the unit stays
+// hermetic; Execute passes the machine-convergent node config dir.
+func applyDocumentParseConfig(nodeDir string, config *DeviceConfig) string {
+	if config.DocumentParse == nil {
+		return ""
+	}
+	setting := citadelconfig.DocumentParse{Default: config.DocumentParse.Default, Model: config.DocumentParse.Model}
+	if err := citadelconfig.SaveDocumentParse(nodeDir, &setting); err != nil {
+		return fmt.Sprintf("\nWarning: document parse default not changed: %v", err)
+	}
+	if setting.Default == "" {
+		return "\nDocument parse default cleared (a request must name an engine when several are installed)"
+	}
+	if setting.Model == "" {
+		return fmt.Sprintf("\nDocument parse default set to %s", setting.Default)
+	}
+	return fmt.Sprintf("\nDocument parse default set to %s (model %s)", setting.Default, setting.Model)
+}
+
 // applyCobrowsePublicOnly applies a remote cobrowsePublicOnly request to the
 // permissions file in permissionsDir and returns the job-result line. Only
 // enabling is honored remotely (see DeviceConfig.CobrowsePublicOnly). A
@@ -181,6 +206,14 @@ type DeviceConfig struct {
 	// authorized peer CONNECT into this node's own LAN/mesh through the relay.
 	EgressAllowLan *bool `json:"egressAllowLan,omitempty"`
 
+	// DocumentParse sets the node's default document-parse engine
+	// (citadel-cli#2298): the engine a DOCUMENT_PARSE job that names none is
+	// routed to. A pointer so an omitted field leaves the persisted
+	// document-parse.yaml untouched; a present object replaces it, and
+	// {"default": ""} clears the default. Selecting a parser grants nothing, so
+	// a setup-posture PC applies it like any other request.
+	DocumentParse *DocumentParseSetting `json:"documentParse,omitempty"`
+
 	// NodePasscode sets (or, when empty, clears) the per-node passcode that gates
 	// the sensitive surfaces (aceteam#6524). Pointer so nil leaves the stored
 	// passcode untouched; a non-nil value is bcrypt-hashed before it is persisted
@@ -208,6 +241,15 @@ type DeviceConfig struct {
 	// cmd/default_serve.go's resolveDefaultServe precedence). Default-DENY
 	// on a fresh node, so the platform must send `true` here to opt in.
 	DefaultServe *bool `json:"defaultServe,omitempty"`
+}
+
+// DocumentParseSetting is the wire form of config.DocumentParse.
+type DocumentParseSetting struct {
+	// Default is the document_parse engine's registry name, or "" to clear.
+	Default string `json:"default"`
+	// Model optionally selects the default engine's model: "2b" or "500m" for
+	// granite-docling.
+	Model string `json:"model,omitempty"`
 }
 
 // ConfigHandler handles APPLY_DEVICE_CONFIG jobs.
@@ -354,6 +396,16 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 	// explicit value. See applyEgressRelayConfig's doc comment for why this is
 	// written to network.GetNodeConfigDir() rather than platform.ConfigDir().
 	result += applyEgressRelayConfig(network.GetNodeConfigDir(), &config)
+
+	// Apply the document-parse default (citadel-cli#2298). Written to the node
+	// config dir the DOCUMENT_PARSE handler reads: PermissionsDir, which
+	// production workers set to that directory, else the machine-convergent
+	// resolution.
+	docParseDir := h.PermissionsDir
+	if docParseDir == "" {
+		docParseDir = network.GetNodeConfigDir()
+	}
+	result += applyDocumentParseConfig(docParseDir, &config)
 
 	// Apply the sensitive-surface permissions + passcode (aceteam#6524) when the
 	// platform pushed any of them. Load-modify-save the same permissions.yaml the

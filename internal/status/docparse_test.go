@@ -187,3 +187,113 @@ func TestCollectInstalledEngines_GraniteDoclingIsAdvertisedAsSwappable(t *testin
 		t.Errorf("500m override: %+v", got)
 	}
 }
+
+func installParser(t *testing.T, dir, name, env string) {
+	t.Helper()
+	svcDir := filepath.Join(dir, "services")
+	if err := os.MkdirAll(svcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(svcDir, name+".yml"), []byte("services: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if env != "" {
+		if err := os.WriteFile(filepath.Join(svcDir, name+".env"), []byte(env), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The job handler's "is a parser installed" answer: disk only, one entry per
+// materialized document_parse engine, never a chat engine.
+func TestInstalledDocumentParseEngines(t *testing.T) {
+	if got := InstalledDocumentParseEngines(""); got != nil {
+		t.Fatalf("no config dir: %+v", got)
+	}
+	dir := t.TempDir()
+	if got := InstalledDocumentParseEngines(dir); got != nil {
+		t.Fatalf("nothing installed: %+v", got)
+	}
+	installParser(t, dir, "vllm", "")
+	if got := InstalledDocumentParseEngines(dir); got != nil {
+		t.Fatalf("a chat engine counted as a parser: %+v", got)
+	}
+	installParser(t, dir, "granite-docling", "GRANITE_DOCLING_MODEL=ibm-granite/granite-docling-v2-500m\n")
+	got := InstalledDocumentParseEngines(dir)
+	want := []DocumentParseEngine{{Engine: "granite-docling", Model: "ibm-granite/granite-docling-v2-500m", Format: "doclang", Status: DocumentParseInstalled}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+// The node default rides the heartbeat entry for that engine only, and a default
+// naming an engine that is not installed marks nothing.
+func TestDocumentParseHeartbeatMarksTheNodeDefault(t *testing.T) {
+	dir := t.TempDir()
+	installParser(t, dir, "unlimited-ocr", "")
+	installParser(t, dir, "granite-docling", "")
+	collect := func(def func() (string, string)) []DocumentParseEngine {
+		return NewCollector(CollectorConfig{ConfigDir: dir, DocumentParseDefault: def}).documentParseEngines(&NodeStatus{})
+	}
+
+	got := collect(func() (string, string) { return "granite-docling", "ibm-granite/granite-docling-v2-500m" })
+	if len(got) != 2 {
+		t.Fatalf("got %+v", got)
+	}
+	for _, e := range got {
+		isDef := e.Engine == "granite-docling"
+		if e.Default != isDef {
+			t.Errorf("%s Default = %v", e.Engine, e.Default)
+		}
+		if isDef && e.DefaultModel != "ibm-granite/granite-docling-v2-500m" {
+			t.Errorf("DefaultModel = %q", e.DefaultModel)
+		}
+		if !isDef && e.DefaultModel != "" {
+			t.Errorf("%s carries DefaultModel %q", e.Engine, e.DefaultModel)
+		}
+	}
+	for name, def := range map[string]func() (string, string){
+		"no provider":   nil,
+		"no default":    func() (string, string) { return "", "" },
+		"not installed": func() (string, string) { return "some-future-parser", "" },
+		"a chat engine": func() (string, string) { return "vllm", "" },
+	} {
+		for _, e := range collect(def) {
+			if e.Default || e.DefaultModel != "" {
+				t.Errorf("%s: %s marked default", name, e.Engine)
+			}
+		}
+	}
+}
+
+func TestDocumentParseDefaultJSONShape(t *testing.T) {
+	raw, _ := json.Marshal(DocumentParseEngine{Engine: "e", Format: "doclang", Status: "installed", Default: true, DefaultModel: "m"})
+	if string(raw) != `{"engine":"e","format":"doclang","status":"installed","default":true,"default_model":"m"}` {
+		t.Errorf("json = %s", raw)
+	}
+}
+
+// An installed 500M node advertises the 500M budget, not the engine-level 2B
+// figure, for both the stopped and the running entry.
+func TestHotswapAdvertisesPerModelVRAMEstimate(t *testing.T) {
+	stubHotswapPreflightPass(t)
+	dir := t.TempDir()
+	writeInstalledEngine(t, dir, "granite-docling", "GRANITE_DOCLING_MODEL=ibm-granite/granite-docling-v2-500m\n")
+	c := NewCollector(CollectorConfig{ConfigDir: dir, ModelHotswap: true})
+	engines := c.collectInstalledEngines(map[string]struct{}{}, map[string]struct{}{}, SystemMetrics{})
+	var got *ServiceInfo
+	for i := range engines {
+		if engines[i].Name == "granite-docling" {
+			got = &engines[i]
+		}
+	}
+	if got == nil || got.VRAMEstimateMB != EngineModelVRAMEstimateMB("granite-docling", "ibm-granite/granite-docling-v2-500m") || got.VRAMEstimateMB >= EngineVRAMEstimateMB("granite-docling") {
+		t.Fatalf("stopped 500M entry = %+v", got)
+	}
+
+	st := &NodeStatus{Services: []ServiceInfo{{Name: "granite-docling", Status: ServiceStatusRunning, Models: []string{"ibm-granite/granite-docling-v2-500m"}}}}
+	c.applyModelHotswap(st, map[string]struct{}{"granite-docling": {}})
+	if st.Services[0].VRAMEstimateMB != got.VRAMEstimateMB {
+		t.Fatalf("running 500M estimate = %d, want %d", st.Services[0].VRAMEstimateMB, got.VRAMEstimateMB)
+	}
+}
