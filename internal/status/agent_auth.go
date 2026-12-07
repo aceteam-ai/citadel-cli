@@ -26,13 +26,36 @@ func hasForwardingHeader(r *http.Request) bool {
 	return false
 }
 
+// selfMeshSource reports whether the request's source address is one of this
+// node's own mesh addresses: a self-dial (e.g. a raw headerless local path that
+// dials the node's own mesh IP, citadel-cli#2235). WhoIs resolves the node's
+// own address to the node's own same-owner identity, so the peer verifier
+// vouches for it; a self source is never an external peer and must be refused
+// by the peer gate.
+func (s *Server) selfMeshSource(r *http.Request) bool {
+	if s.selfMeshIPs == nil {
+		return false
+	}
+	src, ok := addrIP(r.RemoteAddr)
+	if !ok || !src.IsValid() {
+		return false
+	}
+	for _, self := range s.selfMeshIPs() {
+		if self.Unmap() == src {
+			return true
+		}
+	}
+	return false
+}
+
 // requireAgentCaller gates the read-only /agent/* routes on the plaintext
 // listener. Neither mesh origin nor loopback is an identity: it admits only a
 // mesh peer the PeerVerifier vouches for or a valid org token, and refuses
-// everyone else (a CGNAT source with no verified identity, any loopback source).
+// everyone else (a CGNAT source with no verified identity, any loopback
+// source, and a self-dial whose own mesh identity WhoIs would vouch for).
 func (s *Server) requireAgentCaller(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !hasForwardingHeader(r) && isVPNOrigin(r) && s.selfMeshIPs != nil &&
+		if !hasForwardingHeader(r) && !s.selfMeshSource(r) && isVPNOrigin(r) && s.selfMeshIPs != nil &&
 			meshDestination(r, s.selfMeshIPs()) && s.peerVerifier != nil && s.peerVerifier(r.Context(), r.RemoteAddr) {
 			next(w, r)
 			return

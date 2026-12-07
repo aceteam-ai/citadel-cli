@@ -200,6 +200,86 @@ func TestAgentLANRefused(t *testing.T) {
 	}
 }
 
+// A verifier that vouches for ANY mesh caller is not enough: the gate must
+// still require a verified peer to arrive on a mesh destination. Without the
+// isVPNOrigin / meshDestination checks, a permissive verifier turns every mesh
+// source into an identity, including a LAN connection carried over to a LAN
+// destination.
+func TestAgentPermissiveVerifierStillRequiresMeshOrigin(t *testing.T) {
+	var calls int
+	anyPeer := func(_ context.Context, remoteAddr string) bool {
+		host, _, err := net.SplitHostPort(remoteAddr)
+		return err == nil && (strings.HasPrefix(host, "100.") || strings.HasPrefix(host, "198."))
+	}
+	for _, tc := range []struct {
+		name  string
+		local string
+	}{
+		{"LAN destination", "192.168.1.10:8080"},
+		{"no destination", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewServer(ServerConfig{Port: 8080, Agent: allAgentProviders(&calls), SelfMeshIPs: agentSelfIPs, PeerVerifier: anyPeer}, NewCollector(CollectorConfig{NodeName: "n"}))
+			mux := http.NewServeMux()
+			s.registerAgentRoutes(mux)
+			for _, path := range readOnlyAgentPaths {
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.RemoteAddr = "100.64.0.77:54321"
+				if tc.local != "" {
+					r = withLocalAddr(r, tc.local)
+				}
+				if code := serve(mux, r); code != http.StatusForbidden {
+					t.Errorf("%s: want 403, got %d", path, code)
+				}
+			}
+			if calls != 0 {
+				t.Fatalf("providers ran %d time(s) for a refused request", calls)
+			}
+		})
+	}
+}
+
+// A self-dial: source and destination are both this node's own mesh IP.
+// WhoIs resolves the node's own address to the node's own same-owner identity,
+// so the peer verifier vouches for it; the gate must still refuse a source
+// equal to a self mesh address, on every route.
+func TestAgentSelfDialRefused(t *testing.T) {
+	var calls int
+	anyPeer := func(context.Context, string) bool { return true }
+	s := NewServer(ServerConfig{Port: 8080, Agent: allAgentProviders(&calls), SelfMeshIPs: agentSelfIPs, PeerVerifier: anyPeer}, NewCollector(CollectorConfig{NodeName: "n"}))
+	mux := http.NewServeMux()
+	s.registerAgentRoutes(mux)
+	src := agentMeshIP + ":40000"
+	for _, path := range append(append([]string{}, readOnlyAgentPaths...), sensitiveAgentPaths...) {
+		r := httptest.NewRequest(agentMethod(path), path, nil)
+		r.RemoteAddr = src
+		r = withLocalAddr(r, agentMeshIP+":8080")
+		if code := serve(mux, r); code != http.StatusForbidden {
+			t.Errorf("%s: self-dial want 403, got %d", path, code)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("providers ran %d time(s) for self-dial requests", calls)
+	}
+}
+
+// A verified peer arriving on a mesh destination is still admitted even when
+// its own source IP is not the one under test (guards the self-dial refusal
+// from over-matching).
+func TestAgentSelfDialRefusalDoesNotBlockOtherPeers(t *testing.T) {
+	var calls int
+	anyPeer := func(context.Context, string) bool { return true }
+	s := NewServer(ServerConfig{Port: 8080, Agent: allAgentProviders(&calls), SelfMeshIPs: agentSelfIPs, PeerVerifier: anyPeer}, NewCollector(CollectorConfig{NodeName: "n"}))
+	mux := http.NewServeMux()
+	s.registerAgentRoutes(mux)
+	r := httptest.NewRequest(http.MethodGet, "/agent/worker-status", nil)
+	r.RemoteAddr = "100.64.0.5:54321"
+	r = withLocalAddr(r, agentMeshIP+":8080")
+	if code := serve(mux, r); code != http.StatusOK {
+		t.Fatalf("want 200 for another peer, got %d", code)
+	}
+}
+
 // The control mux serves every /agent/* route behind the coordinator gate and
 // the gate runs before the handler.
 func TestAgentControlRoutesBehindCoordinatorGate(t *testing.T) {
