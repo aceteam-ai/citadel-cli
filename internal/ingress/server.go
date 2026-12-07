@@ -145,9 +145,6 @@ const defaultShutdownGrace = 10 * time.Second
 
 func (s *Server) gracefulStop(srv *http.Server, baseCancel context.CancelFunc) {
 	grace := s.shutdownGrace
-	if grace <= 0 {
-		grace = defaultShutdownGrace
-	}
 	// Shutdown closes the listener and idle connections immediately and waits
 	// for active connections up to the grace period. Lingering active
 	// connections (in-flight proxied streams, SSE) would otherwise hold it open

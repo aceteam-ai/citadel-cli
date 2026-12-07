@@ -192,9 +192,11 @@ func TestServer_ShutdownBoundsStalledConnections(t *testing.T) {
 		t.Fatal("Serve did not return promptly with a stalled in-flight connection")
 	}
 	// The forced close must cancel the request context, releasing the handler.
+	// Bounded blocking wait: the handler goroutine may not have observed the
+	// cancellation yet when Serve returns.
 	select {
 	case <-reqCtxDone:
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("forced close did not cancel the in-flight request context")
 	}
 	// The stalled client request must terminate once the connection is closed.
