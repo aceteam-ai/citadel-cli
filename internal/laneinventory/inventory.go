@@ -29,6 +29,12 @@ const (
 	maxSecretBytes = 64 << 10
 	maxRemotes     = 32
 	maxRemoteBytes = 128
+	// MaxTranscriptLanes bounds how many lanes get a transcript summary in one
+	// report. Each summary reads at most a few MiB, so the cap bounds the work
+	// of one collection as well as the size of the report.
+	MaxTranscriptLanes = 16
+	// MaxDigestRunes is the longest digest a report carries.
+	MaxDigestRunes = 280
 	Timeout        = 15 * time.Second
 )
 
@@ -68,17 +74,44 @@ type Capacity struct {
 	DiskAvailable   *uint64  `json:"disk_available_bytes,omitempty"`
 }
 
+// Transcript is the bounded index entry for a lane's harness conversation. It
+// holds no body beyond Digest, which is scrubbed and at most MaxDigestRunes.
+type Transcript struct {
+	Available bool `json:"available"`
+	Turns     int  `json:"turns"`
+	// TurnsExact is false when Turns is a lower bound.
+	TurnsExact     bool   `json:"turns_exact"`
+	LastTurnAt     string `json:"last_turn_at,omitempty"`
+	Bytes          int64  `json:"bytes"`
+	AdapterVersion string `json:"adapter_version,omitempty"`
+	Digest         string `json:"digest,omitempty"`
+}
+
 type Pane struct {
-	Session         string    `json:"session"`
-	Window          string    `json:"window"`
-	Target          string    `json:"target"`
-	Command         string    `json:"command"`
-	Cwd             string    `json:"cwd"`
-	StartedAt       *int64    `json:"started_at_ms,omitempty"`
-	DeclaredSession string    `json:"declared_session,omitempty"`
-	Harness         string    `json:"harness"`
-	ThreadID        string    `json:"thread_id,omitempty"`
-	Worktree        *Worktree `json:"worktree,omitempty"`
+	Session         string      `json:"session"`
+	Window          string      `json:"window"`
+	Target          string      `json:"target"`
+	Command         string      `json:"command"`
+	Cwd             string      `json:"cwd"`
+	StartedAt       *int64      `json:"started_at_ms,omitempty"`
+	DeclaredSession string      `json:"declared_session,omitempty"`
+	Harness         string      `json:"harness"`
+	ThreadID        string      `json:"thread_id,omitempty"`
+	Worktree        *Worktree   `json:"worktree,omitempty"`
+	Transcript      *Transcript `json:"transcript,omitempty"`
+
+	// PanePID and ServerPID identify the observed pane to in-process callers
+	// that must find the lane a node-attested binding names. They never
+	// serialize.
+	PanePID, ServerPID int32 `json:"-"`
+	// HarnessPIDs are the processes of the pane that make up the harness the
+	// thread was observed from: the first recognized harness and its
+	// same-kind descendants. Never serialized.
+	HarnessPIDs []int32 `json:"-"`
+	// PIDThreads is the session each of those processes was itself observed
+	// holding, by its own argv or open files. A process absent from it names
+	// none. Never serialized.
+	PIDThreads map[int32]string `json:"-"`
 }
 
 type Report struct {
@@ -99,6 +132,10 @@ type Deps struct {
 	Declarations func(context.Context) (map[int32]string, error)
 	Git          func(context.Context, string) (*Worktree, error)
 	Capacity     func(context.Context) (Capacity, error)
+	// Transcript summarizes one lane's harness conversation. Nil leaves every
+	// pane without a transcript object. The result is scrubbed again on
+	// encode, but the implementation owns reading nothing but that session.
+	Transcript func(ctx context.Context, harness, threadID string) (Transcript, error)
 }
 
 type Collector struct{ Deps Deps }
@@ -276,7 +313,8 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 		if raw.Terminal || blocked[raw.PID] {
 			continue
 		}
-		p := Pane{Session: raw.Session, Window: raw.Window, Target: raw.Target, Command: filepath.Base(raw.Command), Cwd: raw.Cwd, Harness: "other"}
+		p := Pane{Session: raw.Session, Window: raw.Window, Target: raw.Target, Command: filepath.Base(raw.Command), Cwd: raw.Cwd, Harness: "other",
+			PanePID: raw.PID, ServerPID: raw.ServerPID}
 		root, own := byPID[raw.PID]
 		if !own || raw.ServerPID <= 0 || root.Parent != raw.ServerPID || raw.TTY == "" || root.TTY != raw.TTY {
 			r.Unavailable = append(r.Unavailable, "pane_process")
@@ -291,6 +329,8 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 		harnessTree := map[int32]bool{}
 		fdThreads := map[string]bool{}
 		fdFailed := false
+		var rootHarness int32
+		pidThreads := map[int32]string{}
 		for len(queue) > 0 {
 			if ctx.Err() != nil {
 				return Report{}, ErrUnavailable
@@ -333,10 +373,19 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 			if harness != "other" && p.Harness == "other" {
 				p.Harness, p.ThreadID = harness, thread
 				harnessTree[pid] = true
+				rootHarness = pid
 			} else if harnessTree[observed.Parent] && (harness == "other" || harness == p.Harness) {
 				harnessTree[pid] = true
 			}
-			if d.ThreadID != nil && p.ThreadID == "" && harnessTree[pid] && (p.Harness == "claude" || p.Harness == "codex") {
+			supported := p.Harness == "claude" || p.Harness == "codex"
+			if harnessTree[pid] && supported && harness == p.Harness && thread != "" {
+				pidThreads[pid] = strings.ToLower(thread)
+			}
+			// A harness process nested under the first one is read for its own
+			// session too, even when the first named its session on argv, so a
+			// job bound to the nested process is not handed the outer one.
+			nested := pid != rootHarness && pidThreads[pid] == ""
+			if d.ThreadID != nil && (p.ThreadID == "" || nested) && harnessTree[pid] && supported {
 				fdProcesses++
 				if fdProcesses > maxThreadProcesses {
 					fdFailed = true
@@ -344,13 +393,25 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 				} else {
 					id, err := d.ThreadID(ctx, observed, p.Harness)
 					if err != nil || (id != "" && !uuid.MatchString(id)) {
-						fdFailed = true
+						if p.ThreadID == "" {
+							fdFailed = true
+						}
 					} else if id != "" {
-						fdThreads[strings.ToLower(id)] = true
+						pidThreads[pid] = strings.ToLower(id)
+						if p.ThreadID == "" {
+							fdThreads[strings.ToLower(id)] = true
+						}
 					}
 				}
 			}
 			queue = append(queue, children[pid]...)
+		}
+		for pid := range harnessTree {
+			p.HarnessPIDs = append(p.HarnessPIDs, pid)
+		}
+		sort.Slice(p.HarnessPIDs, func(i, j int) bool { return p.HarnessPIDs[i] < p.HarnessPIDs[j] })
+		if len(pidThreads) > 0 {
+			p.PIDThreads = pidThreads
 		}
 		if p.ThreadID == "" {
 			if fdFailed || len(fdThreads) > 1 {
@@ -392,6 +453,31 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 			}
 		}
 		r.Panes = append(r.Panes, p)
+	}
+	if d.Transcript != nil {
+		summarized := 0
+		for i := range r.Panes {
+			p := &r.Panes[i]
+			if (p.Harness != "claude" && p.Harness != "codex") || !uuid.MatchString(p.ThreadID) {
+				continue
+			}
+			if ctx.Err() != nil {
+				return Report{}, ErrUnavailable
+			}
+			if summarized >= MaxTranscriptLanes {
+				p.Transcript = &Transcript{}
+				r.Truncated = true
+				continue
+			}
+			summarized++
+			info, err := d.Transcript(ctx, p.Harness, strings.ToLower(p.ThreadID))
+			if err != nil {
+				p.Transcript = &Transcript{}
+				continue
+			}
+			info.Available = true
+			p.Transcript = &info
+		}
 	}
 	// Redact after all argv are observed, so a secret found in a later pane
 	// also scrubs an earlier pane's cwd/branch/name. Never serialize the cache.
@@ -472,6 +558,7 @@ func Encode(r Report) ([]byte, error) {
 		if !uuid.MatchString(p.ThreadID) {
 			p.ThreadID = ""
 		}
+		p.Transcript = cleanTranscript(p.Harness, p.ThreadID, p.Transcript)
 		if p.Worktree != nil {
 			w := *p.Worktree
 			w.Path = clean(w.Path, nil)
@@ -509,6 +596,12 @@ func Encode(r Report) ([]byte, error) {
 		if len(r.Panes) == 0 {
 			return nil, ErrUnavailable
 		}
+		// Digests are the only free text a transcript summary adds. Shed them
+		// before any lane row.
+		if dropDigests(r.Panes) {
+			r.Truncated = true
+			continue
+		}
 		// JSON escaping can expand a single row up to sixfold. Shed the
 		// largest encoded row first, not every healthy row following it.
 		largest, largestBytes := 0, 0
@@ -524,4 +617,65 @@ func Encode(r Report) ([]byte, error) {
 		r.Panes = append(r.Panes[:largest], r.Panes[largest+1:]...)
 		r.Truncated = true
 	}
+}
+
+var adapterVersionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,30}/[0-9]{1,6}$`)
+
+// cleanTranscript returns a copy that is safe to publish: present only for a
+// lane with a supported harness and a thread, a digest scrubbed again and cut
+// to MaxDigestRunes, and every other field a closed shape.
+func cleanTranscript(harness, thread string, in *Transcript) *Transcript {
+	if in == nil || (harness != "claude" && harness != "codex") || thread == "" {
+		return nil
+	}
+	if !in.Available {
+		return &Transcript{}
+	}
+	out := Transcript{Available: true, Turns: in.Turns, TurnsExact: in.TurnsExact, Bytes: in.Bytes, Digest: cleanDigest(in.Digest)}
+	if out.Turns < 0 {
+		out.Turns = 0
+	}
+	if out.Bytes < 0 {
+		out.Bytes = 0
+	}
+	if _, err := time.Parse(time.RFC3339, in.LastTurnAt); err == nil && len(in.LastTurnAt) <= 40 {
+		out.LastTurnAt = in.LastTurnAt
+	}
+	if adapterVersionPattern.MatchString(in.AdapterVersion) {
+		out.AdapterVersion = in.AdapterVersion
+	}
+	return &out
+}
+
+// cleanDigest scrubs credentials and control characters, then cuts to
+// MaxDigestRunes on a rune boundary. Unlike clean it keeps URLs, which are
+// ordinary conversation text.
+func cleanDigest(text string) string {
+	text = redact.Text(memory.RedactSensitiveText(text))
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == unicode.ReplacementChar {
+			return ' '
+		}
+		return r
+	}, text)
+	if len(trust.CheckSecrets("", text)) > 0 {
+		return "[REDACTED]"
+	}
+	if runes := []rune(text); len(runes) > MaxDigestRunes {
+		text = string(runes[:MaxDigestRunes])
+	}
+	return strings.TrimSpace(text)
+}
+
+func dropDigests(panes []Pane) bool {
+	dropped := false
+	for i := range panes {
+		if t := panes[i].Transcript; t != nil && t.Digest != "" {
+			copy := *t
+			copy.Digest = ""
+			panes[i].Transcript = &copy
+			dropped = true
+		}
+	}
+	return dropped
 }

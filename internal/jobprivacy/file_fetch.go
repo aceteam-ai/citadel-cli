@@ -26,6 +26,15 @@ const LaneMessageKey = "message"
 // every retained copy, including a verify that was refused before consumption.
 const LaneTicketKey = "ticket"
 
+// SessionTranscriptRead reads a bound lane's harness conversation. Its payload
+// carries a page cursor, which names a position in that conversation, so it is
+// dropped from every retained copy. The answer itself never enters a retained
+// copy: handlers return it only as the job's terminal event.
+const SessionTranscriptRead = "SESSION_TRANSCRIPT_READ"
+
+// TranscriptCursorKey is the SESSION_TRANSCRIPT_READ field holding that cursor.
+const TranscriptCursorKey = "cursor"
+
 // A browser type action carries user-entered content, including credentials.
 // It is needed for execution only and must not survive in diagnostics.
 const CobrowseSession = "COBROWSE_SESSION"
@@ -82,6 +91,17 @@ func Retained(kind string, payload map[string]any) (map[string]any, bool) {
 			return out, true
 		}
 	}
+	if kind == SessionTranscriptRead {
+		if _, hasCursor := payload[TranscriptCursorKey]; hasCursor {
+			out := make(map[string]any, len(payload))
+			for k, v := range WithoutPasscode(payload) {
+				if k != TranscriptCursorKey {
+					out[k] = v
+				}
+			}
+			return out, true
+		}
+	}
 	if HasPasscode(payload) {
 		return WithoutPasscode(payload), true
 	}
@@ -121,6 +141,11 @@ func Text(kind string, payload map[string]any, text string) string {
 		}
 		if ticket, ok := payload[LaneTicketKey].(string); ok && ticket != "" {
 			text = replaceAll(text, ticket)
+		}
+	}
+	if kind == SessionTranscriptRead {
+		if cursor, ok := payload[TranscriptCursorKey].(string); ok && cursor != "" {
+			text = replaceAll(text, cursor)
 		}
 	}
 	return redactPasscode(payload, text)

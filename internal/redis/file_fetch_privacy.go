@@ -28,7 +28,7 @@ if #entries > 0 then
   end
 end
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-if acknowledged == 1 and (kind == 'FILE_FETCH' or kind == 'OBJECT_PULL' or kind == 'LANE_OPERATION') then redis.call('XDEL', KEYS[1], ARGV[2]) end
+if acknowledged == 1 and (kind == 'FILE_FETCH' or kind == 'OBJECT_PULL' or kind == 'LANE_OPERATION' or kind == 'SESSION_TRANSCRIPT_READ') then redis.call('XDEL', KEYS[1], ARGV[2]) end
 return acknowledged
 `)
 
@@ -42,6 +42,12 @@ func (c *Client) AckFileFetchJob(ctx context.Context, queue, messageID string) e
 
 // AckLaneOperationJob removes the original message literal after terminal ACK.
 func (c *Client) AckLaneOperationJob(ctx context.Context, queue, messageID string) error {
+	return c.AckFileFetchJob(ctx, queue, messageID)
+}
+
+// AckSessionTranscriptReadJob removes the original request entry, which holds
+// the page cursor and the node passcode, after terminal ACK.
+func (c *Client) AckSessionTranscriptReadJob(ctx context.Context, queue, messageID string) error {
 	return c.AckFileFetchJob(ctx, queue, messageID)
 }
 

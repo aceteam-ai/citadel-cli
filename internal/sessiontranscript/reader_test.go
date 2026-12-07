@@ -743,3 +743,57 @@ func TestTranscriptHostileToolCallsStayCheap(t *testing.T) {
 		t.Fatalf("%+v", p.Turns)
 	}
 }
+
+func TestSetLimitsOnlyLowersCaps(t *testing.T) {
+	src := &memSource{}
+	for i := 0; i < 80; i++ {
+		src.append(claudeText(i, "user", fmt.Sprintf("turn %d %s", i, repeat("a", 2000))))
+	}
+	r, err := NewReader("claude", testID, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][2]int{{0, MaxPageBytes}, {MaxPageTurns + 1, MaxPageBytes}, {10, MaxPageBytes + 1}, {10, MinPageBytes - 1}, {-1, MaxPageBytes}} {
+		if r.SetLimits(bad[0], bad[1]) == nil {
+			t.Fatalf("limits %v accepted", bad)
+		}
+	}
+	if err := r.SetLimits(7, MaxPageBytes); err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.Tail(context.Background())
+	if err != nil || len(p.Turns) != 7 || p.Older == "" {
+		t.Fatalf("turn cap: %d turns older=%q err=%v", len(p.Turns), p.Older, err)
+	}
+	if err := r.SetLimits(MaxPageTurns, 8<<10); err != nil {
+		t.Fatal(err)
+	}
+	p, err = r.Tail(context.Background())
+	raw, _ := json.Marshal(p)
+	if err != nil || len(p.Turns) == 0 || len(raw) > 8<<10 {
+		t.Fatalf("byte cap: %d turns, %d bytes, err=%v", len(p.Turns), len(raw), err)
+	}
+	// The forward page honors the same caps.
+	if err := r.SetLimits(2, MaxPageBytes); err != nil {
+		t.Fatal(err)
+	}
+	after, err := r.After(context.Background(), encodeCursor("claude", testID, cursor{}))
+	if err != nil || len(after.Turns) != 2 || !after.More {
+		t.Fatalf("after cap: %d turns more=%v err=%v", len(after.Turns), after.More, err)
+	}
+}
+
+func TestSetReadBudgetOnlyLowers(t *testing.T) {
+	r, err := NewReader("claude", testID, &memSource{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []int64{0, MinReadBudget - 1, defaultReadBudget + 1} {
+		if r.SetReadBudget(bad) == nil {
+			t.Fatalf("budget %d accepted", bad)
+		}
+	}
+	if err := r.SetReadBudget(2 << 20); err != nil || r.readBudget != 2<<20 {
+		t.Fatalf("budget not set: %v", err)
+	}
+}

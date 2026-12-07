@@ -18,6 +18,9 @@ type Reader struct {
 	src         Source
 	ad          *adapter
 	readBudget  int64
+	// turnCap and pageCap are the per call page caps. They start at the
+	// package maxima and SetLimits can only lower them.
+	turnCap, pageCap int
 
 	headDone bool
 	headBad  bool
@@ -37,7 +40,35 @@ func NewReader(harness, id string, src Source) (*Reader, error) {
 	if !sessionUUID.MatchString(id) || src == nil {
 		return nil, ErrRefused
 	}
-	return &Reader{harness: harness, id: id, src: src, ad: ad, readBudget: defaultReadBudget}, nil
+	return &Reader{harness: harness, id: id, src: src, ad: ad, readBudget: defaultReadBudget, turnCap: MaxPageTurns, pageCap: MaxPageBytes}, nil
+}
+
+// MinPageBytes is the smallest page cap SetLimits accepts. It leaves room for
+// the page envelope plus a clipped turn.
+const MinPageBytes = 4 << 10
+
+// SetLimits lowers the page caps for later calls. A value outside 1..MaxPageTurns
+// or MinPageBytes..MaxPageBytes is refused, so a caller can never raise a cap.
+func (r *Reader) SetLimits(maxTurns, maxPageBytes int) error {
+	if maxTurns < 1 || maxTurns > MaxPageTurns || maxPageBytes < MinPageBytes || maxPageBytes > MaxPageBytes {
+		return ErrRefused
+	}
+	r.turnCap, r.pageCap = maxTurns, maxPageBytes
+	return nil
+}
+
+// MinReadBudget is the smallest per-call read budget SetReadBudget accepts.
+const MinReadBudget = 1 << 20
+
+// SetReadBudget lowers the file bytes one Before or After call may read. It
+// can only lower the default, so a remote caller path can use a tighter bound
+// than the local command.
+func (r *Reader) SetReadBudget(n int64) error {
+	if n < MinReadBudget || n > defaultReadBudget {
+		return ErrRefused
+	}
+	r.readBudget = n
+	return nil
 }
 
 type budget struct{ left int64 }
@@ -277,11 +308,11 @@ func (r *Reader) Before(ctx context.Context, cur string) (Page, error) {
 		}
 	}
 
-	limit := MaxPageBytes - pageEnvelopeReserve
+	limit := r.pageCap - pageEnvelopeReserve
 	used := 0
 	var rev []Turn
 	capped := false
-	for len(rev) < MaxPageTurns {
+	for len(rev) < r.turnCap {
 		if ctx.Err() != nil {
 			return page, ErrUnavailable
 		}
@@ -324,7 +355,7 @@ func (r *Reader) Before(ctx context.Context, cur string) (Page, error) {
 		consumed = ln.start
 		page.Truncated = page.Truncated || t.Truncated
 	}
-	if len(rev) >= MaxPageTurns {
+	if len(rev) >= r.turnCap {
 		capped = true
 	}
 	for i := len(rev) - 1; i >= 0; i-- {
@@ -385,7 +416,7 @@ func (r *Reader) After(ctx context.Context, cur string) (Page, error) {
 			return page, ErrCursor
 		}
 	}
-	limit := MaxPageBytes - pageEnvelopeReserve
+	limit := r.pageCap - pageEnvelopeReserve
 	used := 0
 	full := false
 	discard := c.skip
@@ -460,7 +491,7 @@ scan:
 			}
 			lineStart, consumed = next, next
 			buf = buf[i+1:]
-			if len(page.Turns) >= MaxPageTurns {
+			if len(page.Turns) >= r.turnCap {
 				full = true
 				break scan
 			}

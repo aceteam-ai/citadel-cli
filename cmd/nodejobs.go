@@ -41,6 +41,11 @@ type nodeJobHandlerOpts struct {
 	// LaneExec is an optional tmux seam for tests. Production leaves it nil
 	// and LANE_OPERATION resolves tmux lazily, once.
 	LaneExec laneop.Exec
+	// TranscriptOpen and TranscriptResolve are optional test seams for
+	// SESSION_TRANSCRIPT_READ. Production leaves them nil and reads only this
+	// account's own harness files for the session the node itself observes.
+	TranscriptOpen    transcriptOpener
+	TranscriptResolve func(ctx context.Context, panePID, serverPID, harnessPID string) (harness, sessionID string, err error)
 	// BindTickets are shared with this process's private local bind socket.
 	BindTickets *laneop.BindTickets
 	// WorkspaceDir is the sandbox root for file-operation handlers.
@@ -167,7 +172,7 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 	// Read-only inventory never inherits the shared shell pool or accepts
 	// arbitrary paths/commands from a payload. Backend key-bound session-read
 	// authorization belongs to the paired #14139 dispatch path.
-	inventory := laneinventory.NewNative(opts.PermissionsDir)
+	inventory := newJobLaneInventory(opts)
 	collectInventory := opts.InventoryCollect
 	if collectInventory == nil {
 		collectInventory = inventory.Collect
@@ -179,7 +184,9 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 	handlers = append(handlers, worker.NewLaneInventoryHandler(worker.LaneInventoryConfig{
 		OrgID: opts.OrgID, NodeID: opts.NodeID, Collect: collectInventory, Enabled: inventoryEnabled,
 	}))
-	handlers = append(handlers, newLaneOperationHandler(opts))
+	laneService, laneAvailable := newLaneRuntime(opts)
+	handlers = append(handlers, newLaneOperationHandler(opts, laneService, laneAvailable))
+	handlers = append(handlers, newSessionTranscriptReadHandler(opts, laneService, laneAvailable))
 	handlers = append(handlers, worker.NewTmuxSessionHandler(worker.TmuxSessionConfig{
 		OrgID: opts.OrgID, NodeID: opts.NodeID,
 		Gate:     jobs.ShellGate{Enabled: opts.ShellEnabled, State: opts.ShellPasscodeState, Throttle: opts.PasscodeThrottle},
@@ -434,11 +441,11 @@ func nodeJobOrgID() string {
 	return ""
 }
 
-// newLaneOperationHandler wires LANE_OPERATION (#1659) to the same live shell
-// gate and shared passcode throttle as SHELL_COMMAND, and to the offer ledger
-// in the machine-level node configuration directory. The tmux probe runs at
-// most once per process, on first advertisement.
-func newLaneOperationHandler(opts nodeJobHandlerOpts) *worker.LaneOperationHandler {
+// newLaneRuntime builds the tmux service and the cached availability probe that
+// LANE_OPERATION and SESSION_TRANSCRIPT_READ share, so both fence on the same
+// attested process identity. The tmux probe runs at most once per process, on
+// first advertisement.
+func newLaneRuntime(opts nodeJobHandlerOpts) (*laneop.Service, func() bool) {
 	run := opts.LaneExec
 	if run == nil {
 		run = nativeLaneExec()
@@ -454,12 +461,45 @@ func newLaneOperationHandler(opts nodeJobHandlerOpts) *worker.LaneOperationHandl
 	if ledger := laneop.NewLedger(opts.PermissionsDir); ledger != nil {
 		service.Ledger = ledger
 	}
+	return service, available
+}
+
+// newLaneOperationHandler wires LANE_OPERATION (#1659) to the same live shell
+// gate and shared passcode throttle as SHELL_COMMAND, and to the offer ledger
+// in the machine-level node configuration directory.
+func newLaneOperationHandler(opts nodeJobHandlerOpts, service *laneop.Service, available func() bool) *worker.LaneOperationHandler {
 	return worker.NewLaneOperationHandler(worker.LaneOperationConfig{
 		OrgID: opts.OrgID, NodeID: opts.NodeID,
 		Tickets:   opts.BindTickets,
 		Gate:      jobs.ShellGate{Enabled: opts.ShellEnabled, State: opts.ShellPasscodeState, Throttle: opts.PasscodeThrottle},
 		Service:   service,
 		Available: available,
+	})
+}
+
+// newSessionTranscriptReadHandler wires SESSION_TRANSCRIPT_READ to the same
+// live shell gate, passcode throttle and binding fence as LANE_OPERATION
+// capture. The harness and session id come from the node's own observation of
+// the bound pane, never from the payload.
+func newSessionTranscriptReadHandler(opts nodeJobHandlerOpts, service *laneop.Service, available func() bool) *worker.SessionTranscriptReadHandler {
+	open := opts.TranscriptOpen
+	if open == nil {
+		open = openNativeTranscript
+	}
+	resolve := opts.TranscriptResolve
+	if resolve == nil {
+		resolve = newTranscriptResolver(func(ctx context.Context) (laneinventory.Report, error) {
+			return collectNativeSessionPlacement(ctx, opts.PermissionsDir)
+		})
+	}
+	return worker.NewSessionTranscriptReadHandler(worker.SessionTranscriptConfig{
+		OrgID: opts.OrgID, NodeID: opts.NodeID,
+		Gate:      jobs.ShellGate{Enabled: opts.ShellEnabled, State: opts.ShellPasscodeState, Throttle: opts.PasscodeThrottle},
+		Binding:   service,
+		Resolve:   resolve,
+		Open:      open,
+		Available: available,
+		Audit:     opts.HandlerLog,
 	})
 }
 
