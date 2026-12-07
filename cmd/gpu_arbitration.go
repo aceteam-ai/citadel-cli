@@ -37,7 +37,22 @@ var gpuArbitrationConfigDir = func() string {
 // and clears the service's own preemption marker when it succeeds. Other
 // services get a nil *jobs.GPUStart, whose Finish only returns its argument.
 // quiet routes progress to the CLI log instead of stdout, for the TUI.
+//
+// A caller that passes configDir may be iterating over a manifest it read
+// before an earlier start in the same pass preempted this service, so svc is
+// re-read from that directory before deciding. Callers without a configDir
+// pass a service they have just read.
 func beginGPUStart(configDir, serviceName string, svc Service, quiet bool) (*jobs.GPUStart, error) {
+	if configDir != "" {
+		if manifest, err := readManifestAt(configDir); err == nil {
+			for _, s := range manifest.Services {
+				if s.Name == serviceName {
+					svc = s
+					break
+				}
+			}
+		}
+	}
 	if svc.GPU == nil && svc.PreemptedBy == "" {
 		return nil, nil
 	}

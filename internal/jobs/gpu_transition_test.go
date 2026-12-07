@@ -290,8 +290,10 @@ services:
       vram_mb: 6000
 `
 	free := est + 6000 // enough for voice only if vllm's pending load is ignored
+	// vllm is native, so it has no measurable footprint: the only used
+	// memory is driver overhead, which shows it has not loaded.
 	st := &status.NodeStatus{
-		GPU:      []status.GPUMetrics{{Index: 0, MemoryTotalMB: free + 2000, MemoryFreeMB: free}},
+		GPU:      []status.GPUMetrics{{Index: 0, MemoryTotalMB: free + 300, MemoryFreeMB: free}},
 		Services: []status.ServiceInfo{{Name: "vllm", Status: status.ServiceStatusRunning}},
 	}
 	h, exec := newReservationTestHandlerWithManifest(t, manifest, st)
@@ -384,5 +386,303 @@ func TestRestorePreemptedRetriesRefusalAndBusyLock(t *testing.T) {
 	restored, err := h.RestorePreempted(testCtx(), "engine")
 	if err != nil || !reflect.DeepEqual(restored, []string{"voice"}) {
 		t.Fatalf("restore after transient failures: %v %v", restored, err)
+	}
+}
+
+// unmeasuredManifest declares two native GPU services (no footprint is ever
+// measured for them) and one container service.
+func unmeasuredManifest() *serviceManifest {
+	return &serviceManifest{Services: []manifestService{
+		{Name: "native-a", Type: "native", GPU: &status.GPURequirement{VRAMMB: 12000, Priority: 0}},
+		{Name: "native-b", Type: "native", GPU: &status.GPURequirement{VRAMMB: 6000, Priority: 0}},
+		{Name: "container", GPU: &status.GPURequirement{VRAMMB: 5000, Priority: 0}},
+	}}
+}
+
+func nativeRunning(name string) status.ServiceInfo {
+	return status.ServiceInfo{Name: name, Status: status.ServiceStatusRunning}
+}
+
+func inventoryOf(st *status.NodeStatus) []status.GPUInventory { return gpuInventoryFrom(st.GPU) }
+
+// effectiveFreeMB is the planner's free memory on gpu: reported free minus
+// every holder's unallocated reservation there.
+func effectiveFreeMB(inv []status.GPUInventory, holders []status.GPUHolder, gpu int) int {
+	free := 0
+	for _, g := range inv {
+		if g.Index == gpu {
+			free = g.FreeMB
+		}
+	}
+	for _, h := range holders {
+		if h.GPU == gpu && h.ReservedMB > h.VRAMMB {
+			free -= h.ReservedMB - max(h.VRAMMB, 0)
+		}
+	}
+	return free
+}
+
+func TestGPUHoldersLoadedNativeIsNotCountedTwice(t *testing.T) {
+	// native-a has loaded its 12000 MB (plus 300 MB driver overhead on the
+	// card): its declaration is already out of the free memory.
+	st := &status.NodeStatus{
+		GPU:      []status.GPUMetrics{{Index: 0, MemoryTotalMB: 24576, MemoryFreeMB: 24576 - 12300}},
+		Services: []status.ServiceInfo{nativeRunning("native-a")},
+	}
+	inv := inventoryOf(st)
+	holders := gpuHoldersFrom(st, "", unmeasuredManifest(), inv)
+	if got := effectiveFreeMB(inv, holders, 0); got != inv[0].FreeMB {
+		t.Fatalf("effective free = %d, want the reported %d (holders %+v)", got, inv[0].FreeMB, holders)
+	}
+	plan := status.PlanGPUAdmission(inv, holders, status.GPUAdmissionRequest{Name: "ocr", VRAMMB: 10000, Priority: 0})
+	if !plan.Fits || len(plan.Preempt) != 0 {
+		t.Fatalf("a co-resident start that fits must be admitted without preemption: %+v", plan)
+	}
+}
+
+func TestGPUHoldersLoadedNativeLeavesIdleCardFree(t *testing.T) {
+	// Two cards; native-a has loaded on card 0 (placement unknown to us).
+	st := &status.NodeStatus{
+		GPU: []status.GPUMetrics{
+			{Index: 0, MemoryTotalMB: 24576, MemoryFreeMB: 24576 - 12300},
+			{Index: 1, MemoryTotalMB: 24576, MemoryFreeMB: 24576 - 300},
+		},
+		Services: []status.ServiceInfo{nativeRunning("native-a")},
+	}
+	inv := inventoryOf(st)
+	holders := gpuHoldersFrom(st, "", unmeasuredManifest(), inv)
+	if got := effectiveFreeMB(inv, holders, 1); got != inv[1].FreeMB {
+		t.Fatalf("idle card 1 charged: effective free %d, reported %d (holders %+v)", got, inv[1].FreeMB, holders)
+	}
+	plan := status.PlanGPUAdmission(inv, holders, status.GPUAdmissionRequest{Name: "engine", VRAMMB: 20000, Priority: 10})
+	if !plan.Fits || plan.GPU != 1 || len(plan.Preempt) != 0 {
+		t.Fatalf("want engine on idle GPU 1 without preemption: %+v", plan)
+	}
+}
+
+func TestGPUHoldersUnloadedNativeStaysReserved(t *testing.T) {
+	// native-a is serving but has not loaded yet: only driver overhead used.
+	st := &status.NodeStatus{
+		GPU:      []status.GPUMetrics{{Index: 0, MemoryTotalMB: 24576, MemoryFreeMB: 24276}},
+		Services: []status.ServiceInfo{nativeRunning("native-a")},
+	}
+	inv := inventoryOf(st)
+	holders := gpuHoldersFrom(st, "", unmeasuredManifest(), inv)
+	if got, want := effectiveFreeMB(inv, holders, 0), 24276-(12000-300); got != want {
+		t.Fatalf("effective free = %d, want %d (holders %+v)", got, want, holders)
+	}
+}
+
+func TestGPUHoldersNativeVictimCreditMatchesItsRelease(t *testing.T) {
+	// Conservation: stopping native-a must free exactly what the planner
+	// credits for it, whether it is loaded or not.
+	for _, loaded := range []int{12000, 4000, 0} {
+		before := &status.NodeStatus{
+			GPU:      []status.GPUMetrics{{Index: 0, MemoryTotalMB: 24576, MemoryFreeMB: 24576 - 300 - loaded}},
+			Services: []status.ServiceInfo{nativeRunning("native-a")},
+		}
+		after := &status.NodeStatus{
+			GPU: []status.GPUMetrics{{Index: 0, MemoryTotalMB: 24576, MemoryFreeMB: 24576 - 300}},
+		}
+		m := unmeasuredManifest()
+		inv := inventoryOf(before)
+		holders := gpuHoldersFrom(before, "", m, inv)
+		credit := 0
+		for _, h := range holders {
+			if h.Name == "native-a" {
+				if !h.Preemptible {
+					t.Fatalf("single-GPU native-a must be preemptible: %+v", h)
+				}
+				credit += max(h.ReservedMB, h.VRAMMB)
+			}
+		}
+		invAfter := inventoryOf(after)
+		got := effectiveFreeMB(inv, holders, 0) + credit
+		want := effectiveFreeMB(invAfter, gpuHoldersFrom(after, "", m, invAfter), 0)
+		// The 300 MB of driver overhead is credited to the native too (it
+		// cannot be told apart), so the credit may exceed the release by at
+		// most that much, and only while the native has not fully loaded.
+		if over := got - want; over < 0 || over > 300 || (loaded == 12000 && over != 0) {
+			t.Fatalf("loaded %d: effective free + credit = %d, after stop = %d", loaded, got, want)
+		}
+	}
+}
+
+func TestGPUHoldersUnmeasuredNeverShareMemory(t *testing.T) {
+	// 8000 MB on the card is unaccounted for; native-a (12000) and native-b
+	// (6000) may claim at most that much between them.
+	st := &status.NodeStatus{
+		GPU:      []status.GPUMetrics{{Index: 0, MemoryTotalMB: 24576, MemoryFreeMB: 24576 - 8000}},
+		Services: []status.ServiceInfo{nativeRunning("native-a"), nativeRunning("native-b")},
+	}
+	inv := inventoryOf(st)
+	holders := gpuHoldersFrom(st, "", unmeasuredManifest(), inv)
+	claimed, pending := 0, 0
+	for _, h := range holders {
+		claimed += h.VRAMMB
+		pending += h.ReservedMB - h.VRAMMB
+	}
+	if claimed != 8000 || pending != 18000-8000 {
+		t.Fatalf("claimed %d pending %d, want 8000 and 10000 (holders %+v)", claimed, pending, holders)
+	}
+}
+
+func TestGPUHoldersMeasuredTenantIsNotCreditedToNative(t *testing.T) {
+	// The container holds 5000 MB (measured); native-a has not loaded. The
+	// container's memory must not count as native-a's.
+	container := running("container", 5000)
+	st := &status.NodeStatus{
+		GPU:      []status.GPUMetrics{{Index: 0, MemoryTotalMB: 24576, MemoryFreeMB: 24576 - 5300}},
+		Services: []status.ServiceInfo{container, nativeRunning("native-a")},
+	}
+	inv := inventoryOf(st)
+	for _, h := range gpuHoldersFrom(st, "", unmeasuredManifest(), inv) {
+		if h.Name == "native-a" && (h.VRAMMB != 300 || h.ReservedMB != 12000) {
+			t.Fatalf("native-a = %+v, want only the 300 MB unattributed credited", h)
+		}
+	}
+}
+
+func TestAddServingNativesReportsUncollectedNatives(t *testing.T) {
+	st := &status.NodeStatus{Services: []status.ServiceInfo{
+		{Name: "native-b", Status: status.ServiceStatusError},
+		{Name: "container", Status: status.ServiceStatusRunning},
+	}}
+	natives := []manifestService{{Name: "native-a", Type: "native"}, {Name: "native-b", Type: "native"}, {Name: "native-c", Type: "native"}}
+	serving := map[string]bool{"native-a": true, "native-b": true}
+	addServingNatives(st, natives, func(name string) bool { return serving[name] })
+	got := map[string]string{}
+	for _, s := range st.Services {
+		got[s.Name] = s.Status
+	}
+	want := map[string]string{
+		"native-a":  status.ServiceStatusRunning,
+		"native-b":  status.ServiceStatusRunning,
+		"container": status.ServiceStatusRunning,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("services = %v, want %v", got, want)
+	}
+}
+
+func TestGPUStartCrashStopsTargetBeforeRollback(t *testing.T) {
+	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
+	// Seen running, then gone twice (a crash), then back up: the restart
+	// policy brought the container back before abort looked.
+	calls := 0
+	h.serviceRunningFn = func(string) bool {
+		calls++
+		return calls == 1 || calls > 3
+	}
+	tx, err := h.beginGPUStart(testCtx(), mustService(t, h, "engine"), 0)
+	if err != nil || tx == nil {
+		t.Fatal(err)
+	}
+	var order []string
+	stop := h.stopServiceFn
+	h.stopServiceFn = func(name string) error {
+		order = append(order, "stop "+name)
+		if name == "engine" {
+			h.serviceRunningFn = func(string) bool { return false }
+		}
+		return stop(name)
+	}
+	err = (&GPUStart{tx: tx}).Finish(nil)
+	if err == nil || !strings.Contains(err.Error(), "exited within") {
+		t.Fatalf("want an early-exit failure, got %v", err)
+	}
+	if !reflect.DeepEqual(order, []string{"stop engine"}) || !reflect.DeepEqual(exec.started, []string{"voice"}) {
+		t.Fatalf("want engine stopped then voice restored, stops %v started %v", order, exec.started)
+	}
+	if h.gpuBackoffUntil("engine").IsZero() {
+		t.Fatal("a crashed preempting start must enter backoff")
+	}
+}
+
+func TestGPUStartCrashKeepsVictimsDownWhenTargetWillNotStop(t *testing.T) {
+	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
+	calls := 0
+	h.serviceRunningFn = func(string) bool { calls++; return calls == 1 }
+	tx, err := h.beginGPUStart(testCtx(), mustService(t, h, "engine"), 0)
+	if err != nil || tx == nil {
+		t.Fatal(err)
+	}
+	exec.failStop = map[string]bool{"engine": true}
+	if err := (&GPUStart{tx: tx}).Finish(nil); err == nil {
+		t.Fatal("want the early-exit failure")
+	}
+	if len(exec.started) != 0 || mustService(t, h, "voice").PreemptedBy != "engine" {
+		t.Fatalf("voice must stay down and tagged while engine cannot be stopped, started %v", exec.started)
+	}
+	if h.gpuBackoffUntil("engine").IsZero() {
+		t.Fatal("the failed start must still enter backoff")
+	}
+}
+
+func TestGPUStartConfirmCancelledIsNotACrash(t *testing.T) {
+	h, exec := arbitrationHandler(t, oneGPU(17000, running("voice", 6000)))
+	h.serviceRunningFn = func(string) bool { t.Fatal("a cancelled check must not probe"); return false }
+	cctx, cancel := context.WithCancel(context.Background())
+	var lines []string
+	ctx := JobContext{Ctx: cctx, LogFn: func(_ string, msg string) { lines = append(lines, msg) }}
+	tx, err := h.beginGPUStart(ctx, mustService(t, h, "engine"), 0)
+	if err != nil || tx == nil {
+		t.Fatal(err)
+	}
+	cancel()
+	start := h.gpuNow()
+	if err := (&GPUStart{tx: tx}).Finish(nil); err != nil {
+		t.Fatalf("a cancelled placement check must not fail the start: %v", err)
+	}
+	if waited := h.gpuNow().Sub(start); waited != 0 {
+		t.Fatalf("a cancelled check must return at once, waited %v", waited)
+	}
+	if len(exec.started) != 0 || !strings.Contains(strings.Join(lines, "\n"), "cancelled") {
+		t.Fatalf("want no rollback and a warning, started %v lines %v", exec.started, lines)
+	}
+}
+
+func TestRestorePreemptedActsOnCurrentManifest(t *testing.T) {
+	cases := []struct {
+		name        string
+		mutate      func(h *ServiceHandler) error
+		wantStarted []string
+		wantVoiceBy string
+	}{
+		{
+			name:        "operator stopped voice during the restore",
+			mutate:      func(h *ServiceHandler) error { return h.setDesiredStatusInManifestFile("voice", "stopped") },
+			wantStarted: []string{"image"},
+		},
+		{
+			name:        "another service preempted voice during the restore",
+			mutate:      func(h *ServiceHandler) error { return h.setPreemptedMarkersInManifestFile("voice", "ocr", "test") },
+			wantStarted: []string{"image"},
+			wantVoiceBy: "ocr",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, exec := arbitrationHandler(t, oneGPU(12000, running("voice", 6000), running("image", 5000)))
+			_, preempted, err := h.admitGPU(testCtx(), mustService(t, h, "engine"), 0)
+			if err != nil || len(preempted) != 2 {
+				t.Fatalf("engine must preempt voice and image: %v %v", preempted, err)
+			}
+			h.startServiceFn = func(name string) error {
+				if name == "image" {
+					if err := tc.mutate(h); err != nil {
+						return err
+					}
+				}
+				return exec.start(name)
+			}
+			restored, err := h.RestorePreempted(testCtx(), "engine")
+			if err != nil || !reflect.DeepEqual(restored, tc.wantStarted) || !reflect.DeepEqual(exec.started, tc.wantStarted) {
+				t.Fatalf("restored %v started %v err %v, want %v", restored, exec.started, err, tc.wantStarted)
+			}
+			if got := mustService(t, h, "voice").PreemptedBy; got != tc.wantVoiceBy {
+				t.Fatalf("voice preempted_by = %q, want %q", got, tc.wantVoiceBy)
+			}
+		})
 	}
 }

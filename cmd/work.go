@@ -3236,6 +3236,9 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			fmt.Println("   - Service startup interrupted by shutdown")
 			break
 		}
+		// An earlier start in this pass may have preempted this service:
+		// decide from the manifest on disk, not the snapshot.
+		manifest, service = refreshManifestService(configDir, manifest, service)
 
 		// Honor a durable "stopped" marker: a service a remote MODULE_SET set to
 		// stopped stays installed but must NOT be composed up on boot, or the stop

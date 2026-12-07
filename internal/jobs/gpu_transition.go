@@ -110,6 +110,10 @@ type gpuStartTx struct {
 	adm     gpuAdmissionResult
 	release func()
 	done    bool
+	// crashed is set when confirm saw the service exit after it started: a
+	// container under a restart policy may be back up by the time abort
+	// runs, so abort stops it instead of asking whether it is running.
+	crashed bool
 }
 
 // beginGPUStart takes the transition lock and runs admission for svc. A nil
@@ -143,7 +147,8 @@ func (h *ServiceHandler) beginGPUStart(ctx JobContext, svc manifestService, payl
 // before it serves) is reported, not failed: the probe cannot tell it from a
 // crash. A service that keeps running without VRAM on the chosen card is
 // reported loudly, not failed: engines that load weights lazily hold no VRAM
-// until the first request.
+// until the first request. A cancelled context ends the check early as
+// unconfirmed (a warning, not a failure): cancellation is not a crash.
 func (t *gpuStartTx) confirm() error {
 	if t == nil || t.done || t.adm.gpu < 0 || t.adm.needMB <= 0 {
 		return nil
@@ -152,11 +157,17 @@ func (t *gpuStartTx) confirm() error {
 	deadline := h.gpuNow().Add(gpuSettleWindow)
 	down, seen := 0, false
 	for {
+		if err := t.ctx.Context().Err(); err != nil {
+			t.ctx.Log("warning", "     - [gpu] WARNING: placement check for %s on GPU %d cancelled (%v); not confirmed",
+				t.svc.Name, t.adm.gpu, err)
+			return nil
+		}
 		if !h.serviceRunning(t.svc) {
 			if seen {
 				down++
 			}
 			if down >= 2 {
+				t.crashed = true
 				return fmt.Errorf("%s exited within %s of starting on GPU %d (crash or out of memory while loading?)",
 					t.svc.Name, gpuSettleWindow, t.adm.gpu)
 			}
@@ -174,6 +185,7 @@ func (t *gpuStartTx) confirm() error {
 		}
 		if !h.gpuNow().Before(deadline) {
 			if down > 0 {
+				t.crashed = true
 				return fmt.Errorf("%s is not running after start on GPU %d", t.svc.Name, t.adm.gpu)
 			}
 			if !seen {
@@ -232,22 +244,61 @@ func (t *gpuStartTx) commit() {
 // abort ends a start that did not succeed. When the service is not running,
 // the services admission stopped for it are restarted and the service enters
 // restart backoff, so a start that keeps failing cannot stop and restart
-// its victims on every reconcile pass.
+// its victims on every reconcile pass. A service the placement check saw
+// crash is stopped first (a restart policy may be bringing it back onto the
+// card); if that stop cannot be verified, its victims stay down rather than
+// start beside it. The cleanup runs even when the job's context was
+// cancelled.
 func (t *gpuStartTx) abort() {
 	if t == nil || t.done {
 		return
 	}
 	t.done = true
 	defer t.release()
-	if len(t.adm.preempted) == 0 || t.h.serviceRunning(t.svc) {
+	if len(t.adm.preempted) == 0 {
 		return
 	}
-	if err := t.h.RollbackPreemption(t.ctx, t.svc.Name, t.adm.preempted); err != nil {
+	ctx := t.ctx
+	ctx.Ctx = context.WithoutCancel(t.ctx.Context())
+	if t.crashed {
+		if err := t.h.stopFailedStart(ctx, t.svc); err != nil {
+			until := t.h.recordGPUBackoff(t.svc.Name)
+			t.ctx.Log("warning", "     - [gpu] could not stop %s after it failed on GPU %d: %v; %s stay down until it is stopped, and it will not preempt again before %s",
+				t.svc.Name, t.adm.gpu, err, strings.Join(t.adm.preempted, ", "), until.Format(time.RFC3339))
+			return
+		}
+		t.h.waitForServiceRelease(ctx, t.svc.Name)
+	} else if t.h.serviceRunning(t.svc) {
+		return
+	}
+	if err := t.h.RollbackPreemption(ctx, t.svc.Name, t.adm.preempted); err != nil {
 		t.ctx.Log("warning", "     - [gpu] %v", err)
 	}
 	until := t.h.recordGPUBackoff(t.svc.Name)
 	t.ctx.Log("warning", "     - [gpu] %s failed after preempting %s; it will not preempt again before %s",
 		t.svc.Name, strings.Join(t.adm.preempted, ", "), until.Format(time.RFC3339))
+}
+
+// stopFailedStart stops a service whose start failed the placement check
+// and verifies it is down. A container that crashed under a restart policy
+// shows as restarting, not running, so the regular stop would skip it:
+// compose down runs unconditionally first.
+func (h *ServiceHandler) stopFailedStart(ctx JobContext, svc manifestService) error {
+	if h.stopServiceFn != nil {
+		return h.stopServiceFn(svc.Name)
+	}
+	if h.resolveKind(svc) == "docker" {
+		if err := h.composeDown(svc); err != nil {
+			return err
+		}
+	}
+	if err := h.stopVictim(ctx, svc.Name); err != nil {
+		return err
+	}
+	if h.serviceRunning(svc) {
+		return fmt.Errorf("%s is still running after stop", svc.Name)
+	}
+	return nil
 }
 
 // GPUStart is an admitted start driven from outside the jobs package (boot,

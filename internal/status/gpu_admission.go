@@ -131,7 +131,10 @@ type GPUAdmission struct {
 //   - The request must fit together with the card's HeadroomMB.
 //   - Free memory is the card's reported free memory minus every running
 //     holder's unallocated reservation (ReservedMB - VRAMMB when positive),
-//     so a service that started but has not loaded yet still counts.
+//     so a service that started but has not loaded yet still counts. It may
+//     be negative (the card is over-committed) and is never clamped: a
+//     victim's credit, max(ReservedMB, VRAMMB), is exactly what its stop
+//     adds back to that signed figure.
 //   - A holder is eligible only when it is Preemptible AND its priority is
 //     strictly lower than req.Priority. Equal priority never preempts, so a
 //     preempted service restarted at its own priority cannot evict the
@@ -203,9 +206,10 @@ func PlanGPUAdmission(gpus []GPUInventory, holders []GPUHolder, req GPUAdmission
 				free -= h.ReservedMB - max(h.VRAMMB, 0)
 			}
 		}
-		if free < 0 {
-			free = 0
-		}
+		// Keep free signed: a card whose holders' unallocated reservations
+		// exceed its free memory is over-committed, and stopping a victim
+		// only pays back part of that deficit. Clamping here would credit
+		// the deficit twice.
 		freeOf[g.Index] = free
 		need := req.VRAMMB + max(g.HeadroomMB, 0)
 		opt := &option{gpu: g}
@@ -264,18 +268,18 @@ func PlanGPUAdmission(gpus []GPUInventory, holders []GPUHolder, req GPUAdmission
 	if best.shortfallMB == 0 {
 		plan := GPUAdmission{Fits: true, GPU: g.Index, Preempt: best.stop}
 		if len(best.stop) == 0 {
-			plan.Reason = fmt.Sprintf("%s fits on GPU %d: %d MB free >= %s", req.Name, g.Index, free, required)
+			plan.Reason = fmt.Sprintf("%s fits on GPU %d: %s >= %s", req.Name, g.Index, describeFreeMB(free), required)
 		} else {
-			plan.Reason = fmt.Sprintf("preempted by %s (priority %d) to free %d MB on GPU %d (%d MB free + %d MB reclaimed >= %s)",
-				req.Name, req.Priority, best.freedMB, g.Index, free, best.freedMB, required)
+			plan.Reason = fmt.Sprintf("preempted by %s (priority %d) to free %d MB on GPU %d (%s + %d MB reclaimed >= %s)",
+				req.Name, req.Priority, best.freedMB, g.Index, describeFreeMB(free), best.freedMB, required)
 		}
 		return plan
 	}
 
 	sort.Strings(best.blocked)
 	sort.Strings(best.blockedDesc)
-	reason := fmt.Sprintf("cannot start %s: needs %s on one GPU; best is GPU %d with %d MB free + %d MB reclaimable from lower-priority preemptible services; short by %d MB",
-		req.Name, required, g.Index, free, best.reclaimMB, best.shortfallMB)
+	reason := fmt.Sprintf("cannot start %s: needs %s on one GPU; best is GPU %d with %s + %d MB reclaimable from lower-priority preemptible services; short by %d MB",
+		req.Name, required, g.Index, describeFreeMB(free), best.reclaimMB, best.shortfallMB)
 	if len(best.blockedDesc) > 0 {
 		reason += "; held by " + strings.Join(best.blockedDesc, ", ")
 	}
@@ -285,6 +289,16 @@ func PlanGPUAdmission(gpus []GPUInventory, holders []GPUHolder, req GPUAdmission
 		Blocked:     best.blocked,
 		Reason:      reason,
 	}
+}
+
+// describeFreeMB renders a card's effective free memory (reported free minus
+// unallocated reservations) for plan reasons. A negative value is shown as
+// an over-commitment rather than as a negative amount of free memory.
+func describeFreeMB(free int) string {
+	if free < 0 {
+		return fmt.Sprintf("0 MB free (over-committed by %d MB of reservations not yet loaded)", -free)
+	}
+	return fmt.Sprintf("%d MB free", free)
 }
 
 // GPUServiceState is one service's GPU arbitration state, as reported on the

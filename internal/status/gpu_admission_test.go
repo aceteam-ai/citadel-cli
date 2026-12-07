@@ -3,6 +3,7 @@ package status
 import (
 	"context"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -278,5 +279,64 @@ func TestGPUArbitrationWithUsageFindsModuleContainers(t *testing.T) {
 	}
 	if len(services) != 1 {
 		t.Fatalf("the services list must not grow, got %d", len(services))
+	}
+}
+
+func TestPlanGPUAdmission_OverCommittedCardStaysSigned(t *testing.T) {
+	noHeadroom := func(free int) []GPUInventory {
+		return []GPUInventory{{Index: 0, TotalMB: 24576, FreeMB: free}}
+	}
+	cases := []struct {
+		name      string
+		holders   []GPUHolder
+		req       GPUAdmissionRequest
+		fits      bool
+		preempt   []string
+		shortfall int
+	}{
+		{
+			// A higher-priority engine is still loading 20000 MB: stopping
+			// voice (4000 MB) cannot cover the 18000 MB deficit.
+			name: "loading higher-priority holder",
+			holders: []GPUHolder{
+				{Name: "engine", GPU: 0, VRAMMB: 0, ReservedMB: 20000, Priority: 10, Preemptible: true},
+				{Name: "voice", GPU: 0, VRAMMB: 4000, Priority: 0, Preemptible: true},
+			},
+			req:       GPUAdmissionRequest{Name: "ocr", VRAMMB: 3000, Priority: 5},
+			shortfall: 17000,
+		},
+		{
+			// Stopping a partly loaded victim frees what it holds plus its
+			// pending reservation: 2000 - 14000 + 15000 = 3000 MB.
+			name: "partly loaded victim, too small",
+			holders: []GPUHolder{
+				{Name: "voice", GPU: 0, VRAMMB: 1000, ReservedMB: 15000, Priority: 0, Preemptible: true},
+			},
+			req:       GPUAdmissionRequest{Name: "ocr", VRAMMB: 10000, Priority: 5},
+			shortfall: 7000,
+		},
+		{
+			name: "partly loaded victim, enough",
+			holders: []GPUHolder{
+				{Name: "voice", GPU: 0, VRAMMB: 1000, ReservedMB: 15000, Priority: 0, Preemptible: true},
+			},
+			req:     GPUAdmissionRequest{Name: "ocr", VRAMMB: 3000, Priority: 5},
+			fits:    true,
+			preempt: []string{"voice"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := PlanGPUAdmission(noHeadroom(2000), tc.holders, tc.req)
+			if plan.Fits != tc.fits || plan.ShortfallMB != tc.shortfall || !reflect.DeepEqual(plan.Preempt, tc.preempt) {
+				t.Fatalf("plan = %+v, want fits=%v preempt=%v shortfall=%d", plan, tc.fits, tc.preempt, tc.shortfall)
+			}
+			if regexp.MustCompile(`-\d+ MB`).MatchString(plan.Reason) {
+				t.Fatalf("reason must not print a negative free amount: %q", plan.Reason)
+			}
+			if !tc.fits && !strings.Contains(plan.Reason, "over-committed by") {
+				t.Fatalf("reason must explain the over-commitment: %q", plan.Reason)
+			}
+		})
 	}
 }

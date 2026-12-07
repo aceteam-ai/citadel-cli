@@ -135,6 +135,27 @@ func servicePreemptionHeld(manifest *CitadelManifest, s Service) (string, bool) 
 	return "", false
 }
 
+// refreshManifestService re-reads the manifest in configDir and returns it
+// with service's current entry. Loops that start services one by one use it
+// so a service an earlier start in the same pass preempted (or an operator
+// stopped meanwhile) is judged by its current markers. On a read error, or
+// when the service is gone from the manifest, the inputs are returned as-is.
+func refreshManifestService(configDir string, manifest *CitadelManifest, service Service) (*CitadelManifest, Service) {
+	if configDir == "" {
+		return manifest, service
+	}
+	fresh, err := readManifestAt(configDir)
+	if err != nil {
+		return manifest, service
+	}
+	for _, s := range fresh.Services {
+		if s.Name == service.Name {
+			return fresh, s
+		}
+	}
+	return manifest, service
+}
+
 // serviceStartDisabled reports whether a service is marked "stopped" and must be
 // SKIPPED by the boot-time service-start paths (runAllServices in cmd/run.go and
 // startManagedServices in cmd/work.go). This is the single predicate both boot

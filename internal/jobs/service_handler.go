@@ -852,6 +852,39 @@ var (
 	stopNativeServiceFn      = services.StopNativeService
 )
 
+// errComposePath wraps a compose path that could not be resolved, so
+// serviceStop can keep returning it as a hard error.
+var errComposePath = errors.New("resolve compose path")
+
+// composeDown runs `compose down` for svc's compose file. It does not check
+// whether the container is running first, so it also removes a container
+// that is restarting under its restart policy.
+func (h *ServiceHandler) composeDown(svc manifestService) error {
+	composePath, pathErr := h.resolveComposePath(svc)
+	if pathErr != nil {
+		return fmt.Errorf("%w: %w", errComposePath, pathErr)
+	}
+	rt := catalog.SelectContainerRuntime()
+	// The sibling env is passed on down too (mirrors composeFileArgs) so a
+	// compose file whose interpolation hard-requires a config var still
+	// resolves; a no-op when no <name>.env exists. Args carry no leading
+	// "compose": rt.ComposeCommand supplies the front-end prefix.
+	downArgs := []string{"-f", composePath}
+	downArgs = append(downArgs, compose.EnvFileArgs(composePath)...)
+	downArgs = append(downArgs, "down")
+	cmd := rt.ComposeCommand(downArgs...)
+	cmd.Env = h.composeEnv()
+	var err error
+	if out, cmdErr := cmd.CombinedOutput(); cmdErr != nil {
+		err = fmt.Errorf("docker compose down failed: %s", strings.TrimSpace(string(out)))
+	}
+	// Transitional (#528): also remove containers a pre-fix start left under
+	// the legacy "citadel-<name>" compose project, which the no-`-p` down
+	// above cannot see (that mismatch was the silent stop no-op of #528).
+	compose.RemoveLegacyProjectContainers(rt.EngineBin, svc.Name)
+	return err
+}
+
 func (h *ServiceHandler) serviceStop(ctx JobContext, svc manifestService) ([]byte, error) {
 	kind := h.resolveKind(svc)
 	var err error
@@ -903,28 +936,10 @@ func (h *ServiceHandler) serviceStop(ctx JobContext, svc manifestService) ([]byt
 				Action: "stop", Message: svc.Name + " is not running",
 			})
 		}
-		composePath, pathErr := h.resolveComposePath(svc)
-		if pathErr != nil {
-			return nil, pathErr
+		err = h.composeDown(svc)
+		if errors.Is(err, errComposePath) {
+			return nil, errors.Unwrap(err)
 		}
-		rt := catalog.SelectContainerRuntime()
-		// The sibling env is passed on down too (mirrors composeFileArgs) so a
-		// compose file whose interpolation hard-requires a config var still
-		// resolves; a no-op when no <name>.env exists. Args carry no leading
-		// "compose": rt.ComposeCommand supplies the front-end prefix.
-		downArgs := []string{"-f", composePath}
-		downArgs = append(downArgs, compose.EnvFileArgs(composePath)...)
-		downArgs = append(downArgs, "down")
-		cmd := rt.ComposeCommand(downArgs...)
-		cmd.Env = h.composeEnv()
-		out, cmdErr := cmd.CombinedOutput()
-		if cmdErr != nil {
-			err = fmt.Errorf("docker compose down failed: %s", strings.TrimSpace(string(out)))
-		}
-		// Transitional (#528): also remove containers a pre-fix start left under
-		// the legacy "citadel-<name>" compose project, which the no-`-p` down
-		// above cannot see (that mismatch was the silent stop no-op of #528).
-		compose.RemoveLegacyProjectContainers(rt.EngineBin, svc.Name)
 	}
 
 	if err != nil {

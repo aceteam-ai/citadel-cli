@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/services"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"gopkg.in/yaml.v3"
 )
@@ -100,6 +101,18 @@ func gpuInventoryFrom(gpus []status.GPUMetrics) []status.GPUInventory {
 // needs that memory back. On a multi-GPU node, a running service with an
 // unknown placement has its unallocated reservation charged to every GPU,
 // as a holder that cannot be preempted there.
+//
+// Some running services have no measurable VRAM: a native engine (the
+// footprint only follows container processes) or a container whose
+// footprint did not resolve. Their memory, if loaded, is already out of the
+// cards' free memory, so charging their full declaration again would count
+// it twice. Instead they are credited with the cards' unattributed memory
+// (used memory no measured service or app accounts for), handed out in name
+// order so two of them never claim the same megabytes, and only the rest of
+// each declaration is charged as pending. Unattributed memory also holds
+// driver overhead and any process citadel does not manage, so this can only
+// under-charge a pending load (the headroom absorbs driver overhead); it
+// never charges memory that is already in use.
 func gpuHoldersFrom(st *status.NodeStatus, exclude string, manifest *serviceManifest, inventory []status.GPUInventory) []status.GPUHolder {
 	specs := make(map[string]*status.GPURequirement, len(manifest.Services))
 	declaredMB := make(map[string]int, len(manifest.Services))
@@ -114,7 +127,10 @@ func gpuHoldersFrom(st *status.NodeStatus, exclude string, manifest *serviceMani
 		}
 	}
 	pinned := manifest.pinnedSet()
+	measured := func(fp *status.ServiceFootprint) bool { return fp != nil && fp.HasGPU }
+	unattributed := unattributedVRAMMB(st, inventory)
 	var out []status.GPUHolder
+	var unmeasured []*status.ServiceInfo
 	for i := range st.Services {
 		s := &st.Services[i]
 		if s.Name == exclude || s.Status != status.ServiceStatusRunning {
@@ -122,16 +138,19 @@ func gpuHoldersFrom(st *status.NodeStatus, exclude string, manifest *serviceMani
 		}
 		spec := specs[s.Name]
 		declared := max(declaredMB[s.Name], 0)
-		if s.Footprint == nil && declared == 0 {
+		if !measured(s.Footprint) {
+			if declared > 0 {
+				unmeasured = append(unmeasured, s)
+			}
 			continue
 		}
 		base := status.GPUHolder{
 			Name:        s.Name,
 			Priority:    spec.PriorityOrDefault(),
 			Preemptible: inManifest[s.Name] && spec.IsPreemptible() && !pinned[s.Name],
-			Idle:        s.Footprint == nil || !status.FootprintActive(s.Footprint),
+			Idle:        !status.FootprintActive(s.Footprint),
 		}
-		if s.Footprint != nil && len(s.Footprint.VRAMMBByGPU) > 0 {
+		if len(s.Footprint.VRAMMBByGPU) > 0 {
 			// Charge any unallocated remainder of the declaration to the GPU
 			// the service uses most.
 			live, top := 0, -1
@@ -151,26 +170,25 @@ func gpuHoldersFrom(st *status.NodeStatus, exclude string, manifest *serviceMani
 			}
 			continue
 		}
-		live := 0
-		if s.Footprint != nil {
-			live = int(s.Footprint.VRAMBytes / mib)
-		}
+		live := int(s.Footprint.VRAMBytes / mib)
 		if live <= 0 && declared == 0 {
 			continue
 		}
-		if len(inventory) == 1 {
-			h := base
-			h.GPU, h.VRAMMB, h.ReservedMB = inventory[0].Index, live, declared
-			out = append(out, h)
-			continue
+		out = appendUnplacedHolder(out, base, inventory, live, declared)
+	}
+	sort.SliceStable(unmeasured, func(i, j int) bool { return unmeasured[i].Name < unmeasured[j].Name })
+	for _, s := range unmeasured {
+		spec := specs[s.Name]
+		declared := max(declaredMB[s.Name], 0)
+		loaded := min(declared, unattributed)
+		unattributed -= loaded
+		base := status.GPUHolder{
+			Name:        s.Name,
+			Priority:    spec.PriorityOrDefault(),
+			Preemptible: inManifest[s.Name] && spec.IsPreemptible() && !pinned[s.Name],
+			Idle:        true,
 		}
-		if pending := declared - live; pending > 0 {
-			for _, g := range inventory {
-				h := base
-				h.GPU, h.VRAMMB, h.ReservedMB, h.Preemptible = g.Index, 0, pending, false
-				out = append(out, h)
-			}
-		}
+		out = appendUnplacedHolder(out, base, inventory, loaded, declared)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {
@@ -179,6 +197,46 @@ func gpuHoldersFrom(st *status.NodeStatus, exclude string, manifest *serviceMani
 		return out[i].GPU < out[j].GPU
 	})
 	return out
+}
+
+// appendUnplacedHolder adds a holder whose VRAM has no per-GPU split: on a
+// single-GPU node it sits on that card holding live MB with its declared
+// reservation; on a multi-GPU node only its pending part (declared - live) is
+// charged, to every card, and it cannot be preempted there.
+func appendUnplacedHolder(out []status.GPUHolder, base status.GPUHolder, inventory []status.GPUInventory, live, declared int) []status.GPUHolder {
+	if len(inventory) == 1 {
+		h := base
+		h.GPU, h.VRAMMB, h.ReservedMB = inventory[0].Index, live, declared
+		return append(out, h)
+	}
+	if pending := declared - live; pending > 0 {
+		for _, g := range inventory {
+			h := base
+			h.GPU, h.VRAMMB, h.ReservedMB, h.Preemptible = g.Index, 0, pending, false
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// unattributedVRAMMB is the memory in use on the inventory's cards that no
+// measured service or app footprint accounts for. Never negative.
+func unattributedVRAMMB(st *status.NodeStatus, inventory []status.GPUInventory) int {
+	used := 0
+	for _, g := range inventory {
+		used += max(g.TotalMB-g.FreeMB, 0)
+	}
+	for _, s := range st.Services {
+		if s.Footprint != nil && s.Footprint.HasGPU {
+			used -= int(s.Footprint.VRAMBytes / mib)
+		}
+	}
+	for _, a := range st.Apps {
+		if a.Footprint != nil && a.Footprint.HasGPU {
+			used -= int(a.Footprint.VRAMBytes / mib)
+		}
+	}
+	return max(used, 0)
 }
 
 // gpuAdmissionResult is admitGPUDetailed's outcome.
@@ -442,7 +500,11 @@ func (h *ServiceHandler) collectNodeStatusForAdmission(manifest *serviceManifest
 		manifest = loaded
 	}
 	var configs []status.ServiceConfig
+	var natives []manifestService
 	for _, s := range manifest.Services {
+		if s.GPU != nil && h.resolveKind(s) == "native" {
+			natives = append(natives, s)
+		}
 		if s.ComposeFile == "" {
 			continue
 		}
@@ -452,7 +514,46 @@ func (h *ServiceHandler) collectNodeStatusForAdmission(manifest *serviceManifest
 		}
 		configs = append(configs, status.ServiceConfig{Name: s.Name, Type: s.Type, ComposeFile: path})
 	}
-	return status.NewCollector(status.CollectorConfig{ConfigDir: h.ConfigDir, Services: configs}).Collect()
+	st, err := status.NewCollector(status.CollectorConfig{ConfigDir: h.ConfigDir, Services: configs}).Collect()
+	if err != nil {
+		return st, err
+	}
+	serving := h.nativeServiceServingFn
+	if serving == nil {
+		serving = services.IsNativeServiceServing
+	}
+	addServingNatives(st, natives, serving)
+	return st, nil
+}
+
+// addServingNatives reports each native service with a gpu block that serves
+// but that the collector did not report running: one without a compose file
+// is not in the manifest-driven list at all, and one whose compose status
+// errored would otherwise hide. Such a service has no footprint (it is not a
+// container); gpuHoldersFrom accounts for its VRAM from the cards' usage.
+func addServingNatives(st *status.NodeStatus, natives []manifestService, serving func(string) bool) {
+	at := make(map[string]int, len(st.Services))
+	for i, s := range st.Services {
+		at[s.Name] = i
+	}
+	for _, svc := range natives {
+		i, seen := at[svc.Name]
+		if seen && st.Services[i].Status == status.ServiceStatusRunning {
+			continue
+		}
+		if !serving(svc.Name) {
+			continue
+		}
+		if seen {
+			st.Services[i].Status = status.ServiceStatusRunning
+			continue
+		}
+		at[svc.Name] = len(st.Services)
+		st.Services = append(st.Services, status.ServiceInfo{
+			Name: svc.Name, Type: svc.Type, Port: svc.Port,
+			Status: status.ServiceStatusRunning, Health: status.HealthStatusOK,
+		})
+	}
 }
 
 // ClearPreemption removes name's preemption markers after it started
@@ -504,9 +605,16 @@ func (h *ServiceHandler) RestorePreempted(ctx JobContext, releasedBy string) ([]
 	}
 	var restored []string
 	var errs []string
-	for _, s := range victims {
+	for _, v := range victims {
+		// The waits above and earlier restores take time: act on the
+		// victim's current entry, not the snapshot. One an operator removed,
+		// or another service has preempted since, is no longer ours.
+		s, ok := h.currentPreemptedBy(v.Name, releasedBy)
+		if !ok {
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(s.DesiredStatus), "stopped") {
-			if err := h.setPreemptedMarkersInManifestFile(s.Name, "", ""); err != nil {
+			if err := h.clearPreemptionIfBy(s.Name, releasedBy); err != nil {
 				errs = append(errs, fmt.Sprintf("%s: clear preemption marker: %v", s.Name, err))
 			}
 			ctx.Log("info", "     - [gpu] %s stays stopped (operator stop); preemption by %s cleared", s.Name, releasedBy)
@@ -517,7 +625,7 @@ func (h *ServiceHandler) RestorePreempted(ctx JobContext, releasedBy string) ([]
 			ctx.Log("warning", "     - [gpu] could not restore %s after %s stopped: %v", s.Name, releasedBy, err)
 			continue
 		}
-		if err := h.setPreemptedMarkersInManifestFile(s.Name, "", ""); err != nil {
+		if err := h.clearPreemptionIfBy(s.Name, releasedBy); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: restored but could not clear preemption marker: %v", s.Name, err))
 			continue
 		}
@@ -528,6 +636,30 @@ func (h *ServiceHandler) RestorePreempted(ctx JobContext, releasedBy string) ([]
 		return restored, fmt.Errorf("restore services preempted by %s: %s", releasedBy, strings.Join(errs, "; "))
 	}
 	return restored, nil
+}
+
+// currentPreemptedBy re-reads name from the manifest and returns it only
+// while it is still marked preempted by by.
+func (h *ServiceHandler) currentPreemptedBy(name, by string) (manifestService, bool) {
+	manifest, err := h.loadManifest()
+	if err != nil {
+		return manifestService{}, false
+	}
+	svc, ok := h.findService(manifest, name)
+	if !ok || strings.TrimSpace(svc.PreemptedBy) != by {
+		return manifestService{}, false
+	}
+	return svc, true
+}
+
+// clearPreemptionIfBy clears name's preemption markers only while they still
+// name by, so a restore never erases a newer preemption by another service.
+// A marker already cleared (the restored start's own commit) is left alone.
+func (h *ServiceHandler) clearPreemptionIfBy(name, by string) error {
+	if _, ok := h.currentPreemptedBy(name, by); !ok {
+		return nil
+	}
+	return h.setPreemptedMarkersInManifestFile(name, "", "")
 }
 
 // restoreWhenReleased restores name, retrying for up to gpuReleaseWait a GPU

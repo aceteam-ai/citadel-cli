@@ -976,6 +976,18 @@ func composeWorkspaceEnv() []string {
 	return []string{"CITADEL_WORKSPACE=" + filepath.Join(home, "citadel-node", "workspace")}
 }
 
+// composeStatusEnv is the environment for the collector's `compose ps`. It
+// mirrors the cmd compose env: `compose ps` interpolates the file, so a
+// workspace-bind compose (transcribe's :? guard, meeting's :- default) needs
+// CITADEL_WORKSPACE (#1783), and every embedded or catalog compose that
+// publishes `${CITADEL_*_HOST_PORT}` needs the citadel host-port vars, or
+// compose rejects the empty host port and the running service reads as an
+// error with no footprint.
+func composeStatusEnv() []string {
+	env := append(os.Environ(), composeWorkspaceEnv()...)
+	return append(env, services.HostPortEnv()...)
+}
+
 // getDockerComposeStatus checks if a manifest-declared service is running.
 //
 // The `ps` output is PROJECT-wide, not file-wide: citadel passes no `-p` (#528)
@@ -986,11 +998,10 @@ func composeWorkspaceEnv() []string {
 // file declares, then falls back to a native-serving probe so a non-container
 // service (ollama under systemd) is not misreported as stopped instead.
 //
-// Note this path is currently unreachable in production: every collector is
-// constructed with Services: nil, so the heartbeat reports engines through
-// collectManagedEngineStatus (which has always done the narrow check) rather
-// than through here. Fixed as the same defect regardless, so passing Services
-// later does not silently reintroduce it.
+// The heartbeat collector is constructed with Services: nil and reports
+// engines through collectManagedEngineStatus (which has always done the
+// narrow check). GPU admission's collector (jobs collectNodeStatusForAdmission)
+// passes the manifest services, so this path runs on every admitted start.
 func (c *Collector) getDockerComposeStatus(composeFile, serviceName string) string {
 	// Pass the install-time config env (<name>.env) explicitly: compose
 	// interpolates the file even for `ps`, so a ${VAR:?...}-guarded service
@@ -1000,10 +1011,7 @@ func (c *Collector) getDockerComposeStatus(composeFile, serviceName string) stri
 	args := append([]string{"-f", composeFile}, compose.EnvFileArgs(composeFile)...)
 	args = append(args, "ps", "--format", "json")
 	cmd := catalog.SelectContainerRuntime().ComposeCommand(args...)
-	// `compose ps` interpolates the file, so a workspace-bind compose
-	// (transcribe's :? guard, meeting's :- default) needs CITADEL_WORKSPACE just
-	// like every other citadel compose path (#1783).
-	cmd.Env = append(os.Environ(), composeWorkspaceEnv()...)
+	cmd.Env = composeStatusEnv()
 	output, err := cmd.Output()
 	if err != nil {
 		return ServiceStatusError

@@ -155,3 +155,31 @@ func TestModuleStartOfHeldVictimDoesNothing(t *testing.T) {
 		t.Fatalf("held victim start rewrote citadel.yaml: %v", err)
 	}
 }
+
+func TestBeginGPUStartRereadsServiceFromConfigDir(t *testing.T) {
+	// An earlier start in the same pass tagged voice; the caller still holds
+	// the untagged snapshot. The engine is operator-stopped, so no runtime
+	// probe runs and the marker is stale: admission must still see it.
+	configDir := writeManifestWithServices(t, []Service{
+		{Name: "engine", Type: "docker", ComposeFile: filepath.Join("services", "engine.yml"), DesiredStatus: "stopped"},
+		{Name: "voice", Type: "docker", ComposeFile: filepath.Join("services", "voice.yml"), PreemptedBy: "engine", PreemptReason: "test"},
+	})
+	gs, err := beginGPUStart(configDir, "voice", Service{Name: "voice"}, true)
+	if err != nil || gs == nil {
+		t.Fatalf("a stale snapshot must not skip admission: gs=%v err=%v", gs, err)
+	}
+}
+
+func TestRefreshManifestServiceReadsDisk(t *testing.T) {
+	configDir := writeManifestWithServices(t, []Service{
+		{Name: "voice", Type: "docker", ComposeFile: filepath.Join("services", "voice.yml"), PreemptedBy: "engine"},
+	})
+	stale := &CitadelManifest{Services: []Service{{Name: "voice"}}}
+	m, svc := refreshManifestService(configDir, stale, stale.Services[0])
+	if svc.PreemptedBy != "engine" || m == stale {
+		t.Fatalf("want the on-disk entry, got %+v", svc)
+	}
+	if m2, svc2 := refreshManifestService(configDir, stale, Service{Name: "gone"}); m2 != stale || svc2.Name != "gone" {
+		t.Fatal("a service missing on disk must keep the caller's snapshot")
+	}
+}
