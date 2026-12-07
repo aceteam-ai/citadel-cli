@@ -23,9 +23,9 @@ var composePortConflictHintFn = composePortConflictHint
 // the SERVICE_START handler reports, appending the #1782 port-owner hint when the
 // failure is a host-port collision. The hint is advisory: it never replaces the
 // engine's own error text.
-func serviceStartComposeFailure(engineBin, output, configDir string) error {
+func serviceStartComposeFailure(engineBin, output, configDir string, published ...catalog.PortSpec) error {
 	err := fmt.Errorf("docker compose up failed: %s", strings.TrimSpace(output))
-	if hint := composePortConflictHintFn(engineBin, output, configDir); hint != "" {
+	if hint := composePortConflictHintFn(engineBin, output, configDir, published); hint != "" {
 		return fmt.Errorf("%w\n%s", err, hint)
 	}
 	return err
@@ -35,8 +35,10 @@ func serviceStartComposeFailure(engineBin, output, configDir string) error {
 // output, or "" when the output is not a host-port collision (or no owning
 // container can be identified). configDir is the node config dir containing
 // citadel.yaml; its services/ subdir is where the managed compose files live.
-func composePortConflictHint(engineBin, output, configDir string) string {
-	specs := catalog.HostPortSpecsInComposeError(output)
+// published is what the failing compose publishes: Docker's "Bind for" text names
+// no protocol, so it is what tells a UDP conflict from a TCP one.
+func composePortConflictHint(engineBin, output, configDir string, published []catalog.PortSpec) string {
+	specs := catalog.HostPortSpecsInComposeErrorFor(output, published)
 	if len(specs) == 0 {
 		return ""
 	}

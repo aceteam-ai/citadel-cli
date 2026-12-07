@@ -398,7 +398,7 @@ var bindHostPortRe = regexp.MustCompile(`(?i)(?:` +
 	`listen tcp4 |listen tcp6 |listen tcp |` +
 	`listen udp4 |listen udp6 |listen udp |` +
 	`exposing port TCP |exposing port UDP ` +
-	`)(?:\[[0-9A-Fa-f:.%a-zA-Z]*\]|::|[0-9A-Za-z_.%-]+):([0-9]{1,5})(?:-([0-9]{1,5}))?(?:[:/\s]|$)`)
+	`)(?:\[[0-9A-Fa-f:.%a-zA-Z]*\]|::|[0-9A-Za-z_.%-]+|):([0-9]{1,5})(?:-([0-9]{1,5}))?(?:[:/\s]|$)`)
 
 // HostPortsInComposeError extracts the host ports from a compose/engine error
 // that reports a host-port bind failure. It returns nil for any other error, so
@@ -445,18 +445,46 @@ var bindHostPortSpecRe = regexp.MustCompile(`(?i)(` +
 	`listen tcp4 |listen tcp6 |listen tcp |` +
 	`listen udp4 |listen udp6 |listen udp |` +
 	`exposing port TCP |exposing port UDP ` +
-	`)(?:\[[0-9A-Fa-f:.%a-zA-Z]*\]|::|[0-9A-Za-z_.%-]+):([0-9]{1,5})(?:-([0-9]{1,5}))?(?:[:/\s]|$)`)
+	`)(?:\[[0-9A-Fa-f:.%a-zA-Z]*\]|::|[0-9A-Za-z_.%-]+|):([0-9]{1,5})(?:-([0-9]{1,5}))?(?:[:/\s]|$)`)
 
 // HostPortSpecsInComposeError is HostPortsInComposeError with the transport
 // protocol kept, so a holder publishing the port on the other protocol is not
-// blamed for the conflict.
+// blamed for the conflict. A bind failure that names no protocol is reported as
+// TCP; HostPortSpecsInComposeErrorFor resolves it from what the starting module
+// publishes.
 func HostPortSpecsInComposeError(text string) []PortSpec {
+	return HostPortSpecsInComposeErrorFor(text, nil)
+}
+
+// HostPortSpecsInComposeErrorFor is HostPortSpecsInComposeError for a caller
+// that knows what the failing compose publishes (ComposePublishedSpecs).
+//
+// Docker's "Bind for <ip>:<port> failed: port is already allocated" is raised by
+// the per-protocol port allocator but its text carries no protocol, so a UDP
+// collision reads exactly like a TCP one (see the sources cited in
+// portowner_test.go). For such a failure the protocol comes from published: a
+// port the module publishes only on UDP is a UDP conflict, one it publishes on
+// both is reported on both, and with no evidence the failure stays TCP, as it
+// always has. A failure whose text names its protocol is never overridden.
+func HostPortSpecsInComposeErrorFor(text string, published []PortSpec) []PortSpec {
 	lower := strings.ToLower(text)
 	if !strings.Contains(lower, "address already in use") && !strings.Contains(lower, "already allocated") {
 		return nil
 	}
+	pubProtos := map[int][]string{}
+	for _, p := range published {
+		n := normalizePortSpec(p)
+		pubProtos[n.Port] = append(pubProtos[n.Port], n.Proto)
+	}
 	seen := map[PortSpec]bool{}
 	var specs []PortSpec
+	add := func(port int, proto string) {
+		spec := PortSpec{Port: port, Proto: proto}
+		if port > 0 && !seen[spec] {
+			seen[spec] = true
+			specs = append(specs, spec)
+		}
+	}
 	for _, m := range bindHostPortSpecRe.FindAllStringSubmatchIndex(text, -1) {
 		lo, err := strconv.Atoi(text[m[4]:m[5]])
 		if err != nil {
@@ -473,11 +501,17 @@ func HostPortSpecsInComposeError(text string) []PortSpec {
 		}
 		proto := bindSpecProto(text[m[2]:m[3]], text[m[3]:])
 		for p := lo; p <= hi && p <= 65535; p++ {
-			spec := PortSpec{Port: p, Proto: proto}
-			if p > 0 && !seen[spec] {
-				seen[spec] = true
-				specs = append(specs, spec)
+			if proto != "" {
+				add(p, proto)
+				continue
 			}
+			if protos := pubProtos[p]; len(protos) > 0 {
+				for _, pp := range protos {
+					add(p, pp)
+				}
+				continue
+			}
+			add(p, "tcp")
 		}
 	}
 	sort.Slice(specs, func(i, j int) bool {
@@ -490,22 +524,30 @@ func HostPortSpecsInComposeError(text string) []PortSpec {
 }
 
 // bindSpecProto decides a bind failure's transport from its phrase and the bind
-// spec that starts at the matched host. UDP is explicit in the phrase ("listen
-// udp", "exposing port UDP") or in a /udp suffix of the spec, including the
-// container-side "HOST:PORT:CONTAINER:PORT/udp" form. Everything else is TCP.
+// spec that starts at the matched host. A protocol is explicit in the phrase
+// ("listen udp", "listen tcp4", "exposing port UDP") or in a /udp or /tcp suffix
+// of the spec, including the container-side "HOST:PORT:CONTAINER:PORT/udp"
+// form. It returns "" when the text names none, as Docker's "Bind for" does.
 func bindSpecProto(phrase, specRest string) string {
-	if strings.Contains(strings.ToLower(phrase), "udp") {
+	lp := strings.ToLower(phrase)
+	if strings.Contains(lp, "udp") {
 		return "udp"
+	}
+	if strings.Contains(lp, "tcp") {
+		return "tcp"
 	}
 	spec := specRest
 	if i := strings.IndexAny(spec, " \t\r\n"); i >= 0 {
 		spec = spec[:i]
 	}
-	spec = strings.TrimRight(spec, ":/")
-	if strings.HasSuffix(strings.ToLower(spec), "/udp") {
+	spec = strings.ToLower(strings.TrimRight(spec, ":/"))
+	switch {
+	case strings.HasSuffix(spec, "/udp"):
 		return "udp"
+	case strings.HasSuffix(spec, "/tcp"):
+		return "tcp"
 	}
-	return "tcp"
+	return ""
 }
 
 // listContainerPublications queries the resolved runtime for the RUNNING

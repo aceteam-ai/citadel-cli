@@ -147,9 +147,9 @@ func InstallFromManifest(manifest *ServiceManifest, composeSrcPath, servicesDir 
 
 	// 4. Check port conflicts.
 	var conflicts []PortSpec
-	for _, p := range manifest.Ports {
-		if CheckPortConflict(p.Host) {
-			conflicts = append(conflicts, PortSpec{Port: p.Host, Proto: portMappingProto(p.Protocol)})
+	for _, spec := range portsToCheck(manifest, composeSrcPath) {
+		if CheckPortConflictProto(spec.Port, spec.Proto) {
+			conflicts = append(conflicts, spec)
 		}
 	}
 	if len(conflicts) > 0 {
@@ -523,4 +523,34 @@ func portMappingProto(proto string) string {
 		return "udp"
 	}
 	return "tcp"
+}
+
+// portsToCheck lists the host ports a module needs free, each with its protocol:
+// the manifest's declared mappings (TCP unless the mapping says udp), plus any
+// UDP host port the module's compose publishes ("<port>:<port>/udp") that the
+// manifest does not declare. Compose TCP publishes are deliberately not added:
+// the pre-start check has only ever covered the manifest's TCP mappings. A
+// compose that cannot be read adds nothing here; the safety scan that follows
+// reports the read failure.
+func portsToCheck(manifest *ServiceManifest, composeSrcPath string) []PortSpec {
+	seen := map[PortSpec]bool{}
+	var specs []PortSpec
+	for _, p := range manifest.Ports {
+		spec := PortSpec{Port: p.Host, Proto: portMappingProto(p.Protocol)}
+		if !seen[spec] {
+			seen[spec] = true
+			specs = append(specs, spec)
+		}
+	}
+	data, err := os.ReadFile(composeSrcPath)
+	if err != nil {
+		return specs
+	}
+	for _, spec := range ComposePublishedSpecs(string(data)) {
+		if spec.Proto == "udp" && !seen[spec] {
+			seen[spec] = true
+			specs = append(specs, spec)
+		}
+	}
+	return specs
 }
