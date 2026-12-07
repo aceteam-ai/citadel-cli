@@ -17,39 +17,77 @@ func NewDBReader(id string, db *OpencodeDB) (*Reader, error) {
 	if !opencodeSessionID.MatchString(id) || db == nil {
 		return nil, ErrRefused
 	}
-	return &Reader{harness: "opencode", id: id, db: db, ad: opencodeAdapter, readBudget: defaultReadBudget, turnCap: MaxPageTurns, pageCap: MaxPageBytes}, nil
+	return &Reader{harness: "opencode", id: id, db: db, ad: opencodeAdapterFor(db), readBudget: defaultReadBudget, turnCap: MaxPageTurns, pageCap: MaxPageBytes}, nil
 }
 
+// rowCursorCheck binds a cursor to the harness, the session and the layout.
+// The 1.x form is unchanged; the 2.x form carries its own tag, so a cursor from
+// one layout is refused by the other.
 func rowCursorCheck(harness, id string, p ocPos) string {
-	sum := sha256.Sum256([]byte("sessiontranscript|2|" + harness + "|" + id + "|" + strconv.FormatInt(p.t, 10) + "|" + p.id))
+	return rowCursorCheckFor(ocLayoutV1, harness, id, p)
+}
+
+func rowCursorCheckFor(l ocLayout, harness, id string, p ocPos) string {
+	tag := "sessiontranscript|2|"
+	if l == ocLayoutV2 {
+		tag = "sessiontranscript|2v2|"
+	}
+	sum := sha256.Sum256([]byte(tag + harness + "|" + id + "|" + strconv.FormatInt(p.t, 10) + "|" + p.id))
 	return hex.EncodeToString(sum[:4])
 }
 
 func encodeRowCursor(harness, id string, p ocPos) string {
+	return encodeRowCursorFor(ocLayoutV1, harness, id, p)
+}
+
+func encodeRowCursorFor(l ocLayout, harness, id string, p ocPos) string {
 	t, rid := formatPos(p)
-	return "o1." + t + "." + rid + "." + rowCursorCheck(harness, id, p)
+	prefix := "o1."
+	if l == ocLayoutV2 {
+		prefix = "o2."
+	}
+	return prefix + t + "." + rid + "." + rowCursorCheckFor(l, harness, id, p)
 }
 
 func decodeRowCursor(harness, id, s string) (ocPos, error) {
+	return decodeRowCursorFor(ocLayoutV1, harness, id, s)
+}
+
+func decodeRowCursorFor(l ocLayout, harness, id, s string) (ocPos, error) {
 	parts := strings.Split(s, ".")
-	if len(parts) != 4 || parts[0] != "o1" {
+	prefix, min := "o1", int64(0)
+	if l == ocLayoutV2 {
+		// A 2.x session's first row may have seq 0, so the start of a session
+		// is -1.
+		prefix, min = "o2", -1
+	}
+	if len(parts) != 4 || parts[0] != prefix {
 		return ocPos{}, ErrCursor
 	}
 	t, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || t < 0 || strconv.FormatInt(t, 10) != parts[1] {
+	if err != nil || t < min || strconv.FormatInt(t, 10) != parts[1] {
 		return ocPos{}, ErrCursor
 	}
 	p := ocPos{t: t}
 	if parts[2] != "~" {
-		if !opencodeRowID.MatchString(parts[2]) {
+		// A 2.x position is the seq alone: no row id rides in the cursor.
+		if l == ocLayoutV2 || !opencodeRowID.MatchString(parts[2]) {
 			return ocPos{}, ErrCursor
 		}
 		p.id = parts[2]
 	}
-	if rowCursorCheck(harness, id, p) != parts[3] {
+	if rowCursorCheckFor(l, harness, id, p) != parts[3] {
 		return ocPos{}, ErrCursor
 	}
 	return p, nil
+}
+
+func (r *Reader) encodeCursor(p ocPos) string {
+	return encodeRowCursorFor(r.db.layout, r.harness, r.id, p)
+}
+
+func (r *Reader) decodeCursor(s string) (ocPos, error) {
+	return decodeRowCursorFor(r.db.layout, r.harness, r.id, s)
 }
 
 // ocItem is one message row after parsing.
@@ -134,6 +172,9 @@ func (it *ocIter) next() (ocItem, bool, error) {
 	// top, or the last row of an ascending walk with nothing after it.
 	newest := (it.desc && first) || (!it.desc && len(it.buf) == 0 && !it.more)
 
+	if it.r.db.layout == ocLayoutV2 {
+		return it.nextV2(row, ocItem{pos: p, carriable: p.t >= 0}, prior)
+	}
 	item := ocItem{pos: p, carriable: opencodeRowID.MatchString(row.id) && row.created >= 0}
 	if row.data == nil {
 		item.skipped, item.oc = true, outIgnore
@@ -183,6 +224,73 @@ func (it *ocIter) next() (ocItem, bool, error) {
 	return item, true, nil
 }
 
+// nextV2 maps one 2.x message row. A user message is its own row; an assistant
+// message reads its part rows. prior is the number of rows this walk already
+// returned.
+func (it *ocIter) nextV2(row ocRow, item ocItem, prior int) (ocItem, bool, error) {
+	if !opencodeV2Kind(row.kind) {
+		// Not conversation: its data was never selected, and it is not a skip.
+		item.oc = outIgnore
+		return item, true, nil
+	}
+	if row.data == nil {
+		item.skipped, item.oc = true, outIgnore
+		it.skipped++
+		return item, true, nil
+	}
+	it.b.left -= int64(len(row.data))
+	var msg opencodeV2Message
+	if json.Unmarshal(row.data, &msg) != nil {
+		item.skipped, item.oc = true, outShape
+		it.skipped++
+		it.degrade = ReasonShape
+		return item, true, nil
+	}
+	if row.kind == "user" {
+		item.raw, item.oc = opencodeV2Turn(row, msg, nil)
+		return item, true, nil
+	}
+	if opencodeV2Unfinished(row.kind, msg) {
+		// Still being written unless a later row settles it. Rows that never
+		// settle a message (a shell run, a notice) may follow it.
+		later, err := it.r.db.laterTurn(it.ctx, it.tx, it.r.id, row.at.t)
+		if err != nil {
+			return ocItem{}, false, ErrUnavailable
+		}
+		if !later {
+			item.held = true
+			return item, true, nil
+		}
+	}
+	parts, size, more, over, err := it.r.db.parts(it.ctx, it.tx, row.id, it.b.left)
+	if err != nil {
+		return ocItem{}, false, ErrUnavailable
+	}
+	if over && prior > 0 {
+		it.done, it.bounded = true, true
+		return ocItem{}, false, nil
+	}
+	if over {
+		item.partial = true
+	}
+	it.b.left -= size
+	if more {
+		it.skipped++
+	}
+	if len(msg.Content) > maxOpencodeParts {
+		msg.Content = msg.Content[:maxOpencodeParts]
+		it.skipped++
+	}
+	for i, raw := range parts {
+		if raw == nil {
+			it.skipped++
+			parts[i] = []byte(`{}`)
+		}
+	}
+	item.raw, item.oc = opencodeV2Turn(row, msg, parts)
+	return item, true, nil
+}
+
 func (r *Reader) dbDegradedPage(page *Page) bool {
 	if r.db.degraded == "" {
 		return false
@@ -213,7 +321,7 @@ func (r *Reader) dbBefore(ctx context.Context, cur string) (Page, error) {
 	page := r.newPage()
 	var bound *ocPos
 	if cur != "" {
-		p, err := decodeRowCursor(r.harness, r.id, cur)
+		p, err := r.decodeCursor(cur)
 		if err != nil {
 			return page, err
 		}
@@ -249,6 +357,9 @@ func (r *Reader) dbBefore(ctx context.Context, cur string) (Page, error) {
 		if item.held {
 			// The newest row is still being written. It is neither returned
 			// nor covered by the cursors, so the next call returns it once.
+			// Rows above it (a 2.x shell run or notice) hold no turn, but
+			// must not carry the forward cursor past it.
+			newest = nil
 			continue
 		}
 		if item.oc == outShape && !item.skipped {
@@ -292,24 +403,24 @@ func (r *Reader) dbBefore(ctx context.Context, cur string) (Page, error) {
 	}
 	switch {
 	case capped && oldest != nil:
-		page.Older = encodeRowCursor(r.harness, r.id, *oldest)
+		page.Older = r.encodeCursor(*oldest)
 	case it.bounded:
 		page.Bounded = true
 		// A cursor that did not move would loop forever; leave it empty and
 		// let Bounded say why.
 		if oldest != nil && (bound == nil || oldest.less(*bound)) {
-			page.Older = encodeRowCursor(r.harness, r.id, *oldest)
+			page.Older = r.encodeCursor(*oldest)
 		}
 	default:
 		page.StartReached = true
 	}
 	switch {
 	case newest != nil:
-		page.Newer = encodeRowCursor(r.harness, r.id, *newest)
+		page.Newer = r.encodeCursor(*newest)
 	case bound != nil:
-		page.Newer = encodeRowCursor(r.harness, r.id, *bound)
+		page.Newer = r.encodeCursor(*bound)
 	default:
-		page.Newer = encodeRowCursor(r.harness, r.id, ocPos{})
+		page.Newer = r.encodeCursor(r.db.startPos())
 	}
 	return page, nil
 }
@@ -318,7 +429,7 @@ func (r *Reader) dbBefore(ctx context.Context, cur string) (Page, error) {
 // being written is left for a later call.
 func (r *Reader) dbAfter(ctx context.Context, cur string) (Page, error) {
 	page := r.newPage()
-	p, err := decodeRowCursor(r.harness, r.id, cur)
+	p, err := r.decodeCursor(cur)
 	if err != nil {
 		return page, err
 	}
@@ -386,7 +497,7 @@ func (r *Reader) dbAfter(ctx context.Context, cur string) (Page, error) {
 		page.degrade(it.degrade)
 	}
 	page.Bounded = page.Bounded || it.bounded
-	page.Newer = encodeRowCursor(r.harness, r.id, last)
+	page.Newer = r.encodeCursor(last)
 	page.More = full || page.Bounded
 	return page, nil
 }

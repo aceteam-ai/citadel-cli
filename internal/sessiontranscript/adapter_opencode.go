@@ -23,10 +23,12 @@ import (
 //     shapes `text`, `reasoning` and `tool` (state.status, input, output, error).
 //
 // The same release also defines `session_message` (an event projection used by
-// the newer session model). It is not read. A database without the three v1
-// tables (the later layout uses `session_v2`, `session_message` and
-// `session_part`) is reported as degraded, never guessed at. No real opencode
-// database was read; fixtures are synthetic databases built from that DDL.
+// the newer session model). It is not read by this adapter; the 2.x layout
+// (`session_v2`, `session_message`, `session_part`) has its own adapter in
+// adapter_opencode_v2.go, and OpencodeDB.probe chooses between the two per
+// session. A database with neither layout is reported as degraded, never
+// guessed at. No real opencode database was read; fixtures are synthetic
+// databases built from that DDL.
 //
 // Only `text` parts (not synthetic or ignored) and `tool` parts become turns.
 // `reasoning` parts are never read into a turn, and every other part type

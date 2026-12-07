@@ -57,7 +57,7 @@ const (
 // sendableHarnesses are the harness kinds whose screens ReadScreen has been
 // reviewed against. A kind joins this set only together with reviewed fixtures
 // in screen_test.go; until then a send to it refuses before anything is typed.
-// Qwen Code is deliberately absent (see docs/lane-binding.md).
+// Qwen Code and opencode are deliberately absent (see docs/lane-binding.md).
 var sendableHarnesses = map[string]bool{"codex": true, "claude-code": true}
 
 // Server-side value patterns (aceteam utils/shell_dispatch.py), rechecked here.
@@ -116,11 +116,21 @@ type BindingProof struct {
 // package @qwen-code/qwen-code installs a node script). A harness is only
 // recognized as a process by the same pinned-inode check as the others, so
 // adding a name here never loosens an existing kind. TestHarnessKindsMatchRegistry
-// pins the Qwen name to the registry.
+// pins the Qwen and opencode names to the registry.
+//
+// opencode is the registry entry "opencode" (binary "opencode"). A release
+// installs it in one of two shapes, and both already pin correctly: the native
+// executable itself (a curl or Homebrew install, or the npm package after its
+// postinstall hard-links the native binary into place), or a node launcher
+// script that spawns the native binary (the opencode-ai 1.x bin/opencode and
+// the 2.x opencode.cjs). The second shape is the pinned node binary running
+// that exact script, the existing interpreter rule. The native child of a
+// launcher is never the identified process.
 var harnessExecutables = map[string][]string{
 	"codex":       {"codex"},
 	"claude-code": {"claude", "claude-code"},
 	"qwen":        {"qwen"},
+	"opencode":    {"opencode"},
 }
 
 // supportedHarness reports whether a binding may name this harness.

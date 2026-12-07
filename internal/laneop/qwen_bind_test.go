@@ -70,7 +70,7 @@ func TestVerifyBindingQwen(t *testing.T) {
 		}
 	})
 	t.Run("existing harnesses still bind", func(t *testing.T) {
-		for _, harness := range []string{"codex", "claude-code"} {
+		for _, harness := range []string{"codex", "claude-code", "opencode"} {
 			if _, err := service(true).VerifyBinding(ctx, "%7", harness); err != nil {
 				t.Fatalf("%s: %v", harness, err)
 			}
@@ -78,7 +78,7 @@ func TestVerifyBindingQwen(t *testing.T) {
 	})
 	t.Run("unknown harnesses are refused before any process check", func(t *testing.T) {
 		before := len(asked)
-		for _, harness := range []string{"", "gemini", "Qwen", "qwen-code", "qwen ", "claude", "ace", "opencode"} {
+		for _, harness := range []string{"", "gemini", "Qwen", "qwen-code", "qwen ", "claude", "ace", "opencode-ai", "OpenCode", "opencode2", "opencode "} {
 			_, err := service(true).VerifyBinding(ctx, "%7", harness)
 			if r, ok := err.(*Refusal); !ok || r.Reason != "invalid_harness" {
 				t.Fatalf("%q: err=%v", harness, err)
@@ -97,12 +97,12 @@ func TestBindTicketHarnessTypes(t *testing.T) {
 		_, err := (&BindTickets{}).Issue(facts, func() bool { return true }, func(context.Context) bool { return true })
 		return err
 	}
-	for _, harness := range []string{"codex", "claude-code", "qwen"} {
+	for _, harness := range []string{"codex", "claude-code", "qwen", "opencode"} {
 		if err := issue(harness); err != nil {
 			t.Fatalf("%s refused: %v", harness, err)
 		}
 	}
-	for _, harness := range []string{"", "gemini", "qwen-code", "Qwen", "claude"} {
+	for _, harness := range []string{"", "gemini", "qwen-code", "Qwen", "claude", "opencode-ai", "OpenCode", "opencode2"} {
 		if err := issue(harness); err == nil {
 			t.Fatalf("%q accepted", harness)
 		}

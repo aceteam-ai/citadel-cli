@@ -8,3 +8,17 @@ v1.19.6 f4e363c8295fa90a03dddc451882fffe8fbce357:
 JSON in message.data and part.data follows packages/schema/src/v1/session.ts at the same release;
 the id columns are omitted from it, as the opencode projector writes them.
 The database lives at ~/.local/share/opencode/opencode.db. Sessions carry version "1.19.6".
+
+opencode 2.x layout (schema_v2.sql), also synthetic: no real opencode database was read.
+Source: sst/opencode (now anomalyco/opencode) release v2.4.5 891bb1ba27226896e237752663fa4d9e5067ed1d:
+  packages/core/src/session/sql.ts (tables session_v2, session_message, session_part)
+  packages/core/src/database/migration/20260804233008_loose_psylocke.ts
+  packages/core/src/database/migration/20260811161259_execution_claim_attempts.ts
+  packages/core/src/database/migration/20260819222447_session_viewed_state.ts
+  packages/core/src/database/migration/20261029073502_session_time_busy.ts
+  packages/core/src/database/migration/20261029002625_session_part.ts
+  packages/core/src/database/migration/20261203211648_session_parent_time_updated.ts
+JSON in session_message.data and session_part.data follows packages/schema/src/session-message.ts at the
+same release; `id` and `type` are columns and are omitted from data, as the projector writes them.
+The database is the same file as in 1.x, ~/.local/share/opencode/opencode.db (packages/cli/src/database-path.ts).
+Sessions carry version "2.4.5".
