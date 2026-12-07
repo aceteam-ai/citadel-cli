@@ -21,7 +21,7 @@ func NewBindProver(Exec) func(context.Context, int) (BindFacts, error) {
 	return func(context.Context, int) (BindFacts, error) { return BindFacts{}, ErrBindTicket }
 }
 
-func ServeBindTickets(context.Context, string, *BindTickets, func(context.Context, int) (BindFacts, error)) error {
+func ServeBindTickets(context.Context, string, *BindTickets, func(context.Context, int) (BindFacts, error), func(string, ...any)) error {
 	return ErrBindTicket
 }
 
