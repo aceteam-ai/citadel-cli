@@ -1375,7 +1375,27 @@ and REPORT.md. The seams other slices fill are `lanerun.Gateway` (sealed key
 store and forwarder, #2207; the production `UnwiredGateway` fails closed as a
 credential outcome), `lanerun.EgressLock` (#2208; told the harness uid) and
 `lanerun.IdentityCheck` (#2207); a private repo profile refuses without a proven
-lock and a wired identity check. The worktree cap covers the whole per-run
+lock and a wired identity check.
+`lanerun.ForwarderGateway` (#2207) is the real `Gateway`: `lanegateway.SealedKeys`
+reads the lane key the enrollment flow sealed (`laneenroll.FileStore`, the
+`nodevault.OpenKeyCompartment` pattern; `FileStore.StatePaths` names what must be
+out of the harness's reach), and `lanegateway.Forwarder` is the per-run loopback
+listener that holds it. `Forwarder.ServeHTTP` owns the order of its gates:
+per-run stand-in credential first (constant time, accepted in `Authorization` or
+`x-api-key`, and it is also what `Endpoint.HarnessKey` hands the harness), then the
+two exact POST routes, then the body, then the model through `modelpin.Requested`
+(shared with `meshclient.NewPinnedHandler`); the upstream request is built fresh
+from an allowlist, so no caller credential, cookie or forwarding header crosses,
+redirects are never followed, and the stream is flushed through. A refused request
+is never a receipt. `lanegateway.Check` owns the identity rule (harness uid is
+not root, is none of this process's real, effective or saved uid, owns no store
+path or ancestor, and cannot traverse to and read any entry of it by uid/gid/mode;
+ACLs and MAC are not evaluated), and `ForwarderGateway.Open` runs it before it
+reads the key, for public and private profiles alike. `Run` still passes the
+launcher's uid (the runner's own) to the egress check, and `cmd.liveLaneForwarder`
+tells the identity rule the same uid, so on a real host `lane run --gateway-url`
+refuses until a launcher can start the harness under another uid (the remaining
+#2207 work); a real second-user test needs that launcher and a CI that can create users. The worktree cap covers the whole per-run
 directory. `lanerun.SweepStaleRuns` (#2246) runs before each run directory is
 created: it removes a `lane-run-*` directory only when this user owns it, it
 carries a `owner` marker (pid and kernel start time, written with the directory),

@@ -417,11 +417,56 @@ configs and approval-mode rows are refused until they exist (#2244).
 
 ## Seams for later slices
 
-- Sealed key store and loopback forwarder (#2207): `lanerun.Gateway`. Until it
-  exists the production gateway reports the credential as unavailable.
+- Sealed key store and loopback forwarder (#2207): `lanerun.Gateway`, implemented
+  by `lanerun.ForwarderGateway` and selected with `citadel lane run --gateway-url`.
+  Without the flag the production gateway reports the credential as unavailable.
+  See "Sealed key and forwarder" below.
 - Egress lock (#2208): `lanerun.EgressLock`, told the harness uid. A profile with
   `private_repo: true` refuses without a proven lock for that uid.
 - Identity separation (#2207): `lanerun.IdentityCheck`. A private repository
   profile refuses while no check is wired, because the harness would otherwise
-  run as the runner's user.
+  run as the runner's user The rule exists
+  (`lanegateway.Check`); what is still missing is a launcher that starts the
+  harness under a different uid, so the live wiring tells the rule the runner's
+  own uid and refuses.
 - Validation and scoring (`citadel lane task validate`, `citadel lane score`) consume the toolchain table; see [lane-score.md](lane-score.md).
+
+## Sealed key and forwarder
+
+The lane key never enters the harness. The enrollment flow (`internal/laneenroll`)
+seals it under the node's key compartment; the runner reads it only inside
+`ForwarderGateway.Open`, copies it into a per-run `lanegateway.Forwarder` and zeroes
+its own copy. The harness gets two things through the registry bindings: the
+forwarder's loopback base URL (the Anthropic wire at the root, the OpenAI chat wire
+under `/v1`) and a per-run stand-in key.
+
+The forwarder:
+
+- binds `127.0.0.1` on a free port and serves exactly `POST /v1/chat/completions`
+  and `POST /v1/messages` (the only query it forwards is `beta=true`);
+- accepts a request only with the run's stand-in key, in `Authorization` or
+  `x-api-key`; any other value, including the real key, gets 401 before anything
+  else is read;
+- builds its own upstream request: caller credentials, cookies and forwarding
+  headers are dropped, the real key is set in `Authorization` and `x-api-key`, and
+  the run id in `X-Lane-Run-Id`;
+- refuses a request whose `model` is not the profile's model (403, never rewritten)
+  on both routes, including a missing, duplicated, differently cased or non-string
+  `model`;
+- bounds the body, does not follow redirects, and streams the response as it arrives;
+- stops with the run on every exit path; afterwards nothing listens and the key copy
+  is zeroed.
+
+`lanegateway.Check` is the identity rule. It refuses when the harness uid is root,
+equals this process's real, effective or saved uid, owns the store or an ancestor,
+or can reach and read the key file, the sealed bundle directory or anything in it
+through uid, gid and mode bits. `ForwarderGateway.Open` runs it before reading the
+key, so it applies to public profiles too.
+
+Limits: ACLs, capabilities and mandatory access control are not evaluated; the
+stand-in key is readable by anything that shares the harness's uid; the real key
+exists in the runner's memory (the process is marked non-dumpable as defense in
+depth); `/v1/models`, token counting and the OpenAI responses wire are not served;
+a receipt records the pinned model and the upstream status, not the model the
+upstream says it used; and until a launcher starts the harness under another uid
+the rule refuses every real run.
