@@ -63,11 +63,12 @@ func TestServer_EndToEndTLS_HealthAndProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := NewServer(ServerConfig{
-		AppsDomain:  "apps.example.com",
-		Proxy:       proxy,
-		Cert:        cert,
-		IsConnected: func() bool { return true },
-		RoutesReady: func() bool { return true },
+		AppsDomain:    "apps.example.com",
+		Proxy:         proxy,
+		Cert:          cert,
+		IsConnected:   func() bool { return true },
+		RoutesReady:   func() bool { return true },
+		ShutdownGrace: 100 * time.Millisecond,
 	})
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -100,12 +101,15 @@ func TestServer_EndToEndTLS_HealthAndProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("proxied GET: %v", err)
 	}
-	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
 	if resp.StatusCode != 200 || string(body) != "pod-ok" {
 		t.Fatalf("proxied response = %d %q", resp.StatusCode, string(body))
 	}
 
+	// Release the pooled keep-alive connection before shutting down so the
+	// server sees no lingering client-side connections.
+	client.CloseIdleConnections()
 	cancel()
 	select {
 	case err := <-serveErr:
@@ -124,16 +128,22 @@ func TestServer_EndToEndTLS_HealthAndProxy(t *testing.T) {
 func TestServer_ShutdownBoundsStalledConnections(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
+	reqCtxDone := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	s := NewServer(ServerConfig{
 		AppsDomain: "apps.example.com",
 		Proxy: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			close(started)
-			<-release // simulate a stalled in-flight (SSE-style) request
+			select {
+			case <-release: // simulate a stalled in-flight (SSE-style) request
+			case <-r.Context().Done(): // shutdown force-closed us
+				close(reqCtxDone)
+			}
 		}),
-		Cert:        &SelfSignedCertProvider{AppsDomain: "apps.example.com"},
-		IsConnected: func() bool { return true },
-		RoutesReady: func() bool { return true },
+		Cert:          &SelfSignedCertProvider{AppsDomain: "apps.example.com"},
+		IsConnected:   func() bool { return true },
+		RoutesReady:   func() bool { return true },
+		ShutdownGrace: 100 * time.Millisecond,
 	})
 	if err := s.cert.Start(context.Background()); err != nil {
 		t.Fatal(err)
@@ -157,9 +167,12 @@ func TestServer_ShutdownBoundsStalledConnections(t *testing.T) {
 		},
 		Timeout: 5 * time.Second,
 	}
+	clientDone := make(chan struct{})
 	go func() {
+		defer close(clientDone)
 		resp, err := client.Get("https://app.apps.example.com/")
 		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 		}
 	}()
@@ -178,6 +191,18 @@ func TestServer_ShutdownBoundsStalledConnections(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return promptly with a stalled in-flight connection")
 	}
+	// The forced close must cancel the request context, releasing the handler.
+	select {
+	case <-reqCtxDone:
+	default:
+		t.Fatal("forced close did not cancel the in-flight request context")
+	}
+	// The stalled client request must terminate once the connection is closed.
+	select {
+	case <-clientDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client goroutine did not exit after forced close")
+	}
 }
 
 func waitForServer(t *testing.T, client *http.Client, url string) {
@@ -186,6 +211,7 @@ func waitForServer(t *testing.T, client *http.Client, url string) {
 	for time.Now().Before(deadline) {
 		resp, err := client.Get(url)
 		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			return
 		}
@@ -200,6 +226,7 @@ func doGet(t *testing.T, client *http.Client, url string) int {
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
 	}
-	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
 	return resp.StatusCode
 }
