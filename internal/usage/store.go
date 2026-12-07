@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -382,6 +383,23 @@ func (s *Store) ReleaseHeldBefore(cutoff, completedAt time.Time) (int, error) {
 		completedAt.UTC().Format(time.RFC3339), syncedNo, syncedHeld, cutoff.UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, fmt.Errorf("release held usage records: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// PruneSyncedBefore deletes synced records that completed before cutoff. Only
+// synced rows are eligible: an unsynced row is still in the outbox and a held
+// reservation may belong to a call a live handler is still serving. A row with
+// no completed_at is kept because it has no age to compare. Returns the number
+// of rows deleted.
+func (s *Store) PruneSyncedBefore(ctx context.Context, cutoff time.Time) (int, error) {
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM job_usage
+		WHERE synced = ? AND completed_at != '' AND completed_at < ?`,
+		syncedYes, cutoff.UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, fmt.Errorf("prune synced usage records: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
