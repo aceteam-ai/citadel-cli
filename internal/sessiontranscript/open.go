@@ -21,6 +21,7 @@ const (
 	maxDirNames     = 4096
 	claudeProjects  = ".claude/projects"
 	qwenProjects    = ".qwen/projects"
+	piSessions      = ".pi/agent/sessions"
 	codexSessionDir = ".codex/sessions"
 )
 
@@ -29,6 +30,23 @@ var (
 	claudeFile  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$`)
 	codexRollup = regexp.MustCompile(`^rollout-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$`)
 	digits      = regexp.MustCompile(`^[0-9]+$`)
+	// piDirName is pi's per-directory folder: the working directory with its
+	// leading separator removed and "/", "\\" and ":" turned into "-", between
+	// two "--". Nothing else is replaced, so the middle can hold any other
+	// character a directory name can (a space, for example), but never a
+	// separator or a control character.
+	piDirName = regexp.MustCompile(`^--[^/\\\x00-\x1f\x7f]{0,250}--$`)
+	// piFile is a pi session file: the 24 character header timestamp with ":"
+	// and "." turned into "-", an underscore, the session id.
+	piFile = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$`)
+)
+
+// Bounds on the directory names read to find a pi session. The file name
+// carries a timestamp that the session id does not, so the name is found in a
+// listing instead of being built. Past either bound the lookup fails closed.
+const (
+	maxPiDirNames   = 16384
+	maxPiTotalNames = 65536
 )
 
 // File is an opened transcript. It is a Source.
@@ -78,6 +96,20 @@ func allowedRel(harness, id, rel string) bool {
 		parts := strings.Split(rest, "/")
 		return len(parts) == 3 && parts[0] != "." && parts[0] != ".." && slugName.MatchString(parts[0]) &&
 			parts[1] == "chats" && parts[2] == id+".jsonl" && claudeFile.MatchString(parts[2])
+	case "pi":
+		// .pi/agent/sessions/--<cwd>--/<timestamp>_<id>.jsonl, and nothing
+		// else in the agent dir: auth.json, oauth.json, mcp-auth.json,
+		// models.json, settings.json, the logs and any other name never match.
+		rest, ok := strings.CutPrefix(rel, piSessions+"/")
+		if !ok {
+			return false
+		}
+		parts := strings.Split(rest, "/")
+		if len(parts) != 2 || !piDirName.MatchString(parts[0]) {
+			return false
+		}
+		m := piFile.FindStringSubmatch(parts[1])
+		return len(m) == 2 && m[1] == id
 	case "codex":
 		rest, ok := strings.CutPrefix(rel, codexSessionDir+"/")
 		if !ok {
@@ -113,7 +145,7 @@ func idShape(harness, id string) bool {
 // matches more than once is refused as ambiguous.
 func OpenSession(home string, uid int, harness, id string) (*File, error) {
 	id = strings.ToLower(id)
-	if harness != "claude" && harness != "codex" && harness != "qwen" {
+	if harness != "claude" && harness != "codex" && harness != "qwen" && harness != "pi" {
 		return nil, ErrHarness
 	}
 	if !sessionUUID.MatchString(id) {
@@ -136,6 +168,8 @@ func OpenSession(home string, uid int, harness, id string) (*File, error) {
 		rels, refused, err = codexCandidates(root, uid, id)
 	case "qwen":
 		rels, refused, err = qwenCandidates(root, uid, id)
+	case "pi":
+		rels, refused, err = piCandidates(root, uid, id)
 	}
 	if err != nil {
 		return nil, err
@@ -278,6 +312,46 @@ func qwenCandidates(root *os.Root, uid int, id string) (rels []string, refused b
 			continue
 		}
 		rels = append(rels, chats+"/"+id+".jsonl")
+	}
+	return rels, refused, nil
+}
+
+// piCandidates lists the per-directory folder names of pi's sessions directory
+// and, in each, the file names that carry exactly this session id. Only names
+// are read, within fixed totals; a directory entry that is a link is refused
+// and a folder whose name is not pi's encoding is ignored. A name that matches
+// is returned as a candidate whatever its type: OpenSession then classifies it
+// with Lstat and refuses a link.
+func piCandidates(root *os.Root, uid int, id string) (rels []string, refused bool, err error) {
+	dirs, ok, err := dirNames(root, uid, piSessions, maxProjectDirs)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	total := 0
+	for _, d := range dirs {
+		if d.Type()&os.ModeSymlink != 0 {
+			refused = true
+			continue
+		}
+		if !d.IsDir() || !piDirName.MatchString(d.Name()) {
+			continue
+		}
+		dir := piSessions + "/" + d.Name()
+		names, ok, err := dirNames(root, uid, dir, maxPiDirNames)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		if total += len(names); total > maxPiTotalNames {
+			return nil, false, ErrUnavailable
+		}
+		for _, n := range names {
+			if m := piFile.FindStringSubmatch(n.Name()); len(m) == 2 && m[1] == id {
+				rels = append(rels, dir+"/"+n.Name())
+			}
+		}
 	}
 	return rels, refused, nil
 }

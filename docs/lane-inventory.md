@@ -60,7 +60,7 @@ same organization/shared-node access alone is not sufficient.
 - `worktree` on each pane, when observed: repository root, remote **names**,
   branch or detached status, HEAD, optional ahead count and dirty-entry count.
   It is the worktree containing the pane cwd, not a scan of other directories.
-- `transcript`, on a pane with an observed Claude Code, Codex, Qwen Code or opencode session and only
+- `transcript`, on a pane with an observed Claude Code, Codex, Qwen Code, opencode or pi session and only
   when the collector has the transcript seam (the inventory command and the
   `LANE_INVENTORY` job do; the placement collector behind `sessions find` and
   `sessions show` does not): `available`, `turns` (a lower bound unless
@@ -90,7 +90,13 @@ are emitted (a Qwen Code `--resume` with `--fork-session` names the parent, so n
 identifier is emitted for it). An opencode lane's identifier is the exact
 `ses_` id after `--session` or `-s`, never case folded; `--fork` or `--continue`
 emit none, and opencode's descriptors name no session (its one database holds
-them all), so they are not read. Other argv
+them all), so they are not read. A pi lane's identifier is the full lowercase UUID
+after `--session` or `--session-id` (separate arguments only, as pi's parser takes
+them); `--fork`, `--continue`, `--resume`, `--no-session`, `--session-dir`,
+`--agent-dir`, a prefix, a path or a custom id emit none, and pi holds no session
+file open, so its descriptors are not read either. pi also sets its own process
+title, which on Linux under Node can leave `/proc/<pid>/cmdline` as just `pi`; the
+lane then has a harness and no session (see `docs/pi-session-store.md`). Other argv
 is discarded. There is no process environment, prompt, credential file,
 working-file content or console/scrollback read. The one conversation read is
 the bounded `transcript` summary above, taken only from the session the pane's

@@ -1,7 +1,7 @@
 # Local session transcript reader
 
 `citadel sessions show <lane>` prints the newest turns of a bound Claude Code,
-Codex, Qwen Code or opencode lane from this node's own harness files. `--json` prints the page and
+Codex, Qwen Code, opencode or pi lane from this node's own harness files. `--json` prints the page and
 an index entry; `--before <cursor>` pages further back and `--after
 <newer_cursor>` returns turns appended since a page was read. It is local and
 read only: no network, no backend, no logger.
@@ -26,7 +26,8 @@ open transcript descriptors or, when none is open, from the harness process
 arguments (a resume or session-id flag); either way it names a session of the
 invoking user's own process and is confined to that user's files. `allowedRel` is the per-adapter path allowlist: a Claude file is
 `projects/<slug>/<id>.jsonl`, a Codex file is the dated `rollout-*-<id>.jsonl`
-and a Qwen Code file is `.qwen/projects/<slug>/chats/<id>.jsonl`. Settings,
+a Qwen Code file is `.qwen/projects/<slug>/chats/<id>.jsonl` and a pi file is
+`.pi/agent/sessions/--<cwd>--/<timestamp>_<id>.jsonl`. Settings,
 `oauth_creds.json`, the `<id>.runtime.json` and title sidecars and every other
 name in that home never match. The `chats` directory is classified with `Lstat`
 too, so a link there is refused and cannot make a real session ambiguous.
@@ -38,7 +39,7 @@ opening, requires the descriptor to be the file it checked. Lookup reads directo
 fixed bounds (a version 7 Codex id names its date), opens just the one match,
 and refuses an id that matches twice.
 
-Each adapter carries a version tag (`claude/1`, `codex/1`, `qwen/1`, `opencode/1`, `opencode/2`) and the release
+Each adapter carries a version tag (`claude/1`, `codex/1`, `qwen/1`, `opencode/1`, `opencode/2`, `pi/1`) and the release
 line its synthetic fixtures were modelled on. A harness version outside that
 line sets `degraded` with a fixed reason; turns that still parse are returned,
 and the raw version text is never echoed. The fixtures are synthetic and no
@@ -216,6 +217,85 @@ DDL in `testdata/opencode/schema_v2.sql` is copied from its migrations.
 - Unverified. No real opencode 2.x database was read, so acceptance against a live 2.x session
   happens after merge.
 
+## pi (`pi/1`)
+
+The mapping follows the pi source at release v1.7.0 (commit
+`fb0fe823539f6d04850f6e34748c01f01f212e1f`, package `packages/coding-agent`:
+`docs/session-format.md`, `docs/message-types.md` and
+`src/core/session-manager.ts`). The fixtures under
+`internal/sessiontranscript/testdata/pi` are synthetic and record the same
+release. **No real pi file or process was read or run.** The path, format and
+schema were verified from source only, and acceptance against a live pi session
+happens after merge; `docs/pi-session-store.md` is the verification note and lists
+what it does not establish.
+
+Format. A pi session is an append-only JSONL file. The first line is a header
+(`type: session`) that carries the session schema version (not the pi version);
+later lines are entries with `id`, `parentId` and `timestamp`. Only `message`
+entries carry conversation. `user`, `assistant`, `toolResult` and `bashExecution`
+messages become turns: `text` blocks are the text, `toolCall` blocks are calls and a
+tool result's `text` blocks are its body (the `tool` role). A direct bash command
+the user ran (`!cmd`) is a `tool` turn with its output, except one marked
+`excludeFromContext` (`!!cmd`), which is skipped. `thinking` blocks and their
+signatures, image data, a tool result's `details`, `usage`, `nestedCalls`, the
+`system` message (prompt and tool declarations), `custom` and `custom_message`
+text and every summary, compaction, label, model, usage and other entry type are
+never decoded into a turn. The file is a tree stored in file order, so turns from a
+branch that was left still appear, as for Qwen Code.
+
+Version. The header's `version` must be 3 (pi 1.7.0). Version 1 (no `version`
+field), 2, a later version, a non-numeric one, or a first line that is not a session
+header sets `degraded` with `unsupported_schema_version`; turns that still parse
+are returned and the raw text is never echoed. A first line that is not complete
+JSON yet is no verdict. A `message` entry whose known role has an unrecognized
+content shape is counted in `skipped` and degrades the page with
+`unrecognized_shape`.
+
+Selection. The node never scans sessions or picks the newest. The session is the
+one the lane inventory bound: a full lowercase UUID given as the separate argument
+after `--session` or `--session-id`. `--fork` binds nothing (the argv id is the
+parent), nor do `--continue`, `--resume`, `--no-session`, `--session-dir`,
+`--agent-dir`, both session flags together, an id prefix (which pi also accepts), a
+path or a custom id. pi's parser takes a value only as the next argument, so
+`--session=<id>` binds nothing, and its option values are skipped so a value that
+reads like an option is not taken for one. pi keeps no session file open between
+writes, so descriptors are not consulted.
+
+Path. `allowedRel` accepts exactly
+`.pi/agent/sessions/--<cwd>--/<timestamp>_<id>.jsonl` under the owner's home: a
+folder named like pi's encoding (`--`, anything except a separator or control
+character, `--`), and a file name that is the 24 character header timestamp, an
+underscore and exactly the bound id. The agent directory also holds `auth.json`,
+`oauth.json`, `mcp-auth.json`, `models.json`, `settings.json`, `mcp.json`, logs and
+legacy `*.jsonl`; none of them match, and `TestTranscriptPiOpensOnlyTheNamedSession`
+makes each unreadable to prove none is opened. The file name carries a timestamp
+the id does not, so `piCandidates` reads directory names (not file contents) to
+find it: at most 4096 folders, 16384 names per folder and 65536 in all, and past
+any of them the lookup fails closed. A name is a candidate only when it matches the
+exact shape for this id; two matches are refused as ambiguous. Links are refused as
+for the other adapters (owned parents, no links, an owned regular file, pinned
+through `os.Root`, and the descriptor must be the file that was checked).
+`--agent-dir`, `PI_CODING_AGENT_DIR`, a session directory override and a custom
+(non UUID) session id are not found, and the read fails closed.
+
+Limits specific to pi:
+
+- pi sets `process.title = "pi"` at startup, and Node on Linux writes the title over
+  the argument area, so `/proc/<pid>/cmdline` can read as just `pi`. This was
+  observed with a plain Node process, not with pi. If it holds, an inventory
+  that reads `cmdline` sees a harness named `pi` with no session, and the lane
+  resolves to `session_not_bound`. The Bun build and macOS were not tested. Binding a
+  pi lane then needs a source other than argv, such as a launch record, and is a
+  separate piece of work.
+- A `--session <id>` that exists only under another working directory is offered as
+  a fork at a prompt, and a session can be switched inside the program
+  (`/resume`, `/new`, `/fork`, `/clone`) without the command line changing. A lane
+  keeps reporting the session named on argv until pi is restarted.
+- `laneop.harnessExecutables` does not list pi, so a lane binding (and so a remote
+  `SESSION_TRANSCRIPT_READ`) cannot name a pi lane yet. `citadel sessions show` and
+  the inventory index do not need that and work from the inventory alone.
+- Whether pi 1.8.0 and later keep this layout was not checked.
+
 ## SESSION_TRANSCRIPT_READ
 
 `worker.SessionTranscriptReadHandler` serves one bounded page of a bound lane's
@@ -238,7 +318,7 @@ Gating, in order (every refusal is a typed `reason`, with no content in it):
    the file was read. A changed binding returns `binding_mismatch` and the page is
    discarded.
 4. The node resolves the harness and session id itself, from its own observation
-   of the pane (the lane inventory). A pane with no observed Claude Code, Codex, Qwen Code or opencode
+   of the pane (the lane inventory). A pane with no observed Claude Code, Codex, Qwen Code, opencode or pi
    session returns `session_not_bound`. Only then is the file opened, by
    `sessiontranscript.OpenSession`.
 
@@ -286,7 +366,7 @@ session and shares a pane with exactly one session is still served that session.
 ## Lane inventory index
 
 `laneinventory.Collector` adds a `transcript` object to each lane with an
-observed Claude Code, Codex, Qwen Code or opencode session: `available`, `turns`, `turns_exact`,
+observed Claude Code, Codex, Qwen Code, opencode or pi session: `available`, `turns`, `turns_exact`,
 `last_turn_at`, `bytes`, `adapter_version` and `digest`. The digest is the
 reader's scrubbed digest, scrubbed again and cut to 280 characters on encode.
 At most 16 lanes per report get a summary (others report `available: false` and
