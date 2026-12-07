@@ -85,6 +85,34 @@ func containsPort(ports []int, want int) bool {
 	return false
 }
 
+// TestParsePublishedPortSpecs pins the protocol kept by the additive parser:
+// the suffix after the container port decides, and a missing suffix is TCP.
+func TestParsePublishedPortSpecs(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want []PortSpec
+	}{
+		{name: "udp mapping", in: "0.0.0.0:8207->8207/udp", want: []PortSpec{{Port: 8207, Proto: "udp"}}},
+		{name: "tcp mapping", in: "0.0.0.0:8207->8207/tcp", want: []PortSpec{{Port: 8207, Proto: "tcp"}}},
+		{name: "no protocol defaults to tcp", in: "0.0.0.0:8207->8207", want: []PortSpec{{Port: 8207, Proto: "tcp"}}},
+		{name: "udp range", in: "0.0.0.0:8207-8208->8207-8208/udp", want: []PortSpec{{Port: 8207, Proto: "udp"}, {Port: 8208, Proto: "udp"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ParsePublishedPortSpecs(tt.in)
+			if len(got) != len(tt.want) {
+				t.Fatalf("ParsePublishedPortSpecs(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("ParsePublishedPortSpecs(%q) = %v, want %v", tt.in, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
 func TestHostPortsInComposeError(t *testing.T) {
 	tests := []struct {
 		name string
@@ -178,6 +206,72 @@ func TestHostPortsInComposeError(t *testing.T) {
 			for i := range tt.want {
 				if got[i] != tt.want[i] {
 					t.Errorf("HostPortsInComposeError(%q) = %v, want %v", tt.in, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+// TestHostPortSpecsInComposeError pins the protocol that the spec parser keeps
+// for each Docker bind-error shape, including the explicit-udp phrases and the
+// container-side /udp suffix.
+func TestHostPortSpecsInComposeError(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want []PortSpec
+	}{
+		{
+			name: "bind for defaults to tcp",
+			in:   "Bind for 0.0.0.0:8207 failed: port is already allocated",
+			want: []PortSpec{{Port: 8207, Proto: "tcp"}},
+		},
+		{
+			name: "listen udp is udp",
+			in:   "listen udp 0.0.0.0:8207: bind: address already in use",
+			want: []PortSpec{{Port: 8207, Proto: "udp"}},
+		},
+		{
+			name: "listen udp6 is udp",
+			in:   "listen udp6 [fd00::1]:8207: bind: address already in use",
+			want: []PortSpec{{Port: 8207, Proto: "udp"}},
+		},
+		{
+			name: "exposing port UDP is udp",
+			in:   "exposing port UDP 0.0.0.0:8207: address already in use",
+			want: []PortSpec{{Port: 8207, Proto: "udp"}},
+		},
+		{
+			name: "container-side udp suffix is udp",
+			in:   "failed to bind host port for 0.0.0.0:8207:172.18.0.2:8102/udp: address already in use",
+			want: []PortSpec{{Port: 8207, Proto: "udp"}},
+		},
+		{
+			name: "container-side tcp suffix is tcp",
+			in:   "failed to bind host port for 0.0.0.0:8207:172.18.0.2:8102/tcp: address already in use",
+			want: []PortSpec{{Port: 8207, Proto: "tcp"}},
+		},
+		{
+			name: "pull line registry port is ignored",
+			in:   "Image registry.local:5000/app Pulling\nfailed to bind host port for 0.0.0.0:8207:172.18.0.2:8102/tcp: address already in use",
+			want: []PortSpec{{Port: 8207, Proto: "tcp"}},
+		},
+		{
+			name: "range keeps the protocol of the bind phrase",
+			in:   "listen udp 0.0.0.0:8207-8208: bind: address already in use",
+			want: []PortSpec{{Port: 8207, Proto: "udp"}, {Port: 8208, Proto: "udp"}},
+		},
+		{name: "unrelated failure", in: "Error response from daemon: pull access denied", want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := HostPortSpecsInComposeError(tt.in)
+			if len(got) != len(tt.want) {
+				t.Fatalf("HostPortSpecsInComposeError(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("HostPortSpecsInComposeError(%q) = %v, want %v", tt.in, got, tt.want)
 				}
 			}
 		})
@@ -357,10 +451,20 @@ services:
 
 	stubPortPublications(t, []containerPublication{
 		{Name: "citadel-legacy", Ports: []int{8000}, Project: "services"},
+		// Right project, citadel-ish suffix, but not the manifest service's
+		// self-named container: the fallback must not accept any name.
+		{Name: "other-legacy", Ports: []int{8001}, Project: "services"},
 	})
-	owners := FindPortOwners([]int{8000}, servicesDir)
-	if len(owners) != 1 || !owners[0].Managed || owners[0].Service != "legacy" {
-		t.Fatalf("owner = %+v, want managed legacy via citadel-<service> fallback", owners)
+	owners := FindPortOwners([]int{8000, 8001}, servicesDir)
+	byName := map[string]PortOwner{}
+	for _, o := range owners {
+		byName[o.Name] = o
+	}
+	if o, ok := byName["citadel-legacy"]; !ok || !o.Managed || o.Service != "legacy" {
+		t.Fatalf("owner = %+v, want managed legacy via citadel-<service> fallback", o)
+	}
+	if o, ok := byName["other-legacy"]; !ok || o.Managed || o.Service != "" {
+		t.Fatalf("owner = %+v, want unmanaged (fallback must not accept any name)", o)
 	}
 
 	stubPortPublications(t, []containerPublication{
@@ -369,6 +473,31 @@ services:
 	owners = FindPortOwners([]int{8000}, servicesDir)
 	if len(owners) != 1 || owners[0].Managed {
 		t.Fatalf("owner = %+v, want unmanaged under the wrong project", owners)
+	}
+}
+
+// TestFindPortOwners_GeneratedNameNeedsConfigFiles pins that compose's
+// generated <project>-<service>-N name is not enough on its own: without the
+// config-file label pointing at the manifest service's compose file it stays
+// unmanaged.
+func TestFindPortOwners_GeneratedNameNeedsConfigFiles(t *testing.T) {
+	configDir := t.TempDir()
+	servicesDir := filepath.Join(configDir, "services")
+	writeNodeManifest(t, configDir, `node:
+  name: test
+services:
+  - name: whatsapp
+    compose_file: ./services/whatsapp.yml
+`)
+	writeFile(t, filepath.Join(servicesDir, "whatsapp.yml"),
+		"services:\n  bridge:\n    image: ghcr.io/x/bridge:latest\n")
+
+	stubPortPublications(t, []containerPublication{
+		{Name: "services-bridge-1", Ports: []int{8100}, Project: "services"},
+	})
+	owners := FindPortOwners([]int{8100}, servicesDir)
+	if len(owners) != 1 || owners[0].Managed {
+		t.Fatalf("owner = %+v, want unmanaged without the config-file label", owners)
 	}
 }
 
@@ -639,5 +768,80 @@ func TestPortConflictHint_NamesOnlyConflictingPortOwner(t *testing.T) {
 	}
 	if strings.Contains(hint, "registry-holder") {
 		t.Errorf("hint must not name the 5000 registry holder:\n%s", hint)
+	}
+}
+
+// TestPortConflictHintFor_ProtocolAware pins the P3 review point: an owner
+// publishing the port on the other protocol must not be named, and the UDP
+// holder must be named for every UDP bind shape.
+func TestPortConflictHintFor_ProtocolAware(t *testing.T) {
+	configDir := t.TempDir()
+	servicesDir := filepath.Join(configDir, "services")
+	writeNodeManifest(t, configDir, "node:\n  name: test\nservices: []\n")
+
+	udpPubs := []containerPublication{{
+		Name:  "udp-holder",
+		Ports: []int{8207},
+		Specs: ParsePublishedPortSpecs("0.0.0.0:8207->8207/udp"),
+	}}
+	tcpPubs := []containerPublication{{
+		Name:  "tcp-holder",
+		Ports: []int{8207},
+		Specs: ParsePublishedPortSpecs("0.0.0.0:8207->8207/tcp"),
+	}}
+
+	cases := []struct {
+		name    string
+		output  string
+		pubs    []containerPublication
+		want    string
+		mustNot string
+	}{
+		{
+			name:    "udp holder not blamed for tcp bind",
+			output:  "Bind for 0.0.0.0:8207 failed: port is already allocated",
+			pubs:    udpPubs,
+			mustNot: "udp-holder",
+		},
+		{
+			name:   "udp holder blamed for listen udp",
+			output: "listen udp 0.0.0.0:8207: bind: address already in use",
+			pubs:   udpPubs,
+			want:   "udp-holder",
+		},
+		{
+			name:   "tcp holder blamed for tcp bind",
+			output: "Bind for 0.0.0.0:8207 failed: port is already allocated",
+			pubs:   tcpPubs,
+			want:   "tcp-holder",
+		},
+		{
+			name:    "tcp holder not blamed for listen udp",
+			output:  "listen udp 0.0.0.0:8207: bind: address already in use",
+			pubs:    tcpPubs,
+			mustNot: "tcp-holder",
+		},
+		{
+			name:   "udp holder blamed for container-side udp bind",
+			output: "failed to bind host port for 0.0.0.0:8207:172.18.0.2:8102/udp: address already in use",
+			pubs:   udpPubs,
+			want:   "udp-holder",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			stubPortPublications(t, tt.pubs)
+			specs := HostPortSpecsInComposeError(tt.output)
+			if len(specs) != 1 || specs[0].Port != 8207 {
+				t.Fatalf("HostPortSpecsInComposeError(%q) = %v, want one 8207 spec", tt.output, specs)
+			}
+			hint := PortConflictHintFor(specs, servicesDir, "docker")
+			if tt.want != "" && !strings.Contains(hint, tt.want) {
+				t.Errorf("hint must name %q:\n%s", tt.want, hint)
+			}
+			if tt.mustNot != "" && strings.Contains(hint, tt.mustNot) {
+				t.Errorf("hint must not name %q (wrong protocol):\n%s", tt.mustNot, hint)
+			}
+		})
 	}
 }

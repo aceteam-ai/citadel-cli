@@ -48,22 +48,33 @@ import (
 // unmanaged. Everything else -- including a container whose name merely
 // follows the citadel-<name> convention -- is reported as unmanaged.
 
+// PortSpec is a host port together with the transport protocol it is published
+// on. Ports reported without a protocol default to TCP.
+type PortSpec struct {
+	Port  int
+	Proto string // "tcp" or "udp"
+}
+
 // PortOwner is one container publishing a host port that an install or start
 // needs. Managed is true only on the evidence described in the file comment;
-// Service is the manifest service name when it could be resolved.
+// Service is the manifest service name when it could be resolved. Ports keeps
+// the bare port numbers; Specs carries the same ports with their protocol.
 type PortOwner struct {
 	Name    string
 	Ports   []int
+	Specs   []PortSpec
 	Managed bool
 	Service string
 }
 
 // containerPublication is one row of the runtime's running-container listing:
 // the container name, the host ports it publishes, and the compose project
-// labels that reveal which compose file created it.
+// labels that reveal which compose file created it. Specs keeps the published
+// ports' protocol; Ports is the bare-port view older callers expect.
 type containerPublication struct {
 	Name        string
 	Ports       []int
+	Specs       []PortSpec
 	Project     string
 	ConfigFiles string
 	WorkingDir  string
@@ -115,7 +126,26 @@ func FindPortOwners(ports []int, servicesDir string) []PortOwner {
 	for _, p := range ports {
 		want[p] = true
 	}
+	return findPortOwners(func(spec PortSpec) bool { return want[spec.Port] }, servicesDir)
+}
 
+// findPortOwnersFor is FindPortOwners with the protocol kept: only a
+// publication on the same port AND protocol matches a requested spec.
+func findPortOwnersFor(specs []PortSpec, servicesDir string) []PortOwner {
+	if len(specs) == 0 {
+		return nil
+	}
+	want := make(map[PortSpec]bool, len(specs))
+	for _, spec := range specs {
+		want[normalizePortSpec(spec)] = true
+	}
+	return findPortOwners(func(spec PortSpec) bool { return want[spec] }, servicesDir)
+}
+
+// findPortOwners reports every container publishing a matching port, with its
+// ownership classification. Both FindPortOwners and findPortOwnersFor share
+// this walk so ownership evidence cannot drift between the two views.
+func findPortOwners(match func(PortSpec) bool, servicesDir string) []PortOwner {
 	project := citadelProject(servicesDir)
 	services := readManifestServices(servicesDir)
 
@@ -124,17 +154,32 @@ func FindPortOwners(ports []int, servicesDir string) []PortOwner {
 		if !validEngineName(pub.Name) {
 			continue
 		}
+		seenSpec := map[PortSpec]bool{}
+		seenPort := map[int]bool{}
 		var held []int
-		for _, p := range pub.Ports {
-			if want[p] {
-				held = append(held, p)
+		var heldSpecs []PortSpec
+		for _, spec := range pub.portSpecs() {
+			if !match(spec) || seenSpec[spec] {
+				continue
+			}
+			seenSpec[spec] = true
+			heldSpecs = append(heldSpecs, spec)
+			if !seenPort[spec.Port] {
+				seenPort[spec.Port] = true
+				held = append(held, spec.Port)
 			}
 		}
-		if len(held) == 0 {
+		if len(heldSpecs) == 0 {
 			continue
 		}
 		sort.Ints(held)
-		owner := PortOwner{Name: pub.Name, Ports: held}
+		sort.Slice(heldSpecs, func(i, j int) bool {
+			if heldSpecs[i].Port != heldSpecs[j].Port {
+				return heldSpecs[i].Port < heldSpecs[j].Port
+			}
+			return heldSpecs[i].Proto < heldSpecs[j].Proto
+		})
+		owner := PortOwner{Name: pub.Name, Ports: held, Specs: heldSpecs}
 		if svc, ok := managedServiceFor(pub, services, project); ok {
 			owner.Managed, owner.Service = true, svc
 		}
@@ -142,6 +187,33 @@ func FindPortOwners(ports []int, servicesDir string) []PortOwner {
 	}
 	sort.SliceStable(owners, func(i, j int) bool { return owners[i].Name < owners[j].Name })
 	return owners
+}
+
+// portSpecs returns the publication's ports with protocol, falling back to TCP
+// for fixtures and callers that recorded only bare ports.
+func (p containerPublication) portSpecs() []PortSpec {
+	if len(p.Specs) > 0 {
+		specs := make([]PortSpec, 0, len(p.Specs))
+		for _, spec := range p.Specs {
+			specs = append(specs, normalizePortSpec(spec))
+		}
+		return specs
+	}
+	specs := make([]PortSpec, 0, len(p.Ports))
+	for _, port := range p.Ports {
+		specs = append(specs, PortSpec{Port: port, Proto: "tcp"})
+	}
+	return specs
+}
+
+// normalizePortSpec lowercases the protocol and defaults anything that is not
+// udp (including the empty string) to tcp.
+func normalizePortSpec(spec PortSpec) PortSpec {
+	proto := strings.ToLower(strings.TrimSpace(spec.Proto))
+	if proto != "udp" {
+		proto = "tcp"
+	}
+	return PortSpec{Port: spec.Port, Proto: proto}
 }
 
 // managedServiceFor classifies a publication. The compose project label must be
@@ -260,6 +332,20 @@ func PortConflictHint(ports []int, servicesDir, engineBin string) string {
 	return FormatPortOwners(owners, engineBin)
 }
 
+// PortConflictHintFor is PortConflictHint with the protocol respected: only a
+// container publishing the conflicting port on the SAME protocol is named, so
+// a UDP holder is not blamed for a TCP bind failure (or the reverse).
+func PortConflictHintFor(specs []PortSpec, servicesDir, engineBin string) string {
+	owners := findPortOwnersFor(specs, servicesDir)
+	if len(owners) == 0 {
+		return ""
+	}
+	if engineBin == "" {
+		engineBin = SelectContainerRuntime().EngineBin
+	}
+	return FormatPortOwners(owners, engineBin)
+}
+
 // FormatPortOwners renders the hint text for already-resolved owners. Each owner
 // is named, marked managed or unmanaged, and followed by the exact command that
 // frees the port: `citadel stop <service>` for a managed service (the CLI knows
@@ -349,6 +435,79 @@ func HostPortsInComposeError(text string) []int {
 	return ports
 }
 
+// bindHostPortSpecRe is the protocol-aware sibling of bindHostPortRe. It keeps
+// the same anchored host/port shape but captures the bind phrase, so a UDP
+// failure can be told from a TCP one.
+var bindHostPortSpecRe = regexp.MustCompile(`(?i)(` +
+	`failed to bind host port for |` +
+	`failed to bind host port |` +
+	`Bind for |` +
+	`listen tcp4 |listen tcp6 |listen tcp |` +
+	`listen udp4 |listen udp6 |listen udp |` +
+	`exposing port TCP |exposing port UDP ` +
+	`)(?:\[[0-9A-Fa-f:.%a-zA-Z]*\]|::|[0-9A-Za-z_.%-]+):([0-9]{1,5})(?:-([0-9]{1,5}))?(?:[:/\s]|$)`)
+
+// HostPortSpecsInComposeError is HostPortsInComposeError with the transport
+// protocol kept, so a holder publishing the port on the other protocol is not
+// blamed for the conflict.
+func HostPortSpecsInComposeError(text string) []PortSpec {
+	lower := strings.ToLower(text)
+	if !strings.Contains(lower, "address already in use") && !strings.Contains(lower, "already allocated") {
+		return nil
+	}
+	seen := map[PortSpec]bool{}
+	var specs []PortSpec
+	for _, m := range bindHostPortSpecRe.FindAllStringSubmatchIndex(text, -1) {
+		lo, err := strconv.Atoi(text[m[4]:m[5]])
+		if err != nil {
+			continue
+		}
+		hi := lo
+		if m[6] >= 0 {
+			if h, err := strconv.Atoi(text[m[6]:m[7]]); err == nil {
+				hi = h
+			}
+		}
+		if hi < lo {
+			lo, hi = hi, lo
+		}
+		proto := bindSpecProto(text[m[2]:m[3]], text[m[3]:])
+		for p := lo; p <= hi && p <= 65535; p++ {
+			spec := PortSpec{Port: p, Proto: proto}
+			if p > 0 && !seen[spec] {
+				seen[spec] = true
+				specs = append(specs, spec)
+			}
+		}
+	}
+	sort.Slice(specs, func(i, j int) bool {
+		if specs[i].Port != specs[j].Port {
+			return specs[i].Port < specs[j].Port
+		}
+		return specs[i].Proto < specs[j].Proto
+	})
+	return specs
+}
+
+// bindSpecProto decides a bind failure's transport from its phrase and the bind
+// spec that starts at the matched host. UDP is explicit in the phrase ("listen
+// udp", "exposing port UDP") or in a /udp suffix of the spec, including the
+// container-side "HOST:PORT:CONTAINER:PORT/udp" form. Everything else is TCP.
+func bindSpecProto(phrase, specRest string) string {
+	if strings.Contains(strings.ToLower(phrase), "udp") {
+		return "udp"
+	}
+	spec := specRest
+	if i := strings.IndexAny(spec, " \t\r\n"); i >= 0 {
+		spec = spec[:i]
+	}
+	spec = strings.TrimRight(spec, ":/")
+	if strings.HasSuffix(strings.ToLower(spec), "/udp") {
+		return "udp"
+	}
+	return "tcp"
+}
+
 // listContainerPublications queries the resolved runtime for the RUNNING
 // containers with their published ports and compose labels. Only a running
 // container can actually hold a host port, so stopped containers are excluded --
@@ -404,6 +563,7 @@ func parseContainerPublications(out string) []containerPublication {
 		pubs = append(pubs, containerPublication{
 			Name:        name,
 			Ports:       ParsePublishedPorts(row.Ports),
+			Specs:       ParsePublishedPortSpecs(row.Ports),
 			Project:     sanitizeLabelValue(labels["com.docker.compose.project"]),
 			ConfigFiles: sanitizeLabelValue(labels["com.docker.compose.project.config_files"]),
 			WorkingDir:  sanitizeLabelValue(labels["com.docker.compose.project.working_dir"]),
@@ -523,6 +683,69 @@ func ParsePublishedPorts(s string) []int {
 	}
 	sort.Ints(ports)
 	return ports
+}
+
+// ParsePublishedPortSpecs is ParsePublishedPorts with the protocol kept. The
+// mapping's protocol is the suffix after the container port ("...->8102/udp");
+// a mapping with no protocol suffix is TCP.
+func ParsePublishedPortSpecs(s string) []PortSpec {
+	seen := map[PortSpec]bool{}
+	var specs []PortSpec
+	addRange := func(lo, hi int, proto string) {
+		if hi < lo {
+			lo, hi = hi, lo
+		}
+		if lo < 1 {
+			lo = 1
+		}
+		if hi > 65535 {
+			hi = 65535
+		}
+		for p := lo; p <= hi; p++ {
+			spec := PortSpec{Port: p, Proto: proto}
+			if !seen[spec] {
+				seen[spec] = true
+				specs = append(specs, spec)
+			}
+		}
+	}
+	for _, mapping := range strings.Split(s, ",") {
+		mapping = strings.TrimSpace(mapping)
+		arrow := strings.Index(mapping, "->")
+		if arrow < 0 {
+			continue
+		}
+		hostSide := strings.TrimSpace(mapping[:arrow])
+		containerSide := strings.TrimSpace(mapping[arrow+2:])
+		proto := "tcp"
+		if strings.HasSuffix(strings.ToLower(containerSide), "/udp") {
+			proto = "udp"
+		}
+		colon := strings.LastIndex(hostSide, ":")
+		if colon < 0 {
+			continue
+		}
+		spec := strings.TrimSpace(hostSide[colon+1:])
+		parts := strings.SplitN(spec, "-", 2)
+		lo, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil {
+			continue
+		}
+		hi := lo
+		if len(parts) == 2 {
+			if h, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
+				hi = h
+			}
+		}
+		addRange(lo, hi, proto)
+	}
+	sort.Slice(specs, func(i, j int) bool {
+		if specs[i].Port != specs[j].Port {
+			return specs[i].Port < specs[j].Port
+		}
+		return specs[i].Proto < specs[j].Proto
+	})
+	return specs
 }
 
 // readInstalledServices reads <configDir>/citadel.yaml for the services dir

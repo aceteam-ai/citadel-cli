@@ -36,9 +36,9 @@ func serviceStartComposeFailure(engineBin, output, configDir string) error {
 // container can be identified). configDir is the node config dir containing
 // citadel.yaml; its services/ subdir is where the managed compose files live.
 func composePortConflictHint(engineBin, output, configDir string) string {
-	ports := catalog.HostPortsInComposeError(output)
-	if len(ports) == 0 {
+	specs := catalog.HostPortSpecsInComposeError(output)
+	if len(specs) == 0 {
 		return ""
 	}
-	return catalog.PortConflictHint(ports, filepath.Join(configDir, "services"), engineBin)
+	return catalog.PortConflictHintFor(specs, filepath.Join(configDir, "services"), engineBin)
 }
