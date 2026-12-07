@@ -290,7 +290,9 @@ func (m StatusModel) View() string {
 	// Peers section (if any)
 	if len(m.data.Peers) > 0 {
 		sb.WriteString(m.divider(boxWidth))
-		sb.WriteString(m.boxLine(lipgloss.NewStyle().Bold(true).Foreground(tui.ColorSecondary).Render("NETWORK PEERS"), boxWidth))
+		peersTitle := lipgloss.NewStyle().Bold(true).Foreground(tui.ColorSecondary).Render("NETWORK PEERS") +
+			" " + tui.MutedStyle.Render("("+PeerProtocolNote(m.data.PeersSource)+")")
+		sb.WriteString(m.boxLine(peersTitle, boxWidth))
 
 		for _, peer := range m.data.Peers {
 			peerLine := m.formatPeerLine(peer)
@@ -476,8 +478,8 @@ func (m StatusModel) formatPeerLine(peer PeerInfo) string {
 			extra += " " + tui.MutedStyle.Render("["+peer.ConnType+"]")
 		}
 	}
-	if peer.Protocol != "" {
-		extra += " " + tui.MutedStyle.Render("{"+peer.Protocol+"}")
+	if protocol := PeerProtocolText(m.data.PeersSource, peer.Protocol); protocol != "" {
+		extra += " " + tui.MutedStyle.Render("{"+protocol+"}")
 	}
 
 	return fmt.Sprintf("  %s %s %s", indicator, name, extra)
@@ -544,4 +546,33 @@ func RunDashboard(data StatusData, refreshFn func() (StatusData, error)) error {
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := p.Run()
 	return err
+}
+
+// Sources of the peers' WireGuard protocol values (StatusData.PeersSource).
+const (
+	// PeersSourceWorker: the running worker's own sessions, read over loopback.
+	PeersSourceWorker = "worker"
+	// PeersSourceLocal: no worker answered; any value is from the status
+	// command's own freshly started sessions.
+	PeersSourceLocal = "local"
+)
+
+// PeerProtocolText returns the protocol an interactive view may show for a
+// peer. Only a value read from the running worker is the node's; a "local"
+// (or unknown) source describes the CLI process's own session, so it is
+// withheld rather than presented as the node's.
+func PeerProtocolText(source, protocol string) string {
+	if source != PeersSourceWorker {
+		return ""
+	}
+	return protocol
+}
+
+// PeerProtocolNote names, for an interactive view, whose sessions the protocol
+// values describe.
+func PeerProtocolNote(source string) string {
+	if source == PeersSourceWorker {
+		return "protocol: worker sessions"
+	}
+	return "protocol: no worker answered, not shown"
 }

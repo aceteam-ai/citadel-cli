@@ -21,10 +21,23 @@ with the protocol of its own sessions, on its existing loopback status port:
 GET http://127.0.0.1:<status-port>/mesh/peers
 ```
 
-The route is registered only when the worker runs its status server, is served
-only to direct loopback callers (a mesh peer, a LAN caller or a request carrying
-a forwarding header gets 403), and carries just hostname, mesh IP, online state
-and protocol per peer, capped at 512 peers.
+The route is registered only when the worker runs its status server (a
+`citadel work` started with `--status-port`). It is served only to callers whose
+source address is loopback and whose request carries no forwarding header
+(`X-Forwarded-For`, `Forwarded`, `X-Real-IP`); a mesh peer, a LAN caller or a
+request an HTTP proxy relayed with such a header gets 403. This gate does not
+identify the caller: any local process can read the route, and a plain TCP
+forwarder that dials loopback and adds no header is admitted, because nothing
+marks that connection as relayed. The reply is therefore limited to hostname,
+mesh IP, online state and protocol per peer, capped at 512 peers, and should be
+treated as readable by anything on the machine.
+
+The control-center TUI's worker does not run a status
+server, so it serves no `/mesh/peers`. Wiring the route there would need a new
+loopback listener, which the control center deliberately does not open. With
+only a control-center worker running, `citadel status` finds no worker answer
+and reports `peersSource` as `local`; use `citadel work --status-port` for a
+canary.
 
 ## Checking it
 
@@ -40,7 +53,10 @@ citadel status --json     # .peers[].protocol and .peersSource
 - `local`: no worker answered (no status server, a worker built before this
   route, or none running), so any protocol shown comes from the status command's
   own freshly started sessions. The text output says so; do not treat it as the
-  worker's handshake.
+  worker's handshake. The interactive dashboards (`citadel dashboard` and
+  `citadel status --interactive`) label the source in the Peers heading and do not
+  show a protocol at all when the source is `local`; only `--json` and the text
+  output still carry the local value.
 
 For a release canary on a node that runs a worker, after the new binary is
 running and the peer under test is online:

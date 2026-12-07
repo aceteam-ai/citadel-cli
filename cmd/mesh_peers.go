@@ -9,12 +9,13 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
+	"github.com/aceteam-ai/citadel-cli/internal/tui/dashboard"
 )
 
 // Peer-list sources reported by `citadel status`.
 const (
-	peersSourceWorker = "worker" // protocols come from the running worker's own sessions
-	peersSourceLocal  = "local"  // protocols come from this CLI process's own sessions
+	peersSourceWorker = dashboard.PeersSourceWorker // protocols come from the running worker's own sessions
+	peersSourceLocal  = dashboard.PeersSourceLocal  // protocols come from this CLI process's own sessions
 )
 
 // workerMeshPeers is the running worker's provider for GET /mesh/peers. It

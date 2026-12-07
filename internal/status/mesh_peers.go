@@ -45,10 +45,16 @@ const MeshPeersSourceWorker = "worker"
 // MeshPeersProvider reads the running worker's own view of its mesh peers.
 type MeshPeersProvider func(ctx context.Context) ([]MeshPeer, error)
 
-// requireLoopbackDirect admits only a direct loopback connection. Unlike
-// requireStatusRead it refuses a forwarded request, a mesh peer and a token:
-// the peers route exists for the operator on this machine, so no proxy hop is
-// allowed to relay it to anyone else.
+// requireLoopbackDirect admits only a connection whose source address is
+// loopback and that carries no forwarding header (X-Forwarded-For, Forwarded,
+// X-Real-IP). Unlike requireStatusRead it refuses a mesh peer, a LAN caller
+// and a token, and it refuses a request an HTTP proxy relayed with a
+// forwarding header. It does not identify the caller: any local process can
+// connect, and a plain TCP forwarder that dials loopback and adds no header is
+// indistinguishable from a local client. The route is therefore safe only
+// because its reply is limited to hostname, mesh address, online state and
+// protocol; it is not an access boundary against anything running on this
+// machine.
 func requireLoopbackDirect(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ip, ok := addrIP(r.RemoteAddr)
