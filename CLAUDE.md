@@ -6040,12 +6040,12 @@ launchd is the supervisor, so none of the Windows `--background` supervisor is
 ported. `service.LaunchAgent` owns the per-user agent (label and plist shape
 shared with the `init` agent through `renderLaunchdPlist`, so an earlier init
 agent is adopted and rewritten only when its content differs). Every side effect
-is a field (`Run` launchctl runner, `StatExe`, `Home`, `Euid`), so
+is a field (`Run` launchctl runner, `StatExe`, `Home`, `Euid`, `WritePlist`), so
 `launchagent_test.go` and `cmd/local_setup_worker_mac_test.go` run on Linux
 with a fake runner and a temp home; `NewUserLaunchAgent` (`user_darwin.go`) is
 the only production wiring. What each method decides: `Enable` writes the plist
 (refuses root, and a binary this user does not own or others can write,
-`checkExe`) and boots out a job loaded from older content; `Start` is a no-op
+`checkExe`) and boots out a job loaded from older content; a failed stop rolls the plist back, and a rollback that also fails returns both errors so the kept plist is visible; `Start` is a no-op
 for a running job, refuses a Login Items switch-off (`print-disabled`), empties
 a log past `LaunchAgentLogMaxBytes` (through an `O_NOFOLLOW` descriptor), then
 bootstraps into `gui/<uid>`. There is no legacy `load`/`unload` fallback: those

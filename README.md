@@ -211,6 +211,14 @@ Or as a one-liner:
 brew install aceteam-ai/tap/citadel
 ```
 
+> **Note for sign-in autostart.** The macOS setup page and
+> `citadel worker autostart enable` install a per-user LaunchAgent that runs
+> Citadel at sign-in. It refuses an executable when any folder above the
+> binary is writable by group or other -- which includes an Intel Homebrew
+> `/usr/local/bin` (typically `user:admin` 775). If the agent refuses the
+> Homebrew path, install Citadel under `~/.local/bin` instead (the one-line
+> installer above does this).
+
 #### Go Install
 
 If you have Go 1.21+ installed:
