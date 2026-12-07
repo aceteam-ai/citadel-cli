@@ -29,6 +29,8 @@ func threadFromPath(home, harness, target string) string {
 		root = filepath.Join(home, ".claude", "projects")
 	case "codex":
 		root = filepath.Join(home, ".codex", "sessions")
+	case "qwen":
+		root = filepath.Join(home, ".qwen", "projects")
 	default:
 		return ""
 	}
@@ -41,6 +43,11 @@ func threadFromPath(home, harness, target string) string {
 	if harness == "claude" && len(parts) == 2 {
 		id = strings.TrimSuffix(parts[1], ".jsonl")
 		if id == parts[1] {
+			return ""
+		}
+	} else if harness == "qwen" && len(parts) == 3 && parts[1] == "chats" {
+		id = strings.TrimSuffix(parts[2], ".jsonl")
+		if id == parts[2] {
 			return ""
 		}
 	} else if harness == "codex" && len(parts) == 4 && sessionDate.MatchString(strings.Join(parts[:3], "/")) {
@@ -100,7 +107,7 @@ func readThreadFDs(ctx context.Context, procRoot, home string, pid int32, harnes
 // nativeThreadID shares the before/after UID and process-birth check used by
 // argv observation. A replaced process cannot inherit descriptor metadata.
 func nativeThreadID(ctx context.Context, uid int32, expected Process, home, procRoot, harness string, identity func(context.Context) ([]int32, int64, error)) (string, error) {
-	if harness != "claude" && harness != "codex" {
+	if !TranscriptHarness(harness) {
 		return "", nil
 	}
 	ids, err := nativeArgv(ctx, uid, expected, identity, func(ctx context.Context) ([]string, error) {

@@ -144,6 +144,12 @@ var uuid = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-
 var gitHead = regexp.MustCompile(`^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
 var nativeClaudeVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-z0-9.-]+)?$`)
 
+// TranscriptHarness reports whether a lane of this harness can have its
+// conversation read from a local transcript file.
+func TranscriptHarness(harness string) bool {
+	return harness == "claude" || harness == "codex" || harness == "qwen"
+}
+
 // Detect recognizes the invoked program, not arbitrary prose mentioning one.
 // Node-based launchers are recognized only at argv[1]. No prompt text returns.
 func Detect(argv []string) (string, string) {
@@ -173,11 +179,27 @@ func Detect(argv []string) (string, string) {
 		return "other", ""
 	}
 	thread := ""
+	forked := false
 	for i := index + 1; i < len(argv); i++ {
 		arg := argv[i]
 		if base == "codex" && (arg == "resume" || arg == "fork") && i+1 < len(argv) && uuid.MatchString(argv[i+1]) {
 			thread = argv[i+1]
 			break
+		}
+		if base == "qwen" {
+			// --resume <id> with --fork-session continues into a NEW session, so
+			// the id on the command line is the parent and must not be returned.
+			if arg == "--fork-session" || strings.HasPrefix(arg, "--fork-session=") {
+				forked = true
+			}
+			for _, option := range []string{"--resume", "-r", "--session-id"} {
+				if arg == option && i+1 < len(argv) && uuid.MatchString(argv[i+1]) {
+					thread = argv[i+1]
+				}
+				if value, ok := strings.CutPrefix(arg, option+"="); ok && uuid.MatchString(value) {
+					thread = value
+				}
+			}
 		}
 		if base == "claude" {
 			for _, option := range []string{"--resume", "--session-id"} {
@@ -189,6 +211,9 @@ func Detect(argv []string) (string, string) {
 				}
 			}
 		}
+	}
+	if forked {
+		thread = ""
 	}
 	return base, thread
 }
@@ -377,7 +402,7 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 			} else if harnessTree[observed.Parent] && (harness == "other" || harness == p.Harness) {
 				harnessTree[pid] = true
 			}
-			supported := p.Harness == "claude" || p.Harness == "codex"
+			supported := p.Harness == "claude" || p.Harness == "codex" || p.Harness == "qwen"
 			if harnessTree[pid] && supported && harness == p.Harness && thread != "" {
 				pidThreads[pid] = strings.ToLower(thread)
 			}
@@ -458,7 +483,7 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 		summarized := 0
 		for i := range r.Panes {
 			p := &r.Panes[i]
-			if (p.Harness != "claude" && p.Harness != "codex") || !uuid.MatchString(p.ThreadID) {
+			if !TranscriptHarness(p.Harness) || !uuid.MatchString(p.ThreadID) {
 				continue
 			}
 			if ctx.Err() != nil {
@@ -625,7 +650,7 @@ var adapterVersionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,30}/[0-9]
 // lane with a supported harness and a thread, a digest scrubbed again and cut
 // to MaxDigestRunes, and every other field a closed shape.
 func cleanTranscript(harness, thread string, in *Transcript) *Transcript {
-	if in == nil || (harness != "claude" && harness != "codex") || thread == "" {
+	if in == nil || !TranscriptHarness(harness) || thread == "" {
 		return nil
 	}
 	if !in.Available {

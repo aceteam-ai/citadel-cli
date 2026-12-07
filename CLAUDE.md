@@ -1263,7 +1263,7 @@ environment, so same-user processes are outside the threat model; see
 by the platform side, not by this repo.
 
 `worker.SessionTranscriptReadHandler` owns `SESSION_TRANSCRIPT_READ`: a bounded
-page of a bound lane's Claude Code or Codex conversation. It takes the same exact
+page of a bound lane's Claude Code, Codex or Qwen Code conversation (`sessiontranscript.qwenAdapter`, `docs/session-transcript-reader.md`). It takes the same exact
 per-node stream, payload node id, live shell permission with passcode and
 `laneop.Service.VerifyBound` fence (before and after the read) as `LANE_OPERATION`
 capture. The harness and session id come from `cmd.newTranscriptResolver`'s

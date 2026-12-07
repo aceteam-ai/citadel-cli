@@ -62,7 +62,9 @@ func TestTranscriptResolverFindsOnlyTheObservedPane(t *testing.T) {
 		{Target: "%2", PanePID: 200, ServerPID: 9, Harness: "codex", ThreadID: "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE", HarnessPIDs: []int32{201}},
 		{Target: "%3", PanePID: 300, ServerPID: 9, Harness: "claude", HarnessPIDs: []int32{301}},
 		{Target: "%4", PanePID: 400, ServerPID: 9, Harness: "other", ThreadID: claudeID, HarnessPIDs: []int32{401}},
-		{Target: "%5", PanePID: 500, ServerPID: 9, Harness: "qwen", ThreadID: claudeID, HarnessPIDs: []int32{501}},
+		{Target: "%5", PanePID: 500, ServerPID: 9, Harness: "ace", ThreadID: claudeID, HarnessPIDs: []int32{501}},
+		{Target: "%6", PanePID: 600, ServerPID: 9, Harness: "qwen", ThreadID: "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE", HarnessPIDs: []int32{601, 602}},
+		{Target: "%7", PanePID: 700, ServerPID: 9, Harness: "qwen", HarnessPIDs: []int32{701}},
 	}}
 	calls := 0
 	resolve := newTranscriptResolver(func(context.Context) (laneinventory.Report, error) { calls++; return report, nil })
@@ -73,17 +75,22 @@ func TestTranscriptResolverFindsOnlyTheObservedPane(t *testing.T) {
 	if h, id, err := resolve(ctx, "200", "9", "201"); err != nil || h != "codex" || id != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" {
 		t.Fatalf("codex pane: %s %s %v", h, id, err)
 	}
+	if h, id, err := resolve(ctx, "600", "9", "602"); err != nil || h != "qwen" || id != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" {
+		t.Fatalf("qwen pane: %s %s %v", h, id, err)
+	}
 	for name, args := range map[string][3]string{
-		"no session observed":      {"300", "9", "301"},
-		"unsupported harness":      {"400", "9", "401"},
-		"harness without store":    {"500", "9", "501"},
-		"unknown pane":             {"999", "9", "101"},
-		"other tmux server":        {"100", "8", "101"},
-		"not a number":             {"abc", "9", "101"},
-		"zero":                     {"0", "9", "101"},
-		"another harness in pane":  {"100", "9", "777"},
-		"harness pid not a number": {"100", "9", "x"},
-		"harness pid zero":         {"100", "9", "0"},
+		"qwen pane with no session observed": {"700", "9", "701"},
+		"qwen pane, another process":         {"600", "9", "603"},
+		"no session observed":                {"300", "9", "301"},
+		"unsupported harness":                {"400", "9", "401"},
+		"harness without store":              {"500", "9", "501"},
+		"unknown pane":                       {"999", "9", "101"},
+		"other tmux server":                  {"100", "8", "101"},
+		"not a number":                       {"abc", "9", "101"},
+		"zero":                               {"0", "9", "101"},
+		"another harness in pane":            {"100", "9", "777"},
+		"harness pid not a number":           {"100", "9", "x"},
+		"harness pid zero":                   {"100", "9", "0"},
 	} {
 		if _, _, err := resolve(ctx, args[0], args[1], args[2]); !errors.Is(err, worker.ErrSessionUnbound) {
 			t.Fatalf("%s resolved: %v", name, err)

@@ -1,7 +1,7 @@
 # Local session transcript reader
 
-`citadel sessions show <lane>` prints the newest turns of a bound Claude Code
-or Codex lane from this node's own harness files. `--json` prints the page and
+`citadel sessions show <lane>` prints the newest turns of a bound Claude Code,
+Codex or Qwen Code lane from this node's own harness files. `--json` prints the page and
 an index entry; `--before <cursor>` pages further back and `--after
 <newer_cursor>` returns turns appended since a page was read. It is local and
 read only: no network, no backend, no logger.
@@ -25,7 +25,11 @@ session id is the only selector. The lane inventory takes it from the pane's
 open transcript descriptors or, when none is open, from the harness process
 arguments (a resume or session-id flag); either way it names a session of the
 invoking user's own process and is confined to that user's files. `allowedRel` is the per-adapter path allowlist: a Claude file is
-`projects/<slug>/<id>.jsonl`, a Codex file is the dated `rollout-*-<id>.jsonl`.
+`projects/<slug>/<id>.jsonl`, a Codex file is the dated `rollout-*-<id>.jsonl`
+and a Qwen Code file is `.qwen/projects/<slug>/chats/<id>.jsonl`. Settings,
+`oauth_creds.json`, the `<id>.runtime.json` and title sidecars and every other
+name in that home never match. The `chats` directory is classified with `Lstat`
+too, so a link there is refused and cannot make a real session ambiguous.
 Auth and credential files never match. Opening uses the owner-checked, pinned-parent opener
 shared with session search. Because `os.Root` follows a symlink leaf inside the
 root whatever the open flags say, the reader classifies the leaf with `Lstat`
@@ -34,7 +38,7 @@ opening, requires the descriptor to be the file it checked. Lookup reads directo
 fixed bounds (a version 7 Codex id names its date), opens just the one match,
 and refuses an id that matches twice.
 
-Each adapter carries a version tag (`claude/1`, `codex/1`) and the release
+Each adapter carries a version tag (`claude/1`, `codex/1`, `qwen/1`) and the release
 line its synthetic fixtures were modelled on. A harness version outside that
 line sets `degraded` with a fixed reason; turns that still parse are returned,
 and the raw version text is never echoed. The fixtures are synthetic and no
@@ -43,6 +47,47 @@ real harness file was read to build them.
 `Reader.Summary` gives the index entry: `turns` (a lower bound unless
 `turns_exact`), `last_turn_at`, `bytes`, `adapter_version` and a digest of the
 last turn, scrubbed and at most 280 characters.
+
+## Qwen Code (`qwen/1`)
+
+The mapping follows `ChatRecord` in qwen-code's
+`packages/core/src/services/chatRecordingService.ts` at release v0.29.5 (commit
+`a0e171c6590aee49c8f4301c77daabe8f466e959`; the shape is the same at v0.29.2).
+The fixtures under `internal/sessiontranscript/testdata/qwen` are synthetic and
+record the same release. Each line is one record with a `type`:
+
+- `user`, `assistant` and `tool_result` records with a `message.parts` list are
+  turns. A `text` part is turn text, a `functionCall` part is a tool call and a
+  `functionResponse` part is a tool result (`tool` role). A `user` record with
+  no subtype, or `mid_turn_user_message`, and a `real_user` or `mod_prompt`
+  provenance is a turn; notification, cron, background-task, goal and agent
+  records are injected by the harness and are skipped, as is any record with
+  `isSidechain` or `agentId`.
+- A part with a `thought` flag that is anything but `false` is reasoning and is
+  never read; `thoughtSignature` is never read. A record that holds only
+  reasoning is not a turn.
+- `system` records (compression checkpoints, telemetry, titles, snapshots) and
+  the fields `usageMetadata`, `toolCallResult` (which can hold file contents),
+  `systemPayload` and inline data are never decoded into a turn.
+- Each record carries the CLI `version`. A major other than 0, or the literal
+  `unknown`, degrades with `unsupported_schema_version`; the text is not echoed.
+  A known record type whose `parts` is not a list degrades with
+  `unrecognized_shape`.
+
+Limits specific to Qwen Code:
+
+- The session comes from the harness process arguments (`--resume`/`-r` or
+  `--session-id` with a UUID). Qwen Code opens its chat file per write rather than
+  holding it, so the pane's descriptors rarely name it. A plain `qwen` lane with
+  neither flag resolves to `session_not_bound`. With `--fork-session` the
+  argument names the parent, so no session is bound.
+- Only the default home is read (`~/.qwen`). A custom runtime directory
+  (`QWEN_RUNTIME_DIR`) is not found and the read fails closed. Nothing sweeps
+  the `*.runtime.json` sidecars.
+- Turns are returned in file order, so turns from a branch that was rewound
+  still appear.
+- No real Qwen Code file was read to build this: the shape comes from the public
+  source, so acceptance against a live session happens after merge.
 
 ## SESSION_TRANSCRIPT_READ
 
@@ -66,7 +111,7 @@ Gating, in order (every refusal is a typed `reason`, with no content in it):
    the file was read. A changed binding returns `binding_mismatch` and the page is
    discarded.
 4. The node resolves the harness and session id itself, from its own observation
-   of the pane (the lane inventory). A pane with no observed Claude Code or Codex
+   of the pane (the lane inventory). A pane with no observed Claude Code, Codex or Qwen Code
    session returns `session_not_bound`. Only then is the file opened, by
    `sessiontranscript.OpenSession`.
 
@@ -114,7 +159,7 @@ session and shares a pane with exactly one session is still served that session.
 ## Lane inventory index
 
 `laneinventory.Collector` adds a `transcript` object to each lane with an
-observed Claude Code or Codex session: `available`, `turns`, `turns_exact`,
+observed Claude Code, Codex or Qwen Code session: `available`, `turns`, `turns_exact`,
 `last_turn_at`, `bytes`, `adapter_version` and `digest`. The digest is the
 reader's scrubbed digest, scrubbed again and cut to 280 characters on encode.
 At most 16 lanes per report get a summary (others report `available: false` and

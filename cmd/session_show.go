@@ -63,7 +63,7 @@ func resolveLane(panes []laneinventory.Pane, lane string) (harness, id string, e
 			continue
 		}
 		matched = true
-		if (p.Harness != "claude" && p.Harness != "codex") || !laneThreadID.MatchString(strings.ToLower(p.ThreadID)) {
+		if !laneinventory.TranscriptHarness(p.Harness) || !laneThreadID.MatchString(strings.ToLower(p.ThreadID)) {
 			continue
 		}
 		key := p.Harness + ":" + strings.ToLower(p.ThreadID)
@@ -94,7 +94,7 @@ func newSessionShowCommand(selected *string, open transcriptOpener, inventory fu
 	var before, after string
 	command := &cobra.Command{
 		Use:   "show <lane>",
-		Short: "Show the last turns of a lane's Claude Code or Codex conversation without ssh",
+		Short: "Show the last turns of a lane's Claude Code, Codex or Qwen Code conversation without ssh",
 		Long: "Reads the bound lane's own transcript on this node, newest 50 turns at most, redacted and size capped.\n" +
 			"Use --before with the cursor from a page to go further back, and --after with newer_cursor to follow new turns.",
 		Args: cobra.ExactArgs(1), SilenceErrors: true, SilenceUsage: true,
