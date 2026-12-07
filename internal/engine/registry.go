@@ -73,12 +73,13 @@ func Default() *Registry {
 // the real table by TestRegistryEquivalence via the exported
 // worker.EngineReadyPath accessor.
 var readyPathByEngine = map[string]string{
-	"vllm":          "/health",
-	"sglang":        "/health",
-	"unlimited-ocr": "/v1/models",
-	"llamacpp":      "/v1/models",
-	"bonsai":        "/v1/models",
-	"ollama":        "/api/tags",
+	"vllm":            "/health",
+	"sglang":          "/health",
+	"unlimited-ocr":   "/v1/models",
+	"granite-docling": "/v1/models",
+	"llamacpp":        "/v1/models",
+	"bonsai":          "/v1/models",
+	"ollama":          "/api/tags",
 }
 
 // loadEstimateByEngine is a literal copy of internal/worker's
@@ -93,10 +94,11 @@ var readyPathByEngine = map[string]string{
 // all twelve, and this table exists to satisfy that for the six with no
 // named case the same way the real switch's fallthrough does.
 var loadEstimateByEngine = map[string]time.Duration{
-	"bonsai":        3 * time.Minute,
-	"vllm":          90 * time.Second,
-	"sglang":        90 * time.Second,
-	"unlimited-ocr": 90 * time.Second,
+	"bonsai":          3 * time.Minute,
+	"vllm":            90 * time.Second,
+	"sglang":          90 * time.Second,
+	"unlimited-ocr":   90 * time.Second,
+	"granite-docling": 90 * time.Second,
 	// The remaining six ServiceMap engines (llamacpp, ollama, and the four
 	// non-chat engines below) have no named case in the real switch, so they
 	// fall to its "default: 60s" branch -- translated verbatim, not applied
@@ -149,12 +151,13 @@ var nativeProcessEngines = map[string]bool{
 // Dialect shape. A later slice (Phase B, three dialect implementations) is
 // where this gets revisited if a real caller needs both.
 var dialectByEngine = map[string]RequestDialect{
-	"vllm":          OpenAIChat,
-	"sglang":        CompletionsOnly,
-	"ollama":        OllamaNative,
-	"llamacpp":      OpenAIChat,
-	"bonsai":        OpenAIChat,
-	"unlimited-ocr": OpenAIChat,
+	"vllm":            OpenAIChat,
+	"sglang":          CompletionsOnly,
+	"ollama":          OllamaNative,
+	"llamacpp":        OpenAIChat,
+	"bonsai":          OpenAIChat,
+	"unlimited-ocr":   OpenAIChat,
+	"granite-docling": OpenAIChat,
 }
 
 // buildRegistry translates the existing per-engine tables into one EngineSpec

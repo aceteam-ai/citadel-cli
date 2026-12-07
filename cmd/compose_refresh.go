@@ -253,15 +253,16 @@ func runningPublishedHostPort(engineBin, containerName string) (int, bool) {
 // pins this set against the actual compose templates so it cannot silently
 // disagree with what #1025/#1060 edited.
 var loopbackDriftEngines = map[string]struct{}{
-	"ollama":        {},
-	"vllm":          {},
-	"llamacpp":      {},
-	"bonsai":        {},
-	"unlimited-ocr": {},
-	"sglang":        {},
-	"extraction":    {},
-	"diffusers":     {},
-	"transcribe":    {},
+	"ollama":          {},
+	"vllm":            {},
+	"llamacpp":        {},
+	"bonsai":          {},
+	"unlimited-ocr":   {},
+	"granite-docling": {},
+	"sglang":          {},
+	"extraction":      {},
+	"diffusers":       {},
+	"transcribe":      {},
 }
 
 // isWildcardHostIP reports whether a published HostIp means "all interfaces".

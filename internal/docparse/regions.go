@@ -40,16 +40,30 @@ func mapBlockType(raw string) BlockType {
 	return BlockOther
 }
 
+// regionParse is parseRegions' result.
+type regionParse struct {
+	blocks []Block
+	// hasRegions is false when the output carried no region markers.
+	hasRegions bool
+	// sawGeometry is true when at least one block got a box.
+	sawGeometry bool
+	// badCoords is true when a marker's coordinates could not be read (for
+	// example a number too large for an int), so that block has no box even
+	// though the page size is known. It is distinct from an unknown page size,
+	// which drops every box and is reported as no_geometry.
+	badCoords bool
+}
+
 // parseRegions splits engine output into blocks. imgW/imgH are the page pixel
 // size (0 when unknown, in which case boxes are dropped rather than guessed).
-// hasRegions is false when the output carried no region markers.
-func parseRegions(content string, imgW, imgH int) (blocks []Block, hasRegions, sawGeometry bool) {
+func parseRegions(content string, imgW, imgH int) regionParse {
 	locs := regionMarker.FindAllStringSubmatchIndex(content, -1)
 	if len(locs) == 0 {
-		return nil, false, false
+		return regionParse{}
 	}
+	out := regionParse{hasRegions: true}
 	if pre := strings.TrimSpace(stripSpecialTokens(content[:locs[0][0]])); pre != "" {
-		blocks = append(blocks, Block{Type: BlockText, Text: pre})
+		out.blocks = append(out.blocks, Block{Type: BlockText, Text: pre})
 	}
 	for i, loc := range locs {
 		end := len(content)
@@ -58,24 +72,37 @@ func parseRegions(content string, imgW, imgH int) (blocks []Block, hasRegions, s
 		}
 		text := strings.TrimSpace(stripSpecialTokens(content[loc[1]:end]))
 		b := Block{Type: mapBlockType(content[loc[2]:loc[3]]), Text: text}
-		if box, ok := normalizeBox(content, loc, imgW, imgH); ok {
+		switch box, res := normalizeBox(content, loc, imgW, imgH); res {
+		case boxOK:
 			b.Box = box
-			sawGeometry = true
+			out.sawGeometry = true
+		case boxBadCoords:
+			out.badCoords = true
 		}
-		blocks = append(blocks, b)
+		out.blocks = append(out.blocks, b)
 	}
-	return blocks, true, sawGeometry
+	return out
 }
 
-func normalizeBox(content string, loc []int, imgW, imgH int) (*Box, bool) {
+type boxResult int
+
+const (
+	boxOK boxResult = iota
+	// boxNoPage: the page size is unknown, so pixels cannot be normalized.
+	boxNoPage
+	// boxBadCoords: a coordinate did not parse as an int.
+	boxBadCoords
+)
+
+func normalizeBox(content string, loc []int, imgW, imgH int) (*Box, boxResult) {
 	if imgW <= 0 || imgH <= 0 {
-		return nil, false
+		return nil, boxNoPage
 	}
 	var v [4]int
 	for i := 0; i < 4; i++ {
 		n, err := strconv.Atoi(content[loc[4+2*i]:loc[5+2*i]])
 		if err != nil {
-			return nil, false
+			return nil, boxBadCoords
 		}
 		v[i] = n
 	}
@@ -86,7 +113,7 @@ func normalizeBox(content string, loc []int, imgW, imgH int) (*Box, bool) {
 	if y0 > y1 {
 		y0, y1 = y1, y0
 	}
-	return &Box{X0: x0, Y0: y0, X1: x1, Y1: y1}, true
+	return &Box{X0: x0, Y0: y0, X1: x1, Y1: y1}, boxOK
 }
 
 // toGrid maps a pixel coordinate onto 0..GridSize, clamping out-of-page values.

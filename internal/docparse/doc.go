@@ -8,15 +8,16 @@
 // OutputFormat there. This package owns only the request/response shape, the
 // Backend interface an engine adapter implements, and the bounds every call
 // shares. An adapter for an engine whose native output differs from the
-// contract (Unlimited-OCR today, Granite Docling's DocLang next) maps it into
-// the contract and says honestly, through Response.Degraded, where it could
-// not.
+// contract (Unlimited-OCR's region markers, Granite Docling's DocLang) maps it
+// into the contract and says honestly, through Response.Degraded, where it
+// could not.
 //
-// Nothing calls this package yet: no job type or route is wired to it. Slice 2
-// adds the Granite Docling engine behind the same Backend interface, and slice
-// 3 adds node-default and per-request selection (Set.Parse already validates a
-// named engine against the registry, but with several backends installed and
-// no engine named it refuses instead of picking a default).
+// Nothing calls this package yet: no job type or route is wired to it. The
+// UnlimitedOCR and GraniteDocling adapters (citadel-cli#2298, slices 1 and 2)
+// sit behind the same Backend interface, and slice 3 adds node-default and
+// per-request selection (Set.Parse already validates a named engine against
+// the registry, but with several backends installed and no engine named it
+// refuses instead of picking a default).
 //
 // Bounds: input is capped at MaxInputBytes, an engine's output at
 // MaxOutputBytes and MaxBlocks, and every call runs under a deadline (the

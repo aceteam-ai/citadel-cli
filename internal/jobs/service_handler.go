@@ -20,6 +20,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
+	engineregistry "github.com/aceteam-ai/citadel-cli/internal/engine"
 	"github.com/aceteam-ai/citadel-cli/internal/externalengine"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
@@ -1438,6 +1439,8 @@ var serviceModelEnvVar = map[string]string{
 	"vllm":     "VLLM_MODEL",
 	"llamacpp": "LLAMACPP_MODEL",
 	"bonsai":   "BONSAI_MODEL",
+	// citadel-cli#2298: how the 500M size is selected on a node.
+	"granite-docling": "GRANITE_DOCLING_MODEL",
 }
 
 // ggufStoreDir returns the host directory the engine's compose file mounts at
@@ -1547,6 +1550,10 @@ func (h *ServiceHandler) persistServiceModel(ctx JobContext, svc manifestService
 	}
 	if !modelIDPattern.MatchString(model) {
 		return "", false, fmt.Errorf("invalid model identifier %q", model)
+	}
+	if !engineregistry.ModelAllowed(svc.Name, model) {
+		return "", false, fmt.Errorf("%w: %q is not a model %s serves (allowed: %s)",
+			ErrModelNotAllowed, model, svc.Name, strings.Join(engineregistry.AllowedModels(svc.Name), ", "))
 	}
 	composePath, err := h.resolveComposePath(svc)
 	if err != nil {

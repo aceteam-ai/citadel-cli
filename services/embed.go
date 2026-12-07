@@ -46,6 +46,9 @@ var UnlimitedOCRCompose string
 //go:embed compose/omnivoice.yml
 var OmniVoiceCompose string
 
+//go:embed compose/granite-docling.yml
+var GraniteDoclingCompose string
+
 // BonsaiDockerfile is the build-context Dockerfile for the bonsai service. It is
 // materialized to <config>/services/bonsai/Dockerfile (see WriteAuxFiles) so the
 // compose `build.context: ./bonsai` resolves on the node.
@@ -55,18 +58,19 @@ var BonsaiDockerfile string
 
 // ServiceMap provides a lookup for pre-packaged service compose files.
 var ServiceMap = map[string]string{
-	"ollama":        OllamaCompose,
-	"vllm":          VLLMCompose,
-	"llamacpp":      LlamacppCompose,
-	"sglang":        SGLangCompose,
-	"extraction":    ExtractionCompose,
-	"transcribe":    TranscribeCompose,
-	"diffusers":     DiffusersCompose,
-	"bonsai":        BonsaiCompose,
-	"kokoro":        KokoroCompose,
-	"tei":           TEICompose,
-	"unlimited-ocr": UnlimitedOCRCompose,
-	"omnivoice":     OmniVoiceCompose,
+	"ollama":          OllamaCompose,
+	"vllm":            VLLMCompose,
+	"llamacpp":        LlamacppCompose,
+	"sglang":          SGLangCompose,
+	"extraction":      ExtractionCompose,
+	"transcribe":      TranscribeCompose,
+	"diffusers":       DiffusersCompose,
+	"bonsai":          BonsaiCompose,
+	"kokoro":          KokoroCompose,
+	"tei":             TEICompose,
+	"unlimited-ocr":   UnlimitedOCRCompose,
+	"omnivoice":       OmniVoiceCompose,
+	"granite-docling": GraniteDoclingCompose,
 }
 
 // ServiceAuxFiles maps a service name to auxiliary build-context files
@@ -146,12 +150,13 @@ var darwinCapableServices = map[string]bool{
 // classified exactly once. Darwin uses the allow-list; live Linux hardware
 // policy uses this CUDA-only classification on proven NVIDIA absence.
 var linuxOnlyServices = map[string]bool{
-	"vllm":          true,
-	"sglang":        true,
-	"bonsai":        true,
-	"diffusers":     true,
-	"unlimited-ocr": true,
-	"omnivoice":     true,
+	"vllm":            true,
+	"sglang":          true,
+	"bonsai":          true,
+	"diffusers":       true,
+	"unlimited-ocr":   true,
+	"omnivoice":       true,
+	"granite-docling": true,
 }
 
 // availableServicesFor returns the sorted service names available on the given

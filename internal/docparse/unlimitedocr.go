@@ -3,16 +3,13 @@ package docparse
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg" // register decoders for page measurement
 	_ "image/png"
-	"io"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/engine"
@@ -37,8 +34,8 @@ type UnlimitedOCRConfig struct {
 	// Prompt overrides DefaultUnlimitedOCRPrompt.
 	Prompt string
 	// HTTPClient is used for the call. Default: a client that refuses
-	// redirects. Its Timeout is not relied on; the context carries the
-	// deadline.
+	// redirects. A supplied client is copied and the copy refuses redirects
+	// too. Its Timeout is not relied on; the context carries the deadline.
 	HTTPClient *http.Client
 }
 
@@ -69,9 +66,9 @@ func NewUnlimitedOCR(cfg UnlimitedOCRConfig) (*UnlimitedOCR, error) {
 	if base == "" {
 		base = fmt.Sprintf("http://127.0.0.1:%d", services.UnlimitedOCRHostPort)
 	}
-	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("docparse: invalid unlimited-ocr base URL %q", base)
+	base, err := validateBaseURL(UnlimitedOCREngine, base)
+	if err != nil {
+		return nil, err
 	}
 	model := cfg.Model
 	if model == "" {
@@ -86,13 +83,7 @@ func NewUnlimitedOCR(cfg UnlimitedOCRConfig) (*UnlimitedOCR, error) {
 	if prompt == "" {
 		prompt = DefaultUnlimitedOCRPrompt
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}}
-	}
-	return &UnlimitedOCR{baseURL: strings.TrimRight(base, "/"), model: model, prompt: prompt, client: client}, nil
+	return &UnlimitedOCR{baseURL: base, model: model, prompt: prompt, client: guardedClient(cfg.HTTPClient)}, nil
 }
 
 // Engine implements Backend.
@@ -108,42 +99,17 @@ func (a *UnlimitedOCR) Accepts(contentType string) bool {
 }
 
 type ocrChatRequest struct {
-	Model            string       `json:"model"`
-	Messages         []ocrMessage `json:"messages"`
-	MaxTokens        int          `json:"max_tokens"`
-	Temperature      float64      `json:"temperature"`
-	SkipSpecialToken bool         `json:"skip_special_tokens"`
-	VLLMXArgs        ocrXArgs     `json:"vllm_xargs"`
-}
-
-type ocrMessage struct {
-	Role    string    `json:"role"`
-	Content []ocrPart `json:"content"`
-}
-
-type ocrPart struct {
-	Type     string    `json:"type"`
-	Text     string    `json:"text,omitempty"`
-	ImageURL *ocrImage `json:"image_url,omitempty"`
-}
-
-type ocrImage struct {
-	URL string `json:"url"`
+	Model            string        `json:"model"`
+	Messages         []chatMessage `json:"messages"`
+	MaxTokens        int           `json:"max_tokens"`
+	Temperature      float64       `json:"temperature"`
+	SkipSpecialToken bool          `json:"skip_special_tokens"`
+	VLLMXArgs        ocrXArgs      `json:"vllm_xargs"`
 }
 
 type ocrXArgs struct {
 	NgramSize  int `json:"ngram_size"`
 	WindowSize int `json:"window_size"`
-}
-
-type ocrChatResponse struct {
-	Model   string `json:"model"`
-	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
 }
 
 // Parse implements Backend.
@@ -166,11 +132,8 @@ func (a *UnlimitedOCR) Parse(ctx context.Context, req Request) (*Response, error
 		maxTokens = DefaultMaxTokens
 	}
 	body, err := json.Marshal(ocrChatRequest{
-		Model: a.model,
-		Messages: []ocrMessage{{Role: "user", Content: []ocrPart{
-			{Type: "image_url", ImageURL: &ocrImage{URL: "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(req.Data)}},
-			{Type: "text", Text: a.prompt},
-		}}},
+		Model:     a.model,
+		Messages:  imagePromptMessage(ct, req.Data, a.prompt),
 		MaxTokens: maxTokens,
 		// Baidu's recipe: greedy decoding, special tokens kept (the region
 		// markers are special tokens) and the n-gram guard parameters.
@@ -181,40 +144,11 @@ func (a *UnlimitedOCR) Parse(ctx context.Context, req Request) (*Response, error
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/v1/chat/completions", bytes.NewReader(body))
+	parsed, err := postChat(ctx, a.client, a.baseURL, UnlimitedOCREngine, body)
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpResp, err := a.client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("docparse: unlimited-ocr request: %w", err)
-	}
-	defer httpResp.Body.Close()
-	if httpResp.StatusCode != http.StatusOK {
-		// The upstream body is not echoed: it can carry page content.
-		return nil, fmt.Errorf("%w: unlimited-ocr returned HTTP %d", ErrBadUpstream, httpResp.StatusCode)
-	}
-	// JSON escaping can inflate text, so the wire cap is twice the content cap.
-	const wireCap = 2 * MaxOutputBytes
-	raw, err := io.ReadAll(io.LimitReader(httpResp.Body, wireCap+1))
-	if err != nil {
-		return nil, fmt.Errorf("docparse: reading unlimited-ocr response: %w", err)
-	}
-	if len(raw) > wireCap {
-		return nil, fmt.Errorf("%w: response over %d bytes", ErrOutputTooLarge, wireCap)
-	}
-	var parsed ocrChatResponse
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("%w: undecodable unlimited-ocr response", ErrBadUpstream)
-	}
-	if len(parsed.Choices) == 0 {
-		return nil, fmt.Errorf("%w: no choices", ErrBadUpstream)
-	}
-	content := parsed.Choices[0].Message.Content
-	if len(content) > MaxOutputBytes {
-		return nil, fmt.Errorf("%w: completion %d bytes", ErrOutputTooLarge, len(content))
-	}
+	content := parsed.Content
 
 	w, h := pageSize(req.Data, ct)
 	resp := &Response{
@@ -231,13 +165,16 @@ func (a *UnlimitedOCR) Parse(ctx context.Context, req Request) (*Response, error
 		resp.Format = e.Spec().OutputFormat
 	}
 
-	blocks, hasRegions, sawGeometry := parseRegions(content, w, h)
+	rp := parseRegions(content, w, h)
 	switch {
-	case hasRegions:
-		resp.Blocks = blocks
-		resp.Markdown = renderMarkdown(blocks)
-		if !sawGeometry {
+	case rp.hasRegions:
+		resp.Blocks = rp.blocks
+		resp.Markdown = renderMarkdown(rp.blocks)
+		if !rp.sawGeometry {
 			resp.degrade(ReasonNoGeometry)
+		}
+		if rp.badCoords {
+			resp.degrade(ReasonBadGeometry)
 		}
 	default:
 		clean := strings.TrimSpace(stripSpecialTokens(content))
@@ -252,20 +189,10 @@ func (a *UnlimitedOCR) Parse(ctx context.Context, req Request) (*Response, error
 	if len(resp.Blocks) > MaxBlocks {
 		return nil, fmt.Errorf("%w: %d blocks", ErrOutputTooLarge, len(resp.Blocks))
 	}
-	if parsed.Choices[0].FinishReason == "length" {
+	if parsed.FinishReason == "length" {
 		resp.degrade(ReasonTruncated)
 	}
 	return resp, nil
-}
-
-func (r *Response) degrade(reason string) {
-	r.Degraded = true
-	for _, existing := range r.DegradedReasons {
-		if existing == reason {
-			return
-		}
-	}
-	r.DegradedReasons = append(r.DegradedReasons, reason)
 }
 
 // pageSize decodes only the image header; 0,0 when unmeasurable.

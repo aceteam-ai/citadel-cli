@@ -4285,9 +4285,18 @@ PDF page in; Markdown, blocks on a 0..1000 grid, page metadata and a degraded
 flag out). `docparse.UnlimitedOCR` owns the Unlimited-OCR mapping, including
 when a response is degraded; `docparse.Set` owns validation, engine routing and
 the output bounds. `status.Collector.documentParseEngines` owns the
-`document_parse` heartbeat field. Nothing dispatches to `docparse` yet; the
-Granite Docling engine, node-default/per-request selection and hotswap are later
-slices.
+`document_parse` heartbeat field. Nothing dispatches to `docparse` yet;
+node-default/per-request selection and hotswap are later slices.
+
+`docparse.GraniteDocling` (slice 2) owns the `granite-docling` engine's request
+and degraded-reason policy; `parseDocLang` (`doclang.go`) owns the DocLang to
+Markdown/blocks conversion and its bounds, and `testdata/granite_page.doclang`
+is a synthetic fixture, not real engine output. Which DocLang tags it knows is
+the function's own business: read `dlKnown`, do not copy the list. Its image is
+pinned by digest and its compose hash is registered; the benchmark slice owns
+confirming the image's transformers version and the tag coverage against real
+output. `engine.ModelVRAMEstimateMB` holds the per-size estimates.
+`scripts/granite-docling-smoke.sh` is the manual GPU-host check.
 
 ### Per-engine tables are hand-synced, not generated (citadel #685, #686)
 
