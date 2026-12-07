@@ -30,9 +30,11 @@ type ocFix struct {
 	n    int
 }
 
-func ocSchema(t *testing.T) string {
+func ocSchema(t *testing.T) string { return ocSchemaFile(t, "schema.sql") }
+
+func ocSchemaFile(t *testing.T, name string) string {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/opencode/schema.sql")
+	raw, err := os.ReadFile("testdata/opencode/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +42,14 @@ func ocSchema(t *testing.T) string {
 }
 
 func newOcFix(t *testing.T) *ocFix {
+	t.Helper()
+	f := newOcFixWith(t, "schema.sql")
+	f.session(ocSession, "1.19.6")
+	return f
+}
+
+// newOcFixWith builds a database from the named schema files.
+func newOcFixWith(t *testing.T, schemas ...string) *ocFix {
 	t.Helper()
 	home := t.TempDir()
 	dir := filepath.Join(home, ".local", "share", "opencode")
@@ -54,10 +64,11 @@ func newOcFix(t *testing.T) *ocFix {
 	w.SetMaxOpenConns(1)
 	f.w = w
 	t.Cleanup(func() { w.Close() })
-	if _, err := w.Exec(ocSchema(t)); err != nil {
-		t.Fatal(err)
+	for _, name := range schemas {
+		if _, err := w.Exec(ocSchemaFile(t, name)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	f.session(ocSession, "1.19.6")
 	return f
 }
 

@@ -58,7 +58,7 @@ retained-payload secret and is dropped from every retained copy.
 
 `laneop.harnessExecutables` is the list of harnesses a binding can name, and
 the executable names each is pinned from on the worker's `PATH`. Codex, Claude
-Code and Qwen Code take the same path: the same process, pane and label proof,
+Code, Qwen Code and opencode take the same path: the same process, pane and label proof,
 the same pinned-inode process check, the same ticket, and the same
 bound-process recheck around capture and send. A Qwen Code install is the npm
 script `@qwen-code/qwen-code` (the harness registry's `binary` for the `qwen`
@@ -78,6 +78,57 @@ for a script wrapper whose direct child is a pinned native binary, so any other
 shape refuses. A child that does not name the pinned script as its first
 argument does not match and is not a candidate. Neither shape has been observed
 against a live Qwen Code.
+
+### opencode lanes
+
+The harness name is `opencode`, the name the transcript reader and the lane
+inventory already use, and the harness registry's `binary` for that entry is
+`opencode` (`TestOpencodeExecutableMatchesRegistry`). As for Qwen, the platform
+side has to learn the name before it can bind an opencode lane. `opencode-ai`,
+`OpenCode` and `opencode2` are refused.
+
+An opencode install is one of two shapes, and both are covered by the existing
+pinned-inode rules with no opencode-specific code:
+
+- The native executable itself: a curl or Homebrew install, or the 2.x npm
+  wrapper package after its postinstall has hard-linked the native binary over
+  its `bin` stub (`script/postinstall.mjs` and `script/pack.ts` at v2.4.5). The
+  pane then runs the pinned file, checked by `/proc/<pid>/exe` against the
+  pinned inode.
+- A node launcher script that spawns the native binary and waits (the 1.x
+  `bin/opencode`, and the 2.x `opencode.cjs`). The identified process is the
+  pinned `node` running that exact script, as for Qwen Code. The native child
+  is not pinned and is never the identified process, and the launcher lives as
+  long as the child does.
+
+A 2.x npm install made with scripts disabled leaves a stub that exits at once,
+so nothing ever matches it. The shapes are read from the packaging source of
+opencode v1.19.6 (the node launcher `packages/opencode/bin/opencode`) and v2.4.5;
+no live opencode install was inspected. A pinned opencode
+process never satisfies another harness's binding, or the other way round. The
+`opencode2` alias command is not pinned: a pane started through it does not
+bind.
+
+A pinned launcher attests the wrapper, not the program it runs. The pinned
+`node` and script prove that the process in the pane is the installed
+`opencode.cjs`; they say nothing about the child it spawns. That launcher runs
+whatever `OPENCODE_BIN_PATH` names, or a cached `.opencode` beside the script,
+or else the platform binary found under `node_modules`, so a same-user process
+that controls its environment or those files decides what actually runs. This
+is outside the same-user threat model above and costs nothing for capture,
+which only reads the pane. It must be resolved before opencode becomes
+sendable: either attest the child (its executable inode, or the launcher's
+environment) or accept only the native shape. Do not add `opencode` to
+`sendableHarnesses` without that.
+
+opencode is not in `sendableHarnesses`. `lane_send` to an opencode lane refuses
+with `harness_send_unsupported` before anything is typed or written to the
+ledger, exactly as for Qwen Code (`TestOpencodeSendRefusesBeforeTypingOrLedgerWrite`),
+and capture works (`TestOpencodeCaptureStillWorks`). There are no screens
+captured from a live opencode terminal, so how its input box, busy marker and
+confirmation dialogs read in a plain capture is not established. Lifting the
+refusal needs live-capture fixtures and a reviewed recognizer in `screen.go`,
+then adding `opencode` to `sendableHarnesses`.
 
 ### Screen recognition for Qwen Code lanes
 
@@ -110,9 +161,9 @@ delay other lanes' binds. A per-peer seat cap would not add protection: any
 process running as that user can open more connections, so the limit is on the
 user, not on a peer identity.
 
-## Send is refused for Qwen Code lanes
+## Send is refused for Qwen Code and opencode lanes
 
-A Qwen Code lane binds and can be captured, but `lane_send` refuses it with
+A Qwen Code or opencode lane binds and can be captured, but `lane_send` refuses it with
 `harness_send_unsupported` (a successful result with `status: rejected`, like
 every other send refusal). `ReadScreen` has no reviewed Qwen recognizer: the
 empty Qwen box always shows a placeholder, the busy guard looks for
@@ -168,4 +219,4 @@ Residuals, which refuse with `harness_unverified` rather than send:
   bound before this record existed and has not sent since.
 
 Lifting the Qwen refusal needs live-capture fixtures and a recognizer in
-`screen.go`, then adding `qwen` to `sendableHarnesses`.
+`screen.go`, then adding `qwen` to `sendableHarnesses`; the opencode refusal is lifted the same way.

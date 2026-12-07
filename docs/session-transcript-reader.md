@@ -39,7 +39,7 @@ opening, requires the descriptor to be the file it checked. Lookup reads directo
 fixed bounds (a version 7 Codex id names its date), opens just the one match,
 and refuses an id that matches twice.
 
-Each adapter carries a version tag (`claude/1`, `codex/1`, `qwen/1`, `opencode/1`, `pi/1`) and the release
+Each adapter carries a version tag (`claude/1`, `codex/1`, `qwen/1`, `opencode/1`, `opencode/2`, `pi/1`) and the release
 line its synthetic fixtures were modelled on. A harness version outside that
 line sets `degraded` with a fixed reason; turns that still parse are returned,
 and the raw version text is never echoed. The fixtures are synthetic and no
@@ -90,7 +90,7 @@ Limits specific to Qwen Code:
 - No real Qwen Code file was read to build this: the shape comes from the public
   source, so acceptance against a live session happens after merge.
 
-## opencode (`opencode/1`)
+## opencode (`opencode/1` and `opencode/2`)
 
 opencode keeps every session in one SQLite database, so there is no file per
 session and no byte offset to tail. `sessiontranscript.OpenOpencode` opens
@@ -161,13 +161,61 @@ checked. That last window is reachable only by the same account. A channel datab
 (`opencode-<channel>.db`), an `OPENCODE_DB` override and an `XDG_DATA_HOME` override are not
 found, and the read fails closed.
 
-Schema. A database that lacks one of the three tables, a column or an index above reports
-`degraded` with `unrecognized_shape` and no turns. A database in the later layout
-(`session_v2`, `session_message`, `session_part`, opencode 2.x) reports
-`unsupported_schema_version`. A session whose recorded opencode version is not a 1.x release
-returns the turns that parse with `unsupported_schema_version`. A message row or part that does
-not decode is counted in `skipped` and degrades the page. Supporting the 2.x layout is a
-separate adapter.
+Schema. A database whose tables, columns or indexes match neither layout reports
+`degraded` with `unrecognized_shape` and no turns. A database that has the 2.x tables
+(`session_v2`) but not as the mapping below expects reports `unsupported_schema_version`. A
+session whose recorded opencode version is outside the layout's supported majors returns the turns
+that parse with `unsupported_schema_version`. A message row or part that does not decode is counted
+in `skipped` and degrades the page.
+
+### opencode 2.x (`opencode/2`)
+
+opencode 2.x stores a session in `session_v2`, `session_message` and `session_part` in the same
+`opencode.db`, and keeps the 1.x tables beside them for sessions that predate it. The layout is
+chosen per session when the database is opened (`OpencodeDB.probe`): a session found in
+`session_v2` is read as 2.x, even if the 1.x tables hold a stale copy of it; a session found only
+in `session` is read as 1.x; one found in neither is not found. Everything above (path, read only
+open, retry, caps, `octet_length` size checks, held-back newest message, always-yield first row,
+redaction) applies unchanged. Only the mapping and the cursor key differ. The mapping follows
+opencode v2.4.5 (commit `891bb1ba27226896e237752663fa4d9e5067ed1d`, repository `sst/opencode`, now
+`anomalyco/opencode`; the owners are listed in `adapter_opencode_v2.go`), and the synthetic fixture
+DDL in `testdata/opencode/schema_v2.sql` is copied from its migrations.
+
+- Rows. A `session_message` row has a `type` column and `data` JSON without `id` or `type`. `user`
+  rows hold the prompt in `data.text`; `assistant` rows hold their parts as `session_part` rows
+  (`message_id`, `ordinal`, `type`, `data`), and a row an older build wrote inline keeps
+  `data.content`. Part rows are read first, then the inline content, which is the order opencode
+  itself replays them in.
+- Turns. A `user` message's text and an `assistant` message's `text` and `tool` parts become
+  turns, with a completed tool's text content (files are references and are skipped) or a failed
+  tool's `error.message`. `reasoning` parts are excluded in the query (only `text` and `tool`
+  part rows are selected) and again when decoded. A streaming tool's partial input is not read.
+  Provider `native` data, `metadata`, file attachments and an error's response body are never
+  read. Every other message type (agent, model and location switches, system, synthetic and skill
+  notices, shell runs, compactions, idle markers) is skipped without its `data` being selected, and
+  is not counted in `skipped`.
+- Cursor. A cursor is `o2.<seq>.~.<check>`. `seq` is the order opencode replays a session in. It is
+  unique per session (the schema check requires the unique `(session_id, seq)` index) and strictly
+  increasing for new rows, including after a fork, so it needs no tiebreak and `time_created`
+  (which a step rewrites) and the message id (a fork's ids do not sort as text) are not used. A
+  seq can be 0, so the position before the first row is `-1`. The check is bound to the layout,
+  so a 1.x cursor is refused by a 2.x session and the reverse. Queries are keyset seeks on
+  `(session_id, seq)`; the parts query is on the `(message_id, ordinal)` primary key; the held-back
+  lookahead below is on `(session_id, type, seq)`.
+- Rows being written. An assistant message with neither `time.completed` nor an `error` is held
+  back, as in 1.x, but the 2.x rule is not "newest": shell runs, notices and similar rows can be
+  appended after an unfinished assistant message. It stays held (not returned, and not passed by
+  either cursor) until a `user`, `assistant` or `idle` row follows it, because a new step marks
+  the previous assistant message completed and the idle marker settles it. Nothing else settles it,
+  so a crashed step never hides what follows it.
+- Caps. A message row over 4 MiB (`maxOpencodeV2MessageBytes`) is counted in `skipped`; the
+  prompt text is in the row, so the 1.x 64 KiB cap does not apply. Part and part-count caps are
+  the same as 1.x.
+- Version. The `session_v2.version` is the release that created the session, not the layout, so a
+  1.x session moved into the 2.x tables is read as 2.x. Majors 1 and 2 are supported; anything else
+  returns the turns that parse and degrades with `unsupported_schema_version`.
+- Unverified. No real opencode 2.x database was read, so acceptance against a live 2.x session
+  happens after merge.
 
 ## pi (`pi/1`)
 
@@ -274,7 +322,7 @@ Gating, in order (every refusal is a typed `reason`, with no content in it):
    session returns `session_not_bound`. Only then is the file opened, by
    `sessiontranscript.OpenSession`.
 
-Request: `cursor` (from an earlier result; `t1.` for a file, `o1.` for opencode), `direction` (`older`, the default, or
+Request: `cursor` (from an earlier result; `t1.` for a file, `o1.` or `o2.` for opencode 1.x or 2.x), `direction` (`older`, the default, or
 `newer`, which needs a cursor), `max_bytes` (4096 to 65536) and `max_turns` (1 to
 50). A caller can lower the page caps and never raise them. A first page (older,
 no cursor) also carries the session's `index` and gives up 2 KiB of the page for

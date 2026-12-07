@@ -28,6 +28,10 @@ type OpencodeDB struct {
 	file *os.File // pins the inode that was checked
 	// degraded is the fixed reason the schema is not one this adapter reads.
 	degraded string
+	// layout is the table layout the session was found in. It is set whenever
+	// degraded is empty, or when a session was found whose version is not
+	// supported.
+	layout ocLayout
 	// version is the opencode version recorded on the session row.
 	version string
 	// now is a test seam.
@@ -167,32 +171,122 @@ func busy(err error) bool {
 	return false
 }
 
-// The v1 schema this adapter reads, by table and column. A column list is a
-// minimum: extra columns are normal.
-var opencodeColumns = map[string][]string{
-	"session": {"id", "version"},
-	"message": {"id", "session_id", "time_created", "data"},
-	"part":    {"id", "message_id", "data"},
+// ocLayout names a table layout. opencode 1.x keeps `session`, `message` and
+// `part`; 2.x keeps `session_v2`, `session_message` and `session_part`, and a
+// 2.x database still holds the older tables for sessions that predate it.
+type ocLayout int
+
+const (
+	ocLayoutV1 ocLayout = iota + 1
+	ocLayoutV2
+)
+
+// ocIndex is one index a bounded query needs, as a column sequence. Without it
+// the same query would scan the whole table, so a database that lacks one is
+// not read.
+type ocIndex struct {
+	table  string
+	cols   []string
+	unique bool
 }
 
-// opencodeIndexes names the indexes a bounded query needs, as column
-// sequences. Without them the same query would scan the whole table, so a
-// database that lacks one is not read.
-var opencodeIndexes = map[string][]string{
-	"message": {"session_id", "time_created", "id"},
-	"part":    {"message_id", "id"},
+// ocTables is the tables, columns and indexes one layout is read through. A
+// column list is a minimum: extra columns are normal.
+type ocTables struct {
+	columns map[string][]string
+	indexes []ocIndex
 }
 
-// probe checks the schema against the mapped release and, when it matches,
-// reads the session row. A different layout sets degraded and returns nil, so
-// the reader reports it instead of failing. A missing session is ErrNotFound
-// only when the schema is understood.
+var opencodeV1Schema = ocTables{
+	columns: map[string][]string{
+		"session": {"id", "version"},
+		"message": {"id", "session_id", "time_created", "data"},
+		"part":    {"id", "message_id", "data"},
+	},
+	indexes: []ocIndex{
+		{table: "message", cols: []string{"session_id", "time_created", "id"}},
+		{table: "part", cols: []string{"message_id", "id"}},
+	},
+}
+
+// opencodeV2Schema follows opencode v2.4.5 (see adapter_opencode_v2.go). Rows
+// are paged on the unique (session_id, seq) index, which is also the order
+// opencode itself replays a session in. The (session_id, type, seq) index
+// serves the lookahead that decides whether an unfinished assistant message
+// is still being written.
+var opencodeV2Schema = ocTables{
+	columns: map[string][]string{
+		"session_v2":      {"id", "version"},
+		"session_message": {"id", "session_id", "type", "seq", "time_created", "data"},
+		"session_part":    {"message_id", "ordinal", "type", "data"},
+	},
+	indexes: []ocIndex{
+		{table: "session_message", cols: []string{"session_id", "seq"}, unique: true},
+		{table: "session_message", cols: []string{"session_id", "type", "seq"}},
+		{table: "session_part", cols: []string{"message_id", "ordinal"}},
+	},
+}
+
+// startPos is the cursor position before the first row of a session.
+func (d *OpencodeDB) startPos() ocPos {
+	if d.layout == ocLayoutV2 {
+		return ocPos{t: -1}
+	}
+	return ocPos{}
+}
+
+// schemaOK reports whether every table, column and index of s is present.
+func (d *OpencodeDB) schemaOK(ctx context.Context, have map[string]bool, s ocTables) (bool, error) {
+	for table, want := range s.columns {
+		if !have[table] {
+			return false, nil
+		}
+		cols, err := d.names(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+		if err != nil {
+			return false, err
+		}
+		for _, c := range want {
+			if !cols[c] {
+				return false, nil
+			}
+		}
+	}
+	for _, want := range s.indexes {
+		ok, err := d.hasIndex(ctx, want)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// session looks one session up and returns its recorded version.
+func (d *OpencodeDB) session(ctx context.Context, table, id string) (string, bool, error) {
+	var version sql.NullString
+	err := d.retry(ctx, func() error {
+		return d.db.QueryRowContext(ctx, `SELECT version FROM `+table+` WHERE id = ?`, id).Scan(&version)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return version.String, true, nil
+}
+
+// probe checks the schema against the mapped releases and, when it matches,
+// finds which layout holds the session. A session in the 2.x tables is read as
+// 2.x; one that exists only in the older tables is read as 1.x. A different
+// layout sets degraded and returns nil, so the reader reports it instead of
+// failing. A missing session is ErrNotFound only when the schema is
+// understood.
 func (d *OpencodeDB) probe(ctx context.Context, id string) error {
 	have := map[string]bool{}
 	var rows *sql.Rows
 	err := d.retry(ctx, func() (e error) {
 		rows, e = d.db.QueryContext(ctx,
-			`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session','message','part','session_v2')`)
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session','message','part','session_v2','session_message','session_part')`)
 		return e
 	})
 	if err != nil {
@@ -209,55 +303,60 @@ func (d *OpencodeDB) probe(ctx context.Context, id string) error {
 		return ErrUnavailable
 	}
 	_ = rows.Close()
-	for table, want := range opencodeColumns {
-		if !have[table] {
-			d.degraded = ReasonShape
-			if have["session_v2"] {
-				d.degraded = ReasonVersion
-			}
-			return nil
-		}
-		cols, err := d.names(ctx, `SELECT name FROM pragma_table_info(?)`, table)
-		if err != nil {
-			return ErrUnavailable
-		}
-		for _, c := range want {
-			if !cols[c] {
-				d.degraded = ReasonShape
-				return nil
-			}
-		}
-	}
-	for table, want := range opencodeIndexes {
-		ok, err := d.hasIndex(ctx, table, want)
-		if err != nil {
-			return ErrUnavailable
-		}
-		if !ok {
-			d.degraded = ReasonShape
-			return nil
-		}
-	}
-	var version sql.NullString
-	err = d.retry(ctx, func() error {
-		return d.db.QueryRowContext(ctx, `SELECT version FROM session WHERE id = ?`, id).Scan(&version)
-	})
-	if errors.Is(err, sql.ErrNoRows) {
-		if have["session_v2"] {
-			var one int
-			e := d.db.QueryRowContext(ctx, `SELECT 1 FROM session_v2 WHERE id = ?`, id).Scan(&one)
-			if e == nil {
-				d.degraded = ReasonVersion
-				return nil
-			}
-		}
-		return ErrNotFound
-	}
+	v1, err := d.schemaOK(ctx, have, opencodeV1Schema)
 	if err != nil {
 		return ErrUnavailable
 	}
-	d.version = version.String
-	return nil
+	v2, err := d.schemaOK(ctx, have, opencodeV2Schema)
+	if err != nil {
+		return ErrUnavailable
+	}
+	if !v2 && have["session_v2"] {
+		// A 2.x layout this adapter cannot read. The 2.x importer copies 1.x
+		// sessions into session_v2 and leaves the 1.x rows in place, so a
+		// session found here is never read from its stale 1.x copy, whatever
+		// the 1.x tables look like. A lookup that cannot be answered counts
+		// as found: the session cannot be proven absent.
+		_, found, err := d.session(ctx, "session_v2", id)
+		if busy(err) {
+			return ErrUnavailable
+		}
+		if err != nil || found || !v1 {
+			d.degraded = ReasonVersion
+			return nil
+		}
+	}
+	if v2 {
+		version, found, err := d.session(ctx, "session_v2", id)
+		if err != nil {
+			return ErrUnavailable
+		}
+		if found {
+			d.layout, d.version = ocLayoutV2, version
+			return nil
+		}
+	}
+	if v1 {
+		version, found, err := d.session(ctx, "session", id)
+		if err != nil {
+			return ErrUnavailable
+		}
+		if found {
+			d.layout, d.version = ocLayoutV1, version
+			return nil
+		}
+	}
+	switch {
+	case !v1 && !v2:
+		d.degraded = ReasonShape
+		return nil
+	case !v1 && have["session"]:
+		// The older tables are present but not readable, so the session may
+		// be in them.
+		d.degraded = ReasonShape
+		return nil
+	}
+	return ErrNotFound
 }
 
 func (d *OpencodeDB) names(ctx context.Context, query string, arg any) (map[string]bool, error) {
@@ -278,24 +377,31 @@ func (d *OpencodeDB) names(ctx context.Context, query string, arg any) (map[stri
 	return out, rows.Err()
 }
 
-// hasIndex reports whether table has an index whose leading columns are want.
-func (d *OpencodeDB) hasIndex(ctx context.Context, table string, want []string) (bool, error) {
+// hasIndex reports whether the table has an index whose leading columns are
+// want.cols, and that is unique when want.unique asks for it.
+func (d *OpencodeDB) hasIndex(ctx context.Context, want ocIndex) (bool, error) {
 	var rows *sql.Rows
 	err := d.retry(ctx, func() (e error) {
-		rows, e = d.db.QueryContext(ctx, `SELECT name FROM pragma_index_list(?)`, table)
+		rows, e = d.db.QueryContext(ctx, `SELECT name, "unique" FROM pragma_index_list(?)`, want.table)
 		return e
 	})
 	if err != nil {
 		return false, err
 	}
-	var indexes []string
+	type listed struct {
+		name   string
+		unique bool
+	}
+	var indexes []listed
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var l listed
+		var u int
+		if err := rows.Scan(&l.name, &u); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
-		indexes = append(indexes, name)
+		l.unique = u == 1
+		indexes = append(indexes, l)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -303,13 +409,19 @@ func (d *OpencodeDB) hasIndex(ctx context.Context, table string, want []string) 
 	}
 	_ = rows.Close()
 	for _, index := range indexes {
-		cols, err := d.indexColumns(ctx, index)
+		cols, err := d.indexColumns(ctx, index.name)
 		if err != nil {
 			return false, err
 		}
-		if len(cols) >= len(want) && strings.Join(cols[:len(want)], ",") == strings.Join(want, ",") {
-			return true, nil
+		if len(cols) < len(want.cols) || strings.Join(cols[:len(want.cols)], ",") != strings.Join(want.cols, ",") {
+			continue
 		}
+		// A unique index must be unique on exactly these columns, or it
+		// proves nothing about them.
+		if want.unique && (!index.unique || len(cols) != len(want.cols)) {
+			continue
+		}
+		return true, nil
 	}
 	return false, nil
 }
@@ -353,9 +465,13 @@ type ocRow struct {
 	created int64
 	size    int64
 	data    []byte
+	// kind is the 2.x message type column; empty for the 1.x layout.
+	kind string
+	// at is the row's position as a cursor would hold it.
+	at ocPos
 }
 
-func (r ocRow) pos() ocPos { return ocPos{r.created, r.id} }
+func (r ocRow) pos() ocPos { return r.at }
 
 // messageQuery is the one message query. Its parameters are the row size cap,
 // the session, the bound's time and id when bounded, and the limit.
@@ -380,6 +496,9 @@ const partsQuery = `SELECT octet_length(data), CASE WHEN octet_length(data) <= ?
 // value, so SQLite seeks into the index instead of scanning. A nil pos starts
 // at that end.
 func (d *OpencodeDB) messages(ctx context.Context, tx *sql.Tx, session string, desc bool, pos *ocPos, limit int) ([]ocRow, error) {
+	if d.layout == ocLayoutV2 {
+		return d.messagesV2(ctx, tx, session, desc, pos, limit)
+	}
 	q := messageQuery(desc, pos != nil)
 	args := []any{int64(maxOpencodeMessageBytes), session}
 	if pos != nil {
@@ -403,6 +522,7 @@ func (d *OpencodeDB) messages(ctx context.Context, tx *sql.Tx, session string, d
 			if data.Valid {
 				r.data = []byte(data.String)
 			}
+			r.at = ocPos{r.created, r.id}
 			out = append(out, r)
 		}
 		return rows.Err()
@@ -416,6 +536,9 @@ func (d *OpencodeDB) messages(ctx context.Context, tx *sql.Tx, session string, d
 // budget), is returned as nil and counted by the caller.
 func (d *OpencodeDB) parts(ctx context.Context, tx *sql.Tx, message string, room int64) (data [][]byte, sizes int64, more, over bool, err error) {
 	q := partsQuery
+	if d.layout == ocLayoutV2 {
+		q = partsQueryV2
+	}
 	err = d.retry(ctx, func() error {
 		data, sizes, more, over = nil, 0, false, false
 		rows, err := tx.QueryContext(ctx, q, int64(maxOpencodePartBytes), message, maxOpencodeParts+1)

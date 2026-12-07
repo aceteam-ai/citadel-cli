@@ -1251,7 +1251,7 @@ send mutation.
 
 `laneop.Service.sendRefusal` owns which bound harness a send may reach (#2323): the kind comes from
 `Service.HarnessKind` (`laneop.NewHarnessKindResolver`, the node's own process table, never the payload), and
-only `sendableHarnesses` kinds proceed. Qwen refuses `harness_send_unsupported` and a process the node cannot
+only `sendableHarnesses` kinds proceed. Qwen and opencode refuse `harness_send_unsupported` and a process the node cannot
 positively identify refuses `harness_unverified`. The first check runs after the pane and identity checks and
 before preflight and the ledger `Reserve`, so it writes no record; the recheck before the paste is recorded.
 Capture is unaffected. `kindResolver` keeps a record per process incarnation (executable and script inode,
@@ -1272,13 +1272,16 @@ environment, so same-user processes are outside the threat model; see
 by the platform side, not by this repo.
 
 `laneop.harnessExecutables` owns which harnesses a lane binding can name (Codex,
-Claude Code and Qwen Code, #2309) and the executable names pinned for each;
+Claude Code, Qwen Code, #2309, and opencode) and the executable names pinned for each;
 `supportedHarness` gates `VerifyBinding` and `BindTickets.Issue`, and
 `pinnedTargets` builds the pins for `NewBindProver` and `NewHarnessVerifier`.
 Qwen Code is `qwen` (its pinned executable is the registry binary,
 `TestHarnessKindsMatchRegistry`) and goes through the same pinned-inode check as
 the others; the bound-process recheck is harness-agnostic. The platform's lane
-vocabulary does not name `qwen` yet. `ReadScreen` has no live Qwen fixtures:
+vocabulary does not name `qwen` or `opencode` yet. opencode is `opencode` (registry
+binary, `TestOpencodeExecutableMatchesRegistry`), as either the native executable or a
+node launcher script, both through the same pinned-inode check, and is not in
+`sendableHarnesses`. `ReadScreen` has no live Qwen or opencode fixtures:
 only that unrecognized screens refuse and type nothing is pinned, and send
 acceptance against a live Qwen Code is pending; see `docs/lane-binding.md`.
 
@@ -1313,13 +1316,18 @@ API mode can only acknowledge through the proxy. `laneinventory` adds a bounded
 the default data directory's `opencode.db`, nothing beside it) and opens it read only
 (`mode=ro` and `query_only`, two independent pins; `TestOpencodeReaderCannotWrite`,
 `TestOpencodeReadLeavesTheDatabaseByteIdentical`). `OpenReader` is the one opener for every
-harness; the opencode `Reader` (`NewDBReader`) pages by a row cursor (`o1.<time>.<row id>`),
-queried by keyset on the `(session_id, time_created, id)` index (`messageQuery`,
-`TestOpencodeQueriesUseTheIndexes`). The session is selected by the `--session`/`-s` id on
+harness; the opencode `Reader` (`NewDBReader`) pages by a row cursor, queried by keyset on an
+index (`messageQuery`, `messageQueryV2`, `TestOpencodeQueriesUseTheIndexes`,
+`TestOpencodeV2QueriesUseTheIndexes`). `OpencodeDB.probe` owns which table layout a session is
+read through (`session_v2` first, then the 1.x tables; a layout it does not know degrades), and
+`opencodeAdapterFor` picks the adapter and its version tag from that. The 2.x layout orders and
+cursors on `seq` (unique per session, so no tiebreak), not on `time_created` or the message id
+(`docs/session-transcript-reader.md`). The session is selected by the `--session`/`-s` id on
 the harness argv (`laneinventory.Detect`) and never by a scan or by recency; an opencode id
 is case sensitive, so every stage folds ids through `laneinventory.NormalizeThreadID`. A
-newest message that is still being written is held back by `opencodeHeld`. The mapping
-follows opencode v1.19.6 (`opencodeSchemaSource`); another layout reports `degraded`.
+newest message that is still being written is held back by `opencodeHeld` (1.x) and, for 2.x,
+by `opencodeV2Unfinished` plus `OpencodeDB.laterTurn`. The mappings follow opencode v1.19.6
+(`opencodeSchemaSource`) and v2.4.5 (`opencodeSchemaSourceV2`); another layout reports `degraded`.
 
 `laneinventory.Collector` owns the read-only #1699 metadata projection and its
 bounded redaction. `worker.LaneInventoryHandler` requires the exact configured
