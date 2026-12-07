@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 )
 
@@ -27,20 +28,18 @@ func hasForwardingHeader(r *http.Request) bool {
 }
 
 // selfMeshSource reports whether the request's source address is one of this
-// node's own mesh addresses: a self-dial (e.g. a raw headerless local path that
-// dials the node's own mesh IP, citadel-cli#2235). WhoIs resolves the node's
-// own address to the node's own same-owner identity, so the peer verifier
-// vouches for it; a self source is never an external peer and must be refused
-// by the peer gate.
-func (s *Server) selfMeshSource(r *http.Request) bool {
-	if s.selfMeshIPs == nil {
-		return false
-	}
+// node's own mesh addresses: a self-dial (e.g. a raw headerless local path
+// that dials the node's own mesh IP, citadel-cli#2235). WhoIs resolves the
+// node's own address to the node's own same-owner identity, so the peer
+// verifier vouches for it; a self source is never an external peer and must be
+// refused by the peer gate. selfIPs is a single snapshot of the node's
+// SelfMeshIPs callback, taken once per request.
+func selfMeshSource(r *http.Request, selfIPs []netip.Addr) bool {
 	src, ok := addrIP(r.RemoteAddr)
 	if !ok || !src.IsValid() {
 		return false
 	}
-	for _, self := range s.selfMeshIPs() {
+	for _, self := range selfIPs {
 		if self.Unmap() == src {
 			return true
 		}
@@ -55,10 +54,14 @@ func (s *Server) selfMeshSource(r *http.Request) bool {
 // source, and a self-dial whose own mesh identity WhoIs would vouch for).
 func (s *Server) requireAgentCaller(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !hasForwardingHeader(r) && !s.selfMeshSource(r) && isVPNOrigin(r) && s.selfMeshIPs != nil &&
-			meshDestination(r, s.selfMeshIPs()) && s.peerVerifier != nil && s.peerVerifier(r.Context(), r.RemoteAddr) {
-			next(w, r)
-			return
+		if !hasForwardingHeader(r) && isVPNOrigin(r) && s.selfMeshIPs != nil && s.peerVerifier != nil {
+			// One snapshot of the self mesh addresses per request, shared by the
+			// destination check and the self-dial check.
+			selfIPs := s.selfMeshIPs()
+			if !selfMeshSource(r, selfIPs) && meshDestination(r, selfIPs) && s.peerVerifier(r.Context(), r.RemoteAddr) {
+				next(w, r)
+				return
+			}
 		}
 		if s.tokenValidator != nil {
 			token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
