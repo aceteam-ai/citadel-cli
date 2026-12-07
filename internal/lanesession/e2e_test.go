@@ -157,7 +157,12 @@ func TestInboxMessageRunsOneTurnAndTheReplyComesBack(t *testing.T) {
 	if err := b.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st := &fakeStarter{reply: echo}
+	// Each turn takes a moment, so the busy state outlives the heartbeat gap and
+	// is reported (a faster turn would be coalesced into the latest state).
+	st := &fakeStarter{reply: func(n int, prompt string) ([]string, bool) {
+		time.Sleep(80 * time.Millisecond)
+		return echo(n, prompt)
+	}}
 	runLane(t, newSupervisor(t, b, st))
 	eventually(t, "both replies", func() bool { return len(p.sent()) == 2 })
 	_, prompts := st.counts()
@@ -168,19 +173,16 @@ func TestInboxMessageRunsOneTurnAndTheReplyComesBack(t *testing.T) {
 	if got[0] != (Outgoing{To: "ann~1", Body: "echo:do A", ReplyTo: "m1"}) || got[1] != (Outgoing{To: "bob", Body: "echo:do B", ReplyTo: "m2"}) {
 		t.Fatalf("replies = %+v", got)
 	}
-	eventually(t, "the lane to be idle again", func() bool {
-		h := p.heartbeats()
-		return h[len(h)-1].hb.State == "idle"
-	})
-	var states []string
-	for _, h := range p.heartbeats() {
-		if len(states) == 0 || states[len(states)-1] != h.hb.State {
-			states = append(states, h.hb.State)
+	collapse := func() string {
+		var states []string
+		for _, h := range p.heartbeats() {
+			if len(states) == 0 || states[len(states)-1] != h.hb.State {
+				states = append(states, h.hb.State)
+			}
 		}
+		return strings.Join(states, ",")
 	}
-	if !strings.HasPrefix(strings.Join(states, ","), "idle,busy,idle") {
-		t.Fatalf("heartbeat states = %v", states)
-	}
+	eventually(t, "the lane to report idle, busy, idle", func() bool { return strings.HasPrefix(collapse(), "idle,busy,idle") })
 	eventually(t, "the turn events", func() bool {
 		var progress, message bool
 		for _, e := range p.allEvents() {
