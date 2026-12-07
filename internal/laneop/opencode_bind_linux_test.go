@@ -5,7 +5,10 @@ package laneop
 import (
 	"context"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 )
 
@@ -110,21 +113,91 @@ func TestOpencodeLauncherLaneOnRealProcessTree(t *testing.T) {
 	const harness = "opencode"
 
 	fx := newInterpreterFixture(t)
-	pid := fx.run(t, fx.interpreter)
-	target := fx.pin(t, fx.interpreter)
-	if !harnessProcessAt("/proc", pid, target, uid) {
+	// A launcher that spawns a native child (a copy of the shell, at its own
+	// inode) and waits, as opencode.cjs does.
+	native := fx.copyInterpreter(t, "opencode-native", mustRead(t, fx.interpreter))
+	launcher := filepath.Join(fx.dir, "opencode.cjs")
+	if err := os.WriteFile(launcher, []byte(`"$NATIVE" -c 'echo $$ > "$CP"; while :; do sleep 1; done' & echo $$ > "$HP"; wait`+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	launcherInfo, err := os.Stat(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	hp, cp := filepath.Join(dir, "hp"), filepath.Join(dir, "cp")
+	cmd := exec.Command(fx.interpreter, launcher)
+	cmd.Env = append(os.Environ(), "NATIVE="+native, "HP="+hp, "CP="+cp)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	})
+	launcherPID, childPID := readPIDFile(t, hp), readPIDFile(t, cp)
+	nodeInfo, err := os.Stat(fx.interpreter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := installedHarness{path: launcher, info: launcherInfo, interpreter: fx.interpreter, interpreterInfo: nodeInfo}
+	pinned := map[string][]installedHarness{harness: {target}}
+
+	if !harnessProcessAt("/proc", launcherPID, target, uid) {
 		t.Fatal("pinned node running the pinned launcher refused")
 	}
-	if !newHarnessVerifier(map[string][]installedHarness{harness: {target}})(ctx, os.Getpid(), harness) {
+	if !newHarnessVerifier(pinned)(ctx, os.Getpid(), harness) {
 		t.Fatal("verifier refused the pinned launcher")
 	}
-	other := fx.copyInterpreter(t, "node-other", mustRead(t, fx.interpreter))
-	if newHarnessVerifier(map[string][]installedHarness{harness: {fx.pin(t, other)}})(ctx, os.Getpid(), harness) {
+	// The native child the launcher spawned is not the harness, and a pane
+	// rooted at it does not contain the launcher.
+	if harnessProcessAt("/proc", childPID, target, uid) {
+		t.Fatal("the native child of the launcher was identified as the harness")
+	}
+	if newHarnessVerifier(pinned)(ctx, childPID, harness) {
+		t.Fatal("a pane rooted at the native child verified")
+	}
+	// Another script under the same pinned node is not the harness.
+	other := filepath.Join(fx.dir, "other.cjs")
+	if err := os.WriteFile(other, []byte(`echo $$ > "$HP"; while :; do sleep 1; done`+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	otherHP := filepath.Join(dir, "other-hp")
+	oc := exec.Command(fx.interpreter, other)
+	oc.Env = append(os.Environ(), "HP="+otherHP)
+	oc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := oc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-oc.Process.Pid, syscall.SIGKILL)
+		_ = oc.Wait()
+	})
+	otherPID := readPIDFile(t, otherHP)
+	if harnessProcessAt("/proc", otherPID, target, uid) {
+		t.Fatal("another script under the pinned node was identified as the harness")
+	}
+	if newHarnessVerifier(pinned)(ctx, otherPID, harness) {
+		t.Fatal("a pane rooted at another script verified")
+	}
+	// The launcher under another node binary is refused.
+	otherNode := fx.copyInterpreter(t, "node-other", mustRead(t, fx.interpreter))
+	if newHarnessVerifier(map[string][]installedHarness{harness: {{path: launcher, info: launcherInfo, interpreter: otherNode, interpreterInfo: mustStat(t, otherNode)}}})(ctx, os.Getpid(), harness) {
 		t.Fatal("the launcher verified under another node binary")
 	}
-	if newHarnessVerifier(map[string][]installedHarness{harness: {target}})(ctx, os.Getpid(), "codex") {
+	if newHarnessVerifier(pinned)(ctx, os.Getpid(), "codex") {
 		t.Fatal("an opencode launcher verified as codex")
 	}
+}
+
+func mustStat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
 }
 
 func mustRead(t *testing.T, path string) []byte {

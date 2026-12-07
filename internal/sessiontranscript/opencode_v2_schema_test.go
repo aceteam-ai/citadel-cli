@@ -4,6 +4,7 @@ package sessiontranscript
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -191,11 +192,7 @@ func TestOpencodeV2UnrecognizedDatabaseIsDegraded(t *testing.T) {
 
 // The layout is chosen per session: a 2.x database still holds the 1.x tables.
 func TestOpencodeV2LayoutIsChosenPerSession(t *testing.T) {
-	mixed := func(t *testing.T) *oc2 {
-		f := &oc2{newOcFixWith(t, "schema.sql", "schema_v2.sql")}
-		f.exec("INSERT INTO project (id, worktree, time_created, time_updated) VALUES ('prj', '/work', 1, 1)")
-		return f
-	}
+	mixed := newOcMixed
 	read := func(t *testing.T, f *oc2) (Page, *OpencodeDB) {
 		t.Helper()
 		d := f.db()
@@ -272,6 +269,68 @@ func TestOpencodeV2LayoutIsChosenPerSession(t *testing.T) {
 	})
 }
 
+// newOcMixed is a 2.x database that still holds the 1.x tables.
+func newOcMixed(t *testing.T) *oc2 {
+	t.Helper()
+	f := &oc2{newOcFixWith(t, "schema.sql", "schema_v2.sql")}
+	f.exec("INSERT INTO project (id, worktree, time_created, time_updated) VALUES ('prj', '/work', 1, 1)")
+	return f
+}
+
+// The 2.x importer copies 1.x sessions into session_v2 and leaves the 1.x rows
+// in place. When the 2.x tables cannot be read (session_part arrives in a later
+// migration than session_v2), a session that is in session_v2 must be reported
+// degraded, never read from its stale 1.x copy.
+func TestOpencodeV2UnreadableLayoutNeverFallsBackToTheStaleCopy(t *testing.T) {
+	broken := map[string]string{
+		"seq index not unique": "DROP INDEX session_message_session_seq_idx; CREATE INDEX session_message_session_seq_idx ON session_message (session_id, seq);",
+		"seq renamed":          "ALTER TABLE session_message RENAME COLUMN seq TO sequence;",
+		"part table missing":   "DROP TABLE session_part;",
+	}
+	for name, sql := range broken {
+		t.Run(name, func(t *testing.T) {
+			f := newOcMixed(t)
+			f.exec("PRAGMA foreign_keys = OFF")
+			f.session(ocSession, "1.19.6")
+			f.ocFix.turn(1, 1000, "user", "STALE-V1-SENTINEL")
+			f.session2(ocSession, "1.19.6")
+			f.msg("msg_00000001", 1, "user", 1000, oc2User(1000, "migrated"))
+			f.exec(sql)
+			d, err := OpenOpencode(f.home, os.Getuid(), ocSession)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer d.Close()
+			if d.layout == ocLayoutV1 || d.degraded != ReasonVersion {
+				t.Fatalf("layout %v degraded %q", d.layout, d.degraded)
+			}
+			r, _ := NewDBReader(ocSession, d)
+			page, err := r.Tail(ctxBG)
+			raw, _ := json.Marshal(page)
+			if err != nil || !page.Degraded || page.DegradedReason != ReasonVersion || len(page.Turns) != 0 || strings.Contains(string(raw), "STALE") {
+				t.Fatalf("%v %s", err, raw)
+			}
+		})
+		t.Run(name+", session only in the 1.x tables", func(t *testing.T) {
+			// The importer never copied this one: it is still read as 1.x.
+			f := newOcMixed(t)
+			f.exec("PRAGMA foreign_keys = OFF")
+			f.session(ocSession, "1.19.6")
+			f.ocFix.turn(1, 1000, "user", "only in v1")
+			f.session2(ocOtherSession, "2.4.5")
+			f.exec(sql)
+			d, err := OpenOpencode(f.home, os.Getuid(), ocSession)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer d.Close()
+			if d.layout != ocLayoutV1 || d.degraded != "" {
+				t.Fatalf("layout %v degraded %q", d.layout, d.degraded)
+			}
+		})
+	}
+}
+
 func TestOpencodeV2SessionVersion(t *testing.T) {
 	// The version is the release that created the session. A 1.x session moved
 	// into the 2.x tables is read as 2.x; a major this adapter was not written
@@ -289,6 +348,42 @@ func TestOpencodeV2SessionVersion(t *testing.T) {
 		}
 		if strings.Contains(fmt.Sprint(page), version) && version != "" {
 			t.Fatalf("version text echoed: %+v", page)
+		}
+	}
+}
+
+// The data of a row that is not conversation is never selected, whatever its
+// size: the CASE names the two types. A small shell run, notice or compaction
+// row still comes back with a nil data and its true size.
+func TestOpencodeV2NonConversationDataIsNeverSelected(t *testing.T) {
+	f := newOc2(t)
+	f.turn(1, 1000, "user", "kept")
+	for i, typ := range []string{"shell", "system", "synthetic", "skill", "compaction", "idle", "agent-switched", "model-switched", "location-switched"} {
+		f.msg(fmt.Sprintf("msg_%08d", 10+i), int64(10+i), typ, 1100, `{"text":"NONCONVERSATION-SENTINEL"}`)
+	}
+	d := f.db()
+	tx, err := d.db.BeginTx(ctxBG, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	rows, err := d.messagesV2(ctxBG, tx, ocSession, false, nil, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 10 {
+		t.Fatalf("%d rows", len(rows))
+	}
+	for _, row := range rows {
+		switch row.kind {
+		case "user":
+			if row.data == nil {
+				t.Fatalf("the user row's data was not selected")
+			}
+		default:
+			if row.data != nil || row.size == 0 {
+				t.Fatalf("%s row: data selected=%v size=%d", row.kind, row.data != nil, row.size)
+			}
 		}
 	}
 }

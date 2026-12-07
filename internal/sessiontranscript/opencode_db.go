@@ -311,6 +311,21 @@ func (d *OpencodeDB) probe(ctx context.Context, id string) error {
 	if err != nil {
 		return ErrUnavailable
 	}
+	if !v2 && have["session_v2"] {
+		// A 2.x layout this adapter cannot read. The 2.x importer copies 1.x
+		// sessions into session_v2 and leaves the 1.x rows in place, so a
+		// session found here is never read from its stale 1.x copy, whatever
+		// the 1.x tables look like. A lookup that cannot be answered counts
+		// as found: the session cannot be proven absent.
+		_, found, err := d.session(ctx, "session_v2", id)
+		if busy(err) {
+			return ErrUnavailable
+		}
+		if err != nil || found || !v1 {
+			d.degraded = ReasonVersion
+			return nil
+		}
+	}
 	if v2 {
 		version, found, err := d.session(ctx, "session_v2", id)
 		if err != nil {
@@ -332,15 +347,6 @@ func (d *OpencodeDB) probe(ctx context.Context, id string) error {
 		}
 	}
 	switch {
-	case !v2 && have["session_v2"]:
-		// A layout this adapter does not know. If it holds the session, say
-		// so; otherwise the schema as a whole is not understood.
-		var one int
-		e := d.db.QueryRowContext(ctx, `SELECT 1 FROM session_v2 WHERE id = ?`, id).Scan(&one)
-		if e == nil || !v1 {
-			d.degraded = ReasonVersion
-			return nil
-		}
 	case !v1 && !v2:
 		d.degraded = ReasonShape
 		return nil

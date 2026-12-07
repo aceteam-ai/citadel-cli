@@ -109,6 +109,18 @@ process never satisfies another harness's binding, or the other way round. The
 `opencode2` alias command is not pinned: a pane started through it does not
 bind.
 
+A pinned launcher attests the wrapper, not the program it runs. The pinned
+`node` and script prove that the process in the pane is the installed
+`opencode.cjs`; they say nothing about the child it spawns. That launcher runs
+whatever `OPENCODE_BIN_PATH` names, or a cached `.opencode` beside the script,
+or else the platform binary found under `node_modules`, so a same-user process
+that controls its environment or those files decides what actually runs. This
+is outside the same-user threat model above and costs nothing for capture,
+which only reads the pane. It must be resolved before opencode becomes
+sendable: either attest the child (its executable inode, or the launcher's
+environment) or accept only the native shape. Do not add `opencode` to
+`sendableHarnesses` without that.
+
 opencode is not in `sendableHarnesses`. `lane_send` to an opencode lane refuses
 with `harness_send_unsupported` before anything is typed or written to the
 ledger, exactly as for Qwen Code (`TestOpencodeSendRefusesBeforeTypingOrLedgerWrite`),
