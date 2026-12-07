@@ -100,3 +100,34 @@ func TestStatusJSONShowsWorkerProtocol(t *testing.T) {
 		}
 	}
 }
+
+// TestProbeWorkerMeshPeersRequiresWorkerSource pins the Source check: a reply
+// that does not name the worker (a proxy, a different service on the port, or
+// a future non-worker answer) must not be taken for the worker's sessions.
+func TestProbeWorkerMeshPeersRequiresWorkerSource(t *testing.T) {
+	for _, source := range []string{"", "local", "other"} {
+		t.Run("source="+source, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(status.MeshPeersEnvelope{
+					Source: source,
+					Peers:  []status.MeshPeer{{Hostname: "a", IP: "100.64.0.2", Protocol: "wg-v1-ts-pqh-v1"}},
+				})
+			}))
+			t.Cleanup(srv.Close)
+			pointProbeAtServer(t, srv)
+			if peers, ok := probeWorkerMeshPeers(); ok {
+				t.Fatalf("accepted a reply with source %q: %+v", source, peers)
+			}
+			out, got := applyPeerProtocols([]network.PeerInfo{{Hostname: "a", IP: "100.64.0.2", Protocol: "wg-v1"}})
+			if got != peersSourceLocal || out[0].Protocol != "wg-v1" {
+				t.Fatalf("source=%q out=%+v", got, out)
+			}
+		})
+	}
+}
+
+func TestPeersSourceConstantsMatchRoute(t *testing.T) {
+	if peersSourceWorker != status.MeshPeersSourceWorker {
+		t.Fatalf("dashboard worker source %q != route source %q", peersSourceWorker, status.MeshPeersSourceWorker)
+	}
+}
