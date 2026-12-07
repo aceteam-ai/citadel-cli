@@ -106,6 +106,27 @@ type IntegrationHealth struct {
 	LastRestartAt *time.Time             `json:"last_restart_at,omitempty"`
 }
 
+// IntegrationRuntimeState is the managed bridge's runtime state as seen by the
+// container runtime plus the operator's recorded intent. The zero value is
+// unknown so a check that forgets to set a result can never read as a stop.
+type IntegrationRuntimeState int
+
+const (
+	// IntegrationRuntimeUnknown means the runtime could not be checked (a
+	// compose ps/inspect error or timeout). It is reported as process "unknown"
+	// and never restarts the bridge.
+	IntegrationRuntimeUnknown IntegrationRuntimeState = iota
+	// IntegrationRuntimeRunning means the bridge container is up.
+	IntegrationRuntimeRunning
+	// IntegrationRuntimeStopped means the operator stopped the bridge (a
+	// recorded desired_status: stopped, or an explicit down that removed the
+	// container). Self-heal leaves it down.
+	IntegrationRuntimeStopped
+	// IntegrationRuntimeCrashed means the container exited with no operator
+	// stop recorded. Self-heal restarts it within the cap.
+	IntegrationRuntimeCrashed
+)
+
 // IntegrationDeclaration describes one integration this node should probe. The
 // declaration is supplied by cmd on every pass, so a newly provisioned bridge
 // or a rotated tenant key is picked up without restarting the worker.
@@ -127,13 +148,17 @@ type IntegrationDeclaration struct {
 	// Managed means Citadel owns this bridge and may restart it (within the
 	// self-heal cap). An externally managed bridge is never restarted.
 	Managed bool
-	// Running reports whether the managed bridge container is currently up, i.e.
-	// the operator still wants it running. The monitor evaluates it inside a
-	// probe pass (never on the synchronous Collect path) and treats a stopped
-	// bridge as unmanaged, so an explicit `whatsapp down` is never undone by
-	// self-heal. Nil means "no local running check" (unit tests, external
-	// bridges) and leaves Managed unchanged.
-	Running func() bool
+	// Runtime reports the managed bridge's runtime state and whether the
+	// operator still wants it running. The monitor evaluates it inside a probe
+	// pass (never on the synchronous Collect path) with a context derived from
+	// the pass, so shutdown does not wait on a slow container runtime.
+	// IntegrationRuntimeStopped (an operator stop) makes the bridge unmanaged, so
+	// an explicit stop is never undone by self-heal. IntegrationRuntimeCrashed
+	// stays managed and is restarted within the self-heal cap. A runtime-check
+	// error must be reported as IntegrationRuntimeUnknown, never as stopped. Nil
+	// means "no local runtime check" (unit tests, external bridges) and leaves
+	// Managed unchanged.
+	Runtime func(ctx context.Context) IntegrationRuntimeState
 	// Restart restarts the managed bridge. Nil disables self-heal restarts.
 	Restart func(ctx context.Context) error
 }
@@ -161,6 +186,9 @@ type IntegrationMonitorConfig struct {
 	RestartWindow time.Duration
 	// RestartTimeout bounds a bridge restart (default 90s).
 	RestartTimeout time.Duration
+	// RuntimeTimeout bounds one Runtime check (default 10s). The check also
+	// inherits the probe pass's context, so cancelling the pass cancels it.
+	RuntimeTimeout time.Duration
 	// Log reports restarts and probe failures. Nil is a no-op.
 	Log func(format string, args ...any)
 }
@@ -184,6 +212,7 @@ type IntegrationMonitor struct {
 	restartLimit   int
 	restartWindow  time.Duration
 	restartTimeout time.Duration
+	runtimeTimeout time.Duration
 	log            func(format string, args ...any)
 
 	mu       sync.Mutex
@@ -221,6 +250,10 @@ func NewIntegrationMonitor(cfg IntegrationMonitorConfig) *IntegrationMonitor {
 	if restartTimeout <= 0 {
 		restartTimeout = 90 * time.Second
 	}
+	runtimeTimeout := cfg.RuntimeTimeout
+	if runtimeTimeout <= 0 {
+		runtimeTimeout = 10 * time.Second
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -243,6 +276,7 @@ func NewIntegrationMonitor(cfg IntegrationMonitorConfig) *IntegrationMonitor {
 		restartLimit:   restartLimit,
 		restartWindow:  restartWindow,
 		restartTimeout: restartTimeout,
+		runtimeTimeout: runtimeTimeout,
 		log:            log,
 		states:         make(map[string]*integrationMonitorState),
 	}
@@ -357,21 +391,33 @@ func (m *IntegrationMonitor) runPass(ctx context.Context) {
 	results := make([]IntegrationHealth, 0, len(decls))
 	for _, d := range decls {
 		// Decide whether self-heal owns the bridge inside the pass, never on the
-		// synchronous Collect path. A stopped container (an explicit `down`, or
-		// one that already exited) is not "supposed to be running", so it is
-		// excluded from restart even though the compose file still exists.
-		stopped := false
-		if d.Managed && d.Running != nil && !d.Running() {
-			d.Managed = false
-			stopped = true
+		// synchronous Collect path. An operator stop (desired_status, or an
+		// explicit down) is not "supposed to be running", so it is excluded from
+		// restart. A crash exit is not an operator stop and stays managed. A
+		// runtime-check error is unknown, not down.
+		state := IntegrationRuntimeRunning
+		if d.Managed && d.Runtime != nil {
+			state = m.checkRuntime(ctx, d)
 		}
 		var h IntegrationHealth
 		var failed bool
-		if stopped {
+		switch state {
+		case IntegrationRuntimeStopped:
 			// Do not touch the network (and therefore do not send the tenant
 			// key) for a bridge whose container is known stopped.
+			d.Managed = false
 			h = integrationBaseline(d, m.now(), IntegrationProcessDown, IntegrationUpstreamUnknown, "")
-		} else {
+		case IntegrationRuntimeUnknown:
+			// The runtime could not be checked, so neither the probe nor a
+			// restart is justified: report unknown, distinct from down.
+			d.Managed = false
+			h = integrationBaseline(d, m.now(), IntegrationProcessUnknown, IntegrationUpstreamUnknown, "")
+		case IntegrationRuntimeCrashed:
+			// The container exited without an operator stop. Report it down
+			// without a probe and count it toward the self-heal streak.
+			h = integrationBaseline(d, m.now(), IntegrationProcessDown, IntegrationUpstreamUnknown, IntegrationDetailBridgeUnreachable)
+			failed = true
+		default:
 			h, failed = m.probe(ctx, d)
 		}
 		h = m.selfHeal(ctx, d, h, failed)
@@ -654,7 +700,7 @@ func (m *IntegrationMonitor) selfHeal(ctx context.Context, d IntegrationDeclarat
 	// container is still not running. Treat that no-op as a failure so it is
 	// never reported as a restart.
 	restartOK := restartErr == nil
-	if restartOK && d.Running != nil && !d.Running() {
+	if restartOK && d.Runtime != nil && m.checkRuntime(ctx, d) != IntegrationRuntimeRunning {
 		restartOK = false
 		restartErr = fmt.Errorf("bridge container is not running after restart")
 	}
@@ -681,6 +727,14 @@ func (m *IntegrationMonitor) selfHeal(ctx context.Context, d IntegrationDeclarat
 		m.log("integration %s/%s self-heal restarted bridge after %d consecutive failed probes", d.Integration, d.AccountRef, m.failThreshold)
 	}
 	return h
+}
+
+// checkRuntime runs the declaration's runtime check under a timeout derived from
+// the caller's context, so cancelling the pass (shutdown) stops it at once.
+func (m *IntegrationMonitor) checkRuntime(ctx context.Context, d IntegrationDeclaration) IntegrationRuntimeState {
+	rtCtx, cancel := context.WithTimeout(ctx, m.runtimeTimeout)
+	defer cancel()
+	return d.Runtime(rtCtx)
 }
 
 func (m *IntegrationMonitor) restart(ctx context.Context, d IntegrationDeclaration) error {

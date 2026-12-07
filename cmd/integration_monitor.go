@@ -3,10 +3,12 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/whatsapp"
 )
@@ -118,10 +120,12 @@ func integrationDeclarations() []status.IntegrationDeclaration {
 				Managed:       managed,
 			}
 			if managed {
-				// Evaluated inside the monitor pass, not on the Collect path: a
-				// stopped container means the operator no longer wants the bridge
-				// running, so self-heal must not restart it.
-				d.Running = func() bool { return whatsappBridgeRunning(project) }
+				// Evaluated inside the monitor pass, not on the Collect path: an
+				// operator stop means self-heal must not restart the bridge, but a
+				// crash exit must be restarted.
+				d.Runtime = func(ctx context.Context) status.IntegrationRuntimeState {
+					return whatsappBridgeRuntime(ctx, project, servicesDir)
+				}
 				d.Restart = func(ctx context.Context) error {
 					return whatsappRestartBridge(ctx, servicesDir)
 				}
@@ -134,9 +138,87 @@ func integrationDeclarations() []status.IntegrationDeclaration {
 
 // Seams for tests. Production uses the container runtime and the compose helper.
 var (
-	whatsappBridgeRunning = bridgeContainerRunning
-	whatsappRestartBridge = restartWhatsAppBridge
+	whatsappBridgeRuntime  = bridgeRuntimeState
+	whatsappRestartBridge  = restartWhatsAppBridge
+	observeBridgeContainer = observeBridgeContainerState
 )
+
+// bridgeContainerObservation is what the container runtime reports for the
+// bridge service of a compose project.
+type bridgeContainerObservation struct {
+	// Exists is false when no container (running or stopped) is left for the
+	// bridge service, as after `compose down`.
+	Exists bool
+	// State is the runtime's state string ("running", "exited", ...).
+	State string
+}
+
+// bridgeRuntimeState decides the bridge's runtime state for the integration
+// monitor. It owns the operator-stop versus crash distinction:
+//
+//   - an operator stop is the durable desired_status: stopped marker (the same
+//     one `citadel module stop` writes and the boot paths honor via
+//     serviceStartDisabled), or an explicit down, which removes the container;
+//   - a crash is an exited or dead container with no such marker, whatever its
+//     exit code;
+//   - a runtime-check error is unknown, never a stop.
+//
+// The check is bounded by the caller's ctx, so shutdown does not wait on it.
+func bridgeRuntimeState(ctx context.Context, project, servicesDir string) status.IntegrationRuntimeState {
+	if bridgeStoppedByOperator(servicesDir) {
+		return status.IntegrationRuntimeStopped
+	}
+	obs, err := observeBridgeContainer(ctx, project)
+	if err != nil {
+		return status.IntegrationRuntimeUnknown
+	}
+	if !obs.Exists {
+		return status.IntegrationRuntimeStopped
+	}
+	switch obs.State {
+	case "running", "restarting":
+		return status.IntegrationRuntimeRunning
+	case "exited", "dead":
+		return status.IntegrationRuntimeCrashed
+	case "created", "paused":
+		return status.IntegrationRuntimeStopped
+	default:
+		return status.IntegrationRuntimeUnknown
+	}
+}
+
+// bridgeStoppedByOperator reports whether the node manifest carries the durable
+// stopped marker for the bridge module. It reads the manifest read-only; an
+// unreadable manifest records no intent.
+func bridgeStoppedByOperator(servicesDir string) bool {
+	manifest, err := readManifestAt(filepath.Dir(servicesDir))
+	if err != nil {
+		return false
+	}
+	for _, s := range manifest.Services {
+		if s.Name == whatsapp.ServiceName {
+			return serviceStartDisabled(s)
+		}
+	}
+	return false
+}
+
+// observeBridgeContainerState asks the container runtime for the bridge
+// container, including a stopped one, and its state.
+func observeBridgeContainerState(ctx context.Context, project string) (bridgeContainerObservation, error) {
+	id, err := bridgeContainerIDScoped(ctx, project, true)
+	if err != nil {
+		return bridgeContainerObservation{}, err
+	}
+	if id == "" {
+		return bridgeContainerObservation{}, nil
+	}
+	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format", "{{.State.Status}}", id).Output()
+	if err != nil {
+		return bridgeContainerObservation{}, err
+	}
+	return bridgeContainerObservation{Exists: true, State: strings.TrimSpace(string(out))}, nil
+}
 
 // whatsappAccountRef returns the opaque tenant id persisted by provisioning. It
 // deliberately falls back to "default" rather than any bridge/WhatsApp identity,

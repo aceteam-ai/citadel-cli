@@ -607,7 +607,7 @@ func runWhatsAppStatus(cmd *cobra.Command, args []string) error {
 	bold := color.New(color.Bold)
 	bold.Println("WhatsApp bridge")
 
-	running := bridgeContainerRunning(whatsapp.ProjectName(servicesDir))
+	running := bridgeContainerRunning(cmd.Context(), whatsapp.ProjectName(servicesDir))
 	if running {
 		fmt.Printf("  Container: %s\n", color.GreenString("running"))
 	} else {
@@ -834,14 +834,17 @@ var runBridgeCompose = func(ctx context.Context, args ...string) ([]byte, error)
 // It uses `docker compose -p <project> ps` scoped to the bridge service, then
 // confirms the state via `docker inspect` so a "created but not running"
 // container reads as stopped (matching the old inspect-based semantics).
-func bridgeContainerRunning(project string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+//
+// The deadline derives from the caller's ctx, so a cancelled caller (shutdown)
+// stops the compose and inspect subprocesses instead of waiting them out.
+func bridgeContainerRunning(ctx context.Context, project string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	id, err := bridgeContainerID(ctx, project)
 	if err != nil || id == "" {
 		return false
 	}
-	return containerRunning(id)
+	return containerRunningCtx(ctx, id)
 }
 
 // bridgeContainerID returns the container ID of the bridge app service in the
@@ -849,8 +852,19 @@ func bridgeContainerRunning(project string) bool {
 // the `bridge` service's container id(s); `-q` prints ids of containers for the
 // project (running ones), so an empty result means the stack is down.
 func bridgeContainerID(ctx context.Context, project string) (string, error) {
-	cmd := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, "-p", project,
-		"ps", "-q", whatsapp.BridgeService)
+	return bridgeContainerIDScoped(ctx, project, false)
+}
+
+// bridgeContainerIDScoped is bridgeContainerID with an option to include
+// stopped containers (`ps -a`), which the integration monitor needs to tell a
+// crashed (exited) bridge from one whose container was removed by a down.
+func bridgeContainerIDScoped(ctx context.Context, project string, includeStopped bool) (string, error) {
+	args := []string{"-p", project, "ps"}
+	if includeStopped {
+		args = append(args, "-a")
+	}
+	args = append(args, "-q", whatsapp.BridgeService)
+	cmd := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, args...)
 	cmd.Env = bridgeComposeEnv()
 	out, err := cmd.Output()
 	if err != nil {
@@ -909,7 +923,13 @@ func shortImageID(id string) string {
 // state. The inspect call is bounded so a hung Docker daemon cannot freeze the
 // integration monitor (or any other caller) indefinitely.
 func containerRunning(nameOrID string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), containerInspectTimeout)
+	return containerRunningCtx(context.Background(), nameOrID)
+}
+
+// containerRunningCtx is containerRunning with the inspect deadline derived
+// from the caller's ctx.
+func containerRunningCtx(ctx context.Context, nameOrID string) bool {
+	ctx, cancel := context.WithTimeout(ctx, containerInspectTimeout)
 	defer cancel()
 	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format", "{{.State.Status}}", nameOrID).Output()
 	if err != nil {
@@ -1026,7 +1046,7 @@ func buildWhatsAppCallbacks() controlcenter.WhatsAppCallbacks {
 			port := portFromEnv(env)
 			st.APIKey = env["TENANT_API_KEY"]
 			st.APIURL = whatsappMeshAPIURL(port)
-			st.Running = bridgeContainerRunning(whatsapp.ProjectName(servicesDir))
+			st.Running = bridgeContainerRunning(context.Background(), whatsapp.ProjectName(servicesDir))
 			if !st.Running {
 				return st
 			}
