@@ -27,6 +27,7 @@ type Set struct {
 
 	mu       sync.RWMutex
 	backends map[string]Backend
+	def      string
 }
 
 // NewSet returns an empty Set that validates engine names against reg
@@ -74,29 +75,34 @@ func (s *Set) checkEngine(name string) error {
 	return nil
 }
 
-// resolve picks the backend for a request.
+// SetDefault names the engine used when a request names none. An empty name
+// clears it. The engine must be a registered document_parse engine; it need not
+// have a backend yet (a missing one is refused at Parse time, see ResolveEngine).
+func (s *Set) SetDefault(name string) error {
+	if name != "" {
+		if err := s.checkEngine(name); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.def = name
+	return nil
+}
+
+// resolve picks the backend for a request by ResolveEngine's order.
 func (s *Set) resolve(name string) (Backend, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if name != "" {
-		if err := s.checkEngine(name); err != nil {
-			return nil, err
-		}
-		b, ok := s.backends[name]
-		if !ok {
-			return nil, fmt.Errorf("%w: %q", ErrEngineNotInstalled, name)
-		}
-		return b, nil
+	installed := make([]string, 0, len(s.backends))
+	for n := range s.backends {
+		installed = append(installed, n)
 	}
-	switch len(s.backends) {
-	case 0:
-		return nil, ErrNoBackend
-	case 1:
-		for _, b := range s.backends {
-			return b, nil
-		}
+	chosen, err := ResolveEngine(s.reg, name, s.def, installed)
+	if err != nil {
+		return nil, err
 	}
-	return nil, ErrEngineRequired
+	return s.backends[chosen], nil
 }
 
 // Parse validates the request, routes it, runs the backend under a deadline
@@ -110,6 +116,26 @@ func (s *Set) Parse(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseWith(ctx, b, req, ct)
+}
+
+// ParseWith is Parse for a caller that already chose its backend (the node's
+// job handler resolves the engine against what is installed right now, then
+// builds that one backend). It applies the same validation, deadline and output
+// bounds as Set.Parse. A request naming an engine other than the backend's is
+// refused.
+func ParseWith(ctx context.Context, b Backend, req Request) (*Response, error) {
+	ct, err := req.Validate()
+	if err != nil {
+		return nil, err
+	}
+	if req.Engine != "" && req.Engine != b.Engine() {
+		return nil, fmt.Errorf("%w: request names %q, backend is %s", ErrUnknownEngine, req.Engine, b.Engine())
+	}
+	return parseWith(ctx, b, req, ct)
+}
+
+func parseWith(ctx context.Context, b Backend, req Request, ct string) (*Response, error) {
 	if !b.Accepts(ct) {
 		return nil, fmt.Errorf("%w: %s does not accept %s", ErrUnsupportedContentType, b.Engine(), ct)
 	}

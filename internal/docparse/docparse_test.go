@@ -590,7 +590,7 @@ func TestSetSelectionWithSeveralParsers(t *testing.T) {
 	if err := s.Register(b); err != nil {
 		t.Fatal(err)
 	}
-	// Two installed and none named: no default exists until slice 3.
+	// Two installed and none named, no default set.
 	if _, err := s.Parse(ctx, Request{Data: img, ContentType: ContentTypePNG}); !errors.Is(err, ErrEngineRequired) {
 		t.Errorf("ambiguous err = %v", err)
 	}

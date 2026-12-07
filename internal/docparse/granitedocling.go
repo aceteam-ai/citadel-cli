@@ -53,6 +53,10 @@ type GraniteDoclingConfig struct {
 	// redirects. A supplied client is copied and the copy refuses redirects
 	// too. Its Timeout is not relied on; the context carries the deadline.
 	HTTPClient *http.Client
+	// Node marks the adapter as serving this node's own engine (see
+	// NodeBackend): it may dial only the engine's loopback port, BaseURL must
+	// be empty or exactly that address, and HTTPClient must be nil.
+	Node bool
 }
 
 // GraniteDocling adapts the granite-docling engine (vLLM serving Granite
@@ -83,11 +87,7 @@ var _ Backend = (*GraniteDocling)(nil)
 
 // NewGraniteDocling builds the adapter.
 func NewGraniteDocling(cfg GraniteDoclingConfig) (*GraniteDocling, error) {
-	base := cfg.BaseURL
-	if base == "" {
-		base = fmt.Sprintf("http://127.0.0.1:%d", services.GraniteDoclingHostPort)
-	}
-	base, err := validateBaseURL(GraniteDoclingEngine, base)
+	base, client, err := resolveEndpoint(GraniteDoclingEngine, cfg.BaseURL, services.GraniteDoclingHostPort, cfg.Node, cfg.HTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func NewGraniteDocling(cfg GraniteDoclingConfig) (*GraniteDocling, error) {
 		model:      model,
 		prompt:     prompt,
 		resolution: cfg.LocationResolution,
-		client:     guardedClient(cfg.HTTPClient),
+		client:     client,
 	}, nil
 }
 
