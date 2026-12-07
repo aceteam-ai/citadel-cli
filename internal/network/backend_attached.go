@@ -72,7 +72,9 @@ func (b *attachedBackend) Status(ctx context.Context) (*ipnstate.Status, error) 
 }
 
 func (b *attachedBackend) TailscaleIPs() (netip.Addr, netip.Addr) {
-	st, err := b.lc.Status(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), meshIPsTimeout)
+	defer cancel()
+	st, err := b.lc.Status(ctx)
 	if err != nil || st == nil || st.Self == nil {
 		return netip.Addr{}, netip.Addr{}
 	}
