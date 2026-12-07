@@ -19,6 +19,13 @@
 // that split unchanged: no whitespace, quotes, backslash, `$`, backtick, `|`,
 // `;`, `&`, `<` or `>`. Each manifest list element is therefore exactly one
 // argument.
+//
+// Known gap (#2218): the bonsai service runs a llama.cpp fork whose CLI may
+// not know every allowlisted flag. The validator cannot track the fork's
+// option set, so an unsupported flag there is accepted here and the container
+// restart-loops instead of being refused up front. Prefer flags the upstream
+// llama-server documents; a per-engine refusal would mean maintaining a
+// second allowlist that mirrors the fork's CLI.
 package services
 
 import (
@@ -27,6 +34,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Compose env var names the llamacpp/bonsai templates reference.
@@ -68,16 +77,48 @@ func ExtraArgsServices() []string {
 	return names
 }
 
-// ComposeConsumesExtraArgs reports whether a compose file's content references
-// the service's extra-args variable. A hand-edited or stale materialized file
-// that lacks it would silently ignore the manifest flags, so the start paths
-// refuse instead of pretending they applied.
+// ComposeConsumesExtraArgs reports whether the service's `command:` in a
+// compose file interpolates its extra-args variable. A hand-edited or stale
+// materialized file that lacks it would silently ignore the manifest flags, so
+// the start paths refuse instead of pretending they applied.
+//
+// The check is deliberately structural (#2218): only the named service's
+// command string (or exec-form list) counts, so a comment, an environment
+// mention or another service's interpolation cannot pass the check. Content
+// that does not parse as YAML is reported as not consuming it, which the
+// strict start paths turn into a refusal naming the file.
 func ComposeConsumesExtraArgs(composeContent, service string) bool {
 	name, ok := ExtraArgsEnvVarName(service)
 	if !ok {
 		return false
 	}
-	return strings.Contains(composeContent, name)
+	var doc struct {
+		Services map[string]struct {
+			Command any `yaml:"command"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(composeContent), &doc); err != nil {
+		return false
+	}
+	cmd, ok := doc.Services[service]
+	if !ok {
+		return false
+	}
+	// A compose interpolation of the variable: ${NAME...} or bare $NAME, cut
+	// off at the next character that cannot belong to the name. A longer
+	// variable name (${NAME_FOO}) therefore does not match.
+	re := regexp.MustCompile(`\$\{?` + regexp.QuoteMeta(name) + `(?:[^A-Za-z0-9_]|$)`)
+	switch c := cmd.Command.(type) {
+	case string:
+		return re.MatchString(c)
+	case []any:
+		for _, entry := range c {
+			if s, ok := entry.(string); ok && re.MatchString(s) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type extraArgKind int
@@ -86,7 +127,7 @@ const (
 	kindSwitch    extraArgKind = iota // takes no value
 	kindInt                           // non-negative integer
 	kindGPULayer                      // integer (llama.cpp accepts -1), "auto" or "all"
-	kindFlash                         // optional on|off|auto
+	kindFlash                         // on, off or auto; the value is required
 	kindEnum                          // one of enum
 	kindIdent                         // short lowercase identifier
 	kindModelPath                     // absolute path under /models
@@ -188,7 +229,7 @@ var extraArgRefusals = map[string]string{
 var (
 	reUint     = regexp.MustCompile(`^[0-9]{1,12}$`)
 	reGPULayer = regexp.MustCompile(`^(-1|[0-9]{1,6}|auto|all)$`)
-	reIdent    = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
+	reIdent    = regexp.MustCompile(`^[a-z0-9][a-z0-9_+-]{0,47}$`)
 	// A tensor-name regex fragment. Deliberately narrow: no backslash, quote,
 	// `$`, `|`, `;`, `&`, `<`, `>`, parentheses or `#`, none of which survive
 	// compose's command splitting unchanged. `.` already matches the dot a
@@ -316,8 +357,15 @@ func checkExtraArgValue(flag string, spec extraArgSpec, v string) error {
 		}
 		return bad(strings.Join(spec.enum, ", "))
 	case kindIdent:
-		if !reIdent.MatchString(v) {
-			return bad("a lowercase identifier such as draft-mtp or mmap")
+		// llama.cpp accepts comma-separated lists for identifier flags
+		// (--spec-type draft-mtp,draft-eagle) and `+`-joined modes for others
+		// (--load-mode mmap+mlock) (#2218). Every comma-separated element must
+		// still be a lowercase identifier on its own, so a dangling or doubled
+		// comma is refused.
+		for _, part := range strings.Split(v, ",") {
+			if !reIdent.MatchString(part) {
+				return bad("a lowercase identifier such as draft-mtp or mmap (comma-separated lists allowed)")
+			}
 		}
 	case kindModelPath:
 		return checkModelPath(flag, v)
