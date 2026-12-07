@@ -20,12 +20,13 @@
 // `;`, `&`, `<` or `>`. Each manifest list element is therefore exactly one
 // argument.
 //
-// Known gap (#2218): the bonsai service runs a llama.cpp fork whose CLI may
-// not know every allowlisted flag. The validator cannot track the fork's
-// option set, so an unsupported flag there is accepted here and the container
-// restart-loops instead of being refused up front. Prefer flags the upstream
-// llama-server documents; a per-engine refusal would mean maintaining a
-// second allowlist that mirrors the fork's CLI.
+// Known gap (#2218): the bonsai service runs a llama.cpp fork that lacks
+// several allowlisted flags. The validator cannot track the fork's option
+// set, so a flag bonsai does not know is accepted here and the container
+// restart-loops instead of being refused up front. A per-engine refusal would
+// mean maintaining a second allowlist that mirrors the fork's CLI, so the gap
+// is documented rather than refused; when targeting bonsai, prefer flags the
+// fork itself documents.
 package services
 
 import (
@@ -106,8 +107,11 @@ func ComposeConsumesExtraArgs(composeContent, service string) bool {
 	}
 	// A compose interpolation of the variable: ${NAME...} or bare $NAME, cut
 	// off at the next character that cannot belong to the name. A longer
-	// variable name (${NAME_FOO}) therefore does not match.
-	re := regexp.MustCompile(`\$\{?` + regexp.QuoteMeta(name) + `(?:[^A-Za-z0-9_]|$)`)
+	// variable name (${NAME_FOO}) therefore does not match. A `$` preceded by
+	// `$` is compose's escape for a literal dollar sign, so `$$NAME` and
+	// `$${NAME:-}` are not interpolations and do not match; neither does an
+	// unclosed `${NAME (#2218).
+	re := regexp.MustCompile(`(?:^|[^$])(?:\$\$)*\$(?:\{` + regexp.QuoteMeta(name) + `(?:\}|:?[-+?][^}]*\})|` + regexp.QuoteMeta(name) + `(?:[^A-Za-z0-9_]|$))`)
 	switch c := cmd.Command.(type) {
 	case string:
 		return re.MatchString(c)

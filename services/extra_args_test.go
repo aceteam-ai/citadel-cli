@@ -335,6 +335,33 @@ func TestComposeConsumesExtraArgsMatchesCommandInterpolation(t *testing.T) {
 			content: "services:\n\tllamacpp:\n\t\tcommand: ${CITADEL_LLAMACPP_EXTRA_ARGS}\n",
 			want:    false,
 		},
+		{
+			// #2218: compose's `$$` is the escape for a literal dollar sign, so
+			// an escaped reference is not an interpolation.
+			name:    "an escaped bare reference ($$NAME) is a literal",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 $$CITADEL_LLAMACPP_EXTRA_ARGS\n",
+			want:    false,
+		},
+		{
+			name:    "an escaped braced reference ($${NAME:-}) is a literal",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 $${CITADEL_LLAMACPP_EXTRA_ARGS:-}\n",
+			want:    false,
+		},
+		{
+			name:    "an unclosed ${NAME is not interpolation",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 ${CITADEL_LLAMACPP_EXTRA_ARGS\n",
+			want:    false,
+		},
+		{
+			name:    "a bare $NAME interpolation counts",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 $CITADEL_LLAMACPP_EXTRA_ARGS\n",
+			want:    true,
+		},
+		{
+			name:    "a ${NAME:-} interpolation counts",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 ${CITADEL_LLAMACPP_EXTRA_ARGS:-}\n",
+			want:    true,
+		},
 	}
 	for _, tc := range cases {
 		if got := ComposeConsumesExtraArgs(tc.content, "llamacpp"); got != tc.want {
@@ -350,13 +377,12 @@ func TestComposeConsumesExtraArgsMatchesCommandInterpolation(t *testing.T) {
 // fork, which may not even know the flag), silently changing behaviour
 // instead of being refused.
 func TestValidateExtraArgsAcceptedValuesAreNotFlags(t *testing.T) {
-	samples := map[extraArgKind][]string{
-		kindInt:       {"0", "4", "65536"},
-		kindGPULayer:  {"0", "99", "auto", "all", "-1"},
-		kindFlash:     {"on", "off", "auto"},
-		kindIdent:     {"mmap", "mmap+mlock", "draft-mtp", "draft-mtp,draft-eagle"},
-		kindModelPath: {"/models/draft.gguf"},
-		kindOverride:  {"blk.[0-9]+.ffn_.*_exps.=CPU", "a=CPU,b=CPU"},
+	// #2218 (review): every dash-prefixed candidate value must be refused for
+	// every non-switch allowlisted flag, with exactly one exception: -1 after
+	// a GPU-layer flag (-ngl -1 means "auto" in llama.cpp).
+	candidates := []string{
+		"-1", "-2", "-0", "-", "--host", "--jinja", "-a", "-on",
+		"-auto", "-f16", "-/models/draft.gguf", "-a=CPU", "--host=CPU", "draft,-x",
 	}
 	for flag, spec := range extraArgAllowlist {
 		if spec.kind == kindSwitch {
@@ -365,21 +391,24 @@ func TestValidateExtraArgsAcceptedValuesAreNotFlags(t *testing.T) {
 			}
 			continue
 		}
-		values := samples[spec.kind]
-		if spec.kind == kindEnum {
-			values = spec.enum
-		}
-		if len(values) == 0 {
-			t.Errorf("no sample values for kind %v", spec.kind)
-		}
-		for _, v := range values {
-			args := []string{flag, v}
-			if _, err := ValidateExtraArgs("llamacpp", args); err != nil {
-				t.Errorf("%s %v must be accepted: %v", flag, args, err)
+		for _, v := range candidates {
+			_, err := ValidateExtraArgs("llamacpp", []string{flag, v})
+			if spec.kind == kindGPULayer && v == "-1" {
+				if err != nil {
+					t.Errorf("%s -1 must be accepted: %v", flag, err)
+				}
 				continue
 			}
-			if strings.HasPrefix(v, "-") && !(spec.kind == kindGPULayer && v == "-1") {
-				t.Errorf("flag %s accepts value %q, which starts with - (only -1 after a GPU-layer flag may)", flag, v)
+			if err == nil {
+				t.Errorf("flag %s accepted dash-prefixed value %q; only -1 after a GPU-layer flag may start with -", flag, v)
+			}
+		}
+	}
+	// No enum value may itself be flag-shaped.
+	for flag, spec := range extraArgAllowlist {
+		for _, e := range spec.enum {
+			if strings.HasPrefix(e, "-") {
+				t.Errorf("enum value %q for %s starts with -", e, flag)
 			}
 		}
 	}

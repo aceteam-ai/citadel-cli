@@ -183,13 +183,13 @@ func llamacppModelSwapManifestEnv(env []string, manifestPath, jobID string, log 
 	// this force-recreate too (and pin an explicit empty value otherwise), so a
 	// model swap does not silently drop them or let an ambient value through.
 	env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, "llamacpp")
-	if eaErr != nil {
+	if eaErr != nil && log != nil {
 		log("warn", "     - [Job %s] extra_args ignored: %v", jobID, eaErr)
 	}
 	// aceteam-ai/citadel-cli#2203: keep the configured model store mounted
 	// across this force-recreate (explicit empty entries otherwise).
 	env, msErr := modelStoreComposeEnvFromManifest(env, manifestPath, "llamacpp")
-	if msErr != nil {
+	if msErr != nil && log != nil {
 		log("warn", "     - [Job %s] model_store ignored: %v", jobID, msErr)
 	}
 	return env

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,32 @@ import (
 	svcports "github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
+
+// captureLogOutput runs fn with the console debug channel captured (the same
+// sink Log prints to under --debug), and returns everything Log wrote (#2218:
+// pinning the best-effort extra_args refusal/ignore logs without scraping the
+// dated log file).
+func captureLogOutput(t *testing.T, fn func()) string {
+	t.Helper()
+	oldDebug, oldStderr := debugMode, debugToStderr
+	debugMode, debugToStderr = true, true
+	t.Cleanup(func() { debugMode, debugToStderr = oldDebug, oldStderr })
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	realStderr := os.Stderr
+	os.Stderr = w
+	captured := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(r)
+		captured <- string(data)
+	}()
+	fn()
+	os.Stderr = realStderr
+	w.Close()
+	return <-captured
+}
 
 var extraArgsFixture = []string{"--jinja", "-c", "65536", "-ot", "per_layer_token_embd=CPU", "--n-cpu-moe", "20"}
 
@@ -100,6 +127,60 @@ func TestComposeEnvForServiceValuesExtraArgsBestEffort(t *testing.T) {
 	env = composeEnvForServiceValues("bonsai", Service{Name: "bonsai", ExtraArgs: []string{"--host", "x"}}, svcports.ModelStoreConfig{})
 	if env[len(env)-1] != svcports.EnvBonsaiExtraArgs+"=" {
 		t.Fatalf("refused list must degrade to an explicit empty value, got %q", env[len(env)-1])
+	}
+}
+
+// TestComposeEnvForServiceValuesLogsExtraArgsRefusal pins aceteam-ai/
+// citadel-cli#2218 review item 3: the best-effort start path (control center,
+// module update, port-drift recreate all build their env through
+// composeEnvForServiceValues) must LOG a refused extra_args list -- naming the
+// service and the offending flag -- instead of dropping it silently.
+func TestComposeEnvForServiceValuesLogsExtraArgsRefusal(t *testing.T) {
+	t.Setenv("CITADEL_WORKSPACE", t.TempDir())
+	out := captureLogOutput(t, func() {
+		env := composeEnvForServiceValues("llamacpp", Service{Name: "llamacpp", ExtraArgs: []string{"--host", "0.0.0.0"}}, svcports.ModelStoreConfig{})
+		if env[len(env)-1] != svcports.EnvLlamacppExtraArgs+"=" {
+			t.Errorf("refused list must degrade to an explicit empty value, got %q", env[len(env)-1])
+		}
+	})
+	if !strings.Contains(out, "extra_args") || !strings.Contains(out, "llamacpp") || !strings.Contains(out, "--host") {
+		t.Errorf("refusal log does not name the service and the offending flag: %q", out)
+	}
+	// A valid list logs no extra_args warning at all.
+	out = captureLogOutput(t, func() {
+		composeEnvForServiceValues("llamacpp", Service{Name: "llamacpp", ExtraArgs: extraArgsFixture}, svcports.ModelStoreConfig{})
+	})
+	if strings.Contains(out, "extra_args") {
+		t.Errorf("a valid list must not log an extra_args warning: %q", out)
+	}
+}
+
+// TestWarnComposeIgnoresExtraArgs pins aceteam-ai/citadel-cli#2218 review item 3:
+// a best-effort start path with VALID extra_args against a compose file that
+// fails ComposeConsumesExtraArgs logs a warning that the args are NOT applied.
+func TestWarnComposeIgnoresExtraArgs(t *testing.T) {
+	svc := Service{Name: "llamacpp", ExtraArgs: extraArgsFixture}
+	consuming := "services:\n  llamacpp:\n    command: --host 0.0.0.0 ${" + svcports.EnvLlamacppExtraArgs + ":-}\n"
+	notConsuming := "services:\n  llamacpp:\n    command: --host 0.0.0.0 --port 8080\n"
+
+	out := captureLogOutput(t, func() {
+		warnComposeIgnoresExtraArgs("llamacpp", svc, notConsuming)
+	})
+	if !strings.Contains(out, "llamacpp") || !strings.Contains(out, svcports.EnvLlamacppExtraArgs) || !strings.Contains(out, "NOT applied") {
+		t.Errorf("ignored-list warning does not name the service and variable: %q", out)
+	}
+
+	// No warning when the compose file interpolates the variable, when the
+	// content could not be resolved, when the list is unset, or when the list
+	// is refused (that refusal is logged by composeEnvForServiceValues).
+	out = captureLogOutput(t, func() {
+		warnComposeIgnoresExtraArgs("llamacpp", svc, consuming)
+		warnComposeIgnoresExtraArgs("llamacpp", svc, "")
+		warnComposeIgnoresExtraArgs("llamacpp", Service{Name: "llamacpp"}, notConsuming)
+		warnComposeIgnoresExtraArgs("llamacpp", Service{Name: "llamacpp", ExtraArgs: []string{"--host", "x"}}, notConsuming)
+	})
+	if strings.Contains(out, "extra_args") {
+		t.Errorf("no warning expected in these cases, got: %q", out)
 	}
 }
 
