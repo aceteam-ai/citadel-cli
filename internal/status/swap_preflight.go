@@ -35,12 +35,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	internalservices "github.com/aceteam-ai/citadel-cli/internal/services"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"github.com/shirou/gopsutil/v3/disk"
 	"gopkg.in/yaml.v3"
@@ -413,11 +415,15 @@ func engineImageRef(name string) string {
 	if !ok {
 		return ""
 	}
-	return composeImageRef(compose)
+	return composeImageRef(compose, name)
 }
 
-// composeImageRef returns the first `image:` value in compose content.
-func composeImageRef(content string) string {
+// composeImageRef returns the `image:` value for service `service` in compose
+// content. A hand-edited file can declare several services, and Go's map
+// iteration order would otherwise make the answer nondeterministic; the caller
+// that knows the engine passes its name. With no name it falls back to the
+// lexicographically first service declaring an image, which is at least stable.
+func composeImageRef(content string, service ...string) string {
 	var doc struct {
 		Services map[string]struct {
 			Image string `yaml:"image"`
@@ -426,8 +432,16 @@ func composeImageRef(content string) string {
 	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
 		return ""
 	}
-	for _, svc := range doc.Services {
-		if svc.Image != "" {
+	if len(service) > 0 && service[0] != "" {
+		return doc.Services[service[0]].Image
+	}
+	names := make([]string, 0, len(doc.Services))
+	for name := range doc.Services {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if svc := doc.Services[name]; svc.Image != "" {
 			return svc.Image
 		}
 	}
@@ -444,40 +458,172 @@ var hostGPUCountFn = platform.NvidiaGPUCountForCompose
 // hostGOOS is a seam for the same reason.
 var hostGOOS = runtime.GOOS
 
+// nativeEngineAvailableFn reports whether an engine's native binary is on PATH.
+// A package var so tests pick the host (mirrors hostGPUCountFn/hostGOOS).
+var nativeEngineAvailableFn = internalservices.IsNativeAvailable
+
+// swapManifestService is the subset of a citadel.yaml service entry the image
+// check needs. The manifest, not just the canonical services/<name>.yml, is
+// what the start actually runs: a service may pin a compose_file elsewhere.
+type swapManifestService struct {
+	Name        string `yaml:"name"`
+	Type        string `yaml:"type"`
+	ComposeFile string `yaml:"compose_file"`
+}
+
+// manifestServiceForSwap returns name's entry from <configDir>/citadel.yaml. A
+// missing or unparseable manifest, or an absent service, is (zero,false): the
+// caller then falls back to the canonical embedded path exactly as before.
+func manifestServiceForSwap(configDir, name string) (swapManifestService, bool) {
+	if configDir == "" {
+		return swapManifestService{}, false
+	}
+	data, err := os.ReadFile(filepath.Join(configDir, "citadel.yaml"))
+	if err != nil {
+		return swapManifestService{}, false
+	}
+	var doc struct {
+		Services []swapManifestService `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return swapManifestService{}, false
+	}
+	for _, svc := range doc.Services {
+		if svc.Name == name {
+			return svc, true
+		}
+	}
+	return swapManifestService{}, false
+}
+
+// canonicalComposePath is the embedded path a service is materialized to.
+func canonicalComposePath(configDir, name string) string {
+	return filepath.Join(configDir, "services", name+".yml")
+}
+
+// composeFileFor resolves the compose file the start will run: the manifest's
+// compose_file when it names one, else the canonical path. custom reports that
+// the file is not the canonical services/<name>.yml, so the start leaves it
+// untouched (no host-flavor rewrite) and its declared image is authoritative.
+// A rejected (escaping) compose_file is ("", true): the caller must not fall
+// back to the canonical file, because the start would not run it either.
+func composeFileFor(configDir, name string, spec swapManifestService, found bool) (path string, custom bool) {
+	canonical := canonicalComposePath(configDir, name)
+	if found {
+		composeFile := strings.TrimSpace(spec.ComposeFile)
+		if composeFile != "" {
+			if configDir == "" {
+				return "", true
+			}
+			if p, err := platform.ValidatePathWithinDir(configDir, composeFile); err == nil {
+				return p, !sameComposePath(p, canonical)
+			}
+			return "", true
+		}
+	}
+	if configDir == "" {
+		return "", false
+	}
+	return canonical, false
+}
+
+// sameComposePath compares two compose paths the way ValidatePathWithinDir
+// normalizes them (filepath.Abs, NOT EvalSymlinks), so a manifest compose_file
+// that names the canonical file is not mistaken for a custom one. Resolution of
+// symlinks is deliberately left to readComposeFileForImage's Lstat: a symlinked
+// canonical file must still read as unusable, not as its target.
+func sameComposePath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return absA == absB
+}
+
+// readComposeFileForImage reads the compose file at path and reports whether
+// the path exists. present=true with content=="" means it exists but cannot be
+// trusted (a symlink, non-regular file, oversized, or unreadable): the caller
+// must fail open to "no pull signal" rather than fall back to the host template,
+// because the start will use THIS file, not the template.
+func readComposeFileForImage(path string) (content string, present bool) {
+	if path == "" {
+		return "", false
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false
+		}
+		return "", true
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxComposeFileBytes {
+		return "", true
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", true
+	}
+	return string(data), true
+}
+
+// engineStartsNatively reports whether the start for name will run a native
+// binary instead of a compose container: type: native always does, type: docker
+// never does, and an unpinned type follows ServiceHandler's own resolveKind rule
+// (the engine's native binary is on PATH). A native engine must not pull a
+// container image.
+func engineStartsNatively(name string, spec swapManifestService) bool {
+	switch spec.Type {
+	case "native":
+		return true
+	case "docker":
+		return false
+	}
+	return nativeEngineAvailableFn(name)
+}
+
 // effectiveEngineImageRef returns the image ref the compose file a swap will
 // START declares (citadel-cli#2233), which is not always the built-in
 // template: ServiceHandler.ensureEmbeddedComposeFile materializes the host's
 // CPU or GPU flavor (services.SelectComposeForHost) and leaves an existing
-// file alone. So: the materialized <configDir>/services/<name>.yml wins,
-// whatever it names (a hand-edited or preserved file included), except that a
-// file identical to a known template of the other GPU flavor is read as the
-// host selection, because the start rewrites it to that (the same rule as
+// file alone. So: the manifest's compose_file (or the canonical
+// <configDir>/services/<name>.yml) wins, whatever it names (a hand-edited or
+// preserved file included), except that a canonical file identical to a known
+// template of the other GPU flavor is read as the host selection, because the
+// start rewrites it to that (the same rule as
 // compose.ReconcileCPUComposeOnDisk). With no materialized file the host
-// selection is used. The preflight, the heartbeat and the pull all use this one
-// ref, so the image pulled is the image started.
+// selection is used, unless the engine starts natively (no image at all). The
+// preflight, the heartbeat and the pull all use this one ref, so the image
+// pulled is the image started.
 func effectiveEngineImageRef(configDir, name string) string {
-	var onDisk string
-	if configDir != "" {
-		path := filepath.Join(configDir, "services", name+".yml")
-		if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() && fi.Size() <= maxComposeFileBytes {
-			if data, err := os.ReadFile(path); err == nil {
-				onDisk = string(data)
-			}
-		}
+	spec, found := manifestServiceForSwap(configDir, name)
+	if engineStartsNatively(name, spec) {
+		return ""
+	}
+	path, custom := composeFileFor(configDir, name, spec, found)
+	onDisk, present := readComposeFileForImage(path)
+	if present && onDisk == "" {
+		return "" // unusable file: fail open to no pull signal
+	}
+	if !present && custom {
+		return "" // manifest points at a missing (or rejected) custom compose file
+	}
+	if present && custom {
+		return composeImageRef(onDisk, name) // operator-owned file, used verbatim
 	}
 	selection := services.SelectComposeForHost(name, hostGOOS, hostGPUCountFn)
-	if onDisk == "" {
-		if !selection.Embedded {
-			return ""
+	if present {
+		known := services.KnownComposeHashes[name][fmt.Sprintf("%x", sha256.Sum256([]byte(onDisk)))]
+		if known && selection.Embedded && !selection.PreserveExisting && hostGOOS == "linux" &&
+			services.ComposeDeclaresNvidiaReservation(onDisk) != services.ComposeDeclaresNvidiaReservation(selection.Content) {
+			return composeImageRef(selection.Content, name)
 		}
-		return composeImageRef(selection.Content)
+		return composeImageRef(onDisk, name)
 	}
-	known := services.KnownComposeHashes[name][fmt.Sprintf("%x", sha256.Sum256([]byte(onDisk)))]
-	if known && selection.Embedded && !selection.PreserveExisting && hostGOOS == "linux" &&
-		services.ComposeDeclaresNvidiaReservation(onDisk) != services.ComposeDeclaresNvidiaReservation(selection.Content) {
-		return composeImageRef(selection.Content)
+	if !selection.Embedded {
+		return ""
 	}
-	return composeImageRef(onDisk)
+	return composeImageRef(selection.Content, name)
 }
 
 // engineWeightsPresentFn checks whether an engine's canonical cache directory

@@ -653,15 +653,20 @@ func stubInspect(t *testing.T, have ...string) *[]string {
 }
 
 // setHost pins the host the compose selection sees: goos and the NVIDIA GPU
-// count (negative: unknown). It also clears the pull-failure memo.
+// count (negative: unknown). It also clears the pull-failure memo and makes
+// every engine non-native, so no llama-server on the test box can silently skip
+// a container-image pull under test.
 func setHost(t *testing.T, goos string, gpus int) {
 	t.Helper()
-	origOS, origGPU := hostGOOS, hostGPUCountFn
+	origOS, origGPU, origNative := hostGOOS, hostGPUCountFn, nativeEngineAvailableFn
 	hostGOOS, hostGPUCountFn = goos, func() int { return gpus }
+	nativeEngineAvailableFn = func(string) bool { return false }
 	pullFailures.Lock()
 	pullFailures.m = map[string]pullFailure{}
 	pullFailures.Unlock()
-	t.Cleanup(func() { hostGOOS, hostGPUCountFn = origOS, origGPU })
+	t.Cleanup(func() {
+		hostGOOS, hostGPUCountFn, nativeEngineAvailableFn = origOS, origGPU, origNative
+	})
 }
 
 func cudaRef() string { return engineImageRef("llamacpp") }
@@ -822,8 +827,11 @@ func TestSwapImage_KnownOtherFlavorFollowsHost(t *testing.T) {
 		t.Errorf("CPU file on a GPU host: ref = %q, want the CUDA ref", got)
 	}
 	setHost(t, "linux", -1)
-	if got := effectiveEngineImageRef(cudaDir, "llamacpp"); got != cudaRef() {
-		t.Errorf("unknown GPU evidence must keep the file's own ref, got %q", got)
+	// The CPU template with unknown evidence exercises the keep-existing
+	// (PreserveExisting) branch: it must keep the file's own CPU ref, not be
+	// rewritten to the CUDA one.
+	if got := effectiveEngineImageRef(cpuDir, "llamacpp"); got != cpuRef() {
+		t.Errorf("unknown GPU evidence must keep the CPU file's own ref, got %q", got)
 	}
 }
 
@@ -957,5 +965,293 @@ func TestDefaultRunImagePull_FailureCarriesOutput(t *testing.T) {
 	okBin := writeFakeCommand(t, t.TempDir(), "fake-docker", "", 0)
 	if err := defaultRunImagePull(context.Background(), okBin, "r"); err != nil {
 		t.Errorf("successful pull returned %v", err)
+	}
+}
+
+// --- follow-ups from the citadel-cli#2236 final review ---------------------
+
+// writeSwapManifest writes <dir>/citadel.yaml with the given services list.
+func writeSwapManifest(t *testing.T, dir, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "citadel.yaml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A canonical compose file that exists but cannot be trusted (symlink,
+// non-regular, oversized, unreadable) must fail open to no pull signal, never
+// fall back to the host template and pull an image the start will not run.
+func TestSwapImage_UnusableCanonicalComposeFailsOpen(t *testing.T) {
+	setHost(t, "linux", 1)
+	stubInspect(t)
+	origPull := runImagePull
+	t.Cleanup(func() { runImagePull = origPull })
+	runImagePull = func(context.Context, string, string) error {
+		t.Error("an unusable compose file must not trigger a pull")
+		return nil
+	}
+
+	for _, tc := range []struct {
+		name     string
+		manifest bool
+		setup    func(t *testing.T, dir string)
+	}{
+		{
+			name: "symlink",
+			setup: func(t *testing.T, dir string) {
+				target := filepath.Join(dir, "real.yml")
+				if err := os.WriteFile(target, []byte(composeNaming(cudaRef())), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(dir, "services", "llamacpp.yml")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			// The manifest names the canonical path itself, so the check must
+			// still Lstat that path (not its symlink target) and fail open.
+			name:     "symlinked canonical with manifest",
+			manifest: true,
+			setup: func(t *testing.T, dir string) {
+				target := filepath.Join(dir, "real.yml")
+				if err := os.WriteFile(target, []byte(composeNaming(cudaRef())), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(dir, "services", "llamacpp.yml")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "directory",
+			setup: func(t *testing.T, dir string) {
+				if err := os.MkdirAll(filepath.Join(dir, "services", "llamacpp.yml"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "oversized",
+			setup: func(t *testing.T, dir string) {
+				data := []byte(strings.Repeat("x", maxComposeFileBytes+1))
+				if err := os.WriteFile(filepath.Join(dir, "services", "llamacpp.yml"), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "unreadable",
+			setup: func(t *testing.T, dir string) {
+				if os.Geteuid() == 0 {
+					t.Skip("root can read a mode-000 file")
+				}
+				path := filepath.Join(dir, "services", "llamacpp.yml")
+				if err := os.WriteFile(path, []byte(composeNaming(cudaRef())), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0o000); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "services"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, dir)
+			if tc.manifest {
+				writeSwapManifest(t, dir, "services:\n  - name: llamacpp\n    compose_file: services/llamacpp.yml\n")
+			}
+			if got := effectiveEngineImageRef(dir, "llamacpp"); got != "" {
+				t.Errorf("ref = %q, want no pull signal", got)
+			}
+			if err := EnsureEngineImagePulled(context.Background(), dir, "llamacpp"); err != nil {
+				t.Fatalf("unusable file must not be pullable: %v", err)
+			}
+		})
+	}
+}
+
+// A manifest compose_file outside services/<name>.yml is what the start runs,
+// so the check and pull must read it rather than the canonical file.
+func TestSwapImage_ManifestComposeFileWins(t *testing.T) {
+	setHost(t, "linux", 1)
+	stubInspect(t)
+	other := "registry.example/engine:t@sha256:" + strings.Repeat("c", 64)
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "custom"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "custom", "llama.yml"), []byte(composeNaming(other)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A competing canonical file must not win over the manifest's compose_file.
+	if err := os.MkdirAll(filepath.Join(dir, "services"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canonical := "registry.example/canonical:t@sha256:" + strings.Repeat("d", 64)
+	if err := os.WriteFile(filepath.Join(dir, "services", "llamacpp.yml"), []byte(composeNaming(canonical)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSwapManifest(t, dir, "services:\n  - name: llamacpp\n    compose_file: custom/llama.yml\n")
+
+	if got := effectiveEngineImageRef(dir, "llamacpp"); got != other {
+		t.Fatalf("ref = %q, want the manifest compose_file ref %q", got, other)
+	}
+
+	var pulled []string
+	origPull := runImagePull
+	t.Cleanup(func() { runImagePull = origPull })
+	runImagePull = func(_ context.Context, _, ref string) error {
+		pulled = append(pulled, ref)
+		return nil
+	}
+	if err := EnsureEngineImagePulled(context.Background(), dir, "llamacpp"); err != nil {
+		t.Fatal(err)
+	}
+	if len(pulled) != 1 || pulled[0] != other {
+		t.Errorf("pulled %v, want [%s]", pulled, other)
+	}
+}
+
+// An engine that resolves to a native binary pulls no container image; a
+// manifest pinned to type: docker still does.
+func TestSwapImage_NativeEngineSkipsPull(t *testing.T) {
+	setHost(t, "linux", 1)
+	prevNative := nativeEngineAvailableFn
+	nativeEngineAvailableFn = func(name string) bool { return name == "llamacpp" }
+	t.Cleanup(func() { nativeEngineAvailableFn = prevNative })
+
+	stubInspect(t)
+	origPull := runImagePull
+	t.Cleanup(func() { runImagePull = origPull })
+
+	dir := t.TempDir()
+	writeSwapManifest(t, dir, "services:\n  - name: llamacpp\n")
+	runImagePull = func(context.Context, string, string) error {
+		t.Error("a native engine must not pull a container image")
+		return nil
+	}
+	if got := effectiveEngineImageRef(dir, "llamacpp"); got != "" {
+		t.Errorf("native engine ref = %q, want none", got)
+	}
+	if err := EnsureEngineImagePulled(context.Background(), dir, "llamacpp"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit type: docker overrides native auto-detection, so the pinned
+	// image is pulled.
+	writeSwapManifest(t, dir, "services:\n  - name: llamacpp\n    type: docker\n")
+	var pulled []string
+	runImagePull = func(_ context.Context, _, ref string) error {
+		pulled = append(pulled, ref)
+		return nil
+	}
+	if err := EnsureEngineImagePulled(context.Background(), dir, "llamacpp"); err != nil {
+		t.Fatal(err)
+	}
+	if len(pulled) != 1 || pulled[0] != cudaRef() {
+		t.Errorf("pulled %v, want [%s]", pulled, cudaRef())
+	}
+}
+
+// type: native pins a native start even when the engine's binary is not on
+// PATH, so no container image is pulled.
+func TestSwapImage_NativeTypeSkipsPull(t *testing.T) {
+	setHost(t, "linux", 1) // nativeEngineAvailableFn reports "not on PATH"
+	stubInspect(t)
+	origPull := runImagePull
+	t.Cleanup(func() { runImagePull = origPull })
+	runImagePull = func(context.Context, string, string) error {
+		t.Error("type: native must not pull a container image")
+		return nil
+	}
+
+	dir := t.TempDir()
+	writeSwapManifest(t, dir, "services:\n  - name: llamacpp\n    type: native\n")
+	if got := effectiveEngineImageRef(dir, "llamacpp"); got != "" {
+		t.Errorf("type: native ref = %q, want none", got)
+	}
+	if err := EnsureEngineImagePulled(context.Background(), dir, "llamacpp"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A multi-service hand-edit must resolve the engine's own service by name, not
+// whichever map entry happens to iterate first.
+func TestComposeImageRef_PicksEngineServiceByName(t *testing.T) {
+	content := "services:\n  alpha:\n    image: alpha:1\n  llamacpp:\n    image: engine:2\n  zeta:\n    image: zeta:3\n"
+	for i := 0; i < 20; i++ {
+		if got := composeImageRef(content, "llamacpp"); got != "engine:2" {
+			t.Fatalf("composeImageRef = %q, want the llamacpp service image", got)
+		}
+	}
+	if got := composeImageRef(content, "missing"); got != "" {
+		t.Errorf("composeImageRef(missing) = %q, want empty", got)
+	}
+	if got := composeImageRef(content); got != "alpha:1" {
+		t.Errorf("composeImageRef without a name = %q, want the deterministic first service", got)
+	}
+}
+
+// The heartbeat must consider an engine installed when its manifest compose_file
+// (not the canonical services/<name>.yml) exists, and read the model from that
+// file's sibling env, matching what the start will run.
+func TestCollectInstalledEngines_ManifestComposeFileAdvertised(t *testing.T) {
+	stubHotswapPreflightPass(t)
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "models"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "models", "llama.yml"), []byte("services: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "models", "llama.env"), []byte("LLAMACPP_MODEL=some-file.gguf\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSwapManifest(t, dir, "services:\n  - name: llamacpp\n    compose_file: models/llama.yml\n")
+
+	c := NewCollector(CollectorConfig{ConfigDir: dir, ModelHotswap: true})
+	engines := c.collectInstalledEngines(map[string]struct{}{}, map[string]struct{}{}, SystemMetrics{})
+	var found *ServiceInfo
+	for i := range engines {
+		if engines[i].Name == "llamacpp" {
+			found = &engines[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("manifest compose_file engine was not advertised: %+v", engines)
+	}
+	if len(found.Models) != 1 || found.Models[0] != "some-file.gguf" {
+		t.Errorf("Models = %v, want the sibling env selection", found.Models)
+	}
+}
+
+// A manifest compose_file that escapes the config dir is rejected, and the
+// canonical file must not stand in for it: the start would not run it.
+func TestCollectInstalledEngines_EscapingComposeFileNotAdvertised(t *testing.T) {
+	stubHotswapPreflightPass(t)
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "services"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "services", "llamacpp.yml"), []byte(composeNaming(cudaRef())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "services", "llamacpp.env"), []byte("LLAMACPP_MODEL=some-file.gguf\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSwapManifest(t, dir, "services:\n  - name: llamacpp\n    compose_file: ../outside.yml\n")
+
+	c := NewCollector(CollectorConfig{ConfigDir: dir, ModelHotswap: true})
+	engines := c.collectInstalledEngines(map[string]struct{}{}, map[string]struct{}{}, SystemMetrics{})
+	for _, e := range engines {
+		if e.Name == "llamacpp" {
+			t.Fatalf("a rejected compose_file must not fall back to the canonical file: %+v", e)
+		}
 	}
 }
