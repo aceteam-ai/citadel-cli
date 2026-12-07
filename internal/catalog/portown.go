@@ -1,5 +1,10 @@
 package catalog
 
+import (
+	"net/netip"
+	"strings"
+)
+
 // Own-container exclusion for update-in-place (aceteam-ai/citadel-cli#2335).
 //
 // `module update` and its rollback re-install a module while its current
@@ -27,8 +32,16 @@ var containerNameConflictFn = ContainerNameConflict
 var containerInventoryFn = func() []containerPublication { return listContainers(true) }
 
 // withoutOwnPorts drops from conflicts each spec that is held only by the named
-// module's own current container, as reported by the engine.
-func withoutOwnPorts(conflicts []PortSpec, module, servicesDir string) []PortSpec {
+// module's own current container, as reported by the engine. wantHosts maps a
+// spec to the host addresses the incoming compose binds it on (see
+// ComposePublishedHosts); a spec it does not list is wanted on every interface.
+//
+// A spec is dropped only when every container publishing it is the module's own
+// AND each address the engine reports for that publication overlaps an address
+// the incoming compose binds. A publication on an address the update will not
+// bind is not provably the holder of what this check saw, so it still conflicts.
+// Where the engine reports no address the publication counts as overlapping.
+func withoutOwnPorts(conflicts []PortSpec, module, servicesDir string, wantHosts map[PortSpec][]string) []PortSpec {
 	if len(conflicts) == 0 {
 		return conflicts
 	}
@@ -44,6 +57,10 @@ func withoutOwnPorts(conflicts []PortSpec, module, servicesDir string) []PortSpe
 			held = true
 			if !owner.Managed || owner.Service != module {
 				foreign = true
+				continue
+			}
+			if !hostsOverlap(wantHosts[spec], owner.Hosts[spec]) {
+				foreign = true
 			}
 		}
 		if !held || foreign {
@@ -51,6 +68,57 @@ func withoutOwnPorts(conflicts []PortSpec, module, servicesDir string) []PortSpe
 		}
 	}
 	return kept
+}
+
+// hostsOverlap reports whether every address in have overlaps some address in
+// want. No addresses on either side means "unknown or every interface", which
+// overlaps anything; a wildcard address (0.0.0.0, ::, *) overlaps anything.
+func hostsOverlap(want, have []string) bool {
+	if len(want) == 0 || len(have) == 0 {
+		return true
+	}
+	for _, h := range have {
+		ok := false
+		for _, w := range want {
+			if hostAddrsOverlap(w, h) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// hostAddrsOverlap reports whether the compose-bound address a and the
+// engine-reported address b can be the same bind.
+func hostAddrsOverlap(a, b string) bool {
+	if isWildcardHost(a) || isWildcardHost(b) {
+		return true
+	}
+	pa, errA := netip.ParseAddr(a)
+	pb, errB := netip.ParseAddr(b)
+	// a is the address the incoming compose binds. When it is not a literal IP
+	// (an unresolved ${VAR:-default} or any other text) it cannot be compared:
+	// it is unknown, which overlaps, never a mismatch.
+	if errA != nil {
+		return true
+	}
+	if errB != nil {
+		return strings.EqualFold(a, b)
+	}
+	return pa.Unmap() == pb.Unmap()
+}
+
+func isWildcardHost(h string) bool {
+	h = strings.TrimSpace(h)
+	if h == "" || h == "*" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.IsUnspecified()
 }
 
 func ownerHolds(owner PortOwner, spec PortSpec) bool {
@@ -76,4 +144,48 @@ func ownContainerNamed(containerName, module, servicesDir string) bool {
 		}
 	}
 	return false
+}
+
+// ModuleContainerNames lists the engine's containers (running or not) that are
+// the named module's own, by the same project-and-name evidence ownContainerNamed
+// uses: this is how a caller learns the module's real container name from its
+// installed compose rather than assuming citadel-<module>. It also includes the
+// name the installed compose pins (or the citadel-<module> default), so the
+// answer is still usable when the engine inventory is unavailable. Names are
+// returned only if they are valid container names.
+func ModuleContainerNames(module, servicesDir string) []string {
+	project := citadelProject(servicesDir)
+	services := readManifestServices(servicesDir)
+	var names []string
+	seen := map[string]bool{}
+	add := func(n string) {
+		if validContainerName(n) && !seen[n] {
+			seen[n] = true
+			names = append(names, n)
+		}
+	}
+	found := false
+	for _, svc := range services {
+		if svc.Name != module {
+			continue
+		}
+		found = true
+		if svc.Container != "" {
+			add(svc.Container)
+		} else {
+			add("citadel-" + svc.Name)
+		}
+	}
+	if !found {
+		add("citadel-" + module)
+	}
+	// The pinned or default name above is added without label evidence (the same
+	// exposure as assuming citadel-<module>); only the engine-listed names below
+	// are backed by the project label and name match.
+	for _, pub := range containerInventoryFn() {
+		if svc, ok := managedServiceFor(pub, services, project); ok && svc == module {
+			add(pub.Name)
+		}
+	}
+	return names
 }

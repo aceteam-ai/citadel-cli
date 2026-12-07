@@ -170,7 +170,11 @@ func InstallFromManifestWithOptions(manifest *ServiceManifest, composeSrcPath, s
 		}
 	}
 	if opts.UpdateInPlace {
-		conflicts = withoutOwnPorts(conflicts, name, servicesDir)
+		var wantHosts map[PortSpec][]string
+		if data, err := os.ReadFile(composeSrcPath); err == nil {
+			wantHosts = ComposePublishedHosts(string(data))
+		}
+		conflicts = withoutOwnPorts(conflicts, name, servicesDir, wantHosts)
 	}
 	if len(conflicts) > 0 {
 		return nil, portConflictError(conflicts, servicesDir)
