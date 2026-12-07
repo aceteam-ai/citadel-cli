@@ -9,6 +9,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,6 +87,8 @@ func TestSelectGGUFQuantPathsSkipsUnservableNames(t *testing.T) {
 		{Type: "file", Path: "x-Q4_K_M-*.gguf"},
 		{Type: "file", Path: "x-Q4_K_M-[a].gguf"},
 		{Type: "file", Path: "x-Q4_K_M-\x1b.gguf"},
+		{Type: "file", Path: "a/../x-Q4_K_M.gguf"},
+		{Type: "file", Path: "./x-Q4_K_M.gguf"},
 		{Type: "file", Path: "y-Q4_K_M.gguf"},
 	}
 	got, err := selectGGUFQuantPaths(ctx, "job", "org/repo", "Q4_K_M", entries)
@@ -103,13 +106,42 @@ func TestSelectGGUFQuantPathsSkipsUnservableNames(t *testing.T) {
 	}
 
 	joined := strings.Join(logs, "\n")
-	if !strings.Contains(joined, "3") {
+	if !strings.Contains(joined, "5 repo file(s)") {
 		t.Errorf("expected the skip count in the log, got %q", joined)
 	}
-	for _, bad := range []string{"x-Q4_K_M-*", "x-Q4_K_M-[a]", "\x1b"} {
+	for _, bad := range []string{"x-Q4_K_M-*", "x-Q4_K_M-[a]", "\x1b", "a/../", "./x-Q4_K_M"} {
 		if strings.Contains(joined, bad) {
 			t.Errorf("log names an unservable path %q: %q", bad, joined)
 		}
+	}
+}
+
+// TestSelectGGUFQuantPathsNotFoundCapsAvailableList: a huge multi-quant tree
+// must not flood the not-found error; it names the first 10 sorted files and
+// how many were left out.
+func TestSelectGGUFQuantPathsNotFoundCapsAvailableList(t *testing.T) {
+	var entries []hfTreeEntry
+	var names []string
+	for i := 0; i < 13; i++ {
+		p := fmt.Sprintf("m%02d-Q8_0.gguf", i)
+		names = append(names, p)
+		entries = append(entries, hfTreeEntry{Type: "file", Path: p})
+	}
+	_, err := selectGGUFQuantPaths(JobContext{}, "job", "org/repo", "Q4_K_M", entries)
+	if !errors.Is(err, services.ErrGGUFNotFound) {
+		t.Fatalf("err = %v, want ErrGGUFNotFound", err)
+	}
+	for i, p := range names {
+		listed := strings.Contains(err.Error(), p)
+		if i < 10 && !listed {
+			t.Errorf("available list is missing %q: %v", p, err)
+		}
+		if i >= 10 && listed {
+			t.Errorf("available list names %q past the cap: %v", p, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "(and 3 more)") {
+		t.Errorf("available list is missing the omitted count: %v", err)
 	}
 }
 
@@ -192,6 +224,29 @@ func TestPullQuantCustomStoreChecksOnlySelectedFiles(t *testing.T) {
 	out, err := (&ModelCachePullHandler{}).Execute(JobContext{}, pullJob("llamacpp", "org/repo:Q4_K_M", nil))
 	if err != nil {
 		t.Fatalf("only the selected quant must be checked: %v", err)
+	}
+	if !strings.Contains(string(out), "nothing downloaded") {
+		t.Errorf("result = %s", out)
+	}
+}
+
+// TestPullQuantHonorsIgnorePatterns: repo:QUANT replaces allow_patterns with
+// the quantization's exact paths, but the payload's ignore_patterns still
+// apply and can drop a selected file before it is requested or recorded.
+func TestPullQuantHonorsIgnorePatterns(t *testing.T) {
+	root := newJobStore(t)
+	writeStoreFile(t, root, "m-Q4_K_M.gguf", []byte("12345"))
+	tree := []hfTreeEntry{
+		{Type: "file", Path: "m-Q4_K_M.gguf", Size: 5},
+		{Type: "file", Path: "sub/m-Q4_K_M.gguf", Size: 5},
+	}
+	useModelStore(t, storeCfg("llamacpp", root), tree, nil)
+
+	out, err := (&ModelCachePullHandler{}).Execute(JobContext{}, pullJob("llamacpp", "org/repo:Q4_K_M", map[string]string{
+		"ignore_patterns": `["sub/*"]`,
+	}))
+	if err != nil {
+		t.Fatalf("a selected file rejected by ignore_patterns must not be requested: %v", err)
 	}
 	if !strings.Contains(string(out), "nothing downloaded") {
 		t.Errorf("result = %s", out)

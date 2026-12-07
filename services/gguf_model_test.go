@@ -66,6 +66,20 @@ func TestResolveGGUFModelIncompleteSet(t *testing.T) {
 	}
 }
 
+// TestResolveGGUFModelIncompleteDottedShardedSet: a model name containing a dot
+// (Qwen2.5-7B) must still be recognised as an incomplete sharded set, at the
+// store root and in a subdirectory, however the quantization is named.
+func TestResolveGGUFModelIncompleteDottedShardedSet(t *testing.T) {
+	dir := t.TempDir()
+	first := "Qwen2.5-7B-Q4_K_M-00001-of-00002.gguf"
+	touchGGUF(t, dir, first, "Repo/"+first)
+	for _, ref := range []string{"Q4_K_M", "Qwen2.5-7B:Q4_K_M", "Repo:Q4_K_M"} {
+		if _, err := ResolveGGUFModel(dir, ref, nil); !errors.Is(err, ErrGGUFIncomplete) {
+			t.Errorf("ref %q: err = %v, want ErrGGUFIncomplete", ref, err)
+		}
+	}
+}
+
 func TestResolveGGUFModelTwoQuantsAmbiguousUnlessNamed(t *testing.T) {
 	dir := t.TempDir()
 	touchGGUF(t, dir, "Repo/Repo-Q4_K_M.gguf", "Repo/Repo-Q8_0.gguf")

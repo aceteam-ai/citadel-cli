@@ -58,17 +58,17 @@ const (
 )
 
 var (
-	// GGUFRefPattern is the accepted reference charset: it keeps the value safe
+	// ggufRefPattern is the accepted reference charset: it keeps the value safe
 	// in an env file and in compose's whitespace-split command, and it is a
 	// subset of the persisted-model allowlist (modelIDPattern in internal/jobs),
 	// so a reference accepted here is never refused at persistence. ':' separates
 	// an optional quantization (repo:Q4_K_M).
-	GGUFRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:-]*$`)
+	ggufRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:-]*$`)
 	// GGUFRelPattern is the same charset without ':', for the file actually
 	// persisted (a file whose name falls outside it cannot be passed safely).
 	GGUFRelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
-	// GGUFQuantRe is the accepted quantization charset.
-	GGUFQuantRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	// ggufQuantRe is the accepted quantization charset.
+	ggufQuantRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	// ggufShardRe splits a shard stem: <prefix>-00001-of-00003.
 	ggufShardRe = regexp.MustCompile(`^(.+)-(\d{5})-of-(\d{5})$`)
 )
@@ -84,13 +84,17 @@ type ggufUnit struct {
 
 // scopeKey is the unit's path without extension or shard suffix.
 func (u ggufUnit) scopeKey() string {
-	return GGUFScopeKey(u.rel)
+	if u.dir == "" {
+		return u.stem
+	}
+	return u.dir + "/" + u.stem
 }
 
-// GGUFScopeKey returns rel without its extension and, for a shard, without its
-// -00001-of-00003 suffix, in the form ResolveGGUFModel matches quantizations
-// against. internal/jobs uses it to pick one quantization's exact files from a
-// repo tree the same way this package scopes store units.
+// GGUFScopeKey returns rel, a full repo-relative file path with an extension,
+// without that extension and, for a shard, without its -00001-of-00003 suffix,
+// in the form ResolveGGUFModel matches quantizations against. internal/jobs uses
+// it to pick one quantization's exact files from a repo tree the same way this
+// package scopes store units.
 func GGUFScopeKey(rel string) string {
 	stem := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
 	if m := ggufShardRe.FindStringSubmatch(stem); m != nil {
@@ -231,12 +235,12 @@ func ParseGGUFRef(ref string) (name, quant string, err error) {
 			}
 		}
 	}
-	if ref == "" || !GGUFRefPattern.MatchString(ref) {
+	if ref == "" || !ggufRefPattern.MatchString(ref) {
 		return "", "", fmt.Errorf("%w: %q (use letters, digits and . _ - / with an optional :quantization)", ErrGGUFInvalidRef, ref)
 	}
 	if i := strings.Index(ref, ":"); i >= 0 {
 		quant = ref[i+1:]
-		if strings.Contains(quant, ":") || !GGUFQuantRe.MatchString(quant) || name == "" {
+		if strings.Contains(quant, ":") || !ggufQuantRe.MatchString(quant) || name == "" {
 			return "", "", fmt.Errorf("%w: %q (expected name:quantization)", ErrGGUFInvalidRef, ref)
 		}
 	}

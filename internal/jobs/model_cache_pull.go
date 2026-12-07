@@ -568,8 +568,8 @@ func runGGUFDiskPreflightIn(ctx JobContext, dir, modelName string, allowPatterns
 // sharded set, mmproj excluded, with the exact paths passed as includes. The
 // cache index is still keyed by the bare repo id, so a later SERVICE_START of
 // repo:QUANT can resolve the file this pull recorded. A payload that also
-// carries allow_patterns is replaced by those exact files and says so in the
-// log.
+// carries allow_patterns has it replaced by those exact files and says so in
+// the log; ignore_patterns still apply and can drop a selected file.
 func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelName string, payload map[string]string) ([]byte, error) {
 	repo, quant := modelName, ""
 	if strings.Contains(modelName, ":") {
@@ -619,10 +619,25 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 		if selErr != nil {
 			return nil, selErr
 		}
-		if len(allowPatterns) > 0 || len(ignorePatterns) > 0 {
-			ctx.Log("info", "     - [Job %s] quantization %q of '%s' replaces the payload allow_patterns/ignore_patterns with its %d exact file(s)", jobID, quant, repo, len(paths))
+		// The payload's ignore_patterns still apply: a selected file they
+		// reject is dropped from the include list and from the cache index.
+		if len(ignorePatterns) > 0 {
+			kept := make([]string, 0, len(paths))
+			for _, p := range paths {
+				if patternsInclude(p, nil, ignorePatterns) {
+					kept = append(kept, p)
+				}
+			}
+			paths = kept
+			if len(paths) == 0 {
+				return nil, fmt.Errorf("%w: quantization %q of %q has no file left after ignore_patterns; send <repo>:<QUANT> or an allow_patterns filter",
+					services.ErrGGUFNotFound, quant, repo)
+			}
 		}
-		allowPatterns, ignorePatterns = paths, nil
+		if len(allowPatterns) > 0 {
+			ctx.Log("info", "     - [Job %s] quantization %q of '%s' replaces the payload allow_patterns with its %d exact file(s)", jobID, quant, repo, len(paths))
+		}
+		allowPatterns = paths
 	}
 
 	if store.Custom {
@@ -703,8 +718,9 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 // match (the same scope services.ResolveGGUFModel uses), so a quant such as
 // "00001" or "of" cannot match shards across quantizations. mmproj files are
 // never model candidates. A path outside the charset a persisted GGUF file may
-// use can never be served, so it is skipped and only the skip count is logged;
-// it never reaches an --include argument or the not-found error.
+// use, or one that is not already clean, can never be served, so it is skipped
+// and only the skip count is logged; it never reaches an --include argument or
+// the not-found error.
 func selectGGUFQuantPaths(ctx JobContext, jobID, repo, quant string, entries []hfTreeEntry) ([]string, error) {
 	var selected, available []string
 	skipped := 0
@@ -715,7 +731,7 @@ func selectGGUFQuantPaths(ctx JobContext, jobID, repo, quant string, entries []h
 		if strings.HasPrefix(strings.ToLower(path.Base(e.Path)), "mmproj") {
 			continue
 		}
-		if !services.GGUFRelPattern.MatchString(e.Path) {
+		if !servableGGUFTreePath(e.Path) {
 			skipped++
 			continue
 		}
@@ -730,14 +746,38 @@ func selectGGUFQuantPaths(ctx JobContext, jobID, repo, quant string, entries []h
 	sort.Strings(selected)
 	if len(selected) == 0 {
 		sort.Strings(available)
+		more := ""
+		if len(available) > ggufQuantListMax {
+			more = fmt.Sprintf(" (and %d more)", len(available)-ggufQuantListMax)
+			available = available[:ggufQuantListMax]
+		}
 		list := strings.Join(available, ", ")
 		if list == "" {
 			list = "none"
 		}
-		return nil, fmt.Errorf("%w: quantization %q of %q matches no GGUF file; available .gguf files: %s; send <repo>:<QUANT> or an allow_patterns filter",
-			services.ErrGGUFNotFound, quant, repo, list)
+		return nil, fmt.Errorf("%w: quantization %q of %q matches no GGUF file; available .gguf files: %s%s; send <repo>:<QUANT> or an allow_patterns filter",
+			services.ErrGGUFNotFound, quant, repo, list, more)
 	}
 	return selected, nil
+}
+
+// ggufQuantListMax caps how many available files a quantum's not-found error
+// names, so a huge multi-quant repo cannot flood the operator-facing message.
+const ggufQuantListMax = 10
+
+// servableGGUFTreePath reports whether p can become a persisted GGUF path: it
+// must match services' persisted-file charset, already be clean, and carry no
+// "." or ".." segment.
+func servableGGUFTreePath(p string) bool {
+	if !services.GGUFRelPattern.MatchString(p) || path.Clean(p) != p {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // listFilesRelative walks dir and returns the set of regular files present,
