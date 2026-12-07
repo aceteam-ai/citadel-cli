@@ -102,6 +102,33 @@ var vramEstimateMBByEngine = map[string]int{
 }
 
 // ---------------------------------------------------------------------------
+// Role and native document output format (citadel-cli#2298). New tables, not
+// moved ones: no earlier source existed. Registering a document-parse engine
+// is one line in each.
+// ---------------------------------------------------------------------------
+
+// roleByEngine declares a role for the engines that have one. The six chat
+// backends are exactly the llm_inference backends (dialectByEngine's keys);
+// unlimited-ocr is served through the same OpenAI chat surface but is a
+// document parser, so its role is RoleDocumentParse.
+var roleByEngine = map[string]Role{
+	"vllm":          RoleChat,
+	"sglang":        RoleChat,
+	"ollama":        RoleChat,
+	"llamacpp":      RoleChat,
+	"bonsai":        RoleChat,
+	"unlimited-ocr": RoleDocumentParse,
+}
+
+// outputFormatByEngine is the native output format of each RoleDocumentParse
+// engine. Unlimited-OCR emits text/Markdown, optionally with inline
+// <|det|>TYPE [x1, y1, x2, y2]<|/det|> region markers
+// (docs/ocr-extraction-pipeline.md).
+var outputFormatByEngine = map[string]OutputFormat{
+	"unlimited-ocr": OutputMarkdown,
+}
+
+// ---------------------------------------------------------------------------
 // Host port resolution. Moved from internal/status/engines.go's
 // managedEngineHostPort/firstComposeHostPort/composePortRe.
 //

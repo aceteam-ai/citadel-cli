@@ -4261,6 +4261,20 @@ caller (the CLI, both MCP tools, the escape hatch) computes independently
 rather than passing an in-memory handle around, since #2.3(a)'s shape means
 no handle survives between two separately-invoked calls.
 
+### Document parsing is an engine role (citadel-cli#2298, slice 1)
+
+`engine.EngineSpec.Role` and `.OutputFormat` (tables.go's `roleByEngine` and
+`outputFormatByEngine`) own which engines parse documents and what each emits
+natively; `TestRoleSetIsClosed` and `TestOutputFormatIffDocumentParse` pin the
+closed sets. `docparse.Backend` is the one node-facing contract (page image or
+PDF page in; Markdown, blocks on a 0..1000 grid, page metadata and a degraded
+flag out). `docparse.UnlimitedOCR` owns the Unlimited-OCR mapping, including
+when a response is degraded; `docparse.Set` owns validation, engine routing and
+the output bounds. `status.Collector.documentParseEngines` owns the
+`document_parse` heartbeat field. Nothing dispatches to `docparse` yet; the
+Granite Docling engine, node-default/per-request selection and hotswap are later
+slices.
+
 ### Per-engine tables are hand-synced, not generated (citadel #685, #686)
 
 Engine identity (host port, request dialect, default model, idle capability,
