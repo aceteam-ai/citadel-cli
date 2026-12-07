@@ -661,3 +661,21 @@ func TestLaneOperationSendProceedsForReviewedHarnesses(t *testing.T) {
 		}
 	}
 }
+
+// The kind check follows the pane and identity checks, so a restarted harness
+// is still a recorded binding_mismatch, not an unrecorded harness_unverified.
+func TestLaneOperationSendBindingMismatchOutranksUnidentifiedHarness(t *testing.T) {
+	env := &laneEnv{shell: true, set: true, available: true, kind: "unidentified"}
+	tmux := &laneFakeTmux{}
+	h := newLaneHandler(t, env, tmux)
+	payload := sendPayload()
+	payload["harness_start"] = "99999"
+	first, err := h.Execute(context.Background(), laneJob(payload), nil)
+	if err != nil || first.Output["status"] != laneop.StatusRejected || first.Output["reason"] != "binding_mismatch" {
+		t.Fatalf("restarted harness: %+v %v", first, err)
+	}
+	again, _ := h.Execute(context.Background(), laneJob(payload), nil)
+	if again.Output["replayed"] != true || again.Output["reason"] != "binding_mismatch" {
+		t.Fatalf("the mismatch was not recorded: %+v", again.Output)
+	}
+}

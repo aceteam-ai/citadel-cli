@@ -10,6 +10,11 @@ func NewHarnessVerifier() func(context.Context, int, string) bool {
 }
 
 // NewHarnessKindResolver identifies nothing off Linux, so every send refuses.
-func NewHarnessKindResolver() func(context.Context, BoundIdentity) string {
+func NewHarnessKindResolver(string) func(context.Context, BoundIdentity) string {
 	return func(context.Context, BoundIdentity) string { return "" }
+}
+
+// RecordBoundKinds has nothing to record off Linux.
+func RecordBoundKinds(prove func(context.Context, int) (BindFacts, error), _ string) func(context.Context, int) (BindFacts, error) {
+	return prove
 }

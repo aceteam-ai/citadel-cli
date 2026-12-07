@@ -605,11 +605,6 @@ func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResu
 	} else if ok {
 		return replay(prior, fp)
 	}
-	// Before any ledger write or tmux call: an unsupported harness is refused
-	// without leaving a record, so lifting the refusal later can send the offer.
-	if reason := s.sendRefusal(ctx, req.Identity); reason != "" {
-		return SendResult{Status: StatusRejected, Reason: reason}
-	}
 	reject := func(reason string) SendResult {
 		prior, existed, err := s.Ledger.Reserve(req.OfferID, Entry{Fingerprint: fp, Status: StatusRejected, Reason: reason}, s.now())
 		switch {
@@ -630,6 +625,13 @@ func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResu
 		if !s.matchesBound(ctx, p, req.PanePID, req.SessionID, req.Identity) {
 			return reject("binding_mismatch")
 		}
+	}
+	// After the read-only pane and identity checks, so a dead or restarted
+	// harness is still a recorded binding_mismatch, and before preflight, the
+	// ledger Reserve and any buffer load: an unsupported harness is refused
+	// without leaving a record, so lifting the refusal later can send the offer.
+	if reason := s.sendRefusal(ctx, req.Identity); reason != "" {
+		return SendResult{Status: StatusRejected, Reason: reason}
 	}
 	start := s.now()
 	if reason := s.preflight(ctx, p, req.Message, start.Add(-HumanActivityWindow), true); reason != "" {

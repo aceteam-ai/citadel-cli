@@ -18,7 +18,7 @@ func typedCommands(f *fakeTmux) []string {
 	return typed
 }
 
-func TestQwenSendRefusesBeforeAnyTmuxCallOrLedgerWrite(t *testing.T) {
+func TestQwenSendRefusesBeforeTypingOrLedgerWrite(t *testing.T) {
 	f := newFakeTmux()
 	s, audit := newService(t, f)
 	s.HarnessKind = fixedKind("qwen")
@@ -26,8 +26,9 @@ func TestQwenSendRefusesBeforeAnyTmuxCallOrLedgerWrite(t *testing.T) {
 	if got.Status != StatusRejected || got.Reason != ReasonHarnessSendUnsupported || got.Replayed {
 		t.Fatalf("qwen send: %+v", got)
 	}
-	if len(f.calls) != 0 || len(f.stdins) != 0 || len(f.panes["%7"].submits) != 0 {
-		t.Fatalf("a refused qwen send reached tmux: %v", f.commands())
+	// Only the read-only pane lookups run before the refusal.
+	if typed := typedCommands(f); len(typed) != 0 || len(f.stdins) != 0 || len(f.panes["%7"].submits) != 0 {
+		t.Fatalf("a refused qwen send typed: %v", f.commands())
 	}
 	if _, err := os.Stat(filepath.Join(s.Ledger.dir, LedgerFileName)); !os.IsNotExist(err) {
 		t.Fatalf("a refused qwen send wrote the ledger: %v", err)
@@ -59,8 +60,8 @@ func TestSendRefusesAHarnessTheNodeCannotIdentify(t *testing.T) {
 		if got := s.Send(context.Background(), request(sentinel)); got.Status != StatusRejected || got.Reason != want {
 			t.Fatalf("%s: %+v", name, got)
 		}
-		if len(f.calls) != 0 {
-			t.Fatalf("%s reached tmux: %v", name, f.commands())
+		if typed := typedCommands(f); len(typed) != 0 {
+			t.Fatalf("%s typed: %v", name, f.commands())
 		}
 	}
 }
@@ -107,5 +108,11 @@ func TestSendRechecksHarnessKindBeforePaste(t *testing.T) {
 	}
 	if slices.Contains(f.commands(), "paste-buffer") || slices.Contains(f.commands(), "send-keys") || len(f.panes["%7"].submits) != 0 {
 		t.Fatalf("typed into a process that is no longer reviewed: %v", f.commands())
+	}
+	// Unlike the first check, this refusal comes after the ledger Reserve, so it
+	// is a recorded rejection that the same offer replays.
+	s.HarnessKind = fixedKind("codex")
+	if again := s.Send(context.Background(), request(sentinel)); again.Status != StatusRejected || again.Reason != ReasonHarnessSendUnsupported || !again.Replayed {
+		t.Fatalf("the pre-paste refusal was not recorded: %+v", again)
 	}
 }
