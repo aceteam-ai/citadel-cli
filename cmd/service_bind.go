@@ -79,7 +79,38 @@ func bindEnvEntries(bindEnv map[string]string) []string {
 // refuse loudly instead.
 func composeEnvForService(serviceName string) []string {
 	svc, _ := manifestServiceFor(serviceName)
-	return composeEnvForServiceValues(serviceName, svc, nodeModelStoreConfig())
+	env := composeEnvForServiceValues(serviceName, svc, nodeModelStoreConfig())
+	// aceteam-ai/citadel-cli#2218: these best-effort start paths (control
+	// center, module update, port-drift recreate) proceed past extra_args
+	// problems. composeEnvForServiceValues logs a refused list; a VALID list
+	// against a compose file that never interpolates the extra-args variable
+	// would be silently ignored, so warn about that case too.
+	if len(svc.ExtraArgs) > 0 {
+		if _, configDir, err := findAndReadManifest(); err == nil {
+			warnComposeIgnoresExtraArgs(serviceName, svc, composeContentForService(svc, configDir))
+		}
+	}
+	return env
+}
+
+// warnComposeIgnoresExtraArgs is the hermetic core of the best-effort warning:
+// when serviceName's manifest extra_args are VALID but composeContent does not
+// interpolate the service's extra-args variable, log that the args are NOT
+// applied. A refused list is skipped here -- composeEnvForServiceValues has
+// already logged that refusal -- and so is content that consumes the variable
+// or could not be resolved.
+func warnComposeIgnoresExtraArgs(serviceName string, svc Service, composeContent string) {
+	if len(svc.ExtraArgs) == 0 {
+		return
+	}
+	if _, err := svcports.ValidateExtraArgs(serviceName, svc.ExtraArgs); err != nil {
+		return
+	}
+	if composeContent == "" || svcports.ComposeConsumesExtraArgs(composeContent, serviceName) {
+		return
+	}
+	name, _ := svcports.ExtraArgsEnvVarName(serviceName)
+	Log("extra_args: %s: compose file does not reference %s; extra args are NOT applied", serviceName, name)
 }
 
 // composeEnvForServiceValues is the hermetic core of composeEnvForService. It

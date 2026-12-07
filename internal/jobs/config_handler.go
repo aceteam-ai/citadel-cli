@@ -761,6 +761,42 @@ func (h *ConfigHandler) applyDeviceConfigComposeEnv(base []string) []string {
 	return env
 }
 
+// deviceConfigServiceManifestEnv appends the manifest-derived per-service env
+// entries for the APPLY_DEVICE_CONFIG compose-up: the #1023 bind opt-in, the
+// #1269 tei image/threads entries, the #2200 validated extra_args and the
+// #2203 model_store mount. Best-effort: a refused extra_args/model_store list
+// degrades to its explicit empty entry and is logged, never fails the start.
+// Split out so this call site's env contract is unit-testable without a
+// container runtime (aceteam-ai/citadel-cli#2218).
+func deviceConfigServiceManifestEnv(env []string, manifestPath, svcName string) []string {
+	// Honor an operator's aceteam-ai/citadel-cli#1023 `bind:` opt-in here too
+	// (this APPLY_DEVICE_CONFIG compose-up does not route through
+	// ServiceHandler.serviceStart, the primary bind-injection site). Best-effort
+	// per-service: without it the compose ${CITADEL_<SVC>_BIND:-127.0.0.1}
+	// default keeps the engine loopback-only, so a bind unset / unreadable
+	// manifest simply falls through to loopback (aceteam-ai/citadel-cli#1060).
+	env = append(env, bindEnvForService(svcName, manifestServiceBindFromFile(manifestPath, svcName))...)
+	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag (so this onboarding
+	// compose-up picks the same CUDA image serviceStart would, no recreate
+	// flip-flop) + the manifest `threads:` CPU opt-in. No-op for non-tei.
+	env = append(env, teiComposeEnvEntries(svcName, manifestServiceThreadsFromFile(manifestPath, svcName))...)
+	// aceteam-ai/citadel-cli#2200: the manifest's validated llama-server
+	// extra_args (llamacpp/bonsai), or an explicit empty entry so an ambient
+	// value cannot reach the engine. A refused list degrades to the empty entry.
+	env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, svcName)
+	if eaErr != nil {
+		clilog.Writef("warning", "extra_args for %s ignored: %v", svcName, eaErr)
+	}
+	// aceteam-ai/citadel-cli#2203: the manifest's model_store mount (explicit
+	// empty entries otherwise). A refused store degrades to the default mount
+	// here; MODEL_CACHE_PULL refuses the same store.
+	env, msErr := modelStoreComposeEnvFromManifest(env, manifestPath, svcName)
+	if msErr != nil {
+		clilog.Writef("warning", "model_store for %s ignored: %v", svcName, msErr)
+	}
+	return env
+}
+
 // startServices starts the configured services using docker compose.
 func (h *ConfigHandler) startServices(configDir string, serviceNames []string) error {
 	servicesDir := filepath.Join(configDir, "services")
@@ -849,32 +885,10 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		// so the meeting/transcribe workspace bind never falls back to a compose
 		// default (#1783).
 		env := h.applyDeviceConfigComposeEnv(append(os.Environ(), services.HostPortEnv()...))
-		// Honor an operator's aceteam-ai/citadel-cli#1023 `bind:` opt-in here too
-		// (this APPLY_DEVICE_CONFIG compose-up does not route through
-		// ServiceHandler.serviceStart, the primary bind-injection site). Best-effort
-		// per-service: without it the compose ${CITADEL_<SVC>_BIND:-127.0.0.1}
-		// default keeps the engine loopback-only, so a bind unset / unreadable
-		// manifest simply falls through to loopback (aceteam-ai/citadel-cli#1060).
 		manifestPath := filepath.Join(configDir, "citadel.yaml")
-		env = append(env, bindEnvForService(svcName, manifestServiceBindFromFile(manifestPath, svcName))...)
-		// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag (so this onboarding
-		// compose-up picks the same CUDA image serviceStart would, no recreate
-		// flip-flop) + the manifest `threads:` CPU opt-in. No-op for non-tei.
-		env = append(env, teiComposeEnvEntries(svcName, manifestServiceThreadsFromFile(manifestPath, svcName))...)
-		// aceteam-ai/citadel-cli#2200: the manifest's validated llama-server
-		// extra_args (llamacpp/bonsai), or an explicit empty entry so an ambient
-		// value cannot reach the engine. A refused list degrades to the empty entry.
-		env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, svcName)
-		if eaErr != nil {
-			clilog.Writef("warning", "extra_args for %s ignored: %v", svcName, eaErr)
-		}
-		// aceteam-ai/citadel-cli#2203: the manifest's model_store mount (explicit
-		// empty entries otherwise). A refused store degrades to the default mount
-		// here; MODEL_CACHE_PULL refuses the same store.
-		env, msErr := modelStoreComposeEnvFromManifest(env, manifestPath, svcName)
-		if msErr != nil {
-			clilog.Writef("warning", "model_store for %s ignored: %v", svcName, msErr)
-		}
+		// Bind, tei image/threads, extra_args and model_store entries from the
+		// manifest, each best-effort (see the function for the per-entry rules).
+		env = deviceConfigServiceManifestEnv(env, manifestPath, svcName)
 		// PUID/PGID = this node process's uid/gid, so the meeting media stack runs
 		// as the node owner and writes node-owned files into bind-mounted dirs
 		// (see composeEnv in service_handler.go). Guarded so a non-POSIX host never
