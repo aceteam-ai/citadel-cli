@@ -135,12 +135,19 @@ func runModuleUpdate(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// resolveModuleSourceFn and probeModuleHealthFn are test seams for the git
+// resolution and the loopback health probe.
+var (
+	resolveModuleSourceFn = catalog.ResolveSource
+	probeModuleHealthFn   = catalog.ProbeHealth
+)
+
 // updateOne re-resolves one module and re-installs it if its commit changed.
 // Returns true if it re-installed. Best-effort: per-module failures are logged
 // and do not abort the whole update.
 func updateOne(entry catalog.LockEntry, src catalog.Source, servicesDir string) bool {
 	fmt.Printf("Checking %s (%s)...\n", color.CyanString(entry.Name), entry.Source)
-	resolved, err := catalog.ResolveSource(src)
+	resolved, err := resolveModuleSourceFn(src)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  could not resolve %s: %v\n", entry.Name, err)
 		return false
@@ -161,7 +168,10 @@ func updateOne(entry catalog.LockEntry, src catalog.Source, servicesDir string) 
 	}
 	fmt.Printf("  changed: %s -> %s\n", shortCommit(entry.Commit), resolvedLabel)
 
-	wasRunning := moduleContainerRunning("citadel-" + entry.Name)
+	// Resolved before the re-install replaces the installed compose: the module's
+	// real container name comes from that compose (a pinned container_name is
+	// not citadel-<name>), the same evidence the port/name ownership check uses.
+	wasRunning := moduleWasRunning(entry.Name, servicesDir)
 
 	// Re-install (copies the new compose/env). interactive=false (scripted).
 	// allowPrivileged mirrors the recorded behavior: if the original install was
@@ -191,7 +201,7 @@ func updateOne(entry catalog.LockEntry, src catalog.Source, servicesDir string) 
 			if restartErr := composeUpDetachedUnchecked(entry.Name, filepath.Join(servicesDir, entry.Name+".yml")); restartErr != nil {
 				fmt.Fprintf(os.Stderr, "  restart failed for %s: %v\n", entry.Name, restartErr)
 			} else if catalog.HasHealthProbe(resolved.Manifest.HealthCheck) &&
-				catalog.ProbeHealth(resolved.Manifest.HealthCheck) == catalog.ProbeUnhealthy {
+				probeModuleHealthFn(resolved.Manifest.HealthCheck) == catalog.ProbeUnhealthy {
 				rollbackNeeded = true
 			}
 		}
@@ -244,7 +254,7 @@ func rollback(prev catalog.LockEntry, servicesDir string) {
 		fmt.Fprintf(os.Stderr, "  rollback aborted: %v\n", err)
 		return
 	}
-	resolved, err := catalog.ResolveSource(src)
+	resolved, err := resolveModuleSourceFn(src)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  rollback failed to re-resolve previous version: %v\n", err)
 		return
@@ -361,6 +371,18 @@ func composeUpDetachedUnchecked(name, composePath string) error {
 	return nil
 }
 
+// moduleWasRunning reports whether any container belonging to the module is
+// running, resolving the container name(s) from the module's installed compose
+// rather than assuming citadel-<name> (catalog.ModuleContainerNames).
+func moduleWasRunning(module, servicesDir string) bool {
+	for _, name := range catalog.ModuleContainerNames(module, servicesDir) {
+		if moduleContainerRunning(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // containerRunning reports whether a container with the given name is currently
 // running. Best-effort: false if docker is unavailable.
 func moduleContainerRunning(containerName string) bool {
@@ -395,7 +417,7 @@ func printOutdated() error {
 			continue
 		}
 		any = true
-		resolved, err := catalog.ResolveSource(src)
+		resolved, err := resolveModuleSourceFn(src)
 		if err != nil {
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", entry.Name, entry.Source,
 				shortCommit(entry.Commit), "-", color.YellowString("error"))

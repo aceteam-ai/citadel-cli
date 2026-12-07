@@ -20,51 +20,13 @@ import (
 // must treat a missing entry as "unknown", never as "free". Any protocol other
 // than tcp or udp (sctp) is skipped as well.
 func ComposePublishedSpecs(composeText string) []PortSpec {
-	var doc struct {
-		Services map[string]struct {
-			Ports []yaml.Node `yaml:"ports"`
-		} `yaml:"services"`
-	}
-	if err := yaml.Unmarshal([]byte(composeText), &doc); err != nil {
-		return nil
-	}
+	binds := composePublishedBinds(composeText)
 	seen := map[PortSpec]bool{}
 	var specs []PortSpec
-	add := func(host, proto string) {
-		port, err := strconv.Atoi(strings.TrimSpace(host))
-		if err != nil || port < 1 || port > 65535 {
-			return
-		}
-		proto = strings.ToLower(strings.TrimSpace(proto))
-		if proto == "" {
-			proto = "tcp"
-		}
-		if proto != "tcp" && proto != "udp" {
-			return
-		}
-		spec := PortSpec{Port: port, Proto: proto}
-		if !seen[spec] {
-			seen[spec] = true
-			specs = append(specs, spec)
-		}
-	}
-	for _, svc := range doc.Services {
-		for i := range svc.Ports {
-			node := &svc.Ports[i]
-			switch node.Kind {
-			case yaml.ScalarNode:
-				if host, proto, ok := splitShortPort(node.Value); ok {
-					add(host, proto)
-				}
-			case yaml.MappingNode:
-				var long struct {
-					Published string `yaml:"published"`
-					Protocol  string `yaml:"protocol"`
-				}
-				if err := node.Decode(&long); err == nil {
-					add(long.Published, long.Protocol)
-				}
-			}
+	for _, b := range binds {
+		if !seen[b.PortSpec] {
+			seen[b.PortSpec] = true
+			specs = append(specs, b.PortSpec)
 		}
 	}
 	sort.Slice(specs, func(i, j int) bool {
@@ -76,10 +38,76 @@ func ComposePublishedSpecs(composeText string) []PortSpec {
 	return specs
 }
 
+// ComposePublishedHosts returns, for each host port a compose file publishes,
+// the host addresses it binds ("" for a mapping that names none, which binds
+// every interface). It covers exactly the ports ComposePublishedSpecs does.
+func ComposePublishedHosts(composeText string) map[PortSpec][]string {
+	out := map[PortSpec][]string{}
+	for _, b := range composePublishedBinds(composeText) {
+		dup := false
+		for _, h := range out[b.PortSpec] {
+			if h == b.Host {
+				dup = true
+			}
+		}
+		if !dup {
+			out[b.PortSpec] = append(out[b.PortSpec], b.Host)
+		}
+	}
+	return out
+}
+
+func composePublishedBinds(composeText string) []portBind {
+	var doc struct {
+		Services map[string]struct {
+			Ports []yaml.Node `yaml:"ports"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal([]byte(composeText), &doc); err != nil {
+		return nil
+	}
+	var binds []portBind
+	add := func(host, ip, proto string) {
+		port, err := strconv.Atoi(strings.TrimSpace(host))
+		if err != nil || port < 1 || port > 65535 {
+			return
+		}
+		proto = strings.ToLower(strings.TrimSpace(proto))
+		if proto == "" {
+			proto = "tcp"
+		}
+		if proto != "tcp" && proto != "udp" {
+			return
+		}
+		binds = append(binds, portBind{PortSpec: PortSpec{Port: port, Proto: proto}, Host: strings.TrimSpace(ip)})
+	}
+	for _, svc := range doc.Services {
+		for i := range svc.Ports {
+			node := &svc.Ports[i]
+			switch node.Kind {
+			case yaml.ScalarNode:
+				if host, ip, proto, ok := splitShortPort(node.Value); ok {
+					add(host, ip, proto)
+				}
+			case yaml.MappingNode:
+				var long struct {
+					Published string `yaml:"published"`
+					Protocol  string `yaml:"protocol"`
+					HostIP    string `yaml:"host_ip"`
+				}
+				if err := node.Decode(&long); err == nil {
+					add(long.Published, long.HostIP, long.Protocol)
+				}
+			}
+		}
+	}
+	return binds
+}
+
 // splitShortPort splits a compose short-syntax port entry into its host-port
-// field and protocol suffix. ok is false when the entry names no host port (a
-// bare container port).
-func splitShortPort(entry string) (host, proto string, ok bool) {
+// field, host IP (empty when none is named) and protocol suffix. ok is false
+// when the entry names no host port (a bare container port).
+func splitShortPort(entry string) (host, ip, proto string, ok bool) {
 	entry = strings.TrimSpace(entry)
 	if i := strings.LastIndex(entry, "/"); i >= 0 {
 		entry, proto = entry[:i], entry[i+1:]
@@ -88,16 +116,20 @@ func splitShortPort(entry string) (host, proto string, ok bool) {
 	if strings.HasPrefix(entry, "[") {
 		end := strings.Index(entry, "]")
 		if end < 0 {
-			return "", "", false
+			return "", "", "", false
 		}
+		ip = entry[1:end]
 		entry = strings.TrimPrefix(entry[end+1:], ":")
 		entry = "0:" + entry // a stand-in for the IP field
 	}
 	fields := strings.Split(entry, ":")
 	if len(fields) < 2 {
-		return "", "", false
+		return "", "", "", false
 	}
-	return fields[len(fields)-2], proto, true
+	if ip == "" && len(fields) >= 3 {
+		ip = fields[0]
+	}
+	return fields[len(fields)-2], ip, proto, true
 }
 
 // CheckPortConflictProto is CheckPortConflict for either transport. TCP is

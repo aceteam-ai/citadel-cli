@@ -65,6 +65,10 @@ type PortOwner struct {
 	Specs   []PortSpec
 	Managed bool
 	Service string
+	// Hosts maps each held spec to the host addresses the engine reported for
+	// it. A spec absent from the map (or with no addresses) has no reported
+	// address, which counts as unknown rather than as a mismatch.
+	Hosts map[PortSpec][]string
 }
 
 // containerPublication is one row of the runtime's running-container listing:
@@ -75,9 +79,17 @@ type containerPublication struct {
 	Name        string
 	Ports       []int
 	Specs       []PortSpec
+	Binds       []portBind // Specs with the host address the engine reported
 	Project     string
 	ConfigFiles string
 	WorkingDir  string
+}
+
+// portBind is one published host port with the host address it is bound on, as
+// the engine reports it. Host is "" when the engine named no address.
+type portBind struct {
+	PortSpec
+	Host string
 }
 
 // containerPublicationFormat is the `--format` template for the owner lookup.
@@ -151,9 +163,11 @@ func findPortOwners(match func(PortSpec) bool, servicesDir string) []PortOwner {
 
 	var owners []PortOwner
 	for _, pub := range portOwnerPublicationsFn() {
-		if !validEngineName(pub.Name) {
-			continue
-		}
+		// No container is skipped for its name: a holder whose name is not in
+		// citadel's lowercase service charset (mixed case is legal for an engine)
+		// is still a holder, and classifies as unmanaged because no manifest
+		// service matches it. Skipping it would hide a foreign publisher from the
+		// "every publisher is own" rule.
 		seenSpec := map[PortSpec]bool{}
 		seenPort := map[int]bool{}
 		var held []int
@@ -179,7 +193,7 @@ func findPortOwners(match func(PortSpec) bool, servicesDir string) []PortOwner {
 			}
 			return heldSpecs[i].Proto < heldSpecs[j].Proto
 		})
-		owner := PortOwner{Name: pub.Name, Ports: held, Specs: heldSpecs}
+		owner := PortOwner{Name: pub.Name, Ports: held, Specs: heldSpecs, Hosts: pub.hostsFor(heldSpecs)}
 		if svc, ok := managedServiceFor(pub, services, project); ok {
 			owner.Managed, owner.Service = true, svc
 		}
@@ -204,6 +218,26 @@ func (p containerPublication) portSpecs() []PortSpec {
 		specs = append(specs, PortSpec{Port: port, Proto: "tcp"})
 	}
 	return specs
+}
+
+// hostsFor returns the host addresses the engine reported for each of specs.
+func (p containerPublication) hostsFor(specs []PortSpec) map[PortSpec][]string {
+	if len(p.Binds) == 0 {
+		return nil
+	}
+	want := make(map[PortSpec]bool, len(specs))
+	for _, s := range specs {
+		want[s] = true
+	}
+	out := map[PortSpec][]string{}
+	for _, b := range p.Binds {
+		spec := normalizePortSpec(b.PortSpec)
+		if !want[spec] || b.Host == "" {
+			continue
+		}
+		out[spec] = append(out[spec], b.Host)
+	}
+	return out
 }
 
 // normalizePortSpec lowercases the protocol and defaults anything that is not
@@ -241,7 +275,7 @@ func managedServiceFor(pub containerPublication, services []manifestService, pro
 // its pinned container_name, or the citadel-<service> fallback when no
 // container_name is pinned.
 func matchesContainer(name string, svc manifestService, project string) bool {
-	if !validEngineName(name) {
+	if !validContainerName(name) {
 		return false
 	}
 	if svc.Container != "" {
@@ -369,7 +403,7 @@ func FormatPortOwners(owners []PortOwner, engineBin string) string {
 			continue
 		}
 		fmt.Fprintf(&b, "  port %s is held by container %q (unmanaged: not a citadel service on this node)\n", ports, o.Name)
-		if validEngineName(o.Name) {
+		if validContainerName(o.Name) {
 			quoted := shellQuote(o.Name)
 			fmt.Fprintf(&b, "  to free it: %s stop %s && %s rm %s\n", engineBin, quoted, engineBin, quoted)
 		}
@@ -378,7 +412,7 @@ func FormatPortOwners(owners []PortOwner, engineBin string) string {
 }
 
 // shellQuote single-quotes an engine-safe name for display inside a shell
-// command. validEngineName restricts the name to [a-z0-9][a-z0-9_.-]*, so a
+// command. validContainerName restricts the name to [a-zA-Z0-9][a-zA-Z0-9_.-]*, so a
 // single-quoted value cannot contain a quote or any other shell metacharacter.
 func shellQuote(s string) string {
 	return "'" + s + "'"
@@ -607,16 +641,19 @@ func parseContainerPublications(out string) []containerPublication {
 		if i := strings.IndexByte(name, ','); i >= 0 {
 			name = strings.TrimSpace(name[:i])
 		}
-		// Refuse any name outside the engine charset: it is later interpolated
-		// into a hinted shell command, and belongs in no error/job result.
-		if !validEngineName(name) {
-			continue
+		// A name outside the engine charset is never dropped (that would hide a
+		// holder), but it is also never carried: it could be interpolated into a
+		// hinted shell command and belongs in no error/job result. The holder keeps
+		// a fixed placeholder, matches no manifest service and gets no command.
+		if !validContainerName(name) {
+			name = unrepresentableContainerName
 		}
 		labels := parseContainerLabels(row.Labels)
 		pubs = append(pubs, containerPublication{
 			Name:        name,
 			Ports:       ParsePublishedPorts(row.Ports),
 			Specs:       ParsePublishedPortSpecs(row.Ports),
+			Binds:       parsePublishedBinds(row.Ports),
 			Project:     sanitizeLabelValue(labels["com.docker.compose.project"]),
 			ConfigFiles: sanitizeLabelValue(labels["com.docker.compose.project.config_files"]),
 			WorkingDir:  sanitizeLabelValue(labels["com.docker.compose.project.working_dir"]),
@@ -744,24 +781,28 @@ func ParsePublishedPorts(s string) []int {
 func ParsePublishedPortSpecs(s string) []PortSpec {
 	seen := map[PortSpec]bool{}
 	var specs []PortSpec
-	addRange := func(lo, hi int, proto string) {
-		if hi < lo {
-			lo, hi = hi, lo
-		}
-		if lo < 1 {
-			lo = 1
-		}
-		if hi > 65535 {
-			hi = 65535
-		}
-		for p := lo; p <= hi; p++ {
-			spec := PortSpec{Port: p, Proto: proto}
-			if !seen[spec] {
-				seen[spec] = true
-				specs = append(specs, spec)
-			}
+	for _, b := range parsePublishedBinds(s) {
+		if !seen[b.PortSpec] {
+			seen[b.PortSpec] = true
+			specs = append(specs, b.PortSpec)
 		}
 	}
+	sort.Slice(specs, func(i, j int) bool {
+		if specs[i].Port != specs[j].Port {
+			return specs[i].Port < specs[j].Port
+		}
+		return specs[i].Proto < specs[j].Proto
+	})
+	return specs
+}
+
+// parsePublishedBinds is ParsePublishedPortSpecs with the host address each
+// mapping is bound on ("0.0.0.0", "::", "127.0.0.1"), as the engine reports it.
+// Host is "" when the mapping names none. One bind is returned per (port,
+// protocol, host).
+func parsePublishedBinds(s string) []portBind {
+	seen := map[portBind]bool{}
+	var binds []portBind
 	for _, mapping := range strings.Split(s, ",") {
 		mapping = strings.TrimSpace(mapping)
 		arrow := strings.Index(mapping, "->")
@@ -778,6 +819,7 @@ func ParsePublishedPortSpecs(s string) []PortSpec {
 		if colon < 0 {
 			continue
 		}
+		host := strings.Trim(strings.TrimSpace(hostSide[:colon]), "[]")
 		spec := strings.TrimSpace(hostSide[colon+1:])
 		parts := strings.SplitN(spec, "-", 2)
 		lo, err := strconv.Atoi(strings.TrimSpace(parts[0]))
@@ -790,15 +832,24 @@ func ParsePublishedPortSpecs(s string) []PortSpec {
 				hi = h
 			}
 		}
-		addRange(lo, hi, proto)
-	}
-	sort.Slice(specs, func(i, j int) bool {
-		if specs[i].Port != specs[j].Port {
-			return specs[i].Port < specs[j].Port
+		if hi < lo {
+			lo, hi = hi, lo
 		}
-		return specs[i].Proto < specs[j].Proto
-	})
-	return specs
+		if lo < 1 {
+			lo = 1
+		}
+		if hi > 65535 {
+			hi = 65535
+		}
+		for p := lo; p <= hi; p++ {
+			b := portBind{PortSpec: PortSpec{Port: p, Proto: proto}, Host: host}
+			if !seen[b] {
+				seen[b] = true
+				binds = append(binds, b)
+			}
+		}
+	}
+	return binds
 }
 
 // readInstalledServices reads <configDir>/citadel.yaml for the services dir
@@ -841,7 +892,7 @@ func readManifestServices(servicesDir string) []manifestService {
 		ms := manifestService{Name: name, ComposePath: filepath.Clean(composePath)}
 		if data, err := os.ReadFile(ms.ComposePath); err == nil {
 			text := string(data)
-			if cn := ParseComposeContainerName(text); cn != "" && validEngineName(cn) {
+			if cn := ParseComposeContainerName(text); cn != "" && validContainerName(cn) {
 				ms.Container = cn
 			}
 			ms.ServiceKeys = ParseComposeServiceKeys(text)
@@ -927,9 +978,26 @@ func samePath(a, b string) bool {
 var engineNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
 
 // validEngineName reports whether s is safe to name in a shell command hint.
+// It is the charset citadel uses for service and module names.
 func validEngineName(s string) bool {
 	return engineNameRe.MatchString(s)
 }
+
+// containerNameRe is the charset a container engine accepts for a container
+// name: like engineNameRe but case-insensitive, since Docker and Podman allow
+// uppercase letters in a name.
+var containerNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+// validContainerName reports whether s is a container name an engine can hold
+// and that is safe to single-quote in a shell command hint.
+func validContainerName(s string) bool {
+	return containerNameRe.MatchString(s)
+}
+
+// unrepresentableContainerName stands in for a container name that is outside
+// the engine charset. It fails validContainerName, so it is never quoted into a
+// command and matches no service.
+const unrepresentableContainerName = "<unrepresentable-name>"
 
 // formatPortList renders a port list for the hint ("8207" or "8207, 8208").
 func formatPortList(ports []int) string {

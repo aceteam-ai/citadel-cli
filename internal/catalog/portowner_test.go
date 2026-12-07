@@ -300,14 +300,19 @@ func TestParseContainerPublications_RejectsUnsafeNamesAndLabels(t *testing.T) {
 	out := `{"Names":"evil; rm -rf /","Ports":"0.0.0.0:8207->8102/tcp","Labels":""}` + "\n" +
 		`{"Names":"ok","Ports":"0.0.0.0:8208->8103/tcp","Labels":"com.docker.compose.project=services\nbad=1"}` + "\n"
 	pubs := parseContainerPublications(out)
-	if len(pubs) != 1 {
-		t.Fatalf("parseContainerPublications = %+v, want only the safe-name row", pubs)
+	// An unsafe name is not dropped (that would hide a holder), but it is never
+	// carried: the holder keeps a placeholder that is not a valid container name.
+	if len(pubs) != 2 {
+		t.Fatalf("parseContainerPublications = %+v, want both rows", pubs)
 	}
-	if pubs[0].Name != "ok" {
-		t.Errorf("publication name = %q, want ok", pubs[0].Name)
+	if pubs[0].Name != unrepresentableContainerName || validContainerName(pubs[0].Name) {
+		t.Errorf("unsafe publication name = %q, want the placeholder", pubs[0].Name)
 	}
-	if pubs[0].Project != "" {
-		t.Errorf("label containing a newline must be dropped, got Project %q", pubs[0].Project)
+	if pubs[1].Name != "ok" {
+		t.Errorf("publication name = %q, want ok", pubs[1].Name)
+	}
+	if pubs[1].Project != "" {
+		t.Errorf("label containing a newline must be dropped, got Project %q", pubs[1].Project)
 	}
 }
 
