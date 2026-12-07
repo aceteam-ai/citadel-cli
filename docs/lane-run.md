@@ -411,7 +411,8 @@ covers the checkout, home, tmp and config directories together.
 Other limits: a gate-refused outbox keeps the offending patch and report for
 audit, so a later sync must never upload an unpublishable directory; no harness
 transcript is kept; a SIGKILLed runner leaves its run directory and harness
-behind (#2246); SIGINT, SIGTERM and SIGHUP are handled; template-bound harness
+behind, and the next run sweeps the directory once its owner is gone but never
+the harness (#2246); SIGINT, SIGTERM and SIGHUP are handled; template-bound harness
 configs and approval-mode rows are refused until they exist (#2244).
 
 ## Seams for later slices

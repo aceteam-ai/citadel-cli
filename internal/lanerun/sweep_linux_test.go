@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -28,7 +29,7 @@ func deadOwner(t *testing.T) runOwner {
 	if _, err := os.Stat(procDir + "/" + strconv.Itoa(pid)); err == nil {
 		t.Skip("the helper pid was reused before the fixture was built")
 	}
-	return runOwner{PID: pid, Start: "1"}
+	return runOwner{PID: pid, Start: 1}
 }
 
 func liveOwner(t *testing.T) runOwner {
@@ -50,7 +51,7 @@ func makeRunDir(t *testing.T, root string, o runOwner, marker bool) string {
 		t.Fatal(err)
 	}
 	if marker {
-		body := []byte(fmt.Sprintf("pid %d\nstart %s\n", o.PID, o.Start))
+		body := []byte(fmt.Sprintf("pid %d\nstart %d\n", o.PID, o.Start))
 		if err := writeRootedFile(dir, runOwnerFile, body); err != nil {
 			t.Fatal(err)
 		}
@@ -114,7 +115,7 @@ func TestSweepTreatsAReusedPIDAsGoneAndNeverSignalsIt(t *testing.T) {
 	owner := liveOwner(t)
 	// The same pid with another start time is another process: the runner that
 	// wrote the marker is gone, and the live process must not be touched.
-	owner.Start += "0"
+	owner.Start++
 	dir := makeRunDir(t, work, owner, true)
 
 	rep, err := SweepStaleRuns(work)
@@ -149,7 +150,7 @@ func TestSweepTouchesNothingOutsideTheWorkRoot(t *testing.T) {
 	if err := os.Mkdir(other, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeRootedFile(other, runOwnerFile, []byte(fmt.Sprintf("pid %d\nstart %s\n", dead.PID, dead.Start))); err != nil {
+	if err := writeRootedFile(other, runOwnerFile, []byte(fmt.Sprintf("pid %d\nstart %d\n", dead.PID, dead.Start))); err != nil {
 		t.Fatal(err)
 	}
 	file := filepath.Join(work, runDirPrefix+"file")
@@ -187,4 +188,146 @@ func TestRunSweepsAStaleRunDirectoryBeforeStarting(t *testing.T) {
 	}
 	mustNotExist(t, stale)
 	f.workRootEmpty()
+}
+
+func TestSweepKeepsDirectoriesWhenTheProcessTableIsMissing(t *testing.T) {
+	work := t.TempDir()
+	dead := makeRunDir(t, work, deadOwner(t), true)
+	old := procDir
+	procDir = filepath.Join(t.TempDir(), "no-proc")
+	defer func() { procDir = old }()
+
+	rep, err := SweepStaleRuns(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Removed) != 0 {
+		t.Fatalf("a missing process table removed %v", rep.Removed)
+	}
+	mustExist(t, dead)
+}
+
+func TestSweepKeepsDirectoriesWhenTheProcessTableCannotBeParsed(t *testing.T) {
+	work := t.TempDir()
+	dead := makeRunDir(t, work, deadOwner(t), true)
+	old := procDir
+	procDir = t.TempDir()
+	defer func() { procDir = old }()
+	if err := os.Mkdir(filepath.Join(procDir, "self"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procDir, "self", "stat"), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := SweepStaleRuns(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Removed) != 0 {
+		t.Fatalf("an unparseable process table removed %v", rep.Removed)
+	}
+	mustExist(t, dead)
+}
+
+func TestSweepKeepsAMalformedOwnerMarker(t *testing.T) {
+	for name, body := range map[string]string{
+		"non-numeric start":        "pid 12345\nstart soon\n",
+		"extra key":                "pid 12345\nstart 1\nextra 2\n",
+		"trailing CR":              "pid 12345\r\nstart 1\r\n",
+		"missing trailing newline": "pid 12345\nstart 1",
+		"duplicate key":            "pid 12345\npid 12345\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			dir := makeRunDir(t, work, deadOwner(t), false)
+			if err := writeRootedFile(dir, runOwnerFile, []byte(body)); err != nil {
+				t.Fatal(err)
+			}
+			rep, err := SweepStaleRuns(work)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rep.Removed) != 0 {
+				t.Fatalf("a malformed marker removed %v", rep.Removed)
+			}
+			mustExist(t, dir)
+		})
+	}
+}
+
+func TestSweepKeepsAGroupWritableRunDirectory(t *testing.T) {
+	work := t.TempDir()
+	dir := makeRunDir(t, work, deadOwner(t), true)
+	if err := os.Chmod(dir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := SweepStaleRuns(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Removed) != 0 {
+		t.Fatalf("a group-writable directory was removed: %v", rep.Removed)
+	}
+	mustExist(t, dir)
+}
+
+func TestSweepKeepsNamesThatAreNotMkdirTempRunDirectories(t *testing.T) {
+	work := t.TempDir()
+	dead := deadOwner(t)
+	names := []string{runDirPrefix + "abc", runDirPrefix + "12x", runDirPrefix + "12\n34", runDirPrefix + "12 "}
+	var dirs []string
+	for _, name := range names {
+		dir := filepath.Join(work, name)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := fmt.Sprintf("pid %d\nstart %d\n", dead.PID, dead.Start)
+		if err := writeRootedFile(dir, runOwnerFile, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, dir)
+	}
+	rep, err := SweepStaleRuns(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Removed) != 0 {
+		t.Fatalf("a name os.MkdirTemp cannot give was removed: %v", rep.Removed)
+	}
+	for _, dir := range dirs {
+		mustExist(t, dir)
+	}
+}
+
+func TestSweepReportQuotesEveryPath(t *testing.T) {
+	base := t.TempDir()
+	removed := filepath.Join(base, "lane-run-1\nforged")
+	failed := filepath.Join(base, "lane-run-2\x1b[2J")
+	rep := SweepReport{Removed: []string{removed}, Failed: []string{failed}}
+	line := rep.String()
+	for _, p := range []string{removed, failed} {
+		if !strings.Contains(line, strconv.Quote(p)) {
+			t.Fatalf("report %q does not quote %q", line, p)
+		}
+	}
+	if strings.Contains(line, "\nforged") || strings.ContainsRune(line, '\x1b') {
+		t.Fatalf("report %q contains an unescaped path", line)
+	}
+}
+
+func TestARefusedRunDoesNotSweep(t *testing.T) {
+	f := newFixture(t)
+	stale := makeRunDir(t, f.work, deadOwner(t), true)
+	swept := false
+	f.deps.ReportSweep = func(SweepReport) { swept = true }
+	f.deps.Registry = nil
+
+	if _, err := f.run(); err == nil {
+		t.Fatal("the run was not refused")
+	}
+	if swept {
+		t.Fatal("a refused run reported a sweep")
+	}
+	mustExist(t, stale)
 }

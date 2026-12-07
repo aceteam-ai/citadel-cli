@@ -96,18 +96,6 @@ func Run(ctx context.Context, d Deps, p Profile, t Task) (*Result, error) {
 	if euid() == 0 {
 		return nil, refuse(ReasonRunnerRoot, "lane runs must not start as root")
 	}
-	// Startup sweep: remove what a killed runner left behind before this run adds
-	// its own directory, so a SIGKILLed run does not leak its directory forever.
-	// The sweep only removes directories this user's own dead process created and
-	// never signals anything. It is housekeeping, so a work root it cannot read is
-	// reported by the directory creation below instead of refusing the run.
-	workRoot := d.WorkRoot
-	if workRoot == "" {
-		workRoot = os.TempDir()
-	}
-	if rep, err := SweepStaleRuns(workRoot); err == nil && d.ReportSweep != nil {
-		d.ReportSweep(rep)
-	}
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
@@ -190,6 +178,19 @@ func Run(ctx context.Context, d Deps, p Profile, t Task) (*Result, error) {
 	}
 	if err := os.MkdirAll(d.OutboxRoot, 0o700); err != nil {
 		return nil, refuse(ReasonInternal, "outbox root is not writable")
+	}
+	// Startup sweep: remove what a killed runner left behind immediately before
+	// this run adds its own directory, so a SIGKILLed run does not leak its
+	// directory forever and a refused run never sweeps at all. The sweep only
+	// removes directories this user's own dead process created and never signals
+	// anything. It is housekeeping, so a work root it cannot read is reported by
+	// the directory creation below instead of refusing the run.
+	workRoot := d.WorkRoot
+	if workRoot == "" {
+		workRoot = os.TempDir()
+	}
+	if rep, err := SweepStaleRuns(workRoot); err == nil && d.ReportSweep != nil {
+		d.ReportSweep(rep)
 	}
 	root, err := os.MkdirTemp(workRoot, runDirPrefix)
 	if err != nil {

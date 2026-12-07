@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -187,5 +188,48 @@ func explicitLaneRunDeps(t *testing.T) laneRunDeps {
 			t.Fatal("run was reached")
 			return nil, nil
 		},
+	}
+}
+
+func TestLaneRunReportsTheSweepOnStderrAndKeepsStdoutJSONValid(t *testing.T) {
+	dir, task, bundle := laneRunFixture(t)
+	reg := laneRunSupportedRegistry(t)
+	report := lanerun.SweepReport{Removed: []string{filepath.Join(dir, "lane-run-1\nforged")}}
+	d := laneRunDeps{
+		registry:    func() (*harnessregistry.Registry, error) { return reg, nil },
+		profilesDir: func() string { return dir },
+		outboxRoot:  func() string { return filepath.Join(dir, "out") },
+		gateway:     lanerun.UnwiredGateway{},
+		run: func(_ context.Context, deps lanerun.Deps, _ lanerun.Profile, _ lanerun.Task) (*lanerun.Result, error) {
+			if deps.ReportSweep != nil {
+				deps.ReportSweep(report)
+			}
+			return &lanerun.Result{
+				RunID:     "lane-0123456789abcdef",
+				OutboxDir: filepath.Join(deps.OutboxRoot, "lane-0123456789abcdef"),
+				Record: lanerun.RunRecord{Outcome: lanerun.OutcomeSuccess,
+					OutcomeClass: lanerun.ClassOf(lanerun.OutcomeSuccess), Publishable: lanerun.Publishable(lanerun.OutcomeSuccess)},
+			}, nil
+		},
+	}
+	c := newLaneRunCommand(d)
+	var stdout, stderr bytes.Buffer
+	c.SetOut(&stdout)
+	c.SetErr(&stderr)
+	c.SetArgs([]string{"--profile", "lane-a", "--task-file", task, "--bundle", bundle,
+		"--base", strings.Repeat("c", 40), "--json"})
+	if err := c.ExecuteContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var rec lanerun.RunRecord
+	if err := json.Unmarshal(stdout.Bytes(), &rec); err != nil {
+		t.Fatalf("stdout is not valid JSON: %q: %v", stdout.String(), err)
+	}
+	quoted := strconv.Quote(report.Removed[0])
+	if !strings.Contains(stderr.String(), quoted) {
+		t.Fatalf("stderr %q does not quote %q", stderr.String(), report.Removed[0])
+	}
+	if strings.Contains(stderr.String(), "\nforged") {
+		t.Fatalf("stderr %q contains an unescaped path", stderr.String())
 	}
 }
