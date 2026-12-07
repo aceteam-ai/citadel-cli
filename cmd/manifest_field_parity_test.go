@@ -26,56 +26,80 @@ func TestManifestFieldParity_ApplyDeviceConfigModelsEveryKey(t *testing.T) {
 // missingYAMLKeys lists every yaml key present in src (recursively) that dst
 // does not model.
 func missingYAMLKeys(path string, src, dst reflect.Type) []string {
-	src, dst = derefType(src), derefType(dst)
+	src, dst = derefPtr(src), derefPtr(dst)
 	if src == yamlNodeType || dst == yamlNodeType {
 		return nil // yaml.Node (either side): preserved verbatim
 	}
-	srcStruct, dstStruct := src.Kind() == reflect.Struct, dst.Kind() == reflect.Struct
-	if srcStruct != dstStruct {
-		// A struct on one side and a scalar on the other used to be treated as
-		// opaque and pass; it actually means one side silently drops data (#2239).
-		return []string{fmt.Sprintf("%s: yaml kind mismatch: cmd models %s but the APPLY_DEVICE_CONFIG struct models %s; align the field types (#2239)",
-			path, src, dst)}
-	}
-	if !srcStruct {
+	switch src.Kind() {
+	case reflect.Map:
+		if dst.Kind() != reflect.Map {
+			return kindMismatch(path, src, dst)
+		}
+		var out []string
+		if src.Key().Kind() != dst.Key().Kind() {
+			out = append(out, fmt.Sprintf("%s: yaml map key kind mismatch: cmd models %s but the APPLY_DEVICE_CONFIG struct models %s; align the field types (#2239)",
+				path, src.Key(), dst.Key()))
+		}
+		return append(out, missingYAMLKeys(path, src.Elem(), dst.Elem())...)
+	case reflect.Slice, reflect.Array:
+		// A slice and an array are both yaml sequences, so either shape matches
+		// the other; only a non-sequence destination is a mismatch.
+		if dst.Kind() != reflect.Slice && dst.Kind() != reflect.Array {
+			return kindMismatch(path, src, dst)
+		}
+		return missingYAMLKeys(path, src.Elem(), dst.Elem())
+	case reflect.Struct:
+		if dst.Kind() != reflect.Struct {
+			return kindMismatch(path, src, dst)
+		}
+		dstFields := map[string]reflect.Type{}
+		for _, f := range yamlFields(dst) {
+			dstFields[yamlKey(f)] = f.Type
+		}
+		var out []string
+		for _, f := range yamlFields(src) {
+			key := yamlKey(f)
+			dt, ok := dstFields[key]
+			if !ok {
+				out = append(out, fmt.Sprintf("%s.%s: yaml key %q is modeled in cmd but missing from the APPLY_DEVICE_CONFIG struct %s; it would be dropped on every device-config apply (#2232)",
+					path, f.Name, key, dst))
+				continue
+			}
+			out = append(out, missingYAMLKeys(path+"."+key, f.Type, dt)...)
+		}
+		return out
+	default:
+		// Scalars (and anything else opaque) only need to agree on their kind,
+		// so an int on one side and a string on the other is reported (#2239).
+		if src.Kind() != dst.Kind() {
+			return kindMismatch(path, src, dst)
+		}
 		return nil
 	}
-	dstFields := map[string]reflect.Type{}
-	for _, f := range yamlFields(dst) {
-		dstFields[yamlKey(f)] = f.Type
-	}
-	var out []string
-	for _, f := range yamlFields(src) {
-		key := yamlKey(f)
-		dt, ok := dstFields[key]
-		if !ok {
-			out = append(out, fmt.Sprintf("%s.%s: yaml key %q is modeled in cmd but missing from the APPLY_DEVICE_CONFIG struct %s; it would be dropped on every device-config apply (#2232)",
-				path, f.Name, key, dst))
-			continue
-		}
-		out = append(out, missingYAMLKeys(path+"."+key, f.Type, dt)...)
-	}
-	return out
+}
+
+func kindMismatch(path string, src, dst reflect.Type) []string {
+	return []string{fmt.Sprintf("%s: yaml kind mismatch: cmd models %s but the APPLY_DEVICE_CONFIG struct models %s; align the field types (#2239)",
+		path, src, dst)}
 }
 
 var yamlNodeType = reflect.TypeOf(yaml.Node{})
 
-// derefType unwraps pointers, slices, arrays and map values, all of which carry
-// a manifest value that yaml decodes field-by-field.
-func derefType(t reflect.Type) reflect.Type {
-	for {
-		switch t.Kind() {
-		case reflect.Ptr, reflect.Slice, reflect.Array, reflect.Map:
-			t = t.Elem()
-		default:
-			return t
-		}
+// derefPtr unwraps pointers only. Containers are compared shape by shape so a
+// map on one side cannot silently stand in for a slice (or a scalar) on the
+// other (#2239).
+func derefPtr(t reflect.Type) reflect.Type {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
 	}
+	return t
 }
 
 // yamlFields returns the yaml-visible fields of a struct: unexported (yaml-
 // ignored) fields are dropped and `,inline` structs are flattened into the
-// parent, since that is where yaml actually places their keys.
+// parent, since that is where yaml actually places their keys. Embedded
+// unexported `<type> yaml:",inline"` fields are kept: yaml still flattens
+// their exported fields.
 func yamlFields(t reflect.Type) []reflect.StructField {
 	if t.Kind() != reflect.Struct || t == yamlNodeType {
 		return nil
@@ -83,11 +107,16 @@ func yamlFields(t reflect.Type) []reflect.StructField {
 	var out []reflect.StructField
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		if f.PkgPath != "" {
+		if f.PkgPath != "" && !(f.Anonymous && isInline(f)) {
 			continue // unexported: yaml never reads or writes it
 		}
 		if isInline(f) {
-			out = append(out, yamlFields(derefType(f.Type))...)
+			// Only a (pointer to a) struct is flattened. An inline map keeps
+			// mapping each key to its value type; it does not lift the value
+			// struct's keys to the parent level (#2239).
+			if ut := derefPtr(f.Type); ut.Kind() == reflect.Struct {
+				out = append(out, yamlFields(ut)...)
+			}
 			continue
 		}
 		if yamlKey(f) == "" {
@@ -247,6 +276,124 @@ func TestManifestFieldParity_GuardExpandsInlineFields(t *testing.T) {
 			t.Fatalf("parity check did not flag the missing inline child key b: %v", got)
 		}
 	})
+}
+
+// TestManifestFieldParity_GuardFlagsContainerMismatch proves a map, a slice and
+// a scalar are distinguished by shape, so a field that changes container type
+// between the two structs is reported instead of silently passing (#2239).
+func TestManifestFieldParity_GuardFlagsContainerMismatch(t *testing.T) {
+	type child struct {
+		A string `yaml:"a"`
+	}
+
+	t.Run("map vs slice of structs", func(t *testing.T) {
+		type mapSide struct {
+			F map[string]child `yaml:"f"`
+		}
+		type sliceSide struct {
+			F []child `yaml:"f"`
+		}
+		for _, tc := range []struct {
+			name     string
+			src, dst reflect.Type
+		}{
+			{"cmd map, jobs slice", reflect.TypeOf(mapSide{}), reflect.TypeOf(sliceSide{})},
+			{"cmd slice, jobs map", reflect.TypeOf(sliceSide{}), reflect.TypeOf(mapSide{})},
+		} {
+			got := missingYAMLKeys("x", tc.src, tc.dst)
+			if len(got) != 1 || !strings.Contains(got[0], "kind") {
+				t.Errorf("%s: parity check did not flag the map/slice shape mismatch: %v", tc.name, got)
+			}
+		}
+	})
+
+	t.Run("slice vs scalar", func(t *testing.T) {
+		type sliceSide struct {
+			F []string `yaml:"f"`
+		}
+		type scalarSide struct {
+			F string `yaml:"f"`
+		}
+		for _, tc := range []struct {
+			name     string
+			src, dst reflect.Type
+		}{
+			{"cmd slice, jobs scalar", reflect.TypeOf(sliceSide{}), reflect.TypeOf(scalarSide{})},
+			{"cmd scalar, jobs slice", reflect.TypeOf(scalarSide{}), reflect.TypeOf(sliceSide{})},
+		} {
+			got := missingYAMLKeys("x", tc.src, tc.dst)
+			if len(got) != 1 || !strings.Contains(got[0], "kind") {
+				t.Errorf("%s: parity check did not flag the slice/scalar shape mismatch: %v", tc.name, got)
+			}
+		}
+	})
+}
+
+// TestManifestFieldParity_GuardFlagsScalarKindMismatch proves two scalars of
+// different kinds (int vs string) are reported, not treated as interchangeable
+// (#2239).
+func TestManifestFieldParity_GuardFlagsScalarKindMismatch(t *testing.T) {
+	type intSide struct {
+		F int `yaml:"f"`
+	}
+	type stringSide struct {
+		F string `yaml:"f"`
+	}
+	for _, tc := range []struct {
+		name     string
+		src, dst reflect.Type
+	}{
+		{"cmd int, jobs string", reflect.TypeOf(intSide{}), reflect.TypeOf(stringSide{})},
+		{"cmd string, jobs int", reflect.TypeOf(stringSide{}), reflect.TypeOf(intSide{})},
+	} {
+		got := missingYAMLKeys("x", tc.src, tc.dst)
+		if len(got) != 1 || !strings.Contains(got[0], "kind") {
+			t.Errorf("%s: parity check did not flag the scalar kind mismatch: %v", tc.name, got)
+		}
+	}
+}
+
+// TestManifestFieldParity_GuardKeepsUnexportedInlineStructs proves an embedded
+// unexported struct tagged `yaml:",inline"` still contributes its exported
+// fields, matching gopkg.in/yaml.v3 (#2239).
+func TestManifestFieldParity_GuardKeepsUnexportedInlineStructs(t *testing.T) {
+	type fullInline struct {
+		A string `yaml:"a"`
+		B string `yaml:"b"`
+	}
+	type partialInline struct {
+		A string `yaml:"a"`
+	}
+	type src struct {
+		fullInline `yaml:",inline"`
+	}
+	type dst struct {
+		partialInline `yaml:",inline"`
+	}
+	got := missingYAMLKeys("x", reflect.TypeOf(src{}), reflect.TypeOf(dst{}))
+	if len(got) != 1 || !strings.Contains(got[0], `"b"`) {
+		t.Fatalf("unexported inline struct fields were not expanded: %v", got)
+	}
+}
+
+// TestManifestFieldParity_GuardDoesNotFlattenInlineMap proves an inline map of
+// structs keeps its child keys scoped to each map value instead of promoting
+// them to parent keys (#2239).
+func TestManifestFieldParity_GuardDoesNotFlattenInlineMap(t *testing.T) {
+	type child struct {
+		A string `yaml:"a"`
+		B string `yaml:"b"`
+	}
+	type withInlineMap struct {
+		M map[string]child `yaml:",inline"`
+	}
+	type emptyParent struct {
+		C string `yaml:"c"`
+	}
+	got := missingYAMLKeys("x", reflect.TypeOf(withInlineMap{}), reflect.TypeOf(emptyParent{}))
+	if len(got) != 0 {
+		t.Fatalf("inline map promoted its value struct keys to the parent: %v", got)
+	}
 }
 
 // TestManifestFieldParity_GuardSkipsUnexportedFields proves yaml-ignored
