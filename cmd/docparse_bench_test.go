@@ -17,6 +17,8 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	docbench "github.com/aceteam-ai/citadel-cli/internal/docparse/bench"
 	"github.com/aceteam-ai/citadel-cli/internal/engine"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 )
 
 func fakeDocparseEngine(t *testing.T, model string) *httptest.Server {
@@ -329,5 +331,184 @@ func TestBenchControllerRestoresBootStopMarker(t *testing.T) {
 	c2.snapshotNodeState("never-added")
 	if err := c2.Restore(""); err != nil {
 		t.Errorf("an engine that never reached the manifest: %v", err)
+	}
+}
+
+func benchSpecs(t *testing.T, names ...string) []docbench.Spec {
+	t.Helper()
+	specs, err := docbench.ParseSpecs(names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return specs
+}
+
+func benchStateDir(t *testing.T) string { return filepath.Join(t.TempDir(), "network") }
+
+func basePreflight(t *testing.T) benchPreflight {
+	return benchPreflight{
+		Manifest: &CitadelManifest{}, StateDir: benchStateDir(t),
+		Specs: benchSpecs(t, "granite-docling:2b"), Logf: func(string, ...any) {},
+	}
+}
+
+// TestBenchPreflightRefusesWhenWorkerLockIsHeld: a live worker would send jobs
+// to the measured engine and race on the manifest.
+func TestBenchPreflightRefusesWhenWorkerLockIsHeld(t *testing.T) {
+	p := basePreflight(t)
+	held, err := worklock.Acquire(p.StateDir, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	if _, err := benchManagedPreflight(p); err == nil || !strings.Contains(err.Error(), "a citadel worker is running") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// TestBenchPreflightRefusesWhenLockCannotBeChecked: "could not check" is not
+// "no worker", and the message says why it refuses.
+func TestBenchPreflightRefusesWhenLockCannotBeChecked(t *testing.T) {
+	p := basePreflight(t)
+	file := filepath.Join(t.TempDir(), "afile")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.StateDir = filepath.Join(file, "network") // the lock's directory cannot be created
+	_, err := benchManagedPreflight(p)
+	if err == nil || !strings.Contains(err.Error(), "cannot tell whether a citadel worker is running") || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// TestBenchPreflightHoldsTheLockForTheRun: a free lock is taken and kept until
+// release, so a worker cannot start mid-run.
+func TestBenchPreflightHoldsTheLockForTheRun(t *testing.T) {
+	p := basePreflight(t)
+	release, err := benchManagedPreflight(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, err := worklock.Acquire(p.StateDir, "other", nil); err == nil {
+		l.Release()
+		t.Fatal("the lock must be held while the run is in progress")
+	}
+	release()
+	l, err := worklock.Acquire(p.StateDir, "other", nil)
+	if err != nil {
+		t.Fatalf("the lock must be released at the end: %v", err)
+	}
+	l.Release()
+}
+
+func TestBenchPreflightRefusals(t *testing.T) {
+	// A pinned benchmarked engine: refuse (the harness must stop it to measure it).
+	p := basePreflight(t)
+	p.Manifest = &CitadelManifest{PinnedServices: []string{"granite-docling"}}
+	if _, err := benchManagedPreflight(p); err == nil || !strings.Contains(err.Error(), "pinned_services") {
+		t.Errorf("pinned = %v", err)
+	}
+	// A pinned engine that is not benchmarked is not in the way.
+	p = basePreflight(t)
+	p.Manifest = &CitadelManifest{PinnedServices: []string{"unlimited-ocr"}}
+	release, err := benchManagedPreflight(p)
+	if err != nil {
+		t.Errorf("an unrelated pin must not block: %v", err)
+	} else {
+		release()
+	}
+	// Resource isolation could durably evict other services.
+	p = basePreflight(t)
+	p.Isolation = true
+	if _, err := benchManagedPreflight(p); err == nil || !strings.Contains(err.Error(), "CITADEL_RESOURCE_ISOLATION") {
+		t.Errorf("isolation = %v", err)
+	}
+	// Fixed-port engine discovery is not isolated by a node-dir override.
+	p = basePreflight(t)
+	p.NodeDirOverride = "/tmp/other-node"
+	if _, err := benchManagedPreflight(p); err == nil || !strings.Contains(err.Error(), "fixed ports") {
+		t.Errorf("node dir = %v", err)
+	}
+	// None of the refusals leaves the lock held.
+	l, err := worklock.Acquire(p.StateDir, "x", nil)
+	if err != nil {
+		t.Errorf("a refusal must not leave the worker lock held: %v", err)
+	} else {
+		l.Release()
+	}
+}
+
+func TestResourceIsolationEnabledFollowsTheEnv(t *testing.T) {
+	t.Setenv("CITADEL_RESOURCE_ISOLATION", "on")
+	if !jobs.ResourceIsolationEnabled() {
+		t.Error("on must be enabled")
+	}
+	t.Setenv("CITADEL_RESOURCE_ISOLATION", "")
+	if jobs.ResourceIsolationEnabled() {
+		t.Error("unset must be off")
+	}
+}
+
+// TestDocparseBenchRunRefusesBeforeWritingAnything: a refused preflight leaves
+// no output directory behind.
+func TestDocparseBenchRunRefusesBeforeWritingAnything(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "res")
+	deps := benchDeps(t, "http://127.0.0.1:1", &bytes.Buffer{})
+	deps.Preflight = func([]docbench.Spec) (func(), error) { return nil, errors.New("worker holds the lock") }
+	opts := docparseBenchOptions{Sample: true, Engines: []string{"granite-docling"}, Out: out, Repeat: 1, Timeout: time.Second, VRAMInterval: time.Millisecond, GPUIndex: -1}
+	if err := docparseBenchRun(context.Background(), opts, deps); err == nil || !strings.Contains(err.Error(), "worker holds the lock") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("nothing may be written when preflight refuses: %v", err)
+	}
+}
+
+// TestDocparseBenchRunReleasesPreflight: the held lock is released when the run ends.
+func TestDocparseBenchRunReleasesPreflight(t *testing.T) {
+	srv := fakeDocparseEngine(t, engine.GraniteDoclingModel500M)
+	deps := benchDeps(t, srv.URL, &bytes.Buffer{})
+	released := 0
+	deps.Preflight = func([]docbench.Spec) (func(), error) { return func() { released++ }, nil }
+	opts := docparseBenchOptions{
+		Sample: true, Engines: []string{"granite-docling:500m"}, Out: filepath.Join(t.TempDir(), "res"),
+		Repeat: 1, Timeout: 30 * time.Second, VRAMInterval: time.Millisecond, GPUIndex: -1,
+	}
+	if err := docparseBenchRun(context.Background(), opts, deps); err != nil {
+		t.Fatal(err)
+	}
+	if released != 1 {
+		t.Errorf("released %d times", released)
+	}
+}
+
+// TestSampleIsNotRewrittenIntoAnExistingRun: re-using --out must fail before the
+// earlier run's sample inputs are touched.
+func TestSampleIsNotRewrittenIntoAnExistingRun(t *testing.T) {
+	out := t.TempDir()
+	sample := filepath.Join(out, "sample-pages")
+	if err := os.MkdirAll(sample, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(sample, "page-01-memo.png")
+	if err := os.WriteFile(marker, []byte("earlier run"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts := docparseBenchOptions{Sample: true, Engines: []string{"granite-docling"}, BaseURL: "http://127.0.0.1:1", Out: out, Repeat: 1, Timeout: time.Second, VRAMInterval: time.Millisecond, GPUIndex: -1}
+	err := docparseBenchRun(context.Background(), opts, benchDeps(t, "http://127.0.0.1:1", &bytes.Buffer{}))
+	if err == nil || !strings.Contains(err.Error(), "sample-pages already exists") {
+		t.Fatalf("err = %v", err)
+	}
+	if got, _ := os.ReadFile(marker); string(got) != "earlier run" {
+		t.Errorf("the earlier sample was rewritten: %q", got)
+	}
+}
+
+// TestBenchControllerPassesPinnedServicesToTheSwapController: the swap
+// controller is built with the manifest's pins, as the node builds it.
+func TestBenchControllerPassesPinnedServicesToTheSwapController(t *testing.T) {
+	c := newDocparseBenchController(t.TempDir(), []string{"vllm", "bonsai"}, func(string, ...any) {})
+	if !c.swap.pinnedServices["vllm"] || !c.swap.pinnedServices["bonsai"] || c.swap.pinnedServices["other"] {
+		t.Errorf("pinned = %v", c.swap.pinnedServices)
 	}
 }

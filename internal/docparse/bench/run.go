@@ -260,34 +260,48 @@ func Run(ctx context.Context, cfg Config) (rep *Report, err error) {
 	}
 
 	for i, spec := range cfg.Specs {
-		sum := &Summary{
-			Type: "summary", Engine: spec.Engine, Model: spec.Model,
-			CitadelVersion: cfg.CitadelVersion, GPU: gpu, PageSetSHA256: cfg.Pages.Digest,
-		}
-		progress("[%d/%d] %s", i+1, len(cfg.Specs), spec)
-		pages, err := runSpec(ctx, cfg, spec, sum, enc, progress)
-		rep.Pages = append(rep.Pages, pages...)
-		last := i == len(cfg.Specs)-1 && err == nil && ctx.Err() == nil
-		// Cleanup survives a cancelled run: an engine this harness started must
-		// not be left behind by Ctrl-C.
-		if rerr := cfg.Target.Release(context.WithoutCancel(ctx), spec, last); rerr != nil {
-			progress("cleanup after %s: %v", spec, rerr)
-			if sum.Error == "" {
-				sum.Error = "cleanup: " + rerr.Error()
-			}
-		}
-		rep.Summaries = append(rep.Summaries, sum)
-		if werr := enc.write(sum); werr != nil {
-			return rep, werr
-		}
-		if err != nil {
+		if err := runStep(ctx, cfg, spec, i == len(cfg.Specs)-1, rep, gpu, enc, progress); err != nil {
 			return rep, err
-		}
-		if ctx.Err() != nil {
-			return rep, ctx.Err()
 		}
 	}
 	return rep, nil
+}
+
+// runStep measures one Spec and releases its engine. Release is deferred, so a
+// panic anywhere in the step (a target, an adapter) still stops the engine the
+// step started; Run's deferred Finish then restores node config.
+func runStep(ctx context.Context, cfg Config, spec Spec, final bool, rep *Report, gpu *GPUInfo, enc *recordWriter, progress func(string, ...any)) error {
+	sum := &Summary{
+		Type: "summary", Engine: spec.Engine, Model: spec.Model,
+		CitadelVersion: cfg.CitadelVersion, GPU: gpu, PageSetSHA256: cfg.Pages.Digest,
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = cfg.Target.Release(context.WithoutCancel(ctx), spec, false)
+		}
+	}()
+	progress("%s", spec)
+	pages, err := runSpec(ctx, cfg, spec, sum, enc, progress)
+	rep.Pages = append(rep.Pages, pages...)
+	last := final && err == nil && ctx.Err() == nil
+	// Cleanup survives a cancelled run: an engine this harness started must not
+	// be left behind by Ctrl-C.
+	released = true
+	if rerr := cfg.Target.Release(context.WithoutCancel(ctx), spec, last); rerr != nil {
+		progress("cleanup after %s: %v", spec, rerr)
+		if sum.Error == "" {
+			sum.Error = "cleanup: " + rerr.Error()
+		}
+	}
+	rep.Summaries = append(rep.Summaries, sum)
+	if werr := enc.write(sum); werr != nil {
+		return werr
+	}
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func runRecord(cfg Config, gpu *GPUInfo) RunRecord {

@@ -321,6 +321,7 @@ type fakeTarget struct {
 	image      ImageFacts
 	quiesced   []Spec
 	finished   int
+	panicIn    string // "prepare" panics in Prepare
 }
 
 func (f *fakeTarget) Quiesce(_ context.Context, s Spec) error {
@@ -331,6 +332,9 @@ func (f *fakeTarget) Finish(context.Context) error { f.finished++; return nil }
 
 func (f *fakeTarget) Prepare(_ context.Context, s Spec) (*Prepared, error) {
 	f.prepared = append(f.prepared, s)
+	if f.panicIn == "prepare" {
+		panic("target exploded")
+	}
 	if err := f.prepareErr[s]; err != nil {
 		return nil, err
 	}
@@ -895,5 +899,27 @@ func TestNormalizeKeepsLiteralAngleBrackets(t *testing.T) {
 	}
 	if got := NormalizeText("<!-- note --> kept <br/> text"); got != "kept text" {
 		t.Errorf("comment and self-closing tag: %q", got)
+	}
+}
+
+// TestPanicStillStopsTheEngineAndRestoresConfig: a panic mid-spec must release
+// the engine the step started (not as the last spec) and finish once.
+func TestPanicStillStopsTheEngineAndRestoresConfig(t *testing.T) {
+	set := samplePageSet(t)
+	spec := Spec{Engine: "granite-docling", Model: engine.GraniteDoclingModel2B}
+	tgt := &fakeTarget{backends: map[Spec]*fakeBackend{}, panicIn: "prepare"}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Error("the panic must propagate, not be swallowed")
+			}
+		}()
+		Run(context.Background(), Config{Pages: set, Specs: []Spec{spec}, Target: tgt})
+	}()
+	if len(tgt.released) != 1 || !strings.HasSuffix(tgt.released[0], "last=false") {
+		t.Errorf("released = %v", tgt.released)
+	}
+	if tgt.finished != 1 {
+		t.Errorf("finish ran %d times", tgt.finished)
 	}
 }

@@ -51,10 +51,10 @@ type savedEngineState struct {
 	inManifest, stopped bool
 }
 
-func newDocparseBenchController(configDir string, logf func(string, ...any)) *docparseBenchController {
+func newDocparseBenchController(configDir string, pinned []string, logf func(string, ...any)) *docparseBenchController {
 	return &docparseBenchController{
 		configDir: configDir,
-		swap:      newSwapController(configDir, "", nil, logf),
+		swap:      newSwapController(configDir, "", pinned, logf),
 		rt:        catalog.SelectContainerRuntime(),
 		logf:      logf,
 		saved:     map[string]savedEngineState{},

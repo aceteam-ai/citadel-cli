@@ -23,6 +23,9 @@ import (
 	"github.com/spf13/cobra"
 
 	docbench "github.com/aceteam-ai/citadel-cli/internal/docparse/bench"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 )
 
 var docparseCmd = &cobra.Command{
@@ -61,9 +64,18 @@ unlimited-ocr, granite-docling:2b and granite-docling:500m.
 By default the harness starts each engine itself, one at a time, through the
 node's own start path (the same compose file and start code a node uses), so it
 must run on the node, uses its manifest, and stops any benchmarked engine that
-is running. Each engine is stopped when its pages are done. With --base-url it
-instead targets one engine that is already running on a loopback address and
-starts and stops nothing.
+is running. Each engine is stopped when its pages are done.
+
+Managed mode takes the node's worker lock for the run and refuses to start if a
+"citadel work" worker holds it (or if the lock cannot be checked): a live worker
+would send jobs to the engine being measured, swap engines and rewrite the
+manifest. Stop the worker first. It also refuses when a benchmarked engine is
+listed in pinned_services, when CITADEL_RESOURCE_ISOLATION is on (a start could
+durably evict other services), and under --node-dir/CITADEL_NODE_DIR (engines
+are found by their fixed ports, which that override does not isolate).
+
+With --base-url it instead targets one engine that is already running on a
+loopback address and starts and stops nothing, and none of those checks apply.
 
 Page images may have ground truth: a Markdown file with the same base name
 (page-01.png, page-01.md). Those pages also get a text-similarity score and a
@@ -109,6 +121,10 @@ type docparseBenchDeps struct {
 	Version  string
 	Stdout   io.Writer
 	Progress func(format string, args ...any)
+	// Preflight runs before anything is written. For managed mode it refuses
+	// when the harness cannot own the node for the run, and returns a release
+	// func held until the run ends. Nil means nothing to check (--base-url).
+	Preflight func(specs []docbench.Spec) (release func(), err error)
 	// NewTarget builds the engine target for the resolved specs. It is called
 	// after the options are validated and the output files are created.
 	NewTarget func(opts docparseBenchOptions, specs []docbench.Spec, progress func(string, ...any)) (docbench.Target, error)
@@ -120,25 +136,15 @@ func runDocparseBench(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	cmd.SilenceUsage = true
-	if opts.BaseURL == "" {
-		// The managed path calls the service handler directly, which cannot see a
-		// --node-dir flag (see refuseIfReservationNodeDirUnsupported).
-		if err := refuseIfReservationNodeDirUnsupported("citadel docparse bench"); err != nil {
-			return err
-		}
-	}
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var configDir string
 	deps := docparseBenchDeps{
 		Now: time.Now, GPU: docbench.QueryNvidiaSMI(opts.GPUIndex), Version: Version, Stdout: cmd.OutOrStdout(),
 		Progress: func(format string, args ...any) { fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...) },
 		NewTarget: func(o docparseBenchOptions, specs []docbench.Spec, progress func(string, ...any)) (docbench.Target, error) {
 			if o.BaseURL != "" {
 				return &docbench.URLTarget{BaseURL: o.BaseURL, ImageRef: o.ImageRef}, nil
-			}
-			_, configDir, err := findAndReadManifest()
-			if err != nil {
-				return nil, fmt.Errorf("the harness starts engines through this node's manifest: %w", err)
 			}
 			seen := map[string]bool{}
 			var names []string
@@ -148,14 +154,32 @@ func runDocparseBench(cmd *cobra.Command, _ []string) error {
 					names = append(names, s.Engine)
 				}
 			}
+			m, _, err := findAndReadManifest()
+			if err != nil {
+				return nil, err
+			}
 			return &docbench.ManagedTarget{
-				Ctl:          newDocparseBenchController(configDir, progress),
+				Ctl:          newDocparseBenchController(configDir, m.PinnedServices, progress),
 				Engines:      names,
 				StartTimeout: o.StartTimeout,
 				KeepRunning:  o.KeepRunning,
 				Log:          progress,
 			}, nil
 		},
+	}
+	if opts.BaseURL == "" {
+		deps.Preflight = func(specs []docbench.Spec) (func(), error) {
+			m, dir, err := findAndReadManifest()
+			if err != nil {
+				return nil, fmt.Errorf("the harness starts engines through this node's manifest: %w", err)
+			}
+			configDir = dir
+			return benchManagedPreflight(benchPreflight{
+				Manifest: m, StateDir: network.GetStateDir(), Specs: specs,
+				NodeDirOverride: resolveNodeDirOverride(), Isolation: jobs.ResourceIsolationEnabled(),
+				Logf: deps.Progress,
+			})
+		}
 	}
 	return docparseBenchRun(ctx, opts, deps)
 }
@@ -196,6 +220,24 @@ func docparseBenchRun(ctx context.Context, opts docparseBenchOptions, deps docpa
 	out := opts.Out
 	if out == "" {
 		out = "docparse-bench-" + deps.Now().UTC().Format("20060102-150405")
+	}
+	// Refuse an output directory that already holds a run before anything is
+	// written, including the sample pages an earlier run used.
+	guard := []string{"results.jsonl", "summary.md"}
+	if opts.Sample {
+		guard = append(guard, "sample-pages")
+	}
+	for _, name := range guard {
+		if _, err := os.Lstat(filepath.Join(out, name)); err == nil {
+			return fmt.Errorf("%s already exists in %s (use a new --out directory)", name, out)
+		}
+	}
+	if deps.Preflight != nil {
+		release, err := deps.Preflight(specs)
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
@@ -256,4 +298,63 @@ func docparseBenchRun(ctx context.Context, opts docparseBenchOptions, deps docpa
 		return fmt.Errorf("%d engine(s) did not run; see the summary", failed)
 	}
 	return nil
+}
+
+// benchPreflight is what managed mode checks before it touches the node.
+type benchPreflight struct {
+	Manifest        *CitadelManifest
+	StateDir        string
+	Specs           []docbench.Spec
+	NodeDirOverride string
+	Isolation       bool
+	Logf            func(string, ...any)
+}
+
+// benchManagedPreflight refuses to run unless the harness can own the node for
+// the whole run, and returns the release func for what it took. The checks, in
+// order:
+//
+//   - A --node-dir/CITADEL_NODE_DIR override: engines are found by their fixed
+//     host ports (the probe behind Running and ServedModels), which that override
+//     does not isolate, so a namespaced run could mistake another node's engine
+//     for its own.
+//   - CITADEL_RESOURCE_ISOLATION: a start may then evict other services durably,
+//     with markers the harness does not restore.
+//   - A benchmarked engine in pinned_services: the harness exists to stop the
+//     engines it measures, so it refuses rather than stop what the operator pinned
+//     or leave it running under the measurement. Unpin it for the run, or use
+//     --base-url.
+//   - The worker lock, taken (not just probed) and held until release: a running
+//     worker would send jobs to the engine being measured, swap engines and
+//     rewrite the manifest while the harness stops engines and restores it, and
+//     holding the lock keeps one from starting mid-run. Refusal needs proof the
+//     lock is held or an unreadable lock state; both are refused, with different
+//     messages, because "could not check" is not "no worker".
+func benchManagedPreflight(p benchPreflight) (func(), error) {
+	if p.NodeDirOverride != "" {
+		return nil, fmt.Errorf("managed mode does not support --node-dir/CITADEL_NODE_DIR (%q): it finds engines by their fixed ports, which that override does not isolate from another node on this host; run without it, or use --base-url", p.NodeDirOverride)
+	}
+	if p.Isolation {
+		return nil, errors.New("CITADEL_RESOURCE_ISOLATION is set: starting an engine could then durably evict other services, which the harness would not restore; unset it for this run, or use --base-url")
+	}
+	if p.Manifest != nil {
+		pinned := map[string]bool{}
+		for _, n := range p.Manifest.PinnedServices {
+			pinned[n] = true
+		}
+		for _, s := range p.Specs {
+			if pinned[s.Engine] {
+				return nil, fmt.Errorf("%s is in pinned_services: the benchmark must stop it to measure it, so it refuses; unpin it for the run, or use --base-url against an engine you start yourself", s.Engine)
+			}
+		}
+	}
+	lock, err := worklock.Acquire(p.StateDir, Version, p.Logf)
+	if err != nil {
+		var running *worklock.ErrAlreadyRunning
+		if errors.As(err, &running) {
+			return nil, fmt.Errorf("a citadel worker is running on this node (%s): it would send jobs to the engine being measured, swap engines and rewrite the manifest while the benchmark stops and restores them; stop the worker first, or use --base-url", running.Error())
+		}
+		return nil, fmt.Errorf("cannot tell whether a citadel worker is running (worker lock check failed: %w); refusing, because a live worker would contaminate the measurements and race on the manifest", err)
+	}
+	return lock.Release, nil
 }

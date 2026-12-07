@@ -145,9 +145,10 @@ func loadPage(dir, imageName, gtName string) (*Page, error) {
 	return p, nil
 }
 
-// readRegular reads a regular file of at most limit bytes, refusing a symlink
-// (the directory listing already did, this is the race-free check on the open
-// file) and reading no more than limit+1 bytes.
+// readRegular reads a regular file of at most limit bytes and reads no more than
+// limit+1 bytes. Symlinks are refused by LoadPageSet's directory listing (a
+// link is not a regular entry), not here: os.Open follows a link swapped in
+// after that listing, which a local operator command accepts.
 func readRegular(path string, limit int64) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {

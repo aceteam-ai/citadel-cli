@@ -658,3 +658,42 @@ func TestLoopbackBackendRefusesRedirects(t *testing.T) {
 		t.Error("the redirect target must not be called")
 	}
 }
+
+// TestLoopbackBackendClientIsTheGuardedClient pins the client LoopbackBackend
+// builds: no proxy, loopback-only dials (checked at connect time), no redirects.
+// A plain http.Client in its place would use HTTP_PROXY and dial anywhere.
+func TestLoopbackBackendClientIsTheGuardedClient(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:9")
+	t.Setenv("http_proxy", "http://127.0.0.1:9")
+	for _, name := range NodeEngines() {
+		b, err := LoopbackBackend(name, "", "http://127.0.0.1:41999")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c *http.Client
+		switch a := b.(type) {
+		case *UnlimitedOCR:
+			c = a.client
+		case *GraniteDocling:
+			c = a.client
+		default:
+			t.Fatalf("%s: unexpected adapter %T", name, b)
+		}
+		tr, ok := c.Transport.(*http.Transport)
+		if !ok || tr.Proxy != nil {
+			t.Errorf("%s: transport must be an http.Transport with no proxy, got %T", name, c.Transport)
+			continue
+		}
+		if c.CheckRedirect == nil {
+			t.Errorf("%s: redirects must be refused", name)
+		}
+		// A dial to a non-loopback address is refused before any connection.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://192.0.2.1:80/", nil)
+		_, err = c.Do(req)
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), errNotLoopback.Error()) {
+			t.Errorf("%s: a non-loopback dial must be refused, got %v", name, err)
+		}
+	}
+}

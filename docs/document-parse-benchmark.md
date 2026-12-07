@@ -76,8 +76,24 @@ Consequences to know before running it on a node that is serving work:
   directory, so the node still counts a newly benchmarked parser as installed
   (and advertises it); remove the manifest entry and file by hand if that is not
   wanted.
-- `--node-dir` as a flag is refused here, for the reason given by every command
-  that drives the service handler directly. Set `CITADEL_NODE_DIR` instead.
+- The harness takes the node's worker lock for the whole run and refuses to start
+  if a `citadel work` worker holds it, or if the lock state cannot be read (it
+  cannot tell that no worker is running, so it does not assume so). A live worker
+  would send jobs to the engine being measured, swap engines while the harness
+  stops them, and rewrite the manifest while the harness restores it. Stop the
+  worker first and restart it afterwards. Holding the lock also keeps a worker
+  from starting mid-run. `--base-url` runs start and stop nothing and take no
+  lock.
+- It refuses when a benchmarked engine is listed in `pinned_services`: measuring
+  an engine means stopping it, so it neither stops a pinned engine nor leaves one
+  running under the measurement. Unpin it for the run, or use `--base-url`.
+- It refuses when `CITADEL_RESOURCE_ISOLATION` is set, because a start could then
+  durably evict other services and the harness does not restore that. Unset it
+  for the run.
+- It refuses under `--node-dir` or `CITADEL_NODE_DIR`. Engines are found by their
+  fixed host ports, which that override does not isolate, so a run against an
+  alternate node directory could mistake another node's engine on the same host
+  for the one it started.
 - Stop other GPU engines first. Granite Docling reserves its configured share of
   the card (`GRANITE_DOCLING_GPU_UTIL`, 0.40 by default), and a start that
   does not fit fails.
