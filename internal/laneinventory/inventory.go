@@ -152,8 +152,13 @@ var opencodeSession = regexp.MustCompile(`^ses_[0-9A-Za-z]{16,40}$`)
 // conversation read from a local transcript: a file for most harnesses, a
 // SQLite database for opencode.
 func TranscriptHarness(harness string) bool {
-	return harness == "claude" || harness == "codex" || harness == "qwen" || harness == "opencode"
+	return harness == "claude" || harness == "codex" || harness == "qwen" || harness == "opencode" || harness == "pi"
 }
+
+// argvOnlyHarness reports whether a harness's session can only be named by its
+// command line: opencode keeps every session in one database and pi holds no
+// session file open between writes, so their descriptors name no session.
+func argvOnlyHarness(harness string) bool { return harness == "opencode" || harness == "pi" }
 
 // NormalizeThreadID returns the canonical form of a harness thread id, or ""
 // when it is not a well formed id for that harness. UUID harnesses fold to
@@ -195,14 +200,25 @@ func Detect(argv []string) (string, string) {
 		if strings.Contains(filepath.ToSlash(argv[index]), "/@qwen-code/qwen-code/") && base == "cli" {
 			base = "qwen"
 		}
+		// pi's package launcher is dist/bundle/cli.js. Only that script of that
+		// package is the harness.
+		// A node script that merely shares the name is not the harness.
+		if strings.Contains(filepath.ToSlash(argv[index]), "/@earendil-works/pi-coding-agent/") && base == "cli" {
+			base = "pi"
+		} else if base == "pi" {
+			base = "other"
+		}
 		// The npm package's launcher is a node script named opencode. Any
 		// other node script that happens to share the name is not the harness.
 		if base == "opencode" && !strings.Contains(filepath.ToSlash(argv[index]), "/opencode-ai/") {
 			base = "other"
 		}
 	}
-	if base != "codex" && base != "claude" && base != "qwen" && base != "opencode" && base != "ace" {
+	if base != "codex" && base != "claude" && base != "qwen" && base != "opencode" && base != "pi" && base != "ace" {
 		return "other", ""
+	}
+	if base == "pi" {
+		return base, piThread(argv[index+1:])
 	}
 	thread := ""
 	forked := false
@@ -283,6 +299,109 @@ func Detect(argv []string) (string, string) {
 	return base, thread
 }
 
+// piSession is a pi session id as pi's own default generator writes it: a
+// lowercase UUID. A custom id (--session-id accepts any alphanumeric name) is
+// not bound, and neither is an id prefix, which pi also accepts.
+var piSession = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// piValueOptions are the pi options that take the next argument as their value
+// (src/cli/args.ts). The next argument is skipped, so a value that happens to
+// read like an option, such as the text after --system-prompt, is never taken
+// for one.
+var piValueOptions = map[string]bool{
+	"--provider": true, "--model": true, "--api-key": true, "--system-prompt": true,
+	"--append-system-prompt": true, "--name": true, "-n": true, "--models": true,
+	"--tools": true, "-t": true, "--exclude-tools": true, "-xt": true, "--thinking": true,
+	"--export": true, "--extension": true, "-e": true, "--skill": true,
+	"--prompt-template": true, "--theme": true, "--use-theme": true, "--mode": true,
+	"--tui-mode": true, "--agent-dir": true,
+}
+
+// piThread returns the session pi was started on, from its arguments, or "".
+// pi's parser takes an option value only as the next argument (there is no
+// "--session=<id>" form: it is an unknown extension flag), ends options at
+// "--", and lets the last --session or --session-id win. The id is bound only
+// when it is a full lowercase UUID and nothing in the line makes it a parent or
+// moves the store:
+//
+//   - --fork continues into a NEW session, so the id is the parent;
+//   - --continue and --resume name no session, and --no-session keeps none;
+//   - --session and --session-id together, or either with --continue or
+//     --resume, is an error in pi;
+//   - --agent-dir and --session-dir read another store than the one the
+//     reader opens.
+//
+// A --session id that exists only under another working directory is offered
+// as a fork at a prompt, and a session can be switched inside the program
+// (/resume, /new, /fork). Neither is visible here, so a bound id can name the
+// parent of the live session.
+func piThread(args []string) string {
+	var session, sessionID string
+	var haveSession, haveSessionID, refuse bool
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			i = len(args)
+		case arg == "--session":
+			haveSession = true
+			session = ""
+			if i+1 < len(args) {
+				i++
+				session = args[i]
+			}
+		case arg == "--session-id":
+			haveSessionID = true
+			sessionID = ""
+			if i+1 < len(args) {
+				i++
+				sessionID = args[i]
+			}
+		case arg == "--fork" || arg == "--session-dir" || arg == "--no-session" ||
+			arg == "--continue" || arg == "-c" || arg == "--resume" || arg == "-r":
+			refuse = true
+			if (arg == "--fork" || arg == "--session-dir") && i+1 < len(args) {
+				i++
+			}
+		case arg == "--print" || arg == "-p":
+			// An optional message follows unless it looks like an option.
+			if i+1 < len(args) {
+				next := args[i+1]
+				if !strings.HasPrefix(next, "@") && (!strings.HasPrefix(next, "-") || strings.HasPrefix(next, "---")) {
+					i++
+				}
+			}
+		case arg == "--list-models":
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !strings.HasPrefix(args[i+1], "@") {
+				i++
+			}
+		case piValueOptions[arg]:
+			if arg == "--agent-dir" {
+				refuse = true
+			}
+			if i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(arg, "--") && !strings.Contains(arg, "="):
+			// An unknown option (possibly an extension's) takes the next
+			// argument unless that looks like an option or a file.
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !strings.HasPrefix(args[i+1], "@") {
+				i++
+			}
+		}
+	}
+	if refuse || (haveSession && haveSessionID) {
+		return ""
+	}
+	if haveSession && piSession.MatchString(session) {
+		return session
+	}
+	if haveSessionID && piSession.MatchString(sessionID) {
+		return sessionID
+	}
+	return ""
+}
+
 // qwenOptionName returns a long option name in kebab case, the spelling Qwen
 // Code's argument parser also accepts in camelCase (--forkSession). Anything
 // that is not a long option is returned unchanged.
@@ -304,10 +423,10 @@ func qwenOptionName(arg string) string {
 func argvSecrets(argv []string) []string {
 	var result []string
 	for i, arg := range argv {
-		if key, value, ok := strings.Cut(arg, "="); ok && redact.IsSensitiveName(key) && key != "--session-id" && !opencodeSessionArg(key, value) && value != "" {
+		if key, value, ok := strings.Cut(arg, "="); ok && redact.IsSensitiveName(key) && key != "--session-id" && !sessionIDArg(key, value) && value != "" {
 			result = append(result, value)
 		}
-		if strings.HasPrefix(arg, "-") && redact.IsSensitiveName(arg) && arg != "--session-id" && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") && !opencodeSessionArg(arg, argv[i+1]) {
+		if strings.HasPrefix(arg, "-") && redact.IsSensitiveName(arg) && arg != "--session-id" && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") && !sessionIDArg(arg, argv[i+1]) {
 			result = append(result, argv[i+1])
 		}
 	}
@@ -320,6 +439,13 @@ func argvSecrets(argv []string) []string {
 // --session is still scrubbed.
 func opencodeSessionArg(option, value string) bool {
 	return (option == "--session" || option == "-s") && opencodeSession.MatchString(value)
+}
+
+// sessionIDArg reports whether an option and value are a session flag holding
+// an exact session id: opencode's, or pi's --session with a lowercase UUID.
+// Such a value is an identifier the inventory reports, not a credential.
+func sessionIDArg(option, value string) bool {
+	return opencodeSessionArg(option, value) || (option == "--session" && piSession.MatchString(value))
 }
 
 func clean(text string, secrets []string) string {
@@ -501,9 +627,10 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 			// session too, even when the first named its session on argv, so a
 			// job bound to the nested process is not handed the outer one.
 			nested := pid != rootHarness && pidThreads[pid] == ""
-			// opencode holds one database for every session, so its descriptors
-			// name no session: only argv does.
-			if d.ThreadID != nil && (p.ThreadID == "" || nested) && harnessTree[pid] && supported && p.Harness != "opencode" {
+			// opencode holds one database for every session and pi keeps no
+			// session file open, so their descriptors name no session: only
+			// argv does.
+			if d.ThreadID != nil && (p.ThreadID == "" || nested) && harnessTree[pid] && supported && !argvOnlyHarness(p.Harness) {
 				fdProcesses++
 				if fdProcesses > maxThreadProcesses {
 					fdFailed = true
@@ -670,7 +797,7 @@ func Encode(r Report) ([]byte, error) {
 		p.Command = clean(p.Command, nil)
 		p.Cwd = clean(p.Cwd, nil)
 		p.DeclaredSession = clean(p.DeclaredSession, nil)
-		if p.Harness != "codex" && p.Harness != "claude" && p.Harness != "qwen" && p.Harness != "opencode" && p.Harness != "ace" {
+		if p.Harness != "codex" && p.Harness != "claude" && p.Harness != "qwen" && p.Harness != "opencode" && p.Harness != "pi" && p.Harness != "ace" {
 			p.Harness = "other"
 		}
 		if NormalizeThreadID(p.Harness, p.ThreadID) == "" {

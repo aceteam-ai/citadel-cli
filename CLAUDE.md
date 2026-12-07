@@ -1282,8 +1282,21 @@ vocabulary does not name `qwen` yet. `ReadScreen` has no live Qwen fixtures:
 only that unrecognized screens refuse and type nothing is pinned, and send
 acceptance against a live Qwen Code is pending; see `docs/lane-binding.md`.
 
+`laneinventory.piThread` owns which pi session a lane is bound to: only a full
+lowercase UUID given as the separate argument after `--session` or `--session-id`,
+and nothing for `--fork`, `--continue`, `--resume`, `--no-session`, `--session-dir`,
+`--agent-dir`, an id prefix, a path or a custom id. `sessiontranscript.piCandidates`
+finds the file by exact name (`<timestamp>_<id>.jsonl`) under the one allowed
+sessions directory, in bounded name listings, and `piAdapter` maps schema version 3.
+pi sets its own process title, which on Linux under Node can leave
+`/proc/<pid>/cmdline` as just `pi`, so a live pi lane may have a harness and no
+session; `laneop.harnessExecutables` does not list pi, so a remote
+`SESSION_TRANSCRIPT_READ` cannot bind a pi lane yet. Source verification and
+these limits: `docs/pi-session-store.md`. Nothing here was verified against a
+live pi run.
+
 `worker.SessionTranscriptReadHandler` owns `SESSION_TRANSCRIPT_READ`: a bounded
-page of a bound lane's Claude Code, Codex, Qwen Code or opencode conversation (`sessiontranscript.qwenAdapter`, `sessiontranscript.opencodeAdapter`, `docs/session-transcript-reader.md`). It takes the same exact
+page of a bound lane's Claude Code, Codex, Qwen Code, opencode or pi conversation (`sessiontranscript.qwenAdapter`, `sessiontranscript.opencodeAdapter`, `sessiontranscript.piAdapter`, `docs/session-transcript-reader.md`). It takes the same exact
 per-node stream, payload node id, live shell permission with passcode and
 `laneop.Service.VerifyBound` fence (before and after the read) as `LANE_OPERATION`
 capture. The harness and session id come from `cmd.newTranscriptResolver`'s
