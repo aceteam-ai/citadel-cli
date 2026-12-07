@@ -906,14 +906,21 @@ func shortImageID(id string) string {
 }
 
 // containerRunning reports whether a container (by name or ID) is in the running
-// state.
+// state. The inspect call is bounded so a hung Docker daemon cannot freeze the
+// integration monitor (or any other caller) indefinitely.
 func containerRunning(nameOrID string) bool {
-	out, err := catalog.SelectContainerRuntime().EngineCommand("inspect", "--format", "{{.State.Status}}", nameOrID).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), containerInspectTimeout)
+	defer cancel()
+	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format", "{{.State.Status}}", nameOrID).Output()
 	if err != nil {
 		return false
 	}
 	return strings.TrimSpace(string(out)) == "running"
 }
+
+// containerInspectTimeout bounds the `container inspect` probe. It is a variable
+// so tests can shorten it.
+var containerInspectTimeout = 10 * time.Second
 
 // portFromEnv extracts the configured bridge port, defaulting to DefaultPort.
 func portFromEnv(env map[string]string) int {
