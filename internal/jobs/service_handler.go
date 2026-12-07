@@ -1007,7 +1007,7 @@ func resolveRequiredVRAMBytes(svcName string, payload map[string]string) uint64 
 	if !resourceIsolationEnabled() {
 		return 0
 	}
-	mb := status.EngineVRAMEstimateMB(svcName)
+	mb := status.EngineModelVRAMEstimateMB(svcName, payload["model"])
 	if mb <= 0 {
 		return 0
 	}

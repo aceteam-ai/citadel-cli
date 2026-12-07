@@ -240,7 +240,11 @@ func (c *Collector) applyModelHotswap(st *NodeStatus, reported map[string]struct
 			if s.Footprint != nil && s.Footprint.VRAMBytes > 0 {
 				s.VRAMEstimateMB = int(s.Footprint.VRAMBytes / (1024 * 1024))
 			} else {
-				s.VRAMEstimateMB = engineVRAMEstimateMB[s.Name]
+				served := ""
+				if len(s.Models) > 0 {
+					served = strings.TrimSpace(s.Models[0])
+				}
+				s.VRAMEstimateMB = EngineModelVRAMEstimateMB(s.Name, served)
 			}
 		}
 	}
@@ -356,7 +360,7 @@ func (c *Collector) collectInstalledEngines(reported, claimed map[string]struct{
 			info.SwapBlocked = true
 			info.SwapBlockedReason = "disk_pressure"
 		default:
-			info.VRAMEstimateMB = engineVRAMEstimateMB[name]
+			info.VRAMEstimateMB = EngineModelVRAMEstimateMB(name, model)
 			if imageState == imagePullable {
 				info.ImagePullRequired = true
 			}
