@@ -144,6 +144,29 @@ func TestMeshChatInterruptedCallIsReleasedByTheSweepOnceStale(t *testing.T) {
 	}
 }
 
+// The sweep waits strictly longer than a metered call may run, so a call that is
+// still within its handler deadline is never released as interrupted, even when
+// it started at the edge of that deadline and the sweep runs a little late or
+// early on a skewed clock.
+func TestHeldMeshChatBoundIsAboveTheHandlerDeadline(t *testing.T) {
+	if heldMeshChatBound < gateway.MeshChatHandlerDeadline+time.Minute {
+		t.Fatalf("heldMeshChatBound %v must exceed the handler deadline %v by a margin", heldMeshChatBound, gateway.MeshChatHandlerDeadline)
+	}
+	store := openMeterStore(t)
+	meter := newUsageMeshChatMeter(store, "n")
+	call := meterCall()
+	call.Started = time.Now().Add(-gateway.MeshChatHandlerDeadline) // a call right at its deadline
+	if _, err := meter.Begin(context.Background(), call); err != nil {
+		t.Fatal(err)
+	}
+	if n := sweepHeldMeshChat(store, time.Now(), heldMeshChatBound); n != 0 {
+		t.Fatalf("the sweep released %d reservation(s) for a call still inside its handler deadline", n)
+	}
+	if got, _ := store.QueryUnsynced(10); len(got) != 0 {
+		t.Fatalf("a running call became publishable as interrupted: %+v", got)
+	}
+}
+
 // The running worker keeps sweeping: a call whose Finalize failed does not stay
 // invisible until the next restart. The reservation is fresh when the sweeper
 // starts (so the immediate sweep leaves it alone) and only becomes stale later.

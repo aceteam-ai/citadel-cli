@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/serviceborrow"
@@ -16,13 +17,24 @@ import (
 // fixed identity/error — so a test can assert the gate keyed on the verified
 // mesh RemoteAddr, never a spoofed header.
 type borrowAuthResolver struct {
-	id       *MeshPeerIdentity
-	err      error
+	id  *MeshPeerIdentity
+	err error
+
+	mu       sync.Mutex
 	lastAddr string
 }
 
+// LastAddr returns the address the gate most recently resolved.
+func (r *borrowAuthResolver) LastAddr() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastAddr
+}
+
 func (r *borrowAuthResolver) ResolvePeer(_ context.Context, remoteAddr string) (*MeshPeerIdentity, error) {
+	r.mu.Lock()
 	r.lastAddr = remoteAddr
+	r.mu.Unlock()
 	if r.err != nil {
 		return nil, r.err
 	}
@@ -200,8 +212,8 @@ func TestBorrow_Gate_KeysOnRemoteAddrNotHeader(t *testing.T) {
 	req.Header.Set("X-Real-IP", "5.6.7.8")
 	rec := httptest.NewRecorder()
 	gw.mux.ServeHTTP(rec, req)
-	if rr.lastAddr != "100.64.0.9:1234" {
-		t.Fatalf("gate resolved addr %q, want the verified RemoteAddr (spoofed header must be ignored)", rr.lastAddr)
+	if rr.LastAddr() != "100.64.0.9:1234" {
+		t.Fatalf("gate resolved addr %q, want the verified RemoteAddr (spoofed header must be ignored)", rr.LastAddr())
 	}
 }
 

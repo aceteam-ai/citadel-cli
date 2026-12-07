@@ -140,7 +140,7 @@ func ServeLoopback(ctx context.Context, cfg LoopbackConfig) error {
 		cfg.Ready(ln.Addr())
 	}
 	srv := &http.Server{
-		Handler:           cfg.Handler,
+		Handler:           newLimitHandler(cfg.Handler, cfg.MaxInFlight, cfg.BodyReadTimeout),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		// No WriteTimeout: a model stream can run for minutes.

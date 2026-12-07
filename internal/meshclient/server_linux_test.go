@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -305,5 +307,163 @@ func TestServeAdjustsADedicatedSocketDirectory(t *testing.T) {
 	}
 	if got := modeOf(t, dir); got != 0o711 {
 		t.Errorf("dedicated dir for another user: %o", got)
+	}
+}
+
+// makeStaleSocket leaves a socket file at path with no listener, as a crashed
+// process would, and returns its inode.
+func makeStaleSocket(t *testing.T, path string) uint64 {
+	t.Helper()
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.SetUnlinkOnClose(false)
+	_ = ln.Close()
+	st, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Sys().(*syscall.Stat_t).Ino
+}
+
+// The directory is verified once and every later step goes through that
+// verified handle. Replacing the directory with a link between the check and the
+// calls must not make the stale-socket removal, the bind or the chmod touch the
+// link's target.
+func TestServeStaysInTheVerifiedDirectoryWhenItIsSwappedForASymlink(t *testing.T) {
+	own := uint32(os.Getuid())
+	base := shortDir(t)
+	sockDir := filepath.Join(base, "sock")
+	moved := filepath.Join(base, "moved")
+	evil := filepath.Join(base, "evil")
+	if err := os.Mkdir(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(evil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	makeStaleSocket(t, filepath.Join(sockDir, "client.sock"))
+	evilIno := makeStaleSocket(t, filepath.Join(evil, "client.sock"))
+	if err := os.Chmod(filepath.Join(evil, "client.sock"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	afterDirCheck = func() {
+		if err := os.Rename(sockDir, moved); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(evil, sockDir); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { afterDirCheck = nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, Config{Path: filepath.Join(sockDir, "client.sock"), AllowedUIDs: []uint32{own}, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "served") })})
+	}()
+
+	// The socket appears in the directory that was verified, owner-only.
+	movedSock := filepath.Join(moved, "client.sock")
+	deadline := time.Now().Add(3 * time.Second)
+	var served string
+	var err error
+	for time.Now().Before(deadline) {
+		if st, e := os.Lstat(movedSock); e == nil && st.Mode()&os.ModeSocket != 0 && st.Mode().Perm() == 0o600 {
+			if served, err = get(movedSock); err == nil {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil || served != "served" {
+		t.Fatalf("not served from the verified directory: %q %v", served, err)
+	}
+
+	// The link's target was not touched: same socket, same mode.
+	st, err := os.Lstat(filepath.Join(evil, "client.sock"))
+	if err != nil {
+		t.Fatalf("the swapped-in directory's socket was removed: %v", err)
+	}
+	if st.Sys().(*syscall.Stat_t).Ino != evilIno || st.Mode().Perm() != 0o644 {
+		t.Errorf("the swapped-in directory's socket was replaced or re-moded (mode %o)", st.Mode().Perm())
+	}
+
+	// Cleanup on exit also stays in the verified directory.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not stop")
+	}
+	if _, err := os.Lstat(movedSock); !os.IsNotExist(err) {
+		t.Errorf("socket left behind in the verified directory: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(evil, "client.sock")); err != nil {
+		t.Errorf("cleanup removed the swapped-in directory's socket: %v", err)
+	}
+}
+
+// A parent another user could write to (group or other) is refused: they could
+// swap the socket for a link between the checks and the calls.
+func TestServeRefusesAGroupOrOtherWritableParent(t *testing.T) {
+	own := []uint32{uint32(os.Getuid())}
+	for _, mode := range []os.FileMode{0o770, 0o707, 0o722, 0o777} {
+		dir := shortDir(t)
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		err := Serve(context.Background(), Config{Path: filepath.Join(dir, "c.sock"), AllowedUIDs: own, Handler: http.NotFoundHandler()})
+		if !errors.Is(err, ErrSocketUnsafe) {
+			t.Errorf("parent mode %o: %v", mode, err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(dir, "c.sock")); !os.IsNotExist(statErr) {
+			t.Errorf("parent mode %o: a socket was created anyway", mode)
+		}
+	}
+}
+
+// The socket has its own in-flight cap.
+func TestServeLimitsInFlightRequestsOnTheSocketItself(t *testing.T) {
+	hold := make(chan struct{})
+	entered := make(chan struct{}, 2)
+	path := filepath.Join(shortDir(t), "sock", "client.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, Config{Path: path, AllowedUIDs: []uint32{uint32(os.Getuid())}, MaxInFlight: 1, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			entered <- struct{}{}
+			<-hold
+		})})
+	}()
+	t.Cleanup(func() { close(hold); cancel(); <-done })
+	c := NewHTTPClient(path)
+	c.Timeout = 5 * time.Second
+	// Retry the first request until the server is up and the handler holds the slot.
+	go func() {
+		for i := 0; i < 100; i++ {
+			resp, e := c.Post(BaseURL+"/v1/chat/completions", "application/json", strings.NewReader("{}"))
+			if e == nil {
+				resp.Body.Close()
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first request never reached the handler")
+	}
+	resp, err := c.Post(BaseURL+"/v1/chat/completions", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second request on a full socket = %d, want 429", resp.StatusCode)
 	}
 }

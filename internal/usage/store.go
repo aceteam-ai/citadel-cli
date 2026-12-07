@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -139,10 +140,14 @@ func OpenStore(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	// Fail now if the file cannot be opened or WAL cannot be enabled.
-	var mode string
-	if err := db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+	mode, err := readJournalMode(db)
+	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("enable WAL: %w", err)
+	}
+	if err := checkJournalMode(mode); err != nil {
+		db.Close()
+		return nil, err
 	}
 
 	// Create the table at the current version (no-op if it already exists), then
@@ -157,6 +162,51 @@ func OpenStore(dbPath string) (*Store, error) {
 	}
 
 	return &Store{db: db}, nil
+}
+
+// readJournalMode reads the journal mode, which also opens the first connection
+// and so applies the DSN's WAL request. Switching a database from the rollback
+// journal to WAL needs a moment of exclusive access, and SQLite can answer a
+// second process doing the same with "database is locked" without waiting, so a
+// start that races another one retries a few times.
+func readJournalMode(db *sql.DB) (string, error) {
+	var (
+		mode string
+		err  error
+	)
+	for attempt := 0; attempt < 5; attempt++ {
+		if err = db.QueryRow("PRAGMA journal_mode").Scan(&mode); err == nil {
+			return mode, nil
+		}
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "locked") && !strings.Contains(msg, "busy") {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+	}
+	return "", err
+}
+
+// checkJournalMode refuses a database that did not come back in WAL mode. The
+// pragma in the DSN is a request, not a guarantee (a read-only or networked
+// filesystem answers with another mode), and the single-writer-per-process plus
+// cross-process busy_timeout design above assumes WAL.
+func checkJournalMode(mode string) error {
+	if !strings.EqualFold(mode, "wal") {
+		return fmt.Errorf("enable WAL: usage database is in %q journal mode, not wal", mode)
+	}
+	return nil
+}
+
+// afterColumnCheck is a test seam: it runs after migrateSchema has read the
+// existing columns and before it adds any, the window in which a second process
+// can add the same column.
+var afterColumnCheck func()
+
+// isDuplicateColumn reports the error SQLite returns for an ADD COLUMN of a
+// column another opener has already added.
+func isDuplicateColumn(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate column name")
 }
 
 // migrateSchema brings an existing job_usage table up to schemaVersion. It is
@@ -180,6 +230,9 @@ func migrateSchema(db *sql.DB) error {
 	// Each added column is check-then-ADD against table_info (SQLite errors on a
 	// duplicate ADD COLUMN and older SQLite lacks ADD COLUMN IF NOT EXISTS), so a
 	// v1->v5 / v2->v5 / v3->v5 upgrade applies only the columns actually missing.
+	if afterColumnCheck != nil {
+		afterColumnCheck()
+	}
 	var toAdd []struct{ name, ddl string }
 	toAdd = append(toAdd, v2Columns...)
 	toAdd = append(toAdd, v3Columns...)
@@ -189,7 +242,11 @@ func migrateSchema(db *sql.DB) error {
 		if _, ok := existing[col.name]; ok {
 			continue
 		}
-		if _, err := db.Exec(col.ddl); err != nil {
+		// `citadel work` and `citadel serve` can open an old database at the same
+		// time. The column check above is not atomic with the ADD, so a racing
+		// opener that got there first is not a failure: the column exists, which
+		// is what this step wanted.
+		if _, err := db.Exec(col.ddl); err != nil && !isDuplicateColumn(err) {
 			return fmt.Errorf("add column %s: %w", col.name, err)
 		}
 	}

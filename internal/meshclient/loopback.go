@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"syscall"
+	"time"
 )
 
 // LoopbackConfig configures ServeLoopback: one per-lane HTTP endpoint on
@@ -21,6 +22,11 @@ type LoopbackConfig struct {
 	Table SocketTable
 	// Handler is normally NewPinnedHandler around the shared forwarding Handler.
 	Handler http.Handler
+	// MaxInFlight is this lane's own concurrent-request cap (default
+	// DefaultMaxInFlight) and BodyReadTimeout how long a client may take to send
+	// its body (default DefaultBodyReadTimeout).
+	MaxInFlight     int
+	BodyReadTimeout time.Duration
 	// Logf receives lifecycle events and refusal counts, never request content.
 	Logf func(format string, args ...any)
 	// Ready, when set, is called with the bound address once listening on every
