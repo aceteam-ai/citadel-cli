@@ -1323,7 +1323,13 @@ store and forwarder, #2207; the production `UnwiredGateway` fails closed as a
 credential outcome), `lanerun.EgressLock` (#2208; told the harness uid) and
 `lanerun.IdentityCheck` (#2207); a private repo profile refuses without a proven
 lock and a wired identity check. The worktree cap covers the whole per-run
-directory. Memory and process-count caps are not in the schema until they can be
+directory. `lanerun.SweepStaleRuns` (#2246) runs before each run directory is
+created: it removes a `lane-run-*` directory only when this user owns it, it
+carries a `owner` marker (pid and kernel start time, written with the directory),
+and that process is gone (no such pid, a reused pid, or a zombie), and it never
+signals anything; the report goes to the operator through `Deps.ReportSweep` and
+never into a record. A directory without a marker, or a `lane-diff-*` directory,
+is not swept. Memory and process-count caps are not in the schema until they can be
 enforced. See `docs/lane-run.md`.
 
 `meetingcapacity.Capacity` owns the inactive #1505 meeting-intake custody

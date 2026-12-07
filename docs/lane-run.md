@@ -314,7 +314,15 @@ login or network call) against version 1.5.25 on Linux:
    (`gateway_wire_unsupported` for anything but `supported`), approval mode,
    task, egress lock for a private repo, identity check, harness executable.
 2. A per-run directory (home, harness config dir, tmp, checkout) is created and
-   is removed on every exit path. A config dir is never reused.
+   is removed on every exit path. A config dir is never reused. Before this
+   directory is made, a startup sweep removes per-run directories that a killed
+   runner left behind: only a `lane-run-*` directory owned by this user whose
+   owner marker names a process that is gone (no such pid, a reused pid with a
+   different start time, or a zombie) is removed, and the sweep never signals a
+   process. A directory without a well-formed marker is left alone; the removed
+   paths are reported to the operator. A `lane-diff-*` directory a kill
+   interrupted is not swept (it carries no owner marker); #2207's separate uid
+   and #2243's cgroup are where that cleanup belongs.
 3. The gateway session opens (credential outcome on failure) and its model list
    must contain the pinned model (`model_unavailable` before any harness cost).
 4. The checkout is built from a bundle at the base commit with history up to the

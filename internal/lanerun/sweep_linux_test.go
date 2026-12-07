@@ -1,0 +1,190 @@
+//go:build linux
+
+package lanerun
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"testing"
+)
+
+// deadOwner names a process that has already exited and been reaped, so there is
+// no process table entry for its pid. The start time is deliberately arbitrary:
+// the pid is what is gone, and no reader may trust it on its own anyway.
+func deadOwner(t *testing.T) runOwner {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		skipOrFail(t, "sh is not installed")
+	}
+	pid := cmd.Process.Pid
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper process: %v", err)
+	}
+	if _, err := os.Stat(procDir + "/" + strconv.Itoa(pid)); err == nil {
+		t.Skip("the helper pid was reused before the fixture was built")
+	}
+	return runOwner{PID: pid, Start: "1"}
+}
+
+func liveOwner(t *testing.T) runOwner {
+	t.Helper()
+	o, err := currentProcessOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+// makeRunDir builds the directory os.MkdirTemp makes for a run, with the owner
+// marker writeRunOwner would have written. With marker false it is a run
+// directory no runner of this version created.
+func makeRunDir(t *testing.T, root string, o runOwner, marker bool) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(root, runDirPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if marker {
+		body := []byte(fmt.Sprintf("pid %d\nstart %s\n", o.PID, o.Start))
+		if err := writeRootedFile(dir, runOwnerFile, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func containsPath(paths []string, want string) bool {
+	for _, p := range paths {
+		if p == want {
+			return true
+		}
+	}
+	return false
+}
+
+func mustExist(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("%s was removed: %v", path, err)
+	}
+}
+
+func mustNotExist(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s was not removed: %v", path, err)
+	}
+}
+
+func TestSweepRemovesADeadOwnersRunDirectoryAndKeepsALiveOnes(t *testing.T) {
+	work := t.TempDir()
+	dead := makeRunDir(t, work, deadOwner(t), true)
+	live := makeRunDir(t, work, liveOwner(t), true)
+
+	rep, err := SweepStaleRuns(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsPath(rep.Removed, dead) || len(rep.Removed) != 1 {
+		t.Fatalf("removed %v, want only %s", rep.Removed, dead)
+	}
+	mustNotExist(t, dead)
+	mustExist(t, live)
+	if len(rep.Failed) != 0 {
+		t.Fatalf("failed %v", rep.Failed)
+	}
+	if line := rep.String(); line == "" {
+		t.Fatal("the sweep removed a directory but reported nothing")
+	}
+
+	// A second sweep has nothing left to do and keeps the live directory.
+	if rep, err := SweepStaleRuns(work); err != nil || len(rep.Removed) != 0 {
+		t.Fatalf("second sweep removed %v err %v", rep.Removed, err)
+	}
+	mustExist(t, live)
+}
+
+func TestSweepTreatsAReusedPIDAsGoneAndNeverSignalsIt(t *testing.T) {
+	work := t.TempDir()
+	owner := liveOwner(t)
+	// The same pid with another start time is another process: the runner that
+	// wrote the marker is gone, and the live process must not be touched.
+	owner.Start += "0"
+	dir := makeRunDir(t, work, owner, true)
+
+	rep, err := SweepStaleRuns(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsPath(rep.Removed, dir) {
+		t.Fatalf("removed %v, want %s", rep.Removed, dir)
+	}
+	mustNotExist(t, dir)
+	// The sweep never signals anything; the live process is still here.
+	if _, err := os.Stat(procDir + "/self/stat"); err != nil {
+		t.Fatalf("the sweep killed its own process: %v", err)
+	}
+}
+
+func TestSweepTouchesNothingOutsideTheWorkRoot(t *testing.T) {
+	dead := deadOwner(t)
+	outside := t.TempDir()
+	outsideRun := makeRunDir(t, outside, dead, true)
+
+	work := t.TempDir()
+	// A link with a run directory's name must not lead the sweep out of the root.
+	link := filepath.Join(work, runDirPrefix+"link")
+	if err := os.Symlink(outsideRun, link); err != nil {
+		t.Fatal(err)
+	}
+	// A directory with no marker is not provably this user's runner's work.
+	unmarked := makeRunDir(t, work, dead, false)
+	// Neither a marker under another name nor a plain file is a run directory.
+	other := filepath.Join(work, "not-a-run")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRootedFile(other, runOwnerFile, []byte(fmt.Sprintf("pid %d\nstart %s\n", dead.PID, dead.Start))); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(work, runDirPrefix+"file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := SweepStaleRuns(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Removed) != 0 {
+		t.Fatalf("removed %v, want nothing in the work root", rep.Removed)
+	}
+	mustExist(t, outsideRun)
+	mustExist(t, link)
+	mustExist(t, unmarked)
+	mustExist(t, other)
+	mustExist(t, file)
+}
+
+func TestRunSweepsAStaleRunDirectoryBeforeStarting(t *testing.T) {
+	f := newFixture(t)
+	stale := makeRunDir(t, f.work, deadOwner(t), true)
+	var swept SweepReport
+	f.deps.ReportSweep = func(rep SweepReport) { swept = rep }
+	f.harness(successBody)
+
+	res := f.mustRun()
+	if res.Record.Outcome != OutcomeSuccess {
+		t.Fatalf("outcome %s", res.Record.Outcome)
+	}
+	if !containsPath(swept.Removed, stale) {
+		t.Fatalf("reported removals %v, want %s", swept.Removed, stale)
+	}
+	mustNotExist(t, stale)
+	f.workRootEmpty()
+}

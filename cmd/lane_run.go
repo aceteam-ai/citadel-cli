@@ -112,6 +112,12 @@ recorded as gate_refused and marked unpublishable.`,
 			defer stop()
 			res, err := d.run(ctx, lanerun.Deps{
 				Registry: reg, Gateway: d.gateway, Egress: d.egress, Identity: d.identity, OutboxRoot: root,
+				ReportSweep: func(rep lanerun.SweepReport) {
+					// Diagnostics for the operator; the JSON record on stdout stays clean.
+					if line := rep.String(); line != "" {
+						_, _ = fmt.Fprintln(cmd.ErrOrStderr(), line)
+					}
+				},
 			}, profile, lanerun.Task{Text: text, Bundle: bundle, Base: base, CurrentHead: currentHead})
 			if res != nil {
 				if werr := writeLaneRunSummary(cmd.OutOrStdout(), res, asJSON); werr != nil {
