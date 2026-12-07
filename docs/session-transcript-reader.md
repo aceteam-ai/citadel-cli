@@ -82,6 +82,10 @@ Result: `turns`, `next_cursor`, `newer_cursor`, `start_reached`, `more`,
 (`transcript_unavailable`, `cursor_invalid`), never a partial body: a partial
 page always carries `truncated`, `bounded` or `degraded`.
 
+Durable HTTP delivery (inactive) never admits this type
+(`APISource.adoptDelivery`): that protocol commits the terminal result to the
+proxy before it is published, which would store the conversation server-side.
+
 Privacy. The answer is the job's terminal event only. The node stores no copy of
 it (`retainsTerminalResult` is false for this type), logs none of it, and the usage
 record carries no body. The one audit line holds the job id, lane, byte count and
@@ -98,8 +102,14 @@ window on a first page, and runs on the default watchdog tier.
 The session comes from the pane's own observed harness: the resolver
 (`cmd.newTranscriptResolver`) requires the job's bound `harness_pid` to be one of
 the processes the inventory observed that session from (`Pane.HarnessPIDs`). A
-job bound to a second harness in the same pane gets `session_not_bound`, not the
-first one's conversation.
+job bound to a sibling harness, or to a harness of another kind nested inside the
+first, gets `session_not_bound`, not the first one's conversation. For a nested
+harness of the same kind, the resolver serves the session that exact process was
+observed holding (`Pane.PIDThreads`, from its own argv or open files). A process
+that names no session of its own, such as a launcher child, gets the pane's
+session only while every session observed in the pane is that one; with two
+different sessions it is ambiguous and refused. A nested process that names no
+session and shares a pane with exactly one session is still served that session.
 
 ## Lane inventory index
 

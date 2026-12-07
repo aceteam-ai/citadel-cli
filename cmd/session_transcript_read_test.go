@@ -98,10 +98,52 @@ func TestTranscriptResolverFindsOnlyTheObservedPane(t *testing.T) {
 }
 
 func TestNativeLaneInventoryCarriesTheTranscriptSeam(t *testing.T) {
-	if newNativeLaneInventory(t.TempDir()).Deps.Transcript == nil {
+	if newNativeLaneInventory(t.TempDir(), openNativeTranscript, nil).Deps.Transcript == nil {
 		t.Fatal("the lane inventory has no transcript summary")
 	}
 	if collector := laneinventory.NewNative(t.TempDir()); collector.Deps.Transcript != nil {
 		t.Fatal("the bare native collector reads transcripts")
+	}
+}
+
+func TestTranscriptResolverServesTheExactBoundProcess(t *testing.T) {
+	const outer = "11111111-2222-4333-8444-555555555555"
+	const inner = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	const other = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	ctx := context.Background()
+	resolveFor := func(p laneinventory.Pane, harnessPID string) (string, error) {
+		p.PanePID, p.ServerPID, p.Harness = 100, 9, "claude"
+		resolve := newTranscriptResolver(func(context.Context) (laneinventory.Report, error) {
+			return laneinventory.Report{Panes: []laneinventory.Pane{p}}, nil
+		})
+		_, id, err := resolve(ctx, "100", "9", harnessPID)
+		return id, err
+	}
+	// A harness started inside another's terminal gets its own session, and the
+	// outer one still gets its own.
+	nested := laneinventory.Pane{ThreadID: outer, HarnessPIDs: []int32{101, 103}, PIDThreads: map[int32]string{101: outer, 103: inner}}
+	if id, err := resolveFor(nested, "103"); err != nil || id != inner {
+		t.Fatalf("nested process: %s %v", id, err)
+	}
+	if id, err := resolveFor(nested, "101"); err != nil || id != outer {
+		t.Fatalf("outer process: %s %v", id, err)
+	}
+	// A launcher child that names no session of its own gets the pane's session
+	// while only one session was observed there.
+	launcher := laneinventory.Pane{ThreadID: outer, HarnessPIDs: []int32{101, 103}, PIDThreads: map[int32]string{101: outer}}
+	if id, err := resolveFor(launcher, "103"); err != nil || id != outer {
+		t.Fatalf("launcher child: %s %v", id, err)
+	}
+	// Two different sessions in the pane and a process naming neither: refuse.
+	ambiguous := laneinventory.Pane{ThreadID: outer, HarnessPIDs: []int32{101, 103, 104}, PIDThreads: map[int32]string{101: outer, 104: other}}
+	if _, err := resolveFor(ambiguous, "103"); !errors.Is(err, worker.ErrSessionUnbound) {
+		t.Fatalf("ambiguous process was served: %v", err)
+	}
+	// A process outside the observed harness tree (a sibling, or a harness of
+	// another kind nested inside it) is never served.
+	for _, pid := range []string{"102", "105"} {
+		if _, err := resolveFor(nested, pid); !errors.Is(err, worker.ErrSessionUnbound) {
+			t.Fatalf("process %s outside the tree was served: %v", pid, err)
+		}
 	}
 }

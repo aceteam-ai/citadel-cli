@@ -118,6 +118,10 @@ var transcriptCursorPattern = regexp.MustCompile(`^t1\.[0-9]{1,19}\.[ls]\.[0-9a-
 // window.
 const JobReadBudget = 8 << 20
 
+// transcriptResultCap is the largest marshaled result the handler returns. A
+// variable only so a test can lower it to exercise the refusal.
+var transcriptResultCap = sessiontranscript.MaxPageBytes
+
 // indexReserve is the page budget given up so a first page can carry its
 // index entry inside the same 64 KiB result.
 const indexReserve = 2 << 10
@@ -339,7 +343,7 @@ func (h *SessionTranscriptReadHandler) Execute(ctx context.Context, job *Job, _ 
 		out["index"] = index
 	}
 	raw, err := json.Marshal(out)
-	if err != nil || len(raw) > sessiontranscript.MaxPageBytes {
+	if err != nil || len(raw) > transcriptResultCap {
 		return refuse("result_too_large")
 	}
 	// Output crosses the wire through several writers, so hand them plain

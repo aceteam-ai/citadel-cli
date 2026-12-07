@@ -606,13 +606,87 @@ func TestSessionTranscriptReadHostileFileCostIsBounded(t *testing.T) {
 	if limit := int64(JobReadBudget + 4<<20 + 1<<20); src.read > limit {
 		t.Fatalf("one job read %d bytes, limit %d", src.read, limit)
 	}
-	if out["bounded"] != true && out["truncated"] != true && len(turnsOf(out)) == 0 {
-		t.Fatalf("a budget stop is not flagged: %v", out)
+	if len(turnsOf(out)) == 0 || out["truncated"] != true {
+		t.Fatalf("an oversized turn is not returned cut and flagged: %v", out["truncated"])
 	}
 	if size := marshaledSize(t, out); size > sessiontranscript.MaxPageBytes {
 		t.Fatalf("result %d bytes", size)
 	}
 	if time.Since(started) > 10*time.Second {
 		t.Fatal("hostile read took too long")
+	}
+}
+
+// A file with no turns in it makes the read budget, not the page, the thing
+// that ends the read. Lines the adapter ignores cost bytes and return nothing.
+func TestSessionTranscriptReadBudgetEndsAFileOfIgnoredLines(t *testing.T) {
+	ignored := `{"type":"system","uuid":"x","padding":"` + strings.Repeat("a", 1000) + `"}` + "\n"
+	src := &countingSrc{line: []byte(ignored), n: 40 << 10} // about 40 MiB
+	env := newTranscriptEnv(nil)
+	cfg := env.handler().cfg
+	cfg.Open = func(harness, id string) (*sessiontranscript.Reader, func() error, error) {
+		r, err := sessiontranscript.NewReader(harness, id, src)
+		return r, func() error { return nil }, err
+	}
+	h := NewSessionTranscriptReadHandler(cfg)
+	out, reason := execTranscript(t, h, transcriptJob(nil))
+	if reason != "" {
+		t.Fatal(reason)
+	}
+	if limit := int64(JobReadBudget + 4<<20 + 1<<20); src.read > limit || src.read < JobReadBudget {
+		t.Fatalf("one job read %d bytes; the job budget is %d (limit with the summary window %d)", src.read, JobReadBudget, limit)
+	}
+	if out["bounded"] != true || len(turnsOf(out)) != 0 || out["next_cursor"] == "" {
+		t.Fatalf("a budget stop is not flagged bounded with a cursor to continue: bounded=%v cursor=%v", out["bounded"], out["next_cursor"])
+	}
+}
+
+// worstFirstPage is a first page filled to its caps with turns that escape to
+// six bytes a character, and a newest turn whose digest does the same.
+func worstFirstPage(unit int) []byte {
+	var b strings.Builder
+	for i := 0; i < 120; i++ {
+		text := strings.Repeat("<", unit)
+		if i == 119 {
+			text = strings.Repeat("<", 400)
+		}
+		b.WriteString(transcriptLine(i, "assistant", text, "2.1.332"))
+	}
+	return []byte(b.String())
+}
+
+// The first page gives up room for its index. Whatever size the turns are, the
+// whole result stays inside 64 KiB, so a first page always fits.
+func TestSessionTranscriptReadFirstPageWithWorstCaseIndexFits(t *testing.T) {
+	sawIndex := 0
+	for unit := 100; unit <= 300; unit += 3 {
+		env := newTranscriptEnv(worstFirstPage(unit))
+		out, reason := execTranscript(t, env.handler(), transcriptJob(nil))
+		if reason != "" {
+			t.Fatalf("unit %d: %s", unit, reason)
+		}
+		index, ok := out["index"].(map[string]any)
+		if !ok || len(index["digest"].(string)) < 200 {
+			t.Fatalf("unit %d: no worst-case index: %v", unit, out["index"])
+		}
+		sawIndex++
+		if size := marshaledSize(t, out); size > sessiontranscript.MaxPageBytes {
+			t.Fatalf("unit %d: first page is %d bytes with its index, over the 64 KiB result", unit, size)
+		}
+	}
+	if sawIndex == 0 {
+		t.Fatal("nothing ran")
+	}
+}
+
+// The final size check is a refusal, never a truncation.
+func TestSessionTranscriptReadRefusesAResultOverTheCap(t *testing.T) {
+	old := transcriptResultCap
+	transcriptResultCap = 512
+	defer func() { transcriptResultCap = old }()
+	env := newTranscriptEnv(transcriptBody(5, func(i int) string { return strings.Repeat("a", 400) }))
+	out, reason := execTranscript(t, env.handler(), transcriptJob(nil))
+	if out != nil || reason != "result_too_large" {
+		t.Fatalf("out=%v reason=%q", out != nil, reason)
 	}
 }

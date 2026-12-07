@@ -286,3 +286,87 @@ func TestPaneRecordsWhichProcessesTheThreadCameFrom(t *testing.T) {
 		t.Fatalf("harness processes %v, want only the first harness and its child", p.HarnessPIDs)
 	}
 }
+
+// nestedPane is a pane whose first harness (101) has a child process 103 and a
+// sibling 102 that is a separate top-level harness.
+func nestedPane(argv func(pid int32) []string, thread func(pid int32) string) Collector {
+	c := manyLanes(1, nil)
+	c.Deps.Processes = func(context.Context) ([]Process, error) {
+		return []Process{
+			{PID: 100, Parent: 9, UID: 1000, TTY: "/dev/pts/0"},
+			{PID: 101, Parent: 100, UID: 1000, TTY: "/dev/pts/0"},
+			{PID: 102, Parent: 100, UID: 1000, TTY: "/dev/pts/0"},
+			{PID: 103, Parent: 101, UID: 1000, TTY: "/dev/pts/0"},
+		}, nil
+	}
+	c.Deps.Argv = func(_ context.Context, p Process) ([]string, error) { return argv(p.PID), nil }
+	if thread != nil {
+		c.Deps.ThreadID = func(_ context.Context, p Process, _ string) (string, error) { return thread(p.PID), nil }
+	}
+	return c
+}
+
+func TestPaneKeepsADifferentKindNestedHarnessOutOfTheTree(t *testing.T) {
+	c := nestedPane(func(pid int32) []string {
+		switch pid {
+		case 101:
+			return []string{"/usr/bin/codex", "resume", threadFor(1)}
+		case 103:
+			return []string{"/usr/bin/claude", "--resume", threadFor(5)}
+		}
+		return []string{"bash"}
+	}, nil)
+	r, err := c.Collect(context.Background())
+	if err != nil || len(r.Panes) != 1 {
+		t.Fatal(err)
+	}
+	p := r.Panes[0]
+	if p.Harness != "codex" || fmt.Sprint(p.HarnessPIDs) != "[101]" || p.PIDThreads[103] != "" || len(p.PIDThreads) != 1 {
+		t.Fatalf("a nested harness of another kind joined the tree: %+v %v", p.HarnessPIDs, p.PIDThreads)
+	}
+}
+
+func TestPaneRecordsEachNestedProcessesOwnSession(t *testing.T) {
+	// A nested same-kind harness that names its own session on argv.
+	c := nestedPane(func(pid int32) []string {
+		switch pid {
+		case 101:
+			return []string{"/usr/bin/codex", "resume", threadFor(1)}
+		case 103:
+			return []string{"/usr/bin/codex", "resume", threadFor(9)}
+		case 102:
+			return []string{"/usr/bin/codex", "resume", threadFor(2)}
+		}
+		return []string{"bash"}
+	}, nil)
+	r, _ := c.Collect(context.Background())
+	p := r.Panes[0]
+	if p.ThreadID != threadFor(1) || p.PIDThreads[101] != threadFor(1) || p.PIDThreads[103] != threadFor(9) || len(p.PIDThreads) != 2 {
+		t.Fatalf("threads %v first=%s", p.PIDThreads, p.ThreadID)
+	}
+	// A nested process with no argv session is read through its open files,
+	// even though the first harness already named its session.
+	var asked []int32
+	c = nestedPane(func(pid int32) []string {
+		switch pid {
+		case 101:
+			return []string{"/usr/bin/codex", "resume", threadFor(1)}
+		case 103:
+			return []string{"/usr/bin/codex"}
+		}
+		return []string{"bash"}
+	}, func(pid int32) string {
+		asked = append(asked, pid)
+		return threadFor(7)
+	})
+	r, _ = c.Collect(context.Background())
+	p = r.Panes[0]
+	if fmt.Sprint(asked) != "[103]" || p.ThreadID != threadFor(1) || p.PIDThreads[103] != threadFor(7) {
+		t.Fatalf("asked %v threads %v first=%s", asked, p.PIDThreads, p.ThreadID)
+	}
+	// The serialized report never carries any of it.
+	raw, _ := Encode(r)
+	if strings.Contains(string(raw), "PIDThreads") || strings.Contains(string(raw), threadFor(7)) {
+		t.Fatalf("per process sessions serialized: %s", raw)
+	}
+}

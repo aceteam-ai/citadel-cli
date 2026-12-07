@@ -108,6 +108,10 @@ type Pane struct {
 	// thread was observed from: the first recognized harness and its
 	// same-kind descendants. Never serialized.
 	HarnessPIDs []int32 `json:"-"`
+	// PIDThreads is the session each of those processes was itself observed
+	// holding, by its own argv or open files. A process absent from it names
+	// none. Never serialized.
+	PIDThreads map[int32]string `json:"-"`
 }
 
 type Report struct {
@@ -325,6 +329,8 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 		harnessTree := map[int32]bool{}
 		fdThreads := map[string]bool{}
 		fdFailed := false
+		var rootHarness int32
+		pidThreads := map[int32]string{}
 		for len(queue) > 0 {
 			if ctx.Err() != nil {
 				return Report{}, ErrUnavailable
@@ -367,10 +373,19 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 			if harness != "other" && p.Harness == "other" {
 				p.Harness, p.ThreadID = harness, thread
 				harnessTree[pid] = true
+				rootHarness = pid
 			} else if harnessTree[observed.Parent] && (harness == "other" || harness == p.Harness) {
 				harnessTree[pid] = true
 			}
-			if d.ThreadID != nil && p.ThreadID == "" && harnessTree[pid] && (p.Harness == "claude" || p.Harness == "codex") {
+			supported := p.Harness == "claude" || p.Harness == "codex"
+			if harnessTree[pid] && supported && harness == p.Harness && thread != "" {
+				pidThreads[pid] = strings.ToLower(thread)
+			}
+			// A harness process nested under the first one is read for its own
+			// session too, even when the first named its session on argv, so a
+			// job bound to the nested process is not handed the outer one.
+			nested := pid != rootHarness && pidThreads[pid] == ""
+			if d.ThreadID != nil && (p.ThreadID == "" || nested) && harnessTree[pid] && supported {
 				fdProcesses++
 				if fdProcesses > maxThreadProcesses {
 					fdFailed = true
@@ -378,9 +393,14 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 				} else {
 					id, err := d.ThreadID(ctx, observed, p.Harness)
 					if err != nil || (id != "" && !uuid.MatchString(id)) {
-						fdFailed = true
+						if p.ThreadID == "" {
+							fdFailed = true
+						}
 					} else if id != "" {
-						fdThreads[strings.ToLower(id)] = true
+						pidThreads[pid] = strings.ToLower(id)
+						if p.ThreadID == "" {
+							fdThreads[strings.ToLower(id)] = true
+						}
 					}
 				}
 			}
@@ -390,6 +410,9 @@ func (c Collector) Collect(ctx context.Context) (Report, error) {
 			p.HarnessPIDs = append(p.HarnessPIDs, pid)
 		}
 		sort.Slice(p.HarnessPIDs, func(i, j int) bool { return p.HarnessPIDs[i] < p.HarnessPIDs[j] })
+		if len(pidThreads) > 0 {
+			p.PIDThreads = pidThreads
+		}
 		if p.ThreadID == "" {
 			if fdFailed || len(fdThreads) > 1 {
 				r.Unavailable = append(r.Unavailable, "thread_fds")

@@ -172,7 +172,7 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 	// Read-only inventory never inherits the shared shell pool or accepts
 	// arbitrary paths/commands from a payload. Backend key-bound session-read
 	// authorization belongs to the paired #14139 dispatch path.
-	inventory := newNativeLaneInventory(opts.PermissionsDir)
+	inventory := newJobLaneInventory(opts)
 	collectInventory := opts.InventoryCollect
 	if collectInventory == nil {
 		collectInventory = inventory.Collect

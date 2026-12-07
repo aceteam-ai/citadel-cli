@@ -107,9 +107,14 @@ The `transcript` objects add at most 16 summaries per report
 report `available: false` and the report is marked truncated. When a report
 would pass 64 KiB, digests are removed from every lane before any lane row is
 shed. `TestTranscriptReportStaysWithinItsSizeBound` pins both.
-`LANE_INVENTORY` is gated by its env flag and the exact per-node stream, not by
-the shell permission, so the digest is published under a weaker gate than
-`SESSION_TRANSCRIPT_READ`.
+`LANE_INVENTORY` is gated by its env flag and the exact per-node stream, and
+needs no Shell permission. The digest is conversation text, so it is the one
+field that follows the live Shell permission: `cmd.newJobLaneInventory` returns
+it only while Shell is on at collect time (an unwired permission counts as off).
+With Shell off a lane still reports `available`, `turns`, `last_turn_at`,
+`bytes` and `adapter_version`, with an empty `digest`. The operator's own
+inventory command is not gated. `TestLaneInventoryDigestFollowsLiveShellPermission`
+pins this.
 
 Both CLI and job publication use `Encode`: one valid JSON document including
 its CLI newline fits 65,536 bytes. The largest encoded pane row is removed first
