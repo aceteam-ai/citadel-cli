@@ -38,7 +38,7 @@ const context = vm.createContext({
     if(path==="/api/setup/enroll/state") return {ok:true,json:async()=>enrollStatus};
     if(path==="/api/setup/posture/retry") return {ok:true,json:async()=>({message:"Retry requested"})};
     if(path!=="/api/setup/doctor" && path!=="/api/setup/state") throw Error("unexpected request: "+path);
-    return {ok:true,json:async()=>path==="/api/setup/doctor"?{checks}:{max_sessions:1,checks,auto_update:autoUpdate,enroll_available:true}};
+    return {ok:true,json:async()=>path==="/api/setup/doctor"?{checks}:{max_sessions:1,checks,auto_update:autoUpdate,enroll_available:true,disconnect_available:true}};
   }
 });
 const settle=async()=>{for(let i=0;i<6;i++)await new Promise(setImmediate)};
@@ -48,7 +48,7 @@ const privacy=()=>element("checks").children[1].textContent;
   await settle();
   assert.equal(element("disconnect").hidden,true,"unconnected PC must not offer Disconnect");
   context.window.citadelSetupConnected(true);
-  assert.equal(element("disconnect").hidden,false);
+  assert.equal(element("disconnect").hidden,false,"a wired build offers Disconnect once connected");
   assert.equal(element("enroll-start").hidden,true);
   assert.equal(element("enroll-intro").hidden,true);
   context.window.citadelSetupConnected(false);
