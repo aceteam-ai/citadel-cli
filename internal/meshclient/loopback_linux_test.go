@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,6 +68,11 @@ type loopbackSrv struct {
 
 func startLoopback(t *testing.T, allowed []uint32, table SocketTable, h http.Handler) *loopbackSrv {
 	t.Helper()
+	return startLoopbackLogf(t, allowed, table, h, nil)
+}
+
+func startLoopbackLogf(t *testing.T, allowed []uint32, table SocketTable, h http.Handler, logf func(string, ...any)) *loopbackSrv {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	ready := make(chan net.Addr, 1)
 	done := make(chan error, 1)
@@ -78,7 +84,7 @@ func startLoopback(t *testing.T, allowed []uint32, table SocketTable, h http.Han
 		})
 	}
 	go func() {
-		done <- ServeLoopback(ctx, LoopbackConfig{Addr: "127.0.0.1:0", AllowedUIDs: allowed, Table: table, Handler: h, Ready: func(a net.Addr) { ready <- a }})
+		done <- ServeLoopback(ctx, LoopbackConfig{Addr: "127.0.0.1:0", AllowedUIDs: allowed, Table: table, Handler: h, Logf: logf, Ready: func(a net.Addr) { ready <- a }})
 		close(done)
 	}()
 	select {
@@ -396,6 +402,42 @@ func ipv6Loopback() bool {
 	return true
 }
 
+// startLoopbackHoldingIPv6 starts a lane on a kernel-chosen port and returns once
+// the lane reports it also holds [::1] on that port. The port comes from the
+// IPv4 bind, so another process on the machine can transiently hold the same
+// number on ::1 (as an outgoing connection's source port, say); the lane then
+// logs that it could not take it and serves IPv4 only. That is a collision of
+// the random port, not a fault in the lane, so try another port. Any other
+// reason the IPv6 listener is missing fails the test.
+func startLoopbackHoldingIPv6(t *testing.T, allowed []uint32) *loopbackSrv {
+	t.Helper()
+	for attempt := 0; attempt < 20; attempt++ {
+		var mu sync.Mutex
+		var v6Msg string
+		s := startLoopbackLogf(t, allowed, nil, nil, func(format string, args ...any) {
+			if m := fmt.Sprintf(format, args...); strings.Contains(m, "IPv6 loopback") {
+				mu.Lock()
+				v6Msg = m
+				mu.Unlock()
+			}
+		})
+		// Ready fires only after the IPv6 attempt, so the message (if any) is in.
+		mu.Lock()
+		msg := v6Msg
+		mu.Unlock()
+		if msg == "" {
+			return s
+		}
+		if !strings.Contains(msg, "already") {
+			t.Fatalf("the lane does not hold ::1 although the host has it: %s", msg)
+		}
+		s.cancel()
+		<-s.done
+	}
+	t.Fatal("could not get a port free on both 127.0.0.1 and ::1 in 20 tries")
+	return nil
+}
+
 // While the lane is up another user must not be able to take the IPv6 loopback
 // port, and a client reaching it over ::1 is admitted by the same rule.
 func TestLoopbackAlsoHoldsTheIPv6PortAndAdmitsByUIDThere(t *testing.T) {
@@ -406,7 +448,7 @@ func TestLoopbackAlsoHoldsTheIPv6PortAndAdmitsByUIDThere(t *testing.T) {
 		t.Skipf("/proc/net/tcp not readable here: %v", err)
 	}
 	own := uint32(os.Getuid())
-	s := startLoopback(t, []uint32{own}, nil, nil)
+	s := startLoopbackHoldingIPv6(t, []uint32{own})
 	if l, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", s.addr.Port())); err == nil {
 		_ = l.Close()
 		t.Fatal("another user could bind the IPv6 loopback port while the lane is up")
@@ -420,7 +462,7 @@ func TestLoopbackAlsoHoldsTheIPv6PortAndAdmitsByUIDThere(t *testing.T) {
 	}
 	_ = c.Close()
 
-	s2 := startLoopback(t, []uint32{own + 1}, nil, nil)
+	s2 := startLoopbackHoldingIPv6(t, []uint32{own + 1})
 	c, err = net.Dial("tcp6", fmt.Sprintf("[::1]:%d", s2.addr.Port()))
 	if err != nil {
 		t.Fatal(err)
@@ -429,4 +471,41 @@ func TestLoopbackAlsoHoldsTheIPv6PortAndAdmitsByUIDThere(t *testing.T) {
 		t.Errorf("an unlisted uid over ::1 was served: %q", out)
 	}
 	_ = c.Close()
+}
+
+// Ready must mean every loopback address the lane takes is bound: a caller told
+// the lane is up dials ::1 straight away, from inside the callback.
+func TestLoopbackReadyIsAfterTheIPv6Bind(t *testing.T) {
+	if !ipv6Loopback() {
+		t.Skip("no IPv6 loopback on this host")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dialed := make(chan error, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeLoopback(ctx, LoopbackConfig{
+			Addr: "127.0.0.1:0", AllowedUIDs: []uint32{uint32(os.Getuid())}, Table: &fakeTable{},
+			Handler: http.NotFoundHandler(),
+			Ready: func(a net.Addr) {
+				c, err := net.Dial("tcp6", fmt.Sprintf("[::1]:%d", a.(*net.TCPAddr).Port))
+				if err == nil {
+					_ = c.Close()
+				}
+				dialed <- err
+			},
+		})
+	}()
+	select {
+	case err := <-dialed:
+		if err != nil {
+			t.Fatalf("::1 not bound when Ready fired: %v", err)
+		}
+	case err := <-done:
+		t.Fatalf("ServeLoopback returned early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Ready never fired")
+	}
+	cancel()
+	<-done
 }

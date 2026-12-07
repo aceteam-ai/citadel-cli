@@ -23,7 +23,8 @@ type LoopbackConfig struct {
 	Handler http.Handler
 	// Logf receives lifecycle events and refusal counts, never request content.
 	Logf func(format string, args ...any)
-	// Ready, when set, is called with the bound address once listening.
+	// Ready, when set, is called with the bound address once listening on every
+	// loopback address this lane takes (127.0.0.1, plus [::1] when the host has it).
 	Ready func(net.Addr)
 }
 

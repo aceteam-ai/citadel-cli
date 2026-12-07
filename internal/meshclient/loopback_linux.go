@@ -118,9 +118,6 @@ func ServeLoopback(ctx context.Context, cfg LoopbackConfig) error {
 	if a, ok := ln.Addr().(*net.TCPAddr); !ok || !a.IP.Equal(net.IPv4(127, 0, 0, 1)) {
 		return ErrNotLoopback
 	}
-	if cfg.Ready != nil {
-		cfg.Ready(ln.Addr())
-	}
 	// Also take [::1] on the same port, so another user cannot bind the IPv6
 	// loopback port while this lane is up (a client resolving "localhost" to ::1
 	// would reach them). Best effort: a host without IPv6 loopback is fine; a port
@@ -136,6 +133,11 @@ func ServeLoopback(ctx context.Context, cfg LoopbackConfig) error {
 	default:
 		ln6 = nil
 		logf("mesh chat HTTP endpoint: not listening on the IPv6 loopback: %v", err6)
+	}
+	// Ready fires only after the IPv6 attempt, so a caller that dials as soon as it
+	// is told the lane is up cannot reach ::1 before that listener is bound.
+	if cfg.Ready != nil {
+		cfg.Ready(ln.Addr())
 	}
 	srv := &http.Server{
 		Handler:           cfg.Handler,
