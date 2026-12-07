@@ -1157,11 +1157,31 @@ func childDriven(evs []Event) int {
 	return n
 }
 
+// repliesLogged counts the replies the fake harness has received to the
+// requests it sent. The supervisor answers a permission request only after it
+// has counted and reported it, so n replies mean n requests are fully handled.
+func repliesLogged(f *fixture) int {
+	n := 0
+	for _, l := range f.log() {
+		if l.Kind == "other" && l.Method == "" {
+			n++
+		}
+	}
+	return n
+}
+
 // Every harness-driven event is bounded, not just session/update: unknown
 // notifications, refusals, foreign-session updates and permission requests, in
 // a turn and while idle.
+//
+// The two floods are kept apart deterministically. The harness answers the prompt
+// only after the client has answered every request of the turn flood, so nothing
+// of the turn is still being handled when the turn ends; the idle flood is then
+// held back until the turn is closed (Work.Done runs after it). The test counts
+// only after the client has answered every request of the idle flood.
 func TestEveryHarnessDrivenEventIsBoundedInATurnAndWhileIdle(t *testing.T) {
-	sc := scenario{Incarnations: []incarnation{{IdleFlood: 100, Turns: [][]step{{{Op: "flood", Code: 100}}}}}}
+	const flood = 100 // of each of the four kinds, each in the turn and while idle
+	sc := scenario{Incarnations: []incarnation{{IdleFlood: flood, IdleFloodGate: true, Turns: [][]step{{{Op: "flood", Code: flood, WaitReplies: true}}}}}}
 	f := newFixture(t, sc)
 	f.cfg.MaxEventsPerTurn = 10
 	f.cfg.MaxIdleEvents = 10
@@ -1171,8 +1191,11 @@ func TestEveryHarnessDrivenEventIsBoundedInATurnAndWhileIdle(t *testing.T) {
 	done := f.run(ctx)
 	w.ch <- Prompt{ID: "p", Text: "x"}
 	eventually(t, "the turn", func() bool { return len(w.res()) == 1 })
+	if err := os.WriteFile(filepath.Join(f.home, "idle-go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	eventually(t, "the idle flood to be sent", func() bool { return f.logCount("flood_done", "") == 1 })
-	time.Sleep(700 * time.Millisecond) // let the client drain what was sent
+	eventually(t, "the idle flood's requests to be answered", func() bool { return repliesLogged(f) >= 2*flood })
 	cancel()
 	waitRun(t, done)
 
@@ -1194,20 +1217,29 @@ func TestEveryHarnessDrivenEventIsBoundedInATurnAndWhileIdle(t *testing.T) {
 			afterTurn = append(afterTurn, e)
 		}
 	}
-	if n := childDriven(inTurn); n > 10 {
-		t.Errorf("%d harness-driven events in one turn, bound 10", n)
+	// Each flood is four times the bound, so the bound is what held it: exactly
+	// 10 events got through in each phase, and one summary says the rest were
+	// dropped.
+	if n := childDriven(inTurn); n != 10 {
+		t.Errorf("%d harness-driven events in one turn, want exactly the bound 10", n)
 	}
-	if n := childDriven(afterTurn); n > 10 {
-		t.Errorf("%d harness-driven events while idle, bound 10", n)
+	if n := childDriven(afterTurn); n != 10 {
+		t.Errorf("%d harness-driven events while idle, want exactly the bound 10", n)
 	}
-	trunc := 0
-	for _, e := range evs {
-		if e.Kind == EventTruncated {
-			trunc++
+	count := func(es []Event, k EventKind) int {
+		n := 0
+		for _, e := range es {
+			if e.Kind == k {
+				n++
+			}
 		}
+		return n
 	}
-	if trunc != 2 {
-		t.Errorf("truncation summaries = %d, want one for the turn and one for the idle window", trunc)
+	if n := count(inTurn, EventTruncated); n != 1 {
+		t.Errorf("truncation summaries in the turn = %d, want 1", n)
+	}
+	if n := count(afterTurn, EventTruncated); n != 1 {
+		t.Errorf("truncation summaries in the idle window = %d, want 1", n)
 	}
 	// Both floods were large: the bound is what held them.
 	if f.logCount("flood_done", "") != 1 {
