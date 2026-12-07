@@ -46,7 +46,7 @@ type GraniteDoclingConfig struct {
 	Model string
 	// Prompt overrides DefaultGraniteDoclingPrompt.
 	Prompt string
-	// LocationResolution is the side of the grid <loc_N> tokens use; 0 means
+	// LocationResolution is the side of the grid location tokens (<location value="N"/>) use; 0 means
 	// DefaultDocLangResolution, and it may not exceed MaxLocationResolution.
 	LocationResolution int
 	// HTTPClient is used for the call. Default: a client that refuses
@@ -68,7 +68,8 @@ type GraniteDoclingConfig struct {
 // and never above it (see that constant). Callers render PDF pages to images first (the
 // model is trained at about 144 DPI); this backend accepts images only.
 //
-// Mapping. The reply is DocLang. parseDocLang turns it into blocks (title,
+// Mapping. The reply is DocLang (the V2 markup the engine emits; the older
+// DocTags forms read too). parseDocLang turns it into blocks (title,
 // text, list, table, formula, figure, code, page furniture) with boxes scaled
 // from the location grid onto 0..GridSize, and into Markdown. Location tokens
 // are page-relative, so geometry survives an unmeasurable page (WebP). The

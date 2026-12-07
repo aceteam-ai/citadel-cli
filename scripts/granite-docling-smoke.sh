@@ -59,6 +59,30 @@ replace_literal() {
   mv "$out" "$file"
 }
 
+# check_doclang_reply FILE: succeed when the chat-completion reply in FILE is
+# DocLang. FILE is the raw JSON response, so quotes inside the content arrive
+# escaped (\"). The check is deliberately loose: it proves the model answered
+# in its native markup, not that every tag is one the Go parser knows (the
+# fixture tests in internal/docparse pin that).
+#
+# Granite Docling V2 writes a location as <location value="N"/>; the older
+# DocTags form is <loc_N>. Either counts.
+check_doclang_reply() {
+  local resp="$1"
+  if ! grep -Eq '<(location value=\\?"[0-9]+\\?"|loc_[0-9])' "$resp"; then
+    echo "FAIL: the reply has no location tokens (<location value=...> or <loc_N>), so it is not DocLang (special tokens skipped?)" >&2
+    head -c 600 "$resp" >&2
+    echo >&2
+    return 1
+  fi
+  if ! grep -Eq '<(title|text|heading|list|table|section_header[a-z_0-9]*|otsl|list_item|picture|page_header|page_footer|formula)[ />]' "$resp"; then
+    echo "FAIL: the reply has location tokens but none of the expected layout tags" >&2
+    head -c 600 "$resp" >&2
+    echo >&2
+    return 1
+  fi
+}
+
 # Sourced by the tests for the two helpers above: stop before doing anything.
 if [ "${GRANITE_DOCLING_SMOKE_SOURCE_ONLY:-}" = 1 ]; then
   # shellcheck disable=SC2317
@@ -196,19 +220,7 @@ if [ "$code" != "200" ]; then
   exit 1
 fi
 
-# DocLang shows up as tags plus location tokens. The check is deliberately
-# loose: it proves the model answered in its native markup, not that every tag
-# is one the Go parser knows (the benchmark measures that).
-if ! grep -q '<loc_[0-9]' "$RESP"; then
-  echo "FAIL: the reply has no <loc_N> location tokens, so it is not DocLang (special tokens skipped?)" >&2
-  head -c 600 "$RESP" >&2
-  echo >&2
-  exit 1
-fi
-if ! grep -Eq '<(title|text|section_header[a-z_0-9]*|otsl|list_item|picture|page_header|page_footer|formula)>' "$RESP"; then
-  echo "FAIL: the reply has location tokens but none of the expected layout tags" >&2
-  head -c 600 "$RESP" >&2
-  echo >&2
+if ! check_doclang_reply "$RESP"; then
   exit 1
 fi
 echo "reply (first 400 bytes):"
