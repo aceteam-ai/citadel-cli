@@ -217,9 +217,14 @@ func Detect(argv []string) (string, string) {
 			if arg == "--fork-session" || strings.HasPrefix(arg, "--fork-session=") {
 				forked = true
 			}
-			for _, option := range []string{"--resume", "--session-id"} {
+			for _, option := range []string{"--resume", "-r", "--session-id"} {
 				if arg == option && i+1 < len(argv) && uuid.MatchString(argv[i+1]) {
 					thread = argv[i+1]
+				}
+				// commander reads "-r=<id>" as the value "=<id>", never as <id>, so
+				// the short option has no "=" form to bind.
+				if option == "-r" {
+					continue
 				}
 				if value, ok := strings.CutPrefix(arg, option+"="); ok && uuid.MatchString(value) {
 					thread = value
