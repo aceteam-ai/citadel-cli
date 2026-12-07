@@ -127,12 +127,21 @@
   }
 
   let homeFocus = null;
+  let postureRow = null;
   function showDetails(target) {
     homeFocus = document.activeElement;
     $("home-view").hidden = true;
     $("details-view").hidden = false;
     if (target) target.scrollIntoView({ block: "start" });
     $("details-back").focus({ preventScroll: true });
+  }
+
+  // A failed posture save is not one of the Checks, so the header points at the
+  // attention row that carries it and its Try again action.
+  function showPostureAttention() {
+    if (!postureRow) return showDetails($("checks"));
+    if (postureRow.scrollIntoView) postureRow.scrollIntoView({ block: "start" });
+    postureRow._button?.focus({ preventScroll: true });
   }
 
   function updateStatus() {
@@ -147,7 +156,10 @@
     let action = null;
     if (serverLost) { title = "This page is no longer connected"; summary = "Close this tab and open Citadel again."; }
     else if (!lastState) { title = "Loading"; summary = "Checking this PC's setup state."; }
-    else if (checks.length) { title = "Needs attention"; summary = checks.length + (checks.length === 1 ? " thing needs a look." : " things need a look."); action = ["Show details", () => showDetails($("checks"))]; }
+    else if (checks.length) {
+      title = "Needs attention"; summary = checks.length + (checks.length === 1 ? " thing needs a look." : " things need a look.");
+      action = checks.length === 1 && checks[0].what === "Posture" ? ["Show details", showPostureAttention] : ["Show details", () => showDetails($("checks"))];
+    }
     else if (active) { title = "Connecting to AceTeam"; summary = "Enter the code on the AceTeam page to finish."; }
     else if (!connected && apps.length && !apps.some(a => a.state === "connected")) {
       title = "Almost ready"; summary = "Connect an agent app to start.";
@@ -160,9 +172,13 @@
     const button = $("status-action");
     button.hidden = !action;
     if (action) { button.textContent = action[0]; button.onclick = action[1]; }
-    $("disconnect").hidden = !connected;
+    // Disconnect only shows when the server says this build wires it, so the
+    // button and the server cannot drift apart.
+    $("disconnect").hidden = !(connected && lastState?.disconnect_available);
     $("attention").hidden = !checks.length;
+    postureRow = null;
     syncRows("attention-list", checks, c => c.what, (row, c) => {
+      if (c.what === "Posture") postureRow = row;
       const [message, label] = c.what === "Posture" ? [c.message || "The connection settings could not be saved.", "Try again"] :
         ATTENTION[c.what] || ["A Citadel check needs attention.", "Show details"];
       if (!row._message) {
