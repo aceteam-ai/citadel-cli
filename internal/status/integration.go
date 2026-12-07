@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +42,34 @@ const (
 	IntegrationDetailProbeHTTP4xx       = "probe_http_4xx"
 	IntegrationDetailProbeBadBody       = "probe_bad_body"
 	IntegrationDetailBridgeNotConnected = "bridge_not_connected"
+	IntegrationDetailWCFConnectFailed   = "wcf_connect_failed"
+	IntegrationDetailHostSessionMissing = "host_session_missing"
 )
+
+// integrationDetailCodes is the closed enum accepted on the wire. A bridge body
+// carrying any other value has that field dropped rather than forwarded to the
+// backend, so a broken/hostile bridge cannot inject arbitrary metadata.
+var integrationDetailCodes = map[string]struct{}{
+	IntegrationDetailProbeTimeout:       {},
+	IntegrationDetailBridgeUnreachable:  {},
+	IntegrationDetailProbeHTTP5xx:       {},
+	IntegrationDetailProbeHTTP4xx:       {},
+	IntegrationDetailProbeBadBody:       {},
+	IntegrationDetailBridgeNotConnected: {},
+	IntegrationDetailWCFConnectFailed:   {},
+	IntegrationDetailHostSessionMissing: {},
+}
+
+// integrationNeedsHumanKinds is the closed enum of needs_human.kind values.
+var integrationNeedsHumanKinds = map[string]struct{}{
+	IntegrationNeedsHumanQR:           {},
+	IntegrationNeedsHumanConfirm:      {},
+	IntegrationNeedsHumanSecondFactor: {},
+}
+
+// integrationMaxAccountRefLen caps the opaque account reference. It is supplied
+// by the provisioner, but a bad value must not inflate every heartbeat.
+const integrationMaxAccountRefLen = 64
 
 // integrationMaxMetadataLen caps free-form metadata (detail_code and
 // bridge_version) at 64 bytes. The fields are producer-controlled, so a broken
@@ -96,6 +125,13 @@ type IntegrationDeclaration struct {
 	// Managed means Citadel owns this bridge and may restart it (within the
 	// self-heal cap). An externally managed bridge is never restarted.
 	Managed bool
+	// Running reports whether the managed bridge container is currently up, i.e.
+	// the operator still wants it running. The monitor evaluates it inside a
+	// probe pass (never on the synchronous Collect path) and treats a stopped
+	// bridge as unmanaged, so an explicit `whatsapp down` is never undone by
+	// self-heal. Nil means "no local running check" (unit tests, external
+	// bridges) and leaves Managed unchanged.
+	Running func() bool
 	// Restart restarts the managed bridge. Nil disables self-heal restarts.
 	Restart func(ctx context.Context) error
 }
@@ -318,6 +354,13 @@ func (m *IntegrationMonitor) runPass(ctx context.Context) {
 
 	results := make([]IntegrationHealth, 0, len(decls))
 	for _, d := range decls {
+		// Decide whether self-heal owns the bridge inside the pass, never on the
+		// synchronous Collect path. A stopped container (an explicit `down`, or
+		// one that already exited) is not "supposed to be running", so it is
+		// excluded from restart even though the compose file still exists.
+		if d.Managed && d.Running != nil && !d.Running() {
+			d.Managed = false
+		}
 		h, failed := m.probe(ctx, d)
 		h = m.selfHeal(ctx, d, h, failed)
 		results = append(results, h)
@@ -332,9 +375,12 @@ func (m *IntegrationMonitor) runPass(ctx context.Context) {
 // toward the self-heal failure streak.
 func (m *IntegrationMonitor) probe(ctx context.Context, d IntegrationDeclaration) (IntegrationHealth, bool) {
 	now := m.now()
-	base := strings.TrimRight(strings.TrimSpace(d.BaseURL), "/")
-	if base == "" {
-		return integrationBaseline(d, now, IntegrationProcessUnknown, IntegrationUpstreamUnknown, IntegrationDetailProbeBadBody), false
+	base, ok := integrationLoopbackBaseURL(d.BaseURL)
+	if !ok {
+		// Never send the tenant key to anything but 127.0.0.1: an invalid port or
+		// a non-loopback host in a registry entry must fail closed in the probe
+		// itself, not only in the cmd-side declaration.
+		return integrationBaseline(d, now, IntegrationProcessUnknown, IntegrationUpstreamUnknown, IntegrationDetailBridgeUnreachable), false
 	}
 
 	statusCode, body, err := m.get(ctx, base+"/integration/health", d.APIKey)
@@ -366,6 +412,33 @@ func (m *IntegrationMonitor) probe(ctx context.Context, d IntegrationDeclaration
 		return integrationBaseline(d, now, IntegrationProcessUp, IntegrationUpstreamUnknown, IntegrationDetailProbeBadBody), false
 	}
 	return m.normalizeRich(d, now, rich), false
+}
+
+// integrationLoopbackBaseURL validates a declaration's probe target before any
+// request (and therefore any X-API-Key header) is built. Only the literal IPv4
+// loopback 127.0.0.1 with a valid port is accepted; hostnames such as localhost
+// are refused because they can resolve elsewhere.
+func integrationLoopbackBaseURL(raw string) (string, bool) {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if base == "" {
+		return "", false
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" {
+		return "", false
+	}
+	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		return "", false
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return "", false
+	}
+	return u.String(), true
 }
 
 func (m *IntegrationMonitor) get(ctx context.Context, url, apiKey string) (int, []byte, error) {
@@ -479,15 +552,14 @@ func (m *IntegrationMonitor) normalizeRich(d IntegrationDeclaration, now time.Ti
 	}
 	out.Schema = IntegrationHealthSchema
 	out.Integration = d.Integration
-	out.AccountRef = d.AccountRef
+	out.AccountRef = capIntegrationAccountRef(d.AccountRef)
 	out.NeedsHuman = sanitizeNeedsHuman(h.NeedsHuman)
 	out.LastEventAt = h.LastEventAt
-	out.BridgeVersion = h.BridgeVersion
+	out.BridgeVersion = sanitizeBridgeVersion(h.BridgeVersion)
 	if out.BridgeVersion == "" {
-		out.BridgeVersion = d.BridgeVersion
+		out.BridgeVersion = sanitizeBridgeVersion(d.BridgeVersion)
 	}
-	out.BridgeVersion = capIntegrationMetadata(out.BridgeVersion)
-	out.DetailCode = capIntegrationMetadata(out.DetailCode)
+	out.DetailCode = sanitizeDetailCode(out.DetailCode)
 	return out
 }
 
@@ -501,12 +573,12 @@ func integrationBaseline(d IntegrationDeclaration, now time.Time, process, upstr
 	return IntegrationHealth{
 		Schema:        IntegrationHealthSchema,
 		Integration:   d.Integration,
-		AccountRef:    d.AccountRef,
+		AccountRef:    capIntegrationAccountRef(d.AccountRef),
 		ObservedAt:    now,
 		Process:       process,
 		Upstream:      upstream,
-		BridgeVersion: capIntegrationMetadata(d.BridgeVersion),
-		DetailCode:    capIntegrationMetadata(detailCode),
+		BridgeVersion: sanitizeBridgeVersion(d.BridgeVersion),
+		DetailCode:    sanitizeDetailCode(detailCode),
 	}
 }
 
@@ -533,7 +605,12 @@ func (m *IntegrationMonitor) selfHeal(ctx context.Context, d IntegrationDeclarat
 	}
 	st.restarts = recent
 
-	if h.Upstream == IntegrationUpstreamLoggedOut || h.NeedsHuman != nil || !failed {
+	if !d.Managed {
+		// A bridge that is not supposed to be running (an explicit stop, or one
+		// whose container already exited) must not accumulate a failure streak
+		// that fires immediately once it is started again.
+		st.failures = 0
+	} else if h.Upstream == IntegrationUpstreamLoggedOut || h.NeedsHuman != nil || !failed {
 		st.failures = 0
 	} else {
 		st.failures++
@@ -553,12 +630,20 @@ func (m *IntegrationMonitor) selfHeal(ctx context.Context, d IntegrationDeclarat
 	}
 
 	restartErr := m.restart(ctx, d)
+	// A successful compose command is not a successful self-heal if the bridge
+	// container is still not running. Treat that no-op as a failure so it is
+	// never reported as a restart.
+	restartOK := restartErr == nil
+	if restartOK && d.Running != nil && !d.Running() {
+		restartOK = false
+		restartErr = fmt.Errorf("bridge container is not running after restart")
+	}
 	m.mu.Lock()
 	// Count the attempt against the hourly cap even when it fails, so a broken
 	// restart command can never hammer the bridge every pass.
 	st.restarts = append(st.restarts, now)
 	st.failures = 0
-	if restartErr == nil {
+	if restartOK {
 		st.totalRestarts++
 		at := now
 		st.lastRestartAt = &at
@@ -591,9 +676,7 @@ func sanitizeNeedsHuman(n *IntegrationNeedsHuman) *IntegrationNeedsHuman {
 	if n == nil {
 		return nil
 	}
-	switch n.Kind {
-	case IntegrationNeedsHumanQR, IntegrationNeedsHumanConfirm, IntegrationNeedsHumanSecondFactor:
-	default:
+	if _, ok := integrationNeedsHumanKinds[n.Kind]; !ok {
 		return nil
 	}
 	out := *n
@@ -603,9 +686,34 @@ func sanitizeNeedsHuman(n *IntegrationNeedsHuman) *IntegrationNeedsHuman {
 	return &out
 }
 
-func capIntegrationMetadata(s string) string {
-	if len(s) <= integrationMaxMetadataLen {
+// sanitizeDetailCode keeps detail_code a closed enum. Unknown values are dropped
+// instead of forwarded to the backend.
+func sanitizeDetailCode(s string) string {
+	if _, ok := integrationDetailCodes[s]; !ok {
+		return ""
+	}
+	return s
+}
+
+// sanitizeBridgeVersion keeps only printable ASCII characters commonly used in
+// version strings (letters, digits, '.', '_', '+', '-') and caps the result at
+// 64 bytes. Anything else, including control characters and ANSI escapes, is
+// dropped before the value is stored or printed.
+func sanitizeBridgeVersion(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < integrationMaxMetadataLen; i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '_' || c == '+' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func capIntegrationAccountRef(s string) string {
+	if len(s) <= integrationMaxAccountRefLen {
 		return s
 	}
-	return strings.ToValidUTF8(s[:integrationMaxMetadataLen], "")
+	return strings.ToValidUTF8(s[:integrationMaxAccountRefLen], "")
 }

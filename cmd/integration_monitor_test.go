@@ -23,6 +23,9 @@ func TestIntegrationDeclarationsReReadRegistryAndEnv(t *testing.T) {
 	if err := os.MkdirAll(servicesDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(nodeDir, "citadel.yaml"), []byte("services: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(whatsapp.ComposePath(servicesDir), []byte("services: {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -86,8 +89,8 @@ func TestIntegrationDeclarationsReReadRegistryAndEnv(t *testing.T) {
 	}
 
 	// Removing the registry entry leaves nothing declared, so the monitor has no
-	// block to report. Remove the compose marker too, otherwise the backfill
-	// legitimately re-registers the still-deployed bridge from its env.
+	// block to report. The declarations path is read-only and never re-registers
+	// a deployed bridge behind our back.
 	if err := os.Remove(whatsapp.ComposePath(servicesDir)); err != nil {
 		t.Fatal(err)
 	}

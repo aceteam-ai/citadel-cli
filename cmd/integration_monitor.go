@@ -22,6 +22,7 @@ type workIntegrationMonitor struct {
 	ctx context.Context
 	mu  sync.Mutex
 	m   *status.IntegrationMonitor
+	wg  sync.WaitGroup
 }
 
 func newWorkIntegrationMonitor(ctx context.Context) *workIntegrationMonitor {
@@ -46,8 +47,19 @@ func (w *workIntegrationMonitor) ensure() *status.IntegrationMonitor {
 		Log:          func(format string, args ...any) { Log(format, args...) },
 	})
 	w.m = m
-	go m.Run(w.ctx)
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		m.Run(w.ctx)
+	}()
 	return m
+}
+
+// wait blocks until the monitor goroutine (if one was started) has exited. It
+// exists so tests can cancel the context and join the goroutine before cleaning
+// up packages it reads through.
+func (w *workIntegrationMonitor) wait() {
+	w.wg.Wait()
 }
 
 // health is the status.Collector provider. It starts the monitor on first use
@@ -64,22 +76,26 @@ func (w *workIntegrationMonitor) health() []status.IntegrationHealth {
 // registry and the bridge env on EVERY call. The registry holds the loopback
 // port, while the env holds the per-tenant key and account id; re-reading both
 // is what makes a later provision or key rotation visible without a restart.
+//
+// It resolves the services dir READ-ONLY (findAndReadManifest). The heartbeat
+// Collect path calls this, so it must never enter the create-capable
+// findOrCreateManifest path, take the node pointer lock, print, or write a file.
+// When the services dir cannot be resolved there is nothing to declare.
 func integrationDeclarations() []status.IntegrationDeclaration {
-	// Self-heal a deployed bridge from before the registry existed, so the
-	// monitor does not depend on the gateway having run the backfill.
-	backfillWhatsAppRegistryEntry()
-
+	servicesDir, err := servicesDirForNodeRead()
+	if err != nil {
+		return nil
+	}
 	entries, err := provisionedRegistry().List()
 	if err != nil {
 		return nil
 	}
-	servicesDir, dirErr := servicesDirForNode()
-	env := map[string]string{}
-	if dirErr == nil {
-		if loaded, err := whatsapp.LoadEnv(servicesDir); err == nil {
-			env = loaded
-		}
+	env, err := whatsapp.LoadEnv(servicesDir)
+	if err != nil {
+		env = map[string]string{}
 	}
+	managed := whatsapp.IsDeployed(servicesDir)
+	project := whatsapp.ProjectName(servicesDir)
 
 	out := make([]status.IntegrationDeclaration, 0, len(entries))
 	for _, e := range entries {
@@ -88,7 +104,11 @@ func integrationDeclarations() []status.IntegrationDeclaration {
 			if e.Port <= 0 {
 				continue
 			}
-			managed := dirErr == nil && whatsapp.IsDeployed(servicesDir)
+			// Never probe this node's own status/control/gateway listeners, even
+			// if a bad registry entry points there.
+			if err := validateModuleRoutePort(e.Port); err != nil {
+				continue
+			}
 			d := status.IntegrationDeclaration{
 				Integration:   "whatsapp",
 				AccountRef:    whatsappAccountRef(env),
@@ -98,9 +118,12 @@ func integrationDeclarations() []status.IntegrationDeclaration {
 				Managed:       managed,
 			}
 			if managed {
-				dir := servicesDir
+				// Evaluated inside the monitor pass, not on the Collect path: a
+				// stopped container means the operator no longer wants the bridge
+				// running, so self-heal must not restart it.
+				d.Running = func() bool { return whatsappBridgeRunning(project) }
 				d.Restart = func(ctx context.Context) error {
-					return restartWhatsAppBridge(ctx, dir)
+					return whatsappRestartBridge(ctx, servicesDir)
 				}
 			}
 			out = append(out, d)
@@ -108,6 +131,12 @@ func integrationDeclarations() []status.IntegrationDeclaration {
 	}
 	return out
 }
+
+// Seams for tests. Production uses the container runtime and the compose helper.
+var (
+	whatsappBridgeRunning = bridgeContainerRunning
+	whatsappRestartBridge = restartWhatsAppBridge
+)
 
 // whatsappAccountRef returns the opaque tenant id persisted by provisioning. It
 // deliberately falls back to "default" rather than any bridge/WhatsApp identity,

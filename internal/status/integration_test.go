@@ -450,3 +450,214 @@ func TestCollectorIntegrationsHeartbeatPayload(t *testing.T) {
 		t.Fatalf("heartbeat payload has integrations with no declaration: %s", data)
 	}
 }
+
+// integrationRecordingTransport proves a probe never builds/sends a request.
+type integrationRecordingTransport struct {
+	calls atomic.Int32
+}
+
+func (r *integrationRecordingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	r.calls.Add(1)
+	return nil, context.Canceled
+}
+
+// TestIntegrationMonitorProbeRefusesInvalidTarget pins that the tenant key is
+// never sent to a registry target that is not literal IPv4 loopback with a valid
+// port. The check lives in the probe itself, so a bad declaration that bypasses
+// cmd validation still fails closed.
+func TestIntegrationMonitorProbeRefusesInvalidTarget(t *testing.T) {
+	cases := []struct {
+		name string
+		base string
+	}{
+		{"hostname", "http://localhost:19091"},
+		{"external", "http://example.com:19091"},
+		{"ipv6 loopback", "http://[::1]:19091"},
+		{"missing port", "http://127.0.0.1"},
+		{"invalid port", "http://127.0.0.1:99999"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &integrationRecordingTransport{}
+			d := integrationTestDeclaration(tc.base)
+			d.APIKey = strings.Repeat("tenant-secret-", 8)
+			got := runIntegrationPass(t, d, func(cfg *IntegrationMonitorConfig) {
+				cfg.Client = &http.Client{Transport: transport}
+			})
+			if n := transport.calls.Load(); n != 0 {
+				t.Fatalf("HTTP requests = %d, want 0; the tenant key must never leave loopback", n)
+			}
+			if len(got) != 1 || got[0].Upstream != IntegrationUpstreamUnknown {
+				t.Fatalf("health = %+v, want one unknown upstream entry", got)
+			}
+			if got[0].DetailCode != IntegrationDetailBridgeUnreachable {
+				t.Errorf("detail_code = %q, want %q", got[0].DetailCode, IntegrationDetailBridgeUnreachable)
+			}
+		})
+	}
+}
+
+// TestIntegrationMonitorSanitizesBridgeMetadata pins the metadata hygiene rules:
+// bridge_version is printable/ASCII/capped, detail_code is a closed enum, and
+// account_ref is capped. The bridge body is untrusted input.
+func TestIntegrationMonitorSanitizesBridgeMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(IntegrationHealth{
+			Schema:        IntegrationHealthSchema,
+			Process:       IntegrationProcessUp,
+			Upstream:      IntegrationUpstreamLoggedIn,
+			AccountRef:    "ignored-by-declaration",
+			BridgeVersion: "2.1.0\x1b[31mred\x07!",
+			DetailCode:    "bogus_code",
+		})
+	}))
+	defer server.Close()
+
+	d := integrationTestDeclaration(server.URL)
+	d.AccountRef = strings.Repeat("a", 100)
+	got := runIntegrationPass(t, d, nil)
+	if len(got) != 1 {
+		t.Fatalf("integrations = %+v, want one", got)
+	}
+	h := got[0]
+	if h.AccountRef != strings.Repeat("a", integrationMaxAccountRefLen) {
+		t.Errorf("account_ref len = %d, want capped %d", len(h.AccountRef), integrationMaxAccountRefLen)
+	}
+	if h.BridgeVersion != "2.1.031mred" {
+		t.Errorf("bridge_version = %q, want sanitized printable ASCII", h.BridgeVersion)
+	}
+	if h.DetailCode != "" {
+		t.Errorf("detail_code = %q, want unknown enum dropped", h.DetailCode)
+	}
+}
+
+// TestIntegrationMonitorBaselineSanitizesDeclaration keeps the legacy/self-heal
+// baseline path subject to the same caps as a rich bridge body.
+func TestIntegrationMonitorBaselineSanitizesDeclaration(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	d := integrationTestDeclaration(server.URL)
+	d.AccountRef = strings.Repeat("b", 100)
+	d.BridgeVersion = "v1\x00\x1b[31m"
+	got := runIntegrationPass(t, d, nil)
+	if len(got) != 1 {
+		t.Fatalf("integrations = %+v, want one", got)
+	}
+	if len(got[0].AccountRef) != integrationMaxAccountRefLen {
+		t.Errorf("account_ref len = %d, want %d", len(got[0].AccountRef), integrationMaxAccountRefLen)
+	}
+	if got[0].BridgeVersion != "v131m" {
+		t.Errorf("bridge_version = %q, want control bytes dropped", got[0].BridgeVersion)
+	}
+}
+
+// TestIntegrationMonitorDoesNotRestartStoppedBridge pins the explicit-stop
+// contract: if the managed container is not running, the operator no longer
+// wants it up, so self-heal must not restart it.
+func TestIntegrationMonitorDoesNotRestartStoppedBridge(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	var restarts atomic.Int32
+	d := integrationTestDeclaration(server.URL)
+	d.Running = func() bool { return false }
+	d.Restart = func(context.Context) error {
+		restarts.Add(1)
+		return nil
+	}
+	m := NewIntegrationMonitor(IntegrationMonitorConfig{
+		Declarations: func() []IntegrationDeclaration { return []IntegrationDeclaration{d} },
+		Now:          func() time.Time { return integrationTestNow },
+		ProbeTimeout: time.Second,
+	})
+	for i := 0; i < 6; i++ {
+		m.RunOnce(context.Background())
+	}
+	if n := restarts.Load(); n != 0 {
+		t.Fatalf("restarts = %d, want 0 for a stopped bridge", n)
+	}
+	if snap := m.Snapshot(); len(snap) != 1 || snap[0].RestartCount != 0 {
+		t.Fatalf("snapshot = %+v, want no recorded restart", snap)
+	}
+}
+
+// TestIntegrationMonitorDoesNotCountNoOpRestart pins that a restart command that
+// leaves the container stopped is not reported as a successful self-heal.
+func TestIntegrationMonitorDoesNotCountNoOpRestart(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	var restarts atomic.Int32
+	var runningCalls atomic.Int32
+	d := integrationTestDeclaration(server.URL)
+	d.Running = func() bool { return runningCalls.Add(1) <= 3 }
+	d.Restart = func(context.Context) error {
+		restarts.Add(1)
+		return nil
+	}
+	m := NewIntegrationMonitor(IntegrationMonitorConfig{
+		Declarations: func() []IntegrationDeclaration { return []IntegrationDeclaration{d} },
+		Now:          func() time.Time { return integrationTestNow },
+		ProbeTimeout: time.Second,
+	})
+	for i := 0; i < 4; i++ {
+		m.RunOnce(context.Background())
+	}
+	if n := restarts.Load(); n != 1 {
+		t.Fatalf("restart attempts = %d, want exactly one", n)
+	}
+	if snap := m.Snapshot(); len(snap) != 1 || snap[0].RestartCount != 0 || snap[0].LastRestartAt != nil {
+		t.Fatalf("snapshot = %+v, want the no-op restart not counted", snap)
+	}
+}
+
+// TestIntegrationMonitorStoppedBridgeResetsFailureStreak pins that a stopped
+// bridge does not accumulate failures while it is not supposed to be running.
+// Otherwise the first failing probe after it is started again would immediately
+// trip the restart threshold.
+func TestIntegrationMonitorStoppedBridgeResetsFailureStreak(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	var restarts atomic.Int32
+	var running atomic.Bool
+	d := integrationTestDeclaration(server.URL)
+	d.Running = func() bool { return running.Load() }
+	d.Restart = func(context.Context) error {
+		restarts.Add(1)
+		return nil
+	}
+	m := NewIntegrationMonitor(IntegrationMonitorConfig{
+		Declarations: func() []IntegrationDeclaration { return []IntegrationDeclaration{d} },
+		Now:          func() time.Time { return integrationTestNow },
+		ProbeTimeout: time.Second,
+	})
+
+	for i := 0; i < 6; i++ {
+		m.RunOnce(context.Background())
+	}
+	if n := restarts.Load(); n != 0 {
+		t.Fatalf("restarts = %d while the bridge is stopped, want 0", n)
+	}
+
+	running.Store(true)
+	for i := 0; i < 2; i++ {
+		m.RunOnce(context.Background())
+	}
+	if n := restarts.Load(); n != 0 {
+		t.Fatalf("restarts = %d after 2 failing probes, want 0 before failThreshold", n)
+	}
+	m.RunOnce(context.Background())
+	if n := restarts.Load(); n != 1 {
+		t.Fatalf("restarts = %d after 3 failing probes, want 1", n)
+	}
+}
