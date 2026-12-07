@@ -182,6 +182,9 @@ type CollectorConfig struct {
 	// EnableMemoryCgroups limits the local cgroup probe to the worker heartbeat.
 	EnableMemoryCgroups bool
 	// MemoryCgroupsStateDir stores event watermarks across worker restarts.
+	// If the directory was created by another user (e.g. a root-run worker) a
+	// later unprivileged worker cannot write it; telemetry then reports a
+	// reason until the directory is re-owned to the worker user.
 	MemoryCgroupsStateDir string
 }
 

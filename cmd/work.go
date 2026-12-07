@@ -4608,7 +4608,9 @@ func splitAndTrim(s string) []string {
 }
 
 // Keep telemetry outside the tsnet identity directory. Its presence must not
-// make a cleared mesh identity look like saved network state.
+// make a cleared mesh identity look like saved network state. The path is
+// owned by network.MemoryCgroupsStateDir so every caller derives it the
+// same way.
 func workerMemoryCgroupStateDir() string {
-	return filepath.Join(network.GetNodeConfigDir(), "memory-cgroups")
+	return network.MemoryCgroupsStateDir()
 }
