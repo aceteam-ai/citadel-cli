@@ -16,11 +16,11 @@ import (
 // treats as "no signal" (DiskTotalGB<=0) and never blocks.
 func stubHotswapPreflightPass(t *testing.T) {
 	t.Helper()
-	origImg, origWeights := engineImagePresentFn, engineWeightsPresentFn
-	engineImagePresentFn = func(string) bool { return true }
+	origState, origWeights := engineImageStateFn, engineWeightsPresentFn
+	engineImageStateFn = func(string, string) engineImageState { return imagePresent }
 	engineWeightsPresentFn = func(string) bool { return true }
 	t.Cleanup(func() {
-		engineImagePresentFn = origImg
+		engineImageStateFn = origState
 		engineWeightsPresentFn = origWeights
 	})
 }
@@ -150,6 +150,21 @@ func TestResolveInstalledModel_LlamaCppEnvOverrideResolves(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected llamacpp advertised as a swap candidate from persisted LLAMACPP_MODEL, got %+v", engines)
+	}
+}
+
+// TestResolveInstalledModel_LlamaCppShardedPathAgreesWithPersisted pins
+// aceteam-ai/citadel-cli#2201: SERVICE_START persists the resolved GGUF file
+// (shard 00001 of a sharded set, a relative path under the model store), and
+// the hotswap resolver must report exactly that value as the model a stopped
+// llamacpp would load.
+func TestResolveInstalledModel_LlamaCppShardedPathAgreesWithPersisted(t *testing.T) {
+	dir := t.TempDir()
+	const persisted = "UD-Q4_K_XL/Big-UD-Q4_K_XL-00001-of-00003.gguf"
+	writeInstalledEngine(t, dir, "llamacpp", "LLAMACPP_MODEL="+persisted+"\n")
+	c := NewCollector(CollectorConfig{ConfigDir: dir, ModelHotswap: true})
+	if got := c.resolveInstalledModel("llamacpp"); got != persisted {
+		t.Errorf("resolveInstalledModel = %q, want %q", got, persisted)
 	}
 }
 

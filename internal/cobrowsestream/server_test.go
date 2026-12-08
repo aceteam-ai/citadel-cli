@@ -81,8 +81,13 @@ func (s *fakeSession) counts() (attached, detached int) {
 
 func newHarness(t *testing.T, sess Session, f *fakeChrome) *httptest.Server {
 	t.Helper()
+	return newHarnessCfg(t, Config{}, sess, f)
+}
+
+func newHarnessCfg(t *testing.T, cfg Config, sess Session, f *fakeChrome) *httptest.Server {
+	t.Helper()
 	withFakeCDP(t, f) // registers the cdpTargetURL restore cleanup FIRST
-	srv := NewServer(Config{}, sess)
+	srv := NewServer(cfg, sess)
 	srv.SetSilent()
 	mux := http.NewServeMux()
 	mux.HandleFunc(StreamPath, srv.handleStream)

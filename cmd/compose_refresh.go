@@ -158,6 +158,12 @@ func enginePortRecreatorUnchecked(service, composePath string, wantHostPort int)
 		return false, nil
 	}
 
+	// aceteam-ai/citadel-cli#2067: refuse a port-move force-recreate when the
+	// workspace cannot be resolved; the recreated container must not bind a
+	// compose ${CITADEL_WORKSPACE:-...} home default.
+	if err := requireWorkspaceForComposeUp(); err != nil {
+		return false, fmt.Errorf("compose recreate for %s failed: %w", service, err)
+	}
 	Log("compose-refresh: %s: host port moved %d -> %d; force-recreating", service, current, wantHostPort)
 	composeArgs := composeFileArgs(composePath, composePath)
 	composeArgs = append(composeArgs, "up", "-d", "--force-recreate")
@@ -253,15 +259,16 @@ func runningPublishedHostPort(engineBin, containerName string) (int, bool) {
 // pins this set against the actual compose templates so it cannot silently
 // disagree with what #1025/#1060 edited.
 var loopbackDriftEngines = map[string]struct{}{
-	"ollama":        {},
-	"vllm":          {},
-	"llamacpp":      {},
-	"bonsai":        {},
-	"unlimited-ocr": {},
-	"sglang":        {},
-	"extraction":    {},
-	"diffusers":     {},
-	"transcribe":    {},
+	"ollama":          {},
+	"vllm":            {},
+	"llamacpp":        {},
+	"bonsai":          {},
+	"unlimited-ocr":   {},
+	"granite-docling": {},
+	"sglang":          {},
+	"extraction":      {},
+	"diffusers":       {},
+	"transcribe":      {},
 }
 
 // isWildcardHostIP reports whether a published HostIp means "all interfaces".

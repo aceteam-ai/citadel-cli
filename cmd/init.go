@@ -144,6 +144,11 @@ and system user configuration (requires sudo).`,
 		Debug("nexus configured")
 		Debug("config dir: %s", platform.ConfigDir())
 
+		// New nodes enable automatic updates once, before any network or
+		// configuration work. An existing state file is never overwritten, and
+		// --no-auto-update / CITADEL_AUTO_UPDATE=false persist an opt-out.
+		applyInitAutoUpdateDefault()
+
 		// Refuse an explicit --nexus that differs from the control plane this
 		// node is already enrolled against (citadel-cli#1110). Moving fabrics is
 		// an explicit logout+re-enroll, never a silent state-clearing churn.

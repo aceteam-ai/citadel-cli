@@ -7,17 +7,12 @@ import (
 	"context"
 	"encoding/hex"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/aceteam-ai/citadel-cli/internal/hpc"
-	"github.com/aceteam-ai/citadel-cli/internal/network"
 )
 
 // listeningSockets returns this process's listening sockets as inode -> local
@@ -89,41 +84,7 @@ func procHexIP(s string) net.IP {
 // runner) against a fake API and asserts no listening socket of any kind
 // appears: no TCP on any address (loopback included) and no unix socket.
 func TestHPCWorkProcessOpensNoNewListener(t *testing.T) {
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("{}"))
-	}))
-	defer api.Close()
-
-	root := t.TempDir()
-	layout := hpc.Layout{
-		Root: root, JobID: "5",
-		ConfigDir: filepath.Join(root, "config"), HomeDir: filepath.Join(root, "home"),
-		NodeDir: filepath.Join(root, "node"), MachineDir: filepath.Join(root, "machine"),
-		WorkspaceDir: filepath.Join(root, "workspace"),
-	}
-	for _, d := range append(layout.Dirs(), filepath.Join(layout.NodeDir, "network")) {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cfg := "device_api_token: tok\napi_base_url: " + api.URL + "\norg_id: org-1\nfabric_node_id: " + testHPCNodeID + "\n"
-	if err := os.WriteFile(filepath.Join(layout.NodeDir, "config.yaml"), []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	restore, err := network.OverrideStateDirectoriesForTesting(layout.NodeDir, layout.MachineDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	origDirFn := nodeConfigDirFn
-	nodeConfigDirFn = func() string { return layout.NodeDir }
-	t.Setenv("HOME", layout.HomeDir)
-	defer func() {
-		nodeConfigDirFn = origDirFn
-		if err := restore(); err != nil {
-			t.Error(err)
-		}
-	}()
+	layout := newHPCWorkProcessFixture(t)
 
 	before := listeningSockets(t)
 	ctx, cancel := context.WithCancel(context.Background())

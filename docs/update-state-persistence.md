@@ -34,11 +34,33 @@ network-filesystem or distributed-store guarantee is made.
 
 ## Corruption and explicit repair
 
-Missing state keeps the existing default-off policy. Malformed JSON, including a
-trailing extra object delimiter or null, returns ErrStateCorrupt. Unreadable or
-non-regular state paths also remain unverified. Ordinary telemetry and lifecycle
-writes preserve that evidence rather than replacing it with default preferences.
-There is no automatic salvage of an initial JSON object.
+Missing state keeps the existing default-off read policy for a node that
+already exists. A new install writes an explicit preference once (see below).
+Malformed JSON, including a trailing extra object delimiter or null, returns
+ErrStateCorrupt. Unreadable or non-regular state paths also remain unverified.
+Ordinary telemetry and lifecycle writes preserve that evidence rather than
+replacing it with default preferences. There is no automatic salvage of an
+initial JSON object.
+
+## New-install default
+
+`install.sh` and the first `citadel init` enable automatic updates by default
+(#1483), but only when `update/state.json` does not exist. The write uses the same
+sibling lock and atomic publication described above, and records
+`auto_update: true` with `auto_update_configured: true`. It observes existence
+under the lock and never reads or rewrites an existing file, so a saved `false`,
+a saved `true`, a legacy file without the configured marker, and a malformed file
+are all preserved. Corrupt repair remains an explicit `citadel update
+enable|disable` action (#1481).
+
+The installer's `--no-auto-update`, `citadel init --no-auto-update`, and
+`CITADEL_AUTO_UPDATE=false` opt out. On a node with no state file they record an
+explicit `auto_update: false` so a later init or setup run cannot silently turn
+updates back on. `CITADEL_NO_AUTO_UPDATE` keeps its existing full opt-out
+meaning. Rerunning init never changes an installed node's preference.
+Homebrew- and desktop-managed binaries skip the new-install write and keep their
+existing manual update paths. Check the persisted value with `citadel update
+status`.
 
 Corruption replaces only the file-sourced preference with unknown. The effective
 policy still follows opt-out/dev veto, then flag, then environment, then the
@@ -61,7 +83,9 @@ Before replacement it attempts a 0600, owner-preserving sibling copy named
 the requested repair; incomplete copies are removed, and prior copies are never
 overwritten. No backup is created for an ordinary telemetry write or valid state.
 Unreadable files are refused rather than replaced. Valid state retains its
-other fields. No source change repairs a live node or enables updates by itself.
+other fields. No source change repairs an existing live node's state or enables
+updates there by itself; only new-install setup records the default-on
+preference once.
 
 ## Verification
 

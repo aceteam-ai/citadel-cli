@@ -211,6 +211,14 @@ Or as a one-liner:
 brew install aceteam-ai/tap/citadel
 ```
 
+> **Note for sign-in autostart.** The macOS setup page and
+> `citadel worker autostart enable` install a per-user LaunchAgent that runs
+> Citadel at sign-in. It refuses an executable when any folder above the
+> binary is writable by group or other -- which includes an Intel Homebrew
+> `/usr/local/bin` (typically `user:admin` 775). If the agent refuses the
+> Homebrew path, install Citadel under `~/.local/bin` instead (the one-line
+> installer above does this).
+
 #### Go Install
 
 If you have Go 1.21+ installed:
@@ -304,6 +312,23 @@ winget install AceTeam.Citadel
 ## Updating
 
 Citadel includes built-in auto-update detection. When running `citadel work`, it checks for updates once per day and notifies you if a new version is available.
+
+Fresh installs enable automatic updates by default: `install.sh` and the first `citadel init` record `auto_update: true` when no update state exists yet. Nodes that already have `update/state.json` keep their saved setting. Homebrew- and desktop-managed binaries keep their existing manual update paths.
+
+To opt out on a new node, use any of:
+
+```bash
+# Installer argument
+curl -fsSL https://get.aceteam.ai/citadel | sudo -E CITADEL_AUTHKEY=xxx bash -s -- --no-auto-update
+
+# Or during init
+sudo citadel init --no-auto-update
+
+# Or via the environment
+CITADEL_AUTO_UPDATE=false sudo -E CITADEL_AUTHKEY=xxx bash install.sh
+```
+
+After setup, `citadel update disable` (and `citadel update enable`) remains the runtime toggle. Check the persisted setting with `citadel update status`; it prints `Auto-update: true` or `Auto-update: false`.
 
 ### Update Methods by Installation Type
 

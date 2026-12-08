@@ -57,6 +57,8 @@ citadel service uninstall # Remove the service
 
 Citadel checks for updates daily by default. When a new version is available, it is downloaded and applied automatically.
 
+Fresh installs enable auto-update by default: `install.sh` and the first `citadel init` write `auto_update: true` when no update state file exists. Existing nodes keep their saved setting. To opt out on a new node, pass `--no-auto-update` to `install.sh` or `citadel init`, or set `CITADEL_AUTO_UPDATE=false`. Homebrew- and desktop-managed installs keep their manual update paths.
+
 Manage auto-update behavior:
 
 ```bash
@@ -67,6 +69,8 @@ citadel update rollback   # Roll back to the previous version
 citadel update disable    # Disable automatic updates
 citadel update enable     # Re-enable automatic updates
 ```
+
+`citadel update status` prints the persisted preference as `Auto-update: true` or `Auto-update: false`.
 
 ## Environment Variables
 
