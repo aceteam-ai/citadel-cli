@@ -287,6 +287,9 @@ const (
 	JobTypeInstanceProvision = "INSTANCE_PROVISION" // Clone + size + mesh-enroll + start a new instance VM
 	JobTypeInstanceStart     = "INSTANCE_START"     // Start an existing instance VM
 	JobTypeInstanceStop      = "INSTANCE_STOP"      // Stop an existing instance VM
+	JobTypeInstanceSuspend   = "INSTANCE_SUSPEND"   // Suspend an instance VM (qm suspend), optionally to disk
+	JobTypeInstanceResume    = "INSTANCE_RESUME"    // Resume a suspended instance VM (qm resume)
+	JobTypeInstanceSnapshot  = "INSTANCE_SNAPSHOT"  // Convert an instance VM into a forkable template (qm template)
 	JobTypeInstanceDestroy   = "INSTANCE_DESTROY"   // Destroy an instance VM and its resources
 	JobTypeInstanceStatus    = "INSTANCE_STATUS"    // Report an instance VM's live status
 )
@@ -375,6 +378,9 @@ var allKnownJobTypes = []string{
 	JobTypeInstanceProvision,
 	JobTypeInstanceStart,
 	JobTypeInstanceStop,
+	JobTypeInstanceSuspend,
+	JobTypeInstanceResume,
+	JobTypeInstanceSnapshot,
 	JobTypeInstanceDestroy,
 	JobTypeInstanceStatus,
 }

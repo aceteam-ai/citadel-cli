@@ -35,6 +35,24 @@ func (f *fakeInstanceProvider) Stop(ctx context.Context, ref proxmox.InstanceRef
 	return f.failWith
 }
 
+func (f *fakeInstanceProvider) Suspend(ctx context.Context, ref proxmox.InstanceRef, toDisk bool) error {
+	f.calls = append(f.calls, fmt.Sprintf("suspend:%d:%t", ref.VMID, toDisk))
+	return f.failWith
+}
+
+func (f *fakeInstanceProvider) Resume(ctx context.Context, ref proxmox.InstanceRef) error {
+	f.calls = append(f.calls, fmt.Sprintf("resume:%d", ref.VMID))
+	return f.failWith
+}
+
+func (f *fakeInstanceProvider) Snapshot(ctx context.Context, ref proxmox.InstanceRef) (*proxmox.InstanceSnapshot, error) {
+	f.calls = append(f.calls, fmt.Sprintf("snapshot:%d", ref.VMID))
+	if f.failWith != nil {
+		return nil, f.failWith
+	}
+	return &proxmox.InstanceSnapshot{VMID: ref.VMID, PVENode: "pve1", Template: true, Status: "stopped"}, nil
+}
+
 func (f *fakeInstanceProvider) Destroy(ctx context.Context, ref proxmox.InstanceRef, instanceID string) error {
 	f.calls = append(f.calls, fmt.Sprintf("destroy:%d:%s", ref.VMID, instanceID))
 	return f.failWith
@@ -76,6 +94,7 @@ func TestInstanceHandlerCanHandle(t *testing.T) {
 	h := newTestInstanceHandler(&fakeInstanceProvider{}, nil)
 	for _, jt := range []string{
 		JobTypeInstanceProvision, JobTypeInstanceStart, JobTypeInstanceStop,
+		JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot,
 		JobTypeInstanceDestroy, JobTypeInstanceStatus,
 	} {
 		if !h.CanHandle(jt) {
@@ -262,5 +281,141 @@ func TestInstanceHandlerStatusPayloadUsesNumericVMID(t *testing.T) {
 	}
 	if fake.calls[0] != "status:105" {
 		t.Errorf("vmid not decoded from float64: %v", fake.calls)
+	}
+}
+
+func TestInstanceHandlerSuspendReportsActualState(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		payload    map[string]any
+		wantCall   string
+		wantStatus string
+	}{
+		{
+			name:       "to RAM",
+			payload:    map[string]any{"instance_id": "i-1", "vmid": 105, "pve_node": "pve1"},
+			wantCall:   "suspend:105:false",
+			wantStatus: "paused",
+		},
+		{
+			name:       "to disk",
+			payload:    map[string]any{"instance_id": "i-1", "vmid": 105, "pve_node": "pve1", "to_disk": true},
+			wantCall:   "suspend:105:true",
+			wantStatus: "stopped",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeInstanceProvider{statusRes: &proxmox.InstanceStatus{VMID: 105, Status: tc.wantStatus}}
+			h := newTestInstanceHandler(fake, nil)
+			res, err := h.Execute(context.Background(), instanceJob(JobTypeInstanceSuspend, perNodeQueue, tc.payload), &NoOpStreamWriter{})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if res.Status != JobStatusSuccess {
+				t.Fatalf("expected success, got %s: %v", res.Status, res.Error)
+			}
+			if res.Output["state"] != tc.wantStatus {
+				t.Errorf("state = %v, want actual hypervisor state %q", res.Output["state"], tc.wantStatus)
+			}
+			if len(fake.calls) != 2 || fake.calls[0] != tc.wantCall || fake.calls[1] != "status:105" {
+				t.Errorf("unexpected calls: %v", fake.calls)
+			}
+		})
+	}
+}
+
+func TestInstanceHandlerSuspendFailsClosedWhenStillRunning(t *testing.T) {
+	// The provider accepts the suspend but the hypervisor still reports running:
+	// the job must fail with the observed state, never report the requested one.
+	fake := &fakeInstanceProvider{}
+	h := newTestInstanceHandler(fake, nil)
+	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceSuspend, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if res.Status != JobStatusFailure {
+		t.Fatalf("expected failure, got %s", res.Status)
+	}
+	if res.Output["state"] != "running" {
+		t.Errorf("state = %v, want the observed \"running\"", res.Output["state"])
+	}
+	if res.Error == nil || !strings.Contains(res.Error.Error(), "after suspend") {
+		t.Errorf("expected a fail-closed suspend error, got %v", res.Error)
+	}
+}
+
+func TestInstanceHandlerResumeReportsActualState(t *testing.T) {
+	fake := &fakeInstanceProvider{statusRes: &proxmox.InstanceStatus{VMID: 105, Status: "running"}}
+	h := newTestInstanceHandler(fake, nil)
+	res, err := h.Execute(context.Background(), instanceJob(JobTypeInstanceResume, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105, "pve_node": "pve1",
+	}), &NoOpStreamWriter{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Status != JobStatusSuccess {
+		t.Fatalf("expected success, got %s: %v", res.Status, res.Error)
+	}
+	if res.Output["state"] != "running" {
+		t.Errorf("state = %v, want \"running\"", res.Output["state"])
+	}
+	if len(fake.calls) != 2 || fake.calls[0] != "resume:105" || fake.calls[1] != "status:105" {
+		t.Errorf("unexpected calls: %v", fake.calls)
+	}
+}
+
+func TestInstanceHandlerResumeFailsClosedWhenNotRunning(t *testing.T) {
+	fake := &fakeInstanceProvider{statusRes: &proxmox.InstanceStatus{VMID: 105, Status: "paused"}}
+	h := newTestInstanceHandler(fake, nil)
+	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceResume, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if res.Status != JobStatusFailure {
+		t.Fatalf("expected failure, got %s", res.Status)
+	}
+	if res.Output["state"] != "paused" {
+		t.Errorf("state = %v, want the observed \"paused\"", res.Output["state"])
+	}
+}
+
+func TestInstanceHandlerSnapshotReportsTemplate(t *testing.T) {
+	fake := &fakeInstanceProvider{}
+	h := newTestInstanceHandler(fake, nil)
+	res, err := h.Execute(context.Background(), instanceJob(JobTypeInstanceSnapshot, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Status != JobStatusSuccess {
+		t.Fatalf("expected success, got %s: %v", res.Status, res.Error)
+	}
+	if res.Output["template"] != true || res.Output["state"] != "stopped" || res.Output["pve_node"] != "pve1" {
+		t.Errorf("unexpected output: %v", res.Output)
+	}
+	if len(fake.calls) != 1 || fake.calls[0] != "snapshot:105" {
+		t.Errorf("unexpected calls: %v", fake.calls)
+	}
+}
+
+func TestInstanceHandlerSnapshotFailureRetries(t *testing.T) {
+	fake := &fakeInstanceProvider{failWith: errors.New("VM is running")}
+	h := newTestInstanceHandler(fake, nil)
+	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceSnapshot, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if res.Status != JobStatusRetry {
+		t.Fatalf("expected retry on transient snapshot failure, got %s", res.Status)
+	}
+}
+
+func TestInstanceHandlerNewLifecycleOpsRequireVMID(t *testing.T) {
+	for _, jt := range []string{JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot} {
+		h := newTestInstanceHandler(&fakeInstanceProvider{}, nil)
+		res, _ := h.Execute(context.Background(), instanceJob(jt, perNodeQueue, map[string]any{
+			"instance_id": "i-1",
+		}), &NoOpStreamWriter{})
+		if res.Status != JobStatusFailure {
+			t.Errorf("%s: expected failure without vmid, got %s", jt, res.Status)
+		}
 	}
 }

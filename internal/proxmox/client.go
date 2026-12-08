@@ -345,6 +345,27 @@ func (c *Client) RebootGuest(ctx context.Context, node, guestType string, vmid i
 	return err
 }
 
+// SuspendGuest suspends a VM or container ("qm suspend" / "pct suspend").
+// For QEMU, toDisk saves the guest state to disk instead of keeping the RAM
+// image resident -- the only form that actually frees memory.
+func (c *Client) SuspendGuest(ctx context.Context, node, guestType string, vmid int, toDisk bool) error {
+	path := fmt.Sprintf("/nodes/%s/%s/%d/status/suspend", node, guestType, vmid)
+	var form url.Values
+	// LXC suspend always writes state to disk; "todisk" is a QEMU-only knob.
+	if toDisk && guestType == "qemu" {
+		form = url.Values{"todisk": {"1"}}
+	}
+	_, err := c.post(ctx, path, form)
+	return err
+}
+
+// ResumeGuest resumes a suspended VM or container ("qm resume" / "pct resume").
+func (c *Client) ResumeGuest(ctx context.Context, node, guestType string, vmid int) error {
+	path := fmt.Sprintf("/nodes/%s/%s/%d/status/resume", node, guestType, vmid)
+	_, err := c.post(ctx, path, nil)
+	return err
+}
+
 // GetGuestConfig returns the configuration of a VM or container as raw JSON.
 func (c *Client) GetGuestConfig(ctx context.Context, node, guestType string, vmid int) (json.RawMessage, error) {
 	path := fmt.Sprintf("/nodes/%s/%s/%d/config", node, guestType, vmid)

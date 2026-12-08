@@ -109,6 +109,28 @@ func (c *Client) ResizeDisk(ctx context.Context, node string, vmid int, disk, si
 	return err
 }
 
+// ConvertToTemplate turns a stopped VM into a template that can be cloned
+// ("qm template"). Returns the UPID of the asynchronous task, or "" when the
+// API answered synchronously (older PVE versions return null data).
+func (c *Client) ConvertToTemplate(ctx context.Context, node string, vmid int) (string, error) {
+	data, err := c.post(ctx, fmt.Sprintf("/nodes/%s/qemu/%d/template", node, vmid), nil)
+	if err != nil {
+		return "", err
+	}
+	// Older PVE versions answer null (no task): the conversion ran synchronously.
+	if len(data) == 0 || string(data) == "null" {
+		return "", nil
+	}
+	var upid string
+	if err := json.Unmarshal(data, &upid); err != nil {
+		return "", fmt.Errorf("parsing template task: %w", err)
+	}
+	if !strings.HasPrefix(upid, "UPID:") {
+		return "", fmt.Errorf("unexpected template response %q", upid)
+	}
+	return upid, nil
+}
+
 // DeleteVM destroys a VM and (with purge) all its references (backups, replication
 // jobs) and unreferenced disks. Returns the UPID of the asynchronous delete task.
 func (c *Client) DeleteVM(ctx context.Context, node string, vmid int, purge bool) (string, error) {

@@ -1,11 +1,18 @@
 // internal/worker/instance_handler.go
 //
-// INSTANCE_* job handlers (aceteam#5963): EC2-style instance provisioning as a
-// fabric capability. The platform dispatches org-scoped INSTANCE_PROVISION /
-// INSTANCE_START / INSTANCE_STOP / INSTANCE_DESTROY / INSTANCE_STATUS jobs to
-// nodes advertising the `hypervisor:proxmox` capability tag; this handler
+// INSTANCE_* job handlers (aceteam#5963, aceteam#6756): EC2-style instance
+// provisioning as a fabric capability. The platform dispatches org-scoped
+// INSTANCE_PROVISION / INSTANCE_START / INSTANCE_STOP / INSTANCE_SUSPEND /
+// INSTANCE_RESUME / INSTANCE_SNAPSHOT / INSTANCE_DESTROY / INSTANCE_STATUS jobs
+// to nodes advertising the `hypervisor:proxmox` capability tag; this handler
 // drives the local hypervisor through an injected provider (the live one wraps
 // internal/proxmox.Provisioner).
+//
+// Suspend/resume/snapshot back scale-to-zero + snapshot/fork: suspend releases
+// the guest (to disk when to_disk is set), resume brings it back, and snapshot
+// converts the stopped guest into a template that forks clone from. Each of
+// these reads the hypervisor's ACTUAL state back and fails closed rather than
+// reporting the state the job asked for.
 //
 // # Queue gating
 //
@@ -36,6 +43,9 @@ type InstanceProvider interface {
 	Provision(ctx context.Context, req proxmox.ProvisionRequest) (*proxmox.ProvisionResult, error)
 	Start(ctx context.Context, ref proxmox.InstanceRef) error
 	Stop(ctx context.Context, ref proxmox.InstanceRef) error
+	Suspend(ctx context.Context, ref proxmox.InstanceRef, toDisk bool) error
+	Resume(ctx context.Context, ref proxmox.InstanceRef) error
+	Snapshot(ctx context.Context, ref proxmox.InstanceRef) (*proxmox.InstanceSnapshot, error)
 	Destroy(ctx context.Context, ref proxmox.InstanceRef, instanceID string) error
 	Status(ctx context.Context, ref proxmox.InstanceRef) (*proxmox.InstanceStatus, error)
 }
@@ -76,6 +86,7 @@ func NewInstanceHandler(cfg InstanceHandlerConfig) *InstanceHandler {
 func (h *InstanceHandler) CanHandle(jobType string) bool {
 	switch jobType {
 	case JobTypeInstanceProvision, JobTypeInstanceStart, JobTypeInstanceStop,
+		JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot,
 		JobTypeInstanceDestroy, JobTypeInstanceStatus:
 		return true
 	}
@@ -94,6 +105,9 @@ type instancePayload struct {
 	SSHAuthorizedKeys []string `json:"ssh_authorized_keys"`
 	VMID              int      `json:"vmid"`
 	PVENode           string   `json:"pve_node"`
+	// ToDisk makes INSTANCE_SUSPEND write the guest state to disk (qm suspend
+	// --todisk) so the VM's RAM is released. Absent/false keeps it in RAM.
+	ToDisk bool `json:"to_disk"`
 }
 
 // Execute dispatches one INSTANCE_* job to the provider.
@@ -122,7 +136,9 @@ func (h *InstanceHandler) Execute(ctx context.Context, job *Job, stream StreamWr
 	switch job.Type {
 	case JobTypeInstanceProvision:
 		return h.provision(ctx, provider, p)
-	case JobTypeInstanceStart, JobTypeInstanceStop, JobTypeInstanceDestroy, JobTypeInstanceStatus:
+	case JobTypeInstanceStart, JobTypeInstanceStop,
+		JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot,
+		JobTypeInstanceDestroy, JobTypeInstanceStatus:
 		return h.lifecycle(ctx, provider, job.Type, p)
 	default:
 		return h.failure(fmt.Errorf("unhandled instance job type %q", job.Type)), nil
@@ -188,6 +204,18 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 	case JobTypeInstanceStop:
 		err = provider.Stop(ctx, ref)
 		out["state"] = "stopped"
+	case JobTypeInstanceSuspend:
+		err = provider.Suspend(ctx, ref, p.ToDisk)
+	case JobTypeInstanceResume:
+		err = provider.Resume(ctx, ref)
+	case JobTypeInstanceSnapshot:
+		var snap *proxmox.InstanceSnapshot
+		snap, err = provider.Snapshot(ctx, ref)
+		if err == nil {
+			out["state"] = snap.Status
+			out["pve_node"] = snap.PVENode
+			out["template"] = snap.Template
+		}
 	case JobTypeInstanceDestroy:
 		err = provider.Destroy(ctx, ref, p.InstanceID)
 		out["state"] = "destroyed"
@@ -206,7 +234,44 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 		// worth a retry (DLQ-bounded by the runner's MaxAttempts).
 		return h.retry(fmt.Errorf("%s: %w", jobType, err)), nil
 	}
+	// Suspend/Resume report the hypervisor's ACTUAL state instead of the state
+	// the job asked for. A guest still running after a suspend (or not running
+	// after a resume) must not be reported as success, and a state we could not
+	// read back is not success either (fail closed).
+	if jobType == JobTypeInstanceSuspend || jobType == JobTypeInstanceResume {
+		st, serr := provider.Status(ctx, ref)
+		if serr != nil {
+			verr := fmt.Errorf("%s: state issued but could not be read back: %w", jobType, serr)
+			out["error"] = verr.Error()
+			return &JobResult{Status: JobStatusFailure, Error: verr, Output: out}, nil
+		}
+		out["state"] = st.Status
+		if verr := verifyLifecycleState(jobType, st.Status); verr != nil {
+			out["error"] = verr.Error()
+			return &JobResult{Status: JobStatusFailure, Error: verr, Output: out}, nil
+		}
+	}
 	return &JobResult{Status: JobStatusSuccess, Output: out}, nil
+}
+
+// verifyLifecycleState checks a status read back after a suspend/resume against
+// the state the job is meant to produce. PVE reports "paused" when a QEMU guest
+// was suspended to RAM and "stopped" when its state was written to disk; either
+// means the guest is no longer running. A resume must land on "running".
+func verifyLifecycleState(jobType, state string) error {
+	switch jobType {
+	case JobTypeInstanceSuspend:
+		switch state {
+		case "paused", "suspended", "stopped":
+			return nil
+		}
+		return fmt.Errorf("%s: guest still reports state %q after suspend", jobType, state)
+	case JobTypeInstanceResume:
+		if state != "running" {
+			return fmt.Errorf("%s: guest reports state %q after resume, expected \"running\"", jobType, state)
+		}
+	}
+	return nil
 }
 
 // isInstanceQueue reports whether a source queue is allowed to carry

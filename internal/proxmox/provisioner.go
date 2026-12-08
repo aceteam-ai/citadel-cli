@@ -22,6 +22,7 @@ package proxmox
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -122,10 +123,18 @@ type InstanceRef struct {
 // InstanceStatus reports the live state of an instance VM.
 type InstanceStatus struct {
 	VMID          int    `json:"vmid"`
-	Status        string `json:"status"` // "running" | "stopped"
+	Status        string `json:"status"` // "running" | "stopped" | "paused"
 	UptimeSeconds int64  `json:"uptime_seconds"`
 	CPUs          int    `json:"cpus"`
 	MaxMemBytes   int64  `json:"max_mem_bytes"`
+}
+
+// InstanceSnapshot reports a VM that was converted into a forkable template.
+type InstanceSnapshot struct {
+	VMID     int    `json:"vmid"`
+	PVENode  string `json:"pve_node"`
+	Template bool   `json:"template"`
+	Status   string `json:"status"`
 }
 
 // SnippetStore persists cloud-init user-data snippets where the PVE storage
@@ -394,6 +403,58 @@ func (p *Provisioner) Start(ctx context.Context, ref InstanceRef) error {
 // Stop force-stops an instance VM.
 func (p *Provisioner) Stop(ctx context.Context, ref InstanceRef) error {
 	return p.client.StopGuest(ctx, p.node(ref), "qemu", ref.VMID)
+}
+
+// Suspend suspends an instance VM ("qm suspend"). With toDisk the guest state
+// is written to disk so the VM's RAM is released -- what scale-to-zero needs;
+// otherwise the state stays resident in RAM.
+func (p *Provisioner) Suspend(ctx context.Context, ref InstanceRef, toDisk bool) error {
+	return p.client.SuspendGuest(ctx, p.node(ref), "qemu", ref.VMID, toDisk)
+}
+
+// Resume resumes a suspended instance VM ("qm resume").
+func (p *Provisioner) Resume(ctx context.Context, ref InstanceRef) error {
+	return p.client.ResumeGuest(ctx, p.node(ref), "qemu", ref.VMID)
+}
+
+// Snapshot converts an instance VM into a template that forks clone from
+// ("qm template"). Conversion requires a stopped guest and is not reversible,
+// so this fails closed rather than stopping a live VM behind the platform's
+// back. The returned result is read back from the hypervisor, not assumed.
+func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceSnapshot, error) {
+	node := p.node(ref)
+	st, err := p.client.GetGuestStatus(ctx, node, "qemu", ref.VMID)
+	if err != nil {
+		return nil, fmt.Errorf("reading VM %d status before snapshot: %w", ref.VMID, err)
+	}
+	if st.Status != "stopped" {
+		return nil, fmt.Errorf(
+			"VM %d is %s: stop it (or suspend it to disk) before snapshotting", ref.VMID, st.Status)
+	}
+	upid, err := p.client.ConvertToTemplate(ctx, node, ref.VMID)
+	if err != nil {
+		return nil, fmt.Errorf("converting VM %d to template: %w", ref.VMID, err)
+	}
+	if upid != "" {
+		if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
+			return nil, fmt.Errorf("template task for VM %d: %w", ref.VMID, err)
+		}
+	}
+	// Verify the durable state forks depend on, rather than trusting the task.
+	cfg, err := p.client.GetGuestConfig(ctx, node, "qemu", ref.VMID)
+	if err != nil {
+		return nil, fmt.Errorf("reading VM %d config after snapshot: %w", ref.VMID, err)
+	}
+	var conf struct {
+		Template int `json:"template"`
+	}
+	if err := json.Unmarshal(cfg, &conf); err != nil {
+		return nil, fmt.Errorf("parsing VM %d config after snapshot: %w", ref.VMID, err)
+	}
+	if conf.Template != 1 {
+		return nil, fmt.Errorf("VM %d is not a template after snapshot", ref.VMID)
+	}
+	return &InstanceSnapshot{VMID: ref.VMID, PVENode: node, Template: true, Status: st.Status}, nil
 }
 
 // Destroy stops (best-effort) and deletes an instance VM plus its snippet.

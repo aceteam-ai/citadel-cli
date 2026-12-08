@@ -41,6 +41,14 @@ type pveMock struct {
 	deleted    bool
 	failClone  bool
 	failResize bool
+
+	// Lifecycle state for suspend/resume/snapshot tests.
+	status            string // status/current answer (default "running")
+	suspended         bool
+	suspendedToDisk   bool
+	resumed           bool
+	convertedTemplate bool
+	configTemplate    int
 }
 
 func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
@@ -90,11 +98,27 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/stop"):
 		m.stopped = true
 		w.Write([]byte(`{"data":null}`))
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/suspend"):
+		m.suspended = true
+		m.suspendedToDisk = r.PostForm.Get("todisk") == "1"
+		w.Write([]byte(`{"data":null}`))
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/resume"):
+		m.resumed = true
+		w.Write([]byte(`{"data":null}`))
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/template"):
+		m.convertedTemplate = true
+		w.Write([]byte(`{"data":"UPID:pve1:0003:qmtemplate:"}`))
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/config"):
+		fmt.Fprintf(w, `{"data":{"template":%d}}`, m.configTemplate)
 	case r.Method == http.MethodDelete && strings.Contains(path, "/qemu/"):
 		m.deleted = true
 		w.Write([]byte(`{"data":"UPID:pve1:0002:qmdestroy:"}`))
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/status/current"):
-		w.Write([]byte(`{"data":{"status":"running","vmid":105,"uptime":42,"cpus":2,"maxmem":4294967296}}`))
+		status := m.status
+		if status == "" {
+			status = "running"
+		}
+		fmt.Fprintf(w, `{"data":{"status":%q,"vmid":105,"uptime":42,"cpus":2,"maxmem":4294967296}}`, status)
 	default:
 		m.t.Errorf("unexpected request: %s %s", r.Method, path)
 		http.Error(w, "not found", 404)
@@ -332,5 +356,71 @@ func TestSanitizeName(t *testing.T) {
 		if got := sanitizeName(in); got != want {
 			t.Errorf("sanitizeName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestSuspendAndResume(t *testing.T) {
+	mock := &pveMock{t: t}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	ref := InstanceRef{VMID: 105}
+
+	if err := p.Suspend(context.Background(), ref, false); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	if !mock.suspended || mock.suspendedToDisk {
+		t.Errorf("expected a suspend to RAM, got suspended=%v toDisk=%v", mock.suspended, mock.suspendedToDisk)
+	}
+	if err := p.Suspend(context.Background(), ref, true); err != nil {
+		t.Fatalf("Suspend(toDisk): %v", err)
+	}
+	if !mock.suspendedToDisk {
+		t.Error("expected todisk=1 on a to-disk suspend")
+	}
+	if err := p.Resume(context.Background(), ref); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if !mock.resumed {
+		t.Error("expected the resume endpoint to be called")
+	}
+}
+
+func TestSnapshotRefusesRunningGuest(t *testing.T) {
+	mock := &pveMock{t: t} // status defaults to "running"
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	_, err := p.Snapshot(context.Background(), InstanceRef{VMID: 105})
+	if err == nil {
+		t.Fatal("expected a refusal for a running guest")
+	}
+	if !strings.Contains(err.Error(), "stop it") {
+		t.Errorf("expected a stop-first error, got %v", err)
+	}
+	if mock.convertedTemplate {
+		t.Error("must not convert a running VM into a template")
+	}
+}
+
+func TestSnapshotConvertsToTemplate(t *testing.T) {
+	mock := &pveMock{t: t, status: "stopped", configTemplate: 1}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	snap, err := p.Snapshot(context.Background(), InstanceRef{VMID: 105})
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if !mock.convertedTemplate {
+		t.Error("expected the template endpoint to be called")
+	}
+	if snap.VMID != 105 || snap.PVENode != "pve1" || !snap.Template || snap.Status != "stopped" {
+		t.Errorf("unexpected snapshot result: %+v", snap)
+	}
+}
+
+func TestSnapshotFailsClosedWhenConfigIsNotTemplate(t *testing.T) {
+	// The API accepted the conversion but the config still says it is a plain
+	// VM: reporting success would hand the platform an unusable fork source.
+	mock := &pveMock{t: t, status: "stopped", configTemplate: 0}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	if _, err := p.Snapshot(context.Background(), InstanceRef{VMID: 105}); err == nil ||
+		!strings.Contains(err.Error(), "not a template") {
+		t.Fatalf("expected a fail-closed template error, got %v", err)
 	}
 }
