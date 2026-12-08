@@ -1800,6 +1800,15 @@ func (h *ServiceHandler) prepareEmbeddedComposeForStart(svc manifestService) err
 	return h.ensureEmbeddedComposeFile(svc.Name)
 }
 
+// logComposeSwitch records a host-template switch in the shared dated log and
+// always echoes it to stderr, the stream the systemd worker unit captures in
+// the journal. The file log alone is not journal-visible (aceteam-ai/citadel-cli#1545).
+func logComposeSwitch(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	clilog.Write("info", msg)
+	fmt.Fprintln(os.Stderr, msg)
+}
+
 // ensureEmbeddedComposeFile writes the embedded compose file for name into
 // ConfigDir/services/<name>.yml, reconciling the CPU/GPU flavor of known Linux
 // Ollama/llama.cpp files even when they already exist. Mirrors
@@ -1837,7 +1846,7 @@ func (h *ServiceHandler) ensureEmbeddedComposeFile(name string) error {
 	destPath := filepath.Join(servicesDir, name+".yml")
 	override := strings.TrimSpace(os.Getenv("CITADEL_NODE_DIR"))
 	if runtime.GOOS == "linux" && !selection.PreserveExisting {
-		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, name, content, override, func(format string, args ...any) { clilog.Writef("info", format, args...) }); err != nil {
+		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, name, content, override, logComposeSwitch); err != nil {
 			return fmt.Errorf("reconcile host compose for %q: %w", name, err)
 		}
 	}
@@ -2483,7 +2492,16 @@ func (h *ServiceHandler) composeEnv() []string {
 // cannot become policy while Ollama retains automatic concurrency. An invalid
 // bind or negative policy value is a hard error the caller surfaces as a start
 // failure. The policy entry is the final, sole copy of its key.
+//
+// An unresolved workspace (WorkspaceDir empty, aceteam-ai/citadel-cli#2067) is
+// likewise a hard error: this env drives `docker compose up`, and injecting no
+// CITADEL_WORKSPACE would let a workspace-binding compose file (the meeting
+// stack's ${CITADEL_WORKSPACE:-...} default) bind the home default of whoever
+// runs compose instead of failing loudly.
 func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, ollamaMaxLoaded *int, ollamaKeepAlive *string, threads *int, extraArgs []string) ([]string, error) {
+	if h.WorkspaceDir == "" {
+		return nil, fmt.Errorf("node workspace unresolved; refusing compose up for %s -- a workspace bind would silently fall back to the compose file's default (#2067)", serviceName)
+	}
 	entry, inject, err := embeddedservices.BindEnv(serviceName, bind)
 	if err != nil {
 		return nil, err
