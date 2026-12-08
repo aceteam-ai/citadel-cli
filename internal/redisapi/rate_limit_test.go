@@ -133,6 +133,64 @@ func TestNonConsume429BoundsMessageAndLog(t *testing.T) {
 	}
 }
 
+// Ping is a non-consume route whose 429 error is logged by cmd/work.go at
+// startup. Its response body can be arbitrarily large, so the message it returns
+// and the line it logs must be bounded like every other non-consume 429
+// (citadel-cli#2369).
+func TestPing429BoundsMessageAndLog(t *testing.T) {
+	const head = "synthetic-ping-message-head"
+	const tail = "synthetic-ping-message-tail"
+	message := head + strings.Repeat("x", 4096) + tail
+	body := fmt.Sprintf(`{"error":%q,"limit":50000,"window":"day","retry_after":3}`, message)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	var logs []string
+	client := NewClient(ClientConfig{BaseURL: srv.URL, Token: "synthetic-token", DebugFunc: func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}})
+	defer client.Close()
+
+	err := client.Ping(context.Background())
+	limited, ok := AsRateLimitError(err)
+	if !ok {
+		t.Fatalf("want typed RateLimitError, got %v", err)
+	}
+	if limited.Message == message || !strings.Contains(limited.Message, "... (") {
+		t.Fatalf("response-derived Message was not bounded: %d bytes", len(limited.Message))
+	}
+	if strings.Contains(limited.Message, tail) || strings.Contains(err.Error(), tail) {
+		t.Fatal("oversized response tail reached the ping error message")
+	}
+	if len(limited.Message) > maxErrorBodyBytes+64 {
+		t.Fatalf("bounded Message is still %d bytes", len(limited.Message))
+	}
+	if limited.Body == body || strings.Contains(limited.Body, tail) || len(limited.Body) > maxErrorBodyBytes+64 {
+		t.Fatalf("retained Body was not bounded: %d bytes", len(limited.Body))
+	}
+	if limited.Limit != 50000 || limited.Window != "day" || limited.RetryAfter != 3*time.Second {
+		t.Fatalf("typed hints lost while bounding text: %+v", limited)
+	}
+	loggedBody := 0
+	for _, line := range logs {
+		if strings.Contains(line, tail) {
+			t.Fatal("oversized response tail reached the debug log")
+		}
+		if strings.Contains(line, head) {
+			loggedBody++
+			if len(line) > maxErrorBodyBytes+128 {
+				t.Fatalf("debug log line is %d bytes; oversized ping 429 body was not bounded", len(line))
+			}
+		}
+	}
+	if loggedBody == 0 {
+		t.Fatal("ping 429 response was not logged")
+	}
+}
+
 // noteRateLimited and clearRateLimited used to publish the "since" and
 // "retry after" fields as two independent atomics. A reader could then observe
 // an open window with a zero wait (or a stale wait) even though both writers
