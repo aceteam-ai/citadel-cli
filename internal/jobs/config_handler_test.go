@@ -445,3 +445,129 @@ func TestApplyDeviceConfigComposeEnvOmitsUnsetWorkspace(t *testing.T) {
 		}
 	}
 }
+
+// TestUpdateManifest_PreservesPinnedModelsAndAgentsProbeUser pins
+// citadel-cli#2232: both keys are operator-set in citadel.yaml and must
+// survive an APPLY_DEVICE_CONFIG rewrite of the whole file.
+func TestUpdateManifest_PreservesPinnedModelsAndAgentsProbeUser(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "citadel.yaml")
+
+	initial := `node:
+  name: existing-node
+  tags: [gpu]
+pinned_models:
+  - org/model-a
+  - model-b.gguf
+agents_probe_user: operator
+`
+	if err := os.WriteFile(manifestPath, []byte(initial), 0600); err != nil {
+		t.Fatalf("seed manifest: %v", err)
+	}
+
+	h := NewConfigHandler(dir)
+	if err := h.updateManifest(dir, &DeviceConfig{DeviceName: "existing-node"}); err != nil {
+		t.Fatalf("updateManifest: %v", err)
+	}
+
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var got CitadelManifest
+	if err := yaml.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal round-tripped manifest: %v", err)
+	}
+	if want := []string{"org/model-a", "model-b.gguf"}; !reflect.DeepEqual(got.PinnedModels, want) {
+		t.Fatalf("pinned_models lost in round-trip: got %v, want %v\n%s", got.PinnedModels, want, data)
+	}
+	if got.AgentsProbeUser != "operator" {
+		t.Fatalf("agents_probe_user lost in round-trip: got %q\n%s", got.AgentsProbeUser, data)
+	}
+}
+
+// TestDeviceConfig_NVRTogglesUnmarshal pins the absent(nil)-vs-explicit pointer
+// contract for the #1299 self-heal toggles: an unrelated device-config push
+// must not silently flip self-heal or reset the stall dwell.
+func TestDeviceConfig_NVRTogglesUnmarshal(t *testing.T) {
+	t.Run("absent -> nil", func(t *testing.T) {
+		var c DeviceConfig
+		if err := json.Unmarshal([]byte(`{"deviceName":"n"}`), &c); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if c.NVRSelfHeal != nil {
+			t.Errorf("absent nvrSelfHeal should be nil, got %v", *c.NVRSelfHeal)
+		}
+		if c.NVRStallSeconds != nil {
+			t.Errorf("absent nvrStallSeconds should be nil, got %v", *c.NVRStallSeconds)
+		}
+	})
+
+	t.Run("explicit false/0 -> non-nil", func(t *testing.T) {
+		var c DeviceConfig
+		if err := json.Unmarshal([]byte(`{"nvrSelfHeal":false,"nvrStallSeconds":0}`), &c); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if c.NVRSelfHeal == nil || *c.NVRSelfHeal {
+			t.Error("explicit nvrSelfHeal:false should decode to non-nil false")
+		}
+		if c.NVRStallSeconds == nil || *c.NVRStallSeconds != 0 {
+			t.Error("explicit nvrStallSeconds:0 should decode to non-nil 0")
+		}
+	})
+}
+
+// TestApplyNVRConfig_NoOpWhenBothNil pins that a device config mentioning
+// neither toggle never writes nvr.yaml -- not even to persist the default.
+func TestApplyNVRConfig_NoOpWhenBothNil(t *testing.T) {
+	dir := t.TempDir()
+	if got := applyNVRConfig(dir, &DeviceConfig{DeviceName: "n"}); got != "" {
+		t.Errorf("expected no-op result, got %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "nvr.yaml")); !os.IsNotExist(err) {
+		t.Errorf("expected no nvr.yaml to be written, stat err = %v", err)
+	}
+}
+
+// TestApplyNVRConfig_AppliesAndPreservesOtherField drives applyNVRConfig
+// directly: disabling self-heal must persist, a later dwell-only push must
+// leave that disabled value intact (load-modify-save, not a fresh default-on
+// struct), and an explicit 0 must clear the dwell override back to the default.
+func TestApplyNVRConfig_AppliesAndPreservesOtherField(t *testing.T) {
+	dir := t.TempDir()
+
+	disabled := false
+	msg := applyNVRConfig(dir, &DeviceConfig{DeviceName: "n", NVRSelfHeal: &disabled})
+	if !strings.Contains(msg, "NVR self-heal disabled") {
+		t.Errorf("expected result message to mention NVR self-heal disabled, got %q", msg)
+	}
+	n := citadelconfig.LoadNVR(dir)
+	if n.SelfHealEnabled {
+		t.Fatal("expected self-heal disabled after first call")
+	}
+	if n.StallSeconds != 0 {
+		t.Fatalf("expected stall override to stay unset after first call, got %d", n.StallSeconds)
+	}
+
+	stall := 120
+	msg = applyNVRConfig(dir, &DeviceConfig{DeviceName: "n", NVRStallSeconds: &stall})
+	if !strings.Contains(msg, "NVR stall threshold set to 120s") {
+		t.Errorf("expected result message to mention the new stall threshold, got %q", msg)
+	}
+	n = citadelconfig.LoadNVR(dir)
+	if n.SelfHealEnabled {
+		t.Fatal("a dwell-only push re-enabled self-heal (load-modify-save)")
+	}
+	if n.StallSeconds != 120 {
+		t.Fatalf("StallSeconds = %d, want 120", n.StallSeconds)
+	}
+
+	zero := 0
+	applyNVRConfig(dir, &DeviceConfig{DeviceName: "n", NVRStallSeconds: &zero})
+	if n = citadelconfig.LoadNVR(dir); n.StallSeconds != 0 {
+		t.Fatalf("explicit 0 should clear the stall override, got %d", n.StallSeconds)
+	}
+	if n.SelfHealEnabled {
+		t.Fatal("clearing the dwell re-enabled self-heal (load-modify-save)")
+	}
+}

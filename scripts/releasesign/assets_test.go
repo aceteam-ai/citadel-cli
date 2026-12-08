@@ -126,11 +126,57 @@ func draftFixture(t *testing.T, tag string) (string, string, []string) {
 		lines = append(lines, fmt.Sprintf("%x  %s\n", sha256.Sum256(data), name))
 		names = append(names, name)
 	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		name := "citadel_" + tag + "_windows_" + arch + "_setup.exe"
+		data := fixtureExecutable(t, tag, "windows", arch)
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, fmt.Sprintf("%x  %s\n", sha256.Sum256(data), name))
+		names = append(names, name)
+	}
 	in := filepath.Join(dir, "checksums.txt")
 	if err := os.WriteFile(in, []byte(strings.Join(lines, "")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return dir, in, names
+}
+
+func TestDraftInstallerIsRequiredAndBound(t *testing.T) {
+	for _, change := range []string{"missing manifest entry", "missing file", "changed bytes"} {
+		t.Run(change, func(t *testing.T) {
+			const tag = "v9.8.7"
+			dir, manifest, names := draftFixture(t, tag)
+			installer := names[len(names)-1]
+			switch change {
+			case "missing manifest entry":
+				data, err := os.ReadFile(manifest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var kept []string
+				for _, line := range strings.SplitAfter(string(data), "\n") {
+					if !strings.Contains(line, installer) {
+						kept = append(kept, line)
+					}
+				}
+				if err := os.WriteFile(manifest, []byte(strings.Join(kept, "")), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "missing file":
+				if err := os.Remove(filepath.Join(dir, installer)); err != nil {
+					t.Fatal(err)
+				}
+			case "changed bytes":
+				if err := os.WriteFile(filepath.Join(dir, installer), []byte("changed"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := verifyDraftAssets(manifest, dir, tag); err == nil {
+				t.Fatal("invalid Windows installer accepted")
+			}
+		})
+	}
 }
 
 func TestProductionBuildArgvMatchesUpdater(t *testing.T) {

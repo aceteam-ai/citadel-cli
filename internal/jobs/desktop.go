@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/desktop"
+	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 )
 
@@ -94,7 +95,7 @@ func (h *TypeHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) {
 		return nil, err
 	}
 
-	ctx.Log("info", "     - [Job %s] VNC_TYPE typing %d chars", job.ID, len(text))
+	ctx.Log("info", "     - [Job %s] VNC_TYPE typing %d chars (input digest %s)", job.ID, len(text), jobprivacy.InputDigest(text))
 
 	if err := desktop.ExecuteActions(context.Background(), actions); err != nil {
 		return nil, fmt.Errorf("type failed: %w", err)
@@ -167,7 +168,8 @@ func (h *ActionsHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error)
 		return nil, err
 	}
 
-	ctx.Log("info", "     - [Job %s] VNC_ACTIONS executing %d action(s)", job.ID, len(actions))
+	raw := job.Payload["actions"]
+	ctx.Log("info", "     - [Job %s] VNC_ACTIONS executing %d action(s) (input length=%d digest %s)", job.ID, len(actions), len(raw), jobprivacy.InputDigest(raw))
 
 	if err := desktop.ExecuteActions(context.Background(), actions); err != nil {
 		return nil, fmt.Errorf("actions failed: %w", err)

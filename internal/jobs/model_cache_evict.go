@@ -139,6 +139,16 @@ func (h *ModelCacheEvictHandler) evictHuggingFace(ctx JobContext, jobID, modelNa
 // filename present) is a clear, honest error rather than a guess at which
 // file(s) to remove.
 func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelName string) ([]byte, error) {
+	// aceteam-ai/citadel-cli#2203: a configured model store is operator-managed.
+	// llamaCppCacheDir() would now point into it, so refuse before anything can
+	// be removed from a directory Citadel did not create.
+	store, storeErr := modelStoreFor("llamacpp")
+	if storeErr != nil {
+		return nil, storeErr
+	}
+	if store.Custom {
+		return nil, fmt.Errorf("llamacpp uses the configured model store %s, which is operator-managed; citadel does not evict from it", store.Root)
+	}
 	dir := llamaCppCacheDir()
 	// A repo-style "org/name" value names its file by the last element; that
 	// element must still be one plain file name directly under dir.

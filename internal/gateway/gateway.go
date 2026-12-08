@@ -30,6 +30,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/serviceborrow"
+	"github.com/aceteam-ai/citadel-cli/internal/terminal"
 )
 
 // ModuleRoutePrefix is the namespace under which EVERY provisioned module is
@@ -102,6 +103,12 @@ type Upstream struct {
 
 	// WebSocket indicates this upstream handles WebSocket connections.
 	WebSocket bool
+
+	// RewriteHost makes the proxy send the upstream's own host:port as the
+	// Host header instead of the caller's. Set it for a local engine that
+	// rejects a non-loopback Host (Ollama does). Leave it unset for exposed
+	// services, which may build absolute URLs from the Host they were reached by.
+	RewriteHost bool
 
 	// IngressPath, when non-empty, is sent to the upstream as the X-Ingress-Path
 	// request header: the external prefix this app is served under.
@@ -261,7 +268,12 @@ type Server struct {
 
 	// v1Allowed is the optional platform-infra allowlist for /v1/* callers
 	// (SetV1AllowedLogins). Nil means same-owner mesh peers only.
-	v1Allowed V1AllowedLogins
+	v1Allowed     V1AllowedLogins
+	meshChatMeter MeshChatMeter
+	// meshChatDeadline overrides MeshChatHandlerDeadline (tests only).
+	meshChatDeadline         time.Duration
+	statusReadTokenValidator terminal.TokenValidator
+	statusReadOrgID          string
 }
 
 // NewServer creates a new gateway server.
@@ -621,7 +633,7 @@ func (s *Server) Start(ctx context.Context) error {
 		listenAddr = fmt.Sprintf("127.0.0.1:%d", s.config.Port)
 	}
 	if !listenAddrIsLoopback(listenAddr) {
-		log.Printf("[Gateway] WARNING: listening on %s, which is reachable beyond this host. routes proxied to loopback upstreams (status, services, screenshot and others) are reachable by LAN callers; only /v1/* requires a verified mesh identity. Prefer the default loopback+mesh bind.", listenAddr)
+		log.Printf("[Gateway] WARNING: listening on %s, which is reachable beyond this host. routes proxied to loopback upstreams (status, services, screenshot and others) are reachable by LAN callers; peer-read routes require identity. Prefer the default loopback+mesh bind.", listenAddr)
 	}
 
 	s.httpServer = &http.Server{
@@ -703,6 +715,9 @@ func (s *Server) registerProxy(prefix string, upstream *Upstream) {
 			} else {
 				req.URL.Scheme = target.Scheme
 				req.URL.Host = target.Host
+				if upstream.RewriteHost {
+					req.Host = target.Host
+				}
 			}
 			req.Header.Set("X-Forwarded-For", req.RemoteAddr)
 			req.Header.Set("X-Forwarded-Proto", "https")
@@ -898,9 +913,9 @@ func (s *Server) BuildHandler() http.Handler {
 	if s.metering != nil {
 		handler = s.metering.WrapHandler(handler)
 	}
-	// v1AuthMiddleware is outermost after logging so an unauthenticated /v1
-	// caller is refused before any capability, passcode or metering work.
-	return s.loggingMiddleware(s.v1AuthMiddleware(s.permissionMiddleware(handler)))
+	// peerReadMiddleware is outermost after logging so a caller without
+	// peer identity or a status-read token is refused before any capability, passcode or metering work.
+	return s.loggingMiddleware(s.peerReadMiddleware(s.permissionMiddleware(handler)))
 }
 
 // listenAddrIsLoopback reports whether a host:port listen address binds
