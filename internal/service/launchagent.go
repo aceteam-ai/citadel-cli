@@ -103,6 +103,9 @@ type LaunchAgent struct {
 	// Resolve returns a path with its symlinks resolved; nil is
 	// filepath.EvalSymlinks. A failure refuses the executable.
 	Resolve func(path string) (string, error)
+	// WritePlist writes a plist file; nil is writeFileAtomic. Tests use it
+	// to make a write, including the Enable rollback, fail.
+	WritePlist func(path string, data []byte, perm os.FileMode) error
 }
 
 // LaunchAgentState is a read-only view for the doctor and the setup page.
@@ -254,7 +257,10 @@ func (a *LaunchAgent) render(exe string) string {
 // atomically, and a job already loaded from the old content is booted out so
 // Start loads the new one. Every field the plist carries (executable, arguments,
 // PATH, HOME, log paths) changes what the worker runs or sees, and launchd reads
-// the plist only at load, so a differing plist always needs that restart.
+// the plist only at load, so a differing plist always needs that restart. When
+// the final stop fails and the rollback also fails (a full volume, for
+// example), both errors come back and the new RunAtLoad plist stays, so the
+// caller can surface the state where the agent may start at the next sign-in.
 func (a *LaunchAgent) Enable(exe string) error {
 	if err := a.refuseRoot(); err != nil {
 		return err
@@ -280,19 +286,44 @@ func (a *LaunchAgent) Enable(exe string) error {
 	if err := os.MkdirAll(a.logDir(), 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", a.logDir(), err)
 	}
-	if err := writeFileAtomic(pp, []byte(content), 0o644); err != nil {
+	if err := a.writePlist(pp, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", pp, err)
 	}
 	if err := a.stop(context.Background()); err != nil {
 		// Roll back: restore the plist that was there, or remove the new one.
-		if prevErr == nil {
-			_ = writeFileAtomic(pp, prev, 0o644)
-		} else {
-			_ = os.Remove(pp)
+		// A failed rollback leaves the new RunAtLoad plist in place, where it
+		// may start at the next sign-in, so both errors are returned rather
+		// than swallowing the rollback failure.
+		if rerr := a.rollbackPlist(pp, prev, prevErr); rerr != nil {
+			return errors.Join(err, fmt.Errorf("roll back %s after the failed stop: %w; the plist stays as written and the agent may start at the next sign-in", pp, rerr))
 		}
 		return err
 	}
 	return nil
+}
+
+// rollbackPlist undoes the Enable write: restore the previous content, or
+// remove the plist where there was none.
+func (a *LaunchAgent) rollbackPlist(pp string, prev []byte, prevErr error) error {
+	if prevErr == nil {
+		if err := a.writePlist(pp, prev, 0o644); err != nil {
+			return fmt.Errorf("restore the previous %s: %w", pp, err)
+		}
+		return nil
+	}
+	if err := os.Remove(pp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", pp, err)
+	}
+	return nil
+}
+
+// writePlist writes a plist file. WritePlist, when set, replaces it; the
+// production wiring leaves it nil.
+func (a *LaunchAgent) writePlist(path string, data []byte, perm os.FileMode) error {
+	if a.WritePlist != nil {
+		return a.WritePlist(path, data, perm)
+	}
+	return writeFileAtomic(path, data, perm)
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

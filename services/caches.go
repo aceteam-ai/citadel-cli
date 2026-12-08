@@ -87,14 +87,15 @@ var EngineCacheDirs = map[string]EngineCache{
 	// ~/citadel-cache/kokoro for voices/runtime data -- not modeled here,
 	// since that data is not weights this table's compose-mount test needs
 	// to track for MODEL_CACHE_PULL/EVICT purposes.
-	"vllm":          {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
-	"sglang":        {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
-	"diffusers":     {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
-	"extraction":    {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
-	"transcribe":    {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
-	"unlimited-ocr": {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
-	"kokoro":        {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
-	"omnivoice":     {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
+	"vllm":            {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
+	"sglang":          {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
+	"diffusers":       {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
+	"extraction":      {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
+	"transcribe":      {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
+	"unlimited-ocr":   {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
+	"granite-docling": {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
+	"kokoro":          {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
+	"omnivoice":       {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
 
 	// GGUF engines: raw files, NOT the HF hub-cache layout. Each gets its own
 	// directory (see CacheFamilyGGUFDir's doc comment for why they are not

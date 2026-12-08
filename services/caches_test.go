@@ -48,7 +48,12 @@ func TestEngineCacheDirsMatchComposeMounts(t *testing.T) {
 		// real `volumes:` entry -- a bare Contains without the colon would
 		// pass on that comment alone even if the actual mount line drifted).
 		want := "~/citadel-cache/" + cache.Dir + ":"
-		if !strings.Contains(compose, want) {
+		// aceteam-ai/citadel-cli#2203: the llamacpp and bonsai mounts carry the
+		// operator-configurable store as `${CITADEL_<SVC>_MODEL_STORE:-<default>}`,
+		// so the default literal is followed by `}:` there. Either way the DEFAULT
+		// must still be exactly ~/citadel-cache/<dir>.
+		wantStore := "~/citadel-cache/" + cache.Dir + "}:/models"
+		if !strings.Contains(compose, want) && !strings.Contains(compose, wantStore) {
 			t.Errorf("engine %q: compose does not mount %q (EngineCacheDirs says Dir=%q) -- "+
 				"the table and the compose file have diverged", engine, want, cache.Dir)
 		}

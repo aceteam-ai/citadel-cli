@@ -90,6 +90,12 @@ type Advertisement struct {
 	Identity ServiceIdentity `json:"identity"`
 	Capacity Capacity        `json:"capacity"`
 	Ready    bool            `json:"ready"`
+	// Embedding carries the embedding-specific dtype/dimension detail
+	// (aceteam-ai/citadel-cli#1270, see embedding.go). Additive and optional:
+	// it is omitted for non-embedding services, so a peer that predates the
+	// field still decodes. nil means the service advertises no dtype/dim, and a
+	// requester that constrains either field refuses it (MatchEmbedding).
+	Embedding *EmbeddingSpec `json:"embedding,omitempty"`
 }
 
 // Match reports whether the advertised identity (the receiver) satisfies what a

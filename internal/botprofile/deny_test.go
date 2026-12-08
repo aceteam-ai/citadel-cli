@@ -125,3 +125,18 @@ func TestDenyPathRefusesPublishTempDir(t *testing.T) {
 		}
 	}
 }
+
+// A Unicode fold variant with a different byte length (U+017F long s folds to
+// "s") must still match the temp prefix. A byte-length slice would cut inside
+// the rune and let it reach the store on a case-folding filesystem.
+func TestDenyPathUnicodeFoldTempPrefix(t *testing.T) {
+	cfg := t.TempDir()
+	withConfigDirs(t, cfg)
+	name := ".bot-profile\u017f-tmp-abc"
+	if !IsStoreName(name) {
+		t.Fatalf("IsStoreName missed fold variant %q", name)
+	}
+	if DenyPath(filepath.Join(cfg, name, "node-share.key")) == nil {
+		t.Fatal("DenyPath allowed fold variant of the temp prefix")
+	}
+}

@@ -68,27 +68,89 @@ func TestRunnerConsumeWaitsRetryAfterOn429(t *testing.T) {
 }
 
 func TestFetchBackoffClampsRetryAfter(t *testing.T) {
-	now := time.Now()
+	now := time.Unix(1_700_000_000, 0)
 	cases := []struct {
 		name string
 		err  error
 		want time.Duration
-		rl   bool
+		next time.Duration
 	}{
-		{"floor", &redisapi.RateLimitError{RetryAfter: 10 * time.Millisecond}, time.Second, true},
-		{"missing hint uses floor", &redisapi.RateLimitError{}, time.Second, true},
-		{"within bounds", &redisapi.RateLimitError{RetryAfter: 7 * time.Second}, 7 * time.Second, true},
-		{"cap", &redisapi.RateLimitError{RetryAfter: 24 * time.Hour}, 30 * time.Second, true},
-		{"reset_at fallback", &redisapi.RateLimitError{ResetAt: now.Add(5 * time.Second)}, 5 * time.Second, true},
-		{"other error keeps schedule", context.DeadlineExceeded, 4 * time.Second, false},
+		{"floor hint", &redisapi.RateLimitError{RetryAfter: 10 * time.Millisecond}, time.Second, 4 * time.Second},
+		{"missing hint uses schedule", &redisapi.RateLimitError{}, 4 * time.Second, 8 * time.Second},
+		{"within bounds", &redisapi.RateLimitError{RetryAfter: 7 * time.Second}, 7 * time.Second, 4 * time.Second},
+		{"cap", &redisapi.RateLimitError{RetryAfter: 24 * time.Hour}, 30 * time.Second, 4 * time.Second},
+		{"reset_at fallback", &redisapi.RateLimitError{ResetAt: now.Add(5 * time.Second)}, 5 * time.Second, 4 * time.Second},
+		{"other error keeps schedule", context.DeadlineExceeded, 4 * time.Second, 8 * time.Second},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, rl := fetchBackoff(tc.err, 4*time.Second, now)
-			if rl != tc.rl || (got != tc.want && !(tc.name == "reset_at fallback" && got > 4*time.Second && got <= 5*time.Second)) {
-				t.Fatalf("fetchBackoff = %s,%v want %s,%v", got, rl, tc.want, tc.rl)
+			got, next := fetchBackoff(tc.err, 4*time.Second, now)
+			if got != tc.want || next != tc.next {
+				t.Fatalf("fetchBackoff = %s,%s want %s,%s", got, next, tc.want, tc.next)
 			}
 		})
+	}
+}
+
+// A bodyless 429 has no positive hint; without a growing schedule the loop
+// would pin at the one-second floor forever (citadel-cli#1690). The simulated
+// clock keeps this deterministic and asserts the bounds on values, not sleep
+// timing.
+func TestFetchBackoffHintless429UsesBoundedExponentialSchedule(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	wantWait := []time.Duration{
+		time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
+		16 * time.Second, 30 * time.Second, 30 * time.Second,
+	}
+	wantNext := []time.Duration{
+		2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second,
+		30 * time.Second, 30 * time.Second, 30 * time.Second,
+	}
+	backoff := time.Second
+	for i := range wantWait {
+		wait, next := fetchBackoff(&redisapi.RateLimitError{}, backoff, now)
+		if wait != wantWait[i] || next != wantNext[i] {
+			t.Fatalf("hintless response %d: wait,next = %s,%s want %s,%s", i, wait, next, wantWait[i], wantNext[i])
+		}
+		backoff = next
+	}
+
+	// The server-hint path still wins and leaves the grown schedule untouched.
+	for _, tc := range []struct {
+		name string
+		rle  *redisapi.RateLimitError
+		want time.Duration
+	}{
+		{"positive hint", &redisapi.RateLimitError{RetryAfter: 5 * time.Second}, 5 * time.Second},
+		{"tiny hint floors", &redisapi.RateLimitError{RetryAfter: 10 * time.Millisecond}, time.Second},
+		{"huge hint caps", &redisapi.RateLimitError{RetryAfter: 24 * time.Hour}, 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wait, next := fetchBackoff(tc.rle, backoff, now)
+			if wait != tc.want || next != backoff {
+				t.Fatalf("hinted response: wait,next = %s,%s want %s,%s", wait, next, tc.want, backoff)
+			}
+		})
+	}
+}
+
+// Recovery: the consume loop resets its schedule to the floor when a poll
+// succeeds, so a later hintless 429 starts growing again from one second.
+func TestFetchBackoffHintless429RecoversAfterSuccess(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	backoff := time.Second
+	for i := 0; i < 6; i++ {
+		_, backoff = fetchBackoff(&redisapi.RateLimitError{}, backoff, now)
+	}
+	if backoff != rateLimitBackoffCap {
+		t.Fatalf("schedule after a hintless streak = %s, want cap %s", backoff, rateLimitBackoffCap)
+	}
+
+	// Runner.Run resets this on every successful poll (same value, pinned here).
+	backoff = rateLimitBackoffFloor
+	wait, next := fetchBackoff(&redisapi.RateLimitError{}, backoff, now)
+	if wait != time.Second || next != 2*time.Second {
+		t.Fatalf("schedule after recovery: wait,next = %s,%s want 1s,2s", wait, next)
 	}
 }
 

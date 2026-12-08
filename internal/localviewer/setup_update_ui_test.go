@@ -49,7 +49,7 @@ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(setImmediate)};
   await settle();
   assert.equal(element("setup-updates").hidden,false);
   assert.equal(element("setup-updates-off").hidden,false);
-  assert.equal(element("setup-updates-state").textContent,"Updates <on>");
+  assert.equal(element("setup-updates-state").textContent,"Update automatically: On. A running worker installs signed updates when idle.");
   assert.equal(posts.length,0,"opening the page wrote a preference");
   refuse=true;
   await element("setup-updates-off").onclick();
@@ -60,7 +60,7 @@ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(setImmediate)};
   await element("setup-updates-off").onclick();
   assert.equal(enabled,false);
   assert.equal(element("setup-updates-off").hidden,true);
-  assert.equal(element("setup-updates-state").textContent,"Updates off");
+  assert.equal(element("setup-updates-state").textContent,"Update automatically: Off.");
   for(let i=0;i<3;i++)await timers.get(5000)();
   assert.equal(enabled,false);
   assert.deepEqual(posts,[{confirm:true},{confirm:true}]);
@@ -69,7 +69,7 @@ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(setImmediate)};
   await timers.get(5000)();
   assert.equal(element("setup-updates-off").hidden,true);
 })().catch(e=>{console.error(e);process.exitCode=1});`
-	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+	if out, err := runNodeFixture(t, node, script); err != nil {
 		t.Fatalf("setup update UI: %v\n%s", err, out)
 	}
 }
