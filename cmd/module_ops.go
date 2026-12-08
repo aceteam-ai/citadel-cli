@@ -489,8 +489,10 @@ func composeServiceContainerRunning(project, service string) bool {
 	cmd := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, "-p", project, "ps", "-q", service)
 	// `compose ps` interpolates the service's file too, so a workspace-bind
 	// compose (transcribe's :? guard, meeting's :- default) needs the same env
-	// every other citadel compose path injects (#1783).
-	cmd.Env = composeEnv()
+	// every other citadel compose path injects (#1783). This is a read-only
+	// health probe: composeEnvProbe resolves the workspace without creating it
+	// (#2067).
+	cmd.Env = composeEnvProbe()
 	out, err := cmd.Output()
 	if err != nil {
 		return false

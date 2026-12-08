@@ -870,6 +870,19 @@ func deviceConfigServiceManifestEnv(env []string, manifestPath, svcName string) 
 	return env
 }
 
+// refuseEmptyWorkspaceForComposeUp is the aceteam-ai/citadel-cli#2067 guard
+// for the APPLY_DEVICE_CONFIG start path: an unresolved workspace fails the
+// start loudly instead of injecting no CITADEL_WORKSPACE and letting a
+// workspace-binding compose file (meeting's :- default) bind the home default
+// of whoever runs compose. Split out so the contract is unit-testable without
+// a container runtime.
+func (h *ConfigHandler) refuseEmptyWorkspaceForComposeUp(serviceName string) error {
+	if h.WorkspaceDir == "" {
+		return fmt.Errorf("cannot start %s: node workspace unresolved; refusing compose up -- a workspace bind would silently fall back to the compose file's default (#2067)", serviceName)
+	}
+	return nil
+}
+
 // startServices starts the configured services using docker compose.
 func (h *ConfigHandler) startServices(configDir string, serviceNames []string) error {
 	servicesDir := filepath.Join(configDir, "services")
@@ -944,6 +957,12 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		// persisted model selection (#530) and any install-time config resolve;
 		// docker compose only auto-loads a file literally named ".env". Args carry
 		// no leading "compose": rt.ComposeCommand supplies the front-end prefix.
+		// aceteam-ai/citadel-cli#2067: refuse when the workspace cannot be
+		// resolved; this up must not inject no CITADEL_WORKSPACE and let a
+		// workspace-binding compose fall back to its :- home default.
+		if err := h.refuseEmptyWorkspaceForComposeUp(svcName); err != nil {
+			return err
+		}
 		composeArgs := []string{"-f", composeFile}
 		composeArgs = append(composeArgs, compose.EnvFileArgs(composeFile)...)
 		composeArgs = append(composeArgs, "up", "-d")
