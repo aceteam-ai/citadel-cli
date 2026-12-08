@@ -75,6 +75,11 @@ func TestRealBrowserCommitActionsFileSnapshots(t *testing.T) {
 <button id="replacecustom" type="button" onclick="document.querySelector('fixture-file').replaceFile()">Replace fixture</button>
 </form>
 <fixture-shadow id="shadowfile" style="display:block;width:250px;height:40px"></fixture-shadow>
+<label for="agree" id="shadowlabel"><span id="shadowlabeltext">Agree</span>
+<div id="shadowlabelhost" style="position:fixed;left:0;top:0;z-index:9;display:block;width:100px;height:40px"><template shadowrootmode="open"><span id="shadowlabelinner" style="display:block;width:100px;height:40px">Agree</span></template></div>
+</label>
+<input id="agree" type="checkbox">
+<button id="shadowbutton" type="submit" style="position:fixed;left:150px;top:0;z-index:9;display:block;width:100px;height:40px;padding:0;border:0"><div id="shadowbuttonhost" style="display:block;width:100px;height:40px"><template shadowrootmode="open"><span id="shadowbuttoninner" style="display:block;width:100px;height:40px">Submit</span></template></div></button>
 <script>
 customElements.define('fixture-file',class extends HTMLElement {
   static formAssociated=true;
@@ -169,6 +174,16 @@ Object.defineProperty(Blob.prototype,"type",{get(){return "spoof/type"}});
 	x, y := host.Rect.X+host.Rect.W/2, host.Rect.Y+host.Rect.H/2
 	if ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", X: &x, Y: &y}); err != nil || !ti.Resolved || !ti.FileChooser || len(ti.FormFiles) != 1 || ti.FormFiles[0].Name != "shadow.txt" || Classify("click", "", ti).Class != ClassFill {
 		t.Fatalf("open-shadow file input was not inspected natively: %+v %v", ti, err)
+	}
+	// A coordinate click on content in a declarative shadow root under a label
+	// or a submit button crosses the shadow boundary in Chromium, so the outer
+	// control can activate. The probe must not describe it as a harmless fill.
+	for _, point := range []struct{ x, y float64 }{{50, 20}, {200, 20}} {
+		px, py := point.x, point.y
+		ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", X: &px, Y: &py})
+		if err != nil || ti.Resolved || ti.Reason == "" || Classify("click", "", ti).Class != ClassCommit {
+			t.Fatalf("shadow-boundary ancestor was not treated as unresolved: %+v %v", ti, err)
+		}
 	}
 	for _, selector := range []string{"#pointerchild", "#tabchild", "#checkchild", "#radiochild"} {
 		ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", Selector: selector})

@@ -896,7 +896,7 @@ func TestCobrowseSessionActions_SelectRespectsFieldsetDisabledState(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	pageURL := (&url.URL{Scheme: "file", Path: path}).String()
-	output, err := exec.CommandContext(ctx, chrome, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--dump-dom", pageURL).CombinedOutput()
+	output, err := exec.CommandContext(ctx, chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--dump-dom", pageURL).CombinedOutput()
 	if err != nil {
 		t.Fatalf("local Chromium failed: %v: %s", err, output)
 	}
