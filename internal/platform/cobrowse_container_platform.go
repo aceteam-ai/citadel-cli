@@ -84,46 +84,13 @@ func checkImagePlatform(metadata string, target containerImagePlatform) error {
 	return nil
 }
 
-// For an index, select a platform-specific immutable child before pulling.
-// A single manifest has no platform in its wire representation: the local
-// image config must still pass checkImagePlatform after the explicit pull.
-func resolveImagePlatform(image, manifest string, target containerImagePlatform) (string, error) {
+// requireDigestPin enforces the sha256 digest pin of a browser-runtime image
+// ref. It runs on every path (present locally or pulled), so a mutable ref can
+// never be accepted just because it is already in the local store.
+func requireDigestPin(image string) error {
 	_, pin, pinned := strings.Cut(image, "@sha256:")
 	if _, err := hex.DecodeString(pin); !pinned || len(pin) != 64 || err != nil {
-		return "", errors.New("browser-runtime image must be pinned by sha256 digest")
+		return errors.New("browser-runtime image must be pinned by sha256 digest")
 	}
-	var doc struct {
-		SchemaVersion int    `json:"schemaVersion"`
-		MediaType     string `json:"mediaType"`
-		Config        struct {
-			Digest string `json:"digest"`
-		} `json:"config"`
-		Manifests []struct {
-			Digest   string                 `json:"digest"`
-			Platform containerImagePlatform `json:"platform"`
-		} `json:"manifests"`
-	}
-	if err := json.Unmarshal([]byte(manifest), &doc); err != nil || doc.SchemaVersion != 2 {
-		return "", errors.New("browser-runtime manifest platform is unknown")
-	}
-	switch doc.MediaType {
-	case "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json":
-		for _, entry := range doc.Manifests {
-			if !target.matches(entry.Platform) {
-				continue
-			}
-			digest, ok := strings.CutPrefix(entry.Digest, "sha256:")
-			if _, err := hex.DecodeString(digest); !ok || len(digest) != 64 || err != nil {
-				return "", errors.New("browser-runtime index has an invalid child digest")
-			}
-			base, _, _ := strings.Cut(image, "@")
-			return base + "@" + entry.Digest, nil
-		}
-		return "", fmt.Errorf("browser-runtime image index has no entry for engine platform %s", target)
-	case "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json":
-		if doc.Config.Digest != "" {
-			return image, nil
-		}
-	}
-	return "", errors.New("browser-runtime manifest platform is unknown")
+	return nil
 }

@@ -10,21 +10,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
 // This implements the actual ContainerEngine boundary, but executes only this
 // test binary. No daemon, registry, image pull, or browser is involved.
 type platformFixtureEngine struct {
-	info, image, manifest, calls string
-	missing, podman              bool
+	info, image, calls string
+	missing, podman    bool
 }
 
 func (e platformFixtureEngine) IsPodman() bool { return e.podman }
 func (e platformFixtureEngine) Label() string  { return "fixture" }
 func (e platformFixtureEngine) EngineCommandContext(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestContainerPlatformEngineProcess$", "--"}, args...)...)
-	data, _ := json.Marshal([]any{e.info, e.image, e.manifest, e.calls, e.missing})
+	data, _ := json.Marshal([]any{e.info, e.image, e.calls, e.missing})
 	cmd.Env = append(os.Environ(), "CITADEL_PLATFORM_ENGINE_FIXTURE="+string(data), "GORACE=atexit_sleep_ms=0")
 	return cmd
 }
@@ -38,13 +39,12 @@ func TestContainerPlatformEngineProcess(t *testing.T) {
 	if err := json.Unmarshal([]byte(data), &fixture); err != nil {
 		os.Exit(2)
 	}
-	var info, image, manifest, calls string
+	var info, image, calls string
 	var missing bool
 	_ = json.Unmarshal(fixture[0], &info)
 	_ = json.Unmarshal(fixture[1], &image)
-	_ = json.Unmarshal(fixture[2], &manifest)
-	_ = json.Unmarshal(fixture[3], &calls)
-	_ = json.Unmarshal(fixture[4], &missing)
+	_ = json.Unmarshal(fixture[2], &calls)
+	_ = json.Unmarshal(fixture[3], &missing)
 	var args []string
 	for i, arg := range os.Args {
 		if arg == "--" {
@@ -63,8 +63,6 @@ func TestContainerPlatformEngineProcess(t *testing.T) {
 	switch {
 	case args[0] == "info":
 		fmt.Print(info)
-	case args[0] == "manifest":
-		fmt.Print(manifest)
 	case args[0] == "pull":
 	case args[0] == "image":
 		if missing && !bytes.Contains(previous, []byte(`["pull",`)) {
@@ -85,15 +83,10 @@ func TestContainerPlatformEngineCompatibility(t *testing.T) {
 	const dockerInfo = `{"OSType":"linux","Architecture":"x86_64"}`
 	const amd64Image = `{"Os":"linux","Architecture":"amd64"}`
 	const arm64Image = `{"Os":"linux","Architecture":"arm64","Variant":"v8"}`
-	const single = `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"digest":"sha256:fixture"}}`
-	child := "sha256:" + strings.Repeat("a", 64)
-	index := func(arch string) string {
-		return fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":%q,"platform":{"os":"linux","architecture":%q}}]}`, child, arch)
-	}
 	for _, tc := range []struct {
-		name, info, image, manifest string
-		missing, podman, pull       bool
-		wantErr, wantRef            string
+		name, info, image     string
+		missing, podman, pull bool
+		wantErr, wantRef      string
 	}{
 		{name: "local single match", info: dockerInfo, image: amd64Image},
 		{name: "local single arch mismatch", info: dockerInfo, image: arm64Image, wantErr: "does not match"},
@@ -102,17 +95,16 @@ func TestContainerPlatformEngineCompatibility(t *testing.T) {
 		{name: "unknown image platform", info: dockerInfo, image: `{}`, wantErr: "unknown"},
 		{name: "unknown engine platform", info: `{}`, image: amd64Image, wantErr: "unknown"},
 		{name: "podman arm64 baseline", podman: true, info: `{"host":{"os":"linux","arch":"aarch64"}}`, image: arm64Image},
-		{name: "absent discovery", info: dockerInfo, image: amd64Image, missing: true, manifest: index("amd64"), wantErr: "not yet known"},
-		{name: "matching index child", info: dockerInfo, image: amd64Image, missing: true, pull: true, manifest: index("amd64"), wantRef: strings.Split(testImage, "@")[0] + "@" + child},
-		{name: "index lacks matching child", info: dockerInfo, image: amd64Image, missing: true, pull: true, manifest: index("arm64"), wantErr: "no entry"},
-		{name: "single pull match", info: dockerInfo, image: amd64Image, missing: true, pull: true, manifest: single, wantRef: testImage},
-		{name: "single pull mismatch", info: dockerInfo, image: arm64Image, missing: true, pull: true, manifest: single, wantErr: "does not match"},
-		{name: "resolved child still checked", info: dockerInfo, image: arm64Image, missing: true, pull: true, manifest: index("amd64"), wantErr: "does not match"},
-		{name: "malformed manifest", info: dockerInfo, image: amd64Image, missing: true, pull: true, manifest: `{`, wantErr: "unknown"},
+		{name: "absent discovery", info: dockerInfo, image: amd64Image, missing: true, wantErr: "not yet known"},
+		// The pull path pulls the pinned index for the engine platform; no
+		// remote manifest is inspected, and the local image config is checked
+		// after the pull (citadel-cli#1894).
+		{name: "absent pulls the pinned index", info: dockerInfo, image: amd64Image, missing: true, pull: true, wantRef: testImage},
+		{name: "absent wrong-platform image", info: dockerInfo, image: arm64Image, missing: true, pull: true, wantErr: "does not match"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := filepath.Join(t.TempDir(), "calls")
-			e := platformFixtureEngine{tc.info, tc.image, tc.manifest, calls, tc.missing, tc.podman}
+			e := platformFixtureEngine{tc.info, tc.image, calls, tc.missing, tc.podman}
 			r := newContainerRunner(BrowserRuntimeConfig{Engine: e, Image: testImage})
 			r.uid, r.gid = 1000, 1000
 			err := r.healthy(tc.pull)
@@ -126,16 +118,117 @@ func TestContainerPlatformEngineCompatibility(t *testing.T) {
 				t.Fatalf("selected %s, want %s", r.imageForRun(), tc.wantRef)
 			}
 			record, _ := os.ReadFile(calls)
-			if !tc.pull && (bytes.Contains(record, []byte(`["pull",`)) || bytes.Contains(record, []byte(`["manifest",`))) {
+			if !tc.pull && bytes.Contains(record, []byte(`["pull",`)) {
 				t.Fatalf("discovery must stay local: %s", record)
 			}
 			if tc.wantRef != "" && !bytes.Contains(record, []byte(`["pull","--platform","linux/amd64","`+tc.wantRef+`"]`)) {
-				t.Fatalf("pull must use selected platform and digest: %s", record)
+				t.Fatalf("pull must use the engine platform and the pinned index: %s", record)
 			}
-			if tc.wantErr == "no entry" && bytes.Contains(record, []byte(`["pull",`)) {
-				t.Fatalf("mismatched index must not pull: %s", record)
+			if bytes.Contains(record, []byte(`["manifest",`)) {
+				t.Fatalf("the local manifest store must not be consulted: %s", record)
 			}
 		})
+	}
+}
+
+// Item 1 (citadel-cli#1894): the digest pin is enforced on every path, not
+// only the pull path. An unpinned or malformed ref is refused before any
+// engine call, whether the image is present locally or absent.
+func TestContainerHealthRefusesUnpinnedImageEverywhere(t *testing.T) {
+	for _, ref := range []string{
+		"ghcr.io/aceteam-ai/browser-runtime:latest",
+		"ghcr.io/aceteam-ai/browser-runtime@sha256:bad",
+		"ghcr.io/aceteam-ai/browser-runtime@sha512:" + strings.Repeat("a", 64),
+	} {
+		for _, pull := range []bool{false, true} {
+			for _, present := range []bool{true, false} {
+				f := &fakeEngine{}
+				if !present {
+					f.failOn = "image inspect"
+				}
+				r := newTestRunner(f, false)
+				r.image = ref
+				err := r.healthy(pull)
+				if err == nil || !strings.Contains(err.Error(), "pinned") {
+					t.Fatalf("ref %q pull=%v present=%v: got %v, want a pin refusal", ref, pull, present, err)
+				}
+				if len(f.calls) != 0 {
+					t.Fatalf("ref %q must be refused before any engine call: %v", ref, f.calls)
+				}
+			}
+		}
+	}
+}
+
+// Item 3 (citadel-cli#1894): concurrent health checks share a single in-flight
+// pull instead of pulling in parallel; the health cache lock is not held
+// across the pull.
+func TestContainerHealthPullsOnceConcurrently(t *testing.T) {
+	calls := filepath.Join(t.TempDir(), "calls")
+	e := platformFixtureEngine{`{"OSType":"linux","Architecture":"x86_64"}`, `{"Os":"linux","Architecture":"amd64"}`, calls, true, false}
+	r := newContainerRunner(BrowserRuntimeConfig{Engine: e, Image: testImage})
+	r.uid, r.gid = 1000, 1000
+	errs := make([]error, 6)
+	var wg sync.WaitGroup
+	for i := 0; i < len(errs); i++ {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); errs[i] = r.healthy(true) }(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("healthy %d: %v", i, err)
+		}
+	}
+	record, _ := os.ReadFile(calls)
+	if n := bytes.Count(record, []byte(`["pull",`)); n > 1 {
+		t.Fatalf("concurrent health checks pulled %d times, want at most 1: %s", n, record)
+	}
+}
+
+// Item 4 (citadel-cli#1894): a pinned index present locally for the wrong
+// platform is re-pulled for the engine platform when pulling is allowed, and
+// the check stays fail-closed (no pull) when it is not.
+func TestContainerHealthRepullsWrongPlatformImage(t *testing.T) {
+	wrap := func(f *fakeEngine, r *containerRunner) *bool {
+		pulled := new(bool)
+		base := r.eng
+		r.eng = func(ctx context.Context, args ...string) (string, error) {
+			if args[0] == "pull" {
+				*pulled = true
+			}
+			if args[0] == "image" && args[3] == "{{json .}}" && !*pulled {
+				// Present locally, but pulled for emulation.
+				return `{"Os":"linux","Architecture":"arm64","Variant":"v8"}`, nil
+			}
+			return base(ctx, args...)
+		}
+		return pulled
+	}
+	// Fail closed: without a pull the wrong-platform image is refused.
+	f := &fakeEngine{}
+	r := newTestRunner(f, false)
+	wrap(f, r)
+	err := r.healthy(false)
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("got %v, want a platform refusal", err)
+	}
+	if f.has("pull") != 0 {
+		t.Fatalf("discovery must not pull: %v", f.calls)
+	}
+	// With pulls allowed the image is re-pulled for the engine platform and
+	// then passes the local config check.
+	f2 := &fakeEngine{}
+	r2 := newTestRunner(f2, false)
+	wrap(f2, r2)
+	if err := r2.healthy(true); err != nil {
+		t.Fatal(err)
+	}
+	if f2.has("pull", "--platform", "linux/amd64", testImage) != 1 {
+		t.Fatalf("wrong-platform image must be re-pulled once for the engine platform: %v", f2.calls)
+	}
+	if r2.imageForRun() != testImage {
+		t.Fatalf("selected %s, want the pinned index", r2.imageForRun())
 	}
 }
 
@@ -150,7 +243,7 @@ func TestContainerPlatformFallbackLogsOnce(t *testing.T) {
 					return "", fmt.Errorf("not present")
 				}
 				if args[0] == "image" && args[3] == "{{json .}}" {
-					return `{"os":"linux","architecture":"arm64"}`, nil
+					return `{"Os":"linux","Architecture":"arm64"}`, nil
 				}
 				return base(ctx, args...)
 			}
@@ -171,8 +264,10 @@ func TestContainerPlatformFallbackLogsOnce(t *testing.T) {
 			if strings.Count(output.String(), "using the host browser runner") != 1 {
 				t.Fatalf("must log once: %s", &output)
 			}
-			if f.has("pull") != 0 || f.has("run") != 0 || f.has("network", "create") != 0 {
-				t.Fatalf("fallback must not launch or pull: %v", f.calls)
+			// The fallback may pull at most once (the cached failure keeps the
+			// repeats local), but must never launch or create a network.
+			if f.has("pull") > 1 || f.has("run") != 0 || f.has("network", "create") != 0 {
+				t.Fatalf("fallback must not launch: %v", f.calls)
 			}
 		})
 	}
@@ -198,9 +293,8 @@ func TestContainerPlatformSelectionPullsAbsentCompatibleImage(t *testing.T) {
 			if !compatible {
 				arch = "arm64"
 			}
-			child := "sha256:" + strings.Repeat("b", 64)
-			manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":%q,"platform":{"os":"linux","architecture":%q}}]}`, child, arch)
-			e := platformFixtureEngine{`{"OSType":"linux","Architecture":"amd64"}`, `{"os":"linux","architecture":"amd64"}`, manifest, calls, true, false}
+			image := fmt.Sprintf(`{"os":"linux","architecture":%q}`, arch)
+			e := platformFixtureEngine{`{"OSType":"linux","Architecture":"amd64"}`, image, calls, true, false}
 			r := newContainerRunner(BrowserRuntimeConfig{Engine: e, Image: testImage})
 			r.uid, r.gid = 1000, 1000
 			n := 0
@@ -209,7 +303,7 @@ func TestContainerPlatformSelectionPullsAbsentCompatibleImage(t *testing.T) {
 				t.Fatal("local discovery must not promise an absent image")
 			}
 			before, _ := os.ReadFile(calls)
-			if bytes.Contains(before, []byte(`["pull",`)) || bytes.Contains(before, []byte(`["manifest",`)) {
+			if bytes.Contains(before, []byte(`["pull",`)) {
 				t.Fatal("discovery must stay local")
 			}
 			if s.useContainer(false) {
@@ -219,14 +313,12 @@ func TestContainerPlatformSelectionPullsAbsentCompatibleImage(t *testing.T) {
 				t.Fatalf("per-launch selection=%v, want %v", got, compatible)
 			}
 			record, _ := os.ReadFile(calls)
-			pulled := bytes.Contains(record, []byte(`["pull",`))
-			if pulled != compatible {
-				t.Fatalf("unexpected pull: %s", record)
+			if !bytes.Contains(record, []byte(`["pull",`)) {
+				t.Fatalf("the admission path must pull the absent image: %s", record)
 			}
 			if compatible {
-				selected := strings.Split(testImage, "@")[0] + "@" + child
-				if r.imageForRun() != selected || !s.useContainer(true) || s.Name() != r.Name() {
-					t.Fatal("pulled child must become and remain selectable")
+				if r.imageForRun() != testImage || !s.useContainer(true) || s.Name() != r.Name() {
+					t.Fatal("pulled image must become and remain selectable")
 				}
 				after, _ := os.ReadFile(calls)
 				if bytes.Count(after, []byte(`["pull",`)) != 1 {
@@ -237,28 +329,23 @@ func TestContainerPlatformSelectionPullsAbsentCompatibleImage(t *testing.T) {
 	}
 }
 
-func TestContainerPlatformResolvedChildUsedForLaunch(t *testing.T) {
+// The session runs the pinned index ref: the engine resolved the platform
+// child at pull time, so no child digest is computed from a remote manifest.
+func TestContainerPlatformRunsPinnedIndexAfterPull(t *testing.T) {
 	f := &fakeEngine{}
 	r := newTestRunner(f, false)
 	base := r.eng
 	pulled := false
-	child := "sha256:" + strings.Repeat("a", 64)
-	selected := strings.Split(testImage, "@")[0] + "@" + child
 	r.eng = func(ctx context.Context, args ...string) (string, error) {
 		switch args[0] {
-		case "manifest":
-			return fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[{"digest":%q,"platform":{"os":"linux","architecture":"arm64"}},{"digest":%q,"platform":{"os":"linux","architecture":"amd64"}}]}`, child, child), nil
 		case "pull":
-			if args[len(args)-1] != selected {
+			if args[len(args)-1] != testImage {
 				t.Fatalf("wrong pull: %v", args)
 			}
 			pulled = true
 		case "image":
-			if !pulled {
+			if !pulled && args[3] == imageLabelFormat {
 				return "", fmt.Errorf("not present")
-			}
-			if args[len(args)-1] != selected {
-				t.Fatalf("wrong inspection: %v", args)
 			}
 		}
 		return base(ctx, args...)
@@ -266,32 +353,16 @@ func TestContainerPlatformResolvedChildUsedForLaunch(t *testing.T) {
 	if _, err := r.Launch(profileFor(t), "", LaunchOptions{UseContainer: true}); err != nil {
 		t.Fatal(err)
 	}
+	if f.has("pull", "--platform", "linux/amd64", testImage) != 1 {
+		t.Fatalf("must pull the pinned index for the engine platform: %v", f.calls)
+	}
 	for _, args := range f.calls {
 		if args[0] == "run" {
-			if args[len(args)-1] != selected {
-				t.Fatalf("must run selected child, not index: %v", args)
+			if args[len(args)-1] != testImage {
+				t.Fatalf("must run the pinned index, not a computed child: %v", args)
 			}
 			return
 		}
 	}
 	t.Fatal("missing fake run")
-}
-
-func TestContainerPlatformIndexRejectsInvalidDigest(t *testing.T) {
-	target := containerImagePlatform{OS: "linux", Architecture: "amd64"}
-	for _, digest := range []string{"sha256:bad", "sha256:" + strings.Repeat("z", 64), "sha512:" + strings.Repeat("a", 64)} {
-		manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":%q,"platform":{"os":"linux","architecture":"amd64"}}]}`, digest)
-		if _, err := resolveImagePlatform(testImage, manifest, target); err == nil {
-			t.Fatalf("accepted %q", digest)
-		}
-	}
-}
-
-func TestContainerPlatformResolveRefusesMutableReference(t *testing.T) {
-	target := containerImagePlatform{OS: "linux", Architecture: "amd64"}
-	for _, image := range []string{"example.invalid/runtime:latest", "example.invalid/runtime@sha256:bad"} {
-		if _, err := resolveImagePlatform(image, `{}`, target); err == nil || !strings.Contains(err.Error(), "pinned") {
-			t.Fatalf("accepted mutable or malformed reference %q: %v", image, err)
-		}
-	}
 }

@@ -716,19 +716,21 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	if err := os.MkdirAll(s.profile, 0o700); err != nil {
 		return nil, fmt.Errorf("create session profile dir: %w", err)
 	}
-	// Public-only is read live per session start (citadel-cli#1867 C4b). It is
-	// decided before the container choice: a guarded session runs on the host.
+	// Public-only is read live per session start (citadel-cli#1867 C4b) and is
+	// decided before the container choice: a guarded session runs on the host,
+	// and the chooser is not consulted at all, because consulting it first can
+	// pull an image the guarded session will never use (citadel-cli#1894).
 	publicOnly := m.egressRequiredNow()
 	// A container session mounts only <session>/profile, so the profile working
 	// copy lives there; everything else stays out of the container's reach.
 	useContainer := false
 	workDir := s.profile
-	if ch, ok := activeBrowserRunner.(containerChooser); ok && ch.useContainer(m.useResolver) {
+	if ch, ok := activeBrowserRunner.(containerChooser); ok {
 		if publicOnly {
 			egressContainerNote.Do(func() {
 				log.Printf("[cobrowse] public-only sessions run on the host browser behind the egress guard, not in the browser-runtime container")
 			})
-		} else {
+		} else if ch.useContainer(m.useResolver) {
 			useContainer = true
 			workDir = filepath.Join(s.profile, containerProfileSubdir)
 			if err := os.MkdirAll(workDir, 0o700); err != nil {
