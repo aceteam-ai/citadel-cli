@@ -841,7 +841,7 @@ func bridgeContainerRunning(ctx context.Context, project string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	id, err := bridgeContainerID(ctx, project)
-	if err != nil || id == "" {
+	if err != nil || id == "" || !validContainerID(id) {
 		return false
 	}
 	return containerRunningCtx(ctx, id)
@@ -859,6 +859,20 @@ func bridgeContainerID(ctx context.Context, project string) (string, error) {
 // stopped containers (`ps -a`), which the integration monitor needs to tell a
 // crashed (exited) bridge from one whose container was removed by a down.
 func bridgeContainerIDScoped(ctx context.Context, project string, includeStopped bool) (string, error) {
+	ids, err := bridgeContainerIDs(ctx, project, includeStopped)
+	if err != nil || len(ids) == 0 {
+		return "", err
+	}
+	// Callers that need only "is the bridge up" see running containers alone
+	// (no -a), where the first line is the single bridge replica.
+	return ids[0], nil
+}
+
+// bridgeContainerIDs lists every container id compose reports for the bridge
+// service. With includeStopped (`ps -a`) it includes exited and created
+// containers, so a leftover one-off container can sit beside the real bridge;
+// callers that read that list must pick among them (see chooseBridgeContainer).
+func bridgeContainerIDs(ctx context.Context, project string, includeStopped bool) ([]string, error) {
 	args := []string{"-p", project, "ps"}
 	if includeStopped {
 		args = append(args, "-a")
@@ -868,15 +882,33 @@ func bridgeContainerIDScoped(ctx context.Context, project string, includeStopped
 	cmd.Env = bridgeComposeEnv()
 	out, err := cmd.Output()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	// There is a single bridge replica; take the first non-empty line.
+	var ids []string
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if id := strings.TrimSpace(line); id != "" {
-			return id, nil
+			ids = append(ids, id)
 		}
 	}
-	return "", nil
+	return ids, nil
+}
+
+// validContainerID reports whether id has the form the container engine prints
+// for a container id: lowercase hex, 12 to 64 characters. It is the guard
+// before an id from `compose ps` becomes an argument to `inspect`: an id that
+// starts with a dash would be read as a flag, and anything that is not hex is
+// not an id the engine produced.
+func validContainerID(id string) bool {
+	if len(id) < 12 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // bridgeImageIDForNode reports the docker image ID (sha256:...) the bridge
@@ -899,7 +931,7 @@ func bridgeImageIDForNode() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	id, err := bridgeContainerID(ctx, whatsapp.ProjectName(servicesDir))
-	if err != nil || id == "" {
+	if err != nil || id == "" || !validContainerID(id) {
 		return ""
 	}
 	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format", "{{.Image}}", id).Output()
