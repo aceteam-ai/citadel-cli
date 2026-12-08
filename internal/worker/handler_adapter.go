@@ -456,6 +456,15 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		// it would leave the backend's node-resource pull timing out on nodes
 		// without a configured workspace.
 		NewLegacyHandlerAdapter(JobTypeResourceSnapshot, &jobs.ResourceSnapshotHandler{}),
+		// Declared-session toolchain (citadel-cli#1701). Both jobs read exactly
+		// one payload field ("session") and resolve the manifest from this
+		// node's own sessions.yaml. Registered unconditionally: the handlers
+		// refuse at execute time when the declaration is absent or unsafe, and
+		// gating them would leave a controller unable to ask a node what its
+		// declared session still needs. TOOLCHAIN_ENSURE only builds the pinned
+		// flake as the worker's own user -- never an install and never root.
+		NewLegacyHandlerAdapter(JobTypeToolchainCheck, jobs.NewToolchainCheckHandler()),
+		NewLegacyHandlerAdapter(JobTypeToolchainEnsure, jobs.NewToolchainEnsureHandler()),
 		// Node-local speech synthesis (kokoro TTS sidecar, aceteam#6104; the
 		// omnivoice backend, citadel-cli#1007). The synthesis counterpart to
 		// TRANSCRIBE_AUDIO, but registered UNCONDITIONALLY like the other

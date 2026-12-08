@@ -65,12 +65,22 @@ type Result struct {
 // this package will not ask anyone else to do it either.
 var systemProfileRoots = []string{"/nix/var/nix/profiles", "/nix/profile"}
 
+// effectiveUID and fileOwner are seams so a test can prove the root and
+// ownership refusals without running anything as another user.
+var (
+	effectiveUID = os.Geteuid
+	fileOwner    = ownerUID
+)
+
 // Ensure materializes the pinned flake for a host-mode session as the worker's
-// user. It refuses an unpinned flake, a missing nix, and any step that would
-// need elevated rights. It never runs anything except the pinned flake
+// user. It refuses an unpinned flake, a missing nix, root, and any step that
+// would need elevated rights. It never runs anything except the pinned flake
 // reference: the argv is assembled here and nothing from the manifest reaches
 // the command line as free text.
 func Ensure(ctx context.Context, request EnsureRequest, runner Runner, lookup NixLookup) (Result, error) {
+	if effectiveUID() == 0 {
+		return Result{}, ErrRootRequired
+	}
 	ref, attr, err := PinnedRef(request.Flake)
 	if err != nil {
 		return Result{}, err
@@ -123,7 +133,53 @@ func validateMode(request EnsureRequest) error {
 			return fmt.Errorf("%w: %s is a system profile location", ErrRootRequired, root)
 		}
 	}
+	// Refuse a symlink at the profile itself, and inspect the nearest path that
+	// actually exists so a not-yet-created profile is judged by its parent.
+	target, err := nearestExistingPath(clean)
+	if err != nil {
+		return fmt.Errorf("%w: cannot inspect the install profile", ErrRootRequired)
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return fmt.Errorf("%w: cannot inspect the install profile", ErrRootRequired)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: the install profile is a symlink", ErrRootRequired)
+	}
+	uid, ok := fileOwner(info)
+	if !ok || int(uid) != effectiveUID() {
+		return fmt.Errorf("%w: the install profile is not owned by this user", ErrRootRequired)
+	}
+	// A profile created under a symlinked parent must still not resolve into a
+	// system profile location.
+	resolved, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return fmt.Errorf("%w: cannot resolve the install profile", ErrRootRequired)
+	}
+	for _, root := range systemProfileRoots {
+		if resolved == root || strings.HasPrefix(resolved, root+string(os.PathSeparator)) {
+			return fmt.Errorf("%w: %s is a system profile location", ErrRootRequired, root)
+		}
+	}
 	return nil
+}
+
+// nearestExistingPath returns path or the closest ancestor that exists. Every
+// component is inspected with Lstat by the caller, so a dangling symlink is
+// still walked up and a symlink at the profile itself is seen, not followed.
+func nearestExistingPath(path string) (string, error) {
+	for {
+		if _, err := os.Lstat(path); err == nil {
+			return path, nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return "", os.ErrNotExist
+		}
+		path = parent
+	}
 }
 
 // NativeRunner runs the resolved executable as the caller's user, with no shell

@@ -23,7 +23,18 @@ func pinnedFlake() Flake {
 	return Flake{Repo: "example-org/example-repo", Commit: strings.Repeat("a", 40), Attr: "default"}
 }
 
+// asWorkerUser pins the ensure seams to a non-root worker uid so the tests do
+// not depend on the uid running them (CI may be root).
+func asWorkerUser(t *testing.T, uid int) {
+	t.Helper()
+	previousUID, previousOwner := effectiveUID, fileOwner
+	effectiveUID = func() int { return uid }
+	fileOwner = func(os.FileInfo) (uint32, bool) { return uint32(uid), true }
+	t.Cleanup(func() { effectiveUID, fileOwner = previousUID, previousOwner })
+}
+
 func TestEnsureRunsOnlyThePinnedFlakeReference(t *testing.T) {
+	asWorkerUser(t, 4242)
 	for _, mode := range []Mode{ModeBuild, ModeInstall} {
 		runner := &recordingRunner{}
 		result, err := Ensure(context.Background(), EnsureRequest{Mode: mode, Flake: pinnedFlake(), ProfileDir: filepath.Join(t.TempDir(), "profiles", "fixture")}, runner, func(string) (string, error) {
@@ -51,6 +62,7 @@ func TestEnsureRunsOnlyThePinnedFlakeReference(t *testing.T) {
 }
 
 func TestEnsureRefusesUnpinnedFlakeAndMissingNix(t *testing.T) {
+	asWorkerUser(t, 4242)
 	runner := &recordingRunner{}
 	lookup := func(string) (string, error) { return "/fixture/bin/nix", nil }
 
@@ -71,6 +83,7 @@ func TestEnsureRefusesUnpinnedFlakeAndMissingNix(t *testing.T) {
 }
 
 func TestEnsureRefusesStepsNeedingElevatedRights(t *testing.T) {
+	asWorkerUser(t, 4242)
 	runner := &recordingRunner{}
 	lookup := func(string) (string, error) { return "/fixture/bin/nix", nil }
 	for _, profile := range []string{"", "relative/profile", "/nix/var/nix/profiles/system", "/nix/profile"} {
@@ -79,6 +92,51 @@ func TestEnsureRefusesStepsNeedingElevatedRights(t *testing.T) {
 			t.Fatalf("install profile %q not refused as needing elevated rights: %v", profile, err)
 		}
 	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("refusal still ran commands: %+v", runner.calls)
+	}
+}
+
+func TestEnsureRefusesRootAndUnsafeProfileOwnership(t *testing.T) {
+	lookup := func(string) (string, error) { return "/fixture/bin/nix", nil }
+	runner := &recordingRunner{}
+
+	t.Run("root", func(t *testing.T) {
+		previous := effectiveUID
+		effectiveUID = func() int { return 0 }
+		t.Cleanup(func() { effectiveUID = previous })
+		if _, err := Ensure(context.Background(), EnsureRequest{Mode: ModeBuild, Flake: pinnedFlake()}, runner, lookup); !errors.Is(err, ErrRootRequired) {
+			t.Fatalf("root was not refused: %v", err)
+		}
+	})
+
+	t.Run("foreign profile owner", func(t *testing.T) {
+		asWorkerUser(t, 4242)
+		previous := fileOwner
+		fileOwner = func(os.FileInfo) (uint32, bool) { return 4243, true }
+		t.Cleanup(func() { fileOwner = previous })
+		profile := filepath.Join(t.TempDir(), "profile")
+		if _, err := Ensure(context.Background(), EnsureRequest{Mode: ModeInstall, Flake: pinnedFlake(), ProfileDir: profile}, runner, lookup); !errors.Is(err, ErrRootRequired) {
+			t.Fatalf("foreign-owned profile was not refused: %v", err)
+		}
+	})
+
+	t.Run("symlinked profile", func(t *testing.T) {
+		asWorkerUser(t, 4242)
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target")
+		if err := os.Mkdir(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, err := Ensure(context.Background(), EnsureRequest{Mode: ModeInstall, Flake: pinnedFlake(), ProfileDir: link}, runner, lookup); !errors.Is(err, ErrRootRequired) {
+			t.Fatalf("symlinked profile was not refused: %v", err)
+		}
+	})
+
 	if len(runner.calls) != 0 {
 		t.Fatalf("refusal still ran commands: %+v", runner.calls)
 	}

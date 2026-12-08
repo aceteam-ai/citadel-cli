@@ -1,6 +1,10 @@
 package toolchain
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
 
 func TestParseVersionAcceptsCommonToolStrings(t *testing.T) {
 	for _, test := range []struct {
@@ -95,6 +99,18 @@ func TestConstraintRejectsUnparsableTerms(t *testing.T) {
 	for _, text := range []string{"", "  ", "latest", ">=notaversion", "^", "1.4.2,", ",1.4.2", ">=1.4.2>=1.5", "1.4.2 rm"} {
 		if _, err := ParseConstraint(text); err == nil {
 			t.Fatalf("ParseConstraint(%q) accepted garbage", text)
+		}
+	}
+}
+
+func TestConstraintRejectsOversizedAndControlCharacterText(t *testing.T) {
+	oversized := ">=" + strings.Repeat("1", MaxConstraintBytes)
+	if _, err := ParseConstraint(oversized); !errors.Is(err, ErrConstraint) {
+		t.Fatalf("oversized constraint accepted: %v", err)
+	}
+	for _, text := range []string{">=1.4\n", ">=1.\x004", "1.4\t"} {
+		if _, err := ParseConstraint(text); !errors.Is(err, ErrConstraint) {
+			t.Fatalf("constraint %q with a control character accepted: %v", text, err)
 		}
 	}
 }

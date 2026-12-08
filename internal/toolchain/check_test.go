@@ -180,6 +180,48 @@ func TestCheckUsesImageProbeWhenManifestHasNoEntry(t *testing.T) {
 	}
 }
 
+func TestImageProbePinsHardenedArgvAndTreatsExit127AsMissing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture engine uses a shell script")
+	}
+	dir := t.TempDir()
+	record := filepath.Join(dir, "argv")
+	engine := filepath.Join(dir, "fixture-engine")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + record + "'\nexit 127\n"
+	if err := os.WriteFile(engine, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	manifest := Manifest{Tools: []Tool{{Name: "fixturetool", Constraint: ">=1.4"}}}
+	resolver := NewImageResolver(ImageResolverConfig{Image: "fixture-image:1", Probe: ImageProbe("fixture-engine")})
+	report, err := Check(context.Background(), &manifest, resolver)
+	if err != nil {
+		t.Fatalf("check refused a clean not-found exit: %v", err)
+	}
+	diff := report.Diff()
+	if len(diff) != 1 || diff[0].Tool != "fixturetool" || diff[0].Status != StatusMissing {
+		t.Fatalf("exit 127 did not produce a missing finding: %+v", diff)
+	}
+	if report.Satisfied || !strings.HasPrefix(report.Refusal(), ReasonToolchainUnsatisfied) {
+		t.Fatalf("exit 127 did not refuse with the toolchain reason: %q", report.Refusal())
+	}
+	raw, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	want := imageProbeArgs("fixturetool", "fixture-image:1")
+	if strings.Join(argv, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("probe argv = %q; want %q", argv, want)
+	}
+	joined := " " + strings.Join(argv, " ") + " "
+	for _, flag := range []string{"--network none", "--cap-drop ALL", "--security-opt no-new-privileges", "--read-only", "--pull never", "--pids-limit"} {
+		if !strings.Contains(joined, " "+flag) {
+			t.Fatalf("probe argv lost isolation flag %q: %q", flag, argv)
+		}
+	}
+}
+
 func TestCheckRefusesUnusableManifestAndResolverFailure(t *testing.T) {
 	if _, err := Check(context.Background(), nil, NewHostResolver(HostResolverConfig{})); err == nil {
 		t.Fatal("nil manifest accepted")

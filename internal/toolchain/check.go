@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -231,9 +232,46 @@ func runVersionProbe(ctx context.Context, executable string, args ...string) (st
 	return stdout.String() + stderr.String(), nil
 }
 
+// imageProbePIDsLimit bounds how many processes the probe container may create.
+// A version banner needs one process; the cap keeps a hostile image from
+// forking as the probing user.
+const imageProbePIDsLimit = 64
+
+// imageProbeArgs is the exact argv the probe runs: the engine's run command
+// with every isolation flag the node's own session runner would apply. It is a
+// separate function so a test can pin the argv without launching an engine.
+func imageProbeArgs(tool, image string) []string {
+	return []string{
+		"run", "--rm",
+		"--network", "none",
+		"--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges",
+		"--read-only",
+		"--pull", "never",
+		"--pids-limit", strconv.Itoa(imageProbePIDsLimit),
+		"--entrypoint", tool,
+		image, "--version",
+	}
+}
+
+// engineNotFound reports whether a probe failed because the image (or the
+// requested entrypoint) does not exist. Docker and podman exit 127 for an
+// executable they cannot find and 126 for one they cannot execute; for both the
+// image simply does not carry a runnable tool, so that is a clean miss rather
+// than an observation failure.
+func engineNotFound(err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	code := exitErr.ExitCode()
+	return code == 126 || code == 127
+}
+
 // ImageProbe resolves one tool inside a container image by asking the image to
 // print its own version. binary is the container runtime executable the node
-// already uses; nothing else can be executed.
+// already uses (resolved once by the caller, exactly as the session runner
+// resolves it); nothing else can be executed.
 func ImageProbe(binary string) ProbeFunc {
 	return func(ctx context.Context, image string, tool string) (string, bool, error) {
 		if !toolNamePattern.MatchString(tool) || image == "" {
@@ -241,12 +279,15 @@ func ImageProbe(binary string) ProbeFunc {
 		}
 		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
-		command := exec.CommandContext(ctx, binary, "run", "--rm", "--entrypoint", tool, image, "--version")
+		command := exec.CommandContext(ctx, binary, imageProbeArgs(tool, image)...)
 		command.Dir = os.TempDir()
 		var stdout, stderr bytes.Buffer
 		command.Stdout = &stdout
 		command.Stderr = &stderr
 		if err := command.Run(); err != nil {
+			if engineNotFound(err) {
+				return "", false, nil
+			}
 			return "", false, fmt.Errorf("%w: %s", ErrResolver, tool)
 		}
 		return stdout.String() + stderr.String(), true, nil

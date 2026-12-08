@@ -15,6 +15,11 @@ import (
 
 var ErrManager = errors.New("declared session ownership or lifecycle unconfirmed")
 
+// toolchainPreflightTimeout bounds the per-launch tool probe. A probe shells out
+// to the container runtime or the host PATH, so a wedged engine must not hold a
+// launch forever.
+const toolchainPreflightTimeout = 90 * time.Second
+
 // ManagedStatus is a local observation, never a permission to spawn or signal.
 type ManagedStatus struct {
 	Name           string `json:"name"`
@@ -297,13 +302,16 @@ func (m *Manager) change(ctx context.Context, name string, restart bool) (Manage
 	}
 	// The toolchain preflight runs before any reservation, marker or process is
 	// touched: an unsatisfied declaration refuses with its diff and leaves the
-	// node exactly as it was.
+	// node exactly as it was. The probe shells out to the runtime, so it gets a
+	// bounded context instead of inheriting the whole launch deadline.
 	if declaration.Toolchain != nil {
 		check := m.checkToolchain
 		if check == nil {
 			check = CheckToolchain
 		}
-		report, err := check(ctx, declaration)
+		checkCtx, cancel := context.WithTimeout(ctx, toolchainPreflightTimeout)
+		report, err := check(checkCtx, declaration)
+		cancel()
 		if err != nil {
 			if errors.Is(err, ErrToolchainUnsatisfied) {
 				return ManagedStatus{Name: name, Classification: toolchain.ReasonToolchainUnsatisfied}, errors.Join(ErrToolchainUnsatisfied, errors.New(report.Refusal()))

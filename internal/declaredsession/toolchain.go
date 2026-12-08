@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/toolchain"
 )
 
@@ -19,16 +19,22 @@ var ErrToolchainUnsatisfied = errors.New("declared session toolchain is unsatisf
 // refusal, never a pass.
 var ErrToolchainUnobserved = errors.New("declared session toolchain could not be observed")
 
+// selectContainerRuntime is the same seam the container-session runner uses:
+// cmd/container_sessions.go passes catalog.SelectContainerRuntime into
+// containersession.Runner.RT. Routing the probe through it means a toolchain
+// check uses the engine (and the CITADEL_CONTAINER_RUNTIME override) the node
+// itself selected, instead of guessing from PATH a possibly different binary.
+var selectContainerRuntime = catalog.SelectContainerRuntime
+
 // containerRuntimeBinary resolves the container runtime this node already uses,
 // so a container session's tool probe runs through the same engine as the
 // session itself.
 func containerRuntimeBinary() (string, error) {
-	for _, candidate := range []string{"docker", "podman"} {
-		if path, err := exec.LookPath(candidate); err == nil {
-			return path, nil
-		}
+	binary := strings.TrimSpace(selectContainerRuntime().EngineBin)
+	if binary == "" {
+		return "", errors.New("no container runtime is available to this user")
 	}
-	return "", errors.New("no container runtime is available to this user")
+	return binary, nil
 }
 
 // sessionPath is the PATH a host-mode session would see: the declaration's

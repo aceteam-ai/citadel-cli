@@ -3,6 +3,8 @@ package declaredsession
 import (
 	"strings"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 )
 
 const pinnedCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -62,5 +64,23 @@ func TestConfigRefusesUnsafeToolchainManifests(t *testing.T) {
 		if _, err := DecodeConfig([]byte(raw)); err == nil {
 			t.Fatalf("unsafe toolchain manifest accepted:\n%s", raw)
 		}
+	}
+}
+
+func TestContainerRuntimeBinaryUsesTheNodeRuntimeSelection(t *testing.T) {
+	previous := selectContainerRuntime
+	t.Cleanup(func() { selectContainerRuntime = previous })
+
+	selectContainerRuntime = func() catalog.ContainerRuntime {
+		return catalog.ContainerRuntime{EngineBin: "/fixture/bin/podman"}
+	}
+	binary, err := containerRuntimeBinary()
+	if err != nil || binary != "/fixture/bin/podman" {
+		t.Fatalf("containerRuntimeBinary() = %q, %v; want the selected engine", binary, err)
+	}
+
+	selectContainerRuntime = func() catalog.ContainerRuntime { return catalog.ContainerRuntime{} }
+	if _, err := containerRuntimeBinary(); err == nil {
+		t.Fatal("an empty runtime selection was accepted")
 	}
 }

@@ -40,8 +40,11 @@ func TestLaunchRefusesUnsatisfiedToolchainBeforeAnyReservation(t *testing.T) {
 			launches++
 			return 0, ErrManager
 		},
-	}, checkToolchain: func(_ context.Context, declaration Declaration) (toolchain.Report, error) {
+	}, checkToolchain: func(ctx context.Context, declaration Declaration) (toolchain.Report, error) {
 		checks++
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("preflight context is unbounded")
+		}
 		if declaration.Toolchain == nil || declaration.Toolchain.Tools[0].Name != "fixturetool" {
 			t.Fatal("preflight did not receive the declaration's manifest")
 		}

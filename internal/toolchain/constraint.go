@@ -124,10 +124,22 @@ type Constraint struct {
 
 var operators = []string{">=", "<=", "==", "!=", "=", "^", "~", ">", "<"}
 
+// MaxConstraintBytes bounds one version constraint so a declaration cannot
+// carry an unbounded string into the parser or a log line.
+const MaxConstraintBytes = 64
+
 // ParseConstraint accepts "*", "any", a version ("1.4" means some 1.4.x,
 // "1.4.2" means exactly that), or one of =, ==, >=, <=, >, <, ^ (compatible
 // within the first non-zero component) and ~ (same minor).
 func ParseConstraint(text string) (Constraint, error) {
+	if len(text) > MaxConstraintBytes {
+		return Constraint{}, fmt.Errorf("%w: longer than %d bytes", ErrConstraint, MaxConstraintBytes)
+	}
+	for _, r := range text {
+		if r < 0x20 || r == 0x7f {
+			return Constraint{}, fmt.Errorf("%w: contains a control character", ErrConstraint)
+		}
+	}
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return Constraint{}, fmt.Errorf("%w: empty", ErrConstraint)
