@@ -95,6 +95,28 @@ func TestHardReadBudgetsRefuseWithoutPartialMetrics(t *testing.T) {
 	}
 }
 
+// The open-attempt half of the hard read budget: Budget.read refuses the
+// next open once MaxFiles opens have been spent, even though every file is
+// small. New refuses such a tight budget at construction, so the refusal is
+// covered here directly on Budget.read.
+func TestOpenAttemptBudgetRefusesTheNextOpen(t *testing.T) {
+	l := testLimits()
+	l.MaxFiles = 3
+	budget := &Budget{limits: l}
+	root := syntheticFS()
+	for i := 0; i < l.MaxFiles; i++ {
+		if _, e := budget.read(context.Background(), root, "proc/stat"); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if _, e := budget.read(context.Background(), root, "proc/stat"); e == nil {
+		t.Fatal("open attempt beyond MaxFiles accepted")
+	}
+	if !budget.exhausted {
+		t.Fatal("open-attempt refusal was not a hard-budget exhaustion")
+	}
+}
+
 type tripwireFS struct {
 	fstest.MapFS
 	t     *testing.T

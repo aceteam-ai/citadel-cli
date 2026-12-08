@@ -32,6 +32,10 @@ type JobBinding struct {
 	JobID, Kind, Lane string
 }
 
+// NewJobTracker creates a tracker with the given slot capacity. The wiring
+// declares the capacity as ProcSource.JobCapacity, and the budgetChecker
+// enforced by New refuses a capacity above MaxSlots, since each slot exports
+// one key per scrape.
 func NewJobTracker(capacity int) (*JobTracker, error) {
 	if capacity < 1 || capacity > 64 {
 		return nil, errors.New("invalid job capacity")
@@ -39,10 +43,6 @@ func NewJobTracker(capacity int) (*JobTracker, error) {
 	return &JobTracker{capacity: capacity, slots: make([]jobSlot, capacity)}, nil
 }
 
-// The tracker's capacity is cross-checked against the collector limits at
-// construction: the wiring declares it as ProcSource.JobCapacity, and the
-// budgetChecker enforced by New refuses a capacity above MaxSlots, since each
-// slot exports one key per scrape.
 func (j *JobTracker) Begin(id, kind, lane string) (JobBinding, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()

@@ -111,13 +111,14 @@ func (l Limits) validate() error {
 // proc/diskstats, proc/net/dev and the cpu0 throttle counter.
 const fixedSourceFiles = 5
 
-// ValidateBudget cross-checks the mandatory limits against the per-scrape open
-// pattern: fixedSourceFiles fixed reads, one open per MaxSlots thermal-zone
-// probe and one open per process pin. jobCapacity is the JobTracker slot count;
-// every slot exports a key, so it must fit inside MaxSlots or every scrape
-// fails on identity capacity. New calls this for Sources that implement
-// budgetChecker; ProcSource re-checks it on Read as defense in depth.
-func (l Limits) ValidateBudget(processPins, jobCapacity int) error {
+// validateBudget cross-checks the mandatory limits against the per-scrape
+// open pattern: fixedSourceFiles fixed reads, one open per MaxSlots
+// thermal-zone probe and one open per process pin. jobCapacity is the
+// JobTracker slot count; every slot exports a key, so it must fit inside
+// MaxSlots or every scrape fails on identity capacity. New calls this for
+// Sources that implement budgetChecker; ProcSource re-checks it on Read as
+// defense in depth.
+func (l Limits) validateBudget(processPins, jobCapacity int) error {
 	if processPins < 0 || jobCapacity < 0 || l.MaxFiles < fixedSourceFiles+l.MaxSlots+processPins || jobCapacity > l.MaxSlots {
 		return errors.New("metrics budget does not cover the scrape pattern")
 	}
@@ -190,15 +191,16 @@ func (c *Collector) Collect(parent context.Context) (string, error) {
 		}
 	}
 	// Stage slot allocation so failed scrapes cannot consume identity capacity.
-	// Disk and Network keys are reclaimable: device and interface churn on
-	// container hosts must not permanently exhaust the slot budget. Keys absent
-	// from this snapshot are freed and the survivors compacted onto the lowest
-	// indices, so a new key reuses slot = len(pending). Temperature, Process,
-	// GPU and Job slots stay stable for the collector lifetime.
+	// Disk and Network keys are reclaimable: only when that family's snapshot
+	// group is Known are keys absent from its readings freed; an unknown or
+	// missing group copies the committed slots unchanged. A new key takes the
+	// lowest free index in 0..MaxSlots-1 and surviving keys never change slot.
+	// Temperature, Process, GPU and Job slots stay stable for the collector
+	// lifetime.
 	live := map[Family]map[string]bool{}
 	for _, f := range []Family{Disk, Network} {
-		live[f] = map[string]bool{}
 		if g, ok := snapshot.Groups[f]; ok && g.Known {
+			live[f] = map[string]bool{}
 			for _, r := range g.Readings {
 				live[f][r.Key] = true
 			}
@@ -207,23 +209,16 @@ func (c *Collector) Collect(parent context.Context) (string, error) {
 	var pending [familyCount]map[string]int
 	for f, slots := range c.slots {
 		pending[f] = make(map[string]int, len(slots))
-		reclaimable := f == int(Disk) || f == int(Network)
-		for k, v := range slots {
-			if !reclaimable || live[Family(f)][k] {
+		if live[Family(f)] != nil {
+			for k, v := range slots {
+				if live[Family(f)][k] {
+					pending[f][k] = v
+				}
+			}
+		} else {
+			for k, v := range slots {
 				pending[f][k] = v
 			}
-		}
-		if reclaimable && len(pending[f]) < len(slots) {
-			keys := make([]string, 0, len(pending[f]))
-			for k := range pending[f] {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			compacted := make(map[string]int, len(keys))
-			for i, k := range keys {
-				compacted[k] = i
-			}
-			pending[f] = compacted
 		}
 	}
 	var lines []string
@@ -258,7 +253,12 @@ func (c *Collector) Collect(parent context.Context) (string, error) {
 				if len(pending[f]) >= c.limits.MaxSlots {
 					return "", errors.New("metrics identity capacity exceeded")
 				}
-				slot = len(pending[f])
+				used := make(map[int]bool, len(pending[f]))
+				for _, s := range pending[f] {
+					used[s] = true
+				}
+				for slot = 0; used[slot]; slot++ {
+				}
 				pending[f][r.Key] = slot
 			}
 			lines = append(lines, fmt.Sprintf("citadel_%s{node_id=%q,slot=%q} %s\n", descriptors[r.Metric].name, c.nodeID, strconv.Itoa(slot), strconv.FormatFloat(r.Value, 'g', -1, 64)))

@@ -174,95 +174,212 @@ func TestSourceDeadlineAndErrorDoNotPublish(t *testing.T) {
 
 func TestBudgetCrossCheckCoversThermalWalkPinsAndJobs(t *testing.T) {
 	l := testLimits()
-	if e := l.ValidateBudget(0, l.MaxSlots); e != nil {
+	if e := l.validateBudget(0, l.MaxSlots); e != nil {
 		t.Fatal(e)
 	}
-	if e := l.ValidateBudget(2, 0); e != nil {
+	if e := l.validateBudget(2, 0); e != nil {
 		t.Fatal(e)
 	}
-	if e := l.ValidateBudget(-1, 0); e == nil {
+	if e := l.validateBudget(-1, 0); e == nil {
 		t.Fatal("negative process pin count accepted")
 	}
-	if e := l.ValidateBudget(0, -1); e == nil {
+	if e := l.validateBudget(0, -1); e == nil {
 		t.Fatal("negative job capacity accepted")
 	}
-	if e := l.ValidateBudget(0, l.MaxSlots+1); e == nil {
+	if e := l.validateBudget(0, l.MaxSlots+1); e == nil {
 		t.Fatal("job capacity above MaxSlots accepted; every scrape would fail")
 	}
 	tight := testLimits()
 	tight.MaxFiles = fixedSourceFiles + tight.MaxSlots + 1
-	if e := tight.ValidateBudget(1, 0); e != nil {
+	if e := tight.validateBudget(1, 0); e != nil {
 		t.Fatal(e)
 	}
 	tight.MaxFiles--
-	if e := tight.ValidateBudget(1, 0); e == nil {
+	if e := tight.validateBudget(1, 0); e == nil {
 		t.Fatal("file budget below 5 fixed files + MaxSlots zones + pins accepted")
 	}
 }
 
 // Disk and network identity churn (container links, ephemeral devices) must
-// never exhaust the fixed slot budget: keys absent from a snapshot are freed
-// and new keys reuse the lowest free slot index, while a failed scrape never
-// changes the committed slots.
+// never exhaust the fixed slot budget. Keys are freed only when the family's
+// snapshot group is Known and the key is absent from its readings; a new key
+// takes the lowest free slot index; surviving keys never change slot; an
+// unknown or missing group copies the committed slots unchanged; and a failed
+// scrape never changes the committed slots.
 func TestDiskAndNetworkSlotsAreReclaimable(t *testing.T) {
-	limits := testLimits() // MaxSlots = 8
-	var scrape int
-	bad := false
-	src := sourceFunc(func(context.Context, *Budget) (Snapshot, error) {
-		if bad {
-			// Fails during staging, after the pending slots were allocated.
-			return Snapshot{Groups: map[Family]Group{CPU: {true, []Reading{{CPUTicks, "host", math.NaN()}}}}}, nil
-		}
+	snapshotFor := func(names ...string) Snapshot {
 		var disks, nets []Reading
-		for i := 0; i < 3; i++ {
-			name := "if" + strconv.Itoa(scrape*3+i)
-			disks = append(disks, Reading{DiskReadBytes, name, 2})
-			nets = append(nets, Reading{NetworkReceiveBytes, name, 1})
+		for _, n := range names {
+			disks = append(disks, Reading{DiskReadBytes, n, 2})
+			nets = append(nets, Reading{NetworkReceiveBytes, n, 1})
 		}
-		scrape++
-		return Snapshot{Groups: map[Family]Group{
-			Disk:    {true, disks},
-			Network: {true, nets},
-			GPU:     {true, []Reading{{GPUUtilizationRatio, "stable-gpu", 0.5}}},
-		}}, nil
-	})
-	c, e := New("1", limits, src)
-	if e != nil {
-		t.Fatal(e)
+		return Snapshot{Groups: map[Family]Group{Disk: {true, disks}, Network: {true, nets}}}
 	}
-	for i := 0; i < 3*limits.MaxSlots; i++ {
+	copySlots := func(c *Collector) []map[string]int {
+		out := make([]map[string]int, familyCount)
+		for f := range c.slots {
+			out[f] = make(map[string]int, len(c.slots[f]))
+			for k, v := range c.slots[f] {
+				out[f][k] = v
+			}
+		}
+		return out
+	}
+	identityLines := func(out string) string {
+		var kept []string
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, "citadel_disk_read_bytes_total") || strings.HasPrefix(l, "citadel_network_received_bytes_total") {
+				kept = append(kept, l)
+			}
+		}
+		return strings.Join(kept, "\n")
+	}
+	t.Run("survivors keep their slot and new keys take the lowest free index", func(t *testing.T) {
+		scrapes := []Snapshot{snapshotFor("a", "b", "c"), snapshotFor("b", "c", "d")}
+		i := 0
+		c, e := New("1", testLimits(), sourceFunc(func(context.Context, *Budget) (Snapshot, error) {
+			s := scrapes[i]
+			i++
+			return s, nil
+		}))
+		if e != nil {
+			t.Fatal(e)
+		}
 		out, e := c.Collect(context.Background())
 		if e != nil {
-			t.Fatalf("scrape %d of the churn run failed: %v", i, e)
+			t.Fatal(e)
 		}
-		if strings.Count(out, "citadel_disk_read_bytes_total") != 3 || strings.Count(out, "citadel_network_received_bytes_total") != 3 {
-			t.Fatalf("scrape %d did not publish exactly the three live churn names:\n%s", i, out)
+		for _, f := range []Family{Disk, Network} {
+			want := map[string]int{"a": 0, "b": 1, "c": 2}
+			if len(c.slots[int(f)]) != len(want) {
+				t.Fatalf("scrape 1 family %d slots %v, want %v", f, c.slots[int(f)], want)
+			}
+			for k, v := range want {
+				if c.slots[int(f)][k] != v {
+					t.Fatalf("scrape 1 family %d key %q at slot %d, want %d", f, k, c.slots[int(f)][k], v)
+				}
+			}
 		}
-	}
-	before := make([]map[string]int, familyCount)
-	for f := range c.slots {
-		before[f] = make(map[string]int, len(c.slots[f]))
-		for k, v := range c.slots[f] {
-			before[f][k] = v
+		if !strings.Contains(out, `citadel_disk_read_bytes_total{node_id="1",slot="1"} 2`) {
+			t.Fatal("scrape 1 did not label b with its slot", out)
 		}
-	}
-	bad = true
-	if out, e := c.Collect(context.Background()); e == nil || out != "" {
-		t.Fatal("invalid scrape published output", out, e)
-	}
-	for f := range c.slots {
-		if !reflect.DeepEqual(c.slots[f], before[f]) {
-			t.Fatalf("failed scrape changed family %d slots: %v -> %v", f, before[f], c.slots[f])
+		out, e = c.Collect(context.Background())
+		if e != nil {
+			t.Fatal(e)
 		}
-	}
-	bad = false
-	if _, e := c.Collect(context.Background()); e != nil {
-		t.Fatal(e)
-	}
-	if len(c.slots[int(Disk)]) != 3 || len(c.slots[int(Network)]) != 3 {
-		t.Fatalf("churn did not stay inside the slot budget: %v %v", c.slots[int(Disk)], c.slots[int(Network)])
-	}
-	if c.slots[int(GPU)]["stable-gpu"] != 0 {
-		t.Fatal("a stable family slot moved", c.slots[int(GPU)])
-	}
+		want := map[string]int{"b": 1, "c": 2, "d": 0}
+		for _, f := range []Family{Disk, Network} {
+			if len(c.slots[int(f)]) != len(want) {
+				t.Fatalf("scrape 2 family %d slots %v, want %v", f, c.slots[int(f)], want)
+			}
+			for k, v := range want {
+				if c.slots[int(f)][k] != v {
+					t.Fatalf("scrape 2 family %d key %q at slot %d, want %d: survivor moved or freed index was not reused", f, k, c.slots[int(f)][k], v)
+				}
+			}
+		}
+		for _, line := range []string{
+			`citadel_disk_read_bytes_total{node_id="1",slot="1"} 2`,
+			`citadel_disk_read_bytes_total{node_id="1",slot="2"} 2`,
+			`citadel_disk_read_bytes_total{node_id="1",slot="0"} 2`,
+		} {
+			if !strings.Contains(out, line) {
+				t.Fatal("scrape 2 slot labels wrong, missing", line)
+			}
+		}
+	})
+	t.Run("unknown groups copy committed slots unchanged", func(t *testing.T) {
+		var scrape int
+		c, e := New("1", testLimits(), sourceFunc(func(context.Context, *Budget) (Snapshot, error) {
+			scrape++
+			if scrape == 2 {
+				return Snapshot{Groups: map[Family]Group{}}, nil
+			}
+			return snapshotFor("a", "b", "c"), nil
+		}))
+		if e != nil {
+			t.Fatal(e)
+		}
+		first, e := c.Collect(context.Background())
+		if e != nil {
+			t.Fatal(e)
+		}
+		before := copySlots(c)
+		if _, e := c.Collect(context.Background()); e != nil {
+			t.Fatal("unknown-group scrape failed", e)
+		}
+		for _, f := range []Family{Disk, Network} {
+			if !reflect.DeepEqual(c.slots[int(f)], before[int(f)]) {
+				t.Fatalf("unknown group changed family %d slots: %v -> %v", f, before[int(f)], c.slots[int(f)])
+			}
+		}
+		third, e := c.Collect(context.Background())
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, f := range []Family{Disk, Network} {
+			if !reflect.DeepEqual(c.slots[int(f)], before[int(f)]) {
+				t.Fatalf("known scrape after the unknown group changed family %d slots: %v -> %v", f, before[int(f)], c.slots[int(f)])
+			}
+		}
+		if identityLines(third) != identityLines(first) {
+			t.Fatalf("slot labels changed across the unknown group:\nfirst:\n%s\nafter:\n%s", identityLines(first), identityLines(third))
+		}
+	})
+	t.Run("distinct-name churn stays inside the budget and failed scrapes change nothing", func(t *testing.T) {
+		limits := testLimits() // MaxSlots = 8
+		var scrape int
+		bad := false
+		src := sourceFunc(func(context.Context, *Budget) (Snapshot, error) {
+			if bad {
+				// Fails during staging, after the pending slots were allocated.
+				return Snapshot{Groups: map[Family]Group{CPU: {true, []Reading{{CPUTicks, "host", math.NaN()}}}}}, nil
+			}
+			var disks, nets []Reading
+			for i := 0; i < 3; i++ {
+				name := "if" + strconv.Itoa(scrape*3+i)
+				disks = append(disks, Reading{DiskReadBytes, name, 2})
+				nets = append(nets, Reading{NetworkReceiveBytes, name, 1})
+			}
+			scrape++
+			return Snapshot{Groups: map[Family]Group{
+				Disk:    {true, disks},
+				Network: {true, nets},
+				GPU:     {true, []Reading{{GPUUtilizationRatio, "stable-gpu", 0.5}}},
+			}}, nil
+		})
+		c, e := New("1", limits, src)
+		if e != nil {
+			t.Fatal(e)
+		}
+		for i := 0; i < 3*limits.MaxSlots; i++ {
+			out, e := c.Collect(context.Background())
+			if e != nil {
+				t.Fatalf("scrape %d of the churn run failed: %v", i, e)
+			}
+			if strings.Count(out, "citadel_disk_read_bytes_total") != 3 || strings.Count(out, "citadel_network_received_bytes_total") != 3 {
+				t.Fatalf("scrape %d did not publish exactly the three live churn names:\n%s", i, out)
+			}
+		}
+		before := copySlots(c)
+		bad = true
+		if out, e := c.Collect(context.Background()); e == nil || out != "" {
+			t.Fatal("invalid scrape published output", out, e)
+		}
+		for f := range c.slots {
+			if !reflect.DeepEqual(c.slots[f], before[f]) {
+				t.Fatalf("failed scrape changed family %d slots: %v -> %v", f, before[f], c.slots[f])
+			}
+		}
+		bad = false
+		if _, e := c.Collect(context.Background()); e != nil {
+			t.Fatal(e)
+		}
+		if len(c.slots[int(Disk)]) != 3 || len(c.slots[int(Network)]) != 3 {
+			t.Fatalf("churn did not stay inside the slot budget: %v %v", c.slots[int(Disk)], c.slots[int(Network)])
+		}
+		if c.slots[int(GPU)]["stable-gpu"] != 0 {
+			t.Fatal("a stable family slot moved", c.slots[int(GPU)])
+		}
+	})
 }

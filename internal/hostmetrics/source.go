@@ -76,7 +76,7 @@ type ProcSource struct {
 // MaxSlots and one stat per process pin. New calls it right after
 // limits.validate() so an unaffordable budget is refused at construction.
 func (s *ProcSource) checkBudget(limits Limits) error {
-	return limits.ValidateBudget(len(s.Processes), s.JobCapacity)
+	return limits.validateBudget(len(s.Processes), s.JobCapacity)
 }
 
 func (s *ProcSource) Read(ctx context.Context, b *Budget) (Snapshot, error) {
@@ -86,7 +86,7 @@ func (s *ProcSource) Read(ctx context.Context, b *Budget) (Snapshot, error) {
 	// Defense in depth: refuse a budget that cannot cover the scrape pattern
 	// (fixed files + one thermal-zone probe per slot + one stat per pin), even
 	// though New already enforces the same cross-check via checkBudget.
-	if err := b.limits.ValidateBudget(len(s.Processes), s.JobCapacity); err != nil {
+	if err := b.limits.validateBudget(len(s.Processes), s.JobCapacity); err != nil {
 		return Snapshot{}, err
 	}
 	result := Snapshot{Groups: map[Family]Group{}}
