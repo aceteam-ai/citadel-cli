@@ -7,12 +7,70 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/clilog"
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	embeddedservices "github.com/aceteam-ai/citadel-cli/services"
 )
+
+// #1545: the worker SERVICE_START and APPLY_DEVICE_CONFIG start paths both
+// materialize through ensureEmbeddedComposeFile, which must hand the worker
+// logger to compose.ReconcileCPUComposeOnDisk so a GPU/CPU template switch
+// is never silent in the worker journal.
+func TestServiceStartPathsLogEveryHostTemplateSwitch(t *testing.T) {
+	t.Setenv("CITADEL_NODE_DIR", "")
+	home := t.TempDir()
+	restore, err := platform.OverrideHomeDirectoryForTesting(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = clilog.Close() // reopen lazily against the restored home
+		if err := restore(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := clilog.Close(); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(home, ".citadel-cli", "logs", "citadel-"+time.Now().Format("2006-01-02")+".log")
+	dir := t.TempDir()
+	h := NewServiceHandler(dir)
+	h.gpuCount = func() int { return 1 }
+	// Fresh GPU materialization is not a switch: nothing to journal yet.
+	if err := h.ensureEmbeddedComposeFile("ollama"); err != nil {
+		t.Fatal(err)
+	}
+	h.gpuCount = func() int { return 0 }
+	// SERVICE_START reconciles the existing manifest file before the up.
+	svc := manifestService{Name: "ollama", Type: "docker", ComposeFile: "services/ollama.yml"}
+	if err := h.prepareEmbeddedComposeForStart(svc); err != nil {
+		t.Fatal(err)
+	}
+	// APPLY_DEVICE_CONFIG reconciles through the ConfigHandler's lane.
+	ch := NewConfigHandler(dir)
+	ch.gpuCount = func() int { return 1 }
+	if err := ch.materializeServiceCompose(dir, "ollama"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("worker start paths did not journal the switches: %v", err)
+	}
+	for _, want := range []string{
+		"compose: ollama switched to CPU host template",
+		"compose: ollama switched to NVIDIA host template",
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("journal is missing %q:\n%s", want, data)
+		}
+	}
+}
 
 func TestEmbeddedComposeTracksCPUAndGPUWithoutTouchingOtherEngines(t *testing.T) {
 	for _, name := range []string{"ollama", "llamacpp"} {
