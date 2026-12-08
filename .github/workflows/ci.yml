@@ -9,7 +9,12 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    # Dependent PRs are stacked: a child opens against its parent's branch
+    # and is retargeted to main before the parent merges. These patterns give
+    # a stacked child the same gates as a PR against main, including the
+    # windows-latest job below. Other bases (for example a release or
+    # personal branch) still get no PR CI.
+    branches: [main, 'feat/**', 'fix/**', 'docs/**', 'chore/**', 'codex-citadel/**']
 
 # Cancel superseded runs on the same branch/PR so a force-push or rapid pushes
 # don't leave stale jobs occupying the limited self-hosted ARC runner pool.
@@ -20,28 +25,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # gofmt + vet + build + unit tests. Single job: these are cheap and share the
-  # same toolchain setup, so splitting them would only multiply Go-install /
-  # cache-warm cost on the bare ARC pod for no real parallelism win.
-  build-test:
-    name: Build + Test
-    # Self-hosted ARC runners ONLY. The org moved all CI onto Actions Runner
-    # Controller on the Proxmox lab; GitHub-hosted runners (ubuntu-latest) are
-    # not used. The pods are bare, so the Go toolchain is provisioned per-run
-    # by setup-go below.
+  # gofmt + vet + build + race + python replays. The unit tests live in the
+  # `test` shards below; `Build + Test` (last job in this group) aggregates them.
+  check:
+    name: Lint + build + race
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v7
 
-      # go-version-file reads the version from go.mod (1.26.x) so CI tracks the
-      # repo's Go version automatically. Module + build cache is on by default
-      # in setup-go@v5, which matters on the bare pod (no warm GOMODCACHE).
+      # go-version-file reads the version from go.mod so CI tracks the repo's Go
+      # version. Module + build cache is keyed on go.sum by setup-go.
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+
+      # Fail if the shard plan does not cover every package (and every
+      # internal/platform Test function) exactly once.
+      - name: Test shard plan covers every package
+        run: python3 -I scripts/ci_test_shards.py check
 
       # Fail if any tracked Go file isn't gofmt-clean. `gofmt -l .` lists the
       # offenders; we print them and exit non-zero so the log names exactly
@@ -52,8 +56,17 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "::error::The following files are not gofmt-clean. Run 'gofmt -w .':"
             echo "$unformatted"
+            gofmt -d .
             exit 1
           fi
+
+      - name: Release orchestration offline regressions
+        env:
+          CITADEL_REQUIRE_POWERSHELL: pwsh
+        run: python3 -I -B -m unittest discover -s scripts -p 'test_release_*.py'
+
+      - name: Linux first-install signature flows
+        run: python3 -I -B -m unittest discover -s scripts -p 'test_bootstrap_install_signature.py'
 
       - name: go vet
         run: go vet ./...
@@ -65,23 +78,387 @@ jobs:
       - name: go build
         run: go build ./cmd/citadel
 
-      # Unit tests. The live-TEI test is '//go:build integration'-gated and so
-      # excluded here. internal/provision/provision_test.go injects a mock
-      # Docker backend and never contacts a real daemon, so it passes on the
-      # bare ARC pod (which has no docker) — no skip/gate needed.
-      - name: go test
-        run: go test ./...
+      # Exercise the same mesh feature selection as packaged CLI builds.
+      # The tagged test asserts both the omitted server and retained client.
+      - name: Packaged mesh feature contract
+        run: go test -race -tags=ts_omit_peerapiserver ./internal/network/ -count=1
 
       - name: Media input contract replay (Python stdlib only)
         run: python3 -I -B -m unittest discover -s internal/mediainput -p test_contract.py
 
-      # -race gate for internal/jobs only (not repo-wide: -race is slow and
+      - name: Point-cloud codec replay (Python stdlib only)
+        run: python3 -I -B -m unittest discover -s internal/pointcloud -p test_codec.py
+
+      # Scoped -race gate for internal/jobs (not repo-wide: -race is slow and
       # other packages haven't been swept for races yet). This package hit a
       # real intra-test race (#810) that a plain `go test` never caught, so it
       # earns its own scoped, always-on race run rather than a one-off local
       # check.
       - name: go test -race (internal/jobs)
         run: go test -race ./internal/jobs/...
+
+  # Unit tests (`go test ./...` before sharding). The live-TEI test is
+  # '//go:build integration'-gated and so excluded. internal/provision injects
+  # a mock Docker backend and never contacts a real daemon. The package-to-shard
+  # plan is scripts/ci_test_shards.py (balanced on measured package times;
+  # internal/platform is split by test name because it alone is ~7.5 minutes).
+  test:
+    name: Test shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go test (shard ${{ matrix.shard }})
+        run: python3 -I scripts/ci_test_shards.py run ${{ matrix.shard }}
+
+  # The required status check. Branch protection requires a check named exactly
+  # "Build + Test", so this job keeps that name and reports for the whole group.
+  # `if: always()` plus an explicit result check means a failed, cancelled or
+  # skipped dependency fails this job instead of skipping it (a skipped required
+  # check can count as passing).
+  build-test:
+    name: Build + Test
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [check, test, macos-cobrowse]
+    steps:
+      - name: All build and test jobs succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "needs results: $RESULTS"
+          for r in $RESULTS; do
+            if [ "$r" != "success" ]; then
+              echo "::error::a Build + Test dependency did not succeed ($r)"
+              exit 1
+            fi
+          done
+
+  # macOS co-browse gate (citadel-cli#1903, #1909). Runs the darwin-tagged
+  # host-runner, session-dir and local-mode tests on GitHub-hosted macos-latest.
+  # It is a Build + Test dependency (#1913), so a red run blocks merging.
+  macos-cobrowse:
+    name: macOS co-browse (unit)
+    runs-on: macos-latest
+    # A hung job would otherwise hold Build + Test for the 6-hour default.
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: macOS first-install signature flow
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          PATH="$(brew --prefix openssl@3)/bin:$PATH" python3 -I -B -m unittest discover -s scripts -p 'test_bootstrap_install_signature.py'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet (local-mode packages)
+        run: go vet ./internal/platform/ ./internal/localcobrowse/ ./internal/localviewer/ ./internal/localaudit/ ./internal/cobrowsestream/ ./internal/cobrowseprofile/ ./internal/nodevault/ ./internal/browserurl/
+
+      # The macOS host runner (#1635): discovery, the owner start-time token,
+      # the verified process-group kill and the session-dir trust checks. The
+      # darwin-tagged tests only run here. A pattern with no matching test yet
+      # passes, so this step is live as each macOS slice lands.
+      - name: macOS runner and session dirs (darwin-only paths)
+        run: go test ./internal/platform/ -count=1 -run '^(TestMac|TestDarwin|TestValidatePrivateSessionDir|TestBuildChromeArgs|TestCobrowse|TestSweep|TestOrphan)'
+
+      - name: Local co-browse service, owner lock, viewer and audit log
+        run: go test ./internal/localcobrowse/... ./internal/localviewer/ ./internal/localaudit/ -count=1
+
+      - name: Saved-logins profile store and at-rest passphrase
+        run: |
+          go test ./internal/cobrowseprofile/ -count=1
+          go test ./internal/nodevault/ -count=1 -run '^(TestAtRest|TestSetPassphrase|TestUnlockAtRest|TestChangePassphrase|TestWeakSecret|TestRemoveKeeps|TestNonFinitePolicy|TestSavePolicyRejects)'
+
+      - name: Egress guard (darwin route data)
+        run: go test ./internal/browserurl/ -count=1
+
+      - name: citadel local mcp and doctor
+        run: go test ./cmd/ -count=1 -run '^(TestHarnessPaths|TestRenderBlocks|TestMerge|TestRunLocalConfig|TestDetectHarness|TestLocalDoctor|TestLocalAudit|TestLocalMCP|TestLocalMode|TestLocalViewer|TestNewLocalMCPTools|TestLocalToolNamesDoNotCollide|TestNoLocalMCPToolCanApprove|TestLocalPassphrase|TestLocalProfileStore|TestLocalStoreDirsArePrivate|TestSignalDuringClose)'
+
+  # Windows co-browse gate (aceteam#13503 local mode, citadel-cli#1548). The
+  # jobs above only cross-compile for Windows, so before this no co-browse code
+  # had ever run there. GitHub-hosted windows-latest (free for a public repo),
+  # not the self-hosted pool; no artifacts are uploaded.
+  #
+  # Unit tests run a Windows-portable subset of internal/platform: several older
+  # tests in that package exercise Linux-only paths (/proc, Xvfb, sh) and were
+  # never written to run on Windows. The real-browser tests are opt-in through
+  # CITADEL_COBROWSE_BROWSER_IT and run once against Chrome and once against
+  # Edge (both preinstalled on the image), plus once through plain discovery.
+  windows-cobrowse:
+    name: Windows co-browse (unit + real browser)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Optional Windows setup install and uninstall
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11.0 --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS install failed' }
+          go build -o citadel-setup-test.exe ./cmd/citadel
+          $setup = Join-Path $env:RUNNER_TEMP 'citadel-test-setup.exe'
+          $source = Join-Path $PWD 'citadel-setup-test.exe'
+          & 'C:\Program Files (x86)\NSIS\makensis.exe' '-V2' "-DOUTPUT_FILE=$setup" "-DSOURCE_EXE=$source" '-DVERSION=0.0.0' 'windows/installer.nsi'
+          if ($LASTEXITCODE -ne 0) { throw 'setup build failed' }
+          $installed = Join-Path $env:LOCALAPPDATA 'Citadel\citadel.exe'
+          $installDir = Split-Path $installed
+          New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+          $legacySource = Join-Path $env:WINDIR 'System32\whoami.exe'
+          Copy-Item $legacySource $installed
+          # A binary without the worker command must not block replacement.
+          $install = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "setup install failed: $($install.ExitCode)" }
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Citadel.lnk'
+          for ($i = 0; $i -lt 30; $i++) {
+            if ((Test-Path $installed) -and (Test-Path $shortcut)) { break }
+            Start-Sleep -Seconds 1
+          }
+          if (!(Test-Path $installed)) { throw "setup binary missing: $installed" }
+          if (!(Test-Path $shortcut)) { throw "setup shortcut missing: $shortcut" }
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+          if ($link.Arguments -ne 'local setup' -or $link.TargetPath -ne $installed) { throw 'Start menu command mismatch' }
+          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel'
+          if (!(Test-Path $uninstallKey)) { throw 'uninstall registration missing' }
+          # Hosted Windows jobs run as an administrator; model a per-user install owner.
+          $owner = (whoami).Trim()
+          & icacls.exe $installed /setowner $owner | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not set CI installer owner' }
+          & $installed worker autostart enable
+          if ($LASTEXITCODE -ne 0) { throw 'worker autostart setup failed' }
+          & $installed work --background
+          if ($LASTEXITCODE -ne 0) { throw 'background worker start failed' }
+          $running = @()
+          for ($i = 0; $i -lt 20; $i++) {
+            $running = @(Get-Process -Name citadel -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
+            if ($running.Count -gt 0) { break }
+            Start-Sleep -Seconds 1
+          }
+          if ($running.Count -eq 0) { throw 'installed worker did not stay running' }
+          $runValue = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' 'CitadelWorker'
+          if (!$runValue.Contains($installed)) { throw 'worker autostart entry missing' }
+          $reinstall = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($reinstall.ExitCode -ne 0) { throw "setup over running worker failed: $($reinstall.ExitCode)" }
+          & icacls.exe $installed /setowner $owner | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not set CI reinstall owner' }
+          & $installed work --background
+          if ($LASTEXITCODE -ne 0) { throw 'background worker restart failed' }
+          $data = Join-Path $env:LOCALAPPDATA 'Citadel\user-data-marker'
+          Set-Content $data 'keep'
+          $uninstall = Start-Process -FilePath (Join-Path $env:LOCALAPPDATA 'Citadel\Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ((Test-Path $installed) -or (Test-Path $shortcut) -or (Test-Path $uninstallKey)) { throw 'uninstall left setup files' }
+          if (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' 'CitadelWorker' -ErrorAction SilentlyContinue) { throw 'uninstall left worker autostart' }
+          if (!(Test-Path $data)) { throw 'uninstall removed user data' }
+          Remove-Item $data
+          # An old binary also must not block uninstall. Keep a Run entry owned
+          # by another installation to verify that uninstall leaves it alone.
+          $legacyInstall = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($legacyInstall.ExitCode -ne 0) { throw "legacy setup install failed: $($legacyInstall.ExitCode)" }
+          Copy-Item $legacySource $installed -Force
+          $otherRunValue = '"C:\OtherCitadel\citadel.exe" work --background'
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          New-ItemProperty $runKey -Name 'CitadelWorker' -Value $otherRunValue -PropertyType String -Force | Out-Null
+          $legacyUninstall = Start-Process -FilePath (Join-Path $installDir 'Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ((Test-Path $installed) -or (Test-Path $shortcut) -or (Test-Path $uninstallKey)) { throw 'legacy uninstall left setup files' }
+          if ((Get-ItemPropertyValue $runKey 'CitadelWorker') -ne $otherRunValue) { throw 'uninstall removed another installation autostart' }
+          Remove-ItemProperty $runKey 'CitadelWorker'
+
+      - name: Release installer signature verification
+        shell: pwsh
+        env:
+          CITADEL_REQUIRE_POWERSHELL: both
+        run: python -I -B -m unittest discover -s scripts -p 'test_release_install_signature.py'
+
+      - name: go vet (local-mode packages)
+        run: go vet ./internal/platform/ ./internal/localcobrowse/ ./internal/localviewer/ ./internal/localaudit/ ./internal/cobrowsestream/ ./internal/cobrowseprofile/ ./internal/nodevault/
+
+      - name: Local co-browse service, owner lock, viewer and audit log
+        run: go test ./internal/localcobrowse/... ./internal/localviewer/ ./internal/localaudit/ -count=1
+
+      - name: Local model engine manager and foreground runner
+        run: |
+          go test ./internal/localmodels/ -count=1
+          go test ./cmd/ -count=1 -run '^TestLocalModels'
+
+      # Saved logins (aceteam#13503 S7): the profile store, its cross-process
+      # LockFileEx lock and the #820 at-rest refusal.
+      - name: Saved-logins profile store and at-rest passphrase
+        run: |
+          go test ./internal/cobrowseprofile/ -count=1
+          go test ./internal/nodevault/ -count=1 -run '^(TestAtRest|TestSetPassphrase|TestUnlockAtRest|TestChangePassphrase|TestWeakSecret|TestRemoveKeeps|TestNonFinitePolicy|TestSavePolicyRejects)'
+
+      - name: Mountable stream handler
+        run: go test ./internal/cobrowsestream/ -count=1 -run '^(TestMounted|TestStreamFollowsPopup|TestStreamSurvives|TestStreamDoesNotAttach|TestInputAfterRefusal|TestViewerTargetSwitch|TestParseTarget|TestNodeWideManagerSession)'
+
+      - name: citadel local mcp (stdio JSON-RPC)
+        run: go test ./cmd/ -count=1 -run '^(TestHarnessPaths|TestRenderBlocks|TestMerge|TestRunLocalConfig|TestDetectHarness|TestLocalDoctor|TestLocalAudit|TestLocalMCP|TestLocalMode|TestLocalStartOpens|TestLocalViewer|TestCollisionList|TestNewLocalMCPTools|TestLocalToolNamesDoNotCollide|TestNoLocalMCPToolCanApprove|TestLocalCommitPrompts|TestLocalPassphrase|TestLocalProfileStore|TestSecretReader|TestPassphraseWithSpaces|TestLocalStoreDirsArePrivate|TestSignalDuringClose|TestForget)'
+
+      - name: Self-update recovery and swap (Windows-only paths)
+        run: go test ./internal/update/ -count=1 -v -run '^(TestRecoverInterruptedSwap|TestAtomicReplaceWindows|TestRecoveryOwnerAuthority)'
+
+      # #1867 setup-page enrollment and the per-user worker (#1873, #1876):
+      # the node-dir trust check, the HKCU Run value, the supervisor and the
+      # worker lock's Windows byte-range record. A pattern with no matching
+      # test yet passes, so this step is live as each slice lands.
+      - name: Setup-page enrollment and per-user worker (Windows-only paths)
+        run: |
+          go test ./cmd/ -count=1 -run '^(TestSetupEnroll|TestCheckSetupNodeDir|TestSetupRoutesAreGuarded|TestSetupVerificationURL|TestSetupPageChecks|TestBackgroundArgv|TestSupervisedByUserSupervisor|TestStopUserWorker|TestWatchStopFile|TestOpenBackgroundLog|TestLocalDoctorReportsUserWorker|TestAgentUpdateIsService)'
+          go test ./internal/network/ -count=1 -run '^TestCheckMachineConfigDir'
+          go test ./internal/service/ -count=1 -run '^(TestSupervisor|TestBuildRunValue|TestParseRunValue|TestRunValueRegistryRoundTrip|TestAutostartStatus)'
+          go test ./internal/worklock/ -count=1 -run '^TestAcquireFile'
+
+      - name: Unit tests (Windows-portable subset)
+        run: >-
+          go test ./internal/platform/ -count=1 -run
+          '^(TestWindows|TestValidateStagedName|TestStageFile|TestResolveStagedFile|TestStagingDir|TestSetFileInput|TestChooser|TestFileUploadPageFence|TestStatusReportsFileUploadPageFence|TestRedactPath|TestReconcileTargets|TestTargetSet|TestUnconfiguredTargetSet|TestRefusedLastPage|TestNavigateFromRefusedPage|TestVerdictCaches|TestCachedRefusalExpires|TestActionsRefusedOnRefusedPage|TestSetActive|TestManagerPageChoice|TestCloseTargetByID|TestActionRefusedWhenAnother|TestActionsAreSentToThe|TestNodeWideManagerDoesNotTrack|TestDefaultLaunch|TestEnsurePrivateDir|TestHeadedUserAgent|TestParseDevToolsActivePort|TestVerifyCDPBrowserID|TestDeheadless|TestBuildChromeArgs|TestDiscoverWindowsBrowser|TestBrowserKindForPath|TestSessionPidfile|TestSessionManager_|TestPersistentProfile_|TestThrowawaySession_NoGracefulClose|TestGracefulClose|TestCleanOrphanedProfileSessions|TestPersistentSessionWritesProfileMarker|TestStartSessionWithID|TestCobrowseSessionActions_|TestCobrowseSessionStart_|TestCobrowseSession_(Isolation|StopRemovesProfileAndSlot|StopAll|Cap|CrashReportsExited|StatusUnknown|Attach|StopDuringLaunch|PidfileRoundTrip))'
+
+      # Both installer entrypoints from this elevated runner (citadel-cli#1695).
+      # Downloads the latest release, since the installers have no local-archive
+      # option.
+      - name: Installer ownership (both entrypoints, per-user and machine-wide)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/test-install-owner.ps1
+
+      # The shipped binary, end to end: discovery, a hidden test launch, the
+      # loopback bind and the audit/owner checks, plus the stdio server's
+      # initialize/tools/list. The runner's own profile is throwaway.
+      - name: citadel local doctor and local mcp (built binary)
+        shell: pwsh
+        run: |
+          go build -o citadel.exe ./cmd/citadel
+          # A go build output is not an installer, so the elevated runner leaves it
+          # owned by Administrators, which doctor flags (#1695); apply the
+          # documented fix first.
+          icacls ./citadel.exe /setowner "$env:USERDOMAIN\$env:USERNAME"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./citadel.exe local doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $in = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"ci"}}}' + "`n" + '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          $out = $in | ./citadel.exe local mcp
+          $out
+          if (-not ($out -match 'local_cobrowse_start')) { Write-Error "tools/list did not list local_cobrowse_start"; exit 1 }
+
+      - name: Real browser via discovery
+        env:
+          CITADEL_COBROWSE_BROWSER_IT: "1"
+        run: go test ./internal/platform/ -count=1 -v -run '^TestWindowsRealBrowserSession$'
+
+      - name: Real browser (Chrome)
+        env:
+          CITADEL_COBROWSE_BROWSER_IT: "1"
+          CITADEL_COBROWSE_BROWSER: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+          CITADEL_COBROWSE_EXPECT_KIND: chrome
+        shell: pwsh
+        run: ./scripts/ci-real-browser.ps1 -Pattern '^(TestLocalModeGateThroughMCP|TestWindowsRealBrowser|TestWindowsRealBrowserFileUpload|TestWindowsRealBrowserFileUploadSpoof|TestRealBrowserEgressGuard|TestRealBrowserFirstLoadThroughGuard|TestRealBrowserCommitActions|TestRealBrowserPopupSignIn|TestRealBrowserPersistentProfileRoundTrip|TestViewerPageInRealBrowser|TestViewerEnterInRealBrowser|TestViewerFirstInputAfterHandoffInRealBrowser|TestViewerFocusAfterHandoffInRealBrowser|TestLaunchFileOpensViewerInRealBrowser)'
+
+      - name: Real browser (Edge)
+        env:
+          CITADEL_COBROWSE_BROWSER_IT: "1"
+          CITADEL_COBROWSE_BROWSER: 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+          CITADEL_COBROWSE_EXPECT_KIND: edge
+        shell: pwsh
+        run: ./scripts/ci-real-browser.ps1 -Pattern '^(TestLocalModeGateThroughMCP|TestWindowsRealBrowser|TestWindowsRealBrowserFileUpload|TestWindowsRealBrowserFileUploadSpoof|TestRealBrowserEgressGuard|TestRealBrowserFirstLoadThroughGuard|TestRealBrowserCommitActions|TestRealBrowserPopupSignIn|TestRealBrowserPersistentProfileRoundTrip|TestViewerPageInRealBrowser|TestViewerEnterInRealBrowser|TestViewerFirstInputAfterHandoffInRealBrowser|TestViewerFocusAfterHandoffInRealBrowser|TestLaunchFileOpensViewerInRealBrowser)'
+
+  # Linux co-browse real-browser gate (citadel-cli#1546). Issue #1546 took four
+  # fix rounds because unit tests used fakes that real Chrome did not match
+  # (Chrome moves itself into an app scope; a fixed debug port writes no
+  # DevToolsActivePort). This runs the real xvfbRunner, Xvfb plus the Chrome
+  # preinstalled on the GitHub-hosted image, behind CITADEL_REAL_BROWSER_TESTS.
+  # No self-hosted runners, secrets or artifacts. The systemd-scope path needs a
+  # user systemd manager the hosted runner lacks; that test skips with a reason
+  # and cobrowse_scope_test.go keeps the logic covered.
+  linux-cobrowse-real-browser:
+    name: Linux co-browse (real browser)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Chrome version
+        run: google-chrome --version
+
+      - name: Install Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces, which Chrome's
+      # sandbox needs. Best effort: the knob is absent on older images.
+      - name: Allow Chrome's sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Real browser co-browse lifecycle
+        env:
+          CITADEL_REAL_BROWSER_TESTS: "1"
+        run: go test ./internal/platform/ -count=1 -v -run '^(TestCobrowseRealBrowser|TestCobrowseRealBrowserFileUpload|TestCobrowseRealBrowserFileUploadSpoof)'
+
+      # Saved logins survive stop, seal, unlock and a second session with the
+      # real browser (aceteam#13503 S7). Synthetic loopback page only.
+      - name: Saved-logins round trip (real browser)
+        env:
+          CITADEL_COBROWSE_BROWSER_IT: "1"
+        run: go test ./internal/localcobrowse/ -count=1 -v -run '^TestRealBrowserPersistentProfileRoundTrip$'
+
+      # First page load through the egress guard stays under the 10s budget
+      # (citadel-cli#1694: a keyring wait made it ~25s).
+      - name: Real browser first page load through the egress guard
+        env:
+          CITADEL_COBROWSE_BROWSER_IT: "1"
+        run: go test ./internal/localcobrowse/ -count=1 -v -run '^TestRealBrowserFirstLoadThroughGuard$'
+
+      # Local-mode commit detection (citadel-cli#1636): the in-page target
+      # probe and classifier against real Chrome on a synthetic page.
+      - name: Real browser local-mode commit actions
+        env:
+          CITADEL_REAL_BROWSER_TESTS: "1"
+        run: go test ./internal/localcobrowse/ -count=1 -v -run '^TestRealBrowserCommitActions'
+
+      # Enter from the viewer submits a form (citadel-cli#1778).
+      - name: Real browser viewer Enter key
+        env:
+          CITADEL_REAL_BROWSER_TESTS: "1"
+        run: go test ./internal/cobrowsestream/ -count=1 -v -run '^TestViewerEnterInRealBrowser$'
+
+      # The local-mode gate end to end (citadel-cli#1683): the built binary's
+      # `citadel local mcp` over stdio with a scripted client, a scripted human
+      # on the viewer's routes, and a local login page. Temp HOME, no network.
+      - name: Real browser local-mode gate through citadel local mcp
+        env:
+          CITADEL_REAL_BROWSER_TESTS: "1"
+        run: go test ./tests/localgate/ -count=1 -v -run '^TestLocalModeGateThroughMCP$'
 
   # Cross-compile smoke for every release target. Catches a target that builds
   # locally but breaks on a GOOS/GOARCH the host can't run, so a release tag can
@@ -291,12 +668,93 @@ jobs:
         working-directory: services/whisper-service
         run: |
           python -m pip install pip-audit==2.9.0
+          # #1510: exact CPU Torch requires setuptools<82. Temporary, advisory-only
+          # exception; remove with a compatible patched pin/vendor backport.
+          # Scope and remaining risk: services/whisper-service/SECURITY-LOCK-1510.md.
           pip-audit -r requirements.txt --no-deps --disable-pip \
             --ignore-vuln GHSA-rrmf-rvhw-rf47 \
-            --ignore-vuln GHSA-h35f-9h28-mq5c
+            --ignore-vuln GHSA-h35f-9h28-mq5c \
+            --ignore-vuln GHSA-xmj3-9gf7-h52w
           grep -F 'torch-2.11.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=f82e2ae20c1545bb03997d1cc3143d94e14b800038669ee1aca45808a9acc338' requirements.in requirements.txt
           grep -F 'torchaudio-2.11.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=2354248848d06a9ae1e7a12165f800f0dda7df60ecac9fca892322b722b922c0' requirements.in requirements.txt
           if grep -F 'torch==2.8.0' requirements.in requirements.txt; then
             echo 'Torch 2.8.0 is prohibited by GHSA-vgrw-7cvw-pwgx'
             exit 1
           fi
+
+  # This executable is an unsigned preview. The release installer binds it to
+  # the CLI in a later slice. Run on every main push so a version-only release
+  # draft still has a same-run app artifact for that future binding.
+  windows-desktop:
+    name: Windows desktop app
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Detect desktop changes on pull requests
+        if: github.event_name == 'pull_request'
+        id: changes
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        with:
+          filters: |
+            desktop:
+              - 'desktop/**'
+              - '.github/workflows/ci.yml'
+
+      - name: Set up Node
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.21.1'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Use pinned Rust toolchain
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+
+      - name: Install frontend packages
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build frontend
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop
+        run: npm run build
+
+      - name: Rust tests
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+
+      - name: Build app without an installer
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop
+        run: npm run tauri -- build --no-bundle --ci
+
+      - name: Confirm the standalone executable
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        shell: pwsh
+        run: |
+          $app = 'desktop/src-tauri/target/release/citadel-desktop.exe'
+          if (!(Test-Path $app -PathType Leaf)) { throw "Missing $app" }
+          if ((Get-Item $app).Length -eq 0) { throw 'Empty desktop executable' }
+          if (Test-Path 'desktop/src-tauri/target/release/bundle') { throw 'Unexpected Tauri installer bundle' }
+
+      - name: Upload unsigned desktop preview
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: citadel-desktop-windows-amd64
+          path: desktop/src-tauri/target/release/citadel-desktop.exe
+          if-no-files-found: error
+          retention-days: 7

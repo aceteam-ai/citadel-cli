@@ -105,7 +105,7 @@ var rootCmd = &cobra.Command{
 Just run 'citadel' — it handles login, network connection, and launches the
 control center. All other subcommands are for scripting and advanced use.`,
 	Version: Version,
-	Run:     runBareCitadel,
+	Run:     runRootCitadel,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		// Offline pack evaluation must not install CA trust, repair/update a
 		// binary, touch node state, or contact the fabric before reading files.
@@ -118,19 +118,52 @@ control center. All other subcommands are for scripting and advanced use.`,
 			// Explicit read-only viewing skips mutating agent startup only.
 			return
 		}
+		// A run profile (the hpc profile, aceteam#12715) is selected and
+		// validated right after the two exact-leaf exemptions above (which do
+		// no startup work) and before every other startup step, so no path
+		// under it reads host config, repairs or checks for an update, or
+		// contacts the fabric with host state.
+		if handled, err := applyRunProfile(cmd, args); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(2)
+		} else if handled {
+			return
+		}
+		// Read-only housekeeping consumes supplied metadata or an explicit
+		// journal selection. Keep profile admission above it; no node startup.
+		if isHousekeepingReadOnlyCommand(cmd) {
+			return
+		}
 		// MCP command uses stdout as JSON-RPC transport -- any non-protocol
 		// output there corrupts the stream. Redirect debug to stderr FIRST,
 		// before any Log()/Debug() call in this function -- including
 		// RecoverInterruptedSwap() below (citadel#934: it used to run before
 		// this check, so its Debug()/Log() calls could land on stdout and
 		// corrupt the JSON-RPC stream under `--debug citadel mcp`).
-		if cmd.Name() == "mcp" || isMemoryHookCommand(cmd) {
+		if cmd.Name() == "mcp" || isMemoryHookCommand(cmd) || isLaneBindCommand(cmd) || isLaneACPRunCommand(cmd) {
 			debugToStderr = true
 		}
 
 		// Private control-plane trust must be installed before the updater,
 		// device auth, or Tailscale performs the process's first TLS root load.
 		// Go caches that pool, so doing this later cannot repair userspace tsnet.
+		// `citadel local ...` makes no outbound calls by default (aceteam#13503
+		// decision 4): no CA trust preparation, no interrupted-update repair,
+		// no update check. Debug output still goes to stderr above.
+		// The hpc login-node commands (launch, setup) only write a batch script
+		// or a virtualenv; like local mode they skip CA trust and update checks.
+		if isLocalModeCommand(cmd) || isHPCLoginCommand(cmd.CommandPath()) || isExplorerSetupLaunch(cmd, args) {
+			if cmd == localSetupCmd && localSetupAppHosted {
+				debugToStderr = true
+			}
+			network.SetLogf(Debug)
+			if noColorGlobal || os.Getenv("NO_COLOR") != "" {
+				color.NoColor = true
+			}
+			Log("command: %s", invocationSummary(cmd, args))
+			return
+		}
+
 		if err := preparePrivateCATrust(cmd); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: configure private CA trust: %v\n", err)
 			os.Exit(1)
@@ -202,7 +235,7 @@ control center. All other subcommands are for scripting and advanced use.`,
 		skipUpdateCheck := bareNonInteractive ||
 			cmdName == "update" || parentName == "update" ||
 			cmdName == "version" || cmdName == "help" ||
-			isMemoryHookCommand(cmd) ||
+			isMemoryHookCommand(cmd) || isLaneBindCommand(cmd) || isLaneACPRunCommand(cmd) ||
 			autoUpdateOptedOut()
 
 		// Detect if we're about to launch TUI control center
@@ -220,11 +253,38 @@ control center. All other subcommands are for scripting and advanced use.`,
 	},
 }
 
+// isLocalModeCommand reports whether cmd is `citadel local` or one of its
+// subcommands.
+func isLocalModeCommand(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Name() == "local" && c.Parent() != nil && c.Parent().Parent() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// isExplorerSetupLaunch is a bare `citadel` started by a double-click, which
+// opens the local setup page and so is a local-mode invocation.
+func isExplorerSetupLaunch(cmd *cobra.Command, args []string) bool {
+	return cmd.Parent() == nil && len(args) == 0 && launchedFromExplorer()
+}
+
 func isMemoryHookCommand(cmd *cobra.Command) bool {
 	if cmd == nil || (cmd.Name() != "recall" && cmd.Name() != "capture") {
 		return false
 	}
 	return cmd.Parent() != nil && cmd.Parent().Name() == "memory"
+}
+
+// isLaneACPRunCommand: stdout is the event stream, and a session must not be
+// interrupted by a startup update check.
+func isLaneACPRunCommand(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.CommandPath() == "citadel lane acp-run"
+}
+
+func isLaneBindCommand(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.CommandPath() == "citadel lane bind"
 }
 
 // checkForUpdateOnStartupFn lets the root invocation path be tested without
@@ -279,14 +339,16 @@ func checkForUpdateOnStartup(silent bool) {
 			client := update.NewClientWithTimeout(Version, 5*time.Second)
 			release, err := client.CheckForUpdate()
 
-			// Update state regardless of result
-			update.UpdateLastCheck(state)
-			if err == nil && release != nil {
-				state.AvailableUpdate = release.TagName
-			} else if err == nil {
-				state.AvailableUpdate = "" // Clear if on latest
-			}
-			_ = update.SaveState(state)
+			// Re-read under the cross-process transaction after the network call;
+			// a preference may have changed while the check was in flight.
+			_ = update.MutateState(func(state *update.State) {
+				update.UpdateLastCheck(state)
+				if err == nil && release != nil {
+					state.AvailableUpdate = release.TagName
+				} else if err == nil {
+					state.AvailableUpdate = ""
+				}
+			})
 		}()
 	}
 }
@@ -295,6 +357,10 @@ func checkForUpdateOnStartup(silent bool) {
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
 	hideAdvancedCommands()
+	if err := hpcEarlyRefusal(rootCmd, os.Args[1:], os.Getenv); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(2)
+	}
 	err := rootCmd.Execute()
 	if err != nil {
 		os.Exit(1)
@@ -309,13 +375,19 @@ func GetRootCmd() *cobra.Command {
 var containerRuntimeFlag string
 
 func init() {
+	// cobra's Windows preExecHook exits with "This is a command line tool" when
+	// the process was started by Explorer, before any of our code runs. The
+	// Explorer launch is handled by runRootCitadel (guided setup), so disable it.
+	cobra.MousetrapHelpText = ""
+
 	// Here you will define your flags and configuration settings.
 	// Cobra supports persistent flags, which, if defined here,
 	// will be global for your application.
 
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.citadel-cli.yaml)")
 	rootCmd.PersistentFlags().StringVar(&nexusURL, "nexus", "https://nexus.aceteam.ai", "The URL of the AceTeam Nexus server")
-	rootCmd.PersistentFlags().StringVar(&authServiceURL, "auth-service", getEnvOrDefault("CITADEL_AUTH_HOST", "https://aceteam.ai"), "The URL of the authentication service")
+	rootCmd.PersistentFlags().StringVar(&serverURLFlag, "server", "", "AceTeam control-plane URL or host (or CITADEL_SERVER)")
+	rootCmd.PersistentFlags().StringVar(&authServiceURL, "auth-service", getEnvOrDefault("CITADEL_AUTH_HOST", defaultControlPlaneServer), "Compatibility alias for --server")
 	rootCmd.PersistentFlags().StringVar(&caCertPath, "ca-cert", getEnvOrDefault(catrust.EnvCACert, ""), "Trust this private CA for a self-hosted auth service and Nexus (Linux)")
 	rootCmd.PersistentFlags().BoolVar(&debugMode, "debug", false, "Enable debug output")
 	rootCmd.PersistentFlags().BoolVar(&noColorGlobal, "no-color", false, "Disable colorized output")

@@ -56,6 +56,11 @@ var statusCmd = &cobra.Command{
 It checks network connectivity, system vitals (CPU, RAM, Disk), GPU status,
 and the state of all managed services.
 
+Device-link verification is display-only and uses one bounded API observation.
+Servers without this capability or access to their coordination server remain
+unverified. Credentials issued before verification require fresh enrollment
+to become verifiable; no grants are repaired automatically.
+
 The Backend: line reports whether this node's durable heartbeat write is
 reaching the AceTeam control plane (reachable/degraded/DOWN/unknown). Note:
 in direct-Redis mode this measures reachability of redis.aceteam.ai, not the
@@ -72,24 +77,24 @@ backend.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		// JSON output mode
 		if statusJSON {
-			runJSONStatus()
+			runJSONStatus(cmd.Context())
 			return
 		}
 
 		// Check if interactive mode requested and available
 		if interactiveUI && tui.ShouldUseInteractive(true, color.NoColor) {
-			runInteractiveDashboard()
+			runInteractiveDashboard(cmd.Context())
 			return
 		}
 
 		// Fall back to standard tabwriter output
-		runStandardStatus()
+		runStandardStatus(cmd.Context())
 	},
 }
 
 // runJSONStatus outputs status data as JSON
-func runJSONStatus() {
-	data, err := gatherStatusData()
+func runJSONStatus(commandCtx context.Context) {
+	data, err := gatherInitialStatusData(commandCtx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Failed to gather status: %v\n", err)
 		os.Exit(1)
@@ -103,7 +108,7 @@ func runJSONStatus() {
 }
 
 // runStandardStatus displays status using the traditional tabwriter format
-func runStandardStatus() {
+func runStandardStatus(commandCtx context.Context) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	defer w.Flush()
 
@@ -111,8 +116,11 @@ func runStandardStatus() {
 	manifest, _, _ := findAndReadManifest()
 
 	headerColor.Fprintf(w, "--- 📊 Citadel Node Status (%s) ---\n", Version)
+	printStatusServer(w, authServiceURL)
 
 	headerColor.Fprintln(w, "\n🛠️ WORKER")
+	printConfiguredWorkerRole(w, getDeviceConfigFromFile())
+	printActiveWorkerRole(w)
 	printWorkerInfo(w)
 
 	headerColor.Fprintln(w, "\n💻 SYSTEM VITALS")
@@ -134,6 +142,9 @@ func runStandardStatus() {
 
 	headerColor.Fprintln(w, "\n🌐 NETWORK STATUS")
 	printNetworkInfo(w, manifest)
+	// Reuse the existing network probe's live identity; the warning lookup
+	// itself never reconnects or reads saved identity as proof.
+	printDeviceLinkDiagnosticContext(commandCtx, w, getDeviceConfigFromFile())
 	printPeerInfo(w)
 
 	// Only show Job Queue section if configured
@@ -144,6 +155,10 @@ func runStandardStatus() {
 
 	headerColor.Fprintln(w, "\n🚀 MANAGED SERVICES")
 	printServiceInfo(w)
+}
+
+func printStatusServer(w io.Writer, server string) {
+	fmt.Fprintf(w, "Server:\t%s\n", server)
 }
 
 // printWorkerInfo reports whether a `citadel work` worker currently holds the
@@ -174,7 +189,69 @@ func printWorkerInfo(w io.Writer) {
 	}
 	fmt.Fprintf(w, "  %s\t%s (%s)\n", labelColor.Sprint("Status:"), goodColor.Sprint("running"), detail)
 	printPubSubInfo(w)
+	printWorkerQueues(w, pid)
 	printBackendHealth(w)
+}
+
+// printWorkerQueues reads the live worker's subscribed set, rather than
+// reconstructing it from hardware. The serving gate can change it at runtime.
+func printWorkerQueues(w io.Writer, holderPID int) {
+	queues, ok := workerQueuesForStatus(resolveStatusPort(), network.GetNodeConfigDir(), holderPID)
+	if !ok {
+		fmt.Fprintln(w, "  Queues:\tunknown (worker did not report queues)")
+		return
+	}
+	fmt.Fprintf(w, "  Queues:\t%s\n", strings.Join(queues, ", "))
+	var inference, tags []string
+	for _, queue := range queues {
+		if capabilities.IsInferenceQueue(queue) {
+			inference = append(inference, queue)
+			if strings.HasPrefix(queue, "jobs:v1:tag:") {
+				tags = append(tags, strings.TrimPrefix(queue, "jobs:v1:tag:"))
+			}
+		}
+	}
+	if len(inference) > 0 {
+		reason := "serving engine detected"
+		if len(tags) > 0 {
+			reason += "; capability tags: " + strings.Join(tags, ", ")
+		}
+		fmt.Fprintf(w, "  Inference:\t%s\n", reason)
+	} else if detector, err := platform.GetGPUDetector(); err == nil && detector.HasGPU() {
+		fmt.Fprintln(w, "  Inference:\tGPU idle: no engine serving, not taking GPU jobs")
+	} else {
+		fmt.Fprintln(w, "  Inference:\tno serving engine; not taking GPU jobs")
+	}
+}
+
+func workerQueuesForStatus(port int, dir string, holderPID int) ([]string, bool) {
+	// The PID-matched snapshot is available even when the default worker has
+	// no HTTP listener. Prefer it to an unrelated process on the fallback port.
+	if queues, ok := readWorkerQueueMarker(dir, holderPID); ok {
+		return queues, true
+	}
+	var queues []string
+	var ok bool
+	if port > 0 {
+		body, err := httpGetBodyErr(&http.Client{Timeout: pubSubProbeCheapTimeout},
+			fmt.Sprintf("http://127.0.0.1:%d/worker", port))
+		if err == nil {
+			queues, ok = parseWorkerQueues(body)
+		}
+	}
+	return queues, ok
+}
+
+func parseWorkerQueues(body []byte) ([]string, bool) {
+	var envelope struct {
+		Worker *struct {
+			Queues []string `json:"queues"`
+		} `json:"worker"`
+	}
+	if json.Unmarshal(body, &envelope) != nil || envelope.Worker == nil || envelope.Worker.Queues == nil {
+		return nil, false
+	}
+	return envelope.Worker.Queues, true
 }
 
 // printBackendHealth reports node<->backend connectivity health as a single
@@ -422,9 +499,9 @@ func parsePubSubTransport(body []byte) (string, pubSubProbeState) {
 }
 
 // runInteractiveDashboard runs the interactive TUI dashboard
-func runInteractiveDashboard() {
+func runInteractiveDashboard(commandCtx context.Context) {
 	// Gather initial data
-	data, _ := gatherStatusData()
+	data, _ := gatherInitialStatusData(commandCtx)
 
 	// Run the tview dashboard with refresh callback
 	if err := dashboard.RunTviewDashboard(data, gatherStatusData); err != nil {
@@ -433,10 +510,34 @@ func runInteractiveDashboard() {
 	}
 }
 
+// Initial status observes once, immediately before returning this render's
+// data. Refreshes keep using the offline collector and do not reuse proof.
+func gatherInitialStatusData(commandCtx context.Context) (dashboard.StatusData, error) {
+	data, err := gatherStatusData()
+	if err == nil {
+		data.DeviceLinkState, data.DeviceLinkDetail = "", ""
+		if detail := observeDeviceLinkDiagnostic(commandCtx, getDeviceConfigFromFile(), defaultDeviceLinkObservation()); detail != "" {
+			data.DeviceLinkState, data.DeviceLinkDetail = "unverified", detail
+		}
+	}
+	return data, err
+}
+
 // gatherStatusData collects all status data for the dashboard
 func gatherStatusData() (dashboard.StatusData, error) {
 	data := dashboard.StatusData{
 		Version: Version,
+		Server:  authServiceURL,
+	}
+	if role, err := resolveWorkerRole(getDeviceConfigFromFile(), ""); err == nil {
+		data.ConfiguredRole = role.Report()
+	}
+	if role, known := probeActiveWorkerRole(); known {
+		data.Role = role.Report()
+	}
+	if detail := deviceLinkDiagnostic(getDeviceConfigFromFile()); detail != "" {
+		data.DeviceLinkState = "unverified"
+		data.DeviceLinkDetail = detail
 	}
 
 	// Load manifest
@@ -503,6 +604,13 @@ func gatherStatusData() (dashboard.StatusData, error) {
 	}
 
 	// Network status
+	meshState, meshMarker := meshControlSnapshot(network.GetNodeConfigDir(), time.Now())
+	data.MeshControlState = string(meshState)
+	data.MeshControlConnected = meshState == network.MeshControlConnected
+	if meshMarker != nil {
+		data.MeshControlLastCheckAt = meshMarker.LastCheckAt
+		data.MeshControlLastMapUpdateAt = meshMarker.LastMapUpdateAt
+	}
 	if network.HasState() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -520,13 +628,10 @@ func gatherStatusData() (dashboard.StatusData, error) {
 		// Get peers
 		myIP, _ := network.GetGlobalIPv4()
 		if peers, err := network.GetGlobalPeers(ctx); err == nil {
+			peers, data.PeersSource = applyPeerProtocols(peers)
 			for _, peer := range peers {
 				if peer.IP != myIP {
-					peerInfo := dashboard.PeerInfo{
-						Hostname: peer.Hostname,
-						IP:       peer.IP,
-						Online:   peer.Online,
-					}
+					peerInfo := dashboardPeerFrom(peer)
 
 					// Ping online peers
 					if peer.Online {
@@ -566,6 +671,16 @@ func gatherStatusData() (dashboard.StatusData, error) {
 	return data, nil
 }
 
+// dashboardPeerFrom projects a mesh peer onto the status/JSON peer entry.
+func dashboardPeerFrom(peer network.PeerInfo) dashboard.PeerInfo {
+	return dashboard.PeerInfo{
+		Hostname: peer.Hostname,
+		IP:       peer.IP,
+		Online:   peer.Online,
+		Protocol: peer.Protocol,
+	}
+}
+
 func dashboardServiceStatus(check managedServiceHealth) dashboard.ServiceStatus {
 	status := check.State
 	if !check.OK {
@@ -583,7 +698,7 @@ func dashboardServiceStatus(check managedServiceHealth) dashboard.ServiceStatus 
 // `citadel work`) -- back-compat here is behavioral (human-facing tabwriter
 // text, no machine consumer to preserve), not schema-bound.
 func printCacheInfo(w *tabwriter.Writer) {
-	homeDir, err := os.UserHomeDir()
+	homeDir, err := platform.HomeDir("")
 	if err != nil {
 		fmt.Fprintf(w, "  %s\n", badColor.Sprintf("Could not determine home directory: %v", err))
 		return
@@ -836,7 +951,7 @@ func printGPUInfo(w *tabwriter.Writer) {
 // unmanaged alike — with its owner and a reclaimable flag (issue #427). This is
 // the operator-facing view of the same snapshot the fabric pulls via /resources
 // and the RESOURCE_SNAPSHOT job: leftover test/dev services that silently pin
-// the GPU (the tei-gte leftover found on node 1054) show up here labeled "not
+// the GPU (as a leftover embedding service once did) show up here labeled "not
 // managed by citadel", so an operator can free them by hand.
 func printResourcesInfo(w *tabwriter.Writer) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -1019,6 +1134,10 @@ func manifestToNodeCapabilities(mc *ManifestCapabilities) *capabilities.NodeCapa
 }
 
 func printNetworkInfo(w *tabwriter.Writer, manifest *CitadelManifest) {
+	// The worker's marker is the authority for the control-plane session; the
+	// status process's own backend is not (issue #1497).
+	printMeshControlPlane(w, network.GetNodeConfigDir(), time.Now())
+
 	// Check if we have network state
 	if !network.HasState() {
 		fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Connection"), badColor.Sprint("🔴 OFFLINE (Not logged in)"))
@@ -1089,6 +1208,7 @@ func printPeerInfo(w *tabwriter.Writer) {
 	}
 
 	// Filter out ourselves from the peer list
+	peers, peersSource := applyPeerProtocols(peers)
 	var otherPeers []network.PeerInfo
 	for _, peer := range peers {
 		if peer.IP != myIP {
@@ -1102,6 +1222,7 @@ func printPeerInfo(w *tabwriter.Writer) {
 	}
 
 	fmt.Fprintf(w, "  %s:\n", labelColor.Sprint("Peers"))
+	fmt.Fprintf(w, "    (%s)\n", peersSourceNote(peersSource))
 	for _, peer := range otherPeers {
 		statusStr := badColor.Sprint("⚫")
 		extraInfo := ""
@@ -1133,6 +1254,10 @@ func printPeerInfo(w *tabwriter.Writer) {
 		peerDisplay := peer.Hostname
 		if peer.IP != "" {
 			peerDisplay = fmt.Sprintf("%s %s", peer.Hostname, peer.IP)
+		}
+
+		if peer.Protocol != "" {
+			extraInfo += fmt.Sprintf(" {%s}", peer.Protocol)
 		}
 
 		fmt.Fprintf(w, "    %s %s%s\n", statusStr, peerDisplay, extraInfo)
@@ -1269,9 +1394,15 @@ func printServiceInfo(w *tabwriter.Writer) {
 			}
 		}
 
+		// aceteam-ai/citadel-cli#2200: show the llama-server extra_args a start of
+		// this service applies (or the refusal it would hit).
+		if summary := extraArgsSummary(service); summary != "" {
+			fmt.Fprintf(w, "    extra_args: %s\n", summary)
+		}
+
 		// aceteam-ai/citadel-cli#1023: warn when an embedded engine is published
 		// on all interfaces with no auth of its own (an opt-in `bind: all`, or an
-		// engine defaulting to all-interfaces like ollama).
+		// an engine explicitly bound to all interfaces).
 		if warning := serviceBindExposureWarning(service, configDir); warning != "" {
 			fmt.Fprintf(w, "    %s %s\n", warnColor.Sprint("⚠️  network exposure:"), warning)
 		}

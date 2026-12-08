@@ -2,12 +2,20 @@
 package cmd
 
 import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
@@ -65,10 +73,10 @@ func TestAgentConfigRedacts(t *testing.T) {
 	// The agent-facing config response must use the same resolver as the
 	// worker/CLI. In particular, it must not synthesize ~/.citadel-node from
 	// the current process HOME: the configured machine node directory may be
-	// /home/jason/citadel-node instead.
+	// /home/owner/citadel-node instead.
 	original := getAgentNodeConfigDir
 	t.Cleanup(func() { getAgentNodeConfigDir = original })
-	const resolvedNodeDir = "/home/jason/citadel-node"
+	const resolvedNodeDir = "/home/owner/citadel-node"
 	getAgentNodeConfigDir = func() string { return resolvedNodeDir }
 
 	cfg := agentConfig("node-1", "https://aceteam.ai", "org-x", []string{"jobs:v1:shell:org_x"})
@@ -90,7 +98,7 @@ func TestAgentConfigRedacts(t *testing.T) {
 func TestAgentTailLogsFilters(t *testing.T) {
 	// Point HOME at a temp dir with a synthetic log file.
 	tmp := t.TempDir()
-	t.Setenv("HOME", tmp)
+	useCmdFixtureHome(t, tmp)
 	logDir := filepath.Join(tmp, ".citadel-cli", "logs")
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -144,7 +152,7 @@ func TestAgentTailLogsFilters(t *testing.T) {
 // drop a following final line that has no trailing newline.
 func TestAgentTailLogsLongLine(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("HOME", tmp)
+	useCmdFixtureHome(t, tmp)
 	logDir := filepath.Join(tmp, ".citadel-cli", "logs")
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -242,6 +250,15 @@ func TestAgentNodeInfoNoPendingUpdate(t *testing.T) {
 		{"versions equal with staged tag prefix", "1.0.0", func() (*update.State, error) {
 			return &update.State{CurrentVersion: "v1.0.0"}, nil
 		}},
+		{"older recorded install", "v2.202.0", func() (*update.State, error) {
+			return &update.State{CurrentVersion: "v2.97.0"}, nil
+		}},
+		{"equal precedence with build metadata", "v2.202.0+running", func() (*update.State, error) {
+			return &update.State{CurrentVersion: "v2.202.0+other"}, nil
+		}},
+		{"invalid recorded version", "v2.202.0", func() (*update.State, error) {
+			return &update.State{CurrentVersion: "broken"}, nil
+		}},
 		{"no state recorded", "v1.0.0", func() (*update.State, error) {
 			return &update.State{}, nil
 		}},
@@ -268,6 +285,21 @@ func TestAgentNodeInfoNoPendingUpdate(t *testing.T) {
 // service-managed (systemd sets INVOCATION_ID), a remote restart schedules a
 // non-zero process exit and returns a restarting acknowledgement (issue #548).
 func TestAgentWorkerRestartServiceManaged(t *testing.T) {
+	root := t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+		t.Setenv(key, filepath.Join(root, key))
+	}
+	outbound := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte("synthetic wrong edge"))
+	}))
+	defer outbound.Close()
+	state := worker.NewWorkerState()
+	client := redisapi.NewClient(redisapi.ClientConfig{BaseURL: outbound.URL, Token: "synthetic-device", PlatformObserver: state.ObservePlatform})
+	defer client.Close()
+	if err := client.Ping(context.Background()); err == nil || state.Snapshot().PlatformFailingSince == nil {
+		t.Fatal("fixture did not establish failed outbound platform calls")
+	}
 	t.Setenv("INVOCATION_ID", "test-unit-123")
 	exited := make(chan int, 1)
 	origExit, origDelay := processExiter, serviceRestartDelay
@@ -275,7 +307,7 @@ func TestAgentWorkerRestartServiceManaged(t *testing.T) {
 	serviceRestartDelay = 1 * time.Millisecond
 	defer func() { processExiter, serviceRestartDelay = origExit, origDelay }()
 
-	res, err := agentWorkerRestart()
+	res, err := buildAgentProviders(context.Background(), agentProviderDeps{state: state}).WorkerRestart()
 	if err != nil {
 		t.Fatalf("agentWorkerRestart() error = %v", err)
 	}
@@ -367,8 +399,119 @@ func TestWorkerLivenessCarriesIdentityUnresolved(t *testing.T) {
 	}
 
 	healthy := worker.NewWorkerState()
-	healthy.SetIdentity("w", "redis-api", "citadel-node-1008", "1008", "org-x")
+	healthy.SetIdentity("w", "redis-api", "citadel-node-4321", "4321", "org-x")
 	if workerLivenessFrom(healthy.Snapshot()).IdentityUnresolved {
 		t.Error("heartbeat liveness must not report identity_unresolved once the Headscale ID resolved")
+	}
+}
+
+// TestWorkerLivenessFromCarriesRateLimitWindow pins the hand-copied projection
+// of the platform 429 window (citadel-cli#1677).
+func TestWorkerLivenessFromCarriesRateLimitWindow(t *testing.T) {
+	since := time.Now().Add(-time.Minute)
+	got := workerLivenessFrom(worker.WorkerSnapshot{RateLimitedSince: &since, LastRetryAfterSeconds: 9})
+	if got.RateLimitedSince == nil || !got.RateLimitedSince.Equal(since) || got.LastRetryAfterSeconds != 9 {
+		t.Fatalf("rate-limit window lost in projection: %+v", got)
+	}
+}
+
+// selfMeshIPs feeds the status server's self-origin gate. It must read both
+// assigned mesh addresses through one bounded lookup and fail closed when that
+// lookup cannot produce them (citadel-cli#2123).
+func TestSelfMeshIPsReturnsBothAssignedAddresses(t *testing.T) {
+	orig := selfMeshAddrs
+	t.Cleanup(func() { selfMeshAddrs = orig })
+	selfMeshAddrs = func(ctx context.Context) ([]netip.Addr, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("self mesh address lookup must be bounded")
+		}
+		return []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}, nil
+	}
+
+	got := selfMeshIPs()
+	want := []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("self mesh IPs = %v, want %v", got, want)
+	}
+}
+
+func TestSelfMeshIPsFailsClosed(t *testing.T) {
+	orig := selfMeshAddrs
+	t.Cleanup(func() { selfMeshAddrs = orig })
+	for _, tc := range []struct {
+		name  string
+		addrs []netip.Addr
+		err   error
+	}{
+		{"lookup error", nil, errors.New("mesh unavailable")},
+		// Addresses returned together with an error must be discarded: an
+		// incomplete or failed lookup yields no trusted self addresses.
+		{"lookup error with addresses", []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}, errors.New("mesh unavailable")},
+		{"lookup timeout", nil, context.DeadlineExceeded},
+		{"no assigned address", []netip.Addr{}, nil},
+		{"nil address list", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selfMeshAddrs = func(context.Context) ([]netip.Addr, error) {
+				return tc.addrs, tc.err
+			}
+			if got := selfMeshIPs(); len(got) != 0 {
+				t.Fatalf("self mesh IPs = %v, want none", got)
+			}
+		})
+	}
+}
+
+func TestSelfMeshIPsBoundsSlowLookup(t *testing.T) {
+	orig := selfMeshAddrs
+	t.Cleanup(func() { selfMeshAddrs = orig })
+	selfMeshAddrs = func(ctx context.Context) ([]netip.Addr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	started := time.Now()
+	got := selfMeshIPs()
+	elapsed := time.Since(started)
+	if len(got) != 0 {
+		t.Fatalf("self mesh IPs = %v, want none after a stalled lookup", got)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("stalled lookup was not bounded: took %s", elapsed)
+	}
+}
+
+// Admitting the node's own mesh IPv6 as a self address is only safe while the
+// exposure target guards refuse it on the node's listener ports.
+func TestExposeGuardsRefuseSelfMeshIPv6OnOwnListenerPorts(t *testing.T) {
+	origSelf, origMesh, origAddrs := selfMeshAddrs, platformMeshAddrs, platformInterfaceAddrs
+	oldCommand, oldStatusPort := ownServerCommand, workStatusPort
+	t.Cleanup(func() {
+		selfMeshAddrs, platformMeshAddrs, platformInterfaceAddrs = origSelf, origMesh, origAddrs
+		ownServerCommand, workStatusPort = oldCommand, oldStatusPort
+	})
+	mesh := []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}
+	selfMeshAddrs = func(context.Context) ([]netip.Addr, error) { return mesh, nil }
+	platformMeshAddrs = func(context.Context) ([]netip.Addr, bool, error) { return mesh, true, nil }
+	platformInterfaceAddrs = func() ([]net.Addr, error) { return nil, nil }
+	ownServerCommand = "work"
+	workStatusPort = 18080
+	t.Setenv("CITADEL_CONTROL_PORT", "18444")
+
+	found := false
+	for _, ip := range selfMeshIPs() {
+		found = found || ip == netip.MustParseAddr("fd00::9")
+	}
+	if !found {
+		t.Fatal("mesh IPv6 missing from self addresses")
+	}
+	for _, port := range []int{18080, 18444} {
+		target := net.JoinHostPort("fd00::9", strconv.Itoa(port))
+		if _, err := platformTarget(9000, target); !errors.Is(err, errOwnServerTarget) {
+			t.Errorf("target %q: error = %v, want own-server refusal", target, err)
+		}
+	}
+	if target, err := platformTarget(9000, "[fd00::9]:18081"); err != nil || target != "[fd00::9]:18081" {
+		t.Errorf("non-listener mesh IPv6 target: target = %q, error = %v", target, err)
 	}
 }

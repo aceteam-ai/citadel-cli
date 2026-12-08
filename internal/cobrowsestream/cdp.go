@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
+	"math"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cdpdiscovery"
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 	"github.com/gorilla/websocket"
 )
 
@@ -17,37 +21,23 @@ import (
 // cannot hang a viewer connection forever.
 var cdpHTTPClient = &http.Client{Timeout: 5 * time.Second}
 
-// cdpTargetURL resolves a debug port to the page target's DevTools WebSocket URL.
-// It is a package var so tests can point the CDP client at a fake Chrome
-// (httptest WebSocket) without launching a real browser -- the same injection
-// seam pattern the platform launchers use. Like the existing screenshot path it
-// grabs the FIRST page target, so a session that opens a second tab streams the
-// first tab (a documented, inherited limitation).
+// cdpTargetURL remains an injection seam for fake Chrome WebSockets.
 var cdpTargetURL = defaultCDPTargetURL
 
+// A 32 MiB PNG occupies 44,739,244 base64 bytes; this fixed message budget
+// leaves room for its CDP envelope. It is not an aggregate memory bound.
+const maxCDPMessageBytes int64 = 64 << 20
+
 func defaultCDPTargetURL(debugPort int) (string, error) {
-	resp, err := cdpHTTPClient.Get(fmt.Sprintf("http://127.0.0.1:%d/json", debugPort))
+	return discoverCDPTargetURL(debugPort, cdpHTTPClient)
+}
+
+func discoverCDPTargetURL(debugPort int, client *http.Client) (string, error) {
+	target, err := cdpdiscovery.Discover(context.Background(), debugPort, client)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	var targets []struct {
-		Type                 string `json:"type"`
-		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
-	}
-	if err := json.Unmarshal(body, &targets); err != nil {
-		return "", err
-	}
-	for _, t := range targets {
-		if t.Type == "page" && t.WebSocketDebuggerURL != "" {
-			return t.WebSocketDebuggerURL, nil
-		}
-	}
-	return "", fmt.Errorf("no page target found on CDP port %d", debugPort)
+	return target.WebSocketDebuggerURL, nil
 }
 
 // screencastFrame is one decoded CDP Page.screencastFrame event.
@@ -73,14 +63,21 @@ type cdpClient struct {
 	pendingMu sync.Mutex
 	pending   map[int]chan cdpResponse
 
-	// onFrame is invoked from the read loop for every screencast frame. It must
-	// not block for long (it feeds the coalescing single-slot holder).
-	onFrame func(screencastFrame)
+	// onFrame is invoked only after the frame worker verifies the captured DOM.
+	// It must not block for long (it feeds the coalescing single-slot holder).
+	onFrame       func(screencastFrame)
+	frameQueue    chan screencastFrame
+	unsafeCapture atomic.Bool
+	needsMask     atomic.Bool
+	openRootIDs   map[int]struct{} // read loop only
 
-	// metaMu guards the last frame's device dimensions, read by the input path.
-	metaMu sync.Mutex
-	lastW  float64
-	lastH  float64
+	// metaMu guards CSS viewport dimensions used by the input path. A
+	// screencast event or the idle-page fallback supplies them.
+	metaMu    sync.Mutex
+	lastW     float64
+	lastH     float64
+	maskMu    sync.Mutex
+	maskGuard *cobrowsemask.Guard
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -123,17 +120,53 @@ func (c *Client) Close() { c.client.Close() }
 // dialCDP resolves the page target for debugPort and opens a persistent CDP
 // WebSocket. onFrame receives every screencast frame once startScreencast runs.
 func dialCDP(debugPort int, onFrame func(screencastFrame)) (*cdpClient, error) {
+	return dialCDPWithReadLimit(debugPort, onFrame, maxCDPMessageBytes)
+}
+
+// The private smaller-limit seam lets source fixtures exercise the same dial
+// and first-read path without allocating full-size messages. Production uses
+// the fixed ceiling above; no caller may disable or increase it here.
+func dialCDPWithReadLimit(debugPort int, onFrame func(screencastFrame), readLimit int64) (*cdpClient, error) {
+	if readLimit <= 0 || readLimit > maxCDPMessageBytes {
+		return nil, fmt.Errorf("CDP read limit is invalid")
+	}
 	wsURL, err := cdpTargetURL(debugPort)
 	if err != nil {
 		return nil, err
 	}
+	return dialCDPURL(wsURL, onFrame, readLimit)
+}
+
+// dialCDPURL opens the persistent CDP WebSocket to one already-resolved page
+// target. The URL always comes from the node's own loopback discovery.
+func dialCDPURL(wsURL string, onFrame func(screencastFrame), readLimit int64) (*cdpClient, error) {
+	if readLimit <= 0 || readLimit > maxCDPMessageBytes {
+		return nil, fmt.Errorf("CDP read limit is invalid")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	// Gorilla's read limit counts compressed payload bytes, not expanded data.
+	// Pin compression off without changing the shared DefaultDialer or its other
+	// behavior, so fragmented uncompressed messages share one finite budget.
+	dialer := *websocket.DefaultDialer
+	dialer.EnableCompression = false
+	conn, response, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("CDP dial: %w", err)
 	}
-	c := &cdpClient{conn: conn, onFrame: onFrame, done: make(chan struct{}), pending: make(map[int]chan cdpResponse)}
+	// The pinned Gorilla dialer accepts an unsolicited compression response
+	// even when it made no offer. Refuse every extension response (including
+	// empty or duplicate fields) before a reader can expand its first message.
+	if response == nil || len(response.Header.Values("Sec-WebSocket-Extensions")) != 0 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("CDP extensions are not allowed")
+	}
+	conn.SetReadLimit(readLimit)
+	c := &cdpClient{conn: conn, onFrame: onFrame, done: make(chan struct{}), pending: make(map[int]chan cdpResponse), openRootIDs: make(map[int]struct{})}
+	if onFrame != nil {
+		c.frameQueue = make(chan screencastFrame, 1)
+		go c.forwardVerifiedFrames()
+	}
 	go c.readLoop()
 	return c, nil
 }
@@ -201,10 +234,10 @@ func (c *cdpClient) command(ctx context.Context, method string, params map[strin
 	}
 }
 
-// readLoop dispatches CDP messages until the conn closes. Events (no id) are
-// routed by method; the only one we act on is Page.screencastFrame, which we ACK
-// immediately (so Chrome keeps producing) and hand to onFrame. Responses to our
-// own sends are drained and ignored.
+// readLoop dispatches CDP messages until the conn closes. It acknowledges
+// screencast frames immediately, queues them for verification, and closes the
+// stream when the DOM reports content the mask cannot inspect. Responses to
+// our own sends are routed to their waiting command calls.
 func (c *cdpClient) readLoop() {
 	defer close(c.done)
 	for {
@@ -236,6 +269,11 @@ func (c *cdpClient) readLoop() {
 			}
 			continue
 		}
+		if c.captureBecameUnsafe(msg.Method, msg.Params) {
+			c.unsafeCapture.Store(true)
+			go c.Close()
+			continue
+		}
 		if msg.Method != "Page.screencastFrame" {
 			continue // event we ignore
 		}
@@ -244,7 +282,7 @@ func (c *cdpClient) readLoop() {
 }
 
 // handleScreencastFrame decodes one frame, ACKs it right away, records its
-// device dimensions for input mapping, and forwards it to onFrame.
+// device dimensions for input mapping, and queues it for verification.
 func (c *cdpClient) handleScreencastFrame(raw json.RawMessage) {
 	var ev struct {
 		Data      string `json:"data"`
@@ -274,12 +312,132 @@ func (c *cdpClient) handleScreencastFrame(raw json.RawMessage) {
 	if err != nil || len(img) == 0 {
 		return
 	}
-	if c.onFrame != nil {
-		c.onFrame(screencastFrame{
+	if c.frameQueue != nil && !c.unsafeCapture.Load() {
+		frame := screencastFrame{
 			jpeg:         img,
 			deviceWidth:  ev.Metadata.DeviceWidth,
 			deviceHeight: ev.Metadata.DeviceHeight,
-		})
+		}
+		// Verification runs off the CDP read loop, which must keep processing
+		// command responses. Keep at most one unverified image in memory.
+		select {
+		case c.frameQueue <- frame:
+		default:
+		}
+	}
+}
+
+func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool {
+	switch method {
+	case "DOM.documentUpdated":
+		clear(c.openRootIDs)
+		return false
+	case "DOM.shadowRootPushed":
+		// A new open root needs an isolated-world mask pass before another
+		// frame may be published. Closed roots are a documented capture limit.
+		var event struct {
+			Root struct {
+				Type string `json:"shadowRootType"`
+				ID   int    `json:"nodeId"`
+			} `json:"root"`
+		}
+		if json.Unmarshal(raw, &event) != nil {
+			return true
+		}
+		switch event.Root.Type {
+		case "closed":
+			return false
+		case "open":
+			if event.Root.ID != 0 {
+				if _, seen := c.openRootIDs[event.Root.ID]; seen {
+					return false
+				}
+				c.openRootIDs[event.Root.ID] = struct{}{}
+			}
+			c.needsMask.Store(true)
+			return false
+		case "user-agent":
+			return false
+		default:
+			return true
+		}
+	case "DOM.childNodeInserted":
+		var event struct {
+			Node struct {
+				NodeName string `json:"nodeName"`
+			} `json:"node"`
+		}
+		if json.Unmarshal(raw, &event) == nil {
+			if cobrowsemask.IsEmbeddedContent(event.Node.NodeName) {
+				c.needsMask.Store(true)
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func (c *cdpClient) forwardVerifiedFrames() {
+	for {
+		select {
+		case <-c.done:
+			return
+		case frame := <-c.frameQueue:
+			if c.unsafeCapture.Load() {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			c.maskMu.Lock()
+			guard := c.maskGuard
+			c.maskMu.Unlock()
+			if guard == nil {
+				cancel()
+				continue
+			}
+			call := func(method string, params map[string]any) (map[string]any, error) {
+				return c.command(ctx, method, params)
+			}
+			remask := c.needsMask.Swap(false)
+			var err error
+			if !remask {
+				err = guard.Scan(call)
+				if errors.Is(err, cobrowsemask.ErrMaskNeedsRefresh) {
+					remask, err = true, nil
+				}
+			}
+			if remask {
+				err = guard.Verify(call)
+				if err == nil {
+					// The triggering screencast image predates the new mask.
+					// Capture a fresh image after verification so an open root
+					// does not leave the viewer waiting for another repaint.
+					var result map[string]any
+					result, err = call("Page.captureScreenshot", map[string]any{"format": "jpeg", "quality": 60})
+					if err == nil {
+						encoded, _ := result["data"].(string)
+						if len(encoded) == 0 || len(encoded) > 8*1024*1024 {
+							err = fmt.Errorf("masked screenshot unavailable")
+						} else {
+							frame.jpeg, err = base64.StdEncoding.DecodeString(encoded)
+							if len(frame.jpeg) == 0 {
+								err = fmt.Errorf("masked screenshot unavailable")
+							}
+						}
+					}
+				}
+			}
+			cancel()
+			if err != nil {
+				// This frame has not passed the capture guard. A DOM read may time
+				// out or race an iframe navigation; retry a full mask pass on the
+				// next frame without ending the viewer or forwarding this image.
+				c.needsMask.Store(true)
+				continue
+			}
+			if !c.unsafeCapture.Load() && !c.needsMask.Load() {
+				c.onFrame(frame)
+			}
+		}
 	}
 }
 
@@ -292,7 +450,9 @@ func (c *cdpClient) Done() <-chan struct{} { return c.done }
 // throttles capture at the source (Chrome only emits every Nth frame), the first
 // coarse backpressure lever before the coalescing holder.
 func (c *cdpClient) startScreencast(quality, maxWidth, maxHeight, everyNth int) error {
-	if err := c.send("Page.enable", nil); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.ensureCaptureMask(ctx); err != nil {
 		return err
 	}
 	return c.send("Page.startScreencast", map[string]any{
@@ -304,13 +464,73 @@ func (c *cdpClient) startScreencast(quality, maxWidth, maxHeight, everyNth int) 
 	})
 }
 
+// captureFirstFrame asks Chrome for one current JPEG and its CSS viewport
+// dimensions when an idle page has not produced a screencast frame. Input
+// uses CSS coordinates, so JPEG pixel dimensions are not a safe substitute.
+func (c *cdpClient) captureFirstFrame(ctx context.Context, quality int) ([]byte, error) {
+	if err := c.ensureCaptureMask(ctx); err != nil {
+		return nil, err
+	}
+	result, err := c.command(ctx, "Page.captureScreenshot", map[string]any{
+		"format":  "jpeg",
+		"quality": quality,
+	})
+	if err != nil {
+		return nil, err
+	}
+	encoded, ok := result["data"].(string)
+	if !ok || len(encoded) == 0 || len(encoded) > 8*1024*1024 {
+		return nil, fmt.Errorf("CDP screenshot missing or too large")
+	}
+	jpeg, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(jpeg) == 0 {
+		return nil, fmt.Errorf("CDP screenshot invalid JPEG data")
+	}
+	metrics, err := c.command(ctx, "Page.getLayoutMetrics", nil)
+	if err != nil {
+		return nil, err
+	}
+	viewport, ok := metrics["cssVisualViewport"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("CDP CSS viewport unavailable")
+	}
+	w, wOK := viewport["clientWidth"].(float64)
+	h, hOK := viewport["clientHeight"].(float64)
+	if !wOK || !hOK || w <= 0 || h <= 0 || w > 16384 || h > 16384 || math.IsNaN(w) || math.IsNaN(h) || math.IsInf(w, 0) || math.IsInf(h, 0) {
+		return nil, fmt.Errorf("CDP CSS viewport invalid")
+	}
+	c.metaMu.Lock()
+	if c.lastW <= 0 || c.lastH <= 0 {
+		c.lastW, c.lastH = w, h
+	}
+	c.metaMu.Unlock()
+	return jpeg, nil
+}
+
+func (c *cdpClient) ensureCaptureMask(ctx context.Context) error {
+	c.maskMu.Lock()
+	defer c.maskMu.Unlock()
+	call := func(method string, params map[string]any) (map[string]any, error) {
+		return c.command(ctx, method, params)
+	}
+	if c.maskGuard != nil {
+		return c.maskGuard.Verify(call)
+	}
+	guard, err := cobrowsemask.Install(call)
+	if err != nil {
+		return err
+	}
+	c.maskGuard = guard
+	return nil
+}
+
 // stopScreencast asks Chrome to stop emitting frames. Best-effort politeness:
 // Chrome also detaches when the CDP socket closes, so Close() is the real no-leak
 // guarantee, not this call.
 func (c *cdpClient) stopScreencast() { _ = c.send("Page.stopScreencast", nil) }
 
 // dispatchMouse maps a viewer mouse event (normalized coords) to CDP viewport
-// CSS pixels using the latest frame's device dimensions, then dispatches it.
+// CSS pixels using the latest viewport dimensions, then dispatches it.
 func (c *cdpClient) dispatchMouse(m InputMessage) error {
 	c.metaMu.Lock()
 	w, h := c.lastW, c.lastH
@@ -338,6 +558,15 @@ func (c *cdpClient) dispatchMouse(m InputMessage) error {
 
 // dispatchKey forwards a viewer key event straight to CDP.
 func (c *cdpClient) dispatchKey(m InputMessage) error {
+	return c.send("Input.dispatchKeyEvent", keyParams(m))
+}
+
+// keyParams builds the CDP key event for a viewer key message. A non-printing
+// key goes out as rawKeyDown, which never produces a keypress, and Chrome
+// submits a form on the keypress that Enter generates. A real Enter press is a
+// keyDown carrying text "\r", windowsVirtualKeyCode 13 and code "Enter", so
+// that is what Enter always becomes, whatever the viewer sent.
+func keyParams(m InputMessage) map[string]any {
 	params := map[string]any{
 		"type":      m.KeyEvent,
 		"modifiers": m.Modifiers,
@@ -354,7 +583,60 @@ func (c *cdpClient) dispatchKey(m InputMessage) error {
 	if m.KeyCode != 0 {
 		params["windowsVirtualKeyCode"] = m.KeyCode
 	}
-	return c.send("Input.dispatchKeyEvent", params)
+	if m.Key == "Enter" && (m.KeyEvent == "rawKeyDown" || m.KeyEvent == "keyDown") && m.Modifiers&(1|2|4) == 0 {
+		params["type"] = "keyDown"
+		params["code"] = "Enter"
+		params["text"] = "\r"
+		params["windowsVirtualKeyCode"] = 13
+	}
+	return params
+}
+
+// selectAt probes or updates a native select at the viewport point. Browser
+// popup menus live outside the page and ignore forwarded mouse clicks, so the
+// viewer presents options in its own UI and applies the choice through the DOM.
+func (c *cdpClient) selectAt(m InputMessage) (map[string]any, error) {
+	c.metaMu.Lock()
+	w, h := c.lastW, c.lastH
+	c.metaMu.Unlock()
+	if w <= 0 || h <= 0 {
+		return nil, nil
+	}
+	valueJSON, _ := json.Marshal(m.Value)
+	mode := "probe"
+	if m.Type == InputTypeSelect {
+		mode = "select"
+	}
+	expr := fmt.Sprintf(`(function(){
+		const el = document.elementFromPoint(%f, %f);
+		if (!(el instanceof HTMLSelectElement)) return null;
+		if (%q === "probe") return {type: "select_options", options: Array.from(el.options).map(o => ({value: o.value, label: o.label, disabled: el.matches(":disabled") || o.disabled || o.parentElement?.disabled || false}))};
+		const option = Array.from(el.options).find(o => o.value === %s);
+		if (el.matches(":disabled") || !option || option.disabled || option.parentElement?.disabled) return {type: "select_error", message: "Option unavailable"};
+		Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, option.value);
+		el.dispatchEvent(new Event("input", {bubbles: true}));
+		el.dispatchEvent(new Event("change", {bubbles: true}));
+		return {type: "select_result", value: el.value};
+	})()`, clamp01(m.X)*w, clamp01(m.Y)*h, mode, string(valueJSON))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := c.command(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true})
+	if err != nil {
+		return nil, err
+	}
+	if res["exceptionDetails"] != nil {
+		return nil, fmt.Errorf("select script failed")
+	}
+	remote, ok := res["result"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("select returned no result")
+	}
+	value, ok := remote["value"].(map[string]any)
+	if !ok {
+		return nil, nil
+	}
+	value["x"], value["y"] = m.X, m.Y
+	return value, nil
 }
 
 // mouseButton defaults an empty/unknown button to "none" so a bare mouseMoved

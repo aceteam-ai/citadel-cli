@@ -97,6 +97,20 @@ type Server struct {
 	// listener) the mTLS control server will also serve on. Added via
 	// AddControlListener before Start.
 	extraControlListeners []net.Listener
+
+	// sshDeployAllowed backs the operator SSH permission on the control
+	// listener's /ssh/authorized-keys; see ServerConfig.SSHDeployAllowed.
+	sshDeployAllowed func() bool
+
+	// bindLAN opts the local status and control listeners into all interfaces;
+	// the default is loopback only (see bindAddrForPort).
+	bindLAN bool
+	// peerVerifier backs requireAgentCaller's verified-mesh-identity branch.
+	peerVerifier     PeerVerifier
+	readPeerVerifier PeerVerifier
+	// meshPeers backs the loopback-only /mesh/peers route; nil leaves the
+	// route unregistered.
+	meshPeers MeshPeersProvider
 }
 
 // ServerConfig holds configuration for the status server.
@@ -148,6 +162,32 @@ type ServerConfig struct {
 	// ControlServerCert is the TLS server certificate the control listener
 	// presents. Required (together with CAVerifier) to start the control listener.
 	ControlServerCert *tls.Certificate
+
+	// SSHDeployAllowed reports, per request, whether the node operator's SSH
+	// permission currently admits SSH-key deployment on the control listener.
+	// It runs after requireCoordinator. Nil refuses every request (fail
+	// closed); the caller is expected to read the live permissions strictly so
+	// an unreadable or damaged file also refuses.
+	SSHDeployAllowed func() bool
+
+	// BindLAN is the explicit operator opt-in to serve the local status and
+	// control listeners on every interface. Default false: loopback only, with
+	// mesh reachability coming from AddListener/AddControlListener. Start logs
+	// the opt-in loudly. It does not change either listener's authentication.
+	BindLAN bool
+
+	// PeerVerifier reports whether the mesh peer behind remoteAddr is a
+	// verified, same-owner device (see PeerVerifier). Nil refuses every mesh
+	// caller on the read-only /agent/* routes (fail closed); loopback and a
+	// valid org token are unaffected.
+	PeerVerifier     PeerVerifier
+	ReadPeerVerifier PeerVerifier // Verified same-owner or allowlisted platform peer for status reads
+
+	// MeshPeers, when set, registers GET /mesh/peers on the plaintext
+	// listener, admitting only direct loopback callers. It reports this
+	// process's own mesh sessions (name, address, online, WireGuard
+	// protocol), which a separate CLI process cannot observe.
+	MeshPeers MeshPeersProvider
 }
 
 // DefaultControlPort is the default port for the mTLS control listener. It is
@@ -182,6 +222,11 @@ func NewServer(cfg ServerConfig, collector *Collector) *Server {
 		caVerifier:        cfg.CAVerifier,
 		controlPort:       cfg.ControlPort,
 		controlServerCert: cfg.ControlServerCert,
+		sshDeployAllowed:  cfg.SSHDeployAllowed,
+		bindLAN:           cfg.BindLAN,
+		peerVerifier:      cfg.PeerVerifier,
+		readPeerVerifier:  cfg.ReadPeerVerifier,
+		meshPeers:         cfg.MeshPeers,
 	}
 }
 
@@ -221,6 +266,18 @@ func (s *Server) handleSSHMovedToControl(w http.ResponseWriter, r *http.Request)
 	writeJSONError(w, msg, http.StatusForbidden)
 }
 
+// requireSSHPermission refuses with a fixed 403 unless sshDeployAllowed
+// reports true for this request. A nil callback refuses.
+func (s *Server) requireSSHPermission(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.sshDeployAllowed == nil || !s.sshDeployAllowed() {
+			writeJSONError(w, "SSH key deployment is disabled on this node by its permission toggle", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // buildControlMux constructs the multiplexer for the dedicated mTLS control
 // listener. Only MUTATING control endpoints live here, each gated by
 // requireCoordinator (a verified fabric-CA-signed coordinator client cert). The
@@ -230,13 +287,16 @@ func (s *Server) buildControlMux() *http.ServeMux {
 	// Liveness probe (still requires the mTLS handshake to reach, but no identity
 	// check) so a coordinator can confirm the control listener is up.
 	mux.HandleFunc("/ping", s.handlePing)
-	// SSH-key injection: the host-takeover crown jewel. Coordinator identity only.
-	mux.HandleFunc("/ssh/authorized-keys", s.caVerifier.requireCoordinator(s.handleSSHAuthorizedKeys))
+	// SSH-key injection: coordinator identity, then the operator's live SSH
+	// permission.
+	mux.HandleFunc("/ssh/authorized-keys", s.caVerifier.requireCoordinator(s.requireSSHPermission(s.handleSSHAuthorizedKeys)))
 	// Feature-package mutating routes (e.g. /workflow/run), each handed the
 	// coordinator-identity gate rather than the VPN-origin one.
 	for _, reg := range s.controlRouteRegistrars {
 		reg(mux, s.caVerifier.requireCoordinator)
 	}
+	// /agent/* introspection and control: the coordinator-facing copy.
+	s.registerAgentControlRoutes(mux, s.caVerifier.requireCoordinator)
 	return mux
 }
 
@@ -265,11 +325,14 @@ func (s *Server) AddControlRouteRegistrar(reg RouteRegistrar) {
 func (s *Server) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ping", s.handlePing)
-	mux.HandleFunc("/status", s.handleStatus)
-	mux.HandleFunc("/worker", s.handleWorker)
+	mux.HandleFunc("/status", s.requireStatusRead(s.handleStatus))
+	mux.HandleFunc("/worker", s.requireStatusRead(s.handleWorker))
+	if s.meshPeers != nil {
+		mux.HandleFunc("/mesh/peers", requireLoopbackDirect(s.handleMeshPeers))
+	}
 	mux.HandleFunc("/health", s.handleHealth)
-	mux.HandleFunc("/services", s.handleServices)
-	mux.HandleFunc("/resources", s.handleResources)
+	mux.HandleFunc("/services", s.requireStatusRead(s.handleServices))
+	mux.HandleFunc("/resources", s.requireStatusRead(s.handleResources))
 
 	// Publish the gateway's self-signed leaf cert so the backend can trust it
 	// out-of-band (and re-fetch on rotation). Served unauthenticated over the
@@ -292,8 +355,9 @@ func (s *Server) buildMux() *http.ServeMux {
 	// instead of silently 404ing or, worse, still writing keys.
 	mux.HandleFunc("/ssh/authorized-keys", s.handleSSHMovedToControl)
 
-	// Agent introspection & control endpoints (issue #236), gated the same way
-	// (VPN origin or valid org token). No-op when no providers were supplied.
+	// Agent introspection & control endpoints (issue #236). Verified callers
+	// only; the content-reading and mutating ones live on the control listener
+	// (see registerAgentRoutes). No-op when no providers were supplied.
 	s.registerAgentRoutes(mux)
 
 	// Invoke registered route registrars (e.g., provisioning API).
@@ -314,10 +378,17 @@ func (s *Server) buildMux() *http.ServeMux {
 func (s *Server) Start(ctx context.Context) error {
 	mux := s.buildMux()
 	s.httpServer = &http.Server{
-		Addr:         fmt.Sprintf(":%d", s.port),
+		Addr:         s.bindAddr(),
 		Handler:      mux,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 30 * time.Second,
+	}
+	if s.bindLAN {
+		log.Printf("[status] WARNING: plaintext status listener bound to ALL interfaces (%s) by operator opt-in; "+
+			"status reads require verified peer identity or an org token. "+
+			"Remove the LAN bind opt-in to return to loopback + mesh only", s.httpServer.Addr)
+	} else {
+		log.Printf("[status] plaintext status listener bound to %s (loopback; mesh listener added separately)", s.httpServer.Addr)
 	}
 
 	// Start server in goroutine
@@ -380,7 +451,7 @@ func (s *Server) startControlServer() {
 	cert, report := freezeControlCertificate(*s.controlServerCert)
 	tlsConfig := s.caVerifier.ServerTLSConfig(cert)
 	s.controlHTTPServer = &http.Server{
-		Addr:         fmt.Sprintf(":%d", s.controlPort),
+		Addr:         s.bindAddrForPort(s.controlPort),
 		Handler:      s.buildControlMux(),
 		TLSConfig:    tlsConfig,
 		ReadTimeout:  10 * time.Second,
@@ -394,7 +465,11 @@ func (s *Server) startControlServer() {
 	if ln, err := net.Listen("tcp", s.controlHTTPServer.Addr); err != nil {
 		log.Printf("[status] mTLS control listener bind error (mutating endpoints refused): %v", err)
 	} else {
-		log.Printf("[status] mTLS control listener on :%d (coordinator client cert required)", s.controlPort)
+		if s.bindLAN {
+			log.Printf("[status] WARNING: mTLS control listener on %s (ALL interfaces by operator opt-in; coordinator client cert required)", s.controlHTTPServer.Addr)
+		} else {
+			log.Printf("[status] mTLS control listener on %s (loopback; coordinator client cert required)", s.controlHTTPServer.Addr)
+		}
 		go s.serveControlListener(ln, tlsConfig, report)
 	}
 
@@ -403,6 +478,19 @@ func (s *Server) startControlServer() {
 		log.Printf("[status] mTLS control listener also on %s (VPN)", ln.Addr().String())
 		go s.serveControlListener(ln, tlsConfig, report)
 	}
+}
+
+// bindAddr owns the plaintext listener's bind. Both local listeners share
+// bindAddrForPort; their mesh listeners are added separately.
+func (s *Server) bindAddr() string {
+	return s.bindAddrForPort(s.port)
+}
+
+func (s *Server) bindAddrForPort(port int) string {
+	if s.bindLAN {
+		return fmt.Sprintf(":%d", port)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", port)
 }
 
 // Port returns the port the server is configured to listen on.
@@ -433,10 +521,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // endpoint and a caller can fall back from /worker to /status without a second
 // decoder.
 type WorkerEnvelope struct {
+	Role   string          `json:"role,omitempty"`
 	Worker *WorkerLiveness `json:"worker,omitempty"`
 }
 
-// handleWorker returns ONLY the worker liveness block.
+// handleWorker returns cached startup role and worker liveness without probes.
 // GET /worker
 //
 // It exists because /status runs a full collection (docker stats across every
@@ -447,8 +536,8 @@ type WorkerEnvelope struct {
 // (citadel-cli#735). The liveness block is assembled from an in-memory snapshot
 // and a live accessor on the API client, so this handler shells out to nothing.
 //
-// Auth posture is the same as /status on this listener: unauthenticated. The
-// body is a strict SUBSET of what /status already serves unauthenticated here,
+// Auth posture is the same as /status on this listener. The
+// body is a strict subset of what /status serves,
 // so this adds a route, not an exposure.
 //
 // A 404 from this route is load-bearing elsewhere: it is what a newer
@@ -466,12 +555,14 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var live *WorkerLiveness
+	var role string
 	if s.collector != nil {
 		live = s.collector.WorkerLivenessSnapshot()
+		role = s.collector.role
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(WorkerEnvelope{Worker: live})
+	json.NewEncoder(w).Encode(WorkerEnvelope{Role: role, Worker: live})
 }
 
 // handleHealth returns a simple health check response.

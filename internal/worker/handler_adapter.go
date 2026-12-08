@@ -23,11 +23,13 @@ type LegacyHandlerAdapter struct {
 	handler         jobs.JobHandler
 	logFn           func(level, msg string)
 	enabled         func() bool
+	refusal         func() *jobs.ShellRefusal
 	backgroundOwner bool
 	// passcodeGate, when set, is evaluated after the permission check and
 	// before the handler runs. On such an adapter the payload passcode key is
 	// removed, so the handler never sees it.
 	passcodeGate func(presented string) error
+	jobGate      func(*Job) error
 }
 
 // newGatedLegacyHandlerAdapter creates an adapter whose dispatchability follows
@@ -70,7 +72,7 @@ func (a *LegacyHandlerAdapter) SetLogFn(logFn func(level, msg string)) {
 
 // CanHandle returns true if this adapter handles the given job type.
 func (a *LegacyHandlerAdapter) CanHandle(jobType string) bool {
-	return a.jobType == jobType && (a.enabled == nil || a.enabled())
+	return a.jobType == jobType && (a.enabled == nil || a.enabled()) && a.meetingReadiness() == nil
 }
 
 // DeclaredCapabilities forwards the wrapped legacy handler's capability
@@ -101,15 +103,26 @@ func (a *LegacyHandlerAdapter) RunBackground(ctx context.Context) {
 // Execute processes the job using the wrapped legacy handler.
 func (a *LegacyHandlerAdapter) Execute(ctx context.Context, job *Job, stream StreamWriter) (*JobResult, error) {
 	start := time.Now()
+	if a.jobGate != nil {
+		if err := a.jobGate(job); err != nil {
+			return &JobResult{Status: JobStatusFailure, Error: err, Duration: time.Since(start)}, err
+		}
+	}
 	if a.enabled != nil && !a.enabled() {
-		err := fmt.Errorf("job type %s is disabled by current node permissions", job.Type)
+		err := legacyPermissionRefusal(a.jobType)
+		if a.refusal != nil {
+			if specific := a.refusal(); specific != nil {
+				err = specific
+			}
+		}
 		return &JobResult{Status: JobStatusFailure, Error: err, Duration: time.Since(start)}, err
 	}
 
 	// Convert worker.Job to nexus.Job for the legacy handler
 	nexusJob := &nexus.Job{
-		ID:   job.ID,
-		Type: job.Type,
+		SourceQueue: job.SourceQueue,
+		ID:          job.ID,
+		Type:        job.Type,
 	}
 
 	// Convert payload map[string]any to map[string]string for nexus.Job.
@@ -130,7 +143,14 @@ func (a *LegacyHandlerAdapter) Execute(ctx context.Context, job *Job, stream Str
 			// its decimal form instead of fmt.Sprint's scientific notation for
 			// large float64s. The handler rejects fractions, non-finite values
 			// and out-of-range integers. Other job payload semantics are unchanged.
-			if a.jobType == JobTypeFileFetch && k == "max_bytes" {
+			if (a.jobType == JobTypeFileFetch || a.jobType == JobTypeObjectPull) && (k == "max_bytes" || k == "expected_size") {
+				if number, ok := v.(float64); ok {
+					nexusJob.Payload[k] = strconv.FormatFloat(number, 'f', -1, 64)
+					continue
+				}
+			}
+			// A JSON number node id must stay decimal ("1000000", not "1e+06").
+			if a.jobType == JobTypeCobrowseSession && k == "backend_node_id" {
 				if number, ok := v.(float64); ok {
 					nexusJob.Payload[k] = strconv.FormatFloat(number, 'f', -1, 64)
 					continue
@@ -222,6 +242,13 @@ var _ JobHandler = (*LegacyHandlerAdapter)(nil)
 
 // LegacyHandlerOpts configures optional behaviour for CreateLegacyHandlers.
 type LegacyHandlerOpts struct {
+	// ServiceOrgID and ServiceNodeID identify the node's service control stream.
+	ServiceOrgID  string
+	ServiceNodeID string
+	// CobrowseRecoveryNodeID and CobrowseRecoveryOrgID bind recovery jobs to
+	// this configured control node's exact per-node stream.
+	CobrowseRecoveryNodeID string
+	CobrowseRecoveryOrgID  string
 	// LogFn routes job log output through a callback instead of stdout.
 	LogFn func(level, msg string)
 	// WorkspaceDir is the sandbox root for file-operation handlers.
@@ -243,7 +270,7 @@ type LegacyHandlerOpts struct {
 	IndexesDir string
 	// WorkReceiptSigner signs the dispatched-work receipts for FILE_INDEX and
 	// embedding (aceteam#10876 C7). Injected explicitly (NOT resolved inside this
-	// package) so a test never signs with node 1795's real convergent identity:
+	// package) so a test never signs with the dev node's real convergent identity:
 	// cmd/work.go passes nodeidentity.Convergent(network.GetNodeConfigDir()). When
 	// non-nil, those handlers run as fail-closed DISPATCHED work — a job that
 	// cannot sign fails with ErrReceiptSigningUnavailable. nil leaves them unsigned
@@ -366,9 +393,16 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 	shellHandler.Throttle = opts.PasscodeThrottle
 	configHandler := jobs.NewConfigHandler(opts.ConfigDir)
 	configHandler.PermissionsDir = opts.PermissionsDir
+	configHandler.WorkspaceDir = opts.WorkspaceDir
 	goos := opts.GOOS
 	if goos == "" {
 		goos = runtime.GOOS
+	}
+	meetingEnabled := opts.MeetingEnabled
+	if meetingEnabled == nil {
+		meetingEnabled = func() bool {
+			return config.LoadMeeting(platform.ConfigDir()).MeetingEnabled
+		}
 	}
 
 	// Embedding handler as fail-closed dispatched work when a signer is wired
@@ -383,7 +417,6 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 	}
 
 	handlers := []*LegacyHandlerAdapter{
-		NewLegacyHandlerAdapter(JobTypeTmuxSession, jobs.NewTmuxSessionHandler("")),
 		NewLegacyHandlerAdapter(JobTypeDownloadModel, &jobs.DownloadModelHandler{}),
 		NewLegacyHandlerAdapter(JobTypeOllamaPull, &jobs.OllamaPullHandler{}),
 		NewLegacyHandlerAdapter(JobTypeLlamaCppInference, &jobs.LlamaCppInferenceHandler{}),
@@ -416,7 +449,7 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		// start/status/stop sessions. Registered unconditionally like COBROWSE — the
 		// manager needs no workspace or config dir, and each action is a short
 		// lifecycle call against the node-local session manager.
-		NewLegacyHandlerAdapter(JobTypeCobrowseSession, jobs.NewCobrowseSessionHandler()),
+		NewLegacyHandlerAdapter(JobTypeCobrowseSession, cobrowseSessionHandlerFor(opts)),
 		// Resource snapshot (issue #427): returns the node's full GPU/host
 		// resource-consumer picture over the fabric. Registered unconditionally
 		// like the inference handlers — it needs no workspace sandbox, and gating
@@ -502,6 +535,18 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 			return files && fetchHandler.Configured()
 		}
 		handlers = append(handlers, newGatedLegacyHandlerAdapter(JobTypeFileFetch, fetchHandler, fetchEnabled))
+		pullHandler := jobs.NewObjectPullHandler(opts.WorkspaceDir)
+		pullHandler.RequiredQueue = "jobs:v1:shell:org_" + opts.ServiceOrgID + ":node:" + opts.ServiceNodeID
+		pullHandler.Disabled = opts.FilesDisabled
+		pullHandler.Enabled = opts.FilesEnabled
+		pullEnabled := func() bool {
+			files := !opts.FilesDisabled
+			if opts.FilesEnabled != nil {
+				files = opts.FilesEnabled()
+			}
+			return files && pullHandler.Configured()
+		}
+		handlers = append(handlers, newGatedLegacyHandlerAdapter(JobTypeObjectPull, pullHandler, pullEnabled))
 
 		writeBytesHandler := jobs.NewFileWriteBytesHandler(opts.WorkspaceDir)
 		writeBytesHandler.Disabled = opts.FilesDisabled
@@ -599,15 +644,12 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		// per-meeting null sink, then transcribes it via the handler above. Needs
 		// the workspace both to write the recording and to validate the audio path
 		// for transcription, so it lives inside this workspace gate. Gated on the
-		// persisted meeting toggle (default-on, the house opt-out convention) so
-		// the handler registers unless the operator has explicitly opted out —
-		// matching the `meeting` capability advertisement gate in
-		// internal/capabilities.
-		if config.LoadMeeting(platform.ConfigDir()).MeetingEnabled {
-			handlers = append(handlers,
-				NewLegacyHandlerAdapter(JobTypeMeetingJoin, newMeetingJoinHandler(opts)),
-			)
-		}
+		// live meeting toggle shared with HUDDLE_JOIN and registration refusals.
+		// Retain the adapter while disabled so enabling new joins does not need
+		// a worker restart; CanHandle and Execute both recheck the same gate.
+		handlers = append(handlers,
+			newGatedLegacyHandlerAdapter(JobTypeMeetingJoin, newMeetingJoinHandler(opts), meetingEnabled),
+		)
 	}
 
 	// Native-huddle agent join (aceteam#7081). Part of the SAME default-on meeting
@@ -622,12 +664,6 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 	huddleHandler := jobs.NewHuddleJoinHandler(opts.WorkspaceDir)
 	huddleTeardown := NewLegacyHandlerAdapter(JobTypeHuddleTeardown, huddleHandler)
 	huddleTeardown.backgroundOwner = false
-	meetingEnabled := opts.MeetingEnabled
-	if meetingEnabled == nil {
-		meetingEnabled = func() bool {
-			return config.LoadMeeting(platform.ConfigDir()).MeetingEnabled
-		}
-	}
 	handlers = append(handlers,
 		newGatedLegacyHandlerAdapter(JobTypeHuddleJoin, huddleHandler, meetingEnabled),
 		huddleTeardown,
@@ -637,9 +673,9 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 	if opts.ConfigDir != "" {
 		svcHandler := jobs.NewServiceHandlerWithWorkspace(opts.ConfigDir, opts.WorkspaceDir)
 		handlers = append(handlers,
-			NewLegacyHandlerAdapter(JobTypeServiceStart, svcHandler),
-			NewLegacyHandlerAdapter(JobTypeServiceStop, svcHandler),
-			NewLegacyHandlerAdapter(JobTypeServiceStatus, svcHandler),
+			newServiceLegacyHandlerAdapter(JobTypeServiceStart, svcHandler, opts),
+			newServiceLegacyHandlerAdapter(JobTypeServiceStop, svcHandler, opts),
+			newServiceLegacyHandlerAdapter(JobTypeServiceStatus, svcHandler, opts),
 		)
 	}
 
@@ -652,10 +688,14 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 
 	// Convert to []JobHandler.
 	result := make([]JobHandler, len(handlers))
+	refusals := &registrationRefusals{opts: opts, goos: goos}
+	refusals.opts.MeetingEnabled = meetingEnabled
 	for i, h := range handlers {
+		jobType := h.jobType
+		h.refusal = func() *jobs.ShellRefusal { return refusals.RefusalFor(jobType) }
 		result[i] = h
 	}
-	return result
+	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}), refusals)
 }
 
 // newMeetingJoinHandler wires opts.MeetingProfileDir into the handler so a
@@ -674,6 +714,7 @@ func newMeetingJoinHandler(opts LegacyHandlerOpts) *jobs.MeetingJoinHandler {
 	// capability itself). The config accessors clamp non-positive cadence values
 	// to sane defaults.
 	m := config.LoadMeeting(platform.ConfigDir())
+	h.Timing, h.TimingError = m.TimingProfile()
 	h.StreamingEnabled = m.StreamingEnabled
 	h.StreamingInterval = m.StreamingInterval()
 	h.StreamingWindow = m.StreamingWindow()
@@ -689,5 +730,14 @@ func newMeetingJoinHandler(opts LegacyHandlerOpts) *jobs.MeetingJoinHandler {
 		creds := config.LoadDeviceCredsConverged()
 		return creds.APIBaseURL, creds.Token
 	})
+	return h
+}
+
+// cobrowseSessionHandlerFor wires the live Files permission into the session
+// handler, so file staging and set_file_input follow the same switch as
+// FILE_WRITE_BYTES (citadel-cli#1721).
+func cobrowseSessionHandlerFor(opts LegacyHandlerOpts) *jobs.CobrowseSessionHandler {
+	h := jobs.NewCobrowseSessionHandlerForNode(opts.CobrowseRecoveryNodeID, opts.CobrowseRecoveryOrgID)
+	h.Enabled = opts.FilesEnabled
 	return h
 }

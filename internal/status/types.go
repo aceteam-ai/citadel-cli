@@ -18,19 +18,22 @@ import (
 // NodeStatus represents the complete status of a Citadel node.
 // This is the payload sent in heartbeats and returned from /status endpoint.
 type NodeStatus struct {
+	// Role is the running worker's startup policy. Legacy/full nodes omit it.
+	Role string `json:"role,omitempty"`
 	// Cached daemon report. Unknown is explicit null, never false/synced.
 	NTPSynced *bool `json:"ntp_synced"`
 	// Optional S5 placeholder; nil means no measurement, not zero recordings.
-	Recordings   *RecordingsSummary    `json:"recordings,omitempty"`
-	Version      string                `json:"version"`
-	Timestamp    time.Time             `json:"timestamp"`
-	Node         NodeInfo              `json:"node"`
-	System       SystemMetrics         `json:"system"`
-	GPU          []GPUMetrics          `json:"gpu,omitempty"`
-	Services     []ServiceInfo         `json:"services,omitempty"`
-	Apps         []AppInfo             `json:"apps,omitempty"`
-	Capabilities *NodeCapabilities     `json:"capabilities,omitempty"`
-	Desktop      *desktop.Capabilities `json:"desktop,omitempty"`
+	Recordings    *RecordingsSummary    `json:"recordings,omitempty"`
+	Version       string                `json:"version"`
+	Timestamp     time.Time             `json:"timestamp"`
+	Node          NodeInfo              `json:"node"`
+	System        SystemMetrics         `json:"system"`
+	MemoryCgroups *MemoryCgroups        `json:"memory_cgroups,omitempty"`
+	GPU           []GPUMetrics          `json:"gpu,omitempty"`
+	Services      []ServiceInfo         `json:"services,omitempty"`
+	Apps          []AppInfo             `json:"apps,omitempty"`
+	Capabilities  *NodeCapabilities     `json:"capabilities,omitempty"`
+	Desktop       *desktop.Capabilities `json:"desktop,omitempty"`
 	// DesktopCapabilities is a flat capability map advertised to the control
 	// plane so the server can persist it and the frontend can gate desktop
 	// affordances (VNC/screenshot/input/terminal buttons) on a per-node basis.
@@ -80,6 +83,12 @@ type NodeStatus struct {
 	// worker.LaneSnapshot by cmd/work.go's laneActivityFrom (internal/status
 	// cannot import internal/worker); TestLaneShapeParity pins the two shapes.
 	Lanes []LaneActivity `json:"lanes,omitempty"`
+	// DocumentParse lists the installed document-parse engines (registry role
+	// document_parse, citadel-cli#2298) with their served model, native output
+	// format and whether each is running, so the platform can route document
+	// parsing by role. Additive/omitempty: nil on a node with none installed or
+	// a legacy build.
+	DocumentParse []DocumentParseEngine `json:"document_parse,omitempty"`
 	// PairingDisplay advertises which surfaces this node can currently render
 	// a platform-pushed node:exec pairing code on (citadel-cli#659 P0). Nil
 	// means no capability -- the backend's `_node_screen_delivery` falls
@@ -110,6 +119,13 @@ type NodeStatus struct {
 	// nvrHealthFrom (internal/status cannot import internal/nvr);
 	// TestNVRHealthShapeParity pins the two shapes.
 	NVR *NVRHealth `json:"nvr,omitempty"`
+	// Integrations carries the per-integration health of every bridge this node
+	// hosts (citadel-cli#1598). Each entry is integration-health/1 metadata only
+	// (no message text, contacts, numbers, or pairing secrets), plus this node's
+	// additive self-heal restart counters. Additive/omitempty: nil on a node that
+	// declares no integration or a legacy build, so the heartbeat payload is
+	// unchanged there. Projected from status.IntegrationMonitor by cmd.
+	Integrations []IntegrationHealth `json:"integrations,omitempty"`
 }
 
 type RecordingsSummary struct {
@@ -297,12 +313,22 @@ type GPUReservation struct {
 // LastJobConsumedAt alone is intentionally ambiguous (naturally stale on an idle
 // node with no work), so it is context, not the alarm.
 type WorkerLiveness struct {
+	// Queues is the worker's live subscribed set, updated after dynamic changes.
+	Queues []string `json:"queues,omitempty"`
 	// Consuming is true when a poll cycle completed recently (freshness bound).
 	Consuming bool `json:"consuming"`
 	// LastJobConsumedAt is when a job was most recently pulled off the queue.
 	LastJobConsumedAt *time.Time `json:"last_job_consumed_at,omitempty"`
 	// LastPollAt is when the consume loop last completed a poll (job or empty).
-	LastPollAt *time.Time `json:"last_poll_at,omitempty"`
+	LastPollAt             *time.Time `json:"last_poll_at,omitempty"`
+	PlatformOKAt           *time.Time `json:"platform_ok_at,omitempty"`
+	PlatformFailingSince   *time.Time `json:"platform_failing_since,omitempty"`
+	PlatformLastOutcome    string     `json:"platform_last_outcome,omitempty"`
+	PlatformLastHTTPStatus int        `json:"platform_last_http_status,omitempty"`
+	// RateLimitedSince / LastRetryAfterSeconds mirror worker.WorkerSnapshot: an
+	// open platform 429 window, cleared on the next successful API request.
+	RateLimitedSince      *time.Time `json:"rate_limited_since,omitempty"`
+	LastRetryAfterSeconds int64      `json:"last_retry_after_seconds,omitempty"`
 	// InFlight is the number of jobs currently executing in a handler.
 	InFlight int64 `json:"in_flight"`
 	// Processed / Failed are cumulative since worker start (diagnostic context).
@@ -431,11 +457,16 @@ type ReconcileHealth struct {
 //   - LatestVersion is the last release THIS node observed, not the platform's
 //     current release lookup.
 //   - LastResult is one of update's bounded result codes (never_checked/
-//     up_to_date/check_failed/download_failed/drain_deferred/apply_failed/
-//     restart_pending/restart_failed/manual_update_required/unknown) — never a
+//     up_to_date/check_failed/download_failed/signature_missing/signature_invalid/
+//     platform_not_published/
+//     drain_deferred/deferred_busy/apply_failed/apply_not_permitted/
+//     restart_pending/restart_failed/manual_update_required/state_corrupt/unknown) — never a
 //     raw URL, path, log line, or secret.
 //   - The outer heartbeat timestamp remains the observation-freshness signal;
 //     LastCheckAt/LastResultAt are RFC3339 UTC, matching that encoding.
+//   - SelfUpdate observes install authority independently of preference. An
+//     intentionally privileged install may be healthy with auto-update off;
+//     the directory and user identities explain its manual-update requirement.
 type AutoUpdateReport struct {
 	SchemaVersion     int        `json:"schema_version"`
 	ConfiguredEnabled *bool      `json:"configured_enabled"`
@@ -450,6 +481,10 @@ type AutoUpdateReport struct {
 	LatestVersion     string     `json:"latest_version,omitempty"`
 	LastResultAt      *time.Time `json:"last_result_at,omitempty"`
 	LastResult        string     `json:"last_result"`
+	SelfUpdate        string     `json:"self_update,omitempty"`
+	InstallDirectory  string     `json:"install_directory,omitempty"`
+	BinaryOwner       string     `json:"binary_owner,omitempty"`
+	WorkerUser        string     `json:"worker_user,omitempty"`
 }
 
 // AppInfo contains information about an installed catalog app.
@@ -484,19 +519,23 @@ type AppInfo struct {
 // collector always populates all four on every heartbeat, so live nodes always
 // emit concrete true/false values.
 type NodeCapabilities struct {
+	// CobrowseJobRecovery is the scoped durable-start protocol, advertised only
+	// by a live, configured COBROWSE_SESSION adapter. Absence means unsupported.
+	CobrowseJobRecovery *bool `json:"cobrowse_job_recovery,omitempty"`
+
 	GPUs       []GPUCapability `json:"gpus,omitempty"`
 	Engines    []string        `json:"engines,omitempty"`
 	Tags       []string        `json:"tags,omitempty"`
 	Hypervisor *HypervisorInfo `json:"hypervisor,omitempty"`
 
 	// AvailableServices lists the serving services/engines this build knows how
-	// to deploy: the keys of the embedded services.ServiceMap (vllm, ollama,
-	// whisper, diffusers, ...). The fabric scheduler uses it to route
+	// to deploy after OS and proven hardware-absence filtering. The fabric scheduler uses it to route
 	// engine-specific deploys only to capable nodes (aceteam#4483).
 	//
 	// This is distinct from Engines above:
-	//   - AvailableServices = what this binary version CAN run (static per build,
-	//     from the embedded compose registry). Sorted for deterministic output.
+	//   - AvailableServices = embedded services runnable under host policy,
+	//     including unknown GPU evidence and an already-serving adoptable vLLM.
+	//     Sorted for deterministic output.
 	//   - Engines = engines currently detected/running on the node.
 	// Both can overlap in value (e.g. "vllm"); they answer different questions.
 	// Emitted under the "available_services" key so it never collides with the
@@ -585,10 +624,28 @@ type NodeInfo struct {
 
 // SystemMetrics contains system resource utilization.
 type SystemMetrics struct {
-	CPUPercent    float64 `json:"cpu_percent"`
-	MemoryUsedGB  float64 `json:"memory_used_gb"`
-	MemoryTotalGB float64 `json:"memory_total_gb"`
-	MemoryPercent float64 `json:"memory_percent"`
+	// Optional placement signals. Pointers distinguish observed zero from an
+	// unavailable source; pressure avg60 values use the kernel's percent unit.
+	Load1              *float64 `json:"load1,omitempty"`
+	Load1Backend       *float64 `json:"load_1,omitempty"`
+	Load5              *float64 `json:"load5,omitempty"`
+	Load15             *float64 `json:"load15,omitempty"`
+	NCPU               *int     `json:"ncpu,omitempty"`
+	PSICPUSomeAvg60    *float64 `json:"psi_cpu_some_avg60,omitempty"`
+	PSIIOSomeAvg60     *float64 `json:"psi_io_some_avg60,omitempty"`
+	PSIIOFullAvg60     *float64 `json:"psi_io_full_avg60,omitempty"`
+	PSIMemorySomeAvg60 *float64 `json:"psi_mem_some_avg60,omitempty"`
+	PSIMemorySomeAvg10 *float64 `json:"psi_mem_some_avg10,omitempty"`
+	PSIMemoryFullAvg10 *float64 `json:"psi_mem_full_avg10,omitempty"`
+	SwapUsedGB         *float64 `json:"swap_used_gb,omitempty"`
+	SwapTotalGB        *float64 `json:"swap_total_gb,omitempty"`
+	SwapInKBps         *float64 `json:"swap_in_kbps,omitempty"`
+	SwapOutKBps        *float64 `json:"swap_out_kbps,omitempty"`
+	CPUIOWaitPercent   *float64 `json:"cpu_iowait_percent,omitempty"`
+	CPUPercent         float64  `json:"cpu_percent"`
+	MemoryUsedGB       float64  `json:"memory_used_gb"`
+	MemoryTotalGB      float64  `json:"memory_total_gb"`
+	MemoryPercent      float64  `json:"memory_percent"`
 	// MemoryAvailableGB is RAM available for programs to allocate (gopsutil's
 	// kernel-computed "available", e.g. Linux MemAvailable — it already
 	// accounts for reclaimable page cache, unlike a naive total-used).
@@ -755,6 +812,17 @@ type ServiceInfo struct {
 	// genuinely swappable engine -- overloading it with a failure reason would
 	// make the happy and blocked cases indistinguishable by string alone.
 	SwapBlockedReason string `json:"swap_blocked_reason,omitempty"`
+
+	// ImagePullRequired reports whether this installed-but-stopped engine's
+	// effective image is pinned by digest but absent from the local image
+	// store, so its FIRST swap pays a one-time fetch (citadel-cli#2240). It is
+	// deliberately NOT a block: the engine is still advertised as a
+	// warm-on-demand candidate with its normal VRAM estimate, because the swap
+	// pulls the image before evicting anything. The platform uses this marker
+	// to tell a genuinely fast swap from one whose first attempt also has to
+	// download the engine image. Omitted when false, so the pre-#2240 payload
+	// for a present image is byte-identical.
+	ImagePullRequired bool `json:"image_pull_required,omitempty"`
 }
 
 // HealthResponse is the response for /health endpoint.

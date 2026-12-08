@@ -1,8 +1,13 @@
 package cobrowsestream
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +50,15 @@ func (h *frameHolder) take() []byte {
 	return b
 }
 
+// peek returns the latest pending frame WITHOUT clearing it, or nil if none is
+// pending. The paced writer peeks so a frame deferred by the rate cap stays in
+// the holder for the trailing send; a newer frame simply overwrites it.
+func (h *frameHolder) peek() []byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.latest
+}
+
 // handleStream serves one viewer: it attaches CDP screencast to the addressed
 // session, streams JPEG frames to the viewer, and forwards the viewer's input
 // back to the session. Every exit path tears the CDP attachment down (defer
@@ -74,6 +88,20 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	// Two-speed frame pacing (citadel-cli#1631): the writer below caps sent
+	// frames at maxFPS while the stream is ACTIVE and at WatchFPS while merely
+	// watched, and never resends a frame byte-identical to the last one sent.
+	// Pacing lives ONLY in the writer; the CDP screencast acks stay immediate.
+	maxFPS := s.cfg.MaxFPS
+	if hint, ok := parseMaxFPSHint(r.URL.Query().Get("max_fps")); ok && hint < maxFPS {
+		maxFPS = hint // the start payload may cap the rate (e.g. 5 for free-plan orgs)
+	}
+	// The watching rate never exceeds the active cap: a small max_fps hint
+	// (e.g. 1) must slow the idle stream too, not just the active one.
+	watchFPS := min(s.cfg.WatchFPS, maxFPS)
+	actSess, _ := s.session.(SessionActivity)
+	var lastViewerInput atomic.Int64 // unix nanos of the latest viewer input; 0 = none
 
 	// Single-viewer gate: refuse a second viewer so input is never ambiguous.
 	// Claim BEFORE MarkAttached so a refused second viewer never touches state.
@@ -106,21 +134,58 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	holder := newFrameHolder()
-	cdp, err := dialCDP(debugPort, func(f screencastFrame) { holder.set(f.jpeg) })
+	var sawScreencastFrame atomic.Bool
+	onFrame := func(f screencastFrame) {
+		sawScreencastFrame.Store(true)
+		holder.set(f.jpeg)
+	}
+	fsess, hasFileAttach := s.session.(FileAttachSession)
+	var attachBusy atomic.Bool
+	tsess, hasTargets := s.session.(TargetSession)
+	if mode, ok := s.session.(interface{ TracksTargets(string) bool }); ok {
+		hasTargets = hasTargets && mode.TracksTargets(id)
+	}
+	var snap TargetSnapshot
+	var cdp *cdpClient
+	if hasTargets {
+		snap, err = tsess.Targets(id)
+		if err == nil && snap.ActiveWebSocketURL != "" {
+			cdp, err = dialCDPURL(snap.ActiveWebSocketURL, onFrame, maxCDPMessageBytes)
+		}
+		// With no usable page (the only page is refused) nothing is attached;
+		// the stream holds and tells the viewer, and attaches once there is one.
+	} else {
+		cdp, err = dialCDP(debugPort, onFrame)
+	}
 	if err != nil {
 		s.logger.Printf("CDP attach failed for session=%s: %v", id, err)
 		return
 	}
-	// Order matters: stopScreencast (politeness) runs first, Close (the real
-	// no-leak guarantee) runs last. Defers execute LIFO.
-	defer cdp.Close()
-	defer cdp.stopScreencast()
+	// The reader goroutine and the writer loop share the current CDP client;
+	// a page switch replaces it. Order matters on exit: stopScreencast
+	// (politeness) first, Close (the real no-leak guarantee) last.
+	var current atomic.Pointer[cdpClient]
+	current.Store(cdp)
+	defer func() {
+		if c := current.Load(); c != nil {
+			c.stopScreencast()
+			c.Close()
+		}
+	}()
 
-	if err := cdp.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
-		s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
-		return
+	if cdp != nil {
+		if err := cdp.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
+			s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
+			if !hasTargets || !cdpClosedDuringSetup(cdp) {
+				return
+			}
+			current.Store(nil)
+			cdp.Close()
+		}
 	}
 
+	uiMessages := make(chan map[string]any, 4)
+	resync := make(chan struct{}, 1)
 	// Reader goroutine: viewer input -> CDP. Also detects viewer disconnect and
 	// keeps the read deadline fresh via pong, so a dead viewer flips the session
 	// out of "attached" within pongWait. It never writes to the viewer socket.
@@ -138,7 +203,89 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 			if mt == websocket.TextMessage {
 				if m, ok := parseInputMessage(data); ok {
-					s.dispatchInput(cdp, m)
+					// Any recognized input marks the viewer ACTIVE for the pacing
+					// window, whether or not it has control (observing counts).
+					lastViewerInput.Store(time.Now().UnixNano())
+					if !s.session.ViewerHasControl(id) {
+						continue
+					}
+					switch m.Type {
+					case InputTypeSelectProbe, InputTypeSelect:
+						c := current.Load()
+						if c == nil {
+							continue
+						}
+						result, err := c.selectAt(m)
+						if err != nil {
+							s.logger.Printf("viewer select failed: %v", err)
+						}
+						if result == nil {
+							result = map[string]any{"type": "select_error", "message": "No selectable control at this point"}
+						}
+						if m.Type == InputTypeSelectProbe {
+							result["probe_id"] = m.ProbeID
+						}
+						select {
+						case uiMessages <- result:
+						case <-ctx.Done():
+							return
+						}
+					case InputTypeFileAttach:
+						// Only a session that offers it handles it; any other
+						// ignores the input. One attach at a time, off the
+						// reader so pongs and input keep flowing.
+						if !hasFileAttach {
+							continue
+						}
+						push := func(r FileAttachResult) {
+							b, merr := json.Marshal(r)
+							if merr != nil {
+								return
+							}
+							var msg map[string]any
+							if json.Unmarshal(b, &msg) != nil {
+								return
+							}
+							select {
+							case uiMessages <- msg:
+							case <-ctx.Done():
+							}
+						}
+						if !attachBusy.CompareAndSwap(false, true) {
+							push(FileAttachResult{Type: FileAttachResultType, Error: "busy"})
+							continue
+						}
+						go func(m InputMessage) {
+							defer attachBusy.Store(false)
+							reason := fsess.AttachStagedFile(ctx, id, m.BackendNodeID, m.StagedName)
+							if reason != "" {
+								push(FileAttachResult{Type: FileAttachResultType, Error: reason})
+								return
+							}
+							push(FileAttachResult{Type: FileAttachResultType, OK: true, StagedName: m.StagedName})
+						}(m)
+					case InputTypeTargetSwitch, InputTypeTargetClose:
+						if !hasTargets {
+							continue
+						}
+						var terr error
+						if m.Type == InputTypeTargetSwitch {
+							terr = tsess.SwitchTarget(id, m.Target)
+						} else {
+							terr = tsess.CloseTarget(id, m.Target)
+						}
+						if terr != nil {
+							s.logger.Printf("viewer %s failed: %v", m.Type, terr)
+						}
+						select {
+						case resync <- struct{}{}:
+						default:
+						}
+					default:
+						if c := current.Load(); c != nil {
+							s.dispatchInput(c, m)
+						}
+					}
 				}
 			}
 		}
@@ -148,21 +295,279 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	// concurrent writes, so no other goroutine writes to this socket.
 	ping := time.NewTicker(pingPeriod)
 	defer ping.Stop()
+	firstFrameFallback := time.NewTimer(750 * time.Millisecond)
+	defer firstFrameFallback.Stop()
+	var targetTick <-chan time.Time
+	var lastTargets []byte
+	activeID := snap.Active
+	var cdpDone <-chan struct{} // nil (blocks) while nothing is attached
+	if cdp != nil {
+		cdpDone = cdp.Done()
+	}
+	if hasTargets {
+		t := time.NewTicker(targetPollPeriod)
+		defer t.Stop()
+		targetTick = t.C
+		if !s.sendTargets(conn, snap, &lastTargets) {
+			return
+		}
+	}
+
+	var fileTick <-chan time.Time
+	var lastFileChooser []byte
+	if hasFileAttach {
+		t := time.NewTicker(targetPollPeriod)
+		defer t.Stop()
+		fileTick = t.C
+	}
+	// Pacing state, written only by this writer loop: when the last frame went
+	// out, that frame's bytes (for identical-frame skipping), and the
+	// trailing-frame timer that delivers the settled screen once motion stops.
+	var lastSent time.Time
+	var lastSentFrame []byte
+	var paceTimer *time.Timer
+	var paceTick <-chan time.Time
+	defer func() {
+		if paceTimer != nil {
+			paceTimer.Stop()
+		}
+	}()
+
+	// sendFrame writes one BINARY frame and records it for pacing and dedup.
+	sendFrame := func(frame []byte) bool {
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			return false
+		}
+		lastSent = time.Now()
+		lastSentFrame = frame
+		return true
+	}
+
+	// frameInterval is the minimum gap between sent frames at the current
+	// speed: ACTIVE (viewer input within activeInputWindow, or an agent action
+	// within agentActionWindow) runs at maxFPS, watching at WatchFPS.
+	frameInterval := func() time.Duration {
+		active := lastViewerInput.Load() != 0 && time.Since(time.Unix(0, lastViewerInput.Load())) <= activeInputWindow
+		if !active && actSess != nil {
+			if at, ok := actSess.LastActionAt(id); ok && time.Since(at) <= agentActionWindow {
+				active = true
+			}
+		}
+		fps := watchFPS
+		if active {
+			fps = maxFPS
+		}
+		if fps <= 0 {
+			if active {
+				fps = defaultMaxFPS
+			} else {
+				fps = defaultWatchFPS
+			}
+		}
+		return time.Second / time.Duration(fps)
+	}
+
+	// sendFileChooser tells the viewer the pending chooser and staged files
+	// when they differ from the last frame sent (always once, so a viewer
+	// learns the node supports attach).
+	sendFileChooser := func() bool {
+		msg, ok := fsess.FileChooser(id)
+		if !ok {
+			msg = FileChooserMessage{Type: FileChooserType, Staged: []StagedFileInfo{}}
+		}
+		b, merr := json.Marshal(msg)
+		if merr != nil || bytes.Equal(b, lastFileChooser) {
+			return true
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			return false
+		}
+		lastFileChooser = b
+		return true
+	}
+	if hasFileAttach && !sendFileChooser() {
+		return
+	}
+
+	// syncTargets reads the pages, tells the viewer about changes, and moves
+	// the screencast to a new active page. It returns false when the viewer or
+	// the browser is gone.
+	failures := 0
+	syncTargets := func(force bool) bool {
+		next, err := tsess.Targets(id)
+		if err != nil {
+			// One slow or failed read must not end a healthy stream; a browser
+			// that stays unreadable does.
+			failures++
+			return failures < maxTargetReadFailures
+		}
+		failures = 0
+		if next.ActiveWebSocketURL == "" {
+			// No usable page: detach BEFORE telling the viewer, so no input can
+			// reach the refused page while the write is in flight.
+			if old := current.Swap(nil); old != nil {
+				old.stopScreencast()
+				old.Close()
+				holder.take()
+			}
+			activeID, cdpDone = next.Active, nil
+			return s.sendTargets(conn, next, &lastTargets)
+		}
+		if !s.sendTargets(conn, next, &lastTargets) {
+			return false
+		}
+		if next.Active != activeID || force || current.Load() == nil {
+			nc, err := dialCDPURL(next.ActiveWebSocketURL, onFrame, maxCDPMessageBytes)
+			if err != nil {
+				s.logger.Printf("CDP switch failed for session=%s: %v", id, err)
+				return false
+			}
+			old := current.Swap(nc)
+			if old != nil {
+				old.stopScreencast()
+				old.Close()
+			}
+			holder.take()
+			sawScreencastFrame.Store(false)
+			if err := nc.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
+				s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
+				if !cdpClosedDuringSetup(nc) {
+					return false // a live page whose capture failed is refused
+				}
+				current.Store(nil)
+				nc.Close()
+				activeID, cdpDone = next.Active, nc.Done()
+				return true // enter the normal popup-close recovery path
+			}
+			activeID = next.Active
+			cdpDone = nc.Done()
+			firstFrameFallback.Reset(750 * time.Millisecond)
+		}
+		return true
+	}
 
 	for {
 		select {
+		case msg := <-uiMessages:
+			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := conn.WriteJSON(msg); err != nil {
+				return
+			}
 		case <-ctx.Done():
 			return
-		case <-cdp.Done():
-			// Browser/session went away: tear the viewer down.
-			return
+		case <-cdpDone:
+			// The page's socket closed. With target tracking it is usually a
+			// popup that closed itself: the browser lists it for a moment
+			// longer, so wait for the active page to change and move to the
+			// opener rather than re-dialing the dying page. Without target
+			// tracking, or when the browser itself is gone, tear down.
+			if !hasTargets {
+				return
+			}
+			deadline := time.Now().Add(targetCloseGrace)
+			for {
+				next, err := tsess.Targets(id)
+				if err != nil {
+					failures++
+					if failures >= maxTargetReadFailures {
+						return
+					}
+				} else {
+					failures = 0
+				}
+				if (err == nil && next.Active != activeID) || time.Now().After(deadline) {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			if !syncTargets(true) {
+				return
+			}
+			select {
+			case <-cdpDone:
+				// No new page could be attached yet; back off before retrying.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(200 * time.Millisecond):
+				}
+			default:
+			}
+		case <-fileTick:
+			if !sendFileChooser() {
+				return
+			}
+		case <-targetTick:
+			if !syncTargets(false) {
+				return
+			}
+		case <-resync:
+			if !syncTargets(false) {
+				return
+			}
+		case <-firstFrameFallback.C:
+			if !sawScreencastFrame.Load() {
+				// Chrome may not emit a screencast event for a static page. Ask
+				// for its current image once, without blocking the stream writer.
+				c := current.Load()
+				if c == nil {
+					break
+				}
+				go func() {
+					captureCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+					defer stop()
+					image, err := c.captureFirstFrame(captureCtx, s.cfg.Quality)
+					if err == nil && !sawScreencastFrame.Load() && ctx.Err() == nil {
+						holder.set(image)
+					}
+				}()
+			}
 		case <-holder.signal:
-			frame := holder.take()
+			frame := holder.peek()
 			if frame == nil {
 				continue
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			if bytes.Equal(frame, lastSentFrame) {
+				continue // byte-identical to the last frame sent: never resend
+			}
+			if wait := frameInterval() - time.Since(lastSent); !lastSent.IsZero() && wait > 0 {
+				// Too soon: leave the frame in the holder (a newer one simply
+				// overwrites it) and arm the trailing timer so the settled
+				// screen still arrives once motion stops.
+				if paceTimer != nil {
+					paceTimer.Stop()
+				}
+				paceTimer = time.NewTimer(wait)
+				paceTick = paceTimer.C
+				continue
+			}
+			frame = holder.take()
+			if frame == nil || bytes.Equal(frame, lastSentFrame) {
+				continue
+			}
+			if !sendFrame(frame) {
+				return
+			}
+			paceTick = nil
+			if paceTimer != nil {
+				paceTimer.Stop()
+				paceTimer = nil
+			}
+		case <-paceTick:
+			// The pacing interval passed: deliver the latest frame so a stream
+			// that went quiet mid-motion still shows its settled screen.
+			paceTick = nil
+			frame := holder.take()
+			if frame == nil || bytes.Equal(frame, lastSentFrame) {
+				continue
+			}
+			if !sendFrame(frame) {
 				return
 			}
 		case <-ping.C:
@@ -174,6 +579,67 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// targetPollPeriod is how often the stream re-reads the session's pages, so a
+// popup the page opens by itself reaches the viewer promptly.
+const targetPollPeriod = 400 * time.Millisecond
+
+// targetCloseGrace bounds how long the stream waits, after the active page's
+// socket closes, for the session to move to another page.
+const targetCloseGrace = 2 * time.Second
+
+// A popup may close while the capture guard installs, before screencast starts.
+// Only a closed CDP connection gets the target-switch recovery path; a live
+// page with a mask failure still refuses capture.
+func cdpClosedDuringSetup(c *cdpClient) bool {
+	select {
+	case <-c.Done():
+		return true
+	case <-time.After(100 * time.Millisecond):
+		return false
+	}
+}
+
+// maxTargetReadFailures is how many consecutive page-list reads may fail before
+// the stream gives up on the session.
+const maxTargetReadFailures = 5
+
+// sendTargets writes the targets TEXT frame when it differs from the last one
+// sent. It returns false on a write failure.
+func (s *Server) sendTargets(conn *websocket.Conn, snap TargetSnapshot, last *[]byte) bool {
+	msg := TargetsMessage{Type: TargetsType, Active: snap.Active, Targets: snap.Targets}
+	if msg.Targets == nil {
+		msg.Targets = []TargetInfo{}
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return true
+	}
+	if bytes.Equal(b, *last) {
+		return true
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+	if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+		return false
+	}
+	*last = b
+	return true
+}
+
+// parseMaxFPSHint decodes the optional max_fps hint a stream starter may carry
+// on the stream start (citadel-cli#1631; e.g. the control plane sends 5 for
+// free-plan orgs). Older starters send no hint, and anything unparseable or
+// non-positive is ignored so the configured default stands.
+func parseMaxFPSHint(v string) (int, bool) {
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // dispatchInput routes one decoded viewer input message to CDP.
 func (s *Server) dispatchInput(cdp *cdpClient, m InputMessage) {
 	switch m.Type {
@@ -181,6 +647,10 @@ func (s *Server) dispatchInput(cdp *cdpClient, m InputMessage) {
 		_ = cdp.dispatchMouse(m)
 	case InputTypeKey:
 		_ = cdp.dispatchKey(m)
+	case InputTypePaste:
+		// The reader's live ViewerHasControl gate applies before this dispatch.
+		// Insert literal text without consulting either browser's clipboard.
+		_ = cdp.send("Input.insertText", map[string]any{"text": m.Text})
 	}
 }
 
@@ -191,4 +661,46 @@ func (s *Server) rejectViewer(conn *websocket.Conn, reason string) {
 	_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
 	msg := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason)
 	_ = conn.WriteMessage(websocket.CloseMessage, msg)
+}
+
+// guardLocalhost wraps the stream route served by Server.Start (not the
+// mountable StreamHandler, which has its own authenticated guard) with
+// localhostRequestAllowed.
+func (s *Server) guardLocalhost(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !localhostRequestAllowed(r) {
+			s.logger.Printf("refused browser-origin or foreign-host request on localhost listener from %s", r.RemoteAddr)
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// localhostRequestAllowed guards the loopback listener against a web page in the
+// user's own browser (or a page inside the session) opening the stream. The
+// listeners share one mux, so the decision is per connection: a request whose
+// local address is loopback must carry no Origin and a Host of 127.0.0.1:<port>
+// or localhost:<port>. Any other local address (the mesh listener) is untouched.
+// A request with no recoverable local address fails closed (guard applies).
+func localhostRequestAllowed(r *http.Request) bool {
+	var port string
+	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		host, p, err := net.SplitHostPort(la.String())
+		if err == nil {
+			ip := net.ParseIP(host)
+			if ip == nil || !ip.IsLoopback() {
+				return true // mesh/VPN listener: unchanged
+			}
+			port = p
+		}
+	}
+	if len(r.Header.Values("Origin")) > 0 {
+		return false
+	}
+	if port == "" {
+		return false
+	}
+	h := strings.ToLower(r.Host)
+	return h == "127.0.0.1:"+port || h == "localhost:"+port
 }

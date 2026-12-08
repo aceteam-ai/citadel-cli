@@ -52,7 +52,7 @@ var (
 // the runner is otherwise stateless, so one instance is shared.
 func appPodRunner() *jobs.AppPodRunner {
 	appRunnerOnce.Do(func() {
-		homeDir, _ := os.UserHomeDir()
+		homeDir, _ := platform.HomeDir("")
 		appRunnerRef = jobs.NewAppPodRunner(catalog.SelectContainerRuntime(), homeDir, Log)
 	})
 	return appRunnerRef
@@ -86,7 +86,21 @@ func (k *keyedMutex) lock(key string) func() {
 
 // liveAppOps implements worker.AppOps against the live container runtime and
 // gateway.
-type liveAppOps struct{}
+type liveAppOps struct {
+	// receiptNodeID returns the serving node id the platform verifier records
+	// for this worker (the published node name). nil falls back to the signer's
+	// key fingerprint via aep.ResolveNodeID, matching a node that has no serving
+	// identity resolved.
+	receiptNodeID func() string
+}
+
+// receiptNodeIDValue returns the serving node id to sign into a receipt.
+func (o liveAppOps) receiptNodeIDValue() string {
+	if o.receiptNodeID != nil {
+		return o.receiptNodeID()
+	}
+	return ""
+}
 
 // Deploy pulls the image, creates the app pod, wires its gateway route under
 // "app-<short_code>", and (when signing is enabled) attaches a signed AEP
@@ -94,7 +108,7 @@ type liveAppOps struct{}
 // gateway returns a transient error and the job retries, rather than creating a
 // pod with no route (DoR §3.3). A redeploy reuses the port already published by
 // the existing pod so the gateway upstream stays stable.
-func (liveAppOps) Deploy(ctx context.Context, req worker.AppDeployRequest) (*worker.AppDeployResult, error) {
+func (o liveAppOps) Deploy(ctx context.Context, req worker.AppDeployRequest) (*worker.AppDeployResult, error) {
 	defer appOpMu.lock(req.ShortCode)()
 
 	// Gateway must be running BEFORE we create a pod, or we would strand a
@@ -188,7 +202,7 @@ func (liveAppOps) Deploy(ctx context.Context, req worker.AppDeployRequest) (*wor
 		Token:       exposeRes.Token,
 		ExpiresAt:   exposeRes.ExpiresAt,
 		Runtime:     catalog.SelectContainerRuntime().Label(),
-		Receipt:     signAppDeployReceipt(req, dep),
+		Receipt:     signAppDeployReceipt(req, dep, o.receiptNodeIDValue()),
 	}
 	return res, nil
 }
@@ -315,13 +329,22 @@ func exposedAppRoutePorts(configDir string) map[int]bool {
 // deploy gates on this flag ALONE, with no grounding prerequisite). Fail-open:
 // any error yields no receipt (the deploy still succeeds) so a node with no key
 // is never blocked from deploying, mirroring applyTrustEngine's contract.
-func signAppDeployReceipt(req worker.AppDeployRequest, dep *jobs.AppPodDeployResult) map[string]any {
+//
+// servingNodeID is the node id this worker serves under, the same value its
+// heartbeat/usage records publish (citadel-cli#1645). The platform verifier
+// compares the receipt against that serving id, so the fabric node id is not
+// used here even when one has been echoed. Empty falls back to the signer's key
+// fingerprint in aep.ResolveNodeID.
+func signAppDeployReceipt(req worker.AppDeployRequest, dep *jobs.AppPodDeployResult, servingNodeID ...string) map[string]any {
 	if !update.IsTruthy(os.Getenv("CITADEL_SIGN_AEP_RECEIPTS")) {
 		return nil
 	}
+	node := ""
+	if len(servingNodeID) > 0 {
+		node = servingNodeID[0]
+	}
 	signer := nodeidentity.Convergent(network.GetNodeConfigDir())
-	fabricNodeID := config.LoadDeviceCredsConverged().FabricNodeID
-	nodeID, err := aep.ResolveNodeID(signer, fabricNodeID)
+	nodeID, err := aep.ResolveNodeID(signer, node)
 	if err != nil {
 		Log("app %q: AEP receipt not signed (node id unresolved): %v", req.ShortCode, err)
 		return nil

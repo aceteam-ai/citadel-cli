@@ -60,8 +60,15 @@ type NetworkServer struct {
 	// Nil for the attached backend, which starts no endpoint of its own.
 	releaseLock func()
 
+	forceLogin bool
+
 	mu        sync.RWMutex
 	connected bool
+
+	// startMu serializes Redial and Reauth. Both end in the backend's Start,
+	// and concurrent Start calls race: the loser can shut down the control
+	// client the winner just started, discarding a freshly applied authkey.
+	startMu sync.Mutex
 }
 
 // Mode reports which transport this server ended up on. Commands print it so
@@ -103,6 +110,12 @@ type ServerConfig struct {
 
 	// AuthKey is a pre-authorized key for non-interactive login
 	AuthKey string
+
+	// ForceLogin makes the single Start of this server use AuthKey even when
+	// saved state exists. tsnet otherwise ignores the key unless the node
+	// needs login, so a node that kept its state would resume its old
+	// registration. Only enrollment of a fresh grant sets it.
+	ForceLogin bool
 }
 
 // NewServer creates a new NetworkServer with the given configuration.
@@ -117,6 +130,7 @@ func NewServer(config ServerConfig) *NetworkServer {
 		controlURL: config.ControlURL,
 		hostname:   config.Hostname,
 		stateDir:   stateDir,
+		forceLogin: config.ForceLogin,
 	}
 }
 
@@ -150,6 +164,10 @@ func (s *NetworkServer) Connect(ctx context.Context, authKey string) error {
 		return err
 	}
 
+	if err := s.checkForceLoginMode(mode); err != nil {
+		return err
+	}
+
 	switch mode {
 	case ModeAttached:
 		s.backend = newAttachedBackend(LocalAPISocketPath(s.stateDir))
@@ -160,6 +178,7 @@ func (s *NetworkServer) Connect(ctx context.Context, authKey string) error {
 		s.backend = newUserspaceBackend(ServerConfig{
 			Hostname:   s.hostname,
 			ControlURL: s.controlURL,
+			ForceLogin: s.forceLogin,
 		}, s.stateDir, authKey)
 	}
 	s.mode = mode
@@ -185,6 +204,15 @@ func (s *NetworkServer) Connect(ctx context.Context, authKey string) error {
 	FixStatePermissions()
 
 	s.connected = true
+	return nil
+}
+
+// checkForceLoginMode refuses a forced login on a backend that cannot honor it.
+// An attached backend rides a running `citadel up` and ignores the auth key.
+func (s *NetworkServer) checkForceLoginMode(mode BackendMode) error {
+	if s.forceLogin && mode == ModeAttached {
+		return fmt.Errorf("a running 'citadel up' holds the mesh and ignores the new registration key; stop 'citadel up' first")
+	}
 	return nil
 }
 
@@ -311,6 +339,45 @@ func (s *NetworkServer) GetIPs() ([]netip.Addr, error) {
 	}
 
 	ip4, ip6 := s.backend.TailscaleIPs()
+	var ips []netip.Addr
+	if ip4.IsValid() {
+		ips = append(ips, ip4)
+	}
+	if ip6.IsValid() {
+		ips = append(ips, ip6)
+	}
+	return ips, nil
+}
+
+// GetIPsContext reads assigned addresses with a deadline in attached and TUN
+// modes, where the address lookup may consult the local status API. The
+// userspace backend already has the addresses in process.
+func (s *NetworkServer) GetIPsContext(ctx context.Context) ([]netip.Addr, error) {
+	s.mu.RLock()
+	backend, mode := s.backend, s.mode
+	s.mu.RUnlock()
+	if backend == nil {
+		return nil, fmt.Errorf("not connected to network")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var ip4, ip6 netip.Addr
+	if mode == ModeUserspace {
+		ip4, ip6 = backend.TailscaleIPs()
+	} else {
+		st, err := backend.Status(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if st == nil || st.Self == nil {
+			return nil, fmt.Errorf("mesh addresses unavailable")
+		}
+		ip4, ip6 = firstV4V6(st.Self.TailscaleIPs)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var ips []netip.Addr
 	if ip4.IsValid() {
 		ips = append(ips, ip4)
@@ -488,7 +555,7 @@ func (s *NetworkServer) Status(ctx context.Context) (*NetworkStatus, error) {
 	hostname := s.hostname
 	if status.Self != nil {
 		if status.Self.DNSName != "" {
-			// DNSName is like "ubuntu-gpu-8gluaaom.tailnet.ts.net." - extract first part
+			// DNSName is like "linux-node-fixture1.tailnet.ts.net." - extract first part
 			dnsName := status.Self.DNSName
 			if idx := strings.Index(dnsName, "."); idx > 0 {
 				hostname = dnsName[:idx]
@@ -528,6 +595,21 @@ func (s *NetworkServer) BackendStatus(ctx context.Context) (*ipnstate.Status, er
 	return s.backend.Status(ctx)
 }
 
+// Redial asks the running backend to re-establish its control/map session
+// without changing credentials. Used by the mesh session healer before any
+// authkey fallback.
+func (s *NetworkServer) Redial(ctx context.Context) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.backend == nil {
+		return fmt.Errorf("not connected to network")
+	}
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	return s.backend.Redial(ctx)
+}
+
 // Reauth applies a fresh authkey to the running backend in place, preserving
 // the machine key (and therefore the node's IP) and every open listener.
 func (s *NetworkServer) Reauth(ctx context.Context, authKey string) error {
@@ -537,6 +619,8 @@ func (s *NetworkServer) Reauth(ctx context.Context, authKey string) error {
 	if s.backend == nil {
 		return fmt.Errorf("not connected to network")
 	}
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
 	return s.backend.Reauth(ctx, authKey)
 }
 
@@ -582,6 +666,44 @@ type PeerInfo struct {
 	LatencyMs  float64 `json:"latency_ms,omitempty"` // Ping latency in milliseconds
 	Connection string  `json:"connection,omitempty"` // "direct" or "relay"
 	Relay      string  `json:"relay,omitempty"`      // DERP region code if relay
+	// Protocol is the WireGuard session protocol of this process's current
+	// session with the peer: "wg-v1" or "wg-v1-ts-pqh-v1" (hybrid
+	// post-quantum handshake). Empty when no session exists yet or the
+	// library does not report one. It describes the session of the process
+	// that built this value; another process negotiates its own sessions.
+	Protocol string `json:"protocol,omitempty"`
+}
+
+// peerInfoFromStatus maps one tsnet peer to PeerInfo. The same-owner filter is
+// the caller's job; this only translates fields.
+func peerInfoFromStatus(peer *ipnstate.PeerStatus) PeerInfo {
+	info := PeerInfo{
+		Hostname: peer.HostName,
+		DNSName:  peer.DNSName,
+		Online:   peer.Online,
+		OS:       peer.OS,
+		ExitNode: peer.ExitNode,
+		Protocol: peer.Protocol,
+	}
+
+	// Get the first IPv4 address if available
+	for _, ip := range peer.TailscaleIPs {
+		if ip.Is4() {
+			info.IP = ip.String()
+			break
+		}
+	}
+
+	// Format last seen time
+	if !peer.LastSeen.IsZero() {
+		info.LastSeen = peer.LastSeen.Format("2006-01-02 15:04:05")
+	}
+
+	// Check if shared by another user
+	if peer.ShareeNode {
+		info.ShareeFor = "shared"
+	}
+	return info
 }
 
 // GetPeers returns a list of peer nodes on the network.
@@ -617,31 +739,7 @@ func (s *NetworkServer) GetPeers(ctx context.Context) ([]PeerInfo, error) {
 			continue
 		}
 
-		info := PeerInfo{
-			Hostname: peer.HostName,
-			DNSName:  peer.DNSName,
-			Online:   peer.Online,
-			OS:       peer.OS,
-			ExitNode: peer.ExitNode,
-		}
-
-		// Get the first IPv4 address if available
-		for _, ip := range peer.TailscaleIPs {
-			if ip.Is4() {
-				info.IP = ip.String()
-				break
-			}
-		}
-
-		// Format last seen time
-		if !peer.LastSeen.IsZero() {
-			info.LastSeen = peer.LastSeen.Format("2006-01-02 15:04:05")
-		}
-
-		// Check if shared by another user
-		if peer.ShareeNode {
-			info.ShareeFor = "shared"
-		}
+		info := peerInfoFromStatus(peer)
 
 		peers = append(peers, info)
 	}

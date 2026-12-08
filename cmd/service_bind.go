@@ -79,13 +79,44 @@ func bindEnvEntries(bindEnv map[string]string) []string {
 // refuse loudly instead.
 func composeEnvForService(serviceName string) []string {
 	svc, _ := manifestServiceFor(serviceName)
-	return composeEnvForServiceValues(serviceName, svc)
+	env := composeEnvForServiceValues(serviceName, svc, nodeModelStoreConfig())
+	// aceteam-ai/citadel-cli#2218: these best-effort start paths (control
+	// center, module update, port-drift recreate) proceed past extra_args
+	// problems. composeEnvForServiceValues logs a refused list; a VALID list
+	// against a compose file that never interpolates the extra-args variable
+	// would be silently ignored, so warn about that case too.
+	if len(svc.ExtraArgs) > 0 {
+		if _, configDir, err := findAndReadManifest(); err == nil {
+			warnComposeIgnoresExtraArgs(serviceName, svc, composeContentForService(svc, configDir))
+		}
+	}
+	return env
+}
+
+// warnComposeIgnoresExtraArgs is the hermetic core of the best-effort warning:
+// when serviceName's manifest extra_args are VALID but composeContent does not
+// interpolate the service's extra-args variable, log that the args are NOT
+// applied. A refused list is skipped here -- composeEnvForServiceValues has
+// already logged that refusal -- and so is content that consumes the variable
+// or could not be resolved.
+func warnComposeIgnoresExtraArgs(serviceName string, svc Service, composeContent string) {
+	if len(svc.ExtraArgs) == 0 {
+		return
+	}
+	if _, err := svcports.ValidateExtraArgs(serviceName, svc.ExtraArgs); err != nil {
+		return
+	}
+	if composeContent == "" || svcports.ComposeConsumesExtraArgs(composeContent, serviceName) {
+		return
+	}
+	name, _ := svcports.ExtraArgsEnvVarName(serviceName)
+	Log("extra_args: %s: compose file does not reference %s; extra args are NOT applied", serviceName, name)
 }
 
 // composeEnvForServiceValues is the hermetic core of composeEnvForService. It
 // keeps the port-drift/restart builder testable without resolving the live node
 // manifest, while production still supplies the one entry read above.
-func composeEnvForServiceValues(serviceName string, svc Service) []string {
+func composeEnvForServiceValues(serviceName string, svc Service, storeCfg svcports.ModelStoreConfig) []string {
 	env := composeEnv()
 	bindEnv, err := serviceBindEnvMap(serviceName, svc.Bind)
 	if err != nil {
@@ -100,9 +131,29 @@ func composeEnvForServiceValues(serviceName string, svc Service) []string {
 	if policyErr != nil {
 		Log("ollama policy: %s: %v; using engine default", serviceName, policyErr)
 	}
+	env, kaErr := svcports.OllamaKeepAliveComposeEnv(env, serviceName, svc.OllamaKeepAlive)
+	if kaErr != nil {
+		Log("ollama policy: %s: %v; using engine default", serviceName, kaErr)
+	}
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in.
 	// No-op for every non-tei service.
 	env = append(env, teiComposeEnvEntries(serviceName, svc.Threads)...)
+	// aceteam-ai/citadel-cli#2203: the manifest's model_store mount for
+	// llamacpp/bonsai (explicit empty entries otherwise), BEFORE the extra-args
+	// entry so that stays the final one. A refused store degrades to the default
+	// mount here; the pull refuses the same store and the strict start refuses it.
+	env, msErr := modelStoreEnvFor(env, serviceName, storeCfg)
+	if msErr != nil {
+		Log("model_store: %s: %v; mounting the default directory", serviceName, msErr)
+	}
+	// aceteam-ai/citadel-cli#2200: validated llama-server extra_args for
+	// llamacpp/bonsai. An invalid list still yields an explicit empty entry (so
+	// no ambient value leaks through) and is logged here; the strict start
+	// paths refuse it instead.
+	env, eaErr := svcports.ExtraArgsComposeEnv(env, serviceName, svc.ExtraArgs)
+	if eaErr != nil {
+		Log("extra_args: %s: %v; starting without extra args", serviceName, eaErr)
+	}
 	return env
 }
 

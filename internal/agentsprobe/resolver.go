@@ -11,7 +11,7 @@
 //  4. process user (the #1012 fallback)
 //
 // Each Target carries an attributable Signal so a consumer can tell "probed
-// jason's environment" from "probed root's environment on a root-owned node",
+// owner's environment" from "probed root's environment on a root-owned node",
 // the two outcomes that look identical today. This package stays stdlib-only
 // (leaf constraint): the node config dir is passed IN as a string, never resolved
 // via internal/network here.
@@ -23,6 +23,8 @@ import (
 	"os/user"
 	"strconv"
 	"strings"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
 // TargetSignal names which resolver tier produced a Target. It is not
@@ -83,7 +85,7 @@ func ResolveTargetUserForNode(in ResolveInputs) (Target, error) {
 		lookupName:  user.Lookup,
 		lookupUID:   func(uid int) (*user.User, error) { return user.LookupId(strconv.Itoa(uid)) },
 		statOwner:   statOwnerUID,
-		processHome: os.UserHomeDir,
+		processHome: platform.UserHomeDir,
 		processPath: os.Getenv("PATH"),
 	})
 }

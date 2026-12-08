@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
@@ -53,7 +54,7 @@ type Service struct {
 	// defaults to all-interfaces). "all" (or "0.0.0.0") opts the engine into an
 	// all-interfaces (0.0.0.0) host publish; "loopback" (or "127.0.0.1") pins it
 	// to localhost-only. Empty/absent => the compose default applies (loopback for
-	// the 5 engines, all-interfaces for ollama). Only services.BindEnvVarName
+	// all engines, including ollama). Only services.BindEnvVarName
 	// hatch-capable engines honor it; it is injected as CITADEL_<SVC>_BIND at
 	// `docker compose up` via services.BindEnv. See services/bind.go.
 	Bind string `yaml:"bind,omitempty"`
@@ -68,6 +69,14 @@ type Service struct {
 	// here (and in internal/jobs' two manifest structs) so a cmd-package manifest
 	// rewrite does not silently drop it -- the #528/#850 field-drop failure mode.
 	OllamaMaxLoadedModels *int `yaml:"ollama_max_loaded_models,omitempty"`
+	// OllamaKeepAlive (aceteam-ai/citadel-cli#1560) is the default model
+	// keep_alive for the embedded ollama engine: "-1" or a positive Go duration
+	// ("30m", "24h"). Injected as OLLAMA_KEEP_ALIVE via
+	// services.OllamaKeepAliveComposeEnv; nil => explicit empty (engine default).
+	// OllamaPreload lists models loaded once (with that keep_alive) after ollama
+	// starts. Both are modeled in internal/jobs' manifest structs too (#528/#850).
+	OllamaKeepAlive *string  `yaml:"ollama_keep_alive,omitempty"`
+	OllamaPreload   []string `yaml:"ollama_preload,omitempty"`
 	// Threads is the aceteam-ai/citadel-cli#1269 per-service CPU thread opt-in for
 	// the embedded tei embedding service: the MKL/OMP/RAYON thread count injected
 	// as CITADEL_TEI_NUM_THREADS at `docker compose up`. A *int so nil (unset,
@@ -81,6 +90,15 @@ type Service struct {
 	// manifest rewrite does not silently drop it -- the #528/#850 field-drop
 	// failure mode.
 	Threads *int `yaml:"threads,omitempty"`
+	// ExtraArgs (aceteam-ai/citadel-cli#2200) are extra llama-server flags for
+	// the embedded llamacpp and bonsai engines, one argument per list entry
+	// (e.g. ["--jinja", "-c", "65536", "-ot", "per_layer_token_embd=CPU"]).
+	// services.ValidateExtraArgs owns the allowlist; a refused flag fails the
+	// start naming the flag. Injected as CITADEL_<SVC>_EXTRA_ARGS at `docker
+	// compose up` via services.ExtraArgsComposeEnv. Modeled here (and in
+	// internal/jobs' two manifest structs) so a manifest rewrite does not
+	// silently drop it -- the #528/#850 field-drop failure mode.
+	ExtraArgs []string `yaml:"extra_args,omitempty"`
 }
 
 // serviceStartDisabled reports whether a service is marked "stopped" and must be
@@ -152,6 +170,17 @@ type CitadelManifest struct {
 	// missing from passwd is an honest resolve error (probe reports Unknown), never
 	// a silent fallback to another account.
 	AgentsProbeUser string `yaml:"agents_probe_user,omitempty"`
+	// ModelStore (aceteam-ai/citadel-cli#2203) maps an engine name (llamacpp,
+	// bonsai) to the absolute host directory it serves models from, instead of
+	// the Citadel-owned ~/citadel-cache/<engine>. services.ResolveModelStore is
+	// the one authority for what a configured path means (refusals, layout,
+	// ownership); the compose mount and MODEL_CACHE_PULL both read it. Unset =>
+	// the default, unchanged. Modeled here and in internal/jobs' manifest structs
+	// so a manifest rewrite does not silently drop it (the #528/#850 failure).
+	ModelStore map[string]string `yaml:"model_store,omitempty"`
+	// ModelStoreAllowForeignOwner lists engines whose model_store may be owned
+	// by another user. Citadel never writes such a store and mounts it read-only.
+	ModelStoreAllowForeignOwner []string `yaml:"model_store_allow_foreign_owner,omitempty"`
 }
 
 // manifestPinnedServices returns the pinned_services allowlist for a manifest,
@@ -293,7 +322,7 @@ func resolveNodeConfigDirReadOnly() (string, nodeDirSource, error) {
 	if !os.IsNotExist(err) {
 		return "", nodeDirPointer, fmt.Errorf("inspect global config %s: %w", globalPath, err)
 	}
-	home, err := os.UserHomeDir()
+	home, err := platform.HomeDir("")
 	if err != nil {
 		return "", nodeDirDefault, err
 	}
@@ -614,8 +643,21 @@ func containsTag(tags []string, tag string) bool {
 	return false
 }
 
+// logComposeSwitch records a host-template switch in the dated log file and
+// always echoes it to stderr. Boot, module and control-center starts run under
+// systemd, where journald captures stderr; cmd.Log only prints to a console in
+// --debug, so a GPU/CPU switch would otherwise be invisible in the journal
+// (aceteam-ai/citadel-cli#1545).
+func logComposeSwitch(format string, args ...any) {
+	Log(format, args...)
+	if !debugMode {
+		fmt.Fprintf(os.Stderr, "[CITADEL] "+format+"\n", args...)
+	}
+}
+
 // ensureComposeFile ensures the compose file exists in the services directory.
-// If it doesn't exist, it extracts the embedded compose file from the binary.
+// If absent, it extracts the host-selected embedded compose. On Linux, known
+// Ollama/llama.cpp templates also track CPU/GPU changes on subsequent starts.
 //
 // citadel#860: under an active --node-dir/CITADEL_NODE_DIR override, the
 // materialized file's `container_name: citadel-<serviceName>` line is
@@ -627,8 +669,20 @@ func containsTag(tags []string, tag string) bool {
 // why the "file already exists, leave it alone" fast path below cannot skip
 // it.
 func ensureComposeFile(configDir, serviceName string) error {
+	return ensureComposeFileForHost(configDir, serviceName, runtime.GOOS, platform.NvidiaGPUCountForCompose)
+}
+
+func ensureComposeFileForHost(configDir, serviceName, goos string, gpuCount func() int) error {
 	servicesDir := filepath.Join(configDir, "services")
 	destPath := filepath.Join(servicesDir, serviceName+".yml")
+
+	selection := services.SelectComposeForHost(serviceName, goos, gpuCount)
+	content, embedded := selection.Content, selection.Embedded
+	if embedded && goos == "linux" && !selection.PreserveExisting {
+		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, serviceName, content, resolveNodeDirOverride(), logComposeSwitch); err != nil {
+			return fmt.Errorf("reconcile host compose for %q: %w", serviceName, err)
+		}
+	}
 
 	// Check if file already exists
 	if _, err := os.Stat(destPath); err == nil {
@@ -652,8 +706,7 @@ func ensureComposeFile(configDir, serviceName string) error {
 	}
 
 	// Get content from embedded services
-	content, ok := services.ServiceMap[serviceName]
-	if !ok {
+	if !embedded {
 		return fmt.Errorf("unknown service: %s", serviceName)
 	}
 
@@ -764,4 +817,16 @@ func healStaleGPUReservationOnDisk(destPath, serviceName string) error {
 		return fmt.Errorf("heal stale GPU reservation for %q: %w", serviceName, err)
 	}
 	return nil
+}
+
+// reconcileHostComposeForStart covers canonical manifest/module start paths.
+// Missing files get the initial template even when GPU evidence is unknown;
+// existing flavors retain the same preservation policy as explicit starts.
+// Custom compose paths never acquire embedded-file ownership.
+func reconcileHostComposeForStart(name, path string, gpuCount func() int) error {
+	if runtime.GOOS != "linux" || !services.HasCPUComposeVariant(name) ||
+		filepath.Base(path) != name+".yml" || filepath.Base(filepath.Dir(path)) != "services" {
+		return nil
+	}
+	return ensureComposeFileForHost(filepath.Dir(filepath.Dir(path)), name, runtime.GOOS, gpuCount)
 }

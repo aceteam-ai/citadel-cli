@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -119,7 +120,7 @@ func TestInteractive_LeaveViaSpokenTranscript(t *testing.T) {
 }
 
 // TestInteractive_RollingStopsWhenCallEnds is the Bug B lifecycle guard at the
-// loop level (live-prod node 1084, 2026-07-16). Even when EVERY rolling pass
+// loop level (a production node, 2026-07-16). Even when EVERY rolling pass
 // fails (simulating the Bug A perms cascade where the scratch clip + whole-file
 // read were both denied), the interactive loop must (1) return promptly with a
 // terminal endReason, and (2) fully stop the rolling goroutine before returning
@@ -178,10 +179,12 @@ func TestInteractive_EndsWhenCallEnds(t *testing.T) {
 
 func TestInteractive_AloneInCall(t *testing.T) {
 	h := newTestInteractiveHandler()
-	page := &fakeMeetPage{participant: float64(1)}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	page := &graceSequenceBrowser{page: &fakeMeetPage{}, counts: []float64{2, 1}, afterLast: cancel}
 	noSegments := func() ([]TranscriptSegment, error) { return nil, nil }
 
-	out, _ := h.waitForMeetingEndInteractive(JobContext{}, page, testParams(), noSegments, time.Millisecond, map[string]struct{}{}, deathTestMedia{})
+	out, _ := h.waitForMeetingEndInteractive(JobContext{Ctx: ctx}, page, testParams(), noSegments, time.Millisecond, map[string]struct{}{}, deathTestMedia{})
 	if out.endReason != "alone_in_call" {
 		t.Errorf("endReason = %q, want alone_in_call", out.endReason)
 	}
@@ -259,7 +262,7 @@ func TestAnnounceOnAdmission_PostsAnnouncement(t *testing.T) {
 		t.Fatalf("expected exactly one chat post (the announcement), got %d", len(page.posted))
 	}
 	// The announcement text must be embedded (json-escaped) in the send JS.
-	if !strings.Contains(page.posted[0], "recording this call") {
+	if !strings.Contains(page.posted[0], "recording audio") {
 		t.Errorf("posted JS did not carry the announcement text; got: %s", page.posted[0])
 	}
 }

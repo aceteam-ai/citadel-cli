@@ -78,6 +78,8 @@
 
           vendorHash = null; # Set to the correct hash after first build, or use vendorHash = pkgs.lib.fakeSha256;
 
+          tags = [ "ts_omit_peerapiserver" ];
+
           ldflags = [
             "-X github.com/aceteam-ai/citadel-cli/cmd.Version=${self.rev or "dev"}"
           ];

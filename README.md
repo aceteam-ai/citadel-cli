@@ -21,6 +21,19 @@ This single command:
 
 Get an authkey from [aceteam.ai/fabric](https://aceteam.ai/fabric). The script is idempotent and safe to run multiple times.
 
+## Local Browse: Let an Agent on This Computer Drive a Browser
+
+No account needed. An MCP agent app on your computer drives a hidden browser.
+You watch and approve its actions in a local viewer, and you take over to log in
+yourself, so the agent never sees your password. Every action is recorded on
+the device. Windows first; see the
+[local browse quickstart](docs/local-browse-quickstart.md).
+
+```powershell
+citadel local doctor
+citadel local config copilot   # or claude-code, claude-desktop, codex
+```
+
 ## AI Tool Integration (MCP)
 
 Connect your GPU infrastructure to Claude Code, Cursor, or any MCP-compatible AI tool:
@@ -198,6 +211,14 @@ Or as a one-liner:
 brew install aceteam-ai/tap/citadel
 ```
 
+> **Note for sign-in autostart.** The macOS setup page and
+> `citadel worker autostart enable` install a per-user LaunchAgent that runs
+> Citadel at sign-in. It refuses an executable when any folder above the
+> binary is writable by group or other -- which includes an Intel Homebrew
+> `/usr/local/bin` (typically `user:admin` 775). If the agent refuses the
+> Homebrew path, install Citadel under `~/.local/bin` instead (the one-line
+> installer above does this).
+
 #### Go Install
 
 If you have Go 1.21+ installed:
@@ -247,6 +268,24 @@ iwr -useb https://raw.githubusercontent.com/aceteam-ai/citadel-cli/main/install.
 
 This will automatically download, install, and add Citadel to your PATH.
 
+**Optional graphical setup:** Download the `citadel_vX.Y.Z_windows_amd64_setup.exe`
+or `citadel_vX.Y.Z_windows_arm64_setup.exe` asset for your device from the
+[releases page](https://github.com/aceteam-ai/citadel-cli/releases). It installs
+to `%LOCALAPPDATA%\Citadel` without administrator access, adds a Start menu
+shortcut that opens `citadel local setup`, and registers a per-user uninstaller.
+The uninstaller removes the installed binary and shortcut while retaining user
+data. It asks the background worker to stop and removes this installation's
+sign-in autostart entry. Installing again asks an existing worker to stop before
+replacing the binary; run
+`citadel work --background` to resume it, or sign in again if autostart is on.
+The version shown in Windows Apps is the setup version and may lag after a CLI
+self-update until setup is run again.
+The setup executable is included in the signed release checksum manifest, but
+is not Authenticode-signed. SmartScreen may warn, and Smart App Control may
+block it without a bypass. The PowerShell installer above is the default
+verified path: it checks the release signature and archive digest before
+installing. Use that path if you cannot verify a downloaded setup executable.
+
 **Option 2: Windows Package Manager (winget)**
 
 Once published to winget (coming soon):
@@ -273,6 +312,23 @@ winget install AceTeam.Citadel
 ## Updating
 
 Citadel includes built-in auto-update detection. When running `citadel work`, it checks for updates once per day and notifies you if a new version is available.
+
+Fresh installs enable automatic updates by default: `install.sh` and the first `citadel init` record `auto_update: true` when no update state exists yet. Nodes that already have `update/state.json` keep their saved setting. Homebrew- and desktop-managed binaries keep their existing manual update paths.
+
+To opt out on a new node, use any of:
+
+```bash
+# Installer argument
+curl -fsSL https://get.aceteam.ai/citadel | sudo -E CITADEL_AUTHKEY=xxx bash -s -- --no-auto-update
+
+# Or during init
+sudo citadel init --no-auto-update
+
+# Or via the environment
+CITADEL_AUTO_UPDATE=false sudo -E CITADEL_AUTHKEY=xxx bash install.sh
+```
+
+After setup, `citadel update disable` (and `citadel update enable`) remains the runtime toggle. Check the persisted setting with `citadel update status`; it prints `Auto-update: true` or `Auto-update: false`.
 
 ### Update Methods by Installation Type
 
@@ -485,14 +541,14 @@ A remote E2E test script validates the full first-time user experience on a Wind
 
 # Full test (all phases)
 PYTHON=~/.venvs/winrm/bin/python3 ./scripts/windows-e2e-test.sh \
-  --host 192.168.2.207 --user acewin --password 'P@ssword' \
+  --host 192.168.50.207 --user acewin --password 'P@ssword' \
   --authkey tskey-auth-xxx
 
 # Dry run (show commands without executing)
-./scripts/windows-e2e-test.sh --dry-run --host 192.168.2.207 ...
+./scripts/windows-e2e-test.sh --dry-run --host 192.168.50.207 ...
 
 # Run a single phase: clean, install, provision, or verify
-./scripts/windows-e2e-test.sh verify --host 192.168.2.207 ...
+./scripts/windows-e2e-test.sh verify --host 192.168.50.207 ...
 ```
 
 See `scripts/windows-e2e-test.sh` for all options and WinRM setup instructions.
@@ -560,47 +616,21 @@ See [**WINDOWS_DEVELOPMENT.md**](WINDOWS_DEVELOPMENT.md) for detailed Windows de
 
 ## Releasing (For Maintainers)
 
-**Always use `release.sh`** to create releases. Do not manually create tags or GitHub releases.
+**Always use `scripts/release.sh`** to create releases. Do not create tags or
+GitHub releases by hand, and do not upload assets manually.
 
 ```bash
-# Interactive mode - prompts for version
-./release.sh
-
-# Non-interactive mode - specify version
-./release.sh -v v1.2.0 -y
-
-# Dry run to preview what will happen
-./release.sh --dry-run -v v1.2.0
+./scripts/release.sh --dry-run   # Preview, including the signing-key preflight
+./scripts/release.sh             # Minor bump release
+./scripts/release.sh patch       # Patch release
+./scripts/release.sh --status    # Inspect an in-progress release
 ```
 
-### Release Process
-
-The script will:
-
-1. **Validate Environment**
-   - Check for uncommitted changes (working directory must be clean)
-   - Verify GitHub CLI (`gh`) is installed
-   - Validate version format (must be `vX.Y.Z` or `vX.Y.Z-rc1`)
-
-2. **Create and Push Tag**
-   - Create a git tag with the specified version
-   - Push the tag to the remote repository
-
-3. **Build Artifacts**
-   - Run `build.sh` to create binaries for all platforms (linux/darwin/windows, amd64/arm64)
-   - Generate SHA256 checksums
-
-4. **Create GitHub Release**
-   - Generate release notes from commits since the last tag
-   - Upload binaries and checksums to GitHub Releases
-   - Display the release URL
-
-5. **Update Homebrew Tap**
-   - Automatically updates the `aceteam-ai/homebrew-tap` formula via
-     `scripts/update-homebrew-tap.sh` (bumps the version + the four per-platform
-     SHA256s, then commits and pushes)
-   - Failures here are non-fatal: the release still completes and prints the
-     manual `update-homebrew-tap.sh` fallback
+The script tests, builds every platform archive, writes `checksums.txt`, signs
+it as `checksums.txt.sig` with the offline release key, publishes all of them
+in one GitHub release, and updates the Homebrew tap. Citadel's updater refuses
+any release without a valid signature, so a release published another way
+cannot be installed by nodes. See [docs/release-signing.md](docs/release-signing.md).
 
 ### Version Numbering
 
@@ -609,32 +639,3 @@ Follow semantic versioning (semver):
 - **Minor version** (`v1.1.0`): New features, backwards compatible
 - **Patch version** (`v1.0.1`): Bug fixes, backwards compatible
 - **Pre-release** (`v1.1.0-rc1`): Release candidates for testing
-
-### Manual Release Process
-
-> **Note:** Prefer `release.sh` — it updates the Homebrew tap for you. If you
-> release by hand, sync the tap yourself afterward with
-> `./scripts/update-homebrew-tap.sh <version>` (it fetches the release's
-> checksums from GitHub and pushes the formula bump).
-
-If you absolutely must release manually:
-
-```bash
-# 1. Create and push tag
-git tag -a v1.2.0 -m "v1.2.0"
-git push origin v1.2.0
-
-# 2. Build artifacts for all platforms
-./build.sh --all
-
-# 3. Create GitHub release
-gh release create v1.2.0 \
-  --title "v1.2.0" \
-  --notes "Release notes here" \
-  release/citadel_v1.2.0_*.tar.gz \
-  release/citadel_v1.2.0_*.zip \
-  release/checksums.txt
-
-# 4. Sync the Homebrew tap (aceteam-ai/homebrew-tap)
-./scripts/update-homebrew-tap.sh 1.2.0
-```

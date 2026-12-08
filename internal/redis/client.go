@@ -17,8 +17,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
@@ -35,6 +37,10 @@ type StreamEvent struct {
 	Timestamp string                 `json:"timestamp"`
 	Data      map[string]interface{} `json:"data,omitempty"`
 }
+
+// ErrDurableControlRequired leaves unsupported deliveries pending. Direct Redis
+// has no authenticated original-claim completion/renewal authority.
+var ErrDurableControlRequired = errors.New("durable delivery requires authenticated HTTP control")
 
 // Job represents a job read from Redis Streams.
 type Job struct {
@@ -56,13 +62,14 @@ type NodeMeta struct {
 
 // Client wraps Redis operations for the job queue system.
 type Client struct {
-	client        *redis.Client
-	workerID      string
-	queueName     string
-	consumerGroup string
-	blockMs       int
-	maxAttempts   int
-	nodeMeta      *NodeMeta
+	durableRefusals atomic.Uint64
+	client          *redis.Client
+	workerID        string
+	queueName       string
+	consumerGroup   string
+	blockMs         int
+	maxAttempts     int
+	nodeMeta        *NodeMeta
 
 	// reclaimMinIdle is the effective floor ReclaimStalePendingOnQueue uses.
 	// Defaults to the package var StalePendingReclaimMinIdle at construction
@@ -348,6 +355,9 @@ func (c *Client) ReadJobMultiBlock(ctx context.Context, queues []string, blockMs
 	for _, stream := range streams {
 		if len(stream.Messages) > 0 {
 			job, err := c.parseMessage(stream.Messages[0])
+			if errors.Is(err, ErrDurableControlRequired) {
+				continue
+			}
 			if err != nil {
 				return nil, "", err
 			}
@@ -563,6 +573,45 @@ func (c *Client) AckJobOnQueue(ctx context.Context, queue, messageID string) err
 	return c.client.XAck(ctx, queue, c.consumerGroup, messageID).Err()
 }
 
+// RequeueUnservedOnQueue gives an unpinned inference delivery back to the
+// shared stream immediately. The script copies the original stream fields
+// verbatim, ACKs the old delivery and deletes the old entry atomically; a stopped
+// worker therefore cannot strand the job in its pending list for the ordinary
+// stale-reclaim window. The original is deleted for every job type, not only the
+// ones that carry a page or other secret: once the copy is published and the
+// delivery acknowledged, nothing reads the original again (the delivery count
+// lives in the pending list, which the ACK already cleared; the copy is a new
+// entry with its own), and leaving it would strand a second copy of the payload
+// for every hop. The stream has one consumer group, so the delete cannot take an
+// entry away from another group. It only acts on an entry still owned by this consumer, so a second
+// Nack cannot create a duplicate. Durable deliveries use the HTTP control
+// path instead and must never call this method.
+func (c *Client) RequeueUnservedOnQueue(ctx context.Context, queue, messageID string) error {
+	if queue == "" {
+		queue = c.queueName
+	}
+	if queue == "" || messageID == "" {
+		return fmt.Errorf("missing unserved delivery address")
+	}
+	const script = `
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending ~= 1 or pending[1][1] ~= ARGV[2] or pending[1][2] ~= ARGV[3] then return 0 end
+local original = redis.call('XRANGE', KEYS[1], ARGV[2], ARGV[2])
+if #original ~= 1 then return redis.error_reply('unserved stream entry missing') end
+redis.call('XADD', KEYS[1], '*', unpack(original[1][2]))
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+redis.call('XDEL', KEYS[1], ARGV[2])
+return 1`
+	result, err := c.client.Eval(ctx, script, []string{queue}, c.consumerGroup, messageID, c.workerID).Int()
+	if err != nil {
+		return fmt.Errorf("requeue unserved delivery: %w", err)
+	}
+	if result != 1 {
+		return fmt.Errorf("unserved delivery no longer owned by this consumer")
+	}
+	return nil
+}
+
 // GetDeliveryCountOnQueue returns the delivery count for a message on a specific queue.
 func (c *Client) GetDeliveryCountOnQueue(ctx context.Context, queue, messageID string) (int64, error) {
 	pending, err := c.client.XPendingExt(ctx, &redis.XPendingExtArgs{
@@ -625,6 +674,15 @@ func (c *Client) MoveToDLQFromQueue(ctx context.Context, queue string, job *Job,
 
 // parseMessage converts a Redis stream message to a Job.
 func (c *Client) parseMessage(msg redis.XMessage) (*Job, error) {
+	for name := range msg.Values {
+		for _, field := range []string{"protocol", "dispatchId", "requestDigest", "claimToken", "leaseEpoch"} {
+			if strings.EqualFold(name, field) {
+				c.durableRefusals.Add(1)
+				return nil, ErrDurableControlRequired
+			}
+		}
+	}
+
 	job := &Job{
 		MessageID: msg.ID,
 		RawData:   make(map[string]interface{}),
@@ -742,8 +800,17 @@ func (c *Client) getDLQName() string {
 
 // PublishStreamEvent publishes a streaming event to Redis Pub/Sub.
 func (c *Client) PublishStreamEvent(ctx context.Context, jobID, rayID, eventType string, data map[string]interface{}) error {
-	streamName := fmt.Sprintf("stream:v1:%s", jobID)
+	eventJSON, err := c.StreamEventJSON(jobID, rayID, eventType, data)
+	if err != nil {
+		return err
+	}
+	return c.PublishStreamEventJSON(ctx, jobID, eventJSON)
+}
 
+// StreamEventJSON builds the exact stream:v1 envelope PublishStreamEvent
+// publishes, including the node identity metadata. A caller that both
+// publishes and retains an event uses it so the two copies are byte-identical.
+func (c *Client) StreamEventJSON(jobID, rayID, eventType string, data map[string]interface{}) ([]byte, error) {
 	// Inject node identity metadata into every event for operator attribution
 	if c.nodeMeta != nil {
 		if data == nil {
@@ -763,10 +830,24 @@ func (c *Client) PublishStreamEvent(ctx context.Context, jobID, rayID, eventType
 
 	eventJSON, err := json.Marshal(event)
 	if err != nil {
-		return fmt.Errorf("failed to marshal stream event: %w", err)
+		return nil, fmt.Errorf("failed to marshal stream event: %w", err)
 	}
+	return eventJSON, nil
+}
 
-	return c.client.Publish(ctx, streamName, eventJSON).Err()
+// PublishStreamEventJSON publishes an envelope built by StreamEventJSON on the
+// job's stream:v1 channel.
+func (c *Client) PublishStreamEventJSON(ctx context.Context, jobID string, eventJSON []byte) error {
+	return c.client.Publish(ctx, fmt.Sprintf("stream:v1:%s", jobID), eventJSON).Err()
+}
+
+// RetainTerminalEvent stores eventJSON under key with the given TTL, first
+// writer wins (SET NX EX). It reports whether this call stored the value; a key
+// that already holds a terminal event is left untouched, so a later terminal
+// write for the same job (a retried publish, or a refused redelivery) can never
+// replace the first result (citadel-cli#1553).
+func (c *Client) RetainTerminalEvent(ctx context.Context, key string, eventJSON []byte, ttl time.Duration) (bool, error) {
+	return c.client.SetNX(ctx, key, eventJSON, ttl).Result()
 }
 
 // PublishClaimed publishes a "claimed" event for a job, emitted the moment the
@@ -939,3 +1020,9 @@ func (c *Client) MaxAttempts() int {
 func (c *Client) SetNodeMeta(nodeID, nodeName string) {
 	c.nodeMeta = &NodeMeta{NodeID: nodeID, NodeName: nodeName}
 }
+
+// DrainDurableRefusals transfers direct-read refusal telemetry to the owning
+// source. It never changes pending entries, execution authority or disposition.
+// A multi-stream read can skip an unsupported entry and still return a legacy
+// job from another stream in the same batch, without losing this count.
+func (c *Client) DrainDurableRefusals() uint64 { return c.durableRefusals.Swap(0) }

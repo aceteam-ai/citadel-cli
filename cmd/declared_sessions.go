@@ -11,6 +11,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/sessionsearch"
 	"github.com/spf13/cobra"
 )
 
@@ -86,6 +87,10 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 		SilenceUsage:     true,
 	}
 	parent.PersistentFlags().StringVar(&nodeDir, "node-config-dir", "", "Existing node configuration directory (defaults to this node's configuration)")
+	parent.AddCommand(newLaneInventoryCommand(&nodeDir, collectNativeLaneInventory))
+	parent.AddCommand(newSessionFindCommand(&nodeDir, sessionsearch.Native, collectNativeSessionPlacement))
+	parent.AddCommand(newSessionShowCommand(&nodeDir, openNativeTranscript, collectNativeSessionPlacement))
+	parent.AddCommand(newContainerSessionCommands(&nodeDir)...)
 	for _, action := range []string{"list", "status", "start", "stop", "restart"} {
 		action := action
 		use := action + " <name>"
@@ -124,6 +129,9 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 					result, err = manager.Stop(ctx, names[0])
 				case "restart":
 					result, err = manager.Restart(ctx, names[0])
+				}
+				if status, ok := result.(declaredsession.ManagedStatus); ok && status.Classification == "recovery_incomplete" {
+					err = errors.Join(err, errors.New("session recovery is incomplete; use citadel sessions stop, then citadel sessions start with the same session name and node-config-dir selection"))
 				}
 				// Failed observations still carry useful static classifications.
 				writeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(result)
@@ -172,12 +180,16 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 	return parent
 }
 
+// runContainerHolderFn is the in-container holder entry; a seam for tests.
+var runContainerHolderFn = declaredsession.RunContainerHolder
+
 func newDeclaredHostCommand() *cobra.Command {
 	return newDeclaredHostCommandWith(declaredsession.RunHolder)
 }
 
 func newDeclaredHostCommandWith(run func(context.Context, declaredsession.RunHolderOptions) error) *cobra.Command {
 	var opts declaredsession.RunHolderOptions
+	var containerHolder bool
 	command := &cobra.Command{
 		Use:              "session-host <name>",
 		Hidden:           true,
@@ -199,6 +211,9 @@ func newDeclaredHostCommandWith(run func(context.Context, declaredsession.RunHol
 			// holder owns cleanup and durable publication before returning.
 			ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt, declaredTerminateSignal())
 			defer cancel()
+			if containerHolder {
+				return runContainerHolderFn(ctx, declaredsession.ContainerHolderOptions{NodeDir: selected, Name: names[0], Incarnation: opts.ExpectedIncarnation, BinaryVersion: Version})
+			}
 			return run(ctx, opts)
 		},
 	}
@@ -206,6 +221,7 @@ func newDeclaredHostCommandWith(run func(context.Context, declaredsession.RunHol
 	command.Flags().StringVar(&opts.ExpectedUnit, "expected-unit", "", "Exact independently verified user scope")
 	command.Flags().StringVar(&opts.ExpectedIncarnation, "launch-id", "", "Reserved launch incarnation")
 	command.Flags().StringVar(&opts.OriginControlGroup, "origin-cgroup", "", "Originating caller cgroup to exclude from ownership")
+	command.Flags().BoolVar(&containerHolder, "container", false, "Run as the PID 1 holder of a container session")
 	command.Flags().BoolVar(&opts.RestartCommand, "restart-command", false, "Use the declaration's explicit restart argv for this reserved incarnation")
 	return command
 }

@@ -32,7 +32,7 @@ func TestHandleChatCompletions_RecordsResolvedEngine(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"Bonsai-27B-Q1_0.gguf","messages":[{"role":"user","content":"hi"}]}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
@@ -59,7 +59,7 @@ func TestHandleChatCompletions_UnknownModel_DoesNotRecord(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"no-such-model","messages":[]}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", w.Code)
@@ -86,7 +86,7 @@ func TestHandleChatCompletions_NilRecorder_DoesNotPanic(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"m","messages":[]}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", w.Code)

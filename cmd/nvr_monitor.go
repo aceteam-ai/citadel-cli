@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	"github.com/aceteam-ai/citadel-cli/internal/config"
+	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nvr"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/services"
@@ -22,22 +25,22 @@ const nvrBridgeContainer = "citadel-nvr-wyze-bridge"
 
 // newNVRSelfHealMonitor builds the nvr per-camera self-heal monitor
 // (citadel-cli#1295), or returns nil when the operator disabled self-heal
-// (CITADEL_NVR_SELF_HEAL falsey) or the node has no NVR. Returning nil costs
-// non-nvr nodes exactly zero: no heartbeat field, no goroutine, no per-tick
-// probe.
+// (CITADEL_NVR_SELF_HEAL falsey, or the persisted nvr.yaml toggle off) or the
+// node has no NVR. Returning nil costs non-nvr nodes exactly zero: no heartbeat
+// field, no goroutine, no per-tick probe.
 //
 // The "has an NVR" gate is the module lockfile OR the wyze-bridge container
 // actually existing. The container fallback is load-bearing: a node that runs
 // the NVR via `citadel run` / `citadel init` / a hand `docker compose up` has
 // NO lockfile entry (the #733/#739 class), and the mini-NVR this issue fixes
-// was a hand-built SJC node -- gating on the lockfile alone would leave
+// was a manually configured node; gating on the lockfile alone would leave
 // self-heal silently OFF on exactly the node it exists for. The probe runs
 // once at startup, never per tick (only when the cheap lockfile check misses),
 // so a non-nvr node still pays almost nothing and a module-installed node pays
 // nothing. A node that gains an NVR mid-session picks it up on the next
 // `citadel work` restart.
 func newNVRSelfHealMonitor() *nvr.Monitor {
-	if !nvr.SelfHealEnabled() {
+	if !resolveNVRSelfHeal() {
 		return nil
 	}
 
@@ -86,7 +89,7 @@ func newNVRSelfHealMonitor() *nvr.Monitor {
 	// Restart the whole wyze-bridge container through the runtime seam. (A
 	// per-camera stream restart via the wyze-bridge REST API is deferred -- it
 	// needs an API-key/web-port config the compose does not set and is a
-	// Jason-gated node-1314 verification step; see the PR body.)
+	// operator-gated node verification step; see the PR body.)
 	restart := func(ctx context.Context, reason string) error {
 		runCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		defer cancel()
@@ -101,7 +104,7 @@ func newNVRSelfHealMonitor() *nvr.Monitor {
 		return nil
 	}
 
-	threshold := nvr.StallThresholdFromEnv()
+	threshold := resolveNVRStallThreshold()
 	m := nvr.NewMonitor(nvr.MonitorConfig{
 		Fetch:          fetch,
 		BridgeRunning:  bridgeRunning,
@@ -111,6 +114,47 @@ func newNVRSelfHealMonitor() *nvr.Monitor {
 	})
 	fmt.Printf("   - NVR self-heal: ENABLED (stall threshold %s, runtime %s)\n", threshold, rt.Label())
 	return m
+}
+
+// resolveNVRSelfHeal decides whether the nvr self-heal monitor runs
+// (citadel-cli#1295, #1299). Default ON. Precedence, mirroring
+// resolveEnergySampling: the CITADEL_NVR_SELF_HEAL env var wins when set (a
+// falsey value disables, anything else enables); otherwise the persisted
+// nvr.yaml toggle applies, which the platform can push via APPLY_DEVICE_CONFIG
+// or an operator can edit without touching the managed systemd unit.
+func resolveNVRSelfHeal() bool {
+	return resolveNVRSelfHealFrom(os.Getenv(nvr.SelfHealEnvVar), network.GetNodeConfigDir())
+}
+
+// resolveNVRSelfHealFrom is resolveNVRSelfHeal's pure core, parameterized by
+// configDir so it is hermetically testable: network.GetNodeConfigDir()
+// resolves to a machine-global path that a test's $HOME override cannot
+// redirect (see applyEgressRelayConfig's doc comment for that hazard).
+func resolveNVRSelfHealFrom(envValue, configDir string) bool {
+	if strings.TrimSpace(envValue) != "" {
+		return nvr.SelfHealEnabledFromValue(envValue)
+	}
+	return config.LoadNVR(configDir).SelfHealEnabled
+}
+
+// resolveNVRStallThreshold resolves the per-camera stall dwell (citadel-cli#1299).
+// Precedence: CITADEL_NVR_STALL_SECONDS wins when it parses to a positive
+// integer; otherwise the persisted nvr.yaml stall_seconds applies; otherwise
+// the built-in DefaultStallThreshold (5 min).
+func resolveNVRStallThreshold() time.Duration {
+	return resolveNVRStallThresholdFrom(os.Getenv(nvr.StallSecondsEnvVar), config.LoadNVR(network.GetNodeConfigDir()))
+}
+
+// resolveNVRStallThresholdFrom is resolveNVRStallThreshold's pure core, split
+// out for the same hermetic-testing reason as resolveNVRSelfHealFrom.
+func resolveNVRStallThresholdFrom(envValue string, cfg *config.NVR) time.Duration {
+	if d, ok := nvr.StallThresholdFromValue(envValue); ok {
+		return d
+	}
+	if cfg != nil && cfg.StallSeconds > 0 {
+		return time.Duration(cfg.StallSeconds) * time.Second
+	}
+	return nvr.DefaultStallThreshold
 }
 
 // nvrSelfHealGate is the pure gate decision (citadel-cli#1295): run self-heal

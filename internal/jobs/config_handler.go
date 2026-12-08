@@ -30,6 +30,54 @@ func enabledLabel(enabled bool) string {
 	return "disabled"
 }
 
+// applyNVRConfig applies the NVRSelfHeal/NVRStallSeconds device-config pointers
+// (citadel-cli#1299) to the persisted nvr.yaml at nvrConfigDir, load-modify-save
+// (only the fields the platform actually set are touched; the other field's
+// persisted value survives untouched). A non-positive NVRStallSeconds clears
+// the dwell override, restoring the built-in default. Returns a message suffix
+// describing what happened (possibly "").
+//
+// nvrConfigDir is an explicit parameter -- not resolved internally via
+// network.GetNodeConfigDir() -- for the same hermetic-testing reason as
+// applyEgressRelayConfig. The production call site passes the
+// machine-convergent node config dir, the one a systemd-root `citadel work` and
+// an interactive operator both read, rather than invoker-scoped
+// platform.ConfigDir().
+func applyNVRConfig(nvrConfigDir string, config *DeviceConfig) string {
+	if config.NVRSelfHeal == nil && config.NVRStallSeconds == nil {
+		return ""
+	}
+
+	n := citadelconfig.LoadNVR(nvrConfigDir)
+	if config.NVRSelfHeal != nil {
+		n.SelfHealEnabled = *config.NVRSelfHeal
+	}
+	if config.NVRStallSeconds != nil {
+		if *config.NVRStallSeconds > 0 {
+			n.StallSeconds = *config.NVRStallSeconds
+		} else {
+			n.StallSeconds = 0
+		}
+	}
+
+	if err := citadelconfig.SaveNVR(nvrConfigDir, n); err != nil {
+		return fmt.Sprintf("\nWarning: failed to persist nvr config: %v", err)
+	}
+
+	var result string
+	if config.NVRSelfHeal != nil {
+		result += fmt.Sprintf("\nNVR self-heal %s (takes effect on next worker start)", enabledLabel(*config.NVRSelfHeal))
+	}
+	if config.NVRStallSeconds != nil {
+		if *config.NVRStallSeconds > 0 {
+			result += fmt.Sprintf("\nNVR stall threshold set to %ds (takes effect on next worker start)", *config.NVRStallSeconds)
+		} else {
+			result += "\nNVR stall threshold reset to the built-in default (takes effect on next worker start)"
+		}
+	}
+	return result
+}
+
 // applyEgressRelayConfig applies the EgressRelay/EgressAllowLan device-config
 // pointers (citadel #787) to the persisted egress-relay.yaml at
 // relayConfigDir, load-modify-save (only the fields the platform actually set
@@ -76,6 +124,55 @@ func applyEgressRelayConfig(relayConfigDir string, config *DeviceConfig) string 
 		result += fmt.Sprintf("\nEgress relay LAN/mesh destinations %s (takes effect on next worker start)", enabledLabel(*config.EgressAllowLan))
 	}
 	return result
+}
+
+// applyDocumentParseConfig applies the DocumentParse device-config setting
+// (citadel-cli#2298) to document-parse.yaml in nodeDir and returns a
+// job-result line ("" when the request carried none). The setting replaces the
+// whole file: an absent object leaves it untouched, {"default":""} clears the
+// node default, and an invalid value (not a document_parse engine, a model the
+// engine does not offer) is refused with a warning and leaves the file as it
+// was. Like applyEgressRelayConfig, nodeDir is a parameter so the unit stays
+// hermetic; Execute passes the machine-convergent node config dir.
+func applyDocumentParseConfig(nodeDir string, config *DeviceConfig) string {
+	if config.DocumentParse == nil {
+		return ""
+	}
+	setting := citadelconfig.DocumentParse{Default: config.DocumentParse.Default, Model: config.DocumentParse.Model}
+	if err := citadelconfig.SaveDocumentParse(nodeDir, &setting); err != nil {
+		return fmt.Sprintf("\nWarning: document parse default not changed: %v", err)
+	}
+	if setting.Default == "" {
+		return "\nDocument parse default cleared (a request must name an engine when several are installed)"
+	}
+	if setting.Model == "" {
+		return fmt.Sprintf("\nDocument parse default set to %s", setting.Default)
+	}
+	return fmt.Sprintf("\nDocument parse default set to %s (model %s)", setting.Default, setting.Model)
+}
+
+// applyCobrowsePublicOnly applies a remote cobrowsePublicOnly request to the
+// permissions file in permissionsDir and returns the job-result line. Only
+// enabling is honored remotely (see DeviceConfig.CobrowsePublicOnly). A
+// permissions file that cannot be read or parsed is left as it is: rewriting it
+// from defaults would drop the operator's other settings, and an unreadable
+// file already makes remote sessions public-only.
+func applyCobrowsePublicOnly(permissionsDir string, enable bool) string {
+	if !enable {
+		return "\nCo-browse public-only egress can only be turned off on this computer ('citadel permission cobrowse-public-only disable'); remote request ignored"
+	}
+	perms, err := citadelconfig.LoadPermissionsStrict(permissionsDir)
+	if err != nil {
+		return fmt.Sprintf("\nWarning: co-browse public-only egress not saved, the permissions file could not be read (remote sessions are public-only until it is fixed): %v", err)
+	}
+	if perms.CobrowsePublicOnly {
+		return "\nCo-browse public-only egress already enabled"
+	}
+	perms.CobrowsePublicOnly = true
+	if err := citadelconfig.SavePermissions(permissionsDir, perms); err != nil {
+		return fmt.Sprintf("\nWarning: failed to persist co-browse public-only egress: %v", err)
+	}
+	return "\nCo-browse public-only egress enabled (applies from the next remote session start)"
 }
 
 // serviceNamePattern validates service names to prevent path traversal.
@@ -157,6 +254,14 @@ type DeviceConfig struct {
 	// authorized peer CONNECT into this node's own LAN/mesh through the relay.
 	EgressAllowLan *bool `json:"egressAllowLan,omitempty"`
 
+	// DocumentParse sets the node's default document-parse engine
+	// (citadel-cli#2298): the engine a DOCUMENT_PARSE job that names none is
+	// routed to. A pointer so an omitted field leaves the persisted
+	// document-parse.yaml untouched; a present object replaces it, and
+	// {"default": ""} clears the default. Selecting a parser grants nothing, so
+	// a setup-posture PC applies it like any other request.
+	DocumentParse *DocumentParseSetting `json:"documentParse,omitempty"`
+
 	// NodePasscode sets (or, when empty, clears) the per-node passcode that gates
 	// the sensitive surfaces (aceteam#6524). Pointer so nil leaves the stored
 	// passcode untouched; a non-nil value is bcrypt-hashed before it is persisted
@@ -164,6 +269,14 @@ type DeviceConfig struct {
 	// passcode leaves it fail-closed, so the platform should set this alongside
 	// the *Enabled flags.
 	NodePasscode *string `json:"nodePasscode,omitempty"`
+
+	// CobrowsePublicOnly turns on the public-only egress guard for remote
+	// co-browse sessions (citadel-cli#1867 C4b). Only `true` is applied: a
+	// remote request cannot loosen it, because any agent on the account could
+	// otherwise switch the guard off. `false` is reported as ignored; the
+	// operator turns it off locally with `citadel permission
+	// cobrowse-public-only disable`. Nil leaves the persisted value untouched.
+	CobrowsePublicOnly *bool `json:"cobrowsePublicOnly,omitempty"`
 
 	// DefaultServe is the platform-pushed opt-IN for the "default-serve"
 	// appliance-mode reconcile (citadel-cli#628): on a truly blank GPU node,
@@ -176,11 +289,41 @@ type DeviceConfig struct {
 	// cmd/default_serve.go's resolveDefaultServe precedence). Default-DENY
 	// on a fresh node, so the platform must send `true` here to opt in.
 	DefaultServe *bool `json:"defaultServe,omitempty"`
+
+	// NVRSelfHeal is the programmatic kill switch for the nvr module's
+	// per-camera self-heal monitor (citadel-cli#1299, follow-up to #1295). The
+	// monitor is DEFAULT ON for a node with the NVR module, and until this field
+	// existed the only way to turn it off on a fleet node was to edit the
+	// managed systemd unit's Environment= and restart. Pointer for the same
+	// absent(nil)-vs-explicit reason as the other *Enabled flags: an omitted
+	// field leaves the node's persisted nvr.yaml toggle untouched, while a
+	// non-nil `false` disables self-heal and `true` restores the default. A
+	// non-nil value writes the same nvr.yaml the CITADEL_NVR_SELF_HEAL env var
+	// is read alongside (see cmd/nvr_monitor.go's resolveNVRSelfHeal
+	// precedence).
+	NVRSelfHeal *bool `json:"nvrSelfHeal,omitempty"`
+	// NVRStallSeconds tunes the self-heal stall dwell (how long a camera may
+	// report zero frames before the first bridge restart) without an env var or
+	// unit edit. Pointer so nil leaves the persisted value untouched; a
+	// positive value persists, and 0 (or negative) clears the override back to
+	// the built-in 5-minute default.
+	NVRStallSeconds *int `json:"nvrStallSeconds,omitempty"`
+}
+
+// DocumentParseSetting is the wire form of config.DocumentParse.
+type DocumentParseSetting struct {
+	// Default is the document_parse engine's registry name, or "" to clear.
+	Default string `json:"default"`
+	// Model optionally selects the default engine's model: "2b" or "500m" for
+	// granite-docling.
+	Model string `json:"model,omitempty"`
 }
 
 // ConfigHandler handles APPLY_DEVICE_CONFIG jobs.
 // It implements the jobs.JobHandler interface.
 type ConfigHandler struct {
+	// gpuCount is an isolated test seam; production uses the bounded tri-state probe.
+	gpuCount func() int
 	// ConfigDir is the directory where citadel configuration is stored.
 	// If empty, defaults to ~/citadel-node
 	ConfigDir string
@@ -189,6 +332,11 @@ type ConfigHandler struct {
 	// for embedders. Production workers always pass their resolved node config
 	// directory explicitly.
 	PermissionsDir string
+	// WorkspaceDir is the absolute node workspace root, exported to compose as
+	// CITADEL_WORKSPACE. The worker sets it to the same resolved path
+	// ServiceHandler.WorkspaceDir and cmd's resolveWorkspaceDir use, so an
+	// APPLY_DEVICE_CONFIG compose-up never depends on a compose file's default.
+	WorkspaceDir string
 }
 
 // NewConfigHandler creates a new config handler.
@@ -220,19 +368,28 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 	// worker entry points must always pass the resolved directory.
 	configDir := h.ConfigDir
 	if configDir == "" {
-		homeDir, err := os.UserHomeDir()
+		homeDir, err := platform.UserHomeDir()
 		if err != nil {
 			return nil, fmt.Errorf("failed to get home directory: %w", err)
 		}
 		configDir = filepath.Join(homeDir, "citadel-node")
 	}
 
+	// A PC connected from its setup page keeps its own permissions
+	// (citadel-cli#1867 C5): drop every request that would turn something on
+	// before anything below applies it. A no-op on every other node.
+	posturePermissionsDir := h.PermissionsDir
+	if posturePermissionsDir == "" {
+		posturePermissionsDir = platform.ConfigDir()
+	}
+	postureRefusals := applySetupPostureFilter(posturePermissionsDir, &config)
+
 	// Update manifest with new configuration
 	if err := h.updateManifest(configDir, &config); err != nil {
 		return nil, fmt.Errorf("failed to update manifest: %w", err)
 	}
 
-	result := fmt.Sprintf("Manifest updated successfully for device '%s'", config.DeviceName)
+	result := fmt.Sprintf("Manifest updated successfully for device '%s'", config.DeviceName) + postureRefusals
 
 	// Apply the meeting-capability opt-out (aceteam#5098) when the platform pushed
 	// an explicit value. This writes the same persisted meeting.yaml the Control
@@ -307,6 +464,22 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 	// written to network.GetNodeConfigDir() rather than platform.ConfigDir().
 	result += applyEgressRelayConfig(network.GetNodeConfigDir(), &config)
 
+	// Apply the NVR self-heal toggles (citadel-cli#1299) when the platform
+	// pushed an explicit value. Written to the same machine-convergent node
+	// config dir as the egress relay, so the root-run `citadel work` reads back
+	// what an operator or the platform wrote without a systemd-unit edit.
+	result += applyNVRConfig(network.GetNodeConfigDir(), &config)
+
+	// Apply the document-parse default (citadel-cli#2298). Written to the node
+	// config dir the DOCUMENT_PARSE handler reads: PermissionsDir, which
+	// production workers set to that directory, else the machine-convergent
+	// resolution.
+	docParseDir := h.PermissionsDir
+	if docParseDir == "" {
+		docParseDir = network.GetNodeConfigDir()
+	}
+	result += applyDocumentParseConfig(docParseDir, &config)
+
 	// Apply the sensitive-surface permissions + passcode (aceteam#6524) when the
 	// platform pushed any of them. Load-modify-save the same permissions.yaml the
 	// gateway, terminal/desktop listeners, and Redis handlers read, so the
@@ -321,62 +494,77 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 		if permissionsDir == "" {
 			permissionsDir = platform.ConfigDir()
 		}
-		perms := citadelconfig.LoadPermissions(permissionsDir)
-		if config.ConsoleEnabled != nil {
-			perms.Console = *config.ConsoleEnabled
-		}
-		if config.DesktopEnabled != nil {
-			perms.Desktop = *config.DesktopEnabled
-		}
-		if config.FilesEnabled != nil {
-			perms.Files = *config.FilesEnabled
-		}
-		if config.ShellEnabled != nil {
-			perms.Shell = *config.ShellEnabled
-		}
-		if config.NodePasscode != nil {
-			// The master PIN (aceteam-ai/citadel-cli#796) is set LOCALLY only, so
-			// it never transits AceTeam infra. When one is enrolled, SetPasscode
-			// refuses a non-empty set — surface that as an explicit, non-alarming
-			// message rather than a generic warning: the platform push is
-			// deliberately disabled for this node, not failing.
-			if err := perms.SetPasscode(*config.NodePasscode); err != nil {
-				if citadelconfig.VaultConfigured != nil && citadelconfig.VaultConfigured() {
-					result += "\nNode passcode push ignored: a local master PIN is enrolled (set it locally with 'citadel passcode rotate'; the platform passcode push is disabled)"
-				} else {
-					result += fmt.Sprintf("\nWarning: failed to set node passcode: %v", err)
-				}
-			}
-		}
-		if err := citadelconfig.SavePermissions(permissionsDir, perms); err != nil {
-			result += fmt.Sprintf("\nWarning: failed to persist permissions: %v", err)
+		// Strict: a lenient load reads a damaged file as the defaults, and the
+		// full save below would then rewrite every permission from defaults
+		// (including turning co-browse public-only off).
+		perms, perr := citadelconfig.LoadPermissionsStrict(permissionsDir)
+		if perr != nil {
+			result += fmt.Sprintf("\nWarning: permissions not changed, the node permissions file could not be read: %v", perr)
 		} else {
 			if config.ConsoleEnabled != nil {
-				result += fmt.Sprintf("\nConsole (terminal) access %s", enabledLabel(*config.ConsoleEnabled))
+				perms.Console = *config.ConsoleEnabled
 			}
 			if config.DesktopEnabled != nil {
-				result += fmt.Sprintf("\nDesktop (screen/VNC) access %s", enabledLabel(*config.DesktopEnabled))
+				perms.Desktop = *config.DesktopEnabled
 			}
 			if config.FilesEnabled != nil {
-				result += fmt.Sprintf("\nFiles (browse/host) access %s", enabledLabel(*config.FilesEnabled))
+				perms.Files = *config.FilesEnabled
 			}
 			if config.ShellEnabled != nil {
-				result += fmt.Sprintf("\nShell (remote command) access %s", enabledLabel(*config.ShellEnabled))
+				perms.Shell = *config.ShellEnabled
 			}
 			if config.NodePasscode != nil {
-				if perms.HasPasscode() {
-					result += "\nNode passcode set"
-				} else {
-					result += "\nNode passcode cleared (sensitive surfaces re-locked)"
+				// The master PIN (aceteam-ai/citadel-cli#796) is set LOCALLY only, so
+				// it never transits AceTeam infra. When one is enrolled, SetPasscode
+				// refuses a non-empty set — surface that as an explicit, non-alarming
+				// message rather than a generic warning: the platform push is
+				// deliberately disabled for this node, not failing.
+				if err := perms.SetPasscode(*config.NodePasscode); err != nil {
+					if citadelconfig.VaultConfigured != nil && citadelconfig.VaultConfigured() {
+						result += "\nNode passcode push ignored: a local master PIN is enrolled (set it locally with 'citadel passcode rotate'; the platform passcode push is disabled)"
+					} else {
+						result += fmt.Sprintf("\nWarning: failed to set node passcode: %v", err)
+					}
 				}
 			}
-			// Guardrail: an enabled surface with no passcode fails closed. Surface
-			// that in the job result so an operator who enabled without a passcode
-			// understands why access is still denied.
-			if (perms.Console || perms.Desktop || perms.Files || perms.Shell) && !perms.HasPasscode() {
-				result += "\nNote: a sensitive surface is enabled but no passcode is set — access stays denied until a passcode is set"
+			if err := citadelconfig.SavePermissions(permissionsDir, perms); err != nil {
+				result += fmt.Sprintf("\nWarning: failed to persist permissions: %v", err)
+			} else {
+				if config.ConsoleEnabled != nil {
+					result += fmt.Sprintf("\nConsole (terminal) access %s", enabledLabel(*config.ConsoleEnabled))
+				}
+				if config.DesktopEnabled != nil {
+					result += fmt.Sprintf("\nDesktop (screen/VNC) access %s", enabledLabel(*config.DesktopEnabled))
+				}
+				if config.FilesEnabled != nil {
+					result += fmt.Sprintf("\nFiles (browse/host) access %s", enabledLabel(*config.FilesEnabled))
+				}
+				if config.ShellEnabled != nil {
+					result += fmt.Sprintf("\nShell (remote command) access %s", enabledLabel(*config.ShellEnabled))
+				}
+				if config.NodePasscode != nil {
+					if perms.HasPasscode() {
+						result += "\nNode passcode set"
+					} else {
+						result += "\nNode passcode cleared (sensitive surfaces re-locked)"
+					}
+				}
+				// Guardrail: an enabled surface with no passcode fails closed. Surface
+				// that in the job result so an operator who enabled without a passcode
+				// understands why access is still denied.
+				if (perms.Console || perms.Desktop || perms.Files || perms.Shell) && !perms.HasPasscode() {
+					result += "\nNote: a sensitive surface is enabled but no passcode is set — access stays denied until a passcode is set"
+				}
 			}
 		}
+	}
+
+	if config.CobrowsePublicOnly != nil {
+		permissionsDir := h.PermissionsDir
+		if permissionsDir == "" {
+			permissionsDir = platform.ConfigDir()
+		}
+		result += applyCobrowsePublicOnly(permissionsDir, *config.CobrowsePublicOnly)
 	}
 
 	// Start services if autoStartServices is enabled
@@ -463,6 +651,20 @@ type CitadelManifest struct {
 	// citadel.yaml through, so an operator-set default_serve: true key would
 	// otherwise be silently dropped by the next APPLY_DEVICE_CONFIG.
 	DefaultServe bool `yaml:"default_serve,omitempty"`
+	// ModelStore / ModelStoreAllowForeignOwner mirror cmd/manifest.go
+	// CitadelManifest (aceteam-ai/citadel-cli#2203). Modeled here for the same
+	// #850 reason as PinnedServices: updateManifest round-trips the whole
+	// citadel.yaml through this struct, so an operator-set model_store would
+	// otherwise be silently dropped by the next APPLY_DEVICE_CONFIG.
+	ModelStore                  map[string]string `yaml:"model_store,omitempty"`
+	ModelStoreAllowForeignOwner []string          `yaml:"model_store_allow_foreign_owner,omitempty"`
+	// PinnedModels and AgentsProbeUser mirror cmd/manifest.go CitadelManifest
+	// (citadel #682 P5 and aceteam #8993). They were missing here, so every
+	// APPLY_DEVICE_CONFIG silently removed a node's pinned cache models and its
+	// explicit agents-probe user (citadel-cli#2232). APPLY_DEVICE_CONFIG only
+	// preserves them; DeviceConfig has no field that sets either.
+	PinnedModels    []string `yaml:"pinned_models,omitempty"`
+	AgentsProbeUser string   `yaml:"agents_probe_user,omitempty"`
 }
 
 // ManifestService represents a service entry in the manifest. DesiredStatus is
@@ -497,6 +699,10 @@ type ManifestService struct {
 	// so a field missing here is silently DROPPED on every APPLY_DEVICE_CONFIG --
 	// the policy would vanish on the next dashboard config save.
 	OllamaMaxLoadedModels *int `yaml:"ollama_max_loaded_models,omitempty"`
+	// OllamaKeepAlive/OllamaPreload mirror cmd/manifest.go (citadel-cli#1560);
+	// modeled here so updateManifest/APPLY_DEVICE_CONFIG round-trips keep them.
+	OllamaKeepAlive *string  `yaml:"ollama_keep_alive,omitempty"`
+	OllamaPreload   []string `yaml:"ollama_preload,omitempty"`
 	// Threads mirrors cmd/manifest.go Service.Threads: the aceteam-ai/citadel-cli#1269
 	// per-service CPU thread opt-in for the tei embedding service
 	// (CITADEL_TEI_NUM_THREADS). A *int so nil (unset) is distinguishable from an
@@ -505,6 +711,12 @@ type ManifestService struct {
 	// citadel.yaml through this struct, so a field missing here is silently
 	// DROPPED on every APPLY_DEVICE_CONFIG.
 	Threads *int `yaml:"threads,omitempty"`
+	// ExtraArgs mirrors cmd/manifest.go Service.ExtraArgs (aceteam-ai/citadel-cli#2200).
+	// It MUST be modeled here for the same #528/#850 reason as Bind/Threads
+	// above: updateManifest round-trips the whole citadel.yaml through this
+	// struct, so a field missing here is silently DROPPED on every
+	// APPLY_DEVICE_CONFIG.
+	ExtraArgs []string `yaml:"extra_args,omitempty"`
 }
 
 // ManifestConfig represents additional configuration in the manifest.
@@ -569,12 +781,10 @@ func (h *ConfigHandler) updateManifest(configDir string, config *DeviceConfig) e
 			continue // Skip unknown services
 		}
 
-		// Write service compose file (0600 to protect any sensitive env vars)
-		composeFile := filepath.Join(servicesDir, svcName+".yml")
-		if content, ok := services.ServiceMap[svcName]; ok {
-			if err := os.WriteFile(composeFile, []byte(content), 0600); err != nil {
-				return fmt.Errorf("failed to write compose file for %s: %w", svcName, err)
-			}
+		// Reuse the worker's host selection, known-file replacement and stamp
+		// repair. A config save must not reset a working CPU compose to GPU.
+		if err := h.materializeServiceCompose(configDir, svcName); err != nil {
+			return fmt.Errorf("failed to materialize compose for %s: %w", svcName, err)
 		}
 
 		if existing[svcName] {
@@ -609,9 +819,94 @@ func (h *ConfigHandler) updateManifest(configDir string, config *DeviceConfig) e
 	return nil
 }
 
+// applyDeviceConfigComposeEnv returns base with the node workspace exported as
+// CITADEL_WORKSPACE. The APPLY_DEVICE_CONFIG start path does not route through
+// ServiceHandler.composeEnv, so without this it would rely on each compose
+// file's default (or fail transcribe's :? guard). Split out so the environment
+// contract is unit-testable without a container runtime.
+func (h *ConfigHandler) applyDeviceConfigComposeEnv(base []string) []string {
+	env := append([]string(nil), base...)
+	if h.WorkspaceDir != "" {
+		// Append (exec.Cmd uses the last duplicate) so the resolved workspace
+		// overrides a stale inherited CITADEL_WORKSPACE.
+		env = append(env, "CITADEL_WORKSPACE="+h.WorkspaceDir)
+	}
+	return env
+}
+
+// deviceConfigServiceManifestEnv appends the manifest-derived per-service env
+// entries for the APPLY_DEVICE_CONFIG compose-up: the #1023 bind opt-in, the
+// #1269 tei image/threads entries, the #2200 validated extra_args and the
+// #2203 model_store mount. Best-effort: a refused extra_args/model_store list
+// degrades to its explicit empty entry and is logged, never fails the start.
+// Split out so this call site's env contract is unit-testable without a
+// container runtime (aceteam-ai/citadel-cli#2218).
+func deviceConfigServiceManifestEnv(env []string, manifestPath, svcName string) []string {
+	// Honor an operator's aceteam-ai/citadel-cli#1023 `bind:` opt-in here too
+	// (this APPLY_DEVICE_CONFIG compose-up does not route through
+	// ServiceHandler.serviceStart, the primary bind-injection site). Best-effort
+	// per-service: without it the compose ${CITADEL_<SVC>_BIND:-127.0.0.1}
+	// default keeps the engine loopback-only, so a bind unset / unreadable
+	// manifest simply falls through to loopback (aceteam-ai/citadel-cli#1060).
+	env = append(env, bindEnvForService(svcName, manifestServiceBindFromFile(manifestPath, svcName))...)
+	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag (so this onboarding
+	// compose-up picks the same CUDA image serviceStart would, no recreate
+	// flip-flop) + the manifest `threads:` CPU opt-in. No-op for non-tei.
+	env = append(env, teiComposeEnvEntries(svcName, manifestServiceThreadsFromFile(manifestPath, svcName))...)
+	// aceteam-ai/citadel-cli#2200: the manifest's validated llama-server
+	// extra_args (llamacpp/bonsai), or an explicit empty entry so an ambient
+	// value cannot reach the engine. A refused list degrades to the empty entry.
+	env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, svcName)
+	if eaErr != nil {
+		clilog.Writef("warning", "extra_args for %s ignored: %v", svcName, eaErr)
+	}
+	// aceteam-ai/citadel-cli#2203: the manifest's model_store mount (explicit
+	// empty entries otherwise). A refused store degrades to the default mount
+	// here; MODEL_CACHE_PULL refuses the same store.
+	env, msErr := modelStoreComposeEnvFromManifest(env, manifestPath, svcName)
+	if msErr != nil {
+		clilog.Writef("warning", "model_store for %s ignored: %v", svcName, msErr)
+	}
+	return env
+}
+
+// refuseEmptyWorkspaceForComposeUp is the aceteam-ai/citadel-cli#2067 guard
+// for the APPLY_DEVICE_CONFIG start path: an unresolved workspace fails the
+// start loudly instead of injecting no CITADEL_WORKSPACE and letting a
+// workspace-binding compose file (meeting's :- default) bind the home default
+// of whoever runs compose. Split out so the contract is unit-testable without
+// a container runtime.
+func (h *ConfigHandler) refuseEmptyWorkspaceForComposeUp(serviceName string) error {
+	if h.WorkspaceDir == "" {
+		return fmt.Errorf("cannot start %s: node workspace unresolved; refusing compose up -- a workspace bind would silently fall back to the compose file's default (#2067)", serviceName)
+	}
+	return nil
+}
+
 // startServices starts the configured services using docker compose.
 func (h *ConfigHandler) startServices(configDir string, serviceNames []string) error {
 	servicesDir := filepath.Join(configDir, "services")
+	// Reconcile existing embedded CPU/GPU files before any runtime probe or up.
+	// This also covers callers that did not just run updateManifest.
+	for _, name := range serviceNames {
+		if !serviceNamePattern.MatchString(name) {
+			continue
+		}
+		handler := NewServiceHandler(configDir)
+		handler.gpuCount = h.gpuCount
+		if reason := handler.cudaStartRefusal(name); reason != "" {
+			return fmt.Errorf("cannot start %s", reason)
+		}
+		if !services.HasCPUComposeVariant(name) {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(servicesDir, name+".yml")); err != nil {
+			continue
+		}
+		if err := h.materializeServiceCompose(configDir, name); err != nil {
+			return err
+		}
+	}
 
 	// Preflight (citadel #767): this is the FRESH-NODE FIRST START path
 	// (citadel init -> onboarding wizard -> autoStartServices), the exact
@@ -662,6 +957,12 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		// persisted model selection (#530) and any install-time config resolve;
 		// docker compose only auto-loads a file literally named ".env". Args carry
 		// no leading "compose": rt.ComposeCommand supplies the front-end prefix.
+		// aceteam-ai/citadel-cli#2067: refuse when the workspace cannot be
+		// resolved; this up must not inject no CITADEL_WORKSPACE and let a
+		// workspace-binding compose fall back to its :- home default.
+		if err := h.refuseEmptyWorkspaceForComposeUp(svcName); err != nil {
+			return err
+		}
 		composeArgs := []string{"-f", composeFile}
 		composeArgs = append(composeArgs, compose.EnvFileArgs(composeFile)...)
 		composeArgs = append(composeArgs, "up", "-d")
@@ -672,20 +973,14 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 
 		// Start from the process env and supply the citadel-owned host ports so
 		// compose files that defer their host publish to ${CITADEL_*_HOST_PORT}
-		// (llamacpp/vllm/extraction) resolve.
-		env := append(os.Environ(), services.HostPortEnv()...)
-		// Honor an operator's aceteam-ai/citadel-cli#1023 `bind:` opt-in here too
-		// (this APPLY_DEVICE_CONFIG compose-up does not route through
-		// ServiceHandler.serviceStart, the primary bind-injection site). Best-effort
-		// per-service: without it the compose ${CITADEL_<SVC>_BIND:-127.0.0.1}
-		// default keeps the engine loopback-only, so a bind unset / unreadable
-		// manifest simply falls through to loopback (aceteam-ai/citadel-cli#1060).
+		// (llamacpp/vllm/extraction) resolve. Also export the resolved workspace
+		// so the meeting/transcribe workspace bind never falls back to a compose
+		// default (#1783).
+		env := h.applyDeviceConfigComposeEnv(append(os.Environ(), services.HostPortEnv()...))
 		manifestPath := filepath.Join(configDir, "citadel.yaml")
-		env = append(env, bindEnvForService(svcName, manifestServiceBindFromFile(manifestPath, svcName))...)
-		// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag (so this onboarding
-		// compose-up picks the same CUDA image serviceStart would, no recreate
-		// flip-flop) + the manifest `threads:` CPU opt-in. No-op for non-tei.
-		env = append(env, teiComposeEnvEntries(svcName, manifestServiceThreadsFromFile(manifestPath, svcName))...)
+		// Bind, tei image/threads, extra_args and model_store entries from the
+		// manifest, each best-effort (see the function for the per-entry rules).
+		env = deviceConfigServiceManifestEnv(env, manifestPath, svcName)
 		// PUID/PGID = this node process's uid/gid, so the meeting media stack runs
 		// as the node owner and writes node-owned files into bind-mounted dirs
 		// (see composeEnv in service_handler.go). Guarded so a non-POSIX host never
@@ -711,6 +1006,10 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		if err != nil {
 			return fmt.Errorf("failed to start %s: %w\nOutput: %s", svcName, err, string(output))
 		}
+		// citadel-cli#1560: best-effort async ollama preload from the manifest.
+		if ka, models := ollamaKeepAlivePolicyFromFile(manifestPath, svcName); len(models) > 0 {
+			startOllamaPreload(svcName, ka, models, func(f string, a ...any) { clilog.Writef("info", f, a...) })
+		}
 	}
 
 	return nil
@@ -718,3 +1017,9 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 
 // Ensure ConfigHandler implements JobHandler
 var _ JobHandler = (*ConfigHandler)(nil)
+
+func (h *ConfigHandler) materializeServiceCompose(configDir, name string) error {
+	handler := NewServiceHandler(configDir)
+	handler.gpuCount = h.gpuCount
+	return handler.ensureEmbeddedComposeFile(name)
+}

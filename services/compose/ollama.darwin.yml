@@ -1,9 +1,8 @@
 # services/compose/ollama.darwin.yml
 #
-# macOS (Apple Silicon / Intel) CPU variant of services/compose/ollama.yml,
-# selected at build time by the `//go:build darwin` embed in
-# services/compose_variants_darwin.go (the linux/windows path embeds
-# ollama.yml, byte-identical to before). citadel-cli#1048.
+# Shared CPU variant of services/compose/ollama.yml. The historical .darwin
+# filename is retained for existing embeds. Darwin selects it at build time;
+# services.SelectComposeForHost also selects it on positively GPU-less Linux.
 #
 # WHY A SEPARATE FILE: Docker Desktop for macOS exposes NO GPU to Linux
 # containers (there is no nvidia device driver, and Metal is not passed through
@@ -15,21 +14,16 @@
 # The `docker.io/ollama/ollama` image is multi-arch (native linux/arm64), so it runs
 # natively on Apple Silicon rather than under emulation.
 #
-# Everything else is kept identical to ollama.yml so the two files differ ONLY
-# by the removed GPU reservation (pinned by TestDarwinComposeVariantsOnlyDropGPU
-# in services/darwin_variants_test.go). In particular the bind default stays
-# all-interfaces (${CITADEL_OLLAMA_BIND:-0.0.0.0}) for the same reason ollama.yml
-# documents: internal/apps/catalog.go points a catalog app's OLLAMA_BASE_URL at
-# host.docker.internal, which lands on the docker bridge gateway (also on macOS),
-# not 127.0.0.1, so a loopback-only default would break that consumer. An
-# operator can still tighten it with `bind: loopback` in citadel.yaml.
-
+# The service configuration matches ollama.yml except for the GPU reservation.
+# Both variants publish on loopback by default; the catalog web UI joins the
+# compose network. An explicit `bind: all` remains available.
+#
 services:
   ollama:
     image: docker.io/ollama/ollama:latest
     container_name: citadel-ollama
     ports:
-      - "${CITADEL_OLLAMA_BIND:-0.0.0.0}:11434:11434"
+      - "${CITADEL_OLLAMA_BIND:-127.0.0.1}:11434:11434"
     # OLLAMA_MAX_LOADED_MODELS (aceteam-ai/citadel-cli#1209): see ollama.yml for
     # the full explanation. The key-only form is normalized by Citadel to the
     # manifest value or explicit empty (Ollama's semantic automatic default),
@@ -38,6 +32,9 @@ services:
     # reservation (TestDarwinComposeVariantsOnlyDropGPU).
     environment:
       - OLLAMA_MAX_LOADED_MODELS
+      # citadel-cli#1560: manifest ollama_keep_alive (-1 or a duration); explicit
+      # empty when unset. See services/ollama_keepalive.go.
+      - OLLAMA_KEEP_ALIVE
     volumes:
       # Mount a user-accessible directory for Ollama models
       - ~/citadel-cache/ollama:/root/.ollama

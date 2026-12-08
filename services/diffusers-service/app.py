@@ -585,7 +585,7 @@ class GenerateVideoRequest(BaseModel):
     seed: int | None = None
 
 
-# Boot-time import self-test (found by GPU acceptance on node 1795: a missing C
+# Boot-time import self-test (found during GPU acceptance: a missing C
 # compiler made every pipeline import fail at request time, long after the image
 # built). Imports bitsandbytes and every pipeline class the catalog and the video
 # path use, in the background so /health still answers immediately, and reports
@@ -659,6 +659,7 @@ def health():
             "video": [{key: model[key] for key in residency_fields} for model in video["allowed_models"]],
         },
         "pipeline_cleanup": {"image": image["idle_evicting"], "video": video["idle_evicting"]},
+        "last_idle_cleanup": {"image": image["last_idle_cleanup"], "video": video["last_idle_cleanup"]},
         "host_rss_bytes": _host_rss_bytes(),
         "idle_unload_seconds": DIFFUSERS_IDLE_UNLOAD_SECONDS,
     }

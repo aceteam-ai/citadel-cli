@@ -3,10 +3,15 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"sync"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
+	"github.com/aceteam-ai/citadel-cli/internal/platformhttp"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
 )
 
@@ -14,6 +19,7 @@ import (
 // This is the secure alternative to direct Redis connections.
 // Supports consuming from multiple queues by round-robining across them.
 type APISource struct {
+	deliveryRefusals
 	client *redisapi.Client
 	config APISourceConfig
 
@@ -27,7 +33,9 @@ type APISource struct {
 	// wake, when set (via EnableWake), makes Next return immediately on a
 	// per-node Pub/Sub nudge delivered over the WebSocket, instead of waiting out
 	// the HTTP consume block (issue #7270). Nil for the normal poll-only path.
-	wake *wakePump
+	wake       *wakePump
+	deliveries map[*durableDelivery]struct{}
+	closed     bool
 }
 
 // apiWakeDrainBlockMs is the (short) block used for the wake-triggered drain in
@@ -48,6 +56,9 @@ const DefaultCPUQueue = "jobs:v1:cpu-general"
 
 // APISourceConfig holds configuration for APISource.
 type APISourceConfig struct {
+	// PinnedQueue, when set, is the only stream this source may ever consume.
+	// Used by control-only workers, including runtime resubscription paths.
+	PinnedQueue string
 	// BaseURL is the AceTeam API base URL (e.g., "https://aceteam.ai")
 	BaseURL string
 
@@ -71,10 +82,16 @@ type APISourceConfig struct {
 	MaxAttempts int
 
 	// DebugFunc is an optional callback for debug logging
-	DebugFunc func(format string, args ...any)
+	DebugFunc        func(format string, args ...any)
+	PlatformObserver platformhttp.Observer
 
 	// LogFn is an optional callback for logging (if nil, prints to stdout)
 	LogFn func(level, msg string)
+
+	// WebSocketProxy is threaded to the API client's WebSocket dial. nil (the
+	// default) keeps a direct dial; the HPC profile passes the environment
+	// proxy so a compute node behind HTTPS_PROXY can reach the platform.
+	WebSocketProxy func(*http.Request) (*url.URL, error)
 }
 
 // NewAPISource creates a new API-backed job source.
@@ -91,7 +108,9 @@ func NewAPISource(cfg APISourceConfig) *APISource {
 
 	// Resolve queue names: prefer QueueNames, fall back to QueueName
 	var queues []string
-	if len(cfg.QueueNames) > 0 {
+	if cfg.PinnedQueue != "" {
+		queues = []string{cfg.PinnedQueue}
+	} else if len(cfg.QueueNames) > 0 {
 		queues = cfg.QueueNames
 	} else if cfg.QueueName != "" {
 		queues = []string{cfg.QueueName}
@@ -136,13 +155,16 @@ func (s *APISource) Connect(ctx context.Context) error {
 	}
 
 	client := redisapi.NewClient(redisapi.ClientConfig{
-		BaseURL:   s.config.BaseURL,
-		Token:     s.config.Token,
-		DebugFunc: s.config.DebugFunc,
+		BaseURL:          s.config.BaseURL,
+		Token:            s.config.Token,
+		DebugFunc:        s.config.DebugFunc,
+		PlatformObserver: s.config.PlatformObserver,
+		WebSocketProxy:   s.config.WebSocketProxy,
 	})
 
 	// Verify connection before retaining the client.
 	if err := client.Ping(ctx); err != nil {
+		_ = client.Close()
 		return fmt.Errorf("failed to connect to Redis API: %w", err)
 	}
 	s.client = client
@@ -257,6 +279,10 @@ func (s *APISource) nextSingle(ctx context.Context, queue string, blockMs int) (
 		Count:    1,
 		BlockMs:  blockMs,
 	})
+	if errors.Is(err, redisapi.ErrDurableDelivery) {
+		s.record(s.log)
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to consume job from API: %w", err)
 	}
@@ -265,9 +291,12 @@ func (s *APISource) nextSingle(ctx context.Context, queue string, blockMs int) (
 		return nil, nil
 	}
 
-	job := s.convertJob(apiJob)
-	job.SourceQueue = queue
-	return job, nil
+	job, err := s.adoptDelivery(ctx, apiJob, queue)
+	if errors.Is(err, redisapi.ErrDurableDelivery) {
+		s.record(s.log)
+		return nil, nil
+	}
+	return job, err
 }
 
 // Block-timeout tuning for the multi-queue rotation. Deliberately fixed: there
@@ -368,6 +397,10 @@ func (s *APISource) nextMulti(ctx context.Context, queues []string, blockMs int)
 	succeeded := make(map[string]struct{}, len(queues))
 	var lastErr error
 	var lastQueue string
+	// rateLimited ends the cycle at the first 429: every remaining queue shares
+	// the same platform bucket, so polling them would only add load, and the
+	// error must reach the runner so it honors Retry-After (#1677).
+	rateLimited := false
 
 	// poll consumes one queue. Returns the job (nil when the queue is empty)
 	// and whether the caller should return it.
@@ -379,6 +412,12 @@ func (s *APISource) nextMulti(ctx context.Context, queues []string, blockMs int)
 			Count:    1,
 			BlockMs:  blockMs,
 		})
+		if errors.Is(err, redisapi.ErrDurableDelivery) {
+			s.record(s.log)
+			succeeded[queue] = struct{}{}
+			delete(failed, queue)
+			return nil, false
+		}
 		if err != nil {
 			// Skip this queue so one rejected queue can't block the others.
 			// We deliberately do NOT log per-queue here: a transient consume
@@ -390,6 +429,9 @@ func (s *APISource) nextMulti(ctx context.Context, queues []string, blockMs int)
 			}
 			lastErr = err
 			lastQueue = queue
+			if _, ok := redisapi.AsRateLimitError(err); ok {
+				rateLimited = true
+			}
 			return nil, false
 		}
 		succeeded[queue] = struct{}{}
@@ -397,12 +439,21 @@ func (s *APISource) nextMulti(ctx context.Context, queues []string, blockMs int)
 		if apiJob == nil {
 			return nil, false
 		}
-		job := s.convertJob(apiJob)
-		job.SourceQueue = queue
+		job, adoptErr := s.adoptDelivery(ctx, apiJob, queue)
+		if errors.Is(adoptErr, redisapi.ErrDurableDelivery) {
+			s.record(s.log)
+			return nil, false
+		}
+		if adoptErr != nil {
+			delete(succeeded, queue)
+			failed[queue] = struct{}{}
+			lastErr, lastQueue = adoptErr, queue
+			return nil, false
+		}
 		return job, true
 	}
 
-	for i := 0; i < len(rotating); i++ {
+	for i := 0; i < len(rotating) && !rateLimited; i++ {
 		// Per-node queue first, on every iteration.
 		for _, pq := range priority {
 			select {
@@ -413,6 +464,12 @@ func (s *APISource) nextMulti(ctx context.Context, queues []string, blockMs int)
 			if job, ok := poll(pq, priorityBlockMs); ok {
 				return job, nil
 			}
+			if rateLimited {
+				break
+			}
+		}
+		if rateLimited {
+			break
 		}
 
 		select {
@@ -426,6 +483,10 @@ func (s *APISource) nextMulti(ctx context.Context, queues []string, blockMs int)
 		if job, ok := poll(queue, rotatingBlockMs); ok {
 			return job, nil
 		}
+	}
+
+	if rateLimited {
+		return nil, fmt.Errorf("queue %s: %w", lastQueue, lastErr)
 	}
 
 	// Only propagate error (triggering backoff) if ALL queues failed.
@@ -463,6 +524,9 @@ func (s *APISource) convertJob(aj *redisapi.Job) *Job {
 
 // Ack acknowledges successful job completion.
 func (s *APISource) Ack(ctx context.Context, job *Job) error {
+	if job.delivery != nil {
+		return job.delivery().finish(ctx, nil, "")
+	}
 	s.client.SetJobStatus(ctx, job.ID, "completed", nil)
 	queue := job.SourceQueue
 	if queue == "" {
@@ -480,6 +544,14 @@ func (s *APISource) Ack(ctx context.Context, job *Job) error {
 // Nack indicates job failure.
 // For the API, this updates status but does NOT ACK - allowing retry.
 func (s *APISource) Nack(ctx context.Context, job *Job, err error) error {
+	if job.delivery != nil {
+		job.delivery().stop()
+		return nil
+	}
+	var unserved *InferenceUnservedError
+	if errors.As(err, &unserved) {
+		return s.client.SetJobStatus(ctx, job.ID, "retry", map[string]any{"reason": "engine_not_serving"})
+	}
 	s.client.SetJobStatus(ctx, job.ID, "failed", jobprivacy.FailureData(job.Type, job.Payload, err, nil))
 	// Don't ACK - let it retry
 	return nil
@@ -490,6 +562,10 @@ func (s *APISource) DeferHuddleTeardown(ctx context.Context, job *Job, err error
 }
 
 func (s *APISource) AckHuddleCoordinatorTerminal(ctx context.Context, job *Job) error {
+	if job.delivery != nil {
+		job.delivery().stop()
+		return redisapi.ErrDurableDelivery
+	}
 	queue := job.SourceQueue
 	if queue == "" {
 		if qs := s.snapshotQueues(); len(qs) > 0 {
@@ -502,6 +578,10 @@ func (s *APISource) AckHuddleCoordinatorTerminal(ctx context.Context, job *Job) 
 }
 
 func (s *APISource) DeferHuddleTerminalIntent(ctx context.Context, job *Job, err error) error {
+	if job.delivery != nil {
+		job.delivery().stop()
+		return redisapi.ErrDurableDelivery
+	}
 	if statusErr := s.client.SetJobStatus(ctx, job.ID, "retry", map[string]any{
 		"reason": "huddle_terminal_intent_pending",
 		"error":  err.Error(),
@@ -523,6 +603,18 @@ func (s *APISource) DeferHuddleTerminalIntent(ctx context.Context, job *Job, err
 // ACK the message so it is removed from the consumer group's PEL. Used for
 // failures that will never succeed on retry (e.g. an unsupported job type).
 func (s *APISource) Fail(ctx context.Context, job *Job, err error, data map[string]any) error {
+	if job.delivery != nil {
+		code, _ := data["reason"].(string)
+		if code == "" {
+			for _, key := range []string{"deadline_exceeded", "unsupported_job_type", "fine_tune_preemption_unconfirmed", "terminal_failure"} {
+				if present, _ := data[key].(bool); present {
+					code = key
+					break
+				}
+			}
+		}
+		return job.delivery().finish(ctx, err, code)
+	}
 	status := jobprivacy.FailureData(job.Type, job.Payload, err, data)
 	s.client.SetJobStatus(ctx, job.ID, "failed", status)
 	queue := job.SourceQueue
@@ -540,6 +632,16 @@ func (s *APISource) Fail(ctx context.Context, job *Job, err error, data map[stri
 
 // Close cleanly disconnects from the API.
 func (s *APISource) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	var deliveries []*durableDelivery
+	for d := range s.deliveries {
+		deliveries = append(deliveries, d)
+	}
+	s.mu.Unlock()
+	for _, d := range deliveries {
+		d.stop()
+	}
 	if s.client != nil {
 		return s.client.Close()
 	}
@@ -561,6 +663,20 @@ func (s *APISource) LastConsumeStatus() int {
 	return s.client.LastConsumeStatus()
 }
 
+// RateLimitWindow reports an open platform 429 window on the shared API client
+// (citadel-cli#1677); ok is false once any request has since succeeded.
+func (s *APISource) RateLimitWindow() (since time.Time, retryAfter time.Duration, ok bool) {
+	if s.client == nil {
+		return time.Time{}, 0, false
+	}
+	return s.client.RateLimitWindow()
+}
+
+// ConsumerGroup returns the consumer group the source consumes as.
+func (s *APISource) ConsumerGroup() string {
+	return s.config.ConsumerGroup
+}
+
 // QueueNames returns the list of queues being consumed.
 func (s *APISource) QueueNames() []string {
 	return s.snapshotQueues()
@@ -576,6 +692,9 @@ func (s *APISource) QueueNames() []string {
 // runtime (e.g. from the /agent/resubscribe control endpoint, issue #236)
 // concurrently with the run loop, which reads via snapshotQueues.
 func (s *APISource) AddQueue(queue string) {
+	if s.config.PinnedQueue != "" && queue != s.config.PinnedQueue {
+		return
+	}
 	if queue == "" {
 		return
 	}
@@ -591,6 +710,26 @@ func (s *APISource) AddQueue(queue string) {
 	s.log("info", "   - Added queue: %s", queue)
 }
 
+// RemoveQueue stops future polls on a shared queue without touching an
+// in-flight delivery. The consumer group remains for another serving node to
+// reclaim pending work.
+func (s *APISource) RemoveQueue(queue string) error {
+	if s.config.PinnedQueue != "" && queue == s.config.PinnedQueue {
+		return fmt.Errorf("cannot remove pinned control queue")
+	}
+	s.mu.Lock()
+	for i, q := range s.queueNames {
+		if q == queue {
+			s.queueNames = append(s.queueNames[:i], s.queueNames[i+1:]...)
+			s.mu.Unlock()
+			s.log("info", "   - Left queue: %s", queue)
+			return nil
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
+
 // IsJobCancelled checks whether a job has been cancelled by the producer.
 func (s *APISource) IsJobCancelled(ctx context.Context, jobID string) bool {
 	cancelled, err := s.client.IsJobCancelled(ctx, jobID)
@@ -604,3 +743,46 @@ func (s *APISource) IsJobCancelled(ctx context.Context, jobID string) bool {
 
 // Ensure APISource implements JobSource
 var _ JobSource = (*APISource)(nil)
+
+// adoptDelivery is the only execution-authority boundary. A v1 entry without
+// an original HTTP candidate is refused, never downgraded to legacy handling.
+func (s *APISource) adoptDelivery(ctx context.Context, apiJob *redisapi.Job, queue string) (*Job, error) {
+	job := s.convertJob(apiJob)
+	job.SourceQueue = queue
+	if !apiJob.HasDurableMetadata() {
+		return job, nil
+	}
+	claim := apiJob.ClaimedDelivery()
+	// Worker control needs restart persistence; huddle terminals are currently
+	// coordinator-owned and bypass StreamWriter. A meeting join must never be
+	// redelivered (#1505: no automatic rejoin), but v1 lapses and Nacks on
+	// shutdown and carries no delivery count the rejoin guard can read. None
+	// may silently use v1. SESSION_TRANSCRIPT_READ is excluded because v1
+	// commits the terminal result to the proxy before it is published, which
+	// would store the conversation page server-side; that job's answer must
+	// only ever travel as the ephemeral terminal event.
+	if claim == nil || job.Type == JobTypeWorkerControl || job.Type == JobTypeHuddleJoin || job.Type == JobTypeMeetingJoin || job.Type == JobTypeSessionTranscriptRead {
+		return nil, redisapi.ErrDurableDelivery
+	}
+	// Install source ownership BEFORE starting the loop, so Close cannot miss it.
+	// The first renewal is synchronous and still uses the consume context.
+	d := newDurableDelivery(s.client, claim)
+	d.onStop = func() { s.mu.Lock(); delete(s.deliveries, d); s.mu.Unlock() }
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		d.stop()
+		return nil, redisapi.ErrDurableDelivery
+	}
+	if s.deliveries == nil {
+		s.deliveries = make(map[*durableDelivery]struct{})
+	}
+	s.deliveries[d] = struct{}{}
+	s.mu.Unlock()
+	if err := d.renew(ctx); err != nil {
+		return nil, err
+	}
+	job.delivery = func() *durableDelivery { return d }
+	go d.keepAlive()
+	return job, nil
+}

@@ -31,6 +31,74 @@ So, when adding to this file:
 
 ## Project Overview
 
+`housekeeping.Plan` owns the pure, supplied-metadata dry-run policy receipt.
+`newHousekeepingCommand` exposes only the stdin-driven `housekeeping plan` leaf;
+`isHousekeepingPlanCommand` scopes its startup exemption after profile admission.
+It does not scan, inspect native handles/Git state, delete, install a timer or
+publish remote cleanup authority. See `docs/housekeeping-plan.md` for that boundary.
+`housekeeping.BeginCleanup` owns an unwired durable run journal, not native
+cleanup admission. Closing its process lock preserves unsettled receipts;
+only explicit handle-free settlement may clear a pending run. No caller or
+timer currently invokes it, and no cache/worktree deletion is enabled.
+
+`sessiontranscript.Reader` owns local, tail-first transcript paging for bound Claude Code
+and Codex lanes (`citadel sessions show`), and `sessiontranscript.OpenSession` owns which
+file may be opened: only the lane's observed session id selects it, and `allowedRel`
+is the path allowlist. The package has no logger and no network, `redact.Text` runs
+before any clip, and an unsupported harness version sets `degraded` without echoing it.
+Its fixtures are synthetic. See `docs/session-transcript-reader.md`.
+
+`status.collectCapacityMetrics` owns additive optional heartbeat placement
+signals and per-source unknown handling. `nativeCapacityProbes` owns the
+build-tagged OS readers; `TestCapacity*` exercises bounded procfs parsing and
+both heartbeat transports without native sampling. See
+`docs/heartbeat-capacity.md` for field semantics and platform limits.
+
+`localcobrowse.UploadSettings` owns local mode's upload opt-out: environment
+captured at owner construction, live bounded settings reads, and fail-closed
+permissions/parsing. `Service.CheckUploads` and `Service.UploadsAllowed` are the
+shared operation and dispatch gates for later upload slices. The reserved
+`local config uploads` command never enters harness-config code. This setting
+does not enable local staging, chooser interception or attachment by itself;
+see Q8 in `docs/local-cobrowse-upload-and-edit.md`.
+
+`mediainput.openWorkspaceInput` owns the inactive Linux workspace freezer's
+descriptor acquisition: it checks a no-follow leaf pin before any readable
+leaf open, and fails closed if the verified procfs FD route is unavailable.
+`workspace_linux_test.go` covers ordering, replacement, refusal and cleanup
+using owned fixtures, not real devices. This does not settle owner/hard-link
+policy or authorize live media acquisition; see `docs/media-input-freezer.md`.
+
+`coordinatorfetch.Get` owns the shared fixed-route, bounded HTTPS transfer used
+by FILE_FETCH and the inactive media inbox freezer. Caller packages retain
+permission, exact-size/hash and publication policy; the client grants none.
+`mediainput.Freezer` adds live media-input checks and conditional Files checks
+for mixed snapshots, without registering a task or reserving the future C5
+holder admission. See `docs/media-input-freezer.md` for the activation gates.
+
+`service.RematerializeManagedUnits` owns the bounded base-file refresh and
+reload request, not worker restart or failed-unit counter recovery.
+`cmd.reclaimEnrollmentNodesWith` owns current-grant selection and skips reclaim
+on force-new enrollment; a saved node ID does not confer predecessor deletion
+authority. See `docs/enrollment-service-recovery.md` for #1356's repair reach,
+start-limit behavior, source references and remaining migration/acceptance gates.
+
+`worker.registrationRefusals` owns non-executable evidence for withheld job
+types; it follows the same live permission callbacks and static registration
+inputs as `CreateLegacyHandlersWithOpts`. `Runner.unavailableJobRefusal` prefers
+that evidence, then the fallback gate catalog, then a known-but-unregistered
+refusal. Only types absent from `allKnownJobTypes` receive an update-node hint.
+`LegacyHandlerAdapter.Execute` rechecks the live gate and returns the shared
+typed refusal so a revocation after selection is terminal on its first attempt.
+The refusal inventory never advertises or executes a job. Focused coverage is
+in `internal/worker/job_refusal_test.go`.
+
+`cmd.checkCaptureScope` owns which memory scope the SessionEnd transcript-capture hook may write
+(#1916): an explicit one, with `global` needing `--allow-global-capture`; `cmd.wireCaptureHook` installs
+the hook only for `citadel memory install --capture-scope` (otherwise it removes an older unscoped hook),
+and `runMemoryCapture` and `memory.CaptureNote` both refuse an empty scope, since the server would
+default it to `global`. Tests: `cmd/memory_test.go`, `internal/memory/capture_test.go`.
+
 `workflow.LoadLLMPolicy` owns machine-local LLM endpoint grants and fail-closed
 loading; `LLMPolicy.resolveURL` owns exact endpoint and every-answer address
 validation separately from the HTTP node. Both worker entrypoints load once via
@@ -38,6 +106,35 @@ validation separately from the HTTP node. Both worker entrypoints load once via
 public endpoints and only the exact built-in Ollama endpoint; other private
 targets require grants, and hard-denied ranges cannot be granted. See
 `docs/workflow-llm-policy.md` for operator configuration and transport limits.
+
+`lanesession.Bridge` owns the platform side of an ACP lane (`citadel lane acp-run
+--session`): it is the supervisor's `WorkSource` and `EventSink`, with every
+platform write on one background goroutine behind bounded queues. The only
+credential it can use is the one `lanesession.CredentialProvider` returns for
+the lane's own session name; `lanesession.CheckCredential` runs before anything
+else, the production provider is `NotProvisioned` until the sealed lane store
+exists, and `TestPackageCannotReachAnyOtherCredential` and
+`TestLaneACPRunSourceNamesNoOtherCredential` pin that no device token or API key
+is reachable. `lanesession.Client` calls the session tools as MCP tools and asks
+the platform not to drain the inbox onto results. `acpsession.OpenDir` owns the
+working-directory check and `Dir.Recheck` re-verifies it before each child start.
+See `docs/lane-run.md` (platform mode).
+
+`reconstruct.Runner` is the trusted-operator engine, not a registered dispatched
+job. `publishDirectory` owns its create-only Linux bundle rename; unsupported
+publication primitives fail closed. The remaining workspace, SPZ, container
+custody and signed-event boundaries for #1381 are tracked in
+`docs/reconstruct-splat-job.md`; helper source or historical GPU acceptance
+does not prove those boundaries. `publish_linux_test.go` pins late collisions
+and competing publishers with synthetic fake executors.
+
+`acpsession.New` owns which harness may run as an ACP session: a seat-authenticated
+registry entry with an ACP declaration, started with only `Entry.ACPLaunchArgs` and
+`Identity.Env`. `acpsession.Supervisor.Run` owns the pull loop, restart backoff, stop
+sequence and permission decisions; `acpclient.Client` owns the line and message caps and
+refuses hostile input without stopping. `lane run` still refuses seat entries; only the
+hidden `lane acp-run` command runs one. The quota signal is the `BlockClassifier` hook
+and has no default. See `docs/lane-run.md`; tests use a re-exec fake server.
 
 `jobs.FileFetchHandler` owns large-document staging policy. Its endpoint prefix
 is pinned by `FileFetchEndpointPath`; `worker.CreateLegacyHandlersWithOpts`
@@ -51,6 +148,576 @@ the node never needs the HMAC secret. Publication is FD-based and create-only;
 the platform supplies a unique staging destination and receives that exact
 relative path in the receipt. See `docs/file-fetch.md` for
 the contract.
+
+`platform.containerRunner` (citadel-cli#1760) is the browserRunner that runs each node co-browse session in its own browser-runtime container. `selectingRunner.useContainer` is the one per-launch decision, made by `launch` before it lays out the session dir (`LaunchOptions.UseContainer`): only the node-wide manager, only while `containerRunner.healthy` holds (engine reachable, pinned image present or pulled, contract label AND the `browserruntime.ImageLabelSandbox` marker that #1788 must set, since the contract-1 image runs Chromium with `--no-sandbox`), otherwise the host runner, logged once per reason. The argv is only `browserruntime.RunSpec.Args` (name, owner label, pull policy, userns, cache env and the read-only staging bind are RunSpec fields); engine calls go through the `ContainerEngine` seam wired in `cmd.configureBrowserRuntime`, with output capped by `cappedBuffer`. Only `<session>/profile` (`containerProfileSubdir`) is mounted writable: the pidfile, `.citadel-profile` marker and `.citadel-stage` stay outside it, staging is bound read-only at `StageMountPath`, and `cobrowseProc.browserFilePath` fails closed for anything else. `Launch` owns the fresh per-session network, `checkIsolation`, and `cleanupFailedLaunch` (known id, else the deterministic name after a label check); `verifyCDPIdentity` compares the in-container and published-port browser ids; `containerIdentity` gives a Windows host (no uid) the image user. `ownerFor` (base dir, registry dir, uid) stamps the owner label, and `sweepContainers` removes only containers and networks matching owner, `purpose=cobrowse`, the name `aceteam-brc-<id>` and `sessionIDPattern`, skipping the rest. `adoptContainer` owns re-adoption (id, StartedAt, labels incl. owner, network, ports, CDP id); `recoverContainer` leaves a record on `errCDPCheck` or `errRecordNotOurs` (which includes an owner or purpose label mismatch, so another worker's container is never removed) and expires and discards one that fails verification; `discardContainer` removes a container only when `ownsLabels` (runtime, session, owner, purpose) holds and a network only when `networkOwned` finds the same labels on the network itself. `ShutdownSessions` retains container sessions like scoped ones. `browserruntime.PinnedImage` is empty until a release pins an image, which keeps host runners in charge. The slot count is `BrowserSlots` in device config via `platform.SetBrowserSlots`; `CITADEL_COBROWSE_MAX_SESSIONS` still wins. Tests: `internal/platform/cobrowse_container_test.go`.
+
+The renderer sandbox in the browser-runtime container (citadel-cli#1788) has three owners and is opt-in per run. `browserruntime.RunSpec.Args` requires `SeccompProfile` (emits `--security-opt seccomp=<file>`) and passes `-e MEETING_REQUIRE_SANDBOX=1`; without that env the image behaves as it always did (`--no-sandbox`, no check), which keeps the catalog meeting module, which pulls `:latest` under the engine's default seccomp, unaffected. The profile is `browserruntime.SeccompProfileJSON` (Docker's default plus one unconditional allow of clone/unshare/chroot for Chromium's user-namespace sandbox, no capabilities, no `--privileged`), pinned by `SeccompProfileSHA256` and `TestSeccompProfilePinned`, written into the session dir by `WriteSeccompProfile` from `containerRunner.Launch`. Accepted risk: that rule lets every process in the container create user and network namespaces, the nf_tables/netlink CVE class Docker's default withholds; it is still better than `--no-sandbox`, and a `socket()` argument filter refusing netlink-netfilter is an optional follow-up. A host that forbids unprivileged user namespaces cannot run it and the session is refused. `sandbox_check.inspect_tree` (stdlib, `/proc`) is the proof, and it deliberately does not trust `Seccomp: 2` (the engine profile puts every container process in mode 2): every renderer must have a different user namespace and strictly more `Seccomp_filters` than the browser, a missing field fails, no process may carry `--no-sandbox` (cmdline is whitespace-tokenized because Chromium retitles processes), and no renderer is not a pass. `wait_for_sandbox` retries only "not there yet" verdicts and returns at once when the browser exits. `meetingd.start_session` runs it when `REQUIRE_SANDBOX` and tears the session down with `sandbox_unverified`; `defaultStartBrowser` trusts a 201 only when the reply says `sandboxed:true` and `browser=chromium`, with a POST timeout above meetingd's verify window. `meetingd.py --sandbox-selfcheck` implies require. The image label is `ARG SANDBOX_VERIFIED` (default empty, so nodes refuse the image); a build step may pass `1` only after the self-check exits 0 under the pinned profile, and that workflow step is not wired yet, so `PinnedImage` stays empty. `RunSpec.Browser` is a closed set (`browserruntime.browsers`, only `chromium`), stamped as `LabelBrowser` and `MEETING_BROWSER`; meetingd reports `browser` and `sandboxed` in session status. CloakBrowser is deferred: its binary license forbids redistributing it in a published image.
+
+Container image platform checks (citadel-cli#1889) use the engine's JSON `info`
+platform, including Docker Desktop's VM platform, and local image OS/architecture/
+variant metadata. Informational discovery never pulls: an absent image is unknown.
+The node-wide per-launch selection and explicit container launch may resolve and
+pull an absent digest-pinned image before selecting it; an index must have a matching immutable
+child, which is used for both inspection and the run contract. A single manifest
+must pass the local image-config check after pulling. Contract and sandbox labels
+remain mandatory. Tests in `cobrowse_container_platform_test.go` execute a fake
+`ContainerEngine` process, not a real engine or registry.
+
+The explicit `citadel appliance apply` command (citadel-cli#1890) reuses
+`writeSetupPosture`, with the closed `appliance` audit source, and the existing
+atomic config/update owners. It saves `browser_appliance`, `browser_slots` and
+optional `browser_window_size` in device config, without changing default
+permissions or restarting a worker. `configureBrowserRuntime` reads those
+settings even before enrollment. `doctor_cobrowse.go` owns injected, read-only
+readiness checks; browser/Xvfb absence is fatal for an applied appliance or
+retained co-browse-only posture. Damaged/unreadable device configuration fails
+readiness. Apply refuses node-directory overrides and POSIX elevation/foreign
+ownership before creating locks or writing configuration.
+Unknown namespace policy and missing fonts warn, not claim sandbox proof.
+See `docs/browser-appliance.md`; tests use temporary config and fake probes.
+
+`platform.browserRunner` owns the per-OS half of a co-browse session:
+discovery, launch, owner-lifetime binding and the orphan sweep. The Linux
+`xvfbRunner` is the historical managed-Xvfb path, and its argument list is pinned
+by `TestBuildChromeArgs_LinuxArgsUnchanged`. `windowsHeadlessRunner` launches
+Chrome or Edge headless inside a kill-on-close Job Object, and
+`discoverWindowsBrowser` owns the search order. On Windows the sweep never kills
+by PID: it removes only dirs whose owner PID plus creation time no longer
+match. The session base dir there requires an owner-only, protected DACL
+(`validateCobrowseBaseDirPerms`), and a launch refuses without one. The
+windows-latest CI job runs the real-browser tests against both browsers.
+`darwinHeadlessRunner` (`cobrowse_runner_darwin.go`, citadel-cli#1635) is the
+macOS runner: local mode uses it, and it is the node-wide manager's host
+fallback behind `selectingRunner`, whose container selection it does not touch.
+`discoverMacBrowser` (`cobrowse_macos_logic.go`) owns the search order (Chrome,
+Edge, Chromium, Canary under `/Applications` then `~/Applications`, then PATH,
+or `CITADEL_COBROWSE_BROWSER`) and lists what it searched on failure. macOS has
+no job object or parent-death signal, so `startHeadless` starts a citadel-owned
+placeholder as the leader of a process group and joins the browser to it
+(`Pgid`). `groupGuard.teardown` is the only signaller: SIGTERM, a grace wait,
+SIGKILL of the group, then the placeholder is reaped last, under one mutex, and
+never signals again, so a group id is never signalled after it could be reused
+(Stop and the exit waiter both call it). The placeholder polls the owner and
+exits with it. A crashed owner's browser lives until the next sweep:
+`sweepMacSessions` removes only dirs whose owner PID plus start time
+(`processStartToken`, sysctl `kern.proc.pid`) no longer match, and
+`killVerifiedBrowserGroup` kills a group only when the recorded PID's command
+line (`ps`) names that session's exact `--user-data-dir` and the PID is in the
+recorded group (the pidfile's third slot holds the leader); nothing is killed
+by bare PID. A browser it cannot verify or kill keeps its dir and pidfile for a
+later retry, and `killOrphanSessionProcs` returns that error so the
+persistent-profile cleanup never reports "cleaned". On darwin the shared
+`reapProfileUsers` reads `ps` (`listMacReapProcs`) instead of /proc, so a
+surviving helper fails persistence and cleanup.
+`validatePrivateSessionDir` refuses a non-0700, foreign-owned or symlinked
+session dir before launch; the default base is `~/Library/Caches/Citadel`
+(`macDefaultBaseDir`), and with no home dir the launch is refused rather than
+falling back to a shared temp parent. `--use-mock-keychain` (`mockKeychain`)
+keeps a hidden browser off the Keychain prompt: during a session the decrypted
+working copy uses Chromium's mock key (the Linux basic-password-store posture),
+while the at-rest sealed profile is unchanged. The
+decision logic is untagged and tested on Linux (`cobrowse_macos_logic_test.go`);
+the real-browser macOS acceptance is manual until CI has a macOS job.
+
+Browser account sign-in and sync are disabled per launch with
+`--allow-browser-signin=false` and `--disable-sync` in `buildChromeArgs` and
+the browser-runtime image's `meetingd.build_chrome_args` (#1799). The refusal
+is command-line scoped, not a machine policy or registry change; restored
+profile sign-in preferences cannot override it. Website cookies/SSO remain
+separate. This also affects host and container meeting bots; seeded notetaker
+profiles require authorized MEETING_JOIN acceptance before rollout. Existing
+account material is not erased or revoked (follow-ups #1803 and #1804).
+Node session status classifies known Chrome/Edge sign-in pages as
+`interstitial: chrome_signin`, blanking titles and retaining only scheme/host.
+Tracked target lists redact every entry, including the quarantined last page,
+without making it active or bypassing the page fence. Account-page text is not
+read: both the connected frame URL and the execution-context protocol are gated.
+The backend formatter must preserve that field and never infer website auth
+for browser-internal URLs. The opt-in Linux and Windows
+`RealBrowserSigninDisabledAfterProfileRestore` tests inspect effective sign-in
+prefs through CDP and use a synthetic website redirect, never Google SSO.
+
+`cobrowseSession.runAction` owns one scripted co-browse action (click, type, key,
+scroll): one WebSocket for all its CDP calls, bounded by
+`platform.CobrowseActionDeadline`, which must stay below the platform's 15s job
+wait with `cobrowseReportReserve` added. Untracked sessions discover the page
+once; tracked (local mode) sessions dial the page `pinAction` pinned, and the
+page-list reads left are target syncs that apply the page policy
+(`pageActive`): before the before-probe and before every read-back, so no script
+runs in a page that is refused or no longer active, and a URL is only reported or
+cached after policy. Refusals (`ErrHandedOff`, `ErrNotStarted`,
+`ErrTargetChanged`, `ErrPageRefused`) and failures that changed nothing return
+the original error unchanged. Otherwise a deadline or failure after the action
+may have acted returns `*ActionIncompleteError` with `ActionEffects` (scrolled
+with offset, focused, clicked, typed length only; `Dispatched` only means input
+may have been sent), and nothing is retried. A click that timed out between press
+and release gets a best-effort release on the pinned page. On the job path the
+error is returned as an error (platform tools treat any non-error result as
+success); only a payload `report_partial: true` gets the structured `done:false`
+result. Local mode returns the same details as a tool error. An approved commit
+that was dispatched and then failed resolves as `unconfirmed`, not failed.
+`TestCobrowseRealBrowserActionLatency` pins the budgets.
+`CobrowseSessionManager.WithPageSignals` owns `page_text` and `password_field` on
+the start and single-session status results (aceteam#13773): an isolated-world
+read with the live driver fence re-checked after every await, node-wide sessions
+only (which have no page policy, so `pageActiveErr` is a no-op there), omitted on
+handoff or any failure, and never logged or put in the registry record.
+`TypeWith` and `KeyWith` (#1730) own the targeted replace and key modifiers, each still one
+`runAction`: resolve the selector (or the focused field) to an element and bind to it, select the whole
+content (refused unless the selection spans it), then insert (or a real Backspace for an empty clear, read
+back as empty), with `midActionFence` between steps. The last awaited call before the destructive event is
+`verifyBound`: same document (`loaderId`), same element still focused and, with clear, the selection still
+spanning the content; only the insert round trip follows. After the insert the page confirms it holds
+exactly the typed text (a boolean only), on every clear path, or `Cleared` stays false. A change after the page was touched is an incomplete action
+(not a refusal) carrying what happened. Only an input, textarea or the contenteditable host itself is a
+target, never under designMode; page-returned refusal strings are mapped to a fixed set. `CheckKeyChord` owns
+the modifier allowlist and decides which chords are refused (clipboard and editing chords are not allowed);
+`parseKeyAction` and `KeyWith` both call it before any dispatch. Other refusals (empty text without `clear`, selector over `MaxCobrowseSelectorLen`,
+modifiers outside 0..15, a selector that matches nothing or is not editable) send nothing.
+`ActionEffects.Cleared` is confirmed; `ClearedUnconfirmed` means the destructive event was sent without
+confirmation. Status `input_edit` (`InputEditV1`, non-tracking sessions only, like `FileUploadPageFence`)
+is the marker a caller checks first. Local mode does not pass the new fields.
+`TestCobrowseRealBrowserTypeEdit` pins it on Linux and Windows.
+
+`containersession.Runner` owns a declared session that runs as one container plus an
+engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
+`aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is
+not the name-derived one) are the only record: `Runner.Observe` recovers state from the engine,
+with no store. `Runner.Wake` decides the argv (`buildRunArgs`: cap-drop, no-new-privileges,
+preflighted cpu/memory/pids, the node's own binary bind-mounted read-only, `--restart no`, `--mount`
+never `-v`, one bind of a host-built `Runner.ViewDir` at `/run/session`); `Runner.Sleep` records the
+operator's durable sleep intent, stops, re-seals and removes the container but keeps the volume.
+Wake, sleep and `Runner.ResealOnce` serialize on one flock in the host run dir (never mounted), and
+a failed wake removes only the container id its own `run` returned. Credentials never
+reach the volume: `SealedFileStore` keeps one bundle per session, sealed under
+`nodevault.OpenKeyCompartment` (a node key file, so wake is unattended and the master PIN stays
+human-only); `Materialize` writes them only under a run dir `Runner.RunDir` has proven tmpfs. That tmpfs tree is
+bound over the whole harness config dir, and `declaredsession.HarnessConfigFor` pins which subpaths
+(transcripts, memory) are bound from the volume on top, so a rename-based writer's temp file stays
+on tmpfs. `ResealBundle` captures a rotated token before `Wipe`; the worker re-seals awake sessions
+on a poll (`ResealOnce`) so a reboot does not lose a rotation; a failed re-seal keeps the secrets
+for a retry. `nodevault.KeyCompartment` is deliberately not a `Session`, so it cannot satisfy an
+at-rest passphrase-floor consumer. `containersession.Decide` is the boot wake rule (`cmd.reconcileContainerSessions`, run by
+the single-instance worker): a stopped container exiting non-zero is woken, exit 0 stays down
+(`declaredsession.RunContainerHolder` exits non-zero whenever signalled, so a reboot-killed
+session never looks like a clean exit), and no container with a volume is a deliberate sleep.
+`LaunchCommand` decides resume inside the container from the transcript on the volume.
+`declaredsession.DialContainerHolder` owns host-side attach verification (the engine proves the
+incarnation and that the socket peer is the container's PID 1; the host holder's PID checks do not
+apply across the PID namespace). Known limit: on a kernel-TUN `citadel up` node the default bridge
+may NAT container traffic out as the host's mesh address, which `requireVPNOrAuth` admits; no
+dedicated network is created yet. And
+`Manager` refuses container declarations with `ErrContainerSession`.
+
+`InspectTarget` owns the browser-created isolated world used for the complete
+target probe and form snapshot. The session caches only its latest target,
+frame and loader context, invalidates a lost context without retrying the read,
+and checks the live driver after every awaited call. `FormSnapshotScript` binds each File entry's
+field name, native file name, size, type and lastModified; it normalizes the
+browser's synthetic empty-file timestamp, refuses unreadable or excessive
+metadata, and never reads bytes or paths. The local commit card copies bounded
+metadata for display using text only, removes format/control characters and
+preserves the filename's final extension; an extension too long to display is
+unverifiable. `Classify` trusts only the probe's native-control chooser signal
+for a non-actionable file input or associated label. Other labels are described
+by the native control they activate, not the label's text; an uninspectable
+associated custom control is refused. Interactive descendants stay their own
+targets; actionable chooser controls retain commit checks. Agent views omit file
+metadata while the human drives, without altering the human's card. It does not attach a file
+or authorize staging; those remain separate upload slices. The rule version and
+`TestRealBrowserCommitActionsFileSnapshots` pin this approval behavior.
+
+`platform.StageFile` and `platform.SetFileInput` own file upload for remotely
+dispatched sessions (#1721, node side of aceteam#13831). Staged files live in a
+`cobrowseStagingDirName` dir inside the session's own working dir, so every
+teardown, failed launch and orphan sweep removes it; teardown also removes it
+before a persistent profile is sealed. `ValidateStagedName` owns the single
+base-name rule and `resolveStagedFile` owns the proof that a path handed to the
+browser is a regular file directly inside that dir; the size and count caps are
+`MaxCobrowseStagedFileBytes` and `MaxCobrowseStagedFiles`. `set_file_input` is an
+ordinary `runAction` action. `cobrowseSession.watchChooserOnce` keeps one extra
+CDP connection that intercepts file choosers and `handleChooserEvent` owns the
+pending-chooser state reported in status; it never fills anything. The stage
+bytes ride in the `jobprivacy.BytesKey` payload field, which is dropped from
+every retained copy. `CobrowseSessionHandler.filesAllowed` gates `stage_file` and
+`set_file_input` on the live Files permission (same source as FILE_WRITE_BYTES,
+read per job) and refuses with `jobs.ErrFilesDisabled`; no passcode; a handler with no permission source denies.
+Teardown closes staging (`closeStaging`, under `stageMu`) before removing it and
+refuses to seal a persistent profile if removal fails; `cobrowseprofile` also
+never archives or restores `.citadel-stage`. A `backend_node_id` is accepted only
+for the chooser the page opened. `set_file_input` requires `expected_url`:
+the fence uses no page script: `checkFrameURL` takes the target frame's
+browser-side URL from `Page.getFrameTree` (url plus urlFragment), the target
+is resolved in an isolated world of that frame (`Page.createIsolatedWorld`),
+and `setFilesIfPageIs` re-reads the frame URL, re-checks the driver, then
+dispatches on that isolated object; any mismatch is `ErrTargetChanged`,
+returned unchanged; status
+reports `file_upload_page_fence: expected_url_v1`. The worker acks a `stage_file` entry with
+`AckStagedFileJob` (XACK then XDEL, no payload decoding); other actions use the
+plain ack (API mode has no equivalent yet). Page-tracking (local) sessions get
+none of this.
+`TestCobrowseRealBrowserFileUpload` and `TestWindowsRealBrowserFileUpload` are
+the real-browser acceptance.
+
+`platform.CobrowseSessionManager.HumanAttachStagedFile` owns the human's answer
+to a pending file chooser (#1723): a `file_attach` stream input
+(`cobrowsestream.InputTypeFileAttach`), not a job action, MCP tool or HTTP route,
+so `fileAttachManagerSession` in `cobrowsestream/adapter.go` is its only caller
+(`TestOnlyTheStreamAdapterCallsHumanAttach`; `TestNoLocalMCPToolCanAttachAsHuman`
+and `TestCobrowseSession_NoActionReachesHumanFileAttach` pin the agent side).
+`fileFill`/`fillFileInput` is the one dispatch path both it and `set_file_input`
+use (isolated world, `checkFileInput`, `setFilesIfPageIs`, `redactPath`); the two
+differ only in their fences. The agent's "refused while a human drives" becomes
+`humanAttachFence` (requesting viewer connection still open, the captured
+chooser still pending by pointer, then `humanControlFence`: viewer attached and
+`explicitHandoff`), run after the lookups and again after the final frame read,
+immediately before `DOM.setFileInputFiles`. A frame mismatch also drops that
+stale chooser. And `expected_url` becomes the chooser binding:
+the node id must be the pending chooser's, the chooser must still be the pending
+one, and the frame URL `watchChooserOnce` read from `Page.getFrameTree` when the
+chooser opened (`FileChooserPending.FrameURL`) must still be the frame's URL at
+dispatch, since only a main-frame navigation clears a chooser. The node manager
+has no per-session action lock: agent actions and the human attach are kept apart
+only by the `explicitHandoff` flag, each checking it right before dispatch with
+no lock held across the CDP call, so a handoff or resume landing in that gap can
+let both dispatch (the gap every agent action already has; `attachMu` only
+serializes human attaches). Files is read live (`SetFilesAllowed`, wired from `nodeFilesEnabled` in
+`startCobrowseStreamServer`, nil denies) on the offer, up front and again before
+dispatch. `HumanFileAttachSupported` is false for a page-tracking manager, so
+local mode never gets the `file_chooser` frame or handles the input. The audit is
+a `[cobrowse] audit file_attach actor=human` log line (name, size, sha256), like
+`stage_file` and `set_file_input`; the target-event sink is local-mode only.
+Errors reach the viewer only as the fixed codes `AttachFailureReason` returns.
+
+`localcobrowse.Service` owns local mode's co-browse rules (aceteam#13503): the
+per-domain write grant (default deny, see the next paragraph), the abuse limits, the
+idle lifetime and `local_cobrowse_wait`. `localcobrowse.NewURLPolicy` owns the
+navigation address filter, and its host parsing matches a browser's.
+`localcobrowse.EgressGuard` is the local-mode browser's `--proxy-server`
+(`platform.LaunchOptions`). It resolves and dials each destination itself and
+refuses non-public addresses, so the policy also covers redirects,
+subresources and DNS rebinding. Budgets are owner-wide and count reads, and
+only the human can hand control back (`ErrOnlyUserHandsBack`). Grants
+come only from the human-side methods (Approve, Deny, Revoke), which no MCP
+tool reaches. `citadel local mcp` (`newLocalOnlyBridge`) never reads a key or
+token. An unserved method or tool gets -32601 rather than the backend
+fallthrough, and `isLocalModeCommand` skips the root pre-run's CA trust and
+update check. `localcobrowse.AcquireOwner` enforces one co-browse owner per OS
+user. `TestLocalMCPStdioMakesNoOutboundCalls` pins the no-egress contract.
+
+The guard itself is `browserurl.EgressGuard` (the `localcobrowse` names are
+aliases), so remote sessions can use it too (citadel-cli#1867 C4b).
+`CobrowseSessionManager.egressRequiredNow` decides, at every session start,
+whether a node-wide session runs behind its own per-session guard. It reads
+`Permissions.CobrowsePublicOnly` through the source `cmd` installs
+(`platform.SetNodeCobrowseEgressSource`, `cmd.cobrowsePublicOnlyIn`). Absent or
+false keeps the old behavior; an unparseable permissions file counts as on.
+`startEgressForLaunch` refuses the start when the guard cannot listen. A guarded
+session runs on the host browser, never in the container (the container's
+network cannot reach the loopback guard) and never in a detached scope.
+`guardProc` closes the guard whenever the browser stops, and `watchGuard` stops
+the session if the guard's server exits on its own (`EgressGuard.Failed`).
+Before the session is usable, `verifyEgressRoute` opens the guard's random
+`.invalid` canary URL through CDP and refuses the session unless the guard saw
+it (a managed proxy policy would otherwise route around it). Nothing loads
+before that check: a guarded browser launches on about:blank, a restored
+profile's saved tabs are removed first (`clearSessionRestore`), and
+`startSession` sends the start URL once afterwards (`egressFirstNavigate`).
+Besides `BlockedAddr`, the guard refuses this machine's own addresses and
+on-link networks (`ownNet`, refreshed every 30s, fail-closed with no list):
+`browserurl.DefaultInterfacePrefixes` owns that list, the interface masks plus
+the directly connected (no-gateway) routes read by the per-OS
+`osOnLinkRoutes` (procfs, GetIpForwardTable2, the route sysctl), so a /128
+DHCPv6 or /32 address still covers its LAN, and the /64 around each global
+IPv6 address is added (`ipv6Slash64s`, for an off-link prefix); a failed route
+read falls back to the masks. Linux reads only the main routing table. Hairpin
+NAT through the router's public IPv4 stays a known gap. A
+proxied browser also gets `--disable-extensions`, `--disable-quic` and BOTH
+WebRTC policy spellings: Chrome 156 ignores `--force-webrtc-ip-handling-policy`
+and honors only `--webrtc-ip-handling-policy`. An unguarded session on a
+manager that reads the setting is stopped at its next action or by
+`sweepUnguarded` (every 30s) once public-only turns on. `startEgressSweep`
+runs after an unguarded launch, a re-adoption and `SetEgressRequired`, and
+`StopAll`/`ShutdownSessions` end it; `stopUnguarded` never overwrites the end
+reason of a session something else already stopped. Such sessions are
+stopped before a self-restart and on shutdown, and `verifyAdoptable` never
+re-adopts one: the browser still points at the old guard port. The legacy
+single-browser `CobrowseManager` has no guard, so `refuseLegacyWhenPublicOnly`
+refuses every legacy action on such a node, and stops a legacy browser
+that was already running when the setting turned on. The APPLY_DEVICE_CONFIG
+permissions block and every local writer (`citadel permission`, `citadel
+passcode`, master-PIN migration, the Control Center) load strictly. The
+Control Center saves a toggle by name (`toggleNodePermission`, its
+`SaveToggle` callback), and `savePermissionsChecked` keeps the on-disk
+`CobrowsePublicOnly`, so a modal opened earlier cannot turn it off. Nothing
+rewrites a damaged permissions file from defaults, and the direct-Redis config
+consumer and
+subscriber carry the worker's `PermissionsDir`. Status reports
+`egress: public_only`. Refusals are logged as scheme plus host
+(`egressAudit`). APPLY_DEVICE_CONFIG `cobrowsePublicOnly` may only turn it on
+(`jobs.applyCobrowsePublicOnly`); `citadel permission cobrowse-public-only`
+turns it off locally. `TestEgress*` in `internal/platform` and the
+`RealBrowserEgressGuard` tests for Linux and Windows pin it. #1858 is the
+separate document-level host policy that sits above this address floor.
+
+`platform.targetSet` owns a session's open pages (S15, aceteam#13503): popups
+and new tabs. It is local mode only: a manager opts in with
+`EnableTargetTracking`; the node-wide manager does not, and its status, actions
+and stream are unchanged. `reconcileTargets` is the pure rule: a page becomes
+active only when the browser reports (`Target.getTargets` openerId; `/json` has
+no opener) that the active page opened it, a page opened by a background tab
+stays listed until the user picks it, and a closing page returns to the most
+recent opener. Pages keep first-seen order, never the browser's list order.
+`targetSet.sync` judges each new or navigated page after the fact: the page
+opens, then is closed if it fails the policy (local mode passes
+`Service.TargetPolicy`, the navigation address filter; an unconfigured set uses
+the http(s) scheme rule), audited as `target_closed` (actor citadel). The egress
+guard is what stops its network traffic, not the close. It bounds pages at
+`MaxCobrowseTargets`, tolerates a flood through `cdpdiscovery.ListBounded`, and
+never closes the last page. `pin` fixes the page an action works on: every CDP
+command of one action goes to that page, `verify` refuses input if it stopped
+being active, and `ExpectTarget` lets `Service` pin the page its gates checked.
+The viewer protocol is shared with the future cloud viewer:
+`cobrowsestream.TargetSession` (offered only for a tracking manager), a
+`targets` TEXT frame, and `target_switch` / `target_close` input that need live
+control and are audited. `TestRealBrowserPopupSignIn` is the real-browser
+acceptance (windows-latest).
+
+Local-mode write consent is per registrable domain, not per session
+(aceteam#13687 D1-D5, citadel-cli#1636). `localcobrowse.RegistrableDomain` owns
+the scope (public suffix list); `Service.grantEvalLocked` owns a grant's state
+and the identity-bearing caps (a session a human drove is capped by
+`IdentityGrantDuration` and `IdentityIdleTimeout`, checked at use time, so a
+later handoff shortens an earlier grant). `localcobrowse.Classify` owns the
+commit heuristic over the target `platform.CobrowseSessionManager.InspectTarget`
+reads in the page; anything unresolved is a commit. A commit never rides a
+grant: `Service.authorizeCommit` records a pending request (the action
+reference and fingerprint only, never typed text), and only the human methods
+`ApproveCommit`/`DenyCommit` (viewer routes, no MCP tool) answer it.
+`ApproveCommit` executes on approve (D5): under the session write lock it
+re-probes the target, requires the fingerprint to equal the approved one, then
+runs the action and shows the outcome; a changed page runs nothing. `fingerprint`
+binds the approval to the action: the complete page, link and form URLs
+(query and fragment included, hashed privately, never shown) and a SHA-256 of the
+full form content computed in the page; content too large to hash is `Oversized`,
+a commit no approval can redeem. Every write is serialized per session (`wmu`)
+and re-probed before dispatch. `TestNoLocalMCPToolCanApprove`,
+`TestCommitAlwaysAsksDespiteGrantAndDenyBlocks` and
+`TestRealBrowserCommitActions` (windows-latest) pin it. It is a label and
+structure heuristic, not an effect-level guard; see `commit.go` for its limits.
+
+`localviewer.Server` owns the local-mode loopback viewer. `guard` checks Host
+and Origin. The only cross-site request it admits is the top-level navigation
+to `/open`. `handleOpen` is the only place a cookie and bearer are issued, in
+exchange for a single-use code, and it rotates both. The bearer appears only in
+the `/open` page, which keeps it in sessionStorage. Every data request and the
+WebSocket need it as well as the cookie: browsers send the cookie to any
+127.0.0.1 port. Codes reach the user's browser only through an owner-only
+one-time launch file (`writeLaunchFile`), never on a command line.
+`cobrowsestream.NewStreamHandler` mounts the screencast behind these checks.
+`TestGuardsReturn403`, `TestCookieOnlyFromSingleUseCode` and
+`TestOpenKeepsTheCodeOffTheCommandLine` pin the boundary.
+
+`cmd.runLocalSetup` owns the first-run setup page (`citadel local setup`, and a
+Windows double-click: `cmd.runRootCitadel` calls `launchedFromExplorer`, which is
+`platform.ConsoleProcessCount` == 1; `runBareCitadel` stays enrollment-only). It
+is a `localviewer.Server` with `Config.Setup` set, so it keeps the same guard,
+cookie, bearer and single-use `/open` code, but in its own `SetupDirName` private
+dir so it never replaces a running owner's token file. Connect is
+`cmd.setupConnect` over `mergeHarnessConfig`; the click consents only to adding
+the entry (a different existing `citadel` entry is declined and left to
+`local config --write`), and the request must name the file the page showed.
+Sessions come from the owner through the token-authenticated `/api/summary`.
+`TestSetupRoutesAreGuarded` pins the boundary. Muse has no confirmed local
+config file, so it is not a harness; the page offers the generic entry.
+"Connect this PC to AceTeam" (#1867 C2) is `cmd.setupEnroller` over
+`enrollDevice`: one enrollment at a time, options resolved at click time (the
+node config dir, not the page's private dir), and only display fields plus
+fixed copy per `enrollFailure` (`setupEnrollCopy`) reach the page; it is the
+page's only outbound call. `setupApprovalLink` refuses an approval link off
+the auth service's host, or carrying a different code, and opens only the bare
+URL, so the user code is never on a command line. `checkSetupNodeDir` refuses
+a node config dir outside the user's own folder, and on Windows an existing
+`%ProgramData%\Citadel` that is not administrator-only
+(`network.CheckMachineConfigDirTrusted`), because another local user could
+create it and redirect the device key; `guardEnrollDeps` repeats the check
+before the save and the connect. The setup process skips
+private CA trust (local-mode pre-run), so a private-CA control plane cannot be
+enrolled from the page.
+
+The co-browse-only posture of a setup-page PC (#1867 C5) is
+`cmd.writeSetupPosture`, run by `setupEnroller` only after a successful
+enrollment (and by the page's Retry): every surface off, services/SSH/provision
+off, `cobrowse_public_only` on, the `setup_posture` marker, a passcode hash kept,
+a damaged file refused, then `meeting_enabled: false` (the meeting browser has
+no egress guard). Co-browse has no key of its own. `DefaultPermissions` and
+other enrollment paths are unchanged. `config.SetupPostureActive` owns reading
+the marker (a damaged file counts when the key is in it). While it is set,
+`jobs.applySetupPostureFilter` drops every remote APPLY_DEVICE_CONFIG request
+that turns something on (Console/Desktop/Files/Shell, meeting, egress relay,
+default-serve, VNC, services) and every passcode push, reporting each in the
+job result; turning things off still applies. The worker runs only
+`worker.setupPostureAllowedJobTypes` there (co-browse sessions, the filtered
+config job, self-update, worker restart, and the Shell/Files jobs that recheck
+their own human-granted permission); every other type, including one added
+later, is refused terminally (`ReasonSetupPosture`) through the source cmd
+installs with `worker.SetSetupPostureSource` (`setupPostureCache` stats the file
+per job). `TestSetupPostureClassifiesEveryJobType` fails until a new job type is
+classified. `cmd.sshDeployAllowedIn` also refuses SSH key deployment (the
+control listener's `/ssh/authorized-keys` and every
+`syncAuthorizedKeysIfAllowed` sync) while the marker is set, even with SSH on.
+A failed posture save runs `setupPostureQuarantine` (autostart off,
+worker stopped) and offers Retry. The marker stays after Disconnect;
+`citadel permission setup-posture disable` (`clearSetupPosture`) removes it.
+The Control Center's `savePermissionsChecked` and `toggleNodePermission` keep
+the marker and the public-only guard from disk. `cmd.setNodeSurface` is the one writer for
+the human Files/Shell grant (setup page, viewer, `citadel permission
+files|shell`): strict load, never a rewrite from defaults, one `[permission]
+audit` log line per change. Both pages serve it at `/api/node-permissions`
+(`localviewer.NodePermissionHooks`, behind the guard, cookie and bearer); Shell
+on needs `confirm_shell` and still fails closed without a passcode.
+`TestNodePermissionGrantHasNoMCPPath` pins which files may call the grant, and
+`TestEnrolledBridgeCannotGrantOnAPosturePC` drives the enrolled bridge's backend
+fallthrough into the refusal. `cmd.disconnectThisPC` (page and `citadel local
+disconnect`) stops the per-user worker, removes autostart, runs
+`logoutThisNode`, then `removeDeviceCredentialsIn(deviceConfigDirs())` (through
+the enrollment rollback helper, never `clearSavedConfig`, in the node and the
+legacy invoker config dir), so a later worker has no device token to take API
+jobs with; a failed stop or autostart removal skips the logout
+and the credential removal. Local-mode state is never touched.
+`cmd.startSetupWorker` starts the worker only after this page connected the PC,
+the registration still exists and the marker and public-only guard still hold,
+and drops the page's own network connection first so one node key has one
+endpoint; a Disconnect that logged out returns the page to idle.
+
+`nodevault.Vault.UnlockAtRest` owns #820: every consumer that encrypts data
+at rest unlocks through it, and it refuses a secret below
+`nodevault.AtRestThresholdBits` (never below the 60-bit default, whatever
+`policy.yaml` says; a non-finite value is the floor, since NaN compares false) before the KDF and without lockout accounting. The access
+gate (`Unlock`, `VerifyPIN`) still accepts a short PIN.
+`cobrowseprofile.OpenHandle` uses it, so on an enrolled node a persistent
+profile needs the master PIN to be a passphrase. `cobrowseprofile` also holds
+an OS lock (`lockFile`, never unlinked) beside each sealed blob, so two
+processes cannot open one profile. Local mode's saved logins
+(aceteam#13503 S7) use `cobrowseprofile.Store` rooted at `cmd.localStateDir`:
+its own per-user vault, never the node master-PIN vault. A
+`local_cobrowse_start` with a profile creates a locked session with no browser
+under an id from `platform.NewCobrowseSessionID`. `localcobrowse.Service.unlock`
+starts it with `StartSessionWithID` once the human unlocks it in the viewer,
+or chooses a throwaway. The passphrase reaches only the viewer's unlock and
+setup routes and the store. `platform.closeBrowserGracefully` sends CDP
+`Browser.close` before killing a persistent session's browser, within one
+`gracefulCloseWait` budget, so cookies are flushed before `Persist` seals them.
+`localCobrowseRuntime.close` is idempotent and every caller waits for the first
+teardown, and both MCP entry points that host local co-browse install
+`handleLocalCobrowseSignals`, so a signal during the stdin-EOF close cannot exit
+mid-seal. Passphrases are used as typed on both surfaces (no trimming). A persistent
+session's working dir carries a `.citadel-profile` marker (identity plus owner)
+written before any plaintext; `platform.CleanOrphanedProfileSessions` removes
+an interrupted session's decrypted copy whose owner is gone and reports any it
+cannot, including any dir whose marker is present but unreadable or damaged, and `citadel local passphrase forget` refuses unless that comes back
+clean. A persistent session's teardown returns a working-dir removal failure. `TestRealBrowserPersistentProfileRoundTrip`
+is the real-browser acceptance (Windows Chrome and Edge, Linux Chrome).
+
+`botprofile.Open` owns the unattended bot-profile store (#1761, epic #1757 C3):
+`<node config dir>/bot-profiles/`, sealed through `cobrowseprofile.OpenSealedHandle`
+(same archive, lock and atomic write; only the `Sealer` key source differs). The
+key is `deriveKey` over the node share (`loadOrCreateNodeShare`, a refuse-never-repair
+0600 file in a 0700 dir) and an AceTeam share from a `ShareProvider`; the sealer
+binds org id, identity id and the Chromium major (`ErrNewerChromium`) inside the
+AEAD. `botprofile.DenyPath` owns the denial and decides by identity (`os.SameFile`
+against the config dirs, case-insensitive name), so it holds for a store that does
+not exist yet; every `os.Root` handler (FILE_FETCH, template inputs, mediainput,
+memorygit) and every walker calls it. A share this process did not create is never
+adopted (`ErrNodeShareContested`). Recovery is deleting `bot-profiles/`, which
+crypto-shreds every bot profile.
+The A0 payload key for the AceTeam share is not named yet: when it is, add it to
+`jobprivacy` redaction. `internal/botprofile` tests pin the construction.
+
+`lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
+task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
+nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
+per-toolchain parser and target rule by the row's id, and `checkScoreInputs` refuses a
+profile that is not offline. `gate_ok` is `EvaluateGate` over the patch recomputed by
+`workspace.diff`, with the adapter's `lockFiles` added as protected paths, and it is decided
+before any candidate test starts. `scorer.setup` builds the environment from the base checkout
+before any patch exists, `restoreLocks` puts base lock files back before every command, and
+`overlay` writes the key tests through `os.Root` after the candidate's own tests have run.
+`testRun.passed` counts only an explicit pass record. `ScanHarnessLog` owns contamination,
+which excludes a run from `resolved` but not from the record. Tests: `score_*_test.go` (a real
+Go toolchain on synthetic repos, a stand-in `uv` for Python) and `adapter_test.go` (parsers
+pinned to captured output). See `docs/lane-score.md`.
+
+`localaudit.Log` owns the local co-browse audit chain under
+`<local state dir>/cobrowse-audit`, an owner-only dir with one JSONL file per UTC
+month. `cmd.localStateDir` owns where local mode keeps its owner lock, audit
+log and viewer token: the invoking user's config dir, never the
+machine-convergent node config dir, which on an enrolled machine belongs to
+the node's account (#1592). Each record's hash is over its RFC 8785 form (`aep.CanonicalizeJCS`).
+`anchor.json` holds the head and what retention removed, so `Verify` catches a
+missing tail or an unretained missing head. `Open` quarantines a torn final line,
+and a failed prune is not fatal. Only the co-browse owner writes, so each chain
+has one writer. A write gets a pending record before it runs
+(`Config.BeforeAction`); if that write fails the action is refused and
+co-browse turns off. The human's Stop and Take control bypass that precheck.
+URLs are kept as origin plus a path hash (`RedactURL`), and error text is
+sanitized. `TestLocalAuditRecordsEveryCallWithoutSecrets` greps the log for a
+sentinel.
+
+`cmd.harnesses` owns each agent app's MCP config location and entry shape for
+`citadel local config`. Change them there, not in
+`docs/local-browse-quickstart.md`. Locations that could not be confirmed from
+the harness's own docs, such as Claude Desktop on Linux, carry an `unverified`
+note that the command prints. `mergeHarnessConfig` parses TOML and merges JSON
+without loss. A re-run with the same entry is a no-op. It writes through
+symlinks and keeps a timestamped backup. `runLocalDoctor` owns the
+first-run checks, and the windows CI job runs the built binary's
+`citadel local doctor`.
+
+`harnessregistry.Parse` owns the harness registry (#2204): the embedded
+`registry.json` decodes strictly (size cap first, unknown, alternate-case and
+repeated fields, trailing data, closed enums, duplicate ids and aliases refused)
+and `Registry.Lookup` resolves an id or an old alias. The data carries no command,
+but two kinds of name in it still become argv and environment once a runner
+renders them, so both are closed: `allowedFlags` is the only flag table (a flag
+switch and the config_dir env switch carry no value), and `allowedEnv` (`envallow.go`) is the per-harness,
+per-class allowlist of env names, so a proxy, CA bundle, git, editor, shell hook,
+Electron or command-interpreter variable is refused by construction. The fixed
+argv prefix comes from the `transportArgs` code table keyed by the entry's
+`headless` id. `Entry.validate` decides when an entry may be `supported` (fully
+bound, no VERIFY; config dir, autoupdate, project-config and instruction switches
+and the trace header bound, or the closed literal `not_applicable` where there is
+nothing to turn off (only at those three positions, on any entry); never the responses wire); no entry ships supported until a
+gateway run is observed. Anything unconfirmed is
+the literal VERIFY, which `Entry.VerifyPaths` reports. `registry.schema.json` is
+a shape check, not a mirror: `Parse` owns cross-entry and cross-field rules, and
+a test runs each bad-document case through both wherever the schema can express
+it. `cmd.newHarnessListCommand` is `citadel harness list`; it writes nothing and
+execs only a version query, though the root pre-run still happens.
+`agentsprobe.OptionsForUID` decides its privilege rule (root resolves the node
+owner and drops to it, and runs nothing when that fails),
+`agentsprobe.ProbeBinary` is the hardened `--version` exec it shares with the
+vendor probe (on Unix it searches absolute PATH entries only, on Windows `exec.LookPath` as before; root with no drop resolves the
+path once, refuses a file or parent that is not root-owned or is writable by
+others, and execs exactly that resolved path), and `harnessregistry.List` strips control
+characters from probed text. `TestEmbeddedRegistryHasNoPrivateDetails` guards the
+public file.
+
+`Entry.validateAuthAndACP` owns how a harness authenticates and whether it serves
+ACP (#2255). `auth` is a closed enum, absent meaning `gateway` (`Entry.AuthMode`),
+so every older entry is unchanged. `seat` means the harness uses its own
+signed-in seat: the entry then has wire `none` (only a seat entry may), gateway
+status `unsupported`, no gateway or model binding and no config-dir env switch
+(the seat lives in that directory), so it can never be gateway `supported` and the
+supported rule never applies to it. `lanerun.ParseProfiles` and
+`lanerun.CheckRenderable` refuse it with `seat_auth_unsupported` before any
+credential is rendered: a lane run starts the harness in a fresh home, which would
+be a signed-out harness, and driving a seat is #2265's job. `acp` declares stdio
+ACP support by naming a closed launch id; the argv is only the
+`acpLaunchArgs` code table (`Entry.ACPLaunchArgs`), and `session_transport: acp`
+and `acp.support: yes` must agree. `TestRegistry*` in `seat_acp_test.go` and
+`TestLaneSeat*` in `internal/lanerun/seat_test.go` pin it; `docs/lane-run.md`
+records what was observed of the real CLI.
 
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
@@ -132,10 +799,24 @@ The release script handles:
 2. Running `go test ./...` and `go vet ./...`
 3. Cross-platform builds (linux/darwin/windows, amd64/arm64)
 4. **Generating `checksums.txt`** (sha256sum of all archives — required by auto-updater)
-5. Creating annotated git tag and pushing
-6. Creating GitHub Release with all binaries + checksums attached
+5. **Signing it as `checksums.txt.sig`** with the offline release key (`CITADEL_RELEASE_SIGNING_KEY`); the manifest covers archives and optional Windows setup executables
+6. Creating annotated git tag and pushing
+7. Creating GitHub Release with all binaries + checksums + signature attached
 
 **Why this matters:** The `citadel update` auto-updater downloads `checksums.txt` to verify binary integrity. If checksums are missing, nodes see `checksum fetch failed with status: 404 Not Found` and can't update.
+
+**Signed releases (aceteam#12089).** `update.Client.DownloadAndVerify`, the one
+download path behind auto-update, `citadel update install` and AGENT_UPDATE,
+refuses a release unless `checksums.txt.sig` verifies against the compiled key
+set in `internal/releasesig` and the signed entries all name assets of the
+requested tag. A release without the signature can never be installed by a
+verifying binary. Releases created since immutable releases were enabled
+(2026-11-09) cannot gain or lose assets, so the signature cannot be added
+later, and nobody can delete it to block updates; v2.212.0 and earlier are
+still mutable. So `hook_preflight` fails the release before tagging when the
+key is unusable, and `hook_pre_publish` refuses to publish without a verifying
+signature. The root `release.sh` is retired (it cannot sign) and only exits 1.
+Format, transition and key rotation: [docs/release-signing.md](docs/release-signing.md).
 
 ### Testing
 ```bash
@@ -154,20 +835,21 @@ go test -v ./cmd -run TestReadManifest
 
 ### Windows E2E Test
 ```bash
+# Set WIN_HOST, WIN_USER and WIN_PASSWORD for your Windows test machine first.
 # Full E2E test (clean → install → init → verify) on a Windows machine via WinRM
-./scripts/windows-e2e-test.sh --host 192.168.2.207 --user aceteam --password 'P@ssword' --authkey tskey-auth-xxx
+./scripts/windows-e2e-test.sh --host "$WIN_HOST" --user "$WIN_USER" --password "$WIN_PASSWORD" --authkey tskey-auth-xxx
 
 # Run a single phase
-./scripts/windows-e2e-test.sh verify --host 192.168.2.207 --user aceteam --password 'P@ssword'
+./scripts/windows-e2e-test.sh verify --host "$WIN_HOST" --user "$WIN_USER" --password "$WIN_PASSWORD"
 
 # Skip clean phase (test on already-dirty machine)
-./scripts/windows-e2e-test.sh --skip-clean --host 192.168.2.207 ...
+./scripts/windows-e2e-test.sh --skip-clean --host "$WIN_HOST" ...
 
 # Install a specific version
-./scripts/windows-e2e-test.sh --version v2.3.0 --host 192.168.2.207 ...
+./scripts/windows-e2e-test.sh --version v2.3.0 --host "$WIN_HOST" ...
 
 # Dry run (show commands without executing)
-./scripts/windows-e2e-test.sh --dry-run --host 192.168.2.207 ...
+./scripts/windows-e2e-test.sh --dry-run --host "$WIN_HOST" ...
 ```
 
 Requires `pywinrm` (`pip install pywinrm`) and WinRM enabled on the target machine. See `scripts/windows-e2e-test.sh` header for WinRM setup instructions.
@@ -341,6 +1023,14 @@ authority for the live handler set after platform, configuration, and permission
 gates. `cmd/work.go` publishes that set as `capabilities.job_types` through the
 status collector; do not infer handler availability from a version threshold.
 
+`cmd.resolveWorkerQueues` and `cmd.resolveDirectRedisQueuesForRole` own the
+control-only worker policy. `config.ResolveWorkerRole` defaults legacy nodes
+to full; control sources pin their sole per-node stream before connecting,
+including later resubscribe paths. `controlWorkerIdentity` refuses missing
+identity instead of allowing an empty queue list to activate shared defaults.
+Role edits require restart. See `docs/control-worker-role.md` for configured
+versus active reporting and the fake-broker/native-acceptance boundary.
+
 **Node Installer**: `install.sh` is a standalone script served at `get.aceteam.ai/citadel` that provisions a fresh Ubuntu machine end-to-end (NVIDIA drivers, Docker, citadel binary, systemd service, vLLM pre-pull). `uninstall.sh` reverses it. The Packer template (`packer/`) bakes the same stack into a qcow2 VM image for Proxmox-based fleet deployment.
 
 ### Key Packages
@@ -441,7 +1131,7 @@ type to `"Tailscale"` AND a static adapter GUID, and Wintun keys on the GUID —
 so citadel collided with an installed Tailscale (`0x800700B7`, "file already
 exists") regardless of the interface name. `internal/network/tun_windows.go`
 overrides both (its init runs after tstun's). The GUID is fixed so restarts
-re-attach instead of leaking adapters. Verified on DESKTOP-6UKHJAN with
+re-attach instead of leaking adapters. Verified on a Windows test machine with
 Tailscale running and undisturbed — but note that test (`--check`) installs no
 routes, so it proves only that the **adapter** no longer collides. Both
 products want to route `100.64.0.0/10`; route-level coexistence is untested.
@@ -529,6 +1219,199 @@ not appear in diagnostics. `tests/test_hosted_turn_token.py` and
 `internal/jobs/instance_message_handler_test.go` pin this contract.
 
 ### Worker Mode (Redis Streams) - High-Performance Private Cloud
+
+`worker.TmuxSessionHandler` owns `TMUX_SESSION`. Like `LANE_OPERATION`, it
+runs only from this node's exact per-node stream with a matching payload node
+id, checked before the shell gate. `ensure`/`create` (and any other action)
+then pass `jobs.ShellGateReason` with the shared passcode throttle; `list` and
+`has` need only the stream and the live Shell permission. It is advertised only
+while Shell is on, is wired in `buildNodeJobHandlers`, and is not on the
+diagnostic Nexus path or the setup-posture allowlist. `jobs.TmuxSessionHandler`
+still owns name and lease validation.
+
+`worker.LaneOperationHandler` serves aceteam's `lane_capture` and `lane_send`
+(`LANE_OPERATION`, #1659). It accepts only this node's exact per-node stream and
+payload node id. Those checks run before the SHELL_COMMAND shell gate and shared
+passcode throttle, so a misrouted job never counts as a wrong passcode. It is
+advertised only while tmux accepts `-N`, the gates are wired and shell is on.
+`laneop.Service.Send` owns once-per-offer submission. The `laneop.Ledger` record
+is written before any paste, and a redelivered offer replays it without calling
+tmux. The message reaches tmux only on stdin, through a bracketed paste. Enter
+is pressed only when `laneop.ReadScreen` shows an empty, framed input box before
+the paste and exactly the message after it. Unrecognized screens refuse.
+A send refusal is a successful result with `status: rejected`, because the
+server reads send status only from an end event. `jobprivacy.Retained` drops
+the message and the bind ticket from every retained rendering. The recognizer
+fixtures are synthetic, so acceptance against a live harness happens after
+merge. `laneop.AttestedPlatform` decides whether the node advertises
+LANE_OPERATION at all (Linux only); capture and send also require the
+node-attested tmux server and harness identity, which
+`laneop.NewBoundProcessRechecker` re-reads before capture and around every
+send mutation.
+
+`laneop.Service.sendRefusal` owns which bound harness a send may reach (#2323): the kind comes from
+`Service.HarnessKind` (`laneop.NewHarnessKindResolver`, the node's own process table, never the payload), and
+only `sendableHarnesses` kinds proceed. Qwen and opencode refuse `harness_send_unsupported` and a process the node cannot
+positively identify refuses `harness_unverified`. The first check runs after the pane and identity checks and
+before preflight and the ledger `Reserve`, so it writes no record; the recheck before the paste is recorded.
+Capture is unaffected. `kindResolver` keeps a record per process incarnation (executable and script inode,
+persisted next to the ledger) and re-pins the installs on a miss, so a harness that updates itself keeps
+sending. See `docs/lane-binding.md`.
+
+Local lane binding (#2191): `laneop.ServeBindTickets` owns the private
+same-user socket, `newBindProver` (via `NewBindProver`) owns the process, pane
+and label proof, and `laneop.BindTickets.Consume` owns single use plus the
+consume-time recheck. The peer pidfd (`peerHold`) is the only thing tying a
+process ID to the connection, so a kernel without it refuses; do not add a
+fallback. Verify (`worker.LaneOperationHandler`) is exempt from the passcode but
+follows the live shell permission, before and after the ticket is consumed. The
+real-path tests in `internal/laneop/bind_real_linux_test.go` fail rather than
+skip when `CI` is set. The label is only as trustworthy as the pane root's
+environment, so same-user processes are outside the threat model; see
+`docs/lane-binding.md`. Whether anything writes `mcp:lane:binding` is decided
+by the platform side, not by this repo.
+
+`laneop.harnessExecutables` owns which harnesses a lane binding can name (Codex,
+Claude Code, Qwen Code, #2309, and opencode) and the executable names pinned for each;
+`supportedHarness` gates `VerifyBinding` and `BindTickets.Issue`, and
+`pinnedTargets` builds the pins for `NewBindProver` and `NewHarnessVerifier`.
+Qwen Code is `qwen` (its pinned executable is the registry binary,
+`TestHarnessKindsMatchRegistry`) and goes through the same pinned-inode check as
+the others; the bound-process recheck is harness-agnostic. The platform's lane
+vocabulary does not name `qwen` or `opencode` yet. opencode is `opencode` (registry
+binary, `TestOpencodeExecutableMatchesRegistry`), as either the native executable or a
+node launcher script, both through the same pinned-inode check, and is not in
+`sendableHarnesses`. `ReadScreen` has no live Qwen or opencode fixtures:
+only that unrecognized screens refuse and type nothing is pinned, and send
+acceptance against a live Qwen Code is pending; see `docs/lane-binding.md`.
+
+`laneinventory.piThread` owns which pi session a lane is bound to: only a full
+lowercase UUID given as the separate argument after `--session` or `--session-id`,
+and nothing for `--fork`, `--continue`, `--resume`, `--no-session`, `--session-dir`,
+`--agent-dir`, an id prefix, a path or a custom id. `sessiontranscript.piCandidates`
+finds the file by exact name (`<timestamp>_<id>.jsonl`) under the one allowed
+sessions directory, in bounded name listings, and `piAdapter` maps schema version 3.
+pi sets its own process title, which on Linux under Node can leave
+`/proc/<pid>/cmdline` as just `pi`, so a live pi lane may have a harness and no
+session; `laneop.harnessExecutables` does not list pi, so a remote
+`SESSION_TRANSCRIPT_READ` cannot bind a pi lane yet. Source verification and
+these limits: `docs/pi-session-store.md`. Nothing here was verified against a
+live pi run.
+
+`worker.SessionTranscriptReadHandler` owns `SESSION_TRANSCRIPT_READ`: a bounded
+page of a bound lane's Claude Code, Codex, Qwen Code, opencode or pi conversation (`sessiontranscript.qwenAdapter`, `sessiontranscript.opencodeAdapter`, `sessiontranscript.piAdapter`, `docs/session-transcript-reader.md`). It takes the same exact
+per-node stream, payload node id, live shell permission with passcode and
+`laneop.Service.VerifyBound` fence (before and after the read) as `LANE_OPERATION`
+capture. The harness and session id come from `cmd.newTranscriptResolver`'s
+observation of the pane, so a payload key naming a path or session is refused.
+The answer is only the terminal event: it is never retained or logged, and the
+request's cursor and passcode are dropped from retained copies. Acknowledgment
+deletes the request entry in direct Redis (the `acknowledgeFileFetch` script);
+API mode can only acknowledge through the proxy. `laneinventory` adds a bounded
+`transcript` summary per lane through `Deps.Transcript`. See
+`docs/session-transcript-reader.md`. Tests: `internal/worker/session_transcript_read*_test.go`,
+`internal/laneinventory/transcript_test.go`.
+
+`sessiontranscript.OpenOpencode` owns the opencode reader's one allowed path (`allowedRel`:
+the default data directory's `opencode.db`, nothing beside it) and opens it read only
+(`mode=ro` and `query_only`, two independent pins; `TestOpencodeReaderCannotWrite`,
+`TestOpencodeReadLeavesTheDatabaseByteIdentical`). `OpenReader` is the one opener for every
+harness; the opencode `Reader` (`NewDBReader`) pages by a row cursor, queried by keyset on an
+index (`messageQuery`, `messageQueryV2`, `TestOpencodeQueriesUseTheIndexes`,
+`TestOpencodeV2QueriesUseTheIndexes`). `OpencodeDB.probe` owns which table layout a session is
+read through (`session_v2` first, then the 1.x tables; a layout it does not know degrades), and
+`opencodeAdapterFor` picks the adapter and its version tag from that. The 2.x layout orders and
+cursors on `seq` (unique per session, so no tiebreak), not on `time_created` or the message id
+(`docs/session-transcript-reader.md`). The session is selected by the `--session`/`-s` id on
+the harness argv (`laneinventory.Detect`) and never by a scan or by recency; an opencode id
+is case sensitive, so every stage folds ids through `laneinventory.NormalizeThreadID`. A
+newest message that is still being written is held back by `opencodeHeld` (1.x) and, for 2.x,
+by `opencodeV2Unfinished` plus `OpencodeDB.laterTurn`. The mappings follow opencode v1.19.6
+(`opencodeSchemaSource`) and v2.4.5 (`opencodeSchemaSourceV2`); another layout reports `degraded`.
+
+`laneinventory.Collector` owns the read-only #1699 metadata projection and its
+bounded redaction. `worker.LaneInventoryHandler` requires the exact configured
+own-node stream; paired platform key-bound session-read admission is #14139,
+not something pane/process metadata can prove. The CLI and worker share
+`laneinventory.Encode`; native acceptance and limits are in
+`docs/lane-inventory.md`. Do not run native inventory to test fixture source.
+
+`lanerun.Run` owns `citadel lane run` (#2205): one task, one harness, one run, as
+a quarantined lane. `lanerun.ParseProfiles` owns the per-repo lane profile
+(class `quarantined`, its own file read through `harnessdriver.ReadPrivateLeaf`,
+not harness.yaml, whose parser stays unchanged). It refuses unknown keys, soft
+limits, free-text commands, an unknown toolchain id and any harness whose
+registry gateway status is not `supported` (`gateway_wire_unsupported`, rechecked
+by `lanerun.CheckRenderable` at run time), and `Profile.Digest` (written into
+every run.json) covers the toolchain row. `lanerun.toolchainTable` owns the
+closed setup, test template and target rule rows; this package does not execute
+them (#2206 does). `lanerun.Render` builds the child from the registry entry
+alone: env names come from its bindings, argv is `harnessregistry.TransportArgs`,
+the closed flag switches, `lanerun.approvalArgs` and one fixed prompt, and the
+task text goes in a file in the checkout, never argv. `approvalArgs` gets its first
+row with the live verification that first marks an entry supported (until then
+`TestRenderRefusesWithoutAVerifiedApprovalRow` pins the refusal), and a
+template-bound entry is refused until a renderer exists.
+`lanerun.prepareWorkspace` leaves history up to the base only. `workspace.diff`
+owns the patch boundary: after the kill sweep it creates a fresh directory
+(repository without templates, index, empty home, and a copy of the checkout made
+by `snapshotTree` through `os.Root`) and runs git there with the attributes read
+from the empty tree, so nothing the contained harness tree could write except
+plain file contents reaches a git the runner starts. That holds only while no
+same-user process survived the kill (one started through a user service or
+multiplexer can write into the fresh directory), which is what #2207's separate
+uid fixes. `treeProcess.Kill` (Linux only; other
+platforms refuse) kills by process tree under child-subreaper, so a setsid or
+double-forked descendant dies too; it does not reach a process started by a
+service outside the tree, and it kills every descendant that was not already a
+child when the harness started, so it is for a dedicated process. Until the
+identity separation of #2207 the harness runs as the runner's own user and can
+reach the node's credentials, the profile file, the bundle past the base and
+earlier outboxes; an outbox directory is not an authority until then (see
+`docs/lane-run.md`). `lanerun.Classify` owns the outcome order (runner exit and
+timers, registry signals, gateway receipts, then the gate); content with no
+gateway receipt is not publishable. `lanerun.EvaluateGate` covers added lines
+and REPORT.md. The seams other slices fill are `lanerun.Gateway` (sealed key
+store and forwarder, #2207; the production `UnwiredGateway` fails closed as a
+credential outcome), `lanerun.EgressLock` (#2208; told the harness uid) and
+`lanerun.IdentityCheck` (#2207); a private repo profile refuses without a proven
+lock and a wired identity check.
+`lanerun.ForwarderGateway` (#2207) is the real `Gateway`: `lanegateway.SealedKeys`
+reads the lane key the enrollment flow sealed (`laneenroll.FileStore`, the
+`nodevault.OpenKeyCompartment` pattern; `FileStore.StatePaths` names what must be
+out of the harness's reach), and `lanegateway.Forwarder` is the per-run loopback
+listener that holds it. `Forwarder.ServeHTTP` owns the order of its gates:
+per-run stand-in credential first (constant time, accepted in `Authorization` or
+`x-api-key`, and it is also what `Endpoint.HarnessKey` hands the harness), then the
+two exact POST routes, then the body, then the model through `modelpin.Requested`
+(shared with `meshclient.NewPinnedHandler`); the upstream request is built fresh
+from an allowlist, so no caller credential, cookie or forwarding header crosses,
+redirects are never followed, and the stream is flushed through. A refused request
+is never a receipt. `lanegateway.Check` owns the identity rule (harness uid is
+not root, is none of this process's real, effective or saved uid, owns no store
+path or ancestor, and cannot traverse to and read any entry of it by uid/gid/mode;
+ACLs and MAC are not evaluated), and `ForwarderGateway.Open` runs it before it
+reads the key, for public and private profiles alike. `Run` still passes the
+launcher's uid (the runner's own) to the egress check, and `cmd.liveLaneForwarder`
+tells the identity rule the same uid, so on a real host `lane run --gateway-url`
+refuses until a launcher can start the harness under another uid (the remaining
+#2207 work); a real second-user test needs that launcher and a CI that can create users. The worktree cap covers the whole per-run
+directory. `lanerun.SweepStaleRuns` (#2246) runs before each run directory is
+created: it removes a `lane-run-*` directory only when this user owns it, it
+carries a `owner` marker (pid and kernel start time, written with the directory),
+and that process is gone (no such pid, a reused pid, or a zombie), and it never
+signals anything; the report goes to the operator through `Deps.ReportSweep` and
+never into a record. A directory without a marker, or a `lane-diff-*` directory,
+is not swept. Memory and process-count caps are not in the schema until they can be
+enforced. See `docs/lane-run.md`.
+
+`meetingcapacity.Capacity` owns the inactive #1505 meeting-intake custody
+model: one shared reservation, exact incarnation/job binding, uncertain-read
+quarantine and post-executor-exit resource confirmation. It has no wire or
+native adapters, and no current JobSource invokes it. Its fake intake proofs
+do not establish API/Redis/WS pre-claim admission or authorize activation.
+aceteam-ai/aceteam#12916 blocks the paired routing, old-reader exclusion and
+credit contract before transport wiring; the internal types are not wire fields.
 
 `jobs.NewMemoryGitHandler` owns the inactive memory-git construction contract:
 live permission, strict passcode State and the actual shared node throttle are
@@ -631,6 +1514,11 @@ delivery too (one error event, then Fail with the reason): SHELL_COMMAND, the
 desktop handlers, and WORKFLOW_RUN when its Shell gate refuses at submit. A
 Shell node refused mid-run fails the workflow as an ordinary failure.
 
+Files/Desktop permission refusals retain static tool names and enable/confirm
+hints, including the direct `FILE_WRITE_BYTES` classifier. `MEETING_JOIN` and
+`HUDDLE_JOIN` share one live meeting gate for dispatch and refusal; re-enabling
+joins does not rebuild handlers or remove exact-attempt huddle teardown.
+
 `workflow.Executor.Cancel` owns per-run context cancellation; a cancelled
 status records the request, not proof that a Shell process or callback exited.
 `Execution.Done` supplies executor/slot completion, which the workflow handler
@@ -658,8 +1546,9 @@ same reason, keeping the existing file's owner (`keepOwner`) so a save by root
 does not lock the worker out; it refuses when the owning user cannot be kept
 and tolerates a group it cannot set. The payload `passcode` key never reaches a desktop handler, and
 `jobprivacy.Payload`/`Text` plus the `Job` JSON and fmt renderings in
-`internal/worker`, `internal/redis` and `internal/redisapi` drop it for every
-job type, so it is never written to a dead-letter entry or a log.
+`internal/worker`, `internal/redis` and `internal/redisapi` drop it, and the
+COBROWSE_SESSION profile `pin` (`jobprivacy.PINKey`), for every job type, so
+neither is ever written to a dead-letter entry or a log.
 `internal/worker/desktop_gate_test.go`, `cmd/passcode_state_test.go` and
 `internal/redis/passcode_privacy_test.go` pin this.
 
@@ -721,6 +1610,12 @@ finite floor can be proven safe against it, so this falls back to
 `StalePendingReclaimFloorFallback` (4h, deliberately kept in sync with
 `internal/redis`'s own construction-time default by
 `TestStalePendingReclaimFloorFallbackMatchesRedisDefault`).
+MEETING_JOIN has its own finite #1505 budget instead of the long tier, so the
+resolved floor is also never below `meetingReclaimFloor` (the largest valid
+meeting STUCK point plus the margin; `TestResolveStalePendingReclaimFloor`
+pins it). A redelivered MEETING_JOIN (delivery count above 1) is refused
+terminally rather than rejoined. Consequence: a crashed node's pending jobs
+now wait roughly 10.5h, not 4h10m, before a self-claim.
 
 With this in place: every job type with a BOUNDED per-job watchdog is
 always ACKed out of the PEL by its own watchdog abandon (routes to
@@ -790,8 +1685,8 @@ builds -- `unboundedJobTypes`) that legitimately runs past the resolved
 floor on the SAME process it started on is still a self-owned candidate, so
 #999's fix does not change its self-claim eligibility: it is still reclaimed
 by its own still-alive process, and if it keeps running past roughly
-`(MaxAttempts-1) x floor` (~8h at today's defaults: `MaxAttempts` 3, floor
-~4h10m) the DLQ cutoff in `nextSingle`/`nextMulti` still fires: `MoveToDLQ`
+`(MaxAttempts-1) x floor` (~21h at today's defaults: `MaxAttempts` 3, floor
+~10h30m) the DLQ cutoff in `nextSingle`/`nextMulti` still fires: `MoveToDLQ`
 + `Ack`. That is NOT merely "re-dispatched" -- the message is permanently
 removed from the PEL and reported as a dead/failed job to the DLQ consumer,
 even though the original execution may still be legitimately in progress.
@@ -1057,7 +1952,7 @@ layer down — through the real `Manager`, a fake `Renderer`, and
 future "log the payload on parse failure" edit to either layer trips one of
 these.
 
-Per Jason's product decision, the console render is unconditional (never
+Per Owner's product decision, the console render is unconditional (never
 refused because the console appears "in use") but always carries an
 explanatory banner ("someone is requesting access to this machine") so a
 person at the physical console understands why their screen changed.
@@ -1197,7 +2092,10 @@ regardless. vllm/llamacpp/bonsai/unlimited-ocr/sglang are now loopback-only
 (`aceteam-ai/aceteam#9523`), as are extraction/diffusers/transcribe
 (the `aceteam-ai/citadel-cli#1060` follow-up sweep — all three are dialed only by
 HOST processes over localhost, so no `host.docker.internal` bridge consumer
-blocks loopback the way it does for ollama); see `TestServiceMapBindSweep` in
+blocks loopback); Ollama now also publishes on loopback. The managed web UI
+uses the Compose network; a native Linux Ollama web UI requires explicit
+`--host-network` opt-in, recorded in `InstalledApp.HostNetwork` and guarded by
+`requireNativeWebUIOptIn`. See `TestServiceMapBindSweep` in
 `services/embed_test.go` for the current bind of every `ServiceMap` entry.
 
 **The per-service `bind:` escape hatch (aceteam-ai/citadel-cli#1023).**
@@ -1210,8 +2108,8 @@ becomes a `CITADEL_<SVC>_BIND` env var (`services.BindEnv`, injected at
 `docker compose up` by `startService`/`serviceStart`, plus the two secondary
 starts the `#1060` follow-up wired — the llama.cpp model-swap restart and the
 `APPLY_DEVICE_CONFIG` compose-up in `internal/jobs`) ONLY when set — unset falls
-through to the compose `:-` default (loopback for the no-auth engines,
-all-interfaces for ollama's `host.docker.internal` catalog-app consumer).
+through to the compose `:-` default (loopback for the no-auth engines and
+Ollama).
 `TestServiceMapBindSweep` and the #1030 drift loop-guard
 (`cmd/compose_refresh.go`'s `composePublishesLoopbackOnly`, now bind-env-aware so
 a `bind: all` engine is never drift-recreated into a boot loop) both resolve
@@ -1235,15 +2133,62 @@ and reverse-proxies to `http://127.0.0.1:<port>/v1/chat/completions` — streami
 SSE included (`ReverseProxy.FlushInterval=-1`). Model matching mirrors
 `mesh.FindModel` (exact case-insensitive → substring); an unknown model returns a
 404 OpenAI-shaped `model_not_found`. Because these routes sit on the same gateway
-mux, they ride the LAN listener AND the tsnet VPN listener, so `mesh.Client.
-ChatCompletion(ip, gatewayPort, body)` reaches them over the mesh. `mesh chat`
+mux, they ride the primary (loopback by default) listener AND the tsnet VPN
+listener, so `mesh.Client.ChatCompletion(ip, gatewayPort, body)` reaches them over the mesh. `mesh chat`
 now works end-to-end (target the node's gateway port, not the engine port).
 
-Auth posture: `categoryForPath` returns `""` for `/v1/chat/completions`, so it is
-always-allowed — same as `/v1/embeddings`. TLS + mesh membership are the only
-gate; the gateway does NOT currently wire `SetMetering`, so chat is neither
-metered nor authenticated per-request. A single chat response is bounded by the
-gateway `http.Server` `WriteTimeout` (120s), a pre-existing server-wide cap.
+Auth posture: `categoryForPath` still returns `""` for `/v1/*` (not a permission
+category); `gateway.v1AuthMiddleware` (`internal/gateway/v1_auth.go`) is the sole
+caller gate for every `/v1/*` route, including the `/v1/embeddings` upstream. It
+admits a loopback `RemoteAddr` (same-host processes are trusted as for the status
+server's loopback routes) and otherwise requires a verified mesh peer: the
+injected `MeshIdentityResolver` (`gatewayMeshResolver` -> `network.WhoIsPeer`)
+plus `serviceborrow.Decide` (stable and owner id present, same-owner OR a login on
+the operator's `platformAllowedLogins` allowlist (behind `cachedAllowedLogins`, keyed on device, inode, mtime, ctime and size via `statFileStamp`, with a racy-window guard; a loader error is never cached and platforms without a stamp do not cache), wired through
+`Server.SetV1AllowedLogins`). The source address range is never a credential, a
+forwarding header is never read, and a nil resolver, resolver error or
+allowlist-loader error is refused (the loader error narrows to same-owner only).
+`Server.Start` binds loopback unless `Config.ListenAddress` names another host:
+`cmd.defaultGatewayBind` is the `--gateway-bind` / `serve --bind` default, the mesh
+listener is added separately, and a non-loopback value is the explicit LAN opt-in,
+announced by `cmd.warnGatewayLANBind` and `Server.Start` (the notice says plainly that loopback-proxied routes are LAN-reachable on such a bind). `citadel gateway` (the metering proxy) follows the same rule through `cmd.gatewayListenAddr`. The gateway does NOT
+wire the ACET-ledger `SetMetering`; a call served to a mesh peer is metered by
+`SetMeshChatMeter` instead (next paragraph). A single chat response is bounded by
+the gateway `http.Server` `WriteTimeout` (120s), a pre-existing server-wide cap.
+Tests: `internal/gateway/v1_auth_test.go`, `cmd/gateway_bind_test.go`.
+
+**Mesh chat is metered and refused when it cannot be** (`docs/mesh-chat.md`).
+`gateway.Server.admitMeshChat` decides, from `isLoopbackRemote` and not from
+whether an identity exists, whether a chat/completions call is metered: loopback
+is never, every other caller must carry the identity `peerReadMiddleware` put in
+the context after the gate passed (never a header) and a wired
+`gateway.MeshChatMeter`, or it is refused before the engine is contacted.
+`cmd.usageMeshChatMeter` is the production meter: `Begin` reserves the record with
+`usage.Store.Reserve` (a row the syncer skips), `End` finalizes it, and
+`sweepHeldMeshChat` (run at start and periodically by `startHeldMeshChatSweeper`)
+releases reservations older than a bound as interrupted calls, so each call is one
+record and a live `citadel serve` reservation is never released under it. The
+reservation is made only for a call that will reach an engine, after the model
+bound check (`willReachEngine`); `OpenStore` puts its pragmas in the DSN and uses
+one connection, so concurrent calls queue instead of failing with SQLITE_BUSY. Both gateway entry points must wire it
+(`TestEveryChatGatewayWiresTheMeshChatMeter`). Only the usage record is written; a
+signed receipt needs an action the platform agrees to attest and is not guessed.
+The caller side is `internal/meshclient`: `meshclient.Admit` decides which local
+uid (SO_PEERCRED) may use the client socket, from the explicit allowlist
+`config.LoadMeshChat` reads (empty admits nobody); `cmd.planMeshChatSocket` is the
+one decision the worker and `citadel doctor` share; `serviceborrow.MeshGateway`
+verifies and pins the peer before anything is forwarded.
+Per-lane loopback HTTP (`client_http` in `mesh-chat.yaml`) reuses that handler:
+`meshclient.PeerUID` owns admission, deciding the owning uid of the connecting
+socket from the kernel table (exactly one established match, else refuse; the table
+is the `SocketTable` seam), `meshclient.NewPinnedHandler` fixes the lane's target
+and model so a request cannot override them, and `cmd.planMeshChatHTTP` is the one
+decision the worker and `citadel doctor` share. `config.LoadMeshChat` owns the
+strict validation (including refusing ports in `services.ClaimedHostPorts`) and
+rejects the whole file on any error. A lane port another user holds is a refusal,
+not a degraded start: `meshclient.ServeLoopback` returns `PortHeldError` naming the
+holder, and doctor judges the port from `meshclient.LoopbackListeners` (the same
+table), never from a bare dial.
 
 ```bash
 citadel mesh models                 # list model -> node/engine/addr across the mesh
@@ -1263,6 +2208,22 @@ there is no token/passcode fallback), and refuses to CONNECT into RFC1918 /
 loopback / link-local / `100.64.0.0/10` by default (`resolveEgressAllowLAN`,
 relaxed only via `citadel egress-relay allow-lan on` / `CITADEL_EGRESS_ALLOW_LAN`
 — fail-closed, deliberately no flag to force it off).
+
+**The relay never reaches this node's own addresses, on any port (#2262).** The
+node's own listeners trust a loopback or same-node source as the node itself
+(the gateway `/v1` admission, the status server, engines, co-browse CDP,
+mesh-chat loopback lanes), and no port list can be complete from inside this
+process (a separate `egress-relay serve` cannot see another process's ports, and
+CDP and lane ports are ephemeral). So `egressrelay.PolicyDialer` runs the
+`OwnAddrFunc` on every dial in both `allow_lan` modes: it checks the literal, or
+resolves a hostname and checks every answer, then dials the pinned address, and
+refuses with `ErrOwnAddress`. `cmd.egressRelayOwnAddr` supplies it as
+`platformLocalAddress`, the exposure relays' own-address rule (loopback,
+unspecified, interface and mesh addresses, mapped forms unmapped, failing closed
+when they cannot be listed); `egressrelay.New` requires it. `allow_lan` only
+lifts the deny-list for OTHER hosts. Docker bridge container addresses are not
+own addresses, so an engine on its container IP stays reachable with `allow_lan`
+on; leave it off on a node that runs engines.
 
 **`startEgressRelayListener` (`cmd/egress_relay_server.go`) is the SINGLE
 relay-start implementation** — the SOCKS5/policy/same-org-authz wiring is not
@@ -1553,6 +2514,20 @@ stdout/stderr captures and overflow cancellation without changing audio-mix.
 landscape with silent audio; it does not supply card assets. The proposed contract
 and remaining activation gates are in `docs/run-job-template-contract.md`.
 
+`cmd.registerAttestedTemplateRunner` registers a builtin whose run is bound to
+the node, job and stream organization (`templateRunBinding`; the org comes from
+`worker.templateQueueOrg`, never params). For it, `liveTemplateRunOps.Run`
+preflights the signer before execution and `signAttestedReceipt` signs a
+`run_job_template` receipt whose input_sha256 is the builtin's binding object;
+it ignores `CITADEL_SIGN_AEP_RECEIPTS` and never fails open. `local-flow-run`
+(`cmd.admitLocalFlowRun`, `cmd.runLocalFlowBuiltin`) is the first: every
+refusal precedes the container start, and `localFlowPinnedImage` stays empty
+until a release pins the engine image, so it refuses today. It runs only with
+`--network none` (`buildLocalFlowRunArgs` refuses any other mode); any
+`LocalInference` graph is refused as `llm_unavailable_without_base_url` until
+the engine takes an endpoint and a per-run bridge forwarder exists. See
+`docs/local-flow-run.md` for the engine contract, binding and activation gates.
+
 `cmd/run_job_template_ops.go` remains the workspace/hash/receipt adapter;
 `cmd/template_builtin_papercraft.go`, `template_builtin_audio_mix.go`,
 `template_builtin_papercraft_scene.go` and `template_builtin_papercraft_scene_v2.go`
@@ -1563,7 +2538,12 @@ capture lifecycle; v2 also validates its embedded theme registry. The render and
 audio paths invoke fixed argv directly, never a shell. `papercraft-render` shares
 Chromium discovery with
 `platform.FindChromium` and the persistent request/response CDP transport in
-`internal/cobrowsestream`. `startPapercraftAssetServer` is the browser's
+`internal/cobrowsestream`. Its HTTP target discovery accepts only a complete
+512 KiB/64-page reply, pins the debugger WebSocket to the probed loopback port,
+refuses redirects and unsuccessful statuses, and closes
+the response before returning. See `docs/cdp-target-discovery-bounds.md`; these
+limits do not prove aggregate capture memory or native browser acceptance.
+`startPapercraftAssetServer` is the browser's
 non-forwarding HTTP proxy: its random route serves declared inputs only, while
 every other HTTP/HTTPS/WebSocket request fails there and CDP blocks `file://`,
 `data:`, `blob:`, WebSocket, and FTP before navigation. Keep Chromium's
@@ -1644,6 +2624,72 @@ may discard unreadable/corrupt history and its untrusted verification anchor.
 See `docs/nodevault-cross-process-lockout.md` for the mixed-version, ownership,
 publication-review and native-platform boundaries.
 
+### HPC profile: job-scoped, API-only worker (aceteam#12715)
+
+`cmd.resolveProfileSelection` owns profile selection (`--profile` /
+`CITADEL_PROFILE`; a disagreeing pair or an unknown name is refused, so a stray
+`CITADEL_PROFILE` makes every command exit 2 on an ordinary host).
+`cmd.hpcEarlyRefusal` runs from `Execute` before cobra dispatches and refuses
+any command path that `cmd.hpcProfileAllowsCommand` (the positive list) does
+not name, including commands with their own pre-run. `cmd.applyRunProfile`
+installs the profile for the allowed ones. `hpc.ResolveLayout` decides the
+job root from `SLURM_JOB_ID` (plus `SLURM_RESTART_COUNT`) under
+`--hpc-state-root` / `CITADEL_HPC_STATE_ROOT` or `TMPDIR`, refusing missing or
+ambiguous input; `hpc.Prepare` owns the owner-only checks, including refusing
+a state base or ancestor that group or other can write without the sticky bit. `hpcscope.Install`
+makes the layout authoritative through the one-shot production scopes
+`platform.ScopeProcessDirectories` and `network.ScopeProcessStateDirectories`
+(test fixtures still win), and calls `nodeidentity.DisableLegacyReadThrough`
+so a shared home's key is never adopted. `internal/hpcscope`'s
+two-allocation subprocess test pins that no resolved path leaves the job root.
+`runWork` hands off to `runHPCWork` before anything else; the HPC worker is a
+separate positive list (`newHPCRunner`, `hpcQueueNames`), not gates inside
+`runWork`. `llm_inference` routes only through `hpcEngineBackends` (the job's
+own engine port, no default-port fallback). `hpc_work_tripwire_test.go` lists
+the entry points it must never reference (it follows the named `work.go`
+helpers and resolves import aliases), `hpc_work_listen_linux_test.go` asserts
+the production entry opens no listener, and `hpcTemplateBuiltinPolicy` owns
+which template builtins run.
+`cmd.enrollHPCNode` owns non-interactive enrollment (aceteam#12717): it
+resolves labels with `hpc.ResolveLabels` (the platform's strict label schema,
+so a missing Slurm value refuses before the token is read), generates the
+job key and CSR, then `hpc.ReadTokenFile` (opened O_NOFOLLOW and non-blocking,
+judged on the descriptor, removed only if the path still names it), and
+persists the response into the job-local `config.yaml` and identity store.
+`hpc.VerifyLeafKey` requires a leaf for the job key; any local failure after
+the server accepted the token makes a bounded best-effort deregister.
+`hpcShutdown` owns exit ordering: on the drain signal (SIGUSR1) stop claiming,
+wait up to `--hpc-drain-timeout`, deregister, cancel; SIGTERM, including one
+that arrives during the drain wait, deregisters at once. Deregistration runs
+once on every exit path after enrollment.
+Approve-on-arrival (aceteam#12717): with `--org` (`--hpc-org` on `work`) and no
+token file, `enrollHPCNode` calls `hpc.Client.EnrollByApproval`, which owns the
+create/poll flow (poll interval floored at 2s, jittered, 10m default via
+`--hpc-approval-timeout`; denied, expired and timeout exit non-zero). The poll
+secret stays in that call's memory. A token file wins when both are given. A
+stop signal during the wait cancels it (`hpc.ErrApprovalInterrupted`, exit 0,
+nothing to deregister). `JobSpec.Normalize` requires wall time to exceed the
+approval wait plus the drain lead. Server routes are not built yet.
+The launcher (aceteam#12718): `hpc.JobSpec.Normalize` validates every value
+`hpc.RenderSbatch` writes (golden in `internal/hpc/testdata`), and `citadel hpc
+launch`/`setup` run on a login node with no profile. `hpc.Supervisor` owns the
+job body `citadel hpc run`: engine on a per-job 127.0.0.1 port in its own
+process group, `/v1/models` readiness, then the worker as a child
+`citadel work --profile hpc` with `CITADEL_VLLM_HOST_PORT` set (that env var,
+resolved at process init by `services.resolveVLLMHostPort`, is the adoption
+seam; the adoption record needs a numeric node id). `hpc.reservedFlag` owns
+the vLLM flag refusal (abbreviations, underscore spellings, `--config`), and
+`EngineSpec.Command` appends the fixed flags last. `hpc.WaitModelsReadyOwned`
+with `hpc.CheckListenerOwner` refuses a port held by another uid before any
+probe. `Supervisor.Run` keeps the first signal's deadline and exits non-zero
+for a worker error or kill. `status.filterVisibleGPUsWithUUIDs` maps UUID and
+MIG entries through `nvidia-smi -L`; `hpc.TensorParallelFor` falls back to
+`SLURM_GPUS_ON_NODE`. `hpc.companionPins` owns the extra pins installed with vLLM
+(transformers<5 through 0.11.x); `--check` refuses a venv without them. The
+version probe parses one sentinel line, since warnings share the output. Signals forward to the
+worker; the engine group is stopped on every exit path. Only `--runtime venv`
+runs; `hpc.ParseRuntime` refuses the reserved ones.
+
 ### Manifest Loading
 `cmd/manifest.go:findAndReadManifest()` is the authority. It is an **indirection**,
 not a search path: it reads `<ConfigDir>/config.yaml` for a `node_config_dir` key
@@ -1673,6 +2719,29 @@ the intended fail-closed direction. (Constructing it also needs the verifier
 and the control server cert.) Check callers before moving a route, in aceteam
 as well as in this repo's own CLI commands. Wire both sides with
 `cmd.registerControlOnlyAPI`, whose test pins which listener each side lands on.
+
+A coordinator cert does not override the operator's permission toggles: a
+control route for a toggled surface also takes that permission, read strictly
+per request, as its extra gate (`registerRAGControlAPI` and
+`registerProvisionControlAPI` own this for `/rag` and provisioning), and
+`/ssh/authorized-keys` takes it through `status.ServerConfig.SSHDeployAllowed`,
+where nil refuses.
+
+`status.Server.bindAddr` owns the plaintext listener's bind: loopback by default,
+all interfaces only on the explicit `cmd.statusBindLAN` opt-in (logged loudly at
+start); mesh reachability comes only from the `AddListener` VPN listener. The
+`/agent/*` table is `status.Server.agentRoutes`: its `sensitive` routes (logs,
+config, log level, resubscribe, worker restart) answer a flat fail-closed 403
+on the plaintext listener (`agentMovedToControl`) and are served for real by
+`registerAgentControlRoutes` behind `requireCoordinator`; the read-only routes
+use `requireAgentCaller`, which admits only a mesh peer that
+`cmd.meshPeerVerifier` (WhoIs: same owner, stable device and owner id) vouches
+for, or a valid org token. Neither a CGNAT source nor loopback is an identity
+(the exposure relay and the gateway dial loopback for remote callers), and a
+forwarding header voids the mesh branch. `cmd.platformTarget` refuses a
+platform exposure that would forward to loopback on the node's own status or
+control port. Change a route's class in that table, not at the registration
+sites.
 
 `status.Server.ControlTLS` reports the public certificate held by the active
 control listener, using the same immutable DER snapshot as its TLS config.
@@ -1704,6 +2773,20 @@ expansion. If `init` obtains a fresh grant while already connected, its link
 can refuse the old registration: run `citadel logout && citadel init` to
 register through a fresh reservation. Saved credentials alone never establish
 completed device binding; the link response must confirm it.
+
+`cmd.enrollDevice` (`cmd/enroll_core.go`, #1867) owns the non-interactive
+enrollment sequence: it never prints, prompts or exits, saves to the explicit
+`enrollOptions.ConfigDir`, and keeps grant secrets out of its result,
+callbacks and errors (`redactEnrollError`). It is single-flight per process,
+refuses a machine with saved mesh state unless `ForceNew` (which then forces the
+new key past the saved state), and passes its resolved control URL to connect
+instead of setting `nexusURL`. A failure after the save and before the link is
+sent disconnects and rolls back this grant, restoring the values the save
+overwrote (`rollbackEnrollmentCredentialsRestoring`); link outcomes keep
+`linkDeviceEnrollmentGatedWith`'s rules. Cancellation is honored until the link
+starts; a started link completes. `citadel enroll` is a terminal wrapper over it
+(`terminalEnrollDeps` keeps the QR UI and the name offer); `init` does not use
+it yet.
 
 ### Two ActualState reporters, two different module sets (#733)
 
@@ -1902,7 +2985,7 @@ adoption short-circuits before native startup/readiness. Preserve those ownershi
 boundaries rather than copying endpoint rules into consumers.
 
 **Adopt an already-running EXTERNAL vLLM instead of launching one — even with NO
-docker runtime (citadel-cli#1081 + #1084, RM-01 / aceteam#9945).**
+docker runtime (citadel-cli#1081 + #1084, aceteam#9945).**
 `status.AdoptableExternalEnginePort` (the allowlist — vLLM only) +
 `status.OpenAICompatServing` (the probe) are the authority. The consequence: a
 `SERVICE_START vllm` (or a boot-time start) on a box where an external OpenAI-compat
@@ -1924,7 +3007,7 @@ PATH, `resolveKind` returns "native" and the pre-existing #649
 `IsNativeServiceServing` short-circuit already skips the launch (a `type: docker`
 entry pins docker regardless of PATH, so it reaches this branch); (2) **#1084 fixed
 #1083's docker-reachability gate.** #1083 DECLINED adoption whenever the container
-runtime was unreachable — which meant the docker-less RM-01 (vendor vLLM under its
+runtime was unreachable — which meant a docker-less appliance (vendor vLLM under its
 own systemd on `CITADEL_VLLM_HOST_PORT`) errored on `SERVICE_START vllm` instead of
 adopting. Ownership (`ourContainerRunning`'s two-state return / the `runtimeAvailable`
 seam) now DECLINES adoption ONLY when the runtime is reachable AND our own container
@@ -1933,7 +3016,7 @@ unreachable runtime no longer declines: a box with no container runtime cannot b
 running our container, so a live OpenAI-compat engine there is necessarily external
 and is adopted. Consequence for hermeticity: post-#1084 the external probe fires on
 a neutered-PATH box, so a docker-branch unit test that must not hit the real
-resolved vLLM endpoint (node 1297 serves a real vLLM) injects the probe via
+resolved vLLM endpoint (a dev box may serve a real vLLM) injects the probe via
 `externalEngineServingFn` (jobs) / the `servingCheck` seam (cmd) — `newModelTestHandler`
 seams it to "nothing serving" for exactly this reason. TCP reachability is necessary
 but not sufficient: the body must decode as OpenAI-shaped `{"data":[...]}` (an empty
@@ -2018,6 +3101,169 @@ bridge stays `provisioned` with its QR). `TestForceRecreateBridgeStackPullsThenF
 `TestProvisionForceRoutesThroughForceRecreateCompose` pins the routing;
 `TestWhatsAppProvisionForceUpgrade` pins `status="upgraded"`. Default path
 (force absent) is byte-identical.
+
+### Per-service llama-server `extra_args` (citadel-cli#2200, slice of #2171)
+
+`services.ValidateExtraArgs` owns which llama-server flags a manifest service
+may pass (`extra_args:` on `llamacpp` and `bonsai` only) and what it refuses:
+listen address, port, API key, model paths outside `/models`, network model
+downloads, non-CPU `-ot` targets, unknown flags, and any list element that is
+not exactly one compose-safe argument. Read the allowlist table there, not here.
+`services.ExtraArgsComposeEnv` turns the list into one `CITADEL_<SVC>_EXTRA_ARGS`
+value and, like the `OLLAMA_*` policy entries, always leaves exactly one such
+entry (explicitly empty when unset or refused), so an ambient shell or `.env`
+value cannot carry unvalidated flags. The templates end their `command:` with
+`${CITADEL_<SVC>_EXTRA_ARGS:-}`; unset, the command is unchanged. Every
+compose-up path normalizes it: `composeEnvForStrictServiceStart` (refuses),
+`composeEnvForServiceValues` (logs), `ServiceHandler.composeEnvForEngineStart`
+(refuses), and the best-effort APPLY_DEVICE_CONFIG and llama.cpp model-swap
+sites through `extraArgsComposeEnvFromManifest`. A materialized compose file
+that never references the variable is first upgraded in place when it is an
+unedited older citadel template (`compose.RefreshStaleKnownCompose`, same GPU
+flavor only); a hand-edited one refuses the start rather than silently ignoring
+the flags (`ComposeConsumesExtraArgs`). A native llamacpp/bonsai warns that the
+flags have no compose command to land in. The field must be
+modeled in `cmd/manifest.go` `Service` AND both `internal/jobs` manifest
+structs (the field-drop failure mode); `TestUpdateManifest_PreservesExtraArgs`
+pins it. `citadel services` and `citadel status` show the effective list or the
+refusal (`extraArgsSummary`). A change only applies at the next start: an
+already-running container is not recreated for an `extra_args` edit.
+
+### llama.cpp engine image pin (citadel-cli#2202, slice of #2171)
+
+Both `llamacpp` compose files (the CUDA one and the shared CPU one) name their
+upstream image by digest, so a start never silently runs an older build than the
+pin. A container already running keeps its old build until it is next recreated
+(a stop and start, or a swap's compose up); the boot refresh only rewrites the
+template and recreates nothing unless a host port moves. `thirdPartyDigestPinnedComposeFiles` and
+`TestThirdPartyEngineImagesArePinnedByDigest` (`services/image_refs_test.go`)
+own which files are guarded and the accepted ref shape;
+`TestLlamaCppImagesShareOneBuild` keeps the two flavors on one upstream build.
+`darwinVariants` in `services/darwin_variants_test.go` carries the expected
+refs. A bump also needs the two new template hashes in
+`KnownComposeHashes["llamacpp"]` (old ones stay, so an unedited older file is
+refreshed in place); `TestKnownComposeHashesCoverCurrentTemplates` and
+`TestKnownComposeHashesCoverDarwinVariants` fail otherwise. The release operator
+runs `scripts/smoke-llamacpp-image.sh` with a small local GGUF before the
+`VERSION` bump merges; the procedure, current build and how Qwen4 support was
+verified are in `docs/llamacpp-image-pin.md`. Bonsai builds its own image and
+is out of scope.
+
+An upgraded node holds only the old floating-tag image, so the pinned ref is
+absent locally. `status.effectiveEngineImageRef` owns which ref that is
+(citadel-cli#2233): the image of the compose file the swap will START, not the
+build-time template. The materialized `<configDir>/services/<name>.yml` wins
+(a hand-edited or preserved file included), except a file identical to a known
+template of the other GPU flavor, which the start rewrites to the host
+selection (`services.SelectComposeForHost`, the rule `ensureEmbeddedComposeFile`
+and `compose.ReconcileCPUComposeOnDisk` apply); with no file the host selection
+is used, so a GPU-less Linux node judges and pulls the CPU ref, never the CUDA
+one. `engineImageStateFor` inspects that one full `tag@digest` ref, so an older
+build never satisfies the pin, and an absent digest-pinned remote ref is
+`imagePullable`, not `image_missing` (`imagePinnedByDigest`; a `localhost/`
+build, a variable ref or an unpinned ref that is gone is still a miss). The
+preflight, the hotswap advertisement and the pull all take the same ref;
+`SwapManager` gets the config dir from `worker.WithComposeDir`.
+`SwapManager.runSwap` calls `status.EnsureEngineImagePulled` after the
+preflight and before any eviction, so an unreachable registry or refused pull
+fails the swap with that error while the resident engine keeps running. A
+failed pull of a ref is remembered for `imagePullCooldown` and the same error
+returned without another pull. The pull runs under the swap's own
+`backgroundMax` context, with a tail-capped output buffer and `WaitDelay`, so
+it cannot hold the single swap slot past that ceiling. The pull is
+`<engine> pull`, the same for Docker and rootless Podman (both resolve
+`tag@digest` by digest). Tests: `TestSwapImage_*`, `TestEngineImageState_*`,
+`TestEnsureEngineImagePulled*`, `TestSwap_ImagePull*`,
+`TestSwap_LongImagePullIsBoundedByTheCeiling`.
+
+### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
+
+`services.ResolveGGUFModel` owns how a SERVICE_START `model` for `llamacpp` or
+`bonsai` (`services.IsGGUFModelEngine`) becomes the one GGUF file the container
+loads; read it for the exact rules and refusals, they are not restated here.
+It decides: an exact relative `.gguf` path is used as is; a repo id (through the
+files its pull recorded in the cache index, since `--local-dir` pulls keep no
+repo id in the path), a directory or file stem, or a quantization token with an
+optional `name:quant` narrowing resolves to the single file or to shard 00001 of
+a complete sharded set; more than one candidate refuses and lists them; absolute
+paths, `..`, symlinks leaving the store (every access goes through `os.Root`)
+and incomplete shard sets refuse. `internal/jobs.resolveServiceModelFile` is the
+job-side wrapper (store dir from `ggufStoreDir`, the same directory the compose
+file mounts at `/models`), called by `serviceStart` BEFORE `persistServiceModel`,
+so `<name>.env` holds the resolved file, not the reference, and a refused
+reference leaves the previous selection untouched. `serviceModelEnvVar` maps
+the engines to their compose variable, `citadel run` and the boot path only read
+that env file, and `internal/status.resolveInstalledModel` reports the same
+persisted value, so what hotswap advertises is what a start loads
+(`TestServiceModelEnvVarAgreesWithHotswap`). `citadel services` shows the file
+in the NOTE column (`servedModelFileFor`). A native llamacpp has no compose env
+to persist into, so its model is still ignored with a log line.
+`ggufRepoFiles` maps the bonsai catalog repo id to its one default file with or
+without a cache index (a catalog deploy sends the repo id as the model); other
+repo ids need the cache index, which the control-center worker does not open.
+`swapStartModel` (`cmd/hotswap.go`) makes a hotswap start pass the persisted
+file for these engines rather than the inference request's model string.
+
+### Operator-configured model store root per engine (citadel-cli#2203, slice of #2174 and #682)
+
+The manifest's top-level `model_store:` (engine to absolute host path, `llamacpp`
+and `bonsai` only) moves the directory the engine mounts at `/models`, so weights
+already on a mounted shared cache are not copied. `model_store_allow_foreign_owner:`
+lists engines whose store may belong to another user. `services.ResolveModelStore`
+is the ONE authority for what a configured path means; the compose mount, the
+`MODEL_CACHE_PULL` gate, the eviction refusal and `citadel services` all call it
+(through `services.ModelStoreComposeEnv`, `jobs.modelStoreFor`/`modelStoreRoot`
+and `cmd.describeModelStore`), so they cannot disagree. Read its refusals there,
+not here. Unset means the Citadel-owned default under `~/citadel-cache`, untouched.
+
+A store is refused unless it is an absolute, existing directory that is not a
+symlink, whose symlink-resolved path (the one that reaches the compose volume
+entry, so it is checked again for `:`, control characters and a filesystem root)
+is not world-writable and is owned by the user running Citadel (or allowed by the
+flag), and whose ancestors are not other-writable and non-sticky (or
+group-writable, non-sticky and owned by someone else; group membership is not
+inspected). An owned, writable store is `Owned`; anything else (a
+foreign owner, or a directory its owner cannot write) is mounted read-only and
+never written, indexed, garbage-collected or evicted. Windows has no uid or
+meaningful mode bits (`model_store_stat_windows.go`), so there the flag is
+always required and the store is always read-only. Lookups go through
+`ModelStore.LocateFile`, which reads via `os.Root` (a symlink leaving the store,
+including a symlinked repo directory, is an error, not "missing") and accepts a
+flat GGUF directory or a Hugging Face hub layout
+(`models--org--repo/snapshots/<rev>/...`, revision from the request, else
+`refs/main`, else the only snapshot); a hub file's `Rel` is its path under
+`/models`. A pinned `revision` resolves only in the hub snapshot (a top-level
+file of the same name never satisfies it) and the repo tree's sizes, which
+describe the default branch, are not applied to it. `ModelStore.SnapshotFiles`
+lists a snapshot's files so GGUF selection (`ggufStoreDir`, `ggufRepoFiles`)
+resolves a repo id in a hub store; `ggufStoreDir` goes through `modelStoreFor`, so
+a refused store errors instead of scanning the default directory.
+`jobs.gateModelStore` makes `MODEL_CACHE_PULL` a no-op when every requested file
+is present and verified (a known size from the repo tree when no revision is
+pinned, or a sha256 the payload's `sha256` map pins; a file with neither is
+unverified, which is how a zero-byte bonsai file is caught), refuses when the
+store is read-only, and lets only an owned flat store reach the downloader. The
+pull passes the gated `store.Root` to the disk preflight and the downloader and
+never re-resolves it. `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
+resolved root for read-only callers (they fall back to the default on a refusal,
+so nothing that writes may use them); the default dirs remain
+`llamaCppCacheDirFn` and `defaultBonsaiCacheDir`.
+
+The templates mount `${CITADEL_<SVC>_MODEL_STORE:-~/citadel-cache/<dir>}:/models`
+plus a `${CITADEL_<SVC>_MODEL_STORE_MODE:+:ro}` suffix. `ModelStoreComposeEnv`
+leaves exactly one entry for each variable at every compose-up site (explicitly
+empty when unset or refused, so an ambient value cannot redirect a mount), and
+runs before the extra-args entry so that stays last. Strict starts refuse a refused
+store (`composeEnvForStrictServiceStart`, `ServiceHandler.composeEnvForEngineStart`);
+best-effort sites log it and mount the default (`composeEnvForServiceValues`,
+the APPLY_DEVICE_CONFIG and llama.cpp model-swap sites through
+`modelStoreComposeEnvFromManifest`), and the pull refuses the same store. A compose
+file that never references the variables is upgraded in place when it is an
+unedited older template, else the start refuses (`ComposeConsumesModelStore`).
+The fields must be modeled in `cmd.CitadelManifest` AND both `internal/jobs`
+manifest structs; `TestUpdateManifest_PreservesModelStore` pins it. Not done yet:
+download into an owned hub-layout store, hub-aware GGUF selection, and cache
+index, GC or hotswap sizing for a configured store (all treat it as unmanaged).
 
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
@@ -2172,7 +3418,7 @@ Quantized V-cache requires flash attention, so `--flash-attn on` is mandatory he
 Flag names verified against the PrismML fork's `common/arg.cpp` (`-fa` takes an
 `[on|off|auto]` value). Override the context via the `BONSAI_CTX` env var.
 
-**Live inference is a documented human step:** node 1084's GPU is VRAM-contended
+**Live inference is a documented human step:** a shared GPU node may be VRAM-contended
 (vLLM holds ~21GB); do NOT stop vLLM to validate. Bonsai fits alongside once VRAM
 is free.
 
@@ -2194,6 +3440,14 @@ shaped like:
 ```
 The `engine` must be `bonsai` so the node routes `MODEL_CACHE_PULL` to the
 single-file GGUF pull and `SERVICE_START` to `services/compose/bonsai.yml`.
+
+### Depth point-cloud sequence proposal (citadel-cli#1385)
+
+The separate #1385 depth-service proposal is not a registered engine/job.
+`internal/pointcloud` owns its inactive packed-sequence reference codec and
+synthetic camera-distance projection, not model calibration, Files authority or
+artifact publication. `docs/pointcloud-depth-service.md` owns the proposed wire
+layout and unresolved runtime/consumer acceptance gates.
 
 ### Diffusers sidecar: per-request model selection (citadel-cli#1335)
 
@@ -3116,6 +4370,71 @@ caller (the CLI, both MCP tools, the escape hatch) computes independently
 rather than passing an in-memory handle around, since #2.3(a)'s shape means
 no handle survives between two separately-invoked calls.
 
+### Document parsing is an engine role (citadel-cli#2298, slice 1)
+
+`engine.EngineSpec.Role` and `.OutputFormat` (tables.go's `roleByEngine` and
+`outputFormatByEngine`) own which engines parse documents and what each emits
+natively; `TestRoleSetIsClosed` and `TestOutputFormatIffDocumentParse` pin the
+closed sets. `docparse.Backend` is the one node-facing contract (page image or
+PDF page in; Markdown, blocks on a 0..1000 grid, page metadata and a degraded
+flag out). `docparse.UnlimitedOCR` owns the Unlimited-OCR mapping, including
+when a response is degraded; `docparse.Set` owns validation, engine routing and
+the output bounds. `status.Collector.documentParseEngines` owns the
+`document_parse` heartbeat field.
+
+`docparse.GraniteDocling` (slice 2) owns the `granite-docling` engine's request
+and degraded-reason policy; `parseDocLang` (`doclang.go`) owns the DocLang to
+Markdown/blocks conversion and its bounds, and `testdata/granite_page.doclang`
+is a synthetic fixture, not real engine output. Which DocLang tags it knows is
+the function's own business: read `dlKnown`, do not copy the list. Its image is
+pinned by digest and its compose hash is registered; the benchmark slice owns
+confirming the image's transformers version and the tag coverage against real
+output. `engine.ModelVRAMEstimateMB` holds the per-size estimates.
+`scripts/granite-docling-smoke.sh` is the manual GPU-host check.
+
+Selection and dispatch (slice 3). `worker.DocumentParseHandler` owns the
+`DOCUMENT_PARSE` job: why it is its own job type rather than a route on
+`llm_inference`, why the page rides the payload inline, and its gating are in
+that file's header. `docparse.ResolveEngine` owns the order (request engine,
+node default, single installed parser) and refuses a stale default rather than
+substituting another parser. `status.InstalledDocumentParseEngines` is the live
+"is a parser installed" answer (a compose-file stat, no probe) behind both
+`CanHandle` and the resolution, so the job is advertised exactly while one is.
+`config.DocumentParse` (`document-parse.yaml` in the node config dir) owns the
+node default: strict load, atomic save, set by the `documentParse`
+APPLY_DEVICE_CONFIG field; `status.CollectorConfig.DocumentParseDefault` feeds
+the heartbeat's `default` marker. `engine.ResolveModel` owns the `2b`/`500m`
+aliases. The handler asks the node's one `SwapManager` to make the selected
+engine resident; `SwapManager.preferSameRole` is the only parser-specific swap
+rule (a resident parser is evicted before a chat engine, and only when VRAM
+does not fit both), and the planner now sizes by `(engine, model)`. A resident
+engine serving a different size than the node asks for is refused, not
+restarted. `docparse.NodeBackend` builds the adapters with `Node` set, which
+confines them to the engine's own loopback port, with no proxy. On direct
+Redis a `DOCUMENT_PARSE` entry is deleted from the stream at terminal ack or
+fail, and `RequeueUnservedOnQueue` deletes the original entry it requeues from
+(for every job type) so an unserved retry strands no copy of the page; a job
+aimed at this node that cannot be served is a terminal refusal
+(`docParseUnserved`), not a Nack. API and WebSocket delivery have no deletion
+yet. The node default's model applies to any request that selects the default
+engine, named or not.
+
+Benchmark harness (slice 4). `citadel docparse bench` (`cmd/docparse_bench.go`)
+wires `internal/docparse/bench`, which owns the measuring and the report: every
+edge (GPU reader, engine target, clock) is injected, so its tests need no GPU or
+engine. `bench.ManagedTarget` starts engines only through the swap controller,
+the node's own start path, and `docparseBenchController.Restore` puts back the
+model selection a start persists. `docparse.LoopbackBackend` is how `--base-url`
+reaches an engine it did not start: `NodeBackend`'s loopback rules with the port
+free. `bench.Summary` records an image digest only with the source that
+established it (`DigestFromInspect`, `DigestFromComposePin`, `DigestDeclared`),
+never inferred. What each metric means and its limits are in
+`docs/document-parse-benchmark.md`. `benchManagedPreflight` owns what managed mode
+refuses (worker lock held or unreadable, pinned engine, resource isolation, a
+node-dir override) and holds the worker lock for the run; `--base-url` takes
+none of it. The bundled sample pages are generated by
+`bench.GenerateSample` and pinned by `TestSampleSetIsUpToDate`.
+
 ### Per-engine tables are hand-synced, not generated (citadel #685, #686)
 
 Engine identity (host port, request dialect, default model, idle capability,
@@ -3135,7 +4454,8 @@ follow-up), each pinned by a test rather than restated here:
   default GGUF (bring-your-own-model, deferred-load/router mode when unset) —
   fabricating one would advertise a model the engine cannot actually serve.
   `services/compose/llamacpp.yml`'s `${LLAMACPP_MODEL:+...}` idiom is what makes
-  the env var meaningful; it did not exist before.
+  the env var meaningful; it did not exist before. SERVICE_START now writes it
+  (see "llama.cpp model selection by SERVICE_START").
 - `internal/status.managedProbeEngines` (`engines.go`) is the list the
   heartbeat's model/health probe iterates; it was missing `sglang` entirely,
   making it invisible to that probe, `EngineTypeFromName`/`DiscoverModels`/
@@ -3394,6 +4714,10 @@ or invalidation hook. `deliverymetadata.Observation` stores its immutable record
 behind an opaque function: Go's nested bad-verb formatting can bypass Formatters
 and print secret-bearing private pointer fields. Its formatting/shape tests pin
 that boundary. These observations do not enable durable execution or ACKs.
+Authenticated HTTP-only durable claims, renewal, commit-before-publish and
+shutdown/refusal behavior are documented in
+[docs/durable-http-delivery.md](docs/durable-http-delivery.md). That source path
+remains inactive until the paired canary and activation gates are satisfied.
 
 `Runner.Run`'s fetch loop no longer conflates "claim a job" with "execute it"
 (this is what `processJob` used to do inline, blocking `source.Next()` for the
@@ -3505,7 +4829,7 @@ case of the semaphore pool: it never touches `sem`, so it can never occupy a
 pool slot either, and it applies regardless of `--max-concurrency`.
 
 **#903 Stage 1 (GPU-bound extension):** on a `--max-concurrency=1` GPU node
-(the node-1297 incident node — a discrete GPU, so `cmd/work.go` constructs a
+(the incident node — a discrete GPU, so `cmd/work.go` constructs a
 non-nil `r.gpuTracker`), a long-running `llm_inference` job used to run INLINE
 in the fetch loop exactly like any other job — blocking `source.Next()` until
 it returned, so a *targeted* dispatch to that node (e.g. `FILE_READ_BYTES` in
@@ -3767,7 +5091,7 @@ a layered resolver, first match wins — explicit `agents_probe_user` (manifest)
 owner uid of `network.GetStateDir()` (home from PASSWD via `user.LookupId`, NOT
 the dir path) > `SUDO_USER` (the #1012 branch) > process user. Each `Target`
 carries a `Signal` (`config`/`node-dir-owner`/`sudo-user`/`process`) so "probed
-jason's env" is distinguishable from "probed root's env on a root-owned node" —
+the operator's env" is distinguishable from "probed root's env on a root-owned node" —
 the two outcomes that look identical otherwise. A configured user missing from
 passwd is an ERROR (→ honest Unknown probe), never a silent fallback. Do NOT add
 systemd `User=` reading (answers the wrong question) or `/home/*` enumeration (a
@@ -3992,6 +5316,38 @@ convenience with improved failure modes, not isolation.
 override) rather than caching an overridden node's identity into the real
 machine's cache file.
 
+### Meeting progress, denial and Stop (citadel-cli#1506, S4a)
+
+`jobs.MeetingJoinHandler.Capabilities` owns MEETING_JOIN's declaration: a
+cooperative (graceful) Stop and the progress stages in `meeting_progress.go`
+(joining, waiting_admission, admitted, ended with a closed-set `reason`,
+transcribing). The platform cancel marker therefore no longer hard-cancels a
+meeting. Every join, admission and recording loop polls `CancelRequestedNow`.
+A Stop before recording returns `errMeetingStopped` (wraps `context.Canceled`,
+reported as "Meeting cancelled"); a Stop while recording leaves the call, then
+backs up and transcribes, and the result is `status: stopped`, never
+`completed`. A Stop during setup waits for the setup phase to finish. Denial
+probes match explicit refusal wording only and run after the admitted probe
+fails, so an unknown page degrades to `admit_timeout`, never a false
+`denied`; the selectors are English-only and untuned live. Ctx cancellation
+(shutdown/deadline) remains the hard abort described below.
+
+### Retained MEETING_JOIN terminal result (citadel-cli#1553)
+
+`worker.retainsTerminalResult` decides which job types also store their first
+terminal stream:v1 envelope under `worker.TerminalResultKey`, so a coordinator
+that was restarting during the publish can recover it (aceteam#13175).
+`RedisStreamWriter.publishTerminal` publishes first, then
+`SET NX EX` (first writer wins, so a refused redelivery cannot overwrite a good
+transcript), and never returns a retention error to the publish retry. API mode
+retains too: `worker.apiTerminalRetainer` posts the same envelope to the scoped
+`POST /api/fabric/redis/jobs/{jobId}/result` route via
+`redisapi.Client.RetainTerminalResult`, after the terminal publish, best-effort
+and bounded. An envelope over `redisapi.MaxTerminalResultBytes` is skipped with a
+log, never truncated. Do not route retention through `/api/fabric/redis/kv`. Contract for the backend
+reader: `docs/meeting-join-terminal-result.md`; tests in
+`internal/worker/terminal_retention_test.go`.
+
 ### Meeting-bot wait-loop cancellation (citadel#488, cancellation half)
 
 Every poll loop in the MEETING_JOIN join/wait chain now `select`s on
@@ -4079,15 +5435,30 @@ can't drift), `autoUpdateReportFrom` (the hand projection, pinned by
 ReconcilePendingOnStartup,ReadStateForReport}` (the atomic, preference-preserving
 state writes under `update.stateMu`). The periodic updater refreshes the cache
 via `AutoUpdaterConfig.Refresh` (threaded through `autoUpdateRuntime.refresh`);
-`buildAutoUpdateSnapshot` reuses agentNodeInfo's #923 `CurrentVersion!=running`
-rule for pending_version/restart_required. pending clears only when the running
-binary matches the staged version (`ReconcilePendingOnStartup`). Corrupt state
-degrades to `configured_enabled=null`/`last_result=unknown`, never a confident
-disabled.
+`buildAutoUpdateSnapshot` and `agentNodeInfo` use `update.StagedVersionIsNewer`
+for pending_version/restart_required. `ReconcilePendingOnStartup` clears stale
+restart results only when valid staged metadata is equal to or older than the
+running release. Invalid metadata is not proof of recovery. Corrupt state
+degrades to `configured_enabled=null`/`last_result=state_corrupt` and never supplies
+pending versions or timestamps. `resolveAutoUpdatePolicy` keeps opt-out/dev veto,
+then flag, then environment ahead of the file preference; corruption replaces
+only that last preference with unknown. Explicit enables still run, while
+telemetry writes preserve the broken bytes. `SetAutoUpdate` alone repairs malformed
+JSON and first attempts a private UTC-stamped `state.json.corrupt-*` backup.
+
+`update.InspectSelfUpdateCapability` owns current-process install authority and a
+same-directory probe, without provisioning locks or changing the binary. Worker
+startup/refresh observes it for the cached report, independently of preference.
+Periodic and remote/manual update paths consult it before download. Deliberately
+privileged installs remain supported: auto-update off reports capability rather
+than a failed update. `RecordApplyNotPermitted` owns refusal persistence, and the
+updater's refusal notice is emitted only when the observed condition changes.
+See `docs/update-install-capability.md` for the wire contract and remaining
+service/installer and native acceptance scope.
 
 **Lesson that bit the live node: every `internal/update` test MUST sandbox HOME.**
 The update state file resolves from HOME (`getUserHomeDir`), and the shipped
-`citadel.service` is a systemd USER unit (HOME=/home/jason), so that file is the
+`citadel.service` is a systemd USER unit (HOME=the operator's home), so that file is the
 LIVE node's updater state — not a throwaway. `runOnce` now records a result on
 every terminal path (not just apply-success as before), so a `go test
 ./internal/update/` with no HOME sandbox writes bogus telemetry (e.g.
@@ -4125,6 +5496,65 @@ handler keeps the permanent drain. External-engine `MODULE_SET` also owns a
 separate `BeginDrain()` scope: its failed re-exec path releases only that
 scope after rollback, rather than clearing a concurrent permanent drain.
 
+**Co-browse sessions across a self-update restart (citadel-cli#1546).**
+`update.AutoUpdaterConfig.Busy` (wired to `platform.CobrowseBusy`) defers the
+cycle while a session has a viewer attached or a handoff outstanding, checked
+before download and again before the swap; `AutoUpdater.deferForBusy` owns the
+`deferred_busy` result and the bound (`update.ResolveMaxDefer`, env
+`CITADEL_UPDATE_MAX_DEFER_SECONDS`, 0 never forces). Every in-process exec goes
+through `update.RestartProcess`, which runs the hook `cmd` registers
+(`platform.PrepareSelfRestart`). `platform.recoverSessions` owns re-adoption:
+each session has a registry record (state live/suspended/expired, generation
+counter) in a registry dir that `platform.SetRegistryDirResolver` points at the
+node config dir (the single place the location is chosen; the profile and session
+dirs stay in the temp base). A restart re-adopts a live record under the same id
+only if owner, browser and Xvfb start times, role, CDP identity and dir all
+verify, BEFORE the orphan sweep (which treats a dir owned by our own PID as
+stale). A live record that fails becomes `expired` with its `ended_reason`, never
+a silent delete; suspended records are never touched. Adoption is Linux only
+(`adoptionSupported`); elsewhere it stops sessions cleanly.
+Only the node-wide manager adopts, and only a record whose owner is this very
+process (same PID and start time, as after exec) or, for a full service restart,
+one that passes `platform.verifyDetachedOwner`; local mode and a live sibling's
+records are never adopted or modified. Persistent-profile sessions are sealed and
+stopped by `prepareSelfRestart` on every OS, and ended reasons are recorded on
+every OS.
+
+**Surviving a full service restart (Linux, citadel-cli#1546 item 2).**
+`platform.planCobrowseScope` owns the detach decision and mirrors
+`tmux.PersistentSessionCommand` (#1166): `launchXvfbCobrowseProc` starts each
+session's Xvfb and browser in their own uniquely named transient scope
+(user manager for a user unit, system manager only for a root system unit), so
+the default control-group kill leaves them running. Every other context, or a
+scoped launch that fails, retries as a direct child and logs once; that session
+then dies with a restart as before. The scope names ride in the registry record.
+`verifyDetachedOwner` owns the extra rule for a record whose owner is gone: the
+process is the managed worker (`platform.EnableDetachedCobrowse`, called by
+`runWork`, requires a service manager's `INVOCATION_ID`), the record is from the
+same OS user, the browser and Xvfb are alive in the recorded scopes, and the
+usual start-time, role and CDP checks pass. Any other process, including local
+mode, sweeps such a record instead. `stopScope` is the only way scopes are
+stopped (stop, failed adoption, sweep) and acts only while the recorded PID
+still has its recorded start time and cgroup. `ShutdownSessions` leaves scoped,
+non-persistent sessions running on the worker's shutdown signal; a permanent
+`systemctl stop` therefore leaves them until the next worker start re-adopts or
+sweeps them. Windows is unchanged: its kill-on-close Job Object ends sessions on
+any restart, and a breakaway job is a tracked follow-up.
+
+Detach rules added after review: `platform.StartManagedCobrowse` is the one
+startup call (enable the managed-worker mark, THEN recover); only a
+resolver-backed node manager of the marked worker sets `LaunchOptions.Detach`,
+so local mode and `citadel mcp` always launch directly. A non-worker `Recover`
+leaves a live scoped record and its dir alone. Scope names are validated
+(`validScopeName`, unit is the leaf cgroup component, `--` before the unit)
+before any `systemctl` call. A scoped session outlives a permanent `systemctl
+stop` for at most `CITADEL_COBROWSE_DETACH_GRACE_SECONDS` (default 900, measured
+from the record's last write); after that it is refused and swept, and status
+carries that window as the ended detail. The first failed scoped launch makes
+later launches direct for the process. `INVOCATION_ID` can be inherited by
+desktop terminals, so an interactive `citadel work` started from one is treated
+as the managed worker and detaches its sessions.
+
 **`service.ActiveManagedUnit`** (`internal/service/detect.go`, Linux; a no-op
 stub on `!linux`) is the authority for "is a managed citadel service running
 **on this host**", not "is *this process* service-managed". It scans the
@@ -4138,16 +5568,12 @@ the worker being restarted — using it (or a `CITADEL_SERVICE` env check) from
 `citadel update install` would read the operator's own SSH shell, which never
 inherited the worker's environment, so the gate would silently never fire in
 exactly the scenario #454 reported. `resolveManagedServiceRestartTarget`
-(`cmd/update.go`) layers `ActiveManagedUnit` (the only signal that sees the
-install.sh/packer fleet unit, `citadel-worker.service` — how citadel actually
-ships on most nodes) with the cross-platform `service.Manager.Status()` (the
-only signal on macOS/Windows, and for a `citadel service install`-managed
-Linux node). **This means macOS/Windows detection is already covered, not a
-gap**: `service.Manager.Status()` (`launchd.go`/`windows.go`) is implemented
-on every platform, so a managed launchd/SCM service still gets the warn-vs-
-restart gate even though `ActiveManagedUnit` itself only ever fires on Linux
-(citadel#887 verified this rather than assuming it — read the code before
-concluding the macOS/Windows half of that issue is still open).
+(`cmd/update.go`) instead uses `service.DiscoverActiveWorkers` on Linux for
+the manual update restart path. It inspects arbitrary active service names,
+matches the resolved binary and literal `work` command, and requires one
+verified target. The target is revalidated after draining. It does not expand
+the fixed list of unit files that rematerialization may rewrite. macOS and
+Windows retain `service.Manager.Status()` (`launchd.go`/`windows.go`).
 
 `citadel update install` now warns loudly by default when a managed service is
 detected, and restarts it only with an explicit `--restart` flag.
@@ -4161,8 +5587,9 @@ seam for tests, and also driving the new `citadel service refresh-unit`). Before
 this, `sudo citadel update install` on an up-to-date node exited at "You are
 running the latest version" without ever re-materializing the unit, so a node
 deployed by a pre-#444 binary never received the restart-storm hardening (seen on
-node 1314). The already-latest branch deliberately skips `warnOrRestartManagedService`
-(the binary is unchanged, so there is no old-vs-new split-brain). Separately, the
+a production node). `finishManualNoOp` also honors an explicit `--restart`: a managed
+worker may still run an older image even when the CLI is already current. A
+requested restart without a verified active target exits nonzero. Separately, the
 unprivileged-system-unit remediation (`service.rootRemediationCommand`) resolves
 `os.Executable()` to an ABSOLUTE path and targets the network-free
 `service refresh-unit`, because a bare `sudo citadel …` is "command not found"
@@ -4213,7 +5640,7 @@ runs `citadel init --authkey`, which writes NO device creds
 (`saveDeviceConfigToFile` is reached only on the device-auth path), so
 `hasDeviceConfigured()` is false there and install.sh keeps sole ownership of
 `citadel-worker.service` — there is no competing-unit race. It fires on the
-interactive device-auth enroll (the RM-01/Jetson demo path).
+interactive device-auth enroll (the Jetson demo path).
 
 Two halves:
 - **Scaffold (`ensureNodeScaffoldAt`, root or not):** writes a minimal
@@ -4494,8 +5921,7 @@ Citadel CLI has full cross-platform support for Linux, macOS (darwin), and Windo
   any owner-home fallback — and that path is NOT `$HOME`-scoped, so a test's
   `t.Setenv("HOME", tempdir)` does not redirect it on a dev box where
   `/etc/citadel/config.yaml` already points `node_config_dir` at a real,
-  possibly-live node's directory (this repo's own dev machine is such a box —
-  see the RESUME notes on node 1297). A test that calls
+  possibly-live node's directory (a maintainer's dev machine can be such a box). A test that calls
   `config.SaveX(network.GetNodeConfigDir(), ...)` to seed a scenario silently
   WRITES into that real node's config, not a sandbox — caught only because the
   written file was visible afterward, not because any test failed. The fix
@@ -4561,14 +5987,20 @@ Citadel CLI has full cross-platform support for Linux, macOS (darwin), and Windo
 
 ### GPU Support Notes
 
-**Linux**: Full NVIDIA GPU support via NVIDIA Container Toolkit. Compose files use `driver: nvidia` specification.
+**Linux**: `platform.NvidiaGPUCountForCompose` owns the bounded tri-state observation.
+`services.SelectComposeForHost` chooses the supported CPU variant only on proven
+NVIDIA absence; unknown evidence preserves an existing flavor. `services.ComposeMapForRefresh`
+withholds uncertain variants from boot refresh. See `docs/cpu-compose-selection.md`.
 
 **macOS — no GPU in containers, and the nvidia reservation is NOT ignored (citadel-cli#1048, corrects a stale claim this section made).**
 Docker Desktop for macOS exposes **no GPU to Linux containers** at all — Metal is not passed through to the Linux VM, and there is no nvidia device driver, on Apple Silicon or Intel. The previous claim here ("Metal GPU support in containers", "`driver: nvidia` is ignored", "services still run") was wrong on all three counts: Docker Compose v2 honors `deploy.resources.reservations.devices` outside swarm, so a mandatory `driver: nvidia` reservation makes `docker compose up` **fail container creation** with `could not select device driver "nvidia" with capabilities: [[gpu]]`.
 
-Consequence, owned by `services.darwinCapableServices` / `linuxOnlyServices` (`services/embed.go`) plus the build-tagged `services.OllamaCompose`/`LlamacppCompose` embeds (`services/compose_variants_{other,darwin}.go`):
+Consequence, owned by the per-hardware variant data in `services/variants.go`
+(`HardwareTarget` -> `ComposeVariant`; this replaced `services.darwinCapableServices` /
+`linuxOnlyServices` and the build-tagged `services/compose_variants_{other,darwin}.go`
+embeds in citadel-cli#1367):
 - CUDA-only engines (vllm, sglang, bonsai, diffusers, unlimited-ocr, omnivoice) are not advertised on darwin.
-- ollama and llamacpp ship a **darwin CPU/arm64 compose variant** (`compose/{ollama,llamacpp}.darwin.yml`) that drops the reservation (and, for llamacpp, uses the native-arm64 `:server` CPU image instead of `:server-cuda`). `TestDarwinComposeVariantsOnlyDropGPU` pins that the variant differs from its linux original by exactly that.
+- ollama and llamacpp ship a **darwin CPU/arm64 compose variant** (`compose/{ollama,llamacpp}.darwin.yml`) that drops the reservation (and, for llamacpp, uses the native-arm64 `server` CPU image instead of `server-cuda`, both pinned by digest). `TestDarwinComposeVariantsOnlyDropGPU` pins that the variant differs from its linux original by exactly that.
 - lmstudio was retired from `ServiceMap` entirely (citadel-cli#1066): its pinned image `technovangelist/lm-studio:latest` does not exist on Docker Hub ("object not found"), so it could never pull on any OS, and LM Studio ships no maintained multi-arch headless *server* image (`linuxserver/lm-studio` is an amd64-only Selkies desktop-GUI container, not a headless OpenAI server). Removed rather than left dead. If a real, pullable server image lands, re-add it.
 - The CPU utility services (transcribe, kokoro, tei, extraction) carry no reservation and stay advertised, but their images are amd64-only, so on Apple Silicon they run under Rosetta/QEMU emulation.
 
@@ -4653,6 +6085,75 @@ Docker Desktop on Windows requires WSL2:
 2. `nvidia-smi` in PATH
 3. WMI query: `wmic path win32_VideoController get name` (checks for "nvidia")
 
+### Per-user worker for a standard user (citadel-cli#1867 C3)
+
+A standard user cannot install the LocalSystem service, so `citadel work
+--background` keeps the worker running instead. `cmd.handleBackgroundModes`
+owns the three roles: the launcher (what the HKCU Run value starts) spawns
+`work --supervise` hidden and returns; the supervisor holds
+`service.SupervisorLockPath` (a `worklock.AcquireFile` lock beside the worker
+lock) and runs `service.RunSupervisor`, which owns restart policy (backoff,
+reset after stable uptime, immediate relaunch on
+`update.SupervisorRestartExitCode`, stop on exit 0). On that restart code
+`service.SupervisorHandover` moves supervision to a fresh supervisor started
+from the updated path (spawn, then release, then confirm; retake on failure),
+because a supervisor left on the renamed `.old` image makes the next update's
+`os.Remove(.old)` fail. The worker carries `--supervisor-pid` and
+`--supervisor-lock`. `cmd.supervisedByUserSupervisor` is the only way that
+worker counts as service-managed (`managedByServiceManager`, AGENT_UPDATE's
+`IsService`): the named PID must be the live parent and still hold the
+supervisor lock. The Windows update restart instead keys on the flag alone
+(`update.SetSupervisedRestart`), so a failed probe never spawns a copy. Never
+set `INVOCATION_ID` for it. `service.CheckUserWorkerDir` refuses a node dir
+outside the user's profile; stop requests are per-PID files
+(`service.SupervisorStopPath`) so none is lost to a supervisor that started in
+between. `cmd/work_background_windows.go` owns the process
+flags (the supervisor gets a hidden console, not `DETACHED_PROCESS`, so console
+children never open a window) and puts the worker in a kill-on-close job;
+graceful stop is CTRL_BREAK, and `citadel worker stop` asks through
+`service.SupervisorStopPath`. `service.BuildRunValue` and `service.UserAutostart`
+own the Run value (local drive paths only, no UNC); only `citadel worker
+autostart enable` writes it, and `cmd.enableUserAutostart` refuses an exe this
+user does not own (`update.ExecutableOwnership`).
+
+### Per-user worker on macOS: a LaunchAgent (citadel-cli#1903 M3)
+
+launchd is the supervisor, so none of the Windows `--background` supervisor is
+ported. `service.LaunchAgent` owns the per-user agent (label and plist shape
+shared with the `init` agent through `renderLaunchdPlist`, so an earlier init
+agent is adopted and rewritten only when its content differs). Every side effect
+is a field (`Run` launchctl runner, `StatExe`, `Home`, `Euid`, `WritePlist`), so
+`launchagent_test.go` and `cmd/local_setup_worker_mac_test.go` run on Linux
+with a fake runner and a temp home; `NewUserLaunchAgent` (`user_darwin.go`) is
+the only production wiring. What each method decides: `Enable` writes the plist
+(refuses root, and a binary this user does not own or others can write,
+`checkExe`) and boots out a job loaded from older content; a failed stop rolls the plist back, and a rollback that also fails returns both errors so the kept plist is visible; `Start` is a no-op
+for a running job, refuses a Login Items switch-off (`print-disabled`), empties
+a log past `LaunchAgentLogMaxBytes` (through an `O_NOFOLLOW` descriptor), then
+bootstraps into `gui/<uid>`. There is no legacy `load`/`unload` fallback: those
+verbs act on the caller's session domain (an SSH login has another), so a
+failed bootstrap or bootout fails closed and says to use the desktop session.
+`Stop` boots out by service target (`gui/<uid>/<label>`) and returns nil only
+once `launchctl print` exits 113 ("service not found", the only absent signal;
+any other exit is an error, as is a missing launchctl), so a failed bootout
+that left the job loaded is an error. `checkExe` also refuses a binary whose
+folder (or symlink-target folder) group or other can write, or another user
+owns. `Remove` deletes the plist, and Disconnect keeps it when the stop failed.
+`citadel worker start` is the macOS start command (`citadel service start`
+still has `launchdManager`'s load fallback for the `init` agent and can place
+the label outside `gui/<uid>`, so no macOS copy points at it). Never a LaunchDaemon, never `SUDO_UID`.
+`cmd.darwinSetupWorkerDeps` maps the setup page's three worker steps onto
+`Enable`/`Start` (`startSetupWorker` still refuses unless this page connected
+the PC and `setupPostureHolds`, exactly as on Windows). `cmd.darwinDisconnectDeps`
+swaps `stopWorker` and `disableAutostart` for `Stop` and `Remove`;
+`disconnectThisPC` already skips the logout and key removal when either fails,
+so a KeepAlive worker cannot restart against deleted credentials.
+`cmd.agentChecks` (via `userWorkerStateFromAgent`) is the doctor's and setup
+page's Autostart/Worker/Worker-log lines on macOS; they read launchd only and
+show no log content. `citadel worker autostart enable|disable` and `worker stop`
+map to the same methods on macOS. Native acceptance on Apple Silicon is
+post-merge (checklist in the PR).
+
 ### Known Limitations on Windows
 
 - WSL2 is required (not available on older Windows versions)
@@ -4667,7 +6168,7 @@ Docker Desktop on Windows requires WSL2:
 
 A remote E2E test script (`scripts/windows-e2e-test.sh`) validates the full first-time user experience on a Windows machine via WinRM. It tests: clean → install → init → verify.
 
-**Test machine**: `192.168.2.207` (DESKTOP-6UKHJAN, Windows 11, 8 GiB RAM, user: `acewin`)
+**Test machine**: a Windows 11 machine on the maintainers' LAN (8 GiB RAM, a local test user)
 
 **WinRM prerequisites** (one-time on the Windows machine, elevated PowerShell):
 ```powershell
@@ -4681,7 +6182,7 @@ New-NetFirewallRule -Name "WinRM-HTTP" -DisplayName "WinRM HTTP" -Protocol TCP -
 ```bash
 # Requires pywinrm in a venv
 PYTHON=~/.venvs/winrm/bin/python3 ./scripts/windows-e2e-test.sh \
-  --host 192.168.2.207 --user acewin --password '***' --authkey tskey-auth-xxx
+  --host "$WIN_HOST" --user "$WIN_USER" --password "$WIN_PASSWORD" --authkey tskey-auth-xxx
 ```
 
 **Current test status** (as of v2.3.0):

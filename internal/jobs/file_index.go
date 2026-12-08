@@ -300,6 +300,12 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 			cancelled = true
 			return filepath.SkipAll
 		}
+		if isBotProfilesDir(p, d) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil // a symlinked file into the store: skip only this entry
+		}
 		if d.IsDir() {
 			name := d.Name()
 			if name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".venv" || name == "vendor" {
@@ -368,6 +374,12 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 		}
 
 		hash := hashContent(content)
+		if tooLarge {
+			// The indexed content is the head only, so a plain head hash would
+			// never notice a tail edit past the read budget (issue #1283).
+			// Bind the skip identity to the full size and mtime as well.
+			hash = hashTruncatedIndexFile(content, info.Size(), info.ModTime())
+		}
 
 		prev, wasIndexed, herr := store.FileHashContext(ctx.Context(), p)
 		if herr != nil {
@@ -621,6 +633,12 @@ func countIndexCandidates(root, filePattern string, ctx JobContext) int {
 		if ctx.Context().Err() != nil || ctx.CancelRequestedNow() {
 			return filepath.SkipAll
 		}
+		if isBotProfilesDir(p, d) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil // a symlinked file into the store: skip only this entry
+		}
 		if d.IsDir() {
 			name := d.Name()
 			if name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".venv" || name == "vendor" {
@@ -645,8 +663,9 @@ func countIndexCandidates(root, filePattern string, ctx JobContext) int {
 // os.ReadFile-ing a multi-GB file whole, it reads only the head that will be
 // chunked. The caller indexes this head and reports the file as truncated, so a
 // large text file is partially indexed rather than silently dropped. The hash is
-// computed over this same head (the content actually indexed), so a re-index of
-// an unchanged large file still skips by content hash.
+// computed over this same head plus the file size and mtime
+// (hashTruncatedIndexFile), so a tail edit past the budget forces a re-index
+// while an unchanged large file still skips.
 func readIndexFileHead(path string, maxBytes int64) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -662,6 +681,21 @@ func readIndexFileHead(path string, maxBytes int64) ([]byte, error) {
 func hashContent(content []byte) string {
 	sum := sha256.Sum256(content)
 	return hex.EncodeToString(sum[:])
+}
+
+// hashTruncatedIndexFile binds a truncated file's unchanged-skip identity to
+// more than the indexed head: the head bytes plus the file's full size and
+// mtime. A tail edit past the read budget changes the size (append/truncate)
+// or the mtime (in-place edit), so the stored hash no longer matches and the
+// file is re-indexed instead of being skipped as unchanged (issue #1283). The
+// domain separator keeps this hash distinct from hashContent over the same
+// bytes. An unchanged large file still skips: size, mtime and head are all
+// stable across runs.
+func hashTruncatedIndexFile(content []byte, size int64, modTime time.Time) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "citadel:truncated-file-index:v1:%d:%d:", size, modTime.UnixNano())
+	h.Write(content)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // chunkText splits text into paragraph-aware chunks of roughly chunkTargetBytes,

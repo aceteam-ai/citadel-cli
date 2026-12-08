@@ -29,12 +29,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/composerefresh"
 	"github.com/aceteam-ai/citadel-cli/internal/finetunesafety"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/services"
 )
 
@@ -43,10 +45,10 @@ import (
 // binary version is unchanged it is a cheap no-op. Failures are logged and never
 // abort startup -- a refresh problem must not stop the node from serving jobs.
 func refreshManagedComposeFiles(configDir string) {
-	refreshManagedComposeFilesWithSweep(configDir, composerefresh.Sweep)
+	refreshManagedComposeFilesWithSweep(configDir, composerefresh.Sweep, platform.NvidiaGPUCountForCompose)
 }
 
-func refreshManagedComposeFilesWithSweep(configDir string, sweep func(composerefresh.Options) (composerefresh.Result, error)) {
+func refreshManagedComposeFilesWithSweep(configDir string, sweep func(composerefresh.Options) (composerefresh.Result, error), gpuCount func() int) {
 	if configDir == "" {
 		return
 	}
@@ -64,11 +66,18 @@ func refreshManagedComposeFilesWithSweep(configDir string, sweep func(composeref
 		if err := finetunesafety.RequireAbsent(configDir); err != nil {
 			return err
 		}
+		embedded, missingOnly := services.ComposeRefreshPlan(runtime.GOOS, gpuCount)
+		// Unknown GPU evidence withholds existing CPU/GPU files from refresh,
+		// but a missing file still needs the default embedded template. This
+		// runs before the version fast path so the same binary retries absence.
+		if _, err := composerefresh.MaterializeMissing(servicesDir, missingOnly); err != nil {
+			return err
+		}
 		var sweepErr error
 		res, sweepErr = sweep(composerefresh.Options{
 			ServicesDir:           servicesDir,
 			Version:               Version,
-			Embedded:              services.ServiceMap,
+			Embedded:              embedded,
 			PortManaged:           services.ServiceHostPorts,
 			KnownHistoricalHashes: services.KnownComposeHashes,
 			Recreator:             recreator,
@@ -149,6 +158,12 @@ func enginePortRecreatorUnchecked(service, composePath string, wantHostPort int)
 		return false, nil
 	}
 
+	// aceteam-ai/citadel-cli#2067: refuse a port-move force-recreate when the
+	// workspace cannot be resolved; the recreated container must not bind a
+	// compose ${CITADEL_WORKSPACE:-...} home default.
+	if err := requireWorkspaceForComposeUp(); err != nil {
+		return false, fmt.Errorf("compose recreate for %s failed: %w", service, err)
+	}
 	Log("compose-refresh: %s: host port moved %d -> %d; force-recreating", service, current, wantHostPort)
 	composeArgs := composeFileArgs(composePath, composePath)
 	composeArgs = append(composeArgs, "up", "-d", "--force-recreate")
@@ -235,7 +250,7 @@ func runningPublishedHostPort(engineBin, containerName string) (int, bool) {
 // compose templates were changed to publish on 127.0.0.1 (loopback) instead of
 // 0.0.0.0 by aceteam-ai/aceteam#9523 (PR #1025) and its follow-up sweep
 // aceteam-ai/citadel-cli#1060 (extraction/diffusers/transcribe). These
-// engines have no auth of their own, so a running container left bound to all
+// engines default to loopback, so a running container left bound to all
 // interfaces after an auto-update is the unauthenticated-LLM-on-the-LAN exposure
 // #1025 closed for fresh materializations but could not reach on already-running
 // containers (aceteam-ai/citadel-cli#1030). It is deliberately NARROWER than
@@ -244,14 +259,16 @@ func runningPublishedHostPort(engineBin, containerName string) (int, bool) {
 // pins this set against the actual compose templates so it cannot silently
 // disagree with what #1025/#1060 edited.
 var loopbackDriftEngines = map[string]struct{}{
-	"vllm":          {},
-	"llamacpp":      {},
-	"bonsai":        {},
-	"unlimited-ocr": {},
-	"sglang":        {},
-	"extraction":    {},
-	"diffusers":     {},
-	"transcribe":    {},
+	"ollama":          {},
+	"vllm":            {},
+	"llamacpp":        {},
+	"bonsai":          {},
+	"unlimited-ocr":   {},
+	"granite-docling": {},
+	"sglang":          {},
+	"extraction":      {},
+	"diffusers":       {},
+	"transcribe":      {},
 }
 
 // isWildcardHostIP reports whether a published HostIp means "all interfaces".

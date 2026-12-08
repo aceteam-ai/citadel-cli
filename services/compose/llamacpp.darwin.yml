@@ -1,20 +1,26 @@
 # services/compose/llamacpp.darwin.yml
 #
-# macOS (Apple Silicon / Intel) CPU variant of services/compose/llamacpp.yml,
-# selected at build time by the `//go:build darwin` embed in
-# services/compose_variants_darwin.go (the linux/windows path embeds
-# llamacpp.yml, byte-identical to before). citadel-cli#1048.
+# Shared CPU variant of services/compose/llamacpp.yml. The historical .darwin
+# filename is retained for existing embeds. Darwin selects it at build time;
+# services.SelectComposeForHost also selects it on positively GPU-less Linux.
 #
 # TWO deliberate differences from llamacpp.yml, and ONLY these two (pinned by
 # TestDarwinComposeVariantsOnlyDropGPU in services/darwin_variants_test.go):
 #
-#  1. image: `ghcr.io/ggml-org/llama.cpp:server` (the CPU server build) instead
-#     of `:server-cuda`. The CUDA image needs the nvidia container runtime,
-#     which Docker Desktop for macOS does not provide; the plain `:server` tag is
-#     multi-arch and ships a native linux/arm64 manifest, so it runs natively on
+#  1. image: `ghcr.io/ggml-org/llama.cpp:server-b13004` (the CPU server build,
+#     pinned by digest, see below) instead of `:server-cuda-b13004`. The CUDA
+#     image needs the nvidia container runtime, which Docker Desktop for macOS
+#     does not provide; the plain `server` tags are multi-arch and ship a native
+#     linux/arm64 manifest, so the image runs natively on
 #     Apple Silicon rather than under emulation. The server binary, its CLI
 #     flags, and the /models mount are identical between the two tags, so the
 #     command/ports/volumes below are unchanged.
+#
+#     The image is pinned by digest (citadel-cli#2202) at the same upstream
+#     build as the CUDA file: the multi-arch index (linux/amd64, linux/arm64,
+#     linux/s390x) for build b13004 (llama.cpp a105b1924, published
+#     2026-12-05), which contains the Qwen4 architecture (merged upstream
+#     2026-12-03). Bump both files together; see docs/llamacpp-image-pin.md.
 #
 #  2. the mandatory `deploy.resources.reservations.devices: [{driver: nvidia,
 #     ...}]` block is dropped. macOS exposes no GPU to Linux containers, so that
@@ -25,13 +31,25 @@
 # All bind/port/model comments in llamacpp.yml apply verbatim; see that file.
 services:
   llamacpp:
-    image: ghcr.io/ggml-org/llama.cpp:server
+    image: ghcr.io/ggml-org/llama.cpp:server-b13004@sha256:6b0fd6310fcc703a1a28159848a4c34f4342b739c0bbe3d6ad681ed9b561faca
     container_name: citadel-llamacpp
     ports:
       - "${CITADEL_LLAMACPP_BIND:-127.0.0.1}:${CITADEL_LLAMACPP_HOST_PORT}:8080"
     volumes:
-      - ~/citadel-cache/llamacpp:/models
+      # aceteam-ai/citadel-cli#2203: the host directory is the manifest's
+      # model_store (services.ModelStoreComposeEnv injects both variables at
+      # every `up`, explicitly empty when unset, so the default below renders
+      # the same mount as before; the second adds `:ro` for a store Citadel
+      # does not own).
+      - "${CITADEL_LLAMACPP_MODEL_STORE:-~/citadel-cache/llamacpp}:/models${CITADEL_LLAMACPP_MODEL_STORE_MODE:+:ro}"
+    # Manifest `extra_args:` (citadel-cli#2200) arrive as ONE validated,
+    # space-joined env var, appended LAST so a flag the operator passes wins
+    # over the fixed ones above. services.ExtraArgsComposeEnv owns the
+    # allowlist and injects the variable (explicitly empty when the manifest
+    # sets none) at every `docker compose up` site, so an ambient shell value
+    # can never carry unvalidated flags. Unset, the command is unchanged.
     command: >-
       --host 0.0.0.0
       --port 8080
       ${LLAMACPP_MODEL:+--model} ${LLAMACPP_MODEL:+/models/}${LLAMACPP_MODEL}
+      ${CITADEL_LLAMACPP_EXTRA_ARGS:-}

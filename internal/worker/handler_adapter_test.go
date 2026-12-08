@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 
 	citadelconfig "github.com/aceteam-ai/citadel-cli/internal/config"
@@ -54,7 +53,9 @@ func TestNewLegacyHandlerAdapter(t *testing.T) {
 func TestApplyDeviceConfigHandlerUsesExplicitPermissionDirectory(t *testing.T) {
 	manifestDir := t.TempDir()
 	permissionsDir := t.TempDir()
+	workspaceDir := t.TempDir()
 	handlers := CreateLegacyHandlersWithOpts(LegacyHandlerOpts{
+		WorkspaceDir:   workspaceDir,
 		ConfigDir:      manifestDir,
 		PermissionsDir: permissionsDir,
 	})
@@ -76,6 +77,9 @@ func TestApplyDeviceConfigHandlerUsesExplicitPermissionDirectory(t *testing.T) {
 		}
 		if configHandler.PermissionsDir != permissionsDir {
 			t.Errorf("PermissionsDir = %q, want %q", configHandler.PermissionsDir, permissionsDir)
+		}
+		if configHandler.WorkspaceDir != workspaceDir {
+			t.Errorf("WorkspaceDir = %q, want %q", configHandler.WorkspaceDir, workspaceDir)
 		}
 		return
 	}
@@ -401,7 +405,8 @@ func TestApplyDeviceConfigUpdatesLiveExecutionAndCapabilities(t *testing.T) {
 		t.Fatalf("revoked permissions remain advertised: %v", runner.SupportedJobTypes())
 	}
 	_, err := fileRead.Execute(context.Background(), &Job{ID: "read", Type: JobTypeFileRead}, &NoOpStreamWriter{})
-	if err == nil || !strings.Contains(err.Error(), "disabled by current node permissions") {
+	var refusal *jobs.ShellRefusal
+	if !errors.As(err, &refusal) || refusal.Reason != "files_disabled" {
 		t.Fatalf("revoked file execution did not fail closed: %v", err)
 	}
 }
@@ -710,7 +715,7 @@ func TestAllKnownJobTypesCoversRegisteredHandlers(t *testing.T) {
 	// allKnownJobTypes.
 	for _, jt := range []string{
 		JobTypeShellCommand, JobTypeCobrowse, JobTypeVNCActions,
-		JobTypeVNCScreenshot, JobTypeTmuxSession, JobTypeEmbedding,
+		JobTypeVNCScreenshot, JobTypeEmbedding,
 	} {
 		if _, ok := covered[jt]; !ok {
 			t.Errorf("expected base job type %q to be covered by allKnownJobTypes + registry", jt)

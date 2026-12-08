@@ -11,6 +11,9 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -21,6 +24,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
 	"github.com/aceteam-ai/citadel-cli/internal/nodesession"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/platformhttp"
 	"github.com/aceteam-ai/citadel-cli/internal/tui"
 	"github.com/aceteam-ai/citadel-cli/internal/ui"
 	"github.com/aceteam-ai/citadel-cli/services"
@@ -38,6 +42,7 @@ var (
 	initProvision          bool
 	initRelogin            bool
 	initNewDevice          bool // Force fresh registration, ignoring existing machine mapping
+	initExpectedOrg        string
 	userAddedToDockerGroup bool // Legacy non-Linux Docker provisioning
 )
 
@@ -86,6 +91,22 @@ and system user configuration (requires sudo).`,
   # Full provisioning with verbose output (for debugging)
   sudo citadel init --provision --verbose`,
 	Run: func(cmd *cobra.Command, args []string) {
+		if err := validateInitOrgID(initExpectedOrg); err != nil {
+			fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+			os.Exit(1)
+		}
+		if initExpectedOrg != "" && authkey != "" {
+			fmt.Fprintln(os.Stderr, "❌ --org requires device authorization; it cannot verify an --authkey enrollment")
+			os.Exit(1)
+		}
+		if initExpectedOrg != "" && initRelogin && !initNewDevice {
+			if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+				if err := checkInitOrg(initExpectedOrg, current.OrgID); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ %v; run 'citadel logout --yes' before changing organizations\n", err)
+					os.Exit(1)
+				}
+			}
+		}
 		// E5 owns migration of existing system workers. This read-only gate must
 		// precede identity, auth, network and configuration writes.
 		if initProvision && platform.IsLinux() {
@@ -123,6 +144,11 @@ and system user configuration (requires sudo).`,
 		Debug("nexus configured")
 		Debug("config dir: %s", platform.ConfigDir())
 
+		// New nodes enable automatic updates once, before any network or
+		// configuration work. An existing state file is never overwritten, and
+		// --no-auto-update / CITADEL_AUTO_UPDATE=false persist an opt-out.
+		applyInitAutoUpdateDefault()
+
 		// Refuse an explicit --nexus that differs from the control plane this
 		// node is already enrolled against (citadel-cli#1110). Moving fabrics is
 		// an explicit logout+re-enroll, never a silent state-clearing churn.
@@ -141,6 +167,13 @@ and system user configuration (requires sudo).`,
 		// Handle --relogin: force fresh authentication while preserving network identity
 		// We disconnect but keep tsnet state (machine key) to preserve IP address
 		if initRelogin {
+			if initNewDevice {
+				fmt.Println("Relogin will request a fresh device registration; approve it in the intended organization.")
+			} else if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+				fmt.Printf("Relogin keeps the existing registration with organization %s. To move organizations, run 'citadel logout --yes' first or use --new-device.\n", current.OrgID)
+			} else {
+				fmt.Println("Relogin refreshes authentication while preserving this device's network identity; use logout --yes to change organizations.")
+			}
 			Debug("--relogin flag set, forcing fresh authentication")
 			if network.IsGlobalConnected() {
 				fmt.Print("Disconnecting... ")
@@ -166,6 +199,14 @@ and system user configuration (requires sudo).`,
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "❌ Canceled: %v\n", err)
 			os.Exit(1)
+		}
+		if initExpectedOrg != "" && choice == nexus.NetChoiceVerified {
+			if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+				if err := checkInitOrg(initExpectedOrg, current.OrgID); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ %v; run 'citadel logout --yes' before changing organizations\n", err)
+					os.Exit(1)
+				}
+			}
 		}
 
 		// On macOS, leave a running, self-updating launchd service behind so the
@@ -195,6 +236,9 @@ and system user configuration (requires sudo).`,
 		defer func() { maybeFinishLinuxNodeSetup(choice, nodeName) }()
 
 		if choice == nexus.NetChoiceDevice {
+			if initExpectedOrg != "" {
+				fmt.Printf("Expected organization: %s. Approve the device request in that organization.\n", initExpectedOrg)
+			}
 			// Preflight: verify API is reachable before starting interactive auth
 			Debug("checking API reachability...")
 			if err := nexus.CheckAPIReachable(authServiceURL); err != nil {
@@ -218,6 +262,10 @@ and system user configuration (requires sudo).`,
 					fmt.Fprintf(os.Stderr, "\nAlternative: Generate an authkey at %s/fabric\n", authServiceURL)
 					fmt.Fprintln(os.Stderr, "Then run: citadel init --authkey <your-key>")
 				}
+				os.Exit(1)
+			}
+			if err := checkInitOrg(initExpectedOrg, deviceAuthResult.Token.OrgID); err != nil {
+				fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 				os.Exit(1)
 			}
 
@@ -268,7 +316,7 @@ and system user configuration (requires sudo).`,
 
 			// Reclaim stale node with the same hostname before registering.
 			// This prevents duplicate nodes in the dashboard after live ISO reboots.
-			reclaimStaleNodeByHostname(deviceAuthResult.Token.DeviceAPIToken, nodeName)
+			reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
 
 			fmt.Printf("Connecting as '%s'...\n", nodeName)
 			if err := connectToNetwork(nodeName, deviceAuthResult.Token.Authkey); err != nil {
@@ -298,9 +346,7 @@ and system user configuration (requires sudo).`,
 			}
 
 			// Try to reclaim stale node using saved device config (if available)
-			if savedConfig := getDeviceConfigFromFile(); savedConfig != nil {
-				reclaimStaleNodeByHostname(savedConfig.DeviceAPIToken, nodeName)
-			}
+			reclaimEnrollmentNodes(initNewDevice, nil, nodeName)
 
 			fmt.Printf("Connecting as '%s'...\n", nodeName)
 			if err := connectToNetwork(nodeName, key); err != nil {
@@ -340,6 +386,10 @@ and system user configuration (requires sudo).`,
 						fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 						os.Exit(1)
 					}
+					if err := checkInitOrg(initExpectedOrg, deviceAuthResult.Token.OrgID); err != nil {
+						fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+						os.Exit(1)
+					}
 
 					// Save device config from device auth response
 					if deviceAuthResult.Token.DeviceAPIToken != "" {
@@ -351,14 +401,24 @@ and system user configuration (requires sudo).`,
 							fmt.Fprintf(os.Stderr, "⚠️  Could not save config: %v\n", err)
 						}
 					}
-					// A fresh grant does not authorize the already-connected node.
-					// Refusal requires explicit logout + init so registration uses
-					// the new reservation; a saved bearer is not a completed link.
-					if err := linkDeviceEnrollment(deviceAuthResult); err != nil {
-						_ = network.Disconnect()
+					applyDeviceAuthNexusURL(flagChanged(cmd, "nexus"), deviceAuthResult.Token.NexusURL)
+					nodeName, err = getNodeName()
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "❌ Error getting node name: %v\n", err)
+						os.Exit(1)
+					}
+					reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
+					// A fresh grant does not authorize the already-connected node
+					// (e.g. --relogin reconnected from preserved state). Register
+					// with the grant's key, keeping the machine key, and link that
+					// registration; a saved bearer is not a completed link.
+					if err := registerAndLinkGrantWith(deviceAuthResult, nodeName, grantEnrollmentPrecheck, enrollmentNodeID, network.Disconnect, connectToNetworkForceLogin, linkDeviceEnrollment); err != nil {
 						fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
 						os.Exit(1)
 					}
+				} else {
+					// Do not mistake a saved bearer for a completed current-key link.
+					printDeviceLinkDiagnosticContext(cmd.Context(), os.Stderr, getDeviceConfigFromFile())
 				}
 
 				// Get node name from network status
@@ -398,8 +458,8 @@ and system user configuration (requires sudo).`,
 
 			if authkeyToUse != "" {
 				// Reclaim stale node before registering (if we have a device API token)
-				if deviceAuthResult != nil && deviceAuthResult.Token.DeviceAPIToken != "" {
-					reclaimStaleNodeByHostname(deviceAuthResult.Token.DeviceAPIToken, nodeName)
+				if deviceAuthResult != nil {
+					reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
 				}
 
 				fmt.Printf("Connecting to AceTeam Network as '%s'...\n", nodeName)
@@ -609,8 +669,8 @@ and system user configuration (requires sudo).`,
 
 			if authKey != "" {
 				// Reclaim stale node before registering (if we have a device API token)
-				if deviceAuthResult != nil && deviceAuthResult.Token.DeviceAPIToken != "" {
-					reclaimStaleNodeByHostname(deviceAuthResult.Token.DeviceAPIToken, nodeName)
+				if deviceAuthResult != nil {
+					reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
 				}
 
 				fmt.Println("--- 🌐 Joining network ---")
@@ -676,8 +736,11 @@ and system user configuration (requires sudo).`,
 }
 
 func getSelectedService() (string, error) {
+	if initService == "none" {
+		return "none", nil
+	}
 	if initService != "" {
-		validServices := append(services.GetAvailableServices(), "none")
+		validServices := append(controlCenterAvailableServicesForHost(runtime.GOOS, platform.NvidiaGPUCountForCompose, externalEngineServingForChoices), "none")
 		for _, s := range validServices {
 			if initService == s {
 				return initService, nil
@@ -696,14 +759,7 @@ func getSelectedService() (string, error) {
 
 	selection, err := ui.AskSelect(
 		"Which primary service should this node run?",
-		[]string{
-			"none (Connect to network only)",
-			"vllm (High-throughput OpenAI-compatible API)",
-			"ollama (General purpose, easy to use)",
-			"llamacpp (Versatile GGUF server)",
-			"extraction (Entity/relation extraction, CPU-only)",
-			"diffusers (Text-to-image generation, GPU)",
-		},
+		initialServiceOptionsForHost(runtime.GOOS, platform.NvidiaGPUCountForCompose, externalEngineServingForChoices),
 	)
 	if err != nil {
 		return "", err
@@ -711,35 +767,69 @@ func getSelectedService() (string, error) {
 	return strings.Fields(selection)[0], nil
 }
 
+func initialServiceOptionsForHost(goos string, gpuCount func() int, serving func(context.Context, string, int) ([]string, bool)) []string {
+	available := controlCenterAvailableServicesForHost(goos, gpuCount, serving)
+	options := []string{"none (Connect to network only)"}
+	for _, option := range []string{
+		"vllm (High-throughput OpenAI-compatible API)",
+		"ollama (General purpose, easy to use)",
+		"llamacpp (Versatile GGUF server)",
+		"extraction (Entity/relation extraction, CPU-only)",
+		"diffusers (Text-to-image generation, GPU)",
+	} {
+		if slices.Contains(available, strings.Fields(option)[0]) {
+			options = append(options, option)
+		}
+	}
+	return options
+}
+
 func getNodeName() (string, error) {
+	name, generated, err := resolveNodeName(initNodeName)
+	if err != nil || !generated {
+		return name, err
+	}
+	// Offer a friendlier name when the resolved name is auto-generated.
+	return offerFriendlierName(name), nil
+}
+
+// resolveNodeNameNonInteractive is getNodeName for a caller with no terminal
+// (citadel-cli#1867): an explicit name, else the saved one, else a meaningful
+// OS hostname, else a generated name. It never prompts and never reads the
+// init command's --node-name flag.
+func resolveNodeNameNonInteractive(explicit string) (string, error) {
+	name, _, err := resolveNodeName(explicit)
+	return name, err
+}
+
+// resolveNodeName reports the node name and whether it was generated.
+func resolveNodeName(explicit string) (string, bool, error) {
 	// 1. Explicit --node-name flag always wins
-	if initNodeName != "" {
-		return initNodeName, nil
+	if explicit != "" {
+		return explicit, false, nil
 	}
 
 	// 2. Check if a hostname was previously saved to config (for re-run stability)
 	if saved := getSavedHostname(); saved != "" {
 		Debug("using saved hostname from config: %s", saved)
-		return saved, nil
+		return saved, false, nil
 	}
 
 	// 3. Use the current OS hostname if it's meaningful (user-chosen).
 	//    Skip generic names from live ISOs and fresh installs.
 	if current, err := os.Hostname(); err == nil && !platform.IsGenericHostname(current) {
 		Debug("preserving existing OS hostname: %s", current)
-		return current, nil
+		return current, false, nil
 	}
 
 	// 4. Generate a citadel-<short_id> hostname for generic/missing hostnames.
 	generated, err := platform.GenerateCitadelHostname()
 	if err != nil {
-		return "", fmt.Errorf("could not generate hostname: %w", err)
+		return "", false, fmt.Errorf("could not generate hostname: %w", err)
 	}
 
 	Debug("generated hostname: %s", generated)
-
-	// Offer a friendlier name when the resolved name is auto-generated.
-	return offerFriendlierName(generated), nil
+	return generated, true, nil
 }
 
 // offerFriendlierName interactively offers to replace an auto-generated
@@ -1194,7 +1284,12 @@ func maskToken(token string) string {
 // to the legacy platform.ConfigDir() location for a node registered before
 // this fix.
 func saveDeviceConfigToFile(token *nexus.TokenResponse) error {
-	globalConfigDir := nodeConfigDirFn()
+	return saveDeviceConfigToDir(nodeConfigDirFn(), token)
+}
+
+// saveDeviceConfigToDir is saveDeviceConfigToFile for an explicit node config
+// dir, so the enrollment core and its tests never resolve the machine's own.
+func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) error {
 	globalConfigFile := filepath.Join(globalConfigDir, "config.yaml")
 
 	// Ensure config directory exists
@@ -1341,7 +1436,11 @@ func verifyConfigPersisted(configFile, expectedToken string) error {
 // prior enrollment must be removed, otherwise runWork will prefer the stale
 // device_api_token and silently ignore this newly issued Redis URL.
 func saveRedisURLToConfig(redisURL string) error {
-	globalConfigDir := nodeConfigDirFn()
+	return saveRedisURLToDir(nodeConfigDirFn(), redisURL)
+}
+
+// saveRedisURLToDir is saveRedisURLToConfig for an explicit node config dir.
+func saveRedisURLToDir(globalConfigDir, redisURL string) error {
 	globalConfigFile := filepath.Join(globalConfigDir, "config.yaml")
 
 	// Ensure config directory exists
@@ -1498,7 +1597,7 @@ func generateCitadelConfig(user, nodeName, serviceName, orgID string) (string, e
 	}
 
 	// Always write all available service definitions to allow for easy switching later.
-	for name, content := range services.ServiceMap {
+	for name, content := range services.ComposeMapForHost(runtime.GOOS, platform.NvidiaGPUCountForCompose) {
 		filePath := filepath.Join(servicesDir, name+".yml")
 		if err := os.WriteFile(filePath, []byte(content), 0600); err != nil {
 			return "", err
@@ -1855,6 +1954,39 @@ func configureNvidiaDocker() error {
 // Only overwrites the OS hostname when the current hostname is generic (live ISO,
 // fresh install). User-chosen hostnames are preserved.
 func connectToNetwork(nodeName, authKey string) error {
+	return connectToNetworkOpts(nodeName, authKey, false)
+}
+
+// connectToNetworkForceLogin is connectToNetwork for a fresh grant's key on a
+// host that kept its saved state: tsnet would otherwise ignore the key and
+// resume the previous registration.
+func connectToNetworkForceLogin(nodeName, authKey string) error {
+	return connectToNetworkOpts(nodeName, authKey, true)
+}
+
+func connectToNetworkOpts(nodeName, authKey string, forceLogin bool) error {
+	ip, err := registerOnNetwork(nodeName, authKey, forceLogin)
+	if err != nil {
+		return err
+	}
+	if ip != "" {
+		fmt.Printf("   IP: %s\n", ip)
+	}
+	return nil
+}
+
+// registerOnNetwork registers this host with authKey against the package-level
+// control and auth URLs. See registerOnNetworkWith.
+func registerOnNetwork(nodeName, authKey string, forceLogin bool) (string, error) {
+	return registerOnNetworkWith(nodeName, authKey, forceLogin, nexusURL, authServiceURL)
+}
+
+// registerOnNetworkWith registers this host with authKey on controlURL,
+// records the registered node ID for the device link and disconnects so tsnet
+// flushes its state. authURL is the API whose private CA, if any, is
+// persisted. It returns the network IP it was assigned, and prints nothing.
+// Every failure after the connection was established disconnects.
+func registerOnNetworkWith(nodeName, authKey string, forceLogin bool, controlURL, authURL string) (string, error) {
 	// Record the pre-registration OS hostname (once) so it can be restored
 	// later via 'citadel rename'. saveOriginalHostnameToConfig is a no-op if an
 	// original hostname has already been recorded.
@@ -1886,8 +2018,9 @@ func connectToNetwork(nodeName, authKey string) error {
 
 	config := network.ServerConfig{
 		Hostname:   nodeName,
-		ControlURL: nexusURL, // From root.go
+		ControlURL: controlURL,
 		AuthKey:    authKey,
+		ForceLogin: forceLogin,
 	}
 
 	// A failed connect must not leave an earlier registration's ID for the
@@ -1895,36 +2028,33 @@ func connectToNetwork(nodeName, authKey string) error {
 	setRegisteredNodeID("")
 	srv, err := network.Connect(ctx, config)
 	if err != nil {
-		return fmt.Errorf("failed to connect: %w", err)
+		return "", fmt.Errorf("failed to connect: %w", err)
 	}
-	if err := persistPrivateCATrust(authServiceURL, nexusURL); err != nil {
+	if err := persistPrivateCATrust(authURL, controlURL); err != nil {
 		_ = network.Disconnect()
-		return err
+		return "", err
 	}
 
 	// Persist the control URL we just enrolled against so every later reconnect
 	// (citadel work, control center, recoverStaleVPN) targets the SAME control
 	// plane instead of the compiled-in default (citadel-cli#1110). We persist
-	// the URL actually used to connect (nexusURL), guaranteeing persisted ==
-	// connected.
-	persistNexusURLBestEffort(nexusURL)
+	// the URL actually used to connect, guaranteeing persisted == connected.
+	persistNexusURLBestEffort(controlURL)
 	// The first successful enroll fixes the durable session mode. Authkey-only
 	// nodes are presence-only; device-authorized nodes default to workers.
 	if _, err := nodesession.LoadOrInitialize(network.GetNodeConfigDir(), hasDeviceConfigured()); err != nil {
-		return fmt.Errorf("persist node session mode: %w", err)
+		_ = network.Disconnect()
+		return "", fmt.Errorf("persist node session mode: %w", err)
 	}
 
 	ip, _ := srv.GetIPv4()
-	if ip != "" {
-		fmt.Printf("   IP: %s\n", ip)
-	}
 
 	// Disconnect cleanly so tsnet flushes its state files, then the
 	// post-Close chown in Disconnect() fixes ownership for the non-root
 	// worker process. The work command re-establishes its own connection.
 	recordRegistrationThenDisconnect(ctx, srv.Status, network.Disconnect)
 
-	return nil
+	return ip, nil
 }
 
 // recordRegistrationThenDisconnect records the registered node ID and only
@@ -1944,6 +2074,13 @@ func recordRegistrationThenDisconnect(ctx context.Context, status func(context.C
 //
 // The call is best-effort: failures are logged but do not block init.
 func reclaimStaleNodeByHostname(apiToken, hostname string) {
+	reclaimStaleNodeByHostnameWith(authServiceURL, apiToken, hostname, func(msg string) { fmt.Println(msg) })
+}
+
+// reclaimStaleNodeByHostnameWith is reclaimStaleNodeByHostname against an
+// explicit auth service, reporting a completed reclaim through notify (nil:
+// report nothing).
+func reclaimStaleNodeByHostnameWith(authURL, apiToken, hostname string, notify func(string)) {
 	if apiToken == "" || hostname == "" {
 		return
 	}
@@ -1953,14 +2090,14 @@ func reclaimStaleNodeByHostname(apiToken, hostname string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	result, err := nexus.ReclaimStaleNode(ctx, authServiceURL, apiToken, hostname)
+	result, err := nexus.ReclaimStaleNode(ctx, authURL, apiToken, hostname)
 	if err != nil {
 		Debug("stale node reclaim failed (non-fatal): %v", err)
 		return
 	}
 
-	if result.Reclaimed {
-		fmt.Printf("   Reclaimed stale node '%s' (previous registration cleaned up)\n", hostname)
+	if result.Reclaimed && notify != nil {
+		notify(fmt.Sprintf("   Reclaimed stale node '%s' (previous registration cleaned up)", hostname))
 	}
 	Debug("reclaim result: %s", result.Message)
 }
@@ -1991,7 +2128,7 @@ func ensureNodeIdentity(baseURL string) {
 
 // ensureNodeIdentityWithStore is the store-injected core of ensureNodeIdentity,
 // split out so tests can drive a hermetic temp-dir store rather than the real
-// machine-convergent (and, on this dev box, node-1297-pinned) directory.
+// machine-convergent (and, on this dev box, dev-node-pinned) directory.
 func ensureNodeIdentityWithStore(store *nodeidentity.Store, baseURL string) {
 	if _, err := store.GetOrCreateKey(); err != nil {
 		// Non-fatal: a node without an identity key simply pairs with an authkey
@@ -2005,7 +2142,7 @@ func ensureNodeIdentityWithStore(store *nodeidentity.Store, baseURL string) {
 	// stalls the init happy path. 503 (CA not activated) degrades silently.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: platformhttp.New(baseURL, platformhttp.Options{})}
 	if err := store.FetchCAChain(ctx, baseURL, client); err != nil {
 		Debug("fabric CA chain fetch skipped (non-fatal): %v", err)
 		return
@@ -2018,6 +2155,22 @@ type DockerPsResult struct {
 	Image string `json:"Image"`
 }
 
+var initOrgIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+func validateInitOrgID(expected string) error {
+	if expected != "" && !initOrgIDPattern.MatchString(expected) {
+		return fmt.Errorf("--org must be an organization ID using letters, digits, '-' or '_'")
+	}
+	return nil
+}
+
+func checkInitOrg(expected, actual string) error {
+	if expected == "" || expected == actual {
+		return nil
+	}
+	return fmt.Errorf("device authorization returned a different organization; enrollment stopped before saving credentials")
+}
+
 func init() {
 	rootCmd.AddCommand(initCmd)
 	initCmd.Flags().StringVar(&authkey, "authkey", "", "The pre-authenticated key to join the network")
@@ -2028,6 +2181,7 @@ func init() {
 	initCmd.Flags().BoolVar(&initProvision, "provision", false, "Full provisioning with rootless Podman on Linux, NVIDIA toolkit, and services (requires sudo)")
 	initCmd.Flags().BoolVar(&initRelogin, "relogin", false, "Force re-authentication while preserving IP address")
 	initCmd.Flags().BoolVar(&initNewDevice, "new-device", false, "Force fresh registration, ignoring existing machine mapping")
+	initCmd.Flags().StringVar(&initExpectedOrg, "org", "", "Require device authorization to return this organization ID")
 	// Deprecated: --network-only is now the default behavior
 	initCmd.Flags().BoolVar(&initNetworkOnly, "network-only", false, "Deprecated: network-only is now the default")
 	initCmd.Flags().MarkHidden("network-only")

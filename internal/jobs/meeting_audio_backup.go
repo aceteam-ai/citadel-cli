@@ -2,7 +2,7 @@
 //
 // Sovereign meeting-audio backup — the NODE side (aceteam#5097, epic #5097).
 //
-// Product decision (Jason): after a call is recorded, the lossless WAV stays on
+// Product decision (Owner): after a call is recorded, the lossless WAV stays on
 // the user's own Citadel node AND a default-on, Opus-compressed backup is
 // uploaded to the AceTeam backend — a dual copy. This file implements that
 // backup:
@@ -38,6 +38,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
+	"github.com/aceteam-ai/citadel-cli/internal/platformhttp"
 )
 
 const (
@@ -198,7 +199,7 @@ func (h *MeetingJoinHandler) uploadAudioBackup(ctx JobContext, job *nexus.Job, p
 	}
 	client := h.backupHTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: meetingUploadTimeout}
+		client = &http.Client{Timeout: meetingUploadTimeout, Transport: platformhttp.New(baseURL, platformhttp.Options{})}
 	}
 	uctx, ucancel := context.WithTimeout(ctx.Context(), meetingUploadTimeout)
 	defer ucancel()

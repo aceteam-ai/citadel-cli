@@ -1,19 +1,8 @@
 # services/compose/ollama.yml
 #
-# Defaults to an ALL-INTERFACES (0.0.0.0) host publish, deliberately, unlike
-# vllm/llamacpp/bonsai/unlimited-ocr/sglang (aceteam-ai/aceteam#9523):
-# internal/apps/catalog.go points at least one catalog app's OLLAMA_BASE_URL at
-# `http://host.docker.internal:11434`, and a container reaching the host via
-# host.docker.internal lands on the docker0 bridge gateway (e.g. 172.17.0.1 on
-# Linux), not 127.0.0.1. A bare loopback publish would refuse that connection
-# and break the app, so ollama's #1023 bind hatch defaults to all-interfaces
-# (`${CITADEL_OLLAMA_BIND:-0.0.0.0}`) rather than loopback -- this keeps the
-# catalog-app consumer working byte-identically to before while still giving an
-# operator who does NOT use that path an explicit way to tighten it: set
-# `bind: loopback` on this service in citadel.yaml and citadel injects
-# CITADEL_OLLAMA_BIND=127.0.0.1 at `up` (services.BindEnv). Because the default
-# is all-interfaces (ollama has no auth of its own), `citadel doctor`/`citadel
-# status` flag this service as LAN-exposed so the operator is aware.
+# The host publish defaults to loopback. The ollama-webui catalog app joins
+# the compose network and connects to citadel-ollama:11434 directly.
+# An explicit `bind: all` in citadel.yaml still opts into a wider host publish.
 # services.ResolvePortSpecBind is the bind authority.
 #
 # OLLAMA_MAX_LOADED_MODELS (aceteam-ai/citadel-cli#1209) caps how many models
@@ -31,9 +20,12 @@ services:
     image: docker.io/ollama/ollama:latest
     container_name: citadel-ollama
     ports:
-      - "${CITADEL_OLLAMA_BIND:-0.0.0.0}:11434:11434"
+      - "${CITADEL_OLLAMA_BIND:-127.0.0.1}:11434:11434"
     environment:
       - OLLAMA_MAX_LOADED_MODELS
+      # citadel-cli#1560: manifest ollama_keep_alive (-1 or a duration); explicit
+      # empty when unset. See services/ollama_keepalive.go.
+      - OLLAMA_KEEP_ALIVE
     volumes:
       # Mount a user-accessible directory for Ollama models
       - ~/citadel-cache/ollama:/root/.ollama

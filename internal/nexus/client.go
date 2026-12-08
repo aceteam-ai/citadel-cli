@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platformhttp"
 )
 
 type Node struct {
@@ -20,9 +22,11 @@ type Node struct {
 }
 
 type Job struct {
-	ID      string            `json:"id"`
-	Type    string            `json:"type"`
-	Payload map[string]string `json:"payload"`
+	// SourceQueue is transport evidence, never accepted from a job payload.
+	SourceQueue string            `json:"-"`
+	ID          string            `json:"id"`
+	Type        string            `json:"type"`
+	Payload     map[string]string `json:"payload"`
 }
 
 type JobStatusUpdate struct {
@@ -52,7 +56,8 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 	c := &Client{
 		baseURL: baseURL,
 		httpClient: &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout:   15 * time.Second,
+			Transport: platformhttp.New(baseURL, platformhttp.Options{}),
 		},
 	}
 	for _, opt := range opts {

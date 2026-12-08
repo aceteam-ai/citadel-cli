@@ -57,8 +57,10 @@ func TestComposeCommandInjectsHostPortEnv(t *testing.T) {
 // TestComposeCommandInjectsWorkspaceEnv is the regression guard for #525: every
 // cmd/ compose invocation (including read-only ones like `citadel status` ps)
 // must carry CITADEL_WORKSPACE so compose files that bind-mount the workspace
-// via ${CITADEL_WORKSPACE:?...} (transcribe, meeting) interpolate. Mirrors
-// internal/jobs TestComposeEnv_InjectsWorkspace for the CLI/TUI tree.
+// interpolate. transcribe uses the strict ${CITADEL_WORKSPACE:?...} guard;
+// meeting's `:-` default is only a fallback for a manual `docker compose down`
+// (#1783), never what a citadel path relies on. Mirrors internal/jobs
+// TestComposeEnv_InjectsWorkspace for the CLI/TUI tree.
 func TestComposeCommandInjectsWorkspaceEnv(t *testing.T) {
 	ws := t.TempDir()
 	t.Setenv("CITADEL_WORKSPACE", ws)
@@ -76,11 +78,11 @@ func TestComposeCommandInjectsWorkspaceEnv(t *testing.T) {
 // TestComposeEnvWorkspaceDefaultsAndNeverEmpty verifies that with no workspace
 // configured, composeEnv falls back to the absolute ~/citadel-node/workspace
 // default and never leaves an effective empty CITADEL_WORKSPACE= (which would
-// still fail the :? guard, or worse, mount the wrong path). Mirrors
+// still fail transcribe's :? guard, or worse, mount the wrong path). Mirrors
 // internal/jobs TestComposeEnv_NoWorkspaceLeavesEnvUntouched.
 func TestComposeEnvWorkspaceDefaultsAndNeverEmpty(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	useCmdFixtureHome(t, home)
 	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir
 	t.Setenv("CITADEL_WORKSPACE", "")
 

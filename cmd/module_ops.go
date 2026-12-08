@@ -47,7 +47,7 @@ import (
 // converge loop is not idempotent telemetry, and two loops on one node would
 // double-apply install/uninstall.
 //
-// nodeID MUST be the Headscale numeric node ID (e.g. "1084"), NOT the hostname
+// nodeID MUST be the Headscale numeric node ID (e.g. "4321"), NOT the hostname
 // (aceteam#535). The desired-state serve endpoint matches rows by a raw
 // `.eq("node_id", <path param>)` against `fabric_node_status.node_id` (the
 // Headscale numeric ID the backend upserts from heartbeats); a hostname never
@@ -108,10 +108,10 @@ func newLiveModuleOps(log func(format string, args ...any)) *liveModuleOps {
 	}
 	return &liveModuleOps{
 		log:                   log,
-		startFn:               startService,                   // cmd/service.go: docker compose up -d
-		composeDown:           stopServiceByCompose,           // cmd/stop.go: docker compose down
-		isRunning:             containerIsRunning,             // docker inspect state
-		composeServiceRunning: composeServiceContainerRunning, // docker compose -p <project> ps <service>
+		startFn:               func(name, path string) error { return startService(name, path) }, // cmd/service.go: docker compose up -d
+		composeDown:           stopServiceByCompose,                                              // cmd/stop.go: docker compose down
+		isRunning:             containerIsRunning,                                                // docker inspect state
+		composeServiceRunning: composeServiceContainerRunning,                                    // docker compose -p <project> ps <service>
 	}
 }
 
@@ -486,13 +486,20 @@ func composeServiceContainerRunning(project, service string) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, "-p", project, "ps", "-q", service).Output()
+	cmd := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, "-p", project, "ps", "-q", service)
+	// `compose ps` interpolates the service's file too, so a workspace-bind
+	// compose (transcribe's :? guard, meeting's :- default) needs the same env
+	// every other citadel compose path injects (#1783). This is a read-only
+	// health probe: composeEnvProbe resolves the workspace without creating it
+	// (#2067).
+	cmd.Env = composeEnvProbe()
+	out, err := cmd.Output()
 	if err != nil {
 		return false
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if id := strings.TrimSpace(line); id != "" {
-			return containerRunning(id)
+			return validContainerID(id) && containerRunning(id)
 		}
 	}
 	return false

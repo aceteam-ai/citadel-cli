@@ -65,6 +65,16 @@ func (h *LlamaCppInferenceHandler) Execute(ctx JobContext, job *nexus.Job) ([]by
 	// (${CITADEL_LLAMACPP_BIND:-127.0.0.1}:${CITADEL_LLAMACPP_HOST_PORT}:8080)
 	// resolves.
 	restartCmd.Env = append(restartCmd.Env, services.HostPortEnv()...)
+	// Keep the CITADEL_WORKSPACE injection contract every citadel compose path
+	// follows. llamacpp's compose has no workspace bind today, but a future one
+	// must not silently depend on a compose default (#1783). An unresolved
+	// workspace is a hard failure (#2067); split out so the refusal is
+	// unit-testable without a container runtime.
+	workspaceDir, wsErr := llamacppComposeWorkspace(modelFile, homeDir)
+	if wsErr != nil {
+		return nil, wsErr
+	}
+	restartCmd.Env = append(restartCmd.Env, "CITADEL_WORKSPACE="+workspaceDir)
 	// Honor an operator's aceteam-ai/citadel-cli#1023 `bind:` opt-in here too
 	// (this force-recreate path does not go through ServiceHandler.serviceStart,
 	// the primary bind-injection site). Best-effort: without it the compose
@@ -72,8 +82,9 @@ func (h *LlamaCppInferenceHandler) Execute(ctx JobContext, job *nexus.Job) ([]by
 	// bind unset / unreadable manifest simply falls through to loopback. The
 	// manifest is the sibling of the compose file's ~/citadel-node dir.
 	manifestPath := filepath.Join(homeDir, "citadel-node/citadel.yaml")
-	restartCmd.Env = append(restartCmd.Env,
-		bindEnvForService("llamacpp", manifestServiceBindFromFile(manifestPath, "llamacpp"))...)
+	// Bind, extra_args and model_store entries from the manifest, each
+	// best-effort (see the function for the per-entry rules).
+	restartCmd.Env = llamacppModelSwapManifestEnv(restartCmd.Env, manifestPath, job.ID, ctx.Log)
 
 	if output, err := restartCmd.CombinedOutput(); err != nil {
 		return output, fmt.Errorf("failed to restart llama.cpp service with new model: %w", err)
@@ -142,6 +153,23 @@ func (h *LlamaCppInferenceHandler) performInference(prompt string) ([]byte, erro
 	return []byte(content), nil
 }
 
+// llamacppComposeWorkspace resolves the workspace the model-swap compose up
+// must inject as CITADEL_WORKSPACE: the env value when set, else the
+// ~/citadel-node/workspace home default. An unresolved workspace is a hard
+// failure (aceteam-ai/citadel-cli#2067): injecting nothing would let a future
+// workspace bind on llamacpp.yml fall back to the compose file's :- home
+// default instead of failing loudly.
+func llamacppComposeWorkspace(modelFile, homeDir string) (string, error) {
+	workspaceDir := os.Getenv("CITADEL_WORKSPACE")
+	if workspaceDir == "" && homeDir != "" {
+		workspaceDir = filepath.Join(homeDir, "citadel-node", "workspace")
+	}
+	if workspaceDir == "" {
+		return "", fmt.Errorf("node workspace unresolved (no CITADEL_WORKSPACE and no home directory); refusing compose up for model %s (#2067)", modelFile)
+	}
+	return workspaceDir, nil
+}
+
 func getUserHomeDir() string {
 	if sudoUser := platform.GetSudoUser(); sudoUser != "" {
 		homeDir, err := platform.HomeDir(sudoUser)
@@ -149,6 +177,37 @@ func getUserHomeDir() string {
 			return homeDir
 		}
 	}
-	homeDir, _ := os.UserHomeDir()
+	homeDir, _ := platform.UserHomeDir()
 	return homeDir
+}
+
+// llamacppModelSwapManifestEnv appends the manifest-derived env entries for the
+// legacy model-swap force-recreate: the #1023 bind opt-in, the #2200 validated
+// extra_args and the #2203 model_store mount for the llamacpp service.
+// Best-effort: a refused extra_args/model_store list degrades to its explicit
+// empty entry and is logged through log, never fails the swap. The manifest is
+// the sibling of the compose file's ~/citadel-node dir. Split out so this call
+// site's env contract is unit-testable without a container runtime
+// (aceteam-ai/citadel-cli#2218).
+func llamacppModelSwapManifestEnv(env []string, manifestPath, jobID string, log func(level, format string, args ...any)) []string {
+	// Honor an operator's aceteam-ai/citadel-cli#1023 `bind:` opt-in here too
+	// (this force-recreate path does not go through ServiceHandler.serviceStart,
+	// the primary bind-injection site). Best-effort: without it the compose
+	// ${CITADEL_LLAMACPP_BIND:-127.0.0.1} default keeps this loopback-only, so a
+	// bind unset / unreadable manifest simply falls through to loopback.
+	env = append(env, bindEnvForService("llamacpp", manifestServiceBindFromFile(manifestPath, "llamacpp"))...)
+	// aceteam-ai/citadel-cli#2200: keep the operator's validated extra_args on
+	// this force-recreate too (and pin an explicit empty value otherwise), so a
+	// model swap does not silently drop them or let an ambient value through.
+	env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, "llamacpp")
+	if eaErr != nil && log != nil {
+		log("warn", "     - [Job %s] extra_args ignored: %v", jobID, eaErr)
+	}
+	// aceteam-ai/citadel-cli#2203: keep the configured model store mounted
+	// across this force-recreate (explicit empty entries otherwise).
+	env, msErr := modelStoreComposeEnvFromManifest(env, manifestPath, "llamacpp")
+	if msErr != nil && log != nil {
+		log("warn", "     - [Job %s] model_store ignored: %v", jobID, msErr)
+	}
+	return env
 }

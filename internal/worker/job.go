@@ -28,6 +28,9 @@ import (
 // Job represents a unit of work to be processed.
 // This is the common job format used internally, regardless of source.
 type Job struct {
+	// Opaque capture prevents reflective formatting from walking into the
+	// delivery control client, credential, terminal bytes or publisher.
+	delivery func() *durableDelivery `json:"-"`
 	// Passive delivery-scoped wall observations, never scheduling authority.
 	clock *deliveryClock `json:"-"`
 	// Passive original delivery snapshot, not handler execution authority.
@@ -188,6 +191,7 @@ const (
 // JobTypeFileReadRangeV1 is the bounded binary range contract for large files.
 const JobTypeFileReadRangeV1 = "FILE_READ_BYTES_RANGE_V1"
 const JobTypeFileReadRangeV2 = "FILE_READ_BYTES_RANGE_V2"
+const JobTypeSynthesizeSpeechStream = "SYNTHESIZE_SPEECH_STREAM" // Stream framed voice-clone audio for a live turn.
 
 // Common job types used across sources.
 //
@@ -213,6 +217,7 @@ const (
 	JobTypeFileWrite          = "FILE_WRITE"           // Write a file to the workspace
 	JobTypeFileWriteBytes     = "FILE_WRITE_BYTES"     // Write a file from raw base64-encoded bytes (binary-safe)
 	JobTypeFileFetch          = "FILE_FETCH"           // Stage an exact coordinator capability into the workspace
+	JobTypeObjectPull         = "OBJECT_PULL"          // Stream a private HTTPS object into the workspace
 	JobTypeFileEdit           = "FILE_EDIT"            // Edit (string replace) a file in the workspace
 	JobTypeFileList           = "FILE_LIST"            // List directory contents in the workspace
 	JobTypeFileSearch         = "FILE_SEARCH"          // Search for text across files in the workspace
@@ -247,11 +252,14 @@ const (
 	JobTypeFineTuneStart      = "FINETUNE_START"       // Train a node-local adapter on the pinned GPU node
 	JobTypeExposeSet          = "EXPOSE_SET"           // Expose a local service on the gateway with private/org/link visibility (issue #598)
 	JobTypeExposeList         = "EXPOSE_LIST"          // Read back this node's durable exposure inventory (issue #944)
+	JobTypeLaneInventory      = "LANE_INVENTORY"       // Bounded read-only lane inventory, exact own-node stream only (#1699)
+	JobTypeLaneOperation      = "LANE_OPERATION"       // Scrubbed capture or guarded once-per-offer send on a tmux lane pane (#1659)
 	JobTypeUnexpose           = "UNEXPOSE"             // Remotely revoke a gateway exposure (issue #944)
 	JobTypeMeetingJoin        = "MEETING_JOIN"         // Auto-join a video call, record + transcribe it node-locally (aceteam#5098)
 	JobTypeHuddleJoin         = "HUDDLE_JOIN"          // Join a native AceTeam huddle AS the agent (headless bot page) + confirm presence (aceteam#7081)
 	JobTypeHuddleTeardown     = "HUDDLE_TEARDOWN"      // Exact-attempt meetingd cleanup; always routable for durable lifecycle recovery
 	JobTypeDocumentRasterize  = "document_rasterize"   // Render selected PDF pages to images on this node so a scan can reach an OCR model (issue #675)
+	JobTypeDocumentParse      = "DOCUMENT_PARSE"       // Parse one page image or PDF page into Markdown + blocks with a node document_parse engine (citadel-cli#2298)
 	JobTypeShowPairingCode    = "SHOW_PAIRING_CODE"    // Render a node:exec pairing code on this node's console (issue #659)
 	JobTypeClearPairingCode   = "CLEAR_PAIRING_CODE"   // Clear a displayed node:exec pairing code (issue #659)
 	JobTypeVoiceManage        = "VOICE_MANAGE"         // Enroll/list/delete consented voices on the local voice-clone module (issue #1248). Per-node stream only, fail closed.
@@ -309,6 +317,7 @@ var allKnownJobTypes = []string{
 	JobTypeFileWrite,
 	JobTypeFileWriteBytes,
 	JobTypeFileFetch,
+	JobTypeObjectPull,
 	JobTypeFileEdit,
 	JobTypeFileList,
 	JobTypeFileSearch,
@@ -333,6 +342,7 @@ var allKnownJobTypes = []string{
 	JobTypeCobrowseSession,
 	JobTypeTranscribeAudio,
 	JobTypeSynthesizeSpeech,
+	JobTypeSynthesizeSpeechStream,
 	JobTypeMediaGenerate,
 	JobTypeAgentUpdate,
 	JobTypeWorkerControl,
@@ -343,11 +353,15 @@ var allKnownJobTypes = []string{
 	JobTypeFineTuneStart,
 	JobTypeExposeSet,
 	JobTypeExposeList,
+	JobTypeLaneInventory,
+	JobTypeLaneOperation,
+	JobTypeSessionTranscriptRead,
 	JobTypeUnexpose,
 	JobTypeMeetingJoin,
 	JobTypeHuddleJoin,
 	JobTypeHuddleTeardown,
 	JobTypeDocumentRasterize,
+	JobTypeDocumentParse,
 	JobTypeShowPairingCode,
 	JobTypeClearPairingCode,
 	JobTypeVoiceManage,
@@ -390,16 +404,17 @@ var allKnownJobTypes = []string{
 //     `desktop` permission, also default-DENY.
 //   - config dir: SERVICE_START/SERVICE_STOP/SERVICE_STATUS register only when
 //     ConfigDir != "" (a resolved citadel.yaml manifest directory).
-//   - meeting: MEETING_JOIN registers only when WorkspaceDir != "" and the
-//     node's meeting capability is enabled (config.LoadMeeting(...).MeetingEnabled,
+//   - meeting: MEETING_JOIN is dispatchable only when WorkspaceDir != "" and the
+//     node's live meeting capability is enabled (MeetingEnabled, falling back to
+//     config.LoadMeeting(...).MeetingEnabled,
 //     default-on). HUDDLE_JOIN does not need a workspace, but it is gated by the
 //     same meeting-capability toggle.
 //
-// A type absent from this map but also absent from a node's registered
-// handlers is either genuinely unsupported by this build (not in
-// allKnownJobTypes at all) or unconditionally registered and thus never
-// reaches failUnsupportedJobType in a gated state.
+// Current registrationRefusals take precedence over this fallback catalog.
+// Any other known type with no runnable handler is a handler_unavailable
+// refusal. Only a type absent from allKnownJobTypes receives the update hint.
 var gatedJobTypeReasons = map[string]string{
+	JobTypeShellCommand:       "shell execution requires a supported Unix platform and the node's Shell permission; enable Shell in the AceTeam control center on a supported node",
 	JobTypeFileRead:           "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileReadBytes:      "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileReadRangeV1:    "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
@@ -407,6 +422,7 @@ var gatedJobTypeReasons = map[string]string{
 	JobTypeFileWrite:          "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileWriteBytes:     "this node has no workspace directory configured",
 	JobTypeFileFetch:          "FILE_FETCH requires supported Linux anonymous staging, a workspace, Files permission and a trusted HTTPS coordinator origin",
+	JobTypeObjectPull:         "OBJECT_PULL requires supported Linux anonymous staging, a workspace and Files permission",
 	JobTypeFileEdit:           "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileList:           "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileSearch:         "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
@@ -422,4 +438,5 @@ var gatedJobTypeReasons = map[string]string{
 	JobTypeServiceStatus:      "this node has no citadel.yaml manifest / config directory configured",
 	JobTypeMeetingJoin:        "this node has no workspace directory configured, or its meeting capability is toggled off",
 	JobTypeHuddleJoin:         "this node's meeting capability is toggled off",
+	JobTypeDocumentParse:      "no document_parse engine (unlimited-ocr or granite-docling) is installed on this node",
 }

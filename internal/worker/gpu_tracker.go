@@ -97,6 +97,11 @@ var gpuBoundJobTypes = map[string]struct{}{
 	JobTypeVLLMInference:     {},
 	JobTypeOllamaInference:   {},
 	JobTypeLLMInference:      {}, // Redis worker format ("llm_inference"), all fabric inference (issue #590)
+	// DOCUMENT_PARSE runs the same GPU-resident vLLM engines OCR rode on through
+	// llm_inference (unlimited-ocr), so it takes the same slot gate and the same
+	// always-async inference lane: a long parse must not block claims on a
+	// maxConcurrency=1 node (citadel-cli#2298).
+	JobTypeDocumentParse: {},
 }
 
 // needsGPUSlot reports whether jobType should acquire a GPU slot from the

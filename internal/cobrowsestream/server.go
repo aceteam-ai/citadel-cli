@@ -38,6 +38,56 @@ type Session interface {
 	MarkAttached(id string) bool
 	// MarkDetached returns the session to running when the viewer disconnects.
 	MarkDetached(id string) bool
+	// ViewerHasControl is true only after explicit handoff. It is checked on
+	// every input frame so resume can revoke control while the stream stays open.
+	ViewerHasControl(id string) bool
+}
+
+// SessionActivity is an optional Session extension reporting when the agent
+// last ran an action on a session (citadel-cli#1631). The stream writer treats
+// the session as ACTIVE for agentActionWindow after that moment, so agent-driven
+// repaints stream at the active rate even while no viewer is sending input. A
+// Session without it is paced by viewer input recency alone.
+type SessionActivity interface {
+	Session
+	// LastActionAt returns when the agent last acted on the session; ok is
+	// false when no action is recorded.
+	LastActionAt(id string) (time.Time, bool)
+}
+
+// TargetSession is a Session that also tracks the session's open pages (tabs
+// and popups). The stream follows the active page, tells the viewer the list,
+// and applies the viewer's choice. A Session without it streams the first page.
+type TargetSession interface {
+	Session
+	// Targets synchronizes with the browser and returns the open pages.
+	Targets(id string) (TargetSnapshot, error)
+	// SwitchTarget makes a page active; CloseTarget closes one. Both are for
+	// the user who has taken control.
+	SwitchTarget(id, target string) error
+	CloseTarget(id, target string) error
+}
+
+// FileAttachSession is a Session that lets the viewer answer the page's
+// pending file chooser with a staged file (citadel-cli#1723). A Session without
+// it gets no file_chooser frames and ignores file_attach input.
+type FileAttachSession interface {
+	Session
+	// FileChooser reports the pending chooser and the staged files the viewer
+	// may attach. ok is false when there is nothing to offer right now (no
+	// chooser, no control, or Files not permitted).
+	FileChooser(id string) (FileChooserMessage, bool)
+	// AttachStagedFile fills the chooser's input with one staged file. reason
+	// is empty on success, else a fixed code (see FileAttachResult).
+	AttachStagedFile(ctx context.Context, id string, backendNodeID int, stagedName string) (reason string)
+}
+
+// TargetSnapshot is the pages of a session at one moment.
+type TargetSnapshot struct {
+	Active string
+	// ActiveWebSocketURL is the active page's loopback debugger URL.
+	ActiveWebSocketURL string
+	Targets            []TargetInfo
 }
 
 // Logger matches the deskstream/VNC/terminal server logger interface.
@@ -61,7 +111,29 @@ type Config struct {
 	MaxWidth  int    // screencast max width in px (default 1280)
 	MaxHeight int    // screencast max height in px (default 720)
 	EveryNth  int    // capture every Nth frame at the source (default 1)
+	// MaxFPS caps frames sent per second while the stream is ACTIVE (the viewer
+	// sent input in the last 30s, or an agent session action ran in the last
+	// 5s). Default 10. A stream start may cap it further with a max_fps hint.
+	MaxFPS int
+	// WatchFPS caps frames sent per second while the stream is only being
+	// watched (neither activity signal is recent). Default 2.
+	WatchFPS int
 }
+
+const (
+	// defaultMaxFPS is the active-rate cap when neither Config nor a start
+	// payload hint sets one (citadel-cli#1631).
+	defaultMaxFPS = 10
+	// defaultWatchFPS is the watching-rate cap: a static-looking stream needs
+	// only a couple of frames per second.
+	defaultWatchFPS = 2
+	// activeInputWindow is how recently a viewer must have sent input for the
+	// stream to count as ACTIVE.
+	activeInputWindow = 30 * time.Second
+	// agentActionWindow is how recently an agent session action must have run
+	// for the stream to count as ACTIVE.
+	agentActionWindow = 5 * time.Second
+)
 
 func (c *Config) applyDefaults() {
 	if c.Host == "" {
@@ -78,6 +150,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.EveryNth <= 0 {
 		c.EveryNth = 1
+	}
+	if c.MaxFPS <= 0 {
+		c.MaxFPS = defaultMaxFPS
+	}
+	if c.WatchFPS <= 0 {
+		c.WatchFPS = defaultWatchFPS
 	}
 }
 
@@ -120,7 +198,9 @@ func NewServer(cfg Config, session Session) *Server {
 		ReadBufferSize:  4096,
 		WriteBufferSize: 64 * 1024,
 		// Mesh-only exposure: the tsnet listener is the trust boundary, so accept
-		// any origin (CLI/native clients send none).
+		// any origin (CLI/native clients send none). The localhost listener is
+		// stricter: Start wraps the route in guardLocalhost, which refuses any
+		// Origin and any Host other than loopback:<port> before this runs.
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
 	return s
@@ -187,7 +267,7 @@ func (s *Server) Start() error {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc(StreamPath, s.handleStream)
+	mux.HandleFunc(StreamPath, s.guardLocalhost(s.handleStream))
 	mux.HandleFunc(HealthPath, s.handleHealth)
 
 	s.httpServer = &http.Server{

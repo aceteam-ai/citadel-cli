@@ -8,20 +8,25 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/deliverymetadata"
+	"github.com/aceteam-ai/citadel-cli/internal/platformhttp"
+	"github.com/aceteam-ai/citadel-cli/internal/redact"
 	"github.com/google/uuid"
 )
 
 // Client provides HTTP-based access to the AceTeam Redis API proxy.
 type Client struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
-	workerID   string
+	consumeProtocols sync.Map
+	baseURL          string
+	token            string
+	httpClient       *http.Client
+	workerID         string
 
 	// wsClient is the WebSocket client for real-time pub/sub. It is built once
 	// in NewClient and NEVER reassigned or nil'd afterwards.
@@ -53,6 +58,19 @@ type Client struct {
 	// introspection path can report it (issue #236). The pre-fix #3924 bug
 	// surfaced here as repeated 400s with no visible error in the log file.
 	lastConsumeStatus int32
+
+	// rateLimitedSince / rateLimitRetryAfter track an open platform 429
+	// window (citadel-cli#1677): the first 429 of the streak and the latest
+	// server-requested wait. Any later 2xx clears both. Shared by every route on
+	// this client, which matches the platform's single per-node bucket.
+	//
+	// The pair is advisory status, but readers (RateLimitWindow) must never see
+	// the first field updated and the second still stale while a concurrent
+	// success or limit response lands. One mutex covers the whole update/read
+	// instead of two independent atomics (citadel-cli#1690).
+	rateLimitMu         sync.Mutex
+	rateLimitedSince    time.Time
+	rateLimitRetryAfter time.Duration
 }
 
 // ClientConfig holds configuration for the API client.
@@ -67,7 +85,13 @@ type ClientConfig struct {
 	Timeout time.Duration
 
 	// DebugFunc is an optional callback for debug logging
-	DebugFunc func(format string, args ...any)
+	DebugFunc        func(format string, args ...any)
+	PlatformObserver platformhttp.Observer
+
+	// WebSocketProxy is passed to the WebSocket client as its dial proxy. nil
+	// (every ordinary node) dials directly. The REST transport already honors
+	// HTTPS_PROXY through the cloned default transport.
+	WebSocketProxy func(*http.Request) (*url.URL, error)
 }
 
 // NewClient creates a new Redis API client.
@@ -80,7 +104,8 @@ func NewClient(cfg ClientConfig) *Client {
 		baseURL: cfg.BaseURL,
 		token:   cfg.Token,
 		httpClient: &http.Client{
-			Timeout: cfg.Timeout,
+			Timeout:   cfg.Timeout,
+			Transport: platformhttp.New(cfg.BaseURL, platformhttp.Options{Debugf: cfg.DebugFunc, Observe: cfg.PlatformObserver}),
 		},
 		workerID:  fmt.Sprintf("citadel-%s", uuid.New().String()[:8]),
 		debugFunc: cfg.DebugFunc,
@@ -94,6 +119,7 @@ func NewClient(cfg ClientConfig) *Client {
 		Token:            cfg.Token,
 		ReconnectEnabled: true,
 		DebugFunc:        cfg.DebugFunc,
+		Proxy:            cfg.WebSocketProxy,
 	})
 
 	return c
@@ -111,6 +137,8 @@ func (c *Client) BaseURL() string {
 	return c.baseURL
 }
 
+func (c *Client) RedialPlatformConnections() { platformhttp.RedialClient(c.httpClient) }
+
 // WorkerID returns the unique worker identifier.
 func (c *Client) WorkerID() string {
 	return c.workerID
@@ -122,6 +150,34 @@ func (c *Client) WorkerID() string {
 // consume loop is succeeding (200) or being rejected (e.g. 400/401/403).
 func (c *Client) LastConsumeStatus() int {
 	return int(atomic.LoadInt32(&c.lastConsumeStatus))
+}
+
+// RateLimitWindow reports an open platform 429 window: when the first 429 of the
+// streak arrived and the latest Retry-After. ok is false once any request has
+// succeeded since (or if none was ever limited).
+func (c *Client) RateLimitWindow() (since time.Time, retryAfter time.Duration, ok bool) {
+	c.rateLimitMu.Lock()
+	defer c.rateLimitMu.Unlock()
+	if c.rateLimitedSince.IsZero() {
+		return time.Time{}, 0, false
+	}
+	return c.rateLimitedSince, c.rateLimitRetryAfter, true
+}
+
+func (c *Client) noteRateLimited(retryAfter time.Duration) {
+	c.rateLimitMu.Lock()
+	defer c.rateLimitMu.Unlock()
+	if c.rateLimitedSince.IsZero() {
+		c.rateLimitedSince = time.Now()
+	}
+	c.rateLimitRetryAfter = retryAfter
+}
+
+func (c *Client) clearRateLimited() {
+	c.rateLimitMu.Lock()
+	defer c.rateLimitMu.Unlock()
+	c.rateLimitedSince = time.Time{}
+	c.rateLimitRetryAfter = 0
 }
 
 // Ping verifies the API connection by making a simple request.
@@ -139,13 +195,23 @@ func (c *Client) Ping(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		// Refusal bodies can echo credentials. Do not read or retain them.
+		return newAuthorizationError(resp.StatusCode, http.MethodGet, "/api/fabric/redis/ping")
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		// A 429 carries a structured rate-limit hint (retry_after/reset_at).
 		// Return it as a typed error so the connect-retry loop can honor the
 		// server's backoff instead of hammering into the daily quota (#443).
+		// Its body can be arbitrarily large, so quote and retain only the
+		// bounded text the other non-consume routes use (#1690, #2369).
 		if resp.StatusCode == http.StatusTooManyRequests {
-			return parseRateLimitError(resp.StatusCode, string(body))
+			diagnostic := truncateBody(body)
+			c.debug("response: %d - %s", resp.StatusCode, diagnostic)
+			rle := boundedRateLimitError(resp.StatusCode, body, resp.Header)
+			rle.Body = diagnostic
+			return rle
 		}
 		return fmt.Errorf("ping failed with status %d: %s", resp.StatusCode, string(body))
 	}
@@ -156,6 +222,9 @@ func (c *Client) Ping(ctx context.Context) error {
 // Close closes the HTTP client and WebSocket if connected.
 func (c *Client) Close() error {
 	c.closed.Store(true)
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 	if c.wsClient != nil {
 		return c.wsClient.Close()
 	}
@@ -262,6 +331,10 @@ func contains404(s string) bool {
 
 // doRequest performs an HTTP request with authentication and JSON handling.
 func (c *Client) doRequest(ctx context.Context, method, path string, body any, result any) error {
+	return c.doRequestWithClient(c.httpClient, ctx, method, path, body, result)
+}
+
+func (c *Client) doRequestWithClient(client *http.Client, ctx context.Context, method, path string, body any, result any) error {
 	var reqBody io.Reader
 	if body != nil {
 		jsonData, err := json.Marshal(body)
@@ -269,9 +342,11 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body any, r
 			return fmt.Errorf("failed to marshal request body: %w", err)
 		}
 		reqBody = bytes.NewReader(jsonData)
-		c.debug("request: %s %s - body: %s", method, path, string(jsonData))
+		// Request data and query values may contain credentials or job payloads.
+		// Emit the same closed diagnostic labels used by authorization errors.
+		c.debug("request: %s %s - body omitted", authorizationMethod(method), authorizationPath(path))
 	} else {
-		c.debug("request: %s %s", method, path)
+		c.debug("request: %s %s", authorizationMethod(method), authorizationPath(path))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reqBody)
@@ -284,15 +359,36 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body any, r
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
+	// Keep consume status provenance even when authorization refuses before
+	// reading the body. This is the HTTP answer, not inferred linkage state.
+	if strings.Contains(path, "/jobs/consume") {
+		atomic.StoreInt32(&c.lastConsumeStatus, int32(resp.StatusCode))
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		c.debug("response: %d - <authorization refusal body omitted> token=%s", resp.StatusCode, redact.Fingerprint(c.token))
+		return newAuthorizationError(resp.StatusCode, method, path)
+	}
+
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	// This exact authenticated route response negotiates the registered queue
+	// protocol before any delivery is read. Never match a generic 409 or echo body.
+	if path == "/api/fabric/redis/jobs/consume" && resp.StatusCode == http.StatusConflict && len(respBody) <= durableControlReplyLimit {
+		if object, parseErr := closedControlObject(respBody, "error"); parseErr == nil {
+			var reason string
+			if json.Unmarshal(object["error"], &reason) == nil && reason == "Queue protocol mismatch" {
+				return errQueueProtocolMismatch
+			}
+		}
 	}
 
 	// Consume bodies can carry in-flight job credentials, including malformed
@@ -301,19 +397,17 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body any, r
 	diagnosticBody := respBody
 	if path == "/api/fabric/redis/jobs/consume" {
 		diagnosticBody = []byte("<job delivery body omitted>")
+	} else if resp.StatusCode == http.StatusTooManyRequests {
+		// A proxy 429 body can be arbitrarily large and its `error` text is
+		// quoted into the typed Message and the debug log. Bound both to the
+		// same limit as every other error body (citadel-cli#1690).
+		diagnosticBody = []byte(truncateBody(diagnosticBody))
 	}
 	c.debug("response: %d - %s", resp.StatusCode, string(diagnosticBody))
 
-	// Record the consume HTTP status for worker introspection (issue #236).
-	// This is the single signal that would have surfaced the pre-fix #3924
-	// 400s, which otherwise only appeared as a generic "consume failed" error.
-	if strings.Contains(path, "/jobs/consume") {
-		atomic.StoreInt32(&c.lastConsumeStatus, int32(resp.StatusCode))
-	}
-
 	// Handle error responses.
 	//
-	// Every error here carries method, path, HTTP status and the (truncated)
+	// Non-authorization errors carry method, path, HTTP status and the (truncated)
 	// response body, because the callers of this package deliberately no longer
 	// second-guess a 2xx (see pubsub.go): this error string is the ONLY record of
 	// why a call failed. Issue #721 was slow to diagnose precisely because the
@@ -321,6 +415,21 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body any, r
 	//
 	// The literal "status %d" substring is load-bearing: contains404 greps for it
 	// so FetchWorkerConfig can fall back to defaults on a 404. Keep it verbatim.
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// Typed so callers (heartbeat, consume loop) can honor the server's
+		// backoff instead of retrying at their normal cadence (#1677). The body
+		// hint wins; the Retry-After header covers an edge proxy's bodyless 429.
+		// Parse timing hints from the real bytes, but retain no response text
+		// from consume: even an error envelope can echo job credentials.
+		rle := boundedRateLimitError(resp.StatusCode, respBody, resp.Header)
+		rle.Body = string(diagnosticBody)
+		if path == "/api/fabric/redis/jobs/consume" {
+			rle.Message = "rate limit exceeded"
+			rle.Window = ""
+		}
+		c.noteRateLimited(rle.Wait(time.Now()))
+		return rle
+	}
 	if resp.StatusCode >= 400 {
 		var apiErr APIError
 		if err := json.Unmarshal(diagnosticBody, &apiErr); err == nil && apiErr.Error != "" {
@@ -329,6 +438,8 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body any, r
 		}
 		return fmt.Errorf("%s %s failed with status %d: %s", method, path, resp.StatusCode, truncateBody(diagnosticBody))
 	}
+
+	c.clearRateLimited()
 
 	// Parse success response
 	if result != nil && len(respBody) > 0 {
@@ -355,6 +466,22 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body any, r
 // string. Enough to carry a JSON error payload, small enough that a stray HTML
 // error page does not flood the log.
 const maxErrorBodyBytes = 512
+
+// boundedRateLimitError builds the typed 429 error shared by the routes in this
+// package. The real body is parsed so numeric/time hints survive, but the quoted
+// human-readable Message is bounded like any other error body (citadel-cli#1690).
+// The caller sets Body to its own bounded or omitted text. The Retry-After
+// header is the fallback for an edge proxy's bodyless 429.
+func boundedRateLimitError(statusCode int, body []byte, header http.Header) *RateLimitError {
+	rle := parseRateLimitError(statusCode, string(body))
+	rle.Message = truncateBody([]byte(rle.Message))
+	if rle.RetryAfter <= 0 && rle.ResetAt.IsZero() {
+		if d, ok := parseRetryAfterHeader(header.Get("Retry-After"), time.Now()); ok {
+			rle.RetryAfter = d
+		}
+	}
+	return rle
+}
 
 // truncateBody renders a response body for inclusion in an error message.
 func truncateBody(body []byte) string {

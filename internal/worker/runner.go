@@ -19,6 +19,8 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/clockstate"
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/meetingpolicy"
+	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
 	"github.com/aceteam-ai/citadel-cli/internal/usage"
 )
 
@@ -163,6 +165,10 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 		workReceiptNodeID:  config.WorkReceiptNodeID,
 	}
 
+	if rep, ok := source.(rateLimitReporter); ok {
+		config.State.SetRateLimitSource(rep.RateLimitWindow)
+	}
+
 	// The general unbounded lane always exists (exec-concurrency 1): it is the
 	// relocated single-writer lock over the unlocked manifest/lockfile paths.
 	r.unboundedLane = newLane("unbounded", resolveUnboundedLaneQueue(), 1, false)
@@ -210,6 +216,64 @@ func (r *Runner) log(level, format string, args ...interface{}) {
 // redisapi client). Used to surface the pre-fix #3924 400s (issue #236).
 type consumeStatusReporter interface {
 	LastConsumeStatus() int
+}
+
+// rateLimitReporter is implemented by sources whose API client tracks an open
+// platform 429 window (APISource). Surfaced on /worker (citadel-cli#1677).
+type rateLimitReporter interface {
+	RateLimitWindow() (since time.Time, retryAfter time.Duration, ok bool)
+}
+
+// Bounds on honoring a server Retry-After in the consume loop (#1677): the
+// floor keeps a tiny hint from becoming a hot loop, the cap keeps a huge one
+// (the daily-quota 429 hints hours) from parking the worker past a recovery.
+// The same bounds apply to the exponential schedule used when a 429 carries no
+// positive hint (citadel-cli#1690).
+const (
+	rateLimitBackoffFloor = time.Second
+	rateLimitBackoffCap   = 30 * time.Second
+)
+
+// clampFetchWait bounds any wait the fetch loop is about to sleep.
+func clampFetchWait(wait time.Duration) time.Duration {
+	if wait < rateLimitBackoffFloor {
+		wait = rateLimitBackoffFloor
+	}
+	if wait > rateLimitBackoffCap {
+		wait = rateLimitBackoffCap
+	}
+	return wait
+}
+
+// growFetchBackoff advances the loop's exponential schedule, staying inside
+// the same floor/cap bounds as a server-supplied hint.
+func growFetchBackoff(backoff time.Duration) time.Duration {
+	next := backoff * 2
+	if next < rateLimitBackoffFloor {
+		next = rateLimitBackoffFloor
+	}
+	if next > rateLimitBackoffCap {
+		next = rateLimitBackoffCap
+	}
+	return next
+}
+
+// fetchBackoff returns how long the fetch loop waits after a failed poll and
+// the schedule to use on the next call. A 429 with a positive server hint waits
+// the clamped hint and leaves the exponential schedule untouched, because the
+// server replaces it. A hintless 429 (for example a bodyless edge-proxy 429)
+// instead uses the bounded exponential schedule, so repeated responses still
+// back off rather than pinning the loop at the one-second floor
+// (citadel-cli#1690). Any other error keeps the ordinary exponential schedule.
+func fetchBackoff(err error, backoff time.Duration, now time.Time) (wait, next time.Duration) {
+	rle, ok := redisapi.AsRateLimitError(err)
+	if !ok {
+		return backoff, growFetchBackoff(backoff)
+	}
+	if hint := rle.Wait(now); hint > 0 {
+		return clampFetchWait(hint), backoff
+	}
+	return clampFetchWait(backoff), growFetchBackoff(backoff)
 }
 
 // fetchErrLogLevel decides whether (and how loudly) a job-fetch failure on the
@@ -283,6 +347,18 @@ func (r *Runner) Drain() {
 // NodeID is the local identity used by the runner's target filter.
 func (r *Runner) NodeID() string { return r.config.NodeID }
 
+// FenceIntakeForRecovery stops pickup before STUCK restart without waiting for
+// the possibly uncooperative poll that recovery is intended to terminate.
+func (r *Runner) FenceIntakeForRecovery() {
+	r.drainMu.Lock()
+	r.permanentDrain = true
+	cancel := r.pollCancel
+	r.drainMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // BeginDrain stops fetching jobs until its returned release function is called.
 // Each scope owns only its own pause; release is safe to call more than once.
 // A permanent Drain always takes precedence over released scopes.
@@ -303,6 +379,21 @@ func (r *Runner) BeginDrain() func() {
 			r.drainMu.Unlock()
 		})
 	}
+}
+
+// TryIdleRestart fences pickup and waits for the current poll/claim to settle
+// before checking all admitted work. Another drain owner or active job vetoes
+// the exit. action must only exit the process (or be an inert test callback).
+func (r *Runner) TryIdleRestart(action func()) bool {
+	release := r.BeginDrain()
+	defer release()
+	r.drainMu.Lock()
+	defer r.drainMu.Unlock()
+	if r.permanentDrain || r.drainScopes != 1 || atomic.LoadInt64(&r.activeJobs) != 0 || r.dispatchingJobs != 0 || r.pendingJob != nil {
+		return false
+	}
+	action()
+	return true
 }
 
 // isDraining reports whether any drain remains active.
@@ -380,7 +471,6 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	// Main processing loop with exponential backoff on errors
 	backoff := time.Second
-	const maxBackoff = 30 * time.Second
 
 	// Job-fetch failures (consume timeouts, transient 5xx during a backend
 	// deploy/failover) are normal and self-healing: the loop just backs off and
@@ -457,25 +547,22 @@ runLoop:
 					continue // intentional drain interrupted the source poll
 				}
 				consecutiveFetchErrs++
+				wait, nextBackoff := fetchBackoff(err, backoff, time.Now())
 				if level, ok := fetchErrLogLevel(consecutiveFetchErrs, sustainedFetchErrThreshold, sustainedFetchErrRepeat); ok {
 					if consecutiveFetchErrs == 1 {
 						// First blip in a streak: record quietly (persisted to the
 						// log, info-level so it doesn't alarm) and let backoff retry.
-						r.log(level, "Job fetch retrying (backoff %s): %v", backoff, err)
+						r.log(level, "Job fetch retrying (backoff %s): %v", wait, err)
 					} else {
 						r.log(level, "Job fetching has failed %d cycles in a row: %v", consecutiveFetchErrs, err)
 					}
 				}
 				select {
-				case <-time.After(backoff):
+				case <-time.After(wait):
 				case <-ctx.Done():
 					break runLoop
 				}
-				// Exponential backoff up to max
-				backoff *= 2
-				if backoff > maxBackoff {
-					backoff = maxBackoff
-				}
+				backoff = nextBackoff
 				continue
 			}
 
@@ -649,10 +736,27 @@ func (r *Runner) clockNow() time.Time {
 // newStreamWriter builds the per-job stream writer, falling back to a no-op
 // writer when no factory is configured (e.g. Nexus HTTP source).
 func (r *Runner) newStreamWriter(job *Job) StreamWriter {
+	var raw StreamWriter = &NoOpStreamWriter{}
 	if r.streamWriterFactory != nil {
-		return observeStream(r.streamWriterFactory(job), job.clock)
+		raw = r.streamWriterFactory(job)
 	}
-	return observeStream(&NoOpStreamWriter{}, job.clock)
+	if job.delivery != nil {
+		if api, ok := raw.(*APIStreamWriter); ok {
+			copy := *api
+			copy.ctx, copy.durable = job.delivery().lost, true
+			raw = &copy
+		}
+	}
+	raw = observeStream(raw, job.clock)
+	if job.delivery == nil {
+		return raw
+	}
+	job.delivery().mu.Lock()
+	if job.delivery().raw == nil {
+		job.delivery().raw = raw
+	}
+	job.delivery().mu.Unlock()
+	return &durableStream{StreamWriter: raw, delivery: job.delivery()}
 }
 
 // streamWriteRetryAttempts / streamWriteRetryBackoff bound the retry
@@ -764,6 +868,15 @@ func (r *Runner) exitJob(jobOK bool) {
 func (r *Runner) claimJob(ctx context.Context, job *Job) (proceed bool, stream StreamWriter, startTime time.Time) {
 	startTime = time.Now()
 	r.log("info", "Received job %s (type: %s)", job.ID, job.Type)
+	if job.delivery != nil {
+		job.delivery().followShutdown(ctx)
+		if ctx.Err() != nil {
+			_ = r.source.Nack(ctx, job, ctx.Err())
+			return false, nil, startTime
+		}
+		job.clock = newDeliveryClock(r.clockNow, r.clockState)
+		stream = r.newStreamWriter(job)
+	}
 
 	// Target-node filter: when per-node consumer groups are used, every node
 	// sees every message on the shared org queue. If the job specifies a
@@ -789,7 +902,19 @@ func (r *Runner) claimJob(ctx context.Context, job *Job) (proceed bool, stream S
 		} else {
 			r.log("info", "Skipping job %s: target_node=%s (this node=%s)", job.ID, targetNode, r.config.NodeID)
 		}
-		r.source.Ack(ctx, job)
+		if job.delivery != nil {
+			if r.config.NodeID == "" {
+				_ = r.source.Fail(ctx, job, errors.New("target_unresolved"), map[string]any{"reason": "target_unresolved"})
+			} else {
+				_ = r.source.Nack(ctx, job, errors.New("target mismatch; awaiting claim-time refusal"))
+			}
+		} else {
+			r.source.Ack(ctx, job)
+		}
+		return false, nil, startTime
+	}
+	if job.delivery != nil && r.config.NodeID == "" {
+		_ = r.source.Fail(ctx, job, errors.New("target_unresolved"), map[string]any{"reason": "target_unresolved"})
 		return false, nil, startTime
 	}
 
@@ -807,8 +932,10 @@ func (r *Runner) claimJob(ctx context.Context, job *Job) (proceed bool, stream S
 	// publish never landed. retryStreamWrite gives it a couple of quick extra
 	// chances before this still falls back to a log-and-proceed non-fatal
 	// warning, same as before.
-	job.clock = newDeliveryClock(r.clockNow, r.clockState)
-	stream = r.newStreamWriter(job)
+	if stream == nil {
+		job.clock = newDeliveryClock(r.clockNow, r.clockState)
+		stream = r.newStreamWriter(job)
+	}
 	if err := retryStreamWrite(ctx, func() error { return stream.WriteClaimed(r.agentVersion) }); err != nil {
 		r.log("warning", "Failed to publish claimed event for job %s: %v", job.ID, err)
 	}
@@ -845,6 +972,9 @@ func (r *Runner) dispatchLane(ctx context.Context, l *lane, job *Job, stream Str
 		r.drainMu.Unlock()
 		return
 	}
+	// Claim dispatch is synchronous. Reserve ordering before spawning, so the
+	// scheduler cannot let a later goroutine enter the execution slot first.
+	ticket := l.reserveExecTicket()
 	if job.Type == JobTypeFineTuneStart {
 		for _, handler := range r.handlers {
 			if pending, ok := handler.(interface{ MarkPendingFineTune(string) }); ok {
@@ -870,7 +1000,7 @@ func (r *Runner) dispatchLane(ctx context.Context, l *lane, job *Job, stream Str
 			r.exitJob(jobOK)
 			l.releaseAdmit()
 		}()
-		jobOK = r.runLaneJob(ctx, l, j, s, st)
+		jobOK = r.runLaneJob(ctx, l, j, s, st, ticket)
 	}(job, stream, startTime)
 }
 
@@ -884,36 +1014,80 @@ func (r *Runner) dispatchLane(ctx context.Context, l *lane, job *Job, stream Str
 //     the existing model_warming backpressure signal (a SUCCESS the platform
 //     already retries), never a silent Nack (aceteam#8254 §3a). This is the
 //     queue-on-full that replaces the bare #825 Nack for inference under load.
-func (r *Runner) runLaneJob(ctx context.Context, l *lane, job *Job, stream StreamWriter, startTime time.Time) (jobOK bool) {
-	queueStart := time.Now()
-
-	if l.hasExecWait {
-		timer := time.NewTimer(r.inferenceQueueWait)
-		defer timer.Stop()
-		select {
-		case l.exec <- struct{}{}:
-			timer.Stop()
-		case <-timer.C:
-			// Queue-wait exceeded: return the model_warming signal through the
-			// SAME success-path terminal publish a normal completion uses, so
-			// there is exactly one terminal-publish implementation (never a
-			// silent Nack that reintroduces the #559 no-terminal-event bug).
-			return r.finishQueueWaitExceeded(ctx, job, stream, queueStart)
-		case <-ctx.Done():
-			// Cancelled/shutting down while queued: never executed. Nack for
-			// redelivery so shutdown can't deadlock on a queued job.
-			r.source.Nack(ctx, job, ctx.Err())
-			return false
-		}
-	} else {
-		select {
-		case l.exec <- struct{}{}:
-		case <-ctx.Done():
-			r.source.Nack(ctx, job, ctx.Err())
-			return false
-		}
+func (r *Runner) runLaneJob(ctx context.Context, l *lane, job *Job, stream StreamWriter, startTime time.Time, ticket *laneExecTicket) (jobOK bool) {
+	if job.delivery != nil {
+		var release func()
+		ctx, release = job.delivery().bind(ctx)
+		defer release()
 	}
-	defer func() { <-l.exec }()
+	ownsExec := false
+	releaseWaitingAuthority := func() {
+		if ownsExec {
+			<-l.exec
+			ownsExec = false
+		}
+		l.releaseExecTicket(ticket)
+	}
+	defer releaseWaitingAuthority()
+	queueStart := time.Now()
+	var timer *time.Timer
+	var expiry <-chan time.Time
+	var deadline time.Time
+	if l.hasExecWait {
+		deadline = queueStart.Add(r.inferenceQueueWait)
+		timer = time.NewTimer(r.inferenceQueueWait)
+		expiry = timer.C
+		defer timer.Stop()
+	}
+	finishWait := func(expired bool) (bool, bool) {
+		// Cancellation wins when multiple readiness signals are already set.
+		if err := ctx.Err(); err != nil {
+			releaseWaitingAuthority()
+			r.cancelWaitingDelivery(ctx, job, stream, err)
+			return true, false
+		}
+		if expired || (l.hasExecWait && !time.Now().Before(deadline)) {
+			releaseWaitingAuthority()
+			// Keep the existing model_warming terminal path, never a silent Nack.
+			return true, r.finishQueueWaitExceeded(ctx, job, stream, queueStart)
+		}
+		return false, false
+	}
+	if finished, ok := finishWait(false); finished {
+		return ok
+	}
+	expired := false
+	select {
+	case <-ticket.ready:
+	case <-expiry:
+		expired = true
+	case <-ctx.Done():
+		releaseWaitingAuthority()
+		r.cancelWaitingDelivery(ctx, job, stream, ctx.Err())
+		return false
+	}
+	if finished, ok := finishWait(expired); finished {
+		return ok
+	}
+	select {
+	case l.exec <- struct{}{}:
+		ownsExec = true
+	case <-expiry:
+		expired = true
+	case <-ctx.Done():
+		releaseWaitingAuthority()
+		r.cancelWaitingDelivery(ctx, job, stream, ctx.Err())
+		return false
+	}
+	// A ready slot can win select alongside cancel/expiry. Return it before
+	// beginExec in that case; an expired or canceled waiter never runs a handler.
+	if finished, ok := finishWait(expired); finished {
+		return ok
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+	l.releaseExecTicket(ticket)
 	l.beginExec()
 	defer l.endExec()
 
@@ -937,6 +1111,25 @@ func (r *Runner) runLaneJob(ctx context.Context, l *lane, job *Job, stream Strea
 // caller passes (false, 0) and executeJob's output is byte-identical to before.
 // Returns jobOK true only on a clean success.
 func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, startTime time.Time, emitLatency bool, queueWaitMs int64) (jobOK bool) {
+	if job.delivery != nil {
+		var release func()
+		ctx, release = job.delivery().bind(ctx)
+		defer release()
+		defer job.delivery().stop()
+		if !job.delivery().valid() {
+			return false
+		}
+		if ctx.Err() != nil {
+			_ = r.source.Nack(ctx, job, ctx.Err())
+			return false
+		}
+		// A job may have been cancelled while waiting for its execution slot.
+		if r.source.IsJobCancelled(ctx, job.ID) {
+			_ = stream.WriteCancelled("Job cancelled before execution")
+			_ = r.source.Ack(ctx, job)
+			return false
+		}
+	}
 	r.state.RecordJobExecuting()
 	defer r.state.RecordJobExecuteDone()
 
@@ -947,6 +1140,11 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		return false
 	}
 	caps := capabilitiesOf(handler, job.Type)
+	// A setup-page PC refuses the job types that start software on it
+	// (citadel-cli#1867 C5); the refusal takes the terminal gate path below.
+	if err := setupPostureRefusal(job.Type); err != nil {
+		handler, caps = refusingHandler{err: err}, jobs.JobCapabilities{}
+	}
 
 	// Preflight RUNNER-signed dispatched work BEFORE executing: a keyless node
 	// fails in milliseconds rather than after a full inference (citadel-cli#1287,
@@ -1019,8 +1217,30 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		job.Payload["_gpuIndex"] = gpuIndex
 	}
 
-	// Execute handler (stream writer created at claim time)
-	stream.WriteStart("Job processing started")
+	handlerCtx, timeout, bounded, budgetErr := r.resolveExecutionBudget(ctx, handler, job)
+	if budgetErr == nil && job.Type == JobTypeMeetingJoin && job.Metadata.Attempts > 1 {
+		// A redelivered join (a stale-pending reclaim) is never re-executed: the
+		// original attempt may still own, or may have just abandoned, a live
+		// session under the same deterministic id. Fail it terminally instead.
+		budgetErr = errMeetingRedelivered
+	}
+	var ticket *executionTicket
+	if budgetErr == nil {
+		executionStarted := time.Now()
+		if job.Type == JobTypeMeetingJoin {
+			deadlineCtx, cancelDeadline := context.WithDeadline(handlerCtx, executionStarted.Add(timeout))
+			defer cancelDeadline()
+			handlerCtx = jobs.WithMeetingExecutionStart(deadlineCtx, executionStarted)
+		}
+		var specific time.Duration
+		if b, ok := handlerCtx.Value(meetingBudgetKey{}).(meetingpolicy.Budget); ok {
+			specific = b.StuckAfter()
+		}
+		ticket = r.state.beginExecution(job.Type, executionStarted, specific)
+		handlerCtx = context.WithValue(handlerCtx, executionTicketKey{}, ticket)
+		defer ticket.pipelineFinished()
+		stream.WriteStart("Job processing started")
+	}
 
 	// Per-job execution deadline (aceteam#6000). When the payload carries a
 	// positive timeout budget, run the handler under a bounded context plus a
@@ -1034,21 +1254,56 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 	execStart := time.Now()
 	var result *JobResult
 	var err error
-	handlerCtx, stopCancellationWatch := r.watchHuddleCancellation(ctx, job)
-	// Cooperative (graceful) mid-job cancel watch for cooperativeCancelJobTypes
-	// (FILE_INDEX): polls job:cancelled:<id> and sets a flag the handler reads via
-	// JobContext.CancelRequested, WITHOUT cancelling handlerCtx — so the current
-	// file finishes and commits before the walk stops (aceteam#10876 C1). A no-op
-	// for every other job type, and harmless alongside the huddle watch (their
-	// job-type sets are disjoint).
+	handlerCtx, stopCancellationWatch := r.watchHuddleCancellation(handlerCtx, job)
+	// Cooperative (graceful) mid-job cancel watch for job types declaring
+	// CooperativeCancel (FILE_INDEX, MEETING_JOIN): polls job:cancelled:<id> and
+	// sets a flag the handler reads via JobContext.CancelRequested, WITHOUT
+	// cancelling handlerCtx, so FILE_INDEX commits its current file and a meeting
+	// leaves and still transcribes (aceteam#10876 C1, #1506). A no-op for every
+	// other job type; never combined with the hard huddle watch (HUDDLE_JOIN
+	// declares no cooperative cancel).
 	handlerCtx, stopCoopCancelWatch := r.watchCooperativeCancellation(handlerCtx, job)
-	if timeout, ok := r.resolveJobTimeout(job); ok {
-		result, err = r.executeWithDeadline(handlerCtx, handler, job, stream, timeout)
+	if budgetErr != nil {
+		err = budgetErr
+	} else if bounded {
+		result, err = r.executeWithDeadline(handlerCtx, handler, job, handlerDeliveryStream(job, stream), timeout)
 	} else {
-		result, err = handler.Execute(handlerCtx, job, stream)
+		result, err = r.executeObserved(handlerCtx, handler, job, handlerDeliveryStream(job, stream))
 	}
 	stopCoopCancelWatch()
 	cancelled := stopCancellationWatch()
+	// Cooperative legacy handlers finish their current unit and return partial
+	// success-shaped bytes. Use the runner-owned cancellation observation, never
+	// payload/output text, to preserve the v1 cancelled terminal mapping.
+	if job.delivery != nil {
+		if requested := jobs.CancelRequestedFrom(handlerCtx); requested != nil && requested() {
+			cancelled = true
+		}
+	}
+	if job.delivery != nil && !job.delivery().valid() {
+		return false
+	}
+	if job.Type == JobTypeMeetingJoin && errors.Is(err, jobs.ErrMeetingTeardownUnconfirmed) {
+		r.log("warning", "Meeting teardown remains unconfirmed; retaining source ownership")
+		return false
+	}
+	// Observe worker shutdown BEFORE the publication allowance replaces ctx
+	// with an uncancellable one; every shutdown decision below reads this.
+	rootErr := ctx.Err()
+	if cleanup := jobs.MeetingCleanupFrom(handlerCtx); cleanup != nil && budgetErr == nil {
+		publicationCtx, finish, e := cleanup.Begin(ctx)
+		if e != nil {
+			ticket.handlerFinished(true)
+			r.log("warning", "Meeting publication allowance exhausted; retaining source ownership")
+			return false
+		}
+		ctx = publicationCtx
+		defer func() {
+			if finish() != nil {
+				ticket.handlerFinished(true)
+			}
+		}()
+	}
 	// Sanitize before any generic failure logging, usage record or retry/status
 	// publication. The handler still receives the original in-flight payload.
 	err = jobprivacy.Error(job.Type, job.Payload, err)
@@ -1062,7 +1317,37 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 	job.clock.finish(r.clockNow())
 	job.clock.populate(result)
 	duration := endTime.Sub(startTime)
-	if cancelled {
+	if job.delivery != nil && (cancelled || (result != nil && result.Status == JobStatusCancelled)) {
+		_ = stream.WriteCancelled("Job cancelled")
+		_ = r.source.Ack(ctx, job)
+		return false
+	}
+	var hardDeadline *deadlineExceededError
+	if job.delivery != nil && rootErr != nil && !errors.As(err, &hardDeadline) && (err != nil || result == nil || result.Status != JobStatusSuccess) {
+		_ = r.source.Nack(ctx, job, rootErr)
+		return false
+	}
+	// Caller cancellation (the platform's durable marker, or a handler-local
+	// cancel while the worker is alive) is distinct from worker shutdown: a
+	// shutdown-interrupted meeting falls through to the ordinary terminal
+	// failure path below, never "Meeting cancelled".
+	if cancelled || job.Type == JobTypeMeetingJoin && errors.Is(err, context.Canceled) && rootErr == nil {
+		if job.Type == JobTypeSynthesizeSpeechStream {
+			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
+			if e := stream.WriteCancelled("Speech synthesis cancelled"); e != nil {
+				r.log("warning", "Failed to publish speech cancellation for job %s: %v", job.ID, e)
+			}
+			r.source.Ack(ctx, job)
+			return false
+		}
+		if job.Type == JobTypeMeetingJoin {
+			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
+			if e := stream.WriteCancelled("Meeting cancelled"); e != nil {
+				r.log("warning", "Failed to publish meeting cancellation")
+			}
+			r.source.Ack(ctx, job)
+			return false
+		}
 		if errors.Is(err, jobs.ErrHuddleTerminalOwned) {
 			r.log("info", "Huddle job %s terminal is coordinator-owned", job.ID)
 			r.ackHuddleCoordinatorTerminal(ctx, job)
@@ -1118,6 +1403,9 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		actualErr := result.Error
 		if actualErr == nil {
 			actualErr = errors.New("terminal job failure")
+		}
+		if jobprivacy.CobrowseInputField(job.Type, job.Payload) != "" {
+			r.log("error", "Job %s terminal failure: %v", job.ID, actualErr)
 		}
 		r.recordJob(buildUsageRecord(job, "failed", startTime, endTime, result, actualErr))
 		_ = stream.WriteError(actualErr, false)
@@ -1183,6 +1471,7 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		// Files permission is captured when handlers are built. A refusal is
 		// terminal even on the first delivery: retries cannot enable Files.
 		isFilesDisabled := errors.Is(actualErr, jobs.ErrFilesDisabled)
+		transferReason, isTerminalTransfer := jobs.TerminalTransferRefusal(actualErr)
 		// A dispatched work job that cannot sign its receipt is terminal on the
 		// first delivery too (aceteam#10876 C7): a retry cannot make a missing node
 		// identity key appear. Fail (DLQ) with reason receipt_signing_unavailable,
@@ -1203,6 +1492,7 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		var gateRefusal *jobs.ShellRefusal
 		isGateRefusal := errors.As(actualErr, &gateRefusal)
 		isHuddleJoin := job.Type == JobTypeHuddleJoin
+		isMeetingJoin := job.Type == JobTypeMeetingJoin
 
 		// Exactly one terminal event per job id (issue #826). A generic failure
 		// that will be retried (Nack path, another attempt still within budget)
@@ -1217,12 +1507,16 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		// publishes, so a job that exhausts its retries still reports failure
 		// exactly once. Mirrors the reasoning #822/#559 already applied to the
 		// JobStatusRetry and no-GPU-slot Nack paths below/above.
-		if isDeadlineExceeded || isFilesDisabled || isReceiptSigningUnavailable || isSandboxedModuleUnavailable || isGateRefusal || isHuddleJoin || !willRetry(job) {
+		if isDeadlineExceeded || isFilesDisabled || isTerminalTransfer || isReceiptSigningUnavailable || isSandboxedModuleUnavailable || isGateRefusal || isHuddleJoin || isMeetingJoin || !willRetry(job) {
 			if werr := stream.WriteError(actualErr, false); werr != nil {
 				r.log("warning", "Failed to publish terminal error event for job %s: %v", job.ID, werr)
 			}
 		}
 
+		if isMeetingJoin && !isGateRefusal {
+			r.source.Fail(ctx, job, actualErr, map[string]any{"reason": "meeting_failed_no_automatic_rejoin"})
+			return false
+		}
 		if isDeadlineExceeded {
 			r.source.Fail(ctx, job, actualErr, map[string]any{
 				"deadline_exceeded":  true,
@@ -1235,6 +1529,12 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		if isFilesDisabled {
 			if ferr := r.source.Fail(ctx, job, actualErr, map[string]any{"reason": "files_disabled"}); ferr != nil {
 				r.log("warning", "Failed to ack Files-disabled job %s: %v", job.ID, ferr)
+			}
+			return false
+		}
+		if isTerminalTransfer {
+			if ferr := r.source.Fail(ctx, job, actualErr, map[string]any{"reason": transferReason}); ferr != nil {
+				r.log("warning", "Failed to ack refused transfer job %s: %v", job.ID, ferr)
 			}
 			return false
 		}
@@ -1306,7 +1606,7 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		return r.finishWorkerControl(ctx, job, stream, handler, result, startTime, endTime)
 	}
 	r.finishSuccess(ctx, job, stream, result, startTime, endTime)
-	return true
+	return job.delivery == nil || job.delivery().isCommitted()
 }
 
 type huddleTeardownDeferrer interface {
@@ -1371,19 +1671,27 @@ func (r *Runner) deferHuddleTeardown(ctx context.Context, job *Job, err error) {
 }
 
 // watchHuddleCancellation turns the platform's durable cancellation marker
-// into the execution context cancellation resident HUDDLE_JOIN handlers need.
-// Other job types retain the existing pre-execution-only cancellation check.
+// into hard execution cancellation for HUDDLE_JOIN. MEETING_JOIN instead
+// declares a cooperative (graceful) Stop: it leaves the call and still records
+// and transcribes what was captured (#1506).
+// SYNTHESIZE_SPEECH_STREAM uses the same hard cancellation with a shorter poll
+// interval so barge-in aborts the active sidecar request. Other job types retain
+// the existing pre-execution-only cancellation check.
 func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context.Context, func() bool) {
-	if job.Type != JobTypeHuddleJoin {
+	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream {
 		return ctx, func() bool { return false }
 	}
 	execCtx, cancelExec := context.WithCancel(ctx)
+	watchCtx, cancelWatch := context.WithCancel(ctx)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	var cancelled atomic.Bool
 	interval := r.huddleCancelPoll
 	if interval <= 0 {
 		interval = 250 * time.Millisecond
+	}
+	if job.Type == JobTypeSynthesizeSpeechStream {
+		interval = 50 * time.Millisecond
 	}
 	go func() {
 		defer close(done)
@@ -1396,7 +1704,7 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if r.source.IsJobCancelled(ctx, job.ID) {
+				if r.source.IsJobCancelled(watchCtx, job.ID) {
 					cancelled.Store(true)
 					cancelExec()
 					return
@@ -1405,6 +1713,7 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 		}
 	}()
 	return execCtx, func() bool {
+		cancelWatch()
 		close(stop)
 		<-done
 		cancelExec()
@@ -1413,14 +1722,14 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 }
 
 // watchCooperativeCancellation turns the platform's durable cancellation marker
-// into a GRACEFUL stop signal for cooperativeCancelJobTypes (FILE_INDEX). Unlike
+// into a GRACEFUL stop signal for job types declaring CooperativeCancel (FILE_INDEX, MEETING_JOIN). Unlike
 // watchHuddleCancellation it does NOT cancel the handler context: it polls
 // job:cancelled:<id> and, on cancel, sets a flag the handler reads via
 // JobContext.CancelRequested (threaded through the returned context). The handler
 // finishes the current unit (file), commits it, and returns `cancelled` with
 // partial counts — "cancel commits the current file" (aceteam#10876 C1).
 //
-// For any job type NOT in cooperativeCancelJobTypes this returns ctx unchanged
+// For any job type that does not declare CooperativeCancel this returns ctx unchanged
 // and a no-op stop, so it is inert for every other job. The returned stop func
 // halts the poll goroutine (call it once execution is done).
 func (r *Runner) watchCooperativeCancellation(ctx context.Context, job *Job) (context.Context, func()) {
@@ -1546,6 +1855,10 @@ func (r *Runner) publishWorkerControlRefusal(ctx context.Context, stream StreamW
 // duplicating it -- duplicating it is how a "queued" job would end up Acked with
 // no terminal event, reintroducing the #559 bug this design exists to avoid.
 func (r *Runner) finishSuccess(ctx context.Context, job *Job, stream StreamWriter, result *JobResult, startTime, endTime time.Time) {
+	if job.delivery != nil && r.durableModelWarming(job, result) {
+		_ = r.source.Nack(ctx, job, errors.New("model_warming"))
+		return
+	}
 	job.clock.finish(r.clockNow())
 	job.clock.populate(result)
 	r.recordJob(buildUsageRecord(job, "success", startTime, endTime, result, nil))
@@ -1583,7 +1896,7 @@ func (r *Runner) finishQueueWaitExceeded(ctx context.Context, job *Job, stream S
 	output := map[string]any{
 		"status":        "model_warming",
 		"model":         model,
-		"eta_seconds":   0,
+		"eta_seconds":   warmingRetryAfter,
 		"retry_after":   warmingRetryAfter,
 		"warming_for":   "queue",
 		"queue_wait_ms": queueWaitMs,
@@ -1591,7 +1904,7 @@ func (r *Runner) finishQueueWaitExceeded(ctx context.Context, job *Job, stream S
 	}
 	result := &JobResult{Status: JobStatusSuccess, Output: output}
 	r.finishSuccess(ctx, job, stream, result, queueStart, now)
-	return true
+	return job.delivery == nil || job.delivery().isCommitted()
 }
 
 // attachLatencyMetrics adds per-request timing to an inference job's output
@@ -1683,11 +1996,12 @@ func willRetry(job *Job) bool {
 // The error text distinguishes two causes that used to collapse into one
 // misleading "(update the node)" message (aceteam#9962): a type this build
 // genuinely does not know (allKnownJobTypes) really does need an update, but
-// a type in gatedJobTypeReasons is known to the build and simply not
+// a known type is refused with current registration-gate evidence and simply not
 // registered this run -- typically a default-DENY permission (files/desktop)
 // or a missing config directory. Telling an operator to "update the node" for
 // the second case sends them chasing a binary upgrade that fixes nothing; the
 // real fix is a permission toggle or provisioning step named in the message.
+// Refusal evidence is not a capability grant and never makes a handler runnable.
 func (r *Runner) failUnsupportedJobType(ctx context.Context, job *Job, startTime time.Time) {
 	agentVersion := r.agentVersion
 	if agentVersion == "" {
@@ -1695,19 +2009,21 @@ func (r *Runner) failUnsupportedJobType(ctx context.Context, job *Job, startTime
 	}
 
 	var err error
-	gateReason, gated := gatedJobTypeReasons[job.Type]
+	refusal := r.unavailableJobRefusal(job.Type)
+	gated := refusal != nil
 	if gated {
-		err = fmt.Errorf(
-			"job type %q is supported by this node's build but not currently registered: %s",
-			job.Type, gateReason,
-		)
+		err = refusal
 	} else {
 		err = fmt.Errorf(
 			"unsupported job type %q: node %s has no handler for it (update the node)",
 			job.Type, agentVersion,
 		)
 	}
-	r.log("error", "Unsupported job type: %v", err)
+	if gated {
+		r.log("warning", "Refused job type %s: %v", job.Type, err)
+	} else {
+		r.log("error", "Unsupported job type: %v", err)
+	}
 
 	data := map[string]any{
 		"unsupported_job_type": true,
@@ -1716,8 +2032,11 @@ func (r *Runner) failUnsupportedJobType(ctx context.Context, job *Job, startTime
 		"supported_types":      r.SupportedJobTypes(),
 	}
 	if gated {
+		data["unsupported_job_type"] = false
+		data["refused"] = true
+		data["reason"] = refusal.Reason
 		data["known_to_build"] = true
-		data["unregistered_reason"] = gateReason
+		data["unregistered_reason"] = refusal.Message
 	}
 
 	r.recordJob(buildUsageRecord(job, "failed", startTime, time.Now(), nil, err))
@@ -1725,12 +2044,7 @@ func (r *Runner) failUnsupportedJobType(ctx context.Context, job *Job, startTime
 	// Publish a terminal error event so the streaming dispatch path stops
 	// waiting on a terminal event that would otherwise never arrive. Marked
 	// non-recoverable: retrying an unsupported type on the same node is futile.
-	var stream StreamWriter
-	if r.streamWriterFactory != nil {
-		stream = observeStream(r.streamWriterFactory(job), job.clock)
-	} else {
-		stream = observeStream(&NoOpStreamWriter{}, job.clock)
-	}
+	stream := r.newStreamWriter(job)
 	if werr := stream.WriteError(err, false); werr != nil {
 		r.log("warning", "Failed to publish unsupported-type error for job %s: %v", job.ID, werr)
 	}

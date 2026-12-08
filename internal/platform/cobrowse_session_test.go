@@ -26,12 +26,17 @@ type fakeLauncher struct {
 	// gate, when non-nil, blocks each launch until it is received from, so a test can
 	// hold a launch mid-flight and race a concurrent Stop against it.
 	gate chan struct{}
+	// entered signals the fake launch boundary, before waiting on gate.
+	entered chan struct{}
 }
 
 func (f *fakeLauncher) install(t *testing.T) {
 	t.Helper()
 	prev := launchCobrowseProc
-	launchCobrowseProc = func(profileDir, startURL string) (*cobrowseProc, error) {
+	launchCobrowseProc = func(profileDir, startURL string, _ LaunchOptions) (*cobrowseProc, error) {
+		if f.entered != nil {
+			close(f.entered)
+		}
 		if f.gate != nil {
 			<-f.gate
 		}
@@ -268,10 +273,17 @@ func TestCobrowseSession_Attach(t *testing.T) {
 func trustedBaseDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			t.Fatalf("chmod base dir: %v", err)
+	if runtime.GOOS == "windows" {
+		// Windows trusts only an owner-only, non-inherited DACL, which
+		// ensureCobrowseBaseDir applies when it creates the dir.
+		dir = filepath.Join(dir, "sessions")
+		if err := ensureCobrowseBaseDir(dir); err != nil {
+			t.Fatalf("create trusted base dir: %v", err)
 		}
+		return dir
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod base dir: %v", err)
 	}
 	return dir
 }
@@ -282,13 +294,16 @@ func trustedBaseDir(t *testing.T) string {
 // check to match so the kill path (not the identity check itself, covered separately
 // below) is what's under test here.
 func TestCobrowseSession_SweepReapsOrphans(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("pins the Linux pidfile sweep; the macOS sweep is covered by TestSweepMacSessions")
+	}
 	base := trustedBaseDir(t)
 	orphan := filepath.Join(base, "cb-orphan")
 	if err := os.MkdirAll(orphan, 0o700); err != nil {
 		t.Fatalf("mkdir orphan: %v", err)
 	}
 	// Owner PID 424241 is a dead process (unused), so the dir is a real orphan.
-	writeSessionPidfile(orphan, 424241, 424242, 424243)
+	writeSessionPidfile(orphan, 424241, 424242, 424243, 0)
 
 	var killed []int
 	prevKiller := pidKiller
@@ -317,7 +332,7 @@ func TestCobrowseSession_SweepReapsOrphans(t *testing.T) {
 // TestCobrowseSession_PidfileRoundTrip pins the pidfile format the sweep depends on.
 func TestCobrowseSession_PidfileRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	writeSessionPidfile(dir, 111, 222, 333)
+	writeSessionPidfile(dir, 111, 222, 333, 0)
 	o, b, x := readSessionPidfile(dir)
 	if o != 111 || b != 222 || x != 333 {
 		t.Errorf("pidfile round-trip mismatch: got (%d,%d,%d) want (111,222,333)", o, b, x)
@@ -342,7 +357,7 @@ func TestCobrowseSession_SweepSkipsLiveOwner(t *testing.T) {
 	// Use the parent process PID as the owner: it is alive for the duration of the
 	// test and differs from our own PID, so it models a live SIBLING worker (the
 	// sweep deliberately does not skip its own PID, only other live processes).
-	writeSessionPidfile(live, os.Getppid(), 515151, 515152)
+	writeSessionPidfile(live, os.Getppid(), 515151, 515152, 0)
 
 	var killed []int
 	prevKiller := pidKiller
@@ -368,7 +383,7 @@ func TestCobrowseSession_SweepSkipsLiveOwner(t *testing.T) {
 // launch is held mid-flight; StopAll runs, then the launch is released. StartSession
 // must error AND the freshly launched browser must be torn down (no orphan).
 func TestCobrowseSession_StopDuringLaunch(t *testing.T) {
-	f := &fakeLauncher{gate: make(chan struct{})}
+	f := &fakeLauncher{gate: make(chan struct{}), entered: make(chan struct{})}
 	f.install(t)
 	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
 
@@ -378,9 +393,15 @@ func TestCobrowseSession_StopDuringLaunch(t *testing.T) {
 		startErr <- err
 	}()
 
-	// Wait until the session slot is registered (StartSession inserted it before
-	// blocking in the gated launcher), then stop everything mid-launch.
-	waitFor(t, func() bool { return len(m.List()) == 1 })
+	// A registered slot alone does not mean the launcher has been reached.
+	// Stop only once the fake is actually blocked mid-launch, preserving the
+	// intended schedule and the teardown assertion on slower builders too.
+	select {
+	case <-f.entered:
+	case <-time.After(3 * time.Second):
+		close(f.gate)
+		t.Fatal("fake launcher was not entered")
+	}
 	if err := m.StopAll(); err != nil {
 		t.Fatalf("stop all: %v", err)
 	}
@@ -432,7 +453,7 @@ func TestCobrowseSession_SweepVerifiesIdentityBeforeKill(t *testing.T) {
 	// in for "recycled to some unrelated process" (e.g. sshd) since the reboot.
 	const recycledBrowserPID = 909001
 	const recycledXvfbPID = 909002
-	writeSessionPidfile(orphan, 424241, recycledBrowserPID, recycledXvfbPID)
+	writeSessionPidfile(orphan, 424241, recycledBrowserPID, recycledXvfbPID, 0)
 
 	var killed []int
 	prevKiller := pidKiller
@@ -474,7 +495,7 @@ func TestCobrowseSession_SweepSkipsKillWhenCmdlineUnreadable(t *testing.T) {
 	if err := os.MkdirAll(orphan, 0o700); err != nil {
 		t.Fatalf("mkdir orphan: %v", err)
 	}
-	writeSessionPidfile(orphan, 424241, 909003, 909004)
+	writeSessionPidfile(orphan, 424241, 909003, 909004, 0)
 
 	var killed []int
 	prevKiller := pidKiller
@@ -560,7 +581,7 @@ func TestCobrowseSession_SweepRefusesUntrustedBaseDir(t *testing.T) {
 	if err := os.MkdirAll(orphan, 0o700); err != nil {
 		t.Fatalf("mkdir orphan: %v", err)
 	}
-	writeSessionPidfile(orphan, 424241, 909005, 909006)
+	writeSessionPidfile(orphan, 424241, 909005, 909006, 0)
 	installMatchingCmdlineReader(t) // would match/kill if sweep got this far
 
 	var killed []int

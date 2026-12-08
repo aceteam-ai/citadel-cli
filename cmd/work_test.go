@@ -54,7 +54,7 @@ func TestResolveAutoUpdateEnabled(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir()) // isolate the on-disk update state
+			useCmdFixtureHome(t, t.TempDir()) // isolate the on-disk update state
 			t.Setenv("CITADEL_AUTO_UPDATE", tc.env)
 			t.Setenv("CITADEL_NO_AUTO_UPDATE", tc.noAutoEn)
 			ver := tc.version
@@ -106,56 +106,65 @@ func TestShellQueueName(t *testing.T) {
 	}
 }
 
-func TestResolveConsumerGroup(t *testing.T) {
+func TestResolveWorkConsumerGroup(t *testing.T) {
 	tests := []struct {
-		name            string
-		explicit        string
-		headscaleNodeID string
-		hostname        string
-		want            string
+		name     string
+		explicit string
+		want     string
 	}{
 		{
-			name:            "explicit flag takes priority",
-			explicit:        "my-custom-group",
-			headscaleNodeID: "42",
-			hostname:        "gpu-rig",
-			want:            "my-custom-group",
+			name:     "explicit flag is respected",
+			explicit: "my-custom-group",
+			want:     "my-custom-group",
 		},
 		{
-			name:            "headscale node ID used when no explicit flag",
-			headscaleNodeID: "42",
-			hostname:        "gpu-rig",
-			want:            "citadel-node-42",
+			name: "defaults to the shared group",
+			want: defaultWorkConsumerGroup,
 		},
 		{
-			name:     "hostname fallback when no headscale ID",
-			hostname: "gpu-rig",
-			want:     "citadel-gpu-rig",
-		},
-		{
-			name: "default fallback when nothing available",
+			name: "default shared group name is citadel-workers",
 			want: "citadel-workers",
-		},
-		{
-			name:            "empty strings are not set",
-			explicit:        "",
-			headscaleNodeID: "",
-			hostname:        "",
-			want:            "citadel-workers",
-		},
-		{
-			name:     "explicit citadel-workers is respected",
-			explicit: "citadel-workers",
-			want:     "citadel-workers",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := resolveConsumerGroup(tt.explicit, tt.headscaleNodeID, tt.hostname)
-			if got != tt.want {
-				t.Errorf("resolveConsumerGroup(%q, %q, %q) = %q, want %q",
-					tt.explicit, tt.headscaleNodeID, tt.hostname, got, tt.want)
+			if got := resolveWorkConsumerGroup(tt.explicit); got != tt.want {
+				t.Errorf("resolveWorkConsumerGroup(%q) = %q, want %q", tt.explicit, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestWorkConsumerGroupMatchesJobSourcesAndIdentity pins the invariant from
+// issue #1591: the group passed to each job source must be the group the
+// worker reports in its identity/heartbeat. A per-node group resolved after
+// the sources were built broke this by reporting citadel-node-<id> while both
+// sources actually consumed as citadel-workers.
+func TestWorkConsumerGroupMatchesJobSourcesAndIdentity(t *testing.T) {
+	for _, explicit := range []string{"", "custom-group"} {
+		t.Run("explicit="+explicit, func(t *testing.T) {
+			group := resolveWorkConsumerGroup(explicit)
+
+			api := worker.NewAPISource(worker.APISourceConfig{
+				QueueName:     "jobs:v1:cpu-general",
+				ConsumerGroup: group,
+			})
+			redis := worker.NewRedisSource(worker.RedisSourceConfig{
+				QueueName:     "jobs:v1:cpu-general",
+				ConsumerGroup: group,
+			})
+			if got := api.ConsumerGroup(); got != group {
+				t.Errorf("API source consumes as %q, reported group is %q", got, group)
+			}
+			if got := redis.ConsumerGroup(); got != group {
+				t.Errorf("Redis source consumes as %q, reported group is %q", got, group)
+			}
+
+			state := worker.NewWorkerState()
+			state.SetIdentity("worker-1", "redis-api", group, "42", "org-x")
+			if got := state.Snapshot().ConsumerGroup; got != group {
+				t.Errorf("worker identity reports group %q, sources consume as %q", got, group)
 			}
 		})
 	}

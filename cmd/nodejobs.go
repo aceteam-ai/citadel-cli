@@ -2,16 +2,22 @@ package cmd
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 
 	"github.com/aceteam-ai/citadel-cli/internal/aep"
 	"github.com/aceteam-ai/citadel-cli/internal/cacheindex"
 	"github.com/aceteam-ai/citadel-cli/internal/finetunesafety"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/laneinventory"
+	"github.com/aceteam-ai/citadel-cli/internal/laneop"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/pairingdisplay"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
+	"github.com/aceteam-ai/citadel-cli/internal/tmux"
 	"github.com/aceteam-ai/citadel-cli/internal/whatsapp"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 	"github.com/aceteam-ai/citadel-cli/internal/workflow"
@@ -29,6 +35,20 @@ type nodeJobHandlerOpts struct {
 	OrgID string
 	// NodeID is the exact Headscale node identifier used for control jobs.
 	NodeID string
+	// InventoryCollect is an optional in-process observation seam for tests.
+	// Production callers leave it nil and use the lazy native collector.
+	InventoryCollect func(context.Context) (laneinventory.Report, error)
+	InventoryEnabled func() bool
+	// LaneExec is an optional tmux seam for tests. Production leaves it nil
+	// and LANE_OPERATION resolves tmux lazily, once.
+	LaneExec laneop.Exec
+	// TranscriptOpen and TranscriptResolve are optional test seams for
+	// SESSION_TRANSCRIPT_READ. Production leaves them nil and reads only this
+	// account's own harness files for the session the node itself observes.
+	TranscriptOpen    transcriptOpener
+	TranscriptResolve func(ctx context.Context, panePID, serverPID, harnessPID string) (harness, sessionID string, err error)
+	// BindTickets are shared with this process's private local bind socket.
+	BindTickets *laneop.BindTickets
 	// WorkspaceDir is the sandbox root for file-operation handlers.
 	WorkspaceDir string
 	// ConfigDir is the citadel.yaml manifest directory (enables service handlers).
@@ -46,6 +66,10 @@ type nodeJobHandlerOpts struct {
 	// the worker handler set; nil leaves those handlers unsigned.
 	WorkReceiptSigner aep.Signer
 	WorkReceiptNodeID string
+	// ReceiptRoutingNodeID is the id this worker serves under (its per-node stream
+	// and heartbeat node id). Chat receipts sign it, the same value as
+	// WorkReceiptNodeID (citadel-cli#1638). Empty keeps the default.
+	ReceiptRoutingNodeID string
 	// AllowReadOutsideWorkspace lets read-only file handlers escape the sandbox.
 	AllowReadOutsideWorkspace bool
 	// AuthorizedRoots resolves the operator-bound authorized roots a dispatched
@@ -118,6 +142,10 @@ type nodeJobHandlerOpts struct {
 // it through themselves; see cmd/work.go's nodeSwapManager/swapStatsFn.
 func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker.SwapManager) {
 	handlers := worker.CreateLegacyHandlersWithOpts(worker.LegacyHandlerOpts{
+		ServiceOrgID:              opts.OrgID,
+		ServiceNodeID:             opts.NodeID,
+		CobrowseRecoveryNodeID:    opts.NodeID,
+		CobrowseRecoveryOrgID:     opts.OrgID,
 		LogFn:                     opts.LogFn,
 		WorkspaceDir:              opts.WorkspaceDir,
 		ConfigDir:                 opts.ConfigDir,
@@ -142,6 +170,30 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 	if opts.WorkflowExec != nil {
 		handlers = append(handlers, workflow.NewHandler(opts.WorkflowExec))
 	}
+	// Read-only inventory never inherits the shared shell pool or accepts
+	// arbitrary paths/commands from a payload. Backend key-bound session-read
+	// authorization belongs to the paired #14139 dispatch path.
+	inventory := newJobLaneInventory(opts)
+	collectInventory := opts.InventoryCollect
+	if collectInventory == nil {
+		collectInventory = inventory.Collect
+	}
+	inventoryEnabled := opts.InventoryEnabled
+	if inventoryEnabled == nil {
+		inventoryEnabled = func() bool { return os.Getenv("CITADEL_LANE_INVENTORY") == "1" }
+	}
+	handlers = append(handlers, worker.NewLaneInventoryHandler(worker.LaneInventoryConfig{
+		OrgID: opts.OrgID, NodeID: opts.NodeID, Collect: collectInventory, Enabled: inventoryEnabled,
+	}))
+	laneService, laneAvailable := newLaneRuntime(opts)
+	handlers = append(handlers, newLaneOperationHandler(opts, laneService, laneAvailable))
+	handlers = append(handlers, newSessionTranscriptReadHandler(opts, laneService, laneAvailable))
+	handlers = append(handlers, worker.NewTmuxSessionHandler(worker.TmuxSessionConfig{
+		OrgID: opts.OrgID, NodeID: opts.NodeID,
+		Gate:     jobs.ShellGate{Enabled: opts.ShellEnabled, State: opts.ShellPasscodeState, Throttle: opts.PasscodeThrottle},
+		Sessions: nativeTmuxSessions(),
+		LogFn:    opts.LogFn,
+	}))
 	// llm_inference (issue #590): the aceteam python-backend dispatches
 	// job_type="llm_inference" for ALL fabric inference (OpenAI gateway, /fabric
 	// model deploys, mesh chat). Registered unconditionally — like the workflow
@@ -149,7 +201,11 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 	// control-center worker route it to the node-local engine (vllm/sglang/
 	// ollama/llamacpp/bonsai). Without it every inference job failed with
 	// "unsupported job type \"llm_inference\": node X has no handler for it".
-	llmHandler := worker.NewLLMInferenceHandler()
+	llmHandler := worker.NewLLMInferenceHandler().WithLocalEngines(status.DiscoverLocalEngines)
+	if opts.ReceiptRoutingNodeID != "" {
+		routing := servingReceiptNodeID(opts.ReceiptRoutingNodeID)
+		llmHandler = llmHandler.WithFabricNodeIDResolver(func() string { return routing })
+	}
 	// Model hotswap (citadel-cli#632, default ON): unless CITADEL_MODEL_HOTSWAP is
 	// explicitly disabled (0/false/no/off) and this node has a config dir, attach a
 	// swap manager so an installed-but-not-resident target engine is swapped in on
@@ -160,6 +216,21 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 		llmHandler = llmHandler.WithSwapper(swapper)
 	}
 	handlers = append(handlers, llmHandler)
+	// DOCUMENT_PARSE (citadel-cli#2298): parse a page with an installed
+	// document_parse engine (unlimited-ocr, granite-docling). Registered
+	// unconditionally; it advertises itself only while a parser is installed
+	// (CanHandle). It shares llm_inference's SwapManager so a parser swap and a
+	// chat swap are one single-flight on the node, and reads the node default
+	// from the machine-convergent node config dir.
+	docParse := worker.NewDocumentParseHandler(worker.DocumentParseConfig{
+		ConfigDir: opts.ConfigDir,
+		NodeDir:   network.GetNodeConfigDir,
+		Log:       opts.HandlerLog,
+	})
+	if swapper != nil {
+		docParse = docParse.WithSwapper(swapper)
+	}
+	handlers = append(handlers, docParse)
 	// document_rasterize (issue #675): render selected PDF pages to images so a
 	// scanned document can reach an OCR model, which only accepts raster images.
 	// Registered unconditionally alongside llm_inference: it needs no workspace
@@ -233,6 +304,7 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 		Version:    Version,
 		Drain:      func() { runner.Drain() },
 		ActiveJobs: runner.ActiveJobs,
+		IsService:  agentUpdateIsService,
 		Log:        opts.HandlerLog,
 	}))
 
@@ -307,8 +379,19 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 	// Same privilege posture as EXPOSE_SET (per-node stream only, fail closed).
 	// The live ops drive the container runtime seam, the shared expose funnel,
 	// and AEP receipt signing.
+	appOps := liveAppOps{}
+	templateOps := liveTemplateRunOps{workspaceDir: opts.WorkspaceDir, nodeID: runner.NodeID()}
+	// Both receipts sign the serving node id (the same value this worker
+	// publishes through SetNodeMeta/heartbeat/usage records), not the fabric node
+	// id or the key fingerprint (citadel-cli#1645). Empty leaves the aep resolver
+	// fallback for a worker with no resolved serving identity.
+	if opts.ReceiptRoutingNodeID != "" {
+		servingNodeID := servingReceiptNodeID(opts.ReceiptRoutingNodeID)
+		appOps.receiptNodeID = func() string { return servingNodeID }
+		templateOps.receiptNodeID = func() string { return servingNodeID }
+	}
 	runner.RegisterHandler(worker.NewAppHandler(worker.AppHandlerConfig{
-		Ops: liveAppOps{},
+		Ops: appOps,
 		Log: opts.HandlerLog,
 	}))
 
@@ -317,7 +400,7 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 	// only, fail closed). The live ops dispatch to a compiled-in builtin, write
 	// outputs under the node workspace, and sign the AEP receipt.
 	runner.RegisterHandler(worker.NewRunJobTemplateHandler(worker.RunJobTemplateHandlerConfig{
-		Ops:    liveTemplateRunOps{workspaceDir: opts.WorkspaceDir, nodeID: runner.NodeID()},
+		Ops:    templateOps,
 		NodeID: runner.NodeID(),
 		Log:    opts.HandlerLog,
 	}))
@@ -372,4 +455,105 @@ func nodeJobOrgID() string {
 		return manifest.Node.OrgID
 	}
 	return ""
+}
+
+// newLaneRuntime builds the tmux service and the cached availability probe that
+// LANE_OPERATION and SESSION_TRANSCRIPT_READ share, so both fence on the same
+// attested process identity. The tmux probe runs at most once per process, on
+// first advertisement.
+func newLaneRuntime(opts nodeJobHandlerOpts) (*laneop.Service, func() bool) {
+	run := opts.LaneExec
+	if run == nil {
+		run = nativeLaneExec()
+	}
+	// Every lane operation checks the attested process identity, which only
+	// the Linux rechecker can read, so other platforms never advertise it.
+	available := sync.OnceValue(func() bool {
+		return laneop.AttestedPlatform && laneop.Available(context.Background(), run)
+	})
+	service := &laneop.Service{Exec: run, Settle: laneop.DefaultSettle, Audit: opts.HandlerLog,
+		HarnessInTree: laneop.NewHarnessVerifier(), HarnessKind: laneop.NewHarnessKindResolver(opts.PermissionsDir), BoundProcess: laneop.NewBoundProcessRechecker(run),
+		IncumbentDead: laneop.NewIncumbentDead()}
+	if ledger := laneop.NewLedger(opts.PermissionsDir); ledger != nil {
+		service.Ledger = ledger
+	}
+	return service, available
+}
+
+// newLaneOperationHandler wires LANE_OPERATION (#1659) to the same live shell
+// gate and shared passcode throttle as SHELL_COMMAND, and to the offer ledger
+// in the machine-level node configuration directory.
+func newLaneOperationHandler(opts nodeJobHandlerOpts, service *laneop.Service, available func() bool) *worker.LaneOperationHandler {
+	return worker.NewLaneOperationHandler(worker.LaneOperationConfig{
+		OrgID: opts.OrgID, NodeID: opts.NodeID,
+		Tickets:   opts.BindTickets,
+		Gate:      jobs.ShellGate{Enabled: opts.ShellEnabled, State: opts.ShellPasscodeState, Throttle: opts.PasscodeThrottle},
+		Service:   service,
+		Available: available,
+	})
+}
+
+// newSessionTranscriptReadHandler wires SESSION_TRANSCRIPT_READ to the same
+// live shell gate, passcode throttle and binding fence as LANE_OPERATION
+// capture. The harness and session id come from the node's own observation of
+// the bound pane, never from the payload.
+func newSessionTranscriptReadHandler(opts nodeJobHandlerOpts, service *laneop.Service, available func() bool) *worker.SessionTranscriptReadHandler {
+	open := opts.TranscriptOpen
+	if open == nil {
+		open = openNativeTranscript
+	}
+	resolve := opts.TranscriptResolve
+	if resolve == nil {
+		resolve = newTranscriptResolver(func(ctx context.Context) (laneinventory.Report, error) {
+			return collectNativeSessionPlacement(ctx, opts.PermissionsDir)
+		})
+	}
+	return worker.NewSessionTranscriptReadHandler(worker.SessionTranscriptConfig{
+		OrgID: opts.OrgID, NodeID: opts.NodeID,
+		Gate:      jobs.ShellGate{Enabled: opts.ShellEnabled, State: opts.ShellPasscodeState, Throttle: opts.PasscodeThrottle},
+		Binding:   service,
+		Resolve:   resolve,
+		Open:      open,
+		Available: available,
+		Audit:     opts.HandlerLog,
+	})
+}
+
+func startNodeLaneBindSocket(ctx context.Context, opts nodeJobHandlerOpts) {
+	if !laneop.AttestedPlatform || opts.BindTickets == nil || opts.PermissionsDir == "" || opts.LaneExec != nil {
+		return
+	}
+	// A harness the prover pins is recorded, so the lane keeps sending after the
+	// harness updates itself.
+	prove := laneop.RecordBoundKinds(laneop.NewBindProver(nativeLaneExec()), opts.PermissionsDir)
+	// ServeBindTickets refuses a nil logger. Fall back to stderr rather than
+	// failing closed with nothing logged (the standard logger can be
+	// discarded while the TUI owns the terminal).
+	logf := opts.HandlerLog
+	if logf == nil {
+		logf = func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) }
+	}
+	go func() {
+		if err := laneop.ServeBindTickets(ctx, opts.PermissionsDir, opts.BindTickets, prove, logf); err != nil {
+			logf("local lane bind socket unavailable: %v", err)
+		}
+	}()
+}
+
+// nativeTmuxSessions performs TMUX_SESSION actions against the node's tmux. It
+// is a variable so the cmd package's TestMain can keep every test away from
+// the real tmux binary.
+var nativeTmuxSessions = func() jobs.JobHandler { return jobs.NewTmuxSessionHandler("") }
+
+// nativeLaneExec resolves tmux once, lazily. It is a variable so the cmd
+// package's TestMain can keep every test away from the real tmux binary.
+var nativeLaneExec = func() laneop.Exec {
+	resolve := sync.OnceValues(tmux.Resolve)
+	return func(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+		bin, err := resolve()
+		if err != nil {
+			return nil, laneop.ErrTmuxUnavailable
+		}
+		return laneop.NativeExec(bin)(ctx, stdin, args...)
+	}
 }

@@ -4,6 +4,7 @@ package controlcenter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -1289,6 +1290,11 @@ func buildDeviceAuthContent(config *DeviceAuthConfig, completeURL, status string
 
 // showDeviceAuthModal displays the device authorization code and polls for completion
 func (cc *ControlCenter) showDeviceAuthModal(config *DeviceAuthConfig) {
+	expiresAt, expiryErr := deviceAuthDeadline(config, time.Now())
+	if expiryErr != nil {
+		cc.AddActivity("error", "Device authorization is expired or has an invalid expiry")
+		return
+	}
 	cc.inModal = true
 
 	// Create a flex layout for the modal
@@ -1298,9 +1304,6 @@ func (cc *ControlCenter) showDeviceAuthModal(config *DeviceAuthConfig) {
 	contentView := tview.NewTextView().
 		SetDynamicColors(true).
 		SetTextAlign(tview.AlignCenter)
-
-	// Calculate expiry
-	expiresAt := time.Now().Add(time.Duration(config.ExpiresIn) * time.Second)
 
 	// Build the complete verification URL. This is the exact enrollment payload
 	// encoded in the QR code (verification_uri_complete + &v=1), so the QR, the
@@ -1343,17 +1346,13 @@ func (cc *ControlCenter) showDeviceAuthModal(config *DeviceAuthConfig) {
 	bodyLines := len(strings.Split(buildDeviceAuthContent(config, completeURL, "waiting", expiresAt), "\n"))
 	flex.AddItem(contentView, bodyLines+2, 0, true)
 
-	// Channel to signal completion
-	doneChan := make(chan struct{})
-	var pollCancel context.CancelFunc
+	// Initialize cancellation before installing callbacks or starting the poller.
+	ctx, pollCancel := deviceAuthPollContext(cc.stopChan)
 
 	// Input capture for escape, B, and C keys
 	contentView.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
 		if event.Key() == tcell.KeyEsc {
-			if pollCancel != nil {
-				pollCancel()
-			}
-			close(doneChan)
+			pollCancel()
 			cc.inModal = false
 			cc.app.SetRoot(cc.rootView, true)
 			cc.app.SetFocus(cc.servicesView)
@@ -1388,101 +1387,103 @@ func (cc *ControlCenter) showDeviceAuthModal(config *DeviceAuthConfig) {
 
 	// Start polling in background
 	go func() {
-		ctx, cancel := context.WithCancel(context.Background())
-		pollCancel = cancel
-		defer cancel()
+		defer pollCancel()
 
 		// Start countdown ticker
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 
-		// Poll interval
-		pollInterval := time.Duration(config.Interval) * time.Second
-		if pollInterval < 5*time.Second {
-			pollInterval = 5 * time.Second
+		wait := func(ctx context.Context, delay time.Duration) error {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timer.C:
+					return nil
+				case <-ticker.C:
+					if err := deviceAuthPollValid(ctx, time.Now(), expiresAt); err != nil {
+						return err
+					}
+					cc.app.QueueUpdateDraw(func() {
+						if cc.inModal {
+							updateContent("waiting")
+						}
+					})
+				}
+			}
 		}
-		pollTicker := time.NewTicker(pollInterval)
-		defer pollTicker.Stop()
-
-		for {
-			select {
-			case <-doneChan:
+		token, err := pollDeviceAuthorizationWithCleanup(ctx, config, expiresAt, cc.deviceAuth, wait, time.Now)
+		if err == nil {
+			err = deviceAuthPollValid(ctx, time.Now(), expiresAt)
+		}
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
 				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				// Update countdown
-				cc.app.QueueUpdateDraw(func() {
-					if cc.inModal {
-						updateContent("waiting")
-					}
-				})
-				// Check if expired
-				if time.Now().After(expiresAt) {
-					cc.app.QueueUpdateDraw(func() {
-						cc.inModal = false
-						cc.app.SetRoot(cc.rootView, true)
-						cc.app.SetFocus(cc.servicesView)
-					})
-					cc.AddActivity("error", "Device authorization expired")
-					return
-				}
-			case <-pollTicker.C:
-				// Poll for token
-				if cc.deviceAuth.PollToken == nil {
-					continue
-				}
-
-				authkey, err := cc.deviceAuth.PollToken(config.DeviceCode, config.Interval)
-				if err != nil {
-					// Check if it's a pending error (keep polling)
-					if strings.Contains(err.Error(), "pending") {
-						continue
-					}
-					// Real error
-					cc.app.QueueUpdateDraw(func() {
-						updateContent("error:" + err.Error())
-					})
-					time.Sleep(2 * time.Second)
-					cc.app.QueueUpdateDraw(func() {
-						cc.inModal = false
-						cc.app.SetRoot(cc.rootView, true)
-						cc.app.SetFocus(cc.servicesView)
-					})
-					cc.AddActivity("error", fmt.Sprintf("Authorization failed: %v", err))
-					return
-				}
-
-				cc.AddActivity("info", "Connecting to network...")
-				if runtime.GOOS == "darwin" {
-					cc.AddActivity("info", "macOS may prompt for network access - click 'Allow'")
-				}
-				// Success display and worker startup share this gate: Connect must
-				// register AND link the same grant that was just approved.
-				if err := completeDeviceEnrollment(authkey, config.DeviceCode, cc.deviceAuth.Connect, func() {
-					cc.app.QueueUpdateDraw(func() { updateContent("success") })
-					cc.AddActivity("success", "Connected to AceTeam Network")
-					cc.refresh()
-					if cc.onConnect != nil {
-						cc.onConnect(cc.AddActivity)
-					}
-					cc.ShowChat()
-					cc.deviceURL = cc.authServiceURL + "/fabric"
-					cc.AddActivity("info", fmt.Sprintf("View your device: %s", cc.deviceURL))
-					cc.AddActivity("info", "Press [V] to open in browser")
-				}); err != nil {
-					cc.AddActivity("error", fmt.Sprintf("Enrollment incomplete: %v", err))
-				}
-
-				time.Sleep(time.Second)
+			}
+			if errors.Is(err, errDeviceAuthExpired) {
 				cc.app.QueueUpdateDraw(func() {
 					cc.inModal = false
 					cc.app.SetRoot(cc.rootView, true)
 					cc.app.SetFocus(cc.servicesView)
 				})
+				cc.AddActivity("error", "Device authorization expired")
 				return
 			}
+			cc.app.QueueUpdateDraw(func() { updateContent("error:" + err.Error()) })
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			cc.app.QueueUpdateDraw(func() {
+				cc.inModal = false
+				cc.app.SetRoot(cc.rootView, true)
+				cc.app.SetFocus(cc.servicesView)
+			})
+			cc.AddActivity("error", fmt.Sprintf("Authorization failed: %v", err))
+			return
 		}
+		cc.AddActivity("info", "Connecting to network...")
+		if runtime.GOOS == "darwin" {
+			cc.AddActivity("info", "macOS may prompt for network access - click 'Allow'")
+		}
+		// Registration and linking still gate all success and worker startup.
+		connect := func(key, code string) error {
+			if token == nil || token.Authkey != key {
+				return errors.New("current device authorization is missing")
+			}
+			return connectCurrentDeviceAuthorization(ctx, expiresAt, time.Now, cc.deviceAuth.Connect, token, code)
+		}
+		if err := completeDeviceEnrollment(token.Authkey, config.DeviceCode, connect, func() {
+			cc.app.QueueUpdateDraw(func() { updateContent("success") })
+			cc.AddActivity("success", "Connected to AceTeam Network")
+			cc.refresh()
+			if cc.onConnect != nil {
+				cc.onConnect(cc.AddActivity)
+			}
+			cc.ShowChat()
+			cc.deviceURL = cc.authServiceURL + "/fabric"
+			cc.AddActivity("info", fmt.Sprintf("View your device: %s", cc.deviceURL))
+			cc.AddActivity("info", "Press [V] to open in browser")
+		}); err != nil {
+			cc.AddActivity("error", fmt.Sprintf("Enrollment incomplete: %v", err))
+		}
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		cc.app.QueueUpdateDraw(func() {
+			cc.inModal = false
+			cc.app.SetRoot(cc.rootView, true)
+			cc.app.SetFocus(cc.servicesView)
+		})
 	}()
 }
 
@@ -1634,6 +1635,11 @@ func (cc *ControlCenter) showJobsDetailModal() {
 
 	// Update function to rebuild content
 	updateContent := func() {
+		if cc.data.SharedWorker {
+			cc.sharedWorkerDetailView = textView
+			textView.SetText(renderSharedWorkerStatus(cc.data, time.Now()) + "\n[gray]Esc: close this monitor view[-]")
+			return
+		}
 		var sb strings.Builder
 
 		sb.WriteString("[yellow::b]Worker & Queue Information[-:-:-]\n\n")
@@ -1742,12 +1748,16 @@ func (cc *ControlCenter) showJobsDetailModal() {
 		switch event.Key() {
 		case tcell.KeyEsc:
 			cc.inModal = false
+			cc.sharedWorkerDetailView = nil
 			cc.app.SetRoot(cc.rootView, true)
 			cc.updatePaneFocus()
 			return nil
 		case tcell.KeyRune:
 			switch event.Rune() {
 			case 's', 'S':
+				if cc.data.SharedWorker {
+					return nil
+				}
 				if cc.data.WorkerRunning {
 					cc.stopWorker()
 				} else {
@@ -2022,13 +2032,19 @@ type builtinServiceDef struct {
 	desc    string
 	detail  string
 	enabled *bool
+	// readOnly rows describe saved metadata, not an enabled execution surface.
+	readOnly bool
 }
 
 // saveBuiltinPermissions persists a modal toggle and immediately rebuilds the
 // always-visible Actions panel from the saved state. Keeping the refresh in the
 // save seam prevents a successful write from leaving the N/5 summary stale.
 func (cc *ControlCenter) saveBuiltinPermissions(perms *config.Permissions, name string, enabled bool) error {
-	if err := cc.permissions.Save(perms); err != nil {
+	save := func() error { return cc.permissions.Save(perms) }
+	if cc.permissions.SaveToggle != nil {
+		save = func() error { return cc.permissions.SaveToggle(name, enabled) }
+	}
+	if err := save(); err != nil {
 		return err
 	}
 
@@ -2047,7 +2063,8 @@ func (cc *ControlCenter) saveBuiltinPermissions(perms *config.Permissions, name 
 
 // showBuiltinServicesModal displays the unified Built-in Services panel.
 // Combines the old permissions modal with per-service status and details.
-// Each service can be toggled on/off; a detail pane updates as you navigate.
+// Available services can be toggled; saved-only rows are read-only. A detail
+// pane updates as you navigate.
 func (cc *ControlCenter) showBuiltinServicesModal() {
 	if cc.permissions.Load == nil || cc.permissions.Save == nil {
 		cc.AddActivity("warning", "Permissions not configured")
@@ -2102,6 +2119,13 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 			detail:  "Allows dispatched SHELL_COMMAND jobs to run through /bin/sh on this node.\nGoverns the platform node-management tabs (logs/services/docker).\nDisable to make the node refuse all remote shell execution.\n\n[red]Default OFF (opt-in) + passcode-gated:[-] a fresh node\nrefuses shell. When enabled it still requires the node passcode\npresented per command, so enabling alone does not open it.\nInherited secrets are always scrubbed from the command environment.",
 			enabled: &perms.Shell,
 		},
+		{
+			name:     "Harness",
+			desc:     "Saved local setting; execution not wired",
+			detail:   "Read-only saved setting for the future typed harness driver.\nNo harness job or vendor process is enabled by this setting.\n\nUse citadel permission harness enable or\ncitadel permission harness disable at the local CLI to change it.\nIt is independent of Shell, Console, Files and other permissions.\nIdentity, profile and native isolation checks remain outstanding.",
+			enabled:  &perms.Harness,
+			readOnly: true,
+		},
 	}
 
 	// Left: service list table
@@ -2129,6 +2153,11 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 				checkbox = Glyph(MarkerOK)
 				stateColor = "[green]"
 				statusText = "enabled"
+			}
+			if svc.readOnly {
+				checkbox = "-"
+				stateColor = "[gray]"
+				statusText = "saved " + statusText
 			}
 			table.SetCell(i, 0, tview.NewTableCell(fmt.Sprintf(" %s%s[-]", stateColor, checkbox)).SetSelectable(true))
 			table.SetCell(i, 1, tview.NewTableCell(fmt.Sprintf(" [white::b]%s[-:-:-]", svc.name)).SetSelectable(true).SetExpansion(1))
@@ -2159,9 +2188,17 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 		if *svc.enabled {
 			statusLine = "[green]ENABLED[-]"
 		}
+		toggleHint := "[gray]Space/Enter[-] toggle"
+		if svc.readOnly {
+			statusLine = "[gray]SAVED DISABLED[-]"
+			if *svc.enabled {
+				statusLine = "[gray]SAVED ENABLED[-]"
+			}
+			toggleHint = "[gray]Read-only saved setting[-]"
+		}
 		detailView.SetText(fmt.Sprintf(
-			"[yellow::b]%s[-:-:-]  %s\n\n[gray]%s[-]\n\n%s\n\n%s\n\n[gray]Space/Enter[-] toggle  [gray]+[-] add Docker service  [gray]P[-] passcode  [gray]Esc[-] close",
-			svc.name, statusLine, svc.desc, svc.detail, passcodeStatusLine(),
+			"[yellow::b]%s[-:-:-]  %s\n\n[gray]%s[-]\n\n%s\n\n%s\n\n%s  [gray]+[-] add Docker service  [gray]P[-] passcode  [gray]Esc[-] close",
+			svc.name, statusLine, svc.desc, svc.detail, passcodeStatusLine(), toggleHint,
 		))
 	}
 	updateDetail(0)
@@ -2172,6 +2209,10 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 
 	toggle := func(row int) {
 		if row < 0 || row >= len(services) {
+			return
+		}
+		if services[row].readOnly {
+			cc.AddActivity("info", "Harness setting is read-only here; use citadel permission harness at the local CLI. Execution is not wired.")
 			return
 		}
 		*services[row].enabled = !*services[row].enabled

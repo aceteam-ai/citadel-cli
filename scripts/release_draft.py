@@ -1,0 +1,945 @@
+#!/usr/bin/env python3
+"""CI drafts unsigned releases; the operator signs/publishes locally.
+
+No command retries a remote write. On an uncertain create/upload/publish, inspect
+the remote state before rerunning. Signing keys are never accepted by CI mode.
+"""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import zipfile
+
+REPO = 'aceteam-ai/citadel-cli'
+WORKFLOW = '.github/workflows/release-draft.yml'
+MARKER = 'CITADEL_DRAFT_RECEIPT='
+NOTARIZED_MARKER = 'CITADEL_NOTARIZED_MANIFEST_SHA256='
+APPLE_RECEIPT = 'macos-stage-a.json'
+APPLE_RECEIPT_VERSION = 2
+PLATFORMS = (
+    'linux_amd64',
+    'linux_arm64',
+    'darwin_amd64',
+    'darwin_arm64',
+    'windows_amd64',
+    'windows_arm64',
+)
+MAX_ARCHIVE = 512 << 20
+spec = importlib.util.spec_from_file_location(
+    'release_version', pathlib.Path(__file__).with_name('release_version.py')
+)
+version = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(version)
+notary_spec = importlib.util.spec_from_file_location(
+    'notarize_draft', pathlib.Path(__file__).with_name('notarize_draft.py')
+)
+notary = importlib.util.module_from_spec(notary_spec)
+notary_spec.loader.exec_module(notary)
+
+
+class Refused(Exception):
+    """Fixed, non-sensitive operator error."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def archive_names(tag):
+    require(tag.startswith('v'), 'invalid release tag')
+    version.parse_version((tag[1:] + '\n').encode('ascii'))
+    return [
+        f'citadel_{tag}_{p}' + ('.zip' if p.startswith('windows') else '.tar.gz')
+        for p in PLATFORMS
+    ]
+
+
+def installer_names(tag):
+    archive_names(tag)
+    return [f'citadel_{tag}_windows_{arch}_setup.exe' for arch in ('amd64', 'arm64')]
+
+
+def release_asset_names(tag):
+    return archive_names(tag) + installer_names(tag)
+
+
+GIT_STEPS = frozenset(
+    {'status', 'fetch', 'rev-parse', 'ls-remote', 'push', 'merge-base'}
+)
+GH_STEPS = frozenset({'api', 'run', 'release'})
+GO_STEPS = frozenset({'build', 'run'})
+
+
+def step_label(argv):
+    """Closed set of fixed labels. Never derived from argument values."""
+    try:
+        tool = argv[0]
+        if tool == 'git':
+            rest = argv[1:]
+            if rest[:1] == ['-c']:
+                rest = rest[2:]
+            if rest[0] in GIT_STEPS:
+                return f'git {rest[0]}'
+        elif tool == 'gh' and argv[1] in GH_STEPS:
+            return f'gh {argv[1]}'
+        elif tool == 'go' and argv[1] in GO_STEPS:
+            return f'go {argv[1]}'
+        elif tool == 'bash':
+            return 'homebrew tap'
+    except IndexError:
+        pass
+    return 'release command'
+
+
+class Runner:
+    def __init__(self, root):
+        self.root = pathlib.Path(root).resolve()
+
+    def run(self, argv, *, env=None, timeout=60):
+        # Fixed errors only: gh stderr can contain remote data, and signing
+        # errors can contain local key paths. Never echo argv or raw stderr.
+        try:
+            with tempfile.TemporaryFile() as output:
+                subprocess.run(
+                    argv,
+                    cwd=self.root,
+                    env=env,
+                    check=True,
+                    stdout=output,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout,
+                )
+                output.seek(0)
+                data = output.read((16 << 20) + 1)
+                require(len(data) <= 16 << 20, 'release command output exceeds bound')
+                return data.decode()
+        except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+            code = getattr(error, 'returncode', None)
+            detail = f'exit {code}' if isinstance(code, int) else 'no exit status'
+            raise Refused(
+                f'release command failed: {step_label(argv)} ({detail}); '
+                'inspect state before retrying, no automatic retries'
+            ) from None
+
+    def api(self, path):
+        return json.loads(self.run(['gh', 'api', f'repos/{REPO}/{path}']))
+
+    def pages(self, path, key=None):
+        # Bound pagination and refuse truncation rather than silently omit gates.
+        result = []
+        for page in range(1, 21):
+            separator = '&' if '?' in path else '?'
+            data = self.api(f'{path}{separator}page={page}&per_page=100')
+            rows = data[key] if key else data
+            require(isinstance(rows, list), 'invalid forge page')
+            result.extend(rows)
+            if len(rows) < 100:
+                return result
+        raise Refused('forge pagination bound exceeded')
+
+    def git(self, *args):
+        # Trust exactly this checkout. The CI container runs as a different uid
+        # than the workspace owner; never use '*' or global config.
+        return self.run(
+            ['git', '-c', f'safe.directory={self.root}', *args]
+        ).strip()
+
+    def download(self, asset_id, path, size):
+        # Download immutable asset IDs with an independent byte/time bound.
+        argv = [
+            'gh',
+            'api',
+            f'repos/{REPO}/releases/assets/{asset_id}',
+            '-H',
+            'Accept: application/octet-stream',
+        ]
+        process = subprocess.Popen(
+            argv, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+        timer = threading.Timer(300, process.kill)
+        timer.start()
+        try:
+            with path.open('xb') as output:
+                total = 0
+                while block := process.stdout.read(min(65536, size + 1 - total)):
+                    total += len(block)
+                    require(total <= size, 'asset exceeded its declared size')
+                    output.write(block)
+            require(
+                process.wait(timeout=5) == 0 and total == size,
+                'asset download failed or was truncated',
+            )
+        finally:
+            timer.cancel()
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            process.stdout.close()
+
+
+def clean_main(runner):
+    require(
+        not runner.git('status', '--porcelain', '--untracked-files=all'),
+        'release requires a clean checkout, including untracked files',
+    )
+    runner.git(
+        'fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main', '--tags'
+    )
+    head = runner.git('rev-parse', 'HEAD')
+    require(
+        head == runner.git('rev-parse', 'origin/main'),
+        'release checkout must equal fresh origin/main',
+    )
+    return head
+
+
+def green_checks(checks, own_suite=None):
+    latest = {}
+    for check in checks:
+        if (
+            own_suite is not None
+            and check.get('check_suite', {}).get('id') == own_suite
+        ):
+            continue
+        require(
+            check.get('app', {}).get('slug') == 'github-actions',
+            'unrecognized check provider; inspect the release gate',
+        )
+        name = check['name']
+        if name not in latest or check['id'] > latest[name]['id']:
+            latest[name] = check
+    require('Build + Test' in latest, 'required Build + Test gate is absent')
+    require(
+        latest['Build + Test']['conclusion'] == 'success',
+        'required Build + Test gate did not pass',
+    )
+    require(
+        all(
+            c['status'] == 'completed'
+            and c['conclusion'] in ('success', 'neutral', 'skipped')
+            for c in latest.values()
+        ),
+        'exact-commit checks are not all green',
+    )
+
+
+def ci_identity(run, commit, workflow, event):
+    require(
+        run.get('repository', {}).get('full_name') == REPO
+        and run.get('head_repository', {}).get('full_name') == REPO
+        and run.get('head_sha') == commit
+        and run.get('head_branch') == 'main'
+        and run.get('event') == event
+        and run.get('path') == workflow
+        and run.get('status') == 'completed'
+        and run.get('conclusion') == 'success',
+        'release CI provenance does not match the approved source',
+    )
+
+
+def bumped_pr(prs, commit):
+    matches = [
+        p
+        for p in prs
+        if p.get('merged_at')
+        and p.get('merge_commit_sha') == commit
+        and p.get('base', {}).get('ref') == 'main'
+        and p.get('base', {}).get('repo', {}).get('full_name') == REPO
+        and p.get('head', {}).get('repo', {}).get('full_name') == REPO
+    ]
+    require(
+        len(matches) == 1, 'release must be the exact merge of one same-repo bump PR'
+    )
+    return matches[0]['number']
+
+
+def digest(path):
+    require(
+        path.is_file() and not path.is_symlink() and path.stat().st_size <= MAX_ARCHIVE,
+        'release file is nonregular or exceeds the size bound',
+    )
+    with path.open('rb') as file:
+        return hashlib.file_digest(file, 'sha256').hexdigest()
+
+
+def go_build_args(tag, output, package):
+    # The updater reads the recorded -ldflags stamp without executing the file.
+    # Go omits those flags with -trimpath, which makes provenance ambiguous.
+    return [
+        'go',
+        'build',
+        '-buildvcs=false',
+        '-tags=ts_omit_peerapiserver',
+        '-ldflags',
+        f'-X github.com/aceteam-ai/citadel-cli/cmd.version={tag[1:]}',
+        '-o',
+        str(output),
+        package,
+    ]
+
+
+def require_version_floor(runner, tag):
+    """Legacy releases may move beyond committed VERSION. Never move back."""
+    candidate = version.parse_version((tag[1:] + '\n').encode('ascii'))
+    rows = runner.git('ls-remote', '--refs', '--tags', 'origin', 'refs/tags/v*')
+    for line in rows.splitlines():
+        fields = line.split()
+        require(len(fields) == 2, 'invalid remote version inventory')
+        remote = fields[1].removeprefix('refs/tags/')
+        match = re.fullmatch(r'v([0-9]+\.[0-9]+\.[0-9]+)([-+].*)?', remote)
+        if not match:
+            continue  # Non-version labels are not release tags.
+        floor = version.parse_version((match[1] + '\n').encode('ascii'))
+        # A stable candidate outranks a prerelease with the same core. Equal
+        # exact tags are allowed only for the separately source-bound retry.
+        prerelease = bool(match[2] and match[2].startswith('-'))
+        require(
+            candidate > floor or (candidate == floor and (remote == tag or prerelease)),
+            'release is below the remote version floor; prepare a newer bump',
+        )
+
+
+def require_tag_absent(runner, tag):
+    """No remote tag of this name, at any commit, may exist before publication."""
+    require(
+        not runner.git('ls-remote', '--refs', 'origin', f'refs/tags/{tag}'),
+        'release tag already exists before publication; inspect state, '
+        'do not overwrite',
+    )
+
+
+def require_tag_at(runner, tag, source):
+    # A lightweight ref (type commit) at exactly the receipt commit.
+    tag_data = runner.api(f'git/ref/tags/{tag}')['object']
+    require(
+        tag_data.get('type') == 'commit' and tag_data.get('sha') == source,
+        'remote release tag differs from the CI commit; inspect state, '
+        'do not retry',
+    )
+
+
+def build_archives(runner, tag, directory):
+    names = archive_names(tag)
+    # Same gentle Go limits as release.sh, plus the CI container's hard CPU cap.
+    environment = dict(os.environ, GOMAXPROCS='4', GOFLAGS='-p=4', CGO_ENABLED='0')
+    for platform, name in zip(PLATFORMS, names):
+        system, arch = platform.split('_')
+        with tempfile.TemporaryDirectory(prefix='citadel-build-') as temporary:
+            temporary = pathlib.Path(temporary)
+            members = (
+                ['citadel.exe', 'citadel-start.exe']
+                if system == 'windows'
+                else ['citadel']
+            )
+            for member in members:
+                package = (
+                    './cmd/citadel-start'
+                    if member.startswith('citadel-start')
+                    else './cmd/citadel'
+                )
+                runner.run(
+                    go_build_args(tag, temporary / member, package),
+                    env=dict(environment, GOOS=system, GOARCH=arch),
+                    timeout=900,
+                )
+            destination = directory / name
+            if system == 'windows':
+                with zipfile.ZipFile(
+                    destination, 'w', compression=zipfile.ZIP_DEFLATED
+                ) as archive:
+                    for member in members:
+                        archive.write(temporary / member, member)
+                setup = directory / f'citadel_{tag}_windows_{arch}_setup.exe'
+                runner.run([
+                    'makensis', '-V2', f'-DOUTPUT_FILE={setup}',
+                    f'-DSOURCE_EXE={temporary / "citadel.exe"}',
+                    f'-DVERSION={tag[1:]}', 'windows/installer.nsi',
+                ], timeout=300)
+            else:
+                with tarfile.open(destination, 'w:gz') as archive:
+                    archive.add(temporary / members[0], arcname=members[0])
+    manifest = ''.join(
+        f'{digest(directory / name)}  {name}\n' for name in release_asset_names(tag)
+    )
+    (directory / 'checksums.txt').write_text(manifest, encoding='ascii')
+    runner.run(
+        [
+            'go',
+            'run',
+            './scripts/releasesign',
+            'verify-assets',
+            '--tag',
+            tag,
+            '--in',
+            str(directory / 'checksums.txt'),
+            '--dir',
+            str(directory),
+        ],
+        env=environment,
+        timeout=300,
+    )
+
+
+def ci_draft(runner, commit, ci_run, run_id):
+    require(re.fullmatch('[0-9a-f]{40}', commit), 'invalid source commit')
+    require(
+        re.fullmatch('[1-9][0-9]*', ci_run) and re.fullmatch('[1-9][0-9]*', run_id),
+        'invalid workflow run id',
+    )
+    require(clean_main(runner) == commit, 'CI source is not fresh main')
+    before = runner.git('rev-parse', commit + '^1')
+    candidate = version.plan(runner.root, before, commit)
+    if not candidate['candidate']:
+        print(json.dumps(candidate))
+        return
+    tag = candidate['tag']
+    require_version_floor(runner, tag)
+    ci_identity(
+        runner.api(f'actions/runs/{ci_run}'), commit, '.github/workflows/ci.yml', 'push'
+    )
+    own = runner.api(f'actions/runs/{run_id}')
+    require(
+        own.get('path') == WORKFLOW
+        and own.get('event') == 'workflow_run'
+        and own.get('head_sha') == commit
+        and own.get('head_branch') == 'main'
+        and own.get('repository', {}).get('full_name') == REPO
+        and isinstance(own.get('check_suite_id'), int),
+        'invalid drafting workflow identity',
+    )
+    green_checks(
+        runner.pages(f'commits/{commit}/check-runs?filter=all', 'check_runs'),
+        own['check_suite_id'],
+    )
+    pr = bumped_pr(runner.pages(f'commits/{commit}/pulls?state=closed'), commit)
+    # Refuse existing releases, even partial drafts. Never overwrite uncertain work.
+    releases = runner.pages('releases')
+    require(
+        not any(r['tag_name'] == tag for r in releases),
+        'release already exists; reconcile it instead of overwriting',
+    )
+    require_tag_absent(runner, tag)
+    with tempfile.TemporaryDirectory(prefix='citadel-release-') as temporary:
+        directory = pathlib.Path(temporary)
+        build_archives(runner, tag, directory)
+        require(
+            clean_main(runner) == commit, 'main moved during the build; draft refused'
+        )
+        green_checks(
+            runner.pages(f'commits/{commit}/check-runs?filter=all', 'check_runs'),
+            own['check_suite_id'],
+        )
+        require_version_floor(runner, tag)
+        # CI never creates tags (the tag ruleset admits only an admin). The tag
+        # is created when the admin-run publish mode publishes the draft.
+        require_tag_absent(runner, tag)
+        receipt = {
+            'tag': tag,
+            'commit': commit,
+            'run_id': int(run_id),
+            'ci_run': int(ci_run),
+            'pr': pr,
+            'checksums_sha256': digest(directory / 'checksums.txt'),
+        }
+        notes = directory / 'notes.txt'
+        protocol_source = (runner.root / 'internal/protocol/protocol.go').read_text()
+        protocol = re.findall(
+            r'^const FabricProtocolVersion = ([0-9]+)$', protocol_source, re.MULTILINE
+        )
+        require(len(protocol) == 1, 'fabric protocol version could not be established')
+        notes.write_text(
+            'Unsigned CI draft. Operator signing is required.\n'
+            + f'\n**Fabric protocol: v{protocol[0]}** '
+            '(node/control-plane wire contract).\n'
+            + MARKER
+            + json.dumps(receipt, sort_keys=True)
+            + '\n'
+        )
+        runner.run(
+            [
+                'gh',
+                'release',
+                'create',
+                tag,
+                '--repo',
+                REPO,
+                '--draft',
+                '--target',
+                commit,
+                '--title',
+                tag,
+                '--notes-file',
+                str(notes),
+                *[str(directory / name) for name in release_asset_names(tag)],
+                str(directory / 'checksums.txt'),
+            ],
+            timeout=900,
+        )
+        # Immutable Actions logs, not the editable release body, bind these bytes.
+        print(MARKER + json.dumps(receipt, sort_keys=True))
+
+
+def receipt_from(text):
+    rows = [line.split(MARKER, 1)[1] for line in text.splitlines() if MARKER in line]
+    require(len(rows) == 1, 'expected one CI draft receipt')
+    receipt = json.loads(rows[0])
+    require(
+        set(receipt) == {'tag', 'commit', 'run_id', 'ci_run', 'pr', 'checksums_sha256'}
+        and re.fullmatch('[0-9a-f]{40}', receipt['commit'])
+        and re.fullmatch('[0-9a-f]{64}', receipt['checksums_sha256'])
+        and all(
+            type(receipt[k]) is int and receipt[k] > 0
+            for k in ('run_id', 'ci_run', 'pr')
+        ),
+        'invalid draft receipt',
+    )
+    archive_names(receipt['tag'])
+    return receipt
+
+
+def notarized_manifest_digest(text):
+    rows = [line.split(NOTARIZED_MARKER, 1)[1]
+            for line in text.splitlines() if line.startswith(NOTARIZED_MARKER)]
+    require(len(rows) <= 1, 'duplicate notarized manifest marker')
+    if not rows:
+        return None
+    require(re.fullmatch('[0-9a-f]{64}', rows[0]), 'invalid notarized manifest marker')
+    return rows[0]
+
+
+def asset_snapshot(release, tag):
+    require(
+        release.get('tag_name') == tag
+        and release.get('prerelease') is False
+        and type(release.get('id')) is int,
+        'release metadata mismatch',
+    )
+    names = release_asset_names(tag) + ['checksums.txt']
+    assets = release['assets']
+    require(
+        len(assets) in (9, 10, 11) and len({a['name'] for a in assets}) == len(assets),
+        'unexpected or duplicate release assets',
+    )
+    require(
+        set(a['name'] for a in assets)
+        in (set(names), set(names + ['checksums.txt.sig']),
+            set(names + [APPLE_RECEIPT]), set(names + [APPLE_RECEIPT, 'checksums.txt.sig'])),
+        'unexpected release assets',
+    )
+    for asset in assets:
+        bound = 65536 if asset['name'].startswith('checksums.txt') or asset['name'] == APPLE_RECEIPT else MAX_ARCHIVE
+        require(
+            asset.get('state') == 'uploaded'
+            and type(asset.get('size')) is int
+            and 0 < asset['size'] <= bound
+            and type(asset.get('id')) is int,
+            'asset is incomplete or exceeds the size bound',
+        )
+    return {
+        a['name']: (a['id'], a['size'], a.get('digest'), a.get('updated_at'))
+        for a in assets
+    }
+
+
+def rebuild_manifest(directory, tag):
+    """Bind the archives and installers to the locally transformed bytes."""
+    names = release_asset_names(tag)
+    manifest = ''.join(f'{digest(directory / name)}  {name}\n' for name in names)
+    (directory / 'checksums.txt').write_text(manifest, encoding='ascii')
+
+
+def replace_notarized_assets(runner, release, initial, directory, tag, *, manifest=False):
+    """Replace exactly the current stage's assets on an unchanged draft.
+
+    Each deletion uses the immutable asset ID. A partial remote write stops and
+    requires operator reconciliation; it is never retried automatically.
+    """
+    names = (['checksums.txt'] if manifest else
+             [f'citadel_{tag}_darwin_{arch}.tar.gz' for arch in ('amd64', 'arm64')])
+    added = ['checksums.txt.sig'] if manifest else [APPLE_RECEIPT]
+    current = runner.api(f'releases/{release["id"]}')
+    require(
+        current['id'] == release['id']
+        and current['body'] == release['body']
+        and current['draft'] is True
+        and current['target_commitish'] == release['target_commitish']
+        and asset_snapshot(current, tag) == initial,
+        'draft changed before notarized asset replacement',
+    )
+    for name in names:
+        runner.run(['gh', 'api', '--method', 'DELETE',
+                    f'repos/{REPO}/releases/assets/{initial[name][0]}'])
+    runner.run(
+        ['gh', 'release', 'upload', tag,
+         *[str(directory / name) for name in names],
+         *[str(directory / name) for name in added], '--repo', REPO],
+        timeout=900,
+    )
+    updated = runner.api(f'releases/{release["id"]}')
+    actual = asset_snapshot(updated, tag)
+    require(
+        updated['id'] == release['id']
+        and updated['draft'] is True
+        and updated['body'] == release['body']
+        and updated['target_commitish'] == release['target_commitish']
+        and all(actual[name][2] == 'sha256:' + digest(directory / name)
+                for name in (*names, *added))
+        and all(actual[name] == initial[name] for name in initial if name not in names),
+        'notarized draft asset replacement is uncertain',
+    )
+    return actual
+
+
+def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
+    """Validate the closed Stage A attestation and bind its exact archive bytes.
+
+    Apple assessments are recorded attestations from the maintainer, not an
+    independent Apple-service verification on the manifest-signing machine.
+    """
+    path = directory / APPLE_RECEIPT
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 65536,
+            'stage A receipt is missing or oversized')
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, 'duplicate stage A receipt field')
+            result[key] = value
+        return result
+    record = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
+    require(isinstance(record, dict) and set(record) == {
+        'version', 'tag', 'commit', 'release_id', 'original_digests', 'darwin'
+    }, 'invalid stage A receipt')
+    require(type(record['version']) is int and record['version'] == APPLE_RECEIPT_VERSION
+            and record['tag'] == tag and record['commit'] == source
+            and type(record['release_id']) is int and record['release_id'] == release_id,
+            'stage A receipt source mismatch')
+    old = record['original_digests']
+    require(isinstance(old, dict) and set(old) == set(release_asset_names(tag))
+            and all(isinstance(x, str) and re.fullmatch('[0-9a-f]{64}', x) for x in old.values()),
+            'invalid original stage A digests')
+    manifest = ''.join(f'{old[name]}  {name}\n' for name in release_asset_names(tag)).encode('ascii')
+    require(hashlib.sha256(manifest).hexdigest() == ci_receipt['checksums_sha256'],
+            'stage A original digests differ from the successful CI build')
+    require(isinstance(record['darwin'], dict) and set(record['darwin']) == {'amd64', 'arm64'},
+            'invalid stage A architecture set')
+    for platform, name in zip(PLATFORMS, archive_names(tag)):
+        if platform.startswith('darwin_'):
+            row = record['darwin'][platform.split('_')[1]]
+            require(isinstance(row, dict) and set(row) == {
+                'old_sha256', 'new_sha256', 'binary_sha256', 'notary_submission_id',
+                'notary_status', 'codesign_verified', 'hardened_runtime',
+                'timestamp_requested', 'codesign_notarization_verified', 'team_id'
+            }, 'invalid stage A assessment')
+            require(row['old_sha256'] == old[name] and row['notary_status'] == 'Accepted'
+                    and all(row[key] is True for key in ('codesign_verified', 'hardened_runtime',
+                                                        'timestamp_requested', 'codesign_notarization_verified'))
+                    and isinstance(row['notary_submission_id'], str)
+                    and re.fullmatch(r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', row['notary_submission_id'])
+                    and isinstance(row['team_id'], str) and re.fullmatch('[A-Z0-9]{10}', row['team_id'])
+                    and all(isinstance(row[key], str) and re.fullmatch('[0-9a-f]{64}', row[key])
+                            for key in ('new_sha256', 'binary_sha256')),
+                    'stage A assessment was not accepted')
+            require(digest(directory / name) == row['new_sha256'], 'stage A archive digest mismatch')
+            with tarfile.open(directory / name, 'r:gz') as archive:
+                members = archive.getmembers()
+                require(len(members) == 1 and members[0].name == 'citadel'
+                        and members[0].isfile() and 0 < members[0].size <= MAX_ARCHIVE,
+                        'stage A archive member mismatch')
+                with archive.extractfile(members[0]) as binary:
+                    require(hashlib.file_digest(binary, 'sha256').hexdigest() == row['binary_sha256'],
+                            'stage A binary digest mismatch')
+                    try:
+                        team = notary.macho_signature(binary, members[0].size, platform.split('_')[1])
+                    except notary.Refused:
+                        raise Refused('stage A Mach-O signature metadata refused') from None
+                    require(team == row['team_id'], 'stage A Mach-O signing team mismatch')
+        else:
+            require(digest(directory / name) == old[name], 'non-Darwin asset changed after CI')
+    for name in installer_names(tag):
+        require(digest(directory / name) == old[name], 'Windows installer changed after CI')
+    require(record['darwin']['amd64']['team_id'] == record['darwin']['arm64']['team_id'],
+            'stage A signing teams differ')
+    return record
+
+
+def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', publish=False):
+    archive_names(tag)
+    if notarize:
+        notary.valid_profile(notary_profile)
+        require(sys.platform == 'darwin', 'Apple-only stage requires macOS')
+    require(os.environ.get('GITHUB_ACTIONS') != 'true', 'signing is forbidden in CI')
+    clean_main(runner)
+    require_version_floor(runner, tag)
+    releases = [r for r in runner.pages('releases') if r['tag_name'] == tag]
+    require(len(releases) == 1, 'expected one release for the tag')
+    release = runner.api(f'releases/{releases[0]["id"]}')
+    initial = asset_snapshot(release, tag)
+    if notarize:
+        require(
+            release.get('draft') is True and 'checksums.txt.sig' not in initial
+            and APPLE_RECEIPT not in initial,
+            'notarization requires an unsigned draft; reconcile partial work manually',
+        )
+    receipt = receipt_from(release['body'])
+    require(receipt['tag'] == tag, 'draft tag/source mismatch')
+    source = receipt['commit']
+    if release['draft']:
+        # CI pushes no tag: the draft must name the exact source commit, and the
+        # tag must not exist yet. Publishing below creates it as the admin.
+        require(
+            release['target_commitish'] == source,
+            'draft target differs from the CI commit',
+        )
+        require_tag_absent(runner, tag)
+    runner.git('merge-base', '--is-ancestor', source, 'HEAD')
+    ci_identity(
+        runner.api(f'actions/runs/{receipt["run_id"]}'),
+        source,
+        WORKFLOW,
+        'workflow_run',
+    )
+    logs = runner.run(
+        ['gh', 'run', 'view', str(receipt['run_id']), '--repo', REPO, '--log'],
+        timeout=120,
+    )
+    require(
+        receipt_from(logs) == receipt, 'editable draft differs from the CI log receipt'
+    )
+    ci_identity(
+        runner.api(f'actions/runs/{receipt["ci_run"]}'),
+        source,
+        '.github/workflows/ci.yml',
+        'push',
+    )
+    # The original draft workflow has now completed, so every check must pass.
+    green_checks(runner.pages(f'commits/{source}/check-runs?filter=all', 'check_runs'))
+    pr = runner.api(f'pulls/{receipt["pr"]}')
+    require(bumped_pr([pr], source) == receipt['pr'], 'bump PR provenance changed')
+    if not release['draft']:
+        # Published retry (tap only): the tag must already be at the commit.
+        require_tag_at(runner, tag, source)
+    with tempfile.TemporaryDirectory(prefix='citadel-sign-') as temporary:
+        directory = pathlib.Path(temporary)
+        for name in initial:
+            runner.download(initial[name][0], directory / name, initial[name][1])
+            require(initial[name][2] == 'sha256:' + digest(directory / name),
+                    'downloaded asset differs from the draft snapshot')
+        checksums = directory / 'checksums.txt'
+        notarized_digest = notarized_manifest_digest(release['body'])
+        if notarize:
+            require(notarized_digest is None, 'Apple-only stage requires an unsigned CI draft')
+        elif APPLE_RECEIPT in initial:
+            expected = os.environ.get('CITADEL_APPLE_STAGE_A_SHA256', '')
+            require(re.fullmatch('[0-9a-f]{64}', expected) is not None
+                    and digest(directory / APPLE_RECEIPT) == expected,
+                    'stage A receipt requires the digest from the Apple-stage operator')
+            apple_receipt_from(directory, tag, source, release['id'], receipt)
+        else:
+            require(not release['draft'] and 'checksums.txt.sig' in initial,
+                    'stage A receipt is missing; run the Apple-only stage first')
+        if notarized_digest is not None:
+            require(
+                not notarize and 'checksums.txt.sig' in initial,
+                'notarized draft is incomplete; reconcile before retrying',
+            )
+        require(
+            digest(checksums) == (notarized_digest or receipt['checksums_sha256']),
+            'checksums differ from the notarized release manifest'
+            if notarized_digest else 'checksums differ from the successful CI build',
+        )
+        if APPLE_RECEIPT in initial and 'checksums.txt.sig' not in initial:
+            require(not publish, 'sign the staged manifest before publication')
+            rebuild_manifest(directory, tag)
+        runner.run(
+            [
+                'go',
+                'run',
+                './scripts/releasesign',
+                'verify-assets',
+                '--tag',
+                tag,
+                '--in',
+                str(checksums),
+                '--dir',
+                str(directory),
+            ],
+            timeout=300,
+        )
+        if notarize:
+            originals = {name: digest(directory / name) for name in release_asset_names(tag)}
+            metadata = notary.notarize_archives(runner, directory, tag, notary_profile)
+            record = {'version': APPLE_RECEIPT_VERSION, 'tag': tag, 'commit': source, 'release_id': release['id'],
+                      'original_digests': originals, 'darwin': metadata}
+            for arch in ('amd64', 'arm64'):
+                name = f'citadel_{tag}_darwin_{arch}.tar.gz'
+                record['darwin'][arch].update(old_sha256=originals[name], new_sha256=digest(directory / name))
+            (directory / APPLE_RECEIPT).write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
+            apple_receipt_from(directory, tag, source, release['id'], receipt)
+            replace_notarized_assets(runner, release, initial, directory, tag)
+            print('Apple-only stage complete. Draft retained for manifest signing on the release machine.')
+            print('STAGE_A_SHA256=' + digest(directory / APPLE_RECEIPT))
+            return
+        signature = directory / 'checksums.txt.sig'
+        require(not publish or signature.exists(), 'signed manifest is required for publication')
+        if not signature.exists():
+            require(release.get('draft') is True, 'unsigned published release refused')
+            key = os.environ.get('CITADEL_RELEASE_SIGNING_KEY') or str(
+                pathlib.Path.home()
+                / '.config/citadel-release/release-signing-ed25519.pem'
+            )
+            runner.run(
+                [
+                    'go',
+                    'run',
+                    './scripts/releasesign',
+                    'sign',
+                    '--key',
+                    key,
+                    '--tag',
+                    tag,
+                    '--in',
+                    str(checksums),
+                    '--out',
+                    str(signature),
+                ],
+                timeout=300,
+            )
+        runner.run(
+            [
+                'go',
+                'run',
+                './scripts/releasesign',
+                'verify',
+                '--tag',
+                tag,
+                '--in',
+                str(checksums),
+                '--sig',
+                str(signature),
+            ],
+            timeout=300,
+        )
+        # Re-read after all validation and signing. Never publish changed assets.
+        current = runner.api(f'releases/{release["id"]}')
+        require(
+            current['id'] == release['id']
+            and current['body'] == release['body']
+            and current['target_commitish'] == release['target_commitish']
+            and current['draft'] == release['draft']
+            and asset_snapshot(current, tag) == initial,
+            'draft changed during signing',
+        )
+        if APPLE_RECEIPT in initial and 'checksums.txt.sig' not in initial:
+            snapshot = replace_notarized_assets(runner, release, initial, directory, tag, manifest=True)
+            notarized_body = (
+                release['body'].rstrip() + '\n' + NOTARIZED_MARKER + digest(checksums) + '\n'
+            )
+            runner.run(
+                ['gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{release["id"]}',
+                 '-f', 'body=' + notarized_body]
+            )
+            updated = runner.api(f'releases/{release["id"]}')
+            require(
+                updated['id'] == release['id']
+                and updated['draft'] is True
+                and updated['body'] == notarized_body
+                and updated['target_commitish'] == release['target_commitish']
+                and asset_snapshot(updated, tag) == snapshot,
+                'notarized draft receipt update is uncertain',
+            )
+            print('Signed draft verified. Review it, then publish with '
+                  f'scripts/release.sh --publish-draft {tag}')
+            return
+        snapshot = initial
+        if release['draft'] and not publish:
+            print('Signed draft verified; publication remains a separate operation')
+            return
+        # The release API has no transactional asset-set condition on publish.
+        # Minimize the window; immutable publication and updater signature/hash
+        # verification still fail closed if another trusted writer races it.
+        require_version_floor(runner, tag)
+        final = runner.api(f'releases/{release["id"]}')
+        require(
+            final['id'] == release['id']
+            and final['body'] == release['body']
+            and final['draft'] == release['draft']
+            and final['target_commitish'] == release['target_commitish']
+            and asset_snapshot(final, tag) == snapshot,
+            'release changed immediately before publication',
+        )
+        if release['draft']:
+            require_tag_absent(runner, tag)
+            runner.run(
+                [
+                    'gh',
+                    'api',
+                    '--method',
+                    'PATCH',
+                    f'repos/{REPO}/releases/{release["id"]}',
+                    '-F',
+                    'draft=false',
+                    '-f',
+                    'make_latest=legacy',
+                ]
+            )
+        # Publication created the tag as this admin; it must be at the source.
+        require_tag_at(runner, tag, source)
+        # Published, verified retries can finish a failed tap update without
+        # republishing, replacing any asset, or resigning.
+        require_version_floor(runner, tag)
+        runner.run(
+            ['bash', 'scripts/update-homebrew-tap.sh', tag[1:]],
+            env=dict(os.environ, CHECKSUMS_FILE=str(checksums)),
+            timeout=300,
+        )
+    print('Signed release published; Homebrew tap updated')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    ci = commands.add_parser('ci')
+    ci.add_argument('--commit', required=True)
+    ci.add_argument('--ci-run', required=True)
+    ci.add_argument('--run', required=True)
+    sign = commands.add_parser('sign')
+    sign.add_argument('tag')
+    apple = commands.add_parser('apple')
+    apple.add_argument('tag')
+    apple.add_argument('--notary-profile', default='citadel-notary')
+    publication = commands.add_parser('publish')
+    publication.add_argument('tag')
+    args = parser.parse_args()
+    runner = Runner(pathlib.Path(__file__).resolve().parent.parent)
+    try:
+        if args.command == 'ci':
+            ci_draft(runner, args.commit, args.ci_run, args.run)
+        else:
+            sign_draft(runner, args.tag, notarize=args.command == 'apple',
+                       notary_profile=getattr(args, 'notary_profile', 'citadel-notary'),
+                       publish=args.command == 'publish')
+    except (Refused, notary.Refused, version.VersionError) as error:
+        print(f'Release refused: {error}. No automatic retries.', file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError):
+        print(
+            'Release refused. Inspect CI/draft state before retrying. '
+            'No automatic retries.',
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

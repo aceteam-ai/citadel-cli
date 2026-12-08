@@ -85,7 +85,7 @@ func EngineDefaultModel(name string) (string, bool) {
 // engineDefaultModel is the served model id an engine falls back to when its
 // <name>.env sets no override — the same value the compose ${VAR:-default}
 // carries. This is what lets a freshly-installed bonsai/unlimited-ocr advertise a
-// concrete model while stopped (the pilot case on node 1297). Engines with no
+// concrete model while stopped (the pilot case on a dev node). Engines with no
 // stable default (vllm serves whatever weights the deploy selected) are absent,
 // so they are advertised only when a model was persisted.
 //
@@ -162,6 +162,14 @@ func EngineVRAMEstimateMB(eng string) int {
 	return engineVRAMEstimateMB[eng]
 }
 
+// EngineModelVRAMEstimateMB returns the coarse VRAM estimate (MB) for an engine
+// serving a specific model, for engines that ship in more than one size
+// (granite-docling). It falls back to EngineVRAMEstimateMB when the model has
+// no entry of its own. Estimates, not measurements.
+func EngineModelVRAMEstimateMB(eng, model string) int {
+	return engine.ModelVRAMEstimateMB(eng, model)
+}
+
 // LargestGPUTotalVRAMMB returns the largest single GPU's total VRAM (MB)
 // across gpus, and whether any GPU with a known (>0) total VRAM was found.
 // Used by the "default-serve" appliance-mode reconcile (citadel-cli#628) to
@@ -232,7 +240,11 @@ func (c *Collector) applyModelHotswap(st *NodeStatus, reported map[string]struct
 			if s.Footprint != nil && s.Footprint.VRAMBytes > 0 {
 				s.VRAMEstimateMB = int(s.Footprint.VRAMBytes / (1024 * 1024))
 			} else {
-				s.VRAMEstimateMB = engineVRAMEstimateMB[s.Name]
+				served := ""
+				if len(s.Models) > 0 {
+					served = strings.TrimSpace(s.Models[0])
+				}
+				s.VRAMEstimateMB = EngineModelVRAMEstimateMB(s.Name, served)
 			}
 		}
 	}
@@ -330,8 +342,15 @@ func (c *Collector) collectInstalledEngines(reported, claimed map[string]struct{
 		// machine-readable SwapBlockedReason instead, and no VRAM number --
 		// the issue's explicit warning against replacing a wrong boolean with a
 		// confidently wrong number.
+		//
+		// citadel-cli#2240: a digest-pinned image that is merely absent locally
+		// is pullable, not missing -- the swap fetches it before evicting
+		// anything -- so it stays a candidate and carries an ADDITIVE
+		// image_pull_required marker for the one-time cost. It must never set
+		// SwapBlocked.
+		imageState := engineImageStateFn(c.configDir, name)
 		switch {
-		case !engineImagePresentFn(name):
+		case imageState == imageMissing:
 			info.SwapBlocked = true
 			info.SwapBlockedReason = "image_missing"
 		case !engineWeightsPresentFn(name):
@@ -341,26 +360,56 @@ func (c *Collector) collectInstalledEngines(reported, claimed map[string]struct{
 			info.SwapBlocked = true
 			info.SwapBlockedReason = "disk_pressure"
 		default:
-			info.VRAMEstimateMB = engineVRAMEstimateMB[name]
+			info.VRAMEstimateMB = EngineModelVRAMEstimateMB(name, model)
+			if imageState == imagePullable {
+				info.ImagePullRequired = true
+			}
 		}
 		out = append(out, info)
 	}
 	return out
 }
 
+// engineComposePath is the compose file the engine's start will run: the
+// manifest's compose_file when it names one, else the canonical
+// services/<name>.yml (the same resolution the swap image check uses). Empty
+// when the manifest names a compose_file that was rejected (it escapes the
+// config dir): the start will not run the canonical file either, so the engine
+// must not be advertised from it.
+func (c *Collector) engineComposePath(name string) string {
+	spec, found := manifestServiceForSwap(c.configDir, name)
+	path, custom := composeFileFor(c.configDir, name, spec, found)
+	if path == "" {
+		if custom {
+			return ""
+		}
+		return canonicalComposePath(c.configDir, name)
+	}
+	return path
+}
+
 // engineComposeMaterialized reports whether the engine's compose file exists on
 // disk under the collector's config dir (the marker that it was deployed here).
 func (c *Collector) engineComposeMaterialized(name string) bool {
-	path := filepath.Join(c.configDir, "services", name+".yml")
+	path := c.engineComposePath(name)
+	if path == "" {
+		return false
+	}
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
 }
 
 // resolveInstalledModel returns the served model id a stopped engine would serve:
-// the first present <name>.env override for the engine's model env var(s), else
-// the compose default. Empty when neither resolves.
+// the first present sibling .env override for the engine's model env var(s), else
+// the compose default. Empty when neither resolves. The env file is read next to
+// the compose file the start will run (manifest compose_file included), matching
+// where persistServiceModel writes it.
 func (c *Collector) resolveInstalledModel(name string) string {
-	envPath := filepath.Join(c.configDir, "services", name+".env")
+	composePath := c.engineComposePath(name)
+	if composePath == "" {
+		return ""
+	}
+	envPath := strings.TrimSuffix(composePath, filepath.Ext(composePath)) + ".env"
 	env := readEnvFile(envPath)
 	for _, key := range engineModelEnvVars[name] {
 		if v := strings.TrimSpace(env[key]); v != "" {
