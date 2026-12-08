@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -435,5 +436,134 @@ func TestValidContainerID(t *testing.T) {
 		if got := validContainerID(id); got != want {
 			t.Errorf("validContainerID(%q) = %v, want %v", id, got, want)
 		}
+	}
+}
+
+// inspectLines returns the argv lines of the log that ran `inspect`.
+func inspectLines(t *testing.T, log string) []string {
+	t.Helper()
+	var out []string
+	for _, line := range readArgvLog(t, log) {
+		if strings.HasPrefix(line, "inspect") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+var badContainerIDs = []string{"--format=x", "-aaaaaaaaaaaa", "ABCDEF123456", "aaaaaaaaaaa", "aaaaaaaaaaaa; ls", strings.Repeat("a", 65)}
+
+// TestBridgeContainerRunningRefusesBadID pins the guard on the id
+// bridgeContainerRunning hands to inspect, and the `--` before a good one.
+func TestBridgeContainerRunningRefusesBadID(t *testing.T) {
+	for _, id := range badContainerIDs {
+		t.Run(id, func(t *testing.T) {
+			log := fakeBridgeDocker(t, id+"\n", map[string]string{id: "running"})
+			if bridgeContainerRunning(context.Background(), "proj") {
+				t.Fatal("bridgeContainerRunning() = true for a bad container id")
+			}
+			if got := inspectLines(t, log); len(got) != 0 {
+				t.Fatalf("inspect was run with a bad id: %q", got)
+			}
+		})
+	}
+	log := fakeBridgeDocker(t, bridgeIDA+"\n", map[string]string{bridgeIDA: "running"})
+	if !bridgeContainerRunning(context.Background(), "proj") {
+		t.Fatal("bridgeContainerRunning() = false for a running container with a good id")
+	}
+	want := "inspect --format {{.State.Status}} -- " + bridgeIDA
+	if got := inspectLines(t, log); len(got) != 1 || got[0] != want {
+		t.Fatalf("inspect argv = %q, want [%q]", got, want)
+	}
+}
+
+// TestBridgeImageIDRefusesBadID pins the guard on the id bridgeImageIDForProject
+// hands to inspect, and the `--` before a good one.
+func TestBridgeImageIDRefusesBadID(t *testing.T) {
+	for _, id := range badContainerIDs {
+		t.Run(id, func(t *testing.T) {
+			log := fakeBridgeDocker(t, id+"\n", map[string]string{id: "sha256:img"})
+			if got := bridgeImageIDForProject("proj"); got != "" {
+				t.Fatalf("bridgeImageIDForProject() = %q for a bad container id, want empty", got)
+			}
+			if got := inspectLines(t, log); len(got) != 0 {
+				t.Fatalf("inspect was run with a bad id: %q", got)
+			}
+		})
+	}
+	log := fakeBridgeDocker(t, bridgeIDA+"\n", map[string]string{bridgeIDA: "sha256:img"})
+	if got := bridgeImageIDForProject("proj"); got != "sha256:img" {
+		t.Fatalf("bridgeImageIDForProject() = %q, want sha256:img", got)
+	}
+	want := "inspect --format {{.Image}} -- " + bridgeIDA
+	if got := inspectLines(t, log); len(got) != 1 || got[0] != want {
+		t.Fatalf("inspect argv = %q, want [%q]", got, want)
+	}
+}
+
+// TestObserveBridgeContainerSeparatesOptionsFromID pins the `--` before the id
+// in the monitor's inspect call.
+func TestObserveBridgeContainerSeparatesOptionsFromID(t *testing.T) {
+	log := fakeBridgeDocker(t, bridgeIDA+"\n", map[string]string{bridgeIDA: "running|"})
+	if _, err := observeBridgeContainerState(context.Background(), "proj"); err != nil {
+		t.Fatal(err)
+	}
+	got := inspectLines(t, log)
+	if len(got) != 1 || !strings.HasSuffix(got[0], " -- "+bridgeIDA) {
+		t.Fatalf("inspect argv = %q, want it to end with \" -- %s\"", got, bridgeIDA)
+	}
+}
+
+// TestObserveBridgeContainerCapsInspectedIDs pins the bound on how many listed
+// containers are inspected: the cap itself is inspected, one more is refused
+// before any inspect runs.
+func TestObserveBridgeContainerCapsInspectedIDs(t *testing.T) {
+	ids := func(n int) (string, map[string]string) {
+		var ps strings.Builder
+		inspect := map[string]string{}
+		for i := 1; i <= n; i++ {
+			id := fmt.Sprintf("%012x", i)
+			ps.WriteString(id + "\n")
+			inspect[id] = "exited|"
+		}
+		return ps.String(), inspect
+	}
+
+	ps, inspect := ids(maxInspectedBridgeContainers)
+	log := fakeBridgeDocker(t, ps, inspect)
+	if _, err := observeBridgeContainerState(context.Background(), "proj"); err != nil {
+		t.Fatalf("at the cap: %v", err)
+	}
+	if got := len(inspectLines(t, log)); got != maxInspectedBridgeContainers {
+		t.Fatalf("inspected %d containers, want %d", got, maxInspectedBridgeContainers)
+	}
+
+	ps, inspect = ids(maxInspectedBridgeContainers + 1)
+	log = fakeBridgeDocker(t, ps, inspect)
+	if _, err := observeBridgeContainerState(context.Background(), "proj"); err == nil {
+		t.Fatal("want an error when more containers are listed than the cap")
+	}
+	if got := inspectLines(t, log); len(got) != 0 {
+		t.Fatalf("inspect ran %d times past the cap: %q", len(got), got)
+	}
+}
+
+// TestComposeServiceContainerRunningValidatesID pins that the `ps -q` line from
+// the module health seam goes through validContainerID before inspect.
+func TestComposeServiceContainerRunningValidatesID(t *testing.T) {
+	for _, id := range badContainerIDs {
+		t.Run(id, func(t *testing.T) {
+			log := fakeBridgeDocker(t, id+"\n", map[string]string{id: "running"})
+			if composeServiceContainerRunning("proj", "svc") {
+				t.Fatal("composeServiceContainerRunning() = true for a bad container id")
+			}
+			if got := inspectLines(t, log); len(got) != 0 {
+				t.Fatalf("inspect was run with a bad id: %q", got)
+			}
+		})
+	}
+	fakeBridgeDocker(t, bridgeIDA+"\n", map[string]string{bridgeIDA: "running"})
+	if !composeServiceContainerRunning("proj", "svc") {
+		t.Fatal("composeServiceContainerRunning() = false for a running container with a good id")
 	}
 }
