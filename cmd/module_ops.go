@@ -497,7 +497,7 @@ func composeServiceContainerRunning(project, service string) bool {
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if id := strings.TrimSpace(line); id != "" {
-			return containerRunning(id)
+			return validContainerID(id) && containerRunning(id)
 		}
 	}
 	return false

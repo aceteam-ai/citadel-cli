@@ -928,13 +928,18 @@ func bridgeImageIDForNode() string {
 	if err != nil {
 		return ""
 	}
+	return bridgeImageIDForProject(whatsapp.ProjectName(servicesDir))
+}
+
+// bridgeImageIDForProject is bridgeImageIDForNode for a known compose project.
+func bridgeImageIDForProject(project string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	id, err := bridgeContainerID(ctx, whatsapp.ProjectName(servicesDir))
+	id, err := bridgeContainerID(ctx, project)
 	if err != nil || id == "" || !validContainerID(id) {
 		return ""
 	}
-	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format", "{{.Image}}", id).Output()
+	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, inspectArgs("{{.Image}}", id)...).Output()
 	if err != nil {
 		return ""
 	}
@@ -963,11 +968,18 @@ func containerRunning(nameOrID string) bool {
 func containerRunningCtx(ctx context.Context, nameOrID string) bool {
 	ctx, cancel := context.WithTimeout(ctx, containerInspectTimeout)
 	defer cancel()
-	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format", "{{.State.Status}}", nameOrID).Output()
+	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, inspectArgs("{{.State.Status}}", nameOrID)...).Output()
 	if err != nil {
 		return false
 	}
 	return strings.TrimSpace(string(out)) == "running"
+}
+
+// inspectArgs builds the `inspect` argv for one container. The `--` ends option
+// parsing so the id is always read as an operand, even if a caller's guard is
+// ever loosened.
+func inspectArgs(format, nameOrID string) []string {
+	return []string{"inspect", "--format", format, "--", nameOrID}
 }
 
 // containerInspectTimeout bounds the `container inspect` probe. It is a variable
