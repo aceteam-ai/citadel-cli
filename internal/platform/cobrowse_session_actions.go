@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 )
 
 // ExtractResult is the outcome of a session `extract` action: the matched
@@ -185,6 +187,32 @@ func (m *CobrowseSessionManager) ViewerHasControl(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.state == SessionAttached && s.explicitHandoff
+}
+
+// markAction records when the agent last ran an action on this session. It is
+// the stream's agent-activity signal (citadel-cli#1631); human-viewer paths such
+// as NavigateAsHuman deliberately never call it.
+func (s *cobrowseSession) markAction() {
+	s.mu.Lock()
+	s.lastActionAt = time.Now()
+	s.mu.Unlock()
+}
+
+// LastActionAt reports when the agent last ran an action on one session. ok is
+// false for an unknown session or when the agent has not acted on it yet.
+func (m *CobrowseSessionManager) LastActionAt(id string) (time.Time, bool) {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil {
+		return time.Time{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastActionAt.IsZero() {
+		return time.Time{}, false
+	}
+	return s.lastActionAt, true
 }
 
 // driverFor projects humanDrivingLocked's bool onto the reported CobrowseDriver
@@ -456,6 +484,7 @@ func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus
 		st.URL = ps.URL
 	}
 	st.Title = ps.Title
+	s.markAction()
 	return withBrowserInterstitial(st), nil
 }
 
@@ -541,6 +570,12 @@ func (m *CobrowseSessionManager) ScreenshotStatus(id string) (string, CobrowseSe
 	if err := s.fence(ctx, p); err != nil {
 		return "", CobrowseSessionStatus{}, err
 	}
+	if _, err := cobrowsemask.Install(conn.Call); err != nil {
+		return "", CobrowseSessionStatus{}, err
+	}
+	if err := s.fence(ctx, p); err != nil {
+		return "", CobrowseSessionStatus{}, err
+	}
 	// optimizeForSpeed trades PNG size for encode time, which dominates on a
 	// software-rendered display.
 	res, err := conn.Call("Page.captureScreenshot", map[string]any{"format": "png", "optimizeForSpeed": true})
@@ -584,7 +619,7 @@ func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (Cobr
 	if selector == "" && (x == nil || y == nil) {
 		return CobrowseSessionStatus{}, fmt.Errorf("click requires a 'selector' or both 'x' and 'y'")
 	}
-	return s.runAction(b, p, "click", func(r *actionRun) error {
+	st, err := s.runAction(b, p, "click", func(r *actionRun) error {
 		var cx, cy float64
 		if selector != "" {
 			var err error
@@ -609,6 +644,11 @@ func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (Cobr
 		r.eff.Clicked = true
 		return nil
 	})
+	if err != nil {
+		return st, err
+	}
+	s.markAction()
+	return st, nil
 }
 
 // Type inserts text into whatever element currently holds focus in one
@@ -720,7 +760,7 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 	if selector == "" && (x == nil || y == nil) {
 		return CobrowseSessionStatus{}, fmt.Errorf("scroll requires selector or x and y")
 	}
-	return s.runAction(b, p, "scroll", func(r *actionRun) error {
+	st, err := s.runAction(b, p, "scroll", func(r *actionRun) error {
 		var cx, cy float64
 		if selector != "" {
 			var err error
@@ -738,6 +778,11 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 		_, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": cx, "y": cy, "deltaX": dx, "deltaY": dy})
 		return err
 	})
+	if err != nil {
+		return st, err
+	}
+	s.markAction()
+	return st, nil
 }
 
 // Extract reads the text content (and, optionally, named attribute values) of

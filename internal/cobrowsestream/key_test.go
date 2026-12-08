@@ -45,10 +45,21 @@ func TestKeyParamsEnterIsARealKeyPress(t *testing.T) {
 	}
 }
 
-// TestViewerEnterInRealBrowser sends the viewer's Enter through the
-// stream's own CDP key path into a real browser: Enter in a focused field
-// submits the form.
+// The real-browser stream CI entrypoint covers viewer input and the capture
+// mask's continuous-frame guard in separate isolated browser sessions.
 func TestViewerEnterInRealBrowser(t *testing.T) {
+	t.Run("enter submits", runViewerEnterInRealBrowser)
+	t.Run("capture mask stays live", TestCaptureMaskStreamsAfterPageSetsInstallMarkerInRealBrowser)
+	t.Run("capture mask observes late open root", TestCaptureMaskObservesFieldsAddedToLateOpenRootInRealBrowser)
+	t.Run("capture mask handles late fields", TestCaptureMaskLateFieldsInRealBrowser)
+	t.Run("capture refuses existing closed root", TestCaptureMaskRefusesExistingClosedRootInRealBrowser)
+	t.Run("capture allows late closed root", TestCaptureMaskAllowsLateForeignClosedRootInRealBrowser)
+	t.Run("capture keeps frames visible", TestCaptureMaskKeepsFramesVisibleInRealBrowser)
+	t.Run("capture allows object and PDF embed", TestCaptureMaskAllowsSameOriginObjectAndPDFEmbedInRealBrowser)
+}
+
+// Enter through the stream's CDP key path submits the focused form.
+func runViewerEnterInRealBrowser(t *testing.T) {
 	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
 		t.Skip("set CITADEL_COBROWSE_BROWSER_IT=1 (or CITADEL_REAL_BROWSER_TESTS=1) to run the real-browser Enter test")
 	}

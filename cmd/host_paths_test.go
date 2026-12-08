@@ -89,6 +89,38 @@ func TestCommandPathFixtureSurvivesChangedHomeAndHostPointer(t *testing.T) {
 	}
 }
 
+func TestWorkerMemoryWatermarkCannotResurrectClearedMeshState(t *testing.T) {
+	home := t.TempDir()
+	useCmdFixtureHome(t, home)
+	stateDir := network.GetStateDir()
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "machine-key"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !network.HasState() {
+		t.Fatal("fixture mesh state was not found")
+	}
+	if err := network.ClearState(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the next heartbeat's persisted watermark at the worker path.
+	watermarkDir := workerMemoryCgroupStateDir()
+	if err := os.MkdirAll(watermarkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(watermarkDir, "memory-cgroups-state.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if network.HasState() {
+		t.Fatal("telemetry watermark resurrected cleared mesh identity")
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Fatalf("network identity directory was recreated: %v", err)
+	}
+}
+
 func TestCommandHomeFixturePrecedesDefaultReadsAndWrites(t *testing.T) {
 	home := t.TempDir()
 	useCmdFixtureHome(t, home)

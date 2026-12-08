@@ -395,7 +395,9 @@ func TestHotswap_RateLimited_FailsWithReason(t *testing.T) {
 		err: &SwapRateLimitedError{Backend: "bonsai", Swaps: 6, Max: 6, Window: time.Hour},
 	})
 
-	result, err := h.Execute(context.Background(), hotswapJob(), &MockStreamWriter{})
+	job := hotswapJob()
+	job.Payload["target_node"] = "synthetic-node"
+	result, err := h.Execute(context.Background(), job, &MockStreamWriter{})
 	if err != nil {
 		t.Fatalf("Execute error: %v", err)
 	}

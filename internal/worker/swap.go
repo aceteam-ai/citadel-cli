@@ -40,6 +40,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/engine"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
@@ -53,6 +54,14 @@ const (
 	swapReadyPollEvery   = 1 * time.Second
 	warmingRetryAfter    = 10 // seconds; the platform's retry_after hint
 	warmingRetryAfterMax = 60 // seconds; ceiling on a paced retry hint
+	// swapImagePullAllowance is added to the warming ETA while the swap is in
+	// its image-fetch phase (citadel-cli#2240). A digest-pinned image that is
+	// not local yet is pulled before anything is evicted, and that one-time
+	// download can take minutes; quoting only the load estimate would tell the
+	// caller the model is nearly ready while the node is still downloading the
+	// engine. Deliberately a coarse allowance, not a measured time: the pull
+	// size is not known locally before it starts.
+	swapImagePullAllowance = 5 * time.Minute
 )
 
 // SwapController abstracts the node side-effects a swap performs, so the swap
@@ -152,18 +161,29 @@ type swapOp struct {
 	// then, and nil forever if the engine has no services.EngineCacheDirs
 	// mapping.
 	pulled *bool
+
+	// fetching is true while runSwap is in the image-fetch phase, i.e. while
+	// ensureImage may be downloading a digest-pinned engine image before
+	// preemption (citadel-cli#2240). Guarded by SwapManager.mu, not the done
+	// channel: etaSeconds reads it from the observing goroutine while the swap
+	// is still running, whereas the fields above are read only after done
+	// closes.
+	fetching bool
 }
 
 // SwapManager serializes and observes model swaps on a node.
 type SwapManager struct {
 	ctrl SwapController
 
-	// requiredVRAM is the coarse per-engine PROVISIONING ESTIMATE (bytes) — the
-	// table (status.EngineVRAMEstimateMB), unavoidable for a backend this node
-	// has never actually measured. requiredVRAMBytes (below) is what callers
+	// requiredVRAM is the coarse PROVISIONING ESTIMATE (bytes) for an (engine,
+	// model) pair — the table (status.EngineModelVRAMEstimateMB, which falls back
+	// to the engine-level figure for an engine with one size), unavoidable for a
+	// pair this node has never actually measured. The model matters for an engine
+	// that ships in more than one size (granite-docling's 500M node must not be
+	// planned at the 2B's budget). requiredVRAMBytes (below) is what callers
 	// should use: it prefers vramMeasured over this when a measurement exists
 	// (citadel-cli#689).
-	requiredVRAM func(backend string) uint64
+	requiredVRAM func(backend, model string) uint64
 	// loadEstimate returns the expected cold-start time for `backend`, used for
 	// the warming ETA.
 	loadEstimate func(backend string) time.Duration
@@ -181,6 +201,13 @@ type SwapManager struct {
 	// this on every on-demand swap, not once per ~30s heartbeat tick like the
 	// collector. Defaults to status.DiskMetricsOnly (disk.Usage("/") alone).
 	diskMetrics func() status.SystemMetrics
+	// ensureImage fetches a digest-pinned engine image that is not in the
+	// local store yet (citadel-cli#2233), before preemption so a failed pull
+	// never costs a resident engine. Defaults to status.EnsureEngineImagePulled.
+	ensureImage func(ctx context.Context, backend string) error
+	// composeDir is the node config dir whose services/<name>.yml the swap's
+	// start runs; the image preflight and pull read the ref from it.
+	composeDir string
 
 	// cacheDirSize resolves the total bytes on disk for an engine's canonical
 	// cache directory, and whether the engine has a services.EngineCacheDirs
@@ -255,10 +282,9 @@ type SwapManager struct {
 func NewSwapManager(ctrl SwapController, opts ...SwapManagerOption) *SwapManager {
 	m := &SwapManager{
 		ctrl:                 ctrl,
-		requiredVRAM:         func(b string) uint64 { return uint64(status.EngineVRAMEstimateMB(b)) * 1024 * 1024 },
+		requiredVRAM:         func(b, model string) uint64 { return uint64(status.EngineModelVRAMEstimateMB(b, model)) * 1024 * 1024 },
 		loadEstimate:         defaultLoadEstimate,
 		now:                  time.Now,
-		preflight:            defaultSwapPreflight,
 		diskMetrics:          status.DiskMetricsOnly,
 		cacheDirSize:         status.EngineCacheDirSize,
 		waitBudget:           swapWaitBudget,
@@ -274,10 +300,28 @@ func NewSwapManager(ctrl SwapController, opts ...SwapManagerOption) *SwapManager
 		loadMeasured:         map[string]time.Duration{},
 		vramMeasured:         map[string]uint64{},
 	}
+	m.preflight = m.defaultSwapPreflight
+	m.ensureImage = func(ctx context.Context, backend string) error {
+		return status.EnsureEngineImagePulled(ctx, m.composeDir, backend)
+	}
 	for _, opt := range opts {
 		opt(m)
 	}
 	return m
+}
+
+// WithComposeDir sets the node config dir whose services/<name>.yml a swap
+// starts, so the image preflight and pull judge the image that compose runs
+// (citadel-cli#2233) rather than the built-in template.
+func WithComposeDir(dir string) SwapManagerOption {
+	return func(m *SwapManager) { m.composeDir = dir }
+}
+
+// ComposeDir returns the node config dir the swap's start runs out of, as set
+// by WithComposeDir ("" when unset). Exposed so callers can pin the wiring
+// between the manager and the node manifest they hand its start controller.
+func (m *SwapManager) ComposeDir() string {
+	return m.composeDir
 }
 
 // defaultLoadEstimate is a coarse per-engine cold-start estimate for the warming
@@ -287,7 +331,7 @@ func defaultLoadEstimate(backend string) time.Duration {
 	switch backend {
 	case "bonsai":
 		return 3 * time.Minute
-	case "vllm", "sglang", "unlimited-ocr":
+	case "vllm", "sglang", "unlimited-ocr", "granite-docling":
 		return 90 * time.Second
 	default:
 		return 60 * time.Second
@@ -426,6 +470,20 @@ func (m *SwapManager) runSwap(op *swapOp) {
 		return
 	}
 
+	// A digest-pinned engine image that is merely not pulled yet (an upgraded
+	// node still holds the previous build) is fetched here, before anything is
+	// evicted: a failed pull is a failed swap that left the node untouched, and
+	// the old floating-tag image is never substituted (citadel-cli#2233).
+	if m.ensureImage != nil {
+		m.setFetching(op, true)
+		err := m.ensureImage(ctx, op.backend)
+		m.setFetching(op, false)
+		if err != nil {
+			op.err = fmt.Errorf("failed to fetch the %s engine image for swap: %w", op.backend, err)
+			return
+		}
+	}
+
 	// Plan and execute non-durable preemption to free VRAM.
 	if err := m.preempt(ctx, op); err != nil {
 		op.err = err
@@ -555,6 +613,7 @@ func (m *SwapManager) preempt(ctx context.Context, op *swapOp) error {
 		op.transient = true // blocked only by residency protection; retry soon
 		return nil
 	}
+	plan = m.preferSameRole(op.backend, eligible, required, freeVRAM, plan)
 
 	// This swap needs to take VRAM away from a resident engine, so it is the kind
 	// the rate bound governs (citadel-cli#687). Checked HERE rather than before
@@ -575,6 +634,48 @@ func (m *SwapManager) preempt(ctx context.Context, op *swapOp) error {
 		m.forget(name)
 	}
 	return nil
+}
+
+// preferSameRole narrows an evicting plan for a document parser (citadel-cli
+// #2298): when making room for a parser is going to stop something, a parser
+// already resident is stopped before a chat engine is, so a node does not keep
+// two parsers warm at the expense of its chat model. It is a preference, not an
+// exclusivity rule: it applies only when the plan already has to evict, the peer
+// parsers alone must free enough (same PlanPreemption, same residency
+// protections), and when VRAM fits both parsers nothing is evicted at all.
+// Anything else keeps the ordinary plan.
+//
+// It ranks by role, not by idleness: a busy resident parser can be stopped in
+// preference to an idle chat engine. That is deliberate (the node is being asked
+// for a parser, and PlanPreemption's own residency and pinned-service rules still
+// apply to the parsers it considers), but it is the one place the idle-first
+// ordering does not decide.
+func (m *SwapManager) preferSameRole(backend string, eligible []status.PreemptCandidate, required, freeVRAM uint64, plan status.PreemptPlan) status.PreemptPlan {
+	if len(plan.Stop) == 0 || engineRole(backend) != engine.RoleDocumentParse {
+		return plan
+	}
+	var peers []status.PreemptCandidate
+	for _, c := range eligible {
+		if engineRole(c.Name) == engine.RoleDocumentParse {
+			peers = append(peers, c)
+		}
+	}
+	if len(peers) == 0 {
+		return plan
+	}
+	if peerPlan := status.PlanPreemption(peers, required, freeVRAM); peerPlan.Fits {
+		return peerPlan
+	}
+	return plan
+}
+
+// engineRole is the registry role of an engine ("" when it has none or is not
+// in the registry).
+func engineRole(name string) engine.Role {
+	if e, ok := engine.Default().Lookup(name); ok {
+		return e.Spec().Role
+	}
+	return ""
 }
 
 // checkSwapRate refuses an evicting swap once the node has spent its allowance
@@ -779,7 +880,7 @@ func (m *SwapManager) requiredVRAMBytes(backend, model string) uint64 {
 	if measured, ok := m.MeasuredVRAMBytes(backend, model); ok {
 		return vramFitBytes(measured)
 	}
-	return m.requiredVRAM(backend)
+	return m.requiredVRAM(backend, model)
 }
 
 // swapRecord builds the ledger entry for a finished swap. The outcome ordering
@@ -932,6 +1033,7 @@ func (m *SwapManager) etaSeconds(op *swapOp) int {
 	if measured, ok := m.MeasuredLoad(op.backend); ok && measured > 0 {
 		total = measured
 	}
+	total += m.pullAllowance(op)
 	secs := int((total - m.now().Sub(op.startedAt)).Seconds())
 	if secs < warmingRetryAfter {
 		secs = warmingRetryAfter
@@ -957,6 +1059,29 @@ func (m *SwapManager) inflightSnapshot() *swapOp {
 	return m.inflight
 }
 
+// setFetching marks whether op is currently in its image-fetch phase. Guarded
+// by m.mu because etaSeconds (observing goroutine) and runSwap (swap goroutine)
+// run concurrently.
+func (m *SwapManager) setFetching(op *swapOp, fetching bool) {
+	m.mu.Lock()
+	op.fetching = fetching
+	m.mu.Unlock()
+}
+
+// pullAllowance is the extra wait to quote for op's image-fetch phase: the
+// coarse download allowance while fetching, zero afterwards (citadel-cli#2240).
+func (m *SwapManager) pullAllowance(op *swapOp) time.Duration {
+	if op == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !op.fetching {
+		return 0
+	}
+	return swapImagePullAllowance
+}
+
 // blockedETASeconds estimates the wait for a backend whose swap cannot start
 // because a DIFFERENT swap holds the single-flight slot: the in-flight swap's
 // remaining time plus this backend's own cold start. Without the first term the
@@ -972,7 +1097,7 @@ func (m *SwapManager) blockedETASeconds(backend string, blocking *swapOp) int {
 		return own
 	}
 
-	remaining := int((blocking.loadEst - m.now().Sub(blocking.startedAt)).Seconds())
+	remaining := int((blocking.loadEst + m.pullAllowance(blocking) - m.now().Sub(blocking.startedAt)).Seconds())
 	if remaining < 0 {
 		remaining = 0
 	}
