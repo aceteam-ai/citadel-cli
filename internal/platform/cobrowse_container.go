@@ -133,9 +133,14 @@ type containerRunner struct {
 	healthErr  error
 	imageReady bool
 	now        func() time.Time
+	// checkSeq/cachedSeq order the health checks by start: a check that began
+	// earlier may not overwrite the cached result of a later check that
+	// finished first (citadel-cli#1894).
+	checkSeq, cachedSeq uint64
 
-	// pullGroup is the single-flight guard for the image pull: concurrent
-	// health checks share one in-flight pull instead of pulling in parallel.
+	// pullGroup single-flights the pull path per target platform: concurrent
+	// health checks share one in-flight re-check-and-pull instead of pulling
+	// in parallel (citadel-cli#1894).
 	pullGroup singleflight.Group
 
 	// Seams for tests; defaults talk to the published loopback ports.
@@ -217,7 +222,11 @@ func (r *containerRunner) call(parent context.Context, args ...string) (string, 
 // Results are cached for containerHealthTTL. The engine calls and the pull run
 // without the health lock, and concurrent checks share one in-flight pull, so
 // a slow pull does not queue concurrent session starts behind the mutex
-// (citadel-cli#1894).
+// (citadel-cli#1894). A discovery-only check (allowPull=false) never caches a
+// result a pull could recover (image absent or for the wrong platform), so it
+// neither poisons healthy(true) nor overwrites a concurrent healthy(true)
+// success; a healthy(true) check that still fails after pulling caches its
+// error, so repeated launches do not loop pulls.
 func (r *containerRunner) healthy(allowPull bool) error {
 	if r.image == "" {
 		return errors.New("no pinned browser-runtime image in this release")
@@ -236,14 +245,24 @@ func (r *containerRunner) healthy(allowPull bool) error {
 		r.mu.Unlock()
 		return err
 	}
+	r.checkSeq++
+	seq := r.checkSeq
 	r.mu.Unlock()
 	err := r.check(allowPull)
-	r.mu.Lock()
-	if !errors.Is(err, errContainerImageUnknown) {
-		r.healthAt = r.now()
+	if !allowPull && (errors.Is(err, errContainerImageUnknown) || errors.Is(err, errImagePlatformMismatch)) {
+		// Recoverable by a pull: leave the cache untouched so discovery does not
+		// poison or overwrite a healthy(true) outcome (citadel-cli#1894).
+		return err
 	}
-	r.imageReady = err == nil
-	r.healthErr = err
+	r.mu.Lock()
+	// A check that started earlier may not overwrite a fresher cached result
+	// written by a later check that finished first (citadel-cli#1894).
+	if seq >= r.cachedSeq {
+		r.healthAt = r.now()
+		r.healthErr = err
+		r.imageReady = err == nil
+		r.cachedSeq = seq
+	}
 	r.mu.Unlock()
 	return err
 }
@@ -277,11 +296,27 @@ func (r *containerRunner) check(allowPull bool) error {
 	} else if !allowPull {
 		return errContainerImageUnknown
 	}
-	// Pull the pinned index for the engine's platform: the engine resolves the
-	// platform-specific child itself, so no remote manifest is read from the
-	// local manifest store here (citadel-cli#1894). Concurrent checks share
-	// this one pull.
-	if perr := r.pullImage(ctx, target); perr != nil {
+	// Pull path, single-flight per target platform: local state is re-checked
+	// inside the flight before pulling, so a caller joining a flight whose pull
+	// just made the image usable does not pull again, and two concurrent
+	// healthy(true) callers cannot issue two pulls when one finishes inspect
+	// slightly late (citadel-cli#1894). The engine resolves the platform-
+	// specific child itself, so no remote manifest is read from the local
+	// manifest store here.
+	_, perr, _ := r.pullGroup.Do(target.String(), func() (any, error) {
+		if out, lerr := r.call(ctx, "image", "inspect", "--format", imageLabelFormat, r.image); lerr == nil {
+			if verr := r.verifyImage(ctx, out, target); verr == nil {
+				return nil, nil // already usable; do not pull
+			}
+		}
+		pctx, cancel := context.WithTimeout(ctx, containerPullLimit)
+		defer cancel()
+		if _, perr := r.eng(pctx, "pull", "--platform", target.String(), r.image); perr != nil {
+			return nil, fmt.Errorf("browser-runtime image is not present and could not be pulled: %w", perr)
+		}
+		return nil, nil
+	})
+	if perr != nil {
 		return perr
 	}
 	out, err = r.call(ctx, "image", "inspect", "--format", imageLabelFormat, r.image)
@@ -312,21 +347,6 @@ func (r *containerRunner) verifyImage(ctx context.Context, labelsOut string, tar
 		return fmt.Errorf("%w: %v", errImagePlatformMismatch, err)
 	}
 	return nil
-}
-
-// pullImage pulls the pinned index for the engine's platform behind a
-// single-flight guard: concurrent health checks join the one in-flight pull
-// and share its outcome.
-func (r *containerRunner) pullImage(ctx context.Context, platform containerImagePlatform) error {
-	_, err, _ := r.pullGroup.Do("pull", func() (any, error) {
-		pctx, cancel := context.WithTimeout(ctx, containerPullLimit)
-		defer cancel()
-		if _, perr := r.eng(pctx, "pull", "--platform", platform.String(), r.image); perr != nil {
-			return nil, fmt.Errorf("browser-runtime image is not present and could not be pulled: %w", perr)
-		}
-		return nil, nil
-	})
-	return err
 }
 
 // imageForRun is the ref the session containers run: the pinned index ref.
@@ -1079,6 +1099,14 @@ func (s *selectingRunner) discardContainer(rec sessionRecord, sessionDir string)
 	if c := s.cr(); c != nil {
 		c.discardContainer(rec, sessionDir)
 	}
+}
+
+// containerRuntimeConfigured reports whether a container runner is wired in,
+// so callers can tell whether the container path is live at all.
+func containerRuntimeConfigured() bool {
+	browserSelector.mu.Lock()
+	defer browserSelector.mu.Unlock()
+	return browserSelector.container != nil
 }
 
 // ConfigureBrowserRuntime enables the container runner for the node-wide

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -12,20 +13,33 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // This implements the actual ContainerEngine boundary, but executes only this
 // test binary. No daemon, registry, image pull, or browser is involved.
 type platformFixtureEngine struct {
-	info, image, calls string
-	missing, podman    bool
+	info, image string
+	calls       string
+	missing     bool
+	podman      bool
+	// after, when set, is the image metadata reported once a pull has been
+	// recorded: what pulling the pinned index provides (citadel-cli#1894).
+	after string
+	// gate, when set, is a file path the pull command waits for the removal of,
+	// holding the pull open so tests can observe concurrent health checks
+	// against a pull in flight. A "<gate>.started" marker file is created when
+	// the pull starts. The pull call is recorded only once it completes, so a
+	// concurrent image inspect still sees the image as absent while the gate
+	// is held.
+	gate string
 }
 
 func (e platformFixtureEngine) IsPodman() bool { return e.podman }
 func (e platformFixtureEngine) Label() string  { return "fixture" }
 func (e platformFixtureEngine) EngineCommandContext(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestContainerPlatformEngineProcess$", "--"}, args...)...)
-	data, _ := json.Marshal([]any{e.info, e.image, e.calls, e.missing})
+	data, _ := json.Marshal([]any{e.info, e.image, e.calls, e.missing, e.after, e.gate})
 	cmd.Env = append(os.Environ(), "CITADEL_PLATFORM_ENGINE_FIXTURE="+string(data), "GORACE=atexit_sleep_ms=0")
 	return cmd
 }
@@ -39,12 +53,18 @@ func TestContainerPlatformEngineProcess(t *testing.T) {
 	if err := json.Unmarshal([]byte(data), &fixture); err != nil {
 		os.Exit(2)
 	}
-	var info, image, calls string
+	var info, image, calls, after, gate string
 	var missing bool
 	_ = json.Unmarshal(fixture[0], &info)
 	_ = json.Unmarshal(fixture[1], &image)
 	_ = json.Unmarshal(fixture[2], &calls)
 	_ = json.Unmarshal(fixture[3], &missing)
+	if len(fixture) > 4 {
+		_ = json.Unmarshal(fixture[4], &after)
+	}
+	if len(fixture) > 5 {
+		_ = json.Unmarshal(fixture[5], &gate)
+	}
 	var args []string
 	for i, arg := range os.Args {
 		if arg == "--" {
@@ -53,24 +73,44 @@ func TestContainerPlatformEngineProcess(t *testing.T) {
 		}
 	}
 	previous, _ := os.ReadFile(calls)
-	f, err := os.OpenFile(calls, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		os.Exit(2)
+	record := func() {
+		f, err := os.OpenFile(calls, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			os.Exit(2)
+		}
+		rec, _ := json.Marshal(args)
+		_, _ = fmt.Fprintln(f, string(rec))
+		_ = f.Close()
 	}
-	record, _ := json.Marshal(args)
-	_, _ = fmt.Fprintln(f, string(record))
-	_ = f.Close()
 	switch {
 	case args[0] == "info":
+		record()
 		fmt.Print(info)
 	case args[0] == "pull":
+		if gate != "" {
+			// Hold the pull open until the gate file is removed so the test can
+			// run concurrent health checks against a pull in flight.
+			_ = os.WriteFile(gate+".started", []byte("1"), 0o600)
+			deadline := time.Now().Add(60 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(gate); os.IsNotExist(err) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		record()
 	case args[0] == "image":
+		record()
 		if missing && !bytes.Contains(previous, []byte(`["pull",`)) {
 			os.Exit(1)
 		}
-		if args[3] == imageLabelFormat {
+		switch {
+		case args[3] == imageLabelFormat:
 			fmt.Print("1|1")
-		} else {
+		case after != "" && bytes.Contains(previous, []byte(`["pull",`)):
+			fmt.Print(after)
+		default:
 			fmt.Print(image)
 		}
 	default:
@@ -104,7 +144,7 @@ func TestContainerPlatformEngineCompatibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := filepath.Join(t.TempDir(), "calls")
-			e := platformFixtureEngine{tc.info, tc.image, calls, tc.missing, tc.podman}
+			e := platformFixtureEngine{info: tc.info, image: tc.image, calls: calls, missing: tc.missing, podman: tc.podman}
 			r := newContainerRunner(BrowserRuntimeConfig{Engine: e, Image: testImage})
 			r.uid, r.gid = 1000, 1000
 			err := r.healthy(tc.pull)
@@ -133,102 +173,155 @@ func TestContainerPlatformEngineCompatibility(t *testing.T) {
 
 // Item 1 (citadel-cli#1894): the digest pin is enforced on every path, not
 // only the pull path. An unpinned or malformed ref is refused before any
-// engine call, whether the image is present locally or absent.
+// engine call, whether the image is present locally or absent. The refusal is
+// observed through the ContainerEngine seam: the fixture records every engine
+// call it receives, and none may arrive.
 func TestContainerHealthRefusesUnpinnedImageEverywhere(t *testing.T) {
 	for _, ref := range []string{
 		"ghcr.io/aceteam-ai/browser-runtime:latest",
 		"ghcr.io/aceteam-ai/browser-runtime@sha256:bad",
 		"ghcr.io/aceteam-ai/browser-runtime@sha512:" + strings.Repeat("a", 64),
+		"ghcr.io/aceteam-ai/browser-runtime@sha256:" + strings.ToUpper(strings.Repeat("a", 64)),
+		"@sha256:" + strings.Repeat("a", 64),
 	} {
 		for _, pull := range []bool{false, true} {
-			for _, present := range []bool{true, false} {
-				f := &fakeEngine{}
-				if !present {
-					f.failOn = "image inspect"
-				}
-				r := newTestRunner(f, false)
-				r.image = ref
-				err := r.healthy(pull)
-				if err == nil || !strings.Contains(err.Error(), "pinned") {
-					t.Fatalf("ref %q pull=%v present=%v: got %v, want a pin refusal", ref, pull, present, err)
-				}
-				if len(f.calls) != 0 {
-					t.Fatalf("ref %q must be refused before any engine call: %v", ref, f.calls)
-				}
+			calls := filepath.Join(t.TempDir(), "calls")
+			e := platformFixtureEngine{info: `{"OSType":"linux","Architecture":"x86_64"}`, image: `{"Os":"linux","Architecture":"amd64"}`, calls: calls}
+			r := newContainerRunner(BrowserRuntimeConfig{Engine: e, Image: ref})
+			r.uid, r.gid = 1000, 1000
+			err := r.healthy(pull)
+			if err == nil || !strings.Contains(err.Error(), "pinned") {
+				t.Fatalf("ref %q pull=%v: got %v, want a pin refusal", ref, pull, err)
+			}
+			if _, statErr := os.Stat(calls); !os.IsNotExist(statErr) {
+				record, _ := os.ReadFile(calls)
+				t.Fatalf("ref %q pull=%v must be refused before any engine call: %s", ref, pull, record)
 			}
 		}
 	}
 }
 
 // Item 3 (citadel-cli#1894): concurrent health checks share a single in-flight
-// pull instead of pulling in parallel; the health cache lock is not held
-// across the pull.
+// pull instead of pulling in parallel, and the health cache lock is not held
+// across the pull: a concurrent discovery check returns immediately behind a
+// held pull, does not poison the cache, and the concurrent healthy(true)
+// callers all succeed with exactly one pull.
 func TestContainerHealthPullsOnceConcurrently(t *testing.T) {
-	calls := filepath.Join(t.TempDir(), "calls")
-	e := platformFixtureEngine{`{"OSType":"linux","Architecture":"x86_64"}`, `{"Os":"linux","Architecture":"amd64"}`, calls, true, false}
+	dir := t.TempDir()
+	calls, gate := filepath.Join(dir, "calls"), filepath.Join(dir, "gate")
+	e := platformFixtureEngine{info: `{"OSType":"linux","Architecture":"x86_64"}`, image: `{"Os":"linux","Architecture":"amd64"}`, calls: calls, missing: true, gate: gate}
 	r := newContainerRunner(BrowserRuntimeConfig{Engine: e, Image: testImage})
 	r.uid, r.gid = 1000, 1000
-	errs := make([]error, 6)
-	var wg sync.WaitGroup
-	for i := 0; i < len(errs); i++ {
-		wg.Add(1)
-		go func(i int) { defer wg.Done(); errs[i] = r.healthy(true) }(i)
+	if err := os.WriteFile(gate, []byte("hold"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
+	// The first healthy(true) starts and blocks inside the held pull.
+	first := make(chan error, 1)
+	go func() { first <- r.healthy(true) }()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(gate + ".started"); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(gate + ".started"); err != nil {
+		t.Fatal("the first pull never started")
+	}
+	// A concurrent discovery check returns immediately behind the held pull
+	// (it would hang if the health lock were held across the pull) and does not
+	// cache its result, so the cache stays unpolluted for healthy(true).
+	disco := make(chan error, 1)
+	go func() { disco <- r.healthy(false) }()
+	select {
+	case err := <-disco:
+		if !errors.Is(err, errContainerImageUnknown) {
+			t.Fatalf("concurrent discovery: got %v, want the not-yet-known refusal", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent healthy(false) blocked behind the in-flight pull")
+	}
+	r.mu.Lock()
+	poisoned := !r.healthAt.IsZero()
+	r.mu.Unlock()
+	if poisoned {
+		t.Fatal("the concurrent healthy(false) poisoned the health cache")
+	}
+	// Concurrent healthy(true) callers block until the pull is released, then
+	// all succeed.
+	const concurrent = 4
+	errs := make([]error, concurrent)
+	var wg sync.WaitGroup
+	allDone := make(chan struct{})
+	go func() {
+		defer close(allDone)
+		for i := 0; i < concurrent; i++ {
+			wg.Add(1)
+			go func(i int) { defer wg.Done(); errs[i] = r.healthy(true) }(i)
+		}
+		wg.Wait()
+	}()
+	select {
+	case <-allDone:
+		t.Fatal("concurrent healthy(true) callers finished before the pull was released")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := os.Remove(gate); err != nil {
+		t.Fatal(err)
+	}
+	<-allDone
+	if err := <-first; err != nil {
+		t.Fatalf("first healthy(true): %v", err)
+	}
 	for i, err := range errs {
 		if err != nil {
-			t.Fatalf("healthy %d: %v", i, err)
+			t.Fatalf("healthy(true) %d: %v", i, err)
 		}
 	}
 	record, _ := os.ReadFile(calls)
-	if n := bytes.Count(record, []byte(`["pull",`)); n > 1 {
-		t.Fatalf("concurrent health checks pulled %d times, want at most 1: %s", n, record)
+	if n := bytes.Count(record, []byte(`["pull",`)); n != 1 {
+		t.Fatalf("concurrent health checks pulled %d times, want exactly 1: %s", n, record)
 	}
 }
 
 // Item 4 (citadel-cli#1894): a pinned index present locally for the wrong
-// platform is re-pulled for the engine platform when pulling is allowed, and
-// the check stays fail-closed (no pull) when it is not.
+// platform fails the check closed (no pull) when pulling is not allowed, and
+// the SAME runner re-pulls it once for the engine platform and succeeds when
+// pulling is allowed within the health TTL: the discovery refusal is not
+// cached, so healthy(true) is not answered from a poisoned cache.
 func TestContainerHealthRepullsWrongPlatformImage(t *testing.T) {
-	wrap := func(f *fakeEngine, r *containerRunner) *bool {
-		pulled := new(bool)
-		base := r.eng
-		r.eng = func(ctx context.Context, args ...string) (string, error) {
-			if args[0] == "pull" {
-				*pulled = true
-			}
-			if args[0] == "image" && args[3] == "{{json .}}" && !*pulled {
-				// Present locally, but pulled for emulation.
-				return `{"Os":"linux","Architecture":"arm64","Variant":"v8"}`, nil
-			}
-			return base(ctx, args...)
-		}
-		return pulled
+	calls := filepath.Join(t.TempDir(), "calls")
+	e := platformFixtureEngine{
+		info:  `{"OSType":"linux","Architecture":"x86_64"}`,
+		image: `{"Os":"linux","Architecture":"arm64","Variant":"v8"}`, // present locally, wrong platform
+		after: `{"Os":"linux","Architecture":"amd64"}`,                // what the re-pull provides
+		calls: calls,
 	}
-	// Fail closed: without a pull the wrong-platform image is refused.
-	f := &fakeEngine{}
-	r := newTestRunner(f, false)
-	wrap(f, r)
+	r := newContainerRunner(BrowserRuntimeConfig{Engine: e, Image: testImage})
+	r.uid, r.gid = 1000, 1000
+	// Fail closed: discovery refuses the wrong-platform image and never pulls.
 	err := r.healthy(false)
-	if err == nil || !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("got %v, want a platform refusal", err)
+	if !errors.Is(err, errImagePlatformMismatch) {
+		t.Fatalf("got %v, want a platform mismatch refusal", err)
 	}
-	if f.has("pull") != 0 {
-		t.Fatalf("discovery must not pull: %v", f.calls)
+	record, _ := os.ReadFile(calls)
+	if bytes.Contains(record, []byte(`["pull",`)) {
+		t.Fatalf("discovery must not pull: %s", record)
 	}
-	// With pulls allowed the image is re-pulled for the engine platform and
-	// then passes the local config check.
-	f2 := &fakeEngine{}
-	r2 := newTestRunner(f2, false)
-	wrap(f2, r2)
-	if err := r2.healthy(true); err != nil {
-		t.Fatal(err)
+	// The same runner, within the health TTL, re-pulls once for the engine
+	// platform and then passes the local config check.
+	if err := r.healthy(true); err != nil {
+		t.Fatalf("healthy(true) after a discovery refusal: %v", err)
 	}
-	if f2.has("pull", "--platform", "linux/amd64", testImage) != 1 {
-		t.Fatalf("wrong-platform image must be re-pulled once for the engine platform: %v", f2.calls)
+	record, _ = os.ReadFile(calls)
+	if n := bytes.Count(record, []byte(`["pull",`)); n != 1 {
+		t.Fatalf("wrong-platform image pulled %d times, want exactly 1: %s", n, record)
 	}
-	if r2.imageForRun() != testImage {
-		t.Fatalf("selected %s, want the pinned index", r2.imageForRun())
+	if !bytes.Contains(record, []byte(`["pull","--platform","linux/amd64","`+testImage+`"]`)) {
+		t.Fatalf("the re-pull must use the engine platform and the pinned index: %s", record)
+	}
+	if r.imageForRun() != testImage {
+		t.Fatalf("selected %s, want the pinned index", r.imageForRun())
 	}
 }
 
@@ -294,7 +387,7 @@ func TestContainerPlatformSelectionPullsAbsentCompatibleImage(t *testing.T) {
 				arch = "arm64"
 			}
 			image := fmt.Sprintf(`{"os":"linux","architecture":%q}`, arch)
-			e := platformFixtureEngine{`{"OSType":"linux","Architecture":"amd64"}`, image, calls, true, false}
+			e := platformFixtureEngine{info: `{"OSType":"linux","Architecture":"amd64"}`, image: image, calls: calls, missing: true}
 			r := newContainerRunner(BrowserRuntimeConfig{Engine: e, Image: testImage})
 			r.uid, r.gid = 1000, 1000
 			n := 0

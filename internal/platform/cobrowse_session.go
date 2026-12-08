@@ -727,9 +727,14 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	workDir := s.profile
 	if ch, ok := activeBrowserRunner.(containerChooser); ok {
 		if publicOnly {
-			egressContainerNote.Do(func() {
-				log.Printf("[cobrowse] public-only sessions run on the host browser behind the egress guard, not in the browser-runtime container")
-			})
+			// The note only matters where a container runtime could have been
+			// chosen: a local-mode manager or a node without a configured
+			// container runner never pulls, so the note would be noise.
+			if m.useResolver && containerRuntimeConfigured() {
+				egressContainerNote.Do(func() {
+					log.Printf("[cobrowse] public-only sessions run on the host browser behind the egress guard, not in the browser-runtime container")
+				})
+			}
 		} else if ch.useContainer(m.useResolver) {
 			useContainer = true
 			workDir = filepath.Join(s.profile, containerProfileSubdir)

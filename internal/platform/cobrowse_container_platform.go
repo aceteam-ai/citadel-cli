@@ -88,8 +88,13 @@ func checkImagePlatform(metadata string, target containerImagePlatform) error {
 // ref. It runs on every path (present locally or pulled), so a mutable ref can
 // never be accepted just because it is already in the local store.
 func requireDigestPin(image string) error {
-	_, pin, pinned := strings.Cut(image, "@sha256:")
-	if _, err := hex.DecodeString(pin); !pinned || len(pin) != 64 || err != nil {
+	base, pin, pinned := strings.Cut(image, "@sha256:")
+	// Lowercase-only: hex.DecodeString also accepts uppercase, which a pinned
+	// digest should not silently rely on; the base ref may not be empty either.
+	if !pinned || strings.TrimSpace(base) == "" || len(pin) != 64 || pin != strings.ToLower(pin) {
+		return errors.New("browser-runtime image must be pinned by sha256 digest")
+	}
+	if _, err := hex.DecodeString(pin); err != nil {
 		return errors.New("browser-runtime image must be pinned by sha256 digest")
 	}
 	return nil
