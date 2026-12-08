@@ -712,6 +712,12 @@ func runWhatsAppDown(cmd *cobra.Command, args []string) error {
 // unreachable registry) fails fast with a bounded, descriptive error instead of
 // hanging the caller (aceteam-ai/citadel-cli#436 Landmine 2).
 func bridgeComposeUp(ctx context.Context, project, composePath, envPath string) error {
+	// aceteam-ai/citadel-cli#2067: refuse the up when the workspace cannot be
+	// resolved; the bridge stack must never interpolate a compose
+	// ${CITADEL_WORKSPACE:-...} home default.
+	if err := requireWorkspaceForComposeUp(); err != nil {
+		return fmt.Errorf("docker compose up refused: %w", err)
+	}
 	// Scope to the bridge service. `db` still comes up: the compose declares
 	// `depends_on: db: {condition: service_healthy}`, so compose starts and waits
 	// on it. Naming the service keeps this invocation from ever acting on the
@@ -738,6 +744,12 @@ func bridgeComposeUp(ctx context.Context, project, composePath, envPath string) 
 // session -- is preserved (no re-QR). See forceRecreateBridgeStack for the cascade
 // reason `--no-deps` guards against.
 func bridgeComposeForceRecreateUp(ctx context.Context, project, composePath, envPath string) error {
+	// aceteam-ai/citadel-cli#2067: refuse the force-recreate up when the
+	// workspace cannot be resolved; it must never interpolate a compose
+	// ${CITADEL_WORKSPACE:-...} home default.
+	if err := requireWorkspaceForComposeUp(); err != nil {
+		return fmt.Errorf("docker compose up --force-recreate refused: %w", err)
+	}
 	out, err := runBridgeCompose(ctx, bridgeComposeArgs(project, composePath, envPath,
 		"up", "-d", "--no-deps", "--force-recreate", whatsapp.BridgeService)...)
 	if err != nil {
@@ -786,7 +798,8 @@ func bridgeComposeArgs(project, composePath, envPath string, rest ...string) []s
 	return append(args, rest...)
 }
 
-// bridgeComposeEnv is the environment for bridge compose subprocesses. It does
+// bridgeComposeEnv is the environment for bridge compose subprocesses that
+// MUTATE the stack (`up`, `up --force-recreate`, `pull`, `down`). It does
 // NOT reuse cmd/service.go's composeEnv: that one also injects the citadel-owned
 // host-port vars the embedded inference composes guard with `:?`, none of which
 // the bridge compose declares. It still exports the resolved CITADEL_WORKSPACE
@@ -799,9 +812,29 @@ func bridgeComposeArgs(project, composePath, envPath string, rest ...string) []s
 // compose computes orphans from the services of the LOADED file -- so naming the
 // `bridge` service on the command line does not suppress it. Never pass
 // `--remove-orphans` here: in this shared project it would delete those modules.
+//
+// The workspace is resolved with resolveWorkspaceDir (which creates the
+// directory when missing): these are the mutation paths, and the
+// bridgeComposeUp/bridgeComposeForceRecreateUp guards (aceteam-ai/citadel-cli
+// #2067) already refuse an unresolvable workspace before compose runs. The
+// read-only `ps` probes use bridgeComposeProbeEnv instead.
 func bridgeComposeEnv() []string {
 	env := append(os.Environ(), "COMPOSE_IGNORE_ORPHANS=true")
 	if ws := resolveWorkspaceDir(); ws != "" {
+		env = append(env, "CITADEL_WORKSPACE="+ws)
+	}
+	return env
+}
+
+// bridgeComposeProbeEnv is the environment for READ-ONLY bridge compose probes
+// (the `compose ps` container checks in bridgeContainerIDScoped). Identical to
+// bridgeComposeEnv except the workspace is resolved with workspaceDirPathAbs,
+// which creates nothing and warns on nothing: a health probe must not
+// materialize the workspace directory as a side effect
+// (aceteam-ai/citadel-cli#2067).
+func bridgeComposeProbeEnv() []string {
+	env := append(os.Environ(), "COMPOSE_IGNORE_ORPHANS=true")
+	if ws := workspaceDirPathAbs(); ws != "" {
 		env = append(env, "CITADEL_WORKSPACE="+ws)
 	}
 	return env
@@ -841,7 +874,7 @@ func bridgeContainerRunning(ctx context.Context, project string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	id, err := bridgeContainerID(ctx, project)
-	if err != nil || id == "" {
+	if err != nil || id == "" || !validContainerID(id) {
 		return false
 	}
 	return containerRunningCtx(ctx, id)
@@ -859,24 +892,57 @@ func bridgeContainerID(ctx context.Context, project string) (string, error) {
 // stopped containers (`ps -a`), which the integration monitor needs to tell a
 // crashed (exited) bridge from one whose container was removed by a down.
 func bridgeContainerIDScoped(ctx context.Context, project string, includeStopped bool) (string, error) {
+	ids, err := bridgeContainerIDs(ctx, project, includeStopped)
+	if err != nil || len(ids) == 0 {
+		return "", err
+	}
+	// Callers that need only "is the bridge up" see running containers alone
+	// (no -a), where the first line is the single bridge replica.
+	return ids[0], nil
+}
+
+// bridgeContainerIDs lists every container id compose reports for the bridge
+// service. With includeStopped (`ps -a`) it includes exited and created
+// containers, so a leftover one-off container can sit beside the real bridge;
+// callers that read that list must pick among them (see chooseBridgeContainer).
+func bridgeContainerIDs(ctx context.Context, project string, includeStopped bool) ([]string, error) {
 	args := []string{"-p", project, "ps"}
 	if includeStopped {
 		args = append(args, "-a")
 	}
 	args = append(args, "-q", whatsapp.BridgeService)
 	cmd := catalog.SelectContainerRuntime().ComposeCommandContext(ctx, args...)
-	cmd.Env = bridgeComposeEnv()
+	// Read-only probe: side-effect-free workspace resolution (#2067).
+	cmd.Env = bridgeComposeProbeEnv()
 	out, err := cmd.Output()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	// There is a single bridge replica; take the first non-empty line.
+	var ids []string
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if id := strings.TrimSpace(line); id != "" {
-			return id, nil
+			ids = append(ids, id)
 		}
 	}
-	return "", nil
+	return ids, nil
+}
+
+// validContainerID reports whether id has the form the container engine prints
+// for a container id: lowercase hex, 12 to 64 characters. It is the guard
+// before an id from `compose ps` becomes an argument to `inspect`: an id that
+// starts with a dash would be read as a flag, and anything that is not hex is
+// not an id the engine produced.
+func validContainerID(id string) bool {
+	if len(id) < 12 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // bridgeImageIDForNode reports the docker image ID (sha256:...) the bridge
@@ -896,13 +962,18 @@ func bridgeImageIDForNode() string {
 	if err != nil {
 		return ""
 	}
+	return bridgeImageIDForProject(whatsapp.ProjectName(servicesDir))
+}
+
+// bridgeImageIDForProject is bridgeImageIDForNode for a known compose project.
+func bridgeImageIDForProject(project string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	id, err := bridgeContainerID(ctx, whatsapp.ProjectName(servicesDir))
-	if err != nil || id == "" {
+	id, err := bridgeContainerID(ctx, project)
+	if err != nil || id == "" || !validContainerID(id) {
 		return ""
 	}
-	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format", "{{.Image}}", id).Output()
+	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, inspectArgs("{{.Image}}", id)...).Output()
 	if err != nil {
 		return ""
 	}
@@ -931,11 +1002,18 @@ func containerRunning(nameOrID string) bool {
 func containerRunningCtx(ctx context.Context, nameOrID string) bool {
 	ctx, cancel := context.WithTimeout(ctx, containerInspectTimeout)
 	defer cancel()
-	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format", "{{.State.Status}}", nameOrID).Output()
+	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, inspectArgs("{{.State.Status}}", nameOrID)...).Output()
 	if err != nil {
 		return false
 	}
 	return strings.TrimSpace(string(out)) == "running"
+}
+
+// inspectArgs builds the `inspect` argv for one container. The `--` ends option
+// parsing so the id is always read as an operand, even if a caller's guard is
+// ever loosened.
+func inspectArgs(format, nameOrID string) []string {
+	return []string{"inspect", "--format", format, "--", nameOrID}
 }
 
 // containerInspectTimeout bounds the `container inspect` probe. It is a variable

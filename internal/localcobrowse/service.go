@@ -254,6 +254,11 @@ type session struct {
 	lastCommit string
 	// result is the last commit's outcome, shown on the card and in status.
 	result *CommitResult
+	// driverMu serializes a driver handover: the check that the user is not
+	// driving and the resume itself, against the user taking control. Without
+	// it a resume can take the browser back from the user, whose handover
+	// lands between the two. Lock order: driverMu, then Service.mu.
+	driverMu sync.Mutex
 	// wmu serializes every write in the session, from the checks through the
 	// probe, budgets, audit, dispatch and settle, and the human's approve
 	// (which runs the approved action). Lock order: wmu, then Service.mu.
@@ -526,17 +531,27 @@ func (s *Service) start(ctx context.Context, startURL, goal, profile string) (St
 	s.mu.Unlock()
 	s.stopReaped(reaped)
 
+	// The start URL is a page load, so it obeys the same hourly budget as a
+	// navigate: a start/stop loop must not load pages without limit. The slot
+	// is reserved before the browser launches so two starts cannot both pass
+	// the check at the cap (#1583, #2370).
+	releaseNav := func() {}
+	if startURL != "about:blank" {
+		var err error
+		releaseNav, err = s.reservePageLoad()
+		if err != nil {
+			return StartResult{}, err
+		}
+	}
 	st, err := s.cfg.Browser.StartSession(startURL)
 	if err != nil {
+		releaseNav()
 		return StartResult{}, err
 	}
 	now := s.cfg.Now()
 	s.mu.Lock()
 	ss := &session{id: st.ID, goal: goal, startedAt: now, lastActive: now,
 		grants: map[string]*grantState{}, deniedFP: map[string]bool{}}
-	if startURL != "about:blank" {
-		s.navs = append(s.navs, now)
-	}
 	s.sessions[st.ID] = ss
 	s.notifyLocked()
 	s.mu.Unlock()
@@ -842,6 +857,33 @@ func (s *Service) spendBudget(navigation bool) (refund func(), err error) {
 	}, nil
 }
 
+// reservePageLoad takes one page-load slot from the owner-wide hourly budget
+// under the lock, before an action is dispatched. It returns a release that
+// gives the slot back when the action did not load a page. A click classified
+// as a fill can still navigate through page script, and sessions share the
+// budget, so the check and the count are one step made before dispatch rather
+// than after the load (#2370).
+func (s *Service) reservePageLoad() (release func(), err error) {
+	now := s.cfg.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.navs = pruneBefore(s.navs, now.Add(-time.Hour))
+	if len(s.navs) >= s.cfg.NavigationsPerHour {
+		return nil, fmt.Errorf("%w: at most %d page loads per hour", ErrRateLimited, s.cfg.NavigationsPerHour)
+	}
+	s.navs = append(s.navs, now)
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for i := len(s.navs) - 1; i >= 0; i-- {
+			if s.navs[i].Equal(now) {
+				s.navs = append(s.navs[:i], s.navs[i+1:]...)
+				return
+			}
+		}
+	}, nil
+}
+
 func pruneBefore(ts []time.Time, cutoff time.Time) []time.Time {
 	i := 0
 	for i < len(ts) && ts[i].Before(cutoff) {
@@ -1000,14 +1042,27 @@ func (s *Service) enforceLanding(ctx context.Context, id string, ss *session, re
 	return nil
 }
 
-// finishAfter settles a dispatched write, counts a page load toward the budget
-// and checks where the browser landed.
+// finishAfter settles a dispatched write that did not reserve a page-load slot
+// before dispatch (a human-approved action) and counts a page load toward the
+// budget and checks where the browser landed.
 func (s *Service) finishAfter(ctx context.Context, id string, ss *session, before string, navigation bool, beforeDoc ...string) (ActionResult, error) {
 	res := s.settle(ctx, id, before, beforeDoc...)
 	if res.Navigated || navigation {
 		s.mu.Lock()
 		s.navs = append(pruneBefore(s.navs, s.cfg.Now().Add(-time.Hour)), s.cfg.Now())
 		s.mu.Unlock()
+	}
+	return res, s.enforceLanding(ctx, id, ss, res)
+}
+
+// finishReserved settles a dispatched write that reserved a page-load slot
+// before dispatch. The reservation stays when a page loaded (or the action was
+// classified as a navigation) and is given back when it did not, so a fill that
+// stayed on the page costs no page load (#2370).
+func (s *Service) finishReserved(ctx context.Context, id string, ss *session, before string, navigation bool, release func(), beforeDoc ...string) (ActionResult, error) {
+	res := s.settle(ctx, id, before, beforeDoc...)
+	if !navigation && !res.Navigated {
+		release()
 	}
 	return res, s.enforceLanding(ctx, id, ss, res)
 }
@@ -1234,12 +1289,21 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 		}
 		fp0, class0 = fingerprint(a, t), dec.Class
 	}
+	// Any input can load a page through page script, even when the target is
+	// classified as a fill, so a page-load slot is reserved under the lock
+	// before dispatch. It is released below if nothing navigated (#2370).
+	releaseNav, err := s.reservePageLoad()
+	if err != nil {
+		return ActionResult{}, err
+	}
 	refund, err := s.spendBudget(false)
 	if err != nil {
+		releaseNav()
 		return ActionResult{}, err
 	}
 	if err := s.beforeAction(ev); err != nil {
 		refund()
+		releaseNav()
 		return ActionResult{}, err
 	}
 	if classify {
@@ -1247,9 +1311,11 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 		// the target is exactly what was classified.
 		t2, err := s.probe(id, a)
 		if errors.Is(err, ErrHumanDriving) || errors.Is(err, platform.ErrTargetChanged) {
+			releaseNav()
 			return ActionResult{}, err
 		}
 		if err != nil || fingerprint(a, t2) != fp0 || Classify(a.Kind, a.Key, t2).Class != class0 {
+			releaseNav()
 			return ActionResult{}, ErrPageChanged
 		}
 	}
@@ -1271,11 +1337,15 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 					}
 				}
 			}
+			if !navigation && !res.Navigated {
+				releaseNav()
+			}
 			return res, derr
 		}
+		releaseNav()
 		return ActionResult{}, derr
 	}
-	return s.finishAfter(ctx, id, ss, before, navigation)
+	return s.finishReserved(ctx, id, ss, before, navigation, releaseNav)
 }
 
 // authorizeCommit records a commit for the user and returns the refusal the
@@ -1662,13 +1732,19 @@ var ErrOnlyUserHandsBack = errors.New("only_user_hands_back: the user has contro
 func (s *Service) Resume(ctx context.Context, id string) (SessionView, error) {
 	ev := Event{SessionID: id, Action: "resume", Class: "L"}
 	v, err := func() (SessionView, error) {
-		if _, err := s.lookup(id); err != nil {
+		ss, err := s.lookup(id)
+		if err != nil {
 			return SessionView{}, err
 		}
+		// The check and the resume are one step under the session's driver lock,
+		// so a resume cannot take the browser back from a user whose control
+		// landed in between (citadel-cli#1583).
+		ss.driverMu.Lock()
+		defer ss.driverMu.Unlock()
 		if s.humanDriving(id) {
 			return SessionView{}, ErrOnlyUserHandsBack
 		}
-		return s.setDriver(id, false, "")
+		return s.setDriverLocked(ss, id, false, "")
 	}()
 	s.finish(ev, err)
 	return v, err
@@ -1683,6 +1759,15 @@ func (s *Service) setDriverFor(id string, human bool, reason string, humanSafety
 	if err != nil {
 		return SessionView{}, err
 	}
+	// Serialized against a resume, so the two handovers cannot interleave.
+	ss.driverMu.Lock()
+	defer ss.driverMu.Unlock()
+	return s.setDriverLocked(ss, id, human, reason)
+}
+
+// setDriverLocked runs the handover. The caller holds ss.driverMu.
+func (s *Service) setDriverLocked(ss *session, id string, human bool, reason string) (SessionView, error) {
+	var err error
 	if s.isLocked(ss) {
 		return SessionView{}, ErrSessionLocked
 	}
@@ -2176,7 +2261,7 @@ func (s *Service) ApproveCommit(ctx context.Context, id, commitID string) error 
 	// Dispatch alone does not prove it (covered, outside the viewport,
 	// swallowed by the page); decide before the W record is written so both
 	// records agree.
-	unseen := derr == nil && (a.Kind == "click" || (a.Kind == "key" && isEnter(a.Key))) && t.Href != "" &&
+	unseen := derr == nil && (a.Kind == "click" || (a.Kind == "key" && (isEnter(a.Key) || isSpace(a.Key)))) && t.Href != "" &&
 		!settled.Navigated && !(beforeTargetsOK && s.hasNewTarget(id, beforeTargets))
 	if unseen {
 		ev.Outcome = "unconfirmed"

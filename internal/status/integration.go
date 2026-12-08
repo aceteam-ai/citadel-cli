@@ -122,8 +122,8 @@ const (
 	// recorded desired_status: stopped, or an explicit down that removed the
 	// container). Self-heal leaves it down.
 	IntegrationRuntimeStopped
-	// IntegrationRuntimeCrashed means the container exited with no operator
-	// stop recorded. Self-heal restarts it within the cap.
+	// IntegrationRuntimeCrashed means the container exited, or never got past
+	// created, with no operator stop recorded. Self-heal restarts it within the cap.
 	IntegrationRuntimeCrashed
 )
 

@@ -370,6 +370,13 @@ const workSessionMode = nodesession.Worker
 
 func runWork(cmd *cobra.Command, args []string) {
 	ownServerCommand = "work"
+	// #2067: publish the --workspace flag into the process environment before
+	// anything else can read it. The status collector's compose workspace
+	// injection and the llamacpp model-swap restart read CITADEL_WORKSPACE
+	// from the env, never this flag; without the export a node started with
+	// --workspace would pass a different (and possibly relative) workspace to
+	// those compose paths.
+	exportWorkspaceEnv()
 	if storageProfileActive() {
 		if err := runStorageWork(cmd); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -913,6 +920,16 @@ func runWork(cmd *cobra.Command, args []string) {
 		Debug("config file not found or empty")
 	}
 
+	// Resolve the consumer group ONCE, before either job source is built, so
+	// the group the sources consume as and the group reported in worker
+	// identity/heartbeat cannot drift (issue #1591). Without --group both
+	// sources default to the shared "citadel-workers" group, which is the
+	// contract the platform's job-result assignment keys on; per-node groups
+	// are intentionally not used because the sources are constructed before a
+	// late resolution could be applied.
+	workGroup = resolveWorkConsumerGroup(workGroup)
+	Debug("consumer group: %s", workGroup)
+
 	// Check for API mode: device_api_token takes precedence (unless forced to direct Redis)
 	var source worker.JobSource
 	var streamFactory func(job *worker.Job) worker.StreamWriter
@@ -1446,9 +1463,6 @@ func runWork(cmd *cobra.Command, args []string) {
 	meshHealer := startMeshHealer(ctx, deviceConfig, workerState, useAPIMode, workerLockHeld)
 	defer meshHealer.Stop()
 
-	// Default consumer group to node identity when --group is not explicitly set.
-	workGroup = resolveConsumerGroup(workGroup, headscaleNodeID, nodeName)
-	Debug("consumer group: %s", workGroup)
 	// Set node identity on the stream event publisher for operator attribution.
 	// Note: We keep using nodeName (hostname) here rather than the Headscale
 	// numeric ID, because the usage/earnings pipeline may key on hostname.
@@ -1583,16 +1597,18 @@ func runWork(cmd *cobra.Command, args []string) {
 		if deviceConfig != nil {
 			stateOrgID = deviceConfig.OrgID
 		}
+		// Report the group the source actually consumes as, not a separately
+		// resolved value, so identity/heartbeat can never diverge from it
+		// (issue #1591).
 		consumerGroup := workGroup
-		if consumerGroup == "" {
-			consumerGroup = "citadel-workers"
-		}
 		var queues []string
 		switch src := source.(type) {
 		case *worker.APISource:
 			queues = src.QueueNames()
+			consumerGroup = src.ConsumerGroup()
 		case *worker.RedisSource:
 			queues = src.QueueNames()
+			consumerGroup = src.ConsumerGroup()
 		}
 		workerState.SetIdentity(workerID, source.Name(), consumerGroup, headscaleNodeID, stateOrgID)
 		workerState.SetQueues(queues)
@@ -3764,6 +3780,40 @@ func workspaceDirPath() string {
 	return dir
 }
 
+// exportWorkspaceEnv writes the resolved --workspace flag into the process
+// environment as an absolute CITADEL_WORKSPACE (aceteam-ai/citadel-cli#2067).
+// Env readers downstream (internal/status composeWorkspaceEnv, internal/jobs
+// llamacpp model swap) see exactly the workspace this worker resolves; with no
+// flag the operator's ambient CITADEL_WORKSPACE is left untouched, matching
+// workspaceDirPath's precedence.
+func exportWorkspaceEnv() {
+	if workWorkspaceDir == "" {
+		return
+	}
+	dir := workWorkspaceDir
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	_ = os.Setenv("CITADEL_WORKSPACE", dir)
+}
+
+// workspaceDirPathAbs is workspaceDirPath resolved to an absolute path with NO
+// filesystem effects: no MkdirAll, no stderr warning (aceteam-ai/citadel-cli
+// #2067). Read-only health probes (compose `ps`, container state checks) must
+// use this: materializing the workspace directory from a probe is a side
+// effect, and the resolution-failure warning is noise on a read-only path.
+func workspaceDirPathAbs() string {
+	dir := workspaceDirPath()
+	if dir == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir
+	}
+	return abs
+}
+
 // newAutoStopReconciler builds the config-gated auto-stop-when-idle reconciler
 // (citadel #416), or returns nil when the operator has not opted in
 // (SERVICE_AUTO_STOP_WHEN_IDLE unset/false) so the feature adds zero cost by
@@ -3890,8 +3940,6 @@ func resolveAllowReadOutsideWorkspace() bool {
 	return v == "true" || v == "1"
 }
 
-// resolveConsumerGroup returns the consumer group name to use.
-// Priority: explicit flag > Headscale node ID > hostname > fallback "citadel-workers".
 // nodeIsServingModels reports whether this node is currently running a managed
 // serving engine (vllm / ollama / llamacpp / bonsai), including a natively run
 // ollama. It drives the non-GPU inference-queue subscription (citadel-cli#606):
@@ -4161,17 +4209,21 @@ func cacheGCReportFrom(stats jobs.CacheGCStats) *status.CacheGCReport {
 	}
 }
 
-func resolveConsumerGroup(explicit, headscaleNodeID, hostname string) string {
+// defaultWorkConsumerGroup is the consumer group both job sources consume as
+// when --group is not given. The platform's job-result assignment keys on this
+// shared name, so the worker identity/heartbeat must report the same group.
+const defaultWorkConsumerGroup = "citadel-workers"
+
+// resolveWorkConsumerGroup returns the consumer group passed to every job
+// source and reported in the worker identity. Priority: explicit --group >
+// shared default. It deliberately has no per-node fallback (issue #1591): the
+// sources are built before a late resolution could run, so a per-node group
+// would only make the reported group disagree with the one actually consumed.
+func resolveWorkConsumerGroup(explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
-	if headscaleNodeID != "" {
-		return fmt.Sprintf("citadel-node-%s", headscaleNodeID)
-	}
-	if hostname != "" {
-		return fmt.Sprintf("citadel-%s", hostname)
-	}
-	return "citadel-workers"
+	return defaultWorkConsumerGroup
 }
 
 // DeviceConfig holds device authentication configuration from the global config file.
@@ -4532,7 +4584,7 @@ func init() {
 
 	// Queue flags
 	workCmd.Flags().StringVar(&workQueue, "queue", "", "Queue/stream name to consume from (default: jobs:v1:cpu-general)")
-	workCmd.Flags().StringVar(&workGroup, "group", "", "Consumer group name (default: citadel-node-<id> or citadel-<hostname>)")
+	workCmd.Flags().StringVar(&workGroup, "group", "", "Consumer group name (default: citadel-workers)")
 	workCmd.Flags().IntVar(&workPollMs, "poll-ms", 5000, "Block timeout in milliseconds")
 	workCmd.Flags().IntVar(&workMaxRetries, "max-retries", 3, "Maximum retry attempts before DLQ")
 

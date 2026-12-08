@@ -320,7 +320,7 @@ func (r *runner) run(ctx context.Context) (*Result, error) {
 	if r.t.CurrentHead != "" && r.t.CurrentHead != r.t.Base {
 		return r.finalize(OutcomeStaleBase)
 	}
-	sess, err := r.d.Gateway.Open(ctx, GatewayRequest{RunID: r.runID, CredentialRef: r.p.CredentialRef, Model: r.p.Model})
+	sess, err := r.d.Gateway.Open(ctx, GatewayRequest{RunID: r.runID, CredentialRef: r.p.CredentialRef, Model: r.p.Model, Wire: r.entry.Wire})
 	if err != nil {
 		if errors.Is(err, ErrCredentialUnavailable) || errors.Is(err, ErrCredentialRejected) {
 			return r.finalize(OutcomeCredential)

@@ -160,7 +160,7 @@ type bridgeContainerObservation struct {
 //     one `citadel module stop` writes and the boot paths honor via
 //     serviceStartDisabled), or an explicit down, which removes the container;
 //   - a crash is an exited or dead container with no such marker, whatever its
-//     exit code;
+//     exit code, or a container still in created (a start that failed);
 //   - a runtime-check error is unknown, never a stop.
 //
 // The check is bounded by the caller's ctx, so shutdown does not wait on it.
@@ -180,7 +180,17 @@ func bridgeRuntimeState(ctx context.Context, project, servicesDir string) status
 		return status.IntegrationRuntimeRunning
 	case "exited", "dead":
 		return status.IntegrationRuntimeCrashed
-	case "created", "paused":
+	case "created":
+		// A container that was created but never started, with no operator
+		// marker (checked above), is a start that failed: `compose up` leaves
+		// this state when the bind fails, for example on a port conflict.
+		// Nothing but self-heal will start it, so it counts as a crash. The
+		// monitor's restart cap bounds the retries, and `compose restart` on a
+		// created container starts it. A deliberate stop writes the marker or
+		// removes the container, so it never reaches this state.
+		return status.IntegrationRuntimeCrashed
+	case "paused":
+		// Only an operator pauses a container, and restart cannot fix it.
 		return status.IntegrationRuntimeStopped
 	default:
 		return status.IntegrationRuntimeUnknown
@@ -203,21 +213,70 @@ func bridgeStoppedByOperator(servicesDir string) bool {
 	return false
 }
 
+// bridgeCandidate is one container compose lists for the bridge service.
+type bridgeCandidate struct {
+	State string
+	// OneOff is true for a container created by `compose run`, which carries the
+	// service label but is not the bridge replica.
+	OneOff bool
+}
+
+// chooseBridgeContainer picks the container that stands for the bridge among
+// those compose lists. A leftover exited one-off container must not make a
+// healthy bridge read as crashed, so one-off containers are ignored; among the
+// rest a running (or restarting) container wins, else the first one.
+func chooseBridgeContainer(cands []bridgeCandidate) bridgeContainerObservation {
+	var first *bridgeCandidate
+	for i := range cands {
+		c := &cands[i]
+		if c.OneOff {
+			continue
+		}
+		if c.State == "running" || c.State == "restarting" {
+			return bridgeContainerObservation{Exists: true, State: c.State}
+		}
+		if first == nil {
+			first = c
+		}
+	}
+	if first == nil {
+		return bridgeContainerObservation{}
+	}
+	return bridgeContainerObservation{Exists: true, State: first.State}
+}
+
+// maxInspectedBridgeContainers bounds how many listed containers one
+// observation inspects.
+const maxInspectedBridgeContainers = 8
+
 // observeBridgeContainerState asks the container runtime for the bridge
-// container, including a stopped one, and its state.
+// container, including a stopped one, and its state. With several containers
+// it inspects each and chooses by chooseBridgeContainer.
 func observeBridgeContainerState(ctx context.Context, project string) (bridgeContainerObservation, error) {
-	id, err := bridgeContainerIDScoped(ctx, project, true)
+	ids, err := bridgeContainerIDs(ctx, project, true)
 	if err != nil {
 		return bridgeContainerObservation{}, err
 	}
-	if id == "" {
-		return bridgeContainerObservation{}, nil
+	// A bridge has one replica; more than a few listed containers is not a shape
+	// to read a state from, and choosing among a truncated list could misreport
+	// a running bridge as crashed. Report unknown instead of inspecting them all.
+	if len(ids) > maxInspectedBridgeContainers {
+		return bridgeContainerObservation{}, fmt.Errorf("container runtime listed %d bridge containers, more than the %d inspected", len(ids), maxInspectedBridgeContainers)
 	}
-	out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format", "{{.State.Status}}", id).Output()
-	if err != nil {
-		return bridgeContainerObservation{}, err
+	cands := make([]bridgeCandidate, 0, len(ids))
+	for _, id := range ids {
+		if !validContainerID(id) {
+			return bridgeContainerObservation{}, fmt.Errorf("container runtime returned an unexpected container id")
+		}
+		out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, inspectArgs(
+			"{{.State.Status}}|{{index .Config.Labels \"com.docker.compose.oneoff\"}}", id)...).Output()
+		if err != nil {
+			return bridgeContainerObservation{}, err
+		}
+		state, oneOff, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
+		cands = append(cands, bridgeCandidate{State: state, OneOff: strings.EqualFold(strings.TrimSpace(oneOff), "true")})
 	}
-	return bridgeContainerObservation{Exists: true, State: strings.TrimSpace(string(out))}, nil
+	return chooseBridgeContainer(cands), nil
 }
 
 // whatsappAccountRef returns the opaque tenant id persisted by provisioning. It

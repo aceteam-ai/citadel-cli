@@ -1735,6 +1735,14 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				// v2.57.0 (#426). composeEnvForService additionally supplies the
 				// #1023 CITADEL_<SVC>_BIND entry so a `bind: all` engine started
 				// from the TUI is not silently reverted to loopback.
+				// aceteam-ai/citadel-cli#2067: refuse the up itself when the workspace
+				// cannot be resolved; the compose run must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot start %s: %w", name, err)
+				}
 				ccCmd := composeCommandFor(rt, composeArgs...)
 				ccCmd.Env = composeEnvForService(name)
 				// GPU admission and the post-start placement check, as on
@@ -1839,6 +1847,14 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 				// being silently reverted to loopback.
 				if w := serviceBindExposureWarning(service, configDir); w != "" {
 					clilog.Writef("warning", "%s", w)
+				}
+				// aceteam-ai/citadel-cli#2067: refuse the force-recreate up itself when
+				// the workspace cannot be resolved; it must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot restart %s: %w", name, err)
 				}
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")
 				cmd := composeCommandFor(rt, restartArgs...)
@@ -2749,15 +2765,21 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// repo-id SERVICE_STARTs through the same store `citadel work` opens, so a
 	// catalog llamacpp deploy resolves the same file here as there. The store
 	// is opened per worker run, after the worker lock above and before the node
-	// job handlers are built, and dropped again before the lock is released.
-	// That lock is the same worklock `citadel work` takes, so the two processes
-	// never hold writable stores on the file at once; the monitor-only branch
-	// returned above, so it never opens the store.
+	// job handlers are built. That lock is the same worklock `citadel work`
+	// takes, so the two processes never hold writable stores on the file at
+	// once; the monitor-only branch returned above, so it never opens it.
 	jobs.InitCacheIndexStore(filepath.Join(network.GetNodeConfigDir(), cacheindex.FileName),
 		func(format string, args ...any) { activity("info", fmt.Sprintf(format, args...)) })
-	defer jobs.ResetCacheIndexStore()
-	// Defers run in reverse order: the reset above drops the store before
-	// ccWorkerLock.Release, which was deferred earlier in this function.
+	// Drop the store in the auto-updater's afterCancel hook, which
+	// runWorkerWithAutoUpdater runs BEFORE it releases the worker lock (that
+	// release is deferred first, and the hook fires in the later deferred
+	// closure). A plain deferred reset in this function would instead run only
+	// after runWorkerWithAutoUpdater returned -- i.e. after the lock was already
+	// released -- letting another worker open and write the file while this
+	// process still held a stale in-memory snapshot.
+	//
+	// The source-order test cannot catch that mistake; the lifecycle test
+	// pins that afterCancel runs while the lock is still held.
 	handlers, _ := buildNodeJobHandlers(nodeJobOpts)
 	startNodeLaneBindSocket(ctx, nodeJobOpts)
 
@@ -2829,6 +2851,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 			refresh: func() {
 				ccAutoUpdateReport.Store(buildAutoUpdateSnapshot(autoUpdatePolicyInputs{}, "periodic", update.InspectSelfUpdateCapability()))
 			},
+			// Runs before runWorkerWithAutoUpdater releases ccWorkerLock; see
+			// the cache-index comment above buildNodeJobHandlers.
+			afterCancel: jobs.ResetCacheIndexStore,
 		})
 }
 

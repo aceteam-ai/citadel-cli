@@ -44,7 +44,10 @@ func TestCPUComposeReconcileTracksBothDirectionsAndStamp(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, selected := range []string{cpu, string(gpu), cpu} {
-					changed, err := ReconcileCPUComposeOnDisk(path, name, selected, override)
+					// The logger is part of the caller contract (#1545); this
+					// file-only fixture exercises the tolerated nil (no line
+					// recorded).
+					changed, err := ReconcileCPUComposeOnDisk(path, name, selected, override, nil)
 					if err != nil || !changed {
 						t.Fatalf("transition: %v %v", changed, err)
 					}
@@ -75,7 +78,7 @@ func TestCPUComposeReconcileTracksBothDirectionsAndStamp(t *testing.T) {
 					if err := os.Chtimes(path, fixedTime, fixedTime); err != nil {
 						t.Fatal(err)
 					}
-					changed, err = ReconcileCPUComposeOnDisk(path, name, selected, override)
+					changed, err = ReconcileCPUComposeOnDisk(path, name, selected, override, nil)
 					if err != nil || changed {
 						t.Fatalf("repeat rewrote: %v %v", changed, err)
 					}
@@ -101,7 +104,7 @@ func TestCPUComposeReconcilePreservesEditsAndForeignNamespaces(t *testing.T) {
 		if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
 			t.Fatal(err)
 		}
-		changed, err := ReconcileCPUComposeOnDisk(path, "ollama", cpu, dir)
+		changed, err := ReconcileCPUComposeOnDisk(path, "ollama", cpu, dir, nil)
 		if err != nil || changed {
 			t.Fatalf("edited/foreign file changed: %v %v", changed, err)
 		}
@@ -119,7 +122,7 @@ func TestCPUComposeReconcilePreservesEditsAndForeignNamespaces(t *testing.T) {
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReconcileCPUComposeOnDisk(path, "ollama", cpu, ""); err == nil {
+	if _, err := ReconcileCPUComposeOnDisk(path, "ollama", cpu, "", nil); err == nil {
 		t.Fatal("symlink accepted")
 	}
 	got, _ := os.ReadFile(target)
