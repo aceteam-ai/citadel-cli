@@ -282,8 +282,10 @@ func TestAgentNodeInfoNoPendingUpdate(t *testing.T) {
 }
 
 // TestAgentWorkerRestartServiceManaged verifies that when the process is
-// service-managed (systemd sets INVOCATION_ID), a remote restart schedules a
-// non-zero process exit and returns a restarting acknowledgement (issue #548).
+// service-managed (systemd sets INVOCATION_ID), a remote restart asks the
+// service manager for an EXPLICIT unit restart (issue #1557) instead of
+// exiting non-zero. A non-zero exit is an auto-restart to systemd, so repeated
+// intentional restarts would climb the RestartSteps backoff to the 300s cap.
 func TestAgentWorkerRestartServiceManaged(t *testing.T) {
 	root := t.TempDir()
 	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
@@ -301,11 +303,14 @@ func TestAgentWorkerRestartServiceManaged(t *testing.T) {
 		t.Fatal("fixture did not establish failed outbound platform calls")
 	}
 	t.Setenv("INVOCATION_ID", "test-unit-123")
-	exited := make(chan int, 1)
-	origExit, origDelay := processExiter, serviceRestartDelay
+	restarted, exited := make(chan struct{}, 1), make(chan int, 1)
+	origRestart, origExit, origDelay := restartManagedWorkerUnit, processExiter, serviceRestartDelay
+	restartManagedWorkerUnit = func() error { restarted <- struct{}{}; return nil }
 	processExiter = func(code int) { exited <- code }
 	serviceRestartDelay = 1 * time.Millisecond
-	defer func() { processExiter, serviceRestartDelay = origExit, origDelay }()
+	defer func() {
+		restartManagedWorkerUnit, processExiter, serviceRestartDelay = origRestart, origExit, origDelay
+	}()
 
 	res, err := buildAgentProviders(context.Background(), agentProviderDeps{state: state}).WorkerRestart()
 	if err != nil {
@@ -316,12 +321,46 @@ func TestAgentWorkerRestartServiceManaged(t *testing.T) {
 		t.Errorf("result = %+v, want ok=true restarting=true", m)
 	}
 	select {
+	case <-restarted:
+	case <-time.After(time.Second):
+		t.Fatal("explicit unit restart was never requested")
+	}
+	select {
+	case code := <-exited:
+		t.Fatalf("process exited with %d although the unit was restarted", code)
+	default:
+	}
+}
+
+// TestAgentWorkerRestartFallsBackToExit verifies the fallback for a managed
+// process whose unit cannot be restarted explicitly (no single verified unit,
+// missing permission): the historical non-zero exit still gets the process
+// relaunched, just at the cost of the backoff ladder (issue #1557).
+func TestAgentWorkerRestartFallsBackToExit(t *testing.T) {
+	t.Setenv("INVOCATION_ID", "test-unit-123")
+	exited := make(chan int, 1)
+	origRestart, origExit, origDelay := restartManagedWorkerUnit, processExiter, serviceRestartDelay
+	restartManagedWorkerUnit = func() error { return errors.New("synthetic unit restart unavailable") }
+	processExiter = func(code int) { exited <- code }
+	serviceRestartDelay = 1 * time.Millisecond
+	defer func() {
+		restartManagedWorkerUnit, processExiter, serviceRestartDelay = origRestart, origExit, origDelay
+	}()
+
+	res, err := agentWorkerRestart()
+	if err != nil {
+		t.Fatalf("agentWorkerRestart() error = %v", err)
+	}
+	if m := res.(map[string]any); m["ok"] != true || m["restarting"] != true {
+		t.Errorf("result = %+v, want ok=true restarting=true", res)
+	}
+	select {
 	case code := <-exited:
 		if code != 1 {
 			t.Errorf("exit code = %d, want 1", code)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("process exit was never scheduled")
+		t.Fatal("fallback process exit was never scheduled")
 	}
 }
 

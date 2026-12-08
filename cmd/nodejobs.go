@@ -272,7 +272,9 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 		StateDir: opts.PermissionsDir,
 		Managed:  managedByServiceManager,
 		Schedule: func() (func(), func(), error) {
-			return worker.PrepareWorkerRestart(func() { processExiter(1) })
+			// Intentional restart (issue #1557): attemptManagedUnitRestart prefers
+			// an explicit unit restart over exit-restarting.
+			return worker.PrepareWorkerRestart(attemptManagedUnitRestart)
 		},
 		Log: opts.HandlerLog,
 	}))

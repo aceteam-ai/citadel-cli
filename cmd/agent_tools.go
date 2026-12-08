@@ -10,11 +10,13 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -154,8 +156,65 @@ func buildAgentProviders(ctx context.Context, d agentProviderDeps) *status.Agent
 var processExiter = func(code int) { os.Exit(code) }
 
 // serviceRestartDelay is the grace window between returning the HTTP result and
-// exiting, so the restart acknowledgement flushes to the caller first.
+// restarting, so the acknowledgement flushes to the caller first.
 var serviceRestartDelay = 500 * time.Millisecond
+
+// restartManagedWorkerUnit asks the service manager for an EXPLICIT restart of
+// the unit that owns this process (issue #1557), and is swappable in tests.
+//
+// Exiting non-zero is what systemd counts as an auto-restart: every such exit
+// increments the unit's n_restarts, so an intentional restart climbs the
+// RestartSteps/RestartMaxDelaySec ladder that #444 installed for crash storms
+// exactly as a real crash does. After five of them a remote restart costs the
+// full 300s. An explicit restart request is a fresh start from systemd's point
+// of view, so it comes back in seconds while genuine crash loops keep the
+// backoff. Returns an error when no single verified unit can be restarted (an
+// unmanaged process, ambiguous discovery, or missing permission), in which
+// case callers fall back to the historical exit-and-be-restarted behaviour.
+var restartManagedWorkerUnit = defaultRestartManagedWorkerUnit
+
+func defaultRestartManagedWorkerUnit() error {
+	if runtime.GOOS != "linux" {
+		return errors.New("explicit unit restart is only supported for systemd units")
+	}
+	target, found := resolveManagedServiceRestartTarget()
+	if !found {
+		if target.DiscoveryErr != nil {
+			return target.DiscoveryErr
+		}
+		return errors.New("no single verified managed unit runs this executable")
+	}
+	return target.Restart()
+}
+
+// exitForServiceRestart is the historical intentional-restart primitive: leave
+// non-zero so the service manager relaunches the process. Used only when an
+// explicit unit restart is unavailable.
+func exitForServiceRestart() { processExiter(1) }
+
+// attemptManagedUnitRestart is the shared intentional-restart primitive for
+// every in-process restart call site (remote worker-restart, WORKER_CONTROL
+// drain-then-restart). It requests an explicit unit restart so the unit's
+// n_restarts counter is reset instead of climbing the crash-loop backoff
+// (issue #1557), and keeps the historical non-zero exit as the fallback so a
+// node without a restartable unit is never left dead.
+func attemptManagedUnitRestart() {
+	if err := restartManagedWorkerUnit(); err != nil {
+		Log("worker: explicit unit restart unavailable (%v); exiting for service-manager restart", err)
+		exitForServiceRestart()
+		return
+	}
+	Log("worker: explicit unit restart requested; the service manager will relaunch the worker")
+}
+
+// scheduleWorkerRestart performs an intentional restart after the caller's
+// acknowledgement has had serviceRestartDelay to flush.
+func scheduleWorkerRestart() {
+	go func() {
+		time.Sleep(serviceRestartDelay)
+		attemptManagedUnitRestart()
+	}()
+}
 
 // managedByServiceManager reports whether THIS process was launched by a service
 // manager that will restart it after a non-zero exit. systemd sets INVOCATION_ID
@@ -173,11 +232,16 @@ func managedByServiceManager() bool {
 // /agent/worker-restart (issue #548). The prior implementation was a no-op that
 // only returned guidance, so a consumption-wedged headless node could only be
 // recovered by an operator with shell access. A safe in-place run-loop swap is
-// non-trivial (Runner.Run blocks and owns the source), so we instead do the
-// thing an operator's `systemctl restart` does: exit non-zero and let the
-// service manager restart the process clean -- clearing any leaked/wedged
-// handler goroutines. Gated on managedByServiceManager() so we never exit into a
-// dead node when nothing will bring us back.
+// non-trivial (Runner.Run blocks and owns the source), so we instead ask the
+// service manager to restart the process clean -- clearing any leaked/wedged
+// handler goroutines.
+//
+// Preferred mechanism is an explicit unit restart (issue #1557): a non-zero
+// exit is an auto-restart to systemd, so repeated intentional restarts would
+// otherwise climb the RestartSteps backoff up to the 300s cap. When the owning
+// unit cannot be resolved/restarted we keep the old exit path. Gated on
+// managedByServiceManager() so we never exit into a dead node when nothing will
+// bring us back.
 func agentWorkerRestart() (any, error) {
 	if !managedByServiceManager() {
 		return map[string]any{
@@ -185,15 +249,12 @@ func agentWorkerRestart() (any, error) {
 			"message": "remote worker restart requires the agent to run under a service manager (systemd) that will restart it; this process is not service-managed. Use /agent/resubscribe to recover a lost subscription, or restart the citadel service manually.",
 		}, nil
 	}
-	Log("agent: remote worker-restart requested; exiting for service-manager restart in %s", serviceRestartDelay)
-	go func() {
-		time.Sleep(serviceRestartDelay) // let the HTTP acknowledgement flush first
-		processExiter(1)
-	}()
+	Log("agent: remote worker-restart requested; restarting via the service manager in %s", serviceRestartDelay)
+	scheduleWorkerRestart()
 	return map[string]any{
 		"ok":         true,
 		"restarting": true,
-		"method":     "process-exit",
+		"method":     "service-manager",
 		"message":    "worker is restarting via the service manager; it will reconnect and resume consuming shortly",
 	}, nil
 }
