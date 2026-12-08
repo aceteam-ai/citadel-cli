@@ -59,12 +59,18 @@ type Client struct {
 	// surfaced here as repeated 400s with no visible error in the log file.
 	lastConsumeStatus int32
 
-	// rateLimitedSinceNano / rateLimitRetryAfterNano track an open platform 429
+	// rateLimitedSince / rateLimitRetryAfter track an open platform 429
 	// window (citadel-cli#1677): the first 429 of the streak and the latest
 	// server-requested wait. Any later 2xx clears both. Shared by every route on
 	// this client, which matches the platform's single per-node bucket.
-	rateLimitedSinceNano    int64
-	rateLimitRetryAfterNano int64
+	//
+	// The pair is advisory status, but readers (RateLimitWindow) must never see
+	// the first field updated and the second still stale while a concurrent
+	// success or limit response lands. One mutex covers the whole update/read
+	// instead of two independent atomics (citadel-cli#1690).
+	rateLimitMu         sync.Mutex
+	rateLimitedSince    time.Time
+	rateLimitRetryAfter time.Duration
 }
 
 // ClientConfig holds configuration for the API client.
@@ -150,21 +156,28 @@ func (c *Client) LastConsumeStatus() int {
 // streak arrived and the latest Retry-After. ok is false once any request has
 // succeeded since (or if none was ever limited).
 func (c *Client) RateLimitWindow() (since time.Time, retryAfter time.Duration, ok bool) {
-	n := atomic.LoadInt64(&c.rateLimitedSinceNano)
-	if n == 0 {
+	c.rateLimitMu.Lock()
+	defer c.rateLimitMu.Unlock()
+	if c.rateLimitedSince.IsZero() {
 		return time.Time{}, 0, false
 	}
-	return time.Unix(0, n), time.Duration(atomic.LoadInt64(&c.rateLimitRetryAfterNano)), true
+	return c.rateLimitedSince, c.rateLimitRetryAfter, true
 }
 
 func (c *Client) noteRateLimited(retryAfter time.Duration) {
-	atomic.CompareAndSwapInt64(&c.rateLimitedSinceNano, 0, time.Now().UnixNano())
-	atomic.StoreInt64(&c.rateLimitRetryAfterNano, int64(retryAfter))
+	c.rateLimitMu.Lock()
+	defer c.rateLimitMu.Unlock()
+	if c.rateLimitedSince.IsZero() {
+		c.rateLimitedSince = time.Now()
+	}
+	c.rateLimitRetryAfter = retryAfter
 }
 
 func (c *Client) clearRateLimited() {
-	atomic.StoreInt64(&c.rateLimitedSinceNano, 0)
-	atomic.StoreInt64(&c.rateLimitRetryAfterNano, 0)
+	c.rateLimitMu.Lock()
+	defer c.rateLimitMu.Unlock()
+	c.rateLimitedSince = time.Time{}
+	c.rateLimitRetryAfter = 0
 }
 
 // Ping verifies the API connection by making a simple request.
@@ -378,6 +391,11 @@ func (c *Client) doRequestWithClient(client *http.Client, ctx context.Context, m
 	diagnosticBody := respBody
 	if path == "/api/fabric/redis/jobs/consume" {
 		diagnosticBody = []byte("<job delivery body omitted>")
+	} else if resp.StatusCode == http.StatusTooManyRequests {
+		// A proxy 429 body can be arbitrarily large and its `error` text is
+		// quoted into the typed Message and the debug log. Bound both to the
+		// same limit as every other error body (citadel-cli#1690).
+		diagnosticBody = []byte(truncateBody(diagnosticBody))
 	}
 	c.debug("response: %d - %s", resp.StatusCode, string(diagnosticBody))
 
@@ -402,6 +420,10 @@ func (c *Client) doRequestWithClient(client *http.Client, ctx context.Context, m
 		if path == "/api/fabric/redis/jobs/consume" {
 			rle.Message = "rate limit exceeded"
 			rle.Window = ""
+		} else {
+			// parseRateLimitError reads the unbounded body so numeric/time hints
+			// survive; only the quoted human-readable text is bounded here.
+			rle.Message = truncateBody([]byte(rle.Message))
 		}
 		if rle.RetryAfter <= 0 && rle.ResetAt.IsZero() {
 			if d, ok := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()); ok {
