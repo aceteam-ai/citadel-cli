@@ -132,7 +132,7 @@ func TestSetupWorkerMacInstallsAndStartsTheLaunchAgent(t *testing.T) {
 func TestSetupWorkerMacRefusalsAndFailures(t *testing.T) {
 	var calls []string
 	a, _ := newMacAgent(t, &calls)
-	if _, err := startSetupWorker(macSetupDeps(a, &calls, false)); err == nil || !strings.Contains(err.Error(), "co-browse-only") || len(calls) != 0 {
+	if _, err := startSetupWorker(macSetupDeps(a, &calls, false)); err == nil || !strings.Contains(err.Error(), "Make this Mac available") || len(calls) != 0 {
 		t.Fatalf("posture refusal: %v %v", err, calls)
 	}
 	if _, serr := os.Stat(a.PlistPath()); serr == nil {

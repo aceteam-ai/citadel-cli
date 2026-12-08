@@ -67,6 +67,15 @@ def archive_names(tag):
     ]
 
 
+def installer_names(tag):
+    archive_names(tag)
+    return [f'citadel_{tag}_windows_{arch}_setup.exe' for arch in ('amd64', 'arm64')]
+
+
+def release_asset_names(tag):
+    return archive_names(tag) + installer_names(tag)
+
+
 GIT_STEPS = frozenset(
     {'status', 'fetch', 'rev-parse', 'ls-remote', 'push', 'merge-base'}
 )
@@ -353,10 +362,18 @@ def build_archives(runner, tag, directory):
                 ) as archive:
                     for member in members:
                         archive.write(temporary / member, member)
+                setup = directory / f'citadel_{tag}_windows_{arch}_setup.exe'
+                runner.run([
+                    'makensis', '-V2', f'-DOUTPUT_FILE={setup}',
+                    f'-DSOURCE_EXE={temporary / "citadel.exe"}',
+                    f'-DVERSION={tag[1:]}', 'windows/installer.nsi',
+                ], timeout=300)
             else:
                 with tarfile.open(destination, 'w:gz') as archive:
                     archive.add(temporary / members[0], arcname=members[0])
-    manifest = ''.join(f'{digest(directory / name)}  {name}\n' for name in names)
+    manifest = ''.join(
+        f'{digest(directory / name)}  {name}\n' for name in release_asset_names(tag)
+    )
     (directory / 'checksums.txt').write_text(manifest, encoding='ascii')
     runner.run(
         [
@@ -466,7 +483,7 @@ def ci_draft(runner, commit, ci_run, run_id):
                 tag,
                 '--notes-file',
                 str(notes),
-                *[str(directory / name) for name in archive_names(tag)],
+                *[str(directory / name) for name in release_asset_names(tag)],
                 str(directory / 'checksums.txt'),
             ],
             timeout=900,
@@ -510,10 +527,10 @@ def asset_snapshot(release, tag):
         and type(release.get('id')) is int,
         'release metadata mismatch',
     )
-    names = archive_names(tag) + ['checksums.txt']
+    names = release_asset_names(tag) + ['checksums.txt']
     assets = release['assets']
     require(
-        len(assets) in (7, 8, 9) and len({a['name'] for a in assets}) == len(assets),
+        len(assets) in (9, 10, 11) and len({a['name'] for a in assets}) == len(assets),
         'unexpected or duplicate release assets',
     )
     require(
@@ -538,8 +555,8 @@ def asset_snapshot(release, tag):
 
 
 def rebuild_manifest(directory, tag):
-    """Bind the original six asset names to the locally transformed bytes."""
-    names = archive_names(tag)
+    """Bind the archives and installers to the locally transformed bytes."""
+    names = release_asset_names(tag)
     manifest = ''.join(f'{digest(directory / name)}  {name}\n' for name in names)
     (directory / 'checksums.txt').write_text(manifest, encoding='ascii')
 
@@ -610,10 +627,10 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
             and type(record['release_id']) is int and record['release_id'] == release_id,
             'stage A receipt source mismatch')
     old = record['original_digests']
-    require(isinstance(old, dict) and set(old) == set(archive_names(tag))
+    require(isinstance(old, dict) and set(old) == set(release_asset_names(tag))
             and all(isinstance(x, str) and re.fullmatch('[0-9a-f]{64}', x) for x in old.values()),
             'invalid original stage A digests')
-    manifest = ''.join(f'{old[name]}  {name}\n' for name in archive_names(tag)).encode('ascii')
+    manifest = ''.join(f'{old[name]}  {name}\n' for name in release_asset_names(tag)).encode('ascii')
     require(hashlib.sha256(manifest).hexdigest() == ci_receipt['checksums_sha256'],
             'stage A original digests differ from the successful CI build')
     require(isinstance(record['darwin'], dict) and set(record['darwin']) == {'amd64', 'arm64'},
@@ -651,6 +668,8 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
                     require(team == row['team_id'], 'stage A Mach-O signing team mismatch')
         else:
             require(digest(directory / name) == old[name], 'non-Darwin asset changed after CI')
+    for name in installer_names(tag):
+        require(digest(directory / name) == old[name], 'Windows installer changed after CI')
     require(record['darwin']['amd64']['team_id'] == record['darwin']['arm64']['team_id'],
             'stage A signing teams differ')
     return record
@@ -760,7 +779,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             timeout=300,
         )
         if notarize:
-            originals = {name: digest(directory / name) for name in archive_names(tag)}
+            originals = {name: digest(directory / name) for name in release_asset_names(tag)}
             metadata = notary.notarize_archives(runner, directory, tag, notary_profile)
             record = {'version': APPLE_RECEIPT_VERSION, 'tag': tag, 'commit': source, 'release_id': release['id'],
                       'original_digests': originals, 'darwin': metadata}

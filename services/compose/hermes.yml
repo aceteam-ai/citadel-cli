@@ -31,7 +31,7 @@ services:
     image: ghcr.io/aceteam-ai/hermes-service:latest
     container_name: citadel-hermes
     ports:
-      - "${CITADEL_HERMES_HOST_PORT:?citadel must supply CITADEL_HERMES_HOST_PORT}:8787"
+      - "127.0.0.1:${CITADEL_HERMES_HOST_PORT:?citadel must supply CITADEL_HERMES_HOST_PORT}:8787"
     volumes:
       # The durable $HERMES_HOME the upstream nousresearch/hermes-agent image
       # declares as its VOLUME (config, sessions, memory, skills). The base

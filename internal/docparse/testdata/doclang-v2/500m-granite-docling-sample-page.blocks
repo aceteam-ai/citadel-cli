@@ -1,0 +1,6 @@
+title [100,80,352,100] "QUARTERLY NOTE"
+text [100,158,246,180] "Overview"
+text [100,208,746,292] "Revenue grew twelve percent over the previous quarter while costs fell. The table below lists the results."
+text [102,346,514,400] "- Alpha release shipped\n- Beta release planned"
+table [102,452,874,598] "<ched>Year<ched>Revenue<ched>Costs<nl><fcel>2024<fcel>10<fcel>7<nl><fcel>2025<fcel>12<fcel>6<nl>"
+other [100,926,208,950] "Page 1"

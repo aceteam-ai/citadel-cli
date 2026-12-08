@@ -74,11 +74,12 @@ func EngineTypeFromName(name string) string {
 // part of internal/engine.EngineSpec -- purely cosmetic, so it stays a small
 // local table rather than new registry surface.
 var engineDisplayLabel = map[string]string{
-	"vllm":          "vLLM",
-	"llamacpp":      "llama.cpp",
-	"bonsai":        "bonsai",
-	"unlimited-ocr": "Unlimited-OCR",
-	"sglang":        "SGLang",
+	"vllm":            "vLLM",
+	"llamacpp":        "llama.cpp",
+	"bonsai":          "bonsai",
+	"unlimited-ocr":   "Unlimited-OCR",
+	"granite-docling": "Granite Docling",
+	"sglang":          "SGLang",
 }
 
 // DiscoverModels dispatches by the engine's request dialect

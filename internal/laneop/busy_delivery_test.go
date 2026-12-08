@@ -27,7 +27,7 @@ func TestBusyHarnessRefusesBeforeTypingAndRetainsOffer(t *testing.T) {
 	// Becoming idle does not authorize replaying an already refused offer,
 	// including after the worker has restarted.
 	f.panes["%7"].busy = false
-	again := &Service{Exec: f.exec, Ledger: NewLedger(s.Ledger.dir), Now: s.Now, Sleep: s.Sleep}
+	again := &Service{Exec: f.exec, Ledger: NewLedger(s.Ledger.dir), Now: s.Now, Sleep: s.Sleep, HarnessKind: s.HarnessKind}
 	before := len(f.calls)
 	got = again.Send(context.Background(), req)
 	if got.Status != StatusRejected || got.Reason != "harness_busy" || !got.Replayed || len(f.calls) != before {
@@ -58,7 +58,7 @@ func TestHarnessBecomingBusyAfterPasteNeverSubmitsOrRetries(t *testing.T) {
 	// A timeout or later idle screen is not proof that another submission is
 	// safe. The durable unknown record prevents a second paste and Enter.
 	f.panes["%7"].busy = false
-	again := &Service{Exec: f.exec, Ledger: NewLedger(s.Ledger.dir), Now: s.Now, Sleep: s.Sleep}
+	again := &Service{Exec: f.exec, Ledger: NewLedger(s.Ledger.dir), Now: s.Now, Sleep: s.Sleep, HarnessKind: s.HarnessKind}
 	before := len(f.calls)
 	got = again.Send(context.Background(), req)
 	if got.Status != StatusUnknown || !got.Replayed || len(f.calls) != before {

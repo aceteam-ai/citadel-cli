@@ -208,3 +208,29 @@ func TestFreeReserveCannotBeSpentByRetention(t *testing.T) {
 		t.Fatal("accepted retention that spends reserved free disk")
 	}
 }
+
+// Grafana with a read-only root and UID 10001 cannot write file logs to
+// /var/log/grafana; the candidate must force console logging, and the
+// rootless-Podman logging-driver limitation must be surfaced as evidence.
+func TestGrafanaLogsToConsoleAndPodmanLoggingFloorIsDocumented(t *testing.T) {
+	candidate, e := BuildCandidate(fixture())
+	if e != nil {
+		t.Fatal(e)
+	}
+	var plan compose
+	if e = json.Unmarshal(candidate.ComposeJSON, &plan); e != nil {
+		t.Fatal(e)
+	}
+	if plan.Services["grafana"].Environment["GF_LOG_MODE"] != "console" {
+		t.Fatal("Grafana file logging would fail at startup on a read-only root")
+	}
+	var podman bool
+	for _, evidence := range candidate.RequiredEvidence {
+		if strings.Contains(evidence, "Podman") {
+			podman = true
+		}
+	}
+	if !podman {
+		t.Fatal("rootless Podman does not support the local logging driver; the 20 MiB log floor is not documented")
+	}
+}

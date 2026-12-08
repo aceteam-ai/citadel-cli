@@ -194,6 +194,7 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
         binary.chmod(0o755)
         runner.run(
             ['codesign', '--force', '--sign', identity, '--keychain', keychain,
+             '--identifier', 'citadel',
              '--options', 'runtime', '--timestamp', str(binary)],
             timeout=300,
         )

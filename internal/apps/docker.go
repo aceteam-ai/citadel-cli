@@ -2,6 +2,7 @@ package apps
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os/exec"
@@ -51,10 +52,22 @@ func Install(ctx context.Context, runner CommandRunner, manifest AppManifest, ho
 		"--restart", "unless-stopped",
 	}
 
+	if manifest.NetworkPeer != "" {
+		network, err := composeDefaultNetwork(ctx, runner, manifest.NetworkPeer)
+		if err != nil {
+			return "", err
+		}
+		args = append(args, "--network", network)
+	} else if manifest.HostNetwork {
+		args = append(args, "--network", "host")
+	}
+
 	// Port mapping: use a single host port mapped to the first container port.
-	for containerPort := range manifest.Ports {
-		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", hostPort, containerPort))
-		break // only map the first port
+	if !manifest.HostNetwork {
+		for containerPort := range manifest.Ports {
+			args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", hostPort, containerPort))
+			break // only map the first port
+		}
 	}
 
 	// Volume mounts.
@@ -69,6 +82,12 @@ func Install(ctx context.Context, runner CommandRunner, manifest AppManifest, ho
 	// Environment variables.
 	for k, v := range manifest.Env {
 		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
+	}
+	if manifest.HostNetwork {
+		args = append(args, "-e", "HOST=127.0.0.1", "-e", fmt.Sprintf("PORT=%d", hostPort))
+	}
+	for k, v := range manifest.Labels {
+		args = append(args, "--label", fmt.Sprintf("%s=%s", k, v))
 	}
 
 	// Add --add-host for host.docker.internal on Linux.
@@ -87,6 +106,45 @@ func Install(ctx context.Context, runner CommandRunner, manifest AppManifest, ho
 		containerID = containerID[:12]
 	}
 	return containerID, nil
+}
+
+// composeDefaultNetwork selects the running peer's Compose default network.
+// Inspect data is never returned in errors; it may contain environment values.
+func composeDefaultNetwork(ctx context.Context, runner CommandRunner, peer string) (string, error) {
+	output, err := runner.Run(ctx, "docker", "inspect", "--format", "{{json .}}", peer)
+	if err != nil {
+		return "", fmt.Errorf("required service %s is unavailable: %w", peer, err)
+	}
+	var inspected struct {
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+		State struct {
+			Running bool `json:"Running"`
+		} `json:"State"`
+		NetworkSettings struct {
+			Networks map[string]json.RawMessage `json:"Networks"`
+		} `json:"NetworkSettings"`
+	}
+	if json.Unmarshal([]byte(output), &inspected) != nil || !inspected.State.Running {
+		return "", fmt.Errorf("required service %s is not running", peer)
+	}
+	project := inspected.Config.Labels["com.docker.compose.project"]
+	if project == "" {
+		return "", fmt.Errorf("required service %s has no Compose project", peer)
+	}
+	network := project + "_default"
+	if _, ok := inspected.NetworkSettings.Networks[network]; !ok {
+		return "", fmt.Errorf("required service %s has no Compose default network", peer)
+	}
+	return network, nil
+}
+
+// ComposeOllamaAvailable checks the managed peer before a loopback port probe,
+// since a Compose container may also publish its API on host loopback.
+func ComposeOllamaAvailable(ctx context.Context, runner CommandRunner) bool {
+	_, err := composeDefaultNetwork(ctx, runner, "citadel-ollama")
+	return err == nil
 }
 
 // Stop stops a running app container.
