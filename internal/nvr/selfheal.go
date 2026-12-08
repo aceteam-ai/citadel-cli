@@ -145,7 +145,16 @@ const (
 // SelfHealEnabled reports whether NVR self-heal should run. Default ON: only an
 // explicit falsey value ("0"/"false"/"no"/"off") turns it off.
 func SelfHealEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(SelfHealEnvVar))) {
+	return SelfHealEnabledFromValue(os.Getenv(SelfHealEnvVar))
+}
+
+// SelfHealEnabledFromValue resolves an explicit SelfHealEnvVar value. Empty
+// (unset) keeps the DEFAULT-ON behavior; only an explicit falsey value
+// ("0"/"false"/"no"/"off", case-insensitive) disables self-heal. Exported so
+// the cmd wiring can apply the env-wins precedence without duplicating the
+// parsing (citadel-cli#1299).
+func SelfHealEnabledFromValue(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "0", "false", "no", "off":
 		return false
 	default:
@@ -157,12 +166,26 @@ func SelfHealEnabled() bool {
 // falling back to DefaultStallThreshold when unset, empty, non-numeric, or
 // non-positive.
 func StallThresholdFromEnv() time.Duration {
-	if v := os.Getenv(StallSecondsEnvVar); v != "" {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
-			return time.Duration(n) * time.Second
-		}
+	if d, ok := StallThresholdFromValue(os.Getenv(StallSecondsEnvVar)); ok {
+		return d
 	}
 	return DefaultStallThreshold
+}
+
+// StallThresholdFromValue parses an explicit StallSecondsEnvVar value,
+// reporting ok=false when it is unset, empty, non-numeric, or non-positive so a
+// caller can fall back to the persisted per-node value and then
+// DefaultStallThreshold (citadel-cli#1299).
+func StallThresholdFromValue(v string) (time.Duration, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return time.Duration(n) * time.Second, true
 }
 
 // ParseFrigateCameraFPS extracts per-camera camera_fps from a Frigate

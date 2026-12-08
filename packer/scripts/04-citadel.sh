@@ -12,6 +12,54 @@ REPO="aceteam-ai/citadel-cli"
 BINARY_NAME="citadel"
 INSTALL_DIR="/usr/local/bin"
 
+# This standalone provisioner carries the compiled release trust root because
+# the source checkout is not available in the image during provisioning.
+release_public_key() {
+    cat <<'KEY'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=
+-----END PUBLIC KEY-----
+KEY
+}
+
+verify_release_manifest() {
+    local dir="$1" version="$2" archive="$3" envelope signature_b64 expected
+    [ -s "$dir/checksums.txt" ] && [ -s "$dir/checksums.txt.sig" ] || {
+        echo "ERROR: Release checksum manifest or signature is missing" >&2; return 1;
+    }
+    [ "$(wc -c < "$dir/checksums.txt")" -le 65536 ] &&
+        [ "$(wc -c < "$dir/checksums.txt.sig")" -le 4096 ] || {
+        echo "ERROR: Release manifest or signature is too large" >&2; return 1;
+    }
+    envelope=$(< "$dir/checksums.txt.sig")
+    if [[ ! "$envelope" =~ ^\{\"v\":1,\"key_id\":\"acc280898c1b8791\",\"sig\":\"([A-Za-z0-9+/=]+)\"\}$ ]]; then
+        echo "ERROR: Release signature has an invalid format or key" >&2; return 1
+    fi
+    signature_b64="${BASH_REMATCH[1]}"
+    printf '%s' "$signature_b64" | base64 -d > "$dir/signature.raw" || {
+        echo "ERROR: Release signature is invalid" >&2; return 1;
+    }
+    [ "$(wc -c < "$dir/signature.raw")" -eq 64 ] || {
+        echo "ERROR: Release signature has an invalid length" >&2; return 1;
+    }
+    release_public_key > "$dir/release-public.pem"
+    openssl pkeyutl -verify -pubin -inkey "$dir/release-public.pem" -rawin \
+        -in "$dir/checksums.txt" -sigfile "$dir/signature.raw" >/dev/null 2>&1 || {
+        echo "ERROR: Release signature verification failed or OpenSSL lacks Ed25519 support" >&2; return 1;
+    }
+    expected=$(LC_ALL=C awk -v prefix="citadel_${version}_" -v target="$archive" '
+        {
+            if (NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/ ||
+                index($2, prefix) != 1 || $2 !~ /^[A-Za-z0-9._-]+$/ || seen[$2]++) bad=1
+            if ($2 == target) { count++; digest=$1 }
+        }
+        END { if (bad || count != 1) exit 1; print digest }
+    ' "$dir/checksums.txt") || {
+        echo "ERROR: Signed checksums do not match this release" >&2; return 1;
+    }
+    printf '%s' "$expected"
+}
+
 # ---------------------------------------------------------------------------
 # Detect architecture
 # ---------------------------------------------------------------------------
@@ -34,12 +82,16 @@ ARCH="linux_$(get_arch)"
 
 echo "==> Fetching latest release version..."
 LATEST_URL="https://api.github.com/repos/${REPO}/releases/latest"
-VERSION=$(curl -sSL "${LATEST_URL}" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+VERSION=$(curl -fsSL --max-time 300 "${LATEST_URL}" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
 
 if [ -z "$VERSION" ]; then
     echo "ERROR: Could not determine latest version."
     exit 1
 fi
+[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+    echo "ERROR: Invalid release version." >&2
+    exit 1
+}
 
 echo "==> Latest version: ${VERSION}"
 
@@ -55,12 +107,13 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 echo "==> Downloading ${ARCHIVE}..."
-curl -sSL -o "${TMP_DIR}/${ARCHIVE}" "${DOWNLOAD_URL}"
-curl -sSL -o "${TMP_DIR}/checksums.txt" "${CHECKSUMS_URL}"
+curl -fsSL --max-time 300 --max-filesize 65536 -o "${TMP_DIR}/checksums.txt" "${CHECKSUMS_URL}"
+curl -fsSL --max-time 300 --max-filesize 4096 -o "${TMP_DIR}/checksums.txt.sig" "${CHECKSUMS_URL}.sig"
+EXPECTED=$(verify_release_manifest "$TMP_DIR" "$VERSION" "$ARCHIVE") || exit 1
+curl -fsSL --max-time 300 --max-filesize 536870912 -o "${TMP_DIR}/${ARCHIVE}" "${DOWNLOAD_URL}"
 
 # Verify checksum
 echo "==> Verifying checksum..."
-EXPECTED=$(grep "${ARCHIVE}" "${TMP_DIR}/checksums.txt" | cut -d ' ' -f 1)
 ACTUAL=$(sha256sum "${TMP_DIR}/${ARCHIVE}" | cut -d ' ' -f 1)
 
 if [ "${EXPECTED}" != "${ACTUAL}" ]; then

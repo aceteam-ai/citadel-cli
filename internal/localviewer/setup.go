@@ -20,6 +20,33 @@ import (
 // owner's TokenFile.
 const SetupDirName = "local-setup"
 
+// AppHostedSetupActive verifies that the setup token file belongs to a live
+// app-hosted server. A stale file or a different local service is not a handoff.
+func AppHostedSetupActive(ctx context.Context, stateDir string, client *http.Client) bool {
+	data, err := os.ReadFile(filepath.Join(stateDir, SetupDirName, TokenFile))
+	if err != nil {
+		return false
+	}
+	var info TokenInfo
+	if json.Unmarshal(data, &info) != nil || !info.AppHosted || info.Port < 1 || info.Port > 65535 || info.Token == "" {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(info.Port)+"/api/app-hosted", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+info.Token)
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusNoContent
+}
+
 // SetupCheck is one doctor result shown on the setup page. Status is "ok",
 // "note" or "FAIL".
 type SetupCheck struct {

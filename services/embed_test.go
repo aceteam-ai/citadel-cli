@@ -365,6 +365,8 @@ var bindHatchEngineHostPorts = map[string]struct {
 	"llamacpp":      {EnvLlamacppBind, "${" + EnvLlamacppHostPort + "}"},
 	"bonsai":        {EnvBonsaiBind, "${" + EnvBonsaiHostPort + "}"},
 	"unlimited-ocr": {EnvUnlimitedOCRBind, "${" + EnvUnlimitedOCRHostPort + "}"},
+	// citadel-cli#2298: the granite-docling document_parse engine.
+	"granite-docling": {EnvGraniteDoclingBind, "${" + EnvGraniteDoclingHostPort + "}"},
 	// aceteam-ai/citadel-cli#1060 sweep: extraction/diffusers joined the hatch
 	// with the same bare ${...HOST_PORT} token form (their :? guards were
 	// dropped to mirror #1023's vllm/llamacpp exactly).
@@ -480,20 +482,16 @@ var bindHatchLiteralHostPortEngines = map[string]struct {
 // not add an entry here without a reason a reviewer can check against the
 // actual compose file.
 //
-// services/compose/claudecode.yml and hermes.yml are NOT covered by this
-// sweep (or listed here) even though they publish a 0.0.0.0 host port on
-// disk: neither is `//go:embed`-ed into ServiceMap (verified: no
-// ClaudecodeCompose/HermesCompose var in embed.go, and no other Go code
-// references either path), so both are dead files in this repo. The live
-// copies are the citadel-services catalog modules (services/claudecode,
-// services/hermes), per this repo's CLAUDE.md.
+// services/compose/claudecode.yml and services/compose/hermes.yml are the
+// standalone reference composes; neither is embedded into ServiceMap, so this
+// sweep skips them. The Hermes reference copy's module counterpart in this repo
+// is services/hermes-service/compose.yml (claudecode's is
+// services/claudecode-service/compose.yml). That Hermes module is NOT yet
+// published as `services/hermes/compose.yml` in aceteam-ai/citadel-services; if
+// it is published later, the catalog copy there needs its own source check.
+// TestComposeHostPublishesAreLoopback covers the standalone and module copies
+// in this repo.
 var nonLoopbackServiceMapAllowlist = map[string]string{
-	"ollama": "aceteam-ai/citadel-cli#1023: bind hatch DEFAULTS to all-interfaces " +
-		"(${CITADEL_OLLAMA_BIND:-0.0.0.0}) because internal/apps/catalog.go sets " +
-		"OLLAMA_BASE_URL=http://host.docker.internal:11434 for a catalog app; a container reaching " +
-		"the host via host.docker.internal lands on the docker0 bridge gateway, not 127.0.0.1, so a " +
-		"loopback-only default would break that consumer. An operator can tighten it with " +
-		"`bind: loopback` (CITADEL_OLLAMA_BIND=127.0.0.1); doctor/status flag the default as LAN-exposed.",
 	// extraction/diffusers/transcribe moved to a loopback default in the
 	// aceteam-ai/citadel-cli#1060 sweep (bind hatch), so they are no longer
 	// non-loopback and hit the loopbackOnly early-return in TestServiceMapBindSweep.
@@ -516,7 +514,7 @@ func TestServiceMapBindSweep(t *testing.T) {
 			// Resolve the DEFAULT bind (empty env) through the single authority
 			// ComposePublishesLoopbackOnly so the #1023 two-substitution form
 			// ${CITADEL_<SVC>_BIND:-127.0.0.1} reads as loopback-by-default and
-			// ollama's ${...:-0.0.0.0} reads as all-interfaces-by-default.
+			// ollama now also defaults to loopback.
 			loopbackOnly, hasHostPublish := ComposePublishesLoopbackOnly(content, nil)
 			if !hasHostPublish {
 				return // nothing published on the host; nothing to check

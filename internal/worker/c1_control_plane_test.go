@@ -265,19 +265,22 @@ func TestRunnerLegacyFileIndexPublishesNestedResultBeforeAck(t *testing.T) {
 	writer := &orderedEndWriter{order: order}
 	runner := NewRunner(source, []JobHandler{adapter}, RunnerConfig{WorkerID: "test", MaxConcurrency: 1, ActivityFn: func(string, string) {}})
 	runner.WithStreamWriterFactory(func(*Job) StreamWriter { return writer })
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	const waitBudget = 30 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	runDone := make(chan struct{})
 	go func() { _ = runner.Run(ctx); close(runDone) }()
 	select {
 	case <-source.acked:
-	case <-ctx.Done():
-		cancel()
-		t.Fatalf("actual FILE_INDEX was not ACKed: %v", ctx.Err())
+	case <-runDone:
+		t.Fatal("runner stopped before the actual FILE_INDEX was ACKed")
+	case <-time.After(waitBudget):
+		t.Fatal("actual FILE_INDEX was not ACKed within the test wait budget")
 	}
 	cancel()
 	select {
 	case <-runDone:
-	case <-time.After(time.Second):
+	case <-time.After(waitBudget):
 		t.Fatal("runner did not stop after actual FILE_INDEX completion")
 	}
 

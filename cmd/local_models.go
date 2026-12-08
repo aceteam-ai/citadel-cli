@@ -1,0 +1,188 @@
+package cmd
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+
+	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/spf13/cobra"
+)
+
+var localModelsVariant string
+
+var localModelsCmd = &cobra.Command{
+	Use:   "models",
+	Short: "Manage local models on this computer",
+}
+
+var localModelsEngineCmd = &cobra.Command{
+	Use:   "engine",
+	Short: "Manage the verified local model engine",
+}
+
+var localModelsEngineInstallCmd = &cobra.Command{
+	Use:   "install",
+	Short: "Download and verify the pinned local model engine",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		variant := localModelsVariant
+		if variant == "auto" {
+			variant = localmodels.SelectWindowsEngineVariant(localmodels.ProbeWindowsGPU(cmd.Context()))
+		}
+		if _, ok := localmodels.WindowsEngineAssets()[variant]; !ok {
+			return fmt.Errorf("unknown Windows engine variant %q", variant)
+		}
+		root, err := localEngineRoot(platform.ConfigDir())
+		if err != nil {
+			return err
+		}
+		if err := prepareLocalEngineParent(root); err != nil {
+			return err
+		}
+		server, err := localmodels.InstallWindowsEngine(cmd.Context(), root, variant)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Verified local engine installed: %s\n", server)
+		return err
+	},
+}
+
+var localModelsRunCmd = &cobra.Command{
+	Use:   "run <gguf file>",
+	Short: "Run an installed local model engine in the foreground",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+			return fmt.Errorf("the managed engine currently requires Windows x64")
+		}
+		model, err := filepath.Abs(args[0])
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(model)
+		if err != nil || !info.Mode().IsRegular() || filepath.Ext(model) != ".gguf" {
+			return fmt.Errorf("model must be an existing GGUF file")
+		}
+		variant := localModelsVariant
+		if variant == "auto" {
+			variant = localmodels.SelectWindowsEngineVariant(localmodels.ProbeWindowsGPU(cmd.Context()))
+		}
+		if _, ok := localmodels.WindowsEngineAssets()[variant]; !ok {
+			return fmt.Errorf("unknown Windows engine variant %q", variant)
+		}
+		root, err := localEngineRoot(platform.ConfigDir())
+		if err != nil {
+			return err
+		}
+		if err := prepareLocalEngineParent(root); err != nil {
+			return err
+		}
+		if err := platform.ValidatePrivateDir(root); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("verify private engine directory: %w", err)
+		}
+		server := filepath.Join(root,
+			localmodels.EngineBuild+"-"+variant, "bin", "llama-server.exe")
+		serverInfo, err := os.Stat(server)
+		if err != nil || !serverInfo.Mode().IsRegular() {
+			return fmt.Errorf("verified %s engine is not installed; run citadel local models engine install", variant)
+		}
+		stateDir := filepath.Join(localStateDir(), "models")
+		keyPath, err := createLocalEngineKey(stateDir)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(keyPath)
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		if err := listener.Close(); err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+		defer stop()
+		return localmodels.RunWindowsEngine(ctx, server, model, keyPath, port, cmd.ErrOrStderr(),
+			func() error {
+				_, err := fmt.Fprintf(cmd.OutOrStdout(),
+					"Local model endpoint: http://127.0.0.1:%d/v1\nAPI key file: %s\nPress Ctrl+C to stop.\n", port, keyPath)
+				return err
+			})
+	},
+}
+
+func localEngineRoot(configDir string) (string, error) {
+	if !filepath.IsAbs(configDir) {
+		return "", fmt.Errorf("local engine config directory must be absolute")
+	}
+	return filepath.Join(configDir, "engines", "llama.cpp"), nil
+}
+
+func prepareLocalEngineParent(root string) error {
+	configDir := filepath.Dir(filepath.Dir(root))
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		return fmt.Errorf("create local config directory: %w", err)
+	}
+	if err := platform.ValidateSettingsParent(configDir); err != nil {
+		return fmt.Errorf("verify local config directory: %w", err)
+	}
+	if err := platform.EnsurePrivateDir(filepath.Dir(root)); err != nil {
+		return fmt.Errorf("secure engine parent directory: %w", err)
+	}
+	return nil
+}
+
+func createLocalEngineKey(stateDir string) (string, error) {
+	if !filepath.IsAbs(stateDir) {
+		return "", fmt.Errorf("local model state directory must be absolute")
+	}
+	if err := platform.EnsurePrivateDir(filepath.Dir(stateDir)); err != nil {
+		return "", fmt.Errorf("secure local state directory: %w", err)
+	}
+	if err := platform.EnsurePrivateDir(stateDir); err != nil {
+		return "", fmt.Errorf("secure local model state directory: %w", err)
+	}
+	key, err := os.CreateTemp(stateDir, "engine-key-")
+	if err != nil {
+		return "", err
+	}
+	path := key.Name()
+	cleanup := func(err error) (string, error) {
+		_ = key.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := platform.SecurePrivateFile(path); err != nil {
+		return cleanup(fmt.Errorf("secure local engine key: %w", err))
+	}
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return cleanup(err)
+	}
+	if _, err := fmt.Fprintln(key, hex.EncodeToString(random[:])); err != nil {
+		return cleanup(err)
+	}
+	if err := key.Close(); err != nil {
+		return cleanup(err)
+	}
+	return path, nil
+}
+
+func init() {
+	localModelsEngineInstallCmd.Flags().StringVar(&localModelsVariant, "variant", "auto",
+		"engine variant: auto, cuda-13.5, cuda-12.4, vulkan, or cpu")
+	localModelsEngineCmd.AddCommand(localModelsEngineInstallCmd)
+	localModelsRunCmd.Flags().StringVar(&localModelsVariant, "variant", "auto",
+		"installed engine variant: auto, cuda-13.5, cuda-12.4, vulkan, or cpu")
+	localModelsCmd.AddCommand(localModelsEngineCmd)
+	localModelsCmd.AddCommand(localModelsRunCmd)
+	localCmd.AddCommand(localModelsCmd)
+}

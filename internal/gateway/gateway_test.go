@@ -484,6 +484,7 @@ func TestPermissionMiddleware_BlocksDisabledRoutes(t *testing.T) {
 	for _, path := range allowedPaths {
 		t.Run("allowed:"+path, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.RemoteAddr = "127.0.0.1:1234" // local caller is authorized for status reads
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, req)
 
