@@ -26,8 +26,9 @@ func withTestCacheIndex(t *testing.T) *cacheindex.Store {
 
 // TestCacheIndexFnDefaultsToNil pins the safety property the whole package
 // doc comment in cache_index.go exists to guarantee: absent an explicit
-// InitCacheIndexStore call (made only by cmd/work.go's runWork in
-// production), cacheIndexFn must return nil -- never a lazily-constructed
+// InitCacheIndexStore call (made by the production job-dispatch entry points
+// cmd/work.go's runWork and cmd/controlcenter.go's runTUIWorker), cacheIndexFn
+// must return nil -- never a lazily-constructed
 // real Store pointed at this machine's actual node config dir. This is what
 // keeps every OTHER test in this package (many of which exercise a real
 // pull/evict success path) side-effect-free without needing to know this
@@ -35,6 +36,115 @@ func withTestCacheIndex(t *testing.T) *cacheindex.Store {
 func TestCacheIndexFnDefaultsToNil(t *testing.T) {
 	if got := cacheIndexFn(); got != nil {
 		t.Fatalf("expected cacheIndexFn() to default to nil, got %v -- this would write to the real node config dir from ordinary tests", got)
+	}
+}
+
+// TestResetCacheIndexStoreReloadsPersistedEntries pins the control-center
+// worker's per-run store lifecycle (aceteam-ai/citadel-cli#2229): after
+// ResetCacheIndexStore, the next InitCacheIndexStore call must reload the file
+// from disk, including writes a separate Store made while no process-wide
+// store was open. A no-op Reset would keep the first run's in-memory snapshot
+// and its next flush would clobber B.
+func TestResetCacheIndexStoreReloadsPersistedEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), cacheindex.FileName)
+	t.Cleanup(ResetCacheIndexStore)
+
+	upsert := func(store *cacheindex.Store, model string) {
+		t.Helper()
+		if err := store.Upsert(cacheindex.Entry{
+			CacheDir: services.LlamaCppCacheDirName,
+			Family:   services.CacheFamilyGGUFDir,
+			Model:    model,
+			Engine:   "llamacpp",
+			Files:    []string{model + ".gguf"},
+		}); err != nil {
+			t.Fatalf("upsert %q: %v", model, err)
+		}
+	}
+
+	upsert(InitCacheIndexStore(path, nil), "a")
+	ResetCacheIndexStore()
+
+	// A separate Store (another writer that held the file while this process
+	// had no store open) records B.
+	upsert(cacheindex.Open(path, nil), "b")
+
+	// The next control-center worker run opens fresh and records C.
+	upsert(InitCacheIndexStore(path, nil), "c")
+
+	loaded, err := cacheindex.Load(path)
+	if err != nil {
+		t.Fatalf("load %s: %v", path, err)
+	}
+	for _, model := range []string{"a", "b", "c"} {
+		if _, ok := loaded.Lookup(services.LlamaCppCacheDirName, model); !ok {
+			t.Errorf("persisted index lost entry %q after a store reset/reopen", model)
+		}
+	}
+}
+
+// TestControlCenterLlamaCppPullThenStartResolvesRepoID is the real control-center
+// sequence from aceteam-ai/citadel-cli#2229: MODEL_CACHE_PULL for llamacpp with a
+// repo id, then SERVICE_START with that same repo id, in one process. The pull
+// must write the cache index entry the start resolves through, and a later
+// worker run reloading the persisted store must resolve the same file.
+func TestControlCenterLlamaCppPullThenStartResolvesRepoID(t *testing.T) {
+	const repo = "org/repo-GGUF"
+	const modelFile = "model-Q4_K_M.gguf"
+	tree := []hfTreeEntry{{Type: "file", Path: modelFile, Size: 8}}
+	useModelStore(t, services.ModelStoreConfig{}, tree, nil)
+	if err := os.MkdirAll(llamaCppCacheDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fake `hf download <repo> --local-dir <dir>`: materialize the file the
+	// repo tree names, exactly the raw-GGUF layout a real pull produces.
+	_, write := fakeBinDir(t)
+	write("hf", `dir=
+prev=
+for arg in "$@"; do
+  if [ "$prev" = "--local-dir" ]; then dir="$arg"; fi
+  prev="$arg"
+done
+[ -n "$dir" ] || exit 1
+printf 'ggufdata' > "$dir/model-Q4_K_M.gguf"
+`)
+
+	pull := func() {
+		t.Helper()
+		out, err := (&ModelCachePullHandler{}).Execute(JobContext{}, pullJob("llamacpp", repo, nil))
+		if err != nil {
+			t.Fatalf("MODEL_CACHE_PULL %q: %v\n%s", repo, err, out)
+		}
+	}
+
+	// Before the fix a control-center worker had no store open, so the pull
+	// recorded nothing and the catalog deploy's SERVICE_START could not resolve
+	// the repo id. Keep this as the regression witness.
+	pull()
+	if got, err := resolveServiceModelFile("llamacpp", repo); err == nil {
+		t.Fatalf("resolved repo id %q to %q without a cache index; the next SERVICE_START must fail when the pull record was dropped", repo, got)
+	}
+
+	// The fixed sequence: open the store the way runTUIWorker does (after the
+	// worker lock, before jobs are handled), then pull and start in one process.
+	path := filepath.Join(t.TempDir(), cacheindex.FileName)
+	InitCacheIndexStore(path, nil)
+	t.Cleanup(ResetCacheIndexStore)
+	pull()
+
+	got, err := resolveServiceModelFile("llamacpp", repo)
+	if err != nil || got != modelFile {
+		t.Fatalf("repo id resolved to (%q, %v), want %q", got, err, modelFile)
+	}
+
+	// A later control-center worker run drops this run's store and reloads the
+	// file from disk; it must resolve the same file as `citadel work` does.
+	ResetCacheIndexStore()
+	InitCacheIndexStore(path, nil)
+	got, err = resolveServiceModelFile("llamacpp", repo)
+	if err != nil || got != modelFile {
+		t.Fatalf("repo id after store reopen resolved to (%q, %v), want %q", got, err, modelFile)
 	}
 }
 
@@ -308,6 +418,147 @@ func TestRecordLlamaCppCacheIndexEntry_TreeFetchSucceeds(t *testing.T) {
 	if e.SizeBytes != 100 {
 		t.Errorf("expected SizeBytes=100, got %d", e.SizeBytes)
 	}
+}
+
+// TestRecordLlamaCppCacheIndexEntry_UsesStoreOpenAtWrite pins the #2257 fix:
+// the bounded repo-tree fetch can outlive this handler's watchdog run, during
+// which the control-center worker resets (and a later run reopens) the
+// process-wide store. The entry must be written through the store current at
+// write time, not the handle captured before the fetch -- writing the stale one
+// would flush its snapshot over the newer store's file. A reset mid-fetch must
+// leave the old store untouched, and the fallback branch must read and write
+// through whatever store is current after the fetch, never the pre-fetch one.
+func TestRecordLlamaCppCacheIndexEntry_UsesStoreOpenAtWrite(t *testing.T) {
+	setup := func(t *testing.T) (*cacheindex.Store, *cacheindex.Store) {
+		t.Helper()
+		stale := cacheindex.Open(filepath.Join(t.TempDir(), cacheindex.FileName), nil)
+		fresh := cacheindex.Open(filepath.Join(t.TempDir(), cacheindex.FileName), nil)
+		orig := cacheIndexFn
+		t.Cleanup(func() { cacheIndexFn = orig })
+		origTree := hfRepoTreeFn
+		t.Cleanup(func() { hfRepoTreeFn = origTree })
+		return stale, fresh
+	}
+
+	t.Run("success writes through the store open at write time", func(t *testing.T) {
+		stale, fresh := setup(t)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "model.gguf"), []byte("w"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Before the fetch the store is `stale`; while the fetch is "in flight"
+		// a worker run ends and a later run opens `fresh`.
+		cacheIndexFn = func() *cacheindex.Store { return stale }
+		hfRepoTreeFn = func(context.Context, string) ([]hfTreeEntry, error) {
+			cacheIndexFn = func() *cacheindex.Store { return fresh }
+			return []hfTreeEntry{{Type: "file", Path: "model.gguf", Size: 1}}, nil
+		}
+
+		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+
+		if _, ok := fresh.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo"); !ok {
+			t.Fatal("entry was not written through the store current at write time")
+		}
+		if _, ok := stale.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo"); ok {
+			t.Fatal("entry was written through the stale pre-fetch store handle")
+		}
+	})
+
+	t.Run("reset during fetch writes nothing", func(t *testing.T) {
+		stale, _ := setup(t)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "model.gguf"), []byte("w"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cacheIndexFn = func() *cacheindex.Store { return stale }
+		hfRepoTreeFn = func(context.Context, string) ([]hfTreeEntry, error) {
+			cacheIndexFn = func() *cacheindex.Store { return nil }
+			return []hfTreeEntry{{Type: "file", Path: "model.gguf", Size: 1}}, nil
+		}
+
+		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+
+		if _, ok := stale.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo"); ok {
+			t.Fatal("entry was written after the cache index was reset mid-fetch")
+		}
+	})
+
+	t.Run("reset during failed fetch writes nothing", func(t *testing.T) {
+		stale, _ := setup(t)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "new.gguf"), []byte("n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := stale.Upsert(cacheindex.Entry{
+			CacheDir: services.LlamaCppCacheDirName,
+			Family:   services.CacheFamilyGGUFDir,
+			Model:    "org/repo",
+			Engine:   "llamacpp",
+			Files:    []string{"stale-only.gguf"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		cacheIndexFn = func() *cacheindex.Store { return stale }
+		hfRepoTreeFn = func(context.Context, string) ([]hfTreeEntry, error) {
+			cacheIndexFn = func() *cacheindex.Store { return nil }
+			return nil, errors.New("network unavailable")
+		}
+
+		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+
+		e, ok := stale.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo")
+		if !ok || len(e.Files) != 1 || e.Files[0] != "stale-only.gguf" {
+			t.Fatalf("stale store was updated after a mid-fetch reset on the fallback path: %+v (ok=%v)", e, ok)
+		}
+	})
+
+	t.Run("fallback reads and writes through the store open after the fetch", func(t *testing.T) {
+		stale, fresh := setup(t)
+		dir := t.TempDir()
+		// Pre-seed both stores as if two separate worker runs had recorded
+		// different files for this repo.
+		for store, file := range map[*cacheindex.Store]string{stale: "stale-only.gguf", fresh: "fresh-only.gguf"} {
+			if err := store.Upsert(cacheindex.Entry{
+				CacheDir: services.LlamaCppCacheDirName,
+				Family:   services.CacheFamilyGGUFDir,
+				Model:    "org/repo",
+				Engine:   "llamacpp",
+				Files:    []string{file},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// A new file landed on disk during this pull (it is not in beforeFiles).
+		if err := os.WriteFile(filepath.Join(dir, "new.gguf"), []byte("n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cacheIndexFn = func() *cacheindex.Store { return stale }
+		hfRepoTreeFn = func(context.Context, string) ([]hfTreeEntry, error) {
+			cacheIndexFn = func() *cacheindex.Store { return fresh }
+			return nil, errors.New("network unavailable")
+		}
+
+		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+
+		e, ok := fresh.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo")
+		if !ok {
+			t.Fatal("fallback entry was not written through the store current at write time")
+		}
+		got := map[string]bool{}
+		for _, f := range e.Files {
+			got[f] = true
+		}
+		if !got["fresh-only.gguf"] || !got["new.gguf"] || got["stale-only.gguf"] {
+			t.Fatalf("fresh entry files = %v, want fresh-only.gguf plus new.gguf and not stale-only.gguf", e.Files)
+		}
+		if staleEntry, ok := stale.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo"); !ok || len(staleEntry.Files) != 1 || staleEntry.Files[0] != "stale-only.gguf" {
+			t.Fatalf("stale store was updated: %+v (ok=%v)", staleEntry, ok)
+		}
+	})
 }
 
 // TestRecordLlamaCppCacheIndexEntry_TreeFetchFailsFallsBackToDiff pins the

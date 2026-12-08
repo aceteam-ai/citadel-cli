@@ -22,8 +22,21 @@ var ConfigDirs func() []string
 // match is case-insensitive so a case-folding filesystem (APFS, NTFS) cannot
 // be used to reach the store under another spelling.
 func IsStoreName(name string) bool {
-	return strings.EqualFold(name, DirName) ||
-		(len(name) >= len(TempPrefix) && strings.EqualFold(name[:len(TempPrefix)], TempPrefix))
+	return strings.EqualFold(name, DirName) || hasFoldPrefix(name, TempPrefix)
+}
+
+// hasFoldPrefix reports whether name begins with prefix under Unicode case
+// folding. It compares runes, not bytes, so a fold variant whose byte length
+// differs from the prefix (for example U+017F long s where the prefix has an
+// ASCII "s") still matches. A byte slice would cut inside the rune and let it
+// slip past on a case-folding filesystem.
+func hasFoldPrefix(name, prefix string) bool {
+	nr := []rune(name)
+	pr := []rune(prefix)
+	if len(nr) < len(pr) {
+		return false
+	}
+	return strings.EqualFold(string(nr[:len(pr)]), prefix)
 }
 
 // TempPrefix names the private directory a first use builds the store in before

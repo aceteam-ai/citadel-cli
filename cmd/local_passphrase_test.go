@@ -29,6 +29,18 @@ const localTestPassphrase = "lantern orbit pebble saffron"
 // forget path deletes saved logins only when no owner is running.
 func TestLocalPassphraseLifecycle(t *testing.T) {
 	dir := t.TempDir()
+	// Forget sweeps the co-browse session base for orphaned plaintext. Pin it to
+	// a private temp dir (as the forget fixture tests do): a host leftover at
+	// the production base owned by another uid (e.g. a prior run under a
+	// different account) would make production correctly refuse to trust it, and
+	// this lifecycle test is not about that refusal.
+	base := filepath.Join(t.TempDir(), "sessions")
+	if err := platform.EnsurePrivateDir(base); err != nil {
+		t.Fatal(err)
+	}
+	prev := localSessionsBaseDir
+	localSessionsBaseDir = func() string { return base }
+	t.Cleanup(func() { localSessionsBaseDir = prev })
 	var out bytes.Buffer
 	if err := runLocalPassphraseStatus(dir, &out); err != nil || !strings.Contains(out.String(), "not set") {
 		t.Fatalf("status before set: %q %v", out.String(), err)

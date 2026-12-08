@@ -12,10 +12,12 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -187,6 +189,22 @@ type localSetupDeps struct {
 	disconnect func() localviewer.SetupActionResult
 	worker     func(offered func() bool) setupWorkerDeps
 	updates    *setupUpdateDeps
+	appHosted  bool
+	focusApp   func() error
+}
+
+func focusInstalledDesktopApp(exe string) error {
+	path := filepath.Join(filepath.Dir(exe), "citadel-desktop.exe")
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("Citadel desktop app is unavailable beside the CLI")
+	}
+	child := exec.Command(path)
+	child.Stdout = io.Discard
+	child.Stderr = io.Discard
+	if err := child.Start(); err != nil {
+		return fmt.Errorf("focus Citadel desktop app: %w", err)
+	}
+	return child.Process.Release()
 }
 
 func realLocalSetupDeps() (localSetupDeps, error) {
@@ -199,6 +217,7 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 		env:      systemHarnessEnv,
 		exe:      exe,
 		openURL:  platform.OpenURL,
+		focusApp: func() error { return focusInstalledDesktopApp(exe) },
 		now:      time.Now,
 		updates:  productionSetupUpdateDeps(),
 		// The node config dir (where the grant is saved) is resolved per
@@ -347,6 +366,7 @@ func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller)
 		Now:             d.now,
 		MaxSessions:     localcobrowse.DefaultMaxSessions,
 		Setup:           setup,
+		AppHosted:       d.appHosted,
 		NodePermissions: nodePerms,
 	}), enroller
 }
@@ -355,6 +375,23 @@ func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller)
 // (a signal, or the console window closing). A running enrollment is then
 // canceled and given a bounded wait to roll back before the page closes.
 func runLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer) error {
+	return serveLocalSetup(ctx, d, out, nil)
+}
+
+func runAppHostedLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io.Reader) error {
+	d.appHosted = true
+	return serveLocalSetup(ctx, d, out, in)
+}
+
+func serveLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io.Reader) error {
+	if !d.appHosted && d.focusApp != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		active := localviewer.AppHostedSetupActive(probeCtx, d.stateDir(), nil)
+		cancel()
+		if active {
+			return d.focusApp()
+		}
+	}
 	srv, enroller := newLocalSetupServer(d)
 	if err := srv.Start(); err != nil {
 		return err
@@ -362,6 +399,26 @@ func runLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer) error {
 	defer srv.Close()
 	if enroller != nil {
 		defer enroller.Shutdown(setupEnrollShutdownWait)
+	}
+	if d.appHosted {
+		handshake := struct {
+			URL     string `json:"url"`
+			Version string `json:"version"`
+			PID     int    `json:"pid"`
+		}{URL: srv.MintURL(), Version: Version, PID: os.Getpid()}
+		if err := json.NewEncoder(out).Encode(handshake); err != nil {
+			return fmt.Errorf("write setup app handshake: %w", err)
+		}
+		stdinDone := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(io.Discard, in)
+			close(stdinDone)
+		}()
+		select {
+		case <-ctx.Done():
+		case <-stdinDone:
+		}
+		return nil
 	}
 	// A browser's first-run UI can cover the setup tab. Keep this conditional
 	// guidance in the console, before opening the browser; do not inspect or
@@ -394,14 +451,25 @@ citadel.exe. Close this window to stop it.`,
 	},
 }
 
+var localSetupAppHosted bool
+var localSetupDepsFn = realLocalSetupDeps
+var localSetupInput io.Reader = os.Stdin
+
 func runLocalSetupCommand(out io.Writer) error {
-	d, err := realLocalSetupDeps()
+	d, err := localSetupDepsFn()
 	if err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if localSetupAppHosted {
+		return runAppHostedLocalSetup(ctx, d, out, localSetupInput)
+	}
 	return runLocalSetup(ctx, d, out)
 }
 
-func init() { localCmd.AddCommand(localSetupCmd) }
+func init() {
+	localSetupCmd.Flags().BoolVar(&localSetupAppHosted, "app-hosted", false, "Serve setup for the desktop app")
+	_ = localSetupCmd.Flags().MarkHidden("app-hosted")
+	localCmd.AddCommand(localSetupCmd)
+}

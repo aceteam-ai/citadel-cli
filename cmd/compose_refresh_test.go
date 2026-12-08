@@ -188,6 +188,14 @@ func TestEngineBindDriftRequiresRecreate(t *testing.T) {
 			want:     false,
 		},
 		{
+			name:     "ollama bind:all remains intentional and does not recreate",
+			service:  "ollama",
+			content:  services.ServiceMap["ollama"],
+			bindings: []hostBinding{{HostIP: "0.0.0.0", HostPort: 11434}},
+			env:      map[string]string{services.EnvOllamaBind: services.AllInterfacesBindAddr},
+			want:     false,
+		},
+		{
 			// aceteam-ai/citadel-cli#1060 extended the drift set to
 			// extraction/diffusers/transcribe: a running 0.0.0.0
 			// container of one of these (from a pre-#1060 binary) is now recreated.
@@ -198,15 +206,13 @@ func TestEngineBindDriftRequiresRecreate(t *testing.T) {
 			want:     true,
 		},
 		{
-			// ollama is a ServiceMap engine with the bind hatch but deliberately
-			// NOT in loopbackDriftEngines: its default IS all-interfaces
-			// (host.docker.internal catalog consumer), so a 0.0.0.0 binding is
-			// expected, never drift to recreate.
-			name:     "ollama (deliberately outside the drift set) is left alone",
+			// Ollama now defaults to loopback. A prior wildcard publish
+			// is recreated once, unless the manifest opts into bind: all.
+			name:     "ollama default loopback recreates a wildcard publish",
 			service:  "ollama",
 			content:  services.ServiceMap["ollama"],
 			bindings: []hostBinding{{HostIP: "0.0.0.0", HostPort: 11434}},
-			want:     false,
+			want:     true,
 		},
 		{
 			name:     "third-party/non-ServiceMap service is untouched",

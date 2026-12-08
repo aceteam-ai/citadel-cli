@@ -17,17 +17,20 @@
 // exactly what happened once during this feature's own development, before
 // this file took its current shape (a real ~/citadel-node/cache-index.json
 // was created and had to be manually removed). Requiring an explicit
-// InitCacheIndexStore call (made once, by cmd/work.go's runWork -- the real
-// `citadel work` process, never a test binary) means every write helper
-// below, seeing a nil store, is a safe no-op by construction, and no test
-// needs to remember to stub this seam to stay side-effect-free.
+// InitCacheIndexStore call (made by the real production worker entry
+// points -- cmd/work.go's runWork and cmd/controlcenter.go's runTUIWorker --
+// never by a test binary) means every write helper below, seeing a nil store,
+// is a safe no-op by construction, and no test needs to remember to stub this
+// seam to stay side-effect-free.
 //
 // Production wiring is a process-wide SINGLETON, not a fresh
 // cacheindex.Open() per call: internal/cacheindex's package doc explains why
 // -- two independent *cacheindex.Store instances against the SAME file in
 // the same process would each flush a full snapshot on write and silently
 // clobber the other's most recent change (no merge). One process, one live
-// Store, for the whole lifetime of `citadel work`.
+// Store: for the whole lifetime of `citadel work`, and for one control-center
+// worker run at a time (ResetCacheIndexStore drops it again when that run
+// ends).
 package jobs
 
 import (
@@ -43,8 +46,8 @@ var (
 
 // cacheIndexFn resolves the process-wide cache index store, or nil if
 // InitCacheIndexStore has never been called in this process (the common
-// case for every test, and for any CLI entry point other than `citadel
-// work`). Overridden directly in tests that want to exercise the write
+// case for every test, and for any CLI entry point that does not run node
+// jobs). Overridden directly in tests that want to exercise the write
 // wiring against a throwaway cacheindex.Open() on a t.TempDir() path.
 var cacheIndexFn = func() *cacheindex.Store {
 	cacheIndexMu.Lock()
@@ -53,22 +56,27 @@ var cacheIndexFn = func() *cacheindex.Store {
 }
 
 // InitCacheIndexStore opens (or, if already open, returns) the process-wide
-// cache index store at path. The ONE production call site is cmd/work.go's
-// runWork, early in startup -- before startManagedServices' boot-time
-// service starts (which can reach ensureOllamaModel) and well before the
-// job dispatch loop (which reaches MODEL_CACHE_PULL/MODEL_CACHE_EVICT) --
-// so both write paths described in design doc §8.3 are covered for the
-// lifetime of the process. See the package doc comment for why this is an
-// explicit call rather than an implicit lazy-open default.
+// cache index store at path. Production call sites are the two real
+// job-dispatch entry points: cmd/work.go's runWork, early in startup -- before
+// startManagedServices' boot-time service starts (which can reach
+// ensureOllamaModel) and well before the job dispatch loop (which reaches
+// MODEL_CACHE_PULL/MODEL_CACHE_EVICT) -- and cmd/controlcenter.go's
+// runTUIWorker, after it has acquired the worker lock and before it builds the
+// node job handlers. Either way both write paths described in design doc §8.3
+// are covered for the lifetime of the process. The control-center worker opens
+// its store only while it owns the same worker lock `citadel work` takes, so a
+// monitor-only control center never holds a writable store beside a dedicated
+// worker (that branch never opens it at all). See the package doc comment for
+// why this is an explicit call rather than an implicit lazy-open default.
 //
 // Scope note: `citadel agent` (legacy Nexus HTTP polling, cmd/job_handlers.go)
 // and `citadel test` register the SAME handler instances but never call
 // this, so a pull/evict dispatched through those older entry points gets a
 // nil store and skips the index write -- safely (see upsertCacheIndexEntry/
 // removeCacheIndexEntry's nil checks), just without coverage. `citadel
-// work` is the real production job-dispatch path this feature targets;
-// widening this to the legacy entry points is a documented, low-priority
-// follow-up, not a P2a requirement.
+// work` and the control-center worker are the real production job-dispatch
+// paths this feature targets; widening this to the legacy entry points is a
+// documented, low-priority follow-up, not a P2a requirement.
 func InitCacheIndexStore(path string, logf func(format string, args ...any)) *cacheindex.Store {
 	cacheIndexMu.Lock()
 	defer cacheIndexMu.Unlock()
@@ -76,6 +84,23 @@ func InitCacheIndexStore(path string, logf func(format string, args ...any)) *ca
 		cacheIndexReal = cacheindex.Open(path, logf)
 	}
 	return cacheIndexReal
+}
+
+// ResetCacheIndexStore drops the process-wide cache index store so the next
+// InitCacheIndexStore call reloads the file from disk. It exists for the
+// control-center worker, which runs one worker at a time in the TUI process:
+// each run opens its own store after taking the worker lock and defers this
+// reset, so a later run starts from the persisted file rather than from the
+// previous run's in-memory snapshot. Deliberately not called by
+// cmd/work.go's runWork -- that store lives for the whole process.
+//
+// Tests must call this (or InitCacheIndexStore) only with a throwaway path:
+// Reset alone cannot undo a real store's file writes, it just closes this
+// process's handle to them.
+func ResetCacheIndexStore() {
+	cacheIndexMu.Lock()
+	defer cacheIndexMu.Unlock()
+	cacheIndexReal = nil
 }
 
 // upsertCacheIndexEntry is the shared call-site helper for every
@@ -109,8 +134,8 @@ func upsertCacheIndexEntry(ctx JobContext, jobID string, e cacheindex.Entry) {
 // pull/evict handlers write through -- see the package doc comment above
 // for why a second construction site pointed at the same file would be a
 // same-process data-loss hazard, not just a cross-process one. Callers must
-// handle a nil return (the index is not available yet, or this process
-// never initialized it).
+// handle a nil return (the index is not available yet, this process never
+// initialized it, or a control-center worker run already reset it).
 func CacheIndexStore() *cacheindex.Store {
 	return cacheIndexFn()
 }

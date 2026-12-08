@@ -1,0 +1,72 @@
+# services/compose/granite-docling.yml
+#
+# Serves IBM's Granite Docling V2 (an image-to-text document-conversion model,
+# Apache 2.0) through vLLM's OpenAI-compatible server. It is a document_parse
+# engine (internal/engine RoleDocumentParse, native output format DocLang): the
+# request is a page image plus the literal prompt `<doclang>`, and the reply is
+# DocLang, an XML-like markup with location tokens. internal/docparse's
+# GraniteDocling adapter converts that into the shared Markdown + blocks
+# contract (citadel-cli#2298).
+#
+# Two sizes share this compose; GRANITE_DOCLING_MODEL picks one:
+#   ibm-granite/granite-docling-v2-2b     (default, about 6 GB in BF16)
+#   ibm-granite/granite-docling-v2-500m   (the small option)
+#
+# The model cards serve it with `vllm serve <model> --model-impl transformers`,
+# which needs a vLLM build whose transformers is 5.x. That is why the image is
+# the vLLM OpenAI NIGHTLY build, pinned by DIGEST: the nightly tag floats, and
+# compose pulls only a missing image, so an unpinned tag would give two nodes
+# different engines under the same file. The digest is the multi-arch index
+# digest, read from the registry without pulling
+# (`docker buildx imagetools inspect docker.io/vllm/vllm-openai:nightly`).
+# The transformers version baked into that image has NOT been checked on
+# hardware yet; the slice-4 benchmark records it. Bumping the pin is a
+# deliberate change that also re-registers this file's hash
+# (services/known_hashes.go).
+#
+# The model resolves from the mounted HF cache on first start, or is fetched
+# ahead of time by MODEL_CACHE_PULL with engine `granite-docling` (the HF
+# hub-cache layout, the same directory vllm.yml mounts).
+services:
+  granite-docling:
+    image: docker.io/vllm/vllm-openai:nightly@sha256:05721c25041d22cfdd62be17e7691569eb2b0b246f06699ff7f04e186a10ae34
+    container_name: citadel-granite-docling
+    # `vllm serve` is named explicitly so the command below is the same whether
+    # or not a given image tag already defaults to it.
+    entrypoint: ["vllm", "serve"]
+    # Host port is owned by citadel (services/ports.go), supplied via
+    # CITADEL_GRANITE_DOCLING_HOST_PORT, and published loopback-only like the
+    # other no-auth engines (aceteam-ai/aceteam#9523): this OpenAI-compatible
+    # server has no auth of its own, and its consumer is the node's own docparse
+    # adapter. The bare host-port token (no `:-`/`:?` guard) mirrors
+    # unlimited-ocr.yml: citadel always injects the var at `up`, and a guard's
+    # colons would smear across the host-port parsers in the collision tests.
+    # The `${CITADEL_GRANITE_DOCLING_BIND:-127.0.0.1}` prefix is the #1023
+    # escape hatch (`bind: all` in citadel.yaml); services.ResolvePortSpecBind
+    # is the authority.
+    ports:
+      - "${CITADEL_GRANITE_DOCLING_BIND:-127.0.0.1}:${CITADEL_GRANITE_DOCLING_HOST_PORT}:8000"
+    volumes:
+      - ~/citadel-cache/huggingface:/root/.cache/huggingface
+    # The served model id is the model argument itself (vLLM's default served
+    # name), so clients pass the same id they pulled. Page OCR does not need a
+    # long context, so --max-model-len and --gpu-memory-utilization default
+    # low (a 24 GB card keeps room for a second engine); override through
+    # GRANITE_DOCLING_MAX_MODEL_LEN / GRANITE_DOCLING_GPU_UTIL. These defaults
+    # are estimates for the benchmark to confirm. --enforce-eager skips
+    # CUDA-graph capture (lower VRAM, faster cold start), matching vllm.yml.
+    command: >-
+      ${GRANITE_DOCLING_MODEL:-ibm-granite/granite-docling-v2-2b}
+      --host 0.0.0.0
+      --port 8000
+      --model-impl transformers
+      --max-model-len ${GRANITE_DOCLING_MAX_MODEL_LEN:-8192}
+      --gpu-memory-utilization ${GRANITE_DOCLING_GPU_UTIL:-0.40}
+      --enforce-eager
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

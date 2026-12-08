@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/serviceborrow"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
@@ -52,5 +53,27 @@ func meshPeerVerifier(whois func(ctx context.Context, remoteAddr string) (*netwo
 			return false
 		}
 		return id.SameOwner && id.StableID != "" && id.OwnerID != ""
+	}
+}
+
+// meshStatusReadVerifier accepts a verified same-owner peer or a login in the
+// operator's platform allowlist. Lookup and allowlist errors fail closed.
+func meshStatusReadVerifier(whois func(context.Context, string) (*network.PeerIdentity, error), allowedFn func() (map[string]bool, error)) status.PeerVerifier {
+	return func(ctx context.Context, remoteAddr string) bool {
+		ctx, cancel := context.WithTimeout(ctx, meshPeerVerifierTimeout)
+		defer cancel()
+		id, err := whois(ctx, remoteAddr)
+		if err != nil || id == nil {
+			return false
+		}
+		peer := serviceborrow.PeerIdentity{NodeName: id.NodeName, LoginName: id.LoginName, StableID: id.StableID, OwnerID: id.OwnerID, SameOwner: id.SameOwner}
+		var allowed map[string]bool
+		if !(peer.SameOwner && peer.OwnerID != "") && allowedFn != nil {
+			allowed, err = allowedFn()
+			if err != nil {
+				return false
+			}
+		}
+		return serviceborrow.Decide(&peer, allowed) == nil
 	}
 }

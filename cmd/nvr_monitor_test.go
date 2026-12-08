@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/nvr"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
@@ -116,5 +117,65 @@ func TestNVRHealthFrom(t *testing.T) {
 	}
 	if got := nvrHealthFrom(in); !reflect.DeepEqual(got, want) {
 		t.Errorf("nvrHealthFrom() = %+v, want %+v", got, want)
+	}
+}
+
+// TestResolveNVRSelfHealPrecedence pins the #1299 resolution order: the
+// CITADEL_NVR_SELF_HEAL env var wins when set, the persisted nvr.yaml applies
+// otherwise, and the #1295 default stays ON when neither wrote a value. The
+// "From" core takes configDir explicitly so the test never reads a real
+// machine-global node config directory.
+func TestResolveNVRSelfHealPrecedence(t *testing.T) {
+	dir := t.TempDir()
+
+	if !resolveNVRSelfHealFrom("", dir) {
+		t.Fatal("default (no env, no nvr.yaml) must keep self-heal ON (#1295)")
+	}
+
+	// Persisted file disables it; env unset means the file wins.
+	if err := config.SaveNVR(dir, &config.NVR{SelfHealEnabled: false}); err != nil {
+		t.Fatalf("SaveNVR: %v", err)
+	}
+	if resolveNVRSelfHealFrom("", dir) {
+		t.Error("nvr.yaml self_heal_enabled: false was ignored")
+	}
+
+	// Env wins over the persisted file, in both directions.
+	if !resolveNVRSelfHealFrom("1", dir) {
+		t.Error("CITADEL_NVR_SELF_HEAL=1 should override the persisted false")
+	}
+	if err := config.SaveNVR(dir, &config.NVR{SelfHealEnabled: true}); err != nil {
+		t.Fatalf("SaveNVR: %v", err)
+	}
+	for _, v := range []string{"0", "false", "no", "off", "FALSE"} {
+		if resolveNVRSelfHealFrom(v, dir) {
+			t.Errorf("CITADEL_NVR_SELF_HEAL=%q should override the persisted true", v)
+		}
+	}
+}
+
+// TestResolveNVRStallThresholdPrecedence pins the #1299 dwell resolution:
+// CITADEL_NVR_STALL_SECONDS wins when it parses to a positive integer, then
+// nvr.yaml stall_seconds, then the built-in 5m default.
+func TestResolveNVRStallThresholdPrecedence(t *testing.T) {
+	dir := t.TempDir()
+
+	if got := resolveNVRStallThresholdFrom("", config.LoadNVR(dir)); got != nvr.DefaultStallThreshold {
+		t.Errorf("default threshold = %v, want %v", got, nvr.DefaultStallThreshold)
+	}
+
+	if got := resolveNVRStallThresholdFrom("", &config.NVR{StallSeconds: 90}); got != 90*time.Second {
+		t.Errorf("persisted threshold = %v, want 90s", got)
+	}
+
+	// Env wins when set; an invalid/non-positive env value falls through to the
+	// persisted value rather than disabling the dwell.
+	if got := resolveNVRStallThresholdFrom("30", &config.NVR{StallSeconds: 90}); got != 30*time.Second {
+		t.Errorf("env threshold = %v, want 30s", got)
+	}
+	for _, v := range []string{"0", "-5", "abc"} {
+		if got := resolveNVRStallThresholdFrom(v, &config.NVR{StallSeconds: 90}); got != 90*time.Second {
+			t.Errorf("env %q should fall back to the persisted 90s, got %v", v, got)
+		}
 	}
 }

@@ -338,6 +338,9 @@ type cobrowseSession struct {
 	// lastURL is the last page URL a probe read; status falls back to it when
 	// the DevTools endpoint is slow (citadel-cli#1663).
 	lastURL string
+	// lastActionAt is when the agent last ran an action on this session,
+	// guarded by mu (citadel-cli#1631). Human-viewer paths never set it.
+	lastActionAt time.Time
 	// firstLoadPending marks a start URL whose navigation had not committed
 	// when StartSession returned; pendingOrigin is its origin only.
 	firstLoadPending bool
