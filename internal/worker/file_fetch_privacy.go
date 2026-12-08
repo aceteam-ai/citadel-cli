@@ -10,11 +10,18 @@ import (
 )
 
 func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[string]any, queue, messageID string) error {
-	if kind == JobTypeFileFetch || kind == JobTypeObjectPull {
+	if kind == JobTypeFileFetch || kind == JobTypeObjectPull || jobprivacy.VNCInputField(kind) != "" {
 		return s.client.AckFileFetchJob(ctx, queue, messageID)
 	}
 	if kind == JobTypeLaneOperation {
 		return s.client.AckLaneOperationJob(ctx, queue, messageID)
+	}
+	// A document page rides the entry as base64; remove it once terminal.
+	if kind == JobTypeDocumentParse {
+		return s.client.AckFileFetchJob(ctx, queue, messageID)
+	}
+	if kind == JobTypeSessionTranscriptRead {
+		return s.client.AckSessionTranscriptReadJob(ctx, queue, messageID)
 	}
 	// File content and typed text are disposable after terminal ack. Retries
 	// remain pending in the stream until the job reaches a terminal outcome.

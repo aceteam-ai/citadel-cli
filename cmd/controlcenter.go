@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cacheindex"
 	"github.com/aceteam-ai/citadel-cli/internal/capabilities"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
@@ -27,6 +28,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
 	"github.com/aceteam-ai/citadel-cli/internal/instance"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/laneop"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
@@ -1733,6 +1735,14 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				// v2.57.0 (#426). composeEnvForService additionally supplies the
 				// #1023 CITADEL_<SVC>_BIND entry so a `bind: all` engine started
 				// from the TUI is not silently reverted to loopback.
+				// aceteam-ai/citadel-cli#2067: refuse the up itself when the workspace
+				// cannot be resolved; the compose run must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot start %s: %w", name, err)
+				}
 				ccCmd := composeCommandFor(rt, composeArgs...)
 				ccCmd.Env = composeEnvForService(name)
 				return ccCmd.Run()
@@ -1832,6 +1842,14 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 				// being silently reverted to loopback.
 				if w := serviceBindExposureWarning(service, configDir); w != "" {
 					clilog.Writef("warning", "%s", w)
+				}
+				// aceteam-ai/citadel-cli#2067: refuse the force-recreate up itself when
+				// the workspace cannot be resolved; it must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot restart %s: %w", name, err)
 				}
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")
 				cmd := composeCommandFor(rt, restartArgs...)
@@ -2192,6 +2210,23 @@ func acquireControlCenterWorkerLock(stateDir string, logf func(string, ...any)) 
 	return nil, false, 0, fmt.Errorf("cannot acquire worker ownership: %w", err)
 }
 
+// controlCenterJobRecordFn records a completed job into the control-center
+// worker's usage store, stamping the serving node id runWork publishes. A nil
+// store leaves records unrecorded; a failed insert is reported but never
+// interrupts job consumption. This replaces the old callback that discarded
+// every record (citadel-cli#1645).
+func controlCenterJobRecordFn(store *usage.Store, nodeName string, warn func(string)) func(usage.UsageRecord) {
+	return func(record usage.UsageRecord) {
+		if store == nil {
+			return
+		}
+		record.NodeID = nodeName
+		if err := store.Insert(record); err != nil && warn != nil {
+			warn(fmt.Sprintf("usage insert error: %v", err))
+		}
+	}
+}
+
 // runTUIWorker runs the worker for the TUI (simplified version of runWork)
 func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error {
 	activity := func(level, msg string) {
@@ -2421,6 +2456,16 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		headscaleNodeID = netStatus.NodeID
 	} else {
 		nodeName, _ = os.Hostname()
+	}
+
+	// Publish this worker's serving identity on every stream event, exactly as
+	// runWork does. The platform verifier records the serving node id from these
+	// events (and the heartbeat/usage records below); receipts sign the same
+	// value (citadel-cli#1638/#1641/#1645). Without this a control-center-only
+	// node's jobs reach the verifier with no serving node id and cannot verify.
+	if apiSource, ok := source.(*worker.APISource); ok && apiSource.Client() != nil {
+		apiSource.Client().SetNodeMeta(nodeName, nodeName)
+		activity("info", fmt.Sprintf("node meta set: node_id=%s, node_name=%s", nodeName, nodeName))
 	}
 
 	// Subscribe to this node's per-node shell stream so node-targeted MCP jobs
@@ -2678,6 +2723,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		WorkspaceDir:   wsDir,
 		ConfigDir:      ccConfigDir,
 		PermissionsDir: nodePermissionsDir(),
+		BindTickets:    &laneop.BindTickets{},
 		IndexesDir:     jobs.IndexesDirFor(network.GetNodeConfigDir()),
 		// The control-center worker is also a dispatched-work path, so it signs
 		// FILE_INDEX/embedding receipts fail-closed too (aceteam#10876 C7), via the
@@ -2709,14 +2755,57 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// on the control-center-only heartbeat is a documented follow-up, not
 	// silently regressed by this change.
 	//
-	// Same gap for the cache index (citadel #682 P2a): this path never calls
-	// jobs.InitCacheIndexStore, unlike runWork (cmd/work.go). A
-	// MODEL_CACHE_PULL/MODEL_CACHE_EVICT/SERVICE_START dispatched through the
-	// control-center's own consume loop therefore gets a nil cache index
-	// store and skips the write safely (jobs.CacheIndexStore()'s nil
-	// contract) -- consistent with, not worse than, the other TUI-collector
-	// gaps noted above, and not a P2a requirement.
+	// Cache index (citadel #682 P2a, aceteam-ai/citadel-cli#2229): the
+	// control-center worker records MODEL_CACHE_PULL results and resolves
+	// repo-id SERVICE_STARTs through the same store `citadel work` opens, so a
+	// catalog llamacpp deploy resolves the same file here as there. The store
+	// is opened per worker run, after the worker lock above and before the node
+	// job handlers are built. That lock is the same worklock `citadel work`
+	// takes, so the two processes never hold writable stores on the file at
+	// once; the monitor-only branch returned above, so it never opens it.
+	jobs.InitCacheIndexStore(filepath.Join(network.GetNodeConfigDir(), cacheindex.FileName),
+		func(format string, args ...any) { activity("info", fmt.Sprintf(format, args...)) })
+	// Drop the store in the auto-updater's afterCancel hook, which
+	// runWorkerWithAutoUpdater runs BEFORE it releases the worker lock (that
+	// release is deferred first, and the hook fires in the later deferred
+	// closure). A plain deferred reset in this function would instead run only
+	// after runWorkerWithAutoUpdater returned -- i.e. after the lock was already
+	// released -- letting another worker open and write the file while this
+	// process still held a stale in-memory snapshot.
+	//
+	// The source-order test cannot catch that mistake; the lifecycle test
+	// pins that afterCancel runs while the lock is still held.
 	handlers, _ := buildNodeJobHandlers(nodeJobOpts)
+	startNodeLaneBindSocket(ctx, nodeJobOpts)
+
+	// Record and publish usage for jobs this worker runs. runWork does the same
+	// (cmd/work.go); the control center used to discard every UsageRecord, so a
+	// control-center-only node sent no serving node id or signed receipt bodies
+	// to the verifier (citadel-cli#1645). Best-effort: a missing node dir or
+	// store must never stop job consumption.
+	var ccUsageStore *usage.Store
+	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
+		activity("warning", fmt.Sprintf("usage tracking disabled (no node dir): %v", err))
+	} else if store, err := usage.OpenStore(filepath.Join(nodeDir, "usage.db")); err != nil {
+		activity("warning", fmt.Sprintf("usage tracking disabled: %v", err))
+	} else {
+		ccUsageStore = store
+		defer ccUsageStore.Close()
+		if apiSource, ok := source.(*worker.APISource); ok && apiSource != nil {
+			if publishFn := createUsagePublishFn(true, apiSource, "", ""); publishFn != nil {
+				syncer := usage.NewSyncer(usage.SyncerConfig{
+					Store:     ccUsageStore,
+					PublishFn: publishFn,
+					LogFn:     func(level, msg string) { activity(level, msg) },
+				})
+				go func() {
+					if err := syncer.Start(ctx); err != nil && err != context.Canceled {
+						activity("warning", fmt.Sprintf("usage syncer error: %v", err))
+					}
+				}()
+			}
+		}
+	}
 
 	// Create runner with TUI callbacks
 	runner := worker.NewRunner(source, handlers, worker.RunnerConfig{
@@ -2726,11 +2815,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		AgentVersion: Version,
 		Verbose:      false,
 		ActivityFn:   activity, // Route logs through TUI
-		JobRecordFn: func(record usage.UsageRecord) {
-			// Job recording callback - could be extended to pass to TUI
-			// For now, the activity log covers job status
-			_ = record
-		},
+		JobRecordFn: controlCenterJobRecordFn(ccUsageStore, nodeName, func(msg string) {
+			activity("warning", msg)
+		}),
 		// RUNNER-signed dispatched work (LLM_INFERENCE, citadel-cli#1287) signs with
 		// the same convergent identity the handler-signed path uses above.
 		WorkReceiptSigner: ccWorkReceiptSigner,
@@ -2759,6 +2846,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 			refresh: func() {
 				ccAutoUpdateReport.Store(buildAutoUpdateSnapshot(autoUpdatePolicyInputs{}, "periodic", update.InspectSelfUpdateCapability()))
 			},
+			// Runs before runWorkerWithAutoUpdater releases ccWorkerLock; see
+			// the cache-index comment above buildNodeJobHandlers.
+			afterCancel: jobs.ResetCacheIndexStore,
 		})
 }
 

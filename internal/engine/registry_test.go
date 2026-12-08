@@ -177,7 +177,12 @@ func TestRegistryEquivalence(t *testing.T) {
 			// an existing table -- only assert the structural rule this
 			// package's own dialectByEngine encodes: a non-chat-backend
 			// engine carries the zero value.
-			if !chatBackends[name] && spec.Dialect != "" {
+			//
+			// A document_parse engine is the exception (citadel-cli#2298): it
+			// is served through the OpenAI chat surface and needs a dialect so
+			// model discovery can probe it, without being an llm_inference
+			// backend.
+			if !chatBackends[name] && spec.Role != RoleDocumentParse && spec.Dialect != "" {
 				t.Errorf("Dialect = %q, want \"\" (not an llm_inference backend)", spec.Dialect)
 			}
 		})

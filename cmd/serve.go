@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/terminal"
 	"github.com/aceteam-ai/citadel-cli/internal/tlscert"
+	"github.com/aceteam-ai/citadel-cli/internal/usage"
 	"github.com/spf13/cobra"
 )
 
@@ -213,6 +215,20 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// signed link token. Harmless when nothing is exposed.
 	gw.SetMeshResolver(gatewayMeshResolver{})
 	gw.SetV1AllowedLogins(platformAllowedLoginsCached())
+	// Calls served to a verified mesh peer are metered into the node's usage
+	// outbox (drained by the next `citadel work`); without a usage store they
+	// are refused.
+	var serveUsageStore *usage.Store
+	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
+		Log("warning: mesh chat refused (no node dir for usage tracking): %v", err)
+	} else if store, err := usage.OpenStore(filepath.Join(nodeDir, "usage.db")); err != nil {
+		Log("warning: mesh chat refused (usage store unavailable): %v", err)
+	} else {
+		serveUsageStore = store
+		defer store.Close()
+		startHeldMeshChatSweeper(ctx, store, heldMeshChatBound, heldMeshChatSweepInterval)
+	}
+	gw.SetMeshChatMeter(newUsageMeshChatMeter(serveUsageStore, nodeName))
 	if dc := getDeviceConfigFromFile(); dc != nil && dc.OrgID != "" && dc.APIBaseURL != "" {
 		validator := terminal.NewCachingTokenValidator(dc.APIBaseURL, dc.OrgID, dc.DeviceAPIToken, 30*time.Second)
 		if err := validator.Start(); err != nil {
@@ -250,7 +266,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// /v1/embeddings path to the local TEI service (default 127.0.0.1:8102).
 	// TEI exposes the OpenAI-compatible endpoint at the same path, so no prefix
 	// stripping is needed.
-	gw.AddUpstream("/v1/embeddings", &gateway.Upstream{Address: embeddingAddr})
+	gw.AddUpstream("/v1/embeddings", &gateway.Upstream{Address: embeddingAddr, RewriteHost: true})
 
 	// Chat routing (issue #581): expose /v1/chat/completions (+ /v1/completions
 	// and /v1/models) with model->engine resolution so mesh-direct chat to this

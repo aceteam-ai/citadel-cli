@@ -3,6 +3,7 @@ package redact
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFingerprint(t *testing.T) {
@@ -150,5 +151,110 @@ func TestSensitiveCredentialAliases(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestTextRedactsSecretShapes(t *testing.T) {
+	secrets := map[string]string{
+		"github":   "ghp_" + strings.Repeat("a1B2", 9),
+		"aws":      "AKIA" + strings.Repeat("Q", 16),
+		"bearer":   "Authorization: Bearer abcdefghijklmnop0123456789",
+		"jwt":      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r",
+		"password": `{"password": "hunter2hunter2"}`,
+		"url":      "postgres://admin:s3cr3tpw@db.internal/app",
+		"pem":      "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----",
+	}
+	for name, secret := range secrets {
+		got := Text("before " + secret + " after")
+		if !strings.Contains(got, Redacted) || !strings.HasPrefix(got, "before ") {
+			t.Fatalf("%s not redacted: %q", name, got)
+		}
+		for _, frag := range []string{"hunter2", "s3cr3tpw", "MIIEvQ", "abcdefghijklmnop", "ghp_a1B2", "AKIAQQ", "dBjftJeZ"} {
+			if strings.Contains(got, frag) {
+				t.Fatalf("%s leaked %q: %q", name, frag, got)
+			}
+		}
+	}
+	if got := Text("plain words only"); got != "plain words only" {
+		t.Fatalf("clean text altered: %q", got)
+	}
+}
+
+func TestTextRedactsQuotedAndEscapedShapes(t *testing.T) {
+	cases := map[string]string{
+		"basic header":     `{"headers":{"Authorization":"Basic dXNlcjpwbGFudGVkcGFzcw=="}}`,
+		"short quoted":     `{"Authorization":"Bearer abc"}`,
+		"short token":      `{"authorization": "token xy"}`,
+		"escaped export":   `export DB_PASSWORD=\"planted-pw-123\"`,
+		"escaped json":     `curl -d '{\"password\":\"planted-pw-456\"}'`,
+		"plain export":     `export DB_PASSWORD="planted-pw-123"`,
+		"plain json":       `curl -d '{"password":"planted-pw-456"}'`,
+		"sk-proj":          "sk-proj-" + strings.Repeat("aB3_", 12),
+		"sk-ant api":       "sk-ant-api03-" + strings.Repeat("aB3_x", 20) + "AA",
+		"sk-ant oat":       "sk-ant-oat01-" + strings.Repeat("aB3-", 12),
+		"hugging face":     "hf_" + strings.Repeat("aB3dE", 8),
+		"npm":              "npm_" + strings.Repeat("aB3dE", 8),
+		"flag space":       "deploy --password planted-flag-pw now",
+		"flag equals":      "deploy --password=planted-flag-pw now",
+		"flag api key":     "tool --api-key planted-flag-pw",
+		"sshpass":          "sshpass -p planted-flag-pw ssh host",
+		"sshpass quoted":   `sshpass -p 'planted flag pw' ssh host`,
+		"curl user":        "curl -u admin:planted-flag-pw https://x.example",
+		"curl user quoted": `curl --user "admin:planted-flag-pw" https://x.example`,
+		"aws ini":          "aws_secret_access_key = " + strings.Repeat("aB3/", 10),
+		"aws env":          "AWS_SECRET_ACCESS_KEY=" + strings.Repeat("aB3/", 10),
+		"aws json":         `{"aws_secret_access_key":"` + strings.Repeat("aB3/", 10) + `"}`,
+	}
+	for name, in := range cases {
+		got := Text("before " + in + " after")
+		if !strings.Contains(got, Redacted) {
+			t.Fatalf("%s: not redacted: %q", name, got)
+		}
+		for _, frag := range []string{"planted-pw", "planted-flag-pw", "planted flag pw", "dXNlcjpw", "aB3_aB3_", "aB3dEaB3dE", "aB3/aB3/", "Bearer abc", "token xy", "aB3-aB3-"} {
+			if strings.Contains(got, frag) {
+				t.Fatalf("%s leaked %q: %q", name, frag, got)
+			}
+		}
+	}
+	if got := Text("ordinary: user passed the test, --verbose, -u 1000"); got != "ordinary: user passed the test, --verbose, -u 1000" {
+		t.Fatalf("clean text altered: %q", got)
+	}
+}
+
+func TestRangeNeverLeavesAFragmentAtTheCut(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("aB3dE5gH7", 4)
+	for _, cut := range []int{len("xx") + 1, len("xx") + 10, len("xx") + len(secret) - 1} {
+		s := "xx" + secret + "yy"
+		head := Range(s, 0, cut)
+		tail := Range(s, cut, len(s))
+		if strings.Contains(head, "ghp_") || strings.Contains(tail, "aB3dE5") || strings.Contains(head+tail, secret[4:12]) {
+			t.Fatalf("cut %d left a fragment: %q | %q", cut, head, tail)
+		}
+		if !strings.Contains(head, Redacted) || !strings.Contains(tail, Redacted) {
+			t.Fatalf("cut %d: expected the span replaced on both sides: %q | %q", cut, head, tail)
+		}
+	}
+	if Range("abc", 2, 1) != "" || Range("abc", -5, 99) != "abc" {
+		t.Fatal("range bounds")
+	}
+}
+
+func TestTextHasNoSuperlinearCost(t *testing.T) {
+	inputs := []string{
+		strings.Repeat("a", 64<<10),
+		strings.Repeat("password ", 8<<10),
+		strings.Repeat("Authorization: ", 4<<10),
+		strings.Repeat("curl -u ", 8<<10),
+		strings.Repeat("--password ", 6<<10),
+		strings.Repeat("sshpass -p ", 6<<10),
+		strings.Repeat(`\"\'"'`, 8<<10),
+		strings.Repeat("secret_", 9<<10) + "=",
+	}
+	start := time.Now()
+	for _, in := range inputs {
+		_ = Text(in)
+	}
+	if d := time.Since(start); d > 60*time.Second {
+		t.Fatalf("redaction of pathological input took %v", d)
 	}
 }

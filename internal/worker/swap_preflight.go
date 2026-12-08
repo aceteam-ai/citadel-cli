@@ -55,7 +55,7 @@ func (e *SwapPreflightBlockedError) Error() string {
 
 // defaultSwapPreflight is SwapManager.preflight's production wiring: the real
 // status.EngineServeablePreflight, reusing #955's image/weights/disk checks
-// unmodified.
-func defaultSwapPreflight(backend string, sys status.SystemMetrics) (blocked bool, reason string) {
-	return status.EngineServeablePreflight(backend, sys)
+// unmodified, against the compose the swap will start (m.composeDir).
+func (m *SwapManager) defaultSwapPreflight(backend string, sys status.SystemMetrics) (blocked bool, reason string) {
+	return status.EngineServeablePreflight(m.composeDir, backend, sys)
 }
