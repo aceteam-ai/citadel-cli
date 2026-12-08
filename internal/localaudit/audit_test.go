@@ -375,6 +375,148 @@ func TestAppendRefusalWritesUnchainedLog(t *testing.T) {
 	}
 }
 
+// maxLineLen is the longest line in a JSONL file, i.e. the largest single
+// record written.
+func maxLineLen(b []byte) int64 {
+	max := 0
+	for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		if len(line) > max {
+			max = len(line)
+		}
+	}
+	return int64(max)
+}
+
+// The unchained refusal log is bounded: past a fixed cap it rotates to a
+// single refusals.jsonl.1, so repeated refused calls cannot fill the disk
+// (#1585).
+func TestAppendRefusalRotatesAtCap(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "audit")
+	now := time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC)
+	cur := filepath.Join(dir, RefusalFileName)
+	rot := refusalRotatedPath(dir)
+	rec := Record{Actor: "agent", IntendedAction: "click", Class: "W", ResultingAction: "refused", Error: "no owner"}
+	// Append until the log has rotated twice, so the second rotation replaces
+	// the first refusals.jsonl.1 rather than adding a third file.
+	var prev int64
+	rotations := 0
+	for i := 0; rotations < 2; i++ {
+		if i > 100000 {
+			t.Fatal("the refusal log never rotated")
+		}
+		if err := AppendRefusal(dir, rec, now); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(cur)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() < prev {
+			rotations++
+		}
+		prev = fi.Size()
+	}
+	refusals, err := filepath.Glob(filepath.Join(dir, RefusalFileName+"*"))
+	if err != nil || len(refusals) != 2 {
+		t.Fatalf("want exactly the current and one rotated refusal file, got %v (%v)", refusals, err)
+	}
+	curData, err := os.ReadFile(cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotData, err := os.ReadFile(rot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one := maxLineLen(curData)
+	if one == 0 {
+		t.Fatal("the live refusal file should hold the record written after rotation")
+	}
+	if int64(len(curData)) > refusalFileCap+one {
+		t.Fatalf("live refusal file is %d bytes, over the cap plus one record (%d + %d)", len(curData), refusalFileCap, one)
+	}
+	if int64(len(rotData)) < refusalFileCap || int64(len(rotData)) > refusalFileCap+one {
+		t.Fatalf("rotated refusal file is %d bytes, want between the cap and the cap plus one record (%d + %d)", len(rotData), refusalFileCap, one)
+	}
+	for _, data := range [][]byte{curData, rotData} {
+		for i, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+			var r Record
+			if err := json.Unmarshal([]byte(line), &r); err != nil {
+				t.Fatalf("refusal line %d is not a record: %v", i+1, err)
+			}
+		}
+	}
+	// Neither refusal file is part of the chain.
+	if files, err := monthFiles(dir); err != nil || len(files) != 0 {
+		t.Fatalf("refusal files must not become chain files: %v %v", files, err)
+	}
+	if res, err := Verify(dir); err != nil || res.Records != 0 {
+		t.Fatalf("verify with rotated refusals: %+v %v", res, err)
+	}
+}
+
+// Open's retention pass removes the unchained refusal logs once their mtime is
+// older than the retention window, and keeps recent ones (#1585).
+func TestOpenRetentionRemovesStaleRefusalLogs(t *testing.T) {
+	now := time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC)
+	mk := func(t *testing.T) (dir, cur, rot string) {
+		t.Helper()
+		dir = filepath.Join(t.TempDir(), "audit")
+		rec := Record{Actor: "agent", IntendedAction: "click", Class: "W", ResultingAction: "refused"}
+		if err := AppendRefusal(dir, rec, now); err != nil {
+			t.Fatal(err)
+		}
+		cur = filepath.Join(dir, RefusalFileName)
+		rot = refusalRotatedPath(dir)
+		if err := os.Rename(cur, rot); err != nil {
+			t.Fatal(err)
+		}
+		if err := AppendRefusal(dir, rec, now); err != nil {
+			t.Fatal(err)
+		}
+		return dir, cur, rot
+	}
+	touch := func(t *testing.T, p string, at time.Time) {
+		t.Helper()
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("stale", func(t *testing.T) {
+		dir, cur, rot := mk(t)
+		old := now.Add(-DefaultRetention - 24*time.Hour)
+		touch(t, cur, old)
+		touch(t, rot, old)
+		if _, err := Open(dir, 0, fixedClock(now)); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{cur, rot} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("%s should be removed as stale: %v", filepath.Base(p), err)
+			}
+		}
+		if res, err := Verify(dir); err != nil || res.Records != 0 {
+			t.Fatalf("verify after refusal retention: %+v %v", res, err)
+		}
+	})
+
+	t.Run("recent", func(t *testing.T) {
+		dir, cur, rot := mk(t)
+		recent := now.Add(-time.Hour)
+		touch(t, cur, recent)
+		touch(t, rot, recent)
+		if _, err := Open(dir, 0, fixedClock(now)); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{cur, rot} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("%s should be kept: %v", filepath.Base(p), err)
+			}
+		}
+	})
+}
+
 // Goal and Selector stay readable but bounded (#1585).
 func TestAppendBoundsGoalAndSelector(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "audit")

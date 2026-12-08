@@ -12,9 +12,11 @@
 // Calls refused before the owner exists (first-call argument refusals,
 // OwnerError) never reach the chain, which opens only once co-browse owns its
 // state; AppendRefusal keeps them in an unchained refusals.jsonl beside the
-// monthly files. Goal and Selector stay readable free text, bounded in length:
-// the log's purpose is a legible trail for the owner, and both fields are
-// hints the agent itself wrote, not user input.
+// monthly files. That file is bounded: past a fixed cap it rotates to a single
+// refusals.jsonl.1, and Open's retention pass removes both once they are older
+// than the retention window. Goal and Selector stay readable free text,
+// bounded in length: the log's purpose is a legible trail for the owner, and
+// both fields are hints the agent itself wrote, not user input.
 package localaudit
 
 import (
@@ -411,6 +413,19 @@ func (l *Log) Append(r Record) (Record, error) {
 // RefusalFileName is the unchained refusal log beside the monthly chain files.
 const RefusalFileName = "refusals.jsonl"
 
+// refusalFileCap bounds the unchained refusal log. Refusals happen before the
+// owner exists, so a pathological caller could otherwise fill the disk; when
+// the file reaches the cap AppendRefusal rotates it to a single
+// refusals.jsonl.1 (replacing any older copy), so disk use stays at most about
+// twice the cap.
+const refusalFileCap int64 = 1 << 20 // 1 MiB
+
+// refusalRotatedPath is the one rotated refusal file kept beside the current
+// one.
+func refusalRotatedPath(dir string) string {
+	return filepath.Join(dir, RefusalFileName+".1")
+}
+
 // AppendRefusal records a call refused before the owner exists (first-call
 // argument refusals, OwnerError): the chained log opens only once co-browse
 // owns its state, so these refusals would otherwise leave no trace. The
@@ -434,7 +449,19 @@ func AppendRefusal(dir string, r Record, now time.Time) error {
 	if err := ensureDir(dir); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, RefusalFileName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	path := filepath.Join(dir, RefusalFileName)
+	// Rotate before appending, so the current file grows past the cap by at
+	// most the one record being written and total disk use stays bounded.
+	if fi, err := os.Stat(path); err == nil {
+		if fi.Size() >= refusalFileCap {
+			if err := os.Rename(path, refusalRotatedPath(dir)); err != nil {
+				return err
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -476,6 +503,23 @@ func (l *Log) prune() error {
 			}
 			if err := os.Remove(f); err != nil {
 				return fmt.Errorf("apply audit retention: %w", err)
+			}
+		}
+	}
+	// The unchained refusal log is pruned by its own mtime, since the monthly
+	// walk above only sees YYYY-MM.jsonl files.
+	for _, name := range []string{RefusalFileName, RefusalFileName + ".1"} {
+		p := filepath.Join(l.dir, name)
+		fi, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("apply audit retention to %s: %w", name, err)
+		}
+		if fi.ModTime().Before(cutoff) {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("apply audit retention to %s: %w", name, err)
 			}
 		}
 	}
