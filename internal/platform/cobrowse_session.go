@@ -369,10 +369,16 @@ type cobrowseSession struct {
 	// attachMu serializes the human's viewer attaches (check, dispatch, clear).
 	attachMu sync.Mutex
 	// chooser is the pending file chooser, guarded by mu; watchStop ends the
-	// chooser watcher (closed once through watchOnce).
-	chooser   *FileChooserPending
-	watchStop chan struct{}
-	watchOnce sync.Once
+	// chooser watcher (closed once through watchOnce). chooserGen is the
+	// session-wide chooser generation: each recorded chooser gets the next
+	// value as its chooser id (citadel-cli#1738 S3). watchTarget is the page
+	// the tracked watcher's current connection is attached to; an event from
+	// any other target is dropped.
+	chooser     *FileChooserPending
+	chooserGen  uint64
+	watchTarget string
+	watchStop   chan struct{}
+	watchOnce   sync.Once
 	// watchStopped makes a start after any stop a no-op.
 	watchStopped bool
 }
