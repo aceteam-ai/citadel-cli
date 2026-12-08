@@ -11,16 +11,23 @@
 // The requester half's production transport is serviceborrow.NewMeshGateway
 // (verified mesh identity + pinned leaf), wired by #1270's first borrowing
 // caller as the documented two-line network.WhoIsPeer/network.Dial adapter; it
-// is intentionally not given a live caller here (FILE_INDEX borrowing is #1270).
+// is intentionally not given a live caller here (the FILE_INDEX `--embedder`
+// wiring is #1270's remaining slice). This file DOES carry #1270's serving-side
+// model-identity check: the embedding provider advertises the node's real
+// model plus its /info-derived dtype/dim spec (borrowEmbeddingSpecFn), which a
+// borrowing peer confirms via serviceborrow.Advertisement.MatchEmbedding
+// before mixing vectors into its index.
 package cmd
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/aep"
@@ -153,9 +160,10 @@ func buildBorrowServeConfig(deps borrowServerDeps) *gateway.BorrowServeConfig {
 }
 
 // defaultBorrowProviders are the two first adopters, pointed at their loopback
-// services. The advertised model is intentionally unset here (the generic
-// contract advertises kind/version); #1270 wires embedding's real /info-derived
-// model + dtype/dimension checks. Ready is a bounded loopback TCP dial.
+// services. The embedding provider (#1270) advertises the REAL model the node's
+// TEI serves (jobs.ResolveEmbeddingModel: override > CITADEL_EMBEDDING_MODEL >
+// default) plus the /info-derived dtype/dim spec, so a borrower can confirm the
+// vector space before mixing vectors. Ready is a bounded loopback TCP dial.
 func defaultBorrowProviders() map[string]*gateway.BorrowProvider {
 	embeddingUpstream := fmt.Sprintf("127.0.0.1:%d", services.TEIEmbeddingPort)
 	transcribeUpstream := fmt.Sprintf("127.0.0.1:%d", services.TranscribePort)
@@ -165,9 +173,14 @@ func defaultBorrowProviders() map[string]*gateway.BorrowProvider {
 			Upstream:        embeddingUpstream,
 			AllowedSubpaths: map[string]bool{"/v1/embeddings": true},
 			WorkAction:      aep.WorkActionEmbedServed,
-			Identity:        func() serviceborrow.ServiceIdentity { return serviceborrow.ServiceIdentity{Kind: "embedding"} },
-			Capacity:        defaultBorrowCapacity,
-			Ready:           func() bool { return loopbackReady(embeddingUpstream) },
+			Identity: func() serviceborrow.ServiceIdentity {
+				return serviceborrow.ServiceIdentity{Kind: "embedding", Model: jobs.ResolveEmbeddingModel("")}
+			},
+			Capacity: defaultBorrowCapacity,
+			// Resolved at call time through the package var, so a test seam
+			// swapped in after construction is honored.
+			Embedding: func() *serviceborrow.EmbeddingSpec { return borrowEmbeddingSpecFn() },
+			Ready:     func() bool { return loopbackReady(embeddingUpstream) },
 		},
 		"transcription": {
 			Kind:            "transcription",
@@ -179,6 +192,44 @@ func defaultBorrowProviders() map[string]*gateway.BorrowProvider {
 			Ready:           func() bool { return loopbackReady(transcribeUpstream) },
 		},
 	}
+}
+
+// borrowEmbeddingSpecTTL bounds how long the /info-derived embedding identity
+// (dtype/dim) is cached: the advertisement is fetched per borrow decision, but
+// the local TEI's dtype/dim changes only when the operator re-provisions the
+// service, so a short TTL keeps the probe cheap without serving stale identity.
+const borrowEmbeddingSpecTTL = 5 * time.Minute
+
+var (
+	borrowEmbeddingSpecMu     sync.Mutex
+	borrowEmbeddingSpecCached *serviceborrow.EmbeddingSpec
+	borrowEmbeddingSpecAt     time.Time
+)
+
+// borrowEmbeddingSpecFn returns the local TEI's confirmed dtype/dim spec for
+// the borrow advertisement, probing GET /info (cached for borrowEmbeddingSpecTTL)
+// and returning nil when the identity cannot be confirmed — a nil spec makes a
+// dtype/dim-constrained requester refuse this peer (#1270: never mix vectors
+// from an unconfirmed peer). Package var seam so a cmd test never dials a live
+// TEI.
+var borrowEmbeddingSpecFn = currentEmbeddingSpec
+
+func currentEmbeddingSpec() *serviceborrow.EmbeddingSpec {
+	borrowEmbeddingSpecMu.Lock()
+	defer borrowEmbeddingSpecMu.Unlock()
+	if borrowEmbeddingSpecCached != nil && time.Since(borrowEmbeddingSpecAt) < borrowEmbeddingSpecTTL {
+		return borrowEmbeddingSpecCached
+	}
+	info, err := jobs.FetchTEIServiceInfo(context.Background(), jobs.TEIBaseURL())
+	if err != nil {
+		Debug("borrow: TEI identity unconfirmed (%v); embedding borrow will be refused by constrained peers", err)
+		borrowEmbeddingSpecCached = nil
+		borrowEmbeddingSpecAt = time.Now()
+		return nil
+	}
+	borrowEmbeddingSpecCached = &serviceborrow.EmbeddingSpec{Dtype: info.Dtype, Dim: info.Dim}
+	borrowEmbeddingSpecAt = time.Now()
+	return borrowEmbeddingSpecCached
 }
 
 // defaultBorrowCapacity advertises a coarse device hint (GPU presence) so a
