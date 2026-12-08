@@ -129,7 +129,12 @@ class ShadowRoot {
     this.children = children;
     this.activeElement = null;
     this._hit = null;
-    for (var i = 0; i < children.length; i++) { children[i].parentElement = null; children[i]._root = this; }
+    // Light-DOM children assigned to a slot stay parented in the light tree;
+    // only the shadow tree's own children are detached from a parent.
+    for (var i = 0; i < children.length; i++) {
+      if (children[i].parentElement !== host) children[i].parentElement = null;
+      children[i]._root = this;
+    }
   }
   elementFromPoint() { return this._hit; }
   querySelector(sel) { return query(this, sel); }
@@ -189,17 +194,32 @@ var results = {};
   results.shadowUnderButton = clickAt(inner);
 })();
 
-// A light-DOM span assigned to a slot inside a shadow root whose host sits
-// under a button: the click still activates the button, so it stays
-// unresolved. The fake DOM needs assignedSlot for this composed-parent step.
+// A light-DOM span slotted into a host that sits under a light-DOM button.
+// The span is a real child of the host, so the button contains it and closest
+// still reaches the button: the click must resolve as that button.
 (function () {
   var slot = el("slot");
   var inner = el("span", { text: "Go" });
   var host = shadowHost(el("x-host"), [slot]);
+  host.append(inner);
   inner.assignedSlot = slot;
   var send = el("button", { type: "submit", attrs: { id: "send" }, children: [host] });
   mount(inner, [send]);
-  results.slottedUnderButton = clickAt(inner);
+  results.slottedUnderLightButton = clickAt(inner);
+})();
+
+// A light-DOM span slotted into a slot wrapped by a button inside the shadow
+// root. That button does not contain the span, so a click on the span crosses
+// a shadow boundary into an actionable ancestor and stays unresolved.
+(function () {
+  var slot = el("slot");
+  var inner = el("span", { text: "Go" });
+  var send = el("button", { type: "submit", attrs: { id: "send" }, children: [slot] });
+  var host = shadowHost(el("x-host"), [send]);
+  host.append(inner);
+  inner.assignedSlot = slot;
+  mount(inner, [host]);
+  results.slottedUnderShadowButton = clickAt(inner);
 })();
 
 // An actionable ancestor in the same tree that closest already finds is not a
@@ -320,7 +340,7 @@ func runTargetProbe(t *testing.T) map[string]TargetInfo {
 func TestTargetProbeComposedAncestorsAndLabelForwarding(t *testing.T) {
 	res := runTargetProbe(t)
 
-	for _, name := range []string{"shadowUnderLabel", "shadowUnderButton", "slottedUnderButton"} {
+	for _, name := range []string{"shadowUnderLabel", "shadowUnderButton", "slottedUnderShadowButton"} {
 		got := res[name]
 		if got.Resolved {
 			t.Fatalf("%s: a click across a shadow boundary under an actionable ancestor must be unresolved: %+v", name, got)
@@ -328,6 +348,13 @@ func TestTargetProbeComposedAncestorsAndLabelForwarding(t *testing.T) {
 		if !strings.Contains(got.Reason, "shadow root") {
 			t.Fatalf("%s: reason does not explain the shadow boundary: %q", name, got.Reason)
 		}
+	}
+
+	// A light-DOM child slotted into a host under a light-DOM button is still
+	// that button's descendant: contains is true, so closest resolves it.
+	lightSlot := res["slottedUnderLightButton"]
+	if !lightSlot.Resolved || lightSlot.Tag != "button" {
+		t.Fatalf("a slotted light-DOM click under a light-DOM button was not resolved as the button: %+v", lightSlot)
 	}
 
 	// Light-DOM ancestors that closest already reaches must not be mistaken for
