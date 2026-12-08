@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/procscope"
+	"github.com/aceteam-ai/citadel-cli/internal/toolchain"
 )
 
 var ErrManager = errors.New("declared session ownership or lifecycle unconfirmed")
@@ -52,6 +53,9 @@ type Manager struct {
 	executable string
 	version    string
 	ops        managerOps
+	// checkToolchain is the preflight seam. Production leaves it nil and runs the
+	// declaration's manifest against its own runtime before any launch.
+	checkToolchain func(context.Context, Declaration) (toolchain.Report, error)
 }
 
 func NewManager(store *Store, executable, version string) (*Manager, error) {
@@ -290,6 +294,22 @@ func (m *Manager) change(ctx context.Context, name string, restart bool) (Manage
 	checked, current, err := m.declaration(name)
 	if err != nil || checked.FileRevision != snapshot.FileRevision || current.Revision != declaration.Revision {
 		return ManagedStatus{Name: name, Classification: "config_conflict"}, ErrConflict
+	}
+	// The toolchain preflight runs before any reservation, marker or process is
+	// touched: an unsatisfied declaration refuses with its diff and leaves the
+	// node exactly as it was.
+	if declaration.Toolchain != nil {
+		check := m.checkToolchain
+		if check == nil {
+			check = CheckToolchain
+		}
+		report, err := check(ctx, declaration)
+		if err != nil {
+			if errors.Is(err, ErrToolchainUnsatisfied) {
+				return ManagedStatus{Name: name, Classification: toolchain.ReasonToolchainUnsatisfied}, errors.Join(ErrToolchainUnsatisfied, errors.New(report.Refusal()))
+			}
+			return ManagedStatus{Name: name, Classification: "toolchain_unobserved"}, errors.Join(ErrToolchainUnobserved, err)
+		}
 	}
 	status, socket, observeErr := m.observe(ctx, declaration, session)
 	if restart {
