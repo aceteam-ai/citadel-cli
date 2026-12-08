@@ -13,6 +13,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
+	"github.com/aceteam-ai/citadel-cli/services"
 )
 
 func TestManagedUpdateDiagnosticsPreservesEveryObservedUnit(t *testing.T) {
@@ -587,5 +588,132 @@ func TestIntentionalManualUpdatePolicyIsInformational(t *testing.T) {
 	renderDoctorReport(&out, doctorReport{updateDiagnostics: []service.WorkerUpdateDiagnostic{check}})
 	if !strings.Contains(out.String(), "[INFO] fixture") || strings.Contains(out.String(), "[WARN] fixture") {
 		t.Fatalf("doctor policy not informational: %q", out.String())
+	}
+}
+
+func TestDoctorMeshChatSection(t *testing.T) {
+	yes := func(int) bool { return true }
+	no := func(int) bool { return false }
+	present := func(string) bool { return true }
+	absent := func(string) bool { return false }
+	off := meshChatSocketPlan{}
+
+	t.Run("serving gateway and enabled client socket", func(t *testing.T) {
+		plan := meshChatSocketPlan{Enabled: true, Path: "/run/mc/client.sock", UIDs: []uint32{1001, 1002}}
+		st := meshChatDoctorFrom(gatewayFacts{Port: 8443, MeshIP: "100.64.0.9"}, true, yes, plan, present)
+		var buf bytes.Buffer
+		renderMeshChatDoctor(&buf, st)
+		out := buf.String()
+		for _, want := range []string{"MESH CHAT", "serves mesh chat", "port 8443", "metered", "client socket enabled at /run/mc/client.sock", "1001, 1002", "socket present"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing %q in:\n%s", want, out)
+			}
+		}
+		if st.ServingWarn || st.ClientWarn {
+			t.Errorf("a healthy node must not warn: %+v", st)
+		}
+	})
+	t.Run("no gateway recorded", func(t *testing.T) {
+		st := meshChatDoctorFrom(gatewayFacts{}, false, yes, off, absent)
+		if !strings.Contains(st.Serving, "does not serve mesh chat") || st.ServingWarn {
+			t.Errorf("%+v", st)
+		}
+		if !strings.Contains(st.Client, "not enabled") || !strings.Contains(st.Client, "client_socket_uids") {
+			t.Errorf("%+v", st)
+		}
+	})
+	t.Run("recorded but not listening or no mesh listener", func(t *testing.T) {
+		if st := meshChatDoctorFrom(gatewayFacts{Port: 8443, MeshIP: "100.64.0.9"}, true, no, off, absent); !st.ServingWarn || !strings.Contains(st.Serving, "nothing answers") {
+			t.Errorf("%+v", st)
+		}
+		if st := meshChatDoctorFrom(gatewayFacts{Port: 8443}, true, yes, off, absent); !st.ServingWarn || !strings.Contains(st.Serving, "no mesh listener") {
+			t.Errorf("%+v", st)
+		}
+	})
+	t.Run("client socket refused config and not yet created", func(t *testing.T) {
+		st := meshChatDoctorFrom(gatewayFacts{}, false, yes, meshChatSocketPlan{Reason: "mesh-chat.yaml is writable by another user"}, absent)
+		if !st.ClientWarn || !strings.Contains(st.Client, "disabled: mesh-chat.yaml is writable") {
+			t.Errorf("%+v", st)
+		}
+		st = meshChatDoctorFrom(gatewayFacts{}, false, yes, meshChatSocketPlan{Enabled: true, Path: "/p", UIDs: []uint32{7}}, absent)
+		if !strings.Contains(st.Client, "not present yet") {
+			t.Errorf("%+v", st)
+		}
+	})
+	t.Run("section never changes the exit decision", func(t *testing.T) {
+		r := doctorReport{dockerHealth: platform.DockerHealth{OK: true}, meshChat: &meshChatDoctorStatus{ServingWarn: true, ClientWarn: true}}
+		if !r.ok() {
+			t.Error("informational mesh chat warnings must not fail doctor")
+		}
+	})
+}
+
+func TestDoctorReportRendersMeshChatSection(t *testing.T) {
+	var buf bytes.Buffer
+	renderDoctorReport(&buf, doctorReport{meshChat: &meshChatDoctorStatus{Serving: "serves mesh chat: x", Client: "client socket enabled: y"}})
+	if !strings.Contains(buf.String(), "MESH CHAT") || !strings.Contains(buf.String(), "serves mesh chat: x") {
+		t.Errorf("section missing from the full report:\n%s", buf.String())
+	}
+}
+
+// TestPopulateHardwareTargetNamesMissingVariants pins citadel-cli#1367's doctor
+// wiring: the detected target is recorded once and every manifest engine without
+// a variant for it is named, while custom modules are ignored.
+func TestPopulateHardwareTargetNamesMissingVariants(t *testing.T) {
+	r := doctorReport{}
+	populateHardwareTarget(&r, "linux", func() int { return 0 }, []string{"ollama", "vllm", "custom-module"})
+
+	if r.hardwareTarget != services.TargetLinuxCPU || !r.hardwareTargetKnown {
+		t.Fatalf("target = (%q, known=%v), want linux-cpu detected", r.hardwareTarget, r.hardwareTargetKnown)
+	}
+	want := []services.MissingComposeVariant{{
+		Engine: "vllm", Target: services.TargetLinuxCPU,
+		Reason: "requires an NVIDIA GPU (CUDA-only image and/or mandatory nvidia runtime)",
+	}}
+	if !reflect.DeepEqual(r.missingVariants, want) {
+		t.Errorf("missing variants = %#v, want %#v", r.missingVariants, want)
+	}
+}
+
+// TestRenderDoctorReport_HardwareTargetAndGaps pins the rendered section: the
+// node's target is visible and a manifest engine with no variant is a named
+// warning that does not flip the exit code.
+func TestRenderDoctorReport_HardwareTargetAndGaps(t *testing.T) {
+	r := doctorReport{
+		dockerHealth:        platform.DockerHealth{OK: true},
+		doctor:              healthyDoctorPayload(),
+		hardwareTarget:      services.TargetLinuxCPU,
+		hardwareTargetKnown: true,
+		missingVariants: []services.MissingComposeVariant{{
+			Engine: "vllm", Target: services.TargetLinuxCPU, Reason: "requires an NVIDIA GPU",
+		}},
+	}
+	var buf bytes.Buffer
+	renderDoctorReport(&buf, r)
+	out := buf.String()
+	for _, want := range []string{
+		"HARDWARE TARGET",
+		"[OK] linux-cpu",
+		"[WARN] vllm: no compose variant for linux-cpu (requires an NVIDIA GPU)",
+		"Overall: OK",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered report missing %q\nfull output:\n%s", want, out)
+		}
+	}
+	if !r.ok() {
+		t.Error("informational missing-variant warnings must not fail doctor")
+	}
+}
+
+func TestRenderDoctorReport_HardwareTargetUnknown(t *testing.T) {
+	var buf bytes.Buffer
+	renderDoctorReport(&buf, doctorReport{
+		hardwareTarget:      services.TargetLinuxNVIDIA,
+		hardwareTargetKnown: false,
+	})
+	out := buf.String()
+	if !strings.Contains(out, "NVIDIA default assumed") || !strings.Contains(out, "linux-nvidia") {
+		t.Errorf("unknown probe should render as an assumption:\n%s", out)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cacheindex"
 	"github.com/aceteam-ai/citadel-cli/internal/capabilities"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
@@ -27,6 +28,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
 	"github.com/aceteam-ai/citadel-cli/internal/instance"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/laneop"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
@@ -1733,6 +1735,14 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				// v2.57.0 (#426). composeEnvForService additionally supplies the
 				// #1023 CITADEL_<SVC>_BIND entry so a `bind: all` engine started
 				// from the TUI is not silently reverted to loopback.
+				// aceteam-ai/citadel-cli#2067: refuse the up itself when the workspace
+				// cannot be resolved; the compose run must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot start %s: %w", name, err)
+				}
 				ccCmd := composeCommandFor(rt, composeArgs...)
 				ccCmd.Env = composeEnvForService(name)
 				return ccCmd.Run()
@@ -1832,6 +1842,14 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 				// being silently reverted to loopback.
 				if w := serviceBindExposureWarning(service, configDir); w != "" {
 					clilog.Writef("warning", "%s", w)
+				}
+				// aceteam-ai/citadel-cli#2067: refuse the force-recreate up itself when
+				// the workspace cannot be resolved; it must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot restart %s: %w", name, err)
 				}
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")
 				cmd := composeCommandFor(rt, restartArgs...)
@@ -2705,6 +2723,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		WorkspaceDir:   wsDir,
 		ConfigDir:      ccConfigDir,
 		PermissionsDir: nodePermissionsDir(),
+		BindTickets:    &laneop.BindTickets{},
 		IndexesDir:     jobs.IndexesDirFor(network.GetNodeConfigDir()),
 		// The control-center worker is also a dispatched-work path, so it signs
 		// FILE_INDEX/embedding receipts fail-closed too (aceteam#10876 C7), via the
@@ -2736,14 +2755,28 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// on the control-center-only heartbeat is a documented follow-up, not
 	// silently regressed by this change.
 	//
-	// Same gap for the cache index (citadel #682 P2a): this path never calls
-	// jobs.InitCacheIndexStore, unlike runWork (cmd/work.go). A
-	// MODEL_CACHE_PULL/MODEL_CACHE_EVICT/SERVICE_START dispatched through the
-	// control-center's own consume loop therefore gets a nil cache index
-	// store and skips the write safely (jobs.CacheIndexStore()'s nil
-	// contract) -- consistent with, not worse than, the other TUI-collector
-	// gaps noted above, and not a P2a requirement.
+	// Cache index (citadel #682 P2a, aceteam-ai/citadel-cli#2229): the
+	// control-center worker records MODEL_CACHE_PULL results and resolves
+	// repo-id SERVICE_STARTs through the same store `citadel work` opens, so a
+	// catalog llamacpp deploy resolves the same file here as there. The store
+	// is opened per worker run, after the worker lock above and before the node
+	// job handlers are built. That lock is the same worklock `citadel work`
+	// takes, so the two processes never hold writable stores on the file at
+	// once; the monitor-only branch returned above, so it never opens it.
+	jobs.InitCacheIndexStore(filepath.Join(network.GetNodeConfigDir(), cacheindex.FileName),
+		func(format string, args ...any) { activity("info", fmt.Sprintf(format, args...)) })
+	// Drop the store in the auto-updater's afterCancel hook, which
+	// runWorkerWithAutoUpdater runs BEFORE it releases the worker lock (that
+	// release is deferred first, and the hook fires in the later deferred
+	// closure). A plain deferred reset in this function would instead run only
+	// after runWorkerWithAutoUpdater returned -- i.e. after the lock was already
+	// released -- letting another worker open and write the file while this
+	// process still held a stale in-memory snapshot.
+	//
+	// The source-order test cannot catch that mistake; the lifecycle test
+	// pins that afterCancel runs while the lock is still held.
 	handlers, _ := buildNodeJobHandlers(nodeJobOpts)
+	startNodeLaneBindSocket(ctx, nodeJobOpts)
 
 	// Record and publish usage for jobs this worker runs. runWork does the same
 	// (cmd/work.go); the control center used to discard every UsageRecord, so a
@@ -2813,6 +2846,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 			refresh: func() {
 				ccAutoUpdateReport.Store(buildAutoUpdateSnapshot(autoUpdatePolicyInputs{}, "periodic", update.InspectSelfUpdateCapability()))
 			},
+			// Runs before runWorkerWithAutoUpdater releases ccWorkerLock; see
+			// the cache-index comment above buildNodeJobHandlers.
+			afterCancel: jobs.ResetCacheIndexStore,
 		})
 }
 

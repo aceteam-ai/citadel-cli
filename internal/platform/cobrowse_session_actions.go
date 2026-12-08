@@ -190,6 +190,32 @@ func (m *CobrowseSessionManager) ViewerHasControl(id string) bool {
 	return s.state == SessionAttached && s.explicitHandoff
 }
 
+// markAction records when the agent last ran an action on this session. It is
+// the stream's agent-activity signal (citadel-cli#1631); human-viewer paths such
+// as NavigateAsHuman deliberately never call it.
+func (s *cobrowseSession) markAction() {
+	s.mu.Lock()
+	s.lastActionAt = time.Now()
+	s.mu.Unlock()
+}
+
+// LastActionAt reports when the agent last ran an action on one session. ok is
+// false for an unknown session or when the agent has not acted on it yet.
+func (m *CobrowseSessionManager) LastActionAt(id string) (time.Time, bool) {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil {
+		return time.Time{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastActionAt.IsZero() {
+		return time.Time{}, false
+	}
+	return s.lastActionAt, true
+}
+
 // driverFor projects humanDrivingLocked's bool onto the reported CobrowseDriver
 // value.
 func driverFor(humanDriving bool) CobrowseDriver {
@@ -459,6 +485,7 @@ func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus
 		st.URL = ps.URL
 	}
 	st.Title = ps.Title
+	s.markAction()
 	return withBrowserInterstitial(st), nil
 }
 
@@ -611,7 +638,7 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 	if selector == "" && (x == nil || y == nil) {
 		return CobrowseSessionStatus{}, fmt.Errorf("click requires a 'selector' or both 'x' and 'y'")
 	}
-	return s.runAction(b, p, "click", func(r *actionRun) error {
+	st, err := s.runAction(b, p, "click", func(r *actionRun) error {
 		var cx, cy float64
 		if selector != "" {
 			if !guarded {
@@ -663,6 +690,11 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 		r.eff.Clicked = true
 		return nil
 	})
+	if err != nil {
+		return st, err
+	}
+	s.markAction()
+	return st, nil
 }
 
 // Type inserts text into whatever element currently holds focus in one
@@ -774,7 +806,7 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 	if selector == "" && (x == nil || y == nil) {
 		return CobrowseSessionStatus{}, fmt.Errorf("scroll requires selector or x and y")
 	}
-	return s.runAction(b, p, "scroll", func(r *actionRun) error {
+	st, err := s.runAction(b, p, "scroll", func(r *actionRun) error {
 		var cx, cy float64
 		if selector != "" {
 			var err error
@@ -792,6 +824,11 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 		_, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": cx, "y": cy, "deltaX": dx, "deltaY": dy})
 		return err
 	})
+	if err != nil {
+		return st, err
+	}
+	s.markAction()
+	return st, nil
 }
 
 // Extract reads the text content (and, optionally, named attribute values) of

@@ -1415,3 +1415,59 @@ func min(a, b int) int {
 	}
 	return b
 }
+
+// TestFileIndexTruncatedTailAppendReindexes is the regression test for issue
+// #1283: a file larger than the read budget is indexed by its head, and an
+// append to its tail (past the budget, head unchanged) must force a re-index
+// on the next run instead of being skipped as unchanged.
+func TestFileIndexTruncatedTailAppendReindexes(t *testing.T) {
+	tei := fakeTEI(t)
+	t.Setenv("CITADEL_TEI_URL", tei.URL)
+	t.Setenv("CITADEL_INDEX_DB", "")
+	t.Setenv("CITADEL_INDEX_HNSW", "false")
+	ws := t.TempDir()
+	path := filepath.Join(ws, "large.md")
+	head := strings.Repeat("alpha beta gamma delta. ", 20)
+	if err := os.WriteFile(path, []byte(head+"original tail"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "index.db")
+	idx := NewFileIndexHandler(ws, dbPath)
+	payload := map[string]string{"path": ws, "max_file_bytes": "128"}
+	run := func(id string) map[string]any {
+		t.Helper()
+		out, err := idx.Execute(JobContext{}, &nexus.Job{ID: id, Type: "FILE_INDEX", Payload: payload})
+		if err != nil {
+			t.Fatalf("FILE_INDEX %s: %v", id, err)
+		}
+		var res map[string]any
+		if err := json.Unmarshal(out, &res); err != nil {
+			t.Fatalf("unmarshal index result %s: %v", id, err)
+		}
+		return res
+	}
+	res := run("j1")
+	if res["files_indexed"].(float64) != 1 || res["files_truncated"].(float64) != 1 {
+		t.Fatalf("first run should index the truncated head, got %v", res)
+	}
+	// Unchanged large file still skips.
+	res = run("j2")
+	if res["files_indexed"].(float64) != 0 || res["files_skipped"].(float64) != 1 {
+		t.Fatalf("unchanged truncated file should skip, got %v", res)
+	}
+	// Append past the read budget; the indexed head does not change.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(" omega tail edit past the budget"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	res = run("j3")
+	if res["files_indexed"].(float64) != 1 || res["files_skipped"].(float64) != 0 {
+		t.Fatalf("tail append past the budget should re-index, got %v", res)
+	}
+}

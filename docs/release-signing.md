@@ -115,6 +115,16 @@ the result and leaves a draft. After inspection, the separate
 See [macOS maintainer notarization](macos-notarization.md) for
 keychain setup, Gatekeeper behavior and partial-draft recovery.
 
+### Engine image smoke step
+
+Before the `VERSION` bump PR merges, the release operator runs
+`scripts/smoke-llamacpp-image.sh --model <small.gguf>` (and once more with
+`--variant cpu`) against the llama.cpp image pinned in the embedded compose
+files, using a small local GGUF. It does not run in CI because it needs a model
+file and a container runtime. A failure blocks the release until the pin is
+fixed or bumped. The pin, its tests and the bump procedure are in
+[llama.cpp engine image pin](llamacpp-image-pin.md).
+
 ### Where tags are created
 
 The repository's `protect-release-tags` ruleset covers `refs/tags/v*`

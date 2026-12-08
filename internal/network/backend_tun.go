@@ -15,6 +15,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/catrust"
 	"github.com/tailscale/wireguard-go/tun"
+	"golang.org/x/sync/singleflight"
 	"tailscale.com/client/local"
 
 	"tailscale.com/client/tailscale/apitype"
@@ -83,6 +84,16 @@ type tunBackend struct {
 	srvStop  context.CancelFunc
 	srvDone  chan struct{}
 	devClose func()
+
+	// statusFn overrides the in-process LocalBackend status call in tests,
+	// which need to simulate a lookup that blocks. Production leaves it nil
+	// and Status uses lb.Status.
+	statusFn func() *ipnstate.Status
+
+	// statusGroup collapses concurrent status lookups onto one in-flight call.
+	// The lookup cannot be canceled, so a stalled backend would otherwise
+	// accumulate one waiting goroutine per timed-out caller.
+	statusGroup singleflight.Group
 }
 
 // DefaultTUNName is the interface citadel asks the OS for. On macOS the name
@@ -348,17 +359,48 @@ func (b *tunBackend) Close() error {
 }
 
 func (b *tunBackend) Status(ctx context.Context) (*ipnstate.Status, error) {
-	b.mu.Lock()
-	lb := b.lb
-	b.mu.Unlock()
-	if lb == nil {
-		return nil, fmt.Errorf("not connected to network")
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return lb.Status(), nil
+	b.mu.Lock()
+	lb, statusFn := b.lb, b.statusFn
+	b.mu.Unlock()
+	if statusFn == nil {
+		if lb == nil {
+			return nil, fmt.Errorf("not connected to network")
+		}
+		statusFn = lb.Status
+	}
+	return b.statusWithContext(ctx, statusFn)
+}
+
+// statusWithContext runs an in-process status lookup that cannot itself be
+// canceled, returning as soon as ctx is done instead of waiting on the
+// backend lock. Concurrent callers share one in-flight lookup, so a stuck
+// backend leaves at most one waiting goroutine rather than one per caller.
+func (b *tunBackend) statusWithContext(ctx context.Context, status func() *ipnstate.Status) (*ipnstate.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ch := b.statusGroup.DoChan("status", func() (any, error) {
+		return status(), nil
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		st, _ := res.Val.(*ipnstate.Status)
+		return st, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (b *tunBackend) TailscaleIPs() (netip.Addr, netip.Addr) {
-	st, err := b.Status(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), meshIPsTimeout)
+	defer cancel()
+	st, err := b.Status(ctx)
 	if err != nil || st == nil || st.Self == nil {
 		return netip.Addr{}, netip.Addr{}
 	}
@@ -404,6 +446,18 @@ func (b *tunBackend) WhoIs(ctx context.Context, remoteAddr string) (*apitype.Who
 		return nil, fmt.Errorf("not connected to network")
 	}
 	return lc.WhoIs(ctx, remoteAddr)
+}
+
+// Redial re-establishes the running LocalBackend's control/map session with
+// its existing node key and prefs. No credential is minted or applied.
+func (b *tunBackend) Redial(ctx context.Context) error {
+	b.mu.Lock()
+	lb := b.lb
+	b.mu.Unlock()
+	if lb == nil {
+		return fmt.Errorf("not connected to network")
+	}
+	return lb.Start(ipn.Options{})
 }
 
 func (b *tunBackend) Reauth(ctx context.Context, authKey string) error {

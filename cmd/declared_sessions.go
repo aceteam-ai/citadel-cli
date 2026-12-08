@@ -89,6 +89,7 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 	parent.PersistentFlags().StringVar(&nodeDir, "node-config-dir", "", "Existing node configuration directory (defaults to this node's configuration)")
 	parent.AddCommand(newLaneInventoryCommand(&nodeDir, collectNativeLaneInventory))
 	parent.AddCommand(newSessionFindCommand(&nodeDir, sessionsearch.Native, collectNativeSessionPlacement))
+	parent.AddCommand(newSessionShowCommand(&nodeDir, openNativeTranscript, collectNativeSessionPlacement))
 	parent.AddCommand(newContainerSessionCommands(&nodeDir)...)
 	for _, action := range []string{"list", "status", "start", "stop", "restart"} {
 		action := action

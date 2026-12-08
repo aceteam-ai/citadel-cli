@@ -13,6 +13,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/laneop"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	svcports "github.com/aceteam-ai/citadel-cli/services"
 )
 
 // wiredLegacyPasscodeLockout is the production config.LegacyPasscodeLockout
@@ -30,6 +31,11 @@ var wiredLegacyPasscodeLockout func() config.PasscodeAttemptLimiter
 func TestMain(m *testing.M) {
 	// LANE_OPERATION's advertisement probes tmux. No cmd test may reach the
 	// real tmux binary or a real tmux server.
+	// No cmd test reads a node manifest for its model-store configuration (#2203):
+	// the pure builders take it as a parameter, and the seam the start paths and
+	// the job provider use defaults to "none configured". A test that needs a
+	// store overrides nodeModelStoreConfig itself.
+	nodeModelStoreConfig = func() svcports.ModelStoreConfig { return svcports.ModelStoreConfig{} }
 	nativeLaneExec = func() laneop.Exec {
 		return func(context.Context, []byte, ...string) ([]byte, error) { return nil, laneop.ErrTmuxUnavailable }
 	}

@@ -365,6 +365,8 @@ var bindHatchEngineHostPorts = map[string]struct {
 	"llamacpp":      {EnvLlamacppBind, "${" + EnvLlamacppHostPort + "}"},
 	"bonsai":        {EnvBonsaiBind, "${" + EnvBonsaiHostPort + "}"},
 	"unlimited-ocr": {EnvUnlimitedOCRBind, "${" + EnvUnlimitedOCRHostPort + "}"},
+	// citadel-cli#2298: the granite-docling document_parse engine.
+	"granite-docling": {EnvGraniteDoclingBind, "${" + EnvGraniteDoclingHostPort + "}"},
 	// aceteam-ai/citadel-cli#1060 sweep: extraction/diffusers joined the hatch
 	// with the same bare ${...HOST_PORT} token form (their :? guards were
 	// dropped to mirror #1023's vllm/llamacpp exactly).
@@ -480,10 +482,15 @@ var bindHatchLiteralHostPortEngines = map[string]struct {
 // not add an entry here without a reason a reviewer can check against the
 // actual compose file.
 //
-// services/compose/claudecode.yml and hermes.yml bind loopback but are NOT
-// covered by this sweep (or listed here): neither is embedded into ServiceMap.
-// They are reference copies in this repo; the live catalog modules live in
-// aceteam-ai/citadel-services and need their own source check.
+// services/compose/claudecode.yml and services/compose/hermes.yml are the
+// standalone reference composes; neither is embedded into ServiceMap, so this
+// sweep skips them. The Hermes reference copy's module counterpart in this repo
+// is services/hermes-service/compose.yml (claudecode's is
+// services/claudecode-service/compose.yml). That Hermes module is NOT yet
+// published as `services/hermes/compose.yml` in aceteam-ai/citadel-services; if
+// it is published later, the catalog copy there needs its own source check.
+// TestComposeHostPublishesAreLoopback covers the standalone and module copies
+// in this repo.
 var nonLoopbackServiceMapAllowlist = map[string]string{
 	// extraction/diffusers/transcribe moved to a loopback default in the
 	// aceteam-ai/citadel-cli#1060 sweep (bind hatch), so they are no longer
