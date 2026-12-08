@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 	"github.com/aceteam-ai/citadel-cli/internal/workflow"
@@ -158,4 +159,32 @@ func TestBuildNodeJobHandlersReturnsSwapManager(t *testing.T) {
 			t.Errorf("swapper = %v, want nil under CITADEL_MODEL_HOTSWAP=false", swapper)
 		}
 	})
+}
+
+// TestPreparePrivilegedNodeWorkerRestartEndsInManagedUnitRestart verifies the
+// WORKER_CONTROL drain-then-restart gate lands in attemptManagedUnitRestart,
+// preferring an explicit unit restart over exit-restarting (issue #1557).
+func TestPreparePrivilegedNodeWorkerRestartEndsInManagedUnitRestart(t *testing.T) {
+	origRestart, origExit := restartManagedWorkerUnit, processExiter
+	defer func() { restartManagedWorkerUnit, processExiter = origRestart, origExit }()
+	restarted := make(chan struct{}, 1)
+	exited := make(chan int, 1)
+	restartManagedWorkerUnit = func() error { restarted <- struct{}{}; return nil }
+	processExiter = func(code int) { exited <- code }
+
+	commit, cancel, err := preparePrivilegedNodeWorkerRestart()
+	if err != nil {
+		t.Fatalf("preparePrivilegedNodeWorkerRestart() error = %v", err)
+	}
+	if commit == nil || cancel == nil {
+		t.Fatal("preparePrivilegedNodeWorkerRestart() returned nil gates")
+	}
+	commit()
+	select {
+	case <-restarted:
+	case code := <-exited:
+		t.Fatalf("drain-then-restart exited with %d instead of requesting a unit restart", code)
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain-then-restart did not request an explicit unit restart")
+	}
 }

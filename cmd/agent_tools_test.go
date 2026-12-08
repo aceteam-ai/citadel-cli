@@ -554,3 +554,68 @@ func TestExposeGuardsRefuseSelfMeshIPv6OnOwnListenerPorts(t *testing.T) {
 		t.Errorf("non-listener mesh IPv6 target: target = %q, error = %v", target, err)
 	}
 }
+
+// TestUnitOwnsProcess verifies the guard that keeps an explicit restart from
+// targeting a discovered unit that merely runs the same executable but did not
+// launch this process.
+func TestUnitOwnsProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cgroup string
+		unit   string
+		want   bool
+	}{
+		{name: "system unit", cgroup: "0::/system.slice/citadel-worker.service\n", unit: "citadel-worker", want: true},
+		{name: "legacy controller line", cgroup: "1:name=systemd:/system.slice/citadel-worker.service\n", unit: "citadel-worker", want: true},
+		{name: "user manager", cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/citadel-worker.service\n", unit: "citadel-worker", want: true},
+		{name: "different unit", cgroup: "0::/system.slice/citadel.service\n", unit: "citadel-worker", want: false},
+		{name: "prefix lookalike", cgroup: "0::/system.slice/xcitadel-worker.service\n", unit: "citadel-worker", want: false},
+		{name: "suffix lookalike", cgroup: "0::/system.slice/citadel-worker.service.bak\n", unit: "citadel-worker", want: false},
+		{name: "empty input", cgroup: "", unit: "citadel-worker", want: false},
+		{name: "garbage input", cgroup: "not a cgroup line\n", unit: "citadel-worker", want: false},
+		{name: "root path", cgroup: "0::/\n", unit: "citadel-worker", want: false},
+		{name: "empty unit name", cgroup: "0::/system.slice/citadel-worker.service\n", unit: "", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := unitOwnsProcess(tc.cgroup, tc.unit); got != tc.want {
+				t.Errorf("unitOwnsProcess(%q, %q) = %t, want %t", tc.cgroup, tc.unit, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAttemptManagedUnitRestartFallsBackToExit pins that a unit-ownership (or
+// any other restart) refusal still falls back to the non-zero exit, so a node
+// is never left dead.
+func TestAttemptManagedUnitRestartFallsBackToExit(t *testing.T) {
+	origRestart, origExit := restartManagedWorkerUnit, processExiter
+	defer func() { restartManagedWorkerUnit, processExiter = origRestart, origExit }()
+	restartManagedWorkerUnit = func() error { return errors.New("discovered unit citadel-worker.service does not own this process") }
+	exited := make(chan int, 1)
+	processExiter = func(code int) { exited <- code }
+
+	attemptManagedUnitRestart()
+	select {
+	case code := <-exited:
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("fallback process exit was never requested")
+	}
+}
+
+// TestAttemptManagedUnitRestartDoesNotExitOnSuccess pins that an accepted
+// explicit restart does not also exit the process.
+func TestAttemptManagedUnitRestartDoesNotExitOnSuccess(t *testing.T) {
+	origRestart, origExit := restartManagedWorkerUnit, processExiter
+	defer func() { restartManagedWorkerUnit, processExiter = origRestart, origExit }()
+	restarted := false
+	restartManagedWorkerUnit = func() error { restarted = true; return nil }
+	processExiter = func(int) { t.Error("must not exit once the unit restart was requested") }
+
+	attemptManagedUnitRestart()
+	if !restarted {
+		t.Fatal("explicit unit restart was never requested")
+	}
+}

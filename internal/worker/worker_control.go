@@ -271,9 +271,10 @@ func (h *WorkerControlHandler) Abort(job *Job) error {
 	return nil
 }
 
-// PrepareWorkerRestart creates a delayed process exit behind an infallible
-// commit gate. Production's exit callback is the existing processExiter(1),
-// which does not return. A cancel before commit prevents the exit entirely.
+// PrepareWorkerRestart creates a delayed exit behind an infallible commit
+// gate. Production's callback is attemptManagedUnitRestart (cmd/agent_tools.go),
+// which prefers an explicit unit restart and exits non-zero only as a fallback.
+// A cancel before commit prevents the restart entirely.
 func PrepareWorkerRestart(exit func()) (func(), func(), error) {
 	if exit == nil {
 		return nil, nil, errors.New("worker exit callback is unavailable")

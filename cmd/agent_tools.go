@@ -184,7 +184,51 @@ func defaultRestartManagedWorkerUnit() error {
 		}
 		return errors.New("no single verified managed unit runs this executable")
 	}
+	cgroup, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return fmt.Errorf("cannot verify the discovered unit owns this process: %w", err)
+	}
+	if !unitOwnsProcess(string(cgroup), target.UnitName) {
+		return fmt.Errorf("discovered unit %s.service does not own this process", target.UnitName)
+	}
 	return target.Restart()
+}
+
+// unitOwnsProcess reports whether the cgroup text read from /proc/self/cgroup
+// shows that this process belongs to unitName. Discovery finds units that run
+// the same executable, which is not necessarily the unit that launched THIS
+// process (a manually started `citadel work` or a control-center worker beside
+// the managed one), and an explicit restart must never target a different
+// unit. systemd's cgroup path ends in "<unit>.service"; the match is on the
+// whole final path component so a prefix/suffix lookalike is rejected. A user
+// manager path (".../user@<uid>.service/app.slice/<name>.service") ends the
+// same way. Empty or malformed input is rejected.
+func unitOwnsProcess(cgroupText, unitName string) bool {
+	if unitName == "" || strings.ContainsAny(unitName, "/\n") {
+		return false
+	}
+	want := unitName + ".service"
+	for _, line := range strings.Split(cgroupText, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		path := strings.TrimSpace(parts[2])
+		if path == "" || path == "/" {
+			continue
+		}
+		if i := strings.LastIndex(path, "/"); i >= 0 {
+			path = path[i+1:]
+		}
+		if path == want {
+			return true
+		}
+	}
+	return false
 }
 
 // exitForServiceRestart is the historical intentional-restart primitive: leave

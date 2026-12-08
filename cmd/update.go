@@ -481,6 +481,7 @@ type managedServiceTarget struct {
 	DiscoveryErr error
 	Description  string
 	RestartCmd   string
+	UnitName     string
 	Restart      func() error
 }
 
@@ -536,6 +537,7 @@ func managedServiceTargetFromWorkers(workers []service.ManagedWorker, refresh fu
 	worker := workers[0]
 	return managedServiceTarget{
 		Description: worker.Unit.Description(), RestartCmd: worker.Unit.RestartCommand(),
+		UnitName: worker.Unit.Name,
 		Restart: func() error {
 			// The in-flight-job drain can take minutes. Revalidate the target
 			// after it, rather than restarting a stale or now-ambiguous unit.

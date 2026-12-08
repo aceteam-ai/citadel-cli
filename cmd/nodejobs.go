@@ -255,6 +255,15 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 	return handlers, swapper
 }
 
+// preparePrivilegedNodeWorkerRestart is the WORKER_CONTROL drain-then-restart
+// gate. The commit callback ends in attemptManagedUnitRestart, so an
+// intentional restart requests an explicit unit restart (issue #1557) instead
+// of exit-restarting and climbing systemd's crash-loop backoff. Extracted so
+// tests can exercise the Schedule seam without constructing a full runner.
+func preparePrivilegedNodeWorkerRestart() (func(), func(), error) {
+	return worker.PrepareWorkerRestart(attemptManagedUnitRestart)
+}
+
 // registerPrivilegedNodeJobHandlers registers the node-targeted privileged handlers
 // (AGENT_UPDATE and WHATSAPP_PROVISION) onto an already-constructed runner. These
 // are the handlers whose absence caused the competing-consumer incident: they were
@@ -271,12 +280,8 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 		NodeID:   opts.NodeID,
 		StateDir: opts.PermissionsDir,
 		Managed:  managedByServiceManager,
-		Schedule: func() (func(), func(), error) {
-			// Intentional restart (issue #1557): attemptManagedUnitRestart prefers
-			// an explicit unit restart over exit-restarting.
-			return worker.PrepareWorkerRestart(attemptManagedUnitRestart)
-		},
-		Log: opts.HandlerLog,
+		Schedule: preparePrivilegedNodeWorkerRestart,
+		Log:      opts.HandlerLog,
 	}))
 
 	// Both direct Redis and API-proxy workers use the platform's canonical
