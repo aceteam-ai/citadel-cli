@@ -240,6 +240,7 @@ func TestPapercraftSceneRenderV2RealChromiumAndFFmpeg(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg is not installed")
 	}
+	renderIsolationAvailable(t)
 	for _, theme := range []string{"pixel", ""} {
 		name := theme
 		if name == "" {

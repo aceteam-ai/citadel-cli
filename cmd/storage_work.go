@@ -227,7 +227,8 @@ func runStorageWork(cmd *cobra.Command) error {
 	source := worker.NewAPISource(worker.APISourceConfig{
 		BaseURL: dc.APIBaseURL, Token: dc.DeviceAPIToken,
 		PinnedQueue: queue, QueueNames: []string{queue},
-		BlockMs: workPollMs, MaxAttempts: workMaxRetries,
+		ConsumerGroup: resolveWorkConsumerGroup(workGroup),
+		BlockMs:       workPollMs, MaxAttempts: workMaxRetries,
 		PlatformObserver: state.ObservePlatform, WebSocketProxy: http.ProxyFromEnvironment,
 	})
 	if err := connectWithBackoff(ctx, source); err != nil {
@@ -237,7 +238,7 @@ func runStorageWork(cmd *cobra.Command) error {
 	client := source.Client()
 	client.SetNodeMeta(dc.FabricNodeID, dc.FabricNodeID)
 	enableWebSocketWithRetry(ctx, wsConnector{client: client}, workerWSLog)
-	state.SetIdentity("citadel-storage", source.Name(), workGroup, dc.FabricNodeID, dc.OrgID)
+	state.SetIdentity("citadel-storage", source.Name(), source.ConsumerGroup(), dc.FabricNodeID, dc.OrgID)
 	state.SetQueues(source.QueueNames())
 	state.SetPerNodeQueue(queue)
 	runner := worker.NewRunner(source, handlers, worker.RunnerConfig{

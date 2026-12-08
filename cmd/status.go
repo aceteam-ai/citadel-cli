@@ -189,7 +189,69 @@ func printWorkerInfo(w io.Writer) {
 	}
 	fmt.Fprintf(w, "  %s\t%s (%s)\n", labelColor.Sprint("Status:"), goodColor.Sprint("running"), detail)
 	printPubSubInfo(w)
+	printWorkerQueues(w, pid)
 	printBackendHealth(w)
+}
+
+// printWorkerQueues reads the live worker's subscribed set, rather than
+// reconstructing it from hardware. The serving gate can change it at runtime.
+func printWorkerQueues(w io.Writer, holderPID int) {
+	queues, ok := workerQueuesForStatus(resolveStatusPort(), network.GetNodeConfigDir(), holderPID)
+	if !ok {
+		fmt.Fprintln(w, "  Queues:\tunknown (worker did not report queues)")
+		return
+	}
+	fmt.Fprintf(w, "  Queues:\t%s\n", strings.Join(queues, ", "))
+	var inference, tags []string
+	for _, queue := range queues {
+		if capabilities.IsInferenceQueue(queue) {
+			inference = append(inference, queue)
+			if strings.HasPrefix(queue, "jobs:v1:tag:") {
+				tags = append(tags, strings.TrimPrefix(queue, "jobs:v1:tag:"))
+			}
+		}
+	}
+	if len(inference) > 0 {
+		reason := "serving engine detected"
+		if len(tags) > 0 {
+			reason += "; capability tags: " + strings.Join(tags, ", ")
+		}
+		fmt.Fprintf(w, "  Inference:\t%s\n", reason)
+	} else if detector, err := platform.GetGPUDetector(); err == nil && detector.HasGPU() {
+		fmt.Fprintln(w, "  Inference:\tGPU idle: no engine serving, not taking GPU jobs")
+	} else {
+		fmt.Fprintln(w, "  Inference:\tno serving engine; not taking GPU jobs")
+	}
+}
+
+func workerQueuesForStatus(port int, dir string, holderPID int) ([]string, bool) {
+	// The PID-matched snapshot is available even when the default worker has
+	// no HTTP listener. Prefer it to an unrelated process on the fallback port.
+	if queues, ok := readWorkerQueueMarker(dir, holderPID); ok {
+		return queues, true
+	}
+	var queues []string
+	var ok bool
+	if port > 0 {
+		body, err := httpGetBodyErr(&http.Client{Timeout: pubSubProbeCheapTimeout},
+			fmt.Sprintf("http://127.0.0.1:%d/worker", port))
+		if err == nil {
+			queues, ok = parseWorkerQueues(body)
+		}
+	}
+	return queues, ok
+}
+
+func parseWorkerQueues(body []byte) ([]string, bool) {
+	var envelope struct {
+		Worker *struct {
+			Queues []string `json:"queues"`
+		} `json:"worker"`
+	}
+	if json.Unmarshal(body, &envelope) != nil || envelope.Worker == nil || envelope.Worker.Queues == nil {
+		return nil, false
+	}
+	return envelope.Worker.Queues, true
 }
 
 // printBackendHealth reports node<->backend connectivity health as a single
@@ -542,6 +604,13 @@ func gatherStatusData() (dashboard.StatusData, error) {
 	}
 
 	// Network status
+	meshState, meshMarker := meshControlSnapshot(network.GetNodeConfigDir(), time.Now())
+	data.MeshControlState = string(meshState)
+	data.MeshControlConnected = meshState == network.MeshControlConnected
+	if meshMarker != nil {
+		data.MeshControlLastCheckAt = meshMarker.LastCheckAt
+		data.MeshControlLastMapUpdateAt = meshMarker.LastMapUpdateAt
+	}
 	if network.HasState() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -559,13 +628,10 @@ func gatherStatusData() (dashboard.StatusData, error) {
 		// Get peers
 		myIP, _ := network.GetGlobalIPv4()
 		if peers, err := network.GetGlobalPeers(ctx); err == nil {
+			peers, data.PeersSource = applyPeerProtocols(peers)
 			for _, peer := range peers {
 				if peer.IP != myIP {
-					peerInfo := dashboard.PeerInfo{
-						Hostname: peer.Hostname,
-						IP:       peer.IP,
-						Online:   peer.Online,
-					}
+					peerInfo := dashboardPeerFrom(peer)
 
 					// Ping online peers
 					if peer.Online {
@@ -603,6 +669,16 @@ func gatherStatusData() (dashboard.StatusData, error) {
 	}
 
 	return data, nil
+}
+
+// dashboardPeerFrom projects a mesh peer onto the status/JSON peer entry.
+func dashboardPeerFrom(peer network.PeerInfo) dashboard.PeerInfo {
+	return dashboard.PeerInfo{
+		Hostname: peer.Hostname,
+		IP:       peer.IP,
+		Online:   peer.Online,
+		Protocol: peer.Protocol,
+	}
 }
 
 func dashboardServiceStatus(check managedServiceHealth) dashboard.ServiceStatus {
@@ -1058,6 +1134,10 @@ func manifestToNodeCapabilities(mc *ManifestCapabilities) *capabilities.NodeCapa
 }
 
 func printNetworkInfo(w *tabwriter.Writer, manifest *CitadelManifest) {
+	// The worker's marker is the authority for the control-plane session; the
+	// status process's own backend is not (issue #1497).
+	printMeshControlPlane(w, network.GetNodeConfigDir(), time.Now())
+
 	// Check if we have network state
 	if !network.HasState() {
 		fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Connection"), badColor.Sprint("🔴 OFFLINE (Not logged in)"))
@@ -1128,6 +1208,7 @@ func printPeerInfo(w *tabwriter.Writer) {
 	}
 
 	// Filter out ourselves from the peer list
+	peers, peersSource := applyPeerProtocols(peers)
 	var otherPeers []network.PeerInfo
 	for _, peer := range peers {
 		if peer.IP != myIP {
@@ -1141,6 +1222,7 @@ func printPeerInfo(w *tabwriter.Writer) {
 	}
 
 	fmt.Fprintf(w, "  %s:\n", labelColor.Sprint("Peers"))
+	fmt.Fprintf(w, "    (%s)\n", peersSourceNote(peersSource))
 	for _, peer := range otherPeers {
 		statusStr := badColor.Sprint("⚫")
 		extraInfo := ""
@@ -1172,6 +1254,10 @@ func printPeerInfo(w *tabwriter.Writer) {
 		peerDisplay := peer.Hostname
 		if peer.IP != "" {
 			peerDisplay = fmt.Sprintf("%s %s", peer.Hostname, peer.IP)
+		}
+
+		if peer.Protocol != "" {
+			extraInfo += fmt.Sprintf(" {%s}", peer.Protocol)
 		}
 
 		fmt.Fprintf(w, "    %s %s%s\n", statusStr, peerDisplay, extraInfo)
@@ -1308,9 +1394,15 @@ func printServiceInfo(w *tabwriter.Writer) {
 			}
 		}
 
+		// aceteam-ai/citadel-cli#2200: show the llama-server extra_args a start of
+		// this service applies (or the refusal it would hit).
+		if summary := extraArgsSummary(service); summary != "" {
+			fmt.Fprintf(w, "    extra_args: %s\n", summary)
+		}
+
 		// aceteam-ai/citadel-cli#1023: warn when an embedded engine is published
 		// on all interfaces with no auth of its own (an opt-in `bind: all`, or an
-		// engine defaulting to all-interfaces like ollama).
+		// an engine explicitly bound to all interfaces).
 		if warning := serviceBindExposureWarning(service, configDir); warning != "" {
 			fmt.Fprintf(w, "    %s %s\n", warnColor.Sprint("⚠️  network exposure:"), warning)
 		}

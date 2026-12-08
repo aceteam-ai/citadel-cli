@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -81,6 +82,10 @@ func TestAuthorizeNilResolverRejected(t *testing.T) {
 		t.Fatalf("expected nil identity on rejection, got %+v", id)
 	}
 }
+
+// noOwn is a guard under which nothing is this node's own address, for the
+// tests that exercise the pre-existing destination policy alone.
+var noOwn OwnAddrFunc = func(netip.Addr) (bool, error) { return false, nil }
 
 // --- Server (end-to-end over a loopback listener, injected dialer) ----
 
@@ -178,6 +183,7 @@ func startTestServer(t *testing.T, resolver IdentityResolver, dialer socks.Diale
 		Dialer:      dialer,
 		Resolver:    resolver,
 		AllowLAN:    func() bool { return allowLAN },
+		OwnAddr:     noOwn,
 		DialTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -361,7 +367,7 @@ func TestPolicyDialerDeniesHostnameResolvingToPrivateIP(t *testing.T) {
 	})
 
 	fd := newFakeDialer()
-	dial := PolicyDialer(fd.dial, func() bool { return false })
+	dial := PolicyDialer(fd.dial, func() bool { return false }, noOwn)
 
 	_, err := dial(context.Background(), "tcp", "attacker.example:22")
 	if err == nil {
@@ -384,7 +390,7 @@ func TestPolicyDialerDeniesHostnameResolvingToUnspecifiedAddress(t *testing.T) {
 	})
 
 	fd := newFakeDialer()
-	dial := PolicyDialer(fd.dial, func() bool { return false })
+	dial := PolicyDialer(fd.dial, func() bool { return false }, noOwn)
 
 	if _, err := dial(context.Background(), "tcp", "weird.example:22"); err == nil {
 		t.Fatal("expected a hostname resolving to 0.0.0.0 to be denied")
@@ -409,7 +415,7 @@ func TestPolicyDialerPinsResolvedIPRatherThanRedialingHostname(t *testing.T) {
 	})
 
 	fd := newFakeDialer()
-	dial := PolicyDialer(fd.dial, func() bool { return false })
+	dial := PolicyDialer(fd.dial, func() bool { return false }, noOwn)
 
 	if _, err := dial(context.Background(), "tcp", "public.example:443"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -435,7 +441,7 @@ func TestPolicyDialerDeniesWhenAnyResolvedAddressIsPrivate(t *testing.T) {
 	})
 
 	fd := newFakeDialer()
-	dial := PolicyDialer(fd.dial, func() bool { return false })
+	dial := PolicyDialer(fd.dial, func() bool { return false }, noOwn)
 
 	if _, err := dial(context.Background(), "tcp", "mixed.example:443"); err == nil {
 		t.Fatal("expected denial when any resolved address is private")
@@ -453,7 +459,7 @@ func TestPolicyDialerResolveErrorRefusesRatherThanFallingThrough(t *testing.T) {
 	})
 
 	fd := newFakeDialer()
-	dial := PolicyDialer(fd.dial, func() bool { return false })
+	dial := PolicyDialer(fd.dial, func() bool { return false }, noOwn)
 
 	if _, err := dial(context.Background(), "tcp", "broken.example:443"); err == nil {
 		t.Fatal("expected a resolver error to refuse the connection, not fall through to the underlying dialer")
@@ -465,37 +471,11 @@ func TestPolicyDialerResolveErrorRefusesRatherThanFallingThrough(t *testing.T) {
 	}
 }
 
-func TestPolicyDialerAllowLANSkipsResolutionAndPassesTargetThrough(t *testing.T) {
-	// With allow_lan on, there is nothing to protect, so resolution/pinning
-	// is skipped entirely and the original target reaches the dialer
-	// unmodified -- proven here by making the resolver hook panic if it is
-	// ever called.
-	stubResolveHost(t, func(ctx context.Context, host string) ([]net.IP, error) {
-		t.Fatal("resolveHost must not be called when allow_lan is on")
-		return nil, nil
-	})
-
-	fd := newFakeDialer()
-	dial := PolicyDialer(fd.dial, func() bool { return true })
-
-	if _, err := dial(context.Background(), "tcp", "anything.example:443"); err != nil {
-		t.Fatalf("unexpected error with allow_lan on: %v", err)
-	}
-	select {
-	case addr := <-fd.dialed:
-		if addr != "anything.example:443" {
-			t.Fatalf("dialed unexpected target: %s", addr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for dialer to be called")
-	}
-}
-
 func TestPolicyDialerLiteral0000AndDoubleColonDeniedByDefault(t *testing.T) {
 	for _, target := range []string{"0.0.0.0:22", "[::]:22"} {
 		t.Run(target, func(t *testing.T) {
 			fd := newFakeDialer()
-			dial := PolicyDialer(fd.dial, func() bool { return false })
+			dial := PolicyDialer(fd.dial, func() bool { return false }, noOwn)
 
 			if _, err := dial(context.Background(), "tcp", target); err == nil {
 				t.Fatalf("expected literal unspecified address %s to be denied", target)
@@ -504,24 +484,6 @@ func TestPolicyDialerLiteral0000AndDoubleColonDeniedByDefault(t *testing.T) {
 			case addr := <-fd.dialed:
 				t.Fatalf("underlying dialer must never be called, was called with %s", addr)
 			default:
-			}
-		})
-	}
-}
-
-func TestPolicyDialerLiteral0000AllowedWithAllowLAN(t *testing.T) {
-	for _, target := range []string{"0.0.0.0:22", "[::]:22"} {
-		t.Run(target, func(t *testing.T) {
-			fd := newFakeDialer()
-			dial := PolicyDialer(fd.dial, func() bool { return true })
-
-			if _, err := dial(context.Background(), "tcp", target); err != nil {
-				t.Fatalf("unexpected error with allow_lan on: %v", err)
-			}
-			select {
-			case <-fd.dialed:
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for dialer to be called")
 			}
 		})
 	}

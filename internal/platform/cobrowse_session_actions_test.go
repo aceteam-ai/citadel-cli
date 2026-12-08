@@ -463,6 +463,14 @@ func (f *fakeCDPServer) respond(method string, params map[string]any) map[string
 		}
 	}
 	switch method {
+	case "Page.getFrameTree":
+		return map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}
+	case "Page.addScriptToEvaluateOnNewDocument":
+		return map[string]any{"identifier": "synthetic"}
+	case "Page.createIsolatedWorld":
+		return map[string]any{"executionContextId": 7}
+	case "DOM.getDocument":
+		return map[string]any{"root": map[string]any{"nodeName": "#document"}}
 	case "Runtime.evaluate":
 		expr, _ := params["expression"].(string)
 		var val any
@@ -529,6 +537,24 @@ func TestCobrowseSessionActions_ScreenshotRejectsEmptyData(t *testing.T) {
 	m, st, _ := startSessionOnFakeCDP(t)
 	if _, err := m.Screenshot(st.ID); err == nil {
 		t.Fatal("expected error for empty screenshot data")
+	}
+}
+
+func TestCobrowseSessionActions_ScreenshotRefusesFailedMask(t *testing.T) {
+	m, st, f := startSessionOnFakeCDP(t)
+	f.custom = func(method string, params map[string]any) (map[string]any, bool) {
+		if method == "Runtime.evaluate" {
+			if expression, _ := params["expression"].(string); strings.Contains(expression, "__citadelCaptureMaskInstalled") {
+				return map[string]any{"exceptionDetails": map[string]any{"text": "synthetic refusal"}}, true
+			}
+		}
+		return nil, false
+	}
+	if _, err := m.Screenshot(st.ID); err == nil {
+		t.Fatal("screenshot must refuse when the mask script fails")
+	}
+	if len(f.callsFor("Page.captureScreenshot")) != 0 {
+		t.Fatal("capture was sent after the mask script failed")
 	}
 }
 

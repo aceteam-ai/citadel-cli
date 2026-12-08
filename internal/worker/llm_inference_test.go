@@ -144,6 +144,12 @@ func TestReasoningEffortReachesEngine(t *testing.T) {
 				if serveReadinessProbe(w, r) {
 					return
 				}
+				if r.URL.Path == "/api/ps" {
+					// Not this test's subject; a failed residency probe falls through
+					// to the normal path (citadel-cli#1568).
+					http.NotFound(w, r)
+					return
+				}
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 					t.Errorf("decode engine request: %v", err)
 				}
@@ -3155,7 +3161,7 @@ func TestApplyTrustEngine_DetectorChecksRegistered(t *testing.T) {
 func TestLLMInferenceOnlyBackendsRefusesUnlistedAndDefaultPorts(t *testing.T) {
 	h := NewLLMInferenceHandler().WithOnlyBackends(map[string]string{})
 	for _, backend := range []string{"vllm", "ollama", "llamacpp", "sglang", "bonsai", "unlimited-ocr"} {
-		job := &Job{ID: "j", Payload: map[string]any{"backend": backend, "model": "m", "prompt": "hi"}}
+		job := &Job{ID: "j", Payload: map[string]any{"backend": backend, "model": "m", "prompt": "hi", "target_node": "synthetic-node"}}
 		res, err := h.Execute(context.Background(), job, &MockStreamWriter{})
 		if err != nil {
 			t.Fatal(err)

@@ -116,10 +116,14 @@ func (c WorkReceiptConfig) Preflight() error {
 
 // manifestSHA256 returns "sha256:<hex>" over the deterministic JSON encoding of
 // v. v must be a struct (field order fixed by declaration) with any slices
-// pre-sorted by the caller, so the encoding is stable. The digest is the
-// receipt's opaque input_sha256 / output_sha256 — the verifier does not
-// recompute it from v, only checks the signature over the canonical receipt, so
-// this just needs to be internally consistent and deterministic.
+// pre-sorted by the caller, so the encoding is stable. A map is also accepted;
+// Go encodes its keys in sorted order. The encoding is Go json.Marshal: compact
+// separators, HTML-safe escaping (<>& as \u003c\u003e\u0026), and floats without
+// a trailing .0. The digest is the receipt's opaque input_sha256 / output_sha256
+// — the verifier does not recompute it from v, only checks the signature over the
+// canonical receipt, so this just needs to be internally consistent and
+// deterministic. See docs/work-receipt-manifest-encoding.md for off-node
+// recomputation.
 func manifestSHA256(v any) (string, error) {
 	data, err := json.Marshal(v)
 	if err != nil {

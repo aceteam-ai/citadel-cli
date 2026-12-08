@@ -11,16 +11,23 @@
 // The requester half's production transport is serviceborrow.NewMeshGateway
 // (verified mesh identity + pinned leaf), wired by #1270's first borrowing
 // caller as the documented two-line network.WhoIsPeer/network.Dial adapter; it
-// is intentionally not given a live caller here (FILE_INDEX borrowing is #1270).
+// is intentionally not given a live caller here (the FILE_INDEX `--embedder`
+// wiring is #1270's remaining slice). This file DOES carry #1270's serving-side
+// model-identity check: the embedding provider advertises the model, dtype and
+// dimension it PROBED from its TEI (borrowEmbeddingProbeFn), which a borrowing
+// peer confirms via serviceborrow.Advertisement.MatchEmbedding before mixing
+// vectors into its index.
 package cmd
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/aep"
@@ -153,9 +160,11 @@ func buildBorrowServeConfig(deps borrowServerDeps) *gateway.BorrowServeConfig {
 }
 
 // defaultBorrowProviders are the two first adopters, pointed at their loopback
-// services. The advertised model is intentionally unset here (the generic
-// contract advertises kind/version); #1270 wires embedding's real /info-derived
-// model + dtype/dimension checks. Ready is a bounded loopback TCP dial.
+// services. The embedding provider (#1270) advertises the model, dtype and
+// dimension it PROBED from the node's TEI (never an env guess), so a borrower
+// can confirm the vector space before mixing vectors. When the probe fails it
+// advertises no model and no spec, and a constrained borrower then refuses this
+// peer. Ready is a bounded loopback TCP dial.
 func defaultBorrowProviders() map[string]*gateway.BorrowProvider {
 	embeddingUpstream := fmt.Sprintf("127.0.0.1:%d", services.TEIEmbeddingPort)
 	transcribeUpstream := fmt.Sprintf("127.0.0.1:%d", services.TranscribePort)
@@ -165,9 +174,25 @@ func defaultBorrowProviders() map[string]*gateway.BorrowProvider {
 			Upstream:        embeddingUpstream,
 			AllowedSubpaths: map[string]bool{"/v1/embeddings": true},
 			WorkAction:      aep.WorkActionEmbedServed,
-			Identity:        func() serviceborrow.ServiceIdentity { return serviceborrow.ServiceIdentity{Kind: "embedding"} },
-			Capacity:        defaultBorrowCapacity,
-			Ready:           func() bool { return loopbackReady(embeddingUpstream) },
+			Identity: func() serviceborrow.ServiceIdentity {
+				ident := serviceborrow.ServiceIdentity{Kind: "embedding"}
+				if info, ok := borrowEmbeddingProbeFn(); ok {
+					ident.Model = info.Model
+				}
+				return ident
+			},
+			Capacity: defaultBorrowCapacity,
+			// Resolved at call time through the package var, so a test seam
+			// swapped in after construction is honored. The identity hook above
+			// uses the SAME probe, so model and spec always agree.
+			Embedding: func() *serviceborrow.EmbeddingSpec {
+				info, ok := borrowEmbeddingProbeFn()
+				if !ok {
+					return nil
+				}
+				return &serviceborrow.EmbeddingSpec{Dtype: info.Dtype, Dim: info.Dim}
+			},
+			Ready: func() bool { return loopbackReady(embeddingUpstream) },
 		},
 		"transcription": {
 			Kind:            "transcription",
@@ -179,6 +204,82 @@ func defaultBorrowProviders() map[string]*gateway.BorrowProvider {
 			Ready:           func() bool { return loopbackReady(transcribeUpstream) },
 		},
 	}
+}
+
+// The /info-derived embedding identity is cached: the advertisement is read per
+// borrow decision, but the local TEI's model/dtype/dim changes only when the
+// operator re-provisions the service. A failed probe is cached too (for a
+// shorter negative TTL), so a down TEI does not turn every advertisement read
+// into a network call.
+const (
+	borrowEmbeddingIdentityTTL        = 5 * time.Minute
+	borrowEmbeddingIdentityFailureTTL = 30 * time.Second
+)
+
+// borrowEmbeddingProbeResult is the cached outcome of one probe. ok == false
+// means the identity could not be confirmed (the probe failed or reported an
+// unusable dtype); its zero info must never be advertised.
+type borrowEmbeddingProbeResult struct {
+	info jobs.TEIServiceInfo
+	ok   bool
+	at   time.Time
+}
+
+var (
+	borrowEmbeddingMu           sync.Mutex
+	borrowEmbeddingCachedResult borrowEmbeddingProbeResult
+)
+
+// borrowEmbeddingProbeFn returns the local TEI's PROBED identity for the borrow
+// advertisement, probing GET /info + a one-input embedding probe (cached) and
+// reporting ok == false when the identity cannot be confirmed. A failed probe
+// makes the provider advertise no model and no spec, so a constrained requester
+// refuses this peer (#1270: never mix vectors from an unconfirmed peer).
+// Package var seam so a cmd test never dials a live TEI.
+var borrowEmbeddingProbeFn = probeBorrowEmbedding
+
+func probeBorrowEmbedding() (jobs.TEIServiceInfo, bool) {
+	borrowEmbeddingMu.Lock()
+	cached := borrowEmbeddingCachedResult
+	borrowEmbeddingMu.Unlock()
+
+	if !cached.at.IsZero() {
+		ttl := borrowEmbeddingIdentityTTL
+		if !cached.ok {
+			ttl = borrowEmbeddingIdentityFailureTTL
+		}
+		if time.Since(cached.at) < ttl {
+			return cached.info, cached.ok
+		}
+	}
+
+	// The probe runs OUTSIDE the lock: a slow or down TEI must not serialize
+	// every advertisement read behind one network call.
+	info, err := jobs.FetchTEIServiceInfo(context.Background(), jobs.TEIBaseURL())
+	ok := err == nil && validEmbeddingDtype(info.Dtype)
+	if err != nil {
+		Debug("borrow: TEI identity unconfirmed (%v); embedding borrow will be refused by constrained peers", err)
+	} else if !ok {
+		Debug("borrow: TEI reported unusable model_dtype %q; embedding borrow will be refused by constrained peers", info.Dtype)
+	}
+	if !ok {
+		info = jobs.TEIServiceInfo{}
+	}
+	borrowEmbeddingMu.Lock()
+	borrowEmbeddingCachedResult = borrowEmbeddingProbeResult{info: info, ok: ok, at: time.Now()}
+	borrowEmbeddingMu.Unlock()
+	return info, ok
+}
+
+// validEmbeddingDtype admits only dtype spellings the borrow contract knows how
+// to compare (the NormalizeDtype aliases), so an unknown/garbage model_dtype is
+// never advertised as if it were a confirmed vector-space identity.
+func validEmbeddingDtype(raw string) bool {
+	switch serviceborrow.NormalizeDtype(raw) {
+	case "float32", "float16", "bfloat16", "float64":
+		return true
+	}
+	return false
 }
 
 // defaultBorrowCapacity advertises a coarse device hint (GPU presence) so a

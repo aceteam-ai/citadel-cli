@@ -1,23 +1,10 @@
-//go:build darwin
-
-package services
-
-import _ "embed"
-
-// compose_variants_darwin.go swaps in the macOS CPU/arm64 compose variants for
-// the two darwin-capable LLM engines whose default (linux) compose files carry a
-// mandatory nvidia GPU reservation that fails container creation on Docker
-// Desktop for macOS (which exposes no GPU to Linux containers). citadel-cli#1048.
+// compose_variants_darwin.go is retained as a migration marker only. The
+// darwin-specific compose embeds and the build tag that used to select them
+// were removed by citadel-cli#1367; target selection is now data in
+// services/variants.go and the embed sources live in compose_variants_cpu.go and
+// compose_variants_other.go.
 //
-// These are embedded into the SAME OllamaCompose/LlamacppCompose names the
-// non-darwin build uses (compose_variants_other.go), so ServiceMap and every
-// consumer are unchanged; only the embedded bytes differ on a darwin build. The
-// two variant files differ from their linux originals by exactly the GPU
-// reservation (and, for llamacpp, the CPU image tag) -- pinned by
-// TestDarwinComposeVariantsOnlyDropGPU.
-
-//go:embed compose/ollama.darwin.yml
-var OllamaCompose string
-
-//go:embed compose/llamacpp.darwin.yml
-var LlamacppCompose string
+// This file deliberately carries no declarations and no build tag. Go still
+// applies its historical _darwin.go filename suffix on darwin, so it is an empty
+// package file there and ignored on other GOOSes.
+package services

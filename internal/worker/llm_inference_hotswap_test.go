@@ -131,7 +131,9 @@ func TestHotswap_SwapError_FailsJob(t *testing.T) {
 		err: errors.New("cannot swap in bonsai: pinned services hold VRAM"),
 	})
 
-	result, err := h.Execute(context.Background(), hotswapJob(), &MockStreamWriter{})
+	job := hotswapJob()
+	job.Payload["target_node"] = "synthetic-node"
+	result, err := h.Execute(context.Background(), job, &MockStreamWriter{})
 	if err != nil {
 		t.Fatalf("Execute returned transport error: %v", err)
 	}

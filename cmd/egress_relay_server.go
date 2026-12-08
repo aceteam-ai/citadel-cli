@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
@@ -67,9 +68,16 @@ func startEgressRelay(ctx context.Context) {
 // the proof that both call sites go through the same implementation. Never
 // reassigned outside tests.
 var (
-	egressRelayIsConnected = network.IsGlobalConnected
-	egressRelayListenVPN   = network.ListenVPN
+	egressRelayIsConnected                              = network.IsGlobalConnected
+	egressRelayListenVPN                                = network.ListenVPN
+	egressRelayResolver    egressrelay.IdentityResolver = egressRelayMeshResolver{}
 )
+
+// egressRelayOwnAddr is the relay's own-address rule: platformLocalAddress, the
+// one the platform exposure relay uses for own-port targets (loopback,
+// unspecified, any interface address and the node's mesh addresses; mapped
+// forms unmapped; failing closed when they cannot be listed).
+func egressRelayOwnAddr(addr netip.Addr) (bool, error) { return platformLocalAddress(addr) }
 
 // startEgressRelayListener constructs the on-node SOCKS5 egress relay's
 // mesh-only VPN listener + server (citadel #787) and runs Serve on a
@@ -101,7 +109,7 @@ func startEgressRelayListener(ctx context.Context) (string, error) {
 	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
 	srv, err := egressrelay.New(egressrelay.Options{
 		Dialer:   dialer.DialContext,
-		Resolver: egressRelayMeshResolver{},
+		Resolver: egressRelayResolver,
 		// AllowLAN is the live wrapper (network.GetNodeConfigDir()-backed), not
 		// a value captured once at startup: Options.AllowLAN is documented as
 		// read per-connection so a config change (via 'citadel egress-relay
@@ -110,6 +118,9 @@ func startEgressRelayListener(ctx context.Context) (string, error) {
 		// unlike Enabled itself, which is only re-evaluated at startup (the
 		// listener isn't torn down/rebuilt live).
 		AllowLAN: resolveEgressAllowLAN,
+		// OwnAddr is applied whatever AllowLAN says, and on every port: the
+		// relay never reaches this node's own addresses (#2262).
+		OwnAddr: egressRelayOwnAddr,
 		// MaxConns bounds concurrent relayed connections from ANY authorized
 		// peer -- this is a mesh-facing listener on a node whose whole value
 		// proposition is "has open egress", so one authorized-but-misbehaving

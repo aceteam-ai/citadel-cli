@@ -19,8 +19,8 @@ func TestEngineExposedOnAllInterfaces(t *testing.T) {
 	}{
 		{"vllm default is loopback", "vllm", nil, false},
 		{"vllm bind:all is exposed", "vllm", map[string]string{svcports.EnvVLLMBind: svcports.AllInterfacesBindAddr}, true},
-		{"ollama default is exposed", "ollama", nil, true},
-		{"ollama bind:loopback is not exposed", "ollama", map[string]string{svcports.EnvOllamaBind: svcports.LoopbackBindAddr}, false},
+		{"ollama default is loopback", "ollama", nil, false},
+		{"ollama bind:all is exposed", "ollama", map[string]string{svcports.EnvOllamaBind: svcports.AllInterfacesBindAddr}, true},
 		{"kokoro is always loopback (no hatch)", "kokoro", nil, false},
 		{"non-embedded service is never flagged", "whatsapp-bridge", nil, false},
 	}

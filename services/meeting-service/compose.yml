@@ -4,7 +4,7 @@
 # co-located citadel process (the MEETING_JOIN handler, wired in a later PR),
 # nothing should reach this over the mesh. The host ports come from citadel's
 # host-port registry (services/ports.go): 8207 for the meetingd control API, 8208
-# for the Chromium CDP endpoint -- both in the 8200+ module block, clear of the
+# for the Chromium CDP endpoint, both in the 8200+ module block, clear of the
 # reserved ports and the 8100-8199 apps range. The container-internal ports (8102
 # meetingd, 9223 CDP) are fixed by the image.
 services:
@@ -19,13 +19,16 @@ services:
     volumes:
       # Persistent signed-in Google profile. A HOST dir (never a compose-managed
       # named volume) so it survives container restart, module upgrade, and
-      # uninstall/reinstall -- losing it costs a human re-seed. The entrypoint
+      # uninstall/reinstall; losing it costs a human re-seed. The entrypoint
       # chowns it to the bot user at boot.
       - ~/.citadel-cli/meeting-profile:/profile
       # WAV output: the SAME mount the whisper/transcribe sidecar reads, so the
       # MEETING_JOIN -> TRANSCRIBE_AUDIO hand-off needs no new plumbing.
-      # CITADEL_WORKSPACE must be an ABSOLUTE path (compose does not expand "~").
-      - ${CITADEL_WORKSPACE:?set CITADEL_WORKSPACE to an absolute workspace path}:/workspace
+      # citadel injects CITADEL_WORKSPACE as an absolute path on every start.
+      # The `:-` default only keeps a manual `docker compose down` interpolating
+      # when the variable is unset; set an absolute path yourself for a manual
+      # `up` (compose does not reliably expand "~").
+      - ${CITADEL_WORKSPACE:-~/citadel-node/workspace}:/workspace
     environment:
       - MEETINGD_PORT=8102
       - MEETING_CDP_PORT=9223
@@ -47,7 +50,7 @@ services:
       - PGID=${PGID:-}
     healthcheck:
       # Hits meetingd's /health INSIDE the container (container port 8102), which
-      # runs the canary-tone audio probe -- so "container healthy" means "can
+      # runs the canary-tone audio probe, so "container healthy" means "can
       # actually capture non-silent audio", not merely "process is up".
       test:
         [
