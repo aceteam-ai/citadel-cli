@@ -67,8 +67,9 @@ func startEgressRelay(ctx context.Context) {
 // the proof that both call sites go through the same implementation. Never
 // reassigned outside tests.
 var (
-	egressRelayIsConnected = network.IsGlobalConnected
-	egressRelayListenVPN   = network.ListenVPN
+	egressRelayIsConnected                              = network.IsGlobalConnected
+	egressRelayListenVPN                                = network.ListenVPN
+	egressRelayResolver    egressrelay.IdentityResolver = egressRelayMeshResolver{}
 )
 
 // startEgressRelayListener constructs the on-node SOCKS5 egress relay's
@@ -101,7 +102,7 @@ func startEgressRelayListener(ctx context.Context) (string, error) {
 	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
 	srv, err := egressrelay.New(egressrelay.Options{
 		Dialer:   dialer.DialContext,
-		Resolver: egressRelayMeshResolver{},
+		Resolver: egressRelayResolver,
 		// AllowLAN is the live wrapper (network.GetNodeConfigDir()-backed), not
 		// a value captured once at startup: Options.AllowLAN is documented as
 		// read per-connection so a config change (via 'citadel egress-relay
@@ -110,6 +111,9 @@ func startEgressRelayListener(ctx context.Context) (string, error) {
 		// unlike Enabled itself, which is only re-evaluated at startup (the
 		// listener isn't torn down/rebuilt live).
 		AllowLAN: resolveEgressAllowLAN,
+		// Own is applied whatever AllowLAN says: the node's own service ports
+		// are never a relay destination (#2262).
+		Own: egressRelayOwnGuard(),
 		// MaxConns bounds concurrent relayed connections from ANY authorized
 		// peer -- this is a mesh-facing listener on a node whose whole value
 		// proposition is "has open egress", so one authorized-but-misbehaving

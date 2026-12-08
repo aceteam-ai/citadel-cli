@@ -220,14 +220,23 @@ any unknown key, so a typo can never leave a lane more open than written. A
 rejected file enables nothing, including the client socket, and `citadel doctor`
 shows the reason.
 
-## A known loopback caveat
+## Loopback and the egress relay
 
 The gateway treats a loopback source as this node's own process, which is neither
-gated nor metered. The node's exposure relays refuse the node's own gateway port.
-The SOCKS5 egress relay does not when `allow-lan` is on: that setting disables its
-whole destination deny-list, so a same-account peer allowed to use the relay could
-reach the gateway as loopback. Leave `allow-lan` off on a node that serves mesh
-chat. Tracked in #2262.
+gated nor metered. The node's exposure relays refuse a target on the node's own
+gateway, status or control port. The SOCKS5 egress relay refuses a wider set: any
+port the node serves itself (gateway, status, control, terminal, the gateway
+upstreams, managed engine and module ports) on one of the node's own addresses.
+That covers loopback in every form (127.0.0.0/8, `::1`, IPv4-mapped IPv6,
+`localhost`, `0.0.0.0` and `::`), the node's interface addresses and its mesh
+addresses.
+
+The egress relay applies this whether or not `allow-lan` is on. `allow-lan` only
+removes the deny-list for other hosts on the LAN or mesh; it does not let a relayed
+peer reach this node's own services. Turning it on does not remove that protection,
+so a node that serves mesh chat can leave it on if it needs the relay to reach LAN
+hosts. If the relay cannot list the node's own addresses, a connection to one of
+those ports is refused rather than allowed.
 
 ## Not covered yet
 
