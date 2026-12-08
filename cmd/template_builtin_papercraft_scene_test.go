@@ -14,6 +14,24 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
+// renderIsolationAvailable skips a real-render test on hosts that cannot
+// give a render child a systemd scope with delegated cpu/memory/pids controllers.
+// It mirrors newRenderLimitedCommand's guard: root (uid 0) renders under the
+// system manager and is not checked; a non-root user needs
+// /sys/fs/cgroup delegation. The production path refuses to render unconfined,
+// so without that support the test would assert a host limitation, not a
+// regression. Outside Linux the check is not applicable (always OK).
+func renderIsolationAvailable(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		return
+	}
+	required := []string{"cpu", "memory", "pids"}
+	if health := platform.CheckRootlessCgroupDelegation(required); !health.OK {
+		t.Skipf("render resource isolation unavailable on this host: %s", health.String())
+	}
+}
+
 func TestPapercraftSceneShellsCarryExactlyOneMarkerEach(t *testing.T) {
 	for name, shell := range map[string][]byte{
 		"landscape": papercraftSceneShellLandscape,
@@ -29,6 +47,7 @@ func TestPapercraftSceneShellsCarryExactlyOneMarkerEach(t *testing.T) {
 }
 
 func TestClassifyPapercraftSceneInputs(t *testing.T) {
+
 	dir := t.TempDir()
 	scene := filepath.Join(dir, "scene.json")
 	timings := filepath.Join(dir, "timings.json")
@@ -226,6 +245,7 @@ func TestPapercraftSceneRenderBuiltinRealChromiumAndFFmpeg(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg is not installed")
 	}
+	renderIsolationAvailable(t)
 
 	// Chromium's SingletonSocket path (under outDir/.chromium-<format>) is an
 	// AF_UNIX socket, whose path has the kernel's ~104-byte limit. t.TempDir()
@@ -325,6 +345,7 @@ func TestPapercraftSceneRenderBuiltinRealChromiumUnderLongAttemptWorkspacePath(t
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg is not installed")
 	}
+	renderIsolationAvailable(t)
 
 	workspaceRoot, err := os.MkdirTemp("", "citadel-node-workspace-")
 	if err != nil {
