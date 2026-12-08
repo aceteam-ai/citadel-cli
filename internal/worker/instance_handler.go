@@ -193,7 +193,18 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 	if p.VMID <= 0 {
 		return h.failure(fmt.Errorf("%s: vmid is required", jobType)), nil
 	}
-	ref := proxmox.InstanceRef{VMID: p.VMID, PVENode: p.PVENode}
+	// Suspend/resume/snapshot bind the hypervisor-side guard to the payload's
+	// instance: the guest's description must carry the marker for THIS instance
+	// id, so a mistargeted job is refused instead of mutating some other
+	// instance's guest. Without the id there is nothing to bind to: fail closed.
+	switch jobType {
+	case JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot:
+		if p.InstanceID == "" {
+			return h.failure(fmt.Errorf(
+				"%s: instance_id is required to bind the lifecycle guard to the payload instance", jobType)), nil
+		}
+	}
+	ref := proxmox.InstanceRef{VMID: p.VMID, PVENode: p.PVENode, InstanceID: p.InstanceID}
 	h.cfg.Log("%s: instance=%s vmid=%d", jobType, p.InstanceID, p.VMID)
 
 	out := map[string]any{"instance_id": p.InstanceID, "vmid": p.VMID}
@@ -235,9 +246,10 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 		}
 	}
 	if err != nil {
-		// A read-back that contradicts the mutation is terminal: repeating the
-		// job cannot make the guest match the contract, so fail rather than retry.
-		if errors.Is(err, proxmox.ErrVerification) {
+		// Terminal refusals and read-backs that contradict the mutation are
+		// deterministic: repeating the job cannot change the outcome, so fail
+		// rather than retry. Transient API errors stay retryable.
+		if errors.Is(err, proxmox.ErrVerification) || errors.Is(err, proxmox.ErrRefused) {
 			verr := fmt.Errorf("%s: %w", jobType, err)
 			out["error"] = verr.Error()
 			return &JobResult{Status: JobStatusFailure, Error: verr, Output: out}, nil
