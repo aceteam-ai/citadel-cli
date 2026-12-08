@@ -280,3 +280,12 @@ func parseUPID(data json.RawMessage) (string, error) {
 	}
 	return upid, nil
 }
+
+// parseTaskUPID extracts a task UPID, tolerating the null data older PVE
+// versions return for calls they answer synchronously.
+func parseTaskUPID(data json.RawMessage) (string, error) {
+	if len(data) == 0 || string(data) == "null" {
+		return "", nil
+	}
+	return parseUPID(data)
+}

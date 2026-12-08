@@ -450,19 +450,28 @@ func (p *Provisioner) guardInstance(ctx context.Context, node string, vmid int) 
 
 // Suspend suspends an instance VM ("qm suspend"). With toDisk the guest state
 // is written to disk so the VM's RAM is released, which is what scale-to-zero
-// needs; otherwise the state stays resident in RAM.
+// needs; otherwise the state stays resident in RAM. It waits for the suspend
+// task to finish so a caller reading the state back sees the result, not the
+// pre-suspend state.
 func (p *Provisioner) Suspend(ctx context.Context, ref InstanceRef, toDisk bool) error {
 	node := p.node(ref)
 	if err := p.guardInstance(ctx, node, ref.VMID); err != nil {
 		return err
 	}
-	return p.client.SuspendGuest(ctx, node, "qemu", ref.VMID, toDisk)
+	upid, err := p.client.SuspendGuest(ctx, node, "qemu", ref.VMID, toDisk)
+	if err != nil {
+		return err
+	}
+	return p.waitForGuestTask(ctx, node, upid)
 }
 
 // Resume brings a suspended instance VM back. A guest suspended to RAM still
-// has its image resident, so it resumes in place; a guest suspended to disk
-// reports "stopped" and has to be started again. The branch is chosen from a
-// status read before the call, never from what the platform thinks happened.
+// has its image resident and QEMU reports it as status "running" with
+// qmpstatus "paused", so it resumes in place; a guest suspended to disk
+// reports "stopped" and has to be started again. A guest whose QMP view is
+// already "running" needs no mutation. The branch is chosen from a status read
+// before the call, never from what the platform thinks happened, and the task
+// is awaited before returning.
 func (p *Provisioner) Resume(ctx context.Context, ref InstanceRef) error {
 	node := p.node(ref)
 	if err := p.guardInstance(ctx, node, ref.VMID); err != nil {
@@ -472,17 +481,38 @@ func (p *Provisioner) Resume(ctx context.Context, ref InstanceRef) error {
 	if err != nil {
 		return fmt.Errorf("reading VM %d status before resume: %w", ref.VMID, err)
 	}
-	switch st.Status {
-	case "paused":
-		return p.client.ResumeGuest(ctx, node, "qemu", ref.VMID)
-	case "stopped":
-		return p.client.StartGuest(ctx, node, "qemu", ref.VMID)
-	case "running":
+	var upid string
+	switch {
+	case st.QMPStatus == "paused" || st.Status == "paused":
+		// Suspended to RAM: the image is resident, so resume in place.
+		upid, err = p.client.ResumeGuestTask(ctx, node, "qemu", ref.VMID)
+	case st.Status == "stopped":
+		// Suspended to disk: there is no resident image, start the guest again.
+		upid, err = p.client.StartGuestTask(ctx, node, "qemu", ref.VMID)
+	case st.Status == "running" && (st.QMPStatus == "running" || st.QMPStatus == ""):
 		// Already running: resume is idempotent, nothing to mutate.
 		return nil
 	default:
-		return fmt.Errorf("VM %d is %q: expected \"paused\" or \"stopped\" to resume", ref.VMID, st.Status)
+		return fmt.Errorf("VM %d is status %q, qmpstatus %q: expected a paused or stopped guest to resume",
+			ref.VMID, st.Status, st.QMPStatus)
 	}
+	if err != nil {
+		return err
+	}
+	return p.waitForGuestTask(ctx, node, upid)
+}
+
+// waitForGuestTask waits for a lifecycle task to finish so the caller's status
+// read-back observes the post-task state. A synchronous response (no UPID) has
+// nothing to wait for.
+func (p *Provisioner) waitForGuestTask(ctx context.Context, node, upid string) error {
+	if upid == "" {
+		return nil
+	}
+	if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
+		return fmt.Errorf("lifecycle task %s: %w", upid, err)
+	}
+	return nil
 }
 
 // Snapshot full-clones a stopped instance VM to a new VMID and converts the

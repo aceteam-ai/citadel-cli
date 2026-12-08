@@ -57,6 +57,14 @@ type pveMock struct {
 	suspendedToDisk   bool
 	resumed           bool
 	convertedTemplate bool
+
+	// deferTaskState models PVE reporting the pre-task state on status/current
+	// until the lifecycle task's status endpoint has been served. The pending
+	// state is applied on that task GET, so a caller that does not wait for the
+	// task reads back stale state.
+	deferTaskState bool
+	pendingStatus  string
+	pendingQMP     string
 }
 
 // mutated reports whether any mutating call reached the mock.
@@ -111,6 +119,11 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Write([]byte(`{"data":"UPID:pve1:0001:qmclone:"}`))
 	case r.Method == http.MethodGet && strings.Contains(path, "/tasks/"):
+		if m.deferTaskState && m.pendingStatus != "" {
+			m.status = m.pendingStatus
+			m.qmpStatus = m.pendingQMP
+			m.pendingStatus, m.pendingQMP = "", ""
+		}
 		w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"OK"}}`))
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/config"):
 		m.record(r, path)
@@ -127,7 +140,10 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/start"):
 		m.record(r, path)
 		m.started = true
-		w.Write([]byte(`{"data":null}`))
+		if m.deferTaskState {
+			m.pendingStatus, m.pendingQMP = "running", "running"
+		}
+		w.Write([]byte(`{"data":"UPID:pve1:0011:qmstart:105:root@pam:"}`))
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/stop"):
 		m.record(r, path)
 		m.stopped = true
@@ -136,11 +152,21 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 		m.record(r, path)
 		m.suspended = true
 		m.suspendedToDisk = r.PostForm.Get("todisk") == "1"
-		w.Write([]byte(`{"data":null}`))
+		if m.deferTaskState {
+			if m.suspendedToDisk {
+				m.pendingStatus, m.pendingQMP = "stopped", "stopped"
+			} else {
+				m.pendingStatus, m.pendingQMP = "running", "paused"
+			}
+		}
+		w.Write([]byte(`{"data":"UPID:pve1:0010:qmsuspend:105:root@pam:"}`))
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/resume"):
 		m.record(r, path)
 		m.resumed = true
-		w.Write([]byte(`{"data":null}`))
+		if m.deferTaskState {
+			m.pendingStatus, m.pendingQMP = "running", "running"
+		}
+		w.Write([]byte(`{"data":"UPID:pve1:0012:qmresume:105:root@pam:"}`))
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/template"):
 		m.record(r, path)
 		m.convertedTemplate = true
@@ -452,9 +478,10 @@ func TestSuspend(t *testing.T) {
 }
 
 func TestResumePausedGuestResumesInPlace(t *testing.T) {
-	// Suspended to RAM: PVE reports the guest "paused", so it resumes in place
-	// and must NOT be started.
-	mock := &pveMock{t: t, status: "paused"}
+	// Suspended to RAM: PVE keeps status "running" and reports the real state
+	// through qmpstatus "paused", so it resumes in place and must NOT be
+	// started.
+	mock := &pveMock{t: t, status: "running", qmpStatus: "paused"}
 	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
 	if err := p.Resume(context.Background(), InstanceRef{VMID: 105}); err != nil {
 		t.Fatalf("Resume: %v", err)
@@ -474,6 +501,99 @@ func TestResumeStoppedGuestStartsIt(t *testing.T) {
 	}
 	if len(mock.mutations) != 1 || mock.mutations[0] != "POST /nodes/pve1/qemu/105/status/start" {
 		t.Errorf("expected only the start endpoint, calls: %v", mock.mutations)
+	}
+}
+
+func TestResumeRunningGuestIsNoop(t *testing.T) {
+	for _, qmp := range []string{"running", ""} {
+		t.Run("qmpstatus="+qmp, func(t *testing.T) {
+			mock := &pveMock{t: t, status: "running", qmpStatus: qmp}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			if err := p.Resume(context.Background(), InstanceRef{VMID: 105}); err != nil {
+				t.Fatalf("Resume: %v", err)
+			}
+			if mock.mutated() {
+				t.Errorf("resuming an already running guest must not mutate it, calls: %v", mock.mutations)
+			}
+		})
+	}
+}
+
+func TestSuspendWaitsForTaskBeforeReturning(t *testing.T) {
+	// status/current keeps reporting the pre-suspend state until the suspend
+	// task's status GET has been served; a read-back after Suspend returns must
+	// already see the new state.
+	cases := []struct {
+		name       string
+		toDisk     bool
+		wantStatus string
+		wantQMP    string
+	}{
+		{name: "to RAM", toDisk: false, wantStatus: "running", wantQMP: "paused"},
+		{name: "to disk", toDisk: true, wantStatus: "stopped", wantQMP: "stopped"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &pveMock{t: t, status: "running", deferTaskState: true}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			ref := InstanceRef{VMID: 105}
+			if err := p.Suspend(context.Background(), ref, tc.toDisk); err != nil {
+				t.Fatalf("Suspend: %v", err)
+			}
+			st, err := p.Status(context.Background(), ref)
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			if st.Status != tc.wantStatus || st.QMPStatus != tc.wantQMP {
+				t.Errorf("read-back after suspend = status %q qmpstatus %q, want status %q qmpstatus %q"+
+					" (Suspend returned before the task finished)",
+					st.Status, st.QMPStatus, tc.wantStatus, tc.wantQMP)
+			}
+		})
+	}
+}
+
+func TestResumeWaitsForTaskBeforeReturning(t *testing.T) {
+	// As above, but for both resume branches: status/current reports the old
+	// state until the task GET is served.
+	cases := []struct {
+		name       string
+		status     string
+		qmpStatus  string
+		wantMutate string
+	}{
+		{
+			name:       "paused guest resumes in place",
+			status:     "running",
+			qmpStatus:  "paused",
+			wantMutate: "POST /nodes/pve1/qemu/105/status/resume",
+		},
+		{
+			name:       "stopped guest starts again",
+			status:     "stopped",
+			wantMutate: "POST /nodes/pve1/qemu/105/status/start",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &pveMock{t: t, status: tc.status, qmpStatus: tc.qmpStatus, deferTaskState: true}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			ref := InstanceRef{VMID: 105}
+			if err := p.Resume(context.Background(), ref); err != nil {
+				t.Fatalf("Resume: %v", err)
+			}
+			if len(mock.mutations) != 1 || mock.mutations[0] != tc.wantMutate {
+				t.Errorf("unexpected mutations: %v", mock.mutations)
+			}
+			st, err := p.Status(context.Background(), ref)
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			if st.Status != "running" || st.QMPStatus != "running" {
+				t.Errorf("read-back after resume = status %q qmpstatus %q, want running/running"+
+					" (Resume returned before the task finished)", st.Status, st.QMPStatus)
+			}
+		})
 	}
 }
 

@@ -218,11 +218,13 @@ func TestSuspendGuest(t *testing.T) {
 		}
 		r.ParseForm()
 		gotForm = r.PostForm
-		w.Write([]byte(`{"data":null}`))
+		w.Write([]byte(`{"data":"UPID:pve1:0010:qmsuspend:105:root@pam:"}`))
 	})
 
-	if err := client.SuspendGuest(context.Background(), "pve1", "qemu", 105, true); err != nil {
+	if upid, err := client.SuspendGuest(context.Background(), "pve1", "qemu", 105, true); err != nil {
 		t.Fatalf("SuspendGuest: %v", err)
+	} else if !strings.HasPrefix(upid, "UPID:") {
+		t.Errorf("expected the suspend task UPID, got %q", upid)
 	}
 	if gotPath != "/api2/json/nodes/pve1/qemu/105/status/suspend" {
 		t.Errorf("unexpected path: %s", gotPath)
@@ -232,7 +234,7 @@ func TestSuspendGuest(t *testing.T) {
 	}
 
 	// Containers ignore todisk (they always write state to disk).
-	if err := client.SuspendGuest(context.Background(), "pve1", "lxc", 105, true); err != nil {
+	if _, err := client.SuspendGuest(context.Background(), "pve1", "lxc", 105, true); err != nil {
 		t.Fatalf("SuspendGuest(lxc): %v", err)
 	}
 	if gotPath != "/api2/json/nodes/pve1/lxc/105/status/suspend" {
@@ -252,6 +254,52 @@ func TestResumeGuest(t *testing.T) {
 	})
 	if err := client.ResumeGuest(context.Background(), "pve1", "qemu", 105); err != nil {
 		t.Fatalf("ResumeGuest: %v", err)
+	}
+}
+
+func TestStartGuestTaskReturnsUPID(t *testing.T) {
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api2/json/nodes/pve1/qemu/105/status/start" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Write([]byte(`{"data":"UPID:pve1:0011:qmstart:105:root@pam:"}`))
+	})
+	upid, err := client.StartGuestTask(context.Background(), "pve1", "qemu", 105)
+	if err != nil {
+		t.Fatalf("StartGuestTask: %v", err)
+	}
+	if !strings.HasPrefix(upid, "UPID:") {
+		t.Errorf("expected the start task UPID, got %q", upid)
+	}
+}
+
+func TestResumeGuestTaskReturnsUPID(t *testing.T) {
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api2/json/nodes/pve1/qemu/105/status/resume" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Write([]byte(`{"data":"UPID:pve1:0012:qmresume:105:root@pam:"}`))
+	})
+	upid, err := client.ResumeGuestTask(context.Background(), "pve1", "qemu", 105)
+	if err != nil {
+		t.Fatalf("ResumeGuestTask: %v", err)
+	}
+	if !strings.HasPrefix(upid, "UPID:") {
+		t.Errorf("expected the resume task UPID, got %q", upid)
+	}
+}
+
+func TestSuspendGuestSynchronousResponse(t *testing.T) {
+	// Older PVE versions answer null for a synchronous call: no task to wait on.
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":null}`))
+	})
+	upid, err := client.SuspendGuest(context.Background(), "pve1", "qemu", 105, false)
+	if err != nil {
+		t.Fatalf("SuspendGuest: %v", err)
+	}
+	if upid != "" {
+		t.Errorf("expected no task UPID for a synchronous response, got %q", upid)
 	}
 }
 
