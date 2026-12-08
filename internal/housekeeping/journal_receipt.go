@@ -86,11 +86,11 @@ func readJournalReceipt(root *os.Root, before os.FileInfo, name, id string) (Jou
 	for decoder.More() {
 		key, err := decoder.Token()
 		name, ok := key.(string)
-		if err != nil || !ok || seen[name] || len(seen) >= 8 {
+		if err != nil || !ok || seen[name] || len(seen) >= 9 {
 			return JournalReceipt{}, ErrJournalReceipt
 		}
 		switch name {
-		case "version", "run_id", "target_id", "kind", "started_at", "settled_at", "outcome", "freed_bytes":
+		case "version", "run_id", "target_id", "kind", "started_at", "settled_at", "outcome", "freed_bytes", "skip_reason":
 		default:
 			return JournalReceipt{}, ErrJournalReceipt
 		}
@@ -100,15 +100,33 @@ func readJournalReceipt(root *os.Root, before os.FileInfo, name, id string) (Jou
 			return JournalReceipt{}, ErrJournalReceipt
 		}
 	}
-	if token, err := decoder.Token(); err != nil || token != json.Delim('}') || len(seen) != 8 || decoder.Decode(new(any)) != io.EOF {
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') ||
+		(len(seen) != 8 && len(seen) != 9) || decoder.Decode(new(any)) != io.EOF {
 		return JournalReceipt{}, ErrJournalReceipt
+	}
+	for _, required := range []string{"version", "run_id", "target_id", "kind", "started_at", "settled_at", "outcome", "freed_bytes"} {
+		if !seen[required] {
+			return JournalReceipt{}, ErrJournalReceipt
+		}
 	}
 	decoder = json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var record CleanupRecord
 	if decoder.Decode(&record) != nil || record.Version != 1 || record.RunID != id ||
-		!targetID.MatchString(record.TargetID) || !journalKind(record.Kind) || record.Outcome != "completed" ||
+		!targetID.MatchString(record.TargetID) || !journalKind(record.Kind) ||
 		record.StartedAt.IsZero() || record.SettledAt.IsZero() || record.SettledAt.Before(record.StartedAt) {
+		return JournalReceipt{}, ErrJournalReceipt
+	}
+	switch record.Outcome {
+	case "completed":
+		if seen["skip_reason"] {
+			return JournalReceipt{}, ErrJournalReceipt
+		}
+	case "skipped":
+		if !seen["skip_reason"] || !journalSkipReason(record.SkipReason) || record.FreedBytes != 0 {
+			return JournalReceipt{}, ErrJournalReceipt
+		}
+	default:
 		return JournalReceipt{}, ErrJournalReceipt
 	}
 	return JournalReceipt{Version: 1, Source: "recorded_cleanup_receipt", Record: record}, nil

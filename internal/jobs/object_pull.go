@@ -26,6 +26,14 @@ import (
 
 const objectPullMaxBytes int64 = 2 << 30
 
+func objectPullHeadroom(maxBytes int64) uint64 {
+	margin := uint64(diskSafetyMarginBytes)
+	if percentage := uint64(maxBytes) / 10; percentage > margin {
+		margin = percentage
+	}
+	return margin
+}
+
 // ObjectPullHandler streams a private HTTPS object into the workspace. It
 // never includes the URL, destination, response, or transport error in output.
 type ObjectPullHandler struct {
@@ -35,8 +43,9 @@ type ObjectPullHandler struct {
 	Enabled          func() bool
 	allowIP          func(net.IP, bool) error // test seam; production uses the public-IP policy
 	testTLSConfig    *tls.Config
-	freeBytes        func(string) (uint64, error) // test seam; production probes the workspace filesystem
-	transferTimeout  time.Duration                // test seam; production scales with max_bytes
+	freeBytes        func(string) (uint64, error)        // test seam; production probes the workspace filesystem
+	reserveBytes     func(*os.File, int64) (bool, error) // test seam; production reserves the anonymous staging inode
+	transferTimeout  time.Duration                       // test seam; production scales with max_bytes
 	storageOnce      sync.Once
 	storageAvailable bool
 }
@@ -139,8 +148,28 @@ func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, err
 	if err != nil {
 		return nil, objectPullRefusal("free_space_unavailable")
 	}
-	if available < uint64(maxBytes) {
+	margin := objectPullHeadroom(maxBytes)
+	if available < uint64(maxBytes)+margin {
 		return nil, objectPullRefusal("insufficient_space")
+	}
+	reserve := h.reserveBytes
+	if reserve == nil {
+		reserve = objectPullReserve
+	}
+	reserved, err := reserve(staging, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if reserved {
+		// Fallocate is the concurrent admission boundary. Check the remaining
+		// headroom after reservation, since another writer may have raced it.
+		available, err = probe(workspace)
+		if err != nil {
+			return nil, objectPullRefusal("free_space_unavailable")
+		}
+		if available < margin {
+			return nil, objectPullRefusal("insufficient_space")
+		}
 	}
 
 	timeout := h.transferTimeout
@@ -234,6 +263,12 @@ func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, err
 	if expected >= 0 && n != expected {
 		return nil, objectPullRefusal("size_mismatch")
 	}
+	// Fallocate grows the anonymous inode to maxBytes. Shrinking it to the
+	// measured response both releases unused blocks and prevents zero-filled
+	// reservation bytes from appearing in the published object.
+	if err := staging.Truncate(n); err != nil {
+		return nil, objectPullRefusal("write_failed")
+	}
 	if err := staging.Sync(); err != nil {
 		return nil, objectPullRefusal("write_failed")
 	}
@@ -259,7 +294,7 @@ func (h *ObjectPullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, err
 }
 
 func (*ObjectPullHandler) Capabilities() JobCapabilities {
-	return JobCapabilities{CooperativeCancel: true}
+	return JobCapabilities{CooperativeCancel: true, Lane: LaneHeavy}
 }
 
 var _ JobHandler = (*ObjectPullHandler)(nil)

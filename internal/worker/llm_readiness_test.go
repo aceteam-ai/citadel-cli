@@ -409,9 +409,10 @@ func TestExecute_NeverStartedEngineFailsWithNamedError(t *testing.T) {
 		ID:   "job-ocr-dead",
 		Type: JobTypeLLMInference,
 		Payload: map[string]any{
-			"model":    "baidu/Unlimited-OCR",
-			"backend":  "unlimited-ocr",
-			"messages": []map[string]any{{"role": "user", "content": "read this"}},
+			"model":       "baidu/Unlimited-OCR",
+			"backend":     "unlimited-ocr",
+			"target_node": "synthetic-node",
+			"messages":    []map[string]any{{"role": "user", "content": "read this"}},
 		},
 	}
 	stream := &MockStreamWriter{}

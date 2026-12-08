@@ -60,6 +60,13 @@ same organization/shared-node access alone is not sufficient.
 - `worktree` on each pane, when observed: repository root, remote **names**,
   branch or detached status, HEAD, optional ahead count and dirty-entry count.
   It is the worktree containing the pane cwd, not a scan of other directories.
+- `transcript`, on a pane with an observed Claude Code, Codex, Qwen Code, opencode or pi session and only
+  when the collector has the transcript seam (the inventory command and the
+  `LANE_INVENTORY` job do; the placement collector behind `sessions find` and
+  `sessions show` does not): `available`, `turns` (a lower bound unless
+  `turns_exact`), `last_turn_at`, `bytes`, `adapter_version` and `digest`, a
+  scrubbed summary of the last turn of at most 280 characters. See
+  `docs/session-transcript-reader.md`.
 - `capacity`: load1/load5, logical CPU count, available memory bytes and free
   bytes on the selected node configuration filesystem. Unavailable numbers are
   omitted, not made up as zero.
@@ -78,9 +85,23 @@ argv reads recheck UID and process birth both before and after reading, using
 fresh process observers rather than a cached birth value.
 Detection recognizes an invoked executable or a known
 Node launcher entrypoint, not prompt text mentioning a harness. Only UUID-shaped
-Codex resume/fork or Claude resume/session identifiers are emitted. Other argv
-is discarded. There is no process environment, prompt, conversation, rollout,
-credential file, working-file content or console/scrollback read.
+Codex resume/fork, Claude resume/session and Qwen Code resume/session identifiers
+are emitted (a Qwen Code `--resume` with `--fork-session` names the parent, so no
+identifier is emitted for it). An opencode lane's identifier is the exact
+`ses_` id after `--session` or `-s`, never case folded; `--fork` or `--continue`
+emit none, and opencode's descriptors name no session (its one database holds
+them all), so they are not read. A pi lane's identifier is the full lowercase UUID
+after `--session` or `--session-id` (separate arguments only, as pi's parser takes
+them); `--fork`, `--continue`, `--resume`, `--no-session`, `--session-dir`,
+`--agent-dir`, a prefix, a path or a custom id emit none, and pi holds no session
+file open, so its descriptors are not read either. pi also sets its own process
+title, which on Linux under Node can leave `/proc/<pid>/cmdline` as just `pi`; the
+lane then has a harness and no session (see `docs/pi-session-store.md`). Other argv
+is discarded. There is no process environment, prompt, credential file,
+working-file content or console/scrollback read. The one conversation read is
+the bounded `transcript` summary above, taken only from the session the pane's
+own harness holds open, with `redact.Text` and the credential detector applied
+and the result cut to 280 characters.
 
 Declared-session names are observation hints only. The native adapter reads the
 existing private sessions declaration/state metadata without creating anything;
@@ -91,6 +112,20 @@ Unavailable declarations stay explicitly unknown. The process may exit or
 change after this non-atomic snapshot, so it is not a custody or placement proof.
 
 ## Privacy and bounds
+
+The `transcript` objects add at most 16 summaries per report
+(`MaxTranscriptLanes`), each about 2 KiB at its JSON worst case; other lanes
+report `available: false` and the report is marked truncated. When a report
+would pass 64 KiB, digests are removed from every lane before any lane row is
+shed. `TestTranscriptReportStaysWithinItsSizeBound` pins both.
+`LANE_INVENTORY` is gated by its env flag and the exact per-node stream, and
+needs no Shell permission. The digest is conversation text, so it is the one
+field that follows the live Shell permission: `cmd.newJobLaneInventory` returns
+it only while Shell is on at collect time (an unwired permission counts as off).
+With Shell off a lane still reports `available`, `turns`, `last_turn_at`,
+`bytes` and `adapter_version`, with an empty `digest`. The operator's own
+inventory command is not gated. `TestLaneInventoryDigestFollowsLiveShellPermission`
+pins this.
 
 Both CLI and job publication use `Encode`: one valid JSON document including
 its CLI newline fits 65,536 bytes. The largest encoded pane row is removed first

@@ -227,27 +227,53 @@ type rateLimitReporter interface {
 // Bounds on honoring a server Retry-After in the consume loop (#1677): the
 // floor keeps a tiny hint from becoming a hot loop, the cap keeps a huge one
 // (the daily-quota 429 hints hours) from parking the worker past a recovery.
+// The same bounds apply to the exponential schedule used when a 429 carries no
+// positive hint (citadel-cli#1690).
 const (
 	rateLimitBackoffFloor = time.Second
 	rateLimitBackoffCap   = 30 * time.Second
 )
 
-// fetchBackoff returns how long the fetch loop waits after a failed poll. A 429
-// waits the clamped server hint instead of the exponential schedule, so the
-// consume loop stops adding load to the bucket the heartbeat shares.
-func fetchBackoff(err error, backoff time.Duration, now time.Time) (wait time.Duration, rateLimited bool) {
-	rle, ok := redisapi.AsRateLimitError(err)
-	if !ok {
-		return backoff, false
-	}
-	wait = rle.Wait(now)
+// clampFetchWait bounds any wait the fetch loop is about to sleep.
+func clampFetchWait(wait time.Duration) time.Duration {
 	if wait < rateLimitBackoffFloor {
 		wait = rateLimitBackoffFloor
 	}
 	if wait > rateLimitBackoffCap {
 		wait = rateLimitBackoffCap
 	}
-	return wait, true
+	return wait
+}
+
+// growFetchBackoff advances the loop's exponential schedule, staying inside
+// the same floor/cap bounds as a server-supplied hint.
+func growFetchBackoff(backoff time.Duration) time.Duration {
+	next := backoff * 2
+	if next < rateLimitBackoffFloor {
+		next = rateLimitBackoffFloor
+	}
+	if next > rateLimitBackoffCap {
+		next = rateLimitBackoffCap
+	}
+	return next
+}
+
+// fetchBackoff returns how long the fetch loop waits after a failed poll and
+// the schedule to use on the next call. A 429 with a positive server hint waits
+// the clamped hint and leaves the exponential schedule untouched, because the
+// server replaces it. A hintless 429 (for example a bodyless edge-proxy 429)
+// instead uses the bounded exponential schedule, so repeated responses still
+// back off rather than pinning the loop at the one-second floor
+// (citadel-cli#1690). Any other error keeps the ordinary exponential schedule.
+func fetchBackoff(err error, backoff time.Duration, now time.Time) (wait, next time.Duration) {
+	rle, ok := redisapi.AsRateLimitError(err)
+	if !ok {
+		return backoff, growFetchBackoff(backoff)
+	}
+	if hint := rle.Wait(now); hint > 0 {
+		return clampFetchWait(hint), backoff
+	}
+	return clampFetchWait(backoff), growFetchBackoff(backoff)
 }
 
 // fetchErrLogLevel decides whether (and how loudly) a job-fetch failure on the
@@ -445,7 +471,6 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	// Main processing loop with exponential backoff on errors
 	backoff := time.Second
-	const maxBackoff = 30 * time.Second
 
 	// Job-fetch failures (consume timeouts, transient 5xx during a backend
 	// deploy/failover) are normal and self-healing: the loop just backs off and
@@ -522,7 +547,7 @@ runLoop:
 					continue // intentional drain interrupted the source poll
 				}
 				consecutiveFetchErrs++
-				wait, rateLimited := fetchBackoff(err, backoff, time.Now())
+				wait, nextBackoff := fetchBackoff(err, backoff, time.Now())
 				if level, ok := fetchErrLogLevel(consecutiveFetchErrs, sustainedFetchErrThreshold, sustainedFetchErrRepeat); ok {
 					if consecutiveFetchErrs == 1 {
 						// First blip in a streak: record quietly (persisted to the
@@ -537,14 +562,7 @@ runLoop:
 				case <-ctx.Done():
 					break runLoop
 				}
-				if rateLimited {
-					continue // the server's hint replaces the exponential schedule
-				}
-				// Exponential backoff up to max
-				backoff *= 2
-				if backoff > maxBackoff {
-					backoff = maxBackoff
-				}
+				backoff = nextBackoff
 				continue
 			}
 
@@ -1385,6 +1403,9 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		actualErr := result.Error
 		if actualErr == nil {
 			actualErr = errors.New("terminal job failure")
+		}
+		if jobprivacy.CobrowseInputField(job.Type, job.Payload) != "" {
+			r.log("error", "Job %s terminal failure: %v", job.ID, actualErr)
 		}
 		r.recordJob(buildUsageRecord(job, "failed", startTime, endTime, result, actualErr))
 		_ = stream.WriteError(actualErr, false)

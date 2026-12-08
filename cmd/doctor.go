@@ -12,14 +12,17 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/apps"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
+	"github.com/aceteam-ai/citadel-cli/services"
 	"github.com/spf13/cobra"
 )
 
@@ -71,6 +74,18 @@ type doctorReport struct {
 	updateDiagnostics   []service.WorkerUpdateDiagnostic
 	updateDiagnosisNote string
 	browserReadiness    []browserReadinessCheck
+	webUINotice         string
+	meshChat            *meshChatDoctorStatus
+	// hardwareTarget is the node's detected per-hardware target
+	// (citadel-cli#1367). hardwareTargetKnown is false when the NVIDIA probe
+	// was inconclusive and the NVIDIA default was assumed.
+	hardwareTarget      services.HardwareTarget
+	hardwareTargetKnown bool
+	// missingVariants names manifest engines that have no embedded compose
+	// variant for hardwareTarget. Informational, like the bind warnings: a
+	// deliberately stopped or externally-adopted engine is still a valid
+	// manifest entry, so this does not affect the exit code.
+	missingVariants []services.MissingComposeVariant
 }
 
 // ok reports whether doctor found a problem worth a non-zero exit. Engine
@@ -160,8 +175,23 @@ func runPodmanGPUProbe(rt catalog.ContainerRuntime, lookPath func(string) (strin
 // hand-built doctorReport without touching a real docker/podman install.
 func runDoctorChecks() doctorReport {
 	r := runDoctorChecksFor(platform.IsDarwin(), currentManagedServiceHealth)
+	manifestNames := make([]string, 0, len(r.serviceHealth))
+	for _, check := range r.serviceHealth {
+		manifestNames = append(manifestNames, check.Name)
+	}
+	populateHardwareTarget(&r, runtime.GOOS, platform.NvidiaGPUCountForCompose, manifestNames)
 	r.updateDiagnostics, r.updateDiagnosisNote = currentManagedUpdateDiagnostics()
 	r.browserReadiness = cobrowseReadiness(nodePermissionsDir(), productionBrowserReadinessProbes())
+	r.meshChat = currentMeshChatDoctor()
+	if resolveNodeDirOverride() == "" {
+		if state, err := apps.LoadState(); err == nil {
+			if _, installed := state.Get("ollama-webui"); installed {
+				if notice, err := apps.NativeWebUIStatusNotice(context.Background(), apps.ExecRunner{}, state, appNativeOllama()); err == nil {
+					r.webUINotice = notice
+				}
+			}
+		}
+	}
 	return r
 }
 
@@ -189,6 +219,14 @@ func managedUpdateDiagnostics(executable func() (string, error), discover func(s
 		checks = append(checks, diagnose(worker))
 	}
 	return checks, ""
+}
+
+// populateHardwareTarget detects the node's per-hardware target once and names
+// any manifest engine without a compose variant for it (citadel-cli#1367). Split
+// out so tests can pin the wiring without running a live GPU probe.
+func populateHardwareTarget(r *doctorReport, goos string, gpuCount func() int, manifestNames []string) {
+	r.hardwareTarget, r.hardwareTargetKnown = services.DetectHardwareTarget(goos, gpuCount)
+	r.missingVariants = services.MissingComposeVariants(r.hardwareTarget, manifestNames)
 }
 
 // runDoctorChecksFor is the seam runDoctorChecks wraps: isDarwin is passed in so
@@ -222,6 +260,10 @@ func runDoctorChecksFor(isDarwin bool, serviceHealthFn func() ([]managedServiceH
 // renderDoctorReport prints a human-readable report to w.
 func renderDoctorReport(w io.Writer, r doctorReport) {
 	headerColor.Fprintln(w, "--- 🩺 Citadel Doctor ---")
+	if r.webUINotice != "" {
+		headerColor.Fprintln(w, "\nAPP NETWORK")
+		fmt.Fprintln(w, "  [WARN] "+r.webUINotice)
+	}
 	if len(r.browserReadiness) > 0 {
 		headerColor.Fprintln(w, "\nCO-BROWSE READINESS")
 		for _, check := range r.browserReadiness {
@@ -240,6 +282,26 @@ func renderDoctorReport(w io.Writer, r doctorReport) {
 		fmt.Fprintln(w, faintColor.Sprint("  (Docker Desktop is optional on macOS; install it only to run container-based services)"))
 	default:
 		fmt.Fprintf(w, "  %s %s\n", badColor.Sprint("[FAIL]"), r.dockerHealth.String())
+	}
+
+	headerColor.Fprintln(w, "\nHARDWARE TARGET")
+	switch {
+	case r.hardwareTarget == "":
+		fmt.Fprintf(w, "  %s hardware target not detected on this platform\n", faintColor.Sprint("[N/A]"))
+	case r.hardwareTargetKnown:
+		fmt.Fprintf(w, "  %s %s\n", goodColor.Sprint("[OK]"), r.hardwareTarget)
+	default:
+		fmt.Fprintf(w, "  %s %s (GPU evidence unavailable; NVIDIA default assumed)\n", warnColor.Sprint("[WARN]"), r.hardwareTarget)
+	}
+	if len(r.missingVariants) == 0 {
+		if r.hardwareTarget != "" {
+			fmt.Fprintf(w, "  %s every manifest engine has a compose variant for this target\n", goodColor.Sprint("[OK]"))
+		}
+	} else {
+		fmt.Fprintln(w, faintColor.Sprint("  (informational: these manifest engines are not advertised or started on this hardware; does not affect exit code)"))
+		for _, missing := range r.missingVariants {
+			fmt.Fprintf(w, "  %s %s: no compose variant for %s (%s)\n", warnColor.Sprint("[WARN]"), missing.Engine, missing.Target, missing.Reason)
+		}
 	}
 
 	headerColor.Fprintln(w, "\nROOTLESS RESOURCE LIMITS")
@@ -334,6 +396,8 @@ func renderDoctorReport(w io.Writer, r doctorReport) {
 			fmt.Fprintf(w, "  %s %s\n", warnColor.Sprint("[WARN]"), warning)
 		}
 	}
+
+	renderMeshChatDoctor(w, r.meshChat)
 
 	headerColor.Fprintln(w, "\nWORKER UPDATE INSTALL")
 	fmt.Fprintln(w, "  (informational: privilege-separated installs are supported; effective permissions require the worker's own preflight)")

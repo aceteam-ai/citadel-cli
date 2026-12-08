@@ -464,6 +464,9 @@ func GPUInferenceQueues(caps *NodeCapabilities) []string {
 	}
 	tagCaps := make([]Capability, 0, len(caps.Tags))
 	for _, tag := range caps.Tags {
+		if !IsInferenceTag(tag) {
+			continue
+		}
 		category := tag
 		if idx := strings.Index(tag, ":"); idx > 0 {
 			category = tag[:idx]
@@ -473,6 +476,29 @@ func GPUInferenceQueues(caps *NodeCapabilities) []string {
 	return ResolveQueues(tagCaps, "jobs:v1:gpu-general")
 }
 
+// IsInferenceTag distinguishes engine/GPU routing from general node tags.
+// A stopped engine must not cause the worker to leave its OS or shell queues.
+func IsInferenceTag(tag string) bool {
+	category, _, ok := strings.Cut(tag, ":")
+	if !ok {
+		return false
+	}
+	switch category {
+	case "gpu", "vram", "engine", "llm", "model":
+		return true
+	}
+	return false
+}
+
+// IsInferenceQueue recognizes shared inference streams without matching the
+// CPU base, shell streams, or non-inference capability tags.
+func IsInferenceQueue(queue string) bool {
+	if queue == "jobs:v1:gpu-general" {
+		return true
+	}
+	return strings.HasPrefix(queue, "jobs:v1:tag:") && IsInferenceTag(strings.TrimPrefix(queue, "jobs:v1:tag:"))
+}
+
 // InferenceQueues returns the inference queues an API-mode worker should
 // self-subscribe to so platform inference actually reaches it. Platform
 // inference (aceteam routes/inference.py) always dispatches an llm_inference
@@ -480,8 +506,8 @@ func GPUInferenceQueues(caps *NodeCapabilities) []string {
 // that does not consume that queue never receives the job (it times out at the
 // platform as a 504; see aceteam#6634).
 //
-//   - A node with a GPU returns GPUInferenceQueues (gpu-general + its
-//     gpu/engine/vram tag queues), unchanged from #6315.
+//   - A serving node with a GPU returns GPUInferenceQueues (gpu-general + its
+//     gpu/engine/vram tag queues).
 //   - A node with NO GPU but a running serving engine (serving == true) still
 //     returns the gpu-general base queue. This is the Apple Silicon case: a
 //     Mac runs ollama natively over unified memory and reports no discrete GPU,
@@ -494,13 +520,13 @@ func GPUInferenceQueues(caps *NodeCapabilities) []string {
 // status.DiscoverLocalEngines), not the docker-only detectRunningEngines()
 // snapshot in NodeCapabilities.Engines, which misses a natively run ollama.
 func InferenceQueues(caps *NodeCapabilities, serving bool) []string {
+	if !serving {
+		return nil
+	}
 	if q := GPUInferenceQueues(caps); len(q) > 0 {
 		return q
 	}
-	if serving {
-		return []string{"jobs:v1:gpu-general"}
-	}
-	return nil
+	return []string{"jobs:v1:gpu-general"}
 }
 
 func detectGPU() []Capability {

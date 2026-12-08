@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsesensitive"
 )
 
 // TargetProbe names the action whose target InspectTarget describes.
@@ -41,7 +43,7 @@ type FormFile struct {
 // classifier (localcobrowse.Classify) decides what it means. ContentHash binds
 // the text of the form or composer the action would send, so the action
 // fingerprint changes if any of it does; the text itself stays in the page and
-// password and one-time-code fields are excluded.
+// password, one-time-code and payment-card fields are excluded.
 type TargetInfo struct {
 	// Resolved is false when the target could not be identified (nothing at
 	// the point, a canvas, a nested frame). Callers must treat that as a
@@ -141,32 +143,13 @@ const FormDigestScript = `
 // encoded as [name, kind, value] tuples in order; files use
 // [name, "file", fileName, size, type, lastModified]. Unreadable metadata or a
 // FormData constructor that throws makes the target unverifiable (bad).
-// Entries named like a password or one-time-code control are
-// dropped, conservatively by name. Composers outside the form (the focused one,
+// Password and password/one-time-code autocomplete entries are dropped by
+// control name. Other masked fields remain bound in the in-page digest without
+// returning their values. Composers outside the form (the focused one,
 // or the target) are added from their own text; one whose value cannot be read
 // is bad too. env supplies the DOM reads at prototype level, so a control named
 // "elements" or "getAttribute" cannot shadow them.
-const FormSnapshotScript = `
-	// sensitiveAC reports an autocomplete value that the HTML autofill
-	// processing model reads as a secret field name. After lower-casing, ASCII
-	// whitespace splitting and removing one trailing "webauthn", the only
-	// sequences that qualify are [section-<name>]? [shipping|billing]? <field>
-	// with <field> one of current-password, new-password, one-time-code: at most
-	// one section- token and only first, at most one shipping or billing token,
-	// and no contact (home, work, mobile, fax, pager) tokens, which are not valid
-	// with these names. Any other sequence, including a malformed prefix before a
-	// secret word, falls back to default autofill handling and so the value is
-	// bound, never excluded.
-	function sensitiveAC(ac){
-		var toks = String(ac || "").toLowerCase().split(/[ \t\n\f\r]+/).filter(function(x){ return x !== ""; });
-		if (toks.length && toks[toks.length - 1] === "webauthn") toks.pop();
-		var i = 0;
-		if (i < toks.length && toks[i].indexOf("section-") === 0 && toks[i].length > 8) i++;
-		if (i < toks.length && (toks[i] === "shipping" || toks[i] === "billing")) i++;
-		if (toks.length - i !== 1) return false;
-		var f = toks[i];
-		return f === "current-password" || f === "new-password" || f === "one-time-code";
-	}
+const FormSnapshotScript = cobrowsesensitive.AutocompleteScript + `
 	function buildSnapshot(env, form, sub, t, focus, tIsEntry){
 		var tuples = [], files = [], bad = "";
 		function fileTuple(name, val){
@@ -202,7 +185,7 @@ const FormSnapshotScript = `
 					if (!nm0) continue; // an unnamed control submits nothing
 					var ty = String(els[i].type || "").toLowerCase(), ac = String(env.attr(els[i], "autocomplete") || "");
 					var key0 = "n:" + nm0;
-					if (ty === "password" || sensitiveAC(ac)) {
+					if (fingerprintExcludedField(ty, ac)) {
 						sens[key0] = true;
 						exp[key0] = exp[key0] || [];
 						// What this control contributes if the submission is the browser's:
@@ -256,7 +239,7 @@ const FormSnapshotScript = `
 			}
 			if (/^(password|submit|button|reset|image)$/.test(ty)) return;
 			var ac = String(env.attr(c, "autocomplete") || "");
-			if (sensitiveAC(ac)) return;
+			if (fingerprintExcludedField(ty, ac)) return;
 			var v;
 			if (tag === "select") v = Array.prototype.map.call(c.selectedOptions || [], function(o){ return o.value; }).join("\u0000");
 			else if (c.isContentEditable) v = env.text(c);

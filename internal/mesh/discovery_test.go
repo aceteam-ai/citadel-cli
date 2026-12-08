@@ -317,3 +317,31 @@ func TestHTTPFetcherOverInjectedDialer(t *testing.T) {
 		t.Fatalf("node should be reachable: %+v", inv.Nodes[0])
 	}
 }
+
+func TestHTTPFetcherStatusDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{http.StatusForbidden, "status endpoint returned 403: access requires verified mesh identity or an authorized org token"},
+		{http.StatusServiceUnavailable, "status endpoint returned 503"},
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "" {
+					t.Error("discovery sent an authorization header")
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			address := strings.TrimPrefix(server.URL, "http://")
+			fetch := httpFetcher(func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, "tcp", address)
+			}, 8080)
+			if _, err := fetch(context.Background(), "100.64.0.42"); err == nil || err.Error() != tc.want {
+				t.Errorf("status %d: error = %v, want %q", tc.status, err, tc.want)
+			}
+		})
+	}
+}

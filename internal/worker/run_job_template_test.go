@@ -163,7 +163,7 @@ func TestRunJobTemplate_UnknownHandlerIsTerminal(t *testing.T) {
 }
 
 func TestRunJobTemplate_FilmRequiresEveryInputExpectationBeforeOps(t *testing.T) {
-	for _, identity := range []struct{ key, handler string }{{"video-compose", "audio-mix"}, {"other-key", "video-compose"}} {
+	for _, identity := range []struct{ key, handler string }{{"video-compose", "audio-mix"}, {"other-key", "video-compose"}, {"storyboard-render", "audio-mix"}, {"other-key", "storyboard-render"}} {
 		for _, missing := range []string{"expected_sha256", "expected_bytes", "neither"} {
 			t.Run(identity.key+"/"+identity.handler+"/"+missing, func(t *testing.T) {
 				payload := tmplPayload(t, `{"kind":"builtin","handler":"`+identity.handler+`"}`, tmplInSchema, tmplOutSchema)
