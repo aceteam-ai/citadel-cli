@@ -277,8 +277,11 @@ type CobrowseSessionManager struct {
 	// follows registryDirResolver; other managers keep a sibling of baseDir.
 	useResolver bool
 	// egressSweepStop ends the running unguarded-session sweep
-	// (startEgressSweep); nil when none runs. Guarded by mu.
+	// (startEgressSweep); nil when none runs. egressSweepDone closes when that
+	// goroutine has actually returned, so stopEgressSweep can join it before a
+	// caller restores state or exits. Both guarded by mu.
 	egressSweepStop chan struct{}
+	egressSweepDone chan struct{}
 }
 
 // SessionProfile is an encrypted, PIN-unlocked persistent profile bound to one
