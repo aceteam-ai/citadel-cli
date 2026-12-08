@@ -3,51 +3,92 @@
 package cmd
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/composerefresh"
 	"github.com/aceteam-ai/citadel-cli/services"
 )
 
-// #1545: every start path must journal a GPU/CPU template switch. The
-// boot/module/control-center start reconciles through
-// reconcileHostComposeForStart and `citadel run` through ensureComposeFile;
-// both funnel into ensureComposeFileForHost, which must hand the CLI logger
-// to compose.ReconcileCPUComposeOnDisk so the switch is never silent.
-func TestStartPathsLogEveryHostTemplateSwitch(t *testing.T) {
+// captureJournalStderr runs fn with stderr captured. It keeps --debug off
+// so the capture is exactly what systemd/journald records on the default boot
+// path.
+func captureJournalStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	oldDebug, oldStderr := debugMode, debugToStderr
+	debugMode = false
+	t.Cleanup(func() { debugMode, debugToStderr = oldDebug, oldStderr })
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	realStderr := os.Stderr
+	os.Stderr = w
+	captured := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(r)
+		captured <- string(data)
+	}()
+	fn()
+	os.Stderr = realStderr
+	_ = w.Close()
+	return <-captured
+}
+
+// #1545: every start path must journal a GPU/CPU template switch. Boot, module
+// and control-center starts reconcile through reconcileHostComposeForStart and
+// `citadel run` through ensureComposeFile; both funnel into
+// ensureComposeFileForHost, which must hand a journal-visible logger to
+// compose.ReconcileCPUComposeOnDisk. The switch line goes to stderr because
+// cmd.Log prints to the console only with --debug, which the systemd unit does
+// not pass.
+func TestStartPathsJournalEveryHostTemplateSwitch(t *testing.T) {
 	t.Setenv("CITADEL_NODE_DIR", "")
 	home := t.TempDir()
 	useCmdFixtureHome(t, home)
-	logPath := filepath.Join(home, ".citadel-cli", "logs", "citadel-"+time.Now().Format("2006-01-02")+".log")
-	dir := t.TempDir()
-	// Fresh GPU materialization is not a switch: nothing to journal yet.
-	if err := ensureComposeFileForHost(dir, "ollama", "linux", func() int { return 1 }); err != nil {
-		t.Fatal(err)
+
+	type startPath struct {
+		name string
+		flip func(dir string, gpuCount func() int) error
 	}
-	// Boot/module/control-center start path: GPU -> CPU must be logged.
-	path := filepath.Join(dir, "services", "ollama.yml")
-	if err := reconcileHostComposeForStart("ollama", path, func() int { return 0 }); err != nil {
-		t.Fatal(err)
+	boot := func(dir string, gpuCount func() int) error {
+		return reconcileHostComposeForStart("ollama", filepath.Join(dir, "services", "ollama.yml"), gpuCount)
 	}
-	// `citadel run` start path: CPU -> GPU must be logged.
-	if err := ensureComposeFileForHost(dir, "ollama", "linux", func() int { return 1 }); err != nil {
-		t.Fatal(err)
+	paths := []startPath{
+		{"boot", boot},
+		{"module", boot},
+		{"controlcenter", boot},
+		{"run", func(dir string, gpuCount func() int) error {
+			return ensureComposeFileForHost(dir, "ollama", "linux", gpuCount)
+		}},
 	}
-	data, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("start paths did not journal the switches: %v", err)
-	}
-	for _, want := range []string{
-		"compose: ollama switched to CPU host template",
-		"compose: ollama switched to NVIDIA host template",
-	} {
-		if !strings.Contains(string(data), want) {
-			t.Fatalf("journal is missing %q:\n%s", want, data)
-		}
+	for _, path := range paths {
+		t.Run(path.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// Fresh GPU materialization is not a switch: nothing to journal yet.
+			if err := path.flip(dir, func() int { return 1 }); err != nil {
+				t.Fatal(err)
+			}
+			cpu := captureJournalStderr(t, func() {
+				if err := path.flip(dir, func() int { return 0 }); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if !strings.Contains(cpu, "compose: ollama switched to CPU host template") {
+				t.Fatalf("%s GPU -> CPU switch is not journal-visible on stderr:\n%s", path.name, cpu)
+			}
+			gpu := captureJournalStderr(t, func() {
+				if err := path.flip(dir, func() int { return 1 }); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if !strings.Contains(gpu, "compose: ollama switched to NVIDIA host template") {
+				t.Fatalf("%s CPU -> GPU switch is not journal-visible on stderr:\n%s", path.name, gpu)
+			}
+		})
 	}
 }
 

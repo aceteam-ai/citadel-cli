@@ -44,8 +44,9 @@ func TestCPUComposeReconcileTracksBothDirectionsAndStamp(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, selected := range []string{cpu, string(gpu), cpu} {
-					// Logger is required (#1545); this fixture only checks file
-					// contents, so it passes nil (no line recorded).
+					// The logger is part of the caller contract (#1545); this
+					// file-only fixture exercises the tolerated nil (no line
+					// recorded).
 					changed, err := ReconcileCPUComposeOnDisk(path, name, selected, override, nil)
 					if err != nil || !changed {
 						t.Fatalf("transition: %v %v", changed, err)

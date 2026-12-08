@@ -17,10 +17,11 @@ import (
 // job lane. The replacement rechecks bytes but is not an interprocess lock.
 // This does not restart a service.
 //
-// The logger is a REQUIRED parameter (aceteam-ai/citadel-cli#1545): every
-// start path must pass its worker logger so a GPU/CPU template switch is
-// never silent. A nil logger is tolerated (no line recorded) but callers
-// must always supply one; a silent switch on a GPU node is the main risk
+// The logger must be supplied by every start-path caller (aceteam-ai/citadel-cli#1545)
+// so a GPU/CPU template switch is never silent. It is accepted as a plain
+// function rather than variadic because the parameter is part of the contract;
+// nil is still tolerated for file-only fixtures that do not assert logging, in
+// which case no line is recorded. A silent switch on a GPU node is the main risk
 // #1535 asked reviewers to close.
 func ReconcileCPUComposeOnDisk(path, name, selected, override string, log func(string, ...any)) (bool, error) {
 	if !services.HasCPUComposeVariant(name) {
