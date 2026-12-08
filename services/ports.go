@@ -110,6 +110,13 @@ const (
 	// kokoro/unlimited-ocr it is an EMBEDDED ServiceMap compose (services/compose/
 	// omnivoice.yml), so its compose defers the host publish to this var.
 	EnvOmniVoiceHostPort = "CITADEL_OMNIVOICE_HOST_PORT"
+	// EnvSanottsHostPort carries the host port for the sanotts text-to-speech
+	// service (ampixa/sanoTTS, GPL-3.0, served by the citadel inference server
+	// -- citadel-cli#1027, the second CIS-backed TTS engine after omnivoice).
+	// Like kokoro/omnivoice it is an EMBEDDED ServiceMap compose
+	// (services/compose/sanotts.yml), so its compose defers the host publish to
+	// this var. The SYNTHESIZE_SPEECH `backend` selector is "sano".
+	EnvSanottsHostPort = "CITADEL_SANOTTS_HOST_PORT"
 	// EnvVoiceCloneHostPort carries the host port for the voice-clone TTS service
 	// (Chatterbox default + opt-in OmniVoice voice cloning/design,
 	// aceteam-ai/citadel-services#28/#29). Unlike kokoro/omnivoice its compose
@@ -232,6 +239,14 @@ const (
 	// kokoro, the service has no auth of its own and its sole consumer is the
 	// co-located citadel worker).
 	OmniVoiceHostPort = 8214
+	// sanotts: ampixa/sanoTTS (tiny edge-class TTS, 294K-2.27M params,
+	// GPL-3.0, served by the citadel inference server -- citadel-cli#1027). Next
+	// free slot in the 8200 block after granite-docling's 8218 (8205 is hermes's,
+	// see above). It is an embedded ServiceMap compose, so its container serves
+	// on :8000 and this is the HOST publish, bound to 127.0.0.1 only (like
+	// kokoro/omnivoice, the service has no auth of its own and its sole consumer
+	// is the co-located citadel worker). CPU-only: no NVIDIA runtime needed.
+	SanottsHostPort = 8219
 	// voice-clone: the voice-cloning TTS module (Resemble AI Chatterbox, MIT, the
 	// default; opt-in k2-fsa OmniVoice CC-BY-NC voice design) --
 	// aceteam-ai/citadel-services#28/#29. Next free slot in the 8200 block after
@@ -380,6 +395,7 @@ var ServiceHostPorts = map[string]int{
 	"nvr":             FrigateHostPort,
 	"unlimited-ocr":   UnlimitedOCRHostPort,
 	"omnivoice":       OmniVoiceHostPort,
+	"sanotts":         SanottsHostPort,
 	"voice-clone":     VoiceCloneHostPort,
 	"radiology":       RadiologyHostPort,
 	"paw-compile":     PAWCompileHostPort,
@@ -403,6 +419,7 @@ var serviceHostPortEnv = map[string]string{
 	"nvr":             EnvFrigateHostPort,
 	"unlimited-ocr":   EnvUnlimitedOCRHostPort,
 	"omnivoice":       EnvOmniVoiceHostPort,
+	"sanotts":         EnvSanottsHostPort,
 	"voice-clone":     EnvVoiceCloneHostPort,
 	"radiology":       EnvRadiologyHostPort,
 	"paw-compile":     EnvPAWCompileHostPort,

@@ -13,8 +13,9 @@ func TestAvailableServicesFor_DarwinFiltersCUDAEngines(t *testing.T) {
 	}
 
 	// ollama/llamacpp are backed by darwin CPU/arm64 compose variants
-	// (citadel-cli#1048); the four utility services carry no GPU reservation.
-	mustInclude := []string{"ollama", "llamacpp", "transcribe", "kokoro", "tei", "extraction"}
+	// (citadel-cli#1048); the utility services carry no GPU reservation,
+	// including sanotts (citadel-cli#1027, CPU-only sanoTTS).
+	mustInclude := []string{"ollama", "llamacpp", "transcribe", "kokoro", "tei", "extraction", "sanotts"}
 	for _, s := range mustInclude {
 		if !inDarwin[s] {
 			t.Errorf("darwin available services missing %q; got %v", s, darwin)

@@ -46,6 +46,9 @@ var UnlimitedOCRCompose string
 //go:embed compose/omnivoice.yml
 var OmniVoiceCompose string
 
+//go:embed compose/sanotts.yml
+var SanottsCompose string
+
 //go:embed compose/granite-docling.yml
 var GraniteDoclingCompose string
 
@@ -70,6 +73,7 @@ var ServiceMap = map[string]string{
 	"tei":             TEICompose,
 	"unlimited-ocr":   UnlimitedOCRCompose,
 	"omnivoice":       OmniVoiceCompose,
+	"sanotts":         SanottsCompose,
 	"granite-docling": GraniteDoclingCompose,
 }
 
@@ -142,6 +146,10 @@ var darwinCapableServices = map[string]bool{
 	"kokoro":     true,
 	"tei":        true,
 	"extraction": true,
+	// sanotts (citadel-cli#1027): sanoTTS is a first-class CPU-only engine --
+	// its compose carries no NVIDIA reservation and defaults CIS_DEVICE=cpu,
+	// so there is no known start failure on a GPU-less/darwin daemon.
+	"sanotts": true,
 }
 
 // linuxOnlyServices names the embedded engines NOT advertised on darwin: the
