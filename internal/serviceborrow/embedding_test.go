@@ -12,9 +12,9 @@ import (
 // would have matched (aceteam-ai/citadel-cli#1270).
 func TestEmbeddingMatch_GenericMismatchFirst(t *testing.T) {
 	adv := Advertisement{
-		Identity: ServiceIdentity{Kind: "embedding", Model: "other-model"},
+		Identity:  ServiceIdentity{Kind: "embedding", Model: "other-model"},
 		Embedding: &EmbeddingSpec{Dtype: "float32", Dim: 768},
-		Ready:    true,
+		Ready:     true,
 	}
 	err := adv.MatchEmbedding(ServiceIdentity{Kind: "embedding", Model: "gte-multilingual-base"}, "float32", 768)
 	var mm *IdentityMismatchError
@@ -25,9 +25,9 @@ func TestEmbeddingMatch_GenericMismatchFirst(t *testing.T) {
 
 func TestEmbeddingMatch(t *testing.T) {
 	adv := Advertisement{
-		Identity: ServiceIdentity{Kind: "embedding", Model: "gte-multilingual-base"},
+		Identity:  ServiceIdentity{Kind: "embedding", Model: "gte-multilingual-base"},
 		Embedding: &EmbeddingSpec{Dtype: "F32", Dim: 768},
-		Ready:    true,
+		Ready:     true,
 	}
 	want := ServiceIdentity{Kind: "embedding", Model: "gte-multilingual-base"}
 

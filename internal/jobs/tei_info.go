@@ -39,8 +39,8 @@ type TEIServiceInfo struct {
 
 // teiServiceInfoResponse is the subset of TEI's /info payload this probe reads.
 type teiServiceInfoResponse struct {
-	Dtype string  `json:"dtype"`
-	Shape []int   `json:"shape"`
+	Dtype string `json:"dtype"`
+	Shape []int  `json:"shape"`
 }
 
 // FetchTEIServiceInfo probes the TEI service at baseURL and returns its
