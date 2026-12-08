@@ -18,7 +18,9 @@
 // A buffered (non-stream) job whose projected load exceeds the platform's 120s
 // buffered dispatch budget is the exception. Blocking it would just turn the
 // honest progress signal into a 504, so it keeps the existing model_warming
-// contract and lets the platform retry.
+// contract and lets the platform retry. It also starts a detached, bounded
+// load (single-flight per model) so the retries do not all sit in front of an
+// engine that never began loading.
 //
 // The ETA is the last measured cold load for that model on this node, falling
 // back to the backend's coarse estimate. A completed load is recorded per
@@ -56,6 +58,11 @@ const (
 	// model_warming rather than blocked into a gateway timeout.
 	ollamaBufferedColdLoadBudget = 120 * time.Second
 
+	// ollamaColdLoadBackgroundTimeout bounds the detached load a buffered job
+	// starts before answering model_warming. The job itself does not wait on it;
+	// this only keeps a wedged engine from leaving a goroutine behind forever.
+	ollamaColdLoadBackgroundTimeout = 5 * time.Minute
+
 	// ollamaColdLoadProbeTimeout bounds one GET /api/ps so a wedged engine
 	// cannot consume the job's own budget in the residency check.
 	ollamaColdLoadProbeTimeout = 2 * time.Second
@@ -90,8 +97,11 @@ func (h *LLMInferenceHandler) executeOllamaWithColdLoadProgress(
 
 	eta := h.ollamaLoadEstimate(payload.Model)
 	// Buffered jobs cannot ride out the platform's dispatch budget: answer with
-	// the existing warming contract instead of blocking into a 504.
+	// the existing warming contract instead of blocking into a 504. Start the
+	// load in the background first, so the retries this answer invites have a
+	// real load to attach to instead of arriving at an idle engine.
 	if !payload.Stream && eta > ollamaBufferedColdLoadBudget {
+		h.startOllamaBackgroundLoad(payload.Model)
 		return h.warming(payload.Model, int(math.Ceil(eta.Seconds())), 0, payload.Model), nil
 	}
 
@@ -101,9 +111,9 @@ func (h *LLMInferenceHandler) executeOllamaWithColdLoadProgress(
 // serveOllamaColdLoad issues the engine request in the background while
 // publishing a `loading` progress event immediately and then every
 // ollamaColdLoadProgressEvery until /api/ps reports the model resident. The
-// measured load duration is recorded for future ETAs once, on the first
-// evidence that the load finished (residency, or the request returning on a
-// fast load).
+// measured load duration is recorded once the load is known to have succeeded:
+// on residency, or on a successful request result. A failed request or a
+// cancelled job records nothing, so it cannot poison future ETAs.
 func (h *LLMInferenceHandler) serveOllamaColdLoad(
 	ctx context.Context,
 	stream StreamWriter,
@@ -134,13 +144,11 @@ func (h *LLMInferenceHandler) serveOllamaColdLoad(
 	}()
 
 	lastProgress := started
-	recorded := false
-	record := func(now time.Time) {
-		if recorded {
+	recordFinished := func(out outcome) {
+		if out.err != nil || out.result == nil || out.result.Status != JobStatusSuccess || ctx.Err() != nil {
 			return
 		}
-		recorded = true
-		h.recordOllamaLoad(payload.Model, now.Sub(started))
+		h.recordOllamaLoad(payload.Model, h.coldLoadNow().Sub(started))
 	}
 
 	for {
@@ -148,7 +156,7 @@ func (h *LLMInferenceHandler) serveOllamaColdLoad(
 		// load that has already finished.
 		select {
 		case out := <-done:
-			record(h.coldLoadNow())
+			recordFinished(out)
 			return out.result, out.err
 		default:
 		}
@@ -162,7 +170,7 @@ func (h *LLMInferenceHandler) serveOllamaColdLoad(
 		// one last progress event and a residency poll for a completed request.
 		select {
 		case out := <-done:
-			record(h.coldLoadNow())
+			recordFinished(out)
 			return out.result, out.err
 		default:
 		}
@@ -170,7 +178,7 @@ func (h *LLMInferenceHandler) serveOllamaColdLoad(
 		now := h.coldLoadNow()
 		if models, err := h.ollamaResidentModels(ctx, h.baseURL("ollama")); err == nil {
 			if ollamaResidentListContains(models, payload.Model) {
-				record(now)
+				h.recordOllamaLoad(payload.Model, now.Sub(started))
 				out := <-done
 				return out.result, out.err
 			}
@@ -181,6 +189,48 @@ func (h *LLMInferenceHandler) serveOllamaColdLoad(
 			lastProgress = now
 		}
 	}
+}
+
+// startOllamaBackgroundLoad asks ollama to load model without generating. It is
+// detached from the job on purpose: the buffered model_warming path returns
+// immediately, and the platform's retry should find the load already underway.
+// Single-flight per model means repeated retries while the load is in flight do
+// not start another one. A completed load is recorded for future ETAs.
+func (h *LLMInferenceHandler) startOllamaBackgroundLoad(model string) {
+	key := ollamaModelKey(model)
+
+	h.measuredLoadMu.Lock()
+	if h.backgroundOllamaLoads == nil {
+		h.backgroundOllamaLoads = map[string]struct{}{}
+	}
+	if _, inFlight := h.backgroundOllamaLoads[key]; inFlight {
+		h.measuredLoadMu.Unlock()
+		return
+	}
+	h.backgroundOllamaLoads[key] = struct{}{}
+	h.measuredLoadMu.Unlock()
+
+	go func() {
+		started := h.coldLoadNow()
+		ctx, cancel := context.WithTimeout(context.Background(), ollamaColdLoadBackgroundTimeout)
+		defer cancel()
+
+		loaded := false
+		resp, err := h.postJSON(ctx, h.baseURL("ollama")+"/api/generate", map[string]any{"model": model})
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, ollamaColdLoadBodyLimit))
+			resp.Body.Close()
+			loaded = resp.StatusCode == http.StatusOK
+		}
+
+		h.measuredLoadMu.Lock()
+		delete(h.backgroundOllamaLoads, key)
+		h.measuredLoadMu.Unlock()
+
+		if loaded {
+			h.recordOllamaLoad(model, h.coldLoadNow().Sub(started))
+		}
+	}()
 }
 
 // ollamaModelResident reports whether GET /api/ps lists model as loaded. An

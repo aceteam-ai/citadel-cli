@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -50,18 +52,26 @@ func (w *coldLoadRecordingStream) WriteProgress(event map[string]any) error {
 // coldLoadOllamaServer is a fake ollama whose /api/ps reports an empty resident
 // set for the first notResidentPolls calls, then reports model resident. The
 // chat endpoint blocks until residency is observed, which is exactly the
-// cold-load shape: the request is what triggers the load.
+// cold-load shape: the request is what triggers the load. The generate endpoint
+// models the detached load a buffered warming answer starts; a test can hold it
+// open to prove the background load is single-flight.
 type coldLoadOllamaServer struct {
 	server          *httptest.Server
 	model           string
 	notResidentPoll int
 	reply           string
 
-	mu         sync.Mutex
-	psCalls    int
-	chatCalls  int
-	loaded     chan struct{}
-	loadedOnce sync.Once
+	mu                  sync.Mutex
+	psCalls             int
+	chatCalls           int
+	generateCalls       int
+	generateRelease     chan struct{}
+	loaded              chan struct{}
+	loadedOnce          sync.Once
+	generateStarted     chan struct{}
+	generateStartedOnce sync.Once
+	generateExtra       chan struct{}
+	generateExtraOnce   sync.Once
 }
 
 func newColdLoadOllamaServer(t *testing.T, model, reply string, notResidentPolls int) *coldLoadOllamaServer {
@@ -71,6 +81,8 @@ func newColdLoadOllamaServer(t *testing.T, model, reply string, notResidentPolls
 		notResidentPoll: notResidentPolls,
 		reply:           reply,
 		loaded:          make(chan struct{}),
+		generateStarted: make(chan struct{}),
+		generateExtra:   make(chan struct{}),
 	}
 	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -93,6 +105,20 @@ func newColdLoadOllamaServer(t *testing.T, model, reply string, notResidentPolls
 			s.mu.Unlock()
 			<-s.loaded
 			_, _ = w.Write([]byte(reply))
+		case "/api/generate":
+			s.mu.Lock()
+			s.generateCalls++
+			n := s.generateCalls
+			release := s.generateRelease
+			s.mu.Unlock()
+			s.generateStartedOnce.Do(func() { close(s.generateStarted) })
+			if n > 1 {
+				s.generateExtraOnce.Do(func() { close(s.generateExtra) })
+			}
+			if release != nil {
+				<-release
+			}
+			_, _ = w.Write([]byte(`{"model":"` + model + `","done":true,"done_reason":"load"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -105,6 +131,33 @@ func (s *coldLoadOllamaServer) calls() (ps, chat int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.psCalls, s.chatCalls
+}
+
+func (s *coldLoadOllamaServer) generateCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.generateCalls
+}
+
+// holdGenerate makes /api/generate block until the returned release func runs,
+// so a test can issue a second job while the first load is still in flight.
+func (s *coldLoadOllamaServer) holdGenerate() (release func()) {
+	ch := make(chan struct{})
+	s.mu.Lock()
+	s.generateRelease = ch
+	s.mu.Unlock()
+
+	var once sync.Once
+	return func() { once.Do(func() { close(ch) }) }
+}
+
+func (s *coldLoadOllamaServer) waitGenerateStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.generateStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background load did not reach /api/generate")
+	}
 }
 
 func coldLoadJob(model string, stream bool) *Job {
@@ -214,10 +267,13 @@ func TestOllamaColdLoad_ResidentAddsNoProgress(t *testing.T) {
 
 // TestOllamaColdLoad_BufferedOverBudgetReturnsWarming asserts a buffered job
 // projected past the 120s platform budget keeps the model_warming contract
-// instead of blocking the dispatch into a timeout.
+// instead of blocking the dispatch into a timeout, and that it starts exactly
+// one detached load before returning so retries have something to attach to.
 func TestOllamaColdLoad_BufferedOverBudgetReturnsWarming(t *testing.T) {
 	const model = "gemma3:4b"
 	srv := newColdLoadOllamaServer(t, model, `{"message":{"content":"should-not-run"},"done":true}`, 1<<30)
+	release := srv.holdGenerate()
+	t.Cleanup(release)
 
 	h := NewLLMInferenceHandler()
 	h.baseURLs["ollama"] = srv.server.URL
@@ -242,6 +298,32 @@ func TestOllamaColdLoad_BufferedOverBudgetReturnsWarming(t *testing.T) {
 	}
 	if _, chat := srv.calls(); chat != 0 {
 		t.Fatalf("/api/chat calls = %d, want 0 (buffered job must not block on the load)", chat)
+	}
+
+	srv.waitGenerateStarted(t)
+	if got := srv.generateCount(); got != 1 {
+		t.Fatalf("generate calls = %d, want exactly one detached load", got)
+	}
+
+	// A second retry while the first load is still in flight must not start a
+	// duplicate load.
+	result, err = h.Execute(context.Background(), coldLoadJob(model, false), stream)
+	if err != nil {
+		t.Fatalf("second Execute error: %v", err)
+	}
+	if got, _ := result.Output["status"].(string); got != "model_warming" {
+		t.Fatalf("second status = %q, want model_warming", got)
+	}
+	if got, _ := result.Output["eta_seconds"].(int); got != 180 {
+		t.Fatalf("second eta_seconds = %v, want the measured 180s", result.Output["eta_seconds"])
+	}
+	select {
+	case <-srv.generateExtra:
+		t.Fatal("second retry started a duplicate background load")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := srv.generateCount(); got != 1 {
+		t.Fatalf("generate calls = %d, want exactly one detached load", got)
 	}
 }
 
@@ -319,5 +401,129 @@ func TestOllamaColdLoad_MeasuredLoadDrivesETA(t *testing.T) {
 	}
 	if got, _ := stream.progress[0]["eta_seconds"].(int); got != 45 {
 		t.Fatalf("first eta_seconds = %d, want measured 45", got)
+	}
+}
+
+// TestOllamaColdLoad_FailedRequestLeavesDefaultETA asserts a cold-load request
+// that fails immediately cannot poison the measured-load table: only a resident
+// model or a successful result is evidence the load actually completed.
+func TestOllamaColdLoad_FailedRequestLeavesDefaultETA(t *testing.T) {
+	const model = "gemma3:4b"
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/tags":
+					_, _ = w.Write([]byte(`{"models":[{"name":"` + model + `"}]}`))
+				case "/api/ps":
+					_, _ = w.Write([]byte(`{"models":[]}`))
+				case "/api/chat":
+					http.Error(w, "load failed", status)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			clock := newColdLoadTestClock()
+			h := NewLLMInferenceHandler()
+			h.baseURLs["ollama"] = ts.URL
+			h.now = clock.Now
+			h.loadWait = clock.wait
+
+			result, err := h.Execute(context.Background(), coldLoadJob(model, true), &MockStreamWriter{})
+			if err != nil {
+				t.Fatalf("Execute error: %v", err)
+			}
+			if result == nil || result.Status != JobStatusFailure {
+				t.Fatalf("result = %+v, want a failure result from the fake engine", result)
+			}
+			if got := h.ollamaLoadEstimate(model); got != defaultLoadEstimate("ollama") {
+				t.Fatalf("ollamaLoadEstimate = %s, want default %s after a failed load", got, defaultLoadEstimate("ollama"))
+			}
+		})
+	}
+}
+
+// TestOllamaColdLoad_CancelledContextRecordsNothing asserts a cancelled job
+// does not record a bogus load duration for future ETAs.
+func TestOllamaColdLoad_CancelledContextRecordsNothing(t *testing.T) {
+	const model = "gemma3:4b"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[{"name":"` + model + `"}]}`))
+		case "/api/ps":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		case "/api/chat":
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h := NewLLMInferenceHandler()
+	h.baseURLs["ollama"] = ts.URL
+	h.loadWait = func(context.Context, time.Duration) bool {
+		cancel()
+		return false
+	}
+
+	_, _ = h.Execute(ctx, coldLoadJob(model, true), &MockStreamWriter{})
+	if got := h.ollamaLoadEstimate(model); got != defaultLoadEstimate("ollama") {
+		t.Fatalf("ollamaLoadEstimate = %s, want default %s after a cancelled job", got, defaultLoadEstimate("ollama"))
+	}
+}
+
+// TestOllamaColdLoad_SuccessfulLoadRecordedAndReused asserts a cold load timed
+// on the fake clock becomes the measured ETA, and the next cold start quotes it
+// in its first loading event.
+func TestOllamaColdLoad_SuccessfulLoadRecordedAndReused(t *testing.T) {
+	const model = "gemma3:4b"
+	first := newColdLoadOllamaServer(t, model, `{"message":{"content":"ready"},"done":true}`, 3)
+
+	clock := newColdLoadTestClock()
+	h := NewLLMInferenceHandler()
+	h.baseURLs["ollama"] = first.server.URL
+	h.now = clock.Now
+	h.loadWait = clock.wait
+
+	result, err := h.Execute(context.Background(), coldLoadJob(model, true), &MockStreamWriter{})
+	if err != nil {
+		t.Fatalf("first Execute error: %v", err)
+	}
+	if result == nil || result.Status != JobStatusSuccess {
+		t.Fatalf("first result = %+v, want success", result)
+	}
+
+	measured := h.ollamaLoadEstimate(model)
+	if measured == defaultLoadEstimate("ollama") {
+		t.Fatalf("ollamaLoadEstimate = %s, want a measured value", measured)
+	}
+	if measured != 3*time.Second {
+		t.Fatalf("ollamaLoadEstimate = %s, want the fake-clock measured 3s", measured)
+	}
+
+	second := newColdLoadOllamaServer(t, model, `{"message":{"content":"ready"},"done":true}`, 1)
+	h.baseURLs["ollama"] = second.server.URL
+
+	stream := &coldLoadRecordingStream{clock: clock}
+	result, err = h.Execute(context.Background(), coldLoadJob(model, true), stream)
+	if err != nil {
+		t.Fatalf("second Execute error: %v", err)
+	}
+	if result == nil || result.Status != JobStatusSuccess {
+		t.Fatalf("second result = %+v, want success", result)
+	}
+	if len(stream.progress) == 0 {
+		t.Fatal("second cold start published no loading progress")
+	}
+	wantETA := int(math.Ceil(measured.Seconds()))
+	if got, _ := stream.progress[0]["eta_seconds"].(int); got != wantETA {
+		t.Fatalf("second cold start first eta_seconds = %d, want measured %d", got, wantETA)
 	}
 }

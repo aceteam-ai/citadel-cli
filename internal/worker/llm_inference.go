@@ -87,12 +87,15 @@ type LLMInferenceHandler struct {
 	// Ollama cold-load progress signal (citadel-cli#1568). The measured-load
 	// table is keyed by normalized model name; the clock, wait and cadence
 	// fields are seams so tests can drive the loop with a fake clock without
-	// sleeping. Zero values mean the production clock and defaults.
-	measuredLoadMu      sync.Mutex
-	measuredOllamaLoads map[string]time.Duration
-	now                 func() time.Time
-	loadWait            func(context.Context, time.Duration) bool
-	loadProgressEvery   time.Duration
+	// sleeping. Zero values mean the production clock and defaults. The in-flight
+	// set makes the detached background load single-flight per model, so a
+	// buffered job's repeated warming retries do not start duplicate loads.
+	measuredLoadMu        sync.Mutex
+	measuredOllamaLoads   map[string]time.Duration
+	backgroundOllamaLoads map[string]struct{}
+	now                   func() time.Time
+	loadWait              func(context.Context, time.Duration) bool
+	loadProgressEvery     time.Duration
 
 	// requestRecorder records a node-routed request against the resolved
 	// backend name (citadel #691) -- the worker's half of the last_request_at
