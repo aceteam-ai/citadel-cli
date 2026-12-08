@@ -66,12 +66,6 @@ type gatewayFacts struct {
 	CertPath    string `json:"cert_path"`
 	StatusPort  int    `json:"status_port,omitempty"`
 	ControlPort int    `json:"control_port,omitempty"`
-	// TerminalPort, VNCPort and EmbeddingPort are the loopback upstreams the
-	// gateway proxies to. A separate process (the egress relay) refuses them as
-	// the node's own service ports, so they are persisted with the rest.
-	TerminalPort  int `json:"terminal_port,omitempty"`
-	VNCPort       int `json:"vnc_port,omitempty"`
-	EmbeddingPort int `json:"embedding_port,omitempty"`
 	// MeshIP is the node's AceTeam Network IPv4 that the gateway and status
 	// server bind. Persisted because an out-of-process CLI cannot ask the live
 	// tsnet for it: the network state is held by the running `citadel work`

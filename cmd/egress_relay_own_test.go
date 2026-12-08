@@ -1,10 +1,9 @@
 // cmd/egress_relay_own_test.go
 //
-// citadel #2262: the egress relay refuses this node's own service ports on this
-// node's own addresses whatever allow_lan says. These tests drive the real
-// composition (egressRelayOwnGuard over ownServerPort, the work flags, the
-// gateway facts file and platformLocalAddress), with only the interface and mesh
-// address listings and the gateway reference stubbed.
+// citadel #2262: the egress relay never reaches this node's own addresses, on
+// any port, whatever allow_lan says. These tests drive the real composition
+// (egressRelayOwnAddr over platformLocalAddress), with only the interface and
+// mesh address listings stubbed.
 package cmd
 
 import (
@@ -19,25 +18,13 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/egressrelay"
-	"github.com/aceteam-ai/citadel-cli/internal/gateway"
-	"github.com/aceteam-ai/citadel-cli/services"
 )
 
-// ownRelayFixture installs an own-port set that is entirely hermetic: nothing
-// here reads this machine's node state.
+// ownRelayFixture stubs the node's own address listings so nothing here reads
+// this machine's network state.
 func ownRelayFixture(t *testing.T) {
 	t.Helper()
-	useCmdFixtureHome(t, t.TempDir())
-	origState := provisionedStateDirOverride
-	provisionedStateDirOverride = t.TempDir()
-	origCmd, origTerm, origVNC, origEmb := ownServerCommand, workTerminalPort, workGatewayVNC, workGatewayEmbedding
-	origStatus, origGW, origGWOn := workStatusPort, workGatewayPort, workGateway
 	origAddrs, origMesh := platformInterfaceAddrs, platformMeshAddrs
-
-	t.Setenv("CITADEL_CONTROL_PORT", "18444")
-	setProvisionedServiceGateway(gateway.NewServer(gateway.Config{}), 19443, true, "", 18080)
-	ownServerCommand = "work"
-	workTerminalPort, workGatewayVNC, workGatewayEmbedding = 17860, 16080, 18102
 	platformInterfaceAddrs = func() ([]net.Addr, error) {
 		return []net.Addr{
 			&net.IPNet{IP: net.ParseIP("203.0.113.5"), Mask: net.CIDRMask(24, 32)},
@@ -48,13 +35,7 @@ func ownRelayFixture(t *testing.T) {
 	platformMeshAddrs = func(context.Context) ([]netip.Addr, bool, error) {
 		return []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9")}, true, nil
 	}
-	t.Cleanup(func() {
-		setProvisionedServiceGateway(nil, 0, false, "", 0)
-		provisionedStateDirOverride = origState
-		ownServerCommand, workTerminalPort, workGatewayVNC, workGatewayEmbedding = origCmd, origTerm, origVNC, origEmb
-		workStatusPort, workGatewayPort, workGateway = origStatus, origGW, origGWOn
-		platformInterfaceAddrs, platformMeshAddrs = origAddrs, origMesh
-	})
+	t.Cleanup(func() { platformInterfaceAddrs, platformMeshAddrs = origAddrs, origMesh })
 }
 
 type countingDial struct{ calls atomic.Int32 }
@@ -66,44 +47,12 @@ func (c *countingDial) dial(context.Context, string, string) (net.Conn, error) {
 	return a, nil
 }
 
-func TestEgressRelayOwnPortSources(t *testing.T) {
+func TestEgressRelayRefusesEveryOwnAddressOnAnyPortInBothModes(t *testing.T) {
 	ownRelayFixture(t)
-	if err := writeGatewayFacts(gatewayFacts{Port: 9443, StatusPort: 9080, ControlPort: 9444, TerminalPort: 9860, VNCPort: 9081, EmbeddingPort: 9102}); err != nil {
-		t.Fatal(err)
-	}
-	for name, port := range map[string]int{
-		"live gateway":          19443,
-		"live status":           18080,
-		"control env":           18444,
-		"terminal flag":         17860,
-		"vnc flag":              16080,
-		"embedding flag":        18102,
-		"facts gateway":         9443,
-		"facts status":          9080,
-		"facts control":         9444,
-		"facts terminal":        9860,
-		"facts vnc":             9081,
-		"facts embedding":       9102,
-		"managed engine":        services.BonsaiHostPort,
-		"reserved terminal":     services.TerminalPort,
-		"reserved gateway":      services.GatewayHTTPSPort,
-		"hosted-app pod range":  services.AppPodPortRangeStart,
-		"local engine (ollama)": services.OllamaHostPort,
-	} {
-		if !egressRelayOwnPort(port) {
-			t.Errorf("%s port %d is not treated as own", name, port)
-		}
-	}
-	for _, port := range []int{0, 70000, 443, 22, 51234} {
-		if egressRelayOwnPort(port) {
-			t.Errorf("port %d must not be treated as own", port)
-		}
-	}
-}
-
-func TestEgressRelayGuardRefusesEveryOwnTargetInBothModes(t *testing.T) {
-	ownRelayFixture(t)
-	ports := []int{19443, 18080, 18444, 17860, 16080, 18102, services.BonsaiHostPort}
+	// 9222 is the legacy co-browse debug port, 45678 stands for an ephemeral
+	// debug or lane port, 8443/8080 for the gateway and status defaults, 443
+	// for an ordinary port. None of them is listed anywhere.
+	ports := []int{9222, 45678, 8443, 8080, 443, 22}
 	hosts := []string{
 		"127.0.0.1", "127.9.8.7", "[::1]", "0.0.0.0", "[::]",
 		"[::ffff:127.0.0.1]", "[::ffff:0.0.0.0]",
@@ -115,7 +64,7 @@ func TestEgressRelayGuardRefusesEveryOwnTargetInBothModes(t *testing.T) {
 			for _, host := range hosts {
 				target := fmt.Sprintf("%s:%d", host, port)
 				cd := &countingDial{}
-				dial := egressrelay.PolicyDialer(cd.dial, func() bool { return lan }, egressRelayOwnGuard())
+				dial := egressrelay.PolicyDialer(cd.dial, func() bool { return lan }, egressRelayOwnAddr)
 				conn, err := dial(context.Background(), "tcp", target)
 				if err == nil {
 					conn.Close()
@@ -124,28 +73,28 @@ func TestEgressRelayGuardRefusesEveryOwnTargetInBothModes(t *testing.T) {
 					t.Errorf("allow_lan=%v target %s was reached (err=%v)", lan, target, err)
 					continue
 				}
-				// With allow_lan on only the own-port guard can refuse these.
-				if lan && !errors.Is(err, egressrelay.ErrOwnServiceTarget) {
-					t.Errorf("allow_lan=true target %s: error = %v, want ErrOwnServiceTarget", target, err)
+				// With allow_lan on only the own-address guard can refuse these.
+				if lan && !errors.Is(err, egressrelay.ErrOwnAddress) {
+					t.Errorf("allow_lan=true target %s: error = %v, want ErrOwnAddress", target, err)
 				}
 			}
 		}
 	}
 }
 
-func TestEgressRelayGuardAllowsNonOwnTargetsWithAllowLAN(t *testing.T) {
+func TestEgressRelayStillReachesOtherHostsWithAllowLAN(t *testing.T) {
 	ownRelayFixture(t)
 	for _, target := range []string{
-		"10.23.0.6:18080",   // another LAN host on an own port number
-		"[fd00::7]:19443",   // another mesh-range host
-		"192.168.7.7:22",    // LAN host, ordinary port
-		"127.0.0.1:51234",   // this node, not a service port
-		"203.0.113.5:51234", // own address, not a service port
-		"100.64.1.2:443",    // peer on the mesh
+		"10.23.0.6:9222",  // another LAN host on the co-browse debug port
+		"10.23.0.6:18080", // another LAN host
+		"[fd00::7]:8443",  // another mesh-range host
+		"192.168.7.7:22",
+		"100.64.1.2:443", // a peer on the mesh
 		"[::ffff:10.23.0.6]:18444",
+		"203.0.113.6:45678", // next to this node's address, not it
 	} {
 		cd := &countingDial{}
-		dial := egressrelay.PolicyDialer(cd.dial, func() bool { return true }, egressRelayOwnGuard())
+		dial := egressrelay.PolicyDialer(cd.dial, func() bool { return true }, egressRelayOwnAddr)
 		conn, err := dial(context.Background(), "tcp", target)
 		if err != nil {
 			t.Errorf("target %s refused: %v", target, err)
@@ -158,18 +107,20 @@ func TestEgressRelayGuardAllowsNonOwnTargetsWithAllowLAN(t *testing.T) {
 	}
 }
 
-func TestEgressRelayGuardFailsClosedWhenOwnAddressesUnknown(t *testing.T) {
+func TestEgressRelayFailsClosedWhenOwnAddressesUnknown(t *testing.T) {
 	ownRelayFixture(t)
 	platformInterfaceAddrs = func() ([]net.Addr, error) { return nil, errors.New("interfaces unavailable") }
 	cd := &countingDial{}
-	dial := egressrelay.PolicyDialer(cd.dial, func() bool { return true }, egressRelayOwnGuard())
-	if conn, err := dial(context.Background(), "tcp", "10.23.0.6:18080"); err == nil {
-		conn.Close()
-		t.Fatal("own-port target admitted without an interface list")
+	dial := egressrelay.PolicyDialer(cd.dial, func() bool { return true }, egressRelayOwnAddr)
+	for _, target := range []string{"10.23.0.6:443", "8.8.8.8:443"} {
+		if conn, err := dial(context.Background(), "tcp", target); err == nil {
+			conn.Close()
+			t.Fatalf("%s admitted without an interface list", target)
+		}
 	}
 	// Loopback needs no listing, so it is still refused with the right reason.
-	if _, err := dial(context.Background(), "tcp", "127.0.0.1:18080"); !errors.Is(err, egressrelay.ErrOwnServiceTarget) {
-		t.Fatalf("loopback own port: error = %v", err)
+	if _, err := dial(context.Background(), "tcp", "127.0.0.1:9222"); !errors.Is(err, egressrelay.ErrOwnAddress) {
+		t.Fatalf("loopback: error = %v", err)
 	}
 	if cd.calls.Load() != 0 {
 		t.Fatalf("dialler was called %d times", cd.calls.Load())
@@ -202,36 +153,32 @@ func socksConnectReply(t *testing.T, relayAddr string, ip net.IP, port int) byte
 	return reply[1]
 }
 
-// TestStartEgressRelayListenerRefusesOwnPortWithAllowLAN drives the production
-// relay start through its seams: a real SOCKS listener, the real PolicyDialer and
-// the real guard wiring, with allow_lan on.
-func TestStartEgressRelayListenerRefusesOwnPortWithAllowLAN(t *testing.T) {
+// TestStartEgressRelayListenerRefusesLoopbackPortWithAllowLAN drives the
+// production relay start through its seams: a real SOCKS listener, the real
+// PolicyDialer and the real guard wiring, with allow_lan on. A loopback listener
+// on an arbitrary ephemeral port stands in for a co-browse debug port or a
+// mesh-chat lane: nothing lists it, and the relay still must not reach it.
+func TestStartEgressRelayListenerRefusesLoopbackPortWithAllowLAN(t *testing.T) {
 	ownRelayFixture(t)
 	t.Setenv("CITADEL_EGRESS_ALLOW_LAN", "1")
 
-	var ownAccepts, otherAccepts atomic.Int32
-	serve := func(counter *atomic.Int32) int {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { ln.Close() })
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				counter.Add(1)
-				c.Close()
-			}
-		}()
-		return ln.Addr().(*net.TCPAddr).Port
+	var accepts atomic.Int32
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	ownPort := serve(&ownAccepts)
-	otherPort := serve(&otherAccepts)
-	// The first listener stands in for the node's gateway, which is loopback-only.
-	workTerminalPort = ownPort
+	t.Cleanup(func() { target.Close() })
+	go func() {
+		for {
+			c, err := target.Accept()
+			if err != nil {
+				return
+			}
+			accepts.Add(1)
+			c.Close()
+		}
+	}()
+	targetPort := target.Addr().(*net.TCPAddr).Port
 
 	relayLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -248,18 +195,15 @@ func TestStartEgressRelayListenerRefusesOwnPortWithAllowLAN(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	loop := net.ParseIP("127.0.0.1")
-	if got := socksConnectReply(t, relayLn.Addr().String(), loop, ownPort); got == 0 {
-		t.Fatal("CONNECT to the node's own loopback service port succeeded")
+	if got := socksConnectReply(t, relayLn.Addr().String(), net.ParseIP("127.0.0.1"), targetPort); got == 0 {
+		t.Fatal("CONNECT to an unlisted loopback port succeeded with allow_lan on")
 	}
-	if got := socksConnectReply(t, relayLn.Addr().String(), loop, otherPort); got != 0 {
-		t.Fatalf("CONNECT to a non-own loopback port with allow_lan on failed, reply %d", got)
+	// The co-browse debug port too, listening or not.
+	if got := socksConnectReply(t, relayLn.Addr().String(), net.ParseIP("127.0.0.1"), 9222); got == 0 {
+		t.Fatal("CONNECT to loopback 9222 succeeded with allow_lan on")
 	}
 	time.Sleep(100 * time.Millisecond)
-	if ownAccepts.Load() != 0 {
-		t.Fatalf("own port accepted %d connections through the relay", ownAccepts.Load())
-	}
-	if otherAccepts.Load() != 1 {
-		t.Fatalf("non-own port accepted %d connections, want 1", otherAccepts.Load())
+	if accepts.Load() != 0 {
+		t.Fatalf("loopback listener accepted %d connections through the relay", accepts.Load())
 	}
 }

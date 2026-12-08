@@ -502,7 +502,7 @@ func (p *SettingsPage) renderWithError(errMsg string) {
 	sb.WriteString("                                its outbound traffic through this node.\n")
 	sb.WriteString(fmt.Sprintf("   %s [white::b]Allow LAN destinations[-:-:-]  Lets relayed traffic reach this node's own\n", checkbox(egressAllowLAN)))
 	sb.WriteString("                                LAN/mesh instead of only the public internet.\n")
-	sb.WriteString("                                This node's own services stay refused.\n\n")
+	sb.WriteString("                                This node itself is always refused.\n\n")
 	sb.WriteString("   [yellow::b]6[-:-:-] toggle relay enabled, [yellow::b]7[-:-:-] toggle allow LAN\n")
 	sb.WriteString("   [gray]saved; applies on the next citadel work start[-]\n")
 

@@ -2209,23 +2209,21 @@ loopback / link-local / `100.64.0.0/10` by default (`resolveEgressAllowLAN`,
 relaxed only via `citadel egress-relay allow-lan on` / `CITADEL_EGRESS_ALLOW_LAN`
 — fail-closed, deliberately no flag to force it off).
 
-**`allow-lan` never covers this node's own service ports (#2262).** The
+**The relay never reaches this node's own addresses, on any port (#2262).** The
 node's own listeners trust a loopback or same-node source as the node itself
-(the gateway `/v1` admission, the status server, the engines), so a peer that
-could CONNECT to `127.0.0.1:<port>` would skip the mesh-identity gate and the
-metering. `egressrelay.PolicyDialer` therefore runs an `egressrelay.OwnGuard` in
-both modes: it takes a literal or resolves a hostname, checks every answer, and
-refuses with `ErrOwnServiceTarget` when the port is one the node serves and the
-address is one of the node's own. `cmd.egressRelayOwnGuard` supplies it:
-`egressRelayOwnPort` decides the port (a superset of `ownServerPort`, which the
-exposure relays keep as it is, plus the work command's gateway upstream flags,
-the persisted gateway facts and `services.LaneUnavailableHostPort`) and
-`platformLocalAddress`, the exposure relays' own-address rule, decides the
-address (loopback, unspecified, interface and mesh addresses, mapped forms
-unmapped, failing closed when they cannot be listed). The guard is required by
-`egressrelay.New`. Any other destination, including another host's identical
-port number, keeps the `allow-lan` behaviour. When you add a listener that
-trusts a same-node source, give it a port `egressRelayOwnPort` can see.
+(the gateway `/v1` admission, the status server, engines, co-browse CDP,
+mesh-chat loopback lanes), and no port list can be complete from inside this
+process (a separate `egress-relay serve` cannot see another process's ports, and
+CDP and lane ports are ephemeral). So `egressrelay.PolicyDialer` runs the
+`OwnAddrFunc` on every dial in both `allow_lan` modes: it checks the literal, or
+resolves a hostname and checks every answer, then dials the pinned address, and
+refuses with `ErrOwnAddress`. `cmd.egressRelayOwnAddr` supplies it as
+`platformLocalAddress`, the exposure relays' own-address rule (loopback,
+unspecified, interface and mesh addresses, mapped forms unmapped, failing closed
+when they cannot be listed); `egressrelay.New` requires it. `allow_lan` only
+lifts the deny-list for OTHER hosts. Docker bridge container addresses are not
+own addresses, so an engine on its container IP stays reachable with `allow_lan`
+on; leave it off on a node that runs engines.
 
 **`startEgressRelayListener` (`cmd/egress_relay_server.go`) is the SINGLE
 relay-start implementation** — the SOCKS5/policy/same-org-authz wiring is not

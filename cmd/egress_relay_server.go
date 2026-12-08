@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
@@ -72,6 +73,12 @@ var (
 	egressRelayResolver    egressrelay.IdentityResolver = egressRelayMeshResolver{}
 )
 
+// egressRelayOwnAddr is the relay's own-address rule: platformLocalAddress, the
+// one the platform exposure relay uses for own-port targets (loopback,
+// unspecified, any interface address and the node's mesh addresses; mapped
+// forms unmapped; failing closed when they cannot be listed).
+func egressRelayOwnAddr(addr netip.Addr) (bool, error) { return platformLocalAddress(addr) }
+
 // startEgressRelayListener constructs the on-node SOCKS5 egress relay's
 // mesh-only VPN listener + server (citadel #787) and runs Serve on a
 // background goroutine bound to ctx. It is the SINGLE shared implementation
@@ -111,9 +118,9 @@ func startEgressRelayListener(ctx context.Context) (string, error) {
 		// unlike Enabled itself, which is only re-evaluated at startup (the
 		// listener isn't torn down/rebuilt live).
 		AllowLAN: resolveEgressAllowLAN,
-		// Own is applied whatever AllowLAN says: the node's own service ports
-		// are never a relay destination (#2262).
-		Own: egressRelayOwnGuard(),
+		// OwnAddr is applied whatever AllowLAN says, and on every port: the
+		// relay never reaches this node's own addresses (#2262).
+		OwnAddr: egressRelayOwnAddr,
 		// MaxConns bounds concurrent relayed connections from ANY authorized
 		// peer -- this is a mesh-facing listener on a node whose whole value
 		// proposition is "has open egress", so one authorized-but-misbehaving

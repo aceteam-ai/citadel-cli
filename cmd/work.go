@@ -2892,7 +2892,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// reachable mesh URL and verifies against the real cert (landmines a + b).
 		// StatusPort supports the plaintext cert refresh URL. ControlPort lets a
 		// separate process refuse module routes into the running control listener.
-		if err := writeGatewayFacts(gatewayFacts{Port: workGatewayPort, UseTLS: !workGatewayNoTLS, CertPath: gwCertPath, StatusPort: workStatusPort, ControlPort: runningControlPort, TerminalPort: workTerminalPort, VNCPort: workGatewayVNC, EmbeddingPort: workGatewayEmbedding, MeshIP: meshIPv4()}); err != nil {
+		if err := writeGatewayFacts(gatewayFacts{Port: workGatewayPort, UseTLS: !workGatewayNoTLS, CertPath: gwCertPath, StatusPort: workStatusPort, ControlPort: runningControlPort, MeshIP: meshIPv4()}); err != nil {
 			Log("could not persist gateway facts (out-of-process URL falls back to defaults): %v", err)
 		}
 		// Watch the registry so a module provisioned via the CLI while this gateway

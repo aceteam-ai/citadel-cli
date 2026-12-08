@@ -79,8 +79,10 @@ var egressRelayAllowLANCmd = &cobra.Command{
 loopback, link-local, and the 100.64.0.0/10 CGNAT/mesh range -- an authorized
 peer can egress to the public internet through this node but cannot pivot
 into this node's own LAN or mesh. 'allow-lan on' disables that deny-list for
-other hosts. It never lets a peer reach this node's own service ports (gateway,
-status, control, terminal, engines), on loopback or any other node address.`,
+other hosts. The relay never reaches this node's own addresses (loopback, its
+interface and mesh addresses) on any port, in either mode. Docker bridge
+container addresses are not this node's own: with 'allow-lan on' an engine on
+its container IP stays reachable, so leave it off on a node that runs engines.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		switch args[0] {

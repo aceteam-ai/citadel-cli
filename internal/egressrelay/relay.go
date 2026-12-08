@@ -18,8 +18,8 @@
 //     link-local, or the 100.64.0.0/10 CGNAT range citadel's own mesh IPs
 //     live in). Left open by default that would turn the relay into a
 //     LAN-pivot primitive, so it is denied unless the operator opts in. See
-//     IsDestinationAllowed. Opting in never covers this node's OWN service
-//     ports: those are refused either way. See OwnGuard.
+//     IsDestinationAllowed. Opting in never covers this node's OWN addresses:
+//     they are refused on every port either way. See OwnAddrFunc.
 //
 // Security posture (owner decision, citadel #787): default OFF, same-org
 // verified peers only, LAN/mesh destinations denied by default. Both knobs
@@ -128,98 +128,79 @@ var resolveHost = func(ctx context.Context, host string) ([]net.IP, error) {
 	return ips, nil
 }
 
-// ErrOwnServiceTarget is returned (wrapped) when a CONNECT target is one of
-// this node's own service ports on one of this node's own addresses. It is
-// refused whether or not allow_lan is on: those listeners trust a loopback (or
-// same-node) source as the node's own process, so a relayed peer must never be
-// able to originate one (citadel #2262).
-var ErrOwnServiceTarget = errors.New("destination is one of this node's own service ports")
+// ErrOwnAddress is returned (wrapped) when a CONNECT target is one of this
+// node's own addresses. It is refused on every port and whether or not
+// allow_lan is on: the node's listeners (the gateway and status server, the
+// engines, co-browse CDP, mesh-chat loopback lanes) trust a loopback or
+// same-node source as the node's own process, and no list of ports can be
+// complete from inside this process (citadel #2262).
+var ErrOwnAddress = errors.New("destination is one of this node's own addresses")
 
-// OwnGuard tells the relay which destinations are this node's own listeners.
-// The relay is a leaf package, so cmd supplies both halves; both are required
-// and are called per dial, never snapshotted, because the set of ports (the
-// gateway, for one) is only known after the relay can already be running.
-type OwnGuard struct {
-	// Port reports whether port is one this node serves itself (gateway, status,
-	// control, terminal, ...). It is checked first and is cheap.
-	Port func(port int) bool
-	// Addr reports whether addr (already unmapped from IPv4-in-IPv6 and without
-	// a zone) is an address of this node: loopback, unspecified, an interface
-	// address or the mesh address. A non-nil error means "could not be
-	// determined" and the relay refuses.
-	Addr func(addr netip.Addr) (bool, error)
-}
+// OwnAddrFunc reports whether addr (already unmapped from IPv4-in-IPv6 and
+// without a zone) is an address of this node: loopback, unspecified, an
+// interface address or a mesh address. A non-nil error means "could not be
+// determined" and the relay refuses. This package is a leaf, so cmd supplies
+// it; it is called per dial, never snapshotted.
+type OwnAddrFunc func(addr netip.Addr) (bool, error)
 
-func (g OwnGuard) configured() bool { return g.Port != nil && g.Addr != nil }
-
-// refuses reports why a dial to ip:port must be refused as a node-own target,
-// or nil when it may proceed.
-func (g OwnGuard) refuses(ip net.IP, target string) error {
+// refuseOwn returns an error wrapping ErrOwnAddress when ip is (or may be) one
+// of this node's own addresses, or nil when the dial may proceed.
+func refuseOwn(own OwnAddrFunc, ip net.IP, target string) error {
 	a, ok := netip.AddrFromSlice(ip)
 	if !ok {
-		return fmt.Errorf("egress relay: destination %s refused: invalid address: %w", target, ErrOwnServiceTarget)
+		return fmt.Errorf("egress relay: destination %s refused: invalid address: %w", target, ErrOwnAddress)
 	}
 	a = a.Unmap().WithZone("")
-	own, err := g.Addr(a)
+	isOwn, err := own(a)
 	if err != nil {
-		return fmt.Errorf("egress relay: destination %s refused: cannot tell whether it is this node (%v): %w", target, err, ErrOwnServiceTarget)
+		return fmt.Errorf("egress relay: destination %s refused: cannot tell whether it is this node (%v): %w", target, err, ErrOwnAddress)
 	}
-	if own {
-		return fmt.Errorf("egress relay: destination %s refused: %w", target, ErrOwnServiceTarget)
+	if isOwn {
+		return fmt.Errorf("egress relay: destination %s refused: %w", target, ErrOwnAddress)
 	}
 	return nil
 }
 
 // PolicyDialer wraps an underlying egress dialer with the destination policy
-// (IsDestinationAllowed) and the own-service-port guard. allowLAN is read at
-// call time (not captured once), so a long-running Server always applies its
+// (IsDestinationAllowed) and the own-address guard. allowLAN is read at call
+// time (not captured once), so a long-running Server always applies its
 // CURRENT configured policy rather than whatever was in effect when the Server
 // was constructed.
 //
 // A CONNECT target that is a hostname (not a literal IP) is resolved HERE,
-// EVERY resolved address is checked against the policy, and -- only if all
-// pass -- the underlying dialer is called with the PINNED literal IP that
-// was actually validated, never the original hostname. This closes two
-// related holes a naive "check the raw host string, then hand it to the
-// dialer" implementation has: (1) IsDestinationAllowed cannot itself see
-// through a hostname to a private A/AAAA record, so a CONNECT to
-// attacker-controlled-name.example with a 192.168.x.x record would sail
-// through unchecked if the raw name were the only thing checked; (2) even
-// checking a resolved address and then handing the ORIGINAL hostname to the
-// underlying dialer (which would resolve it a second time) is a
+// EVERY resolved address is checked, and -- only if all pass -- the underlying
+// dialer is called with the PINNED literal IP that was actually validated,
+// never the original hostname. This closes two related holes a naive "check the
+// raw host string, then hand it to the dialer" implementation has: (1)
+// IsDestinationAllowed cannot itself see through a hostname to a private A/AAAA
+// record, so a CONNECT to attacker-controlled-name.example with a 192.168.x.x
+// record would sail through unchecked if the raw name were the only thing
+// checked; (2) even checking a resolved address and then handing the ORIGINAL
+// hostname to the underlying dialer (which would resolve it a second time) is a
 // DNS-rebinding TOCTOU -- a short-TTL record can legitimately answer
-// differently between the validation lookup and the dialer's own lookup
-// moments later. Resolving once and dialing the exact address validated
-// closes both.
+// differently between the validation lookup and the dialer's own lookup moments
+// later. Resolving once and dialing the exact address validated closes both.
 //
-// allowLAN=true disables only the LAN/mesh deny-list. It never disables the
-// own-service-port guard: a target whose port is one of this node's own
-// listeners is resolved (when a hostname), every answer is checked against
-// this node's own addresses, and any match is refused with ErrOwnServiceTarget.
-// A target on any other port keeps the allowLAN=true behaviour of passing the
-// original target straight through (nothing to protect).
-func PolicyDialer(underlying socks.Dialer, allowLAN func() bool, own OwnGuard) socks.Dialer {
+// allowLAN=true disables only the LAN/mesh deny-list for OTHER hosts. It never
+// disables the own-address guard, so hostnames are resolved and pinned in both
+// modes: a relayed peer can never reach this node itself, on any port.
+func PolicyDialer(underlying socks.Dialer, allowLAN func() bool, own OwnAddrFunc) socks.Dialer {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if !own.configured() {
-			// Fail closed: without the guard the relay cannot tell its own
-			// listeners from anything else.
-			return nil, fmt.Errorf("egress relay: destination %s refused: own-service guard not configured", addr)
+		if own == nil {
+			// Fail closed: without the guard the relay cannot tell this node
+			// from anything else.
+			return nil, fmt.Errorf("egress relay: destination %s refused: own-address guard not configured", addr)
 		}
 
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("egress relay: destination %q refused: %w", addr, err)
 		}
-		port, err := strconv.Atoi(portStr)
-		if err != nil || port < 1 || port > 65535 {
+		if port, err := strconv.Atoi(portStr); err != nil || port < 1 || port > 65535 {
 			return nil, fmt.Errorf("egress relay: destination %q refused: invalid port", addr)
 		}
 
 		lan := allowLAN()
-		ownPort := own.Port(port)
-		if lan && !ownPort {
-			return underlying(ctx, network, addr)
-		}
 
 		if ip := net.ParseIP(host); ip != nil {
 			// Already a literal IP (the common case: SOCKS5 ATYP IPv4/IPv6,
@@ -230,10 +211,8 @@ func PolicyDialer(underlying socks.Dialer, allowLAN func() bool, own OwnGuard) s
 					return nil, fmt.Errorf("egress relay: destination %s refused: %s", addr, reason)
 				}
 			}
-			if ownPort {
-				if err := own.refuses(ip, addr); err != nil {
-					return nil, err
-				}
+			if err := refuseOwn(own, ip, addr); err != nil {
+				return nil, err
 			}
 			return underlying(ctx, network, addr)
 		}
@@ -254,10 +233,8 @@ func PolicyDialer(underlying socks.Dialer, allowLAN func() bool, own OwnGuard) s
 					return nil, fmt.Errorf("egress relay: destination %s (resolves to %s) refused: %s", addr, resolved, reason)
 				}
 			}
-			if ownPort {
-				if err := own.refuses(resolved, fmt.Sprintf("%s (resolves to %s)", addr, resolved)); err != nil {
-					return nil, err
-				}
+			if err := refuseOwn(own, resolved, fmt.Sprintf("%s (resolves to %s)", addr, resolved)); err != nil {
+				return nil, err
 			}
 		}
 
@@ -283,9 +260,9 @@ type Options struct {
 	// config change without needing to be reconstructed.
 	AllowLAN func() bool
 
-	// Own identifies this node's own service ports and addresses, which are
-	// refused whether or not AllowLAN is on. Required.
-	Own OwnGuard
+	// OwnAddr identifies this node's own addresses, which are refused on every
+	// port whether or not AllowLAN is on. Required.
+	OwnAddr OwnAddrFunc
 
 	// MaxConns bounds concurrent connections. 0 means unlimited.
 	MaxConns int
@@ -323,8 +300,8 @@ func New(opts Options) (*Server, error) {
 	if opts.Dialer == nil {
 		return nil, errors.New("egressrelay: Dialer is required")
 	}
-	if !opts.Own.configured() {
-		return nil, errors.New("egressrelay: Own.Port and Own.Addr are required")
+	if opts.OwnAddr == nil {
+		return nil, errors.New("egressrelay: OwnAddr is required")
 	}
 	logf := opts.Logf
 	if logf == nil {
@@ -336,7 +313,7 @@ func New(opts Options) (*Server, error) {
 	}
 
 	socksSrv, err := socks.New(socks.Options{
-		Dialer:      PolicyDialer(opts.Dialer, allowLAN, opts.Own),
+		Dialer:      PolicyDialer(opts.Dialer, allowLAN, opts.OwnAddr),
 		MaxConns:    0, // this Server's own sem (below) gates admission instead
 		DialTimeout: opts.DialTimeout,
 		Logf:        logf,

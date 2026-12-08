@@ -223,20 +223,23 @@ shows the reason.
 ## Loopback and the egress relay
 
 The gateway treats a loopback source as this node's own process, which is neither
-gated nor metered. The node's exposure relays refuse a target on the node's own
-gateway, status or control port. The SOCKS5 egress relay refuses a wider set: any
-port the node serves itself (gateway, status, control, terminal, the gateway
-upstreams, managed engine and module ports) on one of the node's own addresses.
-That covers loopback in every form (127.0.0.0/8, `::1`, IPv4-mapped IPv6,
-`localhost`, `0.0.0.0` and `::`), the node's interface addresses and its mesh
-addresses.
+gated nor metered, and so do other listeners on the node (co-browse debug ports,
+the loopback lanes above, the status server, the engines). The node's exposure
+relays refuse a target on the node's own gateway, status or control port.
 
-The egress relay applies this whether or not `allow-lan` is on. `allow-lan` only
-removes the deny-list for other hosts on the LAN or mesh; it does not let a relayed
-peer reach this node's own services. Turning it on does not remove that protection,
-so a node that serves mesh chat can leave it on if it needs the relay to reach LAN
-hosts. If the relay cannot list the node's own addresses, a connection to one of
-those ports is refused rather than allowed.
+The SOCKS5 egress relay refuses every one of the node's own addresses on every
+port, whether or not `allow-lan` is on: loopback in every form (127.0.0.0/8, `::1`,
+IPv4-mapped IPv6, `localhost`, `0.0.0.0` and `::`), the node's interface addresses
+and its mesh addresses. A hostname is resolved and every answer checked. If the
+relay cannot list the node's own addresses, it refuses the connection. A relayed
+peer never reaches this node itself; it can use the mesh directly, under its own
+identity.
+
+`allow-lan` only removes the deny-list for other hosts on the LAN or mesh. It does
+not cover Docker bridge networks: a container's bridge address is not one of the
+node's own addresses, so an engine reachable on its container IP stays reachable
+through the relay with `allow-lan` on, bypassing its loopback-only publish. Leave
+`allow-lan` off on a node that runs engines unless that is acceptable.
 
 ## Not covered yet
 
