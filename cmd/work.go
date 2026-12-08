@@ -370,6 +370,13 @@ const workSessionMode = nodesession.Worker
 
 func runWork(cmd *cobra.Command, args []string) {
 	ownServerCommand = "work"
+	// #2067: publish the --workspace flag into the process environment before
+	// anything else can read it. The status collector's compose workspace
+	// injection and the llamacpp model-swap restart read CITADEL_WORKSPACE
+	// from the env, never this flag; without the export a node started with
+	// --workspace would pass a different (and possibly relative) workspace to
+	// those compose paths.
+	exportWorkspaceEnv()
 	if storageProfileActive() {
 		if err := runStorageWork(cmd); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -3721,6 +3728,40 @@ func workspaceDirPath() string {
 		dir = filepath.Join(home, "citadel-node", "workspace")
 	}
 	return dir
+}
+
+// exportWorkspaceEnv writes the resolved --workspace flag into the process
+// environment as an absolute CITADEL_WORKSPACE (aceteam-ai/citadel-cli#2067).
+// Env readers downstream (internal/status composeWorkspaceEnv, internal/jobs
+// llamacpp model swap) see exactly the workspace this worker resolves; with no
+// flag the operator's ambient CITADEL_WORKSPACE is left untouched, matching
+// workspaceDirPath's precedence.
+func exportWorkspaceEnv() {
+	if workWorkspaceDir == "" {
+		return
+	}
+	dir := workWorkspaceDir
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	_ = os.Setenv("CITADEL_WORKSPACE", dir)
+}
+
+// workspaceDirPathAbs is workspaceDirPath resolved to an absolute path with NO
+// filesystem effects: no MkdirAll, no stderr warning (aceteam-ai/citadel-cli
+// #2067). Read-only health probes (compose `ps`, container state checks) must
+// use this: materializing the workspace directory from a probe is a side
+// effect, and the resolution-failure warning is noise on a read-only path.
+func workspaceDirPathAbs() string {
+	dir := workspaceDirPath()
+	if dir == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir
+	}
+	return abs
 }
 
 // newAutoStopReconciler builds the config-gated auto-stop-when-idle reconciler

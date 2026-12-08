@@ -67,14 +67,14 @@ func (h *LlamaCppInferenceHandler) Execute(ctx JobContext, job *nexus.Job) ([]by
 	restartCmd.Env = append(restartCmd.Env, services.HostPortEnv()...)
 	// Keep the CITADEL_WORKSPACE injection contract every citadel compose path
 	// follows. llamacpp's compose has no workspace bind today, but a future one
-	// must not silently depend on a compose default (#1783).
-	workspaceDir := os.Getenv("CITADEL_WORKSPACE")
-	if workspaceDir == "" && homeDir != "" {
-		workspaceDir = filepath.Join(homeDir, "citadel-node", "workspace")
+	// must not silently depend on a compose default (#1783). An unresolved
+	// workspace is a hard failure (#2067); split out so the refusal is
+	// unit-testable without a container runtime.
+	workspaceDir, wsErr := llamacppComposeWorkspace(modelFile, homeDir)
+	if wsErr != nil {
+		return nil, wsErr
 	}
-	if workspaceDir != "" {
-		restartCmd.Env = append(restartCmd.Env, "CITADEL_WORKSPACE="+workspaceDir)
-	}
+	restartCmd.Env = append(restartCmd.Env, "CITADEL_WORKSPACE="+workspaceDir)
 	// Honor an operator's aceteam-ai/citadel-cli#1023 `bind:` opt-in here too
 	// (this force-recreate path does not go through ServiceHandler.serviceStart,
 	// the primary bind-injection site). Best-effort: without it the compose
@@ -151,6 +151,23 @@ func (h *LlamaCppInferenceHandler) performInference(prompt string) ([]byte, erro
 		return nil, fmt.Errorf("could not find 'content' in llama.cpp response: %+v", responsePayload)
 	}
 	return []byte(content), nil
+}
+
+// llamacppComposeWorkspace resolves the workspace the model-swap compose up
+// must inject as CITADEL_WORKSPACE: the env value when set, else the
+// ~/citadel-node/workspace home default. An unresolved workspace is a hard
+// failure (aceteam-ai/citadel-cli#2067): injecting nothing would let a future
+// workspace bind on llamacpp.yml fall back to the compose file's :- home
+// default instead of failing loudly.
+func llamacppComposeWorkspace(modelFile, homeDir string) (string, error) {
+	workspaceDir := os.Getenv("CITADEL_WORKSPACE")
+	if workspaceDir == "" && homeDir != "" {
+		workspaceDir = filepath.Join(homeDir, "citadel-node", "workspace")
+	}
+	if workspaceDir == "" {
+		return "", fmt.Errorf("node workspace unresolved (no CITADEL_WORKSPACE and no home directory); refusing compose up for model %s (#2067)", modelFile)
+	}
+	return workspaceDir, nil
 }
 
 func getUserHomeDir() string {
