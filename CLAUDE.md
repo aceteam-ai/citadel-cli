@@ -2221,6 +2221,22 @@ loopback / link-local / `100.64.0.0/10` by default (`resolveEgressAllowLAN`,
 relaxed only via `citadel egress-relay allow-lan on` / `CITADEL_EGRESS_ALLOW_LAN`
 — fail-closed, deliberately no flag to force it off).
 
+**The relay never reaches this node's own addresses, on any port (#2262).** The
+node's own listeners trust a loopback or same-node source as the node itself
+(the gateway `/v1` admission, the status server, engines, co-browse CDP,
+mesh-chat loopback lanes), and no port list can be complete from inside this
+process (a separate `egress-relay serve` cannot see another process's ports, and
+CDP and lane ports are ephemeral). So `egressrelay.PolicyDialer` runs the
+`OwnAddrFunc` on every dial in both `allow_lan` modes: it checks the literal, or
+resolves a hostname and checks every answer, then dials the pinned address, and
+refuses with `ErrOwnAddress`. `cmd.egressRelayOwnAddr` supplies it as
+`platformLocalAddress`, the exposure relays' own-address rule (loopback,
+unspecified, interface and mesh addresses, mapped forms unmapped, failing closed
+when they cannot be listed); `egressrelay.New` requires it. `allow_lan` only
+lifts the deny-list for OTHER hosts. Docker bridge container addresses are not
+own addresses, so an engine on its container IP stays reachable with `allow_lan`
+on; leave it off on a node that runs engines.
+
 **`startEgressRelayListener` (`cmd/egress_relay_server.go`) is the SINGLE
 relay-start implementation** — the SOCKS5/policy/same-org-authz wiring is not
 duplicated. Two callers share it: `startEgressRelay` (the `citadel work`
@@ -5990,7 +6006,10 @@ withholds uncertain variants from boot refresh. See `docs/cpu-compose-selection.
 **macOS — no GPU in containers, and the nvidia reservation is NOT ignored (citadel-cli#1048, corrects a stale claim this section made).**
 Docker Desktop for macOS exposes **no GPU to Linux containers** at all — Metal is not passed through to the Linux VM, and there is no nvidia device driver, on Apple Silicon or Intel. The previous claim here ("Metal GPU support in containers", "`driver: nvidia` is ignored", "services still run") was wrong on all three counts: Docker Compose v2 honors `deploy.resources.reservations.devices` outside swarm, so a mandatory `driver: nvidia` reservation makes `docker compose up` **fail container creation** with `could not select device driver "nvidia" with capabilities: [[gpu]]`.
 
-Consequence, owned by `services.darwinCapableServices` / `linuxOnlyServices` (`services/embed.go`) plus the build-tagged `services.OllamaCompose`/`LlamacppCompose` embeds (`services/compose_variants_{other,darwin}.go`):
+Consequence, owned by the per-hardware variant data in `services/variants.go`
+(`HardwareTarget` -> `ComposeVariant`; this replaced `services.darwinCapableServices` /
+`linuxOnlyServices` and the build-tagged `services/compose_variants_{other,darwin}.go`
+embeds in citadel-cli#1367):
 - CUDA-only engines (vllm, sglang, bonsai, diffusers, unlimited-ocr, omnivoice) are not advertised on darwin.
 - ollama and llamacpp ship a **darwin CPU/arm64 compose variant** (`compose/{ollama,llamacpp}.darwin.yml`) that drops the reservation (and, for llamacpp, uses the native-arm64 `server` CPU image instead of `server-cuda`, both pinned by digest). `TestDarwinComposeVariantsOnlyDropGPU` pins that the variant differs from its linux original by exactly that.
 - lmstudio was retired from `ServiceMap` entirely (citadel-cli#1066): its pinned image `technovangelist/lm-studio:latest` does not exist on Docker Hub ("object not found"), so it could never pull on any OS, and LM Studio ships no maintained multi-arch headless *server* image (`linuxserver/lm-studio` is an amd64-only Selkies desktop-GUI container, not a headless OpenAI server). Removed rather than left dead. If a real, pullable server image lands, re-add it.

@@ -38,6 +38,12 @@ func composeEnvForStrictServiceStart(serviceName string, service Service, bindEn
 	if _, err := modelStoreEnvFor(nil, serviceName, storeCfg); err != nil {
 		return nil, err
 	}
+	// aceteam-ai/citadel-cli#2067: an unresolved workspace must fail the start
+	// loudly -- injecting nothing would let a workspace-binding compose (the
+	// meeting stack's :- default) bind the home default of whoever runs compose.
+	if err := requireWorkspaceForComposeUp(); err != nil {
+		return nil, fmt.Errorf("cannot start %s: %w", serviceName, err)
+	}
 	env := append(composeEnv(), bindEnvEntries(bindEnv)...)
 	env, err := svcports.OllamaMaxLoadedModelsComposeEnv(env, serviceName, service.OllamaMaxLoadedModels)
 	if err != nil {
