@@ -483,7 +483,7 @@ func runHPCWorkProcess(parent context.Context, layout hpc.Layout, opts hpcWorkOp
 		BaseURL:          creds.APIBaseURL,
 		Token:            creds.Token,
 		QueueNames:       hpcQueueNames(creds.OrgID, creds.NodeID),
-		ConsumerGroup:    workGroup,
+		ConsumerGroup:    resolveWorkConsumerGroup(workGroup),
 		BlockMs:          workPollMs,
 		MaxAttempts:      workMaxRetries,
 		DebugFunc:        Debug,
@@ -501,7 +501,7 @@ func runHPCWorkProcess(parent context.Context, layout hpc.Layout, opts hpcWorkOp
 	client := source.Client()
 	client.SetNodeMeta(creds.NodeID, creds.NodeID)
 	enableWebSocketWithRetry(ctx, wsConnector{client: client}, workerWSLog)
-	state.SetIdentity(fmt.Sprintf("citadel-hpc-%s", layout.JobID), source.Name(), workGroup, creds.NodeID, creds.OrgID)
+	state.SetIdentity(fmt.Sprintf("citadel-hpc-%s", layout.JobID), source.Name(), source.ConsumerGroup(), creds.NodeID, creds.OrgID)
 	state.SetQueues(source.QueueNames())
 	state.SetPerNodeQueue(nodeQueueName(creds.OrgID, creds.NodeID))
 
