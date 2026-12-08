@@ -23,6 +23,7 @@ package proxmox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -65,7 +66,18 @@ const (
 	defaultLoginServer        = "https://nexus.aceteam.ai"
 	defaultMaxInstancesPerOrg = 3
 	provisionTaskTimeout      = 5 * time.Minute
+
+	// instanceMarker prefixes the description Provision writes. Lifecycle
+	// mutations refuse guests without it, so a mistargeted job cannot touch the
+	// base template or an unrelated VM on the same node.
+	instanceMarker = "AceTeam fabric instance"
 )
+
+// ErrVerification marks a post-mutation read-back that contradicts what the job
+// asked for. It is terminal rather than retryable: repeating the call cannot
+// make an already-mutated guest match the contract, so the handler must fail
+// the job instead of putting it back on the queue.
+var ErrVerification = errors.New("state verification failed")
 
 // InstanceType describes one row of the instance sizing table.
 type InstanceType struct {
@@ -123,13 +135,14 @@ type InstanceRef struct {
 // InstanceStatus reports the live state of an instance VM.
 type InstanceStatus struct {
 	VMID          int    `json:"vmid"`
-	Status        string `json:"status"` // "running" | "stopped" | "paused"
+	Status        string `json:"status"`              // "running" | "stopped"
+	QMPStatus     string `json:"qmpstatus,omitempty"` // QEMU's own view: "running" | "paused" | "stopped"
 	UptimeSeconds int64  `json:"uptime_seconds"`
 	CPUs          int    `json:"cpus"`
 	MaxMemBytes   int64  `json:"max_mem_bytes"`
 }
 
-// InstanceSnapshot reports a VM that was converted into a forkable template.
+// InstanceSnapshot reports the new template VM that forks clone from.
 type InstanceSnapshot struct {
 	VMID     int    `json:"vmid"`
 	PVENode  string `json:"pve_node"`
@@ -362,7 +375,7 @@ func (p *Provisioner) Provision(ctx context.Context, req ProvisionRequest) (*Pro
 		"cicustom":    "user=" + volRef,
 		"ipconfig0":   "ip=dhcp",
 		"tags":        "aceteam;" + PoolForOrg(req.OrgID),
-		"description": fmt.Sprintf("AceTeam fabric instance %s (org %s, %s)", req.InstanceID, req.OrgID, tier.Name),
+		"description": fmt.Sprintf("%s %s (org %s, %s)", instanceMarker, req.InstanceID, req.OrgID, tier.Name),
 	}); err != nil {
 		return fail(fmt.Errorf("configuring VM: %w", err))
 	}
@@ -405,24 +418,83 @@ func (p *Provisioner) Stop(ctx context.Context, ref InstanceRef) error {
 	return p.client.StopGuest(ctx, p.node(ref), "qemu", ref.VMID)
 }
 
+// guardInstance refuses a mutation aimed at a guest that is not one of our
+// instances: the configured base template, any template, or a VM missing the
+// marker Provision writes. It reads the config before the caller mutates
+// anything, so a bad target is refused with no side effects.
+func (p *Provisioner) guardInstance(ctx context.Context, node string, vmid int) error {
+	if vmid == p.cfg.TemplateVMID {
+		return fmt.Errorf("VM %d is the configured base template (template_vmid): refusing to mutate it", vmid)
+	}
+	cfg, err := p.client.GetGuestConfig(ctx, node, "qemu", vmid)
+	if err != nil {
+		return fmt.Errorf("reading VM %d config before mutation: %w", vmid, err)
+	}
+	var conf struct {
+		Template    int    `json:"template"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(cfg, &conf); err != nil {
+		return fmt.Errorf("parsing VM %d config: %w", vmid, err)
+	}
+	if conf.Template == 1 {
+		return fmt.Errorf("VM %d is a template: refusing to mutate it", vmid)
+	}
+	if !strings.HasPrefix(conf.Description, instanceMarker) {
+		return fmt.Errorf(
+			"VM %d was not provisioned by this node (missing %q marker in its description): refusing to mutate it",
+			vmid, instanceMarker)
+	}
+	return nil
+}
+
 // Suspend suspends an instance VM ("qm suspend"). With toDisk the guest state
-// is written to disk so the VM's RAM is released -- what scale-to-zero needs;
-// otherwise the state stays resident in RAM.
+// is written to disk so the VM's RAM is released, which is what scale-to-zero
+// needs; otherwise the state stays resident in RAM.
 func (p *Provisioner) Suspend(ctx context.Context, ref InstanceRef, toDisk bool) error {
-	return p.client.SuspendGuest(ctx, p.node(ref), "qemu", ref.VMID, toDisk)
+	node := p.node(ref)
+	if err := p.guardInstance(ctx, node, ref.VMID); err != nil {
+		return err
+	}
+	return p.client.SuspendGuest(ctx, node, "qemu", ref.VMID, toDisk)
 }
 
-// Resume resumes a suspended instance VM ("qm resume").
+// Resume brings a suspended instance VM back. A guest suspended to RAM still
+// has its image resident, so it resumes in place; a guest suspended to disk
+// reports "stopped" and has to be started again. The branch is chosen from a
+// status read before the call, never from what the platform thinks happened.
 func (p *Provisioner) Resume(ctx context.Context, ref InstanceRef) error {
-	return p.client.ResumeGuest(ctx, p.node(ref), "qemu", ref.VMID)
+	node := p.node(ref)
+	if err := p.guardInstance(ctx, node, ref.VMID); err != nil {
+		return err
+	}
+	st, err := p.client.GetGuestStatus(ctx, node, "qemu", ref.VMID)
+	if err != nil {
+		return fmt.Errorf("reading VM %d status before resume: %w", ref.VMID, err)
+	}
+	switch st.Status {
+	case "paused":
+		return p.client.ResumeGuest(ctx, node, "qemu", ref.VMID)
+	case "stopped":
+		return p.client.StartGuest(ctx, node, "qemu", ref.VMID)
+	case "running":
+		// Already running: resume is idempotent, nothing to mutate.
+		return nil
+	default:
+		return fmt.Errorf("VM %d is %q: expected \"paused\" or \"stopped\" to resume", ref.VMID, st.Status)
+	}
 }
 
-// Snapshot converts an instance VM into a template that forks clone from
-// ("qm template"). Conversion requires a stopped guest and is not reversible,
-// so this fails closed rather than stopping a live VM behind the platform's
-// back. The returned result is read back from the hypervisor, not assumed.
+// Snapshot full-clones a stopped instance VM to a new VMID and converts the
+// CLONE into a template that forks clone from ("qm template"). The instance
+// itself is left untouched: converting it in place would make it unusable as a
+// running instance and is not reversible. The new template's config is read
+// back before reporting success.
 func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceSnapshot, error) {
 	node := p.node(ref)
+	if err := p.guardInstance(ctx, node, ref.VMID); err != nil {
+		return nil, err
+	}
 	st, err := p.client.GetGuestStatus(ctx, node, "qemu", ref.VMID)
 	if err != nil {
 		return nil, fmt.Errorf("reading VM %d status before snapshot: %w", ref.VMID, err)
@@ -431,30 +503,51 @@ func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceS
 		return nil, fmt.Errorf(
 			"VM %d is %s: stop it (or suspend it to disk) before snapshotting", ref.VMID, st.Status)
 	}
-	upid, err := p.client.ConvertToTemplate(ctx, node, ref.VMID)
+
+	tmplVMID, err := p.client.NextID(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("converting VM %d to template: %w", ref.VMID, err)
+		return nil, fmt.Errorf("allocating template vmid: %w", err)
 	}
-	if upid != "" {
-		if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
-			return nil, fmt.Errorf("template task for VM %d: %w", ref.VMID, err)
+	upid, err := p.client.CloneVM(ctx, node, ref.VMID, tmplVMID, CloneOptions{
+		Name:    fmt.Sprintf("tmpl-%d", tmplVMID),
+		Full:    true,
+		Storage: p.cfg.Storage,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cloning VM %d to template VM %d: %w", ref.VMID, tmplVMID, err)
+	}
+	if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
+		return nil, fmt.Errorf("clone task for template VM %d: %w", tmplVMID, err)
+	}
+	tupid, err := p.client.ConvertToTemplate(ctx, node, tmplVMID)
+	if err != nil {
+		return nil, fmt.Errorf("converting clone VM %d to template: %w", tmplVMID, err)
+	}
+	if tupid != "" {
+		if err := p.client.WaitForTask(ctx, node, tupid, provisionTaskTimeout); err != nil {
+			return nil, fmt.Errorf("template task for VM %d: %w", tmplVMID, err)
 		}
 	}
+
 	// Verify the durable state forks depend on, rather than trusting the task.
-	cfg, err := p.client.GetGuestConfig(ctx, node, "qemu", ref.VMID)
+	// These run after the clone has been mutated, so they are terminal.
+	cfg, err := p.client.GetGuestConfig(ctx, node, "qemu", tmplVMID)
 	if err != nil {
-		return nil, fmt.Errorf("reading VM %d config after snapshot: %w", ref.VMID, err)
+		return nil, fmt.Errorf(
+			"reading template VM %d config after snapshot: %w: %w", tmplVMID, err, ErrVerification)
 	}
 	var conf struct {
 		Template int `json:"template"`
 	}
 	if err := json.Unmarshal(cfg, &conf); err != nil {
-		return nil, fmt.Errorf("parsing VM %d config after snapshot: %w", ref.VMID, err)
+		return nil, fmt.Errorf(
+			"parsing template VM %d config after snapshot: %w: %w", tmplVMID, err, ErrVerification)
 	}
 	if conf.Template != 1 {
-		return nil, fmt.Errorf("VM %d is not a template after snapshot", ref.VMID)
+		return nil, fmt.Errorf(
+			"clone VM %d of VM %d is not a template after snapshot: %w", tmplVMID, ref.VMID, ErrVerification)
 	}
-	return &InstanceSnapshot{VMID: ref.VMID, PVENode: node, Template: true, Status: st.Status}, nil
+	return &InstanceSnapshot{VMID: tmplVMID, PVENode: node, Template: true, Status: st.Status}, nil
 }
 
 // Destroy stops (best-effort) and deletes an instance VM plus its snippet.
@@ -483,6 +576,7 @@ func (p *Provisioner) Status(ctx context.Context, ref InstanceRef) (*InstanceSta
 	return &InstanceStatus{
 		VMID:          ref.VMID,
 		Status:        st.Status,
+		QMPStatus:     st.QMPStatus,
 		UptimeSeconds: st.Uptime,
 		CPUs:          st.CPUs,
 		MaxMemBytes:   st.MaxMem,

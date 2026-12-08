@@ -347,7 +347,7 @@ func (c *Client) RebootGuest(ctx context.Context, node, guestType string, vmid i
 
 // SuspendGuest suspends a VM or container ("qm suspend" / "pct suspend").
 // For QEMU, toDisk saves the guest state to disk instead of keeping the RAM
-// image resident -- the only form that actually frees memory.
+// image resident, which is the only form that actually frees memory.
 func (c *Client) SuspendGuest(ctx context.Context, node, guestType string, vmid int, toDisk bool) error {
 	path := fmt.Sprintf("/nodes/%s/%s/%d/status/suspend", node, guestType, vmid)
 	var form url.Values

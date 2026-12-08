@@ -10,7 +10,7 @@
 //
 // Suspend/resume/snapshot back scale-to-zero + snapshot/fork: suspend releases
 // the guest (to disk when to_disk is set), resume brings it back, and snapshot
-// converts the stopped guest into a template that forks clone from. Each of
+// full-clones the stopped guest into a template that forks clone from. Each of
 // these reads the hypervisor's ACTUAL state back and fails closed rather than
 // reporting the state the job asked for.
 //
@@ -26,6 +26,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -106,7 +107,7 @@ type instancePayload struct {
 	VMID              int      `json:"vmid"`
 	PVENode           string   `json:"pve_node"`
 	// ToDisk makes INSTANCE_SUSPEND write the guest state to disk (qm suspend
-	// --todisk) so the VM's RAM is released. Absent/false keeps it in RAM.
+	// with todisk) so the VM's RAM is released. Absent/false keeps it in RAM.
 	ToDisk bool `json:"to_disk"`
 }
 
@@ -212,6 +213,10 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 		var snap *proxmox.InstanceSnapshot
 		snap, err = provider.Snapshot(ctx, ref)
 		if err == nil {
+			// Snapshot forks: report the NEW template VMID the clone became, not
+			// the instance VMID that was snapshotted.
+			out["vmid"] = snap.VMID
+			out["template_vmid"] = snap.VMID
 			out["state"] = snap.Status
 			out["pve_node"] = snap.PVENode
 			out["template"] = snap.Template
@@ -223,13 +228,20 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 		var st *proxmox.InstanceStatus
 		st, err = provider.Status(ctx, ref)
 		if err == nil {
-			out["state"] = st.Status
+			out["state"] = effectiveState(st)
 			out["uptime_seconds"] = st.UptimeSeconds
 			out["cpus"] = st.CPUs
 			out["max_mem_bytes"] = st.MaxMemBytes
 		}
 	}
 	if err != nil {
+		// A read-back that contradicts the mutation is terminal: repeating the
+		// job cannot make the guest match the contract, so fail rather than retry.
+		if errors.Is(err, proxmox.ErrVerification) {
+			verr := fmt.Errorf("%s: %w", jobType, err)
+			out["error"] = verr.Error()
+			return &JobResult{Status: JobStatusFailure, Error: verr, Output: out}, nil
+		}
 		// Lifecycle ops are idempotent on the PVE side; a transient API error is
 		// worth a retry (DLQ-bounded by the runner's MaxAttempts).
 		return h.retry(fmt.Errorf("%s: %w", jobType, err)), nil
@@ -245,8 +257,8 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 			out["error"] = verr.Error()
 			return &JobResult{Status: JobStatusFailure, Error: verr, Output: out}, nil
 		}
-		out["state"] = st.Status
-		if verr := verifyLifecycleState(jobType, st.Status); verr != nil {
+		out["state"] = effectiveState(st)
+		if verr := verifyLifecycleState(jobType, p.ToDisk, st); verr != nil {
 			out["error"] = verr.Error()
 			return &JobResult{Status: JobStatusFailure, Error: verr, Output: out}, nil
 		}
@@ -254,20 +266,37 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 	return &JobResult{Status: JobStatusSuccess, Output: out}, nil
 }
 
+// effectiveState is the state a human would call the guest: QEMU reports a
+// RAM-suspended guest as status "running" with qmpstatus "paused", so the QMP
+// view wins when it is set.
+func effectiveState(st *proxmox.InstanceStatus) string {
+	if st.QMPStatus != "" {
+		return st.QMPStatus
+	}
+	return st.Status
+}
+
 // verifyLifecycleState checks a status read back after a suspend/resume against
-// the state the job is meant to produce. PVE reports "paused" when a QEMU guest
-// was suspended to RAM and "stopped" when its state was written to disk; either
-// means the guest is no longer running. A resume must land on "running".
-func verifyLifecycleState(jobType, state string) error {
+// the state the job is meant to produce. A suspend to disk must land on status
+// "stopped"; a suspend to RAM must land on qmpstatus "paused" while status may
+// still read "running". A resume must land on "running".
+func verifyLifecycleState(jobType string, toDisk bool, st *proxmox.InstanceStatus) error {
 	switch jobType {
 	case JobTypeInstanceSuspend:
-		switch state {
-		case "paused", "suspended", "stopped":
+		if toDisk {
+			if st.Status != "stopped" {
+				return fmt.Errorf(
+					"%s: guest reports status %q after a to-disk suspend, expected \"stopped\"", jobType, st.Status)
+			}
 			return nil
 		}
-		return fmt.Errorf("%s: guest still reports state %q after suspend", jobType, state)
+		if st.QMPStatus != "paused" {
+			return fmt.Errorf(
+				"%s: guest reports qmpstatus %q after a suspend to RAM, expected \"paused\"", jobType, st.QMPStatus)
+		}
+		return nil
 	case JobTypeInstanceResume:
-		if state != "running" {
+		if state := effectiveState(st); state != "running" {
 			return fmt.Errorf("%s: guest reports state %q after resume, expected \"running\"", jobType, state)
 		}
 	}
