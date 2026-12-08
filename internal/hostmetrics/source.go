@@ -62,14 +62,32 @@ type ProcessRef struct {
 type ProcSource struct {
 	FS        fs.FS
 	Processes []ProcessRef
-	PageSize  int
-	GPURead   func(context.Context) (Group, error)
-	JobRead   func(context.Context) (Group, error)
+	// JobCapacity is the number of JobTracker slots the wiring exports through
+	// JobRead. Every slot exports a key per scrape, so it must fit inside
+	// MaxSlots; checkBudget enforces this at construction.
+	JobCapacity int
+	PageSize    int
+	GPURead     func(context.Context) (Group, error)
+	JobRead     func(context.Context) (Group, error)
+}
+
+// checkBudget cross-checks the mandatory limits against ProcSource's per-scrape
+// open pattern: fixedSourceFiles fixed reads, one thermal-zone probe per
+// MaxSlots and one stat per process pin. New calls it right after
+// limits.validate() so an unaffordable budget is refused at construction.
+func (s *ProcSource) checkBudget(limits Limits) error {
+	return limits.ValidateBudget(len(s.Processes), s.JobCapacity)
 }
 
 func (s *ProcSource) Read(ctx context.Context, b *Budget) (Snapshot, error) {
 	if s.FS == nil {
 		return Snapshot{}, errors.New("missing metrics filesystem")
+	}
+	// Defense in depth: refuse a budget that cannot cover the scrape pattern
+	// (fixed files + one thermal-zone probe per slot + one stat per pin), even
+	// though New already enforces the same cross-check via checkBudget.
+	if err := b.limits.ValidateBudget(len(s.Processes), s.JobCapacity); err != nil {
+		return Snapshot{}, err
 	}
 	result := Snapshot{Groups: map[Family]Group{}}
 	read := func(path string, parse func(string) ([]Reading, error), family Family) {
@@ -138,10 +156,12 @@ func (s *ProcSource) Read(ctx context.Context, b *Budget) (Snapshot, error) {
 		if err1 != nil || err2 != nil {
 			continue
 		}
+		// A short stat record or an unusable page size skips only this process,
+		// like every other per-process problem; it never fails the snapshot.
 		// RSS and start time come from the same stat record: a PID replacement
 		// between separate stat/status reads cannot mix process incarnations.
 		if len(fields) < 22 || s.PageSize < 1024 || s.PageSize > 1<<20 || s.PageSize&(s.PageSize-1) != 0 {
-			return Snapshot{}, errors.New("invalid process page size or stat")
+			continue
 		}
 		rss, e := number(fields[21])
 		if e != nil {
@@ -247,11 +267,33 @@ func parseDisk(text string) ([]Reading, error) {
 	}
 	return out, nil
 }
+
+// virtualInterfacePrefixes are the most ephemeral container/VM link names on
+// Docker or k8s hosts. They churn constantly and are never exported; the
+// filter is a cheap guard, with the reclaimable Disk/Network slots in
+// Collector.Collect as the real bound. tun/tap/dummy are deliberately not
+// filtered: they can carry VPN overlays and virtual links an operator may need
+// visibility on, and slot reclamation keeps their churn bounded.
+var virtualInterfacePrefixes = []string{"veth", "docker", "br-", "virbr", "kube", "cni", "flannel", "cali", "lxc"}
+
+func isVirtualInterface(name string) bool {
+	for _, prefix := range virtualInterfacePrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseNetwork(text string) ([]Reading, error) {
 	var out []Reading
 	for _, line := range strings.Split(text, "\n") {
 		name, values, ok := strings.Cut(line, ":")
 		if !ok {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		if isVirtualInterface(name) {
 			continue
 		}
 		f := strings.Fields(values)
@@ -266,7 +308,7 @@ func parseNetwork(text string) ([]Reading, error) {
 		if e != nil {
 			return nil, e
 		}
-		out = append(out, Reading{NetworkReceiveBytes, strings.TrimSpace(name), r}, Reading{NetworkTransmitBytes, strings.TrimSpace(name), w})
+		out = append(out, Reading{NetworkReceiveBytes, name, r}, Reading{NetworkTransmitBytes, name, w})
 	}
 	return out, nil
 }

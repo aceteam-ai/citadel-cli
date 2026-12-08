@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -91,20 +93,29 @@ func TestLimitsAndIdentityAreMandatory(t *testing.T) {
 	}
 }
 func TestCapacityRefusalsAndStableSlots(t *testing.T) {
-	current := Snapshot{Groups: map[Family]Group{Disk: {true, []Reading{{DiskReadBytes, "a", 1}}}}}
+	current := Snapshot{Groups: map[Family]Group{
+		Disk: {true, []Reading{{DiskReadBytes, "a", 1}}},
+		GPU:  {true, []Reading{{GPUUtilizationRatio, "gpu-a", 0.5}}},
+	}}
 	limits := testLimits()
 	limits.MaxSlots = 1
 	c, _ := New("1", limits, sourceFunc(func(context.Context, *Budget) (Snapshot, error) { return current, nil }))
 	if _, e := c.Collect(context.Background()); e != nil {
 		t.Fatal(e)
 	}
+	// Disk churn is reclaimable: a vanished device frees its slot for reuse.
 	current.Groups[Disk] = Group{true, []Reading{{DiskReadBytes, "b", 2}}}
-	if out, e := c.Collect(context.Background()); e == nil || out != "" {
-		t.Fatal("unbounded device churn")
+	if out, e := c.Collect(context.Background()); e != nil || !strings.Contains(out, `citadel_disk_read_bytes_total{node_id="1",slot="0"} 2`) {
+		t.Fatal("device churn did not reclaim the slot", out, e)
 	}
-	current.Groups[Disk] = Group{true, []Reading{{DiskReadBytes, "a", 3}}}
-	if out, e := c.Collect(context.Background()); e != nil || !strings.Contains(out, `slot="0"} 3`) {
-		t.Fatal(out, e)
+	// Stable families keep their slots for the collector lifetime.
+	current.Groups[GPU] = Group{true, []Reading{{GPUUtilizationRatio, "gpu-b", 0.25}}}
+	if out, e := c.Collect(context.Background()); e == nil || out != "" {
+		t.Fatal("stable-slot family churn was not refused", out, e)
+	}
+	current.Groups[GPU] = Group{true, []Reading{{GPUUtilizationRatio, "gpu-a", 0.5}}}
+	if out, e := c.Collect(context.Background()); e != nil || !strings.Contains(out, `citadel_gpu_utilization_ratio{node_id="1",slot="0"} 0.5`) {
+		t.Fatal("stable GPU slot moved", out, e)
 	}
 	limits = testLimits()
 	limits.MaxSeries = 9
@@ -158,5 +169,100 @@ func TestSourceDeadlineAndErrorDoNotPublish(t *testing.T) {
 	}))
 	if out, e := c.Collect(context.Background()); out != "" || e == nil || strings.Contains(e.Error(), "secret") {
 		t.Fatal(out, e)
+	}
+}
+
+func TestBudgetCrossCheckCoversThermalWalkPinsAndJobs(t *testing.T) {
+	l := testLimits()
+	if e := l.ValidateBudget(0, l.MaxSlots); e != nil {
+		t.Fatal(e)
+	}
+	if e := l.ValidateBudget(2, 0); e != nil {
+		t.Fatal(e)
+	}
+	if e := l.ValidateBudget(-1, 0); e == nil {
+		t.Fatal("negative process pin count accepted")
+	}
+	if e := l.ValidateBudget(0, -1); e == nil {
+		t.Fatal("negative job capacity accepted")
+	}
+	if e := l.ValidateBudget(0, l.MaxSlots+1); e == nil {
+		t.Fatal("job capacity above MaxSlots accepted; every scrape would fail")
+	}
+	tight := testLimits()
+	tight.MaxFiles = fixedSourceFiles + tight.MaxSlots + 1
+	if e := tight.ValidateBudget(1, 0); e != nil {
+		t.Fatal(e)
+	}
+	tight.MaxFiles--
+	if e := tight.ValidateBudget(1, 0); e == nil {
+		t.Fatal("file budget below 5 fixed files + MaxSlots zones + pins accepted")
+	}
+}
+
+// Disk and network identity churn (container links, ephemeral devices) must
+// never exhaust the fixed slot budget: keys absent from a snapshot are freed
+// and new keys reuse the lowest free slot index, while a failed scrape never
+// changes the committed slots.
+func TestDiskAndNetworkSlotsAreReclaimable(t *testing.T) {
+	limits := testLimits() // MaxSlots = 8
+	var scrape int
+	bad := false
+	src := sourceFunc(func(context.Context, *Budget) (Snapshot, error) {
+		if bad {
+			// Fails during staging, after the pending slots were allocated.
+			return Snapshot{Groups: map[Family]Group{CPU: {true, []Reading{{CPUTicks, "host", math.NaN()}}}}}, nil
+		}
+		var disks, nets []Reading
+		for i := 0; i < 3; i++ {
+			name := "if" + strconv.Itoa(scrape*3+i)
+			disks = append(disks, Reading{DiskReadBytes, name, 2})
+			nets = append(nets, Reading{NetworkReceiveBytes, name, 1})
+		}
+		scrape++
+		return Snapshot{Groups: map[Family]Group{
+			Disk:    {true, disks},
+			Network: {true, nets},
+			GPU:     {true, []Reading{{GPUUtilizationRatio, "stable-gpu", 0.5}}},
+		}}, nil
+	})
+	c, e := New("1", limits, src)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 3*limits.MaxSlots; i++ {
+		out, e := c.Collect(context.Background())
+		if e != nil {
+			t.Fatalf("scrape %d of the churn run failed: %v", i, e)
+		}
+		if strings.Count(out, "citadel_disk_read_bytes_total") != 3 || strings.Count(out, "citadel_network_received_bytes_total") != 3 {
+			t.Fatalf("scrape %d did not publish exactly the three live churn names:\n%s", i, out)
+		}
+	}
+	before := make([]map[string]int, familyCount)
+	for f := range c.slots {
+		before[f] = make(map[string]int, len(c.slots[f]))
+		for k, v := range c.slots[f] {
+			before[f][k] = v
+		}
+	}
+	bad = true
+	if out, e := c.Collect(context.Background()); e == nil || out != "" {
+		t.Fatal("invalid scrape published output", out, e)
+	}
+	for f := range c.slots {
+		if !reflect.DeepEqual(c.slots[f], before[f]) {
+			t.Fatalf("failed scrape changed family %d slots: %v -> %v", f, before[f], c.slots[f])
+		}
+	}
+	bad = false
+	if _, e := c.Collect(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	if len(c.slots[int(Disk)]) != 3 || len(c.slots[int(Network)]) != 3 {
+		t.Fatalf("churn did not stay inside the slot budget: %v %v", c.slots[int(Disk)], c.slots[int(Network)])
+	}
+	if c.slots[int(GPU)]["stable-gpu"] != 0 {
+		t.Fatal("a stable family slot moved", c.slots[int(GPU)])
 	}
 }

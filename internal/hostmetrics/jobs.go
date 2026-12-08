@@ -38,6 +38,11 @@ func NewJobTracker(capacity int) (*JobTracker, error) {
 	}
 	return &JobTracker{capacity: capacity, slots: make([]jobSlot, capacity)}, nil
 }
+
+// The tracker's capacity is cross-checked against the collector limits at
+// construction: the wiring declares it as ProcSource.JobCapacity, and the
+// budgetChecker enforced by New refuses a capacity above MaxSlots, since each
+// slot exports one key per scrape.
 func (j *JobTracker) Begin(id, kind, lane string) (JobBinding, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
