@@ -129,6 +129,42 @@ func TestGGUFRepoIDResolvesThroughCacheIndex(t *testing.T) {
 	}
 }
 
+// TestGGUFRepoIDHubLookupWinsOverPopulatedCacheIndex pins the hub-first rule in
+// ggufRepoFiles (aceteam-ai/citadel-cli#2257): when the engine's configured
+// store is a Hugging Face hub layout, a repo id must resolve through the hub
+// snapshot even when the cache index has an entry for the same repo. Otherwise
+// the index would hand ResolveGGUFModel a file that need not exist in the hub.
+func TestGGUFRepoIDHubLookupWinsOverPopulatedCacheIndex(t *testing.T) {
+	const (
+		repo   = "org/repo-GGUF"
+		commit = "0123456789abcdef0123456789abcdef01234567"
+		file   = "from-hub.gguf"
+	)
+	hub := t.TempDir()
+	writeStoreFiles(t, filepath.Join(hub, "models--org--repo-GGUF", "snapshots", commit), file)
+	useModelStore(t, embeddedservices.ModelStoreConfig{
+		Roots: map[string]string{"llamacpp": hub},
+	}, nil, nil)
+
+	// A populated index naming a different file must not take precedence.
+	store := withTestCacheIndex(t)
+	if err := store.Upsert(cacheindex.Entry{
+		CacheDir: embeddedservices.LlamaCppCacheDirName,
+		Family:   embeddedservices.CacheFamilyGGUFDir,
+		Model:    repo,
+		Engine:   "llamacpp",
+		Files:    []string{"index-only.gguf"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "models--org--repo-GGUF/snapshots/" + commit + "/" + file
+	got, err := resolveServiceModelFile("llamacpp", repo)
+	if err != nil || got != want {
+		t.Fatalf("repo id resolved to (%q, %v), want the hub snapshot %q", got, err, want)
+	}
+}
+
 // TestServiceStartGGUFModelPersistsAndSurvivesRestart drives SERVICE_START with
 // PATH neutered, so the compose up fails after the persistence step.
 func TestServiceStartGGUFModelPersistsAndSurvivesRestart(t *testing.T) {

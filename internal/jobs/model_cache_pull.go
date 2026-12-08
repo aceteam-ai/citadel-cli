@@ -686,8 +686,7 @@ func listFilesRelative(dir string) map[string]bool {
 // an honest degrade for a rare network hiccup, not a correctness gap this
 // handler can close for free.
 func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allowPatterns, ignorePatterns []string, dir string, beforeFiles map[string]bool, sizeBytes int64) {
-	store := cacheIndexFn()
-	if store == nil {
+	if cacheIndexFn() == nil {
 		return
 	}
 
@@ -695,6 +694,14 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 	reqCtx, cancel := context.WithTimeout(ctx.Context(), hfMetadataTimeout)
 	entries, treeErr := hfRepoTreeFn(reqCtx, modelName)
 	cancel()
+	// The bounded request above can outlive this handler's watchdog run. If the
+	// control-center worker reset the process-wide store while it was in flight,
+	// bail before either branch touches the filesystem: a later run may reopen
+	// the store, and this abandoned handler must not write through any snapshot
+	// it could still see.
+	if cacheIndexFn() == nil {
+		return
+	}
 	if treeErr == nil {
 		for _, e := range entries {
 			if e.Type != "file" || !patternsInclude(e.Path, allowPatterns, ignorePatterns) {
@@ -712,6 +719,13 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 				union[f] = true
 			}
 		}
+		// Bind the store only now, immediately before the lookup, so the
+		// fallback unions against whatever index is current after the walk
+		// above rather than a handle captured before it.
+		store := cacheIndexFn()
+		if store == nil {
+			return
+		}
 		if existing, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, modelName); ok {
 			for _, f := range existing.Files {
 				union[f] = true
@@ -723,6 +737,14 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 		sort.Strings(files)
 	}
 
+	// Bind the store again here, immediately before the write. Writing through
+	// a handle captured earlier would flush a stale snapshot over the store a
+	// later worker run opened -- so use whatever is current now, or skip the
+	// write if the index was dropped.
+	store := cacheIndexFn()
+	if store == nil {
+		return
+	}
 	if err := store.Upsert(cacheindex.Entry{
 		CacheDir:  services.LlamaCppCacheDirName,
 		Family:    services.CacheFamilyGGUFDir,
