@@ -634,6 +634,18 @@ crypto-shreds every bot profile.
 The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `jobprivacy` redaction. `internal/botprofile` tests pin the construction.
 
+`botprobe.Check` owns the bot_probe signed-in verdict (citadel-cli#1763, epic
+#1757 C5): one navigation to the provider's account page through a `Navigator`
+(C2's session runner wires it) and a tri-state verdict `signed_in` / `signed_out`
+/ `unknown`. Google is signed in when the page stays on `myaccount.google.com`
+and signed out when it redirects to `accounts.google.com`; Microsoft stays on
+`outlook.office.com` when signed in and is signed out on `login.microsoftonline.com`,
+`login.live.com` or `login.microsoft.com`. `Classify` fails closed to `unknown`
+(exact hosts only, https, no userinfo or nonstandard port). A `Verdict` carries
+only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
+the observed final URL is consumed for classification and dropped, and the
+navigation error text names no URL.
+
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
 nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
