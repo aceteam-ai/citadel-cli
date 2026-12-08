@@ -562,7 +562,7 @@ func TestComposeEnvForEngineStartModelStore(t *testing.T) {
 	root := newJobStore(t)
 	want, _ := filepath.EvalSymlinks(root)
 	dir := t.TempDir()
-	h := &ServiceHandler{ConfigDir: dir}
+	h := &ServiceHandler{ConfigDir: dir, WorkspaceDir: t.TempDir()}
 
 	// Unset: explicit empty entries, so the compose default renders the old mount.
 	t.Setenv(services.EnvLlamacppModelStore, "/etc")

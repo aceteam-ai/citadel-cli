@@ -41,18 +41,26 @@ func TestControlCenterWorkerOpensAndResetsCacheIndexStore(t *testing.T) {
 		t.Fatal("cache index store is opened before the monitor-only branch returns")
 	}
 
-	// Defers run in reverse order: this reset must come after the Init call and
-	// before buildNodeJobHandlers, so it drops the store before the worker lock
-	// (deferred earlier in this function) is released.
-	reset := strings.Index(body, "defer jobs.ResetCacheIndexStore()")
-	if reset < init {
-		t.Fatal("cache index store is not reset after it is opened")
+	// The store must be dropped before the worker lock is released. That cannot
+	// be checked by source order here: runWorkerWithAutoUpdater releases the
+	// lock internally (before returning to runTUIWorker), so a deferred reset in
+	// this function would run too late. The reset is therefore wired into the
+	// auto-updater's afterCancel hook, which runs before that release.
+	// TestAfterCancelRunsBeforeWorkerLockRelease pins the ordering.
+	if strings.Contains(body, "defer jobs.ResetCacheIndexStore()") {
+		t.Fatal("runTUIWorker defers the cache index reset: it would run after runWorkerWithAutoUpdater already released the worker lock")
 	}
+	if !strings.Contains(body, "afterCancel: jobs.ResetCacheIndexStore") {
+		t.Fatal("runTUIWorker does not reset the cache index via the afterCancel hook")
+	}
+
+	// The store must still be opened before the node job handlers are built, so
+	// every handler this run dispatches sees it already initialized.
 	build := strings.Index(body, "handlers, _ := buildNodeJobHandlers(nodeJobOpts)")
 	if build < 0 {
 		t.Fatal("node job handler construction missing")
 	}
-	if reset > build {
-		t.Fatal("cache index store reset defer is registered after buildNodeJobHandlers")
+	if init > build {
+		t.Fatal("cache index store is opened after buildNodeJobHandlers")
 	}
 }

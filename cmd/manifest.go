@@ -643,6 +643,18 @@ func containsTag(tags []string, tag string) bool {
 	return false
 }
 
+// logComposeSwitch records a host-template switch in the dated log file and
+// always echoes it to stderr. Boot, module and control-center starts run under
+// systemd, where journald captures stderr; cmd.Log only prints to a console in
+// --debug, so a GPU/CPU switch would otherwise be invisible in the journal
+// (aceteam-ai/citadel-cli#1545).
+func logComposeSwitch(format string, args ...any) {
+	Log(format, args...)
+	if !debugMode {
+		fmt.Fprintf(os.Stderr, "[CITADEL] "+format+"\n", args...)
+	}
+}
+
 // ensureComposeFile ensures the compose file exists in the services directory.
 // If absent, it extracts the host-selected embedded compose. On Linux, known
 // Ollama/llama.cpp templates also track CPU/GPU changes on subsequent starts.
@@ -667,7 +679,7 @@ func ensureComposeFileForHost(configDir, serviceName, goos string, gpuCount func
 	selection := services.SelectComposeForHost(serviceName, goos, gpuCount)
 	content, embedded := selection.Content, selection.Embedded
 	if embedded && goos == "linux" && !selection.PreserveExisting {
-		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, serviceName, content, resolveNodeDirOverride(), Log); err != nil {
+		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, serviceName, content, resolveNodeDirOverride(), logComposeSwitch); err != nil {
 			return fmt.Errorf("reconcile host compose for %q: %w", serviceName, err)
 		}
 	}

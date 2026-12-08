@@ -331,10 +331,17 @@ func composeUpDetachedUnchecked(name, composePath string) error {
 	if _, err := os.Stat(composePath); err != nil {
 		return fmt.Errorf("compose file not found: %s", composePath)
 	}
+	// aceteam-ai/citadel-cli#2067: refuse when the workspace cannot be resolved
+	// -- a workspace-binding module compose must never fall back to its
+	// ${CITADEL_WORKSPACE:-...} home default on an update/rollback up. Do this
+	// BEFORE the legacy-project cleanup so a refusal performs no engine call.
+	if err := requireWorkspaceForComposeUp(); err != nil {
+		return fmt.Errorf("compose up for %s failed: %w", name, err)
+	}
 	// Transitional (#528): remove any container still under the legacy
 	// "citadel-<name>" project so the no-`-p` up below does not conflict on the
 	// pinned container_name.
-	removeLegacyCitadelProject(name)
+	removeLegacyCitadelProjectFn(name)
 	// Include the least-privilege sandbox override when present (untrusted/Tier-2
 	// modules) so an updated/rolled-back sandboxed module restarts hardened.
 	// No -p: default compose project (dir basename), the standardized convention

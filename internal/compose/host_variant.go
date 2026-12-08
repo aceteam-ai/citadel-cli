@@ -16,7 +16,14 @@ import (
 // local CLI callers hold the mutation lock; worker calls use their serialized
 // job lane. The replacement rechecks bytes but is not an interprocess lock.
 // This does not restart a service.
-func ReconcileCPUComposeOnDisk(path, name, selected, override string, log ...func(string, ...any)) (bool, error) {
+//
+// The logger must be supplied by every start-path caller (aceteam-ai/citadel-cli#1545)
+// so a GPU/CPU template switch is never silent. It is accepted as a plain
+// function rather than variadic because the parameter is part of the contract;
+// nil is still tolerated for file-only fixtures that do not assert logging, in
+// which case no line is recorded. A silent switch on a GPU node is the main risk
+// #1535 asked reviewers to close.
+func ReconcileCPUComposeOnDisk(path, name, selected, override string, log func(string, ...any)) (bool, error) {
 	if !services.HasCPUComposeVariant(name) {
 		return false, nil
 	}
@@ -32,12 +39,12 @@ func ReconcileCPUComposeOnDisk(path, name, selected, override string, log ...fun
 		return false, err
 	}
 	changed, err := composerefresh.ReplaceManagedCompose(path, name, existing, target)
-	if changed && len(log) > 0 && log[0] != nil {
+	if changed && log != nil {
 		flavor := "CPU"
 		if services.ComposeDeclaresNvidiaReservation(selected) {
 			flavor = "NVIDIA"
 		}
-		log[0]("compose: %s switched to %s host template", name, flavor)
+		log("compose: %s switched to %s host template", name, flavor)
 	}
 	return changed, err
 }

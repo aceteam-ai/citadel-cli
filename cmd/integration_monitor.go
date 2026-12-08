@@ -245,6 +245,10 @@ func chooseBridgeContainer(cands []bridgeCandidate) bridgeContainerObservation {
 	return bridgeContainerObservation{Exists: true, State: first.State}
 }
 
+// maxInspectedBridgeContainers bounds how many listed containers one
+// observation inspects.
+const maxInspectedBridgeContainers = 8
+
 // observeBridgeContainerState asks the container runtime for the bridge
 // container, including a stopped one, and its state. With several containers
 // it inspects each and chooses by chooseBridgeContainer.
@@ -253,13 +257,19 @@ func observeBridgeContainerState(ctx context.Context, project string) (bridgeCon
 	if err != nil {
 		return bridgeContainerObservation{}, err
 	}
+	// A bridge has one replica; more than a few listed containers is not a shape
+	// to read a state from, and choosing among a truncated list could misreport
+	// a running bridge as crashed. Report unknown instead of inspecting them all.
+	if len(ids) > maxInspectedBridgeContainers {
+		return bridgeContainerObservation{}, fmt.Errorf("container runtime listed %d bridge containers, more than the %d inspected", len(ids), maxInspectedBridgeContainers)
+	}
 	cands := make([]bridgeCandidate, 0, len(ids))
 	for _, id := range ids {
 		if !validContainerID(id) {
 			return bridgeContainerObservation{}, fmt.Errorf("container runtime returned an unexpected container id")
 		}
-		out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, "inspect", "--format",
-			"{{.State.Status}}|{{index .Config.Labels \"com.docker.compose.oneoff\"}}", id).Output()
+		out, err := catalog.SelectContainerRuntime().EngineCommandContext(ctx, inspectArgs(
+			"{{.State.Status}}|{{index .Config.Labels \"com.docker.compose.oneoff\"}}", id)...).Output()
 		if err != nil {
 			return bridgeContainerObservation{}, err
 		}

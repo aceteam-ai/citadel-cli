@@ -672,6 +672,11 @@ func (s *APISource) RateLimitWindow() (since time.Time, retryAfter time.Duration
 	return s.client.RateLimitWindow()
 }
 
+// ConsumerGroup returns the consumer group the source consumes as.
+func (s *APISource) ConsumerGroup() string {
+	return s.config.ConsumerGroup
+}
+
 // QueueNames returns the list of queues being consumed.
 func (s *APISource) QueueNames() []string {
 	return s.snapshotQueues()
