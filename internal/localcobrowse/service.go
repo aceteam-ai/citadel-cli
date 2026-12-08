@@ -254,6 +254,11 @@ type session struct {
 	lastCommit string
 	// result is the last commit's outcome, shown on the card and in status.
 	result *CommitResult
+	// driverMu serializes a driver handover: the check that the user is not
+	// driving and the resume itself, against the user taking control. Without
+	// it a resume can take the browser back from the user, whose handover
+	// lands between the two. Lock order: driverMu, then Service.mu.
+	driverMu sync.Mutex
 	// wmu serializes every write in the session, from the checks through the
 	// probe, budgets, audit, dispatch and settle, and the human's approve
 	// (which runs the approved action). Lock order: wmu, then Service.mu.
@@ -526,6 +531,11 @@ func (s *Service) start(ctx context.Context, startURL, goal, profile string) (St
 	s.mu.Unlock()
 	s.stopReaped(reaped)
 
+	// The start URL is a page load, so it obeys the same hourly budget as a
+	// navigate: a start/stop loop must not load pages without limit (#1583).
+	if startURL != "about:blank" && s.navBudgetFull() {
+		return StartResult{}, fmt.Errorf("%w: at most %d page loads per hour", ErrRateLimited, s.cfg.NavigationsPerHour)
+	}
 	st, err := s.cfg.Browser.StartSession(startURL)
 	if err != nil {
 		return StartResult{}, err
@@ -840,6 +850,18 @@ func (s *Service) spendBudget(navigation bool) (refund func(), err error) {
 			}
 		}
 	}, nil
+}
+
+// navBudgetFull reports whether the owner-wide hourly page-load budget is
+// spent. Page loads that are not a navigate call of their own (a start URL, a
+// click on a link) are checked here before they run and refused at the cap;
+// they are still counted once they have loaded (#1583).
+func (s *Service) navBudgetFull() bool {
+	now := s.cfg.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.navs = pruneBefore(s.navs, now.Add(-time.Hour))
+	return len(s.navs) >= s.cfg.NavigationsPerHour
 }
 
 func pruneBefore(ts []time.Time, cutoff time.Time) []time.Time {
@@ -1233,6 +1255,11 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 			return ActionResult{}, s.authorizeCommit(ev, ss, a, t, dec, pageDomain, targetID)
 		}
 		fp0, class0 = fingerprint(a, t), dec.Class
+	}
+	// A click that navigates loads a page, so the page-load budget is checked
+	// before the input goes out: it is counted after the load (#1583).
+	if navigation && s.navBudgetFull() {
+		return ActionResult{}, fmt.Errorf("%w: at most %d page loads per hour", ErrRateLimited, s.cfg.NavigationsPerHour)
 	}
 	refund, err := s.spendBudget(false)
 	if err != nil {
@@ -1662,13 +1689,19 @@ var ErrOnlyUserHandsBack = errors.New("only_user_hands_back: the user has contro
 func (s *Service) Resume(ctx context.Context, id string) (SessionView, error) {
 	ev := Event{SessionID: id, Action: "resume", Class: "L"}
 	v, err := func() (SessionView, error) {
-		if _, err := s.lookup(id); err != nil {
+		ss, err := s.lookup(id)
+		if err != nil {
 			return SessionView{}, err
 		}
+		// The check and the resume are one step under the session's driver lock,
+		// so a resume cannot take the browser back from a user whose control
+		// landed in between (citadel-cli#1583).
+		ss.driverMu.Lock()
+		defer ss.driverMu.Unlock()
 		if s.humanDriving(id) {
 			return SessionView{}, ErrOnlyUserHandsBack
 		}
-		return s.setDriver(id, false, "")
+		return s.setDriverLocked(ss, id, false, "")
 	}()
 	s.finish(ev, err)
 	return v, err
@@ -1683,6 +1716,15 @@ func (s *Service) setDriverFor(id string, human bool, reason string, humanSafety
 	if err != nil {
 		return SessionView{}, err
 	}
+	// Serialized against a resume, so the two handovers cannot interleave.
+	ss.driverMu.Lock()
+	defer ss.driverMu.Unlock()
+	return s.setDriverLocked(ss, id, human, reason)
+}
+
+// setDriverLocked runs the handover. The caller holds ss.driverMu.
+func (s *Service) setDriverLocked(ss *session, id string, human bool, reason string) (SessionView, error) {
+	var err error
 	if s.isLocked(ss) {
 		return SessionView{}, ErrSessionLocked
 	}
