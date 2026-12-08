@@ -2278,6 +2278,10 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// until a new worker confirms them after startup.
 	ccAppliedPermissions := loadNodePermissions()
 	deviceConfig := getDeviceConfigFromFile()
+	// ccWorkerState carries this worker's platform-health observations to the
+	// mesh healer's recovery gate. Without it the control-center worker would
+	// write no session marker and `citadel status` would always say unknown.
+	ccWorkerState := worker.NewWorkerState()
 	role, err := resolveWorkerRole(deviceConfig, "")
 	if err != nil {
 		return err
@@ -2375,14 +2379,15 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		ccQueueNames, ccMissingQueues := ccQueueResult.Queues, ccQueueResult.Missing
 
 		apiSource := worker.NewAPISource(worker.APISourceConfig{
-			PinnedQueue:   controlPinnedQueue(role, ccQueueNames),
-			BaseURL:       apiBaseURL,
-			Token:         deviceConfig.DeviceAPIToken,
-			QueueNames:    ccQueueNames,
-			ConsumerGroup: "",
-			BlockMs:       5000,
-			MaxAttempts:   3,
-			LogFn:         activity, // Route logs through TUI
+			PinnedQueue:      controlPinnedQueue(role, ccQueueNames),
+			BaseURL:          apiBaseURL,
+			Token:            deviceConfig.DeviceAPIToken,
+			QueueNames:       ccQueueNames,
+			ConsumerGroup:    "",
+			BlockMs:          5000,
+			MaxAttempts:      3,
+			LogFn:            activity, // Route logs through TUI
+			PlatformObserver: ccWorkerState.ObservePlatform,
 		})
 
 		if err := apiSource.Connect(ctx); err != nil {
@@ -2431,6 +2436,12 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		// Note: Direct Redis mode is only available via 'citadel work' command
 		return fmt.Errorf("no API token configured (complete device authorization first)")
 	}
+
+	// Record and self-heal this worker's control/map session, exactly as
+	// runWork does. This branch owns the single-instance lock (the monitor-only
+	// branch returned above), so no other process is re-dialing this node.
+	meshHealer := startMeshHealer(ctx, deviceConfig, ccWorkerState, true, ccWorkerLock != nil)
+	defer meshHealer.Stop()
 
 	// Get node name and Headscale node ID
 	nodeName := ""

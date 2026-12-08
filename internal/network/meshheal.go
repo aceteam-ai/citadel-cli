@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,15 @@ type MeshHealBackend interface {
 	BackendStatus(ctx context.Context) (*ipnstate.Status, error)
 	Redial(ctx context.Context) error
 	Reauth(ctx context.Context, authKey string) error
+}
+
+// meshHealTryBackend is implemented by backends that can refuse to start while
+// another start is already in flight. The healer cannot use a plain Redial:
+// the TUN backend's LocalBackend.Start takes no context, so waiting for it
+// behind startMu would make one tick unbounded.
+type meshHealTryBackend interface {
+	TryRedial(ctx context.Context) error
+	TryReauth(ctx context.Context, authKey string) error
 }
 
 // MeshHealerConfig configures a MeshHealer. Zero values pick the production
@@ -49,11 +59,16 @@ type MeshHealerConfig struct {
 	PlatformHealthy func(ctx context.Context) bool
 
 	// Reauth fetches a fresh authkey from the platform. It is called only if
-	// Redial returned an error that is not an access-denied error AND a
-	// subsequent status reports NeedsLogin or an expired key. It is called at
-	// most once per unhealthy streak, and never on the ordinary stale-session
-	// path. Nil disables the credential fallback.
+	// a status sample after Redial reports NeedsLogin or an expired key. It is
+	// called at most once per unhealthy streak, and never on the ordinary
+	// stale-session path. Nil disables the credential fallback.
 	Reauth func(ctx context.Context) (string, error)
+
+	// Jitter returns a value in [0, max). It is subtracted from the retry
+	// interval so nodes that lost the same control plane do not redial in
+	// lockstep; max is at least two MeshHealCheckIntervals, so a 1m or 2m
+	// retry can land on a different tick. Nil uses the default random jitter.
+	Jitter func(max time.Duration) time.Duration
 
 	// Now is the clock used for the marker and backoff. Nil means time.Now.
 	Now func() time.Time
@@ -78,11 +93,14 @@ type MeshHealer struct {
 	tickTimeout   time.Duration
 	now           func() time.Time
 	logf          func(format string, args ...any)
+	jitter        func(max time.Duration) time.Duration
 
-	unhealthyFrom time.Time
-	lastMapUpdate time.Time
-	retryInterval time.Duration
-	lastAttempt   time.Time
+	unhealthyFrom      time.Time
+	lastMapUpdate      time.Time
+	retryInterval      time.Duration
+	retryWait          time.Duration
+	lastAttempt        time.Time
+	reauthPendingUntil time.Time
 
 	// mintedThisStreak is set once Reauth has been asked for an authkey in
 	// the current unhealthy streak. Only a healthy sample clears it, so a
@@ -119,7 +137,19 @@ func NewMeshHealer(cfg MeshHealerConfig) *MeshHealer {
 	if h.logf == nil {
 		h.logf = func(string, ...any) {}
 	}
+	h.jitter = cfg.Jitter
+	if h.jitter == nil {
+		h.jitter = defaultMeshHealJitter
+	}
 	return h
+}
+
+// defaultMeshHealJitter returns a random value in [0, max).
+func defaultMeshHealJitter(max time.Duration) time.Duration {
+	if max <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int64N(int64(max)))
 }
 
 // StartMeshHealer launches the healer loop and returns it. It stops with ctx
@@ -198,7 +228,8 @@ func (h *MeshHealer) Tick(ctx context.Context) {
 		return
 	}
 	now := h.now()
-	healthy := meshSessionHealthy(status, statusErr)
+	observed := statusErr == nil && status != nil
+	healthy := observed && meshSessionHealthy(status, nil)
 
 	if healthy {
 		// A healthy sample resets both the outage window and the retry
@@ -206,17 +237,36 @@ func (h *MeshHealer) Tick(ctx context.Context) {
 		h.unhealthyFrom = time.Time{}
 		h.lastMapUpdate = now
 		h.retryInterval = 0
+		h.retryWait = 0
 		h.lastAttempt = time.Time{}
+		h.reauthPendingUntil = time.Time{}
 		h.mintedThisStreak = false
-	} else if h.unhealthyFrom.IsZero() {
+	} else if observed {
+		if h.unhealthyFrom.IsZero() {
+			h.unhealthyFrom = now
+		}
+	}
+	// An unavailable status sample is not proof that the session is stuck.
+	// Keep whatever streak we already had, but do not start a new one and do
+	// not re-dial on ignorance alone.
+
+	// A backward clock step leaves the in-memory timestamps in the future.
+	// Drop a map update we cannot substantiate and restart the streak's clock
+	// rather than letting a future timestamp keep a dead worker looking
+	// connected (or suppress recovery until the clock catches up).
+	if !h.lastMapUpdate.IsZero() && h.lastMapUpdate.Sub(now) > meshSessionMarkerClockSkew {
+		h.lastMapUpdate = time.Time{}
+	}
+	if !h.unhealthyFrom.IsZero() && h.unhealthyFrom.Sub(now) > meshSessionMarkerClockSkew {
 		h.unhealthyFrom = now
 	}
 
 	marker := MeshSessionMarker{
-		LastCheckAt:     now,
-		LastMapUpdateAt: h.lastMapUpdate,
-		UnhealthyFrom:   h.unhealthyFrom,
-		BackendState:    meshBackendState(status),
+		LastCheckAt:       now,
+		LastMapUpdateAt:   h.lastMapUpdate,
+		UnhealthyFrom:     h.unhealthyFrom,
+		BackendState:      meshBackendState(status),
+		StatusUnavailable: !observed,
 	}
 	if h.cfg.Dir != "" {
 		if err := RecordMeshSessionObservation(h.cfg.Dir, marker); err != nil {
@@ -224,7 +274,7 @@ func (h *MeshHealer) Tick(ctx context.Context) {
 		}
 	}
 
-	if !healthy {
+	if !healthy && observed {
 		h.recover(tickCtx, now, status, statusErr)
 	}
 }
@@ -240,9 +290,9 @@ func (h *MeshHealer) status(ctx context.Context) (*ipnstate.Status, error) {
 }
 
 // recover re-dials a stale session. The order is deliberate: Redial uses the
-// existing node key and prefs and mints nothing. Only if that errors and the
-// backend then reports NeedsLogin or an expired key do we fetch and apply a
-// fresh authkey. LocalBackend.Start does not error on NeedsLogin; it parks the
+// existing node key and prefs and mints nothing. Only if a status sample after
+// Redial reports NeedsLogin or an expired key do we fetch and apply a fresh
+// authkey. LocalBackend.Start does not error on NeedsLogin; it parks the
 // backend there, so the status must be checked after Redial rather than
 // inferred from its error.
 //
@@ -260,45 +310,83 @@ func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstat
 	if h.cfg.PlatformHealthy != nil && !h.cfg.PlatformHealthy(ctx) {
 		return
 	}
-	if !h.lastAttempt.IsZero() && now.Sub(h.lastAttempt) < h.retryInterval {
+	if !h.lastAttempt.IsZero() && now.Sub(h.lastAttempt) < h.retryWait {
+		return
+	}
+	if h.reauthLoginPending(now) {
+		h.logf("mesh healer: waiting for the in-flight authkey login before re-dialing")
 		return
 	}
 
-	h.lastAttempt = now
-	h.redials++
-	err := h.cfg.Backend.Redial(ctx)
+	redialErr := h.redial(ctx)
 	if h.stopping.Load() {
 		return
 	}
-	if err != nil {
-		h.logf("mesh healer: redial failed: %v", err)
-		// Re-observe: Redial's error does not tell us whether the node key is
-		// merely stale (still Running) or genuinely needs a login. A still-
-		// Running session is stale, not logged out, and must not consume an
-		// authkey.
-		status, statusErr := h.status(ctx)
-		if status == nil {
-			status, statusErr = before, beforeErr
-		}
-		switch {
-		case h.cfg.Reauth == nil:
-			// Credential fallback disabled.
-		case meshRedialAccessDenied(err):
-			h.logf("mesh healer: redial was refused for lack of permission; not fetching an authkey")
-		case h.mintedThisStreak:
-			// One authkey per unhealthy streak; wait for a healthy sample.
-		case meshNeedsCredential(status, statusErr, now):
-			h.mintedThisStreak = true
-			key, fetchErr := h.cfg.Reauth(ctx)
-			if fetchErr != nil {
-				h.logf("mesh healer: fetch fresh authkey: %v", fetchErr)
-			} else if key != "" {
+	// A refused or timed-out Redial made no usable attempt: another Start is
+	// already running, an authkey login is still settling, or this tick's
+	// deadline passed while it ran. Do not treat that as proof of a login
+	// problem, consume the streak's one authkey, or reset the retry clock.
+	if errors.Is(redialErr, errMeshStartBusy) ||
+		errors.Is(redialErr, errMeshReauthPending) ||
+		errors.Is(redialErr, context.Canceled) ||
+		errors.Is(redialErr, context.DeadlineExceeded) {
+		h.logf("mesh healer: redial postponed: %v", redialErr)
+		return
+	}
+	h.lastAttempt = now
+	h.redials++
+
+	// Re-observe: Redial's error does not tell us whether the node key is
+	// merely stale (still Running) or genuinely needs a login, and a
+	// successful Start can still leave the backend parked in NeedsLogin. A
+	// still-Running session is stale, not logged out, and must not consume an
+	// authkey.
+	status, statusErr := h.status(ctx)
+	if status == nil {
+		status, statusErr = before, beforeErr
+	}
+	switch {
+	case h.cfg.Reauth == nil:
+		// Credential fallback disabled.
+	case redialErr != nil && meshRedialAccessDenied(redialErr):
+		h.logf("mesh healer: redial was refused for lack of permission; not fetching an authkey")
+	case h.mintedThisStreak:
+		// One authkey per unhealthy streak; wait for a healthy sample.
+	case meshNeedsCredential(status, statusErr, now):
+		h.mintedThisStreak = true
+		key, fetchErr := h.cfg.Reauth(ctx)
+		if fetchErr != nil {
+			h.logf("mesh healer: fetch fresh authkey: %v", fetchErr)
+		} else if key != "" {
+			reauthErr := h.reauth(ctx, key)
+			switch {
+			case errors.Is(reauthErr, errMeshStartBusy):
+				// The fetched key was never applied (another Start was in
+				// flight), so do not spend the streak's one-authkey budget
+				// or count an authkey login.
+				h.mintedThisStreak = false
+				h.logf("mesh healer: reauth postponed: %v", reauthErr)
+			case reauthErr == nil:
+				// Start may return before the authkey login has finished. A
+				// Redial in that window would restart the control client and
+				// discard it, so hold off until the login has had a chance.
 				h.reauths++
-				if reauthErr := h.cfg.Backend.Reauth(ctx, key); reauthErr != nil {
-					h.logf("mesh healer: reauth failed: %v", reauthErr)
-				}
+				h.reauthPendingUntil = now.Add(meshHealReauthGrace)
+			case errors.Is(reauthErr, context.Canceled) || errors.Is(reauthErr, context.DeadlineExceeded):
+				// The backend Start may still be running in the background;
+				// hold off re-dialing rather than discard the login.
+				h.reauths++
+				h.reauthPendingUntil = now.Add(meshHealReauthGrace)
+				h.logf("mesh healer: reauth still running: %v", reauthErr)
+			default:
+				h.reauths++
+				h.logf("mesh healer: reauth failed: %v", reauthErr)
 			}
 		}
+	}
+
+	if redialErr != nil {
+		h.logf("mesh healer: redial failed: %v", redialErr)
 	} else {
 		h.logf("mesh healer: re-dialed control session")
 	}
@@ -308,6 +396,45 @@ func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstat
 	} else {
 		h.retryInterval = min(2*h.retryInterval, meshHealRetryMax)
 	}
+	// Spread nodes that lost the same control plane with subtractive equal
+	// jitter: each node draws up to half its interval (but at least two check
+	// intervals) and subtracts it, so a 1m retry lands on the 30s or 60s tick
+	// and a 2m retry on the 90s or 120s tick. Applied at the 15m cap it
+	// spreads the last step across its 30s ticks (8m to 15m) instead of
+	// every node re-dialing on the same boundary. The wait never drops below
+	// one check interval.
+	spread := max(h.retryInterval/2, 2*MeshHealCheckInterval)
+	h.retryWait = max(h.retryInterval-h.jitter(spread), MeshHealCheckInterval)
+}
+
+// redial and reauth prefer the backend's non-blocking variant so one Tick
+// cannot wait behind, or start a second, in-flight Start.
+func (h *MeshHealer) redial(ctx context.Context) error {
+	if b, ok := h.cfg.Backend.(meshHealTryBackend); ok {
+		return b.TryRedial(ctx)
+	}
+	return h.cfg.Backend.Redial(ctx)
+}
+
+func (h *MeshHealer) reauth(ctx context.Context, authKey string) error {
+	if b, ok := h.cfg.Backend.(meshHealTryBackend); ok {
+		return b.TryReauth(ctx, authKey)
+	}
+	return h.cfg.Backend.Reauth(ctx, authKey)
+}
+
+// reauthLoginPending reports whether the authkey login applied by a previous
+// Reauth may still be in flight. Once the grace period passes, a still-
+// unhealthy session is no longer treated as in-flight.
+func (h *MeshHealer) reauthLoginPending(now time.Time) bool {
+	if h.reauthPendingUntil.IsZero() {
+		return false
+	}
+	if now.Before(h.reauthPendingUntil) {
+		return true
+	}
+	h.reauthPendingUntil = time.Time{}
+	return false
 }
 
 func meshSessionHealthy(status *ipnstate.Status, err error) bool {

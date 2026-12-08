@@ -77,6 +77,9 @@ func runningOnlineStatus() *ipnstate.Status {
 	return &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{Online: true}}
 }
 
+// noJitter makes backoff assertions exact; jitter has its own test.
+func noJitter(time.Duration) time.Duration { return 0 }
+
 func runningOfflineStatus() *ipnstate.Status {
 	return &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{Online: false}}
 }
@@ -94,6 +97,10 @@ func TestMeshControlStateFor(t *testing.T) {
 		{"fresh but old map update", &MeshSessionMarker{LastCheckAt: now, LastMapUpdateAt: now.Add(-5 * time.Minute)}, MeshControlStale},
 		{"fresh but unhealthy", &MeshSessionMarker{LastCheckAt: now, LastMapUpdateAt: now, UnhealthyFrom: now.Add(-2 * time.Minute)}, MeshControlStale},
 		{"fresh but never updated map", &MeshSessionMarker{LastCheckAt: now}, MeshControlStale},
+		{"future check time", &MeshSessionMarker{LastCheckAt: now.Add(time.Hour), LastMapUpdateAt: now}, MeshControlUnknown},
+		{"future map update", &MeshSessionMarker{LastCheckAt: now, LastMapUpdateAt: now.Add(time.Minute)}, MeshControlStale},
+		{"status unavailable", &MeshSessionMarker{LastCheckAt: now, LastMapUpdateAt: now, StatusUnavailable: true}, MeshControlUnknown},
+		{"unhealthy status unavailable", &MeshSessionMarker{LastCheckAt: now, LastMapUpdateAt: now, UnhealthyFrom: now, StatusUnavailable: true}, MeshControlUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -204,6 +211,7 @@ func TestMeshHealerBackoffAndRecovery(t *testing.T) {
 	healer := NewMeshHealer(MeshHealerConfig{
 		Dir:     dir,
 		Backend: backend,
+		Jitter:  noJitter,
 		Now:     func() time.Time { return now },
 	})
 
@@ -273,6 +281,7 @@ func TestMeshHealerRetryIntervalPinsAtCap(t *testing.T) {
 	healer := NewMeshHealer(MeshHealerConfig{
 		Dir:     t.TempDir(),
 		Backend: backend,
+		Jitter:  noJitter,
 		Now:     func() time.Time { return now },
 	})
 
@@ -397,14 +406,15 @@ func TestMeshHealerDoesNotReauthOnStatusErrorText(t *testing.T) {
 	})
 
 	// Status is never available, only error text. Error text alone must
-	// never mint or apply an authkey.
+	// never mint or apply an authkey, and a status call that keeps failing is
+	// not proof the session is stuck, so it must not trigger a re-dial either.
 	for i := 0; i < 20; i++ {
 		healer.Tick(context.Background())
 		now = now.Add(MeshHealCheckInterval)
 	}
 	redials, reauths := backend.counts()
-	if redials < 1 {
-		t.Fatalf("redials = %d, want >= 1", redials)
+	if redials != 0 {
+		t.Fatalf("redials = %d, want 0 without proof of a stuck session", redials)
 	}
 	if reauthCalls != 0 || reauths != 0 {
 		t.Fatalf("status error text triggered reauth: reauthFetches=%d reauths=%d", reauthCalls, reauths)
@@ -540,11 +550,11 @@ func TestMeshHealerDoesNotMintWhenRedialAccessDenied(t *testing.T) {
 	}
 }
 
-func TestMeshHealerSuccessfulRedialNeverMints(t *testing.T) {
+func TestMeshHealerReauthsWhenSuccessfulRedialLeavesNeedsLogin(t *testing.T) {
 	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
 	backend := &fakeMeshBackend{status: runningOfflineStatus()}
-	// Even if the backend reports NeedsLogin right after a successful Redial,
-	// the healer must not fetch an authkey: only a failed Redial may.
+	// A successful Redial can still park the backend in NeedsLogin (Start does
+	// not error on that), so the status after it is what decides the fallback.
 	backend.redialFn = func() {
 		backend.setStatus(&ipnstate.Status{BackendState: "NeedsLogin"})
 	}
@@ -557,7 +567,37 @@ func TestMeshHealerSuccessfulRedialNeverMints(t *testing.T) {
 			reauthCalls++
 			return "hskey-fixture", nil
 		},
-		Now: func() time.Time { return now },
+		Jitter: noJitter,
+		Now:    func() time.Time { return now },
+	})
+
+	healer.Tick(context.Background())
+	now = now.Add(meshHealStaleAfter)
+	healer.Tick(context.Background())
+
+	redials, reauths := backend.counts()
+	if redials != 1 || reauthCalls != 1 || reauths != 1 {
+		t.Fatalf("redials=%d reauthFetches=%d reauths=%d, want 1/1/1", redials, reauthCalls, reauths)
+	}
+	if len(backend.keys) != 1 || backend.keys[0] != "hskey-fixture" {
+		t.Fatalf("reauth keys = %v", backend.keys)
+	}
+}
+
+func TestMeshHealerSuccessfulRedialOnRunningSessionNeverMints(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &fakeMeshBackend{status: runningOfflineStatus()}
+	reauthCalls := 0
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Reauth: func(context.Context) (string, error) {
+			reauthCalls++
+			return "hskey-fixture", nil
+		},
+		Jitter: noJitter,
+		Now:    func() time.Time { return now },
 	})
 
 	for i := 0; i < 40; i++ {
@@ -569,7 +609,487 @@ func TestMeshHealerSuccessfulRedialNeverMints(t *testing.T) {
 		t.Fatalf("redials = %d, want >= 1", redials)
 	}
 	if reauthCalls != 0 || reauths != 0 {
-		t.Fatalf("successful redial fetched an authkey: reauthFetches=%d reauths=%d", reauthCalls, reauths)
+		t.Fatalf("still-Running session fetched an authkey: reauthFetches=%d reauths=%d", reauthCalls, reauths)
+	}
+}
+
+func TestMeshHealerDoesNotRedialWhileAppliedAuthkeyLoginMayBeInFlight(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &fakeMeshBackend{status: runningOfflineStatus()}
+	backend.redialFn = func() {
+		backend.setStatus(&ipnstate.Status{BackendState: "NeedsLogin"})
+	}
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Reauth:          func(context.Context) (string, error) { return "hskey-fixture", nil },
+		Jitter:          noJitter,
+		Now:             func() time.Time { return now },
+	})
+
+	healer.Tick(context.Background())
+	now = now.Add(meshHealStaleAfter)
+	healer.Tick(context.Background()) // Redial, then Reauth applies the key
+	redials, reauths := backend.counts()
+	if redials != 1 || reauths != 1 {
+		t.Fatalf("redials=%d reauths=%d, want 1/1", redials, reauths)
+	}
+
+	// The next tick is still NeedsLogin and is past the retry backoff, but the
+	// authkey login may not have finished. A Redial here would discard it and
+	// the one-key guard would then prevent a retry, so the reauth grace alone
+	// must hold it off.
+	now = now.Add(meshHealRetryBase + time.Second)
+	healer.Tick(context.Background())
+	if redials, _ := backend.counts(); redials != 1 {
+		t.Fatalf("redialed during authkey login grace: %d", redials)
+	}
+
+	now = now.Add(meshHealReauthGrace)
+	healer.Tick(context.Background())
+	if redials, _ := backend.counts(); redials != 2 {
+		t.Fatalf("redials after login grace = %d, want 2", redials)
+	}
+	if _, reauths := backend.counts(); reauths != 1 {
+		t.Fatalf("second authkey minted in one streak: %d", reauths)
+	}
+}
+
+func TestMeshHealerRetryWaitUsesBoundedJitter(t *testing.T) {
+	base := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+
+	draws := []struct {
+		name string
+		draw func(max time.Duration) time.Duration
+	}{
+		// Valid draws are in [0, max): none and half the spread.
+		{"no draw", func(time.Duration) time.Duration { return 0 }},
+		{"half draw", func(max time.Duration) time.Duration { return max / 2 }},
+	}
+	cases := []struct {
+		name         string
+		attempts     int
+		wantInterval time.Duration
+		wantSpread   time.Duration
+	}{
+		// attempts is how many recovery attempts it takes to reach the
+		// interval: the backoff doubles from 1m and stops at the 15m cap.
+		{"1m", 1, meshHealRetryBase, 2 * MeshHealCheckInterval},
+		{"2m", 2, 2 * meshHealRetryBase, 2 * MeshHealCheckInterval},
+		{"15m", 5, meshHealRetryMax, meshHealRetryMax / 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var firingTicks []time.Duration
+			for _, d := range draws {
+				now := base
+				// Earlier attempts use no draw so the interval sequence is exact;
+				// the final attempt uses the draw under test.
+				draw := func(time.Duration) time.Duration { return 0 }
+				var gotSpread time.Duration
+				backend := &fakeMeshBackend{status: runningOfflineStatus(), redialErr: errors.New("control unavailable")}
+				healer := NewMeshHealer(MeshHealerConfig{
+					Dir:     t.TempDir(),
+					Backend: backend,
+					Jitter: func(max time.Duration) time.Duration {
+						gotSpread = max
+						return draw(max)
+					},
+					Now: func() time.Time { return now },
+				})
+				ctx := context.Background()
+
+				healer.Tick(ctx) // start the unhealthy streak
+				now = now.Add(meshHealStaleAfter)
+
+				for attempt := 1; attempt <= tc.attempts; attempt++ {
+					if attempt == tc.attempts {
+						draw = d.draw
+					}
+					healer.Tick(ctx)
+					if redials, _ := backend.counts(); redials != attempt {
+						t.Fatalf("%s: redials = %d at attempt %d, want %d", d.name, redials, attempt, attempt)
+					}
+					if attempt < tc.attempts {
+						now = now.Add(healer.retryWait)
+					}
+				}
+
+				if gotSpread != tc.wantSpread {
+					t.Fatalf("%s: jitter spread = %s, want %s", d.name, gotSpread, tc.wantSpread)
+				}
+				if healer.retryInterval != tc.wantInterval {
+					t.Fatalf("%s: retry interval = %s, want %s", d.name, healer.retryInterval, tc.wantInterval)
+				}
+				wantWait := max(tc.wantInterval-d.draw(tc.wantSpread), MeshHealCheckInterval)
+				if healer.retryWait != wantWait {
+					t.Fatalf("%s: retry wait = %s, want %s", d.name, healer.retryWait, wantWait)
+				}
+
+				// Walk a 30s tick progression from the attempt time. The first
+				// tick at or after retryWait must be the one that re-dials: no
+				// earlier tick may fire, and a wait on a tick boundary must fire
+				// exactly at retryWait rather than a nanosecond before it.
+				attemptAt := now
+				before, _ := backend.counts()
+				var fired time.Duration
+				for tick := time.Duration(1); tick <= 40; tick++ {
+					now = attemptAt.Add(tick * MeshHealCheckInterval)
+					healer.Tick(ctx)
+					if redials, _ := backend.counts(); redials > before {
+						fired = tick * MeshHealCheckInterval
+						break
+					}
+				}
+				if fired == 0 {
+					t.Fatalf("%s: no redial within the tick horizon", d.name)
+				}
+				if fired < wantWait {
+					t.Fatalf("%s: redialed at %s, before retryWait %s", d.name, fired, wantWait)
+				}
+				if fired-MeshHealCheckInterval >= wantWait {
+					t.Fatalf("%s: skipped the first tick after retryWait: fired at %s, want %s", d.name, fired, wantWait)
+				}
+				if wantWait%MeshHealCheckInterval == 0 && fired != wantWait {
+					t.Fatalf("%s: fired at %s, want retryWait %s", d.name, fired, wantWait)
+				}
+				firingTicks = append(firingTicks, fired)
+			}
+
+			// The two draws must land on different ticks, or nodes that lost the
+			// same control plane still redial in lockstep.
+			if len(firingTicks) == 2 && firingTicks[0] == firingTicks[1] {
+				t.Fatalf("both jitter draws fire on tick %s", firingTicks[0])
+			}
+		})
+	}
+
+	// The default jitter is in [0, max), so a wait stays within the interval
+	// and never drops below one check interval.
+	for _, spread := range []time.Duration{2 * MeshHealCheckInterval, meshHealRetryMax / 2} {
+		for i := 0; i < 100; i++ {
+			got := defaultMeshHealJitter(spread)
+			if got < 0 || got >= spread {
+				t.Fatalf("default jitter = %s, want [0, %s)", got, spread)
+			}
+		}
+	}
+}
+
+func TestMeshHealerStatusUnavailableDoesNotStartStaleWindow(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &fakeMeshBackend{statusErr: errors.New("local api unavailable")}
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:     t.TempDir(),
+		Backend: backend,
+		Jitter:  noJitter,
+		Now:     func() time.Time { return now },
+	})
+
+	for i := 0; i < 10; i++ {
+		healer.Tick(context.Background())
+		now = now.Add(MeshHealCheckInterval)
+	}
+	if redials, _ := backend.counts(); redials != 0 {
+		t.Fatalf("redialed without a status observation: %d", redials)
+	}
+	if !healer.unhealthyFrom.IsZero() {
+		t.Fatalf("status errors started an unhealthy window at %s", healer.unhealthyFrom)
+	}
+	marker := LoadMeshSessionMarker(healer.cfg.Dir)
+	if marker == nil || !marker.StatusUnavailable {
+		t.Fatalf("marker did not record unavailable status: %+v", marker)
+	}
+	if got := MeshControlStateFor(marker, now); got != MeshControlUnknown {
+		t.Fatalf("unavailable marker state = %q, want unknown", got)
+	}
+
+	// The first real unhealthy sample starts the window now, not before the
+	// status call failed.
+	backend.mu.Lock()
+	backend.status = runningOfflineStatus()
+	backend.statusErr = nil
+	backend.mu.Unlock()
+	healer.Tick(context.Background())
+	if healer.unhealthyFrom != now {
+		t.Fatalf("unhealthy window starts %s, want %s", healer.unhealthyFrom, now)
+	}
+	now = now.Add(meshHealStaleAfter)
+	healer.Tick(context.Background())
+	if redials, _ := backend.counts(); redials != 1 {
+		t.Fatalf("redials after observed stale window = %d, want 1", redials)
+	}
+}
+
+func TestMeshSessionMarkerBackwardClockStepDropsFutureTimestamps(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	if err := RecordMeshSessionObservation(dir, MeshSessionMarker{LastCheckAt: base, LastMapUpdateAt: base}); err != nil {
+		t.Fatal(err)
+	}
+
+	steppedBack := base.Add(-time.Hour)
+	if err := RecordMeshSessionObservation(dir, MeshSessionMarker{LastCheckAt: steppedBack, LastMapUpdateAt: steppedBack}); err != nil {
+		t.Fatal(err)
+	}
+	marker := LoadMeshSessionMarker(dir)
+	if marker == nil {
+		t.Fatal("marker disappeared after clock step")
+	}
+	if marker.LastCheckAt != steppedBack || marker.LastMapUpdateAt != steppedBack {
+		t.Fatalf("marker kept future timestamps: %+v", marker)
+	}
+}
+
+type busyTryMeshBackend struct {
+	*fakeMeshBackend
+}
+
+func (b *busyTryMeshBackend) TryRedial(context.Context) error { return errMeshStartBusy }
+
+func (b *busyTryMeshBackend) TryReauth(ctx context.Context, key string) error {
+	return b.Reauth(ctx, key)
+}
+
+// A TryRedial that finds another Start in flight did not attempt anything. It
+// must not mint the streak's one authkey or advance the retry backoff.
+func TestMeshHealerBusyRedialDoesNotConsumeAuthkey(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &busyTryMeshBackend{fakeMeshBackend: &fakeMeshBackend{status: &ipnstate.Status{BackendState: "NeedsLogin"}}}
+	reauthCalls := 0
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Reauth: func(context.Context) (string, error) {
+			reauthCalls++
+			return "hskey-fixture", nil
+		},
+		Jitter: noJitter,
+		Now:    func() time.Time { return now },
+	})
+
+	healer.Tick(context.Background())
+	now = now.Add(meshHealStaleAfter)
+	healer.Tick(context.Background())
+
+	redials, reauths := backend.counts()
+	if redials != 0 || reauthCalls != 0 || reauths != 0 {
+		t.Fatalf("busy redial: redials=%d reauthFetches=%d reauths=%d, want 0/0/0", redials, reauthCalls, reauths)
+	}
+	if healer.retryInterval != 0 || healer.retryWait != 0 {
+		t.Fatalf("busy redial advanced backoff: interval=%s wait=%s", healer.retryInterval, healer.retryWait)
+	}
+}
+
+// A busy TryRedial after a real attempt made no attempt at all: it must not
+// move lastAttempt (which would restart the backoff) or count a redial.
+type busyAfterMeshBackend struct {
+	*fakeMeshBackend
+	busy bool
+}
+
+func (b *busyAfterMeshBackend) TryRedial(ctx context.Context) error {
+	if b.busy {
+		return errMeshStartBusy
+	}
+	return b.Redial(ctx)
+}
+
+func (b *busyAfterMeshBackend) TryReauth(ctx context.Context, key string) error {
+	return b.Reauth(ctx, key)
+}
+
+func TestMeshHealerBusyRedialAfterRetryKeepsLastAttempt(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &busyAfterMeshBackend{fakeMeshBackend: &fakeMeshBackend{status: runningOfflineStatus()}}
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Jitter:          noJitter,
+		Now:             func() time.Time { return now },
+	})
+
+	healer.Tick(context.Background())
+	now = now.Add(meshHealStaleAfter)
+	healer.Tick(context.Background()) // real attempt #1
+	firstAttempt := healer.lastAttempt
+	if firstAttempt.IsZero() {
+		t.Fatal("first attempt did not set lastAttempt")
+	}
+
+	backend.busy = true
+	now = now.Add(healer.retryWait)
+	healer.Tick(context.Background())
+	if healer.lastAttempt != firstAttempt {
+		t.Fatalf("busy redial moved lastAttempt from %s to %s", firstAttempt, healer.lastAttempt)
+	}
+	if redials, _ := backend.counts(); redials != 1 {
+		t.Fatalf("busy redial counted an attempt: %d", redials)
+	}
+}
+
+// A busy TryReauth applied no key, so it must not spend the streak's one
+// authkey budget: a later attempt still gets to mint and apply one.
+type busyReauthMeshBackend struct {
+	*fakeMeshBackend
+	busyErr error
+}
+
+func (b *busyReauthMeshBackend) TryRedial(ctx context.Context) error { return b.Redial(ctx) }
+
+func (b *busyReauthMeshBackend) TryReauth(ctx context.Context, key string) error {
+	if b.busyErr != nil {
+		return b.busyErr
+	}
+	return b.Reauth(ctx, key)
+}
+
+func TestMeshHealerBusyReauthDoesNotBurnStreak(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &busyReauthMeshBackend{
+		fakeMeshBackend: &fakeMeshBackend{status: &ipnstate.Status{BackendState: "NeedsLogin"}},
+		busyErr:         errMeshStartBusy,
+	}
+	reauthCalls := 0
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Reauth: func(context.Context) (string, error) {
+			reauthCalls++
+			return "hskey-fixture", nil
+		},
+		Jitter: noJitter,
+		Now:    func() time.Time { return now },
+	})
+
+	healer.Tick(context.Background())
+	now = now.Add(meshHealStaleAfter)
+	healer.Tick(context.Background()) // Redial, then a refused Reauth
+
+	if healer.mintedThisStreak {
+		t.Fatal("busy reauth kept mintedThisStreak set without applying a key")
+	}
+	if !healer.reauthPendingUntil.IsZero() {
+		t.Fatalf("busy reauth started a login grace: %s", healer.reauthPendingUntil)
+	}
+	if reauthCalls != 1 {
+		t.Fatalf("reauth fetches = %d, want 1", reauthCalls)
+	}
+	if _, reauths := backend.counts(); reauths != 0 {
+		t.Fatalf("busy reauth was applied: %d", reauths)
+	}
+
+	// With the other Start gone, the next attempt mints and applies the key.
+	backend.busyErr = nil
+	now = now.Add(meshHealRetryBase + time.Second)
+	healer.Tick(context.Background())
+	if reauthCalls != 2 {
+		t.Fatalf("reauth fetches after busy = %d, want 2", reauthCalls)
+	}
+	if _, reauths := backend.counts(); reauths != 1 {
+		t.Fatalf("retry reauths = %d, want 1", reauths)
+	}
+	if healer.reauthPendingUntil.IsZero() {
+		t.Fatal("applied reauth did not start a login grace")
+	}
+}
+
+// A TryReauth that times out may still have Start(AuthKey) running in the
+// background, so the healer must start the login grace and not re-dial over it.
+func TestMeshHealerReauthTimeoutStartsLoginGrace(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &busyReauthMeshBackend{
+		fakeMeshBackend: &fakeMeshBackend{status: &ipnstate.Status{BackendState: "NeedsLogin"}},
+		busyErr:         context.DeadlineExceeded,
+	}
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Reauth:          func(context.Context) (string, error) { return "hskey-fixture", nil },
+		Jitter:          noJitter,
+		Now:             func() time.Time { return now },
+	})
+
+	healer.Tick(context.Background())
+	now = now.Add(meshHealStaleAfter)
+	healer.Tick(context.Background()) // Redial, then a timed-out authkey login
+
+	want := now.Add(meshHealReauthGrace)
+	if !healer.reauthPendingUntil.Equal(want) {
+		t.Fatalf("login grace ends %s, want %s", healer.reauthPendingUntil, want)
+	}
+	if healer.reauths != 1 {
+		t.Fatalf("reauths = %d, want 1", healer.reauths)
+	}
+
+	// The next tick is past the retry backoff but inside the login grace; a
+	// Redial here would restart the control client and discard the login.
+	now = now.Add(meshHealRetryBase + time.Second)
+	healer.Tick(context.Background())
+	if redials, _ := backend.counts(); redials != 1 {
+		t.Fatalf("redialed while the authkey login was in flight: %d", redials)
+	}
+}
+
+// A backward clock step must not leave a future map update in the marker where
+// it could make a dead worker look connected after a status-unavailable tick.
+func TestMeshHealerBackwardClockStepDropsFutureMapUpdate(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	now := base
+	backend := &fakeMeshBackend{status: runningOnlineStatus()}
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:     dir,
+		Backend: backend,
+		Jitter:  noJitter,
+		Now:     func() time.Time { return now },
+	})
+
+	healer.Tick(context.Background())
+	if marker := LoadMeshSessionMarker(dir); MeshControlStateFor(marker, now) != MeshControlConnected {
+		t.Fatalf("baseline marker not connected: %+v", marker)
+	}
+
+	// The clock steps backwards; the local API is briefly unavailable.
+	now = base.Add(-time.Hour)
+	backend.mu.Lock()
+	backend.status = nil
+	backend.statusErr = errors.New("local api unavailable")
+	backend.mu.Unlock()
+	healer.Tick(context.Background())
+
+	marker := LoadMeshSessionMarker(dir)
+	if marker == nil || !marker.StatusUnavailable {
+		t.Fatalf("marker did not record unavailable status: %+v", marker)
+	}
+	if marker.LastMapUpdateAt.Sub(marker.LastCheckAt) > meshSessionMarkerClockSkew {
+		t.Fatalf("marker kept a future map update: %+v", marker)
+	}
+	if got := MeshControlStateFor(marker, now); got != MeshControlUnknown {
+		t.Fatalf("unavailable marker state = %q, want unknown", got)
+	}
+
+	// The backend answers again at the stepped-back clock. The old future map
+	// update must not be carried forward as a fresh one, and a real healthy
+	// sample must recover the marker.
+	backend.mu.Lock()
+	backend.status = runningOnlineStatus()
+	backend.statusErr = nil
+	backend.mu.Unlock()
+	now = now.Add(MeshHealCheckInterval)
+	healer.Tick(context.Background())
+	marker = LoadMeshSessionMarker(dir)
+	if marker.LastMapUpdateAt.Sub(marker.LastCheckAt) > meshSessionMarkerClockSkew {
+		t.Fatalf("healthy tick carried a future map update: %+v", marker)
+	}
+	if got := MeshControlStateFor(marker, now); got != MeshControlConnected {
+		t.Fatalf("healthy marker state = %q, want connected (%+v)", got, marker)
 	}
 }
 
