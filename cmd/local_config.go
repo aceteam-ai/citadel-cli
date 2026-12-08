@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -284,8 +285,13 @@ func parseOrderedObject(data []byte) (*orderedObject, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	// dec.More() reports false when the next token is `}` or `]` even at the
+	// top level, so read the next token explicitly: {"a":1}} is garbage, not
+	// a JSON document (#1585).
+	if _, err := dec.Token(); err == nil {
 		return nil, errors.New("trailing data after the JSON object")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, err
 	}
 	return o, nil
 }
@@ -407,7 +413,42 @@ func mergeJSON(path string, old []byte, keys []string, want map[string]any, conf
 }
 
 // inlineMCPServers matches a top-level `mcp_servers = { ... }` assignment.
-var inlineMCPServers = regexp.MustCompile(`(?m)^[ \t]*(mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*=`)
+var inlineMCPServers = regexp.MustCompile(`^(mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*=[ \t]*\{`)
+
+// hasTopLevelInlineMCPServers reports whether a TOML config assigns
+// mcp_servers to an inline table at the top level. Unlike a bare line regex,
+// it skips multi-line strings and stops at the first [table] header, so the
+// text cannot match inside a string or under another table (#1585). If it
+// under-matches, the re-parse in appendTOMLBlock still refuses the merge.
+func hasTopLevelInlineMCPServers(data []byte) bool {
+	topLevel := true
+	inMulti := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		if inMulti != "" {
+			if strings.Contains(line, inMulti) {
+				inMulti = ""
+			}
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			topLevel = false
+		}
+		if topLevel && inlineMCPServers.MatchString(trimmed) {
+			return true
+		}
+		// Track a multi-line string opening on this line: an odd number of
+		// triple quotes leaves the rest of the file inside the string.
+		if (strings.Count(line, `"""`)+strings.Count(line, "'''"))%2 == 1 {
+			if strings.Index(line, `"""`) >= 0 && (strings.Index(line, "'''") < 0 || strings.Index(line, `"""`) < strings.Index(line, "'''")) {
+				inMulti = `"""`
+			} else {
+				inMulti = "'''"
+			}
+		}
+	}
+	return false
+}
 
 // mergeTOML parses the Codex config, so an existing citadel server in any TOML
 // form is found. An identical entry is a no-op; a different one is refused
@@ -419,7 +460,7 @@ func mergeTOML(path string, old []byte, h harnessSpec, exe string, replace bool)
 		return nil, fmt.Errorf("%s is not valid TOML (%v); fix it or paste the block by hand", path, err)
 	}
 	if servers, ok := doc["mcp_servers"].(map[string]any); ok {
-		if _, has := servers[localServerName]; !has && inlineMCPServers.Match(old) {
+		if _, has := servers[localServerName]; !has && hasTopLevelInlineMCPServers(old) {
 			// TOML inline tables are closed; appending [mcp_servers.citadel]
 			// would be invalid for Codex's parser even though some accept it.
 			return nil, fmt.Errorf("%s defines mcp_servers as an inline table, which cannot be extended; add the entry inside it by hand", path)
@@ -802,7 +843,17 @@ func entryPoints(command string, args []string, exists func(string) bool) bool {
 func detectHarnessConfigs(env harnessEnv) []harnessConfigStatus {
 	exists := func(p string) bool {
 		fi, err := os.Stat(p)
-		return err == nil && fi.Mode().IsRegular()
+		if err == nil && fi.Mode().IsRegular() {
+			return true
+		}
+		// A bare command may rely on PATH (the docs' `citadel` entry);
+		// exec.LookPath resolves it the way a shell would (#1585).
+		if !filepath.IsAbs(p) {
+			if _, err := exec.LookPath(p); err == nil {
+				return true
+			}
+		}
+		return false
 	}
 	var out []harnessConfigStatus
 	for _, h := range harnesses {

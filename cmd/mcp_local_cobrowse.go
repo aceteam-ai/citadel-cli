@@ -43,6 +43,10 @@ type localCobrowseRuntime struct {
 	audit    *localaudit.Log
 	auditErr error
 	auditDir string
+	// ownerDir resolves the local state dir; refusals that happen before the
+	// owner (and so the chained log) exists go to the unchained refusal log
+	// beside it. Nil disables both.
+	ownerDir func() string
 	stop     chan struct{}
 
 	// closeOnce runs the teardown once; closed is closed when it has
@@ -130,12 +134,17 @@ func auditRecordFor(ev localcobrowse.Event) localaudit.Record {
 
 // recordEvent appends ev to the audit log. Only the owner writes (one writer
 // per chain). A failed write turns co-browse off: Precheck refuses every later
-// call, so nothing runs unaudited.
+// call, so nothing runs unaudited. Events emitted before the owner exists
+// (first-call argument refusals, OwnerError) go to the unchained refusal log
+// beside the chain, so they leave a trace (#1585).
 func (rt *localCobrowseRuntime) recordEvent(ev localcobrowse.Event) {
 	rt.mu.Lock()
-	log := rt.audit
+	log, ownerDir := rt.audit, rt.ownerDir
 	rt.mu.Unlock()
 	if log == nil {
+		if ownerDir != nil {
+			_ = localaudit.AppendRefusal(filepath.Join(ownerDir(), localaudit.DirName), auditRecordFor(ev), time.Now())
+		}
 		return
 	}
 	if _, err := log.Append(auditRecordFor(ev)); err != nil {
@@ -176,7 +185,7 @@ func (rt *localCobrowseRuntime) auditPrecheck() error {
 }
 
 func newLocalCobrowseRuntime(opts localCobrowseOptions) *localCobrowseRuntime {
-	rt := &localCobrowseRuntime{stop: make(chan struct{}), closed: make(chan struct{})}
+	rt := &localCobrowseRuntime{stop: make(chan struct{}), closed: make(chan struct{}), ownerDir: opts.ownerDir}
 	// Capture only the environment now; resolve the local state path lazily,
 	// so constructing a bridge never reads user state or creates a directory.
 	uploadEnvironment := os.Getenv("CITADEL_LOCAL_UPLOADS")

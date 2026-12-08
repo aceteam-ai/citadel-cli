@@ -1,6 +1,7 @@
 package localaudit
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -266,6 +267,132 @@ func TestDiskFullMidWriteRollsBackAndReopens(t *testing.T) {
 	}
 	if res, err := Verify(dir); err != nil || res.Records != 3 {
 		t.Fatalf("verify: %+v %v", res, err)
+	}
+}
+
+// A write landing between listing the month files and reading the anchor
+// (a new month file appears) must not read as "removed from the end":
+// Verify re-checks once (#1585).
+func TestVerifyRetriesOnceOnConcurrentWrite(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "audit")
+	l, err := Open(dir, 0, fixedClock(time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeN(t, l, 2, "cb-1")
+	// The write that races the verify: a December month file with the next
+	// record, and the anchor pointing at it.
+	l2, err := Open(dir, 0, fixedClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeN(t, l2, 1, "cb-1")
+	prev := listMonthFiles
+	var calls int
+	listMonthFiles = func(d string) ([]string, error) {
+		calls++
+		files, err := prev(d)
+		if err != nil || calls > 1 {
+			return files, err
+		}
+		return files[:len(files)-1], nil // the new month file is not there yet
+	}
+	defer func() { listMonthFiles = prev }()
+	res, err := Verify(dir)
+	if err != nil {
+		t.Fatalf("verify during a write must retry, not report tampering: %v", err)
+	}
+	if res.Records != 3 || res.LastSeq != 3 {
+		t.Fatalf("verify result: %+v", res)
+	}
+	if calls != 2 {
+		t.Fatalf("want exactly one retry, got %d listings", calls)
+	}
+	// A genuinely removed tail still fails after the retry.
+	listMonthFiles = prev
+	files, _ := prev(dir)
+	_ = os.Remove(files[1])
+	b, _ := os.ReadFile(files[0])
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	_ = os.WriteFile(files[0], []byte(strings.Join(lines[:1], "\n")+"\n"), 0o600)
+	if _, err := Verify(dir); err == nil || !strings.Contains(err.Error(), "removed from the end") {
+		t.Fatalf("a removed tail must still be detected: %v", err)
+	}
+}
+
+// A verify running while a writer is mid-append reads up to the last complete
+// line instead of reporting a corrupt record (#1585).
+func TestVerifyDuringWriteReadsUpToLastCompleteLine(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "audit")
+	l, err := Open(dir, 0, fixedClock(time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeN(t, l, 2, "cb-1")
+	p := filepath.Join(dir, "2026-11.jsonl")
+	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+	_, _ = f.WriteString(`{"v":1,"seq":3,"created_at":"2026-11-`)
+	f.Close()
+	res, err := Verify(dir)
+	if err != nil {
+		t.Fatalf("verify during a write must not report corruption: %v", err)
+	}
+	if res.Records != 2 || res.LastSeq != 2 {
+		t.Fatalf("verify result: %+v", res)
+	}
+	recs, err := Read(dir, Filter{})
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("read during a write: %d records, %v", len(recs), err)
+	}
+}
+
+// Refusals that happen before the owner exists go to the unchained refusal
+// log, never to the chain (#1585).
+func TestAppendRefusalWritesUnchainedLog(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "audit")
+	now := time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC)
+	if err := AppendRefusal(dir, Record{Actor: "agent", IntendedAction: "click", Class: "W", ResultingAction: "refused", Error: "no session"}, now); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, RefusalFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r Record
+	if err := json.Unmarshal(b, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.V != 1 || r.Source != "local" || r.Seq != 0 || r.Hash != "" || r.PrevHash != "" || r.ResultingAction != "refused" || r.CreatedAt == "" {
+		t.Fatalf("refusal record: %+v", r)
+	}
+	// The monthly chain ignores it: no records, and verify stays happy.
+	if files, _ := monthFiles(dir); len(files) != 0 {
+		t.Fatalf("refusals must not become chain files: %v", files)
+	}
+	res, err := Verify(dir)
+	if err != nil || res.Records != 0 {
+		t.Fatalf("verify with only refusals: %+v %v", res, err)
+	}
+}
+
+// Goal and Selector stay readable but bounded (#1585).
+func TestAppendBoundsGoalAndSelector(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "audit")
+	l, err := Open(dir, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("s", 5000)
+	r, err := l.Append(Record{Actor: "agent", IntendedAction: "click", Class: "W", ResultingAction: "ok", Goal: long, Selector: long})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Goal) > 303 || len(r.Selector) > 303 || !strings.HasSuffix(r.Goal, "...") {
+		t.Fatalf("goal/selector not bounded: %d %d", len(r.Goal), len(r.Selector))
+	}
+	recs, _ := Read(dir, Filter{})
+	if len(recs) != 1 || recs[0].Goal != r.Goal || recs[0].Selector != r.Selector {
+		t.Fatalf("bounded values must read back: %+v", recs)
 	}
 }
 

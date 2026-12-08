@@ -145,6 +145,37 @@ func TestMergeCodexFindsEveryTOMLForm(t *testing.T) {
 	}
 }
 
+// The inline-table refusal anchors to the top level: the same text inside a
+// multi-line string or under a [table] header is not a top-level inline table
+// (#1585).
+func TestMergeCodexInlineRefusalAnchorsToTopLevel(t *testing.T) {
+	h, _ := findHarness("codex")
+	// A multi-line string mentioning the assignment is just a string.
+	str := "model = \"x\"\nnote = \"\"\"\nmcp_servers = { other = { command = 'y' } }\n\"\"\"\n"
+	path := filepath.Join(t.TempDir(), "config.toml")
+	_ = os.WriteFile(path, []byte(str), 0o600)
+	if _, err := mergeHarnessConfig(h, path, winExe, nil, false, time.Now()); err != nil {
+		t.Fatalf("a string containing the text must merge: %v", err)
+	}
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "[mcp_servers.citadel]") {
+		t.Fatalf("merge result: %q", b)
+	}
+	// An assignment under a [table] header defines that table's own key.
+	path = filepath.Join(t.TempDir(), "config.toml")
+	_ = os.WriteFile(path, []byte("[other]\nmcp_servers = { a = 1 }\n"), 0o600)
+	if _, err := mergeHarnessConfig(h, path, winExe, nil, false, time.Now()); err != nil {
+		t.Fatalf("a nested assignment must merge: %v", err)
+	}
+	// A real top-level inline table is still refused, indented or not.
+	for _, body := range []string{"mcp_servers = { other = { command = 'x' } }\n", "  mcp_servers = { other = { command = 'x' } }\n"} {
+		path = filepath.Join(t.TempDir(), "config.toml")
+		_ = os.WriteFile(path, []byte(body), 0o600)
+		if _, err := mergeHarnessConfig(h, path, winExe, nil, false, time.Now()); err == nil || !strings.Contains(err.Error(), "inline table") {
+			t.Fatalf("a top-level inline table must be refused: %v", err)
+		}
+	}
+}
+
 func TestMergeJSONIsLossless(t *testing.T) {
 	h, _ := findHarness("claude-desktop")
 	path := filepath.Join(t.TempDir(), "c.json")
@@ -269,6 +300,31 @@ func TestDetectHarnessConfigs(t *testing.T) {
 	}
 	if !got["copilot"].Found || got["copilot"].Points {
 		t.Fatalf("an entry whose exe no longer exists must not count: %+v", got["copilot"])
+	}
+}
+
+// A bare command relying on PATH reports as configured (#1585).
+func TestDetectHarnessConfigsBareCommandOnPATH(t *testing.T) {
+	home := t.TempDir()
+	bin := t.TempDir()
+	name := "citadel"
+	if runtime.GOOS == "windows" {
+		name = "citadel.exe"
+	}
+	if err := os.WriteFile(filepath.Join(bin, name), []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	env := harnessEnv{goos: "linux", home: home}
+	_ = os.MkdirAll(filepath.Join(home, ".copilot"), 0o700)
+	_ = os.WriteFile(filepath.Join(home, ".copilot", "mcp-config.json"),
+		[]byte(`{"mcpServers":{"gone":{"command":"citadel-not-on-path","args":["local","mcp"]},"citadel":{"type":"local","command":"citadel","args":["local","mcp"],"tools":["*"]}}}`), 0o600)
+	got := map[string]harnessConfigStatus{}
+	for _, s := range detectHarnessConfigs(env) {
+		got[s.Harness] = s
+	}
+	if !got["copilot"].Found || !got["copilot"].Points || got["copilot"].Command != "citadel" {
+		t.Fatalf("a bare command on PATH must report as configured: %+v", got["copilot"])
 	}
 }
 
@@ -470,8 +526,9 @@ func TestMergeOpencode(t *testing.T) {
 		t.Fatal("declined replace must not write")
 	}
 
-	// JSONC with comments or trailing commas is refused, untouched.
-	for _, jc := range []string{"{\n // c\n \"model\": \"x\"\n}", `{"model":"x",}`} {
+	// JSONC with comments, trailing commas or trailing garbage is refused,
+	// untouched.
+	for _, jc := range []string{"{\n // c\n \"model\": \"x\"\n}", `{"model":"x",}`, `{"model":"x"}}`, `{"model":"x"]`} {
 		_ = os.WriteFile(path, []byte(jc), 0o600)
 		if _, err := mergeHarnessConfig(h, path, winExe, func(string) bool { return true }, false, now); err == nil || !strings.Contains(err.Error(), "strict JSON") {
 			t.Fatalf("jsonc must be refused: %v", err)

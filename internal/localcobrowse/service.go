@@ -468,13 +468,13 @@ type StartResult struct {
 // profile in the viewer.
 func (s *Service) Start(ctx context.Context, startURL, goal, profile string) (StartResult, error) {
 	ev := Event{Action: "start", Class: "L", Goal: goal, URL: startURL}
-	res, err := s.start(ctx, startURL, goal, profile)
+	res, err := s.start(ctx, startURL, goal, profile, &ev)
 	ev.SessionID = res.SessionID
 	s.finish(ev, err)
 	return res, err
 }
 
-func (s *Service) start(ctx context.Context, startURL, goal, profile string) (StartResult, error) {
+func (s *Service) start(ctx context.Context, startURL, goal, profile string, ev *Event) (StartResult, error) {
 	if err := s.ensureOwner(); err != nil {
 		return StartResult{}, err
 	}
@@ -535,6 +535,13 @@ func (s *Service) start(ctx context.Context, startURL, goal, profile string) (St
 	// navigate: a start/stop loop must not load pages without limit (#1583).
 	if startURL != "about:blank" && s.navBudgetFull() {
 		return StartResult{}, fmt.Errorf("%w: at most %d page loads per hour", ErrRateLimited, s.cfg.NavigationsPerHour)
+	}
+	// Start navigates like every other write: the pending record goes down
+	// before the browser runs, so the outcome links back to it (#1585).
+	if startURL != "about:blank" {
+		if err := s.beforeAction(ev); err != nil {
+			return StartResult{}, err
+		}
 	}
 	st, err := s.cfg.Browser.StartSession(startURL)
 	if err != nil {
