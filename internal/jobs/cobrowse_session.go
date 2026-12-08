@@ -239,6 +239,9 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if name == "" {
 			return nil, fmt.Errorf("reset requires a 'profile' field")
 		}
+		if err := RestrictGenericCobrowse(name); err != nil {
+			return nil, err
+		}
 		if err := cobrowseprofile.Reset(network.GetNodeConfigDir(), name); err != nil {
 			return nil, err
 		}
@@ -539,6 +542,9 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 		return sessionStatusResult(mgr.WithPageSignals(st))
 	}
 
+	if err := RestrictGenericCobrowse(name); err != nil {
+		return nil, err
+	}
 	pin := job.Payload["pin"]
 	if pin == "" {
 		return nil, fmt.Errorf("a 'pin' is required to open persistent profile %q", name)
