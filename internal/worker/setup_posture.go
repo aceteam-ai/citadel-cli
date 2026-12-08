@@ -55,6 +55,7 @@ var setupPostureAllowedJobTypes = map[string]struct{}{
 	JobTypeFileWrite:          {},
 	JobTypeFileWriteBytes:     {},
 	JobTypeFileFetch:          {},
+	JobTypeObjectPull:         {},
 	JobTypeFileEdit:           {},
 	JobTypeFileList:           {},
 	JobTypeFileSearch:         {},

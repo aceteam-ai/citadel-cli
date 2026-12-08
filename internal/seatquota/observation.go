@@ -48,7 +48,7 @@ type Observation struct {
 
 // CollectionMethodAllowed is a report-only collection policy, not transport
 // enforcement. A future adapter must apply it before sending any request.
-func CollectionMethodAllowed(method string) bool { return method == "account/rateLimits/read" }
+func CollectionMethodAllowed(method string) bool { return method == codexQuotaReadMethod }
 
 // Codex accepts the result/params object from a read response or quota push.
 // Binding, source and receipt time are caller assertions, not vendor evidence.

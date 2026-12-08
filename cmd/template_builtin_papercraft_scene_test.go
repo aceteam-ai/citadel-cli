@@ -14,6 +14,59 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
+// renderIsolationAvailable skips a real-render test on hosts that cannot
+// give a render child a systemd scope with delegated cpu/memory/pids controllers.
+// It mirrors newRenderLimitedCommand's guard: root (uid 0) renders under the
+// system manager and is not checked; a non-root user needs
+// /sys/fs/cgroup delegation. The production path refuses to render unconfined,
+// so without that support the test would assert a host limitation, not a
+// regression. Outside Linux the check is not applicable (always OK).
+//
+// Delegation alone is not enough, so a reachable manager is probed separately:
+// the controllers say nothing about whether the manager the scope is allocated
+// from (the user manager for a non-root uid, the system manager for root) can be
+// reached over its bus. On a host with no such manager systemd-run fails with
+// "Failed to connect to bus", Chromium never starts, and the real-render test
+// would report a host limitation as a render regression.
+func renderIsolationAvailable(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		required := []string{"cpu", "memory", "pids"}
+		if health := platform.CheckRootlessCgroupDelegation(required); !health.OK {
+			t.Skipf("render resource isolation unavailable on this host: %s", health.String())
+		}
+	}
+	renderScopeManagerUsable(t)
+}
+
+// renderScopeManagerUsable probes the production scope path end to end with a
+// no-op child: it allocates a real transient scope through
+// newRenderLimitedCommand (same guard, same properties, same control-plane
+// environment) and starts it. A scope that cannot be allocated or started means
+// no real render child could run here either, so the caller skips.
+func renderScopeManagerUsable(t *testing.T) {
+	t.Helper()
+	binary, err := exec.LookPath("true")
+	if err != nil {
+		t.Skip("render scope probe has no no-op binary to run")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	limited, err := newRenderLimitedCommand(ctx, nil, binary)
+	if err != nil {
+		t.Skipf("render scope unavailable on this host: %v", err)
+	}
+	out, err := limited.cmd.CombinedOutput()
+	if err != nil {
+		t.Skipf("render scope is not usable on this host: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	if stopErr := limited.stopSystemdScope(); stopErr != nil {
+		// The probe child exited, so the scope is already reaped; a cleanup
+		// complaint here is a leftover to note, not a render failure.
+		t.Logf("render scope probe cleanup: %v", stopErr)
+	}
+}
+
 func TestPapercraftSceneShellsCarryExactlyOneMarkerEach(t *testing.T) {
 	for name, shell := range map[string][]byte{
 		"landscape": papercraftSceneShellLandscape,
@@ -29,6 +82,7 @@ func TestPapercraftSceneShellsCarryExactlyOneMarkerEach(t *testing.T) {
 }
 
 func TestClassifyPapercraftSceneInputs(t *testing.T) {
+
 	dir := t.TempDir()
 	scene := filepath.Join(dir, "scene.json")
 	timings := filepath.Join(dir, "timings.json")
@@ -226,6 +280,7 @@ func TestPapercraftSceneRenderBuiltinRealChromiumAndFFmpeg(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg is not installed")
 	}
+	renderIsolationAvailable(t)
 
 	// Chromium's SingletonSocket path (under outDir/.chromium-<format>) is an
 	// AF_UNIX socket, whose path has the kernel's ~104-byte limit. t.TempDir()
@@ -325,6 +380,7 @@ func TestPapercraftSceneRenderBuiltinRealChromiumUnderLongAttemptWorkspacePath(t
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg is not installed")
 	}
+	renderIsolationAvailable(t)
 
 	workspaceRoot, err := os.MkdirTemp("", "citadel-node-workspace-")
 	if err != nil {

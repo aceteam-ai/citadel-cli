@@ -73,7 +73,7 @@ jobs:
     needs: review-head
     if: github.event_name == 'workflow_dispatch'
     environment: desktop-macos-native
-    runs-on: [self-hosted, macOS, ios-builder]
+    runs-on: [self-hosted, macOS, citadel-nosign]
     permissions:
       contents: read
     steps:

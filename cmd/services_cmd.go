@@ -48,9 +48,15 @@ func init() {
 func runServices(_ *cobra.Command, _ []string) error {
 	nodeName := ""
 	var pinned []string
-	if manifest, _, err := findAndReadManifest(); err == nil && manifest != nil {
+	var extraArgs map[string]extraArgsEntry
+	var modelFiles map[string]string
+	var modelStores []modelStoreLine
+	if manifest, configDir, err := findAndReadManifest(); err == nil && manifest != nil {
 		nodeName = manifest.Node.Name
 		pinned = manifest.PinnedServices
+		extraArgs = extraArgsByService(manifest)
+		modelFiles = servedModelFilesByService(manifest, configDir)
+		modelStores = modelStoreLines(manifest)
 	}
 
 	collector := status.NewCollector(status.CollectorConfig{
@@ -79,8 +85,12 @@ func runServices(_ *cobra.Command, _ []string) error {
 	}
 
 	rows := collectServiceRows(nodeStatus, candidates)
+	annotateExtraArgs(rows, extraArgs)
+	annotateModelFiles(rows, modelFiles)
 	if len(rows) == 0 {
 		fmt.Println("No managed services or apps are running on this node.")
+		printExtraArgsSection(os.Stdout, extraArgs)
+		printModelStoreSection(os.Stdout, modelStores)
 		return nil
 	}
 
@@ -91,6 +101,8 @@ func runServices(_ *cobra.Command, _ []string) error {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.name, r.kind, r.statusStr, r.pin, r.usage, r.footprint, r.note)
 	}
 	w.Flush()
+	printExtraArgsSection(os.Stdout, extraArgs)
+	printModelStoreSection(os.Stdout, modelStores)
 
 	fmt.Printf("\nAuto-stop-when-idle: %s (threshold %ds)\n",
 		enabledLabel(enabled), status.AutoStopThresholdSeconds())
@@ -147,6 +159,26 @@ func collectServiceRows(st *status.NodeStatus, candidates map[string]bool) []ser
 		return rows[i].name < rows[j].name
 	})
 	return rows
+}
+
+// annotateExtraArgs appends the aceteam-ai/citadel-cli#2200 effective extra_args
+// to the NOTE column of each running service row that has them. Refused and
+// native entries carry their own labels (#2218) instead of implying the args
+// are applied.
+func annotateExtraArgs(rows []serviceRow, extraArgs map[string]extraArgsEntry) {
+	for i := range rows {
+		if rows[i].kind != string(status.EntityService) {
+			continue
+		}
+		entry, ok := extraArgs[rows[i].name]
+		if !ok {
+			continue
+		}
+		if rows[i].note != "" {
+			rows[i].note += ", "
+		}
+		rows[i].note += extraArgsNote(entry)
+	}
 }
 
 // pinLabel renders the PIN column (citadel #577): "pinned" for a pinned service,

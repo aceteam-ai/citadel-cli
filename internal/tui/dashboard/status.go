@@ -42,6 +42,10 @@ type StatusData struct {
 
 	// Peers
 	Peers []PeerInfo `json:"peers,omitempty"`
+	// PeersSource says whose WireGuard sessions the peers' protocol values
+	// describe: "worker" (the running worker's own) or "local" (this command's
+	// own, which a separate process negotiates for itself).
+	PeersSource string `json:"peersSource,omitempty"`
 
 	// Job queue (optional)
 	JobQueueEnabled bool   `json:"jobQueueEnabled,omitempty"`
@@ -72,6 +76,14 @@ type StatusData struct {
 	BackendLastAttemptAt       time.Time `json:"backendLastAttemptAt,omitempty"`
 	BackendConsecutiveFailures int       `json:"backendConsecutiveFailures,omitempty"`
 	BackendLastError           string    `json:"backendLastError,omitempty"`
+
+	// Mesh control session, read from the worker's marker (citadel-cli#1497).
+	// A status process's own backend can look ONLINE while the worker's
+	// control/map session is wedged, so these are marker-derived only.
+	MeshControlState           string    `json:"meshControlState"`
+	MeshControlConnected       bool      `json:"meshControlConnected"`
+	MeshControlLastCheckAt     time.Time `json:"meshControlLastCheckAt,omitempty"`
+	MeshControlLastMapUpdateAt time.Time `json:"meshControlLastMapUpdateAt,omitempty"`
 
 	// Link state is a separate local observation, never inferred from a
 	// successful heartbeat, mesh connection, or stored credential.
@@ -278,7 +290,9 @@ func (m StatusModel) View() string {
 	// Peers section (if any)
 	if len(m.data.Peers) > 0 {
 		sb.WriteString(m.divider(boxWidth))
-		sb.WriteString(m.boxLine(lipgloss.NewStyle().Bold(true).Foreground(tui.ColorSecondary).Render("NETWORK PEERS"), boxWidth))
+		peersTitle := lipgloss.NewStyle().Bold(true).Foreground(tui.ColorSecondary).Render("NETWORK PEERS") +
+			" " + tui.MutedStyle.Render("("+PeerProtocolNote(m.data.PeersSource)+")")
+		sb.WriteString(m.boxLine(peersTitle, boxWidth))
 
 		for _, peer := range m.data.Peers {
 			peerLine := m.formatPeerLine(peer)
@@ -464,6 +478,9 @@ func (m StatusModel) formatPeerLine(peer PeerInfo) string {
 			extra += " " + tui.MutedStyle.Render("["+peer.ConnType+"]")
 		}
 	}
+	if protocol := PeerProtocolText(m.data.PeersSource, peer.Protocol); protocol != "" {
+		extra += " " + tui.MutedStyle.Render("{"+protocol+"}")
+	}
 
 	return fmt.Sprintf("  %s %s %s", indicator, name, extra)
 }
@@ -529,4 +546,33 @@ func RunDashboard(data StatusData, refreshFn func() (StatusData, error)) error {
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := p.Run()
 	return err
+}
+
+// Sources of the peers' WireGuard protocol values (StatusData.PeersSource).
+const (
+	// PeersSourceWorker: the running worker's own sessions, read over loopback.
+	PeersSourceWorker = "worker"
+	// PeersSourceLocal: no worker answered; any value is from the status
+	// command's own freshly started sessions.
+	PeersSourceLocal = "local"
+)
+
+// PeerProtocolText returns the protocol an interactive view may show for a
+// peer. Only a value read from the running worker is the node's; a "local"
+// (or unknown) source describes the CLI process's own session, so it is
+// withheld rather than presented as the node's.
+func PeerProtocolText(source, protocol string) string {
+	if source != PeersSourceWorker {
+		return ""
+	}
+	return protocol
+}
+
+// PeerProtocolNote names, for an interactive view, whose sessions the protocol
+// values describe.
+func PeerProtocolNote(source string) string {
+	if source == PeersSourceWorker {
+		return "protocol: worker sessions"
+	}
+	return "protocol: no worker answered, not shown"
 }

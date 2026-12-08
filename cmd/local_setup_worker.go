@@ -3,12 +3,13 @@
 // "Keep this PC available to AceTeam" on the setup page (citadel-cli#1867 C5).
 // After this page connected the PC and saved its co-browse-only posture, the
 // button turns on sign-in autostart (`citadel worker autostart enable`, with
-// its ownership check) and starts `citadel work --background`. The setup
+// its ownership check), adopts the setup update preference when capable, and
+// starts `citadel work --background`. The setup
 // process first drops its own AceTeam Network connection, which the enrollment
 // left up, so the worker is the only endpoint for this node's key. The page
 // never shows the launcher's output; each step is fixed copy.
 //
-// On macOS (citadel-cli#1903 M3) the same three steps install and start the
+// On macOS (citadel-cli#1903 M3) the same steps install and start the
 // per-user LaunchAgent (service.LaunchAgent, no supervisor of ours: launchd
 // restarts it). On Linux it returns the service guidance instead.
 package cmd
@@ -32,25 +33,24 @@ const (
 )
 
 const (
-	workerRefusedCopy = "Citadel starts the worker from this page only after connecting this PC here with the co-browse-only setting saved. " +
-		"Run \"citadel work --background\" in a terminal instead."
+	workerRefusedCopy = "Make this PC available after connecting it here and saving its safe settings."
 	// macOS copy: the worker is the LaunchAgent, not `work --background`.
-	workerMacRefusedCopy   = "Citadel starts the worker from this page only after connecting this Mac here with the co-browse-only setting saved. Run \"citadel service install\" in Terminal instead."
+	workerMacRefusedCopy   = "Make this Mac available after connecting it here and saving its safe settings."
 	workerMacHandOffFail   = "Citadel could not release this page's connection, so the worker was not started. Close this window, then try again."
 	workerMacAutostartOK   = "Citadel will start when you sign in (a Login Items entry for this user)."
-	workerMacAutostartFail = "Citadel could not set itself to start at sign-in. Run \"citadel worker autostart enable\" in Terminal to see why."
-	workerMacStartOKCopy   = "The worker is running in the background, restarted by macOS if it stops. Stop it any time with Disconnect this PC or \"citadel worker stop\"."
+	workerMacAutostartFail = "Citadel couldn't set itself to start at sign-in. Try again."
+	workerMacStartOKCopy   = "Citadel is available and macOS will restart it if it stops."
 	workerMacStartSkipCopy = "Not started, because the sign-in entry above was not written."
-	workerMacStartFailCopy = "The worker did not start. Run \"citadel worker start\" in Terminal to see why."
+	workerMacStartFailCopy = "Citadel didn't start. Close it and open it again, then try again."
 
-	workerOtherOSCopy = "On Linux, keep the worker running with \"citadel service install\" in a terminal."
+	workerOtherOSCopy = "On Linux, keep Citadel running with a service. See Details for the command."
 
 	workerHandOffOKCopy     = "This page no longer holds the connection."
-	workerHandOffFailCopy   = "Citadel could not release this page's connection, so the worker was not started. Close this window, then run \"citadel work --background\" in a terminal."
+	workerHandOffFailCopy   = "Citadel couldn't hand over the connection. Close Citadel and open it again, then try again."
 	workerAutostartOKCopy   = "Citadel will start when you sign in."
-	workerAutostartFailCopy = "Citadel could not set itself to start at sign-in. Run \"citadel worker autostart enable\" in a terminal to see why."
-	workerStartOKCopy       = "The worker is running in the background. Stop it any time with Disconnect this PC or \"citadel worker stop\"."
-	workerStartFailCopy     = "The worker did not start. Run \"citadel work --background\" in a terminal to see why."
+	workerAutostartFailCopy = "Citadel couldn't set itself to start at sign-in. Try again."
+	workerStartOKCopy       = "Citadel is running in the background."
+	workerStartFailCopy     = "Citadel didn't start. Close it and open it again, then try again."
 
 	workerDoneCopy    = "This PC is available to AceTeam agents: co-browse on public websites only, unless you allow more."
 	workerPartialCopy = "Not every step finished. Check the steps below."
@@ -74,6 +74,7 @@ type setupWorkerDeps struct {
 	releaseNetwork  func() error
 	enableAutostart func() error
 	start           func(ctx context.Context) error
+	keepUpdated     func() localviewer.SetupStep
 }
 
 // startSetupWorker keeps this PC available. It refuses before any step unless
@@ -125,6 +126,10 @@ func startSetupWorker(d setupWorkerDeps) (localviewer.SetupActionResult, error) 
 		return res, nil
 	}
 
+	if d.keepUpdated != nil {
+		step := d.keepUpdated()
+		add(step.Name, step.Status, step.Message)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), workerStartTimeout)
 	defer cancel()
 	if err := d.start(ctx); err != nil {

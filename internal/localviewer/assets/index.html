@@ -72,6 +72,11 @@
     <button id="approve" class="primary">Approve</button>
     <button id="deny">Deny</button>
   </section>
+  <section id="reask" class="card" hidden>
+    <p>AI actions are denied on <strong id="reask-site"></strong><span id="reask-until"></span>.</p>
+    <p class="muted">The agent cannot ask again until this cooldown ends. You can let it ask again now.</p>
+    <button id="reask-ask" class="primary">Ask again</button>
+  </section>
   <div class="controls" id="controls">
     <button id="drive" class="primary"></button>
     <input id="address" type="text" spellcheck="false" autocomplete="off" aria-label="Address">
@@ -93,8 +98,9 @@
   <section class="card" id="node-perms" hidden>
     <h2>What AceTeam agents may do on this PC</h2>
     <p id="node-perms-posture" class="muted"></p>
-    <p><label><input type="checkbox" id="perm-files"> Allow agents to read, create and overwrite files in <code id="perm-workspace"></code></label>
-      <span class="muted">(the worker's default folder; a <code>--workspace</code> setting changes it)</span></p>
+    <p><label><input type="checkbox" id="perm-files"> Allow file tools to read, create, overwrite and upload files to web pages</label></p>
+    <p class="muted">Default workspace: <code id="perm-workspace"></code> (a worker's <code>--workspace</code> setting can change it).</p>
+    <p id="perm-read-folders" class="muted"></p>
     <p><label><input type="checkbox" id="perm-shell"> Allow agents to run commands</label>
       <span class="muted">(asks again before turning on; also needs a passcode set with <code>citadel passcode set</code>)</span></p>
     <p id="node-perms-message" role="status"></p>

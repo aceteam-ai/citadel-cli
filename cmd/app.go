@@ -6,10 +6,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
+	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/apps"
+	internalServices "github.com/aceteam-ai/citadel-cli/internal/services"
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 )
@@ -60,6 +63,9 @@ var appStartCmd = &cobra.Command{
 }
 
 var appUninstallKeepData bool
+var appHostNetwork bool
+var appCommandRunner = func() apps.CommandRunner { return apps.ExecRunner{} }
+var appNativeOllama = webUIUsesNativeOllama
 
 var appUninstallCmd = &cobra.Command{
 	Use:   "uninstall <name>",
@@ -79,6 +85,158 @@ func init() {
 
 	appUninstallCmd.Flags().BoolVar(&appUninstallKeepData, "keep-data", false,
 		"Preserve the app's data directory instead of deleting it")
+	appInstallCmd.Flags().BoolVar(&appHostNetwork, "host-network", false,
+		"Opt in to host networking for a native Linux Ollama web UI; it shares the host network namespace and can reach other loopback-only services (use citadel-managed Ollama to avoid this)")
+}
+
+// reconcileInstalledWebUI is best effort during node startup. An app migration
+// failure must not prevent the node from serving its other jobs.
+func reconcileInstalledWebUI(ctx context.Context) {
+	runner := appCommandRunner()
+	state, err := apps.LoadState()
+	if err != nil {
+		Log("web UI migration: could not load app state: %v", err)
+		return
+	}
+	if _, installed := state.Get("ollama-webui"); !installed {
+		return
+	}
+	if err := apps.RecoverPendingWebUI(ctx, runner, state); err != nil {
+		Log("web UI recovery: %v", err)
+		return
+	}
+	native := appNativeOllama()
+	if notice, err := apps.NativeWebUIStatusNotice(ctx, runner, state, native); err == nil && notice != "" {
+		Log("%s", notice)
+		if installed, _ := state.Get("ollama-webui"); !installed.HostNetwork {
+			return
+		}
+	}
+	if err := reconcileWebUIWithStatus(ctx, runner, state, native); err != nil {
+		Log("web UI migration: %v", err)
+		return
+	}
+}
+
+func webUIUsesNativeOllama() bool {
+	return webUIUsesNativeOllamaWith(
+		func() bool { return apps.ComposeOllamaAvailable(context.Background(), apps.ExecRunner{}) },
+		func() bool { return internalServices.IsNativeServiceServing("ollama") },
+	)
+}
+
+func webUIUsesNativeOllamaWith(composeAvailable, nativeServing func() bool) bool {
+	manifest, _, err := findAndReadManifest()
+	if err == nil && manifest != nil {
+		for _, service := range manifest.Services {
+			if service.Name == "ollama" {
+				return determineServiceType(service) == internalServices.ServiceTypeNative
+			}
+		}
+	}
+	if composeAvailable() {
+		return false
+	}
+	return nativeServing()
+}
+
+func requireNativeWebUIOptIn(native, opted, persisted bool) error {
+	if native && runtime.GOOS == "linux" && !opted && !persisted {
+		return fmt.Errorf("native Linux Ollama web UI requires explicit --host-network: it shares the host network namespace and can reach other loopback-only services; use citadel-managed Ollama instead")
+	}
+	return nil
+}
+
+func saveHostNetworkOptIn(state *apps.State, previous apps.InstalledApp) error {
+	updated := previous
+	updated.HostNetwork = true
+	state.Set(updated)
+	if err := state.Save(); err != nil {
+		state.Set(previous)
+		return fmt.Errorf("could not save web UI host-network choice: %w", err)
+	}
+	return nil
+}
+
+func reconcileWebUIWithStatus(ctx context.Context, runner apps.CommandRunner, state *apps.State, native bool) error {
+	err := apps.ReconcileOllamaWebUI(ctx, runner, state, native)
+	latest, loadErr := apps.LoadState()
+	if loadErr != nil {
+		return fmt.Errorf("could not reload web UI state: %w", loadErr)
+	}
+	installed, ok := latest.Get("ollama-webui")
+	if !ok {
+		return err
+	}
+	message := ""
+	if err != nil {
+		message = err.Error()
+	}
+	if installed.NetworkError != message {
+		installed.NetworkError = message
+		latest.Set(installed)
+		if saveErr := latest.Save(); saveErr != nil {
+			if err != nil {
+				return fmt.Errorf("%w; could not save web UI status: %v", err, saveErr)
+			}
+			return fmt.Errorf("could not save web UI status: %w", saveErr)
+		}
+	}
+	state.Set(installed)
+	return err
+}
+
+// installAppWithRecord persists the chosen port and network mode before a
+// host-network container starts. An interrupted run leaves an inspectable
+// pending record rather than an unrecorded host-network container.
+func installAppWithRecord(ctx context.Context, runner apps.CommandRunner, state *apps.State, manifest apps.AppManifest, hostPort int, dataDir string, hostNetwork bool) error {
+	name := manifest.Name
+	if name == "ollama-webui" && hostNetwork {
+		manifest = apps.PendingWebUIManifest()
+	}
+	pending := apps.InstalledApp{Name: name, Image: manifest.Image, HostPort: hostPort, HostNetwork: hostNetwork}
+	if hostNetwork {
+		state.Set(pending)
+		if err := state.Save(); err != nil {
+			state.Remove(name)
+			return fmt.Errorf("failed to save pending app state: %w", err)
+		}
+	}
+	containerID, err := apps.Install(ctx, runner, manifest, hostPort, dataDir)
+	if err != nil {
+		if hostNetwork {
+			// docker run may create the named container before returning an error.
+			// Keep the record whenever a container exists so recovery can inspect it.
+			output, inspectErr := runner.Run(ctx, "docker", "inspect", "--format", "{{.Id}}", apps.ContainerName(name))
+			absent := inspectErr != nil && (strings.Contains(strings.ToLower(output), "no such object") ||
+				strings.Contains(strings.ToLower(output), "no such container"))
+			if !absent {
+				return fmt.Errorf("failed to start container: %w; pending app state remains for recovery", err)
+			}
+			state.Remove(name)
+			if saveErr := state.Save(); saveErr != nil {
+				state.Set(pending)
+				return fmt.Errorf("failed to start container: %w; pending app state could not be removed: %v", err, saveErr)
+			}
+		}
+		return fmt.Errorf("failed to start container: %w", err)
+	}
+	pending.ContainerID = containerID
+	state.Set(pending)
+	if err := state.Save(); err != nil {
+		pending.ContainerID = ""
+		state.Set(pending)
+		if _, removeErr := runner.Run(ctx, "docker", "rm", "-f", apps.ContainerName(name)); removeErr != nil {
+			return fmt.Errorf("failed to save app state: %w; container removal failed: %v; pending record remains", err, removeErr)
+		}
+		state.Remove(name)
+		if cleanupErr := state.Save(); cleanupErr != nil {
+			state.Set(pending)
+			return fmt.Errorf("failed to save app state: %w; container removed but pending record remains: %v", err, cleanupErr)
+		}
+		return fmt.Errorf("failed to save app state: %w; container and pending record removed", err)
+	}
+	return nil
 }
 
 // runAppList shows the catalog with install status.
@@ -89,7 +247,7 @@ func runAppList(cmd *cobra.Command, args []string) error {
 	}
 
 	ctx := context.Background()
-	runner := apps.ExecRunner{}
+	runner := appCommandRunner()
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	defer w.Flush()
@@ -125,15 +283,28 @@ func runAppList(cmd *cobra.Command, args []string) error {
 
 // runAppInstall deploys an app.
 func runAppInstall(cmd *cobra.Command, args []string) error {
+	if override := resolveNodeDirOverride(); override != "" {
+		return fmt.Errorf("app install does not support --node-dir/CITADEL_NODE_DIR")
+	}
 	appName := args[0]
+	if appHostNetwork && appName != "ollama-webui" {
+		return fmt.Errorf("--host-network is only available for ollama-webui")
+	}
 
 	manifest, ok := apps.Lookup(appName)
 	if !ok {
 		return fmt.Errorf("unknown app: %s\nRun 'citadel app list' to see available apps", appName)
 	}
+	nativeWebUI := appName == "ollama-webui" && appNativeOllama()
+	if appName == "ollama-webui" {
+		manifest = apps.OllamaWebUIManifest(nativeWebUI)
+	}
+	if appHostNetwork && (!nativeWebUI || runtime.GOOS != "linux") {
+		return fmt.Errorf("--host-network requires native Ollama on Linux")
+	}
 
 	ctx := context.Background()
-	runner := apps.ExecRunner{}
+	runner := appCommandRunner()
 
 	// Check Docker availability.
 	if err := apps.DockerAvailable(ctx, runner); err != nil {
@@ -147,9 +318,34 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 	}
 
 	// Check if already installed.
-	if _, installed := state.Get(appName); installed {
+	if existing, installed := state.Get(appName); installed {
+		if appName == "ollama-webui" {
+			if existing.ContainerID == "" {
+				if err := apps.RecoverPendingWebUI(ctx, runner, state); err != nil {
+					return err
+				}
+				existing, _ = state.Get(appName)
+			}
+			previous := existing
+			if err := requireNativeWebUIOptIn(nativeWebUI, appHostNetwork, existing.HostNetwork); err != nil {
+				return err
+			}
+			if appHostNetwork {
+				if err := saveHostNetworkOptIn(state, previous); err != nil {
+					return err
+				}
+			}
+			if err := reconcileWebUIWithStatus(ctx, runner, state, nativeWebUI); err != nil {
+				return fmt.Errorf("could not reconcile web UI: %w", err)
+			}
+		}
 		status := apps.ContainerStatus(ctx, runner, appName)
 		if status == "running" {
+			if appHostNetwork {
+				if err := state.Save(); err != nil {
+					return err
+				}
+			}
 			fmt.Printf("App %s is already installed and running.\n", appName)
 			return nil
 		}
@@ -158,8 +354,21 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 		if err := apps.Start(ctx, runner, appName); err != nil {
 			return fmt.Errorf("failed to start app: %w", err)
 		}
+		if appName == "ollama-webui" {
+			if err := reconcileWebUIWithStatus(ctx, runner, state, nativeWebUI); err != nil {
+				return fmt.Errorf("could not reconcile web UI: %w", err)
+			}
+		}
+		if appHostNetwork {
+			if err := state.Save(); err != nil {
+				return err
+			}
+		}
 		fmt.Printf("Started %s.\n", appName)
 		return nil
+	}
+	if err := requireNativeWebUIOptIn(nativeWebUI, appHostNetwork, false); err != nil {
+		return err
 	}
 
 	// Allocate a host port.
@@ -217,23 +426,8 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to pull image %s: %w", manifest.Image, err)
 	}
 
-	// Start the container.
-	containerID, err := apps.Install(ctx, runner, manifest, hostPort, dataDir)
-	if err != nil {
-		return fmt.Errorf("failed to start container: %w", err)
-	}
-
-	// Record in state. On failure, clean up the orphaned container.
-	state.Set(apps.InstalledApp{
-		Name:        appName,
-		Image:       manifest.Image,
-		ContainerID: containerID,
-		HostPort:    hostPort,
-	})
-	if err := state.Save(); err != nil {
-		_ = apps.Stop(ctx, runner, appName)
-		_, _ = runner.Run(ctx, "docker", "rm", "-f", apps.ContainerName(appName))
-		return fmt.Errorf("failed to save state (container cleaned up): %w", err)
+	if err := installAppWithRecord(ctx, runner, state, manifest, hostPort, dataDir, appHostNetwork); err != nil {
+		return err
 	}
 
 	// Wait for health check.
@@ -269,7 +463,7 @@ func runAppStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	ctx := context.Background()
-	runner := apps.ExecRunner{}
+	runner := appCommandRunner()
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	defer w.Flush()
@@ -296,6 +490,11 @@ func runAppStatus(cmd *cobra.Command, args []string) error {
 
 		url := fmt.Sprintf("http://localhost:%d", installed.HostPort)
 		fmt.Fprintf(w, "%s\t%s\t%d\t%s\n", name, statusStr, installed.HostPort, url)
+	}
+	if _, installed := state.Get("ollama-webui"); installed {
+		if notice, err := apps.NativeWebUIStatusNotice(ctx, runner, state, appNativeOllama()); err == nil && notice != "" {
+			fmt.Fprintln(w, notice)
+		}
 	}
 
 	return nil
@@ -328,6 +527,9 @@ func runAppStop(cmd *cobra.Command, args []string) error {
 
 // runAppStart starts a previously stopped app.
 func runAppStart(cmd *cobra.Command, args []string) error {
+	if override := resolveNodeDirOverride(); override != "" {
+		return fmt.Errorf("app start does not support --node-dir/CITADEL_NODE_DIR")
+	}
 	appName := args[0]
 
 	state, err := apps.LoadState()
@@ -335,16 +537,34 @@ func runAppStart(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to load app state: %w", err)
 	}
 
-	if _, ok := state.Get(appName); !ok {
+	installed, ok := state.Get(appName)
+	if !ok {
 		return fmt.Errorf("app %s is not installed. Run 'citadel app install %s' first", appName, appName)
 	}
 
 	ctx := context.Background()
-	runner := apps.ExecRunner{}
+	runner := appCommandRunner()
+	nativeWebUI := appName == "ollama-webui" && appNativeOllama()
+	if err := requireNativeWebUIOptIn(nativeWebUI, false, installed.HostNetwork); err != nil {
+		return err
+	}
+	recovered := appName == "ollama-webui" && installed.ContainerID == ""
+	if recovered {
+		if err := apps.RecoverPendingWebUI(ctx, runner, state); err != nil {
+			return err
+		}
+	}
 
 	fmt.Printf("Starting %s...\n", appName)
-	if err := apps.Start(ctx, runner, appName); err != nil {
-		return fmt.Errorf("failed to start app: %w", err)
+	if !recovered || apps.ContainerStatus(ctx, runner, appName) != "running" {
+		if err := apps.Start(ctx, runner, appName); err != nil {
+			return fmt.Errorf("failed to start app: %w", err)
+		}
+	}
+	if appName == "ollama-webui" {
+		if err := reconcileWebUIWithStatus(ctx, runner, state, nativeWebUI); err != nil {
+			return fmt.Errorf("could not reconcile web UI: %w", err)
+		}
 	}
 
 	fmt.Printf("Started %s.\n", appName)
@@ -365,7 +585,7 @@ func runAppUninstall(cmd *cobra.Command, args []string) error {
 	}
 
 	ctx := context.Background()
-	runner := apps.ExecRunner{}
+	runner := appCommandRunner()
 
 	fmt.Printf("Uninstalling %s...\n", appName)
 	if err := apps.Uninstall(ctx, runner, appName); err != nil {

@@ -45,7 +45,7 @@ func TestRootPersistentPreRunWiresNetworkLogf(t *testing.T) {
 // Cobra runs only the CLOSEST PersistentPreRun in the chain, not all of them. A
 // subcommand that grows its own would stop inheriting the root's wiring and go
 // back to discarding diagnostics -- with no compile error and no test failure
-// anywhere else. The three declared-session entrypoints are intentionally local
+// anywhere else. The declared-session entrypoints are intentionally local
 // and must not run root's credential, CA or updater startup. Their exact named
 // hooks are checked separately, including legacy attach delegation. No other
 // hook, error hook, nested command or same-name replacement gets this exception.
@@ -77,7 +77,7 @@ func auditedDeclaredStartupHook(root, command *cobra.Command) bool {
 	}
 	want := declaredLocalOnly
 	switch command.Name() {
-	case "sessions", "session-host":
+	case "sessions", "session-host", "lanes":
 	case "attach":
 		want = declaredAttachPreRun
 	default:
@@ -96,6 +96,7 @@ func TestDeclaredStartupExceptionRejectsOtherHooks(t *testing.T) {
 	}{
 		{name: "sessions", hook: declaredLocalOnly, want: true},
 		{name: "session-host", hook: declaredLocalOnly, want: true},
+		{name: "lanes", hook: declaredLocalOnly, want: true},
 		{name: "attach", hook: declaredAttachPreRun, want: true},
 		{name: "other", hook: declaredLocalOnly},
 		{name: "sessions"},

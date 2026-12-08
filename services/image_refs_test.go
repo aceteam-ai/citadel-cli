@@ -105,6 +105,64 @@ func TestOwnSidecarImagesArePinnedByDigest(t *testing.T) {
 	}
 }
 
+// thirdPartyDigestPinnedComposeFiles lists the compose files whose upstream
+// engine image must be pinned by digest (citadel-cli#2202). Upstream tags such
+// as `server-cuda` float, and compose pulls only a missing image, so a node that
+// already holds an old build keeps it and cannot load a model family released
+// after that build. Each pin keeps a build tag for readability.
+var thirdPartyDigestPinnedComposeFiles = []string{
+	"compose/llamacpp.yml",
+	"compose/llamacpp.darwin.yml",
+}
+
+var llamaCppPinnedImageRef = regexp.MustCompile(`^ghcr\.io/ggml-org/llama\.cpp:server(-cuda)?-b[0-9]+@sha256:[0-9a-f]{64}$`)
+
+func TestThirdPartyEngineImagesArePinnedByDigest(t *testing.T) {
+	for _, path := range thirdPartyDigestPinnedComposeFiles {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Services map[string]struct {
+				Image string `yaml:"image"`
+			} `yaml:"services"`
+		}
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			t.Fatalf("%s: parse YAML: %v", path, err)
+		}
+		if len(doc.Services) == 0 {
+			t.Fatalf("%s: no services", path)
+		}
+		for name, svc := range doc.Services {
+			if !llamaCppPinnedImageRef.MatchString(svc.Image) {
+				t.Errorf("%s service %q image %q must be ghcr.io/ggml-org/llama.cpp:<server|server-cuda>-b<build>@sha256:<digest>", path, name, svc.Image)
+			}
+		}
+	}
+}
+
+// The CUDA and CPU files must name the same upstream build, so a bump cannot
+// leave one flavor behind a model family the other already supports.
+func TestLlamaCppImagesShareOneBuild(t *testing.T) {
+	build := regexp.MustCompile(`-b([0-9]+)@sha256:`)
+	var builds []string
+	for _, path := range thirdPartyDigestPinnedComposeFiles {
+		svcs := composeServices(t, path)
+		image, _ := svcs["llamacpp"]["image"].(string)
+		m := build.FindStringSubmatch(image)
+		if m == nil {
+			t.Fatalf("%s: no build tag in image %q", path, image)
+		}
+		builds = append(builds, m[1])
+	}
+	for _, b := range builds[1:] {
+		if b != builds[0] {
+			t.Errorf("llama.cpp compose files pin different builds: %v", builds)
+		}
+	}
+}
+
 // The NVR module includes third-party images outside #1396's scope, so apply
 // the own-sidecar contract only to its init service, not every module service.
 func TestNVRConfigInitImageIsPinnedAndCacheUsable(t *testing.T) {

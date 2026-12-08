@@ -38,7 +38,8 @@ func TestConfigPathsWriteTheWorkerPermissionsDir(t *testing.T) {
 
 	t.Run("queue consumer", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "node")
-		c, err := NewConfigConsumer(ConfigConsumerConfig{RedisURL: "redis://localhost:6379", ConfigDir: dir, PermissionsDir: dir})
+		workspace := filepath.Join(t.TempDir(), "workspace")
+		c, err := NewConfigConsumer(ConfigConsumerConfig{RedisURL: "redis://localhost:6379", ConfigDir: dir, PermissionsDir: dir, WorkspaceDir: workspace})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,18 +47,25 @@ func TestConfigPathsWriteTheWorkerPermissionsDir(t *testing.T) {
 		if c.configHandler.PermissionsDir != dir {
 			t.Fatalf("PermissionsDir = %q", c.configHandler.PermissionsDir)
 		}
+		if c.configHandler.WorkspaceDir != workspace {
+			t.Fatalf("WorkspaceDir = %q, want %q", c.configHandler.WorkspaceDir, workspace)
+		}
 		push(t, c.configHandler)
 		check(t, dir)
 	})
 	t.Run("pubsub subscriber", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "node")
-		s, err := NewConfigSubscriber(ConfigSubscriberConfig{RedisURL: "redis://localhost:6379", NodeID: "n", ConfigDir: dir, PermissionsDir: dir})
+		workspace := filepath.Join(t.TempDir(), "workspace")
+		s, err := NewConfigSubscriber(ConfigSubscriberConfig{RedisURL: "redis://localhost:6379", NodeID: "n", ConfigDir: dir, PermissionsDir: dir, WorkspaceDir: workspace})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer s.client.Close()
 		if s.configHandler.PermissionsDir != dir {
 			t.Fatalf("PermissionsDir = %q", s.configHandler.PermissionsDir)
+		}
+		if s.configHandler.WorkspaceDir != workspace {
+			t.Fatalf("WorkspaceDir = %q, want %q", s.configHandler.WorkspaceDir, workspace)
 		}
 		push(t, s.configHandler)
 		check(t, dir)

@@ -101,6 +101,33 @@ in insertion order. Producers must use cancellation and the future adapter
 must bound producer concurrency. The queue does not allocate sequence numbers,
 bind identities or offer durable delivery.
 
+## Synthetic process transport regression
+
+`TestHarnessProcessFixtureTransport` connects the existing stream reader/writer,
+supplied model catalog, turn reducer and one-slot event queue through real stdio
+pipes to **the Go test executable itself**. The child has an owned temporary
+working directory/home and an explicit minimal environment; a synthetic parent
+sentinel must not be inherited. It reads only embedded synthetic fixture data.
+No installed vendor binary, credential file, user login directory or model turn
+is involved. Its catalog/select messages are test control, not native RPC or
+initialization/launch configuration evidence.
+
+The child writes both catalog pages together and waits for explicit selection
+of the second visible model before sending the turn fixture. A stderr flood
+larger than pipe capacity precedes stdout, exercising the independent drain.
+The normal and 5 MiB unprojected-detail variants must produce the same exact
+golden events: tool failures and their exit state remain distinct from assistant
+text saying DONE, and the completion retains observed error/denial counts.
+All frames must arrive, in order, through the bounded queue. Stderr and raw
+command detail must not appear in projected events.
+
+Separate cases cover clean EOF before completion, an unterminated frame, and
+cancellation while the child awaits more input. EOF does not invent a turn
+completion. Cancellation must release both stream and queue readers, and the
+test waits for its own child to exit. Each case has a finite deadline and cleanup
+of only its owned process/pipes. This is process-pipe regression evidence, not
+native process-group/descendant lifetime, isolation or adapter acceptance.
+
 ## Remaining acceptance
 
 An unwired supplied-item/turn reducer is documented in
@@ -116,7 +143,7 @@ admission surface or admission-ledger entry.
 The remaining R1 work includes the Codex initialize/model-discovery adapter,
 versioned schema evidence, strict isolated launch and pinned configuration,
 trusted per-session/turn and approval correlation, reviewed content projections,
-native per-turn usage conversion and quota integration, the fake vendor server, the
+native per-turn usage conversion and quota integration, a protocol-complete fake vendor server, the
 local try command and separately authorized end-to-end/native acceptance. The
 registry's existing identity/isolation holds are unchanged. No supplied protocol
 field clears them. Source tests do not establish any of these runtime properties.

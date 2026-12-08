@@ -343,8 +343,8 @@ func stopServiceByCompose(composePath string, remove bool) error {
 	// prior exec.Command("docker", ...) on a docker node.
 	rt := catalog.SelectContainerRuntime()
 	cmd := rt.ComposeCommand(stopComposeArgs(composePath, remove)[1:]...)
-	// Inject CITADEL_WORKSPACE + host-port vars so compose files guarded with
-	// ${VAR:?...} (transcribe/meeting workspace mount, #525) interpolate.
+	// Inject CITADEL_WORKSPACE + host-port vars so compose files that bind-mount
+	// the workspace (transcribe's :? guard, meeting's :- default) interpolate.
 	cmd.Env = composeEnv()
 	output, err := cmd.CombinedOutput()
 	if err != nil {

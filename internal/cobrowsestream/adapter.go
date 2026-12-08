@@ -2,6 +2,7 @@ package cobrowsestream
 
 import (
 	"context"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
@@ -58,6 +59,11 @@ func (s managerSession) AttachTarget(id string) (int, bool) {
 func (s managerSession) MarkAttached(id string) bool     { return s.m.MarkAttached(id) }
 func (s managerSession) MarkDetached(id string) bool     { return s.m.MarkDetached(id) }
 func (s managerSession) ViewerHasControl(id string) bool { return s.m.ViewerHasControl(id) }
+
+// LastActionAt implements SessionActivity. The manager records when the agent
+// last ran an action on the session, so every wrapper (target, file attach and
+// plain) inherits the signal through embedded managerSession.
+func (s managerSession) LastActionAt(id string) (time.Time, bool) { return s.m.LastActionAt(id) }
 
 // Targets implements TargetSession.
 func (s targetManagerSession) Targets(id string) (TargetSnapshot, error) {

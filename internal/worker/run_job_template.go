@@ -249,12 +249,16 @@ func ValidateTemplateRunRequest(req TemplateRunRequest, nodeID string) (jobs.Tem
 	if err != nil {
 		return empty, err
 	}
-	// Bind Film inputs even if a manifest uses an alias for either the key or
+	// Bind media inputs even if a manifest uses an alias for either the key or
 	// the handler. Existing generic templates may omit expectations.
-	if req.TemplateKey == "video-compose" || runner.Handler == "video-compose" {
+	if req.TemplateKey == "video-compose" || runner.Handler == "video-compose" || req.TemplateKey == "storyboard-render" || runner.Handler == "storyboard-render" {
+		name := "video-compose"
+		if req.TemplateKey == "storyboard-render" || runner.Handler == "storyboard-render" {
+			name = "storyboard-render"
+		}
 		for _, file := range files {
 			if file.ExpectedSHA256 == "" || file.ExpectedBytes == nil {
-				return empty, fmt.Errorf("video-compose input %q requires expected_sha256 and expected_bytes", file.NodePath)
+				return empty, fmt.Errorf("%s input %q requires expected_sha256 and expected_bytes", name, file.NodePath)
 			}
 		}
 	}

@@ -1,0 +1,18 @@
+.F..s.                                                                   [100%]
+=================================== FAILURES ===================================
+___________________________________ test_bad ___________________________________
+
+    def test_bad():
+>       assert 1 + 1 == 3
+E       assert (1 + 1) == 3
+
+tests/test_a.py:7: AssertionError
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED tests/test_a.py::test_ok
+PASSED tests/test_a.py::test_param[1]
+PASSED tests/test_a.py::test_param[2]
+PASSED tests/test_a.py::TestK::test_m
+SKIPPED [1] tests/test_a.py:13: no
+FAILED tests/test_a.py::test_bad - assert (1 + 1) == 3
+1 failed, 4 passed, 1 skipped in 0.01s

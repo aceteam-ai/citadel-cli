@@ -10,16 +10,23 @@ import (
 )
 
 func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[string]any, queue, messageID string) error {
-	if kind == JobTypeFileFetch {
+	if kind == JobTypeFileFetch || kind == JobTypeObjectPull || jobprivacy.VNCInputField(kind) != "" {
 		return s.client.AckFileFetchJob(ctx, queue, messageID)
 	}
 	if kind == JobTypeLaneOperation {
 		return s.client.AckLaneOperationJob(ctx, queue, messageID)
 	}
-	// Only a stage_file entry (a user's file as base64) is disposable; every
-	// other COBROWSE_SESSION action keeps the plain ack below.
+	// A document page rides the entry as base64; remove it once terminal.
+	if kind == JobTypeDocumentParse {
+		return s.client.AckFileFetchJob(ctx, queue, messageID)
+	}
+	if kind == JobTypeSessionTranscriptRead {
+		return s.client.AckSessionTranscriptReadJob(ctx, queue, messageID)
+	}
+	// File content and typed text are disposable after terminal ack. Retries
+	// remain pending in the stream until the job reaches a terminal outcome.
 	if kind == JobTypeCobrowseSession {
-		if action, _ := payload["action"].(string); action == "stage_file" {
+		if action, _ := payload["action"].(string); action == "stage_file" || jobprivacy.CobrowseInputField(kind, payload) != "" {
 			return s.client.AckStagedFileJob(ctx, queue, messageID)
 		}
 	}
@@ -32,7 +39,7 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 func (job Job) MarshalJSON() ([]byte, error) {
 	type plain Job
 	safe := plain(job)
-	if job.Type == jobprivacy.FileFetch {
+	if jobprivacy.IsPrivatePayload(job.Type) {
 		safe.Payload, safe.RawPayload = nil, nil
 	} else if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
 		// The raw stream bytes carry the same fields, so drop them.
@@ -43,8 +50,8 @@ func (job Job) MarshalJSON() ([]byte, error) {
 }
 
 func (job Job) Format(state fmt.State, verb rune) {
-	if job.Type == jobprivacy.FileFetch {
-		_, _ = io.WriteString(state, "<FILE_FETCH job; payload omitted>")
+	if jobprivacy.IsPrivatePayload(job.Type) {
+		_, _ = io.WriteString(state, "<"+job.Type+" job; payload omitted>")
 		return
 	}
 	type plain Job

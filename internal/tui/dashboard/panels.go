@@ -218,6 +218,9 @@ type PeerInfo struct {
 	Online   bool   `json:"online"`
 	Latency  string `json:"latency,omitempty"`  // e.g., "12ms"
 	ConnType string `json:"connType,omitempty"` // "direct" or "relay"
+	// Protocol is the WireGuard session protocol ("wg-v1" or the hybrid
+	// post-quantum "wg-v1-ts-pqh-v1"); empty when unknown.
+	Protocol string `json:"protocol,omitempty"`
 }
 
 // Render renders the peer panel

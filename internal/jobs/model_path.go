@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// ErrModelNotAllowed refuses a model the engine's allowlist does not name
+// (internal/engine.ModelAllowed).
+var ErrModelNotAllowed = errors.New("refusing model job: model is not on the engine's allowlist")
+
 // ErrUnsafeModelPath is returned when a model job's payload names a path
 // component that is not a single plain name, or when the resulting path
 // does not stay inside the model cache. The message is fixed and never
