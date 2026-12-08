@@ -2218,7 +2218,7 @@ func (s *Service) ApproveCommit(ctx context.Context, id, commitID string) error 
 	// Dispatch alone does not prove it (covered, outside the viewport,
 	// swallowed by the page); decide before the W record is written so both
 	// records agree.
-	unseen := derr == nil && (a.Kind == "click" || (a.Kind == "key" && isEnter(a.Key))) && t.Href != "" &&
+	unseen := derr == nil && (a.Kind == "click" || (a.Kind == "key" && (isEnter(a.Key) || isSpace(a.Key)))) && t.Href != "" &&
 		!settled.Navigated && !(beforeTargetsOK && s.hasNewTarget(id, beforeTargets))
 	if unseen {
 		ev.Outcome = "unconfirmed"
