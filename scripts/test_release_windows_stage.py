@@ -31,6 +31,15 @@ SHA = draft.SHA
 SECRET = fixtures.SENTINEL_SECRET
 TOKEN = fixtures.SENTINEL_TOKEN
 JAR = b'synthetic jsign archive'
+GH_SENTINEL = 'ghp_SENTINELforgetoken'
+OPERATOR_ENVIRONMENT = {
+    'PATH': '/usr/bin', 'HOME': '/nonexistent-home', 'LANG': 'C', 'LC_ALL': 'C', 'TMPDIR': '/nonexistent-tmp',
+    'https_proxy': 'http://proxy.invalid:3128', 'NO_PROXY': 'localhost',
+    'JAVA_TOOL_OPTIONS': '-javaagent:/nonexistent.jar', '_JAVA_OPTIONS': '-Dx=1', 'JDK_JAVA_OPTIONS': '-Dy=2',
+    'GH_TOKEN': GH_SENTINEL, 'GITHUB_TOKEN': GH_SENTINEL, 'LD_PRELOAD': '/nonexistent.so',
+}
+FORBIDDEN_ENVIRONMENT = ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'GH_TOKEN', 'GITHUB_TOKEN',
+                         'LD_PRELOAD')
 REFUSALS = (release.Refused, release.windows.Refused)
 FUTURE_GOOD = fixtures.GOOD.replace('2027-06-01', '2099-01-01')
 
@@ -74,9 +83,10 @@ class WindowsFake(draft.NotaryFake):
             assert argv[argv.index('--storetype') + 1] == 'TRUSTEDSIGNING'
             assert argv[argv.index('--tsmode') + 1] == 'RFC3161'
             assert argv[argv.index('--alias') + 1] == 'acct/prof'
-            assert argv[argv.index('--keystore') + 1] == 'eus.codesigning.azure.net'
+            assert argv[argv.index('--keystore') + 1] == 'region.codesigning.azure.net'
             assert pathlib.Path(argv[argv.index('-jar') + 1]).read_bytes() == JAR
             assert not any(key.startswith('AZURE_') for key in env)
+            assert set(env) == (set(OPERATOR_ENVIRONMENT) - set(FORBIDDEN_ENVIRONMENT)) | {release.windows.TOKEN_ENV}
             target = pathlib.Path(argv[-1])
             target.write_bytes(sign_bytes(target.read_bytes()))
             self.scan()
@@ -84,14 +94,23 @@ class WindowsFake(draft.NotaryFake):
         if tool == 'osslsigncode':
             self.calls.append(('run', argv))
             assert env is not None and release.windows.TOKEN_ENV not in env
+            assert set(env) == set(OPERATOR_ENVIRONMENT) - set(FORBIDDEN_ENVIRONMENT)
             if argv[1] == 'verify':
                 path = pathlib.Path(argv[argv.index('-in') + 1])
                 with path.open('rb') as handle:
                     signed = release.windows.pe_certificate_table(handle, path.stat().st_size) is not None
                 if self.mode == 'bad-signature' or not signed:
                     raise release.Refused('release command failed: windows verification (exit 1)')
-                return 'Signature verification: ok\n' + (
-                    'Timestamp is not available\n' if self.mode == 'no-timestamp' else '')
+                text = fixtures.REAL_VERIFY
+                if self.mode == 'no-timestamp':
+                    text = text.replace('Timestamp Server Signature verification: ok', 'Timestamp is not available')
+                if self.mode == 'timestamp-failed':
+                    text = text.replace('Timestamp Server Signature verification: ok',
+                                        'Timestamp Server Signature verification: failed')
+                if self.mode == 'other-signer':
+                    text = text.replace('Serial : 33000EAD30CF6262C338E9EE440000000EAD30',
+                                        'Serial : 33000EAD30CF6262C338E9EE440000000EAD31', 1)
+                return text
             assert argv[1] == 'extract-signature'
             out = pathlib.Path(argv[argv.index('-out') + 1])
             out.write_bytes(b'\x30\x82' + bytes(40) if self.mode == 'no-countersignature'
@@ -99,7 +118,8 @@ class WindowsFake(draft.NotaryFake):
             return ''
         if tool == 'openssl':
             self.calls.append(('run', argv))
-            text = fixtures.CERT_TEXT
+            assert env is not None and release.windows.TOKEN_ENV not in env
+            text = fixtures.REAL_PKCS7
             if self.mode == 'wrong-signer':
                 text = text.replace('CN=AceTeam', 'CN=Someone Else')
             if self.mode == 'no-profile-eku':
@@ -141,7 +161,7 @@ class WindowsStageTests(unittest.TestCase):
         jar.write_bytes(JAR)
         roots = pathlib.Path(self.root) / 'roots.pem'
         roots.write_text('synthetic roots')
-        environ = {'PATH': '/usr/bin', release.windows.JAR_ENV: str(jar),
+        environ = {**OPERATOR_ENVIRONMENT, release.windows.JAR_ENV: str(jar),
                    release.windows.TRUST_ENV: str(roots), **credential.environ}
         return release.windows.prepare(
             fixtures.ENDPOINT, 'acct', 'prof', environ,
@@ -212,7 +232,7 @@ class WindowsStageTests(unittest.TestCase):
             row = record['windows'][name]['files'][name]
             self.assertEqual(row['signed_sha256'], hashlib.sha256(self.fake.bytes[name]).hexdigest())
             self.assertEqual(row['unsigned_sha256'], hashlib.sha256(original[name]).hexdigest())
-            self.assertEqual(row['signer_subject'], 'C=US, O=Example Org, CN=AceTeam')
+            self.assertEqual(row['signer_subject'], 'C=CA, ST=Ontario, L=Hamilton, O=AceTeam, CN=AceTeam')
             self.assertTrue(row['signature_verified'] and row['eku_verified'] and row['timestamped'])
         for name in release.windows_asset_names(TAG):
             if not name.endswith('.zip'):
@@ -424,7 +444,8 @@ class WindowsStageTests(unittest.TestCase):
         self.assertEqual(self.remote_writes(), [])
 
     def test_failed_verification_never_uploads(self):
-        for mode in ('bad-signature', 'no-timestamp', 'no-countersignature', 'wrong-signer', 'no-profile-eku'):
+        for mode in ('bad-signature', 'no-timestamp', 'timestamp-failed', 'no-countersignature',
+                     'wrong-signer', 'no-profile-eku', 'other-signer'):
             with self.subTest(mode=mode):
                 self.fake = WindowsFake(self.fake.root)
                 self.fake.scan_root = self.scratch
@@ -507,7 +528,7 @@ class WindowsStageTests(unittest.TestCase):
         with contextlib.redirect_stdout(self.stdout):
             self.sign_and_publish()
         self.assertGreater(self.fake.leak_scans, 5)
-        needles = (SECRET, TOKEN, 'SENTINEL')
+        needles = (SECRET, TOKEN, GH_SENTINEL, 'SENTINEL')
         surfaces = {
             'stdout': self.stdout.getvalue(),
             'stderr': self.stderr.getvalue(),

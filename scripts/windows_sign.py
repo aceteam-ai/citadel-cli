@@ -219,9 +219,17 @@ def request_token(credentials, transport=None):
     return token
 
 
+ENV_ALLOWED = ('PATH', 'HOME', 'LANG', 'TMPDIR', 'http_proxy', 'https_proxy', 'no_proxy',
+               'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY')
+
+
 def _child_environment(environ, token=None):
-    clean = {k: v for k, v in environ.items()
-             if not k.startswith(('AZURE_', 'CITADEL_AZURE', 'CITADEL_SIGNING'))}
+    """Allowlisted environment for jsign and the verifiers.
+
+    Nothing else is inherited, so JVM option variables, forge tokens and the
+    credential variables never reach a child. Only jsign receives the token.
+    """
+    clean = {k: v for k, v in environ.items() if k in ENV_ALLOWED or k.startswith('LC_')}
     if token is not None:
         clean[TOKEN_ENV] = token
     return clean
@@ -320,22 +328,74 @@ def pe_certificate_table(source, size):
     return offset, length
 
 
-def signer_from_certificates(text):
-    """Pick the profile leaf out of `openssl pkcs7 -print_certs -text` output."""
-    matches = []
+def _slash_rdns(value):
+    """osslsigncode name form: /C=US/O=Example/CN=Name."""
+    return re.findall(r'/([A-Za-z0-9.]+)=([^/]*)', value)
+
+
+def _comma_rdns(value):
+    """OpenSSL name form: C=US, O=Example, CN=Name."""
+    return re.findall(r'(?:^|, )([A-Za-z0-9.]+) ?= ?(.*?)(?=, [A-Za-z0-9.]+ ?=|$)', value.strip())
+
+
+def _serial(value):
+    return value.replace(':', '').strip().upper().lstrip('0')
+
+
+def check_verify_output(text):
+    """Judge `osslsigncode verify` output and return its Signer #0 certificate.
+
+    Exit status alone is not enough: 2.8 can print a failed timestamp check and
+    still report success. Whole-line matches are required for the lines the
+    real success output contains, and any line mentioning a failure refuses.
+    """
+    require(not re.search(r'failed', text, re.IGNORECASE) and 'Timestamp is not available' not in text,
+            'Authenticode verification failed')
+    for line in (r'Timestamp Server Signature verification: ok', r'Signature verification: ok',
+                 r'Number of verified signatures: 1', r'Succeeded'):
+        require(len(re.findall(f'^{line}[ \t\r]*$', text, re.MULTILINE)) == 1,
+                'Authenticode verification failed')
+    require(len(re.findall(r"^Signer's certificate:[ \t]*$", text, re.MULTILINE)) == 1,
+            'Authenticode verification names no single signer')
+    match = re.search(
+        r"^Signer's certificate:[ \t]*\n[ \t]*-+[ \t]*\n[ \t]*Signer #0:[ \t]*\n"
+        r"[ \t]*Subject:[ \t]*(\S[^\n]*)\n[ \t]*Issuer :[ \t]*(\S[^\n]*)\n"
+        r"[ \t]*Serial :[ \t]*([0-9A-Fa-f]+)[ \t]*$", text, re.MULTILINE)
+    require(match is not None, 'Authenticode verification names no single signer')
+    return {'subject': _slash_rdns(match.group(1)), 'issuer': _slash_rdns(match.group(2)),
+            'serial': _serial(match.group(3))}
+
+
+def signer_from_certificates(text, signer):
+    """Find the verified signer's certificate in `openssl pkcs7 -print_certs -text`.
+
+    `signer` is the Signer #0 certificate osslsigncode verified, by issuer and
+    serial. Only that certificate may satisfy the name and key usage rules, so
+    an extra attached certificate cannot stand in for the real signer.
+    """
+    require(signer['subject'] and signer['issuer'] and signer['serial'], 'signer certificate is unidentified')
+    found = []
     for block in re.split(r'^Certificate:[ \t]*$', text, flags=re.MULTILINE)[1:]:
+        issuer = re.search(r'^[ \t]+Issuer:[ \t]*(.*)$', block, re.MULTILINE)
         subject = re.search(r'^[ \t]+Subject:[ \t]*(.*)$', block, re.MULTILINE)
-        usage = re.search(r'^[ \t]+X509v3 Extended Key Usage:[^\n]*\n[ \t]*([^\n]*)', block, re.MULTILINE)
-        usages = {item.strip() for item in usage.group(1).split(',')} if usage else set()
-        if PROFILE_EKU in usages:
-            require(subject is not None, 'signing certificate has no subject')
-            matches.append((subject.group(1).strip(), usages))
-    require(len(matches) == 1, 'signature lacks exactly one certificate with the profile key usage')
-    subject, usages = matches[0]
-    require(any(item in usages for item in CODE_SIGNING_EKUS), 'signing certificate is not a code signing certificate')
-    names = re.findall(r'(?:^|,)[ \t]*CN[ \t]*=[ \t]*([^,]*?)[ \t]*(?=,|$)', subject)
-    require(names == [SIGNER_CN], 'signing certificate subject is not the expected signer')
-    require(re.fullmatch(r'[\x20-\x7e]{1,512}', subject), 'signing certificate subject is not plain text')
+        number = re.search(r'^[ \t]+Serial Number:[ \t]*([^\n]*)\n(?:[ \t]+([0-9a-fA-F:]+)[ \t]*\n)?',
+                           block, re.MULTILINE)
+        if not (issuer and subject and number):
+            continue
+        inline = re.search(r'\(0x([0-9a-fA-F]+)\)', number.group(1))
+        serial = _serial(inline.group(1) if inline else (number.group(2) or ''))
+        if serial == signer['serial'] and _comma_rdns(issuer.group(1)) == signer['issuer']:
+            found.append((block, subject.group(1).strip()))
+    require(len(found) == 1, 'the verified signer certificate is not exactly one attached certificate')
+    block, subject = found[0]
+    require(_comma_rdns(subject) == signer['subject'], 'verified signer subject differs between tools')
+    usage = re.search(r'^[ \t]+X509v3 Extended Key Usage:[^\n]*\n[ \t]*([^\n]*)', block, re.MULTILINE)
+    usages = {item.strip() for item in usage.group(1).split(',')} if usage else set()
+    require(PROFILE_EKU in usages, 'signer certificate lacks the profile key usage')
+    require(any(item in usages for item in CODE_SIGNING_EKUS), 'signer certificate is not a code signing certificate')
+    names = [value for key, value in _comma_rdns(subject) if key == 'CN']
+    require(names == [SIGNER_CN], 'signer certificate subject is not the expected signer')
+    require(re.fullmatch(r'[\x20-\x7e]{1,512}', subject), 'signer certificate subject is not plain text')
     return subject
 
 
@@ -407,8 +467,7 @@ class Signer:
              '-TSA-CAfile', self._trust, '-in', str(path)],
             env=plain_env, timeout=300,
         )
-        require('Signature verification: ok' in output and 'Timestamp is not available' not in output,
-                'Authenticode verification failed')
+        signer = check_verify_output(output)
         extracted = work / 'signature.der'
         if extracted.exists():
             extracted.unlink()
@@ -423,7 +482,7 @@ class Signer:
             env=plain_env, timeout=120,
         )
         extracted.unlink()
-        return signer_from_certificates(text)
+        return signer_from_certificates(text, signer)
 
     def _single(self, runner, path, work, jar, signing_env, plain_env):
         scratch = work / 'setup.exe'

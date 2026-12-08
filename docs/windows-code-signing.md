@@ -72,19 +72,56 @@ change and is not done here.
 After signing, each file must pass all of these:
 
 - `osslsigncode verify` with trust roots from `CITADEL_AUTHENTICODE_CA_FILE`
-  (used for both `-CAfile` and `-TSA-CAfile`) exits 0, prints
-  `Signature verification: ok` and does not print `Timestamp is not available`.
+  (used for both `-CAfile` and `-TSA-CAfile`) exits 0, and its output contains
+  each of these as a whole line, exactly once:
+  `Timestamp Server Signature verification: ok`,
+  `Signature verification: ok`, `Number of verified signatures: 1` and
+  `Succeeded`. Any line containing `failed`, or `Timestamp is not available`,
+  refuses. Exit status alone is not trusted: osslsigncode 2.8 can print a
+  failed timestamp check and still finish with success.
 - The extracted signature carries a timestamp or countersignature attribute.
-- `openssl pkcs7 -print_certs -text` shows exactly one certificate with the
-  certificate profile's enhanced key usage
-  (`1.3.6.1.4.1.311.97.29725282.143281162.512505229.659973010`) and a code
-  signing usage, and that certificate's subject has exactly one common name,
-  `AceTeam`.
+- The signer is the certificate osslsigncode verified (its `Signer's
+  certificate:` block, Signer #0, by subject, issuer and serial), and that exact
+  certificate, matched by serial and issuer in `openssl pkcs7 -print_certs
+  -text`, has the certificate profile's enhanced key usage, a code signing
+  usage and a subject with exactly one common name, `AceTeam`. An extra
+  certificate attached to the signature cannot satisfy these rules in the
+  signer's place.
 
 No certificate thumbprint is pinned: these certificates live about three days
-and rotate. Trust comes from the roots file you supply (the Microsoft identity
-verification and timestamping roots in PEM form), the profile key usage and the
-subject name.
+and rotate. Trust comes from the roots file you supply, the profile key usage and
+the subject name.
+
+The profile key usage and the signer name are constants in
+`scripts/windows_sign.py` (`PROFILE_EKU`, `SIGNER_CN`), not options. If the
+signing identity is ever redone and its key usage changes, update the constant in
+a reviewed pull request; the stage refuses every signature until it matches.
+
+## Trust roots
+
+`CITADEL_AUTHENTICODE_CA_FILE` needs one certificate, in PEM form: Microsoft
+Identity Verification Root Certificate Authority 2020. It anchors both the
+signing chain and the timestamp chain. Its SHA-256 fingerprint is:
+
+```
+53:67:F2:0C:7A:DE:0E:2B:CA:79:09:15:05:6D:08:6B:72:0C:33:C1:FA:2A:26:61:AC:F7:87:E3:29:2E:12:70
+```
+
+Fetch it from Microsoft's PKI repository and check the fingerprint before use:
+
+```bash
+curl -fsSLO 'https://www.microsoft.com/pkiops/certs/Microsoft%20Identity%20Verification%20Root%20Certificate%20Authority%202020.crt'
+openssl x509 -inform DER -in 'Microsoft Identity Verification Root Certificate Authority 2020.crt' -out roots.pem
+openssl x509 -in roots.pem -noout -fingerprint -sha256
+```
+
+The last command must print the fingerprint above. If the downloaded file is
+already PEM, drop `-inform DER`. Do not use the file if the fingerprint differs.
+
+`osslsigncode verify` also fetches certificate revocation lists over plain HTTP
+from `microsoft.com` (the distribution points named in the certificates), so
+the release machine must be able to reach that host. If it cannot, verification
+fails and the stage refuses.
 
 ## Receipt and the manifest-signing step
 
@@ -126,8 +163,12 @@ only the signer role on the certificate profile.
 
 The client secret and the token never appear on a command line, in output, in
 an error, in the receipt or on disk. The token reaches jsign through its
-environment using jsign's `env:` password form, and the child environment drops
-every `AZURE_*` and `CITADEL_AZURE*` variable. Failures print fixed text only.
+environment using jsign's `env:` password form. Every child process (jsign and
+the verifiers) gets an allowlisted environment: `PATH`, `HOME`, `TMPDIR`, `LANG`,
+`LC_*` and the standard proxy variables (`http_proxy`, `https_proxy`, `no_proxy`
+in both cases). Nothing else is inherited, so JVM option variables and forge
+tokens never reach them. Only jsign also receives the token. Failures print
+fixed text only.
 
 ## Tools
 
@@ -137,12 +178,27 @@ every `AZURE_*` and `CITADEL_AZURE*` variable. Failures print fixed text only.
 | Java 11+ | `java` on `PATH` |
 | `osslsigncode` 2.x | `PATH` |
 | `openssl` 3.x | `PATH` |
-| Trust roots | `CITADEL_AUTHENTICODE_CA_FILE`, absolute path to a PEM file |
+| Trust roots | `CITADEL_AUTHENTICODE_CA_FILE`, absolute path to a PEM file (see Trust roots) |
 
 The pinned jsign release and its download URL are constants in
 `scripts/windows_sign.py` (`JSIGN_VERSION`, `JSIGN_URL`, `JSIGN_SHA256`) and
 the error text names them. Moving to another release means reviewing it and
 changing all three together. The jar is not vendored.
+
+Before first use, confirm that the pinned hash is the maintainer's release, not
+just whatever Maven Central served. The release is signed with the maintainer's
+PGP key (fingerprint `B8CE4DE21080DCF903E16C40F513C419E4B9D0AC`):
+
+```bash
+curl -fsSLO https://repo1.maven.org/maven2/net/jsign/jsign/7.4/jsign-7.4.jar
+curl -fsSLO https://repo1.maven.org/maven2/net/jsign/jsign/7.4/jsign-7.4.jar.asc
+gpg --keyserver keyserver.ubuntu.com --recv-keys B8CE4DE21080DCF903E16C40F513C419E4B9D0AC
+gpg --verify jsign-7.4.jar.asc jsign-7.4.jar
+sha256sum jsign-7.4.jar
+```
+
+`gpg --verify` must report a good signature from that fingerprint, and the
+`sha256sum` output must equal `JSIGN_SHA256`.
 
 ## Failure and recovery
 

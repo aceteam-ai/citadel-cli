@@ -28,7 +28,7 @@ spec.loader.exec_module(windows)
 
 SENTINEL_SECRET = 'SENTINEL-client-secret~value.1234'
 SENTINEL_TOKEN = 'eyJSENTINELtoken.' + 'A' * 40
-ENDPOINT = 'https://eus.codesigning.azure.net'
+ENDPOINT = 'https://region.codesigning.azure.net'
 
 
 def pe(payload=b'', signed=False, bits64=True):
@@ -69,29 +69,12 @@ def windows_zip(members):
     return output.getvalue()
 
 
-CERT_TEXT = """subject=C=US, O=Example Org, CN=AceTeam
-issuer=CN=Example CA
-
-Certificate:
-    Data:
-        Version: 3 (0x2)
-        Issuer: CN=Example CA
-        Subject: C=US, O=Example Org, CN=AceTeam
-        X509v3 extensions:
-            X509v3 Extended Key Usage:
-                Code Signing, 1.3.6.1.4.1.311.97.29725282.143281162.512505229.659973010
-            X509v3 Subject Key Identifier:
-                AA:BB
-subject=CN=Example CA
-issuer=CN=Example Root
-
-Certificate:
-    Data:
-        Subject: CN=Example CA
-        X509v3 extensions:
-            X509v3 Basic Constraints: critical
-                CA:TRUE
-"""
+TESTDATA = pathlib.Path(__file__).with_name('testdata')
+# Real tool output from a live, timestamped signing run. Public certificate data
+# only; local file paths in the verify output were replaced by a placeholder.
+REAL_VERIFY = (TESTDATA / 'windows-osslsigncode-verify.txt').read_text()
+REAL_PKCS7 = (TESTDATA / 'windows-openssl-pkcs7.txt').read_text()
+REAL_SIGNATURE = (TESTDATA / 'windows-signature.der').read_bytes()
 
 
 class CredentialFile:
@@ -116,17 +99,17 @@ class OptionTests(unittest.TestCase):
     def test_valid_options(self):
         options = windows.valid_options(ENDPOINT + '/', 'acct-1', 'profile_2')
         self.assertEqual((options.host, options.account, options.profile),
-                         ('eus.codesigning.azure.net', 'acct-1', 'profile_2'))
+                         ('region.codesigning.azure.net', 'acct-1', 'profile_2'))
 
     def test_endpoint_shape_is_refused(self):
-        for endpoint in ('', 'http://eus.codesigning.azure.net', 'https://codesigning.azure.net',
-                         'https://eus.codesigning.azure.net:8443', 'https://eus.codesigning.azure.net/x',
-                         'https://eus.codesigning.azure.net?q=1', 'https://eus.codesigning.azure.net#f',
-                         'https://user@eus.codesigning.azure.net', 'https://u:p@eus.codesigning.azure.net',
-                         'https://eus.codesigning.azure.net.example.com',
-                         'https://evilcodesigning.azure.net', 'https://eus.codesigning.azure.net:99999',
-                         'https://-.codesigning.azure.net', 'eus.codesigning.azure.net', 'ftp://x',
-                         'https://eus.codesigning.azure.net\\@evil.example', 'x' * 300):
+        for endpoint in ('', 'http://region.codesigning.azure.net', 'https://codesigning.azure.net',
+                         'https://region.codesigning.azure.net:8443', 'https://region.codesigning.azure.net/x',
+                         'https://region.codesigning.azure.net?q=1', 'https://region.codesigning.azure.net#f',
+                         'https://user@region.codesigning.azure.net', 'https://u:p@region.codesigning.azure.net',
+                         'https://region.codesigning.azure.net.example.com',
+                         'https://evilcodesigning.azure.net', 'https://region.codesigning.azure.net:99999',
+                         'https://-.codesigning.azure.net', 'region.codesigning.azure.net', 'ftp://x',
+                         'https://region.codesigning.azure.net\\@evil.example', 'x' * 300):
             with self.subTest(endpoint=endpoint), self.assertRaises(windows.Refused):
                 windows.valid_options(endpoint, 'acct', 'prof')
 
@@ -262,11 +245,23 @@ class TokenTests(unittest.TestCase):
         handler = windows._NoRedirect()
         self.assertIsNone(handler.redirect_request(None, None, 302, 'Found', {}, 'https://evil.example'))
 
-    def test_child_environment_drops_credentials(self):
-        env = windows._child_environment({'PATH': '/bin', 'AZURE_CLIENT_SECRET': 'x', 'AZURE_X': 'y',
-                                          'CITADEL_AZURE_SIGNING_ENV': '/p', 'CITADEL_SIGNING_ACCESS_TOKEN': 'old',
-                                          'CITADEL_JSIGN_JAR': '/j'}, token='new')
-        self.assertEqual(env, {'PATH': '/bin', 'CITADEL_JSIGN_JAR': '/j', windows.TOKEN_ENV: 'new'})
+    def test_child_environment_is_an_allowlist(self):
+        operator = {
+            'PATH': '/bin', 'HOME': '/nonexistent-home', 'LANG': 'C', 'LC_ALL': 'C', 'LC_CTYPE': 'C',
+            'TMPDIR': '/t', 'http_proxy': 'a', 'https_proxy': 'b', 'no_proxy': 'c',
+            'HTTP_PROXY': 'a', 'HTTPS_PROXY': 'b', 'NO_PROXY': 'c',
+            'AZURE_CLIENT_SECRET': 'x', 'AZURE_X': 'y', 'CITADEL_AZURE_SIGNING_ENV': '/p',
+            'CITADEL_SIGNING_ACCESS_TOKEN': 'old', 'CITADEL_JSIGN_JAR': '/j',
+            'JAVA_TOOL_OPTIONS': '-javaagent:x', '_JAVA_OPTIONS': 'x', 'JDK_JAVA_OPTIONS': 'x',
+            'GH_TOKEN': 'g', 'GITHUB_TOKEN': 'g', 'SSH_AUTH_SOCK': '/s', 'LD_PRELOAD': '/x', 'CLASSPATH': '/c',
+        }
+        kept = {k for k in operator if k in windows.ENV_ALLOWED or k.startswith('LC_')}
+        self.assertEqual(set(windows._child_environment(operator)), kept)
+        self.assertEqual(set(windows._child_environment(operator, token='new')), kept | {windows.TOKEN_ENV})
+        self.assertEqual(windows._child_environment(operator, token='new')[windows.TOKEN_ENV], 'new')
+        for name in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'GH_TOKEN', 'GITHUB_TOKEN',
+                     'LD_PRELOAD', 'CLASSPATH', 'AZURE_CLIENT_SECRET', 'CITADEL_SIGNING_ACCESS_TOKEN'):
+            self.assertNotIn(name, windows._child_environment(operator))
 
 
 class JarAndToolTests(unittest.TestCase):
@@ -358,30 +353,134 @@ class PETests(unittest.TestCase):
                 self.table(value)
 
 
-class CertificateTextTests(unittest.TestCase):
-    def test_leaf_is_selected(self):
-        self.assertEqual(windows.signer_from_certificates(CERT_TEXT), 'C=US, O=Example Org, CN=AceTeam')
+def both(old, new):
+    """Apply one edit to the real verify output and the real certificate text."""
+    return REAL_VERIFY.replace(old, new), REAL_PKCS7.replace(old, new)
 
-    def test_exact_cn_and_single_leaf_are_enforced(self):
-        def swap(old, new):
-            return CERT_TEXT.replace(old, new)
+
+class VerifyOutputTests(unittest.TestCase):
+    def test_real_success_output_is_accepted(self):
+        signer = windows.check_verify_output(REAL_VERIFY)
+        self.assertEqual(signer['serial'], '33000EAD30CF6262C338E9EE440000000EAD30')
+        self.assertIn(('CN', 'AceTeam'), signer['subject'])
+        self.assertEqual(signer['issuer'][-1], ('CN', 'Microsoft ID Verified CS AOC CA 04'))
+
+    def test_failed_or_missing_lines_refuse(self):
+        v = REAL_VERIFY
+        timestamp_ok = 'Timestamp Server Signature verification: ok'
+        self.assertIn(timestamp_ok, v)
         cases = {
-            'substring': swap('Subject: C=US, O=Example Org, CN=AceTeam', 'Subject: C=US, CN=AceTeamX'),
-            'prefix': swap('Subject: C=US, O=Example Org, CN=AceTeam', 'Subject: C=US, CN=NotAceTeam'),
-            'cn in organization': swap('Subject: C=US, O=Example Org, CN=AceTeam',
-                                       'Subject: C=US, O=CN=AceTeam, CN=Other'),
-            'two cn': swap('Subject: C=US, O=Example Org, CN=AceTeam', 'Subject: CN=AceTeam, CN=Other'),
-            'other profile': swap('311.97.29725282', '311.97.99999999'),
-            'no code signing': swap('Code Signing, ', ''),
-            'no eku': swap('X509v3 Extended Key Usage:', 'X509v3 Key Usage:'),
-            'no certificates': 'subject=x\n',
-            'two profile leaves': CERT_TEXT + CERT_TEXT,
+            'timestamp failed': v.replace(timestamp_ok, 'Timestamp Server Signature verification: failed'),
+            'timestamp line missing': v.replace(timestamp_ok + '\n', ''),
+            'timestamp unavailable': v.replace(timestamp_ok, 'Timestamp is not available'),
+            'signature failed': v.replace('\nSignature verification: ok', '\nSignature verification: failed'),
+            'signature line missing': v.replace('\nSignature verification: ok\n', '\n'),
+            'succeeded missing': v.replace('\nSucceeded', ''),
+            'not whole line': v.replace(timestamp_ok, 'x ' + timestamp_ok),
+            'trailing text': v.replace('\nSucceeded', '\nSucceeded, with warnings'),
+            'crl failed': v.replace('Signature CRL verification: ok', 'Signature CRL verification: failed'),
+            'two signatures': v.replace('Number of verified signatures: 1', 'Number of verified signatures: 2'),
+            'repeated success line': v + '\nSignature verification: ok\n',
+            'second signer block': v + "\nSigner's certificate:\n",
+            'no signer block': v.replace("Signer's certificate:", 'Signer certificate:'),
+            'empty': '',
         }
         for name, text in cases.items():
+            self.assertNotEqual(text, v, name)
             with self.subTest(case=name), self.assertRaises(windows.Refused):
-                windows.signer_from_certificates(text)
-        spaced = CERT_TEXT.replace('CN=AceTeam\n        X509v3', 'CN = AceTeam\n        X509v3')
-        self.assertIn('CN = AceTeam', windows.signer_from_certificates(spaced))
+                windows.check_verify_output(text)
+
+    def test_timestamp_failure_cannot_hide_behind_a_later_success(self):
+        # osslsigncode 2.8 can print a failed timestamp check, then report success.
+        text = REAL_VERIFY.replace('Timestamp Server Signature verification: ok',
+                                   'Timestamp Server Signature verification: failed')
+        self.assertIn('\nSignature verification: ok\n', text)
+        self.assertTrue(text.rstrip().endswith('Succeeded'))
+        with self.assertRaisesRegex(windows.Refused, 'verification failed'):
+            windows.check_verify_output(text)
+
+    def test_trailing_whitespace_on_a_success_line_is_tolerated(self):
+        windows.check_verify_output(REAL_VERIFY.replace('\nSucceeded', '\nSucceeded \r'))
+
+
+class CertificateTextTests(unittest.TestCase):
+    def signer(self, verify=REAL_VERIFY):
+        return windows.check_verify_output(verify)
+
+    def test_real_certificate_text_selects_the_verified_signer(self):
+        self.assertEqual(windows.signer_from_certificates(REAL_PKCS7, self.signer()),
+                         'C=CA, ST=Ontario, L=Hamilton, O=AceTeam, CN=AceTeam')
+
+    def test_only_the_verified_signer_may_satisfy_the_rules(self):
+        # The bag also holds the issuing CAs. If the verified signer is one of
+        # them, the AceTeam leaf attached beside it must not stand in.
+        leaf_signer = (
+            'Signer #0:\n\t\tSubject: /C=CA/ST=Ontario/L=Hamilton/O=AceTeam/CN=AceTeam\n'
+            '\t\tIssuer : /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified CS AOC CA 04\n'
+            '\t\tSerial : 33000EAD30CF6262C338E9EE440000000EAD30')
+        self.assertIn(leaf_signer, REAL_VERIFY)
+        intermediate = REAL_VERIFY.replace(
+            leaf_signer,
+            'Signer #0:\n\t\tSubject: /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified CS AOC CA 04\n'
+            '\t\tIssuer : /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified Code Signing PCA 2021\n'
+            '\t\tSerial : 330000001631928D9202657B9A000000000016', 1)
+        with self.assertRaisesRegex(windows.Refused, 'profile key usage|expected signer'):
+            windows.signer_from_certificates(REAL_PKCS7, self.signer(intermediate))
+        # A different certificate entirely, with an AceTeam certificate still in the bag.
+        other = REAL_VERIFY.replace('Serial : 33000EAD30CF6262C338E9EE440000000EAD30',
+                                    'Serial : 33000EAD30CF6262C338E9EE440000000EAD31', 1)
+        self.assertNotEqual(other, REAL_VERIFY)
+        with self.assertRaisesRegex(windows.Refused, 'not exactly one'):
+            windows.signer_from_certificates(REAL_PKCS7, self.signer(other))
+        wrong_issuer = REAL_VERIFY.replace(
+            'CN=Microsoft ID Verified CS AOC CA 04\n\t\tSerial : 33000EAD',
+            'CN=Someone Else\n\t\tSerial : 33000EAD', 1)
+        self.assertNotEqual(wrong_issuer, REAL_VERIFY)
+        with self.assertRaisesRegex(windows.Refused, 'not exactly one'):
+            windows.signer_from_certificates(REAL_PKCS7, self.signer(wrong_issuer))
+        # An extra attached certificate that claims the AceTeam name does not
+        # change the answer while the verified signer is someone else.
+        first = REAL_PKCS7.index('Certificate:')
+        second = REAL_PKCS7.index('Certificate:', first + 1)
+        leaf = REAL_PKCS7[first:second]
+        decoy = leaf.replace('0e:ad:30:cf', '0e:ad:30:ce', 1)
+        self.assertNotEqual(decoy, leaf)
+        with self.assertRaisesRegex(windows.Refused, 'not exactly one'):
+            windows.signer_from_certificates(REAL_PKCS7 + decoy, self.signer(other))
+        # The same certificate attached twice is ambiguous.
+        with self.assertRaisesRegex(windows.Refused, 'not exactly one'):
+            windows.signer_from_certificates(REAL_PKCS7 + leaf, self.signer())
+
+    def test_subject_must_agree_between_tools(self):
+        verify = REAL_VERIFY.replace('/O=AceTeam/CN=AceTeam', '/O=Other/CN=AceTeam', 1)
+        self.assertNotEqual(verify, REAL_VERIFY)
+        with self.assertRaisesRegex(windows.Refused, 'differs between tools'):
+            windows.signer_from_certificates(REAL_PKCS7, self.signer(verify))
+
+    def test_name_and_key_usage_rules(self):
+        profile = windows.PROFILE_EKU
+        cases = {
+            'substring cn': both('CN=AceTeam', 'CN=AceTeamX'),
+            'prefix cn': both('CN=AceTeam', 'CN=NotAceTeam'),
+            'two cn': (REAL_VERIFY.replace('/CN=AceTeam', '/CN=Other/CN=AceTeam', 1),
+                       REAL_PKCS7.replace('CN=AceTeam', 'CN=Other, CN=AceTeam', 1)),
+            'profile oid changed': (REAL_VERIFY, REAL_PKCS7.replace('311.97.29725282', '311.97.99999999')),
+            'no profile oid': (REAL_VERIFY, REAL_PKCS7.replace(', ' + profile, '')),
+            'no code signing': (REAL_VERIFY, REAL_PKCS7.replace('Code Signing, ', '')),
+            'no eku extension': (REAL_VERIFY, REAL_PKCS7.replace('X509v3 Extended Key Usage:', 'X509v3 Key Usage:')),
+        }
+        for name, (verify, pkcs7) in cases.items():
+            self.assertTrue(verify != REAL_VERIFY or pkcs7 != REAL_PKCS7, name)
+            with self.subTest(case=name), self.assertRaises(windows.Refused):
+                windows.signer_from_certificates(pkcs7, self.signer(verify))
+
+    def test_serial_forms_and_empty_input(self):
+        self.assertEqual(windows._serial('00:AB:cd'), 'ABCD')
+        self.assertEqual(windows._serial('0001'), '1')
+        with self.assertRaises(windows.Refused):
+            windows.signer_from_certificates('subject=x\n', self.signer())
+        with self.assertRaises(windows.Refused):
+            windows.signer_from_certificates(REAL_PKCS7, {'subject': [], 'issuer': [], 'serial': ''})
 
     @unittest.skipUnless(shutil.which('openssl'), 'openssl is not installed')
     def test_parser_matches_real_openssl_output(self):
@@ -396,12 +495,16 @@ class CertificateTextTests(unittest.TestCase):
                     '-days', '3', '-config', 'req.cnf', '-extensions', 'v3')
             openssl('crl2pkcs7', '-nocrl', '-certfile', 'c.pem', '-outform', 'DER', '-out', 's.der')
             text = openssl('pkcs7', '-inform', 'DER', '-in', 's.der', '-print_certs', '-text', '-noout').stdout
-            self.assertIn('CN=AceTeam', windows.signer_from_certificates(text).replace(' ', ''))
+            serial = openssl('x509', '-in', 'c.pem', '-noout', '-serial').stdout.strip().split('=')[1]
+            signer = {'subject': [('O', 'Example'), ('CN', 'AceTeam')],
+                      'issuer': [('O', 'Example'), ('CN', 'AceTeam')], 'serial': windows._serial(serial)}
+            self.assertEqual(windows.signer_from_certificates(text, signer), 'O=Example, CN=AceTeam')
 
 
 class TimestampAndRepackTests(unittest.TestCase):
     def test_timestamp_attribute_detection(self):
         self.assertFalse(windows.has_timestamp(b'\x30\x82' + bytes(200)))
+        self.assertTrue(windows.has_timestamp(REAL_SIGNATURE))
         self.assertEqual(windows.TIMESTAMP_OIDS[0].hex(), '060a2b0601040182370303' + '01')
         for oid in windows.TIMESTAMP_OIDS:
             self.assertTrue(windows.has_timestamp(b'\x30' + oid + b'\x31'))
