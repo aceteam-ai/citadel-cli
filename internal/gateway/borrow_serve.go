@@ -86,6 +86,13 @@ type BorrowProvider struct {
 	Identity func() serviceborrow.ServiceIdentity
 	Capacity func() serviceborrow.Capacity
 	Ready    func() bool
+	// Embedding optionally advertises the embedding-specific dtype/dimension
+	// spec (aceteam-ai/citadel-cli#1270) alongside the advertisement, so a
+	// requester can confirm the vector space (MatchEmbedding) before borrowing.
+	// nil (or a nil result) omits the field: a dim/dtype-constrained requester
+	// then refuses the peer rather than mixing unconfirmed vectors. Injected
+	// like Identity for the same testability reason.
+	Embedding func() *serviceborrow.EmbeddingSpec
 }
 
 // BorrowServeConfig enables and configures the serving side. All I/O that the
@@ -236,6 +243,9 @@ func (s *Server) serveBorrowIdentity(w http.ResponseWriter, p *BorrowProvider) {
 	}
 	if p.Ready != nil {
 		adv.Ready = p.Ready()
+	}
+	if p.Embedding != nil {
+		adv.Embedding = p.Embedding()
 	}
 	body, err := json.Marshal(adv)
 	if err != nil {

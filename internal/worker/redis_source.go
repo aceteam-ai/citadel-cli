@@ -619,6 +619,11 @@ func (s *RedisSource) Client() *redisclient.Client {
 	return s.client
 }
 
+// ConsumerGroup returns the consumer group the source consumes as.
+func (s *RedisSource) ConsumerGroup() string {
+	return s.config.ConsumerGroup
+}
+
 // QueueNames returns the list of queues being consumed.
 func (s *RedisSource) QueueNames() []string {
 	return s.snapshotQueues()

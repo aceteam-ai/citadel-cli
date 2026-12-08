@@ -44,6 +44,9 @@ func (s Sizing) ProjectedBytes() (uint64, error) {
 	if !n.IsUint64() || n.Uint64() > s.RetentionSizeBytes {
 		return 0, errors.New("metrics retention budget insufficient")
 	}
+	// OtherVolumeBytes is deliberately counted in both the retention projection
+	// and the disk bound. The double count is conservative: it can only refuse
+	// an undersized budget, never understate it. Documented, not deduplicated.
 	bound := new(big.Int).SetUint64(s.RetentionSizeBytes)
 	bound.Add(bound, new(big.Int).SetUint64(s.OtherVolumeBytes))
 	bound.Add(bound, new(big.Int).SetUint64(s.ReserveFreeBytes))
@@ -130,7 +133,10 @@ func BuildCandidate(c Config) (Candidate, error) {
 		return Candidate{}, err
 	}
 	// Two bounded local log stores also consume disk. Measurements must include
-	// these and actual Grafana/configuration growth in OtherVolumeBytes.
+	// these and actual Grafana/configuration growth in OtherVolumeBytes. The
+	// 20 MiB floor assumes the compose logging driver "local" is honoured;
+	// rootless Podman does not support it, so that assumption must be
+	// re-verified before activation on a Podman host (see RequiredEvidence).
 	if c.Sizing.OtherVolumeBytes < 20<<20 {
 		return Candidate{}, errors.New("metrics log/storage overhead not budgeted")
 	}
@@ -157,6 +163,10 @@ func BuildCandidate(c Config) (Candidate, error) {
 		"GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION": "true", "GF_USERS_ALLOW_SIGN_UP": "false", "GF_USERS_ALLOW_ORG_CREATE": "false",
 		"GF_SNAPSHOTS_ENABLED": "false", "GF_SNAPSHOTS_EXTERNAL_ENABLED": "false", "GF_SNAPSHOTS_PUBLIC_MODE": "false", "GF_PUBLIC_DASHBOARDS_ENABLED": "false",
 		"GF_UNIFIED_ALERTING_ENABLED": "false", "GF_ANALYTICS_REPORTING_ENABLED": "false", "GF_ANALYTICS_CHECK_FOR_UPDATES": "false", "GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES": "false",
+		// With a read-only root and UID 10001, Grafana's default file logging
+		// to /var/log/grafana fails at startup. Log to stdout instead; confirm
+		// in the Phase A rehearsal.
+		"GF_LOG_MODE": "console",
 	}
 	data := compose{Name: "citadel-metrics-" + c.Instance, Services: map[string]service{"prometheus": prom, "grafana": graf}, Volumes: map[string]volume{}, Networks: map[string]struct {
 		Internal bool `json:"internal"`
@@ -175,6 +185,7 @@ func BuildCandidate(c Config) (Candidate, error) {
 		"operator-approved enforced storage capacity and non-root volume ownership",
 		"Phase A cardinality, CPU/memory, disk peak and cold restore measurements",
 		"reviewed read-only scrape/provisioning configuration with no secret-bearing labels",
+		"logging driver 'local' with its bounded file caps is Docker-specific; rootless Podman does not support it, so the 20 MiB log-floor assumption must be re-verified there before activation",
 		"S3 scoped scrape and current-org admin ingress after #11426 for native mode",
 		"explicit operator installation approval; this candidate is not deployable by the catalog",
 	}}, nil
