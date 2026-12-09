@@ -5,20 +5,67 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
 // ComposeGPUProbeTimeout bounds both commands together, including a hung driver.
 const ComposeGPUProbeTimeout = 3 * time.Second
 
-// NvidiaGPUCountForCompose returns a positive count, zero for proven absence,
-// or -1 for uncertainty. Unlike GetGPUCountSimple, probe failure is not absence.
-func NvidiaGPUCountForCompose() int {
+// nvidiaGPUCountCacheTTL bounds how long one probe answer is reused. The
+// heartbeat checks GPU flavor once per stopped ollama/llamacpp engine and the
+// swap's image preflight and pull run seconds apart; without this each site
+// spawns its own nvidia-smi and evidence that flips between them can make one
+// side judge a different image than the other.
+const nvidiaGPUCountCacheTTL = 30 * time.Second
+
+// nvidiaGPUCountProbe is the uncached observation, a seam so tests can count
+// probes without a real nvidia-smi.
+var nvidiaGPUCountProbe = func() int {
 	return composeGPUCount(context.Background(), func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, name, args...)
 		cmd.WaitDelay = 100 * time.Millisecond
 		return cmd.Output()
 	}, os.Stat, os.ReadFile)
+}
+
+// nvidiaGPUCountNow is the clock seam for the cache TTL, so a test can advance
+// time past nvidiaGPUCountCacheTTL without sleeping.
+var nvidiaGPUCountNow = time.Now
+
+var nvidiaGPUCountCache struct {
+	mu    sync.Mutex
+	at    time.Time
+	count int
+	valid bool
+}
+
+// NvidiaGPUCountForCompose returns a positive count, zero for proven absence,
+// or -1 for uncertainty. Unlike GetGPUCountSimple, probe failure is not absence.
+// One answer is reused for nvidiaGPUCountCacheTTL so a heartbeat does not spawn
+// nvidia-smi per engine and closely-spaced callers agree on the host flavor.
+func NvidiaGPUCountForCompose() int {
+	cache := &nvidiaGPUCountCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	now := nvidiaGPUCountNow()
+	if cache.valid && now.Sub(cache.at) < nvidiaGPUCountCacheTTL {
+		return cache.count
+	}
+	cache.count = nvidiaGPUCountProbe()
+	cache.at = nvidiaGPUCountNow()
+	cache.valid = true
+	return cache.count
+}
+
+// resetNvidiaGPUCountCacheForTest clears the memoized observation.
+func resetNvidiaGPUCountCacheForTest() {
+	cache := &nvidiaGPUCountCache
+	cache.mu.Lock()
+	cache.valid = false
+	cache.at = time.Time{}
+	cache.count = 0
+	cache.mu.Unlock()
 }
 
 func composeGPUCount(parent context.Context, run func(context.Context, string, ...string) ([]byte, error), stat func(string) (os.FileInfo, error), readFile func(string) ([]byte, error)) int {

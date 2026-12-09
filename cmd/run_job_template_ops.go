@@ -30,7 +30,6 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/aep"
 	"github.com/aceteam-ai/citadel-cli/internal/artifact"
-	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
@@ -134,9 +133,18 @@ type liveTemplateRunOps struct {
 	// receiptSigner signs attested builtin receipts. nil uses the convergent
 	// node identity, the same key the CSR path registers.
 	receiptSigner aep.Signer
-	// receiptNodeID returns the preferred receipt node_id (the fabric node id).
-	// nil reads the converged device configuration.
+	// receiptNodeID returns the serving node id this worker publishes (the
+	// published node name, or the enrolled node id on the HPC profile). nil falls
+	// back to the signer's key fingerprint in aep.ResolveNodeID.
 	receiptNodeID func() string
+}
+
+// receiptNodeIDValue returns the serving node id to sign into a receipt.
+func (o liveTemplateRunOps) receiptNodeIDValue() string {
+	if o.receiptNodeID != nil {
+		return o.receiptNodeID()
+	}
+	return ""
 }
 
 const (
@@ -308,7 +316,7 @@ func (o liveTemplateRunOps) Run(ctx context.Context, req worker.TemplateRunReque
 		res.Report = attested.Report
 		return res, nil
 	}
-	res.Receipt = signRunJobTemplateReceipt(req, outputDigests)
+	res.Receipt = signRunJobTemplateReceipt(req, outputDigests, o.receiptNodeIDValue())
 	return res, nil
 }
 
@@ -331,16 +339,10 @@ func (o liveTemplateRunOps) signAttestedReceipt(signer aep.Signer, req worker.Te
 	if err != nil {
 		return nil, nil, fmt.Errorf("hash receipt binding: %w", err)
 	}
-	fabricNodeID := ""
-	if o.receiptNodeID != nil {
-		fabricNodeID = o.receiptNodeID()
-	} else {
-		fabricNodeID = config.LoadDeviceCredsConverged().FabricNodeID
-	}
 	if signer == nil {
 		return nil, nil, jobs.ErrReceiptSigningUnavailable
 	}
-	nodeID, err := aep.ResolveNodeID(signer, fabricNodeID)
+	nodeID, err := aep.ResolveNodeID(signer, o.receiptNodeIDValue())
 	if err != nil {
 		return nil, nil, jobs.ErrReceiptSigningUnavailable
 	}
@@ -659,13 +661,21 @@ func validateTemplateOutputTree(outRoot *os.Root, outRels []string, maxFiles, ma
 // signRunJobTemplateReceipt builds the signed AEP v2 run_job_template receipt
 // when CITADEL_SIGN_AEP_RECEIPTS is truthy. Fail-open: any error yields no
 // receipt (the run still succeeds), mirroring signAppDeployReceipt.
-func signRunJobTemplateReceipt(req worker.TemplateRunRequest, outputDigests []string) map[string]any {
+//
+// servingNodeID is the node id this worker serves under, the same value its
+// heartbeat/usage records publish (citadel-cli#1645). The verifier compares the
+// receipt against that serving id, not the fabric node id. Empty falls back to
+// the signer's key fingerprint in aep.ResolveNodeID.
+func signRunJobTemplateReceipt(req worker.TemplateRunRequest, outputDigests []string, servingNodeID ...string) map[string]any {
 	if !update.IsTruthy(os.Getenv("CITADEL_SIGN_AEP_RECEIPTS")) {
 		return nil
 	}
+	node := ""
+	if len(servingNodeID) > 0 {
+		node = servingNodeID[0]
+	}
 	signer := nodeidentity.Convergent(network.GetNodeConfigDir())
-	fabricNodeID := config.LoadDeviceCredsConverged().FabricNodeID
-	nodeID, err := aep.ResolveNodeID(signer, fabricNodeID)
+	nodeID, err := aep.ResolveNodeID(signer, node)
 	if err != nil {
 		Log("template %q: AEP receipt not signed (node id unresolved): %v", req.TemplateKey, err)
 		return nil

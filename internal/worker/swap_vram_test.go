@@ -27,7 +27,7 @@ func TestRequiredVRAMBytes_FallsBackToTableWhenUnmeasured(t *testing.T) {
 	ctrl := newMockController()
 	m := newTestManager(ctrl)
 
-	estimate := m.requiredVRAM("bonsai")
+	estimate := m.requiredVRAM("bonsai", "Bonsai-27B")
 	if estimate == 0 {
 		t.Fatalf("expected a non-zero table estimate for bonsai")
 	}
@@ -65,7 +65,7 @@ func TestRequiredVRAMBytes_PrefersMeasuredOverTable(t *testing.T) {
 	ctrl := newMockController()
 	m := newTestManager(ctrl)
 
-	estimate := m.requiredVRAM("unlimited-ocr")
+	estimate := m.requiredVRAM("unlimited-ocr", "baidu/Unlimited-OCR")
 	measured := uint64(14) << 30 // ~14GB, well under the 20GB table budget
 
 	m.recordMeasuredVRAM("unlimited-ocr", "baidu/Unlimited-OCR", measured)
@@ -235,7 +235,7 @@ func TestSwap_OllamaNeverCachesMeasuredVRAM(t *testing.T) {
 
 	// The fit check for a later ollama swap-in must still fall back to the
 	// table, unaffected by the (never-recorded) reading.
-	estimate := m.requiredVRAM("ollama")
+	estimate := m.requiredVRAM("ollama", "llama3.1:8b")
 	if got := m.requiredVRAMBytes("ollama", "llama3.1:8b"); got != estimate {
 		t.Fatalf("requiredVRAMBytes = %d, want the table estimate %d", got, estimate)
 	}

@@ -359,7 +359,7 @@ func TestSetFileInputChooserFrameIDIsHonoured(t *testing.T) {
 	}
 	s, _ := m.sessionForAction(st.ID)
 	open := func() {
-		s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(9), "mode": "selectSingle", "frameId": "F2"})
+		s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(9), "mode": "selectSingle", "frameId": "F2"}, "")
 	}
 	// The main frame's URL does not pass for the child frame's chooser.
 	open()

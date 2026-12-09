@@ -21,6 +21,20 @@ const LaneOperation = "LANE_OPERATION"
 // LaneMessageKey is the LANE_OPERATION field holding that text.
 const LaneMessageKey = "message"
 
+// LaneTicketKey is the LANE_OPERATION verify field holding a local bind
+// ticket. It is a live bearer value for up to a minute, so it is dropped from
+// every retained copy, including a verify that was refused before consumption.
+const LaneTicketKey = "ticket"
+
+// SessionTranscriptRead reads a bound lane's harness conversation. Its payload
+// carries a page cursor, which names a position in that conversation, so it is
+// dropped from every retained copy. The answer itself never enters a retained
+// copy: handlers return it only as the job's terminal event.
+const SessionTranscriptRead = "SESSION_TRANSCRIPT_READ"
+
+// TranscriptCursorKey is the SESSION_TRANSCRIPT_READ field holding that cursor.
+const TranscriptCursorKey = "cursor"
+
 // A browser type action carries user-entered content, including credentials.
 // It is needed for execution only and must not survive in diagnostics.
 const CobrowseSession = "COBROWSE_SESSION"
@@ -53,6 +67,9 @@ func CobrowseInputField(kind string, payload map[string]any) string {
 // true the caller must also drop the raw stream bytes, which hold the same
 // fields. FILE_FETCH is handled separately: its whole payload is withheld.
 func Retained(kind string, payload map[string]any) (map[string]any, bool) {
+	if out, changed := withoutVNCInput(kind, payload); changed {
+		return out, true
+	}
 	if field := CobrowseInputField(kind, payload); field != "" {
 		if _, ok := payload[field]; ok {
 			out := make(map[string]any, len(payload))
@@ -65,10 +82,23 @@ func Retained(kind string, payload map[string]any) (map[string]any, bool) {
 		}
 	}
 	if kind == LaneOperation {
-		if _, ok := payload[LaneMessageKey]; ok {
+		_, hasMessage := payload[LaneMessageKey]
+		_, hasTicket := payload[LaneTicketKey]
+		if hasMessage || hasTicket {
 			out := make(map[string]any, len(payload))
 			for k, v := range WithoutPasscode(payload) {
-				if k != LaneMessageKey {
+				if k != LaneMessageKey && k != LaneTicketKey {
+					out[k] = v
+				}
+			}
+			return out, true
+		}
+	}
+	if kind == SessionTranscriptRead {
+		if _, hasCursor := payload[TranscriptCursorKey]; hasCursor {
+			out := make(map[string]any, len(payload))
+			for k, v := range WithoutPasscode(payload) {
+				if k != TranscriptCursorKey {
 					out[k] = v
 				}
 			}
@@ -95,6 +125,9 @@ func Payload(kind string, payload map[string]any) map[string]any {
 // Text removes a reflected delivery credential or node passcode while
 // preserving safe reasons.
 func Text(kind string, payload map[string]any, text string) string {
+	if safe, ok := vncRedactionText(kind, payload); ok {
+		return safe
+	}
 	if CobrowseInputField(kind, payload) != "" {
 		// An error may quote or encode user input, so literal replacement is
 		// insufficient. Retain no free-form text for an input action.
@@ -111,6 +144,14 @@ func Text(kind string, payload map[string]any, text string) string {
 	if kind == LaneOperation {
 		if message, ok := payload[LaneMessageKey].(string); ok && message != "" {
 			text = replaceAll(text, message)
+		}
+		if ticket, ok := payload[LaneTicketKey].(string); ok && ticket != "" {
+			text = replaceAll(text, ticket)
+		}
+	}
+	if kind == SessionTranscriptRead {
+		if cursor, ok := payload[TranscriptCursorKey].(string); ok && cursor != "" {
+			text = replaceAll(text, cursor)
 		}
 	}
 	return redactPasscode(payload, text)
@@ -184,6 +225,14 @@ func FailureData(kind string, payload map[string]any, err error, data map[string
 		message = Error(kind, payload, err).Error()
 	}
 	fields := map[string]any{"error": message}
+	if _, _, ok := vncInput(kind, payload); ok {
+		// Keep the runner's fixed terminal marker without accepting arbitrary
+		// handler data, which could echo the input in another field.
+		if terminal, ok := data["terminal_failure"].(bool); ok {
+			fields["terminal_failure"] = terminal
+		}
+		return fields
+	}
 	if CobrowseInputField(kind, payload) != "" {
 		// Keep the runner's fixed terminal marker without accepting arbitrary
 		// handler data, which could echo the input in another field.

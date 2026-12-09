@@ -11,7 +11,7 @@ import (
 
 // newAgentMux builds a mux with only the agent routes registered, for testing.
 func newAgentMux(p *AgentProviders) (*Server, *http.ServeMux) {
-	s := NewServer(ServerConfig{Port: 8080, Version: "test", Agent: p, PeerVerifier: testPeerVerifier}, NewCollector(CollectorConfig{NodeName: "n"}))
+	s := NewServer(ServerConfig{Port: 8080, Version: "test", Agent: p, SelfMeshIPs: agentSelfIPs, PeerVerifier: testPeerVerifier}, NewCollector(CollectorConfig{NodeName: "n"}))
 	mux := http.NewServeMux()
 	s.registerAgentRoutes(mux)
 	return s, mux
@@ -42,7 +42,7 @@ func newAgentControlMux(p *AgentProviders) (*Server, *http.ServeMux) {
 func vpnReq(method, target string) *http.Request {
 	r := httptest.NewRequest(method, target, nil)
 	r.RemoteAddr = "100.64.0.5:54321"
-	return r
+	return withLocalAddr(r, agentMeshIP+":8080")
 }
 
 func TestAgentWorkerStatusOverVPN(t *testing.T) {

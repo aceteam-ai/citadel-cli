@@ -46,7 +46,19 @@ const (
 	ReasonOfferMismatch     = "offer_mismatch"
 	ReasonLedgerFull        = "offer_ledger_full"
 	ReasonTmuxUnavailable   = "tmux_unavailable"
+	// ReasonHarnessSendUnsupported refuses a send to a harness that has no
+	// reviewed screen recognizer. Capture is unaffected.
+	ReasonHarnessSendUnsupported = "harness_send_unsupported"
+	// ReasonHarnessUnverified refuses a send whose bound process the node
+	// cannot positively identify as one harness kind.
+	ReasonHarnessUnverified = "harness_unverified"
 )
+
+// sendableHarnesses are the harness kinds whose screens ReadScreen has been
+// reviewed against. A kind joins this set only together with reviewed fixtures
+// in screen_test.go; until then a send to it refuses before anything is typed.
+// Qwen Code and opencode are deliberately absent (see docs/lane-binding.md).
+var sendableHarnesses = map[string]bool{"codex": true, "claude-code": true}
 
 // Server-side value patterns (aceteam utils/shell_dispatch.py), rechecked here.
 var (
@@ -54,6 +66,7 @@ var (
 	LanePattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 	OfferPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 	sessionIDExpr = regexp.MustCompile(`^\$[0-9]{1,12}$`)
+	panePIDExpr   = regexp.MustCompile(`^[1-9][0-9]{0,11}$`)
 	activityExpr  = regexp.MustCompile(`^[0-9]{1,12}$`)
 )
 
@@ -67,14 +80,106 @@ func (r *Refusal) Error() string { return "lane operation refused: " + r.Reason 
 type Service struct {
 	Exec   Exec
 	Ledger *Ledger
-	Now    func() time.Time
-	Settle time.Duration
-	Sleep  func(context.Context, time.Duration) error
+	// BoundProcess rechecks the node-attested tmux server and harness
+	// incarnation for capture and before every send mutation.
+	BoundProcess func(context.Context, string, BoundIdentity) bool
+	// IncumbentDead returns true only for a definitively ended prior harness.
+	IncumbentDead func(BoundIdentity) bool
+	// HarnessInTree verifies that a live harness process descends from the
+	// pane's process. Production uses the operating system process table.
+	HarnessInTree func(context.Context, int, string) bool
+	// HarnessKind names which supported harness the bound process is, read
+	// from the node's own process table and pinned installs, never from the
+	// job payload. It returns "" when the process cannot be positively
+	// identified, and a send then refuses. A nil hook identifies nothing.
+	HarnessKind func(context.Context, BoundIdentity) string
+	Now         func() time.Time
+	Settle      time.Duration
+	Sleep       func(context.Context, time.Duration) error
 	// Audit receives one line per send: lane, pane, offer and outcome only.
 	Audit func(format string, args ...any)
 	// sendMu serializes callers of this Service. A separate OS pane lock below
 	// also covers other worker processes sharing this user's tmux server.
 	sendMu sync.Mutex
+}
+
+// BindingProof is returned only after the node verifies the live pane and
+// finds the declared harness in its process tree.
+type BindingProof struct {
+	PanePID   string
+	SessionID string
+}
+
+// harnessExecutables is the one list of lane harnesses a binding can name and
+// the executable names each is pinned from on the worker's PATH. Qwen Code is
+// the registry entry "qwen" (internal/harnessregistry, binary "qwen"; the npm
+// package @qwen-code/qwen-code installs a node script). A harness is only
+// recognized as a process by the same pinned-inode check as the others, so
+// adding a name here never loosens an existing kind. TestHarnessKindsMatchRegistry
+// pins the Qwen and opencode names to the registry.
+//
+// opencode is the registry entry "opencode" (binary "opencode"). A release
+// installs it in one of two shapes, and both already pin correctly: the native
+// executable itself (a curl or Homebrew install, or the npm package after its
+// postinstall hard-links the native binary into place), or a node launcher
+// script that spawns the native binary (the opencode-ai 1.x bin/opencode and
+// the 2.x opencode.cjs). The second shape is the pinned node binary running
+// that exact script, the existing interpreter rule. The native child of a
+// launcher is never the identified process.
+var harnessExecutables = map[string][]string{
+	"codex":       {"codex"},
+	"claude-code": {"claude", "claude-code"},
+	"qwen":        {"qwen"},
+	"opencode":    {"opencode"},
+}
+
+// supportedHarness reports whether a binding may name this harness.
+func supportedHarness(harness string) bool {
+	_, ok := harnessExecutables[harness]
+	return ok
+}
+
+type BoundIdentity struct {
+	TmuxServerPID string
+	HarnessPID    string
+	HarnessStart  string
+}
+
+// VerifyBinding derives the durable pane identity from tmux. The caller may
+// choose a pane id but cannot supply the PID or session identity stored by the
+// server. A second tmux read fences pane replacement during the process scan.
+func (s *Service) VerifyBinding(ctx context.Context, paneID, harness string) (BindingProof, error) {
+	if !supportedHarness(harness) {
+		return BindingProof{}, &Refusal{Reason: "invalid_harness"}
+	}
+	p, err := s.resolvePane(ctx, paneID)
+	if err != nil {
+		return BindingProof{}, err
+	}
+	raw, err := s.Exec(ctx, nil, "display-message", "-p", "-t", p.id, "#{pane_pid}")
+	if err != nil {
+		return BindingProof{}, &Refusal{Reason: ReasonPaneNotFound}
+	}
+	pidText := strings.TrimSuffix(string(raw), "\n")
+	if !panePIDExpr.MatchString(pidText) || p.dead {
+		return BindingProof{}, &Refusal{Reason: ReasonPaneNotFound}
+	}
+	pid, err := strconv.Atoi(pidText)
+	if err != nil {
+		return BindingProof{}, &Refusal{Reason: ReasonPaneNotFound}
+	}
+	checker := s.HarnessInTree
+	if checker == nil {
+		return BindingProof{}, &Refusal{Reason: "harness_mismatch"}
+	}
+	if !checker(ctx, pid, harness) {
+		return BindingProof{}, &Refusal{Reason: "harness_mismatch"}
+	}
+	again, err := s.resolvePane(ctx, paneID)
+	if err != nil || again.session != p.session || !s.matchesBinding(ctx, again, pidText, p.session) {
+		return BindingProof{}, &Refusal{Reason: "binding_mismatch"}
+	}
+	return BindingProof{PanePID: pidText, SessionID: p.session}, nil
 }
 
 func (s *Service) now() time.Time {
@@ -113,6 +218,34 @@ type pane struct {
 	inputOff bool
 	synced   bool
 	managed  bool
+}
+
+// matchesBinding checks the process and session recorded when the pane was
+// bound. A pane id alone is reusable after a tmux restart.
+func (s *Service) matchesBinding(ctx context.Context, p pane, pid, session string, identity ...BoundIdentity) bool {
+	if !ValidPaneBinding(pid, session) || p.session != session {
+		return false
+	}
+	raw, err := s.Exec(ctx, nil, "display-message", "-p", "-t", p.id, "#{pane_pid}")
+	if err != nil || strings.TrimSuffix(string(raw), "\n") != pid {
+		return false
+	}
+	if len(identity) == 0 {
+		return true
+	}
+	return len(identity) == 1 && s.BoundProcess != nil && s.BoundProcess(ctx, pid, identity[0])
+}
+
+func (s *Service) matchesBound(ctx context.Context, p pane, pid, session string, identity *BoundIdentity) bool {
+	if identity == nil {
+		return s.matchesBinding(ctx, p, pid, session)
+	}
+	return s.matchesBinding(ctx, p, pid, session, *identity)
+}
+
+// ValidPaneBinding checks the canonical tmux fields supplied by the server.
+func ValidPaneBinding(pid, session string) bool {
+	return panePIDExpr.MatchString(pid) && sessionIDExpr.MatchString(session)
 }
 
 const paneFormat = "#{pane_id}|#{session_id}|#{pane_dead}|#{pane_in_mode}|#{pane_input_off}|#{pane_synchronized}|#{?#{@citadel_managed},1,0}"
@@ -217,6 +350,44 @@ func (r CaptureResult) Map() map[string]any {
 // a cut can only drop text, never expose part of a credential. extra holds
 // literal values that must also never leave the node (the job's passcode).
 func (s *Service) Capture(ctx context.Context, paneID string, maxBytes int, extra ...string) (CaptureResult, error) {
+	return s.capture(ctx, paneID, maxBytes, "", "", nil, extra...)
+}
+
+// CaptureBound refuses a pane whose live process or session differs from the
+// binding carried by the server's lane operation job.
+func (s *Service) CaptureBound(ctx context.Context, paneID string, maxBytes int, panePID, sessionID string, extra ...string) (CaptureResult, error) {
+	if !ValidPaneBinding(panePID, sessionID) {
+		return CaptureResult{}, &Refusal{Reason: "binding_mismatch"}
+	}
+	return s.capture(ctx, paneID, maxBytes, panePID, sessionID, nil, extra...)
+}
+
+func (s *Service) CaptureAttested(ctx context.Context, paneID string, maxBytes int, panePID, sessionID string, identity BoundIdentity, extra ...string) (CaptureResult, error) {
+	if !ValidPaneBinding(panePID, sessionID) {
+		return CaptureResult{}, &Refusal{Reason: "binding_mismatch"}
+	}
+	return s.capture(ctx, paneID, maxBytes, panePID, sessionID, &identity, extra...)
+}
+
+// VerifyBound refuses unless the pane named by a lane job still carries the
+// recorded tmux session, pane process, tmux server and harness incarnation. It
+// reads nothing from the pane. Callers recheck it after any read they gate, so
+// a binding that changed mid-call discards the result.
+func (s *Service) VerifyBound(ctx context.Context, paneID, panePID, sessionID string, identity BoundIdentity) error {
+	if !ValidPaneBinding(panePID, sessionID) {
+		return &Refusal{Reason: "binding_mismatch"}
+	}
+	p, err := s.resolvePane(ctx, paneID)
+	if err != nil {
+		return err
+	}
+	if !s.matchesBound(ctx, p, panePID, sessionID, &identity) {
+		return &Refusal{Reason: "binding_mismatch"}
+	}
+	return nil
+}
+
+func (s *Service) capture(ctx context.Context, paneID string, maxBytes int, panePID, sessionID string, identity *BoundIdentity, extra ...string) (CaptureResult, error) {
 	if maxBytes <= 0 || maxBytes > MaxCaptureBytes {
 		return CaptureResult{}, &Refusal{Reason: "invalid_bound"}
 	}
@@ -224,9 +395,17 @@ func (s *Service) Capture(ctx context.Context, paneID string, maxBytes int, extr
 	if err != nil {
 		return CaptureResult{}, err
 	}
+	if panePID != "" || sessionID != "" {
+		if !s.matchesBound(ctx, p, panePID, sessionID, identity) {
+			return CaptureResult{}, &Refusal{Reason: "binding_mismatch"}
+		}
+	}
 	text, err := s.captureText(ctx, p)
 	if err != nil {
 		return CaptureResult{}, err
+	}
+	if identity != nil && !s.matchesBound(ctx, p, panePID, sessionID, identity) {
+		return CaptureResult{}, &Refusal{Reason: "binding_mismatch"}
 	}
 	capturedAt := s.now().UTC().Format(time.RFC3339)
 	text = trimScreen(text)
@@ -309,7 +488,8 @@ func Scrub(text string, extra ...string) string {
 
 // SendRequest is one send. Message is literal text, already validated.
 type SendRequest struct {
-	Lane, LeaseID, NodeID, Pane, OfferID, Message string
+	Lane, LeaseID, NodeID, Pane, PanePID, SessionID, OfferID, Message string
+	Identity                                                          *BoundIdentity
 }
 
 // SendResult is the send wire result (aceteam PR #13047).
@@ -333,7 +513,12 @@ func (r SendResult) Map(offerID string) map[string]any {
 // Fingerprint binds an offer to its exact destination and message bytes.
 func Fingerprint(req SendRequest) string {
 	digest := sha256.Sum256([]byte(req.Message))
-	raw, _ := json.Marshal([]string{req.OfferID, req.Lane, req.LeaseID, req.NodeID, req.Pane, hex.EncodeToString(digest[:])})
+	identity := BoundIdentity{}
+	if req.Identity != nil {
+		identity = *req.Identity
+	}
+	raw, _ := json.Marshal([]string{req.OfferID, req.Lane, req.LeaseID, req.NodeID, req.Pane, req.PanePID, req.SessionID,
+		identity.TmuxServerPID, identity.HarnessPID, identity.HarnessStart, hex.EncodeToString(digest[:])})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -398,6 +583,28 @@ func replay(entry Entry, fp string) SendResult {
 	return SendResult{Status: status, Reason: entry.Reason, Replayed: true}
 }
 
+// sendRefusal returns the refusal reason for a send whose bound harness is
+// unknown or has no reviewed screen recognizer, or "". The kind comes from
+// the node's own process check on the attested identity, never from the
+// caller's payload.
+func (s *Service) sendRefusal(ctx context.Context, identity *BoundIdentity) string {
+	var bound BoundIdentity
+	if identity != nil {
+		bound = *identity
+	}
+	kind := ""
+	if s.HarnessKind != nil {
+		kind = s.HarnessKind(ctx, bound)
+	}
+	switch {
+	case kind == "":
+		return ReasonHarnessUnverified
+	case !sendableHarnesses[kind]:
+		return ReasonHarnessSendUnsupported
+	}
+	return ""
+}
+
 func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResult {
 	unknown := SendResult{Status: StatusUnknown}
 	if s.Ledger == nil {
@@ -424,6 +631,18 @@ func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResu
 	if err != nil {
 		return reject(refusalReason(err))
 	}
+	if req.PanePID != "" || req.SessionID != "" {
+		if !s.matchesBound(ctx, p, req.PanePID, req.SessionID, req.Identity) {
+			return reject("binding_mismatch")
+		}
+	}
+	// After the read-only pane and identity checks, so a dead or restarted
+	// harness is still a recorded binding_mismatch, and before preflight, the
+	// ledger Reserve and any buffer load: an unsupported harness is refused
+	// without leaving a record, so lifting the refusal later can send the offer.
+	if reason := s.sendRefusal(ctx, req.Identity); reason != "" {
+		return SendResult{Status: StatusRejected, Reason: reason}
+	}
 	start := s.now()
 	if reason := s.preflight(ctx, p, req.Message, start.Add(-HumanActivityWindow), true); reason != "" {
 		return reject(reason)
@@ -437,7 +656,7 @@ func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResu
 	case existed:
 		return replay(prior, fp)
 	}
-	outcome := s.submit(ctx, p, req.Message, start)
+	outcome := s.submit(ctx, p, req.Message, start, req.PanePID, req.SessionID, req.Identity)
 	if err := s.Ledger.Settle(req.OfferID, fp, outcome.Status, outcome.Reason, s.now()); err != nil {
 		// The pending record stays, and it already reads as unknown.
 		if outcome.Status == StatusSubmitted {
@@ -485,7 +704,7 @@ func (s *Service) preflight(ctx context.Context, p pane, message string, since t
 	return ""
 }
 
-func (s *Service) submit(ctx context.Context, p pane, message string, start time.Time) SendResult {
+func (s *Service) submit(ctx context.Context, p pane, message string, start time.Time, panePID, sessionID string, identity *BoundIdentity) SendResult {
 	unknown := SendResult{Status: StatusUnknown}
 	buffer, err := bufferName()
 	if err != nil {
@@ -495,6 +714,19 @@ func (s *Service) submit(ctx context.Context, p pane, message string, start time
 		// Nothing reached the pane; only the server's buffer may hold it.
 		_, _ = s.Exec(context.WithoutCancel(ctx), nil, "delete-buffer", "-b", buffer)
 		return SendResult{Status: StatusRejected, Reason: ReasonTmuxUnavailable}
+	}
+	if panePID != "" || sessionID != "" {
+		current, err := s.resolvePane(ctx, p.id)
+		if err != nil || current.session != p.session || !s.matchesBound(ctx, current, panePID, sessionID, identity) {
+			_, _ = s.Exec(context.WithoutCancel(ctx), nil, "delete-buffer", "-b", buffer)
+			return SendResult{Status: StatusRejected, Reason: "binding_mismatch"}
+		}
+	}
+	// The process kind is read again right before the paste: an exec keeps the
+	// pid and start time, so the identity recheck alone would not notice it.
+	if reason := s.sendRefusal(ctx, identity); reason != "" {
+		_, _ = s.Exec(context.WithoutCancel(ctx), nil, "delete-buffer", "-b", buffer)
+		return SendResult{Status: StatusRejected, Reason: reason}
 	}
 	// -p wraps the text in bracketed-paste markers when the harness asked for
 	// them, and -r keeps LF as LF, so a newline inside the message is text,
@@ -510,10 +742,21 @@ func (s *Service) submit(ctx context.Context, p pane, message string, start time
 	if err != nil || again.session != p.session {
 		return unknown
 	}
+	if panePID != "" || sessionID != "" {
+		if !s.matchesBound(ctx, again, panePID, sessionID, identity) {
+			return unknown
+		}
+	}
 	// Any key press since this send began means a human is in the box with
 	// the pasted text: never press Enter on their behalf.
 	if reason := s.preflight(ctx, again, message, start, false); reason != "" {
 		return unknown
+	}
+	if panePID != "" || sessionID != "" {
+		current, err := s.resolvePane(ctx, p.id)
+		if err != nil || current.session != p.session || !s.matchesBound(ctx, current, panePID, sessionID, identity) {
+			return unknown
+		}
 	}
 	if _, err := s.Exec(ctx, nil, "send-keys", "-t", p.id, "Enter"); err != nil {
 		return unknown

@@ -277,8 +277,11 @@ type CobrowseSessionManager struct {
 	// follows registryDirResolver; other managers keep a sibling of baseDir.
 	useResolver bool
 	// egressSweepStop ends the running unguarded-session sweep
-	// (startEgressSweep); nil when none runs. Guarded by mu.
+	// (startEgressSweep); nil when none runs. egressSweepDone closes when that
+	// goroutine has actually returned, so stopEgressSweep can join it before a
+	// caller restores state or exits. Both guarded by mu.
 	egressSweepStop chan struct{}
+	egressSweepDone chan struct{}
 }
 
 // SessionProfile is an encrypted, PIN-unlocked persistent profile bound to one
@@ -338,6 +341,9 @@ type cobrowseSession struct {
 	// lastURL is the last page URL a probe read; status falls back to it when
 	// the DevTools endpoint is slow (citadel-cli#1663).
 	lastURL string
+	// lastActionAt is when the agent last ran an action on this session,
+	// guarded by mu (citadel-cli#1631). Human-viewer paths never set it.
+	lastActionAt time.Time
 	// firstLoadPending marks a start URL whose navigation had not committed
 	// when StartSession returned; pendingOrigin is its origin only.
 	firstLoadPending bool
@@ -366,10 +372,16 @@ type cobrowseSession struct {
 	// attachMu serializes the human's viewer attaches (check, dispatch, clear).
 	attachMu sync.Mutex
 	// chooser is the pending file chooser, guarded by mu; watchStop ends the
-	// chooser watcher (closed once through watchOnce).
-	chooser   *FileChooserPending
-	watchStop chan struct{}
-	watchOnce sync.Once
+	// chooser watcher (closed once through watchOnce). chooserGen is the
+	// session-wide chooser generation: each recorded chooser gets the next
+	// value as its chooser id (citadel-cli#1738 S3). watchTarget is the page
+	// the tracked watcher's current connection is attached to; an event from
+	// any other target is dropped.
+	chooser     *FileChooserPending
+	chooserGen  uint64
+	watchTarget string
+	watchStop   chan struct{}
+	watchOnce   sync.Once
 	// watchStopped makes a start after any stop a no-op.
 	watchStopped bool
 }
@@ -713,19 +725,26 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	if err := os.MkdirAll(s.profile, 0o700); err != nil {
 		return nil, fmt.Errorf("create session profile dir: %w", err)
 	}
-	// Public-only is read live per session start (citadel-cli#1867 C4b). It is
-	// decided before the container choice: a guarded session runs on the host.
+	// Public-only is read live per session start (citadel-cli#1867 C4b) and is
+	// decided before the container choice: a guarded session runs on the host,
+	// and the chooser is not consulted at all, because consulting it first can
+	// pull an image the guarded session will never use (citadel-cli#1894).
 	publicOnly := m.egressRequiredNow()
 	// A container session mounts only <session>/profile, so the profile working
 	// copy lives there; everything else stays out of the container's reach.
 	useContainer := false
 	workDir := s.profile
-	if ch, ok := activeBrowserRunner.(containerChooser); ok && ch.useContainer(m.useResolver) {
+	if ch, ok := activeBrowserRunner.(containerChooser); ok {
 		if publicOnly {
-			egressContainerNote.Do(func() {
-				log.Printf("[cobrowse] public-only sessions run on the host browser behind the egress guard, not in the browser-runtime container")
-			})
-		} else {
+			// The note only matters where a container runtime could have been
+			// chosen: a local-mode manager or a node without a configured
+			// container runner never pulls, so the note would be noise.
+			if m.useResolver && containerRuntimeConfigured() {
+				egressContainerNote.Do(func() {
+					log.Printf("[cobrowse] public-only sessions run on the host browser behind the egress guard, not in the browser-runtime container")
+				})
+			}
+		} else if ch.useContainer(m.useResolver) {
 			useContainer = true
 			workDir = filepath.Join(s.profile, containerProfileSubdir)
 			if err := os.MkdirAll(workDir, 0o700); err != nil {
