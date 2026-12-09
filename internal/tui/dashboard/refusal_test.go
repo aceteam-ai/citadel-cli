@@ -16,6 +16,7 @@ func TestDashboardShowsPersistentBackendRefusal(t *testing.T) {
 		Version:                    "2.260.0",
 		BackendState:               "down",
 		BackendLastSuccessAt:       time.Now().Add(-582 * time.Hour),
+		BackendFailureSince:        time.Now().Add(-582 * time.Hour),
 		BackendLastAttemptAt:       time.Now().Add(-10 * time.Second),
 		BackendConsecutiveFailures: 500,
 		BackendLastError:           "POST /api/fabric/redis/streams/add request denied (HTTP 403)",
@@ -40,5 +41,22 @@ func TestDashboardShowsPersistentBackendRefusal(t *testing.T) {
 	}
 	if node := d.nodeInfo.GetText(true); !strings.Contains(node, "Node ID") || !strings.Contains(node, "758") {
 		t.Fatalf("TUI node panel missing node ID: %s", node)
+	}
+}
+
+// TestDashboardNoRefusalAfterIdleRestart pins that the dashboard measures the
+// one-hour rule from the current failure run: an old last success plus a
+// seconds-old run of two 403s (worker restarted after idle) shows no headline.
+func TestDashboardNoRefusalAfterIdleRestart(t *testing.T) {
+	data := StatusData{
+		BackendState:               "down",
+		BackendLastSuccessAt:       time.Now().Add(-72 * time.Hour),
+		BackendFailureSince:        time.Now().Add(-40 * time.Second),
+		BackendLastAttemptAt:       time.Now().Add(-10 * time.Second),
+		BackendConsecutiveFailures: 2,
+		BackendLastError:           "POST /api/fabric/redis/streams/add request denied (HTTP 403)",
+	}
+	if got, ok := backendRefusalFor(data); ok {
+		t.Fatalf("backendRefusalFor() = %+v, want no refusal after an idle restart", got)
 	}
 }

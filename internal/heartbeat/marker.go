@@ -121,10 +121,15 @@ func RecordSuccess(configDir string, at time.Time) error {
 // write. Best-effort for the same reason as RecordSuccess.
 func RecordFailure(configDir string, at time.Time, writeErr error) error {
 	m := LoadMarker(configDir)
-	m.LastAttemptAt = at
-	if m.ConsecutiveFailures == 0 {
+	// A failure run is only "current" while the worker keeps attempting. A
+	// gap longer than DefaultStaleAfter since the previous attempt (worker
+	// stopped, machine asleep) ends the old run, so a restart after idle
+	// starts a new run instead of inheriting the downtime as refusal time.
+	gap := !m.LastAttemptAt.IsZero() && at.Sub(m.LastAttemptAt) > DefaultStaleAfter
+	if m.ConsecutiveFailures == 0 || m.FailureSince.IsZero() || gap {
 		m.FailureSince = at
 	}
+	m.LastAttemptAt = at
 	m.ConsecutiveFailures++
 	if writeErr != nil {
 		m.LastError = writeErr.Error()
@@ -292,8 +297,9 @@ const BackendRefusalAfter = time.Hour
 
 // BackendRefusal describes a persistent HTTP 401/403 refusal of this node's
 // durable heartbeat writes. StatusCode is the refusal status, Age is how long
-// the node has been unable to land a durable write (or, for a node that never
-// succeeded, how long the current failure run has lasted), and
+// the current run of consecutive failures has lasted (from FailureSince; for a
+// marker written by a build that predates FailureSince, the time since the
+// last success), and
 // ConsecutiveFailures is the marker's failure count at detection time.
 type BackendRefusal struct {
 	StatusCode          int
@@ -350,6 +356,13 @@ func refusalStatusCode(m *Marker) int {
 // consecutive failures, a current failure run at least BackendRefusalAfter
 // long, and a BackendDown classification (the worker is still trying, so the
 // refusal is current rather than "the worker stopped long ago").
+//
+// The run length is measured from FailureSince, never from LastSuccessAt when
+// FailureSince is known: time since the last success includes any downtime
+// (worker stopped, machine asleep), so a restart after a long idle followed by
+// two quick 401/403s would otherwise read as an hours-long refusal and tell
+// the operator to discard the enrollment. LastSuccessAt is only a fallback for
+// markers written by older builds that lack FailureSince.
 func DetectBackendRefusal(m *Marker, now time.Time) (BackendRefusal, bool) {
 	statusCode := refusalStatusCode(m)
 	if statusCode == 0 || m.ConsecutiveFailures < 2 {
@@ -361,10 +374,10 @@ func DetectBackendRefusal(m *Marker, now time.Time) (BackendRefusal, bool) {
 	}
 	age := time.Duration(0)
 	switch {
-	case !m.LastSuccessAt.IsZero():
-		age = now.Sub(m.LastSuccessAt)
 	case !m.FailureSince.IsZero():
 		age = now.Sub(m.FailureSince)
+	case !m.LastSuccessAt.IsZero():
+		age = now.Sub(m.LastSuccessAt)
 	case !m.LastAttemptAt.IsZero():
 		age = now.Sub(m.LastAttemptAt)
 	}

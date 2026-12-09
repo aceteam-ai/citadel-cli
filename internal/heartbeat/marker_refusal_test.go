@@ -22,10 +22,49 @@ func TestDetectBackendRefusal(t *testing.T) {
 			name: "weeks of typed 403 while still attempting is a refusal",
 			marker: &Marker{
 				LastSuccessAt:           now.Add(-582 * time.Hour),
+				FailureSince:            now.Add(-582 * time.Hour),
 				LastAttemptAt:           now.Add(-10 * time.Second),
 				ConsecutiveFailures:     500,
 				LastAuthorizationStatus: http.StatusForbidden,
 				LastError:               "POST /api/fabric/redis/streams/add request denied (HTTP 403)",
+			},
+			wantOK:     true,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			// Worker stopped or machine asleep for days (old last success),
+			// then restarted and hit two quick 403s: the current failure run
+			// is seconds long, so no re-enroll alert yet.
+			name: "restart after long idle with a fresh refusal run is not a refusal",
+			marker: &Marker{
+				LastSuccessAt:           now.Add(-72 * time.Hour),
+				FailureSince:            now.Add(-40 * time.Second),
+				LastAttemptAt:           now.Add(-10 * time.Second),
+				ConsecutiveFailures:     2,
+				LastAuthorizationStatus: http.StatusForbidden,
+				LastError:               "POST /api/fabric/redis/streams/add request denied (HTTP 403)",
+			},
+			wantOK: false,
+		},
+		{
+			name: "refusal run just past one hour is a refusal even with a recent-ish success",
+			marker: &Marker{
+				LastSuccessAt:           now.Add(-61 * time.Minute),
+				FailureSince:            now.Add(-61 * time.Minute),
+				LastAttemptAt:           now.Add(-10 * time.Second),
+				ConsecutiveFailures:     120,
+				LastAuthorizationStatus: http.StatusUnauthorized,
+			},
+			wantOK:     true,
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "never succeeded and refused for hours is a refusal",
+			marker: &Marker{
+				FailureSince:            now.Add(-3 * time.Hour),
+				LastAttemptAt:           now.Add(-10 * time.Second),
+				ConsecutiveFailures:     360,
+				LastAuthorizationStatus: http.StatusForbidden,
 			},
 			wantOK:     true,
 			wantStatus: http.StatusForbidden,
@@ -131,5 +170,75 @@ func TestRecordFailurePersistsTypedAuthorizationRefusal(t *testing.T) {
 	m = LoadMarker(dir)
 	if m.LastAuthorizationStatus != 0 || !m.FailureSince.IsZero() {
 		t.Fatalf("success did not clear refusal state: %+v", m)
+	}
+}
+
+// TestDetectBackendRefusalAgeIsFailureRun pins that the reported Age is the
+// current failure run, not the time since the last success.
+func TestDetectBackendRefusalAgeIsFailureRun(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	m := &Marker{
+		LastSuccessAt:           now.Add(-72 * time.Hour),
+		FailureSince:            now.Add(-2 * time.Hour),
+		LastAttemptAt:           now.Add(-10 * time.Second),
+		ConsecutiveFailures:     240,
+		LastAuthorizationStatus: http.StatusForbidden,
+	}
+	got, ok := DetectBackendRefusal(m, now)
+	if !ok {
+		t.Fatal("DetectBackendRefusal() ok = false, want true")
+	}
+	if got.Age != 2*time.Hour {
+		t.Fatalf("Age = %s, want 2h0m0s (the failure run, not time since last success)", got.Age)
+	}
+}
+
+// TestRecordFailureRestartsRunAfterIdle pins the idle-then-restart case end to
+// end through the marker writer: a node whose last success is days old, which
+// was already failing before the worker stopped, restarts and records two
+// quick 403s. The gap since the previous attempt ends the old run, so the new
+// run is seconds long and no re-enroll alert fires.
+func TestRecordFailureRestartsRunAfterIdle(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Now().UTC().Truncate(time.Second)
+	denied := &redisapi.AuthorizationError{StatusCode: http.StatusForbidden}
+
+	if err := RecordSuccess(dir, base.Add(-72*time.Hour)); err != nil {
+		t.Fatalf("RecordSuccess: %v", err)
+	}
+	// One failure right before the worker stopped.
+	if err := RecordFailure(dir, base.Add(-71*time.Hour), denied); err != nil {
+		t.Fatalf("RecordFailure: %v", err)
+	}
+	// Restart after a long idle: two quick refusals.
+	restart := base.Add(-40 * time.Second)
+	if err := RecordFailure(dir, restart, denied); err != nil {
+		t.Fatalf("RecordFailure: %v", err)
+	}
+	if err := RecordFailure(dir, base.Add(-10*time.Second), denied); err != nil {
+		t.Fatalf("RecordFailure: %v", err)
+	}
+	m := LoadMarker(dir)
+	if !m.FailureSince.Equal(restart) {
+		t.Fatalf("FailureSince = %s, want the restart time %s", m.FailureSince, restart)
+	}
+	if got, ok := DetectBackendRefusal(m, base); ok {
+		t.Fatalf("DetectBackendRefusal() = %+v, want no refusal after an idle restart", got)
+	}
+
+	// A continuous run (attempts every 30s) keeps its start.
+	dir2 := t.TempDir()
+	start := base.Add(-90 * time.Minute)
+	for at := start; !at.After(base); at = at.Add(30 * time.Second) {
+		if err := RecordFailure(dir2, at, denied); err != nil {
+			t.Fatalf("RecordFailure: %v", err)
+		}
+	}
+	m2 := LoadMarker(dir2)
+	if !m2.FailureSince.Equal(start) {
+		t.Fatalf("continuous run FailureSince = %s, want %s", m2.FailureSince, start)
+	}
+	if _, ok := DetectBackendRefusal(m2, base); !ok {
+		t.Fatal("DetectBackendRefusal() ok = false for a 90 minute continuous refusal run, want true")
 	}
 }

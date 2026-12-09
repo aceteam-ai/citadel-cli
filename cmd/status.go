@@ -710,6 +710,7 @@ func gatherStatusData() (dashboard.StatusData, error) {
 		data.BackendLastAttemptAt = m.LastAttemptAt
 		data.BackendConsecutiveFailures = m.ConsecutiveFailures
 		data.BackendLastError = m.LastError
+		data.BackendFailureSince = m.FailureSince
 	}
 
 	return data, nil

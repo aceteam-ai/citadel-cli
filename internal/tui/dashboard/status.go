@@ -79,6 +79,10 @@ type StatusData struct {
 	BackendLastAttemptAt       time.Time `json:"backendLastAttemptAt,omitempty"`
 	BackendConsecutiveFailures int       `json:"backendConsecutiveFailures,omitempty"`
 	BackendLastError           string    `json:"backendLastError,omitempty"`
+	// BackendFailureSince is when the current run of consecutive durable-write
+	// failures began (heartbeat.Marker.FailureSince). The refusal headline
+	// measures its one-hour rule from it, not from BackendLastSuccessAt.
+	BackendFailureSince time.Time `json:"backendFailureSince,omitempty"`
 
 	// Mesh control session, read from the worker's marker (citadel-cli#1497).
 	// A status process's own backend can look ONLINE while the worker's
@@ -134,6 +138,7 @@ func backendRefusalFor(data StatusData) (heartbeat.BackendRefusal, bool) {
 	m := &heartbeat.Marker{
 		LastSuccessAt:       data.BackendLastSuccessAt,
 		LastAttemptAt:       data.BackendLastAttemptAt,
+		FailureSince:        data.BackendFailureSince,
 		ConsecutiveFailures: data.BackendConsecutiveFailures,
 		LastError:           data.BackendLastError,
 	}
