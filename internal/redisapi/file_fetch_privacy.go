@@ -11,11 +11,11 @@ import (
 func (job Job) MarshalJSON() ([]byte, error) {
 	type plain Job
 	safe := plain(job)
-	if job.media != nil || job.Type == jobprivacy.FileFetch || jobprivacy.IsPrivateMedia(job.Type, job.Payload) {
+	if job.media != nil || jobprivacy.IsPrivatePayload(job.Type) || jobprivacy.IsPrivateMedia(job.Type, job.Payload) {
 		safe.Payload, safe.RawPayload, safe.RawData = nil, nil, nil
-	} else if jobprivacy.HasPasscode(job.Payload) {
-		// The raw stream bytes carry the passcode too, so drop them.
-		safe.Payload = jobprivacy.WithoutPasscode(job.Payload)
+	} else if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
+		// The raw stream bytes carry the same fields, so drop them.
+		safe.Payload = retained
 		safe.RawPayload, safe.RawData = nil, nil
 	}
 	return json.Marshal(safe)
@@ -26,14 +26,14 @@ func (job Job) Format(state fmt.State, verb rune) {
 		_, _ = io.WriteString(state, "<MEDIA_GENERATE job; payload omitted>")
 		return
 	}
-	if job.Type == jobprivacy.FileFetch {
+	if jobprivacy.IsPrivatePayload(job.Type) {
 		_, _ = io.WriteString(state, "<FILE_FETCH job; payload omitted>")
 		return
 	}
 	type plain Job
 	safe := plain(job)
-	if jobprivacy.HasPasscode(job.Payload) {
-		safe.Payload = jobprivacy.WithoutPasscode(job.Payload)
+	if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
+		safe.Payload = retained
 		safe.RawPayload, safe.RawData = nil, nil
 	}
 	_, _ = fmt.Fprintf(state, fmt.FormatString(state, verb), safe)

@@ -1,0 +1,28 @@
+# Example only: not shipped node config. Copy it to lane-profiles.yaml in the
+# owner-only node config directory and edit the names.
+version: 1
+profiles:
+  - name: gateway-example
+    class: quarantined
+    # An OpenAI-compatible harness reached through the gateway. It runs only
+    # once its registry entry is marked supported.
+    harness: qwen
+    model: example-model-1
+    credential_ref: example-lane-key   # a sealed-store name, never a value
+    private_repo: true                 # needs a proven egress lock
+    keep_repo_instructions: false
+    protected_paths:
+      - ".github/**"
+      - go.mod
+      - "**/*.sum"
+    caps:
+      max_wall_seconds: 1800
+      max_log_bytes: 16777216
+      max_worktree_bytes: 536870912
+      max_patch_bytes: 262144
+      max_report_bytes: 32768
+      max_changed_files: 30
+    repo:
+      toolchain: go
+      size_cap_bytes: 536870912
+      offline: true

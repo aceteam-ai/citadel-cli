@@ -39,12 +39,12 @@ func TestNativeSourceUsesOnlyBoundedSyntheticKernelFiles(t *testing.T) {
 	source := &ProcSource{FS: root, PageSize: 4096, Processes: []ProcessRef{{PID: 42, StartTicks: 100, Role: "worker"}}, GPURead: func(context.Context) (Group, error) {
 		return Group{true, []Reading{{GPUUtilizationRatio, "privateGPU", .25}, {GPUMemoryBytes, "privateGPU", 512}}}, nil
 	}}
-	c, _ := New("1297", testLimits(), source)
+	c, _ := New("4321", testLimits(), source)
 	out, e := c.Collect(context.Background())
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, value := range []string{`citadel_cpu_ticks_total{node_id="1297",slot="0"} 46`, `citadel_cpu_idle_ticks_total{node_id="1297",slot="0"} 20`, `citadel_memory_available_bytes{node_id="1297",slot="0"} 25600`, `citadel_disk_read_bytes_total{node_id="1297",slot="0"} 2048`, `citadel_disk_written_bytes_total{node_id="1297",slot="0"} 3072`, `citadel_network_received_bytes_total{node_id="1297",slot="0"} 42`, `citadel_temperature_celsius{node_id="1297",slot="0"} 42`, `citadel_throttle_events_total{node_id="1297",slot="0"} 3`, `citadel_process_cpu_ticks_total{node_id="1297",slot="0"} 10`, `citadel_process_resident_bytes{node_id="1297",slot="0"} 16384`, `citadel_gpu_utilization_ratio{node_id="1297",slot="0"} 0.25`} {
+	for _, value := range []string{`citadel_cpu_ticks_total{node_id="4321",slot="0"} 46`, `citadel_cpu_idle_ticks_total{node_id="4321",slot="0"} 20`, `citadel_memory_available_bytes{node_id="4321",slot="0"} 25600`, `citadel_disk_read_bytes_total{node_id="4321",slot="0"} 2048`, `citadel_disk_written_bytes_total{node_id="4321",slot="0"} 3072`, `citadel_network_received_bytes_total{node_id="4321",slot="0"} 42`, `citadel_temperature_celsius{node_id="4321",slot="0"} 42`, `citadel_throttle_events_total{node_id="4321",slot="0"} 3`, `citadel_process_cpu_ticks_total{node_id="4321",slot="0"} 10`, `citadel_process_resident_bytes{node_id="4321",slot="0"} 16384`, `citadel_gpu_utilization_ratio{node_id="4321",slot="0"} 0.25`} {
 		if !strings.Contains(out, value) {
 			t.Fatalf("missing observation %s\n%s", value, out)
 		}
@@ -82,7 +82,6 @@ func TestHardReadBudgetsRefuseWithoutPartialMetrics(t *testing.T) {
 	}{
 		{"file", func(l *Limits) { l.MaxFileBytes = 8 }},
 		{"aggregate", func(l *Limits) { l.MaxReadBytes = 64; l.MaxFileBytes = 64 }},
-		{"open attempts", func(l *Limits) { l.MaxFiles = 3 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := testLimits()
@@ -93,6 +92,28 @@ func TestHardReadBudgetsRefuseWithoutPartialMetrics(t *testing.T) {
 				t.Fatal("read budget produced partial success", out, e)
 			}
 		})
+	}
+}
+
+// The open-attempt half of the hard read budget: Budget.read refuses the
+// next open once MaxFiles opens have been spent, even though every file is
+// small. New refuses such a tight budget at construction, so the refusal is
+// covered here directly on Budget.read.
+func TestOpenAttemptBudgetRefusesTheNextOpen(t *testing.T) {
+	l := testLimits()
+	l.MaxFiles = 3
+	budget := &Budget{limits: l}
+	root := syntheticFS()
+	for i := 0; i < l.MaxFiles; i++ {
+		if _, e := budget.read(context.Background(), root, "proc/stat"); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if _, e := budget.read(context.Background(), root, "proc/stat"); e == nil {
+		t.Fatal("open attempt beyond MaxFiles accepted")
+	}
+	if !budget.exhausted {
+		t.Fatal("open-attempt refusal was not a hard-budget exhaustion")
 	}
 }
 
@@ -138,7 +159,7 @@ func TestSourceParserRefusals(t *testing.T) {
 }
 func TestJobSeriesDoNotGrowWithJobCount(t *testing.T) {
 	tracker, _ := NewJobTracker(1)
-	source := &ProcSource{FS: fstest.MapFS{}, JobRead: func(context.Context) (Group, error) { g, _ := tracker.Snapshot(); return g, nil }}
+	source := &ProcSource{FS: fstest.MapFS{}, JobCapacity: 1, JobRead: func(context.Context) (Group, error) { g, _ := tracker.Snapshot(); return g, nil }}
 	c, _ := New("1", testLimits(), source)
 	for i := 0; i < 200; i++ {
 		binding, e := tracker.Begin(fmt.Sprintf("synthetic-secret-job-%d", i), "inference", "inference")
@@ -293,5 +314,119 @@ func TestJobCPUHighWaterSurvivesAnUnknownObservation(t *testing.T) {
 	replacement, _ := tracker.Begin("same-job", "inference", "inference")
 	if e := tracker.Observe(replacement, &lower, nil); e != nil {
 		t.Fatal("a new job generation inherited the old counter floor", e)
+	}
+}
+
+func ifaceLine(name string) string {
+	return name + ": 42 0 0 0 0 0 0 0 84 0 0 0 0 0 0 0\n"
+}
+
+// Container and VM hosts churn veth*/docker*/br-* links constantly; the cheap
+// prefix guard never exports them. tun/tap/dummy are deliberately not filtered
+// (VPN and virtual-link visibility); reclaimable slots bound their churn.
+func TestVirtualInterfacesNeverConsumeIdentitySlots(t *testing.T) {
+	text := "Inter-| Receive | Transmit\n" + ifaceLine("eth0") + ifaceLine("veth9f3c1ab") + ifaceLine("veth1234@if7") + ifaceLine("docker0") + ifaceLine("br-deadbeef1234") + ifaceLine("cali1a2b3c") + ifaceLine("lxcbr0") + ifaceLine("kube-ipvs0")
+	values, e := parseNetwork(text)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(values) != 2 {
+		t.Fatalf("expected only the physical interface, got %d readings", len(values))
+	}
+	for _, v := range values {
+		if v.Key != "eth0" {
+			t.Fatalf("virtual interface leaked into readings: %q", v.Key)
+		}
+	}
+}
+
+func shortStat(start int) []byte {
+	f := make([]string, 21)
+	for i := range f {
+		f[i] = "0"
+	}
+	f[0] = "S"
+	f[11] = "7"
+	f[12] = "3"
+	f[19] = strconv.Itoa(start)
+	return []byte("42 (private user ) secret command) " + strings.Join(f, " "))
+}
+
+// A short stat record or a bad PageSize must skip only that process, like
+// every other per-process problem, and never fail the whole snapshot.
+func TestPerProcessStatAndPageSizeProblemsSkipOnlyThatProcess(t *testing.T) {
+	shortFS := syntheticFS()
+	shortFS["proc/42/stat"] = &fstest.MapFile{Data: shortStat(100)}
+	fullFS := syntheticFS()
+	fullFS["proc/42/stat"] = &fstest.MapFile{Data: processStat(100)}
+	pins := []ProcessRef{{PID: 42, StartTicks: 100, Role: "worker"}}
+	for _, tc := range []struct {
+		name     string
+		root     fstest.MapFS
+		pageSize int
+	}{
+		{"short stat record", shortFS, 4096},
+		{"page size below floor", fullFS, 512},
+		{"page size above ceiling", fullFS, 1 << 21},
+		{"non power-of-two page size", fullFS, 3000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := New("1", testLimits(), &ProcSource{FS: tc.root, PageSize: tc.pageSize, Processes: pins})
+			out, e := c.Collect(context.Background())
+			if e != nil {
+				t.Fatal(e)
+			}
+			if strings.Contains(out, "citadel_process_cpu_ticks_total") || !strings.Contains(out, `family="process"} 0`) {
+				t.Fatal("per-process problem was not a skip", out)
+			}
+			if !strings.Contains(out, `family="cpu"} 1`) {
+				t.Fatal("a process problem failed unrelated families", out)
+			}
+		})
+	}
+}
+
+// The scrape pattern opens five fixed files, one thermal-zone probe per slot
+// and one stat per process pin. New refuses a budget that cannot cover it at
+// construction, instead of letting every scrape fail as an exhausted budget.
+func TestNewRefusesFileBudgetBelowTheScrapePattern(t *testing.T) {
+	l := testLimits()
+	l.MaxFiles = fixedSourceFiles + l.MaxSlots // one short of the pattern with one pin
+	pins := []ProcessRef{{PID: 42, StartTicks: 100, Role: "worker"}}
+	if _, e := New("1", l, &ProcSource{FS: syntheticFS(), Processes: pins}); e == nil {
+		t.Fatal("insufficient file budget accepted at construction")
+	}
+	l.MaxFiles++
+	c, _ := New("1", l, &ProcSource{FS: syntheticFS(), Processes: pins})
+	if out, e := c.Collect(context.Background()); e != nil {
+		t.Fatal("budget exactly covering the pattern was refused", out, e)
+	}
+}
+
+// The budget cross-check is enforced at construction: New refuses a Source
+// whose scrape pattern does not fit the mandatory limits, including a job
+// capacity above MaxSlots.
+func TestNewEnforcesSourceBudgetCrossCheck(t *testing.T) {
+	l := testLimits()
+	l.MaxFiles, l.MaxSlots = 16, 16 // 5 fixed files + 16 zone probes = 21 > 16
+	if _, e := New("1", l, &ProcSource{FS: syntheticFS()}); e == nil {
+		t.Fatal("file budget below the scrape pattern accepted at construction")
+	}
+	if _, e := New("1", testLimits(), &ProcSource{FS: syntheticFS(), JobCapacity: testLimits().MaxSlots + 1}); e == nil {
+		t.Fatal("job capacity above MaxSlots accepted at construction")
+	}
+	l = testLimits()
+	if _, e := New("1", l, &ProcSource{FS: syntheticFS(), Processes: []ProcessRef{{PID: 42, StartTicks: 100, Role: "worker"}}, JobCapacity: l.MaxSlots}); e != nil {
+		t.Fatal("valid budget refused at construction", e)
+	}
+}
+
+// Defense in depth: Read still refuses an unaffordable budget even though New
+// enforces the same cross-check via checkBudget at construction.
+func TestReadRechecksBudgetAsDefenseInDepth(t *testing.T) {
+	l := testLimits()
+	l.MaxFiles = fixedSourceFiles + l.MaxSlots - 1
+	if _, e := (&ProcSource{FS: syntheticFS()}).Read(context.Background(), &Budget{limits: l}); e == nil {
+		t.Fatal("Read accepted an unaffordable budget")
 	}
 }

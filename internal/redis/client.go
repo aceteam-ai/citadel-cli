@@ -574,6 +574,45 @@ func (c *Client) AckJobOnQueue(ctx context.Context, queue, messageID string) err
 	return c.client.XAck(ctx, queue, c.consumerGroup, messageID).Err()
 }
 
+// RequeueUnservedOnQueue gives an unpinned inference delivery back to the
+// shared stream immediately. The script copies the original stream fields
+// verbatim, ACKs the old delivery and deletes the old entry atomically; a stopped
+// worker therefore cannot strand the job in its pending list for the ordinary
+// stale-reclaim window. The original is deleted for every job type, not only the
+// ones that carry a page or other secret: once the copy is published and the
+// delivery acknowledged, nothing reads the original again (the delivery count
+// lives in the pending list, which the ACK already cleared; the copy is a new
+// entry with its own), and leaving it would strand a second copy of the payload
+// for every hop. The stream has one consumer group, so the delete cannot take an
+// entry away from another group. It only acts on an entry still owned by this consumer, so a second
+// Nack cannot create a duplicate. Durable deliveries use the HTTP control
+// path instead and must never call this method.
+func (c *Client) RequeueUnservedOnQueue(ctx context.Context, queue, messageID string) error {
+	if queue == "" {
+		queue = c.queueName
+	}
+	if queue == "" || messageID == "" {
+		return fmt.Errorf("missing unserved delivery address")
+	}
+	const script = `
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending ~= 1 or pending[1][1] ~= ARGV[2] or pending[1][2] ~= ARGV[3] then return 0 end
+local original = redis.call('XRANGE', KEYS[1], ARGV[2], ARGV[2])
+if #original ~= 1 then return redis.error_reply('unserved stream entry missing') end
+redis.call('XADD', KEYS[1], '*', unpack(original[1][2]))
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+redis.call('XDEL', KEYS[1], ARGV[2])
+return 1`
+	result, err := c.client.Eval(ctx, script, []string{queue}, c.consumerGroup, messageID, c.workerID).Int()
+	if err != nil {
+		return fmt.Errorf("requeue unserved delivery: %w", err)
+	}
+	if result != 1 {
+		return fmt.Errorf("unserved delivery no longer owned by this consumer")
+	}
+	return nil
+}
+
 // GetDeliveryCountOnQueue returns the delivery count for a message on a specific queue.
 func (c *Client) GetDeliveryCountOnQueue(ctx context.Context, queue, messageID string) (int64, error) {
 	pending, err := c.client.XPendingExt(ctx, &redis.XPendingExtArgs{

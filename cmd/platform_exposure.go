@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,14 +17,25 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
 // These seams keep tests off the live mesh and the machine's node config.
 var (
-	platformListenVPN = network.ListenVPN
-	platformWhoIsPeer = network.WhoIsPeer
-	platformConfigDir = network.GetNodeConfigDir
-	platformMode      = func() network.BackendMode {
+	platformListenVPN      = network.ListenVPN
+	platformWhoIsPeer      = network.WhoIsPeer
+	platformConfigDir      = network.GetNodeConfigDir
+	platformInterfaceAddrs = net.InterfaceAddrs
+	platformDialTimeout    = net.DialTimeout
+	platformMeshAddrs      = func(ctx context.Context) ([]netip.Addr, bool, error) {
+		server := network.Global()
+		if server == nil {
+			return nil, false, nil
+		}
+		addrs, err := server.GetIPsContext(ctx)
+		return addrs, true, err
+	}
+	platformMode = func() network.BackendMode {
 		if s := network.Global(); s != nil {
 			return s.Mode()
 		}
@@ -65,13 +77,114 @@ func platformTarget(port int, override string) (string, error) {
 		return "", fmt.Errorf("invalid platform port %d", port)
 	}
 	if override == "" {
+		if ownServerPort(port) {
+			return "", errOwnServerTarget
+		}
 		return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), nil
 	}
 	addr, err := netip.ParseAddrPort(override)
-	if err != nil || addr.Port() == 0 || !(addr.Addr().IsLoopback() || addr.Addr().IsPrivate()) {
+	if err != nil || addr.Port() == 0 {
+		return "", fmt.Errorf("forward_target must be a loopback or private IP:port")
+	}
+	if ownServerPort(int(addr.Port())) {
+		local, err := platformLocalAddress(addr.Addr())
+		if err != nil {
+			return "", fmt.Errorf("check local exposure target: %w", err)
+		}
+		if local {
+			return "", errOwnServerTarget
+		}
+	}
+	if !(addr.Addr().IsLoopback() || addr.Addr().IsPrivate()) {
 		return "", fmt.Errorf("forward_target must be a loopback or private IP:port")
 	}
 	return addr.String(), nil
+}
+
+const platformMeshAddressTimeout = 2 * time.Second
+
+// A target on any node interface or assigned userspace mesh address can reach
+// a LAN-bound or mesh-bound listener. Unknown own-port targets fail closed.
+func platformLocalAddress(addr netip.Addr) (bool, error) {
+	addr = addr.WithZone("").Unmap()
+	if addr.IsLoopback() || addr.IsUnspecified() {
+		return true, nil
+	}
+	addrs, err := platformInterfaceAddrs()
+	if err != nil {
+		return false, err
+	}
+	for _, interfaceAddr := range addrs {
+		var ip net.IP
+		switch value := interfaceAddr.(type) {
+		case *net.IPNet:
+			ip = value.IP
+		case *net.IPAddr:
+			ip = value.IP
+		}
+		if local, ok := netip.AddrFromSlice(ip); ok && local.Unmap() == addr {
+			return true, nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), platformMeshAddressTimeout)
+	defer cancel()
+	meshAddrs, active, err := platformMeshAddrs(ctx)
+	if err != nil || active && len(meshAddrs) == 0 {
+		return false, fmt.Errorf("mesh addresses unavailable")
+	}
+	validMeshAddr := false
+	for _, meshAddr := range meshAddrs {
+		if !meshAddr.IsValid() {
+			continue
+		}
+		validMeshAddr = true
+		if meshAddr.WithZone("").Unmap() == addr {
+			return true, nil
+		}
+	}
+	if active && !validMeshAddr {
+		return false, fmt.Errorf("mesh addresses unavailable")
+	}
+	return false, nil
+}
+
+var errOwnServerTarget = errors.New("exposure target is this node's own status, control, or gateway port")
+
+// ownServerPort reports whether a target on this node would reach its status,
+// mTLS control, or gateway listener. The live work gateway provides exact ports.
+// Before it is published, use only the running command's configured ports.
+var ownServerCommand string
+
+func ownServerPort(port int) bool {
+	if port < 1 || port > 65535 {
+		return false
+	}
+	if port == resolveControlPort() {
+		return true
+	}
+	if ref := getProvisionedServiceGateway(); ref != nil {
+		return ref.port > 0 && port == ref.port || ref.statusPort > 0 && port == ref.statusPort
+	}
+	switch ownServerCommand {
+	case "work":
+		return workStatusPort > 0 && port == workStatusPort ||
+			workGateway && workGatewayPort > 0 && port == workGatewayPort
+	case "serve":
+		return serveStatusPort > 0 && port == serveStatusPort ||
+			servePort > 0 && port == servePort
+	}
+	return false
+}
+
+// resolveControlPort owns the mTLS control listener's port: the
+// CITADEL_CONTROL_PORT override when valid, else status.DefaultControlPort.
+func resolveControlPort() int {
+	if p := strings.TrimSpace(os.Getenv("CITADEL_CONTROL_PORT")); p != "" {
+		if parsed, err := strconv.Atoi(p); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return status.DefaultControlPort
 }
 
 type platformExposure struct {
@@ -230,7 +343,7 @@ func (p *platformExposure) forward(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	upstream, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	upstream, err := platformDialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		return
 	}

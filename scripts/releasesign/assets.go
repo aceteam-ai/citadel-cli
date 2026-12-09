@@ -47,8 +47,12 @@ func verifyDraftAssets(checksumsPath, archiveDir, tag string) error {
 		prefix + "windows_amd64.zip",
 		prefix + "windows_arm64.zip",
 	}
-	if len(checksums) != len(names) {
-		return fmt.Errorf("draft must list exactly %d platform archives", len(names))
+	installers := []string{
+		prefix + "windows_amd64_setup.exe",
+		prefix + "windows_arm64_setup.exe",
+	}
+	if len(checksums) != len(names)+len(installers) {
+		return fmt.Errorf("draft must list exactly %d platform assets", len(names)+len(installers))
 	}
 	root, err := os.OpenRoot(archiveDir)
 	if err != nil {
@@ -63,6 +67,43 @@ func verifyDraftAssets(checksumsPath, archiveDir, tag string) error {
 		if err := verifyDraftArchive(root, name, digest, tag); err != nil {
 			return err
 		}
+	}
+	for _, name := range installers {
+		digest, ok := checksums[name]
+		if !ok {
+			return fmt.Errorf("draft is missing required Windows installer %s", name)
+		}
+		if err := verifyDraftInstaller(root, name, digest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyDraftInstaller(root *os.Root, name, expected string) error {
+	entry, err := root.Lstat(name)
+	if err != nil {
+		return fmt.Errorf("read Windows installer %s: %w", name, err)
+	}
+	if !entry.Mode().IsRegular() || entry.Size() == 0 || entry.Size() > maxDraftArchiveSize {
+		return fmt.Errorf("Windows installer %s is not a bounded regular file", name)
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return fmt.Errorf("read Windows installer %s: %w", name, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxDraftArchiveSize {
+		return fmt.Errorf("Windows installer %s changed during validation", name)
+	}
+	hash := sha256.New()
+	count, err := io.Copy(hash, io.LimitReader(file, maxDraftArchiveSize+1))
+	if err != nil || count != info.Size() || count > maxDraftArchiveSize {
+		return fmt.Errorf("Windows installer %s could not be read within bound", name)
+	}
+	if fmt.Sprintf("%x", hash.Sum(nil)) != expected {
+		return fmt.Errorf("Windows installer %s digest mismatch", name)
 	}
 	return nil
 }

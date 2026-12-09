@@ -14,7 +14,8 @@ the same computer, with you in charge:
   `citadel.exe local audit` shows it.
 - **It stays on your computer.** There is no AceTeam account. Docker and admin
   rights are not needed. Citadel makes no calls of its own: no update check
-  and no telemetry. The co-browse browser's connections go through a guard
+  and no telemetry. (The setup page can optionally connect this PC to AceTeam;
+  it does so only when you click that button.) The co-browse browser's connections go through a guard
   inside Citadel that only connects to public internet addresses, and the
   browser's own background updates and syncing are turned off.
 
@@ -120,12 +121,82 @@ computer, behind a one-time link:
    bottom of the page into that app's MCP settings.
 3. It lists your live browser sessions and the session limit (read-only), and
    **Open the viewer** opens the hand-off viewer.
+4. Optional: **Connect this PC to AceTeam**. You do not need it for local
+   mode. Press **Connect**, and an AceTeam page opens in your browser (or scan
+   the QR code with your phone). Enter the code the setup page shows, then
+   approve. The PC joins the account and organization you approve it in, and
+   the setup page then shows the PC's name and that organization. **Cancel**
+   stops it, unless the last step has already started. Connecting saves a
+   device key only inside your own user folder; if Citadel on this PC was set
+   up for all users, the page refuses and you use `citadel enroll` instead.
+   The PC stays registered after you close the window, but AceTeam agents can
+   use it only while Citadel's worker runs. Your cookies and saved logins stay
+   on the PC. If the page says the PC already has a registration (for example
+   after a try that did not finish), run `citadel logout` in a terminal and
+   press **Connect** again.
 
 The page also opens for any launch that gives `citadel.exe` a console of its
 own, such as `start citadel` or `Start-Process citadel`, not only a double-click.
 
 Keep the console window open while you use the page; closing it stops the page.
 The steps below do the same things from a terminal.
+
+## Link a folder on Windows
+
+This is the account-connected file path, not local-only browsing. It requires
+an AceTeam account, a connected node and a running worker. The default folder
+is `%USERPROFILE%\citadel-node\workspace`; this is not a folder-sync service
+or a picker that grants access to every folder on the PC.
+
+1. Install the current Windows x64 release using [Install](#1-install).
+   Releases are unsigned: verify the download came from the linked release
+   page before handling a SmartScreen warning yourself. If Windows or an
+   organizational policy blocks it, stop and ask your administrator; do not
+   disable protection or ask an agent to bypass it. Administrator rights are
+   not required for the per-user installer.
+2. Open `citadel.exe local setup` and choose **Connect this PC to AceTeam**.
+   Approve the displayed code in the intended account and organization.
+   Connecting through this page initially leaves Files off.
+   Windows Defender Firewall may show an alert for the unsigned program.
+   As a standard user, choose **Cancel** rather than entering administrator
+   credentials or changing firewall rules. The tested setup continued with
+   the node online after Cancel; this does not grant inbound firewall access.
+3. On the setup page, enable **Allow agents to read and upload files in**.
+   The path beside that checkbox is the workspace to use. Leave commands and
+   other permissions off unless you separately need them. Put a disposable
+   test file in that folder using File Explorer (create the folder if needed);
+   do not use sensitive files for the first check. Copying a file here creates
+   a separate copy, not a
+   live link to its original location. A custom worker `--workspace` or
+   `CITADEL_WORKSPACE` setting can change the root, so do not assume the
+   default if the worker was configured separately.
+4. Choose **Keep this PC available to AceTeam**. Check that both the sign-in
+   entry and background-worker steps succeed. Registration alone does not
+   keep the node online; the worker must be running. If a step fails, keep
+   its error message and stop rather than treating the node as ready.
+5. Select this node in your flow and try `NodeFileList`, then `NodeFileWrite`
+   with a new test filename, completing any run approval the platform asks
+   for. Read back the written contents before using real files. Writes can
+   overwrite an existing file; use backups. Files outside
+   the workspace are not granted by this checkbox; do not widen access to
+   work around a refused path.
+6. Sign out and back in, or reboot and sign in again. Confirm the node returns
+   online and repeat the test. **Start at sign-in** does not mean it runs
+   before anyone signs in. Turn Files off on the setup page when no longer
+   needed. To disconnect, choose **Disconnect this PC** and check that every
+   cleanup step succeeds; a partial result needs attention before retrying.
+
+**MCP limitation:** OAuth connected-app sessions currently refuse `code_list`,
+`code_read`, `code_write` and `code_search` for node files without a
+repository-bound workspace. Turning Files on does not satisfy that platform
+requirement. The setup above is not proof that your MCP connection supports
+linked-folder access. If refused, keep the error and follow the
+[acceptance tracking issue](https://github.com/aceteam-ai/citadel-cli/issues/1957);
+do not broaden permissions or switch credentials to work around it.
+
+These are setup and verification steps, not a claim of completed Windows
+end-to-end acceptance. A successful install or local browser check alone does
+not verify a flow/MCP round trip or persistence after sign-in.
 
 ## 2. Check
 
@@ -309,6 +380,11 @@ The command opens a fresh one-time link.
   only `http`/`https` pages are allowed.
 - There is no batch or URL-list tool, and none for proxies or for solving
   CAPTCHAs.
+- On macOS the browser runs hidden with `--use-mock-keychain`, so it never asks
+  for your login Keychain. While a session runs, the decrypted working copy of
+  a saved-login profile uses Chromium's mock key (the same posture as the Linux
+  basic password store). The sealed profile at rest is unchanged: it is still
+  encrypted with your passphrase.
 
 ## When something goes wrong
 
@@ -358,7 +434,7 @@ older location and `local audit` no longer shows them.
 
 ## Later: connect to AceTeam
 
-Local mode does not need AceTeam. If you later run `citadel init` to connect
-this computer to AceTeam, cloud agents still cannot reach the sessions your
+Local mode does not need AceTeam. If you later connect this computer to
+AceTeam (with the setup page's Connect button, or `citadel init`), cloud agents still cannot reach the sessions your
 local agent app starts. Your local approvals apply only to local agents, never
 to cloud agents.

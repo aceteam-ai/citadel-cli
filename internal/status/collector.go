@@ -2,7 +2,10 @@ package status
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,12 +50,19 @@ type Collector struct {
 	laneActivity     func() []LaneActivity             // live bounded-execution-lane activity (citadel #908), optional
 	pairingDisplay   func() *PairingDisplayCapability  // live pairing-display capability probe (citadel #659), optional
 	cacheReport      func() *CacheReport               // live cache-index attribution (citadel #682 P3), optional
+	browseRecovery   func() bool                       // live scoped co-browse job-recovery support, optional
 	jobTypes         func() []string                   // live registered worker job types (aceteam #9962), optional
 	permissions      func() *config.Permissions        // authoritative node permission policy, optional
 	visibleGPUs      []string                          // nil = all devices
 	appPods          func() []AppInfo                  // live hosted-app pod entries (CRAM A1, aceteam#9672), optional
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
+	integrations     func() []IntegrationHealth        // declared integration health (citadel-cli#1598), optional
+	storageWorkspace string                            // storage profile: only workspace disk and file jobs
+	hostMemory       hostMemorySampler
+	memoryCgroups    *memoryCgroupSampler
+
+	documentParseDefault func() (engine, model string) // node default document-parse engine (citadel-cli#2298), optional
 }
 
 // ServiceConfig holds the configuration for a service from the manifest.
@@ -66,6 +76,9 @@ type ServiceConfig struct {
 // CollectorConfig holds configuration for the status collector.
 type CollectorConfig struct {
 	Role string
+	// StorageWorkspace selects a minimal storage heartbeat with no GPU,
+	// container, desktop, or mesh probes. Empty keeps the ordinary collector.
+	StorageWorkspace string
 	// Cheap cached provider shared with this process's runner. No inline probe.
 	ClockState   clockstate.Provider
 	NodeName     string
@@ -89,6 +102,12 @@ type CollectorConfig struct {
 	// currently refused is what keeps NodeStatus.Reconcile omitted for the
 	// healthy/common case; Collect() attaches whatever it returns unconditionally.
 	ReconcileHealth func() *ReconcileHealth
+	// DocumentParseDefault, when set, returns the node's default document-parse
+	// engine and the model it was configured to start with (citadel-cli#2298),
+	// read per collection so a changed default shows on the next heartbeat. It
+	// is a provider, not a path, so this package reads no node config itself.
+	// Return "" when there is no default or the config cannot be read.
+	DocumentParseDefault func() (engine, model string)
 	// PinnedServices is the node's pinned_services allowlist (citadel #577). Each
 	// running service whose name is listed is marked ServiceInfo.Pinned=true so
 	// the heartbeat and `citadel services` show pinned vs preemptible. Optional.
@@ -126,6 +145,8 @@ type CollectorConfig struct {
 	// capability-aware dispatch. nil or an empty result leaves job_types omitted
 	// until the live runner is fully registered.
 	JobTypes func() []string
+	// CobrowseJobRecovery reads the live configured recovery adapter.
+	CobrowseJobRecovery func() bool
 	// VisibleGPUs, when non-nil, limits GPU metrics to these device indexes
 	// (CUDA_VISIBLE_DEVICES entries). A batch allocation reports only the GPUs
 	// its scheduler gave it; an empty non-nil slice reports none. nil (every
@@ -156,10 +177,33 @@ type CollectorConfig struct {
 	// Optional: nil on any node without the nvr module installed, with
 	// self-heal disabled, or a legacy build leaves NodeStatus.NVR omitted.
 	NVRHealth func() *NVRHealth
+	// Integrations, when set, returns the declared integration health block
+	// (citadel-cli#1598), attached to NodeStatus.Integrations. Injected from cmd
+	// (projected from status.IntegrationMonitor.Snapshot) so internal/status stays
+	// free of the provisioned-service registry / bridge packages. Optional: nil
+	// on a node that declares no integration or a legacy build leaves the field
+	// omitted.
+	Integrations func() []IntegrationHealth
+	// MemoryCgroupSamples is a fixture seam. Production reads only the local
+	// cgroup v2 tree and systemd-oomd journal; nil uses that bounded reader.
+	MemoryCgroupSamples func() (*memoryCgroupObservation, error)
+	// EnableMemoryCgroups limits the local cgroup probe to the worker heartbeat.
+	EnableMemoryCgroups bool
+	// MemoryCgroupsStateDir stores event watermarks across worker restarts.
+	// If the directory was created by another user (e.g. a root-run worker) a
+	// later unprivileged worker cannot write it; telemetry then reports a
+	// reason until the directory is re-owned to the worker user.
+	MemoryCgroupsStateDir string
 }
 
 // NewCollector creates a new status collector.
 func NewCollector(cfg CollectorConfig) *Collector {
+	probe := cfg.MemoryCgroupSamples
+	if probe == nil && cfg.EnableMemoryCgroups {
+		probe = nativeMemoryCgroupObservation
+	}
+	memoryCgroups := newMemoryCgroupSampler(probe)
+	memoryCgroups.setStateDir(cfg.MemoryCgroupsStateDir)
 	return &Collector{
 		role:             cfg.Role,
 		clockState:       cfg.ClockState,
@@ -183,11 +227,17 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		pairingDisplay:   cfg.PairingDisplay,
 		cacheReport:      cfg.CacheReport,
 		jobTypes:         cfg.JobTypes,
+		browseRecovery:   cfg.CobrowseJobRecovery,
+		storageWorkspace: cfg.StorageWorkspace,
 		permissions:      cfg.PermissionsProvider,
 		visibleGPUs:      cfg.VisibleGPUs,
 		appPods:          cfg.AppPods,
 		sandboxedModules: cfg.SandboxedModules,
 		nvrHealth:        cfg.NVRHealth,
+		integrations:     cfg.Integrations,
+		memoryCgroups:    memoryCgroups,
+
+		documentParseDefault: cfg.DocumentParseDefault,
 	}
 }
 
@@ -386,12 +436,34 @@ func (c *Collector) statusHeader() *NodeStatus {
 // Collect gathers all status metrics and returns a NodeStatus.
 func (c *Collector) Collect() (*NodeStatus, error) {
 	status := c.statusHeader()
+	if c.storageWorkspace != "" {
+		// The storage worker has no local services or interactive surfaces.
+		// Keep this path separate so a heartbeat cannot start a GPU, desktop,
+		// container, or mesh probe on a small storage appliance.
+		status.Node = NodeInfo{Name: c.nodeName, UptimeSeconds: int64(time.Since(c.startTime).Seconds())}
+		if v, err := mem.VirtualMemory(); err == nil {
+			status.System.MemoryTotalGB = float64(v.Total) / (1 << 30)
+			status.System.MemoryAvailableGB = float64(v.Available) / (1 << 30)
+		}
+		if d, err := disk.Usage(c.storageWorkspace); err == nil {
+			status.System.DiskTotalGB = float64(d.Total) / (1 << 30)
+			status.System.DiskAvailableGB = float64(d.Free) / (1 << 30)
+		}
+		files := c.capabilityPermissions().Files
+		no := false
+		status.Capabilities = &NodeCapabilities{Console: &no, Desktop: &no, Files: &files, GPU: &no, H264: &no}
+		if c.jobTypes != nil {
+			status.Capabilities.JobTypes = c.jobTypes()
+		}
+		return status, nil
+	}
 
 	// Collect node info
 	status.Node = c.collectNodeInfo()
 
 	// Collect system metrics
 	status.System = c.collectSystemMetrics()
+	status.MemoryCgroups = c.memoryCgroups.collect(status.System.MemoryAvailableGB)
 
 	// Collect GPU metrics
 	status.GPU = c.collectGPUMetrics()
@@ -503,6 +575,12 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 		c.applyModelHotswap(status, reported)
 	}
 
+	// Advertise the installed document-parse engines (citadel-cli#2298),
+	// derived from the registry role plus what this pass found running or
+	// materialized. Runs after hotswap so an installed-but-stopped engine it
+	// already listed is classified, not duplicated.
+	status.DocumentParse = c.documentParseEngines(status)
+
 	// Include cached capabilities if available. Copy the cached struct rather
 	// than aliasing it, so populating the per-heartbeat capability flags below
 	// does not mutate the shared cached value (Collect may run concurrently for
@@ -547,7 +625,7 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// Advertise the serving services this build can deploy (embedded ServiceMap
 	// keys) so the fabric can schedule engine-specific deploys only to capable
 	// nodes (aceteam#4483).
-	populateServices(status.Capabilities)
+	populateServices(status.Capabilities, runtime.GOOS, platform.NvidiaGPUCountForCompose, status.Services...)
 
 	// Advertise the live registered handler set rather than a static version or
 	// platform matrix. The provider is wired only after permission/configuration
@@ -555,6 +633,12 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// surfaces never appear dispatchable.
 	if c.jobTypes != nil {
 		status.Capabilities.JobTypes = c.jobTypes()
+	}
+	// Clear a cached value too: unsupported/disabled is never a stale true.
+	status.Capabilities.CobrowseJobRecovery = nil
+	if c.browseRecovery != nil {
+		enabled := c.browseRecovery()
+		status.Capabilities.CobrowseJobRecovery = &enabled
 	}
 
 	// Advertise the generic sandboxed-module runtime availability (citadel-cli
@@ -624,6 +708,13 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 		status.NVR = c.nvrHealth()
 	}
 
+	// Attach declared integration health (citadel-cli#1598). Additive: a nil
+	// provider (no integration declared) leaves NodeStatus.Integrations omitted
+	// exactly as before this change.
+	if c.integrations != nil {
+		status.Integrations = c.integrations()
+	}
+
 	return status, nil
 }
 
@@ -640,12 +731,18 @@ func (c *Collector) WorkerLivenessSnapshot() *WorkerLiveness {
 	return c.workerLiveness()
 }
 
-// populateServices sets AvailableServices to the sorted list of serving
-// services this build knows how to deploy (the embedded services.ServiceMap
-// keys). It advertises what the binary CAN run, not what is currently
-// configured/running, matching the backend's tolerant matching (aceteam#4483).
-func populateServices(caps *NodeCapabilities) {
-	caps.AvailableServices = services.GetAvailableServices()
+// populateServices advertises the runnable host set without confusing unknown
+// GPU evidence with absence. It does not limit the set to configured services.
+func populateServices(caps *NodeCapabilities, goos string, gpuCount func() int, observed ...ServiceInfo) {
+	var serving []string
+	for _, svc := range observed {
+		// Reuse this heartbeat's successful readiness observation. Cached
+		// Engines/configuration and an unready container are not adoption proof.
+		if svc.Name == "vllm" && svc.Status == ServiceStatusRunning && svc.Health == HealthStatusOK && svc.Port > 0 {
+			serving = append(serving, svc.Name)
+		}
+	}
+	caps.AvailableServices = services.AvailableServicesForHost(goos, gpuCount, serving...)
 }
 
 // CollectCompact returns a minimal status suitable for heartbeats.
@@ -680,6 +777,7 @@ func (c *Collector) getNetworkIP() string {
 // collectSystemMetrics gathers CPU, memory, and disk utilization.
 func (c *Collector) collectSystemMetrics() SystemMetrics {
 	metrics := collectCapacityMetrics(nativeCapacityProbes())
+	collectHostMemoryMetrics(&metrics, &c.hostMemory, nativeHostMemoryProbes())
 
 	// Memory
 	if v, err := mem.VirtualMemory(); err == nil {
@@ -853,6 +951,27 @@ func (c *Collector) detectLLMServiceType(serviceName string) string {
 	return EngineTypeFromName(serviceName)
 }
 
+// composeWorkspaceEnv exports the node workspace to compose invocations made
+// from the status collector. Use the process override when present, otherwise
+// the same ~/citadel-node/workspace default the worker resolves. An unresolved
+// home yields no entry rather than an empty CITADEL_WORKSPACE.
+//
+// On a worker started with --workspace, cmd's exportWorkspaceEnv publishes the
+// resolved absolute flag value as CITADEL_WORKSPACE at startup
+// (aceteam-ai/citadel-cli#2067), so the env override below is exactly the
+// workspace the worker's file-operation handlers use -- flag parity without
+// this package knowing about the cmd/ flag.
+func composeWorkspaceEnv() []string {
+	if dir := os.Getenv("CITADEL_WORKSPACE"); dir != "" {
+		return []string{"CITADEL_WORKSPACE=" + dir}
+	}
+	home, err := platform.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	return []string{"CITADEL_WORKSPACE=" + filepath.Join(home, "citadel-node", "workspace")}
+}
+
 // getDockerComposeStatus checks if a manifest-declared service is running.
 //
 // The `ps` output is PROJECT-wide, not file-wide: citadel passes no `-p` (#528)
@@ -877,6 +996,10 @@ func (c *Collector) getDockerComposeStatus(composeFile, serviceName string) stri
 	args := append([]string{"-f", composeFile}, compose.EnvFileArgs(composeFile)...)
 	args = append(args, "ps", "--format", "json")
 	cmd := catalog.SelectContainerRuntime().ComposeCommand(args...)
+	// `compose ps` interpolates the file, so a workspace-bind compose
+	// (transcribe's :? guard, meeting's :- default) needs CITADEL_WORKSPACE just
+	// like every other citadel compose path (#1783).
+	cmd.Env = append(os.Environ(), composeWorkspaceEnv()...)
 	output, err := cmd.Output()
 	if err != nil {
 		return ServiceStatusError

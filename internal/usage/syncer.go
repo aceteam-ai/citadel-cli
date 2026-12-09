@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -47,6 +48,12 @@ type Syncer struct {
 	interval  time.Duration
 	batchSize int
 	logFn     func(level, msg string)
+
+	// pruneMu guards lastPrune. SyncOnce may be called concurrently and the
+	// background loop reads the same field, so both the check and the update
+	// happen under it.
+	pruneMu   sync.Mutex
+	lastPrune time.Time
 }
 
 // NewSyncer creates a new usage syncer.
@@ -68,6 +75,14 @@ func NewSyncer(cfg SyncerConfig) *Syncer {
 	}
 }
 
+// Synced rows are kept for a while so a recent record is still inspectable
+// locally, then pruned. Pruning runs at most once per pruneEvery, separate from
+// the (shorter) sync interval.
+const (
+	syncedRetention = 30 * 24 * time.Hour
+	pruneEvery      = time.Hour
+)
+
 // Start runs the sync loop until the context is cancelled.
 // On shutdown, performs a final drain to publish any remaining records.
 func (s *Syncer) Start(ctx context.Context) error {
@@ -77,20 +92,22 @@ func (s *Syncer) Start(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			// Final drain: try to sync remaining records with a short timeout
+			// Final drain: try to sync remaining records with a short timeout.
+			// The store is shutting down, so do not prune here; the next start
+			// does that.
 			drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			s.syncOnce(drainCtx)
+			s.syncOnce(drainCtx, false)
 			cancel()
 			return ctx.Err()
 		case <-ticker.C:
-			s.syncOnce(ctx)
+			s.syncOnce(ctx, true)
 		}
 	}
 }
 
 // SyncOnce performs a single sync cycle. Exported for testing.
 func (s *Syncer) SyncOnce(ctx context.Context) {
-	s.syncOnce(ctx)
+	s.syncOnce(ctx, true)
 }
 
 // maxDrainPages bounds how many QueryUnsynced pages one syncOnce drains, so a
@@ -104,8 +121,10 @@ const maxDrainPages = 10000
 // partway through a page never re-sends an already-published record on the next
 // cycle (exactly-once at the ledger, combined with the unique-job_id INSERT OR
 // IGNORE dedup on the insert side). The first publish error ends the cycle; the
-// unpublished remainder stays unsynced and is retried next cycle.
-func (s *Syncer) syncOnce(ctx context.Context) {
+// unpublished remainder stays unsynced and is retried next cycle. When prune is
+// true it also removes synced rows past syncedRetention, at most once per
+// pruneEvery.
+func (s *Syncer) syncOnce(ctx context.Context, prune bool) {
 	published := 0
 	for page := 0; page < maxDrainPages; page++ {
 		if ctx.Err() != nil {
@@ -136,6 +155,32 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 	}
 	if published > 0 {
 		s.log("info", fmt.Sprintf("usage sync: published %d records", published))
+	}
+	if prune {
+		s.pruneSynced(ctx)
+	}
+}
+
+// pruneSynced removes synced records older than syncedRetention, at most once
+// per pruneEvery. A cancelled context skips pruning so shutdown is not delayed.
+func (s *Syncer) pruneSynced(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+	now := time.Now()
+	if !s.lastPrune.IsZero() && now.Sub(s.lastPrune) < pruneEvery {
+		return
+	}
+	n, err := s.store.PruneSyncedBefore(ctx, now.Add(-syncedRetention))
+	if err != nil {
+		s.log("warning", fmt.Sprintf("usage prune: %v", err))
+		return
+	}
+	s.lastPrune = now
+	if n > 0 {
+		s.log("info", fmt.Sprintf("usage prune: removed %d synced records", n))
 	}
 }
 

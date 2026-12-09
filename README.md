@@ -211,6 +211,14 @@ Or as a one-liner:
 brew install aceteam-ai/tap/citadel
 ```
 
+> **Note for sign-in autostart.** The macOS setup page and
+> `citadel worker autostart enable` install a per-user LaunchAgent that runs
+> Citadel at sign-in. It refuses an executable when any folder above the
+> binary is writable by group or other -- which includes an Intel Homebrew
+> `/usr/local/bin` (typically `user:admin` 775). If the agent refuses the
+> Homebrew path, install Citadel under `~/.local/bin` instead (the one-line
+> installer above does this).
+
 #### Go Install
 
 If you have Go 1.21+ installed:
@@ -260,6 +268,24 @@ iwr -useb https://raw.githubusercontent.com/aceteam-ai/citadel-cli/main/install.
 
 This will automatically download, install, and add Citadel to your PATH.
 
+**Optional graphical setup:** Download the `citadel_vX.Y.Z_windows_amd64_setup.exe`
+or `citadel_vX.Y.Z_windows_arm64_setup.exe` asset for your device from the
+[releases page](https://github.com/aceteam-ai/citadel-cli/releases). It installs
+to `%LOCALAPPDATA%\Citadel` without administrator access, adds a Start menu
+shortcut that opens `citadel local setup`, and registers a per-user uninstaller.
+The uninstaller removes the installed binary and shortcut while retaining user
+data. It asks the background worker to stop and removes this installation's
+sign-in autostart entry. Installing again asks an existing worker to stop before
+replacing the binary; run
+`citadel work --background` to resume it, or sign in again if autostart is on.
+The version shown in Windows Apps is the setup version and may lag after a CLI
+self-update until setup is run again.
+The setup executable is included in the signed release checksum manifest, but
+is not Authenticode-signed. SmartScreen may warn, and Smart App Control may
+block it without a bypass. The PowerShell installer above is the default
+verified path: it checks the release signature and archive digest before
+installing. Use that path if you cannot verify a downloaded setup executable.
+
 **Option 2: Windows Package Manager (winget)**
 
 Once published to winget (coming soon):
@@ -286,6 +312,23 @@ winget install AceTeam.Citadel
 ## Updating
 
 Citadel includes built-in auto-update detection. When running `citadel work`, it checks for updates once per day and notifies you if a new version is available.
+
+Fresh installs enable automatic updates by default: `install.sh` and the first `citadel init` record `auto_update: true` when no update state exists yet. Nodes that already have `update/state.json` keep their saved setting. Homebrew- and desktop-managed binaries keep their existing manual update paths.
+
+To opt out on a new node, use any of:
+
+```bash
+# Installer argument
+curl -fsSL https://get.aceteam.ai/citadel | sudo -E CITADEL_AUTHKEY=xxx bash -s -- --no-auto-update
+
+# Or during init
+sudo citadel init --no-auto-update
+
+# Or via the environment
+CITADEL_AUTO_UPDATE=false sudo -E CITADEL_AUTHKEY=xxx bash install.sh
+```
+
+After setup, `citadel update disable` (and `citadel update enable`) remains the runtime toggle. Check the persisted setting with `citadel update status`; it prints `Auto-update: true` or `Auto-update: false`.
 
 ### Update Methods by Installation Type
 
@@ -498,14 +541,14 @@ A remote E2E test script validates the full first-time user experience on a Wind
 
 # Full test (all phases)
 PYTHON=~/.venvs/winrm/bin/python3 ./scripts/windows-e2e-test.sh \
-  --host 192.168.2.207 --user acewin --password 'P@ssword' \
+  --host 192.168.50.207 --user acewin --password 'P@ssword' \
   --authkey tskey-auth-xxx
 
 # Dry run (show commands without executing)
-./scripts/windows-e2e-test.sh --dry-run --host 192.168.2.207 ...
+./scripts/windows-e2e-test.sh --dry-run --host 192.168.50.207 ...
 
 # Run a single phase: clean, install, provision, or verify
-./scripts/windows-e2e-test.sh verify --host 192.168.2.207 ...
+./scripts/windows-e2e-test.sh verify --host 192.168.50.207 ...
 ```
 
 See `scripts/windows-e2e-test.sh` for all options and WinRM setup instructions.

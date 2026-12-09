@@ -246,6 +246,7 @@ func TestStartManagedCobrowseReadoptsAfterRestart(t *testing.T) {
 	orphanRecord(t, m, id, nil)
 
 	startManagedCobrowse(m)
+	env.joinObserver(t, m, id)
 
 	if !detachedWorker.Load() {
 		t.Fatal("helper must mark the process as the managed worker")
