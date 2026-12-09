@@ -78,7 +78,11 @@ var egressRelayAllowLANCmd = &cobra.Command{
 	Long: `By default the relay refuses to CONNECT to RFC1918 private addresses,
 loopback, link-local, and the 100.64.0.0/10 CGNAT/mesh range -- an authorized
 peer can egress to the public internet through this node but cannot pivot
-into this node's own LAN or mesh. 'allow-lan on' disables that deny-list.`,
+into this node's own LAN or mesh. 'allow-lan on' disables that deny-list for
+other hosts. The relay never reaches this node's own addresses (loopback, its
+interface and mesh addresses) on any port, in either mode. Docker bridge
+container addresses are not this node's own: with 'allow-lan on' an engine on
+its container IP stays reachable, so leave it off on a node that runs engines.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		switch args[0] {

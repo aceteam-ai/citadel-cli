@@ -144,6 +144,12 @@ func TestReasoningEffortReachesEngine(t *testing.T) {
 				if serveReadinessProbe(w, r) {
 					return
 				}
+				if r.URL.Path == "/api/ps" {
+					// Not this test's subject; a failed residency probe falls through
+					// to the normal path (citadel-cli#1568).
+					http.NotFound(w, r)
+					return
+				}
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 					t.Errorf("decode engine request: %v", err)
 				}

@@ -212,13 +212,14 @@ assessment and an optional non-NVIDIA spike. Two ideas are worth adding to
 
 - **Per-hardware image variants.** Each LocalAI gallery entry carries one
   image per target (cpu, cuda-12/13, hipblas, intel-sycl, vulkan, l4t,
-  metal-darwin). Our darwin compose variants
-  (`services/compose_variants_{other,darwin}.go`) are an ad-hoc,
-  two-target version of the same thing. A field such as
-  `Variants map[HardwareTarget]ComposeVariant` would let darwin, and any
-  future AMD/Intel/Vulkan target, be data rather than build tags, and would
-  make "this engine has no variant for this hardware" explicit instead of
-  silently dropped.
+  metal-darwin). Our darwin and Linux CPU-GPU split was an ad-hoc,
+  two-target version of the same thing; `services.EngineVariants` now carries
+  it as data (`HardwareTarget` -> `ComposeVariant`) for linux-nvidia,
+  linux-cpu and darwin-cpu (citadel-cli#1367), with explicit unsupported
+  entries instead of silent gaps. A field such as
+  `Variants map[HardwareTarget]ComposeVariant` on `EngineSpec` would let that
+  table, and any future AMD/Intel/Vulkan target, travel with the rest of an
+  engine's spec rather than a package-level registry.
 - **Licence metadata per engine.** LocalAI records a licence on every
   backend entry, and its gallery mixes permissive and non-commercial
   backends. We have the same mix (Chatterbox MIT, OmniVoice CC-BY-NC, the

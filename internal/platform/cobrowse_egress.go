@@ -336,9 +336,11 @@ func (m *CobrowseSessionManager) startEgressSweep() {
 		return
 	}
 	stop := make(chan struct{})
-	m.egressSweepStop = stop
+	done := make(chan struct{})
+	m.egressSweepStop, m.egressSweepDone = stop, done
 	m.mu.Unlock()
 	go func() {
+		defer close(done)
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
@@ -352,13 +354,20 @@ func (m *CobrowseSessionManager) startEgressSweep() {
 	}()
 }
 
+// stopEgressSweep ends the sweep goroutine and waits for it to return, so a
+// caller that is about to tear down its process seams (or shut the manager
+// down) cannot race a sweep still in flight (citadel-cli#1894).
 func (m *CobrowseSessionManager) stopEgressSweep() {
 	m.mu.Lock()
-	if m.egressSweepStop != nil {
-		close(m.egressSweepStop)
-		m.egressSweepStop = nil
-	}
+	stop, done := m.egressSweepStop, m.egressSweepDone
+	m.egressSweepStop, m.egressSweepDone = nil, nil
 	m.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func (s *cobrowseSession) egressGuarded() bool {

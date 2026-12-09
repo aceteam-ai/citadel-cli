@@ -80,13 +80,14 @@ No release key is stored in GitHub or given to the CI workflow.
    a copy, but the signer requires equality with the successful workflow log.
    This prevents replacement of both the archives and unsigned manifest from
    being mistaken for the original CI output. Missing/deleted logs fail closed.
-4. Complete the separate Apple-only Stage A described below. On the operator's
-   offline-key release machine, with a clean current-main checkout and
-   authenticated GitHub CLI, use the receipt digest received directly from the
-   Stage A operator:
+4. Complete the separate Apple-only Stage A and the Windows stage described
+   below. On the operator's offline-key release machine, with a clean
+   current-main checkout and authenticated GitHub CLI, use the receipt digests
+   received directly from those stage operators:
 
    ```bash
    export CITADEL_APPLE_STAGE_A_SHA256='paste-stage-a-sha256-here'
+   export CITADEL_WINDOWS_STAGE_SHA256='paste-windows-stage-sha256-here'
    scripts/release.sh --sign-draft vX.Y.Z
    ```
 
@@ -98,7 +99,7 @@ No release key is stored in GitHub or given to the CI workflow.
    local key and sign. It self-verifies the signature, re-reads the draft to
    reject changes, replaces the manifest and uploads the signature, checks the
    upload, and leaves a signed draft. After inspecting the draft, run
-   `scripts/release.sh --publish-draft vX.Y.Z` with the same receipt digest still
+   `scripts/release.sh --publish-draft vX.Y.Z` with both receipt digests still
    set. Publication re-verifies the existing signature and source, publishes by
    the original release ID, checks the created tag and updates the package tap.
 
@@ -114,6 +115,25 @@ the result and leaves a draft. After inspection, the separate
 `scripts/release.sh --publish-draft vX.Y.Z` verifies and publishes it.
 See [macOS maintainer notarization](macos-notarization.md) for
 keychain setup, Gatekeeper behavior and partial-draft recovery.
+
+A Windows stage runs between the Apple stage and manifest signing (the two
+platform stages may run in either order): `scripts/sign-windows-draft.sh vX.Y.Z
+--windows-only` Authenticode-signs every Windows executable in the draft and
+uploads a Windows receipt. Manifest signing then also requires
+`CITADEL_WINDOWS_STAGE_SHA256`, the digest that stage printed, and refuses a
+draft whose Windows receipt is missing or does not match the Windows assets.
+The full order is CI draft, Apple stage, Windows stage, `--sign-draft`,
+`--publish-draft`. See [Windows code signing](windows-code-signing.md).
+
+### Engine image smoke step
+
+Before the `VERSION` bump PR merges, the release operator runs
+`scripts/smoke-llamacpp-image.sh --model <small.gguf>` (and once more with
+`--variant cpu`) against the llama.cpp image pinned in the embedded compose
+files, using a small local GGUF. It does not run in CI because it needs a model
+file and a container runtime. A failure blocks the release until the pin is
+fixed or bumped. The pin, its tests and the bump procedure are in
+[llama.cpp engine image pin](llamacpp-image-pin.md).
 
 ### Where tags are created
 

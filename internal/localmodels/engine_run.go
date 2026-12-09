@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -40,17 +41,9 @@ func RunWindowsEngine(ctx context.Context, server, model, keyFile string, port i
 	if err != nil {
 		return err
 	}
-	command := exec.CommandContext(ctx, server, args...)
+	command := windowsEngineCommand(ctx, server, args...)
 	command.Stdout = output
 	command.Stderr = output
-	command.Env = make([]string, 0, len(os.Environ()))
-	for _, item := range os.Environ() {
-		key, _, _ := strings.Cut(item, "=")
-		if strings.HasPrefix(strings.ToUpper(key), "LLAMA_") {
-			continue
-		}
-		command.Env = append(command.Env, item)
-	}
 	if err := command.Start(); err != nil {
 		return fmt.Errorf("start local engine: %w", err)
 	}
@@ -76,6 +69,23 @@ func RunWindowsEngine(ctx context.Context, server, model, keyFile string, port i
 	return nil
 }
 
+// windowsEngineCommand keeps backend discovery in the verified binary tree.
+// llama.cpp scans its current directory for backend DLLs before serving.
+func windowsEngineCommand(ctx context.Context, server string, args ...string) *exec.Cmd {
+	command := exec.CommandContext(ctx, server, args...)
+	command.Dir = filepath.Dir(server)
+	command.Env = make([]string, 0, len(os.Environ()))
+	for _, item := range os.Environ() {
+		key, _, _ := strings.Cut(item, "=")
+		upper := strings.ToUpper(key)
+		if strings.HasPrefix(upper, "LLAMA_") || strings.HasPrefix(upper, "GGML_") {
+			continue
+		}
+		command.Env = append(command.Env, item)
+	}
+	return command
+}
+
 func waitForWindowsEngine(ctx context.Context, port int, done <-chan error) (error, bool) {
 	deadline, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -98,6 +108,18 @@ func waitForWindowsEngine(ctx context.Context, port int, done <-chan error) (err
 		if err == nil {
 			_ = response.Body.Close()
 			if response.StatusCode == http.StatusOK {
+				// A different listener can win the port between selection and
+				// launch. Give a bind failure time to exit before advertising it.
+				settle := time.NewTimer(500 * time.Millisecond)
+				select {
+				case err := <-done:
+					settle.Stop()
+					return fmt.Errorf("local engine exited before readiness: %v", err), true
+				case <-deadline.Done():
+					settle.Stop()
+					return fmt.Errorf("local engine did not become ready: %w", deadline.Err()), false
+				case <-settle.C:
+				}
 				return nil, false
 			}
 		}

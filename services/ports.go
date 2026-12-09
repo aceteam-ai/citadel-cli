@@ -121,6 +121,11 @@ const (
 	EnvRadiologyHostPort = "CITADEL_RADIOLOGY_HOST_PORT"
 	// PAW compile is a loopback-only catalog module, separate from OmniVoice.
 	EnvPAWCompileHostPort = "CITADEL_PAW_COMPILE_HOST_PORT"
+	// EnvGraniteDoclingHostPort carries the host port for the granite-docling
+	// document_parse engine (an embedded ServiceMap compose serving the OpenAI
+	// API on :8000), so `${CITADEL_GRANITE_DOCLING_HOST_PORT}` resolves at
+	// `docker compose up`.
+	EnvGraniteDoclingHostPort = "CITADEL_GRANITE_DOCLING_HOST_PORT"
 )
 
 // Citadel-assigned host ports for the pre-packaged compose services. These are
@@ -245,6 +250,14 @@ const (
 	// PAW compile keeps container port 8100; its catalog host publish uses the
 	// next slot after radiology. See aceteam-ai/aceteam-aep#135 S1.
 	PAWCompileHostPort = 8217
+	// granite-docling: IBM Granite Docling V2 (document_parse engine, DocLang
+	// output) served by an OpenAI-compatible vLLM server
+	// (services/compose/granite-docling.yml, citadel-cli#2298). Next free slot
+	// in the 8200 block after paw-compile's 8217. An embedded ServiceMap
+	// compose, so its container serves on :8000 and this is the HOST publish,
+	// bound to 127.0.0.1 only: no auth of its own, and its consumer is the
+	// node's own docparse adapter.
+	GraniteDoclingHostPort = 8218
 )
 
 // defaultVLLMHostPort is the vLLM host port when CITADEL_VLLM_HOST_PORT is unset.
@@ -352,46 +365,48 @@ const WyzeBridgeRTSPPort = 8554
 // unions this with the apps catalog and the parsed compose files to prove no two
 // host ports clash.
 var ServiceHostPorts = map[string]int{
-	"llamacpp":      LlamacppHostPort,
-	"vllm":          VLLMHostPort,
-	"extraction":    ExtractionHostPort,
-	"diffusers":     DiffusersHostPort,
-	"claudecode":    ClaudecodeHostPort,
-	"hermes":        HermesHostPort,
-	"storage":       StorageHostPort,
-	"meeting":       MeetingdHostPort,
-	"meeting-cdp":   MeetingCDPHostPort,
-	"gotenberg":     GotenbergHostPort,
-	"bonsai":        BonsaiHostPort,
-	"kokoro":        TTSHostPort,
-	"nvr":           FrigateHostPort,
-	"unlimited-ocr": UnlimitedOCRHostPort,
-	"omnivoice":     OmniVoiceHostPort,
-	"voice-clone":   VoiceCloneHostPort,
-	"radiology":     RadiologyHostPort,
-	"paw-compile":   PAWCompileHostPort,
+	"llamacpp":        LlamacppHostPort,
+	"vllm":            VLLMHostPort,
+	"extraction":      ExtractionHostPort,
+	"diffusers":       DiffusersHostPort,
+	"claudecode":      ClaudecodeHostPort,
+	"hermes":          HermesHostPort,
+	"storage":         StorageHostPort,
+	"meeting":         MeetingdHostPort,
+	"meeting-cdp":     MeetingCDPHostPort,
+	"gotenberg":       GotenbergHostPort,
+	"bonsai":          BonsaiHostPort,
+	"kokoro":          TTSHostPort,
+	"nvr":             FrigateHostPort,
+	"unlimited-ocr":   UnlimitedOCRHostPort,
+	"omnivoice":       OmniVoiceHostPort,
+	"voice-clone":     VoiceCloneHostPort,
+	"radiology":       RadiologyHostPort,
+	"paw-compile":     PAWCompileHostPort,
+	"granite-docling": GraniteDoclingHostPort,
 }
 
 // serviceHostPortEnv maps each managed service to the compose env-var that
 // carries its host port.
 var serviceHostPortEnv = map[string]string{
-	"llamacpp":      EnvLlamacppHostPort,
-	"vllm":          EnvVLLMHostPort,
-	"extraction":    EnvExtractionHostPort,
-	"diffusers":     EnvDiffusersHostPort,
-	"claudecode":    EnvClaudecodeHostPort,
-	"hermes":        EnvHermesHostPort,
-	"meeting":       EnvMeetingdHostPort,
-	"meeting-cdp":   EnvMeetingCDPHostPort,
-	"gotenberg":     EnvGotenbergHostPort,
-	"bonsai":        EnvBonsaiHostPort,
-	"kokoro":        EnvTTSHostPort,
-	"nvr":           EnvFrigateHostPort,
-	"unlimited-ocr": EnvUnlimitedOCRHostPort,
-	"omnivoice":     EnvOmniVoiceHostPort,
-	"voice-clone":   EnvVoiceCloneHostPort,
-	"radiology":     EnvRadiologyHostPort,
-	"paw-compile":   EnvPAWCompileHostPort,
+	"llamacpp":        EnvLlamacppHostPort,
+	"vllm":            EnvVLLMHostPort,
+	"extraction":      EnvExtractionHostPort,
+	"diffusers":       EnvDiffusersHostPort,
+	"claudecode":      EnvClaudecodeHostPort,
+	"hermes":          EnvHermesHostPort,
+	"meeting":         EnvMeetingdHostPort,
+	"meeting-cdp":     EnvMeetingCDPHostPort,
+	"gotenberg":       EnvGotenbergHostPort,
+	"bonsai":          EnvBonsaiHostPort,
+	"kokoro":          EnvTTSHostPort,
+	"nvr":             EnvFrigateHostPort,
+	"unlimited-ocr":   EnvUnlimitedOCRHostPort,
+	"omnivoice":       EnvOmniVoiceHostPort,
+	"voice-clone":     EnvVoiceCloneHostPort,
+	"radiology":       EnvRadiologyHostPort,
+	"paw-compile":     EnvPAWCompileHostPort,
+	"granite-docling": EnvGraniteDoclingHostPort,
 }
 
 // HostPortEnv returns "KEY=value" entries for every citadel-managed host port,
@@ -581,6 +596,19 @@ func AllocateAppPodPort(inUse func(int) bool) (int, error) {
 		AppPodPortRangeStart, AppPodPortRangeEnd, AppPodPortRangeEnd-AppPodPortRangeStart+1)
 }
 
+// InstancePortRange is the host-port range the platform assigns verbatim to
+// BYOC instances (internal/jobs instance records); it is documented, not
+// allocated here, so it is a constant only for consumers that must stay clear
+// of it.
+const (
+	InstancePortRangeStart = 18800
+	InstancePortRangeEnd   = 18899
+)
+
+// OllamaHostPort is the native Ollama port (a managed or host-supervised
+// Ollama listens here).
+const OllamaHostPort = 11434
+
 // fixedComposeHostPorts are embedded compose services that publish a FIXED,
 // well-known host port NOT managed through the ${CITADEL_*_HOST_PORT} registry
 // and deliberately NOT listed in ReservedCitadelPorts -- they are owned by their
@@ -624,4 +652,36 @@ func InRangeReservedHostPorts() map[int]bool {
 		}
 	}
 	return reserved
+}
+
+// LaneUnavailableHostPort reports whether port is one a mesh chat loopback lane
+// must not use, and what owns it. ClaimedHostPorts alone is not enough for a lane:
+// a lane binds a loopback port that must stay free for good, so it also avoids
+// every managed engine/module host port (ServiceHostPorts, which resolves any
+// operator override), sglang and Ollama's native ports, and the ranges citadel or
+// the platform allocate from at run time (catalog apps, hosted-app pods, BYOC
+// instances). The module block has no range constant: its registered ports are
+// the ServiceHostPorts entries.
+func LaneUnavailableHostPort(port int) (string, bool) {
+	if owner, ok := ClaimedHostPorts()[port]; ok {
+		return owner, true
+	}
+	for name, p := range ServiceHostPorts {
+		if p == port {
+			return "managed service " + name, true
+		}
+	}
+	switch {
+	case port == SGLangHostPort:
+		return "sglang", true
+	case port == OllamaHostPort:
+		return "ollama", true
+	case port >= AppsPortRangeStart && port <= AppsPortRangeEnd:
+		return "catalog app port range", true
+	case port >= AppPodPortRangeStart && port <= AppPodPortRangeEnd:
+		return "hosted-app pod port range", true
+	case port >= InstancePortRangeStart && port <= InstancePortRangeEnd:
+		return "instance port range", true
+	}
+	return "", false
 }

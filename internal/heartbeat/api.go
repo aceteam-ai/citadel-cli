@@ -326,6 +326,31 @@ func (p *APIPublisher) publishStatus(ctx context.Context) error {
 	return p.publishMessage(ctx, msg, timestamp)
 }
 
+// heartbeatRetryFloor keeps a missing or tiny server hint from becoming a hot
+// retry immediately after an already rate-limited write.
+const heartbeatRetryFloor = time.Second
+
+// heartbeatRetryWithinTick decides whether a platform 429 on the durable stream
+// can be retried inside this heartbeat tick, and how long that retry waits.
+//
+// A wait above half the interval deliberately returns retry=false: the publisher
+// neither sleeps past the next tick nor issues another stream write. The cost is
+// bounded and documented here: when a long shared-bucket window outlasts half an
+// interval, the next liveness write can be delayed by up to one full interval
+// (the next tick), never longer from this path. Splitting the heartbeat bucket
+// from the consume bucket is platform-side work; this client must not compensate
+// by adding retry load to the shared bucket (citadel-cli#1690).
+func heartbeatRetryWithinTick(rle *redisapi.RateLimitError, now time.Time, interval time.Duration) (wait time.Duration, retry bool) {
+	wait = rle.Wait(now)
+	if wait < heartbeatRetryFloor {
+		wait = heartbeatRetryFloor
+	}
+	if wait > interval/2 {
+		return wait, false
+	}
+	return wait, true
+}
+
 // publishMessage writes one heartbeat to both destinations. It is split out of
 // publishStatus so the write half is testable without a live status collector.
 //
@@ -369,11 +394,8 @@ func (p *APIPublisher) publishMessage(ctx context.Context, msg StatusMessage, ti
 		// the server's Retry-After, only when it fits well inside the interval so
 		// a dropped publish cannot age out liveness and the next tick is never
 		// delayed. A longer hint is left to the next tick.
-		wait := rle.Wait(time.Now())
-		if wait < time.Second {
-			wait = time.Second
-		}
-		if wait <= p.interval/2 {
+		wait, retry := heartbeatRetryWithinTick(rle, time.Now(), p.interval)
+		if retry {
 			select {
 			case <-time.After(wait):
 				streamErr = p.client.StreamAdd(ctx, p.streamName, streamFields, 10000)

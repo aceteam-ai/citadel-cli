@@ -109,15 +109,16 @@ func publishedHostPorts(composeYAML string) ([]int, error) {
 
 	// Map each ${VAR} spelling to its registry value.
 	envValue := map[string]int{
-		services.EnvLlamacppHostPort:     services.LlamacppHostPort,
-		services.EnvVLLMHostPort:         services.VLLMHostPort,
-		services.EnvExtractionHostPort:   services.ExtractionHostPort,
-		services.EnvDiffusersHostPort:    services.DiffusersHostPort,
-		services.EnvClaudecodeHostPort:   services.ClaudecodeHostPort,
-		services.EnvBonsaiHostPort:       services.BonsaiHostPort,
-		services.EnvTTSHostPort:          services.TTSHostPort,
-		services.EnvUnlimitedOCRHostPort: services.UnlimitedOCRHostPort,
-		services.EnvOmniVoiceHostPort:    services.OmniVoiceHostPort,
+		services.EnvLlamacppHostPort:       services.LlamacppHostPort,
+		services.EnvVLLMHostPort:           services.VLLMHostPort,
+		services.EnvExtractionHostPort:     services.ExtractionHostPort,
+		services.EnvDiffusersHostPort:      services.DiffusersHostPort,
+		services.EnvClaudecodeHostPort:     services.ClaudecodeHostPort,
+		services.EnvBonsaiHostPort:         services.BonsaiHostPort,
+		services.EnvTTSHostPort:            services.TTSHostPort,
+		services.EnvUnlimitedOCRHostPort:   services.UnlimitedOCRHostPort,
+		services.EnvOmniVoiceHostPort:      services.OmniVoiceHostPort,
+		services.EnvGraniteDoclingHostPort: services.GraniteDoclingHostPort,
 	}
 
 	var out []int
