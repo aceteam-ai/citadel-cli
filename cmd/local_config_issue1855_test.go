@@ -27,12 +27,33 @@ func issue1855BuildCitadel(t *testing.T, out, version string) {
 	if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("go", "build", "-mod=readonly", "-buildvcs=false", "-o", out,
+	cmd := exec.Command("go", "build", "-mod=readonly", "-modcacherw", "-buildvcs=false", "-o", out,
 		"-ldflags", "-s -w -X github.com/aceteam-ai/citadel-cli/cmd.version="+version, "./cmd/citadel")
 	cmd.Dir = ".."
+	cmd.Env = issue1855BuildEnv(os.Environ())
 	if data, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build citadel fixture %s: %v\n%s", version, err, data)
 	}
+}
+
+// issue1855InitialHome is HOME as the test binary started, before TestMain
+// points HOME at its fixture tree. Package variables initialize first.
+var issue1855InitialHome = os.Getenv("HOME")
+
+// issue1855BuildEnv keeps the nested go build's module and build caches out of
+// the cmd fixture home. A module cache written there is read-only and makes
+// TestMain's fixture cleanup fail. -modcacherw is the second guard.
+func issue1855BuildEnv(environ []string) []string {
+	if issue1855InitialHome == "" {
+		return environ
+	}
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		if !strings.HasPrefix(kv, "HOME=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "HOME="+issue1855InitialHome)
 }
 
 func issue1855WriteExe(t *testing.T, path string) {
@@ -431,6 +452,13 @@ func TestIssue1855SymlinkedInstallVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	issue1855BuildCitadel(t, cellarV1, "v1.0.0")
+	// The nested builds must not leave a read-only module cache in the
+	// fixture home, which TestMain removes after the package's tests.
+	if fixtureHome := os.Getenv("HOME"); fixtureHome != issue1855InitialHome {
+		if _, err := os.Stat(filepath.Join(fixtureHome, "go", "pkg", "mod")); err == nil {
+			t.Fatalf("nested go build wrote a module cache under the fixture home %s", fixtureHome)
+		}
+	}
 	for _, link := range []string{linkV2, linkV1} {
 		if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
 			t.Fatal(err)
