@@ -215,3 +215,33 @@ evictable_external_units:
 		t.Errorf("orphaned external unit still tagged after reconcile: %v", entry)
 	}
 }
+
+// TestReserveDoesNotEvictAllowlistedUnitOnAmbiguousExternalEvidence covers the
+// downstream half of the multi-owner rule: status marks such an engine External
+// with no ExternalUnit (services.ExternalServiceProcesses refuses to pick one of
+// several owning units). That evidence must never stop an allowlisted unit nor
+// count its footprint as a generic managed candidate.
+func TestReserveDoesNotEvictAllowlistedUnitOnAmbiguousExternalEvidence(t *testing.T) {
+	exec := withFakeExternalUnitExec(t)
+	info := svcInfo("ollama", true, 10)
+	info.External = true // multiple owning units: no single ExternalUnit
+	st := fullGPUStatus(info)
+	h, local := newReservationTestHandlerWithManifest(t, externalReservationManifestYAML, st)
+
+	res, err := h.Reserve(testCtx(), testJobID, 6*1024*1024*1024)
+	if err == nil {
+		t.Fatalf("Reserve succeeded (res=%+v), want failure: the only VRAM holder has no attributable unit", res)
+	}
+	if len(exec.actions) != 0 {
+		t.Fatalf("reservation touched a host unit on ambiguous evidence: %v", exec.actions)
+	}
+	if len(local.stopped) != 0 {
+		t.Fatalf("reservation treated the external engine as a managed service: %v", local.stopped)
+	}
+	entry := externalManifestEntry(t, readManifestMap(t, h.ConfigDir), "ollama.service")
+	if entry != nil {
+		if job, tagged := entry["evicted_by_job"]; tagged {
+			t.Fatalf("ambiguous external unit was tagged %v", job)
+		}
+	}
+}

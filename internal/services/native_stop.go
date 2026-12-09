@@ -319,19 +319,25 @@ func stopVerifiedPID(pid int, service NativeService) error {
 // engine is owned by a host systemd unit that is NOT citadel's own -- so citadel
 // did not start it and will not (and, being a different user / Restart=always
 // unit, generally cannot) stop it. The stop call sites report Unit-based
-// guidance instead of signalling a doomed kill. Unit is the owning *.service.
+// guidance instead of signalling a doomed kill. Unit is the owning *.service, or
+// empty when matching processes span more than one unit (no single guidance
+// target).
 type ErrNativeExternallyManaged struct {
 	Unit string
 }
 
 func (e *ErrNativeExternallyManaged) Error() string {
+	if e.Unit == "" {
+		return "native engine is managed outside citadel by host systemd units, and more than one owns matching processes"
+	}
 	return fmt.Sprintf("native engine is managed outside citadel by host systemd unit %s", e.Unit)
 }
 
 // matchingProcessExternallyManaged reports whether a live process matching this
 // service is owned by a systemd *.service unit other than citadel's own -- i.e.
 // an engine citadel did not start. It returns the owning unit for the guidance
-// message. Reuses the SAME enumeration and executable-name matching as
+// message, or an empty unit when more than one unit owns matching processes.
+// Reuses the SAME enumeration and executable-name matching as
 // stopMatchingProcesses (never a command-line substring, #696), so it can only
 // flag the actual engine process, not a `journalctl -u ollama` lookalike.
 func matchingProcessExternallyManaged(service NativeService) (string, bool) {
@@ -342,7 +348,9 @@ func matchingProcessExternallyManaged(service NativeService) (string, bool) {
 // ExternalSupervisorUnitForService reports the host systemd unit owning a live
 // process for this native service, when that process is managed outside citadel.
 // It is the read-side counterpart of ErrNativeExternallyManaged and feeds
-// status.ServiceInfo.ExternalUnit, the allowlist key for host-unit eviction.
+// status.ServiceInfo.ExternalUnit, the allowlist key for host-unit eviction. A
+// true result with an empty unit means externally managed but spread across
+// several units; there is then no evictable unit to name.
 func ExternalSupervisorUnitForService(serviceName string) (string, bool) {
 	service, ok := NativeServices[serviceName]
 	if !ok {
@@ -351,9 +359,17 @@ func ExternalSupervisorUnitForService(serviceName string) (string, bool) {
 	return matchingProcessExternallyManaged(service)
 }
 
-// ExternalServiceProcesses returns the host unit and every live PID matching
-// this service that belongs to an external supervisor. Reservation planning
-// uses the PIDs to attribute live nvidia-smi VRAM to a host-managed engine.
+// ExternalServiceProcesses returns the single host unit owning every live PID
+// matching this service that belongs to an external supervisor, and those PIDs.
+// Reservation planning uses the PIDs to attribute live nvidia-smi VRAM to a
+// host-managed engine; eviction then names the returned unit.
+//
+// A bool true with an empty unit means "externally managed, but not attributable
+// to one unit": matching processes span more than one host unit. Callers must
+// treat that as no evictable unit (never pick one) while still refusing to
+// manage the engine as if citadel started it. Attributing all of the PIDs to the
+// first unit seen would let another unit's VRAM justify stopping a unit that
+// does not hold it.
 func ExternalServiceProcesses(serviceName string) (string, []int, bool) {
 	service, ok := NativeServices[serviceName]
 	if !ok {
@@ -368,8 +384,8 @@ func externalServiceProcesses(service NativeService) (string, []int, bool) {
 		return "", nil, false
 	}
 	self := os.Getpid()
-	var unit string
-	var pids []int
+	pidsByUnit := map[string][]int{}
+	var order []string
 	for _, entry := range entries {
 		if entry.pid <= 1 || entry.pid == self {
 			continue
@@ -377,17 +393,28 @@ func externalServiceProcesses(service NativeService) (string, []int, bool) {
 		if !processMatchesService(service, entry.cmdline) {
 			continue
 		}
-		if owner, external := externalSupervisorUnit(entry.pid); external {
-			if unit == "" {
-				unit = owner
-			}
-			pids = append(pids, entry.pid)
+		owner, external := externalSupervisorUnit(entry.pid)
+		if !external {
+			continue
 		}
+		owner = strings.TrimSpace(owner)
+		if owner == "" {
+			continue
+		}
+		if _, seen := pidsByUnit[owner]; !seen {
+			order = append(order, owner)
+		}
+		pidsByUnit[owner] = append(pidsByUnit[owner], entry.pid)
 	}
-	if len(pids) == 0 {
+	switch len(order) {
+	case 0:
 		return "", nil, false
+	case 1:
+		unit := order[0]
+		return unit, pidsByUnit[unit], true
+	default:
+		return "", nil, true
 	}
-	return unit, pids, true
 }
 
 // stopMatchingProcesses is the fallback for an engine citadel did not start.

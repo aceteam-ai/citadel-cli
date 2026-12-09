@@ -110,6 +110,12 @@ func leafOwningUnit(path string) (unit string, isService bool) {
 // deliberately does NOT attempt `sudo systemctl stop` unattended: it did not
 // install the unit, has no sudo, and stopping it could disrupt dependents.
 func ExternallyManagedGuidance(serviceName, unit string) string {
+	if strings.TrimSpace(unit) == "" {
+		return fmt.Sprintf(
+			"%s is managed outside citadel by host systemd units; citadel will not stop it.\n"+
+				"  More than one unit owns matching processes, so name the serving unit explicitly with sudo systemctl stop <unit>.",
+			serviceName)
+	}
 	ctl := strings.TrimSuffix(unit, ".service")
 	return fmt.Sprintf(
 		"%s is managed outside citadel by host systemd unit %s; citadel will not stop it.\n"+

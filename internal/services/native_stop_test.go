@@ -535,3 +535,76 @@ func TestStopNativeServiceExternalCheckDoesNotBlockLegitKill(t *testing.T) {
 	}
 	assertExited(t, engine, "a non-externally-managed engine")
 }
+
+// TestExternalServiceProcessesReportsNoUnitWhenOwnersDiffer pins the evidence
+// rule reservation planning relies on: when matching engine processes are owned
+// by two different host units, there is no single evictable unit. Returning the
+// first unit with both PIDs would attribute the second unit's VRAM to the first
+// and could let a reservation stop a unit that does not actually hold it.
+func TestExternalServiceProcessesReportsNoUnitWhenOwnersDiffer(t *testing.T) {
+	bin := uniqueBinaryName(t)
+	name := registerTestEngine(t, NativeService{Name: bin, Binary: bin, Port: 1})
+
+	origList := listProcesses
+	listProcesses = func() ([]processEntry, error) {
+		return []processEntry{
+			{pid: 41001, cmdline: bin + " serve"},
+			{pid: 41002, cmdline: bin + " serve"},
+		}, nil
+	}
+	t.Cleanup(func() { listProcesses = origList })
+
+	withExternalSupervisorStub(t, func(pid int) (string, bool) {
+		switch pid {
+		case 41001:
+			return "unit-a.service", true
+		case 41002:
+			return "unit-b.service", true
+		default:
+			return "", false
+		}
+	})
+
+	unit, pids, external := ExternalServiceProcesses(name)
+	if !external {
+		t.Fatal("ExternalServiceProcesses reported not external, want externally managed")
+	}
+	if unit != "" {
+		t.Errorf("unit = %q, want empty (no single owning unit)", unit)
+	}
+	if len(pids) != 0 {
+		t.Errorf("pids = %v, want none: no unit may claim another unit's PIDs/VRAM", pids)
+	}
+	if got, external := ExternalSupervisorUnitForService(name); got != "" || !external {
+		t.Errorf("ExternalSupervisorUnitForService = (%q, %t), want (\"\", true)", got, external)
+	}
+}
+
+// TestExternalServiceProcessesGroupsPIDsBySingleOwner is the happy-path half:
+// several matching PIDs under the SAME unit still resolve to that unit and its
+// own PIDs, so reservation planning keeps working for the ordinary case.
+func TestExternalServiceProcessesGroupsPIDsBySingleOwner(t *testing.T) {
+	bin := uniqueBinaryName(t)
+	name := registerTestEngine(t, NativeService{Name: bin, Binary: bin, Port: 1})
+
+	origList := listProcesses
+	listProcesses = func() ([]processEntry, error) {
+		return []processEntry{
+			{pid: 41011, cmdline: bin + " serve"},
+			{pid: 41012, cmdline: bin + " serve"},
+		}, nil
+	}
+	t.Cleanup(func() { listProcesses = origList })
+
+	withExternalSupervisorStub(t, func(pid int) (string, bool) {
+		return "ollama.service", pid == 41011 || pid == 41012
+	})
+
+	unit, pids, external := ExternalServiceProcesses(name)
+	if !external || unit != "ollama.service" {
+		t.Fatalf("ExternalServiceProcesses = (%q, %v, %t), want (ollama.service, pids, true)", unit, pids, external)
+	}
+	if len(pids) != 2 {
+		t.Errorf("pids = %v, want both matching PIDs", pids)
+	}
+}

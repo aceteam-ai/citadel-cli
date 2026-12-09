@@ -154,8 +154,12 @@ func (c *Collector) collectManagedEngineStatus(running map[string]bool) []Servic
 		}
 		// A host-managed engine (systemd ollama.service, an adopted vLLM, ...)
 		// is an external unit: reservation planning may evict it only when the
-		// node allowlists that exact unit (citadel-cli#2368).
-		if unit, ok := nativesvc.ExternalSupervisorUnitForService(name); ok {
+		// node allowlists that exact unit (citadel-cli#2368). When more than one
+		// unit owns matching processes there is no single unit to name, so the
+		// External flag keeps it out of managed preemption without inventing an
+		// allowlist key from incomplete evidence.
+		if unit, external := nativesvc.ExternalSupervisorUnitForService(name); external {
+			info.External = true
 			info.ExternalUnit = unit
 		}
 		responded := false

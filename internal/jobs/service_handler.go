@@ -33,6 +33,12 @@ import (
 // serviceManifest is a minimal subset of the citadel.yaml manifest used by
 // the service handler.  It lives here (not in cmd/) to avoid import cycles.
 type serviceManifest struct {
+	// Node is the node's own identity block. Only name is read here: a mesh
+	// chat lane names its target peer, and the local-manifest hold must apply
+	// only when that target is this node (citadel-cli#2368).
+	Node struct {
+		Name string `yaml:"name"`
+	} `yaml:"node"`
 	Services []manifestService `yaml:"services"`
 	// PinnedServices is the node-wide allowlist of services that must NEVER be
 	// preempted to make room for another deploy (citadel-cli#577). Mirrors
@@ -1445,7 +1451,9 @@ func buildPreemptCandidates(st *status.NodeStatus, exclude string, pinned map[st
 		// Host-managed engines are NOT part of deploy preemption: citadel did
 		// not start them and must not stop them for a SERVICE_START. Job-scoped
 		// reservations opt them in separately, per allowlisted unit (#2368).
-		if s.ExternalUnit != "" {
+		// External also excludes an externally managed engine whose matching
+		// processes span several units and therefore has no single evictable one.
+		if s.ExternalUnit != "" || s.External {
 			continue
 		}
 		var vram uint64

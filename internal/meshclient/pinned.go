@@ -33,12 +33,18 @@ func NewPinnedHandler(next http.Handler, target, model string) http.Handler {
 	return NewPinnedHandlerWithHold(next, target, model, nil)
 }
 
-// NewPinnedHandlerWithHold is NewPinnedHandler plus the local reservation check.
-// held reports whether a model is currently evicted by a job-scoped reservation;
-// when it does, the lane answers 503 with Retry-After and a model_held body and
-// NEVER forwards (the peer's engine is down by design, so forwarding would only
-// surface a connection reset). A nil held predicate preserves the old behavior.
-func NewPinnedHandlerWithHold(next http.Handler, target, model string, held func(string) (ModelHold, bool)) http.Handler {
+// ModelHoldFunc reports whether model is currently evicted by a job-scoped
+// reservation. It receives the lane's resolved target as well as the model: a
+// local reservation only explains an unavailable model when that target is THIS
+// node, so a lane forwarding to a different peer must keep forwarding.
+type ModelHoldFunc func(target, model string) (ModelHold, bool)
+
+// NewPinnedHandlerWithHold is NewPinnedHandler plus the reservation check. When
+// the lane's target and model are held, the lane answers 503 with Retry-After
+// and a model_held body and NEVER forwards (the engine is down by design, so
+// forwarding would only surface a connection reset). A nil held predicate
+// preserves the old behavior.
+func NewPinnedHandlerWithHold(next http.Handler, target, model string, held ModelHoldFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Del(TargetHeader)
 		r.Header.Set(TargetHeader, target)
@@ -64,7 +70,7 @@ func NewPinnedHandlerWithHold(next http.Handler, target, model string, held func
 					requested = got
 				}
 				if held != nil && requested != "" {
-					if hold, isHeld := held(requested); isHeld {
+					if hold, isHeld := held(target, requested); isHeld {
 						writeModelHeld(w, hold)
 						return
 					}

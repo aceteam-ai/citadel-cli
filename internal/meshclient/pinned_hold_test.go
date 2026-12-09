@@ -29,8 +29,8 @@ func TestPinnedHandlerReportsModelHeldUntilRelease(t *testing.T) {
 	until := time.Now().Add(2 * time.Minute).UTC().Truncate(time.Second)
 	held := true
 	next := &recordedForward{}
-	h := NewPinnedHandlerWithHold(next, "gpu-peer", "llama3", func(model string) (ModelHold, bool) {
-		if held && model == "llama3" {
+	h := NewPinnedHandlerWithHold(next, "gpu-peer", "llama3", func(target, model string) (ModelHold, bool) {
+		if held && target == "gpu-peer" && model == "llama3" {
 			return ModelHold{JobID: "job-1", Until: &until}, true
 		}
 		return ModelHold{}, false

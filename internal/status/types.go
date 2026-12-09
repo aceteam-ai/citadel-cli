@@ -755,6 +755,13 @@ type ServiceInfo struct {
 	// Omitted for ordinary citadel-managed services.
 	ExternalUnit string `json:"external_unit,omitempty"`
 
+	// External reports that this engine is managed outside citadel even when no
+	// single unit owns it (ExternalUnit is then empty because matching processes
+	// span more than one host unit). Such an engine must stay out of managed
+	// preemption/reservation: citadel did not start it and cannot name a safe
+	// stop/start target. Omitted for ordinary citadel-managed services.
+	External bool `json:"external,omitempty"`
+
 	// Resident reports whether an installed serving engine's model is currently
 	// loaded and serving (container up) as opposed to merely installed-and-
 	// swappable (container stopped). Populated ONLY when model hotswap is enabled
