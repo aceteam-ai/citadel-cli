@@ -43,6 +43,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/aep"
@@ -80,7 +81,21 @@ type LLMInferenceHandler struct {
 	// (citadel-cli#632): before routing to the engine, an installed-but-not-
 	// resident target is swapped in. Injected ONLY when CITADEL_MODEL_HOTSWAP is
 	// on (cmd/nodejobs.go), so a nil swapper == today's behavior exactly.
-	swapper modelSwapper
+	swapper      modelSwapper
+	localEngines func(context.Context) []status.LocalEngine
+
+	// Ollama cold-load progress signal (citadel-cli#1568). The measured-load
+	// table is keyed by normalized model name; the clock, wait and cadence
+	// fields are seams so tests can drive the loop with a fake clock without
+	// sleeping. Zero values mean the production clock and defaults. The in-flight
+	// set makes the detached background load single-flight per model, so a
+	// buffered job's repeated warming retries do not start duplicate loads.
+	measuredLoadMu        sync.Mutex
+	measuredOllamaLoads   map[string]time.Duration
+	backgroundOllamaLoads map[string]struct{}
+	now                   func() time.Time
+	loadWait              func(context.Context, time.Duration) bool
+	loadProgressEvery     time.Duration
 
 	// requestRecorder records a node-routed request against the resolved
 	// backend name (citadel #691) -- the worker's half of the last_request_at
@@ -222,6 +237,35 @@ func (h *LLMInferenceHandler) WithSwapper(s modelSwapper) *LLMInferenceHandler {
 	return h
 }
 
+// WithLocalEngines supplies the live serving snapshot used when hotswap is off.
+func (h *LLMInferenceHandler) WithLocalEngines(probe func(context.Context) []status.LocalEngine) *LLMInferenceHandler {
+	h.localEngines = probe
+	return h
+}
+
+// InferenceUnservedError marks a retry that another node may be able to serve.
+// Sources retain a non-terminal retry status for this error.
+type InferenceUnservedError struct{ Cause error }
+
+func (e *InferenceUnservedError) Error() string { return "engine not serving: " + e.Cause.Error() }
+func (e *InferenceUnservedError) Unwrap() error { return e.Cause }
+
+func (h *LLMInferenceHandler) unserved(job *Job, reason string, err error) *JobResult {
+	return engineUnservedResult(job, reason, err)
+}
+
+// engineUnservedResult answers a job this node cannot serve right now. A job
+// that targeted this node by name fails terminally (nobody else will take it);
+// any other is a non-terminal retry so another node may. Shared by llm_inference
+// and DOCUMENT_PARSE so both refuse the same way.
+func engineUnservedResult(job *Job, reason string, err error) *JobResult {
+	if target, _ := job.Payload["target_node"].(string); target != "" {
+		model, _ := job.Payload["model"].(string)
+		return modelUnavailableResult(model, reason, fmt.Errorf("engine not serving on targeted node: %w", err))
+	}
+	return &JobResult{Status: JobStatusRetry, Error: &InferenceUnservedError{Cause: err}, Output: map[string]any{"reason": reason}}
+}
+
 // WithRequestRecorder overrides the node-routed request recorder
 // (citadel #691), primarily for tests that want to observe recorded calls
 // without touching the shared process-wide status.RecordEngineRequest log.
@@ -288,7 +332,7 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 		return h.failure(fmt.Errorf("invalid payload: %w", err)), nil
 	}
 	if h.onlyBackends && h.baseURLs[payload.Backend] == "" {
-		return h.failure(fmt.Errorf("backend %q is not available on this node", payload.Backend)), nil
+		return h.unserved(job, "backend_unavailable", fmt.Errorf("backend %q is not available on this node", payload.Backend)), nil
 	}
 	configuredExternal := false
 	if payload.Backend == "vllm" {
@@ -296,12 +340,33 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 			return h.failure(fmt.Errorf("external vllm configuration: %w", err)), nil
 		} else if external != nil {
 			if external.Mode == "detached" {
-				return h.failure(fmt.Errorf("vllm is explicitly detached")), nil
+				return h.unserved(job, "backend_detached", fmt.Errorf("vllm is explicitly detached")), nil
 			}
 			if payload.Model != external.Model {
-				return h.failure(fmt.Errorf("requested model is not the adopted vllm model")), nil
+				return h.unserved(job, "model_unavailable", fmt.Errorf("requested model is not the adopted vllm model")), nil
 			}
 			configuredExternal = true
+		}
+	}
+	if h.swapper == nil && h.localEngines != nil && !configuredExternal {
+		serving := false
+		for _, engine := range h.localEngines(ctx) {
+			if engine.Name != payload.Backend {
+				continue
+			}
+			if len(engine.Models) == 0 {
+				serving = true
+				break
+			}
+			for _, model := range engine.Models {
+				if model == payload.Model {
+					serving = true
+					break
+				}
+			}
+		}
+		if !serving {
+			return h.unserved(job, "model_unavailable", fmt.Errorf("backend %q cannot serve requested model", payload.Backend)), nil
 		}
 	}
 
@@ -322,7 +387,7 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 			// along machine-readably for a consumer that wants to special-case it.
 			var rateErr *SwapRateLimitedError
 			if errors.As(swapErr, &rateErr) {
-				return h.unavailable(payload.Model, "swap_rate_limited", swapErr), nil
+				return h.unserved(job, "swap_rate_limited", swapErr), nil
 			}
 			// A serveability preflight refusal (citadel-cli#956): the image was
 			// GC'd, the weights were swept, or the disk is under pressure. Same
@@ -331,9 +396,9 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 			// wait budget on a pull that was always going to fail.
 			var preflightErr *SwapPreflightBlockedError
 			if errors.As(swapErr, &preflightErr) {
-				return h.unavailable(payload.Model, preflightErr.Reason, swapErr), nil
+				return h.unserved(job, preflightErr.Reason, swapErr), nil
 			}
-			return h.failure(fmt.Errorf("model hotswap failed: %w", swapErr)), nil
+			return h.unserved(job, "model_unavailable", fmt.Errorf("model hotswap failed: %w", swapErr)), nil
 		}
 		if !outcome.Ready {
 			return h.warming(payload.Model, outcome.ETASeconds, outcome.RetryAfterSeconds, outcome.WarmingFor), nil
@@ -354,7 +419,7 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 			// the warmingFor discriminator is simply the requested model.
 			return h.warming(payload.Model, engineWarmETA(payload.Backend), 0, payload.Model), nil
 		}
-		return h.failure(err), nil
+		return h.unserved(job, "engine_unavailable", err), nil
 	}
 
 	// Record the dispatch against the resolved backend (citadel #691), now that
@@ -383,7 +448,7 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 	case "sglang":
 		result, err = h.executeSGLang(ctx, stream, payload)
 	case "ollama":
-		result, err = h.executeOllama(ctx, stream, payload)
+		result, err = h.executeOllamaWithColdLoadProgress(ctx, stream, payload)
 	case "llamacpp":
 		result, err = h.executeLlamaCppAt(ctx, stream, payload, h.baseURL("llamacpp"), job.ID)
 	case "bonsai":
@@ -2175,6 +2240,12 @@ func groundingReceiptMap(result trust.GroundingResult) map[string]any {
 // warmingFor == "" omits `warming_for` from the output entirely, so a caller
 // parsing the pre-#681 contract sees no change.
 func (h *LLMInferenceHandler) warming(model string, etaSeconds, retryAfterSeconds int, warmingFor string) *JobResult {
+	return modelWarmingResult(model, etaSeconds, retryAfterSeconds, warmingFor)
+}
+
+// modelWarmingResult is the model_warming success contract the platform
+// retries on, shared by llm_inference and DOCUMENT_PARSE.
+func modelWarmingResult(model string, etaSeconds, retryAfterSeconds int, warmingFor string) *JobResult {
 	if etaSeconds < 0 {
 		etaSeconds = 0
 	}
@@ -2239,6 +2310,10 @@ func (h *LLMInferenceHandler) engineRequestFailure(
 // consumer that exists today; the structured `reason` is additive on top, for a
 // consumer that later wants to render "this node is at its swap limit" specially.
 func (h *LLMInferenceHandler) unavailable(model, reason string, err error) *JobResult {
+	return modelUnavailableResult(model, reason, err)
+}
+
+func modelUnavailableResult(model, reason string, err error) *JobResult {
 	return &JobResult{
 		Status: JobStatusFailure,
 		Error:  err,

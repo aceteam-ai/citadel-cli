@@ -68,45 +68,35 @@ var errSetupNodeDirUntrusted = errors.New("the node config dir is not inside thi
 // missing here falls back to setupEnrollDefaultCopy;
 // TestSetupEnrollCopyCoversEveryFailureKind keeps the map complete.
 var setupEnrollCopy = map[enrollFailure]string{
-	enrollBusy:             "A connection is already in progress. Wait for it to finish, or press Cancel.",
-	enrollMisconfigured:    "Citadel could not start connecting from this page. Run \"citadel enroll\" in a terminal instead.",
-	enrollAlreadyConnected: "This PC is already connected to AceTeam, so nothing was changed.",
-	enrollAlreadyEnrolled: "This PC already has an AceTeam registration, so nothing was changed. It may be from an earlier setup, " +
-		"or from a try that did not finish (for example, if this window was closed while connecting). " +
-		"To connect it again, run \"citadel logout\" in a terminal, then press Connect here.",
-	enrollReplaceRefused: "Another Citadel program on this PC is using its AceTeam connection. Stop it, then try again.",
-	enrollUnreachable:    "Citadel could not reach AceTeam. Check your internet connection, then press Connect to try again.",
-	enrollCanceled:       "Canceled. This PC was not connected.",
-	enrollDenied:         "The request was denied on the AceTeam page. This PC was not connected.",
-	enrollExpired:        "The code expired before it was approved. Press Connect to get a new one.",
-	enrollAuthFailed:     "AceTeam did not accept the request. Press Connect to try again.",
-	enrollSaveFailed:     "Citadel could not save the connection on this PC. Check that your user folder is not full or read-only, then try again.",
-	enrollNodeNameFailed: "Citadel could not choose a name for this PC. Press Connect to try again.",
-	enrollConnectFailed: "Citadel could not join this PC to your AceTeam network. Check your internet connection and try again. " +
-		"If the next try says this PC already has a registration, run \"citadel logout\" in a terminal first.",
-	enrollLinkFailed: "AceTeam could not confirm this PC, so it may not appear in your account. " +
-		"Run \"citadel logout\" in a terminal, then press Connect here to try again.",
-	setupEnrollUntrustedLink: "AceTeam sent an approval link Citadel does not recognize, so it was not opened and nothing was changed. " +
-		"Run \"citadel enroll\" in a terminal instead.",
-	setupEnrollUntrustedNodeDir: "This page saves a device key only inside your own user folder, and this PC's Citadel settings point " +
-		"somewhere else (for example, Citadel was set up for all users by an administrator), so nothing was changed. " +
-		"Run \"citadel enroll\" in a terminal instead.",
+	enrollBusy:                  "Connecting is already in progress.",
+	enrollMisconfigured:         "This PC's Citadel was set up by an administrator, so it can't connect from here.",
+	enrollAlreadyConnected:      "This PC is already connected to AceTeam.",
+	enrollAlreadyEnrolled:       "This PC already has an AceTeam registration, maybe from an earlier try. Disconnect and start over.",
+	enrollReplaceRefused:        "Another Citadel program on this PC is using its AceTeam connection. Stop it, then try again.",
+	enrollUnreachable:           "Couldn't reach AceTeam. Check your internet connection and try again.",
+	enrollCanceled:              "Canceled. This PC was not connected.",
+	enrollDenied:                "The request was denied on the AceTeam page. Nothing changed.",
+	enrollExpired:               "The code expired. Try again for a new one.",
+	enrollAuthFailed:            "Connecting didn't finish. Try again.",
+	enrollSaveFailed:            "Citadel couldn't save the connection. Make sure your user folder isn't full, then try again.",
+	enrollNodeNameFailed:        "Connecting didn't finish. Try again.",
+	enrollConnectFailed:         "Couldn't join this PC to AceTeam. Check your internet connection and try again.",
+	enrollLinkFailed:            "AceTeam couldn't confirm this PC. Disconnect and start over.",
+	setupEnrollUntrustedLink:    "AceTeam sent a link Citadel doesn't recognize, so nothing was opened or changed.",
+	setupEnrollUntrustedNodeDir: "This PC's Citadel was set up by an administrator, so it can't connect from here.",
 }
 
-const setupEnrollDefaultCopy = "The connection did not finish. Press Connect to try again."
+const setupEnrollDefaultCopy = "Connecting didn't finish. Try again."
 
 // Stage copy.
 const (
 	setupEnrollStartingCopy   = "Contacting AceTeam..."
-	setupEnrollWaitingCopy    = "On the AceTeam page that opened in your browser, enter the code shown here, then approve this PC."
-	setupEnrollConnectingCopy = "Approved. Connecting this PC..."
+	setupEnrollWaitingCopy    = "Enter this code on the AceTeam page."
+	setupEnrollConnectingCopy = "Approved. Finishing up..."
 	setupEnrollCancelingCopy  = "Canceling..."
-	setupEnrollConnectedCopy  = "Connected. This PC stays registered after you close this window, but AceTeam agents can use it only " +
-		"while Citadel's worker runs. To start it, use Keep this PC available to AceTeam below."
-	setupEnrollUnverifiedCopy = "Connected, but AceTeam could not confirm it yet. If this PC does not appear in your account, " +
-		"run \"citadel status\" in a terminal."
-	setupEnrollLateCancelCopy = "Cancel came too late: the last step had already started, and this PC is now connected. " +
-		"To undo it, run \"citadel logout\" in a terminal."
+	setupEnrollConnectedCopy  = "Connected. You can now make this PC available to AceTeam agents."
+	setupEnrollUnverifiedCopy = "Connected, but AceTeam hasn't confirmed this PC yet. Check your AceTeam account."
+	setupEnrollLateCancelCopy = "Cancel came too late. This PC is now connected. You can disconnect it here."
 )
 
 // setupEnrollCopyFor returns the fixed copy for a failure kind.

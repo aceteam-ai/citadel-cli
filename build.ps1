@@ -95,7 +95,7 @@ foreach ($OS in $PLATFORMS) {
         $env:CGO_ENABLED = "0"
 
         $ldflags = "-X '$VERSION_VAR_PATH=$VERSION'"
-        go build -ldflags $ldflags -o $BINARY_PATH ./cmd/citadel
+        go build -tags=ts_omit_peerapiserver -ldflags $ldflags -o $BINARY_PATH ./cmd/citadel
 
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Build failed for $OS/$ARCH"

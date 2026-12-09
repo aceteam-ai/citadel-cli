@@ -170,22 +170,23 @@ func TestGPUInferenceQueues(t *testing.T) {
 }
 
 func TestInferenceQueues(t *testing.T) {
-	// GPU node: same as GPUInferenceQueues regardless of the serving flag.
+	// A discrete GPU is not evidence that an engine is serving.
 	gpu := &NodeCapabilities{
 		GPU:  &GPUCapabilities{Count: 1, Devices: []GPUDevice{{Name: "NVIDIA GeForce RTX 3090", Tag: "rtx3090", VRAMTag: "24gb"}}},
 		Tags: []string{"gpu:rtx3090", "vram:24gb"},
 	}
-	for _, serving := range []bool{false, true} {
-		q := InferenceQueues(gpu, serving)
-		found := false
-		for _, name := range q {
-			if name == "jobs:v1:gpu-general" {
-				found = true
-			}
+	if q := InferenceQueues(gpu, false); len(q) != 0 {
+		t.Errorf("idle GPU node must not consume inference queues; got %v", q)
+	}
+	q := InferenceQueues(gpu, true)
+	found := false
+	for _, name := range q {
+		if name == "jobs:v1:gpu-general" {
+			found = true
 		}
-		if !found {
-			t.Errorf("GPU node (serving=%t) must consume jobs:v1:gpu-general; got %v", serving, q)
-		}
+	}
+	if !found {
+		t.Errorf("serving GPU node must consume jobs:v1:gpu-general; got %v", q)
 	}
 
 	// No-GPU node that IS serving (Apple Silicon + native ollama): must join the

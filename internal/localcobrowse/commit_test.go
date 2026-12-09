@@ -1155,6 +1155,38 @@ func TestApproveEnterOnLinkWithoutNavigationIsUnconfirmed(t *testing.T) {
 	}
 }
 
+// Space on a focused link does not follow the href (browsers scroll instead),
+// so an approval that shows no navigation must not resolve "executed" (#1789).
+func TestApproveSpaceOnLinkWithoutNavigationIsUnconfirmed(t *testing.T) {
+	svc, fb, events, id := startGranted(t, nil)
+	fb.target = logoutTarget()
+	fb.mu.Lock()
+	fb.sessions[id].targets = []platform.CobrowseTarget{{ID: "t1", Active: true}}
+	fb.mu.Unlock()
+	if _, err := svc.Key(ctx, id, " ", "g"); !errors.Is(err, ErrCommitApprovalRequired) {
+		t.Fatalf("Space on a link needs approval: %v", err)
+	}
+	c := pendingView(t, svc, id)
+	if err := svc.ApproveCommit(ctx, id, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if v := svc.Sessions(id)[0]; v.CommitResult == nil || v.CommitResult.State != "unconfirmed" {
+		t.Fatalf("Space on a link that did not navigate is unconfirmed: %+v", v.CommitResult)
+	}
+	var key bool
+	for _, e := range *events {
+		if e.Action == "key" && e.Class == "W" && e.Outcome != "refused" {
+			key = true
+			if e.Outcome != "unconfirmed" {
+				t.Errorf("the W key record must be unconfirmed, got %q", e.Outcome)
+			}
+		}
+	}
+	if !key {
+		t.Fatal("no W key record")
+	}
+}
+
 // A same-URL reload (new document identity) counts as a navigation.
 func TestApproveLinkClickSameURLNewDocumentIsExecuted(t *testing.T) {
 	svc, fb, _, id := startGranted(t, nil)

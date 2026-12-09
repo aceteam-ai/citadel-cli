@@ -24,6 +24,7 @@ type mockSwapController struct {
 
 	startCount int
 	started    []string // backends passed to Start (in order)
+	models     []string // models passed to Start (in order, parallel to started)
 	stopped    []string // names passed to StopNonDurable
 
 	readyAfterStart bool // Ready returns true once the backend has been started
@@ -75,12 +76,13 @@ func (m *mockSwapController) StopNonDurable(name string) error {
 	return nil
 }
 
-func (m *mockSwapController) Start(_ context.Context, backend, _ string) error {
+func (m *mockSwapController) Start(_ context.Context, backend, model string) error {
 	// Count the ATTEMPT before any gate, so an in-flight (blocked) swap is still
 	// observable as a started swap.
 	m.mu.Lock()
 	m.startCount++
 	m.started = append(m.started, backend)
+	m.models = append(m.models, model)
 	gate := m.startGate
 	startErr := m.startErr
 	m.mu.Unlock()
@@ -131,6 +133,8 @@ func newTestManager(ctrl SwapController) *SwapManager {
 	m.backgroundMax = 2 * time.Second
 	m.readyPoll = 2 * time.Millisecond
 	m.preflight = func(string, status.SystemMetrics) (bool, string) { return false, "" }
+	// citadel-cli#2233: never run a real image pull from a unit test.
+	m.ensureImage = func(context.Context, string) error { return nil }
 	// citadel-cli#835: default to "no mapping" (unknown) rather than the real
 	// status.EngineCacheDirSize, which would stat this machine's actual
 	// ~/citadel-cache for any test backend that happens to collide with a
@@ -424,6 +428,34 @@ func TestEtaSeconds_PrefersMeasuredLoad(t *testing.T) {
 	m.mu.Unlock()
 	if got := m.etaSeconds(op); got != 70 {
 		t.Fatalf("eta from measured load = %d, want 70", got)
+	}
+}
+
+// TestEtaSeconds_AddsImagePullAllowanceWhileFetching pins citadel-cli#2240's
+// ETA half: while the swap is downloading a digest-pinned engine image, the
+// quoted wait must include the pull allowance, not only the load estimate.
+// Once the fetch phase ends the allowance disappears again.
+func TestEtaSeconds_AddsImagePullAllowanceWhileFetching(t *testing.T) {
+	m := newTestManager(newMockController())
+	base := time.Now()
+	m.now = func() time.Time { return base.Add(20 * time.Second) }
+	op := &swapOp{backend: "ollama", startedAt: base, loadEst: 30 * time.Second}
+
+	m.setFetching(op, true)
+	want := int((30*time.Second + swapImagePullAllowance - 20*time.Second).Seconds())
+	if got := m.etaSeconds(op); got != want {
+		t.Fatalf("eta during fetch = %d, want %d (load + pull allowance)", got, want)
+	}
+	// The retry hint is paced to the quoted wait but still capped, so a caller
+	// is not told to disappear for the whole download in one step.
+	out := m.warmingOutcome(op)
+	if out.ETASeconds != want || out.RetryAfterSeconds != warmingRetryAfterMax {
+		t.Fatalf("outcome eta/retry = %d/%d, want %d/%d", out.ETASeconds, out.RetryAfterSeconds, want, warmingRetryAfterMax)
+	}
+
+	m.setFetching(op, false)
+	if got := m.etaSeconds(op); got != warmingRetryAfter {
+		t.Fatalf("eta after fetch = %d, want the load-only floor %d", got, warmingRetryAfter)
 	}
 }
 

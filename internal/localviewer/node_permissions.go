@@ -34,8 +34,11 @@ type NodePermissionState struct {
 	Passcode bool `json:"passcode"`
 	// PublicOnly is the co-browse public-only egress guard.
 	PublicOnly bool `json:"public_only"`
-	// Workspace is the folder Files covers.
+	// Workspace is the default workspace; a separate worker can override it.
 	Workspace string `json:"workspace,omitempty"`
+	// AuthorizedRoots is saved read-folder metadata, not file contents or a
+	// claim about a separate worker's effective launch options.
+	AuthorizedRoots []string `json:"authorized_roots,omitempty"`
 	// Message is fixed copy about the state (for example, why the toggles are
 	// unavailable).
 	Message string `json:"message,omitempty"`

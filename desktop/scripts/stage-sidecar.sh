@@ -40,6 +40,7 @@ mkdir -p "$(dirname "$output")"
 (
   cd "$repo_dir"
   CGO_ENABLED=0 GOOS="$go_os" GOARCH="$go_arch" go build -buildvcs=false \
+    -tags=ts_omit_peerapiserver \
     -ldflags="-X github.com/aceteam-ai/citadel-cli/cmd.Version=$version" \
     -o "$output" ./cmd/citadel
 )

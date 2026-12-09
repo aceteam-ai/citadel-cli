@@ -2,6 +2,7 @@ package localviewer
 
 import (
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -92,6 +93,8 @@ func permsRequest(t *testing.T, srv *Server, base, method, body string, hdr map[
 func TestNodePermissionRoutesAreGuarded(t *testing.T) {
 	for _, setup := range []bool{false, true} {
 		srv, fake, base := newPermsServer(t, setup)
+		const readFolder = "/synthetic/authorized-read-folder"
+		fake.state.AuthorizedRoots = []string{readFolder}
 		good := map[string]string{"Origin": base, csrfHeader: srv.bearer, "Content-Type": "application/json"}
 		with := func(k, v string) map[string]string {
 			h := map[string]string{}
@@ -128,6 +131,10 @@ func TestNodePermissionRoutesAreGuarded(t *testing.T) {
 			if resp.StatusCode != http.StatusForbidden {
 				t.Errorf("setup=%v %s: want 403, got %d", setup, c.name, resp.StatusCode)
 			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || strings.Contains(string(body), readFolder) {
+				t.Fatalf("setup=%v %s: refused request disclosed folder metadata: %q %v", setup, c.name, body, err)
+			}
 		}
 		if got := fake.calls(); len(got) != 0 {
 			t.Fatalf("setup=%v: a refused request changed a permission: %v", setup, got)
@@ -139,6 +146,10 @@ func TestNodePermissionRoutesAreGuarded(t *testing.T) {
 		}
 		if got := fake.calls(); len(got) != 1 || got[0] != "files=true" {
 			t.Fatalf("setup=%v: calls %v", setup, got)
+		}
+		var st NodePermissionState
+		if err := json.NewDecoder(resp.Body).Decode(&st); err != nil || len(st.AuthorizedRoots) != 1 || st.AuthorizedRoots[0] != readFolder {
+			t.Fatalf("setup=%v: confirmed response must include folder metadata: %+v %v", setup, st, err)
 		}
 	}
 }

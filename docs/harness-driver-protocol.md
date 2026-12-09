@@ -31,6 +31,38 @@ not assert an exit code. A completed model turn can still contain tool errors
 and denials. Assistant text is never a tool-success signal. An idle observation
 without authoritative completion must not become a successful turn outcome.
 
+### Additive seat reports
+
+Refs #1749. `SeatQuota` adds a complete seat metadata block to `quota.reported`:
+`seat_ref`, `scope`, nullable `reached`, `overage`, `reset_credits_available`,
+`source`, `confidence`, `adapter_version` and `observed_at`. Optional bounded
+`window_minutes`, model-scoped `model` and machine-readable `reason` complete
+the observation. Account-scoped rows cannot claim a model. The candidate also
+names weekly, session, plan-period and credit windows for future collectors;
+this does not add collectors or establish those vendors' wire schemas.
+
+Any extension field requires the complete metadata block. Unknown and
+consumption-only observations cannot carry a known quota percentage. Known
+percentages require exact or derived confidence and a known window. Five-hour
+and seven-day durations, when supplied, must agree with their named window.
+Reset counts remain report-only. Legacy minimal `Quota` and `Usage` payloads
+and earlier golden fixtures remain valid and serialize unchanged.
+
+`ProjectSeatQuota` copies the normalized supplied observation into that
+validated payload; absent windows become explicitly unknown. `ProjectSeatUsage`
+adds a seat reference and an optional actual model, leaving the legacy `model`
+empty rather than substituting a requested model. Unknown counts remain null,
+not zero. Both return owned pointers and finite errors without partial reports.
+These functions do not produce an authenticated event envelope, prove identity,
+advance freshness, replenish quota after reset or enable admission. A future
+caller still owns trustworthy binding, receipt time, sequence and isolation.
+
+The [app-server documentation](https://learn.chatgpt.com/docs/app-server)
+informs the separate supplied quota parser. This candidate normalized schema is
+not the native schema or a version-pinned compatibility check. Tests use only
+synthetic observations; native collection, schema-diff CI and the seat probe
+remain unimplemented. No runtime caller is wired by this checkpoint.
+
 Input previews, output excerpts and assistant text are bounded **content**, not
 safe diagnostics. The package does not scrub arbitrary secrets. In a future
 adapter, preview/excerpt fields must remain empty until a reviewed projection
@@ -69,6 +101,33 @@ in insertion order. Producers must use cancellation and the future adapter
 must bound producer concurrency. The queue does not allocate sequence numbers,
 bind identities or offer durable delivery.
 
+## Synthetic process transport regression
+
+`TestHarnessProcessFixtureTransport` connects the existing stream reader/writer,
+supplied model catalog, turn reducer and one-slot event queue through real stdio
+pipes to **the Go test executable itself**. The child has an owned temporary
+working directory/home and an explicit minimal environment; a synthetic parent
+sentinel must not be inherited. It reads only embedded synthetic fixture data.
+No installed vendor binary, credential file, user login directory or model turn
+is involved. Its catalog/select messages are test control, not native RPC or
+initialization/launch configuration evidence.
+
+The child writes both catalog pages together and waits for explicit selection
+of the second visible model before sending the turn fixture. A stderr flood
+larger than pipe capacity precedes stdout, exercising the independent drain.
+The normal and 5 MiB unprojected-detail variants must produce the same exact
+golden events: tool failures and their exit state remain distinct from assistant
+text saying DONE, and the completion retains observed error/denial counts.
+All frames must arrive, in order, through the bounded queue. Stderr and raw
+command detail must not appear in projected events.
+
+Separate cases cover clean EOF before completion, an unterminated frame, and
+cancellation while the child awaits more input. EOF does not invent a turn
+completion. Cancellation must release both stream and queue readers, and the
+test waits for its own child to exit. Each case has a finite deadline and cleanup
+of only its owned process/pipes. This is process-pipe regression evidence, not
+native process-group/descendant lifetime, isolation or adapter acceptance.
+
 ## Remaining acceptance
 
 An unwired supplied-item/turn reducer is documented in
@@ -84,7 +143,7 @@ admission surface or admission-ledger entry.
 The remaining R1 work includes the Codex initialize/model-discovery adapter,
 versioned schema evidence, strict isolated launch and pinned configuration,
 trusted per-session/turn and approval correlation, reviewed content projections,
-per-turn usage conversion and quota integration, the fake vendor server, the
+native per-turn usage conversion and quota integration, a protocol-complete fake vendor server, the
 local try command and separately authorized end-to-end/native acceptance. The
 registry's existing identity/isolation holds are unchanged. No supplied protocol
 field clears them. Source tests do not establish any of these runtime properties.

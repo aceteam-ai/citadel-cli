@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/status"
@@ -66,5 +69,43 @@ func TestEnabledLabel(t *testing.T) {
 	}
 	if enabledLabel(false) != "OFF (default)" {
 		t.Error("enabled false label wrong")
+	}
+}
+
+func TestAnnotateModelFilesAndServedModelFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "services"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "services", "llamacpp.env"),
+		[]byte("LLAMACPP_MODEL=Big/Big-00001-of-00002.gguf\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := &CitadelManifest{Services: []Service{
+		{Name: "llamacpp", ComposeFile: "services/llamacpp.yml"},
+		{Name: "bonsai", ComposeFile: "services/bonsai.yml"},
+		{Name: "vllm", ComposeFile: "services/vllm.yml"},
+	}}
+	files := servedModelFilesByService(manifest, dir)
+	if files["llamacpp"] != "Big/Big-00001-of-00002.gguf" {
+		t.Errorf("llamacpp = %q", files["llamacpp"])
+	}
+	if !strings.Contains(files["bonsai"], "(default)") {
+		t.Errorf("bonsai with no env should show its default, got %q", files["bonsai"])
+	}
+	if _, ok := files["vllm"]; ok {
+		t.Errorf("vllm must not get a GGUF model file")
+	}
+
+	rows := []serviceRow{
+		{name: "llamacpp", kind: string(status.EntityService), note: "extra_args: -ngl 99"},
+		{name: "vllm", kind: string(status.EntityService)},
+	}
+	annotateModelFiles(rows, files)
+	if rows[0].note != "model: Big/Big-00001-of-00002.gguf, extra_args: -ngl 99" {
+		t.Errorf("note = %q", rows[0].note)
+	}
+	if rows[1].note != "" {
+		t.Errorf("vllm note = %q", rows[1].note)
 	}
 }

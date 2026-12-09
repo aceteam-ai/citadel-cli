@@ -53,7 +53,9 @@ func TestNewLegacyHandlerAdapter(t *testing.T) {
 func TestApplyDeviceConfigHandlerUsesExplicitPermissionDirectory(t *testing.T) {
 	manifestDir := t.TempDir()
 	permissionsDir := t.TempDir()
+	workspaceDir := t.TempDir()
 	handlers := CreateLegacyHandlersWithOpts(LegacyHandlerOpts{
+		WorkspaceDir:   workspaceDir,
 		ConfigDir:      manifestDir,
 		PermissionsDir: permissionsDir,
 	})
@@ -75,6 +77,9 @@ func TestApplyDeviceConfigHandlerUsesExplicitPermissionDirectory(t *testing.T) {
 		}
 		if configHandler.PermissionsDir != permissionsDir {
 			t.Errorf("PermissionsDir = %q, want %q", configHandler.PermissionsDir, permissionsDir)
+		}
+		if configHandler.WorkspaceDir != workspaceDir {
+			t.Errorf("WorkspaceDir = %q, want %q", configHandler.WorkspaceDir, workspaceDir)
 		}
 		return
 	}

@@ -11,7 +11,9 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -40,6 +42,7 @@ var (
 	initProvision          bool
 	initRelogin            bool
 	initNewDevice          bool // Force fresh registration, ignoring existing machine mapping
+	initExpectedOrg        string
 	userAddedToDockerGroup bool // Legacy non-Linux Docker provisioning
 )
 
@@ -88,6 +91,22 @@ and system user configuration (requires sudo).`,
   # Full provisioning with verbose output (for debugging)
   sudo citadel init --provision --verbose`,
 	Run: func(cmd *cobra.Command, args []string) {
+		if err := validateInitOrgID(initExpectedOrg); err != nil {
+			fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+			os.Exit(1)
+		}
+		if initExpectedOrg != "" && authkey != "" {
+			fmt.Fprintln(os.Stderr, "❌ --org requires device authorization; it cannot verify an --authkey enrollment")
+			os.Exit(1)
+		}
+		if initExpectedOrg != "" && initRelogin && !initNewDevice {
+			if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+				if err := checkInitOrg(initExpectedOrg, current.OrgID); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ %v; run 'citadel logout --yes' before changing organizations\n", err)
+					os.Exit(1)
+				}
+			}
+		}
 		// E5 owns migration of existing system workers. This read-only gate must
 		// precede identity, auth, network and configuration writes.
 		if initProvision && platform.IsLinux() {
@@ -125,6 +144,11 @@ and system user configuration (requires sudo).`,
 		Debug("nexus configured")
 		Debug("config dir: %s", platform.ConfigDir())
 
+		// New nodes enable automatic updates once, before any network or
+		// configuration work. An existing state file is never overwritten, and
+		// --no-auto-update / CITADEL_AUTO_UPDATE=false persist an opt-out.
+		applyInitAutoUpdateDefault()
+
 		// Refuse an explicit --nexus that differs from the control plane this
 		// node is already enrolled against (citadel-cli#1110). Moving fabrics is
 		// an explicit logout+re-enroll, never a silent state-clearing churn.
@@ -143,6 +167,13 @@ and system user configuration (requires sudo).`,
 		// Handle --relogin: force fresh authentication while preserving network identity
 		// We disconnect but keep tsnet state (machine key) to preserve IP address
 		if initRelogin {
+			if initNewDevice {
+				fmt.Println("Relogin will request a fresh device registration; approve it in the intended organization.")
+			} else if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+				fmt.Printf("Relogin keeps the existing registration with organization %s. To move organizations, run 'citadel logout --yes' first or use --new-device.\n", current.OrgID)
+			} else {
+				fmt.Println("Relogin refreshes authentication while preserving this device's network identity; use logout --yes to change organizations.")
+			}
 			Debug("--relogin flag set, forcing fresh authentication")
 			if network.IsGlobalConnected() {
 				fmt.Print("Disconnecting... ")
@@ -168,6 +199,14 @@ and system user configuration (requires sudo).`,
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "❌ Canceled: %v\n", err)
 			os.Exit(1)
+		}
+		if initExpectedOrg != "" && choice == nexus.NetChoiceVerified {
+			if current := getDeviceConfigFromFile(); current != nil && current.OrgID != "" {
+				if err := checkInitOrg(initExpectedOrg, current.OrgID); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ %v; run 'citadel logout --yes' before changing organizations\n", err)
+					os.Exit(1)
+				}
+			}
 		}
 
 		// On macOS, leave a running, self-updating launchd service behind so the
@@ -197,6 +236,9 @@ and system user configuration (requires sudo).`,
 		defer func() { maybeFinishLinuxNodeSetup(choice, nodeName) }()
 
 		if choice == nexus.NetChoiceDevice {
+			if initExpectedOrg != "" {
+				fmt.Printf("Expected organization: %s. Approve the device request in that organization.\n", initExpectedOrg)
+			}
 			// Preflight: verify API is reachable before starting interactive auth
 			Debug("checking API reachability...")
 			if err := nexus.CheckAPIReachable(authServiceURL); err != nil {
@@ -220,6 +262,10 @@ and system user configuration (requires sudo).`,
 					fmt.Fprintf(os.Stderr, "\nAlternative: Generate an authkey at %s/fabric\n", authServiceURL)
 					fmt.Fprintln(os.Stderr, "Then run: citadel init --authkey <your-key>")
 				}
+				os.Exit(1)
+			}
+			if err := checkInitOrg(initExpectedOrg, deviceAuthResult.Token.OrgID); err != nil {
+				fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 				os.Exit(1)
 			}
 
@@ -337,6 +383,10 @@ and system user configuration (requires sudo).`,
 					fmt.Println("⚠️  Device config not found. Authenticating...")
 					deviceAuthResult, err = runDeviceAuthFlow(authServiceURL, initNewDevice)
 					if err != nil {
+						fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+						os.Exit(1)
+					}
+					if err := checkInitOrg(initExpectedOrg, deviceAuthResult.Token.OrgID); err != nil {
 						fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 						os.Exit(1)
 					}
@@ -686,8 +736,11 @@ and system user configuration (requires sudo).`,
 }
 
 func getSelectedService() (string, error) {
+	if initService == "none" {
+		return "none", nil
+	}
 	if initService != "" {
-		validServices := append(services.GetAvailableServices(), "none")
+		validServices := append(controlCenterAvailableServicesForHost(runtime.GOOS, platform.NvidiaGPUCountForCompose, externalEngineServingForChoices), "none")
 		for _, s := range validServices {
 			if initService == s {
 				return initService, nil
@@ -706,19 +759,29 @@ func getSelectedService() (string, error) {
 
 	selection, err := ui.AskSelect(
 		"Which primary service should this node run?",
-		[]string{
-			"none (Connect to network only)",
-			"vllm (High-throughput OpenAI-compatible API)",
-			"ollama (General purpose, easy to use)",
-			"llamacpp (Versatile GGUF server)",
-			"extraction (Entity/relation extraction, CPU-only)",
-			"diffusers (Text-to-image generation, GPU)",
-		},
+		initialServiceOptionsForHost(runtime.GOOS, platform.NvidiaGPUCountForCompose, externalEngineServingForChoices),
 	)
 	if err != nil {
 		return "", err
 	}
 	return strings.Fields(selection)[0], nil
+}
+
+func initialServiceOptionsForHost(goos string, gpuCount func() int, serving func(context.Context, string, int) ([]string, bool)) []string {
+	available := controlCenterAvailableServicesForHost(goos, gpuCount, serving)
+	options := []string{"none (Connect to network only)"}
+	for _, option := range []string{
+		"vllm (High-throughput OpenAI-compatible API)",
+		"ollama (General purpose, easy to use)",
+		"llamacpp (Versatile GGUF server)",
+		"extraction (Entity/relation extraction, CPU-only)",
+		"diffusers (Text-to-image generation, GPU)",
+	} {
+		if slices.Contains(available, strings.Fields(option)[0]) {
+			options = append(options, option)
+		}
+	}
+	return options
 }
 
 func getNodeName() (string, error) {
@@ -2092,6 +2155,22 @@ type DockerPsResult struct {
 	Image string `json:"Image"`
 }
 
+var initOrgIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+func validateInitOrgID(expected string) error {
+	if expected != "" && !initOrgIDPattern.MatchString(expected) {
+		return fmt.Errorf("--org must be an organization ID using letters, digits, '-' or '_'")
+	}
+	return nil
+}
+
+func checkInitOrg(expected, actual string) error {
+	if expected == "" || expected == actual {
+		return nil
+	}
+	return fmt.Errorf("device authorization returned a different organization; enrollment stopped before saving credentials")
+}
+
 func init() {
 	rootCmd.AddCommand(initCmd)
 	initCmd.Flags().StringVar(&authkey, "authkey", "", "The pre-authenticated key to join the network")
@@ -2102,6 +2181,7 @@ func init() {
 	initCmd.Flags().BoolVar(&initProvision, "provision", false, "Full provisioning with rootless Podman on Linux, NVIDIA toolkit, and services (requires sudo)")
 	initCmd.Flags().BoolVar(&initRelogin, "relogin", false, "Force re-authentication while preserving IP address")
 	initCmd.Flags().BoolVar(&initNewDevice, "new-device", false, "Force fresh registration, ignoring existing machine mapping")
+	initCmd.Flags().StringVar(&initExpectedOrg, "org", "", "Require device authorization to return this organization ID")
 	// Deprecated: --network-only is now the default behavior
 	initCmd.Flags().BoolVar(&initNetworkOnly, "network-only", false, "Deprecated: network-only is now the default")
 	initCmd.Flags().MarkHidden("network-only")

@@ -86,7 +86,7 @@ func resolveDirectRedisQueuesForRole(p workerQueueParams, tags []string, manual 
 	if role == config.WorkerRoleControl {
 		return controlWorkerQueues(p)
 	}
-	return workerQueueResult{OrgID: p.OrgID, WorkQueue: p.WorkQueue, Queues: resolveDirectRedisQueues(p.WorkQueue, tags, manual, p.OrgID)}
+	return workerQueueResult{OrgID: p.OrgID, WorkQueue: p.WorkQueue, Queues: resolveDirectRedisQueues(p.WorkQueue, tags, manual, p.OrgID, p.Serving)}
 }
 
 // resolveWorkerQueues resolves the API-mode boot-time Redis Streams queue
@@ -161,7 +161,7 @@ func resolveWorkerQueues(ctx context.Context, p workerQueueParams) workerQueueRe
 	// queue is always present so that appending the shell queue does not
 	// suppress the NewAPISource default.
 	var queueNames []string
-	if workQueue != "" {
+	if workQueue != "" && (p.Serving || !capabilities.IsInferenceQueue(workQueue)) {
 		queueNames = append(queueNames, workQueue)
 	}
 	if orgID != "" {
@@ -199,12 +199,9 @@ func resolveWorkerQueues(ctx context.Context, p workerQueueParams) workerQueueRe
 		debug("inference node (serving=%t): also subscribing to inference queues %v", p.Serving, infQueues)
 	}
 
-	// missingQueues diffs the "if serving" set against what boot already
-	// subscribed, so a GPU node or a node already serving at boot reports no
-	// gap (GPUInferenceQueues is unconditional on `serving`); only a fresh
-	// CPU-only node with no engine yet has one. See missingQueues' own doc
-	// comment for the full reasoning.
-	missing := missingQueues(capabilities.InferenceQueues(p.NodeCaps, true), queueNames)
+	// The reconciler owns this full inference set so it can leave the queues
+	// when the last engine stops and rejoin when an engine starts again.
+	missing := missingQueues(desiredWorkerInferenceQueues(p.NodeCaps, workQueue), queueNames)
 
 	return workerQueueResult{
 		WorkQueue: workQueue,
@@ -212,6 +209,17 @@ func resolveWorkerQueues(ctx context.Context, p workerQueueParams) workerQueueRe
 		Queues:    queueNames,
 		Missing:   missing,
 	}
+}
+
+// desiredWorkerInferenceQueues includes an API-assigned inference work queue
+// alongside the locally derived queues. The reconciler must leave and rejoin
+// both when serving changes.
+func desiredWorkerInferenceQueues(caps *capabilities.NodeCapabilities, workQueue string) []string {
+	queues := capabilities.InferenceQueues(caps, true)
+	if capabilities.IsInferenceQueue(workQueue) {
+		queues = appendUniqueQueues(queues, []string{workQueue})
+	}
+	return queues
 }
 
 // resolveDirectRedisQueues is the authority for the Redis Streams queue set a
@@ -237,13 +245,8 @@ func resolveWorkerQueues(ctx context.Context, p workerQueueParams) workerQueueRe
 //     heartbeat. This mirrors the API-mode path (resolveWorkerQueues), which
 //     starts every node from the cpu-general base.
 //
-//   - jobs:v1:gpu-general stays in the set UNCONDITIONALLY (additive to the
-//     cpu-general fix, never a replacement). Direct-Redis mode has always joined
-//     gpu-general regardless of `serving`, and the Dynamic Inference-Queue
-//     Resubscription design (citadel-cli#612) relies on that: a target_node-
-//     pinned inference job for this node lands on gpu-general, and a CPU node
-//     that later starts an engine needs no boot-time reconciler because it is
-//     already subscribed.
+//   - Inference queues are joined only while an engine is serving. The live
+//     reconciler adds or removes them on subsequent heartbeat ticks.
 //
 //   - Per-capability tag queues (os/arch/gpu/engine/... via
 //     capabilities.ResolveQueues) and the per-org shell queue are joined as
@@ -255,7 +258,7 @@ func resolveWorkerQueues(ctx context.Context, p workerQueueParams) workerQueueRe
 // cpu-general base. This is cosmetic: RedisSource.nextMulti acks/DLQs against
 // each job's own origin queue (SourceQueue), and EnsureConsumerGroups creates a
 // group for every queue, so no queue is privileged by being index 0.
-func resolveDirectRedisQueues(explicitQueue string, nodeTags []string, manual []capabilities.Capability, orgID string) []string {
+func resolveDirectRedisQueues(explicitQueue string, nodeTags []string, manual []capabilities.Capability, orgID string, serving bool) []string {
 	var queueNames []string
 	if explicitQueue != "" {
 		// Explicit --queue: honor it verbatim (documented workaround / back-compat).
@@ -270,12 +273,24 @@ func resolveDirectRedisQueues(explicitQueue string, nodeTags []string, manual []
 			allCaps = append(allCaps, capabilities.Capability{Tag: tag, Category: category})
 		}
 		allCaps = append(allCaps, manual...)
+		if !serving {
+			filtered := allCaps[:0]
+			for _, cap := range allCaps {
+				if capabilities.IsInferenceTag(cap.Tag) {
+					continue
+				}
+				filtered = append(filtered, cap)
+			}
+			allCaps = filtered
+		}
 
-		// cpu-general base (the fix) + gpu-general (unconditional) + per-tag
-		// queues. ResolveQueues always appends its gpu-general base queue even
-		// when allCaps is empty, so gpu-general survives for a tag-less node too.
+		// Keep cpu-general; add inference queues only with a serving engine.
 		queueNames = []string{worker.DefaultCPUQueue}
-		queueNames = appendUniqueQueues(queueNames, capabilities.ResolveQueues(allCaps, "jobs:v1:gpu-general"))
+		inferenceBase := ""
+		if serving {
+			inferenceBase = "jobs:v1:gpu-general"
+		}
+		queueNames = appendUniqueQueues(queueNames, capabilities.ResolveQueues(allCaps, inferenceBase))
 	}
 
 	// Per-org shell queue, appended for BOTH branches (unchanged behavior: the
@@ -285,4 +300,19 @@ func resolveDirectRedisQueues(explicitQueue string, nodeTags []string, manual []
 	}
 
 	return queueNames
+}
+
+func directInferenceQueues(nodeTags []string, manual []capabilities.Capability) []string {
+	var caps []capabilities.Capability
+	for _, tag := range nodeTags {
+		if capabilities.IsInferenceTag(tag) {
+			caps = append(caps, capabilities.Capability{Tag: tag})
+		}
+	}
+	for _, cap := range manual {
+		if capabilities.IsInferenceTag(cap.Tag) {
+			caps = append(caps, cap)
+		}
+	}
+	return capabilities.ResolveQueues(caps, "jobs:v1:gpu-general")
 }

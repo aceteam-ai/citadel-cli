@@ -62,10 +62,14 @@ func loadOrCreateNodeShare(dir string) ([]byte, error) {
 	return nil, ErrStoreWithoutShare
 }
 
+// mkdirTemp creates the private temp dir a first use publishes from. It is a
+// var so a test can pin that publishNewStore uses the protected TempPrefix.
+var mkdirTemp = os.MkdirTemp
+
 // publishNewStore creates dir containing a fresh share, atomically. If another
 // caller published first, it discards its own copy and returns nil.
 func publishNewStore(dir string) error {
-	tmp, err := os.MkdirTemp(filepath.Dir(dir), TempPrefix+"*")
+	tmp, err := mkdirTemp(filepath.Dir(dir), TempPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("botprofile: create store dir: %w", err)
 	}
@@ -103,8 +107,18 @@ func readShareSettled(path string) ([]byte, error) {
 
 var errShareLinked = errors.New("linked")
 
-// removeStaleTemps deletes temp names left by a creator that died between
-// create and link. Recent ones are left alone: a live creator owns them.
+// removeStaleStoreTemps deletes temp store dirs left by a first use that died
+// before renaming its private temp dir into place. A crash-left temp dir is
+// swept only on a later first use (the next loadOrCreateNodeShare that finds no
+// store dir), never eagerly. Recent entries are left alone because a live
+// creator owns them.
+//
+// The one-minute threshold trades a stalled creator against leaked dirs: a live
+// creator stalled longer than that can have its temp dir swept mid-publish. The
+// outcome is fail-closed, not data loss. Its rename loses to a published store,
+// so it reads the winner's share; if a store without a share is observed the
+// caller gets ErrStoreWithoutShare, and nothing is sealed under a share that
+// does not exist.
 func removeStaleStoreTemps(parent string) {
 	ents, err := os.ReadDir(parent)
 	if err != nil {
@@ -120,6 +134,9 @@ func removeStaleStoreTemps(parent string) {
 	}
 }
 
+// removeStaleTemps deletes temp share files left by a creator that died between
+// creating the share file and linking it into place. Recent ones are left
+// alone: a live creator owns them.
 func removeStaleTemps(dir string) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {

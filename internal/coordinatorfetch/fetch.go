@@ -108,6 +108,10 @@ func publicIP(ip netip.Addr) bool {
 	return true
 }
 
+// PublicIP applies the same fail-closed public-address policy to other
+// credential-bearing node downloads.
+func PublicIP(ip netip.Addr) bool { return publicIP(ip) }
+
 // Transport retains real certificate validation and pins every reconnect after
 // checking all DNS answers and this node's own interfaces. No proxy is used.
 func Transport(host string, hooks Hooks) *http.Transport {

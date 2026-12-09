@@ -130,6 +130,7 @@ func TestGPUBoundJobTypes(t *testing.T) {
 		JobTypeVLLMInference:     {},
 		JobTypeOllamaInference:   {},
 		JobTypeLLMInference:      {},
+		JobTypeDocumentParse:     {},
 	}
 
 	if len(gpuBoundJobTypes) != len(want) {

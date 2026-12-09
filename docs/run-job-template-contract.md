@@ -58,7 +58,7 @@ attempt and removes its staging/output namespace. Every repeated reference must
 match the snapshot even when the source path was already staged. Expectations
 remain optional and independently enforced for generic templates; both are
 mandatory on every input when the template key or builtin handler is
-`video-compose`, including `film.json`, every chapter and optional poster.
+`video-compose` or `storyboard-render`, including their metadata and media.
 The platform adapter must preserve these fields from approval to dispatch;
 recomputing them from a mutable source after approval does not bind approved
 content. A retry stages and checks the source anew using the same expectations.
@@ -148,6 +148,53 @@ The matching closed input schema is:
 
 ```json
 {"type":"object","additionalProperties":false}
+```
+
+`storyboard-render` is a registered builtin for approved render nodes. Its
+parameters are `{}` or `{"max_bytes": N}` with an integer `N` from 1 through
+50331648; the default delivery limit is 50331648 bytes (48 MiB). The fixed
+output is `storyboard.mp4`. Registration alone does not approve this builtin
+on any node. It uses ffmpeg only, with the render cgroup scope and two-hour
+wall timeout. There is no Chromium or network input.
+
+Every staged input reference **must** carry `expected_sha256` and
+`expected_bytes`, including the metadata and narration files. The runner
+requires exactly one `storyboard.json`, one `timings.json`, one `narration.wav`,
+and only the `media/*` PNG/JPEG files referenced by the storyboard. It rejects
+extra files, symlinks, missing media, more than 64 frames, an image larger
+than 16 MiB, or an image whose dimensions are not landscape 16:9. Narration
+is a regular WAV file of at least 44 bytes and at most 128 MiB. Each JSON file
+is capped at 1 MiB, rejects duplicate and noncanonical keys, and uses a closed
+schema. The storyboard form is:
+
+```json
+{"version":1,"aspect":"16:9","beats":[{"frames":[{"media":"media/frame-01.png","caption":"First caption"}]}]}
+```
+
+`beats` has 1–32 entries, each with 1–64 frames, with a total of no more than
+64 frames. `media` is a canonical `media/` basename ending in `.png`, `.jpg`,
+or `.jpeg`. Captions are nonblank strings of at most 200 characters. Timings
+have one window per beat, starting at zero, contiguous, and ending within ten
+minutes. Each frame gets an equal share of its beat window of at least 800 ms:
+
+```json
+{"version":1,"beats":[{"start_ms":0,"end_ms":4000}]}
+```
+
+The render graph applies a deterministic 1.0–1.06 zoom to each frame,
+crossfades adjacent frames for 0.4 seconds, burns a lower-third caption with
+the compiled-in Go Regular font, and appends a two-second end card containing
+`AI-generated video`. It resamples and normalizes the narration with
+`loudnorm`, pads it through the end card, and encodes landscape H.264/AAC at
+1920×1080 and 30 fps. Input hashes are checked against the private staged
+snapshot before the builtin runs. A successful encoder exit still fails if
+the measured output is empty or reaches `max_bytes` (a file at the ceiling may
+have been cut off before its MP4 trailer was written).
+
+The matching closed param schema is:
+
+```json
+{"type":"object","additionalProperties":false,"properties":{"max_bytes":{"type":"integer","minimum":1,"maximum":50331648}}}
 ```
 
 Regression tests include the four independent review probes at original head
