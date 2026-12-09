@@ -635,9 +635,13 @@ crypto-shreds every bot profile.
 `botprofile.OpenFor` is the only exported opener (`openStore` does the work): it
 runs `botprofile.Authorize` first, so `ErrBotProfileRestricted` is returned before
 any node share, store dir or blob exists unless the request is a MEETING_JOIN
-whose `JobIdentityID` equals the profile's identity, a live
-`botprofile.SignInSession` (built only by `NewSignInSession`, human-only through
-`CheckAction`, capped by `MaxSignInLifetime`), or the fixed `bot_probe`. Generic
+whose `JobIdentityID` equals the profile's identity, or a live
+`botprofile.SignInSession` (built only by the unexported `newSignInSession`, so
+only the human sign-in entry point inside `internal/botprofile` can mint one;
+human-only through `CheckAction`, capped by `MaxSignInLifetime`). The production
+MEETING_JOIN caller must fill `JobIdentityID` from the authenticated job payload,
+never from the same source as `Identity`. `bot_probe` is reserved and refused
+until the probe (#1763) supplies evidence bound to the identity. Generic
 co-browse surfaces call `jobs.RestrictGenericCobrowse` and refuse a bot profile
 with the same error. The name reservation there is defense in depth only: the
 separate `bot-profiles/` directory, enforced by `DenyPath`, is the real barrier.

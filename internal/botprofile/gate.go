@@ -9,13 +9,18 @@ import (
 
 // This file is the opener gate (slice C4 of aceteam-ai/citadel-cli#1757). A bot
 // profile is unattended (see botprofile.go), so opening one is authorized by
-// the purpose of the job, not by a human typing a passphrase. Only three
-// purposes are allowed:
+// the purpose of the job, not by a human typing a passphrase. Only two
+// purposes open a profile today:
 //
 //   - MEETING_JOIN, whose payload must name the identity the profile belongs to;
 //   - a bot_sign_in session, created once for a human owner/admin, which refuses
-//     every agent action and expires after a short, capped lifetime;
-//   - the fixed bot_probe.
+//     every agent action and expires after a short, capped lifetime. Only code
+//     in this package can mint one (newSignInSession is unexported), so the
+//     human sign-in entry point, when it lands, must live here and be its only
+//     caller.
+//
+// bot_probe is reserved but refused: it opens nothing until the probe
+// (aceteam-ai/citadel-cli#1763) supplies evidence bound to the identity.
 //
 // Everything else, including the generic co-browse surfaces, is refused with
 // ErrBotProfileRestricted. The gate is evidence-based: every decision reads a
@@ -27,12 +32,16 @@ type Purpose string
 
 const (
 	// PurposeMeetingJoin is an authorized MEETING_JOIN job. The job payload must
-	// name the identity (OpenRequest.JobIdentityID) and it must match.
+	// name the identity (OpenRequest.JobIdentityID) and it must match. The
+	// production caller must fill JobIdentityID from the authenticated job
+	// payload, never from the same source as Identity.
 	PurposeMeetingJoin Purpose = "meeting_join"
 	// PurposeBotSignIn is the human-only sign-in session. It requires a live
-	// SignInSession built by NewSignInSession.
+	// SignInSession built by newSignInSession, which only this package can call.
 	PurposeBotSignIn Purpose = "bot_sign_in"
-	// PurposeBotProbe is the fixed signed-in probe (aceteam-ai/citadel-cli#1763).
+	// PurposeBotProbe is reserved for the fixed signed-in probe
+	// (aceteam-ai/citadel-cli#1763). Authorize refuses it until the probe
+	// carries evidence that binds it to the identity it opens.
 	PurposeBotProbe Purpose = "bot_probe"
 )
 
@@ -79,6 +88,8 @@ type OpenRequest struct {
 	// JobIdentityID is the identity id named by the MEETING_JOIN payload. For
 	// PurposeMeetingJoin it must equal Identity.IdentityID; the platform takes it
 	// from the job, so a caller that invents a purpose cannot just clear a bool.
+	// The production caller must fill it from the authenticated job payload: a
+	// caller that copies Identity.IdentityID into it defeats this check.
 	JobIdentityID string
 	// SignInLifetime is the requested bot_sign_in lifetime. Zero means
 	// DefaultSignInLifetime; anything above MaxSignInLifetime is refused.
@@ -123,18 +134,20 @@ func Authorize(req OpenRequest) error {
 		}
 		return s.CheckAction(ActorHuman)
 	case PurposeBotProbe:
-		// The fixed probe reads a signed-in verdict; it opens no caller-chosen
-		// identity beyond the one the platform provisions for the probe.
-		return nil
+		// A bare purpose is an assertion, not evidence. Refuse until the probe
+		// supplies proof bound to the identity it opens.
+		return ErrBotProfileRestricted
 	default:
 		return ErrBotProfileRestricted
 	}
 }
 
 // SignInSession is the authorization for one bot_sign_in. It is constructed only
-// by NewSignInSession (its fields are unexported), so a caller cannot fabricate
-// a live one, and it records the capped lifetime it was built with. Actions are
-// human-only: an agent that holds the session is still refused.
+// by newSignInSession (its fields are unexported and the constructor is
+// unexported), so no code outside this package can mint a live one; the human
+// sign-in entry point that will mint it must live in this package. It records
+// the capped lifetime it was built with. Actions are human-only: an agent that
+// holds the session is still refused.
 type SignInSession struct {
 	identity Identity
 	purpose  Purpose
@@ -143,12 +156,13 @@ type SignInSession struct {
 	deadline time.Time
 }
 
-// NewSignInSession builds and authorizes a bot_sign_in session. req must carry
+// newSignInSession builds and authorizes a bot_sign_in session. It is
+// unexported so only the human sign-in entry point in this package can call it. req must carry
 // PurposeBotSignIn and a valid identity; now is the clock to use (nil means
 // time.Now) and is retained so Expired and CheckAction use the same injected
 // time as construction. A lifetime above MaxSignInLifetime is refused here,
 // before any profile is touched.
-func NewSignInSession(req OpenRequest, now func() time.Time) (*SignInSession, error) {
+func newSignInSession(req OpenRequest, now func() time.Time) (*SignInSession, error) {
 	if req.Purpose != PurposeBotSignIn {
 		return nil, ErrBotProfileRestricted
 	}

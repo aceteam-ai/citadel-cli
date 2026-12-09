@@ -5,8 +5,14 @@ package botprofile
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,14 +50,14 @@ func TestOpenForRefusedCasesCreateNothing(t *testing.T) {
 	clock := now
 	liveReq := baseRequest("")
 	liveReq.Purpose = PurposeBotSignIn
-	live, err := NewSignInSession(liveReq, func() time.Time { return clock })
+	live, err := newSignInSession(liveReq, func() time.Time { return clock })
 	if err != nil {
 		t.Fatal(err)
 	}
 	expiredReq := baseRequest("")
 	expiredReq.Purpose = PurposeBotSignIn
 	expiredReq.SignInLifetime = MaxSignInLifetime
-	expired, err := NewSignInSession(expiredReq, func() time.Time { return clock })
+	expired, err := newSignInSession(expiredReq, func() time.Time { return clock })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,12 +121,55 @@ func TestAuthorizeUnknownPurposeRefused(t *testing.T) {
 	}
 }
 
-func TestAuthorizeBotProbeAllowed(t *testing.T) {
-	req := baseRequest(t.TempDir())
-	req.Purpose = PurposeBotProbe
-	req.JobIdentityID = ""
-	if err := Authorize(req); err != nil {
-		t.Fatalf("bot_probe refused: %v", err)
+// TestAuthorizeBotProbeRefused: a bot_probe purpose is a bare assertion, so it
+// opens no identity, including one the probe does not own, and OpenFor creates
+// nothing for it.
+func TestAuthorizeBotProbeRefused(t *testing.T) {
+	for _, id := range []Identity{idA, {OrgID: "org-1", IdentityID: "ident-b"}} {
+		dir := t.TempDir()
+		req := baseRequest(dir)
+		req.Identity = id
+		req.Shares = providerFor(id)
+		req.Purpose = PurposeBotProbe
+		for _, jobID := range []string{"", id.IdentityID} {
+			req.JobIdentityID = jobID
+			if err := Authorize(req); !errors.Is(err, ErrBotProfileRestricted) {
+				t.Fatalf("bot_probe for %s (job id %q): want ErrBotProfileRestricted, got %v", id.IdentityID, jobID, err)
+			}
+			if _, err := OpenFor(context.Background(), req); !errors.Is(err, ErrBotProfileRestricted) {
+				t.Fatalf("OpenFor bot_probe for %s: want ErrBotProfileRestricted, got %v", id.IdentityID, err)
+			}
+			assertNoStore(t, dir)
+		}
+	}
+}
+
+// TestNoExportedSignInSessionMinter: only code in this package may mint a
+// bot_sign_in session, so no exported function or method may return one.
+// Otherwise any caller, including an agent-driven path, could open a profile
+// as bot_sign_in.
+func TestNoExportedSignInSessionMinter(t *testing.T) {
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(fi fs.FileInfo) bool {
+		return !strings.HasSuffix(fi.Name(), "_test.go")
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pkg := range pkgs {
+		for name, file := range pkg.Files {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || !fn.Name.IsExported() || fn.Type.Results == nil {
+					continue
+				}
+				for _, result := range fn.Type.Results.List {
+					if strings.Contains(types.ExprString(result.Type), "SignInSession") {
+						t.Errorf("%s: exported %s returns a SignInSession", name, fn.Name.Name)
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -130,7 +179,7 @@ func TestOpenForLiveSignInSucceeds(t *testing.T) {
 	req := baseRequest(dir)
 	req.Purpose = PurposeBotSignIn
 	req.JobIdentityID = ""
-	s, err := NewSignInSession(req, func() time.Time { return now })
+	s, err := newSignInSession(req, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +197,7 @@ func TestSignInSessionHumanOnly(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	req := baseRequest("")
 	req.Purpose = PurposeBotSignIn
-	s, err := NewSignInSession(req, func() time.Time { return now })
+	s, err := newSignInSession(req, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +217,7 @@ func TestSignInSessionExpires(t *testing.T) {
 	req := baseRequest("")
 	req.Purpose = PurposeBotSignIn
 	req.SignInLifetime = time.Minute
-	s, err := NewSignInSession(req, func() time.Time { return clock })
+	s, err := newSignInSession(req, func() time.Time { return clock })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,15 +242,15 @@ func TestSignInSessionLifetimeCap(t *testing.T) {
 	req.Purpose = PurposeBotSignIn
 
 	req.SignInLifetime = MaxSignInLifetime + time.Second
-	if _, err := NewSignInSession(req, now); !errors.Is(err, ErrSignInLifetime) {
+	if _, err := newSignInSession(req, now); !errors.Is(err, ErrSignInLifetime) {
 		t.Fatalf("over-cap lifetime: want ErrSignInLifetime, got %v", err)
 	}
 	req.SignInLifetime = -time.Second
-	if _, err := NewSignInSession(req, now); !errors.Is(err, ErrSignInLifetime) {
+	if _, err := newSignInSession(req, now); !errors.Is(err, ErrSignInLifetime) {
 		t.Fatalf("negative lifetime: want ErrSignInLifetime, got %v", err)
 	}
 	req.SignInLifetime = 0
-	s, err := NewSignInSession(req, now)
+	s, err := newSignInSession(req, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +258,7 @@ func TestSignInSessionLifetimeCap(t *testing.T) {
 		t.Fatalf("default lifetime %v", s.Lifetime())
 	}
 	req.SignInLifetime = MaxSignInLifetime
-	if _, err := NewSignInSession(req, now); err != nil {
+	if _, err := newSignInSession(req, now); err != nil {
 		t.Fatalf("lifetime at the cap refused: %v", err)
 	}
 }
@@ -218,7 +267,7 @@ func TestNewSignInSessionRequiresBotSignInPurpose(t *testing.T) {
 	for _, purpose := range []Purpose{"", PurposeMeetingJoin, PurposeBotProbe, "cobrowse"} {
 		req := baseRequest("")
 		req.Purpose = purpose
-		if _, err := NewSignInSession(req, nil); !errors.Is(err, ErrBotProfileRestricted) {
+		if _, err := newSignInSession(req, nil); !errors.Is(err, ErrBotProfileRestricted) {
 			t.Fatalf("purpose %q: want ErrBotProfileRestricted, got %v", purpose, err)
 		}
 	}
