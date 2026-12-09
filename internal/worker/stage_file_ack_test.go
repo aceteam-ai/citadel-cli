@@ -6,10 +6,9 @@ import (
 	"time"
 )
 
-// A stage_file entry carries a user's file as base64; acknowledging it removes
-// the entry from the stream. Other COBROWSE_SESSION actions keep normal
-// retention.
-func TestStageFileAckRemovesSourceEntry(t *testing.T) {
+// Stage-file bytes and typed text are execution-only. A terminal ACK removes
+// their original stream entry; other actions keep normal retention.
+func TestSensitiveCobrowseAckRemovesSourceEntry(t *testing.T) {
 	raw, url := fileFetchDisposableRedis(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -25,6 +24,8 @@ func TestStageFileAckRemovesSourceEntry(t *testing.T) {
 		deleted bool
 	}{
 		{`{"action":"stage_file","session_id":"cb-1","name":"a.pdf","bytes_b64":"QUJD"}`, true},
+		{`{"action":"type","session_id":"cb-1","text":"SYNTHETIC-TYPED-SECRET-2053"}`, true},
+		{`{"action":"key","session_id":"cb-1","key":"Ω"}`, true},
 		{`{"action":"status","session_id":"cb-1"}`, false},
 	} {
 		id := enqueueTestJob(t, raw, queue, map[string]any{"jobId": "j", "type": JobTypeCobrowseSession, "payload": tc.payload})
@@ -40,7 +41,7 @@ func TestStageFileAckRemovesSourceEntry(t *testing.T) {
 			t.Fatal(err)
 		}
 		if tc.deleted && len(rows) != 0 {
-			t.Fatalf("acked stage_file entry was retained: %s", tc.payload)
+			t.Fatal("acked sensitive entry was retained")
 		}
 		if !tc.deleted && len(rows) != 1 {
 			t.Fatalf("a non-stage COBROWSE_SESSION entry must keep normal retention: %s", tc.payload)

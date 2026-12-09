@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cdpdiscovery"
 )
@@ -164,7 +167,17 @@ func (p pin) check() error {
 
 // screenshotPin retains the remote read path for an explicitly pinned page.
 func screenshotPin(p pin) (string, error) {
-	res, err := p.cdp("Page.captureScreenshot", map[string]any{"format": "png"})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := openCDPConn(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	if _, err := cobrowsemask.Install(conn.Call); err != nil {
+		return "", err
+	}
+	res, err := conn.Call("Page.captureScreenshot", map[string]any{"format": "png"})
 	if err != nil {
 		return "", err
 	}

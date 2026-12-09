@@ -47,6 +47,10 @@ func NewServer(port int, version string, getInfo func() NodeInfo) *Server {
 	}
 }
 
+func (s *Server) listenAddr() string {
+	return fmt.Sprintf("127.0.0.1:%d", s.port)
+}
+
 // Start starts the demo server
 func (s *Server) Start(ctx context.Context) error {
 	mux := http.NewServeMux()
@@ -55,7 +59,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/health", s.handleHealth)
 
 	s.server = &http.Server{
-		Addr:    fmt.Sprintf(":%d", s.port),
+		Addr:    s.listenAddr(),
 		Handler: mux,
 	}
 

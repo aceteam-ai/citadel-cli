@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
@@ -21,6 +22,7 @@ import (
 type fakeBackend struct {
 	status    *ipnstate.Status
 	statusErr error
+	statusFn  func(context.Context) (*ipnstate.Status, error)
 	ip4, ip6  netip.Addr
 	ping      *ipnstate.PingResult
 	pingErr   error
@@ -29,6 +31,8 @@ type fakeBackend struct {
 	whoisErr error
 
 	closed      bool
+	redialed    int
+	redialErr   error
 	reauthedKey string
 	reauthErr   error
 }
@@ -40,8 +44,40 @@ func (f *fakeBackend) Close() error {
 	return nil
 }
 
-func (f *fakeBackend) Status(context.Context) (*ipnstate.Status, error) {
+func (f *fakeBackend) Status(ctx context.Context) (*ipnstate.Status, error) {
+	if f.statusFn != nil {
+		return f.statusFn(ctx)
+	}
 	return f.status, f.statusErr
+}
+
+func TestGetIPsContextBoundsStatus(t *testing.T) {
+	for _, mode := range []BackendMode{ModeAttached, ModeTUN} {
+		t.Run(string(mode), func(t *testing.T) {
+			backend := &fakeBackend{statusFn: func(ctx context.Context) (*ipnstate.Status, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}}
+			server := &NetworkServer{backend: backend, mode: mode}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			if _, err := server.GetIPsContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("blocked status error = %v, want deadline", err)
+			}
+			if time.Since(started) > time.Second {
+				t.Errorf("blocked status exceeded deadline: %s", time.Since(started))
+			}
+			backend.statusFn = nil
+			backend.status = &ipnstate.Status{Self: &ipnstate.PeerStatus{TailscaleIPs: []netip.Addr{
+				netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd00::9"),
+			}}}
+			addrs, err := server.GetIPsContext(context.Background())
+			if err != nil || len(addrs) != 2 || addrs[0].String() != "100.64.0.9" || addrs[1].String() != "fd00::9" {
+				t.Errorf("healthy status addresses = %v, error = %v", addrs, err)
+			}
+		})
+	}
 }
 
 func (f *fakeBackend) TailscaleIPs() (netip.Addr, netip.Addr) { return f.ip4, f.ip6 }
@@ -67,6 +103,11 @@ func (f *fakeBackend) WhoIs(context.Context, string) (*apitype.WhoIsResponse, er
 		return nil, errors.New("not implemented")
 	}
 	return f.whois, f.whoisErr
+}
+
+func (f *fakeBackend) Redial(context.Context) error {
+	f.redialed++
+	return f.redialErr
 }
 
 func (f *fakeBackend) Reauth(_ context.Context, authKey string) error {
@@ -350,5 +391,83 @@ func TestDisconnectClosesBackend(t *testing.T) {
 	}
 	if s.backend != nil {
 		t.Error("backend reference survived Disconnect")
+	}
+}
+
+func TestRedial(t *testing.T) {
+	fake := &fakeBackend{}
+	server := serverWith(fake)
+	if err := server.Redial(context.Background()); err != nil {
+		t.Fatalf("Redial: %v", err)
+	}
+	if fake.redialed != 1 {
+		t.Fatalf("backend redials = %d, want 1", fake.redialed)
+	}
+
+	fake.redialErr = errors.New("fixture control unavailable")
+	if err := server.Redial(context.Background()); !errors.Is(err, fake.redialErr) {
+		t.Fatalf("Redial error = %v, want fixture error", err)
+	}
+
+	if err := (&NetworkServer{}).Redial(context.Background()); err == nil {
+		t.Fatal("Redial without a backend succeeded")
+	}
+}
+
+// blockingStartBackend lets a test hold Redial inside the backend's Start.
+type blockingStartBackend struct {
+	*fakeBackend
+	redialEntered chan struct{}
+	releaseRedial chan struct{}
+	reauthEntered chan struct{}
+}
+
+func (b *blockingStartBackend) Redial(context.Context) error {
+	close(b.redialEntered)
+	<-b.releaseRedial
+	return nil
+}
+
+func (b *blockingStartBackend) Reauth(context.Context, string) error {
+	close(b.reauthEntered)
+	return nil
+}
+
+// Redial and Reauth both end in the backend's Start, and concurrent Start
+// calls race. A Reauth (for example from the key renewer) must wait for an
+// in-flight Redial to finish.
+func TestRedialAndReauthAreSerialized(t *testing.T) {
+	b := &blockingStartBackend{
+		fakeBackend:   &fakeBackend{},
+		redialEntered: make(chan struct{}),
+		releaseRedial: make(chan struct{}),
+		reauthEntered: make(chan struct{}),
+	}
+	server := serverWith(b)
+
+	redialDone := make(chan error, 1)
+	go func() { redialDone <- server.Redial(context.Background()) }()
+	<-b.redialEntered
+
+	reauthDone := make(chan error, 1)
+	go func() { reauthDone <- server.Reauth(context.Background(), "hskey-fresh") }()
+
+	select {
+	case <-b.reauthEntered:
+		t.Fatal("Reauth reached the backend while Redial was still in Start")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(b.releaseRedial)
+	select {
+	case <-b.reauthEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Reauth never ran after Redial finished")
+	}
+	if err := <-redialDone; err != nil {
+		t.Fatalf("Redial: %v", err)
+	}
+	if err := <-reauthDone; err != nil {
+		t.Fatalf("Reauth: %v", err)
 	}
 }

@@ -51,6 +51,24 @@ func TestActionFailureWithReportPartialReturnsStructuredResult(t *testing.T) {
 	}
 }
 
+func TestReportPartialInputOmitsPageCauseAndFieldTag(t *testing.T) {
+	const sentinel = "SYNTHETIC-INPUT-SECRET-2053"
+	for _, action := range []string{"type", "key"} {
+		ae := &platform.ActionIncompleteError{
+			Action: action, Cause: errors.New("page echoed " + sentinel),
+			Effects: platform.ActionEffects{Dispatched: true, Focused: true, FocusTag: sentinel, TypedLength: len(sentinel), TypedUnconfirmed: true},
+		}
+		ae.Status.Effects = &ae.Effects
+		out, err := actionFailureResult(ae, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(out), sentinel) || !strings.Contains(string(out), "input may have been sent") || !strings.Contains(string(out), "typed ") {
+			t.Fatalf("%s partial result leaked input or lost effects: %s", action, out)
+		}
+	}
+}
+
 func TestActionFailureKeepsNonReportableErrorsUnchanged(t *testing.T) {
 	plain := errors.New("no element matches")
 	if out, err := actionFailureResult(plain, true); out != nil || err != plain {

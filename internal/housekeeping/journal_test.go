@@ -94,6 +94,50 @@ func TestCleanupJournalSettlesBeforeReentry(t *testing.T) {
 	}
 }
 
+func TestCleanupJournalRecordsFixedSkipReason(t *testing.T) {
+	root, now := journalFixture(t)
+	run, err := BeginCleanup(root, now, "cache-a", "uv_cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.Close()
+	pendingBefore, err := root.ReadFile("pending.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{"", "private/path", "unknown_reason"} {
+		if err := run.Skip(now.Add(time.Second), reason); err != ErrJournalInput {
+			t.Fatalf("accepted arbitrary skip reason: %v", err)
+		}
+	}
+	pendingAfter, err := root.ReadFile("pending.json")
+	if err != nil || string(pendingBefore) != string(pendingAfter) {
+		t.Fatal("invalid skip changed pending hold", err)
+	}
+	if err := run.Skip(now.Add(time.Second), "open_handles_unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Settle(now.Add(2*time.Second), 1); err != ErrJournalClosed {
+		t.Fatal("settled skip allowed a second outcome", err)
+	}
+	receipt, err := ReadJournalReceipt(root.Name(), run.record.RunID)
+	if err != nil || receipt.Record.Outcome != "skipped" || receipt.Record.SkipReason != "open_handles_unknown" || receipt.Record.FreedBytes != 0 {
+		t.Fatalf("skip receipt missing: %+v %v", receipt, err)
+	}
+	status, err := ReadJournalStatusWithLatestReceipt(root.Name())
+	if err != nil || status.LatestObservedReceipt == nil || status.LatestObservedReceipt.SkipReason != "open_handles_unknown" || status.Pending {
+		t.Fatalf("skip not visible in status: %+v %v", status, err)
+	}
+	if err := run.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := BeginCleanup(root, now.Add(2*time.Second), "cache-b", "scratch"); err != nil {
+		t.Fatal("settled skip blocked next run", err)
+	} else {
+		_ = next.Close()
+	}
+}
+
 func TestCleanupJournalCapacityBeforePendingCreation(t *testing.T) {
 	if maxJournalReceipts != 256 {
 		t.Fatal("receipt capacity changed without updating acceptance")

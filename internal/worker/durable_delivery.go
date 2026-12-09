@@ -323,6 +323,16 @@ func (s *durableStream) WriteChunk(v string, i int) error {
 	}
 	return s.StreamWriter.WriteChunk(v, i)
 }
+func (s *durableStream) WriteMetadata(v map[string]any) error {
+	if !s.delivery.valid() {
+		return redisapi.ErrDurableDelivery
+	}
+	w, ok := s.StreamWriter.(StreamMetadataWriter)
+	if !ok {
+		return redisapi.ErrDurableDelivery
+	}
+	return w.WriteMetadata(v)
+}
 func (s *durableStream) WriteProgress(v map[string]any) error {
 	if !s.delivery.valid() {
 		return nil

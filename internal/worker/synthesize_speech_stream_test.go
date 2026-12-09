@@ -16,11 +16,14 @@ import (
 
 type speechChunkWriter struct {
 	NoOpStreamWriter
-	mu      sync.Mutex
-	chunks  [][]byte
-	indexes []int
-	times   []time.Time
-	failAt  int
+	mu           sync.Mutex
+	chunks       [][]byte
+	indexes      []int
+	times        []time.Time
+	failAt       int
+	metadata     map[string]any
+	order        []string
+	failMetadata bool
 }
 
 type speechCancelWriter struct {
@@ -60,9 +63,38 @@ func (w *speechChunkWriter) WriteChunk(content string, index int) error {
 		return err
 	}
 	w.chunks = append(w.chunks, b)
+	w.order = append(w.order, "chunk")
 	w.indexes = append(w.indexes, index)
 	w.times = append(w.times, time.Now())
 	return nil
+}
+
+func (w *speechChunkWriter) WriteMetadata(data map[string]any) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.failMetadata {
+		return errors.New("publication failed")
+	}
+	w.metadata = data
+	w.order = append(w.order, "metadata")
+	return nil
+}
+
+func speechTestHeaders(w http.ResponseWriter) {
+	receipt := speechTestReceipt()
+	raw, _ := json.Marshal(receipt)
+	w.Header().Set("X-TTS-Receipt", base64.URLEncoding.EncodeToString(raw))
+}
+
+func speechTestReceipt() map[string]any {
+	return map[string]any{
+		"model_license": "MIT", "engine": "chatterbox", "voice_id": "test",
+		"commercial_use": true, "watermark": "perth-implicit",
+		"consent": map[string]any{
+			"speaker_name": "Test Speaker", "attested_by": "test-operator",
+			"statement": "I consent to this test", "attested_at": "2026-01-01T00:00:00Z",
+		},
+	}
 }
 
 func speechTestWAV(samples int) []byte {
@@ -111,6 +143,7 @@ func TestSynthesizeSpeechStreamFrames(t *testing.T) {
 				if body["input"] != "Hello." || body["engine"] != "chatterbox" || body["response_format"] != "wav" {
 					t.Errorf("request = %#v", body)
 				}
+				speechTestHeaders(w)
 				_, _ = w.Write(speechTestWAV(1200))
 			}))
 			defer srv.Close()
@@ -122,6 +155,13 @@ func TestSynthesizeSpeechStreamFrames(t *testing.T) {
 			}
 			if len(writer.chunks) != 3 || len(writer.chunks[0]) != tc.frameSize || writer.indexes[0] != 0 || writer.indexes[2] != 2 {
 				t.Fatalf("chunks=%d indexes=%v first=%d", len(writer.chunks), writer.indexes, len(writer.chunks[0]))
+			}
+			if len(writer.order) != 4 || writer.order[0] != "metadata" || writer.order[1] != "chunk" {
+				t.Fatalf("event order = %v", writer.order)
+			}
+			metadataReceipt := writer.metadata["receipt"].(map[string]any)
+			if metadataReceipt["watermark"] != "perth-implicit" || metadataReceipt["voice_id"] != "test" {
+				t.Fatalf("metadata receipt = %#v", metadataReceipt)
 			}
 			if elapsed := writer.times[2].Sub(writer.times[0]); elapsed < 35*time.Millisecond {
 				t.Fatalf("audio frames were published in a burst: %v", elapsed)
@@ -181,6 +221,7 @@ func TestSynthesizeSpeechStreamCancelInFlight(t *testing.T) {
 
 func TestSynthesizeSpeechStreamBargeInDropsUnsentFrames(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		speechTestHeaders(w)
 		_, _ = w.Write(speechTestWAV(24000))
 	}))
 	defer srv.Close()
@@ -198,7 +239,7 @@ func TestSynthesizeSpeechStreamBargeInDropsUnsentFrames(t *testing.T) {
 }
 
 func TestSynthesizeSpeechStreamFailsClosed(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(speechTestWAV(480)) }))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { speechTestHeaders(w); _, _ = w.Write(speechTestWAV(480)) }))
 	defer srv.Close()
 	h := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{BaseURL: srv.URL})
 	job := speechTestJob(streamPCM24K)
@@ -220,6 +261,7 @@ func TestSynthesizeSpeechStreamFailsClosed(t *testing.T) {
 
 func TestSynthesizeSpeechStreamRejectsMalformedWAV(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		speechTestHeaders(w)
 		_, _ = w.Write([]byte("not a wav"))
 	}))
 	defer srv.Close()
@@ -227,6 +269,108 @@ func TestSynthesizeSpeechStreamRejectsMalformedWAV(t *testing.T) {
 	result, err := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{BaseURL: srv.URL}).Execute(context.Background(), speechTestJob(streamPCM24K), writer)
 	if err == nil || result.Status != JobStatusTerminalFailure || len(writer.chunks) != 0 {
 		t.Fatalf("malformed audio result=%+v err=%v chunks=%d", result, err, len(writer.chunks))
+	}
+}
+
+func TestSynthesizeSpeechStreamRejectsUnverifiedProvenanceBeforeAudio(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		modify func(http.ResponseWriter, map[string]any)
+	}{
+		{"missing receipt", func(_ http.ResponseWriter, r map[string]any) { clear(r) }},
+		{"wrong engine", func(_ http.ResponseWriter, r map[string]any) { r["engine"] = "other" }},
+		{"wrong voice", func(_ http.ResponseWriter, r map[string]any) { r["voice_id"] = "other" }},
+		{"missing watermark", func(_ http.ResponseWriter, r map[string]any) { delete(r, "watermark") }},
+		{"false watermark", func(_ http.ResponseWriter, r map[string]any) { r["watermark"] = false }},
+		{"missing commercial flag", func(_ http.ResponseWriter, r map[string]any) { delete(r, "commercial_use") }},
+		{"missing consent", func(_ http.ResponseWriter, r map[string]any) { delete(r, "consent") }},
+		{"incomplete consent", func(_ http.ResponseWriter, r map[string]any) {
+			delete(r["consent"].(map[string]any), "statement")
+		}},
+		{"header mismatch", func(w http.ResponseWriter, _ map[string]any) { w.Header().Set("X-TTS-Engine", "other") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				receipt := speechTestReceipt()
+				tc.modify(w, receipt)
+				if len(receipt) != 0 {
+					raw, _ := json.Marshal(receipt)
+					w.Header().Set("X-TTS-Receipt", base64.URLEncoding.EncodeToString(raw))
+				}
+				_, _ = w.Write(speechTestWAV(480))
+			}))
+			defer srv.Close()
+			writer := &speechChunkWriter{failAt: -1}
+			result, err := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{BaseURL: srv.URL}).Execute(context.Background(), speechTestJob(streamPCM24K), writer)
+			if err == nil || result.Status != JobStatusTerminalFailure || len(writer.chunks) != 0 || writer.metadata != nil {
+				t.Fatalf("result=%+v err=%v chunks=%d metadata=%v", result, err, len(writer.chunks), writer.metadata)
+			}
+		})
+	}
+}
+
+func TestSynthesizeSpeechStreamMetadataPublishFailureDropsAudio(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		speechTestHeaders(w)
+		_, _ = w.Write(speechTestWAV(480))
+	}))
+	defer srv.Close()
+	writer := &speechChunkWriter{failAt: -1, failMetadata: true}
+	result, err := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{BaseURL: srv.URL}).Execute(context.Background(), speechTestJob(streamPCM24K), writer)
+	if err == nil || result.Status != JobStatusTerminalFailure || len(writer.chunks) != 0 {
+		t.Fatalf("result=%+v err=%v chunks=%d", result, err, len(writer.chunks))
+	}
+}
+
+func TestSynthesizeSpeechStreamRunnerWrappersKeepMetadata(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		speechTestHeaders(w)
+		_, _ = w.Write(speechTestWAV(480))
+	}))
+	defer srv.Close()
+	// The durable fixture intercepts the process default transport for API
+	// calls. Keep the sidecar loopback transport independent of that fixture.
+	h := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{
+		BaseURL: srv.URL, HTTPClient: &http.Client{Transport: http.DefaultTransport},
+	})
+	for _, durable := range []bool{false, true} {
+		name := "ordinary"
+		if durable {
+			name = "durable"
+		}
+		t.Run(name, func(t *testing.T) {
+			job := speechTestJob(streamPCM24K)
+			if durable {
+				fixture := newDeliveryFixture(t, JobTypeSynthesizeSpeechStream, `{}`)
+				job = fixture.job
+				job.Payload = speechTestJob(streamPCM24K).Payload
+				job.SourceQueue = "jobs:node:test"
+			}
+			job.clock = newDeliveryClock(time.Now, nil)
+			writer := &speechChunkWriter{failAt: -1}
+			runner := &Runner{streamWriterFactory: func(*Job) StreamWriter { return writer }}
+			stream := handlerDeliveryStream(job, runner.newStreamWriter(job))
+			result, err := h.Execute(context.Background(), job, stream)
+			if err != nil || result.Status != JobStatusSuccess || len(writer.order) != 2 ||
+				writer.order[0] != "metadata" || writer.order[1] != "chunk" {
+				t.Fatalf("result=%+v err=%v order=%v", result, err, writer.order)
+			}
+		})
+	}
+}
+
+func TestSynthesizeSpeechStreamRunnerUnsupportedMetadataFailsClosed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		speechTestHeaders(w)
+		_, _ = w.Write(speechTestWAV(480))
+	}))
+	defer srv.Close()
+	job := speechTestJob(streamPCM24K)
+	job.clock = newDeliveryClock(time.Now, nil)
+	runner := &Runner{streamWriterFactory: func(*Job) StreamWriter { return &NoOpStreamWriter{} }}
+	result, err := NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{BaseURL: srv.URL}).Execute(context.Background(), job, runner.newStreamWriter(job))
+	if err == nil || result.Status != JobStatusTerminalFailure || !strings.Contains(err.Error(), "metadata publication failed") {
+		t.Fatalf("unsupported metadata result=%+v err=%v", result, err)
 	}
 }
 
@@ -244,6 +388,7 @@ func TestSynthesizeSpeechStreamRejectsInvalidRIFFLength(t *testing.T) {
 			wav := speechTestWAV(480)
 			binary.LittleEndian.PutUint32(wav[4:8], tc.size(wav))
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				speechTestHeaders(w)
 				_, _ = w.Write(wav)
 			}))
 			defer srv.Close()

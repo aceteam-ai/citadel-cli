@@ -1,7 +1,8 @@
 // Package releasesig owns the detached release-signature format shared by the
 // release signer (scripts/releasesign) and the updater (internal/update).
 //
-// A release publishes checksums.txt (sha256sum output for every archive) and
+// A release publishes checksums.txt (sha256sum output for every archive and
+// optional Windows setup executable) and
 // checksums.txt.sig, a small JSON envelope carrying a pure Ed25519 signature
 // over the exact checksums.txt bytes:
 //

@@ -123,6 +123,11 @@ func (r *Runner) attachRunnerWorkReceipt(job *Job, result *JobResult) error {
 // runnerOutputManifest is the output side of the runner work receipt. The
 // effective sampling settings are included only when the job recorded them, so
 // an output without them keeps a byte-identical manifest (citadel-cli#1639).
+//
+// The digest is over Go json.Marshal of this map: sorted keys at every depth,
+// compact separators, HTML-safe escaping (<>& as \u003c\u003e\u0026), and floats
+// without a trailing .0 (so 1.0 renders as 1). Off-node recomputation must
+// reproduce those bytes exactly; see docs/work-receipt-manifest-encoding.md.
 func runnerOutputManifest(output map[string]any) map[string]any {
 	m := map[string]any{"content": output["content"]}
 	if sampling, ok := output["sampling"]; ok {

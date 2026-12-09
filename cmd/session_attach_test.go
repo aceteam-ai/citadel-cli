@@ -290,7 +290,7 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 		}
 		// This is a source boundary, not a live Control Center acceptance test:
 		// The original two leaves stay first. Only the separately tested
-		// housekeeping-plan predicate is added immediately after profile
+		// read-only housekeeping predicate is added immediately after profile
 		// admission. Bare and neighboring live commands still reach startup.
 		housekeepingGuardSeen := false
 		for index, statement := range function.Body.List[2:] {
@@ -326,7 +326,7 @@ func auditedHousekeepingStartupGuard(guard *ast.IfStmt, index int, previous ast.
 	}
 	name, named := call.Fun.(*ast.Ident)
 	argument, correctArg := call.Args[0].(*ast.Ident)
-	if !named || name.Name != "isHousekeepingPlanCommand" || !correctArg || argument.Name != "cmd" {
+	if !named || name.Name != "isHousekeepingReadOnlyCommand" || !correctArg || argument.Name != "cmd" {
 		return false
 	}
 	profile, ok := previous.(*ast.IfStmt)
@@ -347,7 +347,7 @@ func auditedHousekeepingStartupGuard(guard *ast.IfStmt, index int, previous ast.
 
 func TestHousekeepingStartupAuditRefusesOtherBypasses(t *testing.T) {
 	profile := "if handled, err := applyRunProfile(cmd, args); err != nil { panic(err) } else if handled { return }"
-	exact := "if isHousekeepingPlanCommand(cmd) { return }"
+	exact := "if isHousekeepingReadOnlyCommand(cmd) { return }"
 	for _, tc := range []struct {
 		name, guard, admission string
 		index                  int
@@ -356,13 +356,13 @@ func TestHousekeepingStartupAuditRefusesOtherBypasses(t *testing.T) {
 		{"exact", exact, profile, 1, true},
 		{"other-helper", "if newStartupBypass(cmd) { return }", profile, 1, false},
 		{"literal", "if true { return }", profile, 1, false},
-		{"broader", "if isHousekeepingPlanCommand(cmd) || other(cmd) { return }", profile, 1, false},
-		{"other-argument", "if isHousekeepingPlanCommand(other) { return }", profile, 1, false},
-		{"extra-argument", "if isHousekeepingPlanCommand(cmd, args) { return }", profile, 1, false},
-		{"else", "if isHousekeepingPlanCommand(cmd) { return } else { return }", profile, 1, false},
-		{"init", "if x := true; isHousekeepingPlanCommand(cmd) { return }", profile, 1, false},
-		{"side-effect", "if isHousekeepingPlanCommand(cmd) { other(); return }", profile, 1, false},
-		{"no-return", "if isHousekeepingPlanCommand(cmd) { other() }", profile, 1, false},
+		{"broader", "if isHousekeepingReadOnlyCommand(cmd) || other(cmd) { return }", profile, 1, false},
+		{"other-argument", "if isHousekeepingReadOnlyCommand(other) { return }", profile, 1, false},
+		{"extra-argument", "if isHousekeepingReadOnlyCommand(cmd, args) { return }", profile, 1, false},
+		{"else", "if isHousekeepingReadOnlyCommand(cmd) { return } else { return }", profile, 1, false},
+		{"init", "if x := true; isHousekeepingReadOnlyCommand(cmd) { return }", profile, 1, false},
+		{"side-effect", "if isHousekeepingReadOnlyCommand(cmd) { other(); return }", profile, 1, false},
+		{"no-return", "if isHousekeepingReadOnlyCommand(cmd) { other() }", profile, 1, false},
 		{"before-admission", exact, profile, 0, false},
 		{"additional-bypass", exact, profile, 2, false},
 		{"wrong-admission", exact, "if handled, err := other(cmd, args); err != nil { panic(err) } else if handled { return }", 1, false},

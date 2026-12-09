@@ -72,6 +72,11 @@
     <button id="approve" class="primary">Approve</button>
     <button id="deny">Deny</button>
   </section>
+  <section id="reask" class="card" hidden>
+    <p>AI actions are denied on <strong id="reask-site"></strong><span id="reask-until"></span>.</p>
+    <p class="muted">The agent cannot ask again until this cooldown ends. You can let it ask again now.</p>
+    <button id="reask-ask" class="primary">Ask again</button>
+  </section>
   <div class="controls" id="controls">
     <button id="drive" class="primary"></button>
     <input id="address" type="text" spellcheck="false" autocomplete="off" aria-label="Address">

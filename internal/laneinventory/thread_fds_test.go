@@ -145,7 +145,9 @@ func TestThreadDescriptorCollectorScopeAndBudget(t *testing.T) {
 	c.Deps.Processes = func(context.Context) ([]Process, error) {
 		out := []Process{{PID: 10, Parent: 9, UID: 1000, TTY: "/dev/pts/7", StartedAt: 123}}
 		for i := 0; i < maxThreadProcesses; i++ {
-			out = append(out, Process{PID: int32(100 + i), Parent: 10, UID: 1000, TTY: "/dev/pts/7", StartedAt: 123})
+			// Keep synthetic PIDs away from this test process, which the
+			// collector always excludes from pane ancestry.
+			out = append(out, Process{PID: int32(1<<30 + i), Parent: 10, UID: 1000, TTY: "/dev/pts/7", StartedAt: 123})
 		}
 		return out, nil
 	}
@@ -192,6 +194,35 @@ func TestThreadDescriptorCollector(t *testing.T) {
 	}
 	if _, err := c.Collect(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestThreadDescriptorNativeVersionPaneBinding(t *testing.T) {
+	proc, home := fakeThreadFDs(t, "<HOME>/.claude/projects/project-fixture/"+threadFixture+".jsonl")
+	c := fixture()
+	c.Deps.Processes = func(context.Context) ([]Process, error) {
+		return []Process{
+			{PID: 10, Parent: 9, UID: 1000, TTY: "/dev/pts/7", StartedAt: 123},
+			{PID: 11, Parent: 10, UID: 1000, TTY: "/dev/pts/7", StartedAt: 123},
+		}, nil
+	}
+	c.Deps.Argv = func(_ context.Context, p Process) ([]string, error) {
+		if p.PID == 11 {
+			return []string{"/synthetic/.local/share/claude/versions/2.0.76"}, nil
+		}
+		return []string{"bash"}, nil
+	}
+	c.Deps.ThreadID = func(ctx context.Context, p Process, harness string) (string, error) {
+		if p.PID != 11 || harness != "claude" {
+			t.Fatal("descriptor read escaped harness process")
+		}
+		return nativeThreadID(ctx, 1000, p, home, proc, harness, func(context.Context) ([]int32, int64, error) {
+			return []int32{1000, 1000}, 123, nil
+		})
+	}
+	r, err := c.Collect(context.Background())
+	if err != nil || len(r.Panes) != 1 || r.Panes[0].Harness != "claude" || r.Panes[0].ThreadID != threadFixture || r.Panes[0].Target != "%2" {
+		t.Fatalf("native session pane binding: %+v %v", r, err)
 	}
 }
 

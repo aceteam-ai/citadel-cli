@@ -28,6 +28,69 @@ func TestPlanIsAdvisoryAndNeverReportsFreedBytes(t *testing.T) {
 	if receipt.Targets[0].Reason != "native_revalidation_required" || receipt.Source != "supplied_metadata_only" {
 		t.Fatal("input metadata was presented as native cleanup authority")
 	}
+	if receipt.Targets[0].AvailableBytes == nil || *receipt.Targets[0].AvailableBytes != 1 {
+		t.Fatal("known free space was omitted from the advisory receipt")
+	}
+	*input.Targets[0].Observation.AvailableBytes = 99
+	if *receipt.Targets[0].AvailableBytes != 1 {
+		t.Fatal("receipt retained caller-owned free-space pointer")
+	}
+}
+
+func TestPlanReportsAgeEvidenceWithoutGrantingCleanup(t *testing.T) {
+	now, input := fixture(t)
+	files, bytes := uint64(1), uint64(1024)
+	input.Targets[0].Observation.AgeEligibleFiles = &files
+	input.Targets[0].Observation.AgeEligibleBytes = &bytes
+	receipt, err := Plan(now, input)
+	if err != nil || receipt.DeletionEnabled || receipt.FreedBytes != 0 ||
+		receipt.Targets[0].AgeEligibleFiles == nil || *receipt.Targets[0].AgeEligibleFiles != 1 ||
+		receipt.Targets[0].AgeEligibleBytes == nil || *receipt.Targets[0].AgeEligibleBytes != 1024 {
+		t.Fatalf("age evidence lost or promoted to cleanup authority: %+v %v", receipt, err)
+	}
+	bytes = 2048
+	if *receipt.Targets[0].AgeEligibleBytes != 1024 {
+		t.Fatal("receipt retained caller-owned age count")
+	}
+	for _, edit := range []func(*Observation){
+		func(o *Observation) { o.AgeEligibleFiles = nil },
+		func(o *Observation) { high := o.EstimatedBytes + 1; o.AgeEligibleBytes = &high },
+		func(o *Observation) { zero := uint64(0); o.AgeEligibleFiles = &zero },
+	} {
+		_, invalid := fixture(t)
+		invalid.Targets[0].Observation.AgeEligibleFiles = &files
+		invalid.Targets[0].Observation.AgeEligibleBytes = &bytes
+		edit(invalid.Targets[0].Observation)
+		if _, err := Plan(now, invalid); err != ErrInput {
+			t.Fatal("inconsistent age evidence accepted")
+		}
+	}
+}
+
+func TestPlanUsesAgedFilesWithinMixedAgeCacheRoot(t *testing.T) {
+	now, input := fixture(t)
+	input.Targets[0].Observation.NewestEntryAt = now
+	files, bytes := uint64(1), uint64(1024)
+	input.Targets[0].Observation.AgeEligibleFiles = &files
+	input.Targets[0].Observation.AgeEligibleBytes = &bytes
+	got, err := Plan(now, input)
+	if err != nil || got.Targets[0].Decision != "candidate" || got.EstimatedCandidateBytes != bytes ||
+		got.DeletionEnabled || got.FreedBytes != 0 {
+		t.Fatalf("aged cache files hidden by a new entry: %+v, %v", got, err)
+	}
+	files, bytes = 0, 0
+	got, err = Plan(now, input)
+	if err != nil || got.Targets[0].Reason != "too_young" || got.EstimatedCandidateBytes != 0 {
+		t.Fatalf("empty aged set became a candidate: %+v, %v", got, err)
+	}
+	files, bytes = 1, 1024
+	input.Targets[0].Kind = "worktree"
+	input.Targets[0].Observation.WorktreeClean = Yes
+	input.Targets[0].Observation.FullyPushed = Yes
+	got, err = Plan(now, input)
+	if err != nil || got.Targets[0].Reason != "too_young" || got.EstimatedCandidateBytes != 0 {
+		t.Fatalf("whole-worktree age check was bypassed: %+v, %v", got, err)
+	}
 }
 
 func TestPlanRefusesUnsafeOrUnknownObservations(t *testing.T) {
@@ -124,6 +187,15 @@ func TestReadInputIsBoundedStrictAndDoesNotReflectContent(t *testing.T) {
 	for _, raw := range []string{"", "null", string(good) + "{}", `{"version":1,"private-path":"fixture-secret"}`, strings.Repeat(" ", MaxInputBytes+1)} {
 		if _, err := ReadInput(strings.NewReader(raw)); err != ErrInput || strings.Contains(err.Error(), "fixture-secret") {
 			t.Fatal("unbounded/unknown/trailing input accepted or leaked")
+		}
+	}
+	for _, raw := range []string{
+		`{"version":2,"version":1,"targets":[]}`,
+		`{"version":1,"targets":[{"id":"cache-a","ID":"cache-b","kind":"scratch"}]}`,
+		`{"version":1,"targets":[{"id":"cache-a","kind":"scratch","observation":{"open_handles":"no","Open_Handles":"yes"}}]}`,
+	} {
+		if _, err := ReadInput(strings.NewReader(raw)); err != ErrInput {
+			t.Fatalf("ambiguous JSON accepted: %v", err)
 		}
 	}
 }

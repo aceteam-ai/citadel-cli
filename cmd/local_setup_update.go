@@ -61,7 +61,7 @@ func (d *setupUpdateDeps) start() localviewer.SetupStep {
 func (d *setupUpdateDeps) turnOff() (localviewer.SetupActionResult, error) {
 	if err := d.disable(); err != nil {
 		log.Printf("[setup] disable automatic updates: %v", err)
-		return localviewer.SetupActionResult{}, errors.New("Could not turn automatic updates off. Use citadel update disable in a terminal.")
+		return localviewer.SetupActionResult{}, errors.New("Couldn't turn automatic updates off. Close Citadel, open it again, and try once more.")
 	}
 	return localviewer.SetupActionResult{OK: true, Message: "Automatic updates are off."}, nil
 }
