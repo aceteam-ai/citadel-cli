@@ -33,25 +33,24 @@ const (
 )
 
 const (
-	workerRefusedCopy = "Citadel starts the worker from this page only after connecting this PC here with the co-browse-only setting saved. " +
-		"Run \"citadel work --background\" in a terminal instead."
+	workerRefusedCopy = "Make this PC available after connecting it here and saving its safe settings."
 	// macOS copy: the worker is the LaunchAgent, not `work --background`.
-	workerMacRefusedCopy   = "Citadel starts the worker from this page only after connecting this Mac here with the co-browse-only setting saved. Run \"citadel service install\" in Terminal instead."
+	workerMacRefusedCopy   = "Make this Mac available after connecting it here and saving its safe settings."
 	workerMacHandOffFail   = "Citadel could not release this page's connection, so the worker was not started. Close this window, then try again."
 	workerMacAutostartOK   = "Citadel will start when you sign in (a Login Items entry for this user)."
-	workerMacAutostartFail = "Citadel could not set itself to start at sign-in. Run \"citadel worker autostart enable\" in Terminal to see why."
-	workerMacStartOKCopy   = "The worker is running in the background, restarted by macOS if it stops. Stop it any time with Disconnect this PC or \"citadel worker stop\"."
+	workerMacAutostartFail = "Citadel couldn't set itself to start at sign-in. Try again."
+	workerMacStartOKCopy   = "Citadel is available and macOS will restart it if it stops."
 	workerMacStartSkipCopy = "Not started, because the sign-in entry above was not written."
-	workerMacStartFailCopy = "The worker did not start. Run \"citadel worker start\" in Terminal to see why."
+	workerMacStartFailCopy = "Citadel didn't start. Close it and open it again, then try again."
 
-	workerOtherOSCopy = "On Linux, keep the worker running with \"citadel service install\" in a terminal."
+	workerOtherOSCopy = "On Linux, keep Citadel running with a service. See Details for the command."
 
 	workerHandOffOKCopy     = "This page no longer holds the connection."
-	workerHandOffFailCopy   = "Citadel could not release this page's connection, so the worker was not started. Close this window, then run \"citadel work --background\" in a terminal."
+	workerHandOffFailCopy   = "Citadel couldn't hand over the connection. Close Citadel and open it again, then try again."
 	workerAutostartOKCopy   = "Citadel will start when you sign in."
-	workerAutostartFailCopy = "Citadel could not set itself to start at sign-in. Run \"citadel worker autostart enable\" in a terminal to see why."
-	workerStartOKCopy       = "The worker is running in the background. Stop it any time with Disconnect this PC or \"citadel worker stop\"."
-	workerStartFailCopy     = "The worker did not start. Run \"citadel work --background\" in a terminal to see why."
+	workerAutostartFailCopy = "Citadel couldn't set itself to start at sign-in. Try again."
+	workerStartOKCopy       = "Citadel is running in the background."
+	workerStartFailCopy     = "Citadel didn't start. Close it and open it again, then try again."
 
 	workerDoneCopy    = "This PC is available to AceTeam agents: co-browse on public websites only, unless you allow more."
 	workerPartialCopy = "Not every step finished. Check the steps below."

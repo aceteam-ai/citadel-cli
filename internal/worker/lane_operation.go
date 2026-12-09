@@ -12,6 +12,8 @@ import (
 // a missing one leaves the type unadvertised and every job refused.
 type LaneOperationConfig struct {
 	OrgID, NodeID string
+	// Tickets are issued over the node-local socket after process proof.
+	Tickets *laneop.BindTickets
 	// Gate is the live shell permission plus node passcode, the same gate
 	// SHELL_COMMAND uses. Enabled, State and Throttle must all be set.
 	Gate    jobs.ShellGate
@@ -51,7 +53,7 @@ func (h *LaneOperationHandler) RefusalFor(jobType string) *jobs.ShellRefusal {
 		return nil
 	}
 	if !h.wired() {
-		return &jobs.ShellRefusal{Reason: "capability_unavailable", Message: "LANE_OPERATION needs tmux 3.2 or newer on a Unix node, run as the lane's own user"}
+		return &jobs.ShellRefusal{Reason: "capability_unavailable", Message: "LANE_OPERATION needs a Linux node with tmux 3.2 or newer, run as the lane's own user"}
 	}
 	if !h.cfg.Gate.IsEnabled() {
 		return jobs.WorkflowShellRefusal(jobs.ReasonShellDisabled)
@@ -67,8 +69,19 @@ func laneRefusal(reason string) *jobs.ShellRefusal {
 // dispatcher's transport metadata. Anything else is refused.
 var laneWireKeys = map[string]bool{
 	"operation": true, "lane": true, "lease_id": true, "node_id": true, "pane": true,
+	"pane_pid": true, "session_id": true,
+	"harness":   true,
 	"max_bytes": true, "message": true, "offer_id": true, jobs.ShellPasscodePayloadKey: true,
 	"target_node": true, "timeout_ms": true, "rayId": true,
+	"tmux_server_pid": true, "harness_pid": true, "harness_start": true,
+}
+
+var laneVerifyKeys = map[string]bool{
+	"operation": true, "ticket": true, "expected_label": true, "node_id": true,
+	"target_node": true, "timeout_ms": true, "rayId": true,
+	"incumbent_pane": true, "incumbent_pane_pid": true, "incumbent_session_id": true,
+	"incumbent_tmux_server_pid": true, "incumbent_harness_pid": true,
+	"incumbent_harness_start": true,
 }
 
 func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWriter) (*JobResult, error) {
@@ -95,6 +108,63 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		return nil, laneRefusal("node_mismatch")
 	}
 	operation, _ := str("operation")
+	if operation == "verify" {
+		if h.cfg.Tickets == nil {
+			return nil, laneRefusal("capability_unavailable")
+		}
+		// Verification discloses process facts, so it follows the live shell
+		// permission even though a local proof ticket needs no passcode. The
+		// permission is read again after the ticket is consumed.
+		if !h.cfg.Gate.IsEnabled() {
+			return nil, jobs.WorkflowShellRefusal(jobs.ReasonShellDisabled)
+		}
+		for key := range job.Payload {
+			if !laneVerifyKeys[key] {
+				return nil, laneRefusal("invalid_request")
+			}
+		}
+		ticket, okTicket := str("ticket")
+		label, okLabel := str("expected_label")
+		if !okTicket || !okLabel || !laneop.LanePattern.MatchString(label) {
+			return nil, laneRefusal("invalid_request")
+		}
+		facts, err := h.cfg.Tickets.Consume(ctx, ticket, label)
+		if err != nil {
+			return nil, laneRefusal("binding_ticket_invalid")
+		}
+		output := map[string]any{"status": "verified", "facts": facts}
+		if _, present := job.Payload["incumbent_pane"]; present {
+			fields := []string{"incumbent_pane", "incumbent_pane_pid", "incumbent_session_id", "incumbent_tmux_server_pid", "incumbent_harness_pid", "incumbent_harness_start"}
+			values := make([]string, len(fields))
+			for i, field := range fields {
+				value, valid := str(field)
+				if !valid || value == "" {
+					return nil, laneRefusal("invalid_request")
+				}
+				values[i] = value
+			}
+			if values[0] == facts.Pane && values[1] == facts.PanePID && values[2] == facts.SessionID &&
+				values[3] == facts.TmuxServerPID && values[4] == facts.HarnessPID && values[5] == facts.HarnessStart {
+				output["incumbent_alive"] = true
+			} else {
+				old := laneop.BoundIdentity{TmuxServerPID: values[3], HarnessPID: values[4], HarnessStart: values[5]}
+				if h.cfg.Service.IncumbentDead == nil || !h.cfg.Service.IncumbentDead(old) {
+					return nil, laneRefusal("lane_live_elsewhere")
+				}
+				output["incumbent_alive"] = false
+			}
+		} else {
+			for key := range job.Payload {
+				if len(key) >= len("incumbent_") && key[:len("incumbent_")] == "incumbent_" {
+					return nil, laneRefusal("invalid_request")
+				}
+			}
+		}
+		if !h.cfg.Gate.IsEnabled() {
+			return nil, jobs.WorkflowShellRefusal(jobs.ReasonShellDisabled)
+		}
+		return &JobResult{Status: JobStatusSuccess, Output: output}, nil
+	}
 	passcode, _ := str(jobs.ShellPasscodePayloadKey)
 	rejectSend := func(reason string) (*JobResult, error) {
 		offer, _ := str("offer_id")
@@ -122,14 +192,24 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 	lane, _ := str("lane")
 	lease, _ := str("lease_id")
 	pane, _ := str("pane")
-	if !laneop.LanePattern.MatchString(lane) || !laneop.PanePattern.MatchString(pane) || !validLease(lease) {
+	panePID, _ := str("pane_pid")
+	sessionID, _ := str("session_id")
+	serverPID, serverOK := str("tmux_server_pid")
+	harnessPID, harnessOK := str("harness_pid")
+	harnessStart, startOK := str("harness_start")
+	if !laneop.LanePattern.MatchString(lane) || !laneop.PanePattern.MatchString(pane) || !validLease(lease) ||
+		!laneop.ValidPaneBinding(panePID, sessionID) || !serverOK || !harnessOK || !startOK {
 		if operation == "send" {
 			return rejectSend("invalid_request")
 		}
 		return nil, laneRefusal("invalid_request")
 	}
+	identity := laneop.BoundIdentity{TmuxServerPID: serverPID, HarnessPID: harnessPID, HarnessStart: harnessStart}
 	switch operation {
 	case "capture":
+		if _, present := job.Payload["harness"]; present {
+			return nil, laneRefusal("invalid_request")
+		}
 		raw, _ := str("max_bytes")
 		limit, err := strconv.Atoi(raw)
 		if err != nil || strconv.Itoa(limit) != raw || limit <= 0 || limit > laneop.MaxCaptureBytes {
@@ -138,7 +218,7 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		if _, present := job.Payload["message"]; present {
 			return nil, laneRefusal("invalid_request")
 		}
-		result, err := h.cfg.Service.Capture(ctx, pane, limit, passcode)
+		result, err := h.cfg.Service.CaptureAttested(ctx, pane, limit, panePID, sessionID, identity, passcode)
 		if err != nil {
 			reason := "tmux_unavailable"
 			if refusal, ok := err.(*laneop.Refusal); ok {
@@ -148,12 +228,16 @@ func (h *LaneOperationHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		}
 		return &JobResult{Status: JobStatusSuccess, Output: result.Map()}, nil
 	case "send":
+		if _, present := job.Payload["harness"]; present {
+			return rejectSend("invalid_request")
+		}
 		message, okMessage := str("message")
 		offer, _ := str("offer_id")
 		if _, present := job.Payload["max_bytes"]; present || !okMessage || !laneop.ValidMessage(message) || !laneop.OfferPattern.MatchString(offer) {
 			return rejectSend("invalid_request")
 		}
-		result := h.cfg.Service.Send(ctx, laneop.SendRequest{Lane: lane, LeaseID: lease, NodeID: h.cfg.NodeID, Pane: pane, OfferID: offer, Message: message})
+		result := h.cfg.Service.Send(ctx, laneop.SendRequest{Lane: lane, LeaseID: lease, NodeID: h.cfg.NodeID, Pane: pane, PanePID: panePID, SessionID: sessionID,
+			Identity: &identity, OfferID: offer, Message: message})
 		return &JobResult{Status: JobStatusSuccess, Output: result.Map(offer)}, nil
 	default:
 		return nil, laneRefusal("invalid_request")

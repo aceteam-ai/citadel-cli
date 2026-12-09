@@ -272,7 +272,7 @@ func TestModuleRouteRefusesOwnListenersBeforePublish(t *testing.T) {
 	for _, ownPort := range []int{18080, 18444, 19443} {
 		wireChangedProvisionedRoutes(gw, known, refused, []provisionedservice.Entry{{
 			Name: "mymod", Prefix: "mymod", Port: ownPort, Capability: "provision",
-		}})
+		}}, nil)
 		if body, err := readRoute(); err != nil || body != "previous route" || known["mymod"] != port {
 			t.Errorf("watcher port %d changed live route: body %q, error %v, known %d", ownPort, body, err, known["mymod"])
 		}
@@ -291,7 +291,7 @@ func TestModuleRouteRefusesOwnListenersBeforePublish(t *testing.T) {
 	}
 	wireChangedProvisionedRoutes(gw, known, refused, []provisionedservice.Entry{{
 		Name: "mymod", Prefix: "mymod", Port: portB, Capability: "provision",
-	}})
+	}}, nil)
 	if body, err := readRoute(); err != nil || body != "new route" || known["mymod"] != portB {
 		t.Errorf("normal live rewire: body %q, error %v, known %d", body, err, known["mymod"])
 	}
@@ -479,5 +479,56 @@ func TestExplicitBridgePort(t *testing.T) {
 func TestGatewayRoutePathConvention(t *testing.T) {
 	if got := gateway.ModuleRoutePath("whatsapp"); got != "/modules/whatsapp" {
 		t.Fatalf("ModuleRoutePath = %q, want /modules/whatsapp", got)
+	}
+}
+
+// TestWireChangedProvisionedRoutesHook pins the registry watcher's onChange
+// contract: the hook fires once for a new entry, not again for an unchanged one,
+// again when the port changes, and once for an entry whose route is refused.
+func TestWireChangedProvisionedRoutesHook(t *testing.T) {
+	setProvisionedServiceGateway(nil, 0, false, "", 0)
+	oldCommand, oldStatus := ownServerCommand, workStatusPort
+	ownServerCommand, workStatusPort = "work", 18080
+	t.Cleanup(func() { ownServerCommand, workStatusPort = oldCommand, oldStatus })
+
+	gw := gateway.NewServer(gateway.Config{})
+	known := map[string]int{}
+	refused := map[string]moduleRouteRefusal{}
+	var seen []provisionedservice.Entry
+	onChange := func(e provisionedservice.Entry) { seen = append(seen, e) }
+
+	wireChangedProvisionedRoutes(gw, known, refused, []provisionedservice.Entry{
+		{Name: "wa", Prefix: "whatsapp", Port: 19001, Capability: "provision"},
+	}, onChange)
+	if len(seen) != 1 || seen[0].Name != "wa" {
+		t.Fatalf("hook after new entry = %+v, want [wa]", seen)
+	}
+
+	// Unchanged entries do not fire the hook again.
+	wireChangedProvisionedRoutes(gw, known, refused, []provisionedservice.Entry{
+		{Name: "wa", Prefix: "whatsapp", Port: 19001, Capability: "provision"},
+	}, onChange)
+	if len(seen) != 1 {
+		t.Fatalf("hook fired for unchanged entry: %+v", seen)
+	}
+
+	// A new port is a change and fires once.
+	wireChangedProvisionedRoutes(gw, known, refused, []provisionedservice.Entry{
+		{Name: "wa", Prefix: "whatsapp", Port: 19002, Capability: "provision"},
+	}, onChange)
+	if len(seen) != 2 || seen[1].Port != 19002 {
+		t.Fatalf("hook after port change = %+v", seen)
+	}
+
+	// A refused (this node's own listener) entry still fires once, and repeated
+	// polls with the same refused entry do not fire again.
+	wireChangedProvisionedRoutes(gw, known, refused, []provisionedservice.Entry{
+		{Name: "wa", Prefix: "whatsapp", Port: 18080, Capability: "provision"},
+	}, onChange)
+	wireChangedProvisionedRoutes(gw, known, refused, []provisionedservice.Entry{
+		{Name: "wa", Prefix: "whatsapp", Port: 18080, Capability: "provision"},
+	}, onChange)
+	if len(seen) != 3 || seen[2].Port != 18080 {
+		t.Fatalf("hook after refused entry = %+v, want exactly one new event", seen)
 	}
 }

@@ -72,7 +72,9 @@ func (b *attachedBackend) Status(ctx context.Context) (*ipnstate.Status, error) 
 }
 
 func (b *attachedBackend) TailscaleIPs() (netip.Addr, netip.Addr) {
-	st, err := b.lc.Status(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), meshIPsTimeout)
+	defer cancel()
+	st, err := b.lc.Status(ctx)
 	if err != nil || st == nil || st.Self == nil {
 		return netip.Addr{}, netip.Addr{}
 	}
@@ -100,6 +102,12 @@ func (b *attachedBackend) Ping(ctx context.Context, ip netip.Addr, pingType tail
 
 func (b *attachedBackend) WhoIs(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
 	return b.lc.WhoIs(ctx, remoteAddr)
+}
+
+// Redial re-establishes the running backend's control/map session using its
+// existing node key and prefs. No credential is minted or applied.
+func (b *attachedBackend) Redial(ctx context.Context) error {
+	return b.lc.Start(ctx, ipn.Options{})
 }
 
 // Reauth re-authorizes the node key of the backend we are attached to. That

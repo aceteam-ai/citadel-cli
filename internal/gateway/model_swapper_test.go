@@ -14,9 +14,14 @@ type fakeModelSwapper struct {
 	calls   []string
 	outcome SwapOutcome
 	err     error
+	// onEnsure, when set, runs at the start of every EnsureResident call.
+	onEnsure func()
 }
 
 func (f *fakeModelSwapper) EnsureResident(_ context.Context, backend, model string) (SwapOutcome, error) {
+	if f.onEnsure != nil {
+		f.onEnsure()
+	}
 	f.calls = append(f.calls, backend+"/"+model)
 	if f.err != nil {
 		return SwapOutcome{}, f.err

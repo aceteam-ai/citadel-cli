@@ -36,6 +36,9 @@ var localModelsEngineInstallCmd = &cobra.Command{
 		if variant == "auto" {
 			variant = localmodels.SelectWindowsEngineVariant(localmodels.ProbeWindowsGPU(cmd.Context()))
 		}
+		if _, ok := localmodels.WindowsEngineAssets()[variant]; !ok {
+			return fmt.Errorf("unknown Windows engine variant %q", variant)
+		}
 		root, err := localEngineRoot(platform.ConfigDir())
 		if err != nil {
 			return err
@@ -75,6 +78,9 @@ var localModelsRunCmd = &cobra.Command{
 		variant := localModelsVariant
 		if variant == "auto" {
 			variant = localmodels.SelectWindowsEngineVariant(localmodels.ProbeWindowsGPU(cmd.Context()))
+		}
+		if _, ok := localmodels.WindowsEngineAssets()[variant]; !ok {
+			return fmt.Errorf("unknown Windows engine variant %q", variant)
 		}
 		root, err := localEngineRoot(platform.ConfigDir())
 		if err != nil {

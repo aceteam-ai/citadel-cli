@@ -1,0 +1,11 @@
+<doclang><page_header><loc_10><loc_5><loc_490><loc_20>Synthetic Co. Quarterly Note</page_header>
+<title><loc_50><loc_30><loc_450><loc_60>Quarterly Note</title>
+<section_header_level_1><loc_50><loc_70><loc_250><loc_90>Overview</section_header_level_1>
+<text><loc_50><loc_100><loc_450><loc_160>Revenue grew 12% &amp; costs fell.<br>Second line.</text>
+<section_header_level_2><loc_50><loc_170><loc_250><loc_185>Details</section_header_level_2>
+<unordered_list><loc_50><loc_190><loc_450><loc_230><list_item><loc_60><loc_190><loc_450><loc_205>Alpha</list_item><list_item><loc_60><loc_210><loc_450><loc_230>Beta<ordered_list><list_item>one</list_item><list_item>two</list_item></ordered_list></list_item></unordered_list>
+<otsl><loc_50><loc_240><loc_450><loc_320><fcel>Year<fcel>Revenue<nl><fcel>2024<fcel>10 | 11<nl><fcel>2025<ecel><nl><caption>Table 1: results</caption></otsl>
+<formula><loc_100><loc_330><loc_400><loc_360>E = mc^2</formula>
+<picture><loc_50><loc_370><loc_450><loc_450><caption><loc_50><loc_452><loc_450><loc_470>Figure 1: a chart</caption></picture>
+<code><loc_50><loc_475><loc_450><loc_495>print("hi")</code>
+<page_footer><loc_10><loc_496><loc_490><loc_500>Page 1</page_footer></doclang><end_of_utterance>

@@ -119,6 +119,85 @@ func TestApplianceDoctorRefusesUnknownConfigAndRetainsPostureEvidence(t *testing
 	}
 }
 
+func TestApplianceDoctorUnreadableConfigWithoutProfileIsNotFatal(t *testing.T) {
+	for _, kind := range []string{"unreadable", "malformed"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if kind == "unreadable" {
+				if err := os.WriteFile(path, []byte("root_worker: true\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+				if _, err := os.ReadFile(path); err == nil {
+					t.Skip("platform does not enforce POSIX read permissions")
+				}
+			} else {
+				if err := os.WriteFile(path, []byte("[damaged:"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checks := cobrowseReadiness(dir, fakeBrowserReadinessProbes())
+			if checks[0].fatal || checks[0].status != "INFO" {
+				t.Fatalf("a node that never applied the profile must not fail on an unreadable config: %+v", checks[0])
+			}
+			r := doctorReport{dockerHealth: platform.DockerHealth{OK: true}, doctor: healthyDoctorPayload(), browserReadiness: checks}
+			if !r.ok() {
+				t.Fatalf("doctor must pass a node that never applied the profile: %+v", checks)
+			}
+		})
+	}
+}
+
+func TestApplianceDoctorDamagedPermissionsWithMarkerIsActive(t *testing.T) {
+	for _, mode := range []string{"damaged-with-marker", "clean-without-marker"} {
+		t.Run(mode, func(t *testing.T) {
+			d := t.TempDir()
+			if mode == "damaged-with-marker" {
+				if err := os.WriteFile(filepath.Join(d, "permissions.yaml"), []byte("cobrowse_public_only: true\nsetup_posture: [damaged"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.WriteFile(filepath.Join(d, "permissions.yaml"), []byte("services: true\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := fakeBrowserReadinessProbes()
+			p.chromium = func() (string, error) { return "", os.ErrNotExist }
+			checks := cobrowseReadiness(d, p)
+			r := doctorReport{dockerHealth: platform.DockerHealth{OK: true}, doctor: healthyDoctorPayload(), browserReadiness: checks}
+			wantFatal := mode == "damaged-with-marker"
+			if r.ok() == wantFatal {
+				t.Fatalf("ok=%v for %s: %+v", r.ok(), mode, checks)
+			}
+			if !wantFatal {
+				return
+			}
+			foundChromium, foundGuard := false, false
+			for _, c := range checks {
+				switch c.name {
+				case "Chromium/Chrome":
+					foundChromium = true
+					if !c.fatal || c.status != "FAIL" {
+						t.Fatalf("damaged file still holding the marker must fail the browser check: %+v", c)
+					}
+				case "public-only egress":
+					foundGuard = true
+					if !c.fatal || c.status != "FAIL" {
+						t.Fatalf("damaged file still holding the marker must fail the egress guard check: %+v", c)
+					}
+				}
+			}
+			if !foundChromium || !foundGuard {
+				t.Fatalf("expected both checks: %+v", checks)
+			}
+		})
+	}
+}
+
 func TestApplianceDoctorFontsAndUnknownNamespacesWarn(t *testing.T) {
 	dir := applianceDoctorDir(t, true)
 	p := fakeBrowserReadinessProbes()
