@@ -805,6 +805,16 @@ The release script handles:
 
 **Why this matters:** The `citadel update` auto-updater downloads `checksums.txt` to verify binary integrity. If checksums are missing, nodes see `checksum fetch failed with status: 404 Not Found` and can't update.
 
+**Draft release order.** CI builds the unsigned draft; the maintainer then runs,
+in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
+(`scripts/sign-windows-draft.sh`), `scripts/release.sh --sign-draft`, then
+`--publish-draft`. The two platform stages may swap places, and neither is
+optional: `release_draft.sign_draft` validates a receipt from each
+(`apple_receipt_from`, `windows_receipt_from`) before it touches the
+manifest key, and there is no skip flag. `windows_sign.py` owns the Authenticode
+signing and verification; the pinned jsign release, required environment and
+failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
+
 **Signed releases (aceteam#12089).** `update.Client.DownloadAndVerify`, the one
 download path behind auto-update, `citadel update install` and AGENT_UPDATE,
 refuses a release unless `checksums.txt.sig` verifies against the compiled key
@@ -2208,6 +2218,22 @@ there is no token/passcode fallback), and refuses to CONNECT into RFC1918 /
 loopback / link-local / `100.64.0.0/10` by default (`resolveEgressAllowLAN`,
 relaxed only via `citadel egress-relay allow-lan on` / `CITADEL_EGRESS_ALLOW_LAN`
 — fail-closed, deliberately no flag to force it off).
+
+**The relay never reaches this node's own addresses, on any port (#2262).** The
+node's own listeners trust a loopback or same-node source as the node itself
+(the gateway `/v1` admission, the status server, engines, co-browse CDP,
+mesh-chat loopback lanes), and no port list can be complete from inside this
+process (a separate `egress-relay serve` cannot see another process's ports, and
+CDP and lane ports are ephemeral). So `egressrelay.PolicyDialer` runs the
+`OwnAddrFunc` on every dial in both `allow_lan` modes: it checks the literal, or
+resolves a hostname and checks every answer, then dials the pinned address, and
+refuses with `ErrOwnAddress`. `cmd.egressRelayOwnAddr` supplies it as
+`platformLocalAddress`, the exposure relays' own-address rule (loopback,
+unspecified, interface and mesh addresses, mapped forms unmapped, failing closed
+when they cannot be listed); `egressrelay.New` requires it. `allow_lan` only
+lifts the deny-list for OTHER hosts. Docker bridge container addresses are not
+own addresses, so an engine on its container IP stays reachable with `allow_lan`
+on; leave it off on a node that runs engines.
 
 **`startEgressRelayListener` (`cmd/egress_relay_server.go`) is the SINGLE
 relay-start implementation** — the SOCKS5/policy/same-org-authz wiring is not
@@ -4066,6 +4092,89 @@ and `citadel services`).
   still handles idle catalog apps separately.
 - The TUI control center collector is not yet fed `PinnedServices` (heartbeat and
   `citadel services` are); low-priority follow-up.
+
+### GPU arbitration: per-service `gpu:` block, priority preemption, restore
+
+A service may declare `gpu: {vram_mb, priority, preemptible}`
+(`status.GPURequirement`; defaults priority 0, preemptible true, vram from
+`status.EngineVRAMEstimateMB` when `vram_mb` is unset). It is modeled on all
+three manifest structs (`cmd.Service`, `jobs.manifestService`,
+`jobs.ManifestService`) together with the `preempted_by` / `preempt_reason`
+markers, so no rewrite drops them.
+
+- `status.PlanGPUAdmission` owns the pure per-GPU decision: which strictly
+  lower-priority preemptible holders to stop, or a refusal naming the
+  shortfall in MB. Equal priority never preempts.
+- Every request must fit with per-card headroom
+  (`status.GPUAdmissionHeadroomMB`: 5% of the card, 512 to 2048 MB). A
+  running holder that declares `vram_mb` is charged its declared peak
+  (`GPUHolder.ReservedMB`): the part it has not allocated yet is subtracted
+  from free memory, so a service still loading (or an idle engine that
+  unloaded) is not invisible to the next admission. Effective free memory
+  stays signed (an over-committed card is negative); clamping it would credit
+  a victim's stop twice.
+- A running holder with no measurable VRAM (a native engine: footprints only
+  follow container pids; or a container whose footprint did not resolve) is
+  credited with the cards' unattributed used memory (used minus every
+  measured service and app footprint, handed out in name order), and only the
+  rest of its declaration is pending. This avoids counting a loaded native
+  twice; it can only under-charge (driver overhead and unmanaged processes
+  look like the native's memory). `collectNodeStatusForAdmission` adds
+  serving native services with a gpu block that the collector did not report
+  (`addServingNatives`), and the collector's `compose ps` carries
+  `services.HostPortEnv()` (`composeStatusEnv`) so embedded composes resolve.
+- Every admitted start is a GPU transition (`internal/jobs/gpu_transition.go`):
+  `beginGPUStart` takes a node-wide lock in `<config>/gpu-arbitration/`
+  (taken AFTER the fine-tune reservation lock, never before; rollback starts
+  inside it re-enter through a context marker), runs `admitGPUDetailed`,
+  stops victims with `stopVictim` (verified down: an adopted or host-managed
+  engine that reports running fails the preemption) and waits for their VRAM
+  to show as free. `commit` / `abort` end it; `confirm` is the post-start
+  placement check (an exit within the settle window fails the start, running
+  without VRAM on the card only warns, because lazy loaders hold none; a
+  cancelled context ends it as unconfirmed, not failed). A start that crashed
+  in that window is stopped first (`stopFailedStart`: compose down even while
+  the container is restarting, then verified down); if that fails its victims
+  stay down. An aborted start that had preempted rolls its victims back
+  (`RollbackPreemption`, highest priority first, operator-stopped victims only
+  lose the tag) and enters a doubling restart backoff (30 s to 15 min, side
+  file `backoff.json`) during which it may not preempt.
+- Entry points: SERVICE_START (docker and native branches of
+  `serviceStart`), and in cmd `beginGPUStart` / `gpuAdmittedStart`
+  (`startServiceForHost`, `startNativeServiceWithOwnership`, the TUI start and
+  restart, `citadel run --restart`). Targets without a block keep
+  `preemptForVRAM`. Victims are tagged `preempted_by` BEFORE the stop and
+  their `desired_status` is never written. A service still tagged by a
+  running preemptor is refused unless admission proves it fits, so a
+  block-less victim cannot be restarted beside the engine;
+  `liveModuleOps.Start` answers a held victim without a manifest write.
+- `jobs.ServiceHandler.RestorePreempted` owns restore after the preemptor's
+  operator stop (SERVICE_STOP job, `cmd.afterOperatorStop` from `citadel
+  stop`, module stop and the TUI). Each victim is re-read before it is acted
+  on: one now desired-stopped only loses its tag, one tagged by another
+  service since is left alone, and a tag is cleared only while it still names
+  the stopped preemptor. It waits for the stopped preemptor's VRAM to clear and
+  retries a refused restore until the release window ends.
+- `cmd.servicePreemptionHeld` is the boot/health predicate: a tagged service
+  stays down only while its preemptor is installed and not desired-stopped.
+  After each boot pass `RestoreStalePreemptions` restarts victims whose
+  preemptor is not running (also before `citadel run` exits on a failed
+  start). Start loops (`citadel run`, `citadel run --restart`, the boot pass)
+  re-read each service with `refreshManifestService`, and cmd
+  `beginGPUStart` re-reads the service when given a config dir, so a service
+  an earlier start in the same pass preempted is judged by its current tag.
+- `neverPreemptSet` makes `preemptible: false` behave like `pinned_services`
+  in `preemptForVRAM` too. Job-scoped reservations (`Reserve*`) still honor
+  only `pinned_services`.
+- Per-GPU placement of running services comes from
+  `ServiceFootprint.VRAMMBByGPU` (compute-apps `gpu_uuid`). Without it, a
+  holder is placed only on a single-GPU node. The heartbeat's
+  `gpu_arbitration` looks up module services the heartbeat collector does not
+  list by container name, without adding them to `services`.
+
+Tests: `internal/status/gpu_admission_test.go`,
+`internal/jobs/gpu_arbitration_test.go`, `internal/jobs/gpu_transition_test.go`,
+`cmd/gpu_arbitration_test.go`.
 
 ### Per-job resource isolation: RAM cgroup ceiling + citadel-side VRAM preflight estimate (citadel #831)
 
@@ -5978,7 +6087,10 @@ withholds uncertain variants from boot refresh. See `docs/cpu-compose-selection.
 **macOS — no GPU in containers, and the nvidia reservation is NOT ignored (citadel-cli#1048, corrects a stale claim this section made).**
 Docker Desktop for macOS exposes **no GPU to Linux containers** at all — Metal is not passed through to the Linux VM, and there is no nvidia device driver, on Apple Silicon or Intel. The previous claim here ("Metal GPU support in containers", "`driver: nvidia` is ignored", "services still run") was wrong on all three counts: Docker Compose v2 honors `deploy.resources.reservations.devices` outside swarm, so a mandatory `driver: nvidia` reservation makes `docker compose up` **fail container creation** with `could not select device driver "nvidia" with capabilities: [[gpu]]`.
 
-Consequence, owned by `services.darwinCapableServices` / `linuxOnlyServices` (`services/embed.go`) plus the build-tagged `services.OllamaCompose`/`LlamacppCompose` embeds (`services/compose_variants_{other,darwin}.go`):
+Consequence, owned by the per-hardware variant data in `services/variants.go`
+(`HardwareTarget` -> `ComposeVariant`; this replaced `services.darwinCapableServices` /
+`linuxOnlyServices` and the build-tagged `services/compose_variants_{other,darwin}.go`
+embeds in citadel-cli#1367):
 - CUDA-only engines (vllm, sglang, bonsai, diffusers, unlimited-ocr, omnivoice) are not advertised on darwin.
 - ollama and llamacpp ship a **darwin CPU/arm64 compose variant** (`compose/{ollama,llamacpp}.darwin.yml`) that drops the reservation (and, for llamacpp, uses the native-arm64 `server` CPU image instead of `server-cuda`, both pinned by digest). `TestDarwinComposeVariantsOnlyDropGPU` pins that the variant differs from its linux original by exactly that.
 - lmstudio was retired from `ServiceMap` entirely (citadel-cli#1066): its pinned image `technovangelist/lm-studio:latest` does not exist on Docker Hub ("object not found"), so it could never pull on any OS, and LM Studio ships no maintained multi-arch headless *server* image (`linuxserver/lm-studio` is an amd64-only Selkies desktop-GUI container, not a headless OpenAI server). Removed rather than left dead. If a real, pullable server image lands, re-add it.

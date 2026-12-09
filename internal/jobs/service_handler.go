@@ -105,6 +105,12 @@ type manifestService struct {
 	// services.ExtraArgsComposeEnv. Modeled here for the same #528/#850
 	// field-drop reason as Bind/Threads above.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service: the
+	// per-service GPU arbitration block and the preemption markers that
+	// gpu_arbitration.go reads and writes (markers via yaml.Node surgery).
+	GPU           *status.GPURequirement `yaml:"gpu,omitempty"`
+	PreemptedBy   string                 `yaml:"preempted_by,omitempty"`
+	PreemptReason string                 `yaml:"preempt_reason,omitempty"`
 }
 
 // ServiceHandler manages start/stop/status of services declared in the node's
@@ -143,6 +149,13 @@ type ServiceHandler struct {
 	// StopServiceByName / StartServiceByName.
 	stopServiceFn  func(name string) error
 	startServiceFn func(name string) error
+	// serviceRunningFn, when non-nil, overrides the running probe GPU
+	// arbitration uses to decide whether a preemptor still holds the GPU.
+	serviceRunningFn func(name string) bool
+	// gpuNowFn / gpuSleepFn, when non-nil, replace the clock and the sleep
+	// used by the GPU transition's waits, placement check and backoff.
+	gpuNowFn   func() time.Time
+	gpuSleepFn func(time.Duration)
 	// startWithModelFn overrides only the local exclusive start transaction in
 	// tests, avoiding a live container runtime while exercising rollback order.
 	startWithModelFn func(JobContext, string, string, uint64) ([]byte, error)
@@ -338,10 +351,23 @@ func (h *ServiceHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error)
 			if err := h.setEvictedMarkersInManifestFile(svc.Name, "", ""); err != nil {
 				ctx.Log("warning", "     - [Job %s] could not clear reservation marker for %s: %v", job.ID, svc.Name, err)
 			}
+			// Same for a GPU preemption marker: the operator stop is now the
+			// reason this service is down, and restore must not undo it.
+			if err := h.ClearPreemption(svc.Name); err != nil {
+				ctx.Log("warning", "     - [Job %s] could not clear preemption marker for %s: %v", job.ID, svc.Name, err)
+			}
 			var stopErr error
 			result, stopErr = h.serviceStop(ctx, svc)
 			return stopErr
 		})
+		// Restore services this one preempted for the GPU. Outside the held
+		// service guard: each restore takes it again through
+		// StartServiceByName. A failed restore never fails the stop.
+		if err == nil && stopSucceeded(result) {
+			if _, restoreErr := h.RestorePreempted(ctx, svc.Name); restoreErr != nil {
+				ctx.Log("warning", "     - [Job %s] %v", job.ID, restoreErr)
+			}
+		}
 		return result, err
 	default:
 		return nil, fmt.Errorf("unknown service job type: %s", job.Type)
@@ -407,6 +433,12 @@ func (h *ServiceHandler) serviceStatus(ctx context.Context, svc manifestService)
 // which always fits (fail-safe on an absent signal).
 func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model string, requiredVRAMBytes, requiredRAMBytes uint64, trustRemoteCode trustRemoteCodeIntent) ([]byte, error) {
 	kind := h.resolveKind(svc)
+	// gpuTx is the GPU admission of this start (gpu_transition.go), begun
+	// right before the engine is launched. It holds the GPU transition lock;
+	// a start that does not reach commit below is aborted, which restores
+	// the services it preempted.
+	var gpuTx *gpuStartTx
+	defer func() { gpuTx.abort() }()
 
 	var err error
 	// appliedModel is the model this start serves via compose env interpolation;
@@ -454,6 +486,12 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if !alreadyRunning {
 			if reason := h.cudaStartRefusal(svc.Name); reason != "" {
 				return nil, fmt.Errorf("cannot start %s", reason)
+			}
+			// A native engine with a gpu block arbitrates VRAM like a
+			// container does.
+			var admitErr error
+			if gpuTx, admitErr = h.beginGPUStart(ctx, svc, requiredVRAMBytes); admitErr != nil {
+				return nil, admitErr
 			}
 			logDir := filepath.Join(h.ConfigDir, "logs")
 			_, err = nativeStart(svc.Name, logDir)
@@ -656,8 +694,17 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// applyRAMIsolation's RAM-preflight doc comment for the fail-open/
 		// fail-closed contract).
 		if !h.dockerServiceRunning(svc.Name) {
-			if err := h.preemptForVRAM(ctx, svc, requiredVRAMBytes); err != nil {
-				return nil, err
+			// A service with a gpu block (or a live preemption marker) goes
+			// through priority-aware GPU admission (gpu_arbitration.go);
+			// others keep #577's preemption.
+			var admitErr error
+			if gpuTx, admitErr = h.beginGPUStart(ctx, svc, requiredVRAMBytes); admitErr != nil {
+				return nil, admitErr
+			}
+			if gpuTx == nil {
+				if err := h.preemptForVRAM(ctx, svc, requiredVRAMBytes); err != nil {
+					return nil, err
+				}
 			}
 			var ramErr error
 			ramOverridePath, ramErr = h.applyRAMIsolation(ctx, svc, composePath, requiredRAMBytes)
@@ -758,6 +805,23 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		})
 	}
 
+	// Post-start placement check: a service that exits while loading fails
+	// the start (the deferred abort restores what it preempted).
+	if confirmErr := gpuTx.confirm(); confirmErr != nil {
+		return json.Marshal(serviceResult{
+			Name: svc.Name, Running: false, Kind: kind,
+			Action: "start", Error: confirmErr.Error(),
+			Message: fmt.Sprintf("failed to start %s: %s", svc.Name, confirmErr),
+		})
+	}
+	gpuTx.commit()
+	// A successful start ends any GPU preemption of this service, including
+	// one that did not need admission (already running, legacy path).
+	if svc.PreemptedBy != "" && gpuTx == nil {
+		if clearErr := h.setPreemptedMarkersInManifestFile(svc.Name, "", ""); clearErr != nil {
+			ctx.Log("warning", "     - could not clear preemption marker for %s: %v", svc.Name, clearErr)
+		}
+	}
 	msg := fmt.Sprintf("%s started successfully", svc.Name)
 	if appliedModel != "" {
 		msg = fmt.Sprintf("%s started successfully serving %s", svc.Name, appliedModel)
@@ -787,6 +851,39 @@ var (
 	isNativeServiceRunningFn = services.IsNativeServiceRunning
 	stopNativeServiceFn      = services.StopNativeService
 )
+
+// errComposePath wraps a compose path that could not be resolved, so
+// serviceStop can keep returning it as a hard error.
+var errComposePath = errors.New("resolve compose path")
+
+// composeDown runs `compose down` for svc's compose file. It does not check
+// whether the container is running first, so it also removes a container
+// that is restarting under its restart policy.
+func (h *ServiceHandler) composeDown(svc manifestService) error {
+	composePath, pathErr := h.resolveComposePath(svc)
+	if pathErr != nil {
+		return fmt.Errorf("%w: %w", errComposePath, pathErr)
+	}
+	rt := catalog.SelectContainerRuntime()
+	// The sibling env is passed on down too (mirrors composeFileArgs) so a
+	// compose file whose interpolation hard-requires a config var still
+	// resolves; a no-op when no <name>.env exists. Args carry no leading
+	// "compose": rt.ComposeCommand supplies the front-end prefix.
+	downArgs := []string{"-f", composePath}
+	downArgs = append(downArgs, compose.EnvFileArgs(composePath)...)
+	downArgs = append(downArgs, "down")
+	cmd := rt.ComposeCommand(downArgs...)
+	cmd.Env = h.composeEnv()
+	var err error
+	if out, cmdErr := cmd.CombinedOutput(); cmdErr != nil {
+		err = fmt.Errorf("docker compose down failed: %s", strings.TrimSpace(string(out)))
+	}
+	// Transitional (#528): also remove containers a pre-fix start left under
+	// the legacy "citadel-<name>" compose project, which the no-`-p` down
+	// above cannot see (that mismatch was the silent stop no-op of #528).
+	compose.RemoveLegacyProjectContainers(rt.EngineBin, svc.Name)
+	return err
+}
 
 func (h *ServiceHandler) serviceStop(ctx JobContext, svc manifestService) ([]byte, error) {
 	kind := h.resolveKind(svc)
@@ -839,28 +936,10 @@ func (h *ServiceHandler) serviceStop(ctx JobContext, svc manifestService) ([]byt
 				Action: "stop", Message: svc.Name + " is not running",
 			})
 		}
-		composePath, pathErr := h.resolveComposePath(svc)
-		if pathErr != nil {
-			return nil, pathErr
+		err = h.composeDown(svc)
+		if errors.Is(err, errComposePath) {
+			return nil, errors.Unwrap(err)
 		}
-		rt := catalog.SelectContainerRuntime()
-		// The sibling env is passed on down too (mirrors composeFileArgs) so a
-		// compose file whose interpolation hard-requires a config var still
-		// resolves; a no-op when no <name>.env exists. Args carry no leading
-		// "compose": rt.ComposeCommand supplies the front-end prefix.
-		downArgs := []string{"-f", composePath}
-		downArgs = append(downArgs, compose.EnvFileArgs(composePath)...)
-		downArgs = append(downArgs, "down")
-		cmd := rt.ComposeCommand(downArgs...)
-		cmd.Env = h.composeEnv()
-		out, cmdErr := cmd.CombinedOutput()
-		if cmdErr != nil {
-			err = fmt.Errorf("docker compose down failed: %s", strings.TrimSpace(string(out)))
-		}
-		// Transitional (#528): also remove containers a pre-fix start left under
-		// the legacy "citadel-<name>" compose project, which the no-`-p` down
-		// above cannot see (that mismatch was the silent stop no-op of #528).
-		compose.RemoveLegacyProjectContainers(rt.EngineBin, svc.Name)
 	}
 
 	if err != nil {
@@ -930,6 +1009,10 @@ func (h *ServiceHandler) StartServiceByName(name string) error {
 // Called by Release while it owns the reservation lock and has already
 // checked either hold absence or verified fine-tune termination.
 func (h *ServiceHandler) startServiceByNameUnchecked(name string) error {
+	return h.startServiceByNameWith(JobContext{LogFn: func(string, string) {}}, name)
+}
+
+func (h *ServiceHandler) startServiceByNameWith(ctx JobContext, name string) error {
 	manifest, err := h.loadManifest()
 	if err != nil {
 		return fmt.Errorf("failed to load manifest: %w", err)
@@ -948,7 +1031,7 @@ func (h *ServiceHandler) startServiceByNameUnchecked(name string) error {
 	// trustRemoteCodeUnspecified leaves any already-persisted trust setting
 	// untouched (see parseTrustRemoteCodeIntent) -- restoring a reservation
 	// must not itself change trust posture.
-	res, err := h.serviceStart(JobContext{LogFn: func(string, string) {}}, svc, "", 0, 0, trustRemoteCodeUnspecified)
+	res, err := h.serviceStart(ctx, svc, "", 0, 0, trustRemoteCodeUnspecified)
 	if err != nil {
 		return err
 	}
@@ -1298,7 +1381,7 @@ func (h *ServiceHandler) preemptForVRAM(ctx JobContext, svc manifestService, req
 	if err != nil {
 		return fmt.Errorf("failed to load manifest for preemption: %w", err)
 	}
-	pinned := manifest.pinnedSet()
+	pinned := manifest.neverPreemptSet()
 
 	candidates := buildPreemptCandidates(st, svc.Name, pinned)
 	plan := status.PlanPreemption(candidates, requiredVRAMBytes, freeVRAM)
@@ -1356,6 +1439,16 @@ func (h *ServiceHandler) startByName(name string) error {
 		return h.startServiceFn(name)
 	}
 	return h.startServiceByNameUnchecked(name)
+}
+
+// startByNameCtx is startByName for a start inside a GPU transition: it keeps
+// ctx's context so the start does not wait on the transition lock its caller
+// already holds.
+func (h *ServiceHandler) startByNameCtx(ctx JobContext, name string) error {
+	if h.startServiceFn != nil {
+		return h.startServiceFn(name)
+	}
+	return h.startServiceByNameWith(JobContext{LogFn: func(string, string) {}, Ctx: ctx.Ctx}, name)
 }
 
 // writeManifestBytes performs the final write in every yaml.Node-surgery
@@ -1800,6 +1893,15 @@ func (h *ServiceHandler) prepareEmbeddedComposeForStart(svc manifestService) err
 	return h.ensureEmbeddedComposeFile(svc.Name)
 }
 
+// logComposeSwitch records a host-template switch in the shared dated log and
+// always echoes it to stderr, the stream the systemd worker unit captures in
+// the journal. The file log alone is not journal-visible (aceteam-ai/citadel-cli#1545).
+func logComposeSwitch(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	clilog.Write("info", msg)
+	fmt.Fprintln(os.Stderr, msg)
+}
+
 // ensureEmbeddedComposeFile writes the embedded compose file for name into
 // ConfigDir/services/<name>.yml, reconciling the CPU/GPU flavor of known Linux
 // Ollama/llama.cpp files even when they already exist. Mirrors
@@ -1837,7 +1939,7 @@ func (h *ServiceHandler) ensureEmbeddedComposeFile(name string) error {
 	destPath := filepath.Join(servicesDir, name+".yml")
 	override := strings.TrimSpace(os.Getenv("CITADEL_NODE_DIR"))
 	if runtime.GOOS == "linux" && !selection.PreserveExisting {
-		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, name, content, override, func(format string, args ...any) { clilog.Writef("info", format, args...) }); err != nil {
+		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, name, content, override, logComposeSwitch); err != nil {
 			return fmt.Errorf("reconcile host compose for %q: %w", name, err)
 		}
 	}
@@ -2483,7 +2585,16 @@ func (h *ServiceHandler) composeEnv() []string {
 // cannot become policy while Ollama retains automatic concurrency. An invalid
 // bind or negative policy value is a hard error the caller surfaces as a start
 // failure. The policy entry is the final, sole copy of its key.
+//
+// An unresolved workspace (WorkspaceDir empty, aceteam-ai/citadel-cli#2067) is
+// likewise a hard error: this env drives `docker compose up`, and injecting no
+// CITADEL_WORKSPACE would let a workspace-binding compose file (the meeting
+// stack's ${CITADEL_WORKSPACE:-...} default) bind the home default of whoever
+// runs compose instead of failing loudly.
 func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, ollamaMaxLoaded *int, ollamaKeepAlive *string, threads *int, extraArgs []string) ([]string, error) {
+	if h.WorkspaceDir == "" {
+		return nil, fmt.Errorf("node workspace unresolved; refusing compose up for %s -- a workspace bind would silently fall back to the compose file's default (#2067)", serviceName)
+	}
 	entry, inject, err := embeddedservices.BindEnv(serviceName, bind)
 	if err != nil {
 		return nil, err

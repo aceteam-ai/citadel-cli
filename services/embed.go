@@ -10,11 +10,10 @@ import (
 	"sort"
 )
 
-// OllamaCompose and LlamacppCompose are embedded in build-tagged files
-// (compose_variants_other.go for linux/windows, compose_variants_darwin.go for
-// macOS) so darwin can swap in CPU/arm64 variants that drop the nvidia GPU
-// reservation Docker Desktop for macOS cannot satisfy (citadel-cli#1048). Every
-// other engine's compose is embedded directly below.
+// OllamaCompose and LlamacppCompose live in the per-hardware variant table
+// (services/variants.go) so choosing a Darwin CPU or Linux GPU/CPU template is
+// data, not a build tag (citadel-cli#1367). Every other engine's compose is
+// embedded directly below.
 
 //go:embed compose/vllm.yml
 var VLLMCompose string
@@ -59,22 +58,33 @@ var GraniteDoclingCompose string
 //go:embed compose/bonsai/Dockerfile
 var BonsaiDockerfile string
 
-// ServiceMap provides a lookup for pre-packaged service compose files.
-var ServiceMap = map[string]string{
-	"ollama":          OllamaCompose,
-	"vllm":            VLLMCompose,
-	"llamacpp":        LlamacppCompose,
-	"sglang":          SGLangCompose,
-	"extraction":      ExtractionCompose,
-	"transcribe":      TranscribeCompose,
-	"diffusers":       DiffusersCompose,
-	"bonsai":          BonsaiCompose,
-	"kokoro":          KokoroCompose,
-	"tei":             TEICompose,
-	"unlimited-ocr":   UnlimitedOCRCompose,
-	"omnivoice":       OmniVoiceCompose,
-	"sanotts":         SanottsCompose,
-	"granite-docling": GraniteDoclingCompose,
+// ServiceMap provides a lookup for pre-packaged service compose files. It is
+// the host-default slice of EngineVariants (services/variants.go): on darwin it
+// carries the CPU/arm64 ollama and llamacpp templates, elsewhere the Linux base
+// templates. Engines explicitly unsupported on darwin still fall back to their
+// Linux template here, as the old build-tagged embeds did; the target policy is
+// what removes them from availableServicesFor.
+var ServiceMap map[string]string
+
+func init() {
+	ServiceMap = buildServiceMap(runtime.GOOS)
+}
+
+// buildServiceMap materialises the host-default embed table. Kept as a pure
+// function of GOOS so tests can exercise the darwin selection on Linux CI.
+func buildServiceMap(goos string) map[string]string {
+	hostTarget := targetForGOOS(goos)
+	services := make(map[string]string, len(EngineVariants))
+	for name := range EngineVariants {
+		if content, ok := ComposeForTarget(name, hostTarget); ok {
+			services[name] = content
+			continue
+		}
+		// An unsupported target is still materialisable from its Linux base for
+		// compatibility; only availability/start policy withholds it.
+		services[name], _ = ComposeForTarget(name, TargetLinuxNVIDIA)
+	}
+	return services
 }
 
 // ServiceAuxFiles maps a service name to auxiliary build-context files
@@ -113,68 +123,21 @@ func WriteAuxFiles(servicesDir, name string) error {
 	return nil
 }
 
-// darwinCapableServices is the ALLOW-LIST of embedded engines that can run on
-// macOS (darwin). It is deliberately an allow-list, not a deny-list
-// (citadel-cli#1042): a newly added engine is hidden on darwin by default until
-// it is explicitly classified, so a CUDA-only engine can never be advertised on
-// a Mac by omission. TestServiceMapDarwinClassificationExhaustive forces every
-// ServiceMap key to be classified as darwin-capable or linux-only.
-//
-// This reflects engine SOFTWARE capability on macOS, per the issue's explicit
-// direction (keep ollama/llama.cpp, drop vLLM/CUDA-only). The compose-file side
-// of that promise was verified via registry-manifest checks and resolved in
-// citadel-cli#1048 (follow-up to #1042):
-//
-//   - ollama, llamacpp: the linux compose files carry a mandatory nvidia GPU
-//     reservation that fails container creation on Docker Desktop for macOS, and
-//     llamacpp additionally pins a CUDA/amd64 image. Both now ship a darwin
-//     CPU/arm64 compose variant (build-tagged, see compose_variants_darwin.go)
-//     that drops the reservation and, for llamacpp, uses the native-arm64 CPU
-//     `:server` image. They stay darwin-capable, backed by a real variant.
-//
-//   - transcribe, kokoro, tei, extraction: no GPU reservation, so no known
-//     start failure — but their images are amd64-only (verified) or unavailable
-//     to check anonymously (extraction), so on Apple Silicon they run under
-//     Rosetta/QEMU emulation. Emulated start of these MKL/PyTorch-based images is
-//     UNVERIFIED (Rosetta does not translate AVX/AVX2 pre-Sequoia, a common SIGILL
-//     source); kept advertised because "unknown" is not "known to fail", but flag
-//     it — see the Mac step in #1048 before relying on them.
-var darwinCapableServices = map[string]bool{
-	"ollama":     true,
-	"llamacpp":   true,
-	"transcribe": true,
-	"kokoro":     true,
-	"tei":        true,
-	"extraction": true,
-	// sanotts (citadel-cli#1027): sanoTTS is a first-class CPU-only engine --
-	// its compose carries no NVIDIA reservation and defaults CIS_DEVICE=cpu,
-	// so there is no known start failure on a GPU-less/darwin daemon.
-	"sanotts": true,
-}
-
-// linuxOnlyServices names the embedded engines NOT advertised on darwin: the
-// CUDA-only inference engines (a CUDA image and/or a mandatory NVIDIA runtime).
-// TestServiceMapDarwinClassificationExhaustive proves every ServiceMap key is
-// classified exactly once. Darwin uses the allow-list; live Linux hardware
-// policy uses this CUDA-only classification on proven NVIDIA absence.
-var linuxOnlyServices = map[string]bool{
-	"vllm":            true,
-	"sglang":          true,
-	"bonsai":          true,
-	"diffusers":       true,
-	"unlimited-ocr":   true,
-	"omnivoice":       true,
-	"granite-docling": true,
-}
+// darwinCapableServices and linuxOnlyServices were removed by
+// citadel-cli#1367: EngineVariants (services/variants.go) now owns both the
+// darwin allow-list and the CUDA-only classification as explicit per-target
+// data.
 
 // availableServicesFor returns the sorted service names available on the given
-// GOOS. On darwin, engines not in darwinCapableServices are filtered out; every
-// other OS gets the full ServiceMap. It is split from GetAvailableServices so
-// the GOOS filter is unit-testable off-host (this build runs on linux CI).
+// GOOS. On darwin, engines whose darwin-cpu variant is Unsupported are filtered
+// out; every other OS gets the full ServiceMap. It is split from
+// GetAvailableServices so the GOOS filter is unit-testable off-host (this build
+// runs on linux CI).
 func availableServicesFor(goos string) []string {
+	target := targetForGOOS(goos)
 	keys := make([]string, 0, len(ServiceMap))
 	for k := range ServiceMap {
-		if goos == "darwin" && !darwinCapableServices[k] {
+		if !VariantSupported(k, target) {
 			continue
 		}
 		keys = append(keys, k)

@@ -391,7 +391,7 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	return s.runAction(b, p, "type", func(r *actionRun) error {
+	st, err := s.runAction(b, p, "type", func(r *actionRun) error {
 		if err := r.fence(); err != nil {
 			return err
 		}
@@ -488,6 +488,11 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 		r.eff.Cleared = true
 		return nil
 	})
+	if err != nil {
+		return st, err
+	}
+	s.markAction()
+	return st, nil
 }
 
 // KeyWith is Key with the CDP modifier bitmask (Alt=1, Ctrl=2, Meta=4,
@@ -510,12 +515,17 @@ func (m *CobrowseSessionManager) KeyWith(id, key string, modifiers int) (Cobrows
 	if _, _, _, ok := browserKey(key); !ok {
 		return CobrowseSessionStatus{}, fmt.Errorf("unsupported key")
 	}
-	return s.runAction(b, p, "key", func(r *actionRun) error {
+	st, err := s.runAction(b, p, "key", func(r *actionRun) error {
 		if err := r.fence(); err != nil {
 			return err
 		}
 		return r.pressKey(key, modifiers)
 	})
+	if err != nil {
+		return st, err
+	}
+	s.markAction()
+	return st, nil
 }
 
 // keyEventParams builds one key event. With Ctrl, Meta or Alt held a printable

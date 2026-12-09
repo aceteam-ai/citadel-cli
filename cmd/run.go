@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	internalServices "github.com/aceteam-ai/citadel-cli/internal/services"
@@ -93,12 +95,27 @@ func runAllServices() {
 
 	fmt.Printf("--- 🚀 Starting %d service(s) ---\n", len(manifest.Services))
 
+	// A failed start ends the pass, but services an earlier start preempted
+	// must not stay down because of it.
+	exitAfterRestore := func() {
+		restoreStaleGPUPreemptions(configDir)
+		os.Exit(1)
+	}
 	for _, service := range manifest.Services {
+		// An earlier start in this pass may have preempted this service:
+		// decide from the manifest on disk, not the snapshot.
+		manifest, service = refreshManifestService(configDir, manifest, service)
 		// Honor a durable "stopped" marker: a service a remote MODULE_SET set to
 		// stopped stays installed but must NOT be composed up on boot, or the stop
 		// would silently come back on the next restart (aceteam#5280).
 		if serviceStartDisabled(service) {
 			fmt.Printf("⏸️  Skipping stopped service: %s (desired_status: stopped)\n", service.Name)
+			continue
+		}
+		// A service GPU admission preempted stays down while its preemptor
+		// holds the GPU; it is restarted when the preemptor stops.
+		if by, held := servicePreemptionHeld(manifest, service); held {
+			fmt.Printf("⏸️  Skipping preempted service: %s (GPU held by %s)\n", service.Name, by)
 			continue
 		}
 
@@ -110,24 +127,36 @@ func runAllServices() {
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
 				return startNativeService(service.Name, configDir)
 			}); err != nil {
+				var refused *jobs.GPUAdmissionError
+				if errors.As(err, &refused) {
+					fmt.Fprintf(os.Stderr, "   ⚠️  Not starting %s: %v\n", service.Name, err)
+					continue
+				}
 				fmt.Fprintf(os.Stderr, "   ❌ Failed to start service %s: %v\n", service.Name, err)
 				fmt.Fprintf(os.Stderr, "   Hint: Run 'citadel logs %s' to see detailed output.\n", service.Name)
-				os.Exit(1)
+				exitAfterRestore()
 			}
 		} else {
 			// Validate that compose file path stays within config directory (prevent path traversal)
 			fullComposePath, err := platform.ValidatePathWithinDir(configDir, service.ComposeFile)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "   ❌ Invalid compose file path for %s: %v\n", service.Name, err)
-				os.Exit(1)
+				exitAfterRestore()
 			}
 			fmt.Printf("🚀 Starting service: %s\n", service.Name)
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
 				return startService(service.Name, fullComposePath)
 			}); err != nil {
+				// A GPU admission refusal leaves this one service down; the
+				// rest of the node still starts.
+				var refused *jobs.GPUAdmissionError
+				if errors.As(err, &refused) {
+					fmt.Fprintf(os.Stderr, "   ⚠️  Not starting %s: %v\n", service.Name, err)
+					continue
+				}
 				fmt.Fprintf(os.Stderr, "   ❌ Failed to start service %s: %v\n", service.Name, err)
 				fmt.Fprintf(os.Stderr, "   Hint: Run 'citadel logs %s' to see detailed output.\n", service.Name)
-				os.Exit(1)
+				exitAfterRestore()
 			}
 		}
 		fmt.Printf("   ✅ Service %s is up.\n", service.Name)
@@ -135,6 +164,8 @@ func runAllServices() {
 			reconcileInstalledWebUI(context.Background())
 		}
 	}
+
+	restoreStaleGPUPreemptions(configDir)
 
 	fmt.Println("\n🎉 All services are running.")
 
@@ -302,6 +333,15 @@ func restartAllServices() {
 	}
 
 	for _, service := range manifest.Services {
+		// An earlier restart in this pass may have preempted this service:
+		// decide from the manifest on disk, not the snapshot.
+		manifest, service = refreshManifestService(configDir, manifest, service)
+		// A service GPU admission preempted stays down while its preemptor
+		// holds the GPU, as on boot.
+		if by, held := servicePreemptionHeld(manifest, service); held {
+			fmt.Printf("⏸️  Skipping preempted service: %s (GPU held by %s)\n", service.Name, by)
+			continue
+		}
 		// Validate that compose file path stays within config directory (prevent path traversal)
 		fullComposePath, err := platform.ValidatePathWithinDir(configDir, service.ComposeFile)
 		if err != nil {
@@ -310,13 +350,27 @@ func restartAllServices() {
 		}
 		fmt.Printf("🔄 Restarting service: %s\n", service.Name)
 
+		// aceteam-ai/citadel-cli#2067: refuse the compose invocation when the
+		// node workspace cannot be resolved -- a workspace-binding compose must
+		// never interpolate its ${CITADEL_WORKSPACE:-...} home default. Every
+		// other citadel `up` call site is guarded too (startService via
+		// composeEnvForStrictServiceStart, controlcenter start/restart,
+		// module_update composeUpDetached, compose_refresh
+		// enginePortRecreator, bridge up/force-recreate up).
+		if err := requireWorkspaceForComposeUp(); err != nil {
+			fmt.Fprintf(os.Stderr, "   ❌ Failed to restart service %s: %v\n", service.Name, err)
+			continue
+		}
+
 		restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "restart")
 		composeCmd := composeCommandFor(rt, restartArgs...)
 		var output []byte
 		err = withLocalServiceStartGuard(configDir, service.Name, func() error {
-			var startErr error
-			output, startErr = composeCmd.CombinedOutput()
-			return startErr
+			return gpuAdmittedStart(configDir, service.Name, service, false, func() error {
+				var startErr error
+				output, startErr = composeCmd.CombinedOutput()
+				return startErr
+			})
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "   ❌ Failed to restart service %s: %v %s\n", service.Name, err, string(output))
