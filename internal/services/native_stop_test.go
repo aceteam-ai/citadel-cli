@@ -482,8 +482,9 @@ func TestDefaultProcessCmdlineIdentifiesThisProcess(t *testing.T) {
 // withExternalSupervisorStub swaps the /proc-backed externalSupervisorUnit for a
 // fake for the duration of a test, so the external-managed branch is driven with
 // no real /proc read (this dev box runs a live node whose real ollama.service
-// would otherwise be in scope).
-func withExternalSupervisorStub(t *testing.T, fn func(pid int) (string, bool)) {
+// would otherwise be in scope). Tests that want the full classification can
+// call classifyExternalSupervisor from the fake with fabricated cgroup content.
+func withExternalSupervisorStub(t *testing.T, fn func(pid int) (string, bool, bool)) {
 	t.Helper()
 	orig := externalSupervisorUnit
 	externalSupervisorUnit = fn
@@ -501,11 +502,11 @@ func TestStopNativeServiceReportsExternallyManagedEngine(t *testing.T) {
 	name := registerTestEngine(t, NativeService{Name: bin, Binary: bin, Port: 1})
 
 	engine := spawnFake(t, bin, "serve")
-	withExternalSupervisorStub(t, func(pid int) (string, bool) {
+	withExternalSupervisorStub(t, func(pid int) (string, bool, bool) {
 		if pid == engine.pid {
-			return "ollama.service", true
+			return "ollama.service", true, true
 		}
-		return "", false
+		return "", false, false
 	})
 
 	err := StopNativeService(name)
@@ -528,7 +529,7 @@ func TestStopNativeServiceExternalCheckDoesNotBlockLegitKill(t *testing.T) {
 	name := registerTestEngine(t, NativeService{Name: bin, Binary: bin, Port: 1})
 
 	engine := spawnFake(t, bin, "serve")
-	withExternalSupervisorStub(t, func(pid int) (string, bool) { return "", false })
+	withExternalSupervisorStub(t, func(pid int) (string, bool, bool) { return "", false, false })
 
 	if err := StopNativeService(name); err != nil {
 		t.Fatalf("StopNativeService: %v", err)
@@ -554,14 +555,14 @@ func TestExternalServiceProcessesReportsNoUnitWhenOwnersDiffer(t *testing.T) {
 	}
 	t.Cleanup(func() { listProcesses = origList })
 
-	withExternalSupervisorStub(t, func(pid int) (string, bool) {
+	withExternalSupervisorStub(t, func(pid int) (string, bool, bool) {
 		switch pid {
 		case 41001:
-			return "unit-a.service", true
+			return "unit-a.service", true, true
 		case 41002:
-			return "unit-b.service", true
+			return "unit-b.service", true, true
 		default:
-			return "", false
+			return "", false, false
 		}
 	})
 
@@ -596,8 +597,8 @@ func TestExternalServiceProcessesGroupsPIDsBySingleOwner(t *testing.T) {
 	}
 	t.Cleanup(func() { listProcesses = origList })
 
-	withExternalSupervisorStub(t, func(pid int) (string, bool) {
-		return "ollama.service", pid == 41011 || pid == 41012
+	withExternalSupervisorStub(t, func(pid int) (string, bool, bool) {
+		return "ollama.service", pid == 41011 || pid == 41012, true
 	})
 
 	unit, pids, external := ExternalServiceProcesses(name)
@@ -606,5 +607,129 @@ func TestExternalServiceProcessesGroupsPIDsBySingleOwner(t *testing.T) {
 	}
 	if len(pids) != 2 {
 		t.Errorf("pids = %v, want both matching PIDs", pids)
+	}
+}
+
+// withFabricatedCgroupSupervisor stubs externalSupervisorUnit so each pid is
+// classified by classifyExternalSupervisor (the pure core) from FABRICATED
+// /proc/<pid>/cgroup contents -- never a real /proc read. selfCgroup stands in
+// for citadel's own cgroup.
+func withFabricatedCgroupSupervisor(t *testing.T, cgroupByPID map[int]string) {
+	t.Helper()
+	const selfCgroup = "0::/system.slice/citadel-worker.service"
+	withExternalSupervisorStub(t, func(pid int) (string, bool, bool) {
+		content, ok := cgroupByPID[pid]
+		if !ok {
+			return "", false, false
+		}
+		return classifyExternalSupervisor(content, selfCgroup)
+	})
+}
+
+const (
+	fabricatedSystemOllamaCgroup = "0::/system.slice/ollama.service"
+	fabricatedUserOllamaCgroup   = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ollama.service"
+)
+
+// TestExternalServiceProcessesIgnoresUserManagerOwnedUnit pins the
+// system-manager-only attribution rule (#2368 review): an engine process whose
+// cgroup path runs through user.slice / user@1000.service belongs to the
+// per-user systemd manager. It is externally managed, but reservation
+// attribution must report no evictable unit and no PIDs -- the same ambiguous
+// result as multi-unit evidence -- so no allowlisted unit can be stopped on
+// evidence citadel cannot act on with plain systemctl.
+func TestExternalServiceProcessesIgnoresUserManagerOwnedUnit(t *testing.T) {
+	bin := uniqueBinaryName(t)
+	name := registerTestEngine(t, NativeService{Name: bin, Binary: bin, Port: 1})
+
+	origList := listProcesses
+	listProcesses = func() ([]processEntry, error) {
+		return []processEntry{
+			{pid: 41021, cmdline: bin + " serve"},
+			{pid: 41022, cmdline: bin + " serve"},
+		}, nil
+	}
+	t.Cleanup(func() { listProcesses = origList })
+
+	withFabricatedCgroupSupervisor(t, map[int]string{
+		41021: fabricatedUserOllamaCgroup,
+		41022: fabricatedUserOllamaCgroup,
+	})
+
+	unit, pids, external := ExternalServiceProcesses(name)
+	if !external {
+		t.Fatal("ExternalServiceProcesses reported not external, want externally managed")
+	}
+	if unit != "" {
+		t.Errorf("unit = %q, want empty: a user-manager unit is not attributable for eviction", unit)
+	}
+	if len(pids) != 0 {
+		t.Errorf("pids = %v, want none: user-manager VRAM must not be attributed to any unit", pids)
+	}
+}
+
+// TestExternalServiceProcessesSystemCgroupResolvesUnit is the positive half of
+// the fabricated-cgroup pair: the same unit NAME under /system.slice/ still
+// resolves to that unit with its PIDs, so ordinary host-service attribution is
+// unchanged by the user-manager filter.
+func TestExternalServiceProcessesSystemCgroupResolvesUnit(t *testing.T) {
+	bin := uniqueBinaryName(t)
+	name := registerTestEngine(t, NativeService{Name: bin, Binary: bin, Port: 1})
+
+	origList := listProcesses
+	listProcesses = func() ([]processEntry, error) {
+		return []processEntry{
+			{pid: 41031, cmdline: bin + " serve"},
+			{pid: 41032, cmdline: bin + " serve"},
+		}, nil
+	}
+	t.Cleanup(func() { listProcesses = origList })
+
+	withFabricatedCgroupSupervisor(t, map[int]string{
+		41031: fabricatedSystemOllamaCgroup,
+		41032: fabricatedSystemOllamaCgroup,
+	})
+
+	unit, pids, external := ExternalServiceProcesses(name)
+	if !external || unit != "ollama.service" {
+		t.Fatalf("ExternalServiceProcesses = (%q, %v, %t), want (ollama.service, pids, true)", unit, pids, external)
+	}
+	if len(pids) != 2 {
+		t.Errorf("pids = %v, want both matching PIDs", pids)
+	}
+}
+
+// TestExternalServiceProcessesMixedSystemAndUserOwnership pins the mixed case:
+// one system-owned PID and one user-manager PID sharing the SAME unit name must
+// NOT collapse to that unit with both PIDs. The user-owned process's evidence
+// makes the whole set unattributable -- otherwise the user process's VRAM would
+// justify stopping a system unit that does not hold it.
+func TestExternalServiceProcessesMixedSystemAndUserOwnership(t *testing.T) {
+	bin := uniqueBinaryName(t)
+	name := registerTestEngine(t, NativeService{Name: bin, Binary: bin, Port: 1})
+
+	origList := listProcesses
+	listProcesses = func() ([]processEntry, error) {
+		return []processEntry{
+			{pid: 41041, cmdline: bin + " serve"},
+			{pid: 41042, cmdline: bin + " serve"},
+		}, nil
+	}
+	t.Cleanup(func() { listProcesses = origList })
+
+	withFabricatedCgroupSupervisor(t, map[int]string{
+		41041: fabricatedSystemOllamaCgroup,
+		41042: fabricatedUserOllamaCgroup,
+	})
+
+	unit, pids, external := ExternalServiceProcesses(name)
+	if !external {
+		t.Fatal("ExternalServiceProcesses reported not external, want externally managed")
+	}
+	if unit != "" {
+		t.Errorf("unit = %q, want empty: mixed system/user ownership is not a single attributable unit", unit)
+	}
+	if len(pids) != 0 {
+		t.Errorf("pids = %v, want none: no unit may claim the mixed PID set", pids)
 	}
 }

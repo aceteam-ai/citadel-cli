@@ -340,9 +340,50 @@ func (e *ErrNativeExternallyManaged) Error() string {
 // Reuses the SAME enumeration and executable-name matching as
 // stopMatchingProcesses (never a command-line substring, #696), so it can only
 // flag the actual engine process, not a `journalctl -u ollama` lookalike.
+//
+// This is the STOP-GUIDANCE path and deliberately keeps the pre-#2368 naming
+// behavior: it names the owning unit even when the unit belongs to a per-user
+// manager, and only reports "no single unit" for multi-unit evidence. The
+// stricter system-manager-only attribution lives in externalServiceProcesses,
+// which reservation planning uses to decide what may be evicted.
 func matchingProcessExternallyManaged(service NativeService) (string, bool) {
-	unit, _, external := externalServiceProcesses(service)
-	return unit, external
+	entries, err := listProcesses()
+	if err != nil {
+		return "", false
+	}
+	self := os.Getpid()
+	var unit string
+	var multiple bool
+	external := false
+	for _, entry := range entries {
+		if entry.pid <= 1 || entry.pid == self {
+			continue
+		}
+		if !processMatchesService(service, entry.cmdline) {
+			continue
+		}
+		owner, ext, _ := externalSupervisorUnit(entry.pid)
+		if !ext {
+			continue
+		}
+		external = true
+		owner = strings.TrimSpace(owner)
+		if owner == "" {
+			continue
+		}
+		if unit == "" {
+			unit = owner
+		} else if unit != owner {
+			multiple = true
+		}
+	}
+	if !external {
+		return "", false
+	}
+	if multiple {
+		return "", true
+	}
+	return unit, true
 }
 
 // ExternalSupervisorUnitForService reports the host systemd unit owning a live
@@ -365,11 +406,13 @@ func ExternalSupervisorUnitForService(serviceName string) (string, bool) {
 // host-managed engine; eviction then names the returned unit.
 //
 // A bool true with an empty unit means "externally managed, but not attributable
-// to one unit": matching processes span more than one host unit. Callers must
+// to one unit": matching processes span more than one host unit, or at least
+// one of them belongs to a per-user systemd manager (user@<uid>.service under
+// user.slice/, which plain `systemctl stop` does not control). Callers must
 // treat that as no evictable unit (never pick one) while still refusing to
-// manage the engine as if citadel started it. Attributing all of the PIDs to the
-// first unit seen would let another unit's VRAM justify stopping a unit that
-// does not hold it.
+// manage the engine as if citadel started it. Attributing all of the PIDs to
+// the first unit seen would let another unit's VRAM justify stopping a unit
+// that does not hold it.
 func ExternalServiceProcesses(serviceName string) (string, []int, bool) {
 	service, ok := NativeServices[serviceName]
 	if !ok {
@@ -393,9 +436,15 @@ func externalServiceProcesses(service NativeService) (string, []int, bool) {
 		if !processMatchesService(service, entry.cmdline) {
 			continue
 		}
-		owner, external := externalSupervisorUnit(entry.pid)
+		owner, external, systemOwned := externalSupervisorUnit(entry.pid)
 		if !external {
 			continue
+		}
+		if !systemOwned {
+			// Owned by a per-user systemd manager: externally managed, but
+			// not attributable to a system-manager unit citadel could stop.
+			// Same ambiguous result as multi-unit evidence: no unit, no PIDs.
+			return "", nil, true
 		}
 		owner = strings.TrimSpace(owner)
 		if owner == "" {

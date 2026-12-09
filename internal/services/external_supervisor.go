@@ -3,6 +3,7 @@ package services
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -30,15 +31,63 @@ import (
 // counts. A process owned by a *.scope (a login/transient session, i.e. a
 // hand-run binary) or by no unit at all is never external -- scopes are not
 // restart-supervised, so citadel can stop such a process itself.
-func classifyExternalSupervisor(targetCgroup, selfCgroup string) (unit string, external bool) {
+//
+// systemOwned distinguishes a unit of the SYSTEM manager (/system.slice/...)
+// from one owned by a per-user systemd manager: a cgroup path under
+// user.slice/, or with a user@<uid>.service segment before the unit leaf,
+// belongs to `systemctl --user`, which citadel does not manage. Reservation
+// attribution only accepts system-owned units (see externalServiceProcesses);
+// the stop-guidance path keeps naming such a unit.
+func classifyExternalSupervisor(targetCgroup, selfCgroup string) (unit string, external bool, systemOwned bool) {
+	path := systemdCgroupPath(targetCgroup)
 	targetUnit := systemdUnitFromCgroup(targetCgroup)
 	if targetUnit == "" {
-		return "", false
+		return "", false, false
 	}
 	if targetUnit == systemdUnitFromCgroup(selfCgroup) {
-		return "", false
+		return "", false, false
 	}
-	return targetUnit, true
+	return targetUnit, true, systemManagerOwned(path, targetUnit)
+}
+
+// systemManagerOwned reports whether the owning unit sits in the system
+// manager rather than a per-user one. It is false when any segment of the
+// cgroup path BEFORE the unit leaf is `user.slice` or `user@<uid>.service`:
+// such a unit lives in the user's systemd instance, so citadel cannot manage
+// it with plain `systemctl stop <unit>` and must not attribute VRAM to it.
+func systemManagerOwned(path, unit string) bool {
+	if path == "" || unit == "" {
+		return true
+	}
+	segments := strings.Split(path, "/")
+	leafIdx := -1
+	for i := len(segments) - 1; i >= 0; i-- {
+		if segments[i] == unit {
+			leafIdx = i
+			break
+		}
+	}
+	for i := 0; i < leafIdx; i++ {
+		seg := segments[i]
+		if seg == "user.slice" || isUserManagerUnit(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// isUserManagerUnit matches the per-user systemd manager unit name
+// `user@<uid>.service` (e.g. user@1000.service).
+func isUserManagerUnit(seg string) bool {
+	if !strings.HasPrefix(seg, "user@") || !strings.HasSuffix(seg, ".service") {
+		return false
+	}
+	uid := strings.TrimSuffix(strings.TrimPrefix(seg, "user@"), ".service")
+	if uid == "" {
+		return false
+	}
+	_, err := strconv.ParseUint(uid, 10, 32)
+	return err == nil
 }
 
 // systemdUnitFromCgroup returns the owning systemd *.service unit for a process
