@@ -14,7 +14,14 @@ evidence. A fresh file uses the embedded default until absence is proven.
 so an upgrade cannot silently flip a GPU or CPU file after a failed probe.
 The historical `.darwin.yml` filenames now contain shared CPU templates;
 `TestDarwinComposeVariantsOnlyDropGPU` owns their allowed image/reservation
-changes. CUDA-only engines remain outside this selection.
+changes. `services.EngineVariants` holds the per-hardware selection as data
+(`HardwareTarget` -> `ComposeVariant`, citadel-cli#1367); an engine with no
+usable variant for a target is an explicit unsupported entry, not a silently
+dropped name. CUDA-only engines remain outside this selection.
+
+`citadel doctor` names the detected `HardwareTarget` and every manifest engine
+with no compose variant for it, so a hardware mismatch is visible before a
+start is attempted.
 
 Initial configuration, CLI/module starts, worker starts and device-config
 materialization use this selection. Device-config starts reconcile before the

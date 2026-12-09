@@ -13,6 +13,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
+	"github.com/aceteam-ai/citadel-cli/services"
 )
 
 func TestManagedUpdateDiagnosticsPreservesEveryObservedUnit(t *testing.T) {
@@ -652,5 +653,67 @@ func TestDoctorReportRendersMeshChatSection(t *testing.T) {
 	renderDoctorReport(&buf, doctorReport{meshChat: &meshChatDoctorStatus{Serving: "serves mesh chat: x", Client: "client socket enabled: y"}})
 	if !strings.Contains(buf.String(), "MESH CHAT") || !strings.Contains(buf.String(), "serves mesh chat: x") {
 		t.Errorf("section missing from the full report:\n%s", buf.String())
+	}
+}
+
+// TestPopulateHardwareTargetNamesMissingVariants pins citadel-cli#1367's doctor
+// wiring: the detected target is recorded once and every manifest engine without
+// a variant for it is named, while custom modules are ignored.
+func TestPopulateHardwareTargetNamesMissingVariants(t *testing.T) {
+	r := doctorReport{}
+	populateHardwareTarget(&r, "linux", func() int { return 0 }, []string{"ollama", "vllm", "custom-module"})
+
+	if r.hardwareTarget != services.TargetLinuxCPU || !r.hardwareTargetKnown {
+		t.Fatalf("target = (%q, known=%v), want linux-cpu detected", r.hardwareTarget, r.hardwareTargetKnown)
+	}
+	want := []services.MissingComposeVariant{{
+		Engine: "vllm", Target: services.TargetLinuxCPU,
+		Reason: "requires an NVIDIA GPU (CUDA-only image and/or mandatory nvidia runtime)",
+	}}
+	if !reflect.DeepEqual(r.missingVariants, want) {
+		t.Errorf("missing variants = %#v, want %#v", r.missingVariants, want)
+	}
+}
+
+// TestRenderDoctorReport_HardwareTargetAndGaps pins the rendered section: the
+// node's target is visible and a manifest engine with no variant is a named
+// warning that does not flip the exit code.
+func TestRenderDoctorReport_HardwareTargetAndGaps(t *testing.T) {
+	r := doctorReport{
+		dockerHealth:        platform.DockerHealth{OK: true},
+		doctor:              healthyDoctorPayload(),
+		hardwareTarget:      services.TargetLinuxCPU,
+		hardwareTargetKnown: true,
+		missingVariants: []services.MissingComposeVariant{{
+			Engine: "vllm", Target: services.TargetLinuxCPU, Reason: "requires an NVIDIA GPU",
+		}},
+	}
+	var buf bytes.Buffer
+	renderDoctorReport(&buf, r)
+	out := buf.String()
+	for _, want := range []string{
+		"HARDWARE TARGET",
+		"[OK] linux-cpu",
+		"[WARN] vllm: no compose variant for linux-cpu (requires an NVIDIA GPU)",
+		"Overall: OK",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered report missing %q\nfull output:\n%s", want, out)
+		}
+	}
+	if !r.ok() {
+		t.Error("informational missing-variant warnings must not fail doctor")
+	}
+}
+
+func TestRenderDoctorReport_HardwareTargetUnknown(t *testing.T) {
+	var buf bytes.Buffer
+	renderDoctorReport(&buf, doctorReport{
+		hardwareTarget:      services.TargetLinuxNVIDIA,
+		hardwareTargetKnown: false,
+	})
+	out := buf.String()
+	if !strings.Contains(out, "NVIDIA default assumed") || !strings.Contains(out, "linux-nvidia") {
+		t.Errorf("unknown probe should render as an assumption:\n%s", out)
 	}
 }
