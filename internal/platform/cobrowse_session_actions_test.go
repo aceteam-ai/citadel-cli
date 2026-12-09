@@ -406,7 +406,7 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 			pageURL = f.listedURL()
 		}
 		f.mu.Unlock()
-		fmt.Fprintf(w, `[{"type":"page","url":%q,"webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/page/1"}]`, pageURL, port)
+		fmt.Fprintf(w, `[{"id":"1","type":"page","url":%q,"webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/page/1"}]`, pageURL, port)
 	})
 	mux.HandleFunc("/devtools/page/1", func(w http.ResponseWriter, r *http.Request) {
 		conn, err := up.Upgrade(w, r, nil)

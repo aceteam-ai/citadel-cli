@@ -682,13 +682,17 @@ func (s *Service) humanDriving(id string) bool {
 
 // grantEvalLocked returns a domain grant's state and effective expiry. A deny
 // the human made on this domain binds every session of the owner for the
-// cooldown, so a new session cannot re-prompt at once. On an identity-bearing
-// domain the absolute cap and the idle timeout apply (D4); the check is made at
-// use time, so a domain that becomes identity-bearing after an approval
+// cooldown as long as that session holds no live approval: it blocks not
+// only new sessions but also ones whose approval expired or was revoked, so
+// they cannot re-raise a card at once (citadel-cli#2070); a session that is
+// approved right now keeps its grant until it ends. On an identity-bearing
+// domain the absolute cap and the idle timeout apply (D4); the check is made
+// at use time, so a domain that becomes identity-bearing after an approval
 // shortens that approval too. Caller holds s.mu.
 func (s *Service) grantEvalLocked(ss *session, domain string, now time.Time) (string, time.Time) {
 	state, exp := evalSessionGrantLocked(s, ss, domain, now)
-	if state == "not_requested" {
+	switch state {
+	case "not_requested", "expired", "revoked":
 		if until, ok := s.ownerDenyLocked(domain, now); ok {
 			return "denied", until
 		}
@@ -2042,8 +2046,13 @@ func (s *Service) ApproveDomain(id, domain string, d time.Duration) error {
 }
 
 // Deny refuses AI writes on the domain the agent last asked about.
-func (s *Service) Deny(id string) error {
-	return s.setGrant(id, "deny", "", func(ss *session, dom string, _ time.Time) {
+func (s *Service) Deny(id string) error { return s.DenyDomain(id, "") }
+
+// DenyDomain refuses AI writes on the named domain. The viewer sends the
+// domain the approval card shows, so a page switch between the card appearing
+// and the click cannot misdirect the deny (citadel-cli#2070).
+func (s *Service) DenyDomain(id, domain string) error {
+	return s.setGrant(id, "deny", domain, func(ss *session, dom string, _ time.Time) {
 		ss.grants[dom] = &grantState{denied: true}
 	}, true)
 }
@@ -2123,7 +2132,7 @@ func (s *Service) setGrant(id, action, domain string, f func(*session, string, t
 	if ok {
 		now := s.cfg.Now()
 		f(ss, dom, now)
-		if action == "deny" && dom != "" && dom != UnknownDomain {
+		if action == "deny" && dom != "" && !nonWebDomain(dom) {
 			s.denies[dom] = now.Add(s.cfg.DenyCooldown)
 		}
 		ss.approvalAsked = false

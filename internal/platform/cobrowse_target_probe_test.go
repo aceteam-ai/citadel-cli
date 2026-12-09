@@ -340,13 +340,17 @@ func runTargetProbe(t *testing.T) map[string]TargetInfo {
 func TestTargetProbeComposedAncestorsAndLabelForwarding(t *testing.T) {
 	res := runTargetProbe(t)
 
-	for _, name := range []string{"shadowUnderLabel", "shadowUnderButton", "slottedUnderShadowButton"} {
+	// A label forwards the click to its control, so content in a shadow root
+	// under a label stays unresolved.
+	if got := res["shadowUnderLabel"]; got.Resolved || !strings.Contains(got.Reason, "shadow root") {
+		t.Fatalf("shadowUnderLabel: a click across a shadow boundary under a label must be unresolved: %+v", got)
+	}
+	// The composed walk reaches the outer button the click bubbles to, so the
+	// click is judged as that button (an actionable commit, never a fill).
+	for _, name := range []string{"shadowUnderButton", "slottedUnderShadowButton"} {
 		got := res[name]
-		if got.Resolved {
-			t.Fatalf("%s: a click across a shadow boundary under an actionable ancestor must be unresolved: %+v", name, got)
-		}
-		if !strings.Contains(got.Reason, "shadow root") {
-			t.Fatalf("%s: reason does not explain the shadow boundary: %q", name, got.Reason)
+		if !got.Resolved || got.Tag != "button" || !got.Actionable {
+			t.Fatalf("%s: a click across a shadow boundary must resolve as the actionable outer button: %+v", name, got)
 		}
 	}
 
