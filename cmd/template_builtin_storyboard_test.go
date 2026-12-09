@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -61,6 +62,48 @@ func storyboardFixture(t *testing.T, beatCount, framesPerBeat int) ([]string, st
 		inputs = append(inputs, path)
 	}
 	return inputs, root
+}
+
+func rewriteStoryboardDocument(t *testing.T, root string, mutate func(*storyboardDocument)) {
+	t.Helper()
+	path := filepath.Join(root, "storyboard.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var story storyboardDocument
+	if err := json.Unmarshal(b, &story); err != nil {
+		t.Fatal(err)
+	}
+	mutate(&story)
+	b, err = json.Marshal(story)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rewriteStoryboardTimings(t *testing.T, root string, mutate func(*storyboardTimings)) {
+	t.Helper()
+	path := filepath.Join(root, "timings.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var timings storyboardTimings
+	if err := json.Unmarshal(b, &timings); err != nil {
+		t.Fatal(err)
+	}
+	mutate(&timings)
+	b, err = json.Marshal(timings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestStoryboardBuiltinPlansSixFramesWithFakeEncoder(t *testing.T) {
@@ -167,7 +210,59 @@ func TestStoryboardBuiltinRefusalsPrecedeEncoder(t *testing.T) {
 			}
 			return in
 		}, want: errStoryboardImageSize},
-		{name: "too many frames", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 1, 65) }, mutate: func(t *testing.T, in []string, root string) []string { return in }, want: errStoryboardFrames},
+		{name: "too many frames", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 2, 33) }, mutate: func(t *testing.T, in []string, root string) []string { return in }, want: errStoryboardFrames},
+		{name: "unreferenced extra input", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 1, 1) }, mutate: func(t *testing.T, in []string, root string) []string {
+			extra := filepath.Join(root, "extra.txt")
+			if err := os.WriteFile(extra, []byte("unreferenced"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return append(in, extra)
+		}, want: errStoryboardInput},
+		{name: "traversal-shaped media name", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 1, 1) }, mutate: func(t *testing.T, in []string, root string) []string {
+			rewriteStoryboardDocument(t, root, func(s *storyboardDocument) { s.Beats[0].Frames[0].Media = "media/../frame-00-00.png" })
+			return in
+		}, want: errStoryboardInput},
+		{name: "non-contiguous timings", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 2, 1) }, mutate: func(t *testing.T, in []string, root string) []string {
+			rewriteStoryboardTimings(t, root, func(s *storyboardTimings) { s.Beats[1].StartMS = 5000 })
+			return in
+		}, want: errStoryboardInput},
+		{name: "beat window too short", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 1, 2) }, mutate: func(t *testing.T, in []string, root string) []string {
+			rewriteStoryboardTimings(t, root, func(s *storyboardTimings) { s.Beats[0].EndMS = 1000 })
+			return in
+		}, want: errStoryboardInput},
+		{name: "corrupt image", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 1, 1) }, mutate: func(t *testing.T, in []string, root string) []string {
+			if err := os.WriteFile(in[0], []byte(strings.Repeat("not an image", 8)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return in
+		}, want: errStoryboardImageInvalid},
+		{name: "undersize image", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 1, 1) }, mutate: func(t *testing.T, in []string, root string) []string {
+			if err := os.Truncate(in[0], 16); err != nil {
+				t.Fatal(err)
+			}
+			return in
+		}, want: errStoryboardImageInvalid},
+		{name: "mismatched image type", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 1, 1) }, mutate: func(t *testing.T, in []string, root string) []string {
+			f, err := os.Create(in[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := jpeg.Encode(f, image.NewRGBA(image.Rect(0, 0, 160, 90)), nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return in
+		}, want: errStoryboardImageInvalid},
+		{name: "caption C1 control", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 1, 1) }, mutate: func(t *testing.T, in []string, root string) []string {
+			rewriteStoryboardDocument(t, root, func(s *storyboardDocument) { s.Beats[0].Frames[0].Caption = "caption \u009b control" })
+			return in
+		}, want: errStoryboardInput},
+		{name: "caption bidi override", makeInputs: func(t *testing.T) ([]string, string) { return storyboardFixture(t, 1, 1) }, mutate: func(t *testing.T, in []string, root string) []string {
+			rewriteStoryboardDocument(t, root, func(s *storyboardDocument) { s.Beats[0].Frames[0].Caption = "caption \u202e control" })
+			return in
+		}, want: errStoryboardInput},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in, root := tc.makeInputs(t)
@@ -220,28 +315,117 @@ func TestStoryboardClosedSchemaAndRepeatedFrameCap(t *testing.T) {
 			t.Fatalf("invalid document accepted: %v", err)
 		}
 	}
-	inputs, root := storyboardFixture(t, 1, 1)
-	storyPath := filepath.Join(root, "storyboard.json")
-	var story storyboardDocument
-	b, err := os.ReadFile(storyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(b, &story); err != nil {
-		t.Fatal(err)
-	}
-	story.Beats[0].Frames = nil
-	for i := 0; i < 65; i++ {
-		story.Beats[0].Frames = append(story.Beats[0].Frames, storyboardFrame{Media: "media/frame-00-00.png", Caption: "Repeated"})
-	}
-	b, err = json.Marshal(story)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(storyPath, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	inputs, _ := storyboardFixture(t, 2, 33)
 	if _, err := planStoryboard(context.Background(), inputs, storyboardDefaultMaxBytes); !errors.Is(err, errStoryboardFrames) {
 		t.Fatalf("repeated frame cap: %v", err)
+	}
+	tooManyPerBeat := storyboardDocument{Version: 1, Aspect: "16:9", Beats: []storyboardBeat{{Frames: make([]storyboardFrame, 65)}}}
+	for i := range tooManyPerBeat.Beats[0].Frames {
+		tooManyPerBeat.Beats[0].Frames[i] = storyboardFrame{Media: "media/f.png", Caption: "one"}
+	}
+	raw, err := json.Marshal(tooManyPerBeat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded storyboardDocument
+	if err := decodeStoryboardJSON(raw, storyboardSchema, &decoded); !errors.Is(err, errStoryboardInput) {
+		t.Fatalf("per-beat frame cap not aligned with docs: %v", err)
+	}
+}
+
+func TestStoryboardBuiltinWrapsLongCaptions(t *testing.T) {
+	caption := strings.TrimSpace(strings.Repeat("one two ten nine ", 10))
+	lines := storyboardWrapCaption(caption)
+	if len(lines) < 2 {
+		t.Fatalf("caption was not wrapped: %v", lines)
+	}
+	for _, line := range lines {
+		if n := len([]rune(line)); n == 0 || n > storyboardCaptionMaxRunes {
+			t.Fatalf("line width %d out of range: %q", n, line)
+		}
+	}
+	// Joining on a single space reproduces the caption, so no short word was
+	// split at a line break.
+	if joined := strings.Join(lines, " "); joined != caption {
+		t.Fatalf("word split across lines: %q != %q", joined, caption)
+	}
+	token := strings.Repeat("z", 150)
+	tokenLines := storyboardWrapCaption(token)
+	if len(tokenLines) < 4 {
+		t.Fatalf("long token not hard-split: %v", tokenLines)
+	}
+	for _, line := range tokenLines {
+		if n := len([]rune(line)); n == 0 || n > storyboardCaptionMaxRunes {
+			t.Fatalf("hard-split line width %d out of range", n)
+		}
+	}
+	if joined := strings.Join(tokenLines, ""); joined != token {
+		t.Fatalf("hard split lost characters: %q", joined)
+	}
+
+	inputs, root := storyboardFixture(t, 1, 1)
+	rewriteStoryboardDocument(t, root, func(s *storyboardDocument) { s.Beats[0].Frames[0].Caption = caption })
+	plan, err := planStoryboard(context.Background(), inputs, storyboardDefaultMaxBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := plan.Frames[0].Caption, strings.Join(lines, "\n"); got != want {
+		t.Fatalf("planned caption = %q, want %q", got, want)
+	}
+}
+
+func TestStoryboardSanitizesEncoderStderr(t *testing.T) {
+	inputs, _ := storyboardFixture(t, 1, 1)
+	outDir := t.TempDir()
+	deps := storyboardDeps{
+		lookFFmpeg: func() (string, error) { return "fake", nil },
+		run: func(context.Context, string, []string) ([]byte, error) {
+			return []byte("boom \u009b31m \u202e \u2028 end\n"), errors.New("exit status 1")
+		},
+	}
+	_, err := runStoryboardBuiltin(context.Background(), json.RawMessage(`{}`), inputs, outDir, deps)
+	if err == nil {
+		t.Fatal("expected the encoder failure to surface")
+	}
+	for _, bad := range []string{"\u009b", "\u202e", "\u2028"} {
+		if strings.Contains(err.Error(), bad) {
+			t.Fatalf("error retained %q: %q", bad, err.Error())
+		}
+	}
+	if !strings.Contains(err.Error(), "boom 31m") || !strings.Contains(err.Error(), "exit status 1") {
+		t.Fatalf("error lost the diagnostic: %q", err.Error())
+	}
+
+	tail := storyboardSanitizeStderr([]byte(strings.Repeat("a", storyboardMaxStderrTail) + "TAIL"))
+	if len(tail) > storyboardMaxStderrTail || !strings.HasSuffix(tail, "TAIL") {
+		t.Fatalf("stderr tail not bounded: len=%d", len(tail))
+	}
+}
+
+func TestStoryboardImageDimensionCap(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, width, height int) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, image.NewGray(image.Rect(0, 0, width, height))); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	if err := validateStoryboardImage(write("max-frame.png", 3840, 2160)); err != nil {
+		t.Fatalf("3840x2160 must be accepted: %v", err)
+	}
+	if err := validateStoryboardImage(write("over-cap.png", 4096, 2304)); !errors.Is(err, errStoryboardImageInvalid) {
+		t.Fatalf("over-cap dimensions: %v", err)
+	}
+	if err := validateStoryboardImage(write("portrait.png", 90, 160)); !errors.Is(err, errStoryboardAspect) {
+		t.Fatalf("portrait dimensions: %v", err)
 	}
 }
