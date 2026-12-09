@@ -118,12 +118,19 @@ func TestResolvePeerNames(t *testing.T) {
 		}
 	}
 
-	// A name that is one peer's mesh name and another's hostname is the mesh
-	// name's peer: mesh names are unique, hostnames are not.
+	// A name that is a stale peer's mesh name and a live peer's hostname fits
+	// both, so the one online is meant; with both online it is ambiguous.
 	f = &fakeNetmap{first: []network.PeerInfo{nodeA, nodeAStale}}
 	useFakeNetmap(t, f, time.Second)
-	if ip, _, err := resolvePeer("node-a"); err != nil || ip != "100.64.0.7" {
-		t.Errorf("a mesh name must win over another peer's hostname: %q %v", ip, err)
+	if ip, _, err := resolvePeer("node-a"); err != nil || ip != "100.64.0.5" {
+		t.Errorf("a name two peers answer to must resolve to the one online: %q %v", ip, err)
+	}
+	live := nodeAStale
+	live.Online = true
+	f = &fakeNetmap{first: []network.PeerInfo{nodeA, live}}
+	useFakeNetmap(t, f, time.Second)
+	if _, _, err := resolvePeer("node-a"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Errorf("a name two online peers answer to must be ambiguous: %v", err)
 	}
 
 	// Two peers share a hostname and neither is named that on the mesh: only
@@ -186,5 +193,24 @@ func TestSocksDialResolvesBareMeshNames(t *testing.T) {
 	want := []string{"100.64.0.5:7861", "100.64.0.5:7861", "unknown:80", "example.com:443", "100.64.0.9:22"}
 	if strings.Join(dialed, " ") != strings.Join(want, " ") {
 		t.Fatalf("socks dial targets = %v, want %v", dialed, want)
+	}
+}
+
+func TestSocksDialWaitsForPeersOnlyOnce(t *testing.T) {
+	// A mesh with no other peers: the first bare name waits out the netmap
+	// timeout, later ones read the list once and dial as given.
+	f := &fakeNetmap{ready: 1 << 30}
+	useFakeNetmap(t, f, 50*time.Millisecond)
+	dial := meshNameDialer(func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		return nil, errors.New("not dialing in a test")
+	})
+	_, _ = dial(context.Background(), "tcp", "localhost:3000")
+	before := f.calls
+	start := time.Now()
+	for i := 0; i < 5; i++ {
+		_, _ = dial(context.Background(), "tcp", "localhost:3000")
+	}
+	if f.calls-before != 5 || time.Since(start) > 40*time.Millisecond {
+		t.Fatalf("later dials waited again: %d reads in %s", f.calls-before, time.Since(start))
 	}
 }
