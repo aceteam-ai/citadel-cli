@@ -42,6 +42,19 @@ func newGatedLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, enabl
 	return a
 }
 
+// newToolchainEnsureAdapter gates TOOLCHAIN_ENSURE on the live Shell
+// permission and on delivery over this node's per-node stream.
+func newToolchainEnsureAdapter(handler jobs.JobHandler, shellEnabled func() bool) *LegacyHandlerAdapter {
+	a := newGatedLegacyHandlerAdapter(JobTypeToolchainEnsure, handler, shellEnabled)
+	a.jobGate = func(job *Job) error {
+		if job == nil || !isPerNodeStream(job.SourceQueue) {
+			return &jobs.ShellRefusal{Reason: "per_node_stream_required", Message: "TOOLCHAIN_ENSURE runs only from this node's own per-node stream"}
+		}
+		return nil
+	}
+	return a
+}
+
 // newDesktopLegacyHandlerAdapter gates a desktop handler on both the live
 // desktop permission and the node passcode (jobs.DesktopGate), the way
 // SHELL_COMMAND is gated on the shell permission and the passcode.
@@ -456,15 +469,14 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		// it would leave the backend's node-resource pull timing out on nodes
 		// without a configured workspace.
 		NewLegacyHandlerAdapter(JobTypeResourceSnapshot, &jobs.ResourceSnapshotHandler{}),
-		// Declared-session toolchain (citadel-cli#1701). Both jobs read exactly
-		// one payload field ("session") and resolve the manifest from this
-		// node's own sessions.yaml. Registered unconditionally: the handlers
-		// refuse at execute time when the declaration is absent or unsafe, and
-		// gating them would leave a controller unable to ask a node what its
-		// declared session still needs. TOOLCHAIN_ENSURE only builds the pinned
-		// flake as the worker's own user -- never an install and never root.
+		// Declared-session toolchain check (citadel-cli#1701). It reads exactly
+		// one payload field ("session") and resolves the manifest from this
+		// node's own sessions.yaml. Registered unconditionally: the handler
+		// refuses at execute time when the declaration is absent or unsafe, and
+		// gating it would leave a controller unable to ask a node what its
+		// declared session still needs. TOOLCHAIN_ENSURE is execution-class and
+		// is registered below behind the Shell gate.
 		NewLegacyHandlerAdapter(JobTypeToolchainCheck, jobs.NewToolchainCheckHandler()),
-		NewLegacyHandlerAdapter(JobTypeToolchainEnsure, jobs.NewToolchainEnsureHandler()),
 		// Node-local speech synthesis (kokoro TTS sidecar, aceteam#6104; the
 		// omnivoice backend, citadel-cli#1007). The synthesis counterpart to
 		// TRANSCRIBE_AUDIO, but registered UNCONDITIONALLY like the other
@@ -497,6 +509,14 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 	// APPLY_DEVICE_CONFIG permission changes, including immediate revocation.
 	if goos != "windows" && (opts.ShellEnabled != nil || !opts.ShellDisabled) {
 		handlers = append(handlers, newGatedLegacyHandlerAdapter(JobTypeShellCommand, shellHandler, opts.ShellEnabled))
+	}
+	// TOOLCHAIN_ENSURE runs `nix build` of a pinned flake, which fetches from
+	// the network and runs build code as the worker user. That is execution,
+	// so it follows the live Shell permission like SHELL_COMMAND (and stays out
+	// of the advertised capability set while Shell is off) and accepts only
+	// this node's own per-node stream, never a shared org pool.
+	if opts.ShellEnabled != nil || !opts.ShellDisabled {
+		handlers = append(handlers, newToolchainEnsureAdapter(jobs.NewToolchainEnsureHandler(), opts.ShellEnabled))
 	}
 	// IOS_BUILD itself rejects every job off macOS. Keep other build and
 	// read-only handlers available on all supported platforms.

@@ -143,12 +143,18 @@ func validateMode(request EnsureRequest) error {
 	if err != nil {
 		return fmt.Errorf("%w: cannot inspect the install profile", ErrRootRequired)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: the install profile is a symlink", ErrRootRequired)
-	}
 	uid, ok := fileOwner(info)
 	if !ok || int(uid) != effectiveUID() {
 		return fmt.Errorf("%w: the install profile is not owned by this user", ErrRootRequired)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		// After the first install, a nix profile is a symlink to its own
+		// generation link (<name>-<N>-link) in the same directory. Accept only
+		// that shape, owned by this user, so a re-run of the same install works;
+		// refuse every other symlink.
+		if target != clean || !userGenerationLink(clean) {
+			return fmt.Errorf("%w: the install profile is a symlink", ErrRootRequired)
+		}
 	}
 	// A profile created under a symlinked parent must still not resolve into a
 	// system profile location.
@@ -162,6 +168,39 @@ func validateMode(request EnsureRequest) error {
 		}
 	}
 	return nil
+}
+
+// userGenerationLink reports whether the symlink at profile points at a nix
+// generation link of the same profile (<name>-<N>-link) in the profile's own
+// directory, and that generation link is owned by this user.
+func userGenerationLink(profile string) bool {
+	dest, err := os.Readlink(profile)
+	if err != nil {
+		return false
+	}
+	dir := filepath.Dir(profile)
+	if !filepath.IsAbs(dest) {
+		dest = filepath.Join(dir, dest)
+	}
+	dest = filepath.Clean(dest)
+	if filepath.Dir(dest) != dir {
+		return false
+	}
+	prefix := filepath.Base(profile) + "-"
+	rest, ok := strings.CutPrefix(filepath.Base(dest), prefix)
+	if !ok {
+		return false
+	}
+	generation, ok := strings.CutSuffix(rest, "-link")
+	if !ok || generation == "" || strings.Trim(generation, "0123456789") != "" {
+		return false
+	}
+	info, err := os.Lstat(dest)
+	if err != nil {
+		return false
+	}
+	uid, ok := fileOwner(info)
+	return ok && int(uid) == effectiveUID()
 }
 
 // nearestExistingPath returns path or the closest ancestor that exists. Every

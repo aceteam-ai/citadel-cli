@@ -419,6 +419,7 @@ var allKnownJobTypes = []string{
 // refusal. Only a type absent from allKnownJobTypes receives the update hint.
 var gatedJobTypeReasons = map[string]string{
 	JobTypeShellCommand:       "shell execution requires a supported Unix platform and the node's Shell permission; enable Shell in the AceTeam control center on a supported node",
+	JobTypeToolchainEnsure:    "TOOLCHAIN_ENSURE runs a pinned flake build and requires the node's Shell permission and its own per-node stream; enable Shell in the AceTeam control center",
 	JobTypeFileRead:           "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileReadBytes:      "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileReadRangeV1:    "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",

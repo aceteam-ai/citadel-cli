@@ -142,6 +142,92 @@ func TestEnsureRefusesRootAndUnsafeProfileOwnership(t *testing.T) {
 	}
 }
 
+// TestEnsureInstallIsRepeatable: after the first install a nix profile is a
+// symlink to its own generation link. Re-running the same install must work,
+// while a symlink to anything else stays refused.
+func TestEnsureInstallIsRepeatable(t *testing.T) {
+	asWorkerUser(t, 4242)
+	lookup := func(string) (string, error) { return "/fixture/bin/nix", nil }
+	nixShaped := func(t *testing.T) (dir, profile string) {
+		t.Helper()
+		dir = t.TempDir()
+		store := filepath.Join(t.TempDir(), "store-profile")
+		if err := os.Mkdir(store, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		profile = filepath.Join(dir, "profile")
+		if err := os.Symlink(store, filepath.Join(dir, "profile-2-link")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if err := os.Symlink("profile-2-link", profile); err != nil {
+			t.Fatal(err)
+		}
+		return dir, profile
+	}
+
+	t.Run("generation link accepted", func(t *testing.T) {
+		_, profile := nixShaped(t)
+		runner := &recordingRunner{}
+		if _, err := Ensure(context.Background(), EnsureRequest{Mode: ModeInstall, Flake: pinnedFlake(), ProfileDir: profile}, runner, lookup); err != nil {
+			t.Fatalf("re-run into an existing nix profile refused: %v", err)
+		}
+		if len(runner.calls) != 1 {
+			t.Fatalf("want one install call, got %+v", runner.calls)
+		}
+	})
+
+	t.Run("generation link owned by another user", func(t *testing.T) {
+		_, profile := nixShaped(t)
+		previous := fileOwner
+		fileOwner = func(info os.FileInfo) (uint32, bool) {
+			if info.Name() == "profile-2-link" {
+				return 4243, true
+			}
+			return 4242, true
+		}
+		t.Cleanup(func() { fileOwner = previous })
+		if _, err := Ensure(context.Background(), EnsureRequest{Mode: ModeInstall, Flake: pinnedFlake(), ProfileDir: profile}, &recordingRunner{}, lookup); !errors.Is(err, ErrRootRequired) {
+			t.Fatalf("foreign generation link not refused: %v", err)
+		}
+	})
+
+	for name, dest := range map[string]string{
+		"other directory": "../elsewhere/profile-2-link",
+		"other profile":   "other-2-link",
+		"not a link name": "profile-two-link",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "elsewhere"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, link := range []string{filepath.Join(dir, "elsewhere", "profile-2-link"), filepath.Join(dir, "other-2-link"), filepath.Join(dir, "profile-two-link")} {
+				if err := os.Symlink(t.TempDir(), link); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			sub := filepath.Join(dir, "sub")
+			if err := os.Mkdir(sub, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			profile := filepath.Join(dir, "profile")
+			if name == "other directory" {
+				profile = filepath.Join(sub, "profile")
+			}
+			if err := os.Symlink(dest, profile); err != nil {
+				t.Fatal(err)
+			}
+			runner := &recordingRunner{}
+			if _, err := Ensure(context.Background(), EnsureRequest{Mode: ModeInstall, Flake: pinnedFlake(), ProfileDir: profile}, runner, lookup); !errors.Is(err, ErrRootRequired) {
+				t.Fatalf("symlink to %s not refused: %v", dest, err)
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("refusal still ran commands: %+v", runner.calls)
+			}
+		})
+	}
+}
+
 // TestEnsureHasNoElevatedInvocationPath scans the package sources for any
 // invocation that would gain privileges. The check is deliberately dumb: the
 // tokens must not appear in non-test sources at all, so a future change cannot
