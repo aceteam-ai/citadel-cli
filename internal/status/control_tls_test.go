@@ -178,3 +178,35 @@ func TestControlTLSRemainsPresentWhileAnotherListenerServes(t *testing.T) {
 	}
 	t.Fatal("first listener did not stop")
 }
+
+func TestControlListenerUsesStatusBindPolicy(t *testing.T) {
+	ca := newTestCA(t, "offline-control-bind")
+	verifier, err := NewFabricCAVerifier(writeBundle(t, ca.certPEM), []string{coordinatorSAN})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := ca.issueLeaf(t, "control")
+	for _, tc := range []struct {
+		name string
+		lan  bool
+		want string
+	}{
+		{"default loopback", false, "127.0.0.1:-1"},
+		{"explicit LAN", true, ":-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// An invalid primary port records the exact production bind address
+			// without opening any host socket. Existing extra-listener tests above
+			// verify that the same server still serves synthetic mTLS handshakes.
+			s := NewServer(ServerConfig{Port: 8123, ControlPort: -1, BindLAN: tc.lan, CAVerifier: verifier, ControlServerCert: &cert}, nil)
+			s.startControlServer()
+			t.Cleanup(func() { _ = s.controlHTTPServer.Close() })
+			if got := s.controlHTTPServer.Addr; got != tc.want {
+				t.Fatalf("control bind %q, want %q", got, tc.want)
+			}
+			if s.ControlTLS() != nil {
+				t.Fatal("an unbound control listener reported serving evidence")
+			}
+		})
+	}
+}

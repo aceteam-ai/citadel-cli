@@ -10,12 +10,14 @@ the release flow produces it, how the updater checks it, and how keys rotate.
 Every published release contains these assets before it becomes immutable:
 
 - the platform archives (`citadel_<tag>_<os>_<arch>.tar.gz` / `.zip`);
-- `checksums.txt`: `sha256sum` output, one `<64 hex>  <archive name>` line per
-  archive;
+- the optional Windows setup executables for both supported architectures;
+- `checksums.txt`: `sha256sum` output, one `<64 hex>  <asset name>` line per
+  archive and setup executable;
 - `checksums.txt.sig`: a detached signature over the **exact bytes** of
   `checksums.txt`.
 
-In the primary flow, CI creates the unsigned draft with archives and checksums;
+In the primary flow, CI creates the unsigned draft with archives, setup
+executables and checksums;
 the operator attaches the signature before publication. The emergency legacy
 flow supplies all three asset kinds in its single release-create operation.
 
@@ -43,7 +45,7 @@ OpenSSL 3 by extracting `sig` (base64-decoded) into a file and running
 ## Binding to the release tag
 
 The signature alone does not say which release a `checksums.txt` belongs to.
-`releasesig.ParseChecksums` therefore requires every entry to name an archive
+`releasesig.ParseChecksums` therefore requires every entry to name an asset
 of exactly the tag being installed (`citadel_<tag>_...`), and the updater
 looks up this platform's archive by exact filename. A validly signed
 `checksums.txt` from one release cannot be presented for another: its entries
@@ -60,13 +62,16 @@ No release key is stored in GitHub or given to the CI workflow.
    at fresh origin/main, a real increasing version change in that exact commit,
    exactly one same-repository merged PR for it, and green exact-commit checks.
    The initial VERSION baseline and ordinary no-bump main merges draft nothing.
-2. CI builds all six archives, including the Windows launcher, and writes
+2. CI builds all six archives, including the Windows launcher, plus two optional
+   Windows setup executables. It includes every asset in
    `checksums.txt`. Go uses GOMAXPROCS=4 and package parallelism 4, with a hard
    four-CPU container cap. It deliberately does not use `-trimpath`: Go would
    omit the linker flags required by the updater's non-executing version parser.
    CI verifies archive consistency and each CLI's recorded main package, exact
-   version stamp and OS/architecture using that same parser, rechecks fresh main
-   and the gates, and creates an unsigned **draft** release whose tag name is
+   version stamp and OS/architecture using that same parser. Each setup
+   executable is bound to the successful CI build by its digest in the CI
+   receipt; the release verifier does not unpack its embedded binary. CI
+   rechecks fresh main and the gates, and creates an unsigned **draft** release whose tag name is
    the version and whose `target_commitish` is the exact source commit. CI
    pushes no tag (see "Where tags are created"). It never signs, publishes or
    updates Homebrew.
@@ -75,23 +80,60 @@ No release key is stored in GitHub or given to the CI workflow.
    a copy, but the signer requires equality with the successful workflow log.
    This prevents replacement of both the archives and unsigned manifest from
    being mistaken for the original CI output. Missing/deleted logs fail closed.
-4. On the operator's offline-key release host, with a clean current main
-   checkout and authenticated GitHub CLI, run:
+4. Complete the separate Apple-only Stage A and the Windows stage described
+   below. On the operator's offline-key release machine, with a clean
+   current-main checkout and authenticated GitHub CLI, use the receipt digests
+   received directly from those stage operators:
 
    ```bash
+   export CITADEL_APPLE_STAGE_A_SHA256='paste-stage-a-sha256-here'
+   export CITADEL_WINDOWS_STAGE_SHA256='paste-windows-stage-sha256-here'
    scripts/release.sh --sign-draft vX.Y.Z
    ```
 
    The command checks workflow/source/PR provenance, that the draft targets
    exactly the receipt commit, that the tag does not exist yet, and all
    exact-source gates, downloads assets by immutable ID with byte/time
-   limits, compares the manifest to the CI log digest, and verifies every
+   limits, verifies the pinned Stage A receipt against the CI log digest, and verifies every
    archive against the updater's tag-bound parser. Only then does it load the
    local key and sign. It self-verifies the signature, re-reads the draft to
-   reject changes, uploads the signature, checks the upload, publishes by the
-   original release ID, re-reads the created tag and requires it to point at
-   exactly the receipt commit, and updates the Homebrew tap from verified
-   checksums.
+   reject changes, replaces the manifest and uploads the signature, checks the
+   upload, and leaves a signed draft. After inspecting the draft, run
+   `scripts/release.sh --publish-draft vX.Y.Z` with both receipt digests still
+   set. Publication re-verifies the existing signature and source, publishes by
+   the original release ID, checks the created tag and updates the package tap.
+
+The draft follows two separate-machine stages before explicit publication.
+On macOS, run `scripts/notarize-draft.sh vX.Y.Z --apple-only` to verify the
+unsigned CI receipt, transform only the two Darwin archives and upload a
+Stage A receipt. That machine never needs the offline Ed25519 key. Transfer the
+printed receipt digest through a trusted operator channel, then set
+`CITADEL_APPLE_STAGE_A_SHA256` to that digest on the separate release machine
+and run `scripts/release.sh --sign-draft vX.Y.Z`. Stage B verifies the pinned
+receipt and all assets, regenerates and signs the checksum manifest, verifies
+the result and leaves a draft. After inspection, the separate
+`scripts/release.sh --publish-draft vX.Y.Z` verifies and publishes it.
+See [macOS maintainer notarization](macos-notarization.md) for
+keychain setup, Gatekeeper behavior and partial-draft recovery.
+
+A Windows stage runs between the Apple stage and manifest signing (the two
+platform stages may run in either order): `scripts/sign-windows-draft.sh vX.Y.Z
+--windows-only` Authenticode-signs every Windows executable in the draft and
+uploads a Windows receipt. Manifest signing then also requires
+`CITADEL_WINDOWS_STAGE_SHA256`, the digest that stage printed, and refuses a
+draft whose Windows receipt is missing or does not match the Windows assets.
+The full order is CI draft, Apple stage, Windows stage, `--sign-draft`,
+`--publish-draft`. See [Windows code signing](windows-code-signing.md).
+
+### Engine image smoke step
+
+Before the `VERSION` bump PR merges, the release operator runs
+`scripts/smoke-llamacpp-image.sh --model <small.gguf>` (and once more with
+`--variant cpu`) against the llama.cpp image pinned in the embedded compose
+files, using a small local GGUF. It does not run in CI because it needs a model
+file and a container runtime. A failure blocks the release until the pin is
+fixed or bumped. The pin, its tests and the bump procedure are in
+[llama.cpp engine image pin](llamacpp-image-pin.md).
 
 ### Where tags are created
 
@@ -101,7 +143,7 @@ repository role bypass it. The drafting workflow runs as github-actions[bot],
 so it cannot push a tag. The ruleset stays strict, so CI creates only the
 draft: GitHub allows a draft release for a tag that does not exist yet and
 creates the lightweight tag at `target_commitish` on publication. The admin's
-`--sign-draft` publication is therefore the single place a release tag is
+`--publish-draft` operation is therefore the single place a release tag is
 created. Before publishing, sign mode requires the draft target to equal the
 receipt commit, that commit to be an ancestor of fresh origin/main, and no
 remote tag of that name to exist, checked again immediately before the publish
@@ -160,13 +202,15 @@ owner-controlled backup.
   CI receipt, incomplete assets, changed bytes or an unverifiable signature.
   Do not replace a failed archive or manifest by hand: fix source and rebuild
   through a reviewed bump instead.
-- If publication succeeded but Homebrew failed, rerun the local command. It
+- If publication succeeded but Homebrew failed, rerun `--publish-draft`. It
   accepts an already-published signed release only after the same provenance,
   manifest and signature checks, then finishes the tap without signing,
   uploading or publishing again. A signature uploaded before a failed publish
   is likewise verified and reused, never replaced.
-- Download limits are 512 MiB per archive and 64 KiB per checksum/signature
-  asset, with a 300-second per-asset timeout. There is no extraction step.
+- Download limits are 512 MiB per archive and 64 KiB per checksum/signature or
+  Stage A receipt asset, with a 300-second per-asset timeout. Stage B streams
+  only the bounded fixed Darwin binary member for receipt verification; Stage A
+  extracts that member into a private temporary directory, never archive paths.
 - The final re-read is not a transaction against a compromised GitHub writer.
   Publication uses the original release ID, and nodes still refuse any archive
   or manifest that no longer matches the trusted signature. Compromise of CI,
@@ -318,6 +362,16 @@ the overlap long enough for the fleet's update cadence. If a key is
 compromised, remove it in a release signed by the other key as soon as one is
 trusted fleet-wide.
 
+The bootstrap installers pin the same public key separately. Update
+`scripts/install.sh`, root `install.sh`, `packer/scripts/04-citadel.sh`,
+`install.ps1`, and `scripts/citadel.ps1` before a new
+signer is used; their key-set synchronization test fails if `trustedKeys`
+changes without an installer update. The macOS bootstrap additionally pins
+the public Developer ID team and requires an accepted notarization check.
+It requires OpenSSL with Ed25519 support to authenticate the manifest;
+`openssl@3` supplies this on macOS. The tap update helper checks the same
+signed manifest with the compiled verifier before changing formula hashes.
+
 ## Threat model
 
 This protects against an attacker who can change release assets, release
@@ -330,6 +384,11 @@ It does not protect against compromise of a trusted signing key, of the
 machine that runs the release flow, or of the source tree before a release is
 built. Downgrade refusal is a separate check in the install transaction
 (`update.ApplyRelease`), which refuses a release older than the installed one
-on every path. Installers that fetch the first binary outside the updater (the
-shell and PowerShell installers, the Homebrew tap) are outside this verifier
-and still check only the unsigned checksums.
+on every path. The CLI shell installers on Linux and macOS, the root-run node
+installer, the Packer provisioner and both PowerShell entry points authenticate
+the checksum manifest with the compiled release key before trusting an archive
+hash. The macOS CLI installer also verifies the extracted binary's code
+signature, notarization status, pinned Developer ID team and CLI identifier.
+If Ed25519 verification is unavailable, installation stops before downloading
+the archive. The Homebrew tap formula pins hashes per version, and its update
+helper authenticates the signed manifest before changing those pins.

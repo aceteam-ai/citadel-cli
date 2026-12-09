@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -47,6 +48,10 @@ func (w *RedisStreamWriter) WriteStart(message string) error {
 // WriteChunk sends an incremental output chunk (e.g., LLM token).
 func (w *RedisStreamWriter) WriteChunk(content string, index int) error {
 	return w.client.PublishChunk(w.ctx, w.jobID, w.rayID, content, index)
+}
+
+func (w *RedisStreamWriter) WriteMetadata(data map[string]any) error {
+	return w.client.PublishStreamEvent(w.ctx, w.jobID, w.rayID, "metadata", data)
 }
 
 // WriteReasoningChunk keeps reasoning out of the answer-content stream.
@@ -158,6 +163,10 @@ func (w *APIStreamWriter) WriteStart(message string) error {
 // WriteChunk sends an incremental output chunk (e.g., LLM token).
 func (w *APIStreamWriter) WriteChunk(content string, index int) error {
 	return w.client.PublishChunk(w.ctx, w.jobID, w.rayID, content, index)
+}
+
+func (w *APIStreamWriter) WriteMetadata(data map[string]any) error {
+	return w.client.PublishStreamEvent(w.ctx, w.jobID, w.rayID, "metadata", data)
 }
 
 // WriteReasoningChunk keeps reasoning out of the answer-content stream.
@@ -272,6 +281,16 @@ func (w *clockStreamWriter) WriteReasoningChunk(content string, index int) error
 		return writer.WriteReasoningChunk(content, index)
 	}
 	return nil
+}
+
+// Preserve speech provenance through the runner wrapper. Unlike optional
+// reasoning chunks, missing metadata support must fail closed before audio.
+func (w *clockStreamWriter) WriteMetadata(data map[string]any) error {
+	writer, ok := w.StreamWriter.(StreamMetadataWriter)
+	if !ok {
+		return errors.New("speech stream metadata channel unavailable")
+	}
+	return writer.WriteMetadata(data)
 }
 
 func observeStream(writer StreamWriter, clock *deliveryClock) StreamWriter {

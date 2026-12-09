@@ -69,7 +69,7 @@ func TestSplitComposePortFields(t *testing.T) {
 		{"${CITADEL_DIFFUSERS_HOST_PORT:?msg}:7860", []string{"${CITADEL_DIFFUSERS_HOST_PORT:?msg}", "7860"}},
 		{"127.0.0.1:${CITADEL_TTS_HOST_PORT}:8080", []string{"127.0.0.1", "${CITADEL_TTS_HOST_PORT}", "8080"}},
 		{"${CITADEL_VLLM_BIND:-127.0.0.1}:${CITADEL_VLLM_HOST_PORT}:8000", []string{"${CITADEL_VLLM_BIND:-127.0.0.1}", "${CITADEL_VLLM_HOST_PORT}", "8000"}},
-		{"${CITADEL_OLLAMA_BIND:-0.0.0.0}:11434:11434", []string{"${CITADEL_OLLAMA_BIND:-0.0.0.0}", "11434", "11434"}},
+		{"${CITADEL_OLLAMA_BIND:-127.0.0.1}:11434:11434", []string{"${CITADEL_OLLAMA_BIND:-127.0.0.1}", "11434", "11434"}},
 		{"8000", []string{"8000"}},
 	}
 	for _, tt := range tests {
@@ -96,7 +96,7 @@ func TestComposePortHostToken(t *testing.T) {
 		{"${CITADEL_DIFFUSERS_HOST_PORT:?msg}:7860", "${CITADEL_DIFFUSERS_HOST_PORT:?msg}"},
 		{"127.0.0.1:${CITADEL_TTS_HOST_PORT}:8080", "${CITADEL_TTS_HOST_PORT}"},
 		{"${CITADEL_VLLM_BIND:-127.0.0.1}:${CITADEL_VLLM_HOST_PORT}:8000", "${CITADEL_VLLM_HOST_PORT}"},
-		{"${CITADEL_OLLAMA_BIND:-0.0.0.0}:11434:11434", "11434"},
+		{"${CITADEL_OLLAMA_BIND:-127.0.0.1}:11434:11434", "11434"},
 		{"8000", ""},
 	}
 	for _, tt := range tests {
@@ -119,9 +119,9 @@ func TestResolvePortSpecBind(t *testing.T) {
 		{"no ip is wildcard", "11434:11434", nil, "", true},
 		{"container only", "8000", nil, "", false},
 		{"bind default loopback", "${CITADEL_VLLM_BIND:-127.0.0.1}:${CITADEL_VLLM_HOST_PORT}:8000", nil, "127.0.0.1", true},
-		{"bind default all", "${CITADEL_OLLAMA_BIND:-0.0.0.0}:11434:11434", nil, "0.0.0.0", true},
+		{"ollama bind default loopback", "${CITADEL_OLLAMA_BIND:-127.0.0.1}:11434:11434", nil, "127.0.0.1", true},
 		{"bind env overrides to all", "${CITADEL_VLLM_BIND:-127.0.0.1}:${CITADEL_VLLM_HOST_PORT}:8000", map[string]string{EnvVLLMBind: "0.0.0.0"}, "0.0.0.0", true},
-		{"bind env overrides to loopback", "${CITADEL_OLLAMA_BIND:-0.0.0.0}:11434:11434", map[string]string{EnvOllamaBind: "127.0.0.1"}, "127.0.0.1", true},
+		{"bind env overrides to all", "${CITADEL_OLLAMA_BIND:-127.0.0.1}:11434:11434", map[string]string{EnvOllamaBind: "0.0.0.0"}, "0.0.0.0", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -135,23 +135,23 @@ func TestResolvePortSpecBind(t *testing.T) {
 
 func TestComposePublishesLoopbackOnly(t *testing.T) {
 	const loopbackForm = "services:\n  vllm:\n    ports:\n      - \"${CITADEL_VLLM_BIND:-127.0.0.1}:${CITADEL_VLLM_HOST_PORT}:8000\"\n"
-	const ollamaForm = "services:\n  ollama:\n    ports:\n      - \"${CITADEL_OLLAMA_BIND:-0.0.0.0}:11434:11434\"\n"
+	const ollamaForm = "services:\n  ollama:\n    ports:\n      - \"${CITADEL_OLLAMA_BIND:-127.0.0.1}:11434:11434\"\n"
 	const noPublish = "services:\n  x:\n    ports:\n      - \"8000\"\n"
 
-	// Default env: the 5-engine form is loopback-only, ollama is not.
+	// Default env: both forms are loopback-only.
 	if lb, has := ComposePublishesLoopbackOnly(loopbackForm, nil); !lb || !has {
 		t.Errorf("loopback form default: got (lb=%v,has=%v), want (true,true)", lb, has)
 	}
-	if lb, has := ComposePublishesLoopbackOnly(ollamaForm, nil); lb || !has {
-		t.Errorf("ollama form default: got (lb=%v,has=%v), want (false,true)", lb, has)
+	if lb, has := ComposePublishesLoopbackOnly(ollamaForm, nil); !lb || !has {
+		t.Errorf("ollama form default: got (lb=%v,has=%v), want (true,true)", lb, has)
 	}
 	// bind:all env flips the 5-engine form to non-loopback (the drift loop guard).
 	if lb, has := ComposePublishesLoopbackOnly(loopbackForm, map[string]string{EnvVLLMBind: "0.0.0.0"}); lb || !has {
 		t.Errorf("loopback form with bind=all env: got (lb=%v,has=%v), want (false,true)", lb, has)
 	}
-	// bind:loopback env tightens ollama to loopback.
-	if lb, has := ComposePublishesLoopbackOnly(ollamaForm, map[string]string{EnvOllamaBind: "127.0.0.1"}); !lb || !has {
-		t.Errorf("ollama form with bind=loopback env: got (lb=%v,has=%v), want (true,true)", lb, has)
+	// bind:all env widens ollama explicitly.
+	if lb, has := ComposePublishesLoopbackOnly(ollamaForm, map[string]string{EnvOllamaBind: "0.0.0.0"}); lb || !has {
+		t.Errorf("ollama form with bind=all env: got (lb=%v,has=%v), want (false,true)", lb, has)
 	}
 	// No host publish: not loopback-only, no publish.
 	if lb, has := ComposePublishesLoopbackOnly(noPublish, nil); lb || has {

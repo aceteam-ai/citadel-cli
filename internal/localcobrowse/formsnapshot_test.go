@@ -379,8 +379,7 @@ func TestFormSnapshotBindsEverythingSubmitted(t *testing.T) {
 		}
 	})
 
-	// Genuine secret tokens, with section and shipping/billing modifiers and any
-	// case, are sensitive: their entry is not bound.
+	// Password and one-time-code autocomplete values retain main's exclusion.
 	for _, ac := range []string{"current-password", "new-password", "one-time-code", "section-a shipping current-password", "billing new-password", "section-x ONE-TIME-CODE", "new-password webauthn", "section-x one-time-code", "section-x shipping current-password", "  CURRENT-PASSWORD  "} {
 		t.Run("sensitive token "+ac, func(t *testing.T) {
 			mk := func(v string) *fakeForm {
@@ -395,6 +394,22 @@ func TestFormSnapshotBindsEverythingSubmitted(t *testing.T) {
 		})
 	}
 
+	// Capture masking hides card fields, but a page-side edit to one must
+	// change the approval digest. The value is hashed inside the page.
+	for _, ac := range []string{"cc-number", "billing cc-exp", "section-a shipping cc-csc"} {
+		t.Run("card token stays bound "+ac, func(t *testing.T) {
+			mk := func(v string) *fakeForm {
+				e := fel("INPUT", "text", "card", v)
+				e.Attrs = map[string]string{"autocomplete": ac}
+				return form(nil, ent("card", v), e, send)
+			}
+			r := runInspect(t, scenario{Form: mk("one"), T: 1}, scenario{Form: mk("two"), T: 1})
+			if r[0].Bad != "" || r[1].Bad != "" || r[0].Digest == "" || r[0].Digest == r[1].Digest {
+				t.Fatalf("%q must remain bound: %+v %+v", ac, r[0], r[1])
+			}
+		})
+	}
+
 	t.Run("type=password stays sensitive whatever its autocomplete", func(t *testing.T) {
 		mk := func(v string) *fakeForm {
 			e := fel("INPUT", "password", "pw", v)
@@ -404,6 +419,24 @@ func TestFormSnapshotBindsEverythingSubmitted(t *testing.T) {
 		r := runInspect(t, scenario{Form: mk("one"), T: 1}, scenario{Form: mk("two"), T: 1})
 		if r[0].Bad != "" || r[0].Digest == "" || r[0].Digest != r[1].Digest {
 			t.Fatalf("%+v %+v", r[0], r[1])
+		}
+	})
+
+	t.Run("masked OTP and PIN names remain bound with ordinary codes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+		}{
+			{"otp"}, {"totp"}, {"mfa"}, {"2fa"}, {"verification-code"}, {"auth-code"}, {"pin"},
+			{"postal_code"}, {"promo_code"}, {"pin_code"},
+		} {
+			mk := func(v string) *fakeForm {
+				e := fel("INPUT", "text", tc.name, v)
+				return form(nil, ent(tc.name, v), e, send)
+			}
+			r := runInspect(t, scenario{Form: mk("one"), T: 1}, scenario{Form: mk("two"), T: 1})
+			if r[0].Bad != "" || r[1].Bad != "" || r[0].Digest == "" || r[0].Digest == r[1].Digest {
+				t.Fatalf("%s must remain bound: %+v %+v", tc.name, r[0], r[1])
+			}
 		}
 	})
 

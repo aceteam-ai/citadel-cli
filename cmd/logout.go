@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodesession"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 var (
@@ -57,11 +59,17 @@ func runLogout(cmd *cobra.Command, args []string) {
 		if logoutKeepRegistration {
 			action = "Disconnect from the AceTeam Network?"
 		}
-		fmt.Printf("%s (y/N) ", action)
-		var response string
-		fmt.Scanln(&response)
-		response = strings.TrimSpace(strings.ToLower(response))
-		if response != "y" && response != "yes" {
+		input := cmd.InOrStdin()
+		isTerminal := false
+		if file, ok := input.(*os.File); ok {
+			isTerminal = term.IsTerminal(int(file.Fd()))
+		}
+		confirmed, err := confirmLogout(input, isTerminal, action)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		if !confirmed {
 			fmt.Println("Aborted.")
 			return
 		}
@@ -190,6 +198,66 @@ func requireBackendDeregistration(ctx context.Context, nodeName, apiKey string, 
 
 const maxStdinAPIKeyBytes = 4096
 
+const logoutPromptTimeout = 500 * time.Millisecond
+
+// confirmLogout reads only one line, so a following --api-key-stdin value stays
+// available. A pipe with no prompt input must not hold a remote shell open.
+func confirmLogout(input io.Reader, isTerminal bool, action string) (bool, error) {
+	if isTerminal {
+		fmt.Printf("%s (y/N) ", action)
+		return readLogoutAnswer(input)
+	}
+	// Standard input on some platforms is a blocking pipe that cannot use
+	// SetReadDeadline. The caller exits the process on refusal, so a reader
+	// still blocked after the timeout cannot consume any subsequent input.
+	type result struct {
+		confirmed bool
+		err       error
+	}
+	answer := make(chan result, 1)
+	go func() {
+		confirmed, err := readLogoutAnswer(input)
+		answer <- result{confirmed: confirmed, err: err}
+	}()
+	timer := time.NewTimer(logoutPromptTimeout)
+	defer timer.Stop()
+	select {
+	case got := <-answer:
+		if got.err != nil {
+			return false, fmt.Errorf("refusing to prompt: rerun with --yes")
+		}
+		return got.confirmed, nil
+	case <-timer.C:
+		return false, fmt.Errorf("refusing to prompt: rerun with --yes")
+	}
+}
+
+func readLogoutAnswer(input io.Reader) (bool, error) {
+	var line [32]byte
+	for i := 0; i < len(line); i++ {
+		var one [1]byte
+		n, err := input.Read(one[:])
+		if n > 0 {
+			if one[0] == '\n' {
+				return logoutAnswer(line[:i]), nil
+			}
+			line[i] = one[0]
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && i+n > 0 {
+				return logoutAnswer(line[:i+n]), nil
+			}
+			return false, err
+		}
+	}
+	return false, fmt.Errorf("confirmation input is too long")
+}
+
+func logoutAnswer(line []byte) bool {
+	response := strings.ToLower(strings.TrimSpace(string(line)))
+	return response == "y" || response == "yes"
+}
+
 func readLogoutAPIKeyStdin(r io.Reader, isTerminal bool) (string, error) {
 	if isTerminal {
 		return "", fmt.Errorf("--api-key-stdin requires piped or redirected input; refusing to read a secret from a terminal")
@@ -228,6 +296,7 @@ func init() {
 	logoutCmd.Flags().BoolVar(&logoutKeepRegistration, "keep-registration", false,
 		"Only disconnect locally, keep node registered in Headscale (for temporary disconnects)")
 	logoutCmd.Flags().BoolVarP(&logoutForce, "force", "f", false, "Skip confirmation prompt.")
+	logoutCmd.Flags().BoolVarP(&logoutForce, "yes", "y", false, "Confirm logout without prompting (for remote or scripted use)")
 	logoutCmd.Flags().BoolVar(&logoutAPIKeyStdin, "api-key-stdin", false, "Read the backend API key from stdin (keeps it out of argv)")
 	logoutCmd.Flags().BoolVar(&logoutRequireDeregister, "require-deregister", false, "Fail unless backend deregistration is confirmed")
 }

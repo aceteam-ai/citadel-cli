@@ -633,3 +633,47 @@ func TestStaleStoreTempSweptFreshKept(t *testing.T) {
 		t.Fatal("fresh temp store removed")
 	}
 }
+
+// The publish dir must live under the protected temp prefix. Changing it back
+// to a bare ".botstore-*" would silently reopen the pre-rename exposure, so
+// this pins the name through the mkdirTemp seam.
+func TestPublishBuildsUnderProtectedTempPrefix(t *testing.T) {
+	dir := t.TempDir()
+	orig := mkdirTemp
+	var got string
+	mkdirTemp = func(parent, pattern string) (string, error) {
+		p, err := orig(parent, pattern)
+		if err == nil {
+			got = p
+		}
+		return p, err
+	}
+	t.Cleanup(func() { mkdirTemp = orig })
+	if err := publishNewStore(Dir(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if got == "" {
+		t.Fatal("mkdirTemp seam was not called")
+	}
+	if !IsStoreName(filepath.Base(got)) {
+		t.Fatalf("publish temp %q is not protected by IsStoreName", filepath.Base(got))
+	}
+}
+
+// The sweep must only remove temp-prefixed directories. A regular file with
+// the prefix is not a leftover store and must be left alone.
+func TestStoreTempSweepLeavesNonDirectories(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, TempPrefix+"file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(file, old, old); err != nil {
+		t.Fatal(err)
+	}
+	removeStaleStoreTemps(dir)
+	if _, err := os.Lstat(file); err != nil {
+		t.Fatal("sweep removed a non-directory temp entry")
+	}
+}

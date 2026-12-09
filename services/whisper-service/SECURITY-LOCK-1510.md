@@ -90,3 +90,19 @@ fixing this advisory, pin the compatible fixed artifact and remove this one
 exception in the same reviewed change. Relaxing `<82` alone is insufficient if
 the selected version is still affected. Track that follow-up under #1510; full
 resolver and installed/native/model acceptance remain separate gates.
+
+## Filelock audit refresh
+
+The current dependency audit on #2168 reports 30 advisories against the locked
+filelock 4.2.1. The [filelock 4.3.0 publisher metadata](https://pypi.org/pypi/filelock/4.3.0/json)
+lists no vulnerabilities for that release and supplies two non-yanked artifacts:
+the source archive with SHA-256 `143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1`
+and the universal wheel with SHA-256 `f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979`.
+Both require Python >=3.11, which admits the image's Python 3.12. The locked
+huggingface-hub 1.33.0 and pyannote-pipeline 4.0.0 lower bounds remain below
+4.3.0, and the preserved CPU Torch wheel has no filelock upper bound.
+
+This targeted change updates only the direct input and the hash-locked filelock
+entry. The Whisper CI contract and dependency audit at the new head remain the
+verification gate. An image rebuild and digest update follow the normal release
+process after merge; this source edit does not alter a published image.

@@ -2,7 +2,16 @@
 
 services:
   llamacpp:
-    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    # Pinned by digest (citadel-cli#2202). `docker compose up` pulls only a
+    # missing image, so the floating `:server-cuda` tag left a node on whatever
+    # build it first pulled, which cannot load a model family released after
+    # that. The tag stays for readability; the digest is what is pulled. It is
+    # the multi-arch index (linux/amd64 and linux/arm64) for build b13004
+    # (llama.cpp a105b1924, published 2026-12-05), which contains the Qwen4
+    # architecture (merged upstream 2026-12-03). Bump procedure and the release
+    # smoke step: docs/llamacpp-image-pin.md. services/image_refs_test.go
+    # (TestThirdPartyEngineImagesArePinnedByDigest) fails on a floating tag.
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda-b13004@sha256:17fc3f82732424c3c12f015838fdfa1ddf3b61340e11c15872a8685364362df8
     container_name: citadel-llamacpp
     # Host port is owned by citadel (services/ports.go), supplied via
     # CITADEL_LLAMACPP_HOST_PORT. Loopback-only publish (127.0.0.1),
@@ -34,7 +43,12 @@ services:
     ports:
       - "${CITADEL_LLAMACPP_BIND:-127.0.0.1}:${CITADEL_LLAMACPP_HOST_PORT}:8080"
     volumes:
-      - ~/citadel-cache/llamacpp:/models
+      # aceteam-ai/citadel-cli#2203: the host directory is the manifest's
+      # model_store (services.ModelStoreComposeEnv injects both variables at
+      # every `up`, explicitly empty when unset, so the default below renders
+      # the same mount as before; the second adds `:ro` for a store Citadel
+      # does not own).
+      - "${CITADEL_LLAMACPP_MODEL_STORE:-~/citadel-cache/llamacpp}:/models${CITADEL_LLAMACPP_MODEL_STORE_MODE:+:ro}"
     # LLAMACPP_MODEL (citadel-cli#685 §1a) optionally points the server at a
     # specific GGUF under /models (the cache mount above), mirroring bonsai's
     # BONSAI_MODEL / vllm's VLLM_MODEL. Unlike those, llamacpp is a
@@ -58,10 +72,17 @@ services:
     # is unambiguous under any compose interpolation implementation:
     #   unset  -> "" "" ""                       -> (no --model flag)
     #   set=x  -> "--model" "/models/" "x"        -> --model /models/x
+    # Manifest `extra_args:` (citadel-cli#2200) arrive as ONE validated,
+    # space-joined env var, appended LAST so a flag the operator passes wins
+    # over the fixed ones above. services.ExtraArgsComposeEnv owns the
+    # allowlist and injects the variable (explicitly empty when the manifest
+    # sets none) at every `docker compose up` site, so an ambient shell value
+    # can never carry unvalidated flags. Unset, the command is unchanged.
     command: >-
       --host 0.0.0.0
       --port 8080
       ${LLAMACPP_MODEL:+--model} ${LLAMACPP_MODEL:+/models/}${LLAMACPP_MODEL}
+      ${CITADEL_LLAMACPP_EXTRA_ARGS:-}
     deploy:
       resources:
         reservations:

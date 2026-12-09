@@ -32,6 +32,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
 	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/laneop"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
@@ -41,6 +42,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/power"
 	"github.com/aceteam-ai/citadel-cli/internal/provision"
+	"github.com/aceteam-ai/citadel-cli/internal/provisionedservice"
 	"github.com/aceteam-ai/citadel-cli/internal/pulse"
 	"github.com/aceteam-ai/citadel-cli/internal/rag"
 	"github.com/aceteam-ai/citadel-cli/internal/reconcile"
@@ -75,10 +77,11 @@ var (
 	workMaxRetries int
 
 	// Status server flags
-	workStatusPort int
-	workBaseURL    string
-	workAPIKey     string
-	workNodeName   string
+	workStatusPort    int
+	workStatusBindLAN bool
+	workBaseURL       string
+	workAPIKey        string
+	workNodeName      string
 
 	// SSH key sync flags
 	workSSHSync     bool
@@ -366,6 +369,21 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 const workSessionMode = nodesession.Worker
 
 func runWork(cmd *cobra.Command, args []string) {
+	ownServerCommand = "work"
+	// #2067: publish the --workspace flag into the process environment before
+	// anything else can read it. The status collector's compose workspace
+	// injection and the llamacpp model-swap restart read CITADEL_WORKSPACE
+	// from the env, never this flag; without the export a node started with
+	// --workspace would pass a different (and possibly relative) workspace to
+	// those compose paths.
+	exportWorkspaceEnv()
+	if storageProfileActive() {
+		if err := runStorageWork(cmd); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// The hpc profile (aceteam#12715) has its own entry point built from a
 	// positive list of parts; nothing below this line runs under it.
 	if hpcProfileActive() {
@@ -393,6 +411,12 @@ func runWork(cmd *cobra.Command, args []string) {
 		fmt.Fprintln(os.Stderr, "  IS supported by 'citadel module stop|start|restart', 'citadel run', and 'citadel stop'.")
 		os.Exit(1)
 	}
+	// Per-user Windows worker (citadel-cli#1867 C3): the launcher and the
+	// supervisor exit here, before any node state is touched or the worker lock
+	// is taken; the supervised worker continues as a normal worker.
+	if handleBackgroundModes() {
+		return
+	}
 	// `citadel work` ALWAYS runs as a worker regardless of the persisted session
 	// mode: it never reads or initializes session.yaml here, and never branches
 	// to runPresence. Presence is only the bare-`citadel` dispatch default
@@ -409,9 +433,10 @@ func runWork(cmd *cobra.Command, args []string) {
 	// ensureOllamaModel's #543 native-ollama pull) and well before the job
 	// dispatch loop (MODEL_CACHE_PULL/MODEL_CACHE_EVICT). See
 	// jobs.InitCacheIndexStore's doc comment for why this is an explicit call
-	// rather than an implicit lazy-open default -- only `citadel work` makes
-	// this call, so every other CLI entry point and every test binary sees a
-	// nil store and skips index writes safely.
+	// rather than an implicit lazy-open default -- this store lives for the whole
+	// process, while the control-center worker opens its own after taking the
+	// worker lock (aceteam-ai/citadel-cli#2229); every other CLI entry point and
+	// every test binary sees a nil store and skips index writes safely.
 	jobs.InitCacheIndexStore(filepath.Join(network.GetNodeConfigDir(), cacheindex.FileName), Log)
 
 	// Single-instance guard (issues #443 / #435). Refuse to start a second worker
@@ -440,6 +465,14 @@ func runWork(cmd *cobra.Command, args []string) {
 		lock, lockErr := worklock.Acquire(network.GetStateDir(), Version, Log)
 		if lockErr != nil {
 			var running *worklock.ErrAlreadyRunning
+			if errors.As(lockErr, &running) && workSupervisorPID > 0 {
+				// Under the per-user supervisor (citadel-cli#1867), another worker
+				// already serving this node is the intended outcome, so exit 0 and
+				// let the supervisor stop, whatever the holder probe says (on
+				// Windows it cannot always read the holder, #1875).
+				fmt.Fprintf(os.Stderr, "Another citadel worker already serves this node (lock %s, PID %d); the background supervisor will stop.\n", running.Path, running.PID)
+				os.Exit(0)
+			}
 			if errors.As(lockErr, &running) {
 				// An ErrAlreadyRunning means the OS advisory lock is CONTENDED — a
 				// live process genuinely holds it (the kernel frees flock on death).
@@ -657,9 +690,11 @@ func runWork(cmd *cobra.Command, args []string) {
 		// Skip service startup entirely.
 	case workWaitServices:
 		recordStartedServices(startManagedServices(ctx))
+		reconcileInstalledWebUI(ctx)
 	default:
 		go func() {
 			recordStartedServices(startManagedServices(ctx))
+			reconcileInstalledWebUI(ctx)
 		}()
 	}
 
@@ -890,6 +925,16 @@ func runWork(cmd *cobra.Command, args []string) {
 		Debug("config file not found or empty")
 	}
 
+	// Resolve the consumer group ONCE, before either job source is built, so
+	// the group the sources consume as and the group reported in worker
+	// identity/heartbeat cannot drift (issue #1591). Without --group both
+	// sources default to the shared "citadel-workers" group, which is the
+	// contract the platform's job-result assignment keys on; per-node groups
+	// are intentionally not used because the sources are constructed before a
+	// late resolution could be applied.
+	workGroup = resolveWorkConsumerGroup(workGroup)
+	Debug("consumer group: %s", workGroup)
+
 	// Check for API mode: device_api_token takes precedence (unless forced to direct Redis)
 	var source worker.JobSource
 	var streamFactory func(job *worker.Job) worker.StreamWriter
@@ -964,11 +1009,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// inferenceQueueReconciler watches for a serving-engine transition and
 	// self-subscribes the inference queue once one appears, so a node that
 	// boots with no engine does not need a restart to serve inference once one
-	// starts (citadel #612). Wired in API mode only -- see its construction
-	// below for why direct-Redis mode has no equivalent gap. Stays nil (no
-	// reconciler built) unless the boot-time queue set is actually missing the
-	// inference queue -- a GPU node, or any node already serving at boot, has
-	// nothing for it to do and must not get one (see missingQueues). Registered
+	// starts (citadel #612). Wired for both API and direct-Redis workers so
+	// inference queues track the live serving state on every node. Registered
 	// as an OnStatus observer once the heartbeat publisher exists.
 	var inferenceQueueReconciler *worker.InferenceQueueReconciler
 
@@ -977,6 +1019,16 @@ func runWork(cmd *cobra.Command, args []string) {
 	// (job counts, poll time) and the status server's /agent/* endpoints, which
 	// answer over the tsnet mesh even when Redis job consumption is broken.
 	workerState := worker.NewWorkerState()
+	var queueMarkerMu sync.Mutex
+	workerState.SetQueueObserver(func(_ []string) {
+		queueMarkerMu.Lock()
+		defer queueMarkerMu.Unlock()
+		// Read inside the write lock: concurrent queue updates cannot finish
+		// with an older snapshot on disk.
+		if err := writeWorkerQueueMarker(network.GetNodeConfigDir(), os.Getpid(), workerState.Snapshot().Queues); err != nil {
+			Debug("worker queue snapshot unavailable: %v", err)
+		}
+	})
 	var platformRedials []func()
 
 	if workRedisURL == "" && deviceConfig != nil && deviceConfig.DeviceAPIToken != "" {
@@ -1052,32 +1104,27 @@ func runWork(cmd *cobra.Command, args []string) {
 			LogFn: func(_ string, msg string) { Log("%s", msg) },
 		})
 
-		// A node with no discrete GPU (GPUInferenceQueues empty) and not yet
-		// serving at boot gets NO inference queue above -- InferenceQueues
-		// returns nil when !serving. If an engine starts later (a platform
-		// SERVICE_START from a console model deploy on a fresh node), the node
-		// would never join jobs:v1:gpu-general without a restart (#612).
-		//
-		// Only wire the reconciler when that gap actually exists. A GPU node's
-		// InferenceQueues(caps, true) is IDENTICAL to InferenceQueues(caps,
-		// false) -- GPUInferenceQueues is unconditional on `serving` -- so the
-		// boot-time apiQueueNames above already contains it regardless of
-		// whether the node happened to be serving yet. Building a reconciler
-		// for that node would find nothing left to add and just re-probe
-		// nodeIsServingModels (a docker ps) forever on every heartbeat tick --
-		// exactly the extra sweep OnStatus reuse was meant to avoid. queueResult.Missing
-		// (resolveWorkerQueues' missingQueues diff against the "if serving" set)
-		// is empty for a GPU node or a node already serving at boot; only a
-		// fresh CPU-only node with no engine yet has one.
-		if missing := queueResult.Missing; len(missing) > 0 {
+		// Reconcile the full inference set on every heartbeat: join after an
+		// engine starts, leave after the last one stops. The API-assigned work
+		// queue participates if it is itself an inference queue.
+		if desired := desiredWorkerInferenceQueues(nodeCaps, workQueue); role != config.WorkerRoleControl && len(desired) > 0 {
 			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(
-				missing,
+				desired,
 				nodeIsServingModels,
 				func(_ context.Context, queue string) error {
 					apiSource.AddQueue(queue) // APISource creates its consumer group lazily; no error to surface
+					workerState.SetQueues(apiSource.QueueNames())
 					return nil
 				},
 			)
+			inferenceQueueReconciler.SetSubscribed(serving && len(queueResult.Missing) == 0)
+			inferenceQueueReconciler.RemoveQueue = func(_ context.Context, queue string) error {
+				if err := apiSource.RemoveQueue(queue); err != nil {
+					return err
+				}
+				workerState.SetQueues(apiSource.QueueNames())
+				return nil
+			}
 		}
 
 		// Connect early so client is available for heartbeat.
@@ -1138,7 +1185,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// set (explicit --queue vs. the capability-routed base). It ALWAYS
 		// includes jobs:v1:cpu-general on the non-explicit path (citadel-cli#1159)
 		// so a CPU/TTS node actually consumes unpinned coordinator dispatch, while
-		// keeping gpu-general unconditional. See its doc comment for the rules.
+		// gating inference queues on a live serving engine.
 		var nodeTags []string
 		if nodeCaps != nil {
 			nodeTags = nodeCaps.Tags
@@ -1157,7 +1204,8 @@ func runWork(cmd *cobra.Command, args []string) {
 			orgID = deviceConfig.OrgID
 		}
 
-		queueResult := resolveDirectRedisQueuesForRole(workerQueueParams{Role: role, NodeID: controlNodeID, OrgID: orgID, WorkQueue: workQueue}, nodeTags, manual)
+		serving := role != config.WorkerRoleControl && nodeIsServingModels(ctx)
+		queueResult := resolveDirectRedisQueuesForRole(workerQueueParams{Role: role, NodeID: controlNodeID, OrgID: orgID, WorkQueue: workQueue, Serving: serving}, nodeTags, manual)
 		if queueResult.Err != nil {
 			fmt.Fprintln(os.Stderr, "Error:", queueResult.Err)
 			os.Exit(1)
@@ -1182,6 +1230,24 @@ func runWork(cmd *cobra.Command, args []string) {
 			// visible in the worker log (issue #3924).
 			LogFn: func(_ string, msg string) { Log("%s", msg) },
 		})
+		if role != config.WorkerRoleControl && workQueue == "" {
+			desired := directInferenceQueues(nodeTags, manual)
+			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(desired, nodeIsServingModels, func(ctx context.Context, queue string) error {
+				if err := redisSource.AddQueue(ctx, queue); err != nil {
+					return err
+				}
+				workerState.SetQueues(redisSource.QueueNames())
+				return nil
+			})
+			inferenceQueueReconciler.SetSubscribed(serving)
+			inferenceQueueReconciler.RemoveQueue = func(_ context.Context, queue string) error {
+				if err := redisSource.RemoveQueue(queue); err != nil {
+					return err
+				}
+				workerState.SetQueues(redisSource.QueueNames())
+				return nil
+			}
+		}
 		source = redisSource
 		streamFactory = worker.CreateRedisStreamWriterFactory(ctx, redisSource)
 		setNodeMeta = func(nodeID, nodeName string) {
@@ -1294,7 +1360,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	}
 	if nodeName == "" {
 		// Try to get the actual registered hostname from network status
-		// This returns the Headscale-assigned name (e.g., "ubuntu-gpu-8gluaaom") not just the requested name
+		// This returns the Headscale-assigned name (e.g., "linux-node-fixture1") not just the requested name
 		if netStatus, err := network.GetGlobalStatus(ctx); err == nil && netStatus.Connected && netStatus.Hostname != "" {
 			Debug("got hostname from network status: %s", netStatus.Hostname)
 			nodeName = netStatus.Hostname
@@ -1350,7 +1416,6 @@ func runWork(cmd *cobra.Command, args []string) {
 				"node-targeted jobs will fall back to the shared org stream")
 		}
 	}
-
 	// Log the final registration outcome for post-mortem diagnosis (issue #246).
 	if role == config.WorkerRoleControl && headscaleNodeID != controlNodeID {
 		fmt.Fprintln(os.Stderr, "Error: control worker identity changed during startup; restart to select the current per-node stream")
@@ -1394,9 +1459,15 @@ func runWork(cmd *cobra.Command, args []string) {
 	// No-op in direct-Redis mode (no device token) or when disabled.
 	startNodeKeyRenewer(ctx, deviceConfig)
 
-	// Default consumer group to node identity when --group is not explicitly set.
-	workGroup = resolveConsumerGroup(workGroup, headscaleNodeID, nodeName)
-	Debug("consumer group: %s", workGroup)
+	// Start the mesh-session healer (issue #1497). It records the worker's
+	// control/map state for `citadel status` and re-dials a session that stays
+	// unhealthy past the stale window, with the platform API as a gate. Only
+	// the worker holding the single-instance lock runs it. It is stopped and
+	// joined before runWork returns, so it never writes the marker after the
+	// worker has exited.
+	meshHealer := startMeshHealer(ctx, deviceConfig, workerState, useAPIMode, workerLockHeld)
+	defer meshHealer.Stop()
+
 	// Set node identity on the stream event publisher for operator attribution.
 	// Note: We keep using nodeName (hostname) here rather than the Headscale
 	// numeric ID, because the usage/earnings pipeline may key on hostname.
@@ -1531,16 +1602,18 @@ func runWork(cmd *cobra.Command, args []string) {
 		if deviceConfig != nil {
 			stateOrgID = deviceConfig.OrgID
 		}
+		// Report the group the source actually consumes as, not a separately
+		// resolved value, so identity/heartbeat can never diverge from it
+		// (issue #1591).
 		consumerGroup := workGroup
-		if consumerGroup == "" {
-			consumerGroup = "citadel-workers"
-		}
 		var queues []string
 		switch src := source.(type) {
 		case *worker.APISource:
 			queues = src.QueueNames()
+			consumerGroup = src.ConsumerGroup()
 		case *worker.RedisSource:
 			queues = src.QueueNames()
+			consumerGroup = src.ConsumerGroup()
 		}
 		workerState.SetIdentity(workerID, source.Name(), consumerGroup, headscaleNodeID, stateOrgID)
 		workerState.SetQueues(queues)
@@ -1559,6 +1632,10 @@ func runWork(cmd *cobra.Command, args []string) {
 			usageStore = store
 			defer usageStore.Close()
 			Debug("usage store: %s", usageDBPath)
+			// A reservation left held by a previous process is a mesh call that
+			// may have been served; the sweep makes it visible once it is old
+			// enough that no live process can still own it, and keeps sweeping.
+			startHeldMeshChatSweeper(ctx, usageStore, heldMeshChatBound, heldMeshChatSweepInterval)
 		}
 	}
 
@@ -1621,6 +1698,10 @@ func runWork(cmd *cobra.Command, args []string) {
 		return reservationsFrom(list)
 	}
 
+	cobrowseRecoveryFn := func() bool {
+		rn := nodeRunner.Load()
+		return rn != nil && rn.CobrowseJobRecoveryAvailable()
+	}
 	jobTypesFn := func() []string {
 		rn := nodeRunner.Load()
 		if rn == nil {
@@ -1640,6 +1721,17 @@ func runWork(cmd *cobra.Command, args []string) {
 			return nil
 		}
 		return nvrHealthFrom(nvrMonitor.Snapshot())
+	}
+	// Declared-integration monitor (citadel-cli#1598). Built lazily: with no
+	// declaration the provider returns nil and no goroutine starts. The monitor
+	// re-derives declarations from the provisioned-service registry and the
+	// bridge env on every pass, so a later provision or key rotation is picked up
+	// without a worker restart. The gateway registry watcher and the first
+	// heartbeat both call ensure() so a bridge provisioned after startup still
+	// starts it.
+	integrationMonitorState := newWorkIntegrationMonitor(ctx)
+	integrationHealthFn := func() []status.IntegrationHealth {
+		return integrationMonitorState.health()
 	}
 	// Pairing-display capability probe for the heartbeat (citadel-cli#659
 	// P0): can this node render a platform-pushed node:exec pairing code
@@ -1703,31 +1795,37 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	if workStatusPort > 0 {
 		collector = status.NewCollector(status.CollectorConfig{
-			Role:       role.Report(),
-			ClockState: clockMonitor,
-			NodeName:   nodeName,
+			Role:                  role.Report(),
+			EnableMemoryCgroups:   true,
+			MemoryCgroupsStateDir: workerMemoryCgroupStateDir(),
+			Integrations:          integrationHealthFn,
+			ClockState:            clockMonitor,
+			NodeName:              nodeName,
 			// ConfigDir is normally "" on the heartbeat path (engines are probed,
 			// not read from the manifest). Model hotswap (#632) needs it to
 			// enumerate installed-but-stopped engines, so pass it only when enabled.
-			ConfigDir:        hotswapConfigDir(workConfigDir),
-			Services:         nil,
-			Capabilities:     statusCaps,
-			WorkerLiveness:   workerLivenessFn,
-			SwapStats:        swapStatsFn,
-			ReconcileHealth:  reconcileHealthFn,
-			PinnedServices:   manifestPinnedServices(workManifest),
-			ModelHotswap:     status.ModelHotswapEnabled(),
-			Reservations:     reservationsFn,
-			LaneActivity:     laneActivityFn,
-			PairingDisplay:   pairingDisplayFn,
-			CacheReport:      cacheReportFn,
-			JobTypes:         jobTypesFn,
-			AppPods:          appPodListings,
-			SandboxedModules: sandboxedModuleCapability,
-			NVRHealth:        nvrHealthFn,
+			ConfigDir:           hotswapConfigDir(workConfigDir),
+			Services:            nil,
+			Capabilities:        statusCaps,
+			WorkerLiveness:      workerLivenessFn,
+			SwapStats:           swapStatsFn,
+			ReconcileHealth:     reconcileHealthFn,
+			PinnedServices:      manifestPinnedServices(workManifest),
+			ModelHotswap:        status.ModelHotswapEnabled(),
+			Reservations:        reservationsFn,
+			LaneActivity:        laneActivityFn,
+			PairingDisplay:      pairingDisplayFn,
+			CacheReport:         cacheReportFn,
+			JobTypes:            jobTypesFn,
+			CobrowseJobRecovery: cobrowseRecoveryFn,
+			AppPods:             appPodListings,
+			SandboxedModules:    sandboxedModuleCapability,
+			NVRHealth:           nvrHealthFn,
 			// The status process may run as a different user than an interactive
 			// invoker. Advertise the same machine-level policy the worker enforces.
 			PermissionsProvider: loadNodePermissions,
+			// The node's default document-parse engine (citadel-cli#2298).
+			DocumentParseDefault: nodeDocumentParseDefault,
 		})
 	}
 
@@ -1766,24 +1864,41 @@ func runWork(cmd *cobra.Command, args []string) {
 	// wraps as citadel_* tools. They read the shared workerState and act on the
 	// live source — never via the Redis job queue, so they work even when job
 	// consumption is broken.
+	nodeConfigDir := network.GetNodeConfigDir()
 	agentProviders := buildAgentProviders(ctx, agentProviderDeps{
-		state:           workerState,
-		source:          source,
-		nodeName:        nodeName,
-		headscaleNodeID: headscaleNodeID,
-		baseURL:         baseURL,
-		deviceConfig:    deviceConfig,
-		agentsProbe:     agentsProbeSvc,
+		state:                  workerState,
+		source:                 source,
+		nodeName:               nodeName,
+		headscaleNodeID:        headscaleNodeID,
+		baseURL:                baseURL,
+		deviceConfig:           deviceConfig,
+		agentsProbe:            agentsProbeSvc,
+		housekeepingJournalDir: housekeepingJournalPath(nodeConfigDir),
+		housekeepingPolicyFile: housekeepingPolicyPath(nodeConfigDir),
 	})
 
 	// Start status server if enabled
 	var controlTLSProvider func() *status.ControlTLSReport
+	var statusReadValidator terminal.TokenValidator
+	var statusReadOrgID string
+	var runningControlPort int
 	if workStatusPort > 0 {
 		serverCfg := status.ServerConfig{
 			Port:        workStatusPort,
 			Version:     Version,
 			Agent:       agentProviders,
 			SelfMeshIPs: selfMeshIPs,
+			// Loopback-only peer list carrying this worker's own WireGuard
+			// session protocol per peer.
+			MeshPeers: workerMeshPeers,
+			// The control listener's SSH-key deployment honors the operator's
+			// live SSH permission, read strictly per request.
+			SSHDeployAllowed: nodeSSHDeployAllowed,
+			// Loopback + mesh by default; a LAN bind is an explicit opt-in.
+			BindLAN: statusBindLAN(workStatusBindLAN),
+			// Read-only /agent/* routes admit only a verified same-owner peer.
+			PeerVerifier:     meshPeerVerifier(network.WhoIsPeer),
+			ReadPeerVerifier: meshStatusReadVerifier(network.WhoIsPeer, platformAllowedLoginsCached()),
 		}
 
 		// Publish the gateway's self-signed leaf cert at GET /gateway-cert.pem so
@@ -1812,6 +1927,8 @@ func runWork(cmd *cobra.Command, args []string) {
 			serverCfg.TokenValidator = terminal.NewCachingTokenValidator(baseURL, statusOrgID, statusAPIToken, 30*time.Second)
 			serverCfg.OrgID = statusOrgID
 		}
+
+		statusReadValidator, statusReadOrgID = serverCfg.TokenValidator, serverCfg.OrgID
 
 		// Register desktop endpoints when permissions allow and auth is available.
 		// The handlers perform per-request readiness checks, so VNC does not need
@@ -1887,16 +2004,12 @@ func runWork(cmd *cobra.Command, args []string) {
 				if certErr != nil {
 					fmt.Fprintf(os.Stderr, "   - ⚠️ Coordinator mTLS control listener NOT enabled (server cert: %v)\n", certErr)
 				} else {
-					controlPort := status.DefaultControlPort
-					if p := strings.TrimSpace(os.Getenv("CITADEL_CONTROL_PORT")); p != "" {
-						if parsed, perr := strconv.Atoi(p); perr == nil && parsed > 0 {
-							controlPort = parsed
-						}
-					}
+					controlPort := resolveControlPort()
 					serverCfg.CAVerifier = verifier
 					serverCfg.ControlServerCert = &ctrlCert
 					serverCfg.ControlPort = controlPort
 					controlPortForVPN = controlPort
+					runningControlPort = controlPort
 					fmt.Printf("   - Coordinator mTLS control listener enabled on :%d for mutating endpoints\n", controlPort)
 				}
 			}
@@ -1916,7 +2029,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// control listener behind a coordinator cert (citadel-cli#1318, the
 		// #5028 rule); the plaintext listener serves fail-closed stubs.
 		if provisionHandler := initProvisionHandler(); provisionHandler != nil {
-			registerControlOnlyAPI(statusServer, provisionHandler, requireProvisionPermission)
+			registerProvisionControlAPI(statusServer, provisionHandler, nodePermissionsDir)
 		}
 
 		// Register workflow API routes (#259). The whole API lives only on the
@@ -1927,9 +2040,9 @@ func runWork(cmd *cobra.Command, args []string) {
 
 		// Register node-local RAG API routes (#589): /rag/index, /rag/query,
 		// /rag/status. Served only on the mTLS control listener behind a
-		// coordinator cert (citadel-cli#1318); the plaintext listener serves
-		// fail-closed stubs.
-		registerControlOnlyAPI(statusServer, rag.NewServer(rag.New(wsDir, "")), nil)
+		// coordinator cert (citadel-cli#1318) and the operator's live Files
+		// permission; the plaintext listener serves fail-closed stubs.
+		registerRAGControlAPI(statusServer, rag.NewServer(rag.New(wsDir, "")), nodePermissionsDir)
 
 		// Local semantic-search file watcher (citadel-cli#617-619): if the
 		// operator has authorized any search roots, watch them and keep the
@@ -1964,8 +2077,9 @@ func runWork(cmd *cobra.Command, args []string) {
 		if network.IsGlobalConnected() {
 			vpnPort := fmt.Sprintf("%d", workStatusPort)
 			if vpnLn, vpnIP, err := network.ListenVPN("tcp", vpnPort); err != nil {
-				Log("status server VPN listener failed (LAN-only): %v", err)
-				fmt.Fprintf(os.Stderr, "   - ⚠️ Status server VPN listener failed (LAN-only): %v\n", err)
+				message := statusVPNFailureMessage("Status", serverCfg.BindLAN, err)
+				Log("%s", message)
+				fmt.Fprintf(os.Stderr, "   - ⚠️ %s\n", message)
 			} else {
 				statusServer.AddListener(vpnLn)
 				Log("status server VPN listener on %s:%s", vpnIP, vpnPort)
@@ -1977,8 +2091,9 @@ func runWork(cmd *cobra.Command, args []string) {
 			if controlPortForVPN > 0 {
 				ctrlPort := fmt.Sprintf("%d", controlPortForVPN)
 				if ctrlLn, ctrlIP, err := network.ListenVPN("tcp", ctrlPort); err != nil {
-					Log("control server VPN listener failed (LAN-only): %v", err)
-					fmt.Fprintf(os.Stderr, "   - ⚠️ Control server VPN listener failed (LAN-only): %v\n", err)
+					message := statusVPNFailureMessage("Control", serverCfg.BindLAN, err)
+					Log("%s", message)
+					fmt.Fprintf(os.Stderr, "   - ⚠️ %s\n", message)
 				} else {
 					statusServer.AddControlListener(ctrlLn)
 					Log("control server VPN listener on %s:%s", ctrlIP, ctrlPort)
@@ -2021,9 +2136,11 @@ func runWork(cmd *cobra.Command, args []string) {
 			fmt.Printf("   - SSH key sync: enabled (every %dm)\n", workSSHSyncMins)
 
 			// Initial sync
-			if err := nexus.SyncAuthorizedKeys(sshConfig); err != nil {
+			// Each sync re-reads the operator's SSH permission and is skipped
+			// while it is off or the permissions file is unreadable.
+			if ran, err := syncAuthorizedKeysIfAllowed(nodePermissionsDir(), sshConfig, nexus.SyncAuthorizedKeys); err != nil {
 				fmt.Fprintf(os.Stderr, "   - ⚠️ Initial SSH sync failed: %v\n", err)
-			} else {
+			} else if ran {
 				fmt.Println("   - ✅ SSH keys synchronized")
 			}
 
@@ -2036,7 +2153,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					if err := nexus.SyncAuthorizedKeys(sshConfig); err != nil {
+					if _, err := syncAuthorizedKeysIfAllowed(nodePermissionsDir(), sshConfig, nexus.SyncAuthorizedKeys); err != nil {
 						fmt.Fprintf(os.Stderr, "   - ⚠️ SSH sync failed: %v\n", err)
 					}
 				}
@@ -2055,26 +2172,31 @@ func runWork(cmd *cobra.Command, args []string) {
 		// Create collector if not already created
 		if collector == nil {
 			collector = status.NewCollector(status.CollectorConfig{
-				Role:                role.Report(),
-				ClockState:          clockMonitor,
-				NodeName:            nodeName,
-				ConfigDir:           hotswapConfigDir(workConfigDir),
-				Services:            nil,
-				Capabilities:        statusCaps,
-				WorkerLiveness:      workerLivenessFn,
-				SwapStats:           swapStatsFn,
-				ReconcileHealth:     reconcileHealthFn,
-				PinnedServices:      manifestPinnedServices(workManifest),
-				ModelHotswap:        status.ModelHotswapEnabled(),
-				Reservations:        reservationsFn,
-				LaneActivity:        laneActivityFn,
-				PairingDisplay:      pairingDisplayFn,
-				CacheReport:         cacheReportFn,
-				JobTypes:            jobTypesFn,
-				AppPods:             appPodListings,
-				SandboxedModules:    sandboxedModuleCapability,
-				NVRHealth:           nvrHealthFn,
-				PermissionsProvider: loadNodePermissions,
+				Role:                  role.Report(),
+				EnableMemoryCgroups:   true,
+				MemoryCgroupsStateDir: workerMemoryCgroupStateDir(),
+				Integrations:          integrationHealthFn,
+				ClockState:            clockMonitor,
+				NodeName:              nodeName,
+				ConfigDir:             hotswapConfigDir(workConfigDir),
+				Services:              nil,
+				Capabilities:          statusCaps,
+				WorkerLiveness:        workerLivenessFn,
+				SwapStats:             swapStatsFn,
+				ReconcileHealth:       reconcileHealthFn,
+				PinnedServices:        manifestPinnedServices(workManifest),
+				ModelHotswap:          status.ModelHotswapEnabled(),
+				Reservations:          reservationsFn,
+				LaneActivity:          laneActivityFn,
+				PairingDisplay:        pairingDisplayFn,
+				CacheReport:           cacheReportFn,
+				JobTypes:              jobTypesFn,
+				CobrowseJobRecovery:   cobrowseRecoveryFn,
+				AppPods:               appPodListings,
+				SandboxedModules:      sandboxedModuleCapability,
+				NVRHealth:             nvrHealthFn,
+				PermissionsProvider:   loadNodePermissions,
+				DocumentParseDefault:  nodeDocumentParseDefault,
 			})
 		}
 
@@ -2187,7 +2309,7 @@ func runWork(cmd *cobra.Command, args []string) {
 							// logf (see newReconcileLoop) -- printing it again here on
 							// every single pass would reproduce the exact noise
 							// citadel-cli#742 exists to fix (4574 identical WARNs over
-							// 5 days on node 1297). Any OTHER pass-level error (fetch
+							// 5 days on a dev node). Any OTHER pass-level error (fetch
 							// failure, list failure, ...) still prints every time, same
 							// as before.
 							if passErr != nil && !errors.Is(passErr, reconcile.ErrFullWipeRefused) {
@@ -2359,8 +2481,10 @@ func runWork(cmd *cobra.Command, args []string) {
 
 			// Start config queue consumer for device configuration jobs
 			configConsumer, err := heartbeat.NewConfigConsumer(heartbeat.ConfigConsumerConfig{
-				RedisURL:      workRedisURL,
-				RedisPassword: workRedisPass,
+				RedisURL:       workRedisURL,
+				RedisPassword:  workRedisPass,
+				PermissionsDir: nodePermissionsDir(),
+				WorkspaceDir:   wsDir,
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "   - ⚠️ Failed to create config consumer: %v\n", err)
@@ -2375,9 +2499,11 @@ func runWork(cmd *cobra.Command, args []string) {
 
 			// Start config Pub/Sub subscriber for real-time config updates
 			configSubscriber, err := heartbeat.NewConfigSubscriber(heartbeat.ConfigSubscriberConfig{
-				RedisURL:      workRedisURL,
-				RedisPassword: workRedisPass,
-				NodeID:        nodeName,
+				RedisURL:       workRedisURL,
+				RedisPassword:  workRedisPass,
+				NodeID:         nodeName,
+				PermissionsDir: nodePermissionsDir(),
+				WorkspaceDir:   wsDir,
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "   - ⚠️ Failed to create config subscriber: %v\n", err)
@@ -2431,6 +2557,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				termConfig.OrgID = orgID
 				termConfig.AuthServiceURL = baseURL
 				termConfig.Version = Version
+				termConfig.PermissionSource = loadNodePermissionsStrict
 
 				// Per-node passcode gate (aceteam#6524). Loaded fresh via the
 				// closure on each connection so a passcode rotated at runtime (via
@@ -2636,6 +2763,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// Load and apply permissions
 		perms := workAppliedPermissions
 		gw.SetPermissions(perms)
+		gw.SetPermissionSource(loadNodePermissionsStrict)
 
 		// Model swapper (citadel-cli#686, construction-order fix): wired here, at
 		// gateway-construction time, NOT after buildNodeJobHandlers further down —
@@ -2655,6 +2783,15 @@ func runWork(cmd *cobra.Command, args []string) {
 		// exposed service under /expose/<name>/ can be gated by mesh identity or a
 		// signed link token. Harmless when nothing is exposed.
 		gw.SetMeshResolver(gatewayMeshResolver{})
+		// /v1/* callers: same-host (loopback) or a verified same-owner mesh peer;
+		// the operator's platform-infra allowlist (platform-exposure.json) adds
+		// named platform logins. See internal/gateway/v1_auth.go.
+		gw.SetV1AllowedLogins(platformAllowedLoginsCached())
+		// Calls served to a verified mesh peer are metered through the usage
+		// outbox; with no usage store they are refused, never served unseen.
+		gw.SetMeshChatMeter(newUsageMeshChatMeter(usageStore, nodeName))
+		gw.SetStatusReadTokenValidator(statusReadValidator, statusReadOrgID)
+		warnGatewayLANBind("--gateway-bind", workGatewayBind)
 		if key, err := config.LoadOrCreateExposeSigningKey(platform.ConfigDir()); err != nil {
 			Log("warning: gateway link-token signing disabled: %v", err)
 		} else {
@@ -2678,7 +2815,7 @@ func runWork(cmd *cobra.Command, args []string) {
 
 		// Embedding upstream (issue #351): route the already-metered
 		// /v1/embeddings path to the local TEI service (default 127.0.0.1:8102).
-		gw.AddUpstream("/v1/embeddings", &gateway.Upstream{Address: embeddingAddr})
+		gw.AddUpstream("/v1/embeddings", &gateway.Upstream{Address: embeddingAddr, RewriteHost: true})
 
 		// Chat routing (issue #581): expose /v1/chat/completions (+ /v1/completions
 		// and /v1/models) with model->engine resolution so mesh-direct chat to this
@@ -2768,17 +2905,22 @@ func runWork(cmd *cobra.Command, args []string) {
 		provReg := provisionedRegistry()
 		gw.SetProvisionedRegistry(provReg)
 		provisionedEntries := registerProvisionedModuleRoutes(gw)
+		// The backfill above has now run, so this is the first point at which all
+		// provisioned integrations are visible to the monitor.
+		integrationMonitorState.ensure()
 		setProvisionedServiceGateway(gw, workGatewayPort, !workGatewayNoTLS, gwCertPath, workStatusPort)
 		// Persist the live gateway facts so an out-of-process CLI/TUI builds a
 		// reachable mesh URL and verifies against the real cert (landmines a + b).
-		// StatusPort is persisted too so a separate process can build the plaintext
-		// cert_refresh_url (http://<ip>:<status-port>/gateway-cert.pem).
-		if err := writeGatewayFacts(gatewayFacts{Port: workGatewayPort, UseTLS: !workGatewayNoTLS, CertPath: gwCertPath, StatusPort: workStatusPort, MeshIP: meshIPv4()}); err != nil {
+		// StatusPort supports the plaintext cert refresh URL. ControlPort lets a
+		// separate process refuse module routes into the running control listener.
+		if err := writeGatewayFacts(gatewayFacts{Port: workGatewayPort, UseTLS: !workGatewayNoTLS, CertPath: gwCertPath, StatusPort: workStatusPort, ControlPort: runningControlPort, MeshIP: meshIPv4()}); err != nil {
 			Log("could not persist gateway facts (out-of-process URL falls back to defaults): %v", err)
 		}
 		// Watch the registry so a module provisioned via the CLI while this gateway
 		// is already running gets wired without a restart (landmine c).
-		go watchProvisionedRegistry(ctx, gw)
+		go watchProvisionedRegistry(ctx, gw, func(provisionedservice.Entry) {
+			integrationMonitorState.ensure()
+		})
 
 		// Add VPN listener (TLS-wrapped) so the gateway is reachable over tsnet.
 		// Bind to the explicit assigned VPN IP (not ":port"); see network.ListenVPN
@@ -2843,6 +2985,15 @@ func runWork(cmd *cobra.Command, args []string) {
 		}()
 	}
 
+	// Caller-node mesh chat client socket (deny-by-default): lets a listed local
+	// user reach a peer's model through this node without mesh access of its own.
+	// Needs no gateway; it only reads mesh-chat.yaml from the node config dir.
+	meshChatCfgDir := network.GetNodeConfigDir()
+	meshChatHandler := newMeshClientHandler(meshGatewayPortFor(loadMeshChatQuiet(meshChatCfgDir)))
+	startMeshChatClientSocket(ctx, meshChatCfgDir, meshChatHandler, Log)
+	// Per-lane loopback HTTP endpoints (client_http), same lifecycle and handler.
+	startMeshChatClientHTTP(ctx, meshChatCfgDir, meshChatHandler, nil, Log)
+
 	// Start usage syncer if store is available
 	if usageStore != nil {
 		publishFn := createUsagePublishFn(useAPIMode, apiSource, workRedisURL, workRedisPass)
@@ -2879,6 +3030,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		WorkspaceDir:   wsDir,
 		ConfigDir:      workConfigDir,
 		PermissionsDir: nodePermissionsDir(),
+		BindTickets:    &laneop.BindTickets{},
 		IndexesDir:     jobs.IndexesDirFor(network.GetNodeConfigDir()),
 		// Injected here (never resolved inside internal/worker) so a worker test
 		// never signs with this box's real node identity.
@@ -2904,6 +3056,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		InstanceEnabled:           instanceProvisioningEnabled(workConfigDir),
 	}
 	handlers, swapMgr := buildNodeJobHandlers(nodeJobOpts)
+	startNodeLaneBindSocket(ctx, nodeJobOpts)
 	// Published via atomic.Store, not a plain assignment: status-publisher
 	// goroutines started earlier in this function may already be calling
 	// swapStatsFn's nodeSwapManager.Load() concurrently with this write
@@ -2979,6 +3132,9 @@ func runWork(cmd *cobra.Command, args []string) {
 	if workerLockHeld {
 		defer startWorkerControl(ctx, source, localControlOrgID, nodeJobOpts)()
 	}
+	go runLocalFlowCleanupReconciler(ctx, liveLocalFlowDeps(), time.Minute, func(err error) {
+		Log("local Flow container cleanup pending: %v", err)
+	})
 	// Publish only after every handler is registered so heartbeats expose one
 	// complete immutable set, never a partial capability advertisement.
 	startStatusPublisherAfterRunner(&nodeRunner, runner, startStatusPublisher)
@@ -3045,7 +3201,31 @@ type startedService struct {
 // that must not gate job-stream subscription on service readiness should invoke
 // it from a background goroutine (see runWork). The old blocking behavior is
 // still available via --wait-services.
-func startManagedServices(ctx context.Context) []startedService {
+func startManagedServices(ctx context.Context, gpuCount ...func() int) []startedService {
+	probe := platform.NvidiaGPUCountForCompose
+	if len(gpuCount) > 0 {
+		probe = gpuCount[0]
+	}
+	return startManagedServicesForHost(ctx, probe, internalServices.IsNativeServiceServing, startNativeServiceWithOwnership)
+}
+
+// Native observations and launch are injected together so boot admission can
+// be tested without probing an endpoint or starting an engine.
+func startManagedServicesForHost(ctx context.Context, probe func() int, nativeServing func(string) bool, nativeStart func(string, string) (bool, error), adoption ...func(string) (string, bool)) []startedService {
+	adopt := adoptExternalEngineForStart
+	if len(adoption) > 0 {
+		adopt = adoption[0]
+	}
+	sampled, count := false, -1
+	once := func() int {
+		if !sampled {
+			if probe != nil {
+				count = probe()
+			}
+			sampled = true
+		}
+		return count
+	}
 	manifest, configDir, err := findAndReadManifest()
 	if err != nil {
 		// No manifest found - this is fine, just skip service startup
@@ -3092,17 +3272,58 @@ func startManagedServices(ctx context.Context) []startedService {
 			continue
 		}
 
+		if serviceType == internalServices.ServiceTypeDocker {
+			if reason := services.CUDAStartRefusal(service.Name, runtime.GOOS, once); reason != "" {
+				if _, allow := status.AdoptableExternalEnginePort(service.Name); !allow || composeProjectOverride() != "" {
+					skipped++
+					fmt.Printf("   - %s\n", reason)
+					continue
+				}
+				fullComposePath, err := platform.ValidatePathWithinDir(configDir, service.ComposeFile)
+				if err == nil {
+					err = withLocalServiceStartGuard(configDir, service.Name, func() error {
+						return startServiceForHost(service.Name, fullComposePath, once, adopt)
+					})
+				}
+				var unavailable *cudaServiceUnavailableError
+				switch {
+				case errors.As(err, &unavailable):
+					skipped++
+					fmt.Printf("   - %s\n", reason)
+				case err != nil:
+					failed++
+					fmt.Fprintf(os.Stderr, "     Error: %s: %v\n", service.Name, err)
+				default:
+					// Adoption observes an existing engine; this worker does not
+					// own its lifetime and must not add it to managed teardown.
+					fmt.Printf("   - %s is already running\n", service.Name)
+				}
+				continue
+			}
+		}
+
 		if serviceType == internalServices.ServiceTypeNative {
+			launched := false
 			fmt.Printf("   - Starting %s (native)...\n", service.Name)
 			warnIfOllamaPolicyIgnoredNative(service)
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
-				return startNativeService(service.Name, configDir)
+				if nativeServing(service.Name) {
+					return nil
+				}
+				if reason := services.CUDAStartRefusal(service.Name, runtime.GOOS, once); reason != "" {
+					return fmt.Errorf("cannot start %s", reason)
+				}
+				var err error
+				launched, err = nativeStart(service.Name, configDir)
+				return err
 			}); err != nil {
 				failed++
 				fmt.Fprintf(os.Stderr, "     Error: %s: %v\n", service.Name, err)
 				continue
 			}
-			started = append(started, startedService{name: service.Name, native: true})
+			if launched {
+				started = append(started, startedService{name: service.Name, native: true})
+			}
 		} else {
 			// Validate that compose file path stays within config directory (prevent path traversal)
 			fullComposePath, err := platform.ValidatePathWithinDir(configDir, service.ComposeFile)
@@ -3112,14 +3333,17 @@ func startManagedServices(ctx context.Context) []startedService {
 				continue
 			}
 			fmt.Printf("   - Starting %s...\n", service.Name)
+			launched := false
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
-				return startService(service.Name, fullComposePath)
+				return startServiceForHost(service.Name, fullComposePath, once, adopt, func() { launched = true })
 			}); err != nil {
 				failed++
 				fmt.Fprintf(os.Stderr, "     Error: %s: %v\n", service.Name, err)
 				continue
 			}
-			started = append(started, startedService{name: service.Name, composePath: fullComposePath})
+			if launched {
+				started = append(started, startedService{name: service.Name, composePath: fullComposePath})
+			}
 		}
 		fmt.Printf("   - %s is running\n", service.Name)
 	}
@@ -3336,6 +3560,12 @@ func sensitiveCapabilityPasscodeWarning(perms *config.Permissions) string {
 // volumes; native stops leave any on-disk state). Services that were already
 // running when the worker booted are not in the list and are left untouched.
 func stopManagedServices(started []startedService) {
+	stopManagedServicesWith(started, internalServices.StopNativeService, stopServiceByCompose)
+}
+
+// Inject only the final stop operations so lifetime ownership can be exercised
+// from boot through shutdown without touching an actual engine.
+func stopManagedServicesWith(started []startedService, stopNative func(string) error, stopCompose func(string, bool) error) {
 	if len(started) == 0 {
 		return
 	}
@@ -3344,12 +3574,12 @@ func stopManagedServices(started []startedService) {
 	for i := len(started) - 1; i >= 0; i-- {
 		svc := started[i]
 		if svc.native {
-			if err := internalServices.StopNativeService(svc.name); err != nil {
+			if err := stopNative(svc.name); err != nil {
 				fmt.Fprintf(os.Stderr, "   - Warning: stop %s: %v\n", svc.name, err)
 			}
 			continue
 		}
-		if err := stopServiceByCompose(svc.composePath, false); err != nil {
+		if err := stopCompose(svc.composePath, false); err != nil {
 			fmt.Fprintf(os.Stderr, "   - Warning: stop %s: %v\n", svc.name, err)
 		}
 	}
@@ -3381,13 +3611,8 @@ func appendUniqueQueues(base, extra []string) []string {
 	return base
 }
 
-// missingQueues returns the entries of desired not already present in
-// existing, preserving desired's order and de-duplicating. Used to decide
-// whether the inference-queue reconciler (#612) actually has a gap to fill: a
-// GPU node's InferenceQueues(caps, true) is already fully covered by the boot
-// path (capabilities.GPUInferenceQueues is unconditional on `serving`), so
-// this returns empty for it -- the reconciler must not be built in that case,
-// or it would probe nodeIsServingModels forever with nothing left to add.
+// missingQueues returns desired entries absent at boot, preserving order and
+// de-duplicating. The reconciler uses this to set its initial joined state.
 func missingQueues(desired, existing []string) []string {
 	have := make(map[string]bool, len(existing))
 	for _, q := range existing {
@@ -3522,6 +3747,40 @@ func workspaceDirPath() string {
 	return dir
 }
 
+// exportWorkspaceEnv writes the resolved --workspace flag into the process
+// environment as an absolute CITADEL_WORKSPACE (aceteam-ai/citadel-cli#2067).
+// Env readers downstream (internal/status composeWorkspaceEnv, internal/jobs
+// llamacpp model swap) see exactly the workspace this worker resolves; with no
+// flag the operator's ambient CITADEL_WORKSPACE is left untouched, matching
+// workspaceDirPath's precedence.
+func exportWorkspaceEnv() {
+	if workWorkspaceDir == "" {
+		return
+	}
+	dir := workWorkspaceDir
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	_ = os.Setenv("CITADEL_WORKSPACE", dir)
+}
+
+// workspaceDirPathAbs is workspaceDirPath resolved to an absolute path with NO
+// filesystem effects: no MkdirAll, no stderr warning (aceteam-ai/citadel-cli
+// #2067). Read-only health probes (compose `ps`, container state checks) must
+// use this: materializing the workspace directory from a probe is a side
+// effect, and the resolution-failure warning is noise on a read-only path.
+func workspaceDirPathAbs() string {
+	dir := workspaceDirPath()
+	if dir == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir
+	}
+	return abs
+}
+
 // newAutoStopReconciler builds the config-gated auto-stop-when-idle reconciler
 // (citadel #416), or returns nil when the operator has not opted in
 // (SERVICE_AUTO_STOP_WHEN_IDLE unset/false) so the feature adds zero cost by
@@ -3648,8 +3907,6 @@ func resolveAllowReadOutsideWorkspace() bool {
 	return v == "true" || v == "1"
 }
 
-// resolveConsumerGroup returns the consumer group name to use.
-// Priority: explicit flag > Headscale node ID > hostname > fallback "citadel-workers".
 // nodeIsServingModels reports whether this node is currently running a managed
 // serving engine (vllm / ollama / llamacpp / bonsai), including a natively run
 // ollama. It drives the non-GPU inference-queue subscription (citadel-cli#606):
@@ -3671,6 +3928,7 @@ func nodeIsServingModels(ctx context.Context) bool {
 // silently loses a field when one side gains one.
 func workerLivenessFrom(snap worker.WorkerSnapshot) *status.WorkerLiveness {
 	return &status.WorkerLiveness{
+		Queues:                 append([]string(nil), snap.Queues...),
 		Consuming:              snap.Consuming,
 		LastJobConsumedAt:      snap.LastJobAt,
 		LastPollAt:             snap.LastPollAt,
@@ -3918,17 +4176,21 @@ func cacheGCReportFrom(stats jobs.CacheGCStats) *status.CacheGCReport {
 	}
 }
 
-func resolveConsumerGroup(explicit, headscaleNodeID, hostname string) string {
+// defaultWorkConsumerGroup is the consumer group both job sources consume as
+// when --group is not given. The platform's job-result assignment keys on this
+// shared name, so the worker identity/heartbeat must report the same group.
+const defaultWorkConsumerGroup = "citadel-workers"
+
+// resolveWorkConsumerGroup returns the consumer group passed to every job
+// source and reported in the worker identity. Priority: explicit --group >
+// shared default. It deliberately has no per-node fallback (issue #1591): the
+// sources are built before a late resolution could run, so a per-node group
+// would only make the reported group disagree with the one actually consumed.
+func resolveWorkConsumerGroup(explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
-	if headscaleNodeID != "" {
-		return fmt.Sprintf("citadel-node-%s", headscaleNodeID)
-	}
-	if hostname != "" {
-		return fmt.Sprintf("citadel-%s", hostname)
-	}
-	return "citadel-workers"
+	return defaultWorkConsumerGroup
 }
 
 // DeviceConfig holds device authentication configuration from the global config file.
@@ -3961,7 +4223,9 @@ type DeviceConfig struct {
 	// BrowserSlots is the shared concurrent browser-session count for this node
 	// (citadel-cli#1760). 0 keeps the default; CITADEL_COBROWSE_MAX_SESSIONS
 	// still overrides it.
-	BrowserSlots int `yaml:"browser_slots"`
+	BrowserSlots      int    `yaml:"browser_slots"`
+	BrowserAppliance  bool   `yaml:"browser_appliance"`
+	BrowserWindowSize string `yaml:"browser_window_size"`
 }
 
 // getDeviceConfigFromFile reads device authentication config from the
@@ -4150,6 +4414,11 @@ type usageRecordJSON struct {
 	// count dropped to keep the record under the stream bound (0/absent when none).
 	Receipts          []map[string]any `json:"receipts,omitempty"`
 	ReceiptsTruncated int              `json:"receiptsTruncated,omitempty"`
+	// Verified caller of a call served to a mesh peer: the peer's stable device
+	// id and owner id from the coordination server's WhoIs. Additive; a consumer
+	// that does not read them ignores them.
+	CallerNodeID  string `json:"callerNodeId,omitempty"`
+	CallerOwnerID string `json:"callerOwnerId,omitempty"`
 }
 
 func usageRecordPayload(r usage.UsageRecord) usageRecordJSON {
@@ -4180,6 +4449,8 @@ func usageRecordPayload(r usage.UsageRecord) usageRecordJSON {
 		ReceiptIDs:            r.ReceiptIDs,
 		Receipts:              r.Receipts,
 		ReceiptsTruncated:     r.ReceiptsTruncated,
+		CallerNodeID:          r.CallerStableID,
+		CallerOwnerID:         r.CallerOwnerID,
 	}
 }
 
@@ -4280,7 +4551,7 @@ func init() {
 
 	// Queue flags
 	workCmd.Flags().StringVar(&workQueue, "queue", "", "Queue/stream name to consume from (default: jobs:v1:cpu-general)")
-	workCmd.Flags().StringVar(&workGroup, "group", "", "Consumer group name (default: citadel-node-<id> or citadel-<hostname>)")
+	workCmd.Flags().StringVar(&workGroup, "group", "", "Consumer group name (default: citadel-workers)")
 	workCmd.Flags().IntVar(&workPollMs, "poll-ms", 5000, "Block timeout in milliseconds")
 	workCmd.Flags().IntVar(&workMaxRetries, "max-retries", 3, "Maximum retry attempts before DLQ")
 
@@ -4292,6 +4563,7 @@ func init() {
 
 	// Status flags
 	workCmd.Flags().IntVar(&workStatusPort, "status-port", 0, "Enable status HTTP server on port (0 = disabled)")
+	workCmd.Flags().BoolVar(&workStatusBindLAN, "status-bind-lan", false, "Serve the local status and control servers on ALL interfaces (default: loopback plus separate mesh listeners; or set CITADEL_STATUS_BIND_LAN=1)")
 	workCmd.Flags().StringVar(&workBaseURL, "base-url", "", "AceTeam API base URL (default: https://aceteam.ai, or set ACETEAM_URL env)")
 	workCmd.Flags().StringVar(&workAPIKey, "api-key", "", "API key for authentication (or set CITADEL_API_KEY env)")
 	workCmd.Flags().StringVar(&workNodeName, "node-name", "", "Node name for status reporting (default: hostname)")
@@ -4308,7 +4580,7 @@ func init() {
 	// Terminal server flags
 	workCmd.Flags().BoolVar(&workTerminal, "terminal", true, "Enable terminal WebSocket server (enabled by default; use --no-terminal to disable)")
 	workCmd.Flags().BoolVar(&workNoTerminal, "no-terminal", false, "Disable the terminal WebSocket server")
-	workCmd.Flags().StringVar(&workTerminalHost, "terminal-host", "", "Terminal server bind address (default: 0.0.0.0)")
+	workCmd.Flags().StringVar(&workTerminalHost, "terminal-host", "", "Terminal server bind address (env: CITADEL_TERMINAL_HOST, default: 127.0.0.1)")
 	workCmd.Flags().IntVar(&workTerminalPort, "terminal-port", 7860, "Terminal server port (default: 7860)")
 	workCmd.Flags().BoolVar(&workTerminalDebug, "terminal-debug", false, "Enable verbose debug logging for terminal server")
 
@@ -4348,7 +4620,7 @@ func init() {
 	workCmd.Flags().BoolVar(&workGateway, "gateway", true, "Start the HTTPS gateway in-process (enabled by default; use --no-gateway to disable)")
 	workCmd.Flags().BoolVar(&workNoGateway, "no-gateway", false, "Disable the HTTPS gateway")
 	workCmd.Flags().IntVar(&workGatewayPort, "gateway-port", 8443, "HTTPS gateway port (default: 8443)")
-	workCmd.Flags().StringVar(&workGatewayBind, "gateway-bind", "0.0.0.0", "Gateway bind address")
+	workCmd.Flags().StringVar(&workGatewayBind, "gateway-bind", defaultGatewayBind, "Gateway bind host. Default is loopback; the mesh listener is always added. A non-loopback value is an explicit LAN opt-in and is logged loudly")
 	workCmd.Flags().IntVar(&workGatewayVNC, "gateway-vnc-port", 6080, "VNC websockify port for gateway proxy")
 	workCmd.Flags().IntVar(&workGatewayEmbedding, "gateway-embedding-port", 8102, "Local TEI embedding service port (/v1/embeddings upstream)")
 	workCmd.Flags().BoolVar(&workGatewayNoTLS, "gateway-no-tls", false, "Disable TLS on the gateway (for testing only)")
@@ -4396,4 +4668,12 @@ func splitAndTrim(s string) []string {
 		}
 	}
 	return out
+}
+
+// Keep telemetry outside the tsnet identity directory. Its presence must not
+// make a cleared mesh identity look like saved network state. The path is
+// owned by network.MemoryCgroupsStateDir so every caller derives it the
+// same way.
+func workerMemoryCgroupStateDir() string {
+	return network.MemoryCgroupsStateDir()
 }

@@ -179,6 +179,9 @@ func (d *TviewDashboard) updateNodeInfo() {
 
 	sb.WriteString(fmt.Sprintf(" [yellow]Node:[-]         %s\n", nodeName))
 	sb.WriteString(fmt.Sprintf(" [yellow]IP:[-]           %s\n", nodeIP))
+	if d.data.Server != "" {
+		sb.WriteString(fmt.Sprintf(" [yellow]Server:[-]       %s\n", tview.Escape(d.data.Server)))
+	}
 	sb.WriteString(fmt.Sprintf(" [yellow]Organization:[-] %s\n", org))
 	if len(d.data.Tags) > 0 {
 		sb.WriteString(fmt.Sprintf(" [yellow]Tags:[-]         %s\n", strings.Join(d.data.Tags, ", ")))
@@ -309,7 +312,11 @@ func (d *TviewDashboard) updatePeers() {
 	}
 
 	// Header
-	headers := []string{"STATUS", "HOSTNAME", "IP", "LATENCY", "TYPE"}
+	protocolHeader := "PROTOCOL (worker)"
+	if d.data.PeersSource != PeersSourceWorker {
+		protocolHeader = "PROTOCOL (no worker)"
+	}
+	headers := []string{"STATUS", "HOSTNAME", "IP", "LATENCY", "TYPE", protocolHeader}
 	for i, h := range headers {
 		cell := tview.NewTableCell(" [yellow::b]" + h + "[-:-:-]").
 			SetSelectable(false).
@@ -349,6 +356,13 @@ func (d *TviewDashboard) updatePeers() {
 			connType = "-"
 		}
 		d.peers.SetCell(row, 4, tview.NewTableCell("[gray]"+connType+"[-]").SetSelectable(false))
+
+		// WireGuard session protocol
+		protocol := PeerProtocolText(d.data.PeersSource, peer.Protocol)
+		if protocol == "" {
+			protocol = "-"
+		}
+		d.peers.SetCell(row, 5, tview.NewTableCell("[gray]"+protocol+"[-]").SetSelectable(false))
 	}
 }
 

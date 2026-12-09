@@ -26,12 +26,17 @@ type fakeLauncher struct {
 	// gate, when non-nil, blocks each launch until it is received from, so a test can
 	// hold a launch mid-flight and race a concurrent Stop against it.
 	gate chan struct{}
+	// entered signals the fake launch boundary, before waiting on gate.
+	entered chan struct{}
 }
 
 func (f *fakeLauncher) install(t *testing.T) {
 	t.Helper()
 	prev := launchCobrowseProc
 	launchCobrowseProc = func(profileDir, startURL string, _ LaunchOptions) (*cobrowseProc, error) {
+		if f.entered != nil {
+			close(f.entered)
+		}
 		if f.gate != nil {
 			<-f.gate
 		}
@@ -289,6 +294,9 @@ func trustedBaseDir(t *testing.T) string {
 // check to match so the kill path (not the identity check itself, covered separately
 // below) is what's under test here.
 func TestCobrowseSession_SweepReapsOrphans(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("pins the Linux pidfile sweep; the macOS sweep is covered by TestSweepMacSessions")
+	}
 	base := trustedBaseDir(t)
 	orphan := filepath.Join(base, "cb-orphan")
 	if err := os.MkdirAll(orphan, 0o700); err != nil {
@@ -375,7 +383,7 @@ func TestCobrowseSession_SweepSkipsLiveOwner(t *testing.T) {
 // launch is held mid-flight; StopAll runs, then the launch is released. StartSession
 // must error AND the freshly launched browser must be torn down (no orphan).
 func TestCobrowseSession_StopDuringLaunch(t *testing.T) {
-	f := &fakeLauncher{gate: make(chan struct{})}
+	f := &fakeLauncher{gate: make(chan struct{}), entered: make(chan struct{})}
 	f.install(t)
 	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
 
@@ -385,9 +393,15 @@ func TestCobrowseSession_StopDuringLaunch(t *testing.T) {
 		startErr <- err
 	}()
 
-	// Wait until the session slot is registered (StartSession inserted it before
-	// blocking in the gated launcher), then stop everything mid-launch.
-	waitFor(t, func() bool { return len(m.List()) == 1 })
+	// A registered slot alone does not mean the launcher has been reached.
+	// Stop only once the fake is actually blocked mid-launch, preserving the
+	// intended schedule and the teardown assertion on slower builders too.
+	select {
+	case <-f.entered:
+	case <-time.After(3 * time.Second):
+		close(f.gate)
+		t.Fatal("fake launcher was not entered")
+	}
 	if err := m.StopAll(); err != nil {
 		t.Fatalf("stop all: %v", err)
 	}

@@ -6,8 +6,17 @@
 # The previous all-local engine is explicit emergency recovery only.
 #
 # Usage:
-#   ./scripts/release.sh --sign-draft vX.Y.Z  # Sign and publish a verified CI draft
+#   ./scripts/notarize-draft.sh vX.Y.Z --apple-only # Apple-only transformation
+#   ./scripts/sign-windows-draft.sh vX.Y.Z --windows-only \
+#       --endpoint URL --account NAME --profile NAME   # Windows-only Authenticode stage
+#   ./scripts/release.sh --sign-draft vX.Y.Z  # Sign the manifest; leave a draft
+#   ./scripts/release.sh --publish-draft vX.Y.Z # Verify and publish a signed draft
 #   ./scripts/release.sh --legacy ...        # Operator-only old-engine recovery
+#
+# Order: CI draft, Apple stage, Windows stage, --sign-draft, --publish-draft.
+# The two platform stages may run in either order; --sign-draft refuses a
+# draft unless both receipts are present and match their assets. Windows stage
+# inputs: see docs/windows-code-signing.md.
 #
 # Normal releases use VERSION from the merged PR and ldflags at build time.
 # The legacy engine retains its tag-derived version and resume journal.
@@ -56,12 +65,21 @@ cd "$REPO_ROOT"
 
 # Primary release path: CI builds the unsigned draft; the operator performs
 # only verification, local signing, publication and the Homebrew update here.
-if [[ "${1:-}" == "--sign-draft" ]]; then
+if [[ "${1:-}" == "--apple-only" && "$#" -eq 3 ]]; then
+  exec python3 -I -B "$SCRIPT_DIR/release_draft.py" apple "$2" --notary-profile "$3"
+fi
+if [[ "${1:-}" == "--windows-only" && "$#" -eq 5 ]]; then
+  exec python3 -I -B "$SCRIPT_DIR/release_draft.py" windows "$2" \
+    "--endpoint=$3" "--account=$4" "--profile=$5"
+fi
+if [[ "${1:-}" == "--sign-draft" || "${1:-}" == "--publish-draft" ]]; then
   if [[ "$#" -ne 2 ]]; then
-    echo "Usage: scripts/release.sh --sign-draft vX.Y.Z" >&2
+    echo "Usage: scripts/release.sh --sign-draft|--publish-draft vX.Y.Z" >&2
     exit 1
   fi
-  exec python3 -I -B "$SCRIPT_DIR/release_draft.py" sign "$2"
+  mode=sign
+  [[ "$1" == "--publish-draft" ]] && mode=publish
+  exec python3 -I -B "$SCRIPT_DIR/release_draft.py" "$mode" "$2"
 fi
 if [[ "${1:-}" != "--legacy" ]]; then
   echo "Use a reviewed VERSION bump PR, then scripts/release.sh --sign-draft vX.Y.Z." >&2
@@ -230,6 +248,7 @@ hook_build() {
     build_dir=$(mktemp -d)
 
     CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+      -tags=ts_omit_peerapiserver \
       -ldflags "$ldflags" \
       -o "$build_dir/citadel${ext}" \
       ./cmd/citadel

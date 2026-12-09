@@ -1,0 +1,8 @@
+other [100,78,298,100] "SITE SURVEY"
+title [100,158,208,180] "Method"
+text [100,208,798,262] "Each site was visited twice and rated on three measures by the same reviewer."
+table [102,318,872,474] "<ched>Site<ched>Access<ched>Safety<nl><fcel>Alpha<fcel>good<fcel>fair<nl><fcel>Beta<fcel>fair<fcel>good<nl>"
+title [100,512,246,536] "Findings"
+text [100,560,746,586] "Both sites met the minimum standard."
+text [100,592,782,618] "Beta needs better signage at the gate."
+other [100,926,208,950] "Page 4"

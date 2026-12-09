@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
 	redisclient "github.com/aceteam-ai/citadel-cli/internal/redis"
@@ -36,13 +37,21 @@ func maskRedisURL(redisURL string) string {
 // Supports consuming from multiple queues simultaneously for tag-based routing.
 type RedisSource struct {
 	deliveryRefusals
-	client *redisclient.Client
-	config RedisSourceConfig
+	client       *redisclient.Client
+	config       RedisSourceConfig
+	primaryQueue string // client's boot-time single-queue read target
 
 	// mu guards queueNames, which is read by the run loop (Next) and may be
 	// appended to at runtime by AddQueue (e.g. /agent/resubscribe, issue #236).
 	mu         sync.RWMutex
 	queueNames []string // resolved list of queues to consume from
+	// A node that just rejected an unpinned inference delivery yields that
+	// shared queue briefly, giving a serving peer the first chance to claim
+	// the atomic replacement entry. The queue remains subscribed and is
+	// polled again after the cooldown if no peer was available.
+	unservedPauseUntil map[string]time.Time
+	yielding           map[string]bool // blocks new reads while earlier reads drain
+	activeReads        map[string]int  // reads already in flight when a queue is yielded
 
 	// wake, when set (via EnableWake), makes Next return immediately on a
 	// per-node Pub/Sub nudge instead of waiting out the blocking poll (issue
@@ -133,10 +142,11 @@ func (s *RedisSource) Connect(ctx context.Context) error {
 		}
 	}
 	// Use first queue as the "primary" for the client config (backwards compat)
+	s.primaryQueue = s.queueNames[0]
 	s.client = redisclient.NewClient(redisclient.ClientConfig{
 		URL:           s.config.URL,
 		Password:      s.config.Password,
-		QueueName:     s.queueNames[0],
+		QueueName:     s.primaryQueue,
 		ConsumerGroup: s.config.ConsumerGroup,
 		BlockMs:       s.config.BlockMs,
 		MaxAttempts:   s.config.MaxAttempts,
@@ -206,16 +216,127 @@ func (s *RedisSource) getWake() *wakePump {
 // core used by both the poll-only path and the wakePump's blocking/non-blocking
 // closures.
 func (s *RedisSource) readOnce(ctx context.Context, blockMs int) (*Job, error) {
-	queues := s.snapshotQueues()
-	for _, queue := range queues {
+	for _, queue := range s.snapshotQueues() {
 		if isWorkerControlQueue(queue) {
 			return nil, fmt.Errorf("worker control requires authenticated API transport")
 		}
 	}
-	if len(queues) == 1 {
+	queues := s.beginPoll(time.Now())
+	defer s.endPoll(queues)
+	if len(queues) == 0 {
+		if blockMs == redisclient.NonBlockingMs {
+			return nil, nil
+		}
+		// All subscribed queues are temporarily yielded. Respect the poll
+		// cadence and cancellation instead of spinning while peers work.
+		wait := time.Duration(blockMs) * time.Millisecond
+		if wait <= 0 || wait > time.Second {
+			wait = time.Second
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, nil
+		}
+	}
+	// nextSingle uses the client's boot-time primary queue. Dynamic removal or
+	// a temporary yield can leave only a different subscribed queue.
+	if len(queues) == 1 && queues[0] == s.primaryQueue {
 		return s.nextSingle(ctx, queues[0], blockMs)
 	}
 	return s.nextMulti(ctx, queues, blockMs)
+}
+
+const unservedQueueYield = 30 * time.Second
+
+func (s *RedisSource) beginPoll(now time.Time) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	queues := make([]string, 0, len(s.queueNames))
+	for _, queue := range s.queueNames {
+		if s.yielding[queue] || now.Before(s.unservedPauseUntil[queue]) {
+			continue
+		}
+		queues = append(queues, queue)
+		if s.activeReads == nil {
+			s.activeReads = make(map[string]int)
+		}
+		s.activeReads[queue]++
+	}
+	return queues
+}
+
+func (s *RedisSource) endPoll(queues []string) {
+	s.mu.Lock()
+	for _, queue := range queues {
+		s.activeReads[queue]--
+		if s.activeReads[queue] == 0 {
+			delete(s.activeReads, queue)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *RedisSource) pollQueues(now time.Time) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	queues := make([]string, 0, len(s.queueNames))
+	for _, queue := range s.queueNames {
+		if s.yielding[queue] || now.Before(s.unservedPauseUntil[queue]) {
+			continue
+		}
+		queues = append(queues, queue)
+	}
+	return queues
+}
+
+func (s *RedisSource) yieldUnservedQueue(queue string, now time.Time) string {
+	if queue == "" {
+		if queues := s.snapshotQueues(); len(queues) > 0 {
+			queue = queues[0]
+		}
+	}
+	s.mu.Lock()
+	if s.unservedPauseUntil == nil {
+		s.unservedPauseUntil = make(map[string]time.Time)
+	}
+	if s.yielding == nil {
+		s.yielding = make(map[string]bool)
+	}
+	s.yielding[queue] = true
+	s.unservedPauseUntil[queue] = now.Add(unservedQueueYield)
+	s.mu.Unlock()
+	return queue
+}
+
+// A read that began before the pause can still be blocked inside
+// XREADGROUP. Wait for it to finish before publishing the replacement, so
+// this same source cannot claim its own requeue while a serving peer polls.
+func (s *RedisSource) waitForQueueDrain(ctx context.Context, queue string) error {
+	defer func() {
+		s.mu.Lock()
+		delete(s.yielding, queue)
+		s.unservedPauseUntil[queue] = time.Now().Add(unservedQueueYield)
+		s.mu.Unlock()
+	}()
+	for {
+		s.mu.RLock()
+		active := s.activeReads[queue]
+		s.mu.RUnlock()
+		if active == 0 {
+			return nil
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // EnableWake subscribes to the node's Pub/Sub wake channel and routes Next
@@ -436,6 +557,20 @@ func (s *RedisSource) Ack(ctx context.Context, job *Job) error {
 // Nack indicates job failure.
 // For Redis, this updates status but does NOT ACK - allowing retry or DLQ.
 func (s *RedisSource) Nack(ctx context.Context, job *Job, err error) error {
+	var unserved *InferenceUnservedError
+	if errors.As(err, &unserved) {
+		if statusErr := s.client.SetJobStatus(ctx, job.ID, "retry", map[string]any{"reason": "engine_not_serving"}); statusErr != nil {
+			return statusErr
+		}
+		queue := s.yieldUnservedQueue(job.SourceQueue, time.Now())
+		if drainErr := s.waitForQueueDrain(ctx, queue); drainErr != nil {
+			return drainErr
+		}
+		if requeueErr := s.client.RequeueUnservedOnQueue(ctx, job.SourceQueue, job.MessageID); requeueErr != nil {
+			return requeueErr
+		}
+		return nil
+	}
 	s.client.SetJobStatus(ctx, job.ID, "failed", jobprivacy.FailureData(job.Type, job.Payload, err, nil))
 	// Don't ACK - let it retry or go to DLQ on next read
 	return nil
@@ -494,6 +629,11 @@ func (s *RedisSource) Client() *redisclient.Client {
 	return s.client
 }
 
+// ConsumerGroup returns the consumer group the source consumes as.
+func (s *RedisSource) ConsumerGroup() string {
+	return s.config.ConsumerGroup
+}
+
 // QueueNames returns the list of queues being consumed.
 func (s *RedisSource) QueueNames() []string {
 	return s.snapshotQueues()
@@ -537,6 +677,25 @@ func (s *RedisSource) AddQueue(ctx context.Context, queue string) error {
 	s.queueNames = append(s.queueNames, queue)
 	s.mu.Unlock()
 	s.log("info", "   - Added queue: %s", queue)
+	return nil
+}
+
+// RemoveQueue stops future polls on a shared queue. Pending entries are left
+// in the consumer group for a serving peer to reclaim.
+func (s *RedisSource) RemoveQueue(queue string) error {
+	if s.config.PinnedQueue != "" && queue == s.config.PinnedQueue {
+		return fmt.Errorf("cannot remove pinned control queue")
+	}
+	s.mu.Lock()
+	for i, q := range s.queueNames {
+		if q == queue {
+			s.queueNames = append(s.queueNames[:i], s.queueNames[i+1:]...)
+			s.mu.Unlock()
+			s.log("info", "   - Left queue: %s", queue)
+			return nil
+		}
+	}
+	s.mu.Unlock()
 	return nil
 }
 
