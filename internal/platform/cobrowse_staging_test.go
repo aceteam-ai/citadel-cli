@@ -309,17 +309,17 @@ func TestStagedFilesNeverReachPersistentProfileSeal(t *testing.T) {
 
 func TestChooserEventsRecordAndClear(t *testing.T) {
 	s := &cobrowseSession{id: "s", state: SessionRunning}
-	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(42), "mode": "selectMultiple"})
+	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(42), "mode": "selectMultiple"}, "")
 	st, _ := s.statusBase()
 	if st.FileChooser == nil || st.FileChooser.BackendNodeID != 42 || !st.FileChooser.Multiple || st.FileChooser.OpenedAt == "" {
 		t.Fatalf("pending chooser = %+v", st.FileChooser)
 	}
-	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(7), "mode": "selectSingle"})
+	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(7), "mode": "selectSingle"}, "")
 	if st, _ = s.statusBase(); st.FileChooser.BackendNodeID != 7 || st.FileChooser.Multiple {
 		t.Fatalf("latest chooser should win: %+v", st.FileChooser)
 	}
 	// Garbage never records.
-	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"mode": "selectSingle"})
+	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"mode": "selectSingle"}, "")
 	// Filling a different node leaves it pending; filling that node clears it.
 	s.clearChooserFor(99)
 	if st, _ = s.statusBase(); st.FileChooser == nil {
@@ -330,12 +330,12 @@ func TestChooserEventsRecordAndClear(t *testing.T) {
 		t.Fatalf("set_file_input on the node should clear it: %+v", st.FileChooser)
 	}
 	// A navigation clears it; a subframe navigation does not.
-	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(8), "mode": "selectSingle"})
-	s.handleChooserEvent("Page.frameNavigated", map[string]any{"frame": map[string]any{"id": "x", "parentId": "main"}})
+	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(8), "mode": "selectSingle"}, "")
+	s.handleChooserEvent("Page.frameNavigated", map[string]any{"frame": map[string]any{"id": "x", "parentId": "main"}}, "")
 	if st, _ = s.statusBase(); st.FileChooser == nil {
 		t.Fatal("a subframe navigation must not clear the chooser")
 	}
-	s.handleChooserEvent("Page.frameNavigated", map[string]any{"frame": map[string]any{"id": "main"}})
+	s.handleChooserEvent("Page.frameNavigated", map[string]any{"frame": map[string]any{"id": "main"}}, "")
 	if st, _ = s.statusBase(); st.FileChooser != nil {
 		t.Fatalf("main-frame navigation should clear it: %+v", st.FileChooser)
 	}

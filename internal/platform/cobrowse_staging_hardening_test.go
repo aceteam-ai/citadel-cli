@@ -127,7 +127,7 @@ func TestSetFileInputRefusesNodeThatIsNotThePendingChooser(t *testing.T) {
 		t.Fatalf("no chooser pending: %v", err)
 	}
 	s, _ := m.sessionForAction(st.ID)
-	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(7), "mode": "selectSingle", "frameId": "F1"})
+	s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(7), "mode": "selectSingle", "frameId": "F1"}, "")
 	if _, err := m.SetFileInput(st.ID, "", 42, "a.pdf", "http://example.test/"); err == nil || !strings.Contains(err.Error(), "pending file chooser") {
 		t.Fatalf("a different node must be refused: %v", err)
 	}
