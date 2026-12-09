@@ -310,6 +310,18 @@ func restartAllServices() {
 		}
 		fmt.Printf("🔄 Restarting service: %s\n", service.Name)
 
+		// aceteam-ai/citadel-cli#2067: refuse the compose invocation when the
+		// node workspace cannot be resolved -- a workspace-binding compose must
+		// never interpolate its ${CITADEL_WORKSPACE:-...} home default. Every
+		// other citadel `up` call site is guarded too (startService via
+		// composeEnvForStrictServiceStart, controlcenter start/restart,
+		// module_update composeUpDetached, compose_refresh
+		// enginePortRecreator, bridge up/force-recreate up).
+		if err := requireWorkspaceForComposeUp(); err != nil {
+			fmt.Fprintf(os.Stderr, "   ❌ Failed to restart service %s: %v\n", service.Name, err)
+			continue
+		}
+
 		restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "restart")
 		composeCmd := composeCommandFor(rt, restartArgs...)
 		var output []byte

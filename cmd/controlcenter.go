@@ -1735,6 +1735,14 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				// v2.57.0 (#426). composeEnvForService additionally supplies the
 				// #1023 CITADEL_<SVC>_BIND entry so a `bind: all` engine started
 				// from the TUI is not silently reverted to loopback.
+				// aceteam-ai/citadel-cli#2067: refuse the up itself when the workspace
+				// cannot be resolved; the compose run must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot start %s: %w", name, err)
+				}
 				ccCmd := composeCommandFor(rt, composeArgs...)
 				ccCmd.Env = composeEnvForService(name)
 				return ccCmd.Run()
@@ -1834,6 +1842,14 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 				// being silently reverted to loopback.
 				if w := serviceBindExposureWarning(service, configDir); w != "" {
 					clilog.Writef("warning", "%s", w)
+				}
+				// aceteam-ai/citadel-cli#2067: refuse the force-recreate up itself when
+				// the workspace cannot be resolved; it must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot restart %s: %w", name, err)
 				}
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")
 				cmd := composeCommandFor(rt, restartArgs...)

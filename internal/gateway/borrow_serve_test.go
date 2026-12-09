@@ -357,3 +357,59 @@ func TestBorrow_FullChainThroughBuildHandler(t *testing.T) {
 		t.Fatalf("status = %d through BuildHandler, want 200 (categoryForPath must always-allow /borrow/)", rec.Code)
 	}
 }
+
+// TestBorrow_Identity_ServesEmbeddingSpec pins #1270's serving-side wiring: an
+// embedding provider that advertises its dtype/dim spec has it carried
+// additively through the identity advertisement, so a requester can run the
+// model-identity check (MatchEmbedding) before borrowing.
+func TestBorrow_Identity_ServesEmbeddingSpec(t *testing.T) {
+	up := newUpstreamStub(t, 200, "{}")
+	p := embeddingProvider(up.addr)
+	p.Embedding = func() *serviceborrow.EmbeddingSpec {
+		return &serviceborrow.EmbeddingSpec{Dtype: "F32", Dim: 768}
+	}
+	cfg := baseCfg(up, nil)
+	cfg.Providers["embedding"] = p
+	gw := borrowTestServer(t, &borrowAuthResolver{id: sameOwnerID()}, cfg)
+	rec := httptest.NewRecorder()
+	gw.mux.ServeHTTP(rec, borrowReq(http.MethodGet, serviceborrow.IdentityPath("embedding"), ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var adv serviceborrow.Advertisement
+	if err := json.Unmarshal(rec.Body.Bytes(), &adv); err != nil {
+		t.Fatalf("decode advertisement: %v", err)
+	}
+	if adv.Embedding == nil || adv.Embedding.Dtype != "F32" || adv.Embedding.Dim != 768 {
+		t.Fatalf("advertisement embedding spec = %+v, want F32/768", adv.Embedding)
+	}
+	// The served spec must satisfy the exact requirement the issue pins.
+	err := adv.MatchEmbedding(serviceborrow.ServiceIdentity{Kind: "embedding", Model: "gte"}, "float32", 768)
+	if err != nil {
+		t.Fatalf("served spec must satisfy a float32/768 requirement: %v", err)
+	}
+}
+
+// TestBorrow_Identity_NoEmbeddingSpecOmitted pins the additive contract: a
+// provider without an Embedding hook (e.g. transcription, or an embedding node
+// that cannot confirm its identity) omits the field entirely, and a
+// dim-constrained requester then refuses it.
+func TestBorrow_Identity_NoEmbeddingSpecOmitted(t *testing.T) {
+	up := newUpstreamStub(t, 200, "{}")
+	gw := borrowTestServer(t, &borrowAuthResolver{id: sameOwnerID()}, baseCfg(up, nil))
+	rec := httptest.NewRecorder()
+	gw.mux.ServeHTTP(rec, borrowReq(http.MethodGet, serviceborrow.IdentityPath("embedding"), ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var adv serviceborrow.Advertisement
+	if err := json.Unmarshal(rec.Body.Bytes(), &adv); err != nil {
+		t.Fatalf("decode advertisement: %v", err)
+	}
+	if adv.Embedding != nil {
+		t.Fatalf("embedding spec must be absent without the hook, got %+v", adv.Embedding)
+	}
+	if err := adv.MatchEmbedding(serviceborrow.ServiceIdentity{Kind: "embedding", Model: "gte"}, "float32", 768); err == nil {
+		t.Fatal("a dtype-constrained requester must refuse an advertisement with no spec")
+	}
+}
