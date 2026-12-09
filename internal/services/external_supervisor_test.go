@@ -77,6 +77,32 @@ func TestClassifyExternalSupervisor(t *testing.T) {
 			wantSystemOwned: true,
 		},
 		{
+			// An LXC/incus guest runs its own systemd; its ollama.service only
+			// shares the NAME of a host unit. Not a host system-manager unit.
+			name:            "lxc guest ollama.service is not system-owned",
+			target:          "0::/lxc.payload.guest1/system.slice/ollama.service",
+			self:            "0::/system.slice/citadel-worker.service",
+			wantUnit:        "ollama.service",
+			wantExternal:    true,
+			wantSystemOwned: false,
+		},
+		{
+			name:            "nspawn machine ollama.service is not system-owned",
+			target:          "0::/machine.slice/systemd-nspawn@guest1.service/payload/system.slice/ollama.service",
+			self:            "0::/system.slice/citadel-worker.service",
+			wantUnit:        "ollama.service",
+			wantExternal:    true,
+			wantSystemOwned: false,
+		},
+		{
+			name:            "systemd-in-docker ollama.service is not system-owned",
+			target:          "0::/system.slice/docker-0123abcd.scope/system.slice/ollama.service",
+			self:            "0::/system.slice/citadel-worker.service",
+			wantUnit:        "ollama.service",
+			wantExternal:    true,
+			wantSystemOwned: false,
+		},
+		{
 			name:            "cgroup v1 multi-line resolves the systemd hierarchy",
 			target:          v1Ollama,
 			self:            v1Citadel,
@@ -117,31 +143,40 @@ func TestClassifyExternalSupervisor(t *testing.T) {
 }
 
 // TestSystemManagerOwned drives the pure attribution predicate directly with
-// fabricated cgroup paths -- no /proc reads. Any user.slice or user@<uid>.service
-// segment BEFORE the unit leaf disqualifies system-manager ownership.
+// fabricated cgroup paths -- no /proc reads. Only the host shape
+// /system.slice/<unit> (plus delegated non-unit sub-cgroups) is accepted; any
+// per-user or nested-manager prefix disqualifies the unit.
 func TestSystemManagerOwned(t *testing.T) {
 	cases := []struct {
+		name string
 		path string
 		unit string
 		want bool
 	}{
-		{path: "/system.slice/ollama.service", unit: "ollama.service", want: true},
-		{path: "/system.slice/ollama.service/subcg", unit: "ollama.service", want: true},
-		{path: "/user.slice/user-1000.slice/user@1000.service/app.slice/ollama.service", unit: "ollama.service", want: false},
-		{path: "/user.slice/user-1000.slice/user@1000.service/ollama.service", unit: "ollama.service", want: false},
-		// user.slice higher up without a user@ unit still disqualifies.
-		{path: "/user.slice/user-1000.slice/ollama.service", unit: "ollama.service", want: false},
-		// A segment merely NAMED like a user manager but not a real uid unit
-		// (user@abc.service) is not the user-manager marker.
-		{path: "/system.slice/user@abc.service/ollama.service", unit: "ollama.service", want: true},
-		// The unit leaf itself matching user@ is not a "before the leaf" segment.
-		{path: "/system.slice/user@1000.service", unit: "user@1000.service", want: true},
-		{path: "", unit: "ollama.service", want: true},
+		{name: "host unit", path: "/system.slice/ollama.service", unit: "ollama.service", want: true},
+		{name: "host unit delegated sub-cgroup", path: "/system.slice/ollama.service/subcg", unit: "ollama.service", want: true},
+		{name: "host unit nested sub-cgroups", path: "/system.slice/ollama.service/a/b", unit: "ollama.service", want: true},
+		{name: "user manager app slice", path: "/user.slice/user-1000.slice/user@1000.service/app.slice/ollama.service", unit: "ollama.service", want: false},
+		{name: "user manager", path: "/user.slice/user-1000.slice/user@1000.service/ollama.service", unit: "ollama.service", want: false},
+		{name: "user slice without manager", path: "/user.slice/user-1000.slice/ollama.service", unit: "ollama.service", want: false},
+		{name: "lxc payload guest", path: "/lxc.payload.guest1/system.slice/ollama.service", unit: "ollama.service", want: false},
+		{name: "lxc payload guest sub-cgroup", path: "/lxc.payload.guest1/system.slice/ollama.service/subcg", unit: "ollama.service", want: false},
+		{name: "nspawn machine guest", path: "/machine.slice/systemd-nspawn@guest1.service/payload/system.slice/ollama.service", unit: "ollama.service", want: false},
+		{name: "systemd in docker", path: "/system.slice/docker-0123abcd.scope/system.slice/ollama.service", unit: "ollama.service", want: false},
+		{name: "unit under another host service", path: "/system.slice/lxc.service/payload/ollama.service", unit: "ollama.service", want: false},
+		{name: "unit under a nested slice", path: "/system.slice/system-ollama.slice/ollama.service", unit: "ollama.service", want: false},
+		{name: "unit name mismatch", path: "/system.slice/other.service", unit: "ollama.service", want: false},
+		{name: "nested manager inside a host unit", path: "/system.slice/ollama.service/payload/system.slice", unit: "ollama.service", want: false},
+		{name: "relative path", path: "system.slice/ollama.service", unit: "ollama.service", want: false},
+		{name: "empty path", path: "", unit: "ollama.service", want: false},
+		{name: "empty unit", path: "/system.slice/ollama.service", unit: "", want: false},
 	}
 	for _, tc := range cases {
-		if got := systemManagerOwned(tc.path, tc.unit); got != tc.want {
-			t.Errorf("systemManagerOwned(%q, %q) = %v, want %v", tc.path, tc.unit, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if got := systemManagerOwned(tc.path, tc.unit); got != tc.want {
+				t.Errorf("systemManagerOwned(%q, %q) = %v, want %v", tc.path, tc.unit, got, tc.want)
+			}
+		})
 	}
 }
 

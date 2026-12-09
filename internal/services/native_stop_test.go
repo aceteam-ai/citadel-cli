@@ -629,6 +629,9 @@ func withFabricatedCgroupSupervisor(t *testing.T, cgroupByPID map[int]string) {
 const (
 	fabricatedSystemOllamaCgroup = "0::/system.slice/ollama.service"
 	fabricatedUserOllamaCgroup   = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ollama.service"
+	fabricatedLXCOllamaCgroup    = "0::/lxc.payload.guest1/system.slice/ollama.service"
+	fabricatedNspawnOllamaCgroup = "0::/machine.slice/systemd-nspawn@guest1.service/payload/system.slice/ollama.service"
+	fabricatedDockerOllamaCgroup = "0::/system.slice/docker-0123abcd.scope/system.slice/ollama.service"
 )
 
 // TestExternalServiceProcessesIgnoresUserManagerOwnedUnit pins the
@@ -731,5 +734,52 @@ func TestExternalServiceProcessesMixedSystemAndUserOwnership(t *testing.T) {
 	}
 	if len(pids) != 0 {
 		t.Errorf("pids = %v, want none: no unit may claim the mixed PID set", pids)
+	}
+}
+
+// TestExternalServiceProcessesRefusesNestedGuestUnit pins the nested-systemd
+// rule: a guest (LXC/incus, nspawn, systemd-in-docker) running its own
+// ollama.service shares only the unit NAME with the host's ollama.service. Its
+// PIDs must never merge into the host unit's attribution; the whole set is
+// unattributable (no unit, no PIDs), so the guest's VRAM cannot justify
+// stopping the host unit.
+func TestExternalServiceProcessesRefusesNestedGuestUnit(t *testing.T) {
+	guests := map[string]string{
+		"lxc":    fabricatedLXCOllamaCgroup,
+		"nspawn": fabricatedNspawnOllamaCgroup,
+		"docker": fabricatedDockerOllamaCgroup,
+	}
+	for label, guestCgroup := range guests {
+		t.Run(label, func(t *testing.T) {
+			bin := uniqueBinaryName(t)
+			name := registerTestEngine(t, NativeService{Name: bin, Binary: bin, Port: 1})
+
+			origList := listProcesses
+			listProcesses = func() ([]processEntry, error) {
+				return []processEntry{
+					{pid: 41051, cmdline: bin + " serve"},
+					{pid: 41052, cmdline: bin + " serve"},
+				}, nil
+			}
+			t.Cleanup(func() { listProcesses = origList })
+
+			// Guest alone: externally managed, but no host unit to name.
+			withFabricatedCgroupSupervisor(t, map[int]string{41052: guestCgroup})
+			unit, pids, external := ExternalServiceProcesses(name)
+			if !external || unit != "" || len(pids) != 0 {
+				t.Errorf("guest only: ExternalServiceProcesses = (%q, %v, %t), want (\"\", none, true)", unit, pids, external)
+			}
+
+			// Host unit plus a same-named guest unit: must not collapse into
+			// the host unit with the guest's PID.
+			withFabricatedCgroupSupervisor(t, map[int]string{
+				41051: fabricatedSystemOllamaCgroup,
+				41052: guestCgroup,
+			})
+			unit, pids, external = ExternalServiceProcesses(name)
+			if !external || unit != "" || len(pids) != 0 {
+				t.Errorf("host+guest: ExternalServiceProcesses = (%q, %v, %t), want (\"\", none, true)", unit, pids, external)
+			}
+		})
 	}
 }

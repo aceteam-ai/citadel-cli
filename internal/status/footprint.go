@@ -14,7 +14,6 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/apps"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
-	nativesvc "github.com/aceteam-ai/citadel-cli/internal/services"
 )
 
 // footprintCollectTimeout bounds the batched stats/nvidia-smi execs so a hung
@@ -712,14 +711,22 @@ func (c *Collector) attachFootprints(status *NodeStatus) {
 // candidate and reservations would silently ignore the VRAM it holds. Only the
 // externally-supervised PIDs are queried; a citadel-started process is already
 // covered by the container/subtree path above.
+//
+// A service carrying an ExternalUnit gets its footprint ONLY from that unit's
+// own PIDs. Any footprint attached earlier (e.g. a running citadel-<name>
+// container's VRAM) is dropped first: otherwise, when the external evidence is
+// ambiguous or the unit changed since status collection, the container's VRAM
+// would stand in for the unit's and justify stopping a unit that frees nothing.
 func (c *Collector) attachExternalFootprints(status *NodeStatus) {
 	pidsByName := map[string][]int{}
-	for _, svc := range status.Services {
+	for i := range status.Services {
+		svc := &status.Services[i]
 		if svc.Status != ServiceStatusRunning || svc.ExternalUnit == "" {
 			continue
 		}
-		_, pids, ok := nativesvc.ExternalServiceProcesses(svc.Name)
-		if ok && len(pids) > 0 {
+		svc.Footprint = nil
+		unit, pids, ok := externalServiceProcesses(svc.Name)
+		if ok && unit == svc.ExternalUnit && len(pids) > 0 {
 			pidsByName[svc.Name] = pids
 		}
 	}
@@ -731,6 +738,9 @@ func (c *Collector) attachExternalFootprints(status *NodeStatus) {
 	defer cancel()
 	footprints := CollectProcessFootprints(ctx, pidsByName)
 	for i := range status.Services {
+		if _, attributed := pidsByName[status.Services[i].Name]; !attributed {
+			continue
+		}
 		fp, ok := footprints[status.Services[i].Name]
 		if !ok {
 			continue

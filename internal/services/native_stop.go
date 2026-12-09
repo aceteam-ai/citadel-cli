@@ -388,10 +388,11 @@ func matchingProcessExternallyManaged(service NativeService) (string, bool) {
 
 // ExternalSupervisorUnitForService reports the host systemd unit owning a live
 // process for this native service, when that process is managed outside citadel.
-// It is the read-side counterpart of ErrNativeExternallyManaged and feeds
-// status.ServiceInfo.ExternalUnit, the allowlist key for host-unit eviction. A
-// true result with an empty unit means externally managed but spread across
-// several units; there is then no evictable unit to name.
+// It is the read-side counterpart of ErrNativeExternallyManaged, for stop
+// guidance only: it may name a per-user unit, so it must NOT feed
+// status.ServiceInfo.ExternalUnit (the eviction allowlist key comes from
+// ExternalServiceProcesses). A true result with an empty unit means externally
+// managed but spread across several units.
 func ExternalSupervisorUnitForService(serviceName string) (string, bool) {
 	service, ok := NativeServices[serviceName]
 	if !ok {
@@ -407,8 +408,10 @@ func ExternalSupervisorUnitForService(serviceName string) (string, bool) {
 //
 // A bool true with an empty unit means "externally managed, but not attributable
 // to one unit": matching processes span more than one host unit, or at least
-// one of them belongs to a per-user systemd manager (user@<uid>.service under
-// user.slice/, which plain `systemctl stop` does not control). Callers must
+// one of them is not a host system-manager unit at /system.slice/<unit> (a
+// per-user manager's unit under user.slice/, or a nested guest systemd's unit
+// in an LXC/incus, nspawn or docker cgroup that only shares the host unit's
+// name; plain `systemctl stop` controls neither). Callers must
 // treat that as no evictable unit (never pick one) while still refusing to
 // manage the engine as if citadel started it. Attributing all of the PIDs to
 // the first unit seen would let another unit's VRAM justify stopping a unit
@@ -441,8 +444,8 @@ func externalServiceProcesses(service NativeService) (string, []int, bool) {
 			continue
 		}
 		if !systemOwned {
-			// Owned by a per-user systemd manager: externally managed, but
-			// not attributable to a system-manager unit citadel could stop.
+			// Owned by a per-user or nested systemd manager: externally
+			// managed, but not attributable to a host unit citadel could stop.
 			// Same ambiguous result as multi-unit evidence: no unit, no PIDs.
 			return "", nil, true
 		}
