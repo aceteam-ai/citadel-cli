@@ -75,6 +75,11 @@ const (
 // bytes (standard base64). It is a retained-copy secret: see jobprivacy.BytesKey.
 const CobrowseStageBytesKey = jobprivacy.BytesKey
 
+// CobrowseExtractMaxCharsKey is the extract action's optional output bound. The
+// node applies it inside the page, before text or requested attributes cross
+// CDP; the value covers both together. Absent means unbounded (legacy) output.
+const CobrowseExtractMaxCharsKey = "max_chars"
+
 // CobrowseSessionHandler handles COBROWSE_SESSION jobs by delegating to the node's
 // CobrowseSessionManager singleton.
 type CobrowseSessionHandler struct {
@@ -409,7 +414,11 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if selector == "" {
 			return nil, fmt.Errorf("extract requires a 'selector' field")
 		}
-		result, page, err := mgr.ExtractTarget(id, job.Payload["target_id"], selector, parseAttrNames(job.Payload["attrs"]))
+		maxChars, err := parseExtractMaxChars(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		result, page, err := mgr.ExtractTargetBounded(id, job.Payload["target_id"], selector, parseAttrNames(job.Payload["attrs"]), maxChars)
 		if err != nil {
 			return nil, err
 		}
@@ -559,6 +568,21 @@ func parseClickCoords(payload map[string]string) (x, y *float64, hasCoords bool,
 		return nil, nil, false, fmt.Errorf("click 'y' is not a number: %w", yerr)
 	}
 	return &xf, &yf, true, nil
+}
+
+// parseExtractMaxChars reads the extract action's optional max_chars bound. An
+// absent or empty field means no bound, preserving legacy output for callers
+// that do not send one. A negative or non-numeric value is an input error.
+func parseExtractMaxChars(payload map[string]string) (int, error) {
+	raw := strings.TrimSpace(payload[CobrowseExtractMaxCharsKey])
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("extract 'max_chars' must be a non-negative integer")
+	}
+	return n, nil
 }
 
 // parseAttrNames splits the extract action's optional "attrs" field (a

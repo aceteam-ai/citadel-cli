@@ -30,7 +30,7 @@ type ExtractResult struct {
 	// Element.getAttribute's null-to-caller contract), not a missing key --
 	// so a caller can distinguish "asked for, absent" from "never asked for".
 	Attrs map[string]string `json:"attrs,omitempty"`
-	// Truncated is true when ExtractBounded cut Text at its character limit.
+	// Truncated is true when a bound cut Text or a requested attribute value.
 	Truncated bool `json:"truncated,omitempty"`
 }
 
@@ -838,67 +838,13 @@ func (m *CobrowseSessionManager) Extract(id, selector string, attrs []string) (E
 	return result, err
 }
 
-// ExtractBounded is Extract with the text cut to maxChars inside the page (so an
-// oversized document never crosses CDP whole) and Truncated reported. It refuses
-// to return a "value" attribute from a password input. maxChars <= 0 means no
-// limit.
+// ExtractBounded is Extract with text and requested attributes cut to maxChars
+// inside the page (so an oversized document or attribute never crosses CDP
+// whole) and Truncated reported. It refuses to return a "value" attribute from a
+// password input. maxChars <= 0 means no limit.
 func (m *CobrowseSessionManager) ExtractBounded(id, selector string, attrs []string, maxChars int) (ExtractResult, error) {
-	s, err := m.sessionForAction(id)
-	if err != nil {
-		return ExtractResult{}, err
-	}
-	p, err := s.pinAction()
-	if err != nil {
-		return ExtractResult{}, err
-	}
-	if attrs == nil {
-		attrs = []string{}
-	}
-	attrsJSON, err := json.Marshal(attrs)
-	if err != nil {
-		return ExtractResult{}, err
-	}
-	expr := fmt.Sprintf(`(function(){
-		var el = document.querySelector(%s);
-		if (!el) return null;
-		var names = %s;
-		var isPassword = (el instanceof HTMLInputElement) && String(el.type).toLowerCase() === "password";
-		for (var i = 0; i < names.length; i++) {
-			if (isPassword && String(names[i]).toLowerCase() === "value") return {password: true};
-		}
-		var attrs = {};
-		for (var j = 0; j < names.length; j++) {
-			attrs[names[j]] = el.getAttribute(names[j]) || "";
-		}
-		var text = (el.innerText !== undefined ? el.innerText : el.textContent) || "";
-		var max = %d;
-		var truncated = false;
-		if (max > 0 && text.length > max) { text = text.slice(0, max); truncated = true; }
-		return {text: text, attrs: attrs, truncated: truncated};
-	})()`, jsStringLiteral(selector), string(attrsJSON), maxChars)
-	val, err := runtimeEvaluate(p, expr)
-	if err != nil {
-		return ExtractResult{}, err
-	}
-	obj, ok := val.(map[string]any)
-	if !ok {
-		return ExtractResult{}, fmt.Errorf("no element matches selector %q", selector)
-	}
-	if pw, _ := obj["password"].(bool); pw {
-		return ExtractResult{}, ErrPasswordValue
-	}
-	text, _ := obj["text"].(string)
-	truncated, _ := obj["truncated"].(bool)
-	result := ExtractResult{Text: text, Truncated: truncated}
-	if rawAttrs, ok := obj["attrs"].(map[string]any); ok && len(rawAttrs) > 0 {
-		result.Attrs = make(map[string]string, len(rawAttrs))
-		for k, v := range rawAttrs {
-			if sv, ok := v.(string); ok {
-				result.Attrs[k] = sv
-			}
-		}
-	}
-	return result, nil
+	result, _, err := m.extractTarget(id, "", selector, attrs, maxChars, true)
+	return result, err
 }
 
 // PageState reads the session's current URL and document.readyState. It is an
@@ -1085,12 +1031,76 @@ func extractElement(p pin, selector string, attrNames []string) (ExtractResult, 
 	if err != nil {
 		return ExtractResult{}, err
 	}
+	return decodeExtractValue(selector, val)
+}
+
+// extractElementBounded is extractElement with one character budget shared by
+// the element's text and every requested attribute. The clipping happens in the
+// page, before the value crosses CDP, so a huge node or attribute never reaches
+// the job stream whole. Text is taken first, then attributes in the caller's
+// order. A password field's value is refused before anything is read.
+func extractElementBounded(p pin, selector string, attrNames []string, maxChars int) (ExtractResult, error) {
+	if attrNames == nil {
+		attrNames = []string{}
+	}
+	attrsJSON, err := json.Marshal(attrNames)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	expr := fmt.Sprintf(`(function(){
+		var el = document.querySelector(%s);
+		if (!el) return null;
+		var names = %s;
+		var isPassword = (el instanceof HTMLInputElement) && String(el.type).toLowerCase() === "password";
+		for (var i = 0; i < names.length; i++) {
+			if (isPassword && String(names[i]).toLowerCase() === "value") return {password: true};
+		}
+		var max = %d;
+		var remaining = max > 0 ? max : -1;
+		var truncated = false;
+		var text = (el.innerText !== undefined ? el.innerText : el.textContent) || "";
+		if (remaining >= 0 && text.length > remaining) {
+			text = text.slice(0, remaining);
+			truncated = true;
+			remaining = 0;
+		} else if (remaining > 0) {
+			remaining -= text.length;
+		}
+		var attrs = {};
+		for (var j = 0; j < names.length; j++) {
+			var v = el.getAttribute(names[j]) || "";
+			if (remaining >= 0 && v.length > remaining) {
+				v = v.slice(0, remaining);
+				truncated = true;
+				remaining = 0;
+			} else if (remaining > 0) {
+				remaining -= v.length;
+			}
+			attrs[names[j]] = v;
+		}
+		return {text: text, attrs: attrs, truncated: truncated};
+	})()`, jsStringLiteral(selector), string(attrsJSON), maxChars)
+
+	val, err := runtimeEvaluate(p, expr)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	return decodeExtractValue(selector, val)
+}
+
+// decodeExtractValue turns the page's extract object into an ExtractResult. The
+// password marker is checked before any text or attribute is copied out.
+func decodeExtractValue(selector string, val any) (ExtractResult, error) {
 	obj, ok := val.(map[string]any)
 	if !ok {
 		return ExtractResult{}, fmt.Errorf("no element matches selector %q", selector)
 	}
+	if pw, _ := obj["password"].(bool); pw {
+		return ExtractResult{}, ErrPasswordValue
+	}
 	text, _ := obj["text"].(string)
-	result := ExtractResult{Text: text}
+	truncated, _ := obj["truncated"].(bool)
+	result := ExtractResult{Text: text, Truncated: truncated}
 	if rawAttrs, ok := obj["attrs"].(map[string]any); ok && len(rawAttrs) > 0 {
 		result.Attrs = make(map[string]string, len(rawAttrs))
 		for k, v := range rawAttrs {
