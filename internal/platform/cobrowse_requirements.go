@@ -51,7 +51,6 @@ func cobrowseRequirementsFor(goos string) []string {
 		}
 	case "darwin":
 		return []string{
-			"macOS",
 			fmt.Sprintf("Google Chrome, Microsoft Edge, Chromium or Chrome Canary %d or newer, in /Applications, ~/Applications or on PATH", MinHeadlessBrowserMajor),
 			"a home directory (session files live under ~/Library/Caches/Citadel)",
 		}

@@ -18,7 +18,7 @@ func TestCobrowseRequirementsPerOS(t *testing.T) {
 		wantCount int
 	}{
 		{"windows", []string{"Windows 10 or 11", "Microsoft Edge", "Google Chrome", min, "policy"}, []string{"Xvfb", "/Applications"}, 3},
-		{"darwin", []string{"Google Chrome", "Microsoft Edge", "Chromium", "/Applications", min, "~/Library/Caches/Citadel"}, []string{"Xvfb", "Windows"}, 3},
+		{"darwin", []string{"Google Chrome", "Microsoft Edge", "Chromium", "/Applications", min, "~/Library/Caches/Citadel"}, []string{"Xvfb", "Windows"}, 2},
 		{"linux", []string{"google-chrome", "chromium", "Xvfb", EnvCobrowseDisplay}, []string{"Edge", "/Applications"}, 2},
 	}
 	for _, c := range cases {
