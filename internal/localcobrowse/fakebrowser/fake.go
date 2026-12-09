@@ -137,12 +137,31 @@ func (f *Fake) Type(id, _ string) (platform.CobrowseSessionStatus, error) {
 	_, err := f.agent(id, "type")
 	return f.status(id, err)
 }
+func (f *Fake) TypeWith(id, _ string, o platform.TypeOptions) (platform.CobrowseSessionStatus, error) {
+	call := "type"
+	if o.Selector != "" {
+		call += " " + o.Selector
+	}
+	if o.Clear {
+		call += " clear"
+	}
+	_, err := f.agent(id, call)
+	return f.status(id, err)
+}
 func (f *Fake) Select(id, sel, v, l string) (platform.SelectResult, error) {
 	_, err := f.agent(id, "select "+sel)
 	return platform.SelectResult{Value: v, Label: l}, err
 }
 func (f *Fake) Key(id, k string) (platform.CobrowseSessionStatus, error) {
 	_, err := f.agent(id, "key "+k)
+	return f.status(id, err)
+}
+func (f *Fake) KeyWith(id, k string, modifiers int) (platform.CobrowseSessionStatus, error) {
+	call := "key " + k
+	if modifiers != 0 {
+		call += fmt.Sprintf(" modifiers %d", modifiers)
+	}
+	_, err := f.agent(id, call)
 	return f.status(id, err)
 }
 func (f *Fake) Scroll(id, _ string, _, _ *float64, _, _ float64) (platform.CobrowseSessionStatus, error) {

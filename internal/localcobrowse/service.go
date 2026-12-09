@@ -78,10 +78,14 @@ type Browser interface {
 	NavigateAsHuman(id, url string) (platform.CobrowseSessionStatus, error)
 	Click(id, selector string, x, y *float64) (platform.CobrowseSessionStatus, error)
 	Type(id, text string) (platform.CobrowseSessionStatus, error)
+	// TypeWith inserts into a selector target, optionally replacing its content.
+	TypeWith(id, text string, o platform.TypeOptions) (platform.CobrowseSessionStatus, error)
 	Select(id, selector, value, label string) (platform.SelectResult, error)
 	// InspectTarget describes what an action would act on, without acting.
 	InspectTarget(id string, p platform.TargetProbe) (platform.TargetInfo, error)
 	Key(id, key string) (platform.CobrowseSessionStatus, error)
+	// KeyWith presses a key with a CDP modifier bitmask.
+	KeyWith(id, key string, modifiers int) (platform.CobrowseSessionStatus, error)
 	Scroll(id, selector string, x, y *float64, dx, dy float64) (platform.CobrowseSessionStatus, error)
 	ExtractBounded(id, selector string, attrs []string, maxChars int) (platform.ExtractResult, error)
 	Screenshot(id string) (string, error)
@@ -149,6 +153,10 @@ type Event struct {
 	URL       string // target URL for start/navigate
 	Selector  string
 	TextLen   int // type: length only, never the text
+	// Cleared is true for a type that replaced the field's content (including
+	// an empty text that only cleared it). Modifiers is the CDP key mask.
+	Cleared   bool
+	Modifiers int
 	Outcome   string
 	Error     string
 	// Agent is the connected MCP client's name at the time of the call.
@@ -630,10 +638,10 @@ func (s *Service) finish(ev Event, err error) {
 
 func isRefusal(err error) bool {
 	for _, e := range []error{ErrApprovalRequired, ErrApprovalDenied, ErrApprovalExpired, ErrApprovalRevoked,
-		ErrCommitApprovalRequired, ErrCommitPending, ErrCommitDenied, ErrNoPendingCommit, ErrUnknownPage, ErrTargetTooLarge, ErrTargetUnverifiable, ErrPageChanged, ErrTypeNewline,
+		ErrCommitApprovalRequired, ErrCommitPending, ErrCommitDenied, ErrNoPendingCommit, ErrUnknownPage, ErrTargetTooLarge, ErrTargetUnverifiable, ErrPageChanged, ErrTypeNewline, ErrTypeTargetRefused,
 		ErrHumanDriving, ErrOnlyUserHandsBack, ErrRateLimited, ErrTooManySessions, ErrNavigationRefused,
 		ErrProfilesUnavailable, ErrSessionLocked, ErrProfileInUse,
-		platform.ErrHandedOff, platform.ErrPasswordValue} {
+		platform.ErrHandedOff, platform.ErrPasswordValue, platform.ErrTypeEmptyText, platform.ErrSelectorTooLong, platform.ErrModifiersOutRange, platform.ErrKeyChordNotAllowed} {
 		if errors.Is(err, e) {
 			return true
 		}
@@ -1164,6 +1172,30 @@ func (s *Service) Type(ctx context.Context, id, text, goal string) (ActionResult
 	return res, err
 }
 
+// TypeWith inserts into a selector target, or replaces the focused field's
+// content when clear is set (W). The text itself is never audited.
+func (s *Service) TypeWith(ctx context.Context, id, text, selector string, clear bool, goal string) (ActionResult, error) {
+	ev := Event{SessionID: id, Action: "type", Class: "W", Goal: goal, Selector: selector, TextLen: len([]rune(text)), Cleared: clear}
+	if strings.ContainsAny(text, "\r\n") {
+		s.finish(ev, ErrTypeNewline)
+		return ActionResult{}, ErrTypeNewline
+	}
+	if text == "" && !clear {
+		s.finish(ev, platform.ErrTypeEmptyText)
+		return ActionResult{}, platform.ErrTypeEmptyText
+	}
+	if len(selector) > platform.MaxCobrowseSelectorLen {
+		s.finish(ev, platform.ErrSelectorTooLong)
+		return ActionResult{}, platform.ErrSelectorTooLong
+	}
+	res, err := s.writeAction(ctx, &ev, actionRef{Kind: "type", Selector: selector, Clear: clear}, func() error {
+		_, err := s.cfg.Browser.TypeWith(id, text, platform.TypeOptions{Selector: selector, Clear: clear})
+		return err
+	})
+	s.finish(ev, err)
+	return res, err
+}
+
 // Select chooses an option in a native select (W).
 func (s *Service) Select(ctx context.Context, id, selector, value, label, goal string) (ActionResult, error) {
 	ev := Event{SessionID: id, Action: "select", Class: "W", Goal: goal, Selector: selector}
@@ -1183,6 +1215,22 @@ func (s *Service) Key(ctx context.Context, id, key, goal string) (ActionResult, 
 	ev := Event{SessionID: id, Action: "key", Class: "W", Goal: goal}
 	res, err := s.writeAction(ctx, &ev, actionRef{Kind: "key", Key: key}, func() error {
 		_, err := s.cfg.Browser.Key(id, key)
+		return err
+	})
+	s.finish(ev, err)
+	return res, err
+}
+
+// KeyWith presses one key with a CDP modifier bitmask (W). A chord outside the
+// allowlist is refused before any gate, so it costs no budget.
+func (s *Service) KeyWith(ctx context.Context, id, key string, modifiers int, goal string) (ActionResult, error) {
+	ev := Event{SessionID: id, Action: "key", Class: "W", Goal: goal, Modifiers: modifiers}
+	if err := platform.CheckKeyChord(key, modifiers); err != nil {
+		s.finish(ev, err)
+		return ActionResult{}, err
+	}
+	res, err := s.writeAction(ctx, &ev, actionRef{Kind: "key", Key: key, Modifiers: modifiers}, func() error {
+		_, err := s.cfg.Browser.KeyWith(id, key, modifiers)
 		return err
 	})
 	s.finish(ev, err)
@@ -1275,8 +1323,10 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 				}
 			}
 		}
-		dec := Classify(a.Kind, a.Key, t)
+		dec := ClassifyRef(a, t)
 		switch dec.Class {
+		case ClassRefused:
+			return ActionResult{}, refusal{fmt.Errorf("%w: %s", ErrTypeTargetRefused, dec.Reason)}
 		case ClassNavigate:
 			navigation = true
 			if dec.Domain != pageDomain {
@@ -1288,6 +1338,11 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 			return ActionResult{}, s.authorizeCommit(ev, ss, a, t, dec, pageDomain, targetID)
 		}
 		fp0, class0 = fingerprint(a, t), dec.Class
+		// The Activity panel names the edited field; only the element's own
+		// label is kept, never what was typed.
+		if a.Kind == "type" && ev.Label == "" {
+			ev.Label = sanitizeLabel(t.Name)
+		}
 	}
 	// Any input can load a page through page script, even when the target is
 	// classified as a fill, so a page-load slot is reserved under the lock
@@ -1314,7 +1369,7 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 			releaseNav()
 			return ActionResult{}, err
 		}
-		if err != nil || fingerprint(a, t2) != fp0 || Classify(a.Kind, a.Key, t2).Class != class0 {
+		if err != nil || fingerprint(a, t2) != fp0 || ClassifyRef(a, t2).Class != class0 {
 			releaseNav()
 			return ActionResult{}, ErrPageChanged
 		}
@@ -2228,7 +2283,7 @@ func (s *Service) ApproveCommit(ctx context.Context, id, commitID string) error 
 		return err
 	}
 	ev := Event{SessionID: id, Action: a.Kind, Class: "W", Selector: a.Selector, URL: a.URL,
-		Domain: pc.domain, Fingerprint: pc.fp[:16], Label: pc.label}
+		Domain: pc.domain, Fingerprint: pc.fp[:16], Label: pc.label, Modifiers: a.Modifiers}
 	refund, err := s.spendBudget(a.Kind == "navigate")
 	if err != nil {
 		s.finish(hev, err)
@@ -2325,7 +2380,7 @@ func (s *Service) dispatchCommit(id string, a actionRef) error {
 	case "click":
 		_, err = s.cfg.Browser.Click(id, a.Selector, a.X, a.Y)
 	case "key":
-		_, err = s.cfg.Browser.Key(id, a.Key)
+		_, err = s.cfg.Browser.KeyWith(id, a.Key, a.Modifiers)
 	case "select":
 		_, err = s.cfg.Browser.Select(id, a.Selector, a.Value, a.Label)
 	case "navigate":
