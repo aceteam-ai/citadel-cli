@@ -115,7 +115,7 @@ func matchPeer(peers []network.PeerInfo, name string, allowPrefix bool) (network
 	}
 	if len(near) > 0 {
 		sort.Strings(near)
-		return network.PeerInfo{}, fmt.Errorf("peer '%s' %w; peers are named by their mesh name (did you mean %s?)", name, errPeerNotFound, strings.Join(near, " or "))
+		return network.PeerInfo{}, fmt.Errorf("peer '%s' %w; did you mean %s?", name, errPeerNotFound, strings.Join(near, " or "))
 	}
 	return network.PeerInfo{}, fmt.Errorf("peer '%s' %w", name, errPeerNotFound)
 }
