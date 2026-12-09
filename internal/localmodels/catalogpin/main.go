@@ -51,13 +51,14 @@ type catalogModel struct {
 var (
 	revisionRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	sha256RE   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	licenseRE  = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
 )
 
 func main() {
 	models := make([]catalogModel, 0, len(curated))
 	client := &http.Client{Timeout: 2 * time.Minute}
 	for _, entry := range curated {
-		model, err := pinModel(client, entry.repo, entry.file)
+		model, err := pinModel(client, apiBase, entry.repo, entry.file)
 		if err != nil {
 			fail(err)
 		}
@@ -80,7 +81,7 @@ func main() {
 	fmt.Printf("wrote %s with %d models\n", outPath, len(models))
 }
 
-func pinModel(client *http.Client, repo, file string) (catalogModel, error) {
+func pinModel(client *http.Client, base, repo, file string) (catalogModel, error) {
 	var info struct {
 		ID       string `json:"id"`
 		Sha      string `json:"sha"`
@@ -89,19 +90,20 @@ func pinModel(client *http.Client, repo, file string) (catalogModel, error) {
 			License string `json:"license"`
 		} `json:"cardData"`
 	}
-	if err := getJSON(client, apiBase+"/models/"+repo, &info); err != nil {
+	if err := getJSON(client, base+"/models/"+repo, &info); err != nil {
 		return catalogModel{}, fmt.Errorf("%s: %w", repo, err)
 	}
 	if info.ID != repo {
 		return catalogModel{}, fmt.Errorf("%s: upstream id %q differs", repo, info.ID)
 	}
 	switch gated := info.Gated.(type) {
-	case nil, bool:
-		if gated == true {
+	case nil:
+	case bool:
+		if gated {
 			return catalogModel{}, fmt.Errorf("%s: repository is gated", repo)
 		}
 	case string:
-		if gated != "false" && gated != "manual" {
+		if gated != "false" {
 			return catalogModel{}, fmt.Errorf("%s: repository is gated (%q)", repo, gated)
 		}
 	default:
@@ -110,8 +112,8 @@ func pinModel(client *http.Client, repo, file string) (catalogModel, error) {
 	if !revisionRE.MatchString(info.Sha) {
 		return catalogModel{}, fmt.Errorf("%s: revision %q is not a commit SHA", repo, info.Sha)
 	}
-	if info.CardData.License == "" {
-		return catalogModel{}, fmt.Errorf("%s: no license in model card", repo)
+	if !licenseRE.MatchString(info.CardData.License) {
+		return catalogModel{}, fmt.Errorf("%s: invalid license %q", repo, info.CardData.License)
 	}
 
 	var tree []struct {
@@ -122,7 +124,7 @@ func pinModel(client *http.Client, repo, file string) (catalogModel, error) {
 			Size int64  `json:"size"`
 		} `json:"lfs"`
 	}
-	if err := getJSON(client, apiBase+"/models/"+repo+"/tree/main?recursive=true", &tree); err != nil {
+	if err := getJSON(client, base+"/models/"+repo+"/tree/"+info.Sha+"?recursive=true", &tree); err != nil {
 		return catalogModel{}, fmt.Errorf("%s tree: %w", repo, err)
 	}
 	for _, entry := range tree {

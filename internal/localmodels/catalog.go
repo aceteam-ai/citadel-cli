@@ -47,8 +47,9 @@ func (m CatalogModel) ResolveURL(name string) (string, error) {
 var (
 	catalogRevision = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	catalogSHA256   = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	catalogRepo     = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	catalogFileName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	catalogRepo     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	catalogFileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	catalogLicense  = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
 )
 
 // ValidateCatalog refuses a catalog that is empty, unordered, duplicated or
@@ -71,6 +72,9 @@ func ValidateCatalog(models []CatalogModel) error {
 		}
 		if strings.TrimSpace(m.License) == "" {
 			return fmt.Errorf("catalog entry %s: missing license", m.Repo)
+		}
+		if !catalogLicense.MatchString(m.License) {
+			return fmt.Errorf("catalog entry %s: invalid license %q", m.Repo, m.License)
 		}
 		if len(m.Files) == 0 {
 			return fmt.Errorf("catalog entry %s: no files", m.Repo)

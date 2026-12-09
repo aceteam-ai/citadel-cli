@@ -21,49 +21,71 @@ func TestCuratedCatalogLoadsAndValidates(t *testing.T) {
 }
 
 func TestValidateCatalogRejectsBadPins(t *testing.T) {
-	good := CatalogModel{
-		Repo:     "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
-		Revision: "9217f5db79a29953eb74d5343926648285ec7e67",
-		License:  "Apache-2.0",
-		Files:    []CatalogFile{{Name: "model-q4_k_m.gguf", Size: 491400032, SHA256: strings.Repeat("ab", 32)}},
+	good := func() CatalogModel {
+		return CatalogModel{
+			Repo:     "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+			Revision: "9217f5db79a29953eb74d5343926648285ec7e67",
+			License:  "Apache-2.0",
+			Files:    []CatalogFile{{Name: "model-q4_k_m.gguf", Size: 491400032, SHA256: strings.Repeat("ab", 32)}},
+		}
 	}
+	clone := func(m CatalogModel) CatalogModel {
+		m.Files = append([]CatalogFile(nil), m.Files...)
+		return m
+	}
+
+	// Positive control: an unmodified model must validate.
+	if err := ValidateCatalog([]CatalogModel{good()}); err != nil {
+		t.Fatalf("positive control rejected: %v", err)
+	}
+
 	for _, tc := range []struct {
-		name   string
-		mutate func(*CatalogModel)
+		name    string
+		mutate  func(*CatalogModel)
+		wantErr string
 	}{
-		{"empty catalog", nil},
-		{"branch revision", func(m *CatalogModel) { m.Revision = "main" }},
-		{"short revision", func(m *CatalogModel) { m.Revision = strings.Repeat("a", 39) }},
-		{"missing license", func(m *CatalogModel) { m.License = "" }},
-		{"bad repo", func(m *CatalogModel) { m.Repo = "../etc/passwd" }},
-		{"no files", func(m *CatalogModel) { m.Files = nil }},
-		{"path in file name", func(m *CatalogModel) { m.Files[0].Name = "../evil.gguf" }},
-		{"slash in file name", func(m *CatalogModel) { m.Files[0].Name = "sub/model.gguf" }},
-		{"zero size", func(m *CatalogModel) { m.Files[0].Size = 0 }},
-		{"bad digest", func(m *CatalogModel) { m.Files[0].SHA256 = strings.Repeat("ab", 31) }},
-		{"duplicate repo", nil},
+		{"branch revision", func(m *CatalogModel) { m.Revision = "main" }, "revision"},
+		{"short revision", func(m *CatalogModel) { m.Revision = strings.Repeat("a", 39) }, "revision"},
+		{"missing license", func(m *CatalogModel) { m.License = "" }, "license"},
+		{"escape in license", func(m *CatalogModel) { m.License = "Apache-2.0\x1b[31m" }, "license"},
+		{"newline in license", func(m *CatalogModel) { m.License = "Apache-2.0\n" }, "license"},
+		{"bad repo", func(m *CatalogModel) { m.Repo = "../etc/passwd" }, "repo"},
+		{"dotdot repo", func(m *CatalogModel) { m.Repo = "../.." }, "repo"},
+		{"no files", func(m *CatalogModel) { m.Files = nil }, "files"},
+		{"path in file name", func(m *CatalogModel) { m.Files[0].Name = "../evil.gguf" }, "file name"},
+		{"slash in file name", func(m *CatalogModel) { m.Files[0].Name = "sub/model.gguf" }, "file name"},
+		{"dotdot file name", func(m *CatalogModel) { m.Files[0].Name = ".." }, "file name"},
+		{"zero size", func(m *CatalogModel) { m.Files[0].Size = 0 }, "size"},
+		{"bad digest", func(m *CatalogModel) { m.Files[0].SHA256 = strings.Repeat("ab", 31) }, "SHA256"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			switch tc.name {
-			case "empty catalog":
-				if err := ValidateCatalog(nil); err == nil {
-					t.Fatal("empty catalog accepted")
-				}
-				return
-			case "duplicate repo":
-				dup := good
-				if err := ValidateCatalog([]CatalogModel{good, dup}); err == nil {
-					t.Fatal("duplicate repo accepted")
-				}
-				return
-			}
-			bad := good
+			bad := clone(good())
 			tc.mutate(&bad)
-			if err := ValidateCatalog([]CatalogModel{bad}); err == nil {
+			err := ValidateCatalog([]CatalogModel{bad})
+			if err == nil {
 				t.Fatal("invalid catalog accepted")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not name %q", err, tc.wantErr)
 			}
 		})
 	}
+
+	t.Run("empty catalog", func(t *testing.T) {
+		if err := ValidateCatalog(nil); err == nil {
+			t.Fatal("empty catalog accepted")
+		}
+	})
+
+	t.Run("duplicate repo", func(t *testing.T) {
+		err := ValidateCatalog([]CatalogModel{good(), good()})
+		if err == nil {
+			t.Fatal("duplicate repo accepted")
+		}
+		if !strings.Contains(err.Error(), "duplicate repo") {
+			t.Fatalf("error %q does not name the duplicate repo", err)
+		}
+	})
 }
 
 func TestCatalogModelResolveURL(t *testing.T) {
