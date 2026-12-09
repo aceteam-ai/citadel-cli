@@ -66,9 +66,11 @@ const (
 
 // TokenInfo is the content of TokenFile.
 type TokenInfo struct {
-	Port  int    `json:"port"`
-	Token string `json:"token"`
-	PID   int    `json:"pid"`
+	Port      int    `json:"port"`
+	Token     string `json:"token"`
+	PID       int    `json:"pid"`
+	Start     int64  `json:"start,omitempty"`
+	AppHosted bool   `json:"app_hosted,omitempty"`
 }
 
 // Config configures a Server.
@@ -92,10 +94,17 @@ type Config struct {
 	// single-use /open code, with the setup routes in place of the session
 	// routes. Service may then be nil.
 	Setup *SetupConfig
+	// AppHosted marks a setup server owned by the desktop app. Only that
+	// server answers the authenticated handoff probe.
+	AppHosted bool
 	// PrivateDir overrides the private subdir name (default PrivateDirName).
 	PrivateDir string
 	// MaxSessions is reported to the setup page through /api/summary.
 	MaxSessions int
+	// NodePermissions, when set, serves the Files and Shell toggles for this
+	// PC's AceTeam node on both the setup page and the viewer
+	// (citadel-cli#1867 C5). Nil hides them.
+	NodePermissions *NodePermissionHooks
 }
 
 // Server is the loopback viewer.
@@ -197,12 +206,27 @@ func (s *Server) Close() {
 		_ = srv.Shutdown(ctx)
 	}
 	if s.cfg.TokenDir != "" {
-		_ = os.Remove(filepath.Join(s.privateDir(), TokenFile))
+		if s.cfg.Setup == nil || s.cfg.AppHosted {
+			s.removeOwnedTokenFile()
+		}
 		s.mu.Lock()
 		for code := range s.launchFiles {
 			s.removeLaunchFileLocked(code)
 		}
 		s.mu.Unlock()
+	}
+}
+
+func (s *Server) removeOwnedTokenFile() {
+	path := filepath.Join(s.privateDir(), TokenFile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var info TokenInfo
+	if json.Unmarshal(data, &info) == nil && info.PID == os.Getpid() && info.Port == s.Port() &&
+		subtle.ConstantTimeCompare([]byte(info.Token), []byte(s.mint)) == 1 {
+		_ = os.Remove(path)
 	}
 }
 
@@ -226,10 +250,16 @@ func (s *Server) writeTokenFile() error {
 	if s.cfg.TokenDir == "" {
 		return nil
 	}
+	// A browser setup server never owns the handoff token file: only an
+	// app-hosted server does, so a second `local setup` cannot clobber a live
+	// app-hosted token (no browser setup route reads it).
+	if s.cfg.Setup != nil && !s.cfg.AppHosted {
+		return nil
+	}
 	if err := platform.EnsurePrivateDir(s.privateDir()); err != nil {
 		return fmt.Errorf("viewer token dir: %w", err)
 	}
-	data, _ := json.Marshal(TokenInfo{Port: s.Port(), Token: s.mint, PID: os.Getpid()})
+	data, _ := json.Marshal(TokenInfo{Port: s.Port(), Token: s.mint, PID: os.Getpid(), Start: platform.ProcessIdentityToken(), AppHosted: s.cfg.Setup != nil && s.cfg.AppHosted})
 	tmp := filepath.Join(s.privateDir(), TokenFile+".tmp")
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -387,8 +417,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /open", s.handleOpen)
 	mux.HandleFunc("GET /{$}", s.withCookie(s.handleIndex))
 	mux.HandleFunc("GET /assets/{file}", s.withCookie(s.handleAsset))
+	s.nodePermissionRoutes(mux)
 	if s.cfg.Setup != nil {
 		s.setupRoutes(mux)
+		if s.cfg.AppHosted {
+			mux.HandleFunc("GET /api/app-hosted", s.handleAppHostedProbe)
+		}
 		return s.guard(mux)
 	}
 	mux.HandleFunc("GET /api/state", s.withCookie(s.withCSRF(s.handleState)))
@@ -399,6 +433,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/mint", s.handleMint)
 	mux.HandleFunc("GET /api/summary", s.handleSummary)
 	return s.guard(mux)
+}
+
+func (s *Server) handleAppHostedProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Origin") != "" {
+		forbid(w, "browser probe")
+		return
+	}
+	nonce := r.Header.Get(setupNonceHeader)
+	if !validSetupNonce(nonce) {
+		forbid(w, "bad nonce")
+		return
+	}
+	w.Header().Set(setupProofHeader, setupProof(s.mint, nonce))
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // guard enforces Host and Origin on every request.
@@ -515,9 +563,9 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("file")
 	var ctype string
 	switch name {
-	case "app.js", "open.js", "setup.js":
+	case "app.js", "open.js", "setup.js", "permissions.js":
 		ctype = "text/javascript; charset=utf-8"
-	case "app.css":
+	case "app.css", "setup.css":
 		ctype = "text/css; charset=utf-8"
 	default:
 		http.NotFound(w, r)
@@ -631,7 +679,9 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	case "deny-commit":
 		err = svc.DenyCommit(id, body.Commit)
 	case "deny":
-		err = svc.Deny(id)
+		err = svc.DenyDomain(id, body.Domain)
+	case "ask-again":
+		err = svc.AskAgain(id, body.Domain)
 	case "revoke":
 		err = svc.Revoke(id)
 	case "take-control":

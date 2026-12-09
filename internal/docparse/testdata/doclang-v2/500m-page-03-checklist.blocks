@@ -1,0 +1,5 @@
+title [100,80,370,100] "SETUP CHECKLIST"
+text [100,158,782,338] "1. Unpack the unit and check the parts\n2. Connect the power cable\n3. Attach the network cable\n4. Press and hold the start button\n5. Wait for the green light\n6. Run the self test"
+text [100,388,190,408] "Notes"
+text [102,436,854,492] "If the light stays amber, restart the unit and repeat steps four and five."
+other [100,926,208,950] "Page 3"

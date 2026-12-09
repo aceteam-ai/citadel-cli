@@ -44,6 +44,9 @@ type fakeBrowser struct {
 	// InspectTarget call.
 	onClick   func()
 	onInspect func()
+	// preHandoff runs (outside the lock) before the browser Handoff, so a test
+	// can hold the user's handover half-way through.
+	preHandoff func()
 	// inspectErr, when set and returning an error, fails InspectTarget.
 	inspectErr func() error
 }
@@ -252,6 +255,9 @@ func (f *fakeBrowser) InspectTarget(id string, _ platform.TargetProbe) (platform
 	return platform.TargetInfo{Resolved: true, Tag: "div", PageURL: s.url}, nil
 }
 func (f *fakeBrowser) Handoff(id string) (platform.CobrowseSessionStatus, error) {
+	if f.preHandoff != nil {
+		f.preHandoff()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sessions[id].human = true
@@ -410,6 +416,211 @@ func TestApprovalDeniedExpiredRevokedAreDistinct(t *testing.T) {
 	_ = svc.Revoke(id)
 	if err := write(); !errors.Is(err, ErrApprovalRevoked) {
 		t.Errorf("revoked: %v", err)
+	}
+}
+
+func TestDenyCooldownBindsNewSessions(t *testing.T) {
+	c := &clock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
+	svc, fb, _ := newTestService(t, func(cfg *Config) { cfg.Now = c.now; cfg.IdleLifetime = 72 * time.Hour })
+	click := func(id string) error { _, err := svc.Click(ctx, id, "#x", nil, nil, "g"); return err }
+
+	a, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := click(a.SessionID); !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("first write should ask: %v", err)
+	}
+	if err := svc.Deny(a.SessionID); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(fb.calls)
+	if err := click(b.SessionID); !errors.Is(err, ErrApprovalDenied) {
+		t.Fatalf("a new session must inherit the deny: got %v", err)
+	}
+	if len(fb.calls) != before {
+		t.Fatalf("the refused write reached the browser: %v", fb.calls[before:])
+	}
+	if v := svc.Sessions(b.SessionID)[0]; v.ApprovalAsked || v.Approval != "denied" {
+		t.Fatalf("a deny must not raise a new card: %+v", v)
+	}
+
+	c.add(DefaultDenyCooldown + time.Second)
+	if err := click(b.SessionID); !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("after the cooldown the write should ask again: %v", err)
+	}
+	if v := svc.Sessions(b.SessionID)[0]; !v.ApprovalAsked {
+		t.Fatalf("after the cooldown the viewer should ask: %+v", v)
+	}
+}
+
+func TestOwnerDenyCoversExpiredAndRevokedSessions(t *testing.T) {
+	c := &clock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
+	svc, fb, _ := newTestService(t, func(cfg *Config) { cfg.Now = c.now; cfg.IdleLifetime = 72 * time.Hour })
+	click := func(id string) error { _, err := svc.Click(ctx, id, "#x", nil, nil, "g"); return err }
+
+	// The expired case: a session approved before the deny must refuse the
+	// write with approval_denied and raise no fresh card during the cooldown.
+	a, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := click(a.SessionID); !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("first write should ask: %v", err)
+	}
+	if err := svc.ApproveDomain(a.SessionID, "a.test", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	c.add(time.Hour + time.Second) // the approval expires
+	b, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DenyDomain(b.SessionID, "a.test"); err != nil {
+		t.Fatal(err)
+	}
+	before := len(fb.calls)
+	if err := click(a.SessionID); !errors.Is(err, ErrApprovalDenied) {
+		t.Fatalf("an expired session must inherit the owner-wide deny: got %v", err)
+	}
+	if len(fb.calls) != before {
+		t.Fatalf("the refused write reached the browser: %v", fb.calls[before:])
+	}
+	if v := svc.Sessions(a.SessionID)[0]; v.ApprovalAsked {
+		t.Fatalf("a deny must not raise a fresh card for an expired session: %+v", v)
+	}
+	if err := svc.HumanStop(a.SessionID); err != nil {
+		t.Fatal(err)
+	}
+
+	// A session that holds a live approval keeps writing even after another
+	// session denies the domain: the deny does not end that approval.
+	e, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApproveDomain(e.SessionID, "a.test", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DenyDomain(b.SessionID, "a.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := click(e.SessionID); err != nil {
+		t.Fatalf("a live approval must survive another session's deny: %v", err)
+	}
+	if v := svc.Sessions(e.SessionID)[0]; v.Approval != "approved" {
+		t.Fatalf("a live approval must stay approved during the cooldown: %+v", v)
+	}
+	if err := svc.HumanStop(e.SessionID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The revoked case: same expectation after the agent asks and the human
+	// revokes, then another session denies the domain.
+	d, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApproveDomain(d.SessionID, "a.test", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Revoke(d.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DenyDomain(b.SessionID, "a.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := click(d.SessionID); !errors.Is(err, ErrApprovalDenied) {
+		t.Fatalf("a revoked session must inherit the owner-wide deny: got %v", err)
+	}
+	if v := svc.Sessions(d.SessionID)[0]; v.ApprovalAsked {
+		t.Fatalf("a deny must not raise a fresh card for a revoked session: %+v", v)
+	}
+}
+
+func TestDenyOnAboutBlankSetsNoRecord(t *testing.T) {
+	c := &clock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
+	svc, _, _ := newTestService(t, func(cfg *Config) { cfg.Now = c.now; cfg.IdleLifetime = 72 * time.Hour })
+
+	a, err := svc.Start(ctx, "", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Deny(a.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	// A deny made while the page is about:blank must not record a deny for a
+	// non-web scheme, so it cannot bind any other, later session there.
+	b, err := svc.Start(ctx, "", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = svc.Click(ctx, b.SessionID, "#x", nil, nil, "g")
+	if v := svc.Sessions(b.SessionID)[0]; v.Approval != "not_requested" || !v.ApprovalAsked {
+		t.Fatalf("an about:blank deny must not block another about:blank session: %+v", v)
+	}
+}
+
+func TestDenyOnIPv6PageBindsOtherSessions(t *testing.T) {
+	c := &clock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
+	svc, _, _ := newTestService(t, func(cfg *Config) { cfg.Now = c.now; cfg.IdleLifetime = 72 * time.Hour })
+
+	// A link-local IPv6 page is still a web page, so a deny there must bind
+	// every session of the owner for the cooldown (citadel-cli#2070).
+	a, err := svc.Start(ctx, "http://[fe80::1]/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Deny(a.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	b, err := svc.Start(ctx, "http://[fe80::1]/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Click(ctx, b.SessionID, "#x", nil, nil, "g"); !errors.Is(err, ErrApprovalDenied) {
+		t.Fatalf("a deny on an IPv6 page must block another session: %v", err)
+	}
+	if v := svc.Sessions(b.SessionID)[0]; v.Approval != "denied" || v.ApprovalAsked {
+		t.Fatalf("an IPv6 deny must not raise a fresh card: %+v", v)
+	}
+}
+
+func TestAskAgainLiftsDenyCooldown(t *testing.T) {
+	c := &clock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
+	svc, _, _ := newTestService(t, func(cfg *Config) { cfg.Now = c.now; cfg.IdleLifetime = 72 * time.Hour })
+	click := func(id string) error { _, err := svc.Click(ctx, id, "#x", nil, nil, "g"); return err }
+
+	a, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := click(a.SessionID); !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("first write should ask: %v", err)
+	}
+	if err := svc.Deny(a.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	b, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := click(b.SessionID); !errors.Is(err, ErrApprovalDenied) {
+		t.Fatalf("the new session should be denied: %v", err)
+	}
+	if err := svc.AskAgain(b.SessionID, "a.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := click(b.SessionID); !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("after a viewer re-ask the write should ask: %v", err)
+	}
+	if v := svc.Sessions(b.SessionID)[0]; !v.ApprovalAsked {
+		t.Fatalf("the viewer should raise a fresh card: %+v", v)
 	}
 }
 

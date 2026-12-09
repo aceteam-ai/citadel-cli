@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cdpdiscovery"
 )
@@ -106,7 +109,7 @@ func (s *cobrowseSession) pinRead(id string) (pin, CobrowseTarget, error) {
 			}
 			p.set.mu.Unlock()
 		}
-		return p, info, nil
+		return p, redactBrowserTarget(info), nil
 	}
 	port, err := s.requireDrivablePort()
 	if err != nil {
@@ -123,7 +126,7 @@ func (s *cobrowseSession) pinRead(id string) (pin, CobrowseTarget, error) {
 		return pin{}, CobrowseTarget{}, err
 	}
 	p := pin{port: port, id: tg.ID, ws: tg.WebSocketDebuggerURL, set: set, session: s, background: true}
-	return p, CobrowseTarget{ID: tg.ID, URL: tg.URL, Title: SanitizeCobrowseTitle(tg.Title)}, nil
+	return p, redactBrowserTarget(CobrowseTarget{ID: tg.ID, URL: tg.URL, Title: SanitizeCobrowseTitle(tg.Title)}), nil
 }
 
 func (t *targetSet) readTarget(ctx context.Context, port int, id string) (cdpdiscovery.Target, error) {
@@ -164,7 +167,17 @@ func (p pin) check() error {
 
 // screenshotPin retains the remote read path for an explicitly pinned page.
 func screenshotPin(p pin) (string, error) {
-	res, err := p.cdp("Page.captureScreenshot", map[string]any{"format": "png"})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := openCDPConn(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	if _, err := cobrowsemask.Install(conn.Call); err != nil {
+		return "", err
+	}
+	res, err := conn.Call("Page.captureScreenshot", map[string]any{"format": "png"})
 	if err != nil {
 		return "", err
 	}
@@ -203,6 +216,16 @@ func (m *CobrowseSessionManager) ScreenshotTarget(id, target string) (string, Co
 
 // ExtractTarget reads an approved background page; it never changes active.
 func (m *CobrowseSessionManager) ExtractTarget(id, target, selector string, attrs []string) (ExtractResult, CobrowseTarget, error) {
+	return m.extractTarget(id, target, selector, attrs, 0, false)
+}
+
+// ExtractTargetBounded is ExtractTarget with text and requested attributes cut to
+// maxChars inside the page. maxChars <= 0 keeps the unbounded behavior.
+func (m *CobrowseSessionManager) ExtractTargetBounded(id, target, selector string, attrs []string, maxChars int) (ExtractResult, CobrowseTarget, error) {
+	return m.extractTarget(id, target, selector, attrs, maxChars, maxChars > 0)
+}
+
+func (m *CobrowseSessionManager) extractTarget(id, target, selector string, attrs []string, maxChars int, bounded bool) (ExtractResult, CobrowseTarget, error) {
 	s, err := m.sessionForAction(id)
 	if err != nil {
 		return ExtractResult{}, CobrowseTarget{}, err
@@ -214,7 +237,12 @@ func (m *CobrowseSessionManager) ExtractTarget(id, target, selector string, attr
 	if err = p.check(); err != nil {
 		return ExtractResult{}, info, err
 	}
-	out, err := extractElement(p, selector, attrs)
+	var out ExtractResult
+	if bounded {
+		out, err = extractElementBounded(p, selector, attrs, maxChars)
+	} else {
+		out, err = extractElement(p, selector, attrs)
+	}
 	if err != nil {
 		return ExtractResult{}, info, err
 	}

@@ -98,6 +98,21 @@ func waitConns(t *testing.T, f *fakeChrome, want int) {
 	t.Fatalf("fake page never saw %d connections", want)
 }
 
+func waitScreencastStarted(t *testing.T, f *fakeChrome) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		started := f.started
+		f.mu.Unlock()
+		if started {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("fake page never started the screencast")
+}
+
 func TestStreamFollowsPopupAndReturnsToOpener(t *testing.T) {
 	a, b := newFakeChrome(), newFakeChrome()
 	defer a.close()
@@ -221,6 +236,10 @@ func TestStreamSurvivesPopupClosingItself(t *testing.T) {
 	sess.set("b", "a", "b")
 	readTargets(t, conn, "b")
 	waitConns(t, b, 1)
+	// A connected CDP socket is not yet a running screencast: the mask now
+	// performs synchronous setup before Page.startScreencast. Close the popup
+	// only after that setup, so this test exercises recovery from a live page.
+	waitScreencastStarted(t, b)
 
 	// Registration only proves that the server accepted the WebSocket. The
 	// client's upgrade read and startScreencast can still be pending. Close an
@@ -253,6 +272,30 @@ func TestStreamSurvivesPopupClosingItself(t *testing.T) {
 	// Still connected: a later page change still reaches the viewer.
 	sess.set("b", "a", "b")
 	readTargets(t, conn, "b")
+}
+
+func TestStreamSurvivesPopupClosingDuringMaskSetup(t *testing.T) {
+	a, b := newFakeChrome(), newFakeChrome()
+	defer a.close()
+	defer b.close()
+	// The popup closes while Page.createIsolatedWorld is in progress, before
+	// Page.startScreencast. Recovery must return to the opener.
+	b.closeOnMethod = "Page.createIsolatedWorld"
+	sess := &fakeTargetSession{fakeSession: &fakeSession{port: 9222, attachable: true},
+		pages: map[string]*fakeChrome{"a": a, "b": b}}
+	sess.set("a", "a")
+	ts := newHarness(t, sess, a)
+	conn, _, err := dialViewer(t, ts, "cb-1")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	readTargets(t, conn, "a")
+	sess.set("b", "a", "b")
+	readTargets(t, conn, "b")
+	time.AfterFunc(400*time.Millisecond, func() { sess.set("a", "a") })
+	readTargets(t, conn, "a")
+	waitConns(t, a, 2)
 }
 
 // Only a manager that tracks pages (local mode) offers page frames and

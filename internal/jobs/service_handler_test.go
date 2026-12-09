@@ -17,7 +17,7 @@ import (
 // node: block and a capabilities: block that must survive reconciliation.
 const preDiffusersManifest = `# citadel.yaml
 node:
-  name: ubuntu-gpu
+  name: linux-node
   tags: [rtx-3090, gpu]
   org_id: org_test
 services:
@@ -94,7 +94,7 @@ func TestReconcileEmbeddedServiceOnMissingManifest(t *testing.T) {
 		t.Fatalf("read reconciled manifest: %v", err)
 	}
 	got := string(raw)
-	for _, want := range []string{"vllm", "ollama", "llamacpp", "tei", "ubuntu-gpu", "org_test", "capabilities", "engines"} {
+	for _, want := range []string{"vllm", "ollama", "llamacpp", "tei", "linux-node", "org_test", "capabilities", "engines"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("reconciled manifest dropped %q:\n%s", want, got)
 		}
@@ -222,7 +222,8 @@ func TestExecuteUnknownServiceStillErrors(t *testing.T) {
 // absolute CITADEL_WORKSPACE to docker compose. The transcribe sidecar compose
 // uses ${CITADEL_WORKSPACE:?...}; without this injection a worker started via
 // --workspace (or the default path) would have no CITADEL_WORKSPACE in its env
-// and compose would fail, leaving the node-local STT path dead.
+// and compose would fail, leaving the node-local STT path dead. The meeting
+// compose has a `:-` default, but citadel still must not rely on it (#1783).
 func TestComposeEnv_InjectsWorkspace(t *testing.T) {
 	h := NewServiceHandlerWithWorkspace("/etc/citadel", "/home/u/citadel-node/workspace")
 	env := h.composeEnv()
@@ -303,7 +304,7 @@ func TestComposeEnv_PUIDTracksHostGetuid(t *testing.T) {
 
 // TestComposeEnv_NoWorkspaceLeavesEnvUntouched verifies that when no workspace
 // is configured we do not inject an empty CITADEL_WORKSPACE (which would mount
-// the wrong path); compose's :? guard should then fail loudly instead.
+// the wrong path); transcribe's :? guard should then fail loudly instead.
 func TestComposeEnv_NoWorkspaceLeavesEnvUntouched(t *testing.T) {
 	h := NewServiceHandler("/etc/citadel")
 	for _, kv := range h.composeEnv() {

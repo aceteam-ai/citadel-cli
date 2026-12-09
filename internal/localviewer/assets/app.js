@@ -57,6 +57,25 @@
     try { return new URL(url).host || url; } catch (e) { return url || ""; }
   }
 
+  // pausedNotice is the wording for a session under an owner-wide deny. Another
+  // session may still hold a live approval on the domain, so it names this
+  // session and the cooldown instead of claiming a global deny.
+  function pausedNotice(s) {
+    return "Agent writes here are paused for this session" +
+      (s.denied_until ? " until " + new Date(s.denied_until).toLocaleTimeString() : "") + ".";
+  }
+
+  // grantText is the status line's grant description. A denied session may
+  // have no grants list at all, so it never assumes one is present.
+  function grantText(s) {
+    if (s.approval === "approved") {
+      return "AI actions allowed on " + (s.domain || "this site") + " until " + new Date(s.grant_expires_at).toLocaleTimeString();
+    }
+    if (s.approval === "denied") return pausedNotice(s);
+    if (s.approval === "revoked") return "AI actions revoked";
+    return "AI actions not approved";
+  }
+
   function render() {
     const uploads = state.uploads;
     $("uploads-state").textContent = uploads ? uploads.reason + (uploads.warning ? ". " + uploads.warning : "") : "";
@@ -95,6 +114,7 @@
       $("session-grant").textContent = "";
       $("waiting").hidden = true;
       $("approval").hidden = true;
+      $("reask").hidden = true;
       $("commit").hidden = true;
       $("commit-result").hidden = true;
       $("hint").textContent = "";
@@ -109,9 +129,7 @@
     $("session-driver").textContent = human ? "You are driving" : "Agent driving";
     $("session-driver").className = human ? "pill human" : "pill";
     $("session-domain").textContent = domainOf(s.url);
-    $("session-grant").textContent = s.approval === "approved"
-      ? "AI actions allowed on " + (s.domain || "this site") + " until " + new Date(s.grant_expires_at).toLocaleTimeString()
-      : (s.approval === "denied" ? "AI actions denied" : (s.approval === "revoked" ? "AI actions revoked" : "AI actions not approved"));
+    $("session-grant").textContent = grantText(s);
 
     const w = $("waiting");
     if (human && s.handoff_reason && s.handoff_reason !== "taken by the user") {
@@ -130,6 +148,11 @@
     $("approval").hidden = !showCard;
     $("approval-site").textContent = askedSite;
     $("approval-domain").textContent = "Session: " + (s.goal || s.session_id);
+    const denied = s.approval === "denied" && !showCard && !s.commit;
+    $("reask").hidden = !denied;
+    if (denied) {
+      $("reask-notice").textContent = pausedNotice(s);
+    }
     $("revoke").hidden = !(s.grants && s.grants.length);
     renderCommit(s);
 
@@ -375,7 +398,14 @@
     const s = (state.sessions || []).find((x) => x.session_id === selected);
     if (selected && s && s.commit) post(selected, "deny-commit", { commit: s.commit.id });
   };
-  $("deny").onclick = () => selected && post(selected, "deny");
+  $("deny").onclick = () => {
+    const s = (state.sessions || []).find((x) => x.session_id === selected);
+    if (selected && s) post(selected, "deny", { domain: s.asked_domain || s.domain || "" });
+  };
+  $("reask-ask").onclick = () => {
+    const s = (state.sessions || []).find((x) => x.session_id === selected);
+    if (selected && s) post(selected, "ask-again", { domain: s.domain || domainOf(s.url) || "" });
+  };
   $("revoke").onclick = () => selected && post(selected, "revoke");
   $("stop").onclick = () => {
     if (!selected) return;

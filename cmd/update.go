@@ -287,7 +287,22 @@ func installUpdate() error {
 	// never restarts anything ("the update flow handles restart on its own
 	// terms"); this is that "own terms" for the manual CLI path: warn loudly by
 	// default, or restart when the operator explicitly opted in via --restart.
+	printManualUserWorkerUpdateNotice(os.Stdout, runtime.GOOS)
 	return warnOrRestartManagedService(updateInstallRestart)
+}
+
+// A manual binary replacement does not restart a separate per-user worker.
+// Keep this conditional guidance read-only: don't probe or stop the worker.
+func printManualUserWorkerUpdateNotice(out io.Writer, goos string) {
+	if goos != "windows" && goos != "darwin" {
+		return
+	}
+	fmt.Fprintln(out, "If a per-user background worker is running, it keeps the OLD version until it restarts.")
+	start := "citadel work --background"
+	if goos == "darwin" {
+		start = "citadel worker start"
+	}
+	fmt.Fprintf(out, "When its current tasks finish, run 'citadel worker stop', then '%s', or sign out and back in.\n", start)
 }
 
 func finishManualNoOp(result update.ApplyResult, out io.Writer, doRestart bool, restart func() error) (bool, error) {

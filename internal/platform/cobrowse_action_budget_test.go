@@ -128,6 +128,18 @@ func startLatencyCDP(t *testing.T, mutate func(*latencyCDP)) *latencyCDP {
 				delay = d
 			}
 			result := map[string]any{}
+			if msg.Method == "Page.getFrameTree" {
+				result = map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}
+			}
+			if msg.Method == "Page.addScriptToEvaluateOnNewDocument" {
+				result = map[string]any{"identifier": "synthetic"}
+			}
+			if msg.Method == "Page.createIsolatedWorld" {
+				result = map[string]any{"executionContextId": 7}
+			}
+			if msg.Method == "DOM.getDocument" {
+				result = map[string]any{"root": map[string]any{"nodeName": "#document"}}
+			}
 			if msg.Method == "Runtime.evaluate" {
 				expr, _ := msg.Params["expression"].(string)
 				for k, d := range f.evalDelay {

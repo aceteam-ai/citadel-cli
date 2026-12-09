@@ -72,7 +72,9 @@ var descriptors = [...]descriptor{
 }
 
 // Key is private source identity, never a Prometheus label. A family-local slot
-// is stable for this collector lifetime. No host names, interface names, paths,
+// is stable for this collector lifetime, except in the Disk and Network
+// families, where slots are reclaimed when a device or interface disappears
+// from a snapshot so churn cannot exhaust the budget. No host names, interface names, paths,
 // PIDs, job IDs, command lines, usernames or process arguments are exported.
 type Reading struct {
 	Metric Metric
@@ -104,6 +106,33 @@ func (l Limits) validate() error {
 	return nil
 }
 
+// fixedSourceFiles is the number of kernel files ProcSource reads outside the
+// thermal-zone walk and the process pins: proc/stat, proc/meminfo,
+// proc/diskstats, proc/net/dev and the cpu0 throttle counter.
+const fixedSourceFiles = 5
+
+// validateBudget cross-checks the mandatory limits against the per-scrape
+// open pattern: fixedSourceFiles fixed reads, one open per MaxSlots
+// thermal-zone probe and one open per process pin. jobCapacity is the
+// JobTracker slot count; every slot exports a key, so it must fit inside
+// MaxSlots or every scrape fails on identity capacity. New calls this for
+// Sources that implement budgetChecker; ProcSource re-checks it on Read as
+// defense in depth.
+func (l Limits) validateBudget(processPins, jobCapacity int) error {
+	if processPins < 0 || jobCapacity < 0 || l.MaxFiles < fixedSourceFiles+l.MaxSlots+processPins || jobCapacity > l.MaxSlots {
+		return errors.New("metrics budget does not cover the scrape pattern")
+	}
+	return nil
+}
+
+// budgetChecker is an optional interface for Sources that can declare their
+// own per-scrape cost. New calls checkBudget right after limits.validate(),
+// so a budget that cannot cover the scrape pattern is refused at construction
+// instead of failing every scrape.
+type budgetChecker interface {
+	checkBudget(Limits) error
+}
+
 var nodeIDPattern = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 
 type Collector struct {
@@ -120,6 +149,11 @@ func New(nodeID string, limits Limits, source Source) (*Collector, error) {
 	}
 	if err := limits.validate(); err != nil {
 		return nil, err
+	}
+	if bc, ok := source.(budgetChecker); ok {
+		if err := bc.checkBudget(limits); err != nil {
+			return nil, err
+		}
 	}
 	c := &Collector{nodeID: nodeID, limits: limits, source: source}
 	for i := range c.slots {
@@ -157,11 +191,34 @@ func (c *Collector) Collect(parent context.Context) (string, error) {
 		}
 	}
 	// Stage slot allocation so failed scrapes cannot consume identity capacity.
+	// Disk and Network keys are reclaimable: only when that family's snapshot
+	// group is Known are keys absent from its readings freed; an unknown or
+	// missing group copies the committed slots unchanged. A new key takes the
+	// lowest free index in 0..MaxSlots-1 and surviving keys never change slot.
+	// Temperature, Process, GPU and Job slots stay stable for the collector
+	// lifetime.
+	live := map[Family]map[string]bool{}
+	for _, f := range []Family{Disk, Network} {
+		if g, ok := snapshot.Groups[f]; ok && g.Known {
+			live[f] = map[string]bool{}
+			for _, r := range g.Readings {
+				live[f][r.Key] = true
+			}
+		}
+	}
 	var pending [familyCount]map[string]int
 	for f, slots := range c.slots {
 		pending[f] = make(map[string]int, len(slots))
-		for k, v := range slots {
-			pending[f][k] = v
+		if live[Family(f)] != nil {
+			for k, v := range slots {
+				if live[Family(f)][k] {
+					pending[f][k] = v
+				}
+			}
+		} else {
+			for k, v := range slots {
+				pending[f][k] = v
+			}
 		}
 	}
 	var lines []string
@@ -196,7 +253,12 @@ func (c *Collector) Collect(parent context.Context) (string, error) {
 				if len(pending[f]) >= c.limits.MaxSlots {
 					return "", errors.New("metrics identity capacity exceeded")
 				}
-				slot = len(pending[f])
+				used := make(map[int]bool, len(pending[f]))
+				for _, s := range pending[f] {
+					used[s] = true
+				}
+				for slot = 0; used[slot]; slot++ {
+				}
 				pending[f][r.Key] = slot
 			}
 			lines = append(lines, fmt.Sprintf("citadel_%s{node_id=%q,slot=%q} %s\n", descriptors[r.Metric].name, c.nodeID, strconv.Itoa(slot), strconv.FormatFloat(r.Value, 'g', -1, 64)))

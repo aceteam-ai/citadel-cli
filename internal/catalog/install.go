@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -116,6 +117,23 @@ func Install(name string, servicesDir string, configOverrides map[string]string)
 // An empty composeSrcPath means the service is host-provisioned (no container)
 // and InstallFromManifest returns ErrNotInstallable.
 func InstallFromManifest(manifest *ServiceManifest, composeSrcPath, servicesDir string, configOverrides map[string]string, interactive, allowPrivileged, untrusted, skipHardening bool) (*InstallResult, error) {
+	return InstallFromManifestWithOptions(manifest, composeSrcPath, servicesDir, configOverrides, interactive, allowPrivileged, untrusted, skipHardening, InstallOptions{})
+}
+
+// InstallOptions carries the caller's knowledge about the install's context.
+type InstallOptions struct {
+	// UpdateInPlace marks a re-install of a module that is already installed and
+	// may still be running (`module update` and its rollback), where the module's
+	// current container is not torn down first. The pre-start host-port and
+	// container-name checks then do not count that module's OWN container as a
+	// conflict. The engine decides ownership (see withoutOwnPorts); a container
+	// that is not provably this module's still conflicts. MODULE_SET does not set
+	// this: it uninstalls the module before it installs.
+	UpdateInPlace bool
+}
+
+// InstallFromManifestWithOptions is InstallFromManifest with caller context.
+func InstallFromManifestWithOptions(manifest *ServiceManifest, composeSrcPath, servicesDir string, configOverrides map[string]string, interactive, allowPrivileged, untrusted, skipHardening bool, opts InstallOptions) (*InstallResult, error) {
 	name := manifest.Name
 
 	// 1. Reject host-provisioned services up front (no compose.yml).
@@ -145,14 +163,21 @@ func InstallFromManifest(manifest *ServiceManifest, composeSrcPath, servicesDir 
 	}
 
 	// 4. Check port conflicts.
-	var conflicts []int
-	for _, p := range manifest.Ports {
-		if CheckPortConflict(p.Host) {
-			conflicts = append(conflicts, p.Host)
+	var conflicts []PortSpec
+	for _, spec := range portsToCheck(manifest, composeSrcPath) {
+		if CheckPortConflictProto(spec.Port, spec.Proto) {
+			conflicts = append(conflicts, spec)
 		}
 	}
+	if opts.UpdateInPlace {
+		var wantHosts map[PortSpec][]string
+		if data, err := os.ReadFile(composeSrcPath); err == nil {
+			wantHosts = ComposePublishedHosts(string(data))
+		}
+		conflicts = withoutOwnPorts(conflicts, name, servicesDir, wantHosts)
+	}
 	if len(conflicts) > 0 {
-		return nil, fmt.Errorf("port conflict: port(s) %v already in use", conflicts)
+		return nil, portConflictError(conflicts, servicesDir)
 	}
 
 	// 4b/4c. Read the resolved compose once for the container-name collision
@@ -175,7 +200,8 @@ func InstallFromManifest(manifest *ServiceManifest, composeSrcPath, servicesDir 
 		// container matching this compose's container_name is a foreign collision
 		// -- refuse with a clear escape hatch. Best-effort (skipped if docker is
 		// unavailable).
-		if cn := ParseComposeContainerName(composeText); cn != "" && ContainerNameConflict(cn) {
+		if cn := ParseComposeContainerName(composeText); cn != "" && containerNameConflictFn(cn) &&
+			!(opts.UpdateInPlace && ownContainerNamed(cn, name, servicesDir)) {
 			return nil, fmt.Errorf("container name '%s' is already in use by another container; "+
 				"remove it (docker rm -f %s) or override the name via the module's compose before installing '%s'",
 				cn, cn, name)
@@ -489,4 +515,67 @@ func writeEnvFile(path string, values map[string]string) error {
 	}
 	content := strings.Join(lines, "\n") + "\n"
 	return os.WriteFile(path, []byte(content), 0600)
+}
+
+// portConflictError renders the install-time host-port conflict error, naming the
+// container that holds each port when the runtime can attribute it
+// (aceteam-ai/citadel-cli#1782). Ownership is judged against the node's
+// installed-services manifest, so the module being installed -- which is not in
+// the manifest yet -- can never be reported as its own managed owner. The
+// protocol is kept so a UDP holder is not blamed for a TCP install (or the
+// reverse).
+func portConflictError(specs []PortSpec, servicesDir string) error {
+	var ports []int
+	seen := map[int]bool{}
+	for _, spec := range specs {
+		if spec.Port > 0 && !seen[spec.Port] {
+			seen[spec.Port] = true
+			ports = append(ports, spec.Port)
+		}
+	}
+	sort.Ints(ports)
+	msg := fmt.Sprintf("port conflict: port(s) %v already in use", ports)
+	if hint := PortConflictHintFor(specs, servicesDir, ""); hint != "" {
+		msg += "\n" + hint
+	}
+	return errors.New(msg)
+}
+
+// portMappingProto normalizes a catalog port mapping's protocol: anything that
+// is not explicitly udp is tcp, matching the engine's default.
+func portMappingProto(proto string) string {
+	if strings.EqualFold(strings.TrimSpace(proto), "udp") {
+		return "udp"
+	}
+	return "tcp"
+}
+
+// portsToCheck lists the host ports a module needs free, each with its protocol:
+// the manifest's declared mappings (TCP unless the mapping says udp), plus any
+// UDP host port the module's compose publishes ("<port>:<port>/udp") that the
+// manifest does not declare. Compose TCP publishes are deliberately not added:
+// the pre-start check has only ever covered the manifest's TCP mappings. A
+// compose that cannot be read adds nothing here; the safety scan that follows
+// reports the read failure.
+func portsToCheck(manifest *ServiceManifest, composeSrcPath string) []PortSpec {
+	seen := map[PortSpec]bool{}
+	var specs []PortSpec
+	for _, p := range manifest.Ports {
+		spec := PortSpec{Port: p.Host, Proto: portMappingProto(p.Protocol)}
+		if !seen[spec] {
+			seen[spec] = true
+			specs = append(specs, spec)
+		}
+	}
+	data, err := os.ReadFile(composeSrcPath)
+	if err != nil {
+		return specs
+	}
+	for _, spec := range ComposePublishedSpecs(string(data)) {
+		if spec.Proto == "udp" && !seen[spec] {
+			seen[spec] = true
+			specs = append(specs, spec)
+		}
+	}
+	return specs
 }

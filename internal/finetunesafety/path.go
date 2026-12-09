@@ -3,11 +3,13 @@
 package finetunesafety
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const HoldFile = "active.hold"
@@ -51,6 +53,34 @@ func WithExclusive(safetyDir string, fn func() error) (err error) {
 		err = errors.Join(err, unlockFileExclusive(f), f.Close())
 	}()
 	return fn()
+}
+
+// AcquireExclusiveWait takes the advisory lock in safetyDir, retrying every
+// poll until it is free or ctx ends. Unlike WithExclusive it waits for a busy
+// lock instead of failing, and it returns the release function so a caller
+// can hold the lock across several steps. Use a directory of its own: a
+// caller already holding another lock in the same directory would wait on
+// itself.
+func AcquireExclusiveWait(ctx context.Context, safetyDir string, poll time.Duration) (release func() error, err error) {
+	if err := os.MkdirAll(safetyDir, 0700); err != nil {
+		return nil, fmt.Errorf("create lock directory: %w", err)
+	}
+	f, err := os.OpenFile(filepath.Join(safetyDir, lockFile), os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open lock: %w", err)
+	}
+	for {
+		lockErr := lockFileExclusive(f)
+		if lockErr == nil {
+			return func() error { return errors.Join(unlockFileExclusive(f), f.Close()) }, nil
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, fmt.Errorf("lock in %s still held: %w (last attempt: %v)", safetyDir, ctx.Err(), lockErr)
+		case <-time.After(poll):
+		}
+	}
 }
 
 // RequireAbsent is the generic reservation-release/startup gate. It fails

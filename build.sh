@@ -104,7 +104,7 @@ for OS in "${PLATFORMS[@]}"; do
 
         # 1. Build the binary
         echo "Building binary..."
-        CGO_ENABLED=0 GOOS=$OS GOARCH=$ARCH go build -ldflags="-X '${VERSION_VAR_PATH}=${VERSION}'" -o "$BINARY_PATH" ./cmd/citadel
+        CGO_ENABLED=0 GOOS=$OS GOARCH=$ARCH go build -tags=ts_omit_peerapiserver -ldflags="-X '${VERSION_VAR_PATH}=${VERSION}'" -o "$BINARY_PATH" ./cmd/citadel
 
         # 2. Copy man page if available (not for Windows)
         if [[ "$OS" != "windows" ]] && [[ -f "$MAN_DIR/citadel.1" ]]; then

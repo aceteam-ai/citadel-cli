@@ -150,6 +150,13 @@ func stopAllServices() {
 		removeLegacyCitadelProject(service.Name)
 	}
 
+	// Every service is now desired-stopped, so this only clears preemption
+	// markers; nothing is restarted. Done after the loop so stopping a
+	// preemptor does not briefly restart a service about to be stopped.
+	for _, service := range manifest.Services {
+		afterOperatorStop(configDir, service.Name, false)
+	}
+
 	fmt.Println("\n🎉 All services stopped.")
 	fmt.Println("   Services stay stopped across restarts. Use 'citadel run <service>' to start one again.")
 }
@@ -231,7 +238,11 @@ func stopSingleService(serviceName string) {
 				fmt.Fprintf(os.Stderr, "⚠️  Could not record stopped state for %s: %v\n", serviceName, err)
 			}
 		}
-		stopNativeAndReport(serviceName)
+		// A host-managed engine that was not stopped still holds the GPU:
+		// restoring the services it preempted would put them beside it.
+		if down := stopNativeAndReport(serviceName); down && foundInManifest {
+			afterOperatorStop(configDir, serviceName, false)
+		}
 		return
 	}
 
@@ -252,6 +263,7 @@ func stopSingleService(serviceName string) {
 		// the legacy "citadel-<name>" compose project, invisible to the no-`-p`
 		// down above.
 		removeLegacyCitadelProject(serviceName)
+		afterOperatorStop(configDir, serviceName, false)
 	} else {
 		// Fallback to direct container stop
 		if err := stopServiceByContainer(serviceName); err != nil {
@@ -269,20 +281,22 @@ var stopNativeServiceFn = internalServices.StopNativeService
 
 // stopNativeAndReport runs the native-engine stop for `citadel stop` and prints
 // the operator-facing result. A host-systemd-owned engine (#1144) yields
-// guidance, not the compose path's false success.
-func stopNativeAndReport(serviceName string) {
+// guidance, not the compose path's false success. It reports whether the
+// engine is down afterwards (false for an externally managed engine).
+func stopNativeAndReport(serviceName string) (down bool) {
 	// Deliberately the PROCESS check, not the serving probe (#649/#677): a wedged
 	// engine that answers nothing is still a live process citadel should stop.
 	if !internalServices.IsNativeServiceRunning(serviceName) {
 		fmt.Printf("✅ Service '%s' is not running.\n", serviceName)
-		return
+		return true
 	}
-	line, _, failed := nativeStopOutcome(serviceName, stopNativeServiceFn(serviceName))
+	line, stopped, failed := nativeStopOutcome(serviceName, stopNativeServiceFn(serviceName))
 	if failed {
 		fmt.Fprintln(os.Stderr, line)
 		os.Exit(1)
 	}
 	fmt.Println(line)
+	return stopped
 }
 
 // nativeStopOutcome maps a StopNativeService result to the CLI's operator-facing
@@ -343,8 +357,8 @@ func stopServiceByCompose(composePath string, remove bool) error {
 	// prior exec.Command("docker", ...) on a docker node.
 	rt := catalog.SelectContainerRuntime()
 	cmd := rt.ComposeCommand(stopComposeArgs(composePath, remove)[1:]...)
-	// Inject CITADEL_WORKSPACE + host-port vars so compose files guarded with
-	// ${VAR:?...} (transcribe/meeting workspace mount, #525) interpolate.
+	// Inject CITADEL_WORKSPACE + host-port vars so compose files that bind-mount
+	// the workspace (transcribe's :? guard, meeting's :- default) interpolate.
 	cmd.Env = composeEnv()
 	output, err := cmd.CombinedOutput()
 	if err != nil {

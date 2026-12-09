@@ -73,6 +73,11 @@ const (
 // bytes (standard base64). It is a retained-copy secret: see jobprivacy.BytesKey.
 const CobrowseStageBytesKey = jobprivacy.BytesKey
 
+// CobrowseExtractMaxCharsKey is the extract action's optional output bound. The
+// node applies it inside the page, before text or requested attributes cross
+// CDP; the value covers both together. Absent means unbounded (legacy) output.
+const CobrowseExtractMaxCharsKey = "max_chars"
+
 // CobrowseSessionHandler handles COBROWSE_SESSION jobs by delegating to the node's
 // CobrowseSessionManager singleton.
 type CobrowseSessionHandler struct {
@@ -82,6 +87,11 @@ type CobrowseSessionHandler struct {
 	// a handler built without a permission source never writes a user file.
 	// Other session actions are not affected.
 	Enabled func() bool
+
+	recoveryNodeID string
+	recoveryOrgID  string
+	recoveryRoot   func() string
+	recoveryOps    func(*nexus.Job) recoveryBrowserOps
 }
 
 func (h *CobrowseSessionHandler) filesAllowed() bool {
@@ -89,7 +99,16 @@ func (h *CobrowseSessionHandler) filesAllowed() bool {
 }
 
 // NewCobrowseSessionHandler constructs an interactive browser-session handler.
-func NewCobrowseSessionHandler() *CobrowseSessionHandler { return &CobrowseSessionHandler{} }
+func NewCobrowseSessionHandler() *CobrowseSessionHandler {
+	return NewCobrowseSessionHandlerForNode("", "")
+}
+
+// NewCobrowseSessionHandlerForNode enables scoped recovery only for a configured
+// node identity and the organization that owns this node's per-node stream.
+// Legacy paid starts without recovery scope retain their path.
+func NewCobrowseSessionHandlerForNode(nodeID, orgID string) *CobrowseSessionHandler {
+	return &CobrowseSessionHandler{recoveryNodeID: nodeID, recoveryOrgID: orgID, recoveryRoot: network.GetNodeConfigDir}
+}
 
 // NewCobrowseSessionHandlerWithManager uses an isolated session manager. Production
 // uses NewCobrowseSessionHandler and the node-wide tracked manager.
@@ -157,6 +176,9 @@ func decorateTargetResult(out []byte, st platform.CobrowseSessionStatus) ([]byte
 		targets = []platform.CobrowseTarget{}
 	}
 	result["targets"], result["open_targets"], result["features"] = targets, len(targets), st.Features
+	if st.Interstitial != "" {
+		result["interstitial"] = st.Interstitial
+	}
 	return json.Marshal(result)
 }
 
@@ -168,6 +190,10 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 	// Log the action and profile name only; the "pin" field is a secret and is
 	// never logged here or passed anywhere but nodevault's Unlock.
 	ctx.Log("info", "     - [Job %s] browser-session action: %s", job.ID, action)
+
+	if action == "job_status" || action == "stop_by_job_id" || (action == "start" && hasRecoveryScope(job)) {
+		return h.recoverJob(action, job, mgr)
+	}
 
 	switch action {
 	case "capabilities":
@@ -265,25 +291,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if err != nil {
 			return nil, err
 		}
-		// Mirror the old singleton's screenshot wire shape exactly (image,
-		// format, driver, url) so a consumer that already parses
-		// cobrowse_screenshot's result -- e.g. an aceteam #8131/#8133 rewire
-		// -- does not silently lose driver/url when it switches job types.
-		pageURL := st.URL
-		if page.ID != "" {
-			pageURL = page.URL
-		}
-		fields := map[string]any{
-			"image":  img,
-			"format": "png",
-			"driver": string(st.Driver),
-			"url":    pageURL,
-		}
-		if page.ID != "" {
-			fields["target_id"] = page.ID
-		}
-		out, _ := json.Marshal(fields)
-		return decorateTargetResult(out, st)
+		return sessionScreenshotResult(img, st, page)
 
 	case CobrowseSessionActionClick:
 		id := job.Payload["session_id"]
@@ -373,7 +381,11 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if selector == "" {
 			return nil, fmt.Errorf("extract requires a 'selector' field")
 		}
-		result, page, err := mgr.ExtractTarget(id, job.Payload["target_id"], selector, parseAttrNames(job.Payload["attrs"]))
+		maxChars, err := parseExtractMaxChars(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		result, page, err := mgr.ExtractTargetBounded(id, job.Payload["target_id"], selector, parseAttrNames(job.Payload["attrs"]), maxChars)
 		if err != nil {
 			return nil, err
 		}
@@ -501,6 +513,21 @@ func parseClickCoords(payload map[string]string) (x, y *float64, hasCoords bool,
 	return &xf, &yf, true, nil
 }
 
+// parseExtractMaxChars reads the extract action's optional max_chars bound. An
+// absent or empty field means no bound, preserving legacy output for callers
+// that do not send one. A negative or non-numeric value is an input error.
+func parseExtractMaxChars(payload map[string]string) (int, error) {
+	raw := strings.TrimSpace(payload[CobrowseExtractMaxCharsKey])
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("extract 'max_chars' must be a non-negative integer")
+	}
+	return n, nil
+}
+
 // parseAttrNames splits the extract action's optional "attrs" field (a
 // comma-separated attribute name list, e.g. "href,id") into a slice, trimming
 // whitespace and dropping empty entries. An empty/absent field yields no
@@ -596,6 +623,27 @@ type sessionResult struct {
 	Stream sessionStreamInfo `json:"stream"`
 }
 
+// sessionScreenshotResult keeps the legacy screenshot fields plus the typed
+// browser-interstitial signal, including on untracked sessions.
+func sessionScreenshotResult(img string, st platform.CobrowseSessionStatus, page platform.CobrowseTarget) ([]byte, error) {
+	pageURL := st.URL
+	if page.ID != "" {
+		pageURL = page.URL
+	}
+	fields := map[string]any{"image": img, "format": "png", "driver": string(st.Driver), "url": pageURL}
+	if page.ID != "" {
+		fields["target_id"] = page.ID
+	}
+	if st.Interstitial != "" {
+		fields["interstitial"] = st.Interstitial
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	return decorateTargetResult(out, st)
+}
+
 // sessionStatusResult marshals one session's status (plus stream endpoint) to
 // JSON output bytes.
 func sessionStatusResult(st platform.CobrowseSessionStatus) ([]byte, error) {
@@ -634,7 +682,15 @@ func actionFailureResult(err error, reportPartial bool) ([]byte, error) {
 	if !ok || !ae.Reportable() || !reportPartial {
 		return nil, err
 	}
-	out, merr := sessionStatusResult(ae.Status)
+	status := ae.Status
+	if (ae.Action == CobrowseSessionActionType || ae.Action == CobrowseSessionActionKey) && status.Effects != nil {
+		effects := *status.Effects
+		if effects.Focused {
+			effects.FocusTag = "field"
+		}
+		status.Effects = &effects
+	}
+	out, merr := sessionStatusResult(status)
 	if merr != nil {
 		return nil, err
 	}
@@ -644,7 +700,13 @@ func actionFailureResult(err error, reportPartial bool) ([]byte, error) {
 	}
 	m["done"] = false
 	m["timed_out"] = ae.TimedOut
-	m["error"] = ae.Error()
+	if ae.Action == CobrowseSessionActionType || ae.Action == CobrowseSessionActionKey {
+		// A page or transport Cause can echo the input. Keep effects only in
+		// the structured success result, just as the error path does.
+		m["error"] = jobprivacy.SafeCobrowseInputError(ae)
+	} else {
+		m["error"] = ae.Error()
+	}
 	return json.Marshal(m)
 }
 

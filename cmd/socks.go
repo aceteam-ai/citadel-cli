@@ -96,7 +96,7 @@ The proxy runs until interrupted (Ctrl+C).`,
 		}
 
 		srv, err := socks.New(socks.Options{
-			Dialer:   network.Dial,
+			Dialer:   firstPeerListDialer(network.Dial),
 			Username: username,
 			Password: password,
 			MaxConns: socksMaxConns,

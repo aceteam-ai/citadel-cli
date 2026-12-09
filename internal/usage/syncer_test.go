@@ -359,3 +359,75 @@ func TestSyncerLogFn(t *testing.T) {
 		t.Error("expected log messages from successful sync")
 	}
 }
+
+// insertAt inserts a record with the given completion time.
+func insertAt(t *testing.T, store *Store, jobID string, completed time.Time) {
+	t.Helper()
+	if err := store.Insert(UsageRecord{
+		JobID: jobID, JobType: "test", Status: "success",
+		StartedAt: completed, CompletedAt: completed, NodeID: "node1",
+	}); err != nil {
+		t.Fatalf("insert %s: %v", jobID, err)
+	}
+}
+
+func markJobSynced(t *testing.T, store *Store, jobID string) {
+	t.Helper()
+	var id int64
+	if err := store.db.QueryRow("SELECT id FROM job_usage WHERE job_id = ?", jobID).Scan(&id); err != nil {
+		t.Fatalf("id %s: %v", jobID, err)
+	}
+	if err := store.MarkSynced([]int64{id}); err != nil {
+		t.Fatalf("MarkSynced %s: %v", jobID, err)
+	}
+}
+
+// A sync cycle prunes old synced rows but keeps recent/unsynced/held ones, and
+// a second cycle within pruneEvery does not prune again.
+func TestSyncerPrunesOldSyncedRows(t *testing.T) {
+	store, err := OpenStore(tempDBPath(t))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-31 * 24 * time.Hour)
+
+	insertAt(t, store, "old-synced", old)
+	markJobSynced(t, store, "old-synced")
+	insertAt(t, store, "recent-synced", now)
+	markJobSynced(t, store, "recent-synced")
+	insertAt(t, store, "recent-unsynced", now)
+	if _, err := store.Reserve(UsageRecord{
+		JobID: "old-held", JobType: "test", Status: "pending",
+		StartedAt: old, CompletedAt: old, NodeID: "node1",
+	}); err != nil {
+		t.Fatalf("reserve held: %v", err)
+	}
+
+	syncer := NewSyncer(SyncerConfig{
+		Store:     store,
+		BatchSize: 10,
+		PublishFn: func(context.Context, []UsageRecord) error { return nil },
+	})
+	syncer.SyncOnce(context.Background())
+
+	if rowExists(t, store, "old-synced") {
+		t.Error("an old synced row survived the sync cycle")
+	}
+	for _, keep := range []string{"recent-synced", "recent-unsynced", "old-held"} {
+		if !rowExists(t, store, keep) {
+			t.Errorf("%s was pruned but must survive", keep)
+		}
+	}
+
+	// A row that becomes old after the first prune is left alone by a second
+	// cycle within pruneEvery.
+	insertAt(t, store, "old-synced-2", old)
+	markJobSynced(t, store, "old-synced-2")
+	syncer.SyncOnce(context.Background())
+	if !rowExists(t, store, "old-synced-2") {
+		t.Error("a second cycle within pruneEvery pruned again")
+	}
+}

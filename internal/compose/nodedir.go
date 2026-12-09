@@ -30,11 +30,10 @@
 package compose
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"path/filepath"
 	"strings"
+
+	"github.com/aceteam-ai/citadel-cli/internal/nodedirhash"
 )
 
 // NodeDirHash returns a deterministic 12-hex-char identifier for an override
@@ -45,20 +44,14 @@ import (
 // the point of scoping both the compose project AND the container it starts to
 // the same override.
 //
+// The derivation lives in the leaf package internal/nodedirhash so callers that
+// must not import services (through this package) can share it.
+//
 // Returns "" for an empty/whitespace-only dir (the "no override" case); callers
 // use that as the "apply no namespacing" signal, matching
 // composeProjectOverride's "" convention.
 func NodeDirHash(dir string) string {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		abs = dir
-	}
-	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
-	return hex.EncodeToString(sum[:])[:12]
+	return nodedirhash.NodeDirHash(dir)
 }
 
 // ContainerName returns the container name to materialize/expect for an

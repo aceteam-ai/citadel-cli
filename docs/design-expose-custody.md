@@ -338,6 +338,7 @@ if req.Rotate {
     effective = max(base, req.Epoch) + 1 // explicit revoke-all verb
 }
 // persist: record.TokenEpoch = effective; highWater(name) = effective
+//   (this runs only after the route is programmed)
 ```
 
 Properties, checked against the four criteria in the issue:
@@ -379,22 +380,30 @@ Properties, checked against the four criteria in the issue:
 - The worker handler's only change: carry `Rotate` through and surface the
   returned effective epoch in the job output.
 
-**Epoch high-water store:** a new small map file next to `exposures.json` —
+**Epoch high-water store:** a new small map file next to `exposures.json`:
 `expose_epochs.json`, `{"<name>": <int>}`, 0600, temp+rename, same
-crash-atomicity pattern as writeExposures (exposures.go:125-146). Written on
-every effective-epoch computation; entries are never deleted (that is the
-point — it is the memory that survives `DeleteExposure`). Growth is bounded by
-the number of distinct operator-chosen slugs a node has ever exposed;
-negligible. Alternative considered and rejected: tombstone records inside
-`exposures.json` (a `revoked: true` flag) — it would put non-exposures into
+crash-atomicity pattern as writeExposures (exposures.go:125-146). It is
+written only after the route is programmed, so a refused exposure leaves the
+ledger unchanged; entries are never deleted (that is the point: it is the
+memory that survives `DeleteExposure`). Growth is bounded by the number of
+distinct operator-chosen slugs a node has ever exposed; negligible.
+Alternative considered and rejected: tombstone records inside
+`exposures.json` (a `revoked: true` flag). That would put non-exposures into
 every existing `LoadExposures` consumer (`restoreExposures` would have to
 learn to skip them; EXPOSE_LIST would have to filter them) to save one small
 file. Lenient-read posture matches the store's role: a missing/corrupt
-high-water file degrades to `highWater=0` — for a *live* record `base` still
-comes from `record.TokenEpoch`, so the common case loses nothing; the loss is
-the post-unexpose memory, and failing every future expose of every name
-because one file is corrupt is the wrong trade (mirrors `SaveExposure`'s own
-corrupt-store recovery reasoning, exposures.go:83-87).
+high-water file degrades to `highWater=0`, and for a *live* record `base`
+still comes from `record.TokenEpoch`, so the common case loses nothing; the
+loss is the post-unexpose memory, and failing every future expose of every
+name because one file is corrupt is the wrong trade (mirrors `SaveExposure`'s
+own corrupt-store recovery reasoning, exposures.go:83-87).
+
+Accepted trade-off of that write order: a crash after the route is programmed
+but before the mark is saved restarts at the old epoch, so the requested
+rotation did not take effect. No token at the new epoch was ever minted,
+because link tokens are minted after persistence, so there is nothing to
+resurrect. The stronger order (validate, save, program) would require the
+directory checks to move out of the gateway.
 
 ### 5.4 Serializing the funnel (required by §5.3, latent before it)
 
@@ -504,7 +513,7 @@ What the node will honor / return; the aceteam agent owns everything behind it:
   exposure state (key + records + high-water together) is a deliberate
   non-goal here and flagged as follow-up material.
 
-## 9. Open questions for Jason — RESOLVED (2026-08-30)
+## 9. Open questions for Owner — RESOLVED (2026-08-30)
 
 1. **Re-expose semantics under node-owned epoch — RESOLVED: refined option
    (b), preserve-links + explicit rotate.** A plain re-expose PRESERVES the
