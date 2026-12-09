@@ -140,9 +140,11 @@ func (o Options) log(format string, args ...any) {
 //     disturbs a running container.
 //
 // The stamp is rewritten at the end with the new Version and the hashes of every
-// embedded template (so the next boot can detect edits precisely). Sweep tries
-// to be resilient: a failure on one service is logged and does not abort the
-// others; only failing to persist the stamp is returned as an error.
+// embedded template (so the next boot can detect edits precisely). If any
+// recreate fails and its file is rolled back, the prior Version is kept so the
+// next boot retries. Sweep tries to be resilient: a failure on one service is
+// logged and does not abort the others; only failing to persist the stamp is
+// returned as an error.
 func Sweep(opts Options) (Result, error) {
 	var res Result
 
@@ -169,6 +171,9 @@ func Sweep(opts Options) (Result, error) {
 	sort.Strings(names)
 
 	newHashes := make(map[string]string, len(names))
+	// A rolled-back refresh must not advance the stamped version, or the
+	// unchanged-version fast path skips the retry forever.
+	advanceVersion := true
 
 	for _, name := range names {
 		content := opts.Embedded[name]
@@ -267,13 +272,15 @@ func Sweep(opts Options) (Result, error) {
 		if err != nil {
 			// The recreate `up` failed on the new template. Restore the prior file
 			// and its recorded hash so the service is not left with a template that
-			// can't come up, and so the next boot retries.
+			// can't come up. Keep the prior stamp version so the next boot retries
+			// instead of the fast path skipping it.
 			opts.log("compose-refresh: %s: recreate failed, rolling back compose file: %v", name, err)
 			if rbErr := writeCompose(destPath, string(prevContent)); rbErr != nil {
 				opts.log("compose-refresh: %s: rollback write failed: %v", name, rbErr)
 			}
 			res.Refreshed = res.Refreshed[:len(res.Refreshed)-1]
 			newHashes[name] = hashContent(string(prevContent))
+			advanceVersion = false
 			continue
 		}
 		if recreated {
@@ -281,7 +288,11 @@ func Sweep(opts Options) (Result, error) {
 		}
 	}
 
-	newStamp := managedStamp{Version: opts.Version, Hashes: newHashes}
+	stampVersion := opts.Version
+	if !advanceVersion {
+		stampVersion = stamp.Version
+	}
+	newStamp := managedStamp{Version: stampVersion, Hashes: newHashes}
 	if err := writeStamp(opts.ServicesDir, newStamp); err != nil {
 		return res, fmt.Errorf("persist managed stamp: %w", err)
 	}

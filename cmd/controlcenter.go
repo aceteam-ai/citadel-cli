@@ -1745,7 +1745,9 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				}
 				ccCmd := composeCommandFor(rt, composeArgs...)
 				ccCmd.Env = composeEnvForService(name)
-				return ccCmd.Run()
+				// GPU admission and the post-start placement check, as on
+				// every other start path.
+				return gpuAdmittedStart(configDir, name, service, true, ccCmd.Run)
 			})
 		}
 	}
@@ -1781,6 +1783,9 @@ func ccStopService(name string) error {
 			// under the legacy "citadel-<name>" project, which the no-`-p` down
 			// above cannot see.
 			removeLegacyCitadelProject(name)
+			if runErr == nil {
+				afterOperatorStop(configDir, name, true)
+			}
 			return runErr
 		}
 	}
@@ -1854,7 +1859,7 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")
 				cmd := composeCommandFor(rt, restartArgs...)
 				cmd.Env = composeEnvForService(name)
-				return cmd.Run()
+				return gpuAdmittedStart(configDir, name, service, true, cmd.Run)
 			})
 		}
 	}

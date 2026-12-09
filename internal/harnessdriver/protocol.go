@@ -58,13 +58,37 @@ type Command struct {
 type Start struct {
 	Workspace string `json:"workspace"`
 	Model     string `json:"model"`
+	ResumeRef string `json:"resume_ref,omitempty"`
 }
 type Submit struct {
+	Text string `json:"text"`
+}
+type Steer struct {
 	Text string `json:"text"`
 }
 type Respond struct {
 	ApprovalID string `json:"approval_id"`
 	Decision   string `json:"decision"`
+}
+type Question struct {
+	ID            string   `json:"id"`
+	Prompt        string   `json:"prompt"`
+	Options       []string `json:"options"`
+	AllowFreeText bool     `json:"allow_free_text"`
+}
+type Answer struct {
+	QuestionID string `json:"question_id"`
+	Option     string `json:"option,omitempty"`
+	Text       string `json:"text,omitempty"`
+}
+type Started struct {
+	Capabilities Capabilities `json:"capabilities"`
+}
+type Capabilities struct {
+	Resume    bool `json:"resume"`
+	Steer     bool `json:"steer"`
+	Questions bool `json:"questions"`
+	Usage     bool `json:"usage"`
 }
 type Empty struct{}
 type Text struct {
