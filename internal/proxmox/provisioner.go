@@ -242,6 +242,25 @@ func instanceDescription(instanceID, orgID, tierName string) string {
 	return fmt.Sprintf("AceTeam fabric instance %s (org %s, %s)", instanceID, orgID, tierName)
 }
 
+// instanceDescriptionPattern is the anchored shape of instanceDescription. The
+// first capture is the instance id; the rest of the description is ignored so
+// surrounding org or tier text can never be mistaken for an id.
+var instanceDescriptionPattern = regexp.MustCompile(`^AceTeam fabric instance (\S+) \(org `)
+
+// instanceIDFromDescription returns the id encoded in a description Provision
+// wrote, or "" when the description does not carry that marker shape.
+func instanceIDFromDescription(description string) string {
+	m := instanceDescriptionPattern.FindStringSubmatch(description)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// instanceIDPattern restricts instance ids to the characters Provision and the
+// platform use. An id outside it (or empty) is refused before any API call.
+var instanceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 // sanitizeName makes a DNS-safe VM name.
 func sanitizeName(name string) string {
 	n := strings.ToLower(strings.TrimSpace(name))
@@ -445,6 +464,9 @@ func (p *Provisioner) guardInstance(ctx context.Context, ref InstanceRef, instan
 	if instanceID == "" {
 		return fmt.Errorf("refusing lifecycle op on vmid %d: instance_id is required", ref.VMID)
 	}
+	if !instanceIDPattern.MatchString(instanceID) {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: invalid instance_id %q", ref.VMID, instanceID)
+	}
 	if ref.VMID <= 0 {
 		return fmt.Errorf("refusing lifecycle op: vmid is required")
 	}
@@ -462,7 +484,7 @@ func (p *Provisioner) guardInstance(ctx context.Context, ref InstanceRef, instan
 	if !hasInstanceMarker(guest.Tags) {
 		return fmt.Errorf("refusing lifecycle op on vmid %d: guest has no %q instance marker", ref.VMID, instanceMarker)
 	}
-	if !carriesInstanceID(guest.Description, instanceID) {
+	if instanceIDFromDescription(guest.Description) != instanceID {
 		return fmt.Errorf("refusing lifecycle op on vmid %d: guest is not instance %s (instance id does not match)", ref.VMID, instanceID)
 	}
 	return nil
@@ -473,20 +495,6 @@ func (p *Provisioner) guardInstance(ctx context.Context, ref InstanceRef, instan
 func hasInstanceMarker(tags string) bool {
 	for _, tag := range strings.FieldsFunc(tags, func(r rune) bool { return r == ';' || r == ',' || r == ' ' }) {
 		if tag == instanceMarker {
-			return true
-		}
-	}
-	return false
-}
-
-// carriesInstanceID reports whether the guest description contains instanceID as
-// a whole token. Provision writes it in the description; token comparison keeps
-// a different id that merely shares a prefix from matching.
-func carriesInstanceID(description, instanceID string) bool {
-	for _, token := range strings.FieldsFunc(description, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
-	}) {
-		if token == instanceID {
 			return true
 		}
 	}

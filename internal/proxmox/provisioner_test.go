@@ -366,6 +366,46 @@ func TestLifecycleGuardsAllowMatchingGuest(t *testing.T) {
 	}
 }
 
+func TestLifecycleGuardsRejectDescriptionTokens(t *testing.T) {
+	// The guard must parse the instance id out of the description, not accept
+	// any word that happens to appear in it (org id, tier, marker text).
+	for _, claimed := range []string{"org-1", "small", "instance", "fabric", "org", "AceTeam"} {
+		for name, op := range map[string]func(*Provisioner) error{
+			"start":   func(p *Provisioner) error { return p.Start(context.Background(), InstanceRef{VMID: 105}, claimed) },
+			"stop":    func(p *Provisioner) error { return p.Stop(context.Background(), InstanceRef{VMID: 105}, claimed) },
+			"destroy": func(p *Provisioner) error { return p.Destroy(context.Background(), InstanceRef{VMID: 105}, claimed) },
+		} {
+			t.Run(claimed+"/"+name, func(t *testing.T) {
+				mock := &pveMock{
+					t: t, pools: map[string][]PoolMember{},
+					guestTags:        instanceMarker,
+					guestDescription: instanceDescription("inst-1", "org-1", "small"),
+				}
+				p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+				if err := op(p); err == nil {
+					t.Fatalf("expected %q to be refused, got nil", claimed)
+				}
+				assertNoMutation(t, mock)
+			})
+		}
+	}
+}
+
+func TestLifecycleGuardsRejectInvalidInstanceID(t *testing.T) {
+	for _, claimed := range []string{"", "inst 1", "inst/1", "inst.1", "inst@1"} {
+		mock := &pveMock{
+			t: t, pools: map[string][]PoolMember{},
+			guestTags:        instanceMarker,
+			guestDescription: instanceDescription("inst-1", "org-1", "small"),
+		}
+		p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+		if err := p.Destroy(context.Background(), InstanceRef{VMID: 105}, claimed); err == nil {
+			t.Fatalf("expected invalid instance id %q to be refused, got nil", claimed)
+		}
+		assertNoMutation(t, mock)
+	}
+}
+
 func assertNoMutation(t *testing.T, mock *pveMock) {
 	t.Helper()
 	if mock.started || mock.stopped || mock.deleted {
@@ -383,11 +423,14 @@ func TestInstanceIdentityHelpers(t *testing.T) {
 		t.Error("lookalike tags must not count as the marker")
 	}
 	desc := instanceDescription(id, "org-1", "small")
-	if !carriesInstanceID(desc, id) {
-		t.Errorf("description should carry id: %q", desc)
+	if got := instanceIDFromDescription(desc); got != id {
+		t.Errorf("round-trip of instanceDescription failed: got %q, want %q (description %q)", got, id, desc)
 	}
-	if carriesInstanceID(desc, id+"-extra") {
-		t.Error("an id that only shares a prefix must not match")
+	if got := instanceIDFromDescription(desc + " trailing"); got != id {
+		t.Errorf("an id that only shares a prefix must not match: got %q", got)
+	}
+	if got := instanceIDFromDescription("unrelated description"); got != "" {
+		t.Errorf("a description without the marker must yield no id, got %q", got)
 	}
 }
 
