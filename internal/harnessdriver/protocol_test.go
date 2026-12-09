@@ -65,8 +65,12 @@ func TestGoldenCommandsAndEventsShareSchema(t *testing.T) {
 		if err = json.Unmarshal(line, &tag); err != nil {
 			t.Fatal(err)
 		}
+		commandTypes := map[string]bool{
+			"session.start": true, "turn.submit": true, "turn.steer": true, "approval.respond": true,
+			"question.respond": true, "turn.interrupt": true, "session.stop": true, "session.probe": true,
+		}
 		var again []byte
-		if strings.HasPrefix(tag.Type, "session.") && tag.Type != "session.error" || tag.Type == "turn.submit" || tag.Type == "approval.respond" || tag.Type == "turn.interrupt" {
+		if commandTypes[tag.Type] {
 			c, err := DecodeCommand(line)
 			if err != nil {
 				t.Fatalf("%s: %v", tag.Type, err)
@@ -93,7 +97,7 @@ func TestGoldenCommandsAndEventsShareSchema(t *testing.T) {
 		}
 		types[tag.Type] = true
 	}
-	if len(types) != 16 {
+	if len(types) != 20 {
 		t.Fatalf("missing vocabulary fixtures: %v", types)
 	}
 }
@@ -106,10 +110,13 @@ func TestSchemaPayloadBoundaries(t *testing.T) {
 		{"assistant.text", `{"text":""}`, `{"text":null}`},
 		{"tool.activity", `{"id":"tool-1","state":"failed","exit_code":2,"is_error":true,"input_preview":"","output_excerpt":""}`, `{"id":"tool-1","state":"started","exit_code":2,"is_error":false,"input_preview":"","output_excerpt":""}`},
 		{"approval.requested", `{"id":"approval-1","kind":"command","choices":["decline"]}`, `{"id":"approval-1","kind":"command","choices":["decline","decline"]}`},
+		{"question.requested", `{"id":"question-1","prompt":"Synthetic prompt","options":["one"],"allow_free_text":false}`, `{"id":"question-1","prompt":"Synthetic prompt","options":[],"allow_free_text":false}`},
+		{"question.requested", `{"id":"question-1","prompt":"Synthetic prompt","options":[],"allow_free_text":true}`, `{"id":"question-1","prompt":"Synthetic prompt","options":["one"],"allow_free_text":true,"unknown":true}`},
 		{"approval.resolved", `{"id":"approval-1","decision":"decline"}`, `{"id":"approval-1","decision":"accept_always"}`},
 		{"usage.reported", `{"model":"","input_tokens":null,"output_tokens":0,"cached_tokens":null}`, `{"model":"","input_tokens":9007199254740992,"output_tokens":0,"cached_tokens":0}`},
 		{"quota.reported", `{"window":"unknown","used_percent":null,"resets_at":null}`, `{"window":"five_hour","used_percent":101,"resets_at":null}`},
 		{"models.reported", `{"ids":["synthetic-model"]}`, `{"ids":["synthetic-model","synthetic-model"]}`},
+		{"session.started", `{"capabilities":{"resume":true,"steer":false,"questions":true,"usage":false}}`, `{"capabilities":{"resume":true,"steer":false,"questions":true}}`},
 		{"turn.completed", `{"outcome":"unknown","tool_errors":1,"denials":1}`, `{"outcome":"completed","tool_errors":-1,"denials":0}`},
 		{"session.error", `{"code":"native_error","retryable":false}`, `{"code":"peer secret diagnostic","retryable":true}`},
 	} {

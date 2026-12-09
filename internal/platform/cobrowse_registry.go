@@ -712,9 +712,9 @@ func (m *CobrowseSessionManager) recoverSessions() {
 		m.mu.Unlock()
 		writeSessionPidfile(dir, os.Getpid(), rec.BrowserPID, rec.XvfbPID, currentProcessStartToken())
 		s.persistRecord()
-		if !s.tracking {
-			s.startChooserWatch(s.proc.debugPort)
-		}
+		// Tracking sessions get the watcher too: it follows the active page
+		// (citadel-cli#1738 S3).
+		s.startChooserWatch(s.proc.debugPort)
 		log.Printf("[cobrowse] re-adopted session %s (generation %d)", rec.ID, s.generation)
 		// Adopted sessions never have a guard; sweep them if public-only
 		// turns on.
