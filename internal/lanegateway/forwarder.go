@@ -31,8 +31,9 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/modelpin"
 )
 
-// TraceHeader carries the run id on every upstream request, set by the
-// forwarder itself (a caller-supplied value is dropped).
+// TraceHeader carries the run's trace id on every upstream request, set by
+// the forwarder itself (a caller-supplied value is dropped). The gateway uses
+// it to attribute a request's cost to the run that made it.
 const TraceHeader = "X-Lane-Run-Id"
 
 const (
@@ -60,9 +61,12 @@ var (
 
 // Receipt is one request that reached the upstream. Model is the pinned model:
 // the forwarder never sends another, so it is what the upstream was asked for.
+// TraceID is the value of TraceHeader on that request, so a local receipt and
+// the upstream's cost record can be joined.
 type Receipt struct {
-	Model  string
-	Status int
+	TraceID string
+	Model   string
+	Status  int
 }
 
 // Config is one run's forwarder.
@@ -70,6 +74,9 @@ type Config struct {
 	RunID string
 	// Model is the only model a request may name.
 	Model string
+	// TraceID is the value of TraceHeader on every upstream request. Empty
+	// uses RunID. It is the per-run identity the gateway attributes cost to.
+	TraceID string
 	// Upstream is the gateway origin: https, or http on a loopback host (tests).
 	// It carries no path, query, fragment or credentials.
 	Upstream string
@@ -92,12 +99,12 @@ type Config struct {
 
 // Forwarder is a running per-run forwarder.
 type Forwarder struct {
-	runID, model string
-	upstream     *url.URL
-	client       *http.Client
-	maxBody      int64
-	hdrTimeout   time.Duration
-	deadline     time.Duration
+	traceID, model string
+	upstream       *url.URL
+	client         *http.Client
+	maxBody        int64
+	hdrTimeout     time.Duration
+	deadline       time.Duration
 
 	cred []byte // the per-run stand-in credential the caller must present
 
@@ -125,12 +132,19 @@ func Start(cfg Config) (*Forwarder, error) {
 	if cfg.RunID == "" || cfg.Model == "" || len(cfg.Key) == 0 {
 		return nil, ErrConfig
 	}
+	traceID := cfg.TraceID
+	if traceID == "" {
+		traceID = cfg.RunID
+	}
+	if !validTraceID(traceID) {
+		return nil, ErrConfig
+	}
 	cred, err := newCredential()
 	if err != nil {
 		return nil, ErrConfig
 	}
 	f := &Forwarder{
-		runID: cfg.RunID, model: cfg.Model, upstream: up, cred: cred,
+		traceID: traceID, model: cfg.Model, upstream: up, cred: cred,
 		key: append([]byte(nil), cfg.Key...), maxBody: cfg.MaxBodyBytes,
 		hdrTimeout: cfg.HeaderTimeout, deadline: cfg.Deadline, done: make(chan struct{}),
 	}
@@ -175,6 +189,9 @@ func (f *Forwarder) Addr() string { return f.ln.Addr().String() }
 // Credential is the per-run stand-in key. It is the only thing the forwarder
 // accepts from a caller, and it is useless anywhere else.
 func (f *Forwarder) Credential() string { return string(f.cred) }
+
+// TraceID is the per-run trace id the forwarder sends upstream in TraceHeader.
+func (f *Forwarder) TraceID() string { return f.traceID }
 
 // Receipts returns a copy of the receipts so far.
 func (f *Forwarder) Receipts() []Receipt {
@@ -232,7 +249,7 @@ func (f *Forwarder) refuse() {
 func (f *Forwarder) record(status int) {
 	f.mu.Lock()
 	if len(f.receipts) < maxReceipts {
-		f.receipts = append(f.receipts, Receipt{Model: f.model, Status: status})
+		f.receipts = append(f.receipts, Receipt{TraceID: f.traceID, Model: f.model, Status: status})
 	}
 	f.mu.Unlock()
 }
@@ -379,7 +396,7 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.Header.Set(h, v)
 		}
 	}
-	out.Header.Set(TraceHeader, f.runID)
+	out.Header.Set(TraceHeader, f.traceID)
 	out.Header.Set("Authorization", "Bearer "+string(key))
 	out.Header.Set("X-Api-Key", string(key))
 
@@ -439,7 +456,7 @@ func (f *Forwarder) Models(ctx context.Context) ([]string, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "citadel-lane-forwarder")
-	req.Header.Set(TraceHeader, f.runID)
+	req.Header.Set(TraceHeader, f.traceID)
 	req.Header.Set("Authorization", "Bearer "+string(key))
 	req.Header.Set("X-Api-Key", string(key))
 	resp, err := f.client.Do(req)
@@ -511,6 +528,25 @@ func checkListen(raw string) (string, error) {
 // lanebindableIP is the closed set of addresses the forwarder may listen on.
 func lanebindableIP(ip net.IP) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+// validTraceID bounds the value the forwarder puts in a header: a non-empty
+// token of at most 128 characters, so a caller-supplied run or trace id can
+// never inject a header or an empty attributed value.
+func validTraceID(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == ':', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func checkUpstream(raw string) (*url.URL, error) {

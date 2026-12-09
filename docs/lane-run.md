@@ -455,7 +455,8 @@ The forwarder:
   else is read;
 - builds its own upstream request: caller credentials, cookies and forwarding
   headers are dropped, the real key is set in `Authorization` and `x-api-key`, and
-  the run id in `X-Lane-Run-Id`;
+  the run's trace id in `X-Lane-Run-Id` (the run id unless `Config.TraceID` names
+  another value) so the gateway can attribute cost to the run;
 - refuses a request whose `model` is not the profile's model (403, never rewritten)
   on both routes, including a missing, duplicated, differently cased or non-string
   `model`;

@@ -1397,7 +1397,10 @@ per-run stand-in credential first (constant time, accepted in `Authorization` or
 two exact POST routes and the local-only `GET /v1/models`, then the body, then the model through `modelpin.Requested`
 (shared with `meshclient.NewPinnedHandler`); the upstream request is built fresh
 from an allowlist, so no caller credential, cookie or forwarding header crosses,
-redirects are never followed, and the stream is flushed through. A refused request
+redirects are never followed, and the stream is flushed through. Every upstream
+request carries the run's trace id in `lanegateway.TraceHeader` (`Config.TraceID`,
+defaulting to the run id) for cost attribution, and a receipt records that value
+with the pinned model and status. A refused request
 is never a receipt. `lanegateway.Check` owns the identity rule (harness uid is
 not root, is none of this process's real, effective or saved uid, owns no store
 path or ancestor, and cannot traverse to and read any entry of it by uid/gid/mode;

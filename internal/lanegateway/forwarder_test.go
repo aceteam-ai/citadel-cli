@@ -268,6 +268,61 @@ func TestForwarderStripsCallerAuthAndInjectsTheRealKey(t *testing.T) {
 	}
 }
 
+func TestForwarderSendsThePerRunTraceIDOnEveryRequest(t *testing.T) {
+	up := newUpstream(t, nil)
+	const traceID = "trace-0123456789abcdef"
+	f := start(t, up, func(c *Config) { c.TraceID = traceID })
+	if f.TraceID() != traceID {
+		t.Fatalf("trace id = %q", f.TraceID())
+	}
+	// A harness-supplied trace header is replaced, never trusted.
+	if resp, _ := do(t, f, "POST", "/v1/chat/completions", chatBody, map[string]string{TraceHeader: "lane-spoofed"}); resp.StatusCode != 200 {
+		t.Fatalf("chat: %d", resp.StatusCode)
+	}
+	if resp, _ := do(t, f, "POST", "/v1/messages", msgBody, nil); resp.StatusCode != 200 {
+		t.Fatalf("messages: %d", resp.StatusCode)
+	}
+	if _, err := f.Models(context.Background()); err != nil {
+		t.Fatalf("models: %v", err)
+	}
+	got := up.seen()
+	if len(got) != 3 {
+		t.Fatalf("upstream saw %d requests", len(got))
+	}
+	for _, r := range got {
+		if v := r.Header.Get(TraceHeader); v != traceID {
+			t.Errorf("%s trace header = %q, want %q", r.Path, v, traceID)
+		}
+	}
+	receipts := f.Receipts()
+	if len(receipts) != 2 {
+		t.Fatalf("receipts = %+v", receipts)
+	}
+	for _, r := range receipts {
+		if r.TraceID != traceID {
+			t.Errorf("receipt trace id = %q", r.TraceID)
+		}
+	}
+}
+
+func TestForwarderDefaultsTheTraceIDToTheRunIDAndRefusesUnsafeOnes(t *testing.T) {
+	f := start(t, newUpstream(t, nil), nil)
+	if f.TraceID() != runID {
+		t.Fatalf("default trace id = %q, want the run id", f.TraceID())
+	}
+	for _, bad := range []string{" ", "a b", "a\r\nb", "a\x00b", "lane/one", strings.Repeat("a", 129)} {
+		if _, err := Start(Config{RunID: runID, Model: pinned, Upstream: "https://gateway.example.test",
+			Key: []byte(realKey), TraceID: bad}); !errors.Is(err, ErrConfig) {
+			t.Errorf("accepted trace id %q: %v", bad, err)
+		}
+	}
+	// A run id is the default trace id, so an unsafe one is refused as well.
+	if _, err := Start(Config{RunID: "lane bad", Model: pinned, Upstream: "https://gateway.example.test",
+		Key: []byte(realKey)}); !errors.Is(err, ErrConfig) {
+		t.Errorf("accepted unsafe run id: %v", err)
+	}
+}
+
 func TestForwarderPinsTheModelOnBothWires(t *testing.T) {
 	for _, tc := range []struct{ path, ok string }{
 		{"/v1/chat/completions", chatBody},

@@ -92,7 +92,7 @@ func (s *forwarderSession) Receipts(context.Context) ([]Receipt, error) {
 	rs := s.f.Receipts()
 	out := make([]Receipt, len(rs))
 	for i, r := range rs {
-		out[i] = Receipt{Model: r.Model, Status: r.Status}
+		out[i] = Receipt{TraceID: r.TraceID, Model: r.Model, Status: r.Status}
 	}
 	return out, nil
 }
