@@ -20,7 +20,9 @@ the same computer, with you in charge:
   browser's own background updates and syncing are turned off.
 
 Citadel is source-available under the Elastic License 2.0, and free to use and
-self-host. This page covers Windows 10 and 11 first. macOS and Linux are coming.
+self-host. This page walks through Windows 10 and 11. Co-browse also runs on
+macOS and Linux; see [What you need](#what-you-need) for each system. The setup
+steps below are written for Windows and PowerShell.
 
 ## Let your agent set it up
 
@@ -76,9 +78,23 @@ Claude Code mode can: have it use `claude-code`). For the chat: double-click
 
 ## What you need
 
-- Windows 10 or 11 (x64).
-- Microsoft Edge, which comes with Windows, or Google Chrome, version 109 or
-  newer. `citadel.exe local doctor` checks this.
+- A supported browser for your system:
+  - **Windows 10 or 11 (x64):** Microsoft Edge, which comes with Windows, or
+    Google Chrome, version 109 or newer. It does not need to be on `PATH`. A
+    work or school computer whose policy turns off browser automation cannot
+    run sessions.
+  - **macOS:** Google Chrome, Microsoft Edge, Chromium or Chrome Canary,
+    version 109 or newer, in `/Applications`, `~/Applications` or on `PATH`.
+    The browser runs hidden and never uses your own browser profile or your
+    login Keychain. Real-browser checks on macOS are still done by hand.
+  - **Linux:** `google-chrome`, `chromium`, `chromium-browser` or `chrome` on
+    `PATH`, plus `Xvfb`. Each session gets its own virtual display, so it never
+    opens a window on your desktop. Set `CITADEL_COBROWSE_DISPLAY` to an X
+    display name to use that display instead of `Xvfb`.
+- On Windows and macOS, `CITADEL_COBROWSE_BROWSER` pins the browser to use.
+  `citadel local doctor` checks the browser and starts a hidden test session,
+  and `local_cobrowse_status` reports these requirements for the computer it
+  runs on in its `host` field.
 - One MCP-capable agent app. These are covered below:
   - the GitHub Copilot CLI (VS Code keeps its MCP servers in its own
     `mcp.json` file, which this guide does not cover);

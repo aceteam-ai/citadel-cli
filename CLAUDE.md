@@ -218,6 +218,9 @@ working copy uses Chromium's mock key (the Linux basic-password-store posture),
 while the at-rest sealed profile is unchanged. The
 decision logic is untagged and tested on Linux (`cobrowse_macos_logic_test.go`);
 the real-browser macOS acceptance is manual until CI has a macOS job.
+`platform.CobrowseHostInfo` owns the per-OS requirement list (`cobrowseRequirementsFor`)
+that the COBROWSE_SESSION status list and `local_cobrowse_status` report as `host`; it is
+static (no discovery, no engine call, no local paths) and names the host runner only.
 
 Browser account sign-in and sync are disabled per launch with
 `--allow-browser-signin=false` and `--disable-sync` in `buildChromeArgs` and

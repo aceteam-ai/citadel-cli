@@ -283,7 +283,7 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 }
 
 // minHeadlessMajor is the first Chromium release with --headless=new.
-const minHeadlessMajor = 109
+const minHeadlessMajor = platform.MinHeadlessBrowserMajor
 
 // cdpBrowserVersion reads the "Browser" field of the loopback CDP
 // /json/version endpoint, or "" if it cannot.

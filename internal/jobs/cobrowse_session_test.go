@@ -46,6 +46,28 @@ func TestCobrowseSession_StatusListIsAlwaysAnswerable(t *testing.T) {
 	}
 }
 
+// The status list also states what a session needs on this OS, so a node with
+// no browser installed still answers what is missing (citadel-cli#1548).
+func TestCobrowseSession_StatusListStatesHostRequirements(t *testing.T) {
+	out, err := runSession(t, map[string]string{"action": CobrowseSessionActionStatus})
+	if err != nil {
+		t.Fatalf("status list should not error: %v", err)
+	}
+	var got struct {
+		Host *platform.CobrowseHost `json:"host"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("status output not JSON: %v", err)
+	}
+	if got.Host == nil {
+		t.Fatalf("status list should carry a 'host' block, got %s", out)
+	}
+	want := platform.CobrowseHostInfo()
+	if got.Host.OS != want.OS || got.Host.Runner != want.Runner || len(got.Host.Requirements) == 0 {
+		t.Errorf("host = %+v, want %+v", *got.Host, want)
+	}
+}
+
 func TestCobrowseSession_StatusUnknownID(t *testing.T) {
 	_, err := runSession(t, map[string]string{
 		"action":     CobrowseSessionActionStatus,
