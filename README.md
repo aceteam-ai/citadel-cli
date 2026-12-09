@@ -313,6 +313,23 @@ winget install AceTeam.Citadel
 
 Citadel includes built-in auto-update detection. When running `citadel work`, it checks for updates once per day and notifies you if a new version is available.
 
+Fresh installs enable automatic updates by default: `install.sh` and the first `citadel init` record `auto_update: true` when no update state exists yet. Nodes that already have `update/state.json` keep their saved setting. Homebrew- and desktop-managed binaries keep their existing manual update paths.
+
+To opt out on a new node, use any of:
+
+```bash
+# Installer argument
+curl -fsSL https://get.aceteam.ai/citadel | sudo -E CITADEL_AUTHKEY=xxx bash -s -- --no-auto-update
+
+# Or during init
+sudo citadel init --no-auto-update
+
+# Or via the environment
+CITADEL_AUTO_UPDATE=false sudo -E CITADEL_AUTHKEY=xxx bash install.sh
+```
+
+After setup, `citadel update disable` (and `citadel update enable`) remains the runtime toggle. Check the persisted setting with `citadel update status`; it prints `Auto-update: true` or `Auto-update: false`.
+
 ### Update Methods by Installation Type
 
 | Installation Method | Update Command |

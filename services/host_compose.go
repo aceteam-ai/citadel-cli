@@ -1,19 +1,20 @@
 package services
 
-import _ "embed"
-
 // Linux hosts without NVIDIA use the same CPU templates as Darwin. Keep the
 // static ServiceMap unchanged: callers choose at materialization time so a
-// later start can observe a GPU being added or removed.
-//
-//go:embed compose/ollama.darwin.yml
-var ollamaCPUCompose string
+// later start can observe a GPU being added or removed. The CPU templates
+// themselves live in EngineVariants (services/variants.go) as the linux-cpu and
+// darwin-cpu entries.
 
-//go:embed compose/llamacpp.darwin.yml
-var llamacppCPUCompose string
-
-// HasCPUComposeVariant limits CPU selection to engines with a supported image.
-func HasCPUComposeVariant(name string) bool { return name == "ollama" || name == "llamacpp" }
+// HasCPUComposeVariant limits CPU selection to engines whose linux-cpu variant
+// is a different template from their linux-nvidia one. That is ollama and
+// llamacpp only: the other CPU-capable services already ship a single template
+// with no GPU reservation.
+func HasCPUComposeVariant(name string) bool {
+	nvidia, nvidiaOK := ComposeForTarget(name, TargetLinuxNVIDIA)
+	cpu, cpuOK := ComposeForTarget(name, TargetLinuxCPU)
+	return nvidiaOK && cpuOK && cpu != nvidia
+}
 
 // HostComposeSelection records a template and whether existing bytes must stay.
 // gpuCount is injected: zero proves absence, a positive count proves presence,
@@ -41,10 +42,8 @@ func SelectComposeForHost(name, goos string, gpuCount func() int) HostComposeSel
 	if count > 0 {
 		return selected
 	}
-	if name == "ollama" {
-		selected.Content = ollamaCPUCompose
-	} else {
-		selected.Content = llamacppCPUCompose
+	if content, ok := ComposeForTarget(name, TargetLinuxCPU); ok {
+		selected.Content = content
 	}
 	return selected
 }
