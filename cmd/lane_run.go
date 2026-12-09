@@ -170,7 +170,7 @@ recorded as gate_refused and marked unpublishable.`,
 	c.Flags().StringVar(&currentHead, "current-head", "", "The repository's current head; a different base is a stale base")
 	c.Flags().StringVar(&profilesDir, "profiles-dir", "", "Directory holding lane-profiles.yaml (default: the node config directory)")
 	c.Flags().StringVar(&outbox, "outbox", "", "Directory that receives one outbox directory per run (default: lane-outbox in the node config directory)")
-	c.Flags().StringVar(&gatewayURL, "gateway-url", "", "Gateway origin (https, or http on loopback) the sealed lane key is sent to through a per-run loopback forwarder; without it no credential is available")
+	c.Flags().StringVar(&gatewayURL, "gateway-url", "", "Gateway origin (https, or http on loopback) the sealed lane key is sent to through a per-run forwarder; without it no credential is available")
 	c.Flags().BoolVar(&asJSON, "json", false, "Print the run record as JSON")
 	for _, f := range []string{"profile", "task-file", "bundle", "base"} {
 		_ = c.MarkFlagRequired(f)
