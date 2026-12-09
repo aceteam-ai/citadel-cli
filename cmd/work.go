@@ -1698,6 +1698,17 @@ func runWork(cmd *cobra.Command, args []string) {
 		return reservationsFrom(list)
 	}
 
+	// GPU arbitration state (gpu blocks, preemption markers) for the
+	// heartbeat; a pure manifest read, nil on error or when nothing declares
+	// a gpu block. The collector fills live VRAM use per service.
+	gpuArbitrationFn := func() []status.GPUServiceState {
+		list, err := reservationHandler.GPUArbitrationStates()
+		if err != nil {
+			return nil
+		}
+		return list
+	}
+
 	cobrowseRecoveryFn := func() bool {
 		rn := nodeRunner.Load()
 		return rn != nil && rn.CobrowseJobRecoveryAvailable()
@@ -1813,6 +1824,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			PinnedServices:      manifestPinnedServices(workManifest),
 			ModelHotswap:        status.ModelHotswapEnabled(),
 			Reservations:        reservationsFn,
+			GPUArbitration:      gpuArbitrationFn,
 			LaneActivity:        laneActivityFn,
 			PairingDisplay:      pairingDisplayFn,
 			CacheReport:         cacheReportFn,
@@ -2187,6 +2199,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				PinnedServices:        manifestPinnedServices(workManifest),
 				ModelHotswap:          status.ModelHotswapEnabled(),
 				Reservations:          reservationsFn,
+				GPUArbitration:        gpuArbitrationFn,
 				LaneActivity:          laneActivityFn,
 				PairingDisplay:        pairingDisplayFn,
 				CacheReport:           cacheReportFn,
@@ -3247,6 +3260,9 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			fmt.Println("   - Service startup interrupted by shutdown")
 			break
 		}
+		// An earlier start in this pass may have preempted this service:
+		// decide from the manifest on disk, not the snapshot.
+		manifest, service = refreshManifestService(configDir, manifest, service)
 
 		// Honor a durable "stopped" marker: a service a remote MODULE_SET set to
 		// stopped stays installed but must NOT be composed up on boot, or the stop
@@ -3254,6 +3270,13 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 		if serviceStartDisabled(service) {
 			skipped++
 			fmt.Printf("   - Skipping stopped service: %s (desired_status: stopped)\n", service.Name)
+			continue
+		}
+		// A service GPU admission preempted stays down while its preemptor
+		// holds the GPU; it is restarted when the preemptor stops.
+		if by, held := servicePreemptionHeld(manifest, service); held {
+			skipped++
+			fmt.Printf("   - Skipping preempted service: %s (GPU held by %s)\n", service.Name, by)
 			continue
 		}
 
@@ -3317,6 +3340,12 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 				launched, err = nativeStart(service.Name, configDir)
 				return err
 			}); err != nil {
+				var refused *jobs.GPUAdmissionError
+				if errors.As(err, &refused) {
+					skipped++
+					fmt.Printf("   - Not starting %s: %v\n", service.Name, err)
+					continue
+				}
 				failed++
 				fmt.Fprintf(os.Stderr, "     Error: %s: %v\n", service.Name, err)
 				continue
@@ -3337,6 +3366,14 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
 				return startServiceForHost(service.Name, fullComposePath, once, adopt, func() { launched = true })
 			}); err != nil {
+				// A GPU admission refusal leaves this one service down by
+				// design: a skip, not a failure.
+				var refused *jobs.GPUAdmissionError
+				if errors.As(err, &refused) {
+					skipped++
+					fmt.Printf("   - Not starting %s: %v\n", service.Name, err)
+					continue
+				}
 				failed++
 				fmt.Fprintf(os.Stderr, "     Error: %s: %v\n", service.Name, err)
 				continue
@@ -3346,6 +3383,10 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			}
 		}
 		fmt.Printf("   - %s is running\n", service.Name)
+	}
+
+	if ctx.Err() == nil {
+		restoreStaleGPUPreemptions(configDir)
 	}
 
 	fmt.Printf("--- Service startup: %d started, %d failed, %d skipped ---\n", len(started), failed, skipped)
