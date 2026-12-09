@@ -308,13 +308,7 @@ func gateModelStore(ctx JobContext, jobID string, store services.ModelStore, rep
 			return true, nil, fmt.Errorf("cannot download into the Hugging Face hub layout at %s yet", store.Root)
 		}
 		if revision != "" || len(pins) > 0 {
-			what := "a pinned revision"
-			if revision != "" {
-				what = fmt.Sprintf("revision %q", revision)
-			}
-			if len(pins) > 0 {
-				what += " and sha256 pins"
-			}
+			what := pinDescription(revision, len(pins))
 			return true, nil, fmt.Errorf("model store %s: the requested files of %q could not be determined (repo tree unreachable) and the payload pins %s; downloading the default branch would ignore the pin", store.Root, modelName, what)
 		}
 		return false, nil, nil

@@ -553,6 +553,15 @@ func TestPullRefusesToDownloadADefaultBranchUnderAPin(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "pin") || strings.Contains(err.Error(), "no HuggingFace CLI") {
 			t.Fatalf("extra %v: err = %v, want a refusal naming the pin, before any downloader", extra, err)
 		}
+		// The description must match what the payload actually pins (#2238): a
+		// sha256-only pin must not claim a pinned revision.
+		if _, pinned := extra["revision"]; pinned {
+			if !strings.Contains(err.Error(), `revision "main"`) {
+				t.Errorf("extra %v: err = %v, want the revision named", extra, err)
+			}
+		} else if strings.Contains(err.Error(), "revision") || !strings.Contains(err.Error(), "sha256 pin") {
+			t.Errorf("extra %v: err = %v, want a sha256-only pin description", extra, err)
+		}
 	}
 }
 

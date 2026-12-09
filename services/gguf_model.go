@@ -332,6 +332,11 @@ func ggufScanDirs(files []string) []string {
 		}
 		set[d] = true
 	}
+	// The whole store is already the widest walk: nested entries cannot narrow
+	// it, and walking it twice would duplicate units (#2238).
+	if set["."] {
+		return []string{"."}
+	}
 	dirs := make([]string, 0, len(set))
 	for d := range set {
 		dirs = append(dirs, d)

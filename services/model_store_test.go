@@ -617,39 +617,42 @@ func TestResolveModelStoreRefusesWritableAncestors(t *testing.T) {
 	}
 }
 
-// fakeProcessGroups points the process-group seam at a fixed group list (#2238).
-func fakeProcessGroups(t *testing.T, groups ...int) {
+// fakeProcessGID points the process effective-group seam at a fixed GID (#2238).
+func fakeProcessGID(t *testing.T, gid int) {
 	t.Helper()
-	orig := processGroups
-	t.Cleanup(func() { processGroups = orig })
-	processGroups = func() ([]int, error) { return groups, nil }
+	orig := processGID
+	t.Cleanup(func() { processGID = orig })
+	processGID = func() int { return gid }
 }
 
 // TestResolveModelStoreAncestorGroupCheck (#2238): a group-writable, non-sticky
-// ancestor owned by the running user is accepted only when its group is one of
-// the process's groups; one owned by someone else -- the shared setgid cache
-// tree the feature targets -- only under model_store_allow_foreign_owner.
+// ancestor owned by the running user is accepted only when its group is the
+// process's effective group; one owned by someone else -- the shared setgid
+// cache tree the feature targets -- only under model_store_allow_foreign_owner.
 func TestResolveModelStoreAncestorGroupCheck(t *testing.T) {
 	dir := newStoreDir(t)
 	groupStat := storeDirStat{Perm: 0o775, PermsKnown: true, OwnerKnown: true, GID: 42, GroupKnown: true}
 
-	t.Run("own group-writable ancestor whose group is a process group is accepted", func(t *testing.T) {
+	t.Run("own group-writable ancestor whose group is the process group is accepted", func(t *testing.T) {
 		st := groupStat
 		st.UID = processUID()
 		fakeStoreStat(t, st)
-		fakeProcessGroups(t, 42, 7)
+		fakeProcessGID(t, 42)
 		if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir), "unused"); err != nil {
 			t.Fatalf("err = %v, want acceptance", err)
 		}
 	})
 
-	t.Run("own group-writable ancestor whose group is not a process group is refused", func(t *testing.T) {
+	t.Run("own group-writable ancestor whose group is not the process group is refused unless the flag allows it", func(t *testing.T) {
 		st := groupStat
 		st.UID = processUID()
 		fakeStoreStat(t, st)
-		fakeProcessGroups(t, 7)
+		fakeProcessGID(t, 7)
 		if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir), "unused"); err == nil || !strings.Contains(err.Error(), "parent directory") {
 			t.Fatalf("err = %v, want a refusal naming the parent directory", err)
+		}
+		if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir, "llamacpp"), "unused"); err != nil {
+			t.Fatalf("with the flag: %v", err)
 		}
 	})
 
@@ -657,7 +660,7 @@ func TestResolveModelStoreAncestorGroupCheck(t *testing.T) {
 		st := groupStat
 		st.UID = processUID() + 1
 		fakeStoreStat(t, st)
-		fakeProcessGroups(t, 42)
+		fakeProcessGID(t, 42)
 		if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir), "unused"); err == nil || !strings.Contains(err.Error(), "parent directory") {
 			t.Fatalf("err = %v, want a refusal without the flag", err)
 		}

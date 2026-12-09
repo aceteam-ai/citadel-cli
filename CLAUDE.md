@@ -3236,7 +3236,7 @@ entry, so it is checked again for `:`, control characters and a filesystem root)
 is not world-writable and is owned by the user running Citadel (or allowed by the
 flag), and whose ancestors are not other-writable and non-sticky. A
 group-writable, non-sticky ancestor the running user owns is accepted only when
-its group is one of the process's groups (the private-group norm); one owned by
+its group is the process's effective group (the private-group norm); one owned by
 someone else -- the shared setgid cache tree the feature targets -- is accepted
 only under `model_store_allow_foreign_owner` (#2238). An owned, writable store is `Owned`; anything else (a
 foreign owner, or a directory its owner cannot write) is mounted read-only and
@@ -3253,7 +3253,10 @@ file of the same name never satisfies it) and the repo tree's sizes, which
 describe the default branch, are not applied to it. `ModelStore.SnapshotFiles`
 lists a snapshot's files so GGUF selection (`ggufStoreDir`, `ggufRepoFiles`)
 resolves a repo id in a hub store; `ggufStoreDir` goes through `modelStoreFor`, so
-a refused store errors instead of scanning the default directory.
+a refused store errors instead of scanning the default directory. A repo-id
+lookup narrows the store walk to the directories holding the repo's files, so a
+large shared hub cache around the repo cannot hit the scan bound; when the repo
+has a root-level file the walk is the whole store, once (#2238).
 `jobs.gateModelStore` makes `MODEL_CACHE_PULL` a no-op when every requested file
 is present and verified (a known size from the repo tree when no revision is
 pinned, or a sha256 the payload's `sha256` map pins; a file with neither is

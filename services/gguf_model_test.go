@@ -274,6 +274,29 @@ func TestResolveGGUFModelRepoLookupNestedDirsScanOnce(t *testing.T) {
 	}
 }
 
+// TestResolveGGUFModelRepoLookupRootFileAndNestedGGUF (#2238): a repo whose
+// files mix a root-level non-GGUF file with one nested GGUF must resolve the
+// nested file; narrowing to ["."] alone would miss it, so the walk covers the
+// whole store once.
+func TestResolveGGUFModelRepoLookupRootFileAndNestedGGUF(t *testing.T) {
+	dir := t.TempDir()
+	rel := "sub/m-Q4_K_M.gguf"
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("readme"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"README.md", rel}
+	got, err := ResolveGGUFModel(dir, "org/repo", func(string) []string { return files })
+	if err != nil || got != rel {
+		t.Fatalf("root-file plus nested GGUF = %q, %v; want %q without ambiguity", got, err, rel)
+	}
+}
+
 func TestResolveGGUFModelExactMmprojRefused(t *testing.T) {
 	dir := t.TempDir()
 	touchGGUF(t, dir, "mmproj-F16.gguf", "sub/MMPROJ-x.gguf")

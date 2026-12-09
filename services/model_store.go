@@ -159,8 +159,8 @@ func refuseStore(engine, format string, args ...any) error {
 }
 
 // storeDirStat is what the owner and mode checks read. Seams (statStoreDir,
-// processUID, processGroups) let tests simulate a foreign owner or group
-// list without chown.
+// processUID, processGID) let tests simulate a foreign owner or group
+// without chown.
 type storeDirStat struct {
 	Perm       fs.FileMode
 	Sticky     bool
@@ -172,9 +172,9 @@ type storeDirStat struct {
 }
 
 var (
-	statStoreDir  = defaultStatStoreDir
-	processUID    = os.Geteuid
-	processGroups = os.Getgroups
+	statStoreDir = defaultStatStoreDir
+	processUID   = os.Geteuid
+	processGID   = os.Getegid
 )
 
 // ValidateModelStoreConfig refuses configuration that no engine would read:
@@ -330,8 +330,8 @@ func checkStoreRootChars(engine, p string) error {
 // #2238):
 //
 //   - an ancestor the running user owns is accepted when it is group-writable
-//     only if its group is one of the process's groups -- the private-group
-//     norm creates every directory that way, but a shared group would let
+//     only if its group is the process's effective group -- the private-group
+//     norm creates every directory that way, but another group would let
 //     other users write it;
 //   - an ancestor owned by someone else is accepted only under
 //     model_store_allow_foreign_owner: a shared setgid cache tree owned by
@@ -352,12 +352,9 @@ func checkStoreAncestors(engine, real string, allowForeign bool) error {
 			case st.Perm&0o002 != 0:
 				return refuseStore(engine, "parent directory %s is writable by others (mode %04o) and not sticky; another user could replace the store", dir, st.Perm)
 			case st.Perm&0o020 != 0:
-				accepted := allowForeign && !mine
-				if mine {
-					accepted = groupIsProcessGroup(st.GID, st.GroupKnown)
-				}
+				accepted := allowForeign || (mine && st.GroupKnown && st.GID == processGID())
 				if !accepted {
-					return refuseStore(engine, "parent directory %s is group-writable (mode %04o) and not sticky; another user could replace the store (its group is not one of the process's groups, or it is owned by another user without model_store_allow_foreign_owner)", dir, st.Perm)
+					return refuseStore(engine, "parent directory %s is group-writable (mode %04o) and not sticky; another user could replace the store (its group is not the process's effective group, or it is owned by another user without model_store_allow_foreign_owner)", dir, st.Perm)
 				}
 			}
 		}
@@ -365,24 +362,6 @@ func checkStoreAncestors(engine, real string, allowForeign bool) error {
 			return nil
 		}
 	}
-}
-
-// groupIsProcessGroup reports whether gid is one of the process's groups. An
-// unknown group is not a process group.
-func groupIsProcessGroup(gid int, known bool) bool {
-	if !known {
-		return false
-	}
-	groups, err := processGroups()
-	if err != nil {
-		return false
-	}
-	for _, g := range groups {
-		if g == gid {
-			return true
-		}
-	}
-	return false
 }
 
 // detectStoreLayout classifies a store root from its top level only.
