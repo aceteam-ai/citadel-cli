@@ -6,11 +6,18 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"time"
 
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 )
+
+// meshIPsTimeout bounds a mesh-address read that cannot honor a caller's
+// deadline itself (TailscaleIPs has no context parameter). It is deliberately
+// short: the caller needs this only to decide whether the node has addresses
+// yet, and failing closed (no addresses) is always safe.
+const meshIPsTimeout = 2 * time.Second
 
 // Backend is the mesh transport a NetworkServer runs on.
 //
@@ -48,7 +55,9 @@ type Backend interface {
 	Status(ctx context.Context) (*ipnstate.Status, error)
 
 	// TailscaleIPs returns the node's assigned mesh addresses. Either may
-	// be invalid before the netmap arrives.
+	// be invalid before the netmap arrives. It has no context parameter, so
+	// an implementation that must consult the control plane (attached, TUN)
+	// bounds that lookup itself and fails closed (no addresses) on timeout.
 	TailscaleIPs() (ip4, ip6 netip.Addr)
 
 	// Dial opens a connection to a mesh address.
@@ -70,6 +79,19 @@ type Backend interface {
 	// authorization (citadel #585), so an error must never be read as
 	// "allowed" — see NetworkServer.WhoIs for the fail-safe contract.
 	WhoIs(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
+
+	// Redial asks the running backend to re-establish its control/map
+	// session without changing credentials. It is the first recovery step for
+	// a session that is still Running locally but has stopped updating: the
+	// backend's local API Start reconnects with its existing node key and
+	// prefs, so the machine key (and node IP) and open listeners survive.
+	//
+	// Redial never mints an authkey. If it returns an error, a caller may
+	// inspect Status and fall back to Reauth, but only when the backend
+	// reports NeedsLogin or an expired key. LocalBackend.Start does not error
+	// on NeedsLogin; it parks the backend there, which is why that fallback
+	// is a separate decision rather than an error type.
+	Redial(ctx context.Context) error
 
 	// Reauth applies a fresh authkey to the already-running backend,
 	// re-authorizing the node key in place. The machine key (and therefore

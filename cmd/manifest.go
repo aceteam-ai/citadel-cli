@@ -54,7 +54,7 @@ type Service struct {
 	// defaults to all-interfaces). "all" (or "0.0.0.0") opts the engine into an
 	// all-interfaces (0.0.0.0) host publish; "loopback" (or "127.0.0.1") pins it
 	// to localhost-only. Empty/absent => the compose default applies (loopback for
-	// the 5 engines, all-interfaces for ollama). Only services.BindEnvVarName
+	// all engines, including ollama). Only services.BindEnvVarName
 	// hatch-capable engines honor it; it is injected as CITADEL_<SVC>_BIND at
 	// `docker compose up` via services.BindEnv. See services/bind.go.
 	Bind string `yaml:"bind,omitempty"`
@@ -90,6 +90,15 @@ type Service struct {
 	// manifest rewrite does not silently drop it -- the #528/#850 field-drop
 	// failure mode.
 	Threads *int `yaml:"threads,omitempty"`
+	// ExtraArgs (aceteam-ai/citadel-cli#2200) are extra llama-server flags for
+	// the embedded llamacpp and bonsai engines, one argument per list entry
+	// (e.g. ["--jinja", "-c", "65536", "-ot", "per_layer_token_embd=CPU"]).
+	// services.ValidateExtraArgs owns the allowlist; a refused flag fails the
+	// start naming the flag. Injected as CITADEL_<SVC>_EXTRA_ARGS at `docker
+	// compose up` via services.ExtraArgsComposeEnv. Modeled here (and in
+	// internal/jobs' two manifest structs) so a manifest rewrite does not
+	// silently drop it -- the #528/#850 field-drop failure mode.
+	ExtraArgs []string `yaml:"extra_args,omitempty"`
 }
 
 // serviceStartDisabled reports whether a service is marked "stopped" and must be
@@ -161,6 +170,17 @@ type CitadelManifest struct {
 	// missing from passwd is an honest resolve error (probe reports Unknown), never
 	// a silent fallback to another account.
 	AgentsProbeUser string `yaml:"agents_probe_user,omitempty"`
+	// ModelStore (aceteam-ai/citadel-cli#2203) maps an engine name (llamacpp,
+	// bonsai) to the absolute host directory it serves models from, instead of
+	// the Citadel-owned ~/citadel-cache/<engine>. services.ResolveModelStore is
+	// the one authority for what a configured path means (refusals, layout,
+	// ownership); the compose mount and MODEL_CACHE_PULL both read it. Unset =>
+	// the default, unchanged. Modeled here and in internal/jobs' manifest structs
+	// so a manifest rewrite does not silently drop it (the #528/#850 failure).
+	ModelStore map[string]string `yaml:"model_store,omitempty"`
+	// ModelStoreAllowForeignOwner lists engines whose model_store may be owned
+	// by another user. Citadel never writes such a store and mounts it read-only.
+	ModelStoreAllowForeignOwner []string `yaml:"model_store_allow_foreign_owner,omitempty"`
 }
 
 // manifestPinnedServices returns the pinned_services allowlist for a manifest,
@@ -623,6 +643,18 @@ func containsTag(tags []string, tag string) bool {
 	return false
 }
 
+// logComposeSwitch records a host-template switch in the dated log file and
+// always echoes it to stderr. Boot, module and control-center starts run under
+// systemd, where journald captures stderr; cmd.Log only prints to a console in
+// --debug, so a GPU/CPU switch would otherwise be invisible in the journal
+// (aceteam-ai/citadel-cli#1545).
+func logComposeSwitch(format string, args ...any) {
+	Log(format, args...)
+	if !debugMode {
+		fmt.Fprintf(os.Stderr, "[CITADEL] "+format+"\n", args...)
+	}
+}
+
 // ensureComposeFile ensures the compose file exists in the services directory.
 // If absent, it extracts the host-selected embedded compose. On Linux, known
 // Ollama/llama.cpp templates also track CPU/GPU changes on subsequent starts.
@@ -647,7 +679,7 @@ func ensureComposeFileForHost(configDir, serviceName, goos string, gpuCount func
 	selection := services.SelectComposeForHost(serviceName, goos, gpuCount)
 	content, embedded := selection.Content, selection.Embedded
 	if embedded && goos == "linux" && !selection.PreserveExisting {
-		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, serviceName, content, resolveNodeDirOverride(), Log); err != nil {
+		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, serviceName, content, resolveNodeDirOverride(), logComposeSwitch); err != nil {
 			return fmt.Errorf("reconcile host compose for %q: %w", serviceName, err)
 		}
 	}

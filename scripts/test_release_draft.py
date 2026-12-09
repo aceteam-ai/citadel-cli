@@ -24,6 +24,9 @@ fixture_spec = importlib.util.spec_from_file_location('macho_fixtures', pathlib.
 macho_fixtures = importlib.util.module_from_spec(fixture_spec)
 fixture_spec.loader.exec_module(macho_fixtures)
 signed_macho = macho_fixtures.signed_macho
+windows_fixture_spec = importlib.util.spec_from_file_location('windows_fixtures', pathlib.Path(__file__).with_name('test_release_windows_sign.py'))
+windows_fixtures = importlib.util.module_from_spec(windows_fixture_spec)
+windows_fixture_spec.loader.exec_module(windows_fixtures)
 
 SHA = 'a' * 40
 TAG = 'v2.242.0'
@@ -41,7 +44,7 @@ def darwin_archive(data):
 def stage_a(fake):
     """Synthetic maintainer attestation, never Apple or signing commands."""
     old = {name: hashlib.sha256(fake.original_bytes[name]).hexdigest()
-           for name in release.archive_names(TAG)}
+           for name in release.release_asset_names(TAG)}
     rows = {}
     for arch in ('amd64', 'arm64'):
         name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
@@ -57,6 +60,49 @@ def stage_a(fake):
     os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(fake.bytes[release.APPLE_RECEIPT]).hexdigest()
     fake.sync_assets()
     return record
+
+
+def windows_assets(fake, signed):
+    """Synthetic Windows assets: real zips of synthetic PEs, signed or not."""
+    result = {}
+    for name in release.windows_asset_names(TAG):
+        seed = name + ('-signed' if signed else '')
+        if name.endswith('.zip'):
+            members = (windows_fixtures.signed_members if signed else windows_fixtures.unsigned_members)(name)
+            result[name] = windows_fixtures.windows_zip(members)
+        else:
+            result[name] = windows_fixtures.pe(name.encode(), signed=signed)
+    return result
+
+
+def stage_w(fake):
+    """Synthetic Windows-stage attestation. No signing, verifier or network is used."""
+    old = {name: hashlib.sha256(fake.original_bytes[name]).hexdigest()
+           for name in release.release_asset_names(TAG)}
+    rows = {}
+    for name, data in windows_assets(fake, True).items():
+        fake.bytes[name] = data
+        files = {}
+        if name.endswith('.zip'):
+            members = windows_fixtures.signed_members(name)
+            unsigned = windows_fixtures.unsigned_members(name)
+            for member, blob in members.items():
+                files[member] = windows_row(hashlib.sha256(unsigned[member]).hexdigest(), blob)
+        else:
+            files[name] = windows_row(old[name], data)
+        rows[name] = dict(old_sha256=old[name], new_sha256=hashlib.sha256(data).hexdigest(), files=files)
+    record = dict(version=release.WINDOWS_RECEIPT_VERSION, tag=TAG, commit=SHA, release_id=8,
+                  original_digests=old, windows=rows)
+    fake.bytes[release.WINDOWS_RECEIPT] = json.dumps(record).encode()
+    os.environ['CITADEL_WINDOWS_STAGE_SHA256'] = hashlib.sha256(fake.bytes[release.WINDOWS_RECEIPT]).hexdigest()
+    fake.sync_assets()
+    return record
+
+
+def windows_row(unsigned, signed_bytes):
+    return dict(unsigned_sha256=unsigned, signed_sha256=hashlib.sha256(signed_bytes).hexdigest(),
+                signer_subject='C=US, O=Example Org, CN=AceTeam', signature_verified=True,
+                eku_verified=True, timestamped=True)
 
 
 def run_row(path, event):
@@ -114,8 +160,9 @@ class Fake(release.Runner):
             'checksums_sha256': '',
         }
         self.bytes = {
-            name: ('synthetic ' + name).encode() for name in release.archive_names(TAG)
+            name: ('synthetic ' + name).encode() for name in release.release_asset_names(TAG)
         }
+        self.bytes.update(windows_assets(self, False))
         for arch in ('amd64', 'arm64'):
             self.bytes[f'citadel_{TAG}_darwin_{arch}.tar.gz'] = darwin_archive(b'synthetic unsigned binary')
         self.bytes['checksums.txt'] = ''.join(
@@ -231,6 +278,9 @@ class Fake(release.Runner):
             assert env['GOMAXPROCS'] == '4' and env['GOFLAGS'] == '-p=4'
             assert env['CGO_ENABLED'] == '0'
             pathlib.Path(argv[argv.index('-o') + 1]).write_bytes(b'synthetic binary')
+        elif argv[0] == 'makensis':
+            output = next(item.split('=', 1)[1] for item in argv if item.startswith('-DOUTPUT_FILE='))
+            pathlib.Path(output).write_bytes(b'synthetic Windows setup')
         elif argv[:4] == ['go', 'run', './scripts/releasesign', 'verify-assets']:
             directory = pathlib.Path(argv[argv.index('--dir') + 1])
             for line in (directory / 'checksums.txt').read_text().splitlines():
@@ -291,6 +341,10 @@ class NotaryFake(Fake):
     def sync_assets(self):
         if not getattr(self, 'asset_ids', None):
             return super().sync_assets()
+        for name in self.bytes:
+            if name not in self.asset_ids:
+                self.asset_ids[name] = self.next_asset_id
+                self.next_asset_id += 1
         self.release['assets'] = [
             {
                 'id': self.asset_ids[name],
@@ -347,8 +401,11 @@ class ReleaseDraftTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
 
     def sign(self):
-        if self.fake.release['draft'] and release.APPLE_RECEIPT not in self.fake.bytes and 'checksums.txt.sig' not in self.fake.bytes:
-            stage_a(self.fake)
+        if self.fake.release['draft'] and 'checksums.txt.sig' not in self.fake.bytes:
+            if release.APPLE_RECEIPT not in self.fake.bytes:
+                stage_a(self.fake)
+            if release.WINDOWS_RECEIPT not in self.fake.bytes:
+                stage_w(self.fake)
         with contextlib.redirect_stdout(io.StringIO()):
             release.sign_draft(self.fake, TAG)
             if self.fake.release['draft']:
@@ -432,6 +489,7 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertEqual(self.fake.bytes['citadel_' + TAG + '_linux_amd64.tar.gz'],
                          original['citadel_' + TAG + '_linux_amd64.tar.gz'])
         os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(self.fake.bytes[release.APPLE_RECEIPT]).hexdigest()
+        stage_w(self.fake)
         with contextlib.redirect_stdout(io.StringIO()):
             release.sign_draft(self.fake, TAG)
         self.assertTrue(self.fake.release['draft'])
@@ -538,6 +596,7 @@ class ReleaseDraftTests(unittest.TestCase):
 
     def test_stage_b_signs_without_apple_commands_or_publication_and_retry_is_read_only(self):
         stage_a(self.fake)
+        stage_w(self.fake)
         with contextlib.redirect_stdout(io.StringIO()):
             release.sign_draft(self.fake, TAG)
         self.assertTrue(self.fake.release['draft'])
@@ -558,6 +617,7 @@ class ReleaseDraftTests(unittest.TestCase):
 
     def test_receipt_changed_after_signing_refuses_publication(self):
         stage_a(self.fake)
+        stage_w(self.fake)
         with contextlib.redirect_stdout(io.StringIO()):
             release.sign_draft(self.fake, TAG)
         record = json.loads(self.fake.bytes[release.APPLE_RECEIPT])
@@ -572,6 +632,7 @@ class ReleaseDraftTests(unittest.TestCase):
 
     def test_publish_draft_cannot_sign_or_publish_an_unsigned_stage_b(self):
         stage_a(self.fake)
+        stage_w(self.fake)
         with self.assertRaisesRegex(release.Refused, 'sign the staged manifest'):
             release.sign_draft(self.fake, TAG, publish=True)
         self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
@@ -621,7 +682,7 @@ class ReleaseDraftTests(unittest.TestCase):
         self.fake.bytes[next(iter(self.fake.bytes))] = b'forged archive'
         self.fake.bytes['checksums.txt'] = ''.join(
             f'{hashlib.sha256(self.fake.bytes[name]).hexdigest()}  {name}\n'
-            for name in release.archive_names(TAG)
+            for name in release.release_asset_names(TAG)
         ).encode()
         self.fake.sync_assets()
         with self.assertRaisesRegex(release.Refused, 'successful CI build|after CI'):
@@ -629,6 +690,16 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertFalse(
             self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign'])
         )
+
+    def test_stage_a_installer_changed_after_ci_is_refused_before_signing(self):
+        stage_a(self.fake)
+        stage_w(self.fake)
+        name = release.installer_names(TAG)[0]
+        self.fake.bytes[name] = b'changed Windows installer'
+        self.fake.sync_assets()
+        with self.assertRaisesRegex(release.Refused, 'Windows installer changed after CI'):
+            self.sign()
+        self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
 
     def test_wrong_ci_identity_or_edited_receipt_stops_before_download(self):
         for field, value in [
@@ -853,6 +924,11 @@ class ReleaseDraftTests(unittest.TestCase):
         )
         self.assertIn('--draft', create)
         self.assertEqual(len([x for x in create if x.endswith(('.zip', '.tar.gz'))]), 6)
+        self.assertEqual(len([x for x in create if x.endswith('_setup.exe')]), 2)
+        self.assertEqual(
+            sum(1 for kind, args in self.fake.calls if kind == 'run' and args[0] == 'makensis'),
+            2,
+        )
         self.assertFalse(
             self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign'])
         )
@@ -937,10 +1013,13 @@ class ReleaseDraftTests(unittest.TestCase):
                 release.bumped_pr([pr], SHA)
 
     def test_asset_shape_bounds_and_receipt_ambiguity(self):
+        installer = release.installer_names(TAG)[0]
         for change in (
             lambda r: r['assets'].append(copy.deepcopy(r['assets'][0])),
             lambda r: r['assets'][0].update(size=release.MAX_ARCHIVE + 1),
             lambda r: r['assets'][0].update(name='../escape'),
+            lambda r: r['assets'].__setitem__(slice(None), [a for a in r['assets'] if a['name'] != installer]),
+            lambda r: r['assets'].append({'name': 'unexpected.exe', 'state': 'uploaded', 'size': 1, 'id': 99}),
             lambda r: r.update(prerelease=True),
         ):
             value = copy.deepcopy(self.fake.release)

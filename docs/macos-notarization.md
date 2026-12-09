@@ -96,8 +96,14 @@ and its transformed bytes. No private signing material is transferred.
 
 ```bash
 export CITADEL_APPLE_STAGE_A_SHA256='paste-stage-a-sha256-here'
+export CITADEL_WINDOWS_STAGE_SHA256='paste-windows-stage-sha256-here'
 scripts/release.sh --sign-draft vX.Y.Z
 ```
+
+The Windows stage ([windows-code-signing.md](windows-code-signing.md)) is also
+required and may run before or after Stage A. Where this document says the
+other archives still match CI, the Windows assets may instead match the digests
+pinned by the Windows receipt.
 
 Stage B verifies the CI provenance again, requires the pinned receipt digest
 before key use, checks its closed metadata and archive/binary digests, and

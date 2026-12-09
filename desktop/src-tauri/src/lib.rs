@@ -1,5 +1,7 @@
 mod auth;
 mod node;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use auth::{AuthOutcome, AuthState, AuthView};
 use std::sync::{Arc, Mutex};
@@ -68,6 +70,15 @@ async fn sign_out(auth: State<'_, AuthState>, expected_auth_epoch: String,
 }
 
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    return windows::run();
+
+    #[cfg(not(target_os = "windows"))]
+    run_cockpit();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_cockpit() {
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
     {

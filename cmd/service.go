@@ -54,6 +54,33 @@ func composeEnv() []string {
 	return append(env, svcports.HostPortEnv()...)
 }
 
+// composeEnvProbe returns the environment for READ-ONLY compose invocations
+// (`ps` health probes): identical to composeEnv -- workspace plus the citadel
+// host-port vars a `:?`-guarded file interpolates -- except the workspace is
+// resolved with workspaceDirPathAbs, which creates nothing and warns on
+// nothing (aceteam-ai/citadel-cli#2067). A health probe must not materialize
+// the workspace directory as a side effect.
+func composeEnvProbe() []string {
+	env := os.Environ()
+	if ws := workspaceDirPathAbs(); ws != "" {
+		env = append(env, "CITADEL_WORKSPACE="+ws)
+	}
+	return append(env, svcports.HostPortEnv()...)
+}
+
+// requireWorkspaceForComposeUp refuses a compose-up path when the node
+// workspace cannot be resolved (aceteam-ai/citadel-cli#2067). A citadel path
+// that runs compose with an unresolved workspace would inject no
+// CITADEL_WORKSPACE, and a workspace-binding compose file (meeting's
+// ${CITADEL_WORKSPACE:-...} default) then binds the home default of whoever
+// runs compose -- a silent fail-open. Refuse loudly instead.
+func requireWorkspaceForComposeUp() error {
+	if resolveWorkspaceDir() == "" {
+		return fmt.Errorf("cannot resolve the node workspace; refusing to run compose -- a workspace bind would silently fall back to the compose file's default (#2067)")
+	}
+	return nil
+}
+
 // composeCommand builds an *exec.Cmd for a `docker/podman compose` invocation
 // against a citadel-owned compose file, guaranteeing the two invariants every
 // cmd/ (CLI + TUI) compose call site needs:
@@ -110,6 +137,10 @@ func removeLegacyCitadelProject(name string) {
 	rt := catalog.SelectContainerRuntime()
 	compose.RemoveLegacyProjectContainers(rt.EngineBin, name)
 }
+
+// removeLegacyCitadelProjectFn is the seam tests use to observe whether the
+// legacy-project cleanup (an engine call) ran, without a real container engine.
+var removeLegacyCitadelProjectFn = removeLegacyCitadelProject
 
 // prepareCacheDirectories creates the cache directories for all services.
 func prepareCacheDirectories() error {
@@ -189,7 +220,8 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	if bindErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, bindErr)
 	}
-	composeProcessEnv, policyErr := composeEnvForStrictServiceStart(serviceName, manifestSvc, bindEnv)
+	storeCfg := nodeModelStoreConfig()
+	composeProcessEnv, policyErr := composeEnvForStrictServiceStart(serviceName, manifestSvc, bindEnv, storeCfg)
 	if policyErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, policyErr)
 	}
@@ -202,8 +234,18 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 
 	// Warn (never refuse) when an embedded engine will be published on all
 	// interfaces (aceteam-ai/citadel-cli#1023) -- either an opt-in `bind: all` or
-	// an engine whose compose defaults to all-interfaces (ollama). Reads the
+	// an engine whose compose explicitly publishes on all interfaces. Reads the
 	// materialized compose so a hand-edit is reflected too.
+	if len(manifestSvc.ExtraArgs) > 0 {
+		if err := requireComposeConsumesExtraArgs(serviceName, composeFilePath); err != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, err)
+		}
+	}
+	if _, hasStore := storeCfg.Roots[serviceName]; hasStore {
+		if err := requireComposeConsumesModelStore(serviceName, composeFilePath); err != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, err)
+		}
+	}
 	if composeContent, readErr := os.ReadFile(composeFilePath); readErr == nil {
 		if warning := engineBindExposureWarning(serviceName, string(composeContent), bindEnv); warning != "" {
 			fmt.Printf("   ⚠️  %s\n", warning)

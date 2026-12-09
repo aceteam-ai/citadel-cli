@@ -36,6 +36,28 @@ func (r *Registry) All() []Engine {
 	return out
 }
 
+// NewRegistry builds a Registry from explicit specs, for callers (tests of
+// code that consumes the registry) that need a shape the real ServiceMap does
+// not have, such as two document-parse engines. Production code uses Default.
+func NewRegistry(specs ...EngineSpec) *Registry {
+	engines := make(map[string]Engine, len(specs))
+	for _, spec := range specs {
+		engines[spec.Name] = specEngine{spec: spec}
+	}
+	return &Registry{engines: engines}
+}
+
+// WithRole returns every registered Engine whose Role is role, sorted by name.
+func (r *Registry) WithRole(role Role) []Engine {
+	var out []Engine
+	for _, e := range r.All() {
+		if e.Spec().Role == role {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 var defaultRegistry = buildRegistry()
 
 // Default returns the package's Registry, built once at init from the
@@ -51,12 +73,13 @@ func Default() *Registry {
 // the real table by TestRegistryEquivalence via the exported
 // worker.EngineReadyPath accessor.
 var readyPathByEngine = map[string]string{
-	"vllm":          "/health",
-	"sglang":        "/health",
-	"unlimited-ocr": "/v1/models",
-	"llamacpp":      "/v1/models",
-	"bonsai":        "/v1/models",
-	"ollama":        "/api/tags",
+	"vllm":            "/health",
+	"sglang":          "/health",
+	"unlimited-ocr":   "/v1/models",
+	"granite-docling": "/v1/models",
+	"llamacpp":        "/v1/models",
+	"bonsai":          "/v1/models",
+	"ollama":          "/api/tags",
 }
 
 // loadEstimateByEngine is a literal copy of internal/worker's
@@ -71,10 +94,11 @@ var readyPathByEngine = map[string]string{
 // all twelve, and this table exists to satisfy that for the six with no
 // named case the same way the real switch's fallthrough does.
 var loadEstimateByEngine = map[string]time.Duration{
-	"bonsai":        3 * time.Minute,
-	"vllm":          90 * time.Second,
-	"sglang":        90 * time.Second,
-	"unlimited-ocr": 90 * time.Second,
+	"bonsai":          3 * time.Minute,
+	"vllm":            90 * time.Second,
+	"sglang":          90 * time.Second,
+	"unlimited-ocr":   90 * time.Second,
+	"granite-docling": 90 * time.Second,
 	// The remaining six ServiceMap engines (llamacpp, ollama, and the four
 	// non-chat engines below) have no named case in the real switch, so they
 	// fall to its "default: 60s" branch -- translated verbatim, not applied
@@ -127,12 +151,13 @@ var nativeProcessEngines = map[string]bool{
 // Dialect shape. A later slice (Phase B, three dialect implementations) is
 // where this gets revisited if a real caller needs both.
 var dialectByEngine = map[string]RequestDialect{
-	"vllm":          OpenAIChat,
-	"sglang":        CompletionsOnly,
-	"ollama":        OllamaNative,
-	"llamacpp":      OpenAIChat,
-	"bonsai":        OpenAIChat,
-	"unlimited-ocr": OpenAIChat,
+	"vllm":            OpenAIChat,
+	"sglang":          CompletionsOnly,
+	"ollama":          OllamaNative,
+	"llamacpp":        OpenAIChat,
+	"bonsai":          OpenAIChat,
+	"unlimited-ocr":   OpenAIChat,
+	"granite-docling": OpenAIChat,
 }
 
 // buildRegistry translates the existing per-engine tables into one EngineSpec
@@ -192,6 +217,8 @@ func buildSpec(name string) EngineSpec {
 		ManagedProbe:     stringInSlice(managedProbeEngineNames, name),
 		MetricsPort:      services.InferenceMetricsPorts()[name],
 		SelfProvisioning: selfProvisioningEngines[name],
+		Role:             roleByEngine[name],
+		OutputFormat:     outputFormatByEngine[name],
 	}
 }
 

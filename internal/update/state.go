@@ -172,6 +172,34 @@ func EnableAutoUpdateForSetup() (bool, error) {
 	return enabled, err
 }
 
+// InitializeAutoUpdateForNewInstall applies the one-time auto-update default
+// for a node that has no update state file yet (#1483). It never reads or
+// rewrites an existing file: an explicit true/false and a malformed file are
+// all left for their owners (corrupt repair is #1481's job). enabled=false
+// persists the install-time opt-out, so a later init or setup run cannot flip
+// the node back on. Returns whether a new state file was written.
+func InitializeAutoUpdateForNewInstall(enabled bool) (bool, error) {
+	path := GetStateFilePath()
+	wrote := false
+	err := withStateLock(path, func() error {
+		_, statErr := os.Lstat(path)
+		if statErr == nil {
+			return nil
+		}
+		if !os.IsNotExist(statErr) {
+			return statErr
+		}
+		state := defaultState()
+		state.AutoUpdate, state.AutoUpdateConfigured = enabled, true
+		if err := writeStateFile(path, state, defaultStateFileOps()); err != nil {
+			return err
+		}
+		wrote = true
+		return nil
+	})
+	return wrote, err
+}
+
 func changeState(repair bool, mutate func(*State)) error {
 	return changeStateWithBackup(repair, mutate, backupCorruptState)
 }
