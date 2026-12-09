@@ -108,6 +108,9 @@ type Server struct {
 	// peerVerifier backs requireAgentCaller's verified-mesh-identity branch.
 	peerVerifier     PeerVerifier
 	readPeerVerifier PeerVerifier
+	// meshPeers backs the loopback-only /mesh/peers route; nil leaves the
+	// route unregistered.
+	meshPeers MeshPeersProvider
 }
 
 // ServerConfig holds configuration for the status server.
@@ -179,6 +182,12 @@ type ServerConfig struct {
 	// valid org token are unaffected.
 	PeerVerifier     PeerVerifier
 	ReadPeerVerifier PeerVerifier // Verified same-owner or allowlisted platform peer for status reads
+
+	// MeshPeers, when set, registers GET /mesh/peers on the plaintext
+	// listener, admitting only direct loopback callers. It reports this
+	// process's own mesh sessions (name, address, online, WireGuard
+	// protocol), which a separate CLI process cannot observe.
+	MeshPeers MeshPeersProvider
 }
 
 // DefaultControlPort is the default port for the mTLS control listener. It is
@@ -217,6 +226,7 @@ func NewServer(cfg ServerConfig, collector *Collector) *Server {
 		bindLAN:           cfg.BindLAN,
 		peerVerifier:      cfg.PeerVerifier,
 		readPeerVerifier:  cfg.ReadPeerVerifier,
+		meshPeers:         cfg.MeshPeers,
 	}
 }
 
@@ -317,6 +327,9 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("/ping", s.handlePing)
 	mux.HandleFunc("/status", s.requireStatusRead(s.handleStatus))
 	mux.HandleFunc("/worker", s.requireStatusRead(s.handleWorker))
+	if s.meshPeers != nil {
+		mux.HandleFunc("/mesh/peers", requireLoopbackDirect(s.handleMeshPeers))
+	}
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/services", s.requireStatusRead(s.handleServices))
 	mux.HandleFunc("/resources", s.requireStatusRead(s.handleResources))

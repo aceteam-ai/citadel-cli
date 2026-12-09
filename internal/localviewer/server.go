@@ -69,6 +69,7 @@ type TokenInfo struct {
 	Port      int    `json:"port"`
 	Token     string `json:"token"`
 	PID       int    `json:"pid"`
+	Start     int64  `json:"start,omitempty"`
 	AppHosted bool   `json:"app_hosted,omitempty"`
 }
 
@@ -205,7 +206,9 @@ func (s *Server) Close() {
 		_ = srv.Shutdown(ctx)
 	}
 	if s.cfg.TokenDir != "" {
-		s.removeOwnedTokenFile()
+		if s.cfg.Setup == nil || s.cfg.AppHosted {
+			s.removeOwnedTokenFile()
+		}
 		s.mu.Lock()
 		for code := range s.launchFiles {
 			s.removeLaunchFileLocked(code)
@@ -247,10 +250,16 @@ func (s *Server) writeTokenFile() error {
 	if s.cfg.TokenDir == "" {
 		return nil
 	}
+	// A browser setup server never owns the handoff token file: only an
+	// app-hosted server does, so a second `local setup` cannot clobber a live
+	// app-hosted token (no browser setup route reads it).
+	if s.cfg.Setup != nil && !s.cfg.AppHosted {
+		return nil
+	}
 	if err := platform.EnsurePrivateDir(s.privateDir()); err != nil {
 		return fmt.Errorf("viewer token dir: %w", err)
 	}
-	data, _ := json.Marshal(TokenInfo{Port: s.Port(), Token: s.mint, PID: os.Getpid(), AppHosted: s.cfg.Setup != nil && s.cfg.AppHosted})
+	data, _ := json.Marshal(TokenInfo{Port: s.Port(), Token: s.mint, PID: os.Getpid(), Start: platform.ProcessIdentityToken(), AppHosted: s.cfg.Setup != nil && s.cfg.AppHosted})
 	tmp := filepath.Join(s.privateDir(), TokenFile+".tmp")
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -427,10 +436,16 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handleAppHostedProbe(w http.ResponseWriter, r *http.Request) {
-	if !s.mintAuthOK(r) {
-		forbid(w, "bad token")
+	if r.Header.Get("Origin") != "" {
+		forbid(w, "browser probe")
 		return
 	}
+	nonce := r.Header.Get(setupNonceHeader)
+	if !validSetupNonce(nonce) {
+		forbid(w, "bad nonce")
+		return
+	}
+	w.Header().Set(setupProofHeader, setupProof(s.mint, nonce))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -550,7 +565,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "app.js", "open.js", "setup.js", "permissions.js":
 		ctype = "text/javascript; charset=utf-8"
-	case "app.css":
+	case "app.css", "setup.css":
 		ctype = "text/css; charset=utf-8"
 	default:
 		http.NotFound(w, r)

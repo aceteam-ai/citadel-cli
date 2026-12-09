@@ -99,6 +99,47 @@ const (
 	CompletionsOnly RequestDialect = "completions_only"
 )
 
+// Role names what an engine is used for. It is a CLOSED set: adding a value
+// means adding a constant here and to Roles(), which TestRoleSetIsClosed pins.
+// The zero value ("") means no role is declared, which is every ServiceMap
+// engine that is neither a chat backend nor a document parser (tei, diffusers,
+// extraction, transcribe, kokoro, omnivoice): this package does not invent a
+// role for them.
+type Role string
+
+const (
+	// RoleChat marks the llm_inference chat/completions backends (the engines
+	// with a RequestDialect).
+	RoleChat Role = "chat"
+	// RoleDocumentParse marks an engine that turns a page image or PDF page
+	// into Markdown plus structured blocks (citadel-cli#2298). Such an engine
+	// must also declare an OutputFormat.
+	RoleDocumentParse Role = "document_parse"
+)
+
+// Roles returns every valid non-empty Role, in a stable order.
+func Roles() []Role { return []Role{RoleChat, RoleDocumentParse} }
+
+// OutputFormat is the native document output format of a RoleDocumentParse
+// engine, before any adapter maps it into the node-facing contract
+// (internal/docparse). It is a CLOSED set pinned by TestOutputFormatSetIsClosed.
+// The zero value means "not a document-parse engine".
+type OutputFormat string
+
+const (
+	// OutputMarkdown is Markdown (possibly with inline region markers).
+	OutputMarkdown OutputFormat = "markdown"
+	// OutputDocLang is the DocLang markup Granite Docling emits.
+	OutputDocLang OutputFormat = "doclang"
+	// OutputText is plain text with no structure.
+	OutputText OutputFormat = "text"
+)
+
+// OutputFormats returns every valid non-empty OutputFormat, in a stable order.
+func OutputFormats() []OutputFormat {
+	return []OutputFormat{OutputMarkdown, OutputDocLang, OutputText}
+}
+
 // Readiness is the probe-result vocabulary a later slice's Engine.Probe(ctx)
 // (design doc §2's proposed interface) will return. Forward-declared here,
 // alongside the rest of the type shape this slice proves out, but UNUSED by
@@ -186,6 +227,13 @@ type EngineSpec struct {
 	// weights (internal/jobs's selfProvisioningEngines), so a
 	// MODEL_CACHE_PULL for it is a no-op.
 	SelfProvisioning bool
+	// Role is what the engine is used for (tables.go's roleByEngine). Empty
+	// when no role is declared; see Role.
+	Role Role
+	// OutputFormat is the engine's native document output format
+	// (tables.go's outputFormatByEngine). Non-empty exactly when Role is
+	// RoleDocumentParse.
+	OutputFormat OutputFormat
 }
 
 // Engine is the v1 (Phase A) adapter surface: identity + fact sheet only.

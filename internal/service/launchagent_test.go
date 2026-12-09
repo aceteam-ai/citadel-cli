@@ -444,6 +444,64 @@ func TestLaunchdUserAgentStopOverSSHStyleFailureIsNotStopped(t *testing.T) {
 	}
 }
 
+// TestLaunchdEnableSurfacesAFailedRollback: the final stop fails after the
+// plist write and restoring the previous plist then also fails (a full volume,
+// for example). Both errors must come back: the new RunAtLoad plist stays and
+// may start at the next sign-in, and the caller has to be able to see it.
+func TestLaunchdEnableSurfacesAFailedRollback(t *testing.T) {
+	a, f := newTestAgent(t)
+	old := a.render("/old/citadel")
+	if err := os.MkdirAll(filepath.Dir(a.PlistPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.PlistPath(), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.loaded, f.bootoutFails = true, true
+	// The replacement write succeeds; the rollback restore fails.
+	writes := 0
+	a.WritePlist = func(path string, data []byte, perm os.FileMode) error {
+		writes++
+		if writes == 1 {
+			return writeFileAtomic(path, data, perm)
+		}
+		return errors.New("no space left on device")
+	}
+	err := a.Enable(testExe)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "could not stop") {
+		t.Errorf("the stop error is missing: %v", err)
+	}
+	if !strings.Contains(err.Error(), "no space left on device") {
+		t.Errorf("the rollback error is missing: %v", err)
+	}
+	if !strings.Contains(err.Error(), a.PlistPath()) {
+		t.Errorf("the kept plist path is missing: %v", err)
+	}
+	// The new RunAtLoad plist stays, which is exactly the state the errors
+	// must make visible.
+	data, _ := os.ReadFile(a.PlistPath())
+	if !strings.Contains(string(data), testExe) || strings.Contains(string(data), "/old/citadel") {
+		t.Errorf("the new plist was not kept:\n%s", data)
+	}
+}
+
+// TestLaunchdEnableRollbackFailureIsNotSilentOnASuccessfulRollback guards the
+// other side: when the rollback works, only the stop error is returned.
+func TestLaunchdEnableRollbackFailureIsNotSilentOnASuccessfulRollback(t *testing.T) {
+	a, f := newTestAgent(t)
+	f.loaded, f.bootoutFails = true, true
+	err := a.Enable(testExe)
+	if err == nil || !strings.Contains(err.Error(), "could not stop") {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "no space") || strings.Contains(err.Error(), "roll") {
+		t.Errorf("a successful rollback reported a rollback failure: %v", err)
+	}
+}
+
 func TestLaunchdUserAgentRefusesWritableParentDirectories(t *testing.T) {
 	a, _ := newTestAgent(t)
 	dirMode := os.FileMode(0o755)

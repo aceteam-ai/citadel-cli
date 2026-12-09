@@ -82,7 +82,7 @@ func TestNativeCPUServiceStartDoesNotProbeGPU(t *testing.T) {
 
 func TestCUDAServiceStartRefusesBeforeAnyEngineEffectOnAbsentGPU(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice"} {
+	for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice", "granite-docling"} {
 		t.Run(name, func(t *testing.T) {
 			h := NewServiceHandler(t.TempDir())
 			h.gpuCount = func() int { return 0 }
@@ -113,7 +113,7 @@ func TestCUDAServiceStartRefusesBeforeAnyEngineEffectOnAbsentGPU(t *testing.T) {
 func TestCUDAServiceStartUnknownOrPresentKeepsNormalAttempt(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	for _, count := range []int{1, -1} {
-		for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice"} {
+		for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice", "granite-docling"} {
 			h := NewServiceHandler(t.TempDir())
 			h.gpuCount = func() int { return count }
 			attempts := 0
