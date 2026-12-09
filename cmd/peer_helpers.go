@@ -3,54 +3,173 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
+	"os"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 )
 
-// resolvePeer resolves a peer identifier (hostname or IP) to its network IP.
-// Returns the resolved IP, the hostname (if resolved from hostname), and any error.
+// A command that starts its own mesh connection sees an empty peer list until
+// the first netmap arrives, a moment after the connection reports Running.
+// Name lookups wait for that list (bounded) instead of failing at once.
+var (
+	peersFn       = network.GetGlobalPeers
+	peerListWait  = 10 * time.Second
+	peerListPoll  = 250 * time.Millisecond
+	peerRetryWait = time.Second
+)
+
+// errMeshNotReady means no peer list arrived within peerListWait.
+var errMeshNotReady = errors.New("mesh not ready yet: no peer list has arrived; try again in a few seconds, or use the peer's mesh IP")
+
+var errPeerNotFound = errors.New("not found on network")
+
+// waitForPeers returns the first non-empty peer list, polling until ctx ends.
+// A failed read is returned at once: only an empty list means "not yet".
+func waitForPeers(ctx context.Context) ([]network.PeerInfo, error) {
+	for {
+		peers, err := peersFn(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get peers: %w", err)
+		}
+		if len(peers) > 0 {
+			return peers, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errMeshNotReady
+		case <-time.After(peerListPoll):
+		}
+	}
+}
+
+// meshName is the peer's name on the mesh (the first label of its MagicDNS
+// name), which can differ from the hostname it reports.
+func meshName(p network.PeerInfo) string {
+	name, _, _ := strings.Cut(strings.TrimSuffix(p.DNSName, "."), ".")
+	return name
+}
+
+// matchPeer finds the one peer a name means. Only names the control plane
+// assigns resolve: the mesh name and the full MagicDNS name (case-insensitive),
+// then, when allowPrefix is set, a prefix of the mesh name. The hostname a
+// peer reports is its own claim, and any org member can report any hostname,
+// so it never resolves to a peer; a name that only matches one gets a
+// suggestion of that peer's mesh name instead. Several matches are ambiguous,
+// whichever of them are online.
+func matchPeer(peers []network.PeerInfo, name string, allowPrefix bool) (network.PeerInfo, error) {
+	full := strings.TrimSuffix(name, ".")
+	lower := strings.ToLower(full)
+	steps := []func(network.PeerInfo) bool{
+		func(p network.PeerInfo) bool {
+			m := meshName(p)
+			return m != "" && (strings.EqualFold(m, full) || strings.EqualFold(strings.TrimSuffix(p.DNSName, "."), full))
+		},
+	}
+	if allowPrefix {
+		steps = append(steps, func(p network.PeerInfo) bool {
+			m := meshName(p)
+			return m != "" && strings.HasPrefix(strings.ToLower(m), lower)
+		})
+	}
+	for _, fits := range steps {
+		var hits []network.PeerInfo
+		for _, p := range peers {
+			if p.IP != "" && fits(p) {
+				hits = append(hits, p)
+			}
+		}
+		switch {
+		case len(hits) == 1:
+			return hits[0], nil
+		case len(hits) > 1:
+			var names []string
+			for _, p := range hits {
+				names = append(names, fmt.Sprintf("%s (%s)", meshName(p), p.IP))
+			}
+			sort.Strings(names)
+			return network.PeerInfo{}, fmt.Errorf("peer '%s' is ambiguous: it matches %s; use the full mesh name or IP", name, strings.Join(names, ", "))
+		}
+	}
+	// Suggest, never choose: mesh names of peers reporting this hostname, and
+	// mesh names the given name starts with (a suffixed hostname, say).
+	seen := map[string]bool{}
+	var near []string
+	for _, p := range peers {
+		m := meshName(p)
+		if m == "" || p.IP == "" || seen[m] {
+			continue
+		}
+		if strings.EqualFold(p.Hostname, full) || (len(m) >= 3 && strings.HasPrefix(lower, strings.ToLower(m))) {
+			seen[m] = true
+			near = append(near, "'"+m+"'")
+		}
+	}
+	if len(near) > 0 {
+		sort.Strings(near)
+		return network.PeerInfo{}, fmt.Errorf("peer '%s' %w; peers are named by their mesh name (did you mean %s?)", name, errPeerNotFound, strings.Join(near, " or "))
+	}
+	return network.PeerInfo{}, fmt.Errorf("peer '%s' %w", name, errPeerNotFound)
+}
+
+// resolvePeer resolves a peer identifier (mesh name, hostname or IP) to its
+// network IP. Returns the resolved IP, the peer's name (if resolved from a
+// name), and any error.
 func resolvePeer(peer string) (ip string, hostname string, err error) {
 	// Check if it's already an IP address
 	if isValidIP(peer) {
 		return peer, "", nil
 	}
 
-	// Resolve hostname to IP from network peers
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), peerListWait)
 	defer cancel()
-
-	peers, err := network.GetGlobalPeers(ctx)
+	peers, err := waitForPeers(ctx)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to get peers: %w", err)
+		return "", "", err
 	}
-
-	// Try exact match first
-	for _, p := range peers {
-		if p.Hostname == peer && p.IP != "" {
-			return p.IP, p.Hostname, nil
+	p, err := matchPeer(peers, peer, true)
+	if errors.Is(err, errPeerNotFound) {
+		// The first list can still be filling in; look once more.
+		time.Sleep(peerRetryWait)
+		again, cancelAgain := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelAgain()
+		if more, lerr := peersFn(again); lerr == nil && len(more) > 0 {
+			p, err = matchPeer(more, peer, true)
 		}
 	}
-
-	// Try case-insensitive match
-	peerLower := strings.ToLower(peer)
-	for _, p := range peers {
-		if strings.ToLower(p.Hostname) == peerLower && p.IP != "" {
-			return p.IP, p.Hostname, nil
-		}
+	if err != nil {
+		return "", "", err
 	}
+	return p.IP, meshName(p), nil
+}
 
-	// Try partial match (prefix match)
-	for _, p := range peers {
-		if strings.HasPrefix(strings.ToLower(p.Hostname), peerLower) && p.IP != "" {
-			return p.IP, p.Hostname, nil
+// firstPeerListDialer holds the first dial of a bare name (no dots) until the
+// first peer list has arrived, bounded by peerListWait, so a mesh name dialed
+// right after start resolves through MagicDNS instead of failing. It never
+// rewrites an address: every name is dialed as given. localhost is never held,
+// and only the first such dial in the process waits.
+func firstPeerListDialer(dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	var waited atomic.Bool
+	return func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err == nil && host != "" && !waited.Load() && !isValidIP(host) && !strings.Contains(host, ".") && !strings.EqualFold(host, "localhost") {
+			wctx, cancel := context.WithTimeout(ctx, peerListWait)
+			_, perr := waitForPeers(wctx)
+			cancel()
+			if perr == nil || errors.Is(perr, errMeshNotReady) {
+				waited.Store(true)
+			}
 		}
+		return dial(ctx, netw, addr)
 	}
-
-	return "", "", fmt.Errorf("peer '%s' not found on network", peer)
 }
 
 // isValidIP checks if the string is a valid IP address.
@@ -87,14 +206,25 @@ func suggestAvailablePeers() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	peers, err := network.GetGlobalPeers(ctx)
+	peers, err := peersFn(ctx)
 	if err != nil {
+		return
+	}
+	myIP, _ := network.GetGlobalIPv4()
+	writePeerSuggestions(os.Stdout, peers, myIP)
+}
+
+// writePeerSuggestions lists the online peers other than myIP by mesh name,
+// with the hostname each reports where it differs. An empty list means the
+// mesh has not sent one yet, which is not the same as no peers being online.
+func writePeerSuggestions(w io.Writer, peers []network.PeerInfo, myIP string) {
+	if len(peers) == 0 {
+		fmt.Fprintln(w, "\nNo peer list yet: the mesh is not ready. Try again in a few seconds, or use the peer's mesh IP.")
 		return
 	}
 
 	// Filter to online peers
 	var onlinePeers []network.PeerInfo
-	myIP, _ := network.GetGlobalIPv4()
 	for _, p := range peers {
 		if p.Online && p.IP != "" && p.IP != myIP {
 			onlinePeers = append(onlinePeers, p)
@@ -102,13 +232,21 @@ func suggestAvailablePeers() {
 	}
 
 	if len(onlinePeers) == 0 {
-		fmt.Println("\nNo other peers are currently online.")
+		fmt.Fprintln(w, "\nNo other peers are currently online.")
 		return
 	}
 
-	fmt.Println("\nAvailable peers:")
+	fmt.Fprintln(w, "\nAvailable peers:")
 	for _, p := range onlinePeers {
-		fmt.Printf("  - %s (%s)\n", p.Hostname, p.IP)
+		m := meshName(p)
+		switch {
+		case m == "":
+			fmt.Fprintf(w, "  - %s (no mesh name; use the IP)\n", p.IP)
+		case p.Hostname != "" && p.Hostname != m:
+			fmt.Fprintf(w, "  - %s (%s), reports hostname %s\n", m, p.IP, p.Hostname)
+		default:
+			fmt.Fprintf(w, "  - %s (%s)\n", m, p.IP)
+		}
 	}
 }
 
