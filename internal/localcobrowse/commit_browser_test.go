@@ -552,7 +552,11 @@ const shadowCommitFixturePage = `<!doctype html><title>Synthetic</title><h1 id="
 <p><x-open-send id="os" style="display:inline-block"></x-open-send></p>
 <p><x-open-wrap id="ow"><span id="owspan">Hello</span></x-open-wrap></p>
 <p><x-light id="xl"><span id="xlspan">Hello</span></x-light></p>
+<form method="post" action="/pay"><x-pay id="pay" role="button" aria-label="Pay now" style="display:inline-block"></x-pay></form>
+<div role="button" aria-label="Pay now" id="paywrap"><x-expand id="xe" style="display:inline-block"></x-expand></div>
 <script>
+customElements.define("x-pay", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"open"}).innerHTML = '<span>Continue</span>'; } });
+customElements.define("x-expand", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"open"}).innerHTML = '<button type="button">Expand</button>'; } });
 customElements.define("x-closed-link", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"closed"}).innerHTML = '<a href="/next"><slot></slot></a>'; } });
 customElements.define("x-open-send", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"open"}).innerHTML = '<button type="button">Send</button>'; } });
 customElements.define("x-open-wrap", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"open"}).innerHTML = '<div><slot></slot></div>'; } });
@@ -622,6 +626,14 @@ func TestRealBrowserCommitActionsShadowDOM(t *testing.T) {
 	// Case 2: the selector names an open host; its centre is a shadow button.
 	if ti := check("open host whose centre is Send", sel("#os"), ClassCommit); ti.Name != "Send" || ti.Tag != "button" {
 		t.Errorf("the probe must resolve the shadow button the click lands on: %+v", ti)
+	}
+	// The click lands in an open host's shadow tree, but the host (or a light
+	// ancestor) is the control: it must still be found across the boundary.
+	if ti := check("role=button host in a form, centre in its shadow tree", sel("#pay"), ClassCommit); ti.Name != "Pay now" || !ti.InForm {
+		t.Errorf("the host control must be resolved across its shadow root: %+v", ti)
+	}
+	if ti := check("shadow button under a light Pay now control", sel("#xe"), ClassCommit); ti.Resolved {
+		t.Errorf("a shadow control under a light control must be unresolved: %+v", ti)
 	}
 	// Controls: open shadow content under no control, and a custom element
 	// with no shadow root, stay fills by selector and by point.

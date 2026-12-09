@@ -95,6 +95,7 @@ globalThis.HTMLInputElement = HTMLInputElement;
 globalThis.HTMLLabelElement = HTMLLabelElement;
 globalThis.HTMLFormElement = HTMLFormElement;
 globalThis.getComputedStyle = function (e) { return { cursor: e._cursor }; };
+globalThis.FormData = function () { this.forEach = function () {}; };
 function el(tag, opts) { var e = new Element(tag, opts); if (e.id) byID[e.id] = e; return e; }
 var RECT = { x: 10, y: 10, width: 100, height: 20 };
 function mount(children) {
@@ -143,6 +144,26 @@ var results = {};
   span.assignedSlot = slot;
   mount([host]);
   results.openSlotted = probe("#owspan", span);
+})();
+
+// A role=button host named "Pay now" inside a form, whose centre is plain
+// text in its shadow tree. The host is the control and the form is its form.
+(function () {
+  var span = el("span", { text: "Continue", rect: RECT });
+  var host = el("x-pay", { attrs: { id: "pay", role: "button", "aria-label": "Pay now" }, rect: RECT });
+  host.shadowRoot = new ShadowRoot(host, [span], span);
+  mount([el("form", { attrs: { method: "post", action: "/pay" }, children: [host] })]);
+  results.payHost = probe("#pay", host);
+})();
+
+// A shadow-tree button under a light role=button control: both get the
+// click, so the inner button alone does not describe it.
+(function () {
+  var inner = el("button", { attrs: { type: "button" }, text: "Expand", rect: RECT });
+  var host = el("x-expand", { attrs: { id: "xe" }, rect: RECT });
+  host.shadowRoot = new ShadowRoot(host, [inner], inner);
+  mount([el("div", { attrs: { role: "button", "aria-label": "Pay now" }, children: [host] })]);
+  results.shadowUnderControl = probe("#xe", host);
 })();
 
 process.stdout.write(JSON.stringify(results));
@@ -199,6 +220,17 @@ func TestTargetProbeShadowDOMClicks(t *testing.T) {
 	slotted := res["openSlotted"]
 	if !slotted.Resolved || slotted.Tag != "span" || strings.Join(slotted.Stashed, ",") != "span,div,body" || slotted.Candidates != 3 {
 		t.Fatalf("an open slotted target listed the wrong candidates: %+v", slotted)
+	}
+
+	// Retargeting into the shadow tree must not lose the host control or its
+	// form: closest stops at the shadow root, the composed walk does not.
+	pay := res["payHost"]
+	if !pay.Resolved || pay.Tag != "x-pay" || pay.Name != "Pay now" || !pay.Actionable || !pay.InForm {
+		t.Fatalf("the host control and its form were not found from its shadow tree: %+v", pay)
+	}
+	inner := res["shadowUnderControl"]
+	if inner.Resolved || !strings.Contains(inner.Reason, "shadow root") {
+		t.Fatalf("a shadow control under a light control must be unresolved: %+v", inner)
 	}
 }
 

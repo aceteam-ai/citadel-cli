@@ -325,6 +325,19 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 	// Node.contains stops at a shadow root; a click on a host's centre can land
 	// on an element in its shadow tree, which is still that host's target.
 	function composedContains(a, b){ for (var n = b; n; n = upComposed(n)) { if (n === a) return true; } return false; }
+	// closest over the same composed path, so a control, label or form that
+	// is a shadow host (or an ancestor of one) is found from inside its tree.
+	function composedClosest(e, sel){ for (var n = e; n; n = upComposed(n)) { if (n.nodeType === 1 && n.matches && n.matches(sel)) return n; } return null; }
+	// A match above from in a different tree (across a shadow boundary). Such
+	// an outer control also receives the click, so the target is not judged by
+	// the inner one alone.
+	function crossTreeMatch(from, sel){
+		var r = from.getRootNode ? from.getRootNode() : null;
+		for (var n = upComposed(from); n; n = upComposed(n)) {
+			if (n.nodeType === 1 && n.matches && n.matches(sel) && (n.getRootNode ? n.getRootNode() : null) !== r) return n;
+		}
+		return null;
+	}
 	// Elements on the click's path that could host a closed shadow root. Page
 	// script cannot see a closed root (or the slot it assigns a light child to),
 	// so the caller asks the browser about each of these over CDP.
@@ -397,7 +410,11 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 	// likely the host of a closed shadow root, whose contents cannot be read.
 	if (tag.indexOf("-") > 0 && !el.shadowRoot && el.childElementCount === 0 && !txt(el)) { out.reason = "target is inside a closed shadow root"; return out; }
 	var actSel = "button,a[href],input[type=submit],input[type=image],input[type=button],input[type=reset],[role=button],[role=link],[role=menuitem],[role=tab],summary,[onclick]";
-	var act = (kind === "click" && el.closest) ? el.closest(actSel) : (el.matches && el.matches(actSel) ? el : null);
+	var act = kind === "click" ? composedClosest(el, actSel) : (el.matches && el.matches(actSel) ? el : null);
+	if (kind === "click" && crossTreeMatch(act || el, actSel + ",label")) {
+		out.reason = "the target is inside a shadow root under an actionable ancestor";
+		return out;
+	}
 	var t = act || el;
 	function fileInput(e) {
 		try { return e instanceof HTMLInputElement && Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "type").get.call(e) === "file"; }
@@ -408,14 +425,14 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 		catch (x) { return null; }
 	}
 	function interactiveDescendant(e, label) {
-		for (var n = e; n && n !== label; n = n.parentElement) {
+		for (var n = e; n && n !== label; n = upComposed(n)) {
 			var css = null; try { css = getComputedStyle(n); } catch (x) {}
 			if (n.matches(actSel + ",input,select,textarea,[tabindex],[contenteditable],img[usemap],video[controls],audio[controls]") || (css && css.cursor === "pointer")) return true;
 		}
 		return false;
 	}
 	function nativeInteractiveDescendant(e, label) {
-		for (var n = e; n && n !== label; n = n.parentElement) {
+		for (var n = e; n && n !== label; n = upComposed(n)) {
 			if (n.matches("a[href],audio[controls],button,details,embed,iframe,img[usemap],input:not([type=hidden]),label,select,textarea,video[controls]")) return true;
 		}
 		return false;
@@ -423,7 +440,7 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 	// The browser forwards a label click to its native associated control.
 	// Judge that control, not potentially misleading text on the label. File
 	// labels keep their chooser path; interactive descendants stay themselves.
-	var lab = el.closest ? el.closest("label") : null, labelActionName = "";
+	var lab = composedClosest(el, "label"), labelActionName = "";
 	if (lab) {
 		var control = labelControl(lab);
 		if (control && !fileInput(control) && !nativeInteractiveDescendant(el, lab)) {
@@ -470,13 +487,14 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 		abs: abs,
 		base: function(){ return location.href; }
 	};
-	var fi = inspectForm(env, t.form || (t.closest ? t.closest("form") : null), t, deepActive(), (function(){
+	var fi = inspectForm(env, t.form || composedClosest(t, "form"), t, deepActive(), (function(){
 		var ty0 = (t.type || t.getAttribute("type") || "").toLowerCase(), r0 = (t.getAttribute("role") || "").toLowerCase();
 		return t.tagName.toLowerCase() === "textarea" || t.isContentEditable || r0 === "textbox" || r0 === "searchbox" || r0 === "combobox" ||
 			(t.tagName.toLowerCase() === "input" && !/^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/.test(ty0));
 	})(), MAXC);
-	var form = t.form || (t.closest ? t.closest("form") : null);
+	var form = t.form || composedClosest(t, "form");
 	var attrSearch = /\bsearch\b/i.test((t.getAttribute("aria-label") || "") + " " + (t.id || "") + " " + (t.getAttribute("name") || ""));
+	// Search only relaxes Enter, so it stays within the target's own tree.
 	out.search = type === "search" || role === "searchbox" || attrSearch || !!(t.closest && t.closest("[role=search]"));
 	if (form) {
 		out.in_form = true;
