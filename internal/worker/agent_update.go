@@ -59,6 +59,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 )
 
@@ -498,7 +499,7 @@ func sanitizedAgentUpdateError(err error) string {
 // when routing a job at a specific node (see internal/worker AddQueue and the
 // aceteam dispatcher).
 func isPerNodeStream(sourceQueue string) bool {
-	return strings.Contains(sourceQueue, ":node:")
+	return jobs.IsPerNodeStream(sourceQueue)
 }
 
 // IsPerNodeStream is isPerNodeStream for privileged handlers that live outside

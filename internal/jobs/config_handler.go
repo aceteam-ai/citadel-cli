@@ -384,12 +384,19 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 	}
 	postureRefusals := applySetupPostureFilter(posturePermissionsDir, &config)
 
+	// Only this node's own per-node stream may grant a permission or change
+	// the passcode; drop those fields from a shared queue before anything
+	// below applies them. A no-op on the per-node stream. This runs after the
+	// setup-posture filter: a PC that keeps its own permissions has already
+	// dropped every grant (and reported why), so the stronger local rule wins.
+	streamRefusals := applyDeviceConfigStreamFilter(job.SourceQueue, &config)
+
 	// Update manifest with new configuration
 	if err := h.updateManifest(configDir, &config); err != nil {
 		return nil, fmt.Errorf("failed to update manifest: %w", err)
 	}
 
-	result := fmt.Sprintf("Manifest updated successfully for device '%s'", config.DeviceName) + postureRefusals
+	result := fmt.Sprintf("Manifest updated successfully for device '%s'", config.DeviceName) + streamRefusals + postureRefusals
 
 	// Apply the meeting-capability opt-out (aceteam#5098) when the platform pushed
 	// an explicit value. This writes the same persisted meeting.yaml the Control
