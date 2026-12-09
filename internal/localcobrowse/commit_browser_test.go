@@ -545,3 +545,87 @@ func TestRealBrowserCommitActionsLinkOutcome(t *testing.T) {
 		t.Errorf("the page must have navigated: %+v %v", out, err)
 	}
 }
+
+const shadowCommitFixturePage = `<!doctype html><title>Synthetic</title><h1 id="t">Shadow page</h1>
+<p><x-closed-link id="cl"><span id="clspan">Read more</span></x-closed-link></p>
+<div><div id="dclosed"><span id="dcspan">Read more</span></div></div>
+<p><x-open-send id="os" style="display:inline-block"></x-open-send></p>
+<p><x-open-wrap id="ow"><span id="owspan">Hello</span></x-open-wrap></p>
+<p><x-light id="xl"><span id="xlspan">Hello</span></x-light></p>
+<script>
+customElements.define("x-closed-link", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"closed"}).innerHTML = '<a href="/next"><slot></slot></a>'; } });
+customElements.define("x-open-send", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"open"}).innerHTML = '<button type="button">Send</button>'; } });
+customElements.define("x-open-wrap", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"open"}).innerHTML = '<div><slot></slot></div>'; } });
+document.getElementById("dclosed").attachShadow({mode:"closed"}).innerHTML = '<a href="/next"><slot></slot></a>';
+</script>`
+
+// TestRealBrowserCommitActionsShadowDOM covers two shadow-DOM targets the probe
+// used to describe as a fill: light content slotted into a closed shadow root
+// that wraps the slot in a link (the wrapper cannot be read, so the target is
+// unresolved and asks), and a selector click on an open shadow host whose
+// centre is a Send button in its shadow tree (the click lands on that button).
+// Shadow content under no control, and a custom element with no shadow root at
+// all, stay fills.
+func TestRealBrowserCommitActionsShadowDOM(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("set CITADEL_COBROWSE_BROWSER_IT=1 (or CITADEL_REAL_BROWSER_TESTS=1) to run the real-browser shadow DOM test")
+	}
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, shadowCommitFixturePage)
+	}))
+	defer page.Close()
+
+	m := platform.NewCobrowseSessionManager(filepath.Join(t.TempDir(), "sessions"), 1)
+	m.SetLaunchOptions(platform.LaunchOptions{Quiet: true})
+	defer m.StopAll()
+	st, err := m.StartSession(page.URL + "/")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		res, err := m.ExtractBounded(st.ID, "#t", nil, 100)
+		if err == nil && res.Text == "Shadow page" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("page never loaded: %+v %v", res, err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	check := func(name string, p platform.TargetProbe, want Class) platform.TargetInfo {
+		t.Helper()
+		ti, err := m.InspectTarget(st.ID, p)
+		if err != nil {
+			t.Fatalf("inspect %s: %v", name, err)
+		}
+		if d := Classify("click", "", ti); d.Class != want {
+			t.Errorf("%s: got %s (%s), want %s: %+v", name, d.Class, d.Reason, want, ti)
+		}
+		return ti
+	}
+	sel := func(s string) platform.TargetProbe { return platform.TargetProbe{Kind: "click", Selector: s} }
+	centre := func(ti platform.TargetInfo) platform.TargetProbe {
+		x, y := ti.Rect.X+ti.Rect.W/2, ti.Rect.Y+ti.Rect.H/2
+		return platform.TargetProbe{Kind: "click", X: &x, Y: &y}
+	}
+
+	// Case 1: light content slotted into a closed root whose tree wraps the
+	// slot in a link, on a custom element and on a div.
+	if ti := check("span slotted into a closed root's link", sel("#clspan"), ClassCommit); ti.Resolved {
+		t.Errorf("a target under a closed shadow root must be unresolved: %+v", ti)
+	}
+	check("closed host wrapping a link", sel("#cl"), ClassCommit)
+	check("span slotted into a closed root on a div", sel("#dcspan"), ClassCommit)
+	// Case 2: the selector names an open host; its centre is a shadow button.
+	if ti := check("open host whose centre is Send", sel("#os"), ClassCommit); ti.Name != "Send" || ti.Tag != "button" {
+		t.Errorf("the probe must resolve the shadow button the click lands on: %+v", ti)
+	}
+	// Controls: open shadow content under no control, and a custom element
+	// with no shadow root, stay fills by selector and by point.
+	wrap := check("span slotted into an open wrapper", sel("#owspan"), ClassFill)
+	light := check("custom element with no shadow root", sel("#xlspan"), ClassFill)
+	check("point on open wrapper content", centre(wrap), ClassFill)
+	check("point on light custom element content", centre(light), ClassFill)
+}
