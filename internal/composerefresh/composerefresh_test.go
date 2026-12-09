@@ -354,10 +354,57 @@ func TestSweep_RecreateFailureRollsBackFile(t *testing.T) {
 	if got, _ := os.ReadFile(composePath); string(got) != embeddedV1 {
 		t.Fatalf("file not rolled back after recreate failure:\n%s", got)
 	}
-	// Stamp records the restored (prior) content's hash so the next boot retries.
+	// Stamp records the restored (prior) content's hash; the version guard is
+	// covered by TestSweep_RecreateFailureDoesNotAdvanceVersion.
 	stamp := readStampFile(t, dir)
 	if stamp.Hashes["llamacpp"] != sha(embeddedV1) {
 		t.Fatal("stamp hash should track the rolled-back content")
+	}
+}
+
+// After a failed recreate rolls the file back, the stamp version must NOT
+// advance: the unchanged-version fast path would otherwise skip the retry on
+// every later boot and the new template would never be applied.
+func TestSweep_RecreateFailureDoesNotAdvanceVersion(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "llamacpp.yml"), embeddedV1)
+	if err := writeStamp(dir, managedStamp{
+		Version: "v2.56.0",
+		Hashes:  map[string]string{"llamacpp": sha(embeddedV1)},
+	}); err != nil {
+		t.Fatalf("seed stamp: %v", err)
+	}
+
+	opts := baseOpts(dir, "v2.57.0")
+	calls := 0
+	opts.Recreator = func(service, composePath string, wantHostPort int) (bool, error) {
+		calls++
+		if calls == 1 {
+			return false, errThrow("compose up failed: boom")
+		}
+		return true, nil
+	}
+
+	if _, err := Sweep(opts); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if got := readStampFile(t, dir).Version; got == opts.Version {
+		t.Fatalf("stamp advanced to %q after a rolled-back recreate; next boot would skip the retry", got)
+	}
+
+	// The next boot at the same version must retry and, this time, succeed.
+	res, err := Sweep(opts)
+	if err != nil {
+		t.Fatalf("second Sweep: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("recreator calls = %d, want 2 (one failure, one retry)", calls)
+	}
+	if !contains(res.Recreated, "llamacpp") {
+		t.Fatalf("expected the retry to recreate llamacpp, got %+v", res)
+	}
+	if got := readStampFile(t, dir).Version; got != opts.Version {
+		t.Fatalf("stamp version = %q after a successful retry, want %q", got, opts.Version)
 	}
 }
 
