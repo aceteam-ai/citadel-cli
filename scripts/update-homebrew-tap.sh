@@ -33,6 +33,9 @@ fatal() { echo "[tap] ERROR: $*" >&2; exit 1; }
 
 command -v gh  >/dev/null || fatal "gh is required (authenticated with tap push access)."
 command -v git >/dev/null || fatal "git is required."
+command -v go  >/dev/null || fatal "go is required to verify the signed release manifest."
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 # ── Resolve version ─────────────────────────────────────────────────────────
 VERSION="${1:-}"
@@ -50,13 +53,26 @@ trap 'rm -rf "$WORK"' EXIT
 CHECKSUMS="${CHECKSUMS_FILE:-}"
 if [[ -n "$CHECKSUMS" ]]; then
   [[ -f "$CHECKSUMS" ]] || fatal "CHECKSUMS_FILE=$CHECKSUMS does not exist."
-  info "Using local checksums: $CHECKSUMS"
-else
-  info "Downloading checksums.txt from $SOURCE_REPO release $TAG..."
-  gh release download "$TAG" --repo "$SOURCE_REPO" --pattern checksums.txt --dir "$WORK" \
-    || fatal "Could not download checksums.txt for $TAG (is the release published?)."
+  source_checksums=$(cd "$(dirname "$CHECKSUMS")" && pwd)/$(basename "$CHECKSUMS")
+  source_signature="${source_checksums}.sig"
+  [[ -f "$source_signature" ]] || fatal "The local release signature is missing."
+  cp "$source_checksums" "$WORK/checksums.txt" || fatal "Could not copy the local release manifest."
+  cp "$source_signature" "$WORK/checksums.txt.sig" || fatal "Could not copy the local release signature."
   CHECKSUMS="$WORK/checksums.txt"
+  SIGNATURE="$WORK/checksums.txt.sig"
+  info "Using local checksums: $source_checksums"
+else
+  info "Downloading signed checksums from $SOURCE_REPO release $TAG..."
+  gh release download "$TAG" --repo "$SOURCE_REPO" --pattern checksums.txt --pattern checksums.txt.sig --dir "$WORK" \
+    || fatal "Could not download the signed checksums for $TAG."
+  CHECKSUMS="$WORK/checksums.txt"
+  SIGNATURE="$WORK/checksums.txt.sig"
 fi
+
+# Do not turn release-supplied hashes into a trusted formula until the compiled
+# release key and tag-bound manifest parser have authenticated them.
+go -C "$REPO_ROOT" run ./scripts/releasesign verify --tag "$TAG" --in "$CHECKSUMS" --sig "$SIGNATURE" \
+  || fatal "Release manifest signature verification failed."
 
 # ── Extract per-platform SHA256s ────────────────────────────────────────────
 declare -A SHA

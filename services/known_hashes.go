@@ -12,6 +12,9 @@ package services
 // KnownComposeHashes is the historical-template allowlist (see file header).
 var KnownComposeHashes = map[string]map[string]bool{
 	"ollama": {
+		// Current loopback defaults (Linux and Darwin variants).
+		"cabf98494c3df215ea365881724be09babe157458bb6eb310525d7a49d3b7d56": true,
+		"d8e6a39e54e2bd1504d42b71eadcb03495560cf4d7af0f87662944e678d45034": true,
 		// #1531 shared CPU template documentation, Linux and Darwin.
 		"b2bb8d68c3a7638a6cf534ed8527466928888bfd8c7c09e9e8226db20f4d014c": true,
 		"423edb3435749d6b1c4047b9bfdd2851be733e42e28f189a913701b0aa491e97": true,
@@ -85,6 +88,20 @@ var KnownComposeHashes = map[string]map[string]bool{
 		// image). Registered for CPU-template refresh; pinned by
 		// TestKnownComposeHashesCoverDarwinVariants.
 		"097cdb8500b3f9b5e2c2f018a5124578744e2e0364a5b9c3e390239af8ef12c3": true,
+		// aceteam-ai/citadel-cli#2200: manifest extra_args via
+		// ${CITADEL_LLAMACPP_EXTRA_ARGS:-} (CUDA template, then CPU variant).
+		"52f28350072b40e8f945961ce30cc64143a494880aded9d38a72d47b5b80a240": true,
+		"82c7e082ff1276a1a70cdc10b8558eae23516acf972997f8fc30506bb30acfa5": true,
+		// aceteam-ai/citadel-cli#2202: engine image pinned by digest (CUDA
+		// template, then CPU variant). The two hashes above stay known so an
+		// unedited template from the previous release is refreshed in place.
+		"d4f6f3ef9ba8b04c6e9d54d4dcaf93173e35a27cde8c79439ad44bbc0ef479cb": true,
+		"1bc2b6190ae85cf4731f5b347902bf96c2954426a50d67ac52a49a91e9c5a89a": true,
+		// aceteam-ai/citadel-cli#2203: operator-configurable model store via
+		// ${CITADEL_LLAMACPP_MODEL_STORE:-~/citadel-cache/llamacpp} (CUDA template,
+		// then the shared CPU/darwin variant).
+		"f74436175f07a68980eeb1e098718e99530786e7297c8f7ba84567b3b99ed173": true,
+		"5f4ea6e2d4e41ae7946aca5055de614cca6369c7666a255129907d790828d486": true,
 	},
 	"sglang": {
 		"2531d9e78484785543f196082ce38e46ef21dd1d6cd380b69665c331bc21acfb": true,
@@ -145,6 +162,12 @@ var KnownComposeHashes = map[string]map[string]bool{
 		"3eebefe135279f62e56d984de0454c9ba69c20c3d8c9af848a78861c738948af": true,
 		// citadel-cli#1188: explicit localhost/ tag for the local build.
 		"73bb0598090577df97ef92d568b8744920c82a0ea1bfdd0c45ccc3ec00db1168": true,
+		// aceteam-ai/citadel-cli#2200: manifest extra_args via
+		// ${CITADEL_BONSAI_EXTRA_ARGS:-}.
+		"d7e1de9323ea18612ee9b45f01394485bec2e40e8ca7427baab721d4fc6eceec": true,
+		// aceteam-ai/citadel-cli#2203: operator-configurable model store via
+		// ${CITADEL_BONSAI_MODEL_STORE:-~/citadel-cache/bonsai}.
+		"9ffe1eb03eca71597eb27a4698e9bc17496ac77f0976ca8f43c4df90ff00a50c": true,
 	},
 	"kokoro": {
 		"3ce764e232b286c75f776872bb3554e15b2e03b229863abce271324a815ab777": true,
@@ -155,6 +178,11 @@ var KnownComposeHashes = map[string]map[string]bool{
 		// (${CITADEL_TEI_IMAGE_TAG:-cpu-1.6}) + opt-in CPU thread count
 		// (${CITADEL_TEI_NUM_THREADS:-1}); --dtype float32 preserved on both paths.
 		"81a1ef70f613f18c72ce9d7d68f523d4fb9d50b2348dc014719f2942433e4b6d": true,
+		// citadel-cli#1918: neutral wording in the embedded compose comment.
+		"9292268ccf61886bbba4aad8bcb04963dfccc33d32e7b69eb8958f05bd3ee563": true,
+		// Pin the gte-multilingual-base revision: upstream's 2026-11-21 config
+		// change makes TEI 1.6 refuse to load the model from "main".
+		"4de1fdcc119020c0eee39060de2baae0492917da514c958ddbab0df589e5e3e4": true,
 	},
 	"unlimited-ocr": {
 		"2f1e1f1ffae72db007b65d1b8d275f69c33c0c7e3207f8139ee8c2c1c8d2c9c0": true,
@@ -167,5 +195,9 @@ var KnownComposeHashes = map[string]map[string]bool{
 	},
 	"omnivoice": {
 		"5a58ceded5200f2dd1d67a199b407edddd3bfe1bd91dd2700cbbed55ee2abe39": true,
+	},
+	// citadel-cli#2298: the granite-docling document_parse engine.
+	"granite-docling": {
+		"257fc6b57c5e8fb8c60698054c6d1457f3d0742d4c5a0661d7bd81c727e10006": true,
 	},
 }

@@ -10,13 +10,23 @@ import (
 )
 
 func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[string]any, queue, messageID string) error {
-	if kind == JobTypeFileFetch {
+	if kind == JobTypeFileFetch || kind == JobTypeObjectPull || jobprivacy.VNCInputField(kind) != "" {
 		return s.client.AckFileFetchJob(ctx, queue, messageID)
 	}
-	// Only a stage_file entry (a user's file as base64) is disposable; every
-	// other COBROWSE_SESSION action keeps the plain ack below.
+	if kind == JobTypeLaneOperation {
+		return s.client.AckLaneOperationJob(ctx, queue, messageID)
+	}
+	// A document page rides the entry as base64; remove it once terminal.
+	if kind == JobTypeDocumentParse {
+		return s.client.AckFileFetchJob(ctx, queue, messageID)
+	}
+	if kind == JobTypeSessionTranscriptRead {
+		return s.client.AckSessionTranscriptReadJob(ctx, queue, messageID)
+	}
+	// File content and typed text are disposable after terminal ack. Retries
+	// remain pending in the stream until the job reaches a terminal outcome.
 	if kind == JobTypeCobrowseSession {
-		if action, _ := payload["action"].(string); action == "stage_file" {
+		if action, _ := payload["action"].(string); action == "stage_file" || jobprivacy.CobrowseInputField(kind, payload) != "" {
 			return s.client.AckStagedFileJob(ctx, queue, messageID)
 		}
 	}
@@ -29,25 +39,25 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 func (job Job) MarshalJSON() ([]byte, error) {
 	type plain Job
 	safe := plain(job)
-	if jobprivacy.OmitPayload(job.Type) {
+	if jobprivacy.IsPrivatePayload(job.Type) {
 		safe.Payload, safe.RawPayload = nil, nil
-	} else if jobprivacy.HasPasscode(job.Payload) {
-		// The raw stream bytes carry the passcode too, so drop them.
-		safe.Payload = jobprivacy.WithoutPasscode(job.Payload)
+	} else if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
+		// The raw stream bytes carry the same fields, so drop them.
+		safe.Payload = retained
 		safe.RawPayload = nil
 	}
 	return json.Marshal(safe)
 }
 
 func (job Job) Format(state fmt.State, verb rune) {
-	if jobprivacy.OmitPayload(job.Type) {
+	if jobprivacy.IsPrivatePayload(job.Type) {
 		_, _ = io.WriteString(state, "<credential-bearing job; payload omitted>")
 		return
 	}
 	type plain Job
 	safe := plain(job)
-	if jobprivacy.HasPasscode(job.Payload) {
-		safe.Payload = jobprivacy.WithoutPasscode(job.Payload)
+	if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
+		safe.Payload = retained
 		safe.RawPayload = nil
 	}
 	_, _ = fmt.Fprintf(state, fmt.FormatString(state, verb), safe)

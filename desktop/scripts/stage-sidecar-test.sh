@@ -154,8 +154,9 @@ assert_success() {
   local output="$fake_repo/desktop/src-tauri/binaries/citadel-$target$suffix"
   assert_equals called "$(cat "$record/go.calls")" 'one Go invocation'
   assert_equals "$fake_repo" "$(cat "$record/go.cwd")" 'Go build uses repository cwd'
-  assert_equals 6 "$(cat "$record/go.argc")" 'Go argv retains one ldflags argument'
+  assert_equals 7 "$(cat "$record/go.argc")" 'Go argv retains one ldflags argument and the packaged mesh tag'
   assert_equals "$(printf '%s\n' build -buildvcs=false \
+    -tags=ts_omit_peerapiserver \
     "-ldflags=-X github.com/aceteam-ai/citadel-cli/cmd.Version=$fake_git_version" \
     -o "$output" ./cmd/citadel)" \
     "$(cat "$record/go.argv")" 'exact Go build argv and fixed output'

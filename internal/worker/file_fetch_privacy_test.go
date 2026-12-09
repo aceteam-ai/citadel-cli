@@ -73,6 +73,51 @@ func TestFileFetchJobDiagnosticsOmitCredentials(t *testing.T) {
 	}
 }
 
+func TestObjectPullJobDiagnosticsOmitURL(t *testing.T) {
+	privateURL := "https://example.invalid/object?signature=synthetic-secret"
+	payload := map[string]any{"url": privateURL, "dest_path": "archive/original.bin"}
+	raw, _ := json.Marshal(payload)
+	for _, job := range []any{
+		&Job{Type: JobTypeObjectPull, Payload: payload, RawPayload: raw},
+		&redisclient.Job{Type: JobTypeObjectPull, Payload: payload, RawPayload: raw, RawData: map[string]any{"payload": string(raw)}},
+		&redisapi.Job{Type: JobTypeObjectPull, Payload: payload, RawPayload: raw, RawData: map[string]any{"payload": string(raw)}},
+	} {
+		encoded, err := json.Marshal(job)
+		if err != nil || strings.Contains(string(encoded), privateURL) {
+			t.Fatal("retained job envelope contains URL")
+		}
+		for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+			if strings.Contains(fmt.Sprintf(format, job), privateURL) {
+				t.Fatal("job diagnostic contains URL")
+			}
+		}
+	}
+}
+
+func TestObjectPullAckRemovesPrivateStreamEntry(t *testing.T) {
+	raw, url := fileFetchDisposableRedis(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	queue := "jobs:v1:privacy:node:fixture"
+	source := NewRedisSource(RedisSourceConfig{URL: url, QueueName: queue, ConsumerGroup: "workers", BlockMs: 1, LogFn: func(string, string) {}})
+	if err := source.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	privateURL := "https://example.invalid/object?signature=synthetic-secret"
+	id := enqueueTestJob(t, raw, queue, map[string]any{"jobId": "synthetic", "type": JobTypeObjectPull, "payload": `{"url":"` + privateURL + `"}`})
+	job, err := source.Next(ctx)
+	if err != nil || job == nil {
+		t.Fatal("delivery failed")
+	}
+	if err := source.Ack(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := raw.XRange(ctx, queue, id, id).Result(); err != nil || len(rows) != 0 {
+		t.Fatal("private delivery retained after ACK")
+	}
+}
+
 // This starts an isolated real Redis process with no TCP listener or persistence.
 // It never contacts a node or an operator's Redis instance.
 func fileFetchDisposableRedis(t *testing.T) (*goredis.Client, string) {
@@ -192,6 +237,46 @@ func TestFileFetchDirectRedisRetentionLifecycle(t *testing.T) {
 			}
 			if strings.Contains(strings.Join(logs, "\n"), fileFetchPrivacyToken) {
 				t.Fatal("worker diagnostics contain delivery credential")
+			}
+		})
+	}
+}
+
+func TestLaneOperationAckPurgesOriginalStreamEntry(t *testing.T) {
+	for _, terminal := range []string{"ack", "fail"} {
+		t.Run(terminal, func(t *testing.T) {
+			raw, url := fileFetchDisposableRedis(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			queue := laneQueue
+			source := NewRedisSource(RedisSourceConfig{URL: url, QueueName: queue, ConsumerGroup: "workers", BlockMs: 1, LogFn: func(string, string) {}})
+			if err := source.Connect(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			payload, _ := json.Marshal(laneJob(sendPayload()).Payload)
+			id := enqueueTestJob(t, raw, queue, map[string]any{"jobId": "lane-job", "type": JobTypeLaneOperation, "payload": string(payload)})
+			job, err := source.Next(ctx)
+			if err != nil || job == nil {
+				t.Fatalf("read lane job: %v", err)
+			}
+			if terminal == "ack" {
+				tmux := &laneFakeTmux{}
+				handler := newLaneHandler(t, &laneEnv{shell: true, set: true, available: true}, tmux)
+				result, sendErr := handler.Execute(ctx, job, nil)
+				if sendErr != nil || result.Output["status"] != "submitted" || tmux.sent != 1 {
+					t.Fatalf("lane send did not submit: %+v %v", result, sendErr)
+				}
+				err = source.Ack(ctx, job)
+			} else {
+				err = source.Fail(ctx, job, errors.New("synthetic failure"), nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := raw.XRange(ctx, queue, id, id).Result()
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("terminal lane delivery retained source literal: %v %v", err, entries)
 			}
 		})
 	}

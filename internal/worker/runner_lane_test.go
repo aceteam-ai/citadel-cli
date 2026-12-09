@@ -194,6 +194,50 @@ func TestRunnerHeavyLaneDoesNotBlockFetchLoop(t *testing.T) {
 	}
 }
 
+func TestObjectPullHeavyLaneDoesNotBlockFetchLoop(t *testing.T) {
+	caps := jobhandlers.NewObjectPullHandler(t.TempDir()).Capabilities()
+	if caps.Lane != jobhandlers.LaneHeavy || !caps.CooperativeCancel {
+		t.Fatalf("OBJECT_PULL capabilities = %+v, want heavy lane and cooperative cancel", caps)
+	}
+	if needsSerializedLane(JobTypeObjectPull) {
+		t.Fatal("OBJECT_PULL must not queue behind manifest writers")
+	}
+	if _, long := longSessionJobTypes[JobTypeObjectPull]; long {
+		t.Fatal("OBJECT_PULL must not bypass the heavy lane through always-async dispatch")
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	pull := &blockingJobHandler{jobType: JobTypeObjectPull, onStart: func() { close(started) }, release: release, caps: &caps}
+	read := NewMockJobHandler(JobTypeFileReadBytes, false)
+	source := NewMockJobSource("test", []*Job{
+		{ID: "pull-fixture", Type: JobTypeObjectPull, Payload: map[string]any{}},
+		{ID: "read-fixture", Type: JobTypeFileReadBytes, Payload: map[string]any{}},
+	})
+	runner := NewRunner(source, []JobHandler{pull, read}, RunnerConfig{WorkerID: "test", MaxConcurrency: 1, ActivityFn: func(string, string) {}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { _ = runner.Run(ctx); close(done) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("OBJECT_PULL did not start")
+	}
+	if !laneWaitFor(5*time.Second, func() bool { return len(read.ExecutedJobs()) == 1 }) {
+		t.Fatal("file read did not execute while OBJECT_PULL was in flight")
+	}
+	if len(pull.ExecutedJobs()) != 1 {
+		t.Fatal("OBJECT_PULL was not held on its execution lane")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not stop")
+	}
+}
+
 // deadlineHeldHeavyHandler holds whichever heavy job starts FIRST past its
 // deadline, not a fixed job ID: two jobs admitted back to back race for the
 // lane's exec slot, so claim order is not execution order (citadel-cli#1363).

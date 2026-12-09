@@ -3,11 +3,13 @@ package jobprivacy_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
 	redisclient "github.com/aceteam-ai/citadel-cli/internal/redis"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
@@ -105,5 +107,24 @@ func TestOrdinaryEnvelopeDiagnosticsKeepPayload(t *testing.T) {
 		if !strings.Contains(fmt.Sprintf("%+v", job), "ordinary-job-content") {
 			t.Fatal("ordinary formatted diagnostics changed")
 		}
+	}
+}
+
+type staticTestError struct{ text string }
+
+func (e staticTestError) Error() string    { return e.text }
+func (e staticTestError) StaticText() bool { return true }
+
+// TestErrorKeepsStaticErrorsOnContainerJobs: a code-fixed refusal (for example
+// the setup posture refusal) keeps its typed text on a CONTAINER_* job, while
+// any other error there is still replaced.
+func TestErrorKeepsStaticErrorsOnContainerJobs(t *testing.T) {
+	static := staticTestError{text: `{"reason":"setup_posture","message":"fixed"}`}
+	if got := jobprivacy.Error("CONTAINER_EXEC", nil, static); got.Error() != static.text {
+		t.Fatalf("static refusal redacted: %q", got.Error())
+	}
+	plain := errors.New("exec echoed secret-value")
+	if got := jobprivacy.Error("CONTAINER_EXEC", nil, plain); got.Error() != "typed container operation failed" {
+		t.Fatalf("container error not redacted: %q", got.Error())
 	}
 }

@@ -18,12 +18,8 @@
 // CITADEL_<SVC>_BIND ONLY when the manifest `bind:` field is explicitly set, so
 // an unset field falls through to the compose `:-` default:
 //
-//   - the no-auth engines (vllm/llamacpp/bonsai/unlimited-ocr/sglang, and the
-//     #1060 sweep of extraction/diffusers/transcribe) default to
-//     127.0.0.1 (loopback),
-//   - ollama defaults to 0.0.0.0 because at least one catalog app reaches it via
-//     host.docker.internal, which lands on the docker0 bridge gateway a loopback
-//     publish would refuse (see services/compose/ollama.yml).
+//   - the engine templates, including ollama, default to 127.0.0.1 (loopback).
+//     An explicit `bind: all` selects 0.0.0.0 when needed.
 //
 // This file is the single authority both the loopback host-port test parsers
 // (services/embed_test.go, internal/apps/hostport_collision_test.go), the #1030
@@ -57,8 +53,10 @@ const (
 	EnvLlamacppBind     = "CITADEL_LLAMACPP_BIND"
 	EnvBonsaiBind       = "CITADEL_BONSAI_BIND"
 	EnvUnlimitedOCRBind = "CITADEL_UNLIMITED_OCR_BIND"
-	EnvSGLangBind       = "CITADEL_SGLANG_BIND"
-	EnvOllamaBind       = "CITADEL_OLLAMA_BIND"
+	// citadel-cli#2298: the granite-docling document_parse engine.
+	EnvGraniteDoclingBind = "CITADEL_GRANITE_DOCLING_BIND"
+	EnvSGLangBind         = "CITADEL_SGLANG_BIND"
+	EnvOllamaBind         = "CITADEL_OLLAMA_BIND"
 	// The aceteam-ai/citadel-cli#1060 sweep: extraction/diffusers/transcribe
 	// moved from an all-interfaces publish to the same loopback-default
 	// hatch as the engines above.
@@ -75,15 +73,16 @@ const (
 // aceteam-ai/citadel-cli#1060 sweep (each defaults to loopback like the no-auth
 // engines above; their only consumers are HOST processes dialing localhost).
 var serviceBindEnv = map[string]string{
-	"vllm":          EnvVLLMBind,
-	"llamacpp":      EnvLlamacppBind,
-	"bonsai":        EnvBonsaiBind,
-	"unlimited-ocr": EnvUnlimitedOCRBind,
-	"sglang":        EnvSGLangBind,
-	"ollama":        EnvOllamaBind,
-	"extraction":    EnvExtractionBind,
-	"diffusers":     EnvDiffusersBind,
-	"transcribe":    EnvTranscribeBind,
+	"vllm":            EnvVLLMBind,
+	"llamacpp":        EnvLlamacppBind,
+	"bonsai":          EnvBonsaiBind,
+	"unlimited-ocr":   EnvUnlimitedOCRBind,
+	"granite-docling": EnvGraniteDoclingBind,
+	"sglang":          EnvSGLangBind,
+	"ollama":          EnvOllamaBind,
+	"extraction":      EnvExtractionBind,
+	"diffusers":       EnvDiffusersBind,
+	"transcribe":      EnvTranscribeBind,
 }
 
 // BindEnvVarName returns the compose bind env var for a hatch-supporting

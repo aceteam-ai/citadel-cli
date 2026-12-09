@@ -140,10 +140,23 @@ func newFakeDevTools(t *testing.T) *fakeDevTools {
 			if hook != nil {
 				hook(id, msg.Method)
 			}
-			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{
+			result := map[string]any{
 				"data":   "aW1hZ2U=",
 				"result": map[string]any{"value": map[string]any{"x": 10, "y": 10, "url": "http://app.test/", "ready": "complete", "title": "t", "text": id, "value": "v", "label": "V"}},
-			}})
+			}
+			if msg.Method == "Page.getFrameTree" {
+				result["frameTree"] = map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}
+			}
+			if msg.Method == "Page.addScriptToEvaluateOnNewDocument" {
+				result["identifier"] = "synthetic"
+			}
+			if msg.Method == "Page.createIsolatedWorld" {
+				result["executionContextId"] = 7
+			}
+			if msg.Method == "DOM.getDocument" {
+				result["root"] = map[string]any{"nodeName": "#document"}
+			}
+			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
 		}
 	})
 	f.srv = httptest.NewServer(mux)

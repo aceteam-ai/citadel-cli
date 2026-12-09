@@ -45,6 +45,10 @@ type agentProviderDeps struct {
 	headscaleNodeID string
 	baseURL         string
 	deviceConfig    *DeviceConfig
+	// Empty outside the node worker. Doctor observes existing private
+	// housekeeping metadata only; it never creates it or admits cleanup.
+	housekeepingJournalDir string
+	housekeepingPolicyFile string
 	// agentsProbe backs GET /agent/vendor-agents (aceteam #8993 S2). Nil when the
 	// probe is disabled or not constructed, which leaves VendorAgents unwired so
 	// the endpoint returns 503 rather than a null body.
@@ -70,7 +74,14 @@ func buildAgentProviders(ctx context.Context, d agentProviderDeps) *status.Agent
 			return agentNodeInfo(d.nodeName, d.headscaleNodeID, orgID, startedAt)
 		},
 		Doctor: func() any {
-			return agentDoctor(d.state.Snapshot())
+			report := agentDoctor(d.state.Snapshot())
+			if summary := housekeepingDoctorFromJournal(d.housekeepingJournalDir); summary != nil {
+				report["housekeeping"] = summary
+			}
+			if summary := housekeepingDoctorFromPolicy(d.housekeepingPolicyFile); summary != nil {
+				report["housekeeping_policy"] = summary
+			}
+			return report
 		},
 		Config: func() any {
 			return agentConfig(d.nodeName, d.baseURL, orgID, d.state.Snapshot().Queues)
@@ -151,9 +162,11 @@ var serviceRestartDelay = 500 * time.Millisecond
 // on the processes of the units it starts; this is the signal that an exit is a
 // restart, not a suicide. Deliberately conservative: if we cannot prove we are
 // under such a manager we do NOT exit (that would leave the node dead), and fall
-// back to guidance instead.
+// back to guidance instead. The per-user Windows supervisor (`citadel work
+// --background`, citadel-cli#1867) is the other such manager; it is recognised
+// by an explicit, verified check, never by faking INVOCATION_ID.
 func managedByServiceManager() bool {
-	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != ""
+	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != "" || supervisedByUserSupervisor()
 }
 
 // agentWorkerRestart is the break-glass remote restart behind
@@ -507,24 +520,40 @@ func agentConfig(nodeName, baseURL, orgID string, queues []string) map[string]an
 	}
 }
 
-// selfMeshIPs returns this node's own AceTeam Network address for the status
-// server's self-origin gate (citadel-cli#1318). It is read per request, so a
-// re-addressed node is honored without a restart. An unknown address returns
-// nil, and the gate then refuses (fail closed).
-//
-// IPv4 only, deliberately. Do not add the node's mesh IPv6 address without
-// first excluding it from platform-exposure and EXPOSE_SET forward targets:
-// those accept any IsPrivate address, which includes the mesh IPv6 range
-// (fc00::/7), and a raw relay to the node's own address would then look like
-// a self-origin request.
-func selfMeshIPs() []netip.Addr {
-	ip, err := network.GetGlobalIPv4()
-	if err != nil || ip == "" {
-		return nil
+// selfMeshIPTimeout bounds the per-request mesh address read backing the
+// status server's self-origin gate. The gate runs inside a request, so an
+// unresponsive local status API must not hold it open.
+const selfMeshIPTimeout = 2 * time.Second
+
+// selfMeshAddrs reads this node's assigned mesh addresses. It is a seam so the
+// gate can be exercised without a live network.
+var selfMeshAddrs = func(ctx context.Context) ([]netip.Addr, error) {
+	server := network.Global()
+	if server == nil {
+		return nil, fmt.Errorf("not connected to AceTeam Network")
 	}
-	addr, err := netip.ParseAddr(ip)
+	return server.GetIPsContext(ctx)
+}
+
+// selfMeshIPs returns this node's own AceTeam Network addresses for the
+// status server's self-origin gate (citadel-cli#1318). It is read per request,
+// so a re-addressed node is honored without a restart. The lookup is bounded
+// to selfMeshIPTimeout, and an error, a timeout or an empty result yields no
+// addresses, which the gate treats as fail closed.
+func selfMeshIPs() []netip.Addr {
+	ctx, cancel := context.WithTimeout(context.Background(), selfMeshIPTimeout)
+	defer cancel()
+	addrs, err := selfMeshAddrs(ctx)
 	if err != nil {
 		return nil
 	}
-	return []netip.Addr{addr}
+	var ips []netip.Addr
+	for _, addr := range addrs {
+		addr = addr.Unmap()
+		if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() {
+			continue
+		}
+		ips = append(ips, addr)
+	}
+	return ips
 }

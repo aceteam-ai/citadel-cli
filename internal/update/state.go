@@ -22,7 +22,10 @@ type State struct {
 	LastCheck       time.Time `json:"last_check"`
 	LastUpdate      time.Time `json:"last_update,omitzero"`
 	AutoUpdate      bool      `json:"auto_update"`
-	Channel         string    `json:"channel"` // "stable" or "rc"
+	// Distinguish an explicit off choice from the legacy default. Setup may
+	// opt in once at the human's worker-start action, never over that choice.
+	AutoUpdateConfigured bool   `json:"auto_update_configured,omitempty"`
+	Channel              string `json:"channel"` // "stable" or "rc"
 
 	// Telemetry fields for the heartbeat auto_update report (citadel-cli#1134).
 	// Written on every attempted check and terminal result through the atomic
@@ -133,7 +136,68 @@ func MutateState(mutate func(*State)) error {
 // updater API that repairs malformed JSON. No prior fields are guessed or
 // salvaged; unreadable files still return an error.
 func SetAutoUpdate(enabled bool) error {
-	return changeState(true, func(state *State) { state.AutoUpdate = enabled })
+	return changeState(true, func(state *State) {
+		state.AutoUpdate, state.AutoUpdateConfigured = enabled, true
+	})
+}
+
+// EnableAutoUpdateForSetup is the initial setup-worker choice. The locked
+// transaction preserves explicit CLI/page preferences and refuses corrupt state.
+// Existing legacy off files are ambiguous, so setup preserves them unchanged.
+// No binary is downloaded or installed here.
+func EnableAutoUpdateForSetup() (bool, error) {
+	enabled := false
+	path := GetStateFilePath()
+	err := withStateLock(path, func() error {
+		// Observe existence and preference under the same cross-process lock.
+		// A legacy explicit disable has no marker; never treat an existing off
+		// file as consent merely because that field is missing.
+		_, statErr := os.Lstat(path)
+		missing := os.IsNotExist(statErr)
+		if statErr != nil && !missing {
+			return statErr
+		}
+		state, err := loadStateFile(path)
+		if err != nil {
+			return err
+		}
+		if state.AutoUpdateConfigured || (!missing && !state.AutoUpdate) {
+			enabled = state.AutoUpdate
+			return nil
+		}
+		state.AutoUpdate, state.AutoUpdateConfigured = true, true
+		enabled = true
+		return writeStateFile(path, state, defaultStateFileOps())
+	})
+	return enabled, err
+}
+
+// InitializeAutoUpdateForNewInstall applies the one-time auto-update default
+// for a node that has no update state file yet (#1483). It never reads or
+// rewrites an existing file: an explicit true/false and a malformed file are
+// all left for their owners (corrupt repair is #1481's job). enabled=false
+// persists the install-time opt-out, so a later init or setup run cannot flip
+// the node back on. Returns whether a new state file was written.
+func InitializeAutoUpdateForNewInstall(enabled bool) (bool, error) {
+	path := GetStateFilePath()
+	wrote := false
+	err := withStateLock(path, func() error {
+		_, statErr := os.Lstat(path)
+		if statErr == nil {
+			return nil
+		}
+		if !os.IsNotExist(statErr) {
+			return statErr
+		}
+		state := defaultState()
+		state.AutoUpdate, state.AutoUpdateConfigured = enabled, true
+		if err := writeStateFile(path, state, defaultStateFileOps()); err != nil {
+			return err
+		}
+		wrote = true
+		return nil
+	})
+	return wrote, err
 }
 
 func changeState(repair bool, mutate func(*State)) error {

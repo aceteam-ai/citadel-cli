@@ -10,8 +10,9 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 )
 
-// Classify from the original stream entry, not a caller-supplied type. Only
-// FILE_FETCH is disposable on ACK; other job streams retain existing semantics.
+// Classify from the original stream entry, not a caller-supplied type. Fetch
+// capabilities, lane send literals, transcript cursors, document pages and
+// desktop input must disappear after ACK.
 var acknowledgeFileFetch = goredis.NewScript(`
 local entries = redis.call('XRANGE', KEYS[1], ARGV[2], ARGV[2])
 local kind = ''
@@ -28,11 +29,14 @@ if #entries > 0 then
   end
 end
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-if acknowledged == 1 and kind == 'FILE_FETCH' then redis.call('XDEL', KEYS[1], ARGV[2]) end
+if acknowledged == 1 and (kind == 'FILE_FETCH' or kind == 'OBJECT_PULL' or kind == 'LANE_OPERATION' or kind == 'SESSION_TRANSCRIPT_READ' or kind == 'DOCUMENT_PARSE' or kind == 'VNC_TYPE' or kind == 'VNC_ACTIONS') then redis.call('XDEL', KEYS[1], ARGV[2]) end
 return acknowledged
 `)
 
 // AckFileFetchJob atomically acknowledges and removes a FILE_FETCH delivery.
+// The same removal applies to every other kind in the script above, including
+// DOCUMENT_PARSE (citadel-cli#2298), whose entry carries the page bytes, and
+// VNC_TYPE / VNC_ACTIONS, whose entries carry typed desktop input.
 func (c *Client) AckFileFetchJob(ctx context.Context, queue, messageID string) error {
 	if queue == "" {
 		queue = c.queueName
@@ -40,29 +44,40 @@ func (c *Client) AckFileFetchJob(ctx context.Context, queue, messageID string) e
 	return acknowledgeFileFetch.Run(ctx, c.client, []string{queue}, c.consumerGroup, messageID).Err()
 }
 
+// AckLaneOperationJob removes the original message literal after terminal ACK.
+func (c *Client) AckLaneOperationJob(ctx context.Context, queue, messageID string) error {
+	return c.AckFileFetchJob(ctx, queue, messageID)
+}
+
+// AckSessionTranscriptReadJob removes the original request entry, which holds
+// the page cursor and the node passcode, after terminal ACK.
+func (c *Client) AckSessionTranscriptReadJob(ctx context.Context, queue, messageID string) error {
+	return c.AckFileFetchJob(ctx, queue, messageID)
+}
+
 // MarshalJSON omits credential-bearing fields from retained job envelopes.
 func (job Job) MarshalJSON() ([]byte, error) {
 	type plain Job
 	safe := plain(job)
-	if jobprivacy.OmitPayload(job.Type) {
+	if jobprivacy.IsPrivatePayload(job.Type) {
 		safe.Payload, safe.RawPayload, safe.RawData = nil, nil, nil
-	} else if jobprivacy.HasPasscode(job.Payload) {
-		// The raw stream bytes carry the passcode too, so drop them.
-		safe.Payload = jobprivacy.WithoutPasscode(job.Payload)
+	} else if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
+		// The raw stream bytes carry the same fields, so drop them.
+		safe.Payload = retained
 		safe.RawPayload, safe.RawData = nil, nil
 	}
 	return json.Marshal(safe)
 }
 
 func (job Job) Format(state fmt.State, verb rune) {
-	if jobprivacy.OmitPayload(job.Type) {
+	if jobprivacy.IsPrivatePayload(job.Type) {
 		_, _ = io.WriteString(state, "<credential-bearing job; payload omitted>")
 		return
 	}
 	type plain Job
 	safe := plain(job)
-	if jobprivacy.HasPasscode(job.Payload) {
-		safe.Payload = jobprivacy.WithoutPasscode(job.Payload)
+	if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
+		safe.Payload = retained
 		safe.RawPayload, safe.RawData = nil, nil
 	}
 	_, _ = fmt.Fprintf(state, fmt.FormatString(state, verb), safe)
