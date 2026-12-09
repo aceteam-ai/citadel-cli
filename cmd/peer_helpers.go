@@ -58,77 +58,64 @@ func meshName(p network.PeerInfo) string {
 	return name
 }
 
-// displayName is how a resolved peer is shown: its hostname, else its mesh name.
-func displayName(p network.PeerInfo) string {
-	if p.Hostname != "" {
-		return p.Hostname
-	}
-	return meshName(p)
-}
-
-// matchPeer finds the one peer a name means. A peer answers to its mesh name,
-// its full MagicDNS name and the hostname it reports (an alias). Exact names
-// are tried first, then case-insensitive ones and, when allowPrefix is set, a
-// prefix of either name. A step that fits several peers (one's mesh name is
-// another's hostname, say) picks the one online among them, or fails as
-// ambiguous rather than picking at random.
+// matchPeer finds the one peer a name means. Only names the control plane
+// assigns resolve: the mesh name and the full MagicDNS name (case-insensitive),
+// then, when allowPrefix is set, a prefix of the mesh name. The hostname a
+// peer reports is its own claim, and any org member can report any hostname,
+// so it never resolves to a peer; a name that only matches one gets a
+// suggestion of that peer's mesh name instead. Several matches are ambiguous,
+// whichever of them are online.
 func matchPeer(peers []network.PeerInfo, name string, allowPrefix bool) (network.PeerInfo, error) {
 	full := strings.TrimSuffix(name, ".")
 	lower := strings.ToLower(full)
-	same := func(a, b string) bool { return a != "" && a == b }
-	fold := func(a, b string) bool { return a != "" && strings.EqualFold(a, b) }
 	steps := []func(network.PeerInfo) bool{
 		func(p network.PeerInfo) bool {
-			return same(meshName(p), full) || same(strings.TrimSuffix(p.DNSName, "."), full) || same(p.Hostname, full)
-		},
-		func(p network.PeerInfo) bool {
-			return fold(meshName(p), full) || fold(strings.TrimSuffix(p.DNSName, "."), full) || fold(p.Hostname, full)
+			m := meshName(p)
+			return m != "" && (strings.EqualFold(m, full) || strings.EqualFold(strings.TrimSuffix(p.DNSName, "."), full))
 		},
 	}
 	if allowPrefix {
 		steps = append(steps, func(p network.PeerInfo) bool {
-			return strings.HasPrefix(strings.ToLower(meshName(p)), lower) || strings.HasPrefix(strings.ToLower(p.Hostname), lower)
+			m := meshName(p)
+			return m != "" && strings.HasPrefix(strings.ToLower(m), lower)
 		})
 	}
 	for _, fits := range steps {
-		var hits, online []network.PeerInfo
+		var hits []network.PeerInfo
 		for _, p := range peers {
 			if p.IP != "" && fits(p) {
 				hits = append(hits, p)
-				if p.Online {
-					online = append(online, p)
-				}
 			}
 		}
 		switch {
 		case len(hits) == 1:
 			return hits[0], nil
-		case len(online) == 1:
-			return online[0], nil
 		case len(hits) > 1:
 			var names []string
 			for _, p := range hits {
 				names = append(names, fmt.Sprintf("%s (%s)", meshName(p), p.IP))
 			}
 			sort.Strings(names)
-			return network.PeerInfo{}, fmt.Errorf("peer '%s' is ambiguous: it matches %s; use the mesh name or IP", name, strings.Join(names, ", "))
+			return network.PeerInfo{}, fmt.Errorf("peer '%s' is ambiguous: it matches %s; use the full mesh name or IP", name, strings.Join(names, ", "))
 		}
 	}
-	// A longer name than a peer's (an OS hostname with a suffix, say) is most
-	// likely that peer, but it is only suggested, never chosen.
+	// Suggest, never choose: mesh names of peers reporting this hostname, and
+	// mesh names the given name starts with (a suffixed hostname, say).
 	seen := map[string]bool{}
 	var near []string
 	for _, p := range peers {
-		for _, n := range []string{meshName(p), p.Hostname} {
-			if len(n) >= 3 && !seen[n] && strings.HasPrefix(lower, strings.ToLower(n)) {
-				seen[n] = true
-				near = append(near, "'"+n+"'")
-			}
+		m := meshName(p)
+		if m == "" || p.IP == "" || seen[m] {
+			continue
+		}
+		if strings.EqualFold(p.Hostname, full) || (len(m) >= 3 && strings.HasPrefix(lower, strings.ToLower(m))) {
+			seen[m] = true
+			near = append(near, "'"+m+"'")
 		}
 	}
 	if len(near) > 0 {
 		sort.Strings(near)
-		return network.PeerInfo{}, fmt.Errorf("peer '%s' %w (did you mean %s?)", name, errPeerNotFound, strings.Join(near, " or "))
+		return network.PeerInfo{}, fmt.Errorf("peer '%s' %w; peers are named by their mesh name (did you mean %s?)", name, errPeerNotFound, strings.Join(near, " or "))
 	}
 	return network.PeerInfo{}, fmt.Errorf("peer '%s' %w", name, errPeerNotFound)
 }
@@ -161,37 +148,24 @@ func resolvePeer(peer string) (ip string, hostname string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	return p.IP, displayName(p), nil
+	return p.IP, meshName(p), nil
 }
 
-// meshNameDialer resolves a bare peer name (no dots) to its mesh IP before
-// dialing, with the same hostname alias as resolvePeer. Only the first lookup
-// waits for the first peer list; once a list has been seen or that wait has
-// run out, later lookups read the list once, so a mesh with no other peers
-// does not stall every connection. Prefixes are not guessed, and anything it
-// cannot resolve is dialed as given, so MagicDNS and other names behave as
-// before.
-func meshNameDialer(dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+// firstPeerListDialer holds the first dial of a bare name (no dots) until the
+// first peer list has arrived, bounded by peerListWait, so a mesh name dialed
+// right after start resolves through MagicDNS instead of failing. It never
+// rewrites an address: every name is dialed as given. localhost is never held,
+// and only the first such dial in the process waits.
+func firstPeerListDialer(dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	var waited atomic.Bool
 	return func(ctx context.Context, netw, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err == nil && host != "" && !isValidIP(host) && !strings.Contains(host, ".") {
-			var peers []network.PeerInfo
-			var perr error
-			if waited.Load() {
-				peers, perr = peersFn(ctx)
-			} else {
-				wctx, cancel := context.WithTimeout(ctx, peerListWait)
-				peers, perr = waitForPeers(wctx)
-				cancel()
-				if perr == nil || errors.Is(perr, errMeshNotReady) {
-					waited.Store(true)
-				}
-			}
-			if perr == nil {
-				if p, merr := matchPeer(peers, host, false); merr == nil {
-					addr = net.JoinHostPort(p.IP, port)
-				}
+		host, _, err := net.SplitHostPort(addr)
+		if err == nil && host != "" && !waited.Load() && !isValidIP(host) && !strings.Contains(host, ".") && !strings.EqualFold(host, "localhost") {
+			wctx, cancel := context.WithTimeout(ctx, peerListWait)
+			_, perr := waitForPeers(wctx)
+			cancel()
+			if perr == nil || errors.Is(perr, errMeshNotReady) {
+				waited.Store(true)
 			}
 		}
 		return dial(ctx, netw, addr)
@@ -240,8 +214,8 @@ func suggestAvailablePeers() {
 	writePeerSuggestions(os.Stdout, peers, myIP)
 }
 
-// writePeerSuggestions lists the online peers other than myIP, with each
-// one's mesh name where it differs from its hostname. An empty list means the
+// writePeerSuggestions lists the online peers other than myIP by mesh name,
+// with the hostname each reports where it differs. An empty list means the
 // mesh has not sent one yet, which is not the same as no peers being online.
 func writePeerSuggestions(w io.Writer, peers []network.PeerInfo, myIP string) {
 	if len(peers) == 0 {
@@ -264,11 +238,15 @@ func writePeerSuggestions(w io.Writer, peers []network.PeerInfo, myIP string) {
 
 	fmt.Fprintln(w, "\nAvailable peers:")
 	for _, p := range onlinePeers {
-		if m := meshName(p); m != "" && m != p.Hostname {
-			fmt.Fprintf(w, "  - %s (%s), mesh name %s\n", displayName(p), p.IP, m)
-			continue
+		m := meshName(p)
+		switch {
+		case m == "":
+			fmt.Fprintf(w, "  - %s (no mesh name; use the IP)\n", p.IP)
+		case p.Hostname != "" && p.Hostname != m:
+			fmt.Fprintf(w, "  - %s (%s), reports hostname %s\n", m, p.IP, p.Hostname)
+		default:
+			fmt.Fprintf(w, "  - %s (%s)\n", m, p.IP)
 		}
-		fmt.Fprintf(w, "  - %s (%s)\n", displayName(p), p.IP)
 	}
 }
 

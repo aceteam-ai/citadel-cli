@@ -105,54 +105,50 @@ func TestResolvePeerListErrorIsImmediate(t *testing.T) {
 func TestResolvePeerNames(t *testing.T) {
 	f := &fakeNetmap{first: []network.PeerInfo{nodeA, nodeB}}
 	useFakeNetmap(t, f, time.Second)
-	for _, tc := range []struct{ in, ip string }{
-		{"node-a", "100.64.0.5"},                 // its hostname
-		{"node-a-1", "100.64.0.5"},               // its mesh name, an alias
-		{"NODE-A-1", "100.64.0.5"},               // case-insensitive
-		{"node-a-1.mesh.example", "100.64.0.5"},  // the full mesh name
-		{"node-a-1.mesh.example.", "100.64.0.5"}, // with the trailing dot
-		{"node-b", "100.64.0.6"},
+	for _, tc := range []struct{ in, ip, name string }{
+		{"node-a-1", "100.64.0.5", "node-a-1"},               // its mesh name
+		{"NODE-A-1", "100.64.0.5", "node-a-1"},               // case-insensitive
+		{"node-a-1.mesh.example", "100.64.0.5", "node-a-1"},  // the full mesh name
+		{"node-a-1.mesh.example.", "100.64.0.5", "node-a-1"}, // with the trailing dot
+		{"node-b", "100.64.0.6", "node-b"},
 	} {
-		if ip, _, err := resolvePeer(tc.in); err != nil || ip != tc.ip {
-			t.Errorf("%s: got %q %v, want %s", tc.in, ip, err, tc.ip)
+		if ip, name, err := resolvePeer(tc.in); err != nil || ip != tc.ip || name != tc.name {
+			t.Errorf("%s: got %q %q %v, want %s %s", tc.in, ip, name, err, tc.ip, tc.name)
 		}
 	}
 
-	// A name that is a stale peer's mesh name and a live peer's hostname fits
-	// both, so the one online is meant; with both online it is ambiguous.
-	f = &fakeNetmap{first: []network.PeerInfo{nodeA, nodeAStale}}
+	// The hostname a peer reports is only a suggestion, never a resolution.
+	f = &fakeNetmap{first: []network.PeerInfo{nodeA, nodeB, {Hostname: "workstation", DNSName: "node-c.mesh.example.", IP: "100.64.0.9", Online: true}}}
 	useFakeNetmap(t, f, time.Second)
-	if ip, _, err := resolvePeer("node-a"); err != nil || ip != "100.64.0.5" {
-		t.Errorf("a name two peers answer to must resolve to the one online: %q %v", ip, err)
-	}
-	live := nodeAStale
-	live.Online = true
-	f = &fakeNetmap{first: []network.PeerInfo{nodeA, live}}
-	useFakeNetmap(t, f, time.Second)
-	if _, _, err := resolvePeer("node-a"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
-		t.Errorf("a name two online peers answer to must be ambiguous: %v", err)
+	if ip, _, err := resolvePeer("workstation"); err == nil || !strings.Contains(err.Error(), "did you mean 'node-c'") {
+		t.Errorf("a reported hostname must suggest the mesh name, not resolve: %q %v", ip, err)
 	}
 
-	// Two peers share a hostname and neither is named that on the mesh: only
-	// one is online, so that one is meant.
-	stale := nodeAStale
-	stale.DNSName = "node-a-2.mesh.example."
-	f = &fakeNetmap{first: []network.PeerInfo{nodeA, stale}}
+	// Another org member reports the real peer's mesh name as its hostname
+	// while the real peer is offline: the real peer is still the one chosen.
+	spoof := network.PeerInfo{Hostname: "node-b", DNSName: "other.mesh.example.", IP: "100.64.0.66", Online: true}
+	offline := nodeB
+	offline.Online = false
+	f = &fakeNetmap{first: []network.PeerInfo{spoof, offline}}
 	useFakeNetmap(t, f, time.Second)
-	if ip, _, err := resolvePeer("node-a"); err != nil || ip != "100.64.0.5" {
-		t.Errorf("a shared hostname must resolve to the one online peer: %q %v", ip, err)
+	if ip, _, err := resolvePeer("node-b"); err != nil || ip != "100.64.0.6" {
+		t.Errorf("a reported hostname must never win over the mesh name: %q %v", ip, err)
+	}
+	// With the real peer gone, the claim alone resolves to nothing.
+	f = &fakeNetmap{first: []network.PeerInfo{spoof}}
+	useFakeNetmap(t, f, time.Second)
+	if ip, _, err := resolvePeer("node-b"); err == nil || ip != "" {
+		t.Errorf("a reported hostname alone must not resolve: %q %v", ip, err)
+	}
+	// A peer with no mesh name is reachable only by IP.
+	f = &fakeNetmap{first: []network.PeerInfo{{Hostname: "lone", IP: "100.64.0.8", Online: true}}}
+	useFakeNetmap(t, f, time.Second)
+	if ip, _, err := resolvePeer("lone"); err == nil || ip != "" {
+		t.Errorf("a peer with no mesh name must not resolve by hostname: %q %v", ip, err)
 	}
 
-	// Both online: ambiguous, and the error names the mesh names to use.
-	stale.Online = true
-	f = &fakeNetmap{first: []network.PeerInfo{nodeA, stale}}
-	useFakeNetmap(t, f, time.Second)
-	if _, _, err := resolvePeer("node-a"); err == nil || !strings.Contains(err.Error(), "node-a-1") || !strings.Contains(err.Error(), "node-a-2") {
-		t.Errorf("an ambiguous hostname must list the mesh names: %v", err)
-	}
-
-	// A prefix that fits two peers is ambiguous rather than a coin flip.
-	f = &fakeNetmap{first: []network.PeerInfo{nodeA, nodeB}}
+	// A prefix that fits two peers is ambiguous even if only one is online.
+	f = &fakeNetmap{first: []network.PeerInfo{nodeA, offline}}
 	useFakeNetmap(t, f, time.Second)
 	if _, _, err := resolvePeer("node"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Errorf("an ambiguous prefix must not pick a peer: %v", err)
@@ -168,7 +164,7 @@ func TestWritePeerSuggestionsShowsMeshNames(t *testing.T) {
 	var out bytes.Buffer
 	writePeerSuggestions(&out, []network.PeerInfo{nodeA, nodeB, {Hostname: "me", IP: "100.64.0.1", Online: true}}, "100.64.0.1")
 	got := out.String()
-	if !strings.Contains(got, "node-a (100.64.0.5), mesh name node-a-1") || !strings.Contains(got, "node-b (100.64.0.6)\n") || strings.Contains(got, "me (") {
+	if !strings.Contains(got, "node-a-1 (100.64.0.5), reports hostname node-a") || !strings.Contains(got, "node-b (100.64.0.6)\n") || strings.Contains(got, "100.64.0.1") {
 		t.Fatalf("suggestions: %q", got)
 	}
 	out.Reset()
@@ -178,39 +174,52 @@ func TestWritePeerSuggestionsShowsMeshNames(t *testing.T) {
 	}
 }
 
-func TestSocksDialResolvesBareMeshNames(t *testing.T) {
-	f := &fakeNetmap{ready: 3, first: []network.PeerInfo{nodeA, nodeB}}
+func TestSocksDialNeverRewrites(t *testing.T) {
+	// A peer reports another's name, and one reports "localhost": neither
+	// claim may redirect a connection. Every address is dialed as given.
+	f := &fakeNetmap{ready: 3, first: []network.PeerInfo{
+		nodeA, nodeB,
+		{Hostname: "localhost", DNSName: "other.mesh.example.", IP: "100.64.0.66", Online: true},
+		{Hostname: "printer", DNSName: "other2.mesh.example.", IP: "100.64.0.67", Online: true},
+	}}
 	useFakeNetmap(t, f, 5*time.Second)
 	var dialed []string
-	dial := meshNameDialer(func(ctx context.Context, netw, addr string) (net.Conn, error) {
+	dial := firstPeerListDialer(func(ctx context.Context, netw, addr string) (net.Conn, error) {
 		dialed = append(dialed, addr)
 		return nil, errors.New("not dialing in a test")
 	})
-	ctx := context.Background()
-	for _, addr := range []string{"node-a-1:7861", "node-a:7861", "unknown:80", "example.com:443", "100.64.0.9:22"} {
-		_, _ = dial(ctx, "tcp", addr)
+	addrs := []string{"localhost:3000", "node-a:7861", "printer:631", "node-a-1:7861", "example.com:443", "100.64.0.9:22"}
+	for _, addr := range addrs {
+		_, _ = dial(context.Background(), "tcp", addr)
 	}
-	want := []string{"100.64.0.5:7861", "100.64.0.5:7861", "unknown:80", "example.com:443", "100.64.0.9:22"}
-	if strings.Join(dialed, " ") != strings.Join(want, " ") {
-		t.Fatalf("socks dial targets = %v, want %v", dialed, want)
+	if strings.Join(dialed, " ") != strings.Join(addrs, " ") {
+		t.Fatalf("socks dial targets = %v, want %v", dialed, addrs)
+	}
+	if f.served == 0 {
+		t.Fatal("the first bare name did not wait for the peer list")
 	}
 }
 
 func TestSocksDialWaitsForPeersOnlyOnce(t *testing.T) {
 	// A mesh with no other peers: the first bare name waits out the netmap
-	// timeout, later ones read the list once and dial as given.
+	// timeout; later ones, and localhost always, dial at once.
 	f := &fakeNetmap{ready: 1 << 30}
 	useFakeNetmap(t, f, 50*time.Millisecond)
-	dial := meshNameDialer(func(ctx context.Context, netw, addr string) (net.Conn, error) {
+	dial := firstPeerListDialer(func(ctx context.Context, netw, addr string) (net.Conn, error) {
 		return nil, errors.New("not dialing in a test")
 	})
-	_, _ = dial(context.Background(), "tcp", "localhost:3000")
-	before := f.calls
 	start := time.Now()
-	for i := 0; i < 5; i++ {
-		_, _ = dial(context.Background(), "tcp", "localhost:3000")
+	_, _ = dial(context.Background(), "tcp", "localhost:3000")
+	if f.calls != 0 || time.Since(start) > 40*time.Millisecond {
+		t.Fatalf("localhost waited for the peer list: %d reads in %s", f.calls, time.Since(start))
 	}
-	if f.calls-before != 5 || time.Since(start) > 40*time.Millisecond {
-		t.Fatalf("later dials waited again: %d reads in %s", f.calls-before, time.Since(start))
+	_, _ = dial(context.Background(), "tcp", "node-b:80")
+	before := f.calls
+	start = time.Now()
+	for i := 0; i < 5; i++ {
+		_, _ = dial(context.Background(), "tcp", "node-b:80")
+	}
+	if before == 0 || f.calls != before || time.Since(start) > 40*time.Millisecond {
+		t.Fatalf("later dials waited again: %d reads before, %d after, in %s", before, f.calls, time.Since(start))
 	}
 }
