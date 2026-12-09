@@ -147,6 +147,30 @@ func TestRestartAfterRotationWhileStoppedDrainsThePredecessor(t *testing.T) {
 	checkExactlyOnce(t, outbox(t, f.dir, "synthetic-auth"), 80, 20)
 }
 
+func TestRestartNeverReadsAnUnrelatedFileThatReusedTheInode(t *testing.T) {
+	f := newFixture(t, nil)
+	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
+	stop := f.start(t, f.config(nil))
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	// The checkpointed inode now belongs to a file with a non-rotation name.
+	appendLines(t, f.logPath, failLine("198.51.100.40", 1))
+	if err := os.Rename(f.logPath, filepath.Join(f.logDir, "unrelated")); err != nil {
+		t.Fatal(err)
+	}
+	appendLines(t, f.logPath, failLine("198.51.100.41", 2))
+	stop = f.start(t, f.config(nil))
+	defer stop()
+	waitFor(t, 5*time.Second, "alert from the new file", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	alerts := outbox(t, f.dir, "synthetic-auth")
+	s, _ := RequestStatus(f.dir)
+	if len(alerts) != 1 || s.Streams[0].Sources[0].Gaps[GapRotatedWhileStopped] != 1 {
+		t.Fatalf("read a file outside the rotation names: %d alerts, gaps %+v", len(alerts), s.Streams[0].Sources[0].Gaps)
+	}
+}
+
 func TestDisablingStreamsStopsTheHostWithinOneCheck(t *testing.T) {
 	f := newFixture(t, nil)
 	allowed := make(chan bool, 1)
@@ -337,7 +361,20 @@ func TestSyslogUDPAndTCPSourcesReachTheOutbox(t *testing.T) {
 	framed := failLine("198.51.100.21", 2)
 	fmt.Fprintf(c, "%d %s", len(framed), framed)
 	fmt.Fprintf(c, "%s\n", failLine("198.51.100.22", 3))
-	waitFor(t, 5*time.Second, "syslog alerts", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 3 })
+	// A newline-framed record that starts with digits is not an octet count.
+	fmt.Fprintf(c, "2026-12-09T10:00:00Z host1 %s\n", failLine("198.51.100.23", 4))
+	waitFor(t, 5*time.Second, "syslog alerts", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 4 })
+	// A frame cut off by the sender closing is counted, never silent.
+	cut, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(tcpPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(cut, "500 %s", failLine("198.51.100.24", 5))
+	cut.Close()
+	waitFor(t, 5*time.Second, "framing drop", func() bool {
+		s, err := RequestStatus(f.dir)
+		return err == nil && s.Streams[0].Sources[1].Drops[DropFramingError] == 1
+	})
 	refs := map[string]bool{}
 	for _, a := range outbox(t, f.dir, "synthetic-auth") {
 		refs[strings.Join(strings.Split(a.RawRefs[0], ":")[:2], ":")] = true

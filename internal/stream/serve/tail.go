@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/stream/input"
@@ -60,6 +61,9 @@ func (t *tailer) run(ctx context.Context) error {
 		return err
 	}
 	defer func() { r.f.Close() }()
+	if err := send(ctx, t.out, item{source: t.idx, positionOnly: true, pos: Position{Path: t.path, Inode: r.ino, Offset: r.off}}); err != nil {
+		return err
+	}
 	ticker := time.NewTicker(t.poll)
 	defer ticker.Stop()
 	for {
@@ -173,15 +177,22 @@ func (t *tailer) initial(ctx context.Context) (*lineReader, error) {
 	return t.waitForFile(ctx)
 }
 
-// drainPredecessor reads the rest of the file the checkpoint pointed at,
-// if it is still in the same directory under another name.
+// drainPredecessor reads the rest of the file the checkpoint pointed at, if
+// it is still in the same directory under a rotation name of the allowlisted
+// file ("auth.log.1", "auth.log-20261209"). Only such names are candidates:
+// an inode number can be reused, and an unrelated file in the directory was
+// never allowlisted.
 func (t *tailer) drainPredecessor(ctx context.Context) error {
 	dir := filepath.Dir(t.path)
+	base := filepath.Base(t.path)
 	entries, err := os.ReadDir(dir)
 	if err == nil {
 		for i, e := range entries {
 			if i >= maxRotatedScan {
 				break
+			}
+			if !strings.HasPrefix(e.Name(), base+".") && !strings.HasPrefix(e.Name(), base+"-") {
+				continue
 			}
 			info, err := os.Lstat(filepath.Join(dir, e.Name()))
 			if err != nil || !info.Mode().IsRegular() {

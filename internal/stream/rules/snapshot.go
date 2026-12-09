@@ -233,16 +233,30 @@ func encodeTyped(value any) (TypedValue, error) {
 		return TypedValue{"string", v}, nil
 	case bool:
 		return TypedValue{"bool", strconv.FormatBool(v)}, nil
+	// Every numeric kind detectionNumber accepts. Narrow kinds widen; group
+	// keys and conditions compare numbers by exact rational value.
 	case int:
+		return TypedValue{"int64", strconv.FormatInt(int64(v), 10)}, nil
+	case int8:
+		return TypedValue{"int64", strconv.FormatInt(int64(v), 10)}, nil
+	case int16:
 		return TypedValue{"int64", strconv.FormatInt(int64(v), 10)}, nil
 	case int32:
 		return TypedValue{"int64", strconv.FormatInt(int64(v), 10)}, nil
 	case int64:
 		return TypedValue{"int64", strconv.FormatInt(v, 10)}, nil
+	case uint:
+		return TypedValue{"uint64", strconv.FormatUint(uint64(v), 10)}, nil
+	case uint8:
+		return TypedValue{"uint64", strconv.FormatUint(uint64(v), 10)}, nil
+	case uint16:
+		return TypedValue{"uint64", strconv.FormatUint(uint64(v), 10)}, nil
 	case uint32:
 		return TypedValue{"uint64", strconv.FormatUint(uint64(v), 10)}, nil
 	case uint64:
 		return TypedValue{"uint64", strconv.FormatUint(v, 10)}, nil
+	case float32:
+		return encodeTyped(float64(v))
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return TypedValue{}, errors.New("engine snapshot cannot hold a non-finite number")

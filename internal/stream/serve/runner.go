@@ -210,11 +210,12 @@ func (r *runner) run(ctx context.Context, settingsSources []string) {
 	r.setState(StateRunning, "")
 	r.loop(ctx)
 	stopSources()
-	// A clean stop evaluates what lossless sources already queued.
+	wg.Wait()
+	// A clean stop evaluates what lossless sources already queued, after
+	// every source has stopped adding to its queue.
 	if r.state != StateFailed {
 		r.drainQueues()
 	}
-	wg.Wait()
 	if r.state != StateFailed {
 		r.commit()
 	}
@@ -277,6 +278,15 @@ func (r *runner) process(it item) {
 	h := r.sources[it.source]
 	t := r.now()
 	pos := r.positions[h.src.ID]
+	if it.positionOnly {
+		if pos.Path != it.pos.Path || pos.Inode != it.pos.Inode || pos.Offset != it.pos.Offset {
+			pos.Path, pos.Inode, pos.Offset = it.pos.Path, it.pos.Inode, it.pos.Offset
+			r.positions[h.src.ID] = pos
+			r.dirty = true
+			r.commit()
+		}
+		return
+	}
 	pos.Seq++
 	ref := h.src.ID + ":" + it.ref
 	if h.src.Type != "file" {

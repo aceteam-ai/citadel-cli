@@ -23,6 +23,7 @@ const (
 	DropUDPOverflow   = "udp_overflow"
 	DropSourceRefused = "source_refused"
 	DropConnRefused   = "connection_refused"
+	DropFramingError  = "framing_error"
 
 	GapStartedAtEOF        = "started_at_eof"
 	GapRotatedWhileStopped = "rotated_while_stopped"
@@ -40,6 +41,9 @@ type item struct {
 	pos      Position
 	ref      string
 	at       time.Time // when the source read it
+	// positionOnly carries a file source's starting position and no line,
+	// so where a fresh tail began is durable before any line arrives.
+	positionOnly bool
 }
 
 // sourceStats is shared by a source goroutine and the status reader.

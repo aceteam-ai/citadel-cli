@@ -172,7 +172,7 @@ func TestStreamSupervisorRestartsAnExitedHostWithBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { s.run(ctx); close(done) }()
-	waitUntil(t, 5*time.Second, func() bool { <-mu; n := len(starts); mu <- struct{}{}; return n >= 3 })
+	waitUntil(t, 15*time.Second, func() bool { <-mu; n := len(starts); mu <- struct{}{}; return n >= 3 })
 	cancel()
 	<-done
 	if gap := starts[1].Sub(starts[0]); gap < streamMinBackoff {

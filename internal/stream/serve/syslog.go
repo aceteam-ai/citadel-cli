@@ -173,21 +173,46 @@ func (s *syslogSource) runTCP(ctx context.Context) error {
 	}
 }
 
+// octetCounted reports whether the next record is RFC 6587 octet counted:
+// one to seven digits, no leading zero, then a space. Anything else, such as
+// a newline-framed line that starts with a timestamp, is newline delimited.
+func octetCounted(r *bufio.Reader) bool {
+	for i := 1; i <= maxOctetCountSize+1; i++ {
+		b, err := r.Peek(i)
+		if err != nil {
+			return false
+		}
+		c := b[i-1]
+		switch {
+		case c == ' ':
+			return i > 1
+		case c < '0' || c > '9' || (i == 1 && c == '0'):
+			return false
+		}
+	}
+	return false
+}
+
 func (s *syslogSource) readConn(ctx context.Context, c net.Conn) {
 	r := bufio.NewReaderSize(c, 64<<10)
 	for {
-		first, err := r.Peek(1)
-		if err != nil {
+		if _, err := r.Peek(1); err != nil {
 			return
 		}
 		var line []byte
+		var err error
 		oversize := false
-		if first[0] >= '1' && first[0] <= '9' {
+		if octetCounted(r) {
 			line, oversize, err = s.readOctetCounted(r)
 		} else {
 			line, oversize, err = s.readDelimited(r)
 		}
 		if err != nil {
+			// A record cut off by the sender closing mid-frame is counted,
+			// never silently discarded.
+			if !errors.Is(err, io.EOF) || len(line) > 0 {
+				s.stats.drop(DropFramingError)
+			}
 			return
 		}
 		line = trimRecord(line)
@@ -244,6 +269,10 @@ func (s *syslogSource) readDelimited(r *bufio.Reader) ([]byte, bool, error) {
 			line = append(line, part...)
 		}
 		if err == nil {
+			break
+		}
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			// The sender closed after a final record without a newline.
 			break
 		}
 		if !errors.Is(err, bufio.ErrBufferFull) {

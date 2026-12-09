@@ -55,13 +55,21 @@ platform sends a fabric node id, every definition is refused with
   deterministic and the outbox ignores a repeated id.
 - **Rotation.** The tailer keys on (inode, offset), drains the old descriptor to
   EOF before switching, rewinds after a copytruncate, and after a restart finds
-  a rotated predecessor in the same directory by inode and drains it first. A
-  predecessor that was compressed or moved away is counted as
-  `rotated_while_stopped`.
+  a rotated predecessor in the same directory by inode and drains it first.
+  Only rotation names of the allowlisted file (`auth.log.1`, `auth.log-<date>`)
+  are candidates, because inode numbers are reused. A predecessor that was
+  compressed, renamed otherwise or moved away is counted as
+  `rotated_while_stopped`. If the path itself is deleted and recreated while
+  stopped and the new file happens to get the old inode number, the host
+  resumes at the checkpointed offset.
 - **First start** begins at the end of an existing file (`started_at_eof`); a
-  file that appears later is read from the start.
+  file that appears later is read from the start. The starting position is
+  checkpointed at once, so lines written before the first restart are not
+  skipped.
 - **Syslog.** TCP is lossless while connected (a full queue stops reading the
-  socket). UDP drops the newest datagram when full (`udp_overflow`), and nothing
+  socket); framing is RFC 6587 octet counting when a record starts with a
+  count and a space, newline delimited otherwise, and a frame cut off by the
+  sender is counted as `framing_error`. UDP drops the newest datagram when full (`udp_overflow`), and nothing
   received after the last checkpoint survives a crash.
 - **Clock.** Ingest time continues across restarts and counts downtime as
   elapsed when the wall clock moved forward. Each event gets a strictly later
@@ -75,5 +83,14 @@ platform sends a fabric node id, every definition is refused with
   never widens it; forcing digest-only for those orgs is a deploy-time check.
 - **Memory.** The host sets a 256 MiB GC target and exits (code 3) above
   512 MiB; the worker restarts it with backoff. Per-rule key caps bound state.
+  There is no `systemd-run` scope yet: the ceiling is enforced by the host
+  itself.
+- **Latency.** Each alert commit snapshots the whole engine. Measured on x86:
+  read-to-durable p99 about 46 ms with a small state; at 50,000 keyed windows
+  the snapshot is about 6.5 MiB and takes about 30 ms, plus about 23 ms for the
+  commit (`TestCheckpointCostAtFiftyThousandKeys`). arm64 is not measured yet.
+- **Worker restart.** A new worker stops any host that still holds
+  `serve.lock` (for example one left by an in-place self-update) before it
+  starts its own.
 - **Platforms.** Linux and macOS. Windows refuses: there is no inode to key
   rotation on and no owner-only socket boundary.

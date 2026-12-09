@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	streamserve "github.com/aceteam-ai/citadel-cli/internal/stream/serve"
+	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 )
 
 const (
@@ -33,9 +35,15 @@ type streamSupervisor struct {
 	want      func() bool
 	command   func() *exec.Cmd
 	logf      func(string, ...any)
+	// reclaim runs once before the first start. In production it stops a
+	// host this worker no longer supervises (see reclaimStreamHost).
+	reclaim func()
 }
 
 func (s *streamSupervisor) run(ctx context.Context) {
+	if s.reclaim != nil {
+		s.reclaim()
+	}
 	var child *exec.Cmd
 	var exited chan error
 	var startedAt, nextStart time.Time
@@ -126,7 +134,37 @@ func startStreamSupervisor(ctx context.Context) {
 			c.SysProcAttr = streamChildAttr()
 			return c
 		},
-		logf: func(format string, args ...any) { Log("%s", fmt.Sprintf(format, args...)) },
+		logf:    func(format string, args ...any) { Log("%s", fmt.Sprintf(format, args...)) },
+		reclaim: func() { reclaimStreamHost(filepath.Join(streamDirFor(nodeDir), "serve.lock")) },
 	}
 	go s.run(ctx)
+}
+
+// reclaimStreamHost stops a live host holding the serve lock when a worker
+// starts. An in-place exec restart (self-update) keeps the PID, so the old
+// host neither gets a parent-death signal nor sees its parent change, and
+// would otherwise hold the lock forever while every new child refuses. The
+// worker owns the host while Streams is on, so a foreground host started by
+// hand is stopped too. The host checkpoints on SIGTERM.
+func reclaimStreamHost(lockPath string) {
+	held, pid := worklock.IsHeldFile(lockPath)
+	if !held || pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return
+	}
+	Log("[stream] stopping a stream host this worker did not start (pid %d)", pid)
+	_ = p.Signal(syscall.SIGTERM)
+	deadline := time.Now().Add(streamStopGrace)
+	for time.Now().Before(deadline) {
+		if held, _ := worklock.IsHeldFile(lockPath); !held {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if held, again := worklock.IsHeldFile(lockPath); held && again == pid {
+		_ = p.Kill()
+	}
 }
