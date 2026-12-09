@@ -396,9 +396,26 @@ func TestStoryboardSanitizesEncoderStderr(t *testing.T) {
 		t.Fatalf("error lost the diagnostic: %q", err.Error())
 	}
 
-	tail := storyboardSanitizeStderr([]byte(strings.Repeat("a", storyboardMaxStderrTail) + "TAIL"))
-	if len(tail) > storyboardMaxStderrTail || !strings.HasSuffix(tail, "TAIL") {
-		t.Fatalf("stderr tail not bounded: len=%d", len(tail))
+	longInputs, _ := storyboardFixture(t, 1, 1)
+	longDeps := deps
+	longDeps.run = func(context.Context, string, []string) ([]byte, error) {
+		return []byte(strings.Repeat("a", 4096) + "TAIL"), errors.New("exit status 1")
+	}
+	_, longErr := runStoryboardBuiltin(context.Background(), json.RawMessage(`{}`), longInputs, t.TempDir(), longDeps)
+	if longErr == nil {
+		t.Fatal("expected the encoder failure to surface")
+	}
+	if !strings.HasSuffix(longErr.Error(), "TAIL") {
+		t.Fatalf("error lost the stderr tail: %q", longErr.Error())
+	}
+	stderrPart := longErr.Error()
+	if i := strings.LastIndex(stderrPart, "stderr="); i >= 0 {
+		stderrPart = stderrPart[i+len("stderr="):]
+	} else {
+		t.Fatalf("error has no stderr= portion: %q", longErr.Error())
+	}
+	if len(stderrPart) > storyboardMaxStderrTail {
+		t.Fatalf("stderr tail not bounded: len=%d", len(stderrPart))
 	}
 }
 

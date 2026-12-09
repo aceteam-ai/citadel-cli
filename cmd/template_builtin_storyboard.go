@@ -33,7 +33,7 @@ const (
 	storyboardCaptionMaxRunes       = 45 // fontsize 48 keeps 45 runes inside a 1920-wide lower third
 	storyboardMaxImageWidth         = 3840
 	storyboardMaxImageHeight        = 2160
-	storyboardMaxStderrTail         = 64 << 10
+	storyboardMaxStderrTail         = 2048 // matches compactCommandOutput so both encoders report the same bound
 	storyboardMaxDurationMS         = 600_000
 	storyboardEndCardMS             = 2_000
 	storyboardFadeMS                = 400
