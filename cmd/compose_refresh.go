@@ -158,6 +158,12 @@ func enginePortRecreatorUnchecked(service, composePath string, wantHostPort int)
 		return false, nil
 	}
 
+	// aceteam-ai/citadel-cli#2067: refuse a port-move force-recreate when the
+	// workspace cannot be resolved; the recreated container must not bind a
+	// compose ${CITADEL_WORKSPACE:-...} home default.
+	if err := requireWorkspaceForComposeUp(); err != nil {
+		return false, fmt.Errorf("compose recreate for %s failed: %w", service, err)
+	}
 	Log("compose-refresh: %s: host port moved %d -> %d; force-recreating", service, current, wantHostPort)
 	composeArgs := composeFileArgs(composePath, composePath)
 	composeArgs = append(composeArgs, "up", "-d", "--force-recreate")
