@@ -2662,6 +2662,11 @@ func runWork(cmd *cobra.Command, args []string) {
 	// not connected to the AceTeam Network. Never fails the worker.
 	startEgressRelay(ctx)
 
+	// Supervise the stream host (citadel-cli#1353) while the Streams
+	// permission is on and a definition is in the local store. Never fails
+	// the worker; stops the host within one check when Streams turns off.
+	startStreamSupervisor(ctx)
+
 	// Dispatched work signs its receipts with the SAME machine-convergent node
 	// identity the AEP chat receipt + CSR path use (aceteam#10876 C7 / #1287).
 	// Constructed ONCE here, above the gateway block, so the serving-side borrow

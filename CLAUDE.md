@@ -41,6 +41,16 @@ cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit handle-free settlement may clear a pending run. No caller or
 timer currently invokes it, and no cache/worktree deletion is enabled.
 
+`streamserve.Run` (`internal/stream/serve`) owns the stream host behind `citadel stream serve`
+(#1353): `LoadDefinitions` decides which local definitions load (digest, this node's own org and
+fabric node id, the `stream.yaml` allowlist via `config.LoadStreamSettingsStrict`, a pinned local
+pack), and `runner.commit` writes alerts, source positions and `rules.Engine.Snapshot` in one
+fsynced transaction, which is what makes a kill -9 replay neither duplicate nor lose a file line.
+`tailer` owns rotation by inode. `Permissions.Streams` is default off and changed only by `citadel
+permission streams`; `cmd.streamSupervisor` (wired in `runWork` only) starts, backs off and stops
+the child on that live gate. Nothing leaves the node yet. See `docs/stream-host.md`; tests in
+`internal/stream/serve` re-exec a real host for the SIGKILL case.
+
 `sessiontranscript.Reader` owns local, tail-first transcript paging for bound Claude Code
 and Codex lanes (`citadel sessions show`), and `sessiontranscript.OpenSession` owns which
 file may be opened: only the lane's observed session id selects it, and `allowedRel`

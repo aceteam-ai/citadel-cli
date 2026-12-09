@@ -12,9 +12,10 @@ import (
 func newStreamCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "stream",
-		Short: "Evaluate deterministic stream rules offline",
-		Long:  "Evaluate reviewed rule packs against bounded local log files. Live stream sources and deployment are not part of this command.",
+		Short: "Evaluate deterministic stream rules offline or run the stream host",
+		Long:  "Evaluate reviewed rule packs against bounded local log files (eval), or run and inspect the always-on stream host for node-local definitions (serve, status). Deployment over the wire is not part of this command.",
 	}
+	command.AddCommand(newStreamServeCommand(), newStreamStatusCommand())
 	var mode, expectedPath string
 	var lateness time.Duration
 	evaluate := &cobra.Command{
