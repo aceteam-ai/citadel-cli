@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/publictext"
 )
 
@@ -46,7 +47,7 @@ func validCategory(c string) bool {
 func logOverride(category, reason string) {
 	dir := os.Getenv("XDG_STATE_HOME")
 	if dir == "" {
-		if home, err := os.UserHomeDir(); err == nil {
+		if home, err := platform.UserHomeDir(); err == nil {
 			dir = filepath.Join(home, ".local", "state")
 		}
 	}
