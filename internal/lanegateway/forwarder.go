@@ -1,10 +1,11 @@
 // Package lanegateway holds the node-side half of a lane run's gateway access
-// (citadel-cli#2207): a per-run loopback forwarder that owns the real lane key,
-// and the identity rules that keep that key out of the harness's reach. It
-// imports nothing from internal/lanerun; lanerun adapts it to its Gateway seam.
+// (citadel-cli#2207): a per-run forwarder that owns the real lane key, and the
+// identity rules that keep that key out of the harness's reach. It imports
+// nothing from internal/lanerun; lanerun adapts it to its Gateway seam.
 //
-// The harness gets a per-run stand-in credential and the forwarder's loopback
-// address. The forwarder checks the stand-in, throws away every credential
+// The harness gets a per-run stand-in credential and the forwarder's address:
+// loopback for a host lane, the per-run bridge gateway for a lane container.
+// The forwarder checks the stand-in, throws away every credential
 // header the caller sent, pins the model and adds the real key to a request it
 // builds itself.
 package lanegateway
@@ -41,6 +42,11 @@ const (
 	maxModelsBytes       = 1 << 20
 	maxReceipts          = 100000
 	stopGrace            = 2 * time.Second
+	// defaultListenHost keeps a host-lane forwarder off every interface. A
+	// lane container's per-run bridge passes the bridge's gateway address
+	// instead (Config.Listen).
+	defaultListenHost = "127.0.0.1"
+	modelsPath        = "/v1/models"
 )
 
 var (
@@ -67,6 +73,11 @@ type Config struct {
 	// Upstream is the gateway origin: https, or http on a loopback host (tests).
 	// It carries no path, query, fragment or credentials.
 	Upstream string
+	// Listen is the host address the forwarder binds. Empty binds loopback. A
+	// lane container passes its per-run bridge's gateway address, which must be
+	// loopback, private or link-local: the forwarder is never exposed on a
+	// public address or a wildcard.
+	Listen string
 	// Key is the real lane credential. The forwarder keeps its own copy and
 	// zeroes it at Close; the caller zeroes its own.
 	Key []byte
@@ -107,6 +118,10 @@ func Start(cfg Config) (*Forwarder, error) {
 	if err != nil {
 		return nil, err
 	}
+	host, err := checkListen(cfg.Listen)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.RunID == "" || cfg.Model == "" || len(cfg.Key) == 0 {
 		return nil, ErrConfig
 	}
@@ -129,12 +144,12 @@ func Start(cfg Config) (*Forwarder, error) {
 		f.deadline = defaultDeadline
 	}
 	f.client = upstreamClient(cfg.Client)
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := net.Listen("tcp4", net.JoinHostPort(host, "0"))
 	if err != nil {
 		zero(f.key)
 		return nil, ErrConfig
 	}
-	if a, ok := ln.Addr().(*net.TCPAddr); !ok || !a.IP.IsLoopback() {
+	if a, ok := ln.Addr().(*net.TCPAddr); !ok || !lanebindableIP(a.IP) {
 		_ = ln.Close()
 		zero(f.key)
 		return nil, ErrConfig
@@ -222,7 +237,7 @@ func (f *Forwarder) record(status int) {
 	f.mu.Unlock()
 }
 
-// routes is the whole surface: exact paths, POST only.
+// routes is the whole POST surface: exact paths, POST only.
 var routes = map[string]bool{
 	"/v1/chat/completions": true, // OpenAI wire
 	"/v1/messages":         true, // Anthropic wire
@@ -271,6 +286,21 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok || subtle.ConstantTimeCompare([]byte(got), f.cred) != 1 {
 		f.refuse()
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if r.URL.Path == modelsPath {
+		if r.Method != http.MethodGet {
+			f.refuse()
+			w.Header().Set("Allow", http.MethodGet)
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		if r.URL.RawQuery != "" {
+			f.refuse()
+			writeErr(w, http.StatusBadRequest, "query_not_permitted")
+			return
+		}
+		f.serveModels(w)
 		return
 	}
 	if !routes[r.URL.Path] {
@@ -442,6 +472,45 @@ func (f *Forwarder) Models(ctx context.Context) ([]string, error) {
 		}
 	}
 	return ids, nil
+}
+
+// serveModels answers the harness's model listing from the run itself. It
+// never asks the upstream, so the harness cannot discover a model the run may
+// not use: the only id in the list is the pinned one.
+func (f *Forwarder) serveModels(w http.ResponseWriter) {
+	id, err := json.Marshal(f.model)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `{"object":"list","data":[{"id":`+string(id)+`,"object":"model","owned_by":"citadel-lane"}]}`)
+}
+
+// checkListen returns the IPv4 host the forwarder may bind. An empty value is
+// loopback. A container lane names its per-run bridge's gateway address;
+// anything but a loopback, private or link-local address is refused, so a
+// configuration mistake cannot put the real key on a public interface or a
+// wildcard address.
+func checkListen(raw string) (string, error) {
+	if raw == "" {
+		return defaultListenHost, nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n\x00") || strings.Contains(raw, "/") {
+		return "", ErrConfig
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil || ip.To4() == nil || !lanebindableIP(ip) {
+		return "", ErrConfig
+	}
+	return ip.String(), nil
+}
+
+// lanebindableIP is the closed set of addresses the forwarder may listen on.
+func lanebindableIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
 }
 
 func checkUpstream(raw string) (*url.URL, error) {

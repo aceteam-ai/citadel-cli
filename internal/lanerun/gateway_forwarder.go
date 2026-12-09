@@ -11,9 +11,11 @@ import (
 )
 
 // ForwarderGateway is the real Gateway (citadel-cli#2207). Each Open reads the
-// lane key from the sealed store, starts a per-run loopback forwarder that
-// holds it, and hands the harness only the forwarder's address and a per-run
-// stand-in key. Close tears the forwarder down and zeroes the key.
+// lane key from the sealed store, starts a per-run forwarder that holds it, and
+// hands the harness only the forwarder's address and a per-run stand-in key.
+// The forwarder binds loopback; a lane container passes its per-run bridge
+// gateway address through lanegateway.Config.Listen. Close tears the forwarder
+// down and zeroes the key.
 //
 // It refuses to read the key unless Identity passes: the check belongs to the
 // gateway itself, not only to Deps.Identity, so a real key is never loaded for a

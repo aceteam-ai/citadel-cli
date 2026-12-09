@@ -1389,11 +1389,12 @@ lock and a wired identity check.
 `lanerun.ForwarderGateway` (#2207) is the real `Gateway`: `lanegateway.SealedKeys`
 reads the lane key the enrollment flow sealed (`laneenroll.FileStore`, the
 `nodevault.OpenKeyCompartment` pattern; `FileStore.StatePaths` names what must be
-out of the harness's reach), and `lanegateway.Forwarder` is the per-run loopback
-listener that holds it. `Forwarder.ServeHTTP` owns the order of its gates:
+out of the harness's reach), and `lanegateway.Forwarder` is the per-run listener
+that holds it (loopback, or a lane container's per-run bridge gateway address
+through `Config.Listen`). `Forwarder.ServeHTTP` owns the order of its gates:
 per-run stand-in credential first (constant time, accepted in `Authorization` or
 `x-api-key`, and it is also what `Endpoint.HarnessKey` hands the harness), then the
-two exact POST routes, then the body, then the model through `modelpin.Requested`
+two exact POST routes and the local-only `GET /v1/models`, then the body, then the model through `modelpin.Requested`
 (shared with `meshclient.NewPinnedHandler`); the upstream request is built fresh
 from an allowlist, so no caller credential, cookie or forwarding header crosses,
 redirects are never followed, and the stream is flushed through. A refused request
