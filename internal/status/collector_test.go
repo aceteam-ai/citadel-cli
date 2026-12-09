@@ -1,11 +1,15 @@
 package status
 
 import (
+	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/services"
 )
 
 func TestNewCollector(t *testing.T) {
@@ -333,5 +337,28 @@ func TestComposeWorkspaceEnv(t *testing.T) {
 	got = composeWorkspaceEnv()
 	if len(got) != 1 || got[0] != "CITADEL_WORKSPACE=/custom/workspace" {
 		t.Fatalf("composeWorkspaceEnv() with override = %v", got)
+	}
+}
+
+// The collector's `compose ps` must carry the citadel host-port vars: the
+// embedded and catalog composes publish ${CITADEL_*_HOST_PORT}, and without
+// them compose rejects the file and a running engine reads as an error.
+func TestComposeStatusEnvCarriesHostPorts(t *testing.T) {
+	env := composeStatusEnv()
+	key, ok := services.HostPortEnvVarName("llamacpp")
+	if !ok {
+		t.Fatal("llamacpp must have a host-port var")
+	}
+	want := fmt.Sprintf("%s=%d", key, services.ServiceHostPorts["llamacpp"])
+	if !slices.Contains(env, want) {
+		t.Fatalf("composeStatusEnv() lacks %s", want)
+	}
+	for _, kv := range services.HostPortEnv() {
+		if !slices.Contains(env, kv) {
+			t.Fatalf("composeStatusEnv() lacks %s", kv)
+		}
+	}
+	if !slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "CITADEL_WORKSPACE=") }) {
+		t.Fatal("composeStatusEnv() lacks CITADEL_WORKSPACE")
 	}
 }
