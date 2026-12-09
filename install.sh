@@ -8,6 +8,7 @@
 #
 # Usage:
 #   curl -fsSL https://get.aceteam.ai/citadel | sudo -E CITADEL_AUTHKEY=xxx bash
+#   curl -fsSL https://get.aceteam.ai/citadel | sudo -E CITADEL_AUTHKEY=xxx bash -s -- --no-auto-update
 #
 # Idempotent - safe to run multiple times.
 
@@ -28,6 +29,7 @@ SERVICE_HOME="/home/${SERVICE_USER}"
 SERVICE_FILE="/etc/systemd/user/${SERVICE_NAME}.service"
 SERVICE_USER_MARKER="/etc/citadel/rootless-worker-user"
 ALREADY_READY=false
+NO_AUTO_UPDATE=false
 
 # ---------------------------------------------------------------------------
 # Color helpers (only for terminal, plain text for log)
@@ -834,7 +836,11 @@ setup_citadel() {
     fi
 
     msg "Running citadel init..."
-    if ! as_service_user "${INSTALL_DIR}/${BINARY_NAME}" init --authkey "${CITADEL_AUTHKEY}" >> "$LOG_FILE" 2>&1; then
+    local -a init_args=(init --authkey "${CITADEL_AUTHKEY}")
+    if $NO_AUTO_UPDATE; then
+        init_args+=(--no-auto-update)
+    fi
+    if ! as_service_user "${INSTALL_DIR}/${BINARY_NAME}" "${init_args[@]}" >> "$LOG_FILE" 2>&1; then
         die "citadel init failed; the worker was not started. Check ${LOG_FILE} and retry enrollment."
     fi
 
@@ -1015,6 +1021,12 @@ print_summary() {
 # Main
 # ---------------------------------------------------------------------------
 main() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --no-auto-update) NO_AUTO_UPDATE=true ;;
+        esac
+        shift
+    done
     preflight || exit 1
     if $ALREADY_READY; then
         printf 'Citadel rootless worker is healthy; provisioning is already complete.\n' >&2

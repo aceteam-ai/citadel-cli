@@ -95,8 +95,8 @@ func TestGraniteDoclingPortAndEnvAreRegistered(t *testing.T) {
 }
 
 func TestGraniteDoclingIsCUDAOnlyAndHFHubLayout(t *testing.T) {
-	if !linuxOnlyServices["granite-docling"] || darwinCapableServices["granite-docling"] {
-		t.Error("granite-docling is CUDA-only: Linux-only classification, never darwin-capable")
+	if VariantSupported("granite-docling", TargetLinuxCPU) || VariantSupported("granite-docling", TargetDarwinCPU) {
+		t.Error("granite-docling is CUDA-only: never supported on linux-cpu or darwin-cpu")
 	}
 	for _, name := range availableServicesFor("darwin") {
 		if name == "granite-docling" {

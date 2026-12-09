@@ -128,7 +128,7 @@ func TestExtraArgsComposeEnvFromManifest(t *testing.T) {
 }
 
 func TestComposeEnvForEngineStartExtraArgs(t *testing.T) {
-	h := &ServiceHandler{ConfigDir: t.TempDir()}
+	h := &ServiceHandler{ConfigDir: t.TempDir(), WorkspaceDir: t.TempDir()}
 	env, err := h.composeEnvForEngineStart("llamacpp", "", nil, nil, nil, extraArgsWant)
 	if err != nil {
 		t.Fatal(err)

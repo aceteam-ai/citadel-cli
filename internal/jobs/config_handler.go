@@ -30,6 +30,54 @@ func enabledLabel(enabled bool) string {
 	return "disabled"
 }
 
+// applyNVRConfig applies the NVRSelfHeal/NVRStallSeconds device-config pointers
+// (citadel-cli#1299) to the persisted nvr.yaml at nvrConfigDir, load-modify-save
+// (only the fields the platform actually set are touched; the other field's
+// persisted value survives untouched). A non-positive NVRStallSeconds clears
+// the dwell override, restoring the built-in default. Returns a message suffix
+// describing what happened (possibly "").
+//
+// nvrConfigDir is an explicit parameter -- not resolved internally via
+// network.GetNodeConfigDir() -- for the same hermetic-testing reason as
+// applyEgressRelayConfig. The production call site passes the
+// machine-convergent node config dir, the one a systemd-root `citadel work` and
+// an interactive operator both read, rather than invoker-scoped
+// platform.ConfigDir().
+func applyNVRConfig(nvrConfigDir string, config *DeviceConfig) string {
+	if config.NVRSelfHeal == nil && config.NVRStallSeconds == nil {
+		return ""
+	}
+
+	n := citadelconfig.LoadNVR(nvrConfigDir)
+	if config.NVRSelfHeal != nil {
+		n.SelfHealEnabled = *config.NVRSelfHeal
+	}
+	if config.NVRStallSeconds != nil {
+		if *config.NVRStallSeconds > 0 {
+			n.StallSeconds = *config.NVRStallSeconds
+		} else {
+			n.StallSeconds = 0
+		}
+	}
+
+	if err := citadelconfig.SaveNVR(nvrConfigDir, n); err != nil {
+		return fmt.Sprintf("\nWarning: failed to persist nvr config: %v", err)
+	}
+
+	var result string
+	if config.NVRSelfHeal != nil {
+		result += fmt.Sprintf("\nNVR self-heal %s (takes effect on next worker start)", enabledLabel(*config.NVRSelfHeal))
+	}
+	if config.NVRStallSeconds != nil {
+		if *config.NVRStallSeconds > 0 {
+			result += fmt.Sprintf("\nNVR stall threshold set to %ds (takes effect on next worker start)", *config.NVRStallSeconds)
+		} else {
+			result += "\nNVR stall threshold reset to the built-in default (takes effect on next worker start)"
+		}
+	}
+	return result
+}
+
 // applyEgressRelayConfig applies the EgressRelay/EgressAllowLan device-config
 // pointers (citadel #787) to the persisted egress-relay.yaml at
 // relayConfigDir, load-modify-save (only the fields the platform actually set
@@ -241,6 +289,25 @@ type DeviceConfig struct {
 	// cmd/default_serve.go's resolveDefaultServe precedence). Default-DENY
 	// on a fresh node, so the platform must send `true` here to opt in.
 	DefaultServe *bool `json:"defaultServe,omitempty"`
+
+	// NVRSelfHeal is the programmatic kill switch for the nvr module's
+	// per-camera self-heal monitor (citadel-cli#1299, follow-up to #1295). The
+	// monitor is DEFAULT ON for a node with the NVR module, and until this field
+	// existed the only way to turn it off on a fleet node was to edit the
+	// managed systemd unit's Environment= and restart. Pointer for the same
+	// absent(nil)-vs-explicit reason as the other *Enabled flags: an omitted
+	// field leaves the node's persisted nvr.yaml toggle untouched, while a
+	// non-nil `false` disables self-heal and `true` restores the default. A
+	// non-nil value writes the same nvr.yaml the CITADEL_NVR_SELF_HEAL env var
+	// is read alongside (see cmd/nvr_monitor.go's resolveNVRSelfHeal
+	// precedence).
+	NVRSelfHeal *bool `json:"nvrSelfHeal,omitempty"`
+	// NVRStallSeconds tunes the self-heal stall dwell (how long a camera may
+	// report zero frames before the first bridge restart) without an env var or
+	// unit edit. Pointer so nil leaves the persisted value untouched; a
+	// positive value persists, and 0 (or negative) clears the override back to
+	// the built-in 5-minute default.
+	NVRStallSeconds *int `json:"nvrStallSeconds,omitempty"`
 }
 
 // DocumentParseSetting is the wire form of config.DocumentParse.
@@ -396,6 +463,12 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 	// explicit value. See applyEgressRelayConfig's doc comment for why this is
 	// written to network.GetNodeConfigDir() rather than platform.ConfigDir().
 	result += applyEgressRelayConfig(network.GetNodeConfigDir(), &config)
+
+	// Apply the NVR self-heal toggles (citadel-cli#1299) when the platform
+	// pushed an explicit value. Written to the same machine-convergent node
+	// config dir as the egress relay, so the root-run `citadel work` reads back
+	// what an operator or the platform wrote without a systemd-unit edit.
+	result += applyNVRConfig(network.GetNodeConfigDir(), &config)
 
 	// Apply the document-parse default (citadel-cli#2298). Written to the node
 	// config dir the DOCUMENT_PARSE handler reads: PermissionsDir, which
@@ -797,6 +870,19 @@ func deviceConfigServiceManifestEnv(env []string, manifestPath, svcName string) 
 	return env
 }
 
+// refuseEmptyWorkspaceForComposeUp is the aceteam-ai/citadel-cli#2067 guard
+// for the APPLY_DEVICE_CONFIG start path: an unresolved workspace fails the
+// start loudly instead of injecting no CITADEL_WORKSPACE and letting a
+// workspace-binding compose file (meeting's :- default) bind the home default
+// of whoever runs compose. Split out so the contract is unit-testable without
+// a container runtime.
+func (h *ConfigHandler) refuseEmptyWorkspaceForComposeUp(serviceName string) error {
+	if h.WorkspaceDir == "" {
+		return fmt.Errorf("cannot start %s: node workspace unresolved; refusing compose up -- a workspace bind would silently fall back to the compose file's default (#2067)", serviceName)
+	}
+	return nil
+}
+
 // startServices starts the configured services using docker compose.
 func (h *ConfigHandler) startServices(configDir string, serviceNames []string) error {
 	servicesDir := filepath.Join(configDir, "services")
@@ -871,6 +957,12 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		// persisted model selection (#530) and any install-time config resolve;
 		// docker compose only auto-loads a file literally named ".env". Args carry
 		// no leading "compose": rt.ComposeCommand supplies the front-end prefix.
+		// aceteam-ai/citadel-cli#2067: refuse when the workspace cannot be
+		// resolved; this up must not inject no CITADEL_WORKSPACE and let a
+		// workspace-binding compose fall back to its :- home default.
+		if err := h.refuseEmptyWorkspaceForComposeUp(svcName); err != nil {
+			return err
+		}
 		composeArgs := []string{"-f", composeFile}
 		composeArgs = append(composeArgs, compose.EnvFileArgs(composeFile)...)
 		composeArgs = append(composeArgs, "up", "-d")

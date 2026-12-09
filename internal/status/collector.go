@@ -955,6 +955,12 @@ func (c *Collector) detectLLMServiceType(serviceName string) string {
 // from the status collector. Use the process override when present, otherwise
 // the same ~/citadel-node/workspace default the worker resolves. An unresolved
 // home yields no entry rather than an empty CITADEL_WORKSPACE.
+//
+// On a worker started with --workspace, cmd's exportWorkspaceEnv publishes the
+// resolved absolute flag value as CITADEL_WORKSPACE at startup
+// (aceteam-ai/citadel-cli#2067), so the env override below is exactly the
+// workspace the worker's file-operation handlers use -- flag parity without
+// this package knowing about the cmd/ flag.
 func composeWorkspaceEnv() []string {
 	if dir := os.Getenv("CITADEL_WORKSPACE"); dir != "" {
 		return []string{"CITADEL_WORKSPACE=" + dir}
