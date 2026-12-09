@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -127,7 +128,7 @@ func TestExtraArgsComposeEnvFromManifest(t *testing.T) {
 }
 
 func TestComposeEnvForEngineStartExtraArgs(t *testing.T) {
-	h := &ServiceHandler{ConfigDir: t.TempDir()}
+	h := &ServiceHandler{ConfigDir: t.TempDir(), WorkspaceDir: t.TempDir()}
 	env, err := h.composeEnvForEngineStart("llamacpp", "", nil, nil, nil, extraArgsWant)
 	if err != nil {
 		t.Fatal(err)
@@ -240,5 +241,110 @@ func TestServiceStartRejectsRefusedExtraArgsBeforeEngineSideEffects(t *testing.T
 	}
 	if probeCalls != 0 {
 		t.Fatalf("refused extra_args reached engine/runtime probes: %d calls", probeCalls)
+	}
+}
+
+// findEnvEntry returns the env entry whose key is key, and whether it exists.
+func findEnvEntry(env []string, key string) (string, bool) {
+	for _, e := range env {
+		if k, _, _ := strings.Cut(e, "="); k == key {
+			return e, true
+		}
+	}
+	return "", false
+}
+
+// TestDeviceConfigServiceManifestEnvCallSite pins the APPLY_DEVICE_CONFIG
+// compose-up call site (aceteam-ai/citadel-cli#2218 item 9): the manifest's
+// extra_args land as the CITADEL_LLAMACPP_EXTRA_ARGS entry, and a refused list
+// degrades to the explicit empty entry instead of failing the start.
+func TestDeviceConfigServiceManifestEnvCallSite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "citadel.yaml")
+	if err := os.WriteFile(path, []byte(extraArgsManifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env := deviceConfigServiceManifestEnv([]string{"PATH=/bin"}, path, "llamacpp")
+	want := services.EnvLlamacppExtraArgs + "=" + strings.Join(extraArgsWant, " ")
+	if got, ok := findEnvEntry(env, services.EnvLlamacppExtraArgs); !ok || got != want {
+		t.Fatalf("APPLY_DEVICE_CONFIG env = %v, want %q present", env, want)
+	}
+	if n := countKey(env, services.EnvLlamacppExtraArgs); n != 1 {
+		t.Fatalf("%d copies of the extra-args entry: %v", n, env)
+	}
+
+	// A refused list degrades to the explicit empty entry (best-effort, logged).
+	bad := "services:\n  - name: llamacpp\n    extra_args: [\"--api-key\", \"x\"]\n"
+	if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env = deviceConfigServiceManifestEnv([]string{"PATH=/bin"}, path, "llamacpp")
+	if got, ok := findEnvEntry(env, services.EnvLlamacppExtraArgs); !ok || got != services.EnvLlamacppExtraArgs+"=" {
+		t.Fatalf("refused list must pin an explicit empty entry: %v (%q)", env, got)
+	}
+
+	// An unset manifest field also pins the explicit empty entry, never the
+	// ambient value.
+	unset := "services:\n  - name: llamacpp\n"
+	if err := os.WriteFile(path, []byte(unset), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env = deviceConfigServiceManifestEnv([]string{services.EnvLlamacppExtraArgs + "=--host 0.0.0.0"}, path, "llamacpp")
+	if got, ok := findEnvEntry(env, services.EnvLlamacppExtraArgs); !ok || got != services.EnvLlamacppExtraArgs+"=" {
+		t.Fatalf("unset extra_args must pin an explicit empty entry: %v (%q)", env, got)
+	}
+}
+
+func countKey(env []string, key string) int {
+	n := 0
+	for _, e := range env {
+		if k, _, _ := strings.Cut(e, "="); k == key {
+			n++
+		}
+	}
+	return n
+}
+
+// TestLlamaCppModelSwapManifestEnvCallSite pins the legacy model-swap
+// force-recreate call site (aceteam-ai/citadel-cli#2218 item 9): the manifest's
+// extra_args land as the CITADEL_LLAMACPP_EXTRA_ARGS entry, and a refused list
+// is logged and degraded to the explicit empty entry instead of failing the
+// swap.
+func TestLlamaCppModelSwapManifestEnvCallSite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "citadel.yaml")
+	if err := os.WriteFile(path, []byte(extraArgsManifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	logf := func(level, format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	env := llamacppModelSwapManifestEnv([]string{"PATH=/bin"}, path, "job-1", logf)
+	want := services.EnvLlamacppExtraArgs + "=" + strings.Join(extraArgsWant, " ")
+	if got, ok := findEnvEntry(env, services.EnvLlamacppExtraArgs); !ok || got != want {
+		t.Fatalf("model-swap env = %v, want %q present", env, want)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("a valid list must not log: %v", logs)
+	}
+
+	bad := "services:\n  - name: llamacpp\n    extra_args: [\"--api-key\", \"x\"]\n"
+	if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+		t.Fatal(err)
+	}
+	logs = nil
+	env = llamacppModelSwapManifestEnv([]string{services.EnvLlamacppExtraArgs + "=--host 0.0.0.0"}, path, "job-2", logf)
+	if got, ok := findEnvEntry(env, services.EnvLlamacppExtraArgs); !ok || got != services.EnvLlamacppExtraArgs+"=" {
+		t.Fatalf("refused list must pin an explicit empty entry: %v (%q)", env, got)
+	}
+	found := false
+	for _, l := range logs {
+		if strings.Contains(l, "extra_args ignored") && strings.Contains(l, "job-2") && strings.Contains(l, "--api-key") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the refusal must be logged naming the job and flag: %v", logs)
 	}
 }

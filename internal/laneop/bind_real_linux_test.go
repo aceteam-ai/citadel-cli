@@ -484,7 +484,7 @@ func startBindServer(t *testing.T, prove func(context.Context, int) (BindFacts, 
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &socketHarness{dir: dir, store: &BindTickets{}, done: make(chan error, 1), stop: cancel}
-	go func() { h.done <- ServeBindTickets(ctx, dir, h.store, prove) }()
+	go func() { h.done <- ServeBindTickets(ctx, dir, h.store, prove, t.Logf) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -791,14 +791,18 @@ func TestPeerHoldNeverSignalsAfterClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved := pidfdSignal
 	var probes atomic.Int32
-	pidfdSignal = func(int, unix.Signal, *unix.Siginfo, int) error {
+	hold := &peerHold{pidfd: fd, pid: os.Getpid(), probe: func(int, int) bool {
 		probes.Add(1)
-		return unix.EBADF
+		return true
+	}}
+	// While open, alive has to ask the probe.
+	if !hold.alive() {
+		t.Fatal("open hold reported not alive")
 	}
-	t.Cleanup(func() { pidfdSignal = saved })
-	hold := &peerHold{pidfd: fd, pid: os.Getpid()}
+	if probes.Load() != 1 {
+		t.Fatalf("alive probed the pidfd %d time(s) while open, want 1", probes.Load())
+	}
 	hold.close()
 	hold.close() // idempotent, never closes the number twice
 	// The closed flag has to answer, not a syscall on a descriptor number
@@ -806,8 +810,8 @@ func TestPeerHoldNeverSignalsAfterClose(t *testing.T) {
 	if hold.alive() {
 		t.Fatal("closed hold reported alive")
 	}
-	if probes.Load() != 0 {
-		t.Fatalf("alive probed the pidfd %d time(s) after close", probes.Load())
+	if probes.Load() != 1 {
+		t.Fatalf("alive probed the pidfd %d more time(s) after close", probes.Load()-1)
 	}
 	if err := unix.Fstat(fd, &unix.Stat_t{}); err == nil {
 		t.Fatal("pidfd still open after close")

@@ -10,6 +10,11 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/nodevault"
 )
 
+const (
+	keyFileName  = "lane-credential.key"
+	storeDirName = "lane-credentials"
+)
+
 // FileStore keeps lane credentials in the existing node-key compartment. The
 // directory contains ciphertext only; the key remains private to the node user.
 type FileStore struct{ NodeDir string }
@@ -27,14 +32,21 @@ func (s FileStore) sealed(dir string, create bool) (*containersession.SealedFile
 	if !filepath.IsAbs(s.NodeDir) {
 		return nil, ErrStorage
 	}
-	key, err := nodevault.OpenKeyCompartment(filepath.Join(s.NodeDir, "lane-credential.key"), create)
+	key, err := nodevault.OpenKeyCompartment(filepath.Join(s.NodeDir, keyFileName), create)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, os.ErrNotExist
 		}
 		return nil, ErrStorage
 	}
-	return &containersession.SealedFileStore{Dir: filepath.Join(s.NodeDir, "lane-credentials", dir), Sealer: key}, nil
+	return &containersession.SealedFileStore{Dir: filepath.Join(s.NodeDir, storeDirName, dir), Sealer: key}, nil
+}
+
+// StatePaths names everything on disk that holds or protects a lane credential:
+// the node key file and the directory of sealed bundles. The lane runner proves
+// the harness identity cannot read any of them before it opens the store.
+func (s FileStore) StatePaths() []string {
+	return []string{filepath.Join(s.NodeDir, keyFileName), filepath.Join(s.NodeDir, storeDirName)}
 }
 
 func (s FileStore) HostApproved() (bool, error) {

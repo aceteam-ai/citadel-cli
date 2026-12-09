@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -105,12 +104,22 @@ type peerHold struct {
 	pidfd  int
 	pid    int
 	closed bool
+	// probe replaces peerAlive when set. Production leaves it nil; tests set
+	// it to prove that a closed hold never probes a descriptor number that
+	// may have been reused.
+	probe func(pidfd, pid int) bool
 }
 
 func (h *peerHold) alive() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return !h.closed && peerAlive(h.pidfd, h.pid)
+	if h.closed {
+		return false
+	}
+	if h.probe != nil {
+		return h.probe(h.pidfd, h.pid)
+	}
+	return peerAlive(h.pidfd, h.pid)
 }
 
 func (h *peerHold) close() {
@@ -122,14 +131,10 @@ func (h *peerHold) close() {
 	}
 }
 
-// pidfdSignal probes the pidfd. Tests replace it to prove that a closed hold
-// never attempts a syscall on a descriptor number that may have been reused.
-var pidfdSignal = unix.PidfdSendSignal
-
 // peerAlive is true only while the exact process behind the pidfd still runs.
 // A missing pidfd is never treated as alive, and a zombie no longer counts.
 func peerAlive(pidfd, pid int) bool {
-	if pidfd < 0 || pidfdSignal(pidfd, 0, nil, 0) != nil {
+	if pidfd < 0 || unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
 		return false
 	}
 	state, ok := procStateAt(pid)
@@ -138,8 +143,9 @@ func peerAlive(pidfd, pid int) bool {
 
 // ServeBindTickets only serves a peer whose process tree proves one harness
 // in one tmux pane. The socket connection stays open through MCP verification.
-func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove func(context.Context, int) (BindFacts, error)) error {
-	if store == nil || prove == nil {
+// logf receives the transient accept errors the loop survives.
+func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove func(context.Context, int) (BindFacts, error), logf func(format string, args ...any)) error {
+	if store == nil || prove == nil || logf == nil {
 		return ErrBindTicket
 	}
 	privateDir := bindSocketDir(dir)
@@ -196,6 +202,21 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	seats := make(chan struct{}, MaxBindTickets)
+	serve := func(conn *net.UnixConn) { serveBindPeer(ctx, conn, store, prove) }
+	return serveBindListener(ctx, listener, seats, serve, logf, 100*time.Millisecond)
+}
+
+// bindAcceptor is the part of *net.UnixListener the accept loop uses, so a
+// test can script accept errors.
+type bindAcceptor interface {
+	AcceptUnix() (*net.UnixConn, error)
+}
+
+// serveBindListener accepts peers until ctx ends or accept fails for a reason
+// that will not clear on its own. Each accepted peer takes a seat; a peer that
+// finds every seat taken is closed. A transient accept failure is logged once
+// per streak and retried after retryDelay; a successful accept ends the streak.
+func serveBindListener(ctx context.Context, listener bindAcceptor, seats chan struct{}, serve func(*net.UnixConn), logf func(string, ...any), retryDelay time.Duration) error {
 	retrying := false
 	for {
 		conn, acceptErr := listener.AcceptUnix()
@@ -206,15 +227,15 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 			if transientAccept(acceptErr) {
 				// Descriptor or memory pressure ends on its own; keep serving.
 				// Log once per streak so a persistent condition stays visible
-				// without flooding the log every 100 ms.
+				// without flooding the log on every retry.
 				if !retrying {
 					retrying = true
-					acceptLogf("lane bind: transient accept error, retrying: %v", acceptErr)
+					logf("lane bind: transient accept error, retrying: %v", acceptErr)
 				}
 				select {
 				case <-ctx.Done():
 					return nil
-				case <-time.After(100 * time.Millisecond):
+				case <-time.After(retryDelay):
 				}
 				continue
 			}
@@ -225,17 +246,13 @@ func ServeBindTickets(ctx context.Context, dir string, store *BindTickets, prove
 		case seats <- struct{}{}:
 			go func() {
 				defer func() { <-seats }()
-				serveBindPeer(ctx, conn, store, prove)
+				serve(conn)
 			}()
 		default:
 			_ = conn.Close()
 		}
 	}
 }
-
-// acceptLogf reports a transient accept failure once per streak. Tests may
-// replace it to observe the log call.
-var acceptLogf = log.Printf
 
 func transientAccept(err error) bool {
 	for _, errno := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM, syscall.ECONNABORTED, syscall.EINTR} {

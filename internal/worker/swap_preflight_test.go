@@ -268,6 +268,48 @@ func TestSwap_ImagePulledBeforeEviction(t *testing.T) {
 	}
 }
 
+// TestSwap_ImageFetchPhaseIsQuotedAsPullAllowance pins the wiring half of
+// citadel-cli#2240: runSwap marks the op as fetching around ensureImage, and
+// the warming ETA observed during that window includes the pull allowance.
+// The flag is cleared once the fetch returns, so a swap that did not need a
+// pull is not left quoting the allowance.
+func TestSwap_ImageFetchPhaseIsQuotedAsPullAllowance(t *testing.T) {
+	ctrl := newMockController()
+	ctrl.readyAfterStart = true
+	m := newTestManager(ctrl)
+	m.waitBudget = 2 * time.Second
+
+	var fetchPhase bool
+	var fetchETA int
+	var op *swapOp
+	m.ensureImage = func(context.Context, string) error {
+		op = m.inflightSnapshot()
+		if op == nil {
+			t.Error("expected an in-flight op during the image fetch")
+			return nil
+		}
+		fetchPhase = m.pullAllowance(op) > 0
+		fetchETA = m.etaSeconds(op)
+		return nil
+	}
+
+	if _, err := m.EnsureResident(context.Background(), "llamacpp", "m"); err != nil {
+		t.Fatalf("swap failed: %v", err)
+	}
+	if !fetchPhase {
+		t.Error("the swap was not marked as fetching while ensureImage ran")
+	}
+	if want := int(swapImagePullAllowance.Seconds()); fetchETA < want {
+		t.Errorf("eta during fetch = %d, want at least the pull allowance %d", fetchETA, want)
+	}
+	if op == nil {
+		t.Fatal("expected the swap op to be captured")
+	}
+	if got := m.pullAllowance(op); got != 0 {
+		t.Errorf("pull allowance after the fetch = %v, want 0", got)
+	}
+}
+
 // A genuine pull failure is an error on the swap result, leaves the resident
 // engine alone, and never starts anything.
 func TestSwap_ImagePullFailureSurfacesWithoutEvicting(t *testing.T) {

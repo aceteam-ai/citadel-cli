@@ -92,11 +92,23 @@ func (h *ServiceHandler) composeConsumes(serviceName, composePath string, consum
 		selected := services.SelectComposeForHost(serviceName, runtime.GOOS, gpuCount)
 		override := strings.TrimSpace(os.Getenv("CITADEL_NODE_DIR"))
 		if selected.Embedded {
-			if _, err := compose.RefreshStaleKnownCompose(composePath, serviceName, selected.Content, override); err != nil {
-				return false, fmt.Errorf("refresh stale compose file for %s: %w", serviceName, err)
+			// With unknown GPU evidence SelectComposeForHost preserves the
+			// existing flavor and hands back the CUDA template, while the file on
+			// disk may be the untouched CPU variant (#2218): refusing that as
+			// "hand-edited" would be misleading. Try the CPU variant template as
+			// well; RefreshStaleKnownCompose only upgrades a known file of the
+			// SAME flavor, so a flavor mismatch is a safe no-op.
+			candidates := []string{selected.Content}
+			if selected.PreserveExisting && services.HasCPUComposeVariant(serviceName) {
+				candidates = append(candidates, services.SelectComposeForHost(serviceName, runtime.GOOS, func() int { return 0 }).Content)
 			}
-			if data, err = os.ReadFile(composePath); err == nil && consumes(string(data)) {
-				return true, nil
+			for _, candidate := range candidates {
+				if _, err := compose.RefreshStaleKnownCompose(composePath, serviceName, candidate, override); err != nil {
+					return false, fmt.Errorf("refresh stale compose file for %s: %w", serviceName, err)
+				}
+				if data, err = os.ReadFile(composePath); err == nil && consumes(string(data)) {
+					return true, nil
+				}
 			}
 		}
 	}

@@ -22,7 +22,7 @@ import (
 )
 
 func TestStorageProfileStateDirectory(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	if got, err := validateStorageStateDir(dir); err != nil || got != dir {
 		t.Fatalf("state directory = %q, %v", got, err)
 	}

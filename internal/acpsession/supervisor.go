@@ -46,8 +46,12 @@ type Config struct {
 	Starter Starter // nil means NewStarter()
 	Backoff Backoff
 
-	InitTimeout   time.Duration
-	TurnTimeout   time.Duration
+	InitTimeout time.Duration
+	TurnTimeout time.Duration
+	// ReplyTimeout and NotifyTimeout bound how long a write to the harness may
+	// wait for it to read; zero means the acpclient defaults (10s and 2s).
+	ReplyTimeout  time.Duration
+	NotifyTimeout time.Duration
 	StopGrace     time.Duration
 	QuotaCooldown time.Duration
 	// MaxEventsPerTurn bounds the harness-driven events of one turn;
@@ -65,6 +69,7 @@ type Config struct {
 type Supervisor struct {
 	cfg  Config
 	args []string
+	dir  *Dir
 
 	sinkMu sync.Mutex
 	state  LaneState
@@ -106,18 +111,23 @@ func New(cfg Config) (*Supervisor, error) {
 	if err := cfg.Identity.Validate(); err != nil {
 		return nil, err
 	}
-	if err := CheckDir(cfg.Dir); err != nil {
-		return nil, fmt.Errorf("working directory: %w", err)
-	}
 	if cfg.Work == nil || cfg.Sink == nil {
 		return nil, errors.New("a work source and an event sink are required")
 	}
+	dir, err := OpenDir(cfg.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("working directory: %w", err)
+	}
+	// From here on the directory is only ever entered by its resolved path, and
+	// is re-verified against the handle each time a child is started.
+	cfg.Dir = dir.Path
 	if cfg.Policy == nil {
 		cfg.Policy = DenyAll{}
 	}
 	if cfg.Starter == nil {
 		st, err := NewStarter()
 		if err != nil {
+			_ = dir.Close()
 			return nil, err
 		}
 		cfg.Starter = st
@@ -160,8 +170,12 @@ func New(cfg Config) (*Supervisor, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Supervisor{cfg: cfg, args: args}, nil
+	return &Supervisor{cfg: cfg, args: args, dir: dir}, nil
 }
+
+// Close releases the held working-directory handle. Run does it on return; it
+// is for a supervisor that was created and never run, and is safe to repeat.
+func (s *Supervisor) Close() error { return s.dir.Close() }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
@@ -219,6 +233,21 @@ type child struct {
 	mu        sync.Mutex
 	sessionID string
 	unusable  bool
+}
+
+// markUnusable records that the child can no longer be trusted to take turns
+// (its stdin was closed to unblock a stuck write, or it ignored a cancel). It
+// never calls the sink, so it is safe from the client's abort path.
+func (c *child) markUnusable() {
+	c.mu.Lock()
+	c.unusable = true
+	c.mu.Unlock()
+}
+
+func (c *child) isUnusable() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.unusable
 }
 
 func (c *child) session() string {
@@ -361,13 +390,23 @@ func (e *setupError) Unwrap() error { return e.err }
 // startChild starts the harness, initializes ACP and opens the session. On any
 // error the child is already stopped.
 func (s *Supervisor) startChild(ctx context.Context) (*child, error) {
+	if err := s.dir.Recheck(); err != nil {
+		return nil, &setupError{stage: "directory", err: err}
+	}
 	proc, err := s.cfg.Starter.Start(Spec{Path: s.cfg.Binary, Args: append([]string(nil), s.args...), Env: s.cfg.Identity.Env(), Dir: s.cfg.Dir})
 	if err != nil {
 		return nil, &setupError{stage: "start", err: err}
 	}
 	s.emit(Event{Kind: EventChildStart})
 	c := &child{s: s, proc: proc, started: s.cfg.Now()}
-	c.client = acpclient.New(proc.Stdout(), proc.Stdin(), acpclient.Options{Handler: c, OnRefused: s.onRefused, Abort: func() { _ = proc.Stdin().Close() }})
+	c.client = acpclient.New(proc.Stdout(), proc.Stdin(), acpclient.Options{
+		Handler: c, OnRefused: s.onRefused,
+		ReplyTimeout: s.cfg.ReplyTimeout, NotifyTimeout: s.cfg.NotifyTimeout,
+		// A write that had to be abandoned means the harness stopped reading.
+		// Closing its stdin frees the writer; the child is then no use for
+		// further turns and is replaced (with backoff) before the next one.
+		Abort: func() { c.markUnusable(); _ = proc.Stdin().Close() },
+	})
 	c.client.Start(context.Background())
 
 	fail := func(stage, reason string, err error) (*child, error) {
@@ -507,7 +546,17 @@ func (s *Supervisor) ensureChild(ctx context.Context) (*child, error) {
 				s.noteFailure(c)
 				c = nil
 			default:
-				return c, nil
+				if !c.isUnusable() {
+					return c, nil
+				}
+				// It is alive but its stdin was closed to free a stuck write (or
+				// it was abandoned): replace it, counted as a failure so the
+				// backoff and the crash-loop limit apply.
+				s.emit(Event{Kind: EventChildExit, Detail: "unusable"})
+				s.stopChild(c)
+				s.setChild(nil)
+				s.noteFailure(c)
+				c = nil
 			}
 		}
 		s.mu.Lock()
@@ -535,6 +584,9 @@ func (s *Supervisor) ensureChild(ctx context.Context) (*child, error) {
 			return nil, ctx.Err()
 		}
 		var se *setupError
+		if errors.As(err, &se) && se.stage == "directory" {
+			return nil, err
+		}
 		if errors.As(err, &se) && se.reason == BlockedAuth {
 			s.setState(StateBlocked, BlockedAuth)
 			return nil, ErrBlockedAuth
@@ -625,9 +677,7 @@ loop:
 			}
 		case <-graceC:
 			// The agent ignored the cancel: abandon the call and the child.
-			c.mu.Lock()
-			c.unusable = true
-			c.mu.Unlock()
+			c.markUnusable()
 			cancelCall()
 			// Ending the child closes its pipes, which also frees a write that
 			// was blocked on a child that stopped reading.
@@ -681,9 +731,7 @@ func (s *Supervisor) finishTurn(c *child, p Prompt, res acpclient.PromptResult, 
 
 // afterTurn does the child bookkeeping a finished turn calls for.
 func (s *Supervisor) afterTurn(c *child, r TurnResult) {
-	c.mu.Lock()
-	unusable := c.unusable
-	c.mu.Unlock()
+	unusable := c.isUnusable()
 	switch {
 	case r.Outcome == TurnChildCrashed:
 		select {
@@ -703,6 +751,7 @@ func (s *Supervisor) afterTurn(c *child, r TurnResult) {
 	case unusable:
 		s.stopChild(c)
 		s.setChild(nil)
+		s.noteFailure(c)
 	case r.Outcome == TurnCompleted || r.Outcome == TurnCancelled:
 		s.resetFailures()
 	}
@@ -714,6 +763,7 @@ func (s *Supervisor) afterTurn(c *child, r TurnResult) {
 // (a clean stop, nil error), or the harness cannot be kept running. The
 // harness is not started until there is a prompt and is stopped on return.
 func (s *Supervisor) Run(ctx context.Context) error {
+	defer s.dir.Close()
 	defer func() {
 		s.mu.Lock()
 		c := s.child
@@ -741,6 +791,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			case ctx.Err() != nil:
 				s.cfg.Work.Done(p, TurnResult{Outcome: TurnNotStarted})
 				return nil
+			case errors.Is(err, ErrDirChanged):
+				s.emit(Event{Kind: EventError, Detail: "working directory changed since it was checked"})
+				s.cfg.Work.Done(p, TurnResult{Outcome: TurnNotStarted})
 			case errors.Is(err, ErrBlockedAuth):
 				s.cfg.Work.Done(p, TurnResult{Outcome: TurnBlocked, Reason: BlockedAuth})
 			default:

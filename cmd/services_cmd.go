@@ -6,7 +6,6 @@ package cmd
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"sort"
 	"text/tabwriter"
@@ -49,7 +48,8 @@ func init() {
 func runServices(_ *cobra.Command, _ []string) error {
 	nodeName := ""
 	var pinned []string
-	var extraArgs, modelFiles map[string]string
+	var extraArgs map[string]extraArgsEntry
+	var modelFiles map[string]string
 	var modelStores []modelStoreLine
 	if manifest, configDir, err := findAndReadManifest(); err == nil && manifest != nil {
 		nodeName = manifest.Node.Name
@@ -162,38 +162,22 @@ func collectServiceRows(st *status.NodeStatus, candidates map[string]bool) []ser
 }
 
 // annotateExtraArgs appends the aceteam-ai/citadel-cli#2200 effective extra_args
-// to the NOTE column of each running service row that has them.
-func annotateExtraArgs(rows []serviceRow, extraArgs map[string]string) {
+// to the NOTE column of each running service row that has them. Refused and
+// native entries carry their own labels (#2218) instead of implying the args
+// are applied.
+func annotateExtraArgs(rows []serviceRow, extraArgs map[string]extraArgsEntry) {
 	for i := range rows {
 		if rows[i].kind != string(status.EntityService) {
 			continue
 		}
-		args, ok := extraArgs[rows[i].name]
+		entry, ok := extraArgs[rows[i].name]
 		if !ok {
 			continue
 		}
 		if rows[i].note != "" {
 			rows[i].note += ", "
 		}
-		rows[i].note += "extra_args: " + args
-	}
-}
-
-// printExtraArgsSection lists the effective extra_args of every manifest
-// service that sets them, running or not, so a stopped or refused service is
-// still visible. Prints nothing when no service sets any.
-func printExtraArgsSection(w io.Writer, extraArgs map[string]string) {
-	if len(extraArgs) == 0 {
-		return
-	}
-	names := make([]string, 0, len(extraArgs))
-	for name := range extraArgs {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	fmt.Fprintln(w, "\nEffective extra_args (applied at the next start of each service):")
-	for _, name := range names {
-		fmt.Fprintf(w, "  %s: %s\n", name, extraArgs[name])
+		rows[i].note += extraArgsNote(entry)
 	}
 }
 

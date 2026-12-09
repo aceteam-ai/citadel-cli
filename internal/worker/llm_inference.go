@@ -43,6 +43,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/aep"
@@ -82,6 +83,19 @@ type LLMInferenceHandler struct {
 	// on (cmd/nodejobs.go), so a nil swapper == today's behavior exactly.
 	swapper      modelSwapper
 	localEngines func(context.Context) []status.LocalEngine
+
+	// Ollama cold-load progress signal (citadel-cli#1568). The measured-load
+	// table is keyed by normalized model name; the clock, wait and cadence
+	// fields are seams so tests can drive the loop with a fake clock without
+	// sleeping. Zero values mean the production clock and defaults. The in-flight
+	// set makes the detached background load single-flight per model, so a
+	// buffered job's repeated warming retries do not start duplicate loads.
+	measuredLoadMu        sync.Mutex
+	measuredOllamaLoads   map[string]time.Duration
+	backgroundOllamaLoads map[string]struct{}
+	now                   func() time.Time
+	loadWait              func(context.Context, time.Duration) bool
+	loadProgressEvery     time.Duration
 
 	// requestRecorder records a node-routed request against the resolved
 	// backend name (citadel #691) -- the worker's half of the last_request_at
@@ -237,9 +251,17 @@ func (e *InferenceUnservedError) Error() string { return "engine not serving: " 
 func (e *InferenceUnservedError) Unwrap() error { return e.Cause }
 
 func (h *LLMInferenceHandler) unserved(job *Job, reason string, err error) *JobResult {
+	return engineUnservedResult(job, reason, err)
+}
+
+// engineUnservedResult answers a job this node cannot serve right now. A job
+// that targeted this node by name fails terminally (nobody else will take it);
+// any other is a non-terminal retry so another node may. Shared by llm_inference
+// and DOCUMENT_PARSE so both refuse the same way.
+func engineUnservedResult(job *Job, reason string, err error) *JobResult {
 	if target, _ := job.Payload["target_node"].(string); target != "" {
 		model, _ := job.Payload["model"].(string)
-		return h.unavailable(model, reason, fmt.Errorf("engine not serving on targeted node: %w", err))
+		return modelUnavailableResult(model, reason, fmt.Errorf("engine not serving on targeted node: %w", err))
 	}
 	return &JobResult{Status: JobStatusRetry, Error: &InferenceUnservedError{Cause: err}, Output: map[string]any{"reason": reason}}
 }
@@ -426,7 +448,7 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 	case "sglang":
 		result, err = h.executeSGLang(ctx, stream, payload)
 	case "ollama":
-		result, err = h.executeOllama(ctx, stream, payload)
+		result, err = h.executeOllamaWithColdLoadProgress(ctx, stream, payload)
 	case "llamacpp":
 		result, err = h.executeLlamaCppAt(ctx, stream, payload, h.baseURL("llamacpp"), job.ID)
 	case "bonsai":
@@ -2218,6 +2240,12 @@ func groundingReceiptMap(result trust.GroundingResult) map[string]any {
 // warmingFor == "" omits `warming_for` from the output entirely, so a caller
 // parsing the pre-#681 contract sees no change.
 func (h *LLMInferenceHandler) warming(model string, etaSeconds, retryAfterSeconds int, warmingFor string) *JobResult {
+	return modelWarmingResult(model, etaSeconds, retryAfterSeconds, warmingFor)
+}
+
+// modelWarmingResult is the model_warming success contract the platform
+// retries on, shared by llm_inference and DOCUMENT_PARSE.
+func modelWarmingResult(model string, etaSeconds, retryAfterSeconds int, warmingFor string) *JobResult {
 	if etaSeconds < 0 {
 		etaSeconds = 0
 	}
@@ -2282,6 +2310,10 @@ func (h *LLMInferenceHandler) engineRequestFailure(
 // consumer that exists today; the structured `reason` is additive on top, for a
 // consumer that later wants to render "this node is at its swap limit" specially.
 func (h *LLMInferenceHandler) unavailable(model, reason string, err error) *JobResult {
+	return modelUnavailableResult(model, reason, err)
+}
+
+func modelUnavailableResult(model, reason string, err error) *JobResult {
 	return &JobResult{
 		Status: JobStatusFailure,
 		Error:  err,

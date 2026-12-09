@@ -1,9 +1,11 @@
 package usage
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -114,7 +116,26 @@ const (
 // Store provides SQLite-backed storage for usage records.
 type Store struct {
 	db *sql.DB
+	// journalMode is the mode the database came back in ("wal" normally).
+	journalMode string
 }
+
+// JournalMode reports the journal mode the store opened in. "wal" is the normal
+// case; anything else means the filesystem refused WAL (a network or read-only
+// filesystem) and the store runs in that mode.
+func (s *Store) JournalMode() string { return s.journalMode }
+
+// warnf receives the one warning OpenStore can emit. A variable so a test can
+// observe it.
+var warnf = log.Printf
+
+// journalModeReader and journalRetrySleep are the seams for the bounded WAL
+// retry (readJournalModeWith) and the open wiring.
+var (
+	readJournalModeFn = readJournalMode
+	journalRetrySleep = time.Sleep
+	journalRetryLimit = 5
+)
 
 // OpenStore opens (or creates) the usage database at dbPath and runs migrations.
 func OpenStore(dbPath string) (*Store, error) {
@@ -139,15 +160,20 @@ func OpenStore(dbPath string) (*Store, error) {
 	// Nothing here holds a result set open while issuing another statement.
 	db.SetMaxOpenConns(1)
 
-	// Fail now if the file cannot be opened or WAL cannot be enabled.
-	mode, err := readJournalMode(db)
+	// Fail now if the file cannot be opened or its journal mode cannot be read.
+	mode, err := readJournalModeFn(db)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("enable WAL: %w", err)
 	}
-	if err := checkJournalMode(mode); err != nil {
-		db.Close()
-		return nil, err
+	// A filesystem that cannot do WAL (a network home, a read-only mount) answers
+	// with another mode. That is not a reason to lose usage tracking, and with it
+	// mesh chat, which refuses calls it cannot record: the store still works in
+	// rollback mode, the single connection serialises this process's writers, and
+	// busy_timeout covers other processes. So warn and continue. Whether a call can
+	// be served depends on the store working, not on the journal mode.
+	if warn := journalModeWarning(mode); warn != "" {
+		warnf("usage: %s", warn)
 	}
 
 	// Create the table at the current version (no-op if it already exists), then
@@ -161,7 +187,7 @@ func OpenStore(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 
-	return &Store{db: db}, nil
+	return &Store{db: db, journalMode: strings.ToLower(mode)}, nil
 }
 
 // readJournalMode reads the journal mode, which also opens the first connection
@@ -170,32 +196,44 @@ func OpenStore(dbPath string) (*Store, error) {
 // second process doing the same with "database is locked" without waiting, so a
 // start that races another one retries a few times.
 func readJournalMode(db *sql.DB) (string, error) {
+	return retryJournalMode(func() (string, error) {
+		var mode string
+		err := db.QueryRow("PRAGMA journal_mode").Scan(&mode)
+		return mode, err
+	})
+}
+
+// retryJournalMode runs query up to journalRetryLimit times, pausing a little
+// longer each time, and only while the failure is a lock/busy answer. Any other
+// error, and the last lock error, is returned as is: the retry is bounded.
+func retryJournalMode(query func() (string, error)) (string, error) {
 	var (
 		mode string
 		err  error
 	)
-	for attempt := 0; attempt < 5; attempt++ {
-		if err = db.QueryRow("PRAGMA journal_mode").Scan(&mode); err == nil {
+	for attempt := 0; attempt < journalRetryLimit; attempt++ {
+		if mode, err = query(); err == nil {
 			return mode, nil
 		}
 		msg := strings.ToLower(err.Error())
 		if !strings.Contains(msg, "locked") && !strings.Contains(msg, "busy") {
 			break
 		}
-		time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+		if attempt < journalRetryLimit-1 {
+			journalRetrySleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+		}
 	}
 	return "", err
 }
 
-// checkJournalMode refuses a database that did not come back in WAL mode. The
+// journalModeWarning is empty for WAL and otherwise the line to log. The WAL
 // pragma in the DSN is a request, not a guarantee (a read-only or networked
-// filesystem answers with another mode), and the single-writer-per-process plus
-// cross-process busy_timeout design above assumes WAL.
-func checkJournalMode(mode string) error {
-	if !strings.EqualFold(mode, "wal") {
-		return fmt.Errorf("enable WAL: usage database is in %q journal mode, not wal", mode)
+// filesystem answers with another mode); the store carries on in that mode.
+func journalModeWarning(mode string) string {
+	if strings.EqualFold(mode, "wal") {
+		return ""
 	}
-	return nil
+	return fmt.Sprintf("the usage database is in %q journal mode, not wal (the filesystem may not support it); usage tracking continues in that mode, with less concurrency between processes", mode)
 }
 
 // afterColumnCheck is a test seam: it runs after migrateSchema has read the
@@ -345,6 +383,23 @@ func (s *Store) ReleaseHeldBefore(cutoff, completedAt time.Time) (int, error) {
 		completedAt.UTC().Format(time.RFC3339), syncedNo, syncedHeld, cutoff.UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, fmt.Errorf("release held usage records: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// PruneSyncedBefore deletes synced records that completed before cutoff. Only
+// synced rows are eligible: an unsynced row is still in the outbox and a held
+// reservation may belong to a call a live handler is still serving. A row with
+// no completed_at is kept because it has no age to compare. Returns the number
+// of rows deleted.
+func (s *Store) PruneSyncedBefore(ctx context.Context, cutoff time.Time) (int, error) {
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM job_usage
+		WHERE synced = ? AND completed_at != '' AND completed_at < ?`,
+		syncedYes, cutoff.UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, fmt.Errorf("prune synced usage records: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil

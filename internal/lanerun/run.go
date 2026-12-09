@@ -48,6 +48,10 @@ type Deps struct {
 	// Literals are extra strings the output gate refuses; HostLiterals() is
 	// always added.
 	Literals []string
+	// ReportSweep, when set, receives the startup sweep's report once per run,
+	// before the run directory is created. The report names local paths, so it is
+	// for the operator and never enters a run record.
+	ReportSweep func(SweepReport)
 
 	// Test and tuning hooks; zero values give the production behavior.
 	EUID         func() int
@@ -175,11 +179,27 @@ func Run(ctx context.Context, d Deps, p Profile, t Task) (*Result, error) {
 	if err := os.MkdirAll(d.OutboxRoot, 0o700); err != nil {
 		return nil, refuse(ReasonInternal, "outbox root is not writable")
 	}
-	root, err := os.MkdirTemp(d.WorkRoot, "lane-run-")
+	// Startup sweep: remove what a killed runner left behind immediately before
+	// this run adds its own directory, so a SIGKILLed run does not leak its
+	// directory forever and a refused run never sweeps at all. The sweep only
+	// removes directories this user's own dead process created and never signals
+	// anything. It is housekeeping, so a work root it cannot read is reported by
+	// the directory creation below instead of refusing the run.
+	workRoot := d.WorkRoot
+	if workRoot == "" {
+		workRoot = os.TempDir()
+	}
+	if rep, err := SweepStaleRuns(workRoot); err == nil && d.ReportSweep != nil {
+		d.ReportSweep(rep)
+	}
+	root, err := os.MkdirTemp(workRoot, runDirPrefix)
 	if err != nil {
 		return nil, refuse(ReasonInternal, "run directory could not be created")
 	}
 	defer removeAll(root)
+	if err := writeRunOwner(root); err != nil {
+		return nil, refuse(ReasonInternal, "run directory could not be marked")
+	}
 	if r := makeRunDirs(root); r != nil {
 		return nil, r
 	}
@@ -300,7 +320,7 @@ func (r *runner) run(ctx context.Context) (*Result, error) {
 	if r.t.CurrentHead != "" && r.t.CurrentHead != r.t.Base {
 		return r.finalize(OutcomeStaleBase)
 	}
-	sess, err := r.d.Gateway.Open(ctx, GatewayRequest{RunID: r.runID, CredentialRef: r.p.CredentialRef, Model: r.p.Model})
+	sess, err := r.d.Gateway.Open(ctx, GatewayRequest{RunID: r.runID, CredentialRef: r.p.CredentialRef, Model: r.p.Model, Wire: r.entry.Wire})
 	if err != nil {
 		if errors.Is(err, ErrCredentialUnavailable) || errors.Is(err, ErrCredentialRejected) {
 			return r.finalize(OutcomeCredential)
@@ -475,7 +495,8 @@ func (r *runner) collect(ctx context.Context, ws *workspace, sess GatewaySession
 		return r.finalize(Classify(r.entry.Signals, r.obs))
 	}
 	if err != nil {
-		return r.finalize(OutcomeSetupFailed)
+		r.obs.SetupFailed = true
+		return r.finalize(Classify(r.entry.Signals, r.obs))
 	}
 	report, found, bad := ws.readReport(r.p.Caps.MaxReportBytes)
 	r.files, r.report, r.haveReport = files, report, found

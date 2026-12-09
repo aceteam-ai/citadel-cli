@@ -3,9 +3,12 @@ package status
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -89,7 +92,32 @@ func (s *memoryCgroupSampler) setStateDir(dir string) {
 	s.lastPersistAt = s.now()
 }
 
-func (s *memoryCgroupSampler) persistState() bool {
+// memoryCgroupStatePermissionFailure reports whether err means the state
+// directory is not writable for this process, e.g. it was created by root
+// and the worker now runs unprivileged. Other filesystem errors (ENOTDIR,
+// ENOSPC, ...) must not trigger the re-own guidance.
+func memoryCgroupStatePermissionFailure(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
+}
+
+// markStateWriteFailure records a failed watermark write. Only permission
+// failures mark the directory unwritable so telemetry can report a reason
+// instead of silently dropping the block; the fix is to re-own the directory
+// to the worker user.
+func (s *memoryCgroupSampler) markStateWriteFailure(err error) bool {
+	s.lastWriteOK = false
+	if memoryCgroupStatePermissionFailure(err) {
+		s.stateUnwritable = true
+	}
+	return false
+}
+
+// persistState writes the watermark snapshot to disk, at most once per
+// memoryCgroupStateWriteInterval unless force is set. force is used to
+// persist a watermark before reporting a new kernel OOM kill, so a restart
+// inside the write window cannot repeat the delta. Only permission failures
+// mark the state directory unwritable; other failures just fail the write.
+func (s *memoryCgroupSampler) persistState(force bool) bool {
 	if s.statePath == "" {
 		return true
 	}
@@ -109,36 +137,43 @@ func (s *memoryCgroupSampler) persistState() bool {
 		return false
 	}
 	if bytes.Equal(raw, s.lastPersisted) {
+		// The disk already holds the desired content; only clear a stale
+		// unwritable flag when a write has succeeded since the last failure.
+		if s.lastWriteOK {
+			s.stateUnwritable = false
+		}
 		return true
 	}
 	now := s.now()
-	if s.seq == s.lastPersistSeq && !s.lastPersistAt.IsZero() &&
+	if !force && s.seq == s.lastPersistSeq && !s.lastPersistAt.IsZero() &&
 		!now.Before(s.lastPersistAt) && now.Sub(s.lastPersistAt) < memoryCgroupStateWriteInterval {
 		return true
 	}
 	dir := filepath.Dir(s.statePath)
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return false
+		return s.markStateWriteFailure(err)
 	}
 	f, err := os.CreateTemp(dir, ".memory-cgroups-state-")
 	if err != nil {
-		return false
+		return s.markStateWriteFailure(err)
 	}
 	defer os.Remove(f.Name())
 	if _, err := f.Write(raw); err != nil {
 		f.Close()
-		return false
+		return s.markStateWriteFailure(err)
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		return false
+		return s.markStateWriteFailure(err)
 	}
 	if err := f.Close(); err != nil {
-		return false
+		return s.markStateWriteFailure(err)
 	}
 	if err := os.Rename(f.Name(), s.statePath); err != nil {
-		return false
+		return s.markStateWriteFailure(err)
 	}
+	s.stateUnwritable = false
+	s.lastWriteOK = true
 	s.lastPersisted = raw
 	s.lastPersistSeq = s.seq
 	s.lastPersistAt = now

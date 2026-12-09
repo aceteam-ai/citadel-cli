@@ -69,6 +69,8 @@ type Receipt struct {
 type Observation struct {
 	Cancelled   bool
 	SpawnFailed bool
+	// SetupFailed means the checkout could not be read back after the run.
+	SetupFailed bool
 	// ContainmentFailed means a descendant of the harness could not be killed.
 	ContainmentFailed bool
 	TimedOut          bool
@@ -102,6 +104,8 @@ func Classify(sig harnessregistry.Signals, o Observation) Outcome {
 		return OutcomeTimeoutStalled
 	case o.CapExceeded:
 		return OutcomeResourceCap
+	case o.SetupFailed:
+		return OutcomeSetupFailed
 	}
 	failed := o.Signaled || o.ExitCode != 0
 	// 2. Registry signals for this harness.

@@ -21,6 +21,8 @@ import (
 	"syscall"
 
 	"github.com/aceteam-ai/citadel-cli/internal/harnessregistry"
+	"github.com/aceteam-ai/citadel-cli/internal/laneenroll"
+	"github.com/aceteam-ai/citadel-cli/internal/lanegateway"
 	"github.com/aceteam-ai/citadel-cli/internal/lanerun"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/spf13/cobra"
@@ -35,7 +37,10 @@ type laneRunDeps struct {
 	gateway     lanerun.Gateway
 	egress      lanerun.EgressLock
 	identity    lanerun.IdentityCheck
-	run         func(context.Context, lanerun.Deps, lanerun.Profile, lanerun.Task) (*lanerun.Result, error)
+	// forwarder builds the real gateway and its identity check for an upstream
+	// origin. Nil means --gateway-url is not available.
+	forwarder func(upstream string) (lanerun.Gateway, lanerun.IdentityCheck)
+	run       func(context.Context, lanerun.Deps, lanerun.Profile, lanerun.Task) (*lanerun.Result, error)
 }
 
 func liveLaneRunDeps() laneRunDeps {
@@ -44,12 +49,27 @@ func liveLaneRunDeps() laneRunDeps {
 		profilesDir: network.GetNodeConfigDir,
 		outboxRoot:  func() string { return filepath.Join(network.GetNodeConfigDir(), "lane-outbox") },
 		gateway:     lanerun.UnwiredGateway{},
+		forwarder:   liveLaneForwarder,
 		run:         lanerun.Run,
 	}
 }
 
+// liveLaneForwarder wires the sealed lane key store under the node config
+// directory and the identity rule. The harness runs as this process's own user
+// until the launcher can start it under another uid, so that is the uid the rule
+// is told: the same value the egress check receives. The check therefore refuses
+// every run on a real host today, which is the safe direction.
+func liveLaneForwarder(upstream string) (lanerun.Gateway, lanerun.IdentityCheck) {
+	keys := lanegateway.SealedKeys{Store: laneenroll.FileStore{NodeDir: network.GetNodeConfigDir()}}
+	cfg := func() lanegateway.IdentityConfig {
+		return lanegateway.IdentityConfig{HarnessUID: os.Geteuid(), Paths: keys.Paths()}
+	}
+	gw := lanerun.ForwarderGateway{Keys: keys, Upstream: upstream, Identity: func() error { return lanegateway.Check(cfg()) }}
+	return gw, func(context.Context, lanerun.Profile) error { return lanegateway.Check(cfg()) }
+}
+
 func newLaneRunCommand(d laneRunDeps) *cobra.Command {
-	var profileName, taskFile, bundle, base, currentHead, profilesDir, outbox string
+	var profileName, taskFile, bundle, base, currentHead, profilesDir, outbox, gatewayURL string
 	var asJSON bool
 	c := &cobra.Command{
 		Use:   "run",
@@ -110,8 +130,21 @@ recorded as gate_refused and marked unpublishable.`,
 			}
 			ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 			defer stop()
+			gw, identity := d.gateway, d.identity
+			if gatewayURL != "" {
+				if d.forwarder == nil {
+					return fmt.Errorf("--gateway-url is not available")
+				}
+				gw, identity = d.forwarder(gatewayURL)
+			}
 			res, err := d.run(ctx, lanerun.Deps{
-				Registry: reg, Gateway: d.gateway, Egress: d.egress, Identity: d.identity, OutboxRoot: root,
+				Registry: reg, Gateway: gw, Egress: d.egress, Identity: identity, OutboxRoot: root,
+				ReportSweep: func(rep lanerun.SweepReport) {
+					// Diagnostics for the operator; the JSON record on stdout stays clean.
+					if line := rep.String(); line != "" {
+						_, _ = fmt.Fprintln(cmd.ErrOrStderr(), line)
+					}
+				},
 			}, profile, lanerun.Task{Text: text, Bundle: bundle, Base: base, CurrentHead: currentHead})
 			if res != nil {
 				if werr := writeLaneRunSummary(cmd.OutOrStdout(), res, asJSON); werr != nil {
@@ -137,6 +170,7 @@ recorded as gate_refused and marked unpublishable.`,
 	c.Flags().StringVar(&currentHead, "current-head", "", "The repository's current head; a different base is a stale base")
 	c.Flags().StringVar(&profilesDir, "profiles-dir", "", "Directory holding lane-profiles.yaml (default: the node config directory)")
 	c.Flags().StringVar(&outbox, "outbox", "", "Directory that receives one outbox directory per run (default: lane-outbox in the node config directory)")
+	c.Flags().StringVar(&gatewayURL, "gateway-url", "", "Gateway origin (https, or http on loopback) the sealed lane key is sent to through a per-run loopback forwarder; without it no credential is available")
 	c.Flags().BoolVar(&asJSON, "json", false, "Print the run record as JSON")
 	for _, f := range []string{"profile", "task-file", "bundle", "base"} {
 		_ = c.MarkFlagRequired(f)

@@ -83,6 +83,12 @@ type NodeStatus struct {
 	// worker.LaneSnapshot by cmd/work.go's laneActivityFrom (internal/status
 	// cannot import internal/worker); TestLaneShapeParity pins the two shapes.
 	Lanes []LaneActivity `json:"lanes,omitempty"`
+	// DocumentParse lists the installed document-parse engines (registry role
+	// document_parse, citadel-cli#2298) with their served model, native output
+	// format and whether each is running, so the platform can route document
+	// parsing by role. Additive/omitempty: nil on a node with none installed or
+	// a legacy build.
+	DocumentParse []DocumentParseEngine `json:"document_parse,omitempty"`
 	// PairingDisplay advertises which surfaces this node can currently render
 	// a platform-pushed node:exec pairing code on (citadel-cli#659 P0). Nil
 	// means no capability -- the backend's `_node_screen_delivery` falls
@@ -113,6 +119,13 @@ type NodeStatus struct {
 	// nvrHealthFrom (internal/status cannot import internal/nvr);
 	// TestNVRHealthShapeParity pins the two shapes.
 	NVR *NVRHealth `json:"nvr,omitempty"`
+	// Integrations carries the per-integration health of every bridge this node
+	// hosts (citadel-cli#1598). Each entry is integration-health/1 metadata only
+	// (no message text, contacts, numbers, or pairing secrets), plus this node's
+	// additive self-heal restart counters. Additive/omitempty: nil on a node that
+	// declares no integration or a legacy build, so the heartbeat payload is
+	// unchanged there. Projected from status.IntegrationMonitor by cmd.
+	Integrations []IntegrationHealth `json:"integrations,omitempty"`
 }
 
 type RecordingsSummary struct {
@@ -799,6 +812,17 @@ type ServiceInfo struct {
 	// genuinely swappable engine -- overloading it with a failure reason would
 	// make the happy and blocked cases indistinguishable by string alone.
 	SwapBlockedReason string `json:"swap_blocked_reason,omitempty"`
+
+	// ImagePullRequired reports whether this installed-but-stopped engine's
+	// effective image is pinned by digest but absent from the local image
+	// store, so its FIRST swap pays a one-time fetch (citadel-cli#2240). It is
+	// deliberately NOT a block: the engine is still advertised as a
+	// warm-on-demand candidate with its normal VRAM estimate, because the swap
+	// pulls the image before evicting anything. The platform uses this marker
+	// to tell a genuinely fast swap from one whose first attempt also has to
+	// download the engine image. Omitted when false, so the pre-#2240 payload
+	// for a present image is byte-identical.
+	ImagePullRequired bool `json:"image_pull_required,omitempty"`
 }
 
 // HealthResponse is the response for /health endpoint.

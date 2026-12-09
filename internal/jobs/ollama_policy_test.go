@@ -103,7 +103,7 @@ func TestComposeEnvForAppliedServiceNormalizesPolicy(t *testing.T) {
 // a nil policy adds explicit empty, and a negative value is a hard error the caller
 // surfaces as a start failure. Hermetic: composeEnv() is os.Environ()+HostPortEnv().
 func TestComposeEnvForEngineStart_InjectsOllamaPolicyOnlyWhenSet(t *testing.T) {
-	h := &ServiceHandler{ConfigDir: t.TempDir()}
+	h := &ServiceHandler{ConfigDir: t.TempDir(), WorkspaceDir: t.TempDir()}
 	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "73")
 	countPrefix := func(env []string) int {
 		n := 0
@@ -276,7 +276,7 @@ func TestOllamaKeepAliveRoundTripAndAppliedEnv(t *testing.T) {
 	if err == nil || !slices.Contains(env, "OLLAMA_KEEP_ALIVE=") {
 		t.Fatalf("invalid must error + explicit empty: %v %v", env, err)
 	}
-	h := &ServiceHandler{ConfigDir: t.TempDir()}
+	h := &ServiceHandler{ConfigDir: t.TempDir(), WorkspaceDir: t.TempDir()}
 	if _, err := h.composeEnvForEngineStart("ollama", "", nil, sp("bogus"), nil, nil); err == nil {
 		t.Error("engine start must refuse invalid keep_alive")
 	}

@@ -38,6 +38,12 @@ func TestValidateExtraArgsAcceptsEveryAllowlistedFlag(t *testing.T) {
 		{"-md", "/models/draft.gguf"}, {"--model-draft", "/models/sub/draft-Q4_K_M.gguf"}, {"--mmproj", "/models/mmproj-f16.gguf"},
 		{"--cache-type-k", "q8_0"}, {"-ctk", "f16"}, {"--cache-type-v", "q4_0"}, {"-ctv", "bf16"},
 		{"--load-mode", "mmap"},
+		// #2218: the identifier check refused these valid llama.cpp shapes
+		// (--load-mode combinations and comma-separated --spec-type lists).
+		{"--load-mode", "mmap+mlock"},
+		{"--load-mode", "mmap,mlock"},
+		{"--spec-type", "draft-mtp,draft-eagle"},
+		{"--spec-type", "draft-mtp,draft-eagle,ngram"},
 	}
 	for _, args := range cases {
 		for _, svc := range []string{"llamacpp", "bonsai"} {
@@ -100,6 +106,9 @@ func TestValidateExtraArgsRefusals(t *testing.T) {
 		{"redirect", "llamacpp", []string{"--load-mode", ">x"}, ">"},
 		{"unsupported service", "vllm", []string{"--jinja"}, "vllm"},
 		{"unsupported ollama", "ollama", []string{"-c", "1"}, "ollama"},
+		// #2218: an empty list element is not a valid identifier either.
+		{"empty list element", "llamacpp", []string{"--spec-type", "draft-mtp,"}, "draft-mtp,"},
+		{"double comma", "llamacpp", []string{"--spec-type", "draft-mtp,,draft-eagle"}, "draft-mtp,,draft-eagle"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -271,5 +280,136 @@ func TestEveryExtraArgsServiceTemplateConsumesTheVariable(t *testing.T) {
 	}
 	if ComposeConsumesExtraArgs("command: --host 0.0.0.0", "llamacpp") {
 		t.Error("a template without the variable must not count as consuming it")
+	}
+}
+
+// TestComposeConsumesExtraArgsMatchesCommandInterpolation pins #2218: the
+// check must look at the service's command: interpolation, not at any
+// substring of the file -- a comment (or any other mention) that quotes the
+// variable name must NOT count as consuming it.
+func TestComposeConsumesExtraArgsMatchesCommandInterpolation(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{
+			name:    "folded command interpolates it",
+			content: "services:\n  llamacpp:\n    command: >-\n      --host 0.0.0.0\n      ${CITADEL_LLAMACPP_EXTRA_ARGS:-}\n",
+			want:    true,
+		},
+		{
+			// In a YAML flow sequence the interpolation must be quoted; an
+			// unquoted ${...} is not valid YAML ({ opens a flow mapping).
+			name:    "exec-form command interpolates it",
+			content: "services:\n  llamacpp:\n    command: [--host, 0.0.0.0, \"${CITADEL_LLAMACPP_EXTRA_ARGS}\"]\n",
+			want:    true,
+		},
+		{
+			name:    "a comment mentioning the variable is not consumption",
+			content: "# ${CITADEL_LLAMACPP_EXTRA_ARGS:-} is injected by citadel\nservices:\n  llamacpp:\n    command: --host 0.0.0.0\n",
+			want:    false,
+		},
+		{
+			name:    "an environment mention is not consumption",
+			content: "services:\n  llamacpp:\n    environment:\n      FOO: ${CITADEL_LLAMACPP_EXTRA_ARGS}\n    command: --host 0.0.0.0\n",
+			want:    false,
+		},
+		{
+			name:    "a mention under another service is not consumption",
+			content: "services:\n  vllm:\n    command: ${CITADEL_LLAMACPP_EXTRA_ARGS}\n",
+			want:    false,
+		},
+		{
+			name:    "a longer variable name is not the extra-args one",
+			content: "services:\n  llamacpp:\n    command: ${CITADEL_LLAMACPP_EXTRA_ARGS_FOO}\n",
+			want:    false,
+		},
+		{
+			name:    "no command at all",
+			content: "services:\n  llamacpp:\n    image: example/llamacpp\n",
+			want:    false,
+		},
+		{
+			name:    "unparseable YAML is not consumption",
+			content: "services:\n\tllamacpp:\n\t\tcommand: ${CITADEL_LLAMACPP_EXTRA_ARGS}\n",
+			want:    false,
+		},
+		{
+			// #2218: compose's `$$` is the escape for a literal dollar sign, so
+			// an escaped reference is not an interpolation.
+			name:    "an escaped bare reference ($$NAME) is a literal",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 $$CITADEL_LLAMACPP_EXTRA_ARGS\n",
+			want:    false,
+		},
+		{
+			name:    "an escaped braced reference ($${NAME:-}) is a literal",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 $${CITADEL_LLAMACPP_EXTRA_ARGS:-}\n",
+			want:    false,
+		},
+		{
+			name:    "an unclosed ${NAME is not interpolation",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 ${CITADEL_LLAMACPP_EXTRA_ARGS\n",
+			want:    false,
+		},
+		{
+			name:    "a bare $NAME interpolation counts",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 $CITADEL_LLAMACPP_EXTRA_ARGS\n",
+			want:    true,
+		},
+		{
+			name:    "a ${NAME:-} interpolation counts",
+			content: "services:\n  llamacpp:\n    command: --host 0.0.0.0 ${CITADEL_LLAMACPP_EXTRA_ARGS:-}\n",
+			want:    true,
+		},
+	}
+	for _, tc := range cases {
+		if got := ComposeConsumesExtraArgs(tc.content, "llamacpp"); got != tc.want {
+			t.Errorf("%s: ComposeConsumesExtraArgs = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestValidateExtraArgsAcceptedValuesAreNotFlags pins #2218: no value the
+// allowlist accepts may start with "-" -- except -1 after a GPU-layer flag,
+// the one documented exception (-ngl -1 means "auto"). A value shaped like a
+// flag would be parsed as another flag by llama-server (or by the bonsai
+// fork, which may not even know the flag), silently changing behaviour
+// instead of being refused.
+func TestValidateExtraArgsAcceptedValuesAreNotFlags(t *testing.T) {
+	// #2218 (review): every dash-prefixed candidate value must be refused for
+	// every non-switch allowlisted flag, with exactly one exception: -1 after
+	// a GPU-layer flag (-ngl -1 means "auto" in llama.cpp).
+	candidates := []string{
+		"-1", "-2", "-0", "-", "--host", "--jinja", "-a", "-on",
+		"-auto", "-f16", "-/models/draft.gguf", "-a=CPU", "--host=CPU", "draft,-x",
+	}
+	for flag, spec := range extraArgAllowlist {
+		if spec.kind == kindSwitch {
+			if _, err := ValidateExtraArgs("llamacpp", []string{flag}); err != nil {
+				t.Errorf("%s alone must be accepted: %v", flag, err)
+			}
+			continue
+		}
+		for _, v := range candidates {
+			_, err := ValidateExtraArgs("llamacpp", []string{flag, v})
+			if spec.kind == kindGPULayer && v == "-1" {
+				if err != nil {
+					t.Errorf("%s -1 must be accepted: %v", flag, err)
+				}
+				continue
+			}
+			if err == nil {
+				t.Errorf("flag %s accepted dash-prefixed value %q; only -1 after a GPU-layer flag may start with -", flag, v)
+			}
+		}
+	}
+	// No enum value may itself be flag-shaped.
+	for flag, spec := range extraArgAllowlist {
+		for _, e := range spec.enum {
+			if strings.HasPrefix(e, "-") {
+				t.Errorf("enum value %q for %s starts with -", e, flag)
+			}
+		}
 	}
 }

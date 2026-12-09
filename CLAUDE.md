@@ -41,6 +41,13 @@ cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit handle-free settlement may clear a pending run. No caller or
 timer currently invokes it, and no cache/worktree deletion is enabled.
 
+`sessiontranscript.Reader` owns local, tail-first transcript paging for bound Claude Code
+and Codex lanes (`citadel sessions show`), and `sessiontranscript.OpenSession` owns which
+file may be opened: only the lane's observed session id selects it, and `allowedRel`
+is the path allowlist. The package has no logger and no network, `redact.Text` runs
+before any clip, and an unsupported harness version sets `degraded` without echoing it.
+Its fixtures are synthetic. See `docs/session-transcript-reader.md`.
+
 `status.collectCapacityMetrics` owns additive optional heartbeat placement
 signals and per-source unknown handling. `nativeCapacityProbes` owns the
 build-tagged OS readers; `TestCapacity*` exercises bounded procfs parsing and
@@ -99,6 +106,19 @@ validation separately from the HTTP node. Both worker entrypoints load once via
 public endpoints and only the exact built-in Ollama endpoint; other private
 targets require grants, and hard-denied ranges cannot be granted. See
 `docs/workflow-llm-policy.md` for operator configuration and transport limits.
+
+`lanesession.Bridge` owns the platform side of an ACP lane (`citadel lane acp-run
+--session`): it is the supervisor's `WorkSource` and `EventSink`, with every
+platform write on one background goroutine behind bounded queues. The only
+credential it can use is the one `lanesession.CredentialProvider` returns for
+the lane's own session name; `lanesession.CheckCredential` runs before anything
+else, the production provider is `NotProvisioned` until the sealed lane store
+exists, and `TestPackageCannotReachAnyOtherCredential` and
+`TestLaneACPRunSourceNamesNoOtherCredential` pin that no device token or API key
+is reachable. `lanesession.Client` calls the session tools as MCP tools and asks
+the platform not to drain the inbox onto results. `acpsession.OpenDir` owns the
+working-directory check and `Dir.Recheck` re-verifies it before each child start.
+See `docs/lane-run.md` (platform mode).
 
 `reconstruct.Runner` is the trusted-operator engine, not a registered dispatched
 job. `publishDirectory` owns its create-only Linux bundle rename; unsupported
@@ -785,6 +805,16 @@ The release script handles:
 
 **Why this matters:** The `citadel update` auto-updater downloads `checksums.txt` to verify binary integrity. If checksums are missing, nodes see `checksum fetch failed with status: 404 Not Found` and can't update.
 
+**Draft release order.** CI builds the unsigned draft; the maintainer then runs,
+in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
+(`scripts/sign-windows-draft.sh`), `scripts/release.sh --sign-draft`, then
+`--publish-draft`. The two platform stages may swap places, and neither is
+optional: `release_draft.sign_draft` validates a receipt from each
+(`apple_receipt_from`, `windows_receipt_from`) before it touches the
+manifest key, and there is no skip flag. `windows_sign.py` owns the Authenticode
+signing and verification; the pinned jsign release, required environment and
+failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
+
 **Signed releases (aceteam#12089).** `update.Client.DownloadAndVerify`, the one
 download path behind auto-update, `citadel update install` and AGENT_UPDATE,
 refuses a release unless `checksums.txt.sig` verifies against the compiled key
@@ -1229,6 +1259,15 @@ node-attested tmux server and harness identity, which
 `laneop.NewBoundProcessRechecker` re-reads before capture and around every
 send mutation.
 
+`laneop.Service.sendRefusal` owns which bound harness a send may reach (#2323): the kind comes from
+`Service.HarnessKind` (`laneop.NewHarnessKindResolver`, the node's own process table, never the payload), and
+only `sendableHarnesses` kinds proceed. Qwen and opencode refuse `harness_send_unsupported` and a process the node cannot
+positively identify refuses `harness_unverified`. The first check runs after the pane and identity checks and
+before preflight and the ledger `Reserve`, so it writes no record; the recheck before the paste is recorded.
+Capture is unaffected. `kindResolver` keeps a record per process incarnation (executable and script inode,
+persisted next to the ledger) and re-pins the installs on a miss, so a harness that updates itself keeps
+sending. See `docs/lane-binding.md`.
+
 Local lane binding (#2191): `laneop.ServeBindTickets` owns the private
 same-user socket, `newBindProver` (via `NewBindProver`) owns the process, pane
 and label proof, and `laneop.BindTickets.Consume` owns single use plus the
@@ -1241,6 +1280,64 @@ skip when `CI` is set. The label is only as trustworthy as the pane root's
 environment, so same-user processes are outside the threat model; see
 `docs/lane-binding.md`. Whether anything writes `mcp:lane:binding` is decided
 by the platform side, not by this repo.
+
+`laneop.harnessExecutables` owns which harnesses a lane binding can name (Codex,
+Claude Code, Qwen Code, #2309, and opencode) and the executable names pinned for each;
+`supportedHarness` gates `VerifyBinding` and `BindTickets.Issue`, and
+`pinnedTargets` builds the pins for `NewBindProver` and `NewHarnessVerifier`.
+Qwen Code is `qwen` (its pinned executable is the registry binary,
+`TestHarnessKindsMatchRegistry`) and goes through the same pinned-inode check as
+the others; the bound-process recheck is harness-agnostic. The platform's lane
+vocabulary does not name `qwen` or `opencode` yet. opencode is `opencode` (registry
+binary, `TestOpencodeExecutableMatchesRegistry`), as either the native executable or a
+node launcher script, both through the same pinned-inode check, and is not in
+`sendableHarnesses`. `ReadScreen` has no live Qwen or opencode fixtures:
+only that unrecognized screens refuse and type nothing is pinned, and send
+acceptance against a live Qwen Code is pending; see `docs/lane-binding.md`.
+
+`laneinventory.piThread` owns which pi session a lane is bound to: only a full
+lowercase UUID given as the separate argument after `--session` or `--session-id`,
+and nothing for `--fork`, `--continue`, `--resume`, `--no-session`, `--session-dir`,
+`--agent-dir`, an id prefix, a path or a custom id. `sessiontranscript.piCandidates`
+finds the file by exact name (`<timestamp>_<id>.jsonl`) under the one allowed
+sessions directory, in bounded name listings, and `piAdapter` maps schema version 3.
+pi sets its own process title, which on Linux under Node can leave
+`/proc/<pid>/cmdline` as just `pi`, so a live pi lane may have a harness and no
+session; `laneop.harnessExecutables` does not list pi, so a remote
+`SESSION_TRANSCRIPT_READ` cannot bind a pi lane yet. Source verification and
+these limits: `docs/pi-session-store.md`. Nothing here was verified against a
+live pi run.
+
+`worker.SessionTranscriptReadHandler` owns `SESSION_TRANSCRIPT_READ`: a bounded
+page of a bound lane's Claude Code, Codex, Qwen Code, opencode or pi conversation (`sessiontranscript.qwenAdapter`, `sessiontranscript.opencodeAdapter`, `sessiontranscript.piAdapter`, `docs/session-transcript-reader.md`). It takes the same exact
+per-node stream, payload node id, live shell permission with passcode and
+`laneop.Service.VerifyBound` fence (before and after the read) as `LANE_OPERATION`
+capture. The harness and session id come from `cmd.newTranscriptResolver`'s
+observation of the pane, so a payload key naming a path or session is refused.
+The answer is only the terminal event: it is never retained or logged, and the
+request's cursor and passcode are dropped from retained copies. Acknowledgment
+deletes the request entry in direct Redis (the `acknowledgeFileFetch` script);
+API mode can only acknowledge through the proxy. `laneinventory` adds a bounded
+`transcript` summary per lane through `Deps.Transcript`. See
+`docs/session-transcript-reader.md`. Tests: `internal/worker/session_transcript_read*_test.go`,
+`internal/laneinventory/transcript_test.go`.
+
+`sessiontranscript.OpenOpencode` owns the opencode reader's one allowed path (`allowedRel`:
+the default data directory's `opencode.db`, nothing beside it) and opens it read only
+(`mode=ro` and `query_only`, two independent pins; `TestOpencodeReaderCannotWrite`,
+`TestOpencodeReadLeavesTheDatabaseByteIdentical`). `OpenReader` is the one opener for every
+harness; the opencode `Reader` (`NewDBReader`) pages by a row cursor, queried by keyset on an
+index (`messageQuery`, `messageQueryV2`, `TestOpencodeQueriesUseTheIndexes`,
+`TestOpencodeV2QueriesUseTheIndexes`). `OpencodeDB.probe` owns which table layout a session is
+read through (`session_v2` first, then the 1.x tables; a layout it does not know degrades), and
+`opencodeAdapterFor` picks the adapter and its version tag from that. The 2.x layout orders and
+cursors on `seq` (unique per session, so no tiebreak), not on `time_created` or the message id
+(`docs/session-transcript-reader.md`). The session is selected by the `--session`/`-s` id on
+the harness argv (`laneinventory.Detect`) and never by a scan or by recency; an opencode id
+is case sensitive, so every stage folds ids through `laneinventory.NormalizeThreadID`. A
+newest message that is still being written is held back by `opencodeHeld` (1.x) and, for 2.x,
+by `opencodeV2Unfinished` plus `OpencodeDB.laterTurn`. The mappings follow opencode v1.19.6
+(`opencodeSchemaSource`) and v2.4.5 (`opencodeSchemaSourceV2`); another layout reports `degraded`.
 
 `laneinventory.Collector` owns the read-only #1699 metadata projection and its
 bounded redaction. `worker.LaneInventoryHandler` requires the exact configured
@@ -1288,8 +1385,34 @@ and REPORT.md. The seams other slices fill are `lanerun.Gateway` (sealed key
 store and forwarder, #2207; the production `UnwiredGateway` fails closed as a
 credential outcome), `lanerun.EgressLock` (#2208; told the harness uid) and
 `lanerun.IdentityCheck` (#2207); a private repo profile refuses without a proven
-lock and a wired identity check. The worktree cap covers the whole per-run
-directory. Memory and process-count caps are not in the schema until they can be
+lock and a wired identity check.
+`lanerun.ForwarderGateway` (#2207) is the real `Gateway`: `lanegateway.SealedKeys`
+reads the lane key the enrollment flow sealed (`laneenroll.FileStore`, the
+`nodevault.OpenKeyCompartment` pattern; `FileStore.StatePaths` names what must be
+out of the harness's reach), and `lanegateway.Forwarder` is the per-run loopback
+listener that holds it. `Forwarder.ServeHTTP` owns the order of its gates:
+per-run stand-in credential first (constant time, accepted in `Authorization` or
+`x-api-key`, and it is also what `Endpoint.HarnessKey` hands the harness), then the
+two exact POST routes, then the body, then the model through `modelpin.Requested`
+(shared with `meshclient.NewPinnedHandler`); the upstream request is built fresh
+from an allowlist, so no caller credential, cookie or forwarding header crosses,
+redirects are never followed, and the stream is flushed through. A refused request
+is never a receipt. `lanegateway.Check` owns the identity rule (harness uid is
+not root, is none of this process's real, effective or saved uid, owns no store
+path or ancestor, and cannot traverse to and read any entry of it by uid/gid/mode;
+ACLs and MAC are not evaluated), and `ForwarderGateway.Open` runs it before it
+reads the key, for public and private profiles alike. `Run` still passes the
+launcher's uid (the runner's own) to the egress check, and `cmd.liveLaneForwarder`
+tells the identity rule the same uid, so on a real host `lane run --gateway-url`
+refuses until a launcher can start the harness under another uid (the remaining
+#2207 work); a real second-user test needs that launcher and a CI that can create users. The worktree cap covers the whole per-run
+directory. `lanerun.SweepStaleRuns` (#2246) runs before each run directory is
+created: it removes a `lane-run-*` directory only when this user owns it, it
+carries a `owner` marker (pid and kernel start time, written with the directory),
+and that process is gone (no such pid, a reused pid, or a zombie), and it never
+signals anything; the report goes to the operator through `Deps.ReportSweep` and
+never into a record. A directory without a marker, or a `lane-diff-*` directory,
+is not swept. Memory and process-count caps are not in the schema until they can be
 enforced. See `docs/lane-run.md`.
 
 `meetingcapacity.Capacity` owns the inactive #1505 meeting-intake custody
@@ -2095,6 +2218,22 @@ there is no token/passcode fallback), and refuses to CONNECT into RFC1918 /
 loopback / link-local / `100.64.0.0/10` by default (`resolveEgressAllowLAN`,
 relaxed only via `citadel egress-relay allow-lan on` / `CITADEL_EGRESS_ALLOW_LAN`
 — fail-closed, deliberately no flag to force it off).
+
+**The relay never reaches this node's own addresses, on any port (#2262).** The
+node's own listeners trust a loopback or same-node source as the node itself
+(the gateway `/v1` admission, the status server, engines, co-browse CDP,
+mesh-chat loopback lanes), and no port list can be complete from inside this
+process (a separate `egress-relay serve` cannot see another process's ports, and
+CDP and lane ports are ephemeral). So `egressrelay.PolicyDialer` runs the
+`OwnAddrFunc` on every dial in both `allow_lan` modes: it checks the literal, or
+resolves a hostname and checks every answer, then dials the pinned address, and
+refuses with `ErrOwnAddress`. `cmd.egressRelayOwnAddr` supplies it as
+`platformLocalAddress`, the exposure relays' own-address rule (loopback,
+unspecified, interface and mesh addresses, mapped forms unmapped, failing closed
+when they cannot be listed); `egressrelay.New` requires it. `allow_lan` only
+lifts the deny-list for OTHER hosts. Docker bridge container addresses are not
+own addresses, so an engine on its container IP stays reachable with `allow_lan`
+on; leave it off on a node that runs engines.
 
 **`startEgressRelayListener` (`cmd/egress_relay_server.go`) is the SINGLE
 relay-start implementation** — the SOCKS5/policy/same-org-authz wiring is not
@@ -4241,6 +4380,71 @@ caller (the CLI, both MCP tools, the escape hatch) computes independently
 rather than passing an in-memory handle around, since #2.3(a)'s shape means
 no handle survives between two separately-invoked calls.
 
+### Document parsing is an engine role (citadel-cli#2298, slice 1)
+
+`engine.EngineSpec.Role` and `.OutputFormat` (tables.go's `roleByEngine` and
+`outputFormatByEngine`) own which engines parse documents and what each emits
+natively; `TestRoleSetIsClosed` and `TestOutputFormatIffDocumentParse` pin the
+closed sets. `docparse.Backend` is the one node-facing contract (page image or
+PDF page in; Markdown, blocks on a 0..1000 grid, page metadata and a degraded
+flag out). `docparse.UnlimitedOCR` owns the Unlimited-OCR mapping, including
+when a response is degraded; `docparse.Set` owns validation, engine routing and
+the output bounds. `status.Collector.documentParseEngines` owns the
+`document_parse` heartbeat field.
+
+`docparse.GraniteDocling` (slice 2) owns the `granite-docling` engine's request
+and degraded-reason policy; `parseDocLang` (`doclang.go`) owns the DocLang to
+Markdown/blocks conversion and its bounds, and `testdata/granite_page.doclang`
+is a synthetic fixture, not real engine output. Which DocLang tags it knows is
+the function's own business: read `dlKnown`, do not copy the list. Its image is
+pinned by digest and its compose hash is registered; the benchmark slice owns
+confirming the image's transformers version and the tag coverage against real
+output. `engine.ModelVRAMEstimateMB` holds the per-size estimates.
+`scripts/granite-docling-smoke.sh` is the manual GPU-host check.
+
+Selection and dispatch (slice 3). `worker.DocumentParseHandler` owns the
+`DOCUMENT_PARSE` job: why it is its own job type rather than a route on
+`llm_inference`, why the page rides the payload inline, and its gating are in
+that file's header. `docparse.ResolveEngine` owns the order (request engine,
+node default, single installed parser) and refuses a stale default rather than
+substituting another parser. `status.InstalledDocumentParseEngines` is the live
+"is a parser installed" answer (a compose-file stat, no probe) behind both
+`CanHandle` and the resolution, so the job is advertised exactly while one is.
+`config.DocumentParse` (`document-parse.yaml` in the node config dir) owns the
+node default: strict load, atomic save, set by the `documentParse`
+APPLY_DEVICE_CONFIG field; `status.CollectorConfig.DocumentParseDefault` feeds
+the heartbeat's `default` marker. `engine.ResolveModel` owns the `2b`/`500m`
+aliases. The handler asks the node's one `SwapManager` to make the selected
+engine resident; `SwapManager.preferSameRole` is the only parser-specific swap
+rule (a resident parser is evicted before a chat engine, and only when VRAM
+does not fit both), and the planner now sizes by `(engine, model)`. A resident
+engine serving a different size than the node asks for is refused, not
+restarted. `docparse.NodeBackend` builds the adapters with `Node` set, which
+confines them to the engine's own loopback port, with no proxy. On direct
+Redis a `DOCUMENT_PARSE` entry is deleted from the stream at terminal ack or
+fail, and `RequeueUnservedOnQueue` deletes the original entry it requeues from
+(for every job type) so an unserved retry strands no copy of the page; a job
+aimed at this node that cannot be served is a terminal refusal
+(`docParseUnserved`), not a Nack. API and WebSocket delivery have no deletion
+yet. The node default's model applies to any request that selects the default
+engine, named or not.
+
+Benchmark harness (slice 4). `citadel docparse bench` (`cmd/docparse_bench.go`)
+wires `internal/docparse/bench`, which owns the measuring and the report: every
+edge (GPU reader, engine target, clock) is injected, so its tests need no GPU or
+engine. `bench.ManagedTarget` starts engines only through the swap controller,
+the node's own start path, and `docparseBenchController.Restore` puts back the
+model selection a start persists. `docparse.LoopbackBackend` is how `--base-url`
+reaches an engine it did not start: `NodeBackend`'s loopback rules with the port
+free. `bench.Summary` records an image digest only with the source that
+established it (`DigestFromInspect`, `DigestFromComposePin`, `DigestDeclared`),
+never inferred. What each metric means and its limits are in
+`docs/document-parse-benchmark.md`. `benchManagedPreflight` owns what managed mode
+refuses (worker lock held or unreadable, pinned engine, resource isolation, a
+node-dir override) and holds the worker lock for the run; `--base-url` takes
+none of it. The bundled sample pages are generated by
+`bench.GenerateSample` and pinned by `TestSampleSetIsUpToDate`.
+
 ### Per-engine tables are hand-synced, not generated (citadel #685, #686)
 
 Engine identity (host port, request dialect, default model, idle capability,
@@ -5800,7 +6004,10 @@ withholds uncertain variants from boot refresh. See `docs/cpu-compose-selection.
 **macOS — no GPU in containers, and the nvidia reservation is NOT ignored (citadel-cli#1048, corrects a stale claim this section made).**
 Docker Desktop for macOS exposes **no GPU to Linux containers** at all — Metal is not passed through to the Linux VM, and there is no nvidia device driver, on Apple Silicon or Intel. The previous claim here ("Metal GPU support in containers", "`driver: nvidia` is ignored", "services still run") was wrong on all three counts: Docker Compose v2 honors `deploy.resources.reservations.devices` outside swarm, so a mandatory `driver: nvidia` reservation makes `docker compose up` **fail container creation** with `could not select device driver "nvidia" with capabilities: [[gpu]]`.
 
-Consequence, owned by `services.darwinCapableServices` / `linuxOnlyServices` (`services/embed.go`) plus the build-tagged `services.OllamaCompose`/`LlamacppCompose` embeds (`services/compose_variants_{other,darwin}.go`):
+Consequence, owned by the per-hardware variant data in `services/variants.go`
+(`HardwareTarget` -> `ComposeVariant`; this replaced `services.darwinCapableServices` /
+`linuxOnlyServices` and the build-tagged `services/compose_variants_{other,darwin}.go`
+embeds in citadel-cli#1367):
 - CUDA-only engines (vllm, sglang, bonsai, diffusers, unlimited-ocr, omnivoice) are not advertised on darwin.
 - ollama and llamacpp ship a **darwin CPU/arm64 compose variant** (`compose/{ollama,llamacpp}.darwin.yml`) that drops the reservation (and, for llamacpp, uses the native-arm64 `server` CPU image instead of `server-cuda`, both pinned by digest). `TestDarwinComposeVariantsOnlyDropGPU` pins that the variant differs from its linux original by exactly that.
 - lmstudio was retired from `ServiceMap` entirely (citadel-cli#1066): its pinned image `technovangelist/lm-studio:latest` does not exist on Docker Hub ("object not found"), so it could never pull on any OS, and LM Studio ships no maintained multi-arch headless *server* image (`linuxserver/lm-studio` is an amd64-only Selkies desktop-GUI container, not a headless OpenAI server). Removed rather than left dead. If a real, pullable server image lands, re-add it.
@@ -5924,12 +6131,12 @@ launchd is the supervisor, so none of the Windows `--background` supervisor is
 ported. `service.LaunchAgent` owns the per-user agent (label and plist shape
 shared with the `init` agent through `renderLaunchdPlist`, so an earlier init
 agent is adopted and rewritten only when its content differs). Every side effect
-is a field (`Run` launchctl runner, `StatExe`, `Home`, `Euid`), so
+is a field (`Run` launchctl runner, `StatExe`, `Home`, `Euid`, `WritePlist`), so
 `launchagent_test.go` and `cmd/local_setup_worker_mac_test.go` run on Linux
 with a fake runner and a temp home; `NewUserLaunchAgent` (`user_darwin.go`) is
 the only production wiring. What each method decides: `Enable` writes the plist
 (refuses root, and a binary this user does not own or others can write,
-`checkExe`) and boots out a job loaded from older content; `Start` is a no-op
+`checkExe`) and boots out a job loaded from older content; a failed stop rolls the plist back, and a rollback that also fails returns both errors so the kept plist is visible; `Start` is a no-op
 for a running job, refuses a Login Items switch-off (`print-disabled`), empties
 a log past `LaunchAgentLogMaxBytes` (through an `O_NOFOLLOW` descriptor), then
 bootstraps into `gui/<uid>`. There is no legacy `load`/`unload` fallback: those

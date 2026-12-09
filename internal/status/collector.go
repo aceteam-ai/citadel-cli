@@ -57,9 +57,12 @@ type Collector struct {
 	appPods          func() []AppInfo                  // live hosted-app pod entries (CRAM A1, aceteam#9672), optional
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
+	integrations     func() []IntegrationHealth        // declared integration health (citadel-cli#1598), optional
 	storageWorkspace string                            // storage profile: only workspace disk and file jobs
 	hostMemory       hostMemorySampler
 	memoryCgroups    *memoryCgroupSampler
+
+	documentParseDefault func() (engine, model string) // node default document-parse engine (citadel-cli#2298), optional
 }
 
 // ServiceConfig holds the configuration for a service from the manifest.
@@ -99,6 +102,12 @@ type CollectorConfig struct {
 	// currently refused is what keeps NodeStatus.Reconcile omitted for the
 	// healthy/common case; Collect() attaches whatever it returns unconditionally.
 	ReconcileHealth func() *ReconcileHealth
+	// DocumentParseDefault, when set, returns the node's default document-parse
+	// engine and the model it was configured to start with (citadel-cli#2298),
+	// read per collection so a changed default shows on the next heartbeat. It
+	// is a provider, not a path, so this package reads no node config itself.
+	// Return "" when there is no default or the config cannot be read.
+	DocumentParseDefault func() (engine, model string)
 	// PinnedServices is the node's pinned_services allowlist (citadel #577). Each
 	// running service whose name is listed is marked ServiceInfo.Pinned=true so
 	// the heartbeat and `citadel services` show pinned vs preemptible. Optional.
@@ -168,12 +177,22 @@ type CollectorConfig struct {
 	// Optional: nil on any node without the nvr module installed, with
 	// self-heal disabled, or a legacy build leaves NodeStatus.NVR omitted.
 	NVRHealth func() *NVRHealth
+	// Integrations, when set, returns the declared integration health block
+	// (citadel-cli#1598), attached to NodeStatus.Integrations. Injected from cmd
+	// (projected from status.IntegrationMonitor.Snapshot) so internal/status stays
+	// free of the provisioned-service registry / bridge packages. Optional: nil
+	// on a node that declares no integration or a legacy build leaves the field
+	// omitted.
+	Integrations func() []IntegrationHealth
 	// MemoryCgroupSamples is a fixture seam. Production reads only the local
 	// cgroup v2 tree and systemd-oomd journal; nil uses that bounded reader.
 	MemoryCgroupSamples func() (*memoryCgroupObservation, error)
 	// EnableMemoryCgroups limits the local cgroup probe to the worker heartbeat.
 	EnableMemoryCgroups bool
 	// MemoryCgroupsStateDir stores event watermarks across worker restarts.
+	// If the directory was created by another user (e.g. a root-run worker) a
+	// later unprivileged worker cannot write it; telemetry then reports a
+	// reason until the directory is re-owned to the worker user.
 	MemoryCgroupsStateDir string
 }
 
@@ -215,7 +234,10 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		appPods:          cfg.AppPods,
 		sandboxedModules: cfg.SandboxedModules,
 		nvrHealth:        cfg.NVRHealth,
+		integrations:     cfg.Integrations,
 		memoryCgroups:    memoryCgroups,
+
+		documentParseDefault: cfg.DocumentParseDefault,
 	}
 }
 
@@ -553,6 +575,12 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 		c.applyModelHotswap(status, reported)
 	}
 
+	// Advertise the installed document-parse engines (citadel-cli#2298),
+	// derived from the registry role plus what this pass found running or
+	// materialized. Runs after hotswap so an installed-but-stopped engine it
+	// already listed is classified, not duplicated.
+	status.DocumentParse = c.documentParseEngines(status)
+
 	// Include cached capabilities if available. Copy the cached struct rather
 	// than aliasing it, so populating the per-heartbeat capability flags below
 	// does not mutate the shared cached value (Collect may run concurrently for
@@ -678,6 +706,13 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// NodeStatus.NVR omitted exactly as before this change.
 	if c.nvrHealth != nil {
 		status.NVR = c.nvrHealth()
+	}
+
+	// Attach declared integration health (citadel-cli#1598). Additive: a nil
+	// provider (no integration declared) leaves NodeStatus.Integrations omitted
+	// exactly as before this change.
+	if c.integrations != nil {
+		status.Integrations = c.integrations()
 	}
 
 	return status, nil
@@ -920,6 +955,12 @@ func (c *Collector) detectLLMServiceType(serviceName string) string {
 // from the status collector. Use the process override when present, otherwise
 // the same ~/citadel-node/workspace default the worker resolves. An unresolved
 // home yields no entry rather than an empty CITADEL_WORKSPACE.
+//
+// On a worker started with --workspace, cmd's exportWorkspaceEnv publishes the
+// resolved absolute flag value as CITADEL_WORKSPACE at startup
+// (aceteam-ai/citadel-cli#2067), so the env override below is exactly the
+// workspace the worker's file-operation handlers use -- flag parity without
+// this package knowing about the cmd/ flag.
 func composeWorkspaceEnv() []string {
 	if dir := os.Getenv("CITADEL_WORKSPACE"); dir != "" {
 		return []string{"CITADEL_WORKSPACE=" + dir}

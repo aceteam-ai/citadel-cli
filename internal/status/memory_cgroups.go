@@ -11,13 +11,26 @@ const (
 	memoryCgroupTopLimit   = 12
 	memoryCgroupEventLimit = 16
 	memoryCgroupBlockLimit = 4096
+	// memoryCgroupStateUnwritableReason is reported in the block when the
+	// watermark state directory cannot be written, for example when it was
+	// created by root and the worker now runs unprivileged. The fix is to
+	// re-own the directory to the worker user.
+	memoryCgroupStateUnwritableReason = "memory telemetry state directory is not writable; re-own the directory to the worker user to restore persistence"
 )
 
 // MemoryCgroups is optional read-only telemetry from the local cgroup v2 tree.
 // An absent block means the source is unavailable, not that pressure is zero.
+// Reason, when set, explains a degraded state (e.g. an unwritable watermark
+// directory) that would otherwise silently drop persisted telemetry.
 type MemoryCgroups struct {
 	Top    []MemoryCgroupRow   `json:"top,omitempty"`
 	Events []MemoryCgroupEvent `json:"events,omitempty"`
+	Reason string              `json:"reason,omitempty"`
+}
+
+type memoryCgroupKillDelta struct {
+	name  string
+	kills uint64
 }
 
 type MemoryCgroupRow struct {
@@ -82,21 +95,25 @@ type memoryPressureContributor struct {
 }
 
 type memoryCgroupSampler struct {
-	mu             sync.Mutex
-	probe          func() (*memoryCgroupObservation, error)
-	now            func() time.Time
-	previous       map[string]memoryCgroupPrevious
-	journalSeen    map[string]bool
-	journalOrder   []string
-	hostPressure   bool
-	pressureSince  time.Time
-	pressureGrowth map[string]memoryPressureContributor
-	seq            uint64
-	events         []MemoryCgroupEvent
-	statePath      string
-	lastPersisted  []byte
-	lastPersistSeq uint64
-	lastPersistAt  time.Time
+	mu              sync.Mutex
+	probe           func() (*memoryCgroupObservation, error)
+	now             func() time.Time
+	previous        map[string]memoryCgroupPrevious
+	journalSeen     map[string]bool
+	journalOrder    []string
+	hostPressure    bool
+	pressureSince   time.Time
+	pressureGrowth  map[string]memoryPressureContributor
+	seq             uint64
+	events          []MemoryCgroupEvent
+	statePath       string
+	lastPersisted   []byte
+	lastPersistSeq  uint64
+	lastPersistAt   time.Time
+	stateUnwritable bool
+	// lastWriteOK is true only after a write succeeded and no failure has
+	// happened since, so a no-op persist may clear a stale unwritable flag.
+	lastWriteOK bool
 }
 
 func newMemoryCgroupSampler(probe func() (*memoryCgroupObservation, error)) *memoryCgroupSampler {
@@ -142,6 +159,8 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 		s.pressureGrowth = make(map[string]memoryPressureContributor)
 	}
 	next := make(map[string]memoryCgroupPrevious, len(observation.rows))
+	pending := make(map[string]memoryCgroupKillDelta)
+	heldBaseline := make(map[string]uint64)
 	for _, sample := range observation.rows {
 		name := sample.row.Name
 		if name == "" || len(name) > 64 {
@@ -164,7 +183,8 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 				kills = sample.oomKills - prior.oomKills
 			}
 			if kills > 0 {
-				s.appendEvent("kernel_oom_kill", name, "memory.events oom_kill increased", kills)
+				pending[key] = memoryCgroupKillDelta{name: name, kills: kills}
+				heldBaseline[key] = prior.oomKills
 			}
 		}
 		maxAdvanced := known && prior.eventsKnown && sample.eventsKnown &&
@@ -188,6 +208,24 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 		next[key] = state
 	}
 	s.previous = next
+	// Report a kernel OOM delta only after its watermark is persisted, so a
+	// restart inside the write window cannot repeat one delta. When the
+	// persist fails, keep the old oom_kill baseline so the delta is
+	// recomputed and retried on the next heartbeat instead of being lost.
+	if len(pending) > 0 {
+		if !s.persistState(true) {
+			for key, baseline := range heldBaseline {
+				if state, ok := s.previous[key]; ok {
+					state.oomKills = baseline
+					s.previous[key] = state
+				}
+			}
+		} else {
+			for _, kill := range pending {
+				s.appendEvent("kernel_oom_kill", kill.name, "memory.events oom_kill increased", kill.kills)
+			}
+		}
+	}
 	if pressure && !s.hostPressure && s.now().Sub(s.pressureSince) >= time.Minute {
 		name := "user.slice"
 		var largest uint64
@@ -216,7 +254,7 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 			s.journalOrder = s.journalOrder[1:]
 		}
 	}
-	if !s.persistState() {
+	if !s.persistState(false) && !s.stateUnwritable {
 		return nil
 	}
 	rows := make([]MemoryCgroupRow, 0, len(next))
@@ -236,7 +274,10 @@ func (s *memoryCgroupSampler) collect(availableGB float64) *MemoryCgroups {
 		}
 	}
 	result := &MemoryCgroups{Top: rows, Events: append([]MemoryCgroupEvent(nil), s.events...)}
-	if len(result.Top) == 0 && len(result.Events) == 0 {
+	if s.stateUnwritable {
+		result.Reason = memoryCgroupStateUnwritableReason
+	}
+	if len(result.Top) == 0 && len(result.Events) == 0 && result.Reason == "" {
 		return nil
 	}
 	for {

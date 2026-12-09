@@ -110,14 +110,15 @@ closed `launch` id. The argv for that id is a code table
 profile, task or platform message is added to it. `session_transport: acp` and
 `acp.support: yes` must agree.
 
-### The ACP supervisor (experimental, hidden `citadel lane acp-run`)
+### The ACP supervisor (experimental `citadel lane acp-run`)
 
 `internal/acpsession` drives a harness's ACP stdio server as a supervised
-session (citadel-cli#2265, slice 1); `internal/acpclient` is its bounded
-JSON-RPC client. This slice is the node side only: the command takes one prompt
-from `--prompt-file` (or `-` for stdin), runs one turn and prints events and
-lane states as JSON lines. The platform session inbox, heartbeat and channel
-wiring are a later slice, so nothing here talks to the platform.
+session (citadel-cli#2265); `internal/acpclient` is its bounded JSON-RPC
+client. With `--prompt-file` (or `-` for stdin) the command takes one prompt,
+runs one turn and prints events and lane states as JSON lines. With
+`--session <lane-name>` it serves the platform session inbox instead (see
+"Platform mode" below). `internal/acpsession` and `internal/acpclient` import no
+networking; only `internal/lanesession` talks to the platform.
 
 - **Seat only.** `acpsession.New` accepts a seat-authenticated entry with an ACP
   declaration and refuses everything else (`ErrNotSeat`). The harness runs as
@@ -171,13 +172,23 @@ wiring are a later slice, so nothing here talks to the platform.
   both ending in terminate then kill. A `session/cancel` that cannot be written
   within a short deadline is dropped.
 - **Directories.** The working directory (`--cwd`) and the home (`--home`) must
-  be clean absolute paths to directories owned by the invoking user and not
-  writable by others.
+  be clean absolute paths. `acpsession.OpenDir` resolves symlinks once, checks
+  the real directory (owned by the invoking user; no world-write bit and no
+  group-write bit except for the user's own primary group, which keeps a
+  umask-002 setup working) and every ancestor (owned by the user or root, and
+  not group- or world-writable unless sticky), and holds an open handle. The
+  supervisor uses only the resolved path and calls `Dir.Recheck` before each
+  child start; a directory or parent swapped since the check ends the run
+  (`ErrDirChanged`). Where users share one primary group, members of that
+  group are not excluded by this check.
 - **Supervision.** A crash (mid-turn or while idle) restarts the child on the
   next prompt after a capped exponential delay (`Backoff`); a completed turn or
   a long-lived child resets the count, and `MaxConsecutiveFailures` in a row
   ends the run with a `crash_loop` block. On Linux the child also carries a parent-death SIGKILL, so a killed supervisor
-  does not leave the harness running. A stop sends `session/cancel`, waits
+  does not leave the harness's own process running (only that process gets the
+  signal; anything it started in turn lives on, and a clean stop sweeps the
+  group instead). The child is forked from one dedicated OS thread, since the
+  signal is tied to the forking thread. A stop sends `session/cancel`, waits
   `StopGrace` for the turn to end, then SIGTERM to the child's process group, then
   SIGKILL after another grace. The supervisor opens no listener.
 - **Containment is not claimed.** The child gets its own process group; the group
@@ -186,6 +197,91 @@ wiring are a later slice, so nothing here talks to the platform.
   it kills every non-exempt descendant of the whole process and owns the stdio
   of a one-shot run. Cgroup containment and a separate OS identity (#2243,
   #2207) are what would close that.
+
+### Platform mode (`--session`, experimental)
+
+`internal/lanesession` connects the supervisor to the platform's session tools.
+It is not live: it needs the platform to issue a lane-scoped credential and the
+node to hold it in a sealed lane credential store, and neither exists yet.
+
+- **Credential.** One lane-scoped bearer for exactly the lane's session name,
+  from a `CredentialProvider.Bearer(ctx, origin, lane)`. `origin` is the
+  scheme://host[:port] the client will send the bearer to (`lanesession.Origin`
+  normalizes it), asked for at start and on every call. A provider returns a
+  bearer only for the origin it was issued for and refuses any other with
+  `ErrOriginRefused`, because the origin comes from a flag or the environment.
+  The production provider (`NotProvisioned`) never
+  supplies one, so `--session` stops at "lane credential not provisioned"
+  before any request is made and before the registry, the binary or the
+  harness is touched. The node's device token, an API key variable and any
+  other credential are never used and there is no fallback; a guard test scans
+  the package and the command for them. The bearer prints as a placeholder in
+  every format, is sent only as the `Authorization` header, and is never put in
+  an error, a log line or a body.
+- **Transport.** The session tools are MCP tools, called as the `citadel mcp`
+  bridge does: `initialize`, `notifications/initialized`, then `tools/call`
+  against `{origin}/api/mcp/aceteam/mcp` (`--api-url`, else `ACETEAM_URL`, the
+  enrolled URL, or the public origin; https only, or http to a loopback host).
+  Every call has a deadline and a bounded response, redirects are refused, and
+  failures are a closed set of kinds without the response body. Each call asks
+  the platform not to append claimed inbox messages to its result
+  (`_meta` `ai.aceteam/inbox: off`); content that comes back anyway is reported
+  as a warning line.
+- **Mapping.** `session_register` (never `takeover`) at start; `session_inbox`
+  with `limit` 1 for work; `session_heartbeat` in its lease-state form
+  (`busy`, `idle`, or `blocked` with `blocked_on` `external:<reason>`);
+  `session_send` for replies; `session_event_append` for events.
+- **Work.** `lanesession.Bridge` is the `WorkSource`: one claimed message becomes
+  exactly one prompt (the message id is the prompt id), served one at a time.
+  A claim is at-most-once, so every message the platform returns is kept, and
+  a message is never re-run after a crash. Empty reads wait `PollInterval`;
+  transient failures back off; a refused credential or a lease that cannot be
+  re-registered ends the lane; a lane the platform marks supervised (its
+  messages are held for a channel bridge) is refused.
+- **Replies.** The harness's final output for the turn (its message chunks,
+  bounded to `MaxReplyBytes`, UTF-8 safe, with a truncation marker) is sent with
+  `session_send` to the sender's collision reference (or `--reply-to`), with
+  `reply_to` set to the message id. A turn that did not complete sends a fixed
+  sentence, never harness text. A reply is one attempt: an uncertain outcome is
+  logged, not replayed.
+- **Heartbeats and events.** The `EventSink` never blocks the supervisor: one
+  background goroutine does every platform write behind bounded queues. State
+  is a latest-wins slot, sent on change (at most one per `MinStateGap`) and on a
+  fixed `HeartbeatInterval`. Events are batched at most once per
+  `EventInterval`; past `EventQueue` they are dropped and counted, and one
+  `events_dropped` summary follows. Events are never typed `tool_result`,
+  which the platform reads as gate evidence. `session_event_append` needs a
+  control-plane session UUID that is not the lane name and not obtainable with
+  the lane credential, so events stream only when `--events-session` is given;
+  without it only heartbeats and replies flow.
+- **Close.** On stop, queued replies and the last state are flushed within a
+  bounded time; queued events are dropped. Claimed messages that will not run
+  (held when the lane ends) and a read whose response may have been lost after
+  the platform claimed the message are logged, since a claimed message is not
+  delivered again. A failed heartbeat is retried with a growing delay, and a
+  queued reply is sent ahead of a heartbeat. A credential refused at any point
+  fails the lane, and the command stops the supervisor at once.
+- **Trust boundary.** Every message the platform lets reach the lane's session
+  name runs as a prompt in the user's harness, with the user's own seat and the
+  working directory the lane was started in. The permission policy is advisory
+  (above), so it does not limit what an accepted message can ask for.
+
+#### Not yet live: activation gates
+
+Platform mode stays inert until all of these hold:
+
+1. The platform issues a lane-scoped credential (scope `session:<lane-name>`,
+   accepted only by the session tools for that name) and the node's sealed lane
+   credential store holds it.
+2. **Origin binding.** The store's provider returns the bearer only for the
+   origin it was issued for and refuses any other (`ErrOriginRefused`); a
+   stray `--api-url` or `ACETEAM_URL` must not be able to receive it.
+3. **Sender restriction.** Who may message a lane is restricted before going
+   live, for example to senders with the same owner, by the credential, the
+   platform or the bridge. Today any sender that can reach the session name
+   runs a prompt as the user.
+4. A way to obtain the control-plane session id for `--events-session` with the
+   lane credential, if event streaming is wanted.
 
 ### What was observed of the Antigravity CLI entry
 
@@ -218,7 +314,15 @@ login or network call) against version 1.5.25 on Linux:
    (`gateway_wire_unsupported` for anything but `supported`), approval mode,
    task, egress lock for a private repo, identity check, harness executable.
 2. A per-run directory (home, harness config dir, tmp, checkout) is created and
-   is removed on every exit path. A config dir is never reused.
+   is removed on every exit path. A config dir is never reused. Before this
+   directory is made, a startup sweep removes per-run directories that a killed
+   runner left behind: only a `lane-run-*` directory owned by this user whose
+   owner marker names a process that is gone (no such pid, a reused pid with a
+   different start time, or a zombie) is removed, and the sweep never signals a
+   process. A directory without a well-formed marker is left alone; the removed
+   paths are reported to the operator. A `lane-diff-*` directory a kill
+   interrupted is not swept (it carries no owner marker); #2207's separate uid
+   and #2243's cgroup are where that cleanup belongs.
 3. The gateway session opens (credential outcome on failure) and its model list
    must contain the pinned model (`model_unavailable` before any harness cost).
 4. The checkout is built from a bundle at the base commit with history up to the
@@ -269,7 +373,9 @@ accepts a directory only when `run.json` is present and says `publishable`,
 there is no marker and the patch digest matches; it never trusts a directory it
 did not just receive from the runner (see the limits below). `run.json` carries the profile digest, the run id, the
 outcome and class, a host class (never a host name), counts and gate findings
-(kind, repository-relative path, line; never matched text).
+(kind, repository-relative path, line; never matched text). A finding's path may
+be shown as `(redacted)`, or omitted when it is not a clean repository-relative
+path.
 
 ## Known limits (until #2207 separates the identities)
 
@@ -305,16 +411,62 @@ covers the checkout, home, tmp and config directories together.
 Other limits: a gate-refused outbox keeps the offending patch and report for
 audit, so a later sync must never upload an unpublishable directory; no harness
 transcript is kept; a SIGKILLed runner leaves its run directory and harness
-behind (#2246); SIGINT, SIGTERM and SIGHUP are handled; template-bound harness
+behind, and the next run sweeps the directory once its owner is gone but never
+the harness (#2246); SIGINT, SIGTERM and SIGHUP are handled; template-bound harness
 configs and approval-mode rows are refused until they exist (#2244).
 
 ## Seams for later slices
 
-- Sealed key store and loopback forwarder (#2207): `lanerun.Gateway`. Until it
-  exists the production gateway reports the credential as unavailable.
+- Sealed key store and loopback forwarder (#2207): `lanerun.Gateway`, implemented
+  by `lanerun.ForwarderGateway` and selected with `citadel lane run --gateway-url`.
+  Without the flag the production gateway reports the credential as unavailable.
+  See "Sealed key and forwarder" below.
 - Egress lock (#2208): `lanerun.EgressLock`, told the harness uid. A profile with
   `private_repo: true` refuses without a proven lock for that uid.
 - Identity separation (#2207): `lanerun.IdentityCheck`. A private repository
   profile refuses while no check is wired, because the harness would otherwise
-  run as the runner's user.
+  run as the runner's user The rule exists
+  (`lanegateway.Check`); what is still missing is a launcher that starts the
+  harness under a different uid, so the live wiring tells the rule the runner's
+  own uid and refuses.
 - Validation and scoring (`citadel lane task validate`, `citadel lane score`) consume the toolchain table; see [lane-score.md](lane-score.md).
+
+## Sealed key and forwarder
+
+The lane key never enters the harness. The enrollment flow (`internal/laneenroll`)
+seals it under the node's key compartment; the runner reads it only inside
+`ForwarderGateway.Open`, copies it into a per-run `lanegateway.Forwarder` and zeroes
+its own copy. The harness gets two things through the registry bindings: the
+forwarder's loopback base URL (the Anthropic wire at the root, the OpenAI chat wire
+under `/v1`) and a per-run stand-in key.
+
+The forwarder:
+
+- binds `127.0.0.1` on a free port and serves exactly `POST /v1/chat/completions`
+  and `POST /v1/messages` (the only query it forwards is `beta=true`);
+- accepts a request only with the run's stand-in key, in `Authorization` or
+  `x-api-key`; any other value, including the real key, gets 401 before anything
+  else is read;
+- builds its own upstream request: caller credentials, cookies and forwarding
+  headers are dropped, the real key is set in `Authorization` and `x-api-key`, and
+  the run id in `X-Lane-Run-Id`;
+- refuses a request whose `model` is not the profile's model (403, never rewritten)
+  on both routes, including a missing, duplicated, differently cased or non-string
+  `model`;
+- bounds the body, does not follow redirects, and streams the response as it arrives;
+- stops with the run on every exit path; afterwards nothing listens and the key copy
+  is zeroed.
+
+`lanegateway.Check` is the identity rule. It refuses when the harness uid is root,
+equals this process's real, effective or saved uid, owns the store or an ancestor,
+or can reach and read the key file, the sealed bundle directory or anything in it
+through uid, gid and mode bits. `ForwarderGateway.Open` runs it before reading the
+key, so it applies to public profiles too.
+
+Limits: ACLs, capabilities and mandatory access control are not evaluated; the
+stand-in key is readable by anything that shares the harness's uid; the real key
+exists in the runner's memory (the process is marked non-dumpable as defense in
+depth); `/v1/models`, token counting and the OpenAI responses wire are not served;
+a receipt records the pinned model and the upstream status, not the model the
+upstream says it used; and until a launcher starts the harness under another uid
+the rule refuses every real run.

@@ -21,6 +21,9 @@ type GatewayRequest struct {
 	// value; resolving it is the gateway side's job.
 	CredentialRef string
 	Model         string
+	// Wire is the registry entry's wire (harnessregistry.Wire*): it decides the
+	// shape of the base URL the harness is pointed at.
+	Wire string
 }
 
 // Endpoint is what the harness is pointed at: a base URL and a stand-in key.

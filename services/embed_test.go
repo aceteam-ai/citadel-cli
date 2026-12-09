@@ -365,6 +365,8 @@ var bindHatchEngineHostPorts = map[string]struct {
 	"llamacpp":      {EnvLlamacppBind, "${" + EnvLlamacppHostPort + "}"},
 	"bonsai":        {EnvBonsaiBind, "${" + EnvBonsaiHostPort + "}"},
 	"unlimited-ocr": {EnvUnlimitedOCRBind, "${" + EnvUnlimitedOCRHostPort + "}"},
+	// citadel-cli#2298: the granite-docling document_parse engine.
+	"granite-docling": {EnvGraniteDoclingBind, "${" + EnvGraniteDoclingHostPort + "}"},
 	// aceteam-ai/citadel-cli#1060 sweep: extraction/diffusers joined the hatch
 	// with the same bare ${...HOST_PORT} token form (their :? guards were
 	// dropped to mirror #1023's vllm/llamacpp exactly).

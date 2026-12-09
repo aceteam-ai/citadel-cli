@@ -16,6 +16,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/cacheindex"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	engineregistry "github.com/aceteam-ai/citadel-cli/internal/engine"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/services"
@@ -168,7 +169,7 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 
 	// HuggingFace-backed pulls use model_name as a repo id and derive cache
 	// paths from it, so it must be a plain "org/name" (or "name").
-	if engine == "vllm" || engine == "llamacpp" {
+	if engine == "vllm" || engine == "llamacpp" || engine == "granite-docling" {
 		repoID := modelName
 		if engine == "llamacpp" && strings.Contains(modelName, ":") {
 			// A llamacpp model may name one quantization of the repo
@@ -187,6 +188,12 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 			return nil, ErrUnsafeModelArgument
 		}
 	}
+	// Engines with a model allowlist (granite-docling: its two sizes) pull
+	// nothing else.
+	if !engineregistry.ModelAllowed(engine, modelName) {
+		return nil, fmt.Errorf("%w: %q is not a model %s serves (allowed: %s)",
+			ErrModelNotAllowed, modelName, engine, strings.Join(engineregistry.AllowedModels(engine), ", "))
+	}
 	if engine == "ollama" && !validModelArgument(modelName) {
 		return nil, ErrUnsafeModelArgument
 	}
@@ -194,7 +201,9 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 	switch engine {
 	case "ollama":
 		return h.pullOllama(ctx, job.ID, modelName)
-	case "vllm":
+	case "vllm", "granite-docling":
+		// granite-docling (citadel-cli#2298) serves through vLLM from the same
+		// shared HF hub cache, so it takes the vllm path for either model size.
 		return h.pullHuggingFace(ctx, job.ID, modelName, engine, job.Payload)
 	case "llamacpp":
 		// Routed separately from vllm (citadel #906 / #682 P1): llamacpp's
@@ -208,7 +217,7 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 		if _, selfProvisioned := selfProvisioningEngines[engine]; selfProvisioned {
 			return skipSelfProvisioned(ctx, job.ID, engine, modelName)
 		}
-		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, llamacpp and bonsai; "+
+		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, granite-docling, llamacpp and bonsai; "+
 			"engines whose compose owns its weights (%s) are a no-op", engine, strings.Join(sortedSelfProvisioningEngines(), ", "))
 	}
 }
@@ -822,8 +831,7 @@ func listFilesRelative(dir string) map[string]bool {
 // an honest degrade for a rare network hiccup, not a correctness gap this
 // handler can close for free.
 func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allowPatterns, ignorePatterns []string, dir string, beforeFiles map[string]bool, sizeBytes int64) {
-	store := cacheIndexFn()
-	if store == nil {
+	if cacheIndexFn() == nil {
 		return
 	}
 
@@ -831,6 +839,14 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 	reqCtx, cancel := context.WithTimeout(ctx.Context(), hfMetadataTimeout)
 	entries, treeErr := hfRepoTreeFn(reqCtx, modelName)
 	cancel()
+	// The bounded request above can outlive this handler's watchdog run. If the
+	// control-center worker reset the process-wide store while it was in flight,
+	// bail before either branch touches the filesystem: a later run may reopen
+	// the store, and this abandoned handler must not write through any snapshot
+	// it could still see.
+	if cacheIndexFn() == nil {
+		return
+	}
 	if treeErr == nil {
 		for _, e := range entries {
 			if e.Type != "file" || !patternsInclude(e.Path, allowPatterns, ignorePatterns) {
@@ -848,6 +864,13 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 				union[f] = true
 			}
 		}
+		// Bind the store only now, immediately before the lookup, so the
+		// fallback unions against whatever index is current after the walk
+		// above rather than a handle captured before it.
+		store := cacheIndexFn()
+		if store == nil {
+			return
+		}
 		if existing, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, modelName); ok {
 			for _, f := range existing.Files {
 				union[f] = true
@@ -859,6 +882,14 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 		sort.Strings(files)
 	}
 
+	// Bind the store again here, immediately before the write. Writing through
+	// a handle captured earlier would flush a stale snapshot over the store a
+	// later worker run opened -- so use whatever is current now, or skip the
+	// write if the index was dropped.
+	store := cacheIndexFn()
+	if store == nil {
+		return
+	}
 	if err := store.Upsert(cacheindex.Entry{
 		CacheDir:  services.LlamaCppCacheDirName,
 		Family:    services.CacheFamilyGGUFDir,

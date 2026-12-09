@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/mesh"
@@ -109,6 +110,10 @@ type meshChatSocketPlan struct {
 	Path    string
 	UIDs    []uint32
 	Port    int
+	// MaxInFlight and BodyReadTimeout are the socket's limits from the file
+	// (zero: the meshclient defaults).
+	MaxInFlight     int
+	BodyReadTimeout time.Duration
 	// Reason is why Enabled is false (or why the file was refused); empty when
 	// the socket is simply not configured.
 	Reason string
@@ -118,7 +123,10 @@ type meshChatSocketPlan struct {
 // read, and shared by the worker and `citadel doctor` so they cannot disagree.
 func planMeshChatSocket(cfgDir string, supported bool) meshChatSocketPlan {
 	cfg, err := config.LoadMeshChat(cfgDir)
-	plan := meshChatSocketPlan{Path: meshClientSocketPath(cfgDir, cfg), UIDs: cfg.ClientSocketUIDs, Port: meshGatewayPortFor(cfg)}
+	plan := meshChatSocketPlan{
+		Path: meshClientSocketPath(cfgDir, cfg), UIDs: cfg.ClientSocketUIDs, Port: meshGatewayPortFor(cfg),
+		MaxInFlight: cfg.MaxInFlight, BodyReadTimeout: time.Duration(cfg.BodyReadTimeoutSeconds) * time.Second,
+	}
 	switch {
 	case err != nil:
 		plan.Reason = err.Error()
@@ -126,6 +134,8 @@ func planMeshChatSocket(cfgDir string, supported bool) meshChatSocketPlan {
 		// Not configured: deny by default, nothing to report as a problem.
 	case !supported:
 		plan.Reason = "the client socket is only supported on Linux"
+	case meshclient.CheckSocketPath(plan.Path) != nil:
+		plan.Reason = meshclient.CheckSocketPath(plan.Path).Error()
 	default:
 		plan.Enabled = true
 	}
@@ -144,7 +154,10 @@ func startMeshChatClientSocket(ctx context.Context, cfgDir string, handler http.
 	}
 	done := make(chan error, 1)
 	go func() {
-		err := meshclient.Serve(ctx, meshclient.Config{Path: plan.Path, AllowedUIDs: plan.UIDs, Handler: handler, Logf: logf})
+		err := meshclient.Serve(ctx, meshclient.Config{
+			Path: plan.Path, AllowedUIDs: plan.UIDs, Handler: handler, Logf: logf,
+			MaxInFlight: plan.MaxInFlight, BodyReadTimeout: plan.BodyReadTimeout,
+		})
 		if err != nil {
 			logf("mesh chat client socket stopped: %v", err)
 		}
@@ -160,6 +173,9 @@ type meshChatHTTPPlan struct {
 	UIDs   []uint32
 	Target string
 	Model  string
+	// MaxInFlight and BodyReadTimeout are this lane's limits (zero: defaults).
+	MaxInFlight     int
+	BodyReadTimeout time.Duration
 }
 
 // planMeshChatHTTP reads the client_http lanes from cfgDir. A refused or invalid
@@ -180,7 +196,10 @@ func planMeshChatHTTP(cfgDir string, supported bool) ([]meshChatHTTPPlan, string
 	}
 	plans := make([]meshChatHTTPPlan, 0, len(cfg.ClientHTTP))
 	for _, e := range cfg.ClientHTTP {
-		plans = append(plans, meshChatHTTPPlan{Port: e.Port, UIDs: e.UIDs, Target: e.Target, Model: e.Model})
+		plans = append(plans, meshChatHTTPPlan{
+			Port: e.Port, UIDs: e.UIDs, Target: e.Target, Model: e.Model,
+			MaxInFlight: cfg.MaxInFlight, BodyReadTimeout: time.Duration(cfg.BodyReadTimeoutSeconds) * time.Second,
+		})
 	}
 	return plans, ""
 }
@@ -208,11 +227,14 @@ func startMeshChatClientHTTP(ctx context.Context, cfgDir string, handler http.Ha
 				Table:       table,
 				Handler:     meshclient.NewPinnedHandler(handler, p.Target, p.Model),
 				Logf:        logf,
+
+				MaxInFlight:     p.MaxInFlight,
+				BodyReadTimeout: p.BodyReadTimeout,
 			})
 			var held *meshclient.PortHeldError
 			switch {
 			case errors.As(err, &held):
-				logf("mesh chat client HTTP endpoint REFUSED on port %d: %v; `citadel doctor` shows the holder", p.Port, err)
+				logf("%s", held.RefusalLine(false))
 			case err != nil:
 				logf("mesh chat client HTTP endpoint on port %d stopped: %v", p.Port, err)
 			}

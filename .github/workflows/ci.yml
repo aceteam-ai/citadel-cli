@@ -14,7 +14,7 @@ on:
     # a stacked child the same gates as a PR against main, including the
     # windows-latest job below. Other bases (for example a release or
     # personal branch) still get no PR CI.
-    branches: [main, 'feat/**', 'fix/**', 'docs/**', 'chore/**']
+    branches: [main, 'feat/**', 'fix/**', 'docs/**', 'chore/**', 'codex-citadel/**']
 
 # Cancel superseded runs on the same branch/PR so a force-push or rapid pushes
 # don't leave stale jobs occupying the limited self-hosted ARC runner pool.
@@ -299,6 +299,11 @@ jobs:
 
       - name: Local co-browse service, owner lock, viewer and audit log
         run: go test ./internal/localcobrowse/... ./internal/localviewer/ ./internal/localaudit/ -count=1
+
+      - name: Local model engine manager and foreground runner
+        run: |
+          go test ./internal/localmodels/ -count=1
+          go test ./cmd/ -count=1 -run '^TestLocalModels'
 
       # Saved logins (aceteam#13503 S7): the profile store, its cross-process
       # LockFileEx lock and the #820 at-rest refusal.
@@ -676,3 +681,80 @@ jobs:
             echo 'Torch 2.8.0 is prohibited by GHSA-vgrw-7cvw-pwgx'
             exit 1
           fi
+
+  # This executable is an unsigned preview. The release installer binds it to
+  # the CLI in a later slice. Run on every main push so a version-only release
+  # draft still has a same-run app artifact for that future binding.
+  windows-desktop:
+    name: Windows desktop app
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Detect desktop changes on pull requests
+        if: github.event_name == 'pull_request'
+        id: changes
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        with:
+          filters: |
+            desktop:
+              - 'desktop/**'
+              - '.github/workflows/ci.yml'
+
+      - name: Set up Node
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.21.1'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Use pinned Rust toolchain
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+
+      - name: Install frontend packages
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build frontend
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop
+        run: npm run build
+
+      - name: Rust tests
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+
+      - name: Build app without an installer
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop
+        run: npm run tauri -- build --no-bundle --ci
+
+      - name: Confirm the standalone executable
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        shell: pwsh
+        run: |
+          $app = 'desktop/src-tauri/target/release/citadel-desktop.exe'
+          if (!(Test-Path $app -PathType Leaf)) { throw "Missing $app" }
+          if ((Get-Item $app).Length -eq 0) { throw 'Empty desktop executable' }
+          if (Test-Path 'desktop/src-tauri/target/release/bundle') { throw 'Unexpected Tauri installer bundle' }
+
+      - name: Upload unsigned desktop preview
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: citadel-desktop-windows-amd64
+          path: desktop/src-tauri/target/release/citadel-desktop.exe
+          if-no-files-found: error
+          retention-days: 7

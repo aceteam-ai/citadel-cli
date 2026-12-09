@@ -1,0 +1,5 @@
+other [100,78,406,102] "QUARTERLY RESULTS"
+text [100,158,710,182] "Figures are in thousands of units."
+table [102,216,924,474] "<ched>Region<ched>Q1<ched>Q2<ched>Q3<nl><fcel>North<fcel>120<fcel>135<fcel>142<nl><fcel>South<fcel>98<fcel>104<fcel>111<nl><fcel>East<fcel>76<fcel>81<fcel>79<nl><fcel>West<fcel>143<fcel>150<fcel>158<nl>"
+text [100,512,532,538] "Source: internal records"
+other [100,926,210,950] "Page 2"
