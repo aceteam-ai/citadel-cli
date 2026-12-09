@@ -815,6 +815,16 @@ The release script handles:
 
 **Why this matters:** The `citadel update` auto-updater downloads `checksums.txt` to verify binary integrity. If checksums are missing, nodes see `checksum fetch failed with status: 404 Not Found` and can't update.
 
+**Draft release order.** CI builds the unsigned draft; the maintainer then runs,
+in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
+(`scripts/sign-windows-draft.sh`), `scripts/release.sh --sign-draft`, then
+`--publish-draft`. The two platform stages may swap places, and neither is
+optional: `release_draft.sign_draft` validates a receipt from each
+(`apple_receipt_from`, `windows_receipt_from`) before it touches the
+manifest key, and there is no skip flag. `windows_sign.py` owns the Authenticode
+signing and verification; the pinned jsign release, required environment and
+failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
+
 **Signed releases (aceteam#12089).** `update.Client.DownloadAndVerify`, the one
 download path behind auto-update, `citadel update install` and AGENT_UPDATE,
 refuses a release unless `checksums.txt.sig` verifies against the compiled key
