@@ -1,0 +1,180 @@
+PE checksum   : 0023FA12
+
+
+Signature Index: 0  (Primary Signature)
+
+Message digest algorithm  : SHA256
+Current message digest    : D44B02886791841018D5101AC74C7613E046E72DBC17F97DDB077FB68984CEE9 
+Calculated message digest : D44B02886791841018D5101AC74C7613E046E72DBC17F97DDB077FB68984CEE9 
+
+Signer's certificate:
+	------------------
+	Signer #0:
+		Subject: /C=CA/ST=Ontario/L=Hamilton/O=AceTeam/CN=AceTeam
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified CS AOC CA 04
+		Serial : 33000EAD30CF6262C338E9EE440000000EAD30
+		Certificate expiration date:
+			notBefore : Dec  8 21:48:16 2026 GMT
+			notAfter : Dec 11 21:48:16 2026 GMT
+
+Message digest algorithm: SHA256
+
+Authenticated attributes:
+	Microsoft Individual Code Signing purpose
+	Message digest: 179ECEB45421EBE6CF8A897F1D58EBD2120CEC08006D012E55723750B46E30A1 
+
+Countersignatures:
+	Timestamp time: Dec  8 22:43:09 2026 GMT
+	Signing time: Dec  8 22:43:09 2026 GMT
+	Hash Algorithm: sha256
+	Issuer: /C=US/O=Microsoft Corporation/CN=Microsoft Public RSA Timestamping CA 2020
+	Serial: 330000005E2E116E1C769CEF0500000000005E
+
+CAfile: roots.pem
+TSA's certificates file: roots.pem
+
+Timestamp verified using:
+	------------------
+	Signer #2:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Serial : 5498D2D1D45B1995481379C811C08799
+		Certificate expiration date:
+			notBefore : Apr 16 18:36:16 2020 GMT
+			notAfter : Apr 16 18:44:40 2045 GMT
+
+	------------------
+	Signer #1:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft Public RSA Timestamping CA 2020
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Serial : 3300000005E5CF0FFF662EC987000000000005
+		Certificate expiration date:
+			notBefore : Nov 19 20:32:31 2020 GMT
+			notAfter : Nov 19 20:42:31 2035 GMT
+
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/OU=Microsoft America Operations/OU=nShield TSS ESN:7800-05E0-D947/CN=Microsoft Public RSA Time Stamping Authority
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Public RSA Timestamping CA 2020
+		Serial : 330000005E2E116E1C769CEF0500000000005E
+		Certificate expiration date:
+			notBefore : Sep 17 18:57:23 2026 GMT
+			notAfter : Sep 14 18:57:23 2027 GMT
+
+TSA's CRL distribution point: http://www.microsoft.com/pkiops/crl/Microsoft%20Public%20RSA%20Timestamping%20CA%202020.crl
+Connecting to http://www.microsoft.com/pkiops/crl/Microsoft%20Public%20RSA%20Timestamping%20CA%202020.crl
+
+Certificate Revocation List verified using:
+	------------------
+	Signer #2:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Serial : 5498D2D1D45B1995481379C811C08799
+		Certificate expiration date:
+			notBefore : Apr 16 18:36:16 2020 GMT
+			notAfter : Apr 16 18:44:40 2045 GMT
+
+	------------------
+	Signer #1:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft Public RSA Timestamping CA 2020
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Serial : 3300000005E5CF0FFF662EC987000000000005
+		Certificate expiration date:
+			notBefore : Nov 19 20:32:31 2020 GMT
+			notAfter : Nov 19 20:42:31 2035 GMT
+
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/OU=Microsoft America Operations/OU=nShield TSS ESN:7800-05E0-D947/CN=Microsoft Public RSA Time Stamping Authority
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Public RSA Timestamping CA 2020
+		Serial : 330000005E2E116E1C769CEF0500000000005E
+		Certificate expiration date:
+			notBefore : Sep 17 18:57:23 2026 GMT
+			notAfter : Sep 14 18:57:23 2027 GMT
+
+Timestamp Server Signature CRL verification: ok
+Timestamp serial number: 6AFCEC299E1E
+Timestamp Server Signature verification: ok
+Signature verification time: Dec  8 22:43:09 2026 GMT
+Signing certificate chain verified using:
+	------------------
+	Signer #3:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Serial : 5498D2D1D45B1995481379C811C08799
+		Certificate expiration date:
+			notBefore : Apr 16 18:36:16 2020 GMT
+			notAfter : Apr 16 18:44:40 2045 GMT
+
+	------------------
+	Signer #2:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified Code Signing PCA 2021
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Serial : 330000000787A334A37BA58E1C000000000007
+		Certificate expiration date:
+			notBefore : Apr  1 20:05:20 2021 GMT
+			notAfter : Apr  1 20:15:20 2036 GMT
+
+	------------------
+	Signer #1:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified CS AOC CA 04
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified Code Signing PCA 2021
+		Serial : 330000001631928D9202657B9A000000000016
+		Certificate expiration date:
+			notBefore : Mar 26 18:11:29 2026 GMT
+			notAfter : Mar 26 18:11:29 2031 GMT
+
+	------------------
+	Signer #0:
+		Subject: /C=CA/ST=Ontario/L=Hamilton/O=AceTeam/CN=AceTeam
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified CS AOC CA 04
+		Serial : 33000EAD30CF6262C338E9EE440000000EAD30
+		Certificate expiration date:
+			notBefore : Dec  8 21:48:16 2026 GMT
+			notAfter : Dec 11 21:48:16 2026 GMT
+
+CRL distribution point: http://www.microsoft.com/pkiops/crl/Microsoft%20ID%20Verified%20CS%20AOC%20CA%2004.crl
+Connecting to http://www.microsoft.com/pkiops/crl/Microsoft%20ID%20Verified%20CS%20AOC%20CA%2004.crl
+
+Certificate Revocation List verified using:
+	------------------
+	Signer #3:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Serial : 5498D2D1D45B1995481379C811C08799
+		Certificate expiration date:
+			notBefore : Apr 16 18:36:16 2020 GMT
+			notAfter : Apr 16 18:44:40 2045 GMT
+
+	------------------
+	Signer #2:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified Code Signing PCA 2021
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft Identity Verification Root Certificate Authority 2020
+		Serial : 330000000787A334A37BA58E1C000000000007
+		Certificate expiration date:
+			notBefore : Apr  1 20:05:20 2021 GMT
+			notAfter : Apr  1 20:15:20 2036 GMT
+
+	------------------
+	Signer #1:
+		Subject: /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified CS AOC CA 04
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified Code Signing PCA 2021
+		Serial : 330000001631928D9202657B9A000000000016
+		Certificate expiration date:
+			notBefore : Mar 26 18:11:29 2026 GMT
+			notAfter : Mar 26 18:11:29 2031 GMT
+
+	------------------
+	Signer #0:
+		Subject: /C=CA/ST=Ontario/L=Hamilton/O=AceTeam/CN=AceTeam
+		Issuer : /C=US/O=Microsoft Corporation/CN=Microsoft ID Verified CS AOC CA 04
+		Serial : 33000EAD30CF6262C338E9EE440000000EAD30
+		Certificate expiration date:
+			notBefore : Dec  8 21:48:16 2026 GMT
+			notAfter : Dec 11 21:48:16 2026 GMT
+
+Signature CRL verification: ok
+Signature verification: ok
+
+Number of verified signatures: 1
+Succeeded
