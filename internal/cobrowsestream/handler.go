@@ -681,26 +681,50 @@ func (s *Server) guardLocalhost(next http.HandlerFunc) http.HandlerFunc {
 // user's own browser (or a page inside the session) opening the stream. The
 // listeners share one mux, so the decision is per connection: a request whose
 // local address is loopback must carry no Origin and a Host of 127.0.0.1:<port>
-// or localhost:<port>. Any other local address (the mesh listener) is untouched.
-// A request with no recoverable local address fails closed (guard applies).
+// or localhost:<port>. A request on a mesh listener whose remote IP differs
+// from the local IP (a remote mesh peer; the mesh is the trust boundary) is
+// untouched. A mesh listener dialed by the node ITSELF (remote IP == local IP,
+// as a browser or a DNS-rebinding page on the node reaches it, citadel-cli#1872)
+// is treated like a loopback request. A request with no recoverable local
+// address -- missing, unparseable, or with a non-IP host -- fails closed (the
+// guard applies).
 func localhostRequestAllowed(r *http.Request) bool {
-	var port string
-	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
-		host, p, err := net.SplitHostPort(la.String())
+	var la net.Addr
+	if v, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		la = v
+	}
+	if la != nil {
+		host, _, err := net.SplitHostPort(la.String())
 		if err == nil {
-			ip := net.ParseIP(host)
-			if ip == nil || !ip.IsLoopback() {
-				return true // mesh/VPN listener: unchanged
+			if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !isSelfDial(r, ip) {
+				return true // remote mesh peer: unchanged
 			}
-			port = p
 		}
 	}
+	// The guard applies: loopback listener, mesh listener dialed by the node
+	// itself, or a local address we cannot parse.
 	if len(r.Header.Values("Origin")) > 0 {
 		return false
 	}
-	if port == "" {
-		return false
+	if la == nil {
+		return false // no local address: no port can be verified
+	}
+	_, port, err := net.SplitHostPort(la.String())
+	if err != nil {
+		return false // unparseable local address: fails closed
 	}
 	h := strings.ToLower(r.Host)
 	return h == "127.0.0.1:"+port || h == "localhost:"+port
+}
+
+// isSelfDial reports whether the request's remote IP equals ip -- the peer is
+// the node itself, not a remote mesh peer. An unparseable RemoteAddr is not a
+// self-dial (real requests always carry one).
+func isSelfDial(r *http.Request, ip net.IP) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	remote := net.ParseIP(host)
+	return remote != nil && remote.Equal(ip)
 }
