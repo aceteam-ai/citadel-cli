@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cdpdiscovery"
 )
@@ -106,7 +109,7 @@ func (s *cobrowseSession) pinRead(id string) (pin, CobrowseTarget, error) {
 			}
 			p.set.mu.Unlock()
 		}
-		return p, info, nil
+		return p, redactBrowserTarget(info), nil
 	}
 	port, err := s.requireDrivablePort()
 	if err != nil {
@@ -123,7 +126,7 @@ func (s *cobrowseSession) pinRead(id string) (pin, CobrowseTarget, error) {
 		return pin{}, CobrowseTarget{}, err
 	}
 	p := pin{port: port, id: tg.ID, ws: tg.WebSocketDebuggerURL, set: set, session: s, background: true}
-	return p, CobrowseTarget{ID: tg.ID, URL: tg.URL, Title: SanitizeCobrowseTitle(tg.Title)}, nil
+	return p, redactBrowserTarget(CobrowseTarget{ID: tg.ID, URL: tg.URL, Title: SanitizeCobrowseTitle(tg.Title)}), nil
 }
 
 func (t *targetSet) readTarget(ctx context.Context, port int, id string) (cdpdiscovery.Target, error) {
@@ -164,7 +167,17 @@ func (p pin) check() error {
 
 // screenshotPin retains the remote read path for an explicitly pinned page.
 func screenshotPin(p pin) (string, error) {
-	res, err := p.cdp("Page.captureScreenshot", map[string]any{"format": "png"})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := openCDPConn(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	if _, err := cobrowsemask.Install(conn.Call); err != nil {
+		return "", err
+	}
+	res, err := conn.Call("Page.captureScreenshot", map[string]any{"format": "png"})
 	if err != nil {
 		return "", err
 	}

@@ -106,6 +106,17 @@ func (b *userspaceBackend) WhoIs(ctx context.Context, remoteAddr string) (*apity
 	return lc.WhoIs(ctx, remoteAddr)
 }
 
+func (b *userspaceBackend) Redial(ctx context.Context) error {
+	lc, err := b.srv.LocalClient()
+	if err != nil {
+		return fmt.Errorf("local client: %w", err)
+	}
+	// Empty ipn.Options keeps the existing prefs and node key; Start simply
+	// re-dials the control client and asks for a fresh netmap. No credential
+	// is minted or applied.
+	return lc.Start(ctx, ipn.Options{})
+}
+
 func (b *userspaceBackend) Reauth(ctx context.Context, authKey string) error {
 	lc, err := b.srv.LocalClient()
 	if err != nil {

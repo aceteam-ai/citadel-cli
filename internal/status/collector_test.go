@@ -1,8 +1,11 @@
 package status
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
 func TestNewCollector(t *testing.T) {
@@ -308,5 +311,27 @@ func TestCollectorGPUReservations(t *testing.T) {
 	}
 	if st2.GPUReservations != nil {
 		t.Errorf("GPUReservations = %+v, want nil (omitted) when no provider set", st2.GPUReservations)
+	}
+}
+
+func TestComposeWorkspaceEnv(t *testing.T) {
+	home := t.TempDir()
+	cleanup, err := platform.OverrideHomeDirectoryForTesting(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	t.Setenv("CITADEL_WORKSPACE", "")
+	got := composeWorkspaceEnv()
+	want := "CITADEL_WORKSPACE=" + filepath.Join(home, "citadel-node", "workspace")
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("composeWorkspaceEnv() = %v, want [%s]", got, want)
+	}
+
+	t.Setenv("CITADEL_WORKSPACE", "/custom/workspace")
+	got = composeWorkspaceEnv()
+	if len(got) != 1 || got[0] != "CITADEL_WORKSPACE=/custom/workspace" {
+		t.Fatalf("composeWorkspaceEnv() with override = %v", got)
 	}
 }

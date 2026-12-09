@@ -1,45 +1,69 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Citadel setup</title>
-<link rel="stylesheet" href="/assets/app.css">
-</head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Citadel</title><link rel="stylesheet" href="/assets/setup.css"></head>
 <body>
-<header class="top">
-  <strong>Citadel</strong> <span class="muted">setup for local mode on this computer</span>
-</header>
-<main class="setup">
-  <p class="muted">Everything here stays on this computer. Citadel makes no network calls of its own and needs no account.</p>
-
-  <section class="card">
-    <h2>1. Is this computer ready?</h2>
-    <ul id="checks"></ul>
-    <button id="full-check">Run the full check</button>
-    <span class="muted">Starts a hidden browser for a few seconds to prove it works.</span>
-  </section>
-
-  <section class="card">
-    <h2>2. Connect your agent app</h2>
-    <p class="muted">Clicking Connect adds Citadel to that app's settings file, shown beside the button. Your other settings are kept, and a backup of the old file is saved next to it. That click is your permission.</p>
-    <ul id="apps"></ul>
-    <p id="connect-result" role="status"></p>
-    <h3>Another app?</h3>
-    <p class="muted">Apps Citadel does not know yet (Muse, for example, has no settings file Citadel can write to) can use this entry in their MCP settings. It starts Citadel's local tools only.</p>
-    <textarea id="generic" readonly rows="8" spellcheck="false" aria-label="Generic MCP entry"></textarea>
-    <button id="copy">Copy</button>
-  </section>
-
-  <section class="card">
-    <h2>3. Browser sessions</h2>
-    <p id="limit" class="muted"></p>
-    <ul id="sessions"></ul>
-    <p id="sessions-note" class="muted"></p>
-    <button id="open-viewer">Open the viewer</button>
-    <p id="viewer-result" class="muted"></p>
-  </section>
-</main>
-<script src="/assets/setup.js"></script>
-</body>
-</html>
+<svg class="icon-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2 21h20L12 3Z"/><path d="M12 9v5m0 3h.01"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></symbol>
+  <symbol id="i-off" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></symbol>
+  <symbol id="i-app" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18m0-18a15 15 0 0 0 0 18"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M6 19h13a4 4 0 0 0 0-8h-1a6 6 0 0 0-11-2 5 5 0 0 0-1 10Z"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5l-8-3Z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5V2Z"/><path d="M14 2v5h5"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3m6 0h6"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 8A9 9 0 0 0 5 6L3 8m0-5v5h5m-4 8a9 9 0 0 0 15 2l2-2m0 5v-5h-5"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M13 4h7v7m0-7-9 9M19 14v6H4V5h6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V4H4v13h4"/></symbol>
+</svg>
+<div class="page">
+  <header class="status-header">
+    <div class="brand"><svg class="icon"><use href="#i-shield"></use></svg><strong>Citadel</strong><span id="status-pill" class="pill">Local mode</span></div>
+    <div class="status-line" role="status"><h1 id="status-title">Loading</h1><p id="status-summary">Checking this PC's setup state.</p></div>
+    <button id="status-action" class="primary" hidden></button>
+  </header>
+  <main>
+    <div id="home-view">
+      <section id="attention" class="card attention" hidden><h2>Needs attention</h2><ul id="attention-list" class="rows"></ul></section>
+      <div class="first-cards">
+        <section class="card"><h2><svg class="icon"><use href="#i-app"></use></svg>Agent apps</h2><p class="muted">Connect an app so it can use Citadel's browser.</p><ul id="apps" class="rows"></ul><details id="other-apps"><summary id="other-apps-summary">More supported apps</summary><ul id="missing-apps" class="rows"></ul></details><p id="connect-result" role="status"></p></section>
+        <section class="card"><h2><svg class="icon"><use href="#i-globe"></use></svg>Browser sessions</h2><ul id="sessions" class="rows"></ul><p id="sessions-note" class="muted"></p><p id="limit" class="muted small"></p><button id="open-viewer">Open viewer</button><p id="viewer-result" role="status"></p></section>
+      </div>
+      <section class="card" id="enroll" hidden>
+        <h2><svg class="icon"><use href="#i-cloud"></use></svg>AceTeam <span class="pill">Optional</span></h2>
+        <p id="enroll-intro" class="muted">Let AceTeam agents use this PC's browser when you allow it. Local mode doesn't need this.</p>
+        <details><summary>What connecting does</summary><ul><li>Registers this PC to the AceTeam account you approve on its website.</li><li>AceTeam agents can browse public websites. Files and commands stay off unless you turn them on.</li><li>Your cookies and saved logins stay on this PC.</li><li>You can disconnect at any time.</li></ul></details>
+        <button id="enroll-start">Connect to AceTeam...</button><button id="enroll-cancel" hidden>Cancel</button><button id="enroll-how" hidden>Show how</button><p id="enroll-message" role="status"></p>
+        <div id="enroll-code" hidden><p>Enter this code on the AceTeam page: <strong id="enroll-user-code" class="user-code"></strong></p><p><a id="enroll-link" target="_blank" rel="noopener noreferrer">Open AceTeam page</a></p><details><summary>Use your phone instead</summary><img id="enroll-qr" alt="QR code of the AceTeam approval page" width="180" height="180" hidden></details></div>
+        <p id="enroll-done" hidden></p><p id="enroll-posture" hidden></p><p id="enroll-posture-failure" class="refused" hidden></p>
+        <p id="posture-retry-row" hidden><button id="posture-retry">Try again</button> <span id="posture-retry-message" role="status"></span></p>
+        <div id="worker" hidden><button id="worker-start" class="primary">Make available</button><ul id="worker-steps" class="rows"></ul><p id="worker-message" role="status"></p></div>
+        <div id="disconnect" hidden><button id="disconnect-start" class="quiet">Disconnect...</button><ul id="disconnect-steps" class="rows"></ul><p id="disconnect-message" role="status"></p></div>
+        <p class="coming-soon"><svg class="icon"><use href="#i-info"></use></svg>Make this PC a compute node <span class="pill">Coming soon</span></p>
+      </section>
+      <section class="card" id="node-perms" hidden>
+        <h2><svg class="icon"><use href="#i-shield"></use></svg>What AceTeam agents may do</h2>
+        <p class="permission-row">Browse public websites <span id="perm-browse-state" class="right">On</span></p><p class="muted">They can't reach your home network while the public-only setting is on.</p>
+        <p class="permission-row"><label><input type="checkbox" role="switch" id="perm-files"> Use files</label></p><p class="muted">Read, create and overwrite files in the Citadel workspace, and upload them to web pages.</p>
+        <details><summary>Which folders</summary><p>Default workspace: <code id="perm-workspace"></code></p><p id="perm-read-folders"></p></details>
+        <p class="permission-row"><label><input type="checkbox" role="switch" id="perm-shell"> Run commands</label></p><p class="muted">Commands can read, change or delete files. A node passcode is also required.</p>
+        <p class="permission-row">Terminal and screen <span id="perm-other-state" class="right">Off</span></p><p id="node-perms-message" role="status"></p>
+      </section>
+      <section class="card" id="setup-updates" hidden><h2><svg class="icon"><use href="#i-refresh"></use></svg>Updates</h2><p id="setup-updates-state" role="status"></p><button id="setup-updates-off" hidden>Turn off automatic updates</button><ul id="setup-updates-steps" class="rows"></ul><p id="setup-updates-message" role="status"></p></section>
+      <footer><p>Private by default: Citadel only connects to AceTeam when you ask it to. <button id="network-details" class="text-button">How Citadel uses the network</button></p></footer>
+    </div>
+    <div id="details-view" hidden><button id="details-back" class="quiet">Back</button><h2>Details</h2>
+      <section class="card"><h2>Checks</h2><ul id="checks" class="rows"></ul><button id="full-check">Run the full check</button> <button id="copy-report">Copy report</button><p class="muted small">Starts a hidden browser for a few seconds.</p></section>
+      <section class="card" id="network-section"><h2>Network</h2><p>In local mode Citadel makes no calls of its own: no account, update check or telemetry. The browser only reaches public websites through Citadel's local guard. Citadel contacts AceTeam when you press Connect. A connected PC's background worker talks to AceTeam while it runs.</p></section>
+      <section class="card"><h2>Permission details</h2><p id="node-perms-posture"></p></section>
+      <section class="card" id="advanced-enroll" hidden><h2>Advanced connection</h2><p>An administrator can connect this PC in a terminal:</p><code>citadel enroll</code> <button id="copy-enroll">Copy command</button></section>
+      <section class="card" id="advanced-passcode" hidden><h2>Command passcode</h2><p>Set a node passcode before allowing commands:</p><code>citadel passcode set</code> <button id="copy-passcode">Copy command</button></section>
+      <section class="card" id="linux-service" hidden><h2>Linux service</h2><p>On Linux, a service can keep Citadel available:</p><code>citadel service install</code> <button id="copy-service">Copy command</button></section>
+      <section class="card"><h2>Using another app?</h2><p>Paste this into its MCP settings. It starts Citadel's local tools only.</p><textarea id="generic" readonly rows="8" spellcheck="false" aria-label="Generic MCP entry"></textarea><button id="copy">Copy</button></section>
+    </div>
+  </main>
+</div>
+<dialog id="setup-dialog" aria-labelledby="dialog-title"><h2 id="dialog-title"></h2><p id="dialog-body"></p><details id="dialog-file" hidden><summary>Show settings file</summary><code id="dialog-path"></code><button id="dialog-copy" type="button">Copy path</button></details><div class="dialog-actions"><button id="dialog-cancel" type="button">Cancel</button><button id="dialog-confirm" type="button" class="primary">Continue</button></div></dialog>
+<script src="/assets/setup.js"></script><script src="/assets/permissions.js"></script>
+</body></html>

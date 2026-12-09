@@ -234,14 +234,22 @@ func TestForceRecreateBridgeStackPullFailureIsFatal(t *testing.T) {
 // (compose derives orphans from the loaded file's services), so the env var is
 // what silences it -- and --remove-orphans must never be the answer.
 func TestBridgeComposeEnvIgnoresOrphans(t *testing.T) {
-	found := false
+	workspace := t.TempDir()
+	t.Setenv("CITADEL_WORKSPACE", workspace)
+	foundOrphans, foundWorkspace := false, false
 	for _, kv := range bridgeComposeEnv() {
-		if kv == "COMPOSE_IGNORE_ORPHANS=true" {
-			found = true
+		switch kv {
+		case "COMPOSE_IGNORE_ORPHANS=true":
+			foundOrphans = true
+		case "CITADEL_WORKSPACE=" + workspace:
+			foundWorkspace = true
 		}
 	}
-	if !found {
+	if !foundOrphans {
 		t.Error("bridgeComposeEnv() must set COMPOSE_IGNORE_ORPHANS=true")
+	}
+	if !foundWorkspace {
+		t.Error("bridgeComposeEnv() must export the resolved CITADEL_WORKSPACE")
 	}
 }
 

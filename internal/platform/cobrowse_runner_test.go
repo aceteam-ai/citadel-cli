@@ -27,6 +27,8 @@ func TestBuildChromeArgs_LinuxArgsUnchanged(t *testing.T) {
 		"--user-data-dir=/p",
 		"--no-first-run",
 		"--no-default-browser-check",
+		"--allow-browser-signin=false",
+		"--disable-sync",
 		"--start-maximized",
 		"--disable-blink-features=AutomationControlled",
 		"--lang=en-US",
@@ -305,6 +307,9 @@ func TestBuildChromeArgs_ProxyAndQuiet(t *testing.T) {
 		"--proxy-server=http://127.0.0.1:4000",
 		"--proxy-bypass-list=<-loopback>",
 		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--disable-extensions",
+		"--disable-quic",
 		"--disable-background-networking",
 		"--disable-component-update",
 	} {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cacheindex"
 	"github.com/aceteam-ai/citadel-cli/internal/capabilities"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
@@ -26,6 +28,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
 	"github.com/aceteam-ai/citadel-cli/internal/instance"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/laneop"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
@@ -205,6 +208,29 @@ func controlCenterAPIPublisherConfig(client *redisapi.Client, nodeID, headscaleN
 	}
 }
 
+// Keep a live, adoptable external engine visible without advertising a new
+// managed CUDA launch. An isolated node never observes the shared endpoint.
+func controlCenterAvailableServicesForHost(goos string, gpuCount func() int, serving func(context.Context, string, int) ([]string, bool)) []string {
+	count := -1
+	if goos == "linux" && gpuCount != nil {
+		count = gpuCount()
+	}
+	var observed []string
+	if goos == "linux" && count == 0 && composeProjectOverride() == "" && serving != nil {
+		if port, ok := status.AdoptableExternalEnginePort("vllm"); ok {
+			if _, live := serving(context.Background(), "vllm", port); live {
+				observed = append(observed, "vllm")
+			}
+		}
+	}
+	return services.AvailableServicesForHost(goos, func() int { return count }, observed...)
+}
+
+func externalEngineServingForChoices(_ context.Context, name string, _ int) ([]string, bool) {
+	_, live := adoptExternalEngineForStart(name)
+	return nil, live
+}
+
 // runControlCenter launches the unified control center TUI
 func runControlCenter() {
 	if !tui.IsTTY() {
@@ -242,15 +268,17 @@ func runControlCenter() {
 	startDemoServer()
 
 	cfg := controlcenter.Config{
-		Version:            Version,
-		AuthServiceURL:     authServiceURL,
-		NexusURL:           nexusURL,
-		RefreshFn:          gatherControlCenterData,
-		StartServiceFn:     ccStartService,
-		StopServiceFn:      ccStopService,
-		RestartServiceFn:   ccRestartService,
-		AddServiceFn:       ccAddService,
-		GetServicesFn:      services.GetAvailableServices,
+		Version:          Version,
+		AuthServiceURL:   authServiceURL,
+		NexusURL:         nexusURL,
+		RefreshFn:        gatherControlCenterData,
+		StartServiceFn:   ccStartService,
+		StopServiceFn:    ccStopService,
+		RestartServiceFn: ccRestartService,
+		AddServiceFn:     ccAddService,
+		GetServicesFn: func() []string {
+			return controlCenterAvailableServicesForHost(runtime.GOOS, platform.NvidiaGPUCountForCompose, externalEngineServingForChoices)
+		},
 		GetConfiguredFn:    ccGetConfiguredServices,
 		GetServiceDetailFn: ccGetServiceDetail,
 		GetServiceLogsFn:   ccGetServiceLogs,
@@ -273,6 +301,9 @@ func runControlCenter() {
 			},
 			Save: func(p *config.Permissions) error {
 				return saveNodePermissions(p)
+			},
+			SaveToggle: func(name string, enabled bool) error {
+				return toggleNodePermission(nodePermissionsDir(), name, enabled)
 			},
 		},
 		OnConnect:       ccOnNetworkConnect,
@@ -696,6 +727,7 @@ func startTerminalServer(orgID string, activityFn func(level, msg string)) error
 	termCfg.OrgID = orgID
 	termCfg.AuthServiceURL = authServiceURL
 	termCfg.Port = ccTerminalPort
+	termCfg.PermissionSource = loadNodePermissionsStrict
 
 	// Per-node passcode gate (aceteam#6524), same as the `citadel work` terminal
 	// server: even after a valid token or same-owner mesh identity, a connection
@@ -1609,8 +1641,30 @@ func extractUptime(status string) string {
 	return ""
 }
 
+// Admission and explicit adoption intent share the existing start guards.
+func admitControlCenterServiceStart(configDir, name string, gpuCount func() int, adopt func(string) (string, bool)) (bool, error) {
+	adopted := false
+	err := withLocalServiceStartGuard(configDir, name, func() error {
+		var err error
+		adopted, err = serviceStartAdmissionForHost(name, gpuCount, adopt)
+		if err != nil || !adopted {
+			return err
+		}
+		return clearAdoptedServiceStoppedMarker(configDir, name)
+	})
+	return adopted, err
+}
+
 // ccStartService starts a service by name
 func ccStartService(name string) error {
+	return ccStartServiceForHost(name, platform.NvidiaGPUCountForCompose)
+}
+
+func ccStartServiceForHost(name string, gpuCount func() int) error {
+	return ccStartServiceForHostWithAdoption(name, gpuCount, adoptExternalEngineForStart)
+}
+
+func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt func(string) (string, bool)) error {
 	manifest, configDir, err := findAndReadManifest()
 	if err != nil {
 		return err
@@ -1618,6 +1672,12 @@ func ccStartService(name string) error {
 
 	for _, service := range manifest.Services {
 		if service.Name == name {
+			// Existing manifest entries need the same host checks as CLI starts.
+			// Refuse unsupported CUDA engines and reconcile CPU-capable compose
+			// before runtime effects or clearing the durable stopped marker.
+			if adopted, err := admitControlCenterServiceStart(configDir, name, gpuCount, adopt); adopted || err != nil {
+				return err
+			}
 			// Preflight (citadel #767): this is the literal repro from the
 			// issue (TUI "Starting ollama..." -> "Failed to start ollama:
 			// exec: \"docker\": executable file not found in $PATH") --
@@ -1645,6 +1705,10 @@ func ccStartService(name string) error {
 			// just found it), so a failure here is unexpected but must not block
 			// the start.
 			return withLocalServiceStartGuard(configDir, name, func() error {
+				// Keep compose publication under the existing pointer/reservation locks.
+				if err := reconcileHostComposeForStart(name, filepath.Join(configDir, service.ComposeFile), gpuCount); err != nil {
+					return err
+				}
 				_ = setServiceDesiredStatus(configDir, name, "")
 				// Transitional (#528): drop any container still under the legacy
 				// "citadel-<name>" project so the no-`-p` up below does not conflict
@@ -1671,6 +1735,14 @@ func ccStartService(name string) error {
 				// v2.57.0 (#426). composeEnvForService additionally supplies the
 				// #1023 CITADEL_<SVC>_BIND entry so a `bind: all` engine started
 				// from the TUI is not silently reverted to loopback.
+				// aceteam-ai/citadel-cli#2067: refuse the up itself when the workspace
+				// cannot be resolved; the compose run must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot start %s: %w", name, err)
+				}
 				ccCmd := composeCommandFor(rt, composeArgs...)
 				ccCmd.Env = composeEnvForService(name)
 				return ccCmd.Run()
@@ -1718,6 +1790,14 @@ func ccStopService(name string) error {
 
 // ccRestartService restarts a service by name
 func ccRestartService(name string) error {
+	return ccRestartServiceForHost(name, platform.NvidiaGPUCountForCompose)
+}
+
+func ccRestartServiceForHost(name string, gpuCount func() int) error {
+	return ccRestartServiceForHostWithAdoption(name, gpuCount, adoptExternalEngineForStart)
+}
+
+func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt func(string) (string, bool)) error {
 	manifest, configDir, err := findAndReadManifest()
 	if err != nil {
 		return err
@@ -1725,6 +1805,12 @@ func ccRestartService(name string) error {
 
 	for _, service := range manifest.Services {
 		if service.Name == name {
+			// Existing manifest entries need the same host checks as CLI starts.
+			// Refuse unsupported CUDA engines and reconcile CPU-capable compose
+			// before runtime effects or clearing the durable stopped marker.
+			if adopted, err := admitControlCenterServiceStart(configDir, name, gpuCount, adopt); adopted || err != nil {
+				return err
+			}
 			// Preflight (citadel #767): same warn-and-proceed rationale as
 			// ccStartService above.
 			rt := catalog.SelectContainerRuntime()
@@ -1736,6 +1822,10 @@ func ccRestartService(name string) error {
 			// A restart expresses "keep this running": clear any durable stopped
 			// marker so the service also starts on the next boot. Best-effort.
 			return withLocalServiceStartGuard(configDir, name, func() error {
+				// Keep compose publication under the existing pointer/reservation locks.
+				if err := reconcileHostComposeForStart(name, filepath.Join(configDir, service.ComposeFile), gpuCount); err != nil {
+					return err
+				}
 				_ = setServiceDesiredStatus(configDir, name, "")
 				// Transitional (#528): a container still under the legacy
 				// "citadel-<name>" project is invisible to a no-`-p` `compose restart`
@@ -1752,6 +1842,14 @@ func ccRestartService(name string) error {
 				// being silently reverted to loopback.
 				if w := serviceBindExposureWarning(service, configDir); w != "" {
 					clilog.Writef("warning", "%s", w)
+				}
+				// aceteam-ai/citadel-cli#2067: refuse the force-recreate up itself when
+				// the workspace cannot be resolved; it must not fall back to a
+				// compose ${CITADEL_WORKSPACE:-...} home default. The durable-marker
+				// clear above already happened (it must run even when the compose
+				// call fails transiently).
+				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot restart %s: %w", name, err)
 				}
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")
 				cmd := composeCommandFor(rt, restartArgs...)
@@ -2147,6 +2245,23 @@ func acquireControlCenterWorkerLock(stateDir string, logf func(string, ...any)) 
 	return nil, false, 0, fmt.Errorf("cannot acquire worker ownership: %w", err)
 }
 
+// controlCenterJobRecordFn records a completed job into the control-center
+// worker's usage store, stamping the serving node id runWork publishes. A nil
+// store leaves records unrecorded; a failed insert is reported but never
+// interrupts job consumption. This replaces the old callback that discarded
+// every record (citadel-cli#1645).
+func controlCenterJobRecordFn(store *usage.Store, nodeName string, warn func(string)) func(usage.UsageRecord) {
+	return func(record usage.UsageRecord) {
+		if store == nil {
+			return
+		}
+		record.NodeID = nodeName
+		if err := store.Insert(record); err != nil && warn != nil {
+			warn(fmt.Sprintf("usage insert error: %v", err))
+		}
+	}
+}
+
 // runTUIWorker runs the worker for the TUI (simplified version of runWork)
 func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error {
 	activity := func(level, msg string) {
@@ -2239,6 +2354,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// Determine job source mode
 	var source worker.JobSource
 	var streamFactory func(job *worker.Job) worker.StreamWriter
+	var queueReporter *apiWorkerQueueReporter
 
 	// inferenceQueueReconciler mirrors cmd/work.go's #612/#824 wiring
 	// (citadel-cli #823): watches for a serving-engine transition and
@@ -2323,16 +2439,25 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		if err := apiSource.Connect(ctx); err != nil {
 			return fmt.Errorf("failed to connect to Redis API: %w", err)
 		}
+		queueReporter = &apiWorkerQueueReporter{
+			source: apiSource, dir: network.GetNodeConfigDir(), pid: os.Getpid(),
+			onError: func(err error) { activity("warning", fmt.Sprintf("worker queue snapshot unavailable: %v", err)) },
+		}
+		queueReporter.Refresh()
 
-		if len(ccMissingQueues) > 0 {
+		if desired := desiredWorkerInferenceQueues(ccNodeCaps, ccQueueResult.WorkQueue); !workerHeld && role != config.WorkerRoleControl && len(desired) > 0 {
 			inferenceQueueReconciler = worker.NewInferenceQueueReconciler(
-				ccMissingQueues,
+				desired,
 				nodeIsServingModels,
 				func(_ context.Context, queue string) error {
-					apiSource.AddQueue(queue) // APISource creates its consumer group lazily; no error to surface
+					queueReporter.AddQueue(queue) // APISource creates its consumer group lazily
 					return nil
 				},
 			)
+			inferenceQueueReconciler.SetSubscribed(ccServing && len(ccMissingQueues) == 0)
+			inferenceQueueReconciler.RemoveQueue = func(_ context.Context, queue string) error {
+				return queueReporter.RemoveQueue(queue)
+			}
 		}
 
 		// Enable WebSocket for real-time pub/sub. Same defect and same fix as
@@ -2368,6 +2493,16 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		nodeName, _ = os.Hostname()
 	}
 
+	// Publish this worker's serving identity on every stream event, exactly as
+	// runWork does. The platform verifier records the serving node id from these
+	// events (and the heartbeat/usage records below); receipts sign the same
+	// value (citadel-cli#1638/#1641/#1645). Without this a control-center-only
+	// node's jobs reach the verifier with no serving node id and cannot verify.
+	if apiSource, ok := source.(*worker.APISource); ok && apiSource.Client() != nil {
+		apiSource.Client().SetNodeMeta(nodeName, nodeName)
+		activity("info", fmt.Sprintf("node meta set: node_id=%s, node_name=%s", nodeName, nodeName))
+	}
+
 	// Subscribe to this node's per-node shell stream so node-targeted MCP jobs
 	// (terminal_exec, code_*, file reads, node attachments) reach ONLY this node
 	// instead of being claimed by a greedy peer on the shared shell stream
@@ -2401,8 +2536,8 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		}
 		if perNodeOrgID != "" {
 			perNodeQueue := nodeQueueName(perNodeOrgID, headscaleNodeID)
-			if apiSrc, ok := source.(*worker.APISource); ok {
-				apiSrc.AddQueue(perNodeQueue)
+			if queueReporter != nil {
+				queueReporter.AddQueue(perNodeQueue)
 			}
 			activity("info", fmt.Sprintf("Per-node shell stream: %s", perNodeQueue))
 		} else {
@@ -2426,6 +2561,10 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		ConfigDir:           "",
 		Services:            nil,
 		PermissionsProvider: loadNodePermissions,
+		CobrowseJobRecovery: func() bool {
+			runner := ccNodeRunner.Load()
+			return runner != nil && runner.CobrowseJobRecoveryAvailable()
+		},
 		JobTypes: func() []string {
 			runner := ccNodeRunner.Load()
 			if runner == nil {
@@ -2619,6 +2758,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		WorkspaceDir:   wsDir,
 		ConfigDir:      ccConfigDir,
 		PermissionsDir: nodePermissionsDir(),
+		BindTickets:    &laneop.BindTickets{},
 		IndexesDir:     jobs.IndexesDirFor(network.GetNodeConfigDir()),
 		// The control-center worker is also a dispatched-work path, so it signs
 		// FILE_INDEX/embedding receipts fail-closed too (aceteam#10876 C7), via the
@@ -2650,14 +2790,57 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// on the control-center-only heartbeat is a documented follow-up, not
 	// silently regressed by this change.
 	//
-	// Same gap for the cache index (citadel #682 P2a): this path never calls
-	// jobs.InitCacheIndexStore, unlike runWork (cmd/work.go). A
-	// MODEL_CACHE_PULL/MODEL_CACHE_EVICT/SERVICE_START dispatched through the
-	// control-center's own consume loop therefore gets a nil cache index
-	// store and skips the write safely (jobs.CacheIndexStore()'s nil
-	// contract) -- consistent with, not worse than, the other TUI-collector
-	// gaps noted above, and not a P2a requirement.
+	// Cache index (citadel #682 P2a, aceteam-ai/citadel-cli#2229): the
+	// control-center worker records MODEL_CACHE_PULL results and resolves
+	// repo-id SERVICE_STARTs through the same store `citadel work` opens, so a
+	// catalog llamacpp deploy resolves the same file here as there. The store
+	// is opened per worker run, after the worker lock above and before the node
+	// job handlers are built. That lock is the same worklock `citadel work`
+	// takes, so the two processes never hold writable stores on the file at
+	// once; the monitor-only branch returned above, so it never opens it.
+	jobs.InitCacheIndexStore(filepath.Join(network.GetNodeConfigDir(), cacheindex.FileName),
+		func(format string, args ...any) { activity("info", fmt.Sprintf(format, args...)) })
+	// Drop the store in the auto-updater's afterCancel hook, which
+	// runWorkerWithAutoUpdater runs BEFORE it releases the worker lock (that
+	// release is deferred first, and the hook fires in the later deferred
+	// closure). A plain deferred reset in this function would instead run only
+	// after runWorkerWithAutoUpdater returned -- i.e. after the lock was already
+	// released -- letting another worker open and write the file while this
+	// process still held a stale in-memory snapshot.
+	//
+	// The source-order test cannot catch that mistake; the lifecycle test
+	// pins that afterCancel runs while the lock is still held.
 	handlers, _ := buildNodeJobHandlers(nodeJobOpts)
+	startNodeLaneBindSocket(ctx, nodeJobOpts)
+
+	// Record and publish usage for jobs this worker runs. runWork does the same
+	// (cmd/work.go); the control center used to discard every UsageRecord, so a
+	// control-center-only node sent no serving node id or signed receipt bodies
+	// to the verifier (citadel-cli#1645). Best-effort: a missing node dir or
+	// store must never stop job consumption.
+	var ccUsageStore *usage.Store
+	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
+		activity("warning", fmt.Sprintf("usage tracking disabled (no node dir): %v", err))
+	} else if store, err := usage.OpenStore(filepath.Join(nodeDir, "usage.db")); err != nil {
+		activity("warning", fmt.Sprintf("usage tracking disabled: %v", err))
+	} else {
+		ccUsageStore = store
+		defer ccUsageStore.Close()
+		if apiSource, ok := source.(*worker.APISource); ok && apiSource != nil {
+			if publishFn := createUsagePublishFn(true, apiSource, "", ""); publishFn != nil {
+				syncer := usage.NewSyncer(usage.SyncerConfig{
+					Store:     ccUsageStore,
+					PublishFn: publishFn,
+					LogFn:     func(level, msg string) { activity(level, msg) },
+				})
+				go func() {
+					if err := syncer.Start(ctx); err != nil && err != context.Canceled {
+						activity("warning", fmt.Sprintf("usage syncer error: %v", err))
+					}
+				}()
+			}
+		}
+	}
 
 	// Create runner with TUI callbacks
 	runner := worker.NewRunner(source, handlers, worker.RunnerConfig{
@@ -2667,11 +2850,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		AgentVersion: Version,
 		Verbose:      false,
 		ActivityFn:   activity, // Route logs through TUI
-		JobRecordFn: func(record usage.UsageRecord) {
-			// Job recording callback - could be extended to pass to TUI
-			// For now, the activity log covers job status
-			_ = record
-		},
+		JobRecordFn: controlCenterJobRecordFn(ccUsageStore, nodeName, func(msg string) {
+			activity("warning", msg)
+		}),
 		// RUNNER-signed dispatched work (LLM_INFERENCE, citadel-cli#1287) signs with
 		// the same convergent identity the handler-signed path uses above.
 		WorkReceiptSigner: ccWorkReceiptSigner,
@@ -2686,6 +2867,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// on the live runner, shared with runWork. This closes the "no handler" hazard for
 	// a control-center-only node.
 	registerPrivilegedNodeJobHandlers(runner, nodeJobOpts)
+	go runLocalFlowCleanupReconciler(ctx, liveLocalFlowDeps(), time.Minute, func(err error) {
+		activity("error", fmt.Sprintf("local Flow container cleanup pending: %v", err))
+	})
 	startStatusPublisherAfterRunner(&ccNodeRunner, runner, startHeartbeatPublisher)
 	activity("success", "Worker started, listening for jobs...")
 
@@ -2697,6 +2881,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 			refresh: func() {
 				ccAutoUpdateReport.Store(buildAutoUpdateSnapshot(autoUpdatePolicyInputs{}, "periodic", update.InspectSelfUpdateCapability()))
 			},
+			// Runs before runWorkerWithAutoUpdater releases ccWorkerLock; see
+			// the cache-index comment above buildNodeJobHandlers.
+			afterCancel: jobs.ResetCacheIndexStore,
 		})
 }
 

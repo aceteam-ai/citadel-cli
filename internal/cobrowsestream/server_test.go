@@ -81,8 +81,13 @@ func (s *fakeSession) counts() (attached, detached int) {
 
 func newHarness(t *testing.T, sess Session, f *fakeChrome) *httptest.Server {
 	t.Helper()
+	return newHarnessCfg(t, Config{}, sess, f)
+}
+
+func newHarnessCfg(t *testing.T, cfg Config, sess Session, f *fakeChrome) *httptest.Server {
+	t.Helper()
 	withFakeCDP(t, f) // registers the cdpTargetURL restore cleanup FIRST
-	srv := NewServer(Config{}, sess)
+	srv := NewServer(cfg, sess)
 	srv.SetSilent()
 	mux := http.NewServeMux()
 	mux.HandleFunc(StreamPath, srv.handleStream)
@@ -460,6 +465,9 @@ func TestViewerNativeSelectUsesPageInsteadOfPopupClicks(t *testing.T) {
 	f := newFakeChrome()
 	probes := 0
 	f.evaluateValue = func(expr string) any {
+		if strings.Contains(expr, "__citadelCaptureMaskInstalled") {
+			return nil
+		}
 		if strings.Contains(expr, `"probe" === "probe"`) {
 			probes++
 			if probes == 2 {

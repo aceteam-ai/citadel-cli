@@ -57,8 +57,10 @@ func resolveProfileSelection(flagValue string, flagSet bool, envValue string) (s
 		return "", nil
 	case hpc.Profile:
 		return hpc.Profile, nil
+	case "storage":
+		return "storage", nil
 	default:
-		return "", fmt.Errorf("unknown profile %q (supported: %s)", value, hpc.Profile)
+		return "", fmt.Errorf("unknown profile %q (supported: %s, storage)", value, hpc.Profile)
 	}
 }
 
@@ -157,6 +159,13 @@ func hpcEarlyRefusal(root *cobra.Command, args []string, getenv func(string) str
 	if err != nil {
 		return err
 	}
+	if profile == "storage" {
+		target, _, ferr := root.Find(args)
+		if ferr != nil || target == nil || (target.CommandPath() != "citadel work" && target.CommandPath() != "citadel version") {
+			return errors.New("storage profile permits only citadel work and citadel version")
+		}
+		return nil
+	}
 	if profile != hpc.Profile {
 		return nil
 	}
@@ -188,7 +197,28 @@ func applyRunProfile(cmd *cobra.Command, args []string) (bool, error) {
 		profile = hpc.Profile
 	}
 	if profile == "" {
+		if f := cmd.Root().PersistentFlags().Lookup("storage-state-dir"); f != nil && f.Changed {
+			return false, errors.New("--storage-state-dir requires --profile storage")
+		}
 		return false, nil
+	}
+	if profile == "storage" {
+		if f := cmd.Root().PersistentFlags().Lookup("hpc-state-root"); f != nil && f.Changed {
+			return false, errors.New("--hpc-state-root is unavailable in the storage profile")
+		}
+		if cmd.CommandPath() != "citadel work" && cmd.CommandPath() != "citadel version" {
+			return false, errors.New("storage profile permits only citadel work and citadel version")
+		}
+		if cmd.CommandPath() == "citadel version" {
+			return true, nil
+		}
+		if err := installStorageProfile(storageStateDirFlag); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if f := cmd.Root().PersistentFlags().Lookup("storage-state-dir"); f != nil && f.Changed {
+		return false, errors.New("--storage-state-dir requires --profile storage")
 	}
 	layout, err := resolveHPCActivation(cmd.CommandPath(), runtime.GOOS, os.Geteuid(), hpcStateRootFlag, os.Getenv)
 	if err != nil {
@@ -212,6 +242,6 @@ func applyRunProfile(cmd *cobra.Command, args []string) (bool, error) {
 }
 
 func init() {
-	rootCmd.PersistentFlags().StringVar(&profileFlag, "profile", "", "Run profile: hpc for a job-scoped batch allocation (or set "+envProfile+")")
+	rootCmd.PersistentFlags().StringVar(&profileFlag, "profile", "", "Run profile: hpc or storage (or set "+envProfile+")")
 	rootCmd.PersistentFlags().StringVar(&hpcStateRootFlag, "hpc-state-root", "", "Directory the hpc profile creates its job root in (default $"+hpc.EnvStateRoot+", then $TMPDIR)")
 }

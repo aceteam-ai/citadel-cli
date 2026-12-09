@@ -548,6 +548,10 @@ func (s *APISource) Nack(ctx context.Context, job *Job, err error) error {
 		job.delivery().stop()
 		return nil
 	}
+	var unserved *InferenceUnservedError
+	if errors.As(err, &unserved) {
+		return s.client.SetJobStatus(ctx, job.ID, "retry", map[string]any{"reason": "engine_not_serving"})
+	}
 	s.client.SetJobStatus(ctx, job.ID, "failed", jobprivacy.FailureData(job.Type, job.Payload, err, nil))
 	// Don't ACK - let it retry
 	return nil
@@ -668,6 +672,11 @@ func (s *APISource) RateLimitWindow() (since time.Time, retryAfter time.Duration
 	return s.client.RateLimitWindow()
 }
 
+// ConsumerGroup returns the consumer group the source consumes as.
+func (s *APISource) ConsumerGroup() string {
+	return s.config.ConsumerGroup
+}
+
 // QueueNames returns the list of queues being consumed.
 func (s *APISource) QueueNames() []string {
 	return s.snapshotQueues()
@@ -701,6 +710,26 @@ func (s *APISource) AddQueue(queue string) {
 	s.log("info", "   - Added queue: %s", queue)
 }
 
+// RemoveQueue stops future polls on a shared queue without touching an
+// in-flight delivery. The consumer group remains for another serving node to
+// reclaim pending work.
+func (s *APISource) RemoveQueue(queue string) error {
+	if s.config.PinnedQueue != "" && queue == s.config.PinnedQueue {
+		return fmt.Errorf("cannot remove pinned control queue")
+	}
+	s.mu.Lock()
+	for i, q := range s.queueNames {
+		if q == queue {
+			s.queueNames = append(s.queueNames[:i], s.queueNames[i+1:]...)
+			s.mu.Unlock()
+			s.log("info", "   - Left queue: %s", queue)
+			return nil
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
+
 // IsJobCancelled checks whether a job has been cancelled by the producer.
 func (s *APISource) IsJobCancelled(ctx context.Context, jobID string) bool {
 	cancelled, err := s.client.IsJobCancelled(ctx, jobID)
@@ -728,8 +757,11 @@ func (s *APISource) adoptDelivery(ctx context.Context, apiJob *redisapi.Job, que
 	// coordinator-owned and bypass StreamWriter. A meeting join must never be
 	// redelivered (#1505: no automatic rejoin), but v1 lapses and Nacks on
 	// shutdown and carries no delivery count the rejoin guard can read. None
-	// may silently use v1.
-	if claim == nil || job.Type == JobTypeWorkerControl || job.Type == JobTypeHuddleJoin || job.Type == JobTypeMeetingJoin {
+	// may silently use v1. SESSION_TRANSCRIPT_READ is excluded because v1
+	// commits the terminal result to the proxy before it is published, which
+	// would store the conversation page server-side; that job's answer must
+	// only ever travel as the ephemeral terminal event.
+	if claim == nil || job.Type == JobTypeWorkerControl || job.Type == JobTypeHuddleJoin || job.Type == JobTypeMeetingJoin || job.Type == JobTypeSessionTranscriptRead {
 		return nil, redisapi.ErrDurableDelivery
 	}
 	// Install source ownership BEFORE starting the loop, so Close cannot miss it.

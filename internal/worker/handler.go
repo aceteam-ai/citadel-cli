@@ -49,6 +49,12 @@ type StreamWriter interface {
 	WriteProgress(event map[string]any) error
 }
 
+// StreamMetadataWriter publishes validated speech provenance before audio.
+// It is separate from progress because progress is mirrored to a polled hash.
+type StreamMetadataWriter interface {
+	WriteMetadata(data map[string]any) error
+}
+
 // NoOpStreamWriter is a StreamWriter that does nothing.
 // Used when streaming is not supported or needed.
 type NoOpStreamWriter struct{}

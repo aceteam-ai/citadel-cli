@@ -20,6 +20,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
+	engineregistry "github.com/aceteam-ai/citadel-cli/internal/engine"
 	"github.com/aceteam-ai/citadel-cli/internal/externalengine"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
@@ -37,6 +38,11 @@ type serviceManifest struct {
 	// preempted to make room for another deploy (citadel-cli#577). Mirrors
 	// cmd/manifest.go CitadelManifest.PinnedServices.
 	PinnedServices []string `yaml:"pinned_services,omitempty"`
+	// ModelStore / ModelStoreAllowForeignOwner mirror cmd/manifest.go
+	// CitadelManifest (aceteam-ai/citadel-cli#2203): the operator-configured
+	// model store root per engine, read by modelStoreConfigFromManifestFile.
+	ModelStore                  map[string]string `yaml:"model_store,omitempty"`
+	ModelStoreAllowForeignOwner []string          `yaml:"model_store_allow_foreign_owner,omitempty"`
 }
 
 // pinnedSet returns the pinned_services allowlist as a set for O(1) lookup,
@@ -93,6 +99,12 @@ type manifestService struct {
 	// 0 (auto = cores minus headroom). Modeled here for the same #528/#850
 	// field-drop reason as Bind/OllamaMaxLoadedModels above.
 	Threads *int `yaml:"threads,omitempty"`
+	// ExtraArgs mirrors cmd/manifest.go Service.ExtraArgs (aceteam-ai/citadel-cli#2200):
+	// validated llama-server flags for llamacpp/bonsai, injected as
+	// CITADEL_<SVC>_EXTRA_ARGS at `docker compose up` via
+	// services.ExtraArgsComposeEnv. Modeled here for the same #528/#850
+	// field-drop reason as Bind/Threads above.
+	ExtraArgs []string `yaml:"extra_args,omitempty"`
 }
 
 // ServiceHandler manages start/stop/status of services declared in the node's
@@ -104,6 +116,10 @@ type ServiceHandler struct {
 	// gpuCount overrides host GPU detection for compose materialization tests.
 	// Production uses platform.NvidiaGPUCountForCompose when this is nil.
 	gpuCount func() int
+	// Nil uses the real native serving/launch operations. Tests inject both
+	// boundaries so a refused native start cannot touch host state.
+	nativeServiceServingFn func(string) bool
+	nativeServiceStartFn   func(string, string) (*services.NativeProcess, error)
 	// WorkspaceDir is the absolute node workspace root. It is exported to
 	// docker compose as CITADEL_WORKSPACE so compose files that bind-mount the
 	// workspace (e.g. the transcribe sidecar) resolve to an absolute path even
@@ -391,6 +407,7 @@ func (h *ServiceHandler) serviceStatus(ctx context.Context, svc manifestService)
 // which always fits (fail-safe on an absent signal).
 func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model string, requiredVRAMBytes, requiredRAMBytes uint64, trustRemoteCode trustRemoteCodeIntent) ([]byte, error) {
 	kind := h.resolveKind(svc)
+
 	var err error
 	// appliedModel is the model this start serves via compose env interpolation;
 	// empty when no model was requested or the engine takes none.
@@ -411,6 +428,9 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// pulled (idempotent, fast when cached) so the deploy contract holds even
 		// when the preceding MODEL_CACHE_PULL failed or was missed (#543). Other
 		// native engines have no pull mechanism; their model param stays ignored.
+		if len(svc.ExtraArgs) > 0 {
+			ctx.Log("warn", "     - extra_args is set but %s runs natively (no compose command to render into); pin `type: docker` to apply them", svc.Name)
+		}
 		pullModel := ""
 		if model != "" {
 			if svc.Name == "ollama" {
@@ -422,10 +442,21 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// Serving, not merely process-present (#649). A SERVICE_START against a
 		// dead-but-process-matching engine must actually start it; short-circuiting
 		// here was how a deploy reported success onto a node serving nothing.
-		alreadyRunning := services.IsNativeServiceServing(svc.Name)
+		nativeServing := h.nativeServiceServingFn
+		if nativeServing == nil {
+			nativeServing = services.IsNativeServiceServing
+		}
+		nativeStart := h.nativeServiceStartFn
+		if nativeStart == nil {
+			nativeStart = services.StartNativeService
+		}
+		alreadyRunning := nativeServing(svc.Name)
 		if !alreadyRunning {
+			if reason := h.cudaStartRefusal(svc.Name); reason != "" {
+				return nil, fmt.Errorf("cannot start %s", reason)
+			}
 			logDir := filepath.Join(h.ConfigDir, "logs")
-			_, err = services.StartNativeService(svc.Name, logDir)
+			_, err = nativeStart(svc.Name, logDir)
 		}
 		if err == nil && pullModel != "" {
 			// Hard error on pull failure (job FAILURE), deliberately unlike the
@@ -462,6 +493,12 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 			err = fmt.Errorf("docker compose up failed: %s", kaErr)
 			break
 		}
+		// aceteam-ai/citadel-cli#2200: a refused llama-server extra_args flag
+		// fails the start naming the flag, before any engine-side effect.
+		if _, eaErr := embeddedservices.ValidateExtraArgs(svc.Name, svc.ExtraArgs); eaErr != nil {
+			err = fmt.Errorf("docker compose up failed: %s", eaErr)
+			break
+		}
 		if svc.Name == "vllm" {
 			external, loadErr := externalengine.LoadPersisted(h.ConfigDir)
 			if loadErr != nil {
@@ -485,11 +522,27 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if out, adopted := h.maybeAdoptExternalEngine(ctx, svc, model, kind); adopted {
 			return out, nil
 		}
+		// GPU absence forbids launching a managed CUDA engine, not adopting a
+		// compatible engine already serving outside Citadel's ownership.
+		if reason := h.cudaStartRefusal(svc.Name); reason != "" {
+			return nil, fmt.Errorf("cannot start %s", reason)
+		}
 		if err := h.prepareEmbeddedComposeForStart(svc); err != nil {
 			return nil, err
 		}
 		modelChanged := false
 		if model != "" {
+			// llamacpp/bonsai: turn the reference into the exact file under the
+			// engine's model store (shard 00001 of a sharded set) BEFORE it is
+			// persisted, so what is recorded is what the container loads.
+			resolved, rErr := resolveServiceModelFile(svc.Name, model)
+			if rErr != nil {
+				return nil, fmt.Errorf("cannot select model %q for %s: %w", model, svc.Name, rErr)
+			}
+			if resolved != model {
+				ctx.Log("info", "     - Resolved model %q to %s for %s", model, resolved, svc.Name)
+			}
+			model = resolved
 			envVar, changed, mErr := h.persistServiceModel(ctx, svc, model)
 			if mErr != nil {
 				return nil, fmt.Errorf("failed to persist model for %s: %w", svc.Name, mErr)
@@ -535,6 +588,19 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if composeContent, readErr := os.ReadFile(composePath); readErr == nil {
 			if warning := bindExposureWarning(svc.Name, svc.Bind, string(composeContent)); warning != "" {
 				ctx.Log("warn", "     - %s", warning)
+			}
+		}
+		if len(svc.ExtraArgs) > 0 {
+			if eaErr := h.requireComposeConsumesExtraArgs(svc.Name, composePath); eaErr != nil {
+				return nil, eaErr
+			}
+		}
+		// aceteam-ai/citadel-cli#2203: a configured model_store needs a compose
+		// file that mounts it, else the engine would serve the default directory
+		// while MODEL_CACHE_PULL fills the configured one.
+		if _, hasStore := h.configuredModelStore(svc.Name); hasStore {
+			if msErr := h.requireComposeConsumesModelStore(svc.Name, composePath); msErr != nil {
+				return nil, msErr
 			}
 		}
 		// Resolve the container runtime once for this docker-branch start and drive
@@ -663,13 +729,19 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 			// ollama_max_loaded_models:) so the compose substitution/passthrough
 			// resolve. An invalid value fails the start loudly rather than
 			// silently falling through to the compose/engine default.
-			if env, bindErr := h.composeEnvForEngineStart(svc.Name, svc.Bind, svc.OllamaMaxLoadedModels, svc.OllamaKeepAlive, svc.Threads); bindErr != nil {
+			if env, bindErr := h.composeEnvForEngineStart(svc.Name, svc.Bind, svc.OllamaMaxLoadedModels, svc.OllamaKeepAlive, svc.Threads, svc.ExtraArgs); bindErr != nil {
 				err = fmt.Errorf("docker compose up failed: %s", bindErr)
 			} else {
 				cmd.Env = env
 				out, cmdErr := cmd.CombinedOutput()
 				if cmdErr != nil {
-					err = fmt.Errorf("docker compose up failed: %s", strings.TrimSpace(string(out)))
+					// citadel-cli#1782: when the publish collided on a host port, name
+					// the container holding it and whether citadel manages it.
+					var published []catalog.PortSpec
+					if composeText, readErr := os.ReadFile(composePath); readErr == nil {
+						published = catalog.ComposePublishedSpecs(string(composeText))
+					}
+					err = serviceStartComposeFailure(rt.EngineBin, string(out), h.ConfigDir, published...)
 				} else {
 					// citadel-cli#1560: best-effort async preload; never blocks or fails the start.
 					startOllamaPreload(svc.Name, svc.OllamaKeepAlive, svc.OllamaPreload, func(f string, a ...any) { ctx.Log("info", "     - "+f, a...) })
@@ -941,7 +1013,7 @@ func resolveRequiredVRAMBytes(svcName string, payload map[string]string) uint64 
 	if !resourceIsolationEnabled() {
 		return 0
 	}
-	mb := status.EngineVRAMEstimateMB(svcName)
+	mb := status.EngineModelVRAMEstimateMB(svcName, payload["model"])
 	if mb <= 0 {
 		return 0
 	}
@@ -979,6 +1051,11 @@ func resourceIsolationEnabled() bool {
 		return false
 	}
 }
+
+// ResourceIsolationEnabled is resourceIsolationEnabled for callers outside the
+// package that must refuse to run where a start could durably evict services
+// (the document-parse benchmark).
+func ResourceIsolationEnabled() bool { return resourceIsolationEnabled() }
 
 // parseRequiredRAMBytes reads the optional RAM budget a SERVICE_START job
 // declares, in bytes. Deliberately mirrors parseRequiredVRAMBytes's shape and
@@ -1362,10 +1439,99 @@ func buildPreemptCandidates(st *status.NodeStatus, exclude string, pinned map[st
 // variable that selects its served model (#530). Engines absent from this map
 // take no serve-time model parameter: ollama loads models on demand at request
 // time (nothing to configure at serve time), and llamacpp/sglang are driven by
-// a whole command line (LLAMACPP_COMMAND / SGLANG_COMMAND) rather than a bare
-// model id — wiring a model into those is deliberately out of scope here.
+// a whole command line (SGLANG_COMMAND) rather than a bare model id.
+//
+// llamacpp and bonsai (aceteam-ai/citadel-cli#2201) take a GGUF file path
+// relative to their model store, so a SERVICE_START model for them goes through
+// resolveServiceModelFile first and what is persisted is the resolved file.
+// status.EngineModelEnvVars lists the same variables for the hotswap resolver
+// (TestServiceModelEnvVarAgreesWithHotswap pins the agreement).
 var serviceModelEnvVar = map[string]string{
-	"vllm": "VLLM_MODEL",
+	"vllm":     "VLLM_MODEL",
+	"llamacpp": "LLAMACPP_MODEL",
+	"bonsai":   "BONSAI_MODEL",
+	// citadel-cli#2298: how the 500M size is selected on a node.
+	"granite-docling": "GRANITE_DOCLING_MODEL",
+}
+
+// ggufStoreDir returns the host directory the engine's compose file mounts at
+// /models (the same directory MODEL_CACHE_PULL writes into): the resolved model
+// store (aceteam-ai/citadel-cli#2203). A refused configured store is an error,
+// never a silent scan of the default directory.
+func ggufStoreDir(engineName string) (string, error) {
+	store, err := modelStoreFor(engineName)
+	if err != nil {
+		return "", err
+	}
+	return store.Root, nil
+}
+
+// ggufRepoFiles returns the lookup resolveServiceModelFile hands to
+// services.ResolveGGUFModel so a repo id resolves to the files its pull
+// recorded. The bonsai catalog repo id is built in: MODEL_CACHE_PULL fetches the
+// one default GGUF for it, so it maps to that file with or without a cache index
+// (the platform's catalog deploy sends the repo id as the model). Any other
+// repo id needs the cache index, which the worker entry points (`citadel work`
+// and the control-center worker) open; without one the lookup finds nothing and
+// the reference is tried as a store name instead.
+func ggufRepoFiles(engineName string) func(string) []string {
+	store := cacheIndexFn()
+	var snap *cacheindex.Index
+	if store != nil {
+		snap = store.Snapshot()
+	}
+	// A configured Hugging Face hub layout holds a repo's files in its snapshot,
+	// not at the store top level, so a repo id resolves through the hub lookup
+	// (refs/main, else the only snapshot) before the index or the built-in name.
+	var hub func(string) []string
+	if ms, err := modelStoreFor(engineName); err == nil && ms.Custom && ms.Layout != embeddedservices.StoreLayoutGGUFDir {
+		hub = func(name string) []string {
+			files, err := ms.SnapshotFiles(name, "")
+			if err != nil {
+				return nil
+			}
+			var ggufs []string
+			for _, f := range files {
+				if strings.HasSuffix(strings.ToLower(f), ".gguf") {
+					ggufs = append(ggufs, f)
+				}
+			}
+			return ggufs
+		}
+	}
+	return func(name string) []string {
+		if hub != nil {
+			if files := hub(name); len(files) > 0 {
+				return files
+			}
+		}
+		if engineName == "bonsai" && name == bonsaiRepo {
+			return []string{bonsaiGGUFFile}
+		}
+		if snap == nil {
+			return nil
+		}
+		e, ok := snap.LookupForEngine(engineName, name)
+		if !ok {
+			return nil
+		}
+		return e.Files
+	}
+}
+
+// resolveServiceModelFile maps a SERVICE_START model reference to the value to
+// persist. Engines that do not select a GGUF file keep the reference unchanged.
+// For llamacpp/bonsai, services.ResolveGGUFModel owns the rules (exact relative
+// path, repo/quantization name, shard 00001, ambiguity and escape refusals).
+func resolveServiceModelFile(engineName, model string) (string, error) {
+	if !embeddedservices.IsGGUFModelEngine(engineName) {
+		return model, nil
+	}
+	dir, err := ggufStoreDir(engineName)
+	if err != nil {
+		return "", err
+	}
+	return embeddedservices.ResolveGGUFModel(dir, model, ggufRepoFiles(engineName))
 }
 
 // modelIDPattern is the conservative allowlist for model identifiers persisted
@@ -1390,11 +1556,15 @@ var modelIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]*$`)
 func (h *ServiceHandler) persistServiceModel(ctx JobContext, svc manifestService, model string) (string, bool, error) {
 	envVar, ok := serviceModelEnvVar[svc.Name]
 	if !ok {
-		ctx.Log("info", "     - Service %s has no serve-time model parameter; model %q not applied (ollama loads on demand; llamacpp/sglang use command-line env)", svc.Name, model)
+		ctx.Log("info", "     - Service %s has no serve-time model parameter; model %q not applied (ollama loads on demand; sglang uses command-line env)", svc.Name, model)
 		return "", false, nil
 	}
 	if !modelIDPattern.MatchString(model) {
 		return "", false, fmt.Errorf("invalid model identifier %q", model)
+	}
+	if !engineregistry.ModelAllowed(svc.Name, model) {
+		return "", false, fmt.Errorf("%w: %q is not a model %s serves (allowed: %s)",
+			ErrModelNotAllowed, model, svc.Name, strings.Join(engineregistry.AllowedModels(svc.Name), ", "))
 	}
 	composePath, err := h.resolveComposePath(svc)
 	if err != nil {
@@ -1630,6 +1800,15 @@ func (h *ServiceHandler) prepareEmbeddedComposeForStart(svc manifestService) err
 	return h.ensureEmbeddedComposeFile(svc.Name)
 }
 
+// logComposeSwitch records a host-template switch in the shared dated log and
+// always echoes it to stderr, the stream the systemd worker unit captures in
+// the journal. The file log alone is not journal-visible (aceteam-ai/citadel-cli#1545).
+func logComposeSwitch(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	clilog.Write("info", msg)
+	fmt.Fprintln(os.Stderr, msg)
+}
+
 // ensureEmbeddedComposeFile writes the embedded compose file for name into
 // ConfigDir/services/<name>.yml, reconciling the CPU/GPU flavor of known Linux
 // Ollama/llama.cpp files even when they already exist. Mirrors
@@ -1667,7 +1846,7 @@ func (h *ServiceHandler) ensureEmbeddedComposeFile(name string) error {
 	destPath := filepath.Join(servicesDir, name+".yml")
 	override := strings.TrimSpace(os.Getenv("CITADEL_NODE_DIR"))
 	if runtime.GOOS == "linux" && !selection.PreserveExisting {
-		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, name, content, override, func(format string, args ...any) { clilog.Writef("info", format, args...) }); err != nil {
+		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, name, content, override, logComposeSwitch); err != nil {
 			return fmt.Errorf("reconcile host compose for %q: %w", name, err)
 		}
 	}
@@ -2270,9 +2449,10 @@ func firstPublishedHostEndpoint(portsJSON []byte) string {
 
 // composeEnv returns the environment for docker compose invocations. It starts
 // from the worker's own environment and guarantees CITADEL_WORKSPACE is set to
-// the absolute workspace path. Compose files that bind-mount the workspace use
-// ${CITADEL_WORKSPACE:?...}; without this, a worker started via --workspace (or
-// the default path) has no CITADEL_WORKSPACE in its env and compose would fail.
+// the absolute workspace path. Compose files that bind-mount the workspace
+// (transcribe's ${CITADEL_WORKSPACE:?...} guard, meeting's `:-` default) need
+// it; without this, a worker started via --workspace (or the default path) has
+// no CITADEL_WORKSPACE in its env.
 func (h *ServiceHandler) composeEnv() []string {
 	env := os.Environ()
 	if h.WorkspaceDir != "" {
@@ -2303,14 +2483,25 @@ func (h *ServiceHandler) composeEnv() []string {
 //     to the operator's chosen interface;
 //   - the aceteam-ai/citadel-cli#1209 OLLAMA_MAX_LOADED_MODELS entry (from the
 //     manifest ollama_max_loaded_models: value) so the ollama compose key-only
-//     `environment:` entry passes the residency policy through.
+//     `environment:` entry passes the residency policy through;
+//   - the aceteam-ai/citadel-cli#2200 CITADEL_<SVC>_EXTRA_ARGS entry (from the
+//     manifest extra_args: list) for llamacpp/bonsai.
 //
 // A non-hatch service / empty bind leaves its existing behavior unchanged. For
 // ollama, a nil policy becomes an explicit empty entry so shell/.env fallback
 // cannot become policy while Ollama retains automatic concurrency. An invalid
 // bind or negative policy value is a hard error the caller surfaces as a start
 // failure. The policy entry is the final, sole copy of its key.
-func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, ollamaMaxLoaded *int, ollamaKeepAlive *string, threads *int) ([]string, error) {
+//
+// An unresolved workspace (WorkspaceDir empty, aceteam-ai/citadel-cli#2067) is
+// likewise a hard error: this env drives `docker compose up`, and injecting no
+// CITADEL_WORKSPACE would let a workspace-binding compose file (the meeting
+// stack's ${CITADEL_WORKSPACE:-...} default) bind the home default of whoever
+// runs compose instead of failing loudly.
+func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, ollamaMaxLoaded *int, ollamaKeepAlive *string, threads *int, extraArgs []string) ([]string, error) {
+	if h.WorkspaceDir == "" {
+		return nil, fmt.Errorf("node workspace unresolved; refusing compose up for %s -- a workspace bind would silently fall back to the compose file's default (#2067)", serviceName)
+	}
 	entry, inject, err := embeddedservices.BindEnv(serviceName, bind)
 	if err != nil {
 		return nil, err
@@ -2329,7 +2520,18 @@ func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, olla
 	}
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in.
 	// nil for every non-tei service, so this is a no-op elsewhere.
-	return append(env, teiComposeEnvEntries(serviceName, threads)...), nil
+	env = append(env, teiComposeEnvEntries(serviceName, threads)...)
+	// aceteam-ai/citadel-cli#2203: the manifest's model_store for
+	// llamacpp/bonsai (explicit empty entries otherwise). A refused store fails
+	// the start rather than mounting a directory the operator did not mean.
+	env, err = modelStoreComposeEnvFromManifest(env, filepath.Join(h.ConfigDir, "citadel.yaml"), serviceName)
+	if err != nil {
+		return nil, err
+	}
+	// aceteam-ai/citadel-cli#2200: validated llama-server extra_args for
+	// llamacpp/bonsai; an explicit empty entry otherwise so an ambient value
+	// can never reach the engine. A refused flag is a hard error.
+	return embeddedservices.ExtraArgsComposeEnv(env, serviceName, extraArgs)
 }
 
 // bindExposureWarning returns a warning line when an embedded engine will be
@@ -2370,4 +2572,12 @@ func boolToStatus(running bool) string {
 		return "running"
 	}
 	return "stopped"
+}
+
+func (h *ServiceHandler) cudaStartRefusal(name string) string {
+	probe := h.gpuCount
+	if probe == nil {
+		probe = platform.NvidiaGPUCountForCompose
+	}
+	return embeddedservices.CUDAStartRefusal(name, runtime.GOOS, probe)
 }

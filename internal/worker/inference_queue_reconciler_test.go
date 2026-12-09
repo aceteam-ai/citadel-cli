@@ -71,6 +71,39 @@ func TestInferenceQueueReconciler_TransitionSubscribes(t *testing.T) {
 	}
 }
 
+func TestInferenceQueueReconciler_LeavesOnStopAndRejoinsOnRestart(t *testing.T) {
+	const gpu = "jobs:v1:gpu-general"
+	var serving atomic.Bool
+	serving.Store(true)
+	var mu sync.Mutex
+	var joined []string
+	r := NewInferenceQueueReconciler([]string{gpu}, func(context.Context) bool { return serving.Load() },
+		func(_ context.Context, q string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			joined = append(joined, "+"+q)
+			return nil
+		})
+	r.RemoveQueue = func(_ context.Context, q string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		joined = append(joined, "-"+q)
+		return nil
+	}
+	r.SetSubscribed(true)
+	r.Reconcile(context.Background())
+	serving.Store(false)
+	r.Reconcile(context.Background())
+	r.Reconcile(context.Background())
+	serving.Store(true)
+	r.Reconcile(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	if len(joined) != 2 || joined[0] != "-"+gpu || joined[1] != "+"+gpu {
+		t.Fatalf("queue transitions = %v", joined)
+	}
+}
+
 // TestInferenceQueueReconciler_IdempotentAfterSubscribe asserts no repeated
 // AddQueue calls (and no probing) once subscribed -- steady-state should be a
 // true no-op, not a growing sweep.

@@ -50,6 +50,9 @@ const (
 	// a shorter absolute cap and an idle timeout.
 	IdentityGrantDuration = time.Hour
 	IdentityIdleTimeout   = 15 * time.Minute
+	// DefaultDenyCooldown is how long a human's deny on a domain binds every
+	// session, so a new session cannot immediately re-prompt for the same site.
+	DefaultDenyCooldown = 10 * time.Minute
 	// MaxWait caps one local_cobrowse_wait call so it stays inside common
 	// harness tool timeouts.
 	MaxWait = 50 * time.Second
@@ -180,6 +183,9 @@ type Config struct {
 	MaxGrantDuration      time.Duration
 	IdentityGrantDuration time.Duration
 	IdentityIdleTimeout   time.Duration
+	// DenyCooldown is how long a deny on one registrable domain binds every
+	// session for this owner, so a new session cannot re-prompt right away.
+	DenyCooldown time.Duration
 	// URLPolicy decides which URLs may be opened. Nil uses NewURLPolicy with the
 	// system resolver and ViewerPorts.
 	URLPolicy URLPolicy
@@ -248,6 +254,11 @@ type session struct {
 	lastCommit string
 	// result is the last commit's outcome, shown on the card and in status.
 	result *CommitResult
+	// driverMu serializes a driver handover: the check that the user is not
+	// driving and the resume itself, against the user taking control. Without
+	// it a resume can take the browser back from the user, whose handover
+	// lands between the two. Lock order: driverMu, then Service.mu.
+	driverMu sync.Mutex
 	// wmu serializes every write in the session, from the checks through the
 	// probe, budgets, audit, dispatch and settle, and the human's approve
 	// (which runs the approved action). Lock order: wmu, then Service.mu.
@@ -287,6 +298,9 @@ type Service struct {
 	// change, waking local_cobrowse_wait callers.
 	changed chan struct{}
 	agent   string
+	// denies records a human's deny per registrable domain for every session
+	// of this owner, until the cooldown expires. A viewer re-ask clears it.
+	denies map[string]time.Time
 }
 
 // New returns a Service.
@@ -321,6 +335,9 @@ func New(cfg Config) *Service {
 	if cfg.IdentityIdleTimeout <= 0 {
 		cfg.IdentityIdleTimeout = IdentityIdleTimeout
 	}
+	if cfg.DenyCooldown <= 0 {
+		cfg.DenyCooldown = DefaultDenyCooldown
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -330,7 +347,7 @@ func New(cfg Config) *Service {
 	if cfg.NewSessionID == nil {
 		cfg.NewSessionID = platform.NewCobrowseSessionID
 	}
-	return &Service{cfg: cfg, sessions: map[string]*session{}, changed: make(chan struct{})}
+	return &Service{cfg: cfg, sessions: map[string]*session{}, changed: make(chan struct{}), denies: map[string]time.Time{}}
 }
 
 // SetAgent records the connected MCP client's name (from initialize) for the
@@ -514,17 +531,27 @@ func (s *Service) start(ctx context.Context, startURL, goal, profile string) (St
 	s.mu.Unlock()
 	s.stopReaped(reaped)
 
+	// The start URL is a page load, so it obeys the same hourly budget as a
+	// navigate: a start/stop loop must not load pages without limit. The slot
+	// is reserved before the browser launches so two starts cannot both pass
+	// the check at the cap (#1583, #2370).
+	releaseNav := func() {}
+	if startURL != "about:blank" {
+		var err error
+		releaseNav, err = s.reservePageLoad()
+		if err != nil {
+			return StartResult{}, err
+		}
+	}
 	st, err := s.cfg.Browser.StartSession(startURL)
 	if err != nil {
+		releaseNav()
 		return StartResult{}, err
 	}
 	now := s.cfg.Now()
 	s.mu.Lock()
 	ss := &session{id: st.ID, goal: goal, startedAt: now, lastActive: now,
 		grants: map[string]*grantState{}, deniedFP: map[string]bool{}}
-	if startURL != "about:blank" {
-		s.navs = append(s.navs, now)
-	}
 	s.sessions[st.ID] = ss
 	s.notifyLocked()
 	s.mu.Unlock()
@@ -653,11 +680,37 @@ func (s *Service) humanDriving(id string) bool {
 	return ok && st.Driver == platform.DriverHuman
 }
 
-// grantEvalLocked returns a domain grant's state and effective expiry. On an
-// identity-bearing domain the absolute cap and the idle timeout apply (D4); the
-// check is made at use time, so a domain that becomes identity-bearing after an
-// approval shortens that approval too. Caller holds s.mu.
+// grantEvalLocked returns a domain grant's state and effective expiry. A deny
+// the human made on this domain binds every session of the owner for the
+// cooldown, so a new session cannot re-prompt at once. On an identity-bearing
+// domain the absolute cap and the idle timeout apply (D4); the check is made at
+// use time, so a domain that becomes identity-bearing after an approval
+// shortens that approval too. Caller holds s.mu.
 func (s *Service) grantEvalLocked(ss *session, domain string, now time.Time) (string, time.Time) {
+	state, exp := evalSessionGrantLocked(s, ss, domain, now)
+	if state == "not_requested" {
+		if until, ok := s.ownerDenyLocked(domain, now); ok {
+			return "denied", until
+		}
+	}
+	return state, exp
+}
+
+// ownerDenyLocked returns when the owner-wide deny on domain ends, pruning an
+// expired one. Caller holds s.mu.
+func (s *Service) ownerDenyLocked(domain string, now time.Time) (time.Time, bool) {
+	until, ok := s.denies[domain]
+	if !ok {
+		return time.Time{}, false
+	}
+	if !now.Before(until) {
+		delete(s.denies, domain)
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+func evalSessionGrantLocked(s *Service, ss *session, domain string, now time.Time) (string, time.Time) {
 	g := ss.grants[domain]
 	switch {
 	case g == nil || (g.expires.IsZero() && !g.denied && !g.revoked):
@@ -799,6 +852,33 @@ func (s *Service) spendBudget(navigation bool) (refund func(), err error) {
 					s.navs = append(s.navs[:i], s.navs[i+1:]...)
 					break
 				}
+			}
+		}
+	}, nil
+}
+
+// reservePageLoad takes one page-load slot from the owner-wide hourly budget
+// under the lock, before an action is dispatched. It returns a release that
+// gives the slot back when the action did not load a page. A click classified
+// as a fill can still navigate through page script, and sessions share the
+// budget, so the check and the count are one step made before dispatch rather
+// than after the load (#2370).
+func (s *Service) reservePageLoad() (release func(), err error) {
+	now := s.cfg.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.navs = pruneBefore(s.navs, now.Add(-time.Hour))
+	if len(s.navs) >= s.cfg.NavigationsPerHour {
+		return nil, fmt.Errorf("%w: at most %d page loads per hour", ErrRateLimited, s.cfg.NavigationsPerHour)
+	}
+	s.navs = append(s.navs, now)
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for i := len(s.navs) - 1; i >= 0; i-- {
+			if s.navs[i].Equal(now) {
+				s.navs = append(s.navs[:i], s.navs[i+1:]...)
+				return
 			}
 		}
 	}, nil
@@ -962,14 +1042,27 @@ func (s *Service) enforceLanding(ctx context.Context, id string, ss *session, re
 	return nil
 }
 
-// finishAfter settles a dispatched write, counts a page load toward the budget
-// and checks where the browser landed.
+// finishAfter settles a dispatched write that did not reserve a page-load slot
+// before dispatch (a human-approved action) and counts a page load toward the
+// budget and checks where the browser landed.
 func (s *Service) finishAfter(ctx context.Context, id string, ss *session, before string, navigation bool, beforeDoc ...string) (ActionResult, error) {
 	res := s.settle(ctx, id, before, beforeDoc...)
 	if res.Navigated || navigation {
 		s.mu.Lock()
 		s.navs = append(pruneBefore(s.navs, s.cfg.Now().Add(-time.Hour)), s.cfg.Now())
 		s.mu.Unlock()
+	}
+	return res, s.enforceLanding(ctx, id, ss, res)
+}
+
+// finishReserved settles a dispatched write that reserved a page-load slot
+// before dispatch. The reservation stays when a page loaded (or the action was
+// classified as a navigation) and is given back when it did not, so a fill that
+// stayed on the page costs no page load (#2370).
+func (s *Service) finishReserved(ctx context.Context, id string, ss *session, before string, navigation bool, release func(), beforeDoc ...string) (ActionResult, error) {
+	res := s.settle(ctx, id, before, beforeDoc...)
+	if !navigation && !res.Navigated {
+		release()
 	}
 	return res, s.enforceLanding(ctx, id, ss, res)
 }
@@ -1196,12 +1289,21 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 		}
 		fp0, class0 = fingerprint(a, t), dec.Class
 	}
+	// Any input can load a page through page script, even when the target is
+	// classified as a fill, so a page-load slot is reserved under the lock
+	// before dispatch. It is released below if nothing navigated (#2370).
+	releaseNav, err := s.reservePageLoad()
+	if err != nil {
+		return ActionResult{}, err
+	}
 	refund, err := s.spendBudget(false)
 	if err != nil {
+		releaseNav()
 		return ActionResult{}, err
 	}
 	if err := s.beforeAction(ev); err != nil {
 		refund()
+		releaseNav()
 		return ActionResult{}, err
 	}
 	if classify {
@@ -1209,9 +1311,11 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 		// the target is exactly what was classified.
 		t2, err := s.probe(id, a)
 		if errors.Is(err, ErrHumanDriving) || errors.Is(err, platform.ErrTargetChanged) {
+			releaseNav()
 			return ActionResult{}, err
 		}
 		if err != nil || fingerprint(a, t2) != fp0 || Classify(a.Kind, a.Key, t2).Class != class0 {
+			releaseNav()
 			return ActionResult{}, ErrPageChanged
 		}
 	}
@@ -1233,11 +1337,15 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 					}
 				}
 			}
+			if !navigation && !res.Navigated {
+				releaseNav()
+			}
 			return res, derr
 		}
+		releaseNav()
 		return ActionResult{}, derr
 	}
-	return s.finishAfter(ctx, id, ss, before, navigation)
+	return s.finishReserved(ctx, id, ss, before, navigation, releaseNav)
 }
 
 // authorizeCommit records a commit for the user and returns the refusal the
@@ -1394,10 +1502,12 @@ type SessionView struct {
 	Approval string `json:"approval"`
 	// ApprovalAsked is true while an agent write is waiting for an answer, and
 	// AskedDomain is the domain it needs a grant for.
-	ApprovalAsked  bool        `json:"approval_asked,omitempty"`
-	AskedDomain    string      `json:"asked_domain,omitempty"`
-	GrantExpiresAt string      `json:"grant_expires_at,omitempty"`
-	Grants         []GrantView `json:"grants,omitempty"`
+	ApprovalAsked  bool   `json:"approval_asked,omitempty"`
+	AskedDomain    string `json:"asked_domain,omitempty"`
+	GrantExpiresAt string `json:"grant_expires_at,omitempty"`
+	// DeniedUntil is when an owner-wide deny on Domain ends, if one is active.
+	DeniedUntil string      `json:"denied_until,omitempty"`
+	Grants      []GrantView `json:"grants,omitempty"`
 	// Commit is the send, post, submit or payment waiting for the user.
 	Commit        *CommitView   `json:"commit,omitempty"`
 	CommitResult  *CommitResult `json:"commit_result,omitempty"`
@@ -1495,6 +1605,9 @@ func (s *Service) viewLocked(ss *session, st platform.CobrowseSessionStatus, now
 	v.Approval = state
 	if state == "approved" {
 		v.GrantExpiresAt = exp.UTC().Format(time.RFC3339)
+	}
+	if state == "denied" && !exp.IsZero() {
+		v.DeniedUntil = exp.UTC().Format(time.RFC3339)
 	}
 	doms := make([]string, 0, len(ss.grants))
 	for d := range ss.grants {
@@ -1619,13 +1732,19 @@ var ErrOnlyUserHandsBack = errors.New("only_user_hands_back: the user has contro
 func (s *Service) Resume(ctx context.Context, id string) (SessionView, error) {
 	ev := Event{SessionID: id, Action: "resume", Class: "L"}
 	v, err := func() (SessionView, error) {
-		if _, err := s.lookup(id); err != nil {
+		ss, err := s.lookup(id)
+		if err != nil {
 			return SessionView{}, err
 		}
+		// The check and the resume are one step under the session's driver lock,
+		// so a resume cannot take the browser back from a user whose control
+		// landed in between (citadel-cli#1583).
+		ss.driverMu.Lock()
+		defer ss.driverMu.Unlock()
 		if s.humanDriving(id) {
 			return SessionView{}, ErrOnlyUserHandsBack
 		}
-		return s.setDriver(id, false, "")
+		return s.setDriverLocked(ss, id, false, "")
 	}()
 	s.finish(ev, err)
 	return v, err
@@ -1640,6 +1759,15 @@ func (s *Service) setDriverFor(id string, human bool, reason string, humanSafety
 	if err != nil {
 		return SessionView{}, err
 	}
+	// Serialized against a resume, so the two handovers cannot interleave.
+	ss.driverMu.Lock()
+	defer ss.driverMu.Unlock()
+	return s.setDriverLocked(ss, id, human, reason)
+}
+
+// setDriverLocked runs the handover. The caller holds ss.driverMu.
+func (s *Service) setDriverLocked(ss *session, id string, human bool, reason string) (SessionView, error) {
+	var err error
 	if s.isLocked(ss) {
 		return SessionView{}, ErrSessionLocked
 	}
@@ -1892,6 +2020,7 @@ func (s *Service) ApproveDomain(id, domain string, d time.Duration) error {
 		if ss.humanDrove && d > s.cfg.IdentityGrantDuration {
 			d = s.cfg.IdentityGrantDuration
 		}
+		delete(s.denies, dom)
 		ss.grants[dom] = &grantState{approvedAt: now, expires: now.Add(d), lastUsed: now}
 	}, true)
 }
@@ -1901,6 +2030,47 @@ func (s *Service) Deny(id string) error {
 	return s.setGrant(id, "deny", "", func(ss *session, dom string, _ time.Time) {
 		ss.grants[dom] = &grantState{denied: true}
 	}, true)
+}
+
+// AskAgain lifts a deny on the domain the agent last asked about (or the
+// current page's) so the agent's next write asks for approval again. It is a
+// human-only viewer action and grants nothing by itself.
+func (s *Service) AskAgain(id, domain string) error {
+	if domain == UnknownDomain {
+		return ErrUnknownPage
+	}
+	s.mu.Lock()
+	ss, ok := s.sessions[id]
+	if ok && domain == "" {
+		domain = ss.askedDomain
+	}
+	s.mu.Unlock()
+	if ok && domain == "" {
+		if st, live := s.cfg.Browser.SessionStatus(id); live {
+			domain = RegistrableDomain(st.URL)
+		}
+	}
+	s.mu.Lock()
+	ss, ok = s.sessions[id]
+	if ok {
+		if domain != "" && domain != UnknownDomain {
+			delete(s.denies, domain)
+			if g := ss.grants[domain]; g != nil && g.denied {
+				delete(ss.grants, domain)
+			}
+		}
+		ss.approvalAsked = false
+		ss.askedDomain = ""
+		s.notifyLocked()
+	}
+	s.mu.Unlock()
+	ev := Event{SessionID: id, Action: "ask-again", Class: "H", Domain: domain}
+	if !ok {
+		s.finish(ev, ErrNoSession)
+		return ErrNoSession
+	}
+	s.finish(ev, nil)
+	return nil
 }
 
 // Revoke withdraws every grant in the session and any approved commit.
@@ -1935,7 +2105,11 @@ func (s *Service) setGrant(id, action, domain string, f func(*session, string, t
 	s.mu.Lock()
 	ss, ok = s.sessions[id]
 	if ok {
-		f(ss, dom, s.cfg.Now())
+		now := s.cfg.Now()
+		f(ss, dom, now)
+		if action == "deny" && dom != "" && dom != UnknownDomain {
+			s.denies[dom] = now.Add(s.cfg.DenyCooldown)
+		}
 		ss.approvalAsked = false
 		ss.askedDomain = ""
 		s.notifyLocked()
@@ -2087,7 +2261,7 @@ func (s *Service) ApproveCommit(ctx context.Context, id, commitID string) error 
 	// Dispatch alone does not prove it (covered, outside the viewport,
 	// swallowed by the page); decide before the W record is written so both
 	// records agree.
-	unseen := derr == nil && (a.Kind == "click" || (a.Kind == "key" && isEnter(a.Key))) && t.Href != "" &&
+	unseen := derr == nil && (a.Kind == "click" || (a.Kind == "key" && (isEnter(a.Key) || isSpace(a.Key)))) && t.Href != "" &&
 		!settled.Navigated && !(beforeTargetsOK && s.hasNewTarget(id, beforeTargets))
 	if unseen {
 		ev.Outcome = "unconfirmed"

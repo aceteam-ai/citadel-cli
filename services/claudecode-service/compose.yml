@@ -13,7 +13,7 @@ services:
     image: ghcr.io/aceteam-ai/claudecode-service:latest
     container_name: citadel-claudecode
     ports:
-      - "${CITADEL_CLAUDECODE_HOST_PORT:?citadel must supply CITADEL_CLAUDECODE_HOST_PORT}:8787"
+      - "127.0.0.1:${CITADEL_CLAUDECODE_HOST_PORT:?citadel must supply CITADEL_CLAUDECODE_HOST_PORT}:8787"
     volumes:
       # Entrypoint (root) chowns this mount to the claude user, then drops
       # privileges -- a fresh host-owned dir "just works" with no pre-create.
