@@ -123,7 +123,7 @@ const settle = async () => { for (let i = 0; i < 8; i++) await new Promise(setIm
     assert.ok(!String(el.textContent || "").includes("2468"));
   }
 })().catch(e => { console.error(e); process.exit(1); });`
-	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+	if out, err := runNodeFixture(t, node, script); err != nil {
 		t.Fatalf("passcode dialog: %v\n%s", err, out)
 	}
 }
