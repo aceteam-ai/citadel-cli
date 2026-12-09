@@ -14,6 +14,18 @@ import (
 // refused outright, so nothing is granted for a page we cannot name.
 const UnknownDomain = "(unknown page)"
 
+// nonWebDomain reports whether a grant scope names a scheme rather than a web
+// host, such as about:blank (citadel-cli#2070). Such scopes cannot be approved
+// anyway, so a deny must not record an owner-wide cooldown for them: it would
+// block the scheme everywhere until the cooldown ends.
+func nonWebDomain(domain string) bool {
+	if domain == UnknownDomain {
+		return true
+	}
+	u, err := url.Parse(domain)
+	return err == nil && u.Scheme != "" && u.Host == ""
+}
+
 // RegistrableDomain returns the grant scope for a URL (aceteam#13687 D3): the
 // registrable domain from the public suffix list (so shop.example.com and
 // www.example.com share a grant, while a.github.io and b.github.io do not).

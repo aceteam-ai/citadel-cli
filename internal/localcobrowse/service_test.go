@@ -459,6 +459,107 @@ func TestDenyCooldownBindsNewSessions(t *testing.T) {
 	}
 }
 
+func TestOwnerDenyCoversExpiredAndRevokedSessions(t *testing.T) {
+	c := &clock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
+	svc, fb, _ := newTestService(t, func(cfg *Config) { cfg.Now = c.now; cfg.IdleLifetime = 72 * time.Hour })
+	click := func(id string) error { _, err := svc.Click(ctx, id, "#x", nil, nil, "g"); return err }
+
+	// The expired case: a session approved before the deny must refuse the
+	// write with approval_denied and raise no fresh card during the cooldown.
+	a, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := click(a.SessionID); !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("first write should ask: %v", err)
+	}
+	if err := svc.ApproveDomain(a.SessionID, "a.test", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	c.add(time.Hour + time.Second) // the approval expires
+	b, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DenyDomain(b.SessionID, "a.test"); err != nil {
+		t.Fatal(err)
+	}
+	before := len(fb.calls)
+	if err := click(a.SessionID); !errors.Is(err, ErrApprovalDenied) {
+		t.Fatalf("an expired session must inherit the owner-wide deny: got %v", err)
+	}
+	if len(fb.calls) != before {
+		t.Fatalf("the refused write reached the browser: %v", fb.calls[before:])
+	}
+	if v := svc.Sessions(a.SessionID)[0]; v.ApprovalAsked {
+		t.Fatalf("a deny must not raise a fresh card for an expired session: %+v", v)
+	}
+	if err := svc.HumanStop(a.SessionID); err != nil {
+		t.Fatal(err)
+	}
+
+	// A session that holds a live approval on the domain keeps writing during
+	// the cooldown; the deny does not end it.
+	e, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApproveDomain(e.SessionID, "a.test", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := click(e.SessionID); err != nil {
+		t.Fatalf("a live approval must survive another session's deny: %v", err)
+	}
+	if err := svc.HumanStop(e.SessionID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The revoked case: same expectation after the agent asks and the human
+	// revokes, then another session denies the domain.
+	d, err := svc.Start(ctx, "http://a.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApproveDomain(d.SessionID, "a.test", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Revoke(d.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DenyDomain(b.SessionID, "a.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := click(d.SessionID); !errors.Is(err, ErrApprovalDenied) {
+		t.Fatalf("a revoked session must inherit the owner-wide deny: got %v", err)
+	}
+	if v := svc.Sessions(d.SessionID)[0]; v.ApprovalAsked {
+		t.Fatalf("a deny must not raise a fresh card for a revoked session: %+v", v)
+	}
+}
+
+func TestDenyOnAboutBlankSetsNoRecord(t *testing.T) {
+	c := &clock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
+	svc, _, _ := newTestService(t, func(cfg *Config) { cfg.Now = c.now; cfg.IdleLifetime = 72 * time.Hour })
+
+	a, err := svc.Start(ctx, "", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Deny(a.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	// A deny made while the page is about:blank must not record a deny for a
+	// non-web scheme, so it cannot bind any other, later session there.
+	b, err := svc.Start(ctx, "", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = svc.Click(ctx, b.SessionID, "#x", nil, nil, "g")
+	if v := svc.Sessions(b.SessionID)[0]; v.Approval != "not_requested" || !v.ApprovalAsked {
+		t.Fatalf("an about:blank deny must not block another about:blank session: %+v", v)
+	}
+}
+
 func TestAskAgainLiftsDenyCooldown(t *testing.T) {
 	c := &clock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
 	svc, _, _ := newTestService(t, func(cfg *Config) { cfg.Now = c.now; cfg.IdleLifetime = 72 * time.Hour })

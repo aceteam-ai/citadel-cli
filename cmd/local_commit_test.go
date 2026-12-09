@@ -18,7 +18,7 @@ import (
 func TestNoLocalMCPToolCanApprove(t *testing.T) {
 	rt := newLocalCobrowseRuntime(localCobrowseOptions{ownerDir: func() string { return t.TempDir() }, browser: newCmdFakeBrowser(), policy: allowAllURLs})
 	defer rt.close()
-	bad := regexp.MustCompile(`(?i)approve|grant|deny|revoke|consent|allow`)
+	bad := regexp.MustCompile(`(?i)approve|grant|deny|revoke|consent|allow|ask.?again`)
 	for _, tool := range newLocalCobrowseTools(rt) {
 		if bad.MatchString(tool.Name) {
 			t.Errorf("tool %s looks like a consent path", tool.Name)
@@ -29,6 +29,15 @@ func TestNoLocalMCPToolCanApprove(t *testing.T) {
 	// An unserved tool gets -32601, never a backend fallthrough.
 	if e, _ := rsp["1"]["error"].(map[string]any); e == nil || e["code"] != float64(-32601) {
 		t.Fatalf("an approval tool call must be refused as unavailable: %v", rsp["1"])
+	}
+	// And the only caller of the human-side AskAgain is the viewer route.
+	src, err := os.ReadFile("../internal/localviewer/server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := strings.Count(string(src), "svc.AskAgain(")
+	if count != 1 {
+		t.Errorf("only the viewer's ask-again route may call AskAgain, found %d call sites", count)
 	}
 }
 

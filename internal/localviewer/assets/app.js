@@ -112,7 +112,7 @@
     $("session-domain").textContent = domainOf(s.url);
     $("session-grant").textContent = s.approval === "approved"
       ? "AI actions allowed on " + (s.domain || "this site") + " until " + new Date(s.grant_expires_at).toLocaleTimeString()
-      : (s.approval === "denied" ? "AI actions denied" : (s.approval === "revoked" ? "AI actions revoked" : "AI actions not approved"));
+      : (s.approval === "denied" && !(s.grants || []).some((g) => g.domain === s.domain) ? "AI actions denied" : (s.approval === "revoked" ? "AI actions revoked" : "AI actions not approved"));
 
     const w = $("waiting");
     if (human && s.handoff_reason && s.handoff_reason !== "taken by the user") {
@@ -131,7 +131,7 @@
     $("approval").hidden = !showCard;
     $("approval-site").textContent = askedSite;
     $("approval-domain").textContent = "Session: " + (s.goal || s.session_id);
-    const denied = s.approval === "denied" && !showCard && !s.commit;
+    const denied = s.approval === "denied" && !s.grants.some((g) => g.domain === s.domain) && !showCard && !s.commit;
     $("reask").hidden = !denied;
     if (denied) {
       $("reask-site").textContent = s.domain || domainOf(s.url);
@@ -382,7 +382,10 @@
     const s = (state.sessions || []).find((x) => x.session_id === selected);
     if (selected && s && s.commit) post(selected, "deny-commit", { commit: s.commit.id });
   };
-  $("deny").onclick = () => selected && post(selected, "deny");
+  $("deny").onclick = () => {
+    const s = (state.sessions || []).find((x) => x.session_id === selected);
+    if (selected && s) post(selected, "deny", { domain: s.asked_domain || s.domain || "" });
+  };
   $("reask-ask").onclick = () => {
     const s = (state.sessions || []).find((x) => x.session_id === selected);
     if (selected && s) post(selected, "ask-again", { domain: s.domain || domainOf(s.url) || "" });
