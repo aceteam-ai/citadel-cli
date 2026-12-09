@@ -51,6 +51,63 @@
   }
   window.citadelSetupDialog = ask;
 
+  // The node passcode dialog. The two entries must match. The values are read
+  // into locals only, cleared from the fields immediately, and never rendered,
+  // logged or kept after the request.
+  function openPasscodeDialog() {
+    const dialog = $("passcode-dialog");
+    if (!dialog?.showModal) return;
+    const previous = document.activeElement;
+    const newField = $("passcode-new");
+    const confirmField = $("passcode-confirm");
+    const save = $("passcode-save");
+    newField.value = "";
+    confirmField.value = "";
+    setText("passcode-message", "");
+    save.disabled = false;
+    const finish = () => {
+      newField.value = "";
+      confirmField.value = "";
+      dialog.close();
+      if (previous?.focus) previous.focus({ preventScroll: true });
+    };
+    $("passcode-cancel").onclick = finish;
+    dialog.oncancel = event => { event.preventDefault(); finish(); };
+    save.onclick = async () => {
+      let passcode = newField.value.trim();
+      let again = confirmField.value.trim();
+      newField.value = "";
+      confirmField.value = "";
+      if (!passcode) {
+        setText("passcode-message", "Enter a passcode.");
+        newField.focus();
+        return;
+      }
+      if (passcode !== again) {
+        passcode = "";
+        again = "";
+        setText("passcode-message", "The two entries didn't match. Try again.");
+        newField.focus();
+        return;
+      }
+      save.disabled = true;
+      try {
+        await api("POST", "/api/node-passcode", { confirm: true, passcode });
+        finish();
+        if (window.citadelPermissionRefresh) await window.citadelPermissionRefresh();
+      } catch (e) {
+        setText("passcode-message", e.message);
+        newField.focus();
+      } finally {
+        passcode = "";
+        again = "";
+        save.disabled = false;
+      }
+    };
+    dialog.showModal();
+    newField.focus();
+  }
+
   async function askConnect(app) {
     if (!await ask("Connect " + app.title + "?", "Citadel will add itself to " + app.title + "'s settings. Your other settings stay, and a backup is saved next to the old file.", "Connect", app.path)) return;
     await connect(app);
@@ -480,6 +537,9 @@
       await pollEnroll();
     } catch (e) { /* shown by load */ }
   }
+
+  const passcodeButton = $("perm-passcode");
+  if (passcodeButton) passcodeButton.onclick = openPasscodeDialog;
 
   load();
   loadEnroll();
