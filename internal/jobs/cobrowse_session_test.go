@@ -302,6 +302,35 @@ func TestCobrowseSession_ExtractUnknownSession(t *testing.T) {
 	wantUnknownSessionErr(t, err)
 }
 
+func TestCobrowseSession_ExtractRejectsInvalidMaxChars(t *testing.T) {
+	_, err := runSession(t, map[string]string{
+		"action":     CobrowseSessionActionExtract,
+		"session_id": "cb-does-not-exist",
+		"selector":   "a",
+		"max_chars":  "not-a-number",
+	})
+	if err == nil {
+		t.Fatal("expected an error for a non-numeric max_chars")
+	}
+	if !strings.Contains(err.Error(), "max_chars") {
+		t.Fatalf("error should name max_chars, got %v", err)
+	}
+	if strings.Contains(err.Error(), "no such browser session") {
+		t.Errorf("max_chars should be validated before the session lookup, got %v", err)
+	}
+}
+
+func TestCobrowseSession_ExtractAcceptsAndForwardsMaxChars(t *testing.T) {
+	_, err := runSession(t, map[string]string{
+		"action":     CobrowseSessionActionExtract,
+		"session_id": "cb-does-not-exist",
+		"selector":   "a",
+		"max_chars":  "128",
+	})
+	// A valid bound reaches the manager; the missing session is then reported.
+	wantUnknownSessionErr(t, err)
+}
+
 func TestCobrowseSession_ExtractParsesAttrsList(t *testing.T) {
 	got := parseAttrNames(" href , id ,, class")
 	want := []string{"href", "id", "class"}
