@@ -546,7 +546,7 @@ func TestRealBrowserCommitActionsLinkOutcome(t *testing.T) {
 	}
 }
 
-const shadowCommitFixturePage = `<!doctype html><title>Synthetic</title><h1 id="t">Shadow page</h1>
+const shadowCommitFixturePage = `<!doctype html><title>Synthetic</title><h1 id="t">loading</h1>
 <p><x-closed-link id="cl"><span id="clspan">Read more</span></x-closed-link></p>
 <div><div id="dclosed"><span id="dcspan">Read more</span></div></div>
 <p><x-open-send id="os" style="display:inline-block"></x-open-send></p>
@@ -557,6 +557,7 @@ customElements.define("x-closed-link", class extends HTMLElement { constructor()
 customElements.define("x-open-send", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"open"}).innerHTML = '<button type="button">Send</button>'; } });
 customElements.define("x-open-wrap", class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:"open"}).innerHTML = '<div><slot></slot></div>'; } });
 document.getElementById("dclosed").attachShadow({mode:"closed"}).innerHTML = '<a href="/next"><slot></slot></a>';
+document.getElementById("t").textContent = "Shadow page"; // ready only once every root is attached
 </script>`
 
 // TestRealBrowserCommitActionsShadowDOM covers two shadow-DOM targets the probe
