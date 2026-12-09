@@ -498,8 +498,8 @@ func TestOwnerDenyCoversExpiredAndRevokedSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A session that holds a live approval on the domain keeps writing during
-	// the cooldown; the deny does not end it.
+	// A session that holds a live approval keeps writing even after another
+	// session denies the domain: the deny does not end that approval.
 	e, err := svc.Start(ctx, "http://a.test/", "g", "")
 	if err != nil {
 		t.Fatal(err)
@@ -507,8 +507,14 @@ func TestOwnerDenyCoversExpiredAndRevokedSessions(t *testing.T) {
 	if err := svc.ApproveDomain(e.SessionID, "a.test", time.Hour); err != nil {
 		t.Fatal(err)
 	}
+	if err := svc.DenyDomain(b.SessionID, "a.test"); err != nil {
+		t.Fatal(err)
+	}
 	if err := click(e.SessionID); err != nil {
 		t.Fatalf("a live approval must survive another session's deny: %v", err)
+	}
+	if v := svc.Sessions(e.SessionID)[0]; v.Approval != "approved" {
+		t.Fatalf("a live approval must stay approved during the cooldown: %+v", v)
 	}
 	if err := svc.HumanStop(e.SessionID); err != nil {
 		t.Fatal(err)
@@ -557,6 +563,31 @@ func TestDenyOnAboutBlankSetsNoRecord(t *testing.T) {
 	_, _ = svc.Click(ctx, b.SessionID, "#x", nil, nil, "g")
 	if v := svc.Sessions(b.SessionID)[0]; v.Approval != "not_requested" || !v.ApprovalAsked {
 		t.Fatalf("an about:blank deny must not block another about:blank session: %+v", v)
+	}
+}
+
+func TestDenyOnIPv6PageBindsOtherSessions(t *testing.T) {
+	c := &clock{t: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)}
+	svc, _, _ := newTestService(t, func(cfg *Config) { cfg.Now = c.now; cfg.IdleLifetime = 72 * time.Hour })
+
+	// A link-local IPv6 page is still a web page, so a deny there must bind
+	// every session of the owner for the cooldown (citadel-cli#2070).
+	a, err := svc.Start(ctx, "http://[fe80::1]/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Deny(a.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	b, err := svc.Start(ctx, "http://[fe80::1]/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Click(ctx, b.SessionID, "#x", nil, nil, "g"); !errors.Is(err, ErrApprovalDenied) {
+		t.Fatalf("a deny on an IPv6 page must block another session: %v", err)
+	}
+	if v := svc.Sessions(b.SessionID)[0]; v.Approval != "denied" || v.ApprovalAsked {
+		t.Fatalf("an IPv6 deny must not raise a fresh card: %+v", v)
 	}
 }
 
