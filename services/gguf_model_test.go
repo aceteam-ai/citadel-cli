@@ -226,6 +226,54 @@ func TestResolveGGUFModelScanBoundCountsDirectories(t *testing.T) {
 	}
 }
 
+// TestResolveGGUFModelRepoLookupNarrowsTheScan (#2238): a repo-id reference
+// must not walk the whole store before narrowing to the repo's files -- a
+// large shared hub cache around the repo must not hit the scan bound.
+func TestResolveGGUFModelRepoLookupNarrowsTheScan(t *testing.T) {
+	dir := t.TempDir()
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	rel := "models--org--repo/snapshots/" + commit + "/m-Q4_K_M.gguf"
+	snapDir := filepath.Join(dir, filepath.FromSlash(filepath.Dir(rel)))
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "m-Q4_K_M.gguf"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A shared hub cache far past the scan bound around the repo.
+	for i := 0; i <= ggufScanMaxEntries; i++ {
+		if err := os.Mkdir(filepath.Join(dir, "hub-"+strconv.Itoa(i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := ResolveGGUFModel(dir, "org/repo", func(string) []string { return []string{rel} })
+	if err != nil || got != rel {
+		t.Fatalf("repo lookup past the scan bound = %q, %v", got, err)
+	}
+}
+
+// TestResolveGGUFModelRepoLookupNestedDirsScanOnce (#2238): narrowing to the
+// repo's directories must not scan a directory twice when one is nested
+// inside another (duplicate units would corrupt the ambiguity count).
+func TestResolveGGUFModelRepoLookupNestedDirsScanOnce(t *testing.T) {
+	dir := t.TempDir()
+	touchGGUF(t, dir, "a/m-Q4_K_M.gguf")
+	if err := os.MkdirAll(filepath.Join(dir, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a", "b", "m-Q8_0.gguf"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"a/m-Q4_K_M.gguf", "a/b/m-Q8_0.gguf"}
+	_, err := ResolveGGUFModel(dir, "org/repo", func(string) []string { return files })
+	if !errors.Is(err, ErrGGUFAmbiguous) {
+		t.Fatalf("err = %v, want ambiguity over exactly the two repo files", err)
+	}
+	if !strings.Contains(err.Error(), "matches 2 models") || !strings.Contains(err.Error(), "a/b/m-Q8_0.gguf") {
+		t.Errorf("err = %v, want both files listed exactly once", err)
+	}
+}
+
 func TestResolveGGUFModelExactMmprojRefused(t *testing.T) {
 	dir := t.TempDir()
 	touchGGUF(t, dir, "mmproj-F16.gguf", "sub/MMPROJ-x.gguf")

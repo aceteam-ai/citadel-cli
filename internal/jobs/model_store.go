@@ -164,6 +164,32 @@ func storePullOptions(payload map[string]string) (revision string, pins map[stri
 	return revision, pins, nil
 }
 
+// refusePinnedPayloadWithoutStore refuses a MODEL_CACHE_PULL payload that pins
+// a revision or sha256 when the engine has no configured model store
+// (aceteam-ai/citadel-cli#2238): the default store's download path verifies
+// nothing, so the pins would be silently ignored rather than honored.
+func refusePinnedPayloadWithoutStore(payload map[string]string, engine string) error {
+	revision, pins, err := storePullOptions(payload)
+	if err != nil {
+		return err
+	}
+	if revision == "" && len(pins) == 0 {
+		return nil
+	}
+	return fmt.Errorf("the payload pins %s, but no model_store is configured for %s so the pin cannot be verified or honored; configure a model store for %s to use revision and sha256 pins",
+		pinDescription(revision, len(pins)), engine, engine)
+}
+
+func pinDescription(revision string, pinCount int) string {
+	if revision != "" && pinCount > 0 {
+		return fmt.Sprintf("revision %q and %d sha256 pin(s)", revision, pinCount)
+	}
+	if revision != "" {
+		return fmt.Sprintf("revision %q", revision)
+	}
+	return fmt.Sprintf("%d sha256 pin(s)", pinCount)
+}
+
 // storeCheck is the outcome of verifying a request list against a store.
 type storeCheck struct {
 	Present []services.StoreFile
@@ -233,7 +259,17 @@ func summarizeMissing(missing []string) string {
 //
 // unknown means the request list could not be derived (the repo tree was
 // unreachable): nothing can be verified, so a read-only store refuses and an
-// owned flat store proceeds to download.
+// owned flat store proceeds to download -- unless the payload pins a revision
+// or a sha256, which the default-branch download could not honor (citadel
+// #2238): that refuses too.
+//
+// Verification strength under a pinned revision with no sha256 (#2238): a
+// file that exists in snapshots/<commit> counts as verified by the snapshot's
+// commit identity alone. That is only as honest as the store's local hub
+// state: a commit-hash revision is the snapshot directory's own name, but a
+// branch-name revision resolves through the store's refs/<name> file, which
+// can be stale or simply wrong. Callers that need content verification pin a
+// sha256.
 func gateModelStore(ctx JobContext, jobID string, store services.ModelStore, repo, modelName string, payload map[string]string, reqs []storeRequest, unknown bool) (handled bool, out []byte, err error) {
 	ctx.Log("info", "     - [Job %s] %s model store: %s", jobID, store.Engine, store.Describe())
 	revision, pins, perr := storePullOptions(payload)
@@ -270,6 +306,16 @@ func gateModelStore(ctx JobContext, jobID string, store services.ModelStore, rep
 		}
 		if store.Layout == services.StoreLayoutHFHub {
 			return true, nil, fmt.Errorf("cannot download into the Hugging Face hub layout at %s yet", store.Root)
+		}
+		if revision != "" || len(pins) > 0 {
+			what := "a pinned revision"
+			if revision != "" {
+				what = fmt.Sprintf("revision %q", revision)
+			}
+			if len(pins) > 0 {
+				what += " and sha256 pins"
+			}
+			return true, nil, fmt.Errorf("model store %s: the requested files of %q could not be determined (repo tree unreachable) and the payload pins %s; downloading the default branch would ignore the pin", store.Root, modelName, what)
 		}
 		return false, nil, nil
 	}

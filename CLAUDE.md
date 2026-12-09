@@ -3234,9 +3234,11 @@ A store is refused unless it is an absolute, existing directory that is not a
 symlink, whose symlink-resolved path (the one that reaches the compose volume
 entry, so it is checked again for `:`, control characters and a filesystem root)
 is not world-writable and is owned by the user running Citadel (or allowed by the
-flag), and whose ancestors are not other-writable and non-sticky (or
-group-writable, non-sticky and owned by someone else; group membership is not
-inspected). An owned, writable store is `Owned`; anything else (a
+flag), and whose ancestors are not other-writable and non-sticky. A
+group-writable, non-sticky ancestor the running user owns is accepted only when
+its group is one of the process's groups (the private-group norm); one owned by
+someone else -- the shared setgid cache tree the feature targets -- is accepted
+only under `model_store_allow_foreign_owner` (#2238). An owned, writable store is `Owned`; anything else (a
 foreign owner, or a directory its owner cannot write) is mounted read-only and
 never written, indexed, garbage-collected or evicted. Windows has no uid or
 meaningful mode bits (`model_store_stat_windows.go`), so there the flag is
@@ -3256,9 +3258,16 @@ a refused store errors instead of scanning the default directory.
 is present and verified (a known size from the repo tree when no revision is
 pinned, or a sha256 the payload's `sha256` map pins; a file with neither is
 unverified, which is how a zero-byte bonsai file is caught), refuses when the
-store is read-only, and lets only an owned flat store reach the downloader. The
-pull passes the gated `store.Root` to the disk preflight and the downloader and
-never re-resolves it. `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
+store is read-only, and lets only an owned flat store reach the downloader.
+A payload `revision` or `sha256` pin with an unreachable repo tree is refused
+rather than downloaded from the default branch, and the same pins are refused
+outright when no `model_store` is configured (the default store verifies
+nothing). Under a pinned revision with no sha256, existence in
+`snapshots/<commit>` is the verification -- only as honest as the store's local
+`refs/<name>` file when the revision names a branch, so pin a sha256 when the
+verification must not rest on the ref file (#2238). The pull passes the gated
+`store.Root` to the disk preflight and the downloader and never re-resolves it,
+and `MODEL_CACHE_EVICT` deletes from the gated root the same way (#2238). `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
 resolved root for read-only callers (they fall back to the default on a refusal,
 so nothing that writes may use them); the default dirs remain
 `llamaCppCacheDirFn` and `defaultBonsaiCacheDir`.
@@ -3276,8 +3285,9 @@ file that never references the variables is upgraded in place when it is an
 unedited older template, else the start refuses (`ComposeConsumesModelStore`).
 The fields must be modeled in `cmd.CitadelManifest` AND both `internal/jobs`
 manifest structs; `TestUpdateManifest_PreservesModelStore` pins it. Not done yet:
-download into an owned hub-layout store, hub-aware GGUF selection, and cache
-index, GC or hotswap sizing for a configured store (all treat it as unmanaged).
+download into an owned hub-layout store, downloading a pinned revision (the gate
+refuses it), and cache index, GC or hotswap sizing for a configured store (all
+treat it as unmanaged).
 
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
