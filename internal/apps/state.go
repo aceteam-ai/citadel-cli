@@ -13,10 +13,12 @@ import (
 
 // InstalledApp records the runtime state of a deployed app.
 type InstalledApp struct {
-	Name        string `json:"name"`
-	Image       string `json:"image"`
-	ContainerID string `json:"container_id"`
-	HostPort    int    `json:"host_port"`
+	Name         string `json:"name"`
+	Image        string `json:"image"`
+	ContainerID  string `json:"container_id"`
+	HostPort     int    `json:"host_port"`
+	HostNetwork  bool   `json:"host_network,omitempty"`
+	NetworkError string `json:"network_error,omitempty"`
 }
 
 // State persists the set of installed apps and their port assignments.

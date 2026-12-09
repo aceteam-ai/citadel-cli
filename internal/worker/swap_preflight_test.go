@@ -154,7 +154,7 @@ func TestSwap_PreflightUsesDiskMetricsFn(t *testing.T) {
 	m.diskMetrics = func() status.SystemMetrics {
 		return status.SystemMetrics{DiskTotalGB: 500, DiskAvailableGB: 0.1, DiskPercent: 99}
 	}
-	m.preflight = defaultSwapPreflight
+	m.preflight = m.defaultSwapPreflight
 
 	_, err := m.EnsureResident(context.Background(), "unmapped-test-engine", "some-model")
 	var preflightErr *SwapPreflightBlockedError
@@ -240,5 +240,125 @@ func TestSwapPreflightBlockedError_Error(t *testing.T) {
 	msg := err.Error()
 	if !strings.Contains(msg, "bonsai") || !strings.Contains(msg, "disk_pressure") {
 		t.Errorf("Error() = %q, want it to name both the backend and the reason", msg)
+	}
+}
+
+// citadel-cli#2233: a digest-pinned image that is not pulled yet is fetched
+// before anything is evicted.
+func TestSwap_ImagePulledBeforeEviction(t *testing.T) {
+	ctrl, m := fullGPUWith(t, "vllm")
+	m.waitBudget = 2 * time.Second
+	var pulled []string
+	m.ensureImage = func(_ context.Context, backend string) error {
+		if names := ctrl.stoppedNames(); len(names) != 0 {
+			t.Errorf("image fetch ran after eviction: %v", names)
+		}
+		pulled = append(pulled, backend)
+		return nil
+	}
+
+	if _, err := m.EnsureResident(context.Background(), "llamacpp", "m"); err != nil {
+		t.Fatalf("swap failed: %v", err)
+	}
+	if len(pulled) != 1 || pulled[0] != "llamacpp" {
+		t.Errorf("pulled = %v, want [llamacpp]", pulled)
+	}
+	if ctrl.startCountVal() != 1 {
+		t.Errorf("starts = %d, want 1", ctrl.startCountVal())
+	}
+}
+
+// TestSwap_ImageFetchPhaseIsQuotedAsPullAllowance pins the wiring half of
+// citadel-cli#2240: runSwap marks the op as fetching around ensureImage, and
+// the warming ETA observed during that window includes the pull allowance.
+// The flag is cleared once the fetch returns, so a swap that did not need a
+// pull is not left quoting the allowance.
+func TestSwap_ImageFetchPhaseIsQuotedAsPullAllowance(t *testing.T) {
+	ctrl := newMockController()
+	ctrl.readyAfterStart = true
+	m := newTestManager(ctrl)
+	m.waitBudget = 2 * time.Second
+
+	var fetchPhase bool
+	var fetchETA int
+	var op *swapOp
+	m.ensureImage = func(context.Context, string) error {
+		op = m.inflightSnapshot()
+		if op == nil {
+			t.Error("expected an in-flight op during the image fetch")
+			return nil
+		}
+		fetchPhase = m.pullAllowance(op) > 0
+		fetchETA = m.etaSeconds(op)
+		return nil
+	}
+
+	if _, err := m.EnsureResident(context.Background(), "llamacpp", "m"); err != nil {
+		t.Fatalf("swap failed: %v", err)
+	}
+	if !fetchPhase {
+		t.Error("the swap was not marked as fetching while ensureImage ran")
+	}
+	if want := int(swapImagePullAllowance.Seconds()); fetchETA < want {
+		t.Errorf("eta during fetch = %d, want at least the pull allowance %d", fetchETA, want)
+	}
+	if op == nil {
+		t.Fatal("expected the swap op to be captured")
+	}
+	if got := m.pullAllowance(op); got != 0 {
+		t.Errorf("pull allowance after the fetch = %v, want 0", got)
+	}
+}
+
+// A genuine pull failure is an error on the swap result, leaves the resident
+// engine alone, and never starts anything.
+func TestSwap_ImagePullFailureSurfacesWithoutEvicting(t *testing.T) {
+	ctrl, m := fullGPUWith(t, "vllm")
+	m.waitBudget = 2 * time.Second
+	m.ensureImage = func(context.Context, string) error { return errors.New("pull access denied") }
+
+	_, err := m.EnsureResident(context.Background(), "llamacpp", "m")
+	if err == nil || !strings.Contains(err.Error(), "pull access denied") {
+		t.Fatalf("err = %v, want the pull failure", err)
+	}
+	var preflightErr *SwapPreflightBlockedError
+	if errors.As(err, &preflightErr) {
+		t.Errorf("a pull failure must not read as a preflight refusal: %v", err)
+	}
+	if ctrl.startCountVal() != 0 {
+		t.Errorf("starts = %d, want 0", ctrl.startCountVal())
+	}
+	if names := ctrl.stoppedNames(); len(names) != 0 {
+		t.Errorf("evicted %v for a swap whose image could not be fetched", names)
+	}
+}
+
+// A pull that never finishes is cut off by the swap's own ceiling: the swap
+// ends with an error, nothing is evicted or started, and the single-flight
+// slot is free for the next swap.
+func TestSwap_LongImagePullIsBoundedByTheCeiling(t *testing.T) {
+	ctrl, m := fullGPUWith(t, "vllm")
+	m.waitBudget = 2 * time.Second
+	m.backgroundMax = 60 * time.Millisecond
+	m.ensureImage = func(ctx context.Context, _ string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	start := time.Now()
+	_, err := m.EnsureResident(context.Background(), "llamacpp", "m")
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the ceiling to end the pull", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Errorf("swap held for %v, want about the 60ms ceiling", time.Since(start))
+	}
+	if ctrl.startCountVal() != 0 || len(ctrl.stoppedNames()) != 0 {
+		t.Errorf("starts=%d evicted=%v, want neither", ctrl.startCountVal(), ctrl.stoppedNames())
+	}
+
+	m.ensureImage = func(context.Context, string) error { return nil }
+	if _, err := m.EnsureResident(context.Background(), "llamacpp", "m"); err != nil {
+		t.Errorf("the slot was not released after the failed pull: %v", err)
 	}
 }

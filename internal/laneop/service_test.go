@@ -20,14 +20,20 @@ func newService(t *testing.T, f *fakeTmux) (*Service, *[]string) {
 	t.Helper()
 	var audit []string
 	return &Service{
-		Exec:   f.exec,
-		Ledger: NewLedger(t.TempDir()),
-		Now:    func() time.Time { return clock },
-		Sleep:  func(context.Context, time.Duration) error { return nil },
+		Exec:        f.exec,
+		Ledger:      NewLedger(t.TempDir()),
+		Now:         func() time.Time { return clock },
+		Sleep:       func(context.Context, time.Duration) error { return nil },
+		HarnessKind: fixedKind("codex"),
 		Audit: func(format string, args ...any) {
 			audit = append(audit, strings.TrimSpace(strings.ReplaceAll(fmt.Sprintf(format, args...), "\n", " ")))
 		},
 	}, &audit
+}
+
+// fixedKind is a node-side harness resolver that always names one kind.
+func fixedKind(kind string) func(context.Context, BoundIdentity) string {
+	return func(context.Context, BoundIdentity) string { return kind }
 }
 
 func request(message string) SendRequest {
@@ -74,7 +80,7 @@ func TestSendSubmitsOnceThroughBracketedPaste(t *testing.T) {
 func TestTwoServicesSharingPaneDoNotInterleaveOffers(t *testing.T) {
 	f := newFakeTmux()
 	first, _ := newService(t, f)
-	second := &Service{Exec: f.exec, Ledger: NewLedger(first.Ledger.dir), Now: first.Now, Sleep: first.Sleep}
+	second := &Service{Exec: f.exec, Ledger: NewLedger(first.Ledger.dir), Now: first.Now, Sleep: first.Sleep, HarnessKind: first.HarnessKind}
 	pasted := make(chan struct{})
 	release := make(chan struct{})
 	f.onPaste = func(*fakeTmux) {
@@ -117,7 +123,7 @@ func TestSendDedupesOfferAcrossRedeliveryWithNoTmuxCalls(t *testing.T) {
 		t.Fatalf("first %+v", got)
 	}
 	// A restarted worker: same ledger directory, fresh service and process state.
-	again := &Service{Exec: f.exec, Ledger: NewLedger(s.Ledger.dir), Now: s.Now, Sleep: s.Sleep}
+	again := &Service{Exec: f.exec, Ledger: NewLedger(s.Ledger.dir), Now: s.Now, Sleep: s.Sleep, HarnessKind: s.HarnessKind}
 	before := len(f.calls)
 	got := again.Send(context.Background(), request(sentinel))
 	if got.Status != StatusSubmitted || !got.Replayed {

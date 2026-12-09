@@ -236,3 +236,56 @@ func TestContainerNameFormat(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallOnPeerComposeNetwork(t *testing.T) {
+	runner := newMockRunner()
+	runner.setResult("docker inspect", `{"Config":{"Labels":{"com.docker.compose.project":"example"}},"State":{"Running":true},"NetworkSettings":{"Networks":{"example_default":{}}}}`, nil)
+	runner.setResult("docker run", "abc123def456", nil)
+	m, _ := Lookup("ollama-webui")
+	if _, err := Install(context.Background(), runner, m, 8103, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if got := runner.lastCall(); !strings.Contains(got, "--network example_default") {
+		t.Fatalf("web UI did not join peer network: %s", got)
+	}
+}
+
+func TestInstallWebUIWithNativeOllama(t *testing.T) {
+	runner := newMockRunner()
+	runner.setResult("docker run", "abc123def456", nil)
+	m := OllamaWebUIManifest(true)
+	if _, err := Install(context.Background(), runner, m, 8103, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if runner.callCount() != 1 {
+		t.Fatalf("native install called a Compose peer: %v", runner.calls)
+	}
+	call := runner.lastCall()
+	if m.HostNetwork {
+		if !strings.Contains(call, "--network host") || !strings.Contains(call, "OLLAMA_BASE_URL=http://127.0.0.1:11434") ||
+			!strings.Contains(call, "HOST=127.0.0.1") || !strings.Contains(call, "PORT=8103") || strings.Contains(call, " -p ") {
+			t.Fatalf("native host-network install lost loopback binding: %s", call)
+		}
+	} else if strings.Contains(call, "--network") || !strings.Contains(call, "OLLAMA_BASE_URL=http://host.docker.internal:11434") ||
+		!strings.Contains(call, "127.0.0.1:8103:8080") {
+		t.Fatalf("native install lost host gateway or loopback publish: %s", call)
+	}
+}
+
+func TestInstallRefusesMissingPeerNetwork(t *testing.T) {
+	for _, inspect := range []string{
+		`{"Config":{"Labels":{}},"State":{"Running":true},"NetworkSettings":{"Networks":{"example_default":{}}}}`,
+		`{"Config":{"Labels":{"com.docker.compose.project":"example"}},"State":{"Running":false},"NetworkSettings":{"Networks":{"example_default":{}}}}`,
+		`{"Config":{"Labels":{"com.docker.compose.project":"example"}},"State":{"Running":true},"NetworkSettings":{"Networks":{}}}`,
+	} {
+		runner := newMockRunner()
+		runner.setResult("docker inspect", inspect, nil)
+		m, _ := Lookup("ollama-webui")
+		if _, err := Install(context.Background(), runner, m, 8103, t.TempDir()); err == nil {
+			t.Fatal("missing peer network accepted")
+		}
+		if runner.callCount() != 1 {
+			t.Fatal("docker run called without peer network")
+		}
+	}
+}

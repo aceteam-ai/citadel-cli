@@ -89,7 +89,7 @@ func TestBootNativeCPUDoesNotProbeGPU(t *testing.T) {
 }
 
 func TestBootSkipsCUDAEnginesWithOneClearLineEach(t *testing.T) {
-	names := []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice"}
+	names := []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice", "granite-docling"}
 	var manifest []Service
 	for _, name := range names {
 		manifest = append(manifest, Service{Name: name, Type: "docker", ComposeFile: "services/" + name + ".yml"})
@@ -122,7 +122,7 @@ func TestBootSkipsCUDAEnginesWithOneClearLineEach(t *testing.T) {
 			t.Fatal("unsupported engine attempted", name)
 		}
 	}
-	if !strings.Contains(string(output), "0 started, 0 failed, 6 skipped") {
+	if want := fmt.Sprintf("0 started, 0 failed, %d skipped", len(names)); !strings.Contains(string(output), want) {
 		t.Fatal("CUDA skips missing from startup summary", string(output))
 	}
 }
@@ -360,7 +360,7 @@ func TestControlCenterCUDAListObservationBoundaries(t *testing.T) {
 func TestCLIStartCUDAAbsenceFailsBeforeCompose(t *testing.T) {
 	writeManifestWithServices(t, nil)
 	t.Setenv("PATH", t.TempDir())
-	for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice"} {
+	for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice", "granite-docling"} {
 		if err := startService(name, "", func() int { return 0 }); err == nil || !strings.Contains(err.Error(), "requires an NVIDIA GPU, not starting") {
 			t.Fatal("no early CUDA refusal", name, err)
 		}
@@ -373,7 +373,7 @@ func TestCLIStartCUDAAbsenceFailsBeforeCompose(t *testing.T) {
 }
 
 func TestCLIExplicitRunCUDARefusalPreservesDurableState(t *testing.T) {
-	for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice"} {
+	for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice", "granite-docling"} {
 		for _, state := range []string{"fresh", "unregistered", "stopped"} {
 			t.Run(name+"/"+state, func(t *testing.T) {
 				t.Setenv("CITADEL_NODE_DIR", "")
@@ -470,7 +470,7 @@ func TestCLIExplicitRunCPUServiceDoesNotProbeGPU(t *testing.T) {
 
 func TestControlCenterConfiguredCUDARefusesBeforeEffects(t *testing.T) {
 	for action, change := range map[string]func(string, func() int) error{"start": ccStartServiceForHost, "restart": ccRestartServiceForHost} {
-		for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice"} {
+		for _, name := range []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice", "granite-docling"} {
 			t.Run(action+"/"+name, func(t *testing.T) {
 				dir := writeManifestWithServices(t, []Service{{Name: name, Type: "docker", ComposeFile: "services/" + name + ".yml", DesiredStatus: "stopped"}})
 				t.Setenv("PATH", t.TempDir())

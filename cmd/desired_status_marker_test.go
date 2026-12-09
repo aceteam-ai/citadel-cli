@@ -5,8 +5,28 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"gopkg.in/yaml.v3"
 )
+
+// containerRuntimeUsable skips these compose-driven "start clears the marker"
+// tests when no container runtime is usable here. ccStartService and
+// ccRestartService (#767) run PreflightDockerStart and, on an unusable
+// runtime (missing CLI / unreachable daemon), return *before* the guarded
+// setServiceDesiredStatus("") that clears the durable stopped marker. With no
+// usable runtime the marker is preserved, so asserting it was cleared would
+// test the environment rather than the code. With a usable runtime the marker
+// is cleared before the (possibly failing) compose-up, so the assertion runs.
+// The companion stop test needs no guard: a stop records the marker before the
+// compose-down and deliberately carries no runtime preflight.
+func containerRuntimeUsable(t *testing.T) {
+	t.Helper()
+	rt := catalog.SelectContainerRuntime()
+	if refuse, _ := platform.PreflightDockerStart(rt.EngineBin); refuse != nil {
+		t.Skipf("no usable container runtime (clears the durable stopped marker via compose-up): %v", refuse)
+	}
+}
 
 // readServicesFromManifest re-reads the manifest written by the helper and
 // returns the services list, so tests can assert on the durable marker.
@@ -57,6 +77,7 @@ func TestCCStopServiceSetsDurableMarker(t *testing.T) {
 // TestCCStartServiceClearsDurableMarker: the TUI start restores start-on-boot
 // by clearing the marker, mirroring liveModuleOps.Start.
 func TestCCStartServiceClearsDurableMarker(t *testing.T) {
+	containerRuntimeUsable(t)
 	nodeDir := writeManifestWithServices(t, []Service{
 		{Name: "stub-528", Type: "docker", ComposeFile: filepath.Join("services", "stub-528.yml"), DesiredStatus: "stopped"},
 	})
@@ -75,6 +96,7 @@ func TestCCStartServiceClearsDurableMarker(t *testing.T) {
 // TestCCRestartServiceClearsDurableMarker: a restart expresses "keep running",
 // so it clears the marker too.
 func TestCCRestartServiceClearsDurableMarker(t *testing.T) {
+	containerRuntimeUsable(t)
 	nodeDir := writeManifestWithServices(t, []Service{
 		{Name: "stub-528", Type: "docker", ComposeFile: filepath.Join("services", "stub-528.yml"), DesiredStatus: "stopped"},
 	})

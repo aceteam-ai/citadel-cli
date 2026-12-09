@@ -44,6 +44,9 @@ type fakeBrowser struct {
 	// InspectTarget call.
 	onClick   func()
 	onInspect func()
+	// preHandoff runs (outside the lock) before the browser Handoff, so a test
+	// can hold the user's handover half-way through.
+	preHandoff func()
 	// inspectErr, when set and returning an error, fails InspectTarget.
 	inspectErr func() error
 }
@@ -252,6 +255,9 @@ func (f *fakeBrowser) InspectTarget(id string, _ platform.TargetProbe) (platform
 	return platform.TargetInfo{Resolved: true, Tag: "div", PageURL: s.url}, nil
 }
 func (f *fakeBrowser) Handoff(id string) (platform.CobrowseSessionStatus, error) {
+	if f.preHandoff != nil {
+		f.preHandoff()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sessions[id].human = true

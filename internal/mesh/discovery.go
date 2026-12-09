@@ -320,6 +320,9 @@ func httpFetcher(dialer Dialer, port int) statusFetchFunc {
 			return nil, err
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("status endpoint returned 403: access requires verified mesh identity or an authorized org token")
+		}
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("status endpoint returned %d", resp.StatusCode)
 		}
