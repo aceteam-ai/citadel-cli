@@ -38,11 +38,32 @@ type serviceManifest struct {
 	// preempted to make room for another deploy (citadel-cli#577). Mirrors
 	// cmd/manifest.go CitadelManifest.PinnedServices.
 	PinnedServices []string `yaml:"pinned_services,omitempty"`
+	// EvictableExternalUnits is the node's explicit allowlist of host systemd
+	// units (e.g. ollama.service) that a job-scoped reservation MAY stop and
+	// restore (citadel-cli#2368). An external unit absent from this list is
+	// never touched; if it is the only way to satisfy a budget the reservation
+	// fails with an explicit refusal. The per-entry eviction markers are the
+	// durable reservation for that unit, mirroring the service-side tags.
+	EvictableExternalUnits []manifestExternalUnit `yaml:"evictable_external_units,omitempty"`
 	// ModelStore / ModelStoreAllowForeignOwner mirror cmd/manifest.go
 	// CitadelManifest (aceteam-ai/citadel-cli#2203): the operator-configured
 	// model store root per engine, read by modelStoreConfigFromManifestFile.
 	ModelStore                  map[string]string `yaml:"model_store,omitempty"`
 	ModelStoreAllowForeignOwner []string          `yaml:"model_store_allow_foreign_owner,omitempty"`
+}
+
+// manifestExternalUnit is one host systemd unit in the node's eviction
+// allowlist. The evicted_* fields are written only by reservation.go; an
+// operator normally declares just unit.
+type manifestExternalUnit struct {
+	Unit string `yaml:"unit"`
+	// EvictedByJob / EvictedModels / EvictedUntil are the durable hold: which
+	// reservation stopped the unit, which served models callers must be told
+	// about, and the job's deadline when one was declared. Release and startup
+	// reconciliation clear all three together, exactly like the service tags.
+	EvictedByJob  string   `yaml:"evicted_by_job,omitempty"`
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
 }
 
 // pinnedSet returns the pinned_services allowlist as a set for O(1) lookup,
@@ -73,6 +94,12 @@ type manifestService struct {
 	// struct) by Reserve/Release/ReconcileOrphanedReservations (reservation.go).
 	EvictedByJob       string `yaml:"evicted_by_job,omitempty"`
 	EvictedPriorStatus string `yaml:"evicted_prior_status,omitempty"`
+	// EvictedModels/EvictedUntil are the caller-facing half of the same hold
+	// (citadel-cli#2368): the models the stopped engine served, and the job's
+	// deadline when known. They let the mesh client port answer model_held
+	// while the engine is down; both are cleared with the other tags.
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
 	// Bind mirrors cmd/manifest.go Service.Bind: the aceteam-ai/citadel-cli#1023
 	// per-service host-bind escape hatch ("all"/"loopback"). serviceStart's docker
 	// branch injects it as CITADEL_<SVC>_BIND at `docker compose up` via
@@ -1415,6 +1442,12 @@ func buildPreemptCandidates(st *status.NodeStatus, exclude string, pinned map[st
 		if s.Name == exclude || s.Status != status.ServiceStatusRunning {
 			continue
 		}
+		// Host-managed engines are NOT part of deploy preemption: citadel did
+		// not start them and must not stop them for a SERVICE_START. Job-scoped
+		// reservations opt them in separately, per allowlisted unit (#2368).
+		if s.ExternalUnit != "" {
+			continue
+		}
 		var vram uint64
 		if s.Footprint != nil {
 			vram = s.Footprint.VRAMBytes
@@ -2085,12 +2118,37 @@ func (h *ServiceHandler) setDesiredStatusInManifestFile(name, status string) err
 // before eviction, so a restore reinstates that exact prior durable intent
 // instead of unconditionally clearing it.
 //
-// jobID == "" clears both markers (used by Release/reconcile once a restore
-// succeeds, and by an explicit operator SERVICE_STOP/SERVICE_START). Like
-// setDesiredStatusInManifestFile, this is yaml.Node surgery, not a struct
+// jobID == "" clears all reservation markers (used by Release/reconcile once a
+// restore succeeds, and by an explicit operator SERVICE_STOP/SERVICE_START).
+// Like setDesiredStatusInManifestFile, this is yaml.Node surgery, not a struct
 // round-trip, so node:, capabilities:, and any operator-defined fields survive
 // the rewrite. Returns an error if the service is not present.
 func (h *ServiceHandler) setEvictedMarkersInManifestFile(name, jobID, priorStatus string) error {
+	return h.setReservationMarkersInManifestFile("services", "name", name, jobID, priorStatus, nil, "")
+}
+
+// setServiceHoldMarkersInManifestFile additionally records the models the
+// evicted service served and (when the job declared one) its deadline, so the
+// mesh client port can answer model_held for this exact model (citadel-cli
+// #2368). It shares the single marker writer with the plain #832 path.
+func (h *ServiceHandler) setServiceHoldMarkersInManifestFile(name, jobID, priorStatus string, models []string, until string) error {
+	return h.setReservationMarkersInManifestFile("services", "name", name, jobID, priorStatus, models, until)
+}
+
+// setExternalUnitEvictionMarkersInManifestFile tags one allowlisted host unit.
+// ("" jobID clears it.) Unlike a manifest service there is no desired_status;
+// the marker itself says the unit was stopped by this reservation and must be
+// started again on Release/reconcile.
+func (h *ServiceHandler) setExternalUnitEvictionMarkersInManifestFile(unit, jobID string, models []string, until string) error {
+	return h.setReservationMarkersInManifestFile("evictable_external_units", "unit", unit, jobID, "", models, until)
+}
+
+// setReservationMarkersInManifestFile is the one yaml.Node-surgery writer for
+// both reservation kinds: a service inside `services` keyed by name, and a host
+// unit inside `evictable_external_units` keyed by unit. Keeping one writer is
+// deliberate — the two markers must have identical set/clear behavior, and the
+// durable tag is the reservation.
+func (h *ServiceHandler) setReservationMarkersInManifestFile(section, idKey, idValue, jobID, priorStatus string, models []string, until string) error {
 	path := filepath.Join(h.ConfigDir, "citadel.yaml")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -2109,25 +2167,25 @@ func (h *ServiceHandler) setEvictedMarkersInManifestFile(name, jobID, priorStatu
 		return fmt.Errorf("manifest root is not a mapping in %s", path)
 	}
 
-	var servicesSeq *yaml.Node
+	var seq *yaml.Node
 	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value == "services" {
-			servicesSeq = root.Content[i+1]
+		if root.Content[i].Value == section {
+			seq = root.Content[i+1]
 			break
 		}
 	}
-	if servicesSeq == nil || servicesSeq.Kind != yaml.SequenceNode {
-		return fmt.Errorf("service %q not found in manifest", name)
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return fmt.Errorf("%s entry for %q not found in manifest", section, idValue)
 	}
 
 	found := false
-	for _, item := range servicesSeq.Content {
+	for _, item := range seq.Content {
 		if item.Kind != yaml.MappingNode {
 			continue
 		}
 		isTarget := false
 		for j := 0; j+1 < len(item.Content); j += 2 {
-			if item.Content[j].Value == "name" && item.Content[j+1].Value == name {
+			if item.Content[j].Value == idKey && item.Content[j+1].Value == idValue {
 				isTarget = true
 				break
 			}
@@ -2138,10 +2196,12 @@ func (h *ServiceHandler) setEvictedMarkersInManifestFile(name, jobID, priorStatu
 		found = true
 		setManifestScalarField(item, "evicted_by_job", jobID)
 		setManifestScalarField(item, "evicted_prior_status", priorStatus)
+		setManifestStringListField(item, "evicted_models", models)
+		setManifestScalarField(item, "evicted_until", until)
 		break
 	}
 	if !found {
-		return fmt.Errorf("service %q not found in manifest", name)
+		return fmt.Errorf("%s entry for %q not found in manifest", section, idValue)
 	}
 
 	var buf bytes.Buffer
@@ -2154,6 +2214,37 @@ func (h *ServiceHandler) setEvictedMarkersInManifestFile(name, jobID, priorStatu
 		return err
 	}
 	return h.writeManifestBytes(path, buf.Bytes())
+}
+
+// setManifestStringListField sets a string list key on an already-located
+// mapping node, or removes it when values is empty. An existing scalar is
+// replaced (never appended to) so a malformed/older value cannot accumulate.
+func setManifestStringListField(item *yaml.Node, key string, values []string) {
+	idx := -1
+	for j := 0; j+1 < len(item.Content); j += 2 {
+		if item.Content[j].Value == key {
+			idx = j
+			break
+		}
+	}
+	if len(values) == 0 {
+		if idx >= 0 {
+			item.Content = append(item.Content[:idx], item.Content[idx+2:]...)
+		}
+		return
+	}
+	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	for _, value := range values {
+		seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
+	}
+	if idx >= 0 {
+		item.Content[idx+1] = seq
+		return
+	}
+	item.Content = append(item.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		seq,
+	)
 }
 
 // setManifestScalarField sets (value != "") or clears (value == "") a single

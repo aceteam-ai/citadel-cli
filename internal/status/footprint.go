@@ -14,6 +14,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/apps"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	nativesvc "github.com/aceteam-ai/citadel-cli/internal/services"
 )
 
 // footprintCollectTimeout bounds the batched stats/nvidia-smi execs so a hung
@@ -701,6 +702,75 @@ func (c *Collector) attachFootprints(status *NodeStatus) {
 			c.attachDerivedIdle(cn, &fpCopy, &status.Apps[r.appIdx].IdleState)
 		}
 	}
+
+	c.attachExternalFootprints(status)
+}
+
+// attachExternalFootprints attributes live GPU memory to host-managed engines
+// (systemd ollama.service, adopted vLLM, ...). Docker stats cannot see those
+// processes, so without this pass an external engine would plan as a 0-byte
+// candidate and reservations would silently ignore the VRAM it holds. Only the
+// externally-supervised PIDs are queried; a citadel-started process is already
+// covered by the container/subtree path above.
+func (c *Collector) attachExternalFootprints(status *NodeStatus) {
+	pidsByName := map[string][]int{}
+	for _, svc := range status.Services {
+		if svc.Status != ServiceStatusRunning || svc.ExternalUnit == "" {
+			continue
+		}
+		_, pids, ok := nativesvc.ExternalServiceProcesses(svc.Name)
+		if ok && len(pids) > 0 {
+			pidsByName[svc.Name] = pids
+		}
+	}
+	if len(pidsByName) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), footprintCollectTimeout)
+	defer cancel()
+	footprints := CollectProcessFootprints(ctx, pidsByName)
+	for i := range status.Services {
+		fp, ok := footprints[status.Services[i].Name]
+		if !ok {
+			continue
+		}
+		fpCopy := fp
+		status.Services[i].Footprint = &fpCopy
+	}
+}
+
+// CollectProcessFootprints returns VRAM/GPU utilization for processes that do
+// not belong to a container. It is the external-unit counterpart of
+// CollectFootprints: one nvidia-smi read for all named process sets, with each
+// service's VRAM summed over its own PIDs and their children (an engine's
+// worker processes usually hold the actual allocations). CPU/RAM are left
+// unknown because there is no container stats row for them.
+func CollectProcessFootprints(ctx context.Context, pidsByName map[string][]int) map[string]ServiceFootprint {
+	if len(pidsByName) == 0 {
+		return map[string]ServiceFootprint{}
+	}
+	pidVRAM, gpuUtil, hasGPU := collectGPUFootprint(ctx)
+	var procChildren map[int][]int
+	if hasGPU {
+		procChildren = readProcChildren()
+	}
+	out := make(map[string]ServiceFootprint, len(pidsByName))
+	for name, pids := range pidsByName {
+		fp := ServiceFootprint{CPUPercent: -1, GPUUtilPercent: -1, HasGPU: hasGPU}
+		if hasGPU {
+			fp.GPUUtilPercent = gpuUtil
+			seen := map[int]struct{}{}
+			for _, pid := range pids {
+				for member := range pidSubtree(pid, procChildren) {
+					seen[member] = struct{}{}
+				}
+			}
+			fp.VRAMBytes = attributeVRAM(pidVRAM, seen)
+		}
+		out[name] = fp
+	}
+	return out
 }
 
 // attachDerivedIdle fills in a per-service idle signal when the metrics-based

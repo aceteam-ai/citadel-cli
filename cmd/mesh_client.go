@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/mesh"
 	"github.com/aceteam-ai/citadel-cli/internal/meshclient"
 	"github.com/aceteam-ai/citadel-cli/internal/meshtransfer"
@@ -209,6 +210,14 @@ func planMeshChatHTTP(cfgDir string, supported bool) ([]meshChatHTTPPlan, string
 // model. table is the kernel socket table (nil means the real one; tests inject
 // one). It returns one channel per started listener (nil when none start).
 func startMeshChatClientHTTP(ctx context.Context, cfgDir string, handler http.Handler, table meshclient.SocketTable, logf func(string, ...any)) []<-chan error {
+	return startMeshChatClientHTTPWithHold(ctx, cfgDir, handler, table, logf, nil)
+}
+
+// startMeshChatClientHTTPWithHold is startMeshChatClientHTTP plus the local
+// job-scoped reservation lookup. When a lane's model is held, the lane answers
+// 503/model_held instead of forwarding to a peer whose engine this node evicted
+// (citadel-cli#2368). A nil lookup leaves every lane's behavior unchanged.
+func startMeshChatClientHTTPWithHold(ctx context.Context, cfgDir string, handler http.Handler, table meshclient.SocketTable, logf func(string, ...any), held func(string) (meshclient.ModelHold, bool)) []<-chan error {
 	plans, reason := planMeshChatHTTP(cfgDir, meshclient.Supported)
 	if len(plans) == 0 {
 		if reason != "" {
@@ -225,7 +234,7 @@ func startMeshChatClientHTTP(ctx context.Context, cfgDir string, handler http.Ha
 				Addr:        net.JoinHostPort("127.0.0.1", strconv.Itoa(p.Port)),
 				AllowedUIDs: p.UIDs,
 				Table:       table,
-				Handler:     meshclient.NewPinnedHandler(handler, p.Target, p.Model),
+				Handler:     meshclient.NewPinnedHandlerWithHold(handler, p.Target, p.Model, held),
 				Logf:        logf,
 
 				MaxInFlight:     p.MaxInFlight,
@@ -243,6 +252,23 @@ func startMeshChatClientHTTP(ctx context.Context, cfgDir string, handler http.Ha
 		}(p)
 	}
 	return dones
+}
+
+// modelHoldLookup adapts jobs.ServiceHandler.HeldModel to meshclient's
+// dependency-free hold type. Read errors degrade to "not held": a mesh lane
+// must not turn a transient manifest problem into a permanent 503, and the
+// forwarding path will still report the peer's real state.
+func modelHoldLookup(h *jobs.ServiceHandler) func(string) (meshclient.ModelHold, bool) {
+	if h == nil {
+		return nil
+	}
+	return func(model string) (meshclient.ModelHold, bool) {
+		hold, ok, err := h.HeldModel(model)
+		if err != nil || !ok {
+			return meshclient.ModelHold{}, false
+		}
+		return meshclient.ModelHold{JobID: hold.JobID, Until: hold.Until}, true
+	}
 }
 
 // resolveMeshClientSocket picks the socket a caller should use: the --socket

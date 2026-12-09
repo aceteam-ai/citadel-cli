@@ -2987,7 +2987,9 @@ func runWork(cmd *cobra.Command, args []string) {
 	meshChatHandler := newMeshClientHandler(meshGatewayPortFor(loadMeshChatQuiet(meshChatCfgDir)))
 	startMeshChatClientSocket(ctx, meshChatCfgDir, meshChatHandler, Log)
 	// Per-lane loopback HTTP endpoints (client_http), same lifecycle and handler.
-	startMeshChatClientHTTP(ctx, meshChatCfgDir, meshChatHandler, nil, Log)
+	// They share the reservation handler so a model this node has evicted answers
+	// 503/model_held instead of forwarding into a dead peer engine (#2368).
+	startMeshChatClientHTTPWithHold(ctx, meshChatCfgDir, meshChatHandler, nil, Log, modelHoldLookup(reservationHandler))
 
 	// Start usage syncer if store is available
 	if usageStore != nil {

@@ -335,11 +335,41 @@ func (e *ErrNativeExternallyManaged) Error() string {
 // stopMatchingProcesses (never a command-line substring, #696), so it can only
 // flag the actual engine process, not a `journalctl -u ollama` lookalike.
 func matchingProcessExternallyManaged(service NativeService) (string, bool) {
-	entries, err := listProcesses()
-	if err != nil {
+	unit, _, external := externalServiceProcesses(service)
+	return unit, external
+}
+
+// ExternalSupervisorUnitForService reports the host systemd unit owning a live
+// process for this native service, when that process is managed outside citadel.
+// It is the read-side counterpart of ErrNativeExternallyManaged and feeds
+// status.ServiceInfo.ExternalUnit, the allowlist key for host-unit eviction.
+func ExternalSupervisorUnitForService(serviceName string) (string, bool) {
+	service, ok := NativeServices[serviceName]
+	if !ok {
 		return "", false
 	}
+	return matchingProcessExternallyManaged(service)
+}
+
+// ExternalServiceProcesses returns the host unit and every live PID matching
+// this service that belongs to an external supervisor. Reservation planning
+// uses the PIDs to attribute live nvidia-smi VRAM to a host-managed engine.
+func ExternalServiceProcesses(serviceName string) (string, []int, bool) {
+	service, ok := NativeServices[serviceName]
+	if !ok {
+		return "", nil, false
+	}
+	return externalServiceProcesses(service)
+}
+
+func externalServiceProcesses(service NativeService) (string, []int, bool) {
+	entries, err := listProcesses()
+	if err != nil {
+		return "", nil, false
+	}
 	self := os.Getpid()
+	var unit string
+	var pids []int
 	for _, entry := range entries {
 		if entry.pid <= 1 || entry.pid == self {
 			continue
@@ -347,11 +377,17 @@ func matchingProcessExternallyManaged(service NativeService) (string, bool) {
 		if !processMatchesService(service, entry.cmdline) {
 			continue
 		}
-		if unit, external := externalSupervisorUnit(entry.pid); external {
-			return unit, true
+		if owner, external := externalSupervisorUnit(entry.pid); external {
+			if unit == "" {
+				unit = owner
+			}
+			pids = append(pids, entry.pid)
 		}
 	}
-	return "", false
+	if len(pids) == 0 {
+		return "", nil, false
+	}
+	return unit, pids, true
 }
 
 // stopMatchingProcesses is the fallback for an engine citadel did not start.

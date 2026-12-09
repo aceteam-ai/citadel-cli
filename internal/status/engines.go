@@ -152,6 +152,12 @@ func (c *Collector) collectManagedEngineStatus(running map[string]bool) []Servic
 			Port:   port,
 			Health: HealthStatusOK,
 		}
+		// A host-managed engine (systemd ollama.service, an adopted vLLM, ...)
+		// is an external unit: reservation planning may evict it only when the
+		// node allowlists that exact unit (citadel-cli#2368).
+		if unit, ok := nativesvc.ExternalSupervisorUnitForService(name); ok {
+			info.ExternalUnit = unit
+		}
 		responded := false
 		probeAttempted := c.idleTracker != nil || c.modelDiscovery != nil
 

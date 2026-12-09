@@ -748,6 +748,13 @@ type ServiceInfo struct {
 	// The platform reads this to show pinned vs preemptible per node.
 	Pinned bool `json:"pinned,omitempty"`
 
+	// ExternalUnit names the host systemd unit owning this engine's process when
+	// citadel did NOT start it (e.g. "ollama.service"). It is the allowlist key
+	// and stop/start target for job-scoped reservations (citadel-cli#2368):
+	// units absent from the node's evictable_external_units are never touched.
+	// Omitted for ordinary citadel-managed services.
+	ExternalUnit string `json:"external_unit,omitempty"`
+
 	// Resident reports whether an installed serving engine's model is currently
 	// loaded and serving (container up) as opposed to merely installed-and-
 	// swappable (container stopped). Populated ONLY when model hotswap is enabled
