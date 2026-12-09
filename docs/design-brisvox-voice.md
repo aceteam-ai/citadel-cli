@@ -52,13 +52,15 @@ Three source findings change the work from "deploy the image":
   chunked raw 24 kHz PCM16. Our sidecar synthesizes a whole utterance, encodes
   it to opus, mp3 or wav, and rejects any other format with a 400. The spike
   used upstream's Kokoro-FastAPI server, not ours (section 4.2).
-- **Brisvox has no per-session LLM, voice or tool configuration.** Providers
-  are built once per process from one agent file; a session token's `agent`
-  claim is metadata only. A per-agent brain or cloned voice means one engine
-  profile per agent configuration, or an upstream change (section 6).
+- **Brisvox has no per-session LLM model or TTS voice.** Providers are built
+  once per process from one agent file; a session token's `agent` claim is
+  metadata only. A per-agent brain or cloned voice means one engine profile per
+  (brain, voice) pair, or an upstream change (section 6). The prompt, tools and
+  greeting, by contrast, are per call through the agent link.
 - **Brisvox's MCP client uses one static bearer per server, shared by every
-  call.** It cannot carry a call-scoped key, so it is not the tool seam we use
-  (section 8).
+  call.** It cannot carry a call-scoped key. The agent link (one WebSocket per
+  call, from the engine to an agent server) can, so a Citadel-owned agent
+  server is the tool and prompt seam (sections 8 and 9).
 
 ## 2. Evidence tiers
 
@@ -90,7 +92,7 @@ voice, our own TTS sidecars, a hosted or larger LLM, and the bridge-to-node hop.
 | Image | `ghcr.io/bilal07karadeniz/brisvox-server`, amd64 and arm64; the local stack pins `v0.1.4@sha256:88cd4751...` | [local compose][local-compose] |
 | Base images | `rust:1.99.0-slim-trixie`, `python:3.12-slim-trixie`, `debian:trixie-slim`, by tag only | [Dockerfile][dockerfile] |
 | glibc | Source says glibc 2.38 or newer and GCC 13 libstdc++ (bookworm fails to link). The issue says 2.39; confirm on the built image | [Dockerfile][dockerfile] |
-| Release features | `all-providers,call-control,smart-turn-ort,mcp,webrtc`; no `sip` | [Dockerfile][dockerfile] |
+| Release features | Reported as `all-providers,call-control,smart-turn-ort,mcp,webrtc` for the release image, no `sip`; the Dockerfile default omits `webrtc`. Confirm against the release workflow | `.github/workflows/release.yml` (to verify) |
 | Build-time models | Smart Turn v3.2 CPU ONNX from a mutable `main` ref, guarded by sha256 `2bb02631...`; Silero VAD v6.2.3 compiled in. The ONNX Runtime binaries fetched by the `ort` crate had no URL or checksum in what was read | `scripts/models/fetch_models.py` |
 | Runtime downloads | None found | |
 
@@ -145,6 +147,26 @@ published off-host:
 - `BRISVOX_INSECURE_LISTENERS` is never set. A module test should refuse a
   compose file that sets it.
 - No Twilio, Telnyx, SIP, RTVI or WebRTC listener in the first phase.
+
+**Container networking is an open choice.** The engine must reach the node
+gateway (LLM), the TTS sidecar and the Citadel agent server, which listen on
+host loopback, and a container on a private compose network cannot reach host
+loopback. Options:
+
+1. **Per-module forwarder:** Citadel serves loopback-equivalent endpoints for
+   exactly those three targets on the module network's gateway address, and
+   admits only the module's container. Most contained; new Citadel code.
+2. **Shared network:** put the TTS sidecar and STT in the module's network and
+   reach them by service name; only the gateway and agent server need the
+   forwarder. Note the gateway would see a bridge source address, not
+   loopback, so its `/v1` gate would not admit the engine without a
+   credential.
+3. **Host network:** simplest, but every Brisvox default bind becomes a real
+   host bind, including the `0.0.0.0:8081` health listener, and the engine can
+   reach every loopback service on the node. Not recommended.
+
+Recommendation: option 1, decided in the build design with the port and
+admission details.
 
 ### 4.2 TTS
 
@@ -205,9 +227,10 @@ Which one is primary is a measurement decision (section 10).
 input:
 
 - A local engine (Ollama or vLLM) through the node gateway's
-  `/v1/chat/completions` on loopback. A loopback caller is admitted by the
-  gateway's `/v1` gate without extra credentials, and the gateway resolves
-  the model to the local engine and can swap one in.
+  `/v1/chat/completions`, which resolves the model to the local engine and can
+  swap one in. The gateway admits a loopback caller without credentials, but
+  the engine runs in a container, so it arrives through the forwarder in
+  section 4.1 and must be admitted there, not by source address.
 - A hosted model through the AceTeam gateway. That needs an API key in the
   engine's environment (`api_key_env`). The key must be scoped to inference
   for that org only, never a device token or a broad key.
@@ -239,16 +262,19 @@ description only.
 ### 5.1 First phase: voice pipeline behind the bridge
 
 ```
-carrier ==wss==> AceTeam bridge --(mesh, verified peer + per-call token)--> Citadel route --(loopback ws)--> Brisvox WS listener
+carrier ==wss==> AceTeam bridge --(mesh, verified peer + per-call token)--> Citadel route --(module network ws)--> Brisvox WS listener
                     |                                                            |
                     +-- approvals, consent, disclosure, captures, voice grant    +-- tool calls -> Citadel broker (section 8)
 ```
 
 - **Who terminates the carrier's `wss://`:** the AceTeam bridge, as today.
-- **Transport to the node:** Brisvox's generic WebSocket protocol (binary
-  PCM frames plus JSON control), not its Twilio listener. The bridge converts
-  mu-law 8 kHz as it does now, or passes 8 kHz through if the generic protocol
-  accepts it (to verify against [WEBSOCKET_PROTOCOL][ws-doc]).
+- **Transport to the node:** Brisvox's generic WebSocket protocol, not its
+  Twilio listener. One connection is one call; binary frames carry audio,
+  text frames carry JSON control. The `start` message accepts
+  `encoding: "mulaw"` at 8000 Hz, so the bridge can pass carrier audio through
+  without transcoding, and the engine resamples TTS output to the call rate
+  ([WEBSOCKET_PROTOCOL][ws-doc]). The token goes in the `Authorization`
+  header, never the `?token=` query form, so it stays out of access logs.
 - **Mesh origin is not an identity.** Repo rule: a mesh source address is not
   a credential. The node-side route must verify the caller. Two options:
   1. Register the route on the status server's mTLS control listener behind
@@ -257,6 +283,10 @@ carrier ==wss==> AceTeam bridge --(mesh, verified peer + per-call token)--> Cita
      before relying on it.
   2. A gateway route that verifies the peer through WhoIs (stable device and
      owner id) the way `v1AuthMiddleware` does, plus the token below.
+
+  WhoIs identifies the mesh peer that connected, which may be a relay rather
+  than the bridge itself. The per-call token is what binds the connection to
+  one call.
 - **Per call:** the backend mints a Brisvox session token
   (`aud: brisvox-ws`, `sid` = random per call, TTL 30 to 120 s, `agent` = the
   engine profile, `max_s` = the call cap) and sends it with the connection.
@@ -315,18 +345,21 @@ Each agent picks a brain (hosted via the AceTeam gateway, or a local node
 model) and a voice (a consented clone, or the default). Brisvox builds its
 providers once per process from `BRISVOX_AGENT_FILE`; the token's `agent` claim
 does not select an agent file ([CONFIG][config]). Hot reload applies to new
-calls, but globally.
+calls, but globally. The system prompt, initial context, greeting and tools
+are per call through the agent link's `session.accept` ([AGENT_PROTOCOL][agent-doc]),
+so only the LLM provider and model and the TTS voice are per process.
 
 Options:
 
-1. **One engine profile per distinct (brain, voice, prompt) configuration**,
-   rendered by Citadel from AceTeam-supplied agent settings, each a separate
-   container or process with its own small session cap. Simple and works with
+1. **One engine profile per distinct (brain, voice) pair**, rendered by
+   Citadel from AceTeam-supplied agent settings, each a separate container or
+   process with its own small session cap. Agents that share a brain and voice
+   share a profile and differ only by what the agent link sends. Works with
    upstream as is. Cost: about 290 MB of RAM per profile in the spike, and a
-   profile start before the first call to a new agent.
+   profile start before the first call that needs a new pair.
 2. A Citadel loopback shim as the LLM and TTS `base_url`, routing per session.
-   This only works if Brisvox passes a session identifier on provider
-   requests, which was not found in source. Do not build it on a guess.
+   Only possible if Brisvox passes a session identifier on provider requests;
+   to verify in source before considering it.
 3. An upstream change for per-session provider selection. Best long-term, not
    in our control.
 
@@ -371,12 +404,20 @@ link (SDK over WebSocket, `BRISVOX_AGENT_URL`), and MCP with a static
 
 The MCP path cannot carry a call-scoped key, so it is not used. Proposal:
 
-- Brisvox's agent link points at a **node-local Citadel tool broker** on
-  loopback. Each `tool.call` carries the session and an `idempotency_key`.
-- The broker maps the session to the call-scoped AceTeam key that the bridge
-  delivered with the call, resolves the tool against an allowlist for that
-  agent and call phase, and forwards to AceTeam. The key expires with the
-  call. The model never sees a URL, credential or path.
+- Brisvox's agent link (`BRISVOX_AGENT_URL`) points at a **Citadel agent
+  server**, reached through the forwarder in section 4.1. The engine opens one
+  WebSocket per call and sends `session.start` with the session id and agent;
+  the agent server answers `session.accept` with that call's prompt, greeting
+  and tool declarations (at most 64, each `read_only` or `side_effect`, with
+  an optional `confirm`). `BRISVOX_AGENT_TOKEN` authenticates the engine to
+  the agent server; it is static, so it proves "this module", not "this call".
+- The agent server maps the session to the call-scoped AceTeam key that the
+  bridge delivered with the call, resolves each `tool.call` against the
+  allowlist for that agent and call phase, and forwards to AceTeam. The key
+  expires with the call. The model never sees a URL, credential or path.
+- To verify: that `session.start.session_id` is the signed token `sid` (the
+  token's claims reach the call's metadata, per [SECURITY][sec]). If it is
+  not, the mapping needs another signed value, such as a `meta` claim.
 - Brisvox's idempotency key is FNV-1a 64-bit over (session, turn epoch, call
   id), unique per process only. The broker derives its own durable key from
   the AceTeam call id plus Brisvox's key, so a retried side effect after an
@@ -412,10 +453,12 @@ on the realtime bridges behind a transport seam.
 
 Recommendation: **the phase state machine stays in AceTeam.** Brisvox is the
 voice pipeline that receives the current phase's prompt and tool allowlist.
-Open item: whether the agent link lets an external controller swap the prompt
-and tools mid-call. If it does not, phase changes need either an upstream
-feature or a restart of the session context, which costs latency. Verify
-before the first-phase build.
+The agent link supports this: `context.update` replaces the system prompt
+and appends messages, and `tools.set` narrows the offered tools, both applied
+at the next safe point before a response starts. The Citadel agent server
+relays phase changes from AceTeam as those two commands. What is not
+established is the latency of a phase change and how it interacts with a
+response already speaking; measure it with the other call tests.
 
 ## 10. Phone-audio STT selection (question (f), owner input)
 
@@ -509,9 +552,10 @@ fabric and its tool authority well.
    route's authentication choice (mTLS control listener or WhoIs plus token).
 2. Choose the TTS path: a streaming `pcm` route in our `kokoro-service`, or a
    pinned Kokoro-FastAPI in the module.
-3. Accept one engine profile per agent configuration for the first phase.
-4. Accept the agent-link tool broker with call-scoped keys, and the rule that
-   spoken confirmation is not human approval.
+3. Accept one engine profile per (brain, voice) pair for the first phase,
+   and the container networking choice (section 4.1).
+4. Accept the Citadel agent server with call-scoped keys as the prompt, phase
+   and tool seam, and the rule that spoken confirmation is not human approval.
 5. Decide whether a grant revoked mid-call ends the call.
 6. Ratify the measurement plan in section 14 and its thresholds, and approve
    the hardware it runs on.
@@ -527,6 +571,7 @@ the native acceptance run.
 [ops]: https://github.com/bilal07karadeniz/brisvox/blob/8d1b4687b2d33474865fd8af74acc9b278885fa3/docs/OPERATIONS.md
 [sec]: https://github.com/bilal07karadeniz/brisvox/blob/8d1b4687b2d33474865fd8af74acc9b278885fa3/docs/SECURITY.md
 [config]: https://github.com/bilal07karadeniz/brisvox/blob/8d1b4687b2d33474865fd8af74acc9b278885fa3/docs/CONFIG.md
+[agent-doc]: https://github.com/bilal07karadeniz/brisvox/blob/8d1b4687b2d33474865fd8af74acc9b278885fa3/docs/AGENT_PROTOCOL.md
 [tools]: https://github.com/bilal07karadeniz/brisvox/blob/8d1b4687b2d33474865fd8af74acc9b278885fa3/docs/TOOLS.md
 [ws-doc]: https://github.com/bilal07karadeniz/brisvox/blob/8d1b4687b2d33474865fd8af74acc9b278885fa3/docs/WEBSOCKET_PROTOCOL.md
 [tts-doc]: https://github.com/bilal07karadeniz/brisvox/blob/8d1b4687b2d33474865fd8af74acc9b278885fa3/docs/providers/openai-speech.md
