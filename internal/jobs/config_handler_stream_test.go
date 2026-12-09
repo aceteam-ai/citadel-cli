@@ -2,6 +2,8 @@ package jobs
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -122,5 +124,82 @@ func TestApplyDeviceConfigSharedQueueAppliesDisable(t *testing.T) {
 	}
 	if p.Console || p.Desktop || p.Files || p.Shell {
 		t.Fatalf("a disable from a shared queue was not applied: %+v", p)
+	}
+}
+
+// hostGrantCases are the turn-ons beyond the four surfaces that the setup
+// posture also refuses: each must be dropped from a shared queue.
+var hostGrantCases = []struct {
+	key     string
+	cfg     DeviceConfig
+	dropped func(DeviceConfig) bool
+}{
+	{"egressRelay", DeviceConfig{EgressRelay: boolPtr(true)}, func(c DeviceConfig) bool { return c.EgressRelay == nil }},
+	{"egressAllowLan", DeviceConfig{EgressAllowLan: boolPtr(true)}, func(c DeviceConfig) bool { return c.EgressAllowLan == nil }},
+	{"vncEnabled", DeviceConfig{VNCEnabled: true, VNCPassword: "chosen"}, func(c DeviceConfig) bool { return !c.VNCEnabled && c.VNCPassword == "" }},
+	{"services", DeviceConfig{Services: []string{"ollama"}}, func(c DeviceConfig) bool { return len(c.Services) == 0 && !c.AutoStartServices }},
+	{"services", DeviceConfig{AutoStartServices: true}, func(c DeviceConfig) bool { return !c.AutoStartServices }},
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// TestDeviceConfigStreamFilterHostGrants: VNC with its password, the egress
+// relay and its LAN destinations, and services are dropped from a shared queue
+// and kept on this node's own stream.
+func TestDeviceConfigStreamFilterHostGrants(t *testing.T) {
+	for _, c := range hostGrantCases {
+		t.Run(c.key+"/shared", func(t *testing.T) {
+			cfg := c.cfg
+			out := applyDeviceConfigStreamFilter("jobs:v1:shell:org_test", &cfg)
+			if !strings.Contains(out, "Dropped "+c.key) {
+				t.Fatalf("no drop line for %s: %q", c.key, out)
+			}
+			if !c.dropped(cfg) {
+				t.Fatalf("%s survived a shared queue: %+v", c.key, cfg)
+			}
+		})
+		t.Run(c.key+"/per-node", func(t *testing.T) {
+			cfg := c.cfg
+			if out := applyDeviceConfigStreamFilter(perNodeStreamQueue, &cfg); out != "" {
+				t.Fatalf("per-node %s was dropped: %q", c.key, out)
+			}
+			if c.dropped(cfg) {
+				t.Fatalf("per-node %s was cleared: %+v", c.key, cfg)
+			}
+		})
+	}
+	t.Run("turn-off kept from a shared queue", func(t *testing.T) {
+		cfg := DeviceConfig{EgressRelay: boolPtr(false), EgressAllowLan: boolPtr(false)}
+		if out := applyDeviceConfigStreamFilter("jobs:v1:shell:org_test", &cfg); out != "" {
+			t.Fatalf("a turn-off was dropped: %q", out)
+		}
+		if cfg.EgressRelay == nil || *cfg.EgressRelay || cfg.EgressAllowLan == nil || *cfg.EgressAllowLan {
+			t.Fatalf("a turn-off was changed: %+v", cfg)
+		}
+	})
+}
+
+// TestApplyDeviceConfigSharedQueueDropsHostGrants: end to end through
+// Execute, a shared-queue job asking for VNC, the relay with LAN, and a
+// started service applies none of them and names each in the result.
+func TestApplyDeviceConfigSharedQueueDropsHostGrants(t *testing.T) {
+	h, dir := postureHandler(t, citadelconfig.DefaultPermissions())
+	out := runDeviceConfigFromQueue(t, h, "jobs:v1:shell:org_test", map[string]any{
+		"deviceName": "pc", "vncEnabled": true, "vncPassword": "chosen",
+		"egressRelay": true, "egressAllowLan": true,
+		"services": []string{"ollama"}, "autoStartServices": true,
+	})
+	for _, key := range []string{"vncEnabled", "egressRelay", "egressAllowLan", "services"} {
+		if !strings.Contains(out, "Dropped "+key) {
+			t.Errorf("no drop line for %s: %q", key, out)
+		}
+	}
+	for _, applied := range []string{"VNC server enabled", "Egress relay", "Started"} {
+		if strings.Contains(out, applied) {
+			t.Errorf("%q was applied from a shared queue: %q", applied, out)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "citadel.yaml")); strings.Contains(string(b), "ollama") {
+		t.Errorf("a service was added to the manifest from a shared queue:\n%s", b)
 	}
 }
