@@ -14,7 +14,7 @@ on:
     # a stacked child the same gates as a PR against main, including the
     # windows-latest job below. Other bases (for example a release or
     # personal branch) still get no PR CI.
-    branches: [main, 'feat/**', 'fix/**', 'docs/**', 'chore/**']
+    branches: [main, 'feat/**', 'fix/**', 'docs/**', 'chore/**', 'codex-citadel/**']
 
 # Cancel superseded runs on the same branch/PR so a force-push or rapid pushes
 # don't leave stale jobs occupying the limited self-hosted ARC runner pool.
@@ -61,7 +61,12 @@ jobs:
           fi
 
       - name: Release orchestration offline regressions
+        env:
+          CITADEL_REQUIRE_POWERSHELL: pwsh
         run: python3 -I -B -m unittest discover -s scripts -p 'test_release_*.py'
+
+      - name: Linux first-install signature flows
+        run: python3 -I -B -m unittest discover -s scripts -p 'test_bootstrap_install_signature.py'
 
       - name: go vet
         run: go vet ./...
@@ -73,13 +78,18 @@ jobs:
       - name: go build
         run: go build ./cmd/citadel
 
+      # Exercise the same mesh feature selection as packaged CLI builds.
+      # The tagged test asserts both the omitted server and retained client.
+      - name: Packaged mesh feature contract
+        run: go test -race -tags=ts_omit_peerapiserver ./internal/network/ -count=1
+
       - name: Media input contract replay (Python stdlib only)
         run: python3 -I -B -m unittest discover -s internal/mediainput -p test_contract.py
 
       - name: Point-cloud codec replay (Python stdlib only)
         run: python3 -I -B -m unittest discover -s internal/pointcloud -p test_codec.py
 
-      # -race gate for internal/jobs only (not repo-wide: -race is slow and
+      # Scoped -race gate for internal/jobs (not repo-wide: -race is slow and
       # other packages haven't been swept for races yet). This package hit a
       # real intra-test race (#810) that a plain `go test` never caught, so it
       # earns its own scoped, always-on race run rather than a one-off local
@@ -147,6 +157,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: macOS first-install signature flow
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          PATH="$(brew --prefix openssl@3)/bin:$PATH" python3 -I -B -m unittest discover -s scripts -p 'test_bootstrap_install_signature.py'
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -200,11 +216,94 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Optional Windows setup install and uninstall
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11.0 --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS install failed' }
+          go build -o citadel-setup-test.exe ./cmd/citadel
+          $setup = Join-Path $env:RUNNER_TEMP 'citadel-test-setup.exe'
+          $source = Join-Path $PWD 'citadel-setup-test.exe'
+          & 'C:\Program Files (x86)\NSIS\makensis.exe' '-V2' "-DOUTPUT_FILE=$setup" "-DSOURCE_EXE=$source" '-DVERSION=0.0.0' 'windows/installer.nsi'
+          if ($LASTEXITCODE -ne 0) { throw 'setup build failed' }
+          $installed = Join-Path $env:LOCALAPPDATA 'Citadel\citadel.exe'
+          $installDir = Split-Path $installed
+          New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+          $legacySource = Join-Path $env:WINDIR 'System32\whoami.exe'
+          Copy-Item $legacySource $installed
+          # A binary without the worker command must not block replacement.
+          $install = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "setup install failed: $($install.ExitCode)" }
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Citadel.lnk'
+          for ($i = 0; $i -lt 30; $i++) {
+            if ((Test-Path $installed) -and (Test-Path $shortcut)) { break }
+            Start-Sleep -Seconds 1
+          }
+          if (!(Test-Path $installed)) { throw "setup binary missing: $installed" }
+          if (!(Test-Path $shortcut)) { throw "setup shortcut missing: $shortcut" }
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+          if ($link.Arguments -ne 'local setup' -or $link.TargetPath -ne $installed) { throw 'Start menu command mismatch' }
+          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel'
+          if (!(Test-Path $uninstallKey)) { throw 'uninstall registration missing' }
+          # Hosted Windows jobs run as an administrator; model a per-user install owner.
+          $owner = (whoami).Trim()
+          & icacls.exe $installed /setowner $owner | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not set CI installer owner' }
+          & $installed worker autostart enable
+          if ($LASTEXITCODE -ne 0) { throw 'worker autostart setup failed' }
+          & $installed work --background
+          if ($LASTEXITCODE -ne 0) { throw 'background worker start failed' }
+          $running = @()
+          for ($i = 0; $i -lt 20; $i++) {
+            $running = @(Get-Process -Name citadel -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
+            if ($running.Count -gt 0) { break }
+            Start-Sleep -Seconds 1
+          }
+          if ($running.Count -eq 0) { throw 'installed worker did not stay running' }
+          $runValue = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' 'CitadelWorker'
+          if (!$runValue.Contains($installed)) { throw 'worker autostart entry missing' }
+          $reinstall = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($reinstall.ExitCode -ne 0) { throw "setup over running worker failed: $($reinstall.ExitCode)" }
+          & icacls.exe $installed /setowner $owner | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'could not set CI reinstall owner' }
+          & $installed work --background
+          if ($LASTEXITCODE -ne 0) { throw 'background worker restart failed' }
+          $data = Join-Path $env:LOCALAPPDATA 'Citadel\user-data-marker'
+          Set-Content $data 'keep'
+          $uninstall = Start-Process -FilePath (Join-Path $env:LOCALAPPDATA 'Citadel\Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ((Test-Path $installed) -or (Test-Path $shortcut) -or (Test-Path $uninstallKey)) { throw 'uninstall left setup files' }
+          if (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' 'CitadelWorker' -ErrorAction SilentlyContinue) { throw 'uninstall left worker autostart' }
+          if (!(Test-Path $data)) { throw 'uninstall removed user data' }
+          Remove-Item $data
+          # An old binary also must not block uninstall. Keep a Run entry owned
+          # by another installation to verify that uninstall leaves it alone.
+          $legacyInstall = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($legacyInstall.ExitCode -ne 0) { throw "legacy setup install failed: $($legacyInstall.ExitCode)" }
+          Copy-Item $legacySource $installed -Force
+          $otherRunValue = '"C:\OtherCitadel\citadel.exe" work --background'
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          New-ItemProperty $runKey -Name 'CitadelWorker' -Value $otherRunValue -PropertyType String -Force | Out-Null
+          $legacyUninstall = Start-Process -FilePath (Join-Path $installDir 'Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ((Test-Path $installed) -or (Test-Path $shortcut) -or (Test-Path $uninstallKey)) { throw 'legacy uninstall left setup files' }
+          if ((Get-ItemPropertyValue $runKey 'CitadelWorker') -ne $otherRunValue) { throw 'uninstall removed another installation autostart' }
+          Remove-ItemProperty $runKey 'CitadelWorker'
+
+      - name: Release installer signature verification
+        shell: pwsh
+        env:
+          CITADEL_REQUIRE_POWERSHELL: both
+        run: python -I -B -m unittest discover -s scripts -p 'test_release_install_signature.py'
+
       - name: go vet (local-mode packages)
         run: go vet ./internal/platform/ ./internal/localcobrowse/ ./internal/localviewer/ ./internal/localaudit/ ./internal/cobrowsestream/ ./internal/cobrowseprofile/ ./internal/nodevault/
 
       - name: Local co-browse service, owner lock, viewer and audit log
         run: go test ./internal/localcobrowse/... ./internal/localviewer/ ./internal/localaudit/ -count=1
+
+      - name: Local model engine manager and foreground runner
+        run: |
+          go test ./internal/localmodels/ -count=1
+          go test ./cmd/ -count=1 -run '^TestLocalModels'
 
       # Saved logins (aceteam#13503 S7): the profile store, its cross-process
       # LockFileEx lock and the #820 at-rest refusal.
@@ -220,7 +319,7 @@ jobs:
         run: go test ./cmd/ -count=1 -run '^(TestHarnessPaths|TestRenderBlocks|TestMerge|TestRunLocalConfig|TestDetectHarness|TestLocalDoctor|TestLocalAudit|TestLocalMCP|TestLocalMode|TestLocalStartOpens|TestLocalViewer|TestCollisionList|TestNewLocalMCPTools|TestLocalToolNamesDoNotCollide|TestNoLocalMCPToolCanApprove|TestLocalCommitPrompts|TestLocalPassphrase|TestLocalProfileStore|TestSecretReader|TestPassphraseWithSpaces|TestLocalStoreDirsArePrivate|TestSignalDuringClose|TestForget)'
 
       - name: Self-update recovery and swap (Windows-only paths)
-        run: go test ./internal/update/ -count=1 -v -run '^(TestRecoverInterruptedSwap_NoLockNoArtifactsIsSilent|TestRecoverInterruptedSwap_RefusesMissingValidatedLock|TestRecoverInterruptedSwap_ExposedWrapperIsWindowsScoped|TestRecoveryOwnerAuthority)$'
+        run: go test ./internal/update/ -count=1 -v -run '^(TestRecoverInterruptedSwap|TestAtomicReplaceWindows|TestRecoveryOwnerAuthority)'
 
       # #1867 setup-page enrollment and the per-user worker (#1873, #1876):
       # the node-dir trust check, the HKCU Run value, the supervisor and the
@@ -582,3 +681,80 @@ jobs:
             echo 'Torch 2.8.0 is prohibited by GHSA-vgrw-7cvw-pwgx'
             exit 1
           fi
+
+  # This executable is an unsigned preview. The release installer binds it to
+  # the CLI in a later slice. Run on every main push so a version-only release
+  # draft still has a same-run app artifact for that future binding.
+  windows-desktop:
+    name: Windows desktop app
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Detect desktop changes on pull requests
+        if: github.event_name == 'pull_request'
+        id: changes
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        with:
+          filters: |
+            desktop:
+              - 'desktop/**'
+              - '.github/workflows/ci.yml'
+
+      - name: Set up Node
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.21.1'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Use pinned Rust toolchain
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+
+      - name: Install frontend packages
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build frontend
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop
+        run: npm run build
+
+      - name: Rust tests
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+
+      - name: Build app without an installer
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        working-directory: desktop
+        run: npm run tauri -- build --no-bundle --ci
+
+      - name: Confirm the standalone executable
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        shell: pwsh
+        run: |
+          $app = 'desktop/src-tauri/target/release/citadel-desktop.exe'
+          if (!(Test-Path $app -PathType Leaf)) { throw "Missing $app" }
+          if ((Get-Item $app).Length -eq 0) { throw 'Empty desktop executable' }
+          if (Test-Path 'desktop/src-tauri/target/release/bundle') { throw 'Unexpected Tauri installer bundle' }
+
+      - name: Upload unsigned desktop preview
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: citadel-desktop-windows-amd64
+          path: desktop/src-tauri/target/release/citadel-desktop.exe
+          if-no-files-found: error
+          retention-days: 7

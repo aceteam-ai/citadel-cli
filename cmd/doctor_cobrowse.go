@@ -38,11 +38,19 @@ func productionBrowserReadinessProbes() browserReadinessProbes {
 func cobrowseReadiness(dir string, p browserReadinessProbes) []browserReadinessCheck {
 	values, err := readApplianceConfig(dir)
 	permissions, perr := config.LoadPermissionsStrict(dir)
-	active := values["browser_appliance"] == true || (perr == nil && permissions.SetupPosture == config.SetupPostureCobrowseOnly)
+	// The posture fails closed on a damaged permissions file, exactly as the
+	// worker's live gate does, so a damaged file that still holds the marker
+	// activates the checks here too (citadel-cli#1896).
+	active := config.SetupPostureActive(dir) || (err == nil && values["browser_appliance"] == true)
 	profile := browserReadinessCheck{name: "appliance profile", status: "INFO", detail: "not applied; browser checks are informational"}
 	if err != nil {
-		profile.status, profile.fatal = "FAIL", true
+		// A config.yaml read failure is fatal only when the posture marker is
+		// present or the profile is applied; a node that never applied the
+		// profile must not fail doctor over an unreadable config (citadel-cli#1896).
 		profile.detail = err.Error()
+		if active {
+			profile.status, profile.fatal = "FAIL", true
+		}
 	} else if active {
 		profile.status = "OK"
 		profile.detail = "applied"

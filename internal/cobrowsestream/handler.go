@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,15 @@ func (h *frameHolder) take() []byte {
 	return b
 }
 
+// peek returns the latest pending frame WITHOUT clearing it, or nil if none is
+// pending. The paced writer peeks so a frame deferred by the rate cap stays in
+// the holder for the trailing send; a newer frame simply overwrites it.
+func (h *frameHolder) peek() []byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.latest
+}
+
 // handleStream serves one viewer: it attaches CDP screencast to the addressed
 // session, streams JPEG frames to the viewer, and forwards the viewer's input
 // back to the session. Every exit path tears the CDP attachment down (defer
@@ -78,6 +88,20 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	// Two-speed frame pacing (citadel-cli#1631): the writer below caps sent
+	// frames at maxFPS while the stream is ACTIVE and at WatchFPS while merely
+	// watched, and never resends a frame byte-identical to the last one sent.
+	// Pacing lives ONLY in the writer; the CDP screencast acks stay immediate.
+	maxFPS := s.cfg.MaxFPS
+	if hint, ok := parseMaxFPSHint(r.URL.Query().Get("max_fps")); ok && hint < maxFPS {
+		maxFPS = hint // the start payload may cap the rate (e.g. 5 for free-plan orgs)
+	}
+	// The watching rate never exceeds the active cap: a small max_fps hint
+	// (e.g. 1) must slow the idle stream too, not just the active one.
+	watchFPS := min(s.cfg.WatchFPS, maxFPS)
+	actSess, _ := s.session.(SessionActivity)
+	var lastViewerInput atomic.Int64 // unix nanos of the latest viewer input; 0 = none
 
 	// Single-viewer gate: refuse a second viewer so input is never ambiguous.
 	// Claim BEFORE MarkAttached so a refused second viewer never touches state.
@@ -152,7 +176,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if cdp != nil {
 		if err := cdp.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
 			s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
-			return
+			if !hasTargets || !cdpClosedDuringSetup(cdp) {
+				return
+			}
+			current.Store(nil)
+			cdp.Close()
 		}
 	}
 
@@ -174,7 +202,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if mt == websocket.TextMessage {
-				if m, ok := parseInputMessage(data); ok && s.session.ViewerHasControl(id) {
+				if m, ok := parseInputMessage(data); ok {
+					// Any recognized input marks the viewer ACTIVE for the pacing
+					// window, whether or not it has control (observing counts).
+					lastViewerInput.Store(time.Now().UnixNano())
+					if !s.session.ViewerHasControl(id) {
+						continue
+					}
 					switch m.Type {
 					case InputTypeSelectProbe, InputTypeSelect:
 						c := current.Load()
@@ -286,6 +320,54 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		defer t.Stop()
 		fileTick = t.C
 	}
+	// Pacing state, written only by this writer loop: when the last frame went
+	// out, that frame's bytes (for identical-frame skipping), and the
+	// trailing-frame timer that delivers the settled screen once motion stops.
+	var lastSent time.Time
+	var lastSentFrame []byte
+	var paceTimer *time.Timer
+	var paceTick <-chan time.Time
+	defer func() {
+		if paceTimer != nil {
+			paceTimer.Stop()
+		}
+	}()
+
+	// sendFrame writes one BINARY frame and records it for pacing and dedup.
+	sendFrame := func(frame []byte) bool {
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			return false
+		}
+		lastSent = time.Now()
+		lastSentFrame = frame
+		return true
+	}
+
+	// frameInterval is the minimum gap between sent frames at the current
+	// speed: ACTIVE (viewer input within activeInputWindow, or an agent action
+	// within agentActionWindow) runs at maxFPS, watching at WatchFPS.
+	frameInterval := func() time.Duration {
+		active := lastViewerInput.Load() != 0 && time.Since(time.Unix(0, lastViewerInput.Load())) <= activeInputWindow
+		if !active && actSess != nil {
+			if at, ok := actSess.LastActionAt(id); ok && time.Since(at) <= agentActionWindow {
+				active = true
+			}
+		}
+		fps := watchFPS
+		if active {
+			fps = maxFPS
+		}
+		if fps <= 0 {
+			if active {
+				fps = defaultMaxFPS
+			} else {
+				fps = defaultWatchFPS
+			}
+		}
+		return time.Second / time.Duration(fps)
+	}
+
 	// sendFileChooser tells the viewer the pending chooser and staged files
 	// when they differ from the last frame sent (always once, so a viewer
 	// learns the node supports attach).
@@ -351,7 +433,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			sawScreencastFrame.Store(false)
 			if err := nc.startScreencast(s.cfg.Quality, s.cfg.MaxWidth, s.cfg.MaxHeight, s.cfg.EveryNth); err != nil {
 				s.logger.Printf("startScreencast failed for session=%s: %v", id, err)
-				return false
+				if !cdpClosedDuringSetup(nc) {
+					return false // a live page whose capture failed is refused
+				}
+				current.Store(nil)
+				nc.Close()
+				activeID, cdpDone = next.Active, nc.Done()
+				return true // enter the normal popup-close recovery path
 			}
 			activeID = next.Active
 			cdpDone = nc.Done()
@@ -441,12 +529,45 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				}()
 			}
 		case <-holder.signal:
-			frame := holder.take()
+			frame := holder.peek()
 			if frame == nil {
 				continue
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			if bytes.Equal(frame, lastSentFrame) {
+				continue // byte-identical to the last frame sent: never resend
+			}
+			if wait := frameInterval() - time.Since(lastSent); !lastSent.IsZero() && wait > 0 {
+				// Too soon: leave the frame in the holder (a newer one simply
+				// overwrites it) and arm the trailing timer so the settled
+				// screen still arrives once motion stops.
+				if paceTimer != nil {
+					paceTimer.Stop()
+				}
+				paceTimer = time.NewTimer(wait)
+				paceTick = paceTimer.C
+				continue
+			}
+			frame = holder.take()
+			if frame == nil || bytes.Equal(frame, lastSentFrame) {
+				continue
+			}
+			if !sendFrame(frame) {
+				return
+			}
+			paceTick = nil
+			if paceTimer != nil {
+				paceTimer.Stop()
+				paceTimer = nil
+			}
+		case <-paceTick:
+			// The pacing interval passed: deliver the latest frame so a stream
+			// that went quiet mid-motion still shows its settled screen.
+			paceTick = nil
+			frame := holder.take()
+			if frame == nil || bytes.Equal(frame, lastSentFrame) {
+				continue
+			}
+			if !sendFrame(frame) {
 				return
 			}
 		case <-ping.C:
@@ -465,6 +586,18 @@ const targetPollPeriod = 400 * time.Millisecond
 // targetCloseGrace bounds how long the stream waits, after the active page's
 // socket closes, for the session to move to another page.
 const targetCloseGrace = 2 * time.Second
+
+// A popup may close while the capture guard installs, before screencast starts.
+// Only a closed CDP connection gets the target-switch recovery path; a live
+// page with a mask failure still refuses capture.
+func cdpClosedDuringSetup(c *cdpClient) bool {
+	select {
+	case <-c.Done():
+		return true
+	case <-time.After(100 * time.Millisecond):
+		return false
+	}
+}
 
 // maxTargetReadFailures is how many consecutive page-list reads may fail before
 // the stream gives up on the session.
@@ -490,6 +623,21 @@ func (s *Server) sendTargets(conn *websocket.Conn, snap TargetSnapshot, last *[]
 	}
 	*last = b
 	return true
+}
+
+// parseMaxFPSHint decodes the optional max_fps hint a stream starter may carry
+// on the stream start (citadel-cli#1631; e.g. the control plane sends 5 for
+// free-plan orgs). Older starters send no hint, and anything unparseable or
+// non-positive is ignored so the configured default stands.
+func parseMaxFPSHint(v string) (int, bool) {
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // dispatchInput routes one decoded viewer input message to CDP.

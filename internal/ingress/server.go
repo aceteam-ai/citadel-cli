@@ -19,6 +19,8 @@ type Server struct {
 	isConnected func() bool // mesh connectivity (network.IsGlobalConnected in prod)
 	routesReady func() bool // routes fetched at least once (Client.FetchedOnce)
 	logf        func(format string, args ...any)
+
+	shutdownGrace time.Duration // drain window for graceful shutdown
 }
 
 // ServerConfig configures a Server.
@@ -29,6 +31,10 @@ type ServerConfig struct {
 	IsConnected func() bool
 	RoutesReady func() bool
 	Logf        func(format string, args ...any)
+	// ShutdownGrace bounds how long graceful shutdown waits for in-flight
+	// requests to drain before the remaining connections are force-closed.
+	// Optional; defaults to defaultShutdownGrace when <= 0.
+	ShutdownGrace time.Duration
 }
 
 // NewServer builds a Server.
@@ -50,7 +56,17 @@ func NewServer(cfg ServerConfig) *Server {
 		isConnected: cfg.IsConnected,
 		routesReady: cfg.RoutesReady,
 		logf:        logf,
+
+		shutdownGrace: shutdownGraceOr(cfg.ShutdownGrace),
 	}
+}
+
+// shutdownGraceOr returns grace when set, otherwise the default drain window.
+func shutdownGraceOr(grace time.Duration) time.Duration {
+	if grace <= 0 {
+		return defaultShutdownGrace
+	}
+	return grace
 }
 
 // Handler is the top-level HTTP handler for the public listener.
@@ -86,6 +102,11 @@ func (s *Server) handleHealth(w http.ResponseWriter) {
 // :443; in tests a 127.0.0.1:0 listener) so this never binds a public port on
 // its own. CertProvider.Start must have already succeeded.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	// baseCtx is the BaseContext for every in-flight request. Cancelling it
+	// (on forced shutdown or when Serve returns) cancels all request contexts,
+	// tearing down any upstream proxy connections promptly.
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	defer baseCancel()
 	srv := &http.Server{
 		Handler:   s.Handler(),
 		TLSConfig: s.cert.TLSConfig(),
@@ -94,6 +115,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		// WriteTimeout silently kills SSE streams and long-lived WebSockets.
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -104,15 +126,35 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		s.gracefulStop(srv, baseCancel)
+		<-errCh // ServeTLS returns ErrServerClosed once the server is stopped
 		return nil
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
 		return err
+	}
+}
+
+// defaultShutdownGrace bounds how long graceful shutdown waits for in-flight
+// requests to drain before the remaining connections are force-closed. The
+// production default is a generous 10s drain window; tests may pass a much
+// shorter ShutdownGrace in ServerConfig.
+const defaultShutdownGrace = 10 * time.Second
+
+func (s *Server) gracefulStop(srv *http.Server, baseCancel context.CancelFunc) {
+	grace := s.shutdownGrace
+	// Shutdown closes the listener and idle connections immediately and waits
+	// for active connections up to the grace period. Lingering active
+	// connections (in-flight proxied streams, SSE) would otherwise hold it open
+	// indefinitely, so a timeout here is the force-close trigger.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), grace)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		s.logf("[ingress] graceful shutdown did not drain within %s; forcing close of in-flight connections", grace)
+		baseCancel() // cancels all request contexts, tearing down upstream conns
+		_ = srv.Close()
 	}
 }
 

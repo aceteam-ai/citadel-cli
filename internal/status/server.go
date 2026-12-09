@@ -102,11 +102,15 @@ type Server struct {
 	// listener's /ssh/authorized-keys; see ServerConfig.SSHDeployAllowed.
 	sshDeployAllowed func() bool
 
-	// bindLAN, when true, restores the all-interfaces plaintext bind; the
-	// default is loopback only (see bindAddr).
+	// bindLAN opts the local status and control listeners into all interfaces;
+	// the default is loopback only (see bindAddrForPort).
 	bindLAN bool
 	// peerVerifier backs requireAgentCaller's verified-mesh-identity branch.
-	peerVerifier PeerVerifier
+	peerVerifier     PeerVerifier
+	readPeerVerifier PeerVerifier
+	// meshPeers backs the loopback-only /mesh/peers route; nil leaves the
+	// route unregistered.
+	meshPeers MeshPeersProvider
 }
 
 // ServerConfig holds configuration for the status server.
@@ -166,16 +170,24 @@ type ServerConfig struct {
 	// an unreadable or damaged file also refuses.
 	SSHDeployAllowed func() bool
 
-	// BindLAN is the explicit operator opt-in to serve the plaintext status
-	// listener on every interface. Default false: loopback only, with mesh
-	// reachability coming from AddListener. Start logs the opt-in loudly.
+	// BindLAN is the explicit operator opt-in to serve the local status and
+	// control listeners on every interface. Default false: loopback only, with
+	// mesh reachability coming from AddListener/AddControlListener. Start logs
+	// the opt-in loudly. It does not change either listener's authentication.
 	BindLAN bool
 
 	// PeerVerifier reports whether the mesh peer behind remoteAddr is a
 	// verified, same-owner device (see PeerVerifier). Nil refuses every mesh
 	// caller on the read-only /agent/* routes (fail closed); loopback and a
 	// valid org token are unaffected.
-	PeerVerifier PeerVerifier
+	PeerVerifier     PeerVerifier
+	ReadPeerVerifier PeerVerifier // Verified same-owner or allowlisted platform peer for status reads
+
+	// MeshPeers, when set, registers GET /mesh/peers on the plaintext
+	// listener, admitting only direct loopback callers. It reports this
+	// process's own mesh sessions (name, address, online, WireGuard
+	// protocol), which a separate CLI process cannot observe.
+	MeshPeers MeshPeersProvider
 }
 
 // DefaultControlPort is the default port for the mTLS control listener. It is
@@ -213,6 +225,8 @@ func NewServer(cfg ServerConfig, collector *Collector) *Server {
 		sshDeployAllowed:  cfg.SSHDeployAllowed,
 		bindLAN:           cfg.BindLAN,
 		peerVerifier:      cfg.PeerVerifier,
+		readPeerVerifier:  cfg.ReadPeerVerifier,
+		meshPeers:         cfg.MeshPeers,
 	}
 }
 
@@ -311,11 +325,14 @@ func (s *Server) AddControlRouteRegistrar(reg RouteRegistrar) {
 func (s *Server) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ping", s.handlePing)
-	mux.HandleFunc("/status", s.handleStatus)
-	mux.HandleFunc("/worker", s.handleWorker)
+	mux.HandleFunc("/status", s.requireStatusRead(s.handleStatus))
+	mux.HandleFunc("/worker", s.requireStatusRead(s.handleWorker))
+	if s.meshPeers != nil {
+		mux.HandleFunc("/mesh/peers", requireLoopbackDirect(s.handleMeshPeers))
+	}
 	mux.HandleFunc("/health", s.handleHealth)
-	mux.HandleFunc("/services", s.handleServices)
-	mux.HandleFunc("/resources", s.handleResources)
+	mux.HandleFunc("/services", s.requireStatusRead(s.handleServices))
+	mux.HandleFunc("/resources", s.requireStatusRead(s.handleResources))
 
 	// Publish the gateway's self-signed leaf cert so the backend can trust it
 	// out-of-band (and re-fetch on rotation). Served unauthenticated over the
@@ -368,7 +385,7 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	if s.bindLAN {
 		log.Printf("[status] WARNING: plaintext status listener bound to ALL interfaces (%s) by operator opt-in; "+
-			"the LAN can reach /status, /health and the other unauthenticated routes. "+
+			"status reads require verified peer identity or an org token. "+
 			"Remove the LAN bind opt-in to return to loopback + mesh only", s.httpServer.Addr)
 	} else {
 		log.Printf("[status] plaintext status listener bound to %s (loopback; mesh listener added separately)", s.httpServer.Addr)
@@ -434,7 +451,7 @@ func (s *Server) startControlServer() {
 	cert, report := freezeControlCertificate(*s.controlServerCert)
 	tlsConfig := s.caVerifier.ServerTLSConfig(cert)
 	s.controlHTTPServer = &http.Server{
-		Addr:         fmt.Sprintf(":%d", s.controlPort),
+		Addr:         s.bindAddrForPort(s.controlPort),
 		Handler:      s.buildControlMux(),
 		TLSConfig:    tlsConfig,
 		ReadTimeout:  10 * time.Second,
@@ -448,7 +465,11 @@ func (s *Server) startControlServer() {
 	if ln, err := net.Listen("tcp", s.controlHTTPServer.Addr); err != nil {
 		log.Printf("[status] mTLS control listener bind error (mutating endpoints refused): %v", err)
 	} else {
-		log.Printf("[status] mTLS control listener on :%d (coordinator client cert required)", s.controlPort)
+		if s.bindLAN {
+			log.Printf("[status] WARNING: mTLS control listener on %s (ALL interfaces by operator opt-in; coordinator client cert required)", s.controlHTTPServer.Addr)
+		} else {
+			log.Printf("[status] mTLS control listener on %s (loopback; coordinator client cert required)", s.controlHTTPServer.Addr)
+		}
 		go s.serveControlListener(ln, tlsConfig, report)
 	}
 
@@ -459,13 +480,17 @@ func (s *Server) startControlServer() {
 	}
 }
 
-// bindAddr owns the plaintext listener's bind: loopback unless the operator
-// opted into a LAN bind. Mesh reachability is the separate AddListener path.
+// bindAddr owns the plaintext listener's bind. Both local listeners share
+// bindAddrForPort; their mesh listeners are added separately.
 func (s *Server) bindAddr() string {
+	return s.bindAddrForPort(s.port)
+}
+
+func (s *Server) bindAddrForPort(port int) string {
 	if s.bindLAN {
-		return fmt.Sprintf(":%d", s.port)
+		return fmt.Sprintf(":%d", port)
 	}
-	return fmt.Sprintf("127.0.0.1:%d", s.port)
+	return fmt.Sprintf("127.0.0.1:%d", port)
 }
 
 // Port returns the port the server is configured to listen on.
@@ -511,8 +536,8 @@ type WorkerEnvelope struct {
 // (citadel-cli#735). The liveness block is assembled from an in-memory snapshot
 // and a live accessor on the API client, so this handler shells out to nothing.
 //
-// Auth posture is the same as /status on this listener: unauthenticated. The
-// body is a strict SUBSET of what /status already serves unauthenticated here,
+// Auth posture is the same as /status on this listener. The
+// body is a strict subset of what /status serves,
 // so this adds a route, not an exposure.
 //
 // A 404 from this route is load-bearing elsewhere: it is what a newer

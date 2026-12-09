@@ -16,7 +16,7 @@ var wantSetupPostureAllowed = []string{
 	JobTypeApplyDeviceConfig, JobTypeAgentUpdate, JobTypeWorkerControl,
 	JobTypeShellCommand,
 	JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2,
-	JobTypeFileWrite, JobTypeFileWriteBytes, JobTypeFileFetch, JobTypeFileEdit,
+	JobTypeFileWrite, JobTypeFileWriteBytes, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileEdit,
 	JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch,
 }
 
@@ -31,10 +31,10 @@ var wantSetupPostureRefused = []string{
 	JobTypeSandboxSuspend, JobTypeSandboxResume, JobTypeModelCachePull, JobTypeModelCacheEvict,
 	JobTypeIOSBuild, JobTypeAndroidBuild, JobTypeGomobileBuild,
 	JobTypeFileScreenshot, JobTypeVNCScreenshot, JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions,
-	JobTypeCobrowse, JobTypeTranscribeAudio, JobTypeSynthesizeSpeech, JobTypeMediaGenerate,
+	JobTypeCobrowse, JobTypeTranscribeAudio, JobTypeSynthesizeSpeech, JobTypeSynthesizeSpeechStream, JobTypeMediaGenerate,
 	JobTypeWhatsAppProvision, JobTypeResourceSnapshot, JobTypeInstanceMessage, JobTypeModuleSet,
-	JobTypeFineTuneStart, JobTypeExposeSet, JobTypeExposeList, JobTypeLaneInventory, JobTypeLaneOperation, JobTypeUnexpose,
-	JobTypeMeetingJoin, JobTypeHuddleJoin, JobTypeHuddleTeardown, JobTypeDocumentRasterize,
+	JobTypeFineTuneStart, JobTypeExposeSet, JobTypeExposeList, JobTypeLaneInventory, JobTypeLaneOperation, JobTypeSessionTranscriptRead, JobTypeUnexpose,
+	JobTypeMeetingJoin, JobTypeHuddleJoin, JobTypeHuddleTeardown, JobTypeDocumentRasterize, JobTypeDocumentParse,
 	JobTypeShowPairingCode, JobTypeClearPairingCode, JobTypeVoiceManage,
 	JobTypeAppDeploy, JobTypeAppStop, JobTypeAppStart, JobTypeAppStatus, JobTypeAppLogs, JobTypeAppDestroy,
 	JobTypeRunJobTemplate,

@@ -289,9 +289,9 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 			}
 		}
 		// This is a source boundary, not a live Control Center acceptance test:
-		// The original two leaves stay first. The exact housekeeping and seat
-		// metadata predicates follow profile admission in that order. Bare
-		// and neighboring live commands still reach startup.
+		// The original two leaves stay first. The exact read-only housekeeping
+		// and seat metadata predicates follow profile admission in that order.
+		// Bare and neighboring live commands still reach startup.
 		housekeepingGuardSeen := false
 		seatGuardSeen := false
 		for index, statement := range function.Body.List[2:] {
@@ -325,7 +325,7 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 // This is shared by the real source audit and negative synthetic-source tests.
 // The housekeeping predicate stays immediately after profile admission.
 func auditedHousekeepingStartupGuard(guard *ast.IfStmt, index int, previous ast.Stmt) bool {
-	return auditedMetadataStartupGuard(guard, index, previous, "isHousekeepingPlanCommand", 1)
+	return auditedMetadataStartupGuard(guard, index, previous, "isHousekeepingReadOnlyCommand", 1)
 }
 
 // Each metadata exemption has its own exact predicate and fixed position.
@@ -368,7 +368,7 @@ func TestSeatStartupAuditRefusesOtherBypasses(t *testing.T) {
 		{"if isHarnessSeatCLI(cmd) { return }", 2, true},
 		{"if isHarnessSeatCLI(cmd) { return }", 1, false},
 		{"if isHarnessSeatCLI(cmd) { return }", 3, false},
-		{"if isHousekeepingPlanCommand(cmd) { return }", 2, false},
+		{"if isHousekeepingReadOnlyCommand(cmd) { return }", 2, false},
 		{"if isHarnessSeatCLI(other) { return }", 2, false},
 		{"if isHarnessSeatCLI(cmd) || other(cmd) { return }", 2, false},
 		{"if isHarnessSeatCLI(cmd) { other(); return }", 2, false},
@@ -387,7 +387,7 @@ func TestSeatStartupAuditRefusesOtherBypasses(t *testing.T) {
 
 func TestHousekeepingStartupAuditRefusesOtherBypasses(t *testing.T) {
 	profile := "if handled, err := applyRunProfile(cmd, args); err != nil { panic(err) } else if handled { return }"
-	exact := "if isHousekeepingPlanCommand(cmd) { return }"
+	exact := "if isHousekeepingReadOnlyCommand(cmd) { return }"
 	for _, tc := range []struct {
 		name, guard, admission string
 		index                  int
@@ -396,13 +396,13 @@ func TestHousekeepingStartupAuditRefusesOtherBypasses(t *testing.T) {
 		{"exact", exact, profile, 1, true},
 		{"other-helper", "if newStartupBypass(cmd) { return }", profile, 1, false},
 		{"literal", "if true { return }", profile, 1, false},
-		{"broader", "if isHousekeepingPlanCommand(cmd) || other(cmd) { return }", profile, 1, false},
-		{"other-argument", "if isHousekeepingPlanCommand(other) { return }", profile, 1, false},
-		{"extra-argument", "if isHousekeepingPlanCommand(cmd, args) { return }", profile, 1, false},
-		{"else", "if isHousekeepingPlanCommand(cmd) { return } else { return }", profile, 1, false},
-		{"init", "if x := true; isHousekeepingPlanCommand(cmd) { return }", profile, 1, false},
-		{"side-effect", "if isHousekeepingPlanCommand(cmd) { other(); return }", profile, 1, false},
-		{"no-return", "if isHousekeepingPlanCommand(cmd) { other() }", profile, 1, false},
+		{"broader", "if isHousekeepingReadOnlyCommand(cmd) || other(cmd) { return }", profile, 1, false},
+		{"other-argument", "if isHousekeepingReadOnlyCommand(other) { return }", profile, 1, false},
+		{"extra-argument", "if isHousekeepingReadOnlyCommand(cmd, args) { return }", profile, 1, false},
+		{"else", "if isHousekeepingReadOnlyCommand(cmd) { return } else { return }", profile, 1, false},
+		{"init", "if x := true; isHousekeepingReadOnlyCommand(cmd) { return }", profile, 1, false},
+		{"side-effect", "if isHousekeepingReadOnlyCommand(cmd) { other(); return }", profile, 1, false},
+		{"no-return", "if isHousekeepingReadOnlyCommand(cmd) { other() }", profile, 1, false},
 		{"before-admission", exact, profile, 0, false},
 		{"additional-bypass", exact, profile, 2, false},
 		{"wrong-admission", exact, "if handled, err := other(cmd, args); err != nil { panic(err) } else if handled { return }", 1, false},

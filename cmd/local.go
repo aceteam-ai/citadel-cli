@@ -3,7 +3,7 @@
 // `citadel local`: Citadel local mode (aceteam#13503). An agent harness on this
 // computer drives a browser on this computer, with no AceTeam account. Every
 // command in this group skips the root pre-run's network work (CA trust
-// preparation, update check), so local mode makes no outbound calls by default.
+// preparation, update check). Model downloads run only on an explicit command.
 package cmd
 
 import (
@@ -26,7 +26,7 @@ var localCmd = &cobra.Command{
 harness) drive a browser on this computer. You watch in a local viewer, approve
 the agent's actions, and take over to log in yourself; the agent never sees
 what you type. No AceTeam account, Docker or admin rights are needed, and local
-mode makes no network calls of its own.`,
+mode makes no network calls unless you request a model or engine download.`,
 }
 
 var localMCPCmd = &cobra.Command{

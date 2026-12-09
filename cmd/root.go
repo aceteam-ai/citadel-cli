@@ -129,9 +129,9 @@ control center. All other subcommands are for scripting and advanced use.`,
 		} else if handled {
 			return
 		}
-		// Advisory housekeeping consumes only supplied stdin metadata. Keep
-		// profile admission above it; do not initialize node state or updates.
-		if isHousekeepingPlanCommand(cmd) {
+		// Read-only housekeeping consumes supplied metadata or an explicit
+		// journal selection. Keep profile admission above it; no node startup.
+		if isHousekeepingReadOnlyCommand(cmd) {
 			return
 		}
 		// Explicit owner-only seat metadata must not bootstrap CA trust, read
@@ -146,7 +146,7 @@ control center. All other subcommands are for scripting and advanced use.`,
 		// RecoverInterruptedSwap() below (citadel#934: it used to run before
 		// this check, so its Debug()/Log() calls could land on stdout and
 		// corrupt the JSON-RPC stream under `--debug citadel mcp`).
-		if cmd.Name() == "mcp" || isMemoryHookCommand(cmd) {
+		if cmd.Name() == "mcp" || isMemoryHookCommand(cmd) || isLaneBindCommand(cmd) || isLaneACPRunCommand(cmd) {
 			debugToStderr = true
 		}
 
@@ -159,6 +159,9 @@ control center. All other subcommands are for scripting and advanced use.`,
 		// The hpc login-node commands (launch, setup) only write a batch script
 		// or a virtualenv; like local mode they skip CA trust and update checks.
 		if isLocalModeCommand(cmd) || isHPCLoginCommand(cmd.CommandPath()) || isExplorerSetupLaunch(cmd, args) {
+			if cmd == localSetupCmd && localSetupAppHosted {
+				debugToStderr = true
+			}
 			network.SetLogf(Debug)
 			if noColorGlobal || os.Getenv("NO_COLOR") != "" {
 				color.NoColor = true
@@ -238,7 +241,7 @@ control center. All other subcommands are for scripting and advanced use.`,
 		skipUpdateCheck := bareNonInteractive ||
 			cmdName == "update" || parentName == "update" ||
 			cmdName == "version" || cmdName == "help" ||
-			isMemoryHookCommand(cmd) ||
+			isMemoryHookCommand(cmd) || isLaneBindCommand(cmd) || isLaneACPRunCommand(cmd) ||
 			autoUpdateOptedOut()
 
 		// Detect if we're about to launch TUI control center
@@ -278,6 +281,16 @@ func isMemoryHookCommand(cmd *cobra.Command) bool {
 		return false
 	}
 	return cmd.Parent() != nil && cmd.Parent().Name() == "memory"
+}
+
+// isLaneACPRunCommand: stdout is the event stream, and a session must not be
+// interrupted by a startup update check.
+func isLaneACPRunCommand(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.CommandPath() == "citadel lane acp-run"
+}
+
+func isLaneBindCommand(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.CommandPath() == "citadel lane bind"
 }
 
 // checkForUpdateOnStartupFn lets the root invocation path be tested without

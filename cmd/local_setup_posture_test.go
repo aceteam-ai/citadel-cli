@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -16,6 +17,86 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/localviewer"
 )
+
+// Saved read folders are metadata only: this endpoint does not open them or
+// imply that it knows a separately launched worker's flags.
+func TestSetupPermissionsReportAuthorizedFolders(t *testing.T) {
+	f := newSetupFixture(t)
+	if err := writeSetupPosture(f.nodeDir, f.meetingDir); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.connected = true
+	f.mu.Unlock()
+	before, err := os.ReadFile(filepath.Join(f.nodeDir, "permissions.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, roots := range [][]string{
+		{filepath.Join(f.home, "not-created", "<example>"), filepath.Join(f.home, "other-read-folder")},
+		{filepath.Join(f.home, "replacement-folder")},
+		nil,
+	} {
+		if err := config.SaveRoots(f.nodeDir, &config.Roots{Roots: roots}); err != nil {
+			t.Fatal(err)
+		}
+		st := setupPerms(t, f)
+		if !st.Available || st.Files || !reflect.DeepEqual(st.AuthorizedRoots, roots) {
+			t.Fatalf("GET must show current saved folders without granting Files: %+v", st)
+		}
+		for _, root := range roots {
+			if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("metadata display created a fixture folder: %v", err)
+			}
+		}
+	}
+	if after, err := os.ReadFile(filepath.Join(f.nodeDir, "permissions.yaml")); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("reading folder metadata changed permission bytes: %v", err)
+	}
+}
+
+func TestSetupPermissionsUseConvergedReadFolders(t *testing.T) {
+	useCmdFixtureHome(t, t.TempDir())
+	d := productionNodePermissionDeps("setup_page", nil)
+	dirs := rootsConfigDirs()
+	if len(dirs) != 2 || dirs[0] == dirs[1] {
+		t.Fatalf("expected separate fixture node and legacy config dirs: %v", dirs)
+	}
+	legacy := []string{filepath.Join(t.TempDir(), "legacy-read-folder")}
+	primary := []string{filepath.Join(t.TempDir(), "primary-read-folder")}
+	if err := config.SaveRoots(dirs[1], &config.Roots{Roots: legacy}); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.authorizedRoots(); !reflect.DeepEqual(got, legacy) {
+		t.Fatalf("legacy fallback: %v", got)
+	}
+	if err := config.SaveRoots(dirs[0], &config.Roots{Roots: primary}); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.authorizedRoots(); !reflect.DeepEqual(got, primary) {
+		t.Fatalf("next read must reflect primary override: %v", got)
+	}
+}
+
+func TestSetupPermissionsCopyAuthorizedFolderSlice(t *testing.T) {
+	dir := t.TempDir()
+	if err := config.SavePermissions(dir, &config.Permissions{}); err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{"/synthetic/read-folder"}
+	d := nodePermissionDeps{
+		dir: func() string { return dir }, connected: func() bool { return true },
+		authorizedRoots: func() []string { return roots },
+	}
+	st, err := nodePermissionState(d)
+	if err != nil || !reflect.DeepEqual(st.AuthorizedRoots, roots) {
+		t.Fatalf("state: %+v %v", st, err)
+	}
+	st.AuthorizedRoots[0] = "changed"
+	if roots[0] != "/synthetic/read-folder" {
+		t.Fatal("state aliases the resolver's saved metadata")
+	}
+}
 
 // Tests for the setup-page posture, the human-only Files and Shell grant,
 // Disconnect and the worker start (citadel-cli#1867 C5). Every write goes to
@@ -223,7 +304,7 @@ func TestSetupPageGrantsFilesAndShell(t *testing.T) {
 		t.Fatal("shell turned on without the second confirmation")
 	}
 	code, body := setupPermsSet(f, `{"confirm":true,"surface":"shell","enabled":true,"confirm_shell":true}`)
-	if code != http.StatusOK || !strings.Contains(body, "citadel passcode set") {
+	if code != http.StatusOK || !strings.Contains(body, "Commands need a passcode first") {
 		t.Fatalf("shell on without a passcode must say it stays locked: %d %s", code, body)
 	}
 	p, err := config.LoadPermissionsStrict(f.nodeDir)

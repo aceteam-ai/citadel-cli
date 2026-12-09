@@ -28,9 +28,10 @@ type WorkerState struct {
 
 	workerID      string
 	consumerGroup string
-	source        string   // source name (e.g. "redis-api", "redis")
-	queues        []string // streams currently subscribed/consumed
-	perNodeQueue  string   // the per-node shell stream, if subscribed
+	source        string         // source name (e.g. "redis-api", "redis")
+	queues        []string       // streams currently subscribed/consumed
+	queueObserver func([]string) // optional cross-process status snapshot writer
+	perNodeQueue  string         // the per-node shell stream, if subscribed
 	headscaleID   string
 	orgID         string
 
@@ -161,6 +162,21 @@ func (s *WorkerState) SetQueues(queues []string) {
 	copy(cp, queues)
 	s.mu.Lock()
 	s.queues = cp
+	observer := s.queueObserver
+	s.mu.Unlock()
+	if observer != nil {
+		observer(append([]string(nil), cp...))
+	}
+}
+
+// SetQueueObserver receives every subsequent live queue update after the
+// state lock is released, so a slow status snapshot cannot block readers.
+func (s *WorkerState) SetQueueObserver(observer func([]string)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.queueObserver = observer
 	s.mu.Unlock()
 }
 

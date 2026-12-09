@@ -44,8 +44,7 @@ const setupPostureCopy = "AceTeam agents can browse public websites on this PC. 
 
 // setupPostureFailedCopy is shown when the connect succeeded but the posture
 // could not be saved. The worker is then not offered.
-const setupPostureFailedCopy = "Connected, but Citadel could not save this PC's co-browse-only setting, so the worker was not started. " +
-	"Check that your user folder is not full or read-only, then press Retry. If it keeps failing, press Disconnect this PC."
+const setupPostureFailedCopy = "This PC is connected but its safe settings weren't saved, so it isn't available yet. Try again or disconnect."
 
 // writeSetupPosture writes the co-browse-only posture: the permissions file in
 // permissionsDir (with the SetupPosture marker that stops remote config from
@@ -198,10 +197,10 @@ func onOff(b bool) string {
 // Fixed copy for the toggles.
 const (
 	nodePermsUnavailableCopy = "This PC is not connected to AceTeam, so there is nothing to allow."
-	nodePermsUnreadableCopy  = "Citadel could not read this PC's permission settings, so they cannot be changed here. Run \"citadel permission\" in a terminal."
-	nodePermsSaveFailedCopy  = "Citadel could not save the change. Check that your user folder is not full or read-only, then try again."
+	nodePermsUnreadableCopy  = "Citadel can't read this PC's permission settings. Try again after reopening Citadel."
+	nodePermsSaveFailedCopy  = "Couldn't save the change. Make sure your user folder isn't full, then try again."
 	nodePermsBusyCopy        = "Wait for connecting or disconnecting to finish, then try again."
-	nodePermsShellLockedCopy = "Commands stay refused until this PC has a passcode. To set one, run \"citadel passcode set\" in a terminal."
+	nodePermsShellLockedCopy = "Commands need a passcode first. See Details for how to set one."
 )
 
 // nodePermissionDeps are what the toggles read and change, as seams.
@@ -210,8 +209,10 @@ type nodePermissionDeps struct {
 	dir func() string
 	// connected reports whether this PC has an AceTeam registration.
 	connected func() bool
-	// workspace names the folder Files covers.
+	// workspace names the default workspace, not a separate worker's override.
 	workspace func() string
+	// authorizedRoots reads the same saved read-folder metadata as file tools.
+	authorizedRoots func() []string
 	// busy refuses a change while an enrollment or disconnect runs.
 	busy func() bool
 	// via names the page in the audit line.
@@ -238,6 +239,9 @@ func nodePermissionState(d nodePermissionDeps) (localviewer.NodePermissionState,
 	}
 	if d.workspace != nil {
 		st.Workspace = d.workspace()
+	}
+	if d.authorizedRoots != nil {
+		st.AuthorizedRoots = append([]string(nil), d.authorizedRoots()...)
 	}
 	if st.Shell && !st.Passcode {
 		st.Message = nodePermsShellLockedCopy
@@ -277,11 +281,12 @@ func newNodePermissionHooks(d nodePermissionDeps) *localviewer.NodePermissionHoo
 // time; via names the page.
 func productionNodePermissionDeps(via string, busy func() bool) nodePermissionDeps {
 	return nodePermissionDeps{
-		dir:       func() string { return nodeConfigDirFn() },
-		connected: hasNodeRegistration,
-		workspace: workspaceDirPath,
-		busy:      busy,
-		via:       via,
+		dir:             func() string { return nodeConfigDirFn() },
+		connected:       hasNodeRegistration,
+		workspace:       workspaceDirPath,
+		authorizedRoots: func() []string { return loadConvergedRoots().Roots },
+		busy:            busy,
+		via:             via,
 	}
 }
 

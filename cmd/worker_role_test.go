@@ -95,7 +95,7 @@ func TestFullWorkerQueueParity(t *testing.T) {
 		t.Fatalf("full changed legacy queues: %+v != %+v", full, legacy)
 	}
 	tags := []string{"gpu:fixture", "meeting"}
-	if got := resolveDirectRedisQueuesForRole(p, tags, nil); !reflect.DeepEqual(got.Queues, resolveDirectRedisQueues(p.WorkQueue, tags, nil, p.OrgID)) {
+	if got := resolveDirectRedisQueuesForRole(p, tags, nil); !reflect.DeepEqual(got.Queues, resolveDirectRedisQueues(p.WorkQueue, tags, nil, p.OrgID, p.Serving)) {
 		t.Fatal(got)
 	}
 }

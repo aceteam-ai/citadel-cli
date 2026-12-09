@@ -42,7 +42,7 @@ func newWhatsAppBridgeModuleProvider() *whatsAppBridgeModuleProvider {
 // findOrCreateManifest), so a background reporting cycle running on a node
 // with no manifest yet simply reports nothing rather than provisioning a node
 // config skeleton as a side effect of a heartbeat tick.
-func (whatsAppBridgeModuleProvider) BridgeModule(_ context.Context) *fabricpb.ActualModule {
+func (whatsAppBridgeModuleProvider) BridgeModule(ctx context.Context) *fabricpb.ActualModule {
 	_, configDir, err := findAndReadManifest()
 	if err != nil {
 		return nil // no node config yet: nothing to report
@@ -77,7 +77,7 @@ func (whatsAppBridgeModuleProvider) BridgeModule(_ context.Context) *fabricpb.Ac
 		// this module's container naming (<project>-bridge-N, #436), so it
 		// would report STOPPED forever. bridgeContainerRunning resolves the
 		// container by compose project instead (cmd/whatsapp.go).
-		containerRunning = bridgeContainerRunning(whatsapp.ProjectName(servicesDir))
+		containerRunning = bridgeContainerRunning(ctx, whatsapp.ProjectName(servicesDir))
 	}
 
 	facts := gatewayFactsForURL()

@@ -64,6 +64,12 @@ const profileFileExt = ".enc"
 // two different inodes under one name.
 const lockFileExt = ".lock"
 
+// maxSealedBlobBytes bounds how much of a sealed blob Materialize reads from
+// disk. Archiving excludes the regenerable caches, so a real blob holds only
+// durable profile state; this is far above any real profile and keeps a corrupt
+// or hostile store from making the read unbounded.
+const maxSealedBlobBytes = 1 << 30
+
 // contextPrefix is the stable AEAD context label prefix for a sealed profile.
 // The profile name is appended so each profile's ciphertext is bound to its own
 // context and cannot be substituted for another's. The "/v1" fixes the label so
@@ -253,7 +259,7 @@ func OpenHandle(baseDir, name, pin string, v *nodevault.Vault) (*Handle, error) 
 // unseal/extract error returns without leaving a partial profile the caller might
 // treat as authentic.
 func (h *Handle) Materialize(dir string) error {
-	blob, err := os.ReadFile(h.storePath)
+	blob, err := readSealedBlob(h.storePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // first use: fresh empty profile
