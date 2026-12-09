@@ -216,6 +216,16 @@ func (m *CobrowseSessionManager) ScreenshotTarget(id, target string) (string, Co
 
 // ExtractTarget reads an approved background page; it never changes active.
 func (m *CobrowseSessionManager) ExtractTarget(id, target, selector string, attrs []string) (ExtractResult, CobrowseTarget, error) {
+	return m.extractTarget(id, target, selector, attrs, 0, false)
+}
+
+// ExtractTargetBounded is ExtractTarget with text and requested attributes cut to
+// maxChars inside the page. maxChars <= 0 keeps the unbounded behavior.
+func (m *CobrowseSessionManager) ExtractTargetBounded(id, target, selector string, attrs []string, maxChars int) (ExtractResult, CobrowseTarget, error) {
+	return m.extractTarget(id, target, selector, attrs, maxChars, maxChars > 0)
+}
+
+func (m *CobrowseSessionManager) extractTarget(id, target, selector string, attrs []string, maxChars int, bounded bool) (ExtractResult, CobrowseTarget, error) {
 	s, err := m.sessionForAction(id)
 	if err != nil {
 		return ExtractResult{}, CobrowseTarget{}, err
@@ -227,7 +237,12 @@ func (m *CobrowseSessionManager) ExtractTarget(id, target, selector string, attr
 	if err = p.check(); err != nil {
 		return ExtractResult{}, info, err
 	}
-	out, err := extractElement(p, selector, attrs)
+	var out ExtractResult
+	if bounded {
+		out, err = extractElementBounded(p, selector, attrs, maxChars)
+	} else {
+		out, err = extractElement(p, selector, attrs)
+	}
 	if err != nil {
 		return ExtractResult{}, info, err
 	}
