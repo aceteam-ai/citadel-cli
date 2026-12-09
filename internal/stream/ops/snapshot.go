@@ -165,7 +165,7 @@ func (s *Sequence) Restore(snap StateSnapshot) error {
 		if len(e.Starts) != n || len(e.Orders) != n || len(e.Valid) != n || len(e.Approximate) != n || !onlySequence(e) {
 			return progress{}, errSnapshot
 		}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if e.Starts[i] < 0 || e.Starts[i] > e.Last || e.Orders[i] > snap.Order {
 				return progress{}, errSnapshot
 			}

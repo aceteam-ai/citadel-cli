@@ -35,7 +35,9 @@ func TestLoadDefinitionsAcceptsOnlyWhatTheNodeAllows(t *testing.T) {
 		{"unknown node", Identity{OrganizationID: testOrg}, nil, "enrollment_node_unknown"},
 		{"unknown org", Identity{NodeID: testNode}, nil, "enrollment_organization_unknown"},
 		{"path", testIdentity, func(t *testing.T, f *fixture) { f.settings.AllowedPaths = []string{"/nonexistent-allowlist/"} }, "path_not_allowed"},
-		{"exact path", testIdentity, func(t *testing.T, f *fixture) { f.settings.AllowedPaths = []string{filepath.Join(f.logDir, "other.log")} }, "path_not_allowed"},
+		{"exact path", testIdentity, func(t *testing.T, f *fixture) {
+			f.settings.AllowedPaths = []string{filepath.Join(f.logDir, "other.log")}
+		}, "path_not_allowed"},
 		{"symlink escape", testIdentity, func(t *testing.T, f *fixture) {
 			// Lexically inside the allowlisted directory, really outside it.
 			link := filepath.Join(f.logDir, "link")
