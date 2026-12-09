@@ -58,3 +58,11 @@ func validExclusionFile(info os.FileInfo) bool {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	return ok && stat.Nlink == 1
 }
+
+func duplicateCooperativeLease(file *os.File) (*os.File, error) {
+	fd, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, ErrExclusionIO
+	}
+	return os.NewFile(uintptr(fd), file.Name()), nil
+}

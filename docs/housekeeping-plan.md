@@ -378,6 +378,13 @@ Go, package-manager and container-cache writers do not take this lock, so this
 checkpoint does not make those shared stores eligible for pruning. No current
 command, timer, status path or node job acquires either lease or deletes data.
 
+A cooperating producer can call `ChildFile` and pass the returned descriptor
+through `exec.Cmd.ExtraFiles`. It closes its copy after starting the child; the
+child keeps the inherited descriptor open until its writers and descendants
+finish. This keeps the shared lock held if the parent exits first. The method
+refuses a pruner lease or a closed producer lease. It does not discover
+detached children or prove that an uninstrumented child inherited the lock.
+
 ## Tests
 
 `go test -race ./internal/housekeeping` exercises policy, unknown/unsafe input,
