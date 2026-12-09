@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
@@ -82,5 +83,39 @@ func TestBuildNodeJobHandlersChatReceiptSignsRoutingName(t *testing.T) {
 	}
 	if got := receipt["node_id"]; got != routing {
 		t.Fatalf("receipt node_id = %v, want routing name %q", got, routing)
+	}
+}
+
+func TestAppDeployReceiptSignsServingNodeID(t *testing.T) {
+	useCmdFixtureHome(t, t.TempDir())
+	t.Setenv("CITADEL_SIGN_AEP_RECEIPTS", "1")
+
+	receipt := signAppDeployReceipt(
+		worker.AppDeployRequest{JobID: "job-app", ShortCode: "app", Image: "image", ContainerPort: 8080},
+		&jobs.AppPodDeployResult{ImageDigest: "sha256:fixture", PodID: "pod-fixture"},
+		"serving-node",
+	)
+	if receipt == nil {
+		t.Fatal("no receipt emitted")
+	}
+	if got := receipt["node_id"]; got != "serving-node" {
+		t.Fatalf("app_deploy receipt node_id = %v, want serving-node", got)
+	}
+}
+
+func TestRunJobTemplateReceiptSignsServingNodeID(t *testing.T) {
+	useCmdFixtureHome(t, t.TempDir())
+	t.Setenv("CITADEL_SIGN_AEP_RECEIPTS", "1")
+
+	receipt := signRunJobTemplateReceipt(
+		worker.TemplateRunRequest{JobID: "job-template", TemplateKey: "template", ContentHash: "sha256:fixture"},
+		[]string{"sha256:out"},
+		"serving-node",
+	)
+	if receipt == nil {
+		t.Fatal("no receipt emitted")
+	}
+	if got := receipt["node_id"]; got != "serving-node" {
+		t.Fatalf("run_job_template receipt node_id = %v, want serving-node", got)
 	}
 }

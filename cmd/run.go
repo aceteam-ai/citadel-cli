@@ -2,6 +2,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -130,6 +131,9 @@ func runAllServices() {
 			}
 		}
 		fmt.Printf("   ✅ Service %s is up.\n", service.Name)
+		if service.Name == "ollama" && resolveNodeDirOverride() == "" {
+			reconcileInstalledWebUI(context.Background())
+		}
 	}
 
 	fmt.Println("\n🎉 All services are running.")
@@ -181,6 +185,9 @@ func runSingleService(serviceName string) {
 	if err := runSingleServiceApply(configDir, serviceName, func(name, path string) error { return startService(name, path) }); err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Failed to start service '%s': %v\n", serviceName, err)
 		os.Exit(1)
+	}
+	if serviceName == "ollama" && resolveNodeDirOverride() == "" {
+		reconcileInstalledWebUI(context.Background())
 	}
 
 	if detachRun {
@@ -302,6 +309,18 @@ func restartAllServices() {
 			continue
 		}
 		fmt.Printf("🔄 Restarting service: %s\n", service.Name)
+
+		// aceteam-ai/citadel-cli#2067: refuse the compose invocation when the
+		// node workspace cannot be resolved -- a workspace-binding compose must
+		// never interpolate its ${CITADEL_WORKSPACE:-...} home default. Every
+		// other citadel `up` call site is guarded too (startService via
+		// composeEnvForStrictServiceStart, controlcenter start/restart,
+		// module_update composeUpDetached, compose_refresh
+		// enginePortRecreator, bridge up/force-recreate up).
+		if err := requireWorkspaceForComposeUp(); err != nil {
+			fmt.Fprintf(os.Stderr, "   ❌ Failed to restart service %s: %v\n", service.Name, err)
+			continue
+		}
 
 		restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "restart")
 		composeCmd := composeCommandFor(rt, restartArgs...)

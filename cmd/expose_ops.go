@@ -111,6 +111,19 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 	if ref == nil {
 		return nil, fmt.Errorf("no in-process gateway (expose requires the node gateway to be running)")
 	}
+	// Refuse own-listener targets before changing the epoch ledger or
+	// programming a route. The platform path may name a different loopback
+	// forward target than its mesh listener port.
+	if req.Visibility == "platform" {
+		if req.Path != "" {
+			return nil, fmt.Errorf("platform visibility requires a port")
+		}
+		if _, err := platformTarget(req.Port, req.ForwardTarget); err != nil {
+			return nil, err
+		}
+	} else if req.Path == "" && ownServerPort(req.Port) {
+		return nil, errOwnServerTarget
+	}
 
 	configDir := platform.ConfigDir()
 	// The high-water store is a FLOOR, not just an absent-record fallback
@@ -132,15 +145,29 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 		base = hw + 1
 	}
 	effective := resolveEffectiveEpoch(base, req.Epoch, req.Rotate)
-	if err := config.SaveExposeEpochHighWater(configDir, req.Name, effective); err != nil {
-		// Non-fatal (mirrors the persistence-is-best-effort posture below): the
-		// exposure still programs correctly at `effective` for this process's
-		// lifetime, the loss is scoped to future high-water memory surviving a
-		// restart. Logged so it is visible, not returned, for the same "the
-		// exposure IS live, failing the call would be a lie" reasoning as the
-		// SaveExposure failure below.
-		Log("warning: exposure %q's epoch high-water was not persisted: %v", req.Name, err)
+	persistEpoch := func() {
+		if err := config.SaveExposeEpochHighWater(configDir, req.Name, effective); err != nil {
+			// Non-fatal (mirrors the persistence-is-best-effort posture below): the
+			// exposure still programs correctly at `effective` for this process's
+			// lifetime, the loss is scoped to future high-water memory surviving a
+			// restart. Logged so it is visible, not returned, for the same "the
+			// exposure IS live, failing the call would be a lie" reasoning as the
+			// SaveExposure failure below.
+			Log("warning: exposure %q's epoch high-water was not persisted: %v", req.Name, err)
+		}
 	}
+	// Write the epoch high-water mark only after the route is programmed. This
+	// is the last step of a successful exposure, so a refusal from any earlier
+	// step leaves the ledger at its prior value and cannot revoke a token for
+	// an exposure that never went live: platform setup can refuse via its
+	// allowlist, port collision or listener bind (#2118), and a gateway route
+	// via ValidatePath, ExposeDir or Expose (#2125).
+	//
+	// Accepted trade-off: a crash after the route is programmed but before the
+	// mark is saved restarts at the old epoch (no token at the new epoch was
+	// ever minted), so the requested rotation did not take effect. The stronger
+	// order (validate, save, program) would need the directory checks moved out
+	// of the gateway.
 
 	policy := &gateway.ExposePolicy{
 		Visibility: gateway.Visibility(req.Visibility),
@@ -156,14 +183,12 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 	}
 	var platformLive *platformExposure
 	if req.Visibility == "platform" {
-		if req.Path != "" {
-			return nil, fmt.Errorf("platform visibility requires a port")
-		}
 		var err error
 		platformLive, err = startPlatformExposure(req.Name, req.Port, req.ForwardTarget)
 		if err != nil {
 			return nil, err
 		}
+		persistEpoch()
 		ref.gw.Unexpose(req.Name)
 		rec.Port = req.Port
 		rec.ForwardTarget = req.ForwardTarget
@@ -184,12 +209,14 @@ func (liveExposeOps) Expose(_ context.Context, req worker.ExposeRequest) (*worke
 			return nil, err
 		}
 		rec.Path = resolvedRoot
+		persistEpoch()
 	} else {
 		addr := fmt.Sprintf("127.0.0.1:%d", req.Port)
 		if err := ref.gw.Expose(req.Name, addr, policy); err != nil {
 			return nil, err
 		}
 		rec.Port = req.Port
+		persistEpoch()
 	}
 	if req.Visibility != "platform" {
 		stopPlatformExposure(req.Name)
@@ -430,6 +457,10 @@ func restoreExposures(gw *gateway.Server) {
 			continue
 		}
 
+		if ownServerPort(r.Port) {
+			Log("warning: skipping persisted exposure %q: %v", r.Name, errOwnServerTarget)
+			continue
+		}
 		addr := fmt.Sprintf("127.0.0.1:%d", r.Port)
 		if err := gw.Expose(r.Name, addr, policy); err != nil {
 			// A record the gateway rejects (unknown visibility, bad name) is data

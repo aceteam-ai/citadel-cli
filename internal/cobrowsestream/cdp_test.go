@@ -35,6 +35,7 @@ type fakeChrome struct {
 	jpeg              []byte // raw bytes each frame carries (base64 on the wire)
 
 	mu                  sync.Mutex
+	writeMu             sync.Mutex
 	acks                int
 	mouse               []map[string]any
 	keys                []map[string]any
@@ -51,6 +52,12 @@ type fakeChrome struct {
 	failFrameScanAlways bool
 	domCalls            int
 	frameData           func(int) []byte
+
+	// emit mode (pacing tests): push one frame every emitInterval regardless of
+	// acks, the way a real 60 fps page streams. emitCount > 0 bounds the burst;
+	// 0 emits until the conn closes.
+	emitInterval time.Duration
+	emitCount    int
 
 	// connReg is signaled once per accepted CDP conn, AFTER it has been appended
 	// to conns. dialCDP returns to the test the instant the client sees the 101
@@ -143,6 +150,14 @@ func TestCaptureFirstFrameReusesScreencastMaskRegistration(t *testing.T) {
 	}
 }
 
+// wJSON serializes a write on a fake CDP conn: the emit-mode goroutine and the
+// serve loop may otherwise write concurrently, which gorilla forbids.
+func (f *fakeChrome) wJSON(conn *websocket.Conn, v any) {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	_ = conn.WriteJSON(v)
+}
+
 // wsURL returns the DevTools WebSocket URL cdpTargetURL should resolve to.
 func (f *fakeChrome) wsURL() string {
 	return "ws" + strings.TrimPrefix(f.server.URL, "http") + "/devtools/page/1"
@@ -172,47 +187,52 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 		}
 		switch msg.Method {
 		case "Page.enable":
-			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
+			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{}})
 		case "Page.getFrameTree":
-			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}})
+			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}})
 		case "Page.addScriptToEvaluateOnNewDocument":
-			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
+			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
 		case "Page.removeScriptToEvaluateOnNewDocument":
-			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
+			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{}})
 		case "Page.createIsolatedWorld":
-			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"executionContextId": 7}})
+			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"executionContextId": 7}})
 		case "DOM.getDocument":
 			f.mu.Lock()
 			f.domCalls++
 			fail := (f.failMaskSetupOnce && f.domCalls == 1) || (f.failFrameScanOnce && f.domCalls == 2) || (f.failFrameScanAlways && f.domCalls >= 2)
 			f.mu.Unlock()
 			if fail {
-				_ = conn.WriteJSON(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "document changed during scan"}})
+				f.wJSON(conn, map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "document changed during scan"}})
 				// A later frame gives the client a chance to reverify the page.
 				f.sendFrame(conn, 2)
 				continue
 			}
-			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"root": map[string]any{"nodeName": "#document"}}})
+			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"root": map[string]any{"nodeName": "#document"}}})
 		case "Page.startScreencast":
 			f.mu.Lock()
 			f.started = true
 			total := f.totalFrames
 			eventMethod, eventParams := f.startEventMethod, f.startEventParams
+			emitInterval, emitCount := f.emitInterval, f.emitCount
 			f.mu.Unlock()
+			if emitInterval > 0 {
+				go f.emitFrames(conn, emitInterval, emitCount)
+				continue
+			}
 			if eventMethod != "" {
-				_ = conn.WriteJSON(map[string]any{"method": eventMethod, "params": eventParams})
+				f.wJSON(conn, map[string]any{"method": eventMethod, "params": eventParams})
 				f.sendFrame(conn, 1)
 			}
 			if total > 0 {
 				f.sendFrame(conn, 1)
 			}
 		case "Page.captureScreenshot":
-			_ = conn.WriteJSON(map[string]any{
+			f.wJSON(conn, map[string]any{
 				"id":     msg.ID,
 				"result": map[string]any{"data": base64.StdEncoding.EncodeToString(f.jpeg)},
 			})
 		case "Page.getLayoutMetrics":
-			_ = conn.WriteJSON(map[string]any{
+			f.wJSON(conn, map[string]any{
 				"id": msg.ID,
 				"result": map[string]any{"cssVisualViewport": map[string]any{
 					"clientWidth":  f.cssViewportWidth,
@@ -224,8 +244,9 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 			f.acks++
 			n := f.acks
 			total := f.totalFrames
+			emit := f.emitInterval > 0
 			f.mu.Unlock()
-			if n < total {
+			if n < total && !emit {
 				f.sendFrame(conn, n+1)
 			}
 		case "Input.dispatchMouseEvent":
@@ -246,7 +267,7 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 			if f.evaluateValue != nil {
 				value = f.evaluateValue(msg.Params["expression"].(string))
 			}
-			_ = conn.WriteJSON(map[string]any{
+			f.wJSON(conn, map[string]any{
 				"id":     msg.ID,
 				"result": map[string]any{"result": map[string]any{"value": value}},
 			})
@@ -313,6 +334,19 @@ func TestExportedCDPClientWaitsForMatchingResponse(t *testing.T) {
 	}
 }
 
+// emitFrames is the continuous fake source for pacing tests: it pushes one
+// frame every interval WITHOUT waiting for acks, so the source rate is
+// independent of how fast the client acks or the writer sends.
+func (f *fakeChrome) emitFrames(conn *websocket.Conn, interval time.Duration, count int) {
+	for seq := 1; ; seq++ {
+		time.Sleep(interval)
+		f.sendFrame(conn, seq)
+		if count > 0 && seq >= count {
+			return
+		}
+	}
+}
+
 func (f *fakeChrome) sendFrame(conn *websocket.Conn, seq int) {
 	jpeg := f.jpeg
 	if f.frameData != nil {
@@ -329,7 +363,7 @@ func (f *fakeChrome) sendFrame(conn *websocket.Conn, seq int) {
 			},
 		},
 	}
-	_ = conn.WriteJSON(ev)
+	f.wJSON(conn, ev)
 }
 
 func TestCDPScreencastRetriesFrameMaskFailure(t *testing.T) {

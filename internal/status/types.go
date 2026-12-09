@@ -23,16 +23,17 @@ type NodeStatus struct {
 	// Cached daemon report. Unknown is explicit null, never false/synced.
 	NTPSynced *bool `json:"ntp_synced"`
 	// Optional S5 placeholder; nil means no measurement, not zero recordings.
-	Recordings   *RecordingsSummary    `json:"recordings,omitempty"`
-	Version      string                `json:"version"`
-	Timestamp    time.Time             `json:"timestamp"`
-	Node         NodeInfo              `json:"node"`
-	System       SystemMetrics         `json:"system"`
-	GPU          []GPUMetrics          `json:"gpu,omitempty"`
-	Services     []ServiceInfo         `json:"services,omitempty"`
-	Apps         []AppInfo             `json:"apps,omitempty"`
-	Capabilities *NodeCapabilities     `json:"capabilities,omitempty"`
-	Desktop      *desktop.Capabilities `json:"desktop,omitempty"`
+	Recordings    *RecordingsSummary    `json:"recordings,omitempty"`
+	Version       string                `json:"version"`
+	Timestamp     time.Time             `json:"timestamp"`
+	Node          NodeInfo              `json:"node"`
+	System        SystemMetrics         `json:"system"`
+	MemoryCgroups *MemoryCgroups        `json:"memory_cgroups,omitempty"`
+	GPU           []GPUMetrics          `json:"gpu,omitempty"`
+	Services      []ServiceInfo         `json:"services,omitempty"`
+	Apps          []AppInfo             `json:"apps,omitempty"`
+	Capabilities  *NodeCapabilities     `json:"capabilities,omitempty"`
+	Desktop       *desktop.Capabilities `json:"desktop,omitempty"`
 	// DesktopCapabilities is a flat capability map advertised to the control
 	// plane so the server can persist it and the frontend can gate desktop
 	// affordances (VNC/screenshot/input/terminal buttons) on a per-node basis.
@@ -82,6 +83,12 @@ type NodeStatus struct {
 	// worker.LaneSnapshot by cmd/work.go's laneActivityFrom (internal/status
 	// cannot import internal/worker); TestLaneShapeParity pins the two shapes.
 	Lanes []LaneActivity `json:"lanes,omitempty"`
+	// DocumentParse lists the installed document-parse engines (registry role
+	// document_parse, citadel-cli#2298) with their served model, native output
+	// format and whether each is running, so the platform can route document
+	// parsing by role. Additive/omitempty: nil on a node with none installed or
+	// a legacy build.
+	DocumentParse []DocumentParseEngine `json:"document_parse,omitempty"`
 	// PairingDisplay advertises which surfaces this node can currently render
 	// a platform-pushed node:exec pairing code on (citadel-cli#659 P0). Nil
 	// means no capability -- the backend's `_node_screen_delivery` falls
@@ -112,6 +119,13 @@ type NodeStatus struct {
 	// nvrHealthFrom (internal/status cannot import internal/nvr);
 	// TestNVRHealthShapeParity pins the two shapes.
 	NVR *NVRHealth `json:"nvr,omitempty"`
+	// Integrations carries the per-integration health of every bridge this node
+	// hosts (citadel-cli#1598). Each entry is integration-health/1 metadata only
+	// (no message text, contacts, numbers, or pairing secrets), plus this node's
+	// additive self-heal restart counters. Additive/omitempty: nil on a node that
+	// declares no integration or a legacy build, so the heartbeat payload is
+	// unchanged there. Projected from status.IntegrationMonitor by cmd.
+	Integrations []IntegrationHealth `json:"integrations,omitempty"`
 }
 
 type RecordingsSummary struct {
@@ -613,6 +627,7 @@ type SystemMetrics struct {
 	// Optional placement signals. Pointers distinguish observed zero from an
 	// unavailable source; pressure avg60 values use the kernel's percent unit.
 	Load1              *float64 `json:"load1,omitempty"`
+	Load1Backend       *float64 `json:"load_1,omitempty"`
 	Load5              *float64 `json:"load5,omitempty"`
 	Load15             *float64 `json:"load15,omitempty"`
 	NCPU               *int     `json:"ncpu,omitempty"`
@@ -620,6 +635,13 @@ type SystemMetrics struct {
 	PSIIOSomeAvg60     *float64 `json:"psi_io_some_avg60,omitempty"`
 	PSIIOFullAvg60     *float64 `json:"psi_io_full_avg60,omitempty"`
 	PSIMemorySomeAvg60 *float64 `json:"psi_mem_some_avg60,omitempty"`
+	PSIMemorySomeAvg10 *float64 `json:"psi_mem_some_avg10,omitempty"`
+	PSIMemoryFullAvg10 *float64 `json:"psi_mem_full_avg10,omitempty"`
+	SwapUsedGB         *float64 `json:"swap_used_gb,omitempty"`
+	SwapTotalGB        *float64 `json:"swap_total_gb,omitempty"`
+	SwapInKBps         *float64 `json:"swap_in_kbps,omitempty"`
+	SwapOutKBps        *float64 `json:"swap_out_kbps,omitempty"`
+	CPUIOWaitPercent   *float64 `json:"cpu_iowait_percent,omitempty"`
 	CPUPercent         float64  `json:"cpu_percent"`
 	MemoryUsedGB       float64  `json:"memory_used_gb"`
 	MemoryTotalGB      float64  `json:"memory_total_gb"`
@@ -790,6 +812,17 @@ type ServiceInfo struct {
 	// genuinely swappable engine -- overloading it with a failure reason would
 	// make the happy and blocked cases indistinguishable by string alone.
 	SwapBlockedReason string `json:"swap_blocked_reason,omitempty"`
+
+	// ImagePullRequired reports whether this installed-but-stopped engine's
+	// effective image is pinned by digest but absent from the local image
+	// store, so its FIRST swap pays a one-time fetch (citadel-cli#2240). It is
+	// deliberately NOT a block: the engine is still advertised as a
+	// warm-on-demand candidate with its normal VRAM estimate, because the swap
+	// pulls the image before evicting anything. The platform uses this marker
+	// to tell a genuinely fast swap from one whose first attempt also has to
+	// download the engine image. Omitted when false, so the pre-#2240 payload
+	// for a present image is byte-identical.
+	ImagePullRequired bool `json:"image_pull_required,omitempty"`
 }
 
 // HealthResponse is the response for /health endpoint.
