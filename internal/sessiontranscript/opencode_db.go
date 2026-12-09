@@ -49,10 +49,10 @@ func (d *OpencodeDB) Close() error {
 	return err
 }
 
-// opencodeDSN builds the read-only URI. Every pragma is part of the DSN so that
-// any connection the pool opens has it. `immutable` is deliberately not used: a
-// live writer's changes must stay visible.
-func opencodeDSN(path string) string {
+// sqliteReadOnlyDSN builds the read-only URI. Every pragma is part of the DSN
+// so that any connection the pool opens has it. `immutable` is deliberately not
+// used: a live writer's changes must stay visible.
+func sqliteReadOnlyDSN(path string) string {
 	u := url.URL{Scheme: "file", Path: path}
 	q := url.Values{}
 	q.Set("mode", "ro")
@@ -116,7 +116,7 @@ func OpenOpencode(home string, uid int, id string) (*OpencodeDB, error) {
 		return nil, ErrRefused
 	}
 	path := filepath.Join(home, filepath.FromSlash(opencodeDBRel))
-	db, err := sql.Open("sqlite", opencodeDSN(path))
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(path))
 	if err != nil {
 		_ = f.Close()
 		return nil, ErrUnavailable

@@ -1322,6 +1322,16 @@ API mode can only acknowledge through the proxy. `laneinventory` adds a bounded
 `docs/session-transcript-reader.md`. Tests: `internal/worker/session_transcript_read*_test.go`,
 `internal/laneinventory/transcript_test.go`.
 
+`sessiontranscript.OpenAntigravity` owns the Antigravity reader's one allowed path per
+binding (`allowedRel`: `.local/state/antigravity/conversations/<conversation id>.db`, nothing
+else in the state directory), opens it read only (`mode=ro` and `query_only`), and pages by
+an `a1.<time_created>.<row id>.<check>` cursor (`antigravity_db.go`,
+`reader_antigravity.go`). The OAuth token, history file, artifacts and the database's
+sidecars never match, and the opener never lists the directory or follows a link at the
+bound path. `antigravityAdapter` maps the synthetic conversation shape and reports
+`degraded` for another version or shape. No real Antigravity database was read; lane
+binding and presence are still separate work.
+
 `sessiontranscript.OpenOpencode` owns the opencode reader's one allowed path (`allowedRel`:
 the default data directory's `opencode.db`, nothing beside it) and opens it read only
 (`mode=ro` and `query_only`, two independent pins; `TestOpencodeReaderCannotWrite`,
