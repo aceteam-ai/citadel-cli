@@ -391,6 +391,64 @@ func TestSummaryIsForTheOwnersOtherProcessOnly(t *testing.T) {
 	}
 }
 
+func TestDenyBindsTheCardsDomain(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	st, _ := h.svc.Start(ctx, "http://a.test/", "g", "")
+	id := st.SessionID
+	good := map[string]string{"Origin": h.origin(), csrfHeader: h.srv.bearer}
+	body := func(path, payload string) *http.Response {
+		req, _ := http.NewRequest("POST", h.base+path, strings.NewReader(payload))
+		for k, v := range good {
+			req.Header.Set(k, v)
+		}
+		req.AddCookie(&http.Cookie{Name: h.srv.cookieName(), Value: h.srv.cookie})
+		resp, err := (&http.Client{CheckRedirect: noRedirect}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+	// The agent asks about a.test, the human navigates to b.test before the
+	// card is answered, and the agent then asks about b.test too. The human
+	// answers the first card, which names a.test: the deny must bind to the
+	// card's domain, not to the page the session moved to or the last question.
+	_, _ = h.svc.Click(ctx, id, "#send", nil, nil, "g")
+	if err := h.svc.HumanTakeControl(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.HumanNavigate(ctx, id, "http://b.test/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.HumanHandBack(id); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.svc.Click(ctx, id, "#send", nil, nil, "g")
+	if r := body("/api/sessions/"+id+"/deny", `{"domain":"a.test"}`); r.StatusCode != 200 {
+		t.Fatalf("deny: %d", r.StatusCode)
+	}
+	for _, c := range []struct{ u, state string }{{"http://a.test/", "denied"}, {"http://b.test/", "not_requested"}} {
+		if err := h.svc.HumanTakeControl(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.svc.HumanNavigate(ctx, id, c.u); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.svc.HumanHandBack(id); err != nil {
+			t.Fatal(err)
+		}
+		if v := h.svc.Sessions(id)[0]; v.Approval != c.state {
+			t.Fatalf("after a deny bound to the card's domain, %s: approval = %q, want %q (+%v)", c.u, v.Approval, c.state, v)
+		}
+	}
+	// The owner-wide cooldown lands on a.test, so a new session there is denied.
+	b2, _ := h.svc.Start(ctx, "http://a.test/", "g", "")
+	if _, err := h.svc.Click(ctx, b2.SessionID, "#send", nil, nil, "g"); !errors.Is(err, localcobrowse.ErrApprovalDenied) {
+		t.Fatalf("the new session must inherit the deny of the card's domain: %v", err)
+	}
+}
+
 func TestCommitCardApproveAndDenyThroughViewer(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
