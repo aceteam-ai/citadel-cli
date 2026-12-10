@@ -22,6 +22,7 @@ package proxmox
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -230,6 +231,36 @@ func PoolForOrg(orgID string) string {
 
 var nameSanitizer = regexp.MustCompile(`[^a-z0-9-]+`)
 
+// instanceMarker is the PVE tag this node stamps on every guest it provisions.
+// Lifecycle operations require it, so a job carrying an arbitrary vmid cannot
+// act on a guest that is not a citadel instance.
+const instanceMarker = "aceteam"
+
+// instanceDescription returns the description Provision writes. The guard reads
+// it back to bind a lifecycle job to the instance id it claims to address.
+func instanceDescription(instanceID, orgID, tierName string) string {
+	return fmt.Sprintf("AceTeam fabric instance %s (org %s, %s)", instanceID, orgID, tierName)
+}
+
+// instanceDescriptionPattern is the anchored shape of instanceDescription. The
+// first capture is the instance id; the rest of the description is ignored so
+// surrounding org or tier text can never be mistaken for an id.
+var instanceDescriptionPattern = regexp.MustCompile(`^AceTeam fabric instance (\S+) \(org `)
+
+// instanceIDFromDescription returns the id encoded in a description Provision
+// wrote, or "" when the description does not carry that marker shape.
+func instanceIDFromDescription(description string) string {
+	m := instanceDescriptionPattern.FindStringSubmatch(description)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// instanceIDPattern restricts instance ids to the characters Provision and the
+// platform use. An id outside it (or empty) is refused before any API call.
+var instanceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 // sanitizeName makes a DNS-safe VM name.
 func sanitizeName(name string) string {
 	n := strings.ToLower(strings.TrimSpace(name))
@@ -352,8 +383,8 @@ func (p *Provisioner) Provision(ctx context.Context, req ProvisionRequest) (*Pro
 		"memory":      strconv.Itoa(tier.MemoryMB),
 		"cicustom":    "user=" + volRef,
 		"ipconfig0":   "ip=dhcp",
-		"tags":        "aceteam;" + PoolForOrg(req.OrgID),
-		"description": fmt.Sprintf("AceTeam fabric instance %s (org %s, %s)", req.InstanceID, req.OrgID, tier.Name),
+		"tags":        instanceMarker + ";" + PoolForOrg(req.OrgID),
+		"description": instanceDescription(req.InstanceID, req.OrgID, tier.Name),
 	}); err != nil {
 		return fail(fmt.Errorf("configuring VM: %w", err))
 	}
@@ -386,18 +417,30 @@ func (p *Provisioner) cleanup(ctx context.Context, vmid int, snipName string) {
 	_ = p.snippets.Remove(snipName)
 }
 
-// Start starts an instance VM.
-func (p *Provisioner) Start(ctx context.Context, ref InstanceRef) error {
+// Start starts an instance VM after confirming it is the instance the job
+// addresses.
+func (p *Provisioner) Start(ctx context.Context, ref InstanceRef, instanceID string) error {
+	if err := p.guardInstance(ctx, ref, instanceID); err != nil {
+		return err
+	}
 	return p.client.StartGuest(ctx, p.node(ref), "qemu", ref.VMID)
 }
 
-// Stop force-stops an instance VM.
-func (p *Provisioner) Stop(ctx context.Context, ref InstanceRef) error {
+// Stop force-stops an instance VM after confirming it is the instance the job
+// addresses.
+func (p *Provisioner) Stop(ctx context.Context, ref InstanceRef, instanceID string) error {
+	if err := p.guardInstance(ctx, ref, instanceID); err != nil {
+		return err
+	}
 	return p.client.StopGuest(ctx, p.node(ref), "qemu", ref.VMID)
 }
 
-// Destroy stops (best-effort) and deletes an instance VM plus its snippet.
+// Destroy stops (best-effort) and deletes an instance VM plus its snippet. The
+// guest is verified before the first mutating call.
 func (p *Provisioner) Destroy(ctx context.Context, ref InstanceRef, instanceID string) error {
+	if err := p.guardInstance(ctx, ref, instanceID); err != nil {
+		return err
+	}
 	node := p.node(ref)
 	_ = p.client.StopGuest(ctx, node, "qemu", ref.VMID)
 	upid, err := p.client.DeleteVM(ctx, node, ref.VMID, true)
@@ -411,6 +454,51 @@ func (p *Provisioner) Destroy(ctx context.Context, ref InstanceRef, instanceID s
 		_ = p.snippets.Remove(snippetName(instanceID))
 	}
 	return nil
+}
+
+// guardInstance is the single admission check every mutating lifecycle
+// operation runs before it calls a mutating PVE endpoint. It reads the guest
+// configuration (read-only) and requires both this node's instance marker tag
+// and the exact instance id from the job.
+func (p *Provisioner) guardInstance(ctx context.Context, ref InstanceRef, instanceID string) error {
+	if instanceID == "" {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: instance_id is required", ref.VMID)
+	}
+	if !instanceIDPattern.MatchString(instanceID) {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: invalid instance_id %q", ref.VMID, instanceID)
+	}
+	if ref.VMID <= 0 {
+		return fmt.Errorf("refusing lifecycle op: vmid is required")
+	}
+	data, err := p.client.GetGuestConfig(ctx, p.node(ref), "qemu", ref.VMID)
+	if err != nil {
+		return fmt.Errorf("verifying instance %s on vmid %d: %w", instanceID, ref.VMID, err)
+	}
+	var guest struct {
+		Tags        string `json:"tags"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(data, &guest); err != nil {
+		return fmt.Errorf("verifying instance %s on vmid %d: parsing guest config: %w", instanceID, ref.VMID, err)
+	}
+	if !hasInstanceMarker(guest.Tags) {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: guest has no %q instance marker", ref.VMID, instanceMarker)
+	}
+	if instanceIDFromDescription(guest.Description) != instanceID {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: guest is not instance %s (instance id does not match)", ref.VMID, instanceID)
+	}
+	return nil
+}
+
+// hasInstanceMarker reports whether a PVE tag list contains this node's marker.
+// PVE separates tags with ';'; accept commas too for hand-written configs.
+func hasInstanceMarker(tags string) bool {
+	for _, tag := range strings.FieldsFunc(tags, func(r rune) bool { return r == ';' || r == ',' || r == ' ' }) {
+		if tag == instanceMarker {
+			return true
+		}
+	}
+	return false
 }
 
 // Status returns the live status of an instance VM.

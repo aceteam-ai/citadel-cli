@@ -410,6 +410,49 @@ func TestOmniVoiceHostPortRegistered(t *testing.T) {
 	}
 }
 
+// TestSanottsHostPortRegistered pins the sanotts TTS service's host port
+// (ampixa/sanoTTS, served by the citadel inference server -- citadel-cli#1027).
+// Like kokoro/omnivoice it is an embedded ServiceMap compose, so its .yml
+// defers the host publish to CITADEL_SANOTTS_HOST_PORT and this registry must
+// resolve it. The registry KEY is "sanotts" (the implementation name /
+// ServiceMap key); the SYNTHESIZE_SPEECH `backend` selector is "sano".
+func TestSanottsHostPortRegistered(t *testing.T) {
+	got, ok := ServiceHostPorts["sanotts"]
+	if !ok || got != SanottsHostPort {
+		t.Errorf("ServiceHostPorts[%q] = %d (present=%v), want %d", "sanotts", got, ok, SanottsHostPort)
+	}
+	if _, ok := serviceHostPortEnv["sanotts"]; !ok {
+		t.Errorf("serviceHostPortEnv is missing %q; HostPortEnv() will not inject its host port", "sanotts")
+	}
+	// 8218 is granite-docling's; sanotts must be the distinct next slot, not a
+	// re-use.
+	if SanottsHostPort == GraniteDoclingHostPort {
+		t.Errorf("SanottsHostPort %d collides with GraniteDoclingHostPort; 8218 is taken, sanotts must be the next free slot", SanottsHostPort)
+	}
+	if SanottsHostPort >= AppsPortRangeStart && SanottsHostPort <= AppsPortRangeEnd {
+		t.Errorf("sanotts host port %d sits inside the apps auto-allocation range %d-%d", SanottsHostPort, AppsPortRangeStart, AppsPortRangeEnd)
+	}
+	if name, taken := ReservedCitadelPorts[SanottsHostPort]; taken {
+		t.Errorf("sanotts host port %d collides with reserved citadel port %q", SanottsHostPort, name)
+	}
+	for svc, port := range ServiceHostPorts {
+		if svc != "sanotts" && port == SanottsHostPort {
+			t.Errorf("sanotts host port %d collides with managed service %q", SanottsHostPort, svc)
+		}
+	}
+	// HostPortEnv must emit the sanotts var so its compose resolves.
+	want := EnvSanottsHostPort + "=8219"
+	found := false
+	for _, kv := range HostPortEnv() {
+		if kv == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("HostPortEnv() did not emit %q", want)
+	}
+}
+
 // TestResolveVLLMHostPort pins the CITADEL_VLLM_HOST_PORT resolution
 // (aceteam-ai/citadel-cli#1076). VLLMHostPort is set from resolveVLLMHostPort()
 // at package init, which t.Setenv cannot re-trigger, so the resolver is exercised

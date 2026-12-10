@@ -197,7 +197,7 @@ func startService(serviceName, composeFilePath string, gpuCount ...func() int) e
 
 // launched is notified only after a successful compose-up, never for adoption
 // or an already-running shortcut. Boot uses it to record teardown ownership.
-func startServiceForHost(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), launched ...func()) error {
+func startServiceForHost(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), launched ...func()) (retErr error) {
 	if adopted, err := serviceStartAdmissionForHost(serviceName, probe, adopt); adopted || err != nil {
 		return err
 	}
@@ -378,6 +378,17 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 			}
 		}
 	}
+
+	// GPU admission for a service with a gpu block: stop lower-priority
+	// preemptible services on the GPU, or refuse with the shortfall instead
+	// of starting an engine that would spill to the CPU.
+	// Finish runs the post-start placement check and, when the start fails,
+	// restarts the services admission stopped for it.
+	gpuStart, admitErr := beginGPUStart("", serviceName, manifestSvc, false)
+	if admitErr != nil {
+		return admitErr
+	}
+	defer func() { retErr = gpuStart.Finish(retErr) }()
 
 	// Start the service (container either doesn't exist or was just removed)
 	sandboxOverridePath := sandboxOverridePathFor(composeFilePath)
@@ -834,7 +845,7 @@ func startNativeService(serviceName, configDir string) error {
 
 // A successful already-serving shortcut does not transfer process ownership to
 // the caller. Report a launch only after our new process becomes ready.
-func startNativeServiceWithOwnership(serviceName, configDir string) (bool, error) {
+func startNativeServiceWithOwnership(serviceName, configDir string) (launched bool, retErr error) {
 	// Check if it is already SERVING, not merely that a matching process exists
 	// (issue #649). A dead engine with a lingering process match used to take
 	// this branch and report success, leaving the node advertising an engine
@@ -843,6 +854,15 @@ func startNativeServiceWithOwnership(serviceName, configDir string) (bool, error
 		fmt.Printf("   ✅ Service %s is already running.\n", serviceName)
 		return false, nil
 	}
+
+	// A native engine with a gpu block goes through GPU admission like a
+	// container does.
+	manifestSvc, _ := manifestServiceFor(serviceName)
+	gpuStart, admitErr := beginGPUStart(configDir, serviceName, manifestSvc, false)
+	if admitErr != nil {
+		return false, admitErr
+	}
+	defer func() { retErr = gpuStart.Finish(retErr) }()
 
 	// Get log directory
 	homeDir, err := platform.HomeDir("")

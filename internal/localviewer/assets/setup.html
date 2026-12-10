@@ -48,6 +48,7 @@
         <p class="permission-row"><label><input type="checkbox" role="switch" id="perm-files"> Use files</label></p><p class="muted">Read, create and overwrite files in the Citadel workspace, and upload them to web pages.</p>
         <details><summary>Which folders</summary><p>Default workspace: <code id="perm-workspace"></code></p><p id="perm-read-folders"></p></details>
         <p class="permission-row"><label><input type="checkbox" role="switch" id="perm-shell"> Run commands</label></p><p class="muted">Commands can read, change or delete files. A node passcode is also required.</p>
+        <p class="permission-row"><button id="perm-passcode" type="button">Set passcode...</button></p><p id="perm-passcode-state" class="muted">Set a passcode before allowing commands.</p>
         <p class="permission-row">Terminal and screen <span id="perm-other-state" class="right">Off</span></p><p id="node-perms-message" role="status"></p>
       </section>
       <section class="card" id="setup-updates" hidden><h2><svg class="icon"><use href="#i-refresh"></use></svg>Updates</h2><p id="setup-updates-state" role="status"></p><button id="setup-updates-off" hidden>Turn off automatic updates</button><ul id="setup-updates-steps" class="rows"></ul><p id="setup-updates-message" role="status"></p></section>
@@ -65,5 +66,6 @@
   </main>
 </div>
 <dialog id="setup-dialog" aria-labelledby="dialog-title"><h2 id="dialog-title"></h2><p id="dialog-body"></p><details id="dialog-file" hidden><summary>Show settings file</summary><code id="dialog-path"></code><button id="dialog-copy" type="button">Copy path</button></details><div class="dialog-actions"><button id="dialog-cancel" type="button">Cancel</button><button id="dialog-confirm" type="button" class="primary">Continue</button></div></dialog>
+<dialog id="passcode-dialog" aria-labelledby="passcode-title" aria-describedby="passcode-body"><h2 id="passcode-title">Set the node passcode</h2><p id="passcode-body">Commands need this passcode. Type it twice. Citadel never shows it again.</p><label for="passcode-new">Passcode</label><input id="passcode-new" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"><label for="passcode-confirm">Type it again</label><input id="passcode-confirm" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"><p id="passcode-message" role="status" class="refused"></p><div class="dialog-actions"><button id="passcode-cancel" type="button">Cancel</button><button id="passcode-save" type="button" class="primary">Set passcode</button></div></dialog>
 <script src="/assets/setup.js"></script><script src="/assets/permissions.js"></script>
 </body></html>
