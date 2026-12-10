@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 )
 
 const MaxLineBytes = 8 << 20
@@ -108,11 +109,125 @@ func (w *FrameWriter) WriteJSON(value any) error {
 	return nil
 }
 
+var (
+	ErrTurnCompletionClosed  = errors.New("harness_driver_turn_completion_closed")
+	ErrTurnCompletionForeign = errors.New("harness_driver_turn_completion_foreign")
+	ErrTurnCompletionState   = errors.New("harness_driver_turn_completion_state")
+	ErrTurnCompletionLimit   = errors.New("harness_driver_turn_completion_limit")
+)
+
+// TurnEnvelope is supplied correlation for one submitted turn, not proof of
+// identity or provenance.
+type TurnEnvelope struct {
+	SessionName string
+	Incarnation string
+	NativeID    string
+	TurnID      string
+}
+
+// TurnCompletion enforces exactly one turn.completed per turn.submit. Callers
+// route every projected event through Forward and call Finish when the supplied
+// stream ends. The first native completion closes the turn and is forwarded; a
+// duplicate completion is refused. If the stream ends first, Finish returns one
+// driver-sourced completion with outcome unknown. It never claims success and
+// never yields two completions. Sequence allocation remains with the reducer:
+// the synthetic completion takes one past the highest forwarded sequence.
+type TurnCompletion struct {
+	mu         sync.Mutex
+	envelope   TurnEnvelope
+	lastSeq    uint64
+	toolErrors uint64
+	denials    uint64
+	done       bool
+}
+
+func NewTurnCompletion(envelope TurnEnvelope) (*TurnCompletion, error) {
+	t := &TurnCompletion{envelope: envelope}
+	// Reuse the contract for bounded identifiers, sequence and timestamp.
+	if _, err := t.completion(1, time.Unix(0, 0).UTC()); err != nil {
+		return nil, ErrTurnCompletionState
+	}
+	return t, nil
+}
+
+// Forward reports whether e may be emitted for the turn: nil forwards it, a
+// finite error refuses it. A completion for another turn and a second
+// completion are refused; other events are always forwarded. Observed tool
+// failures and denials are counted for the eventual driver completion.
+func (t *TurnCompletion) Forward(e Event) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if e.Type == "turn.completed" {
+		if t.done {
+			return ErrTurnCompletionClosed
+		}
+		if e.TurnID != t.envelope.TurnID {
+			return ErrTurnCompletionForeign
+		}
+		t.done = true
+		t.track(e.Seq)
+		return nil
+	}
+	switch e.Type {
+	case "tool.activity":
+		var tool Tool
+		if json.Unmarshal(e.Data, &tool) == nil && tool.State == "failed" {
+			t.toolErrors++
+		}
+	case "approval.resolved":
+		var resolution Resolution
+		if json.Unmarshal(e.Data, &resolution) == nil && resolution.Decision == "decline" {
+			t.denials++
+		}
+	}
+	t.track(e.Seq)
+	return nil
+}
+
+// Finish closes the turn. It returns the one driver-sourced completion still
+// owed, or the zero Event when a native completion already closed the turn.
+func (t *TurnCompletion) Finish(at time.Time) (Event, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done {
+		return Event{}, nil
+	}
+	if t.lastSeq >= maxProjectionSeq {
+		return Event{}, ErrTurnCompletionLimit
+	}
+	e, err := t.completion(t.lastSeq+1, at)
+	if err != nil {
+		return Event{}, err
+	}
+	t.done = true
+	return e, nil
+}
+
+func (t *TurnCompletion) track(seq uint64) {
+	if seq > t.lastSeq {
+		t.lastSeq = seq
+	}
+}
+
+func (t *TurnCompletion) completion(seq uint64, at time.Time) (Event, error) {
+	data, err := json.Marshal(Completed{Outcome: "unknown", ToolErrors: t.toolErrors, Denials: t.denials, CountsScope: "observed_items"})
+	if err != nil {
+		return Event{}, ErrTurnCompletionState
+	}
+	e := Event{Protocol: Version, Type: "turn.completed", SessionName: t.envelope.SessionName, Incarnation: t.envelope.Incarnation, NativeID: t.envelope.NativeID, TurnID: t.envelope.TurnID, Seq: seq, TS: at, Source: "driver", Fidelity: "derived", Data: data}
+	if seq < 1 || e.Validate() != nil {
+		return Event{}, ErrTurnCompletionState
+	}
+	return e, nil
+}
+
 // RunStreams takes ownership of supplied readers. Close must interrupt their
 // reads. stdout and stderr are drained by separate goroutines; stderr contents
 // are discarded, never interpreted or retained. A handler must honor ctx and
 // must not retain the supplied frame without copying it. This does not start a
-// child process or prove anything about the source of either stream.
+// child process or prove anything about the source of either stream. A clean
+// EOF or a mid-turn read failure ends the pump, never a successful model turn;
+// callers close the open turn through TurnCompletion.Finish.
 func RunStreams(ctx context.Context, stdout, stderr io.ReadCloser, handler func(context.Context, []byte) error) error {
 	if stdout == nil || stderr == nil || handler == nil {
 		return ErrRead

@@ -18,6 +18,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
@@ -717,6 +718,13 @@ type ManifestService struct {
 	// struct, so a field missing here is silently DROPPED on every
 	// APPLY_DEVICE_CONFIG.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service (GPU
+	// arbitration). Modeled here for the same reason: a config apply must not
+	// drop a service's gpu block, or the marker that lets a preempted service
+	// be restored when its preemptor stops.
+	GPU           *status.GPURequirement `yaml:"gpu,omitempty"`
+	PreemptedBy   string                 `yaml:"preempted_by,omitempty"`
+	PreemptReason string                 `yaml:"preempt_reason,omitempty"`
 }
 
 // ManifestConfig represents additional configuration in the manifest.
