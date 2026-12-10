@@ -20,8 +20,21 @@
     if (enrollPosture) enrollPosture.textContent = text || "Check the current permission settings below before allowing agents to use this PC.";
   }
 
+  function renderPasscode(st) {
+    const button = $("perm-passcode");
+    if (!button) return;
+    button.hidden = !st.available;
+    button.textContent = "Set passcode...";
+    const status = $("perm-passcode-state");
+    if (!status) return;
+    status.hidden = !st.available;
+    status.textContent = !st.available ? "" : st.passcode ?
+      "A passcode is set for this PC." : "Set a passcode before allowing commands.";
+  }
+
   function render(st) {
     box.hidden = !st.available;
+    renderPasscode(st);
     if ($("advanced-passcode")) $("advanced-passcode").hidden = !st.available || !!st.passcode;
     if (window.citadelSetupConnected) window.citadelSetupConnected(st.available);
     if (!st.available) { renderPosture(""); return; }
@@ -122,6 +135,7 @@
 
   $("perm-files").onchange = () => change("files", $("perm-files"));
   $("perm-shell").onchange = () => change("shell", $("perm-shell"));
+  window.citadelPermissionRefresh = load;
   load();
   setInterval(load, 10000);
 })();
