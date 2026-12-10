@@ -31,6 +31,15 @@ type userspaceBackend struct {
 
 // newUserspaceBackend builds the tsnet server. Nothing starts until Up.
 func newUserspaceBackend(cfg ServerConfig, stateDir, authKey string) *userspaceBackend {
+	// tsnet uploads its runtime logs to the upstream Tailscale log service by
+	// default (its docs advertise Dir/tailscaled.log.conf for this). A Citadel
+	// node must not ship logs to a third-party service, which is already how
+	// the TUN backend behaves: it assembles its stack without logtail at all
+	// (#2195). tsnet has no per-server switch for this; it builds its logtail
+	// transport from this env knob during Start, so set it here, once, before
+	// the server can start. Local logging through Logf/UserLogf is unaffected.
+	envknob.SetNoLogsNoSupport()
+
 	return &userspaceBackend{
 		forceLogin: cfg.ForceLogin,
 		srv: &tsnet.Server{
