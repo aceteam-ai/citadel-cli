@@ -77,6 +77,48 @@ func TestSelectGGUFQuantPaths(t *testing.T) {
 	}
 }
 
+func TestSelectGGUFQuantPathsRejectsMultipleUnits(t *testing.T) {
+	tests := []struct {
+		name       string
+		quant      string
+		paths      []string
+		candidates []string
+	}{
+		{
+			name:       "same quant in two directories",
+			quant:      "Q4_K_M",
+			paths:      []string{"m-Q4_K_M.gguf", "sub/m-Q4_K_M.gguf"},
+			candidates: []string{"m-Q4_K_M", "sub/m-Q4_K_M"},
+		},
+		{
+			name:       "model name matches two quantizations",
+			quant:      "Big",
+			paths:      []string{"Big-Q4_K_M.gguf", "Big-Q8_0.gguf"},
+			candidates: []string{"Big-Q4_K_M", "Big-Q8_0"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entries := make([]hfTreeEntry, 0, len(tt.paths))
+			for _, p := range tt.paths {
+				entries = append(entries, hfTreeEntry{Type: "file", Path: p})
+			}
+			got, err := selectGGUFQuantPaths(JobContext{}, "job", "org/repo", tt.quant, entries)
+			if !errors.Is(err, services.ErrGGUFAmbiguous) {
+				t.Fatalf("paths = %v, err = %v; want ErrGGUFAmbiguous", got, err)
+			}
+			if got != nil {
+				t.Errorf("paths = %v, want none before download", got)
+			}
+			for _, candidate := range tt.candidates {
+				if !strings.Contains(err.Error(), candidate) {
+					t.Errorf("error omits candidate %q: %v", candidate, err)
+				}
+			}
+		})
+	}
+}
+
 // TestSelectGGUFQuantPathsSkipsUnservableNames: a path outside the charset a
 // persisted GGUF file may use can never be served, so it is never selected,
 // never passed as an include, and never named in the log or the error.
@@ -235,21 +277,63 @@ func TestPullQuantCustomStoreChecksOnlySelectedFiles(t *testing.T) {
 // apply and can drop a selected file before it is requested or recorded.
 func TestPullQuantHonorsIgnorePatterns(t *testing.T) {
 	root := newJobStore(t)
-	writeStoreFile(t, root, "m-Q4_K_M.gguf", []byte("12345"))
+	writeStoreFile(t, root, "m-Q4_K_M-00001-of-00002.gguf", []byte("12345"))
 	tree := []hfTreeEntry{
-		{Type: "file", Path: "m-Q4_K_M.gguf", Size: 5},
-		{Type: "file", Path: "sub/m-Q4_K_M.gguf", Size: 5},
+		{Type: "file", Path: "m-Q4_K_M-00001-of-00002.gguf", Size: 5},
+		{Type: "file", Path: "m-Q4_K_M-00002-of-00002.gguf", Size: 5},
 	}
 	useModelStore(t, storeCfg("llamacpp", root), tree, nil)
 
 	out, err := (&ModelCachePullHandler{}).Execute(JobContext{}, pullJob("llamacpp", "org/repo:Q4_K_M", map[string]string{
-		"ignore_patterns": `["sub/*"]`,
+		"ignore_patterns": `["*00002-of-00002.gguf"]`,
 	}))
 	if err != nil {
 		t.Fatalf("a selected file rejected by ignore_patterns must not be requested: %v", err)
 	}
 	if !strings.Contains(string(out), "nothing downloaded") {
 		t.Errorf("result = %s", out)
+	}
+}
+
+func TestRecordLlamaCppCacheIndexRetainsEarlierQuantization(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"m-Q4_K_M.gguf", "m-Q8_0.gguf"} {
+		if err := os.WriteFile(filepath.Join(dir, p), []byte("GGUF"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tree := []hfTreeEntry{
+		{Type: "file", Path: "m-Q4_K_M.gguf", Size: 4},
+		{Type: "file", Path: "m-Q8_0.gguf", Size: 4},
+	}
+	origTree := hfRepoTreeFn
+	hfRepoTreeFn = func(context.Context, string) ([]hfTreeEntry, error) { return tree, nil }
+	t.Cleanup(func() { hfRepoTreeFn = origTree })
+	store := withTestCacheIndex(t)
+
+	recordLlamaCppCacheIndexEntry(JobContext{}, "q4", "org/repo", []string{"m-Q4_K_M.gguf"}, nil, dir, nil, 4)
+	recordLlamaCppCacheIndexEntry(JobContext{}, "q8", "org/repo", []string{"m-Q8_0.gguf"}, nil, dir, nil, 8)
+
+	entry, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo")
+	if !ok {
+		t.Fatal("cache index has no repo entry")
+	}
+	if want := []string{"m-Q4_K_M.gguf", "m-Q8_0.gguf"}; !equalStrs(entry.Files, want) {
+		t.Fatalf("index files = %v, want %v", entry.Files, want)
+	}
+	repoFiles := func(name string) []string {
+		if name == "org/repo" {
+			return entry.Files
+		}
+		return nil
+	}
+	for _, quant := range []string{"Q4_K_M", "Q8_0"} {
+		if _, err := services.ResolveGGUFModel(dir, "org/repo:"+quant, repoFiles); err != nil {
+			t.Errorf("earlier or later quantization %q cannot be served: %v", quant, err)
+		}
+	}
+	if _, err := services.ResolveGGUFModel(dir, "org/repo", repoFiles); !errors.Is(err, services.ErrGGUFAmbiguous) {
+		t.Errorf("bare repo err = %v, want ErrGGUFAmbiguous", err)
 	}
 }
 

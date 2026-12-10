@@ -767,6 +767,24 @@ func selectGGUFQuantPaths(ctx JobContext, jobID, repo, quant string, entries []h
 		return nil, fmt.Errorf("%w: quantization %q of %q matches no GGUF file; available .gguf files: %s%s; send <repo>:<QUANT> or an allow_patterns filter",
 			services.ErrGGUFNotFound, quant, repo, list, more)
 	}
+	units := make(map[string]bool)
+	for _, p := range selected {
+		units[services.GGUFScopeKey(p)] = true
+	}
+	if len(units) > 1 {
+		candidates := make([]string, 0, len(units))
+		for unit := range units {
+			candidates = append(candidates, unit)
+		}
+		sort.Strings(candidates)
+		more := ""
+		if len(candidates) > ggufQuantListMax {
+			more = fmt.Sprintf(" (and %d more)", len(candidates)-ggufQuantListMax)
+			candidates = candidates[:ggufQuantListMax]
+		}
+		return nil, fmt.Errorf("%w: quantization %q of %q matches %d GGUF units: %s%s; use a more specific <repo>:<QUANT> or an allow_patterns filter",
+			services.ErrGGUFAmbiguous, quant, repo, len(units), strings.Join(candidates, ", "), more)
+	}
 	return selected, nil
 }
 
@@ -889,6 +907,26 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 	store := cacheIndexFn()
 	if store == nil {
 		return
+	}
+	if treeErr == nil {
+		// A later pull of another quantization must retain earlier indexed files
+		// that still exist in this store.
+		seen := make(map[string]bool, len(files))
+		for _, f := range files {
+			seen[f] = true
+		}
+		if existing, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, modelName); ok {
+			for _, f := range existing.Files {
+				if seen[f] || !servableGGUFTreePath(f) {
+					continue
+				}
+				if info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(f))); err == nil && info.Mode().IsRegular() {
+					files = append(files, f)
+					seen[f] = true
+				}
+			}
+		}
+		sort.Strings(files)
 	}
 	if err := store.Upsert(cacheindex.Entry{
 		CacheDir:  services.LlamaCppCacheDirName,
