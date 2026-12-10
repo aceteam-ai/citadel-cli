@@ -3,7 +3,6 @@ package declaredsession
 import (
 	"context"
 	"errors"
-	"os"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -28,6 +27,9 @@ var ErrToolchainUnobserved = errors.New("declared session toolchain could not be
 // itself selected, instead of guessing from PATH a possibly different binary.
 var selectContainerRuntime = catalog.SelectContainerRuntime
 
+// The holder is launched with this PATH, so host probes must use the same base.
+const holderBasePATH = "/usr/local/bin:/usr/bin:/bin"
+
 // containerRuntimeBinary resolves the container runtime this node already uses,
 // so a container session's tool probe runs through the same engine as the
 // session itself.
@@ -51,7 +53,7 @@ func sessionPath(declaration Declaration) ([]string, error) {
 	for _, entry := range declaration.PathPrepend {
 		path = append(path, expandHome(entry, owner.HomeDir))
 	}
-	path = append(path, filepath.SplitList(essentialEnvironment(os.LookupEnv)["PATH"])...)
+	path = append(path, filepath.SplitList(holderBasePATH)...)
 	for _, entry := range path {
 		if !filepath.IsAbs(entry) {
 			return nil, ErrConfig

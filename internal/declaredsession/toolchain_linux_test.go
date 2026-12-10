@@ -144,18 +144,17 @@ func TestHostToolchainResolverUsesTheDeclaredPathPrepend(t *testing.T) {
 	}
 }
 
-func TestSessionPathExpandsOwnerHomeAndRejectsRelativeBase(t *testing.T) {
+func TestSessionPathExpandsOwnerHomeAndUsesHolderBase(t *testing.T) {
 	owner, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("PATH", "/worker-only:/usr/bin")
 	path, err := sessionPath(Declaration{PathPrepend: []string{"~/bin"}})
-	if err != nil || len(path) < 3 || path[0] != filepath.Join(owner.HomeDir, "bin") {
+	if err != nil || len(path) != 4 || path[0] != filepath.Join(owner.HomeDir, "bin") || strings.Join(path[1:], ":") != holderBasePATH {
 		t.Fatalf("session path did not expand owner home: %q %v", path, err)
 	}
-	t.Setenv("PATH", "relative:/bin")
-	if _, err := sessionPath(Declaration{}); !errors.Is(err, ErrConfig) {
-		t.Fatalf("relative base path accepted: %v", err)
+	if _, err := sessionPath(Declaration{PathPrepend: []string{"relative"}}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("relative prepended path accepted: %v", err)
 	}
 }

@@ -91,3 +91,30 @@ func TestToolchainCheckNeedsPerNodeStream(t *testing.T) {
 		t.Fatalf("handler ran %d times for refused queues", h.runs)
 	}
 }
+
+// Keep the queue gate pinned at the actual registration site. A plain legacy
+// adapter substituted there must fail this test even if newToolchainAdapter
+// itself still passes its direct tests above.
+func TestRegisteredToolchainJobsRejectSharedStreams(t *testing.T) {
+	handlers := CreateLegacyHandlersWithOpts(LegacyHandlerOpts{})
+	for _, jobType := range []string{JobTypeToolchainCheck, JobTypeToolchainEnsure} {
+		var registered JobHandler
+		for _, handler := range handlers {
+			if handler.CanHandle(jobType) {
+				registered = handler
+				break
+			}
+		}
+		if registered == nil {
+			t.Fatalf("%s not registered", jobType)
+		}
+		for _, queue := range []string{"", "jobs:v1:shell:org_o", "jobs:v1:gpu-general"} {
+			job := &Job{ID: "j", Type: jobType, SourceQueue: queue, Payload: map[string]any{"session": "fixture"}}
+			result, err := registered.Execute(context.Background(), job, &MockStreamWriter{})
+			var refusal *jobs.ShellRefusal
+			if !errors.As(err, &refusal) || refusal.Reason != "per_node_stream_required" || result.Status != JobStatusFailure {
+				t.Fatalf("%s queue %q: want stream refusal, got %v (%+v)", jobType, queue, err, result)
+			}
+		}
+	}
+}

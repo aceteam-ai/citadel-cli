@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -58,6 +59,48 @@ func TestEnsureRunsOnlyThePinnedFlakeReference(t *testing.T) {
 		} else if call[1] != "profile" || call[2] != "install" || !strings.Contains(strings.Join(call, " "), wantRef) {
 			t.Fatalf("install step wrong: %+v", call)
 		}
+	}
+}
+
+func TestLookNixResolvesTrustedProfileLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix executable fixture")
+	}
+	targetDir := fixturePath(t, "nix", "nix fixture")
+	linkDir := t.TempDir()
+	if err := os.Symlink(filepath.Join(targetDir, "nix"), filepath.Join(linkDir, "nix")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", linkDir)
+	got, err := LookNix()
+	if err != nil || got != filepath.Join(targetDir, "nix") {
+		t.Fatalf("trusted nix link resolved to %q: %v", got, err)
+	}
+	if err := os.Chmod(linkDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LookNix(); err == nil {
+		t.Fatal("nix in writable link parent accepted")
+	}
+}
+
+func TestNativeRunnerUsesMinimalEnvironment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell fixture")
+	}
+	dir := t.TempDir()
+	output := filepath.Join(dir, "environment")
+	executable := filepath.Join(dir, "nix")
+	script := "#!/bin/sh\nprintf '%s' \"${WORKER_SECRET-unset}\" > '" + output + "'\n"
+	if err := os.WriteFile(executable, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WORKER_SECRET", "must-not-pass")
+	if err := (NativeRunner{}).Run(context.Background(), executable); err != nil {
+		t.Fatalf("nix fixture failed: %v", err)
+	}
+	if raw, err := os.ReadFile(output); err != nil || string(raw) != "unset" {
+		t.Fatalf("unexpected worker secret output %q: %v", raw, err)
 	}
 }
 

@@ -86,7 +86,7 @@ func Ensure(ctx context.Context, request EnsureRequest, runner Runner, lookup Ni
 		return Result{}, err
 	}
 	if lookup == nil {
-		lookup = exec.LookPath
+		lookup = func(string) (string, error) { return LookNix() }
 	}
 	executable, err := lookup("nix")
 	if err != nil || executable == "" {
@@ -226,8 +226,14 @@ func nearestExistingPath(path string) (string, error) {
 type NativeRunner struct{}
 
 func (NativeRunner) Run(ctx context.Context, executable string, args ...string) error {
-	command := exec.CommandContext(ctx, executable, args...)
+	resolved, err := trustedExecutable(executable)
+	if err != nil {
+		return fmt.Errorf("%w: untrusted nix executable", ErrNixUnavailable)
+	}
+	command := exec.CommandContext(ctx, resolved, args...)
 	command.Dir = os.TempDir()
+	command.Env = probeEnv(filepath.Dir(resolved))
+	configureProbeCommand(command)
 	// Both streams are drained and discarded: the outcome is the exit status,
 	// and keeping build output would put node paths into the log.
 	command.Stdout = discardWriter{}
@@ -245,5 +251,5 @@ func LookNix() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return executable, nil
+	return trustedExecutable(executable)
 }

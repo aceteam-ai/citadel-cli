@@ -122,6 +122,57 @@ func TestHostProbeRejectsWritableToolAndDirectory(t *testing.T) {
 	}
 }
 
+func TestHostProbeAcceptsTrustedSymlinkAndRejectsWritableLinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink ownership check uses Unix")
+	}
+	targetDir := fixturePath(t, "fixturetool", "fixturetool 1.4.2")
+	linkDir := t.TempDir()
+	link := filepath.Join(linkDir, "fixturetool")
+	target := filepath.Join(targetDir, "fixturetool")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := lookExecutable([]string{linkDir}, "fixturetool"); err != nil || got != target {
+		t.Fatalf("trusted symlink resolved to %q: %v", got, err)
+	}
+	if err := os.Chmod(linkDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lookExecutable([]string{linkDir}, "fixturetool"); err == nil {
+		t.Fatal("writable link parent accepted")
+	}
+}
+
+func TestHostProbeAcceptsTrustedSymlinkedParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink ownership check uses Unix")
+	}
+	targetDir := fixturePath(t, "fixturetool", "fixturetool 1.4.2")
+	linkDir := t.TempDir()
+	if err := os.Symlink(targetDir, filepath.Join(linkDir, "profile")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := lookExecutable([]string{filepath.Join(linkDir, "profile")}, "fixturetool")
+	if err != nil || got != filepath.Join(targetDir, "fixturetool") {
+		t.Fatalf("trusted profile bin resolved to %q: %v", got, err)
+	}
+}
+
+func TestEngineProbeEnvKeepsRuntimeSelectionWithoutWorkerSecrets(t *testing.T) {
+	t.Setenv("DOCKER_CONTEXT", "fixture-context")
+	t.Setenv("CONTAINER_HOST", "unix:///fixture/socket")
+	t.Setenv("WORKER_SECRET", "must-not-pass")
+	env := engineProbeEnv("/fixture/bin")
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "DOCKER_CONTEXT=fixture-context") || !strings.Contains(joined, "CONTAINER_HOST=unix:///fixture/socket") {
+		t.Fatalf("engine selection missing: %q", env)
+	}
+	if strings.Contains(joined, "WORKER_SECRET") || strings.Contains(joined, "must-not-pass") {
+		t.Fatalf("worker secret leaked into probe: %q", env)
+	}
+}
+
 func TestHostProbeBoundsOutputEnvironmentAndChildLifetime(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture uses a POSIX shell")
@@ -241,12 +292,16 @@ func TestImageProbePinsHardenedArgvAndTreatsExit127AsMissing(t *testing.T) {
 	}
 	dir := t.TempDir()
 	record := filepath.Join(dir, "argv")
+	envRecord := filepath.Join(dir, "engine-env")
 	engine := filepath.Join(dir, "fixture-engine")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + record + "'\nexit 127\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + record + "'\nprintf '%s|%s|%s' \"$DOCKER_CONTEXT\" \"$CONTAINER_HOST\" \"${WORKER_SECRET-unset}\" > '" + envRecord + "'\nexit 127\n"
 	if err := os.WriteFile(engine, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("DOCKER_CONTEXT", "fixture-context")
+	t.Setenv("CONTAINER_HOST", "unix:///fixture/socket")
+	t.Setenv("WORKER_SECRET", "must-not-pass")
 	manifest := Manifest{Tools: []Tool{{Name: "fixturetool", Constraint: ">=1.4"}}}
 	resolver := NewImageResolver(ImageResolverConfig{Image: "fixture-image:1", Probe: ImageProbe("fixture-engine")})
 	report, err := Check(context.Background(), &manifest, resolver)
@@ -268,6 +323,10 @@ func TestImageProbePinsHardenedArgvAndTreatsExit127AsMissing(t *testing.T) {
 	want := imageProbeArgs("fixturetool", "fixture-image:1")
 	if strings.Join(argv, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("probe argv = %q; want %q", argv, want)
+	}
+	engineEnv, err := os.ReadFile(envRecord)
+	if err != nil || string(engineEnv) != "fixture-context|unix:///fixture/socket|unset" {
+		t.Fatalf("engine selection or secret boundary changed: %q: %v", engineEnv, err)
 	}
 	joined := " " + strings.Join(argv, " ") + " "
 	for _, flag := range []string{"--network none", "--cap-drop ALL", "--security-opt no-new-privileges", "--read-only", "--pull never", "--pids-limit"} {

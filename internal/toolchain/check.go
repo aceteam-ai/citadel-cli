@@ -212,29 +212,63 @@ func lookExecutable(dirs []string, tool string) (string, error) {
 			continue
 		}
 		candidate := filepath.Join(dir, tool)
-		info, err := os.Stat(candidate)
-		if err != nil || info.IsDir() || info.Mode().Perm()&0o111 == 0 || !trustedProbePath(candidate) {
+		resolved, err := trustedExecutable(candidate)
+		if err != nil {
 			continue
 		}
-		return candidate, nil
+		return resolved, nil
 	}
 	return "", exec.ErrNotFound
 }
 
-// trustedProbePath refuses a writable or foreign-owned tool and its containing
-// directory before running any version banner as the worker user.
-func trustedProbePath(candidate string) bool {
-	for _, path := range []string{candidate, filepath.Dir(candidate)} {
-		info, err := os.Lstat(path)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o022 != 0 {
-			return false
+// trustedExecutable resolves one profile or alternatives chain before running
+// it. Both the resolved executable and its directory must be trusted, as must
+// every link and the directory from which that link could be replaced.
+func trustedExecutable(candidate string) (string, error) {
+	if !filepath.IsAbs(candidate) {
+		return "", exec.ErrNotFound
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil || !trustedPathEntry(resolved, false) || !trustedPathEntry(filepath.Dir(resolved), false) {
+		return "", exec.ErrNotFound
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return "", exec.ErrNotFound
+	}
+	for path := string(os.PathSeparator); ; {
+		rel, err := filepath.Rel(path, candidate)
+		if err != nil || rel == "." {
+			break
 		}
-		uid, ok := ownerUID(info)
-		if !ok || (uid != 0 && int(uid) != os.Geteuid()) {
-			return false
+		part := strings.Split(rel, string(os.PathSeparator))[0]
+		path = filepath.Join(path, part)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return "", exec.ErrNotFound
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if !trustedPathEntry(path, true) || !trustedPathEntry(filepath.Dir(path), true) {
+				return "", exec.ErrNotFound
+			}
+		}
+		if path == candidate {
+			break
 		}
 	}
-	return true
+	if !trustedPathEntry(filepath.Dir(candidate), true) {
+		return "", exec.ErrNotFound
+	}
+	return resolved, nil
+}
+
+func trustedPathEntry(path string, allowSymlink bool) bool {
+	info, err := os.Lstat(path)
+	if err != nil || (info.Mode()&os.ModeSymlink != 0 && !allowSymlink) || (info.Mode()&os.ModeSymlink == 0 && info.Mode().Perm()&0o022 != 0) {
+		return false
+	}
+	uid, ok := ownerUID(info)
+	return ok && (uid == 0 || int(uid) == os.Geteuid())
 }
 
 // runVersionProbe runs one tool's own version banner as the caller's user. It
@@ -281,6 +315,18 @@ func probeEnv(path string) []string {
 		home = os.TempDir()
 	}
 	return []string{"PATH=" + path, "HOME=" + home, "LANG=C"}
+}
+
+// The image probe selects the same daemon/context as the session runner.
+// Keep unrelated worker credentials out of the probe process.
+func engineProbeEnv(path string) []string {
+	env := probeEnv(path)
+	for _, key := range []string{"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "CONTAINER_HOST", "CONTAINERS_CONF", "XDG_RUNTIME_DIR"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
 }
 
 // imageProbePIDsLimit bounds how many processes the probe container may create.
@@ -332,7 +378,7 @@ func ImageProbe(binary string) ProbeFunc {
 		defer cancel()
 		command := exec.CommandContext(ctx, binary, imageProbeArgs(tool, image)...)
 		command.Dir = os.TempDir()
-		command.Env = probeEnv(filepath.Dir(command.Path))
+		command.Env = engineProbeEnv(filepath.Dir(command.Path))
 		configureProbeCommand(command)
 		var stdout, stderr boundedProbeOutput
 		command.Stdout = &stdout
