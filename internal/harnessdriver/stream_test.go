@@ -3,6 +3,7 @@ package harnessdriver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -161,5 +162,70 @@ func TestRunStreamsDrainsStderrAndCancelsOwnedReaders(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancel leaked readers")
+	}
+}
+
+func TestTurnCompletionEmitsExactlyOneCompletion(t *testing.T) {
+	envelope := TurnEnvelope{SessionName: "synthetic", Incarnation: "generation-1", NativeID: "thread-1", TurnID: "turn-1"}
+	if _, err := NewTurnCompletion(TurnEnvelope{SessionName: "synthetic"}); !errors.Is(err, ErrTurnCompletionState) {
+		t.Fatal(err)
+	}
+	guard, err := NewTurnCompletion(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seq, event := range []Event{
+		{Type: "assistant.delta", Data: json.RawMessage(`{"text":"one"}`)},
+		{Type: "tool.activity", Data: json.RawMessage(`{"id":"tool-1","state":"failed","exit_code":2,"is_error":true,"input_preview":"","output_excerpt":""}`)},
+		{Type: "approval.resolved", Data: json.RawMessage(`{"id":"approval-1","decision":"decline"}`)},
+	} {
+		event.Protocol, event.SessionName, event.Incarnation, event.NativeID, event.TurnID = Version, envelope.SessionName, envelope.Incarnation, envelope.NativeID, envelope.TurnID
+		event.Seq, event.TS, event.Source, event.Fidelity = uint64(seq+1), projectionTime, "native", "structured"
+		if err = guard.Forward(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	completion, err := guard.Finish(projectionTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var completed Completed
+	if err = json.Unmarshal(completion.Data, &completed); err != nil {
+		t.Fatal(err)
+	}
+	if completion.Type != "turn.completed" || completion.Source != "driver" || completion.Fidelity != "derived" || completion.Seq != 4 || completed.Outcome != "unknown" || completed.ToolErrors != 1 || completed.Denials != 1 {
+		t.Fatalf("bad driver completion: %+v %+v", completion, completed)
+	}
+	if err = completion.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := guard.Finish(projectionTime); err != nil || again.Type != "" {
+		t.Fatalf("second completion: %+v %v", again, err)
+	}
+
+	clean, err := NewTurnCompletion(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := sampleEvent(5)
+	native.Type, native.TurnID = "turn.completed", envelope.TurnID
+	native.Data = json.RawMessage(`{"outcome":"completed","tool_errors":0,"denials":0}`)
+	if err = clean.Forward(native); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := clean.Finish(projectionTime); err != nil || again.Type != "" {
+		t.Fatalf("invented completion after native outcome: %+v %v", again, err)
+	}
+	if err = clean.Forward(native); !errors.Is(err, ErrTurnCompletionClosed) {
+		t.Fatalf("duplicate completion accepted: %v", err)
+	}
+	foreign := native
+	foreign.TurnID = "turn-2"
+	other, err := NewTurnCompletion(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = other.Forward(foreign); !errors.Is(err, ErrTurnCompletionForeign) {
+		t.Fatalf("foreign completion accepted: %v", err)
 	}
 }

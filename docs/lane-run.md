@@ -437,19 +437,26 @@ The lane key never enters the harness. The enrollment flow (`internal/laneenroll
 seals it under the node's key compartment; the runner reads it only inside
 `ForwarderGateway.Open`, copies it into a per-run `lanegateway.Forwarder` and zeroes
 its own copy. The harness gets two things through the registry bindings: the
-forwarder's loopback base URL (the Anthropic wire at the root, the OpenAI chat wire
-under `/v1`) and a per-run stand-in key.
+forwarder's base URL (the Anthropic wire at the root, the OpenAI chat wire under
+`/v1`) and a per-run stand-in key. A host lane reaches it on loopback; a lane
+container reaches it at the per-run bridge gateway address.
 
 The forwarder:
 
-- binds `127.0.0.1` on a free port and serves exactly `POST /v1/chat/completions`
-  and `POST /v1/messages` (the only query it forwards is `beta=true`);
+- binds `127.0.0.1` on a free port for a host lane. A lane container passes its
+  per-run bridge's gateway address instead; only a loopback, private or
+  link-local address is accepted, never a wildcard or a public one;
+- serves exactly `POST /v1/chat/completions`, `POST /v1/messages` (the only query
+  it forwards is `beta=true`) and `GET /v1/models`. The model listing is answered
+  from the run and names only the pinned model, so a harness cannot discover an
+  id the run may not use;
 - accepts a request only with the run's stand-in key, in `Authorization` or
   `x-api-key`; any other value, including the real key, gets 401 before anything
   else is read;
 - builds its own upstream request: caller credentials, cookies and forwarding
   headers are dropped, the real key is set in `Authorization` and `x-api-key`, and
-  the run id in `X-Lane-Run-Id`;
+  the run's trace id in `X-Lane-Run-Id` (the run id unless `Config.TraceID` names
+  another value) so the gateway can attribute cost to the run;
 - refuses a request whose `model` is not the profile's model (403, never rewritten)
   on both routes, including a missing, duplicated, differently cased or non-string
   `model`;
@@ -466,7 +473,8 @@ key, so it applies to public profiles too.
 Limits: ACLs, capabilities and mandatory access control are not evaluated; the
 stand-in key is readable by anything that shares the harness's uid; the real key
 exists in the runner's memory (the process is marked non-dumpable as defense in
-depth); `/v1/models`, token counting and the OpenAI responses wire are not served;
-a receipt records the pinned model and the upstream status, not the model the
-upstream says it used; and until a launcher starts the harness under another uid
-the rule refuses every real run.
+depth); token counting and the OpenAI responses wire are not served; a receipt
+records the pinned model and the upstream status, not the model the upstream says
+it used; and until a launcher starts the harness under another uid the rule
+refuses every real run. Binding a private address prepares the container case,
+but no lane-container launcher is wired yet: a lane still runs as a host process.
