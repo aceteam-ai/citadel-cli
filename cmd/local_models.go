@@ -55,6 +55,33 @@ var localModelsEngineInstallCmd = &cobra.Command{
 	},
 }
 
+var localModelsCatalogCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List the curated catalog of local models (offline)",
+	Long: `Lists the curated local model catalog compiled into this Citadel build.
+Each entry names the upstream repository, its immutable revision, the pinned
+GGUF file with its size and SHA256 digest, and the model license. This command
+never contacts the network and needs no AceTeam account.`,
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		models, err := localmodels.Catalog()
+		if err != nil {
+			return err
+		}
+		for _, model := range models {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s  (%s @ %s)\n", model.Repo, model.License, model.Revision); err != nil {
+				return err
+			}
+			for _, file := range model.Files {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  %s  %d bytes  sha256:%s\n", file.Name, file.Size, file.SHA256); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	},
+}
+
 var localModelsRunCmd = &cobra.Command{
 	Use:   "run <gguf file>",
 	Short: "Run an installed local model engine in the foreground",
@@ -183,6 +210,7 @@ func init() {
 	localModelsRunCmd.Flags().StringVar(&localModelsVariant, "variant", "auto",
 		"installed engine variant: auto, cuda-13.5, cuda-12.4, vulkan, or cpu")
 	localModelsCmd.AddCommand(localModelsEngineCmd)
+	localModelsCmd.AddCommand(localModelsCatalogCmd)
 	localModelsCmd.AddCommand(localModelsRunCmd)
 	localCmd.AddCommand(localModelsCmd)
 }
