@@ -16,7 +16,11 @@ func TestTypedPayloadsUseTheEmbeddedContract(t *testing.T) {
 		{"assistant.delta", Text{Text: "delta"}},
 		{"tool.activity", Tool{ID: "tool-1", State: "started"}},
 		{"approval.requested", Approval{ID: "approval-1", Kind: "file_change", Choices: []string{"decline"}}},
+		{"approval.requested", Approval{ID: "approval-2", Kind: "other", Choices: []string{"accept"}}},
 		{"approval.resolved", Resolution{ID: "approval-1", Decision: "decline"}},
+		{"question.requested", Question{ID: "question-1", Prompt: "synthetic", Options: []string{"one"}, AllowFreeText: true}},
+		{"question.requested", Question{ID: "question-2", Prompt: "synthetic", Options: []string{}, AllowFreeText: true}},
+		{"session.started", Started{Capabilities: Capabilities{Resume: true, Steer: true, Questions: true, Usage: false}}},
 		{"usage.reported", Usage{}},
 		{"quota.reported", Quota{Window: "unknown"}},
 		{"models.reported", Models{IDs: []string{}}},
@@ -39,8 +43,12 @@ func TestTypedPayloadsUseTheEmbeddedContract(t *testing.T) {
 		payload any
 	}{
 		{"session.start", Start{Workspace: "/synthetic/workspace", Model: "synthetic-model"}},
+		{"session.start", Start{Workspace: "/synthetic/workspace", Model: "synthetic-model", ResumeRef: "thread-1"}},
 		{"turn.submit", Submit{Text: "synthetic"}},
+		{"turn.steer", Steer{Text: "synthetic"}},
 		{"approval.respond", Respond{ApprovalID: "approval-1", Decision: "decline"}},
+		{"question.respond", Answer{QuestionID: "question-1", Option: "one"}},
+		{"question.respond", Answer{QuestionID: "question-1", Text: "synthetic"}},
 		{"turn.interrupt", Empty{}}, {"session.stop", Empty{}}, {"session.probe", Empty{}},
 	} {
 		raw, err := json.Marshal(tc.payload)
@@ -54,6 +62,35 @@ func TestTypedPayloadsUseTheEmbeddedContract(t *testing.T) {
 		c.RequestID = ""
 		if err = c.Validate(); !errors.Is(err, ErrProtocol) {
 			t.Fatal("unbound command accepted")
+		}
+	}
+}
+
+func TestNewPayloadsRefuseUnknownFields(t *testing.T) {
+	for _, tc := range []struct {
+		command bool
+		kind    string
+		data    string
+	}{
+		{true, "turn.steer", `{"text":"synthetic","unknown":true}`},
+		{true, "question.respond", `{"question_id":"question-1","option":"one","unknown":true}`},
+		{true, "session.start", `{"workspace":"/synthetic/workspace","model":"synthetic-model","unknown":true}`},
+		{false, "question.requested", `{"id":"question-1","prompt":"synthetic","options":["one"],"allow_free_text":true,"unknown":true}`},
+		{false, "session.started", `{"capabilities":{"resume":true,"steer":true,"questions":true,"usage":true,"unknown":true}}`},
+	} {
+		raw := json.RawMessage(tc.data)
+		var err error
+		if tc.command {
+			c := Command{Protocol: Version, Type: tc.kind, SessionName: "synthetic", Incarnation: "generation-1", RequestID: "request-1", Data: raw}
+			err = c.Validate()
+		} else {
+			e := sampleEvent(1)
+			e.Type = tc.kind
+			e.Data = raw
+			err = e.Validate()
+		}
+		if !errors.Is(err, ErrProtocol) {
+			t.Fatalf("%s accepted an unknown field: %v", tc.kind, err)
 		}
 	}
 }
