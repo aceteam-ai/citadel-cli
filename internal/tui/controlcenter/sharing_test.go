@@ -82,3 +82,14 @@ func TestSharingOrgDisplayAndRemoveLabel(t *testing.T) {
 		t.Fatalf("unnamed org = %q / %q", unnamed.Display(), unnamed.removeLabel())
 	}
 }
+
+func TestSharingRemoveLabelEscapesServerName(t *testing.T) {
+	org := SharingOrg{ID: "11111111-1111-4111-8111-111111111111", Name: "[red]Evil\x1b[2J[-]"}
+	label := org.removeLabel()
+	if strings.Contains(label, "\x1b") || strings.Contains(label, "[red]") {
+		t.Fatalf("remove label not escaped: %q", label)
+	}
+	if !strings.Contains(label, org.ID) {
+		t.Fatalf("remove label lost the id: %q", label)
+	}
+}

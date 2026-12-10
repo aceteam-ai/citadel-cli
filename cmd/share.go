@@ -195,7 +195,7 @@ func sharingInfoForUI(sharing *nodeshare.Sharing) *controlcenter.SharingInfo {
 	for _, id := range sharing.SharedWithOrgIDs {
 		org := controlcenter.SharingOrg{ID: id}
 		for _, named := range sharing.SharedWithOrgs {
-			if named.ID == id {
+			if nodeshare.SameOrgID(named.ID, id) {
 				org.Name = named.Name
 				break
 			}
@@ -210,7 +210,7 @@ func sharingInfoForUI(sharing *nodeshare.Sharing) *controlcenter.SharingInfo {
 func additionalSharingCandidates(orgs []nodeshare.Organization, ownerOrgID string) []nodeshare.Organization {
 	out := make([]nodeshare.Organization, 0, len(orgs))
 	for _, org := range orgs {
-		if strings.TrimSpace(org.ID) == strings.TrimSpace(ownerOrgID) {
+		if nodeshare.SameOrgID(org.ID, ownerOrgID) {
 			continue
 		}
 		out = append(out, org)
@@ -218,11 +218,13 @@ func additionalSharingCandidates(orgs []nodeshare.Organization, ownerOrgID strin
 	return out
 }
 
+// orgDisplayName prints a server-supplied organization name with control
+// bytes stripped, so another organization's name cannot drive the terminal.
 func orgDisplayName(org nodeshare.Organization) string {
-	if strings.TrimSpace(org.Name) != "" {
-		return org.Name
+	if name := nodeshare.SafeText(org.Name); name != "" {
+		return name
 	}
-	return org.ID
+	return nodeshare.SafeText(org.ID)
 }
 
 // parseSharingChoice converts a 1-based menu answer to a candidate index.

@@ -165,3 +165,20 @@ func TestParseSharingChoice(t *testing.T) {
 		}
 	}
 }
+
+func TestOrgDisplayNameStripsControlBytes(t *testing.T) {
+	got := orgDisplayName(nodeshare.Organization{ID: "11111111-1111-4111-8111-111111111111", Name: "Evil\x1b]0;title\x07 Org"})
+	if strings.ContainsAny(got, "\x1b\x07") || !strings.HasPrefix(got, "Evil") {
+		t.Fatalf("orgDisplayName = %q", got)
+	}
+}
+
+func TestSharingCommandCanonicalizesOrgID(t *testing.T) {
+	const want = "11111111-1111-4111-8111-111111111111"
+	for _, in := range []string{strings.ToUpper(want), "{" + want + "}", "urn:uuid:" + want} {
+		got, err := nodeshare.CanonicalOrgID(in)
+		if err != nil || got != want {
+			t.Fatalf("CanonicalOrgID(%q) = %q, %v", in, got, err)
+		}
+	}
+}

@@ -345,3 +345,124 @@ func TestPutEmptyReplacementSendsArrayNotNull(t *testing.T) {
 		t.Fatalf("shared_with_org_ids = %s, want [] (full replacement, not null)", raw)
 	}
 }
+
+func putIDs(t *testing.T, f *fakeSharingServer) []string {
+	t.Helper()
+	var body struct {
+		IDs []string `json:"shared_with_org_ids"`
+	}
+	if err := json.Unmarshal(f.putBody, &body); err != nil {
+		t.Fatalf("decode PUT body %q: %v", f.putBody, err)
+	}
+	return body.IDs
+}
+
+var nonCanonicalForms = map[string]func(string) string{
+	"uppercase": strings.ToUpper,
+	"braces":    func(id string) string { return "{" + id + "}" },
+	"urn":       func(id string) string { return "urn:uuid:" + id },
+	"padded":    func(id string) string { return "  " + strings.ToUpper(id) + "\t" },
+}
+
+func TestServiceRemoveAcceptsNonCanonicalForms(t *testing.T) {
+	for name, form := range nonCanonicalForms {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeSharingServer(t)
+			f.shared = []string{fixtureOrgA, fixtureOrgB}
+			svc := NewService(f.client(), fixtureNodeID)
+			if _, err := svc.Remove(context.Background(), form(fixtureOrgA)); err != nil {
+				t.Fatalf("Remove(%q): %v", form(fixtureOrgA), err)
+			}
+			if f.putCalls != 1 {
+				t.Fatalf("put calls = %d, want 1", f.putCalls)
+			}
+			if got := putIDs(t, f); len(got) != 1 || got[0] != fixtureOrgB {
+				t.Fatalf("PUT ids = %v, want only %s", got, fixtureOrgB)
+			}
+		})
+	}
+}
+
+func TestServiceRemoveMatchesUppercaseServerID(t *testing.T) {
+	f := newFakeSharingServer(t)
+	f.shared = []string{strings.ToUpper(fixtureOrgA), fixtureOrgB}
+	svc := NewService(f.client(), fixtureNodeID)
+	if _, err := svc.Remove(context.Background(), fixtureOrgA); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if got := putIDs(t, f); len(got) != 1 || got[0] != fixtureOrgB {
+		t.Fatalf("PUT ids = %v, want only %s", got, fixtureOrgB)
+	}
+}
+
+func TestServiceRemoveNotSharedFailsWithoutWrite(t *testing.T) {
+	f := newFakeSharingServer(t)
+	svc := NewService(f.client(), fixtureNodeID)
+	_, err := svc.Remove(context.Background(), fixtureOrgC)
+	if !errors.Is(err, ErrNotShared) {
+		t.Fatalf("Remove of a non-shared org err = %v, want ErrNotShared", err)
+	}
+	if !strings.Contains(err.Error(), fixtureOrgC) {
+		t.Fatalf("error %q does not name the org id", err)
+	}
+	if f.putCalls != 0 {
+		t.Fatalf("non-shared remove must not write, put=%d", f.putCalls)
+	}
+}
+
+func TestServiceAddSendsCanonicalIDOnce(t *testing.T) {
+	for name, form := range nonCanonicalForms {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeSharingServer(t)
+			svc := NewService(f.client(), fixtureNodeID)
+			if _, err := svc.Add(context.Background(), form(fixtureOrgB)); err != nil {
+				t.Fatalf("Add(%q): %v", form(fixtureOrgB), err)
+			}
+			got := putIDs(t, f)
+			if len(got) != 2 || got[0] != fixtureOrgA || got[1] != fixtureOrgB {
+				t.Fatalf("PUT ids = %v, want [%s %s]", got, fixtureOrgA, fixtureOrgB)
+			}
+		})
+	}
+}
+
+func TestServiceAddAlreadySharedInOtherFormDoesNotDuplicate(t *testing.T) {
+	for name, form := range nonCanonicalForms {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeSharingServer(t)
+			svc := NewService(f.client(), fixtureNodeID)
+			sharing, err := svc.Add(context.Background(), form(fixtureOrgA))
+			if err != nil {
+				t.Fatalf("Add(%q): %v", form(fixtureOrgA), err)
+			}
+			if f.putCalls != 0 {
+				t.Fatalf("already-shared add wrote %q", f.putBody)
+			}
+			if len(sharing.SharedWithOrgIDs) != 1 || sharing.SharedWithOrgIDs[0] != fixtureOrgA {
+				t.Fatalf("shared ids = %v", sharing.SharedWithOrgIDs)
+			}
+		})
+	}
+}
+
+func TestServiceWriteKeepsUnparseableServerIDs(t *testing.T) {
+	f := newFakeSharingServer(t)
+	f.shared = []string{"legacy-org", fixtureOrgA}
+	svc := NewService(f.client(), fixtureNodeID)
+	if _, err := svc.Remove(context.Background(), fixtureOrgA); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if got := putIDs(t, f); len(got) != 1 || got[0] != "legacy-org" {
+		t.Fatalf("PUT ids = %v, want the unparseable id kept", got)
+	}
+}
+
+func TestOrgNamesStripsControlBytes(t *testing.T) {
+	names := OrgNames(&Sharing{
+		SharedWithOrgIDs: []string{fixtureOrgA},
+		SharedWithOrgs:   []Org{{ID: strings.ToUpper(fixtureOrgA), Name: "Evil\x1b]0;pwned\x07\u009b2J Org"}},
+	})
+	if len(names) != 1 || strings.ContainsAny(names[0], "\x1b\x07\u009b") || !strings.HasPrefix(names[0], "Evil") {
+		t.Fatalf("names = %q", names)
+	}
+}

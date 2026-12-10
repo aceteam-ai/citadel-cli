@@ -221,30 +221,65 @@ func sanitizeServerError(body []byte) string {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		payload.Error = string(body)
 	}
-	text := strings.Map(func(r rune) rune {
+	return SafeText(payload.Error)
+}
+
+// SafeText strips control bytes (including terminal escape sequences'
+// introducer), collapses whitespace and bounds server-supplied text such as
+// error messages and organization names before it is printed.
+func SafeText(text string) string {
+	text = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
 			return ' '
 		}
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
 			return ' '
 		}
 		return r
-	}, payload.Error)
+	}, text)
 	text = strings.Join(strings.Fields(text), " ")
 	if len(text) > maxErrorBody {
-		text = text[:maxErrorBody]
+		text = strings.ToValidUTF8(text[:maxErrorBody], "")
 	}
 	return text
 }
 
-// ValidateOrgID checks that an organization argument is a uuid. Sharing
+// ErrNotShared is returned by Remove when the node is not currently shared
+// with the requested organization, so a revoke never reports success
+// without changing anything.
+var ErrNotShared = errors.New("this node is not shared with that organization")
+
+// CanonicalOrgID parses an organization argument as a uuid and returns its
+// canonical lowercase hyphenated form. uuid.Parse also accepts uppercase,
+// braced and urn:uuid spellings; every request and comparison uses the
+// canonical form so those spellings name the same organization. Sharing
 // arguments are ids, never names: names come from the GET response.
-func ValidateOrgID(id string) error {
-	if _, err := uuid.Parse(strings.TrimSpace(id)); err != nil {
-		return fmt.Errorf("organization id %q is not a uuid", id)
+func CanonicalOrgID(id string) (string, error) {
+	parsed, err := uuid.Parse(strings.TrimSpace(id))
+	if err != nil {
+		return "", fmt.Errorf("organization id %q is not a uuid", SafeText(id))
 	}
-	return nil
+	return parsed.String(), nil
 }
+
+// ValidateOrgID checks that an organization argument is a uuid.
+func ValidateOrgID(id string) error {
+	_, err := CanonicalOrgID(id)
+	return err
+}
+
+// orgKey is the comparison form of an id from the server. An id that does
+// not parse is compared by its trimmed lowercase spelling and is never
+// dropped from a replacement write.
+func orgKey(id string) string {
+	if canonical, err := CanonicalOrgID(id); err == nil {
+		return canonical
+	}
+	return strings.ToLower(strings.TrimSpace(id))
+}
+
+// SameOrgID reports whether two organization ids name the same organization.
+func SameOrgID(a, b string) bool { return orgKey(a) == orgKey(b) }
 
 // Service folds the shared add/remove/re-read and id-to-name logic used by
 // the CLI, TUI and enrollment. Each write is a full replacement built from
@@ -269,15 +304,23 @@ func (s *Service) List(ctx context.Context) (*Sharing, error) {
 
 // Add shares the node with one organization and returns the result after the
 // write.
+// An organization that is already shared, in any spelling, is not written
+// again.
 func (s *Service) Add(ctx context.Context, orgID string) (*Sharing, error) {
-	if err := ValidateOrgID(orgID); err != nil {
+	canonical, err := CanonicalOrgID(orgID)
+	if err != nil {
 		return nil, err
 	}
 	current, err := s.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ids := appendUnique(current.SharedWithOrgIDs, strings.TrimSpace(orgID))
+	for _, id := range current.SharedWithOrgIDs {
+		if orgKey(id) == canonical {
+			return current, nil
+		}
+	}
+	ids := append(append(make([]string, 0, len(current.SharedWithOrgIDs)+1), current.SharedWithOrgIDs...), canonical)
 	if err := s.client.Put(ctx, s.nodeID, ids); err != nil {
 		return nil, err
 	}
@@ -285,9 +328,11 @@ func (s *Service) Add(ctx context.Context, orgID string) (*Sharing, error) {
 }
 
 // Remove stops sharing the node with one organization and returns the result
-// after the write.
+// after the write. It returns an error wrapping ErrNotShared, and sends no
+// write, when the node is not currently shared with that organization.
 func (s *Service) Remove(ctx context.Context, orgID string) (*Sharing, error) {
-	if err := ValidateOrgID(orgID); err != nil {
+	canonical, err := CanonicalOrgID(orgID)
+	if err != nil {
 		return nil, err
 	}
 	current, err := s.List(ctx)
@@ -296,9 +341,12 @@ func (s *Service) Remove(ctx context.Context, orgID string) (*Sharing, error) {
 	}
 	ids := make([]string, 0, len(current.SharedWithOrgIDs))
 	for _, id := range current.SharedWithOrgIDs {
-		if id != strings.TrimSpace(orgID) {
+		if orgKey(id) != canonical {
 			ids = append(ids, id)
 		}
+	}
+	if len(ids) == len(current.SharedWithOrgIDs) {
+		return nil, fmt.Errorf("%w: %s", ErrNotShared, canonical)
 	}
 	if err := s.client.Put(ctx, s.nodeID, ids); err != nil {
 		return nil, err
@@ -307,7 +355,8 @@ func (s *Service) Remove(ctx context.Context, orgID string) (*Sharing, error) {
 }
 
 // OrgNames maps shared organization ids to names from the same GET response.
-// An id without a name is shown as the id, never invented.
+// An id without a name is shown as the id, never invented. Names belong to
+// other organizations, so they are passed through SafeText for printing.
 func OrgNames(sharing *Sharing) []string {
 	if sharing == nil {
 		return nil
@@ -316,13 +365,13 @@ func OrgNames(sharing *Sharing) []string {
 	for _, id := range sharing.SharedWithOrgIDs {
 		name := ""
 		for _, org := range sharing.SharedWithOrgs {
-			if org.ID == id {
-				name = org.Name
+			if SameOrgID(org.ID, id) {
+				name = SafeText(org.Name)
 				break
 			}
 		}
 		if name == "" {
-			name = id
+			name = SafeText(id)
 		}
 		names = append(names, name)
 	}
@@ -366,19 +415,4 @@ func (c *Client) ListOrganizations(ctx context.Context) ([]Organization, error) 
 		return nil, fmt.Errorf("decode organizations: %w", err)
 	}
 	return out.Organizations, nil
-}
-
-func appendUnique(ids []string, id string) []string {
-	seen := false
-	out := make([]string, 0, len(ids)+1)
-	for _, existing := range ids {
-		if existing == id {
-			seen = true
-		}
-		out = append(out, existing)
-	}
-	if !seen {
-		out = append(out, id)
-	}
-	return out
 }

@@ -32,11 +32,13 @@ func (o SharingOrg) Display() string {
 	return o.ID
 }
 
+// removeLabel is rendered by a tview list, which interprets color tags, so
+// both parts go through safeSharingText (control-byte strip and tview.Escape).
 func (o SharingOrg) removeLabel() string {
 	if o.Name == "" {
-		return o.ID
+		return safeSharingText(o.ID)
 	}
-	return fmt.Sprintf("%s (%s)", o.Name, o.ID)
+	return fmt.Sprintf("%s (%s)", safeSharingText(o.Name), safeSharingText(o.ID))
 }
 
 // SharingInfo is the display projection of the sharing GET response. Owner
