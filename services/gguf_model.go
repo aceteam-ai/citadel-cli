@@ -64,10 +64,11 @@ var (
 	// so a reference accepted here is never refused at persistence. ':' separates
 	// an optional quantization (repo:Q4_K_M).
 	ggufRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:-]*$`)
-	// ggufRelPattern is the same charset without ':', for the file actually
+	// GGUFRelPattern is the same charset without ':', for the file actually
 	// persisted (a file whose name falls outside it cannot be passed safely).
-	ggufRelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
-	ggufQuantRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	GGUFRelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+	// ggufQuantRe is the accepted quantization charset.
+	ggufQuantRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	// ggufShardRe splits a shard stem: <prefix>-00001-of-00003.
 	ggufShardRe = regexp.MustCompile(`^(.+)-(\d{5})-of-(\d{5})$`)
 )
@@ -89,6 +90,22 @@ func (u ggufUnit) scopeKey() string {
 	return u.dir + "/" + u.stem
 }
 
+// GGUFScopeKey returns rel, a full repo-relative file path with an extension,
+// without that extension and, for a shard, without its -00001-of-00003 suffix,
+// in the form ResolveGGUFModel matches quantizations against. internal/jobs uses
+// it to pick one quantization's exact files from a repo tree the same way this
+// package scopes store units.
+func GGUFScopeKey(rel string) string {
+	stem := strings.TrimSuffix(path.Base(rel), path.Ext(rel))
+	if m := ggufShardRe.FindStringSubmatch(stem); m != nil {
+		stem = m[1]
+	}
+	if dir := path.Dir(rel); dir != "." {
+		return dir + "/" + stem
+	}
+	return stem
+}
+
 // ResolveGGUFModel resolves ref to the file llama-server should load, returned
 // as a slash path relative to storeDir.
 //
@@ -106,7 +123,7 @@ func (u ggufUnit) scopeKey() string {
 // a symlink leaving the store is refused (ErrGGUFOutsideStore) rather than
 // followed. mmproj (vision projector) files are never candidates.
 func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string) (string, error) {
-	name, quant, err := parseGGUFRef(ref)
+	name, quant, err := ParseGGUFRef(ref)
 	if err != nil {
 		return "", err
 	}
@@ -161,7 +178,7 @@ func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string
 			if !inScope(u) {
 				continue
 			}
-			if quant != "" && !hasQuantToken(u.scopeKey(), quant) {
+			if quant != "" && !HasQuantToken(u.scopeKey(), quant) {
 				continue
 			}
 			out = append(out, u)
@@ -170,7 +187,7 @@ func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string
 		// quantization token across the whole store.
 		if len(out) == 0 && quant == "" && repoSet == nil {
 			for _, u := range all {
-				if hasQuantToken(u.scopeKey(), name) {
+				if HasQuantToken(u.scopeKey(), name) {
 					out = append(out, u)
 				}
 			}
@@ -196,12 +213,14 @@ func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string
 		more = fmt.Sprintf(" (and %d more)", len(shown)-ggufListMax)
 		shown = shown[:ggufListMax]
 	}
-	return "", fmt.Errorf("%w: %q matches %d models: %s%s; name the quantization (for example %q) or give the exact file path",
+	return "", fmt.Errorf("%w: %q matches %d models: %s%s; send <repo>:<QUANT> (for example %q) or an allow_patterns filter, or give the exact file path",
 		ErrGGUFAmbiguous, ref, len(list), strings.Join(shown, ", "), more, name+":Q4_K_M")
 }
 
-// parseGGUFRef validates ref and splits an optional ":quant" suffix.
-func parseGGUFRef(ref string) (name, quant string, err error) {
+// ParseGGUFRef validates ref and splits an optional ":quant" suffix. It is the
+// one grammar MODEL_CACHE_PULL and SERVICE_START share, so a reference accepted
+// by one is accepted by the other.
+func ParseGGUFRef(ref string) (name, quant string, err error) {
 	name = ref
 	if i := strings.Index(ref, ":"); i >= 0 {
 		name = ref[:i]
@@ -235,7 +254,7 @@ func parseGGUFRef(ref string) (name, quant string, err error) {
 
 // resolveExactGGUF validates an exact relative file path.
 func resolveExactGGUF(root *os.Root, rel string) (string, error) {
-	if !ggufRelPattern.MatchString(rel) {
+	if !GGUFRelPattern.MatchString(rel) {
 		return "", fmt.Errorf("%w: %q", ErrGGUFInvalidRef, rel)
 	}
 	if strings.HasPrefix(strings.ToLower(path.Base(rel)), "mmproj") {
@@ -294,7 +313,7 @@ func requireRegularInStore(root *os.Root, rel string) error {
 // finishGGUF verifies every file of the chosen unit is a regular file inside
 // the store and that the persisted path is safe to pass through env and compose.
 func finishGGUF(root *os.Root, u ggufUnit) (string, error) {
-	if !ggufRelPattern.MatchString(u.rel) {
+	if !GGUFRelPattern.MatchString(u.rel) {
 		return "", fmt.Errorf("%w: %q has characters that cannot be passed to the engine", ErrGGUFInvalidRef, u.rel)
 	}
 	files := u.files
@@ -371,7 +390,7 @@ func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable []string, incomple
 			g.shards[shard] = p
 			return nil
 		}
-		if !ggufRelPattern.MatchString(p) {
+		if !GGUFRelPattern.MatchString(p) {
 			unusable = append(unusable, p+" (unsupported characters in the name)")
 			return nil
 		}
@@ -401,7 +420,7 @@ func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable []string, incomple
 			incomplete = append(incomplete, ggufUnit{rel: path.Join(g.dir, g.prefix), files: present, dir: g.dir, stem: g.prefix})
 			continue
 		}
-		if !ggufRelPattern.MatchString(files[0]) {
+		if !GGUFRelPattern.MatchString(files[0]) {
 			unusable = append(unusable, files[0]+" (unsupported characters in the name)")
 			continue
 		}
@@ -439,10 +458,10 @@ func hasNamePrefix(key, name string) bool {
 	return strings.HasPrefix(key, name) && strings.ContainsRune("-.", rune(key[len(name)]))
 }
 
-// hasQuantToken reports whether key (a path without extension or shard suffix)
+// HasQuantToken reports whether key (a path without extension or shard suffix)
 // carries quant as a whole token: bounded by the start or end of the path or by
 // one of - . / (so Q4_K does not match Q4_K_M). The comparison ignores case.
-func hasQuantToken(key, quant string) bool {
+func HasQuantToken(key, quant string) bool {
 	k, q := strings.ToLower(key), strings.ToLower(quant)
 	for from := 0; from <= len(k)-len(q); {
 		i := strings.Index(k[from:], q)

@@ -114,6 +114,15 @@ func adoptMgr(base string) *CobrowseSessionManager {
 
 func startOne(t *testing.T, base string) string {
 	t.Helper()
+	_, id := startOneMgr(t, base)
+	return id
+}
+
+// startOneMgr is startOne, also returning the manager that launched the
+// session. Tests that simulate a restart can then quiesce that manager before
+// adopting the session in a second one.
+func startOneMgr(t *testing.T, base string) (*CobrowseSessionManager, string) {
+	t.Helper()
 	(&fakeLauncher{}).install(t)
 	m := adoptMgr(base)
 	st, err := m.StartSession("https://a.example")
@@ -123,7 +132,7 @@ func startOne(t *testing.T, base string) string {
 	if _, err := os.Stat(recordFile(m.registryDir(), st.ID)); err != nil {
 		t.Fatalf("registry record not written: %v", err)
 	}
-	return st.ID
+	return m, st.ID
 }
 
 func TestRestartReadoptsSameSessionID(t *testing.T) {

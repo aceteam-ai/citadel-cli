@@ -21,7 +21,8 @@ func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 		}
 		if method == "Page.addScriptToEvaluateOnNewDocument" {
 			source, _ := params["source"].(string)
-			if !strings.Contains(source, "__citadelCaptureMaskInstalled_") || params["runImmediately"] != true || params["worldName"] != "citadel-capture-mask" {
+			world, _ := params["worldName"].(string)
+			if !strings.Contains(source, "__citadelCaptureMaskInstalled_") || params["runImmediately"] != true || !strings.HasPrefix(world, "citadel-capture-mask-") {
 				t.Fatal("future-document mask was not installed immediately")
 			}
 			return map[string]any{"identifier": "synthetic"}, nil
@@ -53,6 +54,55 @@ func TestInstallGuardsCurrentAndFutureDocuments(t *testing.T) {
 		if !strings.Contains(Script, selector) {
 			t.Fatalf("mask lacks %s", selector)
 		}
+	}
+}
+
+func TestConnectionsUseDistinctMaskWorldsAndStopObservers(t *testing.T) {
+	var worlds []string
+	stops := 0
+	removes := 0
+	call := func(method string, params map[string]any) (map[string]any, error) {
+		switch method {
+		case "Page.getFrameTree":
+			return syntheticFrameTree(), nil
+		case "Page.addScriptToEvaluateOnNewDocument":
+			worlds = append(worlds, params["worldName"].(string))
+			return map[string]any{"identifier": "synthetic"}, nil
+		case "Page.removeScriptToEvaluateOnNewDocument":
+			removes++
+			return map[string]any{}, nil
+		case "Page.createIsolatedWorld":
+			return map[string]any{"executionContextId": 7}, nil
+		case "Runtime.evaluate":
+			if expression, _ := params["expression"].(string); strings.Contains(expression, ".stop?.()") {
+				if params["contextId"] != 7 {
+					t.Fatal("observer cleanup used the wrong context")
+				}
+				stops++
+			}
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil
+		case "DOM.getDocument":
+			return map[string]any{"root": map[string]any{"nodeName": "#document"}}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	}
+	first, err := Install(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Install(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(worlds) != 2 || worlds[0] == worlds[1] {
+		t.Fatalf("connections shared a mask world: %v", worlds)
+	}
+	first.Stop(call)
+	first.Stop(call)
+	second.Stop(call)
+	if stops != 2 || removes != 2 {
+		t.Fatalf("observer cleanup ran %d times and registration removal %d times, want once per connection", stops, removes)
 	}
 }
 
