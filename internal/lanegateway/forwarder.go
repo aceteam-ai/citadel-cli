@@ -1,10 +1,11 @@
 // Package lanegateway holds the node-side half of a lane run's gateway access
-// (citadel-cli#2207): a per-run loopback forwarder that owns the real lane key,
-// and the identity rules that keep that key out of the harness's reach. It
-// imports nothing from internal/lanerun; lanerun adapts it to its Gateway seam.
+// (citadel-cli#2207): a per-run forwarder that owns the real lane key, and the
+// identity rules that keep that key out of the harness's reach. It imports
+// nothing from internal/lanerun; lanerun adapts it to its Gateway seam.
 //
-// The harness gets a per-run stand-in credential and the forwarder's loopback
-// address. The forwarder checks the stand-in, throws away every credential
+// The harness gets a per-run stand-in credential and the forwarder's address:
+// loopback for a host lane, the per-run bridge gateway for a lane container.
+// The forwarder checks the stand-in, throws away every credential
 // header the caller sent, pins the model and adds the real key to a request it
 // builds itself.
 package lanegateway
@@ -30,8 +31,9 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/modelpin"
 )
 
-// TraceHeader carries the run id on every upstream request, set by the
-// forwarder itself (a caller-supplied value is dropped).
+// TraceHeader carries the run's trace id on every upstream request, set by
+// the forwarder itself (a caller-supplied value is dropped). The gateway uses
+// it to attribute a request's cost to the run that made it.
 const TraceHeader = "X-Lane-Run-Id"
 
 const (
@@ -41,6 +43,11 @@ const (
 	maxModelsBytes       = 1 << 20
 	maxReceipts          = 100000
 	stopGrace            = 2 * time.Second
+	// defaultListenHost keeps a host-lane forwarder off every interface. A
+	// lane container's per-run bridge passes the bridge's gateway address
+	// instead (Config.Listen).
+	defaultListenHost = "127.0.0.1"
+	modelsPath        = "/v1/models"
 )
 
 var (
@@ -54,9 +61,12 @@ var (
 
 // Receipt is one request that reached the upstream. Model is the pinned model:
 // the forwarder never sends another, so it is what the upstream was asked for.
+// TraceID is the value of TraceHeader on that request, so a local receipt and
+// the upstream's cost record can be joined.
 type Receipt struct {
-	Model  string
-	Status int
+	TraceID string
+	Model   string
+	Status  int
 }
 
 // Config is one run's forwarder.
@@ -64,9 +74,17 @@ type Config struct {
 	RunID string
 	// Model is the only model a request may name.
 	Model string
+	// TraceID is the value of TraceHeader on every upstream request. Empty
+	// uses RunID. It is the per-run identity the gateway attributes cost to.
+	TraceID string
 	// Upstream is the gateway origin: https, or http on a loopback host (tests).
 	// It carries no path, query, fragment or credentials.
 	Upstream string
+	// Listen is the host address the forwarder binds. Empty binds loopback. A
+	// lane container passes its per-run bridge's gateway address, which must be
+	// loopback, private or link-local: the forwarder is never exposed on a
+	// public address or a wildcard.
+	Listen string
 	// Key is the real lane credential. The forwarder keeps its own copy and
 	// zeroes it at Close; the caller zeroes its own.
 	Key []byte
@@ -81,12 +99,12 @@ type Config struct {
 
 // Forwarder is a running per-run forwarder.
 type Forwarder struct {
-	runID, model string
-	upstream     *url.URL
-	client       *http.Client
-	maxBody      int64
-	hdrTimeout   time.Duration
-	deadline     time.Duration
+	traceID, model string
+	upstream       *url.URL
+	client         *http.Client
+	maxBody        int64
+	hdrTimeout     time.Duration
+	deadline       time.Duration
 
 	cred []byte // the per-run stand-in credential the caller must present
 
@@ -107,7 +125,18 @@ func Start(cfg Config) (*Forwarder, error) {
 	if err != nil {
 		return nil, err
 	}
+	host, err := checkListen(cfg.Listen)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.RunID == "" || cfg.Model == "" || len(cfg.Key) == 0 {
+		return nil, ErrConfig
+	}
+	traceID := cfg.TraceID
+	if traceID == "" {
+		traceID = cfg.RunID
+	}
+	if !validTraceID(traceID) {
 		return nil, ErrConfig
 	}
 	cred, err := newCredential()
@@ -115,7 +144,7 @@ func Start(cfg Config) (*Forwarder, error) {
 		return nil, ErrConfig
 	}
 	f := &Forwarder{
-		runID: cfg.RunID, model: cfg.Model, upstream: up, cred: cred,
+		traceID: traceID, model: cfg.Model, upstream: up, cred: cred,
 		key: append([]byte(nil), cfg.Key...), maxBody: cfg.MaxBodyBytes,
 		hdrTimeout: cfg.HeaderTimeout, deadline: cfg.Deadline, done: make(chan struct{}),
 	}
@@ -129,12 +158,12 @@ func Start(cfg Config) (*Forwarder, error) {
 		f.deadline = defaultDeadline
 	}
 	f.client = upstreamClient(cfg.Client)
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := net.Listen("tcp4", net.JoinHostPort(host, "0"))
 	if err != nil {
 		zero(f.key)
 		return nil, ErrConfig
 	}
-	if a, ok := ln.Addr().(*net.TCPAddr); !ok || !a.IP.IsLoopback() {
+	if a, ok := ln.Addr().(*net.TCPAddr); !ok || !lanebindableIP(a.IP) {
 		_ = ln.Close()
 		zero(f.key)
 		return nil, ErrConfig
@@ -160,6 +189,9 @@ func (f *Forwarder) Addr() string { return f.ln.Addr().String() }
 // Credential is the per-run stand-in key. It is the only thing the forwarder
 // accepts from a caller, and it is useless anywhere else.
 func (f *Forwarder) Credential() string { return string(f.cred) }
+
+// TraceID is the per-run trace id the forwarder sends upstream in TraceHeader.
+func (f *Forwarder) TraceID() string { return f.traceID }
 
 // Receipts returns a copy of the receipts so far.
 func (f *Forwarder) Receipts() []Receipt {
@@ -217,12 +249,12 @@ func (f *Forwarder) refuse() {
 func (f *Forwarder) record(status int) {
 	f.mu.Lock()
 	if len(f.receipts) < maxReceipts {
-		f.receipts = append(f.receipts, Receipt{Model: f.model, Status: status})
+		f.receipts = append(f.receipts, Receipt{TraceID: f.traceID, Model: f.model, Status: status})
 	}
 	f.mu.Unlock()
 }
 
-// routes is the whole surface: exact paths, POST only.
+// routes is the whole POST surface: exact paths, POST only.
 var routes = map[string]bool{
 	"/v1/chat/completions": true, // OpenAI wire
 	"/v1/messages":         true, // Anthropic wire
@@ -271,6 +303,21 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok || subtle.ConstantTimeCompare([]byte(got), f.cred) != 1 {
 		f.refuse()
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if r.URL.Path == modelsPath {
+		if r.Method != http.MethodGet {
+			f.refuse()
+			w.Header().Set("Allow", http.MethodGet)
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		if r.URL.RawQuery != "" {
+			f.refuse()
+			writeErr(w, http.StatusBadRequest, "query_not_permitted")
+			return
+		}
+		f.serveModels(w)
 		return
 	}
 	if !routes[r.URL.Path] {
@@ -349,7 +396,7 @@ func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.Header.Set(h, v)
 		}
 	}
-	out.Header.Set(TraceHeader, f.runID)
+	out.Header.Set(TraceHeader, f.traceID)
 	out.Header.Set("Authorization", "Bearer "+string(key))
 	out.Header.Set("X-Api-Key", string(key))
 
@@ -409,7 +456,7 @@ func (f *Forwarder) Models(ctx context.Context) ([]string, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "citadel-lane-forwarder")
-	req.Header.Set(TraceHeader, f.runID)
+	req.Header.Set(TraceHeader, f.traceID)
 	req.Header.Set("Authorization", "Bearer "+string(key))
 	req.Header.Set("X-Api-Key", string(key))
 	resp, err := f.client.Do(req)
@@ -442,6 +489,64 @@ func (f *Forwarder) Models(ctx context.Context) ([]string, error) {
 		}
 	}
 	return ids, nil
+}
+
+// serveModels answers the harness's model listing from the run itself. It
+// never asks the upstream, so the harness cannot discover a model the run may
+// not use: the only id in the list is the pinned one.
+func (f *Forwarder) serveModels(w http.ResponseWriter) {
+	id, err := json.Marshal(f.model)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `{"object":"list","data":[{"id":`+string(id)+`,"object":"model","owned_by":"citadel-lane"}]}`)
+}
+
+// checkListen returns the IPv4 host the forwarder may bind. An empty value is
+// loopback. A container lane names its per-run bridge's gateway address;
+// anything but a loopback, private or link-local address is refused, so a
+// configuration mistake cannot put the real key on a public interface or a
+// wildcard address.
+func checkListen(raw string) (string, error) {
+	if raw == "" {
+		return defaultListenHost, nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n\x00") || strings.Contains(raw, "/") {
+		return "", ErrConfig
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil || ip.To4() == nil || !lanebindableIP(ip) {
+		return "", ErrConfig
+	}
+	return ip.String(), nil
+}
+
+// lanebindableIP is the closed set of addresses the forwarder may listen on.
+func lanebindableIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+// validTraceID bounds the value the forwarder puts in a header: a non-empty
+// token of at most 128 characters, so a caller-supplied run or trace id can
+// never inject a header or an empty attributed value.
+func validTraceID(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == ':', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func checkUpstream(raw string) (*url.URL, error) {

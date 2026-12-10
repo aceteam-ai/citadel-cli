@@ -679,7 +679,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	case "deny-commit":
 		err = svc.DenyCommit(id, body.Commit)
 	case "deny":
-		err = svc.Deny(id)
+		err = svc.DenyDomain(id, body.Domain)
 	case "ask-again":
 		err = svc.AskAgain(id, body.Domain)
 	case "revoke":
