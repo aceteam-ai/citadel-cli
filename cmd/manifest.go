@@ -11,6 +11,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
@@ -105,6 +106,60 @@ type Service struct {
 	// internal/jobs' two manifest structs) so a manifest rewrite does not
 	// silently drop it -- the #528/#850 field-drop failure mode.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// GPU is the optional per-service GPU arbitration block (vram_mb,
+	// priority, preemptible); see status.GPURequirement. Read by
+	// internal/jobs' admission before a start. Modeled here (and in
+	// internal/jobs' two manifest structs) so a manifest rewrite does not drop
+	// it.
+	GPU *status.GPURequirement `yaml:"gpu,omitempty"`
+	// PreemptedBy / PreemptReason record that GPU admission stopped this
+	// service to make room for a higher-priority one. They are written by
+	// internal/jobs and are deliberately separate from DesiredStatus: a
+	// preempted service still wants to run, so it is restarted when its
+	// preemptor stops, while an operator stop (desired_status: stopped) is
+	// never undone. Boot paths skip a service whose preemptor is still
+	// installed and not operator-stopped (servicePreemptionHeld).
+	PreemptedBy   string `yaml:"preempted_by,omitempty"`
+	PreemptReason string `yaml:"preempt_reason,omitempty"`
+}
+
+// servicePreemptionHeld reports whether boot and health paths must leave s
+// down because GPU admission preempted it for a service that is still
+// installed and not operator-stopped. A marker naming a service that is gone
+// or desired-stopped is stale: the GPU it was holding is free, so s starts as
+// usual (and a successful start clears the marker).
+func servicePreemptionHeld(manifest *CitadelManifest, s Service) (string, bool) {
+	by := strings.TrimSpace(s.PreemptedBy)
+	if by == "" || manifest == nil {
+		return "", false
+	}
+	for _, other := range manifest.Services {
+		if other.Name == by {
+			return by, !serviceStartDisabled(other)
+		}
+	}
+	return "", false
+}
+
+// refreshManifestService re-reads the manifest in configDir and returns it
+// with service's current entry. Loops that start services one by one use it
+// so a service an earlier start in the same pass preempted (or an operator
+// stopped meanwhile) is judged by its current markers. On a read error, or
+// when the service is gone from the manifest, the inputs are returned as-is.
+func refreshManifestService(configDir string, manifest *CitadelManifest, service Service) (*CitadelManifest, Service) {
+	if configDir == "" {
+		return manifest, service
+	}
+	fresh, err := readManifestAt(configDir)
+	if err != nil {
+		return manifest, service
+	}
+	for _, s := range fresh.Services {
+		if s.Name == service.Name {
+			return fresh, s
+		}
+	}
+	return manifest, service
 }
 
 // ExternalUnit is one host systemd unit in the node's evictable_external_units

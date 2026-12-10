@@ -73,6 +73,12 @@ type NodeStatus struct {
 	// blocking, without shelling into the node. Additive/omitempty: nil on a
 	// node with none active, no reservation provider wired, or a legacy build.
 	GPUReservations []GPUReservation `json:"gpu_reservations,omitempty"`
+	// GPUArbitration lists every manifest service that declares a gpu block
+	// or is currently preempted: its priority, whether it may be preempted,
+	// the VRAM it reserves and uses (per GPU when known), and, for a
+	// preempted service, which service displaced it and why.
+	// Additive/omitempty: nil on a node with no gpu blocks or a legacy build.
+	GPUArbitration []GPUServiceState `json:"gpu_arbitration,omitempty"`
 	// Lanes reports the live activity of the node's bounded execution lanes
 	// (citadel-cli#908): how many jobs are queued vs executing per lane, and
 	// since when each lane has been fully saturated. It lets a dispatcher see a
