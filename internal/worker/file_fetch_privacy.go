@@ -39,7 +39,7 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 func (job Job) MarshalJSON() ([]byte, error) {
 	type plain Job
 	safe := plain(job)
-	if jobprivacy.IsPrivatePayload(job.Type) {
+	if job.media != nil || jobprivacy.IsPrivatePayload(job.Type) || jobprivacy.IsPrivateMedia(job.Type, job.Payload) {
 		safe.Payload, safe.RawPayload = nil, nil
 	} else if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
 		// The raw stream bytes carry the same fields, so drop them.
@@ -50,6 +50,10 @@ func (job Job) MarshalJSON() ([]byte, error) {
 }
 
 func (job Job) Format(state fmt.State, verb rune) {
+	if job.media != nil || jobprivacy.IsPrivateMedia(job.Type, job.Payload) {
+		_, _ = io.WriteString(state, "<MEDIA_GENERATE job; payload omitted>")
+		return
+	}
 	if jobprivacy.IsPrivatePayload(job.Type) {
 		_, _ = io.WriteString(state, "<"+job.Type+" job; payload omitted>")
 		return
