@@ -1405,14 +1405,18 @@ lock and a wired identity check.
 `lanerun.ForwarderGateway` (#2207) is the real `Gateway`: `lanegateway.SealedKeys`
 reads the lane key the enrollment flow sealed (`laneenroll.FileStore`, the
 `nodevault.OpenKeyCompartment` pattern; `FileStore.StatePaths` names what must be
-out of the harness's reach), and `lanegateway.Forwarder` is the per-run loopback
-listener that holds it. `Forwarder.ServeHTTP` owns the order of its gates:
+out of the harness's reach), and `lanegateway.Forwarder` is the per-run listener
+that holds it (loopback, or a lane container's per-run bridge gateway address
+through `Config.Listen`). `Forwarder.ServeHTTP` owns the order of its gates:
 per-run stand-in credential first (constant time, accepted in `Authorization` or
 `x-api-key`, and it is also what `Endpoint.HarnessKey` hands the harness), then the
-two exact POST routes, then the body, then the model through `modelpin.Requested`
+two exact POST routes and the local-only `GET /v1/models`, then the body, then the model through `modelpin.Requested`
 (shared with `meshclient.NewPinnedHandler`); the upstream request is built fresh
 from an allowlist, so no caller credential, cookie or forwarding header crosses,
-redirects are never followed, and the stream is flushed through. A refused request
+redirects are never followed, and the stream is flushed through. Every upstream
+request carries the run's trace id in `lanegateway.TraceHeader` (`Config.TraceID`,
+defaulting to the run id) for cost attribution, and a receipt records that value
+with the pinned model and status. A refused request
 is never a receipt. `lanegateway.Check` owns the identity rule (harness uid is
 not root, is none of this process's real, effective or saved uid, owns no store
 path or ancestor, and cannot traverse to and read any entry of it by uid/gid/mode;
@@ -4108,6 +4112,89 @@ and `citadel services`).
   still handles idle catalog apps separately.
 - The TUI control center collector is not yet fed `PinnedServices` (heartbeat and
   `citadel services` are); low-priority follow-up.
+
+### GPU arbitration: per-service `gpu:` block, priority preemption, restore
+
+A service may declare `gpu: {vram_mb, priority, preemptible}`
+(`status.GPURequirement`; defaults priority 0, preemptible true, vram from
+`status.EngineVRAMEstimateMB` when `vram_mb` is unset). It is modeled on all
+three manifest structs (`cmd.Service`, `jobs.manifestService`,
+`jobs.ManifestService`) together with the `preempted_by` / `preempt_reason`
+markers, so no rewrite drops them.
+
+- `status.PlanGPUAdmission` owns the pure per-GPU decision: which strictly
+  lower-priority preemptible holders to stop, or a refusal naming the
+  shortfall in MB. Equal priority never preempts.
+- Every request must fit with per-card headroom
+  (`status.GPUAdmissionHeadroomMB`: 5% of the card, 512 to 2048 MB). A
+  running holder that declares `vram_mb` is charged its declared peak
+  (`GPUHolder.ReservedMB`): the part it has not allocated yet is subtracted
+  from free memory, so a service still loading (or an idle engine that
+  unloaded) is not invisible to the next admission. Effective free memory
+  stays signed (an over-committed card is negative); clamping it would credit
+  a victim's stop twice.
+- A running holder with no measurable VRAM (a native engine: footprints only
+  follow container pids; or a container whose footprint did not resolve) is
+  credited with the cards' unattributed used memory (used minus every
+  measured service and app footprint, handed out in name order), and only the
+  rest of its declaration is pending. This avoids counting a loaded native
+  twice; it can only under-charge (driver overhead and unmanaged processes
+  look like the native's memory). `collectNodeStatusForAdmission` adds
+  serving native services with a gpu block that the collector did not report
+  (`addServingNatives`), and the collector's `compose ps` carries
+  `services.HostPortEnv()` (`composeStatusEnv`) so embedded composes resolve.
+- Every admitted start is a GPU transition (`internal/jobs/gpu_transition.go`):
+  `beginGPUStart` takes a node-wide lock in `<config>/gpu-arbitration/`
+  (taken AFTER the fine-tune reservation lock, never before; rollback starts
+  inside it re-enter through a context marker), runs `admitGPUDetailed`,
+  stops victims with `stopVictim` (verified down: an adopted or host-managed
+  engine that reports running fails the preemption) and waits for their VRAM
+  to show as free. `commit` / `abort` end it; `confirm` is the post-start
+  placement check (an exit within the settle window fails the start, running
+  without VRAM on the card only warns, because lazy loaders hold none; a
+  cancelled context ends it as unconfirmed, not failed). A start that crashed
+  in that window is stopped first (`stopFailedStart`: compose down even while
+  the container is restarting, then verified down); if that fails its victims
+  stay down. An aborted start that had preempted rolls its victims back
+  (`RollbackPreemption`, highest priority first, operator-stopped victims only
+  lose the tag) and enters a doubling restart backoff (30 s to 15 min, side
+  file `backoff.json`) during which it may not preempt.
+- Entry points: SERVICE_START (docker and native branches of
+  `serviceStart`), and in cmd `beginGPUStart` / `gpuAdmittedStart`
+  (`startServiceForHost`, `startNativeServiceWithOwnership`, the TUI start and
+  restart, `citadel run --restart`). Targets without a block keep
+  `preemptForVRAM`. Victims are tagged `preempted_by` BEFORE the stop and
+  their `desired_status` is never written. A service still tagged by a
+  running preemptor is refused unless admission proves it fits, so a
+  block-less victim cannot be restarted beside the engine;
+  `liveModuleOps.Start` answers a held victim without a manifest write.
+- `jobs.ServiceHandler.RestorePreempted` owns restore after the preemptor's
+  operator stop (SERVICE_STOP job, `cmd.afterOperatorStop` from `citadel
+  stop`, module stop and the TUI). Each victim is re-read before it is acted
+  on: one now desired-stopped only loses its tag, one tagged by another
+  service since is left alone, and a tag is cleared only while it still names
+  the stopped preemptor. It waits for the stopped preemptor's VRAM to clear and
+  retries a refused restore until the release window ends.
+- `cmd.servicePreemptionHeld` is the boot/health predicate: a tagged service
+  stays down only while its preemptor is installed and not desired-stopped.
+  After each boot pass `RestoreStalePreemptions` restarts victims whose
+  preemptor is not running (also before `citadel run` exits on a failed
+  start). Start loops (`citadel run`, `citadel run --restart`, the boot pass)
+  re-read each service with `refreshManifestService`, and cmd
+  `beginGPUStart` re-reads the service when given a config dir, so a service
+  an earlier start in the same pass preempted is judged by its current tag.
+- `neverPreemptSet` makes `preemptible: false` behave like `pinned_services`
+  in `preemptForVRAM` too. Job-scoped reservations (`Reserve*`) still honor
+  only `pinned_services`.
+- Per-GPU placement of running services comes from
+  `ServiceFootprint.VRAMMBByGPU` (compute-apps `gpu_uuid`). Without it, a
+  holder is placed only on a single-GPU node. The heartbeat's
+  `gpu_arbitration` looks up module services the heartbeat collector does not
+  list by container name, without adding them to `services`.
+
+Tests: `internal/status/gpu_admission_test.go`,
+`internal/jobs/gpu_arbitration_test.go`, `internal/jobs/gpu_transition_test.go`,
+`cmd/gpu_arbitration_test.go`.
 
 ### Per-job resource isolation: RAM cgroup ceiling + citadel-side VRAM preflight estimate (citadel #831)
 
