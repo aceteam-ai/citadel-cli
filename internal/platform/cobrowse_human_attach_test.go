@@ -66,8 +66,9 @@ func newHumanAttachEnv(t *testing.T) *humanAttachEnv {
 func (e *humanAttachEnv) openChooser(node int) {
 	p := e.s.handleChooserEvent("Page.fileChooserOpened", map[string]any{
 		"backendNodeId": float64(node), "mode": "selectSingle", "frameId": "R",
-	})
-	e.s.setChooserFrameURL(p, portalURL)
+	}, "")
+	root := frameTreeInfo{id: "R", url: portalURL, found: true}
+	e.s.setChooserFrameInfo(p, root, root, []frameTreeInfo{root})
 }
 
 func (e *humanAttachEnv) sets() int { return len(e.f.callsFor("DOM.setFileInputFiles")) }
@@ -184,7 +185,7 @@ func TestHumanAttachRefusalsDispatchNothing(t *testing.T) {
 func (e *humanAttachEnv) openChooserNoURL(node int) {
 	e.s.handleChooserEvent("Page.fileChooserOpened", map[string]any{
 		"backendNodeId": float64(node), "mode": "selectSingle", "frameId": "R",
-	})
+	}, "")
 }
 
 // Control handed back after every up-front check, while the final frame URL is
@@ -362,20 +363,25 @@ func TestChooserWatcherRecordsFrameURLFromBrowser(t *testing.T) {
 
 // A frame URL that arrives for a chooser that has since been replaced or
 // cleared is dropped.
-func TestSetChooserFrameURLIgnoresStaleChooser(t *testing.T) {
+func TestSetChooserFrameInfoIgnoresStaleChooser(t *testing.T) {
 	s := &cobrowseSession{}
-	old := s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(1), "frameId": "R"})
-	cur := s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(2), "frameId": "R"})
-	s.setChooserFrameURL(old, "https://old.example/")
+	// A same-origin frame: root and frame URL agree, so cross_site stays false.
+	set := func(p *FileChooserPending, u string) {
+		root := frameTreeInfo{id: "R", url: u, found: true}
+		s.setChooserFrameInfo(p, root, root, []frameTreeInfo{root})
+	}
+	old := s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(1), "frameId": "R"}, "")
+	cur := s.handleChooserEvent("Page.fileChooserOpened", map[string]any{"backendNodeId": float64(2), "frameId": "R"}, "")
+	set(old, "https://old.example/")
 	if old.FrameURL != "" || cur.FrameURL != "" {
 		t.Fatal("a stale chooser must not take a frame URL")
 	}
-	s.setChooserFrameURL(cur, "https://cur.example/")
+	set(cur, "https://cur.example/")
 	if cur.FrameURL != "https://cur.example/" {
 		t.Fatal("the pending chooser must take its frame URL")
 	}
 	s.clearChooser()
-	s.setChooserFrameURL(cur, "https://later.example/")
+	set(cur, "https://later.example/")
 	if cur.FrameURL != "https://cur.example/" {
 		t.Fatal("a cleared chooser must not change")
 	}
