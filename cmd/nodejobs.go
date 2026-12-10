@@ -411,6 +411,7 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 	if opts.InstanceEnabled {
 		runner.RegisterHandler(worker.NewInstanceHandler(worker.InstanceHandlerConfig{
 			Provider: newInstanceProviderFactory(opts.ConfigDir, opts.HandlerLog),
+			NodeID:   runner.NodeID(),
 			Log:      opts.HandlerLog,
 		}))
 	}
