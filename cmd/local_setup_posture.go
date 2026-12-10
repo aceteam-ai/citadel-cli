@@ -30,6 +30,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
@@ -201,7 +202,13 @@ const (
 	nodePermsUnreadableCopy  = "Citadel can't read this PC's permission settings. Try again after reopening Citadel."
 	nodePermsSaveFailedCopy  = "Couldn't save the change. Make sure your user folder isn't full, then try again."
 	nodePermsBusyCopy        = "Wait for connecting or disconnecting to finish, then try again."
-	nodePermsShellLockedCopy = "Commands need a passcode first. See Details for how to set one."
+	nodePermsShellLockedCopy = "Commands need a passcode first. Set one above."
+
+	// Fixed copy for the node passcode dialog. The passcode value itself never
+	// appears in a response, a log line or an error.
+	nodePasscodeEmptyCopy      = "Enter a passcode."
+	nodePasscodeSaveFailedCopy = "Couldn't save the passcode. Make sure your user folder isn't full, then try again."
+	nodePasscodeMasterPINCopy  = "This PC already uses a master PIN. Change it in a terminal on this PC with: citadel passcode rotate"
 )
 
 // nodePermissionDeps are what the toggles read and change, as seams.
@@ -275,6 +282,34 @@ func newNodePermissionHooks(d nodePermissionDeps) *localviewer.NodePermissionHoo
 			}
 			return nodePermissionState(d)
 		},
+		SetPasscode: func(pin string) (localviewer.NodePermissionState, error) {
+			if d.busy != nil && d.busy() {
+				st, _ := nodePermissionState(d)
+				return st, errors.New(nodePermsBusyCopy)
+			}
+			st, _ := nodePermissionState(d)
+			if !st.Available {
+				if st.Message == "" {
+					st.Message = nodePermsUnavailableCopy
+				}
+				return st, errors.New(st.Message)
+			}
+			if strings.TrimSpace(pin) == "" {
+				return st, errors.New(nodePasscodeEmptyCopy)
+			}
+			// A master PIN is set locally only, through its own rotate path
+			// (which needs the current PIN). The page never creates or replaces
+			// one, and config.SetPasscode refuses while a vault is enrolled.
+			if config.VaultConfigured != nil && config.VaultConfigured() {
+				return st, errors.New(nodePasscodeMasterPINCopy)
+			}
+			if _, err := setNodePasscode(d.dir(), pin); err != nil {
+				log.Printf("[permission] passcode change refused: %v", err)
+				return st, errors.New(nodePasscodeSaveFailedCopy)
+			}
+			log.Printf("[permission] audit passcode=set actor=human via=%s", d.via)
+			return nodePermissionState(d)
+		},
 	}
 }
 
@@ -292,7 +327,10 @@ func productionNodePermissionDeps(via string, busy func() bool) nodePermissionDe
 }
 
 // viewerNodePermissions is the local viewer's Files and Shell toggles. Nothing
-// is resolved until the viewer page asks.
+// is resolved until the viewer page asks. The viewer does not offer the setup
+// page's passcode dialog, so that route stays closed there.
 func viewerNodePermissions() *localviewer.NodePermissionHooks {
-	return newNodePermissionHooks(productionNodePermissionDeps("viewer", nil))
+	h := newNodePermissionHooks(productionNodePermissionDeps("viewer", nil))
+	h.SetPasscode = nil
+	return h
 }
