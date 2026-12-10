@@ -11,7 +11,9 @@ import (
 const FileFetch = "FILE_FETCH"
 const ObjectPull = "OBJECT_PULL"
 
-func IsPrivatePayload(kind string) bool { return kind == FileFetch || kind == ObjectPull }
+func IsPrivatePayload(kind string) bool {
+	return kind == FileFetch || kind == ObjectPull || strings.HasPrefix(kind, "CONTAINER_")
+}
 
 // LaneOperation's send payload carries literal text for an agent pane
 // (citadel-cli#1659). It is user content, so it is dropped from every retained
@@ -111,9 +113,15 @@ func Retained(kind string, payload map[string]any) (map[string]any, bool) {
 	return payload, false
 }
 
+// OmitPayload identifies envelopes whose diagnostic forms must omit decoded
+// payloads, original bytes and raw source fields. It never changes execution.
+func OmitPayload(kind string) bool {
+	return IsPrivatePayload(kind)
+}
+
 // Payload is for retention/diagnostics only, never execution or redispatch.
-// It drops a FILE_FETCH payload entirely and removes the node passcode field
-// from every other job type.
+// It drops FILE_FETCH and CONTAINER_* payloads entirely, and removes the node
+// passcode field from every other job type.
 func Payload(kind string, payload map[string]any) map[string]any {
 	if IsPrivatePayload(kind) {
 		return nil
@@ -125,6 +133,9 @@ func Payload(kind string, payload map[string]any) map[string]any {
 // Text removes a reflected delivery credential or node passcode while
 // preserving safe reasons.
 func Text(kind string, payload map[string]any, text string) string {
+	if strings.HasPrefix(kind, "CONTAINER_") {
+		return "typed container operation failed"
+	}
 	if safe, ok := vncRedactionText(kind, payload); ok {
 		return safe
 	}
@@ -170,9 +181,22 @@ func (e *redactedError) Error() string { return e.text }
 func (e *redactedError) Unwrap() error { return e.original }
 
 // Error preserves classification/unwrapping and exposes only redacted text.
+// StaticError is implemented by errors whose text is fixed by code and never
+// carries payload data, such as a node posture refusal. Error keeps them as is,
+// so a typed refusal reason survives on job types whose other errors are
+// replaced wholesale.
+type StaticError interface {
+	error
+	StaticText() bool
+}
+
 func Error(kind string, payload map[string]any, err error) error {
 	if err == nil {
 		return nil
+	}
+	var static StaticError
+	if errors.As(err, &static) && static.StaticText() {
+		return err
 	}
 	if CobrowseInputField(kind, payload) != "" {
 		return &redactedError{original: err, text: safeCobrowseInputError(err)}

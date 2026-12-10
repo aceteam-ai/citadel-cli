@@ -85,8 +85,16 @@ func setupPostureRefusal(jobType string) error {
 	if src == nil || !(*src)() {
 		return nil
 	}
-	return &jobs.ShellRefusal{Reason: ReasonSetupPosture, Message: setupPostureRefusalMessage}
+	return setupPostureError{&jobs.ShellRefusal{Reason: ReasonSetupPosture, Message: setupPostureRefusalMessage}}
 }
+
+// setupPostureError is the posture refusal. Its text is the fixed refusal JSON,
+// so it is marked static and survives job-type error redaction (for example the
+// typed container jobs, whose other errors are replaced wholesale).
+type setupPostureError struct{ *jobs.ShellRefusal }
+
+func (e setupPostureError) Unwrap() error    { return e.ShellRefusal }
+func (e setupPostureError) StaticText() bool { return true }
 
 // refusingHandler answers one job with a fixed refusal.
 type refusingHandler struct{ err error }

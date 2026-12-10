@@ -51,7 +51,7 @@ func (job Job) MarshalJSON() ([]byte, error) {
 
 func (job Job) Format(state fmt.State, verb rune) {
 	if jobprivacy.IsPrivatePayload(job.Type) {
-		_, _ = io.WriteString(state, "<"+job.Type+" job; payload omitted>")
+		_, _ = io.WriteString(state, "<credential-bearing job; payload omitted>")
 		return
 	}
 	type plain Job
