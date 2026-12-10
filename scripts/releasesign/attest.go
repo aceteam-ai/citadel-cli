@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/releasesig"
 )
 
@@ -35,7 +36,7 @@ func attestationStatement(tag string, releaseID int64, commit, receiptDigest str
 }
 
 func attestationKeyPath(private bool) (string, error) {
-	home, err := os.UserHomeDir()
+	home, err := platform.UserHomeDir()
 	if err != nil || !filepath.IsAbs(home) {
 		return "", errors.New("stage A attestation key path unavailable")
 	}
