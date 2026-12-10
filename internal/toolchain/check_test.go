@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestManifestValidateRejectsUnsafeToolAndFlakeShapes(t *testing.T) {
@@ -95,6 +96,60 @@ func TestCheckSatisfiedAgainstFixturePath(t *testing.T) {
 	}
 	if !report.Satisfied || report.Runtime != "host" || len(report.Diff()) != 0 {
 		t.Fatalf("satisfied runtime reported as unsatisfied: %+v", report)
+	}
+}
+
+func TestHostProbeRejectsWritableToolAndDirectory(t *testing.T) {
+	dir := fixturePath(t, "fixturetool", "fixturetool 1.4.2")
+	if _, err := lookExecutable([]string{dir}, "fixturetool"); err != nil {
+		t.Fatalf("owned fixture refused: %v", err)
+	}
+	tool := filepath.Join(dir, "fixturetool")
+	if err := os.Chmod(tool, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lookExecutable([]string{dir}, "fixturetool"); err == nil {
+		t.Fatal("group-writable probe tool accepted")
+	}
+	if err := os.Chmod(tool, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lookExecutable([]string{dir}, "fixturetool"); err == nil {
+		t.Fatal("group-writable probe directory accepted")
+	}
+}
+
+func TestHostProbeBoundsOutputEnvironmentAndChildLifetime(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX shell")
+	}
+	dir := t.TempDir()
+	tool := filepath.Join(dir, "fixturetool")
+	script := "#!/bin/sh\nprintf '%s' \"$ACETEAM_PROBE_SECRET\"\ni=0\nwhile [ $i -lt 10000 ]; do printf x; i=$((i+1)); done\n/bin/sleep 30 &\nwait\n"
+	if err := os.WriteFile(tool, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACETEAM_PROBE_SECRET", "must-not-inherit")
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := runVersionProbe(ctx, time.Second, dir, tool); err == nil {
+		t.Fatal("timed-out child probe succeeded")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("child holding the probe pipe blocked past its deadline")
+	}
+	// A completed probe returns at most one bounded banner per output stream.
+	short := filepath.Join(dir, "shorttool")
+	if err := os.WriteFile(short, []byte("#!/bin/sh\nprintf '%s' \"$ACETEAM_PROBE_SECRET\"\ni=0\nwhile [ $i -lt 10000 ]; do printf x; i=$((i+1)); done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runVersionProbe(context.Background(), 5*time.Second, dir, short)
+	if err != nil || strings.Contains(out, "must-not-inherit") || len(out) > maxProbeOutput {
+		t.Fatalf("unbounded or inherited probe output: len=%d err=%v", len(out), err)
 	}
 }
 

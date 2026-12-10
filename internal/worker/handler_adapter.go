@@ -42,13 +42,13 @@ func newGatedLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, enabl
 	return a
 }
 
-// newToolchainEnsureAdapter gates TOOLCHAIN_ENSURE on the live Shell
-// permission and on delivery over this node's per-node stream.
-func newToolchainEnsureAdapter(handler jobs.JobHandler, shellEnabled func() bool) *LegacyHandlerAdapter {
-	a := newGatedLegacyHandlerAdapter(JobTypeToolchainEnsure, handler, shellEnabled)
+// newToolchainAdapter restricts a probe or build to this node's own stream.
+// ENSURE additionally follows the live Shell permission.
+func newToolchainAdapter(jobType string, handler jobs.JobHandler, enabled func() bool) *LegacyHandlerAdapter {
+	a := newGatedLegacyHandlerAdapter(jobType, handler, enabled)
 	a.jobGate = func(job *Job) error {
 		if job == nil || !isPerNodeStream(job.SourceQueue) {
-			return &jobs.ShellRefusal{Reason: "per_node_stream_required", Message: "TOOLCHAIN_ENSURE runs only from this node's own per-node stream"}
+			return &jobs.ShellRefusal{Reason: "per_node_stream_required", Message: jobType + " runs only from this node's own per-node stream"}
 		}
 		return nil
 	}
@@ -476,7 +476,7 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		// gating it would leave a controller unable to ask a node what its
 		// declared session still needs. TOOLCHAIN_ENSURE is execution-class and
 		// is registered below behind the Shell gate.
-		NewLegacyHandlerAdapter(JobTypeToolchainCheck, jobs.NewToolchainCheckHandler()),
+		newToolchainAdapter(JobTypeToolchainCheck, jobs.NewToolchainCheckHandler(), nil),
 		// Node-local speech synthesis (kokoro TTS sidecar, aceteam#6104; the
 		// omnivoice backend, citadel-cli#1007). The synthesis counterpart to
 		// TRANSCRIBE_AUDIO, but registered UNCONDITIONALLY like the other
@@ -516,7 +516,7 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 	// of the advertised capability set while Shell is off) and accepts only
 	// this node's own per-node stream, never a shared org pool.
 	if opts.ShellEnabled != nil || !opts.ShellDisabled {
-		handlers = append(handlers, newToolchainEnsureAdapter(jobs.NewToolchainEnsureHandler(), opts.ShellEnabled))
+		handlers = append(handlers, newToolchainAdapter(JobTypeToolchainEnsure, jobs.NewToolchainEnsureHandler(), opts.ShellEnabled))
 	}
 	// IOS_BUILD itself rejects every job off macOS. Keep other build and
 	// read-only handlers available on all supported platforms.

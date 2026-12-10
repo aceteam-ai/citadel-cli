@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/user"
+	"path/filepath"
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
@@ -37,11 +39,25 @@ func containerRuntimeBinary() (string, error) {
 	return binary, nil
 }
 
-// sessionPath is the PATH a host-mode session would see: the declaration's
-// prepended directories first, then this user's own PATH.
-func sessionPath(declaration Declaration) []string {
-	path := append([]string{}, declaration.PathPrepend...)
-	return append(path, strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))...)
+// sessionPath follows BuildSpawn's home expansion and essential PATH selection.
+// It refuses any relative path so a probe never stats one executable and runs
+// another from its temporary working directory.
+func sessionPath(declaration Declaration) ([]string, error) {
+	owner, err := user.Current()
+	if err != nil || owner.HomeDir == "" {
+		return nil, ErrConfig
+	}
+	path := make([]string, 0, len(declaration.PathPrepend)+8)
+	for _, entry := range declaration.PathPrepend {
+		path = append(path, expandHome(entry, owner.HomeDir))
+	}
+	path = append(path, filepath.SplitList(essentialEnvironment(os.LookupEnv)["PATH"])...)
+	for _, entry := range path {
+		if !filepath.IsAbs(entry) {
+			return nil, ErrConfig
+		}
+	}
+	return path, nil
 }
 
 // ToolchainResolver builds the runtime observer for one declaration: the
@@ -51,7 +67,11 @@ func ToolchainResolver(declaration Declaration) (toolchain.Resolver, error) {
 		return nil, ErrConfig
 	}
 	if !declaration.IsContainer() {
-		return toolchain.NewHostResolver(toolchain.HostResolverConfig{PATH: sessionPath(declaration)}), nil
+		path, err := sessionPath(declaration)
+		if err != nil {
+			return nil, err
+		}
+		return toolchain.NewHostResolver(toolchain.HostResolverConfig{PATH: path}), nil
 	}
 	if declaration.Runtime == nil {
 		return nil, ErrConfig

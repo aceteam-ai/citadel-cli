@@ -55,7 +55,7 @@ func (h *countingToolchainHandler) Execute(jobs.JobContext, *nexus.Job) ([]byte,
 // pool, or with no queue, never reaches the handler.
 func TestToolchainEnsureNeedsPerNodeStream(t *testing.T) {
 	h := &countingToolchainHandler{}
-	adapter := newToolchainEnsureAdapter(h, func() bool { return true })
+	adapter := newToolchainAdapter(JobTypeToolchainEnsure, h, func() bool { return true })
 	for _, queue := range []string{"", "jobs:v1:shell:org_o", "jobs:v1:gpu-general"} {
 		job := &Job{ID: "j", Type: JobTypeToolchainEnsure, SourceQueue: queue, Payload: map[string]any{"session": "s"}}
 		result, err := adapter.Execute(context.Background(), job, &MockStreamWriter{})
@@ -73,5 +73,21 @@ func TestToolchainEnsureNeedsPerNodeStream(t *testing.T) {
 	}
 	if h.runs != 1 {
 		t.Fatalf("handler runs = %d, want 1", h.runs)
+	}
+}
+
+func TestToolchainCheckNeedsPerNodeStream(t *testing.T) {
+	h := &countingToolchainHandler{}
+	adapter := newToolchainAdapter(JobTypeToolchainCheck, h, nil)
+	for _, queue := range []string{"", "jobs:v1:shell:org_o", "jobs:v1:gpu-general"} {
+		job := &Job{ID: "j", Type: JobTypeToolchainCheck, SourceQueue: queue, Payload: map[string]any{"session": "s"}}
+		result, err := adapter.Execute(context.Background(), job, &MockStreamWriter{})
+		var refusal *jobs.ShellRefusal
+		if !errors.As(err, &refusal) || refusal.Reason != "per_node_stream_required" || result.Status != JobStatusFailure {
+			t.Fatalf("queue %q: want per_node_stream_required refusal, got %v (%+v)", queue, err, result)
+		}
+	}
+	if h.runs != 0 {
+		t.Fatalf("handler ran %d times for refused queues", h.runs)
 	}
 }

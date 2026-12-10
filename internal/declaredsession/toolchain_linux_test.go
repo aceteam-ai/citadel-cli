@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -140,5 +141,21 @@ func TestHostToolchainResolverUsesTheDeclaredPathPrepend(t *testing.T) {
 	}
 	if _, err := ToolchainResolver(Declaration{Name: "fixture"}); err == nil {
 		t.Fatal("resolver accepted a declaration with no manifest")
+	}
+}
+
+func TestSessionPathExpandsOwnerHomeAndRejectsRelativeBase(t *testing.T) {
+	owner, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", "/usr/bin:/bin")
+	path, err := sessionPath(Declaration{PathPrepend: []string{"~/bin"}})
+	if err != nil || len(path) < 3 || path[0] != filepath.Join(owner.HomeDir, "bin") {
+		t.Fatalf("session path did not expand owner home: %q %v", path, err)
+	}
+	t.Setenv("PATH", "relative:/bin")
+	if _, err := sessionPath(Declaration{}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("relative base path accepted: %v", err)
 	}
 }

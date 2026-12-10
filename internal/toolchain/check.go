@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -164,9 +165,6 @@ func NewHostResolver(config HostResolverConfig) HostResolver {
 		lookPath = lookExecutable
 	}
 	run := config.Run
-	if run == nil {
-		run = runVersionProbe
-	}
 	args := config.VersionArgs
 	if len(args) == 0 {
 		args = []string{"--version"}
@@ -174,6 +172,12 @@ func NewHostResolver(config HostResolverConfig) HostResolver {
 	timeout := config.Timeout
 	if timeout <= 0 {
 		timeout = 15 * time.Second
+	}
+	if run == nil {
+		probePath := strings.Join(path, string(os.PathListSeparator))
+		run = func(ctx context.Context, executable string, args ...string) (string, error) {
+			return runVersionProbe(ctx, timeout, probePath, executable, args...)
+		}
 	}
 	return HostResolver{path: path, lookPath: lookPath, run: run, versionArgs: args, timeout: timeout}
 }
@@ -202,12 +206,12 @@ func lookExecutable(dirs []string, tool string) (string, error) {
 	}
 	for _, dir := range dirs {
 		dir = strings.TrimSpace(dir)
-		if dir == "" {
+		if dir == "" || !filepath.IsAbs(dir) {
 			continue
 		}
-		candidate := dir + string(os.PathSeparator) + tool
+		candidate := filepath.Join(dir, tool)
 		info, err := os.Stat(candidate)
-		if err != nil || info.IsDir() || info.Mode().Perm()&0o111 == 0 {
+		if err != nil || info.IsDir() || info.Mode().Perm()&0o111 == 0 || !trustedProbePath(candidate) {
 			continue
 		}
 		return candidate, nil
@@ -215,21 +219,62 @@ func lookExecutable(dirs []string, tool string) (string, error) {
 	return "", exec.ErrNotFound
 }
 
+// trustedProbePath refuses a writable or foreign-owned tool and its containing
+// directory before running any version banner as the worker user.
+func trustedProbePath(candidate string) bool {
+	for _, path := range []string{candidate, filepath.Dir(candidate)} {
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o022 != 0 {
+			return false
+		}
+		uid, ok := ownerUID(info)
+		if !ok || (uid != 0 && int(uid) != os.Geteuid()) {
+			return false
+		}
+	}
+	return true
+}
+
 // runVersionProbe runs one tool's own version banner as the caller's user. It
 // never builds a shell command line: the executable and its fixed argument list
 // are passed as argv.
-func runVersionProbe(ctx context.Context, executable string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+func runVersionProbe(ctx context.Context, timeout time.Duration, probePath, executable string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, executable, args...)
 	command.Dir = os.TempDir()
-	var stdout, stderr bytes.Buffer
+	command.Env = probeEnv(probePath)
+	configureProbeCommand(command)
+	var stdout, stderr boundedProbeOutput
 	command.Stdout = &stdout
 	command.Stderr = &stderr
 	if err := command.Run(); err != nil {
 		return "", err
 	}
 	return stdout.String() + stderr.String(), nil
+}
+
+const maxProbeOutput = 8 * 1024
+
+type boundedProbeOutput struct{ bytes.Buffer }
+
+func (b *boundedProbeOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := maxProbeOutput - b.Len(); room > 0 {
+		if room < len(p) {
+			p = p[:room]
+		}
+		_, _ = b.Buffer.Write(p)
+	}
+	return n, nil
+}
+
+func probeEnv(path string) []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = os.TempDir()
+	}
+	return []string{"PATH=" + path, "HOME=" + home, "LANG=C"}
 }
 
 // imageProbePIDsLimit bounds how many processes the probe container may create.
@@ -281,7 +326,9 @@ func ImageProbe(binary string) ProbeFunc {
 		defer cancel()
 		command := exec.CommandContext(ctx, binary, imageProbeArgs(tool, image)...)
 		command.Dir = os.TempDir()
-		var stdout, stderr bytes.Buffer
+		command.Env = probeEnv(filepath.Dir(command.Path))
+		configureProbeCommand(command)
+		var stdout, stderr boundedProbeOutput
 		command.Stdout = &stdout
 		command.Stderr = &stderr
 		if err := command.Run(); err != nil {
