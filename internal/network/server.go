@@ -661,19 +661,18 @@ func (s *NetworkServer) Reauth(ctx context.Context, authKey string) error {
 // Start is already in flight, and it returns when ctx is done even if the
 // backend's Start ignores cancellation. The goroutine keeps startMu until
 // Start really returns, so a later Try cannot start a concurrent one.
-func (s *NetworkServer) TryRedial(ctx context.Context) error {
-	_, err := s.tryStart(ctx, func() error {
+func (s *NetworkServer) TryRedial(ctx context.Context) (bool, error) {
+	return s.tryStart(ctx, func() error {
 		if s.reauthPending() {
 			return errMeshReauthPending
 		}
 		return nil
 	}, func(backend Backend) error { return backend.Redial(ctx) })
-	return err
 }
 
 // TryReauth is Reauth for the healer; see TryRedial.
-func (s *NetworkServer) TryReauth(ctx context.Context, authKey string) error {
-	_, err := s.tryStart(ctx, nil, func(backend Backend) error {
+func (s *NetworkServer) TryReauth(ctx context.Context, authKey string) (bool, error) {
+	return s.tryStart(ctx, nil, func(backend Backend) error {
 		reauthErr := backend.Reauth(ctx, authKey)
 		// Record the window before the goroutine releases startMu. A Redial
 		// already waiting for the lock must not slip in between the backend
@@ -686,7 +685,6 @@ func (s *NetworkServer) TryReauth(ctx context.Context, authKey string) error {
 		}
 		return reauthErr
 	})
-	return err
 }
 
 func (s *NetworkServer) tryStart(ctx context.Context, preflight func() error, start func(Backend) error) (bool, error) {

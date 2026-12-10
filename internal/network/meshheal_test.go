@@ -847,10 +847,10 @@ type busyTryMeshBackend struct {
 	*fakeMeshBackend
 }
 
-func (b *busyTryMeshBackend) TryRedial(context.Context) error { return errMeshStartBusy }
+func (b *busyTryMeshBackend) TryRedial(context.Context) (bool, error) { return false, errMeshStartBusy }
 
-func (b *busyTryMeshBackend) TryReauth(ctx context.Context, key string) error {
-	return b.Reauth(ctx, key)
+func (b *busyTryMeshBackend) TryReauth(ctx context.Context, key string) (bool, error) {
+	return true, b.Reauth(ctx, key)
 }
 
 // A TryRedial that finds another Start in flight did not attempt anything. It
@@ -891,15 +891,15 @@ type busyAfterMeshBackend struct {
 	busy bool
 }
 
-func (b *busyAfterMeshBackend) TryRedial(ctx context.Context) error {
+func (b *busyAfterMeshBackend) TryRedial(ctx context.Context) (bool, error) {
 	if b.busy {
-		return errMeshStartBusy
+		return false, errMeshStartBusy
 	}
-	return b.Redial(ctx)
+	return true, b.Redial(ctx)
 }
 
-func (b *busyAfterMeshBackend) TryReauth(ctx context.Context, key string) error {
-	return b.Reauth(ctx, key)
+func (b *busyAfterMeshBackend) TryReauth(ctx context.Context, key string) (bool, error) {
+	return true, b.Reauth(ctx, key)
 }
 
 func TestMeshHealerBusyRedialAfterRetryKeepsLastAttempt(t *testing.T) {
@@ -939,13 +939,17 @@ type busyReauthMeshBackend struct {
 	busyErr error
 }
 
-func (b *busyReauthMeshBackend) TryRedial(ctx context.Context) error { return b.Redial(ctx) }
+func (b *busyReauthMeshBackend) TryRedial(ctx context.Context) (bool, error) {
+	return true, b.Redial(ctx)
+}
 
-func (b *busyReauthMeshBackend) TryReauth(ctx context.Context, key string) error {
+// TryReauth reports a launched Start for every error except busy, matching
+// tryStart: a context error here means Start(AuthKey) outlived the deadline.
+func (b *busyReauthMeshBackend) TryReauth(ctx context.Context, key string) (bool, error) {
 	if b.busyErr != nil {
-		return b.busyErr
+		return !errors.Is(b.busyErr, errMeshStartBusy), b.busyErr
 	}
-	return b.Reauth(ctx, key)
+	return true, b.Reauth(ctx, key)
 }
 
 func TestMeshHealerBusyReauthDoesNotBurnStreak(t *testing.T) {
@@ -1034,6 +1038,116 @@ func TestMeshHealerReauthTimeoutStartsLoginGrace(t *testing.T) {
 	healer.Tick(context.Background())
 	if redials, _ := backend.counts(); redials != 1 {
 		t.Fatalf("redialed while the authkey login was in flight: %d", redials)
+	}
+}
+
+// timeoutTryMeshBackend's TryRedial always ends on the tick deadline. launched
+// says whether Start was invoked before it did.
+type timeoutTryMeshBackend struct {
+	*fakeMeshBackend
+	launched bool
+}
+
+func (b *timeoutTryMeshBackend) TryRedial(ctx context.Context) (bool, error) {
+	if b.launched {
+		_ = b.Redial(ctx)
+	}
+	return b.launched, context.DeadlineExceeded
+}
+
+func (b *timeoutTryMeshBackend) TryReauth(ctx context.Context, key string) (bool, error) {
+	return true, b.Reauth(ctx, key)
+}
+
+// A Redial whose Start keeps outliving the tick deadline is a real attempt
+// each time. It must follow the backoff schedule up to the cap instead of
+// being retried on every check tick, and it must not mint an authkey while
+// the abandoned Start may still be running.
+func TestMeshHealerTimedOutRedialFollowsBackoff(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &timeoutTryMeshBackend{
+		fakeMeshBackend: &fakeMeshBackend{status: &ipnstate.Status{BackendState: "NeedsLogin"}},
+		launched:        true,
+	}
+	reauthCalls := 0
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Reauth: func(context.Context) (string, error) {
+			reauthCalls++
+			return "hskey-fixture", nil
+		},
+		Jitter: noJitter,
+		Now:    func() time.Time { return now },
+	})
+
+	healer.Tick(context.Background())
+	now = now.Add(meshHealStaleAfter)
+
+	// Drive the healer on its real 30s cadence and record the backoff
+	// interval after each attempt.
+	var intervals []time.Duration
+	var attemptTimes []time.Time
+	end := now.Add(45 * time.Minute)
+	for ; !now.After(end); now = now.Add(MeshHealCheckInterval) {
+		before, _ := backend.counts()
+		healer.Tick(context.Background())
+		if after, _ := backend.counts(); after != before {
+			intervals = append(intervals, healer.retryInterval)
+			attemptTimes = append(attemptTimes, now)
+		}
+	}
+
+	want := []time.Duration{
+		meshHealRetryBase, 2 * meshHealRetryBase, 4 * meshHealRetryBase,
+		8 * meshHealRetryBase, meshHealRetryMax, meshHealRetryMax,
+	}
+	if len(intervals) < len(want) {
+		t.Fatalf("attempts = %d (intervals %v), want at least %d", len(intervals), intervals, len(want))
+	}
+	for i, w := range want {
+		if intervals[i] != w {
+			t.Fatalf("interval after attempt %d = %s, want %s (all: %v)", i+1, intervals[i], w, intervals)
+		}
+	}
+	for i := 1; i < len(attemptTimes); i++ {
+		gap := attemptTimes[i].Sub(attemptTimes[i-1])
+		if gap < intervals[i-1] {
+			t.Fatalf("attempt %d came %s after the previous one, inside the %s backoff", i+1, gap, intervals[i-1])
+		}
+	}
+	// 45 minutes of 30s ticks would be 90 attempts without backoff.
+	if len(intervals) > 8 {
+		t.Fatalf("timed-out redial retried %d times in 45m: %v", len(intervals), intervals)
+	}
+	if healer.redials != len(intervals) {
+		t.Fatalf("counted redials = %d, want %d", healer.redials, len(intervals))
+	}
+	if _, reauths := backend.counts(); reauthCalls != 0 || reauths != 0 {
+		t.Fatalf("timed-out redial minted or applied an authkey: fetches=%d reauths=%d", reauthCalls, reauths)
+	}
+}
+
+// A context that ended before Start was invoked made no attempt: it must not
+// record one or advance the backoff.
+func TestMeshHealerPreLaunchTimeoutPostponesRedial(t *testing.T) {
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	backend := &timeoutTryMeshBackend{fakeMeshBackend: &fakeMeshBackend{status: runningOfflineStatus()}}
+	healer := NewMeshHealer(MeshHealerConfig{
+		Dir:             t.TempDir(),
+		Backend:         backend,
+		PlatformHealthy: func(context.Context) bool { return true },
+		Jitter:          noJitter,
+		Now:             func() time.Time { return now },
+	})
+
+	healer.Tick(context.Background())
+	now = now.Add(meshHealStaleAfter)
+	healer.Tick(context.Background())
+	if !healer.lastAttempt.IsZero() || healer.retryInterval != 0 || healer.redials != 0 {
+		t.Fatalf("pre-launch timeout recorded an attempt: lastAttempt=%s interval=%s redials=%d",
+			healer.lastAttempt, healer.retryInterval, healer.redials)
 	}
 }
 

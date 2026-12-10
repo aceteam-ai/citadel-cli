@@ -33,9 +33,13 @@ type MeshHealBackend interface {
 // another start is already in flight. The healer cannot use a plain Redial:
 // the TUN backend's LocalBackend.Start takes no context, so waiting for it
 // behind startMu would make one tick unbounded.
+//
+// launched reports whether the backend's Start was actually invoked. A context
+// error with launched=false means nothing was tried; with launched=true the
+// Start ran past the deadline and may still be running in the background.
 type meshHealTryBackend interface {
-	TryRedial(ctx context.Context) error
-	TryReauth(ctx context.Context, authKey string) error
+	TryRedial(ctx context.Context) (launched bool, err error)
+	TryReauth(ctx context.Context, authKey string) (launched bool, err error)
 }
 
 // MeshHealerConfig configures a MeshHealer. Zero values pick the production
@@ -318,21 +322,27 @@ func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstat
 		return
 	}
 
-	redialErr := h.redial(ctx)
+	launched, redialErr := h.redial(ctx)
 	if h.stopping.Load() {
 		return
 	}
-	// A refused or timed-out Redial made no usable attempt: another Start is
-	// already running, an authkey login is still settling, or this tick's
-	// deadline passed while it ran. Do not treat that as proof of a login
-	// problem, consume the streak's one authkey, or reset the retry clock.
+	// A refused Redial made no attempt: another Start is already running, an
+	// authkey login is still settling, or the tick deadline passed before
+	// Start was invoked. Do not treat that as proof of a login problem,
+	// consume the streak's one authkey, or reset the retry clock. A Start
+	// that was launched and then outlived the deadline is a real attempt and
+	// falls through so the backoff advances; otherwise a Redial that keeps
+	// timing out would be retried on every tick.
 	if errors.Is(redialErr, errMeshStartBusy) ||
 		errors.Is(redialErr, errMeshReauthPending) ||
-		errors.Is(redialErr, context.Canceled) ||
-		errors.Is(redialErr, context.DeadlineExceeded) {
+		(!launched && meshHealContextErr(redialErr)) {
 		h.logf("mesh healer: redial postponed: %v", redialErr)
 		return
 	}
+	// A launched Start that outlived the deadline may still be running, and
+	// this tick's context is done, so nothing below could be applied. Skip
+	// the credential fallback rather than mint a key that cannot be used.
+	redialTimedOut := meshHealContextErr(redialErr)
 	h.lastAttempt = now
 	h.redials++
 
@@ -348,6 +358,8 @@ func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstat
 	switch {
 	case h.cfg.Reauth == nil:
 		// Credential fallback disabled.
+	case redialTimedOut:
+		// Start is still running in the background; retry after the backoff.
 	case redialErr != nil && meshRedialAccessDenied(redialErr):
 		h.logf("mesh healer: redial was refused for lack of permission; not fetching an authkey")
 	case h.mintedThisStreak:
@@ -358,12 +370,13 @@ func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstat
 		if fetchErr != nil {
 			h.logf("mesh healer: fetch fresh authkey: %v", fetchErr)
 		} else if key != "" {
-			reauthErr := h.reauth(ctx, key)
+			reauthLaunched, reauthErr := h.reauth(ctx, key)
 			switch {
-			case errors.Is(reauthErr, errMeshStartBusy):
+			case errors.Is(reauthErr, errMeshStartBusy) ||
+				(!reauthLaunched && meshHealContextErr(reauthErr)):
 				// The fetched key was never applied (another Start was in
-				// flight), so do not spend the streak's one-authkey budget
-				// or count an authkey login.
+				// flight, or the deadline passed first), so do not spend the
+				// streak's one-authkey budget or count an authkey login.
 				h.mintedThisStreak = false
 				h.logf("mesh healer: reauth postponed: %v", reauthErr)
 			case reauthErr == nil:
@@ -372,7 +385,7 @@ func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstat
 				// discard it, so hold off until the login has had a chance.
 				h.reauths++
 				h.reauthPendingUntil = now.Add(meshHealReauthGrace)
-			case errors.Is(reauthErr, context.Canceled) || errors.Is(reauthErr, context.DeadlineExceeded):
+			case meshHealContextErr(reauthErr):
 				// The backend Start may still be running in the background;
 				// hold off re-dialing rather than discard the login.
 				h.reauths++
@@ -408,19 +421,32 @@ func (h *MeshHealer) recover(ctx context.Context, now time.Time, before *ipnstat
 }
 
 // redial and reauth prefer the backend's non-blocking variant so one Tick
-// cannot wait behind, or start a second, in-flight Start.
-func (h *MeshHealer) redial(ctx context.Context) error {
+// cannot wait behind, or start a second, in-flight Start. Both report whether
+// the backend's Start was invoked; see meshHealTryBackend.
+func (h *MeshHealer) redial(ctx context.Context) (bool, error) {
 	if b, ok := h.cfg.Backend.(meshHealTryBackend); ok {
 		return b.TryRedial(ctx)
 	}
-	return h.cfg.Backend.Redial(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	err := h.cfg.Backend.Redial(ctx)
+	return !errors.Is(err, errMeshReauthPending), err
 }
 
-func (h *MeshHealer) reauth(ctx context.Context, authKey string) error {
+func (h *MeshHealer) reauth(ctx context.Context, authKey string) (bool, error) {
 	if b, ok := h.cfg.Backend.(meshHealTryBackend); ok {
 		return b.TryReauth(ctx, authKey)
 	}
-	return h.cfg.Backend.Reauth(ctx, authKey)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, h.cfg.Backend.Reauth(ctx, authKey)
+}
+
+// meshHealContextErr reports whether err comes from the tick's context ending.
+func meshHealContextErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // reauthLoginPending reports whether the authkey login applied by a previous
