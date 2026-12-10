@@ -13,9 +13,10 @@ import (
 
 // fakeNodePerms records every Set call.
 type fakeNodePerms struct {
-	mu    sync.Mutex
-	state NodePermissionState
-	sets  []string
+	mu        sync.Mutex
+	state     NodePermissionState
+	sets      []string
+	passcodes []string
 }
 
 func (f *fakeNodePerms) hooks() *NodePermissionHooks {
@@ -34,6 +35,13 @@ func (f *fakeNodePerms) hooks() *NodePermissionHooks {
 			} else {
 				f.state.Shell = enabled
 			}
+			return f.state, nil
+		},
+		SetPasscode: func(pin string) (NodePermissionState, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.passcodes = append(f.passcodes, pin)
+			f.state.Passcode = true
 			return f.state, nil
 		},
 	}
@@ -68,7 +76,12 @@ func newPermsServer(t *testing.T, setup bool) (*Server, *fakeNodePerms, string) 
 
 func permsRequest(t *testing.T, srv *Server, base, method, body string, hdr map[string]string, cookie bool) *http.Response {
 	t.Helper()
-	req, _ := http.NewRequest(method, base+"/api/node-permissions", strings.NewReader(body))
+	return nodeRequest(t, srv, base, "/api/node-permissions", method, body, hdr, cookie)
+}
+
+func nodeRequest(t *testing.T, srv *Server, base, path, method, body string, hdr map[string]string, cookie bool) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(method, base+path, strings.NewReader(body))
 	for k, v := range hdr {
 		if k == "Host" {
 			req.Host = v
@@ -219,5 +232,117 @@ func TestNodePermissionRoutesWithoutHooks(t *testing.T) {
 	var st NodePermissionState
 	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil || st.Available {
 		t.Fatalf("state without hooks: %+v %v", st, err)
+	}
+}
+
+// TestNodePasscodeRouteIsGuarded: the passcode route has the same Host,
+// Origin, fetch-site, cookie and bearer requirements as a permission change.
+func TestNodePasscodeRouteIsGuarded(t *testing.T) {
+	srv, fake, base := newPermsServer(t, true)
+	good := map[string]string{"Origin": base, csrfHeader: srv.bearer, "Content-Type": "application/json"}
+	with := func(k, v string) map[string]string {
+		h := map[string]string{}
+		for a, b := range good {
+			h[a] = b
+		}
+		if v == "" {
+			delete(h, k)
+		} else {
+			h[k] = v
+		}
+		return h
+	}
+	body := `{"confirm":true,"passcode":"2468"}`
+	cases := []struct {
+		name string
+		hdr  map[string]string
+		ok   bool
+	}{
+		{"without bearer", with(csrfHeader, ""), true},
+		{"wrong bearer", with(csrfHeader, "nope"), true},
+		{"foreign origin", with("Origin", "http://attacker.test"), true},
+		{"without origin", with("Origin", ""), true},
+		{"cross-site", with("Sec-Fetch-Site", "cross-site"), true},
+		{"without cookie", good, false},
+	}
+	for _, c := range cases {
+		resp := nodeRequest(t, srv, base, "/api/node-passcode", "POST", body, c.hdr, c.ok)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: want 403, got %d", c.name, resp.StatusCode)
+		}
+	}
+	if got := fake.passcodes; len(got) != 0 {
+		t.Fatalf("a refused request set a passcode: %v", got)
+	}
+}
+
+// TestNodePasscodeSetNeedsConfirmationAndRevealsNothing: the value is sent once
+// in the request, never echoed, and setting it returns only the permission
+// state. A page without the passcode hook has no route.
+func TestNodePasscodeSetNeedsConfirmationAndRevealsNothing(t *testing.T) {
+	srv, fake, base := newPermsServer(t, true)
+	good := map[string]string{"Origin": base, csrfHeader: srv.bearer, "Content-Type": "application/json"}
+	const pin = "2468"
+	refused := []struct {
+		name, body, contentType string
+		status                  int
+	}{
+		{"no confirm", `{"passcode":"2468"}`, "application/json", http.StatusBadRequest},
+		{"confirm false", `{"confirm":false,"passcode":"2468"}`, "application/json", http.StatusBadRequest},
+		{"empty", `{"confirm":true,"passcode":""}`, "application/json", http.StatusBadRequest},
+		{"spaces", `{"confirm":true,"passcode":"   "}`, "application/json", http.StatusBadRequest},
+		{"not JSON", `confirm=true&passcode=2468`, "application/x-www-form-urlencoded", http.StatusUnsupportedMediaType},
+	}
+	for _, c := range refused {
+		hdr := map[string]string{"Origin": base, csrfHeader: srv.bearer, "Content-Type": c.contentType}
+		resp := nodeRequest(t, srv, base, "/api/node-passcode", "POST", c.body, hdr, true)
+		if resp.StatusCode != c.status {
+			t.Errorf("%s: want %d, got %d", c.name, c.status, resp.StatusCode)
+		}
+	}
+	if got := fake.passcodes; len(got) != 0 {
+		t.Fatalf("a refused request set a passcode: %v", got)
+	}
+
+	resp := nodeRequest(t, srv, base, "/api/node-passcode", "POST", `{"confirm":true,"passcode":"`+pin+`"}`, good, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("passcode: %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), pin) {
+		t.Fatalf("the response echoed the passcode: %s", body)
+	}
+	var st NodePermissionState
+	if err := json.NewDecoder(strings.NewReader(string(body))).Decode(&st); err != nil || !st.Passcode {
+		t.Fatalf("state: %+v %v", st, err)
+	}
+	fake.mu.Lock()
+	got := append([]string(nil), fake.passcodes...)
+	fake.mu.Unlock()
+	if len(got) != 1 || got[0] != pin {
+		t.Fatalf("hook received %v", got)
+	}
+
+	// The viewer clears SetPasscode, so its route must stay closed.
+	fake.mu.Lock()
+	hooks := fake.hooks()
+	fake.mu.Unlock()
+	hooks.SetPasscode = nil
+	srv2 := New(Config{TokenDir: t.TempDir(), NodePermissions: hooks})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.Serve(ln); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv2.Close)
+	base2 := "http://127.0.0.1:" + strconv.Itoa(srv2.Port())
+	good2 := map[string]string{"Origin": base2, csrfHeader: srv2.bearer, "Content-Type": "application/json"}
+	if r := nodeRequest(t, srv2, base2, "/api/node-passcode", "POST", `{"confirm":true,"passcode":"2468"}`, good2, true); r.StatusCode != http.StatusNotFound {
+		t.Fatalf("a page without the passcode hook: %d", r.StatusCode)
 	}
 }
