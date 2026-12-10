@@ -1,0 +1,84 @@
+# services/compose/sanotts.yml
+#
+# Serves sanoTTS (ampixa/sanoTTS, GPL-3.0) -- a tiny edge-class TTS model
+# (294K-2.27M params, ~300KB smallest; 30 voices, 16 languages) -- via the
+# citadel inference server (CIS), the generic config-driven runtime introduced
+# by citadel-cli#1007 (docs/design-generic-inference-server.md). It is the
+# SECOND CIS-backed embedded TTS service after omnivoice: same shared image,
+# same CIS_* env contract, a new CIS_ADAPTER (the sano adapter ships in
+# aceteam-ai/citadel-inference-server), never a new citadel-cli model wrapper.
+#
+# LICENSING (citadel-cli#1027): sanoTTS is GPL-3.0. It runs ONLY as a separate
+# container invoked over HTTP (mere aggregation -- nothing is linked into the
+# Apache-2.0 citadel-cli binary), and the CIS adapter repo owns any vendoring
+# of the C runtime. Do not import sanoTTS code into this repository.
+#
+# It serves the SAME contract omnivoice.yml does (POST /v1/audio/speech,
+# GET /health, GET /info, X-TTS-* receipt headers), so
+# internal/jobs/synthesize_speech.go routes to it via the `backend: "sano"`
+# payload selector. The generic engine a node advertises for routing is still
+# `tts`; this embedded service is named for its implementation (sanotts), the
+# same key/tag split kokoro/omnivoice use.
+#
+# Host port: the container serves :8000 (CIS's own PORT, overridden from the
+# base runtime's 8080 default). citadel owns the host publish via
+# CITADEL_SANOTTS_HOST_PORT (services/ports.go, 8219, the next free slot after
+# granite-docling's 8218). The bare `${CITADEL_SANOTTS_HOST_PORT}` is
+# deliberate: citadel ALWAYS injects the var (services.HostPortEnv) at every
+# `docker compose up` site, and a `:?`/`:-` suffix would smear across the
+# host-port test parser's colon split (see kokoro.yml/omnivoice.yml). Do not
+# add a default/guard back.
+#
+# Loopback-only publish (127.0.0.1), deliberately, like kokoro/omnivoice: the
+# only consumer is the co-located citadel worker dispatching synthesis on this
+# same node, and the service has no auth of its own, so it must not be
+# reachable off-host.
+#
+# NO GPU reservation block (unlike kokoro/omnivoice/unlimited-ocr): sanoTTS is
+# a first-class CPU-only engine (its C99 runtime is MCU/WASM-portable, RTF
+# ~0.29 on commodity hardware), so it starts and synthesizes in real time on a
+# GPU-less daemon. CIS_DEVICE therefore defaults to `cpu`, not `cuda`.
+#
+# Weights are self-provisioning: CIS_MODEL is pinned below and the adapter
+# downloads it into the shared ~/citadel-cache/huggingface mount on first
+# start, exactly like omnivoice (see internal/jobs/model_cache_pull.go's
+# selfProvisioningEngines). NOTE: the CIS_MODEL default mirrors the upstream
+# project's org/repo spelling and must be confirmed against the real
+# checkpoint repo when the CIS sano adapter lands (the adapter issue owns it).
+#
+# Because the `tts` image tag floats, a bare `docker compose up -d` alone
+# cannot upgrade it once the tag is cached locally -- the same #718 lesson the
+# WhatsApp bridge codified. Any redeploy path for this service should
+# `docker compose pull sanotts` before `up`.
+services:
+  sanotts:
+    image: ghcr.io/aceteam-ai/citadel-inference-server:tts
+    container_name: citadel-sanotts
+    ports:
+      - "127.0.0.1:${CITADEL_SANOTTS_HOST_PORT}:8000"
+    environment:
+      - PORT=8000
+      - CIS_TASK=tts
+      - CIS_ADAPTER=sano
+      - CIS_MODEL=${SANOTTS_MODEL:-ampixa/sanoTTS}
+      - CIS_DEVICE=${SANOTTS_DEVICE:-cpu}
+      - CIS_DTYPE=${SANOTTS_DTYPE:-float32}
+      # Concurrent synthesis slots (advertised for fabric backpressure);
+      # requests beyond this queue rather than thrashing. Shared knob name
+      # with kokoro's/omnivoice's compose so all TTS backends read the same
+      # override.
+      - CIS_SLOTS=${TTS_SLOTS:-2}
+      # Max characters per synthesized item; over-cap requests get a 413.
+      - CIS_MAX_INPUT_CHARS=${SANOTTS_MAX_INPUT_CHARS:-5000}
+      # Optional HuggingFace token for a gated checkpoint; empty is fine for a
+      # public checkpoint.
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      # HuggingFace hub cache: the sanoTTS checkpoint lands here as
+      # models--<org>--<repo>, shared with every other HF-hub-layout engine
+      # (services/caches.go EngineCacheDirs["sanotts"]).
+      - ~/citadel-cache/huggingface:/root/.cache/huggingface
+      # Content-addressed audio cache (node-local), the sanotts counterpart to
+      # omnivoice's own ~/citadel-cache/omnivoice mount.
+      - ~/citadel-cache/sanotts:/data
+    restart: unless-stopped

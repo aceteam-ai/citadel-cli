@@ -638,6 +638,7 @@ type SystemMetrics struct {
 	Load15             *float64 `json:"load15,omitempty"`
 	NCPU               *int     `json:"ncpu,omitempty"`
 	PSICPUSomeAvg60    *float64 `json:"psi_cpu_some_avg60,omitempty"`
+	PSICPUSomeAvg10    *float64 `json:"psi_cpu_some_avg10,omitempty"`
 	PSIIOSomeAvg60     *float64 `json:"psi_io_some_avg60,omitempty"`
 	PSIIOFullAvg60     *float64 `json:"psi_io_full_avg60,omitempty"`
 	PSIMemorySomeAvg60 *float64 `json:"psi_mem_some_avg60,omitempty"`
@@ -648,6 +649,11 @@ type SystemMetrics struct {
 	SwapInKBps         *float64 `json:"swap_in_kbps,omitempty"`
 	SwapOutKBps        *float64 `json:"swap_out_kbps,omitempty"`
 	CPUIOWaitPercent   *float64 `json:"cpu_iowait_percent,omitempty"`
+	// CPUPercentInterval is the busy share of all CPUs averaged over the
+	// window since an earlier collection (normally the previous heartbeat),
+	// from /proc/stat counters. CPUPercent stays a short instantaneous sample
+	// for display. Absent on the first collection and on non-Linux hosts.
+	CPUPercentInterval *float64 `json:"cpu_percent_interval,omitempty"`
 	CPUPercent         float64  `json:"cpu_percent"`
 	MemoryUsedGB       float64  `json:"memory_used_gb"`
 	MemoryTotalGB      float64  `json:"memory_total_gb"`
