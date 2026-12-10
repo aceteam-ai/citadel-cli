@@ -12,9 +12,9 @@ func TestAvailableServicesFor_DarwinFiltersCUDAEngines(t *testing.T) {
 		inDarwin[s] = true
 	}
 
-	// ollama/llamacpp have darwin CPU/arm64 compose variants; the four utility
-	// services carry no GPU reservation.
-	mustInclude := []string{"ollama", "llamacpp", "transcribe", "kokoro", "tei", "extraction"}
+	// ollama/llamacpp have darwin CPU/arm64 compose variants; the utility
+	// services carry no GPU reservation, including CPU-only sanotts.
+	mustInclude := []string{"ollama", "llamacpp", "transcribe", "kokoro", "tei", "extraction", "sanotts"}
 	for _, s := range mustInclude {
 		if !inDarwin[s] {
 			t.Errorf("darwin available services missing %q; got %v", s, darwin)
