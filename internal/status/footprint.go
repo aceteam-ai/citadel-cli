@@ -843,7 +843,7 @@ func CollectProcessFootprints(ctx context.Context, pidsByName map[string][]int) 
 	if len(pidsByName) == 0 {
 		return map[string]ServiceFootprint{}
 	}
-	pidVRAM, gpuUtil, hasGPU := collectGPUFootprint(ctx)
+	pidVRAM, _, gpuUtil, hasGPU := collectGPUFootprint(ctx)
 	var procChildren map[int][]int
 	if hasGPU {
 		procChildren = readProcChildren()
