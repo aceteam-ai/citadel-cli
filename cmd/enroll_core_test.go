@@ -577,3 +577,80 @@ func TestEnrollDeviceRequiresConfigDir(t *testing.T) {
 		t.Fatalf("an enrollment without an explicit config dir must refuse up front: %v", err)
 	}
 }
+
+// citadel enroll runs enrollDevice with defaultEnrollDeps. Its link must retire
+// a prior CSR login's serving-name override only when the grant links.
+func TestEnrollDeviceRetiresStaleLoginServingName(t *testing.T) {
+	for _, mode := range []string{"linked", "refused-link"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newEnrollHarness(t, 1)
+			store := enrollmentIdentityFixture(t)
+			key, err := store.GetOrCreateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, chain := testLoginChain(t, key, 110)
+			if _, err := persistLoginIdentityBundle(store, &key.PublicKey, leaf, chain, "uid-abc"); err != nil {
+				t.Fatal(err)
+			}
+			nodeDir := nodeConfigDirFn()
+			configPath := filepath.Join(nodeDir, "config.yaml")
+			if err := os.WriteFile(configPath, []byte("hostname: display-name\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := saveLoginNodeUID("uid-abc"); err != nil {
+				t.Fatal(err)
+			}
+			oldName := workNodeName
+			workNodeName = "display-name"
+			t.Cleanup(func() { workNodeName = oldName })
+			if got := getWorkHostname(); got != "node-uid-abc" {
+				t.Fatalf("stale worker hostname before enrollment = %q", got)
+			}
+
+			var linker deviceLinker = &successfulLinker{}
+			if mode == "refused-link" {
+				linker = &scriptedDeviceLinker{linkErrors: []error{&nexus.DeviceLinkRefusedError{StatusCode: http.StatusGone}}, version: "1.520.0"}
+			}
+			oldURL, oldLinker := authServiceURL, enrollDeviceLinkerFn
+			authServiceURL = h.mock.URL()
+			enrollDeviceLinkerFn = func(string) deviceLinker { return linker }
+			setRegisteredNodeID("42")
+			t.Cleanup(func() {
+				authServiceURL, enrollDeviceLinkerFn = oldURL, oldLinker
+				setRegisteredNodeID("")
+			})
+
+			h.configDir = nodeDir
+			h.opts.ConfigDir = nodeDir
+			prod, err := defaultEnrollDeps(h.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.deps.link = prod.link
+
+			_, err = h.run(context.Background())
+			if mode == "refused-link" {
+				if enrollKind(t, err) != enrollLinkFailed {
+					t.Fatalf("refused link: %v", err)
+				}
+				if got := getWorkHostname(); got != "node-uid-abc" {
+					t.Fatalf("refused link retired the prior login identity: %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("enroll: %v", err)
+			}
+			if got := getWorkHostname(); got != "display-name" {
+				t.Fatalf("worker reconnects under %q after enrollment", got)
+			}
+			if _, present := h.config()["login_node_uid"]; present {
+				t.Fatal("enrollment left the stale login serving name in config")
+			}
+			if h.config()["device_api_token"] != enrollTestAPIToken {
+				t.Fatal("enrollment did not keep its saved credentials")
+			}
+		})
+	}
+}
