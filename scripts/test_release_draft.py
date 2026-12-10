@@ -555,14 +555,17 @@ class ReleaseDraftTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 self.fake = Fake(pathlib.Path(self.tmp.name))
                 stage_a(self.fake)
+                stage_w(self.fake)
                 self.fake.fault = fault
                 with self.assertRaises(release.Refused):
                     release.sign_draft(self.fake, TAG)
+                self.assertTrue(self.fake.has_command(['gh', 'run', 'download']))
                 self.assertFalse(self.fake.has_command(
                     ['go', 'run', './scripts/releasesign', 'sign']))
 
     def test_stage_b_refuses_wrong_local_team_before_release_key(self):
         stage_a(self.fake)
+        stage_w(self.fake)
         with mock.patch.object(release, 'pinned_apple_team_id', return_value='OTHERTEAM1'):
             with self.assertRaisesRegex(release.Refused, 'local pin'):
                 release.sign_draft(self.fake, TAG)
