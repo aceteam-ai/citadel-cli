@@ -15,11 +15,23 @@ single-use action.
 
 The design protects against a copied disk, a curious agent, a compromised
 platform record or message, replayed approval, and a redirect or focus change
-to the wrong site. It does not promise secrecy against a process running as
-the node's operating-system user, a compromised node or browser, or the
-intended website after a fill. A website can echo the value into arbitrary
-page content. Field masking alone cannot defeat a malicious page. The operator
-must choose which sites to trust with each entry.
+to the wrong site. "Curious agent" includes an agent that tries to reveal or
+copy a value after a fill by driving an ordinary, benign login page (a show
+password toggle, select and copy, paste into a visible field); the post-fill
+lock below covers that. It does not promise secrecy against a process running
+as the node's operating-system user, a compromised node or browser, or a
+malicious intended website after a fill. Such a website can echo the value
+into arbitrary page content. Field masking alone cannot defeat a malicious
+page. The operator must choose which sites to trust with each entry.
+
+The grant signer is a further trust assumption. If a platform-held key signs
+grants, a compromised signer can mint valid grants. In passphrase mode a local
+human unlock still stands between that signer and a fill. In OS secret-store
+mode it does not: a compromised signer can cause a fill on an allowed origin
+with no human involved. Either the grant also carries a signature from an
+enrolled human approval device that the node verifies, or OS secret-store mode
+accepts this risk explicitly and the setup screen says so. Review gate 2
+decides which.
 
 ## Local storage and unlock
 
@@ -29,9 +41,13 @@ must choose which sites to trust with each entry.
   writers with a local lock; publish with an atomic replacement and durable
   file and directory sync. Backups and old generations remain encrypted.
 - Keep only the entry identifier, human-readable label, exact allowed HTTPS
-  origins, and creation/last-use times in cleartext. Even this metadata reveals
-  browsing interests, so never copy it to a server except the minimum label
-  and origin on an approval card. Encrypt username, password, optional TOTP
+  origins, and creation/last-use times in cleartext. Labels are unique per
+  node (compared case-insensitively after Unicode normalization); a duplicate
+  label is refused at creation. Even this metadata reveals browsing interests,
+  so only two bounded copies ever leave the node: the label, short entry
+  identifier, and origin on an approval card, and the agent label listing
+  described under management. Both cross the platform and can land in agent
+  transcripts; nothing else does. Encrypt username, password, optional TOTP
   seed, and per-entry policy together with authenticated encryption. Bind the
   ciphertext to the vault version, entry identifier, and allowed origins as
   authenticated data. A change of origins or policy requires a fresh human
@@ -59,8 +75,11 @@ must choose which sites to trust with each entry.
 Management starts with a local, human-only prompt. A future browser form may
 encrypt client-side to a node-bound public key, but its key authenticity and
 human-only access need a separate reviewed contract. Neither path is an agent
-tool. Agents may list labels and origins only after normal session
-authorization; management and export remain unavailable to them. A deployment
+tool. After normal session authorization an agent may list entries, but the
+listing returns only the label and short identifier of entries whose allowed
+origins include the live session's current origin. It never returns the full
+origin list, times, or entries for other sites. Management and export remain
+unavailable to agents. A deployment
 that grants an agent unrestricted shell access as the vault-owning OS user
 cannot enforce this separation; it needs a separate OS principal or a stronger
 human-presence boundary before vault management is enabled.
@@ -72,12 +91,19 @@ human-presence boundary before vault management is enabled.
    HTTPS origin. Reject opaque origins, non-HTTPS schemes, cross-origin frames,
    and redirects. Wildcard domains and registrable-domain matching are not
    implicit. The request contains only the entry label and origin, requester,
-   reason, and a random nonce. The approval card shows those facts and the
-   one-fill scope.
+   reason, and a random nonce. The approval card shows those facts, a short
+   entry identifier next to the label, and the one-fill scope, so a human
+   never approves an ambiguous label.
 2. An approval service returns a short-lived signed grant bound to the node,
    requester, live co-browse session, entry identifier, exact origin, nonce,
-   approval decision, and expiry. The node verifies the signature against a
-   pinned platform trust root and checks all bindings locally. A bare approval
+   approval decision, issue time, and expiry. The node verifies the signature
+   against a pinned platform trust root and checks all bindings locally. Grant
+   lifetime is short and capped (minutes, not hours). The node checks time
+   against its own clock with a fixed skew allowance of at most 30 seconds:
+   it refuses a grant whose issue time is further in the future than that,
+   whose expiry has passed, or whose lifetime exceeds the cap. Skew cannot
+   extend use, because single use comes from the consumption ledger, not the
+   clock. A bare approval
    status, ordinary domain grant, mobile push receipt, or unsigned response is
    insufficient. Denial, timeout, revocation, restart, or an unknown outcome
    leaves the entry locked. The platform contract and trust-root lifecycle
@@ -101,8 +127,47 @@ human-presence boundary before vault management is enabled.
 5. The node records a fixed-shape audit event with decision, entry identifier,
    origin, requester, and outcome; it never records the secret, TOTP code,
    grant, raw browser error, page text, or selector. The agent receives only a
-   bounded status such as filled, refused, denied, expired, or uncertain.
-   Uncertain means a fill might have happened and must not be retried blindly.
+   bounded status such as filled, refused, denied, expired, cleared, or
+   uncertain. Uncertain means a fill might have happened and must not be
+   retried blindly.
+
+## After a fill: agent lock and value clearing
+
+A filled value sits in a live page that the agent can still drive. On an
+ordinary login page the agent could click a show password toggle (the control
+becomes `type=text`, which a type-keyed mask and extract guard no longer
+recognize), or focus the field, select all, copy, and paste into a visible
+control before taking a screenshot or extract. The node therefore holds a
+post-fill lock on the session, keyed to the filled element's identity rather
+than to `type=password`:
+
+- The lock starts at the fill and ends only when the owning form has been
+  submitted and the frame has navigated to a new document, or when a short
+  bound (for example 60 seconds) expires, whichever comes first.
+- While the lock is held the node refuses agent key, type, clipboard (copy,
+  cut, paste), select, and focus actions anywhere in the session. It refuses
+  agent clicks except on the submit control of the filled form, identified in
+  the same renderer-scoped operation as the fill, or a dedicated vault submit
+  action that submits the owning form. A refusal is a bounded status; it never
+  echoes the target. This is deliberately wider than "the filled control or
+  anything that can change its type or visibility", because the node cannot
+  reliably tell which page controls do that.
+- The renderer-scoped fill operation watches the filled element. If its type
+  changes from password, it is detached or moved to another form, or its frame
+  changes origin without a submit, the node clears the value, reports
+  `cleared`, and requires a fresh grant. If the bound expires without submit,
+  the node clears the value if still present, reports `cleared`, and releases
+  the lock. A single-page login that submits without navigating is handled the
+  same way at the bound.
+- Agent navigation during the lock clears the value first. The vault session
+  disables the back-forward cache (or evicts the filled document), so history
+  navigation after submit or clearing cannot restore a filled value.
+- Extract refuses the filled element's value by identity for the life of the
+  document, whatever its current type. Capture stays paused for the whole lock
+  and for as long as the filled control is unmasked, and resumes only as
+  described under browser capture.
+- A human may take over through handoff during the lock; the lock still
+  applies to agent actions.
 
 A scheduled-use policy is a later, explicit administrator choice for an exact
 origin and bounded daily count, with local revocation and durable quota
@@ -119,10 +184,15 @@ and #2060). During a credential fill, pause screenshots, recordings, and
 stream publication before decryption. For the first implementation, refuse
 vault fill when visible subframes or embedded content cannot be verified
 masked. Resume only from a new, verified capture with the credential field
-masked; on doubt, keep the stream unavailable and require human handoff. This
+masked, after the post-fill lock has ended; on doubt, keep the stream
+unavailable and require human handoff. This
 still cannot prevent the intended website from deliberately drawing the
 secret elsewhere. The implementation must make this limitation visible to
 the operator and test the supported benign-page boundary.
+
+The co-browse browser profile disables the browser's own password manager,
+save-password prompt, and form autofill, so a fill is never offered for or
+written to browser storage outside the vault.
 
 Existing `jobprivacy` redaction covers typed co-browse actions, not a new
 vault command automatically. A vault implementation needs an explicit
@@ -139,13 +209,24 @@ typed-text jobs.
    same-user-process limitation with the `nodevault` and saved-login owners.
 2. Ratify the signed approval-grant schema, trust root, revocation behavior,
    replay ledger, and mobile card wording with the platform and mobile owners.
-3. Prove an origin- and element-bound browser operation and a fail-closed
-   capture pause with fake browser tests and a synthetic HTTPS test site.
+3. Prove an origin- and element-bound browser operation, the post-fill lock
+   and value clearing, and a fail-closed capture pause with fake browser
+   tests and a synthetic HTTPS test site.
 4. Add adversarial tests for copied files, wrong passphrase, tampering,
-   concurrent/replayed grants, crash after consumption, redirect and focus
-   races, cross-origin frames, and sentinel absence across all retained
-   records. Native acceptance on a test node follows code review; no live
-   credential or site is required for the design review.
+   concurrent/replayed grants, grant issue time and expiry at the skew bound,
+   duplicate labels, crash after consumption, redirect and focus races,
+   cross-origin frames, and sentinel absence across all retained records.
+   Post-fill lock tests on a benign synthetic login page: a show password
+   toggle (click refused, and a page-side type change clears the value);
+   select all, copy, and paste into a visible text or contenteditable control
+   (all refused, sentinel absent from extract and capture); type mutation by
+   page script (value cleared, capture still paused, `cleared` reported);
+   detaching the field (value cleared); no submit within the bound (value
+   cleared, lock released); history back after submit (no restored value);
+   extract of the filled element after a type change (refused); and no
+   browser save-password prompt or stored credential after a fill. Native
+   acceptance on a test node follows code review; no live credential or site
+   is required for the design review.
 
 Until these contracts are approved, login by human handoff remains the
 supported path.
