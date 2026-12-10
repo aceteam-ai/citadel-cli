@@ -196,6 +196,11 @@ var KnownComposeHashes = map[string]map[string]bool{
 	"omnivoice": {
 		"5a58ceded5200f2dd1d67a199b407edddd3bfe1bd91dd2700cbbed55ee2abe39": true,
 	},
+	// citadel-cli#1027: the sanotts (sanoTTS edge TTS) engine, second consumer
+	// of the CIS tts image. First template shipped by this binary.
+	"sanotts": {
+		"c8c72f0407830e4764f65605dd445ed636c6c3e8ff0cf4f4b8c140092b2024c6": true,
+	},
 	// citadel-cli#2298: the granite-docling document_parse engine.
 	"granite-docling": {
 		"257fc6b57c5e8fb8c60698054c6d1457f3d0742d4c5a0661d7bd81c727e10006": true,

@@ -11,7 +11,9 @@ import (
 // allow Files or Shell when a task needs it. They are served by the setup page
 // and the local viewer, behind the same guard, cookie and bearer as every other
 // state change, and need a JSON confirmation; turning Shell on needs a second,
-// separate confirmation field. No MCP tool and no remote job reaches them.
+// separate confirmation field. The passcode route is open only when a page
+// supplies SetPasscode (the setup page does; the viewer clears it). No MCP tool
+// and no remote job reaches either kind of route.
 
 // Node permission surfaces the page may change.
 const (
@@ -44,13 +46,19 @@ type NodePermissionState struct {
 	Message string `json:"message,omitempty"`
 }
 
-// NodePermissionHooks reads and changes this PC's node permissions. Both are
-// required; nil hooks leave the routes answering 404.
+// NodePermissionHooks reads and changes this PC's node permissions. Get and
+// Set are required; nil hooks leave the routes answering 404. SetPasscode is
+// optional.
 type NodePermissionHooks struct {
 	Get func() (NodePermissionState, error)
 	// Set changes one surface. Its error is shown as is, so it must be fixed
 	// copy.
 	Set func(surface string, enabled bool) (NodePermissionState, error)
+	// SetPasscode sets the node passcode an enabled Shell surface requires. It
+	// is nil for pages that do not offer this; the route then answers 404. The
+	// value must never be logged, echoed or persisted outside the existing
+	// passcode/vault code paths, and the error is fixed copy.
+	SetPasscode func(pin string) (NodePermissionState, error)
 }
 
 func (h *NodePermissionHooks) available() bool {
@@ -60,6 +68,7 @@ func (h *NodePermissionHooks) available() bool {
 func (s *Server) nodePermissionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/node-permissions", s.withCookie(s.withCSRF(s.handleNodePermissions)))
 	mux.HandleFunc("POST /api/node-permissions", s.withCookie(s.withCSRF(s.handleNodePermissionSet)))
+	mux.HandleFunc("POST /api/node-passcode", s.withCookie(s.withCSRF(s.handleNodePasscodeSet)))
 }
 
 func (s *Server) handleNodePermissions(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +119,41 @@ func (s *Server) handleNodePermissionSet(w http.ResponseWriter, r *http.Request)
 	s.setupMu.Lock()
 	defer s.setupMu.Unlock()
 	st, err := h.Set(body.Surface, *body.Enabled)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "permissions": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+// handleNodePasscodeSet sets the node passcode from the setup page. The body
+// must carry "confirm": true; the value reaches only the passcode hook, and the
+// reply is the permission state, never the value.
+func (s *Server) handleNodePasscodeSet(w http.ResponseWriter, r *http.Request) {
+	h := s.cfg.NodePermissions
+	if h == nil || h.SetPasscode == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "the node passcode cannot be set here"})
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "expected JSON"})
+		return
+	}
+	var body struct {
+		Confirm  bool   `json:"confirm"`
+		Passcode string `json:"passcode"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || !body.Confirm {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the click must confirm the passcode change"})
+		return
+	}
+	if strings.TrimSpace(body.Passcode) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enter a passcode"})
+		return
+	}
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	st, err := h.SetPasscode(body.Passcode)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "permissions": st})
 		return
