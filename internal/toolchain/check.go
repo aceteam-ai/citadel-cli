@@ -256,15 +256,19 @@ func runVersionProbe(ctx context.Context, timeout time.Duration, probePath, exec
 
 const maxProbeOutput = 8 * 1024
 
-type boundedProbeOutput struct{ bytes.Buffer }
+// Keep Buffer as a named field: embedding it promotes ReadFrom, which io.Copy
+// would call directly and bypass the Write limit.
+type boundedProbeOutput struct{ buf bytes.Buffer }
+
+func (b *boundedProbeOutput) String() string { return b.buf.String() }
 
 func (b *boundedProbeOutput) Write(p []byte) (int, error) {
 	n := len(p)
-	if room := maxProbeOutput - b.Len(); room > 0 {
+	if room := maxProbeOutput - b.buf.Len(); room > 0 {
 		if room < len(p) {
 			p = p[:room]
 		}
-		_, _ = b.Buffer.Write(p)
+		_, _ = b.buf.Write(p)
 	}
 	return n, nil
 }
