@@ -149,6 +149,10 @@ func TestHarnessProcessFixtureTransport(t *testing.T) {
 				t.Fatal(err)
 			}
 			reducer := offlineTurn(t)
+			completion, err := NewTurnCompletion(TurnEnvelope{SessionName: "synthetic", Incarnation: "generation-1", NativeID: "thread-1", TurnID: "turn-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
 			writer := NewFrameWriter(stdin)
 			var output bytes.Buffer
 			var events []Event
@@ -203,6 +207,9 @@ func TestHarnessProcessFixtureTransport(t *testing.T) {
 						return err
 					}
 					for _, event := range projection.Events {
+						if err = completion.Forward(event); err != nil {
+							return err
+						}
 						if err = queue.Push(ctx, event); err != nil {
 							return err
 						}
@@ -222,6 +229,20 @@ func TestHarnessProcessFixtureTransport(t *testing.T) {
 				}
 			}
 			streamErr := <-streamsDone
+			if scenario != "cancel" {
+				// Every submitted turn closes exactly once: the native completion
+				// passes through above, or the stream ended mid-turn and the driver
+				// owes one completion with outcome unknown.
+				owed, finishErr := completion.Finish(projectionTime)
+				if finishErr != nil {
+					t.Fatal(finishErr)
+				}
+				if owed.Type != "" {
+					if err = queue.Push(ctx, owed); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			queue.Close()
 			consumerErr := <-consumerDone
 			if len(pages) != 2 {
@@ -260,8 +281,21 @@ func TestHarnessProcessFixtureTransport(t *testing.T) {
 					t.Fatal("large-frame branch did not exercise a 5 MiB line")
 				}
 			} else {
-				if len(events) != 1 || events[0].Type != "tool.activity" {
-					t.Fatal("early termination invented completion or lost observed tool failure")
+				if scenario == "cancel" {
+					if len(events) != 1 || events[0].Type != "tool.activity" {
+						t.Fatal("cancellation invented or lost events")
+					}
+				} else {
+					if len(events) != 2 || events[0].Type != "tool.activity" || events[1].Type != "turn.completed" {
+						t.Fatalf("mid-turn end did not close the turn exactly once: %+v", events)
+					}
+					var completed Completed
+					if err = json.Unmarshal(events[1].Data, &completed); err != nil {
+						t.Fatal(err)
+					}
+					if events[1].Source != "driver" || events[1].Fidelity != "derived" || completed.Outcome != "unknown" || completed.ToolErrors != 1 {
+						t.Fatalf("mid-turn completion claimed an outcome: %+v %+v", events[1], completed)
+					}
 				}
 			}
 			if bytes.Contains(output.Bytes(), []byte("stderr-only-marker")) || bytes.Contains(output.Bytes(), []byte("large-unprojected-marker")) {
