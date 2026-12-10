@@ -8,16 +8,15 @@ import (
 )
 
 // This file is the opener gate (slice C4 of aceteam-ai/citadel-cli#1757). A bot
-// profile is unattended (see botprofile.go), so opening one is authorized by
-// the purpose of the job, not by a human typing a passphrase. Only two
-// purposes open a profile today:
+// profile is unattended (see botprofile.go). This gate checks the purpose and
+// supplied evidence before opening one. A production caller for MEETING_JOIN
+// and a human sign-in entry point still need to be wired. The gate recognizes:
 //
 //   - MEETING_JOIN, whose payload must name the identity the profile belongs to;
-//   - a bot_sign_in session, created once for a human owner/admin, which refuses
-//     every agent action and expires after a short, capped lifetime. Only code
-//     in this package can mint one (newSignInSession is unexported), so the
-//     human sign-in entry point, when it lands, must live here and be its only
-//     caller.
+//   - a bot_sign_in session, which refuses agent actions and expires after a
+//     short, capped lifetime. Only code in this package can mint one
+//     (newSignInSession is unexported); the future human sign-in entry point
+//     must verify owner/admin evidence before minting it.
 //
 // bot_probe is reserved but refused: it opens nothing until the probe
 // (aceteam-ai/citadel-cli#1763) supplies evidence bound to the identity.
@@ -69,7 +68,7 @@ var (
 	// the identity's profile: a generic co-browse start, a MEETING_JOIN that
 	// names another identity (or none), an expired or absent bot_sign_in session,
 	// an agent action on one, or an unknown purpose. It names no path or key.
-	ErrBotProfileRestricted = errors.New("botprofile: bot_profile_restricted: bot profiles open only for a MEETING_JOIN naming the identity, a live human bot_sign_in session, or bot_probe")
+	ErrBotProfileRestricted = errors.New("botprofile: bot_profile_restricted: bot profiles require an authorized MEETING_JOIN or human bot_sign_in session")
 	// ErrSignInLifetime is returned when a requested bot_sign_in lifetime is
 	// negative or above MaxSignInLifetime.
 	ErrSignInLifetime = errors.New("botprofile: bot_sign_in lifetime is above the cap")
@@ -264,12 +263,11 @@ func RestrictGenericCobrowse(profile string) error {
 	if IsProfileName(profile) {
 		return ErrBotProfileRestricted
 	}
-	// A name is not a path; only inspect path-shaped input so an ordinary
-	// profile name cannot be mistaken for a store path.
-	if filepath.IsAbs(profile) || strings.ContainsRune(profile, filepath.Separator) {
-		if DenyPath(profile) != nil {
-			return ErrBotProfileRestricted
-		}
+	// A relative name can still resolve to the store from the current working
+	// directory, including a case variant on a case-insensitive filesystem.
+	abs, err := filepath.Abs(profile)
+	if err != nil || DenyPath(abs) != nil {
+		return ErrBotProfileRestricted
 	}
 	return nil
 }

@@ -125,7 +125,7 @@ func ParseChromiumMajor(version string) (int, error) {
 
 // OpenFor is the only exported way to open a bot profile. It runs Authorize on
 // the request first, so a caller whose purpose is not a MEETING_JOIN naming the
-// identity, a live human bot_sign_in session, or bot_probe is refused with
+// identity or a live bot_sign_in session is refused with
 // ErrBotProfileRestricted before any node share, store dir or blob is created.
 //
 // The rest is openStore: load or create the node share under

@@ -312,3 +312,20 @@ func TestRestrictGenericCobrowse(t *testing.T) {
 		}
 	}
 }
+
+func TestRestrictGenericCobrowseRelativeStoreName(t *testing.T) {
+	cfg := t.TempDir()
+	old := ConfigDirs
+	ConfigDirs = func() []string { return []string{cfg} }
+	t.Cleanup(func() { ConfigDirs = old })
+	t.Chdir(cfg)
+
+	for _, name := range []string{DirName, strings.ToUpper(DirName)} {
+		if err := RestrictGenericCobrowse(name); !errors.Is(err, ErrBotProfileRestricted) {
+			t.Fatalf("relative store name %q: want ErrBotProfileRestricted, got %v", name, err)
+		}
+	}
+	if err := RestrictGenericCobrowse("ordinary-profile"); err != nil {
+		t.Fatalf("ordinary relative profile refused: %v", err)
+	}
+}
