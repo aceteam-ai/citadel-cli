@@ -9,7 +9,7 @@ import (
 )
 
 func TestCapacityHeartbeatTransports(t *testing.T) {
-	const fixture = `{"load1":0,"load5":35,"load15":12.5,"ncpu":8,"psi_cpu_some_avg60":0,"psi_io_some_avg60":2,"psi_io_full_avg60":1,"psi_mem_some_avg60":3}`
+	const fixture = `{"load1":0,"load5":35,"load15":12.5,"ncpu":8,"psi_cpu_some_avg60":0,"psi_cpu_some_avg10":4.5,"psi_io_some_avg60":2,"psi_io_full_avg60":1,"psi_mem_some_avg60":3,"cpu_percent_interval":37.5}`
 	var expected map[string]float64
 	if err := json.Unmarshal([]byte(fixture), &expected); err != nil {
 		t.Fatal(err)
