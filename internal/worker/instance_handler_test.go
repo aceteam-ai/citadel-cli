@@ -25,13 +25,13 @@ func (f *fakeInstanceProvider) Provision(ctx context.Context, req proxmox.Provis
 	return &proxmox.ProvisionResult{VMID: 105, PVENode: "pve1", Name: "test", Cores: 2, MemoryMB: 4096, DiskGB: 40, Pool: "aceteam-org-x"}, nil
 }
 
-func (f *fakeInstanceProvider) Start(ctx context.Context, ref proxmox.InstanceRef) error {
-	f.calls = append(f.calls, fmt.Sprintf("start:%d", ref.VMID))
+func (f *fakeInstanceProvider) Start(ctx context.Context, ref proxmox.InstanceRef, instanceID string) error {
+	f.calls = append(f.calls, fmt.Sprintf("start:%d:%s", ref.VMID, instanceID))
 	return f.failWith
 }
 
-func (f *fakeInstanceProvider) Stop(ctx context.Context, ref proxmox.InstanceRef) error {
-	f.calls = append(f.calls, fmt.Sprintf("stop:%d", ref.VMID))
+func (f *fakeInstanceProvider) Stop(ctx context.Context, ref proxmox.InstanceRef, instanceID string) error {
+	f.calls = append(f.calls, fmt.Sprintf("stop:%d:%s", ref.VMID, instanceID))
 	return f.failWith
 }
 
@@ -65,6 +65,7 @@ func newTestInstanceHandler(fake *fakeInstanceProvider, providerErr error) *Inst
 			}
 			return fake, nil
 		},
+		NodeID: "1008",
 	})
 }
 
@@ -191,8 +192,8 @@ func TestInstanceHandlerLifecycleOps(t *testing.T) {
 		jobType string
 		want    string
 	}{
-		{JobTypeInstanceStart, "start:105"},
-		{JobTypeInstanceStop, "stop:105"},
+		{JobTypeInstanceStart, "start:105:i-1"},
+		{JobTypeInstanceStop, "stop:105:i-1"},
 		{JobTypeInstanceDestroy, "destroy:105:i-1"},
 		{JobTypeInstanceStatus, "status:105"},
 	}
@@ -201,7 +202,7 @@ func TestInstanceHandlerLifecycleOps(t *testing.T) {
 			fake := &fakeInstanceProvider{}
 			h := newTestInstanceHandler(fake, nil)
 			res, err := h.Execute(context.Background(), instanceJob(tc.jobType, perNodeQueue, map[string]any{
-				"instance_id": "i-1", "vmid": 105, "pve_node": "pve1",
+				"instance_id": "i-1", "vmid": 105, "pve_node": "pve1", "node_id": "1008",
 			}), &NoOpStreamWriter{})
 			if err != nil {
 				t.Fatalf("Execute: %v", err)
@@ -230,7 +231,7 @@ func TestInstanceHandlerLifecycleFailureRetries(t *testing.T) {
 	fake := &fakeInstanceProvider{failWith: errors.New("connection refused")}
 	h := newTestInstanceHandler(fake, nil)
 	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceStop, perNodeQueue, map[string]any{
-		"instance_id": "i-1", "vmid": 105,
+		"instance_id": "i-1", "vmid": 105, "node_id": "1008",
 	}), &NoOpStreamWriter{})
 	if res.Status != JobStatusRetry {
 		t.Fatalf("expected retry on transient lifecycle failure, got %s", res.Status)
@@ -262,5 +263,103 @@ func TestInstanceHandlerStatusPayloadUsesNumericVMID(t *testing.T) {
 	}
 	if fake.calls[0] != "status:105" {
 		t.Errorf("vmid not decoded from float64: %v", fake.calls)
+	}
+}
+
+func TestInstanceHandlerQueuePolicyPerJobType(t *testing.T) {
+	// Instances are a hypervisor capability, but destructive lifecycle jobs are
+	// node-targeted only. Pin every INSTANCE_* job type's accepted queues.
+	type want struct {
+		hypervisor bool
+		perNode    bool
+	}
+	policy := map[string]want{
+		JobTypeInstanceProvision: {hypervisor: true, perNode: true},
+		JobTypeInstanceStart:     {hypervisor: true, perNode: true},
+		JobTypeInstanceStatus:    {hypervisor: true, perNode: true},
+		// Destructive: per-node stream only.
+		JobTypeInstanceStop:    {hypervisor: false, perNode: true},
+		JobTypeInstanceDestroy: {hypervisor: false, perNode: true},
+	}
+	base := func(jobType string) map[string]any {
+		p := map[string]any{"instance_id": "i-1", "vmid": 105, "node_id": "1008"}
+		if jobType == JobTypeInstanceProvision {
+			p["instance_type"] = "small"
+			p["org_id"] = "o"
+			p["authkey"] = "k"
+		}
+		return p
+	}
+	for jobType, want := range policy {
+		for _, q := range []struct {
+			name     string
+			queue    string
+			accepted bool
+		}{
+			{"hypervisor", hypervisorQueue, want.hypervisor},
+			{"per-node", perNodeQueue, want.perNode},
+			{"org-pool", orgPoolQueue, false},
+		} {
+			t.Run(jobType+"/"+q.name, func(t *testing.T) {
+				fake := &fakeInstanceProvider{}
+				h := newTestInstanceHandler(fake, nil)
+				res, err := h.Execute(context.Background(), instanceJob(jobType, q.queue, base(jobType)), &NoOpStreamWriter{})
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if q.accepted {
+					if res.Status != JobStatusSuccess {
+						t.Fatalf("queue %s should be accepted, got %s: %v", q.name, res.Status, res.Error)
+					}
+					return
+				}
+				if res.Status != JobStatusFailure {
+					t.Fatalf("queue %s should be refused, got %s", q.name, res.Status)
+				}
+				if len(fake.calls) != 0 {
+					t.Errorf("provider must not be invoked for refused queue: %v", fake.calls)
+				}
+			})
+		}
+	}
+}
+
+func TestInstanceHandlerDestructiveJobsRequireMatchingPayloadNodeID(t *testing.T) {
+	cases := []struct {
+		name    string
+		queue   string
+		nodeID  string
+		handler string
+	}{
+		{"wrong node", perNodeQueue, "1009", "1008"},
+		{"missing payload node", perNodeQueue, "", "1008"},
+		{"hypervisor queue", hypervisorQueue, "1008", "1008"},
+		{"peer node stream", "jobs:v1:shell:org_test:node:2002", "1008", "1008"},
+		{"handler without node id", perNodeQueue, "1008", ""},
+	}
+	for _, tc := range cases {
+		for _, jobType := range []string{JobTypeInstanceStop, JobTypeInstanceDestroy} {
+			t.Run(jobType+"/"+tc.name, func(t *testing.T) {
+				fake := &fakeInstanceProvider{}
+				h := NewInstanceHandler(InstanceHandlerConfig{
+					Provider: func() (InstanceProvider, error) { return fake, nil },
+					NodeID:   tc.handler,
+				})
+				payload := map[string]any{"instance_id": "i-1", "vmid": 105}
+				if tc.nodeID != "" {
+					payload["node_id"] = tc.nodeID
+				}
+				res, err := h.Execute(context.Background(), instanceJob(jobType, tc.queue, payload), &NoOpStreamWriter{})
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if res.Status != JobStatusFailure {
+					t.Fatalf("expected refusal, got %s", res.Status)
+				}
+				if len(fake.calls) != 0 {
+					t.Errorf("provider must not be invoked: %v", fake.calls)
+				}
+			})
+		}
 	}
 }
