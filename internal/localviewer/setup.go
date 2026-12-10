@@ -2,6 +2,10 @@ package localviewer
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,8 +16,32 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"rsc.io/qr"
 )
+
+const (
+	setupNonceHeader = "X-Citadel-Setup-Nonce"
+	setupProofHeader = "X-Citadel-Setup-Proof"
+)
+
+// validSetupNonce accepts a fresh hex nonce from 16 to 64 characters. The
+// probe proof is bound to it, so a replayed response cannot verify.
+func validSetupNonce(n string) bool {
+	if len(n) < 16 || len(n) > 64 || len(n)%2 != 0 {
+		return false
+	}
+	_, err := hex.DecodeString(n)
+	return err == nil
+}
+
+// setupProof is the app-hosted server's proof that it holds the private setup
+// token, bound to one probe's nonce. The token itself never leaves the process.
+func setupProof(token, nonce string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	_, _ = mac.Write([]byte(nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
 
 // SetupDirName is the private subdir used by the setup server, kept apart from
 // PrivateDirName so a setup process never overwrites the running co-browse
@@ -21,7 +49,8 @@ import (
 const SetupDirName = "local-setup"
 
 // AppHostedSetupActive verifies that the setup token file belongs to a live
-// app-hosted server. A stale file or a different local service is not a handoff.
+// app-hosted server. It fails closed on a stale file, a reused PID with a
+// different start time, a different local service and a wrong probe proof.
 func AppHostedSetupActive(ctx context.Context, stateDir string, client *http.Client) bool {
 	data, err := os.ReadFile(filepath.Join(stateDir, SetupDirName, TokenFile))
 	if err != nil {
@@ -31,20 +60,34 @@ func AppHostedSetupActive(ctx context.Context, stateDir string, client *http.Cli
 	if json.Unmarshal(data, &info) != nil || !info.AppHosted || info.Port < 1 || info.Port > 65535 || info.Token == "" {
 		return false
 	}
+	if info.PID <= 0 || !platform.ProcessOwnerVerified(info.PID, info.Start) {
+		return false
+	}
+	nonce := randHex(16)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(info.Port)+"/api/app-hosted", nil)
 	if err != nil {
 		return false
 	}
-	req.Header.Set("Authorization", "Bearer "+info.Token)
+	req.Header.Set(setupNonceHeader, nonce)
 	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+		client = &http.Client{
+			Timeout:   2 * time.Second,
+			Transport: &http.Transport{Proxy: nil},
+			// A redirect could lead the proof check to another local port.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusNoContent
+	if resp.StatusCode != http.StatusNoContent {
+		return false
+	}
+	got := resp.Header.Get(setupProofHeader)
+	want := setupProof(info.Token, nonce)
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
 // SetupCheck is one doctor result shown on the setup page. Status is "ok",

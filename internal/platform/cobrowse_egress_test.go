@@ -298,7 +298,8 @@ func TestEgressGuardClosedWithSession(t *testing.T) {
 func TestEgressSessionRunsOnHost(t *testing.T) {
 	e := newEgressEnv(t)
 	prevRunner, prevDet := activeBrowserRunner, detachedWorker.Load()
-	activeBrowserRunner = choosingRunner{}
+	consulted := 0
+	activeBrowserRunner = choosingRunner{consulted: &consulted}
 	detachedWorker.Store(true)
 	t.Cleanup(func() { activeBrowserRunner = prevRunner; detachedWorker.Store(prevDet) })
 
@@ -312,6 +313,10 @@ func TestEgressSessionRunsOnHost(t *testing.T) {
 	if lo := e.last(); !lo.UseContainer || !lo.Detach {
 		t.Fatalf("control: without public-only this manager uses the container and detaches: %+v", lo)
 	}
+	if consulted == 0 {
+		t.Fatal("the container chooser must be consulted for an unguarded session")
+	}
+	consulted = 0
 	on = true
 	if _, err := m.StartSession(""); err != nil {
 		t.Fatal(err)
@@ -319,11 +324,16 @@ func TestEgressSessionRunsOnHost(t *testing.T) {
 	if lo := e.last(); lo.UseContainer || lo.Detach || lo.ProxyServer == "" {
 		t.Fatalf("public-only session must run directly on the host behind the guard: %+v", lo)
 	}
+	// A public-only start must not consult the chooser at all: consulting it
+	// first can pull an image the guarded session will never use (#1894).
+	if consulted != 0 {
+		t.Fatalf("public-only start consulted the container chooser %d times", consulted)
+	}
 }
 
 // choosingRunner is a host runner that would pick the container for every
-// node-wide launch.
-type choosingRunner struct{}
+// node-wide launch. consulted, when set, counts the chooser calls.
+type choosingRunner struct{ consulted *int }
 
 func (choosingRunner) Name() string                   { return "choosing" }
 func (choosingRunner) Discover() (BrowserInfo, error) { return BrowserInfo{Path: "x"}, nil }
@@ -332,7 +342,12 @@ func (choosingRunner) SweepOrphans(string)            {}
 func (choosingRunner) Launch(string, string, LaunchOptions) (*cobrowseProc, error) {
 	return nil, errors.New("not used")
 }
-func (choosingRunner) useContainer(nodeWide bool) bool { return nodeWide }
+func (c choosingRunner) useContainer(nodeWide bool) bool {
+	if c.consulted != nil {
+		*c.consulted++
+	}
+	return nodeWide
+}
 
 // TestEgressSessionIsNeverAdopted: the record is marked, a restart does not
 // re-adopt it, and a self-restart stops it even where adoption is supported.
