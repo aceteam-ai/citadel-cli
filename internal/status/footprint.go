@@ -62,6 +62,10 @@ type ServiceFootprint struct {
 	// would look flat forever and false-idle a busy container). Not serialized;
 	// it is an internal collection detail.
 	HasNet bool `json:"-"`
+	// VRAMMBByGPU splits VRAMBytes by GPU index, in MiB, so GPU admission can
+	// judge each card on its own. Nil when nvidia-smi did not report which GPU
+	// each process uses (older drivers) or the service holds no VRAM.
+	VRAMMBByGPU map[int]int `json:"vram_mb_by_gpu,omitempty"`
 }
 
 // heavyRAMBytes is the RSS threshold above which an idle managed service is
@@ -117,7 +121,7 @@ func CollectFootprints(ctx context.Context, containerNames []string) map[string]
 	stats := collectContainerStats(ctx, engineBin)
 
 	// One nvidia-smi compute-apps read (pid -> vram) + one gpu-util read.
-	pidVRAM, gpuUtil, hasGPU := collectGPUFootprint(ctx)
+	pidVRAM, pidGPU, gpuUtil, hasGPU := collectGPUFootprint(ctx)
 
 	// Build the /proc parent->children map once (not per container): pidSubtree
 	// would otherwise re-walk all of /proc for every GPU container, which adds
@@ -139,7 +143,9 @@ func CollectFootprints(ctx context.Context, containerNames []string) map[string]
 		if hasGPU {
 			fp.GPUUtilPercent = gpuUtil
 			if pid, ok := containerMainPID(ctx, engineBin, name); ok {
-				fp.VRAMBytes = attributeVRAM(pidVRAM, pidSubtree(pid, procChildren))
+				subtree := pidSubtree(pid, procChildren)
+				fp.VRAMBytes = attributeVRAM(pidVRAM, subtree)
+				fp.VRAMMBByGPU = attributeVRAMByGPU(pidGPU, subtree)
 			}
 		}
 		out[name] = fp
@@ -321,26 +327,101 @@ func parseMemBytes(s string) uint64 {
 }
 
 // collectGPUFootprint runs one nvidia-smi compute-apps query (pid -> vram
-// bytes) and one gpu-utilization query. It returns hasGPU=false when nvidia-smi
-// is absent or errors, so callers render "n/a" rather than a misleading zero.
-func collectGPUFootprint(ctx context.Context) (pidVRAM map[int]uint64, gpuUtil float64, hasGPU bool) {
+// bytes, plus the per-GPU split) and one gpu query (utilization and the
+// uuid -> index map). It returns hasGPU=false when nvidia-smi is absent or
+// errors, so callers render "n/a" rather than a misleading zero.
+func collectGPUFootprint(ctx context.Context) (pidVRAM map[int]uint64, pidGPU map[int]map[int]int, gpuUtil float64, hasGPU bool) {
 	if _, err := exec.LookPath("nvidia-smi"); err != nil {
-		return nil, -1, false
+		return nil, nil, -1, false
 	}
 	appsOut, err := exec.CommandContext(ctx, "nvidia-smi",
-		"--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits").Output()
+		"--query-compute-apps=pid,used_memory,gpu_uuid", "--format=csv,noheader,nounits").Output()
 	if err != nil {
-		return nil, -1, false
+		return nil, nil, -1, false
 	}
 	pidVRAM = parseComputeApps(string(appsOut))
 
-	utilOut, err := exec.CommandContext(ctx, "nvidia-smi",
-		"--query-gpu=utilization.gpu", "--format=csv,noheader,nounits").Output()
+	gpuOut, err := exec.CommandContext(ctx, "nvidia-smi",
+		"--query-gpu=utilization.gpu,index,uuid", "--format=csv,noheader,nounits").Output()
 	if err != nil {
-		// compute-apps worked, so a GPU is present; util is just unknown.
-		return pidVRAM, -1, true
+		// compute-apps worked, so a GPU is present; util and placement are unknown.
+		return pidVRAM, nil, -1, true
 	}
-	return pidVRAM, parseGPUUtil(string(utilOut)), true
+	pidGPU = parseComputeAppsByGPU(string(appsOut), parseGPUIndexByUUID(string(gpuOut)))
+	return pidVRAM, pidGPU, parseGPUUtil(string(gpuOut)), true
+}
+
+// parseGPUIndexByUUID parses `--query-gpu=utilization.gpu,index,uuid` rows
+// into a uuid -> index map. Rows without both columns are skipped.
+func parseGPUIndexByUUID(out string) map[string]int {
+	res := map[string]int{}
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		parts := strings.Split(sc.Text(), ",")
+		if len(parts) < 3 {
+			continue
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		uuid := strings.TrimSpace(parts[2])
+		if err != nil || uuid == "" {
+			continue
+		}
+		res[uuid] = idx
+	}
+	return res
+}
+
+// parseComputeAppsByGPU parses `--query-compute-apps=pid,used_memory,gpu_uuid`
+// rows into pid -> GPU index -> MiB, using the uuid -> index map. Rows whose
+// uuid is missing or unknown are skipped, so a driver that does not report
+// gpu_uuid yields an empty map rather than a wrong placement.
+func parseComputeAppsByGPU(out string, indexByUUID map[string]int) map[int]map[int]int {
+	res := map[int]map[int]int{}
+	if len(indexByUUID) == 0 {
+		return res
+	}
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		parts := strings.Split(sc.Text(), ",")
+		if len(parts) < 3 {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil {
+			continue
+		}
+		mib, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+		if err != nil || mib < 0 {
+			continue
+		}
+		idx, ok := indexByUUID[strings.TrimSpace(parts[2])]
+		if !ok {
+			continue
+		}
+		if res[pid] == nil {
+			res[pid] = map[int]int{}
+		}
+		res[pid][idx] += int(mib)
+	}
+	return res
+}
+
+// attributeVRAMByGPU sums the per-GPU MiB of every compute pid inside the
+// container's process subtree. Nil when nothing maps.
+func attributeVRAMByGPU(pidGPU map[int]map[int]int, subtree map[int]struct{}) map[int]int {
+	var out map[int]int
+	for pid, byGPU := range pidGPU {
+		if _, ok := subtree[pid]; !ok {
+			continue
+		}
+		for idx, mib := range byGPU {
+			if out == nil {
+				out = map[int]int{}
+			}
+			out[idx] += mib
+		}
+	}
+	return out
 }
 
 // parseComputeApps parses nvidia-smi `--query-compute-apps=pid,used_memory`
@@ -379,7 +460,9 @@ func parseGPUUtil(out string) float64 {
 	max := -1.0
 	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
-		v := parsePercent(sc.Text())
+		// The first column is utilization.gpu; later columns (index, uuid)
+		// belong to parseGPUIndexByUUID.
+		v := parsePercent(strings.SplitN(sc.Text(), ",", 2)[0])
 		if v > max {
 			max = v
 		}
