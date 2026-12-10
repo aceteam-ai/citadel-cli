@@ -190,7 +190,12 @@ document.addEventListener('mousemove',()=>{window.moves++;show()})</script>`)
 		{"/nav-call-fake", "#safe", func(v TargetInfo) bool { return v.Resolved && v.PlainLink && v.LinkScript }},
 		{"/shadow-open", "#host", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe && !v.PlainLink }},
 		{"/shadow-closed", "#safe", func(v TargetInfo) bool { return v.Resolved && !v.PlainLink }},
-		{"/shadow-slotted", "#safe", func(v TargetInfo) bool { return v.Resolved && v.ShadowUnsafe }},
+		// A link slotted through a closed shadow root fails closed: the
+		// probe's CDP host check reports it unresolved before any guard
+		// token is bound.
+		{"/shadow-slotted", "#safe", func(v TargetInfo) bool {
+			return !v.Resolved && !v.PlainLink && v.GuardToken == "" && strings.Contains(v.Reason, "closed shadow root")
+		}},
 		{"/page-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
 		{"/window-listener", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},
 		{"/window-rebound-object", "#safe", func(v TargetInfo) bool { return v.Resolved && v.LinkScript }},

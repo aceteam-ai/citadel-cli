@@ -949,74 +949,55 @@ func pageListenersAllowed(c cdpCaller) bool {
 	return ok && objectListenersAllowed(c, navigationID, 0)
 }
 
-// nativeNavigationID accepts only Window's own prototype getter. CDP returns
-// property descriptors and V8 function descriptions without calling page
-// JavaScript. A direct property read on the real Window then invokes that
-// getter without relying on a page-mutable Function.prototype.call.
+// nativeNavigationID returns the main-world Navigation object only when it
+// comes from the native navigation getter. Window is a [Global] interface, so
+// current Chrome keeps navigation as an own accessor on the window object.
+// V8's inspector does not expose that native getter: it calls the getter
+// itself (no page JavaScript runs) and reports the result as the property's
+// value, and only native accessors are listed that way when
+// accessorPropertiesOnly is set. Page code can only add a data property (left
+// out of that listing) or a JavaScript accessor (reported with a get whose
+// description is not the native one); both withhold safety. If the window
+// has no own navigation property at all, the getter on Window's prototype is
+// checked instead.
 func nativeNavigationID(c cdpCaller, winID string) (string, bool) {
-	properties, err := c.Call("Runtime.getProperties", map[string]any{"objectId": winID, "ownProperties": true})
-	if err != nil {
-		return "", false
-	}
-	if properties["exceptionDetails"] != nil {
-		return "", false
-	}
-	items, ok := properties["result"].([]any)
+	_, accessors, ok := ownPropertyList(c, winID, true)
 	if !ok {
 		return "", false
 	}
-	for _, item := range items {
-		property, ok := item.(map[string]any)
-		name, named := property["name"].(string)
-		if !ok || !named || name == "navigation" {
-			return "", false
-		}
-	}
-	internals, ok := properties["internalProperties"].([]any)
-	if !ok {
-		return "", false
-	}
-	var protoID string
-	for _, item := range internals {
-		property, ok := item.(map[string]any)
-		if !ok {
-			return "", false
-		}
-		if property["name"] == "[[Prototype]]" {
-			if protoID != "" {
-				return "", false
-			}
-			value, _ := property["value"].(map[string]any)
-			protoID, _ = value["objectId"].(string)
-		}
-	}
-	if protoID == "" {
-		return "", false
-	}
-	prototype, err := c.Call("Runtime.getProperties", map[string]any{"objectId": protoID, "ownProperties": true})
-	if err != nil || prototype["exceptionDetails"] != nil {
-		return "", false
-	}
-	items, ok = prototype["result"].([]any)
+	property, found, ok := findNavigationProperty(accessors)
 	if !ok {
 		return "", false
 	}
 	var getter map[string]any
-	for _, item := range items {
-		property, ok := item.(map[string]any)
-		name, named := property["name"].(string)
-		if !ok || !named {
-			return "", false
-		}
-		if name == "navigation" {
-			if getter != nil || property["value"] != nil {
+	if found {
+		if value, isValue := property["value"].(map[string]any); isValue {
+			// V8 already invoked the native getter for this listing. Use its
+			// result directly, so a page timer cannot swap the property
+			// between this check and a second read.
+			if property["get"] != nil {
 				return "", false
 			}
-			getter, _ = property["get"].(map[string]any)
+			return navigationObjectID(value)
+		}
+		getter, _ = property["get"].(map[string]any)
+	} else {
+		// A data property is absent from the accessor listing, so confirm
+		// the window has no own navigation property before looking at the
+		// prototype.
+		windowProperties, all, ok := ownPropertyList(c, winID, false)
+		if !ok {
+			return "", false
+		}
+		if _, present, ok := findNavigationProperty(all); !ok || present {
+			return "", false
+		}
+		getter, ok = prototypeNavigationGetter(c, windowProperties)
+		if !ok {
+			return "", false
 		}
 	}
-	if getter == nil || getter["type"] != "function" || getter["className"] != "Function" || getter["objectId"] == "" ||
-		getter["description"] != "function get navigation() { [native code] }" {
+	if !nativeNavigationGetter(getter) {
 		return "", false
 	}
 	navigation, err := c.Call("Runtime.callFunctionOn", map[string]any{
@@ -1026,11 +1007,97 @@ func nativeNavigationID(c cdpCaller, winID string) (string, bool) {
 		return "", false
 	}
 	result, _ := navigation["result"].(map[string]any)
+	return navigationObjectID(result)
+}
+
+// ownPropertyList returns an object's own properties as reported by CDP,
+// optionally limited to accessors, along with the raw response.
+func ownPropertyList(c cdpCaller, objectID string, accessorsOnly bool) (map[string]any, []any, bool) {
+	params := map[string]any{"objectId": objectID, "ownProperties": true}
+	if accessorsOnly {
+		params["accessorPropertiesOnly"] = true
+	}
+	properties, err := c.Call("Runtime.getProperties", params)
+	if err != nil || properties["exceptionDetails"] != nil {
+		return nil, nil, false
+	}
+	items, ok := properties["result"].([]any)
+	return properties, items, ok
+}
+
+func navigationObjectID(result map[string]any) (string, bool) {
 	id, _ := result["objectId"].(string)
 	if result["type"] != "object" || result["className"] != "Navigation" || id == "" {
 		return "", false
 	}
 	return id, true
+}
+
+// findNavigationProperty finds the navigation entry in a CDP property list.
+// found reports whether it is present; ok is false for a malformed list or a
+// duplicate entry.
+func findNavigationProperty(items []any) (property map[string]any, found, ok bool) {
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		name, named := entry["name"].(string)
+		if !ok || !named {
+			return nil, false, false
+		}
+		if name != "navigation" {
+			continue
+		}
+		if found {
+			return nil, false, false
+		}
+		property, found = entry, true
+	}
+	return property, found, true
+}
+
+// prototypeNavigationGetter reads the navigation accessor from the window's
+// single [[Prototype]]. A data property there withholds safety.
+func prototypeNavigationGetter(c cdpCaller, windowProperties map[string]any) (map[string]any, bool) {
+	internals, ok := windowProperties["internalProperties"].([]any)
+	if !ok {
+		return nil, false
+	}
+	var protoID string
+	for _, item := range internals {
+		property, ok := item.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if property["name"] == "[[Prototype]]" {
+			if protoID != "" {
+				return nil, false
+			}
+			value, _ := property["value"].(map[string]any)
+			protoID, _ = value["objectId"].(string)
+		}
+	}
+	if protoID == "" {
+		return nil, false
+	}
+	_, items, ok := ownPropertyList(c, protoID, false)
+	if !ok {
+		return nil, false
+	}
+	property, found, ok := findNavigationProperty(items)
+	if !ok || !found || property["value"] != nil {
+		return nil, false
+	}
+	getter, _ := property["get"].(map[string]any)
+	return getter, getter != nil
+}
+
+// nativeNavigationGetter reports whether a CDP getter descriptor is V8's
+// native navigation getter. Page code cannot produce this description: a
+// page-defined getter describes its own source, and a bound function has no
+// "get navigation" name.
+func nativeNavigationGetter(getter map[string]any) bool {
+	id, _ := getter["objectId"].(string)
+	return getter["type"] == "function" && getter["className"] == "Function" && id != "" &&
+		getter["description"] == "function get navigation() { [native code] }"
 }
 
 var inertPageEvents = map[string]bool{
