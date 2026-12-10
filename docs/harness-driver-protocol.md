@@ -12,9 +12,23 @@ wire compatibility with another repository's current adapter types.
 length limits and JSON-safe integer bounds. `DecodeEvent` and `DecodeCommand`
 also refuse duplicate keys, invalid UTF-8, excessive depth/token count and
 envelopes over 64 KiB. They return finite errors without peer contents. Golden
-fixtures cover all six commands and ten event types and round-trip through the
-same embedded schema. Changing this candidate requires updating its fixtures;
+fixtures cover all eight commands and twelve event types and round-trip through
+the same embedded schema. Changing this candidate requires updating its fixtures;
 cross-repository adoption and version negotiation are not implemented here.
+
+A running turn accepts `turn.steer` text. A transport that cannot steer reports
+`steer: false` in `session.started` capabilities, and the caller queues the text
+as the next turn instead. `question.requested` (bounded options, optional free
+text) and `question.respond` are an answer verb only: they never approve or
+deny. Approval `kind` is `command`, `file_change` or `other`. `session.start`
+accepts an optional `resume_ref`, and `session.started` reports the capability
+booleans `resume`, `steer`, `questions` and `usage`.
+
+Exactly one `turn.completed` follows each `turn.submit`. A native completion is
+forwarded once and a duplicate is refused. If the process dies or the supplied
+stream ends mid-turn, the driver emits one completion with outcome `unknown`
+and source `driver`; it never claims success. Sequence allocation stays with the
+reducer, and the driver completion takes one past the highest observed sequence.
 
 Every event carries session name, incarnation, native and turn IDs, sequence,
 timestamp, source and fidelity. Native and turn IDs use an empty string until
@@ -94,6 +108,16 @@ stdout EOF ends the read pump, not a successful model turn. Reader `Close`
 must interrupt blocked reads and handlers must cooperate with their context.
 The helper has no process lifetime or descendant-management authority.
 
+`TurnCompletion` is the driver-side completion guard for one submitted turn.
+The caller routes every projected event through `Forward` and calls `Finish`
+when the stream ends. The first native `turn.completed` passes through and
+closes the turn; a second one is refused. If the stream ends first, `Finish`
+returns exactly one driver-sourced `turn.completed` with outcome `unknown` and
+the observed `tool_errors`/`denials` counts scoped to observed items. It does
+not allocate identity, prove provenance or deliver the event: the caller must
+still copy it into a queue or writer. Caller cancellation stops the pump; any
+completion still owed remains the caller's responsibility to deliver.
+
 `EventQueue` holds at most 64 validated envelopes, each at most 64 KiB. It copies
 payload bytes and backpressures producers instead of dropping or coalescing
 any event. Closing refuses new pushes and lets consumers drain queued controls
@@ -122,9 +146,11 @@ All frames must arrive, in order, through the bounded queue. Stderr and raw
 command detail must not appear in projected events.
 
 Separate cases cover clean EOF before completion, an unterminated frame, and
-cancellation while the child awaits more input. EOF does not invent a turn
-completion. Cancellation must release both stream and queue readers, and the
-test waits for its own child to exit. Each case has a finite deadline and cleanup
+cancellation while the child awaits more input. A clean EOF or truncation before
+completion emits exactly one `turn.completed` with outcome `unknown` and source
+`driver`; a clean native completion emits exactly one with the real outcome, and
+no case emits two. Cancellation must release both stream and queue readers, and
+the test waits for its own child to exit. Each case has a finite deadline and cleanup
 of only its owned process/pipes. This is process-pipe regression evidence, not
 native process-group/descendant lifetime, isolation or adapter acceptance.
 

@@ -58,10 +58,11 @@ func ClassOf(o Outcome) Class {
 func Publishable(o Outcome) bool { return ClassOf(o) == ClassSuccess }
 
 // Receipt is one gateway receipt for a request the harness made: the model the
-// gateway served and the HTTP status it returned.
+// gateway served, the HTTP status it returned and the trace id it sent upstream.
 type Receipt struct {
-	Model  string
-	Status int
+	TraceID string
+	Model   string
+	Status  int
 }
 
 // Observation is everything Classify reads. It carries facts, not text from

@@ -64,6 +64,16 @@ func checkManagedServiceHealth(manifest *CitadelManifest, configDir string, prob
 			continue
 		}
 		check.Native = state.Native
+		if by, held := servicePreemptionHeld(manifest, service); held && !serviceStartDisabled(service) && !state.AnyRunning {
+			check.State = "preempted"
+			check.Detail = fmt.Sprintf("preempted for the GPU by %s", by)
+			if service.PreemptReason != "" {
+				check.Detail += ": " + service.PreemptReason
+			}
+			check.OK = true
+			checks = append(checks, check)
+			continue
+		}
 		if serviceStartDisabled(service) {
 			switch {
 			case state.Running:

@@ -47,6 +47,7 @@ type Collector struct {
 	pinnedServices   map[string]bool                   // node pinned_services allowlist -> ServiceInfo.Pinned (citadel #577)
 	modelHotswap     bool                              // advertise installed-vs-resident models (citadel #632)
 	reservations     func() []GPUReservation           // live job-scoped GPU reservations (citadel #832), optional
+	gpuArbitration   func() []GPUServiceState          // per-service GPU priority/reservation/preemption state, optional
 	laneActivity     func() []LaneActivity             // live bounded-execution-lane activity (citadel #908), optional
 	pairingDisplay   func() *PairingDisplayCapability  // live pairing-display capability probe (citadel #659), optional
 	cacheReport      func() *CacheReport               // live cache-index attribution (citadel #682 P3), optional
@@ -123,6 +124,11 @@ type CollectorConfig struct {
 	// (citadel #832). Optional: nil when no reservation provider is wired
 	// (legacy build, or a heartbeat path that predates #832).
 	Reservations func() []GPUReservation
+	// GPUArbitration, when set, returns the manifest's GPU arbitration state
+	// (gpu blocks and preemption markers). Collect fills each entry's live
+	// VRAM use from the service footprints and attaches the result as
+	// NodeStatus.GPUArbitration. Optional.
+	GPUArbitration func() []GPUServiceState
 	// LaneActivity, when set, returns the node's live bounded-execution-lane
 	// activity attached to each heartbeat as NodeStatus.Lanes (citadel #908) so a
 	// dispatcher can see a saturated-but-healthy node. Optional: nil when no
@@ -223,6 +229,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		pinnedServices:   toStringSet(cfg.PinnedServices),
 		modelHotswap:     cfg.ModelHotswap,
 		reservations:     cfg.Reservations,
+		gpuArbitration:   cfg.GPUArbitration,
 		laneActivity:     cfg.LaneActivity,
 		pairingDisplay:   cfg.PairingDisplay,
 		cacheReport:      cfg.CacheReport,
@@ -675,6 +682,9 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// which services are durably held down by a reservation, not just a plain
 	// #577 preemption (citadel-cli#832). Additive: nil provider leaves the
 	// field omitted exactly as before this change.
+	if c.gpuArbitration != nil {
+		status.GPUArbitration = gpuArbitrationWithUsage(c.gpuArbitration(), status.Services)
+	}
 	if c.reservations != nil {
 		status.GPUReservations = c.reservations()
 	}
@@ -972,6 +982,18 @@ func composeWorkspaceEnv() []string {
 	return []string{"CITADEL_WORKSPACE=" + filepath.Join(home, "citadel-node", "workspace")}
 }
 
+// composeStatusEnv is the environment for the collector's `compose ps`. It
+// mirrors the cmd compose env: `compose ps` interpolates the file, so a
+// workspace-bind compose (transcribe's :? guard, meeting's :- default) needs
+// CITADEL_WORKSPACE (#1783), and every embedded or catalog compose that
+// publishes `${CITADEL_*_HOST_PORT}` needs the citadel host-port vars, or
+// compose rejects the empty host port and the running service reads as an
+// error with no footprint.
+func composeStatusEnv() []string {
+	env := append(os.Environ(), composeWorkspaceEnv()...)
+	return append(env, services.HostPortEnv()...)
+}
+
 // getDockerComposeStatus checks if a manifest-declared service is running.
 //
 // The `ps` output is PROJECT-wide, not file-wide: citadel passes no `-p` (#528)
@@ -982,11 +1004,10 @@ func composeWorkspaceEnv() []string {
 // file declares, then falls back to a native-serving probe so a non-container
 // service (ollama under systemd) is not misreported as stopped instead.
 //
-// Note this path is currently unreachable in production: every collector is
-// constructed with Services: nil, so the heartbeat reports engines through
-// collectManagedEngineStatus (which has always done the narrow check) rather
-// than through here. Fixed as the same defect regardless, so passing Services
-// later does not silently reintroduce it.
+// The heartbeat collector is constructed with Services: nil and reports
+// engines through collectManagedEngineStatus (which has always done the
+// narrow check). GPU admission's collector (jobs collectNodeStatusForAdmission)
+// passes the manifest services, so this path runs on every admitted start.
 func (c *Collector) getDockerComposeStatus(composeFile, serviceName string) string {
 	// Pass the install-time config env (<name>.env) explicitly: compose
 	// interpolates the file even for `ps`, so a ${VAR:?...}-guarded service
@@ -996,10 +1017,7 @@ func (c *Collector) getDockerComposeStatus(composeFile, serviceName string) stri
 	args := append([]string{"-f", composeFile}, compose.EnvFileArgs(composeFile)...)
 	args = append(args, "ps", "--format", "json")
 	cmd := catalog.SelectContainerRuntime().ComposeCommand(args...)
-	// `compose ps` interpolates the file, so a workspace-bind compose
-	// (transcribe's :? guard, meeting's :- default) needs CITADEL_WORKSPACE just
-	// like every other citadel compose path (#1783).
-	cmd.Env = append(os.Environ(), composeWorkspaceEnv()...)
+	cmd.Env = composeStatusEnv()
 	output, err := cmd.Output()
 	if err != nil {
 		return ServiceStatusError
