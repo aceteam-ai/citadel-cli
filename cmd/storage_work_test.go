@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,8 +134,9 @@ func TestStorageProfileServesBoundedWholeFileRead(t *testing.T) {
 		ID: "synthetic-large", Type: worker.JobTypeFileReadBytes,
 		Payload: map[string]any{"path": large, "max_bytes": storageBinaryReadMaxBytes * 2},
 	}, nil)
-	if err == nil {
-		t.Fatal("storage whole-file read exceeded the 8 MiB bound")
+	want := fmt.Sprintf("exceeds max_bytes %d", storageBinaryReadMaxBytes)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("large whole-file read err = %v, want the 8 MiB size bound (%q)", err, want)
 	}
 }
 
