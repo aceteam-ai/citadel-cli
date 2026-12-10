@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
 // ReasonToolchainUnsatisfied is the closed-vocabulary refusal reason a launch or
@@ -274,7 +276,7 @@ func (b *boundedProbeOutput) Write(p []byte) (int, error) {
 }
 
 func probeEnv(path string) []string {
-	home, err := os.UserHomeDir()
+	home, err := platform.UserHomeDir()
 	if err != nil {
 		home = os.TempDir()
 	}
