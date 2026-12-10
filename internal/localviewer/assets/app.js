@@ -304,11 +304,23 @@
     ws.onmessage = (ev) => {
       if (typeof ev.data === "string") {
         // init, select replies and the open-pages list
-        try { const m = JSON.parse(ev.data); if (m.type === "targets") renderPages(m); } catch (e) { /* ignore */ }
+        try {
+          const m = JSON.parse(ev.data);
+          if (m.type === "targets") renderPages(m);
+          if (m.type === "capture_state") {
+            $("capture-state").hidden = !!m.available;
+            if (!m.available) {
+              $("screen").removeAttribute("src");
+              if (frameURL) URL.revokeObjectURL(frameURL);
+              frameURL = null;
+            }
+          }
+        } catch (e) { /* ignore */ }
         return;
       }
       const url = URL.createObjectURL(ev.data);
       $("screen").src = url;
+      $("capture-state").hidden = true;
       if (frameURL) URL.revokeObjectURL(frameURL);
       frameURL = url;
     };
