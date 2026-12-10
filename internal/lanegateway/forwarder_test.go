@@ -3,6 +3,7 @@ package lanegateway
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -98,11 +99,81 @@ func do(t *testing.T, f *Forwarder, method, path, body string, hdr map[string]st
 	return resp, string(b)
 }
 
-func TestForwarderBindsLoopbackOnly(t *testing.T) {
+func TestForwarderBindsLoopbackByDefault(t *testing.T) {
 	f := start(t, newUpstream(t, nil), nil)
 	host, _, err := net.SplitHostPort(f.Addr())
 	if err != nil || host != "127.0.0.1" {
 		t.Fatalf("bound %q", f.Addr())
+	}
+}
+
+// TestForwarderBindsOnlyALaneAddress pins the listen rule: a lane container
+// names its per-run bridge gateway (a private address), and nothing may bind a
+// wildcard or a public address.
+func TestForwarderBindsOnlyALaneAddress(t *testing.T) {
+	for _, ok := range []string{"", "127.0.0.1", "10.88.0.1", "172.18.0.1", "192.168.7.1", "169.254.1.1"} {
+		host, err := checkListen(ok)
+		if err != nil {
+			t.Errorf("refused %q: %v", ok, err)
+		}
+		if ok == "" && host != defaultListenHost {
+			t.Errorf("empty host = %q, want %q", host, defaultListenHost)
+		}
+	}
+	for _, bad := range []string{
+		"0.0.0.0", "8.8.8.8", "100.64.0.1", "::", "::1", "localhost", "10.88.0.1:80",
+		" 10.88.0.1", "10.88.0.1/24", "10.88.0.999", "fe80::1",
+	} {
+		if host, err := checkListen(bad); err == nil {
+			t.Errorf("accepted %q as %q", bad, host)
+		}
+	}
+	for _, bad := range []string{"0.0.0.0", "8.8.8.8", "::"} {
+		if _, err := Start(Config{RunID: runID, Model: pinned, Upstream: "https://gateway.example.test",
+			Key: []byte(realKey), Listen: bad}); !errors.Is(err, ErrConfig) {
+			t.Errorf("Start accepted listen %q: %v", bad, err)
+		}
+	}
+}
+
+func TestForwarderListsOnlyThePinnedModel(t *testing.T) {
+	up := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"`+pinned+`"},{"id":"not-approved"}]}`)
+	})
+	f := start(t, up, nil)
+	req, _ := http.NewRequest("GET", "http://"+f.Addr()+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+f.Credential())
+	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var doc struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&doc) != nil {
+		t.Fatalf("models response: %d", resp.StatusCode)
+	}
+	if len(doc.Data) != 1 || doc.Data[0].ID != pinned {
+		t.Fatalf("models = %+v, want only the pinned model", doc.Data)
+	}
+	if n := len(up.seen()); n != 0 {
+		t.Fatalf("the harness's model listing reached upstream %d time(s)", n)
+	}
+	// The route still needs the run credential and the GET method.
+	req, _ = http.NewRequest("GET", "http://"+f.Addr()+"/v1/models", nil)
+	if resp, _ := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Do(req); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("without credential: %d", resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+	if resp, _ := do(t, f, "POST", "/v1/models", chatBody, nil); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST models: %d", resp.StatusCode)
+	}
+	if resp, _ := do(t, f, "GET", "/v1/models?x=1", "", nil); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("query: %d", resp.StatusCode)
 	}
 }
 
@@ -197,6 +268,61 @@ func TestForwarderStripsCallerAuthAndInjectsTheRealKey(t *testing.T) {
 	}
 }
 
+func TestForwarderSendsThePerRunTraceIDOnEveryRequest(t *testing.T) {
+	up := newUpstream(t, nil)
+	const traceID = "trace-0123456789abcdef"
+	f := start(t, up, func(c *Config) { c.TraceID = traceID })
+	if f.TraceID() != traceID {
+		t.Fatalf("trace id = %q", f.TraceID())
+	}
+	// A harness-supplied trace header is replaced, never trusted.
+	if resp, _ := do(t, f, "POST", "/v1/chat/completions", chatBody, map[string]string{TraceHeader: "lane-spoofed"}); resp.StatusCode != 200 {
+		t.Fatalf("chat: %d", resp.StatusCode)
+	}
+	if resp, _ := do(t, f, "POST", "/v1/messages", msgBody, nil); resp.StatusCode != 200 {
+		t.Fatalf("messages: %d", resp.StatusCode)
+	}
+	if _, err := f.Models(context.Background()); err != nil {
+		t.Fatalf("models: %v", err)
+	}
+	got := up.seen()
+	if len(got) != 3 {
+		t.Fatalf("upstream saw %d requests", len(got))
+	}
+	for _, r := range got {
+		if v := r.Header.Get(TraceHeader); v != traceID {
+			t.Errorf("%s trace header = %q, want %q", r.Path, v, traceID)
+		}
+	}
+	receipts := f.Receipts()
+	if len(receipts) != 2 {
+		t.Fatalf("receipts = %+v", receipts)
+	}
+	for _, r := range receipts {
+		if r.TraceID != traceID {
+			t.Errorf("receipt trace id = %q", r.TraceID)
+		}
+	}
+}
+
+func TestForwarderDefaultsTheTraceIDToTheRunIDAndRefusesUnsafeOnes(t *testing.T) {
+	f := start(t, newUpstream(t, nil), nil)
+	if f.TraceID() != runID {
+		t.Fatalf("default trace id = %q, want the run id", f.TraceID())
+	}
+	for _, bad := range []string{" ", "a b", "a\r\nb", "a\x00b", "lane/one", strings.Repeat("a", 129)} {
+		if _, err := Start(Config{RunID: runID, Model: pinned, Upstream: "https://gateway.example.test",
+			Key: []byte(realKey), TraceID: bad}); !errors.Is(err, ErrConfig) {
+			t.Errorf("accepted trace id %q: %v", bad, err)
+		}
+	}
+	// A run id is the default trace id, so an unsafe one is refused as well.
+	if _, err := Start(Config{RunID: "lane bad", Model: pinned, Upstream: "https://gateway.example.test",
+		Key: []byte(realKey)}); !errors.Is(err, ErrConfig) {
+		t.Errorf("accepted unsafe run id: %v", err)
+	}
+}
+
 func TestForwarderPinsTheModelOnBothWires(t *testing.T) {
 	for _, tc := range []struct{ path, ok string }{
 		{"/v1/chat/completions", chatBody},
@@ -244,7 +370,7 @@ func TestForwarderPinsTheModelOnBothWires(t *testing.T) {
 func TestForwarderSurfaceIsTwoPostRoutes(t *testing.T) {
 	up := newUpstream(t, nil)
 	f := start(t, up, nil)
-	for _, p := range []string{"/", "/v1/models", "/v1/completions", "/v1/embeddings", "/v1/messages/", "//v1/messages",
+	for _, p := range []string{"/", "/v1/completions", "/v1/embeddings", "/v1/messages/", "//v1/messages",
 		"/v1/../v1/messages", "/v1/messages/count_tokens", "/V1/MESSAGES", "/v1/chat/completions/x"} {
 		if resp, _ := do(t, f, "POST", p, chatBody, nil); resp.StatusCode != http.StatusNotFound {
 			t.Errorf("POST %s: %d, want 404", p, resp.StatusCode)

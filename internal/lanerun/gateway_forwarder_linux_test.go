@@ -73,6 +73,9 @@ func TestForwarderHarnessHelper(t *testing.T) {
 	call("chat", "/v1/chat/completions", otherModel, map[string]string{"Authorization": "Bearer " + key})
 	_ = os.WriteFile("pkg/b.go", []byte("package pkg // added\n"), 0o644)
 	_ = os.WriteFile(".lane/REPORT.md", []byte("# Report\nAdded pkg/b.go.\n"), 0o644)
+	if os.Getenv("LANE_FWD_SLEEP") != "" {
+		time.Sleep(300 * time.Second)
+	}
 	if os.Getenv("LANE_FWD_FAIL") != "" {
 		os.Exit(3)
 	}
@@ -277,6 +280,76 @@ func TestForwarderGatewayTearsDownWhenTheRunFails(t *testing.T) {
 		_ = c.Close()
 		t.Fatal("the forwarder is still listening after a failed run")
 	}
+	for _, root := range []string{w.f.work, w.f.outbox, w.nodeDir} {
+		if hits := grepTree(t, root, fwdRealKey); len(hits) != 0 {
+			t.Fatalf("key in the clear under %s: %v", root, hits)
+		}
+	}
+	w.f.workRootEmpty()
+}
+
+// assertForwarderGone reads the base URL the harness saw and proves nothing
+// listens there any more.
+func assertForwarderGone(t *testing.T, w *fwdWorld) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(w.f.dumps, "base.txt"))
+	if err != nil {
+		t.Fatalf("the harness did not record the base URL: %v", err)
+	}
+	u, err := url.Parse(strings.TrimSpace(string(raw)))
+	if err != nil || u.Host == "" {
+		t.Fatalf("base url %q", raw)
+	}
+	if c, err := net.DialTimeout("tcp", u.Host, time.Second); err == nil {
+		_ = c.Close()
+		t.Fatal("the forwarder is still listening after the run ended")
+	}
+}
+
+func TestForwarderGatewayTearsDownWhenTheRunTimesOut(t *testing.T) {
+	w := newFwdWorld(t, "")
+	w.f.deps.WallUnit = 200 * time.Millisecond
+	w.f.profile.Caps.MaxWallSeconds = 1
+	w.f.harness(fwdHarnessScript(mustExe(t), "export LANE_FWD_SLEEP=1\n"))
+	res := w.f.mustRun()
+	if !res.Record.TimedOut || res.Record.Publishable {
+		t.Fatalf("a timed-out run was not recorded as such: %+v", res.Record)
+	}
+	calls, _ := os.ReadFile(filepath.Join(w.f.dumps, "calls.txt"))
+	if !strings.Contains(string(calls), "good 200") {
+		t.Fatalf("the harness never reached the forwarder: %s", calls)
+	}
+	assertForwarderGone(t, w)
+	for _, root := range []string{w.f.work, w.f.outbox, w.nodeDir} {
+		if hits := grepTree(t, root, fwdRealKey); len(hits) != 0 {
+			t.Fatalf("key in the clear under %s: %v", root, hits)
+		}
+	}
+	w.f.workRootEmpty()
+}
+
+func TestForwarderGatewayTearsDownWhenTheRunIsCancelled(t *testing.T) {
+	w := newFwdWorld(t, "")
+	w.f.harness(fwdHarnessScript(mustExe(t), "export LANE_FWD_SLEEP=1\n"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for i := 0; i < 500; i++ {
+			if raw, err := os.ReadFile(filepath.Join(w.f.dumps, "calls.txt")); err == nil && strings.Contains(string(raw), "good 200") {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	res, err := Run(ctx, w.f.deps, w.f.profile, w.f.task())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Record.Outcome != OutcomeCancelled || res.Record.Publishable {
+		t.Fatalf("a cancelled run was not recorded as such: %+v", res.Record)
+	}
+	assertForwarderGone(t, w)
 	for _, root := range []string{w.f.work, w.f.outbox, w.nodeDir} {
 		if hits := grepTree(t, root, fwdRealKey); len(hits) != 0 {
 			t.Fatalf("key in the clear under %s: %v", root, hits)

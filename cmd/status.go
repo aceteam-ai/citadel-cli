@@ -1378,6 +1378,11 @@ func printServiceInfo(w *tabwriter.Writer) {
 				statusStr += fmt.Sprintf(" (%s)", strings.Join(models, ", "))
 			}
 			fmt.Fprintf(w, "  - %s:\t%s\n", service.Name, statusStr)
+		case check.OK && check.State == "preempted":
+			fmt.Fprintf(w, "  - %s:\t%s\n", service.Name, warnColor.Sprintf("⏸️  PREEMPTED (GPU held by %s)", service.PreemptedBy))
+			if service.PreemptReason != "" {
+				fmt.Fprintf(w, "    reason: %s\n", service.PreemptReason)
+			}
 		case check.OK:
 			fmt.Fprintf(w, "  - %s:\t%s\n", service.Name, labelColor.Sprint("⚫ STOPPED (desired)"))
 		default:
@@ -1392,6 +1397,10 @@ func printServiceInfo(w *tabwriter.Writer) {
 					fmt.Fprintf(w, "    %s\n", check.Detail)
 				}
 			}
+		}
+
+		if summary := gpuArbitrationSummary(service); summary != "" {
+			fmt.Fprintf(w, "    gpu: %s\n", summary)
 		}
 
 		// aceteam-ai/citadel-cli#2200: show the llama-server extra_args a start of
