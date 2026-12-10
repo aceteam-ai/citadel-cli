@@ -41,6 +41,11 @@ def darwin_archive(data):
     return output.getvalue()
 
 
+def fake_attestation(receipt, *, tag=TAG, release_id=8, commit=SHA):
+    return ('synthetic-attestation:' + tag + ':' + str(release_id) + ':' + commit + ':'
+            + hashlib.sha256(receipt).hexdigest()).encode()
+
+
 def stage_a(fake):
     """Synthetic maintainer attestation, never Apple or signing commands."""
     old = {name: hashlib.sha256(fake.original_bytes[name]).hexdigest()
@@ -57,6 +62,7 @@ def stage_a(fake):
                          timestamp_requested=True, codesign_notarization_verified=True, team_id='TESTTEAM01')
     record = dict(version=release.APPLE_RECEIPT_VERSION, tag=TAG, commit=SHA, release_id=8, original_digests=old, darwin=rows)
     fake.bytes[release.APPLE_RECEIPT] = json.dumps(record).encode()
+    fake.bytes[release.APPLE_ATTESTATION] = fake_attestation(fake.bytes[release.APPLE_RECEIPT])
     os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(fake.bytes[release.APPLE_RECEIPT]).hexdigest()
     fake.sync_assets()
     return record
@@ -294,6 +300,20 @@ class Fake(release.Runner):
             pathlib.Path(argv[argv.index('--out') + 1]).write_bytes(
                 b'synthetic signature'
             )
+        elif argv[:4] == ['go', 'run', './scripts/releasesign', 'attest']:
+            receipt = pathlib.Path(argv[argv.index('--receipt') + 1]).read_bytes()
+            pathlib.Path(argv[argv.index('--out') + 1]).write_bytes(fake_attestation(
+                receipt, tag=argv[argv.index('--tag') + 1],
+                release_id=int(argv[argv.index('--release-id') + 1]),
+                commit=argv[argv.index('--commit') + 1]))
+        elif argv[:4] == ['go', 'run', './scripts/releasesign', 'verify-attest']:
+            receipt = pathlib.Path(argv[argv.index('--receipt') + 1]).read_bytes()
+            signature = pathlib.Path(argv[argv.index('--sig') + 1]).read_bytes()
+            expected = fake_attestation(
+                receipt, tag=argv[argv.index('--tag') + 1],
+                release_id=int(argv[argv.index('--release-id') + 1]),
+                commit=argv[argv.index('--commit') + 1])
+            release.require(signature == expected, 'synthetic attestation mismatch')
         elif argv[:3] == ['gh', 'run', 'view']:
             return self.logs
         elif argv[:3] == ['gh', 'release', 'upload']:
@@ -485,7 +505,8 @@ class ReleaseDraftTests(unittest.TestCase):
         uploads = [a for k, a in self.fake.calls if k == 'run' and a[:3] == ['gh', 'release', 'upload']]
         self.assertEqual(len(uploads), 1)
         self.assertEqual({pathlib.Path(p).name for p in uploads[0][4:uploads[0].index('--repo')]},
-                         {release.APPLE_RECEIPT, f'citadel_{TAG}_darwin_amd64.tar.gz', f'citadel_{TAG}_darwin_arm64.tar.gz'})
+                         {release.APPLE_RECEIPT, release.APPLE_ATTESTATION,
+                          f'citadel_{TAG}_darwin_amd64.tar.gz', f'citadel_{TAG}_darwin_arm64.tar.gz'})
         self.assertEqual(self.fake.bytes['citadel_' + TAG + '_linux_amd64.tar.gz'],
                          original['citadel_' + TAG + '_linux_amd64.tar.gz'])
         os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(self.fake.bytes[release.APPLE_RECEIPT]).hexdigest()
@@ -522,15 +543,42 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertFalse(self.fake.has_command(['gh', 'release', 'upload']))
         self.assertFalse(self.fake.has_command(['gh', 'api', '--method']))
 
-    def test_stage_b_requires_operator_receipt_digest_before_key(self):
-        for expected in ('', 'a' * 64, 'invalid'):
+    def test_stage_b_requires_explicit_digest_to_match_attestation_before_key(self):
+        for expected in ('a' * 64, 'invalid'):
             with self.subTest(expected=expected):
                 self.fake = Fake(pathlib.Path(self.tmp.name))
                 stage_a(self.fake)
                 os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = expected
-                with self.assertRaisesRegex(release.Refused, 'Apple-stage operator'):
+                with self.assertRaisesRegex(release.Refused, 'disagrees with attestation'):
                     release.sign_draft(self.fake, TAG)
                 self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
+                self.assertFalse(self.fake.has_command(['gh', 'release', 'upload']))
+
+    def test_stage_b_accepts_attestation_without_manual_digest(self):
+        stage_a(self.fake)
+        stage_w(self.fake)
+        os.environ.pop('CITADEL_APPLE_STAGE_A_SHA256', None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.sign_draft(self.fake, TAG)
+        self.assertTrue(self.fake.has_command(
+            ['go', 'run', './scripts/releasesign', 'verify-attest']))
+        self.assertTrue(self.fake.has_command(
+            ['go', 'run', './scripts/releasesign', 'sign']))
+
+    def test_stage_b_refuses_missing_or_forged_attestation_before_key(self):
+        for fault in ('missing', 'forged'):
+            with self.subTest(fault=fault):
+                self.fake = Fake(pathlib.Path(self.tmp.name))
+                stage_a(self.fake)
+                if fault == 'missing':
+                    self.fake.bytes.pop(release.APPLE_ATTESTATION)
+                else:
+                    self.fake.bytes[release.APPLE_ATTESTATION] = b'forged signature'
+                self.fake.sync_assets()
+                with self.assertRaises(release.Refused):
+                    release.sign_draft(self.fake, TAG)
+                self.assertFalse(self.fake.has_command(
+                    ['go', 'run', './scripts/releasesign', 'sign']))
                 self.assertFalse(self.fake.has_command(['gh', 'release', 'upload']))
 
     def test_stage_b_refuses_invalid_authenticated_stage_a_metadata(self):
@@ -564,6 +612,7 @@ class ReleaseDraftTests(unittest.TestCase):
                 edit(record)
                 raw = json.dumps(record).encode()
                 self.fake.bytes[release.APPLE_RECEIPT] = raw
+                self.fake.bytes[release.APPLE_ATTESTATION] = fake_attestation(raw)
                 self.fake.sync_assets()
                 os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(raw).hexdigest()
                 with self.assertRaises(release.Refused):
@@ -587,6 +636,7 @@ class ReleaseDraftTests(unittest.TestCase):
                 row['binary_sha256'] = hashlib.sha256(binary).hexdigest()
                 raw = json.dumps(record).encode()
                 self.fake.bytes[release.APPLE_RECEIPT] = raw
+                self.fake.bytes[release.APPLE_ATTESTATION] = fake_attestation(raw)
                 self.fake.sync_assets()
                 os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(raw).hexdigest()
                 with self.assertRaisesRegex(release.Refused, 'Mach-O'):
@@ -625,7 +675,7 @@ class ReleaseDraftTests(unittest.TestCase):
         self.fake.bytes[release.APPLE_RECEIPT] = json.dumps(record).encode()
         self.fake.sync_assets()
         self.fake.calls.clear()
-        with self.assertRaisesRegex(release.Refused, 'Apple-stage operator'):
+        with self.assertRaisesRegex(release.Refused, 'disagrees with attestation'):
             release.sign_draft(self.fake, TAG, publish=True)
         self.assertFalse(self.fake.has_command(['gh', 'api', '--method']))
         self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
@@ -643,6 +693,7 @@ class ReleaseDraftTests(unittest.TestCase):
         raw = self.fake.bytes[release.APPLE_RECEIPT]
         raw = b'{"version":1,' + raw[1:]
         self.fake.bytes[release.APPLE_RECEIPT] = raw
+        self.fake.bytes[release.APPLE_ATTESTATION] = fake_attestation(raw)
         self.fake.sync_assets()
         os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(raw).hexdigest()
         with self.assertRaisesRegex(release.Refused, 'duplicate stage A'):
@@ -665,6 +716,7 @@ class ReleaseDraftTests(unittest.TestCase):
         def transform(_runner, directory, _tag, _profile):
             record = stage_a(self.fake)
             self.fake.bytes.pop(release.APPLE_RECEIPT)
+            self.fake.bytes.pop(release.APPLE_ATTESTATION)
             self.fake.sync_assets()
             for arch in ('amd64', 'arm64'):
                 name = f'citadel_{TAG}_darwin_{arch}.tar.gz'

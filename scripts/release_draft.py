@@ -29,6 +29,7 @@ WORKFLOW = '.github/workflows/release-draft.yml'
 MARKER = 'CITADEL_DRAFT_RECEIPT='
 NOTARIZED_MARKER = 'CITADEL_NOTARIZED_MANIFEST_SHA256='
 APPLE_RECEIPT = 'macos-stage-a.json'
+APPLE_ATTESTATION = 'macos-stage-a.json.sig'
 APPLE_RECEIPT_VERSION = 2
 PREFLIGHT_BINARY = pathlib.Path('/usr/bin/true')
 WINDOWS_RECEIPT = 'windows-stage.json'
@@ -556,16 +557,20 @@ def asset_snapshot(release, tag):
     names = release_asset_names(tag) + ['checksums.txt']
     assets = release['assets']
     require(
-        len(assets) <= len(names) + 3 and len({a['name'] for a in assets}) == len(assets),
+        len(assets) <= len(names) + 4 and len({a['name'] for a in assets}) == len(assets),
         'unexpected or duplicate release assets',
     )
     present = set(a['name'] for a in assets)
     require(
-        set(names) <= present and present - set(names) <= {*RECEIPTS, 'checksums.txt.sig'},
+        set(names) <= present
+        and present - set(names) <= {*RECEIPTS, APPLE_ATTESTATION, 'checksums.txt.sig'}
+        and (APPLE_RECEIPT in present) == (APPLE_ATTESTATION in present),
         'unexpected release assets',
     )
     for asset in assets:
-        bound = 65536 if asset['name'].startswith('checksums.txt') or asset['name'] in RECEIPTS else MAX_ARCHIVE
+        bound = (4096 if asset['name'] == APPLE_ATTESTATION else
+                 65536 if asset['name'].startswith('checksums.txt')
+                 or asset['name'] in RECEIPTS else MAX_ARCHIVE)
         require(
             asset.get('state') == 'uploaded'
             and type(asset.get('size')) is int
@@ -597,7 +602,7 @@ def replace_notarized_assets(runner, release, initial, directory, tag, *, manife
     elif platform == 'windows':
         names, added = windows_asset_names(tag), [WINDOWS_RECEIPT]
     else:
-        names, added = darwin_asset_names(tag), [APPLE_RECEIPT]
+        names, added = darwin_asset_names(tag), [APPLE_RECEIPT, APPLE_ATTESTATION]
     current = runner.api(f'releases/{release["id"]}')
     require(
         current['id'] == release['id']
@@ -912,9 +917,17 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         else:
             if APPLE_RECEIPT in initial:
                 expected = os.environ.get('CITADEL_APPLE_STAGE_A_SHA256', '')
-                require(re.fullmatch('[0-9a-f]{64}', expected) is not None
-                        and digest(directory / APPLE_RECEIPT) == expected,
-                        'stage A receipt requires the digest from the Apple-stage operator')
+                actual = digest(directory / APPLE_RECEIPT)
+                require(not expected or (re.fullmatch('[0-9a-f]{64}', expected) is not None
+                                        and actual == expected),
+                        'explicit stage A receipt digest disagrees with attestation')
+                runner.run(
+                    ['go', 'run', './scripts/releasesign', 'verify-attest',
+                     '--tag', tag, '--release-id', str(release['id']),
+                     '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
+                     '--sig', str(directory / APPLE_ATTESTATION)],
+                    timeout=120,
+                )
                 apple_receipt_from(directory, tag, source, release['id'], receipt,
                                    receipt_claims(directory, 'windows'))
             else:
@@ -991,6 +1004,13 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             (directory / APPLE_RECEIPT).write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
             apple_receipt_from(directory, tag, source, release['id'], receipt,
                                receipt_claims(directory, 'windows'))
+            runner.run(
+                ['go', 'run', './scripts/releasesign', 'attest',
+                 '--tag', tag, '--release-id', str(release['id']),
+                 '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
+                 '--out', str(directory / APPLE_ATTESTATION)],
+                timeout=120,
+            )
             replace_notarized_assets(runner, release, initial, directory, tag)
             print('Apple-only stage complete. Draft retained for manifest signing on the release machine.')
             print('STAGE_A_SHA256=' + digest(directory / APPLE_RECEIPT))
