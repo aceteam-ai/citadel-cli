@@ -1,8 +1,11 @@
 package cmd
 
 import (
+	"bytes"
 	"path/filepath"
 	"testing"
+
+	"github.com/spf13/cobra"
 )
 
 func TestLocalModelsInstallCommandIsRegistered(t *testing.T) {
@@ -19,6 +22,30 @@ func TestLocalModelsRunCommandIsRegistered(t *testing.T) {
 	command, _, err := rootCmd.Find([]string{"local", "models", "run", "model.gguf"})
 	if err != nil || command != localModelsRunCmd {
 		t.Fatalf("local models run resolved to %v, %v", command, err)
+	}
+}
+
+func TestLocalModelsListCommandIsRegistered(t *testing.T) {
+	command, _, err := rootCmd.Find([]string{"local", "models", "list"})
+	if err != nil || command != localModelsCatalogCmd {
+		t.Fatalf("local models list resolved to %v, %v", command, err)
+	}
+}
+
+func TestLocalModelsListCommandPrintsCuratedCatalogOffline(t *testing.T) {
+	var out bytes.Buffer
+	command := &cobra.Command{}
+	command.SetOut(&out)
+	command.SetArgs(nil)
+	if err := localModelsCatalogCmd.RunE(command, nil); err != nil {
+		t.Fatalf("local models list failed: %v", err)
+	}
+	text := out.String()
+	if !bytes.Contains([]byte(text), []byte("Qwen/")) {
+		t.Fatalf("catalog output missing curated repos: %q", text)
+	}
+	if !bytes.Contains([]byte(text), []byte("sha256:")) {
+		t.Fatalf("catalog output missing digests: %q", text)
 	}
 }
 
