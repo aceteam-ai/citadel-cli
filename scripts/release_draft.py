@@ -10,6 +10,7 @@ import contextlib
 import ctypes
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -32,6 +33,9 @@ APPLE_RECEIPT = 'macos-stage-a.json'
 APPLE_ATTESTATION = 'macos-stage-a.json.sig'
 APPLE_RECEIPT_VERSION = 2
 PREFLIGHT_BINARY = pathlib.Path('/usr/bin/true')
+WINDOWS_RECEIPT = 'windows-stage.json'
+WINDOWS_RECEIPT_VERSION = 1
+RECEIPTS = (APPLE_RECEIPT, WINDOWS_RECEIPT)
 PLATFORMS = (
     'linux_amd64',
     'linux_arm64',
@@ -58,6 +62,11 @@ binding = importlib.util.module_from_spec(binding_spec)
 binding_spec.loader.exec_module(binding)
 
 CI_DARWIN_ARTIFACT = 'darwin-ci-originals'
+windows_spec = importlib.util.spec_from_file_location(
+    'windows_sign', pathlib.Path(__file__).with_name('windows_sign.py')
+)
+windows = importlib.util.module_from_spec(windows_spec)
+windows_spec.loader.exec_module(windows)
 
 
 class Refused(Exception):
@@ -78,6 +87,24 @@ def archive_names(tag):
     ]
 
 
+def installer_names(tag):
+    archive_names(tag)
+    return [f'citadel_{tag}_windows_{arch}_setup.exe' for arch in ('amd64', 'arm64')]
+
+
+def release_asset_names(tag):
+    return archive_names(tag) + installer_names(tag)
+
+
+def darwin_asset_names(tag):
+    return [n for n in archive_names(tag) if '_darwin_' in n]
+
+
+def windows_asset_names(tag):
+    """The assets the Windows stage replaces: zips first, then setup programs."""
+    return [n for n in archive_names(tag) if '_windows_' in n] + installer_names(tag)
+
+
 GIT_STEPS = frozenset(
     {'status', 'fetch', 'rev-parse', 'ls-remote', 'push', 'merge-base'}
 )
@@ -89,6 +116,12 @@ def step_label(argv):
     """Closed set of fixed labels. Never derived from argument values."""
     try:
         tool = argv[0]
+        if tool.startswith('/'):
+            tool = tool.rsplit('/', 1)[1]
+        if tool == 'java':
+            return 'windows signing'
+        if tool in ('osslsigncode', 'openssl'):
+            return 'windows verification'
         if tool == 'git':
             rest = argv[1:]
             if rest[:1] == ['-c']:
@@ -364,10 +397,18 @@ def build_archives(runner, tag, directory):
                 ) as archive:
                     for member in members:
                         archive.write(temporary / member, member)
+                setup = directory / f'citadel_{tag}_windows_{arch}_setup.exe'
+                runner.run([
+                    'makensis', '-V2', f'-DOUTPUT_FILE={setup}',
+                    f'-DSOURCE_EXE={temporary / "citadel.exe"}',
+                    f'-DVERSION={tag[1:]}', 'windows/installer.nsi',
+                ], timeout=300)
             else:
                 with tarfile.open(destination, 'w:gz') as archive:
                     archive.add(temporary / members[0], arcname=members[0])
-    manifest = ''.join(f'{digest(directory / name)}  {name}\n' for name in names)
+    manifest = ''.join(
+        f'{digest(directory / name)}  {name}\n' for name in release_asset_names(tag)
+    )
     (directory / 'checksums.txt').write_text(manifest, encoding='ascii')
     runner.run(
         [
@@ -477,7 +518,7 @@ def ci_draft(runner, commit, ci_run, run_id):
                 tag,
                 '--notes-file',
                 str(notes),
-                *[str(directory / name) for name in archive_names(tag)],
+                *[str(directory / name) for name in release_asset_names(tag)],
                 str(directory / 'checksums.txt'),
             ],
             timeout=900,
@@ -530,23 +571,23 @@ def asset_snapshot(release, tag):
         and type(release.get('id')) is int,
         'release metadata mismatch',
     )
-    names = archive_names(tag) + ['checksums.txt']
+    names = release_asset_names(tag) + ['checksums.txt']
     assets = release['assets']
     require(
-        len(assets) in (7, 8, 9, 10) and len({a['name'] for a in assets}) == len(assets),
+        len(assets) <= len(names) + 4 and len({a['name'] for a in assets}) == len(assets),
         'unexpected or duplicate release assets',
     )
+    present = set(a['name'] for a in assets)
     require(
-        set(a['name'] for a in assets)
-        in (set(names), set(names + ['checksums.txt.sig']),
-            set(names + [APPLE_RECEIPT, APPLE_ATTESTATION]),
-            set(names + [APPLE_RECEIPT, APPLE_ATTESTATION, 'checksums.txt.sig'])),
+        set(names) <= present
+        and present - set(names) <= {*RECEIPTS, APPLE_ATTESTATION, 'checksums.txt.sig'}
+        and (APPLE_RECEIPT in present) == (APPLE_ATTESTATION in present),
         'unexpected release assets',
     )
     for asset in assets:
         bound = (4096 if asset['name'] == APPLE_ATTESTATION else
                  65536 if asset['name'].startswith('checksums.txt')
-                 or asset['name'] == APPLE_RECEIPT else MAX_ARCHIVE)
+                 or asset['name'] in RECEIPTS else MAX_ARCHIVE)
         require(
             asset.get('state') == 'uploaded'
             and type(asset.get('size')) is int
@@ -561,21 +602,24 @@ def asset_snapshot(release, tag):
 
 
 def rebuild_manifest(directory, tag):
-    """Bind the original six asset names to the locally transformed bytes."""
-    names = archive_names(tag)
+    """Bind the archives and installers to the locally transformed bytes."""
+    names = release_asset_names(tag)
     manifest = ''.join(f'{digest(directory / name)}  {name}\n' for name in names)
     (directory / 'checksums.txt').write_text(manifest, encoding='ascii')
 
 
-def replace_notarized_assets(runner, release, initial, directory, tag, *, manifest=False):
+def replace_notarized_assets(runner, release, initial, directory, tag, *, manifest=False, platform='apple'):
     """Replace exactly the current stage's assets on an unchanged draft.
 
     Each deletion uses the immutable asset ID. A partial remote write stops and
     requires operator reconciliation; it is never retried automatically.
     """
-    names = (['checksums.txt'] if manifest else
-             [f'citadel_{tag}_darwin_{arch}.tar.gz' for arch in ('amd64', 'arm64')])
-    added = ['checksums.txt.sig'] if manifest else [APPLE_RECEIPT, APPLE_ATTESTATION]
+    if manifest:
+        names, added = ['checksums.txt'], ['checksums.txt.sig']
+    elif platform == 'windows':
+        names, added = windows_asset_names(tag), [WINDOWS_RECEIPT]
+    else:
+        names, added = darwin_asset_names(tag), [APPLE_RECEIPT, APPLE_ATTESTATION]
     current = runner.api(f'releases/{release["id"]}')
     require(
         current['id'] == release['id']
@@ -609,12 +653,15 @@ def replace_notarized_assets(runner, release, initial, directory, tag, *, manife
     return actual
 
 
-def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
+def apple_receipt_from(directory, tag, source, release_id, ci_receipt, other_new=None):
     """Validate the closed Stage A attestation and bind its exact archive bytes.
 
     Apple assessments are recorded attestations from the maintainer, not an
     independent Apple-service verification on the manifest-signing machine.
+    `other_new` maps the Windows assets another stage may have replaced to the
+    digests that stage's own receipt claims; that stage validates them exactly.
     """
+    other_new = other_new or {}
     path = directory / APPLE_RECEIPT
     require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 65536,
             'stage A receipt is missing or oversized')
@@ -633,10 +680,10 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
             and type(record['release_id']) is int and record['release_id'] == release_id,
             'stage A receipt source mismatch')
     old = record['original_digests']
-    require(isinstance(old, dict) and set(old) == set(archive_names(tag))
+    require(isinstance(old, dict) and set(old) == set(release_asset_names(tag))
             and all(isinstance(x, str) and re.fullmatch('[0-9a-f]{64}', x) for x in old.values()),
             'invalid original stage A digests')
-    manifest = ''.join(f'{old[name]}  {name}\n' for name in archive_names(tag)).encode('ascii')
+    manifest = ''.join(f'{old[name]}  {name}\n' for name in release_asset_names(tag)).encode('ascii')
     require(hashlib.sha256(manifest).hexdigest() == ci_receipt['checksums_sha256'],
             'stage A original digests differ from the successful CI build')
     require(isinstance(record['darwin'], dict) and set(record['darwin']) == {'amd64', 'arm64'},
@@ -673,7 +720,11 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt):
                         raise Refused('stage A Mach-O signature metadata refused') from None
                     require(team == row['team_id'], 'stage A Mach-O signing team mismatch')
         else:
-            require(digest(directory / name) == old[name], 'non-Darwin asset changed after CI')
+            require(digest(directory / name) in (old[name], other_new.get(name)),
+                    'non-Darwin asset changed after CI')
+    for name in installer_names(tag):
+        require(digest(directory / name) in (old[name], other_new.get(name)),
+                'Windows installer changed after CI')
     require(record['darwin']['amd64']['team_id'] == record['darwin']['arm64']['team_id'],
             'stage A signing teams differ')
     return record
@@ -768,8 +819,140 @@ def verify_ci_darwin_binding(runner, directory, tag, ci_receipt, record):
             new_file.unlink(missing_ok=True)
 
 
-def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', publish=False):
+def manifest_digests(path, tag):
+    """Parse the CI manifest into {asset: sha256}. It is bound to the CI log receipt."""
+    rows = {}
+    for line in path.read_text(encoding='ascii').splitlines():
+        fields = line.split('  ')
+        require(len(fields) == 2 and re.fullmatch('[0-9a-f]{64}', fields[0]) and fields[1] not in rows,
+                'invalid CI manifest')
+        rows[fields[1]] = fields[0]
+    require(set(rows) == set(release_asset_names(tag)), 'CI manifest does not list the release assets')
+    return rows
+
+
+def load_receipt(path, label):
+    """Read one closed JSON receipt, refusing duplicate keys and oversize files."""
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 65536,
+            f'{label} receipt is missing or oversized')
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, f'duplicate {label} receipt field')
+            result[key] = value
+        return result
+    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
+
+
+def receipt_claims(directory, kind):
+    """Loose, never-trusted view of the digests another stage's receipt claims.
+
+    The owning validator checks each claim against the actual bytes; this only
+    lets the other validator accept an asset that stage legitimately replaced.
+    """
+    path = directory / (APPLE_RECEIPT if kind == 'apple' else WINDOWS_RECEIPT)
+    if not path.is_file():
+        return {}
+    try:
+        record = json.loads(path.read_text(encoding='utf-8'))
+        if kind == 'apple':
+            return {f'citadel_{record["tag"]}_darwin_{arch}.tar.gz': row['new_sha256']
+                    for arch, row in record['darwin'].items()}
+        return {name: row['new_sha256'] for name, row in record['windows'].items()}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_new=None):
+    """Validate the closed Windows stage attestation and bind its exact asset bytes.
+
+    The structural Authenticode check is not signature verification: the stage
+    verified signatures with osslsigncode, and this machine receives the receipt
+    digest from that operator out of band. `other_new` is as for the Apple check.
+    """
+    other_new = other_new or {}
+    record = load_receipt(directory / WINDOWS_RECEIPT, 'Windows stage')
+    require(isinstance(record, dict) and set(record) == {
+        'version', 'tag', 'commit', 'release_id', 'original_digests', 'windows'
+    }, 'invalid Windows stage receipt')
+    require(type(record['version']) is int and record['version'] == WINDOWS_RECEIPT_VERSION
+            and record['tag'] == tag and record['commit'] == source
+            and type(record['release_id']) is int and record['release_id'] == release_id,
+            'Windows stage receipt source mismatch')
+    old = record['original_digests']
+    require(isinstance(old, dict) and set(old) == set(release_asset_names(tag))
+            and all(isinstance(x, str) and re.fullmatch('[0-9a-f]{64}', x) for x in old.values()),
+            'invalid original Windows stage digests')
+    manifest = ''.join(f'{old[name]}  {name}\n' for name in release_asset_names(tag)).encode('ascii')
+    require(hashlib.sha256(manifest).hexdigest() == ci_receipt['checksums_sha256'],
+            'Windows stage original digests differ from the successful CI build')
+    names = windows_asset_names(tag)
+    require(isinstance(record['windows'], dict) and set(record['windows']) == set(names),
+            'invalid Windows stage asset set')
+    row_keys = {'unsigned_sha256', 'signed_sha256', 'signer_subject',
+                'signature_verified', 'eku_verified', 'timestamped'}
+    for name in names:
+        entry = record['windows'][name]
+        require(isinstance(entry, dict) and set(entry) == {'old_sha256', 'new_sha256', 'files'}
+                and all(isinstance(entry[k], str) and re.fullmatch('[0-9a-f]{64}', entry[k])
+                        for k in ('old_sha256', 'new_sha256'))
+                and entry['old_sha256'] == old[name] and isinstance(entry['files'], dict),
+                'invalid Windows stage asset entry')
+        require(digest(directory / name) == entry['new_sha256'], 'Windows stage asset digest mismatch')
+        zipped = name.endswith('.zip')
+        members = list(windows.ZIP_MEMBERS) if zipped else [name]
+        require(set(entry['files']) == set(members), 'invalid Windows stage file set')
+        for member in members:
+            row = entry['files'][member]
+            require(isinstance(row, dict) and set(row) == row_keys
+                    and all(isinstance(row[k], str) and re.fullmatch('[0-9a-f]{64}', row[k])
+                            for k in ('unsigned_sha256', 'signed_sha256'))
+                    and row['signature_verified'] is True and row['eku_verified'] is True
+                    and row['timestamped'] is True
+                    and isinstance(row['signer_subject'], str)
+                    and re.fullmatch(r'[\x20-\x7e]{1,512}', row['signer_subject'])
+                    and re.search(r'(?:^|,)\s*CN\s*=\s*AceTeam\s*(?:,|$)', row['signer_subject']),
+                    'Windows stage assessment was not accepted')
+            if not zipped:
+                require(row['unsigned_sha256'] == entry['old_sha256']
+                        and row['signed_sha256'] == entry['new_sha256'],
+                        'Windows stage setup digests are inconsistent')
+        if zipped:
+            try:
+                with zipfile.ZipFile(directory / name) as archive:
+                    infos = archive.infolist()
+                    require([i.filename for i in infos] == list(windows.ZIP_MEMBERS)
+                            and all(not i.is_dir() and 0 < i.file_size <= MAX_ARCHIVE for i in infos),
+                            'Windows stage archive member mismatch')
+                    for info in infos:
+                        row = entry['files'][info.filename]
+                        with archive.open(info) as member:
+                            data = member.read(info.file_size + 1)
+                        require(len(data) == info.file_size, 'Windows stage binary is truncated')
+                        require(hashlib.sha256(data).hexdigest() == row['signed_sha256'],
+                                'Windows stage binary digest mismatch')
+                        require(windows.pe_certificate_table(io.BytesIO(data), len(data)) is not None,
+                                'Windows stage binary carries no Authenticode signature')
+            except zipfile.BadZipFile:
+                raise Refused('Windows stage archive is invalid') from None
+        else:
+            with (directory / name).open('rb') as setup:
+                require(windows.pe_certificate_table(setup, (directory / name).stat().st_size) is not None,
+                        'Windows stage setup carries no Authenticode signature')
+    for platform, name in zip(PLATFORMS, archive_names(tag)):
+        if platform.startswith('darwin_'):
+            require(digest(directory / name) in (old[name], other_new.get(name)),
+                    'macOS asset changed after CI')
+        elif platform.startswith('linux_'):
+            require(digest(directory / name) == old[name], 'Linux asset changed after CI')
+    return record
+
+
+def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', publish=False,
+               windows_stage=None):
     archive_names(tag)
+    require(not (notarize and windows_stage is not None), 'run one stage at a time')
+    stage = notarize or windows_stage is not None
     if notarize:
         notary.valid_profile(notary_profile)
         require(sys.platform == 'darwin', 'Apple-only stage requires macOS')
@@ -780,11 +963,12 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
     require(len(releases) == 1, 'expected one release for the tag')
     release = runner.api(f'releases/{releases[0]["id"]}')
     initial = asset_snapshot(release, tag)
-    if notarize:
+    if stage:
         require(
             release.get('draft') is True and 'checksums.txt.sig' not in initial
-            and APPLE_RECEIPT not in initial,
-            'notarization requires an unsigned draft; reconcile partial work manually',
+            and (APPLE_RECEIPT if notarize else WINDOWS_RECEIPT) not in initial,
+            'a platform stage requires an unsigned draft without its own receipt; '
+            'reconcile partial work manually',
         )
     receipt = receipt_from(release['body'])
     require(receipt['tag'] == tag, 'draft tag/source mismatch')
@@ -832,29 +1016,44 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
                     'downloaded asset differs from the draft snapshot')
         checksums = directory / 'checksums.txt'
         notarized_digest = notarized_manifest_digest(release['body'])
-        if notarize:
-            require(notarized_digest is None, 'Apple-only stage requires an unsigned CI draft')
-        elif APPLE_RECEIPT in initial:
-            expected = os.environ.get('CITADEL_APPLE_STAGE_A_SHA256', '')
-            actual = digest(directory / APPLE_RECEIPT)
-            require(not expected or (re.fullmatch('[0-9a-f]{64}', expected) is not None
-                                    and actual == expected),
-                    'explicit stage A receipt digest disagrees with attestation')
-            runner.run(
-                ['go', 'run', './scripts/releasesign', 'verify-attest',
-                 '--tag', tag, '--release-id', str(release['id']),
-                 '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
-                 '--sig', str(directory / APPLE_ATTESTATION)],
-                timeout=120,
-            )
-            record = apple_receipt_from(directory, tag, source, release['id'], receipt)
-            verify_ci_darwin_binding(runner, directory, tag, receipt, record)
+        if stage:
+            # The other platform's receipt, if present, is validated by the
+            # manifest-signing step; a stage only checks its own inputs.
+            require(notarized_digest is None, 'a platform stage requires an unsigned CI draft')
         else:
-            require(not release['draft'] and 'checksums.txt.sig' in initial,
-                    'stage A receipt is missing; run the Apple-only stage first')
+            if APPLE_RECEIPT in initial:
+                expected = os.environ.get('CITADEL_APPLE_STAGE_A_SHA256', '')
+                actual = digest(directory / APPLE_RECEIPT)
+                require(not expected or (re.fullmatch('[0-9a-f]{64}', expected) is not None
+                                        and actual == expected),
+                        'explicit stage A receipt digest disagrees with attestation')
+                runner.run(
+                    ['go', 'run', './scripts/releasesign', 'verify-attest',
+                     '--tag', tag, '--release-id', str(release['id']),
+                     '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
+                     '--sig', str(directory / APPLE_ATTESTATION)],
+                    timeout=120,
+                )
+                apple_record = apple_receipt_from(
+                    directory, tag, source, release['id'], receipt,
+                    receipt_claims(directory, 'windows'))
+                verify_ci_darwin_binding(runner, directory, tag, receipt, apple_record)
+            else:
+                require(not release['draft'] and 'checksums.txt.sig' in initial,
+                        'stage A receipt is missing; run the Apple-only stage first')
+            if WINDOWS_RECEIPT in initial:
+                expected = os.environ.get('CITADEL_WINDOWS_STAGE_SHA256', '')
+                require(re.fullmatch('[0-9a-f]{64}', expected) is not None
+                        and digest(directory / WINDOWS_RECEIPT) == expected,
+                        'Windows stage receipt requires the digest from the Windows-stage operator')
+                windows_receipt_from(directory, tag, source, release['id'], receipt,
+                                     receipt_claims(directory, 'apple'))
+            else:
+                require(not release['draft'] and 'checksums.txt.sig' in initial,
+                        'Windows stage receipt is missing; run the Windows stage first')
         if notarized_digest is not None:
             require(
-                not notarize and 'checksums.txt.sig' in initial,
+                not stage and 'checksums.txt.sig' in initial,
                 'notarized draft is incomplete; reconcile before retrying',
             )
         require(
@@ -862,7 +1061,15 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             'checksums differ from the notarized release manifest'
             if notarized_digest else 'checksums differ from the successful CI build',
         )
-        if APPLE_RECEIPT in initial and 'checksums.txt.sig' not in initial:
+        staged = APPLE_RECEIPT in initial or WINDOWS_RECEIPT in initial
+        if stage:
+            originals = manifest_digests(checksums, tag)
+            # The other stage may already have replaced its assets, so this
+            # stage's inputs are bound to the CI manifest individually.
+            own = darwin_asset_names(tag) if notarize else windows_asset_names(tag)
+            require(all(digest(directory / name) == originals[name] for name in own),
+                    'stage inputs differ from the successful CI build')
+        if staged and 'checksums.txt.sig' not in initial:
             require(not publish, 'sign the staged manifest before publication')
             rebuild_manifest(directory, tag)
         runner.run(
@@ -880,8 +1087,22 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             ],
             timeout=300,
         )
+        if windows_stage is not None:
+            rows = windows_stage.sign_assets(
+                runner, directory, tag,
+                [n for n in windows_asset_names(tag) if n.endswith('.zip')], installer_names(tag))
+            for name in windows_asset_names(tag):
+                rows[name].update(old_sha256=originals[name], new_sha256=digest(directory / name))
+            record = {'version': WINDOWS_RECEIPT_VERSION, 'tag': tag, 'commit': source,
+                      'release_id': release['id'], 'original_digests': originals, 'windows': rows}
+            (directory / WINDOWS_RECEIPT).write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
+            windows_receipt_from(directory, tag, source, release['id'], receipt,
+                                 receipt_claims(directory, 'apple'))
+            replace_notarized_assets(runner, release, initial, directory, tag, platform='windows')
+            print('Windows stage complete. Draft retained for manifest signing on the release machine.')
+            print('WINDOWS_STAGE_SHA256=' + digest(directory / WINDOWS_RECEIPT))
+            return
         if notarize:
-            originals = {name: digest(directory / name) for name in archive_names(tag)}
             metadata = notary.notarize_archives(runner, directory, tag, notary_profile)
             record = {'version': APPLE_RECEIPT_VERSION, 'tag': tag, 'commit': source, 'release_id': release['id'],
                       'original_digests': originals, 'darwin': metadata}
@@ -889,7 +1110,8 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
                 name = f'citadel_{tag}_darwin_{arch}.tar.gz'
                 record['darwin'][arch].update(old_sha256=originals[name], new_sha256=digest(directory / name))
             (directory / APPLE_RECEIPT).write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
-            apple_receipt_from(directory, tag, source, release['id'], receipt)
+            apple_receipt_from(directory, tag, source, release['id'], receipt,
+                               receipt_claims(directory, 'windows'))
             runner.run(
                 ['go', 'run', './scripts/releasesign', 'attest',
                  '--tag', tag, '--release-id', str(release['id']),
@@ -951,7 +1173,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             and asset_snapshot(current, tag) == initial,
             'draft changed during signing',
         )
-        if APPLE_RECEIPT in initial and 'checksums.txt.sig' not in initial:
+        if staged and 'checksums.txt.sig' not in initial:
             snapshot = replace_notarized_assets(runner, release, initial, directory, tag, manifest=True)
             notarized_body = (
                 release['body'].rstrip() + '\n' + NOTARIZED_MARKER + digest(checksums) + '\n'
@@ -1146,6 +1368,11 @@ def main():
     apple.add_argument('--notary-profile', default='citadel-notary')
     preflight = commands.add_parser('preflight')
     preflight.add_argument('--notary-profile', default='citadel-notary')
+    windows_stage = commands.add_parser('windows')
+    windows_stage.add_argument('tag')
+    windows_stage.add_argument('--endpoint', required=True)
+    windows_stage.add_argument('--account', required=True)
+    windows_stage.add_argument('--profile', required=True)
     publication = commands.add_parser('publish')
     publication.add_argument('tag')
     args = parser.parse_args()
@@ -1160,14 +1387,19 @@ def main():
             with stage_a_lock():
                 sign_draft(runner, args.tag, notarize=True,
                            notary_profile=args.notary_profile)
+        elif args.command == 'windows':
+            archive_names(args.tag)
+            require(os.environ.get('GITHUB_ACTIONS') != 'true', 'signing is forbidden in CI')
+            signer = windows.prepare(args.endpoint, args.account, args.profile, os.environ)
+            sign_draft(runner, args.tag, windows_stage=signer)
         else:
             sign_draft(runner, args.tag, notarize=args.command == 'apple',
                        notary_profile=getattr(args, 'notary_profile', 'citadel-notary'),
                        publish=args.command == 'publish')
-    except (Refused, notary.Refused, version.VersionError) as error:
+    except (Refused, notary.Refused, windows.Refused, version.VersionError) as error:
         print(f'Release refused: {error}. No automatic retries.', file=sys.stderr)
         return 1
-    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError):
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile):
         print(
             'Release refused. Inspect CI/draft state before retrying. '
             'No automatic retries.',

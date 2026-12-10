@@ -604,6 +604,13 @@ func gatherStatusData() (dashboard.StatusData, error) {
 	}
 
 	// Network status
+	meshState, meshMarker := meshControlSnapshot(network.GetNodeConfigDir(), time.Now())
+	data.MeshControlState = string(meshState)
+	data.MeshControlConnected = meshState == network.MeshControlConnected
+	if meshMarker != nil {
+		data.MeshControlLastCheckAt = meshMarker.LastCheckAt
+		data.MeshControlLastMapUpdateAt = meshMarker.LastMapUpdateAt
+	}
 	if network.HasState() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -621,13 +628,10 @@ func gatherStatusData() (dashboard.StatusData, error) {
 		// Get peers
 		myIP, _ := network.GetGlobalIPv4()
 		if peers, err := network.GetGlobalPeers(ctx); err == nil {
+			peers, data.PeersSource = applyPeerProtocols(peers)
 			for _, peer := range peers {
 				if peer.IP != myIP {
-					peerInfo := dashboard.PeerInfo{
-						Hostname: peer.Hostname,
-						IP:       peer.IP,
-						Online:   peer.Online,
-					}
+					peerInfo := dashboardPeerFrom(peer)
 
 					// Ping online peers
 					if peer.Online {
@@ -665,6 +669,16 @@ func gatherStatusData() (dashboard.StatusData, error) {
 	}
 
 	return data, nil
+}
+
+// dashboardPeerFrom projects a mesh peer onto the status/JSON peer entry.
+func dashboardPeerFrom(peer network.PeerInfo) dashboard.PeerInfo {
+	return dashboard.PeerInfo{
+		Hostname: peer.Hostname,
+		IP:       peer.IP,
+		Online:   peer.Online,
+		Protocol: peer.Protocol,
+	}
 }
 
 func dashboardServiceStatus(check managedServiceHealth) dashboard.ServiceStatus {
@@ -1120,6 +1134,10 @@ func manifestToNodeCapabilities(mc *ManifestCapabilities) *capabilities.NodeCapa
 }
 
 func printNetworkInfo(w *tabwriter.Writer, manifest *CitadelManifest) {
+	// The worker's marker is the authority for the control-plane session; the
+	// status process's own backend is not (issue #1497).
+	printMeshControlPlane(w, network.GetNodeConfigDir(), time.Now())
+
 	// Check if we have network state
 	if !network.HasState() {
 		fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Connection"), badColor.Sprint("🔴 OFFLINE (Not logged in)"))
@@ -1190,6 +1208,7 @@ func printPeerInfo(w *tabwriter.Writer) {
 	}
 
 	// Filter out ourselves from the peer list
+	peers, peersSource := applyPeerProtocols(peers)
 	var otherPeers []network.PeerInfo
 	for _, peer := range peers {
 		if peer.IP != myIP {
@@ -1203,6 +1222,7 @@ func printPeerInfo(w *tabwriter.Writer) {
 	}
 
 	fmt.Fprintf(w, "  %s:\n", labelColor.Sprint("Peers"))
+	fmt.Fprintf(w, "    (%s)\n", peersSourceNote(peersSource))
 	for _, peer := range otherPeers {
 		statusStr := badColor.Sprint("⚫")
 		extraInfo := ""
@@ -1234,6 +1254,10 @@ func printPeerInfo(w *tabwriter.Writer) {
 		peerDisplay := peer.Hostname
 		if peer.IP != "" {
 			peerDisplay = fmt.Sprintf("%s %s", peer.Hostname, peer.IP)
+		}
+
+		if peer.Protocol != "" {
+			extraInfo += fmt.Sprintf(" {%s}", peer.Protocol)
 		}
 
 		fmt.Fprintf(w, "    %s %s%s\n", statusStr, peerDisplay, extraInfo)
@@ -1354,6 +1378,11 @@ func printServiceInfo(w *tabwriter.Writer) {
 				statusStr += fmt.Sprintf(" (%s)", strings.Join(models, ", "))
 			}
 			fmt.Fprintf(w, "  - %s:\t%s\n", service.Name, statusStr)
+		case check.OK && check.State == "preempted":
+			fmt.Fprintf(w, "  - %s:\t%s\n", service.Name, warnColor.Sprintf("⏸️  PREEMPTED (GPU held by %s)", service.PreemptedBy))
+			if service.PreemptReason != "" {
+				fmt.Fprintf(w, "    reason: %s\n", service.PreemptReason)
+			}
 		case check.OK:
 			fmt.Fprintf(w, "  - %s:\t%s\n", service.Name, labelColor.Sprint("⚫ STOPPED (desired)"))
 		default:
@@ -1370,9 +1399,19 @@ func printServiceInfo(w *tabwriter.Writer) {
 			}
 		}
 
+		if summary := gpuArbitrationSummary(service); summary != "" {
+			fmt.Fprintf(w, "    gpu: %s\n", summary)
+		}
+
+		// aceteam-ai/citadel-cli#2200: show the llama-server extra_args a start of
+		// this service applies (or the refusal it would hit).
+		if summary := extraArgsSummary(service); summary != "" {
+			fmt.Fprintf(w, "    extra_args: %s\n", summary)
+		}
+
 		// aceteam-ai/citadel-cli#1023: warn when an embedded engine is published
 		// on all interfaces with no auth of its own (an opt-in `bind: all`, or an
-		// engine defaulting to all-interfaces like ollama).
+		// an engine explicitly bound to all interfaces).
 		if warning := serviceBindExposureWarning(service, configDir); warning != "" {
 			fmt.Fprintf(w, "    %s %s\n", warnColor.Sprint("⚠️  network exposure:"), warning)
 		}

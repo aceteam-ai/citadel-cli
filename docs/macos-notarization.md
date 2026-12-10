@@ -104,8 +104,14 @@ Consumers must require a successful stage A command exit.
 ### Stage B: manifest signing, on the release machine
 
 ```bash
+export CITADEL_WINDOWS_STAGE_SHA256='paste-windows-stage-sha256-here'
 scripts/release.sh --sign-draft vX.Y.Z
 ```
+
+The Windows stage ([windows-code-signing.md](windows-code-signing.md)) is also
+required and may run before or after Stage A. Where this document says the
+other archives still match CI, the Windows assets may instead match the digests
+pinned by the Windows receipt.
 
 Stage B verifies the CI provenance again, then verifies the detached stage A
 signature against its local pinned public key before using the offline release

@@ -20,11 +20,28 @@
     if (enrollPosture) enrollPosture.textContent = text || "Check the current permission settings below before allowing agents to use this PC.";
   }
 
+  function renderPasscode(st) {
+    const button = $("perm-passcode");
+    if (!button) return;
+    button.hidden = !st.available;
+    button.textContent = "Set passcode...";
+    const status = $("perm-passcode-state");
+    if (!status) return;
+    status.hidden = !st.available;
+    status.textContent = !st.available ? "" : st.passcode ?
+      "A passcode is set for this PC." : "Set a passcode before allowing commands.";
+  }
+
   function render(st) {
     box.hidden = !st.available;
+    renderPasscode(st);
+    if ($("advanced-passcode")) $("advanced-passcode").hidden = !st.available || !!st.passcode;
+    if (window.citadelSetupConnected) window.citadelSetupConnected(st.available);
     if (!st.available) { renderPosture(""); return; }
     $("perm-files").checked = !!st.files;
     $("perm-shell").checked = !!st.shell;
+    if ($("perm-browse-state")) $("perm-browse-state").textContent = st.public_only ? "On" : "Check settings";
+    if ($("perm-other-state")) $("perm-other-state").textContent = st.console || st.desktop ? "On outside this page" : "Off";
     $("perm-workspace").textContent = st.workspace || "the Citadel workspace folder";
     const roots = Array.isArray(st.authorized_roots) ? st.authorized_roots.filter(root => typeof root === "string" && root.length > 0) : [];
     const folders = "Configured extra read folders: " + (roots.length ? roots.join("; ") : "none reported") + ".";
@@ -60,9 +77,7 @@
     const enabled = input.checked;
     const body = { confirm: true, surface, enabled };
     if (surface === "shell" && enabled) {
-      const ok = window.confirm("Allow AceTeam agents to run commands on this PC?\n\n" +
-        "Commands run with the Citadel worker's permissions and can read, change or delete anything it can. " +
-        "Allow this only for a task that needs it, and turn it off afterwards.");
+      const ok = await confirmShell();
       if (!ok) { input.checked = false; return; }
       body.confirm_shell = true;
     }
@@ -85,8 +100,42 @@
     busy = false;
   }
 
+  async function confirmShell() {
+    const title = "Let AceTeam agents run commands?";
+    const copy = "Commands can read, change or delete anything Citadel can. Turn this on only for a task that needs it, and off afterwards.";
+    if (window.citadelSetupDialog) return window.citadelSetupDialog(title, copy, "Allow commands");
+    // The viewer shares this script but has no setup dialog. Give it the same
+    // in-page second confirmation without weakening its existing POST guard.
+    const dialog = document.createElement("dialog");
+    if (!dialog.showModal) return false;
+    const heading = document.createElement("h2"); heading.textContent = title;
+    heading.id = "viewer-command-dialog-title";
+    dialog.setAttribute("aria-labelledby", heading.id);
+    const text = document.createElement("p"); text.textContent = copy;
+    const cancel = document.createElement("button"); cancel.textContent = "Cancel";
+    const allow = document.createElement("button"); allow.textContent = "Allow commands";
+    dialog.append(heading, text, cancel, allow);
+    document.body.appendChild(dialog);
+    const previous = document.activeElement;
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = accepted => {
+        if (settled) return;
+        settled = true;
+        dialog.close(); dialog.remove();
+        if (previous?.focus) previous.focus({ preventScroll: true });
+        resolve(accepted);
+      };
+      cancel.onclick = () => finish(false);
+      allow.onclick = () => finish(true);
+      dialog.oncancel = event => { event.preventDefault(); finish(false); };
+      dialog.showModal(); cancel.focus();
+    });
+  }
+
   $("perm-files").onchange = () => change("files", $("perm-files"));
   $("perm-shell").onchange = () => change("shell", $("perm-shell"));
+  window.citadelPermissionRefresh = load;
   load();
   setInterval(load, 10000);
 })();

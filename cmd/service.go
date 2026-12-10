@@ -54,6 +54,33 @@ func composeEnv() []string {
 	return append(env, svcports.HostPortEnv()...)
 }
 
+// composeEnvProbe returns the environment for READ-ONLY compose invocations
+// (`ps` health probes): identical to composeEnv -- workspace plus the citadel
+// host-port vars a `:?`-guarded file interpolates -- except the workspace is
+// resolved with workspaceDirPathAbs, which creates nothing and warns on
+// nothing (aceteam-ai/citadel-cli#2067). A health probe must not materialize
+// the workspace directory as a side effect.
+func composeEnvProbe() []string {
+	env := os.Environ()
+	if ws := workspaceDirPathAbs(); ws != "" {
+		env = append(env, "CITADEL_WORKSPACE="+ws)
+	}
+	return append(env, svcports.HostPortEnv()...)
+}
+
+// requireWorkspaceForComposeUp refuses a compose-up path when the node
+// workspace cannot be resolved (aceteam-ai/citadel-cli#2067). A citadel path
+// that runs compose with an unresolved workspace would inject no
+// CITADEL_WORKSPACE, and a workspace-binding compose file (meeting's
+// ${CITADEL_WORKSPACE:-...} default) then binds the home default of whoever
+// runs compose -- a silent fail-open. Refuse loudly instead.
+func requireWorkspaceForComposeUp() error {
+	if resolveWorkspaceDir() == "" {
+		return fmt.Errorf("cannot resolve the node workspace; refusing to run compose -- a workspace bind would silently fall back to the compose file's default (#2067)")
+	}
+	return nil
+}
+
 // composeCommand builds an *exec.Cmd for a `docker/podman compose` invocation
 // against a citadel-owned compose file, guaranteeing the two invariants every
 // cmd/ (CLI + TUI) compose call site needs:
@@ -111,6 +138,10 @@ func removeLegacyCitadelProject(name string) {
 	compose.RemoveLegacyProjectContainers(rt.EngineBin, name)
 }
 
+// removeLegacyCitadelProjectFn is the seam tests use to observe whether the
+// legacy-project cleanup (an engine call) ran, without a real container engine.
+var removeLegacyCitadelProjectFn = removeLegacyCitadelProject
+
 // prepareCacheDirectories creates the cache directories for all services.
 func prepareCacheDirectories() error {
 	cacheBase, err := cacheBaseDirectory()
@@ -166,7 +197,7 @@ func startService(serviceName, composeFilePath string, gpuCount ...func() int) e
 
 // launched is notified only after a successful compose-up, never for adoption
 // or an already-running shortcut. Boot uses it to record teardown ownership.
-func startServiceForHost(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), launched ...func()) error {
+func startServiceForHost(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), launched ...func()) (retErr error) {
 	if adopted, err := serviceStartAdmissionForHost(serviceName, probe, adopt); adopted || err != nil {
 		return err
 	}
@@ -189,7 +220,8 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	if bindErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, bindErr)
 	}
-	composeProcessEnv, policyErr := composeEnvForStrictServiceStart(serviceName, manifestSvc, bindEnv)
+	storeCfg := nodeModelStoreConfig()
+	composeProcessEnv, policyErr := composeEnvForStrictServiceStart(serviceName, manifestSvc, bindEnv, storeCfg)
 	if policyErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, policyErr)
 	}
@@ -202,8 +234,18 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 
 	// Warn (never refuse) when an embedded engine will be published on all
 	// interfaces (aceteam-ai/citadel-cli#1023) -- either an opt-in `bind: all` or
-	// an engine whose compose defaults to all-interfaces (ollama). Reads the
+	// an engine whose compose explicitly publishes on all interfaces. Reads the
 	// materialized compose so a hand-edit is reflected too.
+	if len(manifestSvc.ExtraArgs) > 0 {
+		if err := requireComposeConsumesExtraArgs(serviceName, composeFilePath); err != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, err)
+		}
+	}
+	if _, hasStore := storeCfg.Roots[serviceName]; hasStore {
+		if err := requireComposeConsumesModelStore(serviceName, composeFilePath); err != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, err)
+		}
+	}
 	if composeContent, readErr := os.ReadFile(composeFilePath); readErr == nil {
 		if warning := engineBindExposureWarning(serviceName, string(composeContent), bindEnv); warning != "" {
 			fmt.Printf("   ⚠️  %s\n", warning)
@@ -336,6 +378,17 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 			}
 		}
 	}
+
+	// GPU admission for a service with a gpu block: stop lower-priority
+	// preemptible services on the GPU, or refuse with the shortfall instead
+	// of starting an engine that would spill to the CPU.
+	// Finish runs the post-start placement check and, when the start fails,
+	// restarts the services admission stopped for it.
+	gpuStart, admitErr := beginGPUStart("", serviceName, manifestSvc, false)
+	if admitErr != nil {
+		return admitErr
+	}
+	defer func() { retErr = gpuStart.Finish(retErr) }()
 
 	// Start the service (container either doesn't exist or was just removed)
 	sandboxOverridePath := sandboxOverridePathFor(composeFilePath)
@@ -792,7 +845,7 @@ func startNativeService(serviceName, configDir string) error {
 
 // A successful already-serving shortcut does not transfer process ownership to
 // the caller. Report a launch only after our new process becomes ready.
-func startNativeServiceWithOwnership(serviceName, configDir string) (bool, error) {
+func startNativeServiceWithOwnership(serviceName, configDir string) (launched bool, retErr error) {
 	// Check if it is already SERVING, not merely that a matching process exists
 	// (issue #649). A dead engine with a lingering process match used to take
 	// this branch and report success, leaving the node advertising an engine
@@ -801,6 +854,15 @@ func startNativeServiceWithOwnership(serviceName, configDir string) (bool, error
 		fmt.Printf("   ✅ Service %s is already running.\n", serviceName)
 		return false, nil
 	}
+
+	// A native engine with a gpu block goes through GPU admission like a
+	// container does.
+	manifestSvc, _ := manifestServiceFor(serviceName)
+	gpuStart, admitErr := beginGPUStart(configDir, serviceName, manifestSvc, false)
+	if admitErr != nil {
+		return false, admitErr
+	}
+	defer func() { retErr = gpuStart.Finish(retErr) }()
 
 	// Get log directory
 	homeDir, err := platform.HomeDir("")

@@ -11,6 +11,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
@@ -54,7 +55,7 @@ type Service struct {
 	// defaults to all-interfaces). "all" (or "0.0.0.0") opts the engine into an
 	// all-interfaces (0.0.0.0) host publish; "loopback" (or "127.0.0.1") pins it
 	// to localhost-only. Empty/absent => the compose default applies (loopback for
-	// the 5 engines, all-interfaces for ollama). Only services.BindEnvVarName
+	// all engines, including ollama). Only services.BindEnvVarName
 	// hatch-capable engines honor it; it is injected as CITADEL_<SVC>_BIND at
 	// `docker compose up` via services.BindEnv. See services/bind.go.
 	Bind string `yaml:"bind,omitempty"`
@@ -90,6 +91,69 @@ type Service struct {
 	// manifest rewrite does not silently drop it -- the #528/#850 field-drop
 	// failure mode.
 	Threads *int `yaml:"threads,omitempty"`
+	// ExtraArgs (aceteam-ai/citadel-cli#2200) are extra llama-server flags for
+	// the embedded llamacpp and bonsai engines, one argument per list entry
+	// (e.g. ["--jinja", "-c", "65536", "-ot", "per_layer_token_embd=CPU"]).
+	// services.ValidateExtraArgs owns the allowlist; a refused flag fails the
+	// start naming the flag. Injected as CITADEL_<SVC>_EXTRA_ARGS at `docker
+	// compose up` via services.ExtraArgsComposeEnv. Modeled here (and in
+	// internal/jobs' two manifest structs) so a manifest rewrite does not
+	// silently drop it -- the #528/#850 field-drop failure mode.
+	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// GPU is the optional per-service GPU arbitration block (vram_mb,
+	// priority, preemptible); see status.GPURequirement. Read by
+	// internal/jobs' admission before a start. Modeled here (and in
+	// internal/jobs' two manifest structs) so a manifest rewrite does not drop
+	// it.
+	GPU *status.GPURequirement `yaml:"gpu,omitempty"`
+	// PreemptedBy / PreemptReason record that GPU admission stopped this
+	// service to make room for a higher-priority one. They are written by
+	// internal/jobs and are deliberately separate from DesiredStatus: a
+	// preempted service still wants to run, so it is restarted when its
+	// preemptor stops, while an operator stop (desired_status: stopped) is
+	// never undone. Boot paths skip a service whose preemptor is still
+	// installed and not operator-stopped (servicePreemptionHeld).
+	PreemptedBy   string `yaml:"preempted_by,omitempty"`
+	PreemptReason string `yaml:"preempt_reason,omitempty"`
+}
+
+// servicePreemptionHeld reports whether boot and health paths must leave s
+// down because GPU admission preempted it for a service that is still
+// installed and not operator-stopped. A marker naming a service that is gone
+// or desired-stopped is stale: the GPU it was holding is free, so s starts as
+// usual (and a successful start clears the marker).
+func servicePreemptionHeld(manifest *CitadelManifest, s Service) (string, bool) {
+	by := strings.TrimSpace(s.PreemptedBy)
+	if by == "" || manifest == nil {
+		return "", false
+	}
+	for _, other := range manifest.Services {
+		if other.Name == by {
+			return by, !serviceStartDisabled(other)
+		}
+	}
+	return "", false
+}
+
+// refreshManifestService re-reads the manifest in configDir and returns it
+// with service's current entry. Loops that start services one by one use it
+// so a service an earlier start in the same pass preempted (or an operator
+// stopped meanwhile) is judged by its current markers. On a read error, or
+// when the service is gone from the manifest, the inputs are returned as-is.
+func refreshManifestService(configDir string, manifest *CitadelManifest, service Service) (*CitadelManifest, Service) {
+	if configDir == "" {
+		return manifest, service
+	}
+	fresh, err := readManifestAt(configDir)
+	if err != nil {
+		return manifest, service
+	}
+	for _, s := range fresh.Services {
+		if s.Name == service.Name {
+			return fresh, s
+		}
+	}
+	return manifest, service
 }
 
 // serviceStartDisabled reports whether a service is marked "stopped" and must be
@@ -161,6 +225,17 @@ type CitadelManifest struct {
 	// missing from passwd is an honest resolve error (probe reports Unknown), never
 	// a silent fallback to another account.
 	AgentsProbeUser string `yaml:"agents_probe_user,omitempty"`
+	// ModelStore (aceteam-ai/citadel-cli#2203) maps an engine name (llamacpp,
+	// bonsai) to the absolute host directory it serves models from, instead of
+	// the Citadel-owned ~/citadel-cache/<engine>. services.ResolveModelStore is
+	// the one authority for what a configured path means (refusals, layout,
+	// ownership); the compose mount and MODEL_CACHE_PULL both read it. Unset =>
+	// the default, unchanged. Modeled here and in internal/jobs' manifest structs
+	// so a manifest rewrite does not silently drop it (the #528/#850 failure).
+	ModelStore map[string]string `yaml:"model_store,omitempty"`
+	// ModelStoreAllowForeignOwner lists engines whose model_store may be owned
+	// by another user. Citadel never writes such a store and mounts it read-only.
+	ModelStoreAllowForeignOwner []string `yaml:"model_store_allow_foreign_owner,omitempty"`
 }
 
 // manifestPinnedServices returns the pinned_services allowlist for a manifest,
@@ -623,6 +698,18 @@ func containsTag(tags []string, tag string) bool {
 	return false
 }
 
+// logComposeSwitch records a host-template switch in the dated log file and
+// always echoes it to stderr. Boot, module and control-center starts run under
+// systemd, where journald captures stderr; cmd.Log only prints to a console in
+// --debug, so a GPU/CPU switch would otherwise be invisible in the journal
+// (aceteam-ai/citadel-cli#1545).
+func logComposeSwitch(format string, args ...any) {
+	Log(format, args...)
+	if !debugMode {
+		fmt.Fprintf(os.Stderr, "[CITADEL] "+format+"\n", args...)
+	}
+}
+
 // ensureComposeFile ensures the compose file exists in the services directory.
 // If absent, it extracts the host-selected embedded compose. On Linux, known
 // Ollama/llama.cpp templates also track CPU/GPU changes on subsequent starts.
@@ -647,7 +734,7 @@ func ensureComposeFileForHost(configDir, serviceName, goos string, gpuCount func
 	selection := services.SelectComposeForHost(serviceName, goos, gpuCount)
 	content, embedded := selection.Content, selection.Embedded
 	if embedded && goos == "linux" && !selection.PreserveExisting {
-		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, serviceName, content, resolveNodeDirOverride(), Log); err != nil {
+		if _, err := compose.ReconcileCPUComposeOnDisk(destPath, serviceName, content, resolveNodeDirOverride(), logComposeSwitch); err != nil {
 			return fmt.Errorf("reconcile host compose for %q: %w", serviceName, err)
 		}
 	}

@@ -174,6 +174,12 @@ that nothing about the v1 bytes moved.
 
 ## 2. The three content digests
 
+> Work receipts (`action: index` / `embed_served` / `inference`) hash a separate
+> opaque manifest with Go `json.Marshal`. See
+> [`work-receipt-manifest-encoding.md`](./work-receipt-manifest-encoding.md) for
+> the exact off-node recomputation rules (sorted keys, HTML escaping, float
+> formatting).
+
 ### 2.1 `output_sha256` — settled
 
 `sha256:` + hex(sha256(UTF-8 bytes of `result.Output["content"]`)). The node

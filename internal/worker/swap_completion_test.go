@@ -44,7 +44,7 @@ func TestSwapCompletionAccountsEvictionBeforeNextAdmission(t *testing.T) {
 	var pauseClock atomic.Bool
 	ctrl := &swapCompletionBarrierController{mockSwapController: base, afterStart: func() { pauseClock.Store(true) }}
 	m := newTestManager(ctrl)
-	m.requiredVRAM = func(string) uint64 { return 10 << 30 }
+	m.requiredVRAM = func(string, string) uint64 { return 10 << 30 }
 	m.diskMetrics = func() status.SystemMetrics { return status.SystemMetrics{} }
 	m.waitBudget = time.Second
 	clock := time.Date(2026, 10, 22, 0, 0, 0, 0, time.UTC)

@@ -45,8 +45,25 @@ func (s *Server) isSelfOrigin(r *http.Request) bool {
 	if !ok || src.IsLoopback() || src.IsUnspecified() {
 		return false
 	}
+	selfIPs := s.selfMeshIPs()
+	if !meshDestination(r, selfIPs) {
+		return false
+	}
+	for _, self := range selfIPs {
+		self = self.Unmap()
+		if self.IsValid() && !self.IsLoopback() && !self.IsUnspecified() && self == src {
+			return true
+		}
+	}
+	return false
+}
+
+// meshDestination verifies that a request arrived on one of this node's
+// assigned mesh addresses. A verified mesh source alone is insufficient when
+// the status listener is also bound to LAN interfaces.
+func meshDestination(r *http.Request, selfIPs []netip.Addr) bool {
 	// The connection must also have ARRIVED on the node's own mesh address.
-	// The status server binds every interface, and the WireGuard source check
+	// The status server can bind LAN interfaces, and the WireGuard source check
 	// only holds on the mesh listener; a LAN connection carrying the mesh IP as
 	// its source arrives on the LAN address and is refused here.
 	la, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
@@ -57,16 +74,16 @@ func (s *Server) isSelfOrigin(r *http.Request) bool {
 	if !ok {
 		return false
 	}
-	srcSelf, dstSelf := false, false
-	for _, self := range s.selfMeshIPs() {
+	for _, self := range selfIPs {
+		self = self.Unmap()
 		if !self.IsValid() || self.IsLoopback() || self.IsUnspecified() {
 			continue
 		}
-		self = self.Unmap()
-		srcSelf = srcSelf || self == src
-		dstSelf = dstSelf || self == dst
+		if self == dst {
+			return true
+		}
 	}
-	return srcSelf && dstSelf
+	return false
 }
 
 // addrIP parses the IP out of a "host:port" (or bare host) address string.

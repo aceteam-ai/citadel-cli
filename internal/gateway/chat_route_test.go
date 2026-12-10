@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -101,9 +102,8 @@ func TestChatCompletionsRoutesToServingEngine(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"Bonsai-27B-Q1_0.gguf","messages":[{"role":"user","content":"hi"}]}`))
-	req.RemoteAddr = "1.2.3.4:5678"
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
@@ -138,7 +138,7 @@ func TestChatCompletionsSubstringMatch(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"bonsai-27b"}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("substring alias should route: status = %d, body=%s", w.Code, w.Body.String())
@@ -172,7 +172,7 @@ func TestChatCompletionsStreamingForwardsSSE(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"Qwen/Qwen2.5-7B","stream":true}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", w.Code)
@@ -203,7 +203,7 @@ func TestChatCompletionsUnknownModel404(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"does-not-exist"}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", w.Code)
@@ -248,7 +248,7 @@ func TestChatCompletionsRunningMatchSkipsSwapper(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"Qwen/Qwen2.5-7B"}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
@@ -282,7 +282,7 @@ func TestChatCompletionsInstalledFallbackWarms(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"Bonsai-27B-Q1_0.gguf"}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503; body=%s", w.Code, w.Body.String())
@@ -350,7 +350,7 @@ func TestChatCompletionsInstalledFallbackAlreadyResidentAfterCheck(t *testing.T)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"Bonsai-27B-Q1_0.gguf"}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
@@ -387,7 +387,7 @@ func TestChatCompletionsUnknownModelStill404WithFallbackWired(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"does-not-exist"}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404; body=%s", w.Code, w.Body.String())
@@ -424,7 +424,7 @@ func TestChatCompletionsInstalledFallbackSwapErrorIs503(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"Bonsai-27B-Q1_0.gguf"}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503; body=%s", w.Code, w.Body.String())
@@ -463,7 +463,7 @@ func TestChatCompletionsEmptyModelNeverTriggersInstalledFallback(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	w := httptest.NewRecorder()
-	gw.mux.ServeHTTP(w, req)
+	serveLoopback(gw, w, req)
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404; body=%s", w.Code, w.Body.String())
@@ -495,5 +495,86 @@ func TestResolveChatModel(t *testing.T) {
 	// Empty model with two engines is ambiguous -> miss.
 	if _, _, ok := resolveChatModel("", engines); ok {
 		t.Error("empty-model multi-engine should be ambiguous (ok=false)")
+	}
+}
+
+// serveLoopback drives the chat routes as a same-host caller. These tests cover
+// routing, not metering: a non-loopback caller is a mesh peer and is metered (see
+// mesh_chat_meter_test.go), so they run as loopback like the node's own processes.
+func serveLoopback(gw *Server, w http.ResponseWriter, req *http.Request) {
+	req.RemoteAddr = "127.0.0.1:40000"
+	gw.mux.ServeHTTP(w, req)
+}
+
+// hostCheckingEngine mimics Ollama: an empty 403 unless the Host header names
+// a loopback address.
+func hostCheckingEngine(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host = r.Host
+		}
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A mesh caller's Host header must not reach the engine: the chat proxy
+// presents the engine's own loopback host:port.
+func TestChatCompletionsSendsEngineHostNotCallerHost(t *testing.T) {
+	engine := hostCheckingEngine(t)
+	port := portOf(t, engine)
+
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions"} {
+		t.Run(path, func(t *testing.T) {
+			gw := newChatGateway(func() []ChatUpstream {
+				return []ChatUpstream{{Engine: "ollama", Port: port, Models: []string{"llama3"}}}
+			})
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"llama3"}`))
+			req.Host = "gateway.example:8443"
+			w := httptest.NewRecorder()
+			serveLoopback(gw, w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (engine saw the caller's Host); body=%q", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// The embeddings upstream is a local engine too and opts in to the same rewrite;
+// an upstream without RewriteHost keeps the caller's Host.
+func TestUpstreamRewriteHost(t *testing.T) {
+	engine := hostCheckingEngine(t)
+	addr := engine.URL[len("http://"):]
+
+	cases := []struct {
+		name    string
+		rewrite bool
+		want    int
+	}{
+		{"rewrite", true, http.StatusOK},
+		{"preserve", false, http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := NewServer(Config{Port: 0, NodeName: "test-node"})
+			gw.AddUpstream("/v1/embeddings", &Upstream{Address: addr, RewriteHost: tc.rewrite})
+			for prefix, up := range gw.config.Upstreams {
+				gw.registerProxy(prefix, up)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", nil)
+			req.Host = "gateway.example:8443"
+			w := httptest.NewRecorder()
+			gw.mux.ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d, want %d", w.Code, tc.want)
+			}
+		})
 	}
 }

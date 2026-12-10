@@ -6,11 +6,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
+	svcports "github.com/aceteam-ai/citadel-cli/services"
 )
 
 // hotswap.go wires the model-hotswap swap manager (citadel-cli#632) to this
@@ -104,6 +106,26 @@ func (c *swapController) StopNonDurable(name string) error {
 	return c.svc.StopServiceByName(name)
 }
 
+// swapStartModel returns the model a swap's SERVICE_START should carry. For a
+// GGUF engine (llamacpp, bonsai) the file is the one an earlier SERVICE_START
+// already resolved and persisted, which is also what the swap advertised; the
+// inference request's model string is only a substring match against it, and
+// re-resolving that string could rewrite the stored selection or fail as
+// ambiguous. So the persisted file is passed (and "" when none is stored, which
+// leaves the compose default). Other engines keep the requested model.
+func swapStartModel(configDir, backend, requested string) string {
+	if !svcports.IsGGUFModelEngine(backend) {
+		return requested
+	}
+	envPath := compose.SiblingEnvPath(filepath.Join(configDir, "services", backend+".yml"))
+	for _, key := range status.EngineModelEnvVars(backend) {
+		if v, ok := compose.ReadEnvVar(envPath, key); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 // Start starts the target engine serving `model` via an internal SERVICE_START
 // carrying ONLY {service, model} — deliberately no vram_mb, so #577's DURABLE
 // preemptForVRAM stays inert (the swap did its own non-durable preemption). The
@@ -115,6 +137,7 @@ func (c *swapController) Start(ctx context.Context, backend, model string) error
 		return c.svc.WithHeldServiceGuard(backend, func() error {
 			c.logf("[hotswap] starting %s (model=%s)", backend, model)
 			payload := map[string]string{"service": backend}
+			model = swapStartModel(c.configDir, backend, model)
 			if model != "" {
 				payload["model"] = model
 			}
@@ -248,6 +271,7 @@ func newModelSwapManager(configDir, workspaceDir string, pinned []string, logf f
 	return worker.NewSwapManager(
 		newSwapController(configDir, workspaceDir, pinned, logf),
 		worker.WithPersistence(lruPath, logf),
+		worker.WithComposeDir(configDir),
 	)
 }
 
