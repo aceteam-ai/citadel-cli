@@ -896,6 +896,22 @@ class ReleaseDraftTests(unittest.TestCase):
             self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh'])
         )
 
+    def test_published_signed_retry_does_not_need_ci_darwin_artifact(self):
+        self.sign()
+        self.assertFalse(self.fake.release['draft'])
+        self.fake.calls.clear()
+        self.fake.fault = 'missing-ci-original'
+
+        self.sign()
+
+        self.assertFalse(self.fake.has_command(['gh', 'run', 'download']))
+        self.assertFalse(any(
+            kind == 'api' and '/artifacts?' in path
+            for kind, path in self.fake.calls if kind == 'api'
+        ))
+        self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
+        self.assertTrue(self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh']))
+
     def test_sign_refuses_target_commitish_mismatch(self):
         for value in ('main', 'b' * 40):
             self.fake = Fake(pathlib.Path(self.tmp.name))

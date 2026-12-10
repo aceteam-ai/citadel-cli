@@ -1050,7 +1050,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             else:
                 require(not release['draft'] and 'checksums.txt.sig' in initial,
                         'Windows stage receipt is missing; run the Windows stage first')
-            if APPLE_RECEIPT in initial:
+            if release['draft'] and APPLE_RECEIPT in initial:
                 verify_ci_darwin_binding(runner, directory, tag, receipt, apple_record)
         if notarized_digest is not None:
             require(
