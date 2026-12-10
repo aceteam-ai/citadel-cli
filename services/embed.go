@@ -52,6 +52,9 @@ var UnlimitedOCRDockerfile string
 //go:embed compose/omnivoice.yml
 var OmniVoiceCompose string
 
+//go:embed compose/sanotts.yml
+var SanottsCompose string
+
 //go:embed compose/granite-docling.yml
 var GraniteDoclingCompose string
 
