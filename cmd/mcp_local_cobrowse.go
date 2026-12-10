@@ -122,6 +122,8 @@ func auditRecordFor(ev localcobrowse.Event) localaudit.Record {
 		URL:             ev.URL,
 		Selector:        ev.Selector,
 		TextLen:         ev.TextLen,
+		Cleared:         ev.Cleared,
+		Modifiers:       ev.Modifiers,
 		ResultingAction: ev.Outcome,
 		PendingSeq:      ev.PendingSeq,
 		Error:           ev.Error,
@@ -621,6 +623,10 @@ func numProp(desc string) map[string]any {
 	return map[string]any{"type": "number", "description": desc}
 }
 
+func boolProp(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
+
 func objSchema(props map[string]any, required ...string) map[string]any {
 	s := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
 	if len(required) > 0 {
@@ -751,13 +757,18 @@ func newLocalCobrowseTools(rt *localCobrowseRuntime) []localMCPTool {
 				}
 				return partialActionResult(s.Click(ctx, id, in.Selector, in.X, in.Y, in.Goal))
 			}),
-		writeTool("local_cobrowse_type", "Type text into the focused field (click it first). Only the text length is recorded. Never use this for passwords: hand off to the user instead."+writeNote,
-			map[string]any{"cobrowse_session": strProp(descSession), "text": strProp("Text to insert."), "goal": strProp(descGoal)},
-			[]string{"cobrowse_session", "text"},
+		writeTool("local_cobrowse_type", "Type text into a field. Without selector, inserts into the focused field (click it first). With selector, focuses that field, which must be an input, textarea or contenteditable; clear replaces its whole content, and empty text with clear deletes it. A selector target that is hidden, a password or one-time-code field, or not editable is refused. Only the text length is recorded. Never use this for passwords: hand off to the user instead."+writeNote,
+			map[string]any{"cobrowse_session": strProp(descSession),
+				"text":     strProp("Text to insert. With clear, it replaces the field's content; empty deletes the content."),
+				"selector": strProp("Optional CSS selector of the field to type into, instead of the focused element."),
+				"clear":    boolProp("Select the target's whole content first, so text replaces it (or empty text deletes it)."),
+				"goal":     strProp(descGoal)},
+			[]string{"cobrowse_session"},
 			func(ctx context.Context, s *localcobrowse.Service, args json.RawMessage) (any, error) {
 				var in struct {
-					SessionID  string `json:"session_id"`
-					Text, Goal string
+					SessionID            string `json:"session_id"`
+					Text, Selector, Goal string
+					Clear                bool
 				}
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
@@ -766,7 +777,7 @@ func newLocalCobrowseTools(rt *localCobrowseRuntime) []localMCPTool {
 				if err != nil {
 					return nil, err
 				}
-				return partialActionResult(s.Type(ctx, id, in.Text, in.Goal))
+				return partialActionResult(s.TypeWith(ctx, id, in.Text, in.Selector, in.Clear, in.Goal))
 			}),
 		writeTool("local_cobrowse_select", "Choose an option in a native select element by value or label."+writeNote,
 			map[string]any{"cobrowse_session": strProp(descSession), "selector": strProp("CSS selector of the select element."),
@@ -786,13 +797,15 @@ func newLocalCobrowseTools(rt *localCobrowseRuntime) []localMCPTool {
 				}
 				return s.Select(ctx, id, in.Selector, in.Value, in.Label, in.Goal)
 			}),
-		writeTool("local_cobrowse_key", "Press one key: Enter, Tab, Escape, Backspace, Delete, arrows, Home, End, PageUp, PageDown, a letter, digit or space."+writeNote,
-			map[string]any{"cobrowse_session": strProp(descSession), "key": strProp("The key name."), "goal": strProp(descGoal)},
+		writeTool("local_cobrowse_key", "Press one key: Enter, Tab, Escape, Backspace, Delete, arrows, Home, End, PageUp, PageDown, a letter, digit or space, optionally with modifiers (CDP bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8). Allowed chords: Shift with a printable key, an arrow, Home, End, PageUp, PageDown, Tab, Enter or Backspace; Ctrl or Meta with A; Ctrl with an arrow, Home, End, Backspace or Delete. Anything else, including Alt, undo, redo and clipboard chords, is refused before any action."+writeNote,
+			map[string]any{"cobrowse_session": strProp(descSession), "key": strProp("The key name."),
+				"modifiers": numProp("Optional CDP modifier bitmask (0 to 15): Alt=1, Ctrl=2, Meta=4, Shift=8."), "goal": strProp(descGoal)},
 			[]string{"cobrowse_session", "key"},
 			func(ctx context.Context, s *localcobrowse.Service, args json.RawMessage) (any, error) {
 				var in struct {
 					SessionID string `json:"session_id"`
 					Key, Goal string
+					Modifiers int
 				}
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
@@ -801,7 +814,7 @@ func newLocalCobrowseTools(rt *localCobrowseRuntime) []localMCPTool {
 				if err != nil {
 					return nil, err
 				}
-				return partialActionResult(s.Key(ctx, id, in.Key, in.Goal))
+				return partialActionResult(s.KeyWith(ctx, id, in.Key, in.Modifiers, in.Goal))
 			}),
 		writeTool("local_cobrowse_scroll", "Scroll with the mouse wheel at an element or viewport point."+writeNote,
 			map[string]any{"cobrowse_session": strProp(descSession), "selector": strProp("CSS selector; wins over x/y."),

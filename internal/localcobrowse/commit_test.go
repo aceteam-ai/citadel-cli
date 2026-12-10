@@ -138,6 +138,81 @@ func TestClassify(t *testing.T) {
 	}
 }
 
+// Each row of the Q4 table. ClassifyRef is the whole-action form; Classify
+// keeps the focused type and bare key rules.
+func TestClassifyRefQ4(t *testing.T) {
+	field := el(func(t *platform.TargetInfo) { t.Tag, t.Entry, t.Editable = "input", true, true })
+	textarea := el(func(t *platform.TargetInfo) { t.Tag, t.Entry, t.Composer, t.Editable = "textarea", true, true, true })
+	page := el(func(t *platform.TargetInfo) { t.Tag = "body" })
+	send := el(func(t *platform.TargetInfo) {
+		t.Tag, t.InputType, t.Name, t.Actionable = "button", "button", "Send", true
+	})
+	search := el(func(t *platform.TargetInfo) {
+		t.Tag, t.InputType, t.Entry, t.Search, t.Editable = "input", "search", true, true, true
+	})
+	cases := []struct {
+		name string
+		ref  actionRef
+		t    platform.TargetInfo
+		want Class
+	}{
+		{"type focused field", actionRef{Kind: "type"}, field, ClassFill},
+		{"type without selector but with clear", actionRef{Kind: "type", Clear: true}, textarea, ClassFill},
+		{"type with selector", actionRef{Kind: "type", Selector: "#email"}, field, ClassFill},
+		{"type with selector and clear", actionRef{Kind: "type", Selector: "#email", Clear: true}, field, ClassFill},
+		{"type selector target not editable", actionRef{Kind: "type", Selector: "#x"}, el(func(t *platform.TargetInfo) { t.Tag, t.Editable = "div", false }), ClassRefused},
+		{"type selector target hidden", actionRef{Kind: "type", Selector: "#x"}, el(func(t *platform.TargetInfo) {
+			t.Tag, t.Entry, t.Editable, t.Hidden = "input", true, true, true
+		}), ClassRefused},
+		{"type selector target password", actionRef{Kind: "type", Selector: "#x"}, el(func(t *platform.TargetInfo) {
+			t.Tag, t.InputType, t.Entry, t.Editable, t.Sensitive = "input", "password", true, true, true
+		}), ClassRefused},
+		{"type selector target one-time-code", actionRef{Kind: "type", Selector: "#x"}, el(func(t *platform.TargetInfo) {
+			t.Tag, t.Entry, t.Editable, t.Sensitive = "input", true, true, true
+		}), ClassRefused},
+		{"clear a focused password field", actionRef{Kind: "type", Clear: true}, el(func(t *platform.TargetInfo) {
+			t.Tag, t.InputType, t.Entry, t.Editable, t.Sensitive = "input", "password", true, true, true
+		}), ClassRefused},
+		{"unresolved type asks", actionRef{Kind: "type", Selector: "#x"}, platform.TargetInfo{}, ClassCommit},
+		{"ctrl+a anywhere", actionRef{Kind: "key", Key: "a", Modifiers: platform.ModCtrl}, send, ClassFill},
+		{"meta+a anywhere", actionRef{Kind: "key", Key: "A", Modifiers: platform.ModMeta}, page, ClassFill},
+		{"shift+tab anywhere", actionRef{Kind: "key", Key: "Tab", Modifiers: platform.ModShift}, send, ClassFill},
+		{"shift+arrow anywhere", actionRef{Kind: "key", Key: "ArrowRight", Modifiers: platform.ModShift}, send, ClassFill},
+		{"shift+home anywhere", actionRef{Kind: "key", Key: "Home", Modifiers: platform.ModShift}, send, ClassFill},
+		{"ctrl+arrow anywhere", actionRef{Kind: "key", Key: "ArrowLeft", Modifiers: platform.ModCtrl}, send, ClassFill},
+		{"ctrl+home anywhere", actionRef{Kind: "key", Key: "Home", Modifiers: platform.ModCtrl}, send, ClassFill},
+		{"shift+printable in a field", actionRef{Kind: "key", Key: "A", Modifiers: platform.ModShift}, field, ClassFill},
+		{"shift+printable outside a field", actionRef{Kind: "key", Key: "A", Modifiers: platform.ModShift}, page, ClassCommit},
+		{"shift+backspace in a field", actionRef{Kind: "key", Key: "Backspace", Modifiers: platform.ModShift}, field, ClassFill},
+		{"shift+backspace outside a field", actionRef{Kind: "key", Key: "Backspace", Modifiers: platform.ModShift}, page, ClassCommit},
+		{"ctrl+backspace in a field", actionRef{Kind: "key", Key: "Backspace", Modifiers: platform.ModCtrl}, field, ClassFill},
+		{"ctrl+backspace outside a field", actionRef{Kind: "key", Key: "Backspace", Modifiers: platform.ModCtrl}, page, ClassCommit},
+		{"ctrl+delete in a field", actionRef{Kind: "key", Key: "Delete", Modifiers: platform.ModCtrl}, field, ClassFill},
+		{"ctrl+delete outside a field", actionRef{Kind: "key", Key: "Delete", Modifiers: platform.ModCtrl}, page, ClassCommit},
+		{"shift+enter in a textarea asks", actionRef{Kind: "key", Key: "Enter", Modifiers: platform.ModShift}, textarea, ClassCommit},
+		{"shift+enter in a search entry is fill", actionRef{Kind: "key", Key: "Enter", Modifiers: platform.ModShift}, search, ClassFill},
+		{"shift+enter on a named control is judged by its label", actionRef{Kind: "key", Key: "Enter", Modifiers: platform.ModShift}, send, ClassCommit},
+		{"unknown chord asks", actionRef{Kind: "key", Key: "a", Modifiers: platform.ModCtrl | platform.ModShift}, page, ClassCommit},
+	}
+	for _, c := range cases {
+		if got := ClassifyRef(c.ref, c.t); got.Class != c.want {
+			t.Errorf("%s: got %s (%s), want %s", c.name, got.Class, got.Reason, c.want)
+		}
+	}
+}
+
+func TestFingerprintBindsClearAndModifiers(t *testing.T) {
+	tgt := el(func(t *platform.TargetInfo) { t.Tag, t.Entry = "textarea", true })
+	base := fingerprint(actionRef{Kind: "type", Selector: "#x"}, tgt)
+	if base == fingerprint(actionRef{Kind: "type", Selector: "#x", Clear: true}, tgt) {
+		t.Error("a plain type and a clear share a fingerprint")
+	}
+	enter := fingerprint(actionRef{Kind: "key", Key: "Enter"}, tgt)
+	if enter == fingerprint(actionRef{Kind: "key", Key: "Enter", Modifiers: platform.ModShift}, tgt) {
+		t.Error("Enter and Shift+Enter share a fingerprint")
+	}
+}
+
 func TestRegistrableDomain(t *testing.T) {
 	for in, want := range map[string]string{
 		"http://www.example.com/x":      "example.com",

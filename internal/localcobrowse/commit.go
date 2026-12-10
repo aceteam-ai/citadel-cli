@@ -26,7 +26,7 @@ import (
 
 // RuleVersion is recorded in the audit log so a later reader knows which rules
 // classified an action. Bump it when the rules change.
-const RuleVersion = "local-commit-4"
+const RuleVersion = "local-commit-5"
 
 // Class is how an action is treated.
 type Class string
@@ -39,6 +39,8 @@ const (
 	ClassNavigate Class = "navigate"
 	// ClassCommit always asks.
 	ClassCommit Class = "commit"
+	// ClassRefused means nothing is sent and nothing is queued for approval.
+	ClassRefused Class = "refused"
 )
 
 // Decision is Classify's answer.
@@ -62,6 +64,7 @@ var (
 	ErrUnknownPage            = errors.New("unknown_page: this page's address cannot be tied to a website, so AI actions are refused here and cannot be approved; ask the user to take control or navigate somewhere else")
 	ErrPageChanged            = errors.New("page_changed: the page changed while the action was being checked, so it was not sent; look at the page again and retry")
 	ErrTypeNewline            = errors.New("type_newline: typed text may not contain a line break, which can send a message or submit a form; type the text, then use local_cobrowse_key with Enter, which asks the user")
+	ErrTypeTargetRefused      = errors.New("type_target_refused: the selector target is hidden, a password or one-time-code field, or not editable, so nothing was typed; choose a field the user can see, or hand off")
 )
 
 // commitLabelWords are verbs that mark a control as a commit. Matching is on
@@ -228,6 +231,82 @@ func Classify(kind, key string, t platform.TargetInfo) Decision {
 	return Decision{Class: ClassCommit, Reason: "unknown action"}
 }
 
+// ClassifyRef applies the Q4 table to the whole action reference: a targeted or
+// clearing type, and key modifiers. Classify itself keeps the focused type and
+// bare key rules.
+func ClassifyRef(a actionRef, t platform.TargetInfo) Decision {
+	switch a.Kind {
+	case "type":
+		if a.Selector == "" && !a.Clear {
+			return Classify("type", "", t)
+		}
+		// An unresolved target is never approvable and never typed into: the
+		// text is not part of the action reference, so the user has nothing to
+		// judge. Classify gives that row its commit reason.
+		if !t.Resolved || t.Oversized {
+			return Classify("type", "", t)
+		}
+		if a.Selector != "" && t.Hidden {
+			return Decision{Class: ClassRefused, Reason: "the selected field is hidden, so the user could not see what was typed"}
+		}
+		if t.Sensitive {
+			return Decision{Class: ClassRefused, Reason: "the target is a password or one-time-code field, which is never typed into or cleared; hand off to the user"}
+		}
+		if !t.Editable {
+			return Decision{Class: ClassRefused, Reason: "the selector does not match an editable field"}
+		}
+		return Decision{Class: ClassFill}
+	case "key":
+		return classifyKeyRef(a.Key, a.Modifiers, t)
+	}
+	return Classify(a.Kind, a.Key, t)
+}
+
+// classifyKeyRef is the Q4 key table for an allowlisted chord. An unresolved or
+// oversized target keeps the conservative rule: ask.
+func classifyKeyRef(key string, mod int, t platform.TargetInfo) Decision {
+	if mod == 0 {
+		return Classify("key", key, t)
+	}
+	if !t.Resolved || t.Oversized {
+		return Classify("key", key, t)
+	}
+	textField := func() Decision {
+		if t.Entry {
+			return Decision{Class: ClassFill}
+		}
+		return Decision{Class: ClassCommit, Reason: "this key can be a page shortcut that acts on something"}
+	}
+	switch mod {
+	case platform.ModShift:
+		if isEnter(key) {
+			return Classify("key", key, t)
+		}
+		switch key {
+		case "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "Tab":
+			return Decision{Class: ClassFill}
+		case "Backspace":
+			return textField()
+		}
+		if len([]rune(key)) == 1 {
+			return textField()
+		}
+	case platform.ModCtrl, platform.ModMeta:
+		if key == "a" || key == "A" {
+			return Decision{Class: ClassFill}
+		}
+		if mod == platform.ModCtrl {
+			switch key {
+			case "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End":
+				return Decision{Class: ClassFill}
+			case "Backspace", "Delete":
+				return textField()
+			}
+		}
+	}
+	return Decision{Class: ClassCommit, Reason: "this key chord is not covered by the local approval table"}
+}
+
 func activation(t platform.TargetInfo) Decision {
 	label := t.Name
 	var link *url.URL
@@ -309,6 +388,10 @@ type actionRef struct {
 	Key      string
 	Selector string
 	X, Y     *float64
+	// Clear selects the whole field before a type; Modifiers is the CDP key
+	// modifier bitmask. Neither carries typed text.
+	Clear     bool
+	Modifiers int
 	// Value and Label are the option a select would choose; URL is a navigate
 	// target. Typed text is never part of an action reference.
 	Value, Label string
@@ -348,7 +431,9 @@ func fingerprint(a actionRef, t platform.TargetInfo) string {
 		V       int
 		Kind    string
 		Key     string
+		Mod     int
 		Sel     string
+		Clear   bool
 		X, Y    any
 		Page    string
 		Tag     string
@@ -366,8 +451,13 @@ func fingerprint(a actionRef, t platform.TargetInfo) string {
 		Value   string
 		Label   string
 		URL     string
-	}{2, a.Kind, a.Key, a.Selector, round(a.X), round(a.Y), fullURL(t.PageURL), t.Tag, t.Role, t.InputType,
-		t.Name, fullURL(t.Href), t.FormMethod, fullURL(t.FormAction), t.FormEnctype, t.FormTarget, t.FormOverrides, t.ContentHash, t.Oversized, a.Value, a.Label, fullURL(a.URL)})
+	}{
+		V: 3, Kind: a.Kind, Key: a.Key, Mod: a.Modifiers, Sel: a.Selector, Clear: a.Clear,
+		X: round(a.X), Y: round(a.Y), Page: fullURL(t.PageURL), Tag: t.Tag, Role: t.Role, Type: t.InputType,
+		Name: t.Name, Href: fullURL(t.Href), FMethod: t.FormMethod, FAction: fullURL(t.FormAction), FEnc: t.FormEnctype,
+		FTarget: t.FormTarget, FOver: t.FormOverrides, Content: t.ContentHash, Over: t.Oversized,
+		Value: a.Value, Label: a.Label, URL: fullURL(a.URL),
+	})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -431,6 +521,9 @@ type pendingCommit struct {
 func describeAction(a actionRef, t platform.TargetInfo) string {
 	switch a.Kind {
 	case "key":
+		if a.Modifiers != 0 {
+			return "Press " + modifierNames(a.Modifiers) + "+" + a.Key
+		}
 		if isEnter(a.Key) {
 			return "Press Enter"
 		}
@@ -454,4 +547,22 @@ func describeAction(a actionRef, t platform.TargetInfo) string {
 		return "Click"
 	}
 	return a.Kind
+}
+
+// modifierNames renders the CDP bitmask for a commit card.
+func modifierNames(mod int) string {
+	var names []string
+	if mod&platform.ModCtrl != 0 {
+		names = append(names, "Ctrl")
+	}
+	if mod&platform.ModAlt != 0 {
+		names = append(names, "Alt")
+	}
+	if mod&platform.ModShift != 0 {
+		names = append(names, "Shift")
+	}
+	if mod&platform.ModMeta != 0 {
+		names = append(names, "Meta")
+	}
+	return strings.Join(names, "+")
 }

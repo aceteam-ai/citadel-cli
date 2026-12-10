@@ -63,6 +63,10 @@ type Record struct {
 	PathHash string `json:"path_hash,omitempty"`
 	Selector string `json:"selector,omitempty"`
 	TextLen  int    `json:"text_len,omitempty"`
+	// Cleared is true when a type replaced the field's content; Modifiers is
+	// the CDP key modifier bitmask. Neither reveals typed text.
+	Cleared   bool `json:"cleared,omitempty"`
+	Modifiers int  `json:"modifiers,omitempty"`
 	// ResultingAction is the outcome: ok, refused, error, or a lifecycle note.
 	ResultingAction string `json:"resulting_action"`
 	// PendingSeq links a write's outcome to the pending record written
