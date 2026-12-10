@@ -73,6 +73,59 @@ func TestResolvePeerRetriesOnceOnMiss(t *testing.T) {
 	}
 }
 
+func TestResolvePeerHostnameAlias(t *testing.T) {
+	// A peer's own status shows its OS hostname while peers list it under its
+	// mesh name. The hostname is only a suggestion, never a resolution.
+	nodeAOS := network.PeerInfo{Hostname: "node-a-1", DNSName: "node-a.mesh.example.", IP: "100.64.0.5", Online: true}
+	nodeBOS := network.PeerInfo{Hostname: "node-b-1", DNSName: "node-b.mesh.example.", IP: "100.64.0.6", Online: true}
+	f := &fakeNetmap{first: []network.PeerInfo{nodeAOS, nodeBOS}}
+	useFakeNetmap(t, f, time.Second)
+	ip, _, err := resolvePeer("node-a-1")
+	if err == nil || !strings.Contains(err.Error(), "did you mean 'node-a'") {
+		t.Fatalf("an OS hostname must suggest the mesh name: %q %v", ip, err)
+	}
+	if ip != "" {
+		t.Fatalf("an OS hostname must not resolve to an IP: %q", ip)
+	}
+	if !errors.Is(err, errPeerNotFound) {
+		t.Fatalf("an OS hostname miss must stay a not-found error: %v", err)
+	}
+
+	// Several peers reporting the same hostname get a suggestion list, not a
+	// pick.
+	f = &fakeNetmap{first: []network.PeerInfo{nodeAOS, {Hostname: "node-a-1", DNSName: "node-b.mesh.example.", IP: "100.64.0.6", Online: true}}}
+	useFakeNetmap(t, f, time.Second)
+	ip, _, err = resolvePeer("node-a-1")
+	if err == nil || ip != "" || !strings.Contains(err.Error(), "did you mean 'node-a' or 'node-b'") {
+		t.Fatalf("a shared hostname must list the mesh names it could mean: %q %v", ip, err)
+	}
+}
+
+func TestResolvePeerHostnameNeverAliasesMeshOwner(t *testing.T) {
+	gpu := network.PeerInfo{Hostname: "gpu-1", DNSName: "gpu.mesh.example.", IP: "100.64.0.20", Online: true}
+	gpu1 := network.PeerInfo{Hostname: "gpu-1", DNSName: "gpu-1.mesh.example.", IP: "100.64.0.21", Online: true}
+
+	// Only the mesh name "gpu" is listed: its reported hostname "gpu-1" must
+	// not resolve through the mesh-name prefix to gpu's own IP.
+	f := &fakeNetmap{first: []network.PeerInfo{gpu}}
+	useFakeNetmap(t, f, time.Second)
+	ip, _, err := resolvePeer("gpu-1")
+	if err == nil || ip != "" {
+		t.Fatalf("a hostname must not resolve through the mesh-name prefix: %q %v", ip, err)
+	}
+	if !strings.Contains(err.Error(), "did you mean 'gpu'") {
+		t.Fatalf("a hostname miss must suggest the mesh name: %v", err)
+	}
+
+	// When the peer appears on the retry, the name resolves to its own IP
+	// rather than the IP of the peer whose mesh name it starts with.
+	f = &fakeNetmap{first: []network.PeerInfo{gpu}, later: []network.PeerInfo{gpu, gpu1}}
+	useFakeNetmap(t, f, time.Second)
+	if ip, name, err := resolvePeer("gpu-1"); err != nil || ip != "100.64.0.21" || name != "gpu-1" {
+		t.Fatalf("a refreshed list must resolve the peer to its own IP: %q %q %v", ip, name, err)
+	}
+}
+
 func TestResolvePeerEmptyListIsNotReady(t *testing.T) {
 	f := &fakeNetmap{ready: 1 << 30}
 	useFakeNetmap(t, f, 50*time.Millisecond)
@@ -94,8 +147,12 @@ func TestResolvePeerListErrorIsImmediate(t *testing.T) {
 	f := &fakeNetmap{err: errors.New("not connected to network")}
 	useFakeNetmap(t, f, 5*time.Second)
 	start := time.Now()
-	if _, _, err := resolvePeer("node-a"); err == nil || !strings.Contains(err.Error(), "not connected") {
+	_, _, err := resolvePeer("node-a")
+	if err == nil || !strings.Contains(err.Error(), "failed to get peers") || !strings.Contains(err.Error(), "not connected") {
 		t.Fatalf("a failed peer list must be reported: %v", err)
+	}
+	if f.calls != 1 {
+		t.Fatalf("a failed peer list must not be polled or retried: %d calls", f.calls)
 	}
 	if time.Since(start) > time.Second {
 		t.Fatal("a failed peer list must not wait out the netmap timeout")

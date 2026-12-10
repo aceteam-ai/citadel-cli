@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -267,6 +268,112 @@ func setupPermsSet(f *setupFixture, body string) (int, string) {
 	return r.StatusCode, string(b)
 }
 
+func setupPasscodeSet(f *setupFixture, body string) (int, string) {
+	r := f.do("POST", "/api/node-passcode", body, f.good(), true)
+	b, _ := io.ReadAll(r.Body)
+	return r.StatusCode, string(b)
+}
+
+// TestSetupPageSetsTheNodePasscode: the page sets or changes the node passcode
+// through the existing bcrypt path, never echoes it, and refuses an empty value,
+// a damaged file and a master-PIN node. Turning Shell on stays separate.
+func TestSetupPageSetsTheNodePasscode(t *testing.T) {
+	f := newSetupFixture(t)
+	// Not connected: no passcode is written and nothing is available.
+	if code, body := setupPasscodeSet(f, `{"confirm":true,"passcode":"2468"}`); code != http.StatusConflict || !strings.Contains(body, nodePermsUnavailableCopy) {
+		t.Fatalf("passcode before connecting: %d %s", code, body)
+	}
+	if _, err := os.Stat(filepath.Join(f.nodeDir, "permissions.yaml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a refused passcode wrote the permissions file")
+	}
+
+	if err := writeSetupPosture(f.nodeDir, f.meetingDir); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.connected = true
+	f.mu.Unlock()
+	if st := setupPerms(t, f); st.Passcode {
+		t.Fatalf("passcode shown before one is set: %+v", st)
+	}
+	for _, body := range []string{
+		`{"passcode":"2468"}`,
+		`{"confirm":false,"passcode":"2468"}`,
+		`{"confirm":true,"passcode":""}`,
+		`{"confirm":true,"passcode":"   "}`,
+	} {
+		if code, _ := setupPasscodeSet(f, body); code != http.StatusBadRequest {
+			t.Fatalf("refused passcode body %s: %d", body, code)
+		}
+	}
+	if p, _ := config.LoadPermissionsStrict(f.nodeDir); p.HasPasscode() {
+		t.Fatal("a refused passcode body set a passcode")
+	}
+
+	const pin = "2468"
+	var logs bytes.Buffer
+	oldLogWriter := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(oldLogWriter) })
+	code, body := setupPasscodeSet(f, `{"confirm":true,"passcode":"`+pin+`"}`)
+	if code != http.StatusOK || strings.Contains(body, pin) {
+		t.Fatalf("set passcode: %d %s", code, body)
+	}
+	if strings.Contains(logs.String(), pin) {
+		t.Fatalf("the passcode reached the log: %s", logs.String())
+	}
+	log.SetOutput(oldLogWriter)
+	var st localviewer.NodePermissionState
+	if err := json.Unmarshal([]byte(body), &st); err != nil || !st.Passcode {
+		t.Fatalf("set passcode state: %+v %v", st, err)
+	}
+	p, err := config.LoadPermissionsStrict(f.nodeDir)
+	if err != nil || !p.VerifyLegacyPasscode(pin) {
+		t.Fatalf("the page did not use the bcrypt passcode path: %+v %v", p, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(f.nodeDir, "permissions.yaml"))
+	if err != nil || bytes.Contains(raw, []byte(pin)) {
+		t.Fatalf("the passcode was persisted in clear text: %v\n%s", err, raw)
+	}
+
+	// A second entry changes the passcode through the same path.
+	code, body = setupPasscodeSet(f, `{"confirm":true,"passcode":"1357"}`)
+	if code != http.StatusOK || strings.Contains(body, "1357") {
+		t.Fatalf("change passcode: %d %s", code, body)
+	}
+	p, err = config.LoadPermissionsStrict(f.nodeDir)
+	if err != nil || p.VerifyLegacyPasscode(pin) || !p.VerifyLegacyPasscode("1357") {
+		t.Fatalf("the passcode did not change: %+v %v", p, err)
+	}
+
+	damaged := t.TempDir()
+	bad := []byte("shell: [true\n")
+	if err := os.WriteFile(filepath.Join(damaged, "permissions.yaml"), bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newNodePermissionHooks(nodePermissionDeps{
+		dir: func() string { return damaged }, connected: func() bool { return true }, via: "setup_page",
+	})
+	if _, err := h.SetPasscode("2468"); err == nil {
+		t.Fatal("the page set a passcode over a damaged file")
+	}
+	if got, _ := os.ReadFile(filepath.Join(damaged, "permissions.yaml")); !bytes.Equal(got, bad) {
+		t.Fatal("a damaged file was rewritten")
+	}
+
+	// A master PIN is changed only through the separate local rotate path.
+	originalVaultConfigured := config.VaultConfigured
+	config.VaultConfigured = func() bool { return true }
+	t.Cleanup(func() { config.VaultConfigured = originalVaultConfigured })
+	code, body = setupPasscodeSet(f, `{"confirm":true,"passcode":"8642"}`)
+	if code != http.StatusConflict || !strings.Contains(body, nodePasscodeMasterPINCopy) || strings.Contains(body, "8642") {
+		t.Fatalf("master-PIN node: %d %s", code, body)
+	}
+	if p, _ := config.LoadPermissionsStrict(f.nodeDir); !p.VerifyLegacyPasscode("1357") {
+		t.Fatal("the master-PIN refusal changed the node passcode")
+	}
+}
+
 // TestSetupPageGrantsFilesAndShell: the human turns Files and Shell on and
 // off from the page; Shell needs the second confirmation and says it stays
 // locked without a passcode. Nothing else in the file changes.
@@ -346,6 +453,12 @@ func TestSetupPageGrantRefusedWhileEnrolling(t *testing.T) {
 	if code, _ := f.enrollCall("POST", "/api/setup/disconnect", nil); code != http.StatusConflict {
 		t.Fatalf("disconnect during an enrollment: %d", code)
 	}
+	if code, body := setupPasscodeSet(f, `{"confirm":true,"passcode":"2468"}`); code != http.StatusConflict || !strings.Contains(body, nodePermsBusyCopy) {
+		t.Fatalf("passcode during an enrollment: %d %s", code, body)
+	}
+	if p, _ := config.LoadPermissionsStrict(f.nodeDir); p.HasPasscode() {
+		t.Fatal("a passcode was set during an enrollment")
+	}
 }
 
 // TestSetNodeSurfaceRefusesADamagedFile: the CLI and the page never rewrite a
@@ -377,7 +490,7 @@ func TestSetNodeSurfaceRefusesADamagedFile(t *testing.T) {
 func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 	rt := newLocalCobrowseRuntime(localCobrowseOptions{ownerDir: func() string { return t.TempDir() }, browser: newCmdFakeBrowser(), policy: allowAllURLs})
 	defer rt.close()
-	names := []string{"local_permission_set", "local_files_enable", "local_shell_enable", "local_node_permissions", "local_disconnect", "local_worker_start"}
+	names := []string{"local_permission_set", "local_files_enable", "local_shell_enable", "local_node_permissions", "local_disconnect", "local_worker_start", "local_passcode_set", "local_node_passcode", "local_set_passcode"}
 	var lines []string
 	for i, n := range names {
 		lines = append(lines, `{"jsonrpc":"2.0","id":`+jsonString2(i+1)+`,"method":"tools/call","params":{"name":"`+n+`","arguments":{"surface":"shell","enabled":true}}}`)
@@ -392,6 +505,7 @@ func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 
 	allowed := map[string][]string{
 		"setNodeSurface(":              {"local_setup_posture.go", "permission.go"},
+		"setNodePasscode(":             {"local_setup_posture.go", "passcode.go"},
 		"setShellPermission(":          {"permission.go"},
 		"setHarnessPermission(":        {"permission_harness.go"},
 		"removeEnrollmentCredentials(": {"local_disconnect.go"},
