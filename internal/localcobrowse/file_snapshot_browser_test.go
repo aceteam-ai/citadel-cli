@@ -177,13 +177,17 @@ Object.defineProperty(Blob.prototype,"type",{get(){return "spoof/type"}});
 	}
 	// A coordinate click on content in a declarative shadow root under a label
 	// or a submit button crosses the shadow boundary in Chromium, so the outer
-	// control can activate. The probe must not describe it as a harmless fill.
-	for _, point := range []struct{ x, y float64 }{{50, 20}, {200, 20}} {
-		px, py := point.x, point.y
-		ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", X: &px, Y: &py})
-		if err != nil || ti.Resolved || ti.Reason == "" || Classify("click", "", ti).Class != ClassCommit {
-			t.Fatalf("shadow-boundary ancestor was not treated as unresolved: %+v %v", ti, err)
-		}
+	// control can activate. The probe must not describe either as a harmless
+	// fill. A label forwards the click to its control, so that point stays
+	// unresolved; the composed walk reaches the outer submit button, so that
+	// point is judged as the actionable button itself, a commit.
+	labelX, labelY := 50.0, 20.0
+	if ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", X: &labelX, Y: &labelY}); err != nil || ti.Resolved || ti.Reason == "" || Classify("click", "", ti).Class != ClassCommit {
+		t.Fatalf("shadow content under a label was not treated as unresolved: %+v %v", ti, err)
+	}
+	buttonX, buttonY := 200.0, 20.0
+	if ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", X: &buttonX, Y: &buttonY}); err != nil || !ti.Resolved || ti.Tag != "button" || !ti.Actionable || Classify("click", "", ti).Class != ClassCommit {
+		t.Fatalf("shadow content under a submit button was not judged as the actionable button: %+v %v", ti, err)
 	}
 	for _, selector := range []string{"#pointerchild", "#tabchild", "#checkchild", "#radiochild"} {
 		ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", Selector: selector})
@@ -196,6 +200,15 @@ Object.defineProperty(Blob.prototype,"type",{get(){return "spoof/type"}});
 	}
 	if err := svc.DenyCommit(id, pendingView(t, svc, id).ID); err != nil {
 		t.Fatal(err)
+	}
+	// Through the real service, both shadow-boundary points still ask first.
+	for _, point := range [][2]*float64{{&labelX, &labelY}, {&buttonX, &buttonY}} {
+		if _, err := svc.Click(ctx, id, "", point[0], point[1], "continue"); !errors.Is(err, ErrCommitApprovalRequired) {
+			t.Fatalf("shadow-boundary click at (%v, %v) did not ask: %v", *point[0], *point[1], err)
+		}
+		if err := svc.DenyCommit(id, pendingView(t, svc, id).ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	attach := func(name string) {
 		t.Helper()
