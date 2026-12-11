@@ -42,7 +42,19 @@ func TestClassifyGoogle(t *testing.T) {
 		want State
 	}{
 		{"account page stays", "https://myaccount.google.com/", StateSignedIn},
-		{"account page with path", "https://myaccount.google.com/personal-info", StateSignedIn},
+		{"account page without trailing slash", "https://myaccount.google.com", StateSignedIn},
+		{"account page with query", "https://myaccount.google.com/?pli=1", StateSignedIn},
+		{"multi-account root", "https://myaccount.google.com/u/1/", StateSignedIn},
+		{"multi-account root without slash", "https://myaccount.google.com/u/0", StateSignedIn},
+		// No positive evidence: any other page on the account host is unknown.
+		{"other account path is unknown", "https://myaccount.google.com/personal-info", StateUnknown},
+		{"interstitial on account host is unknown", "https://myaccount.google.com/signinoptions/rescuephone", StateUnknown},
+		{"error page on account host is unknown", "https://myaccount.google.com/error", StateUnknown},
+		{"traversal past multi-account root is unknown", "https://myaccount.google.com/u/0/../intro", StateUnknown},
+		// Google's signed-out landing on the account host.
+		{"signed-out intro landing", "https://myaccount.google.com/intro", StateSignedOut},
+		{"signed-out intro landing with path", "https://myaccount.google.com/intro/security?hl=en", StateSignedOut},
+		{"intro lookalike path is unknown", "https://myaccount.google.com/introduction", StateUnknown},
 		{"redirect to sign-in host", "https://accounts.google.com/signin/v2/identifier?hl=en", StateSignedOut},
 		{"redirect to sign-in host root", "https://accounts.google.com/", StateSignedOut},
 		{"host case-insensitive", "https://ACCOUNTS.GOOGLE.com/signin", StateSignedOut},
@@ -70,6 +82,12 @@ func TestClassifyMicrosoft(t *testing.T) {
 		want State
 	}{
 		{"stays on probe host", "https://outlook.office.com/mail/", StateSignedIn},
+		{"mailbox folder", "https://outlook.office.com/mail/inbox", StateSignedIn},
+		{"mailbox without slash", "https://outlook.office.com/mail", StateSignedIn},
+		// No positive evidence: any other page on the probe host is unknown.
+		{"probe host root is unknown", "https://outlook.office.com/", StateUnknown},
+		{"other probe host path is unknown", "https://outlook.office.com/owa/", StateUnknown},
+		{"mail lookalike path is unknown", "https://outlook.office.com/mailbox-error", StateUnknown},
 		{"redirect to login.microsoftonline.com", "https://login.microsoftonline.com/common/oauth2/v2.0/authorize", StateSignedOut},
 		{"redirect to login.live.com", "https://login.live.com/login.srf", StateSignedOut},
 		{"redirect to login.microsoft.com", "https://login.microsoft.com/", StateSignedOut},

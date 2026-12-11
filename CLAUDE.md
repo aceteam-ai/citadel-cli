@@ -637,10 +637,12 @@ The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `botprobe.Check` owns the bot_probe signed-in verdict (citadel-cli#1763, epic
 #1757 C5): one navigation to the provider's account page through a `Navigator`
 (C2's session runner wires it) and a tri-state verdict `signed_in` / `signed_out`
-/ `unknown`. Google is signed in when the page stays on `myaccount.google.com`
-and signed out when it redirects to `accounts.google.com`; Microsoft stays on
-`outlook.office.com` when signed in and is signed out on `login.microsoftonline.com`,
-`login.live.com` or `login.microsoft.com`. `Classify` fails closed to `unknown`
+/ `unknown`. `signed_in` needs positive evidence, never just "no redirect":
+Google is signed in only on the `myaccount.google.com` home (`/` or `/u/<n>/`)
+and signed out on `accounts.google.com` or the `/intro` landing; Microsoft is
+signed in only under `outlook.office.com/mail` and signed out on
+`login.microsoftonline.com`, `login.live.com` or `login.microsoft.com`. Any other
+path on an account host is `unknown`. `Classify` fails closed to `unknown`
 (exact hosts only, https, no userinfo or nonstandard port). A `Verdict` carries
 only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
 the observed final URL is consumed for classification and dropped, and the

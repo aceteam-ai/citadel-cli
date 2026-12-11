@@ -5,9 +5,21 @@
 // observes one navigation: the provider's account page. The verdict is tri-state
 // and carries nothing else:
 //
-//	signed_in  the page stayed on the provider's account host
-//	signed_out the provider redirected to its sign-in host
-//	unknown    anything else (navigation failed, unexpected host, error)
+//	signed_in  the page stayed on the provider's account host AND landed on
+//	           a path only a signed-in profile reaches (positive evidence)
+//	signed_out the provider redirected to its sign-in host, or served its
+//	           signed-out landing on the account host
+//	unknown    anything else (navigation failed, unexpected host, any other
+//	           path on the account host such as an interstitial, a consent
+//	           or error page, or an error)
+//
+// Staying on the account host is never enough by itself: a signed-out profile
+// can be served a page there too, and a false signed_in is the dangerous
+// direction because callers trust the profile. The paths below are the
+// provider behavior observed at the time of writing and, per the design of
+// record, need live tuning like the Meet selectors. The sign-in host sets match
+// platform.IsGoogleSignInURL and platform.IsMicrosoftSignInURL (exact host
+// only here, which fails closed).
 //
 // A Verdict records only the provider, the state and checked_at (UTC). It
 // never carries emails, cookies, tokens or any part of the observed URL: the
@@ -21,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -97,15 +110,47 @@ func Classify(p Provider, finalURL string) State {
 			return StateSignedOut
 		}
 		if host == "myaccount.google.com" {
-			return StateSignedIn
+			return classifyGoogleAccountPath(u.Path)
 		}
 	case ProviderMicrosoft:
 		if hostIn(host, microsoftSignInHosts) {
 			return StateSignedOut
 		}
 		if host == "outlook.office.com" {
-			return StateSignedIn
+			return classifyMicrosoftAccountPath(u.Path)
 		}
+	}
+	return StateUnknown
+}
+
+// googleSignedInRoot matches the account home a signed-in profile lands on
+// from the probe URL: the root, or the per-account root /u/<n>/ when the
+// profile holds more than one account.
+var googleSignedInRoot = regexp.MustCompile(`^(/|/u/[0-9]{1,2}/?)$`)
+
+// classifyGoogleAccountPath needs positive evidence for signed_in. A signed-out
+// profile is sent from the account home to the /intro landing on the same
+// host; every other path (interstitials, consent or error pages, a deep link)
+// is unknown.
+func classifyGoogleAccountPath(path string) State {
+	if path == "" {
+		path = "/"
+	}
+	switch {
+	case googleSignedInRoot.MatchString(path):
+		return StateSignedIn
+	case path == "/intro" || strings.HasPrefix(path, "/intro/"):
+		return StateSignedOut
+	}
+	return StateUnknown
+}
+
+// classifyMicrosoftAccountPath needs positive evidence for signed_in: the
+// mailbox app under /mail, which a signed-out profile never reaches (it is
+// redirected to a sign-in host). Every other path on the host is unknown.
+func classifyMicrosoftAccountPath(path string) State {
+	if path == "/mail" || strings.HasPrefix(path, "/mail/") {
+		return StateSignedIn
 	}
 	return StateUnknown
 }
