@@ -1071,20 +1071,66 @@ class ReleaseDraftTests(unittest.TestCase):
     def test_ci_retains_exact_darwin_archives_for_stage_b(self):
         self.fake.listed = False
         target = pathlib.Path(self.tmp.name) / 'ci-originals'
+        step_output = pathlib.Path(self.tmp.name) / 'step-output'
         with (mock.patch.object(release.version, 'plan',
                                 return_value={'candidate': True, 'tag': TAG}),
               mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'GITHUB_OUTPUT': str(step_output),
                                            'CITADEL_CI_DARWIN_COPY_DIR': str(target)}),
               contextlib.redirect_stdout(io.StringIO())):
             release.ci_draft(self.fake, SHA, '11', '12')
         self.assertEqual({path.name for path in target.iterdir()},
                          {f'citadel_{TAG}_darwin_{arch}.tar.gz'
                           for arch in ('amd64', 'arm64')})
+        # The upload step's gate is set only after both copies exist.
+        self.assertEqual(step_output.read_text(), 'darwin_originals=ready\n')
         for arch in ('amd64', 'arm64'):
             name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
             with tarfile.open(target / name, 'r:gz') as archive:
                 self.assertEqual(archive.getnames(), ['citadel'])
                 self.assertEqual(archive.extractfile('citadel').read(), b'synthetic binary')
+
+    def test_ci_no_candidate_never_gates_the_darwin_upload_on(self):
+        target = pathlib.Path(self.tmp.name) / 'ci-originals'
+        step_output = pathlib.Path(self.tmp.name) / 'step-output'
+        for plan in ({'candidate': False, 'reason': 'unchanged'},
+                     {'candidate': False, 'reason': 'baseline-created'},
+                     {'candidate': False, 'reason': 'not-configured'}):
+            with (mock.patch.object(release.version, 'plan', return_value=plan),
+                  mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                               'GITHUB_OUTPUT': str(step_output),
+                                               'CITADEL_CI_DARWIN_COPY_DIR': str(target)}),
+                  contextlib.redirect_stdout(io.StringIO())):
+                release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertFalse(target.exists())
+        self.assertFalse(step_output.exists())
+
+    def test_ci_candidate_refuses_without_a_step_output(self):
+        self.fake.listed = False
+        target = pathlib.Path(self.tmp.name) / 'ci-originals'
+        with (mock.patch.object(release.version, 'plan',
+                                return_value={'candidate': True, 'tag': TAG}),
+              mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'CITADEL_CI_DARWIN_COPY_DIR': str(target)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            os.environ.pop('GITHUB_OUTPUT', None)
+            with self.assertRaises(release.Refused):
+                release.ci_draft(self.fake, SHA, '11', '12')
+
+    def test_workflow_uploads_darwin_originals_only_for_a_candidate(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        workflow = (root / '.github/workflows/release-draft.yml').read_text()
+        steps = workflow.split('\n      - ')
+        draft = next(step for step in steps if step.startswith('name: Gate, build and draft'))
+        upload = next(step for step in steps
+                      if 'name: Retain original Darwin archives' in step)
+        self.assertIn('\n        id: draft\n', draft)
+        self.assertIn('scripts/release_draft.py ci', draft)
+        key, value = release.DARWIN_ORIGINALS_OUTPUT.split('=')
+        self.assertIn(
+            f"\n        if: steps.draft.outputs.{key} == '{value}'\n", upload
+        )
+        self.assertIn('if-no-files-found: error', upload)
 
     def test_all_packaged_cli_build_paths_select_the_same_mesh_features(self):
         root = pathlib.Path(__file__).resolve().parent.parent

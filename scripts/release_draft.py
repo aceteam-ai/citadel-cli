@@ -428,6 +428,23 @@ def build_archives(runner, tag, directory):
     )
 
 
+DARWIN_ORIGINALS_OUTPUT = 'darwin_originals=ready'
+
+
+def mark_darwin_originals_ready():
+    """Tell the workflow the candidate's Darwin originals were copied.
+
+    The upload step runs only on this output, so a run with no release
+    candidate (the usual main push) skips it instead of failing on a missing
+    directory, while a candidate still uploads with if-no-files-found: error.
+    """
+    output = os.environ.get('GITHUB_OUTPUT', '')
+    require(output and pathlib.Path(output).is_absolute(),
+            'workflow step output is unavailable')
+    with open(output, 'a', encoding='utf-8') as handle:
+        handle.write(DARWIN_ORIGINALS_OUTPUT + '\n')
+
+
 def ci_draft(runner, commit, ci_run, run_id):
     require(re.fullmatch('[0-9a-f]{40}', commit), 'invalid source commit')
     require(
@@ -532,6 +549,7 @@ def ci_draft(runner, commit, ci_run, run_id):
             for arch in ('amd64', 'arm64'):
                 name = f'citadel_{tag}_darwin_{arch}.tar.gz'
                 shutil.copyfile(directory / name, copy_dir / name)
+            mark_darwin_originals_ready()
         # Immutable Actions logs, not the editable release body, bind these bytes.
         print(MARKER + json.dumps(receipt, sort_keys=True))
 
