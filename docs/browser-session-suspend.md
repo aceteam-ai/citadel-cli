@@ -79,12 +79,15 @@ unlocked or stopped; launching, resuming and suspending sessions are busy. A
 human-driven session refuses agent-initiated suspend. The human owner may
 explicitly suspend it, but a payload must not be allowed to invent that authority.
 
-The approved paired contract is `owner_user_id`, injected by the platform from
-the authenticated session at start and on suspend/reopen. The server must never
-forward an agent/client-selected value. `owner_initiated=true` is reserved for a
-first-party human action, not a tool argument. The start handler now records the
-optional owner before launch and preserves it through registry writes and host
-or container re-adoption. The registry's OS process owner is not an account
+The proposed paired contract is an account owner supplied from authenticated
+server context at start and on suspend/reopen. The job envelope currently has no
+such account field, so a payload `owner_user_id` is refused by generic start and
+does not bind ownership on scoped recovery start. The producer and node need an
+authenticated account assertion before enabling owner-bound starts.
+`owner_initiated=true` is reserved for a first-party human action, not a tool
+argument. The manager's private owner binding can preserve an owner through
+registry writes and host or container re-adoption once a trusted caller exists.
+The registry's OS process owner is not an account
 owner and never substitutes for it. Legacy starts with no assertion keep their
 existing behavior but remain unbound: suspend and reopen must fail closed, not
 acquire a new owner from a later request. This source change does not implement

@@ -614,20 +614,15 @@ func parseAttrNames(raw string) []string {
 // would look like "logged out" and break the persistence contract. With no
 // "profile" field it launches a throwaway session exactly as before.
 func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte, error) {
+	// Account ownership has no authenticated source in the job envelope. Refuse
+	// this key even when called outside the recovery router, so a future routing
+	// change cannot turn client-supplied payload into suspend authority.
+	if _, supplied := job.Payload["owner_user_id"]; supplied {
+		return nil, fmt.Errorf("browser session owner assertion is unavailable")
+	}
 	name := job.Payload["profile"]
-	// This is a server-owned assertion on the authenticated per-node job path.
-	// The paired platform must overwrite it from its session, never forward an
-	// agent/client value. An absent assertion preserves legacy start behavior,
-	// but leaves the session ineligible for suspend/reopen.
-	owner := job.Payload["owner_user_id"]
 	if name == "" {
-		var st platform.CobrowseSessionStatus
-		var err error
-		if owner != "" {
-			st, err = mgr.StartSessionForOwner(job.Payload["url"], owner, "", nil)
-		} else {
-			st, err = mgr.StartSession(job.Payload["url"])
-		}
+		st, err := mgr.StartSession(job.Payload["url"])
 		if err != nil {
 			return nil, err
 		}
@@ -657,12 +652,7 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 	}
 	// Ownership of handle transfers to the manager, which guarantees Close on every
 	// path (including a failed start), so there is no Close to do here.
-	var st platform.CobrowseSessionStatus
-	if owner != "" {
-		st, err = mgr.StartSessionForOwner(job.Payload["url"], owner, name, handle)
-	} else {
-		st, err = mgr.StartSessionWithProfile(job.Payload["url"], handle)
-	}
+	st, err := mgr.StartSessionWithProfile(job.Payload["url"], handle)
 	if err != nil {
 		return nil, err
 	}
