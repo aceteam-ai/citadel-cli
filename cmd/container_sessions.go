@@ -206,6 +206,11 @@ func newContainerSessionCommands(nodeDir *string) []*cobra.Command {
 				if action == "sleep" {
 					return runner.Sleep(ctx, d)
 				}
+				// The manifest check runs before the container exists: a session
+				// is never launched into a runtime that cannot serve it.
+				if err := declaredToolchainPreflight(ctx, d); err != nil {
+					return err
+				}
 				rec, err := runner.Wake(ctx, d)
 				if errors.Is(err, containersession.ErrAlreadyRunning) {
 					fmt.Fprintf(cmd.OutOrStdout(), "%s is already running\n", d.Name)

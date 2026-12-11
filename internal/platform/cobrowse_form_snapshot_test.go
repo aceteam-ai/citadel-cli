@@ -155,3 +155,28 @@ func TestFormSnapshotStopsOnReadOrFenceFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestFormSnapshotForgetsContextOnAnyEvaluateError(t *testing.T) {
+	var cache formSnapshotWorld
+	ok := &snapshotCaller{frame: "frame", loader: "loader", world: 17.0}
+	if _, err := inspectTargetCachedOn(ok, TargetProbe{}, func() error { return nil }, &cache, "target"); err != nil {
+		t.Fatal(err)
+	}
+	bad := &snapshotCaller{frame: "frame", loader: "loader", evalError: errors.New("synthetic evaluate failure")}
+	if _, err := inspectTargetCachedOn(bad, TargetProbe{}, func() error { return nil }, &cache, "target"); err == nil {
+		t.Fatal("evaluate failure was accepted")
+	}
+	next := &snapshotCaller{frame: "frame", loader: "loader", world: 18.0}
+	if _, err := inspectTargetCachedOn(next, TargetProbe{}, func() error { return nil }, &cache, "target"); err != nil {
+		t.Fatal(err)
+	}
+	created := 0
+	for _, call := range next.calls {
+		if call == "Page.createIsolatedWorld" {
+			created++
+		}
+	}
+	if created != 1 || next.params["Runtime.evaluate"]["contextId"] != 18 {
+		t.Fatalf("evaluate failure kept the stale context: calls=%v params=%v", next.calls, next.params)
+	}
+}
