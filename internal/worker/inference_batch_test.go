@@ -197,9 +197,11 @@ func TestRunnerBatchedLaneHonorsConcurrencyLimit(t *testing.T) {
 	if _, running, maxSeen := h.snapshot(); running != 3 || maxSeen != 3 {
 		t.Fatalf("running=%d maxSeen=%d, want 3/3", running, maxSeen)
 	}
-	snaps := runner.batchedLanes.snapshots()
-	if len(snaps) != 1 || snaps[0].Executing != 3 || snaps[0].Queued != 4 || snaps[0].ExecCapacity != 3 {
-		t.Fatalf("lane snapshot = %+v, want executing 3, queued 4, capacity 3", snaps)
+	if !laneWaitFor(5*time.Second, func() bool {
+		snaps := runner.batchedLanes.snapshots()
+		return len(snaps) == 1 && snaps[0].Executing == 3 && snaps[0].Queued == 4 && snaps[0].ExecCapacity == 3
+	}) {
+		t.Fatalf("lane snapshot = %+v, want executing 3, queued 4, capacity 3", runner.batchedLanes.snapshots())
 	}
 	if n := len(source.NackedJobs()); n != 0 {
 		t.Fatalf("no job may be Nacked under the admission bound, nacked=%v", jobIDs(source.NackedJobs()))

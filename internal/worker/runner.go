@@ -73,7 +73,9 @@ type Runner struct {
 	inferenceQueueWait time.Duration
 	huddleCancelPoll   time.Duration
 	// batchedCancelPoll is the mid-generation cancel poll interval for jobs on a
-	// batched inference lane. Zero uses the huddle default; NewRunner sets 500ms.
+	// batched inference lane. Zero uses the huddle default. NewRunner sets 2s:
+	// each poll is a source round trip per in-flight job, and a batched node can
+	// have dozens in flight, so this trades cancel latency for source load.
 	batchedCancelPoll time.Duration
 	// coopCancelPoll is the mid-job cooperative-cancel poll interval for
 	// cooperativeCancelJobTypes (FILE_INDEX). Defaults to 1s; tests shorten it.
@@ -173,7 +175,7 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 		state:              config.State,
 		inferenceQueueWait: resolveInferenceQueueWait(),
 		batchedLanes:       newBatchedLaneSet(config.InferenceConcurrency),
-		batchedCancelPoll:  500 * time.Millisecond,
+		batchedCancelPoll:  2 * time.Second,
 		workReceiptSigner:  config.WorkReceiptSigner,
 		workReceiptNodeID:  config.WorkReceiptNodeID,
 	}
