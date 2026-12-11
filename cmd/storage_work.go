@@ -40,6 +40,11 @@ var (
 	activeStorageProfile atomic.Bool
 )
 
+// The platform binary-read route dispatches FILE_READ_BYTES. Storage nodes
+// serve it as a whole-file handler bounded to 8 MiB so an appliance never
+// loads or encodes an unbounded file, while larger files use the range route.
+const storageBinaryReadMaxBytes int64 = 8 << 20
+
 func storageProfileActive() bool { return activeStorageProfile.Load() }
 
 // A persistent data-volume directory is required. It contains the enrolled
@@ -178,8 +183,11 @@ func storageJobHandlers(workspace, permissionsDir string) ([]worker.JobHandler, 
 	fileHandler := func(t string, h jobs.JobHandler) worker.JobHandler {
 		return storageFileGate{inner: worker.NewLegacyHandlerAdapter(t, h), dir: permissionsDir, typeName: t}
 	}
+	readBytes := jobs.NewFileReadBytesHandler(workspace)
+	readBytes.MaxBytes = storageBinaryReadMaxBytes
 	return []worker.JobHandler{
 		fileHandler(worker.JobTypeFileList, jobs.NewFileListHandler(workspace)),
+		fileHandler(worker.JobTypeFileReadBytes, readBytes),
 		fileHandler(worker.JobTypeFileReadRangeV2, jobs.NewFileReadBytesRangeV2Handler(workspace)),
 		fileHandler(worker.JobTypeObjectPull, pull),
 		worker.NewLegacyHandlerAdapter(worker.JobTypeResourceSnapshot, storageDiskSnapshot{workspace: workspace}),
