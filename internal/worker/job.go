@@ -23,11 +23,16 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/clockstate"
 	"github.com/aceteam-ai/citadel-cli/internal/deliverymetadata"
+	"github.com/aceteam-ai/citadel-cli/internal/workercontrol"
 )
 
 // Job represents a unit of work to be processed.
 // This is the common job format used internally, regardless of source.
 type Job struct {
+	// Set only by the dedicated authenticated control source, never from payload.
+	control         *workerControlBinding
+	controlSession  *workercontrol.Session
+	controlEnvelope *workercontrol.Envelope
 	// Opaque capture prevents reflective formatting from walking into the
 	// delivery control client, credential, terminal bytes or publisher.
 	delivery func() *durableDelivery `json:"-"`
@@ -253,6 +258,8 @@ const (
 	JobTypeExposeSet          = "EXPOSE_SET"           // Expose a local service on the gateway with private/org/link visibility (issue #598)
 	JobTypeExposeList         = "EXPOSE_LIST"          // Read back this node's durable exposure inventory (issue #944)
 	JobTypeLaneInventory      = "LANE_INVENTORY"       // Bounded read-only lane inventory, exact own-node stream only (#1699)
+	JobTypeToolchainCheck     = "TOOLCHAIN_CHECK"      // Verify a declared session's toolchain manifest against its runtime (#1701)
+	JobTypeToolchainEnsure    = "TOOLCHAIN_ENSURE"     // Materialize a host-mode declaration's pinned flake as the worker's user (#1701)
 	JobTypeLaneOperation      = "LANE_OPERATION"       // Scrubbed capture or guarded once-per-offer send on a tmux lane pane (#1659)
 	JobTypeUnexpose           = "UNEXPOSE"             // Remotely revoke a gateway exposure (issue #944)
 	JobTypeMeetingJoin        = "MEETING_JOIN"         // Auto-join a video call, record + transcribe it node-locally (aceteam#5098)
@@ -354,6 +361,8 @@ var allKnownJobTypes = []string{
 	JobTypeExposeSet,
 	JobTypeExposeList,
 	JobTypeLaneInventory,
+	JobTypeToolchainCheck,
+	JobTypeToolchainEnsure,
 	JobTypeLaneOperation,
 	JobTypeSessionTranscriptRead,
 	JobTypeUnexpose,
@@ -415,6 +424,7 @@ var allKnownJobTypes = []string{
 // refusal. Only a type absent from allKnownJobTypes receives the update hint.
 var gatedJobTypeReasons = map[string]string{
 	JobTypeShellCommand:       "shell execution requires a supported Unix platform and the node's Shell permission; enable Shell in the AceTeam control center on a supported node",
+	JobTypeToolchainEnsure:    "TOOLCHAIN_ENSURE runs a pinned flake build and requires the node's Shell permission and its own per-node stream; enable Shell in the AceTeam control center",
 	JobTypeFileRead:           "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileReadBytes:      "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileReadRangeV1:    "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",

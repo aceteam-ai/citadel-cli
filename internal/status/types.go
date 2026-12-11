@@ -638,6 +638,7 @@ type SystemMetrics struct {
 	Load15             *float64 `json:"load15,omitempty"`
 	NCPU               *int     `json:"ncpu,omitempty"`
 	PSICPUSomeAvg60    *float64 `json:"psi_cpu_some_avg60,omitempty"`
+	PSICPUSomeAvg10    *float64 `json:"psi_cpu_some_avg10,omitempty"`
 	PSIIOSomeAvg60     *float64 `json:"psi_io_some_avg60,omitempty"`
 	PSIIOFullAvg60     *float64 `json:"psi_io_full_avg60,omitempty"`
 	PSIMemorySomeAvg60 *float64 `json:"psi_mem_some_avg60,omitempty"`
@@ -648,6 +649,11 @@ type SystemMetrics struct {
 	SwapInKBps         *float64 `json:"swap_in_kbps,omitempty"`
 	SwapOutKBps        *float64 `json:"swap_out_kbps,omitempty"`
 	CPUIOWaitPercent   *float64 `json:"cpu_iowait_percent,omitempty"`
+	// CPUPercentInterval is the busy share of all CPUs averaged over the
+	// window since an earlier collection (normally the previous heartbeat),
+	// from /proc/stat counters. CPUPercent stays a short instantaneous sample
+	// for display. Absent on the first collection and on non-Linux hosts.
+	CPUPercentInterval *float64 `json:"cpu_percent_interval,omitempty"`
 	CPUPercent         float64  `json:"cpu_percent"`
 	MemoryUsedGB       float64  `json:"memory_used_gb"`
 	MemoryTotalGB      float64  `json:"memory_total_gb"`
@@ -753,6 +759,20 @@ type ServiceInfo struct {
 	// (citadel-cli#577). Omitted (false) for preemptible services — the default.
 	// The platform reads this to show pinned vs preemptible per node.
 	Pinned bool `json:"pinned,omitempty"`
+
+	// ExternalUnit names the host systemd unit owning this engine's process when
+	// citadel did NOT start it (e.g. "ollama.service"). It is the allowlist key
+	// and stop/start target for job-scoped reservations (citadel-cli#2368):
+	// units absent from the node's evictable_external_units are never touched.
+	// Omitted for ordinary citadel-managed services.
+	ExternalUnit string `json:"external_unit,omitempty"`
+
+	// External reports that this engine is managed outside citadel even when no
+	// single unit owns it (ExternalUnit is then empty because matching processes
+	// span more than one host unit). Such an engine must stay out of managed
+	// preemption/reservation: citadel did not start it and cannot name a safe
+	// stop/start target. Omitted for ordinary citadel-managed services.
+	External bool `json:"external,omitempty"`
 
 	// Resident reports whether an installed serving engine's model is currently
 	// loaded and serving (container up) as opposed to merely installed-and-

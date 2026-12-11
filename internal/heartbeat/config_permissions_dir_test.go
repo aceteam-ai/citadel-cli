@@ -21,7 +21,8 @@ func TestConfigPathsWriteTheWorkerPermissionsDir(t *testing.T) {
 	push := func(t *testing.T, h *jobs.ConfigHandler) {
 		t.Helper()
 		payload, _ := json.Marshal(map[string]any{"cobrowsePublicOnly": true, "filesEnabled": true})
-		if _, err := h.Execute(jobs.JobContext{}, &nexus.Job{Type: "APPLY_DEVICE_CONFIG", Payload: map[string]string{"config": string(payload)}}); err != nil {
+		job := &nexus.Job{Type: "APPLY_DEVICE_CONFIG", SourceQueue: "jobs:v1:shell:org_test:node:n", Payload: map[string]string{"config": string(payload)}}
+		if _, err := h.Execute(jobs.JobContext{}, job); err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
 	}

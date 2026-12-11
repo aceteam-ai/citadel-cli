@@ -320,7 +320,13 @@ func TestHFCacheDir_RefusesUnsafeModelNames(t *testing.T) {
 func TestModelCachePull_RefusesUnsafeHFModelName(t *testing.T) {
 	setHFHomeOnly(t, t.TempDir())
 	for _, engine := range []string{"vllm", "llamacpp"} {
-		for _, name := range []string{"../../x", `org\..\..\x`, "C:x", "a/b/c", "--local-dir=/tmp/x", "org/.."} {
+		names := []string{"../../x", `org\..\..\x`, "a/b/c", "--local-dir=/tmp/x", "org/.."}
+		if engine == "vllm" {
+			// For llamacpp, "C:x" is now a repo id plus a quantization (#2230),
+			// not a Windows drive path; it is still refused for vllm.
+			names = append(names, "C:x")
+		}
+		for _, name := range names {
 			h := &ModelCachePullHandler{}
 			_, err := h.Execute(JobContext{}, makeJob(map[string]string{
 				"model_name": name,
