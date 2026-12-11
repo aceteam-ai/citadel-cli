@@ -900,7 +900,7 @@ func TestCobrowseSessionActions_SelectRespectsFieldsetDisabledState(t *testing.T
 	// to machine-wide paths under /tmp, which another user may already own, and
 	// the run then traps instead of dumping the DOM.
 	tmp := t.TempDir()
-	output, err := exec.CommandContext(ctx, chrome, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+	output, err := exec.CommandContext(ctx, chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
 		"--user-data-dir="+filepath.Join(tmp, "profile"), "--crash-dumps-dir="+filepath.Join(tmp, "crashes"),
 		"--dump-dom", pageURL).CombinedOutput()
 	if err != nil {

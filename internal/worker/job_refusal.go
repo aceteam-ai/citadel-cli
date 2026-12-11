@@ -32,7 +32,7 @@ func permissionEnabled(live func() bool, disabled bool) bool {
 
 func legacyPermissionRefusal(jobType string) *jobs.ShellRefusal {
 	switch jobType {
-	case JobTypeShellCommand:
+	case JobTypeShellCommand, JobTypeToolchainEnsure:
 		return jobs.WorkflowShellRefusal(jobs.ReasonShellDisabled)
 	case JobTypeFileScreenshot, JobTypeVNCScreenshot, JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions:
 		return &jobs.ShellRefusal{Reason: "desktop_disabled", Message: "desktop permission is disabled on this node; enable Desktop in the AceTeam control center or use citadel_set_desktop_permission with enabled=true and confirm=true, then retry"}
@@ -56,6 +56,10 @@ func (g *registrationRefusals) RefusalFor(jobType string) *jobs.ShellRefusal {
 		if g.goos == "windows" {
 			return &jobs.ShellRefusal{Reason: "platform_unsupported", Message: "SHELL_COMMAND requires a Unix shell and is unavailable on native Windows; use a supported Unix node"}
 		}
+		if !permissionEnabled(o.ShellEnabled, o.ShellDisabled) {
+			return legacyPermissionRefusal(jobType)
+		}
+	case JobTypeToolchainEnsure:
 		if !permissionEnabled(o.ShellEnabled, o.ShellDisabled) {
 			return legacyPermissionRefusal(jobType)
 		}

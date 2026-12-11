@@ -574,6 +574,7 @@ func TestPullWithoutAStoreRefusesPinnedPayloads(t *testing.T) {
 	for _, job := range []*nexus.Job{
 		pullJob("llamacpp", "org/repo", map[string]string{"revision": "main"}),
 		pullJob("llamacpp", "org/repo", map[string]string{"sha256": `{"m.gguf":"` + strings.Repeat("0", 64) + `"}`}),
+		pullJob("llamacpp", "org/repo:Q4_K_M", map[string]string{"revision": "main"}),
 		pullJob("bonsai", "x", map[string]string{"revision": "main"}),
 	} {
 		_, err := h.Execute(JobContext{}, job)
