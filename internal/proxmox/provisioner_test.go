@@ -806,20 +806,24 @@ func TestSnapshotDiscardsCloneOnTemplateFailure(t *testing.T) {
 	assertCloneDiscarded(t, mock)
 }
 
-func TestSnapshotDiscardsCloneOnCloneTaskFailure(t *testing.T) {
-	// The clone task itself fails: the clone may be half-present, so it must
-	// still be deleted best-effort and the error must be terminal.
+func TestSnapshotCloneTaskFailureDoesNotTouchVMID(t *testing.T) {
+	// A failed clone task means PVE has already removed the half-made clone, so
+	// the VMID is free again and may now hold another guest. This job must not
+	// stop or delete whatever holds it, and nothing was mutated, so the error
+	// stays retryable.
 	mock := &pveMock{t: t, status: "stopped", nextID: "106", failCloneTask: true}
 	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
 	_, err := p.Snapshot(context.Background(), lifecycleRef(105))
 	if err == nil {
 		t.Fatal("expected a failure")
 	}
-	if !errors.Is(err, ErrVerification) {
-		t.Errorf("expected a terminal verification error, got %v", err)
+	if errors.Is(err, ErrVerification) || errors.Is(err, ErrRefused) {
+		t.Errorf("a failed clone with no mutation by this job is retryable, got %v", err)
 	}
-	assertCloneDiscarded(t, mock)
 	for _, call := range mock.mutations {
+		if strings.Contains(call, "/qemu/106") {
+			t.Errorf("a failed clone must not touch VMID 106, which PVE freed: %s", call)
+		}
 		if strings.Contains(call, "/template") {
 			t.Errorf("a failed clone must never reach the template endpoint: %s", call)
 		}

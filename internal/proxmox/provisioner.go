@@ -566,17 +566,21 @@ func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceS
 	if err != nil {
 		return nil, fmt.Errorf("cloning VM %d to template VM %d: %w", ref.VMID, tmplVMID, err)
 	}
-	// From here on the clone exists, so every failure must discard it (it would
-	// otherwise squat on a VMID the platform never hears about) and be terminal:
-	// the clone has been mutated, so the handler fails the job instead of
-	// retrying into a half-made template.
+	// A failed clone task means PVE has removed the half-made clone, so the VMID
+	// is free again and another caller may already hold it: stopping or deleting
+	// it here could purge a guest this job does not own. Provision handles the
+	// same failure without a rollback for that reason.
+	if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
+		return nil, fmt.Errorf("clone task for template VM %d: %w", tmplVMID, err)
+	}
+	// From here on the clone exists at tmplVMID, so every failure must discard it
+	// (it would otherwise squat on a VMID the platform never hears about) and be
+	// terminal: the clone has been mutated, so the handler fails the job instead
+	// of retrying into a half-made template.
 	discard := func(err error) (*InstanceSnapshot, error) {
 		p.log("INSTANCE_SNAPSHOT: discarding clone VM %d after failure: %v", tmplVMID, err)
 		p.discardVM(context.WithoutCancel(ctx), node, tmplVMID)
 		return nil, fmt.Errorf("%w: %w", err, ErrVerification)
-	}
-	if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
-		return discard(fmt.Errorf("clone task for template VM %d: %w", tmplVMID, err))
 	}
 	tupid, err := p.client.ConvertToTemplate(ctx, node, tmplVMID)
 	if err != nil {
@@ -606,9 +610,10 @@ func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceS
 }
 
 // discardVM best-effort destroys a VM that a failed flow created (a snapshot
-// clone): stop it, then delete it with purge and await the task. ctx should be
-// detached from the caller's (a cancelled context must still clean up) and
-// bounded.
+// clone): stop it, then delete it with purge and await the task. It must only
+// run once the clone task has succeeded, because the clone then owns the VMID;
+// a failed clone task frees the VMID for another guest. ctx should be detached
+// from the caller's (a cancelled context must still clean up) and bounded.
 func (p *Provisioner) discardVM(ctx context.Context, node string, vmid int) {
 	_ = p.client.StopGuest(ctx, node, "qemu", vmid)
 	upid, err := p.client.DeleteVM(ctx, node, vmid, true)
