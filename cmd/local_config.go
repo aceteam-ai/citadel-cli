@@ -50,6 +50,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	semver "github.com/Masterminds/semver/v3"
 	"github.com/aceteam-ai/citadel-cli/internal/localcobrowse"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
@@ -82,15 +83,56 @@ type harnessEnv struct {
 	xdgConfig   string // $XDG_CONFIG_HOME
 	opencodeDir string // $OPENCODE_CONFIG_DIR
 	claudeDir   string // $CLAUDE_CONFIG_DIR
+	// installPaths are the standard binary locations, in preference order.
+	// systemHarnessEnv fills them from the real machine; tests inject temp
+	// paths so they never inspect a real install directory.
+	installPaths []string
+	// runningExe is the path Citadel is running from, when known.
+	runningExe string
+	// readVersion reads a Citadel binary's release version. Nil uses
+	// update.ReadExecutableVersion. Tests inject it to avoid real binaries.
+	readVersion func(string) (string, error)
 }
 
 func systemHarnessEnv() harnessEnv {
 	home, _ := platform.UserHomeDir()
-	return harnessEnv{
-		goos: runtime.GOOS, home: home, appData: os.Getenv("APPDATA"),
+	goos := runtime.GOOS
+	env := harnessEnv{
+		goos: goos, home: home, appData: os.Getenv("APPDATA"),
 		codexHome: os.Getenv("CODEX_HOME"), copilotDir: os.Getenv("COPILOT_HOME"),
 		xdgConfig: os.Getenv("XDG_CONFIG_HOME"), opencodeDir: os.Getenv("OPENCODE_CONFIG_DIR"),
 		claudeDir: os.Getenv("CLAUDE_CONFIG_DIR"),
+	}
+	env.installPaths = standardInstallPaths(goos, home, os.Getenv("LOCALAPPDATA"), os.Getenv("ProgramFiles"))
+	return env
+}
+
+// standardInstallPaths lists where each installer puts the Citadel binary, in
+// preference order. localAppData and programFiles are passed in (rather than
+// read here) so a set LOCALAPPDATA is never replaced by the home fallback and
+// tests can exercise the shape without touching a real install root.
+func standardInstallPaths(goos, home, localAppData, programFiles string) []string {
+	switch goos {
+	case "windows":
+		if localAppData == "" {
+			localAppData = filepath.Join(home, "AppData", "Local")
+		}
+		paths := []string{filepath.Join(localAppData, "Citadel", "citadel.exe")}
+		if programFiles != "" {
+			paths = append(paths, filepath.Join(programFiles, "Citadel", "citadel.exe"))
+		}
+		return paths
+	case "darwin":
+		return []string{
+			filepath.Join("/usr/local/bin", "citadel"),
+			filepath.Join("/opt/homebrew/bin", "citadel"),
+			filepath.Join(home, ".local", "bin", "citadel"),
+		}
+	default:
+		return []string{
+			filepath.Join("/usr/local/bin", "citadel"),
+			filepath.Join(home, ".local", "bin", "citadel"),
+		}
 	}
 }
 
@@ -650,6 +692,148 @@ func citadelExecutable() (string, error) {
 	return filepath.Abs(exe)
 }
 
+// readBinaryVersion returns a Citadel binary's release version, using the
+// injected reader when a test supplies one.
+func readBinaryVersion(path string, env harnessEnv) (string, error) {
+	if env.readVersion != nil {
+		return env.readVersion(path)
+	}
+	meta, err := update.ReadExecutableVersion(path)
+	if err != nil {
+		return "", err
+	}
+	return meta.Version, nil
+}
+
+func sameExecutablePath(a, b, goos string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if goos == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// isDarwinAppHelper reports whether path is the helper shipped inside a macOS
+// app bundle. That helper is an installed location: rewriting it to
+// /usr/local/bin would break the app's own update path.
+func isDarwinAppHelper(path, goos string) bool {
+	if goos != "darwin" {
+		return false
+	}
+	clean := filepath.ToSlash(filepath.Clean(path))
+	return strings.Contains(clean, ".app/Contents/MacOS/")
+}
+
+// isInstalledExecutable reports whether the running binary is already at a
+// standard install location (or is the macOS app helper).
+func isInstalledExecutable(exe string, env harnessEnv) bool {
+	if isDarwinAppHelper(exe, env.goos) {
+		return true
+	}
+	for _, p := range env.installPaths {
+		if sameExecutablePath(exe, p, env.goos) {
+			return true
+		}
+	}
+	return false
+}
+
+type installedCopy struct {
+	path    string
+	version string
+}
+
+// regularInstallTarget resolves an install path for metadata inspection. A
+// Homebrew install is a stable bin/citadel symlink into the versioned Cellar;
+// version reading refuses symlinks on purpose, so inspect the resolved file
+// while the harness entry keeps the stable symlink path. It reports false when
+// the path or its target is not a regular file.
+func regularInstallTarget(path string) (string, bool) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	return resolved, true
+}
+
+// existingInstalledCopies returns the standard install paths that exist and
+// carry readable Citadel metadata, in preference order.
+func existingInstalledCopies(exe string, env harnessEnv) []installedCopy {
+	var out []installedCopy
+	for _, p := range env.installPaths {
+		if sameExecutablePath(exe, p, env.goos) {
+			continue
+		}
+		target, ok := regularInstallTarget(p)
+		if !ok {
+			continue
+		}
+		version, err := readBinaryVersion(target, env)
+		if err != nil {
+			continue
+		}
+		out = append(out, installedCopy{path: p, version: version})
+	}
+	return out
+}
+
+// installVersionOlder compares two release versions. Unknown or unparseable
+// versions (including a development build) are not called older.
+func installVersionOlder(installed, running string) bool {
+	if !knownReleaseVersion(installed) || !knownReleaseVersion(running) {
+		return false
+	}
+	if strings.EqualFold(installed, running) {
+		return false
+	}
+	iv, ierr := semver.NewVersion(strings.TrimPrefix(installed, "v"))
+	rv, rerr := semver.NewVersion(strings.TrimPrefix(running, "v"))
+	if ierr != nil || rerr != nil {
+		return false
+	}
+	return iv.LessThan(rv)
+}
+
+func knownReleaseVersion(v string) bool {
+	return v != "" && !strings.EqualFold(v, "dev")
+}
+
+// resolveHarnessExecutable picks the path a harness entry should use. A binary
+// already at an install location is kept. A binary run from elsewhere uses an
+// installed copy only when that copy is the same version or newer; otherwise
+// it keeps the running path and explains why updates will miss it.
+func resolveHarnessExecutable(exe string, env harnessEnv) (path, note, warning string) {
+	if isInstalledExecutable(exe, env) {
+		return exe, "", ""
+	}
+	copies := existingInstalledCopies(exe, env)
+	if len(copies) == 0 {
+		return exe, "", missingInstallWarning(exe, env)
+	}
+	runningVersion, err := readBinaryVersion(exe, env)
+	if err != nil {
+		runningVersion = ""
+	}
+	for _, copy := range copies {
+		if !installVersionOlder(copy.version, runningVersion) {
+			return copy.path, fmt.Sprintf("Using the installed copy at %s instead of the running binary %s.", copy.path, exe), ""
+		}
+	}
+	old := copies[0]
+	return exe, "", fmt.Sprintf("the installed copy at %s is older (%s) than the running binary %s (%s); keeping %s; updates will not reach this entry through the installed copy", old.path, old.version, exe, runningVersion, exe)
+}
+
+func missingInstallWarning(exe string, env harnessEnv) string {
+	if len(env.installPaths) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Citadel is not installed in a standard location (%s); this entry will run %s, so Citadel updates will not reach it", strings.Join(env.installPaths, ", "), exe)
+}
+
 var (
 	localConfigWrite   bool
 	localConfigYes     bool
@@ -716,6 +900,7 @@ func runLocalConfig(name, exe string, env harnessEnv, write, yes, replace bool, 
 		return fmt.Errorf("unknown harness %q; choose one of: %s", name, strings.Join(names, ", "))
 	}
 	path := h.path(env)
+	entryExe, note, warning := resolveHarnessExecutable(exe, env)
 	fmt.Fprintf(out, "%s reads its MCP servers from:\n  %s\n", h.title, path)
 	if note := h.unverified(env); note != "" {
 		fmt.Fprintf(out, "  (unverified: %s)\n", note)
@@ -723,9 +908,15 @@ func runLocalConfig(name, exe string, env harnessEnv, write, yes, replace bool, 
 	if h.name == "copilot" {
 		fmt.Fprintln(out, "  (VS Code keeps its own MCP servers in mcp.json under a \"servers\" key; this file is the Copilot CLI's.)")
 	}
-	fmt.Fprintf(out, "\nAdd this entry:\n\n%s\n", renderBlock(h, exe))
+	if note != "" {
+		fmt.Fprintln(out, note)
+	}
+	if warning != "" {
+		fmt.Fprintln(out, "Warning:", warning)
+	}
+	fmt.Fprintf(out, "\nAdd this entry:\n\n%s\n", renderBlock(h, entryExe))
 	if !write {
-		fmt.Fprintf(out, "Then restart %s. To have Citadel merge it for you (with a backup): %s local config %s --write\n", h.title, quoteExe(exe), h.name)
+		fmt.Fprintf(out, "Would write this entry to %s if you re-run with --write (a backup is kept). Then restart %s.\n", path, h.title)
 		return nil
 	}
 	reader := bufio.NewReader(in)
@@ -755,7 +946,7 @@ func runLocalConfig(name, exe string, env harnessEnv, write, yes, replace bool, 
 		}
 		return confirm(q)
 	}
-	written, err := mergeHarnessConfig(h, path, exe, replaceConfirm, replace, now)
+	written, err := mergeHarnessConfig(h, path, entryExe, replaceConfirm, replace, now)
 	switch {
 	case errors.Is(err, errAlreadyConfigured):
 		fmt.Fprintf(out, "%s already has this entry; nothing to change.\n", path)
@@ -790,11 +981,71 @@ type harnessConfigStatus struct {
 	Points bool
 	// Command is that entry's command (for the doctor line).
 	Command string
+	// Warning explains why an otherwise working entry still needs attention
+	// (it runs an old download or an older installed version), or "".
+	Warning string
 }
 
 // entryPoints reports whether a server entry runs `<existing exe> local mcp`.
 func entryPoints(command string, args []string, exists func(string) bool) bool {
 	return command != "" && reflect.DeepEqual(args, localArgs) && exists(command)
+}
+
+// harnessCommandWarning flags an entry that runs a binary other than the
+// running one or an installed copy, or an installed copy older than the
+// running binary. With no injected discovery it stays quiet.
+func harnessCommandWarning(command string, env harnessEnv) string {
+	if env.runningExe == "" && len(env.installPaths) == 0 {
+		return ""
+	}
+	if env.runningExe != "" && sameExecutablePath(command, env.runningExe, env.goos) {
+		return ""
+	}
+	installed := isDarwinAppHelper(command, env.goos)
+	if !installed {
+		for _, p := range env.installPaths {
+			if _, ok := regularInstallTarget(p); !ok {
+				continue
+			}
+			if sameExecutablePath(command, p, env.goos) {
+				installed = true
+				break
+			}
+		}
+	}
+	if installed {
+		return olderInstalledCommandWarning(command, env)
+	}
+	expected := env.runningExe
+	if expected == "" {
+		expected = strings.Join(env.installPaths, " or ")
+	}
+	if expected == "" {
+		return ""
+	}
+	return fmt.Sprintf("runs %s, not the current or installed binary (%s)", command, expected)
+}
+
+func olderInstalledCommandWarning(command string, env harnessEnv) string {
+	if env.runningExe == "" {
+		return ""
+	}
+	runningVersion, err := readBinaryVersion(env.runningExe, env)
+	if err != nil || !knownReleaseVersion(runningVersion) {
+		return ""
+	}
+	commandPath := command
+	if target, ok := regularInstallTarget(command); ok {
+		commandPath = target
+	}
+	commandVersion, err := readBinaryVersion(commandPath, env)
+	if err != nil || commandVersion == "" {
+		return ""
+	}
+	if installVersionOlder(commandVersion, runningVersion) {
+		return fmt.Sprintf("runs %s, version %s, older than the running binary %s (%s)", command, commandVersion, env.runningExe, runningVersion)
+	}
+	return ""
 }
 
 // detectHarnessConfigs reports which harness config files exist and whether
@@ -846,6 +1097,7 @@ func detectHarnessConfigs(env harnessEnv) []harnessConfigStatus {
 			}
 			if entryPoints(cmd, args, exists) {
 				st.Points, st.Command = true, cmd
+				st.Warning = harnessCommandWarning(cmd, env)
 				break
 			}
 		}
