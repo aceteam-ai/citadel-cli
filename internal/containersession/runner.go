@@ -41,6 +41,9 @@ type Runner struct {
 	ClearStop func(ctx context.Context, nodeDir, name string) error
 	// WaitReady blocks until the holder in the new incarnation answers.
 	WaitReady func(ctx context.Context, name, incarnation string) error
+	// ToolchainPreflight is the boot reconcile seam. A nil value uses the
+	// declared runtime check before waking a session with a manifest.
+	ToolchainPreflight func(context.Context, declaredsession.Declaration) error
 }
 
 func (r *Runner) run(cmd *exec.Cmd) ([]byte, error) {
