@@ -261,7 +261,8 @@ func TestExtractDOCXEntryCountCap(t *testing.T) {
 }
 
 func TestExtractDOCXNestingCap(t *testing.T) {
-	deep := write(t, "deep.docx", docxWith(t, docxOpen+strings.Repeat("<w:a>", maxDocxDepth+10), "", 0, "", 0))
+	n := maxDocxDepth + 10
+	deep := write(t, "deep.docx", docxWith(t, docxOpen+strings.Repeat("<w:a>", n)+strings.Repeat("</w:a>", n), "", 0, docxClose, 0))
 	if _, err := Extract(context.Background(), deep, KindDOCX, Limits{}); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("err = %v, want ErrMalformed from the nesting cap", err)
 	}
