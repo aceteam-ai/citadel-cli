@@ -306,6 +306,41 @@ func runControlCenter() {
 				return toggleNodePermission(nodePermissionsDir(), name, enabled)
 			},
 		},
+		Sharing: controlcenter.SharingCallbacks{
+			Load: func(ctx context.Context) (*controlcenter.SharingInfo, error) {
+				svc, err := sharingService(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sharing, err := svc.List(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return sharingInfoForUI(sharing), nil
+			},
+			Add: func(ctx context.Context, orgID string) (*controlcenter.SharingInfo, error) {
+				svc, err := sharingService(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sharing, err := svc.Add(ctx, orgID)
+				if err != nil {
+					return nil, err
+				}
+				return sharingInfoForUI(sharing), nil
+			},
+			Remove: func(ctx context.Context, orgID string) (*controlcenter.SharingInfo, error) {
+				svc, err := sharingService(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sharing, err := svc.Remove(ctx, orgID)
+				if err != nil {
+					return nil, err
+				}
+				return sharingInfoForUI(sharing), nil
+			},
+		},
 		OnConnect:       ccOnNetworkConnect,
 		ConnectToPeerFn: ccConnectToPeer,
 		// Chat is seeded with the snapshot resolvable at startup, but a node that
