@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/internal/toolchain"
 	"gopkg.in/yaml.v3"
 )
 
@@ -105,7 +106,7 @@ func mappingKeys(node *yaml.Node, allowed ...string) bool {
 }
 
 func declarationNode(node *yaml.Node) bool {
-	if !mappingKeys(node, "name", "harness", "mode", "command", "command_restart", "cwd", "path_prepend", "env", "env_file", "restart", "attach", "scrollback_bytes", "log", "aceteam", "enabled", "runtime", "credentials") {
+	if !mappingKeys(node, "name", "harness", "mode", "command", "command_restart", "cwd", "path_prepend", "env", "env_file", "restart", "attach", "scrollback_bytes", "log", "aceteam", "enabled", "runtime", "credentials", "toolchain") {
 		return false
 	}
 	for i := 0; i < len(node.Content); i += 2 {
@@ -160,6 +161,10 @@ func declarationNode(node *yaml.Node) bool {
 			if !typedMap(value, map[string]string{"kind": "!!str", "image": "!!str", "size": "!!str", "on_boot": "!!str"}) {
 				return false
 			}
+		case "toolchain":
+			if !validToolchainNode(value) {
+				return false
+			}
 		case "credentials":
 			if value.Kind != yaml.SequenceNode || value.Tag != "!!seq" || len(value.Content) > maxCredentials {
 				return false
@@ -176,6 +181,43 @@ func declarationNode(node *yaml.Node) bool {
 		}
 	}
 	return true
+}
+
+// validToolchainNode checks the toolchain block's shape before it is decoded,
+// so an undeclared key or a non-scalar version cannot reach a manifest.
+func validToolchainNode(node *yaml.Node) bool {
+	if node.Kind != yaml.MappingNode || node.Tag != "!!map" || len(node.Content) == 0 || len(node.Content)%2 != 0 {
+		return false
+	}
+	tools := false
+	flake := false
+	for i := 0; i < len(node.Content); i += 2 {
+		key := node.Content[i]
+		value := node.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			return false
+		}
+		switch key.Value {
+		case "tools":
+			tools = true
+			if value.Kind != yaml.SequenceNode || value.Tag != "!!seq" || len(value.Content) == 0 || len(value.Content) > toolchain.MaxTools {
+				return false
+			}
+			for _, item := range value.Content {
+				if !typedMap(item, map[string]string{"tool": "!!str", "constraint": "!!str"}) {
+					return false
+				}
+			}
+		case "flake":
+			flake = true
+			if !typedMap(value, map[string]string{"repo": "!!str", "commit": "!!str", "attr": "!!str"}) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return tools || flake
 }
 
 func typedMap(node *yaml.Node, types map[string]string) bool {
@@ -227,6 +269,11 @@ func ValidateDeclaration(d Declaration) error {
 	}
 	if !oneOf(d.Attach.Local, "interactive", "readonly", "deny") || !oneOf(d.Attach.Web, "interactive", "readonly", "deny") || d.Attach.MaxViewers < 1 || d.Attach.MaxViewers > 32 || d.ScrollbackBytes < 0 || d.ScrollbackBytes > 4<<20 || validateLogPolicy(d.Log) != nil {
 		return ErrConfig
+	}
+	if d.Toolchain != nil {
+		if err := d.Toolchain.Validate(); err != nil {
+			return ErrConfig
+		}
 	}
 	return validateContainerDeclaration(d)
 }

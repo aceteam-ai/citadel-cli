@@ -95,6 +95,7 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 	parent.AddCommand(newSessionShowCommand(&nodeDir, openNativeTranscript, collectNativeSessionPlacement))
 	parent.AddCommand(newDeclaredScreenCommand(&nodeDir, open))
 	parent.AddCommand(newContainerSessionCommands(&nodeDir)...)
+	parent.AddCommand(newDeclaredToolchainCommand(&nodeDir))
 	for _, action := range []string{"list", "status", "start", "stop", "restart"} {
 		action := action
 		use := action + " <name>"

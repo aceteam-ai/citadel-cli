@@ -10,9 +10,15 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/procscope"
+	"github.com/aceteam-ai/citadel-cli/internal/toolchain"
 )
 
 var ErrManager = errors.New("declared session ownership or lifecycle unconfirmed")
+
+// toolchainPreflightTimeout bounds the per-launch tool probe. A probe shells out
+// to the container runtime or the host PATH, so a wedged engine must not hold a
+// launch forever.
+const toolchainPreflightTimeout = 90 * time.Second
 
 // ManagedStatus is a local observation, never a permission to spawn or signal.
 type ManagedStatus struct {
@@ -57,6 +63,9 @@ type Manager struct {
 	executable string
 	version    string
 	ops        managerOps
+	// checkToolchain is the preflight seam. Production leaves it nil and runs the
+	// declaration's manifest against its own runtime before any launch.
+	checkToolchain func(context.Context, Declaration) (toolchain.Report, error)
 }
 
 func NewManager(store *Store, executable, version string) (*Manager, error) {
@@ -316,6 +325,25 @@ func (m *Manager) change(ctx context.Context, name string, restart bool) (Manage
 	checked, current, err := m.declaration(name)
 	if err != nil || checked.FileRevision != snapshot.FileRevision || current.Revision != declaration.Revision {
 		return ManagedStatus{Name: name, Classification: "config_conflict"}, ErrConflict
+	}
+	// The toolchain preflight runs before any reservation, marker or process is
+	// touched: an unsatisfied declaration refuses with its diff and leaves the
+	// node exactly as it was. The probe shells out to the runtime, so it gets a
+	// bounded context instead of inheriting the whole launch deadline.
+	if declaration.Toolchain != nil {
+		check := m.checkToolchain
+		if check == nil {
+			check = CheckToolchain
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, toolchainPreflightTimeout)
+		report, err := check(checkCtx, declaration)
+		cancel()
+		if err != nil {
+			if errors.Is(err, ErrToolchainUnsatisfied) {
+				return ManagedStatus{Name: name, Classification: toolchain.ReasonToolchainUnsatisfied}, errors.Join(ErrToolchainUnsatisfied, errors.New(report.Refusal()))
+			}
+			return ManagedStatus{Name: name, Classification: "toolchain_unobserved"}, errors.Join(ErrToolchainUnobserved, err)
+		}
 	}
 	status, socket, observeErr := m.observe(ctx, declaration, session)
 	if restart {
