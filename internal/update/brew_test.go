@@ -91,3 +91,15 @@ func TestIsHomebrewManagedPath(t *testing.T) {
 		})
 	}
 }
+
+func TestManualUpdateCommandFor(t *testing.T) {
+	if got := ManualUpdateCommandFor(false); got != "citadel update install" {
+		t.Fatalf("non-Homebrew command = %q", got)
+	}
+	if got := ManualUpdateCommandFor(true); got != HomebrewUpdateCommand {
+		t.Fatalf("Homebrew command = %q, want %q", got, HomebrewUpdateCommand)
+	}
+	if HomebrewUpdateCommand != "brew update && brew upgrade citadel" {
+		t.Fatalf("Homebrew command must refresh the tap first, got %q", HomebrewUpdateCommand)
+	}
+}

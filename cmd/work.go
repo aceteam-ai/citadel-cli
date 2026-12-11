@@ -899,6 +899,11 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	// Load device config from file
 	deviceConfig := getDeviceConfigFromFile()
+	// Keep persisted identity separate from worker-config queue fallbacks.
+	localControlOrgID := ""
+	if deviceConfig != nil {
+		localControlOrgID = deviceConfig.OrgID
+	}
 	role, roleErr := resolveWorkerRole(deviceConfig, workRole)
 	if roleErr != nil {
 		fmt.Fprintln(os.Stderr, "Error:", roleErr)
@@ -3000,7 +3005,9 @@ func runWork(cmd *cobra.Command, args []string) {
 	meshChatHandler := newMeshClientHandler(meshGatewayPortFor(loadMeshChatQuiet(meshChatCfgDir)))
 	startMeshChatClientSocket(ctx, meshChatCfgDir, meshChatHandler, Log)
 	// Per-lane loopback HTTP endpoints (client_http), same lifecycle and handler.
-	startMeshChatClientHTTP(ctx, meshChatCfgDir, meshChatHandler, nil, Log)
+	// They share the reservation handler so a model this node has evicted answers
+	// 503/model_held instead of forwarding into a dead peer engine (#2368).
+	startMeshChatClientHTTPWithHold(ctx, meshChatCfgDir, meshChatHandler, nil, Log, modelHoldLookup(reservationHandler))
 
 	// Start usage syncer if store is available
 	if usageStore != nil {
@@ -3137,6 +3144,9 @@ func runWork(cmd *cobra.Command, args []string) {
 	// Shared with the control-center TUI via registerPrivilegedNodeJobHandlers so a
 	// control-center-only node handles the same privileged set.
 	registerPrivilegedNodeJobHandlers(runner, nodeJobOpts)
+	if workerLockHeld {
+		defer startWorkerControl(ctx, source, localControlOrgID, nodeJobOpts)()
+	}
 	go runLocalFlowCleanupReconciler(ctx, liveLocalFlowDeps(), time.Minute, func(err error) {
 		Log("local Flow container cleanup pending: %v", err)
 	})

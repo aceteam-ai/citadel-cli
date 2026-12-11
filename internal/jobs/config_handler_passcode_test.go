@@ -70,8 +70,9 @@ func TestApplyDeviceConfig_EnablesConsoleAndSetsPasscode(t *testing.T) {
 		"nodePasscode":   "1379",
 	})
 	job := &nexus.Job{
-		Type:    "APPLY_DEVICE_CONFIG",
-		Payload: map[string]string{"config": string(payload)},
+		Type:        "APPLY_DEVICE_CONFIG",
+		SourceQueue: perNodeStreamQueue,
+		Payload:     map[string]string{"config": string(payload)},
 	}
 	if _, err := h.Execute(JobContext{}, job); err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -151,8 +152,9 @@ func TestApplyDeviceConfig_EnablesShellAndSetsPasscode(t *testing.T) {
 		"nodePasscode": "2468",
 	})
 	job := &nexus.Job{
-		Type:    "APPLY_DEVICE_CONFIG",
-		Payload: map[string]string{"config": string(payload)},
+		Type:        "APPLY_DEVICE_CONFIG",
+		SourceQueue: perNodeStreamQueue,
+		Payload:     map[string]string{"config": string(payload)},
 	}
 	if _, err := h.Execute(JobContext{}, job); err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -200,7 +202,7 @@ func TestApplyDeviceConfig_UsesWorkerPermissionDirectory(t *testing.T) {
 	h := NewConfigHandler(workerDir)
 	h.PermissionsDir = workerDir
 	payload, _ := json.Marshal(map[string]any{"shellEnabled": true})
-	job := &nexus.Job{Type: "APPLY_DEVICE_CONFIG", Payload: map[string]string{"config": string(payload)}}
+	job := &nexus.Job{Type: "APPLY_DEVICE_CONFIG", SourceQueue: perNodeStreamQueue, Payload: map[string]string{"config": string(payload)}}
 	if _, err := h.Execute(JobContext{}, job); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
