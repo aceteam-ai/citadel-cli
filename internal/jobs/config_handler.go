@@ -646,6 +646,10 @@ type CitadelManifest struct {
 	// device-config apply, since this struct is what updateManifest round-trips
 	// the whole citadel.yaml through.
 	PinnedServices []string `yaml:"pinned_services,omitempty"`
+	// EvictableExternalUnits mirrors cmd/manifest.go CitadelManifest's host-unit
+	// reservation allowlist (citadel-cli#2368). Modeled here so APPLY_DEVICE_CONFIG
+	// round-trips cannot drop either the allowlist or an active eviction marker.
+	EvictableExternalUnits []ManifestExternalUnit `yaml:"evictable_external_units,omitempty"`
 	// DefaultServe mirrors cmd/manifest.go CitadelManifest.DefaultServe
 	// (citadel-cli#628). Modeled here for the same #850 reason as
 	// PinnedServices above: this struct is what updateManifest round-trips
@@ -676,6 +680,14 @@ type CitadelManifest struct {
 // cmd/manifest.go Service for the full explanation) — they must round-trip
 // here for the same reason: a config apply mid-reservation must not silently
 // drop the tag that lets Release/reconcile restore the right service.
+// ManifestExternalUnit mirrors cmd/manifest.go ExternalUnit (citadel-cli#2368).
+type ManifestExternalUnit struct {
+	Unit          string   `yaml:"unit"`
+	EvictedByJob  string   `yaml:"evicted_by_job,omitempty"`
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
+}
+
 type ManifestService struct {
 	Name               string `yaml:"name"`
 	Type               string `yaml:"type,omitempty"`
@@ -684,6 +696,9 @@ type ManifestService struct {
 	DesiredStatus      string `yaml:"desired_status,omitempty"`
 	EvictedByJob       string `yaml:"evicted_by_job,omitempty"`
 	EvictedPriorStatus string `yaml:"evicted_prior_status,omitempty"`
+	// EvictedModels/EvictedUntil mirror cmd/manifest.go Service (citadel-cli#2368).
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
 	// Bind is the aceteam-ai/citadel-cli#1023 per-service host-bind escape hatch
 	// ("all"/"loopback"), mirroring cmd/manifest.go Service.Bind. It MUST be
 	// modeled here for the same #528/#850 reason as DesiredStatus above:
