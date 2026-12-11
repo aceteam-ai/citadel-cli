@@ -35,6 +35,40 @@ const SessionTranscriptRead = "SESSION_TRANSCRIPT_READ"
 // TranscriptCursorKey is the SESSION_TRANSCRIPT_READ field holding that cursor.
 const TranscriptCursorKey = "cursor"
 
+// LLMInference payloads carry the user's conversation: chat messages or a
+// prompt, plus tool and response schemas. They are needed for execution only
+// and are dropped from every retained copy (dead-letter entries, logs, Job JSON
+// and fmt output), so a job that dead-letters after its caller is gone leaves
+// no copy of the conversation behind (aceteam-ai/aceteam#16052).
+const LLMInference = "llm_inference"
+
+// llmInferenceContentKeys are the LLMInference fields holding user content.
+var llmInferenceContentKeys = [...]string{"messages", "prompt", "tools", "tool_choice", "response_format"}
+
+func withoutLLMInferenceContent(kind string, payload map[string]any) (map[string]any, bool) {
+	if kind != LLMInference {
+		return payload, false
+	}
+	found := false
+	for _, k := range llmInferenceContentKeys {
+		if _, ok := payload[k]; ok {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return payload, false
+	}
+	out := make(map[string]any, len(payload))
+	for k, v := range WithoutPasscode(payload) {
+		out[k] = v
+	}
+	for _, k := range llmInferenceContentKeys {
+		delete(out, k)
+	}
+	return out, true
+}
+
 // A browser type action carries user-entered content, including credentials.
 // It is needed for execution only and must not survive in diagnostics.
 const CobrowseSession = "COBROWSE_SESSION"
@@ -68,6 +102,9 @@ func CobrowseInputField(kind string, payload map[string]any) string {
 // fields. FILE_FETCH is handled separately: its whole payload is withheld.
 func Retained(kind string, payload map[string]any) (map[string]any, bool) {
 	if out, changed := withoutVNCInput(kind, payload); changed {
+		return out, true
+	}
+	if out, changed := withoutLLMInferenceContent(kind, payload); changed {
 		return out, true
 	}
 	if field := CobrowseInputField(kind, payload); field != "" {

@@ -74,8 +74,14 @@ func (w *RedisStreamWriter) WriteError(err error, recoverable bool) error {
 
 // WriteCancelled signals job cancellation.
 func (w *RedisStreamWriter) WriteCancelled(reason string) error {
+	return w.WriteCancelledResult(reason, nil)
+}
+
+// WriteCancelledResult signals job cancellation with the partial result of a
+// job stopped mid-run (cancelledResultWriter).
+func (w *RedisStreamWriter) WriteCancelledResult(reason string, result map[string]any) error {
 	w.client.SetJobStatus(w.ctx, w.jobID, "cancelled", nil)
-	return w.publishTerminal("cancelled", w.clock.data(map[string]any{"reason": reason}, true))
+	return w.publishTerminal("cancelled", w.clock.data(cancelledData(reason, result), true))
 }
 
 // publishTerminal publishes a terminal event and, for a retaining writer, then
@@ -189,10 +195,16 @@ func (w *APIStreamWriter) WriteError(err error, recoverable bool) error {
 
 // WriteCancelled signals job cancellation.
 func (w *APIStreamWriter) WriteCancelled(reason string) error {
+	return w.WriteCancelledResult(reason, nil)
+}
+
+// WriteCancelledResult signals job cancellation with the partial result of a
+// job stopped mid-run (cancelledResultWriter).
+func (w *APIStreamWriter) WriteCancelledResult(reason string, result map[string]any) error {
 	if !w.durable {
 		w.client.SetJobStatus(w.ctx, w.jobID, "cancelled", nil)
 	}
-	return w.publishTerminal("cancelled", w.clock.data(map[string]any{"reason": reason}, true))
+	return w.publishTerminal("cancelled", w.clock.data(cancelledData(reason, result), true))
 }
 
 // publishTerminal publishes a terminal event and, for a non-durable writer with
@@ -321,4 +333,35 @@ func (w *clockStreamWriter) WriteError(err error, recoverable bool) error {
 func (w *clockStreamWriter) WriteCancelled(reason string) error {
 	w.clock.finishNow()
 	return w.StreamWriter.WriteCancelled(reason)
+}
+
+func (w *clockStreamWriter) WriteCancelledResult(reason string, result map[string]any) error {
+	w.clock.finishNow()
+	return writeCancelled(w.StreamWriter, reason, result)
+}
+
+// cancelledResultWriter is the optional terminal for a job stopped mid-run
+// that still has a partial result to report: an llm_inference job cancelled
+// mid-generation reports the usage counted up to the stop, which the platform
+// bills (aceteam-ai/aceteam#16052). The result rides the cancelled event under
+// data.result, the key an end event uses, and holds counts only, never content.
+type cancelledResultWriter interface {
+	WriteCancelledResult(reason string, result map[string]any) error
+}
+
+// writeCancelled publishes a cancelled terminal, carrying result when there is
+// one and the writer supports it.
+func writeCancelled(stream StreamWriter, reason string, result map[string]any) error {
+	if writer, ok := stream.(cancelledResultWriter); ok && len(result) > 0 {
+		return writer.WriteCancelledResult(reason, result)
+	}
+	return stream.WriteCancelled(reason)
+}
+
+func cancelledData(reason string, result map[string]any) map[string]any {
+	data := map[string]any{"reason": reason}
+	if len(result) > 0 {
+		data["result"] = result
+	}
+	return data
 }

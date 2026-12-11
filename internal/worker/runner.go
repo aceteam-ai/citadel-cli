@@ -1425,9 +1425,17 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 			// A batched inference job stopped mid-generation by the platform's
 			// cancel flag (aceteam-ai/aceteam#16052 C1). Canceling the handler
 			// context closed the engine request, so its lane slot is already
-			// free for the next queued job.
+			// free for the next queued job. The work done up to the stop is
+			// billed: the cancelled event carries the usage counted so far
+			// (prompt only when the engine reported it), and none when the
+			// engine produced nothing.
+			var partial map[string]any
+			if u := partialUsage(result); u != nil {
+				partial = map[string]any{"usage": u}
+				result.Status = JobStatusCancelled
+			}
 			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
-			if e := stream.WriteCancelled("Inference cancelled"); e != nil {
+			if e := writeCancelled(stream, "Inference cancelled", partial); e != nil {
 				r.log("warning", "Failed to publish inference cancellation for job %s: %v", job.ID, e)
 			}
 			r.source.Ack(ctx, job)
@@ -1775,7 +1783,7 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream && !batched {
 		return ctx, func() bool { return false }
 	}
-	execCtx, cancelExec := context.WithCancel(ctx)
+	execCtx, cancelExec := context.WithCancelCause(ctx)
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -1803,7 +1811,7 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 			case <-ticker.C:
 				if r.source.IsJobCancelled(watchCtx, job.ID) {
 					cancelled.Store(true)
-					cancelExec()
+					cancelExec(errJobCancelRequested)
 					return
 				}
 			}
@@ -1813,10 +1821,15 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 		cancelWatch()
 		close(stop)
 		<-done
-		cancelExec()
+		cancelExec(nil)
 		return cancelled.Load()
 	}
 }
+
+// errJobCancelRequested is the cancel cause watchHuddleCancellation sets when
+// the platform's cancel flag stops a job, as distinct from a deadline or a
+// worker shutdown.
+var errJobCancelRequested = errors.New("job cancel requested")
 
 // watchCooperativeCancellation turns the platform's durable cancellation marker
 // into a GRACEFUL stop signal for job types declaring CooperativeCancel (FILE_INDEX, MEETING_JOIN). Unlike
