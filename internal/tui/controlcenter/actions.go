@@ -73,6 +73,12 @@ func (cc *ControlCenter) showListModal(title string, items []string, onSelect fu
 
 // showInfoModal displays an info modal with the given content.
 func (cc *ControlCenter) showInfoModal(title, content string) {
+	cc.showInfoModalView(title, content)
+}
+
+// showInfoModalView is showInfoModal for callers that need the TextView to
+// update asynchronously (the node view fetches sharing after opening).
+func (cc *ControlCenter) showInfoModalView(title, content string) *tview.TextView {
 	cc.inModal = true
 
 	textView := tview.NewTextView().
@@ -89,6 +95,7 @@ func (cc *ControlCenter) showInfoModal(title, content string) {
 
 	cc.app.SetRoot(textView, true)
 	cc.app.SetFocus(textView)
+	return textView
 }
 
 // showServiceDetailModal displays a modal with service details and actions
@@ -1580,9 +1587,37 @@ func (cc *ControlCenter) showNodeDetailModal() {
 		sb.WriteString("[gray]Press 0 to connect to network[-]\n")
 	}
 
-	sb.WriteString("\n[gray]Press any key to close[-]")
+	if cc.sharing.Load == nil {
+		sb.WriteString("\n[gray]Press any key to close[-]")
+		cc.showInfoModal("Node Details", sb.String())
+		return
+	}
 
-	cc.showInfoModal("Node Details", sb.String())
+	// Sharing is loaded only when this view opens. It is not part of the
+	// periodic status refresh, so idle TUI runs do not poll the route.
+	render := func(info *SharingInfo, err error, loading bool) string {
+		controls := ""
+		if !loading {
+			controls = "\n[white::b]a[-:-:-] Add organization   [white::b]x[-:-:-] Remove organization\n"
+		}
+		return sb.String() + renderSharingSection(info, err, loading) + controls + "\n[gray]Press any key to close[-]"
+	}
+	view := cc.showInfoModalView("Node Details", render(nil, nil, true))
+	view.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		switch event.Rune() {
+		case 'a':
+			cc.showSharingAddModal()
+			return nil
+		case 'x':
+			cc.showSharingRemoveModal()
+			return nil
+		}
+		cc.inModal = false
+		cc.app.SetRoot(cc.rootView, true)
+		cc.app.SetFocus(cc.servicesView)
+		return nil
+	})
+	cc.loadSharingInto(view, render)
 }
 
 // showSystemDetailModal shows detailed system information
