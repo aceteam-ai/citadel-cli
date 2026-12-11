@@ -1070,15 +1070,29 @@ class ReleaseDraftTests(unittest.TestCase):
 
     def test_ci_retains_exact_darwin_archives_for_stage_b(self):
         self.fake.listed = False
-        target = pathlib.Path(self.tmp.name) / 'ci-originals'
+        target = self.fake.root / 'ci-darwin-originals'
+        host_target = self.fake.root / 'host-workspace' / 'ci-darwin-originals'
         step_output = pathlib.Path(self.tmp.name) / 'step-output'
+        original_run = self.fake.run
+
+        def check_create(argv, **kwargs):
+            if argv[:3] == ['gh', 'release', 'create']:
+                self.assertEqual({path.name for path in target.iterdir()},
+                                 {f'citadel_{TAG}_darwin_{arch}.tar.gz'
+                                  for arch in ('amd64', 'arm64')})
+                self.assertEqual(step_output.read_text(), 'darwin_originals=ready\n')
+            return original_run(argv, **kwargs)
+
         with (mock.patch.object(release.version, 'plan',
                                 return_value={'candidate': True, 'tag': TAG}),
+              mock.patch.object(self.fake, 'run', side_effect=check_create),
               mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'GITHUB_WORKSPACE': str(self.fake.root),
                                            'GITHUB_OUTPUT': str(step_output),
-                                           'CITADEL_CI_DARWIN_COPY_DIR': str(target)}),
+                                           'CITADEL_CI_DARWIN_COPY_DIR': str(host_target)}),
               contextlib.redirect_stdout(io.StringIO())):
             release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertFalse(host_target.exists())
         self.assertEqual({path.name for path in target.iterdir()},
                          {f'citadel_{TAG}_darwin_{arch}.tar.gz'
                           for arch in ('amd64', 'arm64')})
@@ -1091,15 +1105,16 @@ class ReleaseDraftTests(unittest.TestCase):
                 self.assertEqual(archive.extractfile('citadel').read(), b'synthetic binary')
 
     def test_ci_no_candidate_never_gates_the_darwin_upload_on(self):
-        target = pathlib.Path(self.tmp.name) / 'ci-originals'
+        target = self.fake.root / 'ci-darwin-originals'
         step_output = pathlib.Path(self.tmp.name) / 'step-output'
         for plan in ({'candidate': False, 'reason': 'unchanged'},
                      {'candidate': False, 'reason': 'baseline-created'},
                      {'candidate': False, 'reason': 'not-configured'}):
             with (mock.patch.object(release.version, 'plan', return_value=plan),
                   mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                               'GITHUB_WORKSPACE': str(self.fake.root),
                                                'GITHUB_OUTPUT': str(step_output),
-                                               'CITADEL_CI_DARWIN_COPY_DIR': str(target)}),
+                                               'CITADEL_CI_DARWIN_COPY_DIR': '/host/workspace/ci-darwin-originals'}),
                   contextlib.redirect_stdout(io.StringIO())):
                 release.ci_draft(self.fake, SHA, '11', '12')
         self.assertFalse(target.exists())
@@ -1107,15 +1122,46 @@ class ReleaseDraftTests(unittest.TestCase):
 
     def test_ci_candidate_refuses_without_a_step_output(self):
         self.fake.listed = False
-        target = pathlib.Path(self.tmp.name) / 'ci-originals'
+        target = self.fake.root / 'ci-darwin-originals'
         with (mock.patch.object(release.version, 'plan',
                                 return_value={'candidate': True, 'tag': TAG}),
               mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
-                                           'CITADEL_CI_DARWIN_COPY_DIR': str(target)}),
+                                           'GITHUB_WORKSPACE': str(self.fake.root)}),
               contextlib.redirect_stdout(io.StringIO())):
             os.environ.pop('GITHUB_OUTPUT', None)
             with self.assertRaises(release.Refused):
                 release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertTrue(target.exists())
+        self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_ci_copy_failure_precedes_draft_creation(self):
+        self.fake.listed = False
+        step_output = pathlib.Path(self.tmp.name) / 'step-output'
+        with (mock.patch.object(release.version, 'plan',
+                                return_value={'candidate': True, 'tag': TAG}),
+              mock.patch.object(release.shutil, 'copyfile', side_effect=OSError('copy failed')),
+              mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'GITHUB_WORKSPACE': str(self.fake.root),
+                                           'GITHUB_OUTPUT': str(step_output)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaises(OSError):
+                release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertFalse(step_output.exists())
+        self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_ci_workspace_mismatch_precedes_draft_creation(self):
+        self.fake.listed = False
+        step_output = pathlib.Path(self.tmp.name) / 'step-output'
+        with (mock.patch.object(release.version, 'plan',
+                                return_value={'candidate': True, 'tag': TAG}),
+              mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'GITHUB_WORKSPACE': str(self.fake.root / 'host-workspace'),
+                                           'GITHUB_OUTPUT': str(step_output)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaises(release.Refused):
+                release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertFalse(step_output.exists())
+        self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
 
     def test_workflow_uploads_darwin_originals_only_for_a_candidate(self):
         root = pathlib.Path(__file__).resolve().parent.parent

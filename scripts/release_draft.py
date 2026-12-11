@@ -520,6 +520,24 @@ def ci_draft(runner, commit, ci_run, run_id):
             + json.dumps(receipt, sort_keys=True)
             + '\n'
         )
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            workspace = os.environ.get('GITHUB_WORKSPACE', '')
+            require(workspace and pathlib.Path(workspace).is_absolute()
+                    and pathlib.Path(workspace).resolve() == runner.root,
+                    'CI workspace is unavailable or differs from the checkout')
+            # upload-artifact resolves its relative path from this workspace.
+            copy_dir = runner.root / 'ci-darwin-originals'
+            copy_dir.mkdir(mode=0o700)
+            for arch in ('amd64', 'arm64'):
+                name = f'citadel_{tag}_darwin_{arch}.tar.gz'
+                source = directory / name
+                target = copy_dir / name
+                shutil.copyfile(source, target)
+                require(digest(source) == digest(target),
+                        'CI original Darwin archive copy failed verification')
+            # Both the copy and the upload gate must be ready before a draft
+            # can be created; an error here leaves no remote release behind.
+            mark_darwin_originals_ready()
         runner.run(
             [
                 'gh',
@@ -540,16 +558,6 @@ def ci_draft(runner, commit, ci_run, run_id):
             ],
             timeout=900,
         )
-        if os.environ.get('GITHUB_ACTIONS') == 'true':
-            target = os.environ.get('CITADEL_CI_DARWIN_COPY_DIR', '')
-            require(target and pathlib.Path(target).is_absolute(),
-                    'CI original Darwin archive destination is unavailable')
-            copy_dir = pathlib.Path(target)
-            copy_dir.mkdir(mode=0o700)
-            for arch in ('amd64', 'arm64'):
-                name = f'citadel_{tag}_darwin_{arch}.tar.gz'
-                shutil.copyfile(directory / name, copy_dir / name)
-            mark_darwin_originals_ready()
         # Immutable Actions logs, not the editable release body, bind these bytes.
         print(MARKER + json.dumps(receipt, sort_keys=True))
 
