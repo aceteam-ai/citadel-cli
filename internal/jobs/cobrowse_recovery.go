@@ -31,6 +31,9 @@ func (h *CobrowseSessionHandler) recoverJob(action string, job *nexus.Job, mgr *
 	p := job.Payload
 	id := p["start_job_id"]
 	if action == "start" {
+		if err := RestrictGenericCobrowse(job.Payload["profile"]); err != nil {
+			return nil, err
+		}
 		id = job.ID
 		if p["start_job_id"] != "" && p["start_job_id"] != id {
 			return nil, cobrowserecovery.ErrConflict
