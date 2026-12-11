@@ -344,7 +344,9 @@ func decodeChat(body []byte) (string, string, error) {
 
 // pickChatPeer returns the cached peer, or the first verified peer (in model,
 // then address order) that advertises the wanted model, skipping peers that
-// just answered busy when another eligible peer is left.
+// just answered busy when another eligible peer is left. allBusy is set only
+// when the peer picked is itself recently busy, so a cooled-down or
+// unreachable fresh peer never hides the need to back off.
 func (c *Caller) pickChatPeer(ctx context.Context) (peerPick, error) {
 	if cp, ok := c.cachedPeer(cacheChat); ok && !c.recentlyBusy(cp.conn.MeshIP) {
 		return peerPick{conn: cp.conn, model: cp.model}, nil
@@ -371,7 +373,7 @@ func (c *Caller) pickChatPeer(ctx context.Context) (peerPick, error) {
 		cands = append(cands, m)
 	}
 	sortCandidates(cands)
-	cands, allBusy := preferFresh(cands, func(m mesh.ServedModel) string { return m.IP }, c.recentlyBusy)
+	cands, _ = preferFresh(cands, func(m mesh.ServedModel) string { return m.IP }, c.recentlyBusy)
 	tried := map[string]bool{}
 	cooling := 0
 	for _, m := range cands {
@@ -394,7 +396,7 @@ func (c *Caller) pickChatPeer(ctx context.Context) (peerPick, error) {
 			continue
 		}
 		c.cachePeer(cacheChat, pc, m.Model)
-		return peerPick{conn: pc, model: m.Model, allBusy: allBusy}, nil
+		return peerPick{conn: pc, model: m.Model, allBusy: c.recentlyBusy(m.IP)}, nil
 	}
 	if cooling > 0 {
 		return peerPick{}, fmt.Errorf("%w: %d peer(s) skipped for a cool-down after a failed or refused connection", ErrNoPeer, cooling)

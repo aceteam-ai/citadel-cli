@@ -597,6 +597,34 @@ func TestAllPeersBusy_BacksOffNotNoPeer(t *testing.T) {
 	}
 }
 
+// A chat peer that is cooling down after a failed connection must not count
+// as an idle alternative: when the only usable chat peer is busy the caller
+// has to back off instead of hammering it.
+func TestChatBusyPeer_BacksOffWhenOtherPeerCooling(t *testing.T) {
+	busy := newFakePeer(t, "100.64.0.2", sameOwner("gpu-a"))
+	busy.busyLeft = 1 << 30
+	busy.chatModel = "chat-model"
+	cooled := newFakePeer(t, "100.64.0.3", sameOwner("gpu-b"))
+	cooled.chatModel = "chat-model"
+	h := newHarness(t, func(o *Options) { o.MaxAttempts = 3 }, busy, cooled)
+	// The other eligible chat peer is cooling down after a failed connection.
+	h.c.coolDown(cooled.ip, cacheChat)
+
+	_, _, err := h.c.Chat(context.Background(), []mesh.ChatMessage{{Role: "user", Content: "x"}}, nil)
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("err = %v, want ErrBusy", err)
+	}
+	if busy.work.Load() != 3 {
+		t.Fatalf("busy peer requests = %d, want 3", busy.work.Load())
+	}
+	if len(h.sleep.all()) == 0 {
+		t.Fatal("a busy chat peer with only a cooling-down alternative must back off")
+	}
+	if cooled.work.Load() != 0 {
+		t.Fatalf("cooling-down peer got %d requests, want 0", cooled.work.Load())
+	}
+}
+
 func TestBusyPeer_AttemptCap(t *testing.T) {
 	p := newFakePeer(t, "100.64.0.2", sameOwner("gpu"))
 	p.busyLeft = 1 << 30
