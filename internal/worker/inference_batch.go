@@ -29,9 +29,8 @@ import (
 //     than the inference queue-wait budget returns the model_warming signal the
 //     platform already retries;
 //   - cancellation: a job canceled while queued leaves the queue without
-//     running; a job canceled while generating (the platform's job cancel flag)
-//     has its handler context canceled, which closes the engine request, and its
-//     slot goes to the next queued job.
+//     running. A started job runs to completion, exactly as before batched
+//     lanes existed, so the platform still meters a billable finished turn.
 //
 // Job types and engines that cannot batch stay on the single-job GPU lane.
 // A batched job does not take a GPUTracker slot: its concurrency bound is the
@@ -135,10 +134,46 @@ type batchedLaneSet struct {
 	cfg   *InferenceConcurrency
 	mu    sync.Mutex
 	lanes map[string]*lane
+	// gpuTotal is the node's discrete GPU count. It floors the unconfigured vllm
+	// default so a node with more GPUs than the fixed default keeps the
+	// one-per-GPU throughput it had before batched lanes existed.
+	gpuTotal int
 }
 
 func newBatchedLaneSet(cfg *InferenceConcurrency) *batchedLaneSet {
 	return &batchedLaneSet{cfg: cfg, lanes: make(map[string]*lane)}
+}
+
+// capacityFor resolves the concurrent job limit for (engine, model) on this
+// node. When the operator has not configured a limit for the pair, the vllm
+// default is raised to the node's GPU count: before batched lanes a vllm job ran
+// on the inference lane at one per GPU, and the handler ignores the assigned GPU
+// index, so an 8-GPU node served 8 concurrent requests on its single endpoint.
+// An explicit engine or model limit always wins.
+func (s *batchedLaneSet) capacityFor(engine, model string) int {
+	n := s.cfg.capacityFor(engine, model)
+	if engine == "vllm" && !s.configuredFor(engine, model) && s.gpuTotal > n {
+		n = s.gpuTotal
+		if n > maxBatchedConcurrency {
+			n = maxBatchedConcurrency
+		}
+	}
+	return n
+}
+
+// configuredFor reports whether the operator set an explicit positive limit for
+// (engine, model), in which case the GPU-count floor does not apply.
+func (s *batchedLaneSet) configuredFor(engine, model string) bool {
+	if s.cfg == nil {
+		return false
+	}
+	if v, ok := s.cfg.Engines[engine]; ok && v >= 1 {
+		return true
+	}
+	if v, ok := s.cfg.Models[model]; ok && v >= 1 {
+		return true
+	}
+	return false
 }
 
 // route reports whether job belongs on a batched lane: an llm_inference job for
@@ -148,7 +183,7 @@ func (s *batchedLaneSet) route(job *Job) (engine, model string, ok bool) {
 		return "", "", false
 	}
 	engine, model, ok = batchedInferenceTarget(job)
-	if !ok || s.cfg.capacityFor(engine, model) <= 1 {
+	if !ok || s.capacityFor(engine, model) <= 1 {
 		return "", "", false
 	}
 	return engine, model, true
@@ -166,7 +201,7 @@ func (s *batchedLaneSet) admit(engine, model string) (l *lane, admitted bool) {
 	l = s.lanes[key]
 	if l == nil {
 		s.pruneIdleLocked()
-		n := s.cfg.capacityFor(engine, model)
+		n := s.capacityFor(engine, model)
 		l = newLane("inference-batched:"+key, n*batchedLaneAdmitFactor, n, true)
 		l.batched = true
 		s.lanes[key] = l
@@ -214,8 +249,7 @@ func withBatchedSlot(ctx context.Context) context.Context {
 }
 
 // holdsBatchedSlot reports whether ctx belongs to a job running on a batched
-// lane. Such a job skips the GPUTracker slot and is watched for mid-generation
-// cancellation.
+// lane. Such a job skips the GPUTracker slot.
 func holdsBatchedSlot(ctx context.Context) bool {
 	v, _ := ctx.Value(batchedSlotKey{}).(bool)
 	return v

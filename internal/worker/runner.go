@@ -72,11 +72,6 @@ type Runner struct {
 	batchedLanes       *batchedLaneSet
 	inferenceQueueWait time.Duration
 	huddleCancelPoll   time.Duration
-	// batchedCancelPoll is the mid-generation cancel poll interval for jobs on a
-	// batched inference lane. Zero uses the huddle default. NewRunner sets 2s:
-	// each poll is a source round trip per in-flight job, and a batched node can
-	// have dozens in flight, so this trades cancel latency for source load.
-	batchedCancelPoll time.Duration
 	// coopCancelPoll is the mid-job cooperative-cancel poll interval for
 	// cooperativeCancelJobTypes (FILE_INDEX). Defaults to 1s; tests shorten it.
 	coopCancelPoll time.Duration
@@ -175,7 +170,6 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 		state:              config.State,
 		inferenceQueueWait: resolveInferenceQueueWait(),
 		batchedLanes:       newBatchedLaneSet(config.InferenceConcurrency),
-		batchedCancelPoll:  2 * time.Second,
 		workReceiptSigner:  config.WorkReceiptSigner,
 		workReceiptNodeID:  config.WorkReceiptNodeID,
 	}
@@ -206,6 +200,12 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 	if config.GPUTracker != nil && config.GPUTracker.Total() >= 1 {
 		total := config.GPUTracker.Total()
 		r.inferenceLane = newLane("inference", total*3, total, true)
+	}
+	// Floor the unconfigured vllm batched default at the GPU count so the batched
+	// lane never serves fewer concurrent requests than the per-GPU lane it
+	// replaced (inference_batch.go).
+	if config.GPUTracker != nil {
+		r.batchedLanes.gpuTotal = config.GPUTracker.Total()
 	}
 
 	return r
@@ -1421,18 +1421,6 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 			r.source.Ack(ctx, job)
 			return false
 		}
-		if cancelled && holdsBatchedSlot(ctx) {
-			// A batched inference job stopped mid-generation by the platform's
-			// cancel flag (aceteam-ai/aceteam#16052 C1). Canceling the handler
-			// context closed the engine request, so its lane slot is already
-			// free for the next queued job.
-			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
-			if e := stream.WriteCancelled("Inference cancelled"); e != nil {
-				r.log("warning", "Failed to publish inference cancellation for job %s: %v", job.ID, e)
-			}
-			r.source.Ack(ctx, job)
-			return false
-		}
 		if job.Type == JobTypeMeetingJoin {
 			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
 			if e := stream.WriteCancelled("Meeting cancelled"); e != nil {
@@ -1770,9 +1758,13 @@ func (r *Runner) deferHuddleTeardown(ctx context.Context, job *Job, err error) {
 // SYNTHESIZE_SPEECH_STREAM uses the same hard cancellation with a shorter poll
 // interval so barge-in aborts the active sidecar request. Other job types retain
 // the existing pre-execution-only cancellation check.
+//
+// Batched inference jobs deliberately stay on the pre-execution-only check:
+// stopping a started turn mid-generation would leave it unbilled, which is a
+// billing policy change outside this lane. A job canceled while queued never
+// reaches execution, and its lane slot and FIFO order are unaffected.
 func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context.Context, func() bool) {
-	batched := holdsBatchedSlot(ctx)
-	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream && !batched {
+	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream {
 		return ctx, func() bool { return false }
 	}
 	execCtx, cancelExec := context.WithCancel(ctx)
@@ -1786,9 +1778,6 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 	}
 	if job.Type == JobTypeSynthesizeSpeechStream {
 		interval = 50 * time.Millisecond
-	}
-	if batched && r.batchedCancelPoll > 0 {
-		interval = r.batchedCancelPoll
 	}
 	go func() {
 		defer close(done)
