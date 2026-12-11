@@ -1921,14 +1921,35 @@ func (h *ServiceHandler) materializeEmbeddedService(name string) (manifestServic
 // Only the canonical embedded path participates; custom compose paths remain
 // operator-owned. Native and adopted external engines bypass this docker step.
 func (h *ServiceHandler) prepareEmbeddedComposeForStart(svc manifestService) error {
-	if runtime.GOOS != "linux" || !embeddedservices.HasCPUComposeVariant(svc.Name) {
+	if runtime.GOOS != "linux" {
 		return nil
 	}
+	cpuVariant := embeddedservices.HasCPUComposeVariant(svc.Name)
 	path, err := h.resolveComposePath(svc)
 	if err != nil {
-		return err
+		if cpuVariant {
+			return err
+		}
+		// Without a CPU variant this helper has always been a no-op before the
+		// compose path is needed; the compose up below reports the same error.
+		return nil
 	}
-	if path != filepath.Join(h.ConfigDir, "services", svc.Name+".yml") {
+	servicesDir := filepath.Join(h.ConfigDir, "services")
+	if path != filepath.Join(servicesDir, svc.Name+".yml") {
+		return nil
+	}
+	// Every canonical embedded start needs the service's build context on disk,
+	// including CUDA-only services with no CPU variant whose template is not
+	// reconciled here: the version-change refresh can rewrite a citadel-owned
+	// compose file from a pulled image to a build-based template, and the
+	// compose up then fails to build with no Dockerfile. Idempotent; a no-op
+	// when the compose file is absent or the service has no aux files.
+	if _, statErr := os.Stat(path); statErr == nil {
+		if err := embeddedservices.WriteAuxFiles(servicesDir, svc.Name); err != nil {
+			return err
+		}
+	}
+	if !cpuVariant {
 		return nil
 	}
 	return h.ensureEmbeddedComposeFile(svc.Name)
