@@ -71,6 +71,7 @@ func RunWindowsEngine(ctx context.Context, server, model, keyFile string, port i
 
 // windowsEngineCommand keeps backend discovery in the verified binary tree.
 // llama.cpp scans its current directory for backend DLLs before serving.
+// Vulkan loader variables can redirect driver and layer discovery outside it.
 func windowsEngineCommand(ctx context.Context, server string, args ...string) *exec.Cmd {
 	command := exec.CommandContext(ctx, server, args...)
 	command.Dir = filepath.Dir(server)
@@ -78,7 +79,7 @@ func windowsEngineCommand(ctx context.Context, server string, args ...string) *e
 	for _, item := range os.Environ() {
 		key, _, _ := strings.Cut(item, "=")
 		upper := strings.ToUpper(key)
-		if strings.HasPrefix(upper, "LLAMA_") || strings.HasPrefix(upper, "GGML_") {
+		if strings.HasPrefix(upper, "LLAMA_") || strings.HasPrefix(upper, "GGML_") || strings.HasPrefix(upper, "VK_") {
 			continue
 		}
 		command.Env = append(command.Env, item)

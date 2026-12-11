@@ -471,3 +471,218 @@ func TestRedialAndReauthAreSerialized(t *testing.T) {
 		t.Fatalf("Reauth: %v", err)
 	}
 }
+
+// A Redial right after Reauth would restart the control client and discard the
+// authkey login that may still be in flight (Reauth returns before the login
+// settles). The healer's Try variant must respect the same window.
+func TestRedialAfterReauthDoesNotDiscardLogin(t *testing.T) {
+	b := &fakeBackend{}
+	server := serverWith(b)
+	if err := server.Reauth(context.Background(), "hskey-fresh"); err != nil {
+		t.Fatalf("Reauth: %v", err)
+	}
+	if err := server.Redial(context.Background()); !errors.Is(err, errMeshReauthPending) {
+		t.Fatalf("Redial after Reauth = %v, want errMeshReauthPending", err)
+	}
+	if b.redialed != 0 {
+		t.Fatalf("Redial reached the backend during authkey login grace: %d", b.redialed)
+	}
+	if _, err := server.TryRedial(context.Background()); !errors.Is(err, errMeshReauthPending) {
+		t.Fatalf("TryRedial after Reauth = %v, want errMeshReauthPending", err)
+	}
+	if b.redialed != 0 {
+		t.Fatalf("TryRedial reached the backend during authkey login grace: %d", b.redialed)
+	}
+}
+
+// The window is tied to the clock, not just the next call: once the login has
+// had time to settle a Redial is allowed through again.
+func TestRedialAllowedAfterReauthWindow(t *testing.T) {
+	b := &fakeBackend{}
+	server := serverWith(b)
+	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	server.now = func() time.Time { return now }
+	if err := server.Reauth(context.Background(), "hskey-fresh"); err != nil {
+		t.Fatalf("Reauth: %v", err)
+	}
+	now = now.Add(meshHealReauthGrace + time.Second)
+	if err := server.Redial(context.Background()); err != nil {
+		t.Fatalf("Redial after grace: %v", err)
+	}
+	if b.redialed != 1 {
+		t.Fatalf("backend redials after grace = %d, want 1", b.redialed)
+	}
+}
+
+// TryReauth (the healer's path) opens the same window as Reauth.
+func TestTryReauthDefersRedial(t *testing.T) {
+	b := &fakeBackend{}
+	server := serverWith(b)
+	if _, err := server.TryReauth(context.Background(), "hskey-fresh"); err != nil {
+		t.Fatalf("TryReauth: %v", err)
+	}
+	if _, err := server.TryRedial(context.Background()); !errors.Is(err, errMeshReauthPending) {
+		t.Fatalf("TryRedial after TryReauth = %v, want errMeshReauthPending", err)
+	}
+	if b.redialed != 0 {
+		t.Fatalf("TryRedial reached the backend during authkey login grace: %d", b.redialed)
+	}
+}
+
+// blockingReauthBackend holds TryReauth inside the backend's Start so a Redial
+// can queue on startMu before the login completes.
+type blockingReauthBackend struct {
+	*fakeBackend
+	reauthEntered chan struct{}
+	releaseReauth chan struct{}
+}
+
+func (b *blockingReauthBackend) Reauth(context.Context, string) error {
+	close(b.reauthEntered)
+	<-b.releaseReauth
+	return nil
+}
+
+// A Redial already waiting on startMu when TryReauth's Start returns must see
+// the login window. If the window is written only after the start lock is
+// released, the waiting Redial slips in and discards the login.
+func TestTryReauthWindowSetBeforeStartLockReleased(t *testing.T) {
+	b := &blockingReauthBackend{
+		fakeBackend:   &fakeBackend{},
+		reauthEntered: make(chan struct{}),
+		releaseReauth: make(chan struct{}),
+	}
+	server := serverWith(b)
+
+	reauthDone := make(chan error, 1)
+	go func() {
+		_, err := server.TryReauth(context.Background(), "hskey-fresh")
+		reauthDone <- err
+	}()
+	<-b.reauthEntered
+
+	redialDone := make(chan error, 1)
+	go func() { redialDone <- server.Redial(context.Background()) }()
+
+	close(b.releaseReauth)
+	if err := <-reauthDone; err != nil {
+		t.Fatalf("TryReauth: %v", err)
+	}
+	select {
+	case err := <-redialDone:
+		if !errors.Is(err, errMeshReauthPending) {
+			t.Fatalf("Redial after TryReauth = %v, want errMeshReauthPending", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting Redial did not return")
+	}
+	if b.redialed != 0 {
+		t.Fatalf("Redial reached the backend during authkey login grace: %d", b.redialed)
+	}
+}
+
+// Disconnect must not wait for an in-flight Start: the state lock is not held
+// across Redial/Reauth, so a hung TUN Start cannot stall shutdown or later
+// readers.
+func TestDisconnectDoesNotWaitForInFlightRedial(t *testing.T) {
+	b := &blockingStartBackend{
+		fakeBackend:   &fakeBackend{},
+		redialEntered: make(chan struct{}),
+		releaseRedial: make(chan struct{}),
+		reauthEntered: make(chan struct{}),
+	}
+	server := serverWith(b)
+	defer close(b.releaseRedial)
+
+	redialDone := make(chan error, 1)
+	go func() { redialDone <- server.Redial(context.Background()) }()
+	<-b.redialEntered
+
+	disconnected := make(chan error, 1)
+	go func() { disconnected <- server.Disconnect() }()
+	select {
+	case err := <-disconnected:
+		if err != nil {
+			t.Fatalf("Disconnect: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Disconnect blocked behind an in-flight backend Start")
+	}
+}
+
+// The healer's Try variants refuse rather than queue behind an in-flight Start.
+func TestTryRedialRefusesWhileStartInFlight(t *testing.T) {
+	b := &blockingStartBackend{
+		fakeBackend:   &fakeBackend{},
+		redialEntered: make(chan struct{}),
+		releaseRedial: make(chan struct{}),
+		reauthEntered: make(chan struct{}),
+	}
+	server := serverWith(b)
+	defer close(b.releaseRedial)
+
+	redialDone := make(chan error, 1)
+	go func() { redialDone <- server.Redial(context.Background()) }()
+	<-b.redialEntered
+
+	if _, err := server.TryRedial(context.Background()); !errors.Is(err, errMeshStartBusy) {
+		t.Fatalf("TryRedial during Start = %v, want errMeshStartBusy", err)
+	}
+}
+
+// A backend Start that ignores cancellation must not make the caller (the
+// healer tick) unbounded: Try returns when its context ends.
+func TestTryRedialHonorsContextWhenStartIgnoresIt(t *testing.T) {
+	b := &blockingStartBackend{
+		fakeBackend:   &fakeBackend{},
+		redialEntered: make(chan struct{}),
+		releaseRedial: make(chan struct{}),
+		reauthEntered: make(chan struct{}),
+	}
+	server := serverWith(b)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	launched, err := server.TryRedial(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("TryRedial error = %v, want context deadline", err)
+	}
+	if !launched {
+		t.Fatal("TryRedial reported a Start that outlived the deadline as never launched")
+	}
+
+	// The abandoned Start still holds startMu, so a second try is refused
+	// instead of stacking another Start.
+	if _, err := server.TryRedial(context.Background()); !errors.Is(err, errMeshStartBusy) {
+		t.Fatalf("second TryRedial = %v, want errMeshStartBusy", err)
+	}
+
+	close(b.releaseRedial)
+	deadline := time.Now().Add(5 * time.Second)
+	for !server.startMu.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatal("startMu never released after Start returned")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	server.startMu.Unlock()
+}
+
+// A context that is already done refuses before Start, so the healer can tell
+// a pre-launch timeout (no attempt) from a launched Start that timed out.
+func TestTryRedialExpiredContextIsNotLaunched(t *testing.T) {
+	b := &fakeBackend{}
+	server := serverWith(b)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	launched, err := server.TryRedial(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("TryRedial error = %v, want context canceled", err)
+	}
+	if launched {
+		t.Fatal("TryRedial with a done context reported a launched Start")
+	}
+	if b.redialed != 0 {
+		t.Fatalf("TryRedial with a done context reached the backend: %d", b.redialed)
+	}
+}
