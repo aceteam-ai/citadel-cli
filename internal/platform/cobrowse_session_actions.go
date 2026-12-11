@@ -8,6 +8,7 @@ package platform
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -606,6 +607,24 @@ func (m *CobrowseSessionManager) ScreenshotStatus(id string) (string, CobrowseSe
 // in, but this also refuses a call that supplies neither, so a direct caller
 // gets the same clear error rather than a confusing CDP failure.
 func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (CobrowseSessionStatus, error) {
+	return m.click(id, selector, x, y, "", false)
+}
+
+// ClickGuarded refuses unless the live target still matches a prior probe.
+// The legacy Click path remains available for actions approved individually.
+func (m *CobrowseSessionManager) ClickGuarded(id, selector string, x, y *float64, expected string) (CobrowseSessionStatus, error) {
+	return m.click(id, selector, x, y, expected, true)
+}
+
+func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expected string, guarded bool) (CobrowseSessionStatus, error) {
+	if guarded {
+		if len(expected) != 64 {
+			return CobrowseSessionStatus{}, ErrTargetChanged
+		}
+		if _, err := hex.DecodeString(expected); err != nil {
+			return CobrowseSessionStatus{}, ErrTargetChanged
+		}
+	}
 	s, err := m.sessionForAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
@@ -622,13 +641,33 @@ func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (Cobr
 	st, err := s.runAction(b, p, "click", func(r *actionRun) error {
 		var cx, cy float64
 		if selector != "" {
-			var err error
-			cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
-			if err != nil {
-				return err
+			if !guarded {
+				var err error
+				cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
+				if err != nil {
+					return err
+				}
 			}
 		} else {
 			cx, cy = *x, *y
+		}
+		probe := TargetProbe{Kind: "click", Selector: selector, X: x, Y: y}
+		targetKey := fmt.Sprintf("%d/%s/%s", p.port, p.id, p.ws)
+		checkTarget := func() (TargetInfo, error) {
+			info, probeErr := inspectTargetCachedOn(r.conn, TargetProbe{
+				Kind: probe.Kind, Selector: probe.Selector, X: probe.X, Y: probe.Y,
+			}, r.fence, &s.formWorld, targetKey)
+			if probeErr != nil || !info.Resolved || !info.GuardPoint || info.GuardToken != expected {
+				return TargetInfo{}, ErrTargetChanged
+			}
+			return info, nil
+		}
+		if guarded {
+			info, err := checkTarget()
+			if err != nil {
+				return err
+			}
+			cx, cy = info.GuardX, info.GuardY
 		}
 		// Selector settling awaits page JavaScript, during which a human can
 		// take control or the active page can change. The final fence checks
@@ -638,7 +677,14 @@ func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (Cobr
 			return err
 		}
 		r.eff.Dispatched = true
-		if err := r.clickSequence(cx, cy); err != nil {
+		var beforePress func() (float64, float64, error)
+		if guarded {
+			beforePress = func() (float64, float64, error) {
+				info, err := checkTarget()
+				return info.GuardX, info.GuardY, err
+			}
+		}
+		if err := r.clickSequenceWithCheck(cx, cy, beforePress); err != nil {
 			return err
 		}
 		r.eff.Clicked = true
