@@ -440,6 +440,15 @@ func linkDeviceEnrollmentWith(ctx context.Context, result *DeviceAuthResult, nod
 	return link(ctx, result.DeviceCode, id)
 }
 
+// ccConnectDeviceEnrollmentWithIdentity carries this modal's CSR attempt into
+// the post-link completion step.
+func ccConnectDeviceEnrollmentWithIdentity(token *nexus.TokenResponse, deviceCode string, attempt *deviceAuthIdentityAttempt, connect func() error, link func(*DeviceAuthResult) error, disconnect func() error) error {
+	return ccConnectDeviceEnrollmentWith(token, deviceCode, connect, func(result *DeviceAuthResult) error {
+		result.identity = attempt
+		return link(result)
+	}, disconnect)
+}
+
 // ccConnectDeviceEnrollmentWith keeps the modal's current grant across network
 // registration. A refused link disconnects and reaches the UI as an error,
 // preventing its success callback from starting a worker for an unlinked grant.

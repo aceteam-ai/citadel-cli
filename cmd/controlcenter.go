@@ -2010,15 +2010,15 @@ func ccGetConfiguredServices() []string {
 func ccStartDeviceAuthFlow() (*controlcenter.DeviceAuthConfig, error) {
 	client := nexus.NewDeviceAuthClient(authServiceURL)
 	return ccStartDeviceAuthIdentityFlowWith(func() (*nexus.DeviceCodeResponse, error) { return client.StartFlow(nil) }, time.Now, client.CheckTokenWithCSR,
-		func(token *nexus.TokenResponse, code, uid string) error {
+		func(token *nexus.TokenResponse, code string, attempt *deviceAuthIdentityAttempt) error {
 			return ccAcceptDeviceTokenWith(token, code, saveDeviceConfigToFile, func(accepted *nexus.TokenResponse, grant string) error {
-				return ccRegisterDeviceTokenAs(accepted, grant, uid)
+				return ccRegisterDeviceTokenAs(accepted, grant, attempt)
 			})
 		})
 }
 
 func ccStartDeviceAuthIdentityFlowWith(start func() (*nexus.DeviceCodeResponse, error), now func() time.Time,
-	check func(string, string) (*nexus.TokenResponse, error), connect func(*nexus.TokenResponse, string, string) error) (*controlcenter.DeviceAuthConfig, error) {
+	check func(string, string) (*nexus.TokenResponse, error), connect func(*nexus.TokenResponse, string, *deviceAuthIdentityAttempt) error) (*controlcenter.DeviceAuthConfig, error) {
 	if check == nil || connect == nil {
 		return nil, errors.New("device identity authorization is unavailable")
 	}
@@ -2039,8 +2039,7 @@ func ccStartDeviceAuthIdentityFlowWith(start func() (*nexus.DeviceCodeResponse, 
 			return errors.New("current device authorization is missing")
 		}
 		accepted := *token
-		uid := attempt.accept(&accepted)
-		return connect(&accepted, code, uid)
+		return connect(&accepted, code, attempt)
 	}
 	return config, nil
 }
@@ -2150,10 +2149,10 @@ func ccAcceptDeviceTokenWith(token *nexus.TokenResponse, deviceCode string, save
 }
 
 func ccRegisterDeviceToken(token *nexus.TokenResponse, deviceCode string) error {
-	return ccRegisterDeviceTokenAs(token, deviceCode, "")
+	return ccRegisterDeviceTokenAs(token, deviceCode, nil)
 }
 
-func ccRegisterDeviceTokenAs(token *nexus.TokenResponse, deviceCode, _ string) error {
+func ccRegisterDeviceTokenAs(token *nexus.TokenResponse, deviceCode string, attempt *deviceAuthIdentityAttempt) error {
 	// Get node name from manifest or hostname
 	nodeName := ""
 	if manifest, _, err := findAndReadManifest(); err == nil && manifest != nil {
@@ -2172,7 +2171,7 @@ func ccRegisterDeviceTokenAs(token *nexus.TokenResponse, deviceCode, _ string) e
 		AuthKey:    token.Authkey,
 	}
 
-	err := ccConnectDeviceEnrollmentWith(token, deviceCode, func() error {
+	err := ccConnectDeviceEnrollmentWithIdentity(token, deviceCode, attempt, func() error {
 		_, err := network.Connect(ctx, config)
 		return err
 	}, completeDeviceEnrollment, network.Disconnect)

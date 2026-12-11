@@ -16,11 +16,11 @@ authorization attempt and retain its exact public key while polling.
 attempt on the result and stores nothing; the leaf is persisted only after the
 grant passed init's organization check and its device link succeeded, so a
 refused grant or link leaves no leaf on disk. Login retains its existing
-CSR-aware flow, and its device link does not clear the serving name it saved. Control Center binds polling and acceptance callbacks to
-the captured grant, retaining the existing cancellation, expiry and current-token
-admission checks. A poll never persists the certificate; only an admitted token
-can reach its identity persistence callback. Poll cleanup does not discard the
-context needed by that later acceptance.
+CSR-aware flow, and its device link does not clear the serving name it saved.
+Control Center binds polling and connection to the captured grant, retaining
+the existing cancellation, expiry and current-token admission checks. It
+carries the CSR attempt through registration and persists a leaf only after
+the link succeeds. A refused link disconnects without persisting a leaf.
 
 `nexus.NewCSRTokenPoller` refuses another grant code. It falls back to a poll
 without CSR only for the same recognized certificate-enrollment refusals as the

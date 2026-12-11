@@ -154,47 +154,79 @@ func TestSharedEnrollmentCSRFailureIsNonfatalAndNeverTrustsUnsolicitedLeaf(t *te
 }
 
 func TestControlCenterEnrollmentBindsCSRAndDefersLeafUntilAccepted(t *testing.T) {
-	t.Setenv(deviceCertificateEnrollmentEnv, "true")
-	store := enrollmentIdentityFixture(t)
-	key, err := store.GetOrCreateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	leaf, chain := testLoginChain(t, key, 104)
-	calls, connected := 0, 0
-	config, err := ccStartDeviceAuthIdentityFlowWith(func() (*nexus.DeviceCodeResponse, error) {
-		return &nexus.DeviceCodeResponse{DeviceCode: "grant-a", UserCode: "fixture", ExpiresIn: 60, Interval: 5}, nil
-	}, time.Now,
-		func(code, csr string) (*nexus.TokenResponse, error) {
-			calls++
-			if code != "grant-a" {
-				t.Fatal("grant rebound")
+	for _, refused := range []bool{true, false} {
+		name := "linked"
+		if refused {
+			name = "refused"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(deviceCertificateEnrollmentEnv, "true")
+			store := enrollmentIdentityFixture(t)
+			key, err := store.GetOrCreateKey()
+			if err != nil {
+				t.Fatal(err)
 			}
-			assertEnrollmentCSRMatchesSigner(t, store, csr)
-			return &nexus.TokenResponse{Authkey: "fixture-authkey", LeafPem: leaf, ChainPem: chain, NodeUID: "uid-abc"}, nil
-		},
-		func(token *nexus.TokenResponse, code, uid string) error {
-			connected++
-			if token.Authkey != "fixture-authkey" || code != "grant-a" || uid != "uid-abc" {
-				t.Fatal("acceptance lost current identity")
+			leaf, chain := testLoginChain(t, key, 104)
+			calls, connected, disconnected := 0, 0, 0
+			linkRefusal := errors.New("link refused")
+			config, err := ccStartDeviceAuthIdentityFlowWith(func() (*nexus.DeviceCodeResponse, error) {
+				return &nexus.DeviceCodeResponse{DeviceCode: "grant-a", UserCode: "fixture", ExpiresIn: 60, Interval: 5}, nil
+			}, time.Now,
+				func(code, csr string) (*nexus.TokenResponse, error) {
+					calls++
+					if code != "grant-a" {
+						t.Fatal("grant rebound")
+					}
+					assertEnrollmentCSRMatchesSigner(t, store, csr)
+					return &nexus.TokenResponse{Authkey: "fixture-authkey", LeafPem: leaf, ChainPem: chain, NodeUID: "uid-abc"}, nil
+				},
+				func(token *nexus.TokenResponse, code string, attempt *deviceAuthIdentityAttempt) error {
+					connected++
+					if token.Authkey != "fixture-authkey" || code != "grant-a" || attempt == nil || store.HasLeaf() {
+						t.Fatal("admission lost current identity or persisted a leaf")
+					}
+					return ccConnectDeviceEnrollmentWithIdentity(token, code, attempt, func() error {
+						if store.HasLeaf() {
+							t.Fatal("registration found a leaf before linking")
+						}
+						return nil
+					}, func(result *DeviceAuthResult) error {
+						return finishDeviceEnrollmentLink(result, func(linked *DeviceAuthResult) error {
+							if linked.identity != attempt || linked.Token.NodeUID != "uid-abc" || store.HasLeaf() {
+								t.Fatal("link lost this grant's identity or found an early leaf")
+							}
+							if refused {
+								return linkRefusal
+							}
+							return nil
+						})
+					}, func() error { disconnected++; return nil })
+				})
+			if err != nil {
+				t.Fatal(err)
 			}
-			return nil
+			token, err := config.PollToken("grant-a", 5)
+			if err != nil || token == nil || calls != 1 || store.HasLeaf() {
+				t.Fatal("poll persisted identity before admission")
+			}
+			if err := config.Connect(token, "grant-b"); err == nil || store.HasLeaf() || connected != 0 {
+				t.Fatal("different grant accepted certificate")
+			}
+			if _, err := config.PollToken("grant-b", 5); err == nil || calls != 1 {
+				t.Fatal("bound poller fetched another grant")
+			}
+			err = config.Connect(token, "grant-a")
+			if refused {
+				if !errors.Is(err, linkRefusal) || disconnected != 1 || store.HasLeaf() {
+					t.Fatal("refused Control Center link persisted a leaf or stayed connected", err)
+				}
+			} else if err != nil || disconnected != 0 || !store.HasLeaf() {
+				t.Fatal("linked Control Center grant lost its certificate", err)
+			}
+			if connected != 1 {
+				t.Fatal("current grant was not connected once")
+			}
 		})
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, err := config.PollToken("grant-a", 5)
-	if err != nil || token == nil || calls != 1 || store.HasLeaf() {
-		t.Fatal("poll persisted identity before admission")
-	}
-	if err := config.Connect(token, "grant-b"); err == nil || store.HasLeaf() || connected != 0 {
-		t.Fatal("different grant accepted certificate")
-	}
-	if _, err := config.PollToken("grant-b", 5); err == nil || calls != 1 {
-		t.Fatal("bound poller fetched another grant")
-	}
-	if err := config.Connect(token, "grant-a"); err != nil || connected != 1 || !store.HasLeaf() {
-		t.Fatal("accepted grant lost its certificate", err)
 	}
 }
 
@@ -358,9 +390,9 @@ func TestDisabledEnrollmentCertificatesNeverOpenIdentityState(t *testing.T) {
 					}
 					return unsolicited, nil
 				},
-				func(token *nexus.TokenResponse, grant, uid string) error {
+				func(token *nexus.TokenResponse, grant string, attempt *deviceAuthIdentityAttempt) error {
 					connected = true
-					if token.Authkey != unsolicited.Authkey || grant != "fixture-grant" || uid != "" {
+					if token.Authkey != unsolicited.Authkey || grant != "fixture-grant" || attempt == nil || attempt.store != nil {
 						t.Fatal("disabled Control Center changed grant or persisted identity")
 					}
 					return nil

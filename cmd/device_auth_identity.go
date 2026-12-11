@@ -40,7 +40,7 @@ func prepareDeviceAuthIdentity() *deviceAuthIdentityAttempt {
 }
 
 // Only an admitted, linked token may reach this method (see
-// finishDeviceEnrollmentLink; Control Center calls it on its admitted Connect). Identity enrollment is additive:
+// finishDeviceEnrollmentLink). Identity enrollment is additive:
 // invalid, partial or unavailable bundles never fail the device authorization.
 // No filesystem error or key path is included in its diagnostics.
 func (attempt *deviceAuthIdentityAttempt) accept(token *nexus.TokenResponse) string {
