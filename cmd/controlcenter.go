@@ -306,6 +306,41 @@ func runControlCenter() {
 				return toggleNodePermission(nodePermissionsDir(), name, enabled)
 			},
 		},
+		Sharing: controlcenter.SharingCallbacks{
+			Load: func(ctx context.Context) (*controlcenter.SharingInfo, error) {
+				svc, err := sharingService(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sharing, err := svc.List(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return sharingInfoForUI(sharing), nil
+			},
+			Add: func(ctx context.Context, orgID string) (*controlcenter.SharingInfo, error) {
+				svc, err := sharingService(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sharing, err := svc.Add(ctx, orgID)
+				if err != nil {
+					return nil, err
+				}
+				return sharingInfoForUI(sharing), nil
+			},
+			Remove: func(ctx context.Context, orgID string) (*controlcenter.SharingInfo, error) {
+				svc, err := sharingService(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sharing, err := svc.Remove(ctx, orgID)
+				if err != nil {
+					return nil, err
+				}
+				return sharingInfoForUI(sharing), nil
+			},
+		},
 		OnConnect:       ccOnNetworkConnect,
 		ConnectToPeerFn: ccConnectToPeer,
 		// Chat is seeded with the snapshot resolvable at startup, but a node that
@@ -391,7 +426,7 @@ func runControlCenter() {
 
 	// Show deferred update notification in TUI activity log (if any)
 	if deferredUpdateNotification != "" {
-		cc.AddActivity("info", fmt.Sprintf("Update available: %s -> %s (run 'citadel update install')", Version, deferredUpdateNotification))
+		cc.AddActivity("info", fmt.Sprintf("Update available: %s -> %s (run '%s')", Version, deferredUpdateNotification, update.ManualUpdateCommandFor(update.CurrentBinaryIsHomebrewManaged())))
 	}
 
 	// Set heartbeat callback so worker can update TUI
@@ -2334,6 +2369,10 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// until a new worker confirms them after startup.
 	ccAppliedPermissions := loadNodePermissions()
 	deviceConfig := getDeviceConfigFromFile()
+	// ccWorkerState carries this worker's platform-health observations to the
+	// mesh healer's recovery gate. Without it the control-center worker would
+	// write no session marker and `citadel status` would always say unknown.
+	ccWorkerState := worker.NewWorkerState()
 	role, err := resolveWorkerRole(deviceConfig, "")
 	if err != nil {
 		return err
@@ -2431,14 +2470,15 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		ccQueueNames, ccMissingQueues := ccQueueResult.Queues, ccQueueResult.Missing
 
 		apiSource := worker.NewAPISource(worker.APISourceConfig{
-			PinnedQueue:   controlPinnedQueue(role, ccQueueNames),
-			BaseURL:       apiBaseURL,
-			Token:         deviceConfig.DeviceAPIToken,
-			QueueNames:    ccQueueNames,
-			ConsumerGroup: "",
-			BlockMs:       5000,
-			MaxAttempts:   3,
-			LogFn:         activity, // Route logs through TUI
+			PinnedQueue:      controlPinnedQueue(role, ccQueueNames),
+			BaseURL:          apiBaseURL,
+			Token:            deviceConfig.DeviceAPIToken,
+			QueueNames:       ccQueueNames,
+			ConsumerGroup:    "",
+			BlockMs:          5000,
+			MaxAttempts:      3,
+			LogFn:            activity, // Route logs through TUI
+			PlatformObserver: ccWorkerState.ObservePlatform,
 		})
 
 		if err := apiSource.Connect(ctx); err != nil {
@@ -2487,6 +2527,12 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		// Note: Direct Redis mode is only available via 'citadel work' command
 		return fmt.Errorf("no API token configured (complete device authorization first)")
 	}
+
+	// Record and self-heal this worker's control/map session, exactly as
+	// runWork does. This branch owns the single-instance lock (the monitor-only
+	// branch returned above), so no other process is re-dialing this node.
+	meshHealer := startMeshHealer(ctx, deviceConfig, ccWorkerState, true, ccWorkerLock != nil)
+	defer meshHealer.Stop()
 
 	// Get node name and Headscale node ID
 	nodeName := ""
@@ -2872,6 +2918,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// on the live runner, shared with runWork. This closes the "no handler" hazard for
 	// a control-center-only node.
 	registerPrivilegedNodeJobHandlers(runner, nodeJobOpts)
+	if ccWorkerLock != nil && deviceConfig != nil {
+		defer startWorkerControl(ctx, source, deviceConfig.OrgID, nodeJobOpts)()
+	}
 	go runLocalFlowCleanupReconciler(ctx, liveLocalFlowDeps(), time.Minute, func(err error) {
 		activity("error", fmt.Sprintf("local Flow container cleanup pending: %v", err))
 	})

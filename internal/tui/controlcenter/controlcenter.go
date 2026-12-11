@@ -549,15 +549,18 @@ type ControlCenter struct {
 	refreshFn          func() (StatusData, error)
 	startServiceFn     func(name string) error
 	stopServiceFn      func(name string) error
-	restartServiceFn   func(name string) error                  // Restart a service
-	addServiceFn       func(name string) error                  // Add a new service to manifest
-	getServicesFn      func() []string                          // Get available services
-	getConfiguredFn    func() []string                          // Get already configured services
-	getServiceDetailFn func(name string) *ServiceDetailInfo     // Get detailed service info
-	getServiceLogsFn   func(name string) ([]string, error)      // Get recent service logs
-	deviceAuth         DeviceAuthCallbacks                      // Device authorization callbacks
-	worker             WorkerCallbacks                          // Worker management callbacks
-	permissions        PermissionsCallbacks                     // Gateway permissions callbacks
+	restartServiceFn   func(name string) error              // Restart a service
+	addServiceFn       func(name string) error              // Add a new service to manifest
+	getServicesFn      func() []string                      // Get available services
+	getConfiguredFn    func() []string                      // Get already configured services
+	getServiceDetailFn func(name string) *ServiceDetailInfo // Get detailed service info
+	getServiceLogsFn   func(name string) ([]string, error)  // Get recent service logs
+	deviceAuth         DeviceAuthCallbacks                  // Device authorization callbacks
+	worker             WorkerCallbacks                      // Worker management callbacks
+	permissions        PermissionsCallbacks                 // Gateway permissions callbacks
+	sharing            SharingCallbacks                     // Node sharing (loaded only when a view opens)
+	sharingMu          sync.Mutex
+	sharingInfo        *SharingInfo
 	onConnect          func(activityFn func(level, msg string)) // Post-VPN-connect hook
 	connectToPeerFn    func(ip string) error                    // Opens an interactive shell on a peer (issue #761)
 	authServiceURL     string                                   // URL for device auth service
@@ -748,6 +751,15 @@ type PermissionsCallbacks struct {
 	SaveToggle func(name string, enabled bool) error
 }
 
+// SharingCallbacks manages the organizations this node is shared with. Load
+// is called when the node view opens, never from the periodic refresh path.
+// Add and Remove are called off the UI goroutine and return the re-read state.
+type SharingCallbacks struct {
+	Load   func(ctx context.Context) (*SharingInfo, error)
+	Add    func(ctx context.Context, orgID string) (*SharingInfo, error)
+	Remove func(ctx context.Context, orgID string) (*SharingInfo, error)
+}
+
 // Config holds control center configuration
 type Config struct {
 	Version            string
@@ -765,6 +777,7 @@ type Config struct {
 	DeviceAuth         DeviceAuthCallbacks                      // Device authorization callbacks
 	Worker             WorkerCallbacks                          // Worker management callbacks
 	Permissions        PermissionsCallbacks                     // Gateway permissions callbacks
+	Sharing            SharingCallbacks                         // Node sharing callbacks (loaded on demand)
 	OnConnect          func(activityFn func(level, msg string)) // Called after VPN connects (starts terminal/VNC servers)
 	ConnectToPeerFn    func(ip string) error                    // Opens an interactive shell on a peer, e.g. from the Network Peers modal (issue #761)
 	Chat               ChatPageConfig                           // Chat page configuration (initial snapshot; may be empty pre-auth)
@@ -832,6 +845,7 @@ func New(cfg Config) *ControlCenter {
 		deviceAuth:          cfg.DeviceAuth,
 		worker:              cfg.Worker,
 		permissions:         cfg.Permissions,
+		sharing:             cfg.Sharing,
 		onConnect:           cfg.OnConnect,
 		connectToPeerFn:     cfg.ConnectToPeerFn,
 		authServiceURL:      cfg.AuthServiceURL,
@@ -1372,7 +1386,7 @@ func (cc *ControlCenter) handleInput(event *tcell.EventKey) *tcell.EventKey {
 			// Other panes are tview Tables with native 'G' ("jump to last
 			// row") handling — pass through instead of swallowing it.
 			return event
-		// Action menu shortcuts (0-3)
+		// Action menu shortcuts (0-4)
 		case '1':
 			cc.showBuiltinServicesModal()
 			return nil
@@ -1381,6 +1395,9 @@ func (cc *ControlCenter) handleInput(event *tcell.EventKey) *tcell.EventKey {
 			return nil
 		case '3':
 			cc.showSystemServiceModal()
+			return nil
+		case '4':
+			cc.showSharingModal()
 			return nil
 		case '0':
 			cc.showNetworkModal()
@@ -2042,7 +2059,8 @@ func (cc *ControlCenter) showHelpModal() {
 
 [yellow]Actions (number keys):[-]
   [white::b]1[-:-:-]  Services         [white::b]2[-:-:-]  Networking
-  [white::b]3[-:-:-]  System Service   [white::b]0[-:-:-]  Connect/Disconnect
+  [white::b]3[-:-:-]  System Service   [white::b]4[-:-:-]  Node Sharing
+  [white::b]0[-:-:-]  Connect/Disconnect
 
 [yellow]General:[-]
   [white::b]r[-:-:-]             Refresh status
@@ -2115,6 +2133,7 @@ func (cc *ControlCenter) getActions() []actionDef {
 		{key: "1", name: "Services", desc: svcDesc, fn: cc.showBuiltinServicesModal},
 		{key: "2", name: "Networking", desc: "[gray]Ports, forwards, SSH[-]", fn: cc.showNetworkingModal},
 		{key: "3", name: "System Service", desc: "[gray]Install / uninstall[-]", fn: cc.showSystemServiceModal},
+		{key: "4", name: "Node Sharing", desc: "[gray]Owner + shared orgs[-]", fn: cc.showSharingModal},
 		connectAction,
 	}
 }
@@ -2125,7 +2144,7 @@ func (cc *ControlCenter) updateActionsPanel() {
 	actions := cc.getActions()
 	for i, action := range actions {
 		// Single-click on any cell of an action row runs it — the same behavior as
-		// the 0-3 hotkeys. SetClickedFunc fires on MouseLeftClick; returning false
+		// the 0-4 hotkeys. SetClickedFunc fires on MouseLeftClick; returning false
 		// lets the row also become selected so the highlight tracks the click.
 		// (tview's Table only invokes SetSelectedFunc on keyboard Enter, never on
 		// click, so this is the click path and cannot double-fire with Enter.)
@@ -2666,10 +2685,10 @@ func (cc *ControlCenter) updateHelpBar() {
 				statusIcon = "[green]" + Glyph(MarkerActive) + "[-]"
 				action = "stop"
 			}
-			set(fmt.Sprintf("[white::b]%s[-:-:-] %s  │  [yellow::b]Enter[-:-:-] %s  [yellow::b]Tab[-:-:-] pane/tab  [yellow::b]0-3[-:-:-] actions  [yellow::b]?[-:-:-] help",
+			set(fmt.Sprintf("[white::b]%s[-:-:-] %s  │  [yellow::b]Enter[-:-:-] %s  [yellow::b]Tab[-:-:-] pane/tab  [yellow::b]0-4[-:-:-] actions  [yellow::b]?[-:-:-] help",
 				svcName, statusIcon, action))
 		} else {
-			set(fmt.Sprintf("[yellow::b]%s/%s[-:-:-] select  │  [yellow::b]Tab[-:-:-] pane/tab  [yellow::b]0-3[-:-:-] actions  [yellow::b]?[-:-:-] help  [yellow::b]q[-:-:-] quit",
+			set(fmt.Sprintf("[yellow::b]%s/%s[-:-:-] select  │  [yellow::b]Tab[-:-:-] pane/tab  [yellow::b]0-4[-:-:-] actions  [yellow::b]?[-:-:-] help  [yellow::b]q[-:-:-] quit",
 				Glyph(MarkerArrowUp), Glyph(MarkerArrowDown)))
 		}
 	case paneActions:
