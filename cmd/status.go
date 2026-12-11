@@ -116,6 +116,8 @@ func runStandardStatus(commandCtx context.Context) {
 	// Load manifest once for use in multiple sections
 	manifest, _, _ := findAndReadManifest()
 
+	printBackendRefusalBanner(w)
+
 	headerColor.Fprintf(w, "--- 📊 Citadel Node Status (%s) ---\n", Version)
 	printStatusServer(w, authServiceURL)
 
@@ -164,6 +166,39 @@ func runStandardStatus(commandCtx context.Context) {
 
 func printStatusServer(w io.Writer, server string) {
 	fmt.Fprintf(w, "Server:\t%s\n", server)
+}
+
+// printBackendRefusalBanner promotes a persistent HTTP 401/403 refusal of this
+// node's durable heartbeats above every other status signal. A node can show
+// "ONLINE to AceTeam Network" while the backend has refused every report for
+// weeks; without this line the only clue is a Backend: DOWN row buried in the
+// worker section, which is exactly the failure this banner exists to surface.
+func printBackendRefusalBanner(w io.Writer) {
+	refusal, ok := heartbeat.DetectBackendRefusal(
+		heartbeat.LoadMarker(network.GetNodeConfigDir()), time.Now())
+	if !ok {
+		return
+	}
+	badColor.Fprintf(w, "⚠️  %s\n", refusal.Headline())
+	fmt.Fprintf(w, "   This node is connected to the mesh, but the AceTeam backend is rejecting its reports.\n")
+	fmt.Fprintf(w, "   %s\n", refusal.Causes())
+	fmt.Fprintf(w, "   %s\n\n", refusal.Remedy())
+}
+
+// statusOrganizationDisplay returns the owner organization to show in status:
+// the device config's id+name pair when present (the live auth artifact), else
+// the manifest's org id. Never mixes a name from one source with an id from
+// another (same rule as whoami's orgDisplayString).
+func statusOrganizationDisplay(manifest *CitadelManifest) string {
+	id := NodeIdentity{}
+	if dc := getDeviceConfigFromFile(); dc != nil {
+		id.OrgID = dc.OrgID
+		id.OrgName = dc.OrgName
+	}
+	if id.OrgID == "" && id.OrgName == "" && manifest != nil {
+		id.OrgID = manifest.Node.OrgID
+	}
+	return orgDisplayString(id)
 }
 
 // printWorkerInfo reports whether a `citadel work` worker currently holds the
@@ -552,6 +587,14 @@ func gatherStatusData() (dashboard.StatusData, error) {
 		data.OrgID = manifest.Node.OrgID
 		data.Tags = manifest.Node.Tags
 	}
+	// Prefer the device config's coherent org name+id pair, same source rule as
+	// whoami and the standard status output.
+	if dc := getDeviceConfigFromFile(); dc != nil {
+		if dc.OrgID != "" || dc.OrgName != "" {
+			data.OrgID = dc.OrgID
+			data.OrgName = dc.OrgName
+		}
+	}
 
 	// Get hostname if not in manifest
 	if data.NodeName == "" {
@@ -625,6 +668,7 @@ func gatherStatusData() (dashboard.StatusData, error) {
 
 		if status, err := network.GetGlobalStatus(ctx); err == nil {
 			data.NodeIP = status.IPv4
+			data.NodeID = status.NodeID
 			if data.NodeName == "" {
 				data.NodeName = status.Hostname
 			}
@@ -671,6 +715,7 @@ func gatherStatusData() (dashboard.StatusData, error) {
 		data.BackendLastAttemptAt = m.LastAttemptAt
 		data.BackendConsecutiveFailures = m.ConsecutiveFailures
 		data.BackendLastError = m.LastError
+		data.BackendFailureSince = m.FailureSince
 	}
 
 	return data, nil
@@ -1180,9 +1225,11 @@ func printNetworkInfo(w *tabwriter.Writer, manifest *CitadelManifest) {
 		if status.IPv4 != "" {
 			fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("IP Address"), status.IPv4)
 		}
-		// Display organization info from manifest
-		if manifest != nil && manifest.Node.OrgID != "" {
-			fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Organization"), manifest.Node.OrgID)
+		if status.NodeID != "" {
+			fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Node ID"), status.NodeID)
+		}
+		if org := statusOrganizationDisplay(manifest); org != "" {
+			fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Organization"), org)
 		}
 		// Display node tags from manifest
 		if manifest != nil && len(manifest.Node.Tags) > 0 {

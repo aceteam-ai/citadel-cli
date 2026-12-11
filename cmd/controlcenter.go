@@ -426,7 +426,7 @@ func runControlCenter() {
 
 	// Show deferred update notification in TUI activity log (if any)
 	if deferredUpdateNotification != "" {
-		cc.AddActivity("info", fmt.Sprintf("Update available: %s -> %s (run 'citadel update install')", Version, deferredUpdateNotification))
+		cc.AddActivity("info", fmt.Sprintf("Update available: %s -> %s (run '%s')", Version, deferredUpdateNotification, update.ManualUpdateCommandFor(update.CurrentBinaryIsHomebrewManaged())))
 	}
 
 	// Set heartbeat callback so worker can update TUI
