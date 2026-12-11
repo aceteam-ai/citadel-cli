@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/internal/doctext"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeindex"
 )
 
@@ -138,6 +139,20 @@ func resolveIndexMaxFileBytes(payload map[string]string) int64 {
 		return v
 	}
 	return maxIndexFileBytes
+}
+
+// resolveIndexMaxDocBytes returns the raw-size cap for PDF/DOCX documents,
+// which are parsed whole. Precedence: payload `max_doc_bytes` >
+// CITADEL_INDEX_MAX_DOC_BYTES env > doctext.DefaultMaxFileBytes. A malformed
+// value falls through, never disabling the bound.
+func resolveIndexMaxDocBytes(payload map[string]string) int64 {
+	if v := atoi64Positive(payload["max_doc_bytes"]); v > 0 {
+		return v
+	}
+	if v := atoi64Positive(os.Getenv("CITADEL_INDEX_MAX_DOC_BYTES")); v > 0 {
+		return v
+	}
+	return doctext.DefaultMaxFileBytes
 }
 
 // resolveIndexMaxChunks returns the per-file chunk cap for FILE_INDEX.

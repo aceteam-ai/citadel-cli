@@ -4323,6 +4323,21 @@ entry points report `PARTIAL` when any file fails. Tests in
 `embedding_handler_test.go`, `embedding_batch_test.go`, and `file_index_test.go`
 pin these boundaries without reaching a live TEI service or index.
 
+`doctext.KindOf` owns which files `FileIndexHandler.Execute` treats as documents
+(PDF and DOCX, by extension) rather than raw text, and `doctext.Extract` owns
+the bounded text-layer read: a raw-size cap (`resolveIndexMaxDocBytes`), page,
+output and archive limits, a deadline, caller cancellation and panic recovery.
+It is pure Go, never OCRs and never runs a subprocess. A document that parses
+but has no text is `doctext.ErrNoText`: `Execute` counts it as
+`files_no_text_layer`, never indexes it and drops that path's earlier rows; a
+malformed one is an ordinary `files_failed`. The skip identity of a document is
+`hashDocumentIndexFile` over the raw file, so an unchanged one is not re-parsed.
+`nodeindex.Store.UpsertFileExtractedContext` records the method per file
+(`indexed_files.extraction`, added by `ensureExtractionColumn`). The one bound a
+pure-Go parser cannot enforce is memory while inflating a single stream.
+Fixtures come from `doctexttest`; tests are in `internal/doctext`,
+`file_index_documents_test.go` and `internal/rag/service_pdf_test.go`.
+
 ### Job-scoped GPU reserve/evict/restore (citadel #832)
 
 `internal/jobs.ServiceHandler.Reserve` / `.Release` / `.ReconcileOrphanedReservations`

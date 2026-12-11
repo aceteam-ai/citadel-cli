@@ -110,11 +110,48 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
+	// Databases created before extraction was recorded lack the column.
+	if err := ensureExtractionColumn(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("run migrations: %w", err)
+	}
 	s := &Store{db: db, dbPath: dbPath}
 	if !accelDisabled() {
 		s.accel = getAccelerator(dbPath)
 	}
 	return s, nil
+}
+
+// ensureExtractionColumn adds indexed_files.extraction to an index created
+// before it existed. The empty value means "not recorded".
+func ensureExtractionColumn(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(indexed_files)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "extraction" {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if found {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE indexed_files ADD COLUMN extraction TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 // Close releases the underlying database handle.
@@ -139,6 +176,20 @@ func (s *Store) FileHashContext(ctx context.Context, path string) (hash string, 
 	default:
 		return "", false, fmt.Errorf("query file hash: %w", err)
 	}
+}
+
+// FileExtraction returns how the indexed text of path was obtained ("" when the
+// file is not indexed or the method was not recorded).
+func (s *Store) FileExtraction(ctx context.Context, path string) (string, error) {
+	var m string
+	err := s.db.QueryRowContext(ctx, `SELECT extraction FROM indexed_files WHERE path = ?`, path).Scan(&m)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("query file extraction: %w", err)
+	}
+	return m, nil
 }
 
 // IndexedPaths returns the set of currently indexed file paths, so a re-index of
@@ -175,6 +226,13 @@ func (s *Store) UpsertFile(path, contentHash string, mtime, size int64, model st
 // UpsertFileContext is UpsertFile with cancellation bound to every SQL
 // operation and the transaction lifetime.
 func (s *Store) UpsertFileContext(ctx context.Context, path, contentHash string, mtime, size int64, model string, dim int, chunks []Chunk) error {
+	return s.UpsertFileExtractedContext(ctx, path, contentHash, mtime, size, model, dim, "", chunks)
+}
+
+// UpsertFileExtractedContext is UpsertFileContext that also records how the
+// file's text was obtained (for example "text" or "pdf_text_layer"), so the
+// index can say where a chunk came from. An empty extraction means unrecorded.
+func (s *Store) UpsertFileExtractedContext(ctx context.Context, path, contentHash string, mtime, size int64, model string, dim int, extraction string, chunks []Chunk) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -188,8 +246,8 @@ func (s *Store) UpsertFileContext(ctx context.Context, path, contentHash string,
 		return fmt.Errorf("delete old chunks: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO indexed_files (path, content_hash, mtime, size, model, dim, chunk_count, indexed_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO indexed_files (path, content_hash, mtime, size, model, dim, chunk_count, indexed_at, extraction)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET
 			content_hash=excluded.content_hash,
 			mtime=excluded.mtime,
@@ -197,9 +255,10 @@ func (s *Store) UpsertFileContext(ctx context.Context, path, contentHash string,
 			model=excluded.model,
 			dim=excluded.dim,
 			chunk_count=excluded.chunk_count,
-			indexed_at=excluded.indexed_at`,
+			indexed_at=excluded.indexed_at,
+			extraction=excluded.extraction`,
 		path, contentHash, mtime, size, model, dim, len(chunks),
-		time.Now().UTC().Format(time.RFC3339)); err != nil {
+		time.Now().UTC().Format(time.RFC3339), extraction); err != nil {
 		return fmt.Errorf("upsert file row: %w", err)
 	}
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO chunks (path, chunk_index, text, embedding) VALUES (?, ?, ?, ?)`)
