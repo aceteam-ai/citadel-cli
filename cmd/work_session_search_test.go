@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 	"gopkg.in/yaml.v3"
 )
@@ -35,6 +36,10 @@ func TestSessionSearchPinnedOwnerFromDeviceConfig(t *testing.T) {
 
 func TestSessionSearchPinReadAndRegistration(t *testing.T) {
 	dir := t.TempDir()
+	// The declared-session store refuses a group-writable node directory.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if pin, err := loadSessionSearchOwnerPin(dir, "org"); err != nil || pin != "" {
 		t.Fatalf("absent pin = %q, %v", pin, err)
 	}
@@ -54,7 +59,11 @@ func TestSessionSearchPinReadAndRegistration(t *testing.T) {
 	if handler := nodeSessionSearchHandler(nodeJobHandlerOpts{OrgID: "org", NodeID: "node", PermissionsDir: dir}); handler != nil {
 		t.Fatal("non-Redis worker advertised session search")
 	}
-	handler := nodeSessionSearchHandler(nodeJobHandlerOpts{Source: &worker.RedisSource{}, OrgID: "org", NodeID: "node", PermissionsDir: dir})
+	handler := nodeSessionSearchHandler(nodeJobHandlerOpts{Source: &worker.RedisSource{}, OrgID: "org", NodeID: "node", PermissionsDir: dir,
+		ShellEnabled:       func() bool { return true },
+		ShellPasscodeState: func() (jobs.PasscodeState, error) { return jobs.PasscodeState{}, nil },
+		PasscodeThrottle:   jobs.NewPasscodeThrottle(),
+	})
 	if handler == nil || !handler.CanHandle(worker.JobTypeSessionSearch) {
 		t.Fatal("Redis worker omitted session search")
 	}
@@ -65,5 +74,21 @@ func TestSessionSearchPinReadAndRegistration(t *testing.T) {
 	result, err := handler.Execute(context.Background(), job, nil)
 	if err != nil || result.Output["code"] != "disabled" {
 		t.Fatalf("disabled result = %+v, %v", result, err)
+	}
+	// A missing sessions.yaml leaves remote search off: it is opt-in.
+	if err := os.Remove(filepath.Join(dir, "sessions.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	result, err = handler.Execute(context.Background(), job, nil)
+	if err != nil || result.Output["code"] != "disabled" {
+		t.Fatalf("default result = %+v, %v", result, err)
+	}
+	// Opted in, the production wiring still applies the node passcode gate.
+	if err := os.WriteFile(filepath.Join(dir, "sessions.yaml"), []byte("sessions: []\nremote_search: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err = handler.Execute(context.Background(), job, nil)
+	if err != nil || result.Output["code"] != jobs.ReasonPasscodeNotSet {
+		t.Fatalf("opted-in result without a passcode = %+v, %v", result, err)
 	}
 }

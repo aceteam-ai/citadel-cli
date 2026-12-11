@@ -4232,8 +4232,9 @@ type DeviceConfig struct {
 	DeviceAPIToken string            `yaml:"device_api_token"`
 	APIBaseURL     string            `yaml:"api_base_url"`
 	OrgID          string            `yaml:"org_id"`
-	// OwnerUserID is an optional local pin saved by enrollment. Older device
-	// configs have no pin and rely on the server-attested job identities.
+	// OwnerUserID is the local owner pin SESSION_SEARCH requires. Enrollment
+	// does not write it yet, so it is set by the node operator; a config
+	// without it refuses every remote session search.
 	OwnerUserID string `yaml:"owner_user_id,omitempty"`
 	OrgName     string `yaml:"org_name"`
 	RedisURL    string `yaml:"redis_url"`
@@ -4264,8 +4265,8 @@ type DeviceConfig struct {
 	BrowserWindowSize string `yaml:"browser_window_size"`
 }
 
-// sessionSearchPinnedOwner reads the optional enrollment pin without mutating
-// the device config. The handler validates a nonempty value before use.
+// sessionSearchPinnedOwner reads the owner pin without mutating the device
+// config. The handler refuses an empty or malformed value.
 func sessionSearchPinnedOwner(dc *DeviceConfig) string {
 	if dc == nil {
 		return ""

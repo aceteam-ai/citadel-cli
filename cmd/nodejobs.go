@@ -263,9 +263,11 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 	return handlers, swapper
 }
 
-// nodeSessionSearchHandler is advertised only on a Redis-backed worker with a
-// concrete per-node stream. The handler itself verifies the actual stream and
-// both server-attested identities before invoking either local callback.
+// nodeSessionSearchHandler is registered only on a Redis-backed worker with a
+// concrete per-node stream. The handler verifies the actual stream, the opt-in
+// remote_search switch, the live shell permission and node passcode (with the
+// shared throttle), and that both payload identities match the owner pin saved
+// in this node's config.yaml before invoking either local callback.
 func nodeSessionSearchHandler(opts nodeJobHandlerOpts) worker.JobHandler {
 	if opts.OrgID == "" || opts.NodeID == "" || opts.PermissionsDir == "" {
 		return nil
@@ -277,6 +279,7 @@ func nodeSessionSearchHandler(opts nodeJobHandlerOpts) worker.JobHandler {
 	}
 	return worker.NewSessionSearchHandler(worker.SessionSearchConfig{
 		OrgID: opts.OrgID, NodeID: opts.NodeID,
+		Gate: jobs.ShellGate{Enabled: opts.ShellEnabled, State: opts.ShellPasscodeState, Throttle: opts.PasscodeThrottle},
 		PinnedOwnerUserID: func(context.Context) (string, error) {
 			return loadSessionSearchOwnerPin(opts.PermissionsDir, opts.OrgID)
 		},

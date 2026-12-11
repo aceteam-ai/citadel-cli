@@ -9,20 +9,29 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/sessionsearch"
 	"github.com/google/uuid"
 )
 
 const JobTypeSessionSearch = "SESSION_SEARCH"
 
-// SessionSearchConfig accepts server-attested identities only from the
-// authenticated, per-node job stream. PinnedOwnerUserID is an optional local
-// enrollment pin; an empty value means that no pin has been saved yet.
+// SessionSearchConfig wires SESSION_SEARCH. The payload identities are not
+// trusted on their own: the node must hold a saved owner pin that matches them,
+// the live shell permission must be on and the node passcode must be presented,
+// and the local remote_search switch must be explicitly on. Any missing piece
+// refuses the job.
 type SessionSearchConfig struct {
-	OrgID, NodeID     string
+	OrgID, NodeID string
+	// PinnedOwnerUserID returns the owner pin saved on this node. It is
+	// required: an empty pin refuses every job.
 	PinnedOwnerUserID func(context.Context) (string, error)
-	Enabled           func() bool
-	Search            func(context.Context, sessionsearch.Options) (sessionsearch.Report, error)
+	// Gate is the live shell permission plus node passcode, the same gate and
+	// shared throttle SESSION_TRANSCRIPT_READ uses. Search returns snippets
+	// from every session of the worker user, so it is never weaker than that.
+	Gate    jobs.ShellGate
+	Enabled func() bool
+	Search  func(context.Context, sessionsearch.Options) (sessionsearch.Report, error)
 }
 
 type SessionSearchHandler struct{ cfg SessionSearchConfig }
@@ -31,8 +40,16 @@ func NewSessionSearchHandler(cfg SessionSearchConfig) *SessionSearchHandler {
 	return &SessionSearchHandler{cfg: cfg}
 }
 
+func (h *SessionSearchHandler) wired() bool {
+	c := h.cfg
+	return c.Enabled != nil && c.Search != nil && c.PinnedOwnerUserID != nil &&
+		c.Gate.Enabled != nil && c.Gate.State != nil && c.Gate.Throttle != nil
+}
+
+// CanHandle advertises the type only when it is wired and the live shell
+// permission is on.
 func (h *SessionSearchHandler) CanHandle(kind string) bool {
-	return kind == JobTypeSessionSearch && h.cfg.Enabled != nil && h.cfg.Search != nil
+	return kind == JobTypeSessionSearch && h.wired() && h.cfg.Gate.IsEnabled()
 }
 
 var sessionSearchQueueID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -48,8 +65,15 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		job.SourceQueue != "jobs:v1:shell:org_"+h.cfg.OrgID+":node:"+h.cfg.NodeID {
 		return fail("wrong_source")
 	}
-	if !h.CanHandle(JobTypeSessionSearch) {
+	if !h.wired() {
 		return fail("unavailable")
+	}
+	if !h.cfg.Enabled() {
+		return fail("disabled")
+	}
+	passcode, _ := job.Payload[jobs.ShellPasscodePayloadKey].(string)
+	if reason := jobs.ShellGateReason(h.cfg.Gate, passcode); reason != "" {
+		return fail(reason)
 	}
 	requester, requesterOK := job.Payload["requester_user_id"].(string)
 	owner, ownerOK := job.Payload["owner_user_id"].(string)
@@ -59,17 +83,14 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 	if requester != owner {
 		return fail("requester_not_owner")
 	}
-	if h.cfg.PinnedOwnerUserID != nil {
-		pinned, err := h.cfg.PinnedOwnerUserID(ctx)
-		if err != nil || pinned != "" && !canonicalSessionSearchUUID(pinned) {
-			return fail("owner_identity_missing")
-		}
-		if pinned != "" && pinned != owner {
-			return fail("requester_not_owner")
-		}
+	// The payload is self-asserted, so the saved pin is what binds the job to
+	// this node's owner. No pin, an unreadable pin or a malformed pin refuses.
+	pinned, err := h.cfg.PinnedOwnerUserID(ctx)
+	if err != nil || !canonicalSessionSearchUUID(pinned) {
+		return fail("owner_pin_missing")
 	}
-	if !h.cfg.Enabled() {
-		return fail("disabled")
+	if pinned != owner {
+		return fail("requester_not_owner")
 	}
 	query, ok := job.Payload["query"].(string)
 	if !ok {

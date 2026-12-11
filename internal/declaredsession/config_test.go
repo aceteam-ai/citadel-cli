@@ -8,12 +8,12 @@ import (
 
 const fixtureConfig = "sessions:\n  - name: automated-citadel\n    harness: codex\n    command: [harness, exec, literal]\n    cwd: /tmp\n"
 
-func TestRemoteSearchSwitchDefaultsOnAndCanBeDisabled(t *testing.T) {
+func TestRemoteSearchSwitchIsOptIn(t *testing.T) {
 	for _, tc := range []struct {
 		raw     string
 		enabled bool
 	}{
-		{"sessions: []\n", true},
+		{"sessions: []\n", false},
 		{"remote_search: true\nsessions: []\n", true},
 		{"sessions: []\nremote_search: false\n", false},
 	} {
@@ -27,8 +27,8 @@ func TestRemoteSearchSwitchDefaultsOnAndCanBeDisabled(t *testing.T) {
 			t.Fatal("non-boolean switch accepted")
 		}
 	}
-	if !(Snapshot{}).RemoteSearchEnabled() {
-		t.Fatal("absent config must default on")
+	if (Snapshot{}).RemoteSearchEnabled() {
+		t.Fatal("absent config must leave remote search off")
 	}
 }
 
