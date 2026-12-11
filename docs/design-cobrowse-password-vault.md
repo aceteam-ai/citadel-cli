@@ -47,7 +47,8 @@ decides which.
   node (compared case-insensitively after Unicode normalization); a duplicate
   label is refused at creation. Even this metadata reveals browsing interests,
   so only two bounded copies ever leave the node: the label, short entry
-  identifier, and origin on an approval card, and the agent label listing
+  identifier, page origin, and submission origin on an approval request and
+  card, and the agent label listing
   described under management. Both cross the platform and can land in agent
   transcripts; nothing else does. Encrypt username, password, optional TOTP
   seed, and per-entry policy together with authenticated encryption. Bind the
