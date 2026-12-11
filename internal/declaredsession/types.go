@@ -6,6 +6,8 @@ package declaredsession
 import (
 	"errors"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/toolchain"
 )
 
 var (
@@ -77,6 +79,10 @@ type Declaration struct {
 	Enabled         bool              `yaml:"enabled" json:"enabled"`
 	Runtime         *RuntimeSpec      `yaml:"runtime,omitempty" json:"runtime,omitempty"`
 	Credentials     []CredentialSpec  `yaml:"credentials,omitempty" json:"credentials,omitempty"`
+	// Toolchain names the tools this session needs in its runtime, plus the
+	// pinned flake a host-mode session materializes them from. It is optional:
+	// a declaration without it keeps its previous revision bytes and no check.
+	Toolchain *toolchain.Manifest `yaml:"toolchain,omitempty" json:"toolchain,omitempty"`
 	// Revision binds one normalized declaration, not unrelated YAML edits.
 	Revision string `yaml:"-" json:"-"`
 }

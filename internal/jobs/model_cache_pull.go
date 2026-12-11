@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -170,7 +171,18 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 	// HuggingFace-backed pulls use model_name as a repo id and derive cache
 	// paths from it, so it must be a plain "org/name" (or "name").
 	if engine == "vllm" || engine == "llamacpp" || engine == "granite-docling" {
-		if !validHFRepoID(modelName) {
+		repoID := modelName
+		if engine == "llamacpp" && strings.Contains(modelName, ":") {
+			// A llamacpp model may name one quantization of the repo
+			// (repo:QUANT). services owns the reference grammar so this pull and
+			// SERVICE_START accept exactly the same form.
+			name, _, perr := services.ParseGGUFRef(modelName)
+			if perr != nil {
+				return nil, perr
+			}
+			repoID = name
+		}
+		if !validHFRepoID(repoID) {
 			return nil, ErrUnsafeModelPath
 		}
 		if !validModelCachePullPatterns(job.Payload) {
@@ -560,7 +572,24 @@ func runGGUFDiskPreflightIn(ctx JobContext, dir, modelName string, allowPatterns
 // quantization can target it (e.g. allow_patterns: ["*Q4_K_M.gguf"]) instead
 // of pulling every sibling quant in the repo. Absent patterns pull everything
 // in the repo, same as an unfiltered pullHuggingFace call.
+//
+// A model_name of the form repo:QUANT (aceteam-ai/citadel-cli#2230) selects
+// exactly that quantization's files from the repo tree: every shard of a
+// sharded set, mmproj excluded, with the exact paths passed as includes. The
+// cache index is still keyed by the bare repo id, so a later SERVICE_START of
+// repo:QUANT can resolve the file this pull recorded. A payload that also
+// carries allow_patterns has it replaced by those exact files and says so in
+// the log; ignore_patterns still apply and can drop a selected file.
 func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelName string, payload map[string]string) ([]byte, error) {
+	repo, quant := modelName, ""
+	if strings.Contains(modelName, ":") {
+		var parseErr error
+		repo, quant, parseErr = services.ParseGGUFRef(modelName)
+		if parseErr != nil {
+			ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL refused for '%s': %v", jobID, modelName, parseErr)
+			return nil, parseErr
+		}
+	}
 	// aceteam-ai/citadel-cli#2203: resolve the engine's model store before
 	// anything else, so a refused store fails the pull and a satisfied one is a
 	// no-op that needs no downloader. store.Root below is the only directory this
@@ -571,19 +600,67 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 		return nil, storeErr
 	}
 	allowPatterns, ignorePatterns := parseModelCachePullPatterns(payload)
+
+	// The repo tree is needed to select one quantization's exact files and, for
+	// a configured store, to build the request list. Fetch it at most once.
+	var entries []hfTreeEntry
+	treeLoaded := false
+	loadTree := func() ([]hfTreeEntry, error) {
+		if treeLoaded {
+			return entries, nil
+		}
+		reqCtx, cancel := context.WithTimeout(ctx.Context(), hfMetadataTimeout)
+		var treeErr error
+		entries, treeErr = hfRepoTreeFn(reqCtx, repo)
+		cancel()
+		if treeErr != nil {
+			return nil, treeErr
+		}
+		treeLoaded = true
+		return entries, nil
+	}
+
+	if quant != "" {
+		entries, treeErr := loadTree()
+		if treeErr != nil {
+			return nil, fmt.Errorf("cannot select quantization %q of %q: %w", quant, repo, treeErr)
+		}
+		paths, selErr := selectGGUFQuantPaths(ctx, jobID, repo, quant, entries)
+		if selErr != nil {
+			return nil, selErr
+		}
+		// The payload's ignore_patterns still apply: a selected file they
+		// reject is dropped from the include list and from the cache index.
+		if len(ignorePatterns) > 0 {
+			kept := make([]string, 0, len(paths))
+			for _, p := range paths {
+				if patternsInclude(p, nil, ignorePatterns) {
+					kept = append(kept, p)
+				}
+			}
+			paths = kept
+			if len(paths) == 0 {
+				return nil, fmt.Errorf("%w: quantization %q of %q has no file left after ignore_patterns; send <repo>:<QUANT> or an allow_patterns filter",
+					services.ErrGGUFNotFound, quant, repo)
+			}
+		}
+		if len(allowPatterns) > 0 {
+			ctx.Log("info", "     - [Job %s] quantization %q of '%s' replaces the payload allow_patterns with its %d exact file(s)", jobID, quant, repo, len(paths))
+		}
+		allowPatterns = paths
+	}
+
 	if store.Custom {
 		var reqs []storeRequest
 		unknown := false
-		reqCtx, cancel := context.WithTimeout(ctx.Context(), hfMetadataTimeout)
-		entries, treeErr := hfRepoTreeFn(reqCtx, modelName)
-		cancel()
+		entries, treeErr := loadTree()
 		if treeErr != nil {
-			ctx.Log("warn", "     - [Job %s] could not fetch repo metadata for '%s' (%v); cannot verify the model store contents", jobID, modelName, treeErr)
+			ctx.Log("warn", "     - [Job %s] could not fetch repo metadata for '%s' (%v); cannot verify the model store contents", jobID, repo, treeErr)
 			unknown = true
 		} else if reqs = llamaCppStoreRequests(entries, allowPatterns, ignorePatterns); len(reqs) == 0 {
 			return nil, fmt.Errorf("no files of '%s' match the requested patterns", modelName)
 		}
-		if handled, out, err := gateModelStore(ctx, jobID, store, modelName, modelName, payload, reqs, unknown); handled {
+		if handled, out, err := gateModelStore(ctx, jobID, store, repo, modelName, payload, reqs, unknown); handled {
 			return out, err
 		}
 	}
@@ -604,7 +681,7 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 	// never the default directory after a refusal.
 	localDir := store.Root
 
-	finalAllow, finalIgnore, blockErr := runGGUFDiskPreflightIn(ctx, localDir, modelName, allowPatterns, ignorePatterns, marginBytes)
+	finalAllow, finalIgnore, blockErr := runGGUFDiskPreflightIn(ctx, localDir, repo, allowPatterns, ignorePatterns, marginBytes)
 	if blockErr != nil {
 		ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL blocked for '%s': %v", jobID, modelName, blockErr)
 		return nil, blockErr
@@ -618,7 +695,7 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 	before := dirTotalSize(localDir)
 	beforeFiles := listFilesRelative(localDir)
 
-	cmd := BuildLlamaCppGGUFDownloadCommand(bin, modelName, localDir, finalAllow, finalIgnore)
+	cmd := BuildLlamaCppGGUFDownloadCommand(bin, repo, localDir, finalAllow, finalIgnore)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return output, fmt.Errorf("hf download failed: %w", err)
@@ -633,7 +710,7 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 	// The cache index and GC resolve CacheDir against the default cache root, so
 	// a configured (operator-managed) store is never recorded in them.
 	if !store.Custom {
-		recordLlamaCppCacheIndexEntry(ctx, jobID, modelName, finalAllow, finalIgnore, localDir, beforeFiles, sizeBytes)
+		recordLlamaCppCacheIndexEntry(ctx, jobID, repo, finalAllow, finalIgnore, localDir, beforeFiles, sizeBytes)
 	}
 
 	result := modelCachePullResult{
@@ -643,6 +720,92 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 		Engine:    "llamacpp",
 	}
 	return json.Marshal(result)
+}
+
+// selectGGUFQuantPaths returns the exact repo-relative paths of one
+// quantization's GGUF files in entries, sorted. Every shard of a sharded set is
+// returned because the shard suffix is stripped before the quantization token
+// match (the same scope services.ResolveGGUFModel uses), so a quant such as
+// "00001" or "of" cannot match shards across quantizations. mmproj files are
+// never model candidates. A path outside the charset a persisted GGUF file may
+// use, or one that is not already clean, can never be served, so it is skipped
+// and only the skip count is logged; it never reaches an --include argument or
+// the not-found error.
+func selectGGUFQuantPaths(ctx JobContext, jobID, repo, quant string, entries []hfTreeEntry) ([]string, error) {
+	var selected, available []string
+	skipped := 0
+	for _, e := range entries {
+		if e.Type != "file" || !strings.HasSuffix(strings.ToLower(e.Path), ".gguf") {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(path.Base(e.Path)), "mmproj") {
+			continue
+		}
+		if !servableGGUFTreePath(e.Path) {
+			skipped++
+			continue
+		}
+		available = append(available, e.Path)
+		if services.HasQuantToken(services.GGUFScopeKey(e.Path), quant) {
+			selected = append(selected, e.Path)
+		}
+	}
+	if skipped > 0 {
+		ctx.Log("info", "     - [Job %s] ignored %d repo file(s) whose paths cannot be served", jobID, skipped)
+	}
+	sort.Strings(selected)
+	if len(selected) == 0 {
+		sort.Strings(available)
+		more := ""
+		if len(available) > ggufQuantListMax {
+			more = fmt.Sprintf(" (and %d more)", len(available)-ggufQuantListMax)
+			available = available[:ggufQuantListMax]
+		}
+		list := strings.Join(available, ", ")
+		if list == "" {
+			list = "none"
+		}
+		return nil, fmt.Errorf("%w: quantization %q of %q matches no GGUF file; available .gguf files: %s%s; send <repo>:<QUANT> or an allow_patterns filter",
+			services.ErrGGUFNotFound, quant, repo, list, more)
+	}
+	units := make(map[string]bool)
+	for _, p := range selected {
+		units[services.GGUFScopeKey(p)] = true
+	}
+	if len(units) > 1 {
+		candidates := make([]string, 0, len(units))
+		for unit := range units {
+			candidates = append(candidates, unit)
+		}
+		sort.Strings(candidates)
+		more := ""
+		if len(candidates) > ggufQuantListMax {
+			more = fmt.Sprintf(" (and %d more)", len(candidates)-ggufQuantListMax)
+			candidates = candidates[:ggufQuantListMax]
+		}
+		return nil, fmt.Errorf("%w: quantization %q of %q matches %d GGUF units: %s%s; use a more specific <repo>:<QUANT> or an allow_patterns filter",
+			services.ErrGGUFAmbiguous, quant, repo, len(units), strings.Join(candidates, ", "), more)
+	}
+	return selected, nil
+}
+
+// ggufQuantListMax caps how many available files a quantum's not-found error
+// names, so a huge multi-quant repo cannot flood the operator-facing message.
+const ggufQuantListMax = 10
+
+// servableGGUFTreePath reports whether p can become a persisted GGUF path: it
+// must match services' persisted-file charset, already be clean, and carry no
+// "." or ".." segment.
+func servableGGUFTreePath(p string) bool {
+	if !services.GGUFRelPattern.MatchString(p) || path.Clean(p) != p {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // listFilesRelative walks dir and returns the set of regular files present,
@@ -745,6 +908,26 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 	store := cacheIndexFn()
 	if store == nil {
 		return
+	}
+	if treeErr == nil {
+		// A later pull of another quantization must retain earlier indexed files
+		// that still exist in this store.
+		seen := make(map[string]bool, len(files))
+		for _, f := range files {
+			seen[f] = true
+		}
+		if existing, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, modelName); ok {
+			for _, f := range existing.Files {
+				if seen[f] || !servableGGUFTreePath(f) {
+					continue
+				}
+				if info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(f))); err == nil && info.Mode().IsRegular() {
+					files = append(files, f)
+					seen[f] = true
+				}
+			}
+		}
+		sort.Strings(files)
 	}
 	if err := store.Upsert(cacheindex.Entry{
 		CacheDir:  services.LlamaCppCacheDirName,
