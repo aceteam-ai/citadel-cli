@@ -272,9 +272,7 @@ func nodeSessionSearchHandler(opts nodeJobHandlerOpts) worker.JobHandler {
 	if opts.OrgID == "" || opts.NodeID == "" || opts.PermissionsDir == "" {
 		return nil
 	}
-	switch opts.Source.(type) {
-	case *worker.RedisSource, *worker.APISource:
-	default:
+	if _, ok := opts.Source.(*worker.RedisSource); !ok {
 		return nil
 	}
 	return worker.NewSessionSearchHandler(worker.SessionSearchConfig{

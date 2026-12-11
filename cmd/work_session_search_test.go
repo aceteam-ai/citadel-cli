@@ -60,6 +60,9 @@ func TestSessionSearchPinReadAndRegistration(t *testing.T) {
 	if handler := nodeSessionSearchHandler(nodeJobHandlerOpts{OrgID: "org", NodeID: "node", PermissionsDir: dir}); handler != nil {
 		t.Fatal("non-Redis worker advertised session search")
 	}
+	if handler := nodeSessionSearchHandler(nodeJobHandlerOpts{Source: &worker.APISource{}, OrgID: "org", NodeID: "node", PermissionsDir: dir}); handler != nil {
+		t.Fatal("API worker advertised session search without request-entry deletion")
+	}
 	handler := nodeSessionSearchHandler(nodeJobHandlerOpts{Source: &worker.RedisSource{}, OrgID: "org", NodeID: "node", PermissionsDir: dir,
 		ShellEnabled:       func() bool { return true },
 		ShellPasscodeState: func() (jobs.PasscodeState, error) { return jobs.PasscodeState{}, nil },
