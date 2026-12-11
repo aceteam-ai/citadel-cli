@@ -2140,7 +2140,7 @@ func ccRegisterDeviceTokenAs(token *nexus.TokenResponse, deviceCode, _ string) e
 	err := ccConnectDeviceEnrollmentWith(token, deviceCode, func() error {
 		_, err := network.Connect(ctx, config)
 		return err
-	}, linkDeviceEnrollment, network.Disconnect)
+	}, completeDeviceEnrollment, network.Disconnect)
 	if err != nil {
 		return err
 	}

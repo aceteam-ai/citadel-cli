@@ -15,8 +15,12 @@ import (
 type DeviceAuthResult struct {
 	Token      *nexus.TokenResponse
 	DeviceCode string // The device code used during auth (for config lookup)
-	// Set only after this grant's CSR bundle validates; never used as the mesh name.
+	// Set only after this grant has linked and its CSR bundle validates; never
+	// used as the mesh name.
 	identityNodeUID string
+	// identity is this grant's CSR attempt. Its certificate is persisted only
+	// by the post-link step (finishDeviceEnrollmentLink), never at authorization.
+	identity *deviceAuthIdentityAttempt
 }
 
 // runDeviceAuthFlow executes the OAuth 2.0 device authorization flow
@@ -36,7 +40,9 @@ func runDeviceAuthFlow(authServiceURL string, forceNew bool) (*DeviceAuthResult,
 			token := *result.Token
 			copied.Token = &token
 		}
-		copied.identityNodeUID = attempt.accept(copied.Token)
+		// Persisting the leaf waits for the caller's admission checks (init's
+		// org check) and a successful link; see finishDeviceEnrollmentLink.
+		copied.identity = attempt
 		result = &copied
 	}
 	return result, err

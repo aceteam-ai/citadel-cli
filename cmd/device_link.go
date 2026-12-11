@@ -46,15 +46,26 @@ type deviceLinker interface {
 // linkDeviceEnrollment uses only the grant just approved and the identity the
 // network actually registered. Never fall back to saved credentials/hostname/IP:
 // a stale reservation or a previously connected node must fail at the server.
+//
+// `citadel login` calls this directly: login reconciles login_node_uid itself
+// before it registers (saved for a validated CSR bundle, cleared otherwise), so
+// its link must not retire the serving name it just established. Init and
+// Control Center use completeDeviceEnrollment instead.
 func linkDeviceEnrollment(result *DeviceAuthResult) error {
-	return finishDeviceEnrollmentLink(result, func(current *DeviceAuthResult) error {
-		return linkDeviceEnrollmentGated(current, enrollmentNodeID, nexus.NewDeviceAuthClient(authServiceURL))
-	})
+	return linkDeviceEnrollmentGated(result, enrollmentNodeID, enrollDeviceLinkerFn(authServiceURL))
 }
 
-// A completed device grant uses the operator's display hostname. Retire a
-// prior CSR login's serving-name override only after this grant has linked,
-// including the Control Center path that calls linkDeviceEnrollment.
+// completeDeviceEnrollment links an init or Control Center device grant and
+// then runs the post-link step (finishDeviceEnrollmentLink).
+func completeDeviceEnrollment(result *DeviceAuthResult) error {
+	return finishDeviceEnrollmentLink(result, linkDeviceEnrollment)
+}
+
+// A completed init, enroll or Control Center device grant uses the operator's
+// display hostname. Only after this grant has linked: retire a prior CSR
+// login's serving-name override, then persist the grant's certificate. A grant
+// refused by an admission check (init's org check) or by the link never
+// reaches this point, so it leaves no leaf on disk.
 func finishDeviceEnrollmentLink(result *DeviceAuthResult, link func(*DeviceAuthResult) error) error {
 	if err := link(result); err != nil {
 		return err
@@ -62,7 +73,19 @@ func finishDeviceEnrollmentLink(result *DeviceAuthResult, link func(*DeviceAuthR
 	if err := clearLoginNodeUID(); err != nil {
 		return fmt.Errorf("clear stale login serving name: %w", err)
 	}
+	acceptLinkedDeviceIdentity(result)
 	return nil
+}
+
+// acceptLinkedDeviceIdentity persists the certificate bundle carried by the
+// linked grant's own token. It is additive and non-fatal, and runs once.
+func acceptLinkedDeviceIdentity(result *DeviceAuthResult) {
+	if result == nil || result.identity == nil {
+		return
+	}
+	attempt := result.identity
+	result.identity = nil
+	result.identityNodeUID = attempt.accept(result.Token)
 }
 
 // registeredNodeID holds the Headscale node ID that this process's most recent

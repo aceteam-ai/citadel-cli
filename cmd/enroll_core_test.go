@@ -654,3 +654,117 @@ func TestEnrollDeviceRetiresStaleLoginServingName(t *testing.T) {
 		})
 	}
 }
+
+// citadel login calls linkDeviceEnrollment after it saved login_node_uid for a
+// validated CSR bundle. A linked login must keep that serving name.
+func TestLoginDeviceLinkKeepsLoginServingName(t *testing.T) {
+	store := enrollmentIdentityFixture(t)
+	key, err := store.GetOrCreateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, chain := testLoginChain(t, key, 113)
+	if _, err := persistLoginIdentityBundle(store, &key.PublicKey, leaf, chain, "uid-abc"); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(nodeConfigDirFn(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte("hostname: display-name\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveLoginNodeUID("uid-abc"); err != nil {
+		t.Fatal(err)
+	}
+	oldName := workNodeName
+	workNodeName = "display-name"
+	oldLinker := enrollDeviceLinkerFn
+	enrollDeviceLinkerFn = func(string) deviceLinker { return &successfulLinker{} }
+	setRegisteredNodeID("42")
+	t.Cleanup(func() {
+		workNodeName, enrollDeviceLinkerFn = oldName, oldLinker
+		setRegisteredNodeID("")
+	})
+
+	if got := getWorkHostname(); got != "node-uid-abc" {
+		t.Fatalf("fixture login serving name = %q", got)
+	}
+	err = linkDeviceEnrollment(&DeviceAuthResult{DeviceCode: "current-grant", Token: &nexus.TokenResponse{Authkey: "fixture-authkey"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loadLoginNodeUID(); got != "uid-abc" {
+		t.Fatalf("linked login dropped its serving identity: %q", got)
+	}
+	if got := getWorkHostname(); got != "node-uid-abc" {
+		t.Fatalf("worker reconnects under %q after a linked CSR login", got)
+	}
+}
+
+// Under the opt-in, citadel enroll (runDeviceAuthFlow authorize plus the
+// production link) stores the leaf only after the grant linked.
+func TestEnrollDevicePersistsLeafOnlyAfterLink(t *testing.T) {
+	t.Setenv(deviceCertificateEnrollmentEnv, "true")
+	for _, mode := range []string{"linked", "refused-link"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newEnrollHarness(t, 1)
+			store := enrollmentIdentityFixture(t)
+			key, err := store.GetOrCreateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, chain := testLoginChain(t, key, 112)
+			deviceAuthorizationWithCSR = func(_ string, _ bool, csr string) (*DeviceAuthResult, error) {
+				assertEnrollmentCSRMatchesSigner(t, store, csr)
+				return &DeviceAuthResult{DeviceCode: "current-grant", Token: &nexus.TokenResponse{
+					Authkey: enrollTestAuthkey, DeviceAPIToken: enrollTestAPIToken, OrgID: "org-test",
+					NodeUID: "uid-abc", LeafPem: leaf, ChainPem: chain,
+				}}, nil
+			}
+			nodeDir := nodeConfigDirFn()
+
+			var linker deviceLinker = &successfulLinker{}
+			if mode == "refused-link" {
+				linker = &scriptedDeviceLinker{linkErrors: []error{&nexus.DeviceLinkRefusedError{StatusCode: http.StatusGone}}, version: "1.520.0"}
+			}
+			oldURL, oldLinker := authServiceURL, enrollDeviceLinkerFn
+			authServiceURL = h.mock.URL()
+			enrollDeviceLinkerFn = func(string) deviceLinker { return linker }
+			setRegisteredNodeID("42")
+			t.Cleanup(func() {
+				authServiceURL, enrollDeviceLinkerFn = oldURL, oldLinker
+				setRegisteredNodeID("")
+			})
+
+			h.configDir = nodeDir
+			h.opts.ConfigDir = nodeDir
+			prod, err := defaultEnrollDeps(h.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.deps.link = prod.link
+			h.deps.authorize = func(context.Context) (*DeviceAuthResult, error) {
+				result, err := runDeviceAuthFlow(h.mock.URL(), false)
+				if store.HasLeaf() {
+					t.Fatal("authorization stored the certificate before the link")
+				}
+				return result, err
+			}
+
+			_, err = h.run(context.Background())
+			if mode == "refused-link" {
+				if enrollKind(t, err) != enrollLinkFailed {
+					t.Fatalf("refused link: %v", err)
+				}
+				if store.HasLeaf() {
+					t.Fatal("refused link left a certificate on disk")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("enroll: %v", err)
+			}
+			if !store.HasLeaf() {
+				t.Fatal("linked enrollment did not store its certificate")
+			}
+		})
+	}
+}

@@ -234,7 +234,8 @@ func defaultEnrollDeps(opts enrollOptions) (enrollDeps, error) {
 	}, nil
 }
 
-// enrollDeviceLinkerFn builds the device-auth client the production link uses.
+// enrollDeviceLinkerFn builds the device-auth client the production links
+// (enroll, init, login and Control Center) use.
 var enrollDeviceLinkerFn = func(authURL string) deviceLinker { return nexus.NewDeviceAuthClient(authURL) }
 
 // defaultDeviceFlowInterval is RFC 8628's default when the server sends none.

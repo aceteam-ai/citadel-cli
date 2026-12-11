@@ -12,8 +12,11 @@ not a new authorization or credential. With the opt-in, those paths request a
 fabric CA leaf for the existing convergent signing key. They generate one CSR per
 authorization attempt and retain its exact public key while polling.
 
-`runDeviceAuthFlow` supplies the shared init/enroll path. Login retains its
-existing CSR-aware flow. Control Center binds polling and acceptance callbacks to
+`runDeviceAuthFlow` supplies the shared init/enroll path. It carries the CSR
+attempt on the result and stores nothing; the leaf is persisted only after the
+grant passed init's organization check and its device link succeeded, so a
+refused grant or link leaves no leaf on disk. Login retains its existing
+CSR-aware flow, and its device link does not clear the serving name it saved. Control Center binds polling and acceptance callbacks to
 the captured grant, retaining the existing cancellation, expiry and current-token
 admission checks. A poll never persists the certificate; only an admitted token
 can reach its identity persistence callback. Poll cleanup does not discard the

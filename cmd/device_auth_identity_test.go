@@ -115,8 +115,14 @@ func TestSharedEnrollmentValidatesAdditiveIdentityAndPreservesCredentials(t *tes
 			if result.Token == token {
 				t.Fatal("accepted enrollment aliases producer token")
 			}
+			if store.HasLeaf() || result.identityNodeUID != "" {
+				t.Fatal("authorization persisted a certificate before admission and link")
+			}
+			if err := finishDeviceEnrollmentLink(result, func(*DeviceAuthResult) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
 			if name == "issued" {
-				if !store.HasLeaf() || deviceEnrollmentHostname(result, "display-name") != "display-name" || loadLoginNodeUID() != "" {
+				if !store.HasLeaf() || result.identityNodeUID != "uid-abc" || deviceEnrollmentHostname(result, "display-name") != "display-name" || loadLoginNodeUID() != "" {
 					t.Fatal("validated identity was not persisted and selected")
 				}
 			} else if store.HasLeaf() || deviceEnrollmentHostname(result, "display-name") != "display-name" || result.identityNodeUID != "" {
@@ -240,8 +246,11 @@ func TestSharedEnrollmentKeepsKnownGoodLeafOnBadBundle(t *testing.T) {
 		return &DeviceAuthResult{Token: &nexus.TokenResponse{Authkey: "fixture-authkey", LeafPem: badLeaf, ChainPem: badChain, NodeUID: "uid-abc"}}, nil
 	}
 	result, err := runDeviceAuthFlow("https://fixture.invalid", false)
-	if err != nil || result == nil || result.Token.Authkey != "fixture-authkey" || result.identityNodeUID != "" {
-		t.Fatal("bad additive bundle broke authorization or selected a serving identity")
+	if err != nil || result == nil || result.Token.Authkey != "fixture-authkey" {
+		t.Fatal("bad additive bundle broke authorization")
+	}
+	if err := finishDeviceEnrollmentLink(result, func(*DeviceAuthResult) error { return nil }); err != nil || result.identityNodeUID != "" {
+		t.Fatal("bad additive bundle selected a serving identity", err)
 	}
 	after, err := os.ReadFile(store.LeafPath())
 	if err != nil || !bytes.Equal(before, after) {
@@ -413,7 +422,10 @@ func TestSharedEnrollmentCertificateDoesNotSetWorkerServingName(t *testing.T) {
 		return &DeviceAuthResult{Token: &nexus.TokenResponse{Authkey: "fixture-authkey", NodeUID: "uid-abc", LeafPem: leaf, ChainPem: chain}}, nil
 	}
 	result, err := runDeviceAuthFlow("https://fixture.invalid", false)
-	if err != nil || result == nil || result.identityNodeUID != "uid-abc" || !store.HasLeaf() {
+	if err != nil || result == nil || store.HasLeaf() {
+		t.Fatal("opted-in enrollment stored its certificate before the link", err)
+	}
+	if err := finishDeviceEnrollmentLink(result, func(*DeviceAuthResult) error { return nil }); err != nil || result.identityNodeUID != "uid-abc" || !store.HasLeaf() {
 		t.Fatal("opted-in enrollment lost its validated certificate", err)
 	}
 	if loadLoginNodeUID() != "" || getWorkHostname() != "friendly" {
@@ -496,6 +508,70 @@ func TestDeviceEnrollmentRetiresStaleLoginServingName(t *testing.T) {
 			}
 			if bytes.Contains(data, []byte("login_node_uid")) || !bytes.Contains(data, []byte("device_api_token: preserved")) {
 				t.Fatal("device transition did not reconcile the login UID without altering credentials")
+			}
+		})
+	}
+}
+
+// Under the opt-in, init and enroll persist the leaf only after the grant
+// passed admission (init's org check) and linked. A grant that never links,
+// or whose link is refused, leaves no leaf on disk. The post-provisioning path
+// rebuilds the link's result, so it must carry the CSR attempt through.
+func TestDeviceEnrollmentPersistsLeafOnlyAfterLink(t *testing.T) {
+	t.Setenv(deviceCertificateEnrollmentEnv, "true")
+	for _, mode := range []string{"admission-refused", "refused-link", "linked", "post-provision-refused", "post-provision-linked"} {
+		t.Run(mode, func(t *testing.T) {
+			store := enrollmentIdentityFixture(t)
+			key, err := store.GetOrCreateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, chain := testLoginChain(t, key, 111)
+			deviceAuthorizationWithCSR = func(_ string, _ bool, csr string) (*DeviceAuthResult, error) {
+				assertEnrollmentCSRMatchesSigner(t, store, csr)
+				return &DeviceAuthResult{DeviceCode: "current-grant", Token: &nexus.TokenResponse{Authkey: "fixture-authkey", OrgID: "other-org", NodeUID: "uid-abc", LeafPem: leaf, ChainPem: chain}}, nil
+			}
+			result, err := runDeviceAuthFlow("https://fixture.invalid", false)
+			if err != nil || result == nil {
+				t.Fatal(err)
+			}
+			if store.HasLeaf() {
+				t.Fatal("authorization stored the certificate before admission")
+			}
+			if mode == "admission-refused" {
+				// init exits on a failed org check before connecting or linking.
+				if checkInitOrg("expected-org", result.Token.OrgID) == nil {
+					t.Fatal("fixture org check did not refuse")
+				}
+				if store.HasLeaf() {
+					t.Fatal("refused grant left a certificate on disk")
+				}
+				return
+			}
+			refusal := errors.New("fixture link refused")
+			link := func(current *DeviceAuthResult) error {
+				if current == nil || current.DeviceCode != "current-grant" || current.Token.Authkey != "fixture-authkey" {
+					t.Fatal("link lost the current grant")
+				}
+				if strings.HasSuffix(mode, "refused") || mode == "refused-link" {
+					return refusal
+				}
+				return nil
+			}
+			finish := func(current *DeviceAuthResult) error { return finishDeviceEnrollmentLink(current, link) }
+			if strings.HasPrefix(mode, "post-provision") {
+				err = connectDeviceEnrollmentAsWith(result, "friendly", func(string, string, string) error { return nil }, finish, func() error { return nil })
+			} else {
+				err = finish(result)
+			}
+			if mode == "linked" || mode == "post-provision-linked" {
+				if err != nil || !store.HasLeaf() {
+					t.Fatal("linked grant did not persist its certificate", err)
+				}
+				return
+			}
+			if !errors.Is(err, refusal) || store.HasLeaf() {
+				t.Fatal("refused link left a certificate on disk", err)
 			}
 		})
 	}

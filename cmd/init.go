@@ -323,7 +323,7 @@ and system user configuration (requires sudo).`,
 				fmt.Fprintf(os.Stderr, "❌ Failed to connect to network: %v\n", err)
 				os.Exit(1)
 			}
-			if err := linkDeviceEnrollment(deviceAuthResult); err != nil {
+			if err := completeDeviceEnrollment(deviceAuthResult); err != nil {
 				_ = network.Disconnect()
 				fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
 				os.Exit(1)
@@ -412,7 +412,7 @@ and system user configuration (requires sudo).`,
 					// (e.g. --relogin reconnected from preserved state). Register
 					// with the grant's key, keeping the machine key, and link that
 					// registration; a saved bearer is not a completed link.
-					if err := registerAndLinkGrantWith(deviceAuthResult, nodeName, grantEnrollmentPrecheck, enrollmentNodeID, network.Disconnect, connectToNetworkForceLogin, linkDeviceEnrollment); err != nil {
+					if err := registerAndLinkGrantWith(deviceAuthResult, nodeName, grantEnrollmentPrecheck, enrollmentNodeID, network.Disconnect, connectToNetworkForceLogin, completeDeviceEnrollment); err != nil {
 						fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
 						os.Exit(1)
 					}
@@ -667,7 +667,7 @@ and system user configuration (requires sudo).`,
 			if choice == nexus.NetChoiceDevice {
 				reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, deviceEnrollmentHostname(deviceAuthResult, nodeName))
 				fmt.Println("--- 🌐 Joining network ---")
-				if err := connectDeviceEnrollmentAsWith(deviceAuthResult, nodeName, connectToNetworkAs, linkDeviceEnrollment, network.Disconnect); err != nil {
+				if err := connectDeviceEnrollmentAsWith(deviceAuthResult, nodeName, connectToNetworkAs, completeDeviceEnrollment, network.Disconnect); err != nil {
 					fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
 					os.Exit(1)
 				}

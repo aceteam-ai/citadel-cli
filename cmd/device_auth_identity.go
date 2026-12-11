@@ -39,7 +39,8 @@ func prepareDeviceAuthIdentity() *deviceAuthIdentityAttempt {
 	return attempt
 }
 
-// Only an accepted token may reach this method. Identity enrollment is additive:
+// Only an admitted, linked token may reach this method (see
+// finishDeviceEnrollmentLink; Control Center calls it on its admitted Connect). Identity enrollment is additive:
 // invalid, partial or unavailable bundles never fail the device authorization.
 // No filesystem error or key path is included in its diagnostics.
 func (attempt *deviceAuthIdentityAttempt) accept(token *nexus.TokenResponse) string {
@@ -74,7 +75,13 @@ func connectDeviceEnrollmentAsWith(result *DeviceAuthResult, displayName string,
 	}
 	return ccConnectDeviceEnrollmentWith(current.Token, current.DeviceCode, func() error {
 		return connect(displayName, deviceEnrollmentHostname(&current, displayName), current.Token.Authkey)
-	}, link, disconnect)
+	}, func(linked *DeviceAuthResult) error {
+		// Carry this grant's CSR attempt to the post-link step.
+		if linked != nil {
+			linked.identity = current.identity
+		}
+		return link(linked)
+	}, disconnect)
 }
 
 var deviceAuthorizationWithCSR = runDeviceAuthFlowWithCSR
