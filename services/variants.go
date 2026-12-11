@@ -103,6 +103,13 @@ var EngineVariants = EngineVariantTable{
 		TargetLinuxCPU:    {ComposeFile: ExtractionCompose},
 		TargetDarwinCPU:   {ComposeFile: ExtractionCompose},
 	},
+	// sanoTTS is a CPU-only engine: its compose carries no NVIDIA reservation
+	// and defaults CIS_DEVICE=cpu, so it runs on every target.
+	"sanotts": {
+		TargetLinuxNVIDIA: {ComposeFile: SanottsCompose},
+		TargetLinuxCPU:    {ComposeFile: SanottsCompose},
+		TargetDarwinCPU:   {ComposeFile: SanottsCompose},
+	},
 	// CUDA-only engines: explicit unsupported entries replace the old
 	// linuxOnlyServices membership.
 	"vllm": {

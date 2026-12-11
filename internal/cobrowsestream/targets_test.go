@@ -83,6 +83,54 @@ func readTargets(t *testing.T, conn *websocket.Conn, wantActive string) TargetsM
 	return TargetsMessage{}
 }
 
+func readCaptureUnavailable(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(deadline)
+		mt, data, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("capture status read: %v", err)
+		}
+		if mt == websocket.BinaryMessage {
+			t.Fatal("unverified image reached the viewer")
+		}
+		var state struct {
+			Type      string `json:"type"`
+			Available bool   `json:"available"`
+		}
+		if json.Unmarshal(data, &state) == nil && state.Type == "capture_state" && !state.Available {
+			return
+		}
+	}
+	t.Fatal("viewer did not report capture unavailable")
+}
+
+func TestStreamShowsUnavailableAndBacksOffPersistentMaskFailure(t *testing.T) {
+	a := newFakeChrome()
+	a.totalFrames = 50
+	a.failFrameScanAlways = true
+	defer a.close()
+	sess := &fakeTargetSession{fakeSession: &fakeSession{port: 9222, attachable: true},
+		pages: map[string]*fakeChrome{"a": a}}
+	sess.set("a", "a")
+	ts := newHarness(t, sess, a)
+	conn, _, err := dialViewer(t, ts, "cb-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	readTargets(t, conn, "a")
+	readCaptureUnavailable(t, conn)
+	time.Sleep(250 * time.Millisecond)
+	a.mu.Lock()
+	domCalls, acks := a.domCalls, a.acks
+	a.mu.Unlock()
+	if acks < 10 || domCalls >= acks/2 {
+		t.Fatalf("capture retries did not back off: %d DOM reads for %d frames", domCalls, acks)
+	}
+}
+
 func waitConns(t *testing.T, f *fakeChrome, want int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -146,6 +194,59 @@ func TestStreamFollowsPopupAndReturnsToOpener(t *testing.T) {
 	sess.set("a", "a")
 	readTargets(t, conn, "a")
 	waitConns(t, a, 2)
+}
+
+func TestStreamRetriesInitialMaskSetupFailure(t *testing.T) {
+	a := newFakeChrome()
+	a.failMaskSetupOnce = true
+	defer a.close()
+	sess := &fakeTargetSession{fakeSession: &fakeSession{port: 9222, attachable: true},
+		pages: map[string]*fakeChrome{"a": a}}
+	sess.set("a", "a")
+	ts := newHarness(t, sess, a)
+	conn, _, err := dialViewer(t, ts, "cb-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	readTargets(t, conn, "a")
+	waitConns(t, a, 2)
+	waitScreencastStarted(t, a)
+	a.mu.Lock()
+	domCalls := a.domCalls
+	a.mu.Unlock()
+	if domCalls < 2 {
+		t.Fatalf("mask setup was not retried: %d DOM reads", domCalls)
+	}
+}
+
+func TestStreamRetriesTargetSwitchMaskSetupFailure(t *testing.T) {
+	a, b := newFakeChrome(), newFakeChrome()
+	b.failMaskSetupOnce = true
+	defer a.close()
+	defer b.close()
+	sess := &fakeTargetSession{fakeSession: &fakeSession{port: 9222, attachable: true},
+		pages: map[string]*fakeChrome{"a": a, "b": b}}
+	sess.set("a", "a")
+	ts := newHarness(t, sess, a)
+	conn, _, err := dialViewer(t, ts, "cb-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	readTargets(t, conn, "a")
+	waitScreencastStarted(t, a)
+
+	sess.set("b", "a", "b")
+	readTargets(t, conn, "b")
+	waitConns(t, b, 2)
+	waitScreencastStarted(t, b)
+	b.mu.Lock()
+	domCalls := b.domCalls
+	b.mu.Unlock()
+	if domCalls < 2 {
+		t.Fatalf("new target mask setup was not retried: %d DOM reads", domCalls)
+	}
 }
 
 func TestViewerTargetSwitchNeedsControl(t *testing.T) {
