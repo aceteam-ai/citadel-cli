@@ -10,13 +10,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// noopSealer satisfies Sealer for tests that fail before unsealing.
-type noopSealer struct{}
-
-func (noopSealer) Seal(string, []byte) ([]byte, error)   { return nil, nil }
-func (noopSealer) Unseal(string, []byte) ([]byte, error) { return nil, nil }
-func (noopSealer) Lock()                                 {}
-
 // TestMaterializeFIFOWithoutBlocking is the regression for a FIFO swapped in for
 // the sealed blob: Materialize must refuse it promptly instead of blocking in
 // open(2) while it still holds the profile lock.

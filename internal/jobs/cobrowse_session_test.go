@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -194,6 +195,98 @@ func TestCobrowseSession_ClickRequiresSessionID(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error when click has no session_id")
+	}
+}
+
+func TestCobrowseSession_InspectTargetRequiresAResolvedAddress(t *testing.T) {
+	for _, payload := range []map[string]string{
+		{"action": CobrowseSessionActionInspectTarget, "selector": "#go"},
+		{"action": CobrowseSessionActionInspectTarget, "session_id": "missing"},
+		{"action": CobrowseSessionActionInspectTarget, "session_id": "missing", "selector": "#go", "x": "1", "y": "2"},
+	} {
+		if _, err := runSession(t, payload); err == nil || strings.Contains(err.Error(), "no such browser session") {
+			t.Fatalf("payload %v was not refused before browser lookup: %v", payload, err)
+		}
+	}
+	_, err := runSession(t, map[string]string{
+		"action": CobrowseSessionActionInspectTarget, "session_id": "missing", "selector": "#go",
+	})
+	wantUnknownSessionErr(t, err)
+}
+
+func TestCobrowseSession_GuardedClickMissingTokenFailsClosed(t *testing.T) {
+	for _, token := range []string{"", "not-a-token"} {
+		_, err := runSession(t, map[string]string{
+			"action": CobrowseSessionActionClick, "session_id": "missing", "selector": "#go",
+			"expected_target_token": token,
+		})
+		if !errors.Is(err, platform.ErrTargetChanged) {
+			t.Fatalf("token %q: got %v, want target refusal", token, err)
+		}
+	}
+}
+
+func TestTargetProbeResultExplicitSafeAssertions(t *testing.T) {
+	token := strings.Repeat("a", 64)
+	base := platform.TargetInfo{Resolved: true, GuardToken: token, PageURL: "https://alice.github.io/start"}
+	link := base
+	link.Tag, link.Name, link.Href = "a", "Next", "https://alice.github.io/next"
+	link.Actionable, link.PlainLink, link.GuardPoint = true, true, true
+	for _, tc := range []struct {
+		name string
+		info platform.TargetInfo
+		want bool
+	}{
+		{"plain link", link, true},
+		{"text entry", func() platform.TargetInfo { v := base; v.Tag = "input"; v.Entry = true; v.NativeEntry = true; return v }(), false},
+		{"native disclosure", func() platform.TargetInfo { v := base; v.Tag = "summary"; v.NativeToggle = true; return v }(), false},
+		{"role marker", func() platform.TargetInfo { v := base; v.Tag = "button"; v.Role = "tab"; return v }(), false},
+		{"script link", func() platform.TargetInfo { v := link; v.LinkScript = true; return v }(), false},
+		{"shadow link", func() platform.TargetInfo { v := link; v.ShadowUnsafe = true; return v }(), false},
+		{"nested link", func() platform.TargetInfo { v := link; v.PlainLink = false; return v }(), false},
+		{"missing hit point", func() platform.TargetInfo { v := link; v.GuardPoint = false; return v }(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := targetProbeResult(tc.info, "click")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got["guard_token"] != token {
+				t.Fatalf("missing guard token: %v", got)
+			}
+			for _, key := range []string{"top_level_get", "in_form", "actionable"} {
+				value, exists := got[key]
+				if tc.want {
+					if key == "top_level_get" && value != true {
+						t.Fatalf("missing safe GET assertion: %v", got)
+					}
+					if key == "in_form" && value != false {
+						t.Fatalf("missing form assertion: %v", got)
+					}
+				} else if exists && value == false {
+					t.Fatalf("%s asserted false for an unsafe target: %v", key, got)
+				} else if exists && key == "top_level_get" {
+					t.Fatalf("unsafe GET assertion: %v", got)
+				}
+			}
+		})
+	}
+	unknown, err := targetProbeResult(platform.TargetInfo{PageURL: base.PageURL}, "click")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(unknown, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"guard_token", "actionable", "in_form", "top_level_get"} {
+		if _, exists := got[key]; exists {
+			t.Fatalf("unknown target asserted %s: %v", key, got)
+		}
 	}
 }
 

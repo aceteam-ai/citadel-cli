@@ -27,12 +27,29 @@ import (
 // brewBinaryName is the citadel binary basename Homebrew installs.
 const brewBinaryName = "citadel"
 
+// HomebrewUpdateCommand is the full command a Homebrew-managed node must run.
+// `brew upgrade` alone does not refresh a third-party tap, so it can install an
+// older formula than the tap already has and leave status still reporting an
+// update. `brew update` refreshes the tap first.
+const HomebrewUpdateCommand = "brew update && brew upgrade citadel"
+
+// ManualUpdateCommandFor returns the command to tell an operator to run for a
+// manual update. Callers pass CurrentBinaryIsHomebrewManaged so the same text
+// is shown by the startup banner, `citadel update check|status install` paths,
+// and the worker's deferred-update message.
+func ManualUpdateCommandFor(homebrewManaged bool) string {
+	if homebrewManaged {
+		return HomebrewUpdateCommand
+	}
+	return "citadel update install"
+}
+
 // ErrHomebrewManaged is returned by ApplyUpdate / Rollback when the running
 // binary is Homebrew-managed on macOS: an in-place swap would corrupt
-// Homebrew's Cellar receipt, so the update must go through `brew upgrade`
-// instead. It is a sentinel so callers can branch on it (errors.Is) to render
-// brew-specific guidance rather than a generic failure.
-var ErrHomebrewManaged = errors.New("citadel is Homebrew-managed; update it with `brew upgrade citadel` instead of an in-place binary swap")
+// Homebrew's Cellar receipt, so the update must go through brew instead. It is
+// a sentinel so callers can branch on it (errors.Is) to render brew-specific
+// guidance rather than a generic failure.
+var ErrHomebrewManaged = errors.New("citadel is Homebrew-managed; update it with `" + HomebrewUpdateCommand + "` instead of an in-place binary swap")
 
 // HomebrewPrefixForArch returns the default Homebrew prefix for a GOARCH:
 // Apple Silicon (arm64) uses /opt/homebrew, Intel (amd64) uses /usr/local.

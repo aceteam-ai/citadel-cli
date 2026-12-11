@@ -9,6 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
 	"github.com/aceteam-ai/citadel-cli/internal/tui"
 )
 
@@ -17,8 +18,10 @@ type StatusData struct {
 	Role           string    `json:"role,omitempty"` // Active non-default role; omitted when unobserved or full.
 	ConfiguredRole string    `json:"configured_role,omitempty"`
 	NodeName       string    `json:"nodeName"`
+	NodeID         string    `json:"nodeID,omitempty"`
 	NodeIP         string    `json:"nodeIP"`
 	OrgID          string    `json:"orgID,omitempty"`
+	OrgName        string    `json:"orgName,omitempty"`
 	Tags           []string  `json:"tags,omitempty"`
 	Connected      bool      `json:"connected"`
 	Version        string    `json:"version"`
@@ -76,6 +79,10 @@ type StatusData struct {
 	BackendLastAttemptAt       time.Time `json:"backendLastAttemptAt,omitempty"`
 	BackendConsecutiveFailures int       `json:"backendConsecutiveFailures,omitempty"`
 	BackendLastError           string    `json:"backendLastError,omitempty"`
+	// BackendFailureSince is when the current run of consecutive durable-write
+	// failures began (heartbeat.Marker.FailureSince). The refusal headline
+	// measures its one-hour rule from it, not from BackendLastSuccessAt.
+	BackendFailureSince time.Time `json:"backendFailureSince,omitempty"`
 
 	// Mesh control session, read from the worker's marker (citadel-cli#1497).
 	// A status process's own backend can look ONLINE while the worker's
@@ -122,6 +129,33 @@ type RefreshMsg struct{}
 type DataMsg struct {
 	Data StatusData
 	Err  error
+}
+
+// backendRefusalFor reconstructs the same marker view gatherStatusData reads,
+// so the TUI shows the persistent-refusal headline from the fields it already
+// carries (no extra probe or backend round-trip per render).
+func backendRefusalFor(data StatusData) (heartbeat.BackendRefusal, bool) {
+	m := &heartbeat.Marker{
+		LastSuccessAt:       data.BackendLastSuccessAt,
+		LastAttemptAt:       data.BackendLastAttemptAt,
+		FailureSince:        data.BackendFailureSince,
+		ConsecutiveFailures: data.BackendConsecutiveFailures,
+		LastError:           data.BackendLastError,
+	}
+	return heartbeat.DetectBackendRefusal(m, time.Now())
+}
+
+// orgDisplay joins the owner org's name and id without inventing a pairing
+// from two different sources.
+func orgDisplay(name, id string) string {
+	switch {
+	case name != "" && id != "":
+		return fmt.Sprintf("%s (%s)", name, id)
+	case name != "":
+		return name
+	default:
+		return id
+	}
 }
 
 // NewStatusModel creates a new status dashboard model
@@ -243,9 +277,20 @@ func (m StatusModel) View() string {
 	sb.WriteString(lipgloss.NewStyle().Foreground(tui.ColorBorder).Render("┐"))
 	sb.WriteString("\n")
 
+	if refusal, ok := backendRefusalFor(m.data); ok {
+		banner := lipgloss.NewStyle().Bold(true).Foreground(tui.ColorError).Render("⚠ " + refusal.Headline())
+		sb.WriteString(m.boxLine(banner, boxWidth))
+		sb.WriteString(m.boxLine(tui.WarningStyle.Render(refusal.Causes()), boxWidth))
+		sb.WriteString(m.boxLine(tui.WarningStyle.Render(refusal.Remedy()), boxWidth))
+		sb.WriteString(m.divider(boxWidth))
+	}
+
 	// Node info row
 	nodeInfo := m.formatNodeLine(boxWidth - 4)
 	sb.WriteString(m.boxLine(nodeInfo, boxWidth))
+	if m.data.NodeID != "" {
+		sb.WriteString(m.boxLine(tui.LabelStyle.Render("Node ID: ")+m.data.NodeID, boxWidth))
+	}
 	if m.data.Server != "" {
 		sb.WriteString(m.boxLine(tui.LabelStyle.Render("Server: ")+m.data.Server, boxWidth))
 	}
@@ -356,7 +401,7 @@ func (m StatusModel) formatNodeLine(width int) string {
 }
 
 func (m StatusModel) formatStatusLine(width int) string {
-	org := m.data.OrgID
+	org := orgDisplay(m.data.OrgName, m.data.OrgID)
 	if org == "" {
 		org = "-"
 	}
