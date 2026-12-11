@@ -30,7 +30,9 @@ import (
 )
 
 // Version is folded into the index content hash of an extracted document, so a
-// change to extraction behaviour re-indexes files instead of leaving stale text.
+// change to extraction behaviour re-indexes files instead of leaving stale text,
+// and it ties a remembered outcome to the extractor that produced it. Bump it
+// whenever extraction logic or limits change.
 const Version = "1"
 
 // Kind names a supported document format.
@@ -75,6 +77,11 @@ var ErrMalformed = errors.New("malformed document")
 // its memory ceiling or overflowed its output cap.
 var ErrExtractorFailed = errors.New("document extractor failed or exceeded its limits")
 
+// ErrMemoryCeiling reports an extraction child that hit its own memory ceiling.
+// It is an ErrExtractorFailed and, unlike the other extractor failures, a
+// property of the file.
+var ErrMemoryCeiling = fmt.Errorf("%w: memory ceiling exceeded", ErrExtractorFailed)
+
 // ErrTimeout reports an extraction that hit Limits.Timeout.
 var ErrTimeout = errors.New("document extraction timed out")
 
@@ -82,6 +89,24 @@ var ErrTimeout = errors.New("document extraction timed out")
 // example the extractor binary could not be started). It says nothing about the
 // document, so callers must not remember it as a property of the file.
 var ErrUnavailable = errors.New("document extractor unavailable")
+
+// Remember reports whether err is a deterministic property of the file, so a
+// caller may remember it against the file's content hash and skip the file until
+// its bytes (or the extractor version) change. Only a child that ran to
+// completion and rejected the file, a document with no text, and the child's
+// own memory-ceiling exit qualify. Everything that can come from the machine
+// instead (a timeout, a signal death such as the kernel OOM killer, an unknown
+// exit code, a child that could not start or ran a different binary, an output
+// overflow, or the caller's cancellation) is transient and never remembered.
+func Remember(err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, ErrNoText), errors.Is(err, ErrMalformed), errors.Is(err, ErrMemoryCeiling):
+		return true
+	}
+	return false
+}
 
 // Limits bounds one extraction. A zero field takes its default.
 type Limits struct {

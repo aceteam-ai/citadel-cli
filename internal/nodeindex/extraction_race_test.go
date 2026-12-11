@@ -53,17 +53,17 @@ func TestDocumentOutcomeIsKeyedByContentHash(t *testing.T) {
 	if err := s.SetDocumentOutcomeContext(ctx, "/ws/a.pdf", "h1", OutcomeFailed); err != nil {
 		t.Fatal(err)
 	}
-	if o, same, err := s.DocumentOutcomeContext(ctx, "/ws/a.pdf", "h1"); err != nil || !same || o != OutcomeFailed {
+	if o, same, err := s.DocumentOutcomeContext(ctx, "/ws/a.pdf", "h1", 0); err != nil || !same || o != OutcomeFailed {
 		t.Fatalf("same hash: %q %v %v", o, same, err)
 	}
-	if _, same, _ := s.DocumentOutcomeContext(ctx, "/ws/a.pdf", "h2"); same {
+	if _, same, _ := s.DocumentOutcomeContext(ctx, "/ws/a.pdf", "h2", 0); same {
 		t.Fatal("a changed file must not match a remembered outcome")
 	}
 	// A successful index clears it.
 	if err := s.UpsertFileExtractedContext(ctx, "/ws/a.pdf", "h2", 1, 1, "m", 1, "pdf_text_layer", []Chunk{{Index: 0, Text: "t", Embedding: []float32{1}}}); err != nil {
 		t.Fatal(err)
 	}
-	if o, same, _ := s.DocumentOutcomeContext(ctx, "/ws/a.pdf", "h2"); same || o != "" {
+	if o, same, _ := s.DocumentOutcomeContext(ctx, "/ws/a.pdf", "h2", 0); same || o != "" {
 		t.Fatalf("outcome survived a successful index: %q %v", o, same)
 	}
 	// Pruning.
@@ -71,7 +71,7 @@ func TestDocumentOutcomeIsKeyedByContentHash(t *testing.T) {
 	if err := s.PruneDocumentOutcomesContext(ctx, func(p string) bool { return p != "/ws/gone.pdf" }); err != nil {
 		t.Fatal(err)
 	}
-	if _, same, _ := s.DocumentOutcomeContext(ctx, "/ws/gone.pdf", "h"); same {
+	if _, same, _ := s.DocumentOutcomeContext(ctx, "/ws/gone.pdf", "h", 0); same {
 		t.Fatal("pruned outcome still present")
 	}
 }

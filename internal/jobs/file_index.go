@@ -384,7 +384,7 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 			hashChecked = true
 			// A file that already failed or held no text, unchanged since, is
 			// not parsed again on every run.
-			if oc, same, oerr := store.DocumentOutcomeContext(ctx.Context(), p, hash); oerr != nil {
+			if oc, same, oerr := store.DocumentOutcomeContext(ctx.Context(), p, hash, failedOutcomeTTL); oerr != nil {
 				return fmt.Errorf("read document outcome for %s: %w", p, oerr)
 			} else if same {
 				switch oc {
@@ -424,10 +424,10 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 			default:
 				failed++
 				ctx.Log("error", "     - [Job %s] Failed to extract text from %s (%v); continuing", job.ID, current, xerr)
-				// A property of the file (malformed, or too costly to parse within
-				// its bounds) is remembered until its bytes change. An unavailable
-				// extractor says nothing about the file and is not.
-				if errors.Is(xerr, doctext.ErrMalformed) || errors.Is(xerr, doctext.ErrExtractorFailed) || errors.Is(xerr, doctext.ErrTimeout) {
+				// Only a deterministic property of the file is remembered (see
+				// doctext.Remember); a timeout, a signal death or a child that
+				// could not run says nothing about the file.
+				if doctext.Remember(xerr) {
 					rememberDocumentOutcome(ctx, store, job.ID, p, hash, nodeindex.OutcomeFailed)
 				}
 				return finishDisposition(current)
@@ -814,6 +814,10 @@ func hashTruncatedIndexFile(content []byte, size int64, modTime time.Time) strin
 	h.Write(content)
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// failedOutcomeTTL bounds how long a remembered "failed" outcome suppresses a
+// retry of an unchanged file, in case the cause was outside the file's bytes.
+const failedOutcomeTTL = 7 * 24 * time.Hour
 
 // rememberDocumentOutcome records a per-file extraction outcome. It is
 // best-effort: failing to remember only costs a re-parse on the next run.

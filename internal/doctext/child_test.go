@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +19,24 @@ import (
 // fakeChild is the body of a substitute extraction child. Each mode simulates
 // one way a real child can misbehave.
 func fakeChild(mode string) int {
+	if n, ok := strings.CutPrefix(mode, "exit:"); ok {
+		code, _ := strconv.Atoi(n)
+		if code == exitMalformed {
+			os.Stderr.WriteString("PDF: simulated parse error")
+		}
+		return code
+	}
+	if code, ok := platformFakeChild(mode); ok {
+		return code
+	}
 	switch mode {
+	case "nohook":
+		// A binary started as a child that never calls RunChildIfRequested:
+		// init's watchdog must end it. The suite must not run.
+		time.Sleep(time.Hour)
+	case "deadline":
+		armChildDeadline(50 * time.Millisecond)
+		time.Sleep(time.Hour)
 	case "ok":
 		os.Stdout.WriteString("0hello from the child")
 		return 0

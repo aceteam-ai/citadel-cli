@@ -224,17 +224,27 @@ func (s *Store) SetDocumentOutcomeContext(ctx context.Context, path, contentHash
 }
 
 // DocumentOutcomeContext returns the remembered outcome for path when it was
-// recorded for exactly contentHash.
-func (s *Store) DocumentOutcomeContext(ctx context.Context, path, contentHash string) (outcome string, ok bool, err error) {
-	var h string
-	err = s.db.QueryRowContext(ctx, `SELECT content_hash, outcome FROM document_outcomes WHERE path = ?`, path).Scan(&h, &outcome)
+// recorded for exactly contentHash. A "failed" outcome older than failedMaxAge
+// (when positive) no longer counts, so a file that failed for a reason outside
+// its bytes is retried eventually.
+func (s *Store) DocumentOutcomeContext(ctx context.Context, path, contentHash string, failedMaxAge time.Duration) (outcome string, ok bool, err error) {
+	var h, at string
+	err = s.db.QueryRowContext(ctx, `SELECT content_hash, outcome, recorded_at FROM document_outcomes WHERE path = ?`, path).Scan(&h, &outcome, &at)
 	if err == sql.ErrNoRows {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("query document outcome: %w", err)
 	}
-	return outcome, h == contentHash, nil
+	if h != contentHash {
+		return outcome, false, nil
+	}
+	if outcome == OutcomeFailed && failedMaxAge > 0 {
+		if t, perr := time.Parse(time.RFC3339, at); perr != nil || time.Since(t) > failedMaxAge {
+			return outcome, false, nil
+		}
+	}
+	return outcome, true, nil
 }
 
 // PruneDocumentOutcomesContext deletes remembered outcomes for which keep

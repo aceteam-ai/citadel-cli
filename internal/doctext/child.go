@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,7 +24,39 @@ const (
 	exitMalformed = 11
 	exitMemory    = 12
 	exitUsage     = 13
+	exitTimeout   = 14 // the child's own deadline fired
+	exitNoHook    = 15 // started as a child but the binary never called RunChildIfRequested
 )
+
+// childEnvMarker is set in the child's environment (and nowhere else), so a
+// process started with the child arguments but without it is not mistaken for
+// one.
+const childEnvMarker = "CITADEL_DOCTEXT_CHILD"
+
+// childGrace is how long past the parent's deadline the child waits before
+// exiting on its own.
+const childGrace = 2 * time.Second
+
+var childServed atomic.Bool
+
+func isChildInvocation() bool {
+	return len(os.Args) == 7 && os.Args[1] == ChildArg && os.Getenv(childEnvMarker) == "1"
+}
+
+// init makes a binary that was started as an extraction child but never calls
+// RunChildIfRequested (a test package without the TestMain hook) fail with a
+// clear message instead of running its own suite or command as the "child".
+func init() {
+	if !isChildInvocation() {
+		return
+	}
+	time.AfterFunc(5*time.Second, func() {
+		if !childServed.Load() {
+			fmt.Fprintln(os.Stderr, "doctext: started as an extraction child but RunChildIfRequested was never called; call it first in main or TestMain")
+			os.Exit(exitNoHook)
+		}
+	})
+}
 
 // ChildMemoryCeiling is the heap size at which the child exits on its own. The
 // child also sets a soft Go memory limit below it so the collector works hard
@@ -41,12 +74,13 @@ const childAddressLimit = 1 << 30
 // started as one; otherwise it returns immediately. Call it first in main (and
 // in the TestMain of any package whose tests extract PDFs).
 func RunChildIfRequested() {
-	if len(os.Args) == 6 && os.Args[1] == ChildArg {
+	if isChildInvocation() {
+		childServed.Store(true)
 		os.Exit(runChild(os.Args[2:], os.Stdout, os.Stderr))
 	}
 }
 
-// runChild extracts args = {kind, path, maxText, maxPages} and writes one
+// runChild extracts args = {kind, path, maxText, maxPages, timeoutMs} and writes one
 // header byte ('1' when truncated, else '0') followed by the text to stdout.
 func runChild(args []string, stdout, stderr io.Writer) (code int) {
 	limitChildMemory()
@@ -59,6 +93,10 @@ func runChild(args []string, stdout, stderr io.Writer) (code int) {
 		}
 	}()
 
+	if ms, err := strconv.ParseInt(args[4], 10, 64); err == nil && ms > 0 {
+		// The parent kills us at its deadline; this is the backstop if it cannot.
+		armChildDeadline(time.Duration(ms)*time.Millisecond + childGrace)
+	}
 	if Kind(args[0]) != KindPDF {
 		fmt.Fprint(stderr, "unsupported kind")
 		return exitUsage
@@ -96,6 +134,11 @@ func runChild(args []string, stdout, stderr io.Writer) (code int) {
 		return exitUsage
 	}
 	return 0
+}
+
+// armChildDeadline makes the child exit on its own after d.
+func armChildDeadline(d time.Duration) {
+	time.AfterFunc(d, func() { os.Exit(exitTimeout) })
 }
 
 // limitChildMemory applies the per-OS hard limit and the soft Go limit. It must

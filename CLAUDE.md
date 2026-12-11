@@ -4346,10 +4346,17 @@ it and drops that path's earlier rows. A corrupt, timed-out or too-large
 replacement of an indexed document keeps the earlier version's rows, as a text
 file does, because prune removes only vanished paths. `hashDocumentIndexFile`
 over the raw file is the skip identity, and `nodeindex.Store`
-`SetDocumentOutcomeContext` remembers a failed or no-text outcome by that hash
-so an unchanged file is not parsed again on later runs
-(`doctext.ChildStarts` lets tests prove it); `ErrUnavailable` is never
-remembered. `UpsertFileExtractedContext` records the method per file
+`SetDocumentOutcomeContext` remembers an outcome by that hash so an unchanged
+file is not parsed again on later runs (`doctext.ChildStarts` lets tests prove
+it). `doctext.Remember` owns which outcomes qualify: only a child that ran to
+completion and rejected the file, a no-text document, or the child's own
+memory-ceiling exit. A timeout, signal death, unknown exit code, unstartable or
+mis-wired child is transient and never remembered; remembered `failed` rows also
+expire (`failedOutcomeTTL`) and `doctext.Version` is part of the hash. The child
+is `selfExe` (`/proc/self/exe` on Linux, so a binary replaced by an update cannot
+change which build runs), carries a marker env var and its own deadline, and on
+Linux dies with the worker (`Pdeathsig`); a binary started as a child that never
+called `RunChildIfRequested` exits with a message instead of running as one. `UpsertFileExtractedContext` records the method per file
 (`indexed_files.extraction`, added by `ensureExtractionColumn`, which tolerates
 concurrent first opens). Fixtures come from `doctexttest`; the safety bounds are
 pinned by `child_test.go` and `doctext_test.go`, and any test package that

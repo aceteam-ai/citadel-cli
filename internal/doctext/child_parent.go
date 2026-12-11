@@ -31,11 +31,12 @@ func ChildStarts() uint64 { return childStarts.Load() }
 var childCommand = defaultChildCommand
 
 func defaultChildCommand(path string, lim Limits) (*exec.Cmd, error) {
-	exe, err := os.Executable()
+	exe, err := selfExe()
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(exe, ChildArg, string(KindPDF), path, strconv.Itoa(lim.MaxTextBytes), strconv.Itoa(lim.MaxPages))
+	cmd := exec.Command(exe, ChildArg, string(KindPDF), path, strconv.Itoa(lim.MaxTextBytes), strconv.Itoa(lim.MaxPages),
+		strconv.FormatInt(lim.Timeout.Milliseconds(), 10))
 	cmd.Env = childEnv()
 	return cmd, nil
 }
@@ -44,7 +45,7 @@ func defaultChildCommand(path string, lim Limits) (*exec.Cmd, error) {
 // configuration, just the Go memory knobs (and the few variables Windows needs
 // to start a process).
 func childEnv() []string {
-	env := []string{"GOMEMLIMIT=" + strconv.Itoa(ChildMemoryCeiling*2/3) + "B", "GOGC=50", "GOMAXPROCS=2"}
+	env := []string{childEnvMarker + "=1", "GOMEMLIMIT=" + strconv.Itoa(ChildMemoryCeiling*2/3) + "B", "GOGC=50", "GOMAXPROCS=2"}
 	if runtime.GOOS == "windows" {
 		for _, k := range []string{"SystemRoot", "TEMP", "TMP"} {
 			if v := os.Getenv(k); v != "" {
@@ -58,6 +59,11 @@ func childEnv() []string {
 // extractPDFInChild runs the PDF parser in a child process bounded by the
 // deadline, an output cap and the child's own memory ceiling.
 func extractPDFInChild(parent context.Context, path string, lim Limits) (Result, error) {
+	// Pdeathsig fires when the thread that started the child exits, so keep this
+	// goroutine on one thread until the child has been reaped.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	select {
 	case extractSem <- struct{}{}:
 	case <-parent.Done():
@@ -113,9 +119,13 @@ func extractPDFInChild(parent context.Context, path string, lim Limits) (Result,
 			case exitMalformed:
 				return Result{}, fmt.Errorf("%w: PDF: %s", ErrMalformed, printable(errb.Bytes()))
 			case exitMemory:
-				return Result{}, fmt.Errorf("%w: memory ceiling exceeded", ErrExtractorFailed)
+				return Result{}, ErrMemoryCeiling
+			case exitTimeout:
+				return Result{}, ErrTimeout
 			}
-			return Result{}, fmt.Errorf("%w: extractor %v", ErrExtractorFailed, ee)
+			// Signal deaths (exit code -1), a usage error, or any code we do not
+			// know: report what the child said, never remember it.
+			return Result{}, fmt.Errorf("%w: extractor %v: %s", ErrExtractorFailed, ee, printable(errb.Bytes()))
 		}
 		return Result{}, fmt.Errorf("%w: %v", ErrExtractorFailed, werr)
 	}
