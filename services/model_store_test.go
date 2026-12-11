@@ -610,10 +610,15 @@ func TestResolveModelStoreRefusesWritableAncestors(t *testing.T) {
 	if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(mine, "store")), "unused"); err == nil || !strings.Contains(err.Error(), "parent directory") {
 		t.Fatalf("foreign group-writable ancestor without the flag: err = %v", err)
 	}
-	// With the flag the store resolves (the root itself is still the running
-	// user's own, so it stays writable; the flag only accepts the ancestor).
-	if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(mine, "store"), "llamacpp"), "unused"); err != nil {
+	// With the flag the store resolves, but only read-only: the root itself is
+	// the running user's own, yet the flag is the only reason its group-writable
+	// ancestor was accepted, and a member of that group could swap the path.
+	s, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(mine, "store"), "llamacpp"), "unused")
+	if err != nil {
 		t.Fatalf("foreign group-writable ancestor with the flag: %v", err)
+	}
+	if s.Owned || !s.ReadOnly() || !strings.Contains(s.ReadOnlyReason, "model_store_allow_foreign_owner") {
+		t.Fatalf("store = %+v, want a read-only store with a reason naming the flag", s)
 	}
 }
 
@@ -651,8 +656,13 @@ func TestResolveModelStoreAncestorGroupCheck(t *testing.T) {
 		if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir), "unused"); err == nil || !strings.Contains(err.Error(), "parent directory") {
 			t.Fatalf("err = %v, want a refusal naming the parent directory", err)
 		}
-		if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir, "llamacpp"), "unused"); err != nil {
+		// The flag accepts the ancestor but must not make the store writable.
+		s, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir, "llamacpp"), "unused")
+		if err != nil {
 			t.Fatalf("with the flag: %v", err)
+		}
+		if s.Owned || !s.ReadOnly() || !strings.Contains(s.ReadOnlyReason, "model_store_allow_foreign_owner") {
+			t.Fatalf("store = %+v, want a read-only store with a reason naming the flag", s)
 		}
 	})
 
