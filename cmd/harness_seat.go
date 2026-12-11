@@ -134,17 +134,33 @@ func seatCLIHoldReasons(seat harnessseat.Seat) (string, string) {
 	return "probe_unwired", "harness_admission_unwired"
 }
 
-func newHarnessSeatRoot(resolveOwner seatCLIOwnerResolver) *cobra.Command {
-	return newHarnessSeatRootWithTerminal(resolveOwner, func(cmd *cobra.Command) bool {
+// newHarnessSeatCommand builds the `seat` group. The shipped binary mounts it
+// under the single top-level `harness` group (newHarnessCommand); a second
+// root `harness` command would shadow one group or the other.
+func newHarnessSeatCommand(resolveOwner seatCLIOwnerResolver) *cobra.Command {
+	return newHarnessSeatCommandWithTerminal(resolveOwner, func(cmd *cobra.Command) bool {
 		input, ok := cmd.InOrStdin().(*os.File)
 		return ok && term.IsTerminal(int(input.Fd()))
 	})
 }
 
+// newHarnessSeatRoot wraps the seat group in a standalone `harness` group so
+// tests can drive it on a fresh root.
+func newHarnessSeatRoot(resolveOwner seatCLIOwnerResolver) *cobra.Command {
+	harness := &cobra.Command{Use: "harness"}
+	harness.AddCommand(newHarnessSeatCommand(resolveOwner))
+	return harness
+}
+
+func newHarnessSeatRootWithTerminal(resolveOwner seatCLIOwnerResolver, terminal func(*cobra.Command) bool) *cobra.Command {
+	harness := &cobra.Command{Use: "harness"}
+	harness.AddCommand(newHarnessSeatCommandWithTerminal(resolveOwner, terminal))
+	return harness
+}
+
 // Terminal presence is a local interaction guard, not remote authorization or
 // proof of native credential isolation. No vendor process is ever executed.
-func newHarnessSeatRootWithTerminal(resolveOwner seatCLIOwnerResolver, terminal func(*cobra.Command) bool) *cobra.Command {
-	harness := &cobra.Command{Use: "harness", Short: "Manage local harness metadata"}
+func newHarnessSeatCommandWithTerminal(resolveOwner seatCLIOwnerResolver, terminal func(*cobra.Command) bool) *cobra.Command {
 	seat := &cobra.Command{Use: "seat", Short: "Manage an explicit private local seat registry", Long: "Owner-only local registry metadata. Add and enable require a human terminal. Login instructions are printed only, never executed. No credential-file reader, status probe, job, remote enable or process launch is used. Probe and default-home adoption remain incomplete."}
 	seat.Args = func(cmd *cobra.Command, args []string) error {
 		if len(args) == 0 {
@@ -153,7 +169,6 @@ func newHarnessSeatRootWithTerminal(resolveOwner seatCLIOwnerResolver, terminal 
 		return cobra.NoArgs(cmd, args)
 	}
 	seat.RunE = func(cmd *cobra.Command, args []string) error { return errSeatCLICommand }
-	harness.AddCommand(seat)
 	var dir string
 	seat.PersistentFlags().StringVar(&dir, "registry-dir", "", "Required existing absolute 0700 registry directory under the caller's home; never defaults to node state")
 	initialize := &cobra.Command{Use: "init", Short: "Explicitly initialize an empty registry without adopting vendor homes", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
@@ -272,7 +287,7 @@ func newHarnessSeatRootWithTerminal(resolveOwner seatCLIOwnerResolver, terminal 
 		}}
 		seat.AddCommand(command)
 	}
-	return harness
+	return seat
 }
 
 // A printable POSIX command, not an execution API. Build from an allowlist so
@@ -321,5 +336,3 @@ func seatHumanLoginInstruction(identity harnessseat.Identity, entitlement, owner
 	}
 	return strings.Join(parts, " ") + " " + command, nil
 }
-
-func init() { rootCmd.AddCommand(newHarnessSeatRoot(resolveSeatCLIOwner)) }
