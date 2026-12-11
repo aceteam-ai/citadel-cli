@@ -59,6 +59,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 )
 
@@ -343,10 +344,10 @@ func (h *AgentUpdateHandler) Execute(ctx context.Context, job *Job, stream Strea
 	// Report a structured, non-error "deferred to brew" terminal state before
 	// downloading anything. ApplyUpdate enforces the same rule as a backstop.
 	if h.cfg.BrewManaged != nil && h.cfg.BrewManaged() {
-		h.cfg.Log("AGENT_UPDATE: %s available but node is Homebrew-managed; deferring to `brew upgrade`", release.TagName)
+		h.cfg.Log("AGENT_UPDATE: %s available but node is Homebrew-managed; deferring to `%s`", release.TagName, update.HomebrewUpdateCommand)
 		return h.success(map[string]any{
 			"updated":           false,
-			"reason":            "homebrew-managed; update via `brew upgrade citadel`",
+			"reason":            "homebrew-managed; update via `" + update.HomebrewUpdateCommand + "`",
 			"old_version":       installedBefore,
 			"new_version":       installedBefore,
 			"available_version": release.TagName,
@@ -498,7 +499,7 @@ func sanitizedAgentUpdateError(err error) string {
 // when routing a job at a specific node (see internal/worker AddQueue and the
 // aceteam dispatcher).
 func isPerNodeStream(sourceQueue string) bool {
-	return strings.Contains(sourceQueue, ":node:")
+	return jobs.IsPerNodeStream(sourceQueue)
 }
 
 // IsPerNodeStream is isPerNodeStream for privileged handlers that live outside

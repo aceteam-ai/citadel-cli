@@ -1,7 +1,9 @@
 # Local session transcript reader
 
 `citadel sessions show <lane>` prints the newest turns of a bound Claude Code,
-Codex, Qwen Code, opencode or pi lane from this node's own harness files. `--json` prints the page and
+Codex, Qwen Code, opencode or pi lane from this node's own harness files. The
+same `Reader` API also serves Antigravity conversation databases; binding an
+Antigravity lane is left to its ACP/presence work. `--json` prints the page and
 an index entry; `--before <cursor>` pages further back and `--after
 <newer_cursor>` returns turns appended since a page was read. It is local and
 read only: no network, no backend, no logger.
@@ -39,7 +41,8 @@ opening, requires the descriptor to be the file it checked. Lookup reads directo
 fixed bounds (a version 7 Codex id names its date), opens just the one match,
 and refuses an id that matches twice.
 
-Each adapter carries a version tag (`claude/1`, `codex/1`, `qwen/1`, `opencode/1`, `opencode/2`, `pi/1`) and the release
+Each adapter carries a version tag (`claude/1`, `codex/1`, `qwen/1`,
+`opencode/1`, `opencode/2`, `pi/1`, `antigravity/1`) and the release
 line its synthetic fixtures were modelled on. A harness version outside that
 line sets `degraded` with a fixed reason; turns that still parse are returned,
 and the raw version text is never echoed. The fixtures are synthetic and no
@@ -216,6 +219,64 @@ DDL in `testdata/opencode/schema_v2.sql` is copied from its migrations.
   returns the turns that parse and degrades with `unsupported_schema_version`.
 - Unverified. No real opencode 2.x database was read, so acceptance against a live 2.x session
   happens after merge.
+
+## Antigravity (`antigravity/1`)
+
+Antigravity keeps one SQLite database per conversation at
+`~/.local/state/antigravity/conversations/<conversation id>.db`, and the same
+state directory holds its OAuth token, a history file and per-conversation
+artifacts. `sessiontranscript.OpenAntigravity` opens exactly the database named
+by the conversation id, read only (`mode=ro` and `query_only`, with every pragma
+in the DSN), and `NewAntigravityReader` gives the same `Reader` surface, caps and
+redaction as the other SQLite adapter. `OpenReader(home, uid, "antigravity", id)`
+dispatches to it.
+
+Denylist. `allowedRel` accepts only
+`.local/state/antigravity/conversations/<id>.db`, where `<id>` is a lowercase
+UUID. The OAuth token file, `credentials.json`, `history.jsonl`, artifacts, the
+database's `-wal`/`-shm`/`-journal` sidecars and every other conversation's
+database never match; the open function never lists or sweeps the directory and
+never follows a link at the bound path. The path is checked as for the other
+adapters (owned parents, no links, an owned regular file, pinned through
+`os.Root`), then SQLite opens it by name because it must derive the sidecar
+names. After the open the name must still be the file that was checked.
+
+Schema. The synthetic fixture under `testdata/antigravity` records the shape:
+`conversation(id, version, ...)`, `message(id, conversation_id, time_created,
+data)` and `part(id, message_id, data)`, with a keyset index on
+`(conversation_id, time_created, id)` and `(message_id, id)`. A database without
+those tables, columns or indexes reports `degraded` with
+`unrecognized_shape` and no turns. A conversation whose recorded version is not
+major 1 returns the turns that parse with `unsupported_schema_version`; the raw
+version string is never echoed. A message row or part that does not decode is
+counted in `skipped` and degrades the page.
+
+Mapping. A `user` or `assistant` message is one turn. Its `text` parts are turn
+text and its `tool` parts are calls, with a completed tool's result or a failed
+tool's error. `reasoning` parts, files, patches and every other part type are
+never read into a turn. The newest message is held back while it is incomplete
+(no parts yet, or an assistant message with neither a completion time nor an
+error), exactly as in opencode 1.x.
+
+Cursor. A cursor is `a1.<time_created>.<row id>.<check>`: the position of a row,
+ordered by creation time and then row id, so rows sharing a time are neither
+skipped nor repeated at a page boundary. `Older` continues strictly before the
+oldest row a page covered and `Newer` strictly after the newest. The check binds
+the cursor to the conversation; it is not authentication. The tag is distinct
+from both opencode cursor tags, so a cursor from another adapter is refused.
+
+Limits. A message row over 64 KiB, a part over 4 MiB or beyond the 256th part of
+a message is counted in `skipped` and never copied into Go memory. A call looks
+at most at 2000 message rows and its read budget in bytes, then says `bounded`.
+The first message of every call is always returned, with the parts that fit and
+`truncated` and `bounded` set.
+
+Unverified. No real Antigravity database was read. The path, table shape and
+version are synthetic and must be checked against a live `agy` session after
+merge; if the shape differs, the adapter reports degraded rather than sweeping
+or guessing. Antigravity lane binding is also not wired yet: for now the reader
+is reached through `OpenReader`, and `laneinventory` does not name an `agy`
+session from argv or descriptors.
 
 ## pi (`pi/1`)
 

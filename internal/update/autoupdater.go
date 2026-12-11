@@ -420,7 +420,7 @@ func (a *AutoUpdater) runOnce(ctx context.Context) (restarted bool) {
 	// Skip BEFORE downloading so a brew node doesn't fetch an asset it will
 	// never apply. ApplyUpdate enforces the same rule as a backstop.
 	if a.cfg.HomebrewManaged != nil && a.cfg.HomebrewManaged() {
-		a.cfg.Log("auto-update: %s available but citadel is Homebrew-managed; update with `brew upgrade citadel` (skipping in-place swap)", release.TagName)
+		a.cfg.Log("auto-update: %s available but citadel is Homebrew-managed; update with `%s` (skipping in-place swap)", release.TagName, HomebrewUpdateCommand)
 		a.record(ResultManualUpdateRequired, true, release.TagName)
 		return false
 	}
