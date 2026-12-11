@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
+	"github.com/aceteam-ai/citadel-cli/internal/toolchain"
 )
 
 func hasPair(args []string, a, b string) bool {
@@ -696,6 +697,36 @@ func TestReconcileWakesOnlyInterruptedSessions(t *testing.T) {
 	f.eng.failInspect = true
 	if out = f.r.Reconcile(context.Background(), snap); out[0].Err == nil || out[0].Decision.Wake {
 		t.Fatalf("engine failure: %+v", out)
+	}
+}
+
+func TestReconcileChecksToolchainBeforeBootWake(t *testing.T) {
+	f := newFixture(t, false)
+	f.seed(t)
+	if _, err := f.r.Wake(context.Background(), f.decl); err != nil {
+		t.Fatal(err)
+	}
+	f.eng.containers["acesess-lane1"].state = "exited"
+	f.eng.containers["acesess-lane1"].code = 137
+	f.decl.Toolchain = &toolchain.Manifest{Tools: []toolchain.Tool{{Name: "fixture", Constraint: "*"}}}
+	want := errors.New("unsatisfied toolchain")
+	checks := 0
+	f.r.ToolchainPreflight = func(ctx context.Context, d declaredsession.Declaration) error {
+		checks++
+		if _, ok := ctx.Deadline(); !ok || d.Toolchain == nil {
+			t.Fatal("boot preflight lost its deadline or manifest")
+		}
+		return want
+	}
+	before := len(f.eng.calls)
+	out := f.r.Reconcile(context.Background(), declaredsession.Snapshot{Sessions: []declaredsession.Declaration{f.decl}})
+	if len(out) != 1 || !errors.Is(out[0].Err, want) || checks != 1 {
+		t.Fatalf("boot preflight result = %+v, calls = %d", out, checks)
+	}
+	for _, call := range f.eng.calls[before:] {
+		if call[0] == "run" {
+			t.Fatalf("boot wake ran after failed preflight: %v", call)
+		}
 	}
 }
 

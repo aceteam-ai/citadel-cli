@@ -2,11 +2,11 @@ package platform
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsesensitive"
@@ -38,7 +38,7 @@ type FormFile struct {
 	Name         string `json:"name"`
 	Size         int64  `json:"size"`
 	Type         string `json:"type"`
-	LastModified int64  `json:"last_modified"`
+	LastModified int64  `json:"last_modified,omitempty"`
 }
 
 // TargetInfo describes what an action is about to act on. It is read inside
@@ -87,6 +87,25 @@ type TargetInfo struct {
 	// target is a commit whose approval can never be redeemed.
 	Oversized bool       `json:"oversized,omitempty"`
 	FormFiles []FormFile `json:"form_files,omitempty"`
+	// GuardToken binds a resolved DOM element and its classification to one
+	// document. It is checked again before a guarded click dispatches input.
+	GuardToken string `json:"guard_token,omitempty"`
+	// Link attributes used by the node-side safe navigation classifier. They
+	// are bound into GuardToken but do not need to leave the node.
+	LinkTarget   string  `json:"-"`
+	LinkRel      string  `json:"-"`
+	LinkDownload bool    `json:"-"`
+	LinkPing     bool    `json:"-"`
+	LinkScript   bool    `json:"-"`
+	ShadowUnsafe bool    `json:"-"`
+	PlainLink    bool    `json:"-"`
+	GuardX       float64 `json:"-"`
+	GuardY       float64 `json:"-"`
+	GuardPoint   bool    `json:"-"`
+	OuterAction  bool    `json:"-"`
+	Disclosure   bool    `json:"-"`
+	NativeEntry  bool    `json:"-"`
+	NativeToggle bool    `json:"-"`
 }
 
 // FormDigestScript is the in-page encoding and hash of a form's fields, shared
@@ -351,6 +370,28 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 		return c;
 	}
 	function txt(e){ return (e.innerText || e.textContent || "").replace(/\s+/g, " ").trim(); }
+	// The composed parent crosses a shadow boundary through a slot or a shadow
+	// host; plain parentElement and closest stop at the root.
+	function composedParent(n){
+		if (!n) return null;
+		if (n.assignedSlot) return n.assignedSlot;
+		if (n.parentElement) return n.parentElement;
+		var r = n.getRootNode ? n.getRootNode() : null;
+		return (r && r.host) ? r.host : null;
+	}
+	// A click and label forwarding cross a shadow boundary, but closest does
+	// not. Only flag an ancestor the plain tree cannot reach: Node.contains
+	// does not cross shadow roots, so same-tree ancestors are skipped and only
+	// host and slot-side ancestors are returned. Pointing content inside a
+	// declarative shadow root can activate that outer control, so it is never
+	// safe to describe as a fill.
+	function composedBoundaryMatch(e, sel){
+		if (!e || !e.matches || !e.contains) return null;
+		for (var n = composedParent(e); n; n = composedParent(n)) {
+			if (n.nodeType === 1 && n.matches(sel) && !n.contains(e)) return n;
+		}
+		return null;
+	}
 	function labelled(e){
 		var ids = e.getAttribute("aria-labelledby");
 		if (!ids) return "";
@@ -379,12 +420,25 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 		return String(n).replace(/\s+/g, " ").trim().slice(0, 200);
 	}
 	function abs(u){ try { return new URL(u, document.baseURI).href; } catch (e) { return ""; } }
+	function shadowInPath(e){
+		for (var n = e; n; n = n.assignedSlot || n.parentNode || n.host) {
+			if (n instanceof ShadowRoot || n.shadowRoot) return true;
+		}
+		return false;
+	}
+	function identity(e){
+		var ids = globalThis.__citadelTargetIds;
+		if (!ids) ids = globalThis.__citadelTargetIds = {next: 1, elements: new WeakMap()};
+		var id = ids.elements.get(e);
+		if (!id) { id = ids.next++; ids.elements.set(e, id); }
+		return id;
+	}
 	var out = {resolved: false, page_url: location.href};
-	var el = null;
+	var el = null, clickX = null, clickY = null;
 	if (kind === "key" || kind === "type") {
 		el = deepActive();
 		if (!el || el === document.body || el === document.documentElement) {
-			out.resolved = true; out.tag = "body"; return out;
+			out.resolved = true; out.tag = "body"; out.target_identity = identity(document.body); return out;
 		}
 	} else if (selector) {
 		el = document.querySelector(selector);
@@ -395,14 +449,20 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 			try { el.scrollIntoView({block: "center", inline: "center", behavior: "instant"}); } catch (e) {}
 			var br = el.getBoundingClientRect();
 			var cx = br.x + br.width / 2, cy = br.y + br.height / 2;
-			if (br.width > 0 && br.height > 0 && cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight) {
-				var hit = deepPoint(cx, cy);
-				if (hit && composedContains(el, hit)) el = hit;
+			if (!(br.width > 0 && br.height > 0 && cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight)) {
+				out.reason = "click point is outside the viewport"; return out;
 			}
+			var hit = deepPoint(cx, cy);
+			if (!hit || !composedContains(el, hit)) {
+				out.reason = "another element covers the click point"; return out;
+			}
+			el = hit;
+			clickX = cx; clickY = cy;
 		}
 	} else if (typeof px === "number" && typeof py === "number") {
 		el = deepPoint(px, py);
 		if (!el) { out.reason = "nothing at that point"; return out; }
+		if (kind === "click") { clickX = px; clickY = py; }
 	} else { out.reason = "no target"; return out; }
 	var tag = el.tagName ? el.tagName.toLowerCase() : "";
 	if (/^(iframe|frame|object|embed|canvas)$/.test(tag)) { out.reason = "target is inside " + tag; return out; }
@@ -410,12 +470,21 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 	// likely the host of a closed shadow root, whose contents cannot be read.
 	if (tag.indexOf("-") > 0 && !el.shadowRoot && el.childElementCount === 0 && !txt(el)) { out.reason = "target is inside a closed shadow root"; return out; }
 	var actSel = "button,a[href],input[type=submit],input[type=image],input[type=button],input[type=reset],[role=button],[role=link],[role=menuitem],[role=tab],summary,[onclick]";
+	if (kind !== "click" && (composedBoundaryMatch(el, actSel) || composedBoundaryMatch(el, "label"))) {
+		out.reason = "the target is inside a shadow root under an actionable ancestor";
+		return out;
+	}
 	var act = kind === "click" ? composedClosest(el, actSel) : (el.matches && el.matches(actSel) ? el : null);
 	if (kind === "click" && crossTreeMatch(act || el, actSel + ",label")) {
 		out.reason = "the target is inside a shadow root under an actionable ancestor";
 		return out;
 	}
 	var t = act || el;
+	// Remote safe assertions are limited to an undecorated light-DOM link.
+	// Local inspection still resolves shadow controls such as file inputs.
+	out.shadow_unsafe = shadowInPath(el) || shadowInPath(t);
+	out.plain_link = kind === "click" && t === el && t.tagName === "A" && !t.firstElementChild && !out.shadow_unsafe;
+	if (clickX !== null) { out.hit_x = clickX; out.hit_y = clickY; }
 	function fileInput(e) {
 		try { return e instanceof HTMLInputElement && Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "type").get.call(e) === "file"; }
 		catch (x) { return false; }
@@ -452,6 +521,11 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 			if (control.matches(actSel)) act = control;
 		} else if (control && fileInput(control) && (!act || act === lab) && !interactiveDescendant(el, lab)) { t = lab; }
 	}
+	for (var outer = t.parentElement; outer; outer = outer.parentElement) {
+		if (outer.matches("button,a[href],input,summary,[role=button],[role=link],[onclick],[form],form")) {
+			out.outer_action = true; break;
+		}
+	}
 	tag = t.tagName.toLowerCase();
 	var cs = null; try { cs = getComputedStyle(t); } catch (e) {}
 	var role = (t.getAttribute("role") || "").toLowerCase();
@@ -465,7 +539,19 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 	out.actionable = !!act || (!isEntry && ((cs && cs.cursor === "pointer") || t.hasAttribute("tabindex")));
 	out.entry = isEntry;
 	out.composer = tag === "textarea" || !!t.isContentEditable || role === "textbox";
-	if (tag === "a" && t.href) out.href = abs(t.getAttribute("href") || t.href);
+	out.native_entry = tag === "textarea" || !!t.isContentEditable ||
+		(tag === "input" && !/^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/.test(type));
+	out.target_identity = identity(t);
+	out.disclosure = tag === "summary" || t.hasAttribute("aria-expanded");
+	out.native_toggle = tag === "summary" && t.parentElement && t.parentElement.tagName === "DETAILS" && t.parentElement.firstElementChild === t;
+	if (tag === "a" && t.href) {
+		out.href = abs(t.getAttribute("href") || t.href);
+		var baseTarget = document.querySelector("base[target]");
+		out.link_target = t.getAttribute("target") || (baseTarget ? baseTarget.getAttribute("target") : "") || "";
+		out.link_rel = t.getAttribute("rel") || "";
+		out.link_download = t.hasAttribute("download");
+		out.link_ping = t.hasAttribute("ping");
+	}
 	var HF = HTMLFormElement.prototype, EP = Element.prototype;
 	var env = {
 		attr: function(e, n){ try { return EP.getAttribute.call(e, n); } catch (x) { return null; } },
@@ -650,12 +736,11 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 		jsStringLiteral(p.Kind), jsStringLiteral(p.Selector), pxj, pyj, jsStringLiteral(hostsID))
 	res, err := c.Call("Runtime.evaluate", map[string]any{"expression": expr, "contextId": contextID, "returnByValue": true, "awaitPromise": false})
 	if err != nil {
-		// A lost document is refused now. The next probe obtains a fresh frame
-		// tree and recreates its context; no stale read or action is retried.
-		message := strings.ToLower(err.Error())
-		if strings.Contains(message, "cannot find context") || strings.Contains(message, "cannot find execution context") || strings.Contains(message, "execution context was destroyed") {
-			cache.forget(key)
-		}
+		// Any failed evaluate can mean the cached isolated world is gone (a
+		// navigation, a destroyed document, a rejected context). Refuse this
+		// read and drop the context so the next probe recreates it; never retry
+		// or fall back to the page world.
+		cache.forget(key)
 		return TargetInfo{}, err
 	}
 	if err := fence(); err != nil {
@@ -692,7 +777,382 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 			return TargetInfo{PageURL: info.PageURL, Reason: "target is inside a closed shadow root"}, nil
 		}
 	}
+	if info.Resolved {
+		identity, ok := val["target_identity"].(float64)
+		if !ok || identity <= 0 || loader == "" {
+			return TargetInfo{}, ErrTargetChanged
+		}
+		info.LinkTarget, _ = val["link_target"].(string)
+		info.LinkRel, _ = val["link_rel"].(string)
+		info.LinkDownload, _ = val["link_download"].(bool)
+		info.LinkPing, _ = val["link_ping"].(bool)
+		info.ShadowUnsafe, _ = val["shadow_unsafe"].(bool)
+		info.PlainLink, _ = val["plain_link"].(bool)
+		info.GuardX, _ = val["hit_x"].(float64)
+		info.GuardY, _ = val["hit_y"].(float64)
+		_, hasX := val["hit_x"].(float64)
+		_, hasY := val["hit_y"].(float64)
+		info.GuardPoint = hasX && hasY
+		info.OuterAction, _ = val["outer_action"].(bool)
+		info.Disclosure, _ = val["disclosure"].(bool)
+		info.NativeEntry, _ = val["native_entry"].(bool)
+		info.NativeToggle, _ = val["native_toggle"].(bool)
+		if p.Kind == "click" {
+			// Page listeners are invisible from the isolated snapshot world. A
+			// failed or incomplete CDP inspection never licenses a safe click.
+			info.LinkScript = !pageListenersAllowed(c)
+			if info.PlainLink && (!info.GuardPoint || !pointIsLightDOM(c, contextID, info.GuardX, info.GuardY)) {
+				info.ShadowUnsafe = true
+			}
+		}
+		if err := fence(); err != nil {
+			return TargetInfo{}, err
+		}
+		hashedInfo := info
+		hashedInfo.Rect = TargetRect{}
+		bound, err := json.Marshal(struct {
+			Target       string
+			Frame        string
+			Loader       string
+			ContextID    int
+			Element      float64
+			Probe        TargetProbe
+			Info         TargetInfo
+			LinkTarget   string
+			LinkRel      string
+			LinkDownload bool
+			LinkPing     bool
+			LinkScript   bool
+			ShadowUnsafe bool
+			PlainLink    bool
+			GuardX       float64
+			GuardY       float64
+			GuardPoint   bool
+			OuterAction  bool
+			Disclosure   bool
+			NativeEntry  bool
+			NativeToggle bool
+		}{target, frame, loader, contextID, identity, p, hashedInfo, info.LinkTarget, info.LinkRel, info.LinkDownload, info.LinkPing, info.LinkScript, info.ShadowUnsafe, info.PlainLink, info.GuardX, info.GuardY, info.GuardPoint, info.OuterAction, info.Disclosure, info.NativeEntry, info.NativeToggle})
+		if err != nil {
+			return TargetInfo{}, err
+		}
+		digest := sha256.Sum256(bound)
+		info.GuardToken = hex.EncodeToString(digest[:])
+	}
 	return info, nil
+}
+
+// pointIsLightDOM checks the browser's hit target against the isolated-world
+// hit. CDP can see closed author shadow roots that elementFromPoint hides.
+// Any mismatch or unreadable node withholds the remote safe assertion.
+func pointIsLightDOM(c cdpCaller, contextID int, x, y float64) bool {
+	point, err := c.Call("DOM.getNodeForLocation", map[string]any{
+		"x": int(x), "y": int(y), "includeUserAgentShadowDOM": false,
+	})
+	if err != nil {
+		return false
+	}
+	backendID, ok := point["backendNodeId"].(float64)
+	if !ok || backendID <= 0 {
+		return false
+	}
+	resolved, err := c.Call("DOM.resolveNode", map[string]any{
+		"backendNodeId": int(backendID), "executionContextId": contextID,
+	})
+	if err != nil {
+		return false
+	}
+	obj, _ := resolved["object"].(map[string]any)
+	id, _ := obj["objectId"].(string)
+	if id == "" {
+		return false
+	}
+	result, err := c.Call("Runtime.callFunctionOn", map[string]any{
+		"objectId": id,
+		"functionDeclaration": `function(x, y) {
+			let hit = document.elementFromPoint(x, y);
+			while (hit && hit.shadowRoot) {
+				const inner = hit.shadowRoot.elementFromPoint(x, y);
+				if (!inner || inner === hit) break;
+				hit = inner;
+			}
+			const node = this.nodeType === 3 ? this.parentElement : this;
+			if (node !== hit) return false;
+			for (let n = node; n; n = n.assignedSlot || n.parentNode || n.host) {
+				if (n instanceof ShadowRoot || n.shadowRoot) return false;
+			}
+			return true;
+		}`,
+		"arguments":     []any{map[string]any{"value": x}, map[string]any{"value": y}},
+		"returnByValue": true,
+	})
+	if err != nil || result["exceptionDetails"] != nil {
+		return false
+	}
+	v, _ := result["result"].(map[string]any)
+	safe, _ := v["value"].(bool)
+	if !safe {
+		return false
+	}
+	// A light-DOM child can be slotted through a closed shadow root, which
+	// JavaScript cannot observe. CDP exposes a host's closed shadowRoots.
+	for depth := 0; depth < 32; depth++ {
+		desc, err := c.Call("DOM.describeNode", map[string]any{"objectId": id, "depth": 1, "pierce": true})
+		if err != nil {
+			return false
+		}
+		node, ok := desc["node"].(map[string]any)
+		if !ok {
+			return false
+		}
+		if roots, ok := node["shadowRoots"].([]any); ok && len(roots) > 0 {
+			return false
+		}
+		parent, err := c.Call("Runtime.callFunctionOn", map[string]any{
+			"objectId": id, "functionDeclaration": "function(){ return this.parentElement; }", "returnByValue": false,
+		})
+		if err != nil || parent["exceptionDetails"] != nil {
+			return false
+		}
+		parentObject, ok := parent["result"].(map[string]any)
+		if !ok {
+			return false
+		}
+		if parentObject["subtype"] == "null" {
+			return true
+		}
+		id, _ = parentObject["objectId"].(string)
+		if id == "" {
+			return false
+		}
+	}
+	return false
+}
+
+// pageListenersAllowed asks CDP for listeners in the page's world.
+// Inspecting the document with an unbounded subtree depth also covers
+// delegated handlers on ancestors. Any protocol ambiguity withholds safety.
+func pageListenersAllowed(c cdpCaller) bool {
+	root, err := c.Call("DOM.getDocument", map[string]any{"depth": 0, "pierce": true})
+	if err != nil {
+		return false
+	}
+	doc, _ := root["root"].(map[string]any)
+	nodeID, ok := doc["nodeId"].(float64)
+	if !ok || nodeID <= 0 {
+		return false
+	}
+	resolved, err := c.Call("DOM.resolveNode", map[string]any{"nodeId": int(nodeID)})
+	if err != nil {
+		return false
+	}
+	docObject, _ := resolved["object"].(map[string]any)
+	docID, _ := docObject["objectId"].(string)
+	if docID == "" {
+		return false
+	}
+	if !objectListenersAllowed(c, docID, -1) {
+		return false
+	}
+	// Top-level this is the main-world Window even if page code rebinds the
+	// writable globalThis property.
+	win, err := c.Call("Runtime.evaluate", map[string]any{"expression": "this", "returnByValue": false})
+	if err != nil {
+		return false
+	}
+	winObject, _ := win["result"].(map[string]any)
+	winID, _ := winObject["objectId"].(string)
+	winClass, _ := winObject["className"].(string)
+	if winID == "" || winClass != "Window" || !objectListenersAllowed(c, winID, 0) {
+		return false
+	}
+	// Navigation can intercept an otherwise plain anchor. Obtain its native
+	// object in the page world, then inspect that object's page-world listeners.
+	// The page can replace window.navigation, so any ambiguity withholds safety.
+	navigationID, ok := nativeNavigationID(c, winID)
+	return ok && objectListenersAllowed(c, navigationID, 0)
+}
+
+// nativeNavigationID returns the main-world Navigation object only when it
+// comes from the native navigation getter. Window is a [Global] interface, so
+// current Chrome keeps navigation as an own accessor on the window object.
+// V8's inspector does not expose that native getter: it calls the getter
+// itself (no page JavaScript runs) and reports the result as the property's
+// value, and only native accessors are listed that way when
+// accessorPropertiesOnly is set. Page code can only add a data property (left
+// out of that listing) or a JavaScript accessor (reported with a get whose
+// description is not the native one); both withhold safety. If the window
+// has no own navigation property at all, the getter on Window's prototype is
+// checked instead.
+func nativeNavigationID(c cdpCaller, winID string) (string, bool) {
+	_, accessors, ok := ownPropertyList(c, winID, true)
+	if !ok {
+		return "", false
+	}
+	property, found, ok := findNavigationProperty(accessors)
+	if !ok {
+		return "", false
+	}
+	var getter map[string]any
+	if found {
+		if value, isValue := property["value"].(map[string]any); isValue {
+			// V8 already invoked the native getter for this listing. Use its
+			// result directly, so a page timer cannot swap the property
+			// between this check and a second read.
+			if property["get"] != nil {
+				return "", false
+			}
+			return navigationObjectID(value)
+		}
+		getter, _ = property["get"].(map[string]any)
+	} else {
+		// A data property is absent from the accessor listing, so confirm
+		// the window has no own navigation property before looking at the
+		// prototype.
+		windowProperties, all, ok := ownPropertyList(c, winID, false)
+		if !ok {
+			return "", false
+		}
+		if _, present, ok := findNavigationProperty(all); !ok || present {
+			return "", false
+		}
+		getter, ok = prototypeNavigationGetter(c, windowProperties)
+		if !ok {
+			return "", false
+		}
+	}
+	if !nativeNavigationGetter(getter) {
+		return "", false
+	}
+	navigation, err := c.Call("Runtime.callFunctionOn", map[string]any{
+		"objectId": winID, "functionDeclaration": "function(){ return this.navigation; }", "returnByValue": false,
+	})
+	if err != nil || navigation["exceptionDetails"] != nil {
+		return "", false
+	}
+	result, _ := navigation["result"].(map[string]any)
+	return navigationObjectID(result)
+}
+
+// ownPropertyList returns an object's own properties as reported by CDP,
+// optionally limited to accessors, along with the raw response.
+func ownPropertyList(c cdpCaller, objectID string, accessorsOnly bool) (map[string]any, []any, bool) {
+	params := map[string]any{"objectId": objectID, "ownProperties": true}
+	if accessorsOnly {
+		params["accessorPropertiesOnly"] = true
+	}
+	properties, err := c.Call("Runtime.getProperties", params)
+	if err != nil || properties["exceptionDetails"] != nil {
+		return nil, nil, false
+	}
+	items, ok := properties["result"].([]any)
+	return properties, items, ok
+}
+
+func navigationObjectID(result map[string]any) (string, bool) {
+	id, _ := result["objectId"].(string)
+	if result["type"] != "object" || result["className"] != "Navigation" || id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+// findNavigationProperty finds the navigation entry in a CDP property list.
+// found reports whether it is present; ok is false for a malformed list or a
+// duplicate entry.
+func findNavigationProperty(items []any) (property map[string]any, found, ok bool) {
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		name, named := entry["name"].(string)
+		if !ok || !named {
+			return nil, false, false
+		}
+		if name != "navigation" {
+			continue
+		}
+		if found {
+			return nil, false, false
+		}
+		property, found = entry, true
+	}
+	return property, found, true
+}
+
+// prototypeNavigationGetter reads the navigation accessor from the window's
+// single [[Prototype]]. A data property there withholds safety.
+func prototypeNavigationGetter(c cdpCaller, windowProperties map[string]any) (map[string]any, bool) {
+	internals, ok := windowProperties["internalProperties"].([]any)
+	if !ok {
+		return nil, false
+	}
+	var protoID string
+	for _, item := range internals {
+		property, ok := item.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if property["name"] == "[[Prototype]]" {
+			if protoID != "" {
+				return nil, false
+			}
+			value, _ := property["value"].(map[string]any)
+			protoID, _ = value["objectId"].(string)
+		}
+	}
+	if protoID == "" {
+		return nil, false
+	}
+	_, items, ok := ownPropertyList(c, protoID, false)
+	if !ok {
+		return nil, false
+	}
+	property, found, ok := findNavigationProperty(items)
+	if !ok || !found || property["value"] != nil {
+		return nil, false
+	}
+	getter, _ := property["get"].(map[string]any)
+	return getter, getter != nil
+}
+
+// nativeNavigationGetter reports whether a CDP getter descriptor is V8's
+// native navigation getter. Page code cannot produce this description: a
+// page-defined getter describes its own source, and a bound function has no
+// "get navigation" name.
+func nativeNavigationGetter(getter map[string]any) bool {
+	id, _ := getter["objectId"].(string)
+	return getter["type"] == "function" && getter["className"] == "Function" && id != "" &&
+		getter["description"] == "function get navigation() { [native code] }"
+}
+
+var inertPageEvents = map[string]bool{
+	"load": true, "error": true, "DOMContentLoaded": true, "readystatechange": true,
+	"beforeunload": true, "unload": true, "pagehide": true, "pageshow": true,
+	"visibilitychange": true, "resize": true, "scroll": true, "message": true,
+	"storage": true, "online": true, "offline": true,
+}
+
+func objectListenersAllowed(c cdpCaller, objectID string, depth int) bool {
+	result, err := c.Call("DOMDebugger.getEventListeners", map[string]any{
+		"objectId": objectID, "depth": depth, "pierce": true,
+	})
+	if err != nil {
+		return false
+	}
+	listeners, ok := result["listeners"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range listeners {
+		listener, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		kind, ok := listener["type"].(string)
+		if !ok || !inertPageEvents[kind] {
+			return false
+		}
+	}
+	return true
 }
 
 // closedShadowOnPath asks the browser whether any element the probe left in

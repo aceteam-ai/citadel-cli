@@ -84,6 +84,7 @@ func newHarnessCommand() *cobra.Command {
 		Short: "Coding harnesses citadel knows how to run",
 	}
 	c.AddCommand(newHarnessListCommand(liveHarnessListDeps()))
+	c.AddCommand(newHarnessSeatCommand(resolveSeatCLIOwner))
 	return c
 }
 
