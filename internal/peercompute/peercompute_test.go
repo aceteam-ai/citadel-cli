@@ -538,6 +538,65 @@ func TestBackoff_JitterAndCaps(t *testing.T) {
 	}
 }
 
+func TestBusyPeer_FailsOverToIdlePeer(t *testing.T) {
+	busy := newFakePeer(t, "100.64.0.2", sameOwner("gpu-a"))
+	busy.busyLeft = 1 << 30
+	busy.chatModel = "chat-model"
+	idle := newFakePeer(t, "100.64.0.3", sameOwner("gpu-b"))
+	idle.chatModel = "chat-model"
+	h := newHarness(t, nil, busy, idle)
+
+	// The busy peer sorts first; the caller moves to the idle one at once.
+	if _, _, _, err := h.c.Embed(context.Background(), []string{"x"}); err != nil {
+		t.Fatalf("Embed should fail over to the idle peer: %v", err)
+	}
+	if busy.work.Load() != 1 || idle.work.Load() != 1 {
+		t.Fatalf("requests: busy=%d idle=%d, want 1 and 1", busy.work.Load(), idle.work.Load())
+	}
+	if sleeps := h.sleep.all(); len(sleeps) != 0 {
+		t.Fatalf("fail-over slept: %v", sleeps)
+	}
+
+	// The busy peer is remembered as recently busy (not failed), so the next
+	// calls keep using the idle peer.
+	if _, _, _, err := h.c.Embed(context.Background(), []string{"y"}); err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if _, _, err := h.c.Chat(context.Background(), []mesh.ChatMessage{{Role: "user", Content: "x"}}, nil); err != nil {
+		t.Fatalf("Chat should fail over to the idle peer: %v", err)
+	}
+	if busy.work.Load() != 1 || idle.work.Load() != 3 {
+		t.Fatalf("requests: busy=%d idle=%d, want 1 and 3", busy.work.Load(), idle.work.Load())
+	}
+	if m := h.c.Metrics(); m.Busy != 1 || m.PeerFailures != 0 || m.NoPeer != 0 || m.Successes != 3 {
+		t.Fatalf("metrics = %+v", m)
+	}
+}
+
+// When every eligible peer answers busy the caller backs off instead of
+// returning ErrNoPeer, and it keeps using the recently busy peer.
+func TestAllPeersBusy_BacksOffNotNoPeer(t *testing.T) {
+	a := newFakePeer(t, "100.64.0.2", sameOwner("gpu-a"))
+	a.busyLeft = 1 << 30
+	b := newFakePeer(t, "100.64.0.3", sameOwner("gpu-b"))
+	b.busyLeft = 1 << 30
+	h := newHarness(t, func(o *Options) { o.MaxAttempts = 3 }, a, b)
+
+	_, _, _, err := h.c.Embed(context.Background(), []string{"x"})
+	if !errors.Is(err, ErrBusy) || errors.Is(err, ErrNoPeer) {
+		t.Fatalf("err = %v, want ErrBusy", err)
+	}
+	if a.work.Load() == 0 || b.work.Load() == 0 {
+		t.Fatalf("both busy peers should be tried: a=%d b=%d", a.work.Load(), b.work.Load())
+	}
+	if len(h.sleep.all()) == 0 {
+		t.Fatal("every peer busy should back off")
+	}
+	if m := h.c.Metrics(); m.NoPeer != 0 {
+		t.Fatalf("metrics = %+v, want no NoPeer count", m)
+	}
+}
+
 func TestBusyPeer_AttemptCap(t *testing.T) {
 	p := newFakePeer(t, "100.64.0.2", sameOwner("gpu"))
 	p.busyLeft = 1 << 30

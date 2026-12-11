@@ -131,20 +131,21 @@ func (c *Caller) decodeEmbeddings(body []byte, n int) ([][]float32, error) {
 }
 
 // pickEmbedPeer returns the cached peer, or verifies every listed candidate
-// and picks the best one whose advertisement matches the vector space.
-func (c *Caller) pickEmbedPeer(ctx context.Context) (*serviceborrow.PeerConn, string, error) {
-	if cp, ok := c.cachedPeer(cacheEmbed); ok {
-		return cp.conn, cp.model, nil
+// and picks the best one whose advertisement matches the vector space, skipping
+// peers that just answered busy when another eligible peer is left.
+func (c *Caller) pickEmbedPeer(ctx context.Context) (peerPick, error) {
+	if cp, ok := c.cachedPeer(cacheEmbed); ok && !c.recentlyBusy(cp.conn.MeshIP) {
+		return peerPick{conn: cp.conn, model: cp.model}, nil
 	}
 	if c.o.Peers == nil {
-		return nil, "", ErrNoPeer
+		return peerPick{}, ErrNoPeer
 	}
 	ips, err := c.o.Peers(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
+			return peerPick{}, ctx.Err()
 		}
-		return nil, "", fmt.Errorf("%w: could not list peers", ErrNoPeer)
+		return peerPick{}, fmt.Errorf("%w: could not list peers", ErrNoPeer)
 	}
 	want := serviceborrow.ServiceIdentity{Kind: embedKind, Model: c.o.EmbedModel}
 	client := serviceborrow.NewClient(c.o.Gateway, nil)
@@ -167,7 +168,7 @@ func (c *Caller) pickEmbedPeer(ctx context.Context) (*serviceborrow.PeerConn, st
 		pc, err := c.connect(ctx, ip)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, "", ctx.Err()
+				return peerPick{}, ctx.Err()
 			}
 			c.m.peersRefused.Add(1)
 			c.coolDown(ip, cacheEmbed)
@@ -179,7 +180,7 @@ func (c *Caller) pickEmbedPeer(ctx context.Context) (*serviceborrow.PeerConn, st
 		cancel()
 		if err != nil || adv == nil || !adv.Ready {
 			if ctx.Err() != nil {
-				return nil, "", ctx.Err()
+				return peerPick{}, ctx.Err()
 			}
 			c.m.peersRefused.Add(1)
 			c.logf("peercompute: embed: peer %s has no ready embedding service", pc.NodeName)
@@ -194,9 +195,9 @@ func (c *Caller) pickEmbedPeer(ctx context.Context) (*serviceborrow.PeerConn, st
 	}
 	if len(cands) == 0 {
 		if cooling > 0 {
-			return nil, "", fmt.Errorf("%w: %d peer(s) skipped for a cool-down after a failed or refused connection", ErrNoPeer, cooling)
+			return peerPick{}, fmt.Errorf("%w: %d peer(s) skipped for a cool-down after a failed or refused connection", ErrNoPeer, cooling)
 		}
-		return nil, "", ErrNoPeer
+		return peerPick{}, ErrNoPeer
 	}
 	sort.SliceStable(cands, func(i, j int) bool {
 		ri, rj := deviceRank(cands[i].adv.Capacity.Device), deviceRank(cands[j].adv.Capacity.Device)
@@ -209,9 +210,10 @@ func (c *Caller) pickEmbedPeer(ctx context.Context) (*serviceborrow.PeerConn, st
 		}
 		return cands[i].pc.MeshIP < cands[j].pc.MeshIP
 	})
-	best := cands[0]
+	preferred, allBusy := preferFresh(cands, func(cd cand) string { return cd.pc.MeshIP }, c.recentlyBusy)
+	best := preferred[0]
 	c.cachePeer(cacheEmbed, best.pc, best.adv.Identity.Model)
-	return best.pc, best.adv.Identity.Model, nil
+	return peerPick{conn: best.pc, model: best.adv.Identity.Model, allBusy: allBusy}, nil
 }
 
 // deviceRank prefers a GPU peer (advisory, never a trust input).
@@ -341,20 +343,21 @@ func decodeChat(body []byte) (string, string, error) {
 }
 
 // pickChatPeer returns the cached peer, or the first verified peer (in model,
-// then address order) that advertises the wanted model.
-func (c *Caller) pickChatPeer(ctx context.Context) (*serviceborrow.PeerConn, string, error) {
-	if cp, ok := c.cachedPeer(cacheChat); ok {
-		return cp.conn, cp.model, nil
+// then address order) that advertises the wanted model, skipping peers that
+// just answered busy when another eligible peer is left.
+func (c *Caller) pickChatPeer(ctx context.Context) (peerPick, error) {
+	if cp, ok := c.cachedPeer(cacheChat); ok && !c.recentlyBusy(cp.conn.MeshIP) {
+		return peerPick{conn: cp.conn, model: cp.model}, nil
 	}
 	if c.o.ChatModels == nil {
-		return nil, "", ErrNoPeer
+		return peerPick{}, ErrNoPeer
 	}
 	models, err := c.o.ChatModels(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
+			return peerPick{}, ctx.Err()
 		}
-		return nil, "", fmt.Errorf("%w: could not discover peer models", ErrNoPeer)
+		return peerPick{}, fmt.Errorf("%w: could not discover peer models", ErrNoPeer)
 	}
 	want := strings.TrimSpace(c.o.ChatModel)
 	var cands []mesh.ServedModel
@@ -368,6 +371,7 @@ func (c *Caller) pickChatPeer(ctx context.Context) (*serviceborrow.PeerConn, str
 		cands = append(cands, m)
 	}
 	sortCandidates(cands)
+	cands, allBusy := preferFresh(cands, func(m mesh.ServedModel) string { return m.IP }, c.recentlyBusy)
 	tried := map[string]bool{}
 	cooling := 0
 	for _, m := range cands {
@@ -382,7 +386,7 @@ func (c *Caller) pickChatPeer(ctx context.Context) (*serviceborrow.PeerConn, str
 		pc, err := c.connect(ctx, m.IP)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, "", ctx.Err()
+				return peerPick{}, ctx.Err()
 			}
 			c.m.peersRefused.Add(1)
 			c.coolDown(m.IP, cacheChat)
@@ -390,10 +394,10 @@ func (c *Caller) pickChatPeer(ctx context.Context) (*serviceborrow.PeerConn, str
 			continue
 		}
 		c.cachePeer(cacheChat, pc, m.Model)
-		return pc, m.Model, nil
+		return peerPick{conn: pc, model: m.Model, allBusy: allBusy}, nil
 	}
 	if cooling > 0 {
-		return nil, "", fmt.Errorf("%w: %d peer(s) skipped for a cool-down after a failed or refused connection", ErrNoPeer, cooling)
+		return peerPick{}, fmt.Errorf("%w: %d peer(s) skipped for a cool-down after a failed or refused connection", ErrNoPeer, cooling)
 	}
-	return nil, "", ErrNoPeer
+	return peerPick{}, ErrNoPeer
 }

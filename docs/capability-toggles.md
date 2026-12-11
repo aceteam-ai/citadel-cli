@@ -247,9 +247,11 @@ flight, or while a batch call already runs, a new batch call gets `429` with
 `Retry-After` and `X-Citadel-Queue-Depth`. The shed
 happens before any usage reservation, receipt, model swap or engine contact. A
 batch chat call is never allowed to swap a stopped model in. Unmarked requests
-are served exactly as before. The caller backs off exponentially with jitter
-(capped), honours its deadline and cancellation, bounds each attempt, cools a
-failing peer down, and caps its own concurrency.
+are served exactly as before. On a busy answer the caller tries another
+eligible peer at once and remembers the busy one for a short while; it backs
+off exponentially with jitter (capped) only when every eligible peer is busy.
+It honours its deadline and cancellation, bounds each attempt, cools a failing
+peer down, and caps its own concurrency.
 
 Neither side logs request or response bodies. The serving work record keeps
 byte counts and a request count only; the caller writes no usage of its own, so

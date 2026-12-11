@@ -18,10 +18,14 @@
 //
 // Every request is marked serviceborrow.PriorityBatch. A serving gateway sheds
 // batch work while anything else is in flight (429 + Retry-After +
-// HeaderQueueDepth). The caller then backs off exponentially with jitter, up
-// to MaxBackoff and MaxAttempts, honours its context deadline (a typed
-// *TimeoutError) and cancellation, runs at most MaxInFlight calls at once, and
-// paces its next call when a successful response reports a deep queue.
+// HeaderQueueDepth). On a busy answer the caller remembers that peer as
+// recently busy, drops it from its cache and tries the next eligible peer at
+// once, so one loaded node never holds the call while another sits idle. It
+// backs off exponentially with jitter, up to MaxBackoff and MaxAttempts, only
+// when every eligible peer answers busy. It honours its context deadline (a
+// typed *TimeoutError) and cancellation, runs at most MaxInFlight calls at
+// once, and paces its next call when a successful response reports a deep
+// queue.
 //
 // # Failure isolation
 //
@@ -64,8 +68,8 @@ var (
 	// ErrNoPeer means no verified same-owner peer currently offers a matching
 	// service. Nothing else (no hosted or central endpoint) is attempted.
 	ErrNoPeer = errors.New("peercompute: no eligible same-owner peer")
-	// ErrBusy means every attempt found the peer busy and MaxAttempts ran out
-	// before the deadline did.
+	// ErrBusy means every eligible peer stayed busy for every attempt and
+	// MaxAttempts ran out before the deadline did.
 	ErrBusy = errors.New("peercompute: peer stayed busy for every attempt")
 	// ErrPeerFailed means the last attempt failed on the peer side (transport
 	// error or a non-busy 5xx) and MaxAttempts ran out.
@@ -113,6 +117,11 @@ const (
 	// serving gateway's 120s write timeout, so a peer that has not answered by
 	// then is not working on the call.
 	DefaultAttemptTimeout = 150 * time.Second
+
+	// busyHold is how long a peer that answered busy is passed over for a peer
+	// that has not. It is shorter than PeerCooldown: a busy peer is healthy, and
+	// it is retried once every eligible peer has answered busy.
+	busyHold = 10 * time.Second
 
 	// maxChatRequestBytes matches the serving gateway's chat body bound; a
 	// larger body would be cut there, so it is refused here.
@@ -206,6 +215,7 @@ type Caller struct {
 
 	mu        sync.Mutex
 	cooldown  map[string]time.Time // mesh IP -> not before
+	busy      map[string]time.Time // mesh IP -> recently answered busy until
 	cached    map[string]cachedPeer
 	notBefore time.Time // pacing after a deep-queue response
 }
@@ -272,6 +282,7 @@ func New(o Options) (*Caller, error) {
 		sem:      make(chan struct{}, o.MaxInFlight),
 		jobPfx:   "peercompute-" + hex.EncodeToString(b[:]),
 		cooldown: map[string]time.Time{},
+		busy:     map[string]time.Time{},
 		cached:   map[string]cachedPeer{},
 	}, nil
 }
@@ -305,7 +316,7 @@ type outcome int
 
 const (
 	outOK       outcome = iota
-	outBusy             // 429/503: back off, peer stays eligible
+	outBusy             // 429/503: pass the peer over, try another; back off only when all are busy
 	outPeerFail         // transport error or other 5xx: cool the peer down
 	outFatal            // the request itself is wrong: stop
 )
@@ -319,11 +330,20 @@ type attemptResult struct {
 	err        error
 }
 
-// peerPicker returns a verified peer for one attempt.
-type peerPicker func(ctx context.Context) (*serviceborrow.PeerConn, string, error)
+// peerPick is the peer one attempt goes to. allBusy means every eligible peer
+// has just answered busy and this is the best of them.
+type peerPick struct {
+	conn    *serviceborrow.PeerConn
+	model   string
+	allBusy bool
+}
 
-// run is the shared retry loop: cap concurrency, pace, pick a peer, send, and
-// back off with jitter on busy. send must not log or return bodies.
+// peerPicker returns a verified peer for one attempt.
+type peerPicker func(ctx context.Context) (peerPick, error)
+
+// run is the shared retry loop: cap concurrency, pace, pick a peer, send, pass
+// a busy peer over for the next eligible one, and back off with jitter only
+// when every eligible peer is busy. send must not log or return bodies.
 func (c *Caller) run(ctx context.Context, op, cacheKey string, pick peerPicker, send func(ctx context.Context, pc *serviceborrow.PeerConn, model string) attemptResult) error {
 	c.m.calls.Add(1)
 	if err := c.acquire(ctx, op); err != nil {
@@ -332,17 +352,28 @@ func (c *Caller) run(ctx context.Context, op, cacheKey string, pick peerPicker, 
 	defer func() { <-c.sem }()
 
 	lastStatus := 0
+	lastRetryAfter := time.Duration(0)
 	for attempt := 1; ; attempt++ {
 		if err := c.waitPace(ctx, op, attempt, lastStatus); err != nil {
 			return err
 		}
-		pc, model, err := pick(ctx)
+		pr, err := pick(ctx)
 		if err != nil {
 			if errors.Is(err, ErrNoPeer) {
 				c.m.noPeer.Add(1)
 			}
 			return c.ctxErr(ctx, op, attempt, lastStatus, err)
 		}
+		if pr.allBusy {
+			// No eligible peer is free: back off before retrying one of them
+			// rather than failing the call.
+			d := c.backoff(attempt, lastRetryAfter)
+			c.logf("peercompute: %s attempt %d: every eligible peer busy; backing off %s", op, attempt, d.Round(time.Millisecond))
+			if err := c.wait(ctx, op, attempt, lastStatus, d); err != nil {
+				return err
+			}
+		}
+		pc, model := pr.conn, pr.model
 		c.m.attempts.Add(1)
 		actx, cancel := context.WithTimeout(ctx, c.o.AttemptTimeout)
 		res := send(actx, pc, model)
@@ -356,6 +387,7 @@ func (c *Caller) run(ctx context.Context, op, cacheKey string, pick peerPicker, 
 		switch res.class {
 		case outOK:
 			c.m.successes.Add(1)
+			c.clearBusy(pc.MeshIP)
 			if res.queueDepth >= c.o.QueueDepthPause {
 				c.setPace(c.backoff(1, 0))
 			}
@@ -364,6 +396,9 @@ func (c *Caller) run(ctx context.Context, op, cacheKey string, pick peerPicker, 
 			return res.err
 		case outBusy:
 			c.m.busy.Add(1)
+			c.markBusy(pc.MeshIP, cacheKey)
+			lastRetryAfter = res.retryAfter
+			c.logf("peercompute: %s attempt %d: peer %s busy (status %d); trying another eligible peer", op, attempt, pc.NodeName, res.status)
 		case outPeerFail:
 			c.m.peerFailures.Add(1)
 			c.coolDown(pc.MeshIP, cacheKey)
@@ -378,14 +413,9 @@ func (c *Caller) run(ctx context.Context, op, cacheKey string, pick peerPicker, 
 			}
 			return fmt.Errorf("%w (%s, %d attempts, last status %d)", ErrPeerFailed, op, attempt, res.status)
 		}
-		if res.class == outPeerFail {
-			continue // move to the next eligible peer at once
-		}
-		d := c.backoff(attempt, res.retryAfter)
-		c.logf("peercompute: %s attempt %d: peer %s busy (status %d); backing off %s", op, attempt, pc.NodeName, res.status, d.Round(time.Millisecond))
-		if err := c.wait(ctx, op, attempt, lastStatus, d); err != nil {
-			return err
-		}
+		// A failed peer is cooled down and a busy one is passed over: the next
+		// pick moves to another eligible peer at once, or reports allBusy and
+		// backs off first when there is none.
 	}
 }
 
@@ -482,6 +512,56 @@ func (c *Caller) coolDown(ip, cacheKey string) {
 	if cp, ok := c.cached[cacheKey]; ok && cp.conn.MeshIP == ip {
 		delete(c.cached, cacheKey)
 	}
+}
+
+// markBusy remembers a peer that answered busy and drops it from the cache, so
+// the next pick prefers another eligible peer. This is not a failure cool-down:
+// a busy peer is healthy and is retried, after a back-off, when it is the best
+// remaining candidate.
+func (c *Caller) markBusy(ip, cacheKey string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.busy[ip] = c.o.now().Add(busyHold)
+	if cp, ok := c.cached[cacheKey]; ok && cp.conn.MeshIP == ip {
+		delete(c.cached, cacheKey)
+	}
+}
+
+// recentlyBusy reports whether ip answered busy within busyHold.
+func (c *Caller) recentlyBusy(ip string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until, ok := c.busy[ip]
+	if !ok {
+		return false
+	}
+	if c.o.now().Before(until) {
+		return true
+	}
+	delete(c.busy, ip)
+	return false
+}
+
+// clearBusy forgets a recent busy answer: the peer has served a call since.
+func (c *Caller) clearBusy(ip string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.busy, ip)
+}
+
+// preferFresh puts candidates whose peer has not just answered busy first, and
+// reports whether every candidate is recently busy.
+func preferFresh[T any](cands []T, ip func(T) string, isBusy func(string) bool) ([]T, bool) {
+	fresh := make([]T, 0, len(cands))
+	var busy []T
+	for _, cand := range cands {
+		if isBusy(ip(cand)) {
+			busy = append(busy, cand)
+			continue
+		}
+		fresh = append(fresh, cand)
+	}
+	return append(fresh, busy...), len(fresh) == 0 && len(busy) > 0
 }
 
 func (c *Caller) coolingDown(ip string) bool {
