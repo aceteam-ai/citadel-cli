@@ -30,6 +30,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsestream"
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
+	"github.com/aceteam-ai/citadel-cli/internal/localcobrowse"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodevault"
@@ -51,14 +52,15 @@ const (
 	// Session-scoped CDP scripting actions (issue #978). Each requires
 	// "session_id"; see startSession's PIN handling note -- none of these read
 	// or touch "pin" at all, since they operate on an already-running session.
-	CobrowseSessionActionNavigate   = "navigate"
-	CobrowseSessionActionScreenshot = "screenshot"
-	CobrowseSessionActionClick      = "click"
-	CobrowseSessionActionType       = "type"
-	CobrowseSessionActionSelect     = "select"
-	CobrowseSessionActionKey        = "key"
-	CobrowseSessionActionScroll     = "scroll"
-	CobrowseSessionActionExtract    = "extract"
+	CobrowseSessionActionNavigate      = "navigate"
+	CobrowseSessionActionScreenshot    = "screenshot"
+	CobrowseSessionActionClick         = "click"
+	CobrowseSessionActionInspectTarget = "inspect_target"
+	CobrowseSessionActionType          = "type"
+	CobrowseSessionActionSelect        = "select"
+	CobrowseSessionActionKey           = "key"
+	CobrowseSessionActionScroll        = "scroll"
+	CobrowseSessionActionExtract       = "extract"
 	// Driver arbitration actions (issue #978): hand a session's scripting
 	// control to the human, or return it to the agent.
 	CobrowseSessionActionHandoff = "handoff"
@@ -133,7 +135,7 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract:
+	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget:
 		if id != "" && tracked {
 			err = mgr.WithTargetAssertion(id, "", run)
 		} else {
@@ -244,6 +246,9 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if name == "" {
 			return nil, fmt.Errorf("reset requires a 'profile' field")
 		}
+		if err := RestrictGenericCobrowse(name); err != nil {
+			return nil, err
+		}
 		if err := cobrowseprofile.Reset(network.GetNodeConfigDir(), name); err != nil {
 			return nil, err
 		}
@@ -306,11 +311,42 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if selector == "" && !hasCoords {
 			return nil, fmt.Errorf("click requires a 'selector' field or both 'x' and 'y' fields")
 		}
-		st, err := mgr.Click(id, selector, x, y)
+		var st platform.CobrowseSessionStatus
+		if expected, guarded := job.Payload["expected_target_token"]; guarded {
+			st, err = mgr.ClickGuarded(id, selector, x, y, expected)
+		} else {
+			st, err = mgr.Click(id, selector, x, y)
+		}
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
 		}
 		return sessionStatusResult(st)
+
+	case CobrowseSessionActionInspectTarget:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("inspect_target requires a 'session_id' field")
+		}
+		kind := job.Payload["kind"]
+		if kind == "" {
+			kind = "click"
+		}
+		if kind != "click" && kind != "key" && kind != "type" && kind != "select" {
+			return nil, fmt.Errorf("inspect_target has an unsupported kind")
+		}
+		selector := job.Payload["selector"]
+		x, y, hasCoords, err := parseClickCoords(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		if kind == "click" && (selector == "") == !hasCoords {
+			return nil, fmt.Errorf("inspect_target requires exactly one selector or coordinate pair")
+		}
+		info, err := mgr.InspectTarget(id, platform.TargetProbe{Kind: kind, Selector: selector, X: x, Y: y})
+		if err != nil {
+			return nil, err
+		}
+		return targetProbeResult(info, kind)
 
 	case CobrowseSessionActionType:
 		id, text, opts, err := parseTypeAction(job.Payload)
@@ -487,6 +523,30 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 	}
 }
 
+func targetProbeResult(info platform.TargetInfo, kind string) ([]byte, error) {
+	out, err := json.Marshal(info)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Resolved {
+		return out, nil
+	}
+	if info.GuardToken == "" {
+		return nil, platform.ErrTargetChanged
+	}
+	var result map[string]any
+	if err := json.Unmarshal(out, &result); err != nil {
+		return nil, err
+	}
+	if kind == "click" {
+		if localcobrowse.GuardedTopLevelGET(info) {
+			result["top_level_get"] = true
+			result["in_form"] = false
+		}
+	}
+	return json.Marshal(result)
+}
+
 // parseClickCoords reads the optional "x"/"y" payload fields as an explicit
 // viewport coordinate. Both must be present and numeric for hasCoords to be
 // true; a payload with neither field simply reports hasCoords=false (the
@@ -563,6 +623,9 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 		return sessionStatusResult(mgr.WithPageSignals(st))
 	}
 
+	if err := RestrictGenericCobrowse(name); err != nil {
+		return nil, err
+	}
 	pin := job.Payload["pin"]
 	if pin == "" {
 		return nil, fmt.Errorf("a 'pin' is required to open persistent profile %q", name)

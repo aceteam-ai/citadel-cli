@@ -20,9 +20,108 @@ the same computer, with you in charge:
   browser's own background updates and syncing are turned off.
 
 Citadel is source-available under the Elastic License 2.0, and free to use and
-self-host. This page walks through Windows 10 and 11. Co-browse also runs on
-macOS and Linux; see [What you need](#what-you-need) for each system. The setup
-steps below are written for Windows and PowerShell.
+self-host. Start with the [macOS quickstart](#macos-quickstart) below, or follow
+the Windows 10 and 11 steps that follow it. Co-browse also runs on Linux; see
+[What you need](#what-you-need) for each system. Linux setup instructions are
+coming.
+
+## macOS quickstart
+
+Use your own standard macOS account on an Apple Silicon Mac. Install Chrome or
+Edge first. Local browsing runs on this Mac and does not need an AceTeam
+account, Docker, Podman, or administrator access. To let an AceTeam phone agent
+use this Mac later, connect it separately from the setup page.
+
+### Install and connect
+
+1. Install the current per-user release in Terminal. This installer downloads
+   the macOS archive, checks its SHA-256 against the release checksums, checks
+   the binary's Apple signature and notarization, and puts `citadel` in
+   `~/.local/bin`. It refuses to install a binary that fails those checks:
+
+   ```bash
+   bash -o pipefail -c 'curl -fsSL https://get.aceteam.ai/citadel.sh | bash'
+   "$HOME/.local/bin/citadel" local doctor
+   "$HOME/.local/bin/citadel" local setup
+   ```
+
+   Run only these three commands. The installer may print a `citadel init`
+   next step; do not run it, `citadel login`, or `citadel work`. Local browsing
+   does not need them, and they would enroll this Mac and start a background
+   worker without the browse-only permissions and public-website guard that
+   the setup page applies. To connect to AceTeam, use the setup page in step 3.
+
+   Because the installer has already checked the signature and notarization,
+   macOS should not block Citadel. If the installer refuses the download, or
+   macOS blocks Citadel anyway, stop and report the exact message as a
+   [Citadel issue](https://github.com/aceteam-ai/citadel-cli/issues). Do not
+   choose **Open Anyway**, disable Gatekeeper, or remove the quarantine
+   attribute. A block here means something is wrong, for example the file is
+   not the one the installer checked.
+2. On the setup page, press **Run the full check**. In the **Agent apps**
+   card, press **Connect** next to Codex, Claude Code, or Claude Desktop. This
+   writes only that app's Citadel MCP entry and backs up its old settings. Fully quit
+   and reopen the app, then ask it to open a public website with Citadel.
+   Approve the site in the local viewer. Claude Desktop chat cannot run the
+   install commands, so do the Terminal steps yourself and use this button.
+3. Optional: in the **AceTeam** card (marked Optional), press
+   **Connect to AceTeam...** and approve the code in the intended account and
+   organization. On this Mac the page still calls the computer a “PC”.
+   Registration alone does not start the background worker. Press
+   **Make available** only if you want a phone agent to reach this Mac. The
+   button installs and starts a per-user LaunchAgent. It runs when you sign in, not before login. Check
+   that every displayed step succeeds, then run
+   `"$HOME/.local/bin/citadel" local doctor` to check the worker.
+4. In **System Settings > General > Login Items & Extensions**, leave the
+   Citadel background item on if you want the worker to return after sign-in.
+   If it is off, turn it on there; the setup page cannot override that switch.
+   To leave the network, press **Disconnect...** in the setup page's
+   **AceTeam** card, confirm **Disconnect** in the dialog, and check that its
+   worker-stop, autostart-removal, and logout steps all succeed. Local browsing keeps working. To stop the worker without logging
+   out, run `"$HOME/.local/bin/citadel" worker stop`; it can return at the next
+   sign-in until `worker autostart disable` is run.
+
+### Let your agent set it up on macOS
+
+Paste the following into Codex or Claude Code. You handle any macOS security
+prompt and the optional account connection yourself.
+
+```text
+Set up Citadel local browse on this Mac. Do not use sudo or change macOS
+security settings. Run these commands in bash, one at a time:
+
+  bash -o pipefail -c 'curl -fsSL https://get.aceteam.ai/citadel.sh | bash'
+  "$HOME/.local/bin/citadel" local doctor
+
+If you are Codex, then run:
+
+  "$HOME/.local/bin/citadel" local config codex --write --yes
+
+If you are Claude Code, then run:
+
+  "$HOME/.local/bin/citadel" local config claude-code --write --yes
+
+Do not run both config commands. Run only the commands above. Do not run
+citadel init, citadel login, citadel work, or any other command the
+installer suggests. If a command fails, the installer refuses the download,
+or macOS blocks the app, stop and show me the exact message. I will report
+it; do not try to get around it. Do not choose Open Anyway, remove
+quarantine, disable Gatekeeper, add --replace, or use another browser tool
+as a workaround.
+
+When the commands succeed, tell me to quit and reopen this agent app. Then
+use only Citadel's tools to open a public test site. Wait for me to approve
+the site in the local viewer. At a login or payment page, hand the browser
+back to me and wait. Do not ask for passwords.
+```
+
+To connect this Mac to AceTeam after local browsing works, I open
+`"$HOME/.local/bin/citadel" local setup` and use the page's account and worker
+buttons myself. The agent setup block does not enroll the Mac or grant file or
+command permissions. Before relying on phone access, try a session with a
+disposable public test page: deny an action, approve one, hand the browser to
+yourself and back, and stop the session. Check its audit trail before using a
+real account.
 
 ## Let your agent set it up
 
