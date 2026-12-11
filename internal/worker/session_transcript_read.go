@@ -111,9 +111,10 @@ var transcriptSelectorKeys = map[string]bool{
 	"id": true, "dir": true, "root": true,
 }
 
-// A cursor is a file offset (t1) or, for opencode's database, a row position:
-// creation time and row id (o1). Both end in a checksum the reader verifies.
-var transcriptCursorPattern = regexp.MustCompile(`^(t1\.[0-9]{1,19}\.[ls]|o1\.[0-9]{1,19}\.[A-Za-z0-9_~-]{1,128})\.[0-9a-f]{8}$`)
+// A cursor is a file offset (t1) or, for a conversation database, a row
+// position: creation time and row id (o1 for opencode, a1 for Antigravity).
+// Each ends in a checksum the reader verifies.
+var transcriptCursorPattern = regexp.MustCompile(`^(t1\.[0-9]{1,19}\.[ls]|o1\.[0-9]{1,19}\.[A-Za-z0-9_~-]{1,128}|a1\.[0-9]{1,19}\.[A-Za-z0-9_~-]{1,128})\.[0-9a-f]{8}$`)
 
 // JobReadBudget is the file bytes one remote read may touch, a quarter of the
 // local command's. A first page also reads at most the reader's 4 MiB summary
