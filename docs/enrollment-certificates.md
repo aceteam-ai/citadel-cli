@@ -53,9 +53,10 @@ retaining the current authorization and link without an authkey-only child login
 Whoami, including its JSON/cache output, and doctor report local certificate
 presence and whether its SubjectPublicKeyInfo matches the signing key. Presence
 and match are nullable when unavailable. Invalid, missing, unreadable, expired
-and not-yet-valid leaves remain distinguishable. Inspection never generates a
-new key; it preserves the convergent store's existing read-through adoption of an
-already registered legacy identity.
+and not-yet-valid leaves remain distinguishable. Inspection reads only files
+already present in the convergent identity directory. It does not generate a
+key or adopt a legacy identity; signing and enrollment paths retain their
+existing reconciliation behavior.
 
 These checks do not establish CA trust, revocation, enrollment membership or a
 verified receipt. They perform no remote verification. Certificate diagnostics

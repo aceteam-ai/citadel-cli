@@ -1,6 +1,7 @@
 package nodeidentity
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -122,7 +123,7 @@ func TestInspectCertificateReportsLocalSPKIAndValidity(t *testing.T) {
 	}
 }
 
-func TestInspectCertificateAdoptsExistingLegacyIdentityBeforeComparison(t *testing.T) {
+func TestInspectCertificateLeavesLegacyAndConvergentIdentityUnchanged(t *testing.T) {
 	legacy := New(t.TempDir())
 	key, err := legacy.GetOrCreateKey()
 	if err != nil {
@@ -133,14 +134,36 @@ func TestInspectCertificateAdoptsExistingLegacyIdentityBeforeComparison(t *testi
 		t.Fatal(err)
 	}
 	store := &Store{dir: filepath.Join(t.TempDir(), "convergent"), legacyDir: legacy.Dir()}
-	got := store.InspectCertificate(now)
-	if got.State != "local_match" || got.LeafPresent == nil || !*got.LeafPresent || got.SPKIMatchesSigner == nil || !*got.SPKIMatchesSigner {
-		t.Fatal("legacy identity was diagnosed before convergence")
+	local := New(store.Dir())
+	if _, err := local.GetOrCreateKey(); err != nil {
+		t.Fatal(err)
 	}
-	old, _ := os.ReadFile(legacy.KeyPath())
-	current, _ := os.ReadFile(store.KeyPath())
-	if string(old) != string(current) {
-		t.Fatal("diagnostic minted a replacement identity")
+	before, err := os.ReadFile(local.KeyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyBefore, err := os.ReadFile(legacy.KeyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(before, legacyBefore) {
+		t.Fatal("fixture keys must differ")
+	}
+	got := store.InspectCertificate(now)
+	if got.State != "missing_leaf" || got.LeafPresent == nil || *got.LeafPresent || got.SigningKeyPresent == nil || !*got.SigningKeyPresent {
+		t.Fatal("diagnostic read through the legacy identity")
+	}
+	entries, err := os.ReadDir(store.Dir())
+	if err != nil || len(entries) != 1 || entries[0].Name() != "node.key" {
+		t.Fatal("diagnostic changed convergent identity entries", err)
+	}
+	current, err := os.ReadFile(store.KeyPath())
+	if err != nil || !bytes.Equal(before, current) {
+		t.Fatal("diagnostic changed convergent signing key", err)
+	}
+	legacyAfter, err := os.ReadFile(legacy.KeyPath())
+	if err != nil || !bytes.Equal(legacyBefore, legacyAfter) {
+		t.Fatal("diagnostic changed legacy signing key", err)
 	}
 }
 

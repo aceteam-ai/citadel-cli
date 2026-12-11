@@ -13,6 +13,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
 func enrollmentIdentityFixture(t *testing.T) *nodeidentity.Store {
@@ -254,6 +255,100 @@ func TestCertificateDiagnosticsRenderWithoutClaimingRemoteVerification(t *testin
 		if strings.Contains(text, store.Dir()) || strings.Contains(text, "PRIVATE KEY") {
 			t.Fatal("diagnostic exposed storage details")
 		}
+	}
+}
+
+func TestDoctorAndWhoamiCertificateStatusLeaveLegacyIdentityUntouched(t *testing.T) {
+	nodeRoot, legacyRoot := t.TempDir(), t.TempDir()
+	restore, err := platform.OverrideConfigDirectoryForTesting(legacyRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := restore(); err != nil {
+			t.Error(err)
+		}
+	})
+	previousDir, previousStore := nodeConfigDirFn, loginIdentityStore
+	nodeConfigDirFn = func() string { return nodeRoot }
+	loginIdentityStore = func() *nodeidentity.Store { return nodeidentity.Convergent(nodeRoot) }
+	t.Cleanup(func() { nodeConfigDirFn, loginIdentityStore = previousDir, previousStore })
+
+	local := nodeidentity.New(filepath.Join(nodeRoot, "identity"))
+	legacy := nodeidentity.New(filepath.Join(legacyRoot, "identity"))
+	if _, err := local.GetOrCreateKey(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.GetOrCreateKey(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(local.KeyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyBefore, err := os.ReadFile(legacy.KeyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(before, legacyBefore) {
+		t.Fatal("fixture keys must differ")
+	}
+
+	for _, render := range []func(*nodeidentity.CertificateStatus){
+		func(status *nodeidentity.CertificateStatus) {
+			var output bytes.Buffer
+			renderDoctorReport(&output, doctorReport{certificate: status})
+		},
+		func(status *nodeidentity.CertificateStatus) {
+			var output bytes.Buffer
+			renderIdentity(&output, NodeIdentity{Certificate: status})
+		},
+	} {
+		status := readNodeCertificateStatus()
+		if status.State != "missing_leaf" {
+			t.Fatalf("diagnostic adopted legacy leaf: %s", status.State)
+		}
+		render(&status)
+		entries, err := os.ReadDir(local.Dir())
+		if err != nil || len(entries) != 1 || entries[0].Name() != "node.key" {
+			t.Fatalf("diagnostic changed identity entries: %v", err)
+		}
+		after, err := os.ReadFile(local.KeyPath())
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("diagnostic changed signing key: %v", err)
+		}
+		legacyAfter, err := os.ReadFile(legacy.KeyPath())
+		if err != nil || !bytes.Equal(legacyBefore, legacyAfter) {
+			t.Fatalf("diagnostic changed legacy key: %v", err)
+		}
+	}
+}
+
+func TestLinkedEnrollmentContinuesWhenLoginUIDClearFails(t *testing.T) {
+	store := enrollmentIdentityFixture(t)
+	configPath := filepath.Join(nodeConfigDirFn(), "config.yaml")
+	badConfig := []byte("login_node_uid: [unterminated\n")
+	if err := os.WriteFile(configPath, badConfig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldWarn := deviceLinkWarnFn
+	var warnings []string
+	deviceLinkWarnFn = func(msg string) { warnings = append(warnings, msg) }
+	t.Cleanup(func() { deviceLinkWarnFn = oldWarn })
+	linked := 0
+	result := &DeviceAuthResult{}
+	if err := finishDeviceEnrollmentLink(result, func(*DeviceAuthResult) error { linked++; return nil }); err != nil {
+		t.Fatalf("completed link failed on corrupt local config: %v", err)
+	}
+	if linked != 1 || len(warnings) != 1 || !strings.Contains(warnings[0], "device linked") {
+		t.Fatal("completed link did not warn and continue")
+	}
+	current, err := os.ReadFile(configPath)
+	if err != nil || !bytes.Equal(current, badConfig) {
+		t.Fatalf("corrupt config changed: %v", err)
+	}
+	if store.HasLeaf() {
+		t.Fatal("disabled certificate enrollment stored a leaf")
 	}
 }
 

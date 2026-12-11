@@ -19,8 +19,8 @@ type CertificateStatus struct {
 	NotAfter          *time.Time `json:"not_after,omitempty"`
 }
 
-// InspectCertificate never generates a key. Convergent stores retain their
-// existing read-through adoption of a previously registered legacy identity.
+// InspectCertificate reads only the files already present in the store's
+// directory. It never reconciles a legacy identity or generates a key.
 // Errors are represented by static states, without key paths or PEM material.
 func (s *Store) InspectCertificate(now time.Time) CertificateStatus {
 	report := CertificateStatus{State: "missing_leaf"}
@@ -28,14 +28,17 @@ func (s *Store) InspectCertificate(now time.Time) CertificateStatus {
 		report.State = "unavailable"
 		return report
 	}
-	public, keyErr := s.PublicKey()
-	report.SigningKeyPresent = identityFilePresence(s.KeyPath())
+	// PublicKey and LoadLeaf perform legacy read-through on convergent stores.
+	// A local-only store preserves their parsing without any write path.
+	local := New(s.Dir())
+	public, keyErr := local.PublicKey()
+	report.SigningKeyPresent = identityFilePresence(local.KeyPath())
 	if keyErr == nil && public != nil {
 		present := true
 		report.SigningKeyPresent = &present
 	}
-	leaf, leafErr := s.LoadLeaf()
-	report.LeafPresent = identityFilePresence(s.LeafPath())
+	leaf, leafErr := local.LoadLeaf()
+	report.LeafPresent = identityFilePresence(local.LeafPath())
 	if leafErr != nil {
 		if errors.Is(leafErr, os.ErrNotExist) {
 			return report

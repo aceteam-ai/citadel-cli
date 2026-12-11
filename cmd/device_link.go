@@ -62,7 +62,7 @@ func completeDeviceEnrollment(result *DeviceAuthResult) error {
 }
 
 // A completed init, enroll or Control Center device grant uses the operator's
-// display hostname. Only after this grant has linked: retire a prior CSR
+// display hostname. Only after this grant has linked: try to retire a prior CSR
 // login's serving-name override, then persist the grant's certificate. A grant
 // refused by an admission check (init's org check) or by the link never
 // reaches this point, so it leaves no leaf on disk.
@@ -71,7 +71,7 @@ func finishDeviceEnrollmentLink(result *DeviceAuthResult, link func(*DeviceAuthR
 		return err
 	}
 	if err := clearLoginNodeUID(); err != nil {
-		return fmt.Errorf("clear stale login serving name: %w", err)
+		deviceLinkWarnFn("Warning: device linked, but the previous login serving name could not be cleared from local config.")
 	}
 	acceptLinkedDeviceIdentity(result)
 	return nil
