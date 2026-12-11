@@ -463,6 +463,7 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 		return h.failure(fmt.Errorf("unsupported backend: %s", payload.Backend)), nil
 	}
 	attachSampling(payload, result)
+	ensureUsage(result)
 	h.applyTrustEngine(payload, job.ID, result)
 	return result, err
 }
@@ -659,6 +660,7 @@ func (h *LLMInferenceHandler) executeCompletions(ctx context.Context, stream Str
 	if len(payload.Stop) > 0 {
 		reqPayload["stop"] = payload.Stop
 	}
+	requestStreamUsage(reqPayload)
 
 	resp, err := h.postJSON(ctx, baseURL+"/v1/completions", reqPayload)
 	if err != nil {
@@ -682,6 +684,8 @@ func (h *LLMInferenceHandler) streamCompletions(stream StreamWriter, body io.Rea
 	scanner := bufio.NewScanner(body)
 	chunkIndex := 0
 	var fullContent strings.Builder
+	var usage *engineUsage
+	finished := false
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -698,17 +702,23 @@ func (h *LLMInferenceHandler) streamCompletions(stream StreamWriter, body io.Rea
 				Text         string `json:"text"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
+			Usage *engineUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
 		}
-		if len(chunk.Choices) > 0 {
+		// The usage chunk (include_usage) follows the finish chunk with empty
+		// choices, so keep reading to [DONE] after the finish.
+		if chunk.Usage != nil {
+			usage = chunk.Usage
+		}
+		if len(chunk.Choices) > 0 && !finished {
 			text := chunk.Choices[0].Text
 			fullContent.WriteString(text)
 			stream.WriteChunk(text, chunkIndex)
 			chunkIndex++
 			if chunk.Choices[0].FinishReason != "" {
-				break
+				finished = true
 			}
 		}
 	}
@@ -718,6 +728,7 @@ func (h *LLMInferenceHandler) streamCompletions(stream StreamWriter, body io.Rea
 	return h.success(map[string]any{
 		"content":       fullContent.String(),
 		"finish_reason": "stop",
+		"usage":         usage.output(nil),
 	}), nil
 }
 
@@ -732,11 +743,8 @@ func (h *LLMInferenceHandler) bufferedCompletions(stream StreamWriter, body io.R
 			Text         string `json:"text"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-			TotalTokens      int `json:"total_tokens"`
-		} `json:"usage"`
+		Usage   *engineUsage   `json:"usage"`
+		Timings *engineTimings `json:"timings"`
 	}
 	if err := json.Unmarshal(bodyBytes, &response); err != nil {
 		return h.failure(fmt.Errorf("failed to parse %s response: %w", engine, err)), nil
@@ -751,11 +759,7 @@ func (h *LLMInferenceHandler) bufferedCompletions(stream StreamWriter, body io.R
 	return h.success(map[string]any{
 		"content":       content,
 		"finish_reason": response.Choices[0].FinishReason,
-		"usage": map[string]any{
-			"prompt_tokens":     response.Usage.PromptTokens,
-			"completion_tokens": response.Usage.CompletionTokens,
-			"total_tokens":      response.Usage.TotalTokens,
-		},
+		"usage":         response.Usage.output(response.Timings),
 	}), nil
 }
 
@@ -814,6 +818,7 @@ func (h *LLMInferenceHandler) streamOllama(stream StreamWriter, body io.Reader) 
 	scanner := bufio.NewScanner(body)
 	chunkIndex := 0
 	var fullContent strings.Builder
+	var promptTokens, completionTokens int
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -821,8 +826,10 @@ func (h *LLMInferenceHandler) streamOllama(stream StreamWriter, body io.Reader) 
 			continue
 		}
 		var chunk struct {
-			Response string `json:"response"`
-			Done     bool   `json:"done"`
+			Response        string `json:"response"`
+			Done            bool   `json:"done"`
+			PromptEvalCount int    `json:"prompt_eval_count"`
+			EvalCount       int    `json:"eval_count"`
 		}
 		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
 			continue
@@ -831,6 +838,12 @@ func (h *LLMInferenceHandler) streamOllama(stream StreamWriter, body io.Reader) 
 			fullContent.WriteString(chunk.Response)
 			stream.WriteChunk(chunk.Response, chunkIndex)
 			chunkIndex++
+		}
+		if chunk.PromptEvalCount > 0 {
+			promptTokens = chunk.PromptEvalCount
+		}
+		if chunk.EvalCount > 0 {
+			completionTokens = chunk.EvalCount
 		}
 		if chunk.Done {
 			break
@@ -842,6 +855,7 @@ func (h *LLMInferenceHandler) streamOllama(stream StreamWriter, body io.Reader) 
 	return h.success(map[string]any{
 		"content":       fullContent.String(),
 		"finish_reason": "stop",
+		"usage":         ollamaUsage(promptTokens, completionTokens),
 	}), nil
 }
 
@@ -852,7 +866,9 @@ func (h *LLMInferenceHandler) bufferedOllama(stream StreamWriter, body io.Reader
 		return h.failure(err), nil
 	}
 	var response struct {
-		Response string `json:"response"`
+		Response        string `json:"response"`
+		PromptEvalCount int    `json:"prompt_eval_count"`
+		EvalCount       int    `json:"eval_count"`
 	}
 	if err := json.Unmarshal(bodyBytes, &response); err != nil {
 		return h.failure(fmt.Errorf("failed to parse Ollama response: %w", err)), nil
@@ -861,6 +877,7 @@ func (h *LLMInferenceHandler) bufferedOllama(stream StreamWriter, body io.Reader
 	return h.success(map[string]any{
 		"content":       response.Response,
 		"finish_reason": "stop",
+		"usage":         ollamaUsage(response.PromptEvalCount, response.EvalCount),
 	}), nil
 }
 
@@ -1394,6 +1411,7 @@ func (h *LLMInferenceHandler) streamLlamaCpp(stream StreamWriter, body io.Reader
 	scanner := bufio.NewScanner(body)
 	chunkIndex := 0
 	var fullContent strings.Builder
+	var counts llamaCppCounts
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -1405,6 +1423,7 @@ func (h *LLMInferenceHandler) streamLlamaCpp(stream StreamWriter, body io.Reader
 		var chunk struct {
 			Content string `json:"content"`
 			Stop    bool   `json:"stop"`
+			llamaCppCounts
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
@@ -1415,6 +1434,8 @@ func (h *LLMInferenceHandler) streamLlamaCpp(stream StreamWriter, body io.Reader
 			chunkIndex++
 		}
 		if chunk.Stop {
+			// The final chunk carries the request's token counts.
+			counts = chunk.llamaCppCounts
 			break
 		}
 	}
@@ -1424,6 +1445,7 @@ func (h *LLMInferenceHandler) streamLlamaCpp(stream StreamWriter, body io.Reader
 	return h.success(map[string]any{
 		"content":       fullContent.String(),
 		"finish_reason": "stop",
+		"usage":         counts.output(),
 	}), nil
 }
 
@@ -1435,6 +1457,7 @@ func (h *LLMInferenceHandler) bufferedLlamaCpp(stream StreamWriter, body io.Read
 	}
 	var response struct {
 		Content string `json:"content"`
+		llamaCppCounts
 	}
 	if err := json.Unmarshal(bodyBytes, &response); err != nil {
 		return h.failure(fmt.Errorf("failed to parse llama.cpp response: %w", err)), nil
@@ -1443,7 +1466,25 @@ func (h *LLMInferenceHandler) bufferedLlamaCpp(stream StreamWriter, body io.Read
 	return h.success(map[string]any{
 		"content":       response.Content,
 		"finish_reason": "stop",
+		"usage":         response.llamaCppCounts.output(),
 	}), nil
+}
+
+// llamaCppCounts are the token counts on a llama.cpp native /completion
+// response (buffered, or the final streamed chunk): tokens_evaluated is the
+// prompt, tokens_predicted the completion, timings.cache_n the cached prompt.
+type llamaCppCounts struct {
+	TokensEvaluated int            `json:"tokens_evaluated"`
+	TokensPredicted int            `json:"tokens_predicted"`
+	Timings         *engineTimings `json:"timings"`
+}
+
+func (c llamaCppCounts) output() map[string]any {
+	var cached *int
+	if c.Timings != nil {
+		cached = c.Timings.CacheN
+	}
+	return usageOutput(c.TokensEvaluated, c.TokensPredicted, 0, cached)
 }
 
 // executeChatCompletionsAt runs a chat-style inference against an OpenAI-
@@ -1550,6 +1591,7 @@ func (h *LLMInferenceHandler) executeChatCompletionsAt(ctx context.Context, stre
 	if effort := supportedReasoningEffort(payload); effort != "" {
 		reqPayload["reasoning_effort"] = effort
 	}
+	requestStreamUsage(reqPayload)
 
 	resp, err := h.postJSON(ctx, baseURL+"/v1/chat/completions", reqPayload)
 	if err != nil {
@@ -1821,6 +1863,9 @@ func (h *LLMInferenceHandler) streamChatCompletions(stream StreamWriter, body io
 	var reasoning strings.Builder
 	finishReason := "stop"
 	toolCalls := newToolCallAccumulator()
+	var usage *engineUsage
+	var timings *engineTimings
+	finished := false
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -1841,11 +1886,22 @@ func (h *LLMInferenceHandler) streamChatCompletions(stream StreamWriter, body io
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
+			Usage   *engineUsage   `json:"usage"`
+			Timings *engineTimings `json:"timings"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
 		}
-		if len(chunk.Choices) == 0 {
+		// With include_usage the usage chunk arrives after the finish chunk,
+		// with empty choices; llama.cpp also puts timings on its last chunk.
+		// So read to [DONE] and take counts from whichever chunk has them.
+		if chunk.Usage != nil {
+			usage = chunk.Usage
+		}
+		if chunk.Timings != nil {
+			timings = chunk.Timings
+		}
+		if len(chunk.Choices) == 0 || finished {
 			continue
 		}
 
@@ -1869,7 +1925,7 @@ func (h *LLMInferenceHandler) streamChatCompletions(stream StreamWriter, body io
 			if fr == "tool_calls" || (fr == "length" && reasoning.Len() > 0 && answer.Len() == 0) {
 				finishReason = fr
 			}
-			break
+			finished = true
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -1880,6 +1936,7 @@ func (h *LLMInferenceHandler) streamChatCompletions(stream StreamWriter, body io
 	output := map[string]any{
 		"content":       final,
 		"finish_reason": finishReason,
+		"usage":         usage.output(timings),
 	}
 	if reasoning.Len() > 0 {
 		output["reasoning_content"] = reasoning.String()
@@ -2044,11 +2101,8 @@ func parseChatCompletionResponse(bodyBytes []byte) (content, reasoning, finishRe
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-			TotalTokens      int `json:"total_tokens"`
-		} `json:"usage"`
+		Usage   *engineUsage   `json:"usage"`
+		Timings *engineTimings `json:"timings"`
 	}
 	if err := json.Unmarshal(bodyBytes, &response); err != nil {
 		return "", "", "", nil, nil, fmt.Errorf("failed to parse chat completions response: %w", err)
@@ -2067,11 +2121,7 @@ func parseChatCompletionResponse(bodyBytes []byte) (content, reasoning, finishRe
 		}
 	}
 
-	usage = map[string]any{
-		"prompt_tokens":     response.Usage.PromptTokens,
-		"completion_tokens": response.Usage.CompletionTokens,
-		"total_tokens":      response.Usage.TotalTokens,
-	}
+	usage = response.Usage.output(response.Timings)
 	return content, reasoning, finishReason, toolCalls, usage, nil
 }
 
