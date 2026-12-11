@@ -211,3 +211,46 @@ attaches that pin per dispatch (human-entered once vs stored for the session) is
 the web side's decision. Track alongside the mesh-ACL / cross-org work
 ([[citadel-mesh-security]] #5028): that work is about cross-org exposure, this is
 per-node owner consent.
+
+## Peer compute serving (`borrow-serve.yaml`)
+
+Peer-service borrowing lets a same-owner peer run embeddings (and
+transcription) on this node's loopback services over the mesh. Serving uses
+this node's GPU for another node's work, so it is **default-OFF** and opt-in
+per node. The toggle is a per-concern file in the node config directory:
+
+```yaml
+# <node config dir>/borrow-serve.yaml
+enabled: true    # serve /borrow/ routes to same-owner mesh peers; absent or false = off
+```
+
+Precedence, highest first:
+
+1. `enabled` set in `borrow-serve.yaml` (true or false) decides.
+2. If the file is unreadable or malformed, serving stays **off** and the worker
+   says so at start. The environment cannot turn it on.
+3. If the file is absent or does not set `enabled`, the deprecated
+   `CITADEL_BORROW_SERVE` env var (1/true/yes/on) is honoured for one release,
+   with a deprecation line at worker start.
+4. Otherwise off.
+
+The setting is read when `citadel work` starts. When off, the `/borrow/`
+routes are not registered at all.
+
+### Batch class and load shedding
+
+Background callers (index backfill, digests; `internal/peercompute`) mark every
+request `X-Citadel-Priority: batch`. The serving gateway sheds batch work first:
+while any unmarked (interactive) call is in flight on `/borrow/` or
+`/v1/chat/completions` / `/v1/completions`, while the node's worker has a job in
+flight, or while a batch call already runs, a new batch call gets `429` with
+`Retry-After` and `X-Citadel-Queue-Depth`. The shed
+happens before any usage reservation, receipt, model swap or engine contact. A
+batch chat call is never allowed to swap a stopped model in. Unmarked requests
+are served exactly as before. The caller backs off exponentially with jitter
+(capped), honours its deadline and cancellation, bounds each attempt, cools a
+failing peer down, and caps its own concurrency.
+
+Neither side logs request or response bodies. The serving work record keeps
+byte counts and a request count only; the caller writes no usage of its own, so
+same-owner calls are not charged.
