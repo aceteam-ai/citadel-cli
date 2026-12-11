@@ -885,3 +885,24 @@ func reconcileHostComposeForStart(name, path string, gpuCount func() int) error 
 	}
 	return ensureComposeFileForHost(filepath.Dir(filepath.Dir(path)), name, runtime.GOOS, gpuCount)
 }
+
+// ensureAuxFilesForStart materializes the build-context files (for example a
+// Dockerfile) of an embedded service whose canonical compose file is already
+// on disk. Boot, module and manifest-wide starts bypass ensureComposeFile, and
+// the version-change refresh can rewrite a citadel-owned compose file from a
+// pulled image to a build-based template, so without this an upgraded node
+// would run `compose up` against a build context that does not exist.
+// Idempotent; a no-op for services without aux files, for custom compose
+// paths and when the compose file itself is absent.
+func ensureAuxFilesForStart(name, path string) error {
+	if !isEmbeddedService(name) || filepath.Base(path) != name+".yml" || filepath.Base(filepath.Dir(path)) != "services" {
+		return nil
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	if err := services.WriteAuxFiles(filepath.Dir(path), name); err != nil {
+		return fmt.Errorf("materialize build context for %q: %w", name, err)
+	}
+	return nil
+}
