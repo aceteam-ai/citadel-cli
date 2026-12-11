@@ -8,6 +8,6 @@ package services
 // never classified as externally managed, so StopNativeService's behavior there
 // is unchanged (a launchd/SCM-owned native engine is a documented follow-up, not
 // part of this fix). Kept a var so the signature matches the Linux build.
-var externalSupervisorUnit = func(pid int) (unit string, external bool) {
-	return "", false
+var externalSupervisorUnit = func(pid int) (unit string, external bool, systemOwned bool) {
+	return "", false, false
 }

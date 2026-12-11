@@ -137,6 +137,15 @@ func TestSetupPostureRefusesEverythingOutsideTheAllowlist(t *testing.T) {
 		}
 	}
 	for _, jt := range wantSetupPostureAllowed {
+		if jt == JobTypeWorkerControl {
+			// WORKER_CONTROL is declined on any unauthenticated delivery before
+			// the posture gate, so a mock source cannot run it. Assert the
+			// posture itself still allows it.
+			if err := setupPostureRefusal(jt); err != nil {
+				t.Errorf("allowed %s refused by the posture: %v", jt, err)
+			}
+			continue
+		}
 		if h, _, _, ok := run(jt); !ok || h.runs != 1 {
 			t.Errorf("allowed %s must still run on a posture PC: ok=%v runs=%d", jt, ok, h.runs)
 		}
