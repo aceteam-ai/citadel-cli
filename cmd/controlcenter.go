@@ -1744,6 +1744,13 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				if err := reconcileHostComposeForStart(name, filepath.Join(configDir, service.ComposeFile), gpuCount); err != nil {
 					return err
 				}
+				// A build-based embedded service needs its build context here too:
+				// reconcileHostComposeForStart returns early for CUDA-only services
+				// (unlimited-ocr), so this start path would otherwise compose-up
+				// against a missing services/<name>/ directory.
+				if err := ensureAuxFilesForStart(name, filepath.Join(configDir, service.ComposeFile)); err != nil {
+					return err
+				}
 				_ = setServiceDesiredStatus(configDir, name, "")
 				// Transitional (#528): drop any container still under the legacy
 				// "citadel-<name>" project so the no-`-p` up below does not conflict
@@ -1864,6 +1871,12 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 			return withLocalServiceStartGuard(configDir, name, func() error {
 				// Keep compose publication under the existing pointer/reservation locks.
 				if err := reconcileHostComposeForStart(name, filepath.Join(configDir, service.ComposeFile), gpuCount); err != nil {
+					return err
+				}
+				// Restart can hit the same build-based service as start: materialize
+				// the build context even though reconcileHostComposeForStart skipped
+				// this CUDA-only service.
+				if err := ensureAuxFilesForStart(name, filepath.Join(configDir, service.ComposeFile)); err != nil {
 					return err
 				}
 				_ = setServiceDesiredStatus(configDir, name, "")

@@ -41,6 +41,49 @@ func TestStartPathMaterializesBuildContextForExistingCompose(t *testing.T) {
 	}
 }
 
+// Control Center start and restart run their own compose up, so they must
+// materialize a build-based service's build context like every other start
+// path. A refreshed unlimited-ocr.yml with no services/unlimited-ocr/ on disk
+// would otherwise compose-up against a missing build context.
+func TestControlCenterStartPathsMaterializeBuildContextForExistingCompose(t *testing.T) {
+	for action, change := range map[string]func(string, func() int) error{
+		"start":   ccStartServiceForHost,
+		"restart": ccRestartServiceForHost,
+	} {
+		t.Run(action, func(t *testing.T) {
+			t.Setenv("CITADEL_NODE_DIR", "")
+			t.Setenv("CITADEL_WORKSPACE", t.TempDir())
+			dir := writeManifestWithServices(t, []Service{{Name: "unlimited-ocr", Type: "docker", ComposeFile: "services/unlimited-ocr.yml", DesiredStatus: "stopped"}})
+			path := filepath.Join(dir, "services", "unlimited-ocr.yml")
+			if err := os.WriteFile(path, []byte(services.ServiceMap["unlimited-ocr"]), 0600); err != nil {
+				t.Fatal(err)
+			}
+			dockerfile := filepath.Join(dir, "services", "unlimited-ocr", "Dockerfile")
+			if _, err := os.Stat(dockerfile); !os.IsNotExist(err) {
+				t.Fatalf("precondition: Dockerfile should be absent, stat err=%v", err)
+			}
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\nexit 37\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin)
+			t.Setenv("CITADEL_CONTAINER_RUNTIME", "docker")
+			// CUDA-only admission needs GPU evidence; the fake engine then fails
+			// the compose up, but the build context must already be on disk.
+			if err := change("unlimited-ocr", func() int { return 1 }); err == nil {
+				t.Fatal("fake engine did not refuse the compose up")
+			}
+			got, err := os.ReadFile(dockerfile)
+			if err != nil {
+				t.Fatalf("%s path did not materialize the build context: %v", action, err)
+			}
+			if string(got) != services.UnlimitedOCRDockerfile {
+				t.Fatal("materialized Dockerfile differs from the embedded one")
+			}
+		})
+	}
+}
+
 func TestEnsureAuxFilesForStartBoundaries(t *testing.T) {
 	dir := t.TempDir()
 	servicesDir := filepath.Join(dir, "services")
