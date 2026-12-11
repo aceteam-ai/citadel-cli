@@ -619,8 +619,9 @@ cannot, including any dir whose marker is present but unreadable or damaged, and
 clean. A persistent session's teardown returns a working-dir removal failure. `TestRealBrowserPersistentProfileRoundTrip`
 is the real-browser acceptance (Windows Chrome and Edge, Linux Chrome).
 
-`botprofile.Open` owns the unattended bot-profile store (#1761, epic #1757 C3):
-`<node config dir>/bot-profiles/`, sealed through `cobrowseprofile.OpenSealedHandle`
+`botprofile.OpenFor` owns the unattended bot-profile store (#1761, epic #1757 C3,
+gate #1762 C4): `<node config dir>/bot-profiles/`, sealed through
+`cobrowseprofile.OpenSealedHandle`
 (same archive, lock and atomic write; only the `Sealer` key source differs). The
 key is `deriveKey` over the node share (`loadOrCreateNodeShare`, a refuse-never-repair
 0600 file in a 0700 dir) and an AceTeam share from a `ShareProvider`; the sealer
@@ -631,6 +632,20 @@ not exist yet; every `os.Root` handler (FILE_FETCH, template inputs, mediainput,
 memorygit) and every walker calls it. A share this process did not create is never
 adopted (`ErrNodeShareContested`). Recovery is deleting `bot-profiles/`, which
 crypto-shreds every bot profile.
+`botprofile.OpenFor` is the only exported opener (`openStore` does the work): it
+runs `botprofile.Authorize` first, so `ErrBotProfileRestricted` is returned before
+any node share, store dir or blob exists unless the request is a MEETING_JOIN
+whose `JobIdentityID` equals the profile's identity, or a live
+`botprofile.SignInSession` (built only by the unexported `newSignInSession`,
+capped by `MaxSignInLifetime`). No production code mints a sign-in session yet.
+The future entry point must verify owner/admin evidence and call `CheckAction`
+for each action using the actual actor. The production MEETING_JOIN caller must
+fill `JobIdentityID` from the authenticated job payload, never from the same
+source as `Identity`. No production MEETING_JOIN caller is wired yet. `bot_probe` is reserved and refused
+until the probe (#1763) supplies evidence bound to the identity. Generic
+co-browse surfaces call `jobs.RestrictGenericCobrowse` and refuse a bot profile
+with the same error. The name reservation there is defense in depth only: the
+separate `bot-profiles/` directory, enforced by `DenyPath`, is the real barrier.
 The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `jobprivacy` redaction. `internal/botprofile` tests pin the construction.
 
