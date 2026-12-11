@@ -101,6 +101,39 @@ func TestSessionSearchDisabledAndMissingOwnerFailClosed(t *testing.T) {
 	}
 }
 
+func TestSessionSearchAdvertisedAndClassifiedAsKnown(t *testing.T) {
+	known := false
+	for _, jt := range allKnownJobTypes {
+		if jt == JobTypeSessionSearch {
+			known = true
+		}
+	}
+	if !known {
+		t.Fatalf("%s is missing from allKnownJobTypes", JobTypeSessionSearch)
+	}
+	h := NewSessionSearchHandler(SessionSearchConfig{
+		OrgID: "org", NodeID: "node",
+		PinnedOwnerUserID: func(context.Context) (string, error) { return sessionSearchOwner, nil },
+		Gate:              sessionSearchGate(true, true),
+		Enabled:           func() bool { return true },
+		Search: func(context.Context, sessionsearch.Options) (sessionsearch.Report, error) {
+			return sessionsearch.Report{}, nil
+		},
+	})
+	runner := NewRunner(NewMockJobSource("test", nil), []JobHandler{h}, RunnerConfig{})
+	advertised := false
+	for _, jt := range runner.SupportedJobTypes() {
+		advertised = advertised || jt == JobTypeSessionSearch
+	}
+	if !advertised {
+		t.Fatal("wired handler is not advertised in the supported job types")
+	}
+	refusal := runner.unavailableJobRefusal(JobTypeSessionSearch)
+	if refusal == nil || refusal.Reason != "handler_unavailable" || strings.Contains(refusal.Message, "update the node") {
+		t.Fatalf("known type classified as unknown: %+v", refusal)
+	}
+}
+
 func TestSessionSearchIdentityRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
