@@ -145,9 +145,8 @@ func TestMergeCodexFindsEveryTOMLForm(t *testing.T) {
 	}
 }
 
-// The inline-table refusal anchors to the top level: the same text inside a
-// multi-line string or under a [table] header is not a top-level inline table
-// (#1585).
+// The parsed document prevents a string or nested assignment from being
+// mistaken for a top-level mcp_servers table (#1585).
 func TestMergeCodexInlineRefusalAnchorsToTopLevel(t *testing.T) {
 	h, _ := findHarness("codex")
 	// A multi-line string mentioning the assignment is just a string.
@@ -173,6 +172,31 @@ func TestMergeCodexInlineRefusalAnchorsToTopLevel(t *testing.T) {
 		if _, err := mergeHarnessConfig(h, path, winExe, nil, false, time.Now()); err == nil || !strings.Contains(err.Error(), "inline table") {
 			t.Fatalf("a top-level inline table must be refused: %v", err)
 		}
+	}
+}
+
+func TestMergeCodexInlineRefusalWithMisleadingLines(t *testing.T) {
+	h, _ := findHarness("codex")
+	for name, body := range map[string]string{
+		"triple quotes in comment": "# literal strings use ''' quotes\nmcp_servers = { other = { command = \"x\" } }\n",
+		"nested array element":     "notify = [\n  [\"a\"],\n]\nmcp_servers = { other = { command = \"x\" } }\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mergeHarnessConfig(h, path, winExe, nil, false, time.Now()); err == nil || !strings.Contains(err.Error(), "inline table") {
+				t.Fatalf("top-level inline table must be refused: %v", err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != body {
+				t.Fatalf("refused merge changed config: %q", got)
+			}
+		})
 	}
 }
 

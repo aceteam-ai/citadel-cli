@@ -454,43 +454,11 @@ func mergeJSON(path string, old []byte, keys []string, want map[string]any, conf
 	return out.Bytes(), nil
 }
 
-// inlineMCPServers matches a top-level `mcp_servers = { ... }` assignment.
-var inlineMCPServers = regexp.MustCompile(`^(mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*=[ \t]*\{`)
-
-// hasTopLevelInlineMCPServers reports whether a TOML config assigns
-// mcp_servers to an inline table at the top level. Unlike a bare line regex,
-// it skips multi-line strings and stops at the first [table] header, so the
-// text cannot match inside a string or under another table (#1585). If it
-// under-matches, the re-parse in appendTOMLBlock still refuses the merge.
-func hasTopLevelInlineMCPServers(data []byte) bool {
-	topLevel := true
-	inMulti := ""
-	for _, line := range strings.Split(string(data), "\n") {
-		if inMulti != "" {
-			if strings.Contains(line, inMulti) {
-				inMulti = ""
-			}
-			continue
-		}
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") {
-			topLevel = false
-		}
-		if topLevel && inlineMCPServers.MatchString(trimmed) {
-			return true
-		}
-		// Track a multi-line string opening on this line: an odd number of
-		// triple quotes leaves the rest of the file inside the string.
-		if (strings.Count(line, `"""`)+strings.Count(line, "'''"))%2 == 1 {
-			if strings.Index(line, `"""`) >= 0 && (strings.Index(line, "'''") < 0 || strings.Index(line, `"""`) < strings.Index(line, "'''")) {
-				inMulti = `"""`
-			} else {
-				inMulti = "'''"
-			}
-		}
-	}
-	return false
-}
+// inlineMCPServers conservatively finds an mcp_servers assignment. The parsed
+// document must also have a top-level mcp_servers table before it can block a
+// merge. A text match inside a string or another table may refuse a safe
+// merge, but missing an inline table could leave Codex with invalid TOML.
+var inlineMCPServers = regexp.MustCompile(`(?m)^[ \t]*(mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*=`)
 
 // mergeTOML parses the Codex config, so an existing citadel server in any TOML
 // form is found. An identical entry is a no-op; a different one is refused
@@ -502,7 +470,7 @@ func mergeTOML(path string, old []byte, h harnessSpec, exe string, replace bool)
 		return nil, fmt.Errorf("%s is not valid TOML (%v); fix it or paste the block by hand", path, err)
 	}
 	if servers, ok := doc["mcp_servers"].(map[string]any); ok {
-		if _, has := servers[localServerName]; !has && hasTopLevelInlineMCPServers(old) {
+		if _, has := servers[localServerName]; !has && inlineMCPServers.Match(old) {
 			// TOML inline tables are closed; appending [mcp_servers.citadel]
 			// would be invalid for Codex's parser even though some accept it.
 			return nil, fmt.Errorf("%s defines mcp_servers as an inline table, which cannot be extended; add the entry inside it by hand", path)
