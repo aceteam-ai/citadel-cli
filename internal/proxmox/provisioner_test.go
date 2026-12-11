@@ -74,6 +74,11 @@ type pveMock struct {
 	failTemplate bool
 	// failCloneTask makes the clone task finish with an error exit status.
 	failCloneTask bool
+
+	// Guest identity served by GET .../config for lifecycle guard tests.
+	guestTags        string
+	guestDescription string
+	configReads      int
 }
 
 // mutated reports whether any mutating call reached the mock.
@@ -195,12 +200,16 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Write([]byte(`{"data":"UPID:pve1:0003:qmtemplate:"}`))
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/config"):
-		desc := m.configDescription()
+		m.configReads++
+		desc, tags := m.guestDescription, m.guestTags
+		if desc == "" {
+			desc, tags = m.configDescription(), instanceMarker
+		}
 		tmpl := m.configTemplate
 		if m.templateVMIDs[vmidFromPath(path)] {
 			tmpl = 1
 		}
-		fmt.Fprintf(w, `{"data":{"template":%d,"description":%q}}`, tmpl, desc)
+		fmt.Fprintf(w, `{"data":{"template":%d,"description":%q,"tags":%q}}`, tmpl, desc, tags)
 	case r.Method == http.MethodDelete && strings.Contains(path, "/qemu/"):
 		m.record(r, path)
 		m.deleted = true
@@ -238,7 +247,7 @@ func (m *pveMock) configDescription() string {
 	if id == "" {
 		id = testInstanceID
 	}
-	return instanceMarker + " " + id + " (org x, small)"
+	return instanceDescription(id, "x", "small")
 }
 
 func marshalOrDie(t *testing.T, v any) string {
@@ -407,7 +416,11 @@ func TestProvisionCleansSnippetOnCloneFailure(t *testing.T) {
 }
 
 func TestDestroyStopsDeletesAndRemovesSnippet(t *testing.T) {
-	mock := &pveMock{t: t, pools: map[string][]PoolMember{}}
+	mock := &pveMock{
+		t: t, pools: map[string][]PoolMember{},
+		guestTags:        instanceMarker,
+		guestDescription: instanceDescription("inst-1", "org-1", "small"),
+	}
 	p, snips := newTestProvisioner(t, mock, ProvisioningConfig{})
 	snips.files[snippetName("inst-1")] = "content"
 
@@ -419,6 +432,146 @@ func TestDestroyStopsDeletesAndRemovesSnippet(t *testing.T) {
 	}
 	if len(snips.files) != 0 {
 		t.Error("expected snippet removal")
+	}
+}
+
+func TestLifecycleGuardsRefuseUnmarkedGuest(t *testing.T) {
+	ops := map[string]func(*Provisioner) error{
+		"start":   func(p *Provisioner) error { return p.Start(context.Background(), InstanceRef{VMID: 105}, "inst-1") },
+		"stop":    func(p *Provisioner) error { return p.Stop(context.Background(), InstanceRef{VMID: 105}, "inst-1") },
+		"destroy": func(p *Provisioner) error { return p.Destroy(context.Background(), InstanceRef{VMID: 105}, "inst-1") },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			mock := &pveMock{
+				t: t, pools: map[string][]PoolMember{},
+				guestDescription: instanceDescription("inst-1", "org-1", "small"),
+			}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			err := op(p)
+			if err == nil || !strings.Contains(err.Error(), "instance marker") {
+				t.Fatalf("expected marker refusal, got %v", err)
+			}
+			assertNoMutation(t, mock)
+		})
+	}
+}
+
+func TestLifecycleGuardsRefuseDifferentInstanceID(t *testing.T) {
+	ops := map[string]func(*Provisioner) error{
+		"start":   func(p *Provisioner) error { return p.Start(context.Background(), InstanceRef{VMID: 105}, "inst-2") },
+		"stop":    func(p *Provisioner) error { return p.Stop(context.Background(), InstanceRef{VMID: 105}, "inst-2") },
+		"destroy": func(p *Provisioner) error { return p.Destroy(context.Background(), InstanceRef{VMID: 105}, "inst-2") },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			mock := &pveMock{
+				t: t, pools: map[string][]PoolMember{},
+				guestTags:        instanceMarker,
+				guestDescription: instanceDescription("inst-1", "org-1", "small"),
+			}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			err := op(p)
+			if err == nil || !strings.Contains(err.Error(), "instance id") {
+				t.Fatalf("expected instance id refusal, got %v", err)
+			}
+			assertNoMutation(t, mock)
+		})
+	}
+}
+
+func TestLifecycleGuardsAllowMatchingGuest(t *testing.T) {
+	ops := map[string]func(*Provisioner) error{
+		"start":   func(p *Provisioner) error { return p.Start(context.Background(), InstanceRef{VMID: 105}, "inst-1") },
+		"stop":    func(p *Provisioner) error { return p.Stop(context.Background(), InstanceRef{VMID: 105}, "inst-1") },
+		"destroy": func(p *Provisioner) error { return p.Destroy(context.Background(), InstanceRef{VMID: 105}, "inst-1") },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			mock := &pveMock{
+				t: t, pools: map[string][]PoolMember{},
+				guestTags:        "aceteam;aceteam-org-abc",
+				guestDescription: instanceDescription("inst-1", "org-1", "small"),
+			}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			if err := op(p); err != nil {
+				t.Fatalf("expected matching guest to pass: %v", err)
+			}
+			if mock.configReads != 1 {
+				t.Errorf("expected one read-only guard lookup, got %d", mock.configReads)
+			}
+			if !mock.started && !mock.stopped && !mock.deleted {
+				t.Error("expected the mutating operation to run")
+			}
+		})
+	}
+}
+
+func TestLifecycleGuardsRejectDescriptionTokens(t *testing.T) {
+	// The guard must parse the instance id out of the description, not accept
+	// any word that happens to appear in it (org id, tier, marker text).
+	for _, claimed := range []string{"org-1", "small", "instance", "fabric", "org", "AceTeam"} {
+		for name, op := range map[string]func(*Provisioner) error{
+			"start":   func(p *Provisioner) error { return p.Start(context.Background(), InstanceRef{VMID: 105}, claimed) },
+			"stop":    func(p *Provisioner) error { return p.Stop(context.Background(), InstanceRef{VMID: 105}, claimed) },
+			"destroy": func(p *Provisioner) error { return p.Destroy(context.Background(), InstanceRef{VMID: 105}, claimed) },
+		} {
+			t.Run(claimed+"/"+name, func(t *testing.T) {
+				mock := &pveMock{
+					t: t, pools: map[string][]PoolMember{},
+					guestTags:        instanceMarker,
+					guestDescription: instanceDescription("inst-1", "org-1", "small"),
+				}
+				p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+				if err := op(p); err == nil {
+					t.Fatalf("expected %q to be refused, got nil", claimed)
+				}
+				assertNoMutation(t, mock)
+			})
+		}
+	}
+}
+
+func TestLifecycleGuardsRejectInvalidInstanceID(t *testing.T) {
+	for _, claimed := range []string{"", "inst 1", "inst/1", "inst.1", "inst@1"} {
+		mock := &pveMock{
+			t: t, pools: map[string][]PoolMember{},
+			guestTags:        instanceMarker,
+			guestDescription: instanceDescription("inst-1", "org-1", "small"),
+		}
+		p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+		if err := p.Destroy(context.Background(), InstanceRef{VMID: 105}, claimed); err == nil {
+			t.Fatalf("expected invalid instance id %q to be refused, got nil", claimed)
+		}
+		assertNoMutation(t, mock)
+	}
+}
+
+func assertNoMutation(t *testing.T, mock *pveMock) {
+	t.Helper()
+	if mock.started || mock.stopped || mock.deleted {
+		t.Errorf("guard refusal still mutated the guest: started=%v stopped=%v deleted=%v",
+			mock.started, mock.stopped, mock.deleted)
+	}
+}
+
+func TestInstanceIdentityHelpers(t *testing.T) {
+	id := "11111111-2222-3333-4444-555555555555"
+	if !hasInstanceMarker("aceteam;aceteam-org-abc") {
+		t.Error("expected marker tag to be recognized")
+	}
+	if hasInstanceMarker("prod;aceteam-org-abc") {
+		t.Error("lookalike tags must not count as the marker")
+	}
+	desc := instanceDescription(id, "org-1", "small")
+	if got := instanceIDFromDescription(desc); got != id {
+		t.Errorf("round-trip of instanceDescription failed: got %q, want %q (description %q)", got, id, desc)
+	}
+	if got := instanceIDFromDescription(desc + " trailing"); got != id {
+		t.Errorf("an id that only shares a prefix must not match: got %q", got)
+	}
+	if got := instanceIDFromDescription("unrelated description"); got != "" {
+		t.Errorf("a description without the marker must yield no id, got %q", got)
 	}
 }
 

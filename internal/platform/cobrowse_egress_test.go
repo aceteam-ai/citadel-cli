@@ -298,7 +298,8 @@ func TestEgressGuardClosedWithSession(t *testing.T) {
 func TestEgressSessionRunsOnHost(t *testing.T) {
 	e := newEgressEnv(t)
 	prevRunner, prevDet := activeBrowserRunner, detachedWorker.Load()
-	activeBrowserRunner = choosingRunner{}
+	consulted := 0
+	activeBrowserRunner = choosingRunner{consulted: &consulted}
 	detachedWorker.Store(true)
 	t.Cleanup(func() { activeBrowserRunner = prevRunner; detachedWorker.Store(prevDet) })
 
@@ -312,6 +313,10 @@ func TestEgressSessionRunsOnHost(t *testing.T) {
 	if lo := e.last(); !lo.UseContainer || !lo.Detach {
 		t.Fatalf("control: without public-only this manager uses the container and detaches: %+v", lo)
 	}
+	if consulted == 0 {
+		t.Fatal("the container chooser must be consulted for an unguarded session")
+	}
+	consulted = 0
 	on = true
 	if _, err := m.StartSession(""); err != nil {
 		t.Fatal(err)
@@ -319,11 +324,16 @@ func TestEgressSessionRunsOnHost(t *testing.T) {
 	if lo := e.last(); lo.UseContainer || lo.Detach || lo.ProxyServer == "" {
 		t.Fatalf("public-only session must run directly on the host behind the guard: %+v", lo)
 	}
+	// A public-only start must not consult the chooser at all: consulting it
+	// first can pull an image the guarded session will never use (#1894).
+	if consulted != 0 {
+		t.Fatalf("public-only start consulted the container chooser %d times", consulted)
+	}
 }
 
 // choosingRunner is a host runner that would pick the container for every
-// node-wide launch.
-type choosingRunner struct{}
+// node-wide launch. consulted, when set, counts the chooser calls.
+type choosingRunner struct{ consulted *int }
 
 func (choosingRunner) Name() string                   { return "choosing" }
 func (choosingRunner) Discover() (BrowserInfo, error) { return BrowserInfo{Path: "x"}, nil }
@@ -332,7 +342,12 @@ func (choosingRunner) SweepOrphans(string)            {}
 func (choosingRunner) Launch(string, string, LaunchOptions) (*cobrowseProc, error) {
 	return nil, errors.New("not used")
 }
-func (choosingRunner) useContainer(nodeWide bool) bool { return nodeWide }
+func (c choosingRunner) useContainer(nodeWide bool) bool {
+	if c.consulted != nil {
+		*c.consulted++
+	}
+	return nodeWide
+}
 
 // TestEgressSessionIsNeverAdopted: the record is marked, a restart does not
 // re-adopt it, and a self-restart stops it even where adoption is supported.
@@ -733,7 +748,17 @@ func TestAdoptedUnguardedSessionIsSwept(t *testing.T) {
 	var on atomicBool
 	setNodeEgress(t, on.get)
 	base := trustedBaseDir(t)
-	id := startOne(t, base)
+	launcher, id := startOneMgr(t, base)
+	// The session was launched by the process that is now restarting. That
+	// process's sweep would otherwise still run in this test and record the
+	// public-only end reason for a manager whose own map has not yet dropped
+	// the session. stopEgressSweep does not join the sweep goroutine, so a
+	// tick selected just before the stop could still run after the flip below.
+	// Pin the launcher to a per-manager source that never turns public-only
+	// first: no launcher tick, in flight or later, can then act on the flip.
+	launcher.SetEgressRequired(func() bool { return false })
+	launcher.stopEgressSweep()
+	defer launcher.StopAll()
 
 	m2 := adoptMgr(base)
 	defer m2.StopAll()
@@ -746,6 +771,9 @@ func TestAdoptedUnguardedSessionIsSwept(t *testing.T) {
 		t.Fatalf("adopted=%v sweep running=%v", adopted, running)
 	}
 	on.set(true)
+	if launcher.egressRequiredNow() {
+		t.Fatal("the launching manager observed the public-only flip; its sweep could end the adopted session")
+	}
 	// Wait for the recorded end, which is written after the teardown, so no
 	// sweep work is still running when the test's fakes are restored.
 	deadline := time.Now().Add(30 * time.Second)

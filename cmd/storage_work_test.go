@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,7 +68,7 @@ func TestStorageProfileHandlerAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := worker.NewRunner(nil, handlers, worker.RunnerConfig{})
-	want := []string{worker.JobTypeFileList, worker.JobTypeFileReadRangeV2, worker.JobTypeObjectPull, worker.JobTypeResourceSnapshot}
+	want := []string{worker.JobTypeFileList, worker.JobTypeFileReadBytes, worker.JobTypeFileReadRangeV2, worker.JobTypeObjectPull, worker.JobTypeResourceSnapshot}
 	sort.Strings(want)
 	got := runner.SupportedJobTypes()
 	if !reflect.DeepEqual(got, want) {
@@ -79,6 +81,62 @@ func TestStorageProfileHandlerAllowlist(t *testing.T) {
 	got = runner.SupportedJobTypes()
 	if !reflect.DeepEqual(got, []string{worker.JobTypeResourceSnapshot}) {
 		t.Fatalf("jobs after file revocation = %v", got)
+	}
+}
+
+func TestStorageProfileServesBoundedWholeFileRead(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("safe object staging requires Linux")
+	}
+	workspace, state := t.TempDir(), t.TempDir()
+	p := config.DefaultPermissions()
+	p.Files = true
+	if err := config.SavePermissions(state, p); err != nil {
+		t.Fatal(err)
+	}
+	handlers, err := storageJobHandlers(workspace, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var read worker.JobHandler
+	for _, h := range handlers {
+		if h.CanHandle(worker.JobTypeFileReadBytes) {
+			read = h
+			break
+		}
+	}
+	if read == nil {
+		t.Fatal("storage profile does not serve the platform binary-read job")
+	}
+	small := filepath.Join(workspace, "small.bin")
+	if err := os.WriteFile(small, []byte("binary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := read.Execute(context.Background(), &worker.Job{
+		ID: "synthetic-read", Type: worker.JobTypeFileReadBytes,
+		Payload: map[string]any{"path": small},
+	}, nil)
+	if err != nil || result.Status != worker.JobStatusSuccess {
+		t.Fatalf("small whole-file read = %v, %v", result, err)
+	}
+
+	large := filepath.Join(workspace, "large.bin")
+	f, err := os.Create(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(storageBinaryReadMaxBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	_, err = read.Execute(context.Background(), &worker.Job{
+		ID: "synthetic-large", Type: worker.JobTypeFileReadBytes,
+		Payload: map[string]any{"path": large, "max_bytes": storageBinaryReadMaxBytes * 2},
+	}, nil)
+	want := fmt.Sprintf("exceeds max_bytes %d", storageBinaryReadMaxBytes)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("large whole-file read err = %v, want the 8 MiB size bound (%q)", err, want)
 	}
 }
 

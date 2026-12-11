@@ -33,16 +33,43 @@ import (
 // serviceManifest is a minimal subset of the citadel.yaml manifest used by
 // the service handler.  It lives here (not in cmd/) to avoid import cycles.
 type serviceManifest struct {
+	// Node is the node's own identity block. Only name is read here: a mesh
+	// chat lane names its target peer, and the local-manifest hold must apply
+	// only when that target is this node (citadel-cli#2368).
+	Node struct {
+		Name string `yaml:"name"`
+	} `yaml:"node"`
 	Services []manifestService `yaml:"services"`
 	// PinnedServices is the node-wide allowlist of services that must NEVER be
 	// preempted to make room for another deploy (citadel-cli#577). Mirrors
 	// cmd/manifest.go CitadelManifest.PinnedServices.
 	PinnedServices []string `yaml:"pinned_services,omitempty"`
+	// EvictableExternalUnits is the node's explicit allowlist of host systemd
+	// units (e.g. ollama.service) that a job-scoped reservation MAY stop and
+	// restore (citadel-cli#2368). An external unit absent from this list is
+	// never touched; if it is the only way to satisfy a budget the reservation
+	// fails with an explicit refusal. The per-entry eviction markers are the
+	// durable reservation for that unit, mirroring the service-side tags.
+	EvictableExternalUnits []manifestExternalUnit `yaml:"evictable_external_units,omitempty"`
 	// ModelStore / ModelStoreAllowForeignOwner mirror cmd/manifest.go
 	// CitadelManifest (aceteam-ai/citadel-cli#2203): the operator-configured
 	// model store root per engine, read by modelStoreConfigFromManifestFile.
 	ModelStore                  map[string]string `yaml:"model_store,omitempty"`
 	ModelStoreAllowForeignOwner []string          `yaml:"model_store_allow_foreign_owner,omitempty"`
+}
+
+// manifestExternalUnit is one host systemd unit in the node's eviction
+// allowlist. The evicted_* fields are written only by reservation.go; an
+// operator normally declares just unit.
+type manifestExternalUnit struct {
+	Unit string `yaml:"unit"`
+	// EvictedByJob / EvictedModels / EvictedUntil are the durable hold: which
+	// reservation stopped the unit, which served models callers must be told
+	// about, and the job's deadline when one was declared. Release and startup
+	// reconciliation clear all three together, exactly like the service tags.
+	EvictedByJob  string   `yaml:"evicted_by_job,omitempty"`
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
 }
 
 // pinnedSet returns the pinned_services allowlist as a set for O(1) lookup,
@@ -73,6 +100,12 @@ type manifestService struct {
 	// struct) by Reserve/Release/ReconcileOrphanedReservations (reservation.go).
 	EvictedByJob       string `yaml:"evicted_by_job,omitempty"`
 	EvictedPriorStatus string `yaml:"evicted_prior_status,omitempty"`
+	// EvictedModels/EvictedUntil are the caller-facing half of the same hold
+	// (citadel-cli#2368): the models the stopped engine served, and the job's
+	// deadline when known. They let the mesh client port answer model_held
+	// while the engine is down; both are cleared with the other tags.
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
 	// Bind mirrors cmd/manifest.go Service.Bind: the aceteam-ai/citadel-cli#1023
 	// per-service host-bind escape hatch ("all"/"loopback"). serviceStart's docker
 	// branch injects it as CITADEL_<SVC>_BIND at `docker compose up` via
@@ -105,6 +138,12 @@ type manifestService struct {
 	// services.ExtraArgsComposeEnv. Modeled here for the same #528/#850
 	// field-drop reason as Bind/Threads above.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service: the
+	// per-service GPU arbitration block and the preemption markers that
+	// gpu_arbitration.go reads and writes (markers via yaml.Node surgery).
+	GPU           *status.GPURequirement `yaml:"gpu,omitempty"`
+	PreemptedBy   string                 `yaml:"preempted_by,omitempty"`
+	PreemptReason string                 `yaml:"preempt_reason,omitempty"`
 }
 
 // ServiceHandler manages start/stop/status of services declared in the node's
@@ -143,6 +182,13 @@ type ServiceHandler struct {
 	// StopServiceByName / StartServiceByName.
 	stopServiceFn  func(name string) error
 	startServiceFn func(name string) error
+	// serviceRunningFn, when non-nil, overrides the running probe GPU
+	// arbitration uses to decide whether a preemptor still holds the GPU.
+	serviceRunningFn func(name string) bool
+	// gpuNowFn / gpuSleepFn, when non-nil, replace the clock and the sleep
+	// used by the GPU transition's waits, placement check and backoff.
+	gpuNowFn   func() time.Time
+	gpuSleepFn func(time.Duration)
 	// startWithModelFn overrides only the local exclusive start transaction in
 	// tests, avoiding a live container runtime while exercising rollback order.
 	startWithModelFn func(JobContext, string, string, uint64) ([]byte, error)
@@ -338,10 +384,23 @@ func (h *ServiceHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error)
 			if err := h.setEvictedMarkersInManifestFile(svc.Name, "", ""); err != nil {
 				ctx.Log("warning", "     - [Job %s] could not clear reservation marker for %s: %v", job.ID, svc.Name, err)
 			}
+			// Same for a GPU preemption marker: the operator stop is now the
+			// reason this service is down, and restore must not undo it.
+			if err := h.ClearPreemption(svc.Name); err != nil {
+				ctx.Log("warning", "     - [Job %s] could not clear preemption marker for %s: %v", job.ID, svc.Name, err)
+			}
 			var stopErr error
 			result, stopErr = h.serviceStop(ctx, svc)
 			return stopErr
 		})
+		// Restore services this one preempted for the GPU. Outside the held
+		// service guard: each restore takes it again through
+		// StartServiceByName. A failed restore never fails the stop.
+		if err == nil && stopSucceeded(result) {
+			if _, restoreErr := h.RestorePreempted(ctx, svc.Name); restoreErr != nil {
+				ctx.Log("warning", "     - [Job %s] %v", job.ID, restoreErr)
+			}
+		}
 		return result, err
 	default:
 		return nil, fmt.Errorf("unknown service job type: %s", job.Type)
@@ -407,6 +466,12 @@ func (h *ServiceHandler) serviceStatus(ctx context.Context, svc manifestService)
 // which always fits (fail-safe on an absent signal).
 func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model string, requiredVRAMBytes, requiredRAMBytes uint64, trustRemoteCode trustRemoteCodeIntent) ([]byte, error) {
 	kind := h.resolveKind(svc)
+	// gpuTx is the GPU admission of this start (gpu_transition.go), begun
+	// right before the engine is launched. It holds the GPU transition lock;
+	// a start that does not reach commit below is aborted, which restores
+	// the services it preempted.
+	var gpuTx *gpuStartTx
+	defer func() { gpuTx.abort() }()
 
 	var err error
 	// appliedModel is the model this start serves via compose env interpolation;
@@ -454,6 +519,12 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if !alreadyRunning {
 			if reason := h.cudaStartRefusal(svc.Name); reason != "" {
 				return nil, fmt.Errorf("cannot start %s", reason)
+			}
+			// A native engine with a gpu block arbitrates VRAM like a
+			// container does.
+			var admitErr error
+			if gpuTx, admitErr = h.beginGPUStart(ctx, svc, requiredVRAMBytes); admitErr != nil {
+				return nil, admitErr
 			}
 			logDir := filepath.Join(h.ConfigDir, "logs")
 			_, err = nativeStart(svc.Name, logDir)
@@ -656,8 +727,17 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// applyRAMIsolation's RAM-preflight doc comment for the fail-open/
 		// fail-closed contract).
 		if !h.dockerServiceRunning(svc.Name) {
-			if err := h.preemptForVRAM(ctx, svc, requiredVRAMBytes); err != nil {
-				return nil, err
+			// A service with a gpu block (or a live preemption marker) goes
+			// through priority-aware GPU admission (gpu_arbitration.go);
+			// others keep #577's preemption.
+			var admitErr error
+			if gpuTx, admitErr = h.beginGPUStart(ctx, svc, requiredVRAMBytes); admitErr != nil {
+				return nil, admitErr
+			}
+			if gpuTx == nil {
+				if err := h.preemptForVRAM(ctx, svc, requiredVRAMBytes); err != nil {
+					return nil, err
+				}
 			}
 			var ramErr error
 			ramOverridePath, ramErr = h.applyRAMIsolation(ctx, svc, composePath, requiredRAMBytes)
@@ -758,6 +838,23 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		})
 	}
 
+	// Post-start placement check: a service that exits while loading fails
+	// the start (the deferred abort restores what it preempted).
+	if confirmErr := gpuTx.confirm(); confirmErr != nil {
+		return json.Marshal(serviceResult{
+			Name: svc.Name, Running: false, Kind: kind,
+			Action: "start", Error: confirmErr.Error(),
+			Message: fmt.Sprintf("failed to start %s: %s", svc.Name, confirmErr),
+		})
+	}
+	gpuTx.commit()
+	// A successful start ends any GPU preemption of this service, including
+	// one that did not need admission (already running, legacy path).
+	if svc.PreemptedBy != "" && gpuTx == nil {
+		if clearErr := h.setPreemptedMarkersInManifestFile(svc.Name, "", ""); clearErr != nil {
+			ctx.Log("warning", "     - could not clear preemption marker for %s: %v", svc.Name, clearErr)
+		}
+	}
 	msg := fmt.Sprintf("%s started successfully", svc.Name)
 	if appliedModel != "" {
 		msg = fmt.Sprintf("%s started successfully serving %s", svc.Name, appliedModel)
@@ -787,6 +884,39 @@ var (
 	isNativeServiceRunningFn = services.IsNativeServiceRunning
 	stopNativeServiceFn      = services.StopNativeService
 )
+
+// errComposePath wraps a compose path that could not be resolved, so
+// serviceStop can keep returning it as a hard error.
+var errComposePath = errors.New("resolve compose path")
+
+// composeDown runs `compose down` for svc's compose file. It does not check
+// whether the container is running first, so it also removes a container
+// that is restarting under its restart policy.
+func (h *ServiceHandler) composeDown(svc manifestService) error {
+	composePath, pathErr := h.resolveComposePath(svc)
+	if pathErr != nil {
+		return fmt.Errorf("%w: %w", errComposePath, pathErr)
+	}
+	rt := catalog.SelectContainerRuntime()
+	// The sibling env is passed on down too (mirrors composeFileArgs) so a
+	// compose file whose interpolation hard-requires a config var still
+	// resolves; a no-op when no <name>.env exists. Args carry no leading
+	// "compose": rt.ComposeCommand supplies the front-end prefix.
+	downArgs := []string{"-f", composePath}
+	downArgs = append(downArgs, compose.EnvFileArgs(composePath)...)
+	downArgs = append(downArgs, "down")
+	cmd := rt.ComposeCommand(downArgs...)
+	cmd.Env = h.composeEnv()
+	var err error
+	if out, cmdErr := cmd.CombinedOutput(); cmdErr != nil {
+		err = fmt.Errorf("docker compose down failed: %s", strings.TrimSpace(string(out)))
+	}
+	// Transitional (#528): also remove containers a pre-fix start left under
+	// the legacy "citadel-<name>" compose project, which the no-`-p` down
+	// above cannot see (that mismatch was the silent stop no-op of #528).
+	compose.RemoveLegacyProjectContainers(rt.EngineBin, svc.Name)
+	return err
+}
 
 func (h *ServiceHandler) serviceStop(ctx JobContext, svc manifestService) ([]byte, error) {
 	kind := h.resolveKind(svc)
@@ -839,28 +969,10 @@ func (h *ServiceHandler) serviceStop(ctx JobContext, svc manifestService) ([]byt
 				Action: "stop", Message: svc.Name + " is not running",
 			})
 		}
-		composePath, pathErr := h.resolveComposePath(svc)
-		if pathErr != nil {
-			return nil, pathErr
+		err = h.composeDown(svc)
+		if errors.Is(err, errComposePath) {
+			return nil, errors.Unwrap(err)
 		}
-		rt := catalog.SelectContainerRuntime()
-		// The sibling env is passed on down too (mirrors composeFileArgs) so a
-		// compose file whose interpolation hard-requires a config var still
-		// resolves; a no-op when no <name>.env exists. Args carry no leading
-		// "compose": rt.ComposeCommand supplies the front-end prefix.
-		downArgs := []string{"-f", composePath}
-		downArgs = append(downArgs, compose.EnvFileArgs(composePath)...)
-		downArgs = append(downArgs, "down")
-		cmd := rt.ComposeCommand(downArgs...)
-		cmd.Env = h.composeEnv()
-		out, cmdErr := cmd.CombinedOutput()
-		if cmdErr != nil {
-			err = fmt.Errorf("docker compose down failed: %s", strings.TrimSpace(string(out)))
-		}
-		// Transitional (#528): also remove containers a pre-fix start left under
-		// the legacy "citadel-<name>" compose project, which the no-`-p` down
-		// above cannot see (that mismatch was the silent stop no-op of #528).
-		compose.RemoveLegacyProjectContainers(rt.EngineBin, svc.Name)
 	}
 
 	if err != nil {
@@ -930,6 +1042,10 @@ func (h *ServiceHandler) StartServiceByName(name string) error {
 // Called by Release while it owns the reservation lock and has already
 // checked either hold absence or verified fine-tune termination.
 func (h *ServiceHandler) startServiceByNameUnchecked(name string) error {
+	return h.startServiceByNameWith(JobContext{LogFn: func(string, string) {}}, name)
+}
+
+func (h *ServiceHandler) startServiceByNameWith(ctx JobContext, name string) error {
 	manifest, err := h.loadManifest()
 	if err != nil {
 		return fmt.Errorf("failed to load manifest: %w", err)
@@ -948,7 +1064,7 @@ func (h *ServiceHandler) startServiceByNameUnchecked(name string) error {
 	// trustRemoteCodeUnspecified leaves any already-persisted trust setting
 	// untouched (see parseTrustRemoteCodeIntent) -- restoring a reservation
 	// must not itself change trust posture.
-	res, err := h.serviceStart(JobContext{LogFn: func(string, string) {}}, svc, "", 0, 0, trustRemoteCodeUnspecified)
+	res, err := h.serviceStart(ctx, svc, "", 0, 0, trustRemoteCodeUnspecified)
 	if err != nil {
 		return err
 	}
@@ -1298,7 +1414,7 @@ func (h *ServiceHandler) preemptForVRAM(ctx JobContext, svc manifestService, req
 	if err != nil {
 		return fmt.Errorf("failed to load manifest for preemption: %w", err)
 	}
-	pinned := manifest.pinnedSet()
+	pinned := manifest.neverPreemptSet()
 
 	candidates := buildPreemptCandidates(st, svc.Name, pinned)
 	plan := status.PlanPreemption(candidates, requiredVRAMBytes, freeVRAM)
@@ -1358,6 +1474,16 @@ func (h *ServiceHandler) startByName(name string) error {
 	return h.startServiceByNameUnchecked(name)
 }
 
+// startByNameCtx is startByName for a start inside a GPU transition: it keeps
+// ctx's context so the start does not wait on the transition lock its caller
+// already holds.
+func (h *ServiceHandler) startByNameCtx(ctx JobContext, name string) error {
+	if h.startServiceFn != nil {
+		return h.startServiceFn(name)
+	}
+	return h.startServiceByNameWith(JobContext{LogFn: func(string, string) {}, Ctx: ctx.Ctx}, name)
+}
+
 // writeManifestBytes performs the final write in every yaml.Node-surgery
 // manifest setter, via the injected writeManifestFn override when set
 // (tests), else a real os.WriteFile. See the ServiceHandler.writeManifestFn
@@ -1413,6 +1539,14 @@ func buildPreemptCandidates(st *status.NodeStatus, exclude string, pinned map[st
 	for i := range st.Services {
 		s := &st.Services[i]
 		if s.Name == exclude || s.Status != status.ServiceStatusRunning {
+			continue
+		}
+		// Host-managed engines are NOT part of deploy preemption: citadel did
+		// not start them and must not stop them for a SERVICE_START. Job-scoped
+		// reservations opt them in separately, per allowlisted unit (#2368).
+		// External also excludes an externally managed engine whose matching
+		// processes span several units and therefore has no single evictable one.
+		if s.ExternalUnit != "" || s.External {
 			continue
 		}
 		var vram uint64
@@ -2085,12 +2219,37 @@ func (h *ServiceHandler) setDesiredStatusInManifestFile(name, status string) err
 // before eviction, so a restore reinstates that exact prior durable intent
 // instead of unconditionally clearing it.
 //
-// jobID == "" clears both markers (used by Release/reconcile once a restore
-// succeeds, and by an explicit operator SERVICE_STOP/SERVICE_START). Like
-// setDesiredStatusInManifestFile, this is yaml.Node surgery, not a struct
+// jobID == "" clears all reservation markers (used by Release/reconcile once a
+// restore succeeds, and by an explicit operator SERVICE_STOP/SERVICE_START).
+// Like setDesiredStatusInManifestFile, this is yaml.Node surgery, not a struct
 // round-trip, so node:, capabilities:, and any operator-defined fields survive
 // the rewrite. Returns an error if the service is not present.
 func (h *ServiceHandler) setEvictedMarkersInManifestFile(name, jobID, priorStatus string) error {
+	return h.setReservationMarkersInManifestFile("services", "name", name, jobID, priorStatus, nil, "")
+}
+
+// setServiceHoldMarkersInManifestFile additionally records the models the
+// evicted service served and (when the job declared one) its deadline, so the
+// mesh client port can answer model_held for this exact model (citadel-cli
+// #2368). It shares the single marker writer with the plain #832 path.
+func (h *ServiceHandler) setServiceHoldMarkersInManifestFile(name, jobID, priorStatus string, models []string, until string) error {
+	return h.setReservationMarkersInManifestFile("services", "name", name, jobID, priorStatus, models, until)
+}
+
+// setExternalUnitEvictionMarkersInManifestFile tags one allowlisted host unit.
+// ("" jobID clears it.) Unlike a manifest service there is no desired_status;
+// the marker itself says the unit was stopped by this reservation and must be
+// started again on Release/reconcile.
+func (h *ServiceHandler) setExternalUnitEvictionMarkersInManifestFile(unit, jobID string, models []string, until string) error {
+	return h.setReservationMarkersInManifestFile("evictable_external_units", "unit", unit, jobID, "", models, until)
+}
+
+// setReservationMarkersInManifestFile is the one yaml.Node-surgery writer for
+// both reservation kinds: a service inside `services` keyed by name, and a host
+// unit inside `evictable_external_units` keyed by unit. Keeping one writer is
+// deliberate — the two markers must have identical set/clear behavior, and the
+// durable tag is the reservation.
+func (h *ServiceHandler) setReservationMarkersInManifestFile(section, idKey, idValue, jobID, priorStatus string, models []string, until string) error {
 	path := filepath.Join(h.ConfigDir, "citadel.yaml")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -2109,25 +2268,25 @@ func (h *ServiceHandler) setEvictedMarkersInManifestFile(name, jobID, priorStatu
 		return fmt.Errorf("manifest root is not a mapping in %s", path)
 	}
 
-	var servicesSeq *yaml.Node
+	var seq *yaml.Node
 	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value == "services" {
-			servicesSeq = root.Content[i+1]
+		if root.Content[i].Value == section {
+			seq = root.Content[i+1]
 			break
 		}
 	}
-	if servicesSeq == nil || servicesSeq.Kind != yaml.SequenceNode {
-		return fmt.Errorf("service %q not found in manifest", name)
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return fmt.Errorf("%s entry for %q not found in manifest", section, idValue)
 	}
 
 	found := false
-	for _, item := range servicesSeq.Content {
+	for _, item := range seq.Content {
 		if item.Kind != yaml.MappingNode {
 			continue
 		}
 		isTarget := false
 		for j := 0; j+1 < len(item.Content); j += 2 {
-			if item.Content[j].Value == "name" && item.Content[j+1].Value == name {
+			if item.Content[j].Value == idKey && item.Content[j+1].Value == idValue {
 				isTarget = true
 				break
 			}
@@ -2138,10 +2297,12 @@ func (h *ServiceHandler) setEvictedMarkersInManifestFile(name, jobID, priorStatu
 		found = true
 		setManifestScalarField(item, "evicted_by_job", jobID)
 		setManifestScalarField(item, "evicted_prior_status", priorStatus)
+		setManifestStringListField(item, "evicted_models", models)
+		setManifestScalarField(item, "evicted_until", until)
 		break
 	}
 	if !found {
-		return fmt.Errorf("service %q not found in manifest", name)
+		return fmt.Errorf("%s entry for %q not found in manifest", section, idValue)
 	}
 
 	var buf bytes.Buffer
@@ -2154,6 +2315,37 @@ func (h *ServiceHandler) setEvictedMarkersInManifestFile(name, jobID, priorStatu
 		return err
 	}
 	return h.writeManifestBytes(path, buf.Bytes())
+}
+
+// setManifestStringListField sets a string list key on an already-located
+// mapping node, or removes it when values is empty. An existing scalar is
+// replaced (never appended to) so a malformed/older value cannot accumulate.
+func setManifestStringListField(item *yaml.Node, key string, values []string) {
+	idx := -1
+	for j := 0; j+1 < len(item.Content); j += 2 {
+		if item.Content[j].Value == key {
+			idx = j
+			break
+		}
+	}
+	if len(values) == 0 {
+		if idx >= 0 {
+			item.Content = append(item.Content[:idx], item.Content[idx+2:]...)
+		}
+		return
+	}
+	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	for _, value := range values {
+		seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
+	}
+	if idx >= 0 {
+		item.Content[idx+1] = seq
+		return
+	}
+	item.Content = append(item.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		seq,
+	)
 }
 
 // setManifestScalarField sets (value != "") or clears (value == "") a single

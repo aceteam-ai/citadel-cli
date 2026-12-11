@@ -1,6 +1,6 @@
 // internal/worker/instance_handler.go
 //
-// INSTANCE_* job handlers (aceteam#5963, aceteam#6756): EC2-style instance
+// INSTANCE_* job handlers: EC2-style instance
 // provisioning as a fabric capability. The platform dispatches org-scoped
 // INSTANCE_PROVISION / INSTANCE_START / INSTANCE_STOP / INSTANCE_SUSPEND /
 // INSTANCE_RESUME / INSTANCE_SNAPSHOT / INSTANCE_DESTROY / INSTANCE_STATUS jobs
@@ -14,13 +14,20 @@
 // these reads the hypervisor's ACTUAL state back and fails closed rather than
 // reporting the state the job asked for.
 //
-// # Queue gating
+// # Queue and node gating
 //
 // Instance jobs mutate the hypervisor, so they are honored only when they
 // arrive on a queue the PLATFORM controls targeting: the hypervisor capability
 // queue (jobs:v1:tag:hypervisor:...) or this node's per-node stream. The
 // shared org shell pool is refused (fail closed), mirroring MODULE_SET /
 // AGENT_UPDATE's privilege gating.
+//
+// Decision: the destructive operations (INSTANCE_STOP / INSTANCE_DESTROY) are
+// accepted ONLY on this node's per-node stream and only when the payload's
+// node_id equals this node's id. Provision/start/status may still arrive on the
+// hypervisor capability queue: the provisioner guard binds every mutating
+// operation to an instance id this hypervisor provisioned. If the handler has
+// no node id, destructive jobs fail closed rather than trusting a shared queue.
 package worker
 
 import (
@@ -42,11 +49,11 @@ const hypervisorQueuePrefix = "jobs:v1:tag:hypervisor:"
 // implementation is *proxmox.Provisioner; tests inject a fake.
 type InstanceProvider interface {
 	Provision(ctx context.Context, req proxmox.ProvisionRequest) (*proxmox.ProvisionResult, error)
-	Start(ctx context.Context, ref proxmox.InstanceRef) error
-	Stop(ctx context.Context, ref proxmox.InstanceRef) error
 	Suspend(ctx context.Context, ref proxmox.InstanceRef, toDisk bool) error
 	Resume(ctx context.Context, ref proxmox.InstanceRef) error
 	Snapshot(ctx context.Context, ref proxmox.InstanceRef) (*proxmox.InstanceSnapshot, error)
+	Start(ctx context.Context, ref proxmox.InstanceRef, instanceID string) error
+	Stop(ctx context.Context, ref proxmox.InstanceRef, instanceID string) error
 	Destroy(ctx context.Context, ref proxmox.InstanceRef, instanceID string) error
 	Status(ctx context.Context, ref proxmox.InstanceRef) (*proxmox.InstanceStatus, error)
 }
@@ -57,6 +64,9 @@ type InstanceHandlerConfig struct {
 	// node whose proxmox.json appears/changes after startup picks it up, and so
 	// unconfigured nodes fail jobs with a clear message instead of at boot.
 	Provider func() (InstanceProvider, error)
+	// NodeID is this node's own id. Destructive lifecycle jobs must carry it in
+	// the payload; an empty NodeID makes those jobs fail closed.
+	NodeID string
 	// Log reports progress. Nil is a no-op.
 	Log func(format string, args ...any)
 }
@@ -108,7 +118,8 @@ type instancePayload struct {
 	PVENode           string   `json:"pve_node"`
 	// ToDisk makes INSTANCE_SUSPEND write the guest state to disk (qm suspend
 	// with todisk) so the VM's RAM is released. Absent/false keeps it in RAM.
-	ToDisk bool `json:"to_disk"`
+	ToDisk bool   `json:"to_disk"`
+	NodeID string `json:"node_id"`
 }
 
 // Execute dispatches one INSTANCE_* job to the provider.
@@ -125,6 +136,9 @@ func (h *InstanceHandler) Execute(ctx context.Context, job *Job, stream StreamWr
 	p, err := parseInstancePayload(job.Payload)
 	if err != nil {
 		return h.failure(fmt.Errorf("%s: %w", job.Type, err)), nil
+	}
+	if err := h.authorizeNode(job.Type, job.SourceQueue, p); err != nil {
+		return h.failure(err), nil
 	}
 
 	provider, err := h.cfg.Provider()
@@ -193,16 +207,10 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 	if p.VMID <= 0 {
 		return h.failure(fmt.Errorf("%s: vmid is required", jobType)), nil
 	}
-	// Suspend/resume/snapshot bind the hypervisor-side guard to the payload's
-	// instance: the guest's description must carry the marker for THIS instance
-	// id, so a mistargeted job is refused instead of mutating some other
-	// instance's guest. Without the id there is nothing to bind to: fail closed.
-	switch jobType {
-	case JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot:
-		if p.InstanceID == "" {
-			return h.failure(fmt.Errorf(
-				"%s: instance_id is required to bind the lifecycle guard to the payload instance", jobType)), nil
-		}
+	// Every mutating lifecycle operation needs an instance id for the provider's
+	// guest identity guard. Refuse an empty id before invoking the provider.
+	if jobType != JobTypeInstanceStatus && p.InstanceID == "" {
+		return h.failure(fmt.Errorf("%s: instance_id is required", jobType)), nil
 	}
 	ref := proxmox.InstanceRef{VMID: p.VMID, PVENode: p.PVENode, InstanceID: p.InstanceID}
 	h.cfg.Log("%s: instance=%s vmid=%d", jobType, p.InstanceID, p.VMID)
@@ -211,10 +219,10 @@ func (h *InstanceHandler) lifecycle(ctx context.Context, provider InstanceProvid
 	var err error
 	switch jobType {
 	case JobTypeInstanceStart:
-		err = provider.Start(ctx, ref)
+		err = provider.Start(ctx, ref, p.InstanceID)
 		out["state"] = "running"
 	case JobTypeInstanceStop:
-		err = provider.Stop(ctx, ref)
+		err = provider.Stop(ctx, ref, p.InstanceID)
 		out["state"] = "stopped"
 	case JobTypeInstanceSuspend:
 		err = provider.Suspend(ctx, ref, p.ToDisk)
@@ -319,6 +327,35 @@ func verifyLifecycleState(jobType string, toDisk bool, st *proxmox.InstanceStatu
 // INSTANCE_* jobs: the hypervisor capability queue or the per-node stream.
 func isInstanceQueue(sourceQueue string) bool {
 	return strings.HasPrefix(sourceQueue, hypervisorQueuePrefix) || isPerNodeStream(sourceQueue)
+}
+
+// isDestructiveInstanceJob reports whether a job type needs the stricter
+// per-node + payload-node-id gate. Destroy and stop tear down or interrupt a
+// guest; provision/start/status remain routable on the capability queue.
+func isDestructiveInstanceJob(jobType string) bool {
+	return jobType == JobTypeInstanceStop || jobType == JobTypeInstanceDestroy
+}
+
+// authorizeNode applies the destructive-job routing decision documented in the
+// package comment. It runs after the payload is decoded and before the provider
+// is called.
+func (h *InstanceHandler) authorizeNode(jobType, sourceQueue string, p instancePayload) error {
+	if !isDestructiveInstanceJob(jobType) {
+		return nil
+	}
+	if !isPerNodeStream(sourceQueue) {
+		return fmt.Errorf("%s refused: destructive instance jobs must arrive on the per-node stream, got source queue %q", jobType, sourceQueue)
+	}
+	if h.cfg.NodeID == "" {
+		return fmt.Errorf("%s refused: handler has no node id, cannot verify payload node_id", jobType)
+	}
+	if !strings.HasSuffix(sourceQueue, ":node:"+h.cfg.NodeID) {
+		return fmt.Errorf("%s refused: source queue %q is not this node's stream (node id %q)", jobType, sourceQueue, h.cfg.NodeID)
+	}
+	if p.NodeID == "" || p.NodeID != h.cfg.NodeID {
+		return fmt.Errorf("%s refused: payload node_id %q does not match this node %q", jobType, p.NodeID, h.cfg.NodeID)
+	}
+	return nil
 }
 
 // parseInstancePayload decodes the job payload into the typed instance payload.

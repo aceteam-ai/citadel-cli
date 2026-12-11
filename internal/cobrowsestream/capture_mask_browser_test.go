@@ -19,6 +19,11 @@ import (
 )
 
 func maskBrowserSession(t *testing.T, body string, onFrame func(screencastFrame)) (*cdpClient, func()) {
+	cdp, done, _ := maskBrowserSessionWithPort(t, body, onFrame)
+	return cdp, done
+}
+
+func maskBrowserSessionWithPort(t *testing.T, body string, onFrame func(screencastFrame)) (*cdpClient, func(), int) {
 	t.Helper()
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/synthetic-object" {
@@ -66,7 +71,136 @@ func maskBrowserSession(t *testing.T, body string, onFrame func(screencastFrame)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return cdp, func() { cdp.Close(); _ = m.StopAll(); page.Close() }
+	return cdp, func() { cdp.Close(); _ = m.StopAll(); page.Close() }, st.DebugPort
+}
+
+func TestCaptureMaskObserversDoNotAccumulateAcrossConnectionsInRealBrowser(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("real browser test")
+	}
+	first, done, port := maskBrowserSessionWithPort(t, `<!doctype html><input type="password" value="synthetic">`, nil)
+	defer done()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := first.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatal(err)
+	}
+	if got := captureMaskObserverCount(t, ctx, first); got != 1 {
+		t.Fatalf("first connection observers = %d", got)
+	}
+	second, err := dialCDP(port, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if _, err := second.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatal(err)
+	}
+	if got := captureMaskObserverCount(t, ctx, second); got != 1 {
+		t.Fatalf("second connection observers = %d", got)
+	}
+	first.Close()
+	if got := captureMaskObserverCount(t, ctx, second); got != 1 {
+		t.Fatalf("closing the first connection disabled the second: %d observers", got)
+	}
+	probe, err := dialCDP(port, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	frameTree, err := probe.command(ctx, "Page.getFrameTree", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, _ := frameTree["frameTree"].(map[string]any)
+	frame, _ := tree["frame"].(map[string]any)
+	world, err := probe.command(ctx, "Page.createIsolatedWorld", map[string]any{
+		"frameId": frame["id"], "worldName": first.maskGuard.WorldName(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := probe.command(ctx, "Runtime.evaluate", map[string]any{
+		"contextId": world["executionContextId"], "returnByValue": true,
+		"expression": `(() => { const key=Object.getOwnPropertyNames(window).find(k=>k.startsWith('__citadelCaptureMaskInstalled_')); return key ? window[key].observedCount() : 0; })()`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, _ := res["result"].(map[string]any)
+	if value["value"] != float64(0) {
+		t.Fatalf("closed connection retained mask observers: %v", value)
+	}
+}
+
+func TestCaptureMaskCamelCaseCodesInRealBrowser(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("real browser test")
+	}
+	cdp, done := maskBrowserSession(t, `<!doctype html><body>
+		<input name="otpCode" value="synthetic">
+		<input id="mfaCode" value="synthetic">
+		<input name="totpPin" value="synthetic">
+		<input name="ordinaryText" value="visible">`, nil)
+	defer done()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatal(err)
+	}
+	res, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    `Array.from(document.querySelectorAll('input')).map(f => getComputedStyle(f).webkitTextFillColor)`,
+		"returnByValue": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, _ := res["result"].(map[string]any)
+	colors, _ := value["value"].([]any)
+	if len(colors) != 4 || colors[0] != "rgba(0, 0, 0, 0)" || colors[1] != "rgba(0, 0, 0, 0)" || colors[2] != "rgba(0, 0, 0, 0)" || colors[3] == "rgba(0, 0, 0, 0)" {
+		t.Fatalf("camelCase code masking or ordinary text visibility failed: %v", colors)
+	}
+}
+
+func TestCaptureMaskAllowsTopLevelPDFInRealBrowser(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("real browser test")
+	}
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write([]byte("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"))
+	}))
+	defer page.Close()
+	m := platform.NewCobrowseSessionManager(filepath.Join(t.TempDir(), "sessions"), 1)
+	m.SetLaunchOptions(platform.LaunchOptions{Quiet: true})
+	st, err := m.StartSession(page.URL + "/synthetic.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.StopAll()
+	cdp, err := dialCDP(st.DebugPort, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdp.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		res, probeErr := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+			"expression": "document.readyState === 'complete'", "returnByValue": true,
+		})
+		result, _ := res["result"].(map[string]any)
+		if probeErr == nil && result["value"] == true {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("PDF fixture did not load")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
+		t.Fatalf("top-level PDF refused still capture: %v", err)
+	}
 }
 
 func TestCaptureMaskAllowsSameOriginObjectAndPDFEmbedInRealBrowser(t *testing.T) {
@@ -124,7 +258,7 @@ func captureMaskObserverCount(t *testing.T, ctx context.Context, cdp *cdpClient)
 	tree, _ := frameTree["frameTree"].(map[string]any)
 	frame, _ := tree["frame"].(map[string]any)
 	world, err := cdp.command(ctx, "Page.createIsolatedWorld", map[string]any{
-		"frameId": frame["id"], "worldName": "citadel-capture-mask",
+		"frameId": frame["id"], "worldName": cdp.maskGuard.WorldName(),
 	})
 	if err != nil {
 		t.Fatal(err)

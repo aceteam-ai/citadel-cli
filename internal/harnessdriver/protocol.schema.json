@@ -15,7 +15,39 @@
     "empty": {"type": "object", "additionalProperties": false},
     "start": {
       "type": "object", "additionalProperties": false, "required": ["workspace", "model"],
-      "properties": {"workspace": {"type": "string", "minLength": 1, "maxLength": 4096}, "model": {"allOf": [{"$ref": "#/$defs/model"}, {"minLength": 1}]}}
+      "properties": {"workspace": {"type": "string", "minLength": 1, "maxLength": 4096}, "model": {"allOf": [{"$ref": "#/$defs/model"}, {"minLength": 1}]}, "resume_ref": {"$ref": "#/$defs/id"}}
+    },
+    "steer": {
+      "type": "object", "additionalProperties": false, "required": ["text"],
+      "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 32768}}
+    },
+    "question": {
+      "type": "object", "additionalProperties": false, "required": ["id", "prompt", "options", "allow_free_text"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 32768},
+        "options": {"type": "array", "minItems": 0, "maxItems": 8, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+        "allow_free_text": {"type": "boolean"}
+      },
+      "allOf": [
+        {"if": {"properties": {"options": {"maxItems": 0}}}, "then": {"properties": {"allow_free_text": {"const": true}}}}
+      ]
+    },
+    "answer": {
+      "type": "object", "additionalProperties": false, "required": ["question_id"],
+      "properties": {
+        "question_id": {"$ref": "#/$defs/id"},
+        "option": {"type": "string", "minLength": 1, "maxLength": 256},
+        "text": {"type": "string", "minLength": 1, "maxLength": 32768}
+      },
+      "oneOf": [{"required": ["option"]}, {"required": ["text"]}]
+    },
+    "started": {
+      "type": "object", "additionalProperties": false, "required": ["capabilities"],
+      "properties": {"capabilities": {
+        "type": "object", "additionalProperties": false, "required": ["resume", "steer", "questions", "usage"],
+        "properties": {"resume": {"type": "boolean"}, "steer": {"type": "boolean"}, "questions": {"type": "boolean"}, "usage": {"type": "boolean"}}
+      }}
     },
     "respond": {
       "type": "object", "additionalProperties": false, "required": ["approval_id", "decision"],
@@ -38,7 +70,7 @@
     "approval": {
       "type": "object", "additionalProperties": false, "required": ["id", "kind", "choices"],
       "properties": {
-        "id": {"$ref": "#/$defs/id"}, "kind": {"enum": ["command", "file_change"]},
+        "id": {"$ref": "#/$defs/id"}, "kind": {"enum": ["command", "file_change", "other"]},
         "choices": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true, "items": {"enum": ["accept", "decline", "cancel"]}}
       }
     },
@@ -108,7 +140,7 @@
       "required": ["protocol", "type", "session_name", "incarnation", "native_id", "turn_id", "seq", "ts", "source", "fidelity", "data"],
       "properties": {
         "protocol": {"const": "harness-driver/1"},
-        "type": {"enum": ["assistant.text", "assistant.delta", "tool.activity", "approval.requested", "approval.resolved", "usage.reported", "quota.reported", "models.reported", "turn.completed", "session.error"]},
+        "type": {"enum": ["assistant.text", "assistant.delta", "tool.activity", "approval.requested", "approval.resolved", "question.requested", "usage.reported", "quota.reported", "models.reported", "turn.completed", "session.started", "session.error"]},
         "session_name": {"$ref": "#/$defs/id"}, "incarnation": {"$ref": "#/$defs/id"},
         "native_id": {"$ref": "#/$defs/maybeId"}, "turn_id": {"$ref": "#/$defs/maybeId"},
         "seq": {"allOf": [{"$ref": "#/$defs/count"}, {"minimum": 1}]},
@@ -120,10 +152,12 @@
         {"if": {"properties": {"type": {"const": "tool.activity"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/tool"}}}},
         {"if": {"properties": {"type": {"const": "approval.requested"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/approval"}}}},
         {"if": {"properties": {"type": {"const": "approval.resolved"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/resolution"}}}},
+        {"if": {"properties": {"type": {"const": "question.requested"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/question"}}}},
         {"if": {"properties": {"type": {"const": "usage.reported"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/usage"}}}},
         {"if": {"properties": {"type": {"const": "quota.reported"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/quota"}}}},
         {"if": {"properties": {"type": {"const": "models.reported"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/models"}}}},
         {"if": {"properties": {"type": {"const": "turn.completed"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/completed"}}}},
+        {"if": {"properties": {"type": {"const": "session.started"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/started"}}}},
         {"if": {"properties": {"type": {"const": "session.error"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/failure"}}}}
       ]
     },
@@ -132,14 +166,16 @@
       "required": ["protocol", "type", "session_name", "incarnation", "native_id", "turn_id", "request_id", "data"],
       "properties": {
         "protocol": {"const": "harness-driver/1"},
-        "type": {"enum": ["session.start", "turn.submit", "approval.respond", "turn.interrupt", "session.stop", "session.probe"]},
+        "type": {"enum": ["session.start", "turn.submit", "turn.steer", "approval.respond", "question.respond", "turn.interrupt", "session.stop", "session.probe"]},
         "session_name": {"$ref": "#/$defs/id"}, "incarnation": {"$ref": "#/$defs/id"}, "native_id": {"$ref": "#/$defs/maybeId"},
         "turn_id": {"$ref": "#/$defs/maybeId"}, "request_id": {"$ref": "#/$defs/id"}, "data": {"type": "object"}
       },
       "allOf": [
         {"if": {"properties": {"type": {"const": "session.start"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/start"}}}},
         {"if": {"properties": {"type": {"const": "turn.submit"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/text"}}}},
+        {"if": {"properties": {"type": {"const": "turn.steer"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/steer"}}}},
         {"if": {"properties": {"type": {"const": "approval.respond"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/respond"}}}},
+        {"if": {"properties": {"type": {"const": "question.respond"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/answer"}}}},
         {"if": {"properties": {"type": {"enum": ["turn.interrupt", "session.stop", "session.probe"]}}}, "then": {"properties": {"data": {"$ref": "#/$defs/empty"}}}}
       ]
     }

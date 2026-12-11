@@ -11,6 +11,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
@@ -48,6 +49,12 @@ type Service struct {
 	// then failed, leaving it still running and a preemption candidate) must
 	// not be silently flipped to start-on-boot by an unrelated reservation.
 	EvictedPriorStatus string `yaml:"evicted_prior_status,omitempty"`
+	// EvictedModels/EvictedUntil accompany the #832 tags (citadel-cli#2368):
+	// they tell this node's mesh client ports which model is held and, when the
+	// job declared a deadline, until when. Modeled for the same field-drop reason
+	// as the tags above.
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
 	// Bind is the aceteam-ai/citadel-cli#1023 per-service host-bind escape hatch
 	// for the no-auth inference engines that aceteam-ai/aceteam#9523 defaulted to
 	// loopback (vllm/llamacpp/bonsai/unlimited-ocr/sglang, plus ollama which
@@ -99,6 +106,72 @@ type Service struct {
 	// internal/jobs' two manifest structs) so a manifest rewrite does not
 	// silently drop it -- the #528/#850 field-drop failure mode.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// GPU is the optional per-service GPU arbitration block (vram_mb,
+	// priority, preemptible); see status.GPURequirement. Read by
+	// internal/jobs' admission before a start. Modeled here (and in
+	// internal/jobs' two manifest structs) so a manifest rewrite does not drop
+	// it.
+	GPU *status.GPURequirement `yaml:"gpu,omitempty"`
+	// PreemptedBy / PreemptReason record that GPU admission stopped this
+	// service to make room for a higher-priority one. They are written by
+	// internal/jobs and are deliberately separate from DesiredStatus: a
+	// preempted service still wants to run, so it is restarted when its
+	// preemptor stops, while an operator stop (desired_status: stopped) is
+	// never undone. Boot paths skip a service whose preemptor is still
+	// installed and not operator-stopped (servicePreemptionHeld).
+	PreemptedBy   string `yaml:"preempted_by,omitempty"`
+	PreemptReason string `yaml:"preempt_reason,omitempty"`
+}
+
+// servicePreemptionHeld reports whether boot and health paths must leave s
+// down because GPU admission preempted it for a service that is still
+// installed and not operator-stopped. A marker naming a service that is gone
+// or desired-stopped is stale: the GPU it was holding is free, so s starts as
+// usual (and a successful start clears the marker).
+func servicePreemptionHeld(manifest *CitadelManifest, s Service) (string, bool) {
+	by := strings.TrimSpace(s.PreemptedBy)
+	if by == "" || manifest == nil {
+		return "", false
+	}
+	for _, other := range manifest.Services {
+		if other.Name == by {
+			return by, !serviceStartDisabled(other)
+		}
+	}
+	return "", false
+}
+
+// refreshManifestService re-reads the manifest in configDir and returns it
+// with service's current entry. Loops that start services one by one use it
+// so a service an earlier start in the same pass preempted (or an operator
+// stopped meanwhile) is judged by its current markers. On a read error, or
+// when the service is gone from the manifest, the inputs are returned as-is.
+func refreshManifestService(configDir string, manifest *CitadelManifest, service Service) (*CitadelManifest, Service) {
+	if configDir == "" {
+		return manifest, service
+	}
+	fresh, err := readManifestAt(configDir)
+	if err != nil {
+		return manifest, service
+	}
+	for _, s := range fresh.Services {
+		if s.Name == service.Name {
+			return fresh, s
+		}
+	}
+	return manifest, service
+}
+
+// ExternalUnit is one host systemd unit in the node's evictable_external_units
+// allowlist (citadel-cli#2368). The evicted_* fields are written by
+// internal/jobs' reservation machinery via yaml.Node surgery; they are modeled
+// here only so a cmd-package full-struct manifest rewrite cannot silently drop
+// the durable hold (the #528/#850 field-drop failure mode).
+type ExternalUnit struct {
+	Unit          string   `yaml:"unit"`
+	EvictedByJob  string   `yaml:"evicted_by_job,omitempty"`
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
 }
 
 // serviceStartDisabled reports whether a service is marked "stopped" and must be
@@ -139,6 +212,10 @@ type CitadelManifest struct {
 	// budget may durably stop non-pinned services to fit. Empty/absent =>
 	// preemption allowed for all services (the default).
 	PinnedServices []string `yaml:"pinned_services,omitempty"`
+	// EvictableExternalUnits is the explicit allowlist of host-managed systemd
+	// units a job-scoped reservation may stop (citadel-cli#2368). Absent units
+	// are never touched.
+	EvictableExternalUnits []ExternalUnit `yaml:"evictable_external_units,omitempty"`
 	// PinnedModels is a node-wide allowlist of cached model/repo ids (the
 	// cache-index Entry.Model value -- an HF repo id, or a bare GGUF filename
 	// for a backfilled gguf-dir entry) that P5 disk GC (citadel #682 P5,

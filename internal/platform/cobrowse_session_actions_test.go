@@ -406,7 +406,7 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 			pageURL = f.listedURL()
 		}
 		f.mu.Unlock()
-		fmt.Fprintf(w, `[{"type":"page","url":%q,"webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/page/1"}]`, pageURL, port)
+		fmt.Fprintf(w, `[{"id":"1","type":"page","url":%q,"webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/page/1"}]`, pageURL, port)
 	})
 	mux.HandleFunc("/devtools/page/1", func(w http.ResponseWriter, r *http.Request) {
 		conn, err := up.Upgrade(w, r, nil)
@@ -896,7 +896,13 @@ func TestCobrowseSessionActions_SelectRespectsFieldsetDisabledState(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	pageURL := (&url.URL{Scheme: "file", Path: path}).String()
-	output, err := exec.CommandContext(ctx, chrome, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--dump-dom", pageURL).CombinedOutput()
+	// Isolate the profile and crash-dump dirs: without them Chromium falls back
+	// to machine-wide paths under /tmp, which another user may already own, and
+	// the run then traps instead of dumping the DOM.
+	tmp := t.TempDir()
+	output, err := exec.CommandContext(ctx, chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+		"--user-data-dir="+filepath.Join(tmp, "profile"), "--crash-dumps-dir="+filepath.Join(tmp, "crashes"),
+		"--dump-dom", pageURL).CombinedOutput()
 	if err != nil {
 		t.Fatalf("local Chromium failed: %v: %s", err, output)
 	}

@@ -66,11 +66,6 @@ const (
 	defaultLoginServer        = "https://nexus.aceteam.ai"
 	defaultMaxInstancesPerOrg = 3
 	provisionTaskTimeout      = 5 * time.Minute
-
-	// instanceMarker prefixes the description Provision writes. Lifecycle
-	// mutations refuse guests without it, so a mistargeted job cannot touch the
-	// base template or an unrelated VM on the same node.
-	instanceMarker = "AceTeam fabric instance"
 )
 
 // ErrVerification marks a post-mutation read-back that contradicts what the job
@@ -261,6 +256,36 @@ func PoolForOrg(orgID string) string {
 
 var nameSanitizer = regexp.MustCompile(`[^a-z0-9-]+`)
 
+// instanceMarker is the PVE tag this node stamps on every guest it provisions.
+// Lifecycle operations require it, so a job carrying an arbitrary vmid cannot
+// act on a guest that is not a citadel instance.
+const instanceMarker = "aceteam"
+
+// instanceDescription returns the description Provision writes. The guard reads
+// it back to bind a lifecycle job to the instance id it claims to address.
+func instanceDescription(instanceID, orgID, tierName string) string {
+	return fmt.Sprintf("AceTeam fabric instance %s (org %s, %s)", instanceID, orgID, tierName)
+}
+
+// instanceDescriptionPattern is the anchored shape of instanceDescription. The
+// first capture is the instance id; the rest of the description is ignored so
+// surrounding org or tier text can never be mistaken for an id.
+var instanceDescriptionPattern = regexp.MustCompile(`^AceTeam fabric instance (\S+) \(org `)
+
+// instanceIDFromDescription returns the id encoded in a description Provision
+// wrote, or "" when the description does not carry that marker shape.
+func instanceIDFromDescription(description string) string {
+	m := instanceDescriptionPattern.FindStringSubmatch(description)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// instanceIDPattern restricts instance ids to the characters Provision and the
+// platform use. An id outside it (or empty) is refused before any API call.
+var instanceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 // sanitizeName makes a DNS-safe VM name.
 func sanitizeName(name string) string {
 	n := strings.ToLower(strings.TrimSpace(name))
@@ -383,8 +408,8 @@ func (p *Provisioner) Provision(ctx context.Context, req ProvisionRequest) (*Pro
 		"memory":      strconv.Itoa(tier.MemoryMB),
 		"cicustom":    "user=" + volRef,
 		"ipconfig0":   "ip=dhcp",
-		"tags":        "aceteam;" + PoolForOrg(req.OrgID),
-		"description": fmt.Sprintf("%s %s (org %s, %s)", instanceMarker, req.InstanceID, req.OrgID, tier.Name),
+		"tags":        instanceMarker + ";" + PoolForOrg(req.OrgID),
+		"description": instanceDescription(req.InstanceID, req.OrgID, tier.Name),
 	}); err != nil {
 		return fail(fmt.Errorf("configuring VM: %w", err))
 	}
@@ -417,54 +442,22 @@ func (p *Provisioner) cleanup(ctx context.Context, vmid int, snipName string) {
 	_ = p.snippets.Remove(snipName)
 }
 
-// Start starts an instance VM.
-func (p *Provisioner) Start(ctx context.Context, ref InstanceRef) error {
+// Start starts an instance VM after confirming it is the instance the job
+// addresses.
+func (p *Provisioner) Start(ctx context.Context, ref InstanceRef, instanceID string) error {
+	if err := p.guardInstance(ctx, ref, instanceID); err != nil {
+		return err
+	}
 	return p.client.StartGuest(ctx, p.node(ref), "qemu", ref.VMID)
 }
 
-// Stop force-stops an instance VM.
-func (p *Provisioner) Stop(ctx context.Context, ref InstanceRef) error {
+// Stop force-stops an instance VM after confirming it is the instance the job
+// addresses.
+func (p *Provisioner) Stop(ctx context.Context, ref InstanceRef, instanceID string) error {
+	if err := p.guardInstance(ctx, ref, instanceID); err != nil {
+		return err
+	}
 	return p.client.StopGuest(ctx, p.node(ref), "qemu", ref.VMID)
-}
-
-// guardInstance refuses a mutation aimed at a guest that is not the instance
-// the job names: the configured base template, any template, or a VM whose
-// description does not carry the marker Provision writes for exactly this
-// instance id. Every refusal wraps ErrRefused so the handler can tell a
-// deliberate refusal (terminal) from a transient API error (retryable). It
-// reads the config before the caller mutates anything, so a bad target is
-// refused with no side effects.
-func (p *Provisioner) guardInstance(ctx context.Context, node string, vmid int, instanceID string) error {
-	if vmid == p.cfg.TemplateVMID {
-		return fmt.Errorf("VM %d is the configured base template (template_vmid): refusing to mutate it: %w",
-			vmid, ErrRefused)
-	}
-	if instanceID == "" {
-		return fmt.Errorf("instance_id is required to bind the guard for VM %d: %w", vmid, ErrRefused)
-	}
-	cfg, err := p.client.GetGuestConfig(ctx, node, "qemu", vmid)
-	if err != nil {
-		return fmt.Errorf("reading VM %d config before mutation: %w", vmid, err)
-	}
-	var conf struct {
-		Template    int    `json:"template"`
-		Description string `json:"description"`
-	}
-	if err := json.Unmarshal(cfg, &conf); err != nil {
-		return fmt.Errorf("parsing VM %d config: %w", vmid, err)
-	}
-	if conf.Template == 1 {
-		return fmt.Errorf("VM %d is a template: refusing to mutate it: %w", vmid, ErrRefused)
-	}
-	// Provision writes "<marker> <instance-id> (org ...)"; require the id to
-	// match, not just the marker, so a job for instance A cannot suspend the
-	// guest of instance B on the same node.
-	if !strings.HasPrefix(conf.Description, instanceMarker+" "+instanceID+" ") {
-		return fmt.Errorf(
-			"VM %d is not instance %s (description does not carry the %q marker for it): refusing to mutate it: %w",
-			vmid, instanceID, instanceMarker, ErrRefused)
-	}
-	return nil
 }
 
 // Suspend suspends an instance VM ("qm suspend"). With toDisk the guest state
@@ -474,7 +467,7 @@ func (p *Provisioner) guardInstance(ctx context.Context, node string, vmid int, 
 // pre-suspend state.
 func (p *Provisioner) Suspend(ctx context.Context, ref InstanceRef, toDisk bool) error {
 	node := p.node(ref)
-	if err := p.guardInstance(ctx, node, ref.VMID, ref.InstanceID); err != nil {
+	if err := p.guardInstance(ctx, ref, ref.InstanceID); err != nil {
 		return err
 	}
 	upid, err := p.client.SuspendGuest(ctx, node, "qemu", ref.VMID, toDisk)
@@ -493,7 +486,7 @@ func (p *Provisioner) Suspend(ctx context.Context, ref InstanceRef, toDisk bool)
 // is awaited before returning.
 func (p *Provisioner) Resume(ctx context.Context, ref InstanceRef) error {
 	node := p.node(ref)
-	if err := p.guardInstance(ctx, node, ref.VMID, ref.InstanceID); err != nil {
+	if err := p.guardInstance(ctx, ref, ref.InstanceID); err != nil {
 		return err
 	}
 	st, err := p.client.GetGuestStatus(ctx, node, "qemu", ref.VMID)
@@ -541,7 +534,7 @@ func (p *Provisioner) waitForGuestTask(ctx context.Context, node, upid string) e
 // back before reporting success.
 func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceSnapshot, error) {
 	node := p.node(ref)
-	if err := p.guardInstance(ctx, node, ref.VMID, ref.InstanceID); err != nil {
+	if err := p.guardInstance(ctx, ref, ref.InstanceID); err != nil {
 		return nil, err
 	}
 	st, err := p.client.GetGuestStatus(ctx, node, "qemu", ref.VMID)
@@ -628,6 +621,9 @@ func (p *Provisioner) discardVM(ctx context.Context, node string, vmid int) {
 
 // Destroy stops (best-effort) and deletes an instance VM plus its snippet.
 func (p *Provisioner) Destroy(ctx context.Context, ref InstanceRef, instanceID string) error {
+	if err := p.guardInstance(ctx, ref, instanceID); err != nil {
+		return err
+	}
 	node := p.node(ref)
 	_ = p.client.StopGuest(ctx, node, "qemu", ref.VMID)
 	upid, err := p.client.DeleteVM(ctx, node, ref.VMID, true)
@@ -641,6 +637,58 @@ func (p *Provisioner) Destroy(ctx context.Context, ref InstanceRef, instanceID s
 		_ = p.snippets.Remove(snippetName(instanceID))
 	}
 	return nil
+}
+
+// guardInstance is the single admission check every mutating lifecycle
+// operation runs before it calls a mutating PVE endpoint. It reads the guest
+// configuration (read-only) and requires both this node's instance marker tag
+// and the exact instance id from the job.
+func (p *Provisioner) guardInstance(ctx context.Context, ref InstanceRef, instanceID string) error {
+	if instanceID == "" {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: instance_id is required: %w", ref.VMID, ErrRefused)
+	}
+	if !instanceIDPattern.MatchString(instanceID) {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: invalid instance_id %q: %w", ref.VMID, instanceID, ErrRefused)
+	}
+	if ref.VMID <= 0 {
+		return fmt.Errorf("refusing lifecycle op: vmid is required: %w", ErrRefused)
+	}
+	if ref.VMID == p.cfg.TemplateVMID {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: configured base template: %w", ref.VMID, ErrRefused)
+	}
+	data, err := p.client.GetGuestConfig(ctx, p.node(ref), "qemu", ref.VMID)
+	if err != nil {
+		return fmt.Errorf("verifying instance %s on vmid %d: %w", instanceID, ref.VMID, err)
+	}
+	var guest struct {
+		Tags        string `json:"tags"`
+		Description string `json:"description"`
+		Template    int    `json:"template"`
+	}
+	if err := json.Unmarshal(data, &guest); err != nil {
+		return fmt.Errorf("verifying instance %s on vmid %d: parsing guest config: %w", instanceID, ref.VMID, err)
+	}
+	if guest.Template == 1 {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: guest is a template: %w", ref.VMID, ErrRefused)
+	}
+	if !hasInstanceMarker(guest.Tags) {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: guest has no %q instance marker: %w", ref.VMID, instanceMarker, ErrRefused)
+	}
+	if instanceIDFromDescription(guest.Description) != instanceID {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: guest is not instance %s (instance id does not match): %w", ref.VMID, instanceID, ErrRefused)
+	}
+	return nil
+}
+
+// hasInstanceMarker reports whether a PVE tag list contains this node's marker.
+// PVE separates tags with ';'; accept commas too for hand-written configs.
+func hasInstanceMarker(tags string) bool {
+	for _, tag := range strings.FieldsFunc(tags, func(r rune) bool { return r == ';' || r == ',' || r == ' ' }) {
+		if tag == instanceMarker {
+			return true
+		}
+	}
+	return false
 }
 
 // Status returns the live status of an instance VM.

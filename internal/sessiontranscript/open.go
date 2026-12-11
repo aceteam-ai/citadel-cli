@@ -79,6 +79,11 @@ func allowedRel(harness, id, rel string) bool {
 		// WAL sidecars in the same directory never match, nor does a channel
 		// database (opencode-<channel>.db).
 		return rel == opencodeDBRel
+	case "antigravity":
+		// One database per conversation, at exactly this path. The OAuth token
+		// file, the history file, the artifacts and the database's WAL
+		// sidecars in the state directory never match.
+		return rel == antigravityConversationDBRel(id)
 	case "claude":
 		dir, name := path.Split(rel)
 		slug, ok := strings.CutPrefix(dir, claudeProjects+"/")
@@ -128,10 +133,14 @@ func allowedRel(harness, id, rel string) bool {
 
 // idShape is the exact, canonical form of a session id for a harness. The
 // other harnesses' ids are lowercase UUIDs. An opencode id is mixed case and
-// must never be lowercased.
+// must never be lowercased; an Antigravity conversation id is a lowercase
+// UUID path component.
 func idShape(harness, id string) bool {
 	if harness == "opencode" {
 		return opencodeSessionID.MatchString(id)
+	}
+	if harness == "antigravity" {
+		return antigravityConversationID.MatchString(id)
 	}
 	return sessionUUID.MatchString(id)
 }
@@ -445,10 +454,23 @@ func codexDayDirs(root *os.Root, uid int) ([]string, error) {
 }
 
 // OpenReader opens the transcript of one bound session for any supported
-// harness: a session file for most, the one opencode database for opencode. It
-// is what the node's own opener calls after resolving the owner. The returned
-// close function releases the file or the database connection.
+// harness: a session file for most, the one opencode database for opencode, or
+// the one conversation database for Antigravity. It is what the node's own
+// opener calls after resolving the owner. The returned close function releases
+// the file or the database connection.
 func OpenReader(home string, uid int, harness, id string) (*Reader, func() error, error) {
+	if harness == "antigravity" {
+		db, err := OpenAntigravity(home, uid, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		reader, err := NewAntigravityReader(id, db)
+		if err != nil {
+			_ = db.Close()
+			return nil, nil, err
+		}
+		return reader, db.Close, nil
+	}
 	if harness == "opencode" {
 		db, err := OpenOpencode(home, uid, id)
 		if err != nil {
