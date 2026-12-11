@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
@@ -84,6 +85,10 @@ func TestSessionSearchPinReadAndRegistration(t *testing.T) {
 		t.Fatalf("default result = %+v, %v", result, err)
 	}
 	// Opted in, the production wiring still applies the node passcode gate.
+	// The declared-session store reads only on Linux and refuses root.
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+		return
+	}
 	if err := os.WriteFile(filepath.Join(dir, "sessions.yaml"), []byte("sessions: []\nremote_search: true\n"), 0600); err != nil {
 		t.Fatal(err)
 	}

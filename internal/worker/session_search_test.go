@@ -58,7 +58,7 @@ func TestSessionSearchOwnerAndSourceGate(t *testing.T) {
 			copy.Payload = map[string]any{"requester_user_id": sessionSearchOwner, "owner_user_id": sessionSearchOwner, "query": "private phrase", "since": "2026-11-23", "passcode": sessionSearchPIN}
 			change(&copy)
 			result, err := h.Execute(context.Background(), &copy, nil)
-			if err != nil || result.Status != JobStatusFailure || called != 0 || strings.Contains(result.Error.Error(), "private phrase") {
+			if err != nil || result.Status != JobStatusTerminalFailure || called != 0 || strings.Contains(result.Error.Error(), "private phrase") {
 				t.Fatalf("gate result = %+v, err = %v, search calls = %d", result, err, called)
 			}
 		})
@@ -141,7 +141,7 @@ func TestSessionSearchIdentityRefusals(t *testing.T) {
 				if result.Status != JobStatusSuccess || called != 1 {
 					t.Fatalf("result = %+v, calls = %d", result, called)
 				}
-			} else if result.Status != JobStatusFailure || result.Output["code"] != tc.want || called != 0 || strings.Contains(result.Error.Error(), "private phrase") {
+			} else if result.Status != JobStatusTerminalFailure || result.Output["code"] != tc.want || called != 0 || strings.Contains(result.Error.Error(), "private phrase") {
 				t.Fatalf("result = %+v, calls = %d", result, called)
 			}
 		})
@@ -215,7 +215,7 @@ func TestSessionSearchRequiresPinShellAndPasscode(t *testing.T) {
 				}
 				return
 			}
-			if result.Status != JobStatusFailure || result.Output["code"] != tc.want || called != 0 ||
+			if result.Status != JobStatusTerminalFailure || result.Output["code"] != tc.want || called != 0 ||
 				strings.Contains(result.Error.Error(), "private phrase") || strings.Contains(result.Error.Error(), sessionSearchPIN) {
 				t.Fatalf("result = %+v, calls = %d", result, called)
 			}
@@ -268,5 +268,45 @@ func TestSessionSearchDirectRedisAckDeletesRequestEntry(t *testing.T) {
 	}
 	if rows, err := raw.XRange(ctx, queue, id, id).Result(); err != nil || len(rows) != 0 {
 		t.Fatalf("request entry with the query survived the acknowledgment: %v %v", rows, err)
+	}
+}
+
+// Every job is refused until the node has an owner pin, so the refusal path is
+// the common one. It must be terminal through the real runner: the request
+// entry with the query and passcode is deleted and nothing stays pending for
+// redelivery against the passcode throttle.
+func TestSessionSearchRefusalThroughRunnerDeletesRequestEntry(t *testing.T) {
+	queue := "jobs:v1:shell:org_org:node:node"
+	_, source, raw := setupWorkerIntegration(t, queue, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	h := NewSessionSearchHandler(SessionSearchConfig{
+		OrgID: "org", NodeID: "node",
+		PinnedOwnerUserID: func(context.Context) (string, error) { return "", nil },
+		Gate:              sessionSearchGate(true, true),
+		Enabled:           func() bool { return true },
+		Search: func(context.Context, sessionsearch.Options) (sessionsearch.Report, error) {
+			t.Fatal("searched without a pin")
+			return sessionsearch.Report{}, nil
+		},
+	})
+	id := enqueueTestJob(t, raw, queue, map[string]any{"jobId": "search-2", "type": JobTypeSessionSearch,
+		"payload": `{"requester_user_id":"` + sessionSearchOwner + `","owner_user_id":"` + sessionSearchOwner + `","query":"private phrase","passcode":"` + sessionSearchPIN + `"}`})
+	job, err := source.Next(ctx)
+	if err != nil || job == nil || job.Type != JobTypeSessionSearch {
+		t.Fatalf("delivery = %+v, %v", job, err)
+	}
+	runner := NewRunner(source, []JobHandler{h}, RunnerConfig{NodeID: "node", ActivityFn: func(string, string) {}})
+	runner.WithStreamWriterFactory(CreateRedisStreamWriterFactory(ctx, source))
+	proceed, stream, start := runner.claimJob(ctx, job)
+	if !proceed {
+		t.Fatal("claim refused")
+	}
+	runner.executeJob(ctx, job, stream, start, false, 0)
+	if rows, err := raw.XRange(ctx, queue, id, id).Result(); err != nil || len(rows) != 0 {
+		t.Fatalf("refused request entry survived: %v %v", rows, err)
+	}
+	if pending, err := raw.XPending(ctx, queue, "test-workers").Result(); err != nil || pending.Count != 0 {
+		t.Fatal("refused job remained pending for redelivery")
 	}
 }

@@ -55,8 +55,12 @@ func (h *SessionSearchHandler) CanHandle(kind string) bool {
 var sessionSearchQueueID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWriter) (*JobResult, error) {
+	// Every refusal is terminal. A retry presents the same payload, so it
+	// cannot pass, and a terminal failure acknowledges (and on direct Redis
+	// deletes) the request entry holding the query and the passcode instead
+	// of leaving it pending for redelivery against the passcode throttle.
 	fail := func(code string) (*JobResult, error) {
-		return &JobResult{Status: JobStatusFailure, Error: errors.New("SESSION_SEARCH " + code), Output: map[string]any{"code": code}}, nil
+		return &JobResult{Status: JobStatusTerminalFailure, Error: errors.New("SESSION_SEARCH " + code), Output: map[string]any{"code": code}}, nil
 	}
 	// Only Redis adapters bind SourceQueue to the stream actually read. A
 	// caller-supplied websocket label or a shared pool cannot authorize this read.
