@@ -1,15 +1,21 @@
 // Package doctext extracts plain text from document formats the node-local
 // index would otherwise treat as opaque binaries: PDF (text layer only) and
-// DOCX. It is a leaf package (stdlib plus a pure-Go PDF reader) with no OCR, no
-// subprocess and no network access.
+// DOCX. It does no OCR and no network access.
 //
-// Extraction runs on untrusted files, so every call is bounded: a raw-size cap
-// is the caller's job (Limits.MaxFileBytes is enforced here too), the page,
-// archive-entry and output sizes are capped, a wall-clock deadline applies, and
-// the caller's context is honored. A parser panic is converted to an error.
-// The one bound that cannot be enforced from outside a pure-Go parser is the
-// memory held while a single compressed stream is inflated; the raw-size cap
-// and the deadline limit, but do not eliminate, that exposure.
+// Extraction runs on untrusted files, so every call is bounded.
+//
+// PDF is parsed in a child process (see child.go): the pure-Go parser has no
+// limit on inflated stream or token size, so a few KiB of input can reach
+// gigabytes of heap, and a Go out-of-memory is a fatal error that no recover
+// can catch. The parent owns the wall-clock deadline (it kills the child and
+// its process group, or its job object on Windows), a stdout cap, and a
+// one-child-at-a-time semaphore held until the child is reaped. The child owns
+// its memory ceiling (see child_limits.go for what each OS enforces).
+//
+// DOCX is parsed in-process, bounded by an entry-count check before the archive
+// index is built, an inflated-size cap on word/document.xml, an XML nesting
+// cap, the output cap and periodic cancellation checks; a parser panic becomes
+// ErrMalformed.
 package doctext
 
 import (
@@ -44,12 +50,15 @@ const (
 // Default bounds. Callers may tighten them through Limits.
 const (
 	DefaultMaxFileBytes = 32 << 20 // raw document size
-	DefaultMaxTextBytes = 1 << 20  // extracted text kept
+	// MaxFileBytesCeiling is the largest raw size any caller can request.
+	MaxFileBytesCeiling = 128 << 20
+	DefaultMaxTextBytes = 1 << 20 // extracted text kept
 	DefaultMaxPages     = 2000
 	DefaultTimeout      = 30 * time.Second
 
 	maxDocxEntryBytes = 16 << 20 // inflated word/document.xml
 	maxDocxEntries    = 10000
+	maxDocxDepth      = 256 // XML element nesting
 )
 
 // ErrNoText reports a well-formed document that holds no extractable text, such
@@ -58,6 +67,21 @@ var ErrNoText = errors.New("document has no extractable text")
 
 // ErrTooLarge reports a document above Limits.MaxFileBytes.
 var ErrTooLarge = errors.New("document exceeds the extraction size limit")
+
+// ErrMalformed reports a document the parser rejected, including a parser panic.
+var ErrMalformed = errors.New("malformed document")
+
+// ErrExtractorFailed reports an extraction child that crashed, was killed, hit
+// its memory ceiling or overflowed its output cap.
+var ErrExtractorFailed = errors.New("document extractor failed or exceeded its limits")
+
+// ErrTimeout reports an extraction that hit Limits.Timeout.
+var ErrTimeout = errors.New("document extraction timed out")
+
+// ErrUnavailable reports that extraction could not be attempted at all (for
+// example the extractor binary could not be started). It says nothing about the
+// document, so callers must not remember it as a property of the file.
+var ErrUnavailable = errors.New("document extractor unavailable")
 
 // Limits bounds one extraction. A zero field takes its default.
 type Limits struct {
@@ -70,6 +94,9 @@ type Limits struct {
 func (l Limits) withDefaults() Limits {
 	if l.MaxFileBytes <= 0 {
 		l.MaxFileBytes = DefaultMaxFileBytes
+	}
+	if l.MaxFileBytes > MaxFileBytesCeiling {
+		l.MaxFileBytes = MaxFileBytesCeiling
 	}
 	if l.MaxTextBytes <= 0 {
 		l.MaxTextBytes = DefaultMaxTextBytes
@@ -104,9 +131,14 @@ func KindOf(path string) Kind {
 	return ""
 }
 
+// extractDOCXFn is the DOCX parser; a variable so tests can inject a parser that
+// panics.
+var extractDOCXFn = extractDOCX
+
 // Extract returns the text of the document at path. It returns ErrNoText for a
-// document with no text, ErrTooLarge above the size cap, ctx.Err() on
-// cancellation, and a descriptive error for a malformed document.
+// document with no text, ErrTooLarge above the size cap, ErrMalformed,
+// ErrExtractorFailed or ErrTimeout for a document that could not be read within
+// its bounds, and ctx.Err() when the caller's context ends first.
 func Extract(ctx context.Context, path string, kind Kind, lim Limits) (Result, error) {
 	lim = lim.withDefaults()
 	f, err := os.Open(path)
@@ -127,51 +159,60 @@ func Extract(ctx context.Context, path string, kind Kind, lim Limits) (Result, e
 		return Result{}, ErrTooLarge
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, lim.Timeout)
-	defer cancel()
-
-	type outcome struct {
-		res Result
-		err error
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		var o outcome
-		// The goroutine owns the descriptor: on a timeout the caller returns
-		// while a stuck parser may still be reading it.
+	var res Result
+	switch kind {
+	case KindPDF:
+		f.Close() // the child opens the file itself
+		abs, aerr := filepath.Abs(path)
+		if aerr != nil {
+			return Result{}, aerr
+		}
+		res, err = extractPDFInChild(ctx, abs, lim)
+	case KindDOCX:
 		defer f.Close()
-		defer func() {
-			if r := recover(); r != nil {
-				o = outcome{err: fmt.Errorf("malformed document: %v", r)}
-			}
-			done <- o
-		}()
-		switch kind {
-		case KindPDF:
-			o.res, o.err = extractPDF(ctx, f, st.Size(), lim)
-		case KindDOCX:
-			o.res, o.err = extractDOCX(ctx, f, st.Size(), lim)
-		default:
-			o.err = fmt.Errorf("unsupported document kind %q", kind)
+		runCtx, cancel := context.WithTimeout(ctx, lim.Timeout)
+		defer cancel()
+		res, err = safely(func() (Result, error) { return extractDOCXFn(runCtx, f, st.Size(), lim) })
+		if err != nil && runCtx.Err() != nil && ctx.Err() == nil {
+			err = ErrTimeout
+		}
+	default:
+		f.Close()
+		return Result{}, fmt.Errorf("unsupported document kind %q", kind)
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	res.Text = cleanText(res.Text)
+	if !hasContent(res.Text) {
+		return Result{}, ErrNoText
+	}
+	return res, nil
+}
+
+// safely runs fn and converts a panic into ErrMalformed.
+func safely(fn func() (Result, error)) (res Result, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			res, err = Result{}, fmt.Errorf("%w: parser panic: %v", ErrMalformed, r)
 		}
 	}()
+	return fn()
+}
 
-	// The extractor checks ctx between pages and elements, but a parser stuck in
-	// one object cannot be interrupted; returning here lets the worker move on.
-	select {
-	case o := <-done:
-		if o.err != nil {
-			return Result{}, o.err
-		}
-		res := o.res
-		res.Text = cleanText(res.Text)
-		if !hasContent(res.Text) {
-			return Result{}, ErrNoText
-		}
-		return res, nil
-	case <-ctx.Done():
-		return Result{}, ctx.Err()
+// appendCapped appends s to b without letting b grow past max bytes and reports
+// whether anything was dropped. It is the one place the output cap is enforced.
+func appendCapped(b *strings.Builder, s string, max int) (truncated bool) {
+	room := max - b.Len()
+	if room <= 0 {
+		return len(s) > 0
 	}
+	if len(s) <= room {
+		b.WriteString(s)
+		return false
+	}
+	b.WriteString(s[:room])
+	return true
 }
 
 // cleanText makes extracted text safe to chunk and embed: valid UTF-8, no NULs

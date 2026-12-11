@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS chunks (
     embedding    BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
+CREATE TABLE IF NOT EXISTS document_outcomes (
+    path          TEXT PRIMARY KEY,
+    content_hash  TEXT NOT NULL,
+    outcome       TEXT NOT NULL,
+    recorded_at   TEXT NOT NULL
+);
 `
 
 // Store is a node-local semantic index backed by SQLite. A pure-Go HNSW query
@@ -123,35 +129,41 @@ func Open(dbPath string) (*Store, error) {
 }
 
 // ensureExtractionColumn adds indexed_files.extraction to an index created
-// before it existed. The empty value means "not recorded".
+// before it existed. The empty value means "not recorded". Several processes
+// (a worker, a search, the CLI) may open a legacy index at the same moment, so
+// a failed ALTER is not an error when the column is there afterwards.
 func ensureExtractionColumn(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(indexed_files)`)
-	if err != nil {
+	has, err := hasExtractionColumn(db)
+	if err != nil || has {
 		return err
 	}
-	found := false
+	if _, aerr := db.Exec(`ALTER TABLE indexed_files ADD COLUMN extraction TEXT NOT NULL DEFAULT ''`); aerr != nil {
+		if has, err := hasExtractionColumn(db); err == nil && has {
+			return nil // another opener added it first
+		}
+		return aerr
+	}
+	return nil
+}
+
+func hasExtractionColumn(db *sql.DB) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(indexed_files)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
 	for rows.Next() {
 		var cid, notnull, pk int
 		var name, ctype string
 		var dflt sql.NullString
 		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
+			return false, err
 		}
 		if name == "extraction" {
-			found = true
+			return true, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	if found {
-		return nil
-	}
-	_, err = db.Exec(`ALTER TABLE indexed_files ADD COLUMN extraction TEXT NOT NULL DEFAULT ''`)
-	return err
+	return false, rows.Err()
 }
 
 // Close releases the underlying database handle.
@@ -190,6 +202,72 @@ func (s *Store) FileExtraction(ctx context.Context, path string) (string, error)
 		return "", fmt.Errorf("query file extraction: %w", err)
 	}
 	return m, nil
+}
+
+// Remembered document outcomes (see SetDocumentOutcomeContext).
+const (
+	OutcomeFailed = "failed"
+	OutcomeNoText = "no_text"
+)
+
+// SetDocumentOutcomeContext remembers that the document at path, with the given
+// content hash, produced no index rows: it failed to parse within its bounds
+// ("failed") or holds no text ("no_text"). An unchanged file is then not parsed
+// again on every run; a changed one has a different hash and is retried.
+func (s *Store) SetDocumentOutcomeContext(ctx context.Context, path, contentHash, outcome string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO document_outcomes (path, content_hash, outcome, recorded_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash, outcome=excluded.outcome, recorded_at=excluded.recorded_at`,
+		path, contentHash, outcome, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("record document outcome: %w", err)
+	}
+	return nil
+}
+
+// DocumentOutcomeContext returns the remembered outcome for path when it was
+// recorded for exactly contentHash.
+func (s *Store) DocumentOutcomeContext(ctx context.Context, path, contentHash string) (outcome string, ok bool, err error) {
+	var h string
+	err = s.db.QueryRowContext(ctx, `SELECT content_hash, outcome FROM document_outcomes WHERE path = ?`, path).Scan(&h, &outcome)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("query document outcome: %w", err)
+	}
+	return outcome, h == contentHash, nil
+}
+
+// PruneDocumentOutcomesContext deletes remembered outcomes for which keep
+// returns false (for example paths that no longer exist), without touching
+// indexed files.
+func (s *Store) PruneDocumentOutcomesContext(ctx context.Context, keep func(path string) bool) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT path FROM document_outcomes`)
+	if err != nil {
+		return fmt.Errorf("list document outcomes: %w", err)
+	}
+	var drop []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			rows.Close()
+			return err
+		}
+		if !keep(p) {
+			drop = append(drop, p)
+		}
+	}
+	rows.Close()
+	for _, p := range drop {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM document_outcomes WHERE path = ?`, p); err != nil {
+			return fmt.Errorf("prune document outcome: %w", err)
+		}
+	}
+	return rows.Err()
 }
 
 // IndexedPaths returns the set of currently indexed file paths, so a re-index of
@@ -244,6 +322,9 @@ func (s *Store) UpsertFileExtractedContext(ctx context.Context, path, contentHas
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE path = ?`, path); err != nil {
 		return fmt.Errorf("delete old chunks: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM document_outcomes WHERE path = ?`, path); err != nil {
+		return fmt.Errorf("clear document outcome: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO indexed_files (path, content_hash, mtime, size, model, dim, chunk_count, indexed_at, extraction)

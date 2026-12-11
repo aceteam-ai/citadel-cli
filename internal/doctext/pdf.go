@@ -10,11 +10,13 @@ import (
 )
 
 // extractPDF reads the text layer page by page. It never renders or OCRs, so a
-// scanned PDF yields no text and the caller sees ErrNoText.
+// scanned PDF yields no text and the caller sees ErrNoText. It runs only inside
+// the extraction child (child.go), whose memory ceiling and the parent's
+// deadline bound what the parser itself cannot.
 func extractPDF(ctx context.Context, r io.ReaderAt, size int64, lim Limits) (Result, error) {
 	rd, err := pdf.NewReader(r, size)
 	if err != nil {
-		return Result{}, fmt.Errorf("malformed PDF: %w", err)
+		return Result{}, fmt.Errorf("%w: PDF: %v", ErrMalformed, err)
 	}
 	pages := rd.NumPage()
 	if pages <= 0 {
@@ -39,24 +41,18 @@ func extractPDF(ctx context.Context, r io.ReaderAt, size int64, lim Limits) (Res
 			continue
 		}
 		readable++
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
+		if b.Len() > 0 && appendCapped(&b, "\n\n", lim.MaxTextBytes) {
+			res.Truncated = true
+			break
 		}
-		b.WriteString(txt)
-		if b.Len() >= lim.MaxTextBytes {
-			if i < pages {
-				res.Truncated = true
-			}
+		if appendCapped(&b, txt, lim.MaxTextBytes) {
+			res.Truncated = true
 			break
 		}
 	}
 	if readable == 0 && lastErr != nil {
-		return Result{}, fmt.Errorf("malformed PDF: %w", lastErr)
+		return Result{}, fmt.Errorf("%w: PDF: %v", ErrMalformed, lastErr)
 	}
 	res.Text = b.String()
-	if len(res.Text) > lim.MaxTextBytes {
-		res.Text = res.Text[:lim.MaxTextBytes]
-		res.Truncated = true
-	}
 	return res, nil
 }

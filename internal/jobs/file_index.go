@@ -382,6 +382,21 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 				return finishDisposition(current)
 			}
 			hashChecked = true
+			// A file that already failed or held no text, unchanged since, is
+			// not parsed again on every run.
+			if oc, same, oerr := store.DocumentOutcomeContext(ctx.Context(), p, hash); oerr != nil {
+				return fmt.Errorf("read document outcome for %s: %w", p, oerr)
+			} else if same {
+				switch oc {
+				case nodeindex.OutcomeNoText:
+					noTextLayer++
+					return finishDisposition(current)
+				case nodeindex.OutcomeFailed:
+					failed++
+					ctx.Log("error", "     - [Job %s] %s failed text extraction earlier and is unchanged; not retrying", job.ID, current)
+					return finishDisposition(current)
+				}
+			}
 			maxText := int(maxFileBytes)
 			if int64(maxText) != maxFileBytes || maxText <= 0 {
 				maxText = int(^uint32(0) >> 1)
@@ -401,6 +416,7 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 						return fmt.Errorf("drop stale index rows for %s: %w", p, derr)
 					}
 				}
+				rememberDocumentOutcome(ctx, store, job.ID, p, hash, nodeindex.OutcomeNoText)
 				return finishDisposition(current)
 			case errors.Is(xerr, doctext.ErrTooLarge):
 				skippedTooLarge++
@@ -408,6 +424,12 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 			default:
 				failed++
 				ctx.Log("error", "     - [Job %s] Failed to extract text from %s (%v); continuing", job.ID, current, xerr)
+				// A property of the file (malformed, or too costly to parse within
+				// its bounds) is remembered until its bytes change. An unavailable
+				// extractor says nothing about the file and is not.
+				if errors.Is(xerr, doctext.ErrMalformed) || errors.Is(xerr, doctext.ErrExtractorFailed) || errors.Is(xerr, doctext.ErrTimeout) {
+					rememberDocumentOutcome(ctx, store, job.ID, p, hash, nodeindex.OutcomeFailed)
+				}
 				return finishDisposition(current)
 			}
 			content = []byte(res.Text)
@@ -589,6 +611,18 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 				emitProgress(filepath.Base(knownPath), false, false)
 				if err := observeCancellation(); err != nil {
 					return nil, fmt.Errorf("index prune cancelled: %w", err)
+				}
+			}
+			if !cancelled {
+				// Forget remembered document outcomes for files that vanished.
+				if err := store.PruneDocumentOutcomesContext(ctx.Context(), func(op string) bool {
+					if op != validated && !strings.HasPrefix(op, rootPrefix) {
+						return true
+					}
+					_, present := seen[op]
+					return present
+				}); err != nil {
+					return nil, fmt.Errorf("prune document outcomes: %w", err)
 				}
 			}
 		}
@@ -779,6 +813,14 @@ func hashTruncatedIndexFile(content []byte, size int64, modTime time.Time) strin
 	fmt.Fprintf(h, "citadel:truncated-file-index:v1:%d:%d:", size, modTime.UnixNano())
 	h.Write(content)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// rememberDocumentOutcome records a per-file extraction outcome. It is
+// best-effort: failing to remember only costs a re-parse on the next run.
+func rememberDocumentOutcome(ctx JobContext, store *nodeindex.Store, jobID, path, hash, outcome string) {
+	if err := store.SetDocumentOutcomeContext(ctx.Context(), path, hash, outcome); err != nil {
+		ctx.Log("warn", "     - [Job %s] could not remember extraction outcome for %s: %v", jobID, filepath.Base(path), err)
+	}
 }
 
 // hashFileSHA256 streams the file at path through SHA-256 (hex).

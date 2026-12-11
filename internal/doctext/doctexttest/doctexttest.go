@@ -5,6 +5,7 @@ package doctexttest
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
 	"fmt"
 	"strings"
 )
@@ -24,6 +25,44 @@ func PDF(pages ...string) []byte {
 // scanned page: it draws a rectangle only.
 func ImagePDF() []byte {
 	return build([]string{"0 0 100 100 re f"})
+}
+
+// PDFBomb returns a valid PDF whose single content stream is FlateDecode and
+// inflates to about inflated bytes, all inside one string operand. The file is
+// roughly inflated/1000 bytes.
+func PDFBomb(inflated int) []byte {
+	var z bytes.Buffer
+	zw, _ := zlib.NewWriterLevel(&z, zlib.BestCompression)
+	_, _ = zw.Write([]byte("BT /F1 12 Tf 72 720 Td ("))
+	chunk := bytes.Repeat([]byte("A"), 1<<20)
+	for n := 0; n < inflated; n += len(chunk) {
+		_, _ = zw.Write(chunk)
+	}
+	_, _ = zw.Write([]byte(") Tj ET"))
+	_ = zw.Close()
+
+	var buf bytes.Buffer
+	offsets := map[int]int{}
+	obj := func(id int, body string) {
+		offsets[id] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", id, body)
+	}
+	buf.WriteString("%PDF-1.4\n")
+	obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	obj(2, "<< /Type /Pages /Kids [4 0 R] /Count 1 >>")
+	obj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+	obj(4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>")
+	offsets[5] = buf.Len()
+	fmt.Fprintf(&buf, "5 0 obj\n<< /Length %d /Filter /FlateDecode >>\nstream\n", z.Len())
+	buf.Write(z.Bytes())
+	buf.WriteString("\nendstream\nendobj\n")
+	xref := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 6\n0000000000 65535 f \n")
+	for id := 1; id < 6; id++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[id])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+	return buf.Bytes()
 }
 
 // build assembles a PDF with a catalog, a page tree, n page objects, n content

@@ -4325,18 +4325,35 @@ pin these boundaries without reaching a live TEI service or index.
 
 `doctext.KindOf` owns which files `FileIndexHandler.Execute` treats as documents
 (PDF and DOCX, by extension) rather than raw text, and `doctext.Extract` owns
-the bounded text-layer read: a raw-size cap (`resolveIndexMaxDocBytes`), page,
-output and archive limits, a deadline, caller cancellation and panic recovery.
-It is pure Go, never OCRs and never runs a subprocess. A document that parses
-but has no text is `doctext.ErrNoText`: `Execute` counts it as
-`files_no_text_layer`, never indexes it and drops that path's earlier rows; a
-malformed one is an ordinary `files_failed`. The skip identity of a document is
-`hashDocumentIndexFile` over the raw file, so an unchanged one is not re-parsed.
-`nodeindex.Store.UpsertFileExtractedContext` records the method per file
-(`indexed_files.extraction`, added by `ensureExtractionColumn`). The one bound a
-pure-Go parser cannot enforce is memory while inflating a single stream.
-Fixtures come from `doctexttest`; tests are in `internal/doctext`,
-`file_index_documents_test.go` and `internal/rag/service_pdf_test.go`.
+the bounded text-layer read. It never OCRs. PDF is parsed in a child process:
+`doctext.RunChildIfRequested` (first call in `cmd/citadel/main.go`) turns this
+same binary into the child, and `extractPDFInChild` owns the parent side, a
+one-child-at-a-time semaphore held until the child is reaped, the wall-clock
+kill (process group, or a kill-on-close job object on Windows), the stdout cap
+and the minimal child environment. The memory bound belongs to the child:
+`startMemoryGuard` exits it past `ChildMemoryCeiling` on every OS,
+`applyHardMemoryLimit` adds an RLIMIT_DATA backstop (enforced on Linux, best
+effort on macOS) and the Windows job object caps process memory; there is a
+short window on Windows before the child joins the job. A child killed by any of
+these is `ErrExtractorFailed`, one that rejects the file is `ErrMalformed`, one
+past the deadline is `ErrTimeout`; each is `files_failed` and never aborts the
+walk. DOCX stays in-process, bounded by `docxEntryCount` (checked before the
+archive index is built), the inflated-entry cap, the nesting cap and
+`appendCapped`, the single place the output cap is enforced. `max_doc_bytes` is
+clamped to `doctext.MaxFileBytesCeiling`. A document with no text is
+`doctext.ErrNoText`: `Execute` counts it as `files_no_text_layer`, never indexes
+it and drops that path's earlier rows. A corrupt, timed-out or too-large
+replacement of an indexed document keeps the earlier version's rows, as a text
+file does, because prune removes only vanished paths. `hashDocumentIndexFile`
+over the raw file is the skip identity, and `nodeindex.Store`
+`SetDocumentOutcomeContext` remembers a failed or no-text outcome by that hash
+so an unchanged file is not parsed again on later runs
+(`doctext.ChildStarts` lets tests prove it); `ErrUnavailable` is never
+remembered. `UpsertFileExtractedContext` records the method per file
+(`indexed_files.extraction`, added by `ensureExtractionColumn`, which tolerates
+concurrent first opens). Fixtures come from `doctexttest`; the safety bounds are
+pinned by `child_test.go` and `doctext_test.go`, and any test package that
+indexes PDFs needs a `TestMain` calling `RunChildIfRequested`.
 
 ### Job-scoped GPU reserve/evict/restore (citadel #832)
 

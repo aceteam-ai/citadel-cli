@@ -143,16 +143,21 @@ func resolveIndexMaxFileBytes(payload map[string]string) int64 {
 
 // resolveIndexMaxDocBytes returns the raw-size cap for PDF/DOCX documents,
 // which are parsed whole. Precedence: payload `max_doc_bytes` >
-// CITADEL_INDEX_MAX_DOC_BYTES env > doctext.DefaultMaxFileBytes. A malformed
-// value falls through, never disabling the bound.
+// CITADEL_INDEX_MAX_DOC_BYTES env > doctext.DefaultMaxFileBytes, never above
+// doctext.MaxFileBytesCeiling. A malformed value falls through, never disabling
+// the bound.
 func resolveIndexMaxDocBytes(payload map[string]string) int64 {
-	if v := atoi64Positive(payload["max_doc_bytes"]); v > 0 {
-		return v
+	v := atoi64Positive(payload["max_doc_bytes"])
+	if v <= 0 {
+		v = atoi64Positive(os.Getenv("CITADEL_INDEX_MAX_DOC_BYTES"))
 	}
-	if v := atoi64Positive(os.Getenv("CITADEL_INDEX_MAX_DOC_BYTES")); v > 0 {
-		return v
+	if v <= 0 {
+		return doctext.DefaultMaxFileBytes
 	}
-	return doctext.DefaultMaxFileBytes
+	if v > doctext.MaxFileBytesCeiling {
+		return doctext.MaxFileBytesCeiling
+	}
+	return v
 }
 
 // resolveIndexMaxChunks returns the per-file chunk cap for FILE_INDEX.
