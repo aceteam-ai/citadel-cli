@@ -113,6 +113,35 @@ func TestFileReadBytes_MaxBytesAllowsWithinCap(t *testing.T) {
 	}
 }
 
+func TestFileReadBytes_HonorsLowerHardCap(t *testing.T) {
+	ws := setupWorkspace(t)
+	small := writeTestFile(t, ws, "small.bin", strings.Repeat("A", 8))
+	h := NewFileReadBytesHandler(ws)
+	h.MaxBytes = 8
+
+	out, err := h.Execute(JobContext{}, makeJob(map[string]string{"path": small}))
+	if err != nil {
+		t.Fatalf("read within lower cap: %v", err)
+	}
+	var result fileReadBytesResult
+	if err := json.Unmarshal(out, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Size != 8 {
+		t.Fatalf("size = %d, want 8", result.Size)
+	}
+
+	big := writeTestFile(t, ws, "big.bin", strings.Repeat("A", 9))
+	if _, err := h.Execute(JobContext{}, makeJob(map[string]string{"path": big})); err == nil {
+		t.Fatal("file above lower hard cap was accepted")
+	}
+	if _, err := h.Execute(JobContext{}, makeJob(map[string]string{
+		"path": big, "max_bytes": "9",
+	})); err == nil {
+		t.Fatal("payload max_bytes raised the lower hard cap")
+	}
+}
+
 func TestFileReadBytes_RangeRoundTrip(t *testing.T) {
 	ws := setupWorkspace(t)
 	raw := []byte("0123456789abcdef")
@@ -264,5 +293,67 @@ func TestFileReadBytes_NonExistent(t *testing.T) {
 	}))
 	if err == nil {
 		t.Fatal("expected error for non-existent file, got nil")
+	}
+}
+
+// TestFileReadBytes_SymlinkSwapAfterValidationRefused swaps a validated
+// workspace entry (the file itself, or an ancestor directory) for a symlink
+// that points outside the workspace between validation and open. The rooted
+// open must refuse it and never return the outside bytes.
+func TestFileReadBytes_SymlinkSwapAfterValidationRefused(t *testing.T) {
+	const secret = "OUTSIDE-SECRET"
+	for _, tc := range []struct {
+		name    string
+		request string // workspace-relative path that is validated
+		swap    string // workspace-relative entry replaced by a symlink
+		target  string // outside entry the symlink points at
+	}{
+		{name: "final component", request: "doc.bin", swap: "doc.bin", target: "secret.bin"},
+		{name: "ancestor directory", request: "dir/doc.bin", swap: "dir", target: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := setupWorkspace(t)
+			outside := setupWorkspace(t)
+			writeTestFile(t, outside, "secret.bin", secret)
+			writeTestFile(t, outside, "doc.bin", secret)
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(ws, tc.request)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, ws, tc.request, "inside")
+
+			h := NewFileReadBytesHandler(ws)
+			swapped := false
+			h.beforeOpen = func(string) {
+				entry := filepath.Join(ws, tc.swap)
+				if err := os.RemoveAll(entry); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(outside, tc.target), entry); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+				swapped = true
+			}
+			out, err := h.Execute(JobContext{}, makeJob(map[string]string{"path": filepath.Join(ws, tc.request)}))
+			if !swapped {
+				t.Fatal("swap hook did not run between validation and open")
+			}
+			if err == nil {
+				t.Fatalf("symlink swapped after validation was read: %s", out)
+			}
+			if strings.Contains(string(out), base64.StdEncoding.EncodeToString([]byte(secret))) {
+				t.Fatal("outside bytes returned")
+			}
+		})
+	}
+}
+
+func TestFileReadBytes_SizeLimitErrorNamesBound(t *testing.T) {
+	ws := setupWorkspace(t)
+	big := writeTestFile(t, ws, "big.bin", strings.Repeat("A", 9))
+	h := NewFileReadBytesHandler(ws)
+	h.MaxBytes = 8
+	_, err := h.Execute(JobContext{}, makeJob(map[string]string{"path": big}))
+	if err == nil || !strings.Contains(err.Error(), "file size 9 exceeds max_bytes 8") {
+		t.Fatalf("err = %v, want the size bound error", err)
 	}
 }
