@@ -268,7 +268,10 @@ func (s *Server) Start() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(StreamPath, s.guardLocalhost(s.handleStream))
-	mux.HandleFunc(HealthPath, s.handleHealth)
+	// /health is guarded too (citadel-cli#1872): a DNS-rebinding page or a
+	// browser on the node must not read {"active":N}. Remote mesh peers still
+	// pass, exactly as for the stream route.
+	mux.HandleFunc(HealthPath, s.guardLocalhost(s.handleHealth))
 
 	s.httpServer = &http.Server{
 		Handler: mux,

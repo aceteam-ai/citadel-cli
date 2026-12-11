@@ -64,10 +64,12 @@ const profileFileExt = ".enc"
 // two different inodes under one name.
 const lockFileExt = ".lock"
 
-// maxSealedBlobBytes bounds how much of a sealed blob Materialize reads from
-// disk. Archiving excludes the regenerable caches, so a real blob holds only
-// durable profile state; this is far above any real profile and keeps a corrupt
-// or hostile store from making the read unbounded.
+// maxSealedBlobBytes is the one sealed-blob size limit shared by both sides:
+// Persist refuses an archive whose sealed form would exceed it, and Materialize
+// refuses to read a stored blob above it. Archiving excludes the regenerable
+// caches, so a real blob holds only durable profile state; this is far above any
+// real profile and keeps a corrupt or hostile store from making the read
+// unbounded, while also preventing a profile that could never be restored.
 const maxSealedBlobBytes = 1 << 30
 
 // contextPrefix is the stable AEAD context label prefix for a sealed profile.
@@ -84,10 +86,12 @@ var profileNamePattern = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
 // Errors surfaced to callers. ErrProfileBusy enforces the v1 single-session-per-
 // profile constraint; ErrInvalidName rejects an unsafe profile name before it
-// reaches the filesystem or the AEAD context.
+// reaches the filesystem or the AEAD context; ErrProfileTooLarge refuses a
+// profile whose sealed form would exceed maxSealedBlobBytes.
 var (
-	ErrProfileBusy = errors.New("cobrowseprofile: profile is already in use by another session")
-	ErrInvalidName = errors.New("cobrowseprofile: invalid profile name")
+	ErrProfileBusy     = errors.New("cobrowseprofile: profile is already in use by another session")
+	ErrInvalidName     = errors.New("cobrowseprofile: invalid profile name")
+	ErrProfileTooLarge = errors.New("cobrowseprofile: profile exceeds the sealed size limit")
 )
 
 // profileLocks enforces single-session-per-profile WITHIN this process: only one
@@ -288,9 +292,20 @@ func (h *Handle) Persist(dir string) error {
 		return fmt.Errorf("cobrowseprofile: archive profile: %w", err)
 	}
 	defer zero(plain)
+	// Enforce the same limit Materialize reads under BEFORE sealing, so an
+	// oversize profile is refused here instead of being sealed successfully and
+	// then refused on every restore.
+	if int64(len(plain)) > maxSealedBlobBytes {
+		return fmt.Errorf("cobrowseprofile: seal profile: %w", ErrProfileTooLarge)
+	}
 	blob, err := h.sess.Seal(h.context, plain)
 	if err != nil {
 		return fmt.Errorf("cobrowseprofile: seal profile: %w", err)
+	}
+	// Seal adds AEAD overhead, so the sealed blob itself must also fit; a
+	// plaintext at the limit would otherwise be unrestorable.
+	if int64(len(blob)) > maxSealedBlobBytes {
+		return fmt.Errorf("cobrowseprofile: seal profile: %w", ErrProfileTooLarge)
 	}
 	if err := writeFileAtomic(h.storePath, blob, 0o600); err != nil {
 		return fmt.Errorf("cobrowseprofile: write store: %w", err)

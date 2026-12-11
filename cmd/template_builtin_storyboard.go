@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/santhosh-tekuri/jsonschema/v5"
@@ -29,6 +30,10 @@ const (
 	storyboardMaxImageBytes         = 16 << 20
 	storyboardMaxAudioBytes         = 128 << 20
 	storyboardMaxFrames             = 64
+	storyboardCaptionMaxRunes       = 45 // fontsize 48 keeps 45 runes inside a 1920-wide lower third
+	storyboardMaxImageWidth         = 3840
+	storyboardMaxImageHeight        = 2160
+	storyboardMaxStderrTail         = 2048 // matches compactCommandOutput so both encoders report the same bound
 	storyboardMaxDurationMS         = 600_000
 	storyboardEndCardMS             = 2_000
 	storyboardFadeMS                = 400
@@ -40,6 +45,7 @@ var (
 	errStoryboardInput         = errors.New("storyboard_input_invalid")
 	errStoryboardAspect        = errors.New("storyboard_aspect_unsupported")
 	errStoryboardFrames        = errors.New("storyboard_frame_limit")
+	errStoryboardImageInvalid  = errors.New("storyboard_image_invalid")
 	errStoryboardImageSize     = errors.New("storyboard_image_size_exceeded")
 	errStoryboardMediaMissing  = errors.New("storyboard_media_missing")
 	errStoryboardOutputSize    = errors.New("storyboard_output_size_exceeded")
@@ -54,7 +60,7 @@ const storyboardSchema = `{
   "aspect":{"type":"string","maxLength":16},
   "beats":{"type":"array","minItems":1,"maxItems":32,"items":{
    "type":"object","additionalProperties":false,"required":["frames"],
-   "properties":{"frames":{"type":"array","minItems":1,"maxItems":1024,"items":{
+   "properties":{"frames":{"type":"array","minItems":1,"maxItems":64,"items":{
     "type":"object","additionalProperties":false,"required":["media","caption"],
     "properties":{"media":{"type":"string","minLength":11,"maxLength":128},"caption":{"type":"string","minLength":1,"maxLength":200}}
    }}}
@@ -185,8 +191,11 @@ func runStoryboardBuiltin(ctx context.Context, params json.RawMessage, inputs []
 		return nil, err
 	}
 	args := storyboardFFmpegArgs(plan, graphPath, output)
-	_, err = deps.run(ctx, ffmpeg, args)
+	stderrOut, err := deps.run(ctx, ffmpeg, args)
 	if err != nil {
+		if tail := storyboardSanitizeStderr(stderrOut); tail != "" {
+			return nil, fmt.Errorf("storyboard_encode_failed: %w: stderr=%s", err, tail)
+		}
 		return nil, fmt.Errorf("storyboard_encode_failed: %w", err)
 	}
 	info, err := os.Lstat(output)
@@ -341,7 +350,7 @@ func planStoryboard(ctx context.Context, inputs []string, maxBytes int64) (story
 			if len(plan.Frames) >= storyboardMaxFrames {
 				return plan, errStoryboardFrames
 			}
-			if !storyboardMediaName.MatchString(frame.Media) || strings.Contains(frame.Media, "..") || strings.TrimSpace(frame.Caption) == "" {
+			if !storyboardMediaName.MatchString(frame.Media) || strings.Contains(frame.Media, "..") || strings.TrimSpace(frame.Caption) == "" || storyboardHasControlRune(frame.Caption) {
 				return plan, errStoryboardInput
 			}
 			path := files[frame.Media]
@@ -353,7 +362,7 @@ func planStoryboard(ctx context.Context, inputs []string, maxBytes int64) (story
 			}
 			start := window.StartMS + span*j/len(beat.Frames)
 			end := window.StartMS + span*(j+1)/len(beat.Frames)
-			plan.Frames = append(plan.Frames, storyboardPlannedFrame{Path: path, Caption: frame.Caption, StartMS: start, DurationMS: end - start})
+			plan.Frames = append(plan.Frames, storyboardPlannedFrame{Path: path, Caption: strings.Join(storyboardWrapCaption(frame.Caption), "\n"), StartMS: start, DurationMS: end - start})
 			used[frame.Media] = true
 		}
 		previousEnd = window.EndMS
@@ -369,8 +378,14 @@ func planStoryboard(ctx context.Context, inputs []string, maxBytes int64) (story
 
 func validateStoryboardImage(path string) error {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > storyboardMaxImageBytes || info.Size() < 32 {
+	if err != nil || !info.Mode().IsRegular() {
+		return errStoryboardInput
+	}
+	if info.Size() > storyboardMaxImageBytes {
 		return errStoryboardImageSize
+	}
+	if info.Size() < 32 {
+		return errStoryboardImageInvalid
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -379,10 +394,87 @@ func validateStoryboardImage(path string) error {
 	config, format, decodeErr := image.DecodeConfig(io.LimitReader(f, storyboardMaxImageBytes))
 	closeErr := f.Close()
 	ext := strings.ToLower(filepath.Ext(path))
-	if decodeErr != nil || closeErr != nil || !((format == "png" && ext == ".png") || (format == "jpeg" && (ext == ".jpg" || ext == ".jpeg"))) || config.Width < 16 || config.Height < 9 || config.Width > 8192 || config.Height > 8192 || int64(config.Width)*9 != int64(config.Height)*16 {
+	if decodeErr != nil || closeErr != nil || !((format == "png" && ext == ".png") || (format == "jpeg" && (ext == ".jpg" || ext == ".jpeg"))) {
+		return errStoryboardImageInvalid
+	}
+	if config.Width > storyboardMaxImageWidth || config.Height > storyboardMaxImageHeight {
+		return errStoryboardImageInvalid
+	}
+	if config.Width < 16 || config.Height < 9 || int64(config.Width)*9 != int64(config.Height)*16 {
 		return errStoryboardAspect
 	}
 	return nil
+}
+
+func storyboardControlRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+}
+
+func storyboardHasControlRune(s string) bool {
+	for _, r := range s {
+		if storyboardControlRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// storyboardWrapCaption breaks at the last word boundary that fits, so a line
+// never exceeds the width and short words are never split. Only a token longer
+// than the whole line is hard-split.
+func storyboardWrapCaption(caption string) []string {
+	words := strings.Fields(caption)
+	var lines []string
+	current := ""
+	for _, word := range words {
+		runes := []rune(word)
+		for len(runes) > storyboardCaptionMaxRunes {
+			if current != "" {
+				lines = append(lines, current)
+				current = ""
+			}
+			lines = append(lines, string(runes[:storyboardCaptionMaxRunes]))
+			runes = runes[storyboardCaptionMaxRunes:]
+		}
+		word = string(runes)
+		if word == "" {
+			continue
+		}
+		if current == "" {
+			current = word
+			continue
+		}
+		if len([]rune(current))+1+len([]rune(word)) <= storyboardCaptionMaxRunes {
+			current += " " + word
+			continue
+		}
+		lines = append(lines, current)
+		current = word
+	}
+	if current != "" {
+		lines = append(lines, current)
+	}
+	return lines
+}
+
+// storyboardSanitizeStderr keeps the bounded tail of encoder output and removes
+// anything that is not printable after flattening newlines and tabs to spaces.
+func storyboardSanitizeStderr(raw []byte) string {
+	if len(raw) > storyboardMaxStderrTail {
+		raw = raw[len(raw)-storyboardMaxStderrTail:]
+	}
+	var b strings.Builder
+	for _, r := range strings.ToValidUTF8(string(raw), "") {
+		switch r {
+		case '\n', '\r', '\t':
+			b.WriteRune(' ')
+		default:
+			if unicode.IsPrint(r) {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func storyboardSeconds(ms int) string { return strconv.FormatFloat(float64(ms)/1000, 'f', 3, 64) }
@@ -402,7 +494,7 @@ func storyboardFilterGraph(plan storyboardPlan, captions []string, font, endCard
 		if frames < 2 {
 			frames = 2
 		}
-		fmt.Fprintf(&b, "[%d:v]scale=1920:1080,zoompan=z='min(1.06,1+0.06*on/%d)':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s=1920x1080:fps=30,trim=duration=%s,setpts=PTS-STARTPTS,format=yuv420p,setsar=1,settb=AVTB,drawtext=fontfile='%s':textfile='%s':expansion=none:fontsize=48:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=18:x=80:y=h-120[v%d];\n", i, frames-1, storyboardSeconds(clipMS), storyboardEscapeFilterPath(font), storyboardEscapeFilterPath(captions[i]), i)
+		fmt.Fprintf(&b, "[%d:v]scale=1920:1080,zoompan=z='min(1.06,1+0.06*on/%d)':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s=1920x1080:fps=30,trim=duration=%s,setpts=PTS-STARTPTS,format=yuv420p,setsar=1,settb=AVTB,drawtext=fontfile='%s':textfile='%s':expansion=none:fontsize=48:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=18:x=80:y=h-120-text_h[v%d];\n", i, frames-1, storyboardSeconds(clipMS), storyboardEscapeFilterPath(font), storyboardEscapeFilterPath(captions[i]), i)
 	}
 	current := "v0"
 	for i := 1; i < len(plan.Frames); i++ {
