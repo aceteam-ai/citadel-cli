@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsesensitive"
@@ -38,7 +37,7 @@ type FormFile struct {
 	Name         string `json:"name"`
 	Size         int64  `json:"size"`
 	Type         string `json:"type"`
-	LastModified int64  `json:"last_modified"`
+	LastModified int64  `json:"last_modified,omitempty"`
 }
 
 // TargetInfo describes what an action is about to act on. It is read inside
@@ -351,6 +350,28 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 		return c;
 	}
 	function txt(e){ return (e.innerText || e.textContent || "").replace(/\s+/g, " ").trim(); }
+	// The composed parent crosses a shadow boundary through a slot or a shadow
+	// host; plain parentElement and closest stop at the root.
+	function composedParent(n){
+		if (!n) return null;
+		if (n.assignedSlot) return n.assignedSlot;
+		if (n.parentElement) return n.parentElement;
+		var r = n.getRootNode ? n.getRootNode() : null;
+		return (r && r.host) ? r.host : null;
+	}
+	// A click and label forwarding cross a shadow boundary, but closest does
+	// not. Only flag an ancestor the plain tree cannot reach: Node.contains
+	// does not cross shadow roots, so same-tree ancestors are skipped and only
+	// host and slot-side ancestors are returned. Pointing content inside a
+	// declarative shadow root can activate that outer control, so it is never
+	// safe to describe as a fill.
+	function composedBoundaryMatch(e, sel){
+		if (!e || !e.matches || !e.contains) return null;
+		for (var n = composedParent(e); n; n = composedParent(n)) {
+			if (n.nodeType === 1 && n.matches(sel) && !n.contains(e)) return n;
+		}
+		return null;
+	}
 	function labelled(e){
 		var ids = e.getAttribute("aria-labelledby");
 		if (!ids) return "";
@@ -410,6 +431,10 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 	// likely the host of a closed shadow root, whose contents cannot be read.
 	if (tag.indexOf("-") > 0 && !el.shadowRoot && el.childElementCount === 0 && !txt(el)) { out.reason = "target is inside a closed shadow root"; return out; }
 	var actSel = "button,a[href],input[type=submit],input[type=image],input[type=button],input[type=reset],[role=button],[role=link],[role=menuitem],[role=tab],summary,[onclick]";
+	if (kind !== "click" && (composedBoundaryMatch(el, actSel) || composedBoundaryMatch(el, "label"))) {
+		out.reason = "the target is inside a shadow root under an actionable ancestor";
+		return out;
+	}
 	var act = kind === "click" ? composedClosest(el, actSel) : (el.matches && el.matches(actSel) ? el : null);
 	if (kind === "click" && crossTreeMatch(act || el, actSel + ",label")) {
 		out.reason = "the target is inside a shadow root under an actionable ancestor";
@@ -650,12 +675,11 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 		jsStringLiteral(p.Kind), jsStringLiteral(p.Selector), pxj, pyj, jsStringLiteral(hostsID))
 	res, err := c.Call("Runtime.evaluate", map[string]any{"expression": expr, "contextId": contextID, "returnByValue": true, "awaitPromise": false})
 	if err != nil {
-		// A lost document is refused now. The next probe obtains a fresh frame
-		// tree and recreates its context; no stale read or action is retried.
-		message := strings.ToLower(err.Error())
-		if strings.Contains(message, "cannot find context") || strings.Contains(message, "cannot find execution context") || strings.Contains(message, "execution context was destroyed") {
-			cache.forget(key)
-		}
+		// Any failed evaluate can mean the cached isolated world is gone (a
+		// navigation, a destroyed document, a rejected context). Refuse this
+		// read and drop the context so the next probe recreates it; never retry
+		// or fall back to the page world.
+		cache.forget(key)
 		return TargetInfo{}, err
 	}
 	if err := fence(); err != nil {

@@ -1568,6 +1568,8 @@ func (s *Service) agentViewLocked(ss *session, st platform.CobrowseSessionStatus
 	v := s.viewLocked(ss, st, now)
 	if st.Driver == platform.DriverHuman {
 		redactAgentHumanView(&v)
+	} else {
+		dropAgentFileTimestamps(&v)
 	}
 	return v
 }
@@ -1579,6 +1581,18 @@ func redactAgentHumanView(v *SessionView) {
 	redactTargets(v.Targets)
 	if v.Commit != nil {
 		v.Commit.Files = nil
+	}
+}
+
+// The agent never needs a file's modification time: the action fingerprint
+// already binds it in the page. Keep the rest of the card for the agent and
+// the full metadata for the human viewer.
+func dropAgentFileTimestamps(v *SessionView) {
+	if v.Commit == nil {
+		return
+	}
+	for i := range v.Commit.Files {
+		v.Commit.Files[i].LastModified = 0
 	}
 }
 
@@ -1689,6 +1703,8 @@ func (s *Service) status(id string) ([]SessionView, error) {
 	for i := range views {
 		if views[i].Driver == string(platform.DriverHuman) {
 			redactAgentHumanView(&views[i])
+		} else {
+			dropAgentFileTimestamps(&views[i])
 		}
 	}
 	return views, nil
