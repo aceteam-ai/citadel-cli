@@ -47,7 +47,7 @@ func TestHostMemoryProcFixturesAndHeartbeat(t *testing.T) {
 		first.Load1Backend == nil || *first.Load1Backend != 3.25 {
 		t.Fatalf("wrong host memory fields: %+v", first)
 	}
-	if first.SwapInKBps != nil || first.SwapOutKBps != nil || first.CPUIOWaitPercent != nil {
+	if first.SwapInKBps != nil || first.SwapOutKBps != nil || first.CPUIOWaitPercent != nil || first.CPUPercentInterval != nil {
 		t.Fatal("first counter sample fabricated a zero rate")
 	}
 	if !reflect.DeepEqual(paths, []string{"/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/io", "/proc/pressure/memory", "/proc/meminfo", "/proc/pressure/memory", "/proc/vmstat", "/proc/stat"}) {
@@ -100,7 +100,7 @@ func TestHostMemoryMissingAndMalformedSourcesStayAbsent(t *testing.T) {
 	var out SystemMetrics
 	collectHostMemoryMetrics(&out, &sampler, p)
 	if out.SwapUsedGB != nil || out.SwapTotalGB != nil || out.PSIMemorySomeAvg10 != nil ||
-		out.PSIMemoryFullAvg10 != nil || out.SwapInKBps != nil || out.CPUIOWaitPercent != nil {
+		out.PSIMemoryFullAvg10 != nil || out.SwapInKBps != nil || out.CPUIOWaitPercent != nil || out.CPUPercentInterval != nil {
 		t.Fatalf("malformed source fabricated a measurement: %+v", out)
 	}
 	p.read = func(string) ([]byte, error) { return nil, errors.New("fixture unavailable") }
@@ -123,7 +123,7 @@ func TestHostMemoryMissingAndMalformedSourcesStayAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"swap_used_gb", "swap_total_gb", "swap_in_kbps", "swap_out_kbps", "cpu_iowait_percent", "psi_mem_some_avg10", "psi_mem_full_avg10", "load_1"} {
+	for _, key := range []string{"swap_used_gb", "swap_total_gb", "swap_in_kbps", "swap_out_kbps", "cpu_iowait_percent", "cpu_percent_interval", "psi_cpu_some_avg10", "psi_mem_some_avg10", "psi_mem_full_avg10", "load_1"} {
 		if json.Valid(raw) && containsJSONKey(raw, key) {
 			t.Errorf("unsupported source emitted %s", key)
 		}

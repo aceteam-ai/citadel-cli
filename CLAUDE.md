@@ -2554,9 +2554,10 @@ the engine takes an endpoint and a per-run bridge forwarder exists. See
 
 `cmd/run_job_template_ops.go` remains the workspace/hash/receipt adapter;
 `cmd/template_builtin_papercraft.go`, `template_builtin_audio_mix.go`,
-`template_builtin_papercraft_scene.go` and `template_builtin_papercraft_scene_v2.go`
-own the four production registry entries: `papercraft-render`, `audio-mix`,
-`papercraft-scene-render` and `papercraft-scene-render-v2`. The scene owners
+`template_builtin_papercraft_scene.go`, `template_builtin_papercraft_scene_v2.go`
+and `template_builtin_storyboard.go` own the five production registry entries:
+`papercraft-render`, `audio-mix`, `papercraft-scene-render`,
+`papercraft-scene-render-v2` and `storyboard-render`. The scene owners
 assemble their separately embedded shells and delegate to the same papercraft
 capture lifecycle; v2 also validates its embedded theme registry. The render and
 audio paths invoke fixed argv directly, never a shell. `papercraft-render` shares
