@@ -85,7 +85,8 @@ class El {
     this._root = null;
     this._control = opts.control || null;
     this._files = opts.files || [];
-    this._rect = opts.rect || { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+    // Fixture targets are visible after scrollIntoView, as on the browser page.
+    this._rect = opts.rect || { x: 10, y: 10, width: 20, height: 20, top: 10, left: 10, right: 30, bottom: 30 };
     this._cursor = opts.cursor || "";
     this._elements = opts.elements || [];
     this.form = opts.form || null;
@@ -170,7 +171,16 @@ function mount(hit, children) {
 }
 function shadowHost(host, children) { host.shadowRoot = new ShadowRoot(host, children); return host; }
 function clickAt(hit) { document._hit = hit; return __probe("click", "", 10, 10); }
-function clickSel(sel) { return __probe("click", sel, null, null); }
+// A selector click scrolls to the element and clicks its centre, and the probe
+// refuses a point outside the viewport (#2169). Fixture elements have no layout,
+// so give the target a visible box when it has none, as a real page would.
+function clickSel(sel) {
+  var target = document.querySelector(sel);
+  if (target && !(target._rect && target._rect.width > 0)) {
+    target._rect = { x: 10, y: 10, width: 20, height: 20, top: 10, left: 10, right: 30, bottom: 30 };
+  }
+  return __probe("click", sel, null, null);
+}
 
 var results = {};
 

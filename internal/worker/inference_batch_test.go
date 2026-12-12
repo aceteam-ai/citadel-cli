@@ -151,7 +151,6 @@ func startBatchedRunner(t *testing.T, source *MockJobSource, h JobHandler, cfg *
 		ActivityFn:           func(string, string) {},
 		InferenceConcurrency: cfg,
 	})
-	runner.batchedCancelPoll = 10 * time.Millisecond
 	streams := newKeyedStreamWriterFactory()
 	runner.WithStreamWriterFactory(streams.factory)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -305,10 +304,11 @@ func TestRunnerBatchedLaneQueueFairness(t *testing.T) {
 	}
 }
 
-// TestRunnerBatchedLaneCancelFreesSlot: the platform's cancel flag stops a job
-// mid-generation, publishes a cancelled terminal, and hands its slot to the
-// next queued job.
-func TestRunnerBatchedLaneCancelFreesSlot(t *testing.T) {
+// TestRunnerBatchedLaneCancelMidGenerationRunsToCompletion: a batched job whose
+// platform cancel flag is set while it generates keeps running. The lane has no
+// mid-generation watch, so a started turn finishes and stays billable, exactly as
+// before batched lanes existed. The flag is still honored before the handler runs.
+func TestRunnerBatchedLaneCancelMidGenerationRunsToCompletion(t *testing.T) {
 	h := newGatedInferenceHandler()
 	jobs := []*Job{
 		inferenceJob("j1", "vllm", "m"),
@@ -323,29 +323,37 @@ func TestRunnerBatchedLaneCancelFreesSlot(t *testing.T) {
 		t.Fatal("expected j1 and j2 running")
 	}
 	source.SetCancelled("j1")
+	// Give a mid-generation poller ample time to (wrongly) interrupt j1.
+	time.Sleep(150 * time.Millisecond)
+	h.mu.Lock()
+	j1Err := h.finished["j1"]
+	running := h.running
+	h.mu.Unlock()
+	if j1Err != nil {
+		t.Fatalf("j1 must not be interrupted mid-generation, handler returned %v", j1Err)
+	}
+	if running != 2 {
+		t.Fatalf("j1 must keep running after a mid-generation cancel flag, running=%d", running)
+	}
+	if s := streams.get("j1"); s == nil || s.cancelled {
+		t.Fatalf("j1 must not publish a cancelled terminal: %+v", s)
+	}
+
+	h.release("j1")
+	h.release("j2")
 	if !laneWaitFor(5*time.Second, func() bool {
 		s, _, _ := h.snapshot()
 		return len(s) == 3 && s[2] == "j3"
 	}) {
 		s, _, _ := h.snapshot()
-		t.Fatalf("j3 did not get the slot freed by canceling j1, started=%v", s)
+		t.Fatalf("j3 did not get the slot released by j1, started=%v", s)
 	}
-	if !laneWaitFor(5*time.Second, func() bool { return ackedIDs(source)["j1"] }) {
-		t.Fatalf("canceled j1 must be Acked, acked=%v nacked=%v", jobIDs(source.AckedJobs()), jobIDs(source.NackedJobs()))
-	}
-	if s := streams.get("j1"); s == nil || !s.cancelled || s.ended {
-		t.Fatalf("j1 must publish a cancelled terminal, not an end: %+v", s)
-	}
-	h.mu.Lock()
-	j1Err := h.finished["j1"]
-	h.mu.Unlock()
-	if j1Err == nil {
-		t.Fatal("j1's handler context must be canceled so the engine request closes")
-	}
-	h.release("j2")
 	h.release("j3")
 	if !laneWaitFor(5*time.Second, func() bool { return len(source.AckedJobs()) == 3 }) {
 		t.Fatalf("expected all jobs acked, acked=%v", jobIDs(source.AckedJobs()))
+	}
+	if s := streams.get("j1"); s == nil || !s.ended || s.cancelled || s.endResult["content"] != "ok" {
+		t.Fatalf("j1 must finish with a success end event, got %+v", s)
 	}
 }
 
@@ -437,6 +445,36 @@ func TestRunnerSingleJobLaneUnchangedForNonBatchingEngine(t *testing.T) {
 	h.release("o2")
 	if !laneWaitFor(5*time.Second, func() bool { return len(source.AckedJobs()) == 2 }) {
 		t.Fatalf("expected both jobs acked, acked=%v", jobIDs(source.AckedJobs()))
+	}
+}
+
+// TestBatchedLaneSetGPUFloor: with no explicit inference_concurrency limit, the
+// vllm default is raised to the node's GPU count so a node with more than 4 GPUs
+// keeps the one-per-GPU throughput it had before batched lanes existed. An
+// explicit limit always wins, and the GPU count never lowers the default.
+func TestBatchedLaneSetGPUFloor(t *testing.T) {
+	cases := []struct {
+		name     string
+		cfg      *InferenceConcurrency
+		gpuTotal int
+		engine   string
+		model    string
+		want     int
+	}{
+		{"no config, 8 GPUs", nil, 8, "vllm", "m", 8},
+		{"no config, 2 GPUs keeps default", nil, 2, "vllm", "m", 4},
+		{"no config, 0 GPUs keeps default", nil, 0, "vllm", "m", 4},
+		{"explicit engine limit wins over GPU floor", &InferenceConcurrency{Engines: map[string]int{"vllm": 2}}, 8, "vllm", "m", 2},
+		{"explicit model limit wins over GPU floor", &InferenceConcurrency{Models: map[string]int{"m": 3}}, 8, "vllm", "m", 3},
+		{"unrelated engine config does not block the floor", &InferenceConcurrency{Engines: map[string]int{"llamacpp": 4}}, 8, "vllm", "m", 8},
+		{"other engines are not floored", nil, 8, "ollama", "m", 1},
+	}
+	for _, tc := range cases {
+		set := newBatchedLaneSet(tc.cfg)
+		set.gpuTotal = tc.gpuTotal
+		if got := set.capacityFor(tc.engine, tc.model); got != tc.want {
+			t.Errorf("%s: capacityFor(%q, %q) = %d, want %d", tc.name, tc.engine, tc.model, got, tc.want)
+		}
 	}
 }
 

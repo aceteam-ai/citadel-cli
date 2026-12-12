@@ -207,6 +207,12 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 		total := config.GPUTracker.Total()
 		r.inferenceLane = newLane("inference", total*3, total, true)
 	}
+	// Floor the unconfigured vllm batched default at the GPU count so the batched
+	// lane never serves fewer concurrent requests than the per-GPU lane it
+	// replaced (inference_batch.go).
+	if config.GPUTracker != nil {
+		r.batchedLanes.gpuTotal = config.GPUTracker.Total()
+	}
 
 	return r
 }
@@ -1776,7 +1782,8 @@ func (r *Runner) deferHuddleTeardown(ctx context.Context, job *Job, err error) {
 // declares a cooperative (graceful) Stop: it leaves the call and still records
 // and transcribes what was captured (#1506).
 // SYNTHESIZE_SPEECH_STREAM uses the same hard cancellation with a shorter poll
-// interval so barge-in aborts the active sidecar request. Other job types retain
+// interval so barge-in aborts the active sidecar request. Batched inference
+// jobs also stop when the platform cancel flag is set. Other job types retain
 // the existing pre-execution-only cancellation check.
 func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context.Context, func() bool) {
 	batched := holdsBatchedSlot(ctx)
