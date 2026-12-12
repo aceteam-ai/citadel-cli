@@ -22,8 +22,14 @@ THE SOFTWARE.
 */
 package main
 
-import "github.com/aceteam-ai/citadel-cli/cmd"
+import (
+	"github.com/aceteam-ai/citadel-cli/cmd"
+	"github.com/aceteam-ai/citadel-cli/internal/doctext"
+)
 
 func main() {
+	// The PDF extraction child is this same binary; it must run before any
+	// command, pre-run hook or network start.
+	doctext.RunChildIfRequested()
 	cmd.Execute()
 }
