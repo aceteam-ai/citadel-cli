@@ -1472,16 +1472,18 @@ func (h *LLMInferenceHandler) bufferedLlamaCpp(stream StreamWriter, body io.Read
 
 // llamaCppCounts are the token counts on a llama.cpp native /completion
 // response (buffered, or the final streamed chunk): tokens_evaluated is the
-// prompt, tokens_predicted the completion, timings.cache_n the cached prompt.
+// prompt, tokens_predicted the completion, and tokens_cached the cached prompt.
+// timings.cache_n is a fallback for responses without tokens_cached.
 type llamaCppCounts struct {
 	TokensEvaluated int            `json:"tokens_evaluated"`
 	TokensPredicted int            `json:"tokens_predicted"`
+	TokensCached    *int           `json:"tokens_cached"`
 	Timings         *engineTimings `json:"timings"`
 }
 
 func (c llamaCppCounts) output() map[string]any {
-	var cached *int
-	if c.Timings != nil {
+	cached := c.TokensCached
+	if cached == nil && c.Timings != nil {
 		cached = c.Timings.CacheN
 	}
 	return usageOutput(c.TokensEvaluated, c.TokensPredicted, 0, cached)
