@@ -1067,14 +1067,12 @@ func (s *Service) finishAfter(ctx context.Context, id string, ss *session, befor
 }
 
 // finishReserved settles a dispatched write that reserved a page-load slot
-// before dispatch. The reservation stays when a page loaded (or the action was
-// classified as a navigation) and is given back when it did not, so a fill that
-// stayed on the page costs no page load (#2370).
-func (s *Service) finishReserved(ctx context.Context, id string, ss *session, before string, navigation bool, release func(), beforeDoc ...string) (ActionResult, error) {
+// before dispatch and checks where the browser landed. The caller keeps the
+// reservation when a page loaded (or the action was classified as a
+// navigation) and gives it back when it did not, so a fill that stayed on the
+// page costs no page load (#2370).
+func (s *Service) finishReserved(ctx context.Context, id string, ss *session, before string, beforeDoc ...string) (ActionResult, error) {
 	res := s.settle(ctx, id, before, beforeDoc...)
-	if !navigation && !res.Navigated {
-		release()
-	}
 	return res, s.enforceLanding(ctx, id, ss, res)
 }
 
@@ -1307,14 +1305,21 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 	if err != nil {
 		return ActionResult{}, err
 	}
+	// The slot is given back on every path that loads no page, including a
+	// panic during dispatch. keepNav is set only where a page may have loaded
+	// (#2394).
+	keepNav := false
+	defer func() {
+		if !keepNav {
+			releaseNav()
+		}
+	}()
 	refund, err := s.spendBudget(false)
 	if err != nil {
-		releaseNav()
 		return ActionResult{}, err
 	}
 	if err := s.beforeAction(ev); err != nil {
 		refund()
-		releaseNav()
 		return ActionResult{}, err
 	}
 	if classify {
@@ -1322,11 +1327,9 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 		// the target is exactly what was classified.
 		t2, err := s.probe(id, a)
 		if errors.Is(err, ErrHumanDriving) || errors.Is(err, platform.ErrTargetChanged) {
-			releaseNav()
 			return ActionResult{}, err
 		}
 		if err != nil || fingerprint(a, t2) != fp0 || Classify(a.Kind, a.Key, t2).Class != class0 {
-			releaseNav()
 			return ActionResult{}, ErrPageChanged
 		}
 	}
@@ -1340,23 +1343,24 @@ func (s *Service) writeAction(ctx context.Context, ev *Event, a actionRef, do fu
 			// Something may have landed on a new page: apply the landing
 			// policy and grant exactly as the normal path does, so a refused
 			// or ungranted page is sent to about:blank.
+			keepNav = navigation
 			if res.Dispatched {
 				if ps, perr := s.cfg.Browser.PageState(id); perr == nil && ps.URL != "" && ps.URL != before {
 					res.URL, res.Navigated = ps.URL, true
+					keepNav = true
 					if lerr := s.enforceLanding(ctx, id, ss, res); lerr != nil {
 						return res, errors.Join(derr, lerr)
 					}
 				}
 			}
-			if !navigation && !res.Navigated {
-				releaseNav()
-			}
+			keepNav = keepNav || res.Navigated
 			return res, derr
 		}
-		releaseNav()
 		return ActionResult{}, derr
 	}
-	return s.finishReserved(ctx, id, ss, before, navigation, releaseNav)
+	res, err := s.finishReserved(ctx, id, ss, before)
+	keepNav = navigation || res.Navigated
+	return res, err
 }
 
 // authorizeCommit records a commit for the user and returns the refusal the

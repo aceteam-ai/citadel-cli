@@ -33,6 +33,20 @@ const (
 	// the requester can carry it in its usage record's receipt_ids.
 	HeaderReceiptID = "X-Borrow-Receipt-Id"
 
+	// HeaderPriority carries the caller's self-declared request class. The only
+	// recognised value is PriorityBatch. A caller can only lower its own
+	// priority with it: an unmarked request is served exactly as before, so the
+	// header is a courtesy signal, never a credential.
+	HeaderPriority = "X-Citadel-Priority"
+	// PriorityBatch marks lowest-priority background work (backfill, digests).
+	// A serving gateway sheds batch-class requests first: it answers 429 with
+	// Retry-After and HeaderQueueDepth while other work is in flight.
+	PriorityBatch = "batch"
+	// HeaderQueueDepth reports how many requests the serving gateway had in
+	// flight when it admitted or shed this one. A batch caller paces its next
+	// request on it.
+	HeaderQueueDepth = "X-Citadel-Queue-Depth"
+
 	// maxJobIDLen bounds the job id. It becomes a signed receipt field, so it
 	// must also contain no newline (aep refuses to sign newlines).
 	maxJobIDLen = 256
@@ -69,4 +83,9 @@ func MintJobID(originating string, seq int) string {
 		originating = "borrow"
 	}
 	return originating + "." + strconv.Itoa(seq)
+}
+
+// IsBatchPriority reports whether a HeaderPriority value marks batch class.
+func IsBatchPriority(v string) bool {
+	return strings.EqualFold(strings.TrimSpace(v), PriorityBatch)
 }
