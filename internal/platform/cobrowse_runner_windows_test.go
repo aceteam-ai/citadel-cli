@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image/png"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -374,6 +375,39 @@ func TestWindowsRealBrowserSession(t *testing.T) {
 	waitGone(t, bpid, 15*time.Second)
 	if _, err := os.Stat(st.Profile); !os.IsNotExist(err) {
 		t.Errorf("session dir not removed on stop: %v", err)
+	}
+}
+
+func TestWindowsRealBrowserViewport(t *testing.T) {
+	requireBrowserIT(t)
+	srv := fixtureServer(t)
+	m := newCobrowseSessionManager(filepath.Join(t.TempDir(), "cobrowse-sessions"), 2)
+	st, err := m.StartSessionWithViewport(srv.URL, nil, 390, 844)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	if st.Viewport == nil || *st.Viewport != (CobrowseDimensions{390, 844}) || st.PageScroll == nil {
+		t.Fatalf("start viewport status = %+v", st)
+	}
+	st, err = m.SetViewport(st.ID, 1024, 768)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Viewport == nil || *st.Viewport != (CobrowseDimensions{1024, 768}) {
+		t.Fatalf("resized viewport status = %+v", st)
+	}
+	shot, err := m.Screenshot(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(shot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := png.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || config.Width != 1024 || config.Height != 768 {
+		t.Fatalf("screenshot dimensions = %dx%d, %v", config.Width, config.Height, err)
 	}
 }
 

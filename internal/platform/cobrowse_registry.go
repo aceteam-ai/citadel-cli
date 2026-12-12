@@ -121,11 +121,12 @@ type sessionRecord struct {
 	// Container sessions (runner "container"): the full container id, its
 	// StartedAt and the published control port. Adoption verifies all of them
 	// plus the CDP identity; there is no pid to check.
-	Runner         string `json:"runner,omitempty"`
-	ContainerID    string `json:"container_id,omitempty"`
-	ContainerStart string `json:"container_start,omitempty"`
-	ControlPort    int    `json:"control_port,omitempty"`
-	Tracking       bool   `json:"tracking,omitempty"`
+	Runner             string `json:"runner,omitempty"`
+	ContainerID        string `json:"container_id,omitempty"`
+	ContainerStart     string `json:"container_start,omitempty"`
+	ControlPort        int    `json:"control_port,omitempty"`
+	Tracking           bool   `json:"tracking,omitempty"`
+	ViewportConfigured bool   `json:"viewport_configured,omitempty"`
 	// Egress records a public-only session. Its guard lives in the process
 	// that launched it, so such a record is never adopted.
 	Egress string `json:"egress,omitempty"`
@@ -355,26 +356,27 @@ func (s *cobrowseSession) persistRecord() {
 	}
 	proc.browserID = browserID
 	rec := sessionRecord{
-		Version:      sessionRecordVersion,
-		BrowserID:    browserID,
-		ID:           s.id,
-		Profile:      s.profile,
-		Persistent:   s.persistent,
-		Browser:      proc.browser,
-		Display:      proc.display,
-		DebugPort:    proc.debugPort,
-		BrowserPID:   proc.browserPID,
-		XvfbPID:      proc.xvfbPID,
-		OwnerPID:     os.Getpid(),
-		BrowserScope: proc.browserScope,
-		XvfbScope:    proc.xvfbScope,
-		ScopeUser:    proc.scopeUser,
-		Handoff:      s.explicitHandoff,
-		Tracking:     s.tracking,
-		Egress:       s.egress,
-		State:        RecordLive,
-		Generation:   s.generation,
-		PendingEnd:   s.pendingEnd,
+		Version:            sessionRecordVersion,
+		BrowserID:          browserID,
+		ID:                 s.id,
+		Profile:            s.profile,
+		Persistent:         s.persistent,
+		Browser:            proc.browser,
+		Display:            proc.display,
+		DebugPort:          proc.debugPort,
+		BrowserPID:         proc.browserPID,
+		XvfbPID:            proc.xvfbPID,
+		OwnerPID:           os.Getpid(),
+		BrowserScope:       proc.browserScope,
+		XvfbScope:          proc.xvfbScope,
+		ScopeUser:          proc.scopeUser,
+		Handoff:            s.explicitHandoff,
+		Tracking:           s.tracking,
+		ViewportConfigured: s.viewportConfigured,
+		Egress:             s.egress,
+		State:              RecordLive,
+		Generation:         s.generation,
+		PendingEnd:         s.pendingEnd,
 	}
 	regDir := s.regDir
 	if !s.startedAt.IsZero() {
@@ -687,15 +689,16 @@ func (m *CobrowseSessionManager) recoverSessions() {
 			continue
 		}
 		s := &cobrowseSession{
-			id:              rec.ID,
-			profile:         dir,
-			regDir:          regDir,
-			state:           SessionRunning,
-			proc:            adoptedProc(rec),
-			explicitHandoff: rec.Handoff,
-			generation:      rec.Generation + 1,
-			tracking:        rec.Tracking,
-			policy:          m.targetPolicy,
+			id:                 rec.ID,
+			profile:            dir,
+			regDir:             regDir,
+			state:              SessionRunning,
+			proc:               adoptedProc(rec),
+			explicitHandoff:    rec.Handoff,
+			generation:         rec.Generation + 1,
+			tracking:           rec.Tracking,
+			viewportConfigured: rec.ViewportConfigured,
+			policy:             m.targetPolicy,
 		}
 		if s.tracking {
 			dropTargetSet(rec.DebugPort)

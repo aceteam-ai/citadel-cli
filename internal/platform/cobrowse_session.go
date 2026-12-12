@@ -153,6 +153,12 @@ type CobrowseSessionStatus struct {
 	// PendingOrigin is the scheme and host of the start URL while FirstLoad is
 	// pending. Never the path or query, which can hold a token.
 	PendingOrigin string `json:"pending_origin,omitempty"`
+	// Viewport and PageScroll are CSS pixel dimensions for a session whose
+	// viewport was explicitly set. They are omitted if the page cannot be read.
+	Viewport   *CobrowseDimensions `json:"viewport,omitempty"`
+	PageScroll *CobrowseDimensions `json:"page_scroll,omitempty"`
+	// ViewportControl lets older callers detect this node-side action contract.
+	ViewportControl string `json:"viewport_control,omitempty"`
 }
 
 // FirstLoadPending is the FirstLoad value while the start page has not landed.
@@ -346,8 +352,9 @@ type cobrowseSession struct {
 	lastActionAt time.Time
 	// firstLoadPending marks a start URL whose navigation had not committed
 	// when StartSession returned; pendingOrigin is its origin only.
-	firstLoadPending bool
-	pendingOrigin    string
+	firstLoadPending   bool
+	pendingOrigin      string
+	viewportConfigured bool
 	// explicitHandoff blocks agent actions and enables viewer input until
 	// resume, even if the viewer temporarily disconnects.
 	explicitHandoff bool
@@ -496,6 +503,27 @@ func (m *CobrowseSessionManager) StartSessionWithProfile(startURL string, profil
 	return m.startSession(newSessionID(), startURL, profile)
 }
 
+// StartSessionWithViewport starts a session and applies the requested CSS pixel
+// viewport before returning it. A failed resize stops the new session.
+func (m *CobrowseSessionManager) StartSessionWithViewport(startURL string, profile SessionProfile, width, height int) (CobrowseSessionStatus, error) {
+	if err := ValidateCobrowseViewport(width, height); err != nil {
+		if profile != nil {
+			_ = profile.Close()
+		}
+		return CobrowseSessionStatus{}, notLaunched(err)
+	}
+	st, err := m.startSession(newSessionID(), startURL, profile)
+	if err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	st, err = m.SetViewport(st.ID, width, height)
+	if err != nil {
+		_ = m.Stop(st.ID)
+		return CobrowseSessionStatus{}, err
+	}
+	return st, nil
+}
+
 // NewCobrowseSessionID returns a fresh session id in the manager's format. A
 // caller that must hand out an id before the browser exists (local mode's
 // locked persistent-profile session) reserves one here and passes it to
@@ -529,6 +557,27 @@ func (m *CobrowseSessionManager) StartRecoverySessionWithID(id, startURL string,
 		return CobrowseSessionStatus{}, notLaunched(fmt.Errorf("invalid preassigned browser session ID"))
 	}
 	return m.startSession(id, startURL, profile)
+}
+
+// StartRecoverySessionWithViewport keeps the pre-journaled session identity
+// while applying a requested viewport before reporting a running session.
+func (m *CobrowseSessionManager) StartRecoverySessionWithViewport(id, startURL string, profile SessionProfile, width, height int) (CobrowseSessionStatus, error) {
+	if err := ValidateCobrowseViewport(width, height); err != nil {
+		if profile != nil {
+			_ = profile.Close()
+		}
+		return CobrowseSessionStatus{}, notLaunched(err)
+	}
+	st, err := m.StartRecoverySessionWithID(id, startURL, profile)
+	if err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	st, err = m.SetViewport(st.ID, width, height)
+	if err != nil {
+		_, _ = m.StopRecoverySession(st.ID)
+		return CobrowseSessionStatus{}, err
+	}
+	return st, nil
 }
 
 // recoveryScopedID reports whether id is a pre-journaled recovery handle
@@ -1116,11 +1165,13 @@ func (s *cobrowseSession) statusCtx(parent context.Context) CobrowseSessionStatu
 	return withBrowserInterstitial(st)
 }
 
-func (s *cobrowseSession) statusProbed(parent context.Context) CobrowseSessionStatus {
-	st, probePort := s.statusBase()
+func (s *cobrowseSession) statusProbed(parent context.Context) (st CobrowseSessionStatus) {
+	var probePort int
+	st, probePort = s.statusBase()
 	if probePort == 0 {
 		return st
 	}
+	defer s.withViewportMetrics(parent, probePort, &st)
 	s.mu.Lock()
 	tracking := s.tracking
 	s.mu.Unlock()
@@ -1181,12 +1232,13 @@ func (s *cobrowseSession) statusNoProbe() CobrowseSessionStatus {
 func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	s.mu.Lock()
 	st := CobrowseSessionStatus{
-		ID:         s.id,
-		State:      s.state,
-		Profile:    s.profile,
-		Driver:     driverFor(s.humanDrivingLocked()),
-		Generation: s.generation,
-		Egress:     s.egress,
+		ID:              s.id,
+		State:           s.state,
+		Profile:         s.profile,
+		Driver:          driverFor(s.humanDrivingLocked()),
+		Generation:      s.generation,
+		Egress:          s.egress,
+		ViewportControl: CobrowseViewportV1,
 	}
 	if !s.tracking {
 		st.FileUploadPageFence = FileUploadPageFenceV1
