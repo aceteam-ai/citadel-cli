@@ -3126,6 +3126,8 @@ func runWork(cmd *cobra.Command, args []string) {
 		// the same convergent identity the handler-signed path uses above.
 		WorkReceiptSigner: workReceiptSigner,
 		WorkReceiptNodeID: workReceiptNodeID,
+		// Batched inference limits from citadel.yaml (aceteam-ai/aceteam#16052 C1).
+		InferenceConcurrency: manifestInferenceConcurrency(workManifest),
 	})
 	// Publish the runner so the heartbeat's laneActivityFn (running on the
 	// already-started status-publisher goroutines) can read its lane activity.
