@@ -78,6 +78,9 @@ type BorrowRequest struct {
 	// JobID is the per-borrow-call unique id (see MintJobID / ValidJobID). It
 	// links the serving node's work record + receipt to this requester's own.
 	JobID string
+	// Priority, when set, is sent as HeaderPriority (PriorityBatch marks
+	// lowest-priority background work the serving gateway sheds first).
+	Priority string
 }
 
 // BorrowResponse is the result of a borrowed call, plus the attribution the
@@ -91,6 +94,10 @@ type BorrowResponse struct {
 	ServingNodeID string
 	ReceiptID     string
 	JobID         string
+	// RetryAfter and QueueDepth echo the serving gateway's Retry-After and
+	// HeaderQueueDepth (empty when absent), so a batch caller can pace itself.
+	RetryAfter string
+	QueueDepth string
 }
 
 // Borrow POSTs req to the connected peer's borrow route and returns the response
@@ -109,6 +116,9 @@ func (c *Client) Borrow(ctx context.Context, conn *PeerConn, req BorrowRequest) 
 		httpReq.Header.Set("Content-Type", req.ContentType)
 	}
 	httpReq.Header.Set(HeaderJobID, req.JobID)
+	if req.Priority != "" {
+		httpReq.Header.Set(HeaderPriority, req.Priority)
+	}
 	resp, err := conn.HTTP.Do(httpReq)
 	if err != nil {
 		return nil, err
@@ -125,6 +135,8 @@ func (c *Client) Borrow(ctx context.Context, conn *PeerConn, req BorrowRequest) 
 		ServingNodeID: resp.Header.Get(HeaderServingNodeID),
 		ReceiptID:     resp.Header.Get(HeaderReceiptID),
 		JobID:         resp.Header.Get(HeaderJobID),
+		RetryAfter:    resp.Header.Get("Retry-After"),
+		QueueDepth:    resp.Header.Get(HeaderQueueDepth),
 	}, nil
 }
 

@@ -182,7 +182,7 @@ class Fake(release.Runner):
             'target_commitish': SHA,
             'draft': True,
             'prerelease': False,
-            'body': self.logs,
+            'body': release.UNSIGNED_STATUS + '\n\n' + self.logs + '\n',
         }
         self.sync_assets()
         self.runs = {
@@ -500,6 +500,102 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertFalse(self.fake.release['draft'])
         self.assertTrue(self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh']))
         self.assertFalse(self.fake.has_command(['gh', 'release', 'upload', TAG, '--clobber']))
+
+    def staged_and_signed(self):
+        stage_a(self.fake)
+        stage_w(self.fake)
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.sign_draft(self.fake, TAG)
+
+    def test_status_line_is_unsigned_in_draft_and_signed_before_publication(self):
+        draft = self.fake.release['body']
+        self.assertEqual(draft.splitlines()[0], release.UNSIGNED_STATUS)
+        self.staged_and_signed()
+        body = self.fake.release['body']
+        self.assertTrue(self.fake.release['draft'])
+        self.assertEqual(body.splitlines()[0], release.SIGNED_STATUS)
+        self.assertNotIn('Unsigned', body)
+        self.assertNotIn('Operator signing is required', body)
+        # Publication writes no body: the signed body is the last body write.
+        self.fake.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.sign_draft(self.fake, TAG, publish=True)
+        self.assertFalse(self.fake.release['draft'])
+        self.assertEqual(self.fake.release['body'], body)
+        self.assertFalse(any(kind == 'run' and any(i.startswith('body=') for i in argv)
+                             for kind, argv in self.fake.calls))
+
+    def test_signed_body_keeps_receipt_and_manifest_lines_byte_identical(self):
+        draft = self.fake.release['body']
+        self.staged_and_signed()
+        body = self.fake.release['body']
+        receipt_lines = [l for l in draft.splitlines() if release.MARKER in l]
+        self.assertEqual(len(receipt_lines), 1)
+        self.assertEqual([l for l in body.splitlines() if release.MARKER in l], receipt_lines)
+        self.assertEqual(release.receipt_from(body), self.fake.receipt)
+        manifest = hashlib.sha256(self.fake.bytes['checksums.txt']).hexdigest()
+        self.assertEqual(release.notarized_manifest_digest(body), manifest)
+        self.assertIn('\n' + release.NOTARIZED_MARKER + manifest + '\n', body)
+        # Only the status line differs from the draft body besides the manifest line.
+        self.assertEqual(
+            body.splitlines()[1:-1], draft.splitlines()[1:])
+        # The published retry still parses both markers from the rewritten body.
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.sign_draft(self.fake, TAG, publish=True)
+
+    def test_status_rewrite_refuses_edited_status_before_any_remote_write(self):
+        stage_a(self.fake)
+        stage_w(self.fake)
+        for edited in ('Signed release. Trust me.\n' + self.fake.logs + '\n',
+                       self.fake.logs + '\n',
+                       release.UNSIGNED_STATUS + ' \n' + self.fake.logs + '\n',):
+            with self.subTest(edited=edited[:24]):
+                self.fake.release['body'] = edited
+                self.fake.calls.clear()
+                with self.assertRaisesRegex(release.Refused, 'status line'):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        release.sign_draft(self.fake, TAG)
+                self.assertFalse(self.fake.has_command(['gh', 'release', 'upload']))
+                self.assertFalse(self.fake.has_command(['gh', 'api', '--method']))
+
+    def test_body_changed_after_the_signed_write_is_not_accepted(self):
+        stage_a(self.fake)
+        stage_w(self.fake)
+        original = self.fake.api
+
+        def tampered(path):
+            result = original(path)
+            wrote = any(kind == 'run' and any(i.startswith('body=') for i in argv)
+                        for kind, argv in self.fake.calls)
+            if path == 'releases/8' and wrote:
+                result['body'] += 'Injected by someone else\n'
+            return result
+
+        with mock.patch.object(self.fake, 'api', side_effect=tampered):
+            with self.assertRaisesRegex(release.Refused, 'receipt update is uncertain'):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    release.sign_draft(self.fake, TAG)
+
+    def test_body_changed_before_publication_never_publishes(self):
+        self.staged_and_signed()
+        original = self.fake.api
+        self.fake.release_reads = 0
+        self.fake.calls.clear()
+
+        def tampered(path):
+            result = original(path)
+            if path == 'releases/8' and self.fake.release_reads == 3:
+                result['body'] = result['body'].replace(
+                    release.SIGNED_STATUS, release.SIGNED_STATUS + ' Edited.')
+            return result
+
+        with mock.patch.object(self.fake, 'api', side_effect=tampered):
+            with self.assertRaisesRegex(release.Refused, 'changed immediately before publication'):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    release.sign_draft(self.fake, TAG, publish=True)
+        self.assertTrue(self.fake.release['draft'])
+        self.assertFalse(any(kind == 'run' and 'draft=false' in argv for kind, argv in self.fake.calls))
+        self.assertFalse(self.fake.has_command(['bash']))
 
     def test_archive_and_manifest_tampering_stop_before_key_use(self):
         for fault in ('tampered-archive', 'tampered-manifest'):
