@@ -74,6 +74,10 @@ type pveMock struct {
 	failTemplate bool
 	// failCloneTask makes the clone task finish with an error exit status.
 	failCloneTask bool
+	// cloneTaskRunningPolls delays the clone result through this many polls.
+	cloneTaskRunningPolls int
+	// cloneTaskPollFailures makes this many clone task polls fail.
+	cloneTaskPollFailures int
 
 	// Guest identity served by GET .../config for lifecycle guard tests.
 	guestTags        string
@@ -133,6 +137,18 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Write([]byte(`{"data":"UPID:pve1:0001:qmclone:"}`))
 	case r.Method == http.MethodGet && strings.Contains(path, "/tasks/"):
+		if strings.Contains(path, "qmclone") {
+			if m.cloneTaskPollFailures > 0 {
+				m.cloneTaskPollFailures--
+				http.Error(w, `{"errors":"poll failed"}`, http.StatusInternalServerError)
+				return
+			}
+			if m.cloneTaskRunningPolls > 0 {
+				m.cloneTaskRunningPolls--
+				w.Write([]byte(`{"data":{"status":"running"}}`))
+				return
+			}
+		}
 		if m.failCloneTask && strings.Contains(path, "qmclone") {
 			w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"ERROR"}}`))
 			return
@@ -980,5 +996,53 @@ func TestSnapshotCloneTaskFailureDoesNotTouchVMID(t *testing.T) {
 		if strings.Contains(call, "/template") {
 			t.Errorf("a failed clone must never reach the template endpoint: %s", call)
 		}
+	}
+}
+
+func TestSnapshotInterruptedCloneWaitReconcilesTask(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		pollFailures       int
+		failedTask         bool
+		wantCloneDiscarded bool
+	}{
+		{name: "deadline then success", wantCloneDiscarded: true},
+		{name: "poll errors then success", pollFailures: 2, wantCloneDiscarded: true},
+		{name: "deadline then failed task", failedTask: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalTimeout := snapshotCloneWaitTimeout
+			snapshotCloneWaitTimeout = 0
+			t.Cleanup(func() { snapshotCloneWaitTimeout = originalTimeout })
+			mock := &pveMock{
+				t:                     t,
+				status:                "stopped",
+				nextID:                "106",
+				cloneTaskRunningPolls: 1,
+				cloneTaskPollFailures: tc.pollFailures,
+				failCloneTask:         tc.failedTask,
+			}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			_, err := p.Snapshot(context.Background(), lifecycleRef(105))
+			if !errors.Is(err, ErrVerification) {
+				t.Fatalf("interrupted clone wait must be terminal, got %v", err)
+			}
+			if tc.wantCloneDiscarded {
+				assertCloneDiscarded(t, mock)
+			} else {
+				for _, call := range mock.mutations {
+					if strings.Contains(call, "/qemu/106") {
+						t.Errorf("failed clone task must not touch freed VMID: %s", call)
+					}
+				}
+			}
+			for _, call := range mock.mutations {
+				if strings.Contains(call, "/qemu/105/template") ||
+					strings.Contains(call, "/qemu/105/status/stop") ||
+					strings.HasPrefix(call, "DELETE") && strings.Contains(call, "/qemu/105") {
+					t.Errorf("original VM was mutated: %s", call)
+				}
+			}
+		})
 	}
 }

@@ -13,6 +13,7 @@ package proxmox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -20,6 +21,10 @@ import (
 	"strings"
 	"time"
 )
+
+// errTaskFailed identifies a task that has stopped with a non-OK exit status.
+// A caller must not infer from other wait errors that the task has stopped.
+var errTaskFailed = errors.New("task failed")
 
 // put performs an authenticated PUT request with form data.
 func (c *Client) put(ctx context.Context, path string, form url.Values) (json.RawMessage, error) {
@@ -177,7 +182,7 @@ func (c *Client) WaitForTask(ctx context.Context, node, upid string, timeout tim
 		}
 		if ts.Status == "stopped" {
 			if ts.ExitStatus != "OK" {
-				return fmt.Errorf("task %s failed: %s", upid, ts.ExitStatus)
+				return fmt.Errorf("task %s failed: %s: %w", upid, ts.ExitStatus, errTaskFailed)
 			}
 			return nil
 		}

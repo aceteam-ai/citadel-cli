@@ -66,7 +66,12 @@ const (
 	defaultLoginServer        = "https://nexus.aceteam.ai"
 	defaultMaxInstancesPerOrg = 3
 	provisionTaskTimeout      = 5 * time.Minute
+	snapshotRecoveryTimeout   = time.Hour
 )
+
+// Kept separate from the provision timeout so a snapshot clone can be tested
+// across its first wait deadline without delaying the test.
+var snapshotCloneWaitTimeout = provisionTaskTimeout
 
 // ErrVerification marks a post-mutation read-back that contradicts what the job
 // asked for. It is terminal rather than retryable: repeating the call cannot
@@ -559,12 +564,44 @@ func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceS
 	if err != nil {
 		return nil, fmt.Errorf("cloning VM %d to template VM %d: %w", ref.VMID, tmplVMID, err)
 	}
-	// A failed clone task means PVE has removed the half-made clone, so the VMID
-	// is free again and another caller may already hold it: stopping or deleting
-	// it here could purge a guest this job does not own. Provision handles the
-	// same failure without a rollback for that reason.
-	if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
-		return nil, fmt.Errorf("clone task for template VM %d: %w", tmplVMID, err)
+	if err := p.client.WaitForTask(ctx, node, upid, snapshotCloneWaitTimeout); err != nil {
+		// A stopped task with a non-OK exit has freed its VMID. Never discard
+		// that VMID: another guest may already own it.
+		if errors.Is(err, errTaskFailed) {
+			return nil, fmt.Errorf("clone task for template VM %d: %w", tmplVMID, err)
+		}
+		// A timeout, cancelled caller, or failed poll leaves the clone task's
+		// outcome unknown. Keep following its UPID after the job context ends.
+		// A retry here could allocate another full copy of the instance disk.
+		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotRecoveryTimeout)
+		defer cancel()
+		var recoveryErr error
+		for {
+			recoveryErr = p.client.WaitForTask(recoveryCtx, node, upid, snapshotRecoveryTimeout)
+			if recoveryErr == nil || errors.Is(recoveryErr, errTaskFailed) || recoveryCtx.Err() != nil {
+				break
+			}
+			// A status request can fail transiently while the clone continues.
+			// Keep polling the same UPID until it stops or recovery expires.
+			select {
+			case <-time.After(taskPollInterval):
+			case <-recoveryCtx.Done():
+			}
+			if recoveryCtx.Err() != nil {
+				break
+			}
+		}
+		switch {
+		case errors.Is(recoveryErr, errTaskFailed):
+			// PVE removed its failed clone. The VMID may belong to someone else.
+		case recoveryErr == nil:
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*provisionTaskTimeout)
+			defer cleanupCancel()
+			p.discardVM(cleanupCtx, node, tmplVMID)
+		default:
+			p.log("INSTANCE_SNAPSHOT: clone task for VM %d could not be reconciled: %v", tmplVMID, recoveryErr)
+		}
+		return nil, fmt.Errorf("clone task for template VM %d interrupted (%v), recovery result %v: %w", tmplVMID, err, recoveryErr, ErrVerification)
 	}
 	// From here on the clone exists at tmplVMID, so every failure must discard it
 	// (it would otherwise squat on a VMID the platform never hears about) and be
