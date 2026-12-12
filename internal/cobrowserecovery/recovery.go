@@ -54,7 +54,12 @@ func (s Scope) valid() bool {
 
 // Digest uses an unambiguous ordered encoding, including the URL query but never
 // retaining it. PIN is deliberately absent: a failed PIN consumes this attempt.
-func Digest(rawURL, profile string) (string, error) {
+// The optional viewport binds a requested start size without changing the
+// digest of existing jobs that do not request one.
+func Digest(rawURL, profile string, viewport ...string) (string, error) {
+	if len(viewport) > 1 {
+		return "", ErrConflict
+	}
 	if len(rawURL) > 16384 || len(profile) > 128 {
 		return "", ErrConflict
 	}
@@ -67,7 +72,11 @@ func Digest(rawURL, profile string) (string, error) {
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	u.Host = strings.ToLower(u.Host)
-	b, _ := json.Marshal([2]string{u.String(), profile})
+	parts := []string{u.String(), profile}
+	if len(viewport) == 1 && viewport[0] != "" {
+		parts = append(parts, viewport[0])
+	}
+	b, _ := json.Marshal(parts)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:]), nil
 }

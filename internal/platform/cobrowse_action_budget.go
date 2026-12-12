@@ -207,23 +207,29 @@ type cdpConn struct {
 // ErrTargetChanged and ErrPageRefused are decided before any connection), and
 // no discovery happens here. Without tracking the first page is discovered once.
 func openCDPConn(ctx context.Context, p pin) (*cdpConn, error) {
+	return openCDPConnWithLifetime(ctx, ctx, p)
+}
+
+// openCDPConnWithLifetime bounds the initial dial independently of a socket
+// that must remain attached to a page after the action budget ends.
+func openCDPConnWithLifetime(dialCtx, lifetimeCtx context.Context, p pin) (*cdpConn, error) {
 	var target cdpTarget
 	target.WebSocketDebuggerURL = p.ws
 	if p.ws == "" {
 		var err error
-		target, err = pickTargetContext(ctx, p.port)
+		target, err = pickTargetContext(dialCtx, p.port)
 		if err != nil {
 			return nil, err
 		}
 	}
-	ws, _, err := websocket.DefaultDialer.DialContext(ctx, target.WebSocketDebuggerURL, nil)
+	ws, _, err := websocket.DefaultDialer.DialContext(dialCtx, target.WebSocketDebuggerURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("CDP dial: %w", err)
 	}
-	c := &cdpConn{ws: ws, ctx: ctx, target: target, stop: make(chan struct{})}
+	c := &cdpConn{ws: ws, ctx: lifetimeCtx, target: target, stop: make(chan struct{})}
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-lifetimeCtx.Done():
 			_ = ws.Close()
 		case <-c.stop:
 		}

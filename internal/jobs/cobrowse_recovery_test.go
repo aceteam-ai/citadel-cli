@@ -91,6 +91,21 @@ func TestCobrowseRecoveryHandlerLostReplyAndScopedReceipt(t *testing.T) {
 		t.Fatal("terminal replay launched")
 	}
 }
+
+func TestCobrowseRecoveryViewportIsBoundToStartJob(t *testing.T) {
+	h, job, browser := recoveryFixture(t)
+	job.Payload["viewport_width"], job.Payload["viewport_height"] = "390", "844"
+	if _, err := h.Execute(JobContext{}, job); err != nil {
+		t.Fatal(err)
+	}
+	job.Payload["viewport_width"], job.Payload["viewport_height"] = "1024", "768"
+	if _, err := h.Execute(JobContext{}, job); !errors.Is(err, cobrowserecovery.ErrConflict) {
+		t.Fatalf("changed viewport on replay = %v, want conflict", err)
+	}
+	if browser.starts != 1 {
+		t.Fatalf("changed replay started browser %d times", browser.starts)
+	}
+}
 func TestCobrowseRecoveryHandlerRejectsRoutingAndIncompleteScope(t *testing.T) {
 	for _, kind := range []string{"pool", "tag", "wrong-target", "wrong-stream-node", "wrong-stream-org", "empty-node", "empty-node-org", "payload-forged-queue", "missing-org", "missing-owner", "bad-start-id"} {
 		t.Run(kind, func(t *testing.T) {

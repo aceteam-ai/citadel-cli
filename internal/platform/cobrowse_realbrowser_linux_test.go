@@ -231,6 +231,47 @@ func TestCobrowseRealBrowserLaunchNavigateScreenshot(t *testing.T) {
 	}
 }
 
+func TestCobrowseRealBrowserViewport(t *testing.T) {
+	e := newRealEnv(t)
+	m := e.manager()
+	st, err := m.StartSessionWithViewport(testPage(t), nil, 390, 844)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	rec, err := loadRecord(e.reg, st.ID)
+	if err != nil || !rec.ViewportConfigured || rec.ViewportWidth != 390 || rec.ViewportHeight != 844 {
+		t.Fatalf("viewport state missing from recovery record: %+v, %v", rec, err)
+	}
+	for _, size := range []CobrowseDimensions{{390, 844}, {1024, 768}} {
+		if size.Width != 390 {
+			st, err = m.SetViewport(st.ID, size.Width, size.Height)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st.Viewport == nil || *st.Viewport != size || st.PageScroll == nil {
+			t.Fatalf("viewport status after resize: %+v", st)
+		}
+		shot, err := m.Screenshot(st.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := base64.StdEncoding.DecodeString(shot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil || config.Width != size.Width || config.Height != size.Height {
+			t.Fatalf("screenshot dimensions = %dx%d, %v; want %+v", config.Width, config.Height, err, size)
+		}
+	}
+	rec, err = loadRecord(e.reg, st.ID)
+	if err != nil || rec.ViewportWidth != 1024 || rec.ViewportHeight != 768 {
+		t.Fatalf("resized viewport missing from recovery record: %+v, %v", rec, err)
+	}
+}
+
 func TestCobrowseRealBrowserReadoptInSameProcess(t *testing.T) {
 	e := newRealEnv(t)
 	m1 := e.manager()

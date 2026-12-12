@@ -503,6 +503,67 @@ func startSessionOnFakeCDP(t *testing.T) (*CobrowseSessionManager, CobrowseSessi
 	return m, st, f
 }
 
+func TestCobrowseSessionViewportStatusAndHandoff(t *testing.T) {
+	f := startFakeCDPServer(t)
+	width, height := float64(1280), float64(720)
+	f.custom = func(method string, params map[string]any) (map[string]any, bool) {
+		switch method {
+		case "Emulation.setDeviceMetricsOverride":
+			f.mu.Lock()
+			width, height = params["width"].(float64), params["height"].(float64)
+			f.mu.Unlock()
+			return map[string]any{}, true
+		case "Page.getLayoutMetrics":
+			f.mu.Lock()
+			w, h := width, height
+			f.mu.Unlock()
+			return map[string]any{
+				"cssVisualViewport": map[string]any{"clientWidth": w, "clientHeight": h},
+				"cssContentSize":    map[string]any{"width": w + 100, "height": h + 200},
+			}, true
+		}
+		return nil, false
+	}
+	installFixedPortLauncher(t, f.port)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
+	st, err := m.StartSessionWithViewport("", nil, 390, 844)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	if st.Viewport == nil || *st.Viewport != (CobrowseDimensions{390, 844}) ||
+		st.PageScroll == nil || *st.PageScroll != (CobrowseDimensions{490, 1044}) {
+		t.Fatalf("start viewport metrics = %+v", st)
+	}
+	st, err = m.SetViewport(st.ID, 1024, 768)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Viewport == nil || *st.Viewport != (CobrowseDimensions{1024, 768}) {
+		t.Fatalf("resized viewport = %+v", st.Viewport)
+	}
+	queried, ok := m.SessionStatus(st.ID)
+	if !ok || queried.Viewport == nil || *queried.Viewport != (CobrowseDimensions{1024, 768}) ||
+		queried.PageScroll == nil || *queried.PageScroll != (CobrowseDimensions{1124, 968}) {
+		t.Fatalf("status viewport and scroll size = %+v, found=%v", queried, ok)
+	}
+	if _, err := m.SetViewport(st.ID, 100, 768); err == nil {
+		t.Fatal("out of range viewport accepted")
+	}
+	if len(f.callsFor("Emulation.setDeviceMetricsOverride")) != 2 {
+		t.Fatal("invalid viewport reached CDP")
+	}
+	if _, err := m.Handoff(st.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetViewport(st.ID, 800, 600); !errors.Is(err, ErrHandedOff) {
+		t.Fatalf("resize during handoff = %v, want ErrHandedOff", err)
+	}
+	if len(f.callsFor("Emulation.setDeviceMetricsOverride")) != 2 {
+		t.Fatal("handoff resize reached CDP")
+	}
+}
+
 func TestCobrowseSessionActions_NavigateSendsPageNavigate(t *testing.T) {
 	m, st, f := startSessionOnFakeCDP(t)
 	if _, err := m.Navigate(st.ID, "https://example.com/path"); err != nil {
