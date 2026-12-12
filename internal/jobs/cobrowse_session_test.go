@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowserecovery"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
@@ -96,6 +97,26 @@ func TestCobrowseSession_StartWithProfileRequiresPIN(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "pin") {
 		t.Errorf("error should cite the missing pin, got %v", err)
+	}
+}
+
+// A payload cannot establish account ownership. The public handler routes the
+// key to scoped recovery, which refuses without authenticated node custody.
+// The helper also refuses it directly if its routing changes later.
+func TestCobrowseSession_StartRejectsPayloadOwner(t *testing.T) {
+	mgr := platform.NewCobrowseSessionManager(t.TempDir(), 1)
+	h := NewCobrowseSessionHandlerWithManager(mgr)
+	job := &nexus.Job{ID: "synthetic", Payload: map[string]string{
+		"action": "start", "url": "file:///refused", "owner_user_id": "account-a",
+	}}
+	if _, err := h.Execute(JobContext{}, job); !errors.Is(err, cobrowserecovery.ErrConflict) {
+		t.Fatalf("unscoped owner assertion was accepted: %v", err)
+	}
+	if _, err := startSession(mgr, job); err == nil || !strings.Contains(err.Error(), "owner assertion is unavailable") {
+		t.Fatalf("direct start accepted payload owner: %v", err)
+	}
+	if got := mgr.List(); len(got) != 0 {
+		t.Fatalf("refused start created a browser session: %+v", got)
 	}
 }
 

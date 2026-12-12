@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -71,8 +72,17 @@ func newCustodyFixture(t *testing.T, workSubdir string) *custodyFixture {
 		t.Fatal(err)
 	}
 	regDir := t.TempDir()
+	// Owner-only, as ensureCobrowseBaseDir creates the node registry.
+	if err := os.Chmod(regDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	f.record = recordFile(regDir, f.id)
-	if err := os.WriteFile(f.record, []byte("{}"), 0o600); err != nil {
+	// A record live persistence could write: the strict delete retains anything else.
+	rec, err := json.Marshal(sessionRecord{Version: sessionRecordVersion, ID: f.id, State: RecordLive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.record, rec, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f.enc = &custodyProfile{stagingDir: f.stage}
