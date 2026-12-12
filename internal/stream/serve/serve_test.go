@@ -209,6 +209,88 @@ func TestDisablingStreamsStopsTheHostWithinOneCheck(t *testing.T) {
 	}
 }
 
+func TestLiveConfigurationRevocationStopsTailer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*testing.T, *fixture, string)
+	}{
+		{"remove path", func(t *testing.T, f *fixture, nodeDir string) {
+			if err := config.SaveStreamSettings(nodeDir, &config.StreamSettings{}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"damage settings", func(t *testing.T, f *fixture, nodeDir string) {
+			if err := os.WriteFile(filepath.Join(nodeDir, "stream.yaml"), []byte("allowed_paths: [broken"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"delete definition", func(t *testing.T, f *fixture, nodeDir string) {
+			if err := os.Remove(filepath.Join(f.dir, definitionsDir, "synthetic-auth.json")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"replace definition", func(t *testing.T, f *fixture, nodeDir string) {
+			writeDefinition(t, f.dir, "synthetic-auth", f.pack, []map[string]any{
+				fileSource("auth", filepath.Join(f.logDir, "replacement.log")),
+			}, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			nodeDir := t.TempDir()
+			if err := config.SaveStreamSettings(nodeDir, f.settings); err != nil {
+				t.Fatal(err)
+			}
+			cfg := f.config(nil)
+			cfg.ReloadSettings = func() (*config.StreamSettings, error) {
+				return config.LoadStreamSettingsStrict(nodeDir)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, cfg) }()
+			waitFor(t, 5*time.Second, "tailer running", func() bool {
+				s, err := RequestStatus(f.dir)
+				return err == nil && len(s.Streams) == 1 && s.Streams[0].State == StateRunning
+			})
+			appendLines(t, f.logPath, failLine("198.51.100.7", 1))
+			waitFor(t, 5*time.Second, "first alert", func() bool {
+				return len(outbox(t, f.dir, "synthetic-auth")) == 1
+			})
+			tc.change(t, f, nodeDir)
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrStreamConfigChanged) {
+					t.Fatalf("host stopped with %v", err)
+				}
+			case <-time.After(2*cfg.CheckInterval + time.Second):
+				t.Fatal("host kept tailing after configuration changed")
+			}
+			appendLines(t, f.logPath, failLine("198.51.100.8", 2))
+			if got := len(outbox(t, f.dir, "synthetic-auth")); got != 1 {
+				t.Fatalf("tailer read after revocation: %d alerts", got)
+			}
+		})
+	}
+}
+
+func TestIdleTCPConnectionExpires(t *testing.T) {
+	s := &syslogSource{maxLine: 1024, out: make(chan item, 1), stats: newSourceStats()}
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	done := make(chan struct{})
+	go func() {
+		s.readConnWithTimeout(context.Background(), server, 50*time.Millisecond)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("idle TCP reader kept its connection slot")
+	}
+}
+
 func TestAlertIsDurableWellUnder250msOnTheNode(t *testing.T) {
 	f := newFixture(t, nil)
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")

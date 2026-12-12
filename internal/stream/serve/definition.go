@@ -117,14 +117,17 @@ func LoadDefinitions(dir string, id Identity, settings *config.StreamSettings) (
 	for _, name := range names {
 		d, reason := loadDefinition(dir, name, id, settings)
 		if reason == "" {
+			seen := map[string]bool{}
 			for _, s := range d.Sources {
 				if s.Type == "file" {
 					continue
 				}
 				key := fmt.Sprintf("%s/%d", strings.TrimPrefix(s.Type, "syslog_"), s.Port)
-				if ports[key] != "" {
+				if ports[key] != "" || seen[key] {
 					reason = "port_in_use"
+					break
 				}
+				seen[key] = true
 			}
 		}
 		if reason != "" {

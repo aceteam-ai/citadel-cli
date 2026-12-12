@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	maxSyslogConns    = 64
-	maxUDPDatagram    = 64 << 10
-	maxOctetCountSize = 7
+	maxSyslogConns       = 64
+	maxUDPDatagram       = 64 << 10
+	maxOctetCountSize    = 7
+	syslogTCPIdleTimeout = 30 * time.Second
 )
 
 // senderPolicy admits loopback senders always and others only by prefix,
@@ -194,8 +195,15 @@ func octetCounted(r *bufio.Reader) bool {
 }
 
 func (s *syslogSource) readConn(ctx context.Context, c net.Conn) {
+	s.readConnWithTimeout(ctx, c, syslogTCPIdleTimeout)
+}
+
+func (s *syslogSource) readConnWithTimeout(ctx context.Context, c net.Conn, idleTimeout time.Duration) {
 	r := bufio.NewReaderSize(c, 64<<10)
 	for {
+		if err := c.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+			return
+		}
 		if _, err := r.Peek(1); err != nil {
 			return
 		}

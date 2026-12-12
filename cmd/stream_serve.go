@@ -130,7 +130,9 @@ func runStreamServe(ctx context.Context, nodeDir string, id streamserve.Identity
 		log.Printf("[stream] memory ceiling of %d MiB exceeded; exiting", streamHardMemoryLimit>>20)
 		os.Exit(streamMemoryExitCode)
 	})
-	err = streamserve.Run(ctx, streamserve.Config{Dir: dir, Identity: id, Settings: settings, Allowed: allowed, Logf: log.Printf})
+	err = streamserve.Run(ctx, streamserve.Config{Dir: dir, Identity: id, Settings: settings, ReloadSettings: func() (*config.StreamSettings, error) {
+		return config.LoadStreamSettingsStrict(nodeDir)
+	}, Allowed: allowed, Logf: log.Printf})
 	if errors.Is(err, streamserve.ErrStreamsDisabled) {
 		log.Printf("[stream] Streams permission is off; stream host stopped")
 		return nil

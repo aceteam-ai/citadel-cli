@@ -95,6 +95,18 @@ func TestLoadDefinitionsRefusesASecondListenerOnOnePort(t *testing.T) {
 	}
 }
 
+func TestLoadDefinitionsRefusesDuplicateListenersWithinOneDefinition(t *testing.T) {
+	f := newFixture(t, nil)
+	writeDefinition(t, f.dir, "synthetic-auth", f.pack, []map[string]any{
+		syslogSourceDef("first", "syslog_tcp", 5514),
+		syslogSourceDef("second", "syslog_tcp", 5514),
+	}, nil)
+	defs, refused := LoadDefinitions(f.dir, testIdentity, f.settings)
+	if len(defs) != 0 || len(refused) != 1 || refused[0].Reason != "port_in_use" {
+		t.Fatalf("got %d loaded, refused %+v", len(defs), refused)
+	}
+}
+
 func TestHasDefinitions(t *testing.T) {
 	dir := t.TempDir()
 	if HasDefinitions(dir) {

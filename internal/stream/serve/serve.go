@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"time"
 
@@ -20,7 +21,7 @@ const (
 	statusSocket = "status.sock"
 
 	// DefaultCheckInterval is how often the host re-reads the Streams
-	// permission. The supervising worker checks on its own interval too.
+	// permission, settings and definitions.
 	DefaultCheckInterval = 2 * time.Second
 
 	maxStatusBytes = 8 << 20
@@ -30,20 +31,26 @@ const (
 // or turns off while running. The caller exits without restarting.
 var ErrStreamsDisabled = errors.New("the Streams permission is off on this node")
 
+// ErrStreamConfigChanged stops the host so the supervisor can restart it with
+// the current settings and definitions.
+var ErrStreamConfigChanged = errors.New("stream configuration changed")
+
 // ErrUnsupportedPlatform is returned on Windows.
 var ErrUnsupportedPlatform = errors.New("the stream host is not supported on this platform")
 
 // Config is everything Run needs. Identity, Settings and Allowed must come
 // from the node's own configuration, never from a definition.
 type Config struct {
-	Dir           string
-	Identity      Identity
-	Settings      *config.StreamSettings
-	Allowed       func() bool
-	CheckInterval time.Duration
-	Now           func() time.Time
-	Logf          func(string, ...any)
-	QueueSize     int
+	Dir      string
+	Identity Identity
+	Settings *config.StreamSettings
+	// ReloadSettings reads the node's current allowlist on every check.
+	ReloadSettings func() (*config.StreamSettings, error)
+	Allowed        func() bool
+	CheckInterval  time.Duration
+	Now            func() time.Time
+	Logf           func(string, ...any)
+	QueueSize      int
 }
 
 // HostStatus is the status socket's reply.
@@ -54,8 +61,9 @@ type HostStatus struct {
 	Refused   []Refusal      `json:"refused_definitions"`
 }
 
-// Run serves every valid definition in cfg.Dir until ctx ends or the Streams
-// permission turns off. Each stream checkpoints on the way out.
+// Run serves every valid definition in cfg.Dir until ctx ends, the Streams
+// permission turns off, or the node's settings or definitions change. Each
+// stream checkpoints on the way out.
 func Run(ctx context.Context, cfg Config) error {
 	if !platformSupported {
 		return ErrUnsupportedPlatform
@@ -139,11 +147,42 @@ loop:
 				result = ErrStreamsDisabled
 				break loop
 			}
+			if cfg.ReloadSettings != nil {
+				settings, err := cfg.ReloadSettings()
+				if err != nil || settings == nil {
+					cfg.Logf("[stream] settings could not be reloaded; stopping: %v", err)
+					result = ErrStreamConfigChanged
+					break loop
+				}
+				if !reflect.DeepEqual(settings, cfg.Settings) {
+					cfg.Logf("[stream] settings changed; stopping")
+					result = ErrStreamConfigChanged
+					break loop
+				}
+			}
+			current, currentRefused := LoadDefinitions(cfg.Dir, cfg.Identity, cfg.Settings)
+			if definitionsChanged(defs, current) || !reflect.DeepEqual(refused, currentRefused) {
+				cfg.Logf("[stream] definitions changed; stopping")
+				result = ErrStreamConfigChanged
+				break loop
+			}
 		}
 	}
 	stop()
 	wg.Wait()
 	return result
+}
+
+func definitionsChanged(before, after []*Definition) bool {
+	if len(before) != len(after) {
+		return true
+	}
+	for i := range before {
+		if before[i].Digest != after[i].Digest || !reflect.DeepEqual(before[i].Sources, after[i].Sources) {
+			return true
+		}
+	}
+	return false
 }
 
 // serveStatus listens on an owner-only unix socket. Each connection gets one
