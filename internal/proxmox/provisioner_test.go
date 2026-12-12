@@ -2,9 +2,11 @@ package proxmox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -42,10 +44,58 @@ type pveMock struct {
 	failClone  bool
 	failResize bool
 
+	// Lifecycle state for suspend/resume/snapshot tests.
+	status            string       // status/current answer (default "running")
+	qmpStatus         string       // qmpstatus/current answer (empty omits it)
+	nextID            string       // cluster/nextid answer (default "105")
+	configTemplate    int          // template flag returned by GET config
+	noMarker          bool         // omit the provisioning marker from the description
+	templateNoop      bool         // accept /template but leave the config a plain VM
+	templateVMIDs     map[int]bool // VMIDs the template endpoint converted
+	mutations         []string     // mutating API calls, in order
+	suspended         bool
+	suspendedToDisk   bool
+	resumed           bool
+	convertedTemplate bool
+
+	// deferTaskState models PVE reporting the pre-task state on status/current
+	// until the lifecycle task's status endpoint has been served. The pending
+	// state is applied on that task GET, so a caller that does not wait for the
+	// task reads back stale state.
+	deferTaskState bool
+	pendingStatus  string
+	pendingQMP     string
+
+	// descInstanceID is the instance id the description marker names; the
+	// lifecycle guard binds the marker to the job's instance id, so tests can
+	// point the description at a different instance to assert refusal.
+	descInstanceID string
+	// failTemplate makes the POST /template call fail.
+	failTemplate bool
+	// failCloneTask makes the clone task finish with an error exit status.
+	failCloneTask bool
+
 	// Guest identity served by GET .../config for lifecycle guard tests.
 	guestTags        string
 	guestDescription string
 	configReads      int
+}
+
+// mutated reports whether any mutating call reached the mock.
+func (m *pveMock) mutated() bool { return len(m.mutations) > 0 }
+
+func (m *pveMock) record(r *http.Request, path string) {
+	m.mutations = append(m.mutations, r.Method+" "+path)
+}
+
+// vmidFromPath returns the numeric guest id in a /qemu/<id>/... path.
+func vmidFromPath(path string) int {
+	for _, part := range strings.Split(path, "/") {
+		if id, err := strconv.Atoi(part); err == nil {
+			return id
+		}
+	}
+	return 0
 }
 
 func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
@@ -65,12 +115,17 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(path, "/pools/")
 		fmt.Fprintf(w, `{"data":{"members":%s}}`, marshalOrDie(m.t, m.pools[id]))
 	case r.Method == http.MethodGet && path == "/cluster/nextid":
-		w.Write([]byte(`{"data":"105"}`))
+		id := m.nextID
+		if id == "" {
+			id = "105"
+		}
+		fmt.Fprintf(w, `{"data":%q}`, id)
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/clone"):
 		if m.failClone {
 			http.Error(w, `{"errors":{"newid":"already exists"}}`, 400)
 			return
 		}
+		m.record(r, path)
 		m.cloned = true
 		// Cloning with pool= assigns membership.
 		if pool := r.PostForm.Get("pool"); pool != "" {
@@ -78,11 +133,18 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Write([]byte(`{"data":"UPID:pve1:0001:qmclone:"}`))
 	case r.Method == http.MethodGet && strings.Contains(path, "/tasks/"):
+		if m.failCloneTask && strings.Contains(path, "qmclone") {
+			w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"ERROR"}}`))
+			return
+		}
+		if m.deferTaskState && m.pendingStatus != "" {
+			m.status = m.pendingStatus
+			m.qmpStatus = m.pendingQMP
+			m.pendingStatus, m.pendingQMP = "", ""
+		}
 		w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"OK"}}`))
-	case r.Method == http.MethodGet && strings.HasSuffix(path, "/config"):
-		m.configReads++
-		fmt.Fprintf(w, `{"data":{"tags":%q,"description":%q}}`, m.guestTags, m.guestDescription)
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/config"):
+		m.record(r, path)
 		m.configForm = r.PostForm
 		w.Write([]byte(`{"data":null}`))
 	case r.Method == http.MethodPut && strings.HasSuffix(path, "/resize"):
@@ -90,23 +152,102 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"errors":"disk not found"}`, 400)
 			return
 		}
+		m.record(r, path)
 		m.resized = true
 		w.Write([]byte(`{"data":null}`))
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/start"):
+		m.record(r, path)
 		m.started = true
-		w.Write([]byte(`{"data":null}`))
+		if m.deferTaskState {
+			m.pendingStatus, m.pendingQMP = "running", "running"
+		}
+		w.Write([]byte(`{"data":"UPID:pve1:0011:qmstart:105:root@pam:"}`))
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/stop"):
+		m.record(r, path)
 		m.stopped = true
 		w.Write([]byte(`{"data":null}`))
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/suspend"):
+		m.record(r, path)
+		m.suspended = true
+		m.suspendedToDisk = r.PostForm.Get("todisk") == "1"
+		if m.deferTaskState {
+			if m.suspendedToDisk {
+				m.pendingStatus, m.pendingQMP = "stopped", "stopped"
+			} else {
+				m.pendingStatus, m.pendingQMP = "running", "paused"
+			}
+		}
+		w.Write([]byte(`{"data":"UPID:pve1:0010:qmsuspend:105:root@pam:"}`))
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/resume"):
+		m.record(r, path)
+		m.resumed = true
+		if m.deferTaskState {
+			m.pendingStatus, m.pendingQMP = "running", "running"
+		}
+		w.Write([]byte(`{"data":"UPID:pve1:0012:qmresume:105:root@pam:"}`))
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/template"):
+		if m.failTemplate {
+			http.Error(w, `{"errors":"conversion failed"}`, 500)
+			return
+		}
+		m.record(r, path)
+		m.convertedTemplate = true
+		if !m.templateNoop {
+			if m.templateVMIDs == nil {
+				m.templateVMIDs = map[int]bool{}
+			}
+			m.templateVMIDs[vmidFromPath(path)] = true
+		}
+		w.Write([]byte(`{"data":"UPID:pve1:0003:qmtemplate:"}`))
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/config"):
+		m.configReads++
+		desc, tags := m.guestDescription, m.guestTags
+		if desc == "" {
+			desc, tags = m.configDescription(), instanceMarker
+		}
+		tmpl := m.configTemplate
+		if m.templateVMIDs[vmidFromPath(path)] {
+			tmpl = 1
+		}
+		fmt.Fprintf(w, `{"data":{"template":%d,"description":%q,"tags":%q}}`, tmpl, desc, tags)
 	case r.Method == http.MethodDelete && strings.Contains(path, "/qemu/"):
+		m.record(r, path)
 		m.deleted = true
 		w.Write([]byte(`{"data":"UPID:pve1:0002:qmdestroy:"}`))
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/status/current"):
-		w.Write([]byte(`{"data":{"status":"running","vmid":105,"uptime":42,"cpus":2,"maxmem":4294967296}}`))
+		status := m.status
+		if status == "" {
+			status = "running"
+		}
+		fmt.Fprintf(w, `{"data":{"status":%q,"vmid":%d,"uptime":42,"cpus":2,"maxmem":4294967296,"qmpstatus":%q}}`,
+			status, vmidFromPath(path), m.qmpStatus)
 	default:
 		m.t.Errorf("unexpected request: %s %s", r.Method, path)
 		http.Error(w, "not found", 404)
 	}
+}
+
+// testInstanceID is the instance id the mock description's marker names.
+const testInstanceID = "11111111-2222-3333-4444-555555555555"
+
+// lifecycleRef is an InstanceRef the guard accepts: it carries the instance id
+// the mock description's marker names.
+func lifecycleRef(vmid int) InstanceRef {
+	return InstanceRef{VMID: vmid, InstanceID: testInstanceID}
+}
+
+// configDescription is the description GET config reports. Instances carry the
+// marker Provision writes unless a test asks for an unmarked guest or a marker
+// for a different instance id.
+func (m *pveMock) configDescription() string {
+	if m.noMarker {
+		return "some other VM"
+	}
+	id := m.descInstanceID
+	if id == "" {
+		id = testInstanceID
+	}
+	return instanceDescription(id, "x", "small")
 }
 
 func marshalOrDie(t *testing.T, v any) string {
@@ -446,6 +587,20 @@ func TestStatus(t *testing.T) {
 	}
 }
 
+func TestStatusCarriesQMPStatus(t *testing.T) {
+	// PVE keeps status "running" for a RAM-suspended guest and reports the real
+	// state through qmpstatus; the instance status has to carry it through.
+	mock := &pveMock{t: t, pools: map[string][]PoolMember{}, status: "running", qmpStatus: "paused"}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	st, err := p.Status(context.Background(), InstanceRef{VMID: 105})
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.Status != "running" || st.QMPStatus != "paused" {
+		t.Errorf("unexpected status: %+v", st)
+	}
+}
+
 func TestNewProvisionerValidation(t *testing.T) {
 	client := NewClient(ClientConfig{BaseURL: "https://example:8006"})
 	cases := []struct {
@@ -483,6 +638,347 @@ func TestSanitizeName(t *testing.T) {
 	for in, want := range cases {
 		if got := sanitizeName(in); got != want {
 			t.Errorf("sanitizeName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSuspend(t *testing.T) {
+	mock := &pveMock{t: t}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	ref := lifecycleRef(105)
+
+	if err := p.Suspend(context.Background(), ref, false); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	if !mock.suspended || mock.suspendedToDisk {
+		t.Errorf("expected a suspend to RAM, got suspended=%v toDisk=%v", mock.suspended, mock.suspendedToDisk)
+	}
+	if err := p.Suspend(context.Background(), ref, true); err != nil {
+		t.Fatalf("Suspend(toDisk): %v", err)
+	}
+	if !mock.suspendedToDisk {
+		t.Error("expected todisk=1 on a to-disk suspend")
+	}
+}
+
+func TestResumePausedGuestResumesInPlace(t *testing.T) {
+	// Suspended to RAM: PVE keeps status "running" and reports the real state
+	// through qmpstatus "paused", so it resumes in place and must NOT be
+	// started.
+	mock := &pveMock{t: t, status: "running", qmpStatus: "paused"}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	if err := p.Resume(context.Background(), lifecycleRef(105)); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if len(mock.mutations) != 1 || mock.mutations[0] != "POST /nodes/pve1/qemu/105/status/resume" {
+		t.Errorf("expected only the resume endpoint, calls: %v", mock.mutations)
+	}
+}
+
+func TestResumeStoppedGuestStartsIt(t *testing.T) {
+	// Suspended to disk: there is no RAM image and PVE reports the guest
+	// "stopped", so resume has to go through the start endpoint instead.
+	mock := &pveMock{t: t, status: "stopped"}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	if err := p.Resume(context.Background(), lifecycleRef(105)); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if len(mock.mutations) != 1 || mock.mutations[0] != "POST /nodes/pve1/qemu/105/status/start" {
+		t.Errorf("expected only the start endpoint, calls: %v", mock.mutations)
+	}
+}
+
+func TestResumeRunningGuestIsNoop(t *testing.T) {
+	for _, qmp := range []string{"running", ""} {
+		t.Run("qmpstatus="+qmp, func(t *testing.T) {
+			mock := &pveMock{t: t, status: "running", qmpStatus: qmp}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			if err := p.Resume(context.Background(), lifecycleRef(105)); err != nil {
+				t.Fatalf("Resume: %v", err)
+			}
+			if mock.mutated() {
+				t.Errorf("resuming an already running guest must not mutate it, calls: %v", mock.mutations)
+			}
+		})
+	}
+}
+
+func TestSuspendWaitsForTaskBeforeReturning(t *testing.T) {
+	// status/current keeps reporting the pre-suspend state until the suspend
+	// task's status GET has been served; a read-back after Suspend returns must
+	// already see the new state.
+	cases := []struct {
+		name       string
+		toDisk     bool
+		wantStatus string
+		wantQMP    string
+	}{
+		{name: "to RAM", toDisk: false, wantStatus: "running", wantQMP: "paused"},
+		{name: "to disk", toDisk: true, wantStatus: "stopped", wantQMP: "stopped"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &pveMock{t: t, status: "running", deferTaskState: true}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			ref := lifecycleRef(105)
+			if err := p.Suspend(context.Background(), ref, tc.toDisk); err != nil {
+				t.Fatalf("Suspend: %v", err)
+			}
+			st, err := p.Status(context.Background(), ref)
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			if st.Status != tc.wantStatus || st.QMPStatus != tc.wantQMP {
+				t.Errorf("read-back after suspend = status %q qmpstatus %q, want status %q qmpstatus %q"+
+					" (Suspend returned before the task finished)",
+					st.Status, st.QMPStatus, tc.wantStatus, tc.wantQMP)
+			}
+		})
+	}
+}
+
+func TestResumeWaitsForTaskBeforeReturning(t *testing.T) {
+	// As above, but for both resume branches: status/current reports the old
+	// state until the task GET is served.
+	cases := []struct {
+		name       string
+		status     string
+		qmpStatus  string
+		wantMutate string
+	}{
+		{
+			name:       "paused guest resumes in place",
+			status:     "running",
+			qmpStatus:  "paused",
+			wantMutate: "POST /nodes/pve1/qemu/105/status/resume",
+		},
+		{
+			name:       "stopped guest starts again",
+			status:     "stopped",
+			wantMutate: "POST /nodes/pve1/qemu/105/status/start",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &pveMock{t: t, status: tc.status, qmpStatus: tc.qmpStatus, deferTaskState: true}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			ref := lifecycleRef(105)
+			if err := p.Resume(context.Background(), ref); err != nil {
+				t.Fatalf("Resume: %v", err)
+			}
+			if len(mock.mutations) != 1 || mock.mutations[0] != tc.wantMutate {
+				t.Errorf("unexpected mutations: %v", mock.mutations)
+			}
+			st, err := p.Status(context.Background(), ref)
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			if st.Status != "running" || st.QMPStatus != "running" {
+				t.Errorf("read-back after resume = status %q qmpstatus %q, want running/running"+
+					" (Resume returned before the task finished)", st.Status, st.QMPStatus)
+			}
+		})
+	}
+}
+
+func TestMutationsRefuseNonInstanceGuests(t *testing.T) {
+	ops := map[string]func(*Provisioner, InstanceRef) error{
+		"suspend": func(p *Provisioner, ref InstanceRef) error {
+			return p.Suspend(context.Background(), ref, true)
+		},
+		"resume": func(p *Provisioner, ref InstanceRef) error {
+			return p.Resume(context.Background(), ref)
+		},
+		"snapshot": func(p *Provisioner, ref InstanceRef) error {
+			_, err := p.Snapshot(context.Background(), ref)
+			return err
+		},
+	}
+	cases := map[string]struct {
+		configure func(*pveMock)
+		vmid      int
+		ref       InstanceRef
+	}{
+		"base template vmid": {
+			vmid:      9000, // newTestProvisioner's configured TemplateVMID
+			configure: func(*pveMock) {},
+		},
+		"guest is a template": {
+			vmid: 105,
+			configure: func(m *pveMock) {
+				m.configTemplate = 1
+			},
+		},
+		"guest lacks the provisioning marker": {
+			vmid: 105,
+			configure: func(m *pveMock) {
+				m.noMarker = true
+			},
+		},
+		"marker names a different instance": {
+			vmid: 105,
+			configure: func(m *pveMock) {
+				m.descInstanceID = "99999999-4444-5555-6666-777777777777"
+			},
+		},
+		"ref carries no instance id": {
+			vmid:      105,
+			configure: func(m *pveMock) {},
+			ref:       InstanceRef{VMID: 105},
+		},
+	}
+	for caseName, tc := range cases {
+		for opName, op := range ops {
+			t.Run(caseName+"/"+opName, func(t *testing.T) {
+				mock := &pveMock{t: t, status: "stopped", nextID: "106"}
+				tc.configure(mock)
+				p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+				ref := lifecycleRef(tc.vmid)
+				if tc.ref != (InstanceRef{}) {
+					ref = tc.ref
+				}
+				err := op(p, ref)
+				if err == nil {
+					t.Fatal("expected the mutation to be refused")
+				}
+				// Refusals must be recognizable as terminal, not transient.
+				if !errors.Is(err, ErrRefused) {
+					t.Errorf("expected an ErrRefused refusal, got %v", err)
+				}
+				if mock.mutated() {
+					t.Errorf("a refused mutation must not touch the hypervisor, calls: %v", mock.mutations)
+				}
+			})
+		}
+	}
+}
+
+func TestSnapshotRefusesRunningGuest(t *testing.T) {
+	mock := &pveMock{t: t} // status defaults to "running"
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	_, err := p.Snapshot(context.Background(), lifecycleRef(105))
+	if err == nil {
+		t.Fatal("expected a refusal for a running guest")
+	}
+	if !strings.Contains(err.Error(), "stop it") {
+		t.Errorf("expected a stop-first error, got %v", err)
+	}
+	// The handler maps refusals to a terminal failure, so this must carry the
+	// refusal sentinel rather than look like a transient API error.
+	if !errors.Is(err, ErrRefused) {
+		t.Errorf("expected an ErrRefused refusal, got %v", err)
+	}
+	if mock.mutated() {
+		t.Errorf("must not touch a running VM, calls: %v", mock.mutations)
+	}
+}
+
+func TestSnapshotClonesAndTemplatesTheClone(t *testing.T) {
+	mock := &pveMock{t: t, status: "stopped", nextID: "106"}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	snap, err := p.Snapshot(context.Background(), lifecycleRef(105))
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.VMID != 106 || snap.PVENode != "pve1" || !snap.Template || snap.Status != "stopped" {
+		t.Errorf("unexpected snapshot result: %+v", snap)
+	}
+	// The clone became the template; the original VM was never converted and
+	// was left alone.
+	if !mock.templateVMIDs[106] {
+		t.Error("expected the clone to be converted into a template")
+	}
+	if mock.templateVMIDs[105] {
+		t.Error("the original VMID must never receive a /template call")
+	}
+	for _, call := range mock.mutations {
+		if strings.Contains(call, "/qemu/105/template") ||
+			strings.Contains(call, "/qemu/105/status/stop") ||
+			strings.HasPrefix(call, "DELETE") && strings.Contains(call, "/qemu/105") {
+			t.Errorf("original VM was mutated: %s", call)
+		}
+	}
+	if mock.status != "stopped" {
+		t.Errorf("original VM state changed: %q", mock.status)
+	}
+}
+
+func TestSnapshotVerificationFailureIsTerminal(t *testing.T) {
+	// The template call is accepted but the clone's config still says it is a
+	// plain VM: reporting success would hand the platform an unusable fork
+	// source, so this is a verification failure the handler must not retry.
+	mock := &pveMock{t: t, status: "stopped", nextID: "106", templateNoop: true}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	_, err := p.Snapshot(context.Background(), lifecycleRef(105))
+	if err == nil {
+		t.Fatal("expected a fail-closed template error")
+	}
+	if !errors.Is(err, ErrVerification) {
+		t.Errorf("expected a verification error, got %v", err)
+	}
+	if mock.templateVMIDs[105] {
+		t.Error("the original VMID must never be converted into a template")
+	}
+	// The half-made clone must be discarded, not left squatting on a VMID.
+	assertCloneDiscarded(t, mock)
+}
+
+// assertCloneDiscarded checks that the failed snapshot deleted the clone VM 106
+// and left the original VM 105 alone.
+func assertCloneDiscarded(t *testing.T, mock *pveMock) {
+	t.Helper()
+	var sawCloneDelete bool
+	for _, call := range mock.mutations {
+		if call == "DELETE /nodes/pve1/qemu/106" {
+			sawCloneDelete = true
+		}
+		if strings.Contains(call, "/qemu/105") &&
+			(strings.HasPrefix(call, "DELETE") || strings.Contains(call, "/template")) {
+			t.Errorf("the original VM must never be deleted or converted: %s", call)
+		}
+	}
+	if !sawCloneDelete {
+		t.Errorf("expected the failed clone VM 106 to be deleted, calls: %v", mock.mutations)
+	}
+}
+
+func TestSnapshotDiscardsCloneOnTemplateFailure(t *testing.T) {
+	// The clone exists but converting it to a template fails: the clone must be
+	// deleted (otherwise it squats on a VMID the platform never hears about),
+	// the original must be untouched, and the error must be terminal so the
+	// handler fails the job instead of retrying into a half-made template.
+	mock := &pveMock{t: t, status: "stopped", nextID: "106", failTemplate: true}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	_, err := p.Snapshot(context.Background(), lifecycleRef(105))
+	if err == nil {
+		t.Fatal("expected a failure")
+	}
+	if !errors.Is(err, ErrVerification) {
+		t.Errorf("expected a terminal verification error, got %v", err)
+	}
+	assertCloneDiscarded(t, mock)
+}
+
+func TestSnapshotCloneTaskFailureDoesNotTouchVMID(t *testing.T) {
+	// A failed clone task means PVE has already removed the half-made clone, so
+	// the VMID is free again and may now hold another guest. This job must not
+	// stop or delete whatever holds it, and nothing was mutated, so the error
+	// stays retryable.
+	mock := &pveMock{t: t, status: "stopped", nextID: "106", failCloneTask: true}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	_, err := p.Snapshot(context.Background(), lifecycleRef(105))
+	if err == nil {
+		t.Fatal("expected a failure")
+	}
+	if errors.Is(err, ErrVerification) || errors.Is(err, ErrRefused) {
+		t.Errorf("a failed clone with no mutation by this job is retryable, got %v", err)
+	}
+	for _, call := range mock.mutations {
+		if strings.Contains(call, "/qemu/106") {
+			t.Errorf("a failed clone must not touch VMID 106, which PVE freed: %s", call)
+		}
+		if strings.Contains(call, "/template") {
+			t.Errorf("a failed clone must never reach the template endpoint: %s", call)
 		}
 	}
 }

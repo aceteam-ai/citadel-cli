@@ -38,7 +38,7 @@ var wantSetupPostureRefused = []string{
 	JobTypeShowPairingCode, JobTypeClearPairingCode, JobTypeVoiceManage,
 	JobTypeAppDeploy, JobTypeAppStop, JobTypeAppStart, JobTypeAppStatus, JobTypeAppLogs, JobTypeAppDestroy,
 	JobTypeRunJobTemplate,
-	JobTypeInstanceProvision, JobTypeInstanceStart, JobTypeInstanceStop, JobTypeInstanceDestroy, JobTypeInstanceStatus,
+	JobTypeInstanceProvision, JobTypeInstanceStart, JobTypeInstanceStop, JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot, JobTypeInstanceDestroy, JobTypeInstanceStatus,
 	// Registered outside this package (internal/workflow imports worker).
 	"WORKFLOW_RUN",
 }

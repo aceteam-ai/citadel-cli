@@ -15,6 +15,9 @@ type fakeInstanceProvider struct {
 	calls     []string
 	failWith  error
 	statusRes *proxmox.InstanceStatus
+	// lastRef is the InstanceRef of the most recent lifecycle call, so tests
+	// can assert what identity the handler bound to the call.
+	lastRef proxmox.InstanceRef
 }
 
 func (f *fakeInstanceProvider) Provision(ctx context.Context, req proxmox.ProvisionRequest) (*proxmox.ProvisionResult, error) {
@@ -33,6 +36,28 @@ func (f *fakeInstanceProvider) Start(ctx context.Context, ref proxmox.InstanceRe
 func (f *fakeInstanceProvider) Stop(ctx context.Context, ref proxmox.InstanceRef, instanceID string) error {
 	f.calls = append(f.calls, fmt.Sprintf("stop:%d:%s", ref.VMID, instanceID))
 	return f.failWith
+}
+
+func (f *fakeInstanceProvider) Suspend(ctx context.Context, ref proxmox.InstanceRef, toDisk bool) error {
+	f.calls = append(f.calls, fmt.Sprintf("suspend:%d:%t", ref.VMID, toDisk))
+	f.lastRef = ref
+	return f.failWith
+}
+
+func (f *fakeInstanceProvider) Resume(ctx context.Context, ref proxmox.InstanceRef) error {
+	f.calls = append(f.calls, fmt.Sprintf("resume:%d", ref.VMID))
+	f.lastRef = ref
+	return f.failWith
+}
+
+func (f *fakeInstanceProvider) Snapshot(ctx context.Context, ref proxmox.InstanceRef) (*proxmox.InstanceSnapshot, error) {
+	f.calls = append(f.calls, fmt.Sprintf("snapshot:%d", ref.VMID))
+	f.lastRef = ref
+	if f.failWith != nil {
+		return nil, f.failWith
+	}
+	// Snapshot forks: the returned VMID is the NEW template clone, not the source.
+	return &proxmox.InstanceSnapshot{VMID: ref.VMID + 1, PVENode: "pve1", Template: true, Status: "stopped"}, nil
 }
 
 func (f *fakeInstanceProvider) Destroy(ctx context.Context, ref proxmox.InstanceRef, instanceID string) error {
@@ -77,6 +102,7 @@ func TestInstanceHandlerCanHandle(t *testing.T) {
 	h := newTestInstanceHandler(&fakeInstanceProvider{}, nil)
 	for _, jt := range []string{
 		JobTypeInstanceProvision, JobTypeInstanceStart, JobTypeInstanceStop,
+		JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot,
 		JobTypeInstanceDestroy, JobTypeInstanceStatus,
 	} {
 		if !h.CanHandle(jt) {
@@ -266,6 +292,255 @@ func TestInstanceHandlerStatusPayloadUsesNumericVMID(t *testing.T) {
 	}
 }
 
+func TestInstanceHandlerSuspendReportsActualState(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		payload    map[string]any
+		statusRes  *proxmox.InstanceStatus
+		wantCall   string
+		wantStatus string
+	}{
+		{
+			name:    "to RAM",
+			payload: map[string]any{"instance_id": "i-1", "vmid": 105, "pve_node": "pve1"},
+			// PVE's real shape for a RAM-suspended guest: status stays
+			// "running" while QEMU reports "paused".
+			statusRes:  &proxmox.InstanceStatus{VMID: 105, Status: "running", QMPStatus: "paused"},
+			wantCall:   "suspend:105:false",
+			wantStatus: "paused",
+		},
+		{
+			name:       "to disk",
+			payload:    map[string]any{"instance_id": "i-1", "vmid": 105, "pve_node": "pve1", "to_disk": true},
+			statusRes:  &proxmox.InstanceStatus{VMID: 105, Status: "stopped"},
+			wantCall:   "suspend:105:true",
+			wantStatus: "stopped",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeInstanceProvider{statusRes: tc.statusRes}
+			h := newTestInstanceHandler(fake, nil)
+			res, err := h.Execute(context.Background(), instanceJob(JobTypeInstanceSuspend, perNodeQueue, tc.payload), &NoOpStreamWriter{})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if res.Status != JobStatusSuccess {
+				t.Fatalf("expected success, got %s: %v", res.Status, res.Error)
+			}
+			if res.Output["state"] != tc.wantStatus {
+				t.Errorf("state = %v, want actual hypervisor state %q", res.Output["state"], tc.wantStatus)
+			}
+			if len(fake.calls) != 2 || fake.calls[0] != tc.wantCall || fake.calls[1] != "status:105" {
+				t.Errorf("unexpected calls: %v", fake.calls)
+			}
+		})
+	}
+}
+
+func TestInstanceHandlerSuspendFailsClosedWhenStillRunning(t *testing.T) {
+	// The provider accepts the suspend but the hypervisor still reports running:
+	// the job must fail with the observed state, never report the requested one.
+	fake := &fakeInstanceProvider{}
+	h := newTestInstanceHandler(fake, nil)
+	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceSuspend, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if res.Status != JobStatusFailure {
+		t.Fatalf("expected failure, got %s", res.Status)
+	}
+	if res.Output["state"] != "running" {
+		t.Errorf("state = %v, want the observed \"running\"", res.Output["state"])
+	}
+	if res.Error == nil || !strings.Contains(res.Error.Error(), "qmpstatus") {
+		t.Errorf("expected a fail-closed suspend error, got %v", res.Error)
+	}
+}
+
+func TestInstanceHandlerSuspendToRAMFailsClosedWhenStopped(t *testing.T) {
+	// A suspend to RAM that reads back "stopped" did not keep the RAM image:
+	// that is the to-disk outcome, so the to-RAM job must fail.
+	fake := &fakeInstanceProvider{statusRes: &proxmox.InstanceStatus{VMID: 105, Status: "stopped"}}
+	h := newTestInstanceHandler(fake, nil)
+	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceSuspend, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if res.Status != JobStatusFailure {
+		t.Fatalf("expected failure, got %s", res.Status)
+	}
+	if res.Output["state"] != "stopped" {
+		t.Errorf("state = %v, want the observed \"stopped\"", res.Output["state"])
+	}
+}
+
+func TestInstanceHandlerResumeReportsActualState(t *testing.T) {
+	fake := &fakeInstanceProvider{statusRes: &proxmox.InstanceStatus{VMID: 105, Status: "running"}}
+	h := newTestInstanceHandler(fake, nil)
+	res, err := h.Execute(context.Background(), instanceJob(JobTypeInstanceResume, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105, "pve_node": "pve1",
+	}), &NoOpStreamWriter{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Status != JobStatusSuccess {
+		t.Fatalf("expected success, got %s: %v", res.Status, res.Error)
+	}
+	if res.Output["state"] != "running" {
+		t.Errorf("state = %v, want \"running\"", res.Output["state"])
+	}
+	if len(fake.calls) != 2 || fake.calls[0] != "resume:105" || fake.calls[1] != "status:105" {
+		t.Errorf("unexpected calls: %v", fake.calls)
+	}
+}
+
+func TestInstanceHandlerResumeFailsClosedWhenNotRunning(t *testing.T) {
+	fake := &fakeInstanceProvider{statusRes: &proxmox.InstanceStatus{VMID: 105, Status: "paused"}}
+	h := newTestInstanceHandler(fake, nil)
+	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceResume, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if res.Status != JobStatusFailure {
+		t.Fatalf("expected failure, got %s", res.Status)
+	}
+	if res.Output["state"] != "paused" {
+		t.Errorf("state = %v, want the observed \"paused\"", res.Output["state"])
+	}
+}
+
+func TestInstanceHandlerSnapshotReportsTemplate(t *testing.T) {
+	fake := &fakeInstanceProvider{}
+	h := newTestInstanceHandler(fake, nil)
+	res, err := h.Execute(context.Background(), instanceJob(JobTypeInstanceSnapshot, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Status != JobStatusSuccess {
+		t.Fatalf("expected success, got %s: %v", res.Status, res.Error)
+	}
+	if res.Output["template"] != true || res.Output["state"] != "stopped" || res.Output["pve_node"] != "pve1" {
+		t.Errorf("unexpected output: %v", res.Output)
+	}
+	// The fork source is the NEW template VMID, not the instance VMID.
+	if res.Output["vmid"] != 106 || res.Output["template_vmid"] != 106 {
+		t.Errorf("output must report the template VMID 106, got %v", res.Output)
+	}
+	if len(fake.calls) != 1 || fake.calls[0] != "snapshot:105" {
+		t.Errorf("unexpected calls: %v", fake.calls)
+	}
+}
+
+func TestInstanceHandlerSnapshotFailureRetries(t *testing.T) {
+	// A plain API error is transient: the job is worth another attempt.
+	fake := &fakeInstanceProvider{failWith: errors.New("connection reset")}
+	h := newTestInstanceHandler(fake, nil)
+	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceSnapshot, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if res.Status != JobStatusRetry {
+		t.Fatalf("expected retry on transient snapshot failure, got %s", res.Status)
+	}
+}
+
+func TestInstanceHandlerSnapshotVerificationFailureIsTerminal(t *testing.T) {
+	// A post-mutation read-back that contradicts the job cannot be fixed by
+	// retrying, so it fails the job instead of requeueing it.
+	fake := &fakeInstanceProvider{failWith: fmt.Errorf(
+		"clone VM 106 of VM 105 is not a template after snapshot: %w", proxmox.ErrVerification)}
+	h := newTestInstanceHandler(fake, nil)
+	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceSnapshot, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if res.Status != JobStatusFailure {
+		t.Fatalf("expected failure on a verification error, got %s", res.Status)
+	}
+	if res.Error == nil || !strings.Contains(res.Error.Error(), "not a template") {
+		t.Errorf("unexpected error: %v", res.Error)
+	}
+}
+
+func TestInstanceHandlerLifecycleBindsInstanceIDToRef(t *testing.T) {
+	// Suspend/resume/snapshot must carry the payload's instance_id into the
+	// provider ref so the hypervisor-side guard can bind the guest's marker to
+	// exactly this instance.
+	cases := []struct {
+		jobType   string
+		statusRes *proxmox.InstanceStatus
+	}{
+		{JobTypeInstanceSuspend, &proxmox.InstanceStatus{VMID: 105, Status: "running", QMPStatus: "paused"}},
+		{JobTypeInstanceResume, &proxmox.InstanceStatus{VMID: 105, Status: "running"}},
+		{JobTypeInstanceSnapshot, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.jobType, func(t *testing.T) {
+			fake := &fakeInstanceProvider{statusRes: tc.statusRes}
+			h := newTestInstanceHandler(fake, nil)
+			res, err := h.Execute(context.Background(), instanceJob(tc.jobType, perNodeQueue, map[string]any{
+				"instance_id": "i-9", "vmid": 105, "pve_node": "pve1",
+			}), &NoOpStreamWriter{})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if res.Status != JobStatusSuccess {
+				t.Fatalf("expected success, got %s: %v", res.Status, res.Error)
+			}
+			if fake.lastRef.InstanceID != "i-9" {
+				t.Errorf("provider ref must carry the payload instance_id, got %+v", fake.lastRef)
+			}
+		})
+	}
+}
+
+func TestInstanceHandlerLifecycleOpsRequireInstanceID(t *testing.T) {
+	// Without an instance id there is nothing to bind the guard to: fail closed
+	// without ever calling the provider.
+	for _, jt := range []string{JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot} {
+		t.Run(jt, func(t *testing.T) {
+			fake := &fakeInstanceProvider{}
+			h := newTestInstanceHandler(fake, nil)
+			res, _ := h.Execute(context.Background(), instanceJob(jt, perNodeQueue, map[string]any{
+				"vmid": 105,
+			}), &NoOpStreamWriter{})
+			if res.Status != JobStatusFailure {
+				t.Fatalf("expected failure without instance_id, got %s", res.Status)
+			}
+			if len(fake.calls) != 0 {
+				t.Errorf("provider must not be invoked without an instance id: %v", fake.calls)
+			}
+		})
+	}
+}
+
+func TestInstanceHandlerRefusedErrorsAreTerminal(t *testing.T) {
+	// A guard refusal (wrong target guest) is deterministic: retrying the same
+	// job would be refused the same way, so the handler fails instead of
+	// requeueing.
+	fake := &fakeInstanceProvider{failWith: fmt.Errorf(
+		"VM 105 is not instance i-1 (description does not carry the marker for it): %w", proxmox.ErrRefused)}
+	h := newTestInstanceHandler(fake, nil)
+	res, _ := h.Execute(context.Background(), instanceJob(JobTypeInstanceSuspend, perNodeQueue, map[string]any{
+		"instance_id": "i-1", "vmid": 105,
+	}), &NoOpStreamWriter{})
+	if res.Status != JobStatusFailure {
+		t.Fatalf("expected terminal failure on a refusal, got %s", res.Status)
+	}
+	if res.Error == nil || !strings.Contains(res.Error.Error(), "not instance") {
+		t.Errorf("unexpected error: %v", res.Error)
+	}
+}
+
+func TestInstanceHandlerNewLifecycleOpsRequireVMID(t *testing.T) {
+	for _, jt := range []string{JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot} {
+		h := newTestInstanceHandler(&fakeInstanceProvider{}, nil)
+		res, _ := h.Execute(context.Background(), instanceJob(jt, perNodeQueue, map[string]any{
+			"instance_id": "i-1",
+		}), &NoOpStreamWriter{})
+		if res.Status != JobStatusFailure {
+			t.Errorf("%s: expected failure without vmid, got %s", jt, res.Status)
+		}
+	}
+}
+
 func TestInstanceHandlerQueuePolicyPerJobType(t *testing.T) {
 	// Instances are a hypervisor capability, but destructive lifecycle jobs are
 	// node-targeted only. Pin every INSTANCE_* job type's accepted queues.
@@ -277,6 +552,9 @@ func TestInstanceHandlerQueuePolicyPerJobType(t *testing.T) {
 		JobTypeInstanceProvision: {hypervisor: true, perNode: true},
 		JobTypeInstanceStart:     {hypervisor: true, perNode: true},
 		JobTypeInstanceStatus:    {hypervisor: true, perNode: true},
+		JobTypeInstanceSuspend:   {hypervisor: true, perNode: true},
+		JobTypeInstanceResume:    {hypervisor: true, perNode: true},
+		JobTypeInstanceSnapshot:  {hypervisor: true, perNode: true},
 		// Destructive: per-node stream only.
 		JobTypeInstanceStop:    {hypervisor: false, perNode: true},
 		JobTypeInstanceDestroy: {hypervisor: false, perNode: true},
@@ -302,6 +580,9 @@ func TestInstanceHandlerQueuePolicyPerJobType(t *testing.T) {
 		} {
 			t.Run(jobType+"/"+q.name, func(t *testing.T) {
 				fake := &fakeInstanceProvider{}
+				if jobType == JobTypeInstanceSuspend {
+					fake.statusRes = &proxmox.InstanceStatus{VMID: 105, Status: "running", QMPStatus: "paused"}
+				}
 				h := newTestInstanceHandler(fake, nil)
 				res, err := h.Execute(context.Background(), instanceJob(jobType, q.queue, base(jobType)), &NoOpStreamWriter{})
 				if err != nil {

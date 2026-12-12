@@ -23,6 +23,7 @@ package proxmox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -66,6 +67,18 @@ const (
 	defaultMaxInstancesPerOrg = 3
 	provisionTaskTimeout      = 5 * time.Minute
 )
+
+// ErrVerification marks a post-mutation read-back that contradicts what the job
+// asked for. It is terminal rather than retryable: repeating the call cannot
+// make an already-mutated guest match the contract, so the handler must fail
+// the job instead of putting it back on the queue.
+var ErrVerification = errors.New("state verification failed")
+
+// ErrRefused marks a mutation the provisioner declined on purpose: the target
+// is the base template, a template, or a guest that is not the instance the
+// job names. Like ErrVerification it is terminal: the same job will be refused
+// the same way, so the handler fails it instead of retrying.
+var ErrRefused = errors.New("mutation refused")
 
 // InstanceType describes one row of the instance sizing table.
 type InstanceType struct {
@@ -114,19 +127,31 @@ type ProvisionResult struct {
 	Pool     string `json:"pool"`
 }
 
-// InstanceRef identifies an existing instance VM.
+// InstanceRef identifies an existing instance VM. InstanceID is the platform's
+// instance UUID; the lifecycle guard binds the guest's description marker to it
+// so a job naming one instance cannot mutate a different one on the same node.
 type InstanceRef struct {
-	VMID    int
-	PVENode string
+	VMID       int
+	PVENode    string
+	InstanceID string
 }
 
 // InstanceStatus reports the live state of an instance VM.
 type InstanceStatus struct {
 	VMID          int    `json:"vmid"`
-	Status        string `json:"status"` // "running" | "stopped"
+	Status        string `json:"status"`              // "running" | "stopped"
+	QMPStatus     string `json:"qmpstatus,omitempty"` // QEMU's own view: "running" | "paused" | "stopped"
 	UptimeSeconds int64  `json:"uptime_seconds"`
 	CPUs          int    `json:"cpus"`
 	MaxMemBytes   int64  `json:"max_mem_bytes"`
+}
+
+// InstanceSnapshot reports the new template VM that forks clone from.
+type InstanceSnapshot struct {
+	VMID     int    `json:"vmid"`
+	PVENode  string `json:"pve_node"`
+	Template bool   `json:"template"`
+	Status   string `json:"status"`
 }
 
 // SnippetStore persists cloud-init user-data snippets where the PVE storage
@@ -435,8 +460,166 @@ func (p *Provisioner) Stop(ctx context.Context, ref InstanceRef, instanceID stri
 	return p.client.StopGuest(ctx, p.node(ref), "qemu", ref.VMID)
 }
 
-// Destroy stops (best-effort) and deletes an instance VM plus its snippet. The
-// guest is verified before the first mutating call.
+// Suspend suspends an instance VM ("qm suspend"). With toDisk the guest state
+// is written to disk so the VM's RAM is released, which is what scale-to-zero
+// needs; otherwise the state stays resident in RAM. It waits for the suspend
+// task to finish so a caller reading the state back sees the result, not the
+// pre-suspend state.
+func (p *Provisioner) Suspend(ctx context.Context, ref InstanceRef, toDisk bool) error {
+	node := p.node(ref)
+	if err := p.guardInstance(ctx, ref, ref.InstanceID); err != nil {
+		return err
+	}
+	upid, err := p.client.SuspendGuest(ctx, node, "qemu", ref.VMID, toDisk)
+	if err != nil {
+		return err
+	}
+	return p.waitForGuestTask(ctx, node, upid)
+}
+
+// Resume brings a suspended instance VM back. A guest suspended to RAM still
+// has its image resident and QEMU reports it as status "running" with
+// qmpstatus "paused", so it resumes in place; a guest suspended to disk
+// reports "stopped" and has to be started again. A guest whose QMP view is
+// already "running" needs no mutation. The branch is chosen from a status read
+// before the call, never from what the platform thinks happened, and the task
+// is awaited before returning.
+func (p *Provisioner) Resume(ctx context.Context, ref InstanceRef) error {
+	node := p.node(ref)
+	if err := p.guardInstance(ctx, ref, ref.InstanceID); err != nil {
+		return err
+	}
+	st, err := p.client.GetGuestStatus(ctx, node, "qemu", ref.VMID)
+	if err != nil {
+		return fmt.Errorf("reading VM %d status before resume: %w", ref.VMID, err)
+	}
+	var upid string
+	switch {
+	case st.QMPStatus == "paused" || st.Status == "paused":
+		// Suspended to RAM: the image is resident, so resume in place.
+		upid, err = p.client.ResumeGuestTask(ctx, node, "qemu", ref.VMID)
+	case st.Status == "stopped":
+		// Suspended to disk: there is no resident image, start the guest again.
+		upid, err = p.client.StartGuestTask(ctx, node, "qemu", ref.VMID)
+	case st.Status == "running" && (st.QMPStatus == "running" || st.QMPStatus == ""):
+		// Already running: resume is idempotent, nothing to mutate.
+		return nil
+	default:
+		return fmt.Errorf("VM %d is status %q, qmpstatus %q: expected a paused or stopped guest to resume",
+			ref.VMID, st.Status, st.QMPStatus)
+	}
+	if err != nil {
+		return err
+	}
+	return p.waitForGuestTask(ctx, node, upid)
+}
+
+// waitForGuestTask waits for a lifecycle task to finish so the caller's status
+// read-back observes the post-task state. A synchronous response (no UPID) has
+// nothing to wait for.
+func (p *Provisioner) waitForGuestTask(ctx context.Context, node, upid string) error {
+	if upid == "" {
+		return nil
+	}
+	if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
+		return fmt.Errorf("lifecycle task %s: %w", upid, err)
+	}
+	return nil
+}
+
+// Snapshot full-clones a stopped instance VM to a new VMID and converts the
+// CLONE into a template that forks clone from ("qm template"). The instance
+// itself is left untouched: converting it in place would make it unusable as a
+// running instance and is not reversible. The new template's config is read
+// back before reporting success.
+func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceSnapshot, error) {
+	node := p.node(ref)
+	if err := p.guardInstance(ctx, ref, ref.InstanceID); err != nil {
+		return nil, err
+	}
+	st, err := p.client.GetGuestStatus(ctx, node, "qemu", ref.VMID)
+	if err != nil {
+		return nil, fmt.Errorf("reading VM %d status before snapshot: %w", ref.VMID, err)
+	}
+	if st.Status != "stopped" {
+		return nil, fmt.Errorf(
+			"VM %d is %s: stop it (or suspend it to disk) before snapshotting: %w",
+			ref.VMID, st.Status, ErrRefused)
+	}
+
+	tmplVMID, err := p.client.NextID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("allocating template vmid: %w", err)
+	}
+	upid, err := p.client.CloneVM(ctx, node, ref.VMID, tmplVMID, CloneOptions{
+		Name:    fmt.Sprintf("tmpl-%d", tmplVMID),
+		Full:    true,
+		Storage: p.cfg.Storage,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cloning VM %d to template VM %d: %w", ref.VMID, tmplVMID, err)
+	}
+	// A failed clone task means PVE has removed the half-made clone, so the VMID
+	// is free again and another caller may already hold it: stopping or deleting
+	// it here could purge a guest this job does not own. Provision handles the
+	// same failure without a rollback for that reason.
+	if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
+		return nil, fmt.Errorf("clone task for template VM %d: %w", tmplVMID, err)
+	}
+	// From here on the clone exists at tmplVMID, so every failure must discard it
+	// (it would otherwise squat on a VMID the platform never hears about) and be
+	// terminal: the clone has been mutated, so the handler fails the job instead
+	// of retrying into a half-made template.
+	discard := func(err error) (*InstanceSnapshot, error) {
+		p.log("INSTANCE_SNAPSHOT: discarding clone VM %d after failure: %v", tmplVMID, err)
+		p.discardVM(context.WithoutCancel(ctx), node, tmplVMID)
+		return nil, fmt.Errorf("%w: %w", err, ErrVerification)
+	}
+	tupid, err := p.client.ConvertToTemplate(ctx, node, tmplVMID)
+	if err != nil {
+		return discard(fmt.Errorf("converting clone VM %d to template: %w", tmplVMID, err))
+	}
+	if tupid != "" {
+		if err := p.client.WaitForTask(ctx, node, tupid, provisionTaskTimeout); err != nil {
+			return discard(fmt.Errorf("template task for VM %d: %w", tmplVMID, err))
+		}
+	}
+
+	// Verify the durable state forks depend on, rather than trusting the task.
+	cfg, err := p.client.GetGuestConfig(ctx, node, "qemu", tmplVMID)
+	if err != nil {
+		return discard(fmt.Errorf("reading template VM %d config after snapshot: %w", tmplVMID, err))
+	}
+	var conf struct {
+		Template int `json:"template"`
+	}
+	if err := json.Unmarshal(cfg, &conf); err != nil {
+		return discard(fmt.Errorf("parsing template VM %d config after snapshot: %w", tmplVMID, err))
+	}
+	if conf.Template != 1 {
+		return discard(fmt.Errorf("clone VM %d of VM %d is not a template after snapshot", tmplVMID, ref.VMID))
+	}
+	return &InstanceSnapshot{VMID: tmplVMID, PVENode: node, Template: true, Status: st.Status}, nil
+}
+
+// discardVM best-effort destroys a VM that a failed flow created (a snapshot
+// clone): stop it, then delete it with purge and await the task. It must only
+// run once the clone task has succeeded, because the clone then owns the VMID;
+// a failed clone task frees the VMID for another guest. ctx should be detached
+// from the caller's (a cancelled context must still clean up) and bounded.
+func (p *Provisioner) discardVM(ctx context.Context, node string, vmid int) {
+	_ = p.client.StopGuest(ctx, node, "qemu", vmid)
+	upid, err := p.client.DeleteVM(ctx, node, vmid, true)
+	if err != nil {
+		p.log("INSTANCE_SNAPSHOT: deleting clone VM %d: %v", vmid, err)
+		return
+	}
+	if err := p.client.WaitForTask(ctx, node, upid, provisionTaskTimeout); err != nil {
+		p.log("INSTANCE_SNAPSHOT: clone VM %d delete task: %v", vmid, err)
+	}
+}
+
+// Destroy stops (best-effort) and deletes an instance VM plus its snippet.
 func (p *Provisioner) Destroy(ctx context.Context, ref InstanceRef, instanceID string) error {
 	if err := p.guardInstance(ctx, ref, instanceID); err != nil {
 		return err
@@ -462,13 +645,16 @@ func (p *Provisioner) Destroy(ctx context.Context, ref InstanceRef, instanceID s
 // and the exact instance id from the job.
 func (p *Provisioner) guardInstance(ctx context.Context, ref InstanceRef, instanceID string) error {
 	if instanceID == "" {
-		return fmt.Errorf("refusing lifecycle op on vmid %d: instance_id is required", ref.VMID)
+		return fmt.Errorf("refusing lifecycle op on vmid %d: instance_id is required: %w", ref.VMID, ErrRefused)
 	}
 	if !instanceIDPattern.MatchString(instanceID) {
-		return fmt.Errorf("refusing lifecycle op on vmid %d: invalid instance_id %q", ref.VMID, instanceID)
+		return fmt.Errorf("refusing lifecycle op on vmid %d: invalid instance_id %q: %w", ref.VMID, instanceID, ErrRefused)
 	}
 	if ref.VMID <= 0 {
-		return fmt.Errorf("refusing lifecycle op: vmid is required")
+		return fmt.Errorf("refusing lifecycle op: vmid is required: %w", ErrRefused)
+	}
+	if ref.VMID == p.cfg.TemplateVMID {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: configured base template: %w", ref.VMID, ErrRefused)
 	}
 	data, err := p.client.GetGuestConfig(ctx, p.node(ref), "qemu", ref.VMID)
 	if err != nil {
@@ -477,15 +663,19 @@ func (p *Provisioner) guardInstance(ctx context.Context, ref InstanceRef, instan
 	var guest struct {
 		Tags        string `json:"tags"`
 		Description string `json:"description"`
+		Template    int    `json:"template"`
 	}
 	if err := json.Unmarshal(data, &guest); err != nil {
 		return fmt.Errorf("verifying instance %s on vmid %d: parsing guest config: %w", instanceID, ref.VMID, err)
 	}
+	if guest.Template == 1 {
+		return fmt.Errorf("refusing lifecycle op on vmid %d: guest is a template: %w", ref.VMID, ErrRefused)
+	}
 	if !hasInstanceMarker(guest.Tags) {
-		return fmt.Errorf("refusing lifecycle op on vmid %d: guest has no %q instance marker", ref.VMID, instanceMarker)
+		return fmt.Errorf("refusing lifecycle op on vmid %d: guest has no %q instance marker: %w", ref.VMID, instanceMarker, ErrRefused)
 	}
 	if instanceIDFromDescription(guest.Description) != instanceID {
-		return fmt.Errorf("refusing lifecycle op on vmid %d: guest is not instance %s (instance id does not match)", ref.VMID, instanceID)
+		return fmt.Errorf("refusing lifecycle op on vmid %d: guest is not instance %s (instance id does not match): %w", ref.VMID, instanceID, ErrRefused)
 	}
 	return nil
 }
@@ -510,6 +700,7 @@ func (p *Provisioner) Status(ctx context.Context, ref InstanceRef) (*InstanceSta
 	return &InstanceStatus{
 		VMID:          ref.VMID,
 		Status:        st.Status,
+		QMPStatus:     st.QMPStatus,
 		UptimeSeconds: st.Uptime,
 		CPUs:          st.CPUs,
 		MaxMemBytes:   st.MaxMem,

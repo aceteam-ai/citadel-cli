@@ -319,9 +319,19 @@ func (c *Client) GetGuestStatus(ctx context.Context, node, guestType string, vmi
 
 // StartGuest starts a stopped VM or container.
 func (c *Client) StartGuest(ctx context.Context, node, guestType string, vmid int) error {
-	path := fmt.Sprintf("/nodes/%s/%s/%d/status/start", node, guestType, vmid)
-	_, err := c.post(ctx, path, nil)
+	_, err := c.StartGuestTask(ctx, node, guestType, vmid)
 	return err
+}
+
+// StartGuestTask starts a stopped VM or container and returns the UPID of the
+// asynchronous start task ("" when the API answered synchronously).
+func (c *Client) StartGuestTask(ctx context.Context, node, guestType string, vmid int) (string, error) {
+	path := fmt.Sprintf("/nodes/%s/%s/%d/status/start", node, guestType, vmid)
+	data, err := c.post(ctx, path, nil)
+	if err != nil {
+		return "", err
+	}
+	return parseTaskUPID(data)
 }
 
 // StopGuest force-stops a VM or container.
@@ -343,6 +353,42 @@ func (c *Client) RebootGuest(ctx context.Context, node, guestType string, vmid i
 	path := fmt.Sprintf("/nodes/%s/%s/%d/status/reboot", node, guestType, vmid)
 	_, err := c.post(ctx, path, nil)
 	return err
+}
+
+// SuspendGuest suspends a VM or container ("qm suspend" / "pct suspend") and
+// returns the UPID of the asynchronous suspend task ("" when the API answered
+// synchronously). For QEMU, toDisk saves the guest state to disk instead of
+// keeping the RAM image resident, which is the only form that actually frees
+// memory.
+func (c *Client) SuspendGuest(ctx context.Context, node, guestType string, vmid int, toDisk bool) (string, error) {
+	path := fmt.Sprintf("/nodes/%s/%s/%d/status/suspend", node, guestType, vmid)
+	var form url.Values
+	// LXC suspend always writes state to disk; "todisk" is a QEMU-only knob.
+	if toDisk && guestType == "qemu" {
+		form = url.Values{"todisk": {"1"}}
+	}
+	data, err := c.post(ctx, path, form)
+	if err != nil {
+		return "", err
+	}
+	return parseTaskUPID(data)
+}
+
+// ResumeGuest resumes a suspended VM or container ("qm resume" / "pct resume").
+func (c *Client) ResumeGuest(ctx context.Context, node, guestType string, vmid int) error {
+	_, err := c.ResumeGuestTask(ctx, node, guestType, vmid)
+	return err
+}
+
+// ResumeGuestTask resumes a suspended VM or container and returns the UPID of
+// the asynchronous resume task ("" when the API answered synchronously).
+func (c *Client) ResumeGuestTask(ctx context.Context, node, guestType string, vmid int) (string, error) {
+	path := fmt.Sprintf("/nodes/%s/%s/%d/status/resume", node, guestType, vmid)
+	data, err := c.post(ctx, path, nil)
+	if err != nil {
+		return "", err
+	}
+	return parseTaskUPID(data)
 }
 
 // GetGuestConfig returns the configuration of a VM or container as raw JSON.
