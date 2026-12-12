@@ -385,6 +385,8 @@ type fakeCDPServer struct {
 	listedURL func() string
 	// custom, when set, answers a method before the built-in responses.
 	custom func(method string, params map[string]any) (map[string]any, bool)
+	// withholdReply simulates a CDP command accepted without an answer.
+	withholdReply bool
 }
 
 func startFakeCDPServer(t *testing.T) *fakeCDPServer {
@@ -424,6 +426,14 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 				return
 			}
 			f.record(msg.Method, msg.Params)
+			f.mu.Lock()
+			withhold := f.withholdReply && msg.Method == "Emulation.setDeviceMetricsOverride"
+			f.mu.Unlock()
+			if withhold {
+				// The client closes this socket when its action budget expires.
+				_ = conn.ReadJSON(&msg)
+				return
+			}
 			result := f.respond(msg.Method, msg.Params)
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
 		}
@@ -561,6 +571,53 @@ func TestCobrowseSessionViewportStatusAndHandoff(t *testing.T) {
 	}
 	if len(f.callsFor("Emulation.setDeviceMetricsOverride")) != 2 {
 		t.Fatal("handoff resize reached CDP")
+	}
+}
+
+func TestCobrowseViewportWithheldCDPReplyReleasesActionLock(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		name := "new connection"
+		if reuse {
+			name = "reused connection"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, st, f := startSessionOnFakeCDP(t)
+			t.Cleanup(func() { _ = m.StopAll() })
+			if reuse {
+				if _, err := m.SetViewport(st.ID, 800, 600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.mu.Lock()
+			f.withholdReply = true
+			f.mu.Unlock()
+			original := CobrowseActionDeadline
+			CobrowseActionDeadline = 150 * time.Millisecond
+			t.Cleanup(func() { CobrowseActionDeadline = original })
+			start := time.Now()
+			if _, err := m.SetViewport(st.ID, 1024, 768); err == nil {
+				t.Fatal("resize succeeded without a CDP reply")
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("resize exceeded action budget: %s", elapsed)
+			}
+			f.mu.Lock()
+			f.withholdReply = false
+			f.mu.Unlock()
+			done := make(chan error, 1)
+			go func() {
+				_, err := m.SetViewport(st.ID, 640, 480)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("resize after timeout: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("resize kept the action lock after timeout")
+			}
+		})
 	}
 }
 

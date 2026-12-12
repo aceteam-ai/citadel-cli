@@ -247,14 +247,30 @@ func (c *cdpConn) Close() {
 // Call sends one method and waits for its response, bounded by the
 // connection's context.
 func (c *cdpConn) Call(method string, params map[string]any) (map[string]any, error) {
+	return c.CallContext(c.ctx, method, params)
+}
+
+// CallContext bounds one call without shortening the connection's lifetime.
+// A timed out socket is poisoned and must be closed before another call.
+func (c *cdpConn) CallContext(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if params == nil {
 		params = map[string]any{}
 	}
 	c.nextID++
 	id := c.nextID
-	_ = c.ws.SetWriteDeadline(contextDeadlineOr(c.ctx, 10*time.Second))
+	deadline := contextDeadlineOr(c.ctx, 10*time.Second)
+	if callDeadline := contextDeadlineOr(ctx, 10*time.Second); callDeadline.Before(deadline) {
+		deadline = callDeadline
+	}
+	_ = c.ws.SetWriteDeadline(deadline)
 	if err := c.ws.WriteJSON(map[string]any{"id": id, "method": method, "params": params}); err != nil {
 		c.failed = true
+		if ce := ctx.Err(); ce != nil {
+			return nil, fmt.Errorf("CDP write: %w", ce)
+		}
 		if ce := c.ctx.Err(); ce != nil {
 			return nil, fmt.Errorf("CDP write: %w", ce)
 		}
@@ -264,11 +280,18 @@ func (c *cdpConn) Call(method string, params map[string]any) (map[string]any, er
 	if c.readCap > 0 {
 		readFor = c.readCap
 	}
-	_ = c.ws.SetReadDeadline(contextDeadlineOr(c.ctx, readFor))
+	deadline = contextDeadlineOr(c.ctx, readFor)
+	if callDeadline := contextDeadlineOr(ctx, readFor); callDeadline.Before(deadline) {
+		deadline = callDeadline
+	}
+	_ = c.ws.SetReadDeadline(deadline)
 	for {
 		var msg map[string]any
 		if err := c.ws.ReadJSON(&msg); err != nil {
 			c.failed = true
+			if ce := ctx.Err(); ce != nil {
+				return nil, fmt.Errorf("CDP read: %w", ce)
+			}
 			if ce := c.ctx.Err(); ce != nil {
 				return nil, fmt.Errorf("CDP read: %w", ce)
 			}

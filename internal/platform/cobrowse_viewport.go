@@ -72,7 +72,7 @@ func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height in
 	samePage := existingConn != nil && (p.ws == "" || existingConn.target.WebSocketDebuggerURL == p.ws)
 	s.mu.Unlock()
 	if samePage && !existingConn.failed {
-		if _, err := existingConn.Call("Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err == nil {
+		if _, err := existingConn.CallContext(b.act, "Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err == nil {
 			if err := s.fence(b.op, p); err != nil {
 				return CobrowseSessionStatus{}, err
 			}
@@ -96,6 +96,9 @@ func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height in
 		}
 		existingConn.Close()
 		s.persistRecord()
+		if err := b.act.Err(); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
 	}
 	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
 	conn, err := openCDPConnWithLifetime(b.act, lifetimeCtx, p)
@@ -110,7 +113,7 @@ func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height in
 			conn.Close()
 		}
 	}()
-	if _, err := conn.Call("Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err != nil {
+	if _, err := conn.CallContext(b.act, "Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
 	if err := s.fence(b.op, p); err != nil {
@@ -169,7 +172,7 @@ func (s *cobrowseSession) restoreViewport(width, height int) error {
 		lifetimeCancel()
 		return err
 	}
-	if _, err := conn.Call("Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err != nil {
+	if _, err := conn.CallContext(dialCtx, "Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err != nil {
 		lifetimeCancel()
 		conn.Close()
 		return err
