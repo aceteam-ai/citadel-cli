@@ -979,3 +979,51 @@ func TestStartWithURLReportsSettledTitle(t *testing.T) {
 		t.Fatalf("blank start title = %q, want empty", blank.Title)
 	}
 }
+
+// Start navigates: its pending audit record must precede the browser launch,
+// and the outcome must link back to it, like every other write (#1585).
+func TestStartPendingRecordPrecedesLaunch(t *testing.T) {
+	var pending []Event
+	svc, fb, ev := newTestService(t, func(c *Config) {
+		c.BeforeAction = func(e Event) (int64, error) {
+			pending = append(pending, e)
+			return 7, nil
+		}
+	})
+	if _, err := svc.Start(ctx, "http://a.test/", "g", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Action != "start" || pending[0].Outcome != "pending" || pending[0].URL != "http://a.test/" {
+		t.Fatalf("start must write one pending record first: %+v", pending)
+	}
+	if len(fb.calls) == 0 || !strings.HasPrefix(fb.calls[0], "start") {
+		t.Fatalf("the browser must launch after the pending record: %v", fb.calls)
+	}
+	var last Event
+	for i := len(*ev) - 1; i >= 0; i-- {
+		last = (*ev)[i]
+		break
+	}
+	if last.Action != "start" || last.Outcome != "ok" || last.PendingSeq != 7 {
+		t.Fatalf("outcome must link to the pending record: %+v", last)
+	}
+	// A pending-record failure refuses the start before anything launches.
+	pending = nil
+	failSvc, failFb, _ := newTestService(t, func(c *Config) {
+		c.BeforeAction = func(e Event) (int64, error) { return 0, errors.New("audit log unavailable") }
+	})
+	if _, err := failSvc.Start(ctx, "http://a.test/", "g", ""); err == nil {
+		t.Fatal("a start whose pending record cannot be written must be refused")
+	}
+	if len(failFb.calls) != 0 {
+		t.Fatalf("the browser launched without a record: %v", failFb.calls)
+	}
+	// about:blank does not navigate, so no pending record.
+	pending = nil
+	if _, err := svc.Start(ctx, "", "g", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("about:blank must not write a pending record: %+v", pending)
+	}
+}
