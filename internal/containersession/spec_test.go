@@ -127,9 +127,27 @@ func TestContainerDeclarationValidation(t *testing.T) {
 		},
 		"comma in cwd":        func(s string) string { return strings.Replace(s, "/home/agent/work/repo", "/home/agent/work/a,b", 1) },
 		"unsupported harness": func(s string) string { return strings.Replace(s, "claude-code", "ace-cli", 1) },
+		"host-only harness":   func(s string) string { return strings.Replace(s, "claude-code", "qwen", 1) },
 	} {
 		if _, err := declaredsession.DecodeConfig([]byte(mutate(fixtureConfig))); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+func TestHostOnlyHarnessDoesNotAcquireContainerSpecOrUsableRenderedConfig(t *testing.T) {
+	d := fixtureDecl(t)
+	d.Harness = "qwen"
+	if spec, err := NewSpec(d, "/opt/c", "/private/sample", 1000, 1000); err == nil || spec != nil {
+		t.Fatal("host-only harness acquired a runnable container spec")
+	}
+	// RenderConfig is a serializer, not an admission boundary. A serialized
+	// unsupported declaration must still be refused by the holder decoder.
+	raw, err := RenderConfig(d)
+	if err != nil {
+		t.Fatal("synthetic container config could not be serialized")
+	}
+	if _, err := declaredsession.DecodeConfig(raw); err == nil {
+		t.Fatal("host-only harness acquired an admitted container config")
 	}
 }

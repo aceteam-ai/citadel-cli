@@ -9,6 +9,7 @@ import (
 )
 
 func (h *holder) beginCleanup(stop bool) {
+	h.retireObservation("child_stopping")
 	if stop {
 		h.stopRequested = true
 		if h.stopReason == "" {
@@ -86,6 +87,7 @@ func (h *holder) beginCleanup(stop bool) {
 }
 
 func (h *holder) finishCleanup(result cleanupResult) bool {
+	h.retireObservation("child_retired")
 	h.cleaning = false
 	if result.err != nil {
 		h.quarantined = true
@@ -262,6 +264,28 @@ func (h *holder) request(request holderRequest) {
 		state := h.state
 		f := frame("status")
 		f.State = &state
+		request.reply <- holderReply{frame: f}
+		return
+	}
+	if request.frame.Op == "input_status" || request.frame.Op == "screen" {
+		if request.frame.Incarnation != h.state.Incarnation || !oneOf(h.declaration.Attach.Local, "interactive", "readonly") {
+			request.reply <- holderReply{err: ErrRole}
+			return
+		}
+		if request.frame.Op == "screen" {
+			snapshot, err := h.screenSnapshot()
+			if err != nil {
+				request.reply <- holderReply{err: ErrUnavailable}
+				return
+			}
+			f := frame("screen")
+			f.ScreenSnapshot = &snapshot
+			request.reply <- holderReply{frame: f}
+			return
+		}
+		observation := h.inputStatus()
+		f := frame("input_status")
+		f.InputObservation = &observation
 		request.reply <- holderReply{frame: f}
 		return
 	}

@@ -41,6 +41,7 @@ func (r *replayRing) snapshot() []replayChunk {
 
 type holderViewer struct {
 	id         string
+	peerPID    int // immutable kernel peer credential, never a wire-frame field
 	ceiling    bool
 	queue      chan wireFrame
 	cancel     context.CancelFunc
@@ -179,9 +180,7 @@ func (h *holder) acceptControl(result controlReady) {
 		return
 	}
 	h.controller = viewer.id
-	if h.terminal.enqueue(inputOperation{epoch: h.epoch, cols: viewer.cols, rows: viewer.rows}) {
-		h.cols, h.rows = viewer.cols, viewer.rows
-	}
+	h.enqueueResize(viewer.cols, viewer.rows)
 	role := frame("role")
 	role.ReadOnly = false
 	h.send(viewer, role)
@@ -232,12 +231,29 @@ func (h *holder) viewerOperation(request holderRequest) holderReply {
 		if viewer.ceiling || h.controller != viewer.id || h.controlPending || h.terminal == nil || h.state.Phase != "running" {
 			return holderReply{err: ErrRole}
 		}
-		op := inputOperation{epoch: h.epoch, data: append([]byte(nil), request.frame.Data...), cols: request.frame.Cols, rows: request.frame.Rows}
-		if !h.terminal.enqueue(op) {
+		if h.storageFailed || h.quarantined || h.cleaning || h.stopRequested || h.terminal.generation != h.state.ChildGeneration {
+			return holderReply{err: ErrUnavailable}
+		}
+		if len(h.terminal.queue) == cap(h.terminal.queue) {
 			return holderReply{err: ErrBusy}
 		}
 		if request.frame.Op == "resize" {
-			h.cols, h.rows = request.frame.Cols, request.frame.Rows
+			if !h.enqueueResize(request.frame.Cols, request.frame.Rows) {
+				return holderReply{err: ErrBusy}
+			}
+			return holderReply{}
+		}
+		if request.frame.Op == "input" {
+			if err := h.recordInput(viewer, request.frame.Data); err != nil {
+				return holderReply{err: err}
+			}
+		}
+		op := inputOperation{epoch: h.epoch, data: append([]byte(nil), request.frame.Data...), cols: request.frame.Cols, rows: request.frame.Rows}
+		if request.frame.Op == "input" {
+			op.sequence = h.inputLedger.sequence
+		}
+		if !h.terminal.enqueue(op) {
+			return holderReply{err: ErrBusy}
 		}
 	default:
 		return holderReply{err: ErrProtocol}

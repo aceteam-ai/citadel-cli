@@ -250,7 +250,7 @@ func oneOf(value string, choices ...string) bool {
 }
 
 func ValidateDeclaration(d Declaration) error {
-	if ValidateName(d.Name) != nil || !oneOf(d.Harness, "claude-code", "codex", "ace-cli", "other") || !oneOf(d.Mode, "interactive", "headless") || !validPath(d.Cwd, false) || !validArgv(d.Command) {
+	if ValidateName(d.Name) != nil || !oneOf(d.Harness, "claude-code", "codex", "qwen", "ace-cli", "other") || !oneOf(d.Mode, "interactive", "headless") || !validPath(d.Cwd, false) || !validArgv(d.Command) {
 		return ErrConfig
 	}
 	if d.CommandRestart != nil && !validArgv(d.CommandRestart) {

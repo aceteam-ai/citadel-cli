@@ -78,6 +78,18 @@ type holder struct {
 	rows           uint16
 	child          holderChild
 	terminal       *terminalIO
+	screen         *holderScreen
+	screenChild    uint64
+	screenAttempt  uint64
+	screenReason   string
+	resizeSequence uint64
+	resizePending  []resizeDelivery
+	resizeLast     resizeDelivery
+	resizeInvalid  bool
+	inputLedger    *inputLedger
+	inputChild     uint64
+	newInput       func() (*inputLedger, error)
+	newScreen      func(string, int, int, *inputLedger) (*holderScreen, error)
 	readCancel     context.CancelFunc
 	readDone       chan struct{}
 	readEOF        bool
@@ -247,7 +259,7 @@ func pendingLaunchMatches(pending State, options RunHolderOptions, declaration D
 }
 
 func newHolder(ctx context.Context, declaration Declaration, state State) *holder {
-	return &holder{ctx: ctx, declaration: declaration, state: state, requests: make(chan holderRequest, 32), parts: make(chan outputPart, 32), controls: make(chan controlReady, 1), cleaned: make(chan cleanupResult, 1), viewers: map[string]*holderViewer{}, ring: replayRing{limit: declaration.ScrollbackBytes}, cols: 80, rows: 24, resolve: resolveExecutable, await: waitClosed}
+	return &holder{ctx: ctx, declaration: declaration, state: state, requests: make(chan holderRequest, 32), parts: make(chan outputPart, 32), controls: make(chan controlReady, 1), cleaned: make(chan cleanupResult, 1), viewers: map[string]*holderViewer{}, ring: replayRing{limit: declaration.ScrollbackBytes}, cols: 80, rows: 24, resolve: resolveExecutable, await: waitClosed, newInput: freshInputLedger, newScreen: newHolderScreenWithLedger}
 }
 
 func holderEnvironment(uid uint32) (OwnerContext, map[string]string, error) {
@@ -299,6 +311,10 @@ func (h *holder) writeState() bool {
 
 func (h *holder) event(kind, reason, viewer, role string) {
 	event := Event{Kind: kind, Reason: reason, At: time.Now().UTC(), Incarnation: h.state.Incarnation, ChildGeneration: h.state.ChildGeneration, ViewerID: viewer, Role: role}
+	h.appendEvent(event)
+}
+
+func (h *holder) appendEvent(event Event) {
 	// Intake pauses at half this cap, leaving room for one actor transition's
 	// bounded viewer-detach fanout and cleanup events. Never grow without bound.
 	if len(h.eventsPending) >= maxPendingEvents {
@@ -409,6 +425,7 @@ func (h *holder) startChild() error {
 		return ErrUnavailable
 	}
 	argv[0] = executable
+	h.retireObservation("child_starting")
 	h.state.ChildGeneration++
 	child, err := h.spawn(h.declaration, argv, h.environment.Env, h.state.ChildGeneration)
 	if child == nil {
@@ -427,10 +444,12 @@ func (h *holder) startChild() error {
 		h.beginCleanup(true)
 		return err
 	}
+	h.startScreen()
 	readCtx, cancel := context.WithCancel(h.ctx)
 	h.readCancel, h.readDone, h.readEOF = cancel, make(chan struct{}), false
-	go readTerminal(readCtx, child, h.state.ChildGeneration, h.parts, h.readDone)
-	h.terminal = newTerminalIO(h.ctx, child, h.state.ChildGeneration)
+	output := newTerminalOutput(child, h.state.ChildGeneration, h.parts)
+	h.terminal = newTerminalIOWithOutput(h.ctx, child, h.state.ChildGeneration, output)
+	go output.read(readCtx, h.readDone)
 	h.controlPending, h.controller = false, ""
 	h.epoch++
 	h.terminal.epoch.Store(h.epoch)
@@ -452,6 +471,7 @@ func (h *holder) startChild() error {
 }
 
 func (h *holder) run(caller context.Context) error {
+	defer h.retireObservation("holder_retired")
 	callerDone := caller.Done()
 	if h.startChild() != nil && h.child == nil {
 		h.storageFailed = true
@@ -469,6 +489,12 @@ func (h *holder) run(caller context.Context) error {
 			exited = h.child.Exited()
 		}
 		parts, requests := h.parts, h.requests
+		var deliveries <-chan inputDelivery
+		var resizes <-chan resizeDelivery
+		if h.terminal != nil && len(h.eventsPending) < maxPendingEvents/2 && !h.exitAfterFlush {
+			deliveries = h.terminal.results
+			resizes = h.terminal.resizes
+		}
 		if h.outputPending != nil || len(h.consolePending) >= maxConsoleBatchBytes || len(h.eventsPending) >= maxPendingEvents/2 || h.exitAfterFlush {
 			parts = nil // Bounded backpressure, never discard captured PTY output.
 		}
@@ -490,6 +516,10 @@ func (h *holder) run(caller context.Context) error {
 			h.request(request)
 		case control := <-h.controls:
 			h.acceptControl(control)
+		case result := <-deliveries:
+			h.recordDelivery(result)
+		case result := <-resizes:
+			h.recordResize(result)
 		case result := <-h.cleaned:
 			if h.finishCleanup(result) {
 				return h.finalError()
@@ -547,17 +577,28 @@ func (h *holder) output(part outputPart) bool {
 	if part.generation != h.state.ChildGeneration {
 		return true
 	}
+	if part.resize != nil {
+		if len(part.data) != 0 || part.err != nil || part.resize.Generation != part.generation {
+			h.resizeInvalid = true
+			h.retireScreen("resize_result_invalid")
+		} else {
+			h.reconcileResize(*part.resize, true)
+		}
+		return true // Metadata marker never enters console or viewer output.
+	}
 	if len(part.data) != 0 {
 		if len(h.consolePending)+len(part.data) > maxConsoleBatchBytes && !h.flushPending() {
 			return false
 		}
 		h.consolePending = append(h.consolePending, part.data...)
+		h.screenOutput(part)
 		h.publishOutput(part.data)
 		if len(h.consolePending) >= maxConsoleBatchBytes {
 			h.flushPending()
 		}
 	}
 	if part.err != nil {
+		h.retireScreen("terminal_unavailable") // EOF is not child/process retirement.
 		h.readEOF = isTerminalEOF(part.err)
 		if !h.readEOF {
 			h.storageFailed = true
