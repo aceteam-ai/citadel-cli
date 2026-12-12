@@ -127,8 +127,9 @@ real account.
 
 If you use an agent that can run commands on your computer (Codex or Claude
 Code), paste the text below into it. It installs Citadel, checks it, connects
-itself, and tells you when to restart the app. You still do two things: click
-through the Windows SmartScreen prompt, and restart the app at the end.
+itself, and tells you when to restart the app. You still verify that Windows
+shows **AceTeam** as the publisher before running Citadel, handle any
+SmartScreen prompt yourself, and restart the app at the end.
 
 Using Codex? Before you paste, type `/permissions` and choose "Ask for
 approval" (on first run, a standard non-admin user picks "non-admin sandbox").
@@ -146,9 +147,11 @@ browser with me. Use PowerShell. You do not need admin rights; do not use them.
    installer's closing "next steps" text.
 2. Windows may show a "Windows protected your PC" (SmartScreen) prompt the first
    time Citadel runs, even during step 1. You cannot see the dialog. If a command
-   hangs with no output, or fails as blocked, STOP and ask me to click "More
-   info", then "Run anyway". Do not try to get around it. Continue after I say
-   it is done.
+   hangs with no output or is blocked, STOP and ask me to check that the
+   publisher shown by Windows is AceTeam. I may choose "More info", then
+   "Run anyway" only if it names AceTeam. If the publisher is missing or
+   different, stop. Do not bypass the prompt or an organization policy.
+   Continue only after I say it is done.
 3. Run: & "$env:LOCALAPPDATA\Citadel\citadel.exe" local doctor
    Each line is ok, note or FAIL. Fix any FAIL whose fix is a command you can run
    without admin rights. If a FAIL needs something else (a missing browser,
@@ -204,7 +207,8 @@ Claude Code mode can: have it use `claude-code`). For the chat: double-click
 
 ## 1. Install
 
-Download `citadel_<version>_windows_amd64.zip` from the
+Download `citadel_<version>_windows_amd64.zip`, which contains the signed
+`citadel.exe`, from the
 [GitHub Releases page](https://github.com/aceteam-ai/citadel-cli/releases).
 Unzip `citadel.exe` into `%LOCALAPPDATA%\Citadel`.
 
@@ -214,10 +218,14 @@ Or run the per-user installer in PowerShell. It needs no admin rights:
 iwr -useb https://raw.githubusercontent.com/aceteam-ai/citadel-cli/main/install.ps1 | iex
 ```
 
-**SmartScreen.** Releases are not code-signed yet. The first time you run
-`citadel.exe`, Windows may show "Windows protected your PC". Click **More
-info**, then **Run anyway**. If your antivirus quarantines the file, restore it
-and allow it; signed releases are planned.
+**Windows publisher and SmartScreen.** The release zip contains an
+Authenticode-signed `citadel.exe`. Before running it, check that Windows shows
+**AceTeam** as the publisher. A newly published release can still show
+"Windows protected your PC" while its signing certificate builds reputation.
+If the prompt names AceTeam, you may choose **More info**, then **Run anyway**.
+If the publisher is missing, different, or says "Unknown publisher", stop.
+Do not disable protection or ask an agent to bypass it. If security software
+or an organization policy blocks the install, ask your administrator.
 
 ## Fastest path: double-click
 
@@ -264,15 +272,16 @@ is `%USERPROFILE%\citadel-node\workspace`; this is not a folder-sync service
 or a picker that grants access to every folder on the PC.
 
 1. Install the current Windows x64 release using [Install](#1-install).
-   Releases are unsigned: verify the download came from the linked release
-   page before handling a SmartScreen warning yourself. If Windows or an
-   organizational policy blocks it, stop and ask your administrator; do not
-   disable protection or ask an agent to bypass it. Administrator rights are
-   not required for the per-user installer.
+   Verify the download came from the linked release page and check that
+   Windows shows **AceTeam** as the publisher before running it. If the
+   publisher is missing or different, stop. If Windows or an organizational
+   policy blocks the install, stop and ask your administrator; do not disable
+   protection or ask an agent to bypass it. Administrator rights are not
+   required for the per-user installer.
 2. Open `citadel.exe local setup` and choose **Connect this PC to AceTeam**.
    Approve the displayed code in the intended account and organization.
    Connecting through this page initially leaves Files off.
-   Windows Defender Firewall may show an alert for the unsigned program.
+   Windows Defender Firewall may show an alert for the program.
    As a standard user, choose **Cancel** rather than entering administrator
    credentials or changing firewall rules. The tested setup continued with
    the node online after Cancel; this does not grant inbound firewall access.
