@@ -24,6 +24,11 @@ REPO = 'aceteam-ai/citadel-cli'
 WORKFLOW = '.github/workflows/release-draft.yml'
 MARKER = 'CITADEL_DRAFT_RECEIPT='
 NOTARIZED_MARKER = 'CITADEL_NOTARIZED_MANIFEST_SHA256='
+UNSIGNED_STATUS = 'Unsigned CI draft. Operator signing is required.'
+SIGNED_STATUS = (
+    'Signed release. Windows binaries are Authenticode-signed (publisher: AceTeam); '
+    'macOS binaries are signed and notarized.'
+)
 APPLE_RECEIPT = 'macos-stage-a.json'
 APPLE_RECEIPT_VERSION = 2
 WINDOWS_RECEIPT = 'windows-stage.json'
@@ -482,7 +487,7 @@ def ci_draft(runner, commit, ci_run, run_id):
         )
         require(len(protocol) == 1, 'fabric protocol version could not be established')
         notes.write_text(
-            'Unsigned CI draft. Operator signing is required.\n'
+            UNSIGNED_STATUS + '\n'
             + f'\n**Fabric protocol: v{protocol[0]}** '
             '(node/control-plane wire contract).\n'
             + MARKER
@@ -529,6 +534,28 @@ def receipt_from(text):
     )
     archive_names(receipt['tag'])
     return receipt
+
+
+def signed_release_body(body, manifest_digest):
+    """Return the body written at the last pre-publication body write.
+
+    Only the first line changes, from the CI draft status to the signed status.
+    The receipt and notarized marker lines are carried over byte for byte.
+    """
+    first, newline, rest = body.partition('\n')
+    require(
+        first == UNSIGNED_STATUS and newline == '\n' and SIGNED_STATUS not in rest,
+        'draft status line is not the CI draft status',
+    )
+    result = SIGNED_STATUS + '\n' + rest.rstrip() + '\n' + NOTARIZED_MARKER + manifest_digest + '\n'
+    require(
+        receipt_from(result) == receipt_from(body)
+        and notarized_manifest_digest(result) == manifest_digest
+        and [line for line in result.splitlines() if MARKER in line]
+        == [line for line in body.splitlines() if MARKER in line],
+        'signed release body changed the receipt lines',
+    )
+    return result
 
 
 def notarized_manifest_digest(text):
@@ -1041,10 +1068,10 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             'draft changed during signing',
         )
         if staged and 'checksums.txt.sig' not in initial:
+            # Computed before any remote write. This is the last body write before
+            # publication: the publish run only re-reads and compares this body.
+            notarized_body = signed_release_body(release['body'], digest(checksums))
             snapshot = replace_notarized_assets(runner, release, initial, directory, tag, manifest=True)
-            notarized_body = (
-                release['body'].rstrip() + '\n' + NOTARIZED_MARKER + digest(checksums) + '\n'
-            )
             runner.run(
                 ['gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{release["id"]}',
                  '-f', 'body=' + notarized_body]
