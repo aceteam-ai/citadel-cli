@@ -185,13 +185,19 @@ type IndexResult struct {
 	// = large files that could not be indexed at all (binary/empty head);
 	// FilesTruncated = large text files whose head WAS indexed; FilesChunkCapped
 	// = files that hit the per-file chunk cap. All reported, never silent.
-	FilesSkippedTooLarge int    `json:"files_skipped_too_large"`
-	FilesTruncated       int    `json:"files_truncated"`
-	FilesChunkCapped     int    `json:"files_chunk_capped"`
-	ChunksUpserted       int    `json:"chunks_upserted"`
-	ChunksEmbedded       int    `json:"chunks_embedded"`
-	Model                string `json:"model"`
-	Dim                  int    `json:"dim"`
+	FilesSkippedTooLarge int `json:"files_skipped_too_large"`
+	FilesTruncated       int `json:"files_truncated"`
+	FilesChunkCapped     int `json:"files_chunk_capped"`
+	// FilesNoTextLayer counts PDF/DOCX files that parsed but held no extractable
+	// text (a scanned PDF); they are not indexed and no OCR is applied.
+	// FilesByExtraction counts indexed files per extraction method ("text",
+	// "pdf_text_layer", "docx_xml").
+	FilesNoTextLayer  int            `json:"files_no_text_layer"`
+	FilesByExtraction map[string]int `json:"files_by_extraction,omitempty"`
+	ChunksUpserted    int            `json:"chunks_upserted"`
+	ChunksEmbedded    int            `json:"chunks_embedded"`
+	Model             string         `json:"model"`
+	Dim               int            `json:"dim"`
 	// Status is "completed" on a clean walk or "cancelled" when a cooperative
 	// cancel stopped it; Checkpoint is "complete" or "partial" (aceteam#10876 C1).
 	Status     string `json:"status"`

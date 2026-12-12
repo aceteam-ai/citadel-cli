@@ -767,7 +767,9 @@ func sessionListResult(list []platform.CobrowseSessionStatus) ([]byte, error) {
 		}
 		sessions = append(sessions, out)
 	}
-	return json.Marshal(map[string]any{"sessions": sessions})
+	// host states what a session needs on this OS, so an empty list on a
+	// machine missing a browser still says what to install (citadel-cli#1548).
+	return json.Marshal(map[string]any{"sessions": sessions, "host": platform.CobrowseHostInfo()})
 }
 
 // parseTypeAction validates a type payload: session_id, text, and the optional
