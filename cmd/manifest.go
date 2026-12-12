@@ -12,6 +12,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
+	"github.com/aceteam-ai/citadel-cli/internal/worker"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
@@ -258,6 +259,22 @@ type CitadelManifest struct {
 	// ModelStoreAllowForeignOwner lists engines whose model_store may be owned
 	// by another user. Citadel never writes such a store and mounts it read-only.
 	ModelStoreAllowForeignOwner []string `yaml:"model_store_allow_foreign_owner,omitempty"`
+	// InferenceConcurrency sets how many llm_inference jobs a batching engine
+	// (vLLM, llama.cpp with parallel slots) may serve at once, per engine and
+	// per model (aceteam-ai/aceteam#16052 C1). Absent => the worker's
+	// conservative defaults (worker.defaultBatchedConcurrency). Read once at
+	// `citadel work` startup. Mirrored in internal/jobs' manifest struct so an
+	// APPLY_DEVICE_CONFIG round-trip keeps it.
+	InferenceConcurrency *worker.InferenceConcurrency `yaml:"inference_concurrency,omitempty"`
+}
+
+// manifestInferenceConcurrency returns the batched inference limits for a
+// manifest, nil-safe like manifestPinnedServices.
+func manifestInferenceConcurrency(m *CitadelManifest) *worker.InferenceConcurrency {
+	if m == nil {
+		return nil
+	}
+	return m.InferenceConcurrency
 }
 
 // manifestPinnedServices returns the pinned_services allowlist for a manifest,
