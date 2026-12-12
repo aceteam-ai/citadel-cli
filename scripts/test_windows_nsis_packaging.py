@@ -38,6 +38,12 @@ def synthetic_sign(data):
 
 
 class NSISPackagingTests(unittest.TestCase):
+    def run_packaging_command(self, argv, **kwargs):
+        result = subprocess.run(argv, cwd=ROOT, capture_output=True, **kwargs)
+        if result.returncode:
+            output = (result.stdout + result.stderr).decode('utf-8', errors='replace')
+            self.fail(f'{pathlib.Path(argv[0]).name} failed: {output[-2000:]}')
+
     def test_export_helper_copies_only_to_a_new_destination(self):
         with tempfile.TemporaryDirectory(prefix='citadel-nsis-export-test-') as temporary:
             work = pathlib.Path(temporary)
@@ -65,10 +71,10 @@ class NSISPackagingTests(unittest.TestCase):
             environment = dict(os.environ, TMPDIR=str(work), CITADEL_NSIS_EXPORT=str(uninstaller))
             first = work / 'export-setup.exe'
             common = [f'-DSOURCE_EXE={signed_cli}', '-DVERSION=0.0.0']
-            subprocess.run(
+            self.run_packaging_command(
                 [makensis, '-V2', f'-DOUTPUT_FILE={first}', *common,
                  '-DEXPORT_UNINSTALLER', 'windows/installer.nsi'],
-                cwd=ROOT, env=environment, check=True, capture_output=True,
+                env=environment,
             )
             self.assertTrue(uninstaller.is_file())
             # The fixture adds a synthetic Authenticode certificate table. It
@@ -78,17 +84,16 @@ class NSISPackagingTests(unittest.TestCase):
                 self.assertIsNotNone(FIXTURES.windows.pe_certificate_table(
                     source, uninstaller.stat().st_size))
             final = work / 'setup.exe'
-            subprocess.run(
+            self.run_packaging_command(
                 [makensis, '-V2', f'-DOUTPUT_FILE={final}', *common,
                  f'-DSIGNED_UNINSTALLER={uninstaller}', 'windows/installer.nsi'],
-                cwd=ROOT, env=environment, check=True, capture_output=True,
+                env=environment,
             )
             extracted = work / 'extracted'
             extracted.mkdir()
-            subprocess.run(
+            self.run_packaging_command(
                 [seven_zip, 'e', '-y', f'-o{extracted}', str(final),
                  'citadel.exe', 'Uninstall.exe'],
-                cwd=ROOT, check=True, capture_output=True,
             )
             self.assertEqual((extracted / 'citadel.exe').read_bytes(), signed_cli.read_bytes())
             self.assertEqual((extracted / 'Uninstall.exe').read_bytes(), uninstaller.read_bytes())
