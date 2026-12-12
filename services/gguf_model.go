@@ -143,18 +143,25 @@ func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string
 		return "", fmt.Errorf("%w: %q names a file, so a quantization cannot be added", ErrGGUFInvalidRef, ref)
 	}
 
-	units, unusable, incomplete, err := scanGGUFUnits(root)
-	if err != nil {
-		return "", err
-	}
+	// aceteam-ai/citadel-cli#2238: when the reference names a repo whose files
+	// are known, narrow the walk to the directories holding those files instead
+	// of scanning the whole store -- a large shared hub cache around the repo
+	// must not hit the scan bound before the narrowing runs.
 	var repoSet map[string]bool
+	scanDirs := []string{"."}
 	if repoFiles != nil {
 		if files := repoFiles(name); len(files) > 0 {
 			repoSet = map[string]bool{}
 			for _, f := range files {
 				repoSet[f] = true
 			}
+			scanDirs = ggufScanDirs(files)
 		}
+	}
+
+	units, unusable, incomplete, err := scanGGUFUnits(root, scanDirs)
+	if err != nil {
+		return "", err
 	}
 
 	inScope := func(u ggufUnit) bool {
@@ -331,9 +338,49 @@ func finishGGUF(root *os.Root, u ggufUnit) (string, error) {
 	return u.rel, nil
 }
 
-// scanGGUFUnits walks the store and groups files into loadable units. It
-// returns the names of files it could not use and of incomplete shard sets.
-func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable []string, incomplete []ggufUnit, err error) {
+// ggufScanDirs narrows the store walk to the directories that hold the repo's
+// files (aceteam-ai/citadel-cli#2238): one entry per distinct directory, with
+// any directory nested inside another dropped so no entry is walked twice (a
+// duplicate unit would corrupt the ambiguity count).
+func ggufScanDirs(files []string) []string {
+	set := map[string]bool{}
+	for _, f := range files {
+		d := dirOrEmpty(f)
+		if d == "" {
+			d = "."
+		}
+		set[d] = true
+	}
+	// The whole store is already the widest walk: nested entries cannot narrow
+	// it, and walking it twice would duplicate units (#2238).
+	if set["."] {
+		return []string{"."}
+	}
+	dirs := make([]string, 0, len(set))
+	for d := range set {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	var out []string
+	for _, d := range dirs {
+		nested := false
+		for _, o := range dirs {
+			if o != d && strings.HasPrefix(d, o+"/") {
+				nested = true
+				break
+			}
+		}
+		if !nested {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// scanGGUFUnits walks dirs (store-relative, "." for the whole store) and
+// groups files into loadable units. It returns the names of files it could not
+// use and of incomplete shard sets.
+func scanGGUFUnits(root *os.Root, dirs []string) (units []ggufUnit, unusable []string, incomplete []ggufUnit, err error) {
 	type group struct {
 		dir, prefix string
 		total       int
@@ -341,9 +388,9 @@ func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable []string, incomple
 	}
 	groups := map[string]*group{}
 	seen := 0
-	walkErr := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, werr error) error {
+	walk := func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
-			return nil // unreadable entry: not a candidate
+			return nil // unreadable or absent entry: not a candidate
 		}
 		if p == "." {
 			return nil
@@ -377,14 +424,14 @@ func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable []string, incomple
 			return nil
 		}
 		stem := strings.TrimSuffix(base, path.Ext(base))
-		dir := dirOrEmpty(p)
+		fileDir := dirOrEmpty(p)
 		if m := ggufShardRe.FindStringSubmatch(stem); m != nil {
 			shard, _ := strconv.Atoi(m[2])
 			total, _ := strconv.Atoi(m[3])
-			key := dir + "|" + m[1] + "|" + m[3]
+			key := fileDir + "|" + m[1] + "|" + m[3]
 			g := groups[key]
 			if g == nil {
-				g = &group{dir: dir, prefix: m[1], total: total, shards: map[int]string{}}
+				g = &group{dir: fileDir, prefix: m[1], total: total, shards: map[int]string{}}
 				groups[key] = g
 			}
 			g.shards[shard] = p
@@ -394,11 +441,13 @@ func scanGGUFUnits(root *os.Root) (units []ggufUnit, unusable []string, incomple
 			unusable = append(unusable, p+" (unsupported characters in the name)")
 			return nil
 		}
-		units = append(units, ggufUnit{rel: p, files: []string{p}, dir: dir, stem: stem})
+		units = append(units, ggufUnit{rel: p, files: []string{p}, dir: fileDir, stem: stem})
 		return nil
-	})
-	if walkErr != nil {
-		return nil, nil, nil, walkErr
+	}
+	for _, dir := range dirs {
+		if walkErr := fs.WalkDir(root.FS(), dir, walk); walkErr != nil {
+			return nil, nil, nil, walkErr
+		}
 	}
 	for _, g := range groups {
 		var files []string
