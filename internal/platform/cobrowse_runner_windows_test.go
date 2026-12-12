@@ -382,7 +382,9 @@ func TestWindowsRealBrowserViewport(t *testing.T) {
 	requireBrowserIT(t)
 	srv := fixtureServer(t)
 	m := newCobrowseSessionManager(filepath.Join(t.TempDir(), "cobrowse-sessions"), 2)
-	st, err := m.StartSessionWithViewport(srv.URL, nil, 390, 844)
+	// The default fixture has an unbroken 500-character line that creates a
+	// horizontal scrollbar on Windows and shortens the visual viewport by 15px.
+	st, err := m.StartSessionWithViewport(srv.URL+"/two", nil, 390, 844)
 	if err != nil {
 		t.Fatal(err)
 	}
