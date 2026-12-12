@@ -234,6 +234,9 @@ working copy uses Chromium's mock key (the Linux basic-password-store posture),
 while the at-rest sealed profile is unchanged. The
 decision logic is untagged and tested on Linux (`cobrowse_macos_logic_test.go`);
 the real-browser macOS acceptance is manual until CI has a macOS job.
+`platform.CobrowseHostInfo` owns the per-OS requirement list (`cobrowseRequirementsFor`)
+that the COBROWSE_SESSION status list and `local_cobrowse_status` report as `host`; it is
+static (no discovery, no engine call, no local paths) and names the host runner only.
 
 Browser account sign-in and sync are disabled per launch with
 `--allow-browser-signin=false` and `--disable-sync` in `buildChromeArgs` and
@@ -664,6 +667,20 @@ with the same error. The name reservation there is defense in depth only: the
 separate `bot-profiles/` directory, enforced by `DenyPath`, is the real barrier.
 The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `jobprivacy` redaction. `internal/botprofile` tests pin the construction.
+
+`botprobe.Check` owns the bot_probe signed-in verdict (citadel-cli#1763, epic
+#1757 C5): one navigation to the provider's account page through a `Navigator`
+(C2's session runner wires it) and a tri-state verdict `signed_in` / `signed_out`
+/ `unknown`. `signed_in` needs positive evidence, never just "no redirect":
+Google is signed in only on the `myaccount.google.com` home (`/` or `/u/<n>/`)
+and signed out on `accounts.google.com` or the `/intro` landing; Microsoft is
+signed in only under `outlook.office.com/mail` and signed out on
+`login.microsoftonline.com`, `login.live.com` or `login.microsoft.com`. Any other
+path on an account host is `unknown`. `Classify` fails closed to `unknown`
+(exact hosts only, https, no userinfo or nonstandard port). A `Verdict` carries
+only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
+the observed final URL is consumed for classification and dropped, and the
+navigation error text names no URL.
 
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
@@ -3276,9 +3293,11 @@ A store is refused unless it is an absolute, existing directory that is not a
 symlink, whose symlink-resolved path (the one that reaches the compose volume
 entry, so it is checked again for `:`, control characters and a filesystem root)
 is not world-writable and is owned by the user running Citadel (or allowed by the
-flag), and whose ancestors are not other-writable and non-sticky (or
-group-writable, non-sticky and owned by someone else; group membership is not
-inspected). An owned, writable store is `Owned`; anything else (a
+flag), and whose ancestors are not other-writable and non-sticky. A
+group-writable, non-sticky ancestor the running user owns is accepted only when
+its group is the process's effective group (the private-group norm); one owned by
+someone else -- the shared setgid cache tree the feature targets -- is accepted
+only under `model_store_allow_foreign_owner` (#2238). An owned, writable store is `Owned`; anything else (a
 foreign owner, or a directory its owner cannot write) is mounted read-only and
 never written, indexed, garbage-collected or evicted. Windows has no uid or
 meaningful mode bits (`model_store_stat_windows.go`), so there the flag is
@@ -3293,14 +3312,24 @@ file of the same name never satisfies it) and the repo tree's sizes, which
 describe the default branch, are not applied to it. `ModelStore.SnapshotFiles`
 lists a snapshot's files so GGUF selection (`ggufStoreDir`, `ggufRepoFiles`)
 resolves a repo id in a hub store; `ggufStoreDir` goes through `modelStoreFor`, so
-a refused store errors instead of scanning the default directory.
+a refused store errors instead of scanning the default directory. A repo-id
+lookup narrows the store walk to the directories holding the repo's files, so a
+large shared hub cache around the repo cannot hit the scan bound; when the repo
+has a root-level file the walk is the whole store, once (#2238).
 `jobs.gateModelStore` makes `MODEL_CACHE_PULL` a no-op when every requested file
 is present and verified (a known size from the repo tree when no revision is
 pinned, or a sha256 the payload's `sha256` map pins; a file with neither is
 unverified, which is how a zero-byte bonsai file is caught), refuses when the
-store is read-only, and lets only an owned flat store reach the downloader. The
-pull passes the gated `store.Root` to the disk preflight and the downloader and
-never re-resolves it. `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
+store is read-only, and lets only an owned flat store reach the downloader.
+A payload `revision` or `sha256` pin with an unreachable repo tree is refused
+rather than downloaded from the default branch, and the same pins are refused
+outright when no `model_store` is configured (the default store verifies
+nothing). Under a pinned revision with no sha256, existence in
+`snapshots/<commit>` is the verification -- only as honest as the store's local
+`refs/<name>` file when the revision names a branch, so pin a sha256 when the
+verification must not rest on the ref file (#2238). The pull passes the gated
+`store.Root` to the disk preflight and the downloader and never re-resolves it,
+and `MODEL_CACHE_EVICT` deletes from the gated root the same way (#2238). `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
 resolved root for read-only callers (they fall back to the default on a refusal,
 so nothing that writes may use them); the default dirs remain
 `llamaCppCacheDirFn` and `defaultBonsaiCacheDir`.
@@ -3318,8 +3347,9 @@ file that never references the variables is upgraded in place when it is an
 unedited older template, else the start refuses (`ComposeConsumesModelStore`).
 The fields must be modeled in `cmd.CitadelManifest` AND both `internal/jobs`
 manifest structs; `TestUpdateManifest_PreservesModelStore` pins it. Not done yet:
-download into an owned hub-layout store, hub-aware GGUF selection, and cache
-index, GC or hotswap sizing for a configured store (all treat it as unmanaged).
+download into an owned hub-layout store, downloading a pinned revision (the gate
+refuses it), and cache index, GC or hotswap sizing for a configured store (all
+treat it as unmanaged).
 
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
@@ -3873,6 +3903,15 @@ store-injected `ensureNodeIdentityWithStore` so its smoke test stays hermetic
 with `/etc/citadel/config.yaml`). `LLMInferenceHandler.WithSigner` remains the
 override seam for tests.
 
+`prepareDeviceAuthIdentity` owns the default-off certificate opt-in shared by
+`runDeviceAuthFlow` and `ccStartDeviceAuthIdentityFlowWith`; it opens no identity
+state without that opt-in. `persistLoginIdentityBundle` owns bundle validation.
+`deviceEnrollmentHostname` keeps the operator display name for these enrollment
+and reclaim paths even when a certificate UID is accepted. `Store.InspectCertificate`
+reports local presence/SPKI evidence, not remote verification. See
+[docs/enrollment-certificates.md](docs/enrollment-certificates.md) for fallback,
+current-token admission and the still-open leafless bootstrap requirement.
+
 **Residual, documented (not closed here):** the legacy read-through SOURCE is
 still invoker-scoped (`platform.ConfigDir()`), so a systemd-root `citadel work`
 whose `ConfigDir()` (`/etc/citadel`) holds no key, running with signing enabled
@@ -4322,6 +4361,45 @@ response bodies must never appear in continuation logs. Both local index CLI
 entry points report `PARTIAL` when any file fails. Tests in
 `embedding_handler_test.go`, `embedding_batch_test.go`, and `file_index_test.go`
 pin these boundaries without reaching a live TEI service or index.
+
+`doctext.KindOf` owns which files `FileIndexHandler.Execute` treats as documents
+(PDF and DOCX, by extension) rather than raw text, and `doctext.Extract` owns
+the bounded text-layer read. It never OCRs. PDF is parsed in a child process:
+`doctext.RunChildIfRequested` (first call in `cmd/citadel/main.go`) turns this
+same binary into the child, and `extractPDFInChild` owns the parent side, a
+one-child-at-a-time semaphore held until the child is reaped, the wall-clock
+kill (process group, or a kill-on-close job object on Windows), the stdout cap
+and the minimal child environment. The memory bound belongs to the child:
+`startMemoryGuard` exits it past `ChildMemoryCeiling` on every OS,
+`applyHardMemoryLimit` adds an RLIMIT_DATA backstop (enforced on Linux, best
+effort on macOS) and the Windows job object caps process memory; there is a
+short window on Windows before the child joins the job. A child killed by any of
+these is `ErrExtractorFailed`, one that rejects the file is `ErrMalformed`, one
+past the deadline is `ErrTimeout`; each is `files_failed` and never aborts the
+walk. DOCX stays in-process, bounded by `docxEntryCount` (checked before the
+archive index is built), the inflated-entry cap, the nesting cap and
+`appendCapped`, the single place the output cap is enforced. `max_doc_bytes` is
+clamped to `doctext.MaxFileBytesCeiling`. A document with no text is
+`doctext.ErrNoText`: `Execute` counts it as `files_no_text_layer`, never indexes
+it and drops that path's earlier rows. A corrupt, timed-out or too-large
+replacement of an indexed document keeps the earlier version's rows, as a text
+file does, because prune removes only vanished paths. `hashDocumentIndexFile`
+over the raw file is the skip identity, and `nodeindex.Store`
+`SetDocumentOutcomeContext` remembers an outcome by that hash so an unchanged
+file is not parsed again on later runs (`doctext.ChildStarts` lets tests prove
+it). `doctext.Remember` owns which outcomes qualify: only a child that ran to
+completion and rejected the file, a no-text document, or the child's own
+memory-ceiling exit. A timeout, signal death, unknown exit code, unstartable or
+mis-wired child is transient and never remembered; remembered `failed` rows also
+expire (`failedOutcomeTTL`) and `doctext.Version` is part of the hash. The child
+is `selfExe` (`/proc/self/exe` on Linux, so a binary replaced by an update cannot
+change which build runs), carries a marker env var and its own deadline, and on
+Linux dies with the worker (`Pdeathsig`); a binary started as a child that never
+called `RunChildIfRequested` exits with a message instead of running as one. `UpsertFileExtractedContext` records the method per file
+(`indexed_files.extraction`, added by `ensureExtractionColumn`, which tolerates
+concurrent first opens). Fixtures come from `doctexttest`; the safety bounds are
+pinned by `child_test.go` and `doctext_test.go`, and any test package that
+indexes PDFs needs a `TestMain` calling `RunChildIfRequested`.
 
 ### Job-scoped GPU reserve/evict/restore (citadel #832)
 

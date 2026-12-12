@@ -2868,9 +2868,10 @@ func runWork(cmd *cobra.Command, args []string) {
 			return store.Snapshot(), cacheindex.DefaultCacheRoot()
 		})
 
-		// Peer-service borrowing — serving side (citadel-cli#1289). Opt-in
-		// (CITADEL_BORROW_SERVE, default OFF): when enabled, a same-owner mesh peer
-		// (or the platform infra identity) can borrow a loopback service
+		// Peer-service borrowing, serving side (citadel-cli#1289). Opt-in through
+		// borrow-serve.yaml (the deprecated CITADEL_BORROW_SERVE env var is honoured
+		// for one release when the file does not set it; default OFF): when enabled,
+		// a same-owner mesh peer (or the platform infra identity) can borrow a loopback service
 		// (embedding -> TEI, transcription -> whisper) over this same gateway, with
 		// a signed serving work receipt + work record. Reuses the mesh resolver +
 		// the machine-convergent signer wired above; the platform allowlist is the
@@ -2878,7 +2879,19 @@ func runWork(cmd *cobra.Command, args []string) {
 		// honor. A nil usage store leaves serving signing intact (still fails closed
 		// when unsigned) but writes no local ledger row. When off, SetBorrowServer
 		// is not called, so the /borrow/ routes are never registered.
-		if borrowServeEnabled() {
+		// Batch-class peer compute calls (aceteam#16045 S5) yield to the node's own
+		// dispatched work as well as to interactive gateway calls: while any worker
+		// job is in flight, a batch call is shed with 429 and the caller backs off.
+		gw.SetBatchBusyProbe(func() bool { return workerState.Snapshot().InFlight > 0 })
+
+		borrowOn, borrowSource := borrowServeEnabled(network.GetNodeConfigDir())
+		switch borrowSource {
+		case config.BorrowServeSourceEnv:
+			fmt.Printf("   - Peer-service borrowing: %s is deprecated; set enabled in %s instead (the file wins when set)\n", config.BorrowServeEnvVar, config.BorrowServeFile)
+		case config.BorrowServeSourceInvalid:
+			fmt.Printf("   - Peer-service borrowing: %s is unreadable or malformed; serving stays OFF\n", config.BorrowServeFile)
+		}
+		if borrowOn {
 			var borrowInsertUsage func(usage.UsageRecord) error
 			if usageStore != nil {
 				borrowInsertUsage = func(r usage.UsageRecord) error { return usageStore.Insert(r) }
@@ -3129,6 +3142,8 @@ func runWork(cmd *cobra.Command, args []string) {
 		// the same convergent identity the handler-signed path uses above.
 		WorkReceiptSigner: workReceiptSigner,
 		WorkReceiptNodeID: workReceiptNodeID,
+		// Batched inference limits from citadel.yaml (aceteam-ai/aceteam#16052 C1).
+		InferenceConcurrency: manifestInferenceConcurrency(workManifest),
 	})
 	// Publish the runner so the heartbeat's laneActivityFn (running on the
 	// already-started status-publisher goroutines) can read its lane activity.
