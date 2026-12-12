@@ -1921,10 +1921,13 @@ func (h *ServiceHandler) materializeEmbeddedService(name string) (manifestServic
 // Only the canonical embedded path participates; custom compose paths remain
 // operator-owned. Native and adopted external engines bypass this docker step.
 func (h *ServiceHandler) prepareEmbeddedComposeForStart(svc manifestService) error {
-	if runtime.GOOS != "linux" {
-		return nil
-	}
-	cpuVariant := embeddedservices.HasCPUComposeVariant(svc.Name)
+	return h.prepareEmbeddedComposeForStartOnOS(svc, runtime.GOOS)
+}
+
+// prepareEmbeddedComposeForStartOnOS keeps the build context step independent
+// of the host OS. The OS argument lets tests cover Windows starts on Linux CI.
+func (h *ServiceHandler) prepareEmbeddedComposeForStartOnOS(svc manifestService, goos string) error {
+	cpuVariant := goos == "linux" && embeddedservices.HasCPUComposeVariant(svc.Name)
 	path, err := h.resolveComposePath(svc)
 	if err != nil {
 		if cpuVariant {
