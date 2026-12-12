@@ -9,7 +9,7 @@ SetDateSave off
 
 !ifdef EXPORT_UNINSTALLER
   ; The signing stage copies this generated uninstaller out for signing.
-  !uninstfinalize 'python3 -I -B scripts/export-nsis-uninstaller.py "%1"' = 0
+  !uninstfinalize 'python3 -I -B ../scripts/export-nsis-uninstaller.py "%1"' = 0
 !endif
 
 Section "Install"
