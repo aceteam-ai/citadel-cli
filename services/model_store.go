@@ -21,8 +21,9 @@
 //     otherwise create a missing bind source as root) that is not itself a
 //     symlink, not world-writable and, unless the manifest allows it, owned by
 //     the user running Citadel;
-//   - Citadel writes into it only when it owns it; every other store is mounted
-//     read-only and never written, indexed, garbage-collected or evicted;
+//   - Citadel writes into it only when it owns it and every parent directory is
+//     trusted without model_store_allow_foreign_owner; every other store is
+//     mounted read-only and never written, indexed, garbage-collected or evicted;
 //   - it may be a flat directory of GGUF files or a Hugging Face hub layout
 //     (models--org--repo/snapshots/<rev>/...); LocateFile resolves the pinned
 //     revision's files in place, without copying.
@@ -159,18 +160,22 @@ func refuseStore(engine, format string, args ...any) error {
 }
 
 // storeDirStat is what the owner and mode checks read. Seams (statStoreDir,
-// processUID) let tests simulate a foreign owner without chown.
+// processUID, processGID) let tests simulate a foreign owner or group
+// without chown.
 type storeDirStat struct {
 	Perm       fs.FileMode
 	Sticky     bool
 	PermsKnown bool
 	UID        int
 	OwnerKnown bool
+	GID        int
+	GroupKnown bool
 }
 
 var (
 	statStoreDir = defaultStatStoreDir
 	processUID   = os.Geteuid
+	processGID   = os.Getegid
 )
 
 // ValidateModelStoreConfig refuses configuration that no engine would read:
@@ -253,13 +258,16 @@ func ResolveModelStore(engine string, cfg ModelStoreConfig, defaultRoot string) 
 	if st.PermsKnown && st.Perm&0o002 != 0 {
 		return ModelStore{}, refuseStore(engine, "%s is world-writable (mode %04o); anyone on this host could replace the weights it serves", real, st.Perm)
 	}
-	if err := checkStoreAncestors(engine, real); err != nil {
+	ancestorNeedsFlag, err := checkStoreAncestors(engine, real, cfg.allows(engine))
+	if err != nil {
 		return ModelStore{}, err
 	}
 
 	store := ModelStore{Engine: engine, Root: real, Custom: true}
 	mine := st.OwnerKnown && st.UID == processUID()
 	switch {
+	case ancestorNeedsFlag:
+		store.ReadOnlyReason = "a parent directory is group-writable and was accepted only by model_store_allow_foreign_owner (read-only, so a member of that group cannot redirect a write)"
 	case mine && st.PermsKnown && st.Perm&0o200 != 0:
 		store.Owned = true
 	case mine:
@@ -322,24 +330,46 @@ func checkStoreRootChars(engine, p string) error {
 // checkStoreAncestors refuses a store whose parent directories could be
 // swapped by another user between this check and the bind: an ancestor that is
 // other-writable without the sticky bit, or group-writable without the sticky
-// bit and owned by someone other than the running user. A group-writable
-// ancestor the running user owns is accepted (the common private-group setup
-// creates every directory that way); group membership is not inspected. Where
-// permission bits are unknown (Windows) nothing is checked.
-func checkStoreAncestors(engine, real string) error {
+// bit whose ownership the operator has not accepted (aceteam-ai/citadel-cli
+// #2238):
+//
+//   - an ancestor the running user owns is accepted when it is group-writable
+//     only if its group is the process's effective group -- the private-group
+//     norm creates every directory that way, but another group would let
+//     other users write it;
+//   - an ancestor owned by someone else is accepted only under
+//     model_store_allow_foreign_owner: a shared setgid cache tree owned by
+//     another user (group-writable, not sticky) is exactly the shared-cache
+//     shape the feature targets, and the flag is the operator's explicit
+//     opt-in to that path's trust. An ancestor accepted only because of the
+//     flag is reported through flagOnly so the caller can keep the store
+//     read-only: the flag has always meant read access, and a group member
+//     could still rename the path entry under such an ancestor.
+//
+// Where permission bits are unknown (Windows) nothing is checked.
+func checkStoreAncestors(engine, real string, allowForeign bool) (flagOnly bool, err error) {
 	for dir := filepath.Dir(real); ; dir = filepath.Dir(dir) {
 		st, err := statStoreDir(dir)
 		if err != nil {
-			return refuseStore(engine, "cannot inspect parent directory %s: %v", dir, err)
+			return flagOnly, refuseStore(engine, "cannot inspect parent directory %s: %v", dir, err)
 		}
 		if st.PermsKnown && !st.Sticky {
 			mine := st.OwnerKnown && st.UID == processUID()
-			if st.Perm&0o002 != 0 || (st.Perm&0o020 != 0 && !mine) {
-				return refuseStore(engine, "parent directory %s is writable by others (mode %04o) and not sticky; another user could replace the store", dir, st.Perm)
+			switch {
+			case st.Perm&0o002 != 0:
+				return flagOnly, refuseStore(engine, "parent directory %s is writable by others (mode %04o) and not sticky; another user could replace the store", dir, st.Perm)
+			case st.Perm&0o020 != 0:
+				privateGroup := mine && st.GroupKnown && st.GID == processGID()
+				if !allowForeign && !privateGroup {
+					return flagOnly, refuseStore(engine, "parent directory %s is group-writable (mode %04o) and not sticky; another user could replace the store (its group is not the process's effective group, or it is owned by another user without model_store_allow_foreign_owner)", dir, st.Perm)
+				}
+				if !privateGroup {
+					flagOnly = true
+				}
 			}
 		}
 		if filepath.Dir(dir) == dir {
-			return nil
+			return flagOnly, nil
 		}
 	}
 }
