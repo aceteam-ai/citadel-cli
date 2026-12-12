@@ -23,6 +23,10 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 	if kind == JobTypeSessionTranscriptRead {
 		return s.client.AckSessionTranscriptReadJob(ctx, queue, messageID)
 	}
+	// The request entry holds the search query and the node passcode.
+	if kind == JobTypeSessionSearch {
+		return s.client.AckSessionSearchJob(ctx, queue, messageID)
+	}
 	// File content and typed text are disposable after terminal ack. Retries
 	// remain pending in the stream until the job reaches a terminal outcome.
 	if kind == JobTypeCobrowseSession {
