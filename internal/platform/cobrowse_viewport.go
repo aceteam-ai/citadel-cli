@@ -64,6 +64,39 @@ func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height in
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	if err := s.fence(b.op, p); err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	s.mu.Lock()
+	existingConn := s.viewportConn
+	samePage := existingConn != nil && (p.ws == "" || existingConn.target.WebSocketDebuggerURL == p.ws)
+	s.mu.Unlock()
+	if samePage && !existingConn.failed {
+		if _, err := existingConn.Call("Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err == nil {
+			if err := s.fence(b.op, p); err != nil {
+				return CobrowseSessionStatus{}, err
+			}
+			s.mu.Lock()
+			s.viewportWidth, s.viewportHeight = width, height
+			s.mu.Unlock()
+			s.persistRecord()
+			s.markAction()
+			return s.statusCtx(b.op), nil
+		}
+	}
+	if samePage {
+		s.mu.Lock()
+		oldCancel := s.viewportCancel
+		s.viewportConn, s.viewportCancel = nil, nil
+		s.viewportConfigured = false
+		s.viewportWidth, s.viewportHeight = 0, 0
+		s.mu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		existingConn.Close()
+		s.persistRecord()
+	}
 	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
 	conn, err := openCDPConnWithLifetime(b.act, lifetimeCtx, p)
 	if err != nil {
@@ -77,12 +110,7 @@ func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height in
 			conn.Close()
 		}
 	}()
-	if err := s.fence(b.op, p); err != nil {
-		return CobrowseSessionStatus{}, err
-	}
-	if _, err := conn.Call("Emulation.setDeviceMetricsOverride", map[string]any{
-		"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false,
-	}); err != nil {
+	if _, err := conn.Call("Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
 	if err := s.fence(b.op, p); err != nil {
@@ -104,6 +132,10 @@ func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height in
 	s.persistRecord()
 	s.markAction()
 	return s.statusCtx(b.op), nil
+}
+
+func viewportOverride(width, height int) map[string]any {
+	return map[string]any{"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false}
 }
 
 // restoreViewport reattaches the CDP override after worker adoption. It
@@ -137,9 +169,7 @@ func (s *cobrowseSession) restoreViewport(width, height int) error {
 		lifetimeCancel()
 		return err
 	}
-	if _, err := conn.Call("Emulation.setDeviceMetricsOverride", map[string]any{
-		"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false,
-	}); err != nil {
+	if _, err := conn.Call("Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err != nil {
 		lifetimeCancel()
 		conn.Close()
 		return err
