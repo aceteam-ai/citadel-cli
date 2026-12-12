@@ -596,7 +596,8 @@ func TestResolveModelStoreRefusesWritableAncestors(t *testing.T) {
 	if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(mine, "store")), "unused"); err != nil {
 		t.Fatalf("own group-writable ancestor refused: %v", err)
 	}
-	// ...but not one owned by someone else.
+	// ...and one owned by someone else is refused, unless the operator opted in
+	// with model_store_allow_foreign_owner (the shared setgid cache tree, #2238).
 	orig := statStoreDir
 	t.Cleanup(func() { statStoreDir = orig })
 	statStoreDir = func(p string) (storeDirStat, error) {
@@ -606,9 +607,81 @@ func TestResolveModelStoreRefusesWritableAncestors(t *testing.T) {
 		}
 		return st, err
 	}
-	if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(mine, "store"), "llamacpp"), "unused"); err == nil || !strings.Contains(err.Error(), "parent directory") {
-		t.Fatalf("foreign group-writable ancestor: err = %v", err)
+	if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(mine, "store")), "unused"); err == nil || !strings.Contains(err.Error(), "parent directory") {
+		t.Fatalf("foreign group-writable ancestor without the flag: err = %v", err)
 	}
+	// With the flag the store resolves, but only read-only: the root itself is
+	// the running user's own, yet the flag is the only reason its group-writable
+	// ancestor was accepted, and a member of that group could swap the path.
+	s, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", filepath.Join(mine, "store"), "llamacpp"), "unused")
+	if err != nil {
+		t.Fatalf("foreign group-writable ancestor with the flag: %v", err)
+	}
+	if s.Owned || !s.ReadOnly() || !strings.Contains(s.ReadOnlyReason, "model_store_allow_foreign_owner") {
+		t.Fatalf("store = %+v, want a read-only store with a reason naming the flag", s)
+	}
+}
+
+// fakeProcessGID points the process effective-group seam at a fixed GID (#2238).
+func fakeProcessGID(t *testing.T, gid int) {
+	t.Helper()
+	orig := processGID
+	t.Cleanup(func() { processGID = orig })
+	processGID = func() int { return gid }
+}
+
+// TestResolveModelStoreAncestorGroupCheck (#2238): a group-writable, non-sticky
+// ancestor owned by the running user is accepted only when its group is the
+// process's effective group; one owned by someone else -- the shared setgid
+// cache tree the feature targets -- only under model_store_allow_foreign_owner.
+func TestResolveModelStoreAncestorGroupCheck(t *testing.T) {
+	dir := newStoreDir(t)
+	groupStat := storeDirStat{Perm: 0o775, PermsKnown: true, OwnerKnown: true, GID: 42, GroupKnown: true}
+
+	t.Run("own group-writable ancestor whose group is the process group is accepted", func(t *testing.T) {
+		st := groupStat
+		st.UID = processUID()
+		fakeStoreStat(t, st)
+		fakeProcessGID(t, 42)
+		if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir), "unused"); err != nil {
+			t.Fatalf("err = %v, want acceptance", err)
+		}
+	})
+
+	t.Run("own group-writable ancestor whose group is not the process group is refused unless the flag allows it", func(t *testing.T) {
+		st := groupStat
+		st.UID = processUID()
+		fakeStoreStat(t, st)
+		fakeProcessGID(t, 7)
+		if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir), "unused"); err == nil || !strings.Contains(err.Error(), "parent directory") {
+			t.Fatalf("err = %v, want a refusal naming the parent directory", err)
+		}
+		// The flag accepts the ancestor but must not make the store writable.
+		s, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir, "llamacpp"), "unused")
+		if err != nil {
+			t.Fatalf("with the flag: %v", err)
+		}
+		if s.Owned || !s.ReadOnly() || !strings.Contains(s.ReadOnlyReason, "model_store_allow_foreign_owner") {
+			t.Fatalf("store = %+v, want a read-only store with a reason naming the flag", s)
+		}
+	})
+
+	t.Run("foreign group-writable ancestor needs the allow flag", func(t *testing.T) {
+		st := groupStat
+		st.UID = processUID() + 1
+		fakeStoreStat(t, st)
+		fakeProcessGID(t, 42)
+		if _, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir), "unused"); err == nil || !strings.Contains(err.Error(), "parent directory") {
+			t.Fatalf("err = %v, want a refusal without the flag", err)
+		}
+		s, err := ResolveModelStore("llamacpp", cfgFor("llamacpp", dir, "llamacpp"), "unused")
+		if err != nil {
+			t.Fatalf("with the flag: %v", err)
+		}
+		if !s.ReadOnly() || s.ReadOnlyReason == "" {
+			t.Fatalf("store = %+v, want a read-only store with a reason", s)
+		}
+	})
 }
 
 func TestLocateFilePinnedRevisionIgnoresFlatFiles(t *testing.T) {
