@@ -68,7 +68,7 @@ jobs:
       - name: NSIS signed-input packaging smoke
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq nsis=3.09-4ubuntu1 nsis-common=3.09-4ubuntu1 7zip
+          sudo apt-get install -y -qq nsis 7zip
           command -v makensis
           command -v 7z
           python3 -I -B -m unittest discover -s scripts -p 'test_windows_nsis_packaging.py'
