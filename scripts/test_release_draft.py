@@ -90,6 +90,13 @@ def stage_w(fake):
                 files[member] = windows_row(hashlib.sha256(unsigned[member]).hexdigest(), blob)
         else:
             files[name] = windows_row(old[name], data)
+            arch = 'amd64' if '_windows_amd64_' in name else 'arm64'
+            zip_name = f'citadel_{TAG}_windows_{arch}.zip'
+            files['citadel.exe'] = rows[zip_name]['files']['citadel.exe']
+            unsigned_uninstaller = windows_fixtures.pe(b'uninstaller')
+            signed_uninstaller = windows_fixtures.pe(b'uninstaller', signed=True)
+            files['Uninstall.exe'] = windows_row(
+                hashlib.sha256(unsigned_uninstaller).hexdigest(), signed_uninstaller)
         rows[name] = dict(old_sha256=old[name], new_sha256=hashlib.sha256(data).hexdigest(), files=files)
     record = dict(version=release.WINDOWS_RECEIPT_VERSION, tag=TAG, commit=SHA, release_id=8,
                   original_digests=old, windows=rows)
@@ -198,6 +205,7 @@ class Fake(release.Runner):
         # Tag state: absent until the admin publish creates it.
         self.tag_sha = None
         self.created_tag_sha = SHA
+        self.packaging_source_matches = True
 
     def sync_assets(self):
         for name in self.bytes:
@@ -246,6 +254,10 @@ class Fake(release.Runner):
 
     def git(self, *args):
         self.calls.append(('git', args))
+        if args[0] == 'diff':
+            if not self.packaging_source_matches:
+                raise release.Refused('release command failed: git diff (exit 1)')
+            return ''
         if args[0] == 'status':
             return '?? stray.go' if self.dirty else ''
         if args[:2] == ('rev-parse', 'origin/main'):

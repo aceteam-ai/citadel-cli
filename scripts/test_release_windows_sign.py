@@ -299,7 +299,8 @@ class JarAndToolTests(unittest.TestCase):
                 windows.read_pinned_jar({windows.JAR_ENV: link})
 
     def test_tools_fail_closed_with_a_hint(self):
-        found = {'java': '/usr/bin/java', 'osslsigncode': '/usr/bin/osslsigncode', 'openssl': '/usr/bin/openssl'}
+        found = {'java': '/usr/bin/java', 'osslsigncode': '/usr/bin/osslsigncode',
+                 'openssl': '/usr/bin/openssl', 'makensis': '/usr/bin/makensis', '7z': '/usr/bin/7z'}
         self.assertEqual(windows.resolve_tools(lambda name: found[name]), found)
         for missing in found:
             with self.subTest(missing=missing), self.assertRaisesRegex(windows.Refused, f'{missing} was not found'):
