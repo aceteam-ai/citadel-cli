@@ -316,14 +316,14 @@ and system user configuration (requires sudo).`,
 
 			// Reclaim stale node with the same hostname before registering.
 			// This prevents duplicate nodes in the dashboard after live ISO reboots.
-			reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
+			reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, deviceEnrollmentHostname(deviceAuthResult, nodeName))
 
 			fmt.Printf("Connecting as '%s'...\n", nodeName)
-			if err := connectToNetwork(nodeName, deviceAuthResult.Token.Authkey); err != nil {
+			if err := connectToNetworkAs(nodeName, deviceEnrollmentHostname(deviceAuthResult, nodeName), deviceAuthResult.Token.Authkey); err != nil {
 				fmt.Fprintf(os.Stderr, "❌ Failed to connect to network: %v\n", err)
 				os.Exit(1)
 			}
-			if err := linkDeviceEnrollment(deviceAuthResult); err != nil {
+			if err := completeDeviceEnrollment(deviceAuthResult); err != nil {
 				_ = network.Disconnect()
 				fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
 				os.Exit(1)
@@ -413,7 +413,7 @@ and system user configuration (requires sudo).`,
 					// (e.g. --relogin reconnected from preserved state). Register
 					// with the grant's key, keeping the machine key, and link that
 					// registration; a saved bearer is not a completed link.
-					if err := registerAndLinkGrantWith(deviceAuthResult, nodeName, grantEnrollmentPrecheck, enrollmentNodeID, network.Disconnect, connectToNetworkForceLogin, linkDeviceEnrollment); err != nil {
+					if err := registerAndLinkGrantWith(deviceAuthResult, nodeName, grantEnrollmentPrecheck, enrollmentNodeID, network.Disconnect, connectToNetworkForceLogin, completeDeviceEnrollment); err != nil {
 						fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
 						os.Exit(1)
 					}
@@ -460,11 +460,15 @@ and system user configuration (requires sudo).`,
 			if authkeyToUse != "" {
 				// Reclaim stale node before registering (if we have a device API token)
 				if deviceAuthResult != nil {
-					reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
+					reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, deviceEnrollmentHostname(deviceAuthResult, nodeName))
 				}
 
 				fmt.Printf("Connecting to AceTeam Network as '%s'...\n", nodeName)
-				if err := connectToNetwork(nodeName, authkeyToUse); err != nil {
+				servingName := nodeName
+				if choice == nexus.NetChoiceDevice {
+					servingName = deviceEnrollmentHostname(deviceAuthResult, nodeName)
+				}
+				if err := connectToNetworkAs(nodeName, servingName, authkeyToUse); err != nil {
 					fmt.Fprintf(os.Stderr, "❌ Failed to connect to network: %v\n", err)
 					os.Exit(1)
 				}
@@ -661,21 +665,16 @@ and system user configuration (requires sudo).`,
 
 		// Join the network if we have an authkey and haven't connected early
 		if !earlyNetworkConnected {
-			var authKey string
 			if choice == nexus.NetChoiceDevice {
-				authKey = deviceAuthResult.Token.Authkey
-			} else if key != "" {
-				authKey = key
-			}
-
-			if authKey != "" {
-				// Reclaim stale node before registering (if we have a device API token)
-				if deviceAuthResult != nil {
-					reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
-				}
-
+				reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, deviceEnrollmentHostname(deviceAuthResult, nodeName))
 				fmt.Println("--- 🌐 Joining network ---")
-				loginArgs := []string{"login", "--authkey", authKey, "--node-name", nodeName}
+				if err := connectDeviceEnrollmentAsWith(deviceAuthResult, nodeName, connectToNetworkAs, completeDeviceEnrollment, network.Disconnect); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
+					os.Exit(1)
+				}
+			} else if key != "" {
+				fmt.Println("--- 🌐 Joining network ---")
+				loginArgs := []string{"login", "--authkey", key, "--node-name", nodeName}
 				loginCmdString := fmt.Sprintf("%s %s", executablePath, strings.Join(loginArgs, " "))
 				loginCmd := exec.Command("sudo", "sh", "-c", loginCmdString)
 				loginCmd.Stdout = os.Stdout
@@ -1966,7 +1965,16 @@ func connectToNetworkForceLogin(nodeName, authKey string) error {
 }
 
 func connectToNetworkOpts(nodeName, authKey string, forceLogin bool) error {
-	ip, err := registerOnNetwork(nodeName, authKey, forceLogin)
+	return connectToNetworkAsOpts(nodeName, nodeName, authKey, forceLogin)
+}
+
+// Keep the operator's display/OS hostname separate from the verified mesh name.
+func connectToNetworkAs(nodeName, servingName, authKey string) error {
+	return connectToNetworkAsOpts(nodeName, servingName, authKey, false)
+}
+
+func connectToNetworkAsOpts(nodeName, servingName, authKey string, forceLogin bool) error {
+	ip, err := registerOnNetworkAsWith(nodeName, servingName, authKey, forceLogin, nexusURL, authServiceURL)
 	if err != nil {
 		return err
 	}
@@ -1988,6 +1996,12 @@ func registerOnNetwork(nodeName, authKey string, forceLogin bool) (string, error
 // persisted. It returns the network IP it was assigned, and prints nothing.
 // Every failure after the connection was established disconnects.
 func registerOnNetworkWith(nodeName, authKey string, forceLogin bool, controlURL, authURL string) (string, error) {
+	return registerOnNetworkAsWith(nodeName, nodeName, authKey, forceLogin, controlURL, authURL)
+}
+
+// registerOnNetworkAsWith is registerOnNetworkWith with the mesh serving name
+// kept separate from the operator's display/OS hostname.
+func registerOnNetworkAsWith(nodeName, servingName, authKey string, forceLogin bool, controlURL, authURL string) (string, error) {
 	// Record the pre-registration OS hostname (once) so it can be restored
 	// later via 'citadel rename'. saveOriginalHostnameToConfig is a no-op if an
 	// original hostname has already been recorded.
@@ -2006,7 +2020,7 @@ func registerOnNetworkWith(nodeName, authKey string, forceLogin bool, controlURL
 			Debug("system hostname set to %s", nodeName)
 		}
 	} else {
-		Debug("preserving existing OS hostname %q (registering as %q on network)", current, nodeName)
+		Debug("preserving existing OS hostname %q (registering as %q on network)", current, servingName)
 	}
 
 	// Persist the hostname to config so re-runs are stable
@@ -2018,7 +2032,7 @@ func registerOnNetworkWith(nodeName, authKey string, forceLogin bool, controlURL
 	defer cancel()
 
 	config := network.ServerConfig{
-		Hostname:   nodeName,
+		Hostname:   servingName,
 		ControlURL: controlURL,
 		AuthKey:    authKey,
 		ForceLogin: forceLogin,
