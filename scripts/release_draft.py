@@ -6,6 +6,8 @@ the remote state before rerunning. Signing keys are never accepted by CI mode.
 """
 
 import argparse
+import contextlib
+import ctypes
 import hashlib
 import importlib.util
 import io
@@ -13,6 +15,8 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -30,7 +34,9 @@ SIGNED_STATUS = (
     'macOS binaries are signed and notarized.'
 )
 APPLE_RECEIPT = 'macos-stage-a.json'
+APPLE_ATTESTATION = 'macos-stage-a.json.sig'
 APPLE_RECEIPT_VERSION = 2
+PREFLIGHT_BINARY = pathlib.Path('/usr/bin/true')
 WINDOWS_RECEIPT = 'windows-stage.json'
 WINDOWS_RECEIPT_VERSION = 1
 RECEIPTS = (APPLE_RECEIPT, WINDOWS_RECEIPT)
@@ -578,16 +584,20 @@ def asset_snapshot(release, tag):
     names = release_asset_names(tag) + ['checksums.txt']
     assets = release['assets']
     require(
-        len(assets) <= len(names) + 3 and len({a['name'] for a in assets}) == len(assets),
+        len(assets) <= len(names) + 4 and len({a['name'] for a in assets}) == len(assets),
         'unexpected or duplicate release assets',
     )
     present = set(a['name'] for a in assets)
     require(
-        set(names) <= present and present - set(names) <= {*RECEIPTS, 'checksums.txt.sig'},
+        set(names) <= present
+        and present - set(names) <= {*RECEIPTS, APPLE_ATTESTATION, 'checksums.txt.sig'}
+        and (APPLE_RECEIPT in present) == (APPLE_ATTESTATION in present),
         'unexpected release assets',
     )
     for asset in assets:
-        bound = 65536 if asset['name'].startswith('checksums.txt') or asset['name'] in RECEIPTS else MAX_ARCHIVE
+        bound = (4096 if asset['name'] == APPLE_ATTESTATION else
+                 65536 if asset['name'].startswith('checksums.txt')
+                 or asset['name'] in RECEIPTS else MAX_ARCHIVE)
         require(
             asset.get('state') == 'uploaded'
             and type(asset.get('size')) is int
@@ -619,7 +629,7 @@ def replace_notarized_assets(runner, release, initial, directory, tag, *, manife
     elif platform == 'windows':
         names, added = windows_asset_names(tag), [WINDOWS_RECEIPT]
     else:
-        names, added = darwin_asset_names(tag), [APPLE_RECEIPT]
+        names, added = darwin_asset_names(tag), [APPLE_RECEIPT, APPLE_ATTESTATION]
     current = runner.api(f'releases/{release["id"]}')
     require(
         current['id'] == release['id']
@@ -934,9 +944,17 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         else:
             if APPLE_RECEIPT in initial:
                 expected = os.environ.get('CITADEL_APPLE_STAGE_A_SHA256', '')
-                require(re.fullmatch('[0-9a-f]{64}', expected) is not None
-                        and digest(directory / APPLE_RECEIPT) == expected,
-                        'stage A receipt requires the digest from the Apple-stage operator')
+                actual = digest(directory / APPLE_RECEIPT)
+                require(not expected or (re.fullmatch('[0-9a-f]{64}', expected) is not None
+                                        and actual == expected),
+                        'explicit stage A receipt digest disagrees with attestation')
+                runner.run(
+                    ['go', 'run', './scripts/releasesign', 'verify-attest',
+                     '--tag', tag, '--release-id', str(release['id']),
+                     '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
+                     '--sig', str(directory / APPLE_ATTESTATION)],
+                    timeout=120,
+                )
                 apple_receipt_from(directory, tag, source, release['id'], receipt,
                                    receipt_claims(directory, 'windows'))
             else:
@@ -1013,6 +1031,13 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             (directory / APPLE_RECEIPT).write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
             apple_receipt_from(directory, tag, source, release['id'], receipt,
                                receipt_claims(directory, 'windows'))
+            runner.run(
+                ['go', 'run', './scripts/releasesign', 'attest',
+                 '--tag', tag, '--release-id', str(release['id']),
+                 '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
+                 '--out', str(directory / APPLE_ATTESTATION)],
+                timeout=120,
+            )
             replace_notarized_assets(runner, release, initial, directory, tag)
             print('Apple-only stage complete. Draft retained for manifest signing on the release machine.')
             print('STAGE_A_SHA256=' + digest(directory / APPLE_RECEIPT))
@@ -1133,6 +1158,121 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
     print('Signed release published; Homebrew tap updated')
 
 
+def keychain_unlocked(path):
+    """Read the file keychain's current unlock bit; do not prompt or unlock."""
+    security = ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security')
+    core = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    security.SecKeychainOpen.argtypes = (ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p))
+    security.SecKeychainOpen.restype = ctypes.c_int32
+    security.SecKeychainGetStatus.argtypes = (ctypes.c_void_p,
+                                              ctypes.POINTER(ctypes.c_uint32))
+    security.SecKeychainGetStatus.restype = ctypes.c_int32
+    core.CFRelease.argtypes = (ctypes.c_void_p,)
+    core.CFRelease.restype = None
+    reference = ctypes.c_void_p()
+    if security.SecKeychainOpen(os.fsencode(path), ctypes.byref(reference)) != 0:
+        return False
+    try:
+        status = ctypes.c_uint32()
+        return (security.SecKeychainGetStatus(reference, ctypes.byref(status)) == 0
+                and bool(status.value & 1))  # kSecUnlockStateStatus
+    finally:
+        core.CFRelease(reference)
+
+
+@contextlib.contextmanager
+def stage_a_lock(path=None):
+    """Exclude concurrent manual and agent Apple stages for this user."""
+    import fcntl
+    path = pathlib.Path(path or stage_a_lock_path())
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError:
+        raise Refused('Apple stage A lock is unavailable') from None
+    try:
+        info = os.fstat(descriptor)
+        require(info.st_uid == os.getuid() and stat.S_ISREG(info.st_mode)
+                and not info.st_mode & 0o077, 'Apple stage A lock is unavailable')
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused('Apple stage A is already running') from None
+        except OSError:
+            raise Refused('Apple stage A lock is unavailable') from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def stage_a_lock_path():
+    return pathlib.Path('/tmp') / f'citadel-stage-a-{os.getuid()}.lock'
+
+
+def apple_preflight(runner, *, notary_profile='citadel-notary'):
+    """Check local stage A prerequisites without reading or changing a draft."""
+    require(sys.platform == 'darwin', 'Apple preflight requires macOS')
+    require(os.environ.get('GITHUB_ACTIONS') != 'true',
+            'Apple preflight is forbidden in CI')
+    notary.valid_profile(notary_profile)
+
+    def checked(action, reason):
+        try:
+            return action()
+        except (Refused, notary.Refused, OSError, ValueError, TypeError, AttributeError):
+            raise Refused(reason) from None
+
+    keychain = checked(lambda: notary.selected_keychain(runner),
+                       'selected keychain is unavailable or has the wrong owner')
+    require(checked(lambda: keychain_unlocked(keychain),
+                    'selected keychain is locked or unavailable'),
+            'selected keychain is locked or unavailable')
+    _, identity = checked(lambda: notary.login_identity(runner, keychain),
+                          'expected one Developer ID Application identity in selected keychain')
+
+    with tempfile.TemporaryDirectory(prefix='citadel-apple-preflight-') as temporary:
+        binary = pathlib.Path(temporary) / 'probe'
+        checked(lambda: shutil.copyfile(PREFLIGHT_BINARY, binary),
+                'system signing probe is unavailable')
+        binary.chmod(0o700)
+        checked(lambda: runner.run(
+            ['codesign', '--force', '--sign', identity, '--keychain', keychain,
+             '--options', 'runtime', '--timestamp=none', str(binary)], timeout=60),
+            'Developer ID signing probe failed')
+        checked(lambda: runner.run(
+            ['codesign', '--verify', '--strict', '--verbose=2', str(binary)], timeout=30),
+            'Developer ID signing verification failed')
+
+    checked(lambda: runner.run(
+        ['xcrun', 'notarytool', 'history', '--keychain-profile', notary_profile,
+         '--keychain', keychain],
+        timeout=60), 'notary profile query failed')
+    releases = checked(lambda: runner.api('releases?per_page=1'),
+                       'GitHub release read failed')
+    require(isinstance(releases, list), 'GitHub release read failed')
+
+    def go_requirement():
+        directives = (runner.root / 'go.mod').read_text()
+        required = []
+        for name in ('go', 'toolchain'):
+            match = re.search(rf'^{name}\s+(?:go)?(\d+)\.(\d+)(?:\.(\d+))?\s*$',
+                              directives, re.MULTILINE)
+            if name == 'go':
+                require(match is not None, 'Go toolchain does not satisfy go.mod')
+            if match:
+                required.append(tuple(int(part or 0) for part in match.groups()))
+        output = runner.run(['go', 'version'],
+                            env={**os.environ, 'GOTOOLCHAIN': 'local'}, timeout=15)
+        installed = re.fullmatch(r'go version go(\d+)\.(\d+)(?:\.(\d+))?\s+\S+\s*',
+                                 output)
+        require(installed is not None, 'Go toolchain does not satisfy go.mod')
+        actual = tuple(int(part or 0) for part in installed.groups())
+        require(actual >= max(required), 'Go toolchain does not satisfy go.mod')
+
+    checked(go_requirement, 'Go toolchain does not satisfy go.mod')
+    print('Apple stage A preflight passed; no draft was changed.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -1145,6 +1285,8 @@ def main():
     apple = commands.add_parser('apple')
     apple.add_argument('tag')
     apple.add_argument('--notary-profile', default='citadel-notary')
+    preflight = commands.add_parser('preflight')
+    preflight.add_argument('--notary-profile', default='citadel-notary')
     windows_stage = commands.add_parser('windows')
     windows_stage.add_argument('tag')
     windows_stage.add_argument('--endpoint', required=True)
@@ -1157,6 +1299,13 @@ def main():
     try:
         if args.command == 'ci':
             ci_draft(runner, args.commit, args.ci_run, args.run)
+        elif args.command == 'preflight':
+            apple_preflight(runner, notary_profile=args.notary_profile)
+        elif args.command == 'apple':
+            require(sys.platform == 'darwin', 'Apple-only stage requires macOS')
+            with stage_a_lock():
+                sign_draft(runner, args.tag, notarize=True,
+                           notary_profile=args.notary_profile)
         elif args.command == 'windows':
             archive_names(args.tag)
             require(os.environ.get('GITHUB_ACTIONS') != 'true', 'signing is forbidden in CI')
