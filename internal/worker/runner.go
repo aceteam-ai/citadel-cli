@@ -62,9 +62,14 @@ type Runner struct {
 	// on a node with no discrete GPU (GPUTracker nil or Total()<1), where
 	// GPU-bound jobs keep the pre-#908 inline/sequential fallback. See the lane
 	// routing in Run.
-	unboundedLane      *lane
-	inferenceLane      *lane
-	heavyLane          *lane
+	unboundedLane *lane
+	inferenceLane *lane
+	heavyLane     *lane
+	// batchedLanes holds the (engine, model) lanes that let a batching engine
+	// serve several llm_inference jobs at once (aceteam-ai/aceteam#16052 C1,
+	// inference_batch.go). Always non-nil; an engine whose resolved limit is 1
+	// never routes there.
+	batchedLanes       *batchedLaneSet
 	inferenceQueueWait time.Duration
 	huddleCancelPoll   time.Duration
 	// coopCancelPoll is the mid-job cooperative-cancel poll interval for
@@ -144,6 +149,9 @@ type RunnerConfig struct {
 	WorkReceiptNodeID string
 	// ClockState is a cheap cached observation, not a probe or execution gate.
 	ClockState clockstate.Provider
+	// InferenceConcurrency sets per-engine and per-model concurrent job limits
+	// for batching engines (inference_batch.go). nil uses the defaults.
+	InferenceConcurrency *InferenceConcurrency
 }
 
 // NewRunner creates a new job runner.
@@ -161,6 +169,7 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 		gpuTracker:         config.GPUTracker,
 		state:              config.State,
 		inferenceQueueWait: resolveInferenceQueueWait(),
+		batchedLanes:       newBatchedLaneSet(config.InferenceConcurrency),
 		workReceiptSigner:  config.WorkReceiptSigner,
 		workReceiptNodeID:  config.WorkReceiptNodeID,
 	}
@@ -191,6 +200,12 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 	if config.GPUTracker != nil && config.GPUTracker.Total() >= 1 {
 		total := config.GPUTracker.Total()
 		r.inferenceLane = newLane("inference", total*3, total, true)
+	}
+	// Floor the unconfigured vllm batched default at the GPU count so the batched
+	// lane never serves fewer concurrent requests than the per-GPU lane it
+	// replaced (inference_batch.go).
+	if config.GPUTracker != nil {
+		r.batchedLanes.gpuTotal = config.GPUTracker.Total()
 	}
 
 	return r
@@ -620,6 +635,7 @@ runLoop:
 			// OFF this goroutine (citadel-cli#908 §2b).
 			_, longSession := longSessionJobTypes[job.Type]
 			gpuBound := needsGPUSlot(job.Type) && r.gpuTracker != nil
+			batchEngine, batchModel, batched := r.batchedLanes.route(job)
 			switch {
 			case r.unboundedLane != nil && needsSerializedLane(job.Type):
 				// General unbounded lane (exec-concurrency 1): SERVICE_START,
@@ -628,6 +644,13 @@ runLoop:
 				// is the direct #908 fix: a long deploy no longer blocks the node
 				// from claiming a FILE_READ_BYTES behind it.
 				r.dispatchLane(ctx, r.unboundedLane, job, stream, startTime, &wg)
+			case batched:
+				// Batched inference lane (aceteam-ai/aceteam#16052 C1): an
+				// llm_inference job for a batching engine runs on its (engine,
+				// model) lane with up to the configured number of jobs at once,
+				// instead of one per GPU. Same admit/queue-wait/cancel semantics
+				// as the inference lane below.
+				r.dispatchBatched(ctx, batchEngine, batchModel, job, stream, startTime, &wg)
 			case r.inferenceLane != nil && gpuBound:
 				// Inference admission queue (aceteam#8254): bounded queue-on-full
 				// (returns model_warming, never a silent Nack) instead of the
@@ -985,16 +1008,39 @@ func (r *Runner) claimJob(ctx context.Context, job *Job) (proceed bool, stream S
 // executing) and releases it on return.
 func (r *Runner) dispatchLane(ctx context.Context, l *lane, job *Job, stream StreamWriter, startTime time.Time, wg *sync.WaitGroup) {
 	if !l.tryAdmit() {
-		// Admission bound reached: Nack now (non-terminal, no stream publish),
-		// exactly the shape of the #825 GPU-slot-full Nack. enterJob was NOT
-		// called, so no counter is left dangling.
-		r.log("warning", "%s lane saturated (job %s, type %s); nacking for redelivery", l.name, job.ID, job.Type)
-		r.source.Nack(ctx, job, errLaneSaturated)
-		r.drainMu.Lock()
-		r.dispatchingJobs--
-		r.drainMu.Unlock()
+		r.nackLaneSaturated(ctx, l, job)
 		return
 	}
+	r.startAdmittedLaneJob(ctx, l, job, stream, startTime, wg)
+}
+
+// dispatchBatched admits a claimed llm_inference job onto its (engine, model)
+// batched lane (inference_batch.go). The lane lookup and the admission
+// reservation are one step, so a lane is never pruned while a job is entering
+// it. At the admission bound the job is Nacked exactly like dispatchLane.
+func (r *Runner) dispatchBatched(ctx context.Context, engine, model string, job *Job, stream StreamWriter, startTime time.Time, wg *sync.WaitGroup) {
+	l, admitted := r.batchedLanes.admit(engine, model)
+	if !admitted {
+		r.nackLaneSaturated(ctx, l, job)
+		return
+	}
+	r.startAdmittedLaneJob(ctx, l, job, stream, startTime, wg)
+}
+
+// nackLaneSaturated Nacks a claimed job that a lane could not admit
+// (non-terminal, no stream publish), exactly the shape of the #825
+// GPU-slot-full Nack. enterJob was NOT called, so no counter is left dangling.
+func (r *Runner) nackLaneSaturated(ctx context.Context, l *lane, job *Job) {
+	r.log("warning", "%s lane saturated (job %s, type %s); nacking for redelivery", l.name, job.ID, job.Type)
+	r.source.Nack(ctx, job, errLaneSaturated)
+	r.drainMu.Lock()
+	r.dispatchingJobs--
+	r.drainMu.Unlock()
+}
+
+// startAdmittedLaneJob spawns the goroutine for a job already holding an
+// admission slot on l. The goroutine releases that slot on return.
+func (r *Runner) startAdmittedLaneJob(ctx context.Context, l *lane, job *Job, stream StreamWriter, startTime time.Time, wg *sync.WaitGroup) {
 	// Claim dispatch is synchronous. Reserve ordering before spawning, so the
 	// scheduler cannot let a later goroutine enter the execution slot first.
 	ticket := l.reserveExecTicket()
@@ -1115,6 +1161,9 @@ func (r *Runner) runLaneJob(ctx context.Context, l *lane, job *Job, stream Strea
 	defer l.endExec()
 
 	queueWaitMs := time.Since(queueStart).Milliseconds()
+	if l.batched {
+		ctx = withBatchedSlot(ctx)
+	}
 	// Only the inference lane emits per-request latency metrics (aceteam#8254 §3c).
 	return r.executeJob(ctx, job, stream, startTime, l.hasExecWait, queueWaitMs)
 }
@@ -1198,8 +1247,12 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 	// real backpressure -- but it is retained so the job-type-scoped gate and
 	// specific-GPU assignment still work, and so a degenerate configuration
 	// (e.g. an externally-held tracker slot) still Nacks rather than mis-runs.
+	//
+	// A job on a batched lane skips this gate: its concurrency is bounded by its
+	// (engine, model) lane, several of its jobs share one GPU by design, and a
+	// tracker slot per job would cap it back to one job per GPU.
 	gpuIndex := -1
-	if r.gpuTracker != nil && needsGPUSlot(job.Type) {
+	if r.gpuTracker != nil && needsGPUSlot(job.Type) && !holdsBatchedSlot(ctx) {
 		// Check if job requests a specific GPU
 		if targetGpu, ok := job.Payload["targetGpu"]; ok {
 			if idx, ok := targetGpu.(float64); ok {
@@ -1705,6 +1758,11 @@ func (r *Runner) deferHuddleTeardown(ctx context.Context, job *Job, err error) {
 // SYNTHESIZE_SPEECH_STREAM uses the same hard cancellation with a shorter poll
 // interval so barge-in aborts the active sidecar request. Other job types retain
 // the existing pre-execution-only cancellation check.
+//
+// Batched inference jobs deliberately stay on the pre-execution-only check:
+// stopping a started turn mid-generation would leave it unbilled, which is a
+// billing policy change outside this lane. A job canceled while queued never
+// reaches execution, and its lane slot and FIFO order are unaffected.
 func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context.Context, func() bool) {
 	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream {
 		return ctx, func() bool { return false }
@@ -1968,7 +2026,8 @@ func (r *Runner) attachLatencyMetrics(result *JobResult, queueWaitMs int64, star
 // LaneSnapshots returns the current activity of this runner's execution lanes
 // for the heartbeat (citadel-cli#908 §4). Nil when no lanes have any relevant
 // state to report is not enforced here -- callers project onto omitempty. The
-// order is stable: unbounded first, then inference.
+// order is stable: unbounded, heavy, inference, then batched inference lanes
+// by name.
 func (r *Runner) LaneSnapshots() []LaneSnapshot {
 	var out []LaneSnapshot
 	if r.unboundedLane != nil {
@@ -1980,6 +2039,7 @@ func (r *Runner) LaneSnapshots() []LaneSnapshot {
 	if r.inferenceLane != nil {
 		out = append(out, r.inferenceLane.snapshot())
 	}
+	out = append(out, r.batchedLanes.snapshots()...)
 	return out
 }
 
