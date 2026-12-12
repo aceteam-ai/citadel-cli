@@ -355,6 +355,10 @@ type cobrowseSession struct {
 	firstLoadPending   bool
 	pendingOrigin      string
 	viewportConfigured bool
+	viewportWidth      int
+	viewportHeight     int
+	viewportConn       *cdpConn
+	viewportCancel     context.CancelFunc
 	// explicitHandoff blocks agent actions and enables viewer input until
 	// resume, even if the viewer temporarily disconnects.
 	explicitHandoff bool
@@ -1016,12 +1020,20 @@ func (s *cobrowseSession) teardown() error {
 	s.mu.Lock()
 	proc := s.proc
 	s.proc = nil
+	viewportConn, viewportCancel := s.viewportConn, s.viewportCancel
+	s.viewportConn, s.viewportCancel = nil, nil
 	profile := s.profile
 	workDir := sealDir(profile, s.workDir)
 	enc := s.encProfile
 	s.encProfile = nil
 	regDir := s.regDir
 	s.mu.Unlock()
+	if viewportCancel != nil {
+		viewportCancel()
+	}
+	if viewportConn != nil {
+		viewportConn.Close()
+	}
 	s.quiesceStaging()
 	// A stopped session leaves no registry record: it did not "end" unexpectedly.
 	if regDir != "" {

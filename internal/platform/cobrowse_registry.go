@@ -127,6 +127,8 @@ type sessionRecord struct {
 	ControlPort        int    `json:"control_port,omitempty"`
 	Tracking           bool   `json:"tracking,omitempty"`
 	ViewportConfigured bool   `json:"viewport_configured,omitempty"`
+	ViewportWidth      int    `json:"viewport_width,omitempty"`
+	ViewportHeight     int    `json:"viewport_height,omitempty"`
 	// Egress records a public-only session. Its guard lives in the process
 	// that launched it, so such a record is never adopted.
 	Egress string `json:"egress,omitempty"`
@@ -373,6 +375,8 @@ func (s *cobrowseSession) persistRecord() {
 		Handoff:            s.explicitHandoff,
 		Tracking:           s.tracking,
 		ViewportConfigured: s.viewportConfigured,
+		ViewportWidth:      s.viewportWidth,
+		ViewportHeight:     s.viewportHeight,
 		Egress:             s.egress,
 		State:              RecordLive,
 		Generation:         s.generation,
@@ -689,16 +693,15 @@ func (m *CobrowseSessionManager) recoverSessions() {
 			continue
 		}
 		s := &cobrowseSession{
-			id:                 rec.ID,
-			profile:            dir,
-			regDir:             regDir,
-			state:              SessionRunning,
-			proc:               adoptedProc(rec),
-			explicitHandoff:    rec.Handoff,
-			generation:         rec.Generation + 1,
-			tracking:           rec.Tracking,
-			viewportConfigured: rec.ViewportConfigured,
-			policy:             m.targetPolicy,
+			id:              rec.ID,
+			profile:         dir,
+			regDir:          regDir,
+			state:           SessionRunning,
+			proc:            adoptedProc(rec),
+			explicitHandoff: rec.Handoff,
+			generation:      rec.Generation + 1,
+			tracking:        rec.Tracking,
+			policy:          m.targetPolicy,
 		}
 		if s.tracking {
 			dropTargetSet(rec.DebugPort)
@@ -713,6 +716,11 @@ func (m *CobrowseSessionManager) recoverSessions() {
 			m.sessions[rec.ID] = s
 		}
 		m.mu.Unlock()
+		if rec.ViewportConfigured {
+			if err := s.restoreViewport(rec.ViewportWidth, rec.ViewportHeight); err != nil {
+				log.Printf("[cobrowse] could not restore viewport for session %s: %v", rec.ID, err)
+			}
+		}
 		writeSessionPidfile(dir, os.Getpid(), rec.BrowserPID, rec.XvfbPID, currentProcessStartToken())
 		s.persistRecord()
 		// Tracking sessions get the watcher too: it follows the active page

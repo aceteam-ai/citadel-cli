@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"time"
 )
 
 // CobrowseDimensions are CSS pixel dimensions, not device pixels.
@@ -63,11 +64,19 @@ func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height in
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	conn, err := openCDPConn(b.act, p)
+	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
+	conn, err := openCDPConnWithLifetime(b.act, lifetimeCtx, p)
 	if err != nil {
+		lifetimeCancel()
 		return CobrowseSessionStatus{}, err
 	}
-	defer conn.Close()
+	retain := false
+	defer func() {
+		if !retain {
+			lifetimeCancel()
+			conn.Close()
+		}
+	}()
 	if err := s.fence(b.op, p); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -80,11 +89,67 @@ func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height in
 		return CobrowseSessionStatus{}, err
 	}
 	s.mu.Lock()
+	previousConn, previousCancel := s.viewportConn, s.viewportCancel
+	s.viewportConn, s.viewportCancel = conn, lifetimeCancel
 	s.viewportConfigured = true
+	s.viewportWidth, s.viewportHeight = width, height
 	s.mu.Unlock()
+	retain = true
+	if previousCancel != nil {
+		previousCancel()
+	}
+	if previousConn != nil {
+		previousConn.Close()
+	}
 	s.persistRecord()
 	s.markAction()
 	return s.statusCtx(b.op), nil
+}
+
+// restoreViewport reattaches the CDP override after worker adoption. It
+// restores browser geometry already requested for this session, including
+// while the human driver has control.
+func (s *cobrowseSession) restoreViewport(width, height int) error {
+	if err := ValidateCobrowseViewport(width, height); err != nil {
+		return err
+	}
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+	s.mu.Lock()
+	proc, tracking := s.proc, s.tracking
+	s.mu.Unlock()
+	if proc == nil {
+		return ErrNotStarted
+	}
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dialCancel()
+	p := pin{port: proc.debugPort}
+	if tracking {
+		var err error
+		p, err = pinForCtx(dialCtx, proc.debugPort)
+		if err != nil {
+			return err
+		}
+	}
+	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
+	conn, err := openCDPConnWithLifetime(dialCtx, lifetimeCtx, p)
+	if err != nil {
+		lifetimeCancel()
+		return err
+	}
+	if _, err := conn.Call("Emulation.setDeviceMetricsOverride", map[string]any{
+		"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false,
+	}); err != nil {
+		lifetimeCancel()
+		conn.Close()
+		return err
+	}
+	s.mu.Lock()
+	s.viewportConn, s.viewportCancel = conn, lifetimeCancel
+	s.viewportConfigured = true
+	s.viewportWidth, s.viewportHeight = width, height
+	s.mu.Unlock()
+	return nil
 }
 
 // withViewportMetrics probes only explicitly resized sessions, so ordinary
