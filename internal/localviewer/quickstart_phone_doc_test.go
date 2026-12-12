@@ -15,7 +15,23 @@ func TestQuickstartPhoneSectionMatchesSetupPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(doc)
+	text := strings.ReplaceAll(string(doc), "\r\n", "\n")
+	for _, lineEnding := range []struct {
+		name string
+		text string
+	}{
+		{name: "LF", text: text},
+		{name: "CRLF", text: strings.ReplaceAll(text, "\n", "\r\n")},
+	} {
+		t.Run(lineEnding.name, func(t *testing.T) {
+			checkQuickstartPhoneSection(t, lineEnding.text)
+		})
+	}
+}
+
+func checkQuickstartPhoneSection(t *testing.T, doc string) {
+	t.Helper()
+	text := strings.ReplaceAll(doc, "\r\n", "\n")
 	const heading = "\n## Use it from your phone\n"
 	start := strings.Index(text, heading)
 	if start < 0 {
