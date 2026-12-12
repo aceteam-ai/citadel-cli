@@ -252,6 +252,11 @@ class WindowsStageTests(unittest.TestCase):
     def test_stage_replaces_only_windows_assets_and_pins_signed_digests(self):
         original = dict(self.fake.bytes)
         digest = self.windows_stage()
+        self.assertIn(
+            ('git', ('diff', '--quiet', SHA, 'HEAD', '--',
+                     'windows/installer.nsi', 'scripts/export-nsis-uninstaller.py')),
+            self.fake.calls,
+        )
         self.assertEqual(digest, hashlib.sha256(self.fake.bytes[release.WINDOWS_RECEIPT]).hexdigest())
         self.assertTrue(self.fake.release['draft'])
         self.assertNotIn('checksums.txt.sig', self.fake.bytes)
@@ -292,6 +297,14 @@ class WindowsStageTests(unittest.TestCase):
         self.assertEqual(len(java), 8)
         nsis = [a for k, a in self.fake.calls if k == 'run' and os.path.basename(a[0]) == 'makensis']
         self.assertEqual(len(nsis), 4)
+
+    def test_stage_refuses_changed_packaging_source_before_download_or_signing(self):
+        self.fake.packaging_source_matches = False
+        with self.assertRaisesRegex(release.Refused, 'Windows packaging files differ from the CI source'):
+            self.windows_stage()
+        self.assertFalse(any(kind == 'download' for kind, _ in self.fake.calls))
+        self.assertEqual(self.token_requests, [])
+        self.assertEqual(self.remote_writes(), [])
 
     def test_stages_compose_in_either_order_before_the_manifest_is_signed(self):
         for order in ('apple-first', 'windows-first'):

@@ -205,6 +205,7 @@ class Fake(release.Runner):
         # Tag state: absent until the admin publish creates it.
         self.tag_sha = None
         self.created_tag_sha = SHA
+        self.packaging_source_matches = True
 
     def sync_assets(self):
         for name in self.bytes:
@@ -253,6 +254,10 @@ class Fake(release.Runner):
 
     def git(self, *args):
         self.calls.append(('git', args))
+        if args[0] == 'diff':
+            if not self.packaging_source_matches:
+                raise release.Refused('release command failed: git diff (exit 1)')
+            return ''
         if args[0] == 'status':
             return '?? stray.go' if self.dirty else ''
         if args[:2] == ('rev-parse', 'origin/main'):

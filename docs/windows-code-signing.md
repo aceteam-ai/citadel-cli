@@ -47,7 +47,11 @@ user information, port, path or query. Account and profile are simple names.
    this passes.
 2. Runs the same release checks as the Apple stage: workflow log receipt,
    source commit, green checks, original digests against the CI manifest, and a
-   draft with no manifest signature and no Windows receipt.
+   draft with no manifest signature and no Windows receipt. It also requires
+   `windows/installer.nsi` and `scripts/export-nsis-uninstaller.py` in the
+   operator checkout to match the receipt commit exactly. A draft created
+   before the export helper was added must be created again from a current CI
+   build; the Windows stage refuses to rebuild it from newer packaging files.
 3. Downloads every draft asset and signs `citadel.exe` and `citadel-start.exe`
    in each Windows zip with jsign. It verifies every signed PE before repacking
    the archives.

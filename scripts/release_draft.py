@@ -97,7 +97,7 @@ def windows_asset_names(tag):
 
 
 GIT_STEPS = frozenset(
-    {'status', 'fetch', 'rev-parse', 'ls-remote', 'push', 'merge-base'}
+    {'status', 'fetch', 'rev-parse', 'ls-remote', 'push', 'merge-base', 'diff'}
 )
 GH_STEPS = frozenset({'api', 'run', 'release'})
 GO_STEPS = frozenset({'build', 'run'})
@@ -897,6 +897,14 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         )
         require_tag_absent(runner, tag)
     runner.git('merge-base', '--is-ancestor', source, 'HEAD')
+    if windows_stage is not None:
+        # The setup is rebuilt locally, so both packaging inputs must be the
+        # exact files that produced the CI draft at the receipt commit.
+        try:
+            runner.git('diff', '--quiet', source, 'HEAD', '--',
+                       'windows/installer.nsi', 'scripts/export-nsis-uninstaller.py')
+        except Refused:
+            raise Refused('Windows packaging files differ from the CI source; create a new draft') from None
     ci_identity(
         runner.api(f'actions/runs/{receipt["run_id"]}'),
         source,
