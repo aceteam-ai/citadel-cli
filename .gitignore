@@ -19,3 +19,7 @@ docs-site/.docusaurus/
 # git worktrees created for isolated feature work
 .worktrees/
 .wt/
+
+# Python bytecode
+__pycache__/
+*.pyc
