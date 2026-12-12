@@ -234,6 +234,9 @@ working copy uses Chromium's mock key (the Linux basic-password-store posture),
 while the at-rest sealed profile is unchanged. The
 decision logic is untagged and tested on Linux (`cobrowse_macos_logic_test.go`);
 the real-browser macOS acceptance is manual until CI has a macOS job.
+`platform.CobrowseHostInfo` owns the per-OS requirement list (`cobrowseRequirementsFor`)
+that the COBROWSE_SESSION status list and `local_cobrowse_status` report as `host`; it is
+static (no discovery, no engine call, no local paths) and names the host runner only.
 
 Browser account sign-in and sync are disabled per launch with
 `--allow-browser-signin=false` and `--disable-sync` in `buildChromeArgs` and
@@ -664,6 +667,20 @@ with the same error. The name reservation there is defense in depth only: the
 separate `bot-profiles/` directory, enforced by `DenyPath`, is the real barrier.
 The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `jobprivacy` redaction. `internal/botprofile` tests pin the construction.
+
+`botprobe.Check` owns the bot_probe signed-in verdict (citadel-cli#1763, epic
+#1757 C5): one navigation to the provider's account page through a `Navigator`
+(C2's session runner wires it) and a tri-state verdict `signed_in` / `signed_out`
+/ `unknown`. `signed_in` needs positive evidence, never just "no redirect":
+Google is signed in only on the `myaccount.google.com` home (`/` or `/u/<n>/`)
+and signed out on `accounts.google.com` or the `/intro` landing; Microsoft is
+signed in only under `outlook.office.com/mail` and signed out on
+`login.microsoftonline.com`, `login.live.com` or `login.microsoft.com`. Any other
+path on an account host is `unknown`. `Classify` fails closed to `unknown`
+(exact hosts only, https, no userinfo or nonstandard port). A `Verdict` carries
+only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
+the observed final URL is consumed for classification and dropped, and the
+navigation error text names no URL.
 
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
@@ -4322,6 +4339,45 @@ response bodies must never appear in continuation logs. Both local index CLI
 entry points report `PARTIAL` when any file fails. Tests in
 `embedding_handler_test.go`, `embedding_batch_test.go`, and `file_index_test.go`
 pin these boundaries without reaching a live TEI service or index.
+
+`doctext.KindOf` owns which files `FileIndexHandler.Execute` treats as documents
+(PDF and DOCX, by extension) rather than raw text, and `doctext.Extract` owns
+the bounded text-layer read. It never OCRs. PDF is parsed in a child process:
+`doctext.RunChildIfRequested` (first call in `cmd/citadel/main.go`) turns this
+same binary into the child, and `extractPDFInChild` owns the parent side, a
+one-child-at-a-time semaphore held until the child is reaped, the wall-clock
+kill (process group, or a kill-on-close job object on Windows), the stdout cap
+and the minimal child environment. The memory bound belongs to the child:
+`startMemoryGuard` exits it past `ChildMemoryCeiling` on every OS,
+`applyHardMemoryLimit` adds an RLIMIT_DATA backstop (enforced on Linux, best
+effort on macOS) and the Windows job object caps process memory; there is a
+short window on Windows before the child joins the job. A child killed by any of
+these is `ErrExtractorFailed`, one that rejects the file is `ErrMalformed`, one
+past the deadline is `ErrTimeout`; each is `files_failed` and never aborts the
+walk. DOCX stays in-process, bounded by `docxEntryCount` (checked before the
+archive index is built), the inflated-entry cap, the nesting cap and
+`appendCapped`, the single place the output cap is enforced. `max_doc_bytes` is
+clamped to `doctext.MaxFileBytesCeiling`. A document with no text is
+`doctext.ErrNoText`: `Execute` counts it as `files_no_text_layer`, never indexes
+it and drops that path's earlier rows. A corrupt, timed-out or too-large
+replacement of an indexed document keeps the earlier version's rows, as a text
+file does, because prune removes only vanished paths. `hashDocumentIndexFile`
+over the raw file is the skip identity, and `nodeindex.Store`
+`SetDocumentOutcomeContext` remembers an outcome by that hash so an unchanged
+file is not parsed again on later runs (`doctext.ChildStarts` lets tests prove
+it). `doctext.Remember` owns which outcomes qualify: only a child that ran to
+completion and rejected the file, a no-text document, or the child's own
+memory-ceiling exit. A timeout, signal death, unknown exit code, unstartable or
+mis-wired child is transient and never remembered; remembered `failed` rows also
+expire (`failedOutcomeTTL`) and `doctext.Version` is part of the hash. The child
+is `selfExe` (`/proc/self/exe` on Linux, so a binary replaced by an update cannot
+change which build runs), carries a marker env var and its own deadline, and on
+Linux dies with the worker (`Pdeathsig`); a binary started as a child that never
+called `RunChildIfRequested` exits with a message instead of running as one. `UpsertFileExtractedContext` records the method per file
+(`indexed_files.extraction`, added by `ensureExtractionColumn`, which tolerates
+concurrent first opens). Fixtures come from `doctexttest`; the safety bounds are
+pinned by `child_test.go` and `doctext_test.go`, and any test package that
+indexes PDFs needs a `TestMain` calling `RunChildIfRequested`.
 
 ### Job-scoped GPU reserve/evict/restore (citadel #832)
 

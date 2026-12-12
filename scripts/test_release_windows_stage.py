@@ -449,7 +449,7 @@ class WindowsStageTests(unittest.TestCase):
         ).encode()
         self.fake.receipt['checksums_sha256'] = hashlib.sha256(self.fake.bytes['checksums.txt']).hexdigest()
         self.fake.logs = release.MARKER + json.dumps(self.fake.receipt)
-        self.fake.release['body'] = self.fake.logs
+        self.fake.release['body'] = release.UNSIGNED_STATUS + '\n\n' + self.fake.logs + '\n'
         self.fake.sync_assets()
         with self.assertRaisesRegex(REFUSALS, 'already signed'):
             self.windows_stage()
