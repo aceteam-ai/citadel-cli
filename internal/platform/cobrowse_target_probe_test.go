@@ -85,7 +85,8 @@ class El {
     this._root = null;
     this._control = opts.control || null;
     this._files = opts.files || [];
-    this._rect = opts.rect || { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+    // Fixture targets are visible after scrollIntoView, as on the browser page.
+    this._rect = opts.rect || { x: 10, y: 10, width: 20, height: 20, top: 10, left: 10, right: 30, bottom: 30 };
     this._cursor = opts.cursor || "";
     this._elements = opts.elements || [];
     this.form = opts.form || null;
