@@ -26,8 +26,9 @@ Get an authkey from [aceteam.ai/fabric](https://aceteam.ai/fabric). The script i
 No account needed. An MCP agent app on your computer drives a hidden browser.
 You watch and approve its actions in a local viewer, and you take over to log in
 yourself, so the agent never sees your password. Every action is recorded on
-the device. Windows first; see the
-[local browse quickstart](docs/local-browse-quickstart.md).
+the device. It runs on Windows, macOS and Linux; the
+[local browse quickstart](docs/local-browse-quickstart.md) walks through
+Windows and lists what each system needs.
 
 ```powershell
 citadel local doctor

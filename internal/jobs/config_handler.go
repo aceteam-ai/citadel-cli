@@ -677,6 +677,18 @@ type CitadelManifest struct {
 	// preserves them; DeviceConfig has no field that sets either.
 	PinnedModels    []string `yaml:"pinned_models,omitempty"`
 	AgentsProbeUser string   `yaml:"agents_probe_user,omitempty"`
+	// InferenceConcurrency mirrors cmd/manifest.go CitadelManifest
+	// (aceteam-ai/aceteam#16052 C1). Modeled here for the same #850 reason as
+	// PinnedServices: an APPLY_DEVICE_CONFIG round-trip must not drop a node's
+	// batched inference limits.
+	InferenceConcurrency *ManifestInferenceConcurrency `yaml:"inference_concurrency,omitempty"`
+}
+
+// ManifestInferenceConcurrency mirrors worker.InferenceConcurrency (the
+// worker package imports this one, so the type cannot be shared).
+type ManifestInferenceConcurrency struct {
+	Engines map[string]int `yaml:"engines,omitempty"`
+	Models  map[string]int `yaml:"models,omitempty"`
 }
 
 // ManifestService represents a service entry in the manifest. DesiredStatus is
