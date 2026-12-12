@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pathlib
+import pwd
 import re
 import shutil
 import stat
@@ -59,6 +60,13 @@ notary_spec = importlib.util.spec_from_file_location(
 )
 notary = importlib.util.module_from_spec(notary_spec)
 notary_spec.loader.exec_module(notary)
+binding_spec = importlib.util.spec_from_file_location(
+    'darwin_code_binding', pathlib.Path(__file__).with_name('darwin_code_binding.py')
+)
+binding = importlib.util.module_from_spec(binding_spec)
+binding_spec.loader.exec_module(binding)
+
+CI_DARWIN_ARTIFACT = 'darwin-ci-originals'
 windows_spec = importlib.util.spec_from_file_location(
     'windows_sign', pathlib.Path(__file__).with_name('windows_sign.py')
 )
@@ -425,6 +433,23 @@ def build_archives(runner, tag, directory):
     )
 
 
+DARWIN_ORIGINALS_OUTPUT = 'darwin_originals=ready'
+
+
+def mark_darwin_originals_ready():
+    """Tell the workflow the candidate's Darwin originals were copied.
+
+    The upload step runs only on this output, so a run with no release
+    candidate (the usual main push) skips it instead of failing on a missing
+    directory, while a candidate still uploads with if-no-files-found: error.
+    """
+    output = os.environ.get('GITHUB_OUTPUT', '')
+    require(output and pathlib.Path(output).is_absolute(),
+            'workflow step output is unavailable')
+    with open(output, 'a', encoding='utf-8') as handle:
+        handle.write(DARWIN_ORIGINALS_OUTPUT + '\n')
+
+
 def ci_draft(runner, commit, ci_run, run_id):
     require(re.fullmatch('[0-9a-f]{40}', commit), 'invalid source commit')
     require(
@@ -500,6 +525,24 @@ def ci_draft(runner, commit, ci_run, run_id):
             + json.dumps(receipt, sort_keys=True)
             + '\n'
         )
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            workspace = os.environ.get('GITHUB_WORKSPACE', '')
+            require(workspace and pathlib.Path(workspace).is_absolute()
+                    and pathlib.Path(workspace).resolve() == runner.root,
+                    'CI workspace is unavailable or differs from the checkout')
+            # upload-artifact resolves its relative path from this workspace.
+            copy_dir = runner.root / 'ci-darwin-originals'
+            copy_dir.mkdir(mode=0o700)
+            for arch in ('amd64', 'arm64'):
+                name = f'citadel_{tag}_darwin_{arch}.tar.gz'
+                source = directory / name
+                target = copy_dir / name
+                shutil.copyfile(source, target)
+                require(digest(source) == digest(target),
+                        'CI original Darwin archive copy failed verification')
+            # Both the copy and the upload gate must be ready before a draft
+            # can be created; an error here leaves no remote release behind.
+            mark_darwin_originals_ready()
         runner.run(
             [
                 'gh',
@@ -740,6 +783,95 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt, other_new
     return record
 
 
+def pinned_apple_team_id():
+    """Read the release host's local pin, never a value from a draft or argv."""
+    path = (pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
+            / '.config/citadel-release/expected-apple-team-id')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and not info.st_mode & 0o022 and info.st_size <= 16,
+                    'local Apple team pin is unavailable')
+            value = os.read(fd, 17).decode('ascii').strip()
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeError):
+        raise Refused('local Apple team pin is unavailable') from None
+    require(re.fullmatch('[A-Z0-9]{10}', value) is not None,
+            'local Apple team pin is invalid')
+    return value
+
+
+def _one_darwin_binary(archive_path, output):
+    """Extract one bounded regular member from a digest-checked archive."""
+    try:
+        with tarfile.open(archive_path, 'r|gz') as archive:
+            member = archive.next()
+            require(member is not None and member.name == 'citadel'
+                    and member.isfile() and 32 <= member.size <= MAX_ARCHIVE,
+                    'CI Darwin archive member refused')
+            source = archive.extractfile(member)
+            require(source is not None, 'CI Darwin archive member refused')
+            with output.open('xb') as target:
+                remaining = member.size
+                while remaining:
+                    block = source.read(min(65536, remaining))
+                    require(block, 'CI Darwin archive member truncated')
+                    target.write(block)
+                    remaining -= len(block)
+            require(archive.next() is None, 'CI Darwin archive has extra members')
+            return member.size
+    except (OSError, tarfile.TarError):
+        raise Refused('CI Darwin archive could not be read') from None
+
+
+def verify_ci_darwin_binding(runner, directory, tag, ci_receipt, record):
+    """Compare signed code with CI originals retained by the drafting run."""
+    team = pinned_apple_team_id()
+    require(all(row['team_id'] == team for row in record['darwin'].values()),
+            'Darwin signing team differs from local pin')
+    catalog = runner.api(f'actions/runs/{ci_receipt["run_id"]}/artifacts?per_page=100')
+    require(isinstance(catalog, dict) and type(catalog.get('total_count')) is int
+            and isinstance(catalog.get('artifacts'), list)
+            and catalog['total_count'] == len(catalog['artifacts']) <= 100,
+            'CI Darwin artifact inventory refused')
+    matches = [item for item in catalog['artifacts']
+               if isinstance(item, dict) and item.get('name') == CI_DARWIN_ARTIFACT]
+    require(len(matches) == 1 and matches[0].get('expired') is False
+            and type(matches[0].get('size_in_bytes')) is int
+            and 0 < matches[0]['size_in_bytes'] <= 2 * MAX_ARCHIVE + (1 << 20),
+            'CI Darwin artifact is missing or oversized')
+    originals = directory / 'ci-darwin-originals'
+    originals.mkdir(mode=0o700)
+    runner.run(['gh', 'run', 'download', str(ci_receipt['run_id']),
+                '--name', CI_DARWIN_ARTIFACT, '--dir', str(originals),
+                '--repo', REPO], timeout=300)
+    names = {f'citadel_{tag}_darwin_{arch}.tar.gz' for arch in ('amd64', 'arm64')}
+    require({path.name for path in originals.iterdir()} == names,
+            'CI Darwin artifact has unexpected files')
+    for arch in ('amd64', 'arm64'):
+        name = f'citadel_{tag}_darwin_{arch}.tar.gz'
+        original = originals / name
+        info = original.lstat()
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_ARCHIVE
+                and digest(original) == record['original_digests'][name],
+                'CI Darwin artifact differs from the drafting run')
+        old_file = directory / f'ci-darwin-{arch}'
+        new_file = directory / f'signed-darwin-{arch}'
+        old_size = _one_darwin_binary(original, old_file)
+        new_size = _one_darwin_binary(directory / name, new_file)
+        try:
+            with old_file.open('rb') as old, new_file.open('rb') as new:
+                binding.verify(old, old_size, new, new_size, arch, team, notary)
+        except binding.Refused:
+            raise Refused('Darwin code does not match CI and the pinned team') from None
+        finally:
+            old_file.unlink(missing_ok=True)
+            new_file.unlink(missing_ok=True)
+
+
 def manifest_digests(path, tag):
     """Parse the CI manifest into {asset: sha256}. It is bound to the CI log receipt."""
     rows = {}
@@ -955,8 +1087,9 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
                      '--sig', str(directory / APPLE_ATTESTATION)],
                     timeout=120,
                 )
-                apple_receipt_from(directory, tag, source, release['id'], receipt,
-                                   receipt_claims(directory, 'windows'))
+                apple_record = apple_receipt_from(
+                    directory, tag, source, release['id'], receipt,
+                    receipt_claims(directory, 'windows'))
             else:
                 require(not release['draft'] and 'checksums.txt.sig' in initial,
                         'stage A receipt is missing; run the Apple-only stage first')
@@ -970,6 +1103,8 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             else:
                 require(not release['draft'] and 'checksums.txt.sig' in initial,
                         'Windows stage receipt is missing; run the Windows stage first')
+            if release['draft'] and APPLE_RECEIPT in initial:
+                verify_ci_darwin_binding(runner, directory, tag, receipt, apple_record)
         if notarized_digest is not None:
             require(
                 not stage and 'checksums.txt.sig' in initial,

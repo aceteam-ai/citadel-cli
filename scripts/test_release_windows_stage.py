@@ -148,6 +148,9 @@ class WindowsStageTests(unittest.TestCase):
         pin = mock.patch.object(release.windows, 'JSIGN_SHA256', hashlib.sha256(JAR).hexdigest())
         pin.start()
         self.addCleanup(pin.stop)
+        team_pin = mock.patch.object(release, 'pinned_apple_team_id', return_value='TESTTEAM01')
+        team_pin.start()
+        self.addCleanup(team_pin.stop)
         self.token_requests = []
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
 
@@ -181,7 +184,7 @@ class WindowsStageTests(unittest.TestCase):
         def transform(_runner, directory, tag, _profile):
             metadata = {}
             for arch in ('amd64', 'arm64'):
-                binary = draft.signed_macho(arch)
+                binary = draft.darwin_pair(arch)[1]
                 (directory / f'citadel_{tag}_darwin_{arch}.tar.gz').write_bytes(draft.darwin_archive(binary))
                 metadata[arch] = dict(
                     binary_sha256=hashlib.sha256(binary).hexdigest(),
@@ -289,6 +292,15 @@ class WindowsStageTests(unittest.TestCase):
             release.sign_draft(self.fake, TAG)
         self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
         self.assertEqual(self.remote_writes(), [])
+
+    def test_sign_refuses_missing_apple_team_pin_before_any_signing(self):
+        draft.stage_a(self.fake)
+        draft.stage_w(self.fake)
+        with mock.patch.object(release, 'pinned_apple_team_id',
+                               side_effect=release.Refused('local Apple team pin is unavailable')):
+            with self.assertRaisesRegex(release.Refused, 'local Apple team pin is unavailable'):
+                release.sign_draft(self.fake, TAG)
+        self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
 
     def test_sign_requires_the_operator_digest_and_exact_windows_bytes(self):
         draft.stage_a(self.fake)
