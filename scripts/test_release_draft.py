@@ -90,6 +90,13 @@ def stage_w(fake):
                 files[member] = windows_row(hashlib.sha256(unsigned[member]).hexdigest(), blob)
         else:
             files[name] = windows_row(old[name], data)
+            arch = 'amd64' if '_windows_amd64_' in name else 'arm64'
+            zip_name = f'citadel_{TAG}_windows_{arch}.zip'
+            files['citadel.exe'] = rows[zip_name]['files']['citadel.exe']
+            unsigned_uninstaller = windows_fixtures.pe(b'uninstaller')
+            signed_uninstaller = windows_fixtures.pe(b'uninstaller', signed=True)
+            files['Uninstall.exe'] = windows_row(
+                hashlib.sha256(unsigned_uninstaller).hexdigest(), signed_uninstaller)
         rows[name] = dict(old_sha256=old[name], new_sha256=hashlib.sha256(data).hexdigest(), files=files)
     record = dict(version=release.WINDOWS_RECEIPT_VERSION, tag=TAG, commit=SHA, release_id=8,
                   original_digests=old, windows=rows)

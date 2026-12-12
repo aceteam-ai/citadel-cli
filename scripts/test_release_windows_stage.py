@@ -63,6 +63,7 @@ class WindowsFake(draft.NotaryFake):
         self.leak_scans = 0
         self.scan_root = None
         self.sentinels = (SECRET.encode(), TOKEN.encode())
+        self.installer_payloads = {}
 
     def scan(self):
         self.leak_scans += 1
@@ -75,6 +76,40 @@ class WindowsFake(draft.NotaryFake):
 
     def run(self, argv, *, env=None, timeout=60):
         tool = os.path.basename(argv[0])
+        if tool == 'makensis':
+            self.calls.append(('run', argv))
+            self.environments.append(dict(env or {}))
+            assert env is not None and release.windows.TOKEN_ENV not in env
+            output = pathlib.Path(next(x.split('=', 1)[1] for x in argv if x.startswith('-DOUTPUT_FILE=')))
+            source = pathlib.Path(next(x.split('=', 1)[1] for x in argv if x.startswith('-DSOURCE_EXE=')))
+            signed_cli = source.read_bytes()
+            assert release.windows.pe_certificate_table(io.BytesIO(signed_cli), len(signed_cli)) is not None
+            output.write_bytes(fixtures.pe(b'installer'))
+            if '-DEXPORT_UNINSTALLER' in argv:
+                assert env['CITADEL_NSIS_EXPORT']
+                if self.mode != 'missing-uninstaller':
+                    pathlib.Path(env['CITADEL_NSIS_EXPORT']).write_bytes(fixtures.pe(b'uninstaller'))
+            else:
+                uninstaller = pathlib.Path(next(
+                    x.split('=', 1)[1] for x in argv if x.startswith('-DSIGNED_UNINSTALLER='))).read_bytes()
+                assert release.windows.pe_certificate_table(io.BytesIO(uninstaller), len(uninstaller)) is not None
+                self.installer_payloads[str(output)] = {
+                    'citadel.exe': signed_cli, 'Uninstall.exe': uninstaller,
+                }
+            self.scan()
+            return ''
+        if tool == '7z':
+            self.calls.append(('run', argv))
+            self.environments.append(dict(env or {}))
+            assert env is not None and release.windows.TOKEN_ENV not in env
+            output = pathlib.Path(next(x[2:] for x in argv if x.startswith('-o')))
+            setup = next(x for x in argv if x in self.installer_payloads)
+            for name, data in self.installer_payloads[setup].items():
+                if self.mode == 'tampered-embedded' and name == 'Uninstall.exe':
+                    data = fixtures.pe(b'tampered', signed=True)
+                (output / name).write_bytes(data)
+            self.scan()
+            return ''
         if tool == 'java':
             self.calls.append(('run', argv))
             self.environments.append(dict(env or {}))
@@ -231,9 +266,17 @@ class WindowsStageTests(unittest.TestCase):
         for name in release.installer_names(TAG):
             row = record['windows'][name]['files'][name]
             self.assertEqual(row['signed_sha256'], hashlib.sha256(self.fake.bytes[name]).hexdigest())
-            self.assertEqual(row['unsigned_sha256'], hashlib.sha256(original[name]).hexdigest())
+            self.assertNotEqual(row['unsigned_sha256'], hashlib.sha256(original[name]).hexdigest())
             self.assertEqual(row['signer_subject'], 'C=CA, ST=Ontario, L=Hamilton, O=AceTeam, CN=AceTeam')
             self.assertTrue(row['signature_verified'] and row['eku_verified'] and row['timestamped'])
+            arch = 'amd64' if '_windows_amd64_' in name else 'arm64'
+            zip_name = f'citadel_{TAG}_windows_{arch}.zip'
+            self.assertEqual(record['windows'][name]['files']['citadel.exe'],
+                             record['windows'][zip_name]['files']['citadel.exe'])
+            uninstaller = record['windows'][name]['files']['Uninstall.exe']
+            self.assertTrue(uninstaller['signature_verified'] and uninstaller['eku_verified']
+                            and uninstaller['timestamped'])
+            self.assertEqual(uninstaller['signer_subject'], row['signer_subject'])
         for name in release.windows_asset_names(TAG):
             if not name.endswith('.zip'):
                 continue
@@ -244,9 +287,11 @@ class WindowsStageTests(unittest.TestCase):
                     self.assertIsNotNone(release.windows.pe_certificate_table(io.BytesIO(data), len(data)))
                     self.assertEqual(record['windows'][name]['files'][member]['signed_sha256'],
                                      hashlib.sha256(data).hexdigest())
-        # jsign ran for every PE: two per zip plus each setup program.
+        # Two archive binaries, an uninstaller and a setup per architecture.
         java = [a for k, a in self.fake.calls if k == 'run' and os.path.basename(a[0]) == 'java']
-        self.assertEqual(len(java), 6)
+        self.assertEqual(len(java), 8)
+        nsis = [a for k, a in self.fake.calls if k == 'run' and os.path.basename(a[0]) == 'makensis']
+        self.assertEqual(len(nsis), 4)
 
     def test_stages_compose_in_either_order_before_the_manifest_is_signed(self):
         for order in ('apple-first', 'windows-first'):
@@ -340,7 +385,7 @@ class WindowsStageTests(unittest.TestCase):
         installer = release.installer_names(TAG)[0]
         zip_name = release.windows_asset_names(TAG)[0]
         edits = [
-            lambda r: r.update(version=2), lambda r: r.update(version=True),
+            lambda r: r.update(version=1), lambda r: r.update(version=True),
             lambda r: r.update(release_id=9), lambda r: r.update(commit='b' * 40),
             lambda r: r.update(extra=1), lambda r: r.update(tag='v9.9.9'),
             lambda r: r['windows'].pop(installer),
@@ -355,8 +400,11 @@ class WindowsStageTests(unittest.TestCase):
             lambda r: r['windows'][installer]['files'][installer].update(signer_subject='CN=Mallory'),
             lambda r: r['windows'][installer]['files'][installer].update(signer_subject='O=CN=AceTeamX'),
             lambda r: r['windows'][installer]['files'][installer].update(signer_subject='CN=AceTeam\n'),
-            lambda r: r['windows'][installer]['files'][installer].update(unsigned_sha256='a' * 64),
+            lambda r: r['windows'][installer]['files'][installer].update(signed_sha256='a' * 64),
             lambda r: r['windows'][installer]['files'][installer].pop('timestamped'),
+            lambda r: r['windows'][installer]['files'].pop('Uninstall.exe'),
+            lambda r: r['windows'][installer]['files']['Uninstall.exe'].update(signature_verified=False),
+            lambda r: r['windows'][installer]['files']['citadel.exe'].update(signed_sha256='a' * 64),
             lambda r: r['windows'][zip_name]['files'].pop('citadel-start.exe'),
             lambda r: r['windows'][zip_name]['files']['citadel.exe'].update(signed_sha256='a' * 64),
         ]
@@ -446,6 +494,16 @@ class WindowsStageTests(unittest.TestCase):
     def test_failed_verification_never_uploads(self):
         for mode in ('bad-signature', 'no-timestamp', 'timestamp-failed', 'no-countersignature',
                      'wrong-signer', 'no-profile-eku', 'other-signer'):
+            with self.subTest(mode=mode):
+                self.fake = WindowsFake(self.fake.root)
+                self.fake.scan_root = self.scratch
+                self.fake.mode = mode
+                with self.assertRaises(REFUSALS):
+                    self.windows_stage()
+                self.assertEqual(self.remote_writes(), [])
+
+    def test_missing_or_changed_embedded_executable_never_uploads(self):
+        for mode in ('missing-uninstaller', 'tampered-embedded'):
             with self.subTest(mode=mode):
                 self.fake = WindowsFake(self.fake.root)
                 self.fake.scan_root = self.scratch
@@ -544,8 +602,9 @@ class WindowsStageTests(unittest.TestCase):
             for needle in needles:
                 self.assertNotIn(needle, text, name)
         # Only the jsign child sees the token, and only through its environment.
-        self.assertEqual(len(self.fake.environments), 6)
-        self.assertTrue(all(e.get(release.windows.TOKEN_ENV) == TOKEN for e in self.fake.environments))
+        self.assertEqual(len(self.fake.environments), 14)
+        self.assertEqual(sum(e.get(release.windows.TOKEN_ENV) == TOKEN for e in self.fake.environments), 8)
+        self.assertEqual(sum(release.windows.TOKEN_ENV not in e for e in self.fake.environments), 6)
         # The secret went to the token endpoint body only.
         self.assertEqual(len(self.token_requests), 1)
         self.assertIn(SECRET, self.token_requests[0][1].decode())

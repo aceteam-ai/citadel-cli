@@ -32,7 +32,7 @@ SIGNED_STATUS = (
 APPLE_RECEIPT = 'macos-stage-a.json'
 APPLE_RECEIPT_VERSION = 2
 WINDOWS_RECEIPT = 'windows-stage.json'
-WINDOWS_RECEIPT_VERSION = 1
+WINDOWS_RECEIPT_VERSION = 2
 RECEIPTS = (APPLE_RECEIPT, WINDOWS_RECEIPT)
 PLATFORMS = (
     'linux_amd64',
@@ -811,7 +811,7 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
                 'invalid Windows stage asset entry')
         require(digest(directory / name) == entry['new_sha256'], 'Windows stage asset digest mismatch')
         zipped = name.endswith('.zip')
-        members = list(windows.ZIP_MEMBERS) if zipped else [name]
+        members = list(windows.ZIP_MEMBERS) if zipped else [name, 'citadel.exe', 'Uninstall.exe']
         require(set(entry['files']) == set(members), 'invalid Windows stage file set')
         for member in members:
             row = entry['files'][member]
@@ -824,9 +824,8 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
                     and re.fullmatch(r'[\x20-\x7e]{1,512}', row['signer_subject'])
                     and re.search(r'(?:^|,)\s*CN\s*=\s*AceTeam\s*(?:,|$)', row['signer_subject']),
                     'Windows stage assessment was not accepted')
-            if not zipped:
-                require(row['unsigned_sha256'] == entry['old_sha256']
-                        and row['signed_sha256'] == entry['new_sha256'],
+            if not zipped and member == name:
+                require(row['signed_sha256'] == entry['new_sha256'],
                         'Windows stage setup digests are inconsistent')
         if zipped:
             try:
@@ -847,6 +846,11 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
             except zipfile.BadZipFile:
                 raise Refused('Windows stage archive is invalid') from None
         else:
+            arch = 'amd64' if '_windows_amd64_' in name else 'arm64'
+            archive_name = f'citadel_{tag}_windows_{arch}.zip'
+            require(entry['files']['citadel.exe']
+                    == record['windows'][archive_name]['files']['citadel.exe'],
+                    'Windows setup binary differs from the signed archive')
             with (directory / name).open('rb') as setup:
                 require(windows.pe_certificate_table(setup, (directory / name).stat().st_size) is not None,
                         'Windows stage setup carries no Authenticode signature')

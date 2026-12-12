@@ -48,24 +48,23 @@ user information, port, path or query. Account and profile are simple names.
 2. Runs the same release checks as the Apple stage: workflow log receipt,
    source commit, green checks, original digests against the CI manifest, and a
    draft with no manifest signature and no Windows receipt.
-3. Downloads every draft asset. It signs only the four Windows assets: the two
-   `windows_*.zip` archives and the two `windows_*_setup.exe` files.
-4. Requests an access token, then signs each PE with jsign: `citadel.exe` and
-   `citadel-start.exe` in each zip, and each setup executable. It refuses any
-   executable that already carries an Authenticode signature (jsign would
-   append a second one). Signatures are always timestamped (RFC 3161, SHA-256,
-   Microsoft's timestamp service).
-5. Verifies every signed file (below). Any problem fails the stage before any
-   remote write.
-6. Repacks each zip deterministically (fixed member order, times and
-   attributes), replaces only the four Windows assets, and uploads
-   `windows-stage.json`. It prints `WINDOWS_STAGE_SHA256=...`.
+3. Downloads every draft asset and signs `citadel.exe` and `citadel-start.exe`
+   in each Windows zip with jsign. It verifies every signed PE before repacking
+   the archives.
+4. For each architecture, it takes the verified `citadel.exe` from the signed
+   zip, builds a temporary NSIS installer to export its uninstaller, signs and
+   verifies that uninstaller, and builds the final setup with both signed
+   inputs. It signs and verifies the final setup executable. The signer token
+   is passed only to jsign, never to NSIS or 7-Zip.
+5. It extracts both embedded executables from the final setup with 7-Zip,
+   checks their digests against the signed inputs, and verifies their
+   signatures again. Any problem fails the stage before any remote write.
+6. It replaces only the four Windows assets and uploads `windows-stage.json`.
+   It prints `WINDOWS_STAGE_SHA256=...`.
 
-The binaries embedded in the setup executables are not signed by this stage. The
-setup program embeds the unsigned CI-built `citadel.exe` and an NSIS
-uninstaller, and this stage signs only the wrapper. Signing the embedded
-binaries needs the installer to be rebuilt from signed inputs, which is a CI
-change and is not done here.
+Every signed file is timestamped (RFC 3161, SHA-256, Microsoft's timestamp
+service). A CI draft or generated file that already carries an Authenticode
+signature is refused rather than signed twice.
 
 ## Verification
 
@@ -125,11 +124,13 @@ fails and the stage refuses.
 
 ## Receipt and the manifest-signing step
 
-`windows-stage.json` is a closed, version 1 record: tag, source commit, release
+`windows-stage.json` is a closed, version 2 record: tag, source commit, release
 ID, all eight original digests, and for each Windows asset the old and new
 digest plus, per signed file, the unsigned and signed SHA-256, the signer
 subject and the booleans `signature_verified`, `eku_verified` and `timestamped`.
-It contains no credential, token or account name.
+For each setup executable, `files` contains the signed wrapper, embedded
+`citadel.exe` and embedded `Uninstall.exe`. The `citadel.exe` row must equal the
+matching signed zip member row. It contains no credential, token or account name.
 
 `--sign-draft` requires `CITADEL_WINDOWS_STAGE_SHA256` set to the digest the
 Windows stage printed, the same out-of-band pattern as the Apple receipt. It then
@@ -178,6 +179,8 @@ fixed text only.
 | Java 11+ | `java` on `PATH` |
 | `osslsigncode` 2.x | `PATH` |
 | `openssl` 3.x | `PATH` |
+| NSIS 3.08+ (`makensis`) | `PATH`; the Windows stage exports and repackages the uninstaller locally |
+| 7-Zip (`7z`) | `PATH`; the Windows stage extracts and verifies both embedded executables |
 | Trust roots | `CITADEL_AUTHENTICODE_CA_FILE`, absolute path to a PEM file (see Trust roots) |
 
 The pinned jsign release and its download URL are constants in
