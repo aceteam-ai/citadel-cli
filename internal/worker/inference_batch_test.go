@@ -141,7 +141,7 @@ func inferenceJob(id, backend, model string) *Job {
 
 // startBatchedRunner runs a runner with one GPU and the given concurrency
 // config, and returns a stop func that releases everything and waits for Run.
-func startBatchedRunner(t *testing.T, source *MockJobSource, h JobHandler, cfg *InferenceConcurrency) (*Runner, *keyedStreamWriterFactory, func()) {
+func startBatchedRunner(t *testing.T, source *MockJobSource, h JobHandler, cfg *InferenceConcurrency, cancelPoll ...time.Duration) (*Runner, *keyedStreamWriterFactory, func()) {
 	t.Helper()
 	runner := NewRunner(source, []JobHandler{h}, RunnerConfig{
 		WorkerID:             "test-worker",
@@ -151,6 +151,9 @@ func startBatchedRunner(t *testing.T, source *MockJobSource, h JobHandler, cfg *
 		ActivityFn:           func(string, string) {},
 		InferenceConcurrency: cfg,
 	})
+	if len(cancelPoll) > 0 {
+		runner.batchedCancelPoll = cancelPoll[0]
+	}
 	streams := newKeyedStreamWriterFactory()
 	runner.WithStreamWriterFactory(streams.factory)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -304,11 +307,10 @@ func TestRunnerBatchedLaneQueueFairness(t *testing.T) {
 	}
 }
 
-// TestRunnerBatchedLaneCancelMidGenerationRunsToCompletion: a batched job whose
-// platform cancel flag is set while it generates keeps running. The lane has no
-// mid-generation watch, so a started turn finishes and stays billable, exactly as
-// before batched lanes existed. The flag is still honored before the handler runs.
-func TestRunnerBatchedLaneCancelMidGenerationRunsToCompletion(t *testing.T) {
+// TestRunnerBatchedLaneCancelMidGenerationReleasesSlot checks that cancelling
+// a started batched job publishes one cancelled terminal and frees its slot for
+// the next queued job while another job is still running.
+func TestRunnerBatchedLaneCancelMidGenerationReleasesSlot(t *testing.T) {
 	h := newGatedInferenceHandler()
 	jobs := []*Job{
 		inferenceJob("j1", "vllm", "m"),
@@ -316,44 +318,27 @@ func TestRunnerBatchedLaneCancelMidGenerationRunsToCompletion(t *testing.T) {
 		inferenceJob("j3", "vllm", "m"),
 	}
 	source := NewMockJobSource("test", jobs)
-	_, streams, stop := startBatchedRunner(t, source, h, &InferenceConcurrency{Engines: map[string]int{"vllm": 2}})
+	_, streams, stop := startBatchedRunner(t, source, h, &InferenceConcurrency{Engines: map[string]int{"vllm": 2}}, 10*time.Millisecond)
 	defer stop()
 
 	if !laneWaitFor(5*time.Second, func() bool { _, running, _ := h.snapshot(); return running == 2 }) {
 		t.Fatal("expected j1 and j2 running")
 	}
 	source.SetCancelled("j1")
-	// Give a mid-generation poller ample time to (wrongly) interrupt j1.
-	time.Sleep(150 * time.Millisecond)
-	h.mu.Lock()
-	j1Err := h.finished["j1"]
-	running := h.running
-	h.mu.Unlock()
-	if j1Err != nil {
-		t.Fatalf("j1 must not be interrupted mid-generation, handler returned %v", j1Err)
-	}
-	if running != 2 {
-		t.Fatalf("j1 must keep running after a mid-generation cancel flag, running=%d", running)
-	}
-	if s := streams.get("j1"); s == nil || s.cancelled {
-		t.Fatalf("j1 must not publish a cancelled terminal: %+v", s)
-	}
-
-	h.release("j1")
-	h.release("j2")
 	if !laneWaitFor(5*time.Second, func() bool {
-		s, _, _ := h.snapshot()
-		return len(s) == 3 && s[2] == "j3"
+		started, _, _ := h.snapshot()
+		return ackedIDs(source)["j1"] && len(started) == 3 && started[2] == "j3"
 	}) {
-		s, _, _ := h.snapshot()
-		t.Fatalf("j3 did not get the slot released by j1, started=%v", s)
+		started, running, _ := h.snapshot()
+		t.Fatalf("j1 cancellation must free a slot for j3: started=%v running=%d acked=%v", started, running, jobIDs(source.AckedJobs()))
 	}
+	if terminal := streams.get("j1"); terminal == nil || !terminal.cancelled || terminal.ended {
+		t.Fatalf("j1 must publish a cancelled terminal, got %+v", terminal)
+	}
+	h.release("j2")
 	h.release("j3")
 	if !laneWaitFor(5*time.Second, func() bool { return len(source.AckedJobs()) == 3 }) {
 		t.Fatalf("expected all jobs acked, acked=%v", jobIDs(source.AckedJobs()))
-	}
-	if s := streams.get("j1"); s == nil || !s.ended || s.cancelled || s.endResult["content"] != "ok" {
-		t.Fatalf("j1 must finish with a success end event, got %+v", s)
 	}
 }
 

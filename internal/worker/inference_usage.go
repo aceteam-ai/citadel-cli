@@ -92,3 +92,84 @@ func ensureUsage(result *JobResult) {
 		result.Output["usage"] = usageOutput(0, 0, 0, nil)
 	}
 }
+
+// Partial usage for a generation that stopped early (aceteam-ai/aceteam#16052).
+//
+// A job cancelled mid-generation is billed for the work done, so its result
+// carries the counts known at the stop: the platform meters and charges that
+// partial usage. The same counts ride a failure when the engine breaks off
+// mid-stream (recorded, not billed). Engines report usage only at the end of a
+// stream, so a stopped stream has whatever the worker saw:
+//
+//   - completion_tokens: the generated deltas forwarded so far (content,
+//     reasoning or tool-call fragments). The engines here send one token per
+//     delta, so this is a count of tokens seen, not an engine-reported figure.
+//     A running engine count wins when it is higher.
+//   - prompt_tokens: only when the engine reported a running count mid-stream
+//     (vLLM continuous usage stats, requested for vLLM streams below). Absent
+//     otherwise, never a guessed 0; total_tokens is present only with it.
+//
+// A stream that never produced a frame, and any buffered request, has no usage.
+
+// streamProgress records what a streamed engine response produced so far.
+type streamProgress struct {
+	read    bool         // the engine sent at least one frame
+	deltas  int          // generated deltas forwarded to the stream
+	running *engineUsage // the engine's latest running usage, if it reports one
+}
+
+func (p *streamProgress) frame() { p.read = true }
+func (p *streamProgress) delta() { p.deltas++ }
+
+// observe keeps the latest usage the engine reported on a chunk.
+func (p *streamProgress) observe(u *engineUsage) {
+	if u != nil {
+		p.running = u
+	}
+}
+
+// usage returns the usage counted up to the stop, or nil when the engine sent
+// nothing. Unknown counts are omitted.
+func (p *streamProgress) usage() map[string]any {
+	if p == nil || !p.read {
+		return nil
+	}
+	completion := p.deltas
+	out := map[string]any{}
+	if u := p.running; u != nil {
+		if u.CompletionTokens > completion {
+			completion = u.CompletionTokens
+		}
+		if u.PromptTokens > 0 {
+			out["prompt_tokens"] = u.PromptTokens
+			out["total_tokens"] = u.PromptTokens + completion
+		}
+		if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil && *u.PromptTokensDetails.CachedTokens >= 0 {
+			out["prompt_tokens_details"] = map[string]any{"cached_tokens": *u.PromptTokensDetails.CachedTokens}
+		}
+	}
+	out["completion_tokens"] = completion
+	return out
+}
+
+// requestRunningUsage asks vLLM to put a running usage object on every
+// streamed chunk (stream_options.continuous_usage_stats), so a stream stopped
+// mid-generation still knows its prompt and completion counts. Only vLLM: other
+// engines do not document the option.
+func requestRunningUsage(reqPayload map[string]any, backend string) {
+	if backend != "vllm" {
+		return
+	}
+	if opts, ok := reqPayload["stream_options"].(map[string]any); ok {
+		opts["continuous_usage_stats"] = true
+	}
+}
+
+// partialUsage returns the usage a stopped job's result carries, or nil.
+func partialUsage(result *JobResult) map[string]any {
+	if result == nil || result.Output == nil {
+		return nil
+	}
+	u, _ := result.Output["usage"].(map[string]any)
+	return u
+}

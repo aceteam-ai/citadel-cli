@@ -67,7 +67,7 @@ func TestDocumentParseAckScopeDoesNotReachOtherJobTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer source.Close()
-	id := enqueueTestJob(t, raw, queue, map[string]any{"jobId": "other", "type": JobTypeLLMInference, "payload": `{}`})
+	id := enqueueTestJob(t, raw, queue, map[string]any{"jobId": "other", "type": JobTypeServiceStatus, "payload": `{}`})
 	job, err := source.Next(ctx)
 	if err != nil || job == nil {
 		t.Fatal("fixture job not read")
