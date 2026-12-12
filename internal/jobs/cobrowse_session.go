@@ -60,6 +60,7 @@ const (
 	CobrowseSessionActionSelect        = "select"
 	CobrowseSessionActionKey           = "key"
 	CobrowseSessionActionScroll        = "scroll"
+	CobrowseSessionActionSetViewport   = "set_viewport"
 	CobrowseSessionActionExtract       = "extract"
 	// Driver arbitration actions (issue #978): hand a session's scripting
 	// control to the human, or return it to the agent.
@@ -141,6 +142,8 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		} else {
 			err = run()
 		}
+	case CobrowseSessionActionSetViewport:
+		err = run()
 	default:
 		if target != "" {
 			return nil, fmt.Errorf("target_id is not supported for %s", action)
@@ -199,7 +202,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 
 	switch action {
 	case "capabilities":
-		features := []string{}
+		features := []string{"viewport"}
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
@@ -265,6 +268,21 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, fmt.Errorf("navigate requires a 'url' field")
 		}
 		st, err := mgr.Navigate(id, url)
+		if err != nil {
+			return nil, err
+		}
+		return sessionStatusResult(st)
+
+	case CobrowseSessionActionSetViewport:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("set_viewport requires a 'session_id' field")
+		}
+		width, height, _, err := parseCobrowseViewport(job.Payload, true)
+		if err != nil {
+			return nil, err
+		}
+		st, err := mgr.SetViewportForTarget(id, job.Payload["target_id"], width, height)
 		if err != nil {
 			return nil, err
 		}
@@ -614,9 +632,18 @@ func parseAttrNames(raw string) []string {
 // would look like "logged out" and break the persistence contract. With no
 // "profile" field it launches a throwaway session exactly as before.
 func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte, error) {
+	width, height, hasViewport, err := parseCobrowseViewport(job.Payload, false)
+	if err != nil {
+		return nil, err
+	}
 	name := job.Payload["profile"]
 	if name == "" {
-		st, err := mgr.StartSession(job.Payload["url"])
+		var st platform.CobrowseSessionStatus
+		if hasViewport {
+			st, err = mgr.StartSessionWithViewport(job.Payload["url"], nil, width, height)
+		} else {
+			st, err = mgr.StartSession(job.Payload["url"])
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -646,7 +673,12 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 	}
 	// Ownership of handle transfers to the manager, which guarantees Close on every
 	// path (including a failed start), so there is no Close to do here.
-	st, err := mgr.StartSessionWithProfile(job.Payload["url"], handle)
+	var st platform.CobrowseSessionStatus
+	if hasViewport {
+		st, err = mgr.StartSessionWithViewport(job.Payload["url"], handle, width, height)
+	} else {
+		st, err = mgr.StartSessionWithProfile(job.Payload["url"], handle)
+	}
 	if err != nil {
 		return nil, err
 	}
