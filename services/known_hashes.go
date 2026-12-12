@@ -194,6 +194,9 @@ var KnownComposeHashes = map[string]map[string]bool{
 		"baa1d24e1729af469aaf3cd6b7e171b73dcf8e99dfce99cb8209fa83bbc9b387": true,
 		// citadel-cli#1188: explicit docker.io registry for Podman.
 		"a1d9dc59a39103e6a2fcc971a748ea7da3d070bca5927cb2c05a4dc8c209bf8c": true,
+		// citadel-cli#2347: build a derived image from the digest-pinned base
+		// and install the modeling code's missing addict/matplotlib packages.
+		"8dcd56ce662a1f640d578713b7ce30b093e0114199ea023751a77a8e8f3e8c2c": true,
 	},
 	"omnivoice": {
 		"5a58ceded5200f2dd1d67a199b407edddd3bfe1bd91dd2700cbbed55ee2abe39": true,
