@@ -711,16 +711,16 @@ func (m *CobrowseSessionManager) recoverSessions() {
 			s.startedAt = t
 		}
 		sweepProtected.Store(dir, struct{}{})
-		m.mu.Lock()
-		if _, exists := m.sessions[rec.ID]; !exists {
-			m.sessions[rec.ID] = s
-		}
-		m.mu.Unlock()
 		if rec.ViewportConfigured {
 			if err := s.restoreViewport(rec.ViewportWidth, rec.ViewportHeight); err != nil {
 				log.Printf("[cobrowse] could not restore viewport for session %s: %v", rec.ID, err)
 			}
 		}
+		m.mu.Lock()
+		if _, exists := m.sessions[rec.ID]; !exists {
+			m.sessions[rec.ID] = s
+		}
+		m.mu.Unlock()
 		writeSessionPidfile(dir, os.Getpid(), rec.BrowserPID, rec.XvfbPID, currentProcessStartToken())
 		s.persistRecord()
 		// Tracking sessions get the watcher too: it follows the active page
