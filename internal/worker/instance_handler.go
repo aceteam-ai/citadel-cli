@@ -1,12 +1,10 @@
 // internal/worker/instance_handler.go
 //
-// INSTANCE_* job handlers: EC2-style instance
-// provisioning as a fabric capability. The platform dispatches org-scoped
-// INSTANCE_PROVISION / INSTANCE_START / INSTANCE_STOP / INSTANCE_SUSPEND /
-// INSTANCE_RESUME / INSTANCE_SNAPSHOT / INSTANCE_DESTROY / INSTANCE_STATUS jobs
-// to nodes advertising the `hypervisor:proxmox` capability tag; this handler
-// drives the local hypervisor through an injected provider (the live one wraps
-// internal/proxmox.Provisioner).
+// INSTANCE_* job handlers: EC2-style instance provisioning as a fabric
+// capability. Provision, start, resume and status can arrive on a hypervisor
+// capability queue. Stop, suspend, snapshot and destroy require a per-node
+// stream. This handler drives the local hypervisor through an injected provider
+// (the live one wraps internal/proxmox.Provisioner).
 //
 // Suspend/resume/snapshot back scale-to-zero + snapshot/fork: suspend releases
 // the guest (to disk when to_disk is set), resume brings it back, and snapshot
@@ -22,12 +20,13 @@
 // shared org shell pool is refused (fail closed), mirroring MODULE_SET /
 // AGENT_UPDATE's privilege gating.
 //
-// Decision: the destructive operations (INSTANCE_STOP / INSTANCE_DESTROY) are
-// accepted ONLY on this node's per-node stream and only when the payload's
-// node_id equals this node's id. Provision/start/status may still arrive on the
-// hypervisor capability queue: the provisioner guard binds every mutating
-// operation to an instance id this hypervisor provisioned. If the handler has
-// no node id, destructive jobs fail closed rather than trusting a shared queue.
+// Decision: operations that interrupt a guest (INSTANCE_STOP /
+// INSTANCE_SUSPEND / INSTANCE_DESTROY) or copy its disk (INSTANCE_SNAPSHOT)
+// are accepted only on this node's per-node stream and only when the payload's
+// node_id equals this node's id. Provision/start/resume/status may still arrive
+// on the hypervisor capability queue: the provisioner guard binds every
+// mutating operation to an instance id this hypervisor provisioned. If the
+// handler has no node id, gated jobs fail closed.
 package worker
 
 import (
@@ -64,8 +63,8 @@ type InstanceHandlerConfig struct {
 	// node whose proxmox.json appears/changes after startup picks it up, and so
 	// unconfigured nodes fail jobs with a clear message instead of at boot.
 	Provider func() (InstanceProvider, error)
-	// NodeID is this node's own id. Destructive lifecycle jobs must carry it in
-	// the payload; an empty NodeID makes those jobs fail closed.
+	// NodeID is this node's own id. Node-gated jobs must carry it in the
+	// payload; an empty NodeID makes those jobs fail closed.
 	NodeID string
 	// Log reports progress. Nil is a no-op.
 	Log func(format string, args ...any)
@@ -330,10 +329,15 @@ func isInstanceQueue(sourceQueue string) bool {
 }
 
 // isDestructiveInstanceJob reports whether a job type needs the stricter
-// per-node + payload-node-id gate. Destroy and stop tear down or interrupt a
-// guest; provision/start/status remain routable on the capability queue.
+// per-node + payload-node-id gate. Stop, suspend and destroy interrupt a guest;
+// snapshot copies its disk into a new template.
 func isDestructiveInstanceJob(jobType string) bool {
-	return jobType == JobTypeInstanceStop || jobType == JobTypeInstanceDestroy
+	switch jobType {
+	case JobTypeInstanceStop, JobTypeInstanceSuspend, JobTypeInstanceSnapshot, JobTypeInstanceDestroy:
+		return true
+	default:
+		return false
+	}
 }
 
 // authorizeNode applies the destructive-job routing decision documented in the
