@@ -14,7 +14,7 @@ draft; publication remains a third, explicit human decision.
    that keychain exists, the script requires exactly one valid matching identity
    there and does not search login. Until the dedicated keychain is installed,
    it uses the current login keychain with a fixed notice; this temporary
-   fallback remains available for the manual signing flow. Verify the identity locally with
+   fallback will be removed after native setup. Verify the identity locally with
    `security find-identity -v -p codesigning`.
 2. Store notary credentials in the selected keychain under the profile name
    `citadel-notary` with
@@ -34,7 +34,8 @@ draft; publication remains a third, explicit human decision.
    `~/.config/citadel-release/stage-a-attestation-ed25519.pub.pem`, outside
    the repository. Neither key may be an updater-trusted release key. The
    private file must be regular and accessible only to its owner. Provision
-   these files manually; the release command does not create keys.
+   these files manually until the setup helper lands; the release command
+   does not create keys.
 5. On the release machine, pin the expected 10-character Apple team ID in
    `~/.config/citadel-release/expected-apple-team-id`. Keep the file owned by
    the release operator and not writable by group or others. The value comes
@@ -62,7 +63,7 @@ access and the local Go version against `go.mod` with automatic toolchain
 download disabled. It removes the temporary copy and never selects or changes
 a draft release. Each failure reports a fixed reason without tool output.
 The Apple-only path also takes a fixed per-user stage A lock before it can
-make a network write; a concurrent manual run refuses without
+make a network write; a concurrent manual or agent run refuses without
 touching the draft.
 
 ```bash
