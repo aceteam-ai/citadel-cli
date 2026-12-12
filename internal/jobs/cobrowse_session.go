@@ -614,6 +614,12 @@ func parseAttrNames(raw string) []string {
 // would look like "logged out" and break the persistence contract. With no
 // "profile" field it launches a throwaway session exactly as before.
 func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte, error) {
+	// Account ownership has no authenticated source in the job envelope. Refuse
+	// this key even when called outside the recovery router, so a future routing
+	// change cannot turn client-supplied payload into suspend authority.
+	if _, supplied := job.Payload["owner_user_id"]; supplied {
+		return nil, fmt.Errorf("browser session owner assertion is unavailable")
+	}
 	name := job.Payload["profile"]
 	if name == "" {
 		st, err := mgr.StartSession(job.Payload["url"])
@@ -694,6 +700,11 @@ func sessionScreenshotResult(img string, st platform.CobrowseSessionStatus, page
 // sessionStatusResult marshals one session's status (plus stream endpoint) to
 // JSON output bytes.
 func sessionStatusResult(st platform.CobrowseSessionStatus) ([]byte, error) {
+	switch st.State {
+	case platform.SessionSuspending, platform.SessionSuspended, platform.SessionResuming, platform.SessionExpired:
+		// A retained lifecycle record is not a usable viewer endpoint.
+		return json.Marshal(st)
+	}
 	out, err := json.Marshal(sessionResult{
 		CobrowseSessionStatus: st,
 		Stream: sessionStreamInfo{

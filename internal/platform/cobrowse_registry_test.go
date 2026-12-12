@@ -146,6 +146,7 @@ func TestRestartReadoptsSameSessionID(t *testing.T) {
 	if !ok {
 		t.Fatal("session was not re-adopted")
 	}
+	env.joinObserver(t, m2, id)
 	if st.ID != id || st.State != SessionRunning || st.DebugPort != 9001 {
 		t.Fatalf("unexpected status: %+v", st)
 	}
@@ -227,11 +228,14 @@ func TestUnadoptableLiveRecordBecomesExpiredWithReason(t *testing.T) {
 
 	m1 := adoptMgr(base)
 	m1.Recover() // pre-restart view, adopts the live record
+	env.joinObserver(t, m1, id)
 	if err := func() error { m1.prepareSelfRestart(EndedReasonNodeUpdate, "to v9.9.9"); return nil }(); err != nil {
 		t.Fatal(err)
 	}
 	// The restart killed the browser.
+	env.mu.Lock()
 	env.procs[100001] = fakeProc{11, false}
+	env.mu.Unlock()
 	m2 := adoptMgr(base)
 	if _, ok := m2.SessionStatus(id); ok {
 		t.Fatal("dead session must not be adopted")
@@ -367,11 +371,12 @@ func TestNoSessionsNoRecordsNoBusy(t *testing.T) {
 }
 
 func TestBusyOnHandoff(t *testing.T) {
-	newAdoptEnv(t)
+	env := newAdoptEnv(t)
 	base := trustedBaseDir(t)
 	id := startOne(t, base)
 	m := adoptMgr(base)
 	m.Recover()
+	env.joinObserver(t, m, id)
 	if len(m.BusySessions()) != 0 {
 		t.Fatal("plain running session must not be busy")
 	}
@@ -387,6 +392,7 @@ func TestBusyOnHandoff(t *testing.T) {
 		t.Fatal("not recovered until first use")
 	}
 	m3.Recover()
+	env.joinObserver(t, m3, id)
 	if b := m3.BusySessions(); len(b) != 1 {
 		t.Fatalf("handoff lost across restart: %+v", b)
 	}
@@ -573,7 +579,7 @@ func TestStaleTmpFilesCleaned(t *testing.T) {
 func TestRecoveryRetainsPerSessionTargetMode(t *testing.T) {
 	for _, tracking := range []bool{false, true} {
 		t.Run(fmt.Sprint(tracking), func(t *testing.T) {
-			_ = newAdoptEnv(t)
+			env := newAdoptEnv(t)
 			(&fakeLauncher{}).install(t)
 			base := trustedBaseDir(t)
 			before := adoptMgr(base)
@@ -598,6 +604,7 @@ func TestRecoveryRetainsPerSessionTargetMode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			env.joinObserver(t, after, st.ID)
 			s.persistRecord()
 			rec, err = loadRecord(after.registryDir(), st.ID)
 			if err != nil || rec.Tracking != tracking {

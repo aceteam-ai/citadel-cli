@@ -308,7 +308,11 @@ func (s *cobrowseSession) finishRecoveryCleanup(proc *cobrowseProc) error {
 		}
 	}
 	if regDir != "" {
-		deleteRecord(regDir, s.id)
+		// The delete retains lifecycle metadata it cannot prove is a plain live
+		// record; keep custody so a retry sees it rather than confirming early.
+		if err := deleteRecord(regDir, s.id); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	s.proc = nil
