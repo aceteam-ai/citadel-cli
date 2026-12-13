@@ -49,8 +49,15 @@ func (h *CobrowseSessionHandler) recoverJob(action string, job *nexus.Job, mgr *
 	scope := cobrowserecovery.Scope{JobID: id, Node: h.recoveryNodeID, Org: p["caller_org_id"], Owner: p["owner_user_id"]}
 	digest := ""
 	if action == "start" {
-		var err error
-		digest, err = cobrowserecovery.Digest(p["url"], p["profile"])
+		width, height, hasViewport, err := parseCobrowseViewport(p, false)
+		if err != nil {
+			return nil, err
+		}
+		if hasViewport {
+			digest, err = cobrowserecovery.Digest(p["url"], p["profile"], fmt.Sprintf("viewport:%d:%d", width, height))
+		} else {
+			digest, err = cobrowserecovery.Digest(p["url"], p["profile"])
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -100,12 +107,15 @@ func (b *nodeRecoveryBrowser) Start(id string) (bool, error) {
 	if err := platform.ValidateCobrowseURL(p["url"]); err != nil {
 		return false, cobrowserecovery.ErrConflict
 	}
+	width, height, hasViewport, err := parseCobrowseViewport(p, false)
+	if err != nil {
+		return false, cobrowserecovery.ErrConflict
+	}
 	var handle *cobrowseprofile.Handle
 	if p["profile"] != "" {
 		if p["pin"] == "" {
 			return false, cobrowserecovery.ErrConflict
 		}
-		var err error
 		handle, err = cobrowseprofile.OpenHandle(b.root, p["profile"], p["pin"], nodevault.Open(b.root))
 		if err != nil {
 			return false, cobrowserecovery.ErrConflict
@@ -116,7 +126,11 @@ func (b *nodeRecoveryBrowser) Start(id string) (bool, error) {
 	if handle != nil {
 		profile = handle
 	}
-	_, err := b.manager.StartRecoverySessionWithID(id, p["url"], profile)
+	if hasViewport {
+		_, err = b.manager.StartRecoverySessionWithViewport(id, p["url"], profile, width, height)
+	} else {
+		_, err = b.manager.StartRecoverySessionWithID(id, p["url"], profile)
+	}
 	// A refusal before a session slot was taken (bad handle, address policy,
 	// session limit) cannot have left a browser: the launch was not attempted.
 	// Every other error may have, so it stays unknown for recovery.
