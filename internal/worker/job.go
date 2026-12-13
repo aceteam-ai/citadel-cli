@@ -368,6 +368,7 @@ var allKnownJobTypes = []string{
 	JobTypeToolchainEnsure,
 	JobTypeLaneOperation,
 	JobTypeSessionTranscriptRead,
+	JobTypeSessionSearch,
 	JobTypeUnexpose,
 	JobTypeMeetingJoin,
 	JobTypeHuddleJoin,
