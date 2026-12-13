@@ -90,7 +90,13 @@ type Declaration struct {
 type Snapshot struct {
 	FileRevision string
 	Sessions     []Declaration
+	RemoteSearch *bool
 }
+
+// RemoteSearchEnabled is opt-in: remote session search runs only when
+// sessions.yaml sets remote_search: true. An absent setting or an absent file
+// leaves it off, so upgrading a node never enables it.
+func (s Snapshot) RemoteSearchEnabled() bool { return s.RemoteSearch != nil && *s.RemoteSearch }
 
 func (s Snapshot) Lookup(name string) (Declaration, bool) {
 	for _, d := range s.Sessions {
