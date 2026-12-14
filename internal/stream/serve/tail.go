@@ -3,6 +3,8 @@ package serve
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -19,6 +21,7 @@ const (
 	tailPoll       = time.Second
 	tailChunk      = 64 << 10
 	maxRotatedScan = 4096
+	maxPrefixBytes = 4096
 )
 
 // tailer follows one allowlisted file. Its position is (inode, offset), and
@@ -37,12 +40,14 @@ type tailer struct {
 }
 
 type lineReader struct {
-	f          *os.File
-	ino        uint64
-	off        int64 // just past the last complete line handed on
-	read       int64 // descriptor position
-	buf        []byte
-	discarding bool
+	f           *os.File
+	ino         uint64
+	off         int64 // just past the last complete line handed on
+	read        int64 // descriptor position
+	buf         []byte
+	discarding  bool
+	prefixBytes int64
+	prefixHash  string
 }
 
 func (t *tailer) run(ctx context.Context) error {
@@ -61,7 +66,7 @@ func (t *tailer) run(ctx context.Context) error {
 		return err
 	}
 	defer func() { r.f.Close() }()
-	if err := send(ctx, t.out, item{source: t.idx, positionOnly: true, pos: Position{Path: t.path, Inode: r.ino, Offset: r.off}}); err != nil {
+	if err := send(ctx, t.out, item{source: t.idx, positionOnly: true, pos: t.position(r, r.off)}); err != nil {
 		return err
 	}
 	ticker := time.NewTicker(t.poll)
@@ -142,7 +147,7 @@ func (t *tailer) initial(ctx context.Context) (*lineReader, error) {
 	base := filepath.Base(t.path)
 	cur, curIno, curErr := t.open(base)
 	if t.start != nil && t.start.Path == t.path && t.start.Inode != 0 {
-		if curErr == nil && curIno == t.start.Inode {
+		if curErr == nil && curIno == t.start.Inode && matchesPrefix(cur, *t.start) {
 			if size := fileSize(cur); size < t.start.Offset {
 				t.stats.gap(GapTruncated)
 				return &lineReader{f: cur, ino: curIno}, nil
@@ -151,7 +156,7 @@ func (t *tailer) initial(ctx context.Context) (*lineReader, error) {
 				cur.Close()
 				return nil, err
 			}
-			return &lineReader{f: cur, ino: curIno, off: t.start.Offset, read: t.start.Offset}, nil
+			return &lineReader{f: cur, ino: curIno, off: t.start.Offset, read: t.start.Offset, prefixBytes: t.start.PrefixBytes, prefixHash: t.start.PrefixSHA256}, nil
 		}
 		if err := t.drainPredecessor(ctx); err != nil {
 			if curErr == nil {
@@ -175,6 +180,34 @@ func (t *tailer) initial(ctx context.Context) (*lineReader, error) {
 	}
 	// A file that appears after the stream started is entirely new data.
 	return t.waitForFile(ctx)
+}
+
+// The prefix is immutable while a log grows. It distinguishes a checkpointed
+// file from a later file that happens to receive the same inode. Older
+// checkpoints without an anchor cannot safely resume a predecessor.
+func matchesPrefix(f *os.File, p Position) bool {
+	if p.Offset <= 0 || p.PrefixBytes <= 0 || p.PrefixBytes > maxPrefixBytes || p.PrefixBytes > p.Offset || len(p.PrefixSHA256) != sha256.Size*2 {
+		return false
+	}
+	buf := make([]byte, p.PrefixBytes)
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		return false
+	}
+	sum := sha256.Sum256(buf)
+	return hex.EncodeToString(sum[:]) == p.PrefixSHA256
+}
+
+func (t *tailer) position(r *lineReader, offset int64) Position {
+	if n := min(offset, maxPrefixBytes); n > 0 && n > r.prefixBytes {
+		buf := make([]byte, n)
+		if _, err := r.f.ReadAt(buf, 0); err == nil {
+			sum := sha256.Sum256(buf)
+			r.prefixBytes, r.prefixHash = n, hex.EncodeToString(sum[:])
+		} else {
+			r.prefixBytes, r.prefixHash = 0, ""
+		}
+	}
+	return Position{Path: t.path, Inode: r.ino, Offset: offset, PrefixBytes: r.prefixBytes, PrefixSHA256: r.prefixHash}
 }
 
 // drainPredecessor reads the rest of the file the checkpoint pointed at, if
@@ -202,7 +235,7 @@ func (t *tailer) drainPredecessor(ctx context.Context) error {
 				continue
 			}
 			f, ino, err := t.open(e.Name())
-			if err != nil || ino != t.start.Inode {
+			if err != nil || ino != t.start.Inode || !matchesPrefix(f, *t.start) {
 				if f != nil {
 					f.Close()
 				}
@@ -270,6 +303,7 @@ func (t *tailer) checkRotation(ctx context.Context, r *lineReader) (*lineReader,
 				return nil, err
 			}
 			r.off, r.read, r.buf, r.discarding = 0, 0, nil, false
+			r.prefixBytes, r.prefixHash = 0, ""
 		}
 		return r, nil
 	}
@@ -382,7 +416,7 @@ func (t *tailer) emitAt(ctx context.Context, r *lineReader, line []byte, start i
 		source:   t.idx,
 		line:     string(line),
 		oversize: oversize,
-		pos:      Position{Path: t.path, Inode: r.ino, Offset: resume},
+		pos:      t.position(r, resume),
 		ref:      strconv.FormatUint(r.ino, 10) + ":" + strconv.FormatInt(start, 10),
 		at:       time.Now(),
 	})
