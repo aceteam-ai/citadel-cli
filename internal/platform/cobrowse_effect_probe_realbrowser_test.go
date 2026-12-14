@@ -19,6 +19,7 @@ import (
 func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	t.Helper()
 	var posts atomic.Int64
+	var documentSeen atomic.Bool
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/post" {
 			posts.Add(1)
@@ -132,6 +133,9 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 					continue
 				}
 				event := paused{p.RequestID, msg.SessionID, p.Request.Method, p.Request.URL, p.ResourceType}
+				if event.url == page.URL && event.method == "GET" && event.resource == "Document" {
+					documentSeen.Store(true)
+				}
 				if p.Request.Method == "POST" {
 					held <- event
 					continue
@@ -163,6 +167,9 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 		return err == nil && got.Text == "send"
 	}) {
 		t.Fatal("fixture page did not load")
+	}
+	if !documentSeen.Load() {
+		t.Fatal("top-level GET navigation was not observed by Fetch")
 	}
 	if _, err := m.Click(st.ID, "#post", nil, nil); err != nil {
 		t.Fatal(err)
