@@ -38,6 +38,7 @@ func TestFingerprintBindsRequestAndBody(t *testing.T) {
 	key := [32]byte{1, 2, 3}
 	first := Fingerprint(key, "session", "request", 1, "POST", "https://example.com/submit", []byte("one"))
 	for _, changed := range [][32]byte{
+		Fingerprint([32]byte{4, 5, 6}, "session", "request", 1, "POST", "https://example.com/submit", []byte("one")),
 		Fingerprint(key, "other", "request", 1, "POST", "https://example.com/submit", []byte("one")),
 		Fingerprint(key, "session", "other", 1, "POST", "https://example.com/submit", []byte("one")),
 		Fingerprint(key, "session", "request", 2, "POST", "https://example.com/submit", []byte("one")),
