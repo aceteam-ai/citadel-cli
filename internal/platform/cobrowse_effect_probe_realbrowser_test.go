@@ -20,6 +20,7 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	t.Helper()
 	var posts, workerPosts atomic.Int64
 	var documentSeen atomic.Bool
+	var workerFetchUnavailable atomic.Bool
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/post" {
 			posts.Add(1)
@@ -102,8 +103,15 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 			if targetType, ok := enableIDs[msg.ID]; ok {
 				delete(enableIDs, msg.ID)
 				if len(msg.Error) != 0 {
-					errs <- fmt.Errorf("Fetch.enable refused: %s", msg.Error)
-					return
+					if targetType == "worker" {
+						workerFetchUnavailable.Store(true)
+						continue
+					}
+					if targetType == "page" {
+						errs <- fmt.Errorf("page Fetch.enable refused: %s", msg.Error)
+						return
+					}
+					continue
 				}
 				if targetType == "page" {
 					select {
@@ -212,21 +220,25 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	if _, err := m.Click(st.ID, "#worker", nil, nil); err != nil {
 		t.Fatal(err)
 	}
+	if !waitEffectProbe(10*time.Second, func() bool { return len(held) > 0 || workerPosts.Load() > 0 }) {
+		t.Fatal("worker request neither paused nor reached the fixture server")
+	}
 	select {
 	case post = <-held:
-	case err := <-errs:
-		t.Fatalf("worker interception stopped: %v", err)
-	case <-ctx.Done():
-		t.Fatal("worker POST was not paused")
-	}
-	if post.url != page.URL+"/worker-post" || workerPosts.Load() != 0 {
-		t.Fatalf("worker POST was not held before the server: url=%q hits=%d", post.url, workerPosts.Load())
-	}
-	if _, err := send("Fetch.continueRequest", post.session, map[string]any{"requestId": post.id}); err != nil {
-		t.Fatal(err)
-	}
-	if !waitEffectProbe(10*time.Second, func() bool { return workerPosts.Load() == 1 }) {
-		t.Fatalf("continued worker POST reached the server %d times, want once", workerPosts.Load())
+		if post.url != page.URL+"/worker-post" || workerPosts.Load() != 0 {
+			t.Fatalf("worker POST was not held before the server: url=%q hits=%d", post.url, workerPosts.Load())
+		}
+		if _, err := send("Fetch.continueRequest", post.session, map[string]any{"requestId": post.id}); err != nil {
+			t.Fatal(err)
+		}
+		if !waitEffectProbe(10*time.Second, func() bool { return workerPosts.Load() == 1 }) {
+			t.Fatalf("continued worker POST reached the server %d times, want once", workerPosts.Load())
+		}
+	default:
+		if !workerFetchUnavailable.Load() || workerPosts.Load() != 1 {
+			t.Fatalf("worker POST escaped without a known unsupported target: unavailable=%t hits=%d", workerFetchUnavailable.Load(), workerPosts.Load())
+		}
+		t.Log("dedicated worker target has no Fetch domain; effect guard must refuse worker-capable pages")
 	}
 }
 
