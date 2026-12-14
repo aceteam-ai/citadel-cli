@@ -11,7 +11,8 @@ unchanged.
 | A click-triggered page POST pauses before the server receives it and continues once | Linux Chrome real-browser CI passed | Pending Windows Chrome and Edge |
 | Top-level GET navigation reaches the same page target's Fetch handler | Fixture added; CI pending | Ineligible until confirmed |
 | Out-of-process iframe and popup first request | Unproven | Ineligible |
-| Dedicated, shared, and restored service worker requests | Unproven | Ineligible |
+| Dedicated worker POST after a click | Fixture added; CI pending | Ineligible until confirmed |
+| Shared and restored service worker requests | Unproven | Ineligible |
 | Keepalive after unload and background sync | Unproven | Ineligible |
 | Redirect legs and off-site top-level navigation | Unproven | Ineligible |
 | Beacon, link ping, CSP and Reporting API traffic | Unproven | Ineligible |

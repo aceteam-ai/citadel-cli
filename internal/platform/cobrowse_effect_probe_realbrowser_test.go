@@ -18,7 +18,7 @@ import (
 // depend on. It is observe only: every request is continued unchanged.
 func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	t.Helper()
-	var posts atomic.Int64
+	var posts, workerPosts atomic.Int64
 	var documentSeen atomic.Bool
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/post" {
@@ -26,8 +26,18 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if r.URL.Path == "/worker-post" {
+			workerPosts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.URL.Path == "/worker.js" {
+			w.Header().Set("Content-Type", "text/javascript")
+			fmt.Fprint(w, `self.onmessage=()=>fetch('/worker-post',{method:'POST',body:'probe'})`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprint(w, `<!doctype html><button id="post" onclick="fetch('/post',{method:'POST',body:'probe'})">send</button>`)
+		fmt.Fprint(w, `<!doctype html><button id="post" onclick="fetch('/post',{method:'POST',body:'probe'})">send</button><button id="worker" onclick="const w=new Worker('/worker.js');w.postMessage('run')">worker</button>`)
 	}))
 	defer page.Close()
 
@@ -69,7 +79,7 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	held := make(chan paused, 1)
 	errs := make(chan error, 1)
 	go func() {
-		var enableID int64
+		enableIDs := map[int64]string{}
 		for {
 			_, raw, err := ws.ReadMessage()
 			if err != nil {
@@ -89,12 +99,18 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 			if err := json.Unmarshal(raw, &msg); err != nil {
 				continue
 			}
-			if msg.ID == enableID && enableID != 0 {
+			if targetType, ok := enableIDs[msg.ID]; ok {
+				delete(enableIDs, msg.ID)
 				if len(msg.Error) != 0 {
 					errs <- fmt.Errorf("Fetch.enable refused: %s", msg.Error)
 					return
 				}
-				armed <- struct{}{}
+				if targetType == "page" {
+					select {
+					case armed <- struct{}{}:
+					default:
+					}
+				}
 				continue
 			}
 			switch msg.Method {
@@ -108,17 +124,19 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 				if json.Unmarshal(msg.Params, &p) != nil || p.SessionID == "" {
 					continue
 				}
-				if p.TargetInfo.Type != "page" {
-					_, _ = send("Runtime.runIfWaitingForDebugger", p.SessionID, map[string]any{})
-					continue
-				}
-				enableID, err = send("Fetch.enable", p.SessionID, map[string]any{
+				// Related workers and out-of-process frames may need this
+				// setting again on their parent target.
+				_, _ = send("Target.setAutoAttach", p.SessionID, map[string]any{
+					"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
+				})
+				id, err := send("Fetch.enable", p.SessionID, map[string]any{
 					"patterns": []map[string]string{{"urlPattern": "*", "requestStage": "Request"}},
 				})
 				if err != nil {
 					errs <- err
 					return
 				}
+				enableIDs[id] = p.TargetInfo.Type
 				_, _ = send("Runtime.runIfWaitingForDebugger", p.SessionID, map[string]any{})
 			case "Fetch.requestPaused":
 				var p struct {
@@ -190,6 +208,25 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	}
 	if !waitEffectProbe(10*time.Second, func() bool { return posts.Load() == 1 }) {
 		t.Fatalf("continued POST reached the server %d times, want once", posts.Load())
+	}
+	if _, err := m.Click(st.ID, "#worker", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case post = <-held:
+	case err := <-errs:
+		t.Fatalf("worker interception stopped: %v", err)
+	case <-ctx.Done():
+		t.Fatal("worker POST was not paused")
+	}
+	if post.url != page.URL+"/worker-post" || workerPosts.Load() != 0 {
+		t.Fatalf("worker POST was not held before the server: url=%q hits=%d", post.url, workerPosts.Load())
+	}
+	if _, err := send("Fetch.continueRequest", post.session, map[string]any{"requestId": post.id}); err != nil {
+		t.Fatal(err)
+	}
+	if !waitEffectProbe(10*time.Second, func() bool { return workerPosts.Load() == 1 }) {
+		t.Fatalf("continued worker POST reached the server %d times, want once", workerPosts.Load())
 	}
 }
 
