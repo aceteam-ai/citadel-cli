@@ -1,12 +1,14 @@
 name: CI release draft
 
-# Only completed same-repository main push CI can initiate this write-capable
-# workflow. The helper repeats identity, merged-PR and all-check gates.
+# Only completed same-repository push CI on a release/** branch can initiate
+# this write-capable workflow (main never drafts a release). The helper derives
+# release/vX.Y.Z from the version in the commit and repeats the identity,
+# merged-PR and all-check gates against that exact branch.
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
-    branches: [main]
+    branches: ['release/**']
 
 permissions: {}
 concurrency:
@@ -19,6 +21,7 @@ jobs:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
+      startsWith(github.event.workflow_run.head_branch, 'release/') &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 75
