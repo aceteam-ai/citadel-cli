@@ -1,0 +1,198 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// runEffectProbeRealBrowser checks the CDP behavior that an effect guard would
+// depend on. It is observe only: every request is continued unchanged.
+func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
+	t.Helper()
+	var posts atomic.Int64
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/post" {
+			posts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!doctype html><button id="post" onclick="fetch('/post',{method:'POST',body:'probe'})">send</button>`)
+	}))
+	defer page.Close()
+
+	st, err := m.StartSession("about:blank")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Stop(st.ID) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	browserWS, err := fetchCDPBrowserWSContext(ctx, st.DebugPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, _, err := websocket.DefaultDialer.DialContext(ctx, browserWS, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	ws.SetReadLimit(1 << 20)
+
+	var sendMu sync.Mutex
+	var nextID atomic.Int64
+	send := func(method, sessionID string, params map[string]any) (int64, error) {
+		id := nextID.Add(1)
+		msg := map[string]any{"id": id, "method": method, "params": params}
+		if sessionID != "" {
+			msg["sessionId"] = sessionID
+		}
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return id, ws.WriteJSON(msg)
+	}
+	type paused struct {
+		id, session, method, url, resource string
+	}
+	armed := make(chan struct{}, 1)
+	held := make(chan paused, 1)
+	errs := make(chan error, 1)
+	go func() {
+		var enableID int64
+		for {
+			_, raw, err := ws.ReadMessage()
+			if err != nil {
+				select {
+				case errs <- err:
+				default:
+				}
+				return
+			}
+			var msg struct {
+				ID        int64           `json:"id"`
+				Method    string          `json:"method"`
+				SessionID string          `json:"sessionId"`
+				Params    json.RawMessage `json:"params"`
+				Error     json.RawMessage `json:"error"`
+			}
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				continue
+			}
+			if msg.ID == enableID && enableID != 0 {
+				if len(msg.Error) != 0 {
+					errs <- fmt.Errorf("Fetch.enable refused: %s", msg.Error)
+					return
+				}
+				armed <- struct{}{}
+				continue
+			}
+			switch msg.Method {
+			case "Target.attachedToTarget":
+				var p struct {
+					SessionID  string `json:"sessionId"`
+					TargetInfo struct {
+						Type string `json:"type"`
+					} `json:"targetInfo"`
+				}
+				if json.Unmarshal(msg.Params, &p) != nil || p.SessionID == "" {
+					continue
+				}
+				if p.TargetInfo.Type != "page" {
+					_, _ = send("Runtime.runIfWaitingForDebugger", p.SessionID, map[string]any{})
+					continue
+				}
+				enableID, err = send("Fetch.enable", p.SessionID, map[string]any{
+					"patterns": []map[string]string{{"urlPattern": "*", "requestStage": "Request"}},
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+				_, _ = send("Runtime.runIfWaitingForDebugger", p.SessionID, map[string]any{})
+			case "Fetch.requestPaused":
+				var p struct {
+					RequestID    string `json:"requestId"`
+					ResourceType string `json:"resourceType"`
+					Request      struct {
+						Method string `json:"method"`
+						URL    string `json:"url"`
+					} `json:"request"`
+				}
+				if json.Unmarshal(msg.Params, &p) != nil || p.RequestID == "" {
+					continue
+				}
+				event := paused{p.RequestID, msg.SessionID, p.Request.Method, p.Request.URL, p.ResourceType}
+				if p.Request.Method == "POST" {
+					held <- event
+					continue
+				}
+				if _, err := send("Fetch.continueRequest", msg.SessionID, map[string]any{"requestId": p.RequestID}); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}
+	}()
+	if _, err := send("Target.setAutoAttach", "", map[string]any{
+		"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-armed:
+	case err := <-errs:
+		t.Fatalf("browser interception setup: %v", err)
+	case <-ctx.Done():
+		t.Fatal("existing page was not attached and armed")
+	}
+	if _, err := m.Navigate(st.ID, page.URL); err != nil {
+		t.Fatal(err)
+	}
+	if !waitEffectProbe(10*time.Second, func() bool {
+		got, err := m.ExtractBounded(st.ID, "#post", nil, 100)
+		return err == nil && got.Text == "send"
+	}) {
+		t.Fatal("fixture page did not load")
+	}
+	if _, err := m.Click(st.ID, "#post", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var post paused
+	select {
+	case post = <-held:
+	case err := <-errs:
+		t.Fatalf("interception stopped: %v", err)
+	case <-ctx.Done():
+		t.Fatal("click POST was not paused")
+	}
+	if post.url != page.URL+"/post" || post.resource == "" || posts.Load() != 0 {
+		t.Fatalf("POST was not held before the server: method=%q resource=%q hits=%d", post.method, post.resource, posts.Load())
+	}
+	if _, err := send("Fetch.continueRequest", post.session, map[string]any{"requestId": post.id}); err != nil {
+		t.Fatal(err)
+	}
+	if !waitEffectProbe(10*time.Second, func() bool { return posts.Load() == 1 }) {
+		t.Fatalf("continued POST reached the server %d times, want once", posts.Load())
+	}
+}
+
+func waitEffectProbe(limit time.Duration, ready func() bool) bool {
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		if ready() {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return ready()
+}
