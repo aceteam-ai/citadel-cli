@@ -863,7 +863,23 @@ The release script handles:
 
 **Why this matters:** The `citadel update` auto-updater downloads `checksums.txt` to verify binary integrity. If checksums are missing, nodes see `checksum fetch failed with status: 404 Not Found` and can't update.
 
-**Draft release order.** CI builds the unsigned draft; the maintainer then runs,
+**Release branch.** Each release is cut onto its own `release/vX.Y.Z` branch,
+so main never freezes and never carries the version bump (main's `VERSION` file
+is informational). `scripts/release.sh --cut X.Y.Z` (`release_draft.cut`)
+requires green checks at fresh `origin/main`, refuses an existing branch, tag
+or release, pushes the branch and opens a VERSION-only bump PR into it. Merge
+any release fix into the branch before that bump PR. `release_draft.release_branch`
+derives the branch from the tag, and `clean_release_branch` makes every stage
+(CI draft, Apple, Windows, sign, publish) require a clean checkout equal to
+fresh `origin/release/vX.Y.Z`, a CI run with that `head_branch`, and a bump PR
+whose base is that branch. Never run a stage from main. The `--legacy` engine is
+unchanged and still tags from main. The cut, the draft and every signing stage
+also refuse unless `release/vX.Y.Z` has the admin-set ruleset
+(`release_draft.require_release_ruleset`), and sign requires the checkout to equal
+the draft's source commit exactly. Tags now sit on release branches that main never
+reaches, so `build.sh`/`build.ps1` label dev builds from the newest `v*` tag. See [docs/release-signing.md](docs/release-signing.md).
+
+**Draft release order.** After the cut and bump merge, CI builds the unsigned draft; the maintainer then runs,
 in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
 (`scripts/sign-windows-draft.sh`), `scripts/release.sh --sign-draft`, then
 `--publish-draft`. The two platform stages may swap places, and neither is
