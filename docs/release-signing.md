@@ -79,8 +79,22 @@ moving and cannot make an in-flight draft unsignable.
    `VERSION`-only bump PR whose base is that branch. Land any release fix on
    `release/vX.Y.Z` (by cherry-pick through a PR) **before** merging the bump
    PR; the bump merge is the release trigger and must be the branch's last
-   commit. A ruleset for `release/**` should limit creation and push to admins
-   and require PRs with Build + Test (a manual repository setting).
+   commit.
+
+   **Required ruleset (admin setting, refused without it).** A ruleset on
+   `refs/heads/release/**` must restrict creation (bypass: admins only),
+   restrict deletion, block force pushes, require a pull request, and require
+   the `Build + Test` status check. `release-bump/**` is deliberately outside
+   that pattern. A release branch is the trust anchor of its release (each
+   stage runs that branch's own scripts), so `require_release_ruleset` reads
+   `GET repos/<repo>/rules/branches/release/vX.Y.Z` and refuses unless
+   `creation`, `deletion`, `non_fast_forward`, `pull_request` and
+   `required_status_checks` (including `Build + Test`) are all present. It runs
+   in the cut, the CI draft and every signing stage. Because those run the
+   branch's own code, the same check is repeated by a step in
+   `release-draft.yml`, which loads from the default branch and so cannot be
+   changed by the branch. The ruleset itself is the control; the script checks
+   are tripwires against misconfiguration.
 
    A cut is not re-runnable once its first push has happened. If a later step
    fails (the bump-branch push or the PR creation), the rerun refuses because
@@ -189,7 +203,8 @@ draft: GitHub allows a draft release for a tag that does not exist yet and
 creates the lightweight tag at `target_commitish` on publication. The admin's
 `--publish-draft` operation is therefore the single place a release tag is
 created. Before publishing, sign mode requires the draft target to equal the
-receipt commit, that commit to be an ancestor of fresh origin/release/vX.Y.Z, and no
+receipt commit, the checkout to equal both that commit and fresh origin/release/vX.Y.Z
+(a commit landed after the draft is refused; cut a new release), and no
 remote tag of that name to exist, checked again immediately before the publish
 call. After publishing it requires the new tag to be a lightweight ref at
 exactly the receipt commit.
@@ -232,6 +247,10 @@ owner-controlled backup.
   appropriate. A draft is never overwritten: to rebuild, delete the draft
   explicitly and cut the next version, since the bump must be the branch's last
   commit and VERSION only increases. Main is not involved.
+- A release commit that changes anything but `VERSION` is refused at draft and
+  signing time (the diff against its parent), not only at cut time.
+- A branch without the required ruleset is refused by the cut, the draft and
+  every signing stage.
 - A stage run from main, from another release's branch, from a checkout that
   differs from fresh `origin/release/vX.Y.Z`, or against a CI run whose
   `head_branch` is not that branch, is refused.
