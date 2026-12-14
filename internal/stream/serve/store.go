@@ -40,10 +40,12 @@ CREATE INDEX IF NOT EXISTS alert_outbox_unsynced ON alert_outbox (stream_id, syn
 // past the last line the engine evaluated, on a specific inode. Syslog
 // sources have no replayable position and keep only their sequence number.
 type Position struct {
-	Path   string `json:"path,omitempty"`
-	Inode  uint64 `json:"inode,omitempty,string"`
-	Offset int64  `json:"offset,omitempty,string"`
-	Seq    uint64 `json:"seq,string"`
+	Path         string `json:"path,omitempty"`
+	Inode        uint64 `json:"inode,omitempty,string"`
+	Offset       int64  `json:"offset,omitempty,string"`
+	PrefixBytes  int64  `json:"prefix_bytes,omitempty"`
+	PrefixSHA256 string `json:"prefix_sha256,omitempty"`
+	Seq          uint64 `json:"seq,string"`
 }
 
 // Checkpoint is one atomic stream state: positions, engine and clock agree.

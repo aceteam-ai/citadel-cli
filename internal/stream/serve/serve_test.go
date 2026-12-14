@@ -151,6 +151,15 @@ func TestRestartNeverReadsAnUnrelatedFileThatReusedTheInode(t *testing.T) {
 	f := newFixture(t, nil)
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	stop := f.start(t, f.config(nil))
+	warmup, err := os.Stat(f.logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, "warmup cursor", func() bool {
+		s, err := RequestStatus(f.dir)
+		return err == nil && len(s.Streams) == 1 && len(s.Streams[0].Sources) == 1 &&
+			s.Streams[0].Sources[0].Resume != nil && s.Streams[0].Sources[0].Resume.Offset == warmup.Size()
+	})
 	if err := stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -160,14 +169,83 @@ func TestRestartNeverReadsAnUnrelatedFileThatReusedTheInode(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendLines(t, f.logPath, failLine("198.51.100.41", 2))
+	current, err := os.Stat(f.logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentInode, ok := fileInode(current)
+	if !ok {
+		t.Fatal("current file inode unavailable")
+	}
 	stop = f.start(t, f.config(nil))
 	defer stop()
-	waitFor(t, 5*time.Second, "alert from the new file", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 1 })
-	time.Sleep(200 * time.Millisecond)
+	waitFor(t, 10*time.Second, "new-file alert and published rotation gap", func() bool {
+		s, err := RequestStatus(f.dir)
+		return err == nil && len(s.Streams) == 1 && len(s.Streams[0].Sources) == 1 &&
+			len(outbox(t, f.dir, "synthetic-auth")) >= 1 && s.Streams[0].Sources[0].Gaps[GapRotatedWhileStopped] >= 1
+	})
 	alerts := outbox(t, f.dir, "synthetic-auth")
 	s, _ := RequestStatus(f.dir)
-	if len(alerts) != 1 || s.Streams[0].Sources[0].Gaps[GapRotatedWhileStopped] != 1 {
+	if len(alerts) != 1 || len(alerts[0].RawRefs) != 1 || alerts[0].RawRefs[0] != fmt.Sprintf("auth:%d:0", currentInode) || s.Streams[0].Sources[0].Gaps[GapRotatedWhileStopped] != 1 {
 		t.Fatalf("read a file outside the rotation names: %d alerts, gaps %+v", len(alerts), s.Streams[0].Sources[0].Gaps)
+	}
+}
+
+func TestResumeRejectsReusedInodeWithDifferentPrefix(t *testing.T) {
+	for _, rotated := range []bool{false, true} {
+		name := "current path"
+		if rotated {
+			name = "rotation name"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "auth.log")
+			if err := os.WriteFile(path, []byte("original checkpointed line\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			tailer := &tailer{path: path, stats: newSourceStats()}
+			f, ino, err := tailer.open("auth.log")
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := tailer.position(&lineReader{f: f, ino: ino}, int64(len("original checkpointed line\n")))
+			f.Close()
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			replacement := path
+			if rotated {
+				replacement += ".1"
+			}
+			if err := os.WriteFile(replacement, []byte("different file content after restart\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if rotated {
+				if err := os.WriteFile(path, []byte("current log line\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			info, err := os.Stat(replacement)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Force equal inode numbers, regardless of the test filesystem's
+			// allocation behavior, to model reuse after the old file vanished.
+			checkpoint.Inode, _ = fileInode(info)
+			tailer.start = &checkpoint
+			r, err := tailer.initial(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.f.Close()
+			if r.off != 0 {
+				t.Fatalf("resumed unrelated contents at offset %d", r.off)
+			}
+			_, _, gaps, _, _ := tailer.stats.view()
+			if gaps[GapRotatedWhileStopped] != 1 {
+				t.Fatalf("missing unverified-cursor gap: %+v", gaps)
+			}
+		})
 	}
 }
 
@@ -359,8 +437,17 @@ func TestSampledEvidenceIsBoundedAndRedactedDigestAddsNoLines(t *testing.T) {
 			appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 			stop := f.start(t, f.config(nil))
 			defer stop()
+			warmup, err := os.Stat(f.logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, 10*time.Second, "tailer ready after warmup", func() bool {
+				s, err := RequestStatus(f.dir)
+				return err == nil && len(s.Streams) == 1 && len(s.Streams[0].Sources) == 1 &&
+					s.Streams[0].Sources[0].Resume != nil && s.Streams[0].Sources[0].Resume.Offset == warmup.Size()
+			})
 			appendLines(t, f.logPath, "sshd[7]: Failed password for token=s3cr3tvalue123456 from 198.51.100.7 port 4000 ssh2")
-			waitFor(t, 5*time.Second, "alert", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 1 })
+			waitFor(t, 15*time.Second, "alert", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 1 })
 			a := outbox(t, f.dir, "synthetic-auth")[0]
 			record, _ := json.Marshal(a)
 			if strings.Contains(string(record), "s3cr3tvalue123456") {
