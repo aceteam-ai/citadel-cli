@@ -11,6 +11,7 @@ import pathlib
 import re
 import stat
 import struct
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -123,8 +124,8 @@ def valid_profile(profile):
     return profile
 
 
-def login_identity(runner):
-    """Select exactly one valid Developer ID Application identity in login."""
+def login_keychain(runner):
+    """Find the current user's regular login keychain without unlocking it."""
     keychain = ''
     # Some macOS versions refuse a domain on login-keychain. These are two
     # bounded read-only discovery queries, not retries of a signing effect.
@@ -147,13 +148,46 @@ def login_identity(runner):
         raise Refused('login keychain is unavailable') from None
     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
             'login keychain is unavailable')
+    return keychain
+
+
+def signing_keychain_path():
+    """Use one per-user path independent of checkout and shell HOME."""
+    import pwd
+    return (pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
+            / 'Library/Keychains/citadel-signing.keychain-db')
+
+
+def selected_keychain(runner):
+    """Prefer the dedicated signing keychain; missing alone permits login."""
+    path = signing_keychain_path()
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        print('Signing keychain absent; using login keychain for this release.',
+              file=sys.stderr)
+        return login_keychain(runner)
+    except OSError:
+        raise Refused('signing keychain is unavailable') from None
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
+            'signing keychain is unavailable')
+    return str(path)
+
+
+def login_identity(runner, keychain=None):
+    """Select exactly one valid Developer ID Application identity in a keychain."""
+    if keychain is None:
+        keychain = login_keychain(runner)
     listing = runner.run(['security', 'find-identity', '-v', '-p', 'codesigning', keychain])
     matches = re.findall(
         r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"Developer ID Application: [^"\n]+"',
         listing,
         re.MULTILINE,
     )
-    require(len(matches) == 1, 'expected one Developer ID Application identity in login keychain')
+    reason = ('expected one Developer ID Application identity in login keychain'
+              if pathlib.Path(keychain).name == 'login.keychain-db' else
+              'expected one Developer ID Application identity in selected keychain')
+    require(len(matches) == 1, reason)
     return keychain, matches[0]
 
 
@@ -197,7 +231,7 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
             bundle.write(binary, 'citadel')
         raw = runner.run(
             ['xcrun', 'notarytool', 'submit', str(submission), '--keychain-profile', profile,
-             '--wait', '--output-format', 'json'],
+             '--keychain', keychain, '--wait', '--output-format', 'json'],
             timeout=3600,
         )
         def unique(pairs):
@@ -252,7 +286,7 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
 
 def notarize_archives(runner, directory, tag, profile='citadel-notary'):
     valid_profile(profile)
-    keychain, identity = login_identity(runner)
+    keychain, identity = login_identity(runner, selected_keychain(runner))
     results = {}
     for arch in ('amd64', 'arm64'):
         results[arch] = notarize_archive(
