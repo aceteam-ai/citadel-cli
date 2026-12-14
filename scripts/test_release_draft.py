@@ -1316,7 +1316,8 @@ class ReleaseDraftTests(unittest.TestCase):
             'workflow_run:',
             'workflows: [CI]',
             'types: [completed]',
-            'branches: [main]',
+            "branches: ['release/**']",
+            "startsWith(github.event.workflow_run.head_branch, 'release/')",
             "conclusion == 'success'",
             "event == 'push'",
             'head_repository.full_name == github.repository',
@@ -1330,6 +1331,28 @@ class ReleaseDraftTests(unittest.TestCase):
             'cache: false',
         ):
             self.assertIn(required, workflow)
+        self.assertNotIn('branches: [main]', workflow)
+        ci = (root / '.github/workflows/ci.yml').read_text()
+        self.assertIn("branches: [main, 'release/**']", ci)
+        self.assertIn("branches: [main, 'release/**', 'feat/**'", ci)
+        # Protection is verified by main-side workflow code before any branch
+        # code is checked out, with the branch passed through env only.
+        guard = workflow.index('Require release branch protection')
+        self.assertLess(guard, workflow.index('actions/checkout@'))
+        self.assertLess(workflow.index('Install release tools'), guard)
+        guard_step = workflow[guard : workflow.index('actions/checkout@')]
+        for required in (
+            'HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}',
+            'rules/branches/${HEAD_BRANCH}',
+            'creation',
+            'deletion',
+            'non_fast_forward',
+            'pull_request',
+            'required_status_checks',
+            "'Build + Test'",
+        ):
+            self.assertIn(required, guard_step)
+        self.assertEqual(workflow.count('github.event.workflow_run.head_branch }}'), 1)
         self.assertNotIn('secrets.', workflow)
         self.assertNotIn('upload-artifact', workflow)
         self.assertNotIn('release.sh', workflow)
