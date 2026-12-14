@@ -252,6 +252,11 @@ class NotaryTests(unittest.TestCase):
                 self.assertEqual(member.mode, 0o755)
             commands = [call[:3] for call in runner.calls]
             self.assertIn(['xcrun', 'notarytool', 'submit'], commands)
+            submit = next(call for call in runner.calls
+                          if call[:3] == ['xcrun', 'notarytool', 'submit'])
+            self.assertEqual(submit[submit.index('--keychain') + 1], keychain)
+            self.assertEqual(submit[submit.index('--keychain-profile') + 1],
+                             'citadel-notary')
             sign = next(call for call in runner.calls if call[:2] == ['codesign', '--force'])
             identifier = sign[sign.index('--identifier') + 1]
             requirement = pathlib.Path(__file__).with_name('install.sh').read_text()
@@ -422,6 +427,7 @@ class NotaryTests(unittest.TestCase):
                 )
             release.rebuild_manifest(directory, TAG)
             (directory / release.APPLE_RECEIPT).write_bytes(b'stage A attestation')
+            (directory / release.APPLE_ATTESTATION).write_bytes(b'synthetic signature')
             result = release.replace_notarized_assets(runner, original, initial, directory, TAG)
             deleted = [argv[4] for kind, argv in runner.calls if kind == 'run'
                        and argv[:4] == ['gh', 'api', '--method', 'DELETE']]
