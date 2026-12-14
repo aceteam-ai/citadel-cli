@@ -151,7 +151,7 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 					continue
 				}
 				event := paused{p.RequestID, msg.SessionID, p.Request.Method, p.Request.URL, p.ResourceType}
-				if event.url == page.URL && event.method == "GET" && event.resource == "Document" {
+				if (event.url == page.URL || event.url == page.URL+"/") && event.method == "GET" && event.resource == "Document" {
 					documentSeen.Store(true)
 				}
 				if p.Request.Method == "POST" {
