@@ -279,8 +279,9 @@ func (r *runner) process(it item) {
 	t := r.now()
 	pos := r.positions[h.src.ID]
 	if it.positionOnly {
-		if pos.Path != it.pos.Path || pos.Inode != it.pos.Inode || pos.Offset != it.pos.Offset {
+		if pos.Path != it.pos.Path || pos.Inode != it.pos.Inode || pos.Offset != it.pos.Offset || pos.PrefixBytes != it.pos.PrefixBytes || pos.PrefixSHA256 != it.pos.PrefixSHA256 {
 			pos.Path, pos.Inode, pos.Offset = it.pos.Path, it.pos.Inode, it.pos.Offset
+			pos.PrefixBytes, pos.PrefixSHA256 = it.pos.PrefixBytes, it.pos.PrefixSHA256
 			r.positions[h.src.ID] = pos
 			r.dirty = true
 			r.commit()
@@ -312,6 +313,7 @@ func (r *runner) process(it item) {
 	}
 	if it.pos.Path != "" {
 		pos.Path, pos.Inode, pos.Offset = it.pos.Path, it.pos.Inode, it.pos.Offset
+		pos.PrefixBytes, pos.PrefixSHA256 = it.pos.PrefixBytes, it.pos.PrefixSHA256
 	}
 	r.positions[h.src.ID] = pos
 	h.evaluated++
