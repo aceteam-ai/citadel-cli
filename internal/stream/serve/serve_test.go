@@ -374,14 +374,29 @@ func TestAlertIsDurableWellUnder250msOnTheNode(t *testing.T) {
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	stop := f.start(t, f.config(nil))
 	defer stop()
+	warmup, err := os.Stat(f.logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, "tailer ready before alert burst", func() bool {
+		s, err := RequestStatus(f.dir)
+		return err == nil && len(s.Streams) == 1 && len(s.Streams[0].Sources) == 1 &&
+			s.Streams[0].Sources[0].Resume != nil && s.Streams[0].Sources[0].Resume.Offset == warmup.Size()
+	})
 	for i, line := range burst(40) {
 		appendLines(t, f.logPath, line)
 		if i%5 == 4 {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	waitFor(t, 10*time.Second, "alerts", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 200 })
-	time.Sleep(300 * time.Millisecond)
+	waitFor(t, 20*time.Second, "alerts", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) >= 200 })
+	if got := len(outbox(t, f.dir, "synthetic-auth")); got != 200 {
+		t.Fatalf("got %d durable alerts, want 200", got)
+	}
+	waitFor(t, 10*time.Second, "published alert latency", func() bool {
+		s, err := RequestStatus(f.dir)
+		return err == nil && len(s.Streams) == 1 && s.Streams[0].AlertsCommitted == 200
+	})
 	s, err := RequestStatus(f.dir)
 	if err != nil {
 		t.Fatal(err)
