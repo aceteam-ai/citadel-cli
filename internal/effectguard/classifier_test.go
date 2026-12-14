@@ -6,23 +6,24 @@ import (
 )
 
 func TestClassify(t *testing.T) {
-	grants := map[string]struct{}{"example.com": {}}
+	grants := map[string]struct{}{"https://example.com": {}}
 	tests := []struct {
 		name string
 		f    RequestFacts
 		want Decision
 	}{
-		{"same site page", RequestFacts{Method: "GET", URL: "https://shop.example.com/", TopLevel: true, TopLevelKnown: true, GrantedDomains: grants}, Allow},
-		{"private suffix other site", RequestFacts{Method: "GET", URL: "https://other.github.io/", TopLevel: true, TopLevelKnown: true, GrantedDomains: grants}, Hold},
-		{"off site page", RequestFacts{Method: "HEAD", URL: "https://other.example.org/", TopLevel: true, TopLevelKnown: true, GrantedDomains: grants}, Hold},
-		{"off site image", RequestFacts{Method: "GET", URL: "https://other.example.org/a.png", TopLevelKnown: true, GrantedDomains: grants}, Allow},
-		{"unknown frame", RequestFacts{Method: "GET", URL: "https://shop.example.com/", GrantedDomains: grants}, Hold},
-		{"form post", RequestFacts{Method: "POST", URL: "https://shop.example.com/pay", TopLevel: true, TopLevelKnown: true, GrantedDomains: grants}, Hold},
-		{"body on get", RequestFacts{Method: "GET", URL: "https://shop.example.com/pay", HasBody: true, TopLevelKnown: true, GrantedDomains: grants}, Hold},
-		{"preflight", RequestFacts{Method: "OPTIONS", URL: "https://other.example.org/", CORSPreflight: true, GrantedDomains: grants}, Allow},
-		{"ordinary options", RequestFacts{Method: "OPTIONS", URL: "https://other.example.org/", GrantedDomains: grants}, Hold},
-		{"ping", RequestFacts{Method: "POST", URL: "https://shop.example.com/ping", ResourceType: "Ping", GrantedDomains: grants}, Refuse},
-		{"non web", RequestFacts{Method: "GET", URL: "file:///tmp/x", GrantedDomains: grants}, Refuse},
+		{"same site page", RequestFacts{Method: "GET", URL: "https://shop.example.com/", TopLevel: true, TopLevelKnown: true, GrantedSites: grants}, Allow},
+		{"http is another site", RequestFacts{Method: "GET", URL: "http://shop.example.com/", TopLevel: true, TopLevelKnown: true, GrantedSites: grants}, Hold},
+		{"private suffix other site", RequestFacts{Method: "GET", URL: "https://other.github.io/", TopLevel: true, TopLevelKnown: true, GrantedSites: grants}, Hold},
+		{"off site page", RequestFacts{Method: "HEAD", URL: "https://other.example.org/", TopLevel: true, TopLevelKnown: true, GrantedSites: grants}, Hold},
+		{"off site image", RequestFacts{Method: "GET", URL: "https://other.example.org/a.png", TopLevelKnown: true, GrantedSites: grants}, Allow},
+		{"unknown frame", RequestFacts{Method: "GET", URL: "https://shop.example.com/", GrantedSites: grants}, Hold},
+		{"form post", RequestFacts{Method: "POST", URL: "https://shop.example.com/pay", TopLevel: true, TopLevelKnown: true, GrantedSites: grants}, Hold},
+		{"body on get", RequestFacts{Method: "GET", URL: "https://shop.example.com/pay", HasBody: true, TopLevelKnown: true, GrantedSites: grants}, Hold},
+		{"preflight", RequestFacts{Method: "OPTIONS", URL: "https://other.example.org/", CORSPreflight: true, GrantedSites: grants}, Allow},
+		{"ordinary options", RequestFacts{Method: "OPTIONS", URL: "https://other.example.org/", GrantedSites: grants}, Hold},
+		{"ping", RequestFacts{Method: "POST", URL: "https://shop.example.com/ping", ResourceType: "Ping", GrantedSites: grants}, Refuse},
+		{"non web", RequestFacts{Method: "GET", URL: "file:///tmp/x", GrantedSites: grants}, Refuse},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

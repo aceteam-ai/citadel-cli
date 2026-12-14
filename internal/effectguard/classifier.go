@@ -21,14 +21,14 @@ const (
 // RequestFacts contains browser-observed request metadata. TopLevelKnown must
 // be true before a navigation can be released as a granted-site navigation.
 type RequestFacts struct {
-	Method         string
-	URL            string
-	ResourceType   string
-	HasBody        bool
-	TopLevel       bool
-	TopLevelKnown  bool
-	CORSPreflight  bool
-	GrantedDomains map[string]struct{}
+	Method        string
+	URL           string
+	ResourceType  string
+	HasBody       bool
+	TopLevel      bool
+	TopLevelKnown bool
+	CORSPreflight bool
+	GrantedSites  map[string]struct{}
 }
 
 // Summary is safe for status and audit. It has no path, query, headers or body.
@@ -85,7 +85,7 @@ func Classify(f RequestFacts) Decision {
 	if domain == browserurl.UnknownDomain {
 		return Refuse
 	}
-	if _, ok := f.GrantedDomains[domain]; !ok {
+	if _, ok := f.GrantedSites[strings.ToLower(u.Scheme)+"://"+domain]; !ok {
 		return Hold
 	}
 	return Allow
