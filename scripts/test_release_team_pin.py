@@ -20,6 +20,7 @@ class TeamPinTests(unittest.TestCase):
             target = pathlib.Path(root) / '.config/citadel-release/expected-apple-team-id'
             target.parent.mkdir(parents=True)
             target.write_text('TESTTEAM01\n')
+            target.chmod(0o600)
             with mock.patch.object(release.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=root)):
                 self.assertEqual(release.pinned_apple_team_id(), 'TESTTEAM01')
                 target.chmod(0o666)

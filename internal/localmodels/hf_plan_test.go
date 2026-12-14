@@ -75,6 +75,25 @@ func TestSelectGGUFFilesRejectsUnsafeOrUnverifiedPaths(t *testing.T) {
 	}
 }
 
+func TestSelectGGUFFilesRejectsMalformedLFSOIDWithValidGitSHA1(t *testing.T) {
+	gitSHA1 := strings.Repeat("b", 40)
+	for _, oid := range []string{
+		"x/../../../escape",
+		strings.Repeat("a", 63),
+		strings.Repeat("g", 64),
+	} {
+		entry := HFFile{Path: "model-Q4_K_M.gguf", Size: 1, SHA256: oid, GitSHA1: gitSHA1}
+		if got, err := SelectGGUFFiles([]HFFile{entry}, "Q4_K_M"); err == nil {
+			t.Errorf("accepted malformed LFS oid %q: %+v", oid, got)
+		}
+	}
+
+	entry := HFFile{Path: "model-Q4_K_M.gguf", Size: 1, GitSHA1: gitSHA1}
+	if _, err := SelectGGUFFiles([]HFFile{entry}, "Q4_K_M"); err != nil {
+		t.Fatalf("rejected valid Git SHA1 without LFS oid: %v", err)
+	}
+}
+
 func TestSelectGGUFFilesRequiresCompleteShardSet(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	first := HFFile{Path: "Qwen-UD-Q4_K_M-00001-of-00002.gguf", Size: 10, SHA256: digest}

@@ -49,6 +49,8 @@ func savePermissionsChecked(dir string, p *config.Permissions) error {
 	// The existing whole-policy UI does not edit the local harness setting.
 	// A stale snapshot must not enable it or undo a later local disable.
 	next.Harness = cur.Harness
+	// Likewise for Streams: only `citadel permission streams` changes it.
+	next.Streams = cur.Streams
 	return config.SavePermissions(dir, &next)
 }
 

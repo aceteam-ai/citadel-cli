@@ -218,9 +218,10 @@ func validateHFFile(entry HFFile) error {
 	}
 	if entry.SHA256 != "" {
 		digest, err := hex.DecodeString(entry.SHA256)
-		if err == nil && len(digest) == 32 {
-			return nil
+		if err != nil || len(digest) != 32 {
+			return fmt.Errorf("GGUF file %q has invalid SHA256", name)
 		}
+		return nil
 	}
 	if entry.GitSHA1 != "" {
 		digest, err := hex.DecodeString(entry.GitSHA1)

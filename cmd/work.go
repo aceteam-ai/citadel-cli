@@ -2667,6 +2667,11 @@ func runWork(cmd *cobra.Command, args []string) {
 	// not connected to the AceTeam Network. Never fails the worker.
 	startEgressRelay(ctx)
 
+	// Supervise the stream host (citadel-cli#1353) while the Streams
+	// permission is on and a definition is in the local store. Never fails
+	// the worker; stops the host within one check when Streams turns off.
+	startStreamSupervisor(ctx)
+
 	// Dispatched work signs its receipts with the SAME machine-convergent node
 	// identity the AEP chat receipt + CSR path use (aceteam#10876 C7 / #1287).
 	// Constructed ONCE here, above the gateway block, so the serving-side borrow
@@ -4257,10 +4262,14 @@ type DeviceConfig struct {
 	DeviceAPIToken string            `yaml:"device_api_token"`
 	APIBaseURL     string            `yaml:"api_base_url"`
 	OrgID          string            `yaml:"org_id"`
-	OrgName        string            `yaml:"org_name"`
-	RedisURL       string            `yaml:"redis_url"`
-	UserEmail      string            `yaml:"user_email"`
-	UserName       string            `yaml:"user_name"`
+	// OwnerUserID is the local owner pin SESSION_SEARCH requires. Enrollment
+	// does not write it yet, so it is set by the node operator; a config
+	// without it refuses every remote session search.
+	OwnerUserID string `yaml:"owner_user_id,omitempty"`
+	OrgName     string `yaml:"org_name"`
+	RedisURL    string `yaml:"redis_url"`
+	UserEmail   string `yaml:"user_email"`
+	UserName    string `yaml:"user_name"`
 	// AceteamAPIKey is an optional user act_ API key for surfaces the
 	// device token cannot reach (Team Chat, MCP). Set manually by the user;
 	// device auth never writes it. See aceteam-ai/citadel-cli#495.
@@ -4284,6 +4293,15 @@ type DeviceConfig struct {
 	BrowserSlots      int    `yaml:"browser_slots"`
 	BrowserAppliance  bool   `yaml:"browser_appliance"`
 	BrowserWindowSize string `yaml:"browser_window_size"`
+}
+
+// sessionSearchPinnedOwner reads the owner pin without mutating the device
+// config. The handler refuses an empty or malformed value.
+func sessionSearchPinnedOwner(dc *DeviceConfig) string {
+	if dc == nil {
+		return ""
+	}
+	return dc.OwnerUserID
 }
 
 // getDeviceConfigFromFile reads device authentication config from the
