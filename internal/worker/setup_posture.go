@@ -31,6 +31,9 @@ var setupPostureAllowedJobTypes = map[string]struct{}{
 	// permission, which only the human at the PC can turn on. The legacy
 	// COBROWSE job (one unguarded browser) is not listed.
 	JobTypeCobrowseSession: {},
+	// This separate job resolves a held browser request only from the
+	// platform's operator approval route and is bound to this node's stream.
+	JobTypeCobrowseEffectDecision: {},
 
 	// Keeping the node manageable. APPLY_DEVICE_CONFIG goes through
 	// jobs.applySetupPostureFilter, which drops every request that turns

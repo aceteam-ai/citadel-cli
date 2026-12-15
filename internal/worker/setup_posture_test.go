@@ -13,6 +13,7 @@ import (
 // decision: give the new entry a reason in setupPostureAllowedJobTypes.
 var wantSetupPostureAllowed = []string{
 	JobTypeCobrowseSession,
+	JobTypeCobrowseEffectDecision,
 	JobTypeApplyDeviceConfig, JobTypeAgentUpdate, JobTypeWorkerControl,
 	JobTypeShellCommand,
 	JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2,
