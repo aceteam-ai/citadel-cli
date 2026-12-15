@@ -1350,6 +1350,8 @@ class ReleaseDraftTests(unittest.TestCase):
             'pull_request',
             'required_status_checks',
             "'Build + Test'",
+            # set -o pipefail needs bash; the container's default sh rejects it.
+            'shell: bash',
         ):
             self.assertIn(required, guard_step)
         self.assertEqual(workflow.count('github.event.workflow_run.head_branch }}'), 1)
