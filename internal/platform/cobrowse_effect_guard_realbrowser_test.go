@@ -96,37 +96,28 @@ func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	if _, err := runtimeEvaluate(p, `(fetch('/post',{method:'POST',body:'after-handoff'}), true)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runtimeEvaluate(p, `(setTimeout(() => location.assign('http://else.test/'), 0), true)`); err != nil {
-		t.Fatal(err)
-	}
-	var handoffEffects []string
+	var handoffEffect string
 	if !waitEffectProbe(10*time.Second, func() bool {
 		status, ok := m.SessionStatus(st.ID)
-		if !ok || len(status.HeldEffects) != 2 {
+		if !ok || len(status.HeldEffects) != 1 {
 			return false
 		}
-		origins := map[string]bool{}
-		for _, held := range status.HeldEffects {
-			origins[held.Summary.Origin] = true
-		}
-		if !origins["http://allowed.test"] || !origins["http://else.test"] {
+		if status.HeldEffects[0].Summary.Origin != "http://allowed.test" {
 			return false
 		}
-		handoffEffects = []string{status.HeldEffects[0].EffectID, status.HeldEffects[1].EffectID}
+		handoffEffect = status.HeldEffects[0].EffectID
 		return true
 	}) {
-		t.Fatal("effects after a viewerless handoff were not held")
+		t.Fatal("POST after a viewerless handoff was not held")
 	}
-	if posts.Load() != 0 || offsite.Load() != 0 {
-		t.Fatalf("effects escaped a viewerless handoff: posts=%d offsite=%d", posts.Load(), offsite.Load())
+	if posts.Load() != 0 {
+		t.Fatalf("POST escaped a viewerless handoff: %d", posts.Load())
 	}
 	if _, err := m.Resume(st.ID); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range handoffEffects {
-		if err := m.DecideEffect(st.ID, id, false); err != nil {
-			t.Fatal(err)
-		}
+	if err := m.DecideEffect(st.ID, handoffEffect, false); err != nil {
+		t.Fatal(err)
 	}
 	if !waitEffectProbe(10*time.Second, func() bool {
 		got, err := m.ExtractBounded(st.ID, "#post", nil, 100)
@@ -219,5 +210,47 @@ func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	}
 	if err := m.DecideEffect(st.ID, heldID, false); err != nil {
 		t.Fatal(err)
+	}
+	// Use another session for a viewerless handoff navigation. A denied
+	// top-level navigation can leave its page unavailable to later actions.
+	if err := m.Stop(st.ID); err != nil {
+		t.Fatal(err)
+	}
+	other, err := m.StartSessionWithEffectGuard("http://allowed.test/", nil, map[string]struct{}{"http://allowed.test": {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Stop(other.ID) }()
+	if !waitEffectProbe(10*time.Second, func() bool {
+		got, err := m.ExtractBounded(other.ID, "#post", nil, 100)
+		return err == nil && got.Text == "send"
+	}) {
+		t.Fatal("second guarded page did not load")
+	}
+	otherSession, err := m.sessionForAction(other.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPin, err := otherSession.pinAction()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Handoff(other.ID); err != nil {
+		t.Fatal(err)
+	}
+	if m.ViewerHasControl(other.ID) {
+		t.Fatal("handoff without an attached viewer granted control")
+	}
+	if _, err := runtimeEvaluate(otherPin, `(setTimeout(() => location.assign('http://else.test/'), 0), true)`); err != nil {
+		t.Fatal(err)
+	}
+	if !waitEffectProbe(10*time.Second, func() bool {
+		status, ok := m.SessionStatus(other.ID)
+		return ok && len(status.HeldEffects) == 1 && status.HeldEffects[0].Summary.Origin == "http://else.test"
+	}) {
+		t.Fatal("off-site navigation after a viewerless handoff was not held")
+	}
+	if offsite.Load() != 0 {
+		t.Fatalf("off-site navigation escaped a viewerless handoff: %d", offsite.Load())
 	}
 }
