@@ -40,6 +40,18 @@ func NewManagerSessionFrom(m *platform.CobrowseSessionManager) Session {
 
 type targetManagerSession struct{ managerSession }
 
+// FileChooser reports a bound, read-only offer while the agent drives.
+func (s targetManagerSession) FileChooser(id string) (FileChooserMessage, bool) {
+	o, ok := s.m.AIFileChooserOffer(id)
+	if !ok {
+		return FileChooserMessage{}, false
+	}
+	return FileChooserMessage{Type: FileChooserType, Pending: true,
+		BackendNodeID: o.BackendNodeID, ChooserID: o.ChooserID, TargetID: o.TargetID,
+		FrameURL: o.FrameURL, FrameOrigin: o.FrameOrigin, Multiple: o.Multiple,
+		Staged: []StagedFileInfo{}}, true
+}
+
 func (s targetManagerSession) TracksTargets(id string) bool { return s.m.SessionTargetsEnabled(id) }
 
 // AttachTarget returns the session's CDP debug port when it is attachable: it

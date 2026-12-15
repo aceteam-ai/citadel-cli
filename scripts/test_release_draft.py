@@ -24,6 +24,10 @@ fixture_spec = importlib.util.spec_from_file_location('macho_fixtures', pathlib.
 macho_fixtures = importlib.util.module_from_spec(fixture_spec)
 fixture_spec.loader.exec_module(macho_fixtures)
 signed_macho = macho_fixtures.signed_macho
+binding_fixture_spec = importlib.util.spec_from_file_location('binding_fixtures', pathlib.Path(__file__).with_name('test_release_darwin_code_binding.py'))
+binding_fixtures = importlib.util.module_from_spec(binding_fixture_spec)
+binding_fixture_spec.loader.exec_module(binding_fixtures)
+darwin_pair = binding_fixtures.pair
 windows_fixture_spec = importlib.util.spec_from_file_location('windows_fixtures', pathlib.Path(__file__).with_name('test_release_windows_sign.py'))
 windows_fixtures = importlib.util.module_from_spec(windows_fixture_spec)
 windows_fixture_spec.loader.exec_module(windows_fixtures)
@@ -31,6 +35,10 @@ windows_fixture_spec.loader.exec_module(windows_fixtures)
 SHA = 'a' * 40
 TAG = 'v2.242.0'
 BRANCH = 'release/' + TAG
+# Real GitHub semantics: a workflow_run-triggered run belongs to the default
+# branch at the commit whose workflow file ran, not to the triggering branch.
+MAIN_SHA = 'd' * 40
+MAIN_ANCESTOR = 'c' * 40
 
 
 def darwin_archive(data):
@@ -54,7 +62,7 @@ def stage_a(fake):
     rows = {}
     for arch in ('amd64', 'arm64'):
         name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
-        binary = signed_macho(arch)
+        binary = darwin_pair(arch)[1]
         fake.bytes[name] = darwin_archive(binary)
         rows[arch] = dict(old_sha256=old[name], new_sha256=hashlib.sha256(fake.bytes[name]).hexdigest(),
                          binary_sha256=hashlib.sha256(binary).hexdigest(),
@@ -119,13 +127,13 @@ def windows_row(unsigned, signed_bytes):
                 eku_verified=True, timestamped=True)
 
 
-def run_row(path, event):
+def run_row(path, event, branch=BRANCH, sha=SHA):
     return {
         'id': 12,
         'path': path,
         'event': event,
-        'head_branch': BRANCH,
-        'head_sha': SHA,
+        'head_branch': branch,
+        'head_sha': sha,
         'status': 'completed',
         'conclusion': 'success',
         'repository': {'full_name': release.REPO},
@@ -191,7 +199,7 @@ class Fake(release.Runner):
         }
         self.bytes.update(windows_assets(self, False))
         for arch in ('amd64', 'arm64'):
-            self.bytes[f'citadel_{TAG}_darwin_{arch}.tar.gz'] = darwin_archive(b'synthetic unsigned binary')
+            self.bytes[f'citadel_{TAG}_darwin_{arch}.tar.gz'] = darwin_archive(darwin_pair(arch)[0])
         self.bytes['checksums.txt'] = ''.join(
             f'{hashlib.sha256(data).hexdigest()}  {name}\n'
             for name, data in self.bytes.items()
@@ -214,13 +222,15 @@ class Fake(release.Runner):
         self.sync_assets()
         self.runs = {
             '11': run_row('.github/workflows/ci.yml', 'push'),
-            '12': run_row(release.WORKFLOW, 'workflow_run'),
+            # The drafting run itself: on main at main's tip, as GitHub reports it.
+            '12': run_row(release.WORKFLOW, 'workflow_run', 'main', MAIN_SHA),
         }
         self.checks = [check_row()]
         self.pr = pr_row()
         self.listed = True
         self.head = SHA
-        self.origin_main = 'd' * 40  # distinct, so a main/branch mix-up shows
+        self.origin_main = MAIN_SHA  # distinct, so a main/branch mix-up shows
+        self.on_main = {MAIN_SHA, MAIN_ANCESTOR}
         self.changed_files = 'VERSION'
         self.rules = full_rules()
         self.fault = None
@@ -250,6 +260,12 @@ class Fake(release.Runner):
 
     def api(self, path):
         self.calls.append(('api', path))
+        if path == f'actions/runs/{self.receipt["run_id"]}/artifacts?per_page=100':
+            return {'total_count': 1, 'artifacts': [{
+                'name': release.CI_DARWIN_ARTIFACT, 'expired': False,
+                'size_in_bytes': sum(len(self.original_bytes[
+                    f'citadel_{TAG}_darwin_{arch}.tar.gz']) for arch in ('amd64', 'arm64')),
+            }]}
         if path.startswith('actions/runs/'):
             return copy.deepcopy(self.runs[path.rsplit('/', 1)[1]])
         if path == 'pulls/5':
@@ -283,6 +299,10 @@ class Fake(release.Runner):
         self.calls.append(('git', args))
         if args[0] == 'diff' and '--name-only' in args:
             return self.changed_files
+        if args[:2] == ('merge-base', '--is-ancestor'):
+            if args[2] not in self.on_main:
+                raise release.Refused('release command failed: git merge-base (exit 1)')
+            return ''
         if args[0] == 'diff':
             if not self.packaging_source_matches:
                 raise release.Refused('release command failed: git diff (exit 1)')
@@ -355,6 +375,21 @@ class Fake(release.Runner):
             release.require(signature == expected, 'synthetic attestation mismatch')
         elif argv[:3] == ['gh', 'run', 'view']:
             return self.logs
+        elif argv[:3] == ['gh', 'run', 'download']:
+            release.require(argv[3] == str(self.receipt['run_id'])
+                            and argv[argv.index('--name') + 1] == release.CI_DARWIN_ARTIFACT,
+                            'wrong CI Darwin artifact requested')
+            target = pathlib.Path(argv[argv.index('--dir') + 1])
+            for arch in ('amd64', 'arm64'):
+                name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
+                if self.fault == 'missing-ci-original' and arch == 'arm64':
+                    continue
+                data = self.original_bytes[name]
+                if self.fault == 'tampered-ci-original' and arch == 'arm64':
+                    data += b'changed'
+                (target / name).write_bytes(data)
+            if self.fault == 'extra-ci-original':
+                (target / 'unexpected.txt').write_text('synthetic')
         elif argv[:3] == ['gh', 'release', 'upload']:
             for item in argv[4:argv.index('--repo')]:
                 path = pathlib.Path(item)
@@ -458,6 +493,9 @@ class ReleaseDraftTests(unittest.TestCase):
         )
         self.env.start()
         self.addCleanup(self.env.stop)
+        team_pin = mock.patch.object(release, 'pinned_apple_team_id', return_value='TESTTEAM01')
+        team_pin.start()
+        self.addCleanup(team_pin.stop)
 
     def sign(self):
         if self.fake.release['draft'] and 'checksums.txt.sig' not in self.fake.bytes:
@@ -508,7 +546,7 @@ class ReleaseDraftTests(unittest.TestCase):
             metadata = {}
             for arch in ('amd64', 'arm64'):
                 archive = directory / f'citadel_{tag}_darwin_{arch}.tar.gz'
-                binary = signed_macho(arch)
+                binary = darwin_pair(arch)[1]
                 archive.write_bytes(darwin_archive(binary))
                 metadata[arch] = dict(binary_sha256=hashlib.sha256(binary).hexdigest(),
                     notary_submission_id='11111111-2222-3333-4444-555555555555',
@@ -560,6 +598,28 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertFalse(self.fake.release['draft'])
         self.assertTrue(self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh']))
         self.assertFalse(self.fake.has_command(['gh', 'release', 'upload', TAG, '--clobber']))
+
+    def test_stage_b_refuses_missing_or_changed_ci_original_before_release_key(self):
+        for fault in ('missing-ci-original', 'tampered-ci-original', 'extra-ci-original'):
+            with self.subTest(fault=fault):
+                self.fake = Fake(pathlib.Path(self.tmp.name))
+                stage_a(self.fake)
+                stage_w(self.fake)
+                self.fake.fault = fault
+                with self.assertRaises(release.Refused):
+                    release.sign_draft(self.fake, TAG)
+                self.assertTrue(self.fake.has_command(['gh', 'run', 'download']))
+                self.assertFalse(self.fake.has_command(
+                    ['go', 'run', './scripts/releasesign', 'sign']))
+
+    def test_stage_b_refuses_wrong_local_team_before_release_key(self):
+        stage_a(self.fake)
+        stage_w(self.fake)
+        with mock.patch.object(release, 'pinned_apple_team_id', return_value='OTHERTEAM1'):
+            with self.assertRaisesRegex(release.Refused, 'local pin'):
+                release.sign_draft(self.fake, TAG)
+        self.assertFalse(self.fake.has_command(
+            ['go', 'run', './scripts/releasesign', 'sign']))
 
     def staged_and_signed(self):
         stage_a(self.fake)
@@ -981,6 +1041,22 @@ class ReleaseDraftTests(unittest.TestCase):
             self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh'])
         )
 
+    def test_published_signed_retry_does_not_need_ci_darwin_artifact(self):
+        self.sign()
+        self.assertFalse(self.fake.release['draft'])
+        self.fake.calls.clear()
+        self.fake.fault = 'missing-ci-original'
+
+        self.sign()
+
+        self.assertFalse(self.fake.has_command(['gh', 'run', 'download']))
+        self.assertFalse(any(
+            kind == 'api' and '/artifacts?' in path
+            for kind, path in self.fake.calls if kind == 'api'
+        ))
+        self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
+        self.assertTrue(self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh']))
+
     def test_sign_refuses_target_commitish_mismatch(self):
         for value in ('main', 'b' * 40):
             self.fake = Fake(pathlib.Path(self.tmp.name))
@@ -1136,6 +1212,116 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertEqual(len(builds), 8)
         for command in builds:
             self.assertEqual(command.count('-tags=ts_omit_peerapiserver'), 1)
+
+    def test_ci_retains_exact_darwin_archives_for_stage_b(self):
+        self.fake.listed = False
+        target = self.fake.root / 'ci-darwin-originals'
+        host_target = self.fake.root / 'host-workspace' / 'ci-darwin-originals'
+        step_output = pathlib.Path(self.tmp.name) / 'step-output'
+        original_run = self.fake.run
+
+        def check_create(argv, **kwargs):
+            if argv[:3] == ['gh', 'release', 'create']:
+                self.assertEqual({path.name for path in target.iterdir()},
+                                 {f'citadel_{TAG}_darwin_{arch}.tar.gz'
+                                  for arch in ('amd64', 'arm64')})
+                self.assertEqual(step_output.read_text(), 'darwin_originals=ready\n')
+            return original_run(argv, **kwargs)
+
+        with (mock.patch.object(release.version, 'plan',
+                                return_value={'candidate': True, 'tag': TAG}),
+              mock.patch.object(self.fake, 'run', side_effect=check_create),
+              mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'GITHUB_WORKSPACE': str(self.fake.root),
+                                           'GITHUB_OUTPUT': str(step_output),
+                                           'CITADEL_CI_DARWIN_COPY_DIR': str(host_target)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertFalse(host_target.exists())
+        self.assertEqual({path.name for path in target.iterdir()},
+                         {f'citadel_{TAG}_darwin_{arch}.tar.gz'
+                          for arch in ('amd64', 'arm64')})
+        # The upload step's gate is set only after both copies exist.
+        self.assertEqual(step_output.read_text(), 'darwin_originals=ready\n')
+        for arch in ('amd64', 'arm64'):
+            name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
+            with tarfile.open(target / name, 'r:gz') as archive:
+                self.assertEqual(archive.getnames(), ['citadel'])
+                self.assertEqual(archive.extractfile('citadel').read(), b'synthetic binary')
+
+    def test_ci_no_candidate_never_gates_the_darwin_upload_on(self):
+        target = self.fake.root / 'ci-darwin-originals'
+        step_output = pathlib.Path(self.tmp.name) / 'step-output'
+        for plan in ({'candidate': False, 'reason': 'unchanged'},
+                     {'candidate': False, 'reason': 'baseline-created'},
+                     {'candidate': False, 'reason': 'not-configured'}):
+            with (mock.patch.object(release.version, 'plan', return_value=plan),
+                  mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                               'GITHUB_WORKSPACE': str(self.fake.root),
+                                               'GITHUB_OUTPUT': str(step_output),
+                                               'CITADEL_CI_DARWIN_COPY_DIR': '/host/workspace/ci-darwin-originals'}),
+                  contextlib.redirect_stdout(io.StringIO())):
+                release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertFalse(target.exists())
+        self.assertFalse(step_output.exists())
+
+    def test_ci_candidate_refuses_without_a_step_output(self):
+        self.fake.listed = False
+        target = self.fake.root / 'ci-darwin-originals'
+        with (mock.patch.object(release.version, 'plan',
+                                return_value={'candidate': True, 'tag': TAG}),
+              mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'GITHUB_WORKSPACE': str(self.fake.root)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            os.environ.pop('GITHUB_OUTPUT', None)
+            with self.assertRaises(release.Refused):
+                release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertTrue(target.exists())
+        self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_ci_copy_failure_precedes_draft_creation(self):
+        self.fake.listed = False
+        step_output = pathlib.Path(self.tmp.name) / 'step-output'
+        with (mock.patch.object(release.version, 'plan',
+                                return_value={'candidate': True, 'tag': TAG}),
+              mock.patch.object(release.shutil, 'copyfile', side_effect=OSError('copy failed')),
+              mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'GITHUB_WORKSPACE': str(self.fake.root),
+                                           'GITHUB_OUTPUT': str(step_output)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaises(OSError):
+                release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertFalse(step_output.exists())
+        self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_ci_workspace_mismatch_precedes_draft_creation(self):
+        self.fake.listed = False
+        step_output = pathlib.Path(self.tmp.name) / 'step-output'
+        with (mock.patch.object(release.version, 'plan',
+                                return_value={'candidate': True, 'tag': TAG}),
+              mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true',
+                                           'GITHUB_WORKSPACE': str(self.fake.root / 'host-workspace'),
+                                           'GITHUB_OUTPUT': str(step_output)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaises(release.Refused):
+                release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertFalse(step_output.exists())
+        self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_workflow_uploads_darwin_originals_only_for_a_candidate(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        workflow = (root / '.github/workflows/release-draft.yml').read_text()
+        steps = workflow.split('\n      - ')
+        draft = next(step for step in steps if step.startswith('name: Gate, build and draft'))
+        upload = next(step for step in steps
+                      if 'name: Retain original Darwin archives' in step)
+        self.assertIn('\n        id: draft\n', draft)
+        self.assertIn('scripts/release_draft.py ci', draft)
+        key, value = release.DARWIN_ORIGINALS_OUTPUT.split('=')
+        self.assertIn(
+            f"\n        if: steps.draft.outputs.{key} == '{value}'\n", upload
+        )
+        self.assertIn('if-no-files-found: error', upload)
 
     def test_all_packaged_cli_build_paths_select_the_same_mesh_features(self):
         root = pathlib.Path(__file__).resolve().parent.parent
@@ -1316,7 +1502,8 @@ class ReleaseDraftTests(unittest.TestCase):
             'workflow_run:',
             'workflows: [CI]',
             'types: [completed]',
-            'branches: [main]',
+            "branches: ['release/**']",
+            "startsWith(github.event.workflow_run.head_branch, 'release/')",
             "conclusion == 'success'",
             "event == 'push'",
             'head_repository.full_name == github.repository',
@@ -1330,8 +1517,34 @@ class ReleaseDraftTests(unittest.TestCase):
             'cache: false',
         ):
             self.assertIn(required, workflow)
+        self.assertNotIn('branches: [main]', workflow)
+        ci = (root / '.github/workflows/ci.yml').read_text()
+        self.assertIn("branches: [main, 'release/**']", ci)
+        self.assertIn("branches: [main, 'release/**', 'feat/**'", ci)
+        # Protection is verified by main-side workflow code before any branch
+        # code is checked out, with the branch passed through env only.
+        guard = workflow.index('Require release branch protection')
+        self.assertLess(guard, workflow.index('actions/checkout@'))
+        self.assertLess(workflow.index('Install release tools'), guard)
+        guard_step = workflow[guard : workflow.index('actions/checkout@')]
+        for required in (
+            'HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}',
+            'rules/branches/${HEAD_BRANCH}',
+            'creation',
+            'deletion',
+            'non_fast_forward',
+            'pull_request',
+            'required_status_checks',
+            "'Build + Test'",
+            # set -o pipefail needs bash; the container's default sh rejects it.
+            'shell: bash',
+        ):
+            self.assertIn(required, guard_step)
+        self.assertEqual(workflow.count('github.event.workflow_run.head_branch }}'), 1)
         self.assertNotIn('secrets.', workflow)
-        self.assertNotIn('upload-artifact', workflow)
+        self.assertIn('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', workflow)
+        self.assertIn('name: darwin-ci-originals', workflow)
+        self.assertIn('path: ci-darwin-originals/*.tar.gz', workflow)
         self.assertNotIn('release.sh', workflow)
         self.assertNotIn('cache: true', workflow)
         self.assertNotIn(
@@ -1438,7 +1651,7 @@ class ReleaseBranchTests(unittest.TestCase):
     def test_ci_draft_refuses_a_main_ci_run_or_bump_into_main(self):
         for mutate in (
             lambda f: f.runs['11'].update(head_branch='main'),
-            lambda f: f.runs['12'].update(head_branch='main'),
+            lambda f: f.runs['12'].update(head_branch=BRANCH),
             lambda f: f.pr['base'].update(ref='main'),
         ):
             self.fake = Fake(pathlib.Path(self.tmp.name))
@@ -1460,7 +1673,7 @@ class ReleaseBranchTests(unittest.TestCase):
     def test_sign_refuses_provenance_from_main(self):
         for mutate in (
             lambda f: f.runs['11'].update(head_branch='main'),
-            lambda f: f.runs['12'].update(head_branch='main'),
+            lambda f: f.runs['12'].update(head_branch=BRANCH),
             lambda f: f.pr['base'].update(ref='main'),
         ):
             self.fake = Fake(pathlib.Path(self.tmp.name))
@@ -1471,6 +1684,86 @@ class ReleaseBranchTests(unittest.TestCase):
                 release.sign_draft(self.fake, TAG)
             self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
             self.assertFalse(any(k == 'download' for k, _ in self.fake.calls))
+
+    def draft(self, fake):
+        protocol = pathlib.Path(self.tmp.name) / 'internal/protocol'
+        protocol.mkdir(parents=True, exist_ok=True)
+        (protocol / 'protocol.go').write_text('const FabricProtocolVersion = 1\n')
+        fake.listed = False
+        with self.candidate(), contextlib.redirect_stdout(io.StringIO()):
+            release.ci_draft(fake, SHA, '11', '12')
+
+    def test_ci_draft_accepts_the_real_workflow_run_shape(self):
+        # The drafting run is on main at main's tip; the triggering CI run is
+        # on the release branch at the release commit.
+        self.assertEqual(self.fake.runs['12']['head_branch'], 'main')
+        self.assertEqual(self.fake.runs['12']['head_sha'], MAIN_SHA)
+        self.assertEqual(self.fake.runs['11']['head_branch'], BRANCH)
+        self.assertEqual(self.fake.runs['11']['head_sha'], SHA)
+        self.draft(self.fake)
+        self.assertTrue(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_ci_draft_accepts_an_own_run_on_an_ancestor_of_main(self):
+        self.fake.runs['12']['head_sha'] = MAIN_ANCESTOR
+        self.draft(self.fake)
+
+    def test_ci_draft_refuses_a_bad_own_run_identity(self):
+        for name, mutate in (
+            ('release branch', lambda f: f.runs['12'].update(head_branch=BRANCH)),
+            ('other branch', lambda f: f.runs['12'].update(head_branch='feat/x')),
+            ('push event', lambda f: f.runs['12'].update(event='push')),
+            ('wrong path', lambda f: f.runs['12'].update(path='.github/workflows/other.yml')),
+            ('foreign repository', lambda f: f.runs['12'].update(repository={'full_name': 'foreign/repo'})),
+            ('non-integer suite', lambda f: f.runs['12'].update(check_suite_id='4')),
+            ('boolean suite', lambda f: f.runs['12'].update(check_suite_id=True)),
+            ('sha off main', lambda f: f.runs['12'].update(head_sha='e' * 40)),
+            ('release commit as own sha', lambda f: f.runs['12'].update(head_sha=SHA)),
+            # Refused on shape alone, even if the ancestry probe would accept it.
+            ('malformed sha', lambda f: (f.on_main.add('--all'), f.runs['12'].update(head_sha='--all'))),
+        ):
+            with self.subTest(name):
+                self.fake = Fake(pathlib.Path(self.tmp.name))
+                self.fake.listed = False
+                mutate(self.fake)
+                with self.candidate(), self.assertRaisesRegex(
+                    release.Refused, 'drafting workflow identity'
+                ):
+                    release.ci_draft(self.fake, SHA, '11', '12')
+                self.assertFalse(self.fake.has_command(['go', 'build']))
+                self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_ci_draft_refuses_a_ci_run_on_the_wrong_branch_or_commit(self):
+        for field, value in (
+            ('head_branch', 'release/v2.243.0'),
+            ('head_branch', 'main'),
+            ('head_sha', MAIN_SHA),
+            ('event', 'workflow_run'),
+        ):
+            with self.subTest(field=field, value=value):
+                self.fake = Fake(pathlib.Path(self.tmp.name))
+                self.fake.listed = False
+                self.fake.runs['11'][field] = value
+                with self.candidate(), self.assertRaisesRegex(release.Refused, 'provenance'):
+                    release.ci_draft(self.fake, SHA, '11', '12')
+                self.assertFalse(self.fake.has_command(['go', 'build']))
+
+    def test_sign_refuses_a_bad_own_run_identity(self):
+        for name, mutate in (
+            ('release branch', lambda f: f.runs['12'].update(head_branch=BRANCH)),
+            ('push event', lambda f: f.runs['12'].update(event='push')),
+            ('wrong path', lambda f: f.runs['12'].update(path='.github/workflows/other.yml')),
+            ('sha off main', lambda f: f.runs['12'].update(head_sha='e' * 40)),
+            ('not completed', lambda f: f.runs['12'].update(status='in_progress')),
+            ('failed', lambda f: f.runs['12'].update(conclusion='failure')),
+        ):
+            with self.subTest(name):
+                self.fake = Fake(pathlib.Path(self.tmp.name))
+                mutate(self.fake)
+                stage_a(self.fake)
+                stage_w(self.fake)
+                with self.assertRaisesRegex(release.Refused, 'drafting workflow identity'):
+                    release.sign_draft(self.fake, TAG)
+                self.assertFalse(any(k == 'download' for k, _ in self.fake.calls))
 
     def test_sign_refuses_checkout_not_equal_to_release_branch(self):
         for dirty, head in ((False, 'b' * 40), (True, SHA)):
@@ -1620,7 +1913,12 @@ class SignSourceBindingTests(unittest.TestCase):
             release.ci_draft(fake, SHA, '11', '12')
         refspecs = fetch_refspecs(fake)
         self.assertTrue(refspecs)
-        self.assertTrue(all(r == [f'+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}'] for r in refspecs))
+        # Main is fetched only to prove the drafting run's own commit is on it.
+        main_spec = ['+refs/heads/main:refs/remotes/origin/main']
+        self.assertEqual(refspecs.count(main_spec), 1)
+        self.assertTrue(all(
+            r in ([f'+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}'], main_spec)
+            for r in refspecs))
 
     def test_a_release_commit_that_changes_more_than_version_is_refused(self):
         fake = Fake(pathlib.Path(self.tmp.name))
