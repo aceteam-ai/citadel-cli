@@ -148,9 +148,16 @@ func (f *fixture) start(t testing.TB, cfg Config) (stop func() error) {
 	}
 }
 
+// waitForCeilingScale stretches every waitFor ceiling. A ceiling is only a
+// failure guard: waitFor returns as soon as ok() holds, so a larger one costs
+// nothing when the test passes. These tests start real child processes and
+// file tailers, and a loaded CI runner missed the original 5-20 s ceilings
+// (#2469). No caller uses waitFor to assert that something does not happen.
+const waitForCeilingScale = 4
+
 func waitFor(t testing.TB, limit time.Duration, what string, ok func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(limit)
+	deadline := time.Now().Add(limit * waitForCeilingScale)
 	for !ok() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
