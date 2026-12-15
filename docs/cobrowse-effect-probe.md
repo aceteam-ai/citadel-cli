@@ -48,6 +48,7 @@ send an ordinary request in that window.
 | Redirect legs and off-site top-level navigation | Unproven | Ineligible |
 | Beacon, link ping, CSP and Reporting API traffic | Unproven | Ineligible |
 | WebSocket and WebTransport | Blocked by URL pattern; creation ends the session | Refused (session ends) |
+| WebRTC relayed through TURN over TLS on port 443 | Rides a proxy CONNECT tunnel that Fetch never sees | Known gap, documented; not held |
 | Prerender and non-web schemes | Unproven | Ineligible |
 | Watcher detach while a request is paused | Unproven | Ineligible |
 | Per-request pause latency on ordinary pages | Unmeasured | Ineligible |
