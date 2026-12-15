@@ -96,7 +96,19 @@ func TestApprovedChooserRefusesChangedAuthorityWithoutDispatch(t *testing.T) {
 			e.s.chooser.CrossSite = true
 			e.s.mu.Unlock()
 		},
+		"replacement chooser": func(_ *testing.T, e *approvedChooserEnv) {
+			e.s.mu.Lock()
+			next := *e.s.chooser
+			next.ChooserID++
+			e.s.chooser = &next
+			e.s.mu.Unlock()
+		},
 		"revoked files": func(_ *testing.T, e *approvedChooserEnv) { e.allowed.Store(false) },
+		"lost AI ownership": func(_ *testing.T, e *approvedChooserEnv) {
+			e.s.mu.Lock()
+			e.s.explicitHandoff = true
+			e.s.mu.Unlock()
+		},
 		"lost watcher": func(_ *testing.T, e *approvedChooserEnv) {
 			e.s.mu.Lock()
 			e.s.watchStopped = true
@@ -122,6 +134,21 @@ func TestApprovedChooserRefusesChangedAuthorityWithoutDispatch(t *testing.T) {
 	}
 }
 
+func TestApprovedChooserOfferRequiresVerifiedOrigin(t *testing.T) {
+	for _, raw := range []string{"about:blank", "file:///private/upload", "https://user@portal.example/file", "https://portal.example\\@other.example/file"} {
+		if got := verifiedChooserOrigin(raw); got != "" {
+			t.Fatalf("%q was offered as origin %q", raw, got)
+		}
+	}
+	e := newApprovedChooserEnv(t)
+	e.s.mu.Lock()
+	e.s.chooser.CrossSite = true
+	e.s.mu.Unlock()
+	if _, ok := e.m.AIFileChooserOffer(e.id); ok {
+		t.Fatal("cross-site chooser was offered")
+	}
+}
+
 func TestApprovedChooserNeedsLiveSession(t *testing.T) {
 	e := newApprovedChooserEnv(t)
 	if err := e.m.Stop(e.id); err != nil {
@@ -132,5 +159,27 @@ func TestApprovedChooserNeedsLiveSession(t *testing.T) {
 	}
 	if e.dispatches() != 0 {
 		t.Fatal("a stopped session dispatched a file")
+	}
+}
+
+func TestApprovedChooserFrameTreeRequiresSameOriginAndLoader(t *testing.T) {
+	bound := FileChooserPending{FrameID: "F", FrameURL: "https://portal.example/form", LoaderID: "load-1"}
+	for _, tc := range []struct {
+		name   string
+		frames []fakeFrame
+		want   bool
+	}{
+		{"same origin", []fakeFrame{{ID: "R", URL: "https://portal.example/"}, {ID: "F", URL: bound.FrameURL, LoaderID: bound.LoaderID}}, true},
+		{"different origin", []fakeFrame{{ID: "R", URL: "https://other.example/"}, {ID: "F", URL: bound.FrameURL, LoaderID: bound.LoaderID}}, false},
+		{"same URL reload", []fakeFrame{{ID: "R", URL: "https://portal.example/"}, {ID: "F", URL: bound.FrameURL, LoaderID: "load-2"}}, false},
+		{"unknown frame", []fakeFrame{{ID: "R", URL: "https://portal.example/"}}, false},
+		{"unknown origin", []fakeFrame{{ID: "R", URL: "about:blank"}, {ID: "F", URL: bound.FrameURL, LoaderID: bound.LoaderID}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caller := &fenceCaller{frames: tc.frames}
+			if got := checkChooserTree(caller, bound) == nil; got != tc.want {
+				t.Fatalf("accepted=%v want=%v", got, tc.want)
+			}
+		})
 	}
 }

@@ -104,7 +104,7 @@ func (m *CobrowseSessionManager) AIFileChooserOffer(id string) (FileAttachOffer,
 	}
 	ready := s.tracking && !s.watchStopped && p != nil && s.watchTarget == bound.TargetID &&
 		bound.TargetID != "" && bound.ChooserID != 0 && bound.BackendNodeID > 0 &&
-		bound.FrameID != "" && bound.FrameURL != "" && !bound.CrossSite &&
+		bound.FrameID != "" && bound.FrameURL != "" && bound.LoaderID != "" && !bound.CrossSite &&
 		!s.explicitHandoff && port != 0
 	s.mu.Unlock()
 	origin := verifiedChooserOrigin(bound.FrameURL)
