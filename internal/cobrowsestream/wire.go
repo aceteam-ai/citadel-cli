@@ -66,10 +66,9 @@ const (
 )
 
 // FileChooserType is the "type" of the TEXT frame that tells the viewer whether
-// a file chooser is pending and which staged files it may attach. It is sent
-// only by a session that supports file attach, once after init and again
-// whenever it changes. Pending is false when there is no chooser, the viewer
-// lacks control or the node does not permit it; the staged list is then empty.
+// a file chooser is pending. A viewer with human control may also see staged
+// files it can attach; a read-only AI-session offer lists no staged files.
+// Pending is false when there is no verified chooser or Files is unavailable.
 const FileChooserType = "file_chooser"
 
 // StagedFileInfo is one staged file as the viewer sees it: name and size only.
@@ -83,6 +82,10 @@ type FileChooserMessage struct {
 	Type          string           `json:"type"` // always "file_chooser"
 	Pending       bool             `json:"pending"`
 	BackendNodeID int              `json:"backend_node_id,omitempty"`
+	ChooserID     uint64           `json:"chooser_id,omitempty"`
+	TargetID      string           `json:"target_id,omitempty"`
+	FrameURL      string           `json:"frame_url,omitempty"`
+	FrameOrigin   string           `json:"frame_origin,omitempty"`
 	Multiple      bool             `json:"multiple,omitempty"`
 	Staged        []StagedFileInfo `json:"staged"`
 }
