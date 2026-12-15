@@ -27,6 +27,7 @@ import zipfile
 
 REPO = 'aceteam-ai/citadel-cli'
 WORKFLOW = '.github/workflows/release-draft.yml'
+DEFAULT_BRANCH = 'main'
 MARKER = 'CITADEL_DRAFT_RECEIPT='
 NOTARIZED_MARKER = 'CITADEL_NOTARIZED_MANIFEST_SHA256='
 UNSIGNED_STATUS = 'Unsigned CI draft. Operator signing is required.'
@@ -375,6 +376,47 @@ def ci_identity(run, commit, workflow, event, branch):
     )
 
 
+def draft_run_identity(runner, run, completed=False):
+    """Check this workflow's own run, as GitHub really reports it.
+
+    A workflow_run-triggered run is attributed to the default branch: its
+    head_branch is main and its head_sha is the main commit whose
+    release-draft.yml ran. The triggering release branch and commit are NOT
+    properties of this run; ci_identity binds them through the CI run. So here
+    the run must be on the default branch at a commit that is main's fresh tip
+    or one of its ancestors, never a release or feature branch.
+    """
+    sha = run.get('head_sha')
+    require(
+        run.get('path') == WORKFLOW
+        and run.get('event') == 'workflow_run'
+        and run.get('repository', {}).get('full_name') == REPO
+        and run.get('head_repository', {}).get('full_name') == REPO
+        and run.get('head_branch') == DEFAULT_BRANCH
+        and type(run.get('check_suite_id')) is int
+        and isinstance(sha, str)
+        and re.fullmatch('[0-9a-f]{40}', sha) is not None
+        and (
+            not completed
+            or (run.get('status') == 'completed' and run.get('conclusion') == 'success')
+        ),
+        'invalid drafting workflow identity',
+    )
+    runner.git(
+        'fetch', '-q', 'origin',
+        f'+refs/heads/{DEFAULT_BRANCH}:refs/remotes/origin/{DEFAULT_BRANCH}',
+    )
+    tip = runner.git('rev-parse', f'refs/remotes/origin/{DEFAULT_BRANCH}')
+    if sha != tip:
+        try:
+            runner.git('merge-base', '--is-ancestor', sha, tip)
+        except Refused:
+            raise Refused(
+                'invalid drafting workflow identity: its commit is not on '
+                f'{DEFAULT_BRANCH}'
+            ) from None
+
+
 def bumped_pr(prs, commit, branch):
     matches = [
         p
@@ -568,15 +610,7 @@ def ci_draft(runner, commit, ci_run, run_id):
         branch,
     )
     own = runner.api(f'actions/runs/{run_id}')
-    require(
-        own.get('path') == WORKFLOW
-        and own.get('event') == 'workflow_run'
-        and own.get('head_sha') == commit
-        and own.get('head_branch') == branch
-        and own.get('repository', {}).get('full_name') == REPO
-        and isinstance(own.get('check_suite_id'), int),
-        'invalid drafting workflow identity',
-    )
+    draft_run_identity(runner, own)
     green_checks(
         runner.pages(f'commits/{commit}/check-runs?filter=all', 'check_runs'),
         own['check_suite_id'],
@@ -1249,12 +1283,10 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
                        'windows/installer.nsi', 'scripts/export-nsis-uninstaller.py')
         except Refused:
             raise Refused('Windows packaging files differ from the CI source; create a new draft') from None
-    ci_identity(
-        runner.api(f'actions/runs/{receipt["run_id"]}'),
-        source,
-        WORKFLOW,
-        'workflow_run',
-        branch,
+    # The draft run is attributed to main; the release source is bound by the
+    # receipt (matched to this run's log below) and the CI run check after it.
+    draft_run_identity(
+        runner, runner.api(f'actions/runs/{receipt["run_id"]}'), completed=True
     )
     logs = runner.run(
         ['gh', 'run', 'view', str(receipt['run_id']), '--repo', REPO, '--log'],

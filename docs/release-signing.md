@@ -119,7 +119,13 @@ moving and cannot make an in-flight draft unsignable.
    commit, exactly one same-repository merged PR for it whose base is that
    release branch (a bump merged into main is refused), and green exact-commit
    checks. A push without a version change (including the branch creation
-   itself) drafts nothing.
+   itself) drafts nothing. The release source is bound through the triggering
+   CI run (`ci_identity`). The drafting run itself is a `workflow_run` run, which
+   GitHub attributes to the default branch, so `draft_run_identity` requires its
+   path, event and repository, `head_branch` equal to `main`, and a `head_sha`
+   that is the fresh `origin/main` tip or one of its ancestors (the commit whose
+   `release-draft.yml` ran). Signing repeats that check and also requires the run
+   to have completed successfully.
 2. CI builds all six archives, including the Windows launcher, plus two optional
    Windows setup executables. It includes every asset in
    `checksums.txt`. Go uses GOMAXPROCS=4 and package parallelism 4, with a hard
