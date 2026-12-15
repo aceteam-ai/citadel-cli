@@ -36,23 +36,15 @@ func TestEffectGuardStartPayloadRefusedBeforeLaunch(t *testing.T) {
 	}
 }
 
-func TestEffectDecisionRejectsMalformedPayload(t *testing.T) {
+// No job reaches a held effect: an agent action cannot claim to be the human's
+// decision, and there is no separate decision job type. The viewer stream is
+// the only caller (TestOnlyTheViewerStreamDecidesEffects in cobrowsestream).
+func TestNoJobResolvesHeldEffect(t *testing.T) {
 	ordinary := NewCobrowseSessionHandler()
-	if _, err := ordinary.Execute(JobContext{}, &nexus.Job{Type: "COBROWSE_SESSION", Payload: map[string]string{"action": "effect_decision", "decision": "allow"}}); err == nil {
-		t.Fatal("ordinary agent action accepted an effect decision")
-	}
-	h := &CobrowseEffectDecisionHandler{NodeID: "node", OrgID: "org"}
-	if _, err := h.Execute(JobContext{}, &nexus.Job{Type: CobrowseEffectDecisionJob, SourceQueue: "jobs:v1:shell:org_org", Payload: map[string]string{"session_id": "s", "effect_id": "e", "decision": "allow"}}); err == nil {
-		t.Fatal("effect decision accepted an unbound stream")
-	}
-	for _, payload := range []map[string]string{
-		{},
-		{"session_id": "s", "effect_id": "e", "decision": "maybe"},
-		{"session_id": "s", "decision": "allow"},
-	} {
-		_, err := h.Execute(JobContext{}, &nexus.Job{Type: CobrowseEffectDecisionJob, SourceQueue: "jobs:v1:shell:org_org:node:node", Payload: payload})
-		if err == nil || !strings.Contains(err.Error(), "effect decision requires") {
-			t.Fatalf("malformed decision: %v", err)
+	for _, action := range []string{"effect_decision", "decide_effect", "approve_effect"} {
+		payload := map[string]string{"action": action, "session_id": "s", "effect_id": strings.Repeat("a", 32), "decision": "allow"}
+		if _, err := ordinary.Execute(JobContext{}, &nexus.Job{Type: "COBROWSE_SESSION", Payload: payload}); err == nil {
+			t.Fatalf("agent action %q resolved an effect", action)
 		}
 	}
 }

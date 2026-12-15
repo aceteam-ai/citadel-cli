@@ -8,29 +8,50 @@ watcher closes the proxy and ends the browser session. No automatic fallback
 to an unguarded browser is permitted.
 
 Browser requests with a body, a method other than GET or HEAD, or an off-site
-top-level navigation are held before send. Status reports an opaque effect id,
-method, resource type and origin, without a URL path, headers or body. The
-separate `COBROWSE_EFFECT_DECISION` node job resolves the held request once and
-must be dispatched only from the platform's operator approval route. Denial,
-expiry and session stop fail the request. Dedicated workers are left paused
-where Fetch is unavailable, report `effect_guard_gap`, and require the caller
-to use individually approved actions.
+top-level navigation are held before send. Subresource GET and HEAD requests
+without a body pass whatever their site, so data placed in a subresource URL
+(an image or script query string) is not held; that is a known limit of v1,
+not a same-site rule. Status reports an opaque effect id, method, resource
+type and origin, without a URL path, headers or body.
+
+Only the attached viewer releases a held request: an `effect_decision` input
+on the viewer stream (`HumanDecideEffect`, reached only from the stream
+adapter). It needs an attached viewer, not control, and refuses with
+`no_viewer` otherwise. No job type, MCP tool or session action can decide an
+effect, so knowing an effect id grants nothing. Denial, expiry, handoff and
+session stop fail the request.
+
+Dedicated workers are left paused where Fetch is unavailable and report
+`effect_guard_gap`; while it is set every input action (click, type, key,
+select, scroll, navigate, file input) is refused with `ErrEffectGuardGap`.
+WebSocket and WebTransport are never paused by Fetch and the proxy cannot
+tell them from HTTPS, so the watcher asks the browser to block `ws:` and
+`wss:` URLs and, as the backstop, ends the session (closing the proxy and its
+open tunnels) as soon as the browser reports either channel. The backstop
+runs after the browser creates the socket; the real-browser test asserts that
+no data frame reaches the server.
+
+While an attached viewer has explicit control, the person's own requests are
+not held, but requests the classifier refuses (ping, reports, non-web
+schemes) stay refused. A timer the agent planted before the handoff can still
+send an ordinary request in that window.
 
 | Browser behavior | Current evidence | Guard eligibility |
 | --- | --- | --- |
 | Existing page target attaches through the browser CDP connection | Linux Chrome real-browser S1 CI passed | S2 real-browser CI pending |
 | A click-triggered page POST pauses before the server receives it and continues once | Linux Chrome real-browser S1 CI passed | S2 real-browser CI pending |
 | Top-level GET navigation reaches the same page target's Fetch handler | S1 fixture added | S2 real-browser CI pending |
-| Out-of-process iframe and popup first request | Unproven | Ineligible |
+| Out-of-process iframe and popup first request | Unproven | A page or iframe target attached after arming reports `effect_guard_gap` and input actions are refused |
 | Dedicated worker POST after a click | Linux Chrome reports that the worker target has no Fetch domain; the follow-up fixture distinguishes paused traffic from a known coverage gap | Ineligible when worker traffic is not intercepted |
 | Shared and restored service worker requests | Unproven | Ineligible |
 | Keepalive after unload and background sync | Unproven | Ineligible |
 | Redirect legs and off-site top-level navigation | Unproven | Ineligible |
 | Beacon, link ping, CSP and Reporting API traffic | Unproven | Ineligible |
-| Prerender, WebSocket, WebTransport and non-web schemes | Unproven | Ineligible |
+| WebSocket and WebTransport | Blocked by URL pattern; creation ends the session | Refused (session ends) |
+| Prerender and non-web schemes | Unproven | Ineligible |
 | Watcher detach while a request is paused | Unproven | Ineligible |
 | Per-request pause latency on ordinary pages | Unmeasured | Ineligible |
 
 The opt-in must remain draft until its real-browser checks pass and the
-platform's human-only decision dispatch is verified. Unproven target classes
+platform's viewer offers the `effect_decision` input. Unproven target classes
 stay ineligible or are left paused. The older session mode remains unchanged.

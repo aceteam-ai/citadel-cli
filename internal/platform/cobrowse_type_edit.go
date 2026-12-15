@@ -381,7 +381,7 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 	if err := o.validate(text); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -503,7 +503,7 @@ func (m *CobrowseSessionManager) KeyWith(id, key string, modifiers int) (Cobrows
 	if err := CheckKeyChord(key, modifiers); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}

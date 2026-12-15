@@ -195,6 +195,24 @@ func (w *effectWatcher) readLoop() {
 				}
 				switch command.method {
 				case "Fetch.enable":
+					// Fetch never pauses WebSocket or WebTransport traffic,
+					// and the proxy cannot tell them from HTTPS once traffic is
+					// allowed. Network events report them so the watcher can
+					// fail closed (see effectChannelEvents).
+					id, err := w.send("Network.enable", command.session, map[string]any{})
+					if err != nil {
+						w.fail(err)
+						return
+					}
+					pending[id] = effectCommand{method: "Network.enable", session: command.session, targetType: command.targetType}
+				case "Network.enable":
+					// Best effort first line: ask the browser not to open these
+					// channels at all. It is not tracked, because the event
+					// backstop below does not depend on it.
+					if _, err := w.send("Network.setBlockedURLs", command.session, map[string]any{"urls": effectBlockedChannelPatterns}); err != nil {
+						w.fail(err)
+						return
+					}
 					id, err := w.send("Page.getFrameTree", command.session, map[string]any{})
 					if err != nil {
 						w.fail(err)
@@ -228,6 +246,16 @@ func (w *effectWatcher) readLoop() {
 			}
 			continue
 		}
+		if _, uncovered := effectChannelEvents[msg.Method]; uncovered {
+			// A channel the guard cannot hold was opened. Report the gap and
+			// close the browser's only network route, which ends the session,
+			// rather than let unheld data leave under an armed status.
+			w.session.mu.Lock()
+			w.session.effectGap = true
+			w.session.mu.Unlock()
+			w.fail(ErrEffectGuardGap)
+			return
+		}
 		switch msg.Method {
 		case "Target.attachedToTarget":
 			var p struct {
@@ -248,6 +276,15 @@ func (w *effectWatcher) readLoop() {
 				w.session.effectGap = true
 				w.session.mu.Unlock()
 				continue
+			}
+			if w.armed.Load() {
+				// A popup or out-of-process iframe attached after arming. Its
+				// later requests are paused, but nothing yet proves its first
+				// request was, so the session reports the gap and refuses
+				// further input actions instead of claiming full coverage.
+				w.session.mu.Lock()
+				w.session.effectGap = true
+				w.session.mu.Unlock()
 			}
 			id, err := w.send("Target.setAutoAttach", p.SessionID, map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
 			if err != nil {
@@ -298,14 +335,20 @@ func (w *effectWatcher) readLoop() {
 			w.session.mu.Lock()
 			viewerHasControl := w.session.viewerHasControlLocked()
 			w.session.mu.Unlock()
-			if viewerHasControl {
+			decision := effectguard.Classify(facts)
+			if viewerHasControl && decision != effectguard.Refuse {
+				// The human drives: their own requests are not held. A request
+				// the classifier refuses (ping, reports, non-web schemes) stays
+				// refused, so a timer planted before the handoff cannot use it.
+				// Held requests still go out unheld in this window; that is the
+				// documented cost of handing control to a person.
 				if _, err := w.send("Fetch.continueRequest", msg.SessionID, params); err != nil {
 					w.fail(err)
 					return
 				}
 				continue
 			}
-			switch effectguard.Classify(facts) {
+			switch decision {
 			case effectguard.Allow:
 				if _, err := w.send("Fetch.continueRequest", msg.SessionID, params); err != nil {
 					w.fail(err)
@@ -361,9 +404,27 @@ func (w *effectWatcher) denyHeld() {
 	}
 }
 
-// DecideEffect resolves one browser-paused request. The platform must expose
-// this only through a human-authorized action; it must not be an agent tool.
-func (m *CobrowseSessionManager) DecideEffect(sessionID, effectID string, allow bool) error {
+// effectChannelEvents are browser channels Fetch cannot pause. Any of them in
+// a held-effects session ends the session (fail closed).
+var effectChannelEvents = map[string]struct{}{
+	"Network.webSocketCreated":    {},
+	"Network.webTransportCreated": {},
+}
+
+// effectBlockedChannelPatterns asks the browser not to open those channels.
+var effectBlockedChannelPatterns = []string{"ws://*", "wss://*"}
+
+// ErrEffectNoViewer refuses a decision that does not come from an attached
+// viewer.
+var ErrEffectNoViewer = errors.New("held effect decision requires an attached viewer")
+
+// HumanDecideEffect resolves one browser-paused request. It is the only way a
+// held effect is released, and its only caller is the viewer stream adapter
+// (cobrowsestream), which is the human channel: no job type, MCP tool or
+// session action reaches it (TestOnlyTheViewerStreamDecidesEffects). The
+// session must have an attached viewer at the moment of the decision, and the
+// effect must still belong to the current browser generation.
+func (m *CobrowseSessionManager) HumanDecideEffect(sessionID, effectID string, allow bool) error {
 	m.mu.Lock()
 	s := m.sessions[sessionID]
 	m.mu.Unlock()
@@ -373,19 +434,24 @@ func (m *CobrowseSessionManager) DecideEffect(sessionID, effectID string, allow 
 	s.actionMu.Lock()
 	defer s.actionMu.Unlock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.sessions[sessionID] != s {
+	current := m.sessions[sessionID] == s
+	m.mu.Unlock()
+	if !current {
 		return effectguard.ErrHeldUnavailable
 	}
 	s.mu.Lock()
 	w, generation, state := s.effectWatcher, s.generation, s.state
-	if w == nil || w.closed.Load() || s.proc == nil || s.explicitHandoff || (state != SessionRunning && state != SessionAttached) {
+	if w == nil || w.closed.Load() || s.proc == nil || s.explicitHandoff {
 		s.mu.Unlock()
 		return effectguard.ErrHeldUnavailable
 	}
-	p, err := w.table.Decide(effectID, generation, time.Now())
-	if err != nil {
+	if state != SessionAttached {
 		s.mu.Unlock()
+		return ErrEffectNoViewer
+	}
+	p, err := w.table.Decide(effectID, generation, time.Now())
+	s.mu.Unlock()
+	if err != nil {
 		return err
 	}
 	method := "Fetch.failRequest"
@@ -394,11 +460,29 @@ func (m *CobrowseSessionManager) DecideEffect(sessionID, effectID string, allow 
 		method = "Fetch.continueRequest"
 		delete(params, "errorReason")
 	}
+	// The CDP write runs with no manager or session lock held, so a slow
+	// browser stalls only this decision. The effect was already removed from
+	// the table, so it cannot be decided twice.
 	if _, err := w.send(method, p.SessionID, params); err != nil {
-		s.mu.Unlock()
 		w.fail(err)
 		return errEffectWatcherUnavailable
 	}
-	s.mu.Unlock()
 	return nil
+}
+
+// EffectDecisionFailureReason maps a HumanDecideEffect error to a fixed code
+// the viewer may see. It never echoes an effect id, URL or browser text.
+func EffectDecisionFailureReason(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrEffectNoViewer):
+		return "no_viewer"
+	case errors.Is(err, effectguard.ErrHeldUnavailable):
+		return "unknown_effect"
+	case errors.Is(err, errEffectWatcherUnavailable):
+		return "guard_unavailable"
+	default:
+		return "decision_failed"
+	}
 }

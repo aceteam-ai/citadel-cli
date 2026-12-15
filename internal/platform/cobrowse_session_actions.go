@@ -435,13 +435,30 @@ func (m *CobrowseSessionManager) sessionForAction(id string) (*cobrowseSession, 
 	return s, nil
 }
 
+// sessionForEffectAction resolves a session for an action that can send input
+// or start a request. A held-effects session that reported a coverage gap
+// refuses every such action, not only the guarded click.
+func (m *CobrowseSessionManager) sessionForEffectAction(id string) (*cobrowseSession, error) {
+	s, err := m.sessionForAction(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	gap := s.effectWanted && s.effectGap
+	s.mu.Unlock()
+	if gap {
+		return nil, ErrEffectGuardGap
+	}
+	return s, nil
+}
+
 // Navigate drives one session's browser to a URL. Refused while the session is
 // handed off to a human (ErrHandedOff).
 func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus, error) {
 	if err := ValidateCobrowseURL(url); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -632,17 +649,9 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 			return CobrowseSessionStatus{}, ErrTargetChanged
 		}
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
-	}
-	if guarded {
-		s.mu.Lock()
-		gap := s.effectWanted && s.effectGap
-		s.mu.Unlock()
-		if gap {
-			return CobrowseSessionStatus{}, ErrEffectGuardGap
-		}
 	}
 	b, cancel := newActionBudget()
 	defer cancel()
@@ -725,7 +734,7 @@ func (m *CobrowseSessionManager) Type(id, text string) (CobrowseSessionStatus, e
 // not receive forwarded CDP mouse clicks, so mouse coordinates cannot choose
 // an option reliably. The native setter and bubbling events update React forms.
 func (m *CobrowseSessionManager) Select(id, selector, value, label string) (SelectResult, error) {
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return SelectResult{}, err
 	}
@@ -809,7 +818,7 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 	if math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
 		return CobrowseSessionStatus{}, fmt.Errorf("scroll deltas must be finite")
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
