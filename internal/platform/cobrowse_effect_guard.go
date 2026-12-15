@@ -296,9 +296,9 @@ func (w *effectWatcher) readLoop() {
 			}
 			params := map[string]any{"requestId": p.RequestID}
 			w.session.mu.Lock()
-			humanDriving := w.session.humanDrivingLocked()
+			viewerHasControl := w.session.viewerHasControlLocked()
 			w.session.mu.Unlock()
-			if humanDriving {
+			if viewerHasControl {
 				if _, err := w.send("Fetch.continueRequest", msg.SessionID, params); err != nil {
 					w.fail(err)
 					return

@@ -176,6 +176,12 @@ func (s *cobrowseSession) humanDrivingLocked() bool {
 	return s.explicitHandoff
 }
 
+// A handoff alone does not prove that a viewer is present. Only an attached
+// viewer with an explicit handoff may drive requests without effect approval.
+func (s *cobrowseSession) viewerHasControlLocked() bool {
+	return s.state == SessionAttached && s.explicitHandoff
+}
+
 // ViewerHasControl gates input arriving over the stream. The check is repeated
 // for every input message so handback takes effect with the viewer still open.
 func (m *CobrowseSessionManager) ViewerHasControl(id string) bool {
@@ -187,7 +193,7 @@ func (m *CobrowseSessionManager) ViewerHasControl(id string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state == SessionAttached && s.explicitHandoff
+	return s.viewerHasControlLocked()
 }
 
 // markAction records when the agent last ran an action on this session. It is

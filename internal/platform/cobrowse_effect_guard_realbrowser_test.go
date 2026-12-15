@@ -77,6 +77,63 @@ func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	}) {
 		t.Fatal("same-site GET did not pass the armed guard")
 	}
+	// A handoff requested by the agent does not grant network pass-through when
+	// no viewer is attached. These page effects arrive after the handoff.
+	s, err := m.sessionForAction(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.pinAction()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Handoff(st.ID); err != nil {
+		t.Fatal(err)
+	}
+	if m.ViewerHasControl(st.ID) {
+		t.Fatal("handoff without an attached viewer granted control")
+	}
+	if _, err := runtimeEvaluate(p, `(fetch('/post',{method:'POST',body:'after-handoff'}), true)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtimeEvaluate(p, `(setTimeout(() => location.assign('http://else.test/'), 0), true)`); err != nil {
+		t.Fatal(err)
+	}
+	var handoffEffects []string
+	if !waitEffectProbe(10*time.Second, func() bool {
+		status, ok := m.SessionStatus(st.ID)
+		if !ok || len(status.HeldEffects) != 2 {
+			return false
+		}
+		origins := map[string]bool{}
+		for _, held := range status.HeldEffects {
+			origins[held.Summary.Origin] = true
+		}
+		if !origins["http://allowed.test"] || !origins["http://else.test"] {
+			return false
+		}
+		handoffEffects = []string{status.HeldEffects[0].EffectID, status.HeldEffects[1].EffectID}
+		return true
+	}) {
+		t.Fatal("effects after a viewerless handoff were not held")
+	}
+	if posts.Load() != 0 || offsite.Load() != 0 {
+		t.Fatalf("effects escaped a viewerless handoff: posts=%d offsite=%d", posts.Load(), offsite.Load())
+	}
+	if _, err := m.Resume(st.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range handoffEffects {
+		if err := m.DecideEffect(st.ID, id, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !waitEffectProbe(10*time.Second, func() bool {
+		got, err := m.ExtractBounded(st.ID, "#post", nil, 100)
+		return err == nil && got.Text == "send"
+	}) {
+		t.Fatal("page did not remain available after denied handoff effects")
+	}
 	if _, err := m.Click(st.ID, "#name", nil, nil); err != nil {
 		t.Fatal(err)
 	}
