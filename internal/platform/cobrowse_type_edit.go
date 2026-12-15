@@ -442,6 +442,7 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 			}
 		}
 		if text != "" {
+			r.s.noteEffectDispatch()
 			r.eff.Dispatched = true
 			r.eff.TypedLength, r.eff.TypedUnconfirmed = typedLength(text), true
 			if o.Clear {
@@ -561,6 +562,7 @@ func keyEventParams(kind, key string, mod int) map[string]any {
 // pressKey sends key-down then key-up with the driver rechecked between them,
 // marking the action dispatched.
 func (r *actionRun) pressKey(key string, mod int) error {
+	r.s.noteEffectDispatch()
 	r.eff.Dispatched = true
 	if _, err := r.conn.Call("Input.dispatchKeyEvent", keyEventParams("down", key, mod)); err != nil {
 		return err

@@ -463,6 +463,9 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		// manager needs no workspace or config dir, and each action is a short
 		// lifecycle call against the node-local session manager.
 		NewLegacyHandlerAdapter(JobTypeCobrowseSession, cobrowseSessionHandlerFor(opts)),
+		NewLegacyHandlerAdapter(JobTypeCobrowseEffectDecision, &jobs.CobrowseEffectDecisionHandler{
+			NodeID: opts.CobrowseRecoveryNodeID, OrgID: opts.CobrowseRecoveryOrgID,
+		}),
 		// Resource snapshot (issue #427): returns the node's full GPU/host
 		// resource-consumer picture over the fabric. Registered unconditionally
 		// like the inference handlers — it needs no workspace sandbox, and gating

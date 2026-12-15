@@ -464,6 +464,7 @@ func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus
 	if err := p.check(); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	s.noteEffectDispatch()
 	if _, err := p.cdp("Page.navigate", map[string]any{"url": url}); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -629,6 +630,14 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	if guarded {
+		s.mu.Lock()
+		gap := s.effectWanted && s.effectGap
+		s.mu.Unlock()
+		if gap {
+			return CobrowseSessionStatus{}, ErrEffectGuardGap
+		}
+	}
 	b, cancel := newActionBudget()
 	defer cancel()
 	p, err := s.pinActionCtx(b.op)
@@ -684,6 +693,7 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 				return info.GuardX, info.GuardY, err
 			}
 		}
+		r.s.noteEffectDispatch()
 		if err := r.clickSequenceWithCheck(cx, cy, beforePress); err != nil {
 			return err
 		}
@@ -877,7 +887,11 @@ func (m *CobrowseSessionManager) Handoff(id string) (CobrowseSessionStatus, erro
 		return CobrowseSessionStatus{}, ErrNotStarted
 	}
 	s.explicitHandoff = true
+	w := s.effectWatcher
 	s.mu.Unlock()
+	if w != nil {
+		w.denyHeld()
+	}
 	s.persistRecord()
 	return s.status(), nil
 }

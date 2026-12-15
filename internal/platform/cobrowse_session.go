@@ -48,6 +48,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 )
 
 // cobrowseSessionsDirName is the parent directory (under os.TempDir()) that holds
@@ -159,6 +160,10 @@ type CobrowseSessionStatus struct {
 	PageScroll *CobrowseDimensions `json:"page_scroll,omitempty"`
 	// ViewportControl lets older callers detect this node-side action contract.
 	ViewportControl string `json:"viewport_control,omitempty"`
+	// EffectGuard is present only when the opt-in request interceptor is armed.
+	EffectGuard    string                    `json:"effect_guard,omitempty"`
+	EffectGuardGap bool                      `json:"effect_guard_gap,omitempty"`
+	HeldEffects    []effectguard.HeldRequest `json:"held_effects,omitempty"`
 }
 
 // FirstLoadPending is the FirstLoad value while the start page has not landed.
@@ -321,7 +326,12 @@ type cobrowseSession struct {
 	startedAt time.Time
 	// egress is EgressPublicOnly when the browser runs behind its own egress
 	// guard (set once at launch, guarded by mu); empty otherwise.
-	egress string
+	egress            string
+	effectWanted      bool
+	effectSites       map[string]struct{}
+	effectWatcher     *effectWatcher
+	effectGap         bool
+	effectActionUntil time.Time
 	// workDir is where the browser profile working copy lives: profile itself
 	// for host runners, <profile>/profile for a container session. Guarded by mu;
 	// empty means profile.
@@ -507,6 +517,23 @@ func (m *CobrowseSessionManager) StartSessionWithProfile(startURL string, profil
 	return m.startSession(newSessionID(), startURL, profile)
 }
 
+// StartSessionWithEffectGuard opts one node session into request interception.
+// The page is not opened until the proxy route and browser watcher are armed.
+func (m *CobrowseSessionManager) StartSessionWithEffectGuard(startURL string, profile SessionProfile, grantedSites map[string]struct{}) (CobrowseSessionStatus, error) {
+	if profile != nil {
+		_ = profile.Close()
+		return CobrowseSessionStatus{}, notLaunched(errors.New("effect guard v1 requires a fresh browser profile"))
+	}
+	if len(grantedSites) == 0 {
+		return CobrowseSessionStatus{}, notLaunched(errors.New("effect guard requires at least one granted site"))
+	}
+	sites := make(map[string]struct{}, len(grantedSites))
+	for site := range grantedSites {
+		sites[site] = struct{}{}
+	}
+	return m.startSessionWithEffect(newSessionID(), startURL, nil, sites)
+}
+
 // StartSessionWithViewport starts a session and applies the requested CSS pixel
 // viewport before returning it. A failed resize stops the new session.
 func (m *CobrowseSessionManager) StartSessionWithViewport(startURL string, profile SessionProfile, width, height int) (CobrowseSessionStatus, error) {
@@ -605,6 +632,10 @@ func (e notLaunchedError) Unwrap() []error { return []error{e.err, ErrSessionNot
 func notLaunched(err error) error { return notLaunchedError{err} }
 
 func (m *CobrowseSessionManager) startSession(id, startURL string, profile SessionProfile) (status CobrowseSessionStatus, err error) {
+	return m.startSessionWithEffect(id, startURL, profile, nil)
+}
+
+func (m *CobrowseSessionManager) startSessionWithEffect(id, startURL string, profile SessionProfile, effectSites map[string]struct{}) (status CobrowseSessionStatus, err error) {
 	if err := ValidateCobrowseURL(startURL); err != nil {
 		if profile != nil {
 			profile.Close()
@@ -656,15 +687,17 @@ func (m *CobrowseSessionManager) startSession(id, startURL string, profile Sessi
 	}
 
 	s := &cobrowseSession{
-		id:         id,
-		profile:    filepath.Join(m.baseDir, id),
-		startedAt:  time.Now(),
-		state:      SessionLaunching,
-		encProfile: profile,
-		regDir:     m.sessionRegDir(),
-		generation: 1,
-		tracking:   m.trackTargets,
-		policy:     m.targetPolicy,
+		id:           id,
+		profile:      filepath.Join(m.baseDir, id),
+		startedAt:    time.Now(),
+		state:        SessionLaunching,
+		encProfile:   profile,
+		regDir:       m.sessionRegDir(),
+		generation:   1,
+		tracking:     m.trackTargets,
+		policy:       m.targetPolicy,
+		effectWanted: effectSites != nil,
+		effectSites:  effectSites,
 	}
 	m.sessions[id] = s
 	// A new session under a handle voids any earlier confirmed-stop evidence
@@ -782,7 +815,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// decided before the container choice: a guarded session runs on the host,
 	// and the chooser is not consulted at all, because consulting it first can
 	// pull an image the guarded session will never use (citadel-cli#1894).
-	publicOnly := m.egressRequiredNow()
+	publicOnly := m.egressRequiredNow() || s.effectWanted
 	// A container session mounts only <session>/profile, so the profile working
 	// copy lives there; everything else stays out of the container's reach.
 	useContainer := false
@@ -840,7 +873,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	lo.UseContainer = useContainer
 	var guard *browserurl.EgressGuard
 	if publicOnly {
-		g, err := startEgressForLaunch(s.id, &lo)
+		g, err := startEgressForLaunch(s.id, &lo, s.effectWanted)
 		if err != nil {
 			return nil, err
 		}
@@ -895,6 +928,16 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 			_ = proc.stop()
 			return nil, err
 		}
+	}
+	if s.effectWanted {
+		watcher, err := startEffectWatcher(s, proc, guard, func() { _ = m.Stop(s.id) })
+		if err != nil {
+			_ = proc.stop()
+			return nil, err
+		}
+		s.mu.Lock()
+		s.effectWatcher = watcher
+		s.mu.Unlock()
 	}
 	// Configure the page policy before the session is visible to status or
 	// actions, so no page is ever accepted without it.
@@ -1020,6 +1063,8 @@ func (s *cobrowseSession) teardown() error {
 	s.mu.Lock()
 	proc := s.proc
 	s.proc = nil
+	effectWatcher := s.effectWatcher
+	s.effectWatcher = nil
 	viewportConn, viewportCancel := s.viewportConn, s.viewportCancel
 	s.viewportConn, s.viewportCancel = nil, nil
 	profile := s.profile
@@ -1028,6 +1073,9 @@ func (s *cobrowseSession) teardown() error {
 	s.encProfile = nil
 	regDir := s.regDir
 	s.mu.Unlock()
+	if effectWatcher != nil {
+		effectWatcher.Close()
+	}
 	if viewportCancel != nil {
 		viewportCancel()
 	}
@@ -1251,6 +1299,11 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		Generation:      s.generation,
 		Egress:          s.egress,
 		ViewportControl: CobrowseViewportV1,
+	}
+	if s.effectWatcher != nil {
+		st.EffectGuard = "held_effects_v1"
+		st.EffectGuardGap = s.effectGap
+		st.HeldEffects = s.effectWatcher.table.List(time.Now())
 	}
 	if !s.tracking {
 		st.FileUploadPageFence = FileUploadPageFenceV1

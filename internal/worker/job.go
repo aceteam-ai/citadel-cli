@@ -301,6 +301,10 @@ const (
 	JobTypeInstanceStatus    = "INSTANCE_STATUS"    // Report an instance VM's live status
 )
 
+// JobTypeCobrowseEffectDecision resolves one browser-paused request through
+// the platform's operator-only route.
+const JobTypeCobrowseEffectDecision = "COBROWSE_EFFECT_DECISION"
+
 // allKnownJobTypes enumerates every job type this citadel build knows about.
 // It is probed against the runner's registered handlers to report the node's
 // supported job-type set in the unsupported-type failure (issue #382). Handlers
@@ -350,6 +354,7 @@ var allKnownJobTypes = []string{
 	JobTypeVNCActions,
 	JobTypeCobrowse,
 	JobTypeCobrowseSession,
+	JobTypeCobrowseEffectDecision,
 	JobTypeTranscribeAudio,
 	JobTypeSynthesizeSpeech,
 	JobTypeSynthesizeSpeechStream,
