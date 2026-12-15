@@ -111,9 +111,21 @@ def windows_asset_names(tag):
 
 
 GIT_STEPS = frozenset(
-    {'status', 'fetch', 'rev-parse', 'ls-remote', 'push', 'merge-base', 'diff'}
+    {
+        'status',
+        'fetch',
+        'rev-parse',
+        'ls-remote',
+        'push',
+        'merge-base',
+        'diff',
+        'worktree',
+        'add',
+        'commit',
+        'branch',
+    }
 )
-GH_STEPS = frozenset({'api', 'run', 'release'})
+GH_STEPS = frozenset({'api', 'run', 'release', 'pr'})
 GO_STEPS = frozenset({'build', 'run'})
 
 
@@ -230,18 +242,91 @@ class Runner:
             process.stdout.close()
 
 
-def clean_main(runner):
+def release_branch(tag):
+    """The one branch a release may be cut, drafted and signed from.
+
+    Derived from the tag, never from an event or a flag, so a stage cannot be
+    pointed at main or at another release's branch.
+    """
+    archive_names(tag)  # Only a canonical stable tag has a release branch.
+    return f'release/{tag}'
+
+
+# A release branch is the trust anchor of its release: every stage runs that
+# branch's own scripts. Refuse to proceed unless a ruleset makes the branch
+# creatable only by admins, undeletable, not force-pushable, PR-only and gated
+# by Build + Test. The ruleset itself (an admin setting) is the real control;
+# this check, run from the branch's own code, is only a tripwire against
+# misconfiguration. The main-side release-draft.yml step repeats it with code
+# the branch cannot change.
+REQUIRED_RULES = (
+    'creation',
+    'deletion',
+    'non_fast_forward',
+    'pull_request',
+    'required_status_checks',
+)
+
+
+def check_release_rules(rules):
+    require(isinstance(rules, list), 'invalid branch rules response')
+    rules = [r for r in rules if isinstance(r, dict)]
+    types = {r.get('type') for r in rules}
+    for needed in REQUIRED_RULES:
+        require(
+            needed in types,
+            f'release branch is not protected: missing {needed} rule; '
+            'ask an admin to add the release/** ruleset',
+        )
+    contexts = set()
+    for rule in rules:
+        if rule.get('type') != 'required_status_checks':
+            continue
+        parameters = rule.get('parameters')
+        checks = parameters.get('required_status_checks') if isinstance(parameters, dict) else None
+        for check in checks if isinstance(checks, list) else []:
+            if isinstance(check, dict):
+                contexts.add(check.get('context'))
+    require(
+        'Build + Test' in contexts,
+        'release branch is not protected: Build + Test is not a required check',
+    )
+
+
+def require_release_ruleset(runner, branch):
+    check_release_rules(runner.pages(f'rules/branches/{branch}'))
+
+
+def require_bump_only_version(runner, commit):
+    """The release commit must change VERSION and nothing else."""
+    require(
+        runner.git('diff', '--name-only', commit + '^1', commit) == 'VERSION',
+        'release commit must change only VERSION',
+    )
+
+
+def require_clean_tree(runner):
     require(
         not runner.git('status', '--porcelain', '--untracked-files=all'),
         'release requires a clean checkout, including untracked files',
     )
+
+
+def clean_release_branch(runner, tag):
+    """Return HEAD, which must equal the freshly fetched origin/release/<tag>."""
+    branch = release_branch(tag)
+    require_clean_tree(runner)
     runner.git(
-        'fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main', '--tags'
+        'fetch',
+        '-q',
+        'origin',
+        f'+refs/heads/{branch}:refs/remotes/origin/{branch}',
+        '--tags',
     )
     head = runner.git('rev-parse', 'HEAD')
     require(
-        head == runner.git('rev-parse', 'origin/main'),
-        'release checkout must equal fresh origin/main',
+        head == runner.git('rev-parse', f'refs/remotes/origin/{branch}'),
+        f'release checkout must equal fresh origin/{branch}',
     )
     return head
 
@@ -276,12 +361,12 @@ def green_checks(checks, own_suite=None):
     )
 
 
-def ci_identity(run, commit, workflow, event):
+def ci_identity(run, commit, workflow, event, branch):
     require(
         run.get('repository', {}).get('full_name') == REPO
         and run.get('head_repository', {}).get('full_name') == REPO
         and run.get('head_sha') == commit
-        and run.get('head_branch') == 'main'
+        and run.get('head_branch') == branch
         and run.get('event') == event
         and run.get('path') == workflow
         and run.get('status') == 'completed'
@@ -290,13 +375,13 @@ def ci_identity(run, commit, workflow, event):
     )
 
 
-def bumped_pr(prs, commit):
+def bumped_pr(prs, commit, branch):
     matches = [
         p
         for p in prs
         if p.get('merged_at')
         and p.get('merge_commit_sha') == commit
-        and p.get('base', {}).get('ref') == 'main'
+        and p.get('base', {}).get('ref') == branch
         and p.get('base', {}).get('repo', {}).get('full_name') == REPO
         and p.get('head', {}).get('repo', {}).get('full_name') == REPO
     ]
@@ -456,23 +541,38 @@ def ci_draft(runner, commit, ci_run, run_id):
         re.fullmatch('[1-9][0-9]*', ci_run) and re.fullmatch('[1-9][0-9]*', run_id),
         'invalid workflow run id',
     )
-    require(clean_main(runner) == commit, 'CI source is not fresh main')
+    # The tag names the release branch, so read it from the commit's own VERSION
+    # change first (a local, read-only plan), then bind the checkout to that
+    # branch before anything else is trusted.
+    require_clean_tree(runner)
     before = runner.git('rev-parse', commit + '^1')
     candidate = version.plan(runner.root, before, commit)
     if not candidate['candidate']:
+        # Nothing is drafted, so there is no release branch to bind. The
+        # checkout must still be exactly the CI source.
+        require(runner.git('rev-parse', 'HEAD') == commit, 'CI source is not the checkout')
         print(json.dumps(candidate))
         return
     tag = candidate['tag']
+    branch = release_branch(tag)
+    require_release_ruleset(runner, branch)
+    require(clean_release_branch(runner, tag) == commit,
+            f'CI source is not fresh {branch}')
+    require_bump_only_version(runner, commit)
     require_version_floor(runner, tag)
     ci_identity(
-        runner.api(f'actions/runs/{ci_run}'), commit, '.github/workflows/ci.yml', 'push'
+        runner.api(f'actions/runs/{ci_run}'),
+        commit,
+        '.github/workflows/ci.yml',
+        'push',
+        branch,
     )
     own = runner.api(f'actions/runs/{run_id}')
     require(
         own.get('path') == WORKFLOW
         and own.get('event') == 'workflow_run'
         and own.get('head_sha') == commit
-        and own.get('head_branch') == 'main'
+        and own.get('head_branch') == branch
         and own.get('repository', {}).get('full_name') == REPO
         and isinstance(own.get('check_suite_id'), int),
         'invalid drafting workflow identity',
@@ -481,7 +581,9 @@ def ci_draft(runner, commit, ci_run, run_id):
         runner.pages(f'commits/{commit}/check-runs?filter=all', 'check_runs'),
         own['check_suite_id'],
     )
-    pr = bumped_pr(runner.pages(f'commits/{commit}/pulls?state=closed'), commit)
+    pr = bumped_pr(
+        runner.pages(f'commits/{commit}/pulls?state=closed'), commit, branch
+    )
     # Refuse existing releases, even partial drafts. Never overwrite uncertain work.
     releases = runner.pages('releases')
     require(
@@ -493,7 +595,8 @@ def ci_draft(runner, commit, ci_run, run_id):
         directory = pathlib.Path(temporary)
         build_archives(runner, tag, directory)
         require(
-            clean_main(runner) == commit, 'main moved during the build; draft refused'
+            clean_release_branch(runner, tag) == commit,
+            f'{branch} moved during the build; draft refused',
         )
         green_checks(
             runner.pages(f'commits/{commit}/check-runs?filter=all', 'check_runs'),
@@ -565,6 +668,100 @@ def ci_draft(runner, commit, ci_run, run_id):
         )
         # Immutable Actions logs, not the editable release body, bind these bytes.
         print(MARKER + json.dumps(receipt, sort_keys=True))
+
+
+def cut(runner, target):
+    """Cut release/vX.Y.Z from fresh origin/main and open its VERSION-only bump PR.
+
+    Main is never frozen and never carries the bump: the bump PR targets the new
+    release branch, and every later stage runs from that branch. All refusals
+    are read-only and precede the first remote write. Nothing is retried; after
+    an uncertain write, inspect the remote branches and PR before rerunning.
+    """
+    require(
+        os.environ.get('GITHUB_ACTIONS') != 'true', 'cutting a release is forbidden in CI'
+    )
+    require(
+        isinstance(target, str) and re.fullmatch('[0-9.]+', target) is not None,
+        'cut requires an explicit stable version such as 2.270.0',
+    )
+    version.parse_version((target + '\n').encode('ascii'))
+    tag = 'v' + target
+    branch = release_branch(tag)
+    bump_branch = f'release-bump/{tag}'
+    runner.git(
+        'fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main', '--tags'
+    )
+    source = runner.git('rev-parse', 'refs/remotes/origin/main')
+    require(re.fullmatch('[0-9a-f]{40}', source), 'invalid main commit')
+    require_release_ruleset(runner, branch)
+    require_tag_absent(runner, tag)
+    require_version_floor(runner, tag)
+    for name in (branch, bump_branch):
+        require(
+            not runner.git('ls-remote', '--heads', 'origin', f'refs/heads/{name}'),
+            'release branch already exists; inspect state, do not overwrite',
+        )
+    require(
+        not any(r['tag_name'] == tag for r in runner.pages('releases')),
+        'release already exists; reconcile it instead of cutting again',
+    )
+    # The exact commit that will be branched, not a branch name, must be green.
+    green_checks(runner.pages(f'commits/{source}/check-runs?filter=all', 'check_runs'))
+    with tempfile.TemporaryDirectory(prefix='citadel-cut-') as temporary:
+        worktree = pathlib.Path(temporary) / 'bump'
+        runner.git('worktree', 'add', '-q', '-b', bump_branch, str(worktree), source)
+        succeeded = False
+        try:
+            version.bump(worktree, target)
+            runner.run(['git', '-C', str(worktree), 'add', 'VERSION'])
+            runner.run([
+                'git', '-C', str(worktree), 'commit', '-q', '-m',
+                f'chore(release): bump VERSION to {target}',
+            ])
+            changed = runner.run(
+                ['git', '-C', str(worktree), 'diff', '--name-only', source, 'HEAD']
+            ).split()
+            require(changed == ['VERSION'], 'bump commit must change only VERSION')
+            bump_commit = runner.run(
+                ['git', '-C', str(worktree), 'rev-parse', 'HEAD']
+            ).strip()
+            # The first remote write, after every local step succeeded.
+            # Create-only: an empty lease value means the ref must not exist.
+            runner.git(
+                'push', 'origin', f'{source}:refs/heads/{branch}',
+                f'--force-with-lease=refs/heads/{branch}:',
+            )
+            runner.git(
+                'push', 'origin', f'{bump_commit}:refs/heads/{bump_branch}',
+                f'--force-with-lease=refs/heads/{bump_branch}:',
+            )
+            succeeded = True
+        finally:
+            # A cleanup failure must never hide the error that got us here.
+            cleanup_error = None
+            for argv in (
+                ['git', '-C', str(runner.root), 'worktree', 'remove', '--force', str(worktree)],
+                ['git', '-C', str(runner.root), 'branch', '-D', bump_branch],
+            ):
+                try:
+                    runner.run(argv)
+                except Refused as error:
+                    cleanup_error = cleanup_error or error
+            if cleanup_error is not None and succeeded:
+                raise cleanup_error
+    url = runner.run([
+        'gh', 'pr', 'create', '--repo', REPO, '--base', branch, '--head', bump_branch,
+        '--title', f'chore(release): bump VERSION to {target}',
+        '--body',
+        f'Context: cut of {branch} from main at {source}. The release is '
+        f'drafted, signed and published from that branch only.\n\n'
+        f'Changes: VERSION only. Merging this PR into {branch} starts the '
+        f'unsigned CI draft for {tag}. Land any release fix on {branch} '
+        f'before merging this PR.\n\n'
+        'No issue: release bump.',
+    ]).strip()
+    print(f'Cut {branch} at {source}; bump PR: {url}')
 
 
 def receipt_from(text):
@@ -1014,7 +1211,9 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         notary.valid_profile(notary_profile)
         require(sys.platform == 'darwin', 'Apple-only stage requires macOS')
     require(os.environ.get('GITHUB_ACTIONS') != 'true', 'signing is forbidden in CI')
-    clean_main(runner)
+    branch = release_branch(tag)
+    require_release_ruleset(runner, branch)
+    head = clean_release_branch(runner, tag)
     require_version_floor(runner, tag)
     releases = [r for r in runner.pages('releases') if r['tag_name'] == tag]
     require(len(releases) == 1, 'expected one release for the tag')
@@ -1038,7 +1237,10 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             'draft target differs from the CI commit',
         )
         require_tag_absent(runner, tag)
-    runner.git('merge-base', '--is-ancestor', source, 'HEAD')
+    # Equality, not descent: a commit landed on the branch after the draft
+    # would otherwise become the code that handles a draft it did not build.
+    require(head == source, f'{branch} moved after the draft; cut a new release')
+    require_bump_only_version(runner, source)
     if windows_stage is not None:
         # The setup is rebuilt locally, so both packaging inputs must be the
         # exact files that produced the CI draft at the receipt commit.
@@ -1052,6 +1254,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         source,
         WORKFLOW,
         'workflow_run',
+        branch,
     )
     logs = runner.run(
         ['gh', 'run', 'view', str(receipt['run_id']), '--repo', REPO, '--log'],
@@ -1065,11 +1268,12 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         source,
         '.github/workflows/ci.yml',
         'push',
+        branch,
     )
     # The original draft workflow has now completed, so every check must pass.
     green_checks(runner.pages(f'commits/{source}/check-runs?filter=all', 'check_runs'))
     pr = runner.api(f'pulls/{receipt["pr"]}')
-    require(bumped_pr([pr], source) == receipt['pr'], 'bump PR provenance changed')
+    require(bumped_pr([pr], source, branch) == receipt['pr'], 'bump PR provenance changed')
     if not release['draft']:
         # Published retry (tap only): the tag must already be at the commit.
         require_tag_at(runner, tag, source)
@@ -1441,11 +1645,15 @@ def main():
     windows_stage.add_argument('--profile', required=True)
     publication = commands.add_parser('publish')
     publication.add_argument('tag')
+    cutting = commands.add_parser('cut')
+    cutting.add_argument('version')
     args = parser.parse_args()
     runner = Runner(pathlib.Path(__file__).resolve().parent.parent)
     try:
         if args.command == 'ci':
             ci_draft(runner, args.commit, args.ci_run, args.run)
+        elif args.command == 'cut':
+            cut(runner, args.version)
         elif args.command == 'preflight':
             apple_preflight(runner, notary_profile=args.notary_profile)
         elif args.command == 'apple':

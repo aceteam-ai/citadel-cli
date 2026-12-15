@@ -34,6 +34,7 @@ windows_fixture_spec.loader.exec_module(windows_fixtures)
 
 SHA = 'a' * 40
 TAG = 'v2.242.0'
+BRANCH = 'release/' + TAG
 
 
 def darwin_archive(data):
@@ -127,7 +128,7 @@ def run_row(path, event):
         'id': 12,
         'path': path,
         'event': event,
-        'head_branch': 'main',
+        'head_branch': BRANCH,
         'head_sha': SHA,
         'status': 'completed',
         'conclusion': 'success',
@@ -142,9 +143,22 @@ def pr_row():
         'number': 5,
         'merged_at': '2026-11-19T00:00:00Z',
         'merge_commit_sha': SHA,
-        'base': {'ref': 'main', 'repo': {'full_name': release.REPO}},
+        'base': {'ref': BRANCH, 'repo': {'full_name': release.REPO}},
         'head': {'repo': {'full_name': release.REPO}},
     }
+
+
+def full_rules():
+    return [
+        {'type': 'creation'},
+        {'type': 'deletion'},
+        {'type': 'non_fast_forward'},
+        {'type': 'pull_request', 'parameters': {}},
+        {
+            'type': 'required_status_checks',
+            'parameters': {'required_status_checks': [{'context': 'Build + Test'}]},
+        },
+    ]
 
 
 def check_row():
@@ -209,6 +223,10 @@ class Fake(release.Runner):
         self.checks = [check_row()]
         self.pr = pr_row()
         self.listed = True
+        self.head = SHA
+        self.origin_main = 'd' * 40  # distinct, so a main/branch mix-up shows
+        self.changed_files = 'VERSION'
+        self.rules = full_rules()
         self.fault = None
         self.release_reads = 0
         self.remote_tags = ''
@@ -264,20 +282,29 @@ class Fake(release.Runner):
             return copy.deepcopy(self.checks)
         if '/pulls?' in path:
             return [copy.deepcopy(self.pr)]
+        if path.startswith('rules/branches/'):
+            self.calls.append(('rules', path))
+            return copy.deepcopy(self.rules)
         if path == 'releases':
             return [copy.deepcopy(self.release)] if self.listed else []
         raise AssertionError(path)
 
     def git(self, *args):
         self.calls.append(('git', args))
+        if args[0] == 'diff' and '--name-only' in args:
+            return self.changed_files
         if args[0] == 'diff':
             if not self.packaging_source_matches:
                 raise release.Refused('release command failed: git diff (exit 1)')
             return ''
         if args[0] == 'status':
             return '?? stray.go' if self.dirty else ''
-        if args[:2] == ('rev-parse', 'origin/main'):
+        if args[:2] == ('rev-parse', 'refs/remotes/origin/' + BRANCH):
             return self.main
+        if args[:2] == ('rev-parse', 'refs/remotes/origin/main'):
+            return self.origin_main
+        if args == ('rev-parse', 'HEAD'):
+            return self.head
         if args[0] == 'rev-parse':
             return SHA
         if args[0] == 'ls-remote':
@@ -1331,9 +1358,9 @@ class ReleaseDraftTests(unittest.TestCase):
         self.fake.listed = False
         with (
             mock.patch.object(release.version, 'plan', return_value=candidate),
-            mock.patch.object(release, 'clean_main', side_effect=[SHA, 'b' * 40]),
+            mock.patch.object(release, 'clean_release_branch', side_effect=[SHA, 'b' * 40]),
         ):
-            with self.assertRaisesRegex(release.Refused, 'main moved'):
+            with self.assertRaisesRegex(release.Refused, 'moved during the build'):
                 release.ci_draft(self.fake, SHA, '11', '12')
         self.assertFalse(any(k == 'git' and v[0] == 'push' for k, v in self.fake.calls))
 
@@ -1346,7 +1373,7 @@ class ReleaseDraftTests(unittest.TestCase):
             pr = pr_row()
             mutate(pr)
             with self.assertRaises(release.Refused):
-                release.bumped_pr([pr], SHA)
+                release.bumped_pr([pr], SHA, BRANCH)
 
     def test_asset_shape_bounds_and_receipt_ambiguity(self):
         installer = release.installer_names(TAG)[0]
@@ -1465,7 +1492,8 @@ class ReleaseDraftTests(unittest.TestCase):
             'workflow_run:',
             'workflows: [CI]',
             'types: [completed]',
-            'branches: [main]',
+            "branches: ['release/**']",
+            "startsWith(github.event.workflow_run.head_branch, 'release/')",
             "conclusion == 'success'",
             "event == 'push'",
             'head_repository.full_name == github.repository',
@@ -1479,6 +1507,28 @@ class ReleaseDraftTests(unittest.TestCase):
             'cache: false',
         ):
             self.assertIn(required, workflow)
+        self.assertNotIn('branches: [main]', workflow)
+        ci = (root / '.github/workflows/ci.yml').read_text()
+        self.assertIn("branches: [main, 'release/**']", ci)
+        self.assertIn("branches: [main, 'release/**', 'feat/**'", ci)
+        # Protection is verified by main-side workflow code before any branch
+        # code is checked out, with the branch passed through env only.
+        guard = workflow.index('Require release branch protection')
+        self.assertLess(guard, workflow.index('actions/checkout@'))
+        self.assertLess(workflow.index('Install release tools'), guard)
+        guard_step = workflow[guard : workflow.index('actions/checkout@')]
+        for required in (
+            'HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}',
+            'rules/branches/${HEAD_BRANCH}',
+            'creation',
+            'deletion',
+            'non_fast_forward',
+            'pull_request',
+            'required_status_checks',
+            "'Build + Test'",
+        ):
+            self.assertIn(required, guard_step)
+        self.assertEqual(workflow.count('github.event.workflow_run.head_branch }}'), 1)
         self.assertNotIn('secrets.', workflow)
         self.assertIn('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', workflow)
         self.assertIn('name: darwin-ci-originals', workflow)
@@ -1497,6 +1547,435 @@ class ReleaseDraftTests(unittest.TestCase):
             entry.index('source "$SCRIPT_DIR/release-engine.sh"'),
         )
         self.assertIn('"${1:-}" != "--legacy"', entry)
+
+
+class CutFake(Fake):
+    """Remote branch state and write recording for the cut step."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.remote_heads = set()
+        self.origin_main = SHA
+        self.listed = False
+        self.pushes = []
+        self.created = []
+
+    def git(self, *args):
+        if args[0] == 'ls-remote' and '--heads' in args:
+            self.calls.append(('git', args))
+            name = args[-1]
+            return f'{SHA}\t{name}' if name in self.remote_heads else ''
+        if args[0] == 'push':
+            self.calls.append(('git', args))
+            self.pushes.append(args)
+            return ''
+        return super().git(*args)
+
+    def run(self, argv, *, env=None, timeout=60):
+        if argv[:2] == ['git', '-C']:
+            self.calls.append(('run', argv))
+            verb = argv[3]
+            if verb == 'diff':
+                return 'VERSION\n'
+            if verb == 'rev-parse':
+                return 'c' * 40 + '\n'
+            return ''
+        if argv[:3] == ['gh', 'pr', 'create']:
+            self.calls.append(('run', argv))
+            self.created.append(argv)
+            return 'https://example.invalid/pull/9\n'
+        return super().run(argv, env=env, timeout=timeout)
+
+
+class ReleaseBranchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='branch-proof-')
+        self.addCleanup(self.tmp.cleanup)
+        self.fake = Fake(pathlib.Path(self.tmp.name))
+        env = mock.patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def candidate(self):
+        return mock.patch.object(
+            release.version, 'plan', return_value={'candidate': True, 'tag': TAG}
+        )
+
+    def test_branch_is_derived_from_the_tag_only(self):
+        self.assertEqual(release.release_branch(TAG), 'release/v2.242.0')
+        for bad in ('main', 'v2.242', 'v2.242.0-rc.1', 'v02.242.0', '../v2.242.0', ''):
+            with self.assertRaises((release.Refused, release.version.VersionError)):
+                release.release_branch(bad)
+
+    def test_checkout_must_equal_the_fresh_release_branch(self):
+        self.assertEqual(release.clean_release_branch(self.fake, TAG), SHA)
+        fetch = next(a for k, a in self.fake.calls if k == 'git' and a[0] == 'fetch')
+        self.assertIn(f'+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}', fetch)
+        self.assertFalse(any('refs/heads/main' in ' '.join(a)
+                             for k, a in self.fake.calls if k == 'git'))
+        self.fake.main = 'b' * 40
+        with self.assertRaisesRegex(release.Refused, 'must equal fresh origin/release/'):
+            release.clean_release_branch(self.fake, TAG)
+        self.fake.main, self.fake.dirty = SHA, True
+        with self.assertRaisesRegex(release.Refused, 'clean checkout'):
+            release.clean_release_branch(self.fake, TAG)
+
+    def test_ci_identity_refuses_main_and_other_release_branches(self):
+        run = run_row('.github/workflows/ci.yml', 'push')
+        release.ci_identity(run, SHA, '.github/workflows/ci.yml', 'push', BRANCH)
+        for head in ('main', 'release/v2.243.0', 'feat/x'):
+            run['head_branch'] = head
+            with self.assertRaisesRegex(release.Refused, 'provenance'):
+                release.ci_identity(run, SHA, '.github/workflows/ci.yml', 'push', BRANCH)
+
+    def test_bump_pr_must_target_the_release_branch(self):
+        self.assertEqual(release.bumped_pr([pr_row()], SHA, BRANCH), 5)
+        for base in ('main', 'release/v2.243.0'):
+            pr = pr_row()
+            pr['base']['ref'] = base
+            with self.assertRaises(release.Refused):
+                release.bumped_pr([pr], SHA, BRANCH)
+
+    def test_ci_draft_refuses_a_main_ci_run_or_bump_into_main(self):
+        for mutate in (
+            lambda f: f.runs['11'].update(head_branch='main'),
+            lambda f: f.runs['12'].update(head_branch='main'),
+            lambda f: f.pr['base'].update(ref='main'),
+        ):
+            self.fake = Fake(pathlib.Path(self.tmp.name))
+            self.fake.listed = False
+            mutate(self.fake)
+            with self.candidate(), self.assertRaises(release.Refused):
+                release.ci_draft(self.fake, SHA, '11', '12')
+            self.assertFalse(self.fake.has_command(['go', 'build']))
+            self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_ci_draft_refuses_a_checkout_that_is_not_the_release_branch(self):
+        self.fake.listed = False
+        self.fake.main = 'b' * 40  # fresh origin/release/<tag> moved on
+        with self.candidate(), self.assertRaisesRegex(release.Refused, 'must equal fresh origin/release/'):
+            release.ci_draft(self.fake, SHA, '11', '12')
+        self.assertFalse(self.fake.has_command(['go', 'build']))
+        self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_sign_refuses_provenance_from_main(self):
+        for mutate in (
+            lambda f: f.runs['11'].update(head_branch='main'),
+            lambda f: f.runs['12'].update(head_branch='main'),
+            lambda f: f.pr['base'].update(ref='main'),
+        ):
+            self.fake = Fake(pathlib.Path(self.tmp.name))
+            mutate(self.fake)
+            stage_a(self.fake)
+            stage_w(self.fake)
+            with self.assertRaises(release.Refused):
+                release.sign_draft(self.fake, TAG)
+            self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
+            self.assertFalse(any(k == 'download' for k, _ in self.fake.calls))
+
+    def test_sign_refuses_checkout_not_equal_to_release_branch(self):
+        for dirty, head in ((False, 'b' * 40), (True, SHA)):
+            self.fake = Fake(pathlib.Path(self.tmp.name))
+            self.fake.main, self.fake.dirty = head, dirty
+            with self.assertRaises(release.Refused):
+                release.sign_draft(self.fake, TAG)
+            self.assertFalse(any(k == 'download' for k, _ in self.fake.calls))
+
+
+def fetch_refspecs(fake):
+    return [
+        [a for a in args if a.startswith('+refs/')]
+        for kind, args in fake.calls
+        if kind == 'git' and args[0] == 'fetch'
+    ]
+
+
+class ReleaseProtectionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='protect-proof-')
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_full_rule_set_passes_and_each_missing_rule_is_refused(self):
+        release.check_release_rules(full_rules())
+        for missing in release.REQUIRED_RULES:
+            rules = [r for r in full_rules() if r['type'] != missing]
+            with self.assertRaisesRegex(release.Refused, 'not protected'):
+                release.check_release_rules(rules)
+
+    def test_empty_or_malformed_rules_and_missing_build_test_are_refused(self):
+        for rules in ([], None, {}, ['x']):
+            with self.assertRaises(release.Refused):
+                release.check_release_rules(rules)
+        for parameters in (
+            {},
+            None,
+            {'required_status_checks': []},
+            {'required_status_checks': [{'context': 'lint'}]},
+        ):
+            rules = [r for r in full_rules() if r['type'] != 'required_status_checks']
+            rules.append({'type': 'required_status_checks', 'parameters': parameters})
+            with self.assertRaisesRegex(release.Refused, 'Build \\+ Test'):
+                release.check_release_rules(rules)
+
+    def test_rules_are_read_for_the_exact_release_branch(self):
+        fake = Fake(pathlib.Path(self.tmp.name))
+        release.require_release_ruleset(fake, BRANCH)
+        self.assertIn(('rules', f'rules/branches/{BRANCH}'), fake.calls)
+
+    def test_ci_draft_refuses_an_unprotected_branch_before_any_work(self):
+        for rules in ([], [r for r in full_rules() if r['type'] != 'deletion']):
+            fake = Fake(pathlib.Path(self.tmp.name))
+            fake.listed = False
+            fake.rules = rules
+            with mock.patch.object(
+                release.version, 'plan', return_value={'candidate': True, 'tag': TAG}
+            ):
+                with self.assertRaisesRegex(release.Refused, 'not protected'):
+                    release.ci_draft(fake, SHA, '11', '12')
+            self.assertFalse(fake.has_command(['go']))
+            self.assertFalse(fake.has_command(['gh', 'release', 'create']))
+
+    def test_sign_refuses_an_unprotected_branch_before_any_download(self):
+        for rules in ([], [r for r in full_rules() if r['type'] != 'pull_request']):
+            fake = Fake(pathlib.Path(self.tmp.name))
+            fake.rules = rules
+            with self.assertRaisesRegex(release.Refused, 'not protected'):
+                release.sign_draft(fake, TAG)
+            self.assertFalse(any(k == 'download' for k, _ in fake.calls))
+            self.assertFalse(fake.has_command(['gh', 'api', '--method']))
+
+    def test_cut_refuses_an_unprotected_branch_before_any_push(self):
+        for rules in ([], [r for r in full_rules() if r['type'] != 'creation']):
+            fake = CutFake(pathlib.Path(self.tmp.name))
+            fake.rules = rules
+            with mock.patch.object(release.version, 'bump') as bump:
+                with self.assertRaisesRegex(release.Refused, 'not protected'):
+                    release.cut(fake, '2.242.0')
+                bump.assert_not_called()
+            self.assertEqual(fake.pushes, [])
+            self.assertEqual(fake.created, [])
+
+
+class SignSourceBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='source-proof-')
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def stages(self):
+        yield 'sign', lambda f: release.sign_draft(f, TAG)
+        yield 'publish', lambda f: release.sign_draft(f, TAG, publish=True)
+        yield 'windows', lambda f: release.sign_draft(f, TAG, windows_stage=object())
+
+        def apple(f):
+            with mock.patch.object(release.sys, 'platform', 'darwin'):
+                release.sign_draft(f, TAG, notarize=True)
+
+        yield 'apple', apple
+
+    def test_checkout_one_commit_past_the_draft_source_is_refused_by_every_stage(self):
+        past = 'e' * 40  # a descendant that is also the fresh release branch head
+        for name, stage in self.stages():
+            fake = Fake(pathlib.Path(self.tmp.name))
+            fake.head = fake.main = past
+            with self.subTest(stage=name):
+                with self.assertRaisesRegex(release.Refused, 'moved after the draft'):
+                    stage(fake)
+                self.assertFalse(any(k == 'download' for k, _ in fake.calls))
+                self.assertFalse(fake.has_command(['gh', 'api', '--method']))
+                self.assertFalse(fake.has_command(['go']))
+                # A merge-base descent check must not be what admits it.
+                self.assertFalse(any(k == 'git' and a[0] == 'merge-base' for k, a in fake.calls))
+
+    def test_checkout_equal_to_source_but_not_the_fresh_branch_is_refused(self):
+        for name, stage in self.stages():
+            fake = Fake(pathlib.Path(self.tmp.name))
+            fake.main = 'e' * 40  # the branch moved on; HEAD is still the source
+            with self.subTest(stage=name):
+                with self.assertRaisesRegex(release.Refused, 'must equal fresh origin/release/'):
+                    stage(fake)
+                self.assertFalse(any(k == 'download' for k, _ in fake.calls))
+
+    def test_only_the_release_branch_ref_is_ever_fetched(self):
+        fake = Fake(pathlib.Path(self.tmp.name))
+        fake.origin_main = 'f' * 40
+        with self.assertRaises(release.Refused):
+            fake.head = 'e' * 40
+            release.sign_draft(fake, TAG)
+        self.assertEqual(
+            fetch_refspecs(fake), [[f'+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}']]
+        )
+        fake = Fake(pathlib.Path(self.tmp.name))
+        fake.listed = False
+        protocol = pathlib.Path(self.tmp.name) / 'internal/protocol'
+        protocol.mkdir(parents=True)
+        (protocol / 'protocol.go').write_text('const FabricProtocolVersion = 1\n')
+        with mock.patch.object(
+            release.version, 'plan', return_value={'candidate': True, 'tag': TAG}
+        ), contextlib.redirect_stdout(io.StringIO()):
+            release.ci_draft(fake, SHA, '11', '12')
+        refspecs = fetch_refspecs(fake)
+        self.assertTrue(refspecs)
+        self.assertTrue(all(r == [f'+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}'] for r in refspecs))
+
+    def test_a_release_commit_that_changes_more_than_version_is_refused(self):
+        fake = Fake(pathlib.Path(self.tmp.name))
+        fake.changed_files = 'VERSION\nscripts/release_draft.py'
+        with self.assertRaisesRegex(release.Refused, 'only VERSION'):
+            release.sign_draft(fake, TAG)
+        self.assertFalse(any(k == 'download' for k, _ in fake.calls))
+        fake = Fake(pathlib.Path(self.tmp.name))
+        fake.listed = False
+        fake.changed_files = 'VERSION\ngo.mod'
+        with mock.patch.object(
+            release.version, 'plan', return_value={'candidate': True, 'tag': TAG}
+        ):
+            with self.assertRaisesRegex(release.Refused, 'only VERSION'):
+                release.ci_draft(fake, SHA, '11', '12')
+        self.assertFalse(fake.has_command(['go', 'build']))
+        self.assertFalse(fake.has_command(['gh', 'release', 'create']))
+
+    def test_no_candidate_still_requires_the_checkout_to_be_the_ci_source(self):
+        fake = Fake(pathlib.Path(self.tmp.name))
+        fake.head = 'e' * 40
+        with mock.patch.object(
+            release.version, 'plan', return_value={'candidate': False}
+        ):
+            with self.assertRaisesRegex(release.Refused, 'not the checkout'):
+                release.ci_draft(fake, SHA, '11', '12')
+
+
+class CutTests(unittest.TestCase):
+    TARGET = '2.242.0'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='cut-proof-')
+        self.addCleanup(self.tmp.cleanup)
+        self.fake = CutFake(pathlib.Path(self.tmp.name))
+        env = mock.patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        bump = mock.patch.object(release.version, 'bump', return_value=self.TARGET)
+        self.bump = bump.start()
+        self.addCleanup(bump.stop)
+
+    def cut(self, target=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.cut(self.fake, target if target is not None else self.TARGET)
+
+    def assertNothingWritten(self):
+        self.assertEqual(self.fake.pushes, [])
+        self.assertEqual(self.fake.created, [])
+
+    def test_cut_pushes_branch_at_checked_main_commit_and_opens_bump_pr_into_it(self):
+        self.cut()
+        self.assertEqual(len(self.fake.pushes), 2)
+        branch_push, bump_push = self.fake.pushes
+        self.assertEqual(branch_push[1:3], ('origin', f'{SHA}:refs/heads/{BRANCH}'))
+        # Create-only: the lease says the ref must not exist yet.
+        self.assertIn(f'--force-with-lease=refs/heads/{BRANCH}:', branch_push)
+        self.assertEqual(bump_push[1:3],
+                         ('origin', 'c' * 40 + f':refs/heads/release-bump/{TAG}'))
+        create = self.fake.created[0]
+        self.assertEqual(create[create.index('--base') + 1], BRANCH)
+        self.assertEqual(create[create.index('--head') + 1], f'release-bump/{TAG}')
+        # The exact main commit that is branched has its checks read.
+        self.assertIn(('pages', f'commits/{SHA}/check-runs?filter=all'), self.fake.calls)
+        self.bump.assert_called_once()
+        self.assertEqual(self.bump.call_args.args[1], self.TARGET)
+        # A cut creates no tag and no release.
+        self.assertFalse(self.fake.has_command(['gh', 'release']))
+
+    def test_cut_refuses_red_or_missing_checks_on_main(self):
+        for mutate in (
+            lambda c: c[0].update(conclusion='failure'),
+            lambda c: c.clear(),
+        ):
+            self.fake = CutFake(pathlib.Path(self.tmp.name))
+            mutate(self.fake.checks)
+            with self.assertRaises(release.Refused):
+                self.cut()
+            self.assertNothingWritten()
+
+    def test_cut_refuses_existing_branch_tag_or_release(self):
+        cases = (
+            lambda f: f.remote_heads.add(f'refs/heads/{BRANCH}'),
+            lambda f: f.remote_heads.add(f'refs/heads/release-bump/{TAG}'),
+            lambda f: setattr(f, 'tag_sha', 'b' * 40),
+            lambda f: setattr(f, 'listed', True),
+        )
+        for mutate in cases:
+            self.fake = CutFake(pathlib.Path(self.tmp.name))
+            mutate(self.fake)
+            with self.assertRaises(release.Refused):
+                self.cut()
+            self.assertNothingWritten()
+
+    def test_cut_refuses_version_below_the_remote_floor(self):
+        self.fake.remote_tags = SHA + '\trefs/tags/v2.999.0\n'
+        with self.assertRaisesRegex(release.Refused, 'remote version floor'):
+            self.cut()
+        self.assertNothingWritten()
+
+    def test_cut_requires_an_explicit_stable_version_and_refuses_ci(self):
+        for bad in ('minor', 'v2.242.0', '2.242', '2.242.0-rc.1', '02.242.0', ''):
+            with self.assertRaises((release.Refused, release.version.VersionError)):
+                self.cut(bad)
+            self.assertNothingWritten()
+        os.environ['GITHUB_ACTIONS'] = 'true'
+        with self.assertRaisesRegex(release.Refused, 'forbidden in CI'):
+            self.cut()
+        self.assertNothingWritten()
+
+    def test_cut_refuses_a_bump_that_changes_more_than_version(self):
+        original = self.fake.run
+
+        def run(argv, *, env=None, timeout=60):
+            if argv[:2] == ['git', '-C'] and argv[3] == 'diff':
+                return 'VERSION\ngo.mod\n'
+            return original(argv, env=env, timeout=timeout)
+
+        self.fake.run = run
+        with self.assertRaisesRegex(release.Refused, 'only VERSION'):
+            self.cut()
+        self.assertNothingWritten()
+
+    def test_cut_cleanup_failure_does_not_hide_the_original_error(self):
+        original = self.fake.run
+
+        def run(argv, *, env=None, timeout=60):
+            if argv[:2] == ['git', '-C'] and argv[3] == 'diff':
+                return 'VERSION\ngo.mod\n'
+            if argv[:2] == ['git', '-C'] and argv[3] in ('worktree', 'branch'):
+                raise release.Refused('cleanup failed')
+            return original(argv, env=env, timeout=timeout)
+
+        self.fake.run = run
+        with self.assertRaisesRegex(release.Refused, 'only VERSION'):
+            self.cut()
+        self.assertNothingWritten()
+
+    def test_cut_reports_a_cleanup_failure_when_nothing_else_failed(self):
+        original = self.fake.run
+
+        def run(argv, *, env=None, timeout=60):
+            if argv[:2] == ['git', '-C'] and argv[3] == 'worktree':
+                raise release.Refused('cleanup failed')
+            return original(argv, env=env, timeout=timeout)
+
+        self.fake.run = run
+        with self.assertRaisesRegex(release.Refused, 'cleanup failed'):
+            self.cut()
+
+    def test_release_entrypoint_dispatches_cut_before_the_legacy_engine(self):
+        entry = (pathlib.Path(__file__).resolve().parent / 'release.sh').read_text()
+        self.assertIn('release_draft.py" cut "$2"', entry)
+        self.assertLess(entry.index('"--cut"'), entry.index('"${1:-}" != "--legacy"'))
 
 
 if __name__ == '__main__':

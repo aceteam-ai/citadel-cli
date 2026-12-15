@@ -44,8 +44,8 @@ draft; publication remains a third, explicit human decision.
 ## Per-release procedure
 
 After the reviewed version bump and green exact-commit CI have created an
-unsigned draft, use the same clean, current-main checkout and authenticated
-GitHub CLI required by the existing signing path:
+unsigned draft, use the same clean checkout of fresh `origin/release/vX.Y.Z` (never main)
+and authenticated GitHub CLI required by the existing signing path:
 
 ### Stage A: Apple-only, on macOS
 
