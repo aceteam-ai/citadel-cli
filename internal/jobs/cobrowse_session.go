@@ -144,6 +144,10 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		}
 	case CobrowseSessionActionSetViewport:
 		err = run()
+	case CobrowseSessionActionSetFileInput:
+		// The approved chooser path validates target_id under the session
+		// action lock. The legacy selector path rejects target_id below.
+		err = run()
 	default:
 		if target != "" {
 			return nil, fmt.Errorf("target_id is not supported for %s", action)
@@ -508,7 +512,24 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if (selector == "") == (nodeID == 0) {
 			return nil, fmt.Errorf("set_file_input requires exactly one of 'selector' or 'backend_node_id'")
 		}
-		st, err := mgr.SetFileInput(id, selector, nodeID, staged, expected)
+		var st platform.CobrowseSessionStatus
+		var err error
+		if nodeID != 0 {
+			generation, parseErr := strconv.ParseUint(job.Payload["chooser_id"], 10, 64)
+			if parseErr != nil || generation == 0 {
+				return nil, fmt.Errorf("set_file_input requires a positive chooser_id")
+			}
+			st, err = mgr.SetFileInputApproved(id, staged, platform.ApprovedChooserFill{
+				BackendNodeID: nodeID, ChooserID: generation,
+				TargetID: job.Payload["target_id"], ExpectedURL: expected,
+				StagedSHA256: job.Payload["staged_sha256"], FilesAllowed: h.filesAllowed,
+			})
+		} else {
+			if job.Payload["target_id"] != "" {
+				return nil, fmt.Errorf("target_id is not supported for selector set_file_input")
+			}
+			st, err = mgr.SetFileInput(id, selector, nodeID, staged, expected)
+		}
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
 		}
