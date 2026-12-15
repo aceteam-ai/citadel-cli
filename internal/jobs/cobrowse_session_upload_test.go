@@ -66,3 +66,21 @@ func TestCobrowseSession_SetFileInputPayloadValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCobrowseSession_ApprovedChooserRequiresGeneration(t *testing.T) {
+	base := map[string]string{
+		"action": CobrowseSessionActionSetFileInput, "session_id": "cb-x",
+		"staged_name": "a.pdf", "expected_url": "https://example.test/upload",
+		"backend_node_id": "7", "target_id": "page-1",
+	}
+	for _, generation := range []string{"", "0", "-1", "not-a-number"} {
+		p := make(map[string]string, len(base)+1)
+		for k, v := range base {
+			p[k] = v
+		}
+		p["chooser_id"] = generation
+		if _, err := runSessionFilesOn(t, p); err == nil || !strings.Contains(err.Error(), "chooser_id") {
+			t.Fatalf("generation %q: %v", generation, err)
+		}
+	}
+}
