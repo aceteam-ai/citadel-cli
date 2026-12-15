@@ -180,6 +180,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	fsess, hasFileAttach := s.session.(FileAttachSession)
+	csess, hasChooser := s.session.(FileChooserSession)
 	var attachBusy atomic.Bool
 	tsess, hasTargets := s.session.(TargetSession)
 	if mode, ok := s.session.(interface{ TracksTargets(string) bool }); ok {
@@ -359,7 +360,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	var fileTick <-chan time.Time
 	var lastFileChooser []byte
-	if hasFileAttach {
+	if hasChooser {
 		t := time.NewTicker(targetPollPeriod)
 		defer t.Stop()
 		fileTick = t.C
@@ -416,7 +417,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	// when they differ from the last frame sent (always once, so a viewer
 	// learns the node supports attach).
 	sendFileChooser := func() bool {
-		msg, ok := fsess.FileChooser(id)
+		msg, ok := csess.FileChooser(id)
 		if !ok {
 			msg = FileChooserMessage{Type: FileChooserType, Staged: []StagedFileInfo{}}
 		}
@@ -431,7 +432,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		lastFileChooser = b
 		return true
 	}
-	if hasFileAttach && !sendFileChooser() {
+	if hasChooser && !sendFileChooser() {
 		return
 	}
 	lastCaptureAvailable := true
