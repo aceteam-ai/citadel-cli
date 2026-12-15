@@ -31,8 +31,8 @@ func TestHeldTableOneShotGenerationAndRedaction(t *testing.T) {
 	if _, err := table.Decide(h.EffectID, 4, now); !errors.Is(err, ErrHeldUnavailable) {
 		t.Fatalf("changed generation: %v", err)
 	}
-	if len(table.List(now)) != 0 {
-		t.Fatal("changed generation left request available")
+	if len(table.List(now)) != 1 {
+		t.Fatal("changed generation discarded a paused request before it could be failed")
 	}
 	h, err = table.Hold(p, heldFacts(), nil, 3, now, true)
 	if err != nil {

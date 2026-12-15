@@ -94,9 +94,6 @@ func (t *HeldTable) Decide(id string, generation uint64, now time.Time) (PausedR
 	defer t.mu.Unlock()
 	e, ok := t.entries[id]
 	if !ok || generation != e.generation || !now.Before(e.public.ExpiresAt) {
-		if ok {
-			delete(t.entries, id)
-		}
 		return PausedRequest{}, ErrHeldUnavailable
 	}
 	delete(t.entries, id)

@@ -54,7 +54,7 @@ type effectCommand struct {
 }
 
 func startEffectWatcher(s *cobrowseSession, proc *cobrowseProc, proxy *browserurl.EgressGuard, onFatal func()) (*effectWatcher, error) {
-	if proc == nil || proc.debugPort <= 0 || proxy == nil {
+	if proc == nil || proc.debugPort <= 0 || proc.browserID == "" || proxy == nil {
 		return nil, errEffectWatcherUnavailable
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), effectArmWait)
