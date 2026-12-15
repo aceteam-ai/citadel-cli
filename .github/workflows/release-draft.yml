@@ -44,6 +44,8 @@ jobs:
       # without the admin-set release/** ruleset, the branch's own scripts
       # never run with contents: write.
       - name: Require release branch protection
+        # The container's default shell is sh (dash), which rejects pipefail.
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
