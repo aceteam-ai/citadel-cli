@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -263,6 +264,7 @@ func (w *effectWatcher) readLoop() {
 				SessionID  string `json:"sessionId"`
 				TargetInfo struct {
 					Type string `json:"type"`
+					URL  string `json:"url"`
 				} `json:"targetInfo"`
 			}
 			if json.Unmarshal(msg.Params, &p) != nil || p.SessionID == "" {
@@ -275,7 +277,11 @@ func (w *effectWatcher) readLoop() {
 				// Leaving it paused prevents an effect from escaping interception.
 				w.session.mu.Lock()
 				w.session.effectGap = true
-				w.session.effectGapReason = fmt.Sprintf("unsupported browser target %q", p.TargetInfo.Type)
+				targetURL := &url.URL{}
+				if parsed, err := url.Parse(p.TargetInfo.URL); err == nil {
+					targetURL = parsed
+				}
+				w.session.effectGapReason = fmt.Sprintf("unsupported browser target %q at %s://%s", p.TargetInfo.Type, targetURL.Scheme, targetURL.Hostname())
 				w.session.mu.Unlock()
 				continue
 			}
