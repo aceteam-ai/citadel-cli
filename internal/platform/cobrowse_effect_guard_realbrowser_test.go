@@ -17,7 +17,6 @@ import (
 )
 
 func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
-	t.Helper()
 	var posts atomic.Int64
 	var offsite atomic.Int64
 	var workerPosts atomic.Int64
@@ -277,7 +276,6 @@ func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 // a dedicated worker leaves the session flagged and every input action
 // refused, and a WebSocket (which Fetch never pauses) ends the session.
 func runEffectGuardGapSessions(t *testing.T, m *CobrowseSessionManager, workerPosts, sockets func() int64) {
-	t.Helper()
 	gap, err := m.StartSessionWithEffectGuard("http://allowed.test/", nil, map[string]struct{}{"http://allowed.test": {}})
 	if err != nil {
 		t.Fatal(err)

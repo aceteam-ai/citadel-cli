@@ -275,7 +275,7 @@ func (w *effectWatcher) readLoop() {
 				// Leaving it paused prevents an effect from escaping interception.
 				w.session.mu.Lock()
 				w.session.effectGap = true
-				w.session.effectGapReason = "worker or other unsupported target"
+				w.session.effectGapReason = fmt.Sprintf("unsupported browser target %q", p.TargetInfo.Type)
 				w.session.mu.Unlock()
 				continue
 			}
