@@ -93,9 +93,10 @@ class StageAPreflightTests(unittest.TestCase):
         self.execute()
         commands = [call[0] for call in self.runner.calls]
         self.unlock_check.assert_called_once_with(str(self.root / 'login.keychain-db'))
+        # A login-keychain release looks the profile up in the default
+        # credential store, where a plain store-credentials saves it.
         self.assertIn(('xcrun', 'notarytool', 'history', '--keychain-profile',
-                       'citadel-notary', '--keychain',
-                       str(self.root / 'login.keychain-db')), commands)
+                       'citadel-notary'), commands)
         self.assertIn(('api', 'releases?per_page=1'), commands)
         sign = next(command for command in commands if command[:2] == ('codesign', '--force'))
         self.assertEqual(sign[sign.index('--keychain') + 1],
@@ -124,7 +125,9 @@ class StageAPreflightTests(unittest.TestCase):
              'expected one Developer ID Application identity in selected keychain'),
             (('codesign', '--force'), 'Developer ID signing probe failed'),
             (('codesign', '--verify'), 'Developer ID signing verification failed'),
-            (('xcrun', 'notarytool'), 'notary profile query failed'),
+            (('xcrun', 'notarytool'),
+             'notary profile query failed; run `xcrun notarytool history '
+             '--keychain-profile citadel-notary` to see the cause'),
             (('api', 'releases?per_page=1'), 'GitHub release read failed'),
             (('go', 'version'), 'Go toolchain does not satisfy go.mod'),
         )
@@ -134,6 +137,14 @@ class StageAPreflightTests(unittest.TestCase):
                 self.runner.fail = failure
                 self.refusal(expected)
                 self.runner.fail = None
+
+    def test_signing_keychain_keeps_explicit_notary_binding(self):
+        signing = self.root / 'citadel-signing.keychain-db'
+        signing.write_bytes(b'synthetic keychain marker')
+        self.execute()
+        commands = [call[0] for call in self.runner.calls]
+        self.assertIn(('xcrun', 'notarytool', 'history', '--keychain-profile',
+                       'citadel-notary', '--keychain', str(signing)), commands)
 
     def test_locked_keychain_refuses_before_identity_lookup(self):
         self.unlock_check.return_value = False

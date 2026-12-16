@@ -1626,10 +1626,10 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
             ['codesign', '--verify', '--strict', '--verbose=2', str(binary)], timeout=30),
             'Developer ID signing verification failed')
 
-    checked(lambda: runner.run(
-        ['xcrun', 'notarytool', 'history', '--keychain-profile', notary_profile,
-         '--keychain', keychain],
-        timeout=60), 'notary profile query failed')
+    history = ['xcrun', 'notarytool', 'history', '--keychain-profile', notary_profile,
+               *notary.notary_keychain_args(keychain)]
+    checked(lambda: runner.run(history, timeout=60),
+            f'notary profile query failed; run `{" ".join(history)}` to see the cause')
     releases = checked(lambda: runner.api('releases?per_page=1'),
                        'GitHub release read failed')
     require(isinstance(releases, list), 'GitHub release read failed')
