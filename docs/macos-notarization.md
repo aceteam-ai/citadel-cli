@@ -16,15 +16,18 @@ draft; publication remains a third, explicit human decision.
    it uses the current login keychain with a fixed notice; this temporary
    fallback will be removed after native setup. Verify the identity locally with
    `security find-identity -v -p codesigning`.
-2. Store notary credentials in the selected keychain under the profile name
-   `citadel-notary` with
-   `xcrun notarytool store-credentials citadel-notary`. Use an App Store Connect
+2. Store notary credentials under the profile name `citadel-notary`. While
+   signing uses the login keychain, run
+   `xcrun notarytool store-credentials citadel-notary`; the script then lets
+   `notarytool` search its default credential store. Once the dedicated
+   keychain exists, store the profile in it instead with
+   `xcrun notarytool store-credentials citadel-notary --keychain ~/Library/Keychains/citadel-signing.keychain-db`;
+   the script passes that keychain to `notarytool`. Use an App Store Connect
    API key (key file, key ID and issuer ID) or an Apple ID, team ID and
    app-specific password. Follow the tool's credential prompts or its documented
    flags. Keep the credentials out of this repository, CI, shell history and
-   release assets. The script passes the selected keychain to `notarytool` for
-   both the preflight history query and submissions; it neither creates the
-   profile nor reads its secret.
+   release assets. The same lookup is used for the preflight history query and
+   for submissions; the script neither creates the profile nor reads its secret.
 3. Only on the separate release machine, keep the offline Ed25519 release key
    configured as described in [release-signing.md](release-signing.md). No
    Ed25519 key or manifest-signing configuration is needed on the Mac.
