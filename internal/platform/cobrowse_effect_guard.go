@@ -253,7 +253,7 @@ func (w *effectWatcher) readLoop() {
 			w.session.mu.Lock()
 			w.session.effectGap = true
 			w.session.mu.Unlock()
-			w.fail(ErrEffectGuardGap)
+			w.fail(fmt.Errorf("%w: %s", ErrEffectGuardGap, msg.Method))
 			return
 		}
 		switch msg.Method {
