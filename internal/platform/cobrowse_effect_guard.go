@@ -273,6 +273,11 @@ func (w *effectWatcher) readLoop() {
 			}
 			targetType[p.SessionID] = p.TargetInfo.Type
 			if p.TargetInfo.Type != "page" && p.TargetInfo.Type != "iframe" {
+				if browserInternalServiceWorker(p.TargetInfo.Type, p.TargetInfo.URL) {
+					// The browser owns this extension worker, and it remains paused.
+					// A web page cannot register a chrome-extension worker.
+					continue
+				}
 				// A dedicated worker has no Fetch domain on supported browsers.
 				// Leaving it paused prevents an effect from escaping interception.
 				w.session.mu.Lock()
@@ -281,7 +286,7 @@ func (w *effectWatcher) readLoop() {
 				if parsed, err := url.Parse(p.TargetInfo.URL); err == nil {
 					targetURL = parsed
 				}
-				w.session.effectGapReason = fmt.Sprintf("unsupported browser target %q at %s://%s", p.TargetInfo.Type, targetURL.Scheme, targetURL.Hostname())
+				w.session.effectGapReason = fmt.Sprintf("unsupported browser target %q at scheme %q", p.TargetInfo.Type, targetURL.Scheme)
 				w.session.mu.Unlock()
 				continue
 			}
@@ -422,6 +427,14 @@ var effectChannelEvents = map[string]struct{}{
 
 // effectBlockedChannelPatterns asks the browser not to open those channels.
 var effectBlockedChannelPatterns = []string{"ws://*", "wss://*"}
+
+func browserInternalServiceWorker(targetType, rawURL string) bool {
+	if targetType != "service_worker" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	return err == nil && u.Scheme == "chrome-extension" && u.Hostname() != ""
+}
 
 // ErrEffectNoViewer refuses a decision that does not come from an attached
 // viewer.
