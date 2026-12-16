@@ -1628,8 +1628,12 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
 
     history = ['xcrun', 'notarytool', 'history', '--keychain-profile', notary_profile,
                *notary.notary_keychain_args(keychain)]
+    # Show the command to rerun without the absolute keychain path, which
+    # carries the operator's home directory.
+    hint = ' '.join('~/Library/Keychains/' + pathlib.Path(part).name
+                    if part == keychain else part for part in history)
     checked(lambda: runner.run(history, timeout=60),
-            f'notary profile query failed; run `{" ".join(history)}` to see the cause')
+            f'notary profile query failed; run `{hint}` to see the cause')
     releases = checked(lambda: runner.api('releases?per_page=1'),
                        'GitHub release read failed')
     require(isinstance(releases, list), 'GitHub release read failed')

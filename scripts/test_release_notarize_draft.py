@@ -274,6 +274,17 @@ class NotaryTests(unittest.TestCase):
             self.assertTrue(record['codesign_notarization_verified'])
             self.assertNotIn('spctl_accepted', record)
 
+    def test_dedicated_keychain_binds_submission(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / f'citadel_{TAG}_darwin_arm64.tar.gz'
+            self._archive(path, 'citadel', b'UNSIGNED')
+            dedicated = str(pathlib.Path(root) / 'citadel-signing.keychain-db')
+            runner = AppleCommands(keychain=dedicated)
+            notary.notarize_archive(runner, path, 'citadel-notary', dedicated, 'A' * 40)
+            submit = next(call for call in runner.calls
+                          if call[:3] == ['xcrun', 'notarytool', 'submit'])
+            self.assertEqual(submit[submit.index('--keychain') + 1], dedicated)
+
     def test_notary_keychain_args_bind_only_a_dedicated_keychain(self):
         self.assertEqual(notary.notary_keychain_args('/u/Library/Keychains/login.keychain-db'), [])
         dedicated = '/u/Library/Keychains/citadel-signing.keychain-db'

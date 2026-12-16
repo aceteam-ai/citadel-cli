@@ -146,6 +146,14 @@ class StageAPreflightTests(unittest.TestCase):
         self.assertIn(('xcrun', 'notarytool', 'history', '--keychain-profile',
                        'citadel-notary', '--keychain', str(signing)), commands)
 
+    def test_signing_keychain_refusal_omits_home_path(self):
+        signing = self.root / 'citadel-signing.keychain-db'
+        signing.write_bytes(b'synthetic keychain marker')
+        self.runner.fail = ('xcrun', 'notarytool')
+        self.refusal('notary profile query failed; run `xcrun notarytool history '
+                     '--keychain-profile citadel-notary --keychain '
+                     '~/Library/Keychains/citadel-signing.keychain-db` to see the cause')
+
     def test_locked_keychain_refuses_before_identity_lookup(self):
         self.unlock_check.return_value = False
         self.refusal('selected keychain is locked or unavailable')
