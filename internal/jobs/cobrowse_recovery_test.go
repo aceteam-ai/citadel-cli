@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -55,6 +56,38 @@ func recoveryFixture(t *testing.T) (*CobrowseSessionHandler, *nexus.Job, *fixtur
 	h.recoveryOps = func(*nexus.Job) recoveryBrowserOps { return f }
 	job := &nexus.Job{ID: recoveryJobID, Type: "COBROWSE_SESSION", SourceQueue: "jobs:v1:shell:org_node-owner:node:4242", Payload: map[string]string{"action": "start", "caller_org_id": recoveryOrg, "owner_user_id": recoveryOwner, "url": "https://example.test", "pin": "PIN-secret"}}
 	return h, job, f
+}
+func TestCobrowseRecoveryStartRefusesEffectFieldsBeforeJournalOrLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value string
+	}{
+		{"guarded", "effect_guard", "held_effects_v1"},
+		{"invalid-mode", "effect_guard", "unknown"},
+		{"empty-mode", "effect_guard", ""},
+		{"sites", "granted_sites", `["https://example.test"]`},
+		{"empty-sites", "granted_sites", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, job, browser := recoveryFixture(t)
+			job.Payload["start_job_id"] = recoveryJobID
+			job.Payload[tc.key] = tc.value
+			root := h.recoveryRoot()
+			if _, err := h.Execute(JobContext{}, job); err == nil || !strings.Contains(err.Error(), "effect guard is unavailable") {
+				t.Fatalf("recovery start with %s = %v, want effect guard refusal", tc.key, err)
+			}
+			if browser.starts != 0 {
+				t.Fatalf("refused recovery start launched %d browsers", browser.starts)
+			}
+			entries, err := os.ReadDir(root)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("refused recovery start wrote journal: %v, %v", entries, err)
+			}
+			delete(job.Payload, tc.key)
+			if _, err := h.Execute(JobContext{}, job); err != nil || browser.starts != 1 {
+				t.Fatalf("refusal changed recovery state: starts=%d, err=%v", browser.starts, err)
+			}
+		})
+	}
 }
 func TestCobrowseRecoveryHandlerLostReplyAndScopedReceipt(t *testing.T) {
 	h, j, f := recoveryFixture(t)
