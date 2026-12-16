@@ -445,9 +445,13 @@ func (m *CobrowseSessionManager) sessionForEffectAction(id string) (*cobrowseSes
 	}
 	s.mu.Lock()
 	gap := s.effectWanted && s.effectGap
+	reason := s.effectGapReason
 	s.mu.Unlock()
 	if gap {
-		return nil, ErrEffectGuardGap
+		if reason == "" {
+			return nil, ErrEffectGuardGap
+		}
+		return nil, fmt.Errorf("%w: %s", ErrEffectGuardGap, reason)
 	}
 	return s, nil
 }

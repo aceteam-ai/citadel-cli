@@ -331,6 +331,7 @@ type cobrowseSession struct {
 	effectSites       map[string]struct{}
 	effectWatcher     *effectWatcher
 	effectGap         bool
+	effectGapReason   string
 	effectActionUntil time.Time
 	// workDir is where the browser profile working copy lives: profile itself
 	// for host runners, <profile>/profile for a container session. Guarded by mu;

@@ -252,6 +252,7 @@ func (w *effectWatcher) readLoop() {
 			// rather than let unheld data leave under an armed status.
 			w.session.mu.Lock()
 			w.session.effectGap = true
+			w.session.effectGapReason = "unsupported browser channel: " + msg.Method
 			w.session.mu.Unlock()
 			w.fail(fmt.Errorf("%w: %s", ErrEffectGuardGap, msg.Method))
 			return
@@ -274,6 +275,7 @@ func (w *effectWatcher) readLoop() {
 				// Leaving it paused prevents an effect from escaping interception.
 				w.session.mu.Lock()
 				w.session.effectGap = true
+				w.session.effectGapReason = "worker or other unsupported target"
 				w.session.mu.Unlock()
 				continue
 			}
@@ -284,6 +286,7 @@ func (w *effectWatcher) readLoop() {
 				// further input actions instead of claiming full coverage.
 				w.session.mu.Lock()
 				w.session.effectGap = true
+				w.session.effectGapReason = "target attached after guard armed"
 				w.session.mu.Unlock()
 			}
 			id, err := w.send("Target.setAutoAttach", p.SessionID, map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
