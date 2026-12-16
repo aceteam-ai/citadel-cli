@@ -174,6 +174,19 @@ def selected_keychain(runner):
     return str(path)
 
 
+def notary_keychain_args(keychain):
+    """Choose where notarytool looks up the stored profile.
+
+    A plain `notarytool store-credentials <profile>` saves the profile in the
+    default credential store, which `--keychain login.keychain-db` does not
+    search. The login keychain is part of the default search, so omit the flag
+    for it; a dedicated signing keychain keeps the explicit binding.
+    """
+    if pathlib.Path(keychain).name == 'login.keychain-db':
+        return []
+    return ['--keychain', keychain]
+
+
 def login_identity(runner, keychain=None):
     """Select exactly one valid Developer ID Application identity in a keychain."""
     if keychain is None:
@@ -231,7 +244,7 @@ def notarize_archive(runner, archive_path, profile, keychain, identity):
             bundle.write(binary, 'citadel')
         raw = runner.run(
             ['xcrun', 'notarytool', 'submit', str(submission), '--keychain-profile', profile,
-             '--keychain', keychain, '--wait', '--output-format', 'json'],
+             *notary_keychain_args(keychain), '--wait', '--output-format', 'json'],
             timeout=3600,
         )
         def unique(pairs):
