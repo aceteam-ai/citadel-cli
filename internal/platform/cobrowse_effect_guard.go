@@ -273,9 +273,9 @@ func (w *effectWatcher) readLoop() {
 			}
 			targetType[p.SessionID] = p.TargetInfo.Type
 			if p.TargetInfo.Type != "page" && p.TargetInfo.Type != "iframe" {
-				if browserInternalServiceWorker(p.TargetInfo.Type, p.TargetInfo.URL) {
-					// The browser owns this extension worker, and it remains paused.
-					// A web page cannot register a chrome-extension worker.
+				if browserInternalPausedTarget(p.TargetInfo.Type, p.TargetInfo.URL) {
+					// Browser-owned UI and extension targets remain paused. A web
+					// page cannot create a target on either internal scheme.
 					continue
 				}
 				// A dedicated worker has no Fetch domain on supported browsers.
@@ -428,12 +428,12 @@ var effectChannelEvents = map[string]struct{}{
 // effectBlockedChannelPatterns asks the browser not to open those channels.
 var effectBlockedChannelPatterns = []string{"ws://*", "wss://*"}
 
-func browserInternalServiceWorker(targetType, rawURL string) bool {
-	if targetType != "service_worker" {
+func browserInternalPausedTarget(targetType, rawURL string) bool {
+	if targetType == "page" || targetType == "iframe" {
 		return false
 	}
 	u, err := url.Parse(rawURL)
-	return err == nil && u.Scheme == "chrome-extension" && u.Hostname() != ""
+	return err == nil && u.Hostname() != "" && (u.Scheme == "chrome" || u.Scheme == "chrome-extension")
 }
 
 // ErrEffectNoViewer refuses a decision that does not come from an attached
