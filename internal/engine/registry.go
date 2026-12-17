@@ -87,11 +87,11 @@ var readyPathByEngine = map[string]string{
 // WITH A DEFAULT CASE -- a total function with no "absent" state, unlike
 // e.g. engineReadyPath (a map lookup, genuinely absent for most engines) --
 // so a faithful translation must give every ServiceMap engine an entry,
-// including the six that are not llm_inference backends at all and only ever
+// including the ones that are not llm_inference backends at all and only ever
 // hit via the default branch (60s). Recording 0 for those instead would be a
 // fabricated divergence, not a translation: TestRegistryEquivalence asserts
 // spec.LoadEstimate == worker.DefaultLoadEstimate(name) unconditionally, for
-// all twelve, and this table exists to satisfy that for the six with no
+// every engine, and this table exists to satisfy that for the ones with no
 // named case the same way the real switch's fallthrough does.
 var loadEstimateByEngine = map[string]time.Duration{
 	"bonsai":          3 * time.Minute,
@@ -99,10 +99,9 @@ var loadEstimateByEngine = map[string]time.Duration{
 	"sglang":          90 * time.Second,
 	"unlimited-ocr":   90 * time.Second,
 	"granite-docling": 90 * time.Second,
-	// The remaining six ServiceMap engines (llamacpp, ollama, and the four
-	// non-chat engines below) have no named case in the real switch, so they
-	// fall to its "default: 60s" branch -- translated verbatim, not applied
-	// selectively.
+	// The remaining ServiceMap engines (llamacpp, ollama, and the non-chat
+	// engines below) have no named case in the real switch, so they fall to its
+	// "default: 60s" branch -- translated verbatim, not applied selectively.
 	"llamacpp":   60 * time.Second,
 	"ollama":     60 * time.Second,
 	"diffusers":  60 * time.Second,
@@ -111,6 +110,7 @@ var loadEstimateByEngine = map[string]time.Duration{
 	"kokoro":     60 * time.Second,
 	"tei":        60 * time.Second,
 	"omnivoice":  60 * time.Second,
+	"sanotts":    60 * time.Second,
 }
 
 // selfProvisioningEngines is a literal copy of internal/jobs's
@@ -127,6 +127,7 @@ var selfProvisioningEngines = map[string]bool{
 	"unlimited-ocr": true,
 	"extraction":    true,
 	"omnivoice":     true,
+	"sanotts":       true,
 }
 
 // composeKindEngines lists the services.ServiceMap engines that are

@@ -161,3 +161,27 @@ func TestHarnessCommandIsRegistered(t *testing.T) {
 		t.Error("no --json flag")
 	}
 }
+
+// The shipped binary has exactly one top-level `harness` group, and both the
+// list command and every seat leaf resolve through it. A second root
+// `harness` command would make one of the two groups unreachable.
+func TestHarnessSeatAndListResolveOnRealRoot(t *testing.T) {
+	groups := 0
+	for _, c := range rootCmd.Commands() {
+		if c.Name() == "harness" {
+			groups++
+		}
+	}
+	if groups != 1 {
+		t.Fatalf("rootCmd has %d top-level harness commands, want 1", groups)
+	}
+	if c, _, err := rootCmd.Find([]string{"harness", "list"}); err != nil || c.CommandPath() != "citadel harness list" {
+		t.Fatalf("harness list resolved to %v (%v)", c, err)
+	}
+	for _, leaf := range []string{"init", "list", "add", "enable", "disable", "remove"} {
+		c, _, err := rootCmd.Find([]string{"harness", "seat", leaf})
+		if err != nil || c.CommandPath() != "citadel harness seat "+leaf || c.RunE == nil || !isHarnessSeatCLI(c) {
+			t.Fatalf("harness seat %s resolved to %v (%v)", leaf, c, err)
+		}
+	}
+}

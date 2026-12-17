@@ -748,7 +748,17 @@ func TestAdoptedUnguardedSessionIsSwept(t *testing.T) {
 	var on atomicBool
 	setNodeEgress(t, on.get)
 	base := trustedBaseDir(t)
-	id := startOne(t, base)
+	launcher, id := startOneMgr(t, base)
+	// The session was launched by the process that is now restarting. That
+	// process's sweep would otherwise still run in this test and record the
+	// public-only end reason for a manager whose own map has not yet dropped
+	// the session. stopEgressSweep does not join the sweep goroutine, so a
+	// tick selected just before the stop could still run after the flip below.
+	// Pin the launcher to a per-manager source that never turns public-only
+	// first: no launcher tick, in flight or later, can then act on the flip.
+	launcher.SetEgressRequired(func() bool { return false })
+	launcher.stopEgressSweep()
+	defer launcher.StopAll()
 
 	m2 := adoptMgr(base)
 	defer m2.StopAll()
@@ -761,6 +771,9 @@ func TestAdoptedUnguardedSessionIsSwept(t *testing.T) {
 		t.Fatalf("adopted=%v sweep running=%v", adopted, running)
 	}
 	on.set(true)
+	if launcher.egressRequiredNow() {
+		t.Fatal("the launching manager observed the public-only flip; its sweep could end the adopted session")
+	}
 	// Wait for the recorded end, which is written after the teardown, so no
 	// sweep work is still running when the test's fakes are restored.
 	deadline := time.Now().Add(30 * time.Second)

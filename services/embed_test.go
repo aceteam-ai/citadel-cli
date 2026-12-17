@@ -349,6 +349,65 @@ func TestOmniVoiceComposeContract(t *testing.T) {
 	}
 }
 
+// TestSanottsComposeRegistered ensures the sanotts TTS service is in the
+// ServiceMap so `citadel run --service sanotts`, the manifest, and
+// SERVICE_START can find it (citadel-cli#1027).
+func TestSanottsComposeRegistered(t *testing.T) {
+	if _, ok := ServiceMap["sanotts"]; !ok {
+		t.Fatal("sanotts not found in ServiceMap")
+	}
+	found := false
+	for _, s := range availableServicesFor("linux") {
+		if s == "sanotts" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("GetAvailableServices() does not include sanotts")
+	}
+}
+
+// TestSanottsComposeContract verifies the embedded sanotts compose satisfies
+// its contract: it uses the citadel-inference-server `tts` image (no build
+// context to materialize, mirroring omnivoice), defers its host publish to the
+// citadel-owned CITADEL_SANOTTS_HOST_PORT with the bare (no :?/:- guard)
+// token the loopback prefix requires, binds loopback only (the service has no
+// auth of its own), selects the CIS `sano` adapter on a CPU device, and --
+// unlike kokoro/omnivoice -- declares NO NVIDIA reservation (citadel-cli#1027:
+// sanoTTS is a first-class CPU-only engine).
+func TestSanottsComposeContract(t *testing.T) {
+	content, ok := ServiceMap["sanotts"]
+	if !ok {
+		t.Fatal("sanotts not found in ServiceMap")
+	}
+	if !strings.Contains(content, "ghcr.io/aceteam-ai/citadel-inference-server:tts") {
+		t.Errorf("sanotts compose should use the citadel-inference-server tts image")
+	}
+	if strings.Contains(content, "build:") {
+		t.Errorf("sanotts compose should NOT declare a build: section (it uses a prebuilt image)")
+	}
+	if !strings.Contains(content, "${CITADEL_SANOTTS_HOST_PORT}") {
+		t.Errorf("sanotts compose must defer its host port to a bare ${CITADEL_SANOTTS_HOST_PORT} (no :?/:- guard, which breaks the loopback host-port parser)")
+	}
+	if !strings.Contains(content, "127.0.0.1:${CITADEL_SANOTTS_HOST_PORT}:8000") {
+		t.Errorf("sanotts compose must bind loopback only (127.0.0.1); the service has no auth of its own")
+	}
+	if !strings.Contains(content, "CIS_ADAPTER=sano") {
+		t.Errorf("sanotts compose must select the CIS sano adapter (CIS_ADAPTER=sano)")
+	}
+	if !strings.Contains(content, "CIS_DEVICE=${SANOTTS_DEVICE:-cpu}") {
+		t.Errorf("sanotts compose must default CIS_DEVICE to cpu; sanoTTS is CPU-only (citadel-cli#1027)")
+	}
+	if strings.Contains(content, "driver: nvidia") {
+		t.Errorf("sanotts compose must NOT declare an NVIDIA reservation; sanoTTS is a first-class CPU-only engine")
+	}
+	// sanotts must NOT need aux build-context files (it is image-based).
+	if _, ok := ServiceAuxFiles["sanotts"]; ok {
+		t.Errorf("ServiceAuxFiles should not contain sanotts; it uses a prebuilt image, not a build context")
+	}
+}
+
 // bindHatchEngineHostPorts maps each engine ServiceMap entry that carries the
 // aceteam-ai/citadel-cli#1023 bind escape hatch to (its bind env var, its bare
 // host-port token). The compose publish is the two-substitution form
@@ -381,6 +440,8 @@ var bindHatchEngineHostPorts = map[string]struct {
 var literalLoopbackEngineHostPorts = map[string]string{
 	"kokoro":    "${" + EnvTTSHostPort + "}",
 	"omnivoice": "${" + EnvOmniVoiceHostPort + "}",
+	// citadel-cli#1027: sanoTTS is co-located-consumer-only like kokoro/omnivoice.
+	"sanotts": "${" + EnvSanottsHostPort + "}",
 }
 
 // TestEngineComposeFilesLoopbackBound is the aceteam-ai/aceteam#9523 +

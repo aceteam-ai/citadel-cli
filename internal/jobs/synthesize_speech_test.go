@@ -585,6 +585,64 @@ func TestSynthesizeSpeech_BackendOmniVoiceRoutesToSecondURL(t *testing.T) {
 	}
 }
 
+// TestSynthesizeSpeech_ProductionBackends pins that the production handler
+// registers every shipped TTS backend, including sano (citadel-cli#1027):
+// an unregistered backend in NewSynthesizeSpeechHandler means a real dispatch
+// fails resolveServiceURL even though the sidecar compose exists.
+func TestSynthesizeSpeech_ProductionBackends(t *testing.T) {
+	h := NewSynthesizeSpeechHandler()
+	for _, backend := range []string{"kokoro", "omnivoice", "sano", "voice-clone"} {
+		if _, ok := h.BaseURLs[backend]; !ok {
+			t.Errorf("production handler BaseURLs is missing %q; got %v", backend, h.BaseURLs)
+		}
+	}
+}
+
+// TestSynthesizeSpeech_BackendSanoRoutesToItsURL verifies an explicit
+// `backend: "sano"` dispatches to the sanotts entry in BaseURLs (the
+// citadel-inference-server sano adapter, citadel-cli#1027), not kokoro's or
+// omnivoice's, and that the response envelope's "backend" field reflects the
+// resolved backend.
+func TestSynthesizeSpeech_BackendSanoRoutesToItsURL(t *testing.T) {
+	var kokoroBody, sanoBody map[string]any
+	kokoroSrv := ttsStub(&kokoroBody)
+	defer kokoroSrv.Close()
+	sanoSrv := ttsStub(&sanoBody)
+	defer sanoSrv.Close()
+
+	h := &SynthesizeSpeechHandler{BaseURLs: map[string]string{
+		"kokoro": kokoroSrv.URL,
+		"sano":   sanoSrv.URL,
+	}}
+
+	out, err := h.Execute(JobContext{}, &nexus.Job{
+		ID:      "sano-route",
+		Type:    "SYNTHESIZE_SPEECH",
+		Payload: map[string]string{"text": "route me to sano", "backend": "sano"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if kokoroBody != nil {
+		t.Errorf("kokoro stub received a request; it must not be dialed when backend=sano: %v", kokoroBody)
+	}
+	if sanoBody == nil {
+		t.Fatal("sano stub received no request; the sano backend was not dialed")
+	}
+	if sanoBody["input"] != "route me to sano" {
+		t.Errorf("sano forwarded input = %v", sanoBody["input"])
+	}
+
+	var res map[string]any
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatalf("result not JSON: %v", err)
+	}
+	if res["backend"] != "sano" {
+		t.Errorf("result backend = %v, want sano", res["backend"])
+	}
+}
+
 // TestSynthesizeSpeech_BackendDefaultsArePerBackend pins the citadel-cli#1007
 // reconciliation fix: an omnivoice dispatch that omits voice/response_format
 // must default to the OmniVoice adapter's own auto/wav — the adapter is
@@ -601,6 +659,10 @@ func TestSynthesizeSpeech_BackendDefaultsArePerBackend(t *testing.T) {
 	}{
 		{"omnivoice", "auto", "wav"},
 		{"kokoro", "am_michael", "opus"},
+		// sanotts (citadel-cli#1027): the CIS sano adapter serves the same
+		// wav-only TTS contract, so its omitted-field defaults match
+		// omnivoice's auto/wav (am_michael is not one of sanoTTS's presets).
+		{"sano", "auto", "wav"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.backend, func(t *testing.T) {

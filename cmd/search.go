@@ -198,7 +198,7 @@ func runSearchIndex(cmd *cobra.Command, args []string) error {
 		targets = []string{args[0]}
 	}
 
-	var totalIndexed, totalSkipped, totalFailed, totalRemoved, totalChunks int
+	var totalIndexed, totalSkipped, totalFailed, totalRemoved, totalChunks, totalNoText int
 	for _, t := range targets {
 		fmt.Printf("Indexing %s via %s ...\n", t, svc.Model())
 		res, err := svc.Index(cmd.Context(), t, "")
@@ -210,13 +210,17 @@ func runSearchIndex(cmd *cobra.Command, args []string) error {
 		totalFailed += res.FilesFailed
 		totalRemoved += res.FilesRemoved
 		totalChunks += res.ChunksEmbedded
+		totalNoText += res.FilesNoTextLayer
 	}
 	status := color.GreenString("OK")
-	if totalFailed > 0 {
+	if totalFailed > 0 || totalNoText > 0 {
 		status = color.YellowString("PARTIAL")
 	}
 	fmt.Printf("%s indexed %d file(s), skipped %d, failed %d, pruned %d (%d chunks embedded)\n",
 		status, totalIndexed, totalSkipped, totalFailed, totalRemoved, totalChunks)
+	if totalNoText > 0 {
+		fmt.Printf("%d document(s) have no text layer (scanned or image-only) and were not indexed; OCR is not applied\n", totalNoText)
+	}
 	return nil
 }
 

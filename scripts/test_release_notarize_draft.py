@@ -252,6 +252,13 @@ class NotaryTests(unittest.TestCase):
                 self.assertEqual(member.mode, 0o755)
             commands = [call[:3] for call in runner.calls]
             self.assertIn(['xcrun', 'notarytool', 'submit'], commands)
+            submit = next(call for call in runner.calls
+                          if call[:3] == ['xcrun', 'notarytool', 'submit'])
+            # The login keychain is searched by default; passing it explicitly
+            # would hide a profile kept in the default credential store.
+            self.assertNotIn('--keychain', submit)
+            self.assertEqual(submit[submit.index('--keychain-profile') + 1],
+                             'citadel-notary')
             sign = next(call for call in runner.calls if call[:2] == ['codesign', '--force'])
             identifier = sign[sign.index('--identifier') + 1]
             requirement = pathlib.Path(__file__).with_name('install.sh').read_text()
@@ -266,6 +273,22 @@ class NotaryTests(unittest.TestCase):
             ])
             self.assertTrue(record['codesign_notarization_verified'])
             self.assertNotIn('spctl_accepted', record)
+
+    def test_dedicated_keychain_binds_submission(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / f'citadel_{TAG}_darwin_arm64.tar.gz'
+            self._archive(path, 'citadel', b'UNSIGNED')
+            dedicated = str(pathlib.Path(root) / 'citadel-signing.keychain-db')
+            runner = AppleCommands(keychain=dedicated)
+            notary.notarize_archive(runner, path, 'citadel-notary', dedicated, 'A' * 40)
+            submit = next(call for call in runner.calls
+                          if call[:3] == ['xcrun', 'notarytool', 'submit'])
+            self.assertEqual(submit[submit.index('--keychain') + 1], dedicated)
+
+    def test_notary_keychain_args_bind_only_a_dedicated_keychain(self):
+        self.assertEqual(notary.notary_keychain_args('/u/Library/Keychains/login.keychain-db'), [])
+        dedicated = '/u/Library/Keychains/citadel-signing.keychain-db'
+        self.assertEqual(notary.notary_keychain_args(dedicated), ['--keychain', dedicated])
 
     def test_cli_never_uses_app_assessment_even_when_it_would_reject(self):
         with tempfile.TemporaryDirectory() as root:
@@ -422,6 +445,7 @@ class NotaryTests(unittest.TestCase):
                 )
             release.rebuild_manifest(directory, TAG)
             (directory / release.APPLE_RECEIPT).write_bytes(b'stage A attestation')
+            (directory / release.APPLE_ATTESTATION).write_bytes(b'synthetic signature')
             result = release.replace_notarized_assets(runner, original, initial, directory, TAG)
             deleted = [argv[4] for kind, argv in runner.calls if kind == 'run'
                        and argv[:4] == ['gh', 'api', '--method', 'DELETE']]

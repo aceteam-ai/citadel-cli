@@ -43,6 +43,7 @@ func collectCapacityMetrics(p capacityProbes) SystemMetrics {
 			switch resource {
 			case "cpu":
 				out.PSICPUSomeAvg60 = some
+				out.PSICPUSomeAvg10, _ = parsePressureInterval(raw, "avg10")
 			case "io":
 				out.PSIIOSomeAvg60, out.PSIIOFullAvg60 = some, full
 			case "memory":
@@ -77,9 +78,16 @@ func parseCapacityLoad(raw []byte) ([3]float64, error) {
 	return values, nil
 }
 
-// Only the named avg60 field is used, never avg10, avg300 or cumulative total.
-// Ambiguous duplicate records/fields fail to unknown independently per kind.
+// parseCapacityPressure reads the avg60 field only, never avg10, avg300 or the
+// cumulative total. CPU avg10 is read separately from the same bytes.
 func parseCapacityPressure(raw []byte) (some, full *float64) {
+	return parsePressureInterval(raw, "avg60")
+}
+
+// parsePressureInterval reads one named average (avg10, avg60 or avg300) from a
+// PSI file. Ambiguous duplicate records/fields fail to unknown independently
+// per kind.
+func parsePressureInterval(raw []byte, interval string) (some, full *float64) {
 	if len(raw) > capacityReadLimit {
 		return nil, nil
 	}
@@ -99,7 +107,7 @@ func parseCapacityPressure(raw []byte) (some, full *float64) {
 		found := false
 		for _, field := range fields[1:] {
 			key, text, ok := strings.Cut(field, "=")
-			if !ok || key != "avg60" {
+			if !ok || key != interval {
 				continue
 			}
 			if found {

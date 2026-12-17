@@ -120,6 +120,28 @@ are refused. `env_file` is a bounded private file using literal `KEY=VALUE` line
 no shell evaluation, exports, expansion or quoted-value syntax. Diagnostics expose
 resolved executable and environment hash, not argv, environment values or tokens.
 
+### Toolchain manifest
+
+A declaration may carry an optional `toolchain` block: a `tools` list of
+`{tool, constraint}` pairs plus an optional `flake: {repo, commit, attr}`. The
+block is validated like the rest of the document, so an unknown key, a path in a
+tool name or an unparsable constraint is refused at decode time.
+
+`citadel sessions toolchain check <name>` resolves every tool in the session's
+own runtime — the container image for a container session, this user's PATH plus
+the declaration's `path_prepend` for a host session — and prints `satisfied` or a
+diff naming each missing tool and each version outside its constraint. Launch and
+container wake run the same check before anything is reserved or started, and
+refuse with `toolchain_unsatisfied` plus that diff. A runtime the check cannot
+observe is a refusal, never a pass.
+
+`citadel sessions toolchain ensure <name>` is host-mode only. It builds, or
+installs into a profile directory this user owns, the exact flake commit the
+declaration pins. It refuses a branch or abbreviated reference instead of a full
+commit, refuses when `nix` is not available to this user, and refuses any step
+that could only succeed with elevated rights. It runs the pinned flake reference
+and nothing else, and logs the outcome rather than the build output.
+
 ### Durable clean-stop overlay
 
 S1 never rewrites human-edited YAML. A clean on-failure exit writes and syncs a

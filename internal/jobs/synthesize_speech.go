@@ -39,6 +39,14 @@ func omnivoiceServiceURL() string {
 	return fmt.Sprintf("http://localhost:%d", embeddedservices.OmniVoiceHostPort)
 }
 
+// sanoServiceURL is the local sanotts TTS sidecar base URL (ampixa/sanoTTS,
+// citadel-cli#1027, the second citadel-inference-server-backed TTS engine).
+// Same loopback reasoning as the others: no auth of its own, sole consumer is
+// this co-located worker. The payload `backend` selector is "sano".
+func sanoServiceURL() string {
+	return fmt.Sprintf("http://localhost:%d", embeddedservices.SanottsHostPort)
+}
+
 // voiceCloneServiceURL is the local voice-clone TTS module base URL
 // (aceteam-ai/citadel-services#28/#29, Chatterbox default + opt-in OmniVoice
 // voice cloning/design). Same loopback reasoning as the other TTS backends: the
@@ -160,6 +168,10 @@ func validateCaptionedSpeechWords(wireWords []captionedSpeechWireWord) ([]captio
 var synthesizeBackendDefaults = map[string]ttsBackendDefaults{
 	"kokoro":    {voice: defaultSynthesizeVoice, format: defaultSynthesizeFormat},
 	"omnivoice": {voice: "auto", format: "wav"},
+	// sanotts (citadel-cli#1027): the CIS sano adapter serves the same
+	// wav-only TTS contract as omnivoice, and am_michael is not one of
+	// sanoTTS's 30 voice presets, so its defaults match omnivoice's.
+	"sano": {voice: "auto", format: "wav"},
 	// voice-clone (aceteam-ai/citadel-services#29): `voice` is an enrolled
 	// voice_id or "auto" (Chatterbox/OmniVoice design), so am_michael is not a
 	// valid default; the module's own VOICE_CLONE_DEFAULT_FORMAT is mp3.
@@ -220,6 +232,7 @@ func NewSynthesizeSpeechHandler() *SynthesizeSpeechHandler {
 	return &SynthesizeSpeechHandler{BaseURLs: map[string]string{
 		"kokoro":      synthesizeServiceURL(),
 		"omnivoice":   omnivoiceServiceURL(),
+		"sano":        sanoServiceURL(),
 		"voice-clone": voiceCloneServiceURL(),
 	}}
 }
@@ -266,10 +279,12 @@ func (h *SynthesizeSpeechHandler) client() *http.Client {
 //   - text / input:       the text to synthesize (required; `text` preferred,
 //     `input` accepted as an alias for the OpenAI request-body spelling).
 //   - backend:            optional TTS backend selector ("kokoro" | "omnivoice" |
-//     "voice-clone"); empty defaults to kokoro, so every pre-#1007 dispatch is
-//     unaffected (citadel-cli#1007). An unrecognized value fails the job without
-//     attempting any HTTP call. The backend selects which loopback sidecar to
-//     dial; "voice-clone" is the citadel-services voice-cloning module on 8215.
+//     "sano" | "voice-clone"); empty defaults to kokoro, so every pre-#1007
+//     dispatch is unaffected (citadel-cli#1007). An unrecognized value fails the
+//     job without attempting any HTTP call. The backend selects which loopback
+//     sidecar to dial; "sano" is the CIS-backed sanotts sidecar (citadel-cli
+//     #1027) and "voice-clone" is the citadel-services voice-cloning module on
+//     8215.
 //   - voice:              optional voice; empty defaults PER BACKEND —
 //     am_michael for kokoro, "auto" for omnivoice/voice-clone (am_michael is not
 //     one of their presets). See synthesizeBackendDefaults.

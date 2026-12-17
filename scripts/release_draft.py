@@ -6,13 +6,18 @@ the remote state before rerunning. Signing keys are never accepted by CI mode.
 """
 
 import argparse
+import contextlib
+import ctypes
 import hashlib
 import importlib.util
 import io
 import json
 import os
 import pathlib
+import pwd
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -22,12 +27,20 @@ import zipfile
 
 REPO = 'aceteam-ai/citadel-cli'
 WORKFLOW = '.github/workflows/release-draft.yml'
+DEFAULT_BRANCH = 'main'
 MARKER = 'CITADEL_DRAFT_RECEIPT='
 NOTARIZED_MARKER = 'CITADEL_NOTARIZED_MANIFEST_SHA256='
+UNSIGNED_STATUS = 'Unsigned CI draft. Operator signing is required.'
+SIGNED_STATUS = (
+    'Signed release. Windows binaries are Authenticode-signed (publisher: AceTeam); '
+    'macOS binaries are signed and notarized.'
+)
 APPLE_RECEIPT = 'macos-stage-a.json'
+APPLE_ATTESTATION = 'macos-stage-a.json.sig'
 APPLE_RECEIPT_VERSION = 2
+PREFLIGHT_BINARY = pathlib.Path('/usr/bin/true')
 WINDOWS_RECEIPT = 'windows-stage.json'
-WINDOWS_RECEIPT_VERSION = 1
+WINDOWS_RECEIPT_VERSION = 2
 RECEIPTS = (APPLE_RECEIPT, WINDOWS_RECEIPT)
 PLATFORMS = (
     'linux_amd64',
@@ -48,6 +61,13 @@ notary_spec = importlib.util.spec_from_file_location(
 )
 notary = importlib.util.module_from_spec(notary_spec)
 notary_spec.loader.exec_module(notary)
+binding_spec = importlib.util.spec_from_file_location(
+    'darwin_code_binding', pathlib.Path(__file__).with_name('darwin_code_binding.py')
+)
+binding = importlib.util.module_from_spec(binding_spec)
+binding_spec.loader.exec_module(binding)
+
+CI_DARWIN_ARTIFACT = 'darwin-ci-originals'
 windows_spec = importlib.util.spec_from_file_location(
     'windows_sign', pathlib.Path(__file__).with_name('windows_sign.py')
 )
@@ -92,9 +112,21 @@ def windows_asset_names(tag):
 
 
 GIT_STEPS = frozenset(
-    {'status', 'fetch', 'rev-parse', 'ls-remote', 'push', 'merge-base'}
+    {
+        'status',
+        'fetch',
+        'rev-parse',
+        'ls-remote',
+        'push',
+        'merge-base',
+        'diff',
+        'worktree',
+        'add',
+        'commit',
+        'branch',
+    }
 )
-GH_STEPS = frozenset({'api', 'run', 'release'})
+GH_STEPS = frozenset({'api', 'run', 'release', 'pr'})
 GO_STEPS = frozenset({'build', 'run'})
 
 
@@ -211,18 +243,91 @@ class Runner:
             process.stdout.close()
 
 
-def clean_main(runner):
+def release_branch(tag):
+    """The one branch a release may be cut, drafted and signed from.
+
+    Derived from the tag, never from an event or a flag, so a stage cannot be
+    pointed at main or at another release's branch.
+    """
+    archive_names(tag)  # Only a canonical stable tag has a release branch.
+    return f'release/{tag}'
+
+
+# A release branch is the trust anchor of its release: every stage runs that
+# branch's own scripts. Refuse to proceed unless a ruleset makes the branch
+# creatable only by admins, undeletable, not force-pushable, PR-only and gated
+# by Build + Test. The ruleset itself (an admin setting) is the real control;
+# this check, run from the branch's own code, is only a tripwire against
+# misconfiguration. The main-side release-draft.yml step repeats it with code
+# the branch cannot change.
+REQUIRED_RULES = (
+    'creation',
+    'deletion',
+    'non_fast_forward',
+    'pull_request',
+    'required_status_checks',
+)
+
+
+def check_release_rules(rules):
+    require(isinstance(rules, list), 'invalid branch rules response')
+    rules = [r for r in rules if isinstance(r, dict)]
+    types = {r.get('type') for r in rules}
+    for needed in REQUIRED_RULES:
+        require(
+            needed in types,
+            f'release branch is not protected: missing {needed} rule; '
+            'ask an admin to add the release/** ruleset',
+        )
+    contexts = set()
+    for rule in rules:
+        if rule.get('type') != 'required_status_checks':
+            continue
+        parameters = rule.get('parameters')
+        checks = parameters.get('required_status_checks') if isinstance(parameters, dict) else None
+        for check in checks if isinstance(checks, list) else []:
+            if isinstance(check, dict):
+                contexts.add(check.get('context'))
+    require(
+        'Build + Test' in contexts,
+        'release branch is not protected: Build + Test is not a required check',
+    )
+
+
+def require_release_ruleset(runner, branch):
+    check_release_rules(runner.pages(f'rules/branches/{branch}'))
+
+
+def require_bump_only_version(runner, commit):
+    """The release commit must change VERSION and nothing else."""
+    require(
+        runner.git('diff', '--name-only', commit + '^1', commit) == 'VERSION',
+        'release commit must change only VERSION',
+    )
+
+
+def require_clean_tree(runner):
     require(
         not runner.git('status', '--porcelain', '--untracked-files=all'),
         'release requires a clean checkout, including untracked files',
     )
+
+
+def clean_release_branch(runner, tag):
+    """Return HEAD, which must equal the freshly fetched origin/release/<tag>."""
+    branch = release_branch(tag)
+    require_clean_tree(runner)
     runner.git(
-        'fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main', '--tags'
+        'fetch',
+        '-q',
+        'origin',
+        f'+refs/heads/{branch}:refs/remotes/origin/{branch}',
+        '--tags',
     )
     head = runner.git('rev-parse', 'HEAD')
     require(
-        head == runner.git('rev-parse', 'origin/main'),
-        'release checkout must equal fresh origin/main',
+        head == runner.git('rev-parse', f'refs/remotes/origin/{branch}'),
+        f'release checkout must equal fresh origin/{branch}',
     )
     return head
 
@@ -257,12 +362,12 @@ def green_checks(checks, own_suite=None):
     )
 
 
-def ci_identity(run, commit, workflow, event):
+def ci_identity(run, commit, workflow, event, branch):
     require(
         run.get('repository', {}).get('full_name') == REPO
         and run.get('head_repository', {}).get('full_name') == REPO
         and run.get('head_sha') == commit
-        and run.get('head_branch') == 'main'
+        and run.get('head_branch') == branch
         and run.get('event') == event
         and run.get('path') == workflow
         and run.get('status') == 'completed'
@@ -271,13 +376,54 @@ def ci_identity(run, commit, workflow, event):
     )
 
 
-def bumped_pr(prs, commit):
+def draft_run_identity(runner, run, completed=False):
+    """Check this workflow's own run, as GitHub really reports it.
+
+    A workflow_run-triggered run is attributed to the default branch: its
+    head_branch is main and its head_sha is the main commit whose
+    release-draft.yml ran. The triggering release branch and commit are NOT
+    properties of this run; ci_identity binds them through the CI run. So here
+    the run must be on the default branch at a commit that is main's fresh tip
+    or one of its ancestors, never a release or feature branch.
+    """
+    sha = run.get('head_sha')
+    require(
+        run.get('path') == WORKFLOW
+        and run.get('event') == 'workflow_run'
+        and run.get('repository', {}).get('full_name') == REPO
+        and run.get('head_repository', {}).get('full_name') == REPO
+        and run.get('head_branch') == DEFAULT_BRANCH
+        and type(run.get('check_suite_id')) is int
+        and isinstance(sha, str)
+        and re.fullmatch('[0-9a-f]{40}', sha) is not None
+        and (
+            not completed
+            or (run.get('status') == 'completed' and run.get('conclusion') == 'success')
+        ),
+        'invalid drafting workflow identity',
+    )
+    runner.git(
+        'fetch', '-q', 'origin',
+        f'+refs/heads/{DEFAULT_BRANCH}:refs/remotes/origin/{DEFAULT_BRANCH}',
+    )
+    tip = runner.git('rev-parse', f'refs/remotes/origin/{DEFAULT_BRANCH}')
+    if sha != tip:
+        try:
+            runner.git('merge-base', '--is-ancestor', sha, tip)
+        except Refused:
+            raise Refused(
+                'invalid drafting workflow identity: its commit is not on '
+                f'{DEFAULT_BRANCH}'
+            ) from None
+
+
+def bumped_pr(prs, commit, branch):
     matches = [
         p
         for p in prs
         if p.get('merged_at')
         and p.get('merge_commit_sha') == commit
-        and p.get('base', {}).get('ref') == 'main'
+        and p.get('base', {}).get('ref') == branch
         and p.get('base', {}).get('repo', {}).get('full_name') == REPO
         and p.get('head', {}).get('repo', {}).get('full_name') == REPO
     ]
@@ -414,38 +560,64 @@ def build_archives(runner, tag, directory):
     )
 
 
+DARWIN_ORIGINALS_OUTPUT = 'darwin_originals=ready'
+
+
+def mark_darwin_originals_ready():
+    """Tell the workflow the candidate's Darwin originals were copied.
+
+    The upload step runs only on this output, so a run with no release
+    candidate (the usual main push) skips it instead of failing on a missing
+    directory, while a candidate still uploads with if-no-files-found: error.
+    """
+    output = os.environ.get('GITHUB_OUTPUT', '')
+    require(output and pathlib.Path(output).is_absolute(),
+            'workflow step output is unavailable')
+    with open(output, 'a', encoding='utf-8') as handle:
+        handle.write(DARWIN_ORIGINALS_OUTPUT + '\n')
+
+
 def ci_draft(runner, commit, ci_run, run_id):
     require(re.fullmatch('[0-9a-f]{40}', commit), 'invalid source commit')
     require(
         re.fullmatch('[1-9][0-9]*', ci_run) and re.fullmatch('[1-9][0-9]*', run_id),
         'invalid workflow run id',
     )
-    require(clean_main(runner) == commit, 'CI source is not fresh main')
+    # The tag names the release branch, so read it from the commit's own VERSION
+    # change first (a local, read-only plan), then bind the checkout to that
+    # branch before anything else is trusted.
+    require_clean_tree(runner)
     before = runner.git('rev-parse', commit + '^1')
     candidate = version.plan(runner.root, before, commit)
     if not candidate['candidate']:
+        # Nothing is drafted, so there is no release branch to bind. The
+        # checkout must still be exactly the CI source.
+        require(runner.git('rev-parse', 'HEAD') == commit, 'CI source is not the checkout')
         print(json.dumps(candidate))
         return
     tag = candidate['tag']
+    branch = release_branch(tag)
+    require_release_ruleset(runner, branch)
+    require(clean_release_branch(runner, tag) == commit,
+            f'CI source is not fresh {branch}')
+    require_bump_only_version(runner, commit)
     require_version_floor(runner, tag)
     ci_identity(
-        runner.api(f'actions/runs/{ci_run}'), commit, '.github/workflows/ci.yml', 'push'
+        runner.api(f'actions/runs/{ci_run}'),
+        commit,
+        '.github/workflows/ci.yml',
+        'push',
+        branch,
     )
     own = runner.api(f'actions/runs/{run_id}')
-    require(
-        own.get('path') == WORKFLOW
-        and own.get('event') == 'workflow_run'
-        and own.get('head_sha') == commit
-        and own.get('head_branch') == 'main'
-        and own.get('repository', {}).get('full_name') == REPO
-        and isinstance(own.get('check_suite_id'), int),
-        'invalid drafting workflow identity',
-    )
+    draft_run_identity(runner, own)
     green_checks(
         runner.pages(f'commits/{commit}/check-runs?filter=all', 'check_runs'),
         own['check_suite_id'],
     )
-    pr = bumped_pr(runner.pages(f'commits/{commit}/pulls?state=closed'), commit)
+    pr = bumped_pr(
+        runner.pages(f'commits/{commit}/pulls?state=closed'), commit, branch
+    )
     # Refuse existing releases, even partial drafts. Never overwrite uncertain work.
     releases = runner.pages('releases')
     require(
@@ -457,7 +629,8 @@ def ci_draft(runner, commit, ci_run, run_id):
         directory = pathlib.Path(temporary)
         build_archives(runner, tag, directory)
         require(
-            clean_main(runner) == commit, 'main moved during the build; draft refused'
+            clean_release_branch(runner, tag) == commit,
+            f'{branch} moved during the build; draft refused',
         )
         green_checks(
             runner.pages(f'commits/{commit}/check-runs?filter=all', 'check_runs'),
@@ -482,13 +655,31 @@ def ci_draft(runner, commit, ci_run, run_id):
         )
         require(len(protocol) == 1, 'fabric protocol version could not be established')
         notes.write_text(
-            'Unsigned CI draft. Operator signing is required.\n'
+            UNSIGNED_STATUS + '\n'
             + f'\n**Fabric protocol: v{protocol[0]}** '
             '(node/control-plane wire contract).\n'
             + MARKER
             + json.dumps(receipt, sort_keys=True)
             + '\n'
         )
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            workspace = os.environ.get('GITHUB_WORKSPACE', '')
+            require(workspace and pathlib.Path(workspace).is_absolute()
+                    and pathlib.Path(workspace).resolve() == runner.root,
+                    'CI workspace is unavailable or differs from the checkout')
+            # upload-artifact resolves its relative path from this workspace.
+            copy_dir = runner.root / 'ci-darwin-originals'
+            copy_dir.mkdir(mode=0o700)
+            for arch in ('amd64', 'arm64'):
+                name = f'citadel_{tag}_darwin_{arch}.tar.gz'
+                source = directory / name
+                target = copy_dir / name
+                shutil.copyfile(source, target)
+                require(digest(source) == digest(target),
+                        'CI original Darwin archive copy failed verification')
+            # Both the copy and the upload gate must be ready before a draft
+            # can be created; an error here leaves no remote release behind.
+            mark_darwin_originals_ready()
         runner.run(
             [
                 'gh',
@@ -513,6 +704,100 @@ def ci_draft(runner, commit, ci_run, run_id):
         print(MARKER + json.dumps(receipt, sort_keys=True))
 
 
+def cut(runner, target):
+    """Cut release/vX.Y.Z from fresh origin/main and open its VERSION-only bump PR.
+
+    Main is never frozen and never carries the bump: the bump PR targets the new
+    release branch, and every later stage runs from that branch. All refusals
+    are read-only and precede the first remote write. Nothing is retried; after
+    an uncertain write, inspect the remote branches and PR before rerunning.
+    """
+    require(
+        os.environ.get('GITHUB_ACTIONS') != 'true', 'cutting a release is forbidden in CI'
+    )
+    require(
+        isinstance(target, str) and re.fullmatch('[0-9.]+', target) is not None,
+        'cut requires an explicit stable version such as 2.270.0',
+    )
+    version.parse_version((target + '\n').encode('ascii'))
+    tag = 'v' + target
+    branch = release_branch(tag)
+    bump_branch = f'release-bump/{tag}'
+    runner.git(
+        'fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main', '--tags'
+    )
+    source = runner.git('rev-parse', 'refs/remotes/origin/main')
+    require(re.fullmatch('[0-9a-f]{40}', source), 'invalid main commit')
+    require_release_ruleset(runner, branch)
+    require_tag_absent(runner, tag)
+    require_version_floor(runner, tag)
+    for name in (branch, bump_branch):
+        require(
+            not runner.git('ls-remote', '--heads', 'origin', f'refs/heads/{name}'),
+            'release branch already exists; inspect state, do not overwrite',
+        )
+    require(
+        not any(r['tag_name'] == tag for r in runner.pages('releases')),
+        'release already exists; reconcile it instead of cutting again',
+    )
+    # The exact commit that will be branched, not a branch name, must be green.
+    green_checks(runner.pages(f'commits/{source}/check-runs?filter=all', 'check_runs'))
+    with tempfile.TemporaryDirectory(prefix='citadel-cut-') as temporary:
+        worktree = pathlib.Path(temporary) / 'bump'
+        runner.git('worktree', 'add', '-q', '-b', bump_branch, str(worktree), source)
+        succeeded = False
+        try:
+            version.bump(worktree, target)
+            runner.run(['git', '-C', str(worktree), 'add', 'VERSION'])
+            runner.run([
+                'git', '-C', str(worktree), 'commit', '-q', '-m',
+                f'chore(release): bump VERSION to {target}',
+            ])
+            changed = runner.run(
+                ['git', '-C', str(worktree), 'diff', '--name-only', source, 'HEAD']
+            ).split()
+            require(changed == ['VERSION'], 'bump commit must change only VERSION')
+            bump_commit = runner.run(
+                ['git', '-C', str(worktree), 'rev-parse', 'HEAD']
+            ).strip()
+            # The first remote write, after every local step succeeded.
+            # Create-only: an empty lease value means the ref must not exist.
+            runner.git(
+                'push', 'origin', f'{source}:refs/heads/{branch}',
+                f'--force-with-lease=refs/heads/{branch}:',
+            )
+            runner.git(
+                'push', 'origin', f'{bump_commit}:refs/heads/{bump_branch}',
+                f'--force-with-lease=refs/heads/{bump_branch}:',
+            )
+            succeeded = True
+        finally:
+            # A cleanup failure must never hide the error that got us here.
+            cleanup_error = None
+            for argv in (
+                ['git', '-C', str(runner.root), 'worktree', 'remove', '--force', str(worktree)],
+                ['git', '-C', str(runner.root), 'branch', '-D', bump_branch],
+            ):
+                try:
+                    runner.run(argv)
+                except Refused as error:
+                    cleanup_error = cleanup_error or error
+            if cleanup_error is not None and succeeded:
+                raise cleanup_error
+    url = runner.run([
+        'gh', 'pr', 'create', '--repo', REPO, '--base', branch, '--head', bump_branch,
+        '--title', f'chore(release): bump VERSION to {target}',
+        '--body',
+        f'Context: cut of {branch} from main at {source}. The release is '
+        f'drafted, signed and published from that branch only.\n\n'
+        f'Changes: VERSION only. Merging this PR into {branch} starts the '
+        f'unsigned CI draft for {tag}. Land any release fix on {branch} '
+        f'before merging this PR.\n\n'
+        'No issue: release bump.',
+    ]).strip()
+    print(f'Cut {branch} at {source}; bump PR: {url}')
+
+
 def receipt_from(text):
     rows = [line.split(MARKER, 1)[1] for line in text.splitlines() if MARKER in line]
     require(len(rows) == 1, 'expected one CI draft receipt')
@@ -529,6 +814,28 @@ def receipt_from(text):
     )
     archive_names(receipt['tag'])
     return receipt
+
+
+def signed_release_body(body, manifest_digest):
+    """Return the body written at the last pre-publication body write.
+
+    Only the first line changes, from the CI draft status to the signed status.
+    The receipt and notarized marker lines are carried over byte for byte.
+    """
+    first, newline, rest = body.partition('\n')
+    require(
+        first == UNSIGNED_STATUS and newline == '\n' and SIGNED_STATUS not in rest,
+        'draft status line is not the CI draft status',
+    )
+    result = SIGNED_STATUS + '\n' + rest.rstrip() + '\n' + NOTARIZED_MARKER + manifest_digest + '\n'
+    require(
+        receipt_from(result) == receipt_from(body)
+        and notarized_manifest_digest(result) == manifest_digest
+        and [line for line in result.splitlines() if MARKER in line]
+        == [line for line in body.splitlines() if MARKER in line],
+        'signed release body changed the receipt lines',
+    )
+    return result
 
 
 def notarized_manifest_digest(text):
@@ -551,16 +858,20 @@ def asset_snapshot(release, tag):
     names = release_asset_names(tag) + ['checksums.txt']
     assets = release['assets']
     require(
-        len(assets) <= len(names) + 3 and len({a['name'] for a in assets}) == len(assets),
+        len(assets) <= len(names) + 4 and len({a['name'] for a in assets}) == len(assets),
         'unexpected or duplicate release assets',
     )
     present = set(a['name'] for a in assets)
     require(
-        set(names) <= present and present - set(names) <= {*RECEIPTS, 'checksums.txt.sig'},
+        set(names) <= present
+        and present - set(names) <= {*RECEIPTS, APPLE_ATTESTATION, 'checksums.txt.sig'}
+        and (APPLE_RECEIPT in present) == (APPLE_ATTESTATION in present),
         'unexpected release assets',
     )
     for asset in assets:
-        bound = 65536 if asset['name'].startswith('checksums.txt') or asset['name'] in RECEIPTS else MAX_ARCHIVE
+        bound = (4096 if asset['name'] == APPLE_ATTESTATION else
+                 65536 if asset['name'].startswith('checksums.txt')
+                 or asset['name'] in RECEIPTS else MAX_ARCHIVE)
         require(
             asset.get('state') == 'uploaded'
             and type(asset.get('size')) is int
@@ -592,7 +903,7 @@ def replace_notarized_assets(runner, release, initial, directory, tag, *, manife
     elif platform == 'windows':
         names, added = windows_asset_names(tag), [WINDOWS_RECEIPT]
     else:
-        names, added = darwin_asset_names(tag), [APPLE_RECEIPT]
+        names, added = darwin_asset_names(tag), [APPLE_RECEIPT, APPLE_ATTESTATION]
     current = runner.api(f'releases/{release["id"]}')
     require(
         current['id'] == release['id']
@@ -703,6 +1014,95 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt, other_new
     return record
 
 
+def pinned_apple_team_id():
+    """Read the release host's local pin, never a value from a draft or argv."""
+    path = (pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
+            / '.config/citadel-release/expected-apple-team-id')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and not info.st_mode & 0o022 and info.st_size <= 16,
+                    'local Apple team pin is unavailable')
+            value = os.read(fd, 17).decode('ascii').strip()
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeError):
+        raise Refused('local Apple team pin is unavailable') from None
+    require(re.fullmatch('[A-Z0-9]{10}', value) is not None,
+            'local Apple team pin is invalid')
+    return value
+
+
+def _one_darwin_binary(archive_path, output):
+    """Extract one bounded regular member from a digest-checked archive."""
+    try:
+        with tarfile.open(archive_path, 'r|gz') as archive:
+            member = archive.next()
+            require(member is not None and member.name == 'citadel'
+                    and member.isfile() and 32 <= member.size <= MAX_ARCHIVE,
+                    'CI Darwin archive member refused')
+            source = archive.extractfile(member)
+            require(source is not None, 'CI Darwin archive member refused')
+            with output.open('xb') as target:
+                remaining = member.size
+                while remaining:
+                    block = source.read(min(65536, remaining))
+                    require(block, 'CI Darwin archive member truncated')
+                    target.write(block)
+                    remaining -= len(block)
+            require(archive.next() is None, 'CI Darwin archive has extra members')
+            return member.size
+    except (OSError, tarfile.TarError):
+        raise Refused('CI Darwin archive could not be read') from None
+
+
+def verify_ci_darwin_binding(runner, directory, tag, ci_receipt, record):
+    """Compare signed code with CI originals retained by the drafting run."""
+    team = pinned_apple_team_id()
+    require(all(row['team_id'] == team for row in record['darwin'].values()),
+            'Darwin signing team differs from local pin')
+    catalog = runner.api(f'actions/runs/{ci_receipt["run_id"]}/artifacts?per_page=100')
+    require(isinstance(catalog, dict) and type(catalog.get('total_count')) is int
+            and isinstance(catalog.get('artifacts'), list)
+            and catalog['total_count'] == len(catalog['artifacts']) <= 100,
+            'CI Darwin artifact inventory refused')
+    matches = [item for item in catalog['artifacts']
+               if isinstance(item, dict) and item.get('name') == CI_DARWIN_ARTIFACT]
+    require(len(matches) == 1 and matches[0].get('expired') is False
+            and type(matches[0].get('size_in_bytes')) is int
+            and 0 < matches[0]['size_in_bytes'] <= 2 * MAX_ARCHIVE + (1 << 20),
+            'CI Darwin artifact is missing or oversized')
+    originals = directory / 'ci-darwin-originals'
+    originals.mkdir(mode=0o700)
+    runner.run(['gh', 'run', 'download', str(ci_receipt['run_id']),
+                '--name', CI_DARWIN_ARTIFACT, '--dir', str(originals),
+                '--repo', REPO], timeout=300)
+    names = {f'citadel_{tag}_darwin_{arch}.tar.gz' for arch in ('amd64', 'arm64')}
+    require({path.name for path in originals.iterdir()} == names,
+            'CI Darwin artifact has unexpected files')
+    for arch in ('amd64', 'arm64'):
+        name = f'citadel_{tag}_darwin_{arch}.tar.gz'
+        original = originals / name
+        info = original.lstat()
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_ARCHIVE
+                and digest(original) == record['original_digests'][name],
+                'CI Darwin artifact differs from the drafting run')
+        old_file = directory / f'ci-darwin-{arch}'
+        new_file = directory / f'signed-darwin-{arch}'
+        old_size = _one_darwin_binary(original, old_file)
+        new_size = _one_darwin_binary(directory / name, new_file)
+        try:
+            with old_file.open('rb') as old, new_file.open('rb') as new:
+                binding.verify(old, old_size, new, new_size, arch, team, notary)
+        except binding.Refused:
+            raise Refused('Darwin code does not match CI and the pinned team') from None
+        finally:
+            old_file.unlink(missing_ok=True)
+            new_file.unlink(missing_ok=True)
+
+
 def manifest_digests(path, tag):
     """Parse the CI manifest into {asset: sha256}. It is bound to the CI log receipt."""
     rows = {}
@@ -784,7 +1184,7 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
                 'invalid Windows stage asset entry')
         require(digest(directory / name) == entry['new_sha256'], 'Windows stage asset digest mismatch')
         zipped = name.endswith('.zip')
-        members = list(windows.ZIP_MEMBERS) if zipped else [name]
+        members = list(windows.ZIP_MEMBERS) if zipped else [name, 'citadel.exe', 'Uninstall.exe']
         require(set(entry['files']) == set(members), 'invalid Windows stage file set')
         for member in members:
             row = entry['files'][member]
@@ -797,9 +1197,8 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
                     and re.fullmatch(r'[\x20-\x7e]{1,512}', row['signer_subject'])
                     and re.search(r'(?:^|,)\s*CN\s*=\s*AceTeam\s*(?:,|$)', row['signer_subject']),
                     'Windows stage assessment was not accepted')
-            if not zipped:
-                require(row['unsigned_sha256'] == entry['old_sha256']
-                        and row['signed_sha256'] == entry['new_sha256'],
+            if not zipped and member == name:
+                require(row['signed_sha256'] == entry['new_sha256'],
                         'Windows stage setup digests are inconsistent')
         if zipped:
             try:
@@ -820,6 +1219,11 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
             except zipfile.BadZipFile:
                 raise Refused('Windows stage archive is invalid') from None
         else:
+            arch = 'amd64' if '_windows_amd64_' in name else 'arm64'
+            archive_name = f'citadel_{tag}_windows_{arch}.zip'
+            require(entry['files']['citadel.exe']
+                    == record['windows'][archive_name]['files']['citadel.exe'],
+                    'Windows setup binary differs from the signed archive')
             with (directory / name).open('rb') as setup:
                 require(windows.pe_certificate_table(setup, (directory / name).stat().st_size) is not None,
                         'Windows stage setup carries no Authenticode signature')
@@ -841,7 +1245,9 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         notary.valid_profile(notary_profile)
         require(sys.platform == 'darwin', 'Apple-only stage requires macOS')
     require(os.environ.get('GITHUB_ACTIONS') != 'true', 'signing is forbidden in CI')
-    clean_main(runner)
+    branch = release_branch(tag)
+    require_release_ruleset(runner, branch)
+    head = clean_release_branch(runner, tag)
     require_version_floor(runner, tag)
     releases = [r for r in runner.pages('releases') if r['tag_name'] == tag]
     require(len(releases) == 1, 'expected one release for the tag')
@@ -865,12 +1271,22 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             'draft target differs from the CI commit',
         )
         require_tag_absent(runner, tag)
-    runner.git('merge-base', '--is-ancestor', source, 'HEAD')
-    ci_identity(
-        runner.api(f'actions/runs/{receipt["run_id"]}'),
-        source,
-        WORKFLOW,
-        'workflow_run',
+    # Equality, not descent: a commit landed on the branch after the draft
+    # would otherwise become the code that handles a draft it did not build.
+    require(head == source, f'{branch} moved after the draft; cut a new release')
+    require_bump_only_version(runner, source)
+    if windows_stage is not None:
+        # The setup is rebuilt locally, so both packaging inputs must be the
+        # exact files that produced the CI draft at the receipt commit.
+        try:
+            runner.git('diff', '--quiet', source, 'HEAD', '--',
+                       'windows/installer.nsi', 'scripts/export-nsis-uninstaller.py')
+        except Refused:
+            raise Refused('Windows packaging files differ from the CI source; create a new draft') from None
+    # The draft run is attributed to main; the release source is bound by the
+    # receipt (matched to this run's log below) and the CI run check after it.
+    draft_run_identity(
+        runner, runner.api(f'actions/runs/{receipt["run_id"]}'), completed=True
     )
     logs = runner.run(
         ['gh', 'run', 'view', str(receipt['run_id']), '--repo', REPO, '--log'],
@@ -884,11 +1300,12 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         source,
         '.github/workflows/ci.yml',
         'push',
+        branch,
     )
     # The original draft workflow has now completed, so every check must pass.
     green_checks(runner.pages(f'commits/{source}/check-runs?filter=all', 'check_runs'))
     pr = runner.api(f'pulls/{receipt["pr"]}')
-    require(bumped_pr([pr], source) == receipt['pr'], 'bump PR provenance changed')
+    require(bumped_pr([pr], source, branch) == receipt['pr'], 'bump PR provenance changed')
     if not release['draft']:
         # Published retry (tap only): the tag must already be at the commit.
         require_tag_at(runner, tag, source)
@@ -907,11 +1324,20 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         else:
             if APPLE_RECEIPT in initial:
                 expected = os.environ.get('CITADEL_APPLE_STAGE_A_SHA256', '')
-                require(re.fullmatch('[0-9a-f]{64}', expected) is not None
-                        and digest(directory / APPLE_RECEIPT) == expected,
-                        'stage A receipt requires the digest from the Apple-stage operator')
-                apple_receipt_from(directory, tag, source, release['id'], receipt,
-                                   receipt_claims(directory, 'windows'))
+                actual = digest(directory / APPLE_RECEIPT)
+                require(not expected or (re.fullmatch('[0-9a-f]{64}', expected) is not None
+                                        and actual == expected),
+                        'explicit stage A receipt digest disagrees with attestation')
+                runner.run(
+                    ['go', 'run', './scripts/releasesign', 'verify-attest',
+                     '--tag', tag, '--release-id', str(release['id']),
+                     '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
+                     '--sig', str(directory / APPLE_ATTESTATION)],
+                    timeout=120,
+                )
+                apple_record = apple_receipt_from(
+                    directory, tag, source, release['id'], receipt,
+                    receipt_claims(directory, 'windows'))
             else:
                 require(not release['draft'] and 'checksums.txt.sig' in initial,
                         'stage A receipt is missing; run the Apple-only stage first')
@@ -925,6 +1351,8 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             else:
                 require(not release['draft'] and 'checksums.txt.sig' in initial,
                         'Windows stage receipt is missing; run the Windows stage first')
+            if release['draft'] and APPLE_RECEIPT in initial:
+                verify_ci_darwin_binding(runner, directory, tag, receipt, apple_record)
         if notarized_digest is not None:
             require(
                 not stage and 'checksums.txt.sig' in initial,
@@ -986,6 +1414,13 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             (directory / APPLE_RECEIPT).write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
             apple_receipt_from(directory, tag, source, release['id'], receipt,
                                receipt_claims(directory, 'windows'))
+            runner.run(
+                ['go', 'run', './scripts/releasesign', 'attest',
+                 '--tag', tag, '--release-id', str(release['id']),
+                 '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
+                 '--out', str(directory / APPLE_ATTESTATION)],
+                timeout=120,
+            )
             replace_notarized_assets(runner, release, initial, directory, tag)
             print('Apple-only stage complete. Draft retained for manifest signing on the release machine.')
             print('STAGE_A_SHA256=' + digest(directory / APPLE_RECEIPT))
@@ -1041,10 +1476,10 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             'draft changed during signing',
         )
         if staged and 'checksums.txt.sig' not in initial:
+            # Computed before any remote write. This is the last body write before
+            # publication: the publish run only re-reads and compares this body.
+            notarized_body = signed_release_body(release['body'], digest(checksums))
             snapshot = replace_notarized_assets(runner, release, initial, directory, tag, manifest=True)
-            notarized_body = (
-                release['body'].rstrip() + '\n' + NOTARIZED_MARKER + digest(checksums) + '\n'
-            )
             runner.run(
                 ['gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{release["id"]}',
                  '-f', 'body=' + notarized_body]
@@ -1106,6 +1541,125 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
     print('Signed release published; Homebrew tap updated')
 
 
+def keychain_unlocked(path):
+    """Read the file keychain's current unlock bit; do not prompt or unlock."""
+    security = ctypes.CDLL('/System/Library/Frameworks/Security.framework/Security')
+    core = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    security.SecKeychainOpen.argtypes = (ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p))
+    security.SecKeychainOpen.restype = ctypes.c_int32
+    security.SecKeychainGetStatus.argtypes = (ctypes.c_void_p,
+                                              ctypes.POINTER(ctypes.c_uint32))
+    security.SecKeychainGetStatus.restype = ctypes.c_int32
+    core.CFRelease.argtypes = (ctypes.c_void_p,)
+    core.CFRelease.restype = None
+    reference = ctypes.c_void_p()
+    if security.SecKeychainOpen(os.fsencode(path), ctypes.byref(reference)) != 0:
+        return False
+    try:
+        status = ctypes.c_uint32()
+        return (security.SecKeychainGetStatus(reference, ctypes.byref(status)) == 0
+                and bool(status.value & 1))  # kSecUnlockStateStatus
+    finally:
+        core.CFRelease(reference)
+
+
+@contextlib.contextmanager
+def stage_a_lock(path=None):
+    """Exclude concurrent manual and agent Apple stages for this user."""
+    import fcntl
+    path = pathlib.Path(path or stage_a_lock_path())
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError:
+        raise Refused('Apple stage A lock is unavailable') from None
+    try:
+        info = os.fstat(descriptor)
+        require(info.st_uid == os.getuid() and stat.S_ISREG(info.st_mode)
+                and not info.st_mode & 0o077, 'Apple stage A lock is unavailable')
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused('Apple stage A is already running') from None
+        except OSError:
+            raise Refused('Apple stage A lock is unavailable') from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def stage_a_lock_path():
+    return pathlib.Path('/tmp') / f'citadel-stage-a-{os.getuid()}.lock'
+
+
+def apple_preflight(runner, *, notary_profile='citadel-notary'):
+    """Check local stage A prerequisites without reading or changing a draft."""
+    require(sys.platform == 'darwin', 'Apple preflight requires macOS')
+    require(os.environ.get('GITHUB_ACTIONS') != 'true',
+            'Apple preflight is forbidden in CI')
+    notary.valid_profile(notary_profile)
+
+    def checked(action, reason):
+        try:
+            return action()
+        except (Refused, notary.Refused, OSError, ValueError, TypeError, AttributeError):
+            raise Refused(reason) from None
+
+    keychain = checked(lambda: notary.selected_keychain(runner),
+                       'selected keychain is unavailable or has the wrong owner')
+    require(checked(lambda: keychain_unlocked(keychain),
+                    'selected keychain is locked or unavailable'),
+            'selected keychain is locked or unavailable')
+    _, identity = checked(lambda: notary.login_identity(runner, keychain),
+                          'expected one Developer ID Application identity in selected keychain')
+
+    with tempfile.TemporaryDirectory(prefix='citadel-apple-preflight-') as temporary:
+        binary = pathlib.Path(temporary) / 'probe'
+        checked(lambda: shutil.copyfile(PREFLIGHT_BINARY, binary),
+                'system signing probe is unavailable')
+        binary.chmod(0o700)
+        checked(lambda: runner.run(
+            ['codesign', '--force', '--sign', identity, '--keychain', keychain,
+             '--options', 'runtime', '--timestamp=none', str(binary)], timeout=60),
+            'Developer ID signing probe failed')
+        checked(lambda: runner.run(
+            ['codesign', '--verify', '--strict', '--verbose=2', str(binary)], timeout=30),
+            'Developer ID signing verification failed')
+
+    history = ['xcrun', 'notarytool', 'history', '--keychain-profile', notary_profile,
+               *notary.notary_keychain_args(keychain)]
+    # Show the command to rerun without the absolute keychain path, which
+    # carries the operator's home directory.
+    hint = ' '.join('~/Library/Keychains/' + pathlib.Path(part).name
+                    if part == keychain else part for part in history)
+    checked(lambda: runner.run(history, timeout=60),
+            f'notary profile query failed; run `{hint}` to see the cause')
+    releases = checked(lambda: runner.api('releases?per_page=1'),
+                       'GitHub release read failed')
+    require(isinstance(releases, list), 'GitHub release read failed')
+
+    def go_requirement():
+        directives = (runner.root / 'go.mod').read_text()
+        required = []
+        for name in ('go', 'toolchain'):
+            match = re.search(rf'^{name}\s+(?:go)?(\d+)\.(\d+)(?:\.(\d+))?\s*$',
+                              directives, re.MULTILINE)
+            if name == 'go':
+                require(match is not None, 'Go toolchain does not satisfy go.mod')
+            if match:
+                required.append(tuple(int(part or 0) for part in match.groups()))
+        output = runner.run(['go', 'version'],
+                            env={**os.environ, 'GOTOOLCHAIN': 'local'}, timeout=15)
+        installed = re.fullmatch(r'go version go(\d+)\.(\d+)(?:\.(\d+))?\s+\S+\s*',
+                                 output)
+        require(installed is not None, 'Go toolchain does not satisfy go.mod')
+        actual = tuple(int(part or 0) for part in installed.groups())
+        require(actual >= max(required), 'Go toolchain does not satisfy go.mod')
+
+    checked(go_requirement, 'Go toolchain does not satisfy go.mod')
+    print('Apple stage A preflight passed; no draft was changed.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -1118,6 +1672,8 @@ def main():
     apple = commands.add_parser('apple')
     apple.add_argument('tag')
     apple.add_argument('--notary-profile', default='citadel-notary')
+    preflight = commands.add_parser('preflight')
+    preflight.add_argument('--notary-profile', default='citadel-notary')
     windows_stage = commands.add_parser('windows')
     windows_stage.add_argument('tag')
     windows_stage.add_argument('--endpoint', required=True)
@@ -1125,11 +1681,22 @@ def main():
     windows_stage.add_argument('--profile', required=True)
     publication = commands.add_parser('publish')
     publication.add_argument('tag')
+    cutting = commands.add_parser('cut')
+    cutting.add_argument('version')
     args = parser.parse_args()
     runner = Runner(pathlib.Path(__file__).resolve().parent.parent)
     try:
         if args.command == 'ci':
             ci_draft(runner, args.commit, args.ci_run, args.run)
+        elif args.command == 'cut':
+            cut(runner, args.version)
+        elif args.command == 'preflight':
+            apple_preflight(runner, notary_profile=args.notary_profile)
+        elif args.command == 'apple':
+            require(sys.platform == 'darwin', 'Apple-only stage requires macOS')
+            with stage_a_lock():
+                sign_draft(runner, args.tag, notarize=True,
+                           notary_profile=args.notary_profile)
         elif args.command == 'windows':
             archive_names(args.tag)
             require(os.environ.get('GITHUB_ACTIONS') != 'true', 'signing is forbidden in CI')

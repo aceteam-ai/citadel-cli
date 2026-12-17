@@ -66,6 +66,20 @@ func TestResolveGGUFModelIncompleteSet(t *testing.T) {
 	}
 }
 
+// TestResolveGGUFModelIncompleteDottedShardedSet: a model name containing a dot
+// (Qwen2.5-7B) must still be recognised as an incomplete sharded set, at the
+// store root and in a subdirectory, however the quantization is named.
+func TestResolveGGUFModelIncompleteDottedShardedSet(t *testing.T) {
+	dir := t.TempDir()
+	first := "Qwen2.5-7B-Q4_K_M-00001-of-00002.gguf"
+	touchGGUF(t, dir, first, "Repo/"+first)
+	for _, ref := range []string{"Q4_K_M", "Qwen2.5-7B:Q4_K_M", "Repo:Q4_K_M"} {
+		if _, err := ResolveGGUFModel(dir, ref, nil); !errors.Is(err, ErrGGUFIncomplete) {
+			t.Errorf("ref %q: err = %v, want ErrGGUFIncomplete", ref, err)
+		}
+	}
+}
+
 func TestResolveGGUFModelTwoQuantsAmbiguousUnlessNamed(t *testing.T) {
 	dir := t.TempDir()
 	touchGGUF(t, dir, "Repo/Repo-Q4_K_M.gguf", "Repo/Repo-Q8_0.gguf")
@@ -76,6 +90,12 @@ func TestResolveGGUFModelTwoQuantsAmbiguousUnlessNamed(t *testing.T) {
 	for _, c := range []string{"Repo/Repo-Q4_K_M.gguf", "Repo/Repo-Q8_0.gguf"} {
 		if !strings.Contains(err.Error(), c) {
 			t.Errorf("candidates missing %s: %v", c, err)
+		}
+	}
+	// The deploy path gets an actionable hint: name the quant or filter the pull.
+	for _, hint := range []string{"<repo>:<QUANT>", "allow_patterns"} {
+		if !strings.Contains(err.Error(), hint) {
+			t.Errorf("ambiguity error missing deploy hint %q: %v", hint, err)
 		}
 	}
 	for ref, want := range map[string]string{
@@ -223,6 +243,77 @@ func TestResolveGGUFModelScanBoundCountsDirectories(t *testing.T) {
 	// An exact path still resolves past the bound.
 	if got, err := ResolveGGUFModel(dir, "m-Q4_K_M.gguf", nil); err != nil || got != "m-Q4_K_M.gguf" {
 		t.Errorf("exact path past the bound = %q, %v", got, err)
+	}
+}
+
+// TestResolveGGUFModelRepoLookupNarrowsTheScan (#2238): a repo-id reference
+// must not walk the whole store before narrowing to the repo's files -- a
+// large shared hub cache around the repo must not hit the scan bound.
+func TestResolveGGUFModelRepoLookupNarrowsTheScan(t *testing.T) {
+	dir := t.TempDir()
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	rel := "models--org--repo/snapshots/" + commit + "/m-Q4_K_M.gguf"
+	snapDir := filepath.Join(dir, filepath.FromSlash(filepath.Dir(rel)))
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "m-Q4_K_M.gguf"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A shared hub cache far past the scan bound around the repo.
+	for i := 0; i <= ggufScanMaxEntries; i++ {
+		if err := os.Mkdir(filepath.Join(dir, "hub-"+strconv.Itoa(i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := ResolveGGUFModel(dir, "org/repo", func(string) []string { return []string{rel} })
+	if err != nil || got != rel {
+		t.Fatalf("repo lookup past the scan bound = %q, %v", got, err)
+	}
+}
+
+// TestResolveGGUFModelRepoLookupNestedDirsScanOnce (#2238): narrowing to the
+// repo's directories must not scan a directory twice when one is nested
+// inside another (duplicate units would corrupt the ambiguity count).
+func TestResolveGGUFModelRepoLookupNestedDirsScanOnce(t *testing.T) {
+	dir := t.TempDir()
+	touchGGUF(t, dir, "a/m-Q4_K_M.gguf")
+	if err := os.MkdirAll(filepath.Join(dir, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a", "b", "m-Q8_0.gguf"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"a/m-Q4_K_M.gguf", "a/b/m-Q8_0.gguf"}
+	_, err := ResolveGGUFModel(dir, "org/repo", func(string) []string { return files })
+	if !errors.Is(err, ErrGGUFAmbiguous) {
+		t.Fatalf("err = %v, want ambiguity over exactly the two repo files", err)
+	}
+	if !strings.Contains(err.Error(), "matches 2 models") || !strings.Contains(err.Error(), "a/b/m-Q8_0.gguf") {
+		t.Errorf("err = %v, want both files listed exactly once", err)
+	}
+}
+
+// TestResolveGGUFModelRepoLookupRootFileAndNestedGGUF (#2238): a repo whose
+// files mix a root-level non-GGUF file with one nested GGUF must resolve the
+// nested file; narrowing to ["."] alone would miss it, so the walk covers the
+// whole store once.
+func TestResolveGGUFModelRepoLookupRootFileAndNestedGGUF(t *testing.T) {
+	dir := t.TempDir()
+	rel := "sub/m-Q4_K_M.gguf"
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("readme"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"README.md", rel}
+	got, err := ResolveGGUFModel(dir, "org/repo", func(string) []string { return files })
+	if err != nil || got != rel {
+		t.Fatalf("root-file plus nested GGUF = %q, %v; want %q without ambiguity", got, err, rel)
 	}
 }
 

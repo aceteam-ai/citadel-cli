@@ -1,8 +1,13 @@
 package cmd
 
 import (
+	"bytes"
+	"io"
 	"path/filepath"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
+	"github.com/spf13/cobra"
 )
 
 func TestLocalModelsInstallCommandIsRegistered(t *testing.T) {
@@ -22,6 +27,50 @@ func TestLocalModelsRunCommandIsRegistered(t *testing.T) {
 	}
 }
 
+func TestLocalModelsCacheAddCommandIsRegistered(t *testing.T) {
+	command, _, err := rootCmd.Find([]string{"local", "models", "cache", "add", "cache-path"})
+	if err != nil || command != localModelsCacheAddCmd {
+		t.Fatalf("local models cache add resolved to %v, %v", command, err)
+	}
+	oldStateDir := localStateDir
+	stateDir := filepath.Join(t.TempDir(), "local")
+	localStateDir = func() string { return stateDir }
+	t.Cleanup(func() { localStateDir = oldStateDir; command.SetOut(nil) })
+	command.SetOut(io.Discard)
+	source := t.TempDir()
+	if err := command.RunE(command, []string{source}); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := localmodels.LoadCacheSources(localModelsCacheSettingsPath())
+	if err != nil || len(paths) != 1 || paths[0] != source {
+		t.Fatalf("registered add command stored %v, %v", paths, err)
+	}
+}
+
+func TestLocalModelsListCommandIsRegistered(t *testing.T) {
+	command, _, err := rootCmd.Find([]string{"local", "models", "list"})
+	if err != nil || command != localModelsCatalogCmd {
+		t.Fatalf("local models list resolved to %v, %v", command, err)
+	}
+}
+
+func TestLocalModelsListCommandPrintsCuratedCatalogOffline(t *testing.T) {
+	var out bytes.Buffer
+	command := &cobra.Command{}
+	command.SetOut(&out)
+	command.SetArgs(nil)
+	if err := localModelsCatalogCmd.RunE(command, nil); err != nil {
+		t.Fatalf("local models list failed: %v", err)
+	}
+	text := out.String()
+	if !bytes.Contains([]byte(text), []byte("Qwen/")) {
+		t.Fatalf("catalog output missing curated repos: %q", text)
+	}
+	if !bytes.Contains([]byte(text), []byte("sha256:")) {
+		t.Fatalf("catalog output missing digests: %q", text)
+	}
+}
+
 func TestLocalModelsEngineRootRejectsRelativeConfigDirectory(t *testing.T) {
 	for _, dir := range []string{"", "relative", filepath.Join("relative", "Citadel")} {
 		if root, err := localEngineRoot(dir); err == nil {
@@ -31,5 +80,12 @@ func TestLocalModelsEngineRootRejectsRelativeConfigDirectory(t *testing.T) {
 	want := filepath.Join(t.TempDir(), "engines", "llama.cpp")
 	if got, err := localEngineRoot(filepath.Dir(filepath.Dir(want))); err != nil || got != want {
 		t.Fatalf("absolute engine root = %q, %v; want %q", got, err, want)
+	}
+}
+
+func TestLocalModelsPullCommandIsRegistered(t *testing.T) {
+	command, _, err := rootCmd.Find([]string{"local", "models", "pull", "example/model-GGUF", "Q4_K_M"})
+	if err != nil || command != localModelsPullCmd {
+		t.Fatalf("local models pull resolved to %v, %v", command, err)
 	}
 }

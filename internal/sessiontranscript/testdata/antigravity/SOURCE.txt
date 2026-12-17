@@ -1,0 +1,10 @@
+Synthetic conversation database for the Antigravity adapter.
+
+No Antigravity database was available when this fixture was written. The
+tables, columns and indexes follow the conversation shapes the opencode SQLite
+adapter already maps (conversation metadata, message rows, part rows), with an
+Antigravity-specific parent table name. The adapter's release tag is
+"antigravity/1" and the source string records Antigravity CLI 1.5.25.
+
+If a live database turns out to have a different shape, the adapter reports
+degraded rather than guessing: see antigravity_db.go's probe.

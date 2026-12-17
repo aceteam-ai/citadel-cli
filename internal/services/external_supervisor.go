@@ -30,15 +30,68 @@ import (
 // counts. A process owned by a *.scope (a login/transient session, i.e. a
 // hand-run binary) or by no unit at all is never external -- scopes are not
 // restart-supervised, so citadel can stop such a process itself.
-func classifyExternalSupervisor(targetCgroup, selfCgroup string) (unit string, external bool) {
+//
+// systemOwned reports whether the unit is a HOST system-manager unit, i.e. the
+// cgroup path has exactly the shape /system.slice/<unit> (optionally with
+// delegated non-unit sub-cgroups beneath the unit). Anything else is refused:
+// a per-user manager unit (user.slice/.../user@<uid>.service/...), or a unit of
+// a NESTED systemd (an LXC/incus guest under /lxc.payload.<c>/system.slice/, an
+// nspawn machine under /machine.slice/systemd-nspawn@<c>.service/payload/, a
+// systemd-in-docker container under /system.slice/docker-<id>.scope/...) whose
+// unit name merely collides with a host unit. Reservation attribution only
+// accepts system-owned units (see externalServiceProcesses); the stop-guidance
+// path keeps naming such a unit.
+func classifyExternalSupervisor(targetCgroup, selfCgroup string) (unit string, external bool, systemOwned bool) {
+	path := systemdCgroupPath(targetCgroup)
 	targetUnit := systemdUnitFromCgroup(targetCgroup)
 	if targetUnit == "" {
-		return "", false
+		return "", false, false
 	}
 	if targetUnit == systemdUnitFromCgroup(selfCgroup) {
-		return "", false
+		return "", false, false
 	}
-	return targetUnit, true
+	return targetUnit, true, systemManagerOwned(path, targetUnit)
+}
+
+// systemManagerOwned reports whether the owning unit is a unit of the HOST
+// system manager. It is an allowlist of one shape: the path must be exactly
+// /system.slice/<unit>, optionally followed by delegated sub-cgroups that are
+// not themselves systemd units or slices. Any other segment above the unit
+// (user.slice, user@<uid>.service, machine.slice, lxc.payload.<c>, a .scope or
+// .service of a container) means the unit belongs to a per-user or nested
+// systemd manager. citadel cannot manage such a unit with plain
+// `systemctl stop <unit>`, and its unit name may collide with a host unit, so
+// VRAM must never be attributed to it. Because the accepted shape pins the full
+// path, the unit name alone then identifies a single host cgroup.
+//
+// Template instances (/system.slice/system-<t>.slice/<t>@<i>.service) are
+// deliberately not accepted; failing closed only costs attribution.
+func systemManagerOwned(path, unit string) bool {
+	if path == "" || unit == "" {
+		return false
+	}
+	if !strings.HasPrefix(path, "/") {
+		return false
+	}
+	segments := strings.Split(strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/"), "/")
+	if len(segments) < 2 || segments[0] != "system.slice" || segments[1] != unit {
+		return false
+	}
+	for _, seg := range segments[2:] {
+		if seg == "" || isSystemdUnitSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// isSystemdUnitSegment reports whether a cgroup path segment names a systemd
+// unit or slice. Below an accepted /system.slice/<unit>, such a segment means a
+// nested manager runs inside the unit's delegated subtree.
+func isSystemdUnitSegment(seg string) bool {
+	return strings.HasSuffix(seg, ".service") ||
+		strings.HasSuffix(seg, ".scope") ||
+		strings.HasSuffix(seg, ".slice")
 }
 
 // systemdUnitFromCgroup returns the owning systemd *.service unit for a process
@@ -110,6 +163,12 @@ func leafOwningUnit(path string) (unit string, isService bool) {
 // deliberately does NOT attempt `sudo systemctl stop` unattended: it did not
 // install the unit, has no sudo, and stopping it could disrupt dependents.
 func ExternallyManagedGuidance(serviceName, unit string) string {
+	if strings.TrimSpace(unit) == "" {
+		return fmt.Sprintf(
+			"%s is managed outside citadel by host systemd units; citadel will not stop it.\n"+
+				"  More than one unit owns matching processes, so name the serving unit explicitly with sudo systemctl stop <unit>.",
+			serviceName)
+	}
 	ctl := strings.TrimSuffix(unit, ".service")
 	return fmt.Sprintf(
 		"%s is managed outside citadel by host systemd unit %s; citadel will not stop it.\n"+

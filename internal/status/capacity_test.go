@@ -18,7 +18,8 @@ import (
 func TestCapacityHeartbeatWireFields(t *testing.T) {
 	// Exercise the actual heartbeat model, not a parallel projection. Known
 	// zeros must survive while a missing source stays absent.
-	const input = `{"load1":0,"load5":2.5,"load15":1.25,"ncpu":8,"psi_cpu_some_avg60":0,"psi_io_some_avg60":3.5,"psi_io_full_avg60":1.5,"psi_mem_some_avg60":4.5}`
+	// These are the placement wire names the backend reads.
+	const input = `{"load1":0,"load_1":0,"load5":2.5,"load15":1.25,"ncpu":8,"psi_cpu_some_avg60":0,"psi_cpu_some_avg10":0.5,"psi_io_some_avg60":3.5,"psi_io_full_avg60":1.5,"psi_mem_some_avg60":4.5,"psi_mem_some_avg10":2,"psi_mem_full_avg10":1,"cpu_percent_interval":0}`
 	var metrics SystemMetrics
 	if err := json.Unmarshal([]byte(input), &metrics); err != nil {
 		t.Fatal(err)
@@ -106,6 +107,13 @@ func TestCapacityPressureParser(t *testing.T) {
 			}
 		})
 	}
+	some, full := parsePressureInterval([]byte("some avg10=7.25 avg60=3.5 avg300=88 total=123\nfull avg10=4 avg60=1.5\n"), "avg10")
+	if !reflect.DeepEqual(some, floatPtr(7.25)) || !reflect.DeepEqual(full, floatPtr(4)) {
+		t.Fatal("avg10 read the wrong interval")
+	}
+	if some, _ := parsePressureInterval([]byte("some avg10=101 avg60=3"), "avg10"); some != nil {
+		t.Fatal("out-of-range avg10 accepted")
+	}
 }
 
 func floatPtr(v float64) *float64 { return &v }
@@ -130,7 +138,7 @@ func TestCapacityProcCollection(t *testing.T) {
 	if m.NCPU == nil || *m.NCPU != 8 || m.Load1 == nil || *m.Load1 != 35 || m.Load5 == nil || *m.Load5 != 12.5 || m.Load15 == nil || *m.Load15 != 8 {
 		t.Fatal("load or logical CPU count changed")
 	}
-	if m.PSICPUSomeAvg60 == nil || *m.PSICPUSomeAvg60 != 1 || m.PSIIOSomeAvg60 == nil || *m.PSIIOSomeAvg60 != 2 || m.PSIIOFullAvg60 == nil || *m.PSIIOFullAvg60 != 3 || m.PSIMemorySomeAvg60 == nil || *m.PSIMemorySomeAvg60 != 4 {
+	if m.PSICPUSomeAvg60 == nil || *m.PSICPUSomeAvg60 != 1 || m.PSICPUSomeAvg10 == nil || *m.PSICPUSomeAvg10 != 90 || m.PSIIOSomeAvg60 == nil || *m.PSIIOSomeAvg60 != 2 || m.PSIIOFullAvg60 == nil || *m.PSIIOFullAvg60 != 3 || m.PSIMemorySomeAvg60 == nil || *m.PSIMemorySomeAvg60 != 4 {
 		t.Fatal("resource pressure mapped to wrong wire field")
 	}
 	if !reflect.DeepEqual(paths, []string{"/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/io", "/proc/pressure/memory"}) {
@@ -143,7 +151,7 @@ func TestCapacityProcCollection(t *testing.T) {
 	fixtures["/proc/pressure/cpu"] = "some avg60=NaN"
 	fixtures["/proc/pressure/io"] = "some avg60=2\nfull avg60=-1"
 	m = collectCapacityMetrics(probes)
-	if m.Load1 != nil || m.PSICPUSomeAvg60 != nil || m.PSIIOFullAvg60 != nil || m.PSIIOSomeAvg60 == nil || m.PSIMemorySomeAvg60 == nil || m.NCPU == nil {
+	if m.Load1 != nil || m.PSICPUSomeAvg60 != nil || m.PSICPUSomeAvg10 != nil || m.PSIIOFullAvg60 != nil || m.PSIIOSomeAvg60 == nil || m.PSIMemorySomeAvg60 == nil || m.NCPU == nil {
 		t.Fatal("bad optional source poisoned other observations or fabricated zero")
 	}
 }
@@ -151,7 +159,7 @@ func TestCapacityProcCollection(t *testing.T) {
 func TestCapacityMissingSources(t *testing.T) {
 	probes := procCapacityProbes(func(string) ([]byte, error) { return nil, os.ErrNotExist }, func() int { return 8 })
 	m := collectCapacityMetrics(probes)
-	if m.Load1 != nil || m.Load5 != nil || m.Load15 != nil || m.PSICPUSomeAvg60 != nil || m.PSIIOSomeAvg60 != nil || m.PSIIOFullAvg60 != nil || m.PSIMemorySomeAvg60 != nil || m.NCPU == nil {
+	if m.Load1 != nil || m.Load5 != nil || m.Load15 != nil || m.PSICPUSomeAvg60 != nil || m.PSICPUSomeAvg10 != nil || m.PSIIOSomeAvg60 != nil || m.PSIIOFullAvg60 != nil || m.PSIMemorySomeAvg60 != nil || m.NCPU == nil {
 		t.Fatal("missing procfs/PSI fabricated a healthy value")
 	}
 	for _, n := range []int{0, -1} {

@@ -98,7 +98,7 @@ func launchManagedHolder(ctx context.Context, executable, nodeDir, name, incarna
 	// No inherited device token, auth environment, terminal, pipe or worker
 	// context. The holder loads its declared harness environment privately.
 	cmd := exec.Command(plan.Binary, plan.Args...)
-	cmd.Env = []string{"HOME=" + owner.HomeDir, "USER=" + owner.Username, "LOGNAME=" + owner.Username, "PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "XDG_RUNTIME_DIR=/run/user/" + uid, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + uid + "/bus"}
+	cmd.Env = []string{"HOME=" + owner.HomeDir, "USER=" + owner.Username, "LOGNAME=" + owner.Username, "PATH=" + holderBasePATH, "LANG=C.UTF-8", "XDG_RUNTIME_DIR=/run/user/" + uid, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + uid + "/bus"}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = null, null, null
 	cmd.Dir = nodeDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

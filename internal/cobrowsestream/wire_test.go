@@ -93,7 +93,7 @@ func TestFrameHolderCoalesces(t *testing.T) {
 	// Many sets while nobody is taking: only the latest survives, signal is
 	// one-deep -> memory bounded to one frame no matter how far behind a viewer is.
 	for i := 0; i < 100; i++ {
-		h.set([]byte{byte(i)})
+		h.set(1, []byte{byte(i)})
 	}
 	// Exactly one signal is pending (buffered channel of size 1).
 	select {
@@ -114,5 +114,37 @@ func TestFrameHolderCoalesces(t *testing.T) {
 	case <-h.signal:
 		t.Fatal("unexpected extra signal")
 	default:
+	}
+}
+
+func TestFrameHolderRejectsOldCallbackAfterTargetSwitch(t *testing.T) {
+	h := newFrameHolder()
+	oldEpoch, _ := h.current()
+	callbackReady := make(chan struct{})
+	resumeCallback := make(chan struct{})
+	callbackDone := make(chan struct{})
+	go func() {
+		// The old CDP callback has its page epoch but has not published yet.
+		close(callbackReady)
+		<-resumeCallback
+		h.set(oldEpoch, []byte("old page"))
+		close(callbackDone)
+	}()
+	<-callbackReady
+	newEpoch := h.advance()
+	close(resumeCallback)
+	<-callbackDone
+	// The stream writer takes only from this holder. No old page bytes can
+	// become a binary viewer frame after the target was invalidated.
+	if frame := h.take(); frame != nil {
+		t.Fatalf("old target frame survived switch: %q", frame)
+	}
+	h.setFallback(oldEpoch, []byte("old fallback"))
+	if frame := h.take(); frame != nil {
+		t.Fatalf("old fallback survived switch: %q", frame)
+	}
+	h.set(newEpoch, []byte("new page"))
+	if frame := h.take(); string(frame) != "new page" {
+		t.Fatalf("new target frame = %q", frame)
 	}
 }

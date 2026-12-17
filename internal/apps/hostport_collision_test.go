@@ -119,6 +119,7 @@ func publishedHostPorts(composeYAML string) ([]int, error) {
 		services.EnvUnlimitedOCRHostPort:   services.UnlimitedOCRHostPort,
 		services.EnvOmniVoiceHostPort:      services.OmniVoiceHostPort,
 		services.EnvGraniteDoclingHostPort: services.GraniteDoclingHostPort,
+		services.EnvSanottsHostPort:        services.SanottsHostPort,
 	}
 
 	var out []int
