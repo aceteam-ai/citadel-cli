@@ -231,6 +231,9 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	if err := reconcileHostComposeForStart(serviceName, composeFilePath, platform.NvidiaGPUCountForCompose); err != nil {
 		return err
 	}
+	if err := ensureAuxFilesForStart(serviceName, composeFilePath); err != nil {
+		return err
+	}
 
 	// Warn (never refuse) when an embedded engine will be published on all
 	// interfaces (aceteam-ai/citadel-cli#1023) -- either an opt-in `bind: all` or
