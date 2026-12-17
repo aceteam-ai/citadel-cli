@@ -28,6 +28,57 @@ import (
 	"time"
 )
 
+// A local PDF fixture proves a click reaches Chrome's per-session download
+// policy. The real-browser CI job runs this with no account or external host.
+func TestCobrowseRealBrowserSessionPDFDownload(t *testing.T) {
+	e := newRealEnv(t)
+	const pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/letter.pdf" {
+			w.Header().Set("Content-Type", "application/pdf")
+			w.Header().Set("Content-Disposition", `attachment; filename="correction.pdf"`)
+			fmt.Fprint(w, pdf)
+			return
+		}
+		fmt.Fprint(w, `<a id="letter" href="/letter.pdf">Download correction</a>`)
+	}))
+	defer srv.Close()
+	m := e.manager()
+	st := startReal(t, m, srv.URL)
+	if _, err := m.Click(st.ID, "#letter", nil, nil); err != nil {
+		t.Fatalf("click PDF link: %v", err)
+	}
+	dir := filepath.Join(st.Profile, "downloads")
+	var downloaded string
+	if !waitUntilReal(10*time.Second, func() bool {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), "-correction.pdf") {
+			return false
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+		if err != nil || string(data) != pdf {
+			return false
+		}
+		downloaded = entries[0].Name()
+		return true
+	}) {
+		entries, _ := os.ReadDir(dir)
+		t.Fatalf("PDF did not appear as a named session download: %v", entries)
+	}
+	if downloaded == "" {
+		t.Fatal("download filename missing")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "partial.crdownload"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(st.ID); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if _, err := os.Stat(st.Profile); !os.IsNotExist(err) {
+		t.Fatalf("stopped throwaway session retained downloads: %v", err)
+	}
+}
+
 // The synthetic red OTP is visible before capture protection and absent from
 // the published screenshot. The test runs only in the isolated browser CI job.
 func TestCobrowseRealBrowserMasksOneTimeCodeScreenshot(t *testing.T) {

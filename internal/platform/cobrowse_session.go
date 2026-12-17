@@ -33,6 +33,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -46,8 +47,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
+	"github.com/gorilla/websocket"
 )
 
 // cobrowseSessionsDirName is the parent directory (under os.TempDir()) that holds
@@ -1298,7 +1301,9 @@ func defaultLaunchCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*
 		return nil, err
 	}
 	if err := configureSessionDownloads(proc, profileDir); err != nil {
-		_ = proc.stop()
+		if proc != nil && proc.stop != nil {
+			_ = proc.stop()
+		}
 		return nil, err
 	}
 	return proc, nil
@@ -1341,13 +1346,131 @@ func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
 	if ws != want {
 		return fmt.Errorf("configure session downloads: %w", errCDPImpostor)
 	}
-	if _, err := cdpDialAndSendContext(ctx, ws, "Browser.setDownloadBehavior", map[string]any{
-		"behavior": "allowAndName", "downloadPath": browserPath,
-	}); err != nil {
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, ws, nil)
+	if err != nil {
+		return fmt.Errorf("connect session download events: %w", err)
+	}
+	conn.SetReadLimit(64 * 1024)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.WriteJSON(map[string]any{"id": 1, "method": "Browser.setDownloadBehavior", "params": map[string]any{
+		"behavior": "allowAndName", "downloadPath": browserPath, "eventsEnabled": true,
+	}}); err != nil {
+		conn.Close()
 		return fmt.Errorf("configure session downloads: %w", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		var reply struct {
+			ID    int             `json:"id"`
+			Error json.RawMessage `json:"error"`
+		}
+		if err := conn.ReadJSON(&reply); err != nil {
+			conn.Close()
+			return fmt.Errorf("confirm session downloads: %w", err)
+		}
+		if reply.ID == 1 {
+			if len(reply.Error) != 0 {
+				conn.Close()
+				return fmt.Errorf("configure session downloads: CDP error %s", reply.Error)
+			}
+			break
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	done := make(chan struct{})
+	go watchSessionDownloads(conn, path, done)
+	innerStop := proc.stop
+	var stopOnce sync.Once
+	proc.stop = func() error {
+		var stopErr error
+		if innerStop != nil {
+			stopErr = innerStop()
+		}
+		stopOnce.Do(func() {
+			conn.Close()
+			<-done
+			removePartialDownloads(path)
+		})
+		return stopErr
 	}
 	proc.browserID = id
 	return nil
+}
+
+// watchSessionDownloads gives a completed GUID file a safe human-readable
+// suffix. The GUID prefix keeps same-named downloads distinct.
+func watchSessionDownloads(conn *websocket.Conn, dir string, done chan<- struct{}) {
+	defer close(done)
+	names := map[string]string{}
+	for {
+		var event struct {
+			Method string `json:"method"`
+			Params struct {
+				GUID              string `json:"guid"`
+				SuggestedFilename string `json:"suggestedFilename"`
+				State             string `json:"state"`
+			} `json:"params"`
+		}
+		if err := conn.ReadJSON(&event); err != nil {
+			return
+		}
+		guid := event.Params.GUID
+		if !safeDownloadGUID(guid) {
+			continue
+		}
+		switch event.Method {
+		case "Browser.downloadWillBegin":
+			names[guid] = safeDownloadName(event.Params.SuggestedFilename)
+		case "Browser.downloadProgress":
+			if event.Params.State == "completed" && names[guid] != "" {
+				_ = os.Rename(filepath.Join(dir, guid), filepath.Join(dir, guid+"-"+names[guid]))
+			}
+			if event.Params.State == "completed" || event.Params.State == "canceled" {
+				delete(names, guid)
+			}
+		}
+	}
+}
+
+var downloadGUIDPattern = regexp.MustCompile(`^[a-fA-F0-9-]{1,64}$`)
+
+func safeDownloadGUID(guid string) bool { return downloadGUIDPattern.MatchString(guid) }
+
+func safeDownloadName(raw string) string {
+	name := filepath.Base(strings.ReplaceAll(raw, `\`, "/"))
+	name = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.Trim(name, " .")
+	if name == "." || name == ".." {
+		return ""
+	}
+	if len(name) > 160 {
+		var bounded strings.Builder
+		for _, r := range name {
+			if bounded.Len()+utf8.RuneLen(r) > 160 {
+				break
+			}
+			bounded.WriteRune(r)
+		}
+		name = bounded.String()
+	}
+	return name
+}
+
+func removePartialDownloads(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".crdownload") {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }
 
 // stopBrowserProc kills the browser first, then the Xvfb (so the browser is never

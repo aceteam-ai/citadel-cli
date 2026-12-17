@@ -153,6 +153,53 @@ func TestCobrowseSession_StopRemovesProfileAndSlot(t *testing.T) {
 	}
 }
 
+type downloadSealProfile struct {
+	fakeProfile
+	sawDownload bool
+}
+
+func (p *downloadSealProfile) Persist(dir string) error {
+	data, err := os.ReadFile(filepath.Join(dir, "downloads", "letter.pdf"))
+	p.sawDownload = err == nil && string(data) == "PDF fixture"
+	return p.fakeProfile.Persist(dir)
+}
+
+func TestCobrowseSession_PersistentDownloadsSealedBeforeRemoval(t *testing.T) {
+	f := &fakeLauncher{}
+	f.install(t)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 2)
+	p := &downloadSealProfile{}
+	st, err := m.StartSessionWithProfile("", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(st.Profile, "downloads")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "letter.pdf"), []byte("PDF fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(st.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !p.sawDownload {
+		t.Fatal("completed download was absent when encrypted profile persisted")
+	}
+	if _, err := os.Stat(st.Profile); !os.IsNotExist(err) {
+		t.Fatalf("plaintext profile remained after stop: %v", err)
+	}
+}
+
+func TestSafeDownloadName(t *testing.T) {
+	if got := safeDownloadName(`..\private\letter.pdf`); got != "letter.pdf" {
+		t.Fatalf("unsafe name: %q", got)
+	}
+	if safeDownloadGUID("../outside") {
+		t.Fatal("accepted path as download GUID")
+	}
+}
+
 // TestCobrowseSession_StopAll tears down every session (the node-shutdown path).
 func TestCobrowseSession_StopAll(t *testing.T) {
 	f := &fakeLauncher{}
