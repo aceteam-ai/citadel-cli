@@ -45,6 +45,8 @@ func adapterFor(harness string) (*adapter, error) {
 		return qwenAdapter, nil
 	case "opencode":
 		return opencodeAdapter, nil
+	case "antigravity":
+		return antigravityAdapter, nil
 	case "pi":
 		return piAdapter, nil
 	}

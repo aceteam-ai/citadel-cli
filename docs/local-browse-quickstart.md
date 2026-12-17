@@ -20,14 +20,116 @@ the same computer, with you in charge:
   browser's own background updates and syncing are turned off.
 
 Citadel is source-available under the Elastic License 2.0, and free to use and
-self-host. This page covers Windows 10 and 11 first. macOS and Linux are coming.
+self-host. Start with the [macOS quickstart](#macos-quickstart) below, or follow
+the Windows 10 and 11 steps that follow it. Co-browse also runs on Linux; see
+[What you need](#what-you-need) for each system. Linux setup instructions are
+coming.
+
+## macOS quickstart
+
+Use your own standard macOS account on an Apple Silicon Mac. Install Chrome or
+Edge first. Local browsing runs on this Mac and does not need an AceTeam
+account, Docker, Podman, or administrator access. To let an AceTeam phone agent
+use this Mac later, connect it separately from the setup page.
+
+### Install and connect
+
+1. Install the current per-user release in Terminal. This installer downloads
+   the macOS archive, checks its SHA-256 against the release checksums, checks
+   the binary's Apple signature and notarization, and puts `citadel` in
+   `~/.local/bin`. It refuses to install a binary that fails those checks:
+
+   ```bash
+   bash -o pipefail -c 'curl -fsSL https://get.aceteam.ai/citadel.sh | bash'
+   "$HOME/.local/bin/citadel" local doctor
+   "$HOME/.local/bin/citadel" local setup
+   ```
+
+   Run only these three commands. The installer may print a `citadel init`
+   next step; do not run it, `citadel login`, or `citadel work`. Local browsing
+   does not need them, and they would enroll this Mac and start a background
+   worker without the browse-only permissions and public-website guard that
+   the setup page applies. To connect to AceTeam, use the setup page in step 3.
+
+   Because the installer has already checked the signature and notarization,
+   macOS should not block Citadel. If the installer refuses the download, or
+   macOS blocks Citadel anyway, stop and report the exact message as a
+   [Citadel issue](https://github.com/aceteam-ai/citadel-cli/issues). Do not
+   choose **Open Anyway**, disable Gatekeeper, or remove the quarantine
+   attribute. A block here means something is wrong, for example the file is
+   not the one the installer checked.
+2. On the setup page, press **Run the full check**. In the **Agent apps**
+   card, press **Connect** next to Codex, Claude Code, or Claude Desktop. This
+   writes only that app's Citadel MCP entry and backs up its old settings. Fully quit
+   and reopen the app, then ask it to open a public website with Citadel.
+   Approve the site in the local viewer. Claude Desktop chat cannot run the
+   install commands, so do the Terminal steps yourself and use this button.
+3. Optional: in the **AceTeam** card (marked Optional), press
+   **Connect to AceTeam...** and approve the code in the intended account and
+   organization. On this Mac the page still calls the computer a “PC”.
+   Registration alone does not start the background worker. Press
+   **Make available** only if you want a phone agent to reach this Mac. The
+   button installs and starts a per-user LaunchAgent. It runs when you sign in, not before login. Check
+   that every displayed step succeeds, then run
+   `"$HOME/.local/bin/citadel" local doctor` to check the worker.
+4. In **System Settings > General > Login Items & Extensions**, leave the
+   Citadel background item on if you want the worker to return after sign-in.
+   If it is off, turn it on there; the setup page cannot override that switch.
+   To leave the network, press **Disconnect...** in the setup page's
+   **AceTeam** card, confirm **Disconnect** in the dialog, and check that its
+   worker-stop, autostart-removal, and logout steps all succeed. Local browsing keeps working. To stop the worker without logging
+   out, run `"$HOME/.local/bin/citadel" worker stop`; it can return at the next
+   sign-in until `worker autostart disable` is run.
+
+### Let your agent set it up on macOS
+
+Paste the following into Codex or Claude Code. You handle any macOS security
+prompt and the optional account connection yourself.
+
+```text
+Set up Citadel local browse on this Mac. Do not use sudo or change macOS
+security settings. Run these commands in bash, one at a time:
+
+  bash -o pipefail -c 'curl -fsSL https://get.aceteam.ai/citadel.sh | bash'
+  "$HOME/.local/bin/citadel" local doctor
+
+If you are Codex, then run:
+
+  "$HOME/.local/bin/citadel" local config codex --write --yes
+
+If you are Claude Code, then run:
+
+  "$HOME/.local/bin/citadel" local config claude-code --write --yes
+
+Do not run both config commands. Run only the commands above. Do not run
+citadel init, citadel login, citadel work, or any other command the
+installer suggests. If a command fails, the installer refuses the download,
+or macOS blocks the app, stop and show me the exact message. I will report
+it; do not try to get around it. Do not choose Open Anyway, remove
+quarantine, disable Gatekeeper, add --replace, or use another browser tool
+as a workaround.
+
+When the commands succeed, tell me to quit and reopen this agent app. Then
+use only Citadel's tools to open a public test site. Wait for me to approve
+the site in the local viewer. At a login or payment page, hand the browser
+back to me and wait. Do not ask for passwords.
+```
+
+To connect this Mac to AceTeam after local browsing works, I open
+`"$HOME/.local/bin/citadel" local setup` and use the page's account and worker
+buttons myself. The agent setup block does not enroll the Mac or grant file or
+command permissions. Before relying on phone access, try a session with a
+disposable public test page: deny an action, approve one, hand the browser to
+yourself and back, and stop the session. Check its audit trail before using a
+real account.
 
 ## Let your agent set it up
 
 If you use an agent that can run commands on your computer (Codex or Claude
 Code), paste the text below into it. It installs Citadel, checks it, connects
-itself, and tells you when to restart the app. You still do two things: click
-through the Windows SmartScreen prompt, and restart the app at the end.
+itself, and tells you when to restart the app. You still verify that Windows
+shows **AceTeam** as the publisher before running Citadel, handle any
+SmartScreen prompt yourself, and restart the app at the end.
 
 Using Codex? Before you paste, type `/permissions` and choose "Ask for
 approval" (on first run, a standard non-admin user picks "non-admin sandbox").
@@ -45,9 +147,11 @@ browser with me. Use PowerShell. You do not need admin rights; do not use them.
    installer's closing "next steps" text.
 2. Windows may show a "Windows protected your PC" (SmartScreen) prompt the first
    time Citadel runs, even during step 1. You cannot see the dialog. If a command
-   hangs with no output, or fails as blocked, STOP and ask me to click "More
-   info", then "Run anyway". Do not try to get around it. Continue after I say
-   it is done.
+   hangs with no output or is blocked, STOP and ask me to check that the
+   publisher shown by Windows is AceTeam. I may choose "More info", then
+   "Run anyway" only if it names AceTeam. If the publisher is missing or
+   different, stop. Do not bypass the prompt or an organization policy.
+   Continue only after I say it is done.
 3. Run: & "$env:LOCALAPPDATA\Citadel\citadel.exe" local doctor
    Each line is ok, note or FAIL. Fix any FAIL whose fix is a command you can run
    without admin rights. If a FAIL needs something else (a missing browser,
@@ -76,9 +180,23 @@ Claude Code mode can: have it use `claude-code`). For the chat: double-click
 
 ## What you need
 
-- Windows 10 or 11 (x64).
-- Microsoft Edge, which comes with Windows, or Google Chrome, version 109 or
-  newer. `citadel.exe local doctor` checks this.
+- A supported browser for your system:
+  - **Windows 10 or 11 (x64):** Microsoft Edge, which comes with Windows, or
+    Google Chrome, version 109 or newer. It does not need to be on `PATH`. A
+    work or school computer whose policy turns off browser automation cannot
+    run sessions.
+  - **macOS:** Google Chrome, Microsoft Edge, Chromium or Chrome Canary,
+    version 109 or newer, in `/Applications`, `~/Applications` or on `PATH`.
+    The browser runs hidden and never uses your own browser profile or your
+    login Keychain. Real-browser checks on macOS are still done by hand.
+  - **Linux:** `google-chrome`, `chromium`, `chromium-browser` or `chrome` on
+    `PATH`, plus `Xvfb`. Each session gets its own virtual display, so it never
+    opens a window on your desktop. Set `CITADEL_COBROWSE_DISPLAY` to an X
+    display name to use that display instead of `Xvfb`.
+- On Windows and macOS, `CITADEL_COBROWSE_BROWSER` pins the browser to use.
+  `citadel local doctor` checks the browser and starts a hidden test session,
+  and `local_cobrowse_status` reports these requirements for the computer it
+  runs on in its `host` field.
 - One MCP-capable agent app. These are covered below:
   - the GitHub Copilot CLI (VS Code keeps its MCP servers in its own
     `mcp.json` file, which this guide does not cover);
@@ -89,7 +207,8 @@ Claude Code mode can: have it use `claude-code`). For the chat: double-click
 
 ## 1. Install
 
-Download `citadel_<version>_windows_amd64.zip` from the
+Download `citadel_<version>_windows_amd64.zip`, which contains the signed
+`citadel.exe`, from the
 [GitHub Releases page](https://github.com/aceteam-ai/citadel-cli/releases).
 Unzip `citadel.exe` into `%LOCALAPPDATA%\Citadel`.
 
@@ -99,10 +218,14 @@ Or run the per-user installer in PowerShell. It needs no admin rights:
 iwr -useb https://raw.githubusercontent.com/aceteam-ai/citadel-cli/main/install.ps1 | iex
 ```
 
-**SmartScreen.** Releases are not code-signed yet. The first time you run
-`citadel.exe`, Windows may show "Windows protected your PC". Click **More
-info**, then **Run anyway**. If your antivirus quarantines the file, restore it
-and allow it; signed releases are planned.
+**Windows publisher and SmartScreen.** The release zip contains an
+Authenticode-signed `citadel.exe`. Before running it, check that Windows shows
+**AceTeam** as the publisher. A newly published release can still show
+"Windows protected your PC" while its signing certificate builds reputation.
+If the prompt names AceTeam, you may choose **More info**, then **Run anyway**.
+If the publisher is missing, different, or says "Unknown publisher", stop.
+Do not disable protection or ask an agent to bypass it. If security software
+or an organization policy blocks the install, ask your administrator.
 
 ## Fastest path: double-click
 
@@ -149,15 +272,16 @@ is `%USERPROFILE%\citadel-node\workspace`; this is not a folder-sync service
 or a picker that grants access to every folder on the PC.
 
 1. Install the current Windows x64 release using [Install](#1-install).
-   Releases are unsigned: verify the download came from the linked release
-   page before handling a SmartScreen warning yourself. If Windows or an
-   organizational policy blocks it, stop and ask your administrator; do not
-   disable protection or ask an agent to bypass it. Administrator rights are
-   not required for the per-user installer.
+   Verify the download came from the linked release page and check that
+   Windows shows **AceTeam** as the publisher before running it. If the
+   publisher is missing or different, stop. If Windows or an organizational
+   policy blocks the install, stop and ask your administrator; do not disable
+   protection or ask an agent to bypass it. Administrator rights are not
+   required for the per-user installer.
 2. Open `citadel.exe local setup` and choose **Connect this PC to AceTeam**.
    Approve the displayed code in the intended account and organization.
    Connecting through this page initially leaves Files off.
-   Windows Defender Firewall may show an alert for the unsigned program.
+   Windows Defender Firewall may show an alert for the program.
    As a standard user, choose **Cancel** rather than entering administrator
    credentials or changing firewall rules. The tested setup continued with
    the node online after Cancel; this does not grant inbound firewall access.
@@ -437,4 +561,79 @@ older location and `local audit` no longer shows them.
 Local mode does not need AceTeam. If you later connect this computer to
 AceTeam (with the setup page's Connect button, or `citadel init`), cloud agents still cannot reach the sessions your
 local agent app starts. Your local approvals apply only to local agents, never
-to cloud agents.
+to cloud agents. To let an agent on your phone use this PC's browser, see
+[Use it from your phone](#use-it-from-your-phone).
+
+## Use it from your phone
+
+Let any AI agent use a browser on your own computer. You approve each site and
+do the logins yourself; your cookies and saved logins stay on your machine.
+
+This path is for an agent that runs somewhere else, such as an agent app on
+your phone, connected to the AceTeam MCP server. It uses the AceTeam account
+you connect this PC to. A local agent app on this PC does not need any of it.
+
+### Set it up on the PC
+
+1. Double-click `citadel.exe` to open the setup page (see
+   [Fastest path](#fastest-path-double-click)).
+2. Press **Connect to AceTeam...** and approve the code in your AceTeam
+   account. No admin rights are needed.
+3. Press **Make available**. This starts Citadel's background worker and
+   starts it again each time you sign in to Windows. AceTeam agents can use the
+   PC only while that worker runs, so the PC must be on and signed in.
+4. Check what AceTeam agents may do. A PC connected from the setup page starts
+   with browsing of public websites only:
+   - The co-browse browser cannot reach this PC or your home network.
+   - **Use files** is off. Turn it on only when a task needs a file read,
+     written or uploaded to a web page, and off again afterwards.
+   - **Run commands** is off. It also needs a node passcode
+     (`citadel passcode set`). Leave it off unless you mean it.
+
+### Use it from the phone
+
+Connect your phone's agent app to the AceTeam MCP server with the same AceTeam
+account, then ask it to browse a site using this PC. A typical session:
+
+1. **Start.** The agent starts a co-browse session on this PC. The browser runs
+   hidden on the PC, starts logged out, and forgets its cookies when the
+   session stops.
+2. **Approve.** When an action needs your approval, AceTeam shows an approval
+   card, for example on your phone. The agent cannot answer
+   its own approvals. A denial is final for that session: to try again, start
+   a new session.
+3. **Log in yourself.** At a login page the agent hands the browser to you.
+   Take control in the AceTeam viewer, log in, then hand it back.
+4. **Stop.** When the agent or you stop the session, its browser closes and
+   its cookies are deleted.
+
+Use throwaway sessions for now. Do not save logins in a profile on this path.
+
+### What stays on the PC, and what does not
+
+- **Stays on the PC:** cookies and the browser profile. No cookies or saved
+  logins leave the PC.
+- **Travels through AceTeam:** the viewer stream you watch, the keys you type
+  in the AceTeam viewer (passwords included), and what the agent reads from
+  the page (extracted text and screenshots).
+
+### Which approvals apply where
+
+| Agent | Where you approve | What does not apply |
+|---|---|---|
+| An agent app on this PC, through `citadel local mcp` | The Citadel viewer on this PC (`http://127.0.0.1:<port>/`) | AceTeam approvals |
+| An AceTeam agent, for example on your phone, through the AceTeam MCP server | AceTeam approval cards, in the AceTeam app on any device | Approvals you gave in the local viewer |
+
+In both cases only you answer approvals. An agent cannot approve its own
+actions.
+
+### Stop using it
+
+Press **Disconnect...** on the setup page. It stops the background worker,
+removes the sign-in autostart, logs this PC out of the AceTeam Network and
+removes its AceTeam device key. Local mode keeps working. If a step fails, the page says which one; fix that
+before you rely on the PC being disconnected.
+
+These are setup steps, not a claim of completed end-to-end acceptance from a
+phone. Progress on the phone path is tracked in
+[issue #1867](https://github.com/aceteam-ai/citadel-cli/issues/1867).

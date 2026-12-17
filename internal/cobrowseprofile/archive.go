@@ -31,6 +31,10 @@ import (
 	"strings"
 )
 
+// tarHeaderBytes is one tar header block; reserved in the archive size budget
+// before a file is written so the check errs on the safe side.
+const tarHeaderBytes = 512
+
 // runtimeOnlyNames are basenames that are per-launch runtime artifacts, not
 // durable profile state; they are skipped when archiving so a re-materialized
 // profile does not carry a stale singleton lock into a new browser launch.
@@ -113,6 +117,12 @@ func buildTar(dir string) ([]byte, error) {
 		if !info.Mode().IsRegular() {
 			// Sockets, symlinks, pipes: not durable profile state, skip.
 			return nil
+		}
+		// Refuse from the size metadata before streaming the file, so an
+		// oversize (even sparse) file cannot force a huge in-memory archive.
+		// The final tar trailer is accounted for by Persist's length check.
+		if info.Size() > maxSealedBlobBytes-int64(buf.Len())-tarHeaderBytes {
+			return fmt.Errorf("%w: archive would exceed %d bytes", ErrProfileTooLarge, maxSealedBlobBytes)
 		}
 		return writeTarFile(tw, path, rel, info)
 	})

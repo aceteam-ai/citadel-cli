@@ -17,12 +17,12 @@ const setupPostureRemoteCopy = "this PC was connected from its setup page, so on
 // off are left alone. On every other node it returns "" and leaves config
 // unchanged.
 //
-// Refused while the posture is set: enabling Console, Desktop, Files or Shell;
-// any node passcode push; enabling the meeting capability, the egress relay or
-// its LAN destinations, default-serve or VNC; starting services; and adding
-// services to the manifest (which a worker start would bring up). When the
-// permissions file cannot be parsed, every permission field is dropped so the
-// lenient save below never rewrites it from the defaults.
+// Refused while the posture is set: every turn-on in deviceConfigGrants
+// (Console, Desktop, Files, Shell, the egress relay and its LAN destinations,
+// VNC, and starting or adding services); any node passcode push; and enabling
+// the meeting capability or default-serve. When the permissions file cannot be
+// parsed, every permission field is dropped so the lenient save below never
+// rewrites it from the defaults.
 func applySetupPostureFilter(permissionsDir string, config *DeviceConfig) string {
 	if !citadelconfig.SetupPostureActive(permissionsDir) {
 		return ""
@@ -32,8 +32,7 @@ func applySetupPostureFilter(permissionsDir string, config *DeviceConfig) string
 		result += fmt.Sprintf("\nRefused: %s cannot be turned on remotely: %s", what, setupPostureRemoteCopy)
 	}
 	refuseOn := func(p **bool, what string) {
-		if *p != nil && **p {
-			*p = nil
+		if takeOn(p) {
 			refuse(what)
 		}
 	}
@@ -43,25 +42,18 @@ func applySetupPostureFilter(permissionsDir string, config *DeviceConfig) string
 			result += "\nRefused: permission changes ignored, this PC's permissions file could not be read; fix it on the PC"
 		}
 	}
-	refuseOn(&config.ConsoleEnabled, "Console (terminal) access")
-	refuseOn(&config.DesktopEnabled, "Desktop (screen/VNC) access")
-	refuseOn(&config.FilesEnabled, "Files access")
-	refuseOn(&config.ShellEnabled, "Shell (remote command) access")
+	for _, g := range deviceConfigGrants {
+		if g.take(config) {
+			refuse(g.what)
+		}
+	}
 	if config.NodePasscode != nil {
 		config.NodePasscode = nil
 		result += "\nRefused: the node passcode cannot be set remotely: " + setupPostureRemoteCopy
 	}
+	// Refused here only: a setup-page PC turns nothing on remotely, while the
+	// shared-queue rule leaves these two to the platform.
 	refuseOn(&config.MeetingEnabled, "the meeting capability")
-	refuseOn(&config.EgressRelay, "the egress relay")
-	refuseOn(&config.EgressAllowLan, "egress relay LAN destinations")
 	refuseOn(&config.DefaultServe, "default-serve")
-	if config.VNCEnabled {
-		config.VNCEnabled = false
-		refuse("the VNC server")
-	}
-	if len(config.Services) > 0 || config.AutoStartServices {
-		config.Services, config.AutoStartServices = nil, false
-		refuse("services")
-	}
 	return result
 }

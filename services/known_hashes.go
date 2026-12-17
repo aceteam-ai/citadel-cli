@@ -171,6 +171,8 @@ var KnownComposeHashes = map[string]map[string]bool{
 	},
 	"kokoro": {
 		"3ce764e232b286c75f776872bb3554e15b2e03b229863abce271324a815ab777": true,
+		// aceteam-ai/aceteam#12088: reviewed Kokoro OCI index digest pin.
+		"584f4f21e627ec4869bab8ec4263eaba5275d3e50bac8b69e4b320bdaac89575": true,
 	},
 	"tei": {
 		"274a82d682918124ae2472413b3a2246cd99c706b225cd6c4806505a230d44ca": true,

@@ -26,8 +26,9 @@ Get an authkey from [aceteam.ai/fabric](https://aceteam.ai/fabric). The script i
 No account needed. An MCP agent app on your computer drives a hidden browser.
 You watch and approve its actions in a local viewer, and you take over to log in
 yourself, so the agent never sees your password. Every action is recorded on
-the device. Windows first; see the
-[local browse quickstart](docs/local-browse-quickstart.md).
+the device. It runs on Windows, macOS and Linux; the
+[local browse quickstart](docs/local-browse-quickstart.md) walks through
+Windows and lists what each system needs.
 
 ```powershell
 citadel local doctor
@@ -268,6 +269,13 @@ iwr -useb https://raw.githubusercontent.com/aceteam-ai/citadel-cli/main/install.
 
 This will automatically download, install, and add Citadel to your PATH.
 
+The current Windows release zip contains an Authenticode-signed `citadel.exe`.
+Before running it, check that Windows shows **AceTeam** as the publisher. A new
+signing certificate can still trigger SmartScreen. If the prompt shows AceTeam,
+you can choose **More info**, then **Run anyway**. If the publisher is missing
+or different, stop. Do not disable protection or bypass an organization policy;
+ask your administrator if the install is blocked.
+
 **Optional graphical setup:** Download the `citadel_vX.Y.Z_windows_amd64_setup.exe`
 or `citadel_vX.Y.Z_windows_arm64_setup.exe` asset for your device from the
 [releases page](https://github.com/aceteam-ai/citadel-cli/releases). It installs
@@ -280,11 +288,12 @@ replacing the binary; run
 `citadel work --background` to resume it, or sign in again if autostart is on.
 The version shown in Windows Apps is the setup version and may lag after a CLI
 self-update until setup is run again.
-The setup executable is included in the signed release checksum manifest, but
-is not Authenticode-signed. SmartScreen may warn, and Smart App Control may
-block it without a bypass. The PowerShell installer above is the default
-verified path: it checks the release signature and archive digest before
-installing. Use that path if you cannot verify a downloaded setup executable.
+The setup executable itself is Authenticode-signed by AceTeam, but the
+`citadel.exe` and uninstaller it currently installs are not signed. Use the
+PowerShell installer above or the signed release zip for a signed `citadel.exe`.
+The PowerShell installer checks the release signature and archive digest before
+installing.
+<!-- TODO(#1615): Make setup the primary double-click path after its installed executables are signed. -->
 
 **Option 2: Windows Package Manager (winget)**
 
@@ -297,7 +306,7 @@ winget install AceTeam.Citadel
 **Option 3: Manual Installation**
 
 1.  Go to the [**Releases Page**](https://github.com/aceteam-ai/citadel-cli/releases).
-2.  Download the latest `.zip` archive for Windows (e.g., `citadel_vX.Y.Z_windows_amd64.zip`).
+2.  Download the latest Windows `.zip` archive containing the signed executable (e.g., `citadel_vX.Y.Z_windows_amd64.zip`).
 3.  Extract the archive and place `citadel.exe` in your `PATH`.
 
     ```powershell

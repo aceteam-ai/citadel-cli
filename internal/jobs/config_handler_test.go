@@ -486,6 +486,46 @@ agents_probe_user: operator
 	}
 }
 
+// TestUpdateManifest_PreservesInferenceConcurrency pins that an
+// APPLY_DEVICE_CONFIG round-trip keeps the node's batched inference limits
+// (aceteam-ai/aceteam#16052 C1), the #850/#2232 failure mode for any manifest
+// key this struct does not model.
+func TestUpdateManifest_PreservesInferenceConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "citadel.yaml")
+	initial := `node:
+  name: existing-node
+inference_concurrency:
+  engines:
+    vllm: 16
+    llamacpp: 4
+  models:
+    org/model-a: 24
+`
+	if err := os.WriteFile(manifestPath, []byte(initial), 0600); err != nil {
+		t.Fatalf("seed manifest: %v", err)
+	}
+	h := NewConfigHandler(dir)
+	if err := h.updateManifest(dir, &DeviceConfig{DeviceName: "existing-node"}); err != nil {
+		t.Fatalf("updateManifest: %v", err)
+	}
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var got CitadelManifest
+	if err := yaml.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal round-tripped manifest: %v", err)
+	}
+	want := &ManifestInferenceConcurrency{
+		Engines: map[string]int{"vllm": 16, "llamacpp": 4},
+		Models:  map[string]int{"org/model-a": 24},
+	}
+	if !reflect.DeepEqual(got.InferenceConcurrency, want) {
+		t.Fatalf("inference_concurrency lost in round-trip: got %+v, want %+v\n%s", got.InferenceConcurrency, want, data)
+	}
+}
+
 // TestDeviceConfig_NVRTogglesUnmarshal pins the absent(nil)-vs-explicit pointer
 // contract for the #1299 self-heal toggles: an unrelated device-config push
 // must not silently flip self-heal or reset the stall dwell.

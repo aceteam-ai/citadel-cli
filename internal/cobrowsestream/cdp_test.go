@@ -34,22 +34,24 @@ type fakeChrome struct {
 	cssViewportHeight float64
 	jpeg              []byte // raw bytes each frame carries (base64 on the wire)
 
-	mu                sync.Mutex
-	writeMu           sync.Mutex
-	acks              int
-	mouse             []map[string]any
-	keys              []map[string]any
-	pastes            []string
-	conns             []*websocket.Conn
-	started           bool
-	methods           []string
-	evaluateValue     func(string) any
-	startEventMethod  string
-	startEventParams  map[string]any
-	closeOnMethod     string
-	failFrameScanOnce bool
-	domCalls          int
-	frameData         func(int) []byte
+	mu                  sync.Mutex
+	writeMu             sync.Mutex
+	acks                int
+	mouse               []map[string]any
+	keys                []map[string]any
+	pastes              []string
+	conns               []*websocket.Conn
+	started             bool
+	methods             []string
+	evaluateValue       func(string) any
+	startEventMethod    string
+	startEventParams    map[string]any
+	closeOnMethod       string
+	failMaskSetupOnce   bool
+	failFrameScanOnce   bool
+	failFrameScanAlways bool
+	domCalls            int
+	frameData           func(int) []byte
 
 	// emit mode (pacing tests): push one frame every emitInterval regardless of
 	// acks, the way a real 60 fps page streams. emitCount > 0 bounds the burst;
@@ -190,12 +192,14 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}})
 		case "Page.addScriptToEvaluateOnNewDocument":
 			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
+		case "Page.removeScriptToEvaluateOnNewDocument":
+			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{}})
 		case "Page.createIsolatedWorld":
 			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"executionContextId": 7}})
 		case "DOM.getDocument":
 			f.mu.Lock()
 			f.domCalls++
-			fail := f.failFrameScanOnce && f.domCalls == 2
+			fail := (f.failMaskSetupOnce && f.domCalls == 1) || (f.failFrameScanOnce && f.domCalls == 2) || (f.failFrameScanAlways && f.domCalls >= 2)
 			f.mu.Unlock()
 			if fail {
 				f.wJSON(conn, map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "document changed during scan"}})

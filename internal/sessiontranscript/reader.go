@@ -16,8 +16,10 @@ var sessionUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 type Reader struct {
 	harness, id string
 	src         Source
-	// db is the backend of an opencode reader; src is nil then.
+	// db is the backend of an opencode reader and adb of an Antigravity
+	// reader; src is nil then.
 	db         *OpencodeDB
+	adb        *AntigravityDB
 	ad         *adapter
 	readBudget int64
 	// turnCap and pageCap are the per call page caps. They start at the
@@ -264,6 +266,9 @@ func (r *Reader) Before(ctx context.Context, cur string) (Page, error) {
 	if r.db != nil {
 		return r.dbBefore(ctx, cur)
 	}
+	if r.adb != nil {
+		return r.antBefore(ctx, cur)
+	}
 	page := r.newPage()
 	r.checkHead()
 	size, err := r.src.Size()
@@ -408,6 +413,9 @@ func (r *Reader) After(ctx context.Context, cur string) (Page, error) {
 	if r.db != nil {
 		return r.dbAfter(ctx, cur)
 	}
+	if r.adb != nil {
+		return r.antAfter(ctx, cur)
+	}
 	page := r.newPage()
 	r.checkHead()
 	c, err := decodeCursor(r.harness, r.id, cur)
@@ -527,6 +535,9 @@ scan:
 func (r *Reader) Summary(ctx context.Context) (Index, error) {
 	if r.db != nil {
 		return r.dbSummary(ctx)
+	}
+	if r.adb != nil {
+		return r.antSummary(ctx)
 	}
 	idx := Index{Harness: r.harness, SessionID: r.id, AdapterVersion: r.ad.tag}
 	r.checkHead()

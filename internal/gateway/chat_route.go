@@ -201,6 +201,18 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Shed batch-class work first: before the body is read, a usage row is
+	// reserved, a model is swapped in or an engine is contacted.
+	release, batch, admittedClass := s.admitComputeClass(w, r)
+	if !admittedClass {
+		return
+	}
+	defer release()
+	if batch {
+		// Batch work never swaps a stopped model in: no model load for it.
+		installedLister, swapper = nil, nil
+	}
+
 	// Buffer the body so we can read "model" and then forward it VERBATIM. The
 	// body is forwarded byte-for-byte (never re-marshalled from a parsed struct)
 	// so the metering middleware's stream_options.include_usage injection — and

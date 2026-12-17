@@ -714,7 +714,7 @@ func newLocalCobrowseTools(rt *localCobrowseRuntime) []localMCPTool {
 				if err != nil {
 					return nil, err
 				}
-				return map[string]any{"sessions": views, "agent": s.Agent()}, nil
+				return map[string]any{"sessions": views, "agent": s.Agent(), "host": platform.CobrowseHostInfo()}, nil
 			}),
 		writeTool("local_cobrowse_navigate", "Open a URL in a local session."+writeNote,
 			map[string]any{"cobrowse_session": strProp(descSession), "url": strProp("The http(s) URL to open."), "goal": strProp(descGoal)},

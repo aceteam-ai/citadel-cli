@@ -283,6 +283,14 @@ func (h *ModelCachePullHandler) pullBonsai(ctx JobContext, jobID string, payload
 		ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL refused for bonsai: %v", jobID, storeErr)
 		return nil, storeErr
 	}
+	if !store.Custom {
+		// aceteam-ai/citadel-cli#2238: against the Citadel-owned default store a
+		// payload revision or sha256 pin would be silently ignored, so refuse:
+		// the pins name content the default download cannot verify or honor.
+		if err := refusePinnedPayloadWithoutStore(payload, "bonsai"); err != nil {
+			return nil, err
+		}
+	}
 	if store.Custom {
 		// The single file's size comes from the repo tree like llamacpp's; without a
 		// size or a pinned sha256 nothing can be verified, so a read-only store
@@ -600,6 +608,13 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 		return nil, storeErr
 	}
 	allowPatterns, ignorePatterns := parseModelCachePullPatterns(payload)
+	if !store.Custom {
+		// aceteam-ai/citadel-cli#2238: see pullBonsai -- a payload pin against the
+		// default store is refused, never silently ignored.
+		if err := refusePinnedPayloadWithoutStore(payload, "llamacpp"); err != nil {
+			return nil, err
+		}
+	}
 
 	// The repo tree is needed to select one quantization's exact files and, for
 	// a configured store, to build the request list. Fetch it at most once.

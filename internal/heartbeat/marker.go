@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
 	"gopkg.in/yaml.v3"
 )
 
@@ -58,6 +60,16 @@ type Marker struct {
 	// LastError is the most recent durable-write failure's error string, if
 	// any. Cleared on success.
 	LastError string `yaml:"last_error,omitempty"`
+	// FailureSince is when the current run of consecutive failures began.
+	// Zero when no failure is current (or when reading a marker written by a
+	// build that predates this field). It lets status distinguish a refusal
+	// that has persisted for hours from a one-off blip without relying on a
+	// LastSuccessAt that may never have existed.
+	FailureSince time.Time `yaml:"failure_since,omitempty"`
+	// LastAuthorizationStatus is the HTTP 401/403 from the most recent durable
+	// write refusal, else zero. Typed state from redisapi.AuthorizationError
+	// (never a string parse) so the long-running-refusal alert is reliable.
+	LastAuthorizationStatus int `yaml:"last_authorization_status,omitempty"`
 }
 
 // LoadMarker reads the heartbeat marker from configDir. A missing or
@@ -100,6 +112,8 @@ func RecordSuccess(configDir string, at time.Time) error {
 	m.LastAttemptAt = at
 	m.ConsecutiveFailures = 0
 	m.LastError = ""
+	m.FailureSince = time.Time{}
+	m.LastAuthorizationStatus = 0
 	return saveMarker(configDir, m)
 }
 
@@ -107,10 +121,23 @@ func RecordSuccess(configDir string, at time.Time) error {
 // write. Best-effort for the same reason as RecordSuccess.
 func RecordFailure(configDir string, at time.Time, writeErr error) error {
 	m := LoadMarker(configDir)
+	// A failure run is only "current" while the worker keeps attempting. A
+	// gap longer than DefaultStaleAfter since the previous attempt (worker
+	// stopped, machine asleep) ends the old run, so a restart after idle
+	// starts a new run instead of inheriting the downtime as refusal time.
+	gap := !m.LastAttemptAt.IsZero() && at.Sub(m.LastAttemptAt) > DefaultStaleAfter
+	if m.ConsecutiveFailures == 0 || m.FailureSince.IsZero() || gap {
+		m.FailureSince = at
+	}
 	m.LastAttemptAt = at
 	m.ConsecutiveFailures++
 	if writeErr != nil {
 		m.LastError = writeErr.Error()
+	}
+	if denied, ok := redisapi.AsAuthorizationError(writeErr); ok {
+		m.LastAuthorizationStatus = denied.StatusCode
+	} else {
+		m.LastAuthorizationStatus = 0
 	}
 	return saveMarker(configDir, m)
 }
@@ -257,4 +284,109 @@ func BackendHealth(m *Marker, now time.Time) (BackendState, time.Duration) {
 		return BackendDown, age
 	}
 	return BackendUnknown, age
+}
+
+// BackendRefusalAfter is how long a node's durable heartbeats must have been
+// refused by an HTTP 401/403 before `citadel status` promotes it to the
+// headline warning and the running worker raises a node-side alert. One hour
+// is comfortably past every transient auth/permission blip observed so far,
+// while surfacing a weeks-long refusal long before an operator happens to run
+// status. A single 401/403 response is still never treated as proof of a
+// cause (see redisapi.AuthorizationError); persistence is the new evidence.
+const BackendRefusalAfter = time.Hour
+
+// BackendRefusal describes a persistent HTTP 401/403 refusal of this node's
+// durable heartbeat writes. StatusCode is the refusal status, Age is how long
+// the current run of consecutive failures has lasted (from FailureSince; for a
+// marker written by a build that predates FailureSince, the time since the
+// last success), and
+// ConsecutiveFailures is the marker's failure count at detection time.
+type BackendRefusal struct {
+	StatusCode          int
+	Age                 time.Duration
+	ConsecutiveFailures int
+}
+
+// Headline is the one-line, operator-facing summary.
+func (r BackendRefusal) Headline() string {
+	return fmt.Sprintf("BACKEND REFUSING HEARTBEATS (HTTP %d, no successful report for %s)",
+		r.StatusCode, r.Age.Round(time.Second))
+}
+
+// Causes names the likely server-side states an operator should check. It
+// deliberately says "likely" and lists alternatives: a long-running 403 is
+// strong evidence that something needs attention, but no response body or
+// status code can distinguish these causes by itself.
+func (r BackendRefusal) Causes() string {
+	return "Likely causes: revoked or unverified device credential, membership removed, or this node archived server-side."
+}
+
+// Remedy is the single command that starts a fresh enrollment.
+func (r BackendRefusal) Remedy() string {
+	return "Fix: re-enroll this node with 'citadel logout && citadel init'."
+}
+
+// AlertMessage is the node-side log alert emitted once when a persistent
+// refusal is first observed (and again if the refusal status changes).
+func (r BackendRefusal) AlertMessage() string {
+	return fmt.Sprintf("ALERT: %s. %s %s", r.Headline(), r.Causes(), r.Remedy())
+}
+
+// refusalStatusCode returns the typed authorization status, falling back to a
+// bounded parse of LastError for markers written by older builds (which only
+// recorded the error string). The fallback only recognizes the exact "HTTP
+// NNN" token the redisapi error formats; it never infers a cause from bodies.
+func refusalStatusCode(m *Marker) int {
+	if m == nil {
+		return 0
+	}
+	if m.LastAuthorizationStatus == 401 || m.LastAuthorizationStatus == 403 {
+		return m.LastAuthorizationStatus
+	}
+	for _, code := range []int{401, 403} {
+		if strings.Contains(m.LastError, fmt.Sprintf("HTTP %d", code)) {
+			return code
+		}
+	}
+	return 0
+}
+
+// DetectBackendRefusal reports a long-running authorization refusal of the
+// durable heartbeat write. It requires a typed 401/403, at least two
+// consecutive failures, a current failure run at least BackendRefusalAfter
+// long, and a BackendDown classification (the worker is still trying, so the
+// refusal is current rather than "the worker stopped long ago").
+//
+// The run length is measured from FailureSince, never from LastSuccessAt when
+// FailureSince is known: time since the last success includes any downtime
+// (worker stopped, machine asleep), so a restart after a long idle followed by
+// two quick 401/403s would otherwise read as an hours-long refusal and tell
+// the operator to discard the enrollment. LastSuccessAt is only a fallback for
+// markers written by older builds that lack FailureSince.
+func DetectBackendRefusal(m *Marker, now time.Time) (BackendRefusal, bool) {
+	statusCode := refusalStatusCode(m)
+	if statusCode == 0 || m.ConsecutiveFailures < 2 {
+		return BackendRefusal{}, false
+	}
+	state, _ := BackendHealth(m, now)
+	if state != BackendDown {
+		return BackendRefusal{}, false
+	}
+	age := time.Duration(0)
+	switch {
+	case !m.FailureSince.IsZero():
+		age = now.Sub(m.FailureSince)
+	case !m.LastSuccessAt.IsZero():
+		age = now.Sub(m.LastSuccessAt)
+	case !m.LastAttemptAt.IsZero():
+		age = now.Sub(m.LastAttemptAt)
+	}
+	if age < BackendRefusalAfter {
+		return BackendRefusal{}, false
+	}
+	return BackendRefusal{
+		StatusCode:          statusCode,
+		Age:                 age,
+		ConsecutiveFailures: m.ConsecutiveFailures,
+	}, true
 }

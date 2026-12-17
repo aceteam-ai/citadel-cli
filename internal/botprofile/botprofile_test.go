@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
 )
 
 var (
@@ -36,10 +38,24 @@ func providerFor(ids ...Identity) StaticShares {
 	return m
 }
 
+// openForTest opens through the gate as a MEETING_JOIN that names the identity,
+// which is the ordinary opener path for these store tests.
+func openForTest(t *testing.T, ctx context.Context, dir string, id Identity, sp ShareProvider, major int) (*cobrowseprofile.Handle, error) {
+	t.Helper()
+	return OpenFor(ctx, OpenRequest{
+		NodeConfigDir: dir,
+		Identity:      id,
+		Shares:        sp,
+		ChromiumMajor: major,
+		Purpose:       PurposeMeetingJoin,
+		JobIdentityID: id.IdentityID,
+	})
+}
+
 // seal opens, writes one file, persists and closes.
 func seal(t *testing.T, dir string, id Identity, sp ShareProvider, major int, content string) {
 	t.Helper()
-	h, err := Open(context.Background(), dir, id, sp, major)
+	h, err := openForTest(t, context.Background(), dir, id, sp, major)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -55,7 +71,7 @@ func seal(t *testing.T, dir string, id Identity, sp ShareProvider, major int, co
 
 func materialize(t *testing.T, dir string, id Identity, sp ShareProvider, major int) (string, error) {
 	t.Helper()
-	h, err := Open(context.Background(), dir, id, sp, major)
+	h, err := openForTest(t, context.Background(), dir, id, sp, major)
 	if err != nil {
 		return "", err
 	}
@@ -182,7 +198,7 @@ func TestChromiumVersionGuard(t *testing.T) {
 			t.Fatalf("major %d: %q %v", major, got, err)
 		}
 	}
-	if _, err := Open(context.Background(), dir, idA, sp, 0); !errors.Is(err, ErrUnknownChromium) {
+	if _, err := openForTest(t, context.Background(), dir, idA, sp, 0); !errors.Is(err, ErrUnknownChromium) {
 		t.Fatalf("unknown runtime major: %v", err)
 	}
 	// The recorded major follows the runtime that last persisted.
@@ -508,7 +524,7 @@ func TestStoreWithoutShareRefused(t *testing.T) {
 	if err := os.MkdirAll(Dir(dir), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Open(context.Background(), dir, idA, providerFor(idA), 120)
+	_, err := openForTest(t, context.Background(), dir, idA, providerFor(idA), 120)
 	if !errors.Is(err, ErrStoreWithoutShare) {
 		t.Fatalf("want ErrStoreWithoutShare, got %v", err)
 	}
@@ -567,7 +583,7 @@ func TestFIFONodeShareRefusedWithoutBlocking(t *testing.T) {
 	// And through Open, with a cancelled context first.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := Open(ctx, dir, idA, providerFor(idA), 120); !errors.Is(err, context.Canceled) {
+	if _, err := openForTest(t, ctx, dir, idA, providerFor(idA), 120); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled context not observed: %v", err)
 	}
 }

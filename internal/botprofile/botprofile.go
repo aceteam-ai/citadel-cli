@@ -76,7 +76,7 @@ var (
 // ShareProvider releases the AceTeam share for one identity row. Production
 // wiring (slice A0) takes it from the job payload after the platform
 // authenticates this node; it must return exactly ShareLen bytes and must not
-// keep them beyond the job. Open drops the provider's error text, so a
+// keep them beyond the job. OpenFor drops the provider's error text, so a
 // provider error cannot leak into logs through this package.
 type ShareProvider interface {
 	AceTeamShare(ctx context.Context, orgID, identityID string) ([]byte, error)
@@ -123,17 +123,30 @@ func ParseChromiumMajor(version string) (int, error) {
 	return n, nil
 }
 
-// Open returns the unlocked Handle for the identity's profile.
+// OpenFor is the only exported way to open a bot profile. It runs Authorize on
+// the request first, so a caller whose purpose is not a MEETING_JOIN naming the
+// identity or a live bot_sign_in session is refused with
+// ErrBotProfileRestricted before any node share, store dir or blob is created.
 //
-// It loads or creates the node share under Dir(nodeConfigDir), fetches the
-// AceTeam share, derives the key and takes the single-session lock. It fails
-// closed at every step and yields no handle. chromiumMajor is the major of the
-// runtime that will run the profile: Materialize refuses a blob sealed by a
-// newer major, and Persist records chromiumMajor in the sealed metadata.
+// The rest is openStore: load or create the node share under
+// Dir(req.NodeConfigDir), fetch the AceTeam share, derive the key and take the
+// single-session lock. It fails closed at every step and yields no handle.
+// req.ChromiumMajor is the major of the runtime that will run the profile:
+// Materialize refuses a blob sealed by a newer major, and Persist records it in
+// the sealed metadata.
+func OpenFor(ctx context.Context, req OpenRequest) (*cobrowseprofile.Handle, error) {
+	if err := Authorize(req); err != nil {
+		return nil, err
+	}
+	return openStore(ctx, req.NodeConfigDir, req.Identity, req.Shares, req.ChromiumMajor)
+}
+
+// openStore does the work for OpenFor. It is unexported so no caller can reach
+// the store without passing the gate.
 //
-// Plaintext shares are zeroed before Open returns; the derived key lives only
-// in the returned handle's sealer, which Close clears.
-func Open(ctx context.Context, nodeConfigDir string, id Identity, shares ShareProvider, chromiumMajor int) (*cobrowseprofile.Handle, error) {
+// Plaintext shares are zeroed before openStore returns; the derived key lives
+// only in the returned handle's sealer, which Close clears.
+func openStore(ctx context.Context, nodeConfigDir string, id Identity, shares ShareProvider, chromiumMajor int) (*cobrowseprofile.Handle, error) {
 	if err := id.validate(); err != nil {
 		return nil, err
 	}
@@ -184,7 +197,7 @@ func Reset(nodeConfigDir string, id Identity) error {
 		return err
 	}
 	// Nothing to reset in a store that does not exist; do not create one (an
-	// empty store dir would make the first Open refuse with ErrStoreWithoutShare).
+	// empty store dir would make the first OpenFor refuse with ErrStoreWithoutShare).
 	if _, err := os.Lstat(Dir(nodeConfigDir)); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

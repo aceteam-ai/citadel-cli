@@ -42,7 +42,9 @@ func printMeshControlPlane(w io.Writer, dir string, now time.Time) {
 			warnColor.Sprintf("🟡 STALE (%s)", detail))
 	default:
 		detail := "no live worker"
-		if marker != nil && !marker.LastCheckAt.IsZero() {
+		if marker != nil && marker.StatusUnavailable && !marker.LastCheckAt.IsZero() {
+			detail = "mesh status unavailable (worker last checked " + meshMarkerAge(now, marker.LastCheckAt) + " ago)"
+		} else if marker != nil && !marker.LastCheckAt.IsZero() {
 			detail = "worker last checked " + meshMarkerAge(now, marker.LastCheckAt) + " ago"
 		}
 		fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Control plane"),

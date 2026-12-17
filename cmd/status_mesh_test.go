@@ -61,6 +61,23 @@ func TestPrintMeshControlPlane(t *testing.T) {
 		}
 	})
 
+	t.Run("unknown with unavailable status", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := network.RecordMeshSessionObservation(dir, network.MeshSessionMarker{
+			LastCheckAt:       now,
+			LastMapUpdateAt:   now,
+			StatusUnavailable: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		printMeshControlPlane(&out, dir, now)
+		got := out.String()
+		if !strings.Contains(got, "unknown") || !strings.Contains(got, "status unavailable") {
+			t.Fatalf("unavailable output = %q", got)
+		}
+	})
+
 	t.Run("unknown with stale worker marker", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := network.RecordMeshSessionObservation(dir, network.MeshSessionMarker{
