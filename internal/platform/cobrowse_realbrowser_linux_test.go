@@ -37,7 +37,7 @@ func TestCobrowseRealBrowserSessionPDFDownload(t *testing.T) {
 		if r.URL.Path == "/letter.pdf" {
 			w.Header().Set("Content-Type", "application/pdf")
 			w.Header().Set("Content-Disposition", `attachment; filename="correction.pdf"`)
-			fmt.Fprint(w, pdf)
+			_, _ = w.Write([]byte(pdf))
 			return
 		}
 		fmt.Fprint(w, `<a id="letter" href="/letter.pdf">Download correction</a>`)
