@@ -37,7 +37,7 @@ func postureHandler(t *testing.T, base *citadelconfig.Permissions) (*ConfigHandl
 func runDeviceConfig(t *testing.T, h *ConfigHandler, cfg map[string]any) string {
 	t.Helper()
 	payload, _ := json.Marshal(cfg)
-	out, err := h.Execute(JobContext{}, &nexus.Job{Type: "APPLY_DEVICE_CONFIG", Payload: map[string]string{"config": string(payload)}})
+	out, err := h.Execute(JobContext{}, &nexus.Job{Type: "APPLY_DEVICE_CONFIG", SourceQueue: perNodeStreamQueue, Payload: map[string]string{"config": string(payload)}})
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}

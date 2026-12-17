@@ -241,6 +241,8 @@ def resolve_tools(which=shutil.which):
         'java': 'install a Java 11 or newer runtime',
         'osslsigncode': 'install osslsigncode 2.x (for example the distribution package)',
         'openssl': 'install OpenSSL 3.x',
+        'makensis': 'install NSIS 3.08 or newer',
+        '7z': 'install 7-Zip with NSIS archive support',
     }
     for name, hint in hints.items():
         found = which(name)
@@ -427,12 +429,13 @@ class Signer:
             jar = work / 'jsign.jar'
             with open(jar, 'xb') as output:
                 output.write(self._jar)
-            for name in archives:
-                results[name] = {'files': self._archive(
-                    runner, directory / name, work, jar, signing_env, plain_env)}
-            for name in installers:
-                results[name] = {'files': {name: self._single(
-                    runner, directory / name, work, jar, signing_env, plain_env)}}
+            for archive_name, installer_name in zip(archives, installers, strict=True):
+                archive_rows = self._archive(
+                    runner, directory / archive_name, work, jar, signing_env, plain_env)
+                results[archive_name] = {'files': archive_rows}
+                results[installer_name] = {'files': self._installer(
+                    runner, directory, tag, archive_name, installer_name,
+                    archive_rows, work, jar, signing_env, plain_env)}
         return results
 
     def _sign_and_verify(self, runner, path, work, jar, signing_env, plain_env):
@@ -484,12 +487,70 @@ class Signer:
         extracted.unlink()
         return signer_from_certificates(text, signer)
 
-    def _single(self, runner, path, work, jar, signing_env, plain_env):
-        scratch = work / 'setup.exe'
-        shutil.copyfile(path, scratch)
-        row = self._sign_and_verify(runner, scratch, work, jar, signing_env, plain_env)
-        _install(scratch, path)
-        return row
+    def _installer(self, runner, directory, tag, archive_name, installer_name,
+                   archive_rows, work, jar, signing_env, plain_env):
+        original = directory / installer_name
+        with original.open('rb') as source:
+            require(pe_certificate_table(source, original.stat().st_size) is None,
+                    'a Windows executable is already signed; reconcile manually')
+        arch = 'amd64' if '_windows_amd64' in archive_name else 'arm64'
+        require(f'_windows_{arch}_setup.exe' in installer_name,
+                'Windows installer architecture does not match its archive')
+        folder = work / arch
+        folder.mkdir()
+        signed_cli = folder / 'citadel.exe'
+        with zipfile.ZipFile(directory / archive_name) as archive:
+            info = archive.getinfo('citadel.exe')
+            require(0 < info.file_size <= MAX_PE, 'Windows installer source size is invalid')
+            with archive.open(info) as source, signed_cli.open('xb') as output:
+                shutil.copyfileobj(source, output, 65536)
+        require(sha256_file(signed_cli) == archive_rows['citadel.exe']['signed_sha256'],
+                'Windows installer source differs from signed archive')
+
+        nsis_temp = folder / 'nsis-temp'
+        nsis_temp.mkdir()
+        # NSIS inserts its temporary path into the finalize command. Refuse
+        # shell metacharacters in that path before NSIS can run the command.
+        require(re.fullmatch(r'[A-Za-z0-9_./-]+', str(nsis_temp)) is not None,
+                'Windows staging path contains unsupported characters')
+        uninstaller = folder / 'Uninstall.exe'
+        export_setup = folder / 'export-setup.exe'
+        build_env = dict(plain_env, TMPDIR=str(nsis_temp), CITADEL_NSIS_EXPORT=str(uninstaller))
+        runner.run([
+            self._tools['makensis'], '-V2', f'-DOUTPUT_FILE={export_setup}',
+            f'-DSOURCE_EXE={signed_cli}', f'-DVERSION={tag[1:]}',
+            '-DEXPORT_UNINSTALLER', 'windows/installer.nsi',
+        ], env=build_env, timeout=300)
+        require(uninstaller.is_file(), 'NSIS did not export its uninstaller')
+        uninstaller_row = self._sign_and_verify(
+            runner, uninstaller, work, jar, signing_env, plain_env)
+
+        setup = folder / 'setup.exe'
+        runner.run([
+            self._tools['makensis'], '-V2', f'-DOUTPUT_FILE={setup}',
+            f'-DSOURCE_EXE={signed_cli}', f'-DVERSION={tag[1:]}',
+            f'-DSIGNED_UNINSTALLER={uninstaller}', 'windows/installer.nsi',
+        ], env=dict(plain_env, TMPDIR=str(nsis_temp)), timeout=300)
+        setup_row = self._sign_and_verify(
+            runner, setup, work, jar, signing_env, plain_env)
+
+        extracted = folder / 'extracted'
+        extracted.mkdir()
+        runner.run([
+            self._tools['7z'], 'e', '-y', f'-o{extracted}', str(setup),
+            'citadel.exe', 'Uninstall.exe',
+        ], env=plain_env, timeout=300)
+        for member, row in (('citadel.exe', archive_rows['citadel.exe']),
+                            ('Uninstall.exe', uninstaller_row)):
+            path = extracted / member
+            require(path.is_file() and 0 < path.stat().st_size <= MAX_PE
+                    and sha256_file(path) == row['signed_sha256'],
+                    'Windows setup does not contain the signed executable')
+            require(self._verify(runner, path, work, plain_env) == row['signer_subject'],
+                    'Windows setup executable signer differs')
+        _install(setup, directory / installer_name)
+        return {installer_name: setup_row, 'citadel.exe': archive_rows['citadel.exe'],
+                'Uninstall.exe': uninstaller_row}
 
     def _archive(self, runner, path, work, jar, signing_env, plain_env):
         folder = work / 'archive'

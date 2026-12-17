@@ -11,8 +11,8 @@ import (
 )
 
 // Classify from the original stream entry, not a caller-supplied type. Fetch
-// capabilities, lane send literals, transcript cursors, document pages and
-// desktop input must disappear after ACK.
+// capabilities, lane send literals, transcript cursors, session search
+// queries, document pages and desktop input must disappear after ACK.
 var acknowledgeFileFetch = goredis.NewScript(`
 local entries = redis.call('XRANGE', KEYS[1], ARGV[2], ARGV[2])
 local kind = ''
@@ -29,7 +29,7 @@ if #entries > 0 then
   end
 end
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-if acknowledged == 1 and (kind == 'FILE_FETCH' or kind == 'OBJECT_PULL' or kind == 'LANE_OPERATION' or kind == 'SESSION_TRANSCRIPT_READ' or kind == 'DOCUMENT_PARSE' or kind == 'VNC_TYPE' or kind == 'VNC_ACTIONS') then redis.call('XDEL', KEYS[1], ARGV[2]) end
+if acknowledged == 1 and (kind == 'FILE_FETCH' or kind == 'OBJECT_PULL' or kind == 'LANE_OPERATION' or kind == 'SESSION_TRANSCRIPT_READ' or kind == 'SESSION_SEARCH' or kind == 'DOCUMENT_PARSE' or kind == 'VNC_TYPE' or kind == 'VNC_ACTIONS') then redis.call('XDEL', KEYS[1], ARGV[2]) end
 return acknowledged
 `)
 
@@ -52,6 +52,12 @@ func (c *Client) AckLaneOperationJob(ctx context.Context, queue, messageID strin
 // AckSessionTranscriptReadJob removes the original request entry, which holds
 // the page cursor and the node passcode, after terminal ACK.
 func (c *Client) AckSessionTranscriptReadJob(ctx context.Context, queue, messageID string) error {
+	return c.AckFileFetchJob(ctx, queue, messageID)
+}
+
+// AckSessionSearchJob removes the original request entry, which holds the
+// search query and the node passcode, after terminal ACK.
+func (c *Client) AckSessionSearchJob(ctx context.Context, queue, messageID string) error {
 	return c.AckFileFetchJob(ctx, queue, messageID)
 }
 

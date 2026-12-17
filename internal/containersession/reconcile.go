@@ -3,6 +3,7 @@ package containersession
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
 )
@@ -98,8 +99,22 @@ func (r *Runner) Reconcile(ctx context.Context, snapshot declaredsession.Snapsho
 		dec := Decide(d, obs, volume, r.sleepRequested(d.Name))
 		o := Outcome{Decision: dec}
 		if dec.Wake {
-			if _, werr := r.Wake(ctx, d); werr != nil && !errors.Is(werr, ErrAlreadyRunning) {
-				o.Err = werr
+			if d.Toolchain != nil {
+				check := r.ToolchainPreflight
+				if check == nil {
+					check = func(ctx context.Context, d declaredsession.Declaration) error {
+						_, err := declaredsession.CheckToolchain(ctx, d)
+						return err
+					}
+				}
+				checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+				o.Err = check(checkCtx, d)
+				cancel()
+			}
+			if o.Err == nil {
+				if _, werr := r.Wake(ctx, d); werr != nil && !errors.Is(werr, ErrAlreadyRunning) {
+					o.Err = werr
+				}
 			}
 		}
 		out = append(out, o)

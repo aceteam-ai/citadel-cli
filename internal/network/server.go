@@ -5,6 +5,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -68,8 +69,33 @@ type NetworkServer struct {
 	// startMu serializes Redial and Reauth. Both end in the backend's Start,
 	// and concurrent Start calls race: the loser can shut down the control
 	// client the winner just started, discarding a freshly applied authkey.
+	// The healer's Try variants take it with TryLock and give up when it is
+	// busy. Once a Start is running its goroutine holds startMu until the
+	// backend really returns, so a hung TUN Start (which takes no context)
+	// blocks later starts but never the caller's tick.
 	startMu sync.Mutex
+
+	// reauthMu guards reauthPendingUntil, the end of the window after a
+	// successful Reauth during which a Redial would restart the control
+	// client and discard the still-connecting authkey login. It is a
+	// separate lock so status readers never wait behind startMu.
+	reauthMu           sync.Mutex
+	reauthPendingUntil time.Time
+
+	// now is a test seam for the reauth window. Nil means time.Now.
+	now func() time.Time
 }
+
+// errMeshStartBusy is returned by TryRedial/TryReauth when another Start is
+// already in flight. The healer treats it as "no recovery this tick" rather
+// than waiting behind a call it cannot bound.
+var errMeshStartBusy = errors.New("mesh backend start already in progress")
+
+// errMeshReauthPending is returned by Redial/TryRedial while a just-applied
+// authkey login may still be in flight. Re-dialing would restart the control
+// client and discard the login, and the healer's one-key-per-streak guard
+// would then block a retry.
+var errMeshReauthPending = errors.New("mesh authkey login may still be in flight")
 
 // Mode reports which transport this server ended up on. Commands print it so
 // a user can tell machine-wide mode from userspace at a glance.
@@ -598,30 +624,141 @@ func (s *NetworkServer) BackendStatus(ctx context.Context) (*ipnstate.Status, er
 // Redial asks the running backend to re-establish its control/map session
 // without changing credentials. Used by the mesh session healer before any
 // authkey fallback.
+//
+// The backend pointer is copied under the state lock, which is released before
+// Start runs: a hung TUN Start must not stall Disconnect or every other status
+// reader.
 func (s *NetworkServer) Redial(ctx context.Context) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if s.backend == nil {
-		return fmt.Errorf("not connected to network")
-	}
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
-	return s.backend.Redial(ctx)
+	if s.reauthPending() {
+		return errMeshReauthPending
+	}
+	backend, err := s.currentBackend()
+	if err != nil {
+		return err
+	}
+	return backend.Redial(ctx)
 }
 
 // Reauth applies a fresh authkey to the running backend in place, preserving
 // the machine key (and therefore the node's IP) and every open listener.
 func (s *NetworkServer) Reauth(ctx context.Context, authKey string) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if s.backend == nil {
-		return fmt.Errorf("not connected to network")
-	}
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
-	return s.backend.Reauth(ctx, authKey)
+	backend, err := s.currentBackend()
+	if err != nil {
+		return err
+	}
+	if err := backend.Reauth(ctx, authKey); err != nil {
+		return err
+	}
+	s.noteReauthApplied()
+	return nil
+}
+
+// TryRedial is Redial for the healer: it refuses instead of waiting when a
+// Start is already in flight, and it returns when ctx is done even if the
+// backend's Start ignores cancellation. The goroutine keeps startMu until
+// Start really returns, so a later Try cannot start a concurrent one.
+func (s *NetworkServer) TryRedial(ctx context.Context) (bool, error) {
+	return s.tryStart(ctx, func() error {
+		if s.reauthPending() {
+			return errMeshReauthPending
+		}
+		return nil
+	}, func(backend Backend) error { return backend.Redial(ctx) })
+}
+
+// TryReauth is Reauth for the healer; see TryRedial.
+func (s *NetworkServer) TryReauth(ctx context.Context, authKey string) (bool, error) {
+	return s.tryStart(ctx, nil, func(backend Backend) error {
+		reauthErr := backend.Reauth(ctx, authKey)
+		// Record the window before the goroutine releases startMu. A Redial
+		// already waiting for the lock must not slip in between the backend
+		// returning and the window being written: Start returns before the
+		// authkey login has necessarily settled, and a Redial would restart
+		// the control client and discard it. This also covers a login that
+		// outlived the tick deadline and is still running in the background.
+		if reauthErr == nil || errors.Is(reauthErr, context.Canceled) || errors.Is(reauthErr, context.DeadlineExceeded) {
+			s.noteReauthApplied()
+		}
+		return reauthErr
+	})
+}
+
+func (s *NetworkServer) tryStart(ctx context.Context, preflight func() error, start func(Backend) error) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !s.startMu.TryLock() {
+		return false, errMeshStartBusy
+	}
+	if preflight != nil {
+		if err := preflight(); err != nil {
+			s.startMu.Unlock()
+			return false, err
+		}
+	}
+	backend, err := s.currentBackend()
+	if err != nil {
+		s.startMu.Unlock()
+		return false, err
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer s.startMu.Unlock()
+		done <- start(backend)
+	}()
+	select {
+	case err := <-done:
+		return true, err
+	case <-ctx.Done():
+		return true, ctx.Err()
+	}
+}
+
+// clock is the clock used for the reauth window.
+func (s *NetworkServer) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// noteReauthApplied starts the window in which a Redial must not restart the
+// control client: the authkey login has been submitted but may not have
+// completed. Callers hold startMu, so a Redial cannot interleave.
+func (s *NetworkServer) noteReauthApplied() {
+	s.reauthMu.Lock()
+	s.reauthPendingUntil = s.clock().Add(meshHealReauthGrace)
+	s.reauthMu.Unlock()
+}
+
+// reauthPending reports whether a Redial right now would clobber a login that
+// may still be in flight.
+func (s *NetworkServer) reauthPending() bool {
+	s.reauthMu.Lock()
+	defer s.reauthMu.Unlock()
+	if s.reauthPendingUntil.IsZero() {
+		return false
+	}
+	if s.clock().Before(s.reauthPendingUntil) {
+		return true
+	}
+	s.reauthPendingUntil = time.Time{}
+	return false
+}
+
+// currentBackend returns the live backend without holding the state lock
+// across a backend call.
+func (s *NetworkServer) currentBackend() (Backend, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.backend == nil {
+		return nil, fmt.Errorf("not connected to network")
+	}
+	return s.backend, nil
 }
 
 // KeepAlive triggers Tailscale control plane activity to keep Headscale's lastSeen fresh.

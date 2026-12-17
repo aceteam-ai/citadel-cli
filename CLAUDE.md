@@ -31,6 +31,22 @@ So, when adding to this file:
 
 ## Project Overview
 
+`newHarnessSeatRoot` owns explicit local registry metadata commands; the owner
+resolver refuses privileged or mismatched callers. These commands do not probe
+or launch a harness. Add/enable require terminal input; add creates a disabled
+declaration and prints, never executes, login instructions. `isHarnessSeatCLI`
+scopes the startup exemption after run-profile admission. See
+`internal/harnessseat/README.md` for the incomplete
+seat-registry boundary and focused tests.
+`seatCLIHoldReasons` keeps probe/admission holds explicit: initial seat identity
+is the local directory, not proof of a unique vendor account. A saved digest
+cannot clear the current Codex unknown-identity hold.
+
+`harnessseat.reconcileProbeObservation` owns the internal, unwired status-result
+metadata handoff: exact identity and snapshot fencing, salted account binding,
+duplicate refusal and preservation of local enable/policy. It is not a probe,
+freshness attestation or launch authorization.
+
 `housekeeping.Plan` owns the pure, supplied-metadata dry-run policy receipt.
 `newHousekeepingCommand` exposes only the stdin-driven `housekeeping plan` leaf;
 `isHousekeepingPlanCommand` scopes its startup exemption after profile admission.
@@ -40,6 +56,16 @@ publish remote cleanup authority. See `docs/housekeeping-plan.md` for that bound
 cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit handle-free settlement may clear a pending run. No caller or
 timer currently invokes it, and no cache/worktree deletion is enabled.
+
+`streamserve.Run` (`internal/stream/serve`) owns the stream host behind `citadel stream serve`
+(#1353): `LoadDefinitions` decides which local definitions load (digest, this node's own org and
+fabric node id, the `stream.yaml` allowlist via `config.LoadStreamSettingsStrict`, a pinned local
+pack), and `runner.commit` writes alerts, source positions and `rules.Engine.Snapshot` in one
+fsynced transaction, which is what makes a kill -9 replay neither duplicate nor lose a file line.
+`tailer` owns rotation by inode. `Permissions.Streams` is default off and changed only by `citadel
+permission streams`; `cmd.streamSupervisor` (wired in `runWork` only) starts, backs off and stops
+the child on that live gate. Nothing leaves the node yet. See `docs/stream-host.md`; tests in
+`internal/stream/serve` re-exec a real host for the SIGKILL case.
 
 `sessiontranscript.Reader` owns local, tail-first transcript paging for bound Claude Code
 and Codex lanes (`citadel sessions show`), and `sessiontranscript.OpenSession` owns which
@@ -218,6 +244,9 @@ working copy uses Chromium's mock key (the Linux basic-password-store posture),
 while the at-rest sealed profile is unchanged. The
 decision logic is untagged and tested on Linux (`cobrowse_macos_logic_test.go`);
 the real-browser macOS acceptance is manual until CI has a macOS job.
+`platform.CobrowseHostInfo` owns the per-OS requirement list (`cobrowseRequirementsFor`)
+that the COBROWSE_SESSION status list and `local_cobrowse_status` report as `host`; it is
+static (no discovery, no engine call, no local paths) and names the host runner only.
 
 Browser account sign-in and sync are disabled per launch with
 `--allow-browser-signin=false` and `--disable-sync` in `buildChromeArgs` and
@@ -619,8 +648,9 @@ cannot, including any dir whose marker is present but unreadable or damaged, and
 clean. A persistent session's teardown returns a working-dir removal failure. `TestRealBrowserPersistentProfileRoundTrip`
 is the real-browser acceptance (Windows Chrome and Edge, Linux Chrome).
 
-`botprofile.Open` owns the unattended bot-profile store (#1761, epic #1757 C3):
-`<node config dir>/bot-profiles/`, sealed through `cobrowseprofile.OpenSealedHandle`
+`botprofile.OpenFor` owns the unattended bot-profile store (#1761, epic #1757 C3,
+gate #1762 C4): `<node config dir>/bot-profiles/`, sealed through
+`cobrowseprofile.OpenSealedHandle`
 (same archive, lock and atomic write; only the `Sealer` key source differs). The
 key is `deriveKey` over the node share (`loadOrCreateNodeShare`, a refuse-never-repair
 0600 file in a 0700 dir) and an AceTeam share from a `ShareProvider`; the sealer
@@ -631,8 +661,36 @@ not exist yet; every `os.Root` handler (FILE_FETCH, template inputs, mediainput,
 memorygit) and every walker calls it. A share this process did not create is never
 adopted (`ErrNodeShareContested`). Recovery is deleting `bot-profiles/`, which
 crypto-shreds every bot profile.
+`botprofile.OpenFor` is the only exported opener (`openStore` does the work): it
+runs `botprofile.Authorize` first, so `ErrBotProfileRestricted` is returned before
+any node share, store dir or blob exists unless the request is a MEETING_JOIN
+whose `JobIdentityID` equals the profile's identity, or a live
+`botprofile.SignInSession` (built only by the unexported `newSignInSession`,
+capped by `MaxSignInLifetime`). No production code mints a sign-in session yet.
+The future entry point must verify owner/admin evidence and call `CheckAction`
+for each action using the actual actor. The production MEETING_JOIN caller must
+fill `JobIdentityID` from the authenticated job payload, never from the same
+source as `Identity`. No production MEETING_JOIN caller is wired yet. `bot_probe` is reserved and refused
+until the probe (#1763) supplies evidence bound to the identity. Generic
+co-browse surfaces call `jobs.RestrictGenericCobrowse` and refuse a bot profile
+with the same error. The name reservation there is defense in depth only: the
+separate `bot-profiles/` directory, enforced by `DenyPath`, is the real barrier.
 The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `jobprivacy` redaction. `internal/botprofile` tests pin the construction.
+
+`botprobe.Check` owns the bot_probe signed-in verdict (citadel-cli#1763, epic
+#1757 C5): one navigation to the provider's account page through a `Navigator`
+(C2's session runner wires it) and a tri-state verdict `signed_in` / `signed_out`
+/ `unknown`. `signed_in` needs positive evidence, never just "no redirect":
+Google is signed in only on the `myaccount.google.com` home (`/` or `/u/<n>/`)
+and signed out on `accounts.google.com` or the `/intro` landing; Microsoft is
+signed in only under `outlook.office.com/mail` and signed out on
+`login.microsoftonline.com`, `login.live.com` or `login.microsoft.com`. Any other
+path on an account host is `unknown`. `Classify` fails closed to `unknown`
+(exact hosts only, https, no userinfo or nonstandard port). A `Verdict` carries
+only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
+the observed final URL is consumed for classification and dropped, and the
+navigation error text names no URL.
 
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
@@ -805,7 +863,23 @@ The release script handles:
 
 **Why this matters:** The `citadel update` auto-updater downloads `checksums.txt` to verify binary integrity. If checksums are missing, nodes see `checksum fetch failed with status: 404 Not Found` and can't update.
 
-**Draft release order.** CI builds the unsigned draft; the maintainer then runs,
+**Release branch.** Each release is cut onto its own `release/vX.Y.Z` branch,
+so main never freezes and never carries the version bump (main's `VERSION` file
+is informational). `scripts/release.sh --cut X.Y.Z` (`release_draft.cut`)
+requires green checks at fresh `origin/main`, refuses an existing branch, tag
+or release, pushes the branch and opens a VERSION-only bump PR into it. Merge
+any release fix into the branch before that bump PR. `release_draft.release_branch`
+derives the branch from the tag, and `clean_release_branch` makes every stage
+(CI draft, Apple, Windows, sign, publish) require a clean checkout equal to
+fresh `origin/release/vX.Y.Z`, a CI run with that `head_branch`, and a bump PR
+whose base is that branch. Never run a stage from main. The `--legacy` engine is
+unchanged and still tags from main. The cut, the draft and every signing stage
+also refuse unless `release/vX.Y.Z` has the admin-set ruleset
+(`release_draft.require_release_ruleset`), and sign requires the checkout to equal
+the draft's source commit exactly. Tags now sit on release branches that main never
+reaches, so `build.sh`/`build.ps1` label dev builds from the newest `v*` tag. See [docs/release-signing.md](docs/release-signing.md).
+
+**Draft release order.** After the cut and bump merge, CI builds the unsigned draft; the maintainer then runs,
 in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
 (`scripts/sign-windows-draft.sh`), `scripts/release.sh --sign-draft`, then
 `--publish-draft`. The two platform stages may swap places, and neither is
@@ -1321,6 +1395,16 @@ API mode can only acknowledge through the proxy. `laneinventory` adds a bounded
 `transcript` summary per lane through `Deps.Transcript`. See
 `docs/session-transcript-reader.md`. Tests: `internal/worker/session_transcript_read*_test.go`,
 `internal/laneinventory/transcript_test.go`.
+
+`sessiontranscript.OpenAntigravity` owns the Antigravity reader's one allowed path per
+binding (`allowedRel`: `.local/state/antigravity/conversations/<conversation id>.db`, nothing
+else in the state directory), opens it read only (`mode=ro` and `query_only`), and pages by
+an `a1.<time_created>.<row id>.<check>` cursor (`antigravity_db.go`,
+`reader_antigravity.go`). The OAuth token, history file, artifacts and the database's
+sidecars never match, and the opener never lists the directory or follows a link at the
+bound path. `antigravityAdapter` maps the synthetic conversation shape and reports
+`degraded` for another version or shape. No real Antigravity database was read; lane
+binding and presence are still separate work.
 
 `sessiontranscript.OpenOpencode` owns the opencode reader's one allowed path (`allowedRel`:
 the default data directory's `opencode.db`, nothing beside it) and opens it read only
@@ -2544,9 +2628,10 @@ the engine takes an endpoint and a per-run bridge forwarder exists. See
 
 `cmd/run_job_template_ops.go` remains the workspace/hash/receipt adapter;
 `cmd/template_builtin_papercraft.go`, `template_builtin_audio_mix.go`,
-`template_builtin_papercraft_scene.go` and `template_builtin_papercraft_scene_v2.go`
-own the four production registry entries: `papercraft-render`, `audio-mix`,
-`papercraft-scene-render` and `papercraft-scene-render-v2`. The scene owners
+`template_builtin_papercraft_scene.go`, `template_builtin_papercraft_scene_v2.go`
+and `template_builtin_storyboard.go` own the five production registry entries:
+`papercraft-render`, `audio-mix`, `papercraft-scene-render`,
+`papercraft-scene-render-v2` and `storyboard-render`. The scene owners
 assemble their separately embedded shells and delegate to the same papercraft
 capture lifecycle; v2 also validates its embedded theme registry. The render and
 audio paths invoke fixed argv directly, never a shell. `papercraft-render` shares
@@ -3234,9 +3319,11 @@ A store is refused unless it is an absolute, existing directory that is not a
 symlink, whose symlink-resolved path (the one that reaches the compose volume
 entry, so it is checked again for `:`, control characters and a filesystem root)
 is not world-writable and is owned by the user running Citadel (or allowed by the
-flag), and whose ancestors are not other-writable and non-sticky (or
-group-writable, non-sticky and owned by someone else; group membership is not
-inspected). An owned, writable store is `Owned`; anything else (a
+flag), and whose ancestors are not other-writable and non-sticky. A
+group-writable, non-sticky ancestor the running user owns is accepted only when
+its group is the process's effective group (the private-group norm); one owned by
+someone else -- the shared setgid cache tree the feature targets -- is accepted
+only under `model_store_allow_foreign_owner` (#2238). An owned, writable store is `Owned`; anything else (a
 foreign owner, or a directory its owner cannot write) is mounted read-only and
 never written, indexed, garbage-collected or evicted. Windows has no uid or
 meaningful mode bits (`model_store_stat_windows.go`), so there the flag is
@@ -3251,14 +3338,24 @@ file of the same name never satisfies it) and the repo tree's sizes, which
 describe the default branch, are not applied to it. `ModelStore.SnapshotFiles`
 lists a snapshot's files so GGUF selection (`ggufStoreDir`, `ggufRepoFiles`)
 resolves a repo id in a hub store; `ggufStoreDir` goes through `modelStoreFor`, so
-a refused store errors instead of scanning the default directory.
+a refused store errors instead of scanning the default directory. A repo-id
+lookup narrows the store walk to the directories holding the repo's files, so a
+large shared hub cache around the repo cannot hit the scan bound; when the repo
+has a root-level file the walk is the whole store, once (#2238).
 `jobs.gateModelStore` makes `MODEL_CACHE_PULL` a no-op when every requested file
 is present and verified (a known size from the repo tree when no revision is
 pinned, or a sha256 the payload's `sha256` map pins; a file with neither is
 unverified, which is how a zero-byte bonsai file is caught), refuses when the
-store is read-only, and lets only an owned flat store reach the downloader. The
-pull passes the gated `store.Root` to the disk preflight and the downloader and
-never re-resolves it. `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
+store is read-only, and lets only an owned flat store reach the downloader.
+A payload `revision` or `sha256` pin with an unreachable repo tree is refused
+rather than downloaded from the default branch, and the same pins are refused
+outright when no `model_store` is configured (the default store verifies
+nothing). Under a pinned revision with no sha256, existence in
+`snapshots/<commit>` is the verification -- only as honest as the store's local
+`refs/<name>` file when the revision names a branch, so pin a sha256 when the
+verification must not rest on the ref file (#2238). The pull passes the gated
+`store.Root` to the disk preflight and the downloader and never re-resolves it,
+and `MODEL_CACHE_EVICT` deletes from the gated root the same way (#2238). `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
 resolved root for read-only callers (they fall back to the default on a refusal,
 so nothing that writes may use them); the default dirs remain
 `llamaCppCacheDirFn` and `defaultBonsaiCacheDir`.
@@ -3276,8 +3373,9 @@ file that never references the variables is upgraded in place when it is an
 unedited older template, else the start refuses (`ComposeConsumesModelStore`).
 The fields must be modeled in `cmd.CitadelManifest` AND both `internal/jobs`
 manifest structs; `TestUpdateManifest_PreservesModelStore` pins it. Not done yet:
-download into an owned hub-layout store, hub-aware GGUF selection, and cache
-index, GC or hotswap sizing for a configured store (all treat it as unmanaged).
+download into an owned hub-layout store, downloading a pinned revision (the gate
+refuses it), and cache index, GC or hotswap sizing for a configured store (all
+treat it as unmanaged).
 
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
@@ -3831,6 +3929,15 @@ store-injected `ensureNodeIdentityWithStore` so its smoke test stays hermetic
 with `/etc/citadel/config.yaml`). `LLMInferenceHandler.WithSigner` remains the
 override seam for tests.
 
+`prepareDeviceAuthIdentity` owns the default-off certificate opt-in shared by
+`runDeviceAuthFlow` and `ccStartDeviceAuthIdentityFlowWith`; it opens no identity
+state without that opt-in. `persistLoginIdentityBundle` owns bundle validation.
+`deviceEnrollmentHostname` keeps the operator display name for these enrollment
+and reclaim paths even when a certificate UID is accepted. `Store.InspectCertificate`
+reports local presence/SPKI evidence, not remote verification. See
+[docs/enrollment-certificates.md](docs/enrollment-certificates.md) for fallback,
+current-token admission and the still-open leafless bootstrap requirement.
+
 **Residual, documented (not closed here):** the legacy read-through SOURCE is
 still invoker-scoped (`platform.ConfigDir()`), so a systemd-root `citadel work`
 whose `ConfigDir()` (`/etc/citadel`) holds no key, running with signing enabled
@@ -4280,6 +4387,45 @@ response bodies must never appear in continuation logs. Both local index CLI
 entry points report `PARTIAL` when any file fails. Tests in
 `embedding_handler_test.go`, `embedding_batch_test.go`, and `file_index_test.go`
 pin these boundaries without reaching a live TEI service or index.
+
+`doctext.KindOf` owns which files `FileIndexHandler.Execute` treats as documents
+(PDF and DOCX, by extension) rather than raw text, and `doctext.Extract` owns
+the bounded text-layer read. It never OCRs. PDF is parsed in a child process:
+`doctext.RunChildIfRequested` (first call in `cmd/citadel/main.go`) turns this
+same binary into the child, and `extractPDFInChild` owns the parent side, a
+one-child-at-a-time semaphore held until the child is reaped, the wall-clock
+kill (process group, or a kill-on-close job object on Windows), the stdout cap
+and the minimal child environment. The memory bound belongs to the child:
+`startMemoryGuard` exits it past `ChildMemoryCeiling` on every OS,
+`applyHardMemoryLimit` adds an RLIMIT_DATA backstop (enforced on Linux, best
+effort on macOS) and the Windows job object caps process memory; there is a
+short window on Windows before the child joins the job. A child killed by any of
+these is `ErrExtractorFailed`, one that rejects the file is `ErrMalformed`, one
+past the deadline is `ErrTimeout`; each is `files_failed` and never aborts the
+walk. DOCX stays in-process, bounded by `docxEntryCount` (checked before the
+archive index is built), the inflated-entry cap, the nesting cap and
+`appendCapped`, the single place the output cap is enforced. `max_doc_bytes` is
+clamped to `doctext.MaxFileBytesCeiling`. A document with no text is
+`doctext.ErrNoText`: `Execute` counts it as `files_no_text_layer`, never indexes
+it and drops that path's earlier rows. A corrupt, timed-out or too-large
+replacement of an indexed document keeps the earlier version's rows, as a text
+file does, because prune removes only vanished paths. `hashDocumentIndexFile`
+over the raw file is the skip identity, and `nodeindex.Store`
+`SetDocumentOutcomeContext` remembers an outcome by that hash so an unchanged
+file is not parsed again on later runs (`doctext.ChildStarts` lets tests prove
+it). `doctext.Remember` owns which outcomes qualify: only a child that ran to
+completion and rejected the file, a no-text document, or the child's own
+memory-ceiling exit. A timeout, signal death, unknown exit code, unstartable or
+mis-wired child is transient and never remembered; remembered `failed` rows also
+expire (`failedOutcomeTTL`) and `doctext.Version` is part of the hash. The child
+is `selfExe` (`/proc/self/exe` on Linux, so a binary replaced by an update cannot
+change which build runs), carries a marker env var and its own deadline, and on
+Linux dies with the worker (`Pdeathsig`); a binary started as a child that never
+called `RunChildIfRequested` exits with a message instead of running as one. `UpsertFileExtractedContext` records the method per file
+(`indexed_files.extraction`, added by `ensureExtractionColumn`, which tolerates
+concurrent first opens). Fixtures come from `doctexttest`; the safety bounds are
+pinned by `child_test.go` and `doctext_test.go`, and any test package that
+indexes PDFs needs a `TestMain` calling `RunChildIfRequested`.
 
 ### Job-scoped GPU reserve/evict/restore (citadel #832)
 

@@ -20,7 +20,9 @@ query methods. This field mask protects benign pages only: a page controls its
 own content and can deliberately paint a secret elsewhere or delay styling.
 Same-origin child frames are masked in their own isolated worlds.
 Cross-origin frames remain visible and are captured unmasked until #2060. A
-closed shadow root present before mask installation refuses capture; one created
+frame with an opaque origin, including a sandboxed frame without same-origin
+permission, has the same unmasked capture limit.
+A closed shadow root present before mask installation refuses capture; one created
 after installation does not stop later captures and its contents are unmasked.
 A new open root is masked and its first stream image is replaced with a fresh
 capture after verification. PDF plugins and cross-origin object or embed

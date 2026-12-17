@@ -68,8 +68,11 @@ type cdpClient struct {
 	onFrame       func(screencastFrame)
 	frameQueue    chan screencastFrame
 	unsafeCapture atomic.Bool
-	needsMask     atomic.Bool
-	openRootIDs   map[int]struct{} // read loop only
+	// captureUnavailable tells the viewer to clear its last verified image
+	// while a new frame cannot pass the mask guard.
+	captureUnavailable atomic.Bool
+	needsMask          atomic.Bool
+	openRootIDs        map[int]struct{} // read loop only
 
 	// metaMu guards CSS viewport dimensions used by the input path. A
 	// screencast event or the idle-page fallback supplies them.
@@ -378,6 +381,7 @@ func (c *cdpClient) captureBecameUnsafe(method string, raw json.RawMessage) bool
 }
 
 func (c *cdpClient) forwardVerifiedFrames() {
+	failures := 0
 	for {
 		select {
 		case <-c.done:
@@ -429,12 +433,30 @@ func (c *cdpClient) forwardVerifiedFrames() {
 			cancel()
 			if err != nil {
 				// This frame has not passed the capture guard. A DOM read may time
-				// out or race an iframe navigation; retry a full mask pass on the
-				// next frame without ending the viewer or forwarding this image.
+				// out or race an iframe navigation. Keep the viewer unavailable
+				// and back off retries instead of spinning on every repaint.
+				c.captureUnavailable.Store(true)
+				failures++
+				backoff := 100 * time.Millisecond << min(failures-1, 4)
 				c.needsMask.Store(true)
+				// Retry even when the page stops repainting. Keep only the latest
+				// pending frame; Verify captures a fresh image after masking.
+				timer := time.NewTimer(backoff)
+				select {
+				case <-timer.C:
+					select {
+					case c.frameQueue <- frame:
+					default:
+					}
+				case <-c.done:
+					timer.Stop()
+					return
+				}
 				continue
 			}
 			if !c.unsafeCapture.Load() && !c.needsMask.Load() {
+				failures = 0
+				c.captureUnavailable.Store(false)
 				c.onFrame(frame)
 			}
 		}
@@ -655,6 +677,16 @@ func mouseButton(b string) string {
 // attachment), independent of any prior stopScreencast.
 func (c *cdpClient) Close() {
 	c.closeOnce.Do(func() {
+		c.maskMu.Lock()
+		guard := c.maskGuard
+		c.maskMu.Unlock()
+		if guard != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			guard.Stop(func(method string, params map[string]any) (map[string]any, error) {
+				return c.command(ctx, method, params)
+			})
+			cancel()
+		}
 		c.writeMu.Lock()
 		_ = c.conn.Close()
 		c.writeMu.Unlock()

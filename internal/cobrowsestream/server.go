@@ -68,15 +68,18 @@ type TargetSession interface {
 	CloseTarget(id, target string) error
 }
 
+// FileChooserSession can report a pending chooser to an authenticated viewer.
+// The report alone grants no file attach authority.
+type FileChooserSession interface {
+	Session
+	FileChooser(id string) (FileChooserMessage, bool)
+}
+
 // FileAttachSession is a Session that lets the viewer answer the page's
 // pending file chooser with a staged file (citadel-cli#1723). A Session without
-// it gets no file_chooser frames and ignores file_attach input.
+// it ignores file_attach input, even if it reports a read-only chooser.
 type FileAttachSession interface {
-	Session
-	// FileChooser reports the pending chooser and the staged files the viewer
-	// may attach. ok is false when there is nothing to offer right now (no
-	// chooser, no control, or Files not permitted).
-	FileChooser(id string) (FileChooserMessage, bool)
+	FileChooserSession
 	// AttachStagedFile fills the chooser's input with one staged file. reason
 	// is empty on success, else a fixed code (see FileAttachResult).
 	AttachStagedFile(ctx context.Context, id string, backendNodeID int, stagedName string) (reason string)
@@ -268,7 +271,10 @@ func (s *Server) Start() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(StreamPath, s.guardLocalhost(s.handleStream))
-	mux.HandleFunc(HealthPath, s.handleHealth)
+	// /health is guarded too (citadel-cli#1872): a DNS-rebinding page or a
+	// browser on the node must not read {"active":N}. Remote mesh peers still
+	// pass, exactly as for the stream route.
+	mux.HandleFunc(HealthPath, s.guardLocalhost(s.handleHealth))
 
 	s.httpServer = &http.Server{
 		Handler: mux,

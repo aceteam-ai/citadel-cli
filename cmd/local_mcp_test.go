@@ -278,6 +278,9 @@ func TestLocalMCPStdioMakesNoOutboundCalls(t *testing.T) {
 	if content, _ := toolResult(t, second["9"]); !strings.Contains(firstText(content), "Test Harness") {
 		t.Errorf("status should name the connected agent: %v", second["9"])
 	}
+	if content, _ := toolResult(t, second["9"]); !strings.Contains(firstText(content), `"requirements"`) {
+		t.Errorf("status should state this OS's co-browse requirements (citadel-cli#1548): %v", second["9"])
+	}
 
 	data, err := os.ReadFile(filepath.Join(ownerDir, "local-cobrowse-owner.json"))
 	if err != nil || !strings.Contains(string(data), "Test Harness") {

@@ -17,6 +17,7 @@ type TviewDashboard struct {
 
 	// UI components
 	mainFlex    *tview.Flex
+	header      *tview.TextView
 	nodeInfo    *tview.TextView
 	vitals      *tview.TextView
 	gpuInfo     *tview.TextView
@@ -126,8 +127,9 @@ func (d *TviewDashboard) buildUI() {
 		AddItem(d.gpuInfo, 0, 1, false).
 		AddItem(d.services, 0, 1, false)
 
+	d.header = d.createHeader()
 	d.mainFlex = tview.NewFlex().SetDirection(tview.FlexRow).
-		AddItem(d.createHeader(), 3, 0, false).
+		AddItem(d.header, 3, 0, false).
 		AddItem(topRow, 8, 0, false).
 		AddItem(middleRow, 10, 0, false).
 		AddItem(d.peers, 0, 1, false).
@@ -140,17 +142,45 @@ func (d *TviewDashboard) createHeader() *tview.TextView {
 	header := tview.NewTextView().
 		SetDynamicColors(true).
 		SetTextAlign(tview.AlignCenter)
-	header.SetText(fmt.Sprintf("\n[::b]⚡ CITADEL STATUS[::-] [gray](%s)[-]", d.data.Version))
+	header.SetText(d.headerText())
 	return header
 }
 
+// headerText promotes a persistent backend refusal above the normal title, so
+// a node that is ONLINE to the mesh but refused by the backend is the first
+// thing an operator sees rather than a buried Backend: row.
+func (d *TviewDashboard) headerText() string {
+	title := fmt.Sprintf("\n[::b]⚡ CITADEL STATUS[::-] [gray](%s)[-]", d.data.Version)
+	refusal, ok := backendRefusalFor(d.data)
+	if !ok {
+		return title
+	}
+	return fmt.Sprintf("%s\n[red::b]⚠ %s[-]\n[red]%s %s[-]",
+		title, tview.Escape(refusal.Headline()), tview.Escape(refusal.Causes()), tview.Escape(refusal.Remedy()))
+}
+
 func (d *TviewDashboard) updateUI() {
+	d.updateHeader()
 	d.updateNodeInfo()
 	d.updateVitals()
 	d.updateGPU()
 	d.updateServices()
 	d.updatePeers()
 	d.updateStatusBar()
+}
+
+func (d *TviewDashboard) updateHeader() {
+	if d.header == nil {
+		return
+	}
+	height := 3
+	if _, ok := backendRefusalFor(d.data); ok {
+		height = 6
+	}
+	if d.mainFlex != nil {
+		d.mainFlex.ResizeItem(d.header, height, 0)
+	}
+	d.header.SetText(d.headerText())
 }
 
 func (d *TviewDashboard) updateNodeInfo() {
@@ -164,7 +194,11 @@ func (d *TviewDashboard) updateNodeInfo() {
 	if nodeIP == "" {
 		nodeIP = "-"
 	}
-	org := d.data.OrgID
+	nodeID := d.data.NodeID
+	if nodeID == "" {
+		nodeID = "-"
+	}
+	org := orgDisplay(d.data.OrgName, d.data.OrgID)
 	if org == "" {
 		org = "-"
 	}
@@ -178,11 +212,12 @@ func (d *TviewDashboard) updateNodeInfo() {
 	}
 
 	sb.WriteString(fmt.Sprintf(" [yellow]Node:[-]         %s\n", nodeName))
+	sb.WriteString(fmt.Sprintf(" [yellow]Node ID:[-]      %s\n", tview.Escape(nodeID)))
 	sb.WriteString(fmt.Sprintf(" [yellow]IP:[-]           %s\n", nodeIP))
 	if d.data.Server != "" {
 		sb.WriteString(fmt.Sprintf(" [yellow]Server:[-]       %s\n", tview.Escape(d.data.Server)))
 	}
-	sb.WriteString(fmt.Sprintf(" [yellow]Organization:[-] %s\n", org))
+	sb.WriteString(fmt.Sprintf(" [yellow]Organization:[-] %s\n", tview.Escape(org)))
 	if len(d.data.Tags) > 0 {
 		sb.WriteString(fmt.Sprintf(" [yellow]Tags:[-]         %s\n", strings.Join(d.data.Tags, ", ")))
 	}

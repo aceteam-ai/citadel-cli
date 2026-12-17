@@ -162,7 +162,9 @@ Every staged input reference **must** carry `expected_sha256` and
 requires exactly one `storyboard.json`, one `timings.json`, one `narration.wav`,
 and only the `media/*` PNG/JPEG files referenced by the storyboard. It rejects
 extra files, symlinks, missing media, more than 64 frames, an image larger
-than 16 MiB, or an image whose dimensions are not landscape 16:9. Narration
+than 16 MiB, a corrupt image or one whose bytes do not match its extension, an
+image larger than 3840×2160, or an image whose dimensions are not landscape
+16:9. Narration
 is a regular WAV file of at least 44 bytes and at most 128 MiB. Each JSON file
 is capped at 1 MiB, rejects duplicate and noncanonical keys, and uses a closed
 schema. The storyboard form is:
@@ -173,7 +175,9 @@ schema. The storyboard form is:
 
 `beats` has 1–32 entries, each with 1–64 frames, with a total of no more than
 64 frames. `media` is a canonical `media/` basename ending in `.png`, `.jpg`,
-or `.jpeg`. Captions are nonblank strings of at most 200 characters. Timings
+or `.jpeg`. Captions are nonblank strings of at most 200 characters; control
+characters are refused and each caption is wrapped word-wise to 45 characters
+per line before it is burned in. Timings
 have one window per beat, starting at zero, contiguous, and ending within ten
 minutes. Each frame gets an equal share of its beat window of at least 800 ms:
 

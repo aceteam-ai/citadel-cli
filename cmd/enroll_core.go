@@ -223,12 +223,20 @@ func defaultEnrollDeps(opts enrollOptions) (enrollDeps, error) {
 			_, err := registerOnNetworkWith(r.NodeName, r.AuthKey, r.ForceLogin, r.ControlURL, r.AuthURL)
 			return err
 		},
+		// A linked grant retires a prior CSR login's serving-name override,
+		// as init and Control Center do; a refused link keeps it.
 		link: func(result *DeviceAuthResult, rollback func(*nexus.TokenResponse) error, warn func(string)) error {
-			return linkDeviceEnrollmentGatedWith(result, enrollmentNodeID, nexus.NewDeviceAuthClient(authURL), rollback, warn)
+			return finishDeviceEnrollmentLink(result, func(current *DeviceAuthResult) error {
+				return linkDeviceEnrollmentGatedWith(current, enrollmentNodeID, enrollDeviceLinkerFn(authURL), rollback, warn)
+			})
 		},
 		disconnect: network.Disconnect,
 	}, nil
 }
+
+// enrollDeviceLinkerFn builds the device-auth client the production links
+// (enroll, init, login and Control Center) use.
+var enrollDeviceLinkerFn = func(authURL string) deviceLinker { return nexus.NewDeviceAuthClient(authURL) }
 
 // defaultDeviceFlowInterval is RFC 8628's default when the server sends none.
 const defaultDeviceFlowInterval = 5
@@ -308,7 +316,8 @@ func redactEnrollError(err error, secrets []string) error {
 //   - link: linkDeviceEnrollmentGatedWith decides, with the existing rules
 //     (a definite refusal from an enforcing server removes the credentials and
 //     restores the prior ones, an uncertain outcome keeps them), and the host
-//     is disconnected.
+//     is disconnected. After a successful link, the production link
+//     (defaultEnrollDeps) also clears a stale login serving name.
 func enrollDevice(ctx context.Context, opts enrollOptions, deps enrollDeps) (*enrollResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
