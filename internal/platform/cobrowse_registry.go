@@ -39,6 +39,9 @@ import (
 
 const sessionRecordVersion = 2
 
+// Serializes record replacement and conditional removal within one node process.
+var sessionRecordMu sync.Mutex
+
 // Registry record states. suspended is reserved for the suspend/resume feature:
 // nothing produces it yet, but the sweep must never delete such a record.
 const (
@@ -271,6 +274,8 @@ func writeFileAtomic(path string, data []byte) error {
 // saveRecord writes rec into regDir, creating it owner-only (with the Windows
 // DACL helper) if needed. The pure core: tests pass a temp dir.
 func saveRecord(regDir string, rec sessionRecord) error {
+	sessionRecordMu.Lock()
+	defer sessionRecordMu.Unlock()
 	if !sessionIDPattern.MatchString(rec.ID) {
 		return fmt.Errorf("bad session id")
 	}
@@ -332,7 +337,23 @@ func listRecords(regDir string) []sessionRecord {
 	return out
 }
 
-func deleteRecord(regDir, id string) { _ = os.Remove(recordFile(regDir, id)) }
+func deleteRecord(regDir, id string) {
+	sessionRecordMu.Lock()
+	defer sessionRecordMu.Unlock()
+	_ = os.Remove(recordFile(regDir, id))
+}
+
+// A previous owner can observe its browser exit after recovery has marked the
+// record expired or a newer owner has adopted it. Its teardown must not erase
+// that newer registry decision.
+func deleteLiveRecordGeneration(regDir, id string, generation uint64) {
+	sessionRecordMu.Lock()
+	defer sessionRecordMu.Unlock()
+	rec, err := loadRecord(regDir, id)
+	if err == nil && rec.State == RecordLive && rec.Generation == generation {
+		_ = os.Remove(recordFile(regDir, id))
+	}
+}
 
 // persistRecord writes (best-effort) the registry record for a live session.
 func (s *cobrowseSession) persistRecord() {
