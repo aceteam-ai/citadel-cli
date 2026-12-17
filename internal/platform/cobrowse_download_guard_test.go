@@ -100,6 +100,31 @@ func TestPrivateSessionDownloadsDir(t *testing.T) {
 	}
 }
 
+func TestDeleteLiveRecordGenerationPreservesRecoveryDecision(t *testing.T) {
+	regDir := trustedBaseDir(t)
+	const id = "cb-1234"
+	rec := sessionRecord{ID: id, State: RecordExpired, Generation: 1}
+	if err := saveRecord(regDir, rec); err != nil {
+		t.Fatal(err)
+	}
+	deleteLiveRecordGeneration(regDir, id, 1)
+	if got, err := loadRecord(regDir, id); err != nil || got.State != RecordExpired {
+		t.Fatalf("expired recovery record was removed: %+v, %v", got, err)
+	}
+	rec.State, rec.Generation = RecordLive, 2
+	if err := saveRecord(regDir, rec); err != nil {
+		t.Fatal(err)
+	}
+	deleteLiveRecordGeneration(regDir, id, 1)
+	if got, err := loadRecord(regDir, id); err != nil || got.Generation != 2 {
+		t.Fatalf("newer owner's record was removed: %+v, %v", got, err)
+	}
+	deleteLiveRecordGeneration(regDir, id, 2)
+	if _, err := loadRecord(regDir, id); !os.IsNotExist(err) {
+		t.Fatalf("current live record was not removed: %v", err)
+	}
+}
+
 func TestWatchSessionDownloadsDisconnect(t *testing.T) {
 	for _, intentional := range []bool{false, true} {
 		name := "unexpected"

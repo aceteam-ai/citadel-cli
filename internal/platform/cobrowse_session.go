@@ -715,7 +715,7 @@ func (m *CobrowseSessionManager) startSession(id, startURL string, profile Sessi
 			_ = profile.Close()
 		}
 		_ = os.RemoveAll(s.profile)
-		deleteRecord(s.regDir, id)
+		deleteLiveRecordGeneration(s.regDir, id, s.generation)
 		return CobrowseSessionStatus{}, fmt.Errorf("session %s was stopped during launch", id)
 	}
 	m.mu.Unlock()
@@ -1048,6 +1048,7 @@ func (s *cobrowseSession) teardown() error {
 	enc := s.encProfile
 	s.encProfile = nil
 	regDir := s.regDir
+	generation := s.generation
 	s.mu.Unlock()
 	if viewportCancel != nil {
 		viewportCancel()
@@ -1058,7 +1059,7 @@ func (s *cobrowseSession) teardown() error {
 	s.quiesceStaging()
 	// A stopped session leaves no registry record: it did not "end" unexpectedly.
 	if regDir != "" {
-		deleteRecord(regDir, s.id)
+		deleteLiveRecordGeneration(regDir, s.id, generation)
 	}
 
 	var err error
