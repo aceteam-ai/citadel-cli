@@ -42,6 +42,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -232,6 +233,9 @@ type cobrowseProc struct {
 	// exited is closed by the reaper when the browser process terminates, so status
 	// can report SessionExited for a crashed session rather than a bare running=false.
 	exited <-chan struct{}
+	// A download watcher is required to keep Chrome's download path confined.
+	// Its unexpected exit closes downloadFailed; normal stop closes downloadStopped.
+	downloadFailed, downloadStopped <-chan struct{}
 	// stop kills the browser then the Xvfb (bounded waits) and is safe to call once.
 	stop func() error
 }
@@ -916,12 +920,26 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	s.startChooserWatch(proc.debugPort)
 	// Durable registry record so a restart by exec can re-adopt this session.
 	s.persistRecord()
+	if proc.downloadFailed != nil {
+		go m.watchDownloadGuard(s.id, proc.downloadFailed, proc.downloadStopped)
+	}
 	if guard != nil {
 		go m.watchGuard(s.id, guard.Failed(), guardStopped)
 	} else {
 		m.startEgressSweep()
 	}
 	return proc, nil
+}
+
+// watchDownloadGuard tears down a browser when its download policy connection
+// disappears. Chrome may reset its download directory when that connection closes.
+func (m *CobrowseSessionManager) watchDownloadGuard(id string, failed, stopped <-chan struct{}) {
+	select {
+	case <-stopped:
+	case <-failed:
+		log.Printf("[cobrowse] session %s: download watcher stopped unexpectedly; stopping the session", id)
+		_ = m.Stop(id)
+	}
 }
 
 // SessionStatus returns the queryable state of one session.
@@ -1325,8 +1343,7 @@ func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return fmt.Errorf("create session downloads: %w", err)
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+	if !privateSessionDownloadsDir(path) {
 		return fmt.Errorf("session downloads must be a private directory: %s", path)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1350,7 +1367,7 @@ func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
 	if err != nil {
 		return fmt.Errorf("connect session download events: %w", err)
 	}
-	conn.SetReadLimit(64 * 1024)
+	conn.SetReadLimit(1024 * 1024)
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if err := conn.WriteJSON(map[string]any{"id": 1, "method": "Browser.setDownloadBehavior", "params": map[string]any{
 		"behavior": "allowAndName", "downloadPath": browserPath, "eventsEnabled": true,
@@ -1378,15 +1395,18 @@ func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	done := make(chan struct{})
-	go watchSessionDownloads(conn, path, done)
+	failed := make(chan struct{})
+	stopped := make(chan struct{})
+	go watchSessionDownloads(conn, path, done, failed, stopped)
 	innerStop := proc.stop
 	var stopOnce sync.Once
+	var stopErr error
 	proc.stop = func() error {
-		var stopErr error
-		if innerStop != nil {
-			stopErr = innerStop()
-		}
 		stopOnce.Do(func() {
+			close(stopped)
+			if innerStop != nil {
+				stopErr = innerStop()
+			}
 			conn.Close()
 			<-done
 			removePartialDownloads(path)
@@ -1394,12 +1414,18 @@ func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
 		return stopErr
 	}
 	proc.browserID = id
+	proc.downloadFailed, proc.downloadStopped = failed, stopped
 	return nil
+}
+
+func privateSessionDownloadsDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && (runtime.GOOS == "windows" || info.Mode().Perm()&0o077 == 0)
 }
 
 // watchSessionDownloads gives a completed GUID file a safe human-readable
 // suffix. The GUID prefix keeps same-named downloads distinct.
-func watchSessionDownloads(conn *websocket.Conn, dir string, done chan<- struct{}) {
+func watchSessionDownloads(conn *websocket.Conn, dir string, done, failed chan<- struct{}, stopped <-chan struct{}) {
 	defer close(done)
 	names := map[string]string{}
 	for {
@@ -1412,6 +1438,11 @@ func watchSessionDownloads(conn *websocket.Conn, dir string, done chan<- struct{
 			} `json:"params"`
 		}
 		if err := conn.ReadJSON(&event); err != nil {
+			select {
+			case <-stopped:
+			default:
+				close(failed)
+			}
 			return
 		}
 		guid := event.Params.GUID
