@@ -1293,7 +1293,61 @@ func defaultLaunchCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*
 	if err := ValidateCobrowseURL(startURL); err != nil {
 		return nil, err
 	}
-	return activeBrowserRunner.Launch(profileDir, startURL, lo)
+	proc, err := activeBrowserRunner.Launch(profileDir, startURL, lo)
+	if err != nil {
+		return nil, err
+	}
+	if err := configureSessionDownloads(proc, profileDir); err != nil {
+		_ = proc.stop()
+		return nil, err
+	}
+	return proc, nil
+}
+
+// configureSessionDownloads keeps Chrome's downloads inside the private working
+// profile. The container sees that same directory at /profile. A persistent
+// profile seals it on stop; a throwaway session removes it with the profile.
+func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
+	if proc == nil || proc.debugPort <= 0 {
+		return errors.New("configure session downloads: browser has no CDP port")
+	}
+	path := filepath.Join(profileDir, "downloads")
+	browserPath := path
+	if proc.containerID != "" {
+		path = filepath.Join(profileDir, containerProfileSubdir, "downloads")
+		browserPath = "/profile/downloads"
+	}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return fmt.Errorf("create session downloads: %w", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("session downloads must be a private directory: %s", path)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, err := fetchCDPBrowserWSContext(ctx, proc.debugPort)
+	if err != nil {
+		return fmt.Errorf("discover session browser for downloads: %w", err)
+	}
+	id := proc.browserID
+	if id == "" {
+		id, err = resolveBrowserID(proc.debugPort, profileDir)
+		if err != nil {
+			return fmt.Errorf("verify session browser for downloads: %w", err)
+		}
+	}
+	want := fmt.Sprintf("ws://127.0.0.1:%d/devtools/browser/%s", proc.debugPort, id)
+	if ws != want {
+		return fmt.Errorf("configure session downloads: %w", errCDPImpostor)
+	}
+	if _, err := cdpDialAndSendContext(ctx, ws, "Browser.setDownloadBehavior", map[string]any{
+		"behavior": "allowAndName", "downloadPath": browserPath,
+	}); err != nil {
+		return fmt.Errorf("configure session downloads: %w", err)
+	}
+	proc.browserID = id
+	return nil
 }
 
 // stopBrowserProc kills the browser first, then the Xvfb (so the browser is never
