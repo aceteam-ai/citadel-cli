@@ -42,6 +42,13 @@ var TEICompose string
 //go:embed compose/unlimited-ocr.yml
 var UnlimitedOCRCompose string
 
+// UnlimitedOCRDockerfile is the build-context Dockerfile that derives the
+// Unlimited-OCR image from its digest-pinned base and adds the packages the
+// model's remote code imports (citadel-cli#2347).
+//
+//go:embed compose/unlimited-ocr/Dockerfile
+var UnlimitedOCRDockerfile string
+
 //go:embed compose/omnivoice.yml
 var OmniVoiceCompose string
 
@@ -99,6 +106,9 @@ func buildServiceMap(goos string) map[string]string {
 var ServiceAuxFiles = map[string]map[string]string{
 	"bonsai": {
 		filepath.Join("bonsai", "Dockerfile"): BonsaiDockerfile,
+	},
+	"unlimited-ocr": {
+		filepath.Join("unlimited-ocr", "Dockerfile"): UnlimitedOCRDockerfile,
 	},
 }
 

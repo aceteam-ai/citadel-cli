@@ -7,14 +7,23 @@
 # through the SAME OpenAI surface as every other citadel engine.
 #
 # UNLIKE the generic vllm.yml (which pulls stock
-# docker.io/vllm/vllm-openai:latest), this service uses Baidu's PURPOSE-BUILT
-# image tag `docker.io/vllm/vllm-openai:unlimited-ocr`.
+# docker.io/vllm/vllm-openai:latest), this service starts from Baidu's
+# PURPOSE-BUILT image `docker.io/vllm/vllm-openai:unlimited-ocr`, pinned by
+# digest in compose/unlimited-ocr/Dockerfile.
 # The model is `trust_remote_code` (custom modeling code + a no-repeat n-gram
 # logits processor that ships INSIDE this image as
 # vllm.model_executor.models.unlimited_ocr:NGramPerReqLogitsProcessor), so stock
 # vLLM cannot serve it and there is no GGUF (llama.cpp/bonsai path is out). The
 # `cu130` default tag runs on Ampere (RTX 3090, SM86); the `-cu129` variant is
 # only for Hopper.
+#
+# citadel-cli#2347: the upstream image does not ship `addict` or `matplotlib`,
+# which the model's remote modeling code imports, so a plain pull fails at model
+# load. This service therefore BUILDS a small derived image from the
+# digest-pinned base (compose/unlimited-ocr/Dockerfile), the same node-local
+# build pattern as bonsai.yml. Every node builds the same base and the same two
+# pinned packages, instead of pulling whatever the floating :unlimited-ocr tag
+# points at.
 #
 # The model resolves from the mounted HF cache on first start (like vllm.yml /
 # extraction.yml) — the WHOLE repo is needed (safetensors + the custom
@@ -23,7 +32,14 @@
 
 services:
   unlimited-ocr:
-    image: docker.io/vllm/vllm-openai:unlimited-ocr
+    # citadel-cli#2347: derive from the digest-pinned upstream image and install
+    # the two packages its remote modeling code imports. The local tag carries
+    # the base digest prefix, so bumping the base rebuilds the derived layer
+    # instead of silently reusing an old local image.
+    build:
+      context: ./unlimited-ocr
+      dockerfile: Dockerfile
+    image: localhost/citadel-unlimited-ocr:542961a42d91
     container_name: citadel-unlimited-ocr
     # Host port is owned by citadel (services/ports.go), supplied via
     # CITADEL_UNLIMITED_OCR_HOST_PORT. Loopback-only publish (127.0.0.1),
