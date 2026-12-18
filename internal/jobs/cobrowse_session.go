@@ -24,9 +24,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsestream"
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
@@ -657,18 +659,47 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 	if err != nil {
 		return nil, err
 	}
+	var effectSites map[string]struct{}
+	switch job.Payload["effect_guard"] {
+	case "":
+		if job.Payload["granted_sites"] != "" {
+			return nil, fmt.Errorf("granted_sites requires effect_guard")
+		}
+	case "held_effects_v1":
+		effectSites, err = parseEffectSites(job.Payload["granted_sites"])
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unsupported effect_guard mode")
+	}
+	start := func(profile platform.SessionProfile) (platform.CobrowseSessionStatus, error) {
+		if effectSites == nil {
+			if hasViewport {
+				return mgr.StartSessionWithViewport(job.Payload["url"], profile, width, height)
+			}
+			return mgr.StartSessionWithProfile(job.Payload["url"], profile)
+		}
+		st, err := mgr.StartSessionWithEffectGuard(job.Payload["url"], profile, effectSites)
+		if err != nil || !hasViewport {
+			return st, err
+		}
+		st, err = mgr.SetViewport(st.ID, width, height)
+		if err != nil {
+			_ = mgr.Stop(st.ID)
+		}
+		return st, err
+	}
 	name := job.Payload["profile"]
 	if name == "" {
-		var st platform.CobrowseSessionStatus
-		if hasViewport {
-			st, err = mgr.StartSessionWithViewport(job.Payload["url"], nil, width, height)
-		} else {
-			st, err = mgr.StartSession(job.Payload["url"])
-		}
+		st, err := start(nil)
 		if err != nil {
 			return nil, err
 		}
 		return sessionStatusResult(mgr.WithPageSignals(st))
+	}
+	if effectSites != nil {
+		return nil, fmt.Errorf("effect guard v1 requires a fresh browser profile")
 	}
 
 	if err := RestrictGenericCobrowse(name); err != nil {
@@ -694,16 +725,34 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 	}
 	// Ownership of handle transfers to the manager, which guarantees Close on every
 	// path (including a failed start), so there is no Close to do here.
-	var st platform.CobrowseSessionStatus
-	if hasViewport {
-		st, err = mgr.StartSessionWithViewport(job.Payload["url"], handle, width, height)
-	} else {
-		st, err = mgr.StartSessionWithProfile(job.Payload["url"], handle)
-	}
+	st, err := start(handle)
 	if err != nil {
 		return nil, err
 	}
 	return sessionStatusResult(mgr.WithPageSignals(st))
+}
+
+func parseEffectSites(raw string) (map[string]struct{}, error) {
+	var sites []string
+	if err := json.Unmarshal([]byte(raw), &sites); err != nil || len(sites) == 0 || len(sites) > 16 {
+		return nil, fmt.Errorf("effect guard requires 1 to 16 granted sites")
+	}
+	out := make(map[string]struct{}, len(sites))
+	for _, site := range sites {
+		u, err := url.Parse(site)
+		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" || u.RawPath != "" || u.Port() != "" {
+			return nil, fmt.Errorf("granted site must be a schemeful registrable domain")
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return nil, fmt.Errorf("granted site must use http or https")
+		}
+		domain := browserurl.RegistrableDomain(site)
+		if domain == browserurl.UnknownDomain || site != u.Scheme+"://"+domain {
+			return nil, fmt.Errorf("granted site must be a schemeful registrable domain")
+		}
+		out[site] = struct{}{}
+	}
+	return out, nil
 }
 
 // sessionStreamInfo is the additive stream-endpoint hint carried on start/status
