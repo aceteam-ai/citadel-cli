@@ -3327,7 +3327,7 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 				fullComposePath, err := platform.ValidatePathWithinDir(configDir, service.ComposeFile)
 				if err == nil {
 					err = withLocalServiceStartGuard(configDir, service.Name, func() error {
-						return startServiceForHost(service.Name, fullComposePath, once, adopt)
+						return startServiceForHostUnattended(service.Name, fullComposePath, once, adopt)
 					})
 				}
 				var unavailable *cudaServiceUnavailableError
@@ -3386,7 +3386,7 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			fmt.Printf("   - Starting %s...\n", service.Name)
 			launched := false
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
-				return startServiceForHost(service.Name, fullComposePath, once, adopt, func() { launched = true })
+				return startServiceForHostUnattended(service.Name, fullComposePath, once, adopt, func() { launched = true })
 			}); err != nil {
 				// A GPU admission refusal leaves this one service down by
 				// design: a skip, not a failure.
