@@ -48,6 +48,21 @@ func TestSessionDownloadReadDeleteFailClosed(t *testing.T) {
 	if _, _, err := m.ReadSessionDownload(b.ID, files[0].ID); !errors.Is(err, ErrDownloadUnavailable) {
 		t.Fatalf("cross-session id: %v", err)
 	}
+	if _, _, err := m.ReadSessionDownload(a.ID, "../report.txt"); !errors.Is(err, ErrDownloadUnavailable) {
+		t.Fatalf("path-shaped id: %v", err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(b.Profile, "downloads"), link); err == nil {
+		if _, _, err := m.ReadSessionDownload(a.ID, downloadFileID(a.ID, "link")); err == nil {
+			t.Fatal("symlink read accepted")
+		}
+		if err := m.DeleteSessionDownload(a.ID, downloadFileID(a.ID, "link")); err == nil {
+			t.Fatal("symlink delete accepted")
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.WriteFile(filepath.Join(dir, "partial.crdownload"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
