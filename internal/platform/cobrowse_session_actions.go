@@ -1073,12 +1073,24 @@ func extractElement(p pin, selector string, attrNames []string) (ExtractResult, 
 // the job stream whole. Text is taken first, then attributes in the caller's
 // order. A password field's value is refused before anything is read.
 func extractElementBounded(p pin, selector string, attrNames []string, maxChars int) (ExtractResult, error) {
+	expr, err := boundedExtractExpression(selector, attrNames, maxChars)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	val, err := runtimeEvaluate(p, expr)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	return decodeExtractValue(selector, val)
+}
+
+func boundedExtractExpression(selector string, attrNames []string, maxChars int) (string, error) {
 	if attrNames == nil {
 		attrNames = []string{}
 	}
 	attrsJSON, err := json.Marshal(attrNames)
 	if err != nil {
-		return ExtractResult{}, err
+		return "", err
 	}
 	expr := fmt.Sprintf(`(function(){
 		var el = document.querySelector(%s);
@@ -1113,12 +1125,7 @@ func extractElementBounded(p pin, selector string, attrNames []string, maxChars 
 		}
 		return {text: text, attrs: attrs, truncated: truncated};
 	})()`, jsStringLiteral(selector), string(attrsJSON), maxChars)
-
-	val, err := runtimeEvaluate(p, expr)
-	if err != nil {
-		return ExtractResult{}, err
-	}
-	return decodeExtractValue(selector, val)
+	return expr, nil
 }
 
 // decodeExtractValue turns the page's extract object into an ExtractResult. The
