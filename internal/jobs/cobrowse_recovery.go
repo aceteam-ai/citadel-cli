@@ -31,6 +31,14 @@ func (h *CobrowseSessionHandler) recoverJob(action string, job *nexus.Job, mgr *
 	p := job.Payload
 	id := p["start_job_id"]
 	if action == "start" {
+		// Recovery starts do not arm the effect guard. Refuse either field before
+		// the recovery engine can journal or launch an unguarded browser.
+		if _, ok := p["effect_guard"]; ok {
+			return nil, fmt.Errorf("effect guard is unavailable for recovery-scoped starts")
+		}
+		if _, ok := p["granted_sites"]; ok {
+			return nil, fmt.Errorf("effect guard is unavailable for recovery-scoped starts")
+		}
 		if err := RestrictGenericCobrowse(job.Payload["profile"]); err != nil {
 			return nil, err
 		}

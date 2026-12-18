@@ -68,6 +68,12 @@ func (s managerSession) AttachTarget(id string) (int, bool) {
 	return st.DebugPort, true
 }
 
+// DecideHeldEffect implements EffectDecisionSession for every manager wrapper.
+// The manager refuses unless a viewer is attached and the effect is held.
+func (s managerSession) DecideHeldEffect(id, effectID string, allow bool) string {
+	return platform.EffectDecisionFailureReason(s.m.HumanDecideEffect(id, effectID, allow))
+}
+
 func (s managerSession) MarkAttached(id string) bool     { return s.m.MarkAttached(id) }
 func (s managerSession) MarkDetached(id string) bool     { return s.m.MarkDetached(id) }
 func (s managerSession) ViewerHasControl(id string) bool { return s.m.ViewerHasControl(id) }
