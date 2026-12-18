@@ -93,6 +93,7 @@ func TestExtractIframeRejectsMissingFrame(t *testing.T) {
 func TestExtractIframeManagerBoundsDefaultRead(t *testing.T) {
 	m, st, fake := startSessionOnFakeCDP(t)
 	fake.mu.Lock()
+	fake.requireSameWorldConn = true
 	fake.custom = func(method string, params map[string]any) (map[string]any, bool) {
 		if method == "Page.getFrameTree" {
 			return map[string]any{"frameTree": map[string]any{

@@ -1,9 +1,11 @@
 package platform
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ExtractTargetFrameBounded reads a selector inside an explicitly selected
@@ -31,7 +33,14 @@ func (m *CobrowseSessionManager) ExtractTargetFrameBounded(id, target, frame, se
 	if err = p.check(); err != nil {
 		return ExtractResult{}, info, err
 	}
-	result, err := extractElementInFrame(p, frame, selector, attrs, maxChars)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := openCDPConn(ctx, p)
+	if err != nil {
+		return ExtractResult{}, info, err
+	}
+	defer conn.Close()
+	result, err := extractElementInFrame(conn, frame, selector, attrs, maxChars)
 	if err != nil {
 		return ExtractResult{}, info, err
 	}
