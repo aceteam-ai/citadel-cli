@@ -13,9 +13,10 @@
 // can no longer load without a multi-GB pull that may exceed the swap budget
 // (swapBackgroundMaxDur, swap.go) or die on "no space left on device".
 //
-// Three additional preflight checks close that gap: image present, weights
-// present, disk headroom. Each is independently injectable (package vars,
-// mirroring runningContainerNames' shape in running_services.go) so tests
+// Additional preflight checks close that gap: image present, weights present,
+// disk headroom, and Bonsai GPU compatibility. Each is independently
+// injectable (package vars, mirroring runningContainerNames in
+// running_services.go) so tests
 // never need a real docker daemon or a real ~/citadel-cache.
 //
 // Deliberately NOT duplicated here: auto-start-declared and model-id-resolves
@@ -36,6 +37,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +68,36 @@ const diskPressureMinFreeGB = 5.0
 // filesystem in a bad state a raw free-byte count can miss, and matches the
 // disk_percent gate the citadel-cli#683 issue calls for explicitly.
 const diskPressurePercentThreshold = 90.0
+
+// engineGPUComputeCapsFn is injected by tests. Bonsai's embedded image is built
+// for CUDA architecture 86, so its default GPU selection must not advertise a
+// swap candidate until every reported device is known to support at least 8.6.
+var engineGPUComputeCapsFn = platform.GetGPUComputeCaps
+
+func engineGPUBlockReason(name string) string {
+	if name != "bonsai" {
+		return ""
+	}
+	caps := engineGPUComputeCapsFn()
+	if len(caps) == 0 {
+		return "gpu_capability_unknown"
+	}
+	for _, cap := range caps {
+		parts := strings.Split(cap, ".")
+		if len(parts) != 2 {
+			return "gpu_capability_unknown"
+		}
+		major, majorErr := strconv.Atoi(parts[0])
+		minor, minorErr := strconv.Atoi(parts[1])
+		if majorErr != nil || minorErr != nil || major < 0 || minor < 0 {
+			return "gpu_capability_unknown"
+		}
+		if major < 8 || major == 8 && minor < 6 {
+			return "gpu_unsupported"
+		}
+	}
+	return ""
+}
 
 // diskHeadroomBlocked reports whether the node's disk state should block
 // honest warm-on-demand advertisement. sys.DiskTotalGB<=0 means the collector
@@ -102,13 +134,12 @@ func diskHeadroomBlocked(sys SystemMetrics) bool {
 // swap that would fail on weights or disk never pays that cost.
 //
 // Returns blocked=true with a machine-readable reason
-// ("weights_missing" | "disk_pressure" | "image_missing") ONLY on a
-// positively-classified genuine absence. Returns blocked=false, "" both when
-// the engine is serveable AND when a check could not determine the answer
-// (couldn't reach docker, disk metrics never collected, ...) -- fail OPEN,
-// the same direction every check below is individually documented to take. A
-// false block here fails a healthy inference request, which is worse than the
-// doomed pull this preflight exists to prevent.
+// ("weights_missing" | "disk_pressure" | "image_missing" |
+// "gpu_unsupported" | "gpu_capability_unknown") ONLY on a
+// confirmed absence or Bonsai GPU incompatibility. Bonsai also blocks when
+// its GPU capability cannot be read, because its fixed CUDA build cannot be
+// shown to run on that device. Image and disk probes retain their existing
+// fail-open behavior when their result is unknown.
 func EngineServeablePreflight(configDir, name string, sys SystemMetrics) (blocked bool, reason string) {
 	if !engineWeightsPresentFn(name) {
 		return true, "weights_missing"
@@ -118,6 +149,9 @@ func EngineServeablePreflight(configDir, name string, sys SystemMetrics) (blocke
 	}
 	if !engineImagePresentFn(configDir, name) {
 		return true, "image_missing"
+	}
+	if reason := engineGPUBlockReason(name); reason != "" {
+		return true, reason
 	}
 	return false, ""
 }
