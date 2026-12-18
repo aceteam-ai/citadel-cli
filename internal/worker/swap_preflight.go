@@ -10,7 +10,7 @@
 // swap start with no preflight at all, so an inference request for an
 // installed-but-absent engine could still trigger a full Start() -> multi-GB
 // pull that exceeds swapBackgroundMaxDur or dies on "no space left on
-// device". This file closes that gap: the SAME three checks, reused (not
+// device". This file closes that gap: the same preflight checks, reused (not
 // reimplemented) via status.EngineServeablePreflight, run once at the top of
 // runSwap -- i.e. exactly on the path about to start a NEW engine, never on
 // the resident-hit fast path (EnsureResident's ctrl.Resident check already
