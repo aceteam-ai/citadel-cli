@@ -336,7 +336,7 @@ func (c *Collector) collectInstalledEngines(reported, claimed map[string]struct{
 			Resident:  &notResident,
 		}
 		// citadel-cli#683: a compose YAML on disk is a claim about a file, not
-		// about serveability. Only an engine that passes ALL THREE checks below
+		// about serveability. Only an engine that passes all preflight checks below
 		// gets the VRAM estimate/fast-ETA advertisement; a failing engine still
 		// appears (so the platform can render WHY), but carries a
 		// machine-readable SwapBlockedReason instead, and no VRAM number --
@@ -349,17 +349,19 @@ func (c *Collector) collectInstalledEngines(reported, claimed map[string]struct{
 		// image_pull_required marker for the one-time cost. It must never set
 		// SwapBlocked.
 		imageState := engineImageStateFn(c.configDir, name)
-		switch {
-		case imageState == imageMissing:
+		if imageState == imageMissing {
 			info.SwapBlocked = true
 			info.SwapBlockedReason = "image_missing"
-		case !engineWeightsPresentFn(name):
+		} else if !engineWeightsPresentFn(name) {
 			info.SwapBlocked = true
 			info.SwapBlockedReason = "weights_missing"
-		case diskBlocked:
+		} else if diskBlocked {
 			info.SwapBlocked = true
 			info.SwapBlockedReason = "disk_pressure"
-		default:
+		} else if reason := engineGPUBlockReason(name); reason != "" {
+			info.SwapBlocked = true
+			info.SwapBlockedReason = reason
+		} else {
 			info.VRAMEstimateMB = EngineModelVRAMEstimateMB(name, model)
 			if imageState == imagePullable {
 				info.ImagePullRequired = true
