@@ -480,7 +480,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if err != nil {
 			return nil, err
 		}
-		result, page, err := mgr.ExtractTargetBounded(id, job.Payload["target_id"], selector, parseAttrNames(job.Payload["attrs"]), maxChars)
+		result, page, err := mgr.ExtractTargetFrameBounded(id, job.Payload["target_id"], job.Payload["frame"], selector, parseAttrNames(job.Payload["attrs"]), maxChars)
 		if err != nil {
 			return nil, err
 		}
