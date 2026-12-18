@@ -42,9 +42,10 @@ import (
 
 // Session lifecycle action types carried in the job payload's "action" field.
 const (
-	CobrowseSessionActionStart  = "start"
-	CobrowseSessionActionStatus = "status"
-	CobrowseSessionActionStop   = "stop"
+	CobrowseSessionActionStart         = "start"
+	CobrowseSessionActionStatus        = "status"
+	CobrowseSessionActionStop          = "stop"
+	CobrowseSessionActionListDownloads = "list_downloads"
 	// CobrowseSessionActionReset discards the encrypted persistent profile named
 	// in the "profile" field. It requires NO pin: under the node's no-recovery
 	// master-PIN model a forgotten PIN can never unlock the profile again, so
@@ -234,6 +235,17 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, fmt.Errorf("no such browser session: %q", id)
 		}
 		return sessionStatusResult(mgr.WithPageSignals(st))
+
+	case CobrowseSessionActionListDownloads:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("list_downloads requires a 'session_id' field")
+		}
+		files, err := mgr.ListSessionDownloads(id)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"downloads": files})
 
 	case CobrowseSessionActionStop:
 		id := job.Payload["session_id"]

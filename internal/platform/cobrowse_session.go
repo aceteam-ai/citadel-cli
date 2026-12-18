@@ -241,6 +241,7 @@ type cobrowseProc struct {
 	// A download watcher is required to keep Chrome's download path confined.
 	// Its unexpected exit closes downloadFailed; normal stop closes downloadStopped.
 	downloadFailed, downloadStopped <-chan struct{}
+	downloads                       *sessionDownloadEvents
 	// stop kills the browser then the Xvfb (bounded waits) and is safe to call once.
 	stop func() error
 }
@@ -1452,7 +1453,8 @@ func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
 	done := make(chan struct{})
 	failed := make(chan struct{})
 	stopped := make(chan struct{})
-	go watchSessionDownloads(conn, path, done, failed, stopped)
+	proc.downloads = &sessionDownloadEvents{}
+	go watchSessionDownloads(conn, path, done, failed, stopped, proc.downloads)
 	innerStop := proc.stop
 	var stopOnce sync.Once
 	var stopErr error
@@ -1480,16 +1482,18 @@ func privateSessionDownloadsDir(path string) bool {
 
 // watchSessionDownloads gives a completed GUID file a safe human-readable
 // suffix. The GUID prefix keeps same-named downloads distinct.
-func watchSessionDownloads(conn *websocket.Conn, dir string, done, failed chan<- struct{}, stopped <-chan struct{}) {
+func watchSessionDownloads(conn *websocket.Conn, dir string, done, failed chan<- struct{}, stopped <-chan struct{}, progress *sessionDownloadEvents) {
 	defer close(done)
 	names := map[string]string{}
 	for {
 		var event struct {
 			Method string `json:"method"`
 			Params struct {
-				GUID              string `json:"guid"`
-				SuggestedFilename string `json:"suggestedFilename"`
-				State             string `json:"state"`
+				GUID              string  `json:"guid"`
+				SuggestedFilename string  `json:"suggestedFilename"`
+				State             string  `json:"state"`
+				ReceivedBytes     float64 `json:"receivedBytes"`
+				TotalBytes        float64 `json:"totalBytes"`
 			} `json:"params"`
 		}
 		if err := conn.ReadJSON(&event); err != nil {
@@ -1506,8 +1510,18 @@ func watchSessionDownloads(conn *websocket.Conn, dir string, done, failed chan<-
 		}
 		switch event.Method {
 		case "Browser.downloadWillBegin":
+			if _, known := names[guid]; !known && len(names) >= maxSessionDownloads {
+				close(failed)
+				return
+			}
 			names[guid] = safeDownloadName(event.Params.SuggestedFilename)
+			progress.update(guid, names[guid], "in_progress", 0, 0)
 		case "Browser.downloadProgress":
+			state := event.Params.State
+			if state == "inProgress" {
+				state = "in_progress"
+			}
+			progress.update(guid, names[guid], state, int64(event.Params.ReceivedBytes), int64(event.Params.TotalBytes))
 			if event.Params.State == "completed" && names[guid] != "" {
 				_ = os.Rename(filepath.Join(dir, guid), filepath.Join(dir, guid+"-"+names[guid]))
 			}

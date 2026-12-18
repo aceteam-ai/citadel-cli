@@ -1,0 +1,175 @@
+package platform
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func TestSessionDownloadInventoryIsBoundedAndScoped(t *testing.T) {
+	f := &fakeLauncher{}
+	f.install(t)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 2)
+	a, err := m.StartSession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.StartSession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	for _, st := range []CobrowseSessionStatus{a, b} {
+		if err := os.Mkdir(filepath.Join(st.Profile, "downloads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(a.Profile, "downloads", "aaa-report.pdf"), []byte("A"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b.Profile, "downloads", "bbb-secret.pdf"), []byte("B"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := m.ListSessionDownloads(a.ID)
+	if err != nil || len(files) != 1 || files[0].Name != "aaa-report.pdf" || files[0].Size != 1 || files[0].State != "completed" {
+		t.Fatalf("session inventory: %+v, %v", files, err)
+	}
+	if files[0].ID == "aaa-report.pdf" || strings.Contains(files[0].ID, "/") {
+		t.Fatalf("non-opaque id %q", files[0].ID)
+	}
+	if _, err := m.ListSessionDownloads("missing"); err == nil {
+		t.Fatal("unknown session accepted")
+	}
+	if err := os.Symlink(filepath.Join(b.Profile, "downloads", "bbb-secret.pdf"), filepath.Join(a.Profile, "downloads", "link")); err == nil {
+		if _, err := m.ListSessionDownloads(a.ID); err == nil {
+			t.Fatal("symlink accepted")
+		}
+		if err := os.Remove(filepath.Join(a.Profile, "downloads", "link")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < maxSessionDownloads; i++ {
+		if err := os.WriteFile(filepath.Join(a.Profile, "downloads", fmt.Sprintf("file-%03d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.ListSessionDownloads(a.ID); err == nil {
+		t.Fatal("excessive count accepted")
+	}
+}
+
+func TestDownloadWatcherProgressReachesInventory(t *testing.T) {
+	f := &fakeLauncher{}
+	f.install(t)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	st, err := m.StartSession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	dir := filepath.Join(st.Profile, "downloads")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	guid := "12345678-1234-1234-1234-123456789abc"
+	if err := os.WriteFile(filepath.Join(dir, guid+".crdownload"), []byte("half"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan *websocket.Conn, 1)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err == nil {
+			accepted <- conn
+		}
+	}))
+	defer srv.Close()
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server := <-accepted
+	defer server.Close()
+	done, failed, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	progress := &sessionDownloadEvents{}
+	m.mu.Lock()
+	m.sessions[st.ID].proc.downloads = progress
+	m.mu.Unlock()
+	go watchSessionDownloads(client, dir, done, failed, stopped, progress)
+	defer func() { close(stopped); client.Close(); <-done }()
+	for _, event := range []map[string]any{
+		{"method": "Browser.downloadWillBegin", "params": map[string]any{"guid": guid, "suggestedFilename": "report.pdf"}},
+		{"method": "Browser.downloadProgress", "params": map[string]any{"guid": guid, "state": "inProgress", "receivedBytes": 4, "totalBytes": 8}},
+	} {
+		if err := server.WriteJSON(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.After(2 * time.Second)
+	var progressID string
+	for {
+		files, err := m.ListSessionDownloads(st.ID)
+		if err == nil && len(files) == 1 && files[0].Name == "report.pdf" && files[0].State == "in_progress" && files[0].ReceivedBytes == 4 && files[0].TotalBytes == 8 {
+			progressID = files[0].ID
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("progress absent: %+v, %v", files, err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if err := os.Rename(filepath.Join(dir, guid+".crdownload"), filepath.Join(dir, guid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.WriteJSON(map[string]any{"method": "Browser.downloadProgress", "params": map[string]any{"guid": guid, "state": "completed", "receivedBytes": 8, "totalBytes": 8}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.After(2 * time.Second)
+	for {
+		files, err := m.ListSessionDownloads(st.ID)
+		if err == nil && len(files) == 1 && files[0].State == "completed" && files[0].Name == "report.pdf" {
+			if files[0].ID != progressID {
+				t.Fatalf("download id changed after completion: %s -> %s", progressID, files[0].ID)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("completion absent: %+v, %v", files, err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	canceledGUID := "aaaaaaaa-1234-1234-1234-123456789abc"
+	if err := os.WriteFile(filepath.Join(dir, canceledGUID+".crdownload"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []map[string]any{
+		{"method": "Browser.downloadWillBegin", "params": map[string]any{"guid": canceledGUID, "suggestedFilename": "cancel.pdf"}},
+		{"method": "Browser.downloadProgress", "params": map[string]any{"guid": canceledGUID, "state": "canceled"}},
+	} {
+		if err := server.WriteJSON(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline = time.After(2 * time.Second)
+	for {
+		files, err := m.ListSessionDownloads(st.ID)
+		if err == nil && len(files) == 2 && files[0].Name == "cancel.pdf" && files[0].State == "canceled" {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("cancellation absent: %+v, %v", files, err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}

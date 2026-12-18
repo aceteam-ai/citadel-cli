@@ -154,7 +154,7 @@ func TestWatchSessionDownloadsDisconnect(t *testing.T) {
 			done := make(chan struct{})
 			failed := make(chan struct{})
 			stopped := make(chan struct{})
-			go watchSessionDownloads(client, t.TempDir(), done, failed, stopped)
+			go watchSessionDownloads(client, t.TempDir(), done, failed, stopped, nil)
 			if intentional {
 				close(stopped)
 				client.Close()
