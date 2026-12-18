@@ -449,6 +449,9 @@ func verifyAdoptable(baseDir, dir string, rec sessionRecord) error {
 	if rec.Persistent {
 		return fmt.Errorf("persistent profile sessions are sealed, not adopted")
 	}
+	if rec.DownloadDeny {
+		return errors.New("download deny session cannot be adopted without its policy watcher")
+	}
 	if rec.Egress != "" {
 		// The browser still points at the old process's loopback guard port.
 		// Whatever binds that port next would become its proxy, so such a
@@ -697,9 +700,6 @@ func (m *CobrowseSessionManager) recoverSessions() {
 			continue
 		}
 		err := verifyAdoptable(m.baseDir, dir, rec)
-		if rec.DownloadDeny {
-			err = errors.New("download deny session cannot be adopted without its policy watcher")
-		}
 		if errors.Is(err, errCDPCheck) { // a slow endpoint must not expire a healthy session
 			time.Sleep(500 * time.Millisecond)
 			err = verifyAdoptable(m.baseDir, dir, rec)

@@ -1220,5 +1220,8 @@ func (m *CobrowseSessionManager) verifyContainerRecord(rec sessionRecord, dir st
 			return fmt.Errorf("owner has been gone longer than the %s detach grace", detachGrace())
 		}
 	}
+	if rec.DownloadDeny {
+		return errors.New("download deny session cannot be adopted without its policy watcher")
+	}
 	return nil
 }

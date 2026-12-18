@@ -530,6 +530,24 @@ func TestPersistentRecordIsNotAdopted(t *testing.T) {
 	}
 }
 
+func TestDownloadDenyRecordIsNotAdopted(t *testing.T) {
+	newAdoptEnv(t)
+	base := trustedBaseDir(t)
+	id := startOne(t, base)
+	m := adoptMgr(base)
+	rec, err := loadRecord(m.registryDir(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.DownloadDeny = true
+	if err := saveRecord(m.registryDir(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.SessionStatus(id); ok {
+		t.Fatal("download deny session was adopted without its policy watcher")
+	}
+}
+
 func TestEndedReasonRecordedWhereAdoptionUnsupported(t *testing.T) {
 	newAdoptEnv(t)
 	adoptionSupported = false // Windows or macOS behavior
