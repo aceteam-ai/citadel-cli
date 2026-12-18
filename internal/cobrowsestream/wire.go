@@ -63,13 +63,32 @@ const (
 	// like every other input, and is handled only when the session offers it
 	// (FileAttachSession); anything else ignores it.
 	InputTypeFileAttach = "file_attach"
+	// InputTypeEffectDecision allows or denies one request a held-effects
+	// session paused. It is the only route that releases a held effect: no
+	// job or tool reaches it. It needs an attached viewer, not control, so the
+	// human can approve what the agent's action started.
+	InputTypeEffectDecision = "effect_decision"
 )
 
+// EffectDecisionResultType is the "type" of the TEXT frame that answers an
+// effect_decision input.
+const EffectDecisionResultType = "effect_decision_result"
+
+// EffectDecisionResult answers one effect_decision. Error is a fixed code
+// (unsupported, busy, no_viewer, unknown_effect, guard_unavailable,
+// decision_failed), never a URL or browser text.
+type EffectDecisionResult struct {
+	Type     string `json:"type"` // always "effect_decision_result"
+	OK       bool   `json:"ok"`
+	EffectID string `json:"effect_id,omitempty"`
+	Decision string `json:"decision,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
 // FileChooserType is the "type" of the TEXT frame that tells the viewer whether
-// a file chooser is pending and which staged files it may attach. It is sent
-// only by a session that supports file attach, once after init and again
-// whenever it changes. Pending is false when there is no chooser, the viewer
-// lacks control or the node does not permit it; the staged list is then empty.
+// a file chooser is pending. A viewer with human control may also see staged
+// files it can attach; a read-only AI-session offer lists no staged files.
+// Pending is false when there is no verified chooser or Files is unavailable.
 const FileChooserType = "file_chooser"
 
 // StagedFileInfo is one staged file as the viewer sees it: name and size only.
@@ -83,6 +102,10 @@ type FileChooserMessage struct {
 	Type          string           `json:"type"` // always "file_chooser"
 	Pending       bool             `json:"pending"`
 	BackendNodeID int              `json:"backend_node_id,omitempty"`
+	ChooserID     uint64           `json:"chooser_id,omitempty"`
+	TargetID      string           `json:"target_id,omitempty"`
+	FrameURL      string           `json:"frame_url,omitempty"`
+	FrameOrigin   string           `json:"frame_origin,omitempty"`
 	Multiple      bool             `json:"multiple,omitempty"`
 	Staged        []StagedFileInfo `json:"staged"`
 }
@@ -165,6 +188,23 @@ type InputMessage struct {
 	// File attach fields (Type == "file_attach").
 	StagedName    string `json:"staged_name,omitempty"`     // a name from the last file_chooser frame
 	BackendNodeID int    `json:"backend_node_id,omitempty"` // the pending chooser's node
+
+	// Effect decision fields (Type == "effect_decision").
+	EffectID string `json:"effect_id,omitempty"` // 32 hex characters from held_effects
+	Decision string `json:"decision,omitempty"`  // allow or deny
+}
+
+func validEffectID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // parseInputMessage decodes a viewer TEXT frame. It returns ok=false when the
@@ -187,6 +227,10 @@ func parseInputMessage(data []byte) (InputMessage, bool) {
 		}
 	case InputTypeFileAttach:
 		if m.StagedName == "" || len(m.StagedName) > 128 || m.BackendNodeID <= 0 {
+			return InputMessage{}, false
+		}
+	case InputTypeEffectDecision:
+		if !validEffectID(m.EffectID) || (m.Decision != "allow" && m.Decision != "deny") {
 			return InputMessage{}, false
 		}
 	default:

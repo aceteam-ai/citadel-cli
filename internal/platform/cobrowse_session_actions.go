@@ -176,6 +176,12 @@ func (s *cobrowseSession) humanDrivingLocked() bool {
 	return s.explicitHandoff
 }
 
+// A handoff alone does not prove that a viewer is present. Only an attached
+// viewer with an explicit handoff may drive requests without effect approval.
+func (s *cobrowseSession) viewerHasControlLocked() bool {
+	return s.state == SessionAttached && s.explicitHandoff
+}
+
 // ViewerHasControl gates input arriving over the stream. The check is repeated
 // for every input message so handback takes effect with the viewer still open.
 func (m *CobrowseSessionManager) ViewerHasControl(id string) bool {
@@ -187,7 +193,7 @@ func (m *CobrowseSessionManager) ViewerHasControl(id string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state == SessionAttached && s.explicitHandoff
+	return s.viewerHasControlLocked()
 }
 
 // markAction records when the agent last ran an action on this session. It is
@@ -429,13 +435,34 @@ func (m *CobrowseSessionManager) sessionForAction(id string) (*cobrowseSession, 
 	return s, nil
 }
 
+// sessionForEffectAction resolves a session for an action that can send input
+// or start a request. A held-effects session that reported a coverage gap
+// refuses every such action, not only the guarded click.
+func (m *CobrowseSessionManager) sessionForEffectAction(id string) (*cobrowseSession, error) {
+	s, err := m.sessionForAction(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	gap := s.effectWanted && s.effectGap
+	reason := s.effectGapReason
+	s.mu.Unlock()
+	if gap {
+		if reason == "" {
+			return nil, ErrEffectGuardGap
+		}
+		return nil, fmt.Errorf("%w: %s", ErrEffectGuardGap, reason)
+	}
+	return s, nil
+}
+
 // Navigate drives one session's browser to a URL. Refused while the session is
 // handed off to a human (ErrHandedOff).
 func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus, error) {
 	if err := ValidateCobrowseURL(url); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -464,6 +491,7 @@ func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus
 	if err := p.check(); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	s.noteEffectDispatch()
 	if _, err := p.cdp("Page.navigate", map[string]any{"url": url}); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -625,7 +653,7 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 			return CobrowseSessionStatus{}, ErrTargetChanged
 		}
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -684,6 +712,7 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 				return info.GuardX, info.GuardY, err
 			}
 		}
+		r.s.noteEffectDispatch()
 		if err := r.clickSequenceWithCheck(cx, cy, beforePress); err != nil {
 			return err
 		}
@@ -709,7 +738,7 @@ func (m *CobrowseSessionManager) Type(id, text string) (CobrowseSessionStatus, e
 // not receive forwarded CDP mouse clicks, so mouse coordinates cannot choose
 // an option reliably. The native setter and bubbling events update React forms.
 func (m *CobrowseSessionManager) Select(id, selector, value, label string) (SelectResult, error) {
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return SelectResult{}, err
 	}
@@ -793,7 +822,7 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 	if math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
 		return CobrowseSessionStatus{}, fmt.Errorf("scroll deltas must be finite")
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -877,7 +906,11 @@ func (m *CobrowseSessionManager) Handoff(id string) (CobrowseSessionStatus, erro
 		return CobrowseSessionStatus{}, ErrNotStarted
 	}
 	s.explicitHandoff = true
+	w := s.effectWatcher
 	s.mu.Unlock()
+	if w != nil {
+		w.denyHeld()
+	}
 	s.persistRecord()
 	return s.status(), nil
 }
@@ -1040,12 +1073,24 @@ func extractElement(p pin, selector string, attrNames []string) (ExtractResult, 
 // the job stream whole. Text is taken first, then attributes in the caller's
 // order. A password field's value is refused before anything is read.
 func extractElementBounded(p pin, selector string, attrNames []string, maxChars int) (ExtractResult, error) {
+	expr, err := boundedExtractExpression(selector, attrNames, maxChars)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	val, err := runtimeEvaluate(p, expr)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	return decodeExtractValue(selector, val)
+}
+
+func boundedExtractExpression(selector string, attrNames []string, maxChars int) (string, error) {
 	if attrNames == nil {
 		attrNames = []string{}
 	}
 	attrsJSON, err := json.Marshal(attrNames)
 	if err != nil {
-		return ExtractResult{}, err
+		return "", err
 	}
 	expr := fmt.Sprintf(`(function(){
 		var el = document.querySelector(%s);
@@ -1080,12 +1125,7 @@ func extractElementBounded(p pin, selector string, attrNames []string, maxChars 
 		}
 		return {text: text, attrs: attrs, truncated: truncated};
 	})()`, jsStringLiteral(selector), string(attrsJSON), maxChars)
-
-	val, err := runtimeEvaluate(p, expr)
-	if err != nil {
-		return ExtractResult{}, err
-	}
-	return decodeExtractValue(selector, val)
+	return expr, nil
 }
 
 // decodeExtractValue turns the page's extract object into an ExtractResult. The

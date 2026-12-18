@@ -6,6 +6,7 @@
 # The previous all-local engine is explicit emergency recovery only.
 #
 # Usage:
+#   ./scripts/release.sh --cut X.Y.Z          # Create release/vX.Y.Z, open its bump PR
 #   ./scripts/notarize-draft.sh vX.Y.Z --apple-only # Apple-only transformation
 #   ./scripts/sign-windows-draft.sh vX.Y.Z --windows-only \
 #       --endpoint URL --account NAME --profile NAME   # Windows-only Authenticode stage
@@ -13,7 +14,12 @@
 #   ./scripts/release.sh --publish-draft vX.Y.Z # Verify and publish a signed draft
 #   ./scripts/release.sh --legacy ...        # Operator-only old-engine recovery
 #
-# Order: CI draft, Apple stage, Windows stage, --sign-draft, --publish-draft.
+# Order: --cut, merge the bump PR into release/vX.Y.Z, CI draft, Apple stage,
+# Windows stage, --sign-draft, --publish-draft.
+# Every stage runs from a clean checkout of fresh origin/release/vX.Y.Z (the
+# branch is derived from the tag), never from main, so main can keep moving
+# while a release is in flight. The release bump never lands on main; main's
+# VERSION file is informational. See docs/release-signing.md.
 # The two platform stages may run in either order; --sign-draft refuses a
 # draft unless both receipts are present and match their assets. Windows stage
 # inputs: see docs/windows-code-signing.md.
@@ -63,6 +69,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
+# Cut: branch release/vX.Y.Z off fresh, green origin/main and open the bump PR.
+if [[ "${1:-}" == "--cut" ]]; then
+  if [[ "$#" -ne 2 ]]; then
+    echo "Usage: scripts/release.sh --cut X.Y.Z" >&2
+    exit 1
+  fi
+  exec python3 -I -B "$SCRIPT_DIR/release_draft.py" cut "$2"
+fi
+
 # Primary release path: CI builds the unsigned draft; the operator performs
 # only verification, local signing, publication and the Homebrew update here.
 if [[ "${1:-}" == "--apple-only" && "$#" -eq 3 ]]; then
@@ -82,7 +97,7 @@ if [[ "${1:-}" == "--sign-draft" || "${1:-}" == "--publish-draft" ]]; then
   exec python3 -I -B "$SCRIPT_DIR/release_draft.py" "$mode" "$2"
 fi
 if [[ "${1:-}" != "--legacy" ]]; then
-  echo "Use a reviewed VERSION bump PR, then scripts/release.sh --sign-draft vX.Y.Z." >&2
+  echo "Cut with scripts/release.sh --cut X.Y.Z, merge its bump PR, then scripts/release.sh --sign-draft vX.Y.Z." >&2
   echo "The old all-local engine requires the explicit --legacy recovery option." >&2
   exit 2
 fi
@@ -156,6 +171,8 @@ hook_pre_publish() {
     --in "$release_dir/checksums.txt" --sig "$release_dir/checksums.txt.sig"
 }
 
+# Legacy engine only (explicit emergency recovery): it still tags from main.
+# The primary path above is the release-branch flow and never reaches this hook.
 # The test gate trusts main's CI instead of re-running it here: CI already
 # runs the full suite, vet and lint on every main commit, and re-running them
 # on the release host duplicates that work on a shared machine. The release

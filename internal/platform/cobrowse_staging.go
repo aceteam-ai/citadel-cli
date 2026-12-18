@@ -455,7 +455,7 @@ func (m *CobrowseSessionManager) SetFileInput(id, selector string, backendNodeID
 	if (selector == "") == (backendNodeID == 0) {
 		return CobrowseSessionStatus{}, errors.New("set_file_input requires exactly one of 'selector' or 'backend_node_id'")
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -496,6 +496,129 @@ func (m *CobrowseSessionManager) SetFileInput(id, selector string, backendNodeID
 		log.Printf("[cobrowse] audit set_file_input session=%s name=%q size=%d sha256=%s", id, file.Name, file.Size, file.SHA256)
 		return nil
 	})
+}
+
+// ApprovedChooserFill binds a platform-approved fill to one viewer offer.
+// The live Files gate is supplied by the job handler and checked again just
+// before dispatch; the manager's own Files gate is checked independently.
+type ApprovedChooserFill struct {
+	BackendNodeID int
+	ChooserID     uint64
+	TargetID      string
+	ExpectedURL   string
+	StagedSHA256  string
+	FilesAllowed  func() bool
+}
+
+// SetFileInputApproved fills only the pending chooser named by an approval.
+// It keeps the chooser and staged-byte checks under the session action lock.
+func (m *CobrowseSessionManager) SetFileInputApproved(id, stagedName string, approved ApprovedChooserFill) (CobrowseSessionStatus, error) {
+	if approved.BackendNodeID <= 0 || approved.ChooserID == 0 || approved.TargetID == "" || approved.ExpectedURL == "" || len(approved.StagedSHA256) != 64 || approved.FilesAllowed == nil {
+		return CobrowseSessionStatus{}, ErrChooserMismatch
+	}
+	if raw, err := hex.DecodeString(approved.StagedSHA256); err != nil || len(raw) != sha256.Size {
+		return CobrowseSessionStatus{}, ErrChooserMismatch
+	}
+	s, err := m.sessionForAction(id)
+	if err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+	if !s.tracking || !m.filesPermitted() || !approved.FilesAllowed() {
+		return CobrowseSessionStatus{}, ErrAttachFilesDisabled
+	}
+	b, cancel := newActionBudget()
+	defer cancel()
+	p, err := s.pinActionCtx(b.op)
+	if err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	if p.id != approved.TargetID {
+		return CobrowseSessionStatus{}, ErrTargetChanged
+	}
+	s.mu.Lock()
+	chooser := s.chooser
+	var bound FileChooserPending
+	if chooser != nil {
+		bound = *chooser
+	}
+	watching := s.watchTarget == approved.TargetID && !s.watchStopped && !s.explicitHandoff
+	s.mu.Unlock()
+	if !watching || !approvedChooserMatches(bound, approved) || chooser == nil {
+		return CobrowseSessionStatus{}, ErrChooserMismatch
+	}
+	path, file, err := s.resolveStagedFile(stagedName)
+	if err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	if file.SHA256 != approved.StagedSHA256 {
+		return CobrowseSessionStatus{}, ErrChooserMismatch
+	}
+	return s.runAction(b, p, "set_file_input", func(r *actionRun) error {
+		check := func() error {
+			if err := r.fence(); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			current := s.chooser == chooser && s.watchTarget == approved.TargetID && !s.watchStopped &&
+				s.chooser != nil && approvedChooserMatches(*s.chooser, approved)
+			s.mu.Unlock()
+			if !current {
+				return ErrChooserMismatch
+			}
+			if !m.filesPermitted() || !approved.FilesAllowed() {
+				return ErrAttachFilesDisabled
+			}
+			return nil
+		}
+		err := s.fillFileInput(r.conn, r.eff, fileFill{
+			backendNodeID: approved.BackendNodeID, chooserFrame: bound.FrameID,
+			expectedURL: approved.ExpectedURL, path: path, file: file,
+			fence: check,
+			driverFence: func() error {
+				currentPath, currentFile, err := s.resolveStagedFile(stagedName)
+				if err != nil || currentPath != path || currentFile.SHA256 != approved.StagedSHA256 {
+					return ErrChooserMismatch
+				}
+				if err := checkChooserTree(r.conn, bound); err != nil {
+					return err
+				}
+				return check()
+			},
+		})
+		if err == nil {
+			log.Printf("[cobrowse] audit set_file_input session=%s name=%q size=%d sha256=%s", id, file.Name, file.Size, file.SHA256)
+		}
+		return err
+	})
+}
+
+func approvedChooserMatches(p FileChooserPending, a ApprovedChooserFill) bool {
+	return p.BackendNodeID == a.BackendNodeID && p.ChooserID == a.ChooserID &&
+		p.TargetID == a.TargetID && p.FrameID != "" && p.FrameURL == a.ExpectedURL &&
+		p.LoaderID != "" && !p.CrossSite && verifiedChooserOrigin(p.FrameURL) != ""
+}
+
+// checkChooserTree rechecks the browser's frame tree, including every
+// ancestor's origin and the loader identity, immediately before a fill.
+func checkChooserTree(c cdpCaller, bound FileChooserPending) error {
+	tree, err := c.Call("Page.getFrameTree", nil)
+	if err != nil {
+		return err
+	}
+	info, root, path := frameInfoFromTree(tree, bound.FrameID)
+	origin := verifiedChooserOrigin(root.url)
+	if !info.found || !root.found || info.url != bound.FrameURL || info.loaderID != bound.LoaderID ||
+		origin == "" || len(path) == 0 {
+		return ErrTargetChanged
+	}
+	for _, frame := range path {
+		if !frame.found || verifiedChooserOrigin(frame.url) != origin {
+			return ErrTargetChanged
+		}
+	}
+	return nil
 }
 
 // fileFill is one fill of a file input by the shared dispatch path. The two

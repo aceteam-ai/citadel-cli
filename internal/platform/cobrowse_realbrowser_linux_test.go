@@ -28,6 +28,57 @@ import (
 	"time"
 )
 
+// A local PDF fixture proves a click reaches Chrome's per-session download
+// policy. The real-browser CI job runs this with no account or external host.
+func TestCobrowseRealBrowserSessionPDFDownload(t *testing.T) {
+	e := newRealEnv(t)
+	const pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/letter.pdf" {
+			w.Header().Set("Content-Type", "application/pdf")
+			w.Header().Set("Content-Disposition", `attachment; filename="correction.pdf"`)
+			_, _ = w.Write([]byte(pdf))
+			return
+		}
+		fmt.Fprint(w, `<a id="letter" href="/letter.pdf">Download correction</a>`)
+	}))
+	defer srv.Close()
+	m := e.manager()
+	st := startReal(t, m, srv.URL)
+	if _, err := m.Click(st.ID, "#letter", nil, nil); err != nil {
+		t.Fatalf("click PDF link: %v", err)
+	}
+	dir := filepath.Join(st.Profile, "downloads")
+	var downloaded string
+	if !waitUntilReal(10*time.Second, func() bool {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), "-correction.pdf") {
+			return false
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+		if err != nil || string(data) != pdf {
+			return false
+		}
+		downloaded = entries[0].Name()
+		return true
+	}) {
+		entries, _ := os.ReadDir(dir)
+		t.Fatalf("PDF did not appear as a named session download: %v", entries)
+	}
+	if downloaded == "" {
+		t.Fatal("download filename missing")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "partial.crdownload"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(st.ID); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if _, err := os.Stat(st.Profile); !os.IsNotExist(err) {
+		t.Fatalf("stopped throwaway session retained downloads: %v", err)
+	}
+}
+
 // The synthetic red OTP is visible before capture protection and absent from
 // the published screenshot. The test runs only in the isolated browser CI job.
 func TestCobrowseRealBrowserMasksOneTimeCodeScreenshot(t *testing.T) {
@@ -228,6 +279,47 @@ func TestCobrowseRealBrowserLaunchNavigateScreenshot(t *testing.T) {
 	shot, err := m.Screenshot(st.ID)
 	if err != nil || len(shot) < 100 {
 		t.Fatalf("Screenshot: len=%d err=%v", len(shot), err)
+	}
+}
+
+func TestCobrowseRealBrowserViewport(t *testing.T) {
+	e := newRealEnv(t)
+	m := e.manager()
+	st, err := m.StartSessionWithViewport(testPage(t), nil, 390, 844)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	rec, err := loadRecord(e.reg, st.ID)
+	if err != nil || !rec.ViewportConfigured || rec.ViewportWidth != 390 || rec.ViewportHeight != 844 {
+		t.Fatalf("viewport state missing from recovery record: %+v, %v", rec, err)
+	}
+	for _, size := range []CobrowseDimensions{{390, 844}, {1024, 768}} {
+		if size.Width != 390 {
+			st, err = m.SetViewport(st.ID, size.Width, size.Height)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st.Viewport == nil || *st.Viewport != size || st.PageScroll == nil {
+			t.Fatalf("viewport status after resize: %+v", st)
+		}
+		shot, err := m.Screenshot(st.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := base64.StdEncoding.DecodeString(shot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil || config.Width != size.Width || config.Height != size.Height {
+			t.Fatalf("screenshot dimensions = %dx%d, %v; want %+v", config.Width, config.Height, err, size)
+		}
+	}
+	rec, err = loadRecord(e.reg, st.ID)
+	if err != nil || rec.ViewportWidth != 1024 || rec.ViewportHeight != 768 {
+		t.Fatalf("resized viewport missing from recovery record: %+v, %v", rec, err)
 	}
 }
 

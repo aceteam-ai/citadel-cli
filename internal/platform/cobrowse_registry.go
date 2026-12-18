@@ -39,6 +39,9 @@ import (
 
 const sessionRecordVersion = 2
 
+// Serializes record replacement and conditional removal within one node process.
+var sessionRecordMu sync.Mutex
+
 // Registry record states. suspended is reserved for the suspend/resume feature:
 // nothing produces it yet, but the sweep must never delete such a record.
 const (
@@ -121,11 +124,14 @@ type sessionRecord struct {
 	// Container sessions (runner "container"): the full container id, its
 	// StartedAt and the published control port. Adoption verifies all of them
 	// plus the CDP identity; there is no pid to check.
-	Runner         string `json:"runner,omitempty"`
-	ContainerID    string `json:"container_id,omitempty"`
-	ContainerStart string `json:"container_start,omitempty"`
-	ControlPort    int    `json:"control_port,omitempty"`
-	Tracking       bool   `json:"tracking,omitempty"`
+	Runner             string `json:"runner,omitempty"`
+	ContainerID        string `json:"container_id,omitempty"`
+	ContainerStart     string `json:"container_start,omitempty"`
+	ControlPort        int    `json:"control_port,omitempty"`
+	Tracking           bool   `json:"tracking,omitempty"`
+	ViewportConfigured bool   `json:"viewport_configured,omitempty"`
+	ViewportWidth      int    `json:"viewport_width,omitempty"`
+	ViewportHeight     int    `json:"viewport_height,omitempty"`
 	// Egress records a public-only session. Its guard lives in the process
 	// that launched it, so such a record is never adopted.
 	Egress string `json:"egress,omitempty"`
@@ -268,6 +274,8 @@ func writeFileAtomic(path string, data []byte) error {
 // saveRecord writes rec into regDir, creating it owner-only (with the Windows
 // DACL helper) if needed. The pure core: tests pass a temp dir.
 func saveRecord(regDir string, rec sessionRecord) error {
+	sessionRecordMu.Lock()
+	defer sessionRecordMu.Unlock()
 	if !sessionIDPattern.MatchString(rec.ID) {
 		return fmt.Errorf("bad session id")
 	}
@@ -329,7 +337,23 @@ func listRecords(regDir string) []sessionRecord {
 	return out
 }
 
-func deleteRecord(regDir, id string) { _ = os.Remove(recordFile(regDir, id)) }
+func deleteRecord(regDir, id string) {
+	sessionRecordMu.Lock()
+	defer sessionRecordMu.Unlock()
+	_ = os.Remove(recordFile(regDir, id))
+}
+
+// A previous owner can observe its browser exit after recovery has marked the
+// record expired or a newer owner has adopted it. Its teardown must not erase
+// that newer registry decision.
+func deleteLiveRecordGeneration(regDir, id string, generation uint64) {
+	sessionRecordMu.Lock()
+	defer sessionRecordMu.Unlock()
+	rec, err := loadRecord(regDir, id)
+	if err == nil && rec.State == RecordLive && rec.Generation == generation {
+		_ = os.Remove(recordFile(regDir, id))
+	}
+}
 
 // persistRecord writes (best-effort) the registry record for a live session.
 func (s *cobrowseSession) persistRecord() {
@@ -355,26 +379,29 @@ func (s *cobrowseSession) persistRecord() {
 	}
 	proc.browserID = browserID
 	rec := sessionRecord{
-		Version:      sessionRecordVersion,
-		BrowserID:    browserID,
-		ID:           s.id,
-		Profile:      s.profile,
-		Persistent:   s.persistent,
-		Browser:      proc.browser,
-		Display:      proc.display,
-		DebugPort:    proc.debugPort,
-		BrowserPID:   proc.browserPID,
-		XvfbPID:      proc.xvfbPID,
-		OwnerPID:     os.Getpid(),
-		BrowserScope: proc.browserScope,
-		XvfbScope:    proc.xvfbScope,
-		ScopeUser:    proc.scopeUser,
-		Handoff:      s.explicitHandoff,
-		Tracking:     s.tracking,
-		Egress:       s.egress,
-		State:        RecordLive,
-		Generation:   s.generation,
-		PendingEnd:   s.pendingEnd,
+		Version:            sessionRecordVersion,
+		BrowserID:          browserID,
+		ID:                 s.id,
+		Profile:            s.profile,
+		Persistent:         s.persistent,
+		Browser:            proc.browser,
+		Display:            proc.display,
+		DebugPort:          proc.debugPort,
+		BrowserPID:         proc.browserPID,
+		XvfbPID:            proc.xvfbPID,
+		OwnerPID:           os.Getpid(),
+		BrowserScope:       proc.browserScope,
+		XvfbScope:          proc.xvfbScope,
+		ScopeUser:          proc.scopeUser,
+		Handoff:            s.explicitHandoff,
+		Tracking:           s.tracking,
+		ViewportConfigured: s.viewportConfigured,
+		ViewportWidth:      s.viewportWidth,
+		ViewportHeight:     s.viewportHeight,
+		Egress:             s.egress,
+		State:              RecordLive,
+		Generation:         s.generation,
+		PendingEnd:         s.pendingEnd,
 	}
 	regDir := s.regDir
 	if !s.startedAt.IsZero() {
@@ -705,6 +732,11 @@ func (m *CobrowseSessionManager) recoverSessions() {
 			s.startedAt = t
 		}
 		sweepProtected.Store(dir, struct{}{})
+		if rec.ViewportConfigured {
+			if err := s.restoreViewport(rec.ViewportWidth, rec.ViewportHeight); err != nil {
+				log.Printf("[cobrowse] could not restore viewport for session %s: %v", rec.ID, err)
+			}
+		}
 		m.mu.Lock()
 		if _, exists := m.sessions[rec.ID]; !exists {
 			m.sessions[rec.ID] = s

@@ -10,27 +10,64 @@ draft; publication remains a third, explicit human decision.
 ## One-time setup
 
 1. Install a **Developer ID Application** certificate and private key in the
-   maintainer's login keychain. The script requires exactly one valid matching
-   identity in that keychain and never accepts a certificate from another
-   keychain. Verify the identity locally with
+   dedicated `~/Library/Keychains/citadel-signing.keychain-db` keychain. When
+   that keychain exists, the script requires exactly one valid matching identity
+   there and does not search login. Until the dedicated keychain is installed,
+   it uses the current login keychain with a fixed notice; this temporary
+   fallback will be removed after native setup. Verify the identity locally with
    `security find-identity -v -p codesigning`.
-2. Store notary credentials in a keychain profile named `citadel-notary` with
-   `xcrun notarytool store-credentials citadel-notary`. Use an App Store Connect
+2. Store notary credentials under the profile name `citadel-notary`. While
+   signing uses the login keychain, run
+   `xcrun notarytool store-credentials citadel-notary`; the script then lets
+   `notarytool` search its default credential store. Once the dedicated
+   keychain exists, store the profile in it instead with
+   `xcrun notarytool store-credentials citadel-notary --keychain ~/Library/Keychains/citadel-signing.keychain-db`;
+   the script passes that keychain to `notarytool`. Use an App Store Connect
    API key (key file, key ID and issuer ID) or an Apple ID, team ID and
    app-specific password. Follow the tool's credential prompts or its documented
    flags. Keep the credentials out of this repository, CI, shell history and
-   release assets. The script neither creates the profile nor reads its secret.
+   release assets. The same lookup is used for the preflight history query and
+   for submissions; the script neither creates the profile nor reads its secret.
 3. Only on the separate release machine, keep the offline Ed25519 release key
    configured as described in [release-signing.md](release-signing.md). No
    Ed25519 key or manifest-signing configuration is needed on the Mac.
+4. Stage A uses a separate Ed25519 attestation private key at
+   `~/.config/citadel-release/stage-a-attestation-ed25519.pem` on the Mac.
+   The release machine pins its matching public key at
+   `~/.config/citadel-release/stage-a-attestation-ed25519.pub.pem`, outside
+   the repository. Neither key may be an updater-trusted release key. The
+   private file must be regular and accessible only to its owner. Provision
+   these files manually until the setup helper lands; the release command
+   does not create keys.
+5. On the release machine, pin the expected 10-character Apple team ID in
+   `~/.config/citadel-release/expected-apple-team-id`. Keep the file owned by
+   the release operator and not writable by group or others. The value comes
+   from the approved Developer ID identity, not a draft asset or receipt.
 
 ## Per-release procedure
 
 After the reviewed version bump and green exact-commit CI have created an
-unsigned draft, use the same clean, current-main checkout and authenticated
-GitHub CLI required by the existing signing path:
+unsigned draft, use the same clean checkout of fresh `origin/release/vX.Y.Z` (never main)
+and authenticated GitHub CLI required by the existing signing path:
 
 ### Stage A: Apple-only, on macOS
+
+Run the read-only preflight first:
+
+```bash
+scripts/stage-a-preflight.sh
+scripts/stage-a-preflight.sh --profile alternate-profile
+```
+
+It checks the selected keychain's owner and unlock state, its one valid
+Developer ID Application identity, signing and verification of a temporary
+copy of a system binary, a read-only notary history query, GitHub release-read
+access and the local Go version against `go.mod` with automatic toolchain
+download disabled. It removes the temporary copy and never selects or changes
+a draft release. Each failure reports a fixed reason without tool output.
+The Apple-only path also takes a fixed per-user stage A lock before it can
+make a network write; a concurrent manual or agent run refuses without
+touching the draft.
 
 ```bash
 scripts/notarize-draft.sh vX.Y.Z --apple-only
@@ -47,10 +84,12 @@ to `notarytool` using the stored profile, requires `Accepted`, and rechecks with
 This performs an online ticket lookup and refuses if unavailable or unsuccessful.
 Neither `spctl` nor `syspolicy_check` app assessment is used for bare executables,
 and the script never attempts to staple them. It repacks both tarballs and replaces **only those
-two Darwin assets**, adding `macos-stage-a.json`. The original `checksums.txt`,
+two Darwin assets**, adding `macos-stage-a.json` and its detached attestation
+signature `macos-stage-a.json.sig` in the same upload. The original `checksums.txt`,
 other four archives and CI receipt remain unchanged. The old checksum manifest
 is intentionally not valid for the transformed Darwin assets until Stage B.
-The script neither reads an Ed25519 key nor creates a manifest signature.
+The Mac reads only the separate stage A attestation key. It never reads the
+offline release key or creates a manifest signature.
 
 The bounded version-2 receipt binds the release ID, tag and CI source commit,
 all six original digests, both new Darwin archive/binary digests, the signing
@@ -60,20 +99,15 @@ version-1 assessment receipts refuse; operators must reconcile any existing draf
 before preparing a fresh Stage A receipt, never retry a partial upload blindly. It contains
 no keychain path, identity subject, credential, or raw tool output. The command
 prints the receipt's SHA256 only after verifying the remote upload. Its final
-stdout line is `STAGE_A_SHA256=<64 lowercase hex characters>` for a
-machine-readable handoff. Consumers must also require a successful command exit;
-they must not derive the expected digest from an editable draft asset.
-
-Transfer that digest directly from the Stage A operator to the release-machine
-operator through a trusted channel. Do not obtain the expected digest from the
-downloaded draft itself: the receipt is an operator attestation, not a CI-issued
-or Apple-signed attestation. The independent digest pins that exact attestation
-and its transformed bytes. No private signing material is transferred.
+stdout line is `STAGE_A_SHA256=<64 lowercase hex characters>` for an optional
+manual comparison. The Mac signs a separate domain-bound statement covering
+the tag, release ID, CI source commit and receipt digest. The signature has no
+private key material or credential in its arguments, output or draft asset.
+Consumers must require a successful stage A command exit.
 
 ### Stage B: manifest signing, on the release machine
 
 ```bash
-export CITADEL_APPLE_STAGE_A_SHA256='paste-stage-a-sha256-here'
 export CITADEL_WINDOWS_STAGE_SHA256='paste-windows-stage-sha256-here'
 scripts/release.sh --sign-draft vX.Y.Z
 ```
@@ -83,23 +117,35 @@ required and may run before or after Stage A. Where this document says the
 other archives still match CI, the Windows assets may instead match the digests
 pinned by the Windows receipt.
 
-Stage B verifies the CI provenance again, requires the pinned receipt digest
-before key use, checks its closed metadata and archive/binary digests, and
+Stage B verifies the CI provenance again, then verifies the detached stage A
+signature against its local pinned public key before using the offline release
+key. If `CITADEL_APPLE_STAGE_A_SHA256` is set, it must match the attested
+receipt digest; the variable is optional. Stage B checks the receipt's closed
+metadata and archive/binary digests, and
 confirms that the other four archives still match CI. A pure Linux-compatible
 parser independently checks both thin Mach-O headers, the CMS-signature slot's
 presence, non-ad-hoc/hardened-runtime CodeDirectories and matching team IDs in
 the primary and any alternate directories. The parsed team must match the
-pinned receipt and be the same for both architectures. It reconstructs and
+local pin and the pinned receipt and be the same for both architectures. The
+drafting workflow retains both original CI Darwin archives as a run-scoped
+artifact for 30 days. Stage B downloads them from the attested drafting run,
+checks their SHA256 digests against the original CI manifest, recomputes every
+signed CodeDirectory page hash against the signed bytes, and compares both
+executables byte for byte outside the signature blob and the specific header
+and load-command fields that signing changes. Missing or expired artifacts,
+changed code, extra files, or a different team ID refuse before release-key use.
+It reconstructs and
 checks the original CI manifest from the recorded original digests, then
 regenerates all six current checksum entries, signs with the offline Ed25519
 key and verifies the signature. It replaces only `checksums.txt`, uploads
 `checksums.txt.sig`, records the transformed manifest digest and verifies the
 draft again. No Apple tool or Apple credential is used on this machine.
-Recorded Apple outcomes are checked as the pinned operator's attestation;
+Recorded Apple outcomes are checked as the Mac's signed operator attestation;
 Stage B does not claim to repeat Apple's native verification on another OS.
-The parser does not authenticate CMS, certificate trust, code-page hashes,
-timestamps or notarization tickets. These remain the native Apple stage's
-responsibility, bound by the independently transferred receipt digest.
+The parser does not authenticate CMS, certificate trust, timestamps or
+notarization tickets. These remain the native Apple stage's responsibility,
+bound by the pinned attestation key and receipt digest. Older drafts without
+the retained CI artifact refuse; use a new CI draft after this gate lands.
 
 The parser accepts only the expected little-endian, thin 64-bit executables,
 bounded command tables (1 MiB/4096 commands), bounded signing containers

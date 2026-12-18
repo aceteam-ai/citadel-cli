@@ -128,6 +128,26 @@ func TestLLMInferenceUsageEveryPath(t *testing.T) {
 			wantContent: "Hello", wantUsage: usage(9, 3, 12, 4),
 		},
 		{
+			name: "llamacpp native stream with top-level cached tokens", backend: "llamacpp", stream: true,
+			path: "/completion",
+			body: sse(
+				`{"content":"Hello","stop":false}`,
+				`{"content":"","stop":true,"tokens_evaluated":9,"tokens_predicted":3,"tokens_cached":5,"timings":{"prompt_n":4}}`),
+			wantContent: "Hello", wantUsage: usage(9, 3, 12, 5),
+		},
+		{
+			name: "llamacpp native buffered with top-level cached tokens", backend: "llamacpp",
+			path:        "/completion",
+			body:        `{"content":"Hello","tokens_evaluated":9,"tokens_predicted":3,"tokens_cached":5}`,
+			wantContent: "Hello", wantUsage: usage(9, 3, 12, 5),
+		},
+		{
+			name: "llamacpp native top-level cached tokens take precedence", backend: "llamacpp",
+			path:        "/completion",
+			body:        `{"content":"Hello","tokens_evaluated":9,"tokens_predicted":3,"tokens_cached":0,"timings":{"cache_n":4}}`,
+			wantContent: "Hello", wantUsage: usage(9, 3, 12, 0),
+		},
+		{
 			name: "bonsai chat stream", backend: "bonsai", chat: true, stream: true,
 			path: "/v1/chat/completions",
 			body: sse(

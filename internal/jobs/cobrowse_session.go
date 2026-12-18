@@ -24,9 +24,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsestream"
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
@@ -60,6 +62,7 @@ const (
 	CobrowseSessionActionSelect        = "select"
 	CobrowseSessionActionKey           = "key"
 	CobrowseSessionActionScroll        = "scroll"
+	CobrowseSessionActionSetViewport   = "set_viewport"
 	CobrowseSessionActionExtract       = "extract"
 	// Driver arbitration actions (issue #978): hand a session's scripting
 	// control to the human, or return it to the agent.
@@ -141,6 +144,12 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		} else {
 			err = run()
 		}
+	case CobrowseSessionActionSetViewport:
+		err = run()
+	case CobrowseSessionActionSetFileInput:
+		// The approved chooser path validates target_id under the session
+		// action lock. The legacy selector path rejects target_id below.
+		err = run()
 	default:
 		if target != "" {
 			return nil, fmt.Errorf("target_id is not supported for %s", action)
@@ -199,7 +208,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 
 	switch action {
 	case "capabilities":
-		features := []string{}
+		features := []string{"viewport"}
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
@@ -265,6 +274,21 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, fmt.Errorf("navigate requires a 'url' field")
 		}
 		st, err := mgr.Navigate(id, url)
+		if err != nil {
+			return nil, err
+		}
+		return sessionStatusResult(st)
+
+	case CobrowseSessionActionSetViewport:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("set_viewport requires a 'session_id' field")
+		}
+		width, height, _, err := parseCobrowseViewport(job.Payload, true)
+		if err != nil {
+			return nil, err
+		}
+		st, err := mgr.SetViewportForTarget(id, job.Payload["target_id"], width, height)
 		if err != nil {
 			return nil, err
 		}
@@ -421,7 +445,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if err != nil {
 			return nil, err
 		}
-		result, page, err := mgr.ExtractTargetBounded(id, job.Payload["target_id"], selector, parseAttrNames(job.Payload["attrs"]), maxChars)
+		result, page, err := mgr.ExtractTargetFrameBounded(id, job.Payload["target_id"], job.Payload["frame"], selector, parseAttrNames(job.Payload["attrs"]), maxChars)
 		if err != nil {
 			return nil, err
 		}
@@ -490,7 +514,24 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if (selector == "") == (nodeID == 0) {
 			return nil, fmt.Errorf("set_file_input requires exactly one of 'selector' or 'backend_node_id'")
 		}
-		st, err := mgr.SetFileInput(id, selector, nodeID, staged, expected)
+		var st platform.CobrowseSessionStatus
+		var err error
+		if nodeID != 0 {
+			generation, parseErr := strconv.ParseUint(job.Payload["chooser_id"], 10, 64)
+			if parseErr != nil || generation == 0 {
+				return nil, fmt.Errorf("set_file_input requires a positive chooser_id")
+			}
+			st, err = mgr.SetFileInputApproved(id, staged, platform.ApprovedChooserFill{
+				BackendNodeID: nodeID, ChooserID: generation,
+				TargetID: job.Payload["target_id"], ExpectedURL: expected,
+				StagedSHA256: job.Payload["staged_sha256"], FilesAllowed: h.filesAllowed,
+			})
+		} else {
+			if job.Payload["target_id"] != "" {
+				return nil, fmt.Errorf("target_id is not supported for selector set_file_input")
+			}
+			st, err = mgr.SetFileInput(id, selector, nodeID, staged, expected)
+		}
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
 		}
@@ -614,13 +655,51 @@ func parseAttrNames(raw string) []string {
 // would look like "logged out" and break the persistence contract. With no
 // "profile" field it launches a throwaway session exactly as before.
 func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte, error) {
+	width, height, hasViewport, err := parseCobrowseViewport(job.Payload, false)
+	if err != nil {
+		return nil, err
+	}
+	var effectSites map[string]struct{}
+	switch job.Payload["effect_guard"] {
+	case "":
+		if job.Payload["granted_sites"] != "" {
+			return nil, fmt.Errorf("granted_sites requires effect_guard")
+		}
+	case "held_effects_v1":
+		effectSites, err = parseEffectSites(job.Payload["granted_sites"])
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unsupported effect_guard mode")
+	}
+	start := func(profile platform.SessionProfile) (platform.CobrowseSessionStatus, error) {
+		if effectSites == nil {
+			if hasViewport {
+				return mgr.StartSessionWithViewport(job.Payload["url"], profile, width, height)
+			}
+			return mgr.StartSessionWithProfile(job.Payload["url"], profile)
+		}
+		st, err := mgr.StartSessionWithEffectGuard(job.Payload["url"], profile, effectSites)
+		if err != nil || !hasViewport {
+			return st, err
+		}
+		st, err = mgr.SetViewport(st.ID, width, height)
+		if err != nil {
+			_ = mgr.Stop(st.ID)
+		}
+		return st, err
+	}
 	name := job.Payload["profile"]
 	if name == "" {
-		st, err := mgr.StartSession(job.Payload["url"])
+		st, err := start(nil)
 		if err != nil {
 			return nil, err
 		}
 		return sessionStatusResult(mgr.WithPageSignals(st))
+	}
+	if effectSites != nil {
+		return nil, fmt.Errorf("effect guard v1 requires a fresh browser profile")
 	}
 
 	if err := RestrictGenericCobrowse(name); err != nil {
@@ -646,11 +725,34 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 	}
 	// Ownership of handle transfers to the manager, which guarantees Close on every
 	// path (including a failed start), so there is no Close to do here.
-	st, err := mgr.StartSessionWithProfile(job.Payload["url"], handle)
+	st, err := start(handle)
 	if err != nil {
 		return nil, err
 	}
 	return sessionStatusResult(mgr.WithPageSignals(st))
+}
+
+func parseEffectSites(raw string) (map[string]struct{}, error) {
+	var sites []string
+	if err := json.Unmarshal([]byte(raw), &sites); err != nil || len(sites) == 0 || len(sites) > 16 {
+		return nil, fmt.Errorf("effect guard requires 1 to 16 granted sites")
+	}
+	out := make(map[string]struct{}, len(sites))
+	for _, site := range sites {
+		u, err := url.Parse(site)
+		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" || u.RawPath != "" || u.Port() != "" {
+			return nil, fmt.Errorf("granted site must be a schemeful registrable domain")
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return nil, fmt.Errorf("granted site must use http or https")
+		}
+		domain := browserurl.RegistrableDomain(site)
+		if domain == browserurl.UnknownDomain || site != u.Scheme+"://"+domain {
+			return nil, fmt.Errorf("granted site must be a schemeful registrable domain")
+		}
+		out[site] = struct{}{}
+	}
+	return out, nil
 }
 
 // sessionStreamInfo is the additive stream-endpoint hint carried on start/status

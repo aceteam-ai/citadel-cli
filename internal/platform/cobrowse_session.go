@@ -33,6 +33,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -41,13 +42,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
+	"github.com/gorilla/websocket"
 )
 
 // cobrowseSessionsDirName is the parent directory (under os.TempDir()) that holds
@@ -153,6 +158,16 @@ type CobrowseSessionStatus struct {
 	// PendingOrigin is the scheme and host of the start URL while FirstLoad is
 	// pending. Never the path or query, which can hold a token.
 	PendingOrigin string `json:"pending_origin,omitempty"`
+	// Viewport and PageScroll are CSS pixel dimensions for a session whose
+	// viewport was explicitly set. They are omitted if the page cannot be read.
+	Viewport   *CobrowseDimensions `json:"viewport,omitempty"`
+	PageScroll *CobrowseDimensions `json:"page_scroll,omitempty"`
+	// ViewportControl lets older callers detect this node-side action contract.
+	ViewportControl string `json:"viewport_control,omitempty"`
+	// EffectGuard is present only when the opt-in request interceptor is armed.
+	EffectGuard    string                    `json:"effect_guard,omitempty"`
+	EffectGuardGap bool                      `json:"effect_guard_gap,omitempty"`
+	HeldEffects    []effectguard.HeldRequest `json:"held_effects,omitempty"`
 }
 
 // FirstLoadPending is the FirstLoad value while the start page has not landed.
@@ -223,6 +238,9 @@ type cobrowseProc struct {
 	// exited is closed by the reaper when the browser process terminates, so status
 	// can report SessionExited for a crashed session rather than a bare running=false.
 	exited <-chan struct{}
+	// A download watcher is required to keep Chrome's download path confined.
+	// Its unexpected exit closes downloadFailed; normal stop closes downloadStopped.
+	downloadFailed, downloadStopped <-chan struct{}
 	// stop kills the browser then the Xvfb (bounded waits) and is safe to call once.
 	stop func() error
 }
@@ -315,7 +333,13 @@ type cobrowseSession struct {
 	startedAt time.Time
 	// egress is EgressPublicOnly when the browser runs behind its own egress
 	// guard (set once at launch, guarded by mu); empty otherwise.
-	egress string
+	egress            string
+	effectWanted      bool
+	effectSites       map[string]struct{}
+	effectWatcher     *effectWatcher
+	effectGap         bool
+	effectGapReason   string
+	effectActionUntil time.Time
 	// workDir is where the browser profile working copy lives: profile itself
 	// for host runners, <profile>/profile for a container session. Guarded by mu;
 	// empty means profile.
@@ -346,8 +370,13 @@ type cobrowseSession struct {
 	lastActionAt time.Time
 	// firstLoadPending marks a start URL whose navigation had not committed
 	// when StartSession returned; pendingOrigin is its origin only.
-	firstLoadPending bool
-	pendingOrigin    string
+	firstLoadPending   bool
+	pendingOrigin      string
+	viewportConfigured bool
+	viewportWidth      int
+	viewportHeight     int
+	viewportConn       *cdpConn
+	viewportCancel     context.CancelFunc
 	// explicitHandoff blocks agent actions and enables viewer input until
 	// resume, even if the viewer temporarily disconnects.
 	explicitHandoff bool
@@ -496,6 +525,44 @@ func (m *CobrowseSessionManager) StartSessionWithProfile(startURL string, profil
 	return m.startSession(newSessionID(), startURL, profile)
 }
 
+// StartSessionWithEffectGuard opts one node session into request interception.
+// The page is not opened until the proxy route and browser watcher are armed.
+func (m *CobrowseSessionManager) StartSessionWithEffectGuard(startURL string, profile SessionProfile, grantedSites map[string]struct{}) (CobrowseSessionStatus, error) {
+	if profile != nil {
+		_ = profile.Close()
+		return CobrowseSessionStatus{}, notLaunched(errors.New("effect guard v1 requires a fresh browser profile"))
+	}
+	if len(grantedSites) == 0 {
+		return CobrowseSessionStatus{}, notLaunched(errors.New("effect guard requires at least one granted site"))
+	}
+	sites := make(map[string]struct{}, len(grantedSites))
+	for site := range grantedSites {
+		sites[site] = struct{}{}
+	}
+	return m.startSessionWithEffect(newSessionID(), startURL, nil, sites)
+}
+
+// StartSessionWithViewport starts a session and applies the requested CSS pixel
+// viewport before returning it. A failed resize stops the new session.
+func (m *CobrowseSessionManager) StartSessionWithViewport(startURL string, profile SessionProfile, width, height int) (CobrowseSessionStatus, error) {
+	if err := ValidateCobrowseViewport(width, height); err != nil {
+		if profile != nil {
+			_ = profile.Close()
+		}
+		return CobrowseSessionStatus{}, notLaunched(err)
+	}
+	st, err := m.startSession(newSessionID(), startURL, profile)
+	if err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	st, err = m.SetViewport(st.ID, width, height)
+	if err != nil {
+		_ = m.Stop(st.ID)
+		return CobrowseSessionStatus{}, err
+	}
+	return st, nil
+}
+
 // NewCobrowseSessionID returns a fresh session id in the manager's format. A
 // caller that must hand out an id before the browser exists (local mode's
 // locked persistent-profile session) reserves one here and passes it to
@@ -531,6 +598,27 @@ func (m *CobrowseSessionManager) StartRecoverySessionWithID(id, startURL string,
 	return m.startSession(id, startURL, profile)
 }
 
+// StartRecoverySessionWithViewport keeps the pre-journaled session identity
+// while applying a requested viewport before reporting a running session.
+func (m *CobrowseSessionManager) StartRecoverySessionWithViewport(id, startURL string, profile SessionProfile, width, height int) (CobrowseSessionStatus, error) {
+	if err := ValidateCobrowseViewport(width, height); err != nil {
+		if profile != nil {
+			_ = profile.Close()
+		}
+		return CobrowseSessionStatus{}, notLaunched(err)
+	}
+	st, err := m.StartRecoverySessionWithID(id, startURL, profile)
+	if err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	st, err = m.SetViewport(st.ID, width, height)
+	if err != nil {
+		_, _ = m.StopRecoverySession(st.ID)
+		return CobrowseSessionStatus{}, err
+	}
+	return st, nil
+}
+
 // recoveryScopedID reports whether id is a pre-journaled recovery handle
 // ("cb-" plus 32 lowercase hex). Such a session is stopped only under recovery
 // custody, whichever path asks for the stop.
@@ -552,6 +640,10 @@ func (e notLaunchedError) Unwrap() []error { return []error{e.err, ErrSessionNot
 func notLaunched(err error) error { return notLaunchedError{err} }
 
 func (m *CobrowseSessionManager) startSession(id, startURL string, profile SessionProfile) (status CobrowseSessionStatus, err error) {
+	return m.startSessionWithEffect(id, startURL, profile, nil)
+}
+
+func (m *CobrowseSessionManager) startSessionWithEffect(id, startURL string, profile SessionProfile, effectSites map[string]struct{}) (status CobrowseSessionStatus, err error) {
 	if err := ValidateCobrowseURL(startURL); err != nil {
 		if profile != nil {
 			profile.Close()
@@ -603,15 +695,17 @@ func (m *CobrowseSessionManager) startSession(id, startURL string, profile Sessi
 	}
 
 	s := &cobrowseSession{
-		id:         id,
-		profile:    filepath.Join(m.baseDir, id),
-		startedAt:  time.Now(),
-		state:      SessionLaunching,
-		encProfile: profile,
-		regDir:     m.sessionRegDir(),
-		generation: 1,
-		tracking:   m.trackTargets,
-		policy:     m.targetPolicy,
+		id:           id,
+		profile:      filepath.Join(m.baseDir, id),
+		startedAt:    time.Now(),
+		state:        SessionLaunching,
+		encProfile:   profile,
+		regDir:       m.sessionRegDir(),
+		generation:   1,
+		tracking:     m.trackTargets,
+		policy:       m.targetPolicy,
+		effectWanted: effectSites != nil,
+		effectSites:  effectSites,
 	}
 	m.sessions[id] = s
 	// A new session under a handle voids any earlier confirmed-stop evidence
@@ -655,7 +749,7 @@ func (m *CobrowseSessionManager) startSession(id, startURL string, profile Sessi
 			_ = profile.Close()
 		}
 		_ = os.RemoveAll(s.profile)
-		deleteRecord(s.regDir, id)
+		deleteLiveRecordGeneration(s.regDir, id, s.generation)
 		return CobrowseSessionStatus{}, fmt.Errorf("session %s was stopped during launch", id)
 	}
 	m.mu.Unlock()
@@ -729,7 +823,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// decided before the container choice: a guarded session runs on the host,
 	// and the chooser is not consulted at all, because consulting it first can
 	// pull an image the guarded session will never use (citadel-cli#1894).
-	publicOnly := m.egressRequiredNow()
+	publicOnly := m.egressRequiredNow() || s.effectWanted
 	// A container session mounts only <session>/profile, so the profile working
 	// copy lives there; everything else stays out of the container's reach.
 	useContainer := false
@@ -787,7 +881,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	lo.UseContainer = useContainer
 	var guard *browserurl.EgressGuard
 	if publicOnly {
-		g, err := startEgressForLaunch(s.id, &lo)
+		g, err := startEgressForLaunch(s.id, &lo, s.effectWanted)
 		if err != nil {
 			return nil, err
 		}
@@ -843,6 +937,16 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 			return nil, err
 		}
 	}
+	if s.effectWanted {
+		watcher, err := startEffectWatcher(s, proc, guard, func() { _ = m.Stop(s.id) })
+		if err != nil {
+			_ = proc.stop()
+			return nil, err
+		}
+		s.mu.Lock()
+		s.effectWatcher = watcher
+		s.mu.Unlock()
+	}
 	// Configure the page policy before the session is visible to status or
 	// actions, so no page is ever accepted without it.
 	if s.tracking {
@@ -860,12 +964,26 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	s.startChooserWatch(proc.debugPort)
 	// Durable registry record so a restart by exec can re-adopt this session.
 	s.persistRecord()
+	if proc.downloadFailed != nil {
+		go m.watchDownloadGuard(s.id, proc.downloadFailed, proc.downloadStopped)
+	}
 	if guard != nil {
 		go m.watchGuard(s.id, guard.Failed(), guardStopped)
 	} else {
 		m.startEgressSweep()
 	}
 	return proc, nil
+}
+
+// watchDownloadGuard tears down a browser when its download policy connection
+// disappears. Chrome may reset its download directory when that connection closes.
+func (m *CobrowseSessionManager) watchDownloadGuard(id string, failed, stopped <-chan struct{}) {
+	select {
+	case <-stopped:
+	case <-failed:
+		log.Printf("[cobrowse] session %s: download watcher stopped unexpectedly; stopping the session", id)
+		_ = m.Stop(id)
+	}
 }
 
 // SessionStatus returns the queryable state of one session.
@@ -967,16 +1085,30 @@ func (s *cobrowseSession) teardown() error {
 	s.mu.Lock()
 	proc := s.proc
 	s.proc = nil
+	effectWatcher := s.effectWatcher
+	s.effectWatcher = nil
+	viewportConn, viewportCancel := s.viewportConn, s.viewportCancel
+	s.viewportConn, s.viewportCancel = nil, nil
 	profile := s.profile
 	workDir := sealDir(profile, s.workDir)
 	enc := s.encProfile
 	s.encProfile = nil
 	regDir := s.regDir
+	generation := s.generation
 	s.mu.Unlock()
+	if effectWatcher != nil {
+		effectWatcher.Close()
+	}
+	if viewportCancel != nil {
+		viewportCancel()
+	}
+	if viewportConn != nil {
+		viewportConn.Close()
+	}
 	s.quiesceStaging()
 	// A stopped session leaves no registry record: it did not "end" unexpectedly.
 	if regDir != "" {
-		deleteRecord(regDir, s.id)
+		deleteLiveRecordGeneration(regDir, s.id, generation)
 	}
 
 	var err error
@@ -1116,11 +1248,13 @@ func (s *cobrowseSession) statusCtx(parent context.Context) CobrowseSessionStatu
 	return withBrowserInterstitial(st)
 }
 
-func (s *cobrowseSession) statusProbed(parent context.Context) CobrowseSessionStatus {
-	st, probePort := s.statusBase()
+func (s *cobrowseSession) statusProbed(parent context.Context) (st CobrowseSessionStatus) {
+	var probePort int
+	st, probePort = s.statusBase()
 	if probePort == 0 {
 		return st
 	}
+	defer s.withViewportMetrics(parent, probePort, &st)
 	s.mu.Lock()
 	tracking := s.tracking
 	s.mu.Unlock()
@@ -1181,12 +1315,18 @@ func (s *cobrowseSession) statusNoProbe() CobrowseSessionStatus {
 func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	s.mu.Lock()
 	st := CobrowseSessionStatus{
-		ID:         s.id,
-		State:      s.state,
-		Profile:    s.profile,
-		Driver:     driverFor(s.humanDrivingLocked()),
-		Generation: s.generation,
-		Egress:     s.egress,
+		ID:              s.id,
+		State:           s.state,
+		Profile:         s.profile,
+		Driver:          driverFor(s.humanDrivingLocked()),
+		Generation:      s.generation,
+		Egress:          s.egress,
+		ViewportControl: CobrowseViewportV1,
+	}
+	if s.effectWatcher != nil {
+		st.EffectGuard = "held_effects_v1"
+		st.EffectGuardGap = s.effectGap
+		st.HeldEffects = s.effectWatcher.table.List(time.Now())
 	}
 	if !s.tracking {
 		st.FileUploadPageFence = FileUploadPageFenceV1
@@ -1229,7 +1369,194 @@ func defaultLaunchCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*
 	if err := ValidateCobrowseURL(startURL); err != nil {
 		return nil, err
 	}
-	return activeBrowserRunner.Launch(profileDir, startURL, lo)
+	proc, err := activeBrowserRunner.Launch(profileDir, startURL, lo)
+	if err != nil {
+		return nil, err
+	}
+	if err := configureSessionDownloads(proc, profileDir); err != nil {
+		if proc != nil && proc.stop != nil {
+			_ = proc.stop()
+		}
+		return nil, err
+	}
+	return proc, nil
+}
+
+// configureSessionDownloads keeps Chrome's downloads inside the private working
+// profile. The container sees that same directory at /profile. A persistent
+// profile seals it on stop; a throwaway session removes it with the profile.
+func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
+	if proc == nil || proc.debugPort <= 0 {
+		return errors.New("configure session downloads: browser has no CDP port")
+	}
+	path := filepath.Join(profileDir, "downloads")
+	browserPath := path
+	if proc.containerID != "" {
+		path = filepath.Join(profileDir, containerProfileSubdir, "downloads")
+		browserPath = "/profile/downloads"
+	}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return fmt.Errorf("create session downloads: %w", err)
+	}
+	if !privateSessionDownloadsDir(path) {
+		return fmt.Errorf("session downloads must be a private directory: %s", path)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, err := fetchCDPBrowserWSContext(ctx, proc.debugPort)
+	if err != nil {
+		return fmt.Errorf("discover session browser for downloads: %w", err)
+	}
+	id := proc.browserID
+	if id == "" {
+		id, err = resolveBrowserID(proc.debugPort, profileDir)
+		if err != nil {
+			return fmt.Errorf("verify session browser for downloads: %w", err)
+		}
+	}
+	want := fmt.Sprintf("ws://127.0.0.1:%d/devtools/browser/%s", proc.debugPort, id)
+	if ws != want {
+		return fmt.Errorf("configure session downloads: %w", errCDPImpostor)
+	}
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, ws, nil)
+	if err != nil {
+		return fmt.Errorf("connect session download events: %w", err)
+	}
+	conn.SetReadLimit(1024 * 1024)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.WriteJSON(map[string]any{"id": 1, "method": "Browser.setDownloadBehavior", "params": map[string]any{
+		"behavior": "allowAndName", "downloadPath": browserPath, "eventsEnabled": true,
+	}}); err != nil {
+		conn.Close()
+		return fmt.Errorf("configure session downloads: %w", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		var reply struct {
+			ID    int             `json:"id"`
+			Error json.RawMessage `json:"error"`
+		}
+		if err := conn.ReadJSON(&reply); err != nil {
+			conn.Close()
+			return fmt.Errorf("confirm session downloads: %w", err)
+		}
+		if reply.ID == 1 {
+			if len(reply.Error) != 0 {
+				conn.Close()
+				return fmt.Errorf("configure session downloads: CDP error %s", reply.Error)
+			}
+			break
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	done := make(chan struct{})
+	failed := make(chan struct{})
+	stopped := make(chan struct{})
+	go watchSessionDownloads(conn, path, done, failed, stopped)
+	innerStop := proc.stop
+	var stopOnce sync.Once
+	var stopErr error
+	proc.stop = func() error {
+		stopOnce.Do(func() {
+			close(stopped)
+			if innerStop != nil {
+				stopErr = innerStop()
+			}
+			conn.Close()
+			<-done
+			removePartialDownloads(path)
+		})
+		return stopErr
+	}
+	proc.browserID = id
+	proc.downloadFailed, proc.downloadStopped = failed, stopped
+	return nil
+}
+
+func privateSessionDownloadsDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && (runtime.GOOS == "windows" || info.Mode().Perm()&0o077 == 0)
+}
+
+// watchSessionDownloads gives a completed GUID file a safe human-readable
+// suffix. The GUID prefix keeps same-named downloads distinct.
+func watchSessionDownloads(conn *websocket.Conn, dir string, done, failed chan<- struct{}, stopped <-chan struct{}) {
+	defer close(done)
+	names := map[string]string{}
+	for {
+		var event struct {
+			Method string `json:"method"`
+			Params struct {
+				GUID              string `json:"guid"`
+				SuggestedFilename string `json:"suggestedFilename"`
+				State             string `json:"state"`
+			} `json:"params"`
+		}
+		if err := conn.ReadJSON(&event); err != nil {
+			select {
+			case <-stopped:
+			default:
+				close(failed)
+			}
+			return
+		}
+		guid := event.Params.GUID
+		if !safeDownloadGUID(guid) {
+			continue
+		}
+		switch event.Method {
+		case "Browser.downloadWillBegin":
+			names[guid] = safeDownloadName(event.Params.SuggestedFilename)
+		case "Browser.downloadProgress":
+			if event.Params.State == "completed" && names[guid] != "" {
+				_ = os.Rename(filepath.Join(dir, guid), filepath.Join(dir, guid+"-"+names[guid]))
+			}
+			if event.Params.State == "completed" || event.Params.State == "canceled" {
+				delete(names, guid)
+			}
+		}
+	}
+}
+
+var downloadGUIDPattern = regexp.MustCompile(`^[a-fA-F0-9-]{1,64}$`)
+
+func safeDownloadGUID(guid string) bool { return downloadGUIDPattern.MatchString(guid) }
+
+func safeDownloadName(raw string) string {
+	name := filepath.Base(strings.ReplaceAll(raw, `\`, "/"))
+	name = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.Trim(name, " .")
+	if name == "." || name == ".." {
+		return ""
+	}
+	if len(name) > 160 {
+		var bounded strings.Builder
+		for _, r := range name {
+			if bounded.Len()+utf8.RuneLen(r) > 160 {
+				break
+			}
+			bounded.WriteRune(r)
+		}
+		name = bounded.String()
+	}
+	return name
+}
+
+func removePartialDownloads(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".crdownload") {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }
 
 // stopBrowserProc kills the browser first, then the Xvfb (so the browser is never

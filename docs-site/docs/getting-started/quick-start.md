@@ -55,6 +55,7 @@ Your node is now part of the Sovereign Compute Fabric, running AI workloads on y
 ## Next steps
 
 - [Link a folder on Windows](https://github.com/aceteam-ai/citadel-cli/blob/main/docs/local-browse-quickstart.md#link-a-folder-on-windows) -- account-connected Files access, worker setup and verification
+- [Use it from your phone](https://github.com/aceteam-ai/citadel-cli/blob/main/docs/local-browse-quickstart.md#use-it-from-your-phone) -- let an agent on your phone use the browser on your own PC, with approvals on the phone
 - [Full Provisioning](./provisioning.md) -- install Docker and GPU drivers on a fresh server
 - [Managing Services](/guides/managing-services) -- configure which AI inference engines to run
 - [Monitoring](/guides/monitoring) -- set up alerts and health monitoring

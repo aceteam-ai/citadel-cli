@@ -126,15 +126,14 @@ func (h *ModelCacheEvictHandler) evictHuggingFace(ctx JobContext, jobID, modelNa
 	return json.Marshal(result)
 }
 
-// evictLlamaCppGGUF removes a raw GGUF file from llamaCppCacheDir() (citadel
-// #906 / #682 P1) -- the counterpart to evictHuggingFace for the GGUF-layout
-// engine family (llamaCppCacheDir is defined in model_cache_pull.go, same
-// package).
+// evictLlamaCppGGUF removes a raw GGUF file from the engine's resolved model
+// store (citadel #906 / #682 P1) -- the counterpart to evictHuggingFace for
+// the GGUF-layout engine family.
 //
 // The raw, flat directory carries no repo provenance (that's what the
 // durable cache index, #682 P2, would add), so this only supports the ONE
 // unambiguous case: modelName names an exact, existing file (by basename)
-// directly under llamaCppCacheDir() -- exactly what LLAMACPP_MODEL and the
+// directly under the store root -- exactly what LLAMACPP_MODEL and the
 // compose mount expect. Anything else (an HF repo id with no matching bare
 // filename present) is a clear, honest error rather than a guess at which
 // file(s) to remove.
@@ -149,7 +148,11 @@ func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelN
 	if store.Custom {
 		return nil, fmt.Errorf("llamacpp uses the configured model store %s, which is operator-managed; citadel does not evict from it", store.Root)
 	}
-	dir := llamaCppCacheDir()
+	// aceteam-ai/citadel-cli#2238, the delete-path twin of the pull fix:
+	// delete from the root the gate above approved, never a directory
+	// re-resolved afterwards -- a manifest or ownership change between the two
+	// resolutions must not redirect the delete.
+	dir := store.Root
 	// A repo-style "org/name" value names its file by the last element; that
 	// element must still be one plain file name directly under dir.
 	base := modelName

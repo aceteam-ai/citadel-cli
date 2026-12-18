@@ -93,6 +93,12 @@ var startSessionEgressGuard = func(onRefused func(scheme, host string)) (*browse
 	return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{OnRefused: onRefused})
 }
 
+// Guarded effect sessions keep their proxy closed to real destinations until
+// Fetch interception is armed. Tests can replace the resolver and dialer here.
+var startSessionEffectProxy = func(onRefused func(scheme, host string)) (*browserurl.EgressGuard, error) {
+	return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{OnRefused: onRefused, HoldTraffic: true})
+}
+
 // egressAuditMaxHosts bounds the distinct destinations one session logs, so a
 // page cannot flood the log by requesting many hosts.
 const egressAuditMaxHosts = 32
@@ -221,8 +227,12 @@ var egressContainerNote sync.Once
 // loopback, which a container's network cannot reach) and directly, never in
 // a detached scope: its guard does not survive a worker restart, so neither
 // may the browser.
-func startEgressForLaunch(id string, lo *LaunchOptions) (*browserurl.EgressGuard, error) {
-	g, err := startSessionEgressGuard(newEgressAudit(id).refused)
+func startEgressForLaunch(id string, lo *LaunchOptions, effect bool) (*browserurl.EgressGuard, error) {
+	start := startSessionEgressGuard
+	if effect {
+		start = startSessionEffectProxy
+	}
+	g, err := start(newEgressAudit(id).refused)
 	if err != nil {
 		return nil, fmt.Errorf("this node allows public-only co-browsing, and the egress guard could not start, so the session was refused: %w", err)
 	}

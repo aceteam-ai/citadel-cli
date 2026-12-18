@@ -54,14 +54,78 @@ optional pre-release suffix before they are used in any URL.
 
 ## Release flow
 
-The primary path is a reviewed `VERSION` bump PR, then CI, then local signing.
-No release key is stored in GitHub or given to the CI workflow.
+The primary path cuts a release branch, merges a reviewed `VERSION` bump PR
+into it, then CI, then local signing. No release key is stored in GitHub or
+given to the CI workflow.
 
-1. After the main push CI completes successfully, `release-draft.yml` checks
-   its same-repository/main/push identity. The helper requires a clean checkout
-   at fresh origin/main, a real increasing version change in that exact commit,
-   exactly one same-repository merged PR for it, and green exact-commit checks.
-   The initial VERSION baseline and ordinary no-bump main merges draft nothing.
+### Release branches
+
+Every release lives on its own branch, `release/vX.Y.Z`, derived from the tag
+by `release_draft.release_branch`. A release spans hours (draft build, Windows
+stage, canary, Apple stage, publication), so no stage reads `main`: main keeps
+moving and cannot make an in-flight draft unsignable.
+
+0. **Cut.** From any checkout:
+
+   ```bash
+   scripts/release.sh --cut X.Y.Z
+   ```
+
+   The command fetches fresh `origin/main` and requires the exact commit to
+   have green required checks (the same gate the signer uses). It refuses if
+   `release/vX.Y.Z`, its bump branch, the tag or any release of that name
+   already exists, or if the version is below the remote version floor. Only
+   then does it push `release/vX.Y.Z` at that commit (create-only) and open a
+   `VERSION`-only bump PR whose base is that branch. Land any release fix on
+   `release/vX.Y.Z` (by cherry-pick through a PR) **before** merging the bump
+   PR; the bump merge is the release trigger and must be the branch's last
+   commit.
+
+   **Required ruleset (admin setting, refused without it).** A ruleset on
+   `refs/heads/release/**` must restrict creation (bypass: admins only),
+   restrict deletion, block force pushes, require a pull request, and require
+   the `Build + Test` status check. `release-bump/**` is deliberately outside
+   that pattern. A release branch is the trust anchor of its release (each
+   stage runs that branch's own scripts), so `require_release_ruleset` reads
+   `GET repos/<repo>/rules/branches/release/vX.Y.Z` and refuses unless
+   `creation`, `deletion`, `non_fast_forward`, `pull_request` and
+   `required_status_checks` (including `Build + Test`) are all present. It runs
+   in the cut, the CI draft and every signing stage. Because those run the
+   branch's own code, the same check is repeated by a step in
+   `release-draft.yml`, which loads from the default branch and so cannot be
+   changed by the branch. The ruleset itself is the control; the script checks
+   are tripwires against misconfiguration.
+
+   A cut is not re-runnable once its first push has happened. If a later step
+   fails (the bump-branch push or the PR creation), the rerun refuses because
+   the branch exists. Inspect the remote and finish by hand: open the
+   `VERSION`-only bump PR into `release/vX.Y.Z`, or delete the new branch(es)
+   (an admin action) and cut again.
+
+   Main never carries the bump. Main's `VERSION` file is informational and may
+   lag the latest release; the version floor comes from existing remote tags,
+   not that file.
+
+   Every later stage refuses unless its checkout is clean and equals the
+   freshly fetched `origin/release/vX.Y.Z` (`clean_release_branch`). Each stage
+   therefore runs the release scripts of that branch, so receipt and asset
+   formats always match the draft.
+
+1. After the push CI of `release/**` completes successfully,
+   `release-draft.yml` checks its same-repository/push identity, with
+   `head_branch` equal to the release branch derived from the version in the
+   commit. The helper requires a clean checkout at fresh
+   `origin/release/vX.Y.Z`, a real increasing version change in that exact
+   commit, exactly one same-repository merged PR for it whose base is that
+   release branch (a bump merged into main is refused), and green exact-commit
+   checks. A push without a version change (including the branch creation
+   itself) drafts nothing. The release source is bound through the triggering
+   CI run (`ci_identity`). The drafting run itself is a `workflow_run` run, which
+   GitHub attributes to the default branch, so `draft_run_identity` requires its
+   path, event and repository, `head_branch` equal to `main`, and a `head_sha`
+   that is the fresh `origin/main` tip or one of its ancestors (the commit whose
+   `release-draft.yml` ran). Signing repeats that check and also requires the run
+   to have completed successfully.
 2. CI builds all six archives, including the Windows launcher, plus two optional
    Windows setup executables. It includes every asset in
    `checksums.txt`. Go uses GOMAXPROCS=4 and package parallelism 4, with a hard
@@ -71,7 +135,7 @@ No release key is stored in GitHub or given to the CI workflow.
    version stamp and OS/architecture using that same parser. Each setup
    executable is bound to the successful CI build by its digest in the CI
    receipt; the release verifier does not unpack its embedded binary. CI
-   rechecks fresh main and the gates, and creates an unsigned **draft** release whose tag name is
+   rechecks the fresh release branch and the gates, and creates an unsigned **draft** release whose tag name is
    the version and whose `target_commitish` is the exact source commit. CI
    pushes no tag (see "Where tags are created"). It never signs, publishes or
    updates Homebrew.
@@ -82,7 +146,7 @@ No release key is stored in GitHub or given to the CI workflow.
    being mistaken for the original CI output. Missing/deleted logs fail closed.
 4. Complete the separate Apple-only Stage A and the Windows stage described
    below. On the operator's offline-key release machine, with a clean
-   current-main checkout and authenticated GitHub CLI, use the receipt digests
+   checkout of fresh `origin/release/vX.Y.Z` and authenticated GitHub CLI, use the receipt digests
    received directly from those stage operators:
 
    ```bash
@@ -145,7 +209,8 @@ draft: GitHub allows a draft release for a tag that does not exist yet and
 creates the lightweight tag at `target_commitish` on publication. The admin's
 `--publish-draft` operation is therefore the single place a release tag is
 created. Before publishing, sign mode requires the draft target to equal the
-receipt commit, that commit to be an ancestor of fresh origin/main, and no
+receipt commit, the checkout to equal both that commit and fresh origin/release/vX.Y.Z
+(a commit landed after the draft is refused; cut a new release), and no
 remote tag of that name to exist, checked again immediately before the publish
 call. After publishing it requires the new tag to be a lightweight ref at
 exactly the receipt commit.
@@ -183,9 +248,18 @@ owner-controlled backup.
 
 ### Refusals and recovery
 
-- A bump whose CI was cancelled, is red, or is no longer fresh main is not
-  drafted. Do not bypass a gate. Before moving main again, rerun failed CI if
-  appropriate; otherwise prepare a fresh reviewed bump at current main.
+- A bump whose CI was cancelled, is red, or is no longer the head of its
+  release branch is not drafted. Do not bypass a gate. Rerun failed CI if
+  appropriate. A draft is never overwritten: to rebuild, delete the draft
+  explicitly and cut the next version, since the bump must be the branch's last
+  commit and VERSION only increases. Main is not involved.
+- A release commit that changes anything but `VERSION` is refused at draft and
+  signing time (the diff against its parent), not only at cut time.
+- A branch without the required ruleset is refused by the cut, the draft and
+  every signing stage.
+- A stage run from main, from another release's branch, from a checkout that
+  differs from fresh `origin/release/vX.Y.Z`, or against a CI run whose
+  `head_branch` is not that branch, is refused.
 - Any existing remote tag of the version name (at any commit), an existing
   release (including a partial draft), unknown check provider, or incomplete
   forge pagination refuses the CI draft. CI never pushes or overwrites a tag or
@@ -233,6 +307,7 @@ python3 scripts/release_version.py bump patch
 python3 scripts/release_version.py bump 3.0.0
 ```
 
+`scripts/release.sh --cut` calls the same bumper in a temporary worktree.
 The bumper changes only `VERSION`, refuses main/production/detached branches,
 refuses nonregular files, downgrades and uncommitted version edits, and checks
 for a concurrent edit before replacement. It does not create a branch, commit,
@@ -253,7 +328,7 @@ retry only when it peels to exactly the after commit. Blob size and regular-file
 mode are checked before reading version contents.
 
 A `candidate: true` result is **not release authorization**. The CI caller must
-separately prove the reviewed merged bump PR, its approved main snapshot and
+separately prove the reviewed merged bump PR, its approved release-branch snapshot and
 all existing exact-head release gates, and fetch complete history and tags
 before planning. A locally absent tag is not proof that no remote tag exists.
 Archive consistency is a separate check
@@ -271,9 +346,8 @@ action revisions and does not restore a build/module cache.
 Never re-run the source CI or drafting workflow after a successful draft
 receipt. This first version requires the successful original runs and their
 latest logs/checks; a later failed attempt deliberately invalidates signing.
-If a run was accidentally re-run, or main moved before drafting, leave that
-draft untouched and prepare a new reviewed VERSION bump above the remote
-floor. Do not edit the receipt, overwrite assets or weaken the green-check
+If a run was accidentally re-run, or the release branch moved before drafting,
+leave that draft untouched and cut a new release above the remote floor. Do not edit the receipt, overwrite assets or weaken the green-check
 gate to recover. A retry of the local sign-draft command is different: after
 manual reconciliation it can reuse a verified uploaded signature or finish
 the tap update, without re-running CI, re-signing or replacing assets.

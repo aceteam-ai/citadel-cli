@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Maintainer-only Developer ID signing and notarization of a verified CI draft.
+# Run from a clean checkout of fresh origin/release/<tag>; any other checkout is refused.
 set -euo pipefail
 
 if [[ "$#" -ne 2 && "$#" -ne 4 ]] || [[ "${2:-}" != "--apple-only" ]]; then

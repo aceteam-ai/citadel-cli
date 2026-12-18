@@ -68,18 +68,31 @@ type TargetSession interface {
 	CloseTarget(id, target string) error
 }
 
+// FileChooserSession can report a pending chooser to an authenticated viewer.
+// The report alone grants no file attach authority.
+type FileChooserSession interface {
+	Session
+	FileChooser(id string) (FileChooserMessage, bool)
+}
+
 // FileAttachSession is a Session that lets the viewer answer the page's
 // pending file chooser with a staged file (citadel-cli#1723). A Session without
-// it gets no file_chooser frames and ignores file_attach input.
+// it ignores file_attach input, even if it reports a read-only chooser.
 type FileAttachSession interface {
-	Session
-	// FileChooser reports the pending chooser and the staged files the viewer
-	// may attach. ok is false when there is nothing to offer right now (no
-	// chooser, no control, or Files not permitted).
-	FileChooser(id string) (FileChooserMessage, bool)
+	FileChooserSession
 	// AttachStagedFile fills the chooser's input with one staged file. reason
 	// is empty on success, else a fixed code (see FileAttachResult).
 	AttachStagedFile(ctx context.Context, id string, backendNodeID int, stagedName string) (reason string)
+}
+
+// EffectDecisionSession lets the attached viewer allow or deny one request a
+// held-effects session paused. It is the human channel for that decision: no
+// job, MCP tool or session action reaches it.
+type EffectDecisionSession interface {
+	Session
+	// DecideHeldEffect returns "" on success, else a fixed code (see
+	// EffectDecisionResult).
+	DecideHeldEffect(id, effectID string, allow bool) (reason string)
 }
 
 // TargetSnapshot is the pages of a session at one moment.

@@ -45,8 +45,9 @@ type EgressGuard struct {
 	conns   map[net.Conn]struct{}
 
 	// canaryHost is a random name the guard answers itself (VerifyRouted).
-	canaryHost string
-	canarySeen atomic.Bool
+	canaryHost     string
+	canarySeen     atomic.Bool
+	trafficAllowed atomic.Bool
 	// closing is set by Close; failed is closed when Serve exits without it.
 	closing atomic.Bool
 	failed  chan struct{}
@@ -68,6 +69,9 @@ type EgressGuardOptions struct {
 	// Interfaces lists this machine's interface addresses and on-link
 	// prefixes. Nil reads the machine's own (DefaultInterfacePrefixes).
 	Interfaces InterfacePrefixes
+	// HoldTraffic admits only the route-check canary until AllowTraffic. This
+	// lets an effect watcher arm before a page can send a real request.
+	HoldTraffic bool
 }
 
 // StartEgressGuard listens on 127.0.0.1. resolve and dial default to the
@@ -101,6 +105,7 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 		canaryHost: hex.EncodeToString(tok[:]) + canarySuffix,
 		failed:     make(chan struct{}),
 	}
+	g.trafficAllowed.Store(!o.HoldTraffic)
 	g.fwd = &http.Transport{
 		Proxy:                 nil,
 		DialContext:           g.guardedDial,
@@ -129,6 +134,9 @@ func (g *EgressGuard) CanaryURL() string { return "http://" + g.canaryHost + "/"
 
 // CanarySeen reports whether a request for CanaryURL's host reached the guard.
 func (g *EgressGuard) CanarySeen() bool { return g.canarySeen.Load() }
+
+// AllowTraffic opens the proxy after the browser interceptor is armed.
+func (g *EgressGuard) AllowTraffic() { g.trafficAllowed.Store(true) }
 
 // Failed is closed when the guard stops serving without Close being called.
 // A browser behind a dead guard has no route, but its session should end.
@@ -280,6 +288,10 @@ func (g *EgressGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if !g.trafficAllowed.Load() {
+		http.Error(w, "Citadel co-browse: guard not armed", http.StatusForbidden)
+		return
+	}
 	out := r.Clone(r.Context())
 	out.RequestURI = ""
 	for _, h := range []string{"Proxy-Connection", "Proxy-Authorization", "Connection", "Keep-Alive", "Te", "Trailer", "Upgrade"} {
@@ -306,6 +318,10 @@ func (g *EgressGuard) serveConnect(w http.ResponseWriter, r *http.Request) {
 		// A browser may upgrade the canary to HTTPS; seeing the CONNECT is
 		// enough, and nothing is tunneled.
 		http.Error(w, "Citadel co-browse: canary", http.StatusForbidden)
+		return
+	}
+	if !g.trafficAllowed.Load() {
+		http.Error(w, "Citadel co-browse: guard not armed", http.StatusForbidden)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)

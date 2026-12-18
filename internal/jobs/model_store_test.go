@@ -504,6 +504,86 @@ func TestEvictRefusesAConfiguredModelStore(t *testing.T) {
 	}
 }
 
+// TestEvictDeletesFromTheGatedStoreRootOnly is the delete-path twin of
+// TestPullDownloadsIntoTheApprovedStoreRootOnly (#2238): the eviction must
+// delete from the root the store gate approved, never a directory it
+// re-resolves afterwards (a manifest change between the two resolutions must
+// not redirect the delete).
+func TestEvictDeletesFromTheGatedStoreRootOnly(t *testing.T) {
+	def := useModelStore(t, services.ModelStoreConfig{}, nil, nil)
+	if err := os.MkdirAll(def, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeStoreFile(t, def, "m.gguf", []byte("default"))
+	other := newJobStore(t)
+	writeStoreFile(t, other, "m.gguf", []byte("other"))
+	// The provider flips after the gate's single resolution: the gated store is
+	// the default, while any LATER re-resolution would find the configured one.
+	calls := 0
+	SetModelStoreConfigProvider(func() services.ModelStoreConfig {
+		calls++
+		if calls == 1 {
+			return services.ModelStoreConfig{}
+		}
+		return storeCfg("llamacpp", other)
+	})
+	if _, err := (&ModelCacheEvictHandler{}).Execute(JobContext{}, makeJob(map[string]string{"engine": "llamacpp", "model_name": "m.gguf"})); err != nil {
+		t.Fatalf("evict: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(def, "m.gguf")); !os.IsNotExist(err) {
+		t.Fatalf("the gated store's file must be deleted, stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(other, "m.gguf")); err != nil {
+		t.Fatalf("a re-resolved directory must stay untouched: %v", err)
+	}
+}
+
+// TestPullRefusesToDownloadADefaultBranchUnderAPin (#2238): when the repo tree
+// is unreachable an owned flat store must not download the default branch
+// past a payload revision or sha256 pin it cannot honor.
+func TestPullRefusesToDownloadADefaultBranchUnderAPin(t *testing.T) {
+	root := newJobStore(t)
+	useModelStore(t, storeCfg("llamacpp", root), nil, errors.New("offline"))
+	h := &ModelCachePullHandler{}
+	for _, extra := range []map[string]string{
+		{"revision": "main"},
+		{"sha256": `{"m.gguf":"` + strings.Repeat("a", 64) + `"}`},
+	} {
+		_, err := h.Execute(JobContext{}, pullJob("llamacpp", "org/repo", extra))
+		if err == nil || !strings.Contains(err.Error(), "pin") || strings.Contains(err.Error(), "no HuggingFace CLI") {
+			t.Fatalf("extra %v: err = %v, want a refusal naming the pin, before any downloader", extra, err)
+		}
+		// The description must match what the payload actually pins (#2238): a
+		// sha256-only pin must not claim a pinned revision.
+		if _, pinned := extra["revision"]; pinned {
+			if !strings.Contains(err.Error(), `revision "main"`) {
+				t.Errorf("extra %v: err = %v, want the revision named", extra, err)
+			}
+		} else if strings.Contains(err.Error(), "revision") || !strings.Contains(err.Error(), "sha256 pin") {
+			t.Errorf("extra %v: err = %v, want a sha256-only pin description", extra, err)
+		}
+	}
+}
+
+// TestPullWithoutAStoreRefusesPinnedPayloads (#2238): revision and sha256 are
+// silently ignored against the Citadel-owned default store, so a payload that
+// pins either must be refused rather than served from an unpinned download.
+func TestPullWithoutAStoreRefusesPinnedPayloads(t *testing.T) {
+	useModelStore(t, services.ModelStoreConfig{}, []hfTreeEntry{{Type: "file", Path: "m.gguf", Size: 10}}, nil)
+	h := &ModelCachePullHandler{}
+	for _, job := range []*nexus.Job{
+		pullJob("llamacpp", "org/repo", map[string]string{"revision": "main"}),
+		pullJob("llamacpp", "org/repo", map[string]string{"sha256": `{"m.gguf":"` + strings.Repeat("0", 64) + `"}`}),
+		pullJob("llamacpp", "org/repo:Q4_K_M", map[string]string{"revision": "main"}),
+		pullJob("bonsai", "x", map[string]string{"revision": "main"}),
+	} {
+		_, err := h.Execute(JobContext{}, job)
+		if err == nil || !strings.Contains(err.Error(), "model_store") {
+			t.Errorf("job %v: err = %v, want a refusal naming model_store", job.Payload, err)
+		}
+	}
+}
+
 func TestLlamaCppCacheDirFollowsTheResolvedStore(t *testing.T) {
 	root := newJobStore(t)
 	def := useModelStore(t, services.ModelStoreConfig{}, nil, nil)

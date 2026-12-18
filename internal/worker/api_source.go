@@ -792,8 +792,9 @@ func (s *APISource) adoptDelivery(ctx context.Context, apiJob *redisapi.Job, que
 	// may silently use v1. SESSION_TRANSCRIPT_READ is excluded because v1
 	// commits the terminal result to the proxy before it is published, which
 	// would store the conversation page server-side; that job's answer must
-	// only ever travel as the ephemeral terminal event.
-	if claim == nil || job.Type == JobTypeWorkerControl || job.Type == JobTypeHuddleJoin || job.Type == JobTypeMeetingJoin || job.Type == JobTypeSessionTranscriptRead {
+	// only ever travel as the ephemeral terminal event. SESSION_SEARCH is
+	// excluded for the same reason: its answer holds conversation snippets.
+	if claim == nil || job.Type == JobTypeWorkerControl || job.Type == JobTypeHuddleJoin || job.Type == JobTypeMeetingJoin || job.Type == JobTypeSessionTranscriptRead || job.Type == JobTypeSessionSearch {
 		return nil, redisapi.ErrDurableDelivery
 	}
 	// Install source ownership BEFORE starting the loop, so Close cannot miss it.

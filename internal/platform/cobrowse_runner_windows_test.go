@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image/png"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -374,6 +375,47 @@ func TestWindowsRealBrowserSession(t *testing.T) {
 	waitGone(t, bpid, 15*time.Second)
 	if _, err := os.Stat(st.Profile); !os.IsNotExist(err) {
 		t.Errorf("session dir not removed on stop: %v", err)
+	}
+}
+
+func TestWindowsRealBrowserViewport(t *testing.T) {
+	requireBrowserIT(t)
+	srv := fixtureServer(t)
+	m := newCobrowseSessionManager(filepath.Join(t.TempDir(), "cobrowse-sessions"), 2)
+	// The default fixture has an unbroken 500-character line that creates a
+	// horizontal scrollbar on Windows and shortens the visual viewport by 15px.
+	st, err := m.StartSessionWithViewport(srv.URL+"/two", nil, 390, 844)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	if st.Viewport == nil || *st.Viewport != (CobrowseDimensions{390, 844}) || st.PageScroll == nil {
+		if st.Viewport == nil {
+			t.Fatalf("start viewport status has no dimensions: %+v", st)
+		}
+		t.Fatalf("start viewport = %+v, page_scroll_present=%t; want 390x844", *st.Viewport, st.PageScroll != nil)
+	}
+	st, err = m.SetViewport(st.ID, 1024, 768)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Viewport == nil || *st.Viewport != (CobrowseDimensions{1024, 768}) {
+		if st.Viewport == nil {
+			t.Fatal("resized viewport status has no dimensions")
+		}
+		t.Fatalf("resized viewport = %+v, want 1024x768", *st.Viewport)
+	}
+	shot, err := m.Screenshot(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(shot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := png.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || config.Width != 1024 || config.Height != 768 {
+		t.Fatalf("screenshot dimensions = %dx%d, %v", config.Width, config.Height, err)
 	}
 }
 

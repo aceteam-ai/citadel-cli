@@ -16,12 +16,14 @@ import (
 // treats as "no signal" (DiskTotalGB<=0) and never blocks.
 func stubHotswapPreflightPass(t *testing.T) {
 	t.Helper()
-	origState, origWeights := engineImageStateFn, engineWeightsPresentFn
+	origState, origWeights, origCaps := engineImageStateFn, engineWeightsPresentFn, engineGPUComputeCapsFn
 	engineImageStateFn = func(string, string) engineImageState { return imagePresent }
 	engineWeightsPresentFn = func(string) bool { return true }
+	engineGPUComputeCapsFn = func() []string { return []string{"8.6"} }
 	t.Cleanup(func() {
 		engineImageStateFn = origState
 		engineWeightsPresentFn = origWeights
+		engineGPUComputeCapsFn = origCaps
 	})
 }
 

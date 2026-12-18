@@ -3,6 +3,8 @@ release
 /citadel
 /citadel-cli
 *.exe
+__pycache__/
+*.pyc
 
 .env
 .claude/settings.local.json
@@ -19,3 +21,7 @@ docs-site/.docusaurus/
 # git worktrees created for isolated feature work
 .worktrees/
 .wt/
+
+# Python bytecode
+__pycache__/
+*.pyc

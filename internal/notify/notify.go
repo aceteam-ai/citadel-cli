@@ -1,40 +1,16 @@
-// Package notify lets a Citadel node emit a live notification to its org —
-// the node authenticates with its device API token (org-scoped, exactly like
-// every other node→backend call) and POSTs a notification to the AceTeam
-// backend, which relays it to the org user's registered iOS device(s) via APNs.
+// Package notify sends a notification from a Citadel node through the backend.
 //
-// This powers the "agent on this machine wants your attention / HITL approval"
-// flow (aceteam-ai/aceteam#4144, #4145): an agent running on the node can ask
-// for a human's attention on their phone.
-//
-// # Assumed backend contract (reconcile with aceteam-ai/aceteam#4219)
-//
-// As of this writing the receiving half (#4219) is being built in parallel and
-// the exact route is not yet on main. This client implements the most-likely
-// contract, grounded in the already-merged APNs send path (aceteam#3989):
+// The device token authenticates the node. The backend derives the recipient;
+// the request does not contain a recipient or Telegram chat ID.
 //
 //	POST {api_base_url}/api/fabric/notify
 //	Authorization: Bearer <device_api_token>
 //	X-Fabric-Source: citadel-cli
 //	Content-Type: application/json
 //
-//	{
-//	  "title": "<string, required>",
-//	  "body":  "<string, required>",
-//	  "target": "chat" | "nodes" | "terminal" | "settings",   // optional, default "chat"
-//	  "conversation_id": "<uuid>"                              // optional deep-link target
-//	}
-//
-//	-> 2xx { "success": true }   (notification accepted / queued for delivery)
-//
-// Field names mirror aceteam#3989's APNs payload builder
-// (build_apns_payload → {aps:{alert:{title,body}}, target, conversationId}).
-// The org is NOT sent in the body: it is derived server-side from the
-// device API token (the same withAuthenticatedContext → session_org_id path
-// used by /api/machines/[machineId]/manage/* node routes).
-//
-// If #4219 finalizes a different route or field names, only the constants and
-// the Notification JSON tags below need to change; the auth + send flow stays.
+// The JSON body has required title and body fields, optional channel and
+// severity fields, and optional push deep-link fields. The backend defaults
+// channel to push and severity to info when they are omitted.
 package notify
 
 import (
@@ -50,7 +26,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platformhttp"
 )
 
-// defaultNotifyPath is the assumed backend route (see package doc / aceteam#4219).
+// defaultNotifyPath is the device-token notification endpoint.
 const defaultNotifyPath = "/api/fabric/notify"
 
 // fabricSourceHeader marks the request as originating from the Citadel CLI,
@@ -61,8 +37,25 @@ const (
 )
 
 // Target identifies which iOS surface a notification should deep-link into.
-// Values mirror the APNs payload "target" enum from aceteam#3989.
+// Values mirror the push payload target enum.
 type Target string
+
+// Channel selects the delivery path. Empty uses the backend's push default.
+type Channel string
+
+const (
+	ChannelPush     Channel = "push"
+	ChannelTelegram Channel = "telegram"
+)
+
+// Severity describes how urgent the notification is. Empty defaults to info.
+type Severity string
+
+const (
+	SeverityInfo     Severity = "info"
+	SeverityWarning  Severity = "warning"
+	SeverityCritical Severity = "critical"
+)
 
 const (
 	TargetChat     Target = "chat"
@@ -83,11 +76,13 @@ type Notification struct {
 	// ConversationID deep-links the notification to a specific chat/conversation.
 	// Optional.
 	ConversationID string `json:"conversation_id,omitempty"`
+	// Channel and Severity are omitted to preserve the backend defaults.
+	Channel  Channel  `json:"channel,omitempty"`
+	Severity Severity `json:"severity,omitempty"`
 }
 
-// Result is what the caller learns about a send. Because actual APNs delivery
-// is unobservable from the node, Accepted means only that the backend received
-// and queued the notification — not that a phone displayed it.
+// Result is what the caller learns about a send. Accepted means the backend
+// returned a 2xx status, not that a device displayed the notification.
 type Result struct {
 	// Accepted is true when the backend returned a 2xx status.
 	Accepted bool
@@ -111,7 +106,7 @@ type Config struct {
 	// Token is the device_api_token from device authentication. Required.
 	Token string
 	// Path overrides the notify endpoint path (defaults to defaultNotifyPath).
-	// Exposed so it can be repointed without a code change once #4219 lands.
+	// Useful when routing requests through another compatible endpoint.
 	Path string
 	// HTTPClient overrides the HTTP client (mainly for tests). Optional.
 	HTTPClient *http.Client
@@ -137,8 +132,8 @@ func NewClient(cfg Config) *Client {
 
 // Send delivers a notification to the org via the backend. It returns a Result
 // describing whether the backend accepted the notification (a 2xx). A nil
-// error with Result.Accepted == true means the backend queued the push; the
-// node cannot observe whether the phone actually displayed it.
+// error with Result.Accepted == true means the backend completed its handoff;
+// the node cannot observe whether a device displayed the notification.
 func (c *Client) Send(ctx context.Context, n Notification) (*Result, error) {
 	if c.token == "" {
 		return nil, fmt.Errorf("notify: missing device API token (run 'citadel init' or 'citadel login')")
@@ -180,5 +175,5 @@ func (c *Client) Send(ctx context.Context, n Notification) (*Result, error) {
 	}
 
 	return &Result{Accepted: false, StatusCode: resp.StatusCode},
-		fmt.Errorf("notify: backend returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		fmt.Errorf("notify: delivery was not accepted (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 }

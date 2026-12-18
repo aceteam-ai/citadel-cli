@@ -1,11 +1,8 @@
 // cmd/notify.go
-// Send a live notification from this Citadel node to the org's phone(s).
+// Send a notification from this Citadel node to the account owner.
 //
-// The node authenticates with its device API token (org-scoped, like every
-// other node→backend call) and POSTs a notification to the AceTeam backend,
-// which relays it to the org user's registered iOS device(s) via APNs. This
-// powers the "agent on this machine wants your attention / HITL approval" flow
-// (aceteam-ai/aceteam#4144, #4145).
+// The node authenticates with its device API token. The backend selects the
+// recipient and delivers through the requested channel.
 package cmd
 
 import (
@@ -23,39 +20,46 @@ var (
 	notifyBody           string
 	notifyTarget         string
 	notifyConversationID string
+	notifyChannel        string
+	notifySeverity       string
 )
 
 var notifyCmd = &cobra.Command{
 	Use:   "notify",
-	Short: "Send a live notification to your org's phone(s)",
-	Long: `Send a push notification from this node to the org user's registered
-iOS device(s), relayed by the AceTeam backend via APNs.
+	Short: "Send a push or Telegram notification to the account owner",
+	Long: `Send a push or Telegram notification from this node through the backend.
 
-The node authenticates with its device API token; the org is derived
-server-side from that token (no org flag needed). Use this for the
-"agent on this machine wants your attention / HITL approval" flow.
+The node authenticates with its device API token. The backend derives the
+recipient from that token. No recipient or Telegram chat ID is needed.
+Push is the default channel and info is the default severity.
 
 Requires a device API token (stored during 'citadel login' or 'citadel init').
 
-Note: actual push delivery depends on the paid Apple enrollment (APNs)
-clearing on the backend. Until then the backend accepts and queues the
-notification but no phone will display it. This command reports
-"accepted by backend", which is the most a node can observe.`,
+The command returns a nonzero status if the backend refuses the notification.`,
 	Example: `  # Notify the org that an agent needs attention, deep-linking to a chat
   citadel notify --title "Approval needed" \
     --body "Agent on this machine wants to deploy" \
     --target chat --conversation 123e4567-e89b-12d3-a456-426614174000
 
   # Minimal notification
-  citadel notify -t "Heads up" -b "Long-running job finished"`,
+  citadel notify -t "Heads up" -b "Long-running job finished"
+
+  # Send a critical Telegram notification
+  citadel notify -t "Action needed" -b "Check the node" --channel telegram --severity critical`,
 	Run: func(cmd *cobra.Command, args []string) {
-		os.Exit(runNotify())
+		os.Exit(runNotify(cmd))
 	},
 }
 
 // runNotify loads device auth, sends the notification, and returns a process
 // exit code (0 = accepted by backend, 1 = error).
-func runNotify() int {
+func runNotify(cmd *cobra.Command) int {
+	request, err := notifyRequestFromFlags(cmd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+
 	deviceConfig := getDeviceConfigFromFile()
 	if deviceConfig == nil || deviceConfig.DeviceAPIToken == "" {
 		fmt.Fprintln(os.Stderr, "Error: No device API token found.")
@@ -76,23 +80,39 @@ func runNotify() int {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	res, err := client.Send(ctx, notify.Notification{
-		Title:          notifyTitle,
-		Body:           notifyBody,
-		Target:         notify.Target(notifyTarget),
-		ConversationID: notifyConversationID,
-	})
+	res, err := client.Send(ctx, request)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
 	}
 
-	// A 2xx means the backend accepted/queued the push. The node cannot observe
-	// whether a phone displayed it — and real APNs delivery is gated on the
-	// paid Apple enrollment clearing on the backend (aceteam#4219).
+	if request.Channel == notify.ChannelTelegram {
+		fmt.Printf("Telegram notification handed off by backend (HTTP %d).\n", res.StatusCode)
+		return 0
+	}
+
+	// A 2xx means the backend accepted the push request. The node cannot
+	// observe whether a phone displayed it.
 	fmt.Printf("Notification accepted by backend (HTTP %d).\n", res.StatusCode)
 	fmt.Println("Delivery to the phone depends on Apple APNs enrollment clearing on the backend.")
 	return 0
+}
+
+// notifyRequestFromFlags validates the delivery options before sending anything.
+// Empty values preserve the backend's push and info defaults.
+func notifyRequestFromFlags(cmd *cobra.Command) (notify.Notification, error) {
+	channel := notify.Channel(notifyChannel)
+	if cmd.Flags().Changed("channel") && channel != notify.ChannelPush && channel != notify.ChannelTelegram {
+		return notify.Notification{}, fmt.Errorf("--channel must be push or telegram")
+	}
+	severity := notify.Severity(notifySeverity)
+	if cmd.Flags().Changed("severity") && severity != notify.SeverityInfo && severity != notify.SeverityWarning && severity != notify.SeverityCritical {
+		return notify.Notification{}, fmt.Errorf("--severity must be info, warning, or critical")
+	}
+	return notify.Notification{
+		Title: notifyTitle, Body: notifyBody, Target: notify.Target(notifyTarget),
+		ConversationID: notifyConversationID, Channel: channel, Severity: severity,
+	}, nil
 }
 
 func init() {
@@ -101,6 +121,8 @@ func init() {
 	notifyCmd.Flags().StringVarP(&notifyBody, "body", "b", "", "Notification body (required)")
 	notifyCmd.Flags().StringVar(&notifyTarget, "target", "chat", "Deep-link surface: chat|nodes|terminal|settings")
 	notifyCmd.Flags().StringVar(&notifyConversationID, "conversation", "", "Conversation ID to deep-link into (optional)")
+	notifyCmd.Flags().StringVar(&notifyChannel, "channel", "", "Delivery channel: push|telegram (default push)")
+	notifyCmd.Flags().StringVar(&notifySeverity, "severity", "", "Severity: info|warning|critical (default info)")
 	_ = notifyCmd.MarkFlagRequired("title")
 	_ = notifyCmd.MarkFlagRequired("body")
 }

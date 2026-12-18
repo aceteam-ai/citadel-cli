@@ -180,7 +180,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	fsess, hasFileAttach := s.session.(FileAttachSession)
+	csess, hasChooser := s.session.(FileChooserSession)
 	var attachBusy atomic.Bool
+	esess, hasEffects := s.session.(EffectDecisionSession)
+	var effectBusy atomic.Bool
 	tsess, hasTargets := s.session.(TargetSession)
 	if mode, ok := s.session.(interface{ TracksTargets(string) bool }); ok {
 		hasTargets = hasTargets && mode.TracksTargets(id)
@@ -250,6 +253,42 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 					// Any recognized input marks the viewer ACTIVE for the pacing
 					// window, whether or not it has control (observing counts).
 					lastViewerInput.Store(time.Now().UnixNano())
+					if m.Type == InputTypeEffectDecision {
+						// The human answers a held request while the agent
+						// drives, so this needs the attached viewer, not
+						// control. One decision at a time, off the reader.
+						pushEffect := func(r EffectDecisionResult) {
+							b, merr := json.Marshal(r)
+							if merr != nil {
+								return
+							}
+							var msg map[string]any
+							if json.Unmarshal(b, &msg) != nil {
+								return
+							}
+							select {
+							case uiMessages <- msg:
+							case <-ctx.Done():
+							}
+						}
+						if !hasEffects {
+							pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, Error: "unsupported"})
+							continue
+						}
+						if !effectBusy.CompareAndSwap(false, true) {
+							pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, Error: "busy"})
+							continue
+						}
+						go func(m InputMessage) {
+							defer effectBusy.Store(false)
+							if reason := esess.DecideHeldEffect(id, m.EffectID, m.Decision == "allow"); reason != "" {
+								pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, Error: reason})
+								return
+							}
+							pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, OK: true, EffectID: m.EffectID, Decision: m.Decision})
+						}(m)
+						continue
+					}
 					if !s.session.ViewerHasControl(id) {
 						continue
 					}
@@ -359,7 +398,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	var fileTick <-chan time.Time
 	var lastFileChooser []byte
-	if hasFileAttach {
+	if hasChooser {
 		t := time.NewTicker(targetPollPeriod)
 		defer t.Stop()
 		fileTick = t.C
@@ -416,7 +455,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	// when they differ from the last frame sent (always once, so a viewer
 	// learns the node supports attach).
 	sendFileChooser := func() bool {
-		msg, ok := fsess.FileChooser(id)
+		msg, ok := csess.FileChooser(id)
 		if !ok {
 			msg = FileChooserMessage{Type: FileChooserType, Staged: []StagedFileInfo{}}
 		}
@@ -431,7 +470,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		lastFileChooser = b
 		return true
 	}
-	if hasFileAttach && !sendFileChooser() {
+	if hasChooser && !sendFileChooser() {
 		return
 	}
 	lastCaptureAvailable := true

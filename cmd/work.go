@@ -2667,6 +2667,11 @@ func runWork(cmd *cobra.Command, args []string) {
 	// not connected to the AceTeam Network. Never fails the worker.
 	startEgressRelay(ctx)
 
+	// Supervise the stream host (citadel-cli#1353) while the Streams
+	// permission is on and a definition is in the local store. Never fails
+	// the worker; stops the host within one check when Streams turns off.
+	startStreamSupervisor(ctx)
+
 	// Dispatched work signs its receipts with the SAME machine-convergent node
 	// identity the AEP chat receipt + CSR path use (aceteam#10876 C7 / #1287).
 	// Constructed ONCE here, above the gateway block, so the serving-side borrow
@@ -2865,9 +2870,10 @@ func runWork(cmd *cobra.Command, args []string) {
 			return store.Snapshot(), cacheindex.DefaultCacheRoot()
 		})
 
-		// Peer-service borrowing — serving side (citadel-cli#1289). Opt-in
-		// (CITADEL_BORROW_SERVE, default OFF): when enabled, a same-owner mesh peer
-		// (or the platform infra identity) can borrow a loopback service
+		// Peer-service borrowing, serving side (citadel-cli#1289). Opt-in through
+		// borrow-serve.yaml (the deprecated CITADEL_BORROW_SERVE env var is honoured
+		// for one release when the file does not set it; default OFF): when enabled,
+		// a same-owner mesh peer (or the platform infra identity) can borrow a loopback service
 		// (embedding -> TEI, transcription -> whisper) over this same gateway, with
 		// a signed serving work receipt + work record. Reuses the mesh resolver +
 		// the machine-convergent signer wired above; the platform allowlist is the
@@ -2875,7 +2881,19 @@ func runWork(cmd *cobra.Command, args []string) {
 		// honor. A nil usage store leaves serving signing intact (still fails closed
 		// when unsigned) but writes no local ledger row. When off, SetBorrowServer
 		// is not called, so the /borrow/ routes are never registered.
-		if borrowServeEnabled() {
+		// Batch-class peer compute calls (aceteam#16045 S5) yield to the node's own
+		// dispatched work as well as to interactive gateway calls: while any worker
+		// job is in flight, a batch call is shed with 429 and the caller backs off.
+		gw.SetBatchBusyProbe(func() bool { return workerState.Snapshot().InFlight > 0 })
+
+		borrowOn, borrowSource := borrowServeEnabled(network.GetNodeConfigDir())
+		switch borrowSource {
+		case config.BorrowServeSourceEnv:
+			fmt.Printf("   - Peer-service borrowing: %s is deprecated; set enabled in %s instead (the file wins when set)\n", config.BorrowServeEnvVar, config.BorrowServeFile)
+		case config.BorrowServeSourceInvalid:
+			fmt.Printf("   - Peer-service borrowing: %s is unreadable or malformed; serving stays OFF\n", config.BorrowServeFile)
+		}
+		if borrowOn {
 			var borrowInsertUsage func(usage.UsageRecord) error
 			if usageStore != nil {
 				borrowInsertUsage = func(r usage.UsageRecord) error { return usageStore.Insert(r) }
@@ -3309,7 +3327,7 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 				fullComposePath, err := platform.ValidatePathWithinDir(configDir, service.ComposeFile)
 				if err == nil {
 					err = withLocalServiceStartGuard(configDir, service.Name, func() error {
-						return startServiceForHost(service.Name, fullComposePath, once, adopt)
+						return startServiceForHostUnattended(service.Name, fullComposePath, once, adopt)
 					})
 				}
 				var unavailable *cudaServiceUnavailableError
@@ -3368,7 +3386,7 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			fmt.Printf("   - Starting %s...\n", service.Name)
 			launched := false
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
-				return startServiceForHost(service.Name, fullComposePath, once, adopt, func() { launched = true })
+				return startServiceForHostUnattended(service.Name, fullComposePath, once, adopt, func() { launched = true })
 			}); err != nil {
 				// A GPU admission refusal leaves this one service down by
 				// design: a skip, not a failure.
@@ -4244,10 +4262,14 @@ type DeviceConfig struct {
 	DeviceAPIToken string            `yaml:"device_api_token"`
 	APIBaseURL     string            `yaml:"api_base_url"`
 	OrgID          string            `yaml:"org_id"`
-	OrgName        string            `yaml:"org_name"`
-	RedisURL       string            `yaml:"redis_url"`
-	UserEmail      string            `yaml:"user_email"`
-	UserName       string            `yaml:"user_name"`
+	// OwnerUserID is the local owner pin SESSION_SEARCH requires. Enrollment
+	// does not write it yet, so it is set by the node operator; a config
+	// without it refuses every remote session search.
+	OwnerUserID string `yaml:"owner_user_id,omitempty"`
+	OrgName     string `yaml:"org_name"`
+	RedisURL    string `yaml:"redis_url"`
+	UserEmail   string `yaml:"user_email"`
+	UserName    string `yaml:"user_name"`
 	// AceteamAPIKey is an optional user act_ API key for surfaces the
 	// device token cannot reach (Team Chat, MCP). Set manually by the user;
 	// device auth never writes it. See aceteam-ai/citadel-cli#495.
@@ -4271,6 +4293,15 @@ type DeviceConfig struct {
 	BrowserSlots      int    `yaml:"browser_slots"`
 	BrowserAppliance  bool   `yaml:"browser_appliance"`
 	BrowserWindowSize string `yaml:"browser_window_size"`
+}
+
+// sessionSearchPinnedOwner reads the owner pin without mutating the device
+// config. The handler refuses an empty or malformed value.
+func sessionSearchPinnedOwner(dc *DeviceConfig) string {
+	if dc == nil {
+		return ""
+	}
+	return dc.OwnerUserID
 }
 
 // getDeviceConfigFromFile reads device authentication config from the

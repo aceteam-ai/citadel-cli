@@ -6,32 +6,55 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/serviceborrow"
 )
 
 func TestBorrowServeEnabled_DefaultOff(t *testing.T) {
 	t.Setenv("CITADEL_BORROW_SERVE", "")
-	if borrowServeEnabled() {
-		t.Fatal("borrow serving must be OFF by default (unset env)")
+	if on, src := borrowServeEnabled(t.TempDir()); on || src != config.BorrowServeSourceDefault {
+		t.Fatalf("borrow serving must be OFF by default, got on=%v source=%q", on, src)
 	}
 }
 
-func TestBorrowServeEnabled_TruthyVariants(t *testing.T) {
+func TestBorrowServeEnabled_EnvTruthyVariants(t *testing.T) {
+	dir := t.TempDir()
 	for _, v := range []string{"1", "true", "TRUE", "yes", "on", " on "} {
 		t.Setenv("CITADEL_BORROW_SERVE", v)
-		if !borrowServeEnabled() {
-			t.Fatalf("CITADEL_BORROW_SERVE=%q should enable serving", v)
+		if on, src := borrowServeEnabled(dir); !on || src != config.BorrowServeSourceEnv {
+			t.Fatalf("CITADEL_BORROW_SERVE=%q with no config key should enable serving (on=%v source=%q)", v, on, src)
 		}
 	}
 }
 
-func TestBorrowServeEnabled_FalseyVariants(t *testing.T) {
+func TestBorrowServeEnabled_EnvFalseyVariants(t *testing.T) {
+	dir := t.TempDir()
 	for _, v := range []string{"0", "false", "no", "off", "nonsense"} {
 		t.Setenv("CITADEL_BORROW_SERVE", v)
-		if borrowServeEnabled() {
+		if on, _ := borrowServeEnabled(dir); on {
 			t.Fatalf("CITADEL_BORROW_SERVE=%q should NOT enable serving", v)
 		}
+	}
+}
+
+// The config key wins over the deprecated env var in both directions.
+func TestBorrowServeEnabled_ConfigWinsOverEnv(t *testing.T) {
+	off, on := false, true
+	dir := t.TempDir()
+	if err := config.SaveBorrowServe(dir, &config.BorrowServe{Enabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CITADEL_BORROW_SERVE", "1")
+	if got, src := borrowServeEnabled(dir); got || src != config.BorrowServeSourceConfig {
+		t.Fatalf("config enabled=false with env=1: on=%v source=%q, want off from config", got, src)
+	}
+	if err := config.SaveBorrowServe(dir, &config.BorrowServe{Enabled: &on}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CITADEL_BORROW_SERVE", "0")
+	if got, src := borrowServeEnabled(dir); !got || src != config.BorrowServeSourceConfig {
+		t.Fatalf("config enabled=true with env=0: on=%v source=%q, want on from config", got, src)
 	}
 }
 

@@ -6,13 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
-// TestSend_RequestContract locks in the assumed backend contract (aceteam#4219):
-// exact JSON body, the two auth headers, the POST method, and the route path.
-// If #4219 finalizes different field names, this test is the single place a
-// reviewer reconciles them.
+// TestSend_RequestContract locks in the request body, auth headers, method,
+// and route path used by the device-token notification endpoint.
 func TestSend_RequestContract(t *testing.T) {
 	var (
 		gotMethod string
@@ -111,6 +110,47 @@ func TestSend_OmitsOptionalFields(t *testing.T) {
 	if _, ok := sent["conversation_id"]; ok {
 		t.Errorf("conversation_id should be omitted when empty")
 	}
+	if _, ok := sent["channel"]; ok {
+		t.Errorf("channel should be omitted when empty")
+	}
+	if _, ok := sent["severity"]; ok {
+		t.Errorf("severity should be omitted when empty")
+	}
+}
+
+func TestSend_ChannelAndSeverity(t *testing.T) {
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{BaseURL: srv.URL, Token: "test-token"})
+	for _, tc := range []struct {
+		name     string
+		channel  Channel
+		severity Severity
+	}{
+		{name: "telegram critical", channel: ChannelTelegram, severity: SeverityCritical},
+		{name: "push warning", channel: ChannelPush, severity: SeverityWarning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := client.Send(context.Background(), Notification{
+				Title: "Action", Body: "Review", Channel: tc.channel, Severity: tc.severity,
+			})
+			if err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(gotBody, &body); err != nil {
+				t.Fatalf("decode request: %v", err)
+			}
+			if body["channel"] != string(tc.channel) || body["severity"] != string(tc.severity) {
+				t.Fatalf("request channel/severity = %v/%v, want %q/%q", body["channel"], body["severity"], tc.channel, tc.severity)
+			}
+		})
+	}
 }
 
 // TestSend_BackendErrorIsNotAccepted ensures a non-2xx is surfaced as an error
@@ -132,6 +172,28 @@ func TestSend_BackendErrorIsNotAccepted(t *testing.T) {
 	}
 	if res.StatusCode != http.StatusForbidden {
 		t.Errorf("StatusCode = %d, want 403", res.StatusCode)
+	}
+	if !strings.Contains(err.Error(), "delivery was not accepted (HTTP 403): revoked") {
+		t.Errorf("error = %q, want clear refusal with status and reason", err)
+	}
+}
+
+func TestSend_TelegramHandoffFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("telegram handoff failed"))
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{BaseURL: srv.URL, Token: "test-token"})
+	result, err := client.Send(context.Background(), Notification{
+		Title: "Action", Body: "Review", Channel: ChannelTelegram,
+	})
+	if result == nil || result.Accepted || result.StatusCode != http.StatusBadGateway {
+		t.Fatalf("result = %+v, want refused HTTP 502", result)
+	}
+	if err == nil || !strings.Contains(err.Error(), "delivery was not accepted (HTTP 502): telegram handoff failed") {
+		t.Fatalf("error = %v, want clear Telegram handoff failure", err)
 	}
 }
 

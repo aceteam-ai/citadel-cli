@@ -274,6 +274,9 @@ func TestManagerSessionOffersFileAttachOnlyToWiredNodeWideManager(t *testing.T) 
 	if _, ok := NewManagerSessionFrom(local).(FileAttachSession); ok {
 		t.Fatal("a tracking (local mode) manager must never offer file attach")
 	}
+	if _, ok := NewManagerSessionFrom(local).(FileChooserSession); !ok {
+		t.Fatal("a tracking manager must be able to report a read-only chooser")
+	}
 }
 
 // The viewer stream is the only caller of the human attach: no job action, MCP

@@ -57,6 +57,16 @@ cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit handle-free settlement may clear a pending run. No caller or
 timer currently invokes it, and no cache/worktree deletion is enabled.
 
+`streamserve.Run` (`internal/stream/serve`) owns the stream host behind `citadel stream serve`
+(#1353): `LoadDefinitions` decides which local definitions load (digest, this node's own org and
+fabric node id, the `stream.yaml` allowlist via `config.LoadStreamSettingsStrict`, a pinned local
+pack), and `runner.commit` writes alerts, source positions and `rules.Engine.Snapshot` in one
+fsynced transaction, which is what makes a kill -9 replay neither duplicate nor lose a file line.
+`tailer` owns rotation by inode. `Permissions.Streams` is default off and changed only by `citadel
+permission streams`; `cmd.streamSupervisor` (wired in `runWork` only) starts, backs off and stops
+the child on that live gate. Nothing leaves the node yet. See `docs/stream-host.md`; tests in
+`internal/stream/serve` re-exec a real host for the SIGKILL case.
+
 `sessiontranscript.Reader` owns local, tail-first transcript paging for bound Claude Code
 and Codex lanes (`citadel sessions show`), and `sessiontranscript.OpenSession` owns which
 file may be opened: only the lane's observed session id selects it, and `allowedRel`
@@ -853,7 +863,23 @@ The release script handles:
 
 **Why this matters:** The `citadel update` auto-updater downloads `checksums.txt` to verify binary integrity. If checksums are missing, nodes see `checksum fetch failed with status: 404 Not Found` and can't update.
 
-**Draft release order.** CI builds the unsigned draft; the maintainer then runs,
+**Release branch.** Each release is cut onto its own `release/vX.Y.Z` branch,
+so main never freezes and never carries the version bump (main's `VERSION` file
+is informational). `scripts/release.sh --cut X.Y.Z` (`release_draft.cut`)
+requires green checks at fresh `origin/main`, refuses an existing branch, tag
+or release, pushes the branch and opens a VERSION-only bump PR into it. Merge
+any release fix into the branch before that bump PR. `release_draft.release_branch`
+derives the branch from the tag, and `clean_release_branch` makes every stage
+(CI draft, Apple, Windows, sign, publish) require a clean checkout equal to
+fresh `origin/release/vX.Y.Z`, a CI run with that `head_branch`, and a bump PR
+whose base is that branch. Never run a stage from main. The `--legacy` engine is
+unchanged and still tags from main. The cut, the draft and every signing stage
+also refuse unless `release/vX.Y.Z` has the admin-set ruleset
+(`release_draft.require_release_ruleset`), and sign requires the checkout to equal
+the draft's source commit exactly. Tags now sit on release branches that main never
+reaches, so `build.sh`/`build.ps1` label dev builds from the newest `v*` tag. See [docs/release-signing.md](docs/release-signing.md).
+
+**Draft release order.** After the cut and bump merge, CI builds the unsigned draft; the maintainer then runs,
 in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
 (`scripts/sign-windows-draft.sh`), `scripts/release.sh --sign-draft`, then
 `--publish-draft`. The two platform stages may swap places, and neither is
@@ -3293,9 +3319,11 @@ A store is refused unless it is an absolute, existing directory that is not a
 symlink, whose symlink-resolved path (the one that reaches the compose volume
 entry, so it is checked again for `:`, control characters and a filesystem root)
 is not world-writable and is owned by the user running Citadel (or allowed by the
-flag), and whose ancestors are not other-writable and non-sticky (or
-group-writable, non-sticky and owned by someone else; group membership is not
-inspected). An owned, writable store is `Owned`; anything else (a
+flag), and whose ancestors are not other-writable and non-sticky. A
+group-writable, non-sticky ancestor the running user owns is accepted only when
+its group is the process's effective group (the private-group norm); one owned by
+someone else -- the shared setgid cache tree the feature targets -- is accepted
+only under `model_store_allow_foreign_owner` (#2238). An owned, writable store is `Owned`; anything else (a
 foreign owner, or a directory its owner cannot write) is mounted read-only and
 never written, indexed, garbage-collected or evicted. Windows has no uid or
 meaningful mode bits (`model_store_stat_windows.go`), so there the flag is
@@ -3310,14 +3338,24 @@ file of the same name never satisfies it) and the repo tree's sizes, which
 describe the default branch, are not applied to it. `ModelStore.SnapshotFiles`
 lists a snapshot's files so GGUF selection (`ggufStoreDir`, `ggufRepoFiles`)
 resolves a repo id in a hub store; `ggufStoreDir` goes through `modelStoreFor`, so
-a refused store errors instead of scanning the default directory.
+a refused store errors instead of scanning the default directory. A repo-id
+lookup narrows the store walk to the directories holding the repo's files, so a
+large shared hub cache around the repo cannot hit the scan bound; when the repo
+has a root-level file the walk is the whole store, once (#2238).
 `jobs.gateModelStore` makes `MODEL_CACHE_PULL` a no-op when every requested file
 is present and verified (a known size from the repo tree when no revision is
 pinned, or a sha256 the payload's `sha256` map pins; a file with neither is
 unverified, which is how a zero-byte bonsai file is caught), refuses when the
-store is read-only, and lets only an owned flat store reach the downloader. The
-pull passes the gated `store.Root` to the disk preflight and the downloader and
-never re-resolves it. `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
+store is read-only, and lets only an owned flat store reach the downloader.
+A payload `revision` or `sha256` pin with an unreachable repo tree is refused
+rather than downloaded from the default branch, and the same pins are refused
+outright when no `model_store` is configured (the default store verifies
+nothing). Under a pinned revision with no sha256, existence in
+`snapshots/<commit>` is the verification -- only as honest as the store's local
+`refs/<name>` file when the revision names a branch, so pin a sha256 when the
+verification must not rest on the ref file (#2238). The pull passes the gated
+`store.Root` to the disk preflight and the downloader and never re-resolves it,
+and `MODEL_CACHE_EVICT` deletes from the gated root the same way (#2238). `llamaCppCacheDir()` and `bonsaiCacheDir()` return the
 resolved root for read-only callers (they fall back to the default on a refusal,
 so nothing that writes may use them); the default dirs remain
 `llamaCppCacheDirFn` and `defaultBonsaiCacheDir`.
@@ -3335,8 +3373,9 @@ file that never references the variables is upgraded in place when it is an
 unedited older template, else the start refuses (`ComposeConsumesModelStore`).
 The fields must be modeled in `cmd.CitadelManifest` AND both `internal/jobs`
 manifest structs; `TestUpdateManifest_PreservesModelStore` pins it. Not done yet:
-download into an owned hub-layout store, hub-aware GGUF selection, and cache
-index, GC or hotswap sizing for a configured store (all treat it as unmanaged).
+download into an owned hub-layout store, downloading a pinned revision (the gate
+refuses it), and cache index, GC or hotswap sizing for a configured store (all
+treat it as unmanaged).
 
 ### Canonical per-engine cache paths (citadel #682 P0/P1, #906, model-cache ownership design)
 
@@ -3889,6 +3928,15 @@ store-injected `ensureNodeIdentityWithStore` so its smoke test stays hermetic
 (the real `network.GetNodeConfigDir()` resolves to a live node dir on a box
 with `/etc/citadel/config.yaml`). `LLMInferenceHandler.WithSigner` remains the
 override seam for tests.
+
+`prepareDeviceAuthIdentity` owns the default-off certificate opt-in shared by
+`runDeviceAuthFlow` and `ccStartDeviceAuthIdentityFlowWith`; it opens no identity
+state without that opt-in. `persistLoginIdentityBundle` owns bundle validation.
+`deviceEnrollmentHostname` keeps the operator display name for these enrollment
+and reclaim paths even when a certificate UID is accepted. `Store.InspectCertificate`
+reports local presence/SPKI evidence, not remote verification. See
+[docs/enrollment-certificates.md](docs/enrollment-certificates.md) for fallback,
+current-token admission and the still-open leafless bootstrap requirement.
 
 **Residual, documented (not closed here):** the legacy read-through SOURCE is
 still invoker-scoped (`platform.ConfigDir()`), so a systemd-root `citadel work`
