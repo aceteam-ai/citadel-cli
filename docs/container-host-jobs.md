@@ -16,6 +16,16 @@ registration. A malformed permission file, unsupported platform/runtime or
 missing permission directory refuses. Local `container_runtime` accepts the
 Docker default (empty) or `runsc`; jobs cannot override it.
 
+The worker must share the host mount namespace with PID 1, and the Docker
+socket peer must share that namespace too. Otherwise the worker may verify a
+loop mount that Docker cannot see, so hosting is withheld before any job takes
+the host lock. The generated system service uses `ProtectSystem=strict`, which
+creates a private mount namespace and is therefore ineligible for container
+hosting. Adding the storage directory to `ReadWritePaths` alone does not make
+the mount visible to Docker. Operator host setup needs a separately reviewed
+root service configuration with shared mounts and write access to the private
+storage root before enabling the local hosting grant.
+
 `container_egress_proxy_url` in the same node-local `permissions.yaml` is an
 optional explicit HTTP forward proxy endpoint. It is empty by default
 and is not an `APPLY_DEVICE_CONFIG` grant field or a job argument. For example,
@@ -88,6 +98,8 @@ without formatting them, including imported or preserved disks. `OpenVolume`
 verifies the expected filesystem and exact loop backing image before file access
 or container start. An unmounted host directory is refused. Host boot/mount
 restoration belongs to the operator host setup; this change installs no service.
+Container creation disables Docker's host log driver so container output cannot
+fill the host outside the quota and writable-layer limits.
 After formatting and mounting a new volume, provisioning sets only its mounted
 root to UID/GID `10001:10001`, the pinned S5 workspace image's `ace` identity,
 before Docker volume registration. Mount or ownership failure refuses registration.

@@ -132,7 +132,7 @@ func createArguments(r Request, policy HostPolicy, layerLimit bool) ([]string, e
 	}
 	args := []string{"create", "--name", r.ContainerRef, "--label", "aceteam.org_id=" + r.OrgID, "--label", "aceteam.volume_ref=" + r.VolumeRef,
 		"--cpus", strconv.FormatFloat(r.CPUs, 'f', -1, 64), "--memory", strconv.FormatInt(r.MemoryBytes, 10), "--memory-swap", strconv.FormatInt(r.MemoryBytes, 10),
-		"--pids-limit", strconv.FormatInt(r.PidsLimit, 10), "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--mount", "type=volume,src=" + r.VolumeRef + ",dst=/workspace", "--workdir", "/workspace"}
+		"--pids-limit", strconv.FormatInt(r.PidsLimit, 10), "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--log-driver", "none", "--mount", "type=volume,src=" + r.VolumeRef + ",dst=/workspace", "--workdir", "/workspace"}
 	if policy.Runtime != "" {
 		args = append(args, "--runtime", policy.Runtime)
 	}

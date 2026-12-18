@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,6 +26,8 @@ type Native struct {
 	openHostRoot  func(string) (*os.File, error)
 	syncJournal   func(*os.File) error
 	freeHostBytes func(*os.File) (uint64, error)
+	// Tests may replace the daemon mount-visibility check without a live socket.
+	hostMountVisible func() bool
 	// Tests replace only these syscalls; no native chown runs in fake proofs.
 	chownFile func(*os.File, int, int) error
 	chownLink func(int, string, int, int, int) error
@@ -40,13 +44,63 @@ func NewNative(root string, runtime func() string) *Native {
 }
 
 func NewNativeWithPolicy(root string, policy func() (HostPolicy, error)) *Native {
-	return &Native{root: root, policy: policy, command: runCommand, execControl: newDockerExecClient(), openHostRoot: openContainerHostRoot}
+	return &Native{root: root, policy: policy, command: runCommand, execControl: newDockerExecClient(), openHostRoot: openContainerHostRoot, hostMountVisible: dockerMountNamespaceShared}
+}
+
+func mountNamespaceEqual(left, right string) bool {
+	a, err := os.Stat(left)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(right)
+	return err == nil && os.SameFile(a, b)
+}
+
+// A systemd private mount namespace can see a loop mount that dockerd cannot.
+// Refuse hosting when the worker is not in the host's mount namespace.
+func hostMountNamespaceShared() bool {
+	return mountNamespaceEqual("/proc/self/ns/mnt", "/proc/1/ns/mnt")
+}
+
+// The Docker socket's peer must also see the worker's mounts. A proxy or
+// daemon in another namespace cannot safely bind the checked volume root.
+func dockerMountNamespaceShared() bool {
+	if !hostMountNamespaceShared() {
+		return false
+	}
+	return dockerPeerMountNamespaceShared("/var/run/docker.sock", func(pid int32) string {
+		return fmt.Sprintf("/proc/%d/ns/mnt", pid)
+	})
+}
+
+func dockerPeerMountNamespaceShared(socketPath string, peerMountPath func(int32) string) bool {
+	conn, err := net.DialTimeout("unix", socketPath, time.Second)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return false
+	}
+	raw, err := unixConn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var cred *unix.Ucred
+	var credErr error
+	if raw.Control(func(fd uintptr) {
+		cred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}) != nil || credErr != nil || cred == nil || cred.Pid <= 0 {
+		return false
+	}
+	return mountNamespaceEqual("/proc/self/ns/mnt", peerMountPath(cred.Pid))
 }
 
 // Quota provisioning needs a privileged Linux worker and installed host tools.
 // Looking up executables is passive; readiness never executes a probe.
 func NativeSupported() bool {
-	if os.Geteuid() != 0 {
+	if os.Geteuid() != 0 || !hostMountNamespaceShared() {
 		return false
 	}
 	for _, bin := range []string{"docker", "mkfs.ext4", "mount", "umount", "chown"} {
@@ -65,7 +119,7 @@ func (n *Native) do(ctx context.Context, bin string, args ...string) ([]byte, er
 	return result.bytes, nil
 }
 func (n *Native) Lock(ctx context.Context) (func(), error) {
-	if !filepath.IsAbs(n.root) || ctx.Err() != nil {
+	if n == nil || n.hostMountVisible == nil || !n.hostMountVisible() || !filepath.IsAbs(n.root) || ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
 	opener := n.openHostRoot

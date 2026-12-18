@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,7 +25,7 @@ func TestContainerNativeMandatoryLimitsAndArgv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, pair := range [][2]string{{"--name", testContainer}, {"--cpus", "1"}, {"--memory", "2147483648"}, {"--memory-swap", "2147483648"}, {"--pids-limit", "256"}, {"--cap-drop", "ALL"}, {"--security-opt", "no-new-privileges:true"}, {"--runtime", "runsc"}, {"--network", "none"}, {"--storage-opt", "size=4G"}, {"--mount", "type=volume,src=" + testVolume + ",dst=/workspace"}} {
+	for _, pair := range [][2]string{{"--name", testContainer}, {"--cpus", "1"}, {"--memory", "2147483648"}, {"--memory-swap", "2147483648"}, {"--pids-limit", "256"}, {"--cap-drop", "ALL"}, {"--security-opt", "no-new-privileges:true"}, {"--log-driver", "none"}, {"--runtime", "runsc"}, {"--network", "none"}, {"--storage-opt", "size=4G"}, {"--mount", "type=volume,src=" + testVolume + ",dst=/workspace"}} {
 		found := false
 		for i := 0; i < len(args)-1; i++ {
 			if args[i] == pair[0] && args[i+1] == pair[1] {
@@ -175,6 +176,7 @@ func TestContainerNativeHostLockRejectsSymlinkAndCancelsWait(t *testing.T) {
 		t.Fatal("symlink host root accepted")
 	}
 	n := NewNative(filepath.Join(root, "private"), nil)
+	n.hostMountVisible = func() bool { return true }
 	// The host policy refuses /tmp. Exercise lock lifetime separately using an
 	// explicitly owned fixture FD, without relaxing production ancestry checks.
 	n.openHostRoot = func(path string) (*os.File, error) {
@@ -195,6 +197,62 @@ func TestContainerNativeHostLockRejectsSymlinkAndCancelsWait(t *testing.T) {
 	cancel()
 	if _, err := n.Lock(ctx); err == nil || !errors.Is(err, ErrUnavailable) {
 		t.Fatal("cancelled lock acquisition proceeded")
+	}
+}
+
+func TestContainerNativeRefusesMountNamespaceMismatchBeforeHostAccess(t *testing.T) {
+	n := NewNative(t.TempDir(), nil)
+	n.hostMountVisible = func() bool { return false }
+	accessed := false
+	n.openHostRoot = func(string) (*os.File, error) {
+		accessed = true
+		return nil, ErrUnavailable
+	}
+	if _, err := n.Lock(context.Background()); !errors.Is(err, ErrUnavailable) || accessed {
+		t.Fatalf("unsafe mount namespace reached host storage: err=%v accessed=%v", err, accessed)
+	}
+}
+
+func TestMountNamespaceEqualRequiresTheSameInode(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first")
+	linked := filepath.Join(dir, "linked")
+	other := filepath.Join(dir, "other")
+	if err := os.WriteFile(first, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(first, linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !mountNamespaceEqual(first, linked) || mountNamespaceEqual(first, other) || mountNamespaceEqual(first, filepath.Join(dir, "missing")) {
+		t.Fatal("mount namespace identity check accepted a different or missing inode")
+	}
+}
+
+func TestDockerPeerMountNamespaceMustMatch(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "docker.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if !dockerPeerMountNamespaceShared(socket, func(pid int32) string {
+		if pid <= 0 {
+			t.Fatal("missing Unix peer identity")
+		}
+		return "/proc/self/ns/mnt"
+	}) {
+		t.Fatal("same-namespace socket peer was refused")
+	}
+	other := filepath.Join(t.TempDir(), "other-mount-namespace")
+	if err := os.WriteFile(other, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if dockerPeerMountNamespaceShared(socket, func(int32) string { return other }) {
+		t.Fatal("different-namespace socket peer was accepted")
 	}
 }
 
