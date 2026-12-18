@@ -455,7 +455,7 @@ func (m *CobrowseSessionManager) SetFileInput(id, selector string, backendNodeID
 	if (selector == "") == (backendNodeID == 0) {
 		return CobrowseSessionStatus{}, errors.New("set_file_input requires exactly one of 'selector' or 'backend_node_id'")
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
