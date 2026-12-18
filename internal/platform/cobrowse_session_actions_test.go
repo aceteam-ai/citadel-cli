@@ -387,6 +387,8 @@ type fakeCDPServer struct {
 	custom func(method string, params map[string]any) (map[string]any, bool)
 	// withholdReply simulates a CDP command accepted without an answer.
 	withholdReply bool
+	// requireSameWorldConn rejects a context created on another WebSocket.
+	requireSameWorldConn bool
 }
 
 func startFakeCDPServer(t *testing.T) *fakeCDPServer {
@@ -416,6 +418,7 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 			return
 		}
 		defer conn.Close()
+		var worldContext float64
 		for {
 			var msg struct {
 				ID     int            `json:"id"`
@@ -428,13 +431,26 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 			f.record(msg.Method, msg.Params)
 			f.mu.Lock()
 			withhold := f.withholdReply && msg.Method == "Emulation.setDeviceMetricsOverride"
+			requireSameWorldConn := f.requireSameWorldConn
 			f.mu.Unlock()
 			if withhold {
 				// The client closes this socket when its action budget expires.
 				_ = conn.ReadJSON(&msg)
 				return
 			}
+			if requireSameWorldConn && msg.Method == "Runtime.evaluate" && msg.Params["contextId"] != nil && msg.Params["contextId"] != worldContext {
+				_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"exceptionDetails": map[string]any{"text": "Cannot find context"}}})
+				continue
+			}
 			result := f.respond(msg.Method, msg.Params)
+			if requireSameWorldConn && msg.Method == "Page.createIsolatedWorld" {
+				worldContext, _ = result["executionContextId"].(float64)
+				if worldContext == 0 {
+					if id, ok := result["executionContextId"].(int); ok {
+						worldContext = float64(id)
+					}
+				}
+			}
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
 		}
 	})
