@@ -336,6 +336,7 @@ type cobrowseSession struct {
 	// guard (set once at launch, guarded by mu); empty otherwise.
 	egress            string
 	effectWanted      bool
+	downloadDeny      bool
 	effectSites       map[string]struct{}
 	effectWatcher     *effectWatcher
 	effectGap         bool
@@ -645,6 +646,36 @@ func (m *CobrowseSessionManager) startSession(id, startURL string, profile Sessi
 }
 
 func (m *CobrowseSessionManager) startSessionWithEffect(id, startURL string, profile SessionProfile, effectSites map[string]struct{}) (status CobrowseSessionStatus, err error) {
+	return m.startSessionWithOptions(id, startURL, profile, effectSites, false)
+}
+
+// StartSessionWithDownloadDeny arms Chrome's deny policy before the session is
+// visible. The existing start paths retain their download behavior.
+func (m *CobrowseSessionManager) StartSessionWithDownloadDeny(startURL string, profile SessionProfile, effectSites map[string]struct{}, width, height int) (CobrowseSessionStatus, error) {
+	if effectSites != nil && profile != nil {
+		_ = profile.Close()
+		return CobrowseSessionStatus{}, notLaunched(errors.New("effect guard requires a fresh browser profile"))
+	}
+	if width != 0 || height != 0 {
+		if err := ValidateCobrowseViewport(width, height); err != nil {
+			if profile != nil {
+				_ = profile.Close()
+			}
+			return CobrowseSessionStatus{}, notLaunched(err)
+		}
+	}
+	st, err := m.startSessionWithOptions(newSessionID(), startURL, profile, effectSites, true)
+	if err != nil || (width == 0 && height == 0) {
+		return st, err
+	}
+	st, err = m.SetViewport(st.ID, width, height)
+	if err != nil {
+		_ = m.Stop(st.ID)
+	}
+	return st, err
+}
+
+func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, profile SessionProfile, effectSites map[string]struct{}, downloadDeny bool) (status CobrowseSessionStatus, err error) {
 	if err := ValidateCobrowseURL(startURL); err != nil {
 		if profile != nil {
 			profile.Close()
@@ -707,6 +738,7 @@ func (m *CobrowseSessionManager) startSessionWithEffect(id, startURL string, pro
 		policy:       m.targetPolicy,
 		effectWanted: effectSites != nil,
 		effectSites:  effectSites,
+		downloadDeny: downloadDeny,
 	}
 	m.sessions[id] = s
 	// A new session under a handle voids any earlier confirmed-stop evidence
@@ -880,6 +912,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	m.mu.Unlock()
 	lo.Detach = m.useResolver && detachedWorker.Load()
 	lo.UseContainer = useContainer
+	lo.DownloadDeny = s.downloadDeny
 	var guard *browserurl.EgressGuard
 	if publicOnly {
 		g, err := startEgressForLaunch(s.id, &lo, s.effectWanted)
@@ -1374,7 +1407,7 @@ func defaultLaunchCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*
 	if err != nil {
 		return nil, err
 	}
-	if err := configureSessionDownloads(proc, profileDir); err != nil {
+	if err := configureSessionDownloadsPolicy(proc, profileDir, lo.DownloadDeny); err != nil {
 		if proc != nil && proc.stop != nil {
 			_ = proc.stop()
 		}
@@ -1387,6 +1420,10 @@ func defaultLaunchCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*
 // profile. The container sees that same directory at /profile. A persistent
 // profile seals it on stop; a throwaway session removes it with the profile.
 func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
+	return configureSessionDownloadsPolicy(proc, profileDir, false)
+}
+
+func configureSessionDownloadsPolicy(proc *cobrowseProc, profileDir string, deny bool) error {
 	if proc == nil || proc.debugPort <= 0 {
 		return errors.New("configure session downloads: browser has no CDP port")
 	}
@@ -1425,9 +1462,11 @@ func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
 	}
 	conn.SetReadLimit(1024 * 1024)
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if err := conn.WriteJSON(map[string]any{"id": 1, "method": "Browser.setDownloadBehavior", "params": map[string]any{
-		"behavior": "allowAndName", "downloadPath": browserPath, "eventsEnabled": true,
-	}}); err != nil {
+	params := map[string]any{"behavior": "allowAndName", "downloadPath": browserPath, "eventsEnabled": true}
+	if deny {
+		params = map[string]any{"behavior": "deny", "eventsEnabled": true}
+	}
+	if err := conn.WriteJSON(map[string]any{"id": 1, "method": "Browser.setDownloadBehavior", "params": params}); err != nil {
 		conn.Close()
 		return fmt.Errorf("configure session downloads: %w", err)
 	}
@@ -1454,7 +1493,7 @@ func configureSessionDownloads(proc *cobrowseProc, profileDir string) error {
 	failed := make(chan struct{})
 	stopped := make(chan struct{})
 	proc.downloads = &sessionDownloadEvents{}
-	go watchSessionDownloads(conn, path, done, failed, stopped, proc.downloads)
+	go watchSessionDownloads(conn, path, done, failed, stopped, proc.downloads, deny)
 	innerStop := proc.stop
 	var stopOnce sync.Once
 	var stopErr error
@@ -1482,7 +1521,7 @@ func privateSessionDownloadsDir(path string) bool {
 
 // watchSessionDownloads gives a completed GUID file a safe human-readable
 // suffix. The GUID prefix keeps same-named downloads distinct.
-func watchSessionDownloads(conn *websocket.Conn, dir string, done, failed chan<- struct{}, stopped <-chan struct{}, progress *sessionDownloadEvents) {
+func watchSessionDownloads(conn *websocket.Conn, dir string, done, failed chan<- struct{}, stopped <-chan struct{}, progress *sessionDownloadEvents, denied ...bool) {
 	defer close(done)
 	names := map[string]string{}
 	for {
@@ -1510,6 +1549,10 @@ func watchSessionDownloads(conn *websocket.Conn, dir string, done, failed chan<-
 		}
 		switch event.Method {
 		case "Browser.downloadWillBegin":
+			if len(denied) != 0 && denied[0] {
+				log.Printf("[cobrowse] audit download_refused session=%s reason=policy", filepath.Base(filepath.Dir(dir)))
+				continue
+			}
 			if _, known := names[guid]; !known && len(names) >= maxSessionDownloads {
 				close(failed)
 				return

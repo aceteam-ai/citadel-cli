@@ -80,6 +80,7 @@ type browserRunner interface {
 
 // LaunchOptions are per-manager browser launch settings.
 type LaunchOptions struct {
+	DownloadDeny bool
 	// ProxyServer, when set, sends every browser connection (loopback
 	// included, and no direct WebRTC UDP) through this HTTP proxy, so a
 	// destination policy is enforced where the browser connects, not only on
