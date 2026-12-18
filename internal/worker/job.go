@@ -204,46 +204,47 @@ const JobTypeSynthesizeSpeechStream = "SYNTHESIZE_SPEECH_STREAM" // Stream frame
 // here, also add it to allKnownJobTypes below so it is reported in a node's
 // supported job-type set (issue #382).
 const (
-	JobTypeShellCommand       = "SHELL_COMMAND"
-	JobTypeTmuxSession        = "TMUX_SESSION" // Create/list/attach a named tmux session (issue #302)
-	JobTypeDownloadModel      = "DOWNLOAD_MODEL"
-	JobTypeOllamaPull         = "OLLAMA_PULL"
-	JobTypeLlamaCppInference  = "LLAMACPP_INFERENCE"
-	JobTypeVLLMInference      = "VLLM_INFERENCE"
-	JobTypeOllamaInference    = "OLLAMA_INFERENCE"
-	JobTypeLLMInference       = "llm_inference"        // Redis worker format
-	JobTypeEmbedding          = "embedding"            // Redis worker format
-	JobTypeApplyDeviceConfig  = "APPLY_DEVICE_CONFIG"  // Device config from onboarding
-	JobTypeExtraction         = "GLINER_EXTRACTION"    // Entity/relation extraction via GLiNER2
-	JobTypeHTTPProxy          = "HTTP_PROXY"           // Proxy HTTP requests through the local node
-	JobTypeWebFetch           = "WEB_FETCH"            // Native HTTP fetch from node egress with SSRF guards (aceteam#5995)
-	JobTypeFileRead           = "FILE_READ"            // Read a file from the workspace
-	JobTypeFileReadBytes      = "FILE_READ_BYTES"      // Read a file as raw base64-encoded bytes (binary-safe)
-	JobTypeFileWrite          = "FILE_WRITE"           // Write a file to the workspace
-	JobTypeFileWriteBytes     = "FILE_WRITE_BYTES"     // Write a file from raw base64-encoded bytes (binary-safe)
-	JobTypeFileFetch          = "FILE_FETCH"           // Stage an exact coordinator capability into the workspace
-	JobTypeObjectPull         = "OBJECT_PULL"          // Stream a private HTTPS object into the workspace
-	JobTypeFileEdit           = "FILE_EDIT"            // Edit (string replace) a file in the workspace
-	JobTypeFileList           = "FILE_LIST"            // List directory contents in the workspace
-	JobTypeFileSearch         = "FILE_SEARCH"          // Search for text across files in the workspace
-	JobTypeFileIndex          = "FILE_INDEX"           // (Re)build the node-local semantic index over workspace files (aceteam#6087)
-	JobTypeFileSemanticSearch = "FILE_SEMANTIC_SEARCH" // KNN over the node-local semantic index (aceteam#6087)
-	JobTypeServiceStart       = "SERVICE_START"        // Start a service on the node
-	JobTypeServiceStop        = "SERVICE_STOP"         // Stop a service on the node
-	JobTypeServiceStatus      = "SERVICE_STATUS"       // Check if a service is running
-	JobTypeSandboxSuspend     = "SANDBOX_SUSPEND"      // Pause a Docker container (sandbox suspend)
-	JobTypeSandboxResume      = "SANDBOX_RESUME"       // Unpause a Docker container (sandbox resume)
-	JobTypeContainerCreate    = "CONTAINER_CREATE"
-	JobTypeContainerStart     = "CONTAINER_START"
-	JobTypeContainerStop      = "CONTAINER_STOP"
-	JobTypeContainerExec      = "CONTAINER_EXEC"
-	JobTypeContainerFileList  = "CONTAINER_FILE_LIST"
-	JobTypeContainerFileRead  = "CONTAINER_FILE_READ"
-	JobTypeContainerFileWrite = "CONTAINER_FILE_WRITE"
-	JobTypeContainerUsage     = "CONTAINER_USAGE"
-	JobTypeContainerExport    = "CONTAINER_EXPORT_CHUNK"
-	JobTypeContainerImport    = "CONTAINER_IMPORT_CHUNK"
-	JobTypeContainerDestroy   = "CONTAINER_DESTROY"
+	JobTypeShellCommand         = "SHELL_COMMAND"
+	JobTypeTmuxSession          = "TMUX_SESSION" // Create/list/attach a named tmux session (issue #302)
+	JobTypeDownloadModel        = "DOWNLOAD_MODEL"
+	JobTypeOllamaPull           = "OLLAMA_PULL"
+	JobTypeLlamaCppInference    = "LLAMACPP_INFERENCE"
+	JobTypeVLLMInference        = "VLLM_INFERENCE"
+	JobTypeOllamaInference      = "OLLAMA_INFERENCE"
+	JobTypeLLMInference         = "llm_inference"           // Redis worker format
+	JobTypeEmbedding            = "embedding"               // Redis worker format
+	JobTypeApplyDeviceConfig    = "APPLY_DEVICE_CONFIG"     // Device config from onboarding
+	JobTypeExtraction           = "GLINER_EXTRACTION"       // Entity/relation extraction via GLiNER2
+	JobTypeHTTPProxy            = "HTTP_PROXY"              // Proxy HTTP requests through the local node
+	JobTypeWebFetch             = "WEB_FETCH"               // Native HTTP fetch from node egress with SSRF guards (aceteam#5995)
+	JobTypeFileRead             = "FILE_READ"               // Read a file from the workspace
+	JobTypeFileReadBytes        = "FILE_READ_BYTES"         // Read a file as raw base64-encoded bytes (binary-safe)
+	JobTypeFileWrite            = "FILE_WRITE"              // Write a file to the workspace
+	JobTypeFileWriteIfUnchanged = "FILE_WRITE_IF_UNCHANGED" // Save only when node file metadata and digest match
+	JobTypeFileWriteBytes       = "FILE_WRITE_BYTES"        // Write a file from raw base64-encoded bytes (binary-safe)
+	JobTypeFileFetch            = "FILE_FETCH"              // Stage an exact coordinator capability into the workspace
+	JobTypeObjectPull           = "OBJECT_PULL"             // Stream a private HTTPS object into the workspace
+	JobTypeFileEdit             = "FILE_EDIT"               // Edit (string replace) a file in the workspace
+	JobTypeFileList             = "FILE_LIST"               // List directory contents in the workspace
+	JobTypeFileSearch           = "FILE_SEARCH"             // Search for text across files in the workspace
+	JobTypeFileIndex            = "FILE_INDEX"              // (Re)build the node-local semantic index over workspace files (aceteam#6087)
+	JobTypeFileSemanticSearch   = "FILE_SEMANTIC_SEARCH"    // KNN over the node-local semantic index (aceteam#6087)
+	JobTypeServiceStart         = "SERVICE_START"           // Start a service on the node
+	JobTypeServiceStop          = "SERVICE_STOP"            // Stop a service on the node
+	JobTypeServiceStatus        = "SERVICE_STATUS"          // Check if a service is running
+	JobTypeSandboxSuspend       = "SANDBOX_SUSPEND"         // Pause a Docker container (sandbox suspend)
+	JobTypeSandboxResume        = "SANDBOX_RESUME"          // Unpause a Docker container (sandbox resume)
+	JobTypeContainerCreate      = "CONTAINER_CREATE"
+	JobTypeContainerStart       = "CONTAINER_START"
+	JobTypeContainerStop        = "CONTAINER_STOP"
+	JobTypeContainerExec        = "CONTAINER_EXEC"
+	JobTypeContainerFileList    = "CONTAINER_FILE_LIST"
+	JobTypeContainerFileRead    = "CONTAINER_FILE_READ"
+	JobTypeContainerFileWrite   = "CONTAINER_FILE_WRITE"
+	JobTypeContainerUsage       = "CONTAINER_USAGE"
+	JobTypeContainerExport      = "CONTAINER_EXPORT_CHUNK"
+	JobTypeContainerImport      = "CONTAINER_IMPORT_CHUNK"
+	JobTypeContainerDestroy     = "CONTAINER_DESTROY"
 
 	JobTypeModelCachePull    = "MODEL_CACHE_PULL"   // Pull model weights into local cache
 	JobTypeModelCacheEvict   = "MODEL_CACHE_EVICT"  // Evict model weights from local cache
@@ -337,6 +338,7 @@ var allKnownJobTypes = []string{
 	JobTypeFileReadRangeV1,
 	JobTypeFileReadRangeV2,
 	JobTypeFileWrite,
+	JobTypeFileWriteIfUnchanged,
 	JobTypeFileWriteBytes,
 	JobTypeFileFetch,
 	JobTypeObjectPull,
@@ -453,30 +455,31 @@ var allKnownJobTypes = []string{
 // Any other known type with no runnable handler is a handler_unavailable
 // refusal. Only a type absent from allKnownJobTypes receives the update hint.
 var gatedJobTypeReasons = map[string]string{
-	JobTypeShellCommand:       "shell execution requires a supported Unix platform and the node's Shell permission; enable Shell in the AceTeam control center on a supported node",
-	JobTypeToolchainEnsure:    "TOOLCHAIN_ENSURE runs a pinned flake build and requires the node's Shell permission and its own per-node stream; enable Shell in the AceTeam control center",
-	JobTypeFileRead:           "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeFileReadBytes:      "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeFileReadRangeV1:    "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeFileReadRangeV2:    "conditional ranges require Linux artifact observations and the node's Files permission",
-	JobTypeFileWrite:          "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeFileWriteBytes:     "this node has no workspace directory configured",
-	JobTypeFileFetch:          "FILE_FETCH requires supported Linux anonymous staging, a workspace, Files permission and a trusted HTTPS coordinator origin",
-	JobTypeObjectPull:         "OBJECT_PULL requires supported Linux anonymous staging, a workspace and Files permission",
-	JobTypeFileEdit:           "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeFileList:           "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeFileSearch:         "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeFileIndex:          "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeFileSemanticSearch: "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeFileScreenshot:     "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeVNCScreenshot:      "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeVNCType:            "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeVNCKeys:            "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeVNCActions:         "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
-	JobTypeServiceStart:       "this node has no citadel.yaml manifest / config directory configured",
-	JobTypeServiceStop:        "this node has no citadel.yaml manifest / config directory configured",
-	JobTypeServiceStatus:      "this node has no citadel.yaml manifest / config directory configured",
-	JobTypeMeetingJoin:        "this node has no workspace directory configured, or its meeting capability is toggled off",
-	JobTypeHuddleJoin:         "this node's meeting capability is toggled off",
-	JobTypeDocumentParse:      "no document_parse engine (unlimited-ocr or granite-docling) is installed on this node",
+	JobTypeShellCommand:         "shell execution requires a supported Unix platform and the node's Shell permission; enable Shell in the AceTeam control center on a supported node",
+	JobTypeToolchainEnsure:      "TOOLCHAIN_ENSURE runs a pinned flake build and requires the node's Shell permission and its own per-node stream; enable Shell in the AceTeam control center",
+	JobTypeFileRead:             "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileReadBytes:        "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileReadRangeV1:      "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileReadRangeV2:      "conditional ranges require Linux artifact observations and the node's Files permission",
+	JobTypeFileWrite:            "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileWriteIfUnchanged: "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileWriteBytes:       "this node has no workspace directory configured",
+	JobTypeFileFetch:            "FILE_FETCH requires supported Linux anonymous staging, a workspace, Files permission and a trusted HTTPS coordinator origin",
+	JobTypeObjectPull:           "OBJECT_PULL requires supported Linux anonymous staging, a workspace and Files permission",
+	JobTypeFileEdit:             "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileList:             "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileSearch:           "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileIndex:            "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileSemanticSearch:   "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeFileScreenshot:       "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeVNCScreenshot:        "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeVNCType:              "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeVNCKeys:              "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeVNCActions:           "the node's \"desktop\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
+	JobTypeServiceStart:         "this node has no citadel.yaml manifest / config directory configured",
+	JobTypeServiceStop:          "this node has no citadel.yaml manifest / config directory configured",
+	JobTypeServiceStatus:        "this node has no citadel.yaml manifest / config directory configured",
+	JobTypeMeetingJoin:          "this node has no workspace directory configured, or its meeting capability is toggled off",
+	JobTypeHuddleJoin:           "this node's meeting capability is toggled off",
+	JobTypeDocumentParse:        "no document_parse engine (unlimited-ocr or granite-docling) is installed on this node",
 }
