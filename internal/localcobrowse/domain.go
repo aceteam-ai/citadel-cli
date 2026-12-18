@@ -1,18 +1,16 @@
 package localcobrowse
 
 import (
-	"net/url"
 	"strings"
 
-	"golang.org/x/net/idna"
-	"golang.org/x/net/publicsuffix"
+	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 )
 
 // UnknownDomain is the grant key for a page whose address cannot be scoped: no
 // host, a non-web scheme, or a numeric host a browser might read as an address.
 // It can never be approved (ApproveDomain refuses it) and a write there is
 // refused outright, so nothing is granted for a page we cannot name.
-const UnknownDomain = "(unknown page)"
+const UnknownDomain = browserurl.UnknownDomain
 
 // nonWebDomain reports whether a grant scope must not record an owner-wide
 // deny (citadel-cli#2070). The unknown-page key can never be approved, and
@@ -32,35 +30,5 @@ func nonWebDomain(domain string) bool {
 // (an IP or a single-label host is its own scope). about:blank is its own
 // scope. Anything else returns UnknownDomain, never "".
 func RegistrableDomain(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if strings.EqualFold(raw, "about:blank") {
-		return "about:blank"
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return UnknownDomain
-	}
-	if s := strings.ToLower(u.Scheme); s != "http" && s != "https" {
-		return UnknownDomain
-	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if host == "" {
-		return UnknownDomain
-	}
-	if addr, ok := parseBrowserHost(host); ok {
-		return addr.Unmap().String()
-	}
-	if looksNumericHost(host) {
-		return UnknownDomain
-	}
-	if ascii, err := idna.Lookup.ToASCII(host); err == nil {
-		host = ascii
-	} else {
-		return UnknownDomain
-	}
-	d, err := publicsuffix.EffectiveTLDPlusOne(host)
-	if err != nil {
-		return host
-	}
-	return d
+	return browserurl.RegistrableDomain(raw)
 }

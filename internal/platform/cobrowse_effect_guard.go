@@ -1,0 +1,510 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
+	"github.com/gorilla/websocket"
+)
+
+const effectArmWait = 10 * time.Second
+const effectAttributionWindow = 5 * time.Second
+
+var errEffectWatcherUnavailable = errors.New("browser effect guard is unavailable")
+
+// ErrEffectGuardGap requires the caller to use individual action approval.
+var ErrEffectGuardGap = errors.New("browser effect guard cannot cover this page; use individual action approval")
+
+type effectWatcher struct {
+	ws      *websocket.Conn
+	proxy   *browserurl.EgressGuard
+	table   *effectguard.HeldTable
+	session *cobrowseSession
+	onFatal func()
+	writeMu sync.Mutex
+	nextID  atomic.Int64
+	closed  atomic.Bool
+	armed   atomic.Bool
+	done    chan struct{}
+	ready   chan struct{}
+	failure chan error
+}
+
+type effectMessage struct {
+	ID        int64           `json:"id"`
+	Method    string          `json:"method"`
+	SessionID string          `json:"sessionId"`
+	Params    json.RawMessage `json:"params"`
+	Result    json.RawMessage `json:"result"`
+	Error     json.RawMessage `json:"error"`
+}
+
+type effectCommand struct {
+	method     string
+	session    string
+	targetType string
+}
+
+func startEffectWatcher(s *cobrowseSession, proc *cobrowseProc, proxy *browserurl.EgressGuard, onFatal func()) (*effectWatcher, error) {
+	if proc == nil || proc.debugPort <= 0 || proc.browserID == "" || proxy == nil {
+		return nil, errEffectWatcherUnavailable
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), effectArmWait)
+	defer cancel()
+	wsURL, err := fetchCDPBrowserWSContext(ctx, proc.debugPort)
+	if err != nil {
+		return nil, fmt.Errorf("effect guard browser discovery: %w", err)
+	}
+	prefix := fmt.Sprintf("ws://127.0.0.1:%d/devtools/browser/", proc.debugPort)
+	if !strings.HasPrefix(wsURL, prefix) || (proc.browserID != "" && wsURL != prefix+proc.browserID) {
+		return nil, errCDPImpostor
+	}
+	ws, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("effect guard browser attach: %w", err)
+	}
+	ws.SetReadLimit(1 << 20)
+	table, err := effectguard.NewHeldTable(s.id)
+	if err != nil {
+		_ = ws.Close()
+		return nil, err
+	}
+	w := &effectWatcher{ws: ws, proxy: proxy, table: table, session: s, onFatal: onFatal, done: make(chan struct{}), ready: make(chan struct{}), failure: make(chan error, 1)}
+	go w.readLoop()
+	go w.expireLoop()
+	if _, err := w.send("Target.setAutoAttach", "", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}); err != nil {
+		w.Close()
+		return nil, err
+	}
+	select {
+	case <-w.ready:
+		if w.closed.Load() {
+			return nil, errEffectWatcherUnavailable
+		}
+		proxy.AllowTraffic()
+		return w, nil
+	case err := <-w.failure:
+		w.Close()
+		return nil, err
+	case <-ctx.Done():
+		w.Close()
+		return nil, errors.New("browser effect guard did not arm before page load")
+	}
+}
+
+func (w *effectWatcher) send(method, session string, params map[string]any) (int64, error) {
+	if w.closed.Load() {
+		return 0, errEffectWatcherUnavailable
+	}
+	id := w.nextID.Add(1)
+	msg := map[string]any{"id": id, "method": method, "params": params}
+	if session != "" {
+		msg["sessionId"] = session
+	}
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if w.closed.Load() {
+		return 0, errEffectWatcherUnavailable
+	}
+	if err := w.ws.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return 0, err
+	}
+	if err := w.ws.WriteJSON(msg); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func (w *effectWatcher) Close() {
+	if !w.closed.CompareAndSwap(false, true) {
+		return
+	}
+	w.closeResources()
+}
+
+func (w *effectWatcher) closeResources() {
+	// A detached CDP Fetch domain can release paused traffic. Close the only
+	// browser network route before detaching from the browser.
+	w.proxy.Close()
+	w.table.Drain()
+	close(w.done)
+	_ = w.ws.Close()
+}
+
+func (w *effectWatcher) fail(err error) {
+	if !w.closed.CompareAndSwap(false, true) {
+		return
+	}
+	select {
+	case w.failure <- err:
+	default:
+	}
+	w.closeResources()
+	if w.armed.Load() && w.onFatal != nil {
+		go w.onFatal()
+	}
+}
+
+func (w *effectWatcher) expireLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.done:
+			return
+		case now := <-ticker.C:
+			for _, p := range w.table.Expire(now) {
+				if _, err := w.send("Fetch.failRequest", p.SessionID, map[string]any{"requestId": p.RequestID, "errorReason": "BlockedByClient"}); err != nil {
+					w.fail(err)
+					return
+				}
+			}
+		}
+	}
+}
+
+func (w *effectWatcher) readLoop() {
+	pending := make(map[int64]effectCommand)
+	rootFrame := make(map[string]string)
+	targetType := make(map[string]string)
+	for {
+		_, raw, err := w.ws.ReadMessage()
+		if err != nil {
+			w.fail(errEffectWatcherUnavailable)
+			return
+		}
+		var msg effectMessage
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			w.fail(errEffectWatcherUnavailable)
+			return
+		}
+		if msg.ID != 0 {
+			if command, ok := pending[msg.ID]; ok {
+				delete(pending, msg.ID)
+				if len(msg.Error) != 0 {
+					w.fail(fmt.Errorf("browser effect guard command %s failed", command.method))
+					return
+				}
+				switch command.method {
+				case "Fetch.enable":
+					// Fetch never pauses WebSocket or WebTransport traffic,
+					// and the proxy cannot tell them from HTTPS once traffic is
+					// allowed. Network events report them so the watcher can
+					// fail closed (see effectChannelEvents).
+					id, err := w.send("Network.enable", command.session, map[string]any{})
+					if err != nil {
+						w.fail(err)
+						return
+					}
+					pending[id] = effectCommand{method: "Network.enable", session: command.session, targetType: command.targetType}
+				case "Network.enable":
+					// Best effort first line: ask the browser not to open these
+					// channels at all. It is not tracked, because the event
+					// backstop below does not depend on it.
+					if _, err := w.send("Network.setBlockedURLs", command.session, map[string]any{"urls": effectBlockedChannelPatterns}); err != nil {
+						w.fail(err)
+						return
+					}
+					id, err := w.send("Page.getFrameTree", command.session, map[string]any{})
+					if err != nil {
+						w.fail(err)
+						return
+					}
+					pending[id] = effectCommand{method: "Page.getFrameTree", session: command.session, targetType: command.targetType}
+				case "Page.getFrameTree":
+					var tree struct {
+						FrameTree struct {
+							Frame struct {
+								ID string `json:"id"`
+							} `json:"frame"`
+						} `json:"frameTree"`
+					}
+					if json.Unmarshal(msg.Result, &tree) != nil || tree.FrameTree.Frame.ID == "" {
+						w.fail(errEffectWatcherUnavailable)
+						return
+					}
+					rootFrame[command.session] = tree.FrameTree.Frame.ID
+					id, err := w.send("Runtime.runIfWaitingForDebugger", command.session, map[string]any{})
+					if err != nil {
+						w.fail(err)
+						return
+					}
+					pending[id] = effectCommand{method: "Runtime.runIfWaitingForDebugger", session: command.session, targetType: command.targetType}
+				case "Runtime.runIfWaitingForDebugger":
+					if command.targetType == "page" && w.armed.CompareAndSwap(false, true) {
+						close(w.ready)
+					}
+				}
+			}
+			continue
+		}
+		if _, uncovered := effectChannelEvents[msg.Method]; uncovered {
+			// A channel the guard cannot hold was opened. Report the gap and
+			// close the browser's only network route, which ends the session,
+			// rather than let unheld data leave under an armed status.
+			w.session.mu.Lock()
+			w.session.effectGap = true
+			w.session.effectGapReason = "unsupported browser channel: " + msg.Method
+			w.session.mu.Unlock()
+			w.fail(fmt.Errorf("%w: %s", ErrEffectGuardGap, msg.Method))
+			return
+		}
+		switch msg.Method {
+		case "Target.attachedToTarget":
+			var p struct {
+				SessionID  string `json:"sessionId"`
+				TargetInfo struct {
+					Type string `json:"type"`
+					URL  string `json:"url"`
+				} `json:"targetInfo"`
+			}
+			if json.Unmarshal(msg.Params, &p) != nil || p.SessionID == "" {
+				w.fail(errEffectWatcherUnavailable)
+				return
+			}
+			targetType[p.SessionID] = p.TargetInfo.Type
+			if p.TargetInfo.Type != "page" && p.TargetInfo.Type != "iframe" {
+				if browserInternalPausedTarget(p.TargetInfo.Type, p.TargetInfo.URL) {
+					// Browser-owned UI and extension targets remain paused. A web
+					// page cannot create a target on either internal scheme.
+					continue
+				}
+				// A dedicated worker has no Fetch domain on supported browsers.
+				// Leaving it paused prevents an effect from escaping interception.
+				w.session.mu.Lock()
+				w.session.effectGap = true
+				targetURL := &url.URL{}
+				if parsed, err := url.Parse(p.TargetInfo.URL); err == nil {
+					targetURL = parsed
+				}
+				w.session.effectGapReason = fmt.Sprintf("unsupported browser target %q at scheme %q", p.TargetInfo.Type, targetURL.Scheme)
+				w.session.mu.Unlock()
+				continue
+			}
+			if w.armed.Load() {
+				// A popup or out-of-process iframe attached after arming. Its
+				// later requests are paused, but nothing yet proves its first
+				// request was, so the session reports the gap and refuses
+				// further input actions instead of claiming full coverage.
+				w.session.mu.Lock()
+				w.session.effectGap = true
+				w.session.effectGapReason = "target attached after guard armed"
+				w.session.mu.Unlock()
+			}
+			id, err := w.send("Target.setAutoAttach", p.SessionID, map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
+			if err != nil {
+				w.fail(err)
+				return
+			}
+			pending[id] = effectCommand{method: "Target.setAutoAttach"}
+			id, err = w.send("Fetch.enable", p.SessionID, map[string]any{"patterns": []map[string]string{{"urlPattern": "*", "requestStage": "Request"}}})
+			if err != nil {
+				w.fail(err)
+				return
+			}
+			pending[id] = effectCommand{method: "Fetch.enable", session: p.SessionID, targetType: p.TargetInfo.Type}
+		case "Target.detachedFromTarget":
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			if json.Unmarshal(msg.Params, &p) != nil || p.SessionID == "" {
+				w.fail(errEffectWatcherUnavailable)
+				return
+			}
+			delete(rootFrame, p.SessionID)
+			delete(targetType, p.SessionID)
+		case "Fetch.requestPaused":
+			var p struct {
+				RequestID    string `json:"requestId"`
+				FrameID      string `json:"frameId"`
+				ResourceType string `json:"resourceType"`
+				Request      struct {
+					Method      string `json:"method"`
+					URL         string `json:"url"`
+					PostData    string `json:"postData"`
+					HasPostData bool   `json:"hasPostData"`
+				} `json:"request"`
+			}
+			if json.Unmarshal(msg.Params, &p) != nil || p.RequestID == "" {
+				w.fail(errEffectWatcherUnavailable)
+				return
+			}
+			root, known := rootFrame[msg.SessionID]
+			facts := effectguard.RequestFacts{
+				Method: p.Request.Method, URL: p.Request.URL, ResourceType: p.ResourceType,
+				HasBody:       p.Request.HasPostData || p.Request.PostData != "",
+				TopLevel:      p.ResourceType == "Document" && targetType[msg.SessionID] == "page" && p.FrameID == root,
+				TopLevelKnown: known && p.FrameID != "" && p.ResourceType != "", GrantedSites: w.session.effectSites,
+			}
+			params := map[string]any{"requestId": p.RequestID}
+			w.session.mu.Lock()
+			viewerHasControl := w.session.viewerHasControlLocked()
+			w.session.mu.Unlock()
+			decision := effectguard.Classify(facts)
+			if viewerHasControl && decision != effectguard.Refuse {
+				// The human drives: their own requests are not held. A request
+				// the classifier refuses (ping, reports, non-web schemes) stays
+				// refused, so a timer planted before the handoff cannot use it.
+				// Held requests still go out unheld in this window; that is the
+				// documented cost of handing control to a person.
+				if _, err := w.send("Fetch.continueRequest", msg.SessionID, params); err != nil {
+					w.fail(err)
+					return
+				}
+				continue
+			}
+			switch decision {
+			case effectguard.Allow:
+				if _, err := w.send("Fetch.continueRequest", msg.SessionID, params); err != nil {
+					w.fail(err)
+					return
+				}
+			case effectguard.Refuse:
+				params["errorReason"] = "BlockedByClient"
+				if _, err := w.send("Fetch.failRequest", msg.SessionID, params); err != nil {
+					w.fail(err)
+					return
+				}
+			case effectguard.Hold:
+				now := time.Now()
+				_, err := w.table.Hold(effectguard.PausedRequest{SessionID: msg.SessionID, RequestID: p.RequestID}, facts, []byte(p.Request.PostData), w.generation(), now, w.attributed(now))
+				if err != nil {
+					params["errorReason"] = "BlockedByClient"
+					if _, sendErr := w.send("Fetch.failRequest", msg.SessionID, params); sendErr != nil {
+						w.fail(sendErr)
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+func (w *effectWatcher) generation() uint64 {
+	w.session.mu.Lock()
+	defer w.session.mu.Unlock()
+	return w.session.generation
+}
+
+func (s *cobrowseSession) noteEffectDispatch() {
+	s.mu.Lock()
+	if s.effectWatcher != nil {
+		s.effectActionUntil = time.Now().Add(effectAttributionWindow)
+	}
+	s.mu.Unlock()
+}
+
+func (w *effectWatcher) attributed(now time.Time) bool {
+	w.session.mu.Lock()
+	defer w.session.mu.Unlock()
+	return now.Before(w.session.effectActionUntil)
+}
+
+func (w *effectWatcher) denyHeld() {
+	for _, p := range w.table.Drain() {
+		if _, err := w.send("Fetch.failRequest", p.SessionID, map[string]any{"requestId": p.RequestID, "errorReason": "BlockedByClient"}); err != nil {
+			w.fail(err)
+			return
+		}
+	}
+}
+
+// effectChannelEvents are browser channels Fetch cannot pause. Any of them in
+// a held-effects session ends the session (fail closed).
+var effectChannelEvents = map[string]struct{}{
+	"Network.webSocketCreated":    {},
+	"Network.webTransportCreated": {},
+}
+
+// effectBlockedChannelPatterns asks the browser not to open those channels.
+var effectBlockedChannelPatterns = []string{"ws://*", "wss://*"}
+
+func browserInternalPausedTarget(targetType, rawURL string) bool {
+	if targetType == "page" || targetType == "iframe" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	return err == nil && u.Hostname() != "" && (u.Scheme == "chrome" || u.Scheme == "chrome-extension")
+}
+
+// ErrEffectNoViewer refuses a decision that does not come from an attached
+// viewer.
+var ErrEffectNoViewer = errors.New("held effect decision requires an attached viewer")
+
+// HumanDecideEffect resolves one browser-paused request. It is the only way a
+// held effect is released, and its only caller is the viewer stream adapter
+// (cobrowsestream), which is the human channel: no job type, MCP tool or
+// session action reaches it (TestOnlyTheViewerStreamDecidesEffects). The
+// session must have an attached viewer at the moment of the decision, and the
+// effect must still belong to the current browser generation.
+func (m *CobrowseSessionManager) HumanDecideEffect(sessionID, effectID string, allow bool) error {
+	m.mu.Lock()
+	s := m.sessions[sessionID]
+	m.mu.Unlock()
+	if s == nil {
+		return effectguard.ErrHeldUnavailable
+	}
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+	m.mu.Lock()
+	current := m.sessions[sessionID] == s
+	m.mu.Unlock()
+	if !current {
+		return effectguard.ErrHeldUnavailable
+	}
+	s.mu.Lock()
+	w, generation, state := s.effectWatcher, s.generation, s.state
+	if w == nil || w.closed.Load() || s.proc == nil || s.explicitHandoff {
+		s.mu.Unlock()
+		return effectguard.ErrHeldUnavailable
+	}
+	if state != SessionAttached {
+		s.mu.Unlock()
+		return ErrEffectNoViewer
+	}
+	p, err := w.table.Decide(effectID, generation, time.Now())
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	method := "Fetch.failRequest"
+	params := map[string]any{"requestId": p.RequestID, "errorReason": "BlockedByClient"}
+	if allow {
+		method = "Fetch.continueRequest"
+		delete(params, "errorReason")
+	}
+	// The CDP write runs with no manager or session lock held, so a slow
+	// browser stalls only this decision. The effect was already removed from
+	// the table, so it cannot be decided twice.
+	if _, err := w.send(method, p.SessionID, params); err != nil {
+		w.fail(err)
+		return errEffectWatcherUnavailable
+	}
+	return nil
+}
+
+// EffectDecisionFailureReason maps a HumanDecideEffect error to a fixed code
+// the viewer may see. It never echoes an effect id, URL or browser text.
+func EffectDecisionFailureReason(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrEffectNoViewer):
+		return "no_viewer"
+	case errors.Is(err, effectguard.ErrHeldUnavailable):
+		return "unknown_effect"
+	case errors.Is(err, errEffectWatcherUnavailable):
+		return "guard_unavailable"
+	default:
+		return "decision_failed"
+	}
+}
