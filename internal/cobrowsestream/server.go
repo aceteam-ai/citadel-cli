@@ -85,6 +85,16 @@ type FileAttachSession interface {
 	AttachStagedFile(ctx context.Context, id string, backendNodeID int, stagedName string) (reason string)
 }
 
+// EffectDecisionSession lets the attached viewer allow or deny one request a
+// held-effects session paused. It is the human channel for that decision: no
+// job, MCP tool or session action reaches it.
+type EffectDecisionSession interface {
+	Session
+	// DecideHeldEffect returns "" on success, else a fixed code (see
+	// EffectDecisionResult).
+	DecideHeldEffect(id, effectID string, allow bool) (reason string)
+}
+
 // TargetSnapshot is the pages of a session at one moment.
 type TargetSnapshot struct {
 	Active string
