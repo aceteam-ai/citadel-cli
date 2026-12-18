@@ -16,6 +16,13 @@ import (
 )
 
 const maxSessionDownloads = 128
+const MaxCobrowseDownloadReadBytes = 8 << 20
+
+var (
+	ErrDownloadUnavailable = errors.New("session download unavailable")
+	ErrDownloadIncomplete  = errors.New("session download is not complete")
+	ErrDownloadTooLarge    = errors.New("session download exceeds read limit")
+)
 
 var browserDownloadUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -201,4 +208,126 @@ func (m *CobrowseSessionManager) ListSessionDownloads(id string) ([]SessionDownl
 		return nil, ErrNotStarted
 	}
 	return out, nil
+}
+
+// openSessionDownload resolves an inventory id again under the session action
+// lock and opens the exact regular file without following a leaf symlink.
+func (m *CobrowseSessionManager) openSessionDownload(id, downloadID string) (*os.File, SessionDownload, error) {
+	if len(downloadID) != 64 {
+		return nil, SessionDownload{}, ErrDownloadUnavailable
+	}
+	files, err := m.ListSessionDownloads(id)
+	if err != nil {
+		return nil, SessionDownload{}, err
+	}
+	var entry SessionDownload
+	found := false
+	for _, file := range files {
+		if file.ID == downloadID {
+			entry, found = file, true
+			break
+		}
+	}
+	if !found {
+		return nil, SessionDownload{}, ErrDownloadUnavailable
+	}
+	if entry.State != "completed" {
+		return nil, SessionDownload{}, ErrDownloadIncomplete
+	}
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil {
+		return nil, SessionDownload{}, ErrNotStarted
+	}
+	dir, err := sessionDownloadsDir(s)
+	if err != nil || !privateSessionDownloadsDir(dir) {
+		return nil, SessionDownload{}, ErrDownloadUnavailable
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return nil, SessionDownload{}, ErrDownloadUnavailable
+	}
+	defer d.Close()
+	names, err := d.Readdirnames(maxSessionDownloads + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, SessionDownload{}, ErrDownloadUnavailable
+	}
+	if len(names) > maxSessionDownloads {
+		return nil, SessionDownload{}, ErrDownloadUnavailable
+	}
+	for _, name := range names {
+		if downloadFileID(id, name) != downloadID {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		before, err := os.Lstat(path)
+		if err != nil || !before.Mode().IsRegular() || strings.HasSuffix(name, ".crdownload") {
+			return nil, SessionDownload{}, ErrDownloadUnavailable
+		}
+		file, err := openPrivateNoFollow(path)
+		if err != nil {
+			return nil, SessionDownload{}, ErrDownloadUnavailable
+		}
+		current, err := file.Stat()
+		if err != nil || !current.Mode().IsRegular() || !os.SameFile(before, current) {
+			file.Close()
+			return nil, SessionDownload{}, ErrDownloadUnavailable
+		}
+		return file, entry, nil
+	}
+	return nil, SessionDownload{}, ErrDownloadUnavailable
+}
+
+func (m *CobrowseSessionManager) ReadSessionDownload(id, downloadID string) (SessionDownload, []byte, error) {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil {
+		return SessionDownload{}, nil, ErrNotStarted
+	}
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+	f, entry, err := m.openSessionDownload(id, downloadID)
+	if err != nil {
+		return SessionDownload{}, nil, err
+	}
+	defer f.Close()
+	if entry.Size > MaxCobrowseDownloadReadBytes {
+		return SessionDownload{}, nil, ErrDownloadTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, MaxCobrowseDownloadReadBytes+1))
+	if err != nil {
+		return SessionDownload{}, nil, ErrDownloadUnavailable
+	}
+	if len(data) > MaxCobrowseDownloadReadBytes {
+		return SessionDownload{}, nil, ErrDownloadTooLarge
+	}
+	if int64(len(data)) != entry.Size {
+		return SessionDownload{}, nil, ErrDownloadUnavailable
+	}
+	return entry, data, nil
+}
+
+func (m *CobrowseSessionManager) DeleteSessionDownload(id, downloadID string) error {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil {
+		return ErrNotStarted
+	}
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+	f, _, err := m.openSessionDownload(id, downloadID)
+	if err != nil {
+		return err
+	}
+	path := f.Name()
+	if err := f.Close(); err != nil {
+		return ErrDownloadUnavailable
+	}
+	if err := os.Remove(path); err != nil {
+		return ErrDownloadUnavailable
+	}
+	return nil
 }

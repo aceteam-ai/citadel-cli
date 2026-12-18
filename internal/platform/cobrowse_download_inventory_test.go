@@ -1,6 +1,8 @@
 package platform
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,106 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+func TestSessionDownloadReadDeleteFailClosed(t *testing.T) {
+	f := &fakeLauncher{}
+	f.install(t)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 2)
+	a, err := m.StartSession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.StartSession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	for _, st := range []CobrowseSessionStatus{a, b} {
+		if err := os.Mkdir(filepath.Join(st.Profile, "downloads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Join(a.Profile, "downloads")
+	if err := os.WriteFile(filepath.Join(dir, "report.txt"), []byte("owned"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := m.ListSessionDownloads(a.ID)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("inventory: %+v, %v", files, err)
+	}
+	entry, data, err := m.ReadSessionDownload(a.ID, files[0].ID)
+	if err != nil || entry.ID != files[0].ID || !bytes.Equal(data, []byte("owned")) {
+		t.Fatalf("read: %+v %q %v", entry, data, err)
+	}
+	if _, _, err := m.ReadSessionDownload(b.ID, files[0].ID); !errors.Is(err, ErrDownloadUnavailable) {
+		t.Fatalf("cross-session id: %v", err)
+	}
+	if _, _, err := m.ReadSessionDownload(a.ID, "../report.txt"); !errors.Is(err, ErrDownloadUnavailable) {
+		t.Fatalf("path-shaped id: %v", err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(b.Profile, "downloads"), link); err == nil {
+		if _, _, err := m.ReadSessionDownload(a.ID, downloadFileID(a.ID, "link")); err == nil {
+			t.Fatal("symlink read accepted")
+		}
+		if err := m.DeleteSessionDownload(a.ID, downloadFileID(a.ID, "link")); err == nil {
+			t.Fatal("symlink delete accepted")
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "partial.crdownload"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files, err = m.ListSessionDownloads(a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if file.State == "in_progress" {
+			if _, _, err := m.ReadSessionDownload(a.ID, file.ID); !errors.Is(err, ErrDownloadIncomplete) {
+				t.Fatalf("partial read: %v", err)
+			}
+			if err := m.DeleteSessionDownload(a.ID, file.ID); !errors.Is(err, ErrDownloadIncomplete) {
+				t.Fatalf("partial delete: %v", err)
+			}
+		}
+	}
+	large := filepath.Join(dir, "large.bin")
+	if err := os.WriteFile(large, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(large, MaxCobrowseDownloadReadBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	files, err = m.ListSessionDownloads(a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if file.Name == "large.bin" {
+			if _, _, err := m.ReadSessionDownload(a.ID, file.ID); !errors.Is(err, ErrDownloadTooLarge) {
+				t.Fatalf("oversized read: %v", err)
+			}
+		}
+	}
+	if err := m.DeleteSessionDownload(a.ID, downloadFileID(a.ID, "report.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "report.txt")); !os.IsNotExist(err) {
+		t.Fatalf("delete left file: %v", err)
+	}
+	if _, _, err := m.ReadSessionDownload(a.ID, downloadFileID(a.ID, "report.txt")); !errors.Is(err, ErrDownloadUnavailable) {
+		t.Fatalf("deleted read: %v", err)
+	}
+	if err := m.Stop(a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.ReadSessionDownload(a.ID, files[0].ID); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("stale session: %v", err)
+	}
+}
 
 func TestSessionDownloadInventoryIsBoundedAndScoped(t *testing.T) {
 	f := &fakeLauncher{}

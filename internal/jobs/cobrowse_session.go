@@ -42,10 +42,12 @@ import (
 
 // Session lifecycle action types carried in the job payload's "action" field.
 const (
-	CobrowseSessionActionStart         = "start"
-	CobrowseSessionActionStatus        = "status"
-	CobrowseSessionActionStop          = "stop"
-	CobrowseSessionActionListDownloads = "list_downloads"
+	CobrowseSessionActionStart          = "start"
+	CobrowseSessionActionStatus         = "status"
+	CobrowseSessionActionStop           = "stop"
+	CobrowseSessionActionListDownloads  = "list_downloads"
+	CobrowseSessionActionReadDownload   = "read_download"
+	CobrowseSessionActionDeleteDownload = "delete_download"
 	// CobrowseSessionActionReset discards the encrypted persistent profile named
 	// in the "profile" field. It requires NO pin: under the node's no-recovery
 	// master-PIN model a forgotten PIN can never unlock the profile again, so
@@ -246,6 +248,27 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		return json.Marshal(map[string]any{"downloads": files})
+
+	case CobrowseSessionActionReadDownload:
+		id, downloadID := job.Payload["session_id"], job.Payload["download_id"]
+		if id == "" || downloadID == "" {
+			return nil, fmt.Errorf("read_download requires session_id and download_id")
+		}
+		file, data, err := mgr.ReadSessionDownload(id, downloadID)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"id": file.ID, "name": file.Name, "size": file.Size, "bytes_base64": base64.StdEncoding.EncodeToString(data)})
+
+	case CobrowseSessionActionDeleteDownload:
+		id, downloadID := job.Payload["session_id"], job.Payload["download_id"]
+		if id == "" || downloadID == "" {
+			return nil, fmt.Errorf("delete_download requires session_id and download_id")
+		}
+		if err := mgr.DeleteSessionDownload(id, downloadID); err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"deleted": downloadID})
 
 	case CobrowseSessionActionStop:
 		id := job.Payload["session_id"]
@@ -667,6 +690,9 @@ func parseAttrNames(raw string) []string {
 // would look like "logged out" and break the persistence contract. With no
 // "profile" field it launches a throwaway session exactly as before.
 func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte, error) {
+	if policy := job.Payload["download"]; policy != "" && policy != "allow" && policy != "deny" {
+		return nil, fmt.Errorf("unsupported download policy")
+	}
 	width, height, hasViewport, err := parseCobrowseViewport(job.Payload, false)
 	if err != nil {
 		return nil, err
@@ -686,6 +712,13 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 		return nil, fmt.Errorf("unsupported effect_guard mode")
 	}
 	start := func(profile platform.SessionProfile) (platform.CobrowseSessionStatus, error) {
+		if job.Payload["download"] == "deny" {
+			w, h := 0, 0
+			if hasViewport {
+				w, h = width, height
+			}
+			return mgr.StartSessionWithDownloadDeny(job.Payload["url"], profile, effectSites, w, h)
+		}
 		if effectSites == nil {
 			if hasViewport {
 				return mgr.StartSessionWithViewport(job.Payload["url"], profile, width, height)

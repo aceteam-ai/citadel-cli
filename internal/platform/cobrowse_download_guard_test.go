@@ -79,6 +79,82 @@ func TestConfigureSessionDownloadsWatcherFailure(t *testing.T) {
 	}
 }
 
+func TestConfigureSessionDownloadsDeny(t *testing.T) {
+	const browserID = "test-browser"
+	commands := make(chan map[string]any, 1)
+	accepted := make(chan *websocket.Conn, 1)
+	var port int
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/version", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/browser/%s"}`, port, browserID)
+	})
+	mux.HandleFunc("/devtools/browser/"+browserID, func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		accepted <- conn
+		var command struct {
+			ID     int            `json:"id"`
+			Params map[string]any `json:"params"`
+		}
+		if err := conn.ReadJSON(&command); err == nil {
+			commands <- command.Params
+			_ = conn.WriteJSON(map[string]any{"id": command.ID, "result": map[string]any{}})
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	var err error
+	port, err = strconv.Atoi(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := filepath.Join(trustedBaseDir(t), "session")
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	proc := &cobrowseProc{debugPort: port, browserID: browserID, stop: func() error { return nil }}
+	if err := configureSessionDownloadsPolicy(proc, profile, true); err != nil {
+		t.Fatal(err)
+	}
+	defer proc.stop()
+	params := <-commands
+	if params["behavior"] != "deny" || params["downloadPath"] != nil || params["eventsEnabled"] != true {
+		t.Fatalf("deny policy not armed: %v", params)
+	}
+	conn := <-accepted
+	defer conn.Close()
+}
+
+func TestDownloadDenyPropagatesToLauncher(t *testing.T) {
+	f := &fakeLauncher{}
+	f.install(t)
+	launch := launchCobrowseProc
+	armed := false
+	launchCobrowseProc = func(profileDir, startURL string, lo LaunchOptions) (*cobrowseProc, error) {
+		armed = lo.DownloadDeny
+		return launch(profileDir, startURL, lo)
+	}
+	t.Cleanup(func() { launchCobrowseProc = launch })
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	st, err := m.StartSessionWithDownloadDeny("", nil, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Stop(st.ID) })
+	if !armed {
+		t.Fatal("download deny policy was not passed to launcher")
+	}
+	m.mu.Lock()
+	denied := m.sessions[st.ID].downloadDeny
+	m.mu.Unlock()
+	if !denied {
+		t.Fatal("session lost download deny policy")
+	}
+}
+
 func TestPrivateSessionDownloadsDir(t *testing.T) {
 	path := filepath.Join(trustedBaseDir(t), "session", "downloads")
 	if err := os.MkdirAll(path, 0o700); err != nil {

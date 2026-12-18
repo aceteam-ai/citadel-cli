@@ -88,6 +88,19 @@ func TestCobrowseSession_ListDownloadsRequiresLiveSession(t *testing.T) {
 	}
 }
 
+func TestCobrowseSession_DownloadActionsRequireIDs(t *testing.T) {
+	for _, action := range []string{CobrowseSessionActionReadDownload, CobrowseSessionActionDeleteDownload} {
+		for _, payload := range []map[string]string{{"action": action}, {"action": action, "session_id": "missing"}} {
+			if _, err := runSession(t, payload); err == nil || !strings.Contains(err.Error(), "download_id") {
+				t.Fatalf("%s accepted missing id: %v", action, err)
+			}
+		}
+	}
+	if _, err := runSession(t, map[string]string{"action": CobrowseSessionActionStart, "download": "unknown"}); err == nil || !strings.Contains(err.Error(), "download policy") {
+		t.Fatalf("unsupported download policy: %v", err)
+	}
+}
+
 // A start that names a persistent profile MUST fail closed when no pin is supplied:
 // it must never silently fall back to a throwaway (logged-out) session. This is the
 // "absent PIN fails closed" acceptance criterion at the job entry point. The guard

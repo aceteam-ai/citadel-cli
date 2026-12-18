@@ -742,6 +742,7 @@ func TestVerifyContainerRecordStructure(t *testing.T) {
 	for name, mod := range map[string]func(*sessionRecord){
 		"profile mismatch": func(r *sessionRecord) { r.Profile = "/elsewhere" },
 		"persistent":       func(r *sessionRecord) { r.Persistent = true },
+		"download deny":    func(r *sessionRecord) { r.DownloadDeny = true },
 		"version":          func(r *sessionRecord) { r.Version = 1 },
 	} {
 		r := good
