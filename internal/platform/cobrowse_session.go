@@ -1518,8 +1518,13 @@ func watchSessionDownloads(conn *websocket.Conn, dir string, done, failed chan<-
 			progress.update(guid, names[guid], "in_progress", 0, 0)
 		case "Browser.downloadProgress":
 			state := event.Params.State
-			if state == "inProgress" {
+			switch state {
+			case "inProgress":
 				state = "in_progress"
+			case "completed", "canceled":
+			default:
+				close(failed)
+				return
 			}
 			progress.update(guid, names[guid], state, int64(event.Params.ReceivedBytes), int64(event.Params.TotalBytes))
 			if event.Params.State == "completed" && names[guid] != "" {

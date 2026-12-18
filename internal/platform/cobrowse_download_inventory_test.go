@@ -172,4 +172,12 @@ func TestDownloadWatcherProgressReachesInventory(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
+	if err := server.WriteJSON(map[string]any{"method": "Browser.downloadProgress", "params": map[string]any{"guid": canceledGUID, "state": "unexpected"}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-failed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unknown download state did not fail closed")
+	}
 }
