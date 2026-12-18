@@ -155,6 +155,39 @@ func TestDownloadDenyPropagatesToLauncher(t *testing.T) {
 	}
 }
 
+func TestDownloadDenyStartsBlankBeforeFirstNavigation(t *testing.T) {
+	e := newEgressEnv(t)
+	var seen map[string]bool
+	e.workDir = func(profileDir string) {
+		seen = map[string]bool{}
+		for _, name := range []string{"Default/Sessions", "Default/Current Tabs", "Default/Last Session", "Profile 1/Sessions", "Default/Cookies"} {
+			if _, err := os.Stat(filepath.Join(profileDir, name)); err == nil {
+				seen[name] = true
+			}
+		}
+	}
+	m := adoptMgr(trustedBaseDir(t))
+	defer m.StopAll()
+	const startURL = "https://example.test/download"
+	if _, err := m.StartSessionWithDownloadDeny(startURL, restoreProfile{}, nil, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !e.last().DownloadDeny {
+		t.Fatal("launch did not receive the deny policy")
+	}
+	if got := e.eventList(); strings.Join(got, "|") != "launch about:blank|navigate "+startURL {
+		t.Fatalf("start URL loaded before the deny policy: %v", got)
+	}
+	if !seen["Default/Cookies"] {
+		t.Fatal("profile cookies were removed")
+	}
+	for _, name := range []string{"Default/Sessions", "Default/Current Tabs", "Default/Last Session", "Profile 1/Sessions"} {
+		if seen[name] {
+			t.Fatalf("saved tab %s could load before the deny policy", name)
+		}
+	}
+}
+
 func TestPrivateSessionDownloadsDir(t *testing.T) {
 	path := filepath.Join(trustedBaseDir(t), "session", "downloads")
 	if err := os.MkdirAll(path, 0o700); err != nil {

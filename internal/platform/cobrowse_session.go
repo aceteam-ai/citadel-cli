@@ -787,15 +787,19 @@ func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, pr
 	}
 	m.mu.Unlock()
 
-	if s.egressGuarded() && startURL != "" && !strings.EqualFold(startURL, "about:blank") {
-		// The browser launched on about:blank and passed its route check; only
-		// now is the start URL requested (once).
+	guarded := s.egressGuarded()
+	if (guarded || s.downloadDeny) && startURL != "" && !strings.EqualFold(startURL, "about:blank") {
+		// The browser launched on about:blank. The route check and download
+		// policy are complete before requesting the start URL exactly once.
 		nctx, ncancel := context.WithTimeout(context.Background(), egressFirstNavigateWait)
 		err := egressFirstNavigate(nctx, s, startURL)
 		ncancel()
 		if err != nil {
 			_ = m.Stop(id)
-			return CobrowseSessionStatus{}, fmt.Errorf("public-only session could not open its start page: %w", err)
+			if guarded {
+				return CobrowseSessionStatus{}, fmt.Errorf("public-only session could not open its start page: %w", err)
+			}
+			return CobrowseSessionStatus{}, fmt.Errorf("download-deny session could not open its start page: %w", err)
 		}
 	}
 
@@ -921,17 +925,17 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 		}
 		guard = g
 	}
-	// A guarded browser opens on about:blank: nothing may load before the route
-	// check below proves its traffic goes through the guard. startSession
-	// navigates to the start URL afterwards, exactly once.
+	// Guarded and download-deny browsers open on about:blank. The launcher
+	// arms their policies before the start URL is requested exactly once.
 	launchURL := startURL
-	if guard != nil {
+	if guard != nil || s.downloadDeny {
 		launchURL = "about:blank"
 		if enc != nil {
-			// A restored profile could reopen its last tabs at startup,
-			// before the route check; drop the saved session state.
+			// A restored profile could reopen its last tabs before policy setup.
 			if err := clearSessionRestore(workDir); err != nil {
-				guard.Close()
+				if guard != nil {
+					guard.Close()
+				}
 				return nil, err
 			}
 		}
