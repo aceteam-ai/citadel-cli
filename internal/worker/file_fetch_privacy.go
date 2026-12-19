@@ -23,6 +23,12 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 	if kind == JobTypeSessionTranscriptRead {
 		return s.client.AckSessionTranscriptReadJob(ctx, queue, messageID)
 	}
+	// An inference entry carries the caller's conversation. Delete it at its
+	// terminal ACK, including a copy an unserved requeue added under a new id
+	// (aceteam-ai/aceteam#16052).
+	if kind == JobTypeLLMInference {
+		return s.client.AckFileFetchJob(ctx, queue, messageID)
+	}
 	// The request entry holds the search query and the node passcode.
 	if kind == JobTypeSessionSearch {
 		return s.client.AckSessionSearchJob(ctx, queue, messageID)
