@@ -391,12 +391,14 @@ func applyProbe(eff *ActionEffects, before, after pageProbe) {
 
 // actionRun is the handle an action body uses.
 type actionRun struct {
-	s      *cobrowseSession
-	p      pin
-	ctx    context.Context
-	conn   *cdpConn
-	eff    *ActionEffects
-	before pageProbe
+	s            *cobrowseSession
+	p            pin
+	ctx          context.Context
+	conn         *cdpConn
+	eff          *ActionEffects
+	before       pageProbe
+	frameID      string
+	frameContext int
 	// pressed is true between a mousePressed being sent and its mouseReleased
 	// being acknowledged; px, py are where.
 	pressed bool
