@@ -95,13 +95,14 @@ var sessionIDPattern = regexp.MustCompile(`^cb-[0-9a-f]+$`)
 // sessionRecord is what a later process needs to re-adopt a session. It holds
 // no credentials: the profile is referenced by path only.
 type sessionRecord struct {
-	Version    int    `json:"version"`
-	ID         string `json:"id"`
-	Profile    string `json:"profile"`
-	Persistent bool   `json:"persistent,omitempty"`
-	Browser    string `json:"browser,omitempty"`
-	Display    string `json:"display,omitempty"`
-	DebugPort  int    `json:"debug_port"`
+	Version      int    `json:"version"`
+	ID           string `json:"id"`
+	Profile      string `json:"profile"`
+	Persistent   bool   `json:"persistent,omitempty"`
+	DownloadDeny bool   `json:"download_deny,omitempty"`
+	Browser      string `json:"browser,omitempty"`
+	Display      string `json:"display,omitempty"`
+	DebugPort    int    `json:"debug_port"`
 	// BrowserID is the per-launch random id in the browser's CDP websocket URL
 	// (/devtools/browser/<id>). Adoption requires the recorded port to report it.
 	BrowserID    string `json:"browser_id,omitempty"`
@@ -384,6 +385,7 @@ func (s *cobrowseSession) persistRecord() {
 		ID:                 s.id,
 		Profile:            s.profile,
 		Persistent:         s.persistent,
+		DownloadDeny:       s.downloadDeny,
 		Browser:            proc.browser,
 		Display:            proc.display,
 		DebugPort:          proc.debugPort,
@@ -446,6 +448,9 @@ func verifyAdoptable(baseDir, dir string, rec sessionRecord) error {
 	}
 	if rec.Persistent {
 		return fmt.Errorf("persistent profile sessions are sealed, not adopted")
+	}
+	if rec.DownloadDeny {
+		return errors.New("download deny session cannot be adopted without its policy watcher")
 	}
 	if rec.Egress != "" {
 		// The browser still points at the old process's loopback guard port.
