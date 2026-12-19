@@ -228,6 +228,32 @@ func TestCobrowseSession_ClickRequiresSessionID(t *testing.T) {
 	}
 }
 
+func TestCobrowseSession_FrameActionsRejectInvalidFrameBeforeSessionLookup(t *testing.T) {
+	for _, payload := range []map[string]string{
+		{"action": CobrowseSessionActionClick, "session_id": "missing", "frame": " ", "selector": "#go"},
+		{"action": CobrowseSessionActionType, "session_id": "missing", "frame": " ", "selector": "#answer", "text": "x"},
+		{"action": CobrowseSessionActionSelect, "session_id": "missing", "frame": " ", "selector": "#choice", "value": "b"},
+	} {
+		_, err := runSession(t, payload)
+		if err == nil || !strings.Contains(err.Error(), "invalid iframe") {
+			t.Fatalf("action %q did not validate its frame: %v", payload["action"], err)
+		}
+	}
+}
+
+func TestCobrowseSession_FrameClickRejectsCoordinatesAndTargetToken(t *testing.T) {
+	for _, extra := range []map[string]string{{"x": "1", "y": "2"}, {"expected_target_token": ""}} {
+		payload := map[string]string{"action": CobrowseSessionActionClick, "session_id": "missing", "frame": "0", "selector": "#go"}
+		for k, v := range extra {
+			payload[k] = v
+		}
+		_, err := runSession(t, payload)
+		if err == nil || !strings.Contains(err.Error(), "frame click requires") {
+			t.Fatalf("frame click accepted conflicting target: %v", err)
+		}
+	}
+}
+
 func TestCobrowseSession_InspectTargetRequiresAResolvedAddress(t *testing.T) {
 	for _, payload := range []map[string]string{
 		{"action": CobrowseSessionActionInspectTarget, "selector": "#go"},
