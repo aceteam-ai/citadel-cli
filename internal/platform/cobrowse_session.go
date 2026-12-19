@@ -875,7 +875,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 					log.Printf("[cobrowse] public-only sessions run on the host browser behind the egress guard, not in the browser-runtime container")
 				})
 			}
-		} else if ch.useContainer(m.useResolver) {
+		} else if !s.downloadDeny && ch.useContainer(m.useResolver) {
 			useContainer = true
 			workDir = filepath.Join(s.profile, containerProfileSubdir)
 			if err := os.MkdirAll(workDir, 0o700); err != nil {
@@ -914,7 +914,9 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	lo := m.launchOpts
 	tpolicy, tevent := m.targetPolicy, m.targetEvent
 	m.mu.Unlock()
-	lo.Detach = m.useResolver && detachedWorker.Load()
+	// A download-deny policy lives on this worker's CDP connection. Keep the
+	// browser in the worker's control group so every exit path stops it.
+	lo.Detach = m.useResolver && detachedWorker.Load() && !s.downloadDeny
 	lo.UseContainer = useContainer
 	lo.DownloadDeny = s.downloadDeny
 	var guard *browserurl.EgressGuard

@@ -155,6 +155,37 @@ func TestDownloadDenyPropagatesToLauncher(t *testing.T) {
 	}
 }
 
+func TestDownloadDenyLaunchStaysWithManagedWorker(t *testing.T) {
+	e := newEgressEnv(t)
+	prevRunner, prevDetached := activeBrowserRunner, detachedWorker.Load()
+	consulted := 0
+	activeBrowserRunner = choosingRunner{consulted: &consulted}
+	detachedWorker.Store(true)
+	t.Cleanup(func() { activeBrowserRunner = prevRunner; detachedWorker.Store(prevDetached) })
+
+	m := adoptMgr(trustedBaseDir(t))
+	defer m.StopAll()
+	st, err := m.StartSessionWithDownloadDeny("", nil, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lo := e.last(); !lo.DownloadDeny || lo.Detach || lo.UseContainer {
+		t.Fatalf("deny browser can outlive its policy watcher: %+v", lo)
+	}
+	if consulted != 0 {
+		t.Fatalf("deny browser consulted the container chooser %d times", consulted)
+	}
+	m.mu.Lock()
+	s := m.sessions[st.ID]
+	m.mu.Unlock()
+	s.mu.Lock()
+	workDir, profile := s.workDir, s.profile
+	s.mu.Unlock()
+	if workDir != profile {
+		t.Fatalf("deny browser work dir = %q, want host profile %q", workDir, profile)
+	}
+}
+
 func TestDownloadDenyStopsOnManagedShutdown(t *testing.T) {
 	newScopeEnv(t)
 	m := adoptMgr(trustedBaseDir(t))
