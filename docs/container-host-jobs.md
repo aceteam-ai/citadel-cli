@@ -99,7 +99,11 @@ verifies the expected filesystem and exact loop backing image before file access
 or container start. An unmounted host directory is refused. Host boot/mount
 restoration belongs to the operator host setup; this change installs no service.
 Container creation disables Docker's host log driver so container output cannot
-fill the host outside the quota and writable-layer limits.
+fill the host outside the quota and writable-layer limits. The requested image
+must already be available locally, declare no volumes, and pass inspection;
+creation uses the inspected immutable image ID. Only the named workspace mount
+may appear on the created container. Removal deletes anonymous Docker volumes
+while keeping the named workspace volume for its separate lifecycle.
 After formatting and mounting a new volume, provisioning sets only its mounted
 root to UID/GID `10001:10001`, the pinned S5 workspace image's `ace` identity,
 before Docker volume registration. Mount or ownership failure refuses registration.

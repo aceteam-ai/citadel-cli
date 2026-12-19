@@ -203,15 +203,12 @@ func (n *Native) Container(ctx context.Context, ref string) (ContainerState, err
 			return ContainerState{}, ErrUnavailable
 		}
 	}
-	volume := ""
-	for _, m := range row.Mounts {
-		if m.Destination == "/workspace" && m.Type == "volume" {
-			if volume != "" {
-				return ContainerState{}, ErrUnavailable
-			}
-			volume = m.Name
-		}
+	// An image-declared VOLUME would create an unmetered anonymous mount.
+	// Exactly the owned workspace mount may be present, on every inspection.
+	if len(row.Mounts) != 1 || row.Mounts[0].Destination != "/workspace" || row.Mounts[0].Type != "volume" {
+		return ContainerState{}, ErrUnavailable
 	}
+	volume := row.Mounts[0].Name
 	if !volumePattern.MatchString(volume) || row.Config.Labels["aceteam.volume_ref"] != volume {
 		return ContainerState{}, ErrOwnership
 	}
@@ -310,6 +307,51 @@ func (n *Native) CreateVolume(ctx context.Context, r Request) error {
 	}
 	return nil
 }
+
+const imageInspectFormat = `{"id":{{json .Id}},"volumes":{{json .Config.Volumes}}}`
+
+// Resolve the local image to an immutable ID, and refuse image-declared volumes
+// before create. Docker would otherwise allocate them outside the owned quota.
+func (n *Native) boundedImageID(ctx context.Context, image string) (string, error) {
+	b, err := n.do(ctx, "docker", "image", "inspect", "--format", imageInspectFormat, image)
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	var inspected struct {
+		ID      string                     `json:"id"`
+		Volumes map[string]json.RawMessage `json:"volumes"`
+	}
+	if json.Unmarshal(b, &inspected) != nil || !strings.HasPrefix(inspected.ID, "sha256:") || !hashPattern.MatchString(strings.TrimPrefix(inspected.ID, "sha256:")) || len(inspected.Volumes) != 0 {
+		return "", ErrUnavailable
+	}
+	return inspected.ID, nil
+}
+
+func (n *Native) boundedCreateArguments(ctx context.Context, r Request, policy HostPolicy, layerLimit bool) ([]string, error) {
+	imageID, err := n.boundedImageID(ctx, r.Image)
+	if err != nil {
+		return nil, err
+	}
+	pinned := r
+	pinned.Image = imageID
+	return createArguments(pinned, policy, layerLimit)
+}
+
+func (n *Native) removeFailedCreate(ctx context.Context, ref string) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, _ = n.do(cleanup, "docker", "rm", "-v", ref)
+}
+
+func (n *Native) verifyCreatedContainer(ctx context.Context, r Request, createdID string) error {
+	state, err := n.Container(ctx, r.ContainerRef)
+	if err != nil || state.ID != createdID || state.OrgID != r.OrgID || state.VolumeRef != r.VolumeRef {
+		n.removeFailedCreate(ctx, createdID)
+		return ErrOwnership
+	}
+	return nil
+}
+
 func (n *Native) CreateContainer(ctx context.Context, r Request) error {
 	if r.Network != "" && r.Network != "none" {
 		return ErrInvalid
@@ -362,18 +404,21 @@ func (n *Native) CreateContainer(ctx context.Context, r Request) error {
 		return ErrUnavailable
 	}
 
-	args, err := createArguments(r, policy, layerLimit)
+	args, err := n.boundedCreateArguments(ctx, r, policy, layerLimit)
 	if err != nil {
 		return err
 	}
-	if _, err = n.do(ctx, "docker", args...); err != nil {
+	created, err := n.do(ctx, "docker", args...)
+	if err != nil {
 		return err
 	}
-	state, err := n.Container(ctx, r.ContainerRef)
-	if err != nil || state.OrgID != r.OrgID || state.VolumeRef != r.VolumeRef {
-		return ErrOwnership
+	createdID := strings.TrimSpace(string(created))
+	if !hashPattern.MatchString(createdID) {
+		// Docker reported success, so the new container owns this unique name.
+		n.removeFailedCreate(ctx, r.ContainerRef)
+		return ErrUnavailable
 	}
-	return nil
+	return n.verifyCreatedContainer(ctx, r, createdID)
 }
 func (n *Native) Start(ctx context.Context, ref string) error {
 	state, err := n.Container(ctx, ref)
@@ -603,7 +648,7 @@ func (n *Native) DestroyContainer(ctx context.Context, ref string) error {
 			return ErrOwnership
 		}
 	}
-	if _, err = n.do(ctx, "docker", "rm", ref); err != nil {
+	if _, err = n.do(ctx, "docker", "rm", "-v", ref); err != nil {
 		return err
 	}
 	if present {

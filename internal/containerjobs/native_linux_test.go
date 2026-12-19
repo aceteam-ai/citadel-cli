@@ -46,6 +46,91 @@ func nativeState(running bool) []byte {
 	b, _ := json.Marshal(rows)
 	return b
 }
+func TestContainerNativeImageVolumesRefusedBeforeCreate(t *testing.T) {
+	image := baseRequest().Image
+	id := "sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, reply string
+		allow       bool
+	}{
+		{"no volumes", `{"id":"` + id + `","volumes":null}`, true},
+		{"empty volumes", `{"id":"` + id + `","volumes":{}}`, true},
+		{"declared volume", `{"id":"` + id + `","volumes":{"/var/data":{}}}`, false},
+		{"malformed", `{"id":"` + id + `"`, false},
+		{"invalid id", `{"id":"latest","volumes":null}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := NewNative(t.TempDir(), nil)
+			n.command = func(_ context.Context, bin string, args ...string) (commandResult, error) {
+				if bin != "docker" || !reflect.DeepEqual(args, []string{"image", "inspect", "--format", imageInspectFormat, image}) {
+					t.Fatalf("unexpected command: %s %v", bin, args)
+				}
+				return commandResult{bytes: []byte(tc.reply)}, nil
+			}
+			got, err := n.boundedImageID(context.Background(), image)
+			if tc.allow && (err != nil || got != id) {
+				t.Fatalf("safe image refused: %q, %v", got, err)
+			}
+			if !tc.allow && (!errors.Is(err, ErrUnavailable) || got != "") {
+				t.Fatalf("unbounded image accepted: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestContainerNativeCreateArgumentsPinVerifiedImage(t *testing.T) {
+	r := baseRequest()
+	id := "sha256:" + strings.Repeat("a", 64)
+	n := NewNative(t.TempDir(), nil)
+	n.command = func(_ context.Context, bin string, args ...string) (commandResult, error) {
+		if bin != "docker" || !reflect.DeepEqual(args, []string{"image", "inspect", "--format", imageInspectFormat, r.Image}) {
+			t.Fatalf("unexpected command: %s %v", bin, args)
+		}
+		return commandResult{bytes: []byte(`{"id":"` + id + `","volumes":null}`)}, nil
+	}
+	args, err := n.boundedCreateArguments(context.Background(), r, HostPolicy{}, true)
+	if err != nil || len(args) == 0 || args[len(args)-1] != id {
+		t.Fatalf("create did not use verified immutable image: %v, %v", args, err)
+	}
+}
+
+func TestContainerNativeExtraMountRefusesAndCleansCreatedContainer(t *testing.T) {
+	r := baseRequest()
+	id := strings.Repeat("c", 64)
+	var rows []map[string]any
+	if err := json.Unmarshal(nativeState(false), &rows); err != nil {
+		t.Fatal(err)
+	}
+	rows[0]["Mounts"] = append(rows[0]["Mounts"].([]any), map[string]string{"Name": "anonymous", "Type": "volume", "Destination": "/var/data"})
+	state, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := NewNative(t.TempDir(), nil)
+	removed := false
+	n.command = func(_ context.Context, bin string, args ...string) (commandResult, error) {
+		if bin != "docker" {
+			t.Fatalf("unexpected program: %s", bin)
+		}
+		switch {
+		case reflect.DeepEqual(args, []string{"container", "inspect", r.ContainerRef}):
+			return commandResult{bytes: state}, nil
+		case reflect.DeepEqual(args, []string{"rm", "-v", id}):
+			removed = true
+			return commandResult{}, nil
+		default:
+			t.Fatalf("unexpected command: %v", args)
+			return commandResult{}, ErrUnavailable
+		}
+	}
+	if _, err := n.Container(context.Background(), r.ContainerRef); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("extra mount accepted: %v", err)
+	}
+	if err := n.verifyCreatedContainer(context.Background(), r, id); !errors.Is(err, ErrOwnership) || !removed {
+		t.Fatalf("failed create left anonymous volume: err=%v removed=%v", err, removed)
+	}
+}
+
 func TestContainerNativeExecTimeoutStopsAndVerifiesWithoutDeletingDisk(t *testing.T) {
 	for _, needsKill := range []bool{false, true} {
 		t.Run(map[bool]string{true: "kill", false: "term"}[needsKill], func(t *testing.T) {
@@ -288,7 +373,7 @@ func TestContainerNativeDestroyCleansOnlyOwnedPerContainerNetwork(t *testing.T) 
 				if !errors.Is(err, ErrOwnership) || len(removed) != 0 {
 					t.Fatal("foreign network touched", err)
 				}
-			} else if err != nil || len(removed) != 2 || removed[0] != "rm "+testContainer || removed[1] != "network rm aceteam-net-1234abcd" {
+			} else if err != nil || len(removed) != 2 || removed[0] != "rm -v "+testContainer || removed[1] != "network rm aceteam-net-1234abcd" {
 				t.Fatal("owned network leaked", removed, err)
 			}
 		})
