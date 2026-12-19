@@ -43,7 +43,7 @@ func TestRejectedAttachmentSendsReasonWithoutStartingWriter(t *testing.T) {
 	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	server.serveAttachment(ctx, cancel, f, frame("attach"))
+	server.serveAttachment(ctx, cancel, f, frame("attach"), 0)
 	<-answered
 	connection.input = bytes.NewReader(connection.output.Bytes())
 	got, err := f.read(context.Background(), operationWait)

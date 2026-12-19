@@ -79,6 +79,9 @@ func (c *nativeChild) Read(ctx context.Context, buffer []byte) (int, error) {
 		}
 		if err == unix.EAGAIN {
 			if pollTerminal(ctx, c.fd, unix.POLLIN) != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
 				return 0, errChildIO
 			}
 			continue
@@ -88,7 +91,7 @@ func (c *nativeChild) Read(ctx context.Context, buffer []byte) (int, error) {
 		}
 		return 0, errChildIO
 	}
-	return 0, errChildIO
+	return 0, ctx.Err()
 }
 
 func (c *nativeChild) Write(ctx context.Context, data []byte) (int, error) {

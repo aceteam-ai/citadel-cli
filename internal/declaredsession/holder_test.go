@@ -161,6 +161,10 @@ func holderFixture() (*holder, *fakeRecords) {
 	d.Harness = "other"
 	state := State{Version: 1, Name: "test", Incarnation: strings.Repeat("b", 32), Holder: ProcessIdentity{PID: 55, StartTicks: 3, UID: 1000, BootID: "boot"}, DeclarationRevision: d.Revision, Phase: "running", ChildGeneration: 1}
 	h := newHolder(context.Background(), d, state)
+	h.epoch = 1 // An admitted controller always has a nonzero actor epoch.
+	h.newInput = func() (*inputLedger, error) {
+		return newInputLedger([32]byte{byte(h.state.ChildGeneration), 1})
+	}
 	records := &fakeRecords{}
 	h.session, h.logs, h.scope = records, &fakeHolderLogs{}, &fakeScope{}
 	h.store = fakeConfiguration{snapshot: Snapshot{Sessions: []Declaration{d}}}
@@ -234,7 +238,9 @@ func TestReadonlyCeilingIsEnforcedAtHolderNotClient(t *testing.T) {
 			// An active fake terminal is essential: a nil terminal would make
 			// this assertion pass even after removing the readonly ceiling.
 			h.terminal = &terminalIO{queue: make(chan inputOperation, viewerQueueSize), done: make(chan struct{}), generation: h.state.ChildGeneration}
-			viewer := testViewer("reader", true)
+			h.startScreen()
+			t.Cleanup(func() { h.retireObservation("fixture_retired") })
+			viewer := testViewer(strings.Repeat("a", 32), true)
 			h.viewers[viewer.id] = viewer
 			h.controller = viewer.id // corrupted bookkeeping is not authority
 			f := frame(op)
