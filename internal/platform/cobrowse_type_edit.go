@@ -89,6 +89,8 @@ func navOrDeleteKey(key string) bool {
 // TypeOptions selects the targeted forms of type. The zero value inserts at the
 // focused element's cursor, as type always has.
 type TypeOptions struct {
+	// Frame selects an iframe in the pinned page target. Empty uses the top document.
+	Frame string
 	// Selector, when set, is resolved in the pinned page to one editable field
 	// (input, textarea or a contenteditable host) that is focused before the
 	// insert.
@@ -104,6 +106,9 @@ func (o TypeOptions) validate(text string) error {
 	}
 	if len(o.Selector) > MaxCobrowseSelectorLen {
 		return ErrSelectorTooLong
+	}
+	if err := validateActionFrame(o.Frame); err != nil {
+		return err
 	}
 	return nil
 }
@@ -256,9 +261,13 @@ func (r *actionRun) resolveTarget(script string, focusing bool) (editBinding, er
 	if focusing {
 		r.eff.Dispatched = true
 	}
-	res, err := r.conn.Call("Runtime.evaluate", map[string]any{
+	params := map[string]any{
 		"expression": script, "returnByValue": false, "awaitPromise": false,
-	})
+	}
+	if r.frameContext != 0 {
+		params["contextId"] = r.frameContext
+	}
+	res, err := r.conn.Call("Runtime.evaluate", params)
 	if err != nil {
 		return editBinding{}, err
 	}
@@ -297,6 +306,9 @@ func (r *actionRun) loaderID() (string, error) {
 	res, err := r.conn.Call("Page.getFrameTree", nil)
 	if err != nil {
 		return "", err
+	}
+	if r.frameID != "" {
+		return extractFrameLoader(res, r.frameID), nil
 	}
 	tree, _ := res["frameTree"].(map[string]any)
 	frame, _ := tree["frame"].(map[string]any)
@@ -392,6 +404,13 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 		return CobrowseSessionStatus{}, err
 	}
 	st, err := s.runAction(b, p, "type", func(r *actionRun) error {
+		if o.Frame != "" {
+			frame, err := prepareActionFrame(r.conn, o.Frame)
+			if err != nil {
+				return err
+			}
+			r.frameID, r.frameContext = frame.id, frame.contextID
+		}
 		if err := r.fence(); err != nil {
 			return err
 		}
@@ -404,7 +423,7 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 			return r.midActionFence()
 		}
 		var bind *editBinding
-		if o.Selector != "" || o.Clear {
+		if o.Selector != "" || o.Clear || o.Frame != "" {
 			if err := between(); err != nil {
 				return err
 			}

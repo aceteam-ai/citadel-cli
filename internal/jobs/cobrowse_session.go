@@ -371,7 +371,13 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, fmt.Errorf("click requires a 'selector' field or both 'x' and 'y' fields")
 		}
 		var st platform.CobrowseSessionStatus
-		if expected, guarded := job.Payload["expected_target_token"]; guarded {
+		if frame := job.Payload["frame"]; frame != "" {
+			_, guarded := job.Payload["expected_target_token"]
+			if hasCoords || guarded {
+				return nil, fmt.Errorf("frame click requires a selector without coordinates or a target token")
+			}
+			st, err = mgr.ClickFrame(id, frame, selector)
+		} else if expected, guarded := job.Payload["expected_target_token"]; guarded {
 			st, err = mgr.ClickGuarded(id, selector, x, y, expected)
 		} else {
 			st, err = mgr.Click(id, selector, x, y)
@@ -412,6 +418,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if err != nil {
 			return nil, err
 		}
+		opts.Frame = job.Payload["frame"]
 		st, err := mgr.TypeWith(id, text, opts)
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
@@ -424,7 +431,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if id == "" || selector == "" || (value == "" && label == "") || (value != "" && label != "") {
 			return nil, fmt.Errorf("select requires session_id, selector, and exactly one of value or label")
 		}
-		selected, err := mgr.Select(id, selector, value, label)
+		selected, err := mgr.SelectFrame(id, job.Payload["frame"], selector, value, label)
 		if err != nil {
 			return nil, err
 		}
