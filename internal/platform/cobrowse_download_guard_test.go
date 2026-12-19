@@ -155,6 +155,49 @@ func TestDownloadDenyPropagatesToLauncher(t *testing.T) {
 	}
 }
 
+func TestDownloadDenyStopsOnManagedShutdown(t *testing.T) {
+	newScopeEnv(t)
+	m := adoptMgr(trustedBaseDir(t))
+	st, err := m.StartSessionWithDownloadDeny("", nil, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	s := m.sessions[st.ID]
+	m.mu.Unlock()
+	stopped := false
+	s.mu.Lock()
+	s.proc.stop = func() error { stopped = true; return nil }
+	s.mu.Unlock()
+	if err := m.ShutdownSessions(); err != nil {
+		t.Fatal(err)
+	}
+	if !stopped {
+		t.Fatal("download-deny browser survived its policy watcher")
+	}
+}
+
+func TestDownloadDenyStopsBeforeSelfRestart(t *testing.T) {
+	newAdoptEnv(t)
+	(&fakeLauncher{}).install(t)
+	m := adoptMgr(trustedBaseDir(t))
+	st, err := m.StartSessionWithDownloadDeny("", nil, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	s := m.sessions[st.ID]
+	m.mu.Unlock()
+	stopped := false
+	s.mu.Lock()
+	s.proc.stop = func() error { stopped = true; return nil }
+	s.mu.Unlock()
+	m.prepareSelfRestart(EndedReasonNodeUpdate, "restart")
+	if !stopped {
+		t.Fatal("download-deny browser survived self-restart")
+	}
+}
+
 func TestDownloadDenyStartsBlankBeforeFirstNavigation(t *testing.T) {
 	e := newEgressEnv(t)
 	var seen map[string]bool

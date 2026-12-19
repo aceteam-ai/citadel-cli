@@ -143,6 +143,12 @@ func (m *CobrowseSessionManager) ListSessionDownloads(id string) ([]SessionDownl
 	if s == nil {
 		return nil, ErrNotStarted
 	}
+	s.mu.Lock()
+	handedOff := s.humanDrivingLocked()
+	s.mu.Unlock()
+	if handedOff {
+		return nil, ErrHandedOff
+	}
 	dir, err := sessionDownloadsDir(s)
 	if err != nil {
 		return nil, err
@@ -206,6 +212,11 @@ func (m *CobrowseSessionManager) ListSessionDownloads(id string) ([]SessionDownl
 	m.mu.Unlock()
 	if !still {
 		return nil, ErrNotStarted
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.humanDrivingLocked() {
+		return nil, ErrHandedOff
 	}
 	return out, nil
 }
@@ -288,6 +299,12 @@ func (m *CobrowseSessionManager) ReadSessionDownload(id, downloadID string) (Ses
 	}
 	s.actionMu.Lock()
 	defer s.actionMu.Unlock()
+	s.mu.Lock()
+	handedOff := s.humanDrivingLocked()
+	s.mu.Unlock()
+	if handedOff {
+		return SessionDownload{}, nil, ErrHandedOff
+	}
 	f, entry, err := m.openSessionDownload(id, downloadID)
 	if err != nil {
 		return SessionDownload{}, nil, err
@@ -306,6 +323,11 @@ func (m *CobrowseSessionManager) ReadSessionDownload(id, downloadID string) (Ses
 	if int64(len(data)) != entry.Size {
 		return SessionDownload{}, nil, ErrDownloadUnavailable
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.humanDrivingLocked() {
+		return SessionDownload{}, nil, ErrHandedOff
+	}
 	return entry, data, nil
 }
 
@@ -318,6 +340,12 @@ func (m *CobrowseSessionManager) DeleteSessionDownload(id, downloadID string) er
 	}
 	s.actionMu.Lock()
 	defer s.actionMu.Unlock()
+	s.mu.Lock()
+	handedOff := s.humanDrivingLocked()
+	s.mu.Unlock()
+	if handedOff {
+		return ErrHandedOff
+	}
 	f, _, err := m.openSessionDownload(id, downloadID)
 	if err != nil {
 		return err
@@ -325,6 +353,11 @@ func (m *CobrowseSessionManager) DeleteSessionDownload(id, downloadID string) er
 	path := f.Name()
 	if err := f.Close(); err != nil {
 		return ErrDownloadUnavailable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.humanDrivingLocked() {
+		return ErrHandedOff
 	}
 	if err := os.Remove(path); err != nil {
 		return ErrDownloadUnavailable

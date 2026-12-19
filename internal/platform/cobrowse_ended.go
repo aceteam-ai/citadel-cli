@@ -109,8 +109,8 @@ func PrepareSelfRestart(reason, detail string) {
 //   - Persistent (encrypted profile) sessions are sealed and stopped on EVERY OS
 //     while their key is still unlocked: the single-session lock is in memory,
 //     so a surviving one would let a second session open the same profile.
-//   - Public-only sessions are stopped on every OS: their egress guard runs in
-//     this process and cannot be re-armed for a browser that survives.
+//   - Public-only and download-deny sessions are stopped on every OS: their
+//     policy watchers run in this process and cannot protect a surviving browser.
 //   - Where adoption is unsupported every session is stopped cleanly.
 //   - Other sessions are left running with their record stamped with the reason
 //     they will end for if they do not survive.
@@ -125,9 +125,8 @@ func (m *CobrowseSessionManager) prepareSelfRestart(reason, detail string) {
 	m.mu.Unlock()
 	for _, s := range all {
 		s.mu.Lock()
-		// A public-only session's egress guard dies with this process, so it
-		// is stopped too (citadel-cli#1867 C4b).
-		stop := !adoptionSupported || s.persistent || s.encProfile != nil || s.egress != ""
+		// Policy watchers die with this process, so their sessions must stop.
+		stop := !adoptionSupported || s.persistent || s.encProfile != nil || s.egress != "" || s.downloadDeny
 		s.mu.Unlock()
 		if !stop {
 			_ = m.MarkSessionEnding(s, reason, detail)

@@ -41,6 +41,24 @@ func TestSessionDownloadReadDeleteFailClosed(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("inventory: %+v, %v", files, err)
 	}
+	if _, err := m.Handoff(a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ListSessionDownloads(a.ID); !errors.Is(err, ErrHandedOff) {
+		t.Fatalf("inventory during handoff: %v", err)
+	}
+	if _, data, err := m.ReadSessionDownload(a.ID, files[0].ID); !errors.Is(err, ErrHandedOff) || len(data) != 0 {
+		t.Fatalf("read during handoff: %q, %v", data, err)
+	}
+	if err := m.DeleteSessionDownload(a.ID, files[0].ID); !errors.Is(err, ErrHandedOff) {
+		t.Fatalf("delete during handoff: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "report.txt")); err != nil || !bytes.Equal(data, []byte("owned")) {
+		t.Fatalf("handoff changed the download: %q, %v", data, err)
+	}
+	if _, err := m.Resume(a.ID); err != nil {
+		t.Fatal(err)
+	}
 	entry, data, err := m.ReadSessionDownload(a.ID, files[0].ID)
 	if err != nil || entry.ID != files[0].ID || !bytes.Equal(data, []byte("owned")) {
 		t.Fatalf("read: %+v %q %v", entry, data, err)
