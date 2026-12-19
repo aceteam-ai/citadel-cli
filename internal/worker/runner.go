@@ -72,6 +72,11 @@ type Runner struct {
 	batchedLanes       *batchedLaneSet
 	inferenceQueueWait time.Duration
 	huddleCancelPoll   time.Duration
+	// batchedCancelPoll is the mid-generation cancel poll interval for jobs on a
+	// batched inference lane. Zero uses the huddle default. NewRunner sets 2s:
+	// each poll is a source round trip per in-flight job, and a batched node can
+	// have dozens in flight, so this trades cancel latency for source load.
+	batchedCancelPoll time.Duration
 	// coopCancelPoll is the mid-job cooperative-cancel poll interval for
 	// cooperativeCancelJobTypes (FILE_INDEX). Defaults to 1s; tests shorten it.
 	coopCancelPoll time.Duration
@@ -170,6 +175,7 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 		state:              config.State,
 		inferenceQueueWait: resolveInferenceQueueWait(),
 		batchedLanes:       newBatchedLaneSet(config.InferenceConcurrency),
+		batchedCancelPoll:  2 * time.Second,
 		workReceiptSigner:  config.WorkReceiptSigner,
 		workReceiptNodeID:  config.WorkReceiptNodeID,
 	}
@@ -1421,6 +1427,26 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 			r.source.Ack(ctx, job)
 			return false
 		}
+		if cancelled && holdsBatchedSlot(ctx) {
+			// A batched inference job stopped mid-generation by the platform's
+			// cancel flag (aceteam-ai/aceteam#16052 C1). Canceling the handler
+			// context closed the engine request, so its lane slot is already
+			// free for the next queued job. The work done up to the stop is
+			// billed: the cancelled event carries the usage counted so far
+			// (prompt only when the engine reported it), and none when the
+			// engine produced nothing.
+			var partial map[string]any
+			if u := partialUsage(result); u != nil {
+				partial = map[string]any{"usage": u}
+				result.Status = JobStatusCancelled
+			}
+			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
+			if e := writeCancelled(stream, "Inference cancelled", partial); e != nil {
+				r.log("warning", "Failed to publish inference cancellation for job %s: %v", job.ID, e)
+			}
+			r.source.Ack(ctx, job)
+			return false
+		}
 		if job.Type == JobTypeMeetingJoin {
 			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
 			if e := stream.WriteCancelled("Meeting cancelled"); e != nil {
@@ -1756,18 +1782,15 @@ func (r *Runner) deferHuddleTeardown(ctx context.Context, job *Job, err error) {
 // declares a cooperative (graceful) Stop: it leaves the call and still records
 // and transcribes what was captured (#1506).
 // SYNTHESIZE_SPEECH_STREAM uses the same hard cancellation with a shorter poll
-// interval so barge-in aborts the active sidecar request. Other job types retain
+// interval so barge-in aborts the active sidecar request. Batched inference
+// jobs also stop when the platform cancel flag is set. Other job types retain
 // the existing pre-execution-only cancellation check.
-//
-// Batched inference jobs deliberately stay on the pre-execution-only check:
-// stopping a started turn mid-generation would leave it unbilled, which is a
-// billing policy change outside this lane. A job canceled while queued never
-// reaches execution, and its lane slot and FIFO order are unaffected.
 func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context.Context, func() bool) {
-	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream {
+	batched := holdsBatchedSlot(ctx)
+	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream && !batched {
 		return ctx, func() bool { return false }
 	}
-	execCtx, cancelExec := context.WithCancel(ctx)
+	execCtx, cancelExec := context.WithCancelCause(ctx)
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -1778,6 +1801,9 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 	}
 	if job.Type == JobTypeSynthesizeSpeechStream {
 		interval = 50 * time.Millisecond
+	}
+	if batched && r.batchedCancelPoll > 0 {
+		interval = r.batchedCancelPoll
 	}
 	go func() {
 		defer close(done)
@@ -1792,7 +1818,7 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 			case <-ticker.C:
 				if r.source.IsJobCancelled(watchCtx, job.ID) {
 					cancelled.Store(true)
-					cancelExec()
+					cancelExec(errJobCancelRequested)
 					return
 				}
 			}
@@ -1802,10 +1828,15 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 		cancelWatch()
 		close(stop)
 		<-done
-		cancelExec()
+		cancelExec(nil)
 		return cancelled.Load()
 	}
 }
+
+// errJobCancelRequested is the cancel cause watchHuddleCancellation sets when
+// the platform's cancel flag stops a job, as distinct from a deadline or a
+// worker shutdown.
+var errJobCancelRequested = errors.New("job cancel requested")
 
 // watchCooperativeCancellation turns the platform's durable cancellation marker
 // into a GRACEFUL stop signal for job types declaring CooperativeCancel (FILE_INDEX, MEETING_JOIN). Unlike

@@ -584,7 +584,9 @@ func (c *Client) AckJobOnQueue(ctx context.Context, queue, messageID string) err
 // entry with its own), and leaving it would strand a second copy of the payload
 // for every hop. The stream has one consumer group, so the delete cannot take an
 // entry away from another group. It only acts on an entry still owned by this consumer, so a second
-// Nack cannot create a duplicate. Durable deliveries use the HTTP control
+// Nack cannot create a duplicate. An llm_inference copy still carries the
+// conversation, because the next node needs it to run the job; that copy is
+// deleted at its own terminal ACK (AckFileFetchJob), like the original would be. Durable deliveries use the HTTP control
 // path instead and must never call this method.
 func (c *Client) RequeueUnservedOnQueue(ctx context.Context, queue, messageID string) error {
 	if queue == "" {
