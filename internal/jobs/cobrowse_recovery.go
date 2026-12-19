@@ -31,6 +31,10 @@ func (h *CobrowseSessionHandler) recoverJob(action string, job *nexus.Job, mgr *
 	p := job.Payload
 	id := p["start_job_id"]
 	if action == "start" {
+		// Recovery starts cannot arm download deny. Refuse before journaling or launch.
+		if policy := p["download"]; policy != "" && policy != "allow" {
+			return nil, fmt.Errorf("download policy is unavailable for recovery-scoped starts")
+		}
 		// Recovery starts do not arm the effect guard. Refuse either field before
 		// the recovery engine can journal or launch an unguarded browser.
 		if _, ok := p["effect_guard"]; ok {
