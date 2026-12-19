@@ -635,16 +635,26 @@ func (m *CobrowseSessionManager) ScreenshotStatus(id string) (string, CobrowseSe
 // in, but this also refuses a call that supplies neither, so a direct caller
 // gets the same clear error rather than a confusing CDP failure.
 func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (CobrowseSessionStatus, error) {
-	return m.click(id, selector, x, y, "", false)
+	return m.click(id, "", selector, x, y, "", false)
+}
+
+func (m *CobrowseSessionManager) ClickFrame(id, frame, selector string) (CobrowseSessionStatus, error) {
+	return m.click(id, frame, selector, nil, nil, "", false)
 }
 
 // ClickGuarded refuses unless the live target still matches a prior probe.
 // The legacy Click path remains available for actions approved individually.
 func (m *CobrowseSessionManager) ClickGuarded(id, selector string, x, y *float64, expected string) (CobrowseSessionStatus, error) {
-	return m.click(id, selector, x, y, expected, true)
+	return m.click(id, "", selector, x, y, expected, true)
 }
 
-func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expected string, guarded bool) (CobrowseSessionStatus, error) {
+func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64, expected string, guarded bool) (CobrowseSessionStatus, error) {
+	if err := validateActionFrame(frame); err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	if frame != "" && (selector == "" || x != nil || y != nil || guarded) {
+		return CobrowseSessionStatus{}, ErrTargetChanged
+	}
 	if guarded {
 		if len(expected) != 64 {
 			return CobrowseSessionStatus{}, ErrTargetChanged
@@ -668,10 +678,18 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 	}
 	st, err := s.runAction(b, p, "click", func(r *actionRun) error {
 		var cx, cy float64
+		var selectedFrame actionFrame
 		if selector != "" {
 			if !guarded {
 				var err error
-				cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
+				if frame != "" {
+					selectedFrame, err = prepareActionFrame(r.conn, frame)
+					if err == nil {
+						cx, cy, err = frameClickPoint(r.conn, selectedFrame, selector)
+					}
+				} else {
+					cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
+				}
 				if err != nil {
 					return err
 				}
@@ -711,6 +729,10 @@ func (m *CobrowseSessionManager) click(id, selector string, x, y *float64, expec
 				info, err := checkTarget()
 				return info.GuardX, info.GuardY, err
 			}
+		} else if frame != "" {
+			beforePress = func() (float64, float64, error) {
+				return frameClickPoint(r.conn, selectedFrame, selector)
+			}
 		}
 		r.s.noteEffectDispatch()
 		if err := r.clickSequenceWithCheck(cx, cy, beforePress); err != nil {
@@ -746,7 +768,19 @@ func (m *CobrowseSessionManager) Select(id, selector, value, label string) (Sele
 	if err != nil {
 		return SelectResult{}, err
 	}
-	expr := fmt.Sprintf(`(function(){
+	expr := selectExpression(selector, value, label)
+	if err := p.check(); err != nil {
+		return SelectResult{}, err
+	}
+	result, err := runtimeEvaluate(p, expr)
+	if err != nil {
+		return SelectResult{}, err
+	}
+	return decodeSelectResult(result)
+}
+
+func selectExpression(selector, value, label string) string {
+	return fmt.Sprintf(`(function(){
 		const el = document.querySelector(%s);
 		if (!(el instanceof HTMLSelectElement)) return {error: "selector does not match a select"};
 		const options = Array.from(el.options);
@@ -758,13 +792,9 @@ func (m *CobrowseSessionManager) Select(id, selector, value, label string) (Sele
 		el.dispatchEvent(new Event("change", {bubbles: true}));
 		return {value: el.value, label: el.selectedOptions[0]?.label || ""};
 	})()`, jsStringLiteral(selector), jsStringLiteral(value), jsStringLiteral(value), jsStringLiteral(label))
-	if err := p.check(); err != nil {
-		return SelectResult{}, err
-	}
-	result, err := runtimeEvaluate(p, expr)
-	if err != nil {
-		return SelectResult{}, err
-	}
+}
+
+func decodeSelectResult(result any) (SelectResult, error) {
 	obj, ok := result.(map[string]any)
 	if !ok {
 		return SelectResult{}, fmt.Errorf("select returned no result")
