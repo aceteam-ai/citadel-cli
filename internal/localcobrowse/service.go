@@ -468,13 +468,13 @@ type StartResult struct {
 // profile in the viewer.
 func (s *Service) Start(ctx context.Context, startURL, goal, profile string) (StartResult, error) {
 	ev := Event{Action: "start", Class: "L", Goal: goal, URL: startURL}
-	res, err := s.start(ctx, startURL, goal, profile)
+	res, err := s.start(ctx, startURL, goal, profile, &ev)
 	ev.SessionID = res.SessionID
 	s.finish(ev, err)
 	return res, err
 }
 
-func (s *Service) start(ctx context.Context, startURL, goal, profile string) (StartResult, error) {
+func (s *Service) start(ctx context.Context, startURL, goal, profile string, ev *Event) (StartResult, error) {
 	if err := s.ensureOwner(); err != nil {
 		return StartResult{}, err
 	}
@@ -540,6 +540,13 @@ func (s *Service) start(ctx context.Context, startURL, goal, profile string) (St
 		var err error
 		releaseNav, err = s.reservePageLoad()
 		if err != nil {
+			return StartResult{}, err
+		}
+	}
+	// Start navigates like every other write: the pending record goes down
+	// before the browser runs, so the outcome links back to it (#1585).
+	if startURL != "about:blank" {
+		if err := s.beforeAction(ev); err != nil {
 			return StartResult{}, err
 		}
 	}
