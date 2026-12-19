@@ -53,16 +53,20 @@ func TestContainerNativeImageVolumesRefusedBeforeCreate(t *testing.T) {
 		name, reply string
 		allow       bool
 	}{
-		{"no volumes", `{"id":"` + id + `","volumes":null}`, true},
-		{"empty volumes", `{"id":"` + id + `","volumes":{}}`, true},
-		{"declared volume", `{"id":"` + id + `","volumes":{"/var/data":{}}}`, false},
-		{"malformed", `{"id":"` + id + `"`, false},
-		{"invalid id", `{"id":"latest","volumes":null}`, false},
+		{"omitted volumes", `[{"Id":"` + id + `","Config":{}}]`, true},
+		{"null volumes", `[{"Id":"` + id + `","Config":{"Volumes":null}}]`, true},
+		{"empty volumes", `[{"Id":"` + id + `","Config":{"Volumes":{}}}]`, true},
+		{"declared volume", `[{"Id":"` + id + `","Config":{"Volumes":{"/var/data":{}}}}]`, false},
+		{"missing config", `[{"Id":"` + id + `"}]`, false},
+		{"null config", `[{"Id":"` + id + `","Config":null}]`, false},
+		{"malformed", `[{"Id":"` + id + `"`, false},
+		{"invalid id", `[{"Id":"latest","Config":{}}]`, false},
+		{"multiple images", `[{"Id":"` + id + `","Config":{}},{"Id":"` + id + `","Config":{}}]`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := NewNative(t.TempDir(), nil)
 			n.command = func(_ context.Context, bin string, args ...string) (commandResult, error) {
-				if bin != "docker" || !reflect.DeepEqual(args, []string{"image", "inspect", "--format", imageInspectFormat, image}) {
+				if bin != "docker" || !reflect.DeepEqual(args, []string{"image", "inspect", image}) {
 					t.Fatalf("unexpected command: %s %v", bin, args)
 				}
 				return commandResult{bytes: []byte(tc.reply)}, nil
@@ -83,10 +87,10 @@ func TestContainerNativeCreateArgumentsPinVerifiedImage(t *testing.T) {
 	id := "sha256:" + strings.Repeat("a", 64)
 	n := NewNative(t.TempDir(), nil)
 	n.command = func(_ context.Context, bin string, args ...string) (commandResult, error) {
-		if bin != "docker" || !reflect.DeepEqual(args, []string{"image", "inspect", "--format", imageInspectFormat, r.Image}) {
+		if bin != "docker" || !reflect.DeepEqual(args, []string{"image", "inspect", r.Image}) {
 			t.Fatalf("unexpected command: %s %v", bin, args)
 		}
-		return commandResult{bytes: []byte(`{"id":"` + id + `","volumes":null}`)}, nil
+		return commandResult{bytes: []byte(`[{"Id":"` + id + `","Config":{}}]`)}, nil
 	}
 	args, err := n.boundedCreateArguments(context.Background(), r, HostPolicy{}, true)
 	if err != nil || len(args) == 0 || args[len(args)-1] != id {

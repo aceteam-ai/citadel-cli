@@ -308,23 +308,30 @@ func (n *Native) CreateVolume(ctx context.Context, r Request) error {
 	return nil
 }
 
-const imageInspectFormat = `{"id":{{json .Id}},"volumes":{{json .Config.Volumes}}}`
-
 // Resolve the local image to an immutable ID, and refuse image-declared volumes
 // before create. Docker would otherwise allocate them outside the owned quota.
 func (n *Native) boundedImageID(ctx context.Context, image string) (string, error) {
-	b, err := n.do(ctx, "docker", "image", "inspect", "--format", imageInspectFormat, image)
+	b, err := n.do(ctx, "docker", "image", "inspect", image)
 	if err != nil {
 		return "", ErrUnavailable
 	}
-	var inspected struct {
-		ID      string                     `json:"id"`
-		Volumes map[string]json.RawMessage `json:"volumes"`
+	var inspected []struct {
+		ID     string          `json:"Id"`
+		Config json.RawMessage `json:"Config"`
 	}
-	if json.Unmarshal(b, &inspected) != nil || !strings.HasPrefix(inspected.ID, "sha256:") || !hashPattern.MatchString(strings.TrimPrefix(inspected.ID, "sha256:")) || len(inspected.Volumes) != 0 {
+	if json.Unmarshal(b, &inspected) != nil || len(inspected) != 1 ||
+		!strings.HasPrefix(inspected[0].ID, "sha256:") ||
+		!hashPattern.MatchString(strings.TrimPrefix(inspected[0].ID, "sha256:")) {
 		return "", ErrUnavailable
 	}
-	return inspected.ID, nil
+	var config struct {
+		Volumes map[string]json.RawMessage `json:"Volumes"`
+	}
+	if len(inspected[0].Config) == 0 || string(inspected[0].Config) == "null" ||
+		json.Unmarshal(inspected[0].Config, &config) != nil || len(config.Volumes) != 0 {
+		return "", ErrUnavailable
+	}
+	return inspected[0].ID, nil
 }
 
 func (n *Native) boundedCreateArguments(ctx context.Context, r Request, policy HostPolicy, layerLimit bool) ([]string, error) {
