@@ -89,6 +89,31 @@ func TestCobrowseRecoveryStartRefusesEffectFieldsBeforeJournalOrLaunch(t *testin
 		})
 	}
 }
+func TestCobrowseRecoveryStartRefusesDownloadDenyBeforeJournalOrLaunch(t *testing.T) {
+	for _, policy := range []string{"deny", "unknown"} {
+		t.Run(policy, func(t *testing.T) {
+			h, job, browser := recoveryFixture(t)
+			job.Payload["start_job_id"] = recoveryJobID
+			job.Payload["download"] = policy
+			root := h.recoveryRoot()
+			if _, err := h.Execute(JobContext{}, job); err == nil || !strings.Contains(err.Error(), "download policy is unavailable") {
+				t.Fatalf("recovery start with download=%q: %v, want refusal", policy, err)
+			}
+			if browser.starts != 0 {
+				t.Fatalf("refused recovery start launched %d browsers", browser.starts)
+			}
+			entries, err := os.ReadDir(root)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("refused recovery start wrote journal: %v, %v", entries, err)
+			}
+			job.Payload["download"] = "allow"
+			if _, err := h.Execute(JobContext{}, job); err != nil || browser.starts != 1 {
+				t.Fatalf("allow policy refused after failed start: starts=%d, err=%v", browser.starts, err)
+			}
+		})
+	}
+}
+
 func TestCobrowseRecoveryHandlerLostReplyAndScopedReceipt(t *testing.T) {
 	h, j, f := recoveryFixture(t)
 	b, e := h.Execute(JobContext{}, j)
