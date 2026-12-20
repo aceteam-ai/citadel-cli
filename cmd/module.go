@@ -115,6 +115,9 @@ func parseSetFlags(flags []string) (map[string]string, error) {
 // runModuleInstall installs a module from any source: catalog name (delegated to
 // the existing catalog flow) or an external git source resolved on the fly.
 func runModuleInstall(cmd *cobra.Command, args []string) error {
+	if err := refuseDirectWorkspaceInstall(args[0], nil); err != nil {
+		return err
+	}
 	// citadel#853: this command writes BOTH the manifest (--node-dir-aware)
 	// and the module lockfile (NOT --node-dir-aware, see cmd/nodedir.go) --
 	// refuse rather than silently split them under an active override.
@@ -146,6 +149,9 @@ func runModuleInstall(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	manifest := resolved.Manifest
+	if err := refuseDirectWorkspaceInstall(src.Name, manifest); err != nil {
+		return err
+	}
 
 	// Forward-compat: warn (don't fail) on a newer manifest schema.
 	if w := catalog.SchemaWarning(manifest); w != "" {
@@ -706,8 +712,14 @@ func buildModuleInstallCallbacks() controlcenter.ModuleInstallCallbacks {
 			if err != nil {
 				return out, err
 			}
+			if err := refuseDirectWorkspaceInstall(src.Name, nil); err != nil {
+				return out, err
+			}
 			manifest, composeSrc, _, err := resolveModuleForTUI(src)
 			if err != nil {
+				return out, err
+			}
+			if err := refuseDirectWorkspaceInstall(src.Name, manifest); err != nil {
 				return out, err
 			}
 
@@ -748,8 +760,14 @@ func buildModuleInstallCallbacks() controlcenter.ModuleInstallCallbacks {
 			if err != nil {
 				return "", err
 			}
+			if err := refuseDirectWorkspaceInstall(src.Name, nil); err != nil {
+				return "", err
+			}
 			manifest, composeSrc, resolved, err := resolveModuleForTUI(src)
 			if err != nil {
+				return "", err
+			}
+			if err := refuseDirectWorkspaceInstall(src.Name, manifest); err != nil {
 				return "", err
 			}
 
@@ -822,12 +840,11 @@ func resolveModuleForTUI(src catalog.Source) (manifest *catalog.ServiceManifest,
 		// Self-healing: on a cold catalog cache this refreshes the configured
 		// source(s) once and retries, so a remote MODULE_SET / reconcile install
 		// (and the TUI install) succeeds on a node that never ran `catalog update`.
-		manifest, err = catalog.LoadServiceManifestSelfHealing(src.Name)
+		service, err := catalog.ResolveCatalogServiceSelfHealing(src.Name)
 		if err != nil {
 			return nil, "", nil, err
 		}
-		composeSrc, _ = catalog.GetComposeFile(src.Name)
-		return manifest, composeSrc, nil, nil
+		return service.Manifest, service.ComposePath, nil, nil
 	}
 	resolved, err = catalog.ResolveSource(src)
 	if err != nil {
