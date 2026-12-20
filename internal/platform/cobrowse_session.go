@@ -1376,11 +1376,12 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		st.EffectGuardGap = s.effectGap
 		st.HeldEffects = s.effectWatcher.table.List(time.Now())
 	}
+	st.Features = []string{CobrowseActionReplayV1}
 	if !s.tracking {
 		st.FileUploadPageFence = FileUploadPageFenceV1
 		st.InputEdit = InputEditV1
 	} else {
-		st.Features = []string{"tabs"}
+		st.Features = append(st.Features, "tabs")
 	}
 	if s.chooser != nil {
 		c := *s.chooser

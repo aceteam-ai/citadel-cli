@@ -43,6 +43,35 @@ func TestCobrowseSession_ActionResultRejectsMissingOrInvalidKey(t *testing.T) {
 	}
 }
 
+func TestCobrowseSession_ScriptedWritesAcceptReplayKey(t *testing.T) {
+	for _, action := range []string{
+		CobrowseSessionActionNavigate, CobrowseSessionActionType,
+		CobrowseSessionActionSelect, CobrowseSessionActionKey,
+		CobrowseSessionActionScroll, CobrowseSessionActionSetFileInput,
+	} {
+		_, err := runSession(t, map[string]string{
+			"action": action, "session_id": "missing", "action_id": "write-1",
+			"text": "private typed text",
+		})
+		if err == nil || !strings.Contains(err.Error(), "no such browser session") {
+			t.Fatalf("%s did not enter replay path: %v", action, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "private typed text") {
+			t.Fatalf("%s leaked typed text: %v", action, err)
+		}
+	}
+	for _, action := range []string{CobrowseSessionActionScreenshot, CobrowseSessionActionExtract} {
+		_, err := runSession(t, map[string]string{"action": action, "session_id": "missing", "action_id": "read-1"})
+		if err == nil || !strings.Contains(err.Error(), "action_id is unsupported") {
+			t.Fatalf("%s accepted a replay key: %v", action, err)
+		}
+	}
+	out, err := runSession(t, map[string]string{"action": "capabilities"})
+	if err != nil || !strings.Contains(string(out), platform.CobrowseActionReplayV1) {
+		t.Fatalf("replay capability missing: %s, %v", out, err)
+	}
+}
+
 // Status without a session_id lists sessions and is always answerable, even with
 // none running: it returns a JSON object with a (possibly empty) "sessions" array.
 // This is the queryable-state contract.

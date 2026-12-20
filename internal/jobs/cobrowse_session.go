@@ -131,7 +131,11 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		mgr = platform.GetCobrowseSessionManager()
 	}
 	if actionID, present := job.Payload["action_id"]; present && job.Payload["action"] != CobrowseSessionActionResult {
-		if job.Payload["action"] != CobrowseSessionActionClick {
+		switch job.Payload["action"] {
+		case CobrowseSessionActionClick, CobrowseSessionActionNavigate, CobrowseSessionActionType,
+			CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll,
+			CobrowseSessionActionSetFileInput:
+		default:
 			return nil, fmt.Errorf("action_id is unsupported for this action")
 		}
 		return mgr.RunActionOnce(job.Payload["session_id"], actionID, job.Payload,
@@ -223,7 +227,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 
 	switch action {
 	case "capabilities":
-		features := []string{"viewport"}
+		features := []string{"viewport", platform.CobrowseActionReplayV1}
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
