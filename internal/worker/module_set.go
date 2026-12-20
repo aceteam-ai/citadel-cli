@@ -22,12 +22,9 @@
 //
 // # The single-module-scoped-actual trick
 //
-// The reconcile engine treats `desired` as AUTHORITATIVE for the whole node:
-// anything in `actual` but not in `desired` is uninstalled. If we passed the
-// node's FULL installed set as `actual` with a one-entry `desired`, the engine
-// would uninstall EVERY OTHER module. So we scope BOTH sides to just the target
-// module (matched by canonical Source), and align the desired assignment's key
-// to the installed module's real service name to avoid the name-gap churn (see
+// We scope BOTH sides to just the target module (matched by canonical Source)
+// and align the desired assignment's key to the installed module's real service
+// name to avoid the name-gap churn (see
 // scopeToSingleModule). The engine then emits exactly the install/update/start/
 // stop/uninstall step for this one module and touches nothing else.
 //
@@ -48,12 +45,6 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/externalengine"
 	"github.com/aceteam-ai/citadel-cli/internal/reconcile"
 )
-
-// statusAbsent is the desired_status value that means "uninstall". It is NOT a
-// reconcile.DesiredStatus (which only models running/stopped); absent is realized
-// as an EMPTY desired set for the scoped module, which the engine converges by
-// uninstalling the module if it is installed (and is a no-op if it is not).
-const statusAbsent = "absent"
 
 // ModuleSetConfig configures a ModuleSetHandler. The Ops dependency is injectable
 // so the handler's routing (single-module scope, absent-uninstall, idempotency)
@@ -116,11 +107,11 @@ func (h *ModuleSetHandler) Execute(ctx context.Context, job *Job, stream StreamW
 	}
 
 	statusRaw := strings.ToLower(strings.TrimSpace(string(m.DesiredStatus)))
-	absent := statusRaw == statusAbsent
+	absent := statusRaw == string(reconcile.StatusAbsent)
 	// Reject an unknown status up front (running/stopped/absent are the contract;
 	// empty defaults to running). An unknown value is a terminal bad request.
 	switch statusRaw {
-	case "", string(reconcile.StatusRunning), string(reconcile.StatusStopped), statusAbsent:
+	case "", string(reconcile.StatusRunning), string(reconcile.StatusStopped), string(reconcile.StatusAbsent):
 	default:
 		return h.failure(fmt.Errorf("MODULE_SET: unknown desired_status %q (want running|stopped|absent)", m.DesiredStatus)), nil
 	}
@@ -140,9 +131,7 @@ func (h *ModuleSetHandler) Execute(ctx context.Context, job *Job, stream StreamW
 
 	h.cfg.Log("MODULE_SET: source=%q desired_status=%q", m.Source, statusRaw)
 
-	// Scope BOTH desired and actual to just this module. This is the crux: it
-	// prevents the whole-node-authoritative engine from uninstalling every other
-	// installed module.
+	// Scope BOTH desired and actual to just this module.
 	desired, actual, key, err := scopeToSingleModule(ctx, h.cfg.Ops, m, absent)
 	if err != nil {
 		// Listing installed state failed -- a transient node/docker problem worth a
@@ -200,10 +189,9 @@ func (h *ModuleSetHandler) Execute(ctx context.Context, job *Job, stream StreamW
 //     the ops adapter can map back to a manifest service -- this sidesteps the
 //     "payload has no name, basename != service name" gap (see the PR note).
 //   - scopes `actual` to just that module (or empty when not installed), so the
-//     whole-node-authoritative engine cannot uninstall the node's other modules.
+//     engine cannot act on the node's other modules.
 //
-// For absent, `desired` is empty (the engine uninstalls the scoped module if it
-// is installed; a no-op if not).
+// For absent, `desired` contains an explicit tombstone for the scoped module.
 func scopeToSingleModule(ctx context.Context, ops reconcile.ModuleOps, m reconcile.ModuleAssignment, absent bool) (reconcile.DesiredState, []reconcile.InstalledModule, string, error) {
 	installed, err := ops.ListInstalled(ctx)
 	if err != nil {
@@ -223,8 +211,8 @@ func scopeToSingleModule(ctx context.Context, ops reconcile.ModuleOps, m reconci
 	key := m.Key() // aligned name if installed, else NameFromSource(source)
 
 	if absent {
-		// Empty desired for the scoped module => uninstall it if installed.
-		return reconcile.DesiredState{}, actual, key, nil
+		m.DesiredStatus = reconcile.StatusAbsent
+		return reconcile.DesiredState{Modules: []reconcile.ModuleAssignment{m}}, actual, key, nil
 	}
 	return reconcile.DesiredState{Modules: []reconcile.ModuleAssignment{m}}, actual, key, nil
 }
