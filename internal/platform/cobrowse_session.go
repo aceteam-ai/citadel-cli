@@ -928,6 +928,10 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	lo := m.launchOpts
 	tpolicy, tevent := m.targetPolicy, m.targetEvent
 	m.mu.Unlock()
+	localGuard := lo.EgressGuard
+	if localGuard != nil && (guardNeeded || lo.ProxyServer != localGuard.ProxyURL()) {
+		return nil, errors.New("local browser guard must match its configured proxy")
+	}
 	// A download-deny policy lives on this worker's CDP connection. Keep the
 	// browser in the worker's control group so every exit path stops it.
 	lo.Detach = m.useResolver && detachedWorker.Load() && !s.downloadDeny
@@ -944,7 +948,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// Guarded and download-deny browsers open on about:blank. The launcher
 	// arms their policies before the start URL is requested exactly once.
 	launchURL := startURL
-	if guard != nil || s.downloadDeny {
+	if guard != nil || localGuard != nil || s.downloadDeny {
 		launchURL = "about:blank"
 		if enc != nil {
 			// A restored profile could reopen its last tabs before policy setup.
@@ -984,8 +988,12 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// it elsewhere). Stopping the proc also closes the guard. This runs
 	// before the page set below exists, so the canary's short-lived tab is
 	// never tracked (or picked as the active page).
-	if guard != nil {
-		if err := egressRouteCheck(proc, guard); err != nil {
+	if guard != nil || localGuard != nil {
+		routeGuard := guard
+		if routeGuard == nil {
+			routeGuard = localGuard
+		}
+		if err := egressRouteCheck(proc, routeGuard); err != nil {
 			dropTargetSet(proc.debugPort)
 			_ = proc.stop()
 			return nil, err
@@ -1016,6 +1024,8 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 		if nodePublicOnly {
 			s.egress = EgressPublicOnly
 		}
+	} else if localGuard != nil {
+		s.egress = EgressPublicOnly
 	}
 	s.mu.Unlock()
 	s.startChooserWatch(proc.debugPort)

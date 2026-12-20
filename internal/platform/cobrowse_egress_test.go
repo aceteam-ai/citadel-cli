@@ -296,6 +296,55 @@ func TestLocalModeIgnoresNodeEgress(t *testing.T) {
 	}
 }
 
+func TestLocalGuardCanaryPrecedesFirstPage(t *testing.T) {
+	e := newEgressEnv(t)
+	guard, err := browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	m.SetLaunchOptions(LaunchOptions{ProxyServer: guard.ProxyURL(), EgressGuard: guard, Quiet: true})
+	defer m.StopAll()
+	st, err := m.StartSession("https://example.com/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Egress != EgressPublicOnly || e.routed != 1 || len(e.guards) != 0 {
+		t.Fatalf("local guard status=%q checks=%d node guards=%d", st.Egress, e.routed, len(e.guards))
+	}
+	if got := e.events; len(got) < 3 || got[0] != "launch about:blank" || got[1] != "route-check" || got[2] != "navigate https://example.com/start" {
+		t.Fatalf("local route order = %v", got)
+	}
+	if !guardListening(guard) {
+		t.Fatal("manager took custody of the local owner's guard")
+	}
+}
+
+func TestLocalGuardCanaryFailureRefusesSession(t *testing.T) {
+	e := newEgressEnv(t)
+	e.routeErr = errEgressNotRouted
+	guard, err := browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	m.SetLaunchOptions(LaunchOptions{ProxyServer: guard.ProxyURL(), EgressGuard: guard, Quiet: true})
+	if _, err := m.StartSession("https://example.com/start"); !errors.Is(err, errEgressNotRouted) {
+		t.Fatalf("unrouted local browser start = %v", err)
+	}
+	if e.stops != 1 || len(m.List()) != 0 {
+		t.Fatalf("unrouted browser stops=%d sessions=%d", e.stops, len(m.List()))
+	}
+	if len(e.events) != 2 || e.events[0] != "launch about:blank" || e.events[1] != "route-check" {
+		t.Fatalf("unrouted local page was opened: %v", e.events)
+	}
+	if !guardListening(guard) {
+		t.Fatal("failed session closed the local owner's guard")
+	}
+}
+
 // TestEgressGuardClosedWithSession: the guard stops with its browser, on stop
 // and on a stop that lands while the browser is still launching.
 func TestEgressGuardClosedWithSession(t *testing.T) {

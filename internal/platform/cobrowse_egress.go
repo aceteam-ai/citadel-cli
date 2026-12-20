@@ -201,6 +201,11 @@ func verifyEgressRoute(proc *cobrowseProc, g *browserurl.EgressGuard) error {
 	if proc == nil || proc.debugPort <= 0 {
 		return errEgressNotRouted
 	}
+	probe, err := g.NewCanaryProbe()
+	if err != nil {
+		return fmt.Errorf("egress route check: %w", err)
+	}
+	defer probe.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), egressCanaryWait)
 	defer cancel()
 	ws, err := fetchCDPBrowserWSContext(ctx, proc.debugPort)
@@ -211,14 +216,14 @@ func verifyEgressRoute(proc *cobrowseProc, g *browserurl.EgressGuard) error {
 	if !strings.HasPrefix(ws, prefix) || (proc.browserID != "" && ws != prefix+proc.browserID) {
 		return fmt.Errorf("public-only route check: %w", errCDPImpostor)
 	}
-	res, err := cdpDialAndSendContext(ctx, ws, "Target.createTarget", map[string]any{"url": g.CanaryURL(), "background": true})
+	res, err := cdpDialAndSendContext(ctx, ws, "Target.createTarget", map[string]any{"url": probe.URL(), "background": true})
 	if err != nil {
 		return fmt.Errorf("public-only route check: %w", err)
 	}
 	if tid, _ := res["targetId"].(string); tid != "" {
 		defer closeCanaryTarget(proc.debugPort, ws, tid)
 	}
-	for !g.CanarySeen() {
+	for !probe.Seen() {
 		select {
 		case <-ctx.Done():
 			return errEgressNotRouted

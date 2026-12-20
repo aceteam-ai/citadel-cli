@@ -32,6 +32,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 )
 
 // EnvCobrowseBrowser pins the browser executable a co-browse session launches.
@@ -81,6 +83,10 @@ type browserRunner interface {
 // LaunchOptions are per-manager browser launch settings.
 type LaunchOptions struct {
 	DownloadDeny bool
+	// EgressGuard is local mode's already-running public-only proxy. The
+	// manager verifies a browser canary through it before the first page.
+	// The local owner retains custody of the proxy across sessions.
+	EgressGuard *browserurl.EgressGuard
 	// ProxyServer, when set, sends every browser connection (loopback
 	// included, and no direct WebRTC UDP) through this HTTP proxy, so a
 	// destination policy is enforced where the browser connects, not only on
