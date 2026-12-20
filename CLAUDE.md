@@ -3271,7 +3271,7 @@ refreshed in place); `TestKnownComposeHashesCoverCurrentTemplates` and
 runs `scripts/smoke-llamacpp-image.sh` with a small local GGUF before the
 `VERSION` bump merges; the procedure, current build and how Qwen4 support was
 verified are in `docs/llamacpp-image-pin.md`. Bonsai builds its own image and
-is out of scope.
+is out of scope. Both `ollama` compose files are pinned the same way (`TestOllamaImageIsPinnedByDigest`, one shared ref); a bump also registers the new template hashes in `KnownComposeHashes["ollama"]`.
 
 An upgraded node holds only the old floating-tag image, so the pinned ref is
 absent locally. `status.effectiveEngineImageRef` owns which ref that is

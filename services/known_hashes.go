@@ -12,7 +12,10 @@ package services
 // KnownComposeHashes is the historical-template allowlist (see file header).
 var KnownComposeHashes = map[string]map[string]bool{
 	"ollama": {
-		// Current loopback defaults (Linux and Darwin variants).
+		// Ollama image pinned by digest to 0.40.25 (Linux and Darwin variants).
+		"cbf3798f9ce4472e371ae0df4f5ca315df6fa1111224f09f42cf5bfa639e3dc4": true,
+		"1c2acf1fa0e8819d18550d5b7cf34d27e91c88aea178814bd067774e19a497a7": true,
+		// Loopback defaults on the floating :latest tag (Linux and Darwin variants).
 		"cabf98494c3df215ea365881724be09babe157458bb6eb310525d7a49d3b7d56": true,
 		"d8e6a39e54e2bd1504d42b71eadcb03495560cf4d7af0f87662944e678d45034": true,
 		// #1531 shared CPU template documentation, Linux and Darwin.
