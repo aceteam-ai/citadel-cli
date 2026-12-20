@@ -28,6 +28,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/reconcile"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
 	"github.com/aceteam-ai/citadel-cli/internal/whatsapp"
+	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
 // newReconcileLoop builds the desired-state PULL reconcile loop (aceteam#4273).
@@ -82,6 +83,26 @@ func newReconcileLoop(client *redisapi.Client, nodeID string, bridgeEndpoints re
 	return reconcile.NewLoop(reconcile.Config{Enabled: true, Node: nodeID}, rec)
 }
 
+// registerWorkReconcileNudge links the worker's own-stream job to its running
+// pull loop. The control-center worker has no pull loop and does not register it.
+func registerWorkReconcileNudge(runner *worker.Runner, orgID string, currentLoop func() *reconcile.Loop) {
+	runner.RegisterHandler(worker.NewReconcileNudgeHandler(worker.ReconcileNudgeConfig{
+		OrgID: orgID, NodeID: runner.NodeID(),
+		Disabled: reconcile.PullDisabled,
+		Nudge: func() bool {
+			if currentLoop == nil {
+				return false
+			}
+			loop := currentLoop()
+			if loop == nil {
+				return false
+			}
+			loop.Nudge()
+			return true
+		},
+	}))
+}
+
 // liveModuleOps implements reconcile.ModuleOps against the real node.
 type liveModuleOps struct {
 	log func(format string, args ...any)
@@ -94,6 +115,9 @@ type liveModuleOps struct {
 	// resolveSource allows hermetic update tests to reach the reservation guard
 	// without catalog network/cache or a live container runtime.
 	resolveSource func(catalog.Source) (*catalog.ServiceManifest, string, *catalog.ResolvedModule, error)
+	// Workspace resolution must return the owning catalog source with the
+	// manifest and compose so a community source cannot borrow default trust.
+	resolveWorkspace func() (*catalog.ResolvedCatalogService, error)
 	// composeServiceRunning reports whether the given compose SERVICE is up in the
 	// given compose PROJECT (citadel#624 sub-collision 3). It is the health signal
 	// for a module that declared health_check.compose_service -- one whose real
@@ -138,13 +162,49 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 	// module and (on retry) leave it uninstalled. See the update-in-place teardown
 	// below, which is keyed on the RESOLVED manifest.Name (stable across
 	// source-ref/basename differences) and runs only after resolve+verify succeed.
-	resolve := o.resolveSource
-	if resolve == nil {
-		resolve = resolveModuleForTUI
+	workspace := src.Kind == catalog.KindCatalog && isWorkspaceName(src.Name)
+	var manifest *catalog.ServiceManifest
+	var composeSrc string
+	var resolved *catalog.ResolvedModule
+	if workspace {
+		resolve := o.resolveWorkspace
+		if resolve == nil {
+			resolve = func() (*catalog.ResolvedCatalogService, error) {
+				return catalog.ResolveCatalogServiceSelfHealing(workspaceModuleName)
+			}
+		}
+		service, resolveErr := resolve()
+		if resolveErr != nil {
+			return fmt.Errorf("resolve workspace: %w", resolveErr)
+		}
+		if service == nil || service.SourceName != catalog.DefaultSourceName ||
+			service.Manifest == nil || service.Manifest.Name != workspaceModuleName || service.ComposePath == "" {
+			return fmt.Errorf("workspace requires the official catalog module")
+		}
+		manifest, composeSrc = service.Manifest, service.ComposePath
+	} else {
+		resolve := o.resolveSource
+		if resolve == nil {
+			resolve = resolveModuleForTUI
+		}
+		manifest, composeSrc, resolved, err = resolve(src)
+		if err != nil {
+			return fmt.Errorf("resolve %q: %w", m.Source, err)
+		}
+		if manifest != nil && isWorkspaceName(manifest.Name) {
+			return fmt.Errorf("workspace requires the official catalog module")
+		}
 	}
-	manifest, composeSrc, resolved, err := resolve(src)
-	if err != nil {
-		return fmt.Errorf("resolve %q: %w", m.Source, err)
+	if workspace {
+		generated, err := workspaceComposeFile(composeSrc, m.Config, catalog.SelectContainerRuntime())
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(filepath.Dir(generated))
+		composeSrc = generated
+		copy := *manifest
+		copy.Requires.GPU = true
+		manifest = &copy
 	}
 
 	configDir, err := localServiceConfigDir()
@@ -208,6 +268,14 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 				return fmt.Errorf("update %q: uninstall existing: %w", manifest.Name, err)
 			}
 		}
+		if workspace {
+			// The workspace compose already contains its vetted GPU request. An
+			// override from a previous install must never be layered over it.
+			gpuOverride := catalog.GPUDeviceOverridePath(servicesDir, manifest.Name)
+			if err := os.Remove(gpuOverride); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove stale workspace GPU override: %w", err)
+			}
+		}
 
 		// Non-interactive install: installConfig supplies the overrides; a missing
 		// REQUIRED config var is a returned error (never a stdin prompt on a headless
@@ -230,7 +298,11 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 		// D1) -- making it, and only it, eligible for a later drift-uninstall. The
 		// manifest's health_check.compose_service (if any) is carried so ListInstalled
 		// resolves this module's health correctly (sub-collision 3).
-		o.recordLock(src, resolved, result, lockImages, m.Config, manifest.HealthCheck.ComposeService)
+		healthService := manifest.HealthCheck.ComposeService
+		if workspace {
+			healthService = workspaceModuleName
+		}
+		o.recordLock(src, resolved, result, lockImages, m.Config, healthService)
 
 		// A fresh install/update is RUNNING: clear any stale stopped marker, then
 		// compose up. (The engine will follow with Stop if desired is stopped.)
@@ -558,7 +630,7 @@ func (o *liveModuleOps) recordLock(src catalog.Source, resolved *catalog.Resolve
 // and env files from the services directory. Best-effort: missing files are fine.
 func (o *liveModuleOps) removeServiceFiles(configDir, name string) {
 	servicesDir := filepath.Join(configDir, "services")
-	for _, suffix := range []string{".yml", ".sandbox.yml", ".env"} {
+	for _, suffix := range []string{".yml", ".gpu.yml", ".sandbox.yml", ".env"} {
 		path := filepath.Join(servicesDir, name+suffix)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			o.log("MODULE_SET: could not remove %s: %v", path, err)

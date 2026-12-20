@@ -53,15 +53,13 @@ func TestAdaptDesiredStateRunningAndStopped(t *testing.T) {
 	}
 }
 
-func TestAdaptDesiredModuleAbsentIsDropped(t *testing.T) {
-	// ABSENT is realized by OMITTING the module from the authoritative desired set
-	// (the engine then uninstalls it if installed).
-	_, ok := adaptDesiredModule(&fabricpb.DesiredModule{
+func TestAdaptDesiredModuleAbsentIsRetained(t *testing.T) {
+	m, ok := adaptDesiredModule(&fabricpb.DesiredModule{
 		Source:        "owner/repo@v1",
 		DesiredStatus: fabricpb.ModuleStatus_MODULE_STATUS_ABSENT,
 	})
-	if ok {
-		t.Fatal("ABSENT module must be dropped from desired set")
+	if !ok || m.EffectiveStatus() != StatusAbsent || m.Source != "owner/repo@v1" {
+		t.Fatalf("ABSENT module must survive as a tombstone, got %+v, ok=%v", m, ok)
 	}
 }
 
@@ -95,8 +93,8 @@ func TestAdaptDesiredStateDropsInvalidKeepsValid(t *testing.T) {
 		},
 	}
 	ds := adaptDesiredState(pb)
-	if len(ds.Modules) != 1 || ds.Modules[0].Source != "keep" {
-		t.Fatalf("want only 'keep', got %+v", ds.Modules)
+	if len(ds.Modules) != 2 || ds.Modules[0].Source != "keep" || ds.Modules[1].Source != "drop-absent" || ds.Modules[1].EffectiveStatus() != StatusAbsent {
+		t.Fatalf("want live assignment and tombstone, got %+v", ds.Modules)
 	}
 }
 

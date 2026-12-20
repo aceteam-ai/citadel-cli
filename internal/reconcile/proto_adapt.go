@@ -10,12 +10,9 @@ import (
 // aceteam#4273 wire contract) into the engine's internal DesiredState.
 //
 // It carries the revision through for the handshake and maps each proto
-// DesiredModule to an internal ModuleAssignment, OMITTING modules that must not
-// appear in the authoritative desired set:
+// DesiredModule to an internal ModuleAssignment, OMITTING invalid modules:
 //
-//   - MODULE_STATUS_ABSENT      -> omitted, so the engine (which treats desired
-//     as authoritative for the whole node) uninstalls it if installed. This is
-//     the same idiom the MODULE_SET handler uses for "absent".
+//   - MODULE_STATUS_ABSENT      -> retained as an explicit tombstone.
 //   - MODULE_STATUS_UNSPECIFIED -> rejected/omitted: a module with no target
 //     state is meaningless and must never drive a converge.
 //   - empty source              -> rejected/omitted: without a source the engine
@@ -36,8 +33,8 @@ func adaptDesiredState(pb *fabricpb.DesiredState) DesiredState {
 }
 
 // adaptDesiredModule maps one proto DesiredModule to a ModuleAssignment. The
-// bool is false when the module must be OMITTED from the desired set (ABSENT,
-// UNSPECIFIED, unknown status, or empty source) — see adaptDesiredState.
+// bool is false when the module must be omitted from the desired set
+// (UNSPECIFIED, unknown status, or empty source).
 //
 // The proto has no explicit name field; the reconciliation key is derived from
 // Source via ModuleAssignment.Key()/NameFromSource. Source is passed through
@@ -60,9 +57,7 @@ func adaptDesiredModule(m *fabricpb.DesiredModule) (ModuleAssignment, bool) {
 	case fabricpb.ModuleStatus_MODULE_STATUS_STOPPED:
 		status = StatusStopped
 	case fabricpb.ModuleStatus_MODULE_STATUS_ABSENT:
-		// Absent is realized by OMITTING the module: the authoritative engine
-		// uninstalls anything installed but not in desired.
-		return ModuleAssignment{}, false
+		status = StatusAbsent
 	default:
 		// UNSPECIFIED or any unknown enum value: reject.
 		return ModuleAssignment{}, false

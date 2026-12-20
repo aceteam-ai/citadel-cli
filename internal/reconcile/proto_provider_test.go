@@ -60,8 +60,8 @@ func TestProtoProviderFetchDecodesAndAdapts(t *testing.T) {
 	if ds.Revision != "rev-42" {
 		t.Errorf("revision not carried: %q", ds.Revision)
 	}
-	// ABSENT dropped -> only the running module survives.
-	if len(ds.Modules) != 1 || ds.Modules[0].Source != "owner/repo@^1.2" {
+	// The absent row remains visible to the engine as a tombstone.
+	if len(ds.Modules) != 2 || ds.Modules[0].Source != "owner/repo@^1.2" || ds.Modules[1].EffectiveStatus() != StatusAbsent {
 		t.Fatalf("unexpected modules: %+v", ds.Modules)
 	}
 }

@@ -996,6 +996,9 @@ func runWork(cmd *cobra.Command, args []string) {
 	// the reconcile loop (and its Health tracker) is constructed further down,
 	// so an unsynchronized plain var would race that later Store.
 	var nodeReconcileHealth atomic.Pointer[reconcile.HealthTracker]
+	// The job runner is created after the status callback starts the pull loop.
+	// Keep its nudge target behind the same atomic publication boundary.
+	var nodeReconcileLoop atomic.Pointer[reconcile.Loop]
 	// nodeRunner is the worker Runner (citadel-cli#908), constructed much later
 	// in this function (after the collector and status-publisher goroutines are
 	// already running). Same atomic-pointer reasoning as nodeSwapManager above:
@@ -2317,6 +2320,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				// reported id via `get_node_info`, which accepts the numeric ID, so
 				// reporting the numeric ID keys `node_module_state` correctly too.
 				if loop := newReconcileLoop(apiSource.Client(), headscaleNodeID, bridgeEndpoints); loop != nil {
+					nodeReconcileLoop.Store(loop)
 					// Publish the loop's HealthTracker for the heartbeat
 					// (citadel-cli#742) BEFORE Run starts, so the very first pass's
 					// outcome is already visible to reconcileHealthFn.
@@ -3170,6 +3174,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	// Shared with the control-center TUI via registerPrivilegedNodeJobHandlers so a
 	// control-center-only node handles the same privileged set.
 	registerPrivilegedNodeJobHandlers(runner, nodeJobOpts)
+	registerWorkReconcileNudge(runner, nodeJobOpts.OrgID, nodeReconcileLoop.Load)
 	if workerLockHeld {
 		defer startWorkerControl(ctx, source, localControlOrgID, nodeJobOpts)()
 	}
