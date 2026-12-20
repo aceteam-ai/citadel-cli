@@ -364,12 +364,13 @@ func (s *Supervisor) finish(sl *slot) {
 	if started != nil {
 		facts = readHookFacts(s.cfg.SlotsRoot, sl.spec.ID)
 	}
-	_ = s.cfg.Engine.Run(ctx, "rm", "--force", "--ignore", ContainerName(sl.spec.ID))
-	s.removeSlotDir(ctx, sl.spec.SlotDir)
 	if s.cfg.Reset != nil {
 		if err := s.reset(ctx); err != nil {
 			s.cfg.Log("ci-runner: job account reset failed: %v", err)
 		}
+	} else {
+		_ = s.cfg.Engine.Run(ctx, "rm", "--force", "--ignore", ContainerName(sl.spec.ID))
+		s.removeSlotDir(ctx, sl.spec.SlotDir)
 	}
 
 	s.mu.Lock()
@@ -451,7 +452,9 @@ func readHookFacts(slotsRoot, slotID string) hookFacts {
 		return hookFacts{}
 	}
 	defer root.Close()
-	f, err := root.Open(filepath.Join(slotID, "facts", factsFile))
+	// A job owns this path and may replace the file with a FIFO. Never block
+	// before the account reset can stop detached containers.
+	f, err := root.OpenFile(filepath.Join(slotID, "facts", factsFile), os.O_RDONLY|hookFactsNonblockFlag(), 0)
 	if err != nil {
 		return hookFacts{}
 	}

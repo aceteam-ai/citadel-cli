@@ -23,6 +23,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/aceteam-ai/citadel-cli/internal/cirunner"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
@@ -377,35 +379,26 @@ func resetCIAccount(ctx context.Context, ci *user.User, slotsRoot string) error 
 	if err != nil || gid <= 0 {
 		return errors.New("CI account reset refused invalid gid")
 	}
-	// Ask Podman to stop and remove everything, including containers a job
-	// detached from its slot. The storage wipe below is the final backstop if
-	// an attacker damaged Podman's metadata and these commands fail.
-	for _, args := range [][]string{
-		{"rm", "--all", "--force"}, {"pod", "rm", "--all", "--force"},
-		{"volume", "rm", "--all", "--force"}, {"network", "prune", "--force"},
-		{"rmi", "--all", "--force"},
-	} {
-		_, _ = ciUserCommand(ctx, ci, append([]string{"podman"}, args...)...)
-	}
-	// Disable linger first, then terminate the entire user manager and any
-	// processes a job escaped into. Only the root-owned firewall may start it.
+	// Do not run Podman against the job-writable home before termination. A
+	// malicious containers.conf can launch helper code in the supervisor unit.
+	// Stop the user manager and every process with any CI or subordinate uid
+	// first; wiping storage below removes all containers, pods and volumes.
 	if out, err := exec.CommandContext(ctx, "loginctl", "disable-linger", ciRunnerAccount).CombinedOutput(); err != nil {
 		return fmt.Errorf("disable CI linger: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.CommandContext(ctx, "systemctl", "stop", "user@"+ci.Uid+".service").CombinedOutput(); err != nil {
+		return fmt.Errorf("stop CI user manager: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	if _, err := exec.CommandContext(ctx, "loginctl", "show-user", ciRunnerAccount).CombinedOutput(); err == nil {
 		if out, err := exec.CommandContext(ctx, "loginctl", "terminate-user", ciRunnerAccount).CombinedOutput(); err != nil {
 			return fmt.Errorf("terminate CI user manager: %w: %s", err, strings.TrimSpace(string(out)))
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "pkill", "-KILL", "-u", ci.Uid).CombinedOutput(); err != nil {
-		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
-			return fmt.Errorf("kill CI account processes: %w: %s", err, strings.TrimSpace(string(out)))
-		}
+	if err := killCIUserCgroup(ci.Uid); err != nil {
+		return err
 	}
-	if out, err := exec.CommandContext(ctx, "pgrep", "-u", ci.Uid).CombinedOutput(); err == nil {
-		return fmt.Errorf("CI account still has processes after reset: %s", strings.TrimSpace(string(out)))
-	} else if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
-		return fmt.Errorf("verify CI processes stopped: %w", err)
+	if err := killCIProcesses(ctx, ci); err != nil {
+		return err
 	}
 	for _, path := range []string{ciRunnerHome, ciRunnerSlotsRootPath, "/run/user/" + ci.Uid} {
 		if err := os.RemoveAll(path); err != nil {
@@ -432,8 +425,12 @@ func resetCIAccount(ctx context.Context, ci *user.User, slotsRoot string) error 
 	if err := os.Chmod(slotsRoot, 0o711); err != nil {
 		return err
 	}
+	// Apply directly: restarting a RequiredBy unit would stop this supervisor
+	// during its own startup reset.
+	if err := applyCIFirewall(ciRunnerAccount); err != nil {
+		return fmt.Errorf("reapply CI firewall: %w", err)
+	}
 	for _, args := range [][]string{
-		{"systemctl", "restart", ciFirewallUnitName},
 		{"loginctl", "enable-linger", ciRunnerAccount},
 		{"systemctl", "start", "user@" + ci.Uid + ".service"},
 	} {
@@ -457,11 +454,133 @@ func resetCIAccount(ctx context.Context, ci *user.User, slotsRoot string) error 
 	return nil
 }
 
+func killCIUserCgroup(uid string) error {
+	path := filepath.Join("/sys/fs/cgroup/user.slice", "user-"+uid+".slice", "cgroup.kill")
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open CI user cgroup kill: %w", err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("1"); err != nil {
+		return fmt.Errorf("kill CI user cgroup: %w", err)
+	}
+	return nil
+}
+
+// killCIProcesses covers the account uid and its full subordinate range.
+// Matching all four Linux Uid fields catches a process that retained only a
+// saved CI uid and could switch back after a later job starts. Pidfds avoid
+// signalling an unrelated process if a PID is reused between scan and kill.
+func killCIProcesses(ctx context.Context, ci *user.User) error {
+	spec, err := ciFirewallSpec(ci.Username)
+	if err != nil {
+		return err
+	}
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for {
+		pids, err := ciProcessPIDs(spec.UIDs)
+		if err != nil {
+			return err
+		}
+		if len(pids) == 0 {
+			return nil
+		}
+		for _, pid := range pids {
+			fd, err := unix.PidfdOpen(pid, 0)
+			if errors.Is(err, syscall.ESRCH) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("open CI process pidfd: %w", err)
+			}
+			// A PID may have been reused between the scan and pidfd_open.
+			status, readErr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+			if errors.Is(readErr, os.ErrNotExist) || (readErr == nil && !ciStatusHasUID(status, spec.UIDs)) {
+				_ = unix.Close(fd)
+				continue
+			}
+			if readErr != nil {
+				_ = unix.Close(fd)
+				return fmt.Errorf("recheck CI process identity: %w", readErr)
+			}
+			err = unix.PidfdSendSignal(fd, syscall.SIGKILL, nil, 0)
+			_ = unix.Close(fd)
+			if err != nil && !errors.Is(err, syscall.ESRCH) {
+				return fmt.Errorf("kill CI process: %w", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return errors.New("CI account processes remain after reset")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func ciProcessPIDs(ranges []cirunner.IDRange) ([]int, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, fmt.Errorf("scan CI processes: %w", err)
+	}
+	var pids []int
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "status"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read CI process status: %w", err)
+		}
+		if ciStatusHasUID(data, ranges) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids, nil
+}
+
+func ciStatusHasUID(status []byte, ranges []cirunner.IDRange) bool {
+	for _, line := range bytes.Split(status, []byte{'\n'}) {
+		if !bytes.HasPrefix(line, []byte("Uid:")) {
+			continue
+		}
+		fields := bytes.Fields(line)
+		if len(fields) != 5 {
+			return false
+		}
+		for _, field := range fields[1:] {
+			uid, err := strconv.ParseUint(string(field), 10, 32)
+			if err != nil {
+				return false
+			}
+			for _, r := range ranges {
+				if uint32(uid) >= r.First && uint32(uid) <= r.Last {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
 func ciUserCommand(ctx context.Context, ci *user.User, args ...string) ([]byte, error) {
-	prefix := []string{"-u", ciRunnerAccount, "--", "env", "-u", "SUDO_USER", "-u", "SUDO_UID", "-u", "SUDO_GID",
-		"HOME=" + ci.HomeDir, "XDG_RUNTIME_DIR=/run/user/" + ci.Uid,
-		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + ci.Uid + "/bus"}
-	out, err := exec.CommandContext(ctx, "runuser", append(prefix, args...)...).CombinedOutput()
+	prefix := []string{"--scope", "--pipe", "--quiet", "--collect", "--slice=user-" + ci.Uid + ".slice",
+		"--uid=" + ci.Uid, "--gid=" + ci.Gid, "--setenv=HOME=" + ci.HomeDir,
+		"--setenv=XDG_RUNTIME_DIR=/run/user/" + ci.Uid,
+		"--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + ci.Uid + "/bus", "--"}
+	cmd := exec.CommandContext(ctx, "systemd-run", append(prefix, args...)...)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return out, fmt.Errorf("CI account command %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
 	}

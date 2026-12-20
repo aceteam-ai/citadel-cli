@@ -9,13 +9,19 @@ socket under `/run/citadel-ci`. The job account is not a member of the
 handoff group. The worker checks the socket server's kernel-reported UID
 before sending a JIT config.
 
-The supervisor starts Podman commands with the job account's UID and GID.
+The supervisor starts Podman commands in transient scopes under the job
+account's user slice, with that account's UID and GID. Job commands and their
+helpers do not share the root supervisor's cgroup.
 The runner slot retains its rootless engine socket for container jobs, so a
 job can start sibling containers. At supervisor start and after every slot,
-the supervisor removes every job-account container, pod, volume, network and
-image; terminates the job account's user manager and processes; wipes its
-home, runtime and slot work area; restores empty directories; and starts the
-firewall before the user manager. It verifies the engine is empty before the
+the supervisor stops the user manager, kills the whole job user slice and any
+remaining processes with the account or subordinate UID in a real, effective,
+saved or filesystem UID field, and then wipes its home, runtime and slot work
+area. This removes every job-account container, pod, volume, network and image
+without running job-controlled Podman configuration during reset. It restores
+empty directories and reapplies the firewall directly before starting the user
+manager, avoiding a restart of the supervisor's required firewall unit. It
+verifies the engine is empty before the
 next JIT mint. Disable and removal request the same reset. A failed reset
 blocks new slots and remains visible as an unreconciled slot in status.
 

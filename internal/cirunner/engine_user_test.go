@@ -11,13 +11,14 @@ func TestPodmanEngineForUserDropsCredentials(t *testing.T) {
 	if !ok {
 		t.Fatal("unexpected engine type")
 	}
-	cmd := e.command(context.Background(), "ps", "--all")
-	if cmd.SysProcAttr == nil || cmd.SysProcAttr.Credential == nil ||
-		cmd.SysProcAttr.Credential.Uid != 990 || cmd.SysProcAttr.Credential.Gid != 991 {
-		t.Fatalf("Podman command did not drop to the job account: %+v", cmd.SysProcAttr)
+	cmd, err := e.command(context.Background(), "ps", "--all")
+	if err != nil {
+		t.Fatal(err)
 	}
-	env := strings.Join(cmd.Env, "\n")
-	if !strings.Contains(env, "HOME=/var/lib/citadel-ci") || !strings.Contains(env, "XDG_RUNTIME_DIR=/run/user/990") {
-		t.Fatalf("Podman command does not point to the job account runtime")
+	args := strings.Join(cmd.Args, " ")
+	for _, want := range []string{"systemd-run", "--scope", "--slice=user-990.slice", "--uid=990", "--gid=991", "--setenv=HOME=/var/lib/citadel-ci", "--setenv=XDG_RUNTIME_DIR=/run/user/990", "podman ps --all"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("job command missing %q: %s", want, args)
+		}
 	}
 }

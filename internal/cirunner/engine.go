@@ -6,11 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
-	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 )
@@ -58,17 +55,19 @@ func NewPodmanEngineForUser(rt catalog.ContainerRuntime, uid, gid uint32, home s
 	return podmanEngine{rt: rt, uid: uid, gid: gid, home: home}
 }
 
-func (e podmanEngine) command(ctx context.Context, args ...string) *exec.Cmd {
+func (e podmanEngine) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	cmd := e.rt.EngineCommandContext(ctx, args...)
 	if e.home != "" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: e.uid, Gid: e.gid}}
-		cmd.Env = append(os.Environ(), "HOME="+e.home, "XDG_RUNTIME_DIR=/run/user/"+strconv.FormatUint(uint64(e.uid), 10))
+		return wrapPodmanUserCommand(ctx, cmd, e.uid, e.gid, e.home)
 	}
-	return cmd
+	return cmd, nil
 }
 
 func (e podmanEngine) Run(ctx context.Context, args ...string) error {
-	cmd := e.command(ctx, args...)
+	cmd, err := e.command(ctx, args...)
+	if err != nil {
+		return err
+	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -90,7 +89,10 @@ type podmanProc struct {
 }
 
 func (e podmanEngine) Start(ctx context.Context, args []string) (SlotProc, error) {
-	cmd := e.command(ctx, args...)
+	cmd, err := e.command(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
