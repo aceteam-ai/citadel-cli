@@ -176,8 +176,7 @@ func (c *Config) applyDefaults() {
 // input back, over a binary+text WebSocket. It mirrors the deskstream server's
 // mesh exposure: it listens on localhost and on any tsnet VPN listeners attached
 // via AddListener, with no application-layer auth (the tsnet mesh is the trust
-// boundary). Exactly ONE viewer may stream a given session at a time, so input is
-// never ambiguous between two viewers.
+// boundary). The newest viewer owns the stream and input for a session.
 type Server struct {
 	cfg     Config
 	session Session
@@ -190,8 +189,8 @@ type Server struct {
 	httpServer     *http.Server
 	boundAddr      string
 	extraListeners []net.Listener
-	// active maps a session id to the live viewer's claim so a second viewer of
-	// the same session is refused, and so Stop can proactively drop live viewers.
+	// active maps a session id to the newest viewer's claim. Stop can proactively
+	// drop live viewers, and old viewers cannot apply input after a takeover.
 	active map[string]*viewerClaim
 
 	activeConns int64
@@ -366,27 +365,46 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 // viewerClaim is the identity token for one live viewer of a session, held in
 // the active map so release can drop only its OWN claim.
-type viewerClaim struct{ cancel context.CancelFunc }
+type viewerClaim struct {
+	cancel     context.CancelFunc
+	superseded atomic.Bool
+}
 
-// claim registers a viewer for a session id, refusing a second viewer of the
-// same session. Returns nil, false if the session is already being streamed.
-func (s *Server) claim(id string, cancel context.CancelFunc) (*viewerClaim, bool) {
+// claim atomically replaces the prior viewer. The old stream is cancelled, but
+// the session stays attached so explicit driver handoff survives takeover.
+func (s *Server) claim(id string, cancel context.CancelFunc) *viewerClaim {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.active[id]; exists {
-		return nil, false
+	if old := s.active[id]; old != nil {
+		old.superseded.Store(true)
+		old.cancel()
+	} else {
+		s.session.MarkAttached(id)
 	}
 	vc := &viewerClaim{cancel: cancel}
 	s.active[id] = vc
-	return vc, true
+	return vc
 }
 
-// release drops a session's claim, but only if it still points at THIS viewer's
-// claim -- so a viewer tearing down cannot evict a different live claim.
+// release detaches only the current viewer. An older stream's cleanup must not
+// undo the new viewer's attached state.
 func (s *Server) release(id string, vc *viewerClaim) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, ok := s.active[id]; ok && cur == vc {
 		delete(s.active, id)
+		s.session.MarkDetached(id)
 	}
+}
+
+// withViewer serializes a viewer operation with takeover. Once claim replaces
+// the token, no input from the older connection can reach the session.
+func (s *Server) withViewer(id string, vc *viewerClaim, action func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active[id] != vc {
+		return false
+	}
+	action()
+	return true
 }

@@ -102,9 +102,8 @@ func (h *frameHolder) peek() []byte {
 // handleStream serves one viewer: it attaches CDP screencast to the addressed
 // session, streams JPEG frames to the viewer, and forwards the viewer's input
 // back to the session. Every exit path tears the CDP attachment down (defer
-// Close), flips the session out of "attached" (defer MarkDetached), and frees the
-// single-viewer claim (defer release) -- so no CDP attachment and no stuck
-// "attached" state can leak.
+// Close) and releases its viewer claim. Only the current viewer's release
+// detaches the session, so a takeover preserves explicit driver state.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 
@@ -143,17 +142,19 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	actSess, _ := s.session.(SessionActivity)
 	var lastViewerInput atomic.Int64 // unix nanos of the latest viewer input; 0 = none
 
-	// Single-viewer gate: refuse a second viewer so input is never ambiguous.
-	// Claim BEFORE MarkAttached so a refused second viewer never touches state.
-	vc, claimed := s.claim(id, cancel)
-	if !claimed {
-		s.rejectViewer(conn, "session already has a viewer")
+	vc := s.claim(id, cancel)
+	defer s.release(id, vc)
+	defer func() {
+		if vc.superseded.Load() {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+			_ = conn.WriteJSON(map[string]string{"type": "superseded"})
+			_ = conn.WriteMessage(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, "superseded"))
+		}
+	}()
+	if ctx.Err() != nil {
 		return
 	}
-	defer s.release(id, vc)
-
-	s.session.MarkAttached(id)
-	defer s.session.MarkDetached(id)
 
 	atomic.AddInt64(&s.totalConns, 1)
 	atomic.AddInt64(&s.activeConns, 1)
@@ -250,6 +251,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 			if mt == websocket.TextMessage {
 				if m, ok := parseInputMessage(data); ok {
+					if !s.withViewer(id, vc, func() {}) {
+						return
+					}
 					// Any recognized input marks the viewer ACTIVE for the pacing
 					// window, whether or not it has control (observing counts).
 					lastViewerInput.Store(time.Now().UnixNano())
@@ -281,7 +285,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						}
 						go func(m InputMessage) {
 							defer effectBusy.Store(false)
-							if reason := esess.DecideHeldEffect(id, m.EffectID, m.Decision == "allow"); reason != "" {
+							var reason string
+							if !s.withViewer(id, vc, func() { reason = esess.DecideHeldEffect(id, m.EffectID, m.Decision == "allow") }) {
+								return
+							}
+							if reason != "" {
 								pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, Error: reason})
 								return
 							}
@@ -289,7 +297,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						}(m)
 						continue
 					}
-					if !s.session.ViewerHasControl(id) {
+					controlled := false
+					if !s.withViewer(id, vc, func() { controlled = s.session.ViewerHasControl(id) }) || !controlled {
 						continue
 					}
 					switch m.Type {
@@ -298,7 +307,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						if c == nil {
 							continue
 						}
-						result, err := c.selectAt(m)
+						var result map[string]any
+						var err error
+						if !s.withViewer(id, vc, func() { result, err = c.selectAt(m) }) {
+							return
+						}
 						if err != nil {
 							s.logger.Printf("viewer select failed: %v", err)
 						}
@@ -340,7 +353,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						}
 						go func(m InputMessage) {
 							defer attachBusy.Store(false)
-							reason := fsess.AttachStagedFile(ctx, id, m.BackendNodeID, m.StagedName)
+							var reason string
+							if !s.withViewer(id, vc, func() { reason = fsess.AttachStagedFile(ctx, id, m.BackendNodeID, m.StagedName) }) {
+								return
+							}
 							if reason != "" {
 								push(FileAttachResult{Type: FileAttachResultType, Error: reason})
 								return
@@ -352,10 +368,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 							continue
 						}
 						var terr error
-						if m.Type == InputTypeTargetSwitch {
-							terr = tsess.SwitchTarget(id, m.Target)
-						} else {
-							terr = tsess.CloseTarget(id, m.Target)
+						if !s.withViewer(id, vc, func() {
+							if m.Type == InputTypeTargetSwitch {
+								terr = tsess.SwitchTarget(id, m.Target)
+							} else {
+								terr = tsess.CloseTarget(id, m.Target)
+							}
+						}) {
+							return
 						}
 						if terr != nil {
 							s.logger.Printf("viewer %s failed: %v", m.Type, terr)
@@ -365,8 +385,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						default:
 						}
 					default:
-						if c := current.Load(); c != nil {
-							s.dispatchInput(c, m)
+						if !s.withViewer(id, vc, func() {
+							if c := current.Load(); c != nil {
+								s.dispatchInput(c, m)
+							}
+						}) {
+							return
 						}
 					}
 				}
