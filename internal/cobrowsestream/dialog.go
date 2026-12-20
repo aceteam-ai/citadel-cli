@@ -85,11 +85,12 @@ func (c *cdpClient) decideDialog(id, decision, promptText string) string {
 		c.dialogMu.Unlock()
 		return "busy"
 	}
+	isPrompt := c.pendingDialog.DialogType == "prompt"
 	c.dialogBusy = true
 	c.dialogMu.Unlock()
 
 	params := map[string]any{"accept": decision == "accept"}
-	if decision == "accept" {
+	if decision == "accept" && isPrompt {
 		params["promptText"] = promptText
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
