@@ -62,6 +62,10 @@ var ErrEgressRefused = errors.New("destination refused by the co-browse egress g
 type EgressGuardOptions struct {
 	Resolve Resolver
 	Dial    func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Listener accepts proxy connections. A workspace can supply an owner-only
+	// Unix listener so its networkless container has no host TCP route. The
+	// caller owns the socket path and must remove it after Close.
+	Listener net.Listener
 	// OnRefused, when set, is called once per refused request with the scheme
 	// ("http" for a forwarded request, "https" for a CONNECT tunnel) and the
 	// lower-cased host, without port, path or query. It runs on the request's
@@ -95,9 +99,15 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 		dial = d.DialContext
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, fmt.Errorf("start co-browse egress guard: %w", err)
+	ln := o.Listener
+	if ln == nil {
+		var err error
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, fmt.Errorf("start co-browse egress guard: %w", err)
+		}
+	} else if _, ok := ln.(*net.UnixListener); !ok {
+		return nil, fmt.Errorf("start co-browse egress guard: supplied listener must be a Unix socket")
 	}
 	var tok [12]byte
 	if _, err := rand.Read(tok[:]); err != nil {
