@@ -213,6 +213,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	current.Store(cdp)
 	defer func() {
 		if c := current.Load(); c != nil {
+			c.dismissDialog()
 			c.stopScreencast()
 			c.Close()
 		}
@@ -286,6 +287,29 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 								return
 							}
 							pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, OK: true, EffectID: m.EffectID, Decision: m.Decision})
+						}(m)
+						continue
+					}
+					if m.Type == InputTypeDialogDecision {
+						// Native dialogs block page input. The attached human can
+						// answer one even while the agent holds page control.
+						go func(m InputMessage) {
+							result := DialogDecisionResult{Type: DialogDecisionResultType}
+							c := current.Load()
+							if c == nil {
+								result.Error = "page_unavailable"
+							} else if reason := c.decideDialog(m.DialogID, m.Decision, m.PromptText); reason != "" {
+								result.Error = reason
+							} else {
+								result.OK = true
+							}
+							b, _ := json.Marshal(result)
+							var msg map[string]any
+							_ = json.Unmarshal(b, &msg)
+							select {
+							case uiMessages <- msg:
+							case <-ctx.Done():
+							}
 						}(m)
 						continue
 					}
@@ -473,6 +497,31 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if hasChooser && !sendFileChooser() {
 		return
 	}
+	var lastDialog []byte
+	sendDialog := func() bool {
+		msg := DialogMessage{Type: DialogType}
+		if c := current.Load(); c != nil {
+			msg = c.dialogSnapshot()
+		}
+		b, merr := json.Marshal(msg)
+		if !msg.Pending && len(lastDialog) == 0 {
+			return true
+		}
+		if merr != nil || bytes.Equal(b, lastDialog) {
+			return true
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			return false
+		}
+		lastDialog = b
+		return true
+	}
+	if !sendDialog() {
+		return
+	}
+	dialogTick := time.NewTicker(200 * time.Millisecond)
+	defer dialogTick.Stop()
 	lastCaptureAvailable := true
 	sendCaptureState := func() bool {
 		c := current.Load()
@@ -511,6 +560,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			// reach the refused page while the write is in flight.
 			holder.advance()
 			if old := current.Swap(nil); old != nil {
+				old.dismissDialog()
 				old.stopScreencast()
 				old.Close()
 			}
@@ -524,6 +574,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			// mask pass leaves the viewer waiting rather than on the old page.
 			epoch = holder.advance()
 			if old := current.Swap(nil); old != nil {
+				old.dismissDialog()
 				old.stopScreencast()
 				old.Close()
 			}
@@ -556,6 +607,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-captureTick.C:
 			if !sendCaptureState() {
+				return
+			}
+		case <-dialogTick.C:
+			if !sendDialog() {
 				return
 			}
 		case msg := <-uiMessages:
