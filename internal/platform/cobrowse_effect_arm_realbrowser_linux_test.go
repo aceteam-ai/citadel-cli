@@ -42,19 +42,20 @@ func TestCobrowseRealBrowserMidSessionEffectArmPreservesPage(t *testing.T) {
 	}
 	t.Cleanup(func() { startSessionEgressGuard = previous })
 	m := newRealEnv(t).manager()
-	st, err := m.StartSessionWithEffectStandby("http://allowed.test/", nil, false, 0, 0)
+	m.SetEgressRequired(func() bool { return true })
+	st, err := m.StartSession("http://allowed.test/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Stop(st.ID) }()
-	if st.EffectGuard != "standby_v1" {
-		t.Fatalf("standby status = %q", st.EffectGuard)
+	if st.EffectGuard != "" {
+		t.Fatalf("unarmed status = %q", st.EffectGuard)
 	}
 	if !waitEffectProbe(10*time.Second, func() bool {
 		got, err := m.ExtractBounded(st.ID, "#save", nil, 100)
 		return err == nil && got.Text == "Save"
 	}) {
-		t.Fatal("standby page did not load")
+		t.Fatal("proxied page did not load")
 	}
 	s, err := m.sessionForAction(st.ID)
 	if err != nil {
@@ -77,7 +78,7 @@ func TestCobrowseRealBrowserMidSessionEffectArmPreservesPage(t *testing.T) {
 	s.mu.Lock()
 	after := s.proc.browserPID
 	s.mu.Unlock()
-	if before != after || armed.EffectGuard != "held_effects_v1" {
+	if before != after || armed.EffectGuard != "held_effects_v1" || armed.EffectApprovalID != "approved-grant" {
 		t.Fatalf("arm restarted browser or did not enable guard: pid %d to %d, status %q", before, after, armed.EffectGuard)
 	}
 	pin, err = s.pinAction()
