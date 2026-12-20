@@ -23,6 +23,12 @@ var errEffectWatcherUnavailable = errors.New("browser effect guard is unavailabl
 
 var ErrEffectGuardUnavailable = errors.New("effect_guard_unavailable")
 var ErrEffectPending = errors.New("effect_pending")
+var ErrExternalProtocolProofRequired = errors.New("effect guard requires a native blocked external-protocol launch test on this host")
+
+// No host is enabled by default. A platform-specific blocked-launch fixture
+// must pass on that OS before its implementation may replace this function.
+// Tests of request interception substitute it without claiming host proof.
+var externalProtocolLaunchProven = func() bool { return false }
 
 // ErrEffectGuardGap requires the caller to use individual action approval.
 var ErrEffectGuardGap = errors.New("browser effect guard cannot cover this page; use individual action approval")

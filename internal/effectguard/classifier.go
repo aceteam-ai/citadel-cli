@@ -65,7 +65,7 @@ func Classify(f RequestFacts) Decision {
 		return Refuse
 	}
 	switch f.ResourceType {
-	case "Ping", "CSPViolationReport", "Report":
+	case "Ping", "CSPViolationReport", "Report", "Prefetch":
 		return Refuse
 	}
 	method := strings.ToUpper(f.Method)

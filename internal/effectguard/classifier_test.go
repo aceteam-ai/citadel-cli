@@ -23,6 +23,8 @@ func TestClassify(t *testing.T) {
 		{"preflight", RequestFacts{Method: "OPTIONS", URL: "https://other.example.org/", CORSPreflight: true, GrantedSites: grants}, Allow},
 		{"ordinary options", RequestFacts{Method: "OPTIONS", URL: "https://other.example.org/", GrantedSites: grants}, Hold},
 		{"ping", RequestFacts{Method: "POST", URL: "https://shop.example.com/ping", ResourceType: "Ping", GrantedSites: grants}, Refuse},
+		{"prefetch", RequestFacts{Method: "GET", URL: "https://shop.example.com/pay", ResourceType: "Prefetch", TopLevelKnown: true, GrantedSites: grants}, Refuse},
+		{"browser report", RequestFacts{Method: "POST", URL: "https://shop.example.com/report", ResourceType: "Report", GrantedSites: grants}, Refuse},
 		{"non web", RequestFacts{Method: "GET", URL: "file:///tmp/x", GrantedSites: grants}, Refuse},
 	}
 	for _, tt := range tests {
