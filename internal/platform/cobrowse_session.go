@@ -139,9 +139,8 @@ type CobrowseSessionStatus struct {
 	// and would append instead of replace. Reported only by non-tracking
 	// sessions, like FileUploadPageFence.
 	InputEdit string `json:"input_edit,omitempty"`
-	// Egress is EgressPublicOnly when every browser connection goes through an
-	// egress guard that refuses loopback, private, link-local and mesh
-	// addresses (citadel-cli#1867 C4b); absent when the session has no guard.
+	// Egress is public_only for a filtered proxy, proxy_only for an effect
+	// guard's routing proxy, and absent when the session has no proxy.
 	Egress string `json:"egress,omitempty"`
 	// PageText and PasswordField are page content signals for the platform's
 	// login-wall detection (aceteam#13773). Set only by WithPageSignals on a
@@ -332,8 +331,7 @@ type cobrowseSession struct {
 	id        string
 	profile   string
 	startedAt time.Time
-	// egress is EgressPublicOnly when the browser runs behind its own egress
-	// guard (set once at launch, guarded by mu); empty otherwise.
+	// egress records the proxy mode (set once at launch, guarded by mu).
 	egress            string
 	effectWanted      bool
 	downloadDeny      bool
@@ -761,6 +759,9 @@ func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, pr
 		}
 		return CobrowseSessionStatus{}, err
 	}
+	if err := m.stopIfUnguarded(s); err != nil {
+		return CobrowseSessionStatus{}, err
+	}
 
 	// A concurrent Stop/StopAll (e.g. node shutdown mid-launch) may have removed this
 	// session from the map while the browser was still starting. teardown() then saw
@@ -797,7 +798,7 @@ func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, pr
 		if err != nil {
 			_ = m.Stop(id)
 			if guarded {
-				return CobrowseSessionStatus{}, fmt.Errorf("public-only session could not open its start page: %w", err)
+				return CobrowseSessionStatus{}, fmt.Errorf("guarded session could not open its start page: %w", err)
 			}
 			return CobrowseSessionStatus{}, fmt.Errorf("download-deny session could not open its start page: %w", err)
 		}
@@ -860,13 +861,14 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// decided before the container choice: a guarded session runs on the host,
 	// and the chooser is not consulted at all, because consulting it first can
 	// pull an image the guarded session will never use (citadel-cli#1894).
-	publicOnly := m.egressRequiredNow() || s.effectWanted
+	nodePublicOnly := m.egressRequiredNow()
+	guardNeeded := nodePublicOnly || s.effectWanted
 	// A container session mounts only <session>/profile, so the profile working
 	// copy lives there; everything else stays out of the container's reach.
 	useContainer := false
 	workDir := s.profile
 	if ch, ok := activeBrowserRunner.(containerChooser); ok {
-		if publicOnly {
+		if guardNeeded {
 			// The note only matters where a container runtime could have been
 			// chosen: a local-mode manager or a node without a configured
 			// container runner never pulls, so the note would be noise.
@@ -920,8 +922,8 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	lo.UseContainer = useContainer
 	lo.DownloadDeny = s.downloadDeny
 	var guard *browserurl.EgressGuard
-	if publicOnly {
-		g, err := startEgressForLaunch(s.id, &lo, s.effectWanted)
+	if guardNeeded {
+		g, err := startEgressForLaunch(s.id, &lo, s.effectWanted, nodePublicOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -965,7 +967,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 			proc.browserID = id
 		}
 	}
-	// Public-only: prove the browser really sends traffic through its guard
+	// Prove the browser really sends traffic through its guard
 	// before the session becomes usable (a managed proxy policy could route
 	// it elsewhere). Stopping the proc also closes the guard. This runs
 	// before the page set below exists, so the canary's short-lived tab is
@@ -998,7 +1000,10 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	s.state = SessionRunning
 	s.persistent = enc != nil
 	if guard != nil {
-		s.egress = EgressPublicOnly
+		s.egress = EgressProxyOnly
+		if nodePublicOnly {
+			s.egress = EgressPublicOnly
+		}
 	}
 	s.mu.Unlock()
 	s.startChooserWatch(proc.debugPort)
@@ -1009,9 +1014,8 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	}
 	if guard != nil {
 		go m.watchGuard(s.id, guard.Failed(), guardStopped)
-	} else {
-		m.startEgressSweep()
 	}
+	m.startEgressSweep()
 	return proc, nil
 }
 
