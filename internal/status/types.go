@@ -198,7 +198,7 @@ type CIJobFacts struct {
 	RunnerID      int64     `json:"runner_id,omitempty"`
 	RunnerName    string    `json:"runner_name"`
 	Repo          string    `json:"repo,omitempty"`
-	WorkflowRunID int64     `json:"workflow_run_id,omitempty"`
+	WorkflowRunID int64     `json:"run_id,omitempty"`
 	RunAttempt    int       `json:"run_attempt,omitempty"`
 	Job           string    `json:"job,omitempty"`
 	JobID         int64     `json:"job_id,omitempty"`

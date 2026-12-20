@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
+	"path/filepath"
 	"strings"
 )
 
@@ -16,14 +16,15 @@ import (
 // device-authed channel; the control plane decides labels and scope from the
 // node's ci-runner policy.
 const (
-	ciRunnerJITPathFormat     = "/api/fabric/nodes/%s/ci-runner/jit"
-	ciRunnerReleasePathFormat = "/api/fabric/nodes/%s/ci-runner/release"
+	ciRunnerJITPath     = "/api/fabric/ci-runner/jit-config"
+	ciRunnerReleasePath = "/api/fabric/ci-runner/release"
 	// ciRunnerMaxResponse bounds the broker's reply. A JIT config is a few KiB.
 	ciRunnerMaxResponse = 256 << 10
 )
 
 // CIRunnerMintRequest is the JIT mint request body.
 type CIRunnerMintRequest struct {
+	Repo       string `json:"repo"`
 	Slot       string `json:"slot"`
 	WorkFolder string `json:"work_folder"`
 	OS         string `json:"os"`
@@ -50,16 +51,19 @@ type CIRunnerReleaseRequest struct {
 // through doRequest: that path debug-logs response bodies, and this body is a
 // credential. Neither the request nor the response body is ever logged, and
 // errors carry only the status and the broker's short error string.
-func (c *Client) MintCIRunnerJIT(ctx context.Context, nodeID string, req CIRunnerMintRequest) (CIRunnerMintResponse, error) {
+func (c *Client) MintCIRunnerJIT(ctx context.Context, req CIRunnerMintRequest) (CIRunnerMintResponse, error) {
 	var out CIRunnerMintResponse
-	body, err := c.ciRunnerPost(ctx, fmt.Sprintf(ciRunnerJITPathFormat, url.PathEscape(nodeID)), req)
+	if req.Repo == "" || req.Slot == "" || !filepath.IsAbs(req.WorkFolder) || req.OS == "" || req.Arch == "" {
+		return out, fmt.Errorf("ci-runner broker: incomplete mint request")
+	}
+	body, err := c.ciRunnerPost(ctx, ciRunnerJITPath, req)
 	if err != nil {
 		return out, err
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return CIRunnerMintResponse{}, fmt.Errorf("ci-runner broker: malformed mint response")
 	}
-	if out.EncodedJITConfig == "" || out.RunnerName == "" {
+	if out.EncodedJITConfig == "" || out.RunnerID <= 0 || out.RunnerName == "" {
 		return CIRunnerMintResponse{}, fmt.Errorf("ci-runner broker: incomplete mint response")
 	}
 	return out, nil
@@ -67,15 +71,20 @@ func (c *Client) MintCIRunnerJIT(ctx context.Context, nodeID string, req CIRunne
 
 // ReleaseCIRunner asks the control plane to delete an idle runner
 // registration the node retired. Best effort on the caller's side.
-func (c *Client) ReleaseCIRunner(ctx context.Context, nodeID string, req CIRunnerReleaseRequest) error {
-	_, err := c.ciRunnerPost(ctx, fmt.Sprintf(ciRunnerReleasePathFormat, url.PathEscape(nodeID)), req)
+func (c *Client) ReleaseCIRunner(ctx context.Context, req CIRunnerReleaseRequest) error {
+	if req.RunnerID <= 0 {
+		return fmt.Errorf("ci-runner broker: invalid runner id")
+	}
+	switch req.Reason {
+	case "retired_idle", "role_disabled", "policy_changed", "arm_failed":
+	default:
+		return fmt.Errorf("ci-runner broker: invalid release reason")
+	}
+	_, err := c.ciRunnerPost(ctx, ciRunnerReleasePath, req)
 	return err
 }
 
 func (c *Client) ciRunnerPost(ctx context.Context, path string, payload any) ([]byte, error) {
-	if nodeIDMissing(path) {
-		return nil, fmt.Errorf("ci-runner broker: no node id")
-	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -103,8 +112,6 @@ func (c *Client) ciRunnerPost(ctx context.Context, path string, payload any) ([]
 	}
 	return body, nil
 }
-
-func nodeIDMissing(path string) bool { return strings.Contains(path, "/nodes//") }
 
 // brokerErrorText extracts the broker's short error string from a refusal
 // body. Nothing else from the body is ever surfaced.

@@ -1,76 +1,29 @@
-// Package cirunner is the node half of the Citadel-managed CI runner role
-// (citadel-cli#1532, slice S1 #1536).
-//
-// Three processes take part, each with one job:
-//
-//   - The control plane owns the policy (a desired-module row keyed
-//     ModuleName) and the runner broker that mints single-use JIT runner
-//     configs. Nodes never hold a registration credential.
-//   - The worker (the node's `citadel work`, running as the worker account)
-//     converges the policy as a native module, asks the broker for one JIT
-//     config per warm slot, and hands it to the supervisor over the handoff
-//     socket. It never runs a CI container itself.
-//   - The supervisor (`citadel ci-runner serve`, running as the dedicated CI
-//     account) runs one ephemeral runner container per slot under that
-//     account's rootless Podman, and reports slot state and per-job facts back
-//     over the same socket.
-//
-// The JIT config lives only in process memory and on the runner container's
-// stdin. It is never written to disk, never placed in argv or in the engine's
-// stored container config, and never logged.
+// Package cirunner implements the node half of the native CI runner role.
 package cirunner
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
-	"sort"
-	"strconv"
 	"strings"
 )
 
-// ModuleName is the desired-module key (and requested source) of the native
-// ci-runner module. A catalog module can never use this name: the module
-// adapter routes it to the native adapter before any catalog resolution.
 const ModuleName = "ci-runner"
 
-// IsModuleSource reports whether a desired-module source (or key) names the
-// native ci-runner module.
 func IsModuleSource(source string) bool {
 	s := strings.TrimSpace(source)
 	return s == ModuleName || s == "native:"+ModuleName
 }
 
-// Policy roles (design section 2). S1 implements RoleRunner only; RoleARC is
-// accepted and reported but runs nothing on the node (the cluster reconciler
-// owns ARC members, S3).
 const (
-	RoleNone   = "none"
-	RoleRunner = "runner"
-	RoleARC    = "arc"
+	RoleNone       = "none"
+	RoleRunner     = "runner"
+	RoleARC        = "arc"
+	MaxJobsCeiling = 8
 )
 
-// Policy config keys on the desired-module row. The row's config is a flat
-// string map (fabric DesiredModule.config), so list values are comma
-// separated and nested blocks (guards, quirks) travel as JSON text that S1
-// carries but does not act on.
-const (
-	KeyRole    = "role"
-	KeyEnabled = "enabled"
-	KeyPools   = "pools"
-	KeyMaxJobs = "max_jobs"
-	KeySite    = "site"
-	KeyRepos   = "repos"
-	KeyGuards  = "guards"
-	KeyQuirks  = "quirks"
-	KeyImage   = "runner_image"
-)
-
-// MaxJobsCeiling bounds max_jobs on one node regardless of policy. The
-// supervisor enforces its own cap as well (SupervisorConfig.MaxSlots).
-const MaxJobsCeiling = 8
-
-// Policy is the parsed ci-runner desired-module config.
 type Policy struct {
 	Role    string
 	Enabled bool
@@ -78,125 +31,127 @@ type Policy struct {
 	MaxJobs int
 	Site    string
 	Repos   []string
-	// Image overrides the default runner image. It must be pinned by digest.
-	Image string
-	// Guards and Quirks are carried verbatim for S2/S3; S1 does not act on them.
-	Guards string
-	Quirks string
+	Image   string
+	Guards  string
+	Quirks  string
 }
 
 var (
-	poolRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	siteRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	poolRe  = regexp.MustCompile(`^arc-runner-[a-z0-9][a-z0-9-]{0,40}$`)
+	siteRe  = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 	repoRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$`)
 	imageRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._/:-]*@sha256:[a-f0-9]{64}$`)
 )
 
-// ParsePolicy validates a desired-module config map. Unknown keys are
-// rejected so a typo in the control plane does not silently mean "default".
+// Strict wire types make new control-plane policy fields fail closed until
+// the node understands them. S1 carries guards but does not enforce them.
+type policyWire struct {
+	Role        string      `json:"role"`
+	Enabled     bool        `json:"enabled"`
+	Pools       []string    `json:"pools"`
+	MaxJobs     int         `json:"max_jobs"`
+	Site        string      `json:"site"`
+	Repos       []string    `json:"repos"`
+	RunnerImage string      `json:"runner_image,omitempty"`
+	Guards      *guardsWire `json:"guards,omitempty"`
+	Quirks      *quirksWire `json:"quirks,omitempty"`
+}
+
+type guardsWire struct {
+	Thermal *struct {
+		CPUMax    int  `json:"cpu_max_c"`
+		CPUResume int  `json:"cpu_resume_c"`
+		GPUMax    int  `json:"gpu_max_c"`
+		GPUResume int  `json:"gpu_resume_c"`
+		Required  bool `json:"required"`
+	} `json:"thermal,omitempty"`
+	OwnerActive *struct {
+		IdleMinutes int `json:"idle_minutes"`
+	} `json:"owner_active,omitempty"`
+	GPUWorkload *struct {
+		PausePools []string `json:"pause_pools"`
+	} `json:"gpu_workload,omitempty"`
+	MemoryHeadroomGB float64 `json:"memory_headroom_gb,omitempty"`
+	Windows          []struct {
+		Start      string `json:"start"`
+		End        string `json:"end"`
+		Reason     string `json:"reason"`
+		Recurrence string `json:"recurrence"`
+	} `json:"windows,omitempty"`
+	DrainDeadlineMinutes int `json:"drain_deadline_minutes,omitempty"`
+}
+
+type quirksWire struct {
+	AppArmor string `json:"apparmor,omitempty"`
+}
+
+func decodeStrict(raw []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return fmt.Errorf("trailing policy JSON")
+	}
+	return nil
+}
+
+// ParsePolicy reads the versioned desired-module config. The broker owns
+// authorization; node-side validation prevents malformed rows from arming.
 func ParsePolicy(config map[string]string) (Policy, error) {
-	p := Policy{Role: RoleRunner, Enabled: true, MaxJobs: 1}
-	known := map[string]bool{
-		KeyRole: true, KeyEnabled: true, KeyPools: true, KeyMaxJobs: true, KeySite: true,
-		KeyRepos: true, KeyGuards: true, KeyQuirks: true, KeyImage: true,
+	if len(config) != 2 || config["policy_version"] != "1" || config["policy"] == "" {
+		return Policy{}, fmt.Errorf("ci-runner policy: expected policy_version 1 and policy JSON only")
 	}
-	keys := make([]string, 0, len(config))
-	for k := range config {
-		keys = append(keys, k)
+	var w policyWire
+	if err := decodeStrict([]byte(config["policy"]), &w); err != nil {
+		return Policy{}, fmt.Errorf("ci-runner policy: invalid policy JSON: %w", err)
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if !known[k] {
-			return Policy{}, fmt.Errorf("ci-runner policy: unknown key %q", k)
+	if w.Role != RoleNone && w.Role != RoleRunner && w.Role != RoleARC {
+		return Policy{}, fmt.Errorf("ci-runner policy: invalid role")
+	}
+	if w.MaxJobs < 1 || w.MaxJobs > MaxJobsCeiling {
+		return Policy{}, fmt.Errorf("ci-runner policy: invalid max_jobs")
+	}
+	if !siteRe.MatchString(w.Site) {
+		return Policy{}, fmt.Errorf("ci-runner policy: invalid site")
+	}
+	if len(w.Pools) > 16 || len(w.Repos) > 16 {
+		return Policy{}, fmt.Errorf("ci-runner policy: too many pools or repos")
+	}
+	for _, name := range w.Pools {
+		if !poolRe.MatchString(name) {
+			return Policy{}, fmt.Errorf("ci-runner policy: invalid pool")
 		}
 	}
-	if v, ok := config[KeyRole]; ok {
-		switch r := strings.TrimSpace(v); r {
-		case RoleNone, RoleRunner, RoleARC:
-			p.Role = r
-		default:
-			return Policy{}, fmt.Errorf("ci-runner policy: role %q is not one of none, runner, arc", v)
+	for _, name := range w.Repos {
+		if !repoRe.MatchString(name) {
+			return Policy{}, fmt.Errorf("ci-runner policy: invalid repo")
 		}
 	}
-	if v, ok := config[KeyEnabled]; ok {
-		b, err := strconv.ParseBool(strings.TrimSpace(v))
-		if err != nil {
-			return Policy{}, fmt.Errorf("ci-runner policy: enabled %q is not a boolean", v)
-		}
-		p.Enabled = b
+	if w.RunnerImage != "" && !imageRe.MatchString(w.RunnerImage) {
+		return Policy{}, fmt.Errorf("ci-runner policy: runner_image must be pinned by sha256 digest")
 	}
-	if v, ok := config[KeyMaxJobs]; ok {
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil || n < 0 || n > MaxJobsCeiling {
-			return Policy{}, fmt.Errorf("ci-runner policy: max_jobs %q must be an integer from 0 to %d", v, MaxJobsCeiling)
-		}
-		p.MaxJobs = n
+	if w.Role == RoleRunner && (len(w.Pools) == 0 || len(w.Repos) == 0) {
+		return Policy{}, fmt.Errorf("ci-runner policy: runner role needs pools and repos")
 	}
-	pools, err := splitList(config[KeyPools], poolRe, "pool")
-	if err != nil {
-		return Policy{}, err
+	if w.Role == RoleARC && len(w.Pools) == 0 {
+		return Policy{}, fmt.Errorf("ci-runner policy: arc role needs pools")
 	}
-	p.Pools = pools
-	repos, err := splitList(config[KeyRepos], repoRe, "repo")
-	if err != nil {
-		return Policy{}, err
-	}
-	p.Repos = repos
-	if v := strings.TrimSpace(config[KeySite]); v != "" {
-		if !siteRe.MatchString(v) {
-			return Policy{}, fmt.Errorf("ci-runner policy: site %q is not a lowercase label", v)
-		}
-		p.Site = v
-	}
-	if v := strings.TrimSpace(config[KeyImage]); v != "" {
-		if !imageRe.MatchString(v) {
-			return Policy{}, fmt.Errorf("ci-runner policy: runner_image must be pinned by sha256 digest")
-		}
-		p.Image = v
-	}
-	for _, k := range []string{KeyGuards, KeyQuirks} {
-		v := strings.TrimSpace(config[k])
-		if v != "" && !json.Valid([]byte(v)) {
-			return Policy{}, fmt.Errorf("ci-runner policy: %s is not valid JSON", k)
-		}
-	}
-	p.Guards = strings.TrimSpace(config[KeyGuards])
-	p.Quirks = strings.TrimSpace(config[KeyQuirks])
-	if p.Role == RoleRunner && p.Enabled && p.MaxJobs > 0 && len(p.Pools) == 0 {
-		return Policy{}, fmt.Errorf("ci-runner policy: an enabled runner role needs at least one pool")
-	}
+	p := Policy{Role: w.Role, Enabled: w.Enabled, Pools: w.Pools, MaxJobs: w.MaxJobs, Site: w.Site, Repos: w.Repos, Image: w.RunnerImage}
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(config["policy"]), &raw)
+	p.Guards = string(raw["guards"])
+	p.Quirks = string(raw["quirks"])
 	return p, nil
 }
 
-// RunsSlots reports whether this policy asks the node to run runner slots.
 func (p Policy) RunsSlots() bool {
-	return p.Role == RoleRunner && p.Enabled && p.MaxJobs > 0 && len(p.Pools) > 0
+	return p.Role == RoleRunner && p.Enabled && p.MaxJobs > 0 && len(p.Pools) > 0 && len(p.Repos) > 0
 }
-
-// RunnerImage returns the image slots run: the policy override or the
-// ARC-pinned default.
 func (p Policy) RunnerImage() string {
 	if p.Image != "" {
 		return p.Image
 	}
 	return DefaultRunnerImage
-}
-
-func splitList(raw string, re *regexp.Regexp, what string) ([]string, error) {
-	var out []string
-	seen := map[string]bool{}
-	for _, part := range strings.Split(raw, ",") {
-		v := strings.TrimSpace(part)
-		if v == "" {
-			continue
-		}
-		if !re.MatchString(v) {
-			return nil, fmt.Errorf("ci-runner policy: %s %q is not a valid name", what, v)
-		}
-		if !seen[v] {
-			seen[v] = true
-			out = append(out, v)
-		}
-	}
-	return out, nil
 }

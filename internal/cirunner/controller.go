@@ -14,10 +14,10 @@ import (
 )
 
 // MintRequest is what the worker asks the broker for: one single-use JIT
-// runner config for one slot. Labels, runner group and repository scope are
-// decided by the control plane from the node's policy; the node cannot
-// choose them.
+// runner config for one slot. The requested repository must be allowed by
+// the control plane policy; labels and runner group are broker decisions.
 type MintRequest struct {
+	Repo       string
 	SlotID     string
 	WorkFolder string
 	OS         string
@@ -330,7 +330,7 @@ func (c *Controller) Tick(ctx context.Context) {
 	if len(failed) > 0 {
 		// A slot that dies before taking a job would otherwise be re-minted
 		// every pass: back off, and give the unused registrations back.
-		c.releaseRunners(ctx, failed, "exited_before_job")
+		c.releaseRunners(ctx, failed, "arm_failed")
 		c.bumpBackoff()
 		snap.LastError = "a runner slot exited before taking a job; retrying with backoff"
 	}
@@ -425,12 +425,16 @@ func (c *Controller) retireOne(ctx context.Context, s SlotStatus, reason string)
 }
 
 func (c *Controller) arm(ctx context.Context, pol Policy, st *SupervisorStatus) error {
+	if len(pol.Repos) == 0 {
+		return fmt.Errorf("ci-runner: policy has no repository")
+	}
 	id := c.cfg.NewSlotID()
 	if !ValidSlotID(id) {
 		return errors.New("ci-runner: generated an invalid slot id")
 	}
 	budget := BudgetFor(pol.Pools)
 	res, err := c.cfg.Broker.Mint(ctx, MintRequest{
+		Repo:       pol.Repos[0],
 		SlotID:     id,
 		WorkFolder: filepath.Join(st.SlotsRoot, id, "work"),
 		OS:         c.cfg.OS,

@@ -1,0 +1,24 @@
+{
+  "policy_version": "1",
+  "policy": {
+    "role": "runner",
+    "enabled": true,
+    "pools": ["arc-runner-set"],
+    "max_jobs": 1,
+    "site": "test",
+    "repos": ["aceteam-ai/aceteam"],
+    "guards": {
+      "thermal": {"cpu_max_c": 85, "cpu_resume_c": 70, "gpu_max_c": 83, "gpu_resume_c": 70, "required": false},
+      "owner_active": {"idle_minutes": 10},
+      "gpu_workload": {"pause_pools": []},
+      "memory_headroom_gb": 2,
+      "windows": [],
+      "drain_deadline_minutes": 30
+    },
+    "quirks": {"apparmor": "default"}
+  },
+  "mint_path": "/api/fabric/ci-runner/jit-config",
+  "mint_request": {"repo": "aceteam-ai/aceteam", "slot": "abc123", "work_folder": "/tmp/ci/abc123/work", "os": "Linux", "arch": "X64"},
+  "release_path": "/api/fabric/ci-runner/release",
+  "release_request": {"runner_id": 77, "reason": "retired_idle"}
+}

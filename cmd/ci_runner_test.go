@@ -42,8 +42,8 @@ func TestCIShapeParity(t *testing.T) {
 	}
 	want := []string{
 		"arch", "conclusion", "finished_at", "job", "job_id", "job_name", "labels", "os",
-		"repo", "run_attempt", "runner_id", "runner_name", "slot_kind", "slot_memory_mb",
-		"slot_vcpu", "started_at", "workflow_run_id",
+		"repo", "run_attempt", "run_id", "runner_id", "runner_name", "slot_kind", "slot_memory_mb",
+		"slot_vcpu", "started_at",
 	}
 	var names []string
 	for _, f := range hb {
@@ -75,6 +75,21 @@ func TestCIStatusProjection(t *testing.T) {
 	got := ciStatusFrom(snap)
 	if got.State != "active" || len(got.Slots) != 1 || len(got.RecentJobs) != 1 || got.RecentJobs[0].Repo != "aceteam-ai/aceteam" {
 		t.Fatalf("projection: %+v", got)
+	}
+	if got.Slots[0].Kind != "container" {
+		t.Fatalf("heartbeat slot kind: %q", got.Slots[0].Kind)
+	}
+	if got.RecentJobs[0].SlotKind != "container" {
+		t.Fatalf("job slot kind: %q", got.RecentJobs[0].SlotKind)
+	}
+	if got.Provisioning.Status != "provisioned" {
+		t.Fatalf("heartbeat provisioning: %q", got.Provisioning.Status)
+	}
+	snap.State = cirunner.StateRefused
+	snap.Slots[0].State = cirunner.SlotDraining
+	got = ciStatusFrom(snap)
+	if got.State != "disabled" || got.Slots[0].State != "stopping" {
+		t.Fatalf("unsupported S0 heartbeat state: %+v", got)
 	}
 	if got.PauseReasons != nil {
 		t.Fatal("pause_reasons is reserved for S2")

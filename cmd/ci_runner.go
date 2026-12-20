@@ -211,18 +211,33 @@ func ciStatusFrom(s *cirunner.Snapshot) *status.CIStatus {
 	if s == nil {
 		return nil
 	}
+	state := s.State
+	if state == cirunner.StateError || state == cirunner.StateRefused {
+		state = cirunner.StateDisabled
+	}
+	provisioning := "unknown"
+	switch s.Provisioning.Status {
+	case cirunner.ProvisionReady:
+		provisioning = "provisioned"
+	case cirunner.ProvisionMissing, cirunner.ProvisionPendingRestart, cirunner.ProvisionSupervisorDown:
+		provisioning = "unprovisioned"
+	}
 	out := &status.CIStatus{
 		Role: s.Role, Enabled: s.Enabled, Pools: s.Pools, Site: s.Site, MaxJobs: s.MaxJobs,
-		State: s.State,
+		State: state,
 		Provisioning: status.CIProvisioning{
-			Status: s.Provisioning.Status, Command: s.Provisioning.Command, Detail: s.Provisioning.Detail,
+			Status: provisioning, Command: s.Provisioning.Command, Detail: s.Provisioning.Detail,
 		},
 		LastJobFinishedAt: s.LastJobFinishedAt,
 		LastError:         s.LastError,
 	}
 	for _, sl := range s.Slots {
+		slotState := sl.State
+		if slotState == cirunner.SlotDraining {
+			slotState = "stopping"
+		}
 		out.Slots = append(out.Slots, status.CISlot{
-			ID: sl.ID, State: sl.State, Kind: sl.Kind, RunnerName: sl.RunnerName,
+			ID: sl.ID, State: slotState, Kind: "container", RunnerName: sl.RunnerName,
 			Labels: sl.Labels, VCPU: sl.VCPU, MemoryMB: sl.MemoryMB,
 			ArmedAt: sl.ArmedAt, StartedAt: sl.StartedAt, JobName: sl.JobName,
 		})
@@ -238,7 +253,7 @@ func ciJobFactsFrom(j cirunner.JobFacts) status.CIJobFacts {
 		RunnerID: j.RunnerID, RunnerName: j.RunnerName,
 		Repo: j.Repo, WorkflowRunID: j.WorkflowRunID, RunAttempt: j.RunAttempt,
 		Job: j.Job, JobID: j.JobID, JobName: j.JobName, Labels: j.Labels,
-		OS: j.OS, Arch: j.Arch, SlotVCPU: j.SlotVCPU, SlotMemoryMB: j.SlotMemoryMB, SlotKind: j.SlotKind,
+		OS: j.OS, Arch: j.Arch, SlotVCPU: j.SlotVCPU, SlotMemoryMB: j.SlotMemoryMB, SlotKind: "container",
 		StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, Conclusion: j.Conclusion,
 	}
 }

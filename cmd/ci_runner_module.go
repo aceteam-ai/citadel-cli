@@ -300,12 +300,11 @@ func (i ciAwareInspector) Inspect(ctx context.Context, name string) (nodestate.O
 // ciBroker adapts the device-authed client to cirunner.Broker.
 type ciBroker struct {
 	client *redisapi.Client
-	nodeID string
 }
 
 func (b ciBroker) Mint(ctx context.Context, req cirunner.MintRequest) (cirunner.MintResult, error) {
-	resp, err := b.client.MintCIRunnerJIT(ctx, b.nodeID, redisapi.CIRunnerMintRequest{
-		Slot: req.SlotID, WorkFolder: req.WorkFolder, OS: req.OS, Arch: req.Arch,
+	resp, err := b.client.MintCIRunnerJIT(ctx, redisapi.CIRunnerMintRequest{
+		Repo: req.Repo, Slot: req.SlotID, WorkFolder: req.WorkFolder, OS: req.OS, Arch: req.Arch,
 	})
 	if err != nil {
 		return cirunner.MintResult{}, err
@@ -317,7 +316,7 @@ func (b ciBroker) Mint(ctx context.Context, req cirunner.MintRequest) (cirunner.
 }
 
 func (b ciBroker) Release(ctx context.Context, runnerID int64, reason string) error {
-	return b.client.ReleaseCIRunner(ctx, b.nodeID, redisapi.CIRunnerReleaseRequest{RunnerID: runnerID, Reason: reason})
+	return b.client.ReleaseCIRunner(ctx, redisapi.CIRunnerReleaseRequest{RunnerID: runnerID, Reason: reason})
 }
 
 // runnerPlatform maps this node onto the runner's OS and arch vocabulary.
@@ -342,7 +341,7 @@ func startCIRunnerController(ctx context.Context, client *redisapi.Client, nodeI
 	osName, arch := runnerPlatform()
 	c, err := cirunner.NewController(cirunner.ControllerConfig{
 		Desired:          ciDesired,
-		Broker:           ciBroker{client: client, nodeID: nodeID},
+		Broker:           ciBroker{client: client},
 		Supervisor:       cirunner.SocketClient{Path: ciHandoffSocket},
 		Provisioning:     ciProvisionStateFn,
 		SessionsDeclared: ciSessionsDeclared,

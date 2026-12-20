@@ -77,7 +77,7 @@ func (b *desiredBox) set(d Desired) { b.mu.Lock(); b.d = d; b.mu.Unlock() }
 func ready() ProvisionState         { return ProvisionState{Status: ProvisionReady} }
 func mustPolicy(t *testing.T, c map[string]string) Policy {
 	t.Helper()
-	p, err := ParsePolicy(c)
+	p, err := ParsePolicy(policyConfig(c))
 	if err != nil {
 		t.Fatal(err)
 	}

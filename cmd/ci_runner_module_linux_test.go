@@ -14,6 +14,10 @@ import (
 	fabricpb "github.com/aceteam-ai/fabric-protocol/gen/go/aceteam/fabric/v1"
 )
 
+func ciRunnerTestConfig(pool string) map[string]string {
+	return map[string]string{"policy_version": "1", "policy": `{"role":"runner","enabled":true,"pools":["` + pool + `"],"max_jobs":1,"site":"test","repos":["example/project"]}`}
+}
+
 func ciTestOps(t *testing.T) *liveModuleOps {
 	t.Helper()
 	home := t.TempDir()
@@ -66,7 +70,7 @@ func plan(t *testing.T, o *liveModuleOps, desired reconcile.DesiredState) reconc
 
 func TestCIRunnerModuleConvergesAndAbsentRemoves(t *testing.T) {
 	o := ciTestOps(t)
-	cfg := map[string]string{"pools": "arc-runner-set", "site": "home", "max_jobs": "1"}
+	cfg := ciRunnerTestConfig("arc-runner-set")
 	desired := reconcile.DesiredState{Revision: "1", Modules: []reconcile.ModuleAssignment{{Source: "ci-runner", Config: cfg}}}
 
 	p := plan(t, o, desired)
@@ -76,7 +80,7 @@ func TestCIRunnerModuleConvergesAndAbsentRemoves(t *testing.T) {
 	applyPlan(t, o, p)
 
 	e, ok, err := ciLockEntry()
-	if err != nil || !ok || e.ManagedBy != reconcile.ManagedByDesiredState || e.Source != "ci-runner" || e.Config["pools"] != "arc-runner-set" {
+	if err != nil || !ok || e.ManagedBy != reconcile.ManagedByDesiredState || e.Source != "ci-runner" || e.Config["policy"] != cfg["policy"] {
 		t.Fatalf("lock entry: %+v ok=%v err=%v", e, ok, err)
 	}
 	if p := plan(t, o, desired); !p.IsEmpty() {
@@ -99,7 +103,7 @@ func TestCIRunnerModuleConvergesAndAbsentRemoves(t *testing.T) {
 	}
 
 	// A policy change is an update in place.
-	changed := reconcile.DesiredState{Revision: "2", Modules: []reconcile.ModuleAssignment{{Source: "ci-runner", Config: map[string]string{"pools": "arc-runner-medium"}}}}
+	changed := reconcile.DesiredState{Revision: "2", Modules: []reconcile.ModuleAssignment{{Source: "ci-runner", Config: ciRunnerTestConfig("arc-runner-medium")}}}
 	p = plan(t, o, changed)
 	if len(p.Steps) != 1 || p.Steps[0].Action != reconcile.ActionUpdate {
 		t.Fatalf("policy change: %+v", p.Steps)
@@ -140,7 +144,7 @@ func TestCIRunnerModuleUnprovisionedReportsError(t *testing.T) {
 	ciProvisionStateFn = func() cirunner.ProvisionState {
 		return cirunner.ProvisionState{Status: cirunner.ProvisionMissing, Command: cirunner.ProvisionCommand}
 	}
-	if err := o.Install(context.Background(), reconcile.ModuleAssignment{Source: "ci-runner", Config: map[string]string{"pools": "arc-runner-set"}}); err != nil {
+	if err := o.Install(context.Background(), reconcile.ModuleAssignment{Source: "ci-runner", Config: ciRunnerTestConfig("arc-runner-set")}); err != nil {
 		t.Fatalf("install records the policy even before provisioning: %v", err)
 	}
 	got, _ := o.ListInstalled(context.Background())
@@ -154,7 +158,7 @@ func TestCIRunnerModuleUnprovisionedReportsError(t *testing.T) {
 	// The reconcile loop asks for a start each pass while the node waits for
 	// the root step; that start must succeed quietly, not raise a pass error
 	// every minute. The error stays visible as the module's health.
-	desired := reconcile.DesiredState{Revision: "1", Modules: []reconcile.ModuleAssignment{{Source: "ci-runner", Config: map[string]string{"pools": "arc-runner-set"}}}}
+	desired := reconcile.DesiredState{Revision: "1", Modules: []reconcile.ModuleAssignment{{Source: "ci-runner", Config: ciRunnerTestConfig("arc-runner-set")}}}
 	p := plan(t, o, desired)
 	if len(p.Steps) != 1 || p.Steps[0].Action != reconcile.ActionStart {
 		t.Fatalf("unprovisioned pass: %+v", p.Steps)
