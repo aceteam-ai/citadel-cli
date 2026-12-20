@@ -18,14 +18,18 @@ Current pin (also recorded in a comment in each compose file):
 
 | File | Tag | Platforms | Upstream commit | Published |
 |------|-----|-----------|-----------------|-----------|
-| `compose/llamacpp.yml` (CUDA) | `server-cuda-b13004` | linux/amd64, linux/arm64 | `a105b1924` | 2026-12-05 |
-| `compose/llamacpp.darwin.yml` (CPU, also GPU-less Linux and macOS) | `server-b13004` | linux/amd64, linux/arm64, linux/s390x | `a105b1924` | 2026-12-05 |
+| `compose/llamacpp.yml` (CUDA) | `server-cuda-b13499` | linux/amd64, linux/arm64 | `79513e8fb` | 2026-12-19 |
+| `compose/llamacpp.darwin.yml` (CPU, also GPU-less Linux and macOS) | `server-b13499` | linux/amd64, linux/arm64, linux/s390x | `79513e8fb` | 2026-12-19 |
 
 Both digests are the multi-arch OCI index, not one platform manifest, so a node
 resolves its own architecture. Qwen4 support (`model: qwen4`, upstream #33626)
-was merged 2026-12-03; build b13004 is 35 commits past it, which was checked
-with the upstream compare API against the image's `org.opencontainers.image.revision`
-annotation.
+was merged 2026-12-03. Muse Glimmer 1.5 text and vision support (upstream
+#35153) was merged 2026-12-18. Build b13499 is past both; this was checked
+with the upstream compare API against the image's
+`org.opencontainers.image.revision` annotation. Two later Muse Glimmer fixes are
+not in b13499: video frame sampling (#35170; Citadel sends no video) and BF16
+accumulation in the vision graph (#35195; the reported failure was on Vulkan,
+not CUDA). Take them with the next bump.
 
 ## Bump procedure
 
