@@ -15,10 +15,11 @@ const MaxCobrowsePageTextRunes = 2048
 // visible text (cut to 32768 UTF-16 units in the page, so a huge body is never
 // shipped over CDP) and whether a visible password input exists, nothing else.
 const pageSignalsScript = `(function(){
+	` + visibleTextScript + `
 	// Recheck before touching the body: navigation can follow the frame snapshot.
 	if (location.protocol !== "http:" && location.protocol !== "https:") return null;
 	var b = document.body;
-	var t = b ? String(b.innerText || "") : "";
+	var t = visibleText(b, 32768);
 	var pw = false;
 	var els = document.querySelectorAll('input[type=password]');
 	for (var i = 0; i < els.length && !pw; i++) {
@@ -26,7 +27,7 @@ const pageSignalsScript = `(function(){
 		var cs = getComputedStyle(els[i]);
 		if (r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none") pw = true;
 	}
-	return {t: t.slice(0, 32768), p: pw};
+	return {t: t.text.slice(0, 32768), p: pw, d: t.dropped};
 })()`
 
 // PageSignals are the two content signals the platform uses to tell a login
@@ -34,6 +35,7 @@ const pageSignalsScript = `(function(){
 type PageSignals struct {
 	Text          string
 	PasswordField bool
+	DroppedNodes  int
 }
 
 // pageSignalsGate, pageSignalsConnect and pageSignalsPin are seams for tests.
@@ -132,7 +134,8 @@ func readPageSignalsOn(c cdpCaller, fence func() error) (PageSignals, bool) {
 	}
 	t, _ := obj["t"].(string)
 	p, _ := obj["p"].(bool)
-	return PageSignals{Text: CollapsePageText(t), PasswordField: p}, true
+	d, _ := obj["d"].(float64)
+	return PageSignals{Text: CollapsePageText(t), PasswordField: p, DroppedNodes: int(d)}, true
 }
 
 // readPageSignals reads the signals of the pinned page, after the page policy
@@ -194,6 +197,7 @@ func (m *CobrowseSessionManager) WithPageSignals(st CobrowseSessionStatus) Cobro
 		return st
 	}
 	st.PageText = sig.Text
+	st.PageTextDroppedNodes = sig.DroppedNodes
 	pw := sig.PasswordField
 	st.PasswordField = &pw
 	return st
