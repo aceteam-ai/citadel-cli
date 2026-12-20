@@ -164,9 +164,10 @@ type CobrowseSessionStatus struct {
 	// ViewportControl lets older callers detect this node-side action contract.
 	ViewportControl string `json:"viewport_control,omitempty"`
 	// EffectGuard is present only when the opt-in request interceptor is armed.
-	EffectGuard    string                    `json:"effect_guard,omitempty"`
-	EffectGuardGap bool                      `json:"effect_guard_gap,omitempty"`
-	HeldEffects    []effectguard.HeldRequest `json:"held_effects,omitempty"`
+	EffectGuard      string                    `json:"effect_guard,omitempty"`
+	EffectGuardArmed bool                      `json:"effect_guard_armed,omitempty"`
+	EffectGuardGap   bool                      `json:"effect_guard_gap,omitempty"`
+	HeldEffects      []effectguard.HeldRequest `json:"held_effects,omitempty"`
 }
 
 // FirstLoadPending is the FirstLoad value while the start page has not landed.
@@ -340,6 +341,8 @@ type cobrowseSession struct {
 	effectGap         bool
 	effectGapReason   string
 	effectActionUntil time.Time
+	effectApproval    string
+	effectHumanUntil  time.Time
 	// workDir is where the browser profile working copy lives: profile itself
 	// for host runners, <profile>/profile for a container session. Guarded by mu;
 	// empty means profile.
@@ -1369,6 +1372,7 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	}
 	if s.effectWatcher != nil {
 		st.EffectGuard = "held_effects_v1"
+		st.EffectGuardArmed = s.effectWatcher.armed.Load() && !s.effectWatcher.closed.Load() && !s.effectGap
 		st.EffectGuardGap = s.effectGap
 		st.HeldEffects = s.effectWatcher.table.List(time.Now())
 	}

@@ -135,7 +135,13 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 	var err error
 	run := func() error { out, err = h.execute(ctx, job, mgr); return err }
 	switch action {
-	case CobrowseSessionActionNavigate, CobrowseSessionActionClick, CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll, CobrowseSessionActionHandoff, CobrowseSessionActionResume:
+	case CobrowseSessionActionNavigate, CobrowseSessionActionClick, CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll:
+		if id != "" && (tracked || target != "" || job.Payload["approval"] != "" || mgr.SessionEffectGuardRequested(id)) {
+			err = mgr.WithEffectActionApproval(id, target, job.Payload["approval"], run)
+		} else {
+			err = run()
+		}
+	case CobrowseSessionActionHandoff, CobrowseSessionActionResume:
 		if id != "" && (tracked || target != "") {
 			err = mgr.WithTargetAssertion(id, target, run)
 		} else {

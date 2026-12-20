@@ -459,6 +459,12 @@ func (m *CobrowseSessionManager) SetFileInput(id, selector string, backendNodeID
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	s.mu.Lock()
+	guarded := s.effectWanted
+	s.mu.Unlock()
+	if guarded {
+		return CobrowseSessionStatus{}, ErrEffectGuardUnavailable
+	}
 	b, cancel := newActionBudget()
 	defer cancel()
 	p, err := s.pinActionCtx(b.op)
@@ -525,6 +531,10 @@ func (m *CobrowseSessionManager) SetFileInputApproved(id, stagedName string, app
 	}
 	s.actionMu.Lock()
 	defer s.actionMu.Unlock()
+	if err := s.beginEffectAction("human"); err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	defer s.endEffectAction()
 	if !s.tracking || !m.filesPermitted() || !approved.FilesAllowed() {
 		return CobrowseSessionStatus{}, ErrAttachFilesDisabled
 	}
@@ -584,7 +594,11 @@ func (m *CobrowseSessionManager) SetFileInputApproved(id, stagedName string, app
 				if err := checkChooserTree(r.conn, bound); err != nil {
 					return err
 				}
-				return check()
+				if err := check(); err != nil {
+					return err
+				}
+				s.noteEffectDispatch()
+				return nil
 			},
 		})
 		if err == nil {
