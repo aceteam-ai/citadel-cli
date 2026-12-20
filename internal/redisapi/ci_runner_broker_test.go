@@ -1,7 +1,6 @@
 package redisapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -18,54 +18,61 @@ import (
 
 const brokerSentinel = "SENTINEL-ENCODED-JIT-CONFIG-91c2"
 
-// The platform broker consumes the same public fixture so paths, payloads,
-// and the versioned policy cannot drift independently.
+// Source: aceteam-ai/aceteam contracts/ci_runner_v1.json at
+// 0f4d1b1aad128380ddc37363befc6cee5982e833. The fixture is copied byte for byte.
 func TestCIRunnerSharedContractFixture(t *testing.T) {
 	data, err := os.ReadFile("../cirunner/ci_runner_contract_fixture.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var fixture struct {
-		PolicyVersion  string                 `json:"policy_version"`
-		Policy         json.RawMessage        `json:"policy"`
-		MintPath       string                 `json:"mint_path"`
-		MintRequest    CIRunnerMintRequest    `json:"mint_request"`
-		ReleasePath    string                 `json:"release_path"`
-		ReleaseRequest CIRunnerReleaseRequest `json:"release_request"`
+		DesiredConfig  map[string]string `json:"desired_config"`
+		MintRequest    json.RawMessage   `json:"mint_request"`
+		MintResponse   json.RawMessage   `json:"mint_response"`
+		ReleaseRequest json.RawMessage   `json:"release_request"`
 	}
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	if fixture.MintPath != ciRunnerJITPath || fixture.ReleasePath != ciRunnerReleasePath {
-		t.Fatal("broker routes drifted from fixture")
+	if len(fixture.DesiredConfig) != 2 {
+		t.Fatalf("desired config keys: %v", fixture.DesiredConfig)
 	}
-	if fixture.MintRequest.Repo == "" || fixture.MintRequest.Slot == "" || fixture.MintRequest.WorkFolder == "" || fixture.MintRequest.OS == "" || fixture.MintRequest.Arch == "" {
+	var mint CIRunnerMintRequest
+	if err := json.Unmarshal(fixture.MintRequest, &mint); err != nil {
+		t.Fatal(err)
+	}
+	var release CIRunnerReleaseRequest
+	if err := json.Unmarshal(fixture.ReleaseRequest, &release); err != nil {
+		t.Fatal(err)
+	}
+	var expectedResponse CIRunnerMintResponse
+	if err := json.Unmarshal(fixture.MintResponse, &expectedResponse); err != nil {
+		t.Fatal(err)
+	}
+	assertSameJSON(t, mint, fixture.MintRequest)
+	assertSameJSON(t, release, fixture.ReleaseRequest)
+	assertSameJSON(t, expectedResponse, fixture.MintResponse)
+	if mint.Repo == "" || mint.Slot == "" || mint.WorkFolder == "" || mint.OS == "" || mint.Arch == "" {
 		t.Fatal("fixture mint request incomplete")
 	}
-	if fixture.ReleaseRequest.RunnerID == 0 || fixture.ReleaseRequest.Reason == "" {
+	if release.RunnerID == 0 || release.Reason == "" {
 		t.Fatal("fixture release request incomplete")
 	}
-	p, err := cirunner.ParsePolicy(map[string]string{"policy_version": fixture.PolicyVersion, "policy": string(fixture.Policy)})
+	p, err := cirunner.ParsePolicy(fixture.DesiredConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.RunsSlots() || p.Repos[0] != fixture.MintRequest.Repo {
+	if !p.RunsSlots() || p.Repos[0] != mint.Repo {
 		t.Fatal("fixture policy and mint request differ")
 	}
-	wantMint, _ := json.Marshal(fixture.MintRequest)
-	wantRelease, _ := json.Marshal(fixture.ReleaseRequest)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		switch r.URL.Path {
-		case fixture.MintPath:
-			if !bytes.Equal(body, wantMint) {
-				t.Errorf("mint body %s", body)
-			}
-			fmt.Fprint(w, `{"runner_id":77,"runner_name":"test-runner","labels":["arc-runner-set"],"encoded_jit_config":"fixture-secret"}`)
-		case fixture.ReleasePath:
-			if !bytes.Equal(body, wantRelease) {
-				t.Errorf("release body %s", body)
-			}
+		case ciRunnerJITPath:
+			assertSameJSON(t, body, fixture.MintRequest)
+			_, _ = w.Write(fixture.MintResponse)
+		case ciRunnerReleasePath:
+			assertSameJSON(t, body, fixture.ReleaseRequest)
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			t.Errorf("unexpected broker path %s", r.URL.Path)
@@ -73,11 +80,37 @@ func TestCIRunnerSharedContractFixture(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := NewClient(ClientConfig{BaseURL: srv.URL, Token: "device-token"})
-	if _, err := c.MintCIRunnerJIT(context.Background(), fixture.MintRequest); err != nil {
+	gotResponse, err := c.MintCIRunnerJIT(context.Background(), mint)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ReleaseCIRunner(context.Background(), fixture.ReleaseRequest); err != nil {
+	assertSameJSON(t, gotResponse, fixture.MintResponse)
+	if err := c.ReleaseCIRunner(context.Background(), release); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func assertSameJSON(t *testing.T, got any, want []byte) {
+	t.Helper()
+	var gotBytes []byte
+	if b, ok := got.([]byte); ok {
+		gotBytes = b
+	} else {
+		var err error
+		gotBytes, err = json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var gotValue, wantValue any
+	if err := json.Unmarshal(gotBytes, &gotValue); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(want, &wantValue); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotValue, wantValue) {
+		t.Fatalf("JSON contract mismatch: got %s, want %s", gotBytes, want)
 	}
 }
 

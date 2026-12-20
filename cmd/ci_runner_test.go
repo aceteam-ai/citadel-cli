@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -42,8 +43,8 @@ func TestCIShapeParity(t *testing.T) {
 	}
 	want := []string{
 		"arch", "conclusion", "finished_at", "job", "job_id", "job_name", "labels", "os",
-		"repo", "run_attempt", "run_id", "runner_id", "runner_name", "slot_kind", "slot_memory_mb",
-		"slot_vcpu", "started_at",
+		"repo", "run_attempt", "runner_id", "runner_name", "slot_kind", "slot_memory_mb",
+		"slot_vcpu", "started_at", "workflow_run_id",
 	}
 	var names []string
 	for _, f := range hb {
@@ -51,6 +52,88 @@ func TestCIShapeParity(t *testing.T) {
 	}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("documented job-facts fields changed: %v", names)
+	}
+}
+
+// These are the fields accepted by CiSlot and CiJobFacts in the S0 server
+// model at aceteam-ai/aceteam 0f4d1b1aad128380ddc37363befc6cee5982e833.
+// Check all node fields, including omitted optional fields, because S0 uses
+// extra="ignore" and would silently discard an unknown heartbeat key.
+func TestCIHeartbeatKeysAcceptedByServer(t *testing.T) {
+	check := func(name string, typ reflect.Type, allowed string) {
+		t.Helper()
+		keys := make(map[string]bool)
+		for _, key := range strings.Fields(allowed) {
+			keys[key] = true
+		}
+		for _, field := range ciJSONFieldTypes(typ) {
+			key := strings.SplitN(field, ":", 2)[0]
+			if !keys[key] {
+				t.Errorf("%s emits %q, which the S0 server ignores", name, key)
+			}
+		}
+	}
+	check("heartbeat slot", reflect.TypeOf(status.CISlot{}),
+		"state id kind runner_name labels vcpu memory_mb armed_at job_name repo run_id job_id started_at")
+	check("heartbeat job", reflect.TypeOf(status.CIJobFacts{}),
+		"runner_id runner_name repo workflow_run_id run_attempt job job_id job_name labels os arch slot_vcpu slot_memory_mb slot_kind started_at finished_at conclusion")
+}
+
+// Source fixture: aceteam-ai/aceteam contracts/ci_runner_v1.json at
+// 0f4d1b1aad128380ddc37363befc6cee5982e833. Project actual controller
+// facts to heartbeat JSON and compare every key and JSON value type.
+func TestCIHeartbeatSharedContractFixture(t *testing.T) {
+	data, err := os.ReadFile("../internal/cirunner/ci_runner_contract_fixture.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		HeartbeatCI json.RawMessage `json:"heartbeat_ci"`
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	var expected status.CIStatus
+	if err := json.Unmarshal(fixture.HeartbeatCI, &expected); err != nil {
+		t.Fatal(err)
+	}
+	snap := &cirunner.Snapshot{
+		Role: expected.Role, Enabled: expected.Enabled, State: expected.State,
+		Pools: expected.Pools, Site: expected.Site, MaxJobs: expected.MaxJobs,
+		Provisioning: cirunner.ProvisionState{Status: cirunner.ProvisionReady},
+	}
+	for _, slot := range expected.Slots {
+		snap.Slots = append(snap.Slots, cirunner.SlotStatus{
+			ID: slot.ID, State: slot.State, Kind: cirunner.SlotKindWarm,
+			RunnerName: slot.RunnerName, Labels: slot.Labels,
+			VCPU: slot.VCPU, MemoryMB: slot.MemoryMB, ArmedAt: slot.ArmedAt,
+			StartedAt: slot.StartedAt, JobName: slot.JobName,
+		})
+	}
+	for _, job := range expected.RecentJobs {
+		snap.RecentJobs = append(snap.RecentJobs, cirunner.JobFacts{
+			RunnerID: job.RunnerID, RunnerName: job.RunnerName, Repo: job.Repo,
+			WorkflowRunID: job.WorkflowRunID, RunAttempt: job.RunAttempt,
+			Job: job.Job, JobID: job.JobID, JobName: job.JobName, Labels: job.Labels,
+			OS: job.OS, Arch: job.Arch, SlotVCPU: job.SlotVCPU,
+			SlotMemoryMB: job.SlotMemoryMB, SlotKind: job.SlotKind,
+			StartedAt: job.StartedAt, FinishedAt: job.FinishedAt,
+			Conclusion: job.Conclusion,
+		})
+	}
+	got, err := json.Marshal(ciStatusFrom(snap))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotValue, wantValue any
+	if err := json.Unmarshal(got, &gotValue); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(fixture.HeartbeatCI, &wantValue); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotValue, wantValue) {
+		t.Fatalf("heartbeat contract mismatch: got %s, want %s", got, fixture.HeartbeatCI)
 	}
 }
 

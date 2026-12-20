@@ -138,7 +138,7 @@ type JobFacts struct {
 	// started hook (GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT,
 	// GITHUB_JOB). They are job-reported values.
 	Repo          string `json:"repo,omitempty"`
-	WorkflowRunID int64  `json:"run_id,omitempty"`
+	WorkflowRunID int64  `json:"workflow_run_id,omitempty"`
 	RunAttempt    int    `json:"run_attempt,omitempty"`
 	Job           string `json:"job,omitempty"`
 	// JobID is the numeric workflow job id. The runner does not expose it to
