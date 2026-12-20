@@ -132,6 +132,86 @@ type NodeStatus struct {
 	// declares no integration or a legacy build, so the heartbeat payload is
 	// unchanged there. Projected from status.IntegrationMonitor by cmd.
 	Integrations []IntegrationHealth `json:"integrations,omitempty"`
+	// CI carries the node's CI runner role (citadel-cli#1536, slice S1 of
+	// #1532): policy, state, slots, provisioning status and recent per-job
+	// facts. Additive/omitempty: nil on a node with no ci-runner module and no
+	// slots, or a legacy build, so the heartbeat payload is unchanged there.
+	// Projected from cirunner.Snapshot by cmd's ciStatusFrom (internal/status
+	// does not import internal/cirunner); TestCIShapeParity pins the shapes.
+	CI *CIStatus `json:"ci,omitempty"`
+}
+
+// CIStatus is the heartbeat ci block.
+type CIStatus struct {
+	Role    string   `json:"role"`
+	Enabled bool     `json:"enabled"`
+	Pools   []string `json:"pools,omitempty"`
+	Site    string   `json:"site,omitempty"`
+	MaxJobs int      `json:"max_jobs"`
+	// State is one of active, draining, disabled, unprovisioned, refused,
+	// error.
+	State        string         `json:"state"`
+	Provisioning CIProvisioning `json:"provisioning"`
+	Slots        []CISlot       `json:"slots,omitempty"`
+	// PauseReasons is reserved for the guards slice (S2); S1 never sets it.
+	PauseReasons      []CIPauseReason `json:"pause_reasons,omitempty"`
+	LastJobFinishedAt *time.Time      `json:"last_job_finished_at,omitempty"`
+	// RecentJobs are the last finished jobs (bounded). A job stays listed
+	// across several heartbeats; consumers dedupe by runner_name.
+	RecentJobs []CIJobFacts `json:"recent_jobs,omitempty"`
+	LastError  string       `json:"last_error,omitempty"`
+}
+
+// CIProvisioning says whether the one-time root step has run, and the exact
+// command when it has not.
+type CIProvisioning struct {
+	Status  string `json:"status"`
+	Command string `json:"command,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+// CIPauseReason is reserved for the S2 guards.
+type CIPauseReason struct {
+	Guard   string     `json:"guard"`
+	Reading string     `json:"reading,omitempty"`
+	Since   *time.Time `json:"since,omitempty"`
+}
+
+// CISlot is one runner slot.
+type CISlot struct {
+	ID         string     `json:"id"`
+	State      string     `json:"state"`
+	Kind       string     `json:"kind"`
+	RunnerName string     `json:"runner_name"`
+	Labels     []string   `json:"labels,omitempty"`
+	VCPU       int        `json:"vcpu"`
+	MemoryMB   int        `json:"memory_mb"`
+	ArmedAt    time.Time  `json:"armed_at"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	JobName    string     `json:"job_name,omitempty"`
+}
+
+// CIJobFacts is one finished job, the record a savings ledger consumes. It
+// mirrors cirunner.JobFacts field for field (minus the supervisor-local
+// sequence number); see that type for each field's source.
+type CIJobFacts struct {
+	RunnerID      int64     `json:"runner_id,omitempty"`
+	RunnerName    string    `json:"runner_name"`
+	Repo          string    `json:"repo,omitempty"`
+	WorkflowRunID int64     `json:"workflow_run_id,omitempty"`
+	RunAttempt    int       `json:"run_attempt,omitempty"`
+	Job           string    `json:"job,omitempty"`
+	JobID         int64     `json:"job_id,omitempty"`
+	JobName       string    `json:"job_name,omitempty"`
+	Labels        []string  `json:"labels,omitempty"`
+	OS            string    `json:"os"`
+	Arch          string    `json:"arch"`
+	SlotVCPU      int       `json:"slot_vcpu"`
+	SlotMemoryMB  int       `json:"slot_memory_mb"`
+	SlotKind      string    `json:"slot_kind"`
+	StartedAt     time.Time `json:"started_at"`
+	FinishedAt    time.Time `json:"finished_at"`
+	Conclusion    string    `json:"conclusion"`
 }
 
 type RecordingsSummary struct {
