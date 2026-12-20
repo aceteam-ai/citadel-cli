@@ -183,6 +183,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	csess, hasChooser := s.session.(FileChooserSession)
 	var attachBusy atomic.Bool
 	esess, hasEffects := s.session.(EffectDecisionSession)
+	heldSession, hasHeldEffects := s.session.(HeldEffectSession)
 	var effectBusy atomic.Bool
 	tsess, hasTargets := s.session.(TargetSession)
 	if mode, ok := s.session.(interface{ TracksTargets(string) bool }); ok {
@@ -403,6 +404,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		defer t.Stop()
 		fileTick = t.C
 	}
+	var heldTick <-chan time.Time
+	var lastHeldEffects []byte
+	if hasHeldEffects {
+		t := time.NewTicker(targetPollPeriod)
+		defer t.Stop()
+		heldTick = t.C
+	}
 	// Pacing state, written only by this writer loop: when the last frame went
 	// out, that frame's bytes (for identical-frame skipping), and the
 	// trailing-frame timer that delivers the settled screen once motion stops.
@@ -471,6 +479,24 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	if hasChooser && !sendFileChooser() {
+		return
+	}
+	// Send the current held set on attach and whenever it changes. Sending an
+	// empty set clears an expired, denied or unavailable offer in the viewer.
+	sendHeldEffects := func() bool {
+		msg := heldSession.HeldEffects(id)
+		b, merr := json.Marshal(msg)
+		if merr != nil || bytes.Equal(b, lastHeldEffects) {
+			return true
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			return false
+		}
+		lastHeldEffects = b
+		return true
+	}
+	if hasHeldEffects && !sendHeldEffects() {
 		return
 	}
 	lastCaptureAvailable := true
@@ -609,6 +635,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-fileTick:
 			if !sendFileChooser() {
+				return
+			}
+		case <-heldTick:
+			if !sendHeldEffects() {
 				return
 			}
 		case <-targetTick:

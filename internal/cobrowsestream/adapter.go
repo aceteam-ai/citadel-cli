@@ -2,8 +2,10 @@ package cobrowsestream
 
 import (
 	"context"
+	"sort"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
@@ -72,6 +74,19 @@ func (s managerSession) AttachTarget(id string) (int, bool) {
 // The manager refuses unless a viewer is attached and the effect is held.
 func (s managerSession) DecideHeldEffect(id, effectID string, allow bool) string {
 	return platform.EffectDecisionFailureReason(s.m.HumanDecideEffect(id, effectID, allow))
+}
+
+// HeldEffects exposes only the status summary, never the paused request bytes.
+func (s managerSession) HeldEffects(id string) HeldEffectMessage {
+	msg := HeldEffectMessage{Type: HeldEffectType, Effects: []effectguard.HeldRequest{}}
+	st, ok := s.m.SessionStatus(id)
+	if !ok || st.EffectGuard != "held_effects_v1" || st.EffectGuardGap {
+		return msg
+	}
+	msg.Active = true
+	msg.Effects = append(msg.Effects, st.HeldEffects...)
+	sort.Slice(msg.Effects, func(i, j int) bool { return msg.Effects[i].EffectID < msg.Effects[j].EffectID })
+	return msg
 }
 
 func (s managerSession) MarkAttached(id string) bool     { return s.m.MarkAttached(id) }
