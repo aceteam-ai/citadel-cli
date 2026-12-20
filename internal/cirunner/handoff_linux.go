@@ -155,12 +155,25 @@ func readLine(conn net.Conn) ([]byte, error) {
 
 // Call sends one request to the supervisor and returns its response.
 func Call(ctx context.Context, path string, req Request) (Response, error) {
+	return CallFromUID(ctx, path, 0, req)
+}
+
+// CallFromUID verifies the socket server before sending a JIT secret. Only
+// the root-owned supervisor may receive production handoff requests.
+func CallFromUID(ctx context.Context, path string, expectedUID int, req Request) (Response, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", path)
 	if err != nil {
 		return Response{}, err
 	}
 	defer conn.Close()
+	uid, err := peerUID(conn.(*net.UnixConn))
+	if err != nil {
+		return Response{}, err
+	}
+	if uid != expectedUID {
+		return Response{}, fmt.Errorf("handoff: refused server uid %d", uid)
+	}
 	deadline := time.Now().Add(handoffIOTimeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl

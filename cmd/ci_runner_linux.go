@@ -3,8 +3,8 @@
 // cmd/ci_runner_linux.go
 //
 // The Linux-only halves of the ci-runner role: the one-time root provision
-// step (D4), the root firewall step the supervisor unit runs before every
-// start, the supervisor itself (run as the CI account), and the worker's
+// step (D4), the root firewall step before the CI user manager,
+// the root-owned supervisor, and the worker's
 // provisioning-status probe.
 package cmd
 
@@ -74,18 +74,25 @@ func processInGroup(gid string) bool {
 	return false
 }
 
-// serveCIRunner runs the supervisor. It must run as the CI account, never
-// root and never the worker account.
+// serveCIRunner runs the supervisor as root, separately from the job account.
 func serveCIRunner(opts ciServeOptions) error {
-	if os.Geteuid() == 0 {
-		return errors.New("ci-runner serve must run as the CI account, not root")
+	if opts.MaxSlots != 1 {
+		return errors.New("CI runner pilot requires exactly one slot")
 	}
-	me, err := user.Current()
+	if os.Geteuid() != 0 {
+		return errors.New("ci-runner serve must run as root, separate from the job account")
+	}
+	ci, err := user.Lookup(ciRunnerAccount)
 	if err != nil {
 		return err
 	}
-	if me.Username != ciRunnerAccount {
-		return fmt.Errorf("ci-runner serve must run as %s (running as %s)", ciRunnerAccount, me.Username)
+	ciUID, err := strconv.Atoi(ci.Uid)
+	if err != nil || ciUID == 0 {
+		return errors.New("the CI account must be unprivileged")
+	}
+	ciGID, err := strconv.Atoi(ci.Gid)
+	if err != nil {
+		return err
 	}
 	worker, err := user.Lookup(opts.WorkerUser)
 	if err != nil {
@@ -106,18 +113,15 @@ func serveCIRunner(opts ciServeOptions) error {
 	if err != nil {
 		return err
 	}
-	home := me.HomeDir
-	if h := os.Getenv("HOME"); h != "" {
-		home = h
-	}
+	home := ci.HomeDir
 	slotsRoot := opts.SlotsRoot
 	if slotsRoot == "" {
-		slotsRoot = filepath.Join(home, "slots")
+		slotsRoot = ciRunnerSlotsRootPath
 	}
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = "/run/user/" + me.Uid
+	if slotsRoot != ciRunnerSlotsRootPath {
+		return errors.New("CI slots root must use the root-owned path")
 	}
+	runtimeDir := "/run/user/" + ci.Uid
 	engineSocket := filepath.Join(runtimeDir, "podman", "podman.sock")
 	rt := cirunner.PodmanRuntime()
 	preflight := func() error {
@@ -126,10 +130,16 @@ func serveCIRunner(opts ciServeOptions) error {
 		}
 		// The marker only says the ruleset was applied; the probe proves it is
 		// still in force for this account (a flushed ruleset keeps the marker).
-		if err := cirunner.ProbeConfinement(); err != nil {
+		binary, err := os.Executable()
+		if err != nil {
 			return err
 		}
-		if err := cirunner.CheckRuntime(rt); err != nil {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := ciUserCommand(probeCtx, ci, binary, "ci-runner", "firewall", "probe"); err != nil {
+			return err
+		}
+		if _, err := ciUserCommand(probeCtx, ci, binary, "ci-runner", "check-runtime"); err != nil {
 			return err
 		}
 		if fi, err := os.Stat(engineSocket); err != nil || fi.Mode()&os.ModeSocket == 0 {
@@ -139,8 +149,10 @@ func serveCIRunner(opts ciServeOptions) error {
 	}
 	osName, arch := runnerPlatform()
 	sup, err := cirunner.NewSupervisor(cirunner.SupervisorConfig{
-		Engine: cirunner.NewPodmanEngine(rt), SlotsRoot: slotsRoot, EngineSocket: engineSocket,
-		MaxSlots: opts.MaxSlots, Preflight: preflight, OS: osName, Arch: arch,
+		Engine: cirunner.NewPodmanEngineForUser(rt, uint32(ciUID), uint32(ciGID), home), SlotsRoot: slotsRoot, EngineSocket: engineSocket,
+		Reset:   func(ctx context.Context) error { return resetCIAccount(ctx, ci, slotsRoot) },
+		SlotUID: ciUID, SlotGID: ciGID,
+		MaxSlots: 1, Preflight: preflight, OS: osName, Arch: arch,
 		Log: func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) },
 	})
 	if err != nil {
@@ -149,7 +161,7 @@ func serveCIRunner(opts ciServeOptions) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	if err := sup.Sweep(ctx); err != nil {
-		return fmt.Errorf("prepare slots root: %w", err)
+		fmt.Fprintf(os.Stderr, "ci-runner: reset at start failed; slots refused: %v\n", err)
 	}
 	if err := preflight(); err != nil {
 		// Keep serving status so the worker can report why; arm refuses.
@@ -162,7 +174,7 @@ func serveCIRunner(opts ciServeOptions) error {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ctx) }()
-	fmt.Fprintf(os.Stderr, "ci-runner: supervisor serving (max %d slots)\n", opts.MaxSlots)
+	fmt.Fprintln(os.Stderr, "ci-runner: supervisor serving (max 1 slot)")
 	select {
 	case <-ctx.Done():
 	case err = <-errc:
@@ -232,6 +244,9 @@ func ciFirewallSpec(ciUser string) (cirunner.FirewallSpec, error) {
 
 // provisionCIRunner is the one-time root step (D4). It is idempotent.
 func provisionCIRunner(opts ciProvisionOptions) error {
+	if opts.MaxSlots != 1 {
+		return errors.New("CI runner pilot requires exactly one slot")
+	}
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("provisioning the CI runner role needs root: %s", cirunner.ProvisionCommand)
 	}
@@ -267,12 +282,38 @@ func provisionCIRunner(opts ciProvisionOptions) error {
 	if err := verifyCIAccount(ci); err != nil {
 		return err
 	}
+	if ci.HomeDir != ciRunnerHome {
+		return errors.New("CI account has an unexpected home directory")
+	}
+	// Stop an earlier CI-UID supervisor before revoking its handoff group and
+	// wiping its account. The new root-owned unit is started only after reset.
+	if _, err := os.Stat(ciRunnerUnitPath); err == nil {
+		if err := provisionCommand("systemctl", "stop", ciRunnerUnitName); err != nil {
+			return err
+		}
+	}
 	if err := ensurePodmanSubIDs(ciRunnerAccount); err != nil {
 		return err
 	}
-	for _, member := range []string{ciRunnerAccount, opts.WorkerUser} {
-		if err := provisionCommand("usermod", "--append", "--groups", ciHandoffGroup, member); err != nil {
-			return err
+	if err := provisionCommand("usermod", "--append", "--groups", ciHandoffGroup, opts.WorkerUser); err != nil {
+		return err
+	}
+	// An older provisioner added the job account to this group. Remove that
+	// membership before the root-owned socket can carry a JIT config.
+	groups, err := ci.GroupIds()
+	if err != nil {
+		return err
+	}
+	handoffGroup, err := user.LookupGroup(ciHandoffGroup)
+	if err != nil {
+		return err
+	}
+	for _, groupID := range groups {
+		if groupID == handoffGroup.Gid {
+			if err := provisionCommand("gpasswd", "-d", ciRunnerAccount, ciHandoffGroup); err != nil {
+				return err
+			}
+			break
 		}
 	}
 	if err := ciTightenWorkerHome(worker); err != nil {
@@ -287,21 +328,18 @@ func provisionCIRunner(opts ciProvisionOptions) error {
 			return err
 		}
 	}
-	for _, c := range [][]string{{"systemctl", "daemon-reload"}, {"loginctl", "enable-linger", ciRunnerAccount}} {
+	firewallUnit := renderCIFirewallUnit(binary, ci.Uid)
+	if err := os.WriteFile(ciFirewallUnitPath, []byte(firewallUnit), 0o644); err != nil {
+		return err
+	}
+	// RequiredBy=user@UID.service is installed before linger may start a
+	// user unit. The old manager is stopped during the initial reset.
+	for _, c := range [][]string{{"systemctl", "daemon-reload"}, {"systemctl", "enable", ciFirewallUnitName}, {"systemctl", "restart", ciFirewallUnitName}} {
 		if err := provisionCommand(c[0], c[1:]...); err != nil {
 			return err
 		}
 	}
-	if err := refreshPodmanUserManager(ciRunnerAccount, ci.Uid, ci.HomeDir, nil); err != nil {
-		return err
-	}
-	if err := runAsPodmanUser(ciRunnerAccount, ci.Uid, ci.HomeDir, "systemctl", "--user", "enable", "--now", "podman.socket"); err != nil {
-		return err
-	}
-	if err := runAsPodmanUser(ciRunnerAccount, ci.Uid, ci.HomeDir, "podman", "info"); err != nil {
-		return err
-	}
-	if err := applyCIFirewall(ciRunnerAccount); err != nil {
+	if err := resetCIAccount(context.Background(), ci, ciRunnerSlotsRootPath); err != nil {
 		return err
 	}
 	unit := renderCIRunnerUnit(ciUnitSpec{
@@ -319,6 +357,115 @@ func provisionCIRunner(opts ciProvisionOptions) error {
 	fmt.Println("  The control plane can now enable it as the ci-runner node module; no further root step is needed.")
 	fmt.Println("  The worker picks up the handoff group at its next restart; until then the node reports pending_worker_restart.")
 	return nil
+}
+
+// resetCIAccount is the root-owned boundary between jobs. The job UID is
+// terminated before its writable storage is deleted. A reset error must keep
+// the supervisor unready, so callers must not ignore it.
+func resetCIAccount(ctx context.Context, ci *user.User, slotsRoot string) error {
+	if os.Geteuid() != 0 {
+		return errors.New("CI account reset requires root")
+	}
+	if ci.Username != ciRunnerAccount || ci.HomeDir != ciRunnerHome || slotsRoot != ciRunnerSlotsRootPath {
+		return errors.New("CI account reset refused unexpected paths or identity")
+	}
+	uid, err := strconv.Atoi(ci.Uid)
+	if err != nil || uid <= 0 {
+		return errors.New("CI account reset refused invalid uid")
+	}
+	gid, err := strconv.Atoi(ci.Gid)
+	if err != nil || gid <= 0 {
+		return errors.New("CI account reset refused invalid gid")
+	}
+	// Ask Podman to stop and remove everything, including containers a job
+	// detached from its slot. The storage wipe below is the final backstop if
+	// an attacker damaged Podman's metadata and these commands fail.
+	for _, args := range [][]string{
+		{"rm", "--all", "--force"}, {"pod", "rm", "--all", "--force"},
+		{"volume", "rm", "--all", "--force"}, {"network", "prune", "--force"},
+		{"rmi", "--all", "--force"},
+	} {
+		_, _ = ciUserCommand(ctx, ci, append([]string{"podman"}, args...)...)
+	}
+	// Disable linger first, then terminate the entire user manager and any
+	// processes a job escaped into. Only the root-owned firewall may start it.
+	if out, err := exec.CommandContext(ctx, "loginctl", "disable-linger", ciRunnerAccount).CombinedOutput(); err != nil {
+		return fmt.Errorf("disable CI linger: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if _, err := exec.CommandContext(ctx, "loginctl", "show-user", ciRunnerAccount).CombinedOutput(); err == nil {
+		if out, err := exec.CommandContext(ctx, "loginctl", "terminate-user", ciRunnerAccount).CombinedOutput(); err != nil {
+			return fmt.Errorf("terminate CI user manager: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "pkill", "-KILL", "-u", ci.Uid).CombinedOutput(); err != nil {
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+			return fmt.Errorf("kill CI account processes: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "pgrep", "-u", ci.Uid).CombinedOutput(); err == nil {
+		return fmt.Errorf("CI account still has processes after reset: %s", strings.TrimSpace(string(out)))
+	} else if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+		return fmt.Errorf("verify CI processes stopped: %w", err)
+	}
+	for _, path := range []string{ciRunnerHome, ciRunnerSlotsRootPath, "/run/user/" + ci.Uid} {
+		if err := os.RemoveAll(path); err != nil {
+			return fmt.Errorf("remove CI account state: %w", err)
+		}
+	}
+	if err := os.MkdirAll(ciRunnerHome, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chown(ciRunnerHome, uid, gid); err != nil {
+		return err
+	}
+	if err := os.Chmod(ciRunnerHome, 0o700); err != nil {
+		return err
+	}
+	// The job UID may traverse this parent for bind mounts, but may never
+	// replace it or plant a symlink for the root supervisor to follow.
+	if err := os.MkdirAll(slotsRoot, 0o711); err != nil {
+		return err
+	}
+	if err := os.Chown(slotsRoot, 0, 0); err != nil {
+		return err
+	}
+	if err := os.Chmod(slotsRoot, 0o711); err != nil {
+		return err
+	}
+	for _, args := range [][]string{
+		{"systemctl", "restart", ciFirewallUnitName},
+		{"loginctl", "enable-linger", ciRunnerAccount},
+		{"systemctl", "start", "user@" + ci.Uid + ".service"},
+	} {
+		out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("restart isolated CI account: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+	}
+	if _, err := ciUserCommand(ctx, ci, "systemctl", "--user", "enable", "--now", "podman.socket"); err != nil {
+		return err
+	}
+	for _, args := range [][]string{{"ps", "--all", "--quiet"}, {"pod", "ps", "--all", "--quiet"}, {"volume", "ls", "--quiet"}, {"images", "--quiet"}} {
+		out, err := ciUserCommand(ctx, ci, append([]string{"podman"}, args...)...)
+		if err != nil {
+			return fmt.Errorf("verify empty CI engine: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+		if strings.TrimSpace(string(out)) != "" {
+			return errors.New("CI engine still contains job resources after reset")
+		}
+	}
+	return nil
+}
+
+func ciUserCommand(ctx context.Context, ci *user.User, args ...string) ([]byte, error) {
+	prefix := []string{"-u", ciRunnerAccount, "--", "env", "-u", "SUDO_USER", "-u", "SUDO_UID", "-u", "SUDO_GID",
+		"HOME=" + ci.HomeDir, "XDG_RUNTIME_DIR=/run/user/" + ci.Uid,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + ci.Uid + "/bus"}
+	out, err := exec.CommandContext(ctx, "runuser", append(prefix, args...)...).CombinedOutput()
+	if err != nil {
+		return out, fmt.Errorf("CI account command %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
+	}
+	return out, nil
 }
 
 // ciTrustedBinary returns this binary's path for the root unit, refusing a

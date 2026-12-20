@@ -3061,8 +3061,9 @@ ones. `cirunner.Controller` (started by `startCIRunnerController` in the
 worker only) reads that record every pass, asks the broker for one JIT config
 per warm slot (`redisapi.MintCIRunnerJIT`, which bypasses `doRequest` because
 that debug-logs bodies), and hands it to the supervisor over the handoff
-socket. `cirunner.Supervisor` runs as the dedicated CI account under the
-root-owned unit `renderCIRunnerUnit` writes, and starts one attached,
+socket. `cirunner.Supervisor` runs as root under a root-owned unit, separate
+from the dedicated unprivileged CI job account. It drops to that account for
+every Podman operation and starts one attached,
 `--rm` runner container per slot through the `ContainerRuntime` seam
 (`cirunner.BuildRunArgs`); the JIT config reaches the container on stdin only
 (`handoffScript`), never argv, env flags, the engine's stored config or disk.
@@ -3075,8 +3076,14 @@ socket) gates every arm. `cirunner.RenderRuleset` confines EVERYTHING the CI
 account and its subordinate uids send, not the slot's own network, because a
 job can start sibling or host-network containers through the engine socket;
 `TestFirewallEnforcesInNetns` applies it in a throwaway namespace (root, opt-in
-env). The handoff socket (`cirunner.HandoffServer`) is 0660 with a dedicated
-group AND checks the peer uid (`SO_PEERCRED`). The heartbeat `ci` block is
+env). The root-owned firewall oneshot is required before the CI account's
+user manager can start, including at boot. The handoff socket is root-owned,
+0660 with a dedicated group and checks the client uid (`SO_PEERCRED`); `Call`
+checks the server uid before sending JIT. Each job and supervisor start reset
+the complete job account, its home, runtime, Podman resources and slot work
+area before the next JIT can be minted. A failed reset keeps the supervisor
+unready and a visible unreconciled slot. Pilot capacity is one job. The
+heartbeat `ci` block is
 `ciStatusFrom`; `TestCIShapeParity` pins the per-job facts the savings ledger
 consumes. Container jobs (`container:`) and `ports:` plus localhost access to
 service containers are not supported by this layout; `docker exec` against a

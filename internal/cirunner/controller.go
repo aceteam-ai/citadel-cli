@@ -46,11 +46,15 @@ type SupervisorClient interface {
 }
 
 // SocketClient is the production SupervisorClient.
-type SocketClient struct{ Path string }
+type SocketClient struct {
+	Path string
+	// ExpectedUID defaults to root. Tests can set it for a local fake server.
+	ExpectedUID int
+}
 
 // Call implements SupervisorClient.
 func (s SocketClient) Call(ctx context.Context, req Request) (Response, error) {
-	return Call(ctx, s.Path, req)
+	return CallFromUID(ctx, s.Path, s.ExpectedUID, req)
 }
 
 // Provisioning states, reported on the heartbeat with the exact command when
@@ -132,15 +136,16 @@ type Snapshot struct {
 // Controller converges the ci-runner policy into warm slots. It runs in the
 // worker and never runs a container itself.
 type Controller struct {
-	cfg      ControllerConfig
-	mu       sync.Mutex
-	snap     *Snapshot
-	lastSeq  uint64
-	jobs     []JobFacts
-	backoff  time.Duration
-	nextMint time.Time
-	nudge    chan struct{}
-	tickMu   sync.Mutex
+	cfg               ControllerConfig
+	mu                sync.Mutex
+	snap              *Snapshot
+	lastSeq           uint64
+	jobs              []JobFacts
+	backoff           time.Duration
+	nextMint          time.Time
+	nudge             chan struct{}
+	tickMu            sync.Mutex
+	disabledResetDone bool
 }
 
 // NewController validates cfg.
@@ -304,6 +309,9 @@ func (c *Controller) Tick(ctx context.Context) {
 			snap.LastError = "this node declares agent sessions; CI slots run only on dedicated CI nodes"
 		}
 	}
+	if want {
+		c.disabledResetDone = false
+	}
 	snap.Provisioning = c.cfg.Provisioning()
 	if snap.Provisioning.Status != ProvisionReady {
 		if snap.State == "" {
@@ -336,6 +344,16 @@ func (c *Controller) Tick(ctx context.Context) {
 	}
 
 	if !want {
+		// Even an empty tracked slot list is not proof that a job-created
+		// container is gone. Reset once on every transition to disabled.
+		if len(st.Slots) == 0 && !c.disabledResetDone {
+			if err := c.RetireAll(ctx); err != nil {
+				snap.LastError = "reset job account on disable: " + err.Error()
+				snap.State = StateError
+			} else {
+				c.disabledResetDone = true
+			}
+		}
 		if len(st.Slots) > 0 {
 			if err := c.RetireAll(ctx); err != nil {
 				snap.LastError = "retire slots: " + err.Error()
@@ -404,6 +422,13 @@ func (c *Controller) tickAbsent(ctx context.Context) {
 	}
 	c.collect(resp.Status)
 	if len(resp.Status.Slots) == 0 {
+		if !c.disabledResetDone {
+			if err := c.RetireAll(ctx); err != nil {
+				c.publish(c.withJobs(&Snapshot{State: StateError, LastError: "reset job account on removal: " + err.Error(), Provisioning: ProvisionState{Status: ProvisionReady}}))
+				return
+			}
+			c.disabledResetDone = true
+		}
 		c.publish(nil)
 		return
 	}

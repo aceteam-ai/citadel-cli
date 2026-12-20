@@ -22,14 +22,17 @@ import (
 
 // The dedicated CI account and the pieces the one-time root step creates.
 const (
-	ciRunnerAccount   = "citadel-ci"
-	ciRunnerHome      = "/var/lib/citadel-ci"
-	ciHandoffGroup    = "citadel-ci-handoff"
-	ciRunnerUnitName  = "citadel-ci-runner.service"
-	ciRunnerUnitPath  = "/etc/systemd/system/" + ciRunnerUnitName
-	ciRunnerRunDir    = "/run/citadel-ci"
-	ciHandoffSocket   = ciRunnerRunDir + "/handoff.sock"
-	ciDefaultMaxSlots = 4
+	ciRunnerAccount       = "citadel-ci"
+	ciRunnerHome          = "/var/lib/citadel-ci"
+	ciRunnerSlotsRootPath = "/var/lib/citadel-ci-slots"
+	ciHandoffGroup        = "citadel-ci-handoff"
+	ciFirewallUnitName    = "citadel-ci-firewall.service"
+	ciFirewallUnitPath    = "/etc/systemd/system/" + ciFirewallUnitName
+	ciRunnerUnitName      = "citadel-ci-runner.service"
+	ciRunnerUnitPath      = "/etc/systemd/system/" + ciRunnerUnitName
+	ciRunnerRunDir        = "/run/citadel-ci"
+	ciHandoffSocket       = ciRunnerRunDir + "/handoff.sock"
+	ciDefaultMaxSlots     = 1
 )
 
 var (
@@ -90,6 +93,15 @@ var ciRunnerFirewallApplyCmd = &cobra.Command{
 	},
 }
 
+var ciRunnerFirewallProbeCmd = &cobra.Command{
+	Use: "probe", Hidden: true, Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error { return cirunner.ProbeConfinement() },
+}
+var ciRunnerCheckRuntimeCmd = &cobra.Command{
+	Use: "check-runtime", Hidden: true, Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error { return cirunner.CheckRuntime(cirunner.PodmanRuntime()) },
+}
+
 var ciRunnerStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show the CI slot supervisor's slots and recent jobs",
@@ -128,12 +140,14 @@ var ciRunnerStatusCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(ciRunnerCmd)
 	ciRunnerCmd.AddCommand(ciRunnerProvisionCmd, ciRunnerServeCmd, ciRunnerFirewallCmd, ciRunnerStatusCmd)
+	ciRunnerCmd.AddCommand(ciRunnerCheckRuntimeCmd)
 	ciRunnerFirewallCmd.AddCommand(ciRunnerFirewallApplyCmd)
+	ciRunnerFirewallCmd.AddCommand(ciRunnerFirewallProbeCmd)
 	for _, c := range []*cobra.Command{ciRunnerProvisionCmd, ciRunnerServeCmd} {
 		c.Flags().StringVar(&ciRunnerWorkerUser, "worker-user", podmanServiceUser, "account the node worker runs as (the only non-root peer allowed on the handoff socket)")
 		c.Flags().IntVar(&ciRunnerMaxSlots, "max-slots", ciDefaultMaxSlots, "supervisor cap on concurrent slots, independent of policy")
 	}
-	ciRunnerServeCmd.Flags().StringVar(&ciRunnerSlotsRoot, "slots-root", "", "directory for per-slot work folders (default <home>/slots)")
+	ciRunnerServeCmd.Flags().StringVar(&ciRunnerSlotsRoot, "slots-root", "", "root-owned directory for per-slot work folders")
 	ciRunnerFirewallApplyCmd.Flags().StringVar(&ciRunnerCIUser, "ci-user", ciRunnerAccount, "the CI account to confine")
 	ciRunnerStatusCmd.Flags().BoolVar(&ciRunnerJSON, "json", false, "print the raw supervisor status")
 }
@@ -168,34 +182,26 @@ type ciUnitSpec struct {
 	MaxSlots   int
 }
 
-// renderCIRunnerUnit renders the root-owned supervisor unit. The unit runs
-// the supervisor as the CI account; only the firewall step runs as root
-// ("+" prefix), and it runs before every start, so the supervisor can never
-// run unconfined. The supervisor itself also refuses slots until that step's
-// marker exists.
+// renderCIRunnerUnit renders the root-owned supervisor. The job account has
+// no access to its process or its handoff socket directory.
 func renderCIRunnerUnit(s ciUnitSpec) string {
 	return fmt.Sprintf(`[Unit]
 Description=Citadel CI runner supervisor
 Documentation=https://github.com/aceteam-ai/citadel-cli
-After=network-online.target user@%[2]s.service
+After=network-online.target %[4]s
 Wants=network-online.target
-Requires=user@%[2]s.service
+Requires=%[4]s
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
 Type=simple
-User=%[3]s
-Group=%[3]s
-SupplementaryGroups=%[4]s
-Environment=HOME=%[5]s
-Environment=XDG_RUNTIME_DIR=/run/user/%[2]s
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%[2]s/bus
+User=root
+Group=root
 Environment=CITADEL_SERVICE=true
 RuntimeDirectory=citadel-ci
 RuntimeDirectoryMode=0750
-ExecStartPre=+%[1]s ci-runner firewall apply --ci-user %[3]s
-ExecStart=%[1]s ci-runner serve --worker-user %[6]s --max-slots %[7]d
+ExecStart=%[1]s ci-runner serve --worker-user %[2]s --max-slots %[3]d
 Restart=on-failure
 RestartSec=10
 KillMode=mixed
@@ -203,7 +209,26 @@ TimeoutStopSec=90
 
 [Install]
 WantedBy=multi-user.target
-`, s.Binary, s.CIUID, ciRunnerAccount, ciHandoffGroup, s.CIHome, s.WorkerUser, s.MaxSlots)
+`, s.Binary, s.WorkerUser, s.MaxSlots, ciFirewallUnitName)
+}
+
+// The firewall must be installed before logind can start the job account's
+// lingering user manager, including at boot and on every reset.
+func renderCIFirewallUnit(binary, uid string) string {
+	return fmt.Sprintf(`[Unit]
+Description=Citadel CI job account firewall
+Before=user@%[2]s.service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%[1]s ci-runner firewall apply --ci-user %[3]s
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=user@%[2]s.service
+`, binary, uid, ciRunnerAccount)
 }
 
 // ciStatusFrom projects the controller snapshot onto the heartbeat block.

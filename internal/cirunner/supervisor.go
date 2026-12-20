@@ -38,6 +38,10 @@ type SupervisorConfig struct {
 	Engine       Engine
 	SlotsRoot    string
 	EngineSocket string
+	// Reset destroys the complete job account state and verifies it is empty.
+	// Production requires it; nil is only used by isolated engine tests.
+	Reset            func(context.Context) error
+	SlotUID, SlotGID int
 	// MaxSlots is the supervisor's own cap, independent of policy.
 	MaxSlots int
 	// Preflight returns nil when slots may run. It is evaluated before every
@@ -63,21 +67,24 @@ type slot struct {
 	conclusion string
 	finishedAt time.Time
 	retiring   bool
+	finishing  bool
 	drainTimer *time.Timer
 	done       chan struct{}
 }
 
 // Supervisor runs the CI account's slot containers.
 type Supervisor struct {
-	cfg   SupervisorConfig
-	mu    sync.Mutex
-	slots map[string]*slot
-	jobs  []JobFacts
-	fails []SlotFailure
-	seq   uint64
-	wg    sync.WaitGroup
-	ctx   context.Context
-	stop  context.CancelFunc
+	cfg     SupervisorConfig
+	mu      sync.Mutex
+	slots   map[string]*slot
+	jobs    []JobFacts
+	fails   []SlotFailure
+	seq     uint64
+	wg      sync.WaitGroup
+	ctx     context.Context
+	stop    context.CancelFunc
+	resetMu sync.Mutex
+	dirty   string
 }
 
 // NewSupervisor validates cfg and returns a Supervisor.
@@ -111,6 +118,9 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 // left behind. A slot cannot survive its supervisor: its JIT registration is
 // single use and its job (if any) is already lost.
 func (s *Supervisor) Sweep(ctx context.Context) error {
+	if s.cfg.Reset != nil {
+		return s.reset(ctx)
+	}
 	if err := s.cfg.Engine.Run(ctx, "rm", "--force", "--filter", "label="+ContainerLabel); err != nil {
 		s.cfg.Log("ci-runner: sweep of leftover slot containers failed: %v", err)
 	}
@@ -137,9 +147,19 @@ func (s *Supervisor) Handle(ctx context.Context, req Request) Response {
 	case OpArm:
 		err = s.arm(ctx, req.Arm)
 	case OpRetire:
+		s.resetMu.Lock()
 		err = s.retire(req.SlotID, time.Duration(req.DrainDeadlineSeconds)*time.Second)
+		s.resetMu.Unlock()
 	case OpRetireAll:
+		s.resetMu.Lock()
 		s.retireAll(time.Duration(req.DrainDeadlineSeconds) * time.Second)
+		s.mu.Lock()
+		empty := len(s.slots) == 0
+		s.mu.Unlock()
+		if empty && s.cfg.Reset != nil {
+			err = s.resetLocked(ctx)
+		}
+		s.resetMu.Unlock()
 	default:
 		err = fmt.Errorf("unknown op %q", req.Op)
 	}
@@ -159,6 +179,11 @@ func (s *Supervisor) Status(sinceSeq uint64) SupervisorStatus {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dirty != "" {
+		st.Ready = false
+		st.NotReadyReason = s.dirty
+		st.Slots = append(st.Slots, SlotStatus{ID: "unreconciled", State: SlotDraining})
+	}
 	for _, sl := range s.slots {
 		st.Slots = append(st.Slots, sl.status)
 	}
@@ -193,10 +218,17 @@ func (s *Supervisor) arm(ctx context.Context, a *ArmRequest) error {
 	if a.VCPU <= 0 || a.MemoryMB <= 0 || a.PidsLimit <= 0 {
 		return errors.New("arm: slot limits are required")
 	}
+	s.resetMu.Lock()
+	defer s.resetMu.Unlock()
 	if err := s.cfg.Preflight(); err != nil {
 		return fmt.Errorf("arm refused: %w", err)
 	}
 	s.mu.Lock()
+	if s.dirty != "" {
+		err := s.dirty
+		s.mu.Unlock()
+		return fmt.Errorf("arm refused: %s", err)
+	}
 	if _, ok := s.slots[a.SlotID]; ok {
 		s.mu.Unlock()
 		return errors.New("arm: slot already exists")
@@ -234,7 +266,7 @@ func (s *Supervisor) arm(ctx context.Context, a *ArmRequest) error {
 		close(sl.done)
 		return err
 	}
-	if err := prepareSlotDir(spec); err != nil {
+	if err := prepareSlotDir(spec, s.cfg.SlotUID, s.cfg.SlotGID); err != nil {
 		return fail(fmt.Errorf("arm: prepare slot dir: %w", err))
 	}
 	proc, err := s.cfg.Engine.Start(s.ctx, BuildRunArgs(spec))
@@ -255,7 +287,7 @@ func (s *Supervisor) arm(ctx context.Context, a *ArmRequest) error {
 	return nil
 }
 
-func prepareSlotDir(spec SlotSpec) error {
+func prepareSlotDir(spec SlotSpec, uid, gid int) error {
 	for _, d := range []string{spec.SlotDir, spec.WorkDir(), spec.FactsDir(), spec.HooksDir()} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
@@ -265,7 +297,22 @@ func prepareSlotDir(spec SlotSpec) error {
 	if err := os.WriteFile(hook, []byte(JobStartedHookScript), 0o500); err != nil {
 		return err
 	}
-	return os.Chmod(hook, 0o500)
+	if err := os.Chmod(hook, 0o500); err != nil {
+		return err
+	}
+	if uid > 0 {
+		if err := os.Chown(hook, uid, gid); err != nil {
+			return err
+		}
+		// Make the slot parent writable last. Before this point the job UID
+		// cannot swap any path while the privileged supervisor creates files.
+		for _, d := range []string{spec.WorkDir(), spec.FactsDir(), spec.HooksDir(), spec.SlotDir} {
+			if err := os.Chown(d, uid, gid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // watch follows one slot from start to removal.
@@ -310,14 +357,20 @@ func (s *Supervisor) finish(sl *slot) {
 	if sl.drainTimer != nil {
 		sl.drainTimer.Stop()
 	}
+	sl.finishing = true
 	started := sl.status.StartedAt
 	s.mu.Unlock()
 	var facts hookFacts
 	if started != nil {
-		facts = readHookFacts(filepath.Join(sl.spec.FactsDir(), factsFile))
+		facts = readHookFacts(s.cfg.SlotsRoot, sl.spec.ID)
 	}
 	_ = s.cfg.Engine.Run(ctx, "rm", "--force", "--ignore", ContainerName(sl.spec.ID))
 	s.removeSlotDir(ctx, sl.spec.SlotDir)
+	if s.cfg.Reset != nil {
+		if err := s.reset(ctx); err != nil {
+			s.cfg.Log("ci-runner: job account reset failed: %v", err)
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -363,18 +416,50 @@ func (s *Supervisor) finish(sl *slot) {
 	close(sl.done)
 }
 
-// readHookFacts reads the hook output. The facts directory is writable by
-// the job, so only a regular file (never a link) is read.
-func readHookFacts(path string) hookFacts {
-	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() {
+// reset is serialized with other resets. A failed reset leaves a visible
+// unreconciled slot and blocks every future arm, including JIT minting.
+func (s *Supervisor) reset(ctx context.Context) error {
+	s.resetMu.Lock()
+	defer s.resetMu.Unlock()
+	return s.resetLocked(ctx)
+}
+
+func (s *Supervisor) resetLocked(ctx context.Context) error {
+	s.mu.Lock()
+	s.dirty = "job account reset in progress"
+	s.mu.Unlock()
+	err := s.cfg.Reset(ctx)
+	s.mu.Lock()
+	if err != nil {
+		s.dirty = "job account reset failed: " + err.Error()
+	} else {
+		s.dirty = ""
+	}
+	s.mu.Unlock()
+	return err
+}
+
+// readHookFacts anchors the entire path beneath the root-owned slots root.
+// The job may replace any child path but cannot point a privileged read
+// outside that root.
+func readHookFacts(slotsRoot, slotID string) hookFacts {
+	if !ValidSlotID(slotID) {
 		return hookFacts{}
 	}
-	f, err := os.Open(path)
+	root, err := os.OpenRoot(slotsRoot)
+	if err != nil {
+		return hookFacts{}
+	}
+	defer root.Close()
+	f, err := root.Open(filepath.Join(slotID, "facts", factsFile))
 	if err != nil {
 		return hookFacts{}
 	}
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return hookFacts{}
+	}
 	return parseHookFacts(f)
 }
 
@@ -400,6 +485,10 @@ func (s *Supervisor) retire(id string, drain time.Duration) error {
 	s.mu.Lock()
 	sl, ok := s.slots[id]
 	if !ok {
+		s.mu.Unlock()
+		return nil
+	}
+	if sl.finishing {
 		s.mu.Unlock()
 		return nil
 	}

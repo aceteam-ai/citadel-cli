@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -217,5 +218,59 @@ func TestSupervisorSweepRemovesLeftovers(t *testing.T) {
 	}
 	if !eng.ranWith("rm", "--force", "--filter", "label="+ContainerLabel) {
 		t.Fatal("sweep did not remove labelled slot containers")
+	}
+}
+
+func TestSupervisorResetRemovesDetachedJobBeforeNextMint(t *testing.T) {
+	eng := newFakeEngine()
+	var detached atomic.Bool
+	var resets atomic.Int32
+	s, err := NewSupervisor(SupervisorConfig{
+		Engine: eng, SlotsRoot: t.TempDir(), EngineSocket: "/run/user/990/podman/podman.sock",
+		MaxSlots: 1, Preflight: func() error { return nil },
+		Reset: func(context.Context) error { resets.Add(1); detached.Store(false); return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Shutdown(0) })
+	if err := s.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if resets.Load() != 1 {
+		t.Fatalf("start reset count = %d", resets.Load())
+	}
+	if r := s.Handle(context.Background(), Request{Op: OpArm, Arm: armReq("slot01")}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	detached.Store(true) // Job used its engine socket to detach another container.
+	eng.proc("slot01").exitNow()
+	waitFor(t, "complete account reset", func() bool { return len(s.Status(0).Slots) == 0 })
+	if detached.Load() || resets.Load() != 2 {
+		t.Fatalf("detached job survived reset: detached=%v resets=%d", detached.Load(), resets.Load())
+	}
+	if r := s.Handle(context.Background(), Request{Op: OpArm, Arm: armReq("slot02")}); !r.OK {
+		t.Fatal(r.Error)
+	}
+}
+
+func TestSupervisorDisableResetsAndKeepsDirtySlotVisible(t *testing.T) {
+	eng := newFakeEngine()
+	resetErr := errors.New("cleanup failed")
+	s, err := NewSupervisor(SupervisorConfig{
+		Engine: eng, SlotsRoot: t.TempDir(), EngineSocket: "/run/user/990/podman/podman.sock",
+		MaxSlots: 1, Preflight: func() error { return nil },
+		Reset: func(context.Context) error { return resetErr },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Shutdown(0) })
+	r := s.Handle(context.Background(), Request{Op: OpRetireAll})
+	if r.OK || r.Status == nil || r.Status.Ready || len(r.Status.Slots) == 0 {
+		t.Fatalf("disable hid a failed reset: %+v", r)
+	}
+	if r := s.Handle(context.Background(), Request{Op: OpArm, Arm: armReq("slot01")}); r.OK {
+		t.Fatal("new JIT was accepted after dirty reset")
 	}
 }

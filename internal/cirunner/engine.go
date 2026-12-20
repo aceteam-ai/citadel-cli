@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 )
@@ -39,14 +42,33 @@ func CheckRuntime(rt catalog.ContainerRuntime) error {
 	return nil
 }
 
-type podmanEngine struct{ rt catalog.ContainerRuntime }
+type podmanEngine struct {
+	rt       catalog.ContainerRuntime
+	uid, gid uint32
+	home     string
+}
 
 // NewPodmanEngine returns the production Engine. Every engine call is built
 // through the ContainerRuntime seam (citadel-cli#1041).
 func NewPodmanEngine(rt catalog.ContainerRuntime) Engine { return podmanEngine{rt: rt} }
 
-func (e podmanEngine) Run(ctx context.Context, args ...string) error {
+// NewPodmanEngineForUser lets the root-owned supervisor drive only the job
+// account's rootless engine. The child process drops credentials before exec.
+func NewPodmanEngineForUser(rt catalog.ContainerRuntime, uid, gid uint32, home string) Engine {
+	return podmanEngine{rt: rt, uid: uid, gid: gid, home: home}
+}
+
+func (e podmanEngine) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := e.rt.EngineCommandContext(ctx, args...)
+	if e.home != "" {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: e.uid, Gid: e.gid}}
+		cmd.Env = append(os.Environ(), "HOME="+e.home, "XDG_RUNTIME_DIR=/run/user/"+strconv.FormatUint(uint64(e.uid), 10))
+	}
+	return cmd
+}
+
+func (e podmanEngine) Run(ctx context.Context, args ...string) error {
+	cmd := e.command(ctx, args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -68,7 +90,7 @@ type podmanProc struct {
 }
 
 func (e podmanEngine) Start(ctx context.Context, args []string) (SlotProc, error) {
-	cmd := e.rt.EngineCommandContext(ctx, args...)
+	cmd := e.command(ctx, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

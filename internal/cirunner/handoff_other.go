@@ -27,3 +27,7 @@ func (h *HandoffServer) Serve(ctx context.Context) error { return ErrUnsupported
 func Call(ctx context.Context, path string, req Request) (Response, error) {
 	return Response{}, ErrUnsupportedPlatform
 }
+
+func CallFromUID(ctx context.Context, path string, expectedUID int, req Request) (Response, error) {
+	return Response{}, ErrUnsupportedPlatform
+}

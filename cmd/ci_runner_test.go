@@ -180,23 +180,25 @@ func TestCIStatusProjection(t *testing.T) {
 }
 
 func TestRenderCIRunnerUnit(t *testing.T) {
-	u := renderCIRunnerUnit(ciUnitSpec{Binary: "/usr/local/bin/citadel", CIUID: "990", CIHome: "/var/lib/citadel-ci", WorkerUser: "citadel", MaxSlots: 4})
+	u := renderCIRunnerUnit(ciUnitSpec{Binary: "/usr/local/bin/citadel", CIUID: "990", CIHome: "/var/lib/citadel-ci", WorkerUser: "citadel", MaxSlots: 1})
 	for _, want := range []string{
-		"User=citadel-ci\n", "Group=citadel-ci\n", "SupplementaryGroups=citadel-ci-handoff\n",
-		"Requires=user@990.service\n",
-		"Environment=XDG_RUNTIME_DIR=/run/user/990\n",
-		"ExecStartPre=+/usr/local/bin/citadel ci-runner firewall apply --ci-user citadel-ci\n",
-		"ExecStart=/usr/local/bin/citadel ci-runner serve --worker-user citadel --max-slots 4\n",
+		"User=root\n", "Group=root\n",
+		"Requires=citadel-ci-firewall.service\n",
+		"ExecStart=/usr/local/bin/citadel ci-runner serve --worker-user citadel --max-slots 1\n",
 		"RuntimeDirectory=citadel-ci\n",
 	} {
 		if !strings.Contains(u, want) {
 			t.Errorf("unit missing %q", want)
 		}
 	}
-	// Only the firewall step is privileged; the supervisor never runs as root
-	// and never with a no-new-privileges setting that would break newuidmap.
-	if strings.Count(u, "=+") != 1 || strings.Contains(u, "User=root") || strings.Contains(u, "NoNewPrivileges") {
+	if strings.Contains(u, "User=citadel-ci") || strings.Contains(u, "SupplementaryGroups=citadel-ci-handoff") {
 		t.Fatalf("unit privilege shape wrong:\n%s", u)
+	}
+	f := renderCIFirewallUnit("/usr/local/bin/citadel", "990")
+	for _, want := range []string{"Before=user@990.service", "RequiredBy=user@990.service", "ExecStart=/usr/local/bin/citadel ci-runner firewall apply --ci-user citadel-ci"} {
+		if !strings.Contains(f, want) {
+			t.Errorf("firewall unit missing %q", want)
+		}
 	}
 }
 

@@ -99,7 +99,7 @@ func newRig(t *testing.T, preflight func() error) *rig {
 	r.sup = newTestSupervisor(t, r.eng, preflight)
 	path := startHandoff(t, r.sup, []int{os.Getuid()})
 	ctl, err := NewController(ControllerConfig{
-		Desired: r.box.get, Broker: r.broker, Supervisor: SocketClient{Path: path},
+		Desired: r.box.get, Broker: r.broker, Supervisor: SocketClient{Path: path, ExpectedUID: os.Getuid()},
 		Provisioning: ready, OS: "Linux", Arch: "X64",
 		NewSlotID: func() string { r.ids++; return "slot0" + string(rune('0'+r.ids)) },
 	})
@@ -154,6 +154,26 @@ func TestControllerArmsWarmSlotOverRealSocket(t *testing.T) {
 	}
 	if mints, _ := r.broker.counts(); mints != 2 {
 		t.Fatalf("warm slot not re-armed after the job, mints=%d", mints)
+	}
+}
+
+func TestControllerDisabledTransitionResetsEmptyAccount(t *testing.T) {
+	r := newRig(t, nil)
+	resets := 0
+	r.ctl.cfg.Supervisor = supervisorFunc(func(ctx context.Context, req Request) (Response, error) {
+		if req.Op == OpRetireAll {
+			resets++
+		}
+		return r.sup.Handle(ctx, req), nil
+	})
+	r.box.set(Desired{Present: true, Stopped: true, Policy: mustPolicy(t, map[string]string{KeyPools: "arc-runner-set"})})
+	r.ctl.Tick(context.Background())
+	if resets != 1 {
+		t.Fatalf("disable did not reset an empty account: %d", resets)
+	}
+	r.ctl.Tick(context.Background())
+	if resets != 1 {
+		t.Fatalf("unchanged disabled policy reset repeatedly: %d", resets)
 	}
 }
 
@@ -352,5 +372,18 @@ func TestHandoffRefusesOtherUIDs(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o660 {
 		t.Fatalf("socket mode %v, want 0660", fi.Mode().Perm())
+	}
+}
+
+func TestHandoffClientRefusesUntrustedServerUID(t *testing.T) {
+	sup := newTestSupervisor(t, newFakeEngine(), nil)
+	path := startHandoff(t, sup, []int{os.Getuid()})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := CallFromUID(ctx, path, os.Getuid()+12345, Request{Op: OpStatus}); err == nil || !strings.Contains(err.Error(), "refused server uid") {
+		t.Fatalf("client sent a request to an untrusted server: %v", err)
+	}
+	if _, err := CallFromUID(ctx, path, os.Getuid(), Request{Op: OpStatus}); err != nil {
+		t.Fatalf("trusted peer was rejected: %v", err)
 	}
 }
