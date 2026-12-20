@@ -59,11 +59,13 @@ func TestWorkspaceComposePinsHardeningAndIgnoresCatalogDirectives(t *testing.T) 
 				"cap_drop": {"ALL"}, "security_opt": {"no-new-privileges:true"},
 				"tmpfs":   {"/tmp:rw,nosuid,nodev"},
 				"volumes": {workspaceTestVolume + ":/workspace"},
-				"ports":   {"127.0.0.1::8888", "127.0.0.1::22"},
 			} {
 				if !reflect.DeepEqual(svc[key], want) {
 					t.Errorf("%s = %#v, want %#v", key, svc[key], want)
 				}
+			}
+			if _, ok := svc["ports"]; ok {
+				t.Error("networkless workspace must not publish container ports")
 			}
 			if tc.engine == "podman" {
 				if !reflect.DeepEqual(svc["devices"], []any{"nvidia.com/gpu=0"}) {

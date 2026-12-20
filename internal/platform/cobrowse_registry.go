@@ -133,8 +133,8 @@ type sessionRecord struct {
 	ViewportConfigured bool   `json:"viewport_configured,omitempty"`
 	ViewportWidth      int    `json:"viewport_width,omitempty"`
 	ViewportHeight     int    `json:"viewport_height,omitempty"`
-	// Egress records a public-only session. Its guard lives in the process
-	// that launched it, so such a record is never adopted.
+	// Egress records a proxied session. Its guard lives in the launching
+	// process, so such a record is never adopted.
 	Egress string `json:"egress,omitempty"`
 
 	// State is live, suspended or expired. Generation increases on every
@@ -456,7 +456,7 @@ func verifyAdoptable(baseDir, dir string, rec sessionRecord) error {
 		// The browser still points at the old process's loopback guard port.
 		// Whatever binds that port next would become its proxy, so such a
 		// browser is never taken over (citadel-cli#1867 C4b).
-		return fmt.Errorf("public-only sessions lose their egress guard on restart and are not adopted")
+		return fmt.Errorf("proxied sessions lose their egress guard on restart and are not adopted")
 	}
 	if rec.BrowserStart == 0 {
 		return fmt.Errorf("browser start time not recorded")

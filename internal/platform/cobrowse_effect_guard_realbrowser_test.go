@@ -86,6 +86,9 @@ func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	if st.EffectGuard != "held_effects_v1" {
 		t.Fatalf("guard status = %q", st.EffectGuard)
 	}
+	if st.Egress != EgressProxyOnly {
+		t.Fatalf("egress status = %q, want %q", st.Egress, EgressProxyOnly)
+	}
 	if !waitEffectProbe(10*time.Second, func() bool {
 		got, err := m.ExtractBounded(st.ID, "#post", nil, 100)
 		return err == nil && got.Text == "send"
