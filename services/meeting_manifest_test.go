@@ -43,6 +43,9 @@ func TestMeetingServiceManifest(t *testing.T) {
 	if m.Requires.GPU {
 		t.Errorf("meeting module must not require a GPU (softwareGL under Xvfb)")
 	}
+	if strings.Join(m.Requires.Arch, ",") != "amd64,arm64" {
+		t.Errorf("meeting module architectures = %v, want native amd64 and arm64", m.Requires.Arch)
+	}
 
 	// Health check must be probeable AND target the published HOST port, because
 	// catalog.ProbeHealth GETs 127.0.0.1:<port> on the host. Pointing it at the
