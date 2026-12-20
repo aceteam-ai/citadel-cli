@@ -76,7 +76,11 @@ func TestCobrowseActionReplaySessionScopeFailureAndEviction(t *testing.T) {
 	if !errors.Is(replayed, failure) {
 		t.Fatalf("replayed failure = %v", replayed)
 	}
-	_, _, found, _, err := m.ActionResult(other.ID, "failed")
+	_, cachedErr, found, pending, err := m.ActionResult(id, "failed")
+	if err != nil || !errors.Is(cachedErr, failure) || !found || pending {
+		t.Fatalf("terminal failure lookup = %v, found=%v pending=%v err=%v", cachedErr, found, pending, err)
+	}
+	_, _, found, _, err = m.ActionResult(other.ID, "failed")
 	if err != nil || found {
 		t.Fatalf("other session lookup found result: %v, %v", found, err)
 	}
