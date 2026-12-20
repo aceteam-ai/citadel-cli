@@ -107,6 +107,12 @@ control center. All other subcommands are for scripting and advanced use.`,
 	Version: Version,
 	Run:     runRootCitadel,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		// The workspace helper runs inside an isolated container and has no
+		// node identity or startup state. Its only transport is a mounted
+		// owner-only socket to the node's held egress guard.
+		if cmd.CommandPath() == "citadel workspace-proxy-shim" {
+			return
+		}
 		// Offline pack evaluation must not install CA trust, repair/update a
 		// binary, touch node state, or contact the fabric before reading files.
 		// Keep this exact leaf exception narrow: stream serve still inherits
