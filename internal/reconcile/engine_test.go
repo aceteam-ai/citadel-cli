@@ -55,6 +55,36 @@ func TestReconcileDiff(t *testing.T) {
 			want:    []string{"uninstall:foo"},
 		},
 		{
+			name:    "tombstone does not remove a same-name different-source module",
+			desired: ds(ModuleAssignment{Name: "foo", Source: "owner/foo@v1", DesiredStatus: StatusAbsent}),
+			actual:  []InstalledModule{{Name: "foo", Source: "other/foo@v2", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
+			want:    []string{},
+		},
+		{
+			name:    "nameless tombstone matches a custom service name by source",
+			desired: ds(ModuleAssignment{Source: "owner/foo@v1", DesiredStatus: StatusAbsent}),
+			actual:  []InstalledModule{{Name: "custom-service", Source: "owner/foo@v1", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
+			want:    []string{"uninstall:custom-service"},
+		},
+		{
+			name:    "nameless tombstone refuses an ambiguous source",
+			desired: ds(ModuleAssignment{Source: "owner/foo@v1", DesiredStatus: StatusAbsent}),
+			actual: []InstalledModule{
+				{Name: "first", Source: "owner/foo@v1", Health: HealthRunning, ManagedBy: ManagedByDesiredState},
+				{Name: "second", Source: "owner/foo@v1", Health: HealthRunning, ManagedBy: ManagedByDesiredState},
+			},
+			want: []string{},
+		},
+		{
+			name: "live assignment protects a custom service from a nameless tombstone",
+			desired: ds(
+				ModuleAssignment{Name: "custom-service", Source: "owner/foo@v1", DesiredStatus: StatusRunning},
+				ModuleAssignment{Source: "owner/foo@v1", DesiredStatus: StatusAbsent},
+			),
+			actual: []InstalledModule{{Name: "custom-service", Source: "owner/foo@v1", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
+			want:   []string{},
+		},
+		{
 			name:    "omitted stamped module is untouched",
 			desired: ds(ModuleAssignment{Name: "other", Source: "other"}),
 			actual:  []InstalledModule{{Name: "foo", Source: "foo", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},

@@ -51,7 +51,7 @@ func (p Plan) IsEmpty() bool { return len(p.Steps) == 0 }
 //   - in both, source/ref differs          -> update  (then start/stop to match)
 //   - in both, config differs              -> update  (then start/stop to match)
 //   - in both, run-state differs           -> start or stop
-//   - in both, desired status absent       -> uninstall if managed by desired state
+//   - explicit absent with matching source -> uninstall if managed by desired state
 //   - in actual, not in desired            -> leave untouched
 //
 // Steps are ordered deterministically: uninstalls first (free resources),
@@ -81,17 +81,42 @@ func Reconcile(ctx context.Context, desired DesiredState, actual []InstalledModu
 
 	// An omitted module may have been installed through MODULE_SET, which uses
 	// the same provenance stamp. Only an explicit tombstone authorizes removal.
-	for name, want := range desiredByName {
+	uninstalled := make(map[string]bool)
+	for _, want := range desiredByName {
 		if want.EffectiveStatus() != StatusAbsent {
 			continue
 		}
-		im, installed := actualByName[name]
-		if !installed || im.ManagedBy != ManagedByDesiredState {
+		// A proto tombstone has no Name. Match it by exact source so a service
+		// name differing from the source basename can still be removed. An
+		// explicit Name narrows the match; neither form may remove a module
+		// whose name happens to match but whose source differs.
+		var target InstalledModule
+		matches := 0
+		for _, im := range actual {
+			if im.Source == want.Source && (want.Name == "" || im.Name == want.Name) {
+				target = im
+				matches++
+			}
+		}
+		if matches != 1 || target.ManagedBy != ManagedByDesiredState || uninstalled[target.Name] {
 			continue
 		}
+		// A live assignment wins even if its key differs from the tombstone.
+		protected := false
+		for _, assignment := range desiredByName {
+			if assignment.EffectiveStatus() != StatusAbsent &&
+				(assignment.Key() == target.Name || assignment.Source == target.Source) {
+				protected = true
+				break
+			}
+		}
+		if protected {
+			continue
+		}
+		uninstalled[target.Name] = true
 		uninstalls = append(uninstalls, Step{
 			Action:     ActionUninstall,
-			Name:       name,
+			Name:       target.Name,
 			Assignment: want,
 			Reason:     "desired status is absent",
 		})
