@@ -884,7 +884,9 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 			return err
 		}
 		if err := r.fence(); err != nil {
-			return err
+			// Input has already been dispatched. Preserve an unknown partial
+			// outcome instead of reclassifying it as an untouched refusal.
+			return fmt.Errorf("scroll read-back unavailable after input")
 		}
 		after, err = scrollPositionOn(r.conn, selector, x, y, true)
 		return err
