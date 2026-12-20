@@ -212,7 +212,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 
 	switch action {
 	case "capabilities":
-		features := []string{"viewport"}
+		features := []string{"viewport", "egress_guard"}
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}

@@ -82,6 +82,13 @@ type cdpClient struct {
 	maskMu    sync.Mutex
 	maskGuard *cobrowsemask.Guard
 
+	// dialogMu binds a native browser dialog to this exact CDP page attachment.
+	// A new attachment gets a new random dialog id, so a stale viewer answer
+	// cannot act on a different page after a target switch.
+	dialogMu      sync.Mutex
+	pendingDialog *DialogMessage
+	dialogBusy    bool
+
 	closeOnce sync.Once
 	done      chan struct{}
 }
@@ -275,6 +282,14 @@ func (c *cdpClient) readLoop() {
 		if c.captureBecameUnsafe(msg.Method, msg.Params) {
 			c.unsafeCapture.Store(true)
 			go c.Close()
+			continue
+		}
+		if msg.Method == "Page.javascriptDialogOpening" {
+			c.recordDialog(msg.Params)
+			continue
+		}
+		if msg.Method == "Page.javascriptDialogClosed" {
+			c.clearDialog()
 			continue
 		}
 		if msg.Method != "Page.screencastFrame" {
