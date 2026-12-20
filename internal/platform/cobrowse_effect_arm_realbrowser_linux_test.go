@@ -70,7 +70,7 @@ func TestCobrowseRealBrowserMidSessionEffectArmPreservesPage(t *testing.T) {
 	s.mu.Lock()
 	before := s.proc.browserPID
 	s.mu.Unlock()
-	armed, err := m.ArmEffectGuard(st.ID, map[string]struct{}{"http://allowed.test": {}})
+	armed, err := m.ArmEffectGuard(st.ID, "approved-grant", map[string]struct{}{"http://allowed.test": {}})
 	if err != nil {
 		t.Fatal(err)
 	}

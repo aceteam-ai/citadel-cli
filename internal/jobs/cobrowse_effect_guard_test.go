@@ -53,7 +53,11 @@ func TestMidSessionArmRequiresBoundNodeStream(t *testing.T) {
 		}
 	}
 	_, err := h.Execute(JobContext{}, &nexus.Job{Type: "COBROWSE_SESSION", SourceQueue: queue, Payload: map[string]string{"action": "arm_effect_guard", "session_id": "missing", "granted_sites": `["https://example.com"]`}})
-	if err == nil || !strings.Contains(err.Error(), "standby") {
+	if err == nil || !strings.Contains(err.Error(), "approval_id") {
+		t.Fatalf("bound arm without approval: %v", err)
+	}
+	_, err = h.Execute(JobContext{}, &nexus.Job{Type: "COBROWSE_SESSION", SourceQueue: queue, Payload: map[string]string{"action": "arm_effect_guard", "session_id": "missing", "approval_id": "approved-grant", "granted_sites": `["https://example.com"]`}})
+	if err == nil || !strings.Contains(err.Error(), "verified effect guard proxy") {
 		t.Fatalf("bound arm of unknown session: %v", err)
 	}
 	_, err = h.Execute(JobContext{}, &nexus.Job{Type: "COBROWSE_SESSION", SourceQueue: queue, Payload: map[string]string{"action": "effect_decision", "session_id": "missing", "effect_id": strings.Repeat("a", 32), "decision": "allow"}})

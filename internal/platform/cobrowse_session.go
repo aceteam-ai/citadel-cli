@@ -166,9 +166,10 @@ type CobrowseSessionStatus struct {
 	ViewportControl string `json:"viewport_control,omitempty"`
 	// EffectGuard is standby_v1 before server arming or held_effects_v1 after
 	// interception covers the running browser.
-	EffectGuard    string                    `json:"effect_guard,omitempty"`
-	EffectGuardGap bool                      `json:"effect_guard_gap,omitempty"`
-	HeldEffects    []effectguard.HeldRequest `json:"held_effects,omitempty"`
+	EffectGuard      string                    `json:"effect_guard,omitempty"`
+	EffectApprovalID string                    `json:"effect_approval_id,omitempty"`
+	EffectGuardGap   bool                      `json:"effect_guard_gap,omitempty"`
+	HeldEffects      []effectguard.HeldRequest `json:"held_effects,omitempty"`
 }
 
 // FirstLoadPending is the FirstLoad value while the start page has not landed.
@@ -337,6 +338,7 @@ type cobrowseSession struct {
 	// guard (set once at launch, guarded by mu); empty otherwise.
 	egress            string
 	effectStandby     bool
+	effectApprovalID  string
 	effectProxy       *browserurl.EgressGuard
 	effectWanted      bool
 	downloadDeny      bool
@@ -1393,6 +1395,7 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	}
 	if s.effectWatcher != nil {
 		st.EffectGuard = "held_effects_v1"
+		st.EffectApprovalID = s.effectApprovalID
 		st.EffectGuardGap = s.effectGap
 		st.HeldEffects = s.effectWatcher.table.List(time.Now())
 	} else if s.effectStandby {

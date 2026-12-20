@@ -225,6 +225,9 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if !h.recoveryBound() || job.SourceQueue != fmt.Sprintf("jobs:v1:shell:org_%s:node:%s", h.recoveryOrgID, h.recoveryNodeID) {
 			return nil, fmt.Errorf("effect guard arm requires the bound node stream")
 		}
+		if job.Payload["approval_id"] == "" {
+			return nil, fmt.Errorf("effect guard arm requires approval_id")
+		}
 		id := job.Payload["session_id"]
 		if id == "" {
 			return nil, fmt.Errorf("effect guard arm requires session_id")
@@ -233,7 +236,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if err != nil {
 			return nil, err
 		}
-		st, err := mgr.ArmEffectGuard(id, sites)
+		st, err := mgr.ArmEffectGuard(id, job.Payload["approval_id"], sites)
 		if err != nil {
 			return nil, err
 		}
