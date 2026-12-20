@@ -2924,8 +2924,8 @@ differ in how they fill in per-module health:
   `ModuleInspector.Inspect` per entry. No lockfile means it returns early with
   an EMPTY module list, and the control plane's ingest writes zero module rows.
 - `liveModuleOps.ListInstalled` (`cmd/module_ops.go`) decides the report the
-  reconcile loop sends AND the set the reconcile engine (`internal/reconcile`)
-  is authoritative — i.e. eligible to UNINSTALL — over. It also enumerates
+  reconcile loop sends and enumerates candidates for explicit tombstones in
+  the reconcile engine (`internal/reconcile`). It also enumerates
   `lf.Modules`, then consults the manifest `services:` list ONLY to read the
   durable stopped marker (`Service.DesiredStatus`) for health, falling back to
   a live container check when the manifest doesn't have the entry.
@@ -2941,9 +2941,9 @@ before concluding a node is silent.
 `liveModuleOps.ListInstalled` used to enumerate the manifest `services:` list
 instead of the lockfile — every embedded/catalog service in `citadel.yaml`
 counted as "installed" to the reconcile engine, whether or not the module
-system ever installed it. `internal/reconcile.Reconcile` treats anything in
+system ever installed it. The previous `internal/reconcile.Reconcile` treated anything in
 `actual` but not in the control plane's `desired` set as drift to UNINSTALL, and
-that check is NOT the empty-desired-set full-wipe guard in
+that check was NOT the empty-desired-set full-wipe guard in
 `internal/reconcile/loop.go` — that guard only fires when desired is entirely
 empty. The FIRST non-empty desired state (even a single module) would have torn
 down every OTHER manifest service alongside it: install/uninstall + drop from
@@ -2981,7 +2981,7 @@ low-priority follow-up, not part of #739's fix.
 `internal/worker/module_set.go`'s `scopeToSingleModule`, a `desired_status:
 absent` (remove) targeting a service with NO lockfile entry — an
 operator-run/embedded service, or any install path that hasn't recorded one —
-now converges to an empty desired + empty actual = an empty plan, rather than
+now converges to an explicit tombstone + empty actual = an empty plan, rather than
 the old compose-down/deregister/cleanup. This is the safe direction (nothing
 gets destroyed that reconcile doesn't recognize as its own), but it means a
 remote "remove" request for such a service does nothing and reports success.
@@ -2995,17 +2995,18 @@ applied. `TestRefuseFullWipeReportOmitsAppliedRevision` pins that.
 
 ### Provenance-scoped uninstall + the WhatsApp bridge as a module (citadel#624 Part 1)
 
-`reconcile.Reconcile`'s drift-uninstall branch (`internal/reconcile/engine.go`)
-now proposes `ActionUninstall` ONLY for an `InstalledModule` whose `ManagedBy ==
-reconcile.ManagedByDesiredState` (`"desired-state"`). An UNSTAMPED entry — every
+`reconcile.Reconcile`'s tombstone branch (`internal/reconcile/engine.go`)
+proposes `ActionUninstall` only when an explicit `absent` assignment matches the
+installed module's source and its `ManagedBy ==
+reconcile.ManagedByDesiredState` (`"desired-state"`). A missing desired row
+does not authorize removal. An UNSTAMPED entry — every
 pre-#624 lockfile row, an operator/catalog CLI install
 (`recordCatalogModuleLock` leaves it empty), an embedded engine, the bespoke
-bridge — is never *drift*-uninstalled (installed-but-absent-from-a-non-empty-
-desired-set), even when absent from a NON-empty desired set. It is NOT immune to
+bridge — is never removed by a tombstone, even in a non-empty desired set. It is NOT immune to
 all change: a desired assignment that NAMES it still adopts/replaces it in place
 (`liveModuleOps.Install`'s update-in-place teardown is gated on
 `hasService(manifest, name)`, the manifest, not on provenance — that is how
-bespoke→module adoption works). The guard covers only the drift-DELETE arm. This
+bespoke→module adoption works). The guard covers only explicit tombstone removal. This
 is the aceteam#4273 blast-radius fix: a single-row desired assignment can no
 longer tear down every OTHER module-recorded service. It is DISTINCT from
 the empty-desired full-wipe guard (`loop.go`), which fires before `Reconcile`.
@@ -3271,7 +3272,7 @@ refreshed in place); `TestKnownComposeHashesCoverCurrentTemplates` and
 runs `scripts/smoke-llamacpp-image.sh` with a small local GGUF before the
 `VERSION` bump merges; the procedure, current build and how Qwen4 support was
 verified are in `docs/llamacpp-image-pin.md`. Bonsai builds its own image and
-is out of scope.
+is out of scope. Both `ollama` compose files are pinned the same way (`TestOllamaImageIsPinnedByDigest`, one shared ref); a bump also registers the new template hashes in `KnownComposeHashes["ollama"]`.
 
 An upgraded node holds only the old floating-tag image, so the pinned ref is
 absent locally. `status.effectiveEngineImageRef` owns which ref that is

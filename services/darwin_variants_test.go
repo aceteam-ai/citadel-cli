@@ -37,8 +37,8 @@ var darwinVariants = []darwinVariant{
 		engine:      "llamacpp",
 		linuxFile:   "llamacpp.yml",
 		darwinFile:  "llamacpp.darwin.yml",
-		linuxImage:  "ghcr.io/ggml-org/llama.cpp:server-cuda-b13004@sha256:17fc3f82732424c3c12f015838fdfa1ddf3b61340e11c15872a8685364362df8",
-		darwinImage: "ghcr.io/ggml-org/llama.cpp:server-b13004@sha256:6b0fd6310fcc703a1a28159848a4c34f4342b739c0bbe3d6ad681ed9b561faca",
+		linuxImage:  "ghcr.io/ggml-org/llama.cpp:server-cuda-b13499@sha256:be3d4d956db624268f4d5cbe265b699a2b24c0c23e3fb24e578dcae5b06c89d5",
+		darwinImage: "ghcr.io/ggml-org/llama.cpp:server-b13499@sha256:1643806f19c11bb7fbc84716d09ca3a7ee66b39b944e53d05e84e7e8d04340c6",
 	},
 }
 

@@ -15,9 +15,15 @@
 # defeats hostile shell and .env fallback while Ollama interprets it like its
 # absent/zero automatic setting (verified against official Ollama v0.40.2).
 
+#
+# The image is pinned by digest (TestOllamaImageIsPinnedByDigest). Compose pulls
+# only a missing image, so a floating tag left a node on whatever Ollama it first
+# pulled, and that build cannot load model families released after it. 0.40.25
+# is the first release that loads muse-glimmer-1.5. A bump also registers the
+# new template hashes in KnownComposeHashes["ollama"].
 services:
   ollama:
-    image: docker.io/ollama/ollama:latest
+    image: docker.io/ollama/ollama:0.40.25@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
     container_name: citadel-ollama
     ports:
       - "${CITADEL_OLLAMA_BIND:-127.0.0.1}:11434:11434"

@@ -232,14 +232,13 @@ func TestRefuseFullWipeAllowsEmptyDesiredWhenNothingInstalled(t *testing.T) {
 	}
 }
 
-// TestRefuseFullWipeDisabledKeepsAuthoritativeSemantics confirms the default
-// (guard off) still lets the engine uninstall drift, unchanged.
-func TestRefuseFullWipeDisabledKeepsAuthoritativeSemantics(t *testing.T) {
-	// "a" is stamped desired-state so it is drift-uninstall-eligible (#624 D1);
-	// with the guard off, an empty desired set uninstalls it.
+// TestRefuseFullWipeAllowsTombstoneForLastModule verifies that an explicit
+// tombstone can remove the last managed module while the guard is enabled.
+func TestRefuseFullWipeAllowsTombstoneForLastModule(t *testing.T) {
 	ops := newFakeOps(InstalledModule{Name: "a", Source: "a", Health: HealthRunning, ManagedBy: ManagedByDesiredState})
-	provider := &FakeProvider{Desired: DesiredState{}}
-	rec := NewReconciler(provider, ops, "node") // RefuseFullWipe defaults false
+	provider := &FakeProvider{Desired: DesiredState{Revision: "rev-2", Modules: []ModuleAssignment{{Name: "a", Source: "a", DesiredStatus: StatusAbsent}}}}
+	rec := NewReconciler(provider, ops, "node")
+	rec.RefuseFullWipe = true
 
 	plan, _, err := rec.ReconcileOnce(context.Background())
 	if err != nil {
@@ -247,5 +246,8 @@ func TestRefuseFullWipeDisabledKeepsAuthoritativeSemantics(t *testing.T) {
 	}
 	if len(plan.Steps) != 1 || plan.Steps[0].Action != ActionUninstall {
 		t.Fatalf("want a single uninstall step, got %+v", plan.Steps)
+	}
+	if len(provider.Reported) != 1 || provider.Reported[0].AppliedRevision != "rev-2" || len(provider.Reported[0].Modules) != 0 {
+		t.Fatalf("last-module tombstone was not reported as applied: %+v", provider.Reported)
 	}
 }

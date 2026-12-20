@@ -3,7 +3,7 @@
 //
 // A node converges its installed service-modules to a control-plane-assigned
 // DesiredState: install missing modules, update changed source-ref/config,
-// start/stop to match DesiredStatus, and uninstall removed modules. The local
+// start/stop to match DesiredStatus, and uninstall explicitly absent modules. The local
 // citadel.yaml / modules.lock becomes a PROJECTION of this desired state, not
 // the source of truth.
 //
@@ -46,17 +46,16 @@ const (
 	StatusRunning DesiredStatus = "running"
 	// StatusStopped means the module must be installed but NOT running.
 	StatusStopped DesiredStatus = "stopped"
+	// StatusAbsent is an explicit request to remove a managed module.
+	StatusAbsent DesiredStatus = "absent"
 )
 
 // ManagedByDesiredState is the provenance stamp (citadel#624 D1) that marks an
 // installed module as one the control-plane desired-state / MODULE_SET install
 // path put on this node. It is the ONLY provenance value that makes a module
-// eligible for drift-uninstall by Reconcile: an entry with any other value
-// (including the empty default — operator/catalog-installed via the CLI, an
-// embedded engine, or the bespoke WhatsApp bridge) is NEVER uninstalled by
-// drift reconciliation, even when absent from a NON-empty desired set. This is
-// the aceteam#4273 blast-radius guard: a single-row desired assignment can no
-// longer tear down every other module-recorded service on the node. See
+// eligible for tombstone-driven uninstall by Reconcile: an entry with any
+// other value (including the empty default) is never removed by the
+// reconciler. A stamped module without a tombstone is also left untouched. See
 // InstalledModule.ManagedBy and the uninstall branch in engine.go's Reconcile.
 const ManagedByDesiredState = "desired-state"
 
@@ -70,7 +69,7 @@ const ManagedByDesiredState = "desired-state"
 //	  "name":           "embedding",          // optional canonical name; see below
 //	  "source":         "owner/repo@v1.2.0",  // catalog name | owner/repo@ref | git URL
 //	  "config":         {"PORT": "8080"},     // config overrides (key=value)
-//	  "desired_status": "running"             // "running" | "stopped"
+//	  "desired_status": "running"             // "running" | "stopped" | "absent"
 //	}
 type ModuleAssignment struct {
 	// Name is the canonical module name used as the reconciliation key (it is
@@ -91,7 +90,7 @@ type ModuleAssignment struct {
 	// `citadel module install --set K=V`). A change here is drift to converge.
 	Config map[string]string `json:"config,omitempty"`
 
-	// DesiredStatus is the target run-state. Empty defaults to StatusRunning.
+	// DesiredStatus is the target state. Empty defaults to StatusRunning.
 	DesiredStatus DesiredStatus `json:"desired_status,omitempty"`
 
 	// AllowPrivileged carries the control plane's privileged-install grant flag
@@ -121,9 +120,8 @@ func (m ModuleAssignment) Key() string {
 	return NameFromSource(m.Source)
 }
 
-// DesiredState is the full set of modules the control plane has assigned to a
-// node. It is authoritative: anything installed locally that is not present
-// here is drift to be uninstalled.
+// DesiredState is the set of module assignments the control plane has sent to
+// a node. An absent assignment is a tombstone; omitted modules are untouched.
 //
 // JSON shape (wire contract):
 //
@@ -223,8 +221,8 @@ type InstalledModule struct {
 	Error string `json:"error,omitempty"`
 	// ManagedBy is the provenance of this installed module (citadel#624 D1),
 	// plumbed from the lockfile entry by ListInstalled. Only an entry stamped
-	// ManagedByDesiredState is eligible for drift-uninstall by Reconcile; any
-	// other value (including empty) is protected. It is a node-local converge
+	// ManagedByDesiredState is eligible for explicit tombstone uninstall by
+	// Reconcile; any other value (including empty) is protected. It is a node-local converge
 	// input, NOT part of the upstream ActualState report (the proto reporters
 	// deliberately drop it — see proto_provider.go / nodestate).
 	ManagedBy string `json:"managed_by,omitempty"`
