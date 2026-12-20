@@ -14,9 +14,9 @@ account's user slice, with that account's UID and GID. Job commands and their
 helpers do not share the root supervisor's cgroup.
 The runner slot retains its rootless engine socket for container jobs, so a
 job can start sibling containers. At supervisor start and after every slot,
-the supervisor stops the user manager, kills the whole job user slice and any
+the supervisor kills the whole job user slice, stops the user manager and any
 remaining processes with the account or subordinate UID in a real, effective,
-saved or filesystem UID field, and then wipes its home, runtime and slot work
+saved or filesystem UID field, removes its cron and at jobs, and then wipes its home, runtime and slot work
 area. This removes every job-account container, pod, volume, network and image
 without running job-controlled Podman configuration during reset. It restores
 empty directories and reapplies the firewall directly before starting the user
@@ -24,6 +24,13 @@ manager, avoiding a restart of the supervisor's required firewall unit. It
 verifies the engine is empty before the
 next JIT mint. Disable and removal request the same reset. A failed reset
 blocks new slots and remains visible as an unreconciled slot in status.
+Provisioning also denies the job account new cron and at submissions. An
+existing scheduler allow list that admits the job account stops provisioning
+until an operator changes that allow list.
+
+The firewall refreshes on-link interface and route prefixes whenever it is
+applied. This blocks LAN peers even when they use public IPv4 or global IPv6
+addresses, while preserving DNS access to the configured resolvers.
 
 Operators must reprovision existing pilot nodes to install the new units and
 move the handoff socket to the root supervisor. Provisioning resets the job

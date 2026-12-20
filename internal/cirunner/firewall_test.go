@@ -12,6 +12,7 @@ func testFirewallSpec() FirewallSpec {
 	return FirewallSpec{
 		UIDs:       []IDRange{{First: 990, Last: 990}, {First: 524288, Last: 589823}},
 		DNSServers: []netip.Addr{netip.MustParseAddr("192.168.1.1"), netip.MustParseAddr("127.0.0.53"), netip.MustParseAddr("192.168.1.1")},
+		OnLink:     []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64"), netip.MustParsePrefix("203.0.113.0/24")},
 	}
 }
 
@@ -33,6 +34,8 @@ table inet citadel_ci {
 		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
 		ip daddr 192.168.1.1 meta l4proto { tcp, udp } th dport 53 accept
 		fib daddr type local counter reject
+		ip daddr { 203.0.113.0/24 } counter reject
+		ip6 daddr { 2001:db8:1::/64 } counter reject
 		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } counter reject
 		ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } counter reject
 	}
@@ -43,7 +46,7 @@ table inet citadel_ci {
 	}
 	// The acceptance ranges: mesh peers, private LAN, and the local relay on
 	// loopback, for v4 and v6.
-	for _, r := range []string{"100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128"} {
+	for _, r := range []string{"100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128", "203.0.113.0/24", "2001:db8:1::/64"} {
 		if !strings.Contains(got, r) {
 			t.Errorf("ruleset does not block %s", r)
 		}

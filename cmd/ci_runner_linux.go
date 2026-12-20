@@ -25,6 +25,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 	"github.com/aceteam-ai/citadel-cli/internal/cirunner"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
@@ -194,6 +195,12 @@ func applyCIFirewall(ciUser string) error {
 	if err != nil {
 		return err
 	}
+	// Refresh local routes and interface masks for every application, including
+	// resets after network changes.
+	spec.OnLink, err = browserurl.DefaultInterfacePrefixes()
+	if err != nil {
+		return fmt.Errorf("read on-link prefixes for CI confinement: %w", err)
+	}
 	ruleset, err := cirunner.RenderRuleset(spec)
 	if err != nil {
 		return err
@@ -282,6 +289,9 @@ func provisionCIRunner(opts ciProvisionOptions) error {
 		}
 	}
 	if err := verifyCIAccount(ci); err != nil {
+		return err
+	}
+	if err := denyCIScheduledJobs(); err != nil {
 		return err
 	}
 	if ci.HomeDir != ciRunnerHome {
@@ -400,6 +410,12 @@ func resetCIAccount(ctx context.Context, ci *user.User, slotsRoot string) error 
 		if out, err := ciResetCommand(ctx, "loginctl", "terminate-user", ciRunnerAccount); err != nil {
 			return fmt.Errorf("terminate CI user manager: %w: %s", err, strings.TrimSpace(string(out)))
 		}
+	}
+	if err := killCIProcesses(ctx, ci); err != nil {
+		return err
+	}
+	if err := clearCIScheduledJobs(ctx, ci, liveCIScheduleCommands(ci)); err != nil {
+		return err
 	}
 	if err := killCIProcesses(ctx, ci); err != nil {
 		return err

@@ -61,6 +61,8 @@ type FirewallSpec struct {
 	// resolver is a loopback stub or a LAN server. Nothing else is allowed
 	// to them.
 	DNSServers []netip.Addr
+	// OnLink prefixes include public-address LANs that private ranges miss.
+	OnLink []netip.Prefix
 }
 
 // RenderRuleset returns the nftables script for spec. Applying it replaces
@@ -113,6 +115,40 @@ func RenderRuleset(spec FirewallSpec) (string, error) {
 	// Any address of this node itself, including a public one, so a slot
 	// cannot reach the node's own listeners through a non-private address.
 	b.WriteString("\t\tfib daddr type local counter reject\n")
+	onLink := [2][]string{}
+	seenPrefix := map[netip.Prefix]bool{}
+	for _, prefix := range spec.OnLink {
+		if !prefix.IsValid() {
+			return "", errors.New("firewall: invalid on-link prefix")
+		}
+		if prefix.Addr().Is4In6() {
+			return "", errors.New("firewall: mapped on-link prefix")
+		}
+		prefix = netip.PrefixFrom(prefix.Addr().WithZone(""), prefix.Bits()).Masked()
+		if !prefix.IsValid() {
+			return "", errors.New("firewall: invalid on-link mask")
+		}
+		if seenPrefix[prefix] {
+			continue
+		}
+		seenPrefix[prefix] = true
+		family := 0
+		if prefix.Addr().Is6() {
+			family = 1
+		}
+		onLink[family] = append(onLink[family], prefix.String())
+	}
+	for family, prefixes := range onLink {
+		if len(prefixes) == 0 {
+			continue
+		}
+		sort.Strings(prefixes)
+		selector := "ip"
+		if family == 1 {
+			selector = "ip6"
+		}
+		fmt.Fprintf(&b, "\t\t%s daddr { %s } counter reject\n", selector, strings.Join(prefixes, ", "))
+	}
 	fmt.Fprintf(&b, "\t\tip daddr { %s } counter reject\n", strings.Join(blockedV4, ", "))
 	fmt.Fprintf(&b, "\t\tip6 daddr { %s } counter reject\n", strings.Join(blockedV6, ", "))
 	b.WriteString("\t}\n")
