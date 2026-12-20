@@ -3049,6 +3049,39 @@ Supporting the bridge becoming a first-class module (catalog entry
   the bespoke git-clone+`compose up` is skipped (env still persisted); the bespoke
   deploy is the fallback for lockfile-less/old nodes only.
 
+### CI runner role: native module, supervisor, handoff socket (citadel-cli#1536, S1 of #1532)
+
+Three processes, three accounts. The desired-module row keyed `ci-runner` is a
+NATIVE module: `liveModuleOps.Install/Uninstall/Start/Stop/ListInstalled` route
+it to `cmd/ci_runner_module.go` before any catalog resolve or manifest lookup,
+and its "install" is only a lockfile entry stamped `ManagedByDesiredState`
+(so an explicit `absent` really removes it) plus a stopped marker beside the
+lockfile. `cirunner.ParsePolicy` owns the flat config keys and refuses unknown
+ones. `cirunner.Controller` (started by `startCIRunnerController` in the
+worker only) reads that record every pass, asks the broker for one JIT config
+per warm slot (`redisapi.MintCIRunnerJIT`, which bypasses `doRequest` because
+that debug-logs bodies), and hands it to the supervisor over the handoff
+socket. `cirunner.Supervisor` runs as the dedicated CI account under the
+root-owned unit `renderCIRunnerUnit` writes, and starts one attached,
+`--rm` runner container per slot through the `ContainerRuntime` seam
+(`cirunner.BuildRunArgs`); the JIT config reaches the container on stdin only
+(`handoffScript`), never argv, env flags, the engine's stored config or disk.
+`cirunner.Secret` redacts every rendering.
+
+Fail closed: the supervisor builds its runtime with `cirunner.PodmanRuntime`
+(never auto-detection, which can fall back to docker) and its `Preflight`
+(the firewall marker, `CheckRuntime`'s cgroup delegation check, the engine
+socket) gates every arm. `cirunner.RenderRuleset` confines EVERYTHING the CI
+account and its subordinate uids send, not the slot's own network, because a
+job can start sibling or host-network containers through the engine socket;
+`TestFirewallEnforcesInNetns` applies it in a throwaway namespace (root, opt-in
+env). The handoff socket (`cirunner.HandoffServer`) is 0660 with a dedicated
+group AND checks the peer uid (`SO_PEERCRED`). The heartbeat `ci` block is
+`ciStatusFrom`; `TestCIShapeParity` pins the per-job facts the savings ledger
+consumes. Container jobs (`container:`) and `ports:` plus localhost access to
+service containers are not supported by this layout; `docker exec` against a
+service container is.
+
 ### GPU Detection
 Status command detects NVIDIA GPUs using:
 1. `nvidia-smi` command output parsing

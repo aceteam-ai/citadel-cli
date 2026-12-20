@@ -1,0 +1,244 @@
+// cmd/ci_runner.go
+//
+// The node half of the Citadel-managed CI runner role (citadel-cli#1536,
+// slice S1 of #1532). See internal/cirunner for the three-process model.
+// This file owns the `citadel ci-runner` commands, the systemd unit, and the
+// heartbeat projection. The native module adapter is cmd/ci_runner_module.go;
+// the Linux-only root and supervisor steps are cmd/ci_runner_linux.go.
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cirunner"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
+	"github.com/spf13/cobra"
+)
+
+// The dedicated CI account and the pieces the one-time root step creates.
+const (
+	ciRunnerAccount   = "citadel-ci"
+	ciRunnerHome      = "/var/lib/citadel-ci"
+	ciHandoffGroup    = "citadel-ci-handoff"
+	ciRunnerUnitName  = "citadel-ci-runner.service"
+	ciRunnerUnitPath  = "/etc/systemd/system/" + ciRunnerUnitName
+	ciRunnerRunDir    = "/run/citadel-ci"
+	ciHandoffSocket   = ciRunnerRunDir + "/handoff.sock"
+	ciDefaultMaxSlots = 4
+)
+
+var (
+	ciRunnerWorkerUser string
+	ciRunnerMaxSlots   int
+	ciRunnerSlotsRoot  string
+	ciRunnerCIUser     string
+	ciRunnerJSON       bool
+)
+
+var ciRunnerCmd = &cobra.Command{
+	Use:   "ci-runner",
+	Short: "Contribute this node's spare capacity as CI runner slots",
+	Long: `The ci-runner role runs one ephemeral GitHub Actions runner container per
+CI job, under a dedicated account's rootless Podman. The AceTeam control plane
+turns the role on and off as a node module (ci-runner) and mints a single-use
+runner config for every slot; no registration token is ever handled on the
+node.
+
+A node needs a one-time root step before the role can run:
+
+  sudo citadel ci-runner provision
+
+Enabling and disabling afterwards need no root.`,
+}
+
+var ciRunnerProvisionCmd = &cobra.Command{
+	Use:   "provision",
+	Short: "One-time root step: create the CI account, its Podman socket and the supervisor unit",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return provisionCIRunner(ciProvisionOptions{WorkerUser: ciRunnerWorkerUser, MaxSlots: ciRunnerMaxSlots})
+	},
+}
+
+var ciRunnerServeCmd = &cobra.Command{
+	Use:    "serve",
+	Short:  "Run the CI slot supervisor (started by the supervisor unit as the CI account)",
+	Hidden: true,
+	Args:   cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return serveCIRunner(ciServeOptions{WorkerUser: ciRunnerWorkerUser, MaxSlots: ciRunnerMaxSlots, SlotsRoot: ciRunnerSlotsRoot})
+	},
+}
+
+var ciRunnerFirewallCmd = &cobra.Command{
+	Use:    "firewall",
+	Short:  "Network confinement for the CI account",
+	Hidden: true,
+}
+
+var ciRunnerFirewallApplyCmd = &cobra.Command{
+	Use:   "apply",
+	Short: "Apply the CI account's egress confinement (root; run by the supervisor unit before start)",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return applyCIFirewall(ciRunnerCIUser)
+	},
+}
+
+var ciRunnerStatusCmd = &cobra.Command{
+	Use:   "status",
+	Short: "Show the CI slot supervisor's slots and recent jobs",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+		defer cancel()
+		resp, err := cirunner.Call(ctx, ciHandoffSocket, cirunner.Request{Op: cirunner.OpStatus})
+		if err != nil {
+			return fmt.Errorf("the CI supervisor is not reachable (%v); is this node provisioned? (%s)", err, cirunner.ProvisionCommand)
+		}
+		if ciRunnerJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp.Status)
+		}
+		st := resp.Status
+		if st == nil {
+			return fmt.Errorf("the CI supervisor returned no status")
+		}
+		ready := "ready"
+		if !st.Ready {
+			ready = "not ready: " + st.NotReadyReason
+		}
+		fmt.Printf("Supervisor: %s (max %d slots)\n", ready, st.MaxSlots)
+		for _, s := range st.Slots {
+			fmt.Printf("  slot %s  %-8s  %s  %d vCPU %d MiB  %s\n", s.ID, s.State, s.RunnerName, s.VCPU, s.MemoryMB, strings.Join(s.Labels, ","))
+		}
+		for _, j := range st.Jobs {
+			fmt.Printf("  job %s  %s run %d  %s  %s\n", j.RunnerName, j.Repo, j.WorkflowRunID, j.Conclusion, j.FinishedAt.Format(time.RFC3339))
+		}
+		return nil
+	},
+}
+
+func init() {
+	rootCmd.AddCommand(ciRunnerCmd)
+	ciRunnerCmd.AddCommand(ciRunnerProvisionCmd, ciRunnerServeCmd, ciRunnerFirewallCmd, ciRunnerStatusCmd)
+	ciRunnerFirewallCmd.AddCommand(ciRunnerFirewallApplyCmd)
+	for _, c := range []*cobra.Command{ciRunnerProvisionCmd, ciRunnerServeCmd} {
+		c.Flags().StringVar(&ciRunnerWorkerUser, "worker-user", podmanServiceUser, "account the node worker runs as (the only non-root peer allowed on the handoff socket)")
+		c.Flags().IntVar(&ciRunnerMaxSlots, "max-slots", ciDefaultMaxSlots, "supervisor cap on concurrent slots, independent of policy")
+	}
+	ciRunnerServeCmd.Flags().StringVar(&ciRunnerSlotsRoot, "slots-root", "", "directory for per-slot work folders (default <home>/slots)")
+	ciRunnerFirewallApplyCmd.Flags().StringVar(&ciRunnerCIUser, "ci-user", ciRunnerAccount, "the CI account to confine")
+	ciRunnerStatusCmd.Flags().BoolVar(&ciRunnerJSON, "json", false, "print the raw supervisor status")
+}
+
+// isCIRunnerCommand reports whether cmd is in the `citadel ci-runner` tree.
+func isCIRunnerCommand(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if c == ciRunnerCmd {
+			return true
+		}
+	}
+	return false
+}
+
+type ciProvisionOptions struct {
+	WorkerUser string
+	MaxSlots   int
+}
+
+type ciServeOptions struct {
+	WorkerUser string
+	MaxSlots   int
+	SlotsRoot  string
+}
+
+// ciUnitSpec is what the supervisor unit depends on.
+type ciUnitSpec struct {
+	Binary     string
+	CIUID      string
+	CIHome     string
+	WorkerUser string
+	MaxSlots   int
+}
+
+// renderCIRunnerUnit renders the root-owned supervisor unit. The unit runs
+// the supervisor as the CI account; only the firewall step runs as root
+// ("+" prefix), and it runs before every start, so the supervisor can never
+// run unconfined. The supervisor itself also refuses slots until that step's
+// marker exists.
+func renderCIRunnerUnit(s ciUnitSpec) string {
+	return fmt.Sprintf(`[Unit]
+Description=Citadel CI runner supervisor
+Documentation=https://github.com/aceteam-ai/citadel-cli
+After=network-online.target user@%[2]s.service
+Wants=network-online.target
+Requires=user@%[2]s.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=%[3]s
+Group=%[3]s
+SupplementaryGroups=%[4]s
+Environment=HOME=%[5]s
+Environment=XDG_RUNTIME_DIR=/run/user/%[2]s
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%[2]s/bus
+Environment=CITADEL_SERVICE=true
+RuntimeDirectory=citadel-ci
+RuntimeDirectoryMode=0750
+ExecStartPre=+%[1]s ci-runner firewall apply --ci-user %[3]s
+ExecStart=%[1]s ci-runner serve --worker-user %[6]s --max-slots %[7]d
+Restart=on-failure
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
+`, s.Binary, s.CIUID, ciRunnerAccount, ciHandoffGroup, s.CIHome, s.WorkerUser, s.MaxSlots)
+}
+
+// ciStatusFrom projects the controller snapshot onto the heartbeat block.
+func ciStatusFrom(s *cirunner.Snapshot) *status.CIStatus {
+	if s == nil {
+		return nil
+	}
+	out := &status.CIStatus{
+		Role: s.Role, Enabled: s.Enabled, Pools: s.Pools, Site: s.Site, MaxJobs: s.MaxJobs,
+		State: s.State,
+		Provisioning: status.CIProvisioning{
+			Status: s.Provisioning.Status, Command: s.Provisioning.Command, Detail: s.Provisioning.Detail,
+		},
+		LastJobFinishedAt: s.LastJobFinishedAt,
+		LastError:         s.LastError,
+	}
+	for _, sl := range s.Slots {
+		out.Slots = append(out.Slots, status.CISlot{
+			ID: sl.ID, State: sl.State, Kind: sl.Kind, RunnerName: sl.RunnerName,
+			Labels: sl.Labels, VCPU: sl.VCPU, MemoryMB: sl.MemoryMB,
+			ArmedAt: sl.ArmedAt, StartedAt: sl.StartedAt, JobName: sl.JobName,
+		})
+	}
+	for _, j := range s.RecentJobs {
+		out.RecentJobs = append(out.RecentJobs, ciJobFactsFrom(j))
+	}
+	return out
+}
+
+func ciJobFactsFrom(j cirunner.JobFacts) status.CIJobFacts {
+	return status.CIJobFacts{
+		RunnerID: j.RunnerID, RunnerName: j.RunnerName,
+		Repo: j.Repo, WorkflowRunID: j.WorkflowRunID, RunAttempt: j.RunAttempt,
+		Job: j.Job, JobID: j.JobID, JobName: j.JobName, Labels: j.Labels,
+		OS: j.OS, Arch: j.Arch, SlotVCPU: j.SlotVCPU, SlotMemoryMB: j.SlotMemoryMB, SlotKind: j.SlotKind,
+		StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, Conclusion: j.Conclusion,
+	}
+}

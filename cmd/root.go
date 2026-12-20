@@ -134,6 +134,13 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isHousekeepingReadOnlyCommand(cmd) {
 			return
 		}
+		// The CI runner supervisor runs as the dedicated CI account, and its
+		// provision/firewall leaves run as root from a unit or an operator.
+		// None of them may install CA trust, repair or check for an update, or
+		// touch node state (citadel-cli#1536).
+		if isCIRunnerCommand(cmd) {
+			return
+		}
 		// Explicit owner-only seat metadata must not bootstrap CA trust, read
 		// device credentials, repair an update or start the updater/logging.
 		// This follows profile admission so HPC's positive list stays closed.

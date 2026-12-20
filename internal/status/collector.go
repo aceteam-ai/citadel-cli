@@ -59,6 +59,7 @@ type Collector struct {
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
 	integrations     func() []IntegrationHealth        // declared integration health (citadel-cli#1598), optional
+	ciStatus         func() *CIStatus                  // CI runner role (citadel-cli#1536), optional
 	storageWorkspace string                            // storage profile: only workspace disk and file jobs
 	hostMemory       hostMemorySampler
 	memoryCgroups    *memoryCgroupSampler
@@ -190,6 +191,11 @@ type CollectorConfig struct {
 	// on a node that declares no integration or a legacy build leaves the field
 	// omitted.
 	Integrations func() []IntegrationHealth
+	// CIStatus, when set, returns the CI runner role block (citadel-cli#1536),
+	// attached to NodeStatus.CI. Injected from cmd (projected from the
+	// worker's cirunner.Controller). Optional: nil, or a provider returning
+	// nil, leaves NodeStatus.CI omitted.
+	CIStatus func() *CIStatus
 	// MemoryCgroupSamples is a fixture seam. Production reads only the local
 	// cgroup v2 tree and systemd-oomd journal; nil uses that bounded reader.
 	MemoryCgroupSamples func() (*memoryCgroupObservation, error)
@@ -242,6 +248,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		sandboxedModules: cfg.SandboxedModules,
 		nvrHealth:        cfg.NVRHealth,
 		integrations:     cfg.Integrations,
+		ciStatus:         cfg.CIStatus,
 		memoryCgroups:    memoryCgroups,
 
 		documentParseDefault: cfg.DocumentParseDefault,
@@ -723,6 +730,12 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// exactly as before this change.
 	if c.integrations != nil {
 		status.Integrations = c.integrations()
+	}
+
+	// Attach the CI runner role block (citadel-cli#1536). Additive: a nil
+	// provider or a nil block leaves NodeStatus.CI omitted.
+	if c.ciStatus != nil {
+		status.CI = c.ciStatus()
 	}
 
 	return status, nil
