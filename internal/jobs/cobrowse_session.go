@@ -44,6 +44,7 @@ import (
 const (
 	CobrowseSessionActionStart          = "start"
 	CobrowseSessionActionStatus         = "status"
+	CobrowseSessionActionResult         = "action_result"
 	CobrowseSessionActionStop           = "stop"
 	CobrowseSessionActionListDownloads  = "list_downloads"
 	CobrowseSessionActionReadDownload   = "read_download"
@@ -129,6 +130,17 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 	if mgr == nil {
 		mgr = platform.GetCobrowseSessionManager()
 	}
+	if actionID, present := job.Payload["action_id"]; present && job.Payload["action"] != CobrowseSessionActionResult {
+		if job.Payload["action"] != CobrowseSessionActionClick {
+			return nil, fmt.Errorf("action_id is unsupported for this action")
+		}
+		return mgr.RunActionOnce(job.Payload["session_id"], actionID, job.Payload,
+			func() ([]byte, error) { return h.executeWithManager(ctx, job, mgr) })
+	}
+	return h.executeWithManager(ctx, job, mgr)
+}
+
+func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.Job, mgr *platform.CobrowseSessionManager) ([]byte, error) {
 	action, id, target := job.Payload["action"], job.Payload["session_id"], job.Payload["target_id"]
 	tracked := id != "" && mgr.SessionTargetsEnabled(id)
 	var out []byte
@@ -218,6 +230,25 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		return json.Marshal(map[string]any{"features": features})
 	case CobrowseSessionActionStart:
 		return startSession(mgr, job)
+	case CobrowseSessionActionResult:
+		id, actionID := job.Payload["session_id"], job.Payload["action_id"]
+		if id == "" || actionID == "" {
+			return nil, fmt.Errorf("action_result requires session_id and action_id")
+		}
+		result, actionErr, found, pending, err := mgr.ActionResult(id, actionID)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return json.Marshal(map[string]any{"found": false, "reason": "missing_or_evicted"})
+		}
+		if pending {
+			return json.Marshal(map[string]any{"found": true, "pending": true})
+		}
+		if actionErr != nil {
+			return json.Marshal(map[string]any{"found": true, "error": actionErr.Error()})
+		}
+		return json.Marshal(map[string]any{"found": true, "result": json.RawMessage(result)})
 
 	case CobrowseSessionActionStatus:
 		// With a session_id, report that one session. Without, list every session --

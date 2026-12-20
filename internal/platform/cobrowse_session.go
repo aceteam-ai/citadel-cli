@@ -332,10 +332,14 @@ type SessionProfile interface {
 // a status/stop of a sibling never blocks on this session's launch or CDP wait.
 type cobrowseSession struct {
 	// actionMu serializes dispatched assertions without changing viewer control.
-	actionMu  sync.Mutex
-	id        string
-	profile   string
-	startedAt time.Time
+	actionMu sync.Mutex
+	// replay is bounded, in-memory action-result state for this session only.
+	replayMu    sync.Mutex
+	replay      map[string]*cobrowseActionResult
+	replayOrder []string
+	id          string
+	profile     string
+	startedAt   time.Time
 	// egress is EgressPublicOnly when the browser runs behind its own egress
 	// guard (set once at launch, guarded by mu); empty otherwise.
 	egress            string
