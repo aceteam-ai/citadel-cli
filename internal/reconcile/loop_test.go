@@ -128,6 +128,52 @@ func TestLoopNudgeRunsPass(t *testing.T) {
 	}
 }
 
+func TestLoopNudgeDuringDebounceRunsAfterFloor(t *testing.T) {
+	prov := &FakeProvider{Desired: ds(ModuleAssignment{Name: "foo", Source: "foo"})}
+	rec := NewReconciler(prov, newFakeOps(), "n")
+	loop := NewLoop(Config{Enabled: true, Interval: time.Hour, MinInterval: 80 * time.Millisecond}, rec)
+	passed := make(chan time.Time, 3)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		_ = loop.Run(ctx, func(_ Plan, _ ApplyResult, err error) {
+			if err == nil {
+				passed <- time.Now()
+			}
+		})
+		close(done)
+	}()
+	loop.Nudge()
+	var first time.Time
+	select {
+	case first = <-passed:
+	case <-time.After(time.Second):
+		t.Fatal("first nudge did not run")
+	}
+	loop.Nudge()
+	loop.Nudge()
+	select {
+	case second := <-passed:
+		if second.Sub(first) < 40*time.Millisecond {
+			t.Fatalf("passes were not debounced: %s", second.Sub(first))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("nudge inside debounce floor was lost")
+	}
+	select {
+	case <-passed:
+		t.Fatal("coalesced nudges ran an extra pass")
+	case <-time.After(80 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("loop did not stop")
+	}
+}
+
 // TestLoopDebounce uses an injectable clock to assert two passes closer than
 // MinInterval are debounced (the second allow() returns false).
 func TestLoopDebounce(t *testing.T) {

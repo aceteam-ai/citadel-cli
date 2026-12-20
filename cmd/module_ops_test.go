@@ -10,8 +10,18 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/reconcile"
 	"github.com/aceteam-ai/citadel-cli/internal/whatsapp"
+	"github.com/aceteam-ai/citadel-cli/internal/worker"
 	"gopkg.in/yaml.v3"
 )
+
+func TestRegisterWorkReconcileNudge(t *testing.T) {
+	runner := worker.NewRunner(nil, nil, worker.RunnerConfig{NodeID: "42"})
+	loop := reconcile.NewLoop(reconcile.Config{Enabled: true}, nil)
+	registerWorkReconcileNudge(runner, "example", func() *reconcile.Loop { return loop })
+	if !runner.CanHandle(worker.JobTypeReconcile) {
+		t.Fatal("work runner did not register the reconcile nudge")
+	}
+}
 
 // writeLockfile writes a modules.lock into the isolated HOME's config dir
 // (platform.ConfigDir() == $HOME/.citadel-cli for a non-root test process,
