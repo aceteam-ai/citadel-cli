@@ -17,8 +17,20 @@ import (
 const workspaceModuleName = "gpu-workspace"
 
 var workspaceImagePattern = regexp.MustCompile(`^ghcr\.io/aceteam-ai/gpu-workspace@sha256:[a-f0-9]{64}$`)
+var workspaceCPUPattern = regexp.MustCompile(`^[1-9][0-9]*(?:\.[0-9]+)?$`)
 var workspaceMemoryPattern = regexp.MustCompile(`^[1-9][0-9]*(?:[mMgG])$`)
 var workspaceVolumePattern = regexp.MustCompile(`^citadel-gpu-workspace-[a-f0-9]{16}$`)
+
+func isWorkspaceName(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), workspaceModuleName)
+}
+
+func refuseDirectWorkspaceInstall(source string, manifest *catalog.ServiceManifest) error {
+	if isWorkspaceName(source) || (manifest != nil && isWorkspaceName(manifest.Name)) {
+		return fmt.Errorf("gpu-workspace requires a desired-state assignment")
+	}
+	return nil
+}
 
 // workspaceCompose constructs the complete workspace service rather than
 // layering restrictions onto catalog compose. A compose merge could retain a
@@ -51,10 +63,10 @@ func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalo
 	pids := 512
 	if value := config["WORKSPACE_CPUS"]; value != "" {
 		parsed, err := strconv.ParseFloat(value, 64)
-		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 1 || parsed > 64 {
+		if !workspaceCPUPattern.MatchString(value) || err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 1 || parsed > 64 {
 			return nil, fmt.Errorf("invalid WORKSPACE_CPUS")
 		}
-		cpus = value
+		cpus = strconv.FormatFloat(parsed, 'f', -1, 64)
 	}
 	if value := config["WORKSPACE_MEMORY"]; value != "" {
 		if !workspaceMemoryPattern.MatchString(value) {
@@ -74,8 +86,8 @@ func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalo
 		}
 		pids = parsed
 	}
-	if egress := config["WORKSPACE_EGRESS"]; egress != "" && egress != "public" {
-		return nil, fmt.Errorf("WORKSPACE_EGRESS requires the workspace egress guard")
+	if egress := config["WORKSPACE_EGRESS"]; egress != "" && egress != "none" {
+		return nil, fmt.Errorf("WORKSPACE_EGRESS requires the workspace egress guard; only none is available")
 	}
 
 	service := map[string]any{
@@ -87,13 +99,16 @@ func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalo
 		"pids_limit":   pids,
 		"mem_limit":    memory,
 		"cpus":         cpus,
+		"network_mode": "none",
 		"volumes":      []string{volume + ":/workspace"},
 		"ports":        []string{"127.0.0.1::8888", "127.0.0.1::22"},
 	}
 	if rt.IsPodman() {
 		service["devices"] = []string{"nvidia.com/gpu=0"}
 	} else {
-		service["gpus"] = 1
+		service["deploy"] = map[string]any{"resources": map[string]any{"reservations": map[string]any{
+			"devices": []map[string]any{{"driver": "nvidia", "count": 1, "capabilities": []string{"gpu"}}},
+		}}}
 	}
 	return yaml.Marshal(map[string]any{
 		"services": map[string]any{workspaceModuleName: service},

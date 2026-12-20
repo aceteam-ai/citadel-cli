@@ -23,11 +23,10 @@ func workspaceCatalogFixture(image string) []byte {
 
 func TestWorkspaceComposePinsHardeningAndIgnoresCatalogDirectives(t *testing.T) {
 	for _, tc := range []struct {
-		name, engine, gpuKey string
-		gpuValue             any
+		name, engine string
 	}{
-		{"docker", "docker", "gpus", 1},
-		{"podman", "podman", "devices", []any{"nvidia.com/gpu=0"}},
+		{"docker", "docker"},
+		{"podman", "podman"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := workspaceCompose(workspaceCatalogFixture(workspaceTestImage), map[string]string{
@@ -49,7 +48,7 @@ func TestWorkspaceComposePinsHardeningAndIgnoresCatalogDirectives(t *testing.T) 
 			svc := doc.Services[workspaceModuleName]
 			for key, want := range map[string]any{
 				"image":     workspaceTestImage,
-				"read_only": true, "pids_limit": 1024, "mem_limit": "32g", "cpus": "12",
+				"read_only": true, "pids_limit": 1024, "mem_limit": "32g", "cpus": "12", "network_mode": "none",
 			} {
 				if !reflect.DeepEqual(svc[key], want) {
 					t.Errorf("%s = %#v, want %#v", key, svc[key], want)
@@ -65,10 +64,19 @@ func TestWorkspaceComposePinsHardeningAndIgnoresCatalogDirectives(t *testing.T) 
 					t.Errorf("%s = %#v, want %#v", key, svc[key], want)
 				}
 			}
-			if !reflect.DeepEqual(svc[tc.gpuKey], tc.gpuValue) {
-				t.Errorf("%s = %#v, want %#v", tc.gpuKey, svc[tc.gpuKey], tc.gpuValue)
+			if tc.engine == "podman" {
+				if !reflect.DeepEqual(svc["devices"], []any{"nvidia.com/gpu=0"}) {
+					t.Errorf("Podman GPU device = %#v", svc["devices"])
+				}
+			} else {
+				want := map[string]any{"resources": map[string]any{"reservations": map[string]any{
+					"devices": []any{map[string]any{"driver": "nvidia", "count": 1, "capabilities": []any{"gpu"}}},
+				}}}
+				if !reflect.DeepEqual(svc["deploy"], want) {
+					t.Errorf("Docker GPU reservation = %#v, want %#v", svc["deploy"], want)
+				}
 			}
-			for _, forbidden := range []string{"privileged", "network_mode", "/:/host", "cap_add", "pid: host", "container_name"} {
+			for _, forbidden := range []string{"privileged", "/:/host", "cap_add", "pid: host", "container_name"} {
 				if strings.Contains(string(data), forbidden) {
 					t.Errorf("catalog directive %q leaked into workspace compose", forbidden)
 				}
@@ -95,13 +103,21 @@ func TestWorkspaceComposeRefusesUntrustedImageAndInvalidLimits(t *testing.T) {
 	}
 	for _, tc := range []map[string]string{
 		{"WORKSPACE_CPUS": "NaN"}, {"WORKSPACE_CPUS": "0"},
+		{"WORKSPACE_CPUS": "1e1"}, {"WORKSPACE_CPUS": "0x1p2"}, {"WORKSPACE_CPUS": "1_0"},
 		{"WORKSPACE_MEMORY": "999g"}, {"WORKSPACE_MEMORY": "1m"},
 		{"WORKSPACE_PIDS": "0"}, {"WORKSPACE_PIDS": "99999"},
-		{"WORKSPACE_EGRESS": "none"}, {"WORKSPACE_EGRESS": "private"},
+		{"WORKSPACE_EGRESS": "public"}, {"WORKSPACE_EGRESS": "private"},
 	} {
 		if _, err := workspaceCompose(workspaceCatalogFixture(workspaceTestImage), tc, catalog.ContainerRuntime{EngineBin: "docker"}, workspaceTestVolume); err == nil {
 			t.Errorf("accepted invalid workspace config %v", tc)
 		}
+	}
+}
+
+func TestWorkspaceNoneEgressIsExplicitlyNetworkless(t *testing.T) {
+	data, err := workspaceCompose(workspaceCatalogFixture(workspaceTestImage), map[string]string{"WORKSPACE_EGRESS": "none"}, catalog.ContainerRuntime{EngineBin: "docker"}, workspaceTestVolume)
+	if err != nil || !strings.Contains(string(data), "network_mode: none") {
+		t.Fatalf("none egress must be networkless: %v, %s", err, data)
 	}
 }
 
@@ -126,8 +142,8 @@ func TestWorkspaceInstallRefusesBeforeNodeMutation(t *testing.T) {
 	}
 	started := false
 	ops := &liveModuleOps{
-		resolveSource: func(catalog.Source) (*catalog.ServiceManifest, string, *catalog.ResolvedModule, error) {
-			return &catalog.ServiceManifest{Name: workspaceModuleName}, compose, nil, nil
+		resolveWorkspace: func() (*catalog.ResolvedCatalogService, error) {
+			return &catalog.ResolvedCatalogService{SourceName: catalog.DefaultSourceName, Manifest: &catalog.ServiceManifest{Name: workspaceModuleName}, ComposePath: compose}, nil
 		},
 		startFn: func(string, string) error { started = true; return nil },
 	}
@@ -136,5 +152,61 @@ func TestWorkspaceInstallRefusesBeforeNodeMutation(t *testing.T) {
 	}
 	if started {
 		t.Fatal("container started before image refusal")
+	}
+}
+
+func TestWorkspaceInstallUsesCanonicalOfficialSource(t *testing.T) {
+	compose := filepath.Join(t.TempDir(), "compose.yml")
+	if err := os.WriteFile(compose, workspaceCatalogFixture("ghcr.io/other/workspace:latest"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{" gpu-workspace ", "GPU-Workspace"} {
+		t.Run(source, func(t *testing.T) {
+			resolved := false
+			ops := &liveModuleOps{resolveWorkspace: func() (*catalog.ResolvedCatalogService, error) {
+				resolved = true
+				return &catalog.ResolvedCatalogService{SourceName: catalog.DefaultSourceName, Manifest: &catalog.ServiceManifest{Name: workspaceModuleName}, ComposePath: compose}, nil
+			}}
+			err := ops.Install(context.Background(), reconcile.ModuleAssignment{Source: source})
+			if !resolved || err == nil || !strings.Contains(err.Error(), "image") {
+				t.Fatalf("source %q bypassed the workspace builder: resolved=%v, err=%v", source, resolved, err)
+			}
+		})
+	}
+
+	for _, sourceName := range []string{"community", ""} {
+		ops := &liveModuleOps{resolveWorkspace: func() (*catalog.ResolvedCatalogService, error) {
+			return &catalog.ResolvedCatalogService{SourceName: sourceName, Manifest: &catalog.ServiceManifest{Name: workspaceModuleName}, ComposePath: compose}, nil
+		}}
+		if err := ops.Install(context.Background(), reconcile.ModuleAssignment{Source: workspaceModuleName}); err == nil || !strings.Contains(err.Error(), "official catalog") {
+			t.Fatalf("workspace from %q accepted: %v", sourceName, err)
+		}
+	}
+	ops := &liveModuleOps{resolveSource: func(catalog.Source) (*catalog.ServiceManifest, string, *catalog.ResolvedModule, error) {
+		return &catalog.ServiceManifest{Name: workspaceModuleName}, compose, nil, nil
+	}}
+	if err := ops.Install(context.Background(), reconcile.ModuleAssignment{Source: "workspace-alias"}); err == nil || !strings.Contains(err.Error(), "official catalog") {
+		t.Fatalf("alias to workspace accepted: %v", err)
+	}
+}
+
+func TestDirectWorkspaceInstallPathsRefuse(t *testing.T) {
+	callbacks := buildModuleInstallCallbacks()
+	for _, source := range []string{workspaceModuleName, " gpu-workspace ", "GPU-Workspace"} {
+		if err := runModuleInstall(nil, []string{source}); err == nil || !strings.Contains(err.Error(), "desired-state") {
+			t.Errorf("module install accepted %q: %v", source, err)
+		}
+		if err := runCatalogInstall(nil, []string{source}); err == nil || !strings.Contains(err.Error(), "desired-state") {
+			t.Errorf("catalog install accepted %q: %v", source, err)
+		}
+		if _, err := callbacks.Resolve(source); err == nil || !strings.Contains(err.Error(), "desired-state") {
+			t.Errorf("TUI resolve accepted %q: %v", source, err)
+		}
+		if _, err := callbacks.Install(source, nil, false); err == nil || !strings.Contains(err.Error(), "desired-state") {
+			t.Errorf("TUI install accepted %q: %v", source, err)
+		}
+	}
+	if err := refuseDirectWorkspaceInstall("alias", &catalog.ServiceManifest{Name: workspaceModuleName}); err == nil {
+		t.Fatal("manifest alias to workspace accepted")
 	}
 }

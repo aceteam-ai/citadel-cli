@@ -94,6 +94,9 @@ type liveModuleOps struct {
 	// resolveSource allows hermetic update tests to reach the reservation guard
 	// without catalog network/cache or a live container runtime.
 	resolveSource func(catalog.Source) (*catalog.ServiceManifest, string, *catalog.ResolvedModule, error)
+	// Workspace resolution must return the owning catalog source with the
+	// manifest and compose so a community source cannot borrow default trust.
+	resolveWorkspace func() (*catalog.ResolvedCatalogService, error)
 	// composeServiceRunning reports whether the given compose SERVICE is up in the
 	// given compose PROJECT (citadel#624 sub-collision 3). It is the health signal
 	// for a module that declared health_check.compose_service -- one whose real
@@ -138,18 +141,40 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 	// module and (on retry) leave it uninstalled. See the update-in-place teardown
 	// below, which is keyed on the RESOLVED manifest.Name (stable across
 	// source-ref/basename differences) and runs only after resolve+verify succeed.
-	resolve := o.resolveSource
-	if resolve == nil {
-		resolve = resolveModuleForTUI
-	}
-	manifest, composeSrc, resolved, err := resolve(src)
-	if err != nil {
-		return fmt.Errorf("resolve %q: %w", m.Source, err)
-	}
-	if m.Source == workspaceModuleName {
-		if src.Kind != catalog.KindCatalog || manifest == nil || manifest.Name != workspaceModuleName {
+	workspace := src.Kind == catalog.KindCatalog && isWorkspaceName(src.Name)
+	var manifest *catalog.ServiceManifest
+	var composeSrc string
+	var resolved *catalog.ResolvedModule
+	if workspace {
+		resolve := o.resolveWorkspace
+		if resolve == nil {
+			resolve = func() (*catalog.ResolvedCatalogService, error) {
+				return catalog.ResolveCatalogServiceSelfHealing(workspaceModuleName)
+			}
+		}
+		service, resolveErr := resolve()
+		if resolveErr != nil {
+			return fmt.Errorf("resolve workspace: %w", resolveErr)
+		}
+		if service == nil || service.SourceName != catalog.DefaultSourceName ||
+			service.Manifest == nil || service.Manifest.Name != workspaceModuleName || service.ComposePath == "" {
 			return fmt.Errorf("workspace requires the official catalog module")
 		}
+		manifest, composeSrc = service.Manifest, service.ComposePath
+	} else {
+		resolve := o.resolveSource
+		if resolve == nil {
+			resolve = resolveModuleForTUI
+		}
+		manifest, composeSrc, resolved, err = resolve(src)
+		if err != nil {
+			return fmt.Errorf("resolve %q: %w", m.Source, err)
+		}
+		if manifest != nil && isWorkspaceName(manifest.Name) {
+			return fmt.Errorf("workspace requires the official catalog module")
+		}
+	}
+	if workspace {
 		generated, err := workspaceComposeFile(composeSrc, m.Config, catalog.SelectContainerRuntime())
 		if err != nil {
 			return err
@@ -245,7 +270,7 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 		// manifest's health_check.compose_service (if any) is carried so ListInstalled
 		// resolves this module's health correctly (sub-collision 3).
 		healthService := manifest.HealthCheck.ComposeService
-		if m.Source == workspaceModuleName {
+		if workspace {
 			healthService = workspaceModuleName
 		}
 		o.recordLock(src, resolved, result, lockImages, m.Config, healthService)
