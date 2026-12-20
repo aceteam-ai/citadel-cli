@@ -62,4 +62,9 @@ func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
 	if _, err := handler.Execute(context.Background(), job, nil); err == nil {
 		t.Fatal("task accepted a different node's stream")
 	}
+	job.SourceQueue = "jobs:v1:shell:org_example:node:node-1"
+	job.Payload["mode"] = "write"
+	if _, err := handler.Execute(context.Background(), job, nil); err == nil {
+		t.Fatal("task silently accepted a write mode request")
+	}
 }
