@@ -60,9 +60,9 @@ type Reconciler struct {
 	Node     string
 
 	// RefuseFullWipe is a safety belt against an empty/misconfigured control
-	// plane. When true, a SUCCESSFUL fetch that yields ZERO desired modules while
-	// the node still has installed modules is REFUSED (the pass errors and applies
-	// nothing) instead of letting the authoritative engine uninstall every module.
+	// plane. When true, a successful fetch that yields zero desired rows while
+	// the node still has installed modules is refused. Explicit tombstones are
+	// rows and remain actionable.
 	// A refused pass STILL reports its observed actual state (#733): the guard
 	// blocks the destructive apply, not the report.
 	// A fetch FAILURE is already safe (it aborts before the diff); this guards the
@@ -111,9 +111,9 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) (plan Plan, applyRes App
 		return Plan{}, ApplyResult{}, err
 	}
 
-	// Full-wipe guard: refuse to converge to an empty desired set while modules
-	// are installed (likely an empty/misconfigured control plane), rather than
-	// uninstalling everything the node runs.
+	// Full-wipe guard: refuse a desired response with no rows while modules
+	// are installed. An explicit absent row is a tombstone, so it passes this
+	// guard and can remove the matching managed module.
 	//
 	// An empty desired set with modules installed splits into two situations
 	// that must NOT be treated the same way (#733 root cause):

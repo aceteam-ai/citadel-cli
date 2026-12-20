@@ -119,15 +119,15 @@ func TestListInstalledEmptyLockfileReportsNothing(t *testing.T) {
 func TestOneDesiredModuleDoesNotWipeManifest(t *testing.T) {
 	writeManifestWithServices(t, elevenManifestServices())
 	// module-a is desired-state-managed (STAMPED) and in the desired set below;
-	// legacy-mod is a lockfile-recorded but UNSTAMPED module (operator/catalog
-	// CLI-installed) that is NOT in the desired set -- the citadel#624 D1
-	// protected case, layered onto the #739 manifest-service case.
+	// legacy-mod is an unstamped operator install. mcp-mod is stamped like an
+	// MCP install but has no desired row. Neither has a tombstone.
 	writeLockfile(t, []catalog.LockEntry{
 		{Name: "module-a", Source: "owner/module-a@v1.0.0", Ref: "v1.0.0", ManagedBy: reconcile.ManagedByDesiredState},
 		{Name: "legacy-mod", Source: "owner/legacy-mod@v1.0.0", Ref: "v1.0.0"},
+		{Name: "mcp-mod", Source: "owner/mcp-mod@v1.0.0", Ref: "v1.0.0", ManagedBy: reconcile.ManagedByDesiredState},
 	})
 
-	o := newTestModuleOps(map[string]bool{"module-a": true, "legacy-mod": true})
+	o := newTestModuleOps(map[string]bool{"module-a": true, "legacy-mod": true, "mcp-mod": true})
 	actual, err := o.ListInstalled(context.Background())
 	if err != nil {
 		t.Fatalf("ListInstalled: %v", err)

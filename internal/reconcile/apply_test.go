@@ -13,8 +13,7 @@ func TestApplyConvergesAndIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	ops := newFakeOps(
 		// pre-existing: one stale (to uninstall), one drifted (to update),
-		// one that just needs starting. "stale" is STAMPED desired-state so it is
-		// drift-uninstall-eligible (citadel#624 D1).
+		// one that just needs starting. "stale" is stamped and has a tombstone.
 		InstalledModule{Name: "stale", Source: "stale", Health: HealthRunning, ManagedBy: ManagedByDesiredState},
 		InstalledModule{Name: "drift", Source: "drift@v1", Health: HealthRunning},
 		InstalledModule{Name: "down", Source: "down", Health: HealthStopped},
@@ -24,6 +23,7 @@ func TestApplyConvergesAndIsIdempotent(t *testing.T) {
 		ModuleAssignment{Name: "drift", Source: "drift@v2", DesiredStatus: StatusRunning},
 		ModuleAssignment{Name: "down", Source: "down", DesiredStatus: StatusRunning},
 		ModuleAssignment{Name: "parked", Source: "parked", DesiredStatus: StatusStopped},
+		ModuleAssignment{Name: "stale", Source: "stale", DesiredStatus: StatusAbsent},
 	)
 
 	// First pass.

@@ -18,7 +18,7 @@ const (
 	ActionStart ActionType = "start"
 	// ActionStop stops an installed module that should be stopped but is running.
 	ActionStop ActionType = "stop"
-	// ActionUninstall removes a module that is installed but not in desired.
+	// ActionUninstall removes a module with an explicit absent assignment.
 	ActionUninstall ActionType = "uninstall"
 )
 
@@ -26,8 +26,7 @@ const (
 type Step struct {
 	Action ActionType
 	Name   string
-	// Assignment is the desired assignment driving this step (empty Source for
-	// ActionUninstall, where there is no desired entry).
+	// Assignment is the desired assignment driving this step.
 	Assignment ModuleAssignment
 	// Reason is a human-readable explanation for drift display / logs.
 	Reason string
@@ -52,7 +51,8 @@ func (p Plan) IsEmpty() bool { return len(p.Steps) == 0 }
 //   - in both, source/ref differs          -> update  (then start/stop to match)
 //   - in both, config differs              -> update  (then start/stop to match)
 //   - in both, run-state differs           -> start or stop
-//   - in actual, not in desired            -> uninstall
+//   - in both, desired status absent       -> uninstall if managed by desired state
+//   - in actual, not in desired            -> leave untouched
 //
 // Steps are ordered deterministically: uninstalls first (free resources),
 // then installs/updates, then start/stop transitions — and within each group
@@ -68,37 +68,40 @@ func Reconcile(ctx context.Context, desired DesiredState, actual []InstalledModu
 	}
 	desiredByName := make(map[string]ModuleAssignment, len(desired.Modules))
 	for _, m := range desired.Modules {
-		desiredByName[m.Key()] = m
+		key := m.Key()
+		if current, ok := desiredByName[key]; ok && current.EffectiveStatus() != StatusAbsent && m.EffectiveStatus() == StatusAbsent {
+			// A conflicting live assignment must not become a destructive plan
+			// merely because its tombstone arrived later in the response.
+			continue
+		}
+		desiredByName[key] = m
 	}
 
 	var uninstalls, installsUpdates, transitions []Step
 
-	// Uninstall anything installed but no longer desired -- but ONLY when it
-	// carries the desired-state provenance stamp (citadel#624 D1). An unstamped
-	// entry (operator/catalog-installed via the CLI, an embedded engine, or the
-	// bespoke WhatsApp bridge) is NEVER uninstalled by drift reconciliation, even
-	// when absent from this non-empty desired set. This is the aceteam#4273
-	// blast-radius guard: a single-row desired assignment must not tear down
-	// every other module-recorded service on the node. It is DISTINCT from (and
-	// composes with) the empty-desired full-wipe guard in loop.go, which fires
-	// before Reconcile is ever reached and covers the whole-node case.
-	for name, im := range actualByName {
-		if _, ok := desiredByName[name]; ok {
+	// An omitted module may have been installed through MODULE_SET, which uses
+	// the same provenance stamp. Only an explicit tombstone authorizes removal.
+	for name, want := range desiredByName {
+		if want.EffectiveStatus() != StatusAbsent {
 			continue
 		}
-		if im.ManagedBy != ManagedByDesiredState {
-			// Provenance-scoped: not ours to uninstall.
+		im, installed := actualByName[name]
+		if !installed || im.ManagedBy != ManagedByDesiredState {
 			continue
 		}
 		uninstalls = append(uninstalls, Step{
-			Action: ActionUninstall,
-			Name:   name,
-			Reason: "installed but not in desired state",
+			Action:     ActionUninstall,
+			Name:       name,
+			Assignment: want,
+			Reason:     "desired status is absent",
 		})
 	}
 
 	// Install / update / transition for everything desired.
 	for name, want := range desiredByName {
+		if want.EffectiveStatus() == StatusAbsent {
+			continue
+		}
 		cur, installed := actualByName[name]
 		if !installed {
 			installsUpdates = append(installsUpdates, Step{
