@@ -25,4 +25,8 @@ func newWorkspaceProxyShimCommand() *cobra.Command {
 	}
 }
 
+func isWorkspaceProxyShimCommand(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.CommandPath() == "citadel workspace-proxy-shim"
+}
+
 func init() { rootCmd.AddCommand(newWorkspaceProxyShimCommand()) }
