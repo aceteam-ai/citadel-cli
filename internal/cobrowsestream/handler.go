@@ -774,18 +774,22 @@ func (s *Server) guardLocalhost(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// localhostRequestAllowed guards the loopback listener against a web page in the
-// user's own browser (or a page inside the session) opening the stream. The
-// listeners share one mux, so the decision is per connection: a request whose
-// local address is loopback must carry no Origin and a Host of 127.0.0.1:<port>
-// or localhost:<port>. A request on a mesh listener whose remote IP differs
-// from the local IP (a remote mesh peer; the mesh is the trust boundary) is
-// untouched. A mesh listener dialed by the node ITSELF (remote IP == local IP,
+// localhostRequestAllowed refuses browser-origin requests on every listener,
+// including a session browser whose bridge address differs from the mesh IP.
+// Origin-free requests on a loopback listener must have a Host of
+// 127.0.0.1:<port> or localhost:<port>. An Origin-free remote mesh peer is
+// accepted (the mesh is the trust boundary). A mesh listener dialed by the node
+// ITSELF (remote IP == local IP,
 // as a browser or a DNS-rebinding page on the node reaches it, citadel-cli#1872)
 // is treated like a loopback request. A request with no recoverable local
 // address -- missing, unparseable, or with a non-IP host -- fails closed (the
 // guard applies).
 func localhostRequestAllowed(r *http.Request) bool {
+	// Browser WebSockets always carry Origin. A container bridge source cannot
+	// be identified by comparing its remote address to the mesh listener IP.
+	if len(r.Header.Values("Origin")) > 0 {
+		return false
+	}
 	var la net.Addr
 	if v, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
 		la = v
@@ -794,15 +798,12 @@ func localhostRequestAllowed(r *http.Request) bool {
 		host, _, err := net.SplitHostPort(la.String())
 		if err == nil {
 			if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !isSelfDial(r, ip) {
-				return true // remote mesh peer: unchanged
+				return true // Origin-free remote mesh peer
 			}
 		}
 	}
 	// The guard applies: loopback listener, mesh listener dialed by the node
 	// itself, or a local address we cannot parse.
-	if len(r.Header.Values("Origin")) > 0 {
-		return false
-	}
 	if la == nil {
 		return false // no local address: no port can be verified
 	}
