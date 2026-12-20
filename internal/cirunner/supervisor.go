@@ -73,6 +73,7 @@ type Supervisor struct {
 	mu    sync.Mutex
 	slots map[string]*slot
 	jobs  []JobFacts
+	fails []SlotFailure
 	seq   uint64
 	wg    sync.WaitGroup
 	ctx   context.Context
@@ -165,6 +166,11 @@ func (s *Supervisor) Status(sinceSeq uint64) SupervisorStatus {
 	for _, j := range s.jobs {
 		if j.Seq > sinceSeq {
 			st.Jobs = append(st.Jobs, j)
+		}
+	}
+	for _, f := range s.fails {
+		if f.Seq > sinceSeq {
+			st.Failures = append(st.Failures, f)
 		}
 	}
 	st.LastSeq = s.seq
@@ -345,6 +351,13 @@ func (s *Supervisor) finish(sl *slot) {
 		s.cfg.Log("ci-runner: slot %s finished a job (%s)", sl.spec.ID, conclusion)
 	} else {
 		s.cfg.Log("ci-runner: slot %s ended without a job", sl.spec.ID)
+		if !sl.retiring {
+			s.seq++
+			s.fails = append(s.fails, SlotFailure{Seq: s.seq, SlotID: sl.spec.ID, RunnerID: sl.status.RunnerID, At: s.cfg.Now().UTC()})
+			if len(s.fails) > maxRetainedJobs {
+				s.fails = append([]SlotFailure(nil), s.fails[len(s.fails)-maxRetainedJobs:]...)
+			}
+		}
 	}
 	delete(s.slots, sl.spec.ID)
 	close(sl.done)

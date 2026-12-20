@@ -285,6 +285,35 @@ func TestControllerMintFailureBacksOff(t *testing.T) {
 	}
 }
 
+func TestControllerSlotDyingBeforeAJobBacksOffAndReleases(t *testing.T) {
+	r := newRig(t, nil)
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	r.ctl.cfg.Now = func() time.Time { return now }
+	r.box.set(Desired{Present: true, Policy: mustPolicy(t, map[string]string{KeyPools: "arc-runner-set"})})
+	r.ctl.Tick(context.Background())
+	first := r.broker.mints[0].SlotID
+	// The container exits at once (bad image, failed pull, refused config).
+	r.eng.proc(first).exitNow()
+	waitFor(t, "slot gone", func() bool { return len(r.sup.Status(0).Slots) == 0 })
+
+	r.ctl.Tick(context.Background())
+	if mints, rel := r.broker.counts(); mints != 1 || rel != 1 {
+		t.Fatalf("want the dead registration released and no immediate re-mint, mints=%d releases=%d", mints, rel)
+	}
+	if s := r.ctl.Snapshot(); !strings.Contains(s.LastError, "exited before taking a job") {
+		t.Fatalf("early exit not surfaced: %+v", s)
+	}
+	r.ctl.Tick(context.Background())
+	if mints, _ := r.broker.counts(); mints != 1 {
+		t.Fatal("re-minted inside the backoff window")
+	}
+	now = now.Add(31 * time.Second)
+	r.ctl.Tick(context.Background())
+	if mints, _ := r.broker.counts(); mints != 2 {
+		t.Fatal("did not retry after the backoff window")
+	}
+}
+
 func TestControllerPolicyChangeReplacesIdleSlot(t *testing.T) {
 	r := newRig(t, nil)
 	r.box.set(Desired{Present: true, Policy: mustPolicy(t, map[string]string{KeyPools: "arc-runner-set"})})

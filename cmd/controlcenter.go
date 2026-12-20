@@ -2668,7 +2668,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 				// the server can re-derive org and ignore any payload org claim.
 				if emitter := nodestate.New(nodestate.Config{
 					Poster:    apiSource.Client(),
-					Inspector: nodestate.DockerInspector(),
+					Inspector: newCIAwareInspector(nodestate.DockerInspector()),
 					ConfigDir: platform.ConfigDir(),
 					NodeID:    headscaleNodeID,
 					Version:   Version,

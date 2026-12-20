@@ -164,15 +164,26 @@ type JobFacts struct {
 	Conclusion string `json:"conclusion"`
 }
 
+// SlotFailure records a slot that ended before it took a job without being
+// retired (a bad image, a failed pull, a refused registration). The worker
+// backs off and releases the unused registration.
+type SlotFailure struct {
+	Seq      uint64    `json:"seq"`
+	SlotID   string    `json:"slot_id"`
+	RunnerID int64     `json:"runner_id,omitempty"`
+	At       time.Time `json:"at"`
+}
+
 // SupervisorStatus is the supervisor's answer to every request.
 type SupervisorStatus struct {
-	Ready          bool         `json:"ready"`
-	NotReadyReason string       `json:"not_ready_reason,omitempty"`
-	MaxSlots       int          `json:"max_slots"`
-	SlotsRoot      string       `json:"slots_root"`
-	Slots          []SlotStatus `json:"slots"`
-	Jobs           []JobFacts   `json:"jobs,omitempty"`
-	LastSeq        uint64       `json:"last_seq"`
+	Ready          bool          `json:"ready"`
+	NotReadyReason string        `json:"not_ready_reason,omitempty"`
+	MaxSlots       int           `json:"max_slots"`
+	SlotsRoot      string        `json:"slots_root"`
+	Slots          []SlotStatus  `json:"slots"`
+	Jobs           []JobFacts    `json:"jobs,omitempty"`
+	Failures       []SlotFailure `json:"failures,omitempty"`
+	LastSeq        uint64        `json:"last_seq"`
 }
 
 // Response is the supervisor-to-worker message.

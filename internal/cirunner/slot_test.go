@@ -78,13 +78,13 @@ func TestParseHookFactsValidates(t *testing.T) {
 		"repo=aceteam-ai/aceteam",
 		"workflow_run_id=1234567890",
 		"run_attempt=2",
-		"job=migration-version-check",
+		"job=integration-tests",
 		"runner_os=Linux",
 		"runner_arch=X64",
 		"extra=ignored",
 	}, "\n")
 	f := parseHookFacts(strings.NewReader(in))
-	want := hookFacts{Repo: "aceteam-ai/aceteam", WorkflowRunID: 1234567890, RunAttempt: 2, Job: "migration-version-check", OS: "Linux", Arch: "X64"}
+	want := hookFacts{Repo: "aceteam-ai/aceteam", WorkflowRunID: 1234567890, RunAttempt: 2, Job: "integration-tests", OS: "Linux", Arch: "X64"}
 	if f != want {
 		t.Fatalf("got %+v want %+v", f, want)
 	}
@@ -107,8 +107,8 @@ func TestParseRunnerLine(t *testing.T) {
 		ok   bool
 	}{
 		{"2026-12-19 10:00:00Z: Listening for Jobs", runnerEvent{listening: true}, true},
-		{"2026-12-19 10:00:05Z: Running job: Migration Version Uniqueness", runnerEvent{started: true, jobName: "Migration Version Uniqueness"}, true},
-		{"2026-12-19 10:03:00Z: Job Migration Version Uniqueness completed with result: Succeeded", runnerEvent{completed: true, conclusion: ConclusionSuccess}, true},
+		{"2026-12-19 10:00:05Z: Running job: Integration Tests", runnerEvent{started: true, jobName: "Integration Tests"}, true},
+		{"2026-12-19 10:03:00Z: Job Integration Tests completed with result: Succeeded", runnerEvent{completed: true, conclusion: ConclusionSuccess}, true},
 		{"2026-12-19 10:03:00Z: Job x completed with result: Failed", runnerEvent{completed: true, conclusion: ConclusionFailure}, true},
 		{"2026-12-19 10:03:00Z: Job x completed with result: Canceled", runnerEvent{completed: true, conclusion: ConclusionCancelled}, true},
 		{"Connected to GitHub", runnerEvent{}, false},

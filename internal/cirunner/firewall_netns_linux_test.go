@@ -131,12 +131,15 @@ func TestFirewallNetnsChild(t *testing.T) {
 		c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(uid)}}
 		return c.Run() == nil
 	}
+	// Every address in this namespace is the node's own, so the "public"
+	// address stands for a node's public address: blocked by the local rule
+	// even though it is outside every private range. DNS on loopback is the
+	// one thing the CI uids still reach, which also proves the accept rules
+	// sit ahead of the rejects.
 	for _, uid := range []int{testCIUID, testSubFirst + 1001} {
 		for name, a := range addrs {
-			got := connects(uid, a, ports[name])
-			want := name == "public"
-			if got != want {
-				t.Errorf("uid %d -> %s (%s): connected=%v want %v", uid, name, a, got, want)
+			if connects(uid, a, ports[name]) {
+				t.Errorf("uid %d reached %s (%s)", uid, name, a)
 			}
 		}
 		if !connects(uid, "127.0.0.53", 53) {
@@ -147,6 +150,30 @@ func TestFirewallNetnsChild(t *testing.T) {
 		if !connects(testOtherUID, a, ports[name]) {
 			t.Errorf("an unrelated uid must not be affected: %s blocked", name)
 		}
+	}
+	// The supervisor's live probe: as root (not confined) it must report the
+	// confinement missing; as a confined uid it passes. Run the confined case
+	// through a helper process.
+	if err := ProbeConfinement(); err == nil {
+		t.Error("the probe must fail for an unconfined process")
+	}
+	exe, _ := os.Executable()
+	probe := exec.Command(exe, "-test.run", "^TestFirewallProbeHelper$")
+	probe.Env = append(os.Environ(), probeHelperEnv+"=1")
+	probe.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: testCIUID, Gid: testCIUID}}
+	if out, err := probe.CombinedOutput(); err != nil {
+		t.Errorf("the probe must pass for a confined uid: %v %s", err, out)
+	}
+}
+
+const probeHelperEnv = "CITADEL_CI_PROBE_HELPER"
+
+func TestFirewallProbeHelper(t *testing.T) {
+	if os.Getenv(probeHelperEnv) != "1" {
+		t.Skip("helper for TestFirewallNetnsChild")
+	}
+	if err := ProbeConfinement(); err != nil {
+		t.Fatal(err)
 	}
 }
 

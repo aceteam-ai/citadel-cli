@@ -119,6 +119,11 @@ func ciSessionsDeclared() (bool, error) {
 }
 
 func (o *liveModuleOps) ciInstall(ctx context.Context, m reconcile.ModuleAssignment) error {
+	if !isCIRunnerModule(m.Source) {
+		// A catalog or git module whose name resolves to the reserved native
+		// name would collide with the native record.
+		return fmt.Errorf("ci-runner: the module name %q is reserved for the native CI runner module", cirunner.ModuleName)
+	}
 	if runtime.GOOS != "linux" {
 		return errors.New("ci-runner: the CI runner role is only supported on Linux")
 	}
@@ -153,15 +158,17 @@ func (o *liveModuleOps) ciInstall(ctx context.Context, m reconcile.ModuleAssignm
 }
 
 func (o *liveModuleOps) ciUninstall(ctx context.Context) error {
+	// Remove the record first, so a controller pass running concurrently sees
+	// the module gone and cannot arm a fresh slot after the retire below.
+	if err := catalog.DeleteLockEntry(cirunner.ModuleName); err != nil {
+		return fmt.Errorf("ci-runner: remove module record: %w", err)
+	}
 	if c := ciController(); c != nil {
 		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		if err := c.RetireAll(rctx); err != nil {
 			o.log("MODULE_SET: ci-runner: retire slots on removal: %v (the controller retries)", err)
 		}
 		cancel()
-	}
-	if err := catalog.DeleteLockEntry(cirunner.ModuleName); err != nil {
-		return fmt.Errorf("ci-runner: remove module record: %w", err)
 	}
 	_ = setCIStopped(false)
 	o.ciNudge()
@@ -172,10 +179,11 @@ func (o *liveModuleOps) ciStart(ctx context.Context) error {
 	if err := setCIStopped(false); err != nil {
 		return err
 	}
+	// No error when the node is not provisioned yet: that is the normal first
+	// state (the row arrives before the root step) and it is already reported
+	// as the module's health and on the heartbeat, with the command. Failing
+	// here would only repeat it as a reconcile pass error every pass.
 	o.ciNudge()
-	if st := ciProvisionStateFn(); st.Status != cirunner.ProvisionReady {
-		return fmt.Errorf("ci-runner: %s", ciProvisionMessage(st))
-	}
 	return nil
 }
 

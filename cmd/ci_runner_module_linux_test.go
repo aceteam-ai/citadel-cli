@@ -151,6 +151,26 @@ func TestCIRunnerModuleUnprovisionedReportsError(t *testing.T) {
 	if _, err := insp.Inspect(context.Background(), cirunner.ModuleName); err == nil {
 		t.Fatal("node-state reporter must see the error too")
 	}
+	// The reconcile loop asks for a start each pass while the node waits for
+	// the root step; that start must succeed quietly, not raise a pass error
+	// every minute. The error stays visible as the module's health.
+	desired := reconcile.DesiredState{Revision: "1", Modules: []reconcile.ModuleAssignment{{Source: "ci-runner", Config: map[string]string{"pools": "arc-runner-set"}}}}
+	p := plan(t, o, desired)
+	if len(p.Steps) != 1 || p.Steps[0].Action != reconcile.ActionStart {
+		t.Fatalf("unprovisioned pass: %+v", p.Steps)
+	}
+	applyPlan(t, o, p)
+}
+
+func TestCIRunnerReservedName(t *testing.T) {
+	o := ciTestOps(t)
+	err := o.Install(context.Background(), reconcile.ModuleAssignment{Source: "someone/ci-runner"})
+	if err == nil {
+		t.Fatal("a non-native module resolving to the reserved name was installed")
+	}
+	if _, ok, _ := ciLockEntry(); ok {
+		t.Fatal("the reserved record was written for a non-native source")
+	}
 }
 
 type recordingInspector struct{ names []string }

@@ -325,8 +325,15 @@ func (c *Controller) Tick(ctx context.Context) {
 		return
 	}
 	st := resp.Status
-	c.collect(st)
+	failed := c.collect(st)
 	snap.Slots = st.Slots
+	if len(failed) > 0 {
+		// A slot that dies before taking a job would otherwise be re-minted
+		// every pass: back off, and give the unused registrations back.
+		c.releaseRunners(ctx, failed, "exited_before_job")
+		c.bumpBackoff()
+		snap.LastError = "a runner slot exited before taking a job; retrying with backoff"
+	}
 
 	if !want {
 		if len(st.Slots) > 0 {
@@ -467,22 +474,39 @@ func (c *Controller) bumpBackoff() {
 	c.nextMint = c.cfg.Now().Add(c.backoff)
 }
 
-// collect folds new job facts into the recent-jobs ring.
-func (c *Controller) collect(st *SupervisorStatus) {
+// collect folds new job facts into the recent-jobs ring and returns the
+// registrations of slots that failed before taking a job.
+func (c *Controller) collect(st *SupervisorStatus) []int64 {
 	if st.LastSeq < c.lastSeq {
 		// The supervisor restarted and its sequence began again.
 		c.lastSeq = 0
 	}
+	seen := c.lastSeq
 	for _, j := range st.Jobs {
-		if j.Seq <= c.lastSeq {
+		if j.Seq <= seen {
 			continue
 		}
 		c.jobs = append(c.jobs, j)
-		c.lastSeq = j.Seq
+		if j.Seq > c.lastSeq {
+			c.lastSeq = j.Seq
+		}
+	}
+	var failed []int64
+	for _, f := range st.Failures {
+		if f.Seq <= seen {
+			continue
+		}
+		if f.RunnerID != 0 {
+			failed = append(failed, f.RunnerID)
+		}
+		if f.Seq > c.lastSeq {
+			c.lastSeq = f.Seq
+		}
 	}
 	if len(c.jobs) > recentJobsKept {
 		c.jobs = append([]JobFacts(nil), c.jobs[len(c.jobs)-recentJobsKept:]...)
 	}
+	return failed
 }
 
 func (c *Controller) withJobs(s *Snapshot) *Snapshot {

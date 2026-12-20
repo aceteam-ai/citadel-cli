@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"sort"
 	"strings"
+	"time"
 )
 
 // FirewallTable is the nftables table that confines the CI account.
@@ -108,6 +110,9 @@ func RenderRuleset(spec FirewallSpec) (string, error) {
 		}
 		fmt.Fprintf(&b, "\t\t%s daddr %s meta l4proto { tcp, udp } th dport 53 accept\n", fam, a)
 	}
+	// Any address of this node itself, including a public one, so a slot
+	// cannot reach the node's own listeners through a non-private address.
+	b.WriteString("\t\tfib daddr type local counter reject\n")
 	fmt.Fprintf(&b, "\t\tip daddr { %s } counter reject\n", strings.Join(blockedV4, ", "))
 	fmt.Fprintf(&b, "\t\tip6 daddr { %s } counter reject\n", strings.Join(blockedV6, ", "))
 	b.WriteString("\t}\n")
@@ -164,6 +169,30 @@ func ResolvConfNameservers(r io.Reader) []netip.Addr {
 		}
 	}
 	return out
+}
+
+// ProbeConfinement proves the confinement is in force for the calling
+// process right now, not just that it was applied at start: it listens on
+// loopback and dials itself. Under the ruleset the dial is rejected. A
+// flushed ruleset (the marker survives that) makes the dial succeed, and the
+// probe then refuses.
+func ProbeConfinement() error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("confinement probe: %w", err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			_ = c.Close()
+		}
+	}()
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err == nil {
+		_ = conn.Close()
+		return errors.New("network confinement for the CI account is not in force (loopback is reachable)")
+	}
+	return nil
 }
 
 // CheckFirewallMarker fails closed unless the marker exists, is owned by

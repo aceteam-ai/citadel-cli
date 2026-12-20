@@ -77,13 +77,13 @@ func TestSupervisorSlotLifecycleAndJobFacts(t *testing.T) {
 
 	p.say("2026-12-19 10:00:00Z: Listening for Jobs")
 	waitFor(t, "idle", func() bool { st := s.Status(0); return len(st.Slots) == 1 && st.Slots[0].State == SlotIdle })
-	p.say("2026-12-19 10:00:05Z: Running job: Migration Version Uniqueness")
+	p.say("2026-12-19 10:00:05Z: Running job: Integration Tests")
 	waitFor(t, "busy", func() bool { st := s.Status(0); return len(st.Slots) == 1 && st.Slots[0].State == SlotBusy })
-	facts := "repo=aceteam-ai/aceteam\nworkflow_run_id=777\nrun_attempt=1\njob=migration-version-check\nrunner_os=Linux\nrunner_arch=X64\n"
+	facts := "repo=aceteam-ai/aceteam\nworkflow_run_id=777\nrun_attempt=1\njob=integration-tests\nrunner_os=Linux\nrunner_arch=X64\n"
 	if err := os.WriteFile(filepath.Join(s.cfg.SlotsRoot, "slot01", "facts", factsFile), []byte(facts), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p.say("2026-12-19 10:03:00Z: Job Migration Version Uniqueness completed with result: Succeeded")
+	p.say("2026-12-19 10:03:00Z: Job Integration Tests completed with result: Succeeded")
 	p.exitNow()
 	waitFor(t, "slot removal", func() bool { return len(s.Status(0).Slots) == 0 })
 
@@ -92,10 +92,10 @@ func TestSupervisorSlotLifecycleAndJobFacts(t *testing.T) {
 		t.Fatalf("want one job fact, got %+v", st.Jobs)
 	}
 	j := st.Jobs[0]
-	if j.Repo != "aceteam-ai/aceteam" || j.WorkflowRunID != 777 || j.Job != "migration-version-check" ||
+	if j.Repo != "aceteam-ai/aceteam" || j.WorkflowRunID != 777 || j.Job != "integration-tests" ||
 		j.RunnerName != "citadel-node-slot01" || j.RunnerID != 42 || j.Conclusion != ConclusionSuccess ||
 		j.SlotVCPU != 2 || j.SlotMemoryMB != 6144 || j.SlotKind != SlotKindWarm || j.OS != "Linux" || j.Arch != "X64" ||
-		j.JobName != "Migration Version Uniqueness" || len(j.Labels) != 3 || j.StartedAt.IsZero() || j.FinishedAt.IsZero() {
+		j.JobName != "Integration Tests" || len(j.Labels) != 3 || j.StartedAt.IsZero() || j.FinishedAt.IsZero() {
 		t.Fatalf("job facts: %+v", j)
 	}
 	// The per-slot work volume goes with the container.

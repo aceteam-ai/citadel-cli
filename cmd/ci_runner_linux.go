@@ -124,6 +124,11 @@ func serveCIRunner(opts ciServeOptions) error {
 		if err := cirunner.CheckFirewallMarker(cirunner.FirewallMarkerPath); err != nil {
 			return err
 		}
+		// The marker only says the ruleset was applied; the probe proves it is
+		// still in force for this account (a flushed ruleset keeps the marker).
+		if err := cirunner.ProbeConfinement(); err != nil {
+			return err
+		}
 		if err := cirunner.CheckRuntime(rt); err != nil {
 			return err
 		}
