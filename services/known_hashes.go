@@ -70,6 +70,9 @@ var KnownComposeHashes = map[string]map[string]bool{
 		"9237f28c7c3f0b2a210ca63ee5a871042e722ff226fa34473be0bc0280d34440": true,
 	},
 	"llamacpp": {
+		// Build b13499 pin (Muse Glimmer 1.5), CUDA and CPU.
+		"7b4226975b14a5da927ad447a075a195eddf17f8dd917739118fe035be1935eb": true,
+		"d650bc278a3e22c5e4644fac956dd2e3c13a5ec57a4111f2bae4a6d089d1df29": true,
 		// #1531 shared CPU template documentation, Linux and Darwin.
 		"e6050ee77a6341b40e63a5596ec1a1cc7b5507af69158c3dc9ab7d645e594372": true,
 		"03985065ef91d7ea3a512b3dc3029f08e57ca72a9d6ac96e5a6c3d52d1d9f249": true,
