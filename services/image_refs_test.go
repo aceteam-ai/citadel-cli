@@ -181,6 +181,33 @@ func TestLlamaCppImagesShareOneBuild(t *testing.T) {
 	}
 }
 
+// ollamaDigestPinnedComposeFiles lists the Ollama compose files, which pin the
+// upstream image by digest for the same reason as llama.cpp above: a node that
+// already holds an older Ollama never pulls a newer one, so it cannot load a
+// model family released after that build.
+var ollamaDigestPinnedComposeFiles = []string{
+	"compose/ollama.yml",
+	"compose/ollama.darwin.yml",
+}
+
+var ollamaPinnedImageRef = regexp.MustCompile(`^docker\.io/ollama/ollama:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$`)
+
+func TestOllamaImageIsPinnedByDigest(t *testing.T) {
+	var refs []string
+	for _, path := range ollamaDigestPinnedComposeFiles {
+		image, _ := composeServices(t, path)["ollama"]["image"].(string)
+		if !ollamaPinnedImageRef.MatchString(image) {
+			t.Errorf("%s: ollama image %q must be docker.io/ollama/ollama:<version>@sha256:<digest>", path, image)
+		}
+		refs = append(refs, image)
+	}
+	for _, r := range refs[1:] {
+		if r != refs[0] {
+			t.Errorf("ollama compose files pin different images: %v", refs)
+		}
+	}
+}
+
 // The NVR module includes third-party images outside #1396's scope, so apply
 // the own-sidecar contract only to its init service, not every module service.
 func TestNVRConfigInitImageIsPinnedAndCacheUsable(t *testing.T) {

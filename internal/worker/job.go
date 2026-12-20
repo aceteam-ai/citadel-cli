@@ -272,6 +272,7 @@ const (
 	JobTypeResourceSnapshot  = "RESOURCE_SNAPSHOT"  // Return the node's full GPU/host resource-consumer snapshot, managed and unmanaged (issue #427)
 	JobTypeInstanceMessage   = "INSTANCE_MESSAGE"   // Deliver a turn to a BYOC instance's loopback container (aceteam#5241)
 	JobTypeModuleSet         = "MODULE_SET"         // Set the desired state of a single module on this node (interim, aceteam#5280)
+	JobTypeReconcile         = "RECONCILE"          // Request one debounced desired-state pass on this node
 	JobTypeFineTuneStart     = "FINETUNE_START"     // Train a node-local adapter on the pinned GPU node
 	JobTypeExposeSet         = "EXPOSE_SET"         // Expose a local service on the gateway with private/org/link visibility (issue #598)
 	JobTypeExposeList        = "EXPOSE_LIST"        // Read back this node's durable exposure inventory (issue #944)
@@ -390,6 +391,7 @@ var allKnownJobTypes = []string{
 	JobTypeResourceSnapshot,
 	JobTypeInstanceMessage,
 	JobTypeModuleSet,
+	JobTypeReconcile,
 	JobTypeFineTuneStart,
 	JobTypeExposeSet,
 	JobTypeExposeList,

@@ -49,13 +49,64 @@ func TestReconcileDiff(t *testing.T) {
 			want:    []string{"install:foo", "stop:foo"},
 		},
 		{
-			name:    "uninstall removed",
-			desired: ds(),
-			// STAMPED desired-state provenance: only a desired-state-managed entry
-			// is drift-uninstall-eligible (citadel#624 D1). See the dedicated
-			// TestReconcileDoesNotUninstallUnstampedModule for the protected case.
+			name:    "uninstall explicit tombstone",
+			desired: ds(ModuleAssignment{Name: "foo", Source: "foo", DesiredStatus: StatusAbsent}),
+			actual:  []InstalledModule{{Name: "foo", Source: "foo", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
+			want:    []string{"uninstall:foo"},
+		},
+		{
+			name:    "tombstone does not remove a same-name different-source module",
+			desired: ds(ModuleAssignment{Name: "foo", Source: "owner/foo@v1", DesiredStatus: StatusAbsent}),
+			actual:  []InstalledModule{{Name: "foo", Source: "other/foo@v2", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
+			want:    []string{},
+		},
+		{
+			name:    "nameless tombstone matches a custom service name by source",
+			desired: ds(ModuleAssignment{Source: "owner/foo@v1", DesiredStatus: StatusAbsent}),
+			actual:  []InstalledModule{{Name: "custom-service", Source: "owner/foo@v1", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
+			want:    []string{"uninstall:custom-service"},
+		},
+		{
+			name:    "nameless tombstone refuses an ambiguous source",
+			desired: ds(ModuleAssignment{Source: "owner/foo@v1", DesiredStatus: StatusAbsent}),
+			actual: []InstalledModule{
+				{Name: "first", Source: "owner/foo@v1", Health: HealthRunning, ManagedBy: ManagedByDesiredState},
+				{Name: "second", Source: "owner/foo@v1", Health: HealthRunning, ManagedBy: ManagedByDesiredState},
+			},
+			want: []string{},
+		},
+		{
+			name: "live assignment protects a custom service from a nameless tombstone",
+			desired: ds(
+				ModuleAssignment{Name: "custom-service", Source: "owner/foo@v1", DesiredStatus: StatusRunning},
+				ModuleAssignment{Source: "owner/foo@v1", DesiredStatus: StatusAbsent},
+			),
+			actual: []InstalledModule{{Name: "custom-service", Source: "owner/foo@v1", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
+			want:   []string{},
+		},
+		{
+			name:    "omitted stamped module is untouched",
+			desired: ds(ModuleAssignment{Name: "other", Source: "other"}),
+			actual:  []InstalledModule{{Name: "foo", Source: "foo", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
+			want:    []string{"install:other"},
+		},
+		{
+			name: "conflicting live row before tombstone is not removed",
+			desired: ds(
+				ModuleAssignment{Name: "foo", Source: "foo", DesiredStatus: StatusRunning},
+				ModuleAssignment{Name: "foo", Source: "foo", DesiredStatus: StatusAbsent},
+			),
 			actual: []InstalledModule{{Name: "foo", Source: "foo", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
-			want:   []string{"uninstall:foo"},
+			want:   []string{},
+		},
+		{
+			name: "conflicting tombstone before live row is not removed",
+			desired: ds(
+				ModuleAssignment{Name: "foo", Source: "foo", DesiredStatus: StatusAbsent},
+				ModuleAssignment{Name: "foo", Source: "foo", DesiredStatus: StatusRunning},
+			),
+			actual: []InstalledModule{{Name: "foo", Source: "foo", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},
+			want:   []string{},
 		},
 		{
 			name:    "update on source-ref change",
@@ -101,11 +152,12 @@ func TestReconcileDiff(t *testing.T) {
 				ModuleAssignment{Name: "new", Source: "new", DesiredStatus: StatusRunning},
 				ModuleAssignment{Name: "drift", Source: "drift@v2", DesiredStatus: StatusRunning},
 				ModuleAssignment{Name: "ok", Source: "ok", DesiredStatus: StatusRunning},
+				ModuleAssignment{Name: "stale", Source: "stale", DesiredStatus: StatusAbsent},
 			),
 			actual: []InstalledModule{
 				{Name: "drift", Source: "drift@v1", Health: HealthRunning},
 				{Name: "ok", Source: "ok", Health: HealthRunning},
-				// "stale" is stamped, so it is drift-uninstall-eligible (#624 D1).
+				// "stale" has an explicit tombstone and a matching provenance stamp.
 				{Name: "stale", Source: "stale", Health: HealthRunning, ManagedBy: ManagedByDesiredState},
 			},
 			want: []string{"uninstall:stale", "update:drift", "install:new"},
@@ -144,23 +196,22 @@ func TestReconcileDiff(t *testing.T) {
 	}
 }
 
-// TestReconcileDoesNotUninstallUnstampedModule is the direct #4273 blast-radius
-// regression for citadel#624 D1 (provenance-scoped uninstall). A NON-empty
-// desired set containing ONLY one module must NOT uninstall an installed sibling
-// that carries no desired-state provenance stamp (an operator/catalog-installed
-// module, an embedded engine, or the bespoke WhatsApp bridge) -- only the STAMPED
-// module in the desired set is drift-uninstall-eligible. This fails (the sibling
-// is uninstalled) if the provenance gate in engine.go is removed.
+// TestReconcileDoesNotUninstallUnstampedModule verifies that a tombstone does
+// not remove an unstamped module and an omitted stamped module also survives.
 func TestReconcileDoesNotUninstallUnstampedModule(t *testing.T) {
-	desired := ds(ModuleAssignment{Name: "whatsapp-bridge", Source: "whatsapp-bridge", DesiredStatus: StatusRunning})
+	desired := ds(
+		ModuleAssignment{Name: "whatsapp-bridge", Source: "whatsapp-bridge", DesiredStatus: StatusRunning},
+		ModuleAssignment{Name: "operator-mod", Source: "owner/operator-mod@v1", DesiredStatus: StatusAbsent},
+		ModuleAssignment{Name: "old-managed", Source: "old-managed", DesiredStatus: StatusAbsent},
+	)
 	actual := []InstalledModule{
 		// The desired module, stamped + already converged.
 		{Name: "whatsapp-bridge", Source: "whatsapp-bridge", Health: HealthRunning, ManagedBy: ManagedByDesiredState},
-		// An UNSTAMPED sibling (operator-installed) NOT in the desired set.
+		// An unstamped sibling with an explicit tombstone remains protected.
 		{Name: "operator-mod", Source: "owner/operator-mod@v1", Health: HealthRunning},
-		// A stamped sibling NOT in the desired set MUST still be uninstalled (a
-		// genuinely desired-state-managed module the plane removed).
+		// A stamped sibling is removed only because it has a tombstone.
 		{Name: "old-managed", Source: "old-managed", Health: HealthRunning, ManagedBy: ManagedByDesiredState},
+		{Name: "mcp-installed", Source: "mcp-installed", Health: HealthRunning, ManagedBy: ManagedByDesiredState},
 	}
 
 	plan, err := Reconcile(context.Background(), desired, actual)
@@ -168,12 +219,11 @@ func TestReconcileDoesNotUninstallUnstampedModule(t *testing.T) {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	for _, s := range plan.Steps {
-		if s.Action == ActionUninstall && s.Name == "operator-mod" {
-			t.Fatalf("unstamped sibling %q must NOT be uninstalled (citadel#624 D1 blast-radius guard)", s.Name)
+		if s.Action == ActionUninstall && (s.Name == "operator-mod" || s.Name == "mcp-installed") {
+			t.Fatalf("protected sibling %q must not be uninstalled", s.Name)
 		}
 	}
-	// Sanity: the stamped-but-undesired sibling IS still uninstalled, so the gate
-	// scopes rather than disables drift-uninstall.
+	// The explicit tombstone still removes the stamped module.
 	sawOldManaged := false
 	for _, s := range plan.Steps {
 		if s.Action == ActionUninstall && s.Name == "old-managed" {
