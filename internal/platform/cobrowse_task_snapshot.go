@@ -16,12 +16,13 @@ const taskSnapshotScript = `(function(){
 	}
 	var links = [], fields = [], password = false;
 	var anchors = document.querySelectorAll("a[href]");
-	for (var i = 0; i < anchors.length && links.length < 128; i++) {
+	for (var i = 0; i < anchors.length && i < 512 && links.length < 128; i++) {
 		var a = anchors[i];
 		if (!visible(a) || a.querySelector("input,textarea,[contenteditable]")) continue;
 		links.push({text: String(a.innerText || "").slice(0, 160), href: String(a.href || "").slice(0, 2048), chrome: !!a.closest("nav,header,[role=navigation]")});
 	}
 	var controls = document.querySelectorAll("input,textarea,select");
+	if (controls.length > 512) return null;
 	for (var j = 0; j < controls.length; j++) {
 		var e = controls[j], type = String(e.type || e.tagName || "").toLowerCase();
 		if (!visible(e)) continue;
