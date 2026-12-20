@@ -397,14 +397,16 @@ func runCatalogInfo(cmd *cobra.Command, args []string) error {
 
 // runCatalogInstall installs a service from the catalog and registers it in the manifest.
 func runCatalogInstall(cmd *cobra.Command, args []string) error {
+	name := args[0]
+	if err := refuseDirectWorkspaceInstall(name, nil); err != nil {
+		return err
+	}
 	// citadel#853: writes both the manifest (--node-dir-aware) and the module
 	// lockfile (not --node-dir-aware) -- see cmd/nodedir.go. Also covers
 	// 'citadel module install <catalog-name>', which delegates here.
 	if err := refuseIfLockfileWriteUnsupported("citadel catalog install"); err != nil {
 		return err
 	}
-
-	name := args[0]
 
 	// Parse --set flags into a map.
 	overrides := make(map[string]string)
@@ -422,6 +424,9 @@ func runCatalogInstall(cmd *cobra.Command, args []string) error {
 	// default service's name to install its own compose under default privileges.
 	resolved, err := catalog.ResolveCatalogServiceSelfHealing(name)
 	if err != nil {
+		return err
+	}
+	if err := refuseDirectWorkspaceInstall(name, resolved.Manifest); err != nil {
 		return err
 	}
 
