@@ -20,10 +20,8 @@ type ReconcileJobPayload struct{}
 //   - Otherwise, with no loop but an explicit reconciler, it runs a single
 //     immediate pass synchronously.
 //
-// This handler is intentionally NOT wired into the live worker dispatch in this
-// increment; wiring (adding a case to the worker switch behind cfg.Enabled) is
-// a documented TODO to keep the live worker path untouched. See the package doc
-// and PR notes.
+// The live worker uses its own exact-stream adapter to nudge the running loop.
+// This helper remains useful to callers that run an isolated reconciler.
 func HandleReconcileJob(ctx context.Context, cfg Config, loop *Loop, rec *Reconciler) error {
 	if !cfg.Enabled {
 		return nil // inert: feature disabled

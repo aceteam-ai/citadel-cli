@@ -28,6 +28,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/reconcile"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
 	"github.com/aceteam-ai/citadel-cli/internal/whatsapp"
+	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
 // newReconcileLoop builds the desired-state PULL reconcile loop (aceteam#4273).
@@ -80,6 +81,26 @@ func newReconcileLoop(client *redisapi.Client, nodeID string, bridgeEndpoints re
 		fmt.Fprintf(os.Stderr, "   - "+format+"\n", args...)
 	})
 	return reconcile.NewLoop(reconcile.Config{Enabled: true, Node: nodeID}, rec)
+}
+
+// registerWorkReconcileNudge links the worker's own-stream job to its running
+// pull loop. The control-center worker has no pull loop and does not register it.
+func registerWorkReconcileNudge(runner *worker.Runner, orgID string, currentLoop func() *reconcile.Loop) {
+	runner.RegisterHandler(worker.NewReconcileNudgeHandler(worker.ReconcileNudgeConfig{
+		OrgID: orgID, NodeID: runner.NodeID(),
+		Disabled: reconcile.PullDisabled,
+		Nudge: func() bool {
+			if currentLoop == nil {
+				return false
+			}
+			loop := currentLoop()
+			if loop == nil {
+				return false
+			}
+			loop.Nudge()
+			return true
+		},
+	}))
 }
 
 // liveModuleOps implements reconcile.ModuleOps against the real node.
