@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	"github.com/aceteam-ai/citadel-cli/internal/cirunner"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/reconcile"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
@@ -145,6 +146,11 @@ func newLiveModuleOps(log func(format string, args ...any)) *liveModuleOps {
 // stopped). An already-installed module is updated in place via uninstall-then-
 // install so its host ports free and its compose is replaced cleanly.
 func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignment) error {
+	// The ci-runner module is native (citadel-cli#1536 D1): no catalog
+	// resolve, no compose. Route it before anything parses the source.
+	if isCIRunnerModule(m.Source) || m.Key() == cirunner.ModuleName {
+		return o.ciInstall(ctx, m)
+	}
 	if m.Source == "vllm" || m.Key() == "vllm" {
 		if err := refuseManagedVLLMWhileExternal("vllm", network.GetNodeConfigDir()); err != nil {
 			return err
@@ -322,6 +328,9 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 // is the NET-NEW uninstall primitive (no imperative uninstall existed before).
 // Idempotent: uninstalling a module that is not installed is a no-op success.
 func (o *liveModuleOps) Uninstall(ctx context.Context, name string) error {
+	if name == cirunner.ModuleName {
+		return o.ciUninstall(ctx)
+	}
 	_, configDir, err := findAndReadManifest()
 	if err != nil {
 		o.log("MODULE_SET: uninstall %q: no manifest, treating as no-op", name)
@@ -387,6 +396,9 @@ func (o *liveModuleOps) uninstallUnlocked(ctx context.Context, configDir, name s
 // Start brings an already-installed module up and clears its durable stopped
 // marker so it also starts on the next boot.
 func (o *liveModuleOps) Start(ctx context.Context, name string) error {
+	if name == cirunner.ModuleName {
+		return o.ciStart(ctx)
+	}
 	manifest, configDir, err := findAndReadManifest()
 	if err != nil {
 		return fmt.Errorf("read manifest: %w", err)
@@ -419,6 +431,9 @@ func (o *liveModuleOps) Start(ctx context.Context, name string) error {
 // it durably stopped so the boot-time service-start paths skip it (the stop
 // survives a reboot -- the sharp risk this handler must not silently regress).
 func (o *liveModuleOps) Stop(ctx context.Context, name string) error {
+	if name == cirunner.ModuleName {
+		return o.ciStop(ctx)
+	}
 	_, configDir, err := findAndReadManifest()
 	if err != nil {
 		return fmt.Errorf("read manifest: %w", err)
@@ -480,6 +495,16 @@ func (o *liveModuleOps) Stop(ctx context.Context, name string) error {
 // change to this destructive-adjacent path) -- a node with no manifest has no
 // compose files to run anything from regardless of what the lockfile claims.
 func (o *liveModuleOps) ListInstalled(ctx context.Context) ([]reconcile.InstalledModule, error) {
+	// The native ci-runner row (citadel-cli#1536) is reported from its own
+	// record and health, independent of the manifest: it has no compose file
+	// and no citadel-<name> container.
+	out, err := o.listCatalogInstalled(ctx)
+	return append(out, ciInstalledModules()...), err
+}
+
+// listCatalogInstalled is ListInstalled for every module except the native
+// ci-runner module.
+func (o *liveModuleOps) listCatalogInstalled(ctx context.Context) ([]reconcile.InstalledModule, error) {
 	manifest, configDir, err := findAndReadManifest()
 	if err != nil {
 		// No manifest => nothing installed. Not an error for the reconciler.
@@ -519,6 +544,9 @@ func (o *liveModuleOps) ListInstalled(ctx context.Context) ([]reconcile.Installe
 
 	out := make([]reconcile.InstalledModule, 0, len(lf.Modules))
 	for _, e := range lf.Modules {
+		if e.Name == cirunner.ModuleName {
+			continue
+		}
 		im := reconcile.InstalledModule{
 			Name:      e.Name,
 			Source:    e.Source,

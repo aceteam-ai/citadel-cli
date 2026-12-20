@@ -15,9 +15,15 @@ const PINKey = "pin"
 // in a dead-letter entry, a log line or a rendered job.
 const BytesKey = "bytes_b64"
 
+// JITConfigKey is the field name of a single-use CI runner config
+// (citadel-cli#1536). The node receives it from the runner broker over its
+// own request, never in a job payload; it is listed here so that if a payload
+// ever carries one, it is dropped from every retained copy like a credential.
+const JITConfigKey = "encoded_jit_config"
+
 // secretKeys are the payload fields dropped from every retained copy (DLQ
 // entries, logs, Job JSON and fmt renderings), for every job type.
-var secretKeys = [...]string{PasscodeKey, PINKey, BytesKey}
+var secretKeys = [...]string{PasscodeKey, PINKey, BytesKey, JITConfigKey}
 
 // HasPasscode reports whether payload carries a passcode or pin field.
 func HasPasscode(payload map[string]any) bool {

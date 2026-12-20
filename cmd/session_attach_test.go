@@ -294,6 +294,7 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 		// Bare and neighboring live commands still reach startup.
 		housekeepingGuardSeen := false
 		seatGuardSeen := false
+		ciRunnerGuardSeen := false
 		for index, statement := range function.Body.List[2:] {
 			if guard, ok := statement.(*ast.IfStmt); ok && len(guard.Body.List) == 1 {
 				if _, returns := guard.Body.List[0].(*ast.ReturnStmt); returns {
@@ -302,6 +303,10 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 						housekeepingGuardSeen = true
 					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isHarnessSeatCLI", 2):
 						seatGuardSeen = true
+					// The CI runner tree (citadel-cli#1536) runs as the CI
+					// account or as root from its unit: no node startup.
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isCIRunnerCommand", 3):
+						ciRunnerGuardSeen = true
 					default:
 						t.Fatal("an unaudited top-level startup bypass was introduced")
 					}
@@ -310,6 +315,9 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 		}
 		if !seatGuardSeen {
 			t.Fatal("local metadata guard was not audited")
+		}
+		if !ciRunnerGuardSeen {
+			t.Fatal("ci-runner guard was not audited")
 		}
 		if !housekeepingGuardSeen {
 			t.Fatal("housekeeping guard was not audited")
