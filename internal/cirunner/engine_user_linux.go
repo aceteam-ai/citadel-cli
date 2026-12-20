@@ -17,7 +17,7 @@ func wrapPodmanUserCommand(ctx context.Context, cmd *exec.Cmd, uid, gid uint32, 
 	}
 	u := strconv.FormatUint(uint64(uid), 10)
 	g := strconv.FormatUint(uint64(gid), 10)
-	args := []string{"--scope", "--pipe", "--quiet", "--collect", "--slice=user-" + u + ".slice", "--uid=" + u, "--gid=" + g,
+	args := []string{"--scope", "--quiet", "--collect", "--slice=user-" + u + ".slice", "--uid=" + u, "--gid=" + g,
 		"--setenv=HOME=" + home, "--setenv=XDG_RUNTIME_DIR=/run/user/" + u,
 		"--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + u + "/bus", "--", cmd.Path}
 	args = append(args, cmd.Args[1:]...)

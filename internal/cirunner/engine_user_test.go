@@ -21,4 +21,7 @@ func TestPodmanEngineForUserDropsCredentials(t *testing.T) {
 			t.Errorf("job command missing %q: %s", want, args)
 		}
 	}
+	if strings.Contains(args, "--pipe") || strings.Contains(args, "--pty") {
+		t.Fatalf("scope cannot use systemd-run pipe or pty flags: %s", args)
+	}
 }

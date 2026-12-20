@@ -523,7 +523,13 @@ func (s *Supervisor) retireAll(drain time.Duration) {
 }
 
 func (s *Supervisor) stopSlot(id string, grace time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), grace+time.Minute)
+	s.mu.Lock()
+	sl := s.slots[id]
+	s.mu.Unlock()
+	if sl == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), grace+5*time.Second)
 	defer cancel()
 	secs := int(grace / time.Second)
 	if secs < 1 {
@@ -531,7 +537,25 @@ func (s *Supervisor) stopSlot(id string, grace time.Duration) {
 	}
 	if err := s.cfg.Engine.Run(ctx, "stop", "--ignore", "--time", fmt.Sprint(secs), ContainerName(id)); err != nil {
 		s.cfg.Log("ci-runner: stop slot %s: %v", id, err)
-		_ = s.cfg.Engine.Run(ctx, "rm", "--force", "--ignore", ContainerName(id))
+		if s.cfg.Reset == nil {
+			_ = s.cfg.Engine.Run(ctx, "rm", "--force", "--ignore", ContainerName(id))
+		}
+	}
+	if s.cfg.Reset == nil {
+		return
+	}
+	// A job may redirect its writable Podman configuration so stop and rm
+	// cannot reach the attached slot. Do not rely on either to enforce the
+	// deadline: the root-owned reset kills the entire job account.
+	select {
+	case <-sl.done:
+		return
+	case <-time.After(2 * time.Second):
+	}
+	resetCtx, resetCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer resetCancel()
+	if err := s.reset(resetCtx); err != nil {
+		s.cfg.Log("ci-runner: forced account reset for slot %s failed: %v", id, err)
 	}
 }
 

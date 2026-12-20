@@ -574,17 +574,22 @@ func ciStatusHasUID(status []byte, ranges []cirunner.IDRange) bool {
 }
 
 func ciUserCommand(ctx context.Context, ci *user.User, args ...string) ([]byte, error) {
-	prefix := []string{"--scope", "--pipe", "--quiet", "--collect", "--slice=user-" + ci.Uid + ".slice",
-		"--uid=" + ci.Uid, "--gid=" + ci.Gid, "--setenv=HOME=" + ci.HomeDir,
-		"--setenv=XDG_RUNTIME_DIR=/run/user/" + ci.Uid,
-		"--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + ci.Uid + "/bus", "--"}
-	cmd := exec.CommandContext(ctx, "systemd-run", append(prefix, args...)...)
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	cmd := newCIUserCommand(ctx, ci, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return out, fmt.Errorf("CI account command %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
 	}
 	return out, nil
+}
+
+func newCIUserCommand(ctx context.Context, ci *user.User, args ...string) *exec.Cmd {
+	prefix := []string{"--scope", "--quiet", "--collect", "--slice=user-" + ci.Uid + ".slice",
+		"--uid=" + ci.Uid, "--gid=" + ci.Gid, "--setenv=HOME=" + ci.HomeDir,
+		"--setenv=XDG_RUNTIME_DIR=/run/user/" + ci.Uid,
+		"--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + ci.Uid + "/bus", "--"}
+	cmd := exec.CommandContext(ctx, "systemd-run", append(prefix, args...)...)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	return cmd
 }
 
 // ciTrustedBinary returns this binary's path for the root unit, refusing a

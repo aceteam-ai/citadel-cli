@@ -18,6 +18,7 @@ type fakeEngine struct {
 	runs     [][]string
 	procs    map[string]*fakeProc
 	startErr error
+	runErr   error
 }
 
 func newFakeEngine() *fakeEngine { return &fakeEngine{procs: map[string]*fakeProc{}} }
@@ -96,6 +97,11 @@ func (e *fakeEngine) Start(ctx context.Context, args []string) (SlotProc, error)
 func (e *fakeEngine) Run(ctx context.Context, args ...string) error {
 	e.mu.Lock()
 	e.runs = append(e.runs, append([]string(nil), args...))
+	if e.runErr != nil {
+		err := e.runErr
+		e.mu.Unlock()
+		return err
+	}
 	var p *fakeProc
 	if len(args) > 0 && args[0] == "stop" {
 		p = e.procs[args[len(args)-1]]

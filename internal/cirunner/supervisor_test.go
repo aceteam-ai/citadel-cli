@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const sentinelJIT = "SENTINEL-JIT-7f3a-never-on-disk"
@@ -272,5 +273,34 @@ func TestSupervisorDisableResetsAndKeepsDirtySlotVisible(t *testing.T) {
 	}
 	if r := s.Handle(context.Background(), Request{Op: OpArm, Arm: armReq("slot01")}); r.OK {
 		t.Fatal("new JIT was accepted after dirty reset")
+	}
+}
+
+func TestSupervisorDeadlineResetsWhenJobBlocksPodmanStop(t *testing.T) {
+	eng := newFakeEngine()
+	var resets atomic.Int32
+	s, err := NewSupervisor(SupervisorConfig{
+		Engine: eng, SlotsRoot: t.TempDir(), EngineSocket: "/run/user/990/podman/podman.sock",
+		MaxSlots: 1, Preflight: func() error { return nil },
+		Reset: func(context.Context) error {
+			resets.Add(1)
+			eng.proc("slot01").exitNow() // The root account kill ends the attached process.
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Shutdown(0) })
+	if r := s.Handle(context.Background(), Request{Op: OpArm, Arm: armReq("slot01")}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	eng.mu.Lock()
+	eng.runErr = errors.New("job redirected Podman to an unreachable engine")
+	eng.mu.Unlock()
+	s.stopSlot("slot01", time.Millisecond)
+	waitFor(t, "forced root reset", func() bool { return resets.Load() > 0 && len(s.Status(0).Slots) == 0 })
+	if eng.ranWith("rm", "--force", "--ignore", ContainerName("slot01")) {
+		t.Fatal("deadline must not trust job-controlled Podman rm")
 	}
 }
