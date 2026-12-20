@@ -32,13 +32,14 @@ import (
 // can be answered by hairpin NAT with a port-forwarded service on the home
 // network. The guard cannot tell that address from any other public one.
 type EgressGuard struct {
-	resolve   Resolver
-	dial      func(ctx context.Context, network, addr string) (net.Conn, error)
-	onRefused func(scheme, host string)
-	own       *ownNet
-	ln        net.Listener
-	srv       *http.Server
-	fwd       *http.Transport
+	resolve           Resolver
+	dial              func(ctx context.Context, network, addr string) (net.Conn, error)
+	onRefused         func(scheme, host string)
+	allowAllAddresses bool
+	own               *ownNet
+	ln                net.Listener
+	srv               *http.Server
+	fwd               *http.Transport
 
 	refused atomic.Int64
 	mu      sync.Mutex
@@ -72,6 +73,10 @@ type EgressGuardOptions struct {
 	// HoldTraffic admits only the route-check canary until AllowTraffic. This
 	// lets an effect watcher arm before a page can send a real request.
 	HoldTraffic bool
+	// AllowAllAddresses makes this a routing and crash kill-switch proxy only.
+	// The default public-only policy remains in force when this is false.
+	// Use only with an armed browser effect guard on a node without public-only policy.
+	AllowAllAddresses bool
 }
 
 // StartEgressGuard listens on 127.0.0.1. resolve and dial default to the
@@ -100,7 +105,7 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 		return nil, fmt.Errorf("start co-browse egress guard: %w", err)
 	}
 	g := &EgressGuard{
-		resolve: resolve, dial: dial, onRefused: o.OnRefused, own: newOwnNet(o.Interfaces),
+		resolve: resolve, dial: dial, onRefused: o.OnRefused, own: newOwnNet(o.Interfaces), allowAllAddresses: o.AllowAllAddresses,
 		ln: ln, conns: map[net.Conn]struct{}{},
 		canaryHost: hex.EncodeToString(tok[:]) + canarySuffix,
 		failed:     make(chan struct{}),
@@ -177,11 +182,11 @@ func (g *EgressGuard) Close() {
 // refused outright).
 func (g *EgressGuard) checkedAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
 	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+	if host == "" || (!g.allowAllAddresses && (host == "localhost" || strings.HasSuffix(host, ".localhost"))) {
 		return nil, ErrEgressRefused
 	}
 	if a, ok := ParseBrowserHost(host); ok {
-		if BlockedAddr(a) || g.own.contains(a) {
+		if !g.allowAllAddresses && (BlockedAddr(a) || g.own.contains(a)) {
 			return nil, ErrEgressRefused
 		}
 		return []netip.Addr{a}, nil
@@ -194,7 +199,7 @@ func (g *EgressGuard) checkedAddrs(ctx context.Context, host string) ([]netip.Ad
 		return nil, fmt.Errorf("resolve %s: %v", host, err)
 	}
 	for _, a := range addrs {
-		if BlockedAddr(a) || g.own.contains(a) {
+		if !g.allowAllAddresses && (BlockedAddr(a) || g.own.contains(a)) {
 			return nil, ErrEgressRefused
 		}
 	}
@@ -216,6 +221,15 @@ func (g *EgressGuard) guardedDial(ctx context.Context, network, hostport string)
 			g.refused.Add(1)
 		}
 		return nil, err
+	}
+	// A permissive effect proxy must not tunnel back into itself. Besides
+	// recursion, that could turn a browser request into an unbounded proxy loop.
+	if g.allowAllAddresses && port == strconv.Itoa(g.ln.Addr().(*net.TCPAddr).Port) {
+		for _, a := range addrs {
+			if a.IsLoopback() || a.IsUnspecified() {
+				return nil, ErrEgressRefused
+			}
+		}
 	}
 	var lastErr error
 	for _, a := range addrs {
