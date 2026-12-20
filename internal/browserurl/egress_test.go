@@ -86,6 +86,24 @@ func TestEgressGuardHoldsTrafficUntilArmed(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent || hits.Load() != 1 {
 		t.Fatalf("armed proxy: status=%d hits=%d", resp.StatusCode, hits.Load())
 	}
+	g.HoldTraffic()
+	resp, err = c.Get("http://public.test/after-hold")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || hits.Load() != 1 {
+		t.Fatalf("mid-session hold: status=%d hits=%d", resp.StatusCode, hits.Load())
+	}
+	g.AllowTraffic()
+	resp, err = c.Get("http://public.test/after-rearm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || hits.Load() != 2 {
+		t.Fatalf("rearmed proxy: status=%d hits=%d", resp.StatusCode, hits.Load())
+	}
 }
 
 // TestEgressGuardReportsRefusalsAsSchemeAndHost pins the audit contract: a

@@ -217,7 +217,43 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		}
 		return json.Marshal(map[string]any{"features": features})
 	case CobrowseSessionActionStart:
+		if job.Payload["effect_guard"] == "standby_v1" && (!h.recoveryBound() || job.SourceQueue != fmt.Sprintf("jobs:v1:shell:org_%s:node:%s", h.recoveryOrgID, h.recoveryNodeID)) {
+			return nil, fmt.Errorf("effect guard standby requires the bound node stream")
+		}
 		return startSession(mgr, job)
+	case "arm_effect_guard":
+		if !h.recoveryBound() || job.SourceQueue != fmt.Sprintf("jobs:v1:shell:org_%s:node:%s", h.recoveryOrgID, h.recoveryNodeID) {
+			return nil, fmt.Errorf("effect guard arm requires the bound node stream")
+		}
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("effect guard arm requires session_id")
+		}
+		sites, err := parseEffectSites(job.Payload["granted_sites"])
+		if err != nil {
+			return nil, err
+		}
+		st, err := mgr.ArmEffectGuard(id, sites)
+		if err != nil {
+			return nil, err
+		}
+		return sessionStatusResult(st)
+	case "effect_decision":
+		if !h.recoveryBound() || job.SourceQueue != fmt.Sprintf("jobs:v1:shell:org_%s:node:%s", h.recoveryOrgID, h.recoveryNodeID) {
+			return nil, fmt.Errorf("effect decision requires the bound node stream")
+		}
+		id, effectID := job.Payload["session_id"], job.Payload["effect_id"]
+		if id == "" || effectID == "" {
+			return nil, fmt.Errorf("effect decision requires session_id and effect_id")
+		}
+		decision := job.Payload["decision"]
+		if decision != "allow" && decision != "deny" {
+			return nil, fmt.Errorf("effect decision must be allow or deny")
+		}
+		if err := mgr.ServerDecideEffect(id, effectID, decision == "allow"); err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]string{"session_id": id, "effect_id": effectID, "decision": decision})
 
 	case CobrowseSessionActionStatus:
 		// With a session_id, report that one session. Without, list every session --
@@ -705,6 +741,7 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 		return nil, err
 	}
 	var effectSites map[string]struct{}
+	effectStandby := false
 	switch job.Payload["effect_guard"] {
 	case "":
 		if job.Payload["granted_sites"] != "" {
@@ -715,10 +752,22 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 		if err != nil {
 			return nil, err
 		}
+	case "standby_v1":
+		if job.Payload["granted_sites"] != "" {
+			return nil, fmt.Errorf("standby cannot carry granted_sites")
+		}
+		effectStandby = true
 	default:
 		return nil, fmt.Errorf("unsupported effect_guard mode")
 	}
 	start := func(profile platform.SessionProfile) (platform.CobrowseSessionStatus, error) {
+		if effectStandby {
+			w, h := 0, 0
+			if hasViewport {
+				w, h = width, height
+			}
+			return mgr.StartSessionWithEffectStandby(job.Payload["url"], profile, job.Payload["download"] == "deny", w, h)
+		}
 		if job.Payload["download"] == "deny" {
 			w, h := 0, 0
 			if hasViewport {

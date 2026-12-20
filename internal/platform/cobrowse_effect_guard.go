@@ -31,6 +31,7 @@ type effectWatcher struct {
 	session *cobrowseSession
 	onFatal func()
 	writeMu sync.Mutex
+	acks    sync.Map
 	nextID  atomic.Int64
 	closed  atomic.Bool
 	armed   atomic.Bool
@@ -52,6 +53,7 @@ type effectCommand struct {
 	method     string
 	session    string
 	targetType string
+	targetID   string
 }
 
 func startEffectWatcher(s *cobrowseSession, proc *cobrowseProc, proxy *browserurl.EgressGuard, onFatal func()) (*effectWatcher, error) {
@@ -79,16 +81,28 @@ func startEffectWatcher(s *cobrowseSession, proc *cobrowseProc, proxy *browserur
 		return nil, err
 	}
 	w := &effectWatcher{ws: ws, proxy: proxy, table: table, session: s, onFatal: onFatal, done: make(chan struct{}), ready: make(chan struct{}), failure: make(chan error, 1)}
-	go w.readLoop()
-	go w.expireLoop()
 	if _, err := w.send("Target.setAutoAttach", "", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}); err != nil {
 		w.Close()
 		return nil, err
 	}
+	snapshotID, err := w.send("Target.getTargets", "", map[string]any{})
+	if err != nil {
+		w.Close()
+		return nil, err
+	}
+	go w.readLoop(snapshotID)
+	go w.expireLoop()
 	select {
 	case <-w.ready:
 		if w.closed.Load() {
 			return nil, errEffectWatcherUnavailable
+		}
+		s.mu.Lock()
+		gap := s.effectGap
+		s.mu.Unlock()
+		if gap {
+			w.Close()
+			return nil, ErrEffectGuardGap
 		}
 		proxy.AllowTraffic()
 		return w, nil
@@ -122,6 +136,39 @@ func (w *effectWatcher) send(method, session string, params map[string]any) (int
 		return 0, err
 	}
 	return id, nil
+}
+
+// sendAndAwait reports success only after Chrome acknowledges the exact
+// continue or deny command. The server must not complete approval on a queued
+// job or a socket write alone.
+func (w *effectWatcher) sendAndAwait(method, session string, params map[string]any) error {
+	if w.closed.Load() {
+		return errEffectWatcherUnavailable
+	}
+	id := w.nextID.Add(1)
+	ack := make(chan error, 1)
+	w.acks.Store(id, ack)
+	defer w.acks.Delete(id)
+	msg := map[string]any{"id": id, "method": method, "sessionId": session, "params": params}
+	w.writeMu.Lock()
+	err := w.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err == nil {
+		err = w.ws.WriteJSON(msg)
+	}
+	w.writeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-ack:
+		return err
+	case <-w.done:
+		return errEffectWatcherUnavailable
+	case <-timer.C:
+		return errEffectWatcherUnavailable
+	}
 }
 
 func (w *effectWatcher) Close() {
@@ -172,10 +219,34 @@ func (w *effectWatcher) expireLoop() {
 	}
 }
 
-func (w *effectWatcher) readLoop() {
-	pending := make(map[int64]effectCommand)
+func (w *effectWatcher) readLoop(snapshotID int64) {
+	pending := map[int64]effectCommand{snapshotID: {method: "Target.getTargets"}}
 	rootFrame := make(map[string]string)
 	targetType := make(map[string]string)
+	sessionTarget := make(map[string]string)
+	readyTargets := make(map[string]bool)
+	requiredTargets := make(map[string]bool)
+	snapshotReady := false
+	maybeReady := func() {
+		if !snapshotReady || len(requiredTargets) == 0 || w.armed.Load() {
+			return
+		}
+		for id := range requiredTargets {
+			if !readyTargets[id] {
+				return
+			}
+		}
+		w.session.mu.Lock()
+		gap := w.session.effectGap
+		w.session.mu.Unlock()
+		if gap {
+			w.fail(ErrEffectGuardGap)
+			return
+		}
+		if w.armed.CompareAndSwap(false, true) {
+			close(w.ready)
+		}
+	}
 	for {
 		_, raw, err := w.ws.ReadMessage()
 		if err != nil {
@@ -188,6 +259,15 @@ func (w *effectWatcher) readLoop() {
 			return
 		}
 		if msg.ID != 0 {
+			if response, ok := w.acks.LoadAndDelete(msg.ID); ok {
+				ack := response.(chan error)
+				if len(msg.Error) != 0 {
+					ack <- errEffectWatcherUnavailable
+				} else {
+					ack <- nil
+				}
+				continue
+			}
 			if command, ok := pending[msg.ID]; ok {
 				delete(pending, msg.ID)
 				if len(msg.Error) != 0 {
@@ -195,6 +275,28 @@ func (w *effectWatcher) readLoop() {
 					return
 				}
 				switch command.method {
+				case "Target.getTargets":
+					var snapshot struct {
+						TargetInfos []struct {
+							TargetID string `json:"targetId"`
+							Type     string `json:"type"`
+							URL      string `json:"url"`
+						} `json:"targetInfos"`
+					}
+					if json.Unmarshal(msg.Result, &snapshot) != nil {
+						w.fail(errEffectWatcherUnavailable)
+						return
+					}
+					for _, target := range snapshot.TargetInfos {
+						if target.Type == "page" || target.Type == "iframe" {
+							requiredTargets[target.TargetID] = true
+						} else if !browserInternalPausedTarget(target.Type, target.URL) && target.Type != "browser" {
+							w.fail(ErrEffectGuardGap)
+							return
+						}
+					}
+					snapshotReady = true
+					maybeReady()
 				case "Fetch.enable":
 					// Fetch never pauses WebSocket or WebTransport traffic,
 					// and the proxy cannot tell them from HTTPS once traffic is
@@ -205,7 +307,7 @@ func (w *effectWatcher) readLoop() {
 						w.fail(err)
 						return
 					}
-					pending[id] = effectCommand{method: "Network.enable", session: command.session, targetType: command.targetType}
+					pending[id] = effectCommand{method: "Network.enable", session: command.session, targetType: command.targetType, targetID: command.targetID}
 				case "Network.enable":
 					// Best effort first line: ask the browser not to open these
 					// channels at all. It is not tracked, because the event
@@ -219,7 +321,7 @@ func (w *effectWatcher) readLoop() {
 						w.fail(err)
 						return
 					}
-					pending[id] = effectCommand{method: "Page.getFrameTree", session: command.session, targetType: command.targetType}
+					pending[id] = effectCommand{method: "Page.getFrameTree", session: command.session, targetType: command.targetType, targetID: command.targetID}
 				case "Page.getFrameTree":
 					var tree struct {
 						FrameTree struct {
@@ -238,11 +340,10 @@ func (w *effectWatcher) readLoop() {
 						w.fail(err)
 						return
 					}
-					pending[id] = effectCommand{method: "Runtime.runIfWaitingForDebugger", session: command.session, targetType: command.targetType}
+					pending[id] = effectCommand{method: "Runtime.runIfWaitingForDebugger", session: command.session, targetType: command.targetType, targetID: command.targetID}
 				case "Runtime.runIfWaitingForDebugger":
-					if command.targetType == "page" && w.armed.CompareAndSwap(false, true) {
-						close(w.ready)
-					}
+					readyTargets[command.targetID] = true
+					maybeReady()
 				}
 			}
 			continue
@@ -263,8 +364,9 @@ func (w *effectWatcher) readLoop() {
 			var p struct {
 				SessionID  string `json:"sessionId"`
 				TargetInfo struct {
-					Type string `json:"type"`
-					URL  string `json:"url"`
+					TargetID string `json:"targetId"`
+					Type     string `json:"type"`
+					URL      string `json:"url"`
 				} `json:"targetInfo"`
 			}
 			if json.Unmarshal(msg.Params, &p) != nil || p.SessionID == "" {
@@ -272,6 +374,7 @@ func (w *effectWatcher) readLoop() {
 				return
 			}
 			targetType[p.SessionID] = p.TargetInfo.Type
+			sessionTarget[p.SessionID] = p.TargetInfo.TargetID
 			if p.TargetInfo.Type != "page" && p.TargetInfo.Type != "iframe" {
 				if browserInternalPausedTarget(p.TargetInfo.Type, p.TargetInfo.URL) {
 					// Browser-owned UI and extension targets remain paused. A web
@@ -300,6 +403,7 @@ func (w *effectWatcher) readLoop() {
 				w.session.effectGapReason = "target attached after guard armed"
 				w.session.mu.Unlock()
 			}
+			requiredTargets[p.TargetInfo.TargetID] = true
 			id, err := w.send("Target.setAutoAttach", p.SessionID, map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
 			if err != nil {
 				w.fail(err)
@@ -311,7 +415,7 @@ func (w *effectWatcher) readLoop() {
 				w.fail(err)
 				return
 			}
-			pending[id] = effectCommand{method: "Fetch.enable", session: p.SessionID, targetType: p.TargetInfo.Type}
+			pending[id] = effectCommand{method: "Fetch.enable", session: p.SessionID, targetType: p.TargetInfo.Type, targetID: p.TargetInfo.TargetID}
 		case "Target.detachedFromTarget":
 			var p struct {
 				SessionID string `json:"sessionId"`
@@ -322,6 +426,9 @@ func (w *effectWatcher) readLoop() {
 			}
 			delete(rootFrame, p.SessionID)
 			delete(targetType, p.SessionID)
+			delete(requiredTargets, sessionTarget[p.SessionID])
+			delete(sessionTarget, p.SessionID)
+			maybeReady()
 		case "Fetch.requestPaused":
 			var p struct {
 				RequestID    string `json:"requestId"`
@@ -440,13 +547,20 @@ func browserInternalPausedTarget(targetType, rawURL string) bool {
 // viewer.
 var ErrEffectNoViewer = errors.New("held effect decision requires an attached viewer")
 
-// HumanDecideEffect resolves one browser-paused request. It is the only way a
-// held effect is released, and its only caller is the viewer stream adapter
-// (cobrowsestream), which is the human channel: no job type, MCP tool or
-// session action reaches it (TestOnlyTheViewerStreamDecidesEffects). The
-// session must have an attached viewer at the moment of the decision, and the
-// effect must still belong to the current browser generation.
+// HumanDecideEffect resolves a browser-paused request from the viewer stream.
+// It requires an attached viewer and the current browser generation.
 func (m *CobrowseSessionManager) HumanDecideEffect(sessionID, effectID string, allow bool) error {
+	return m.decideEffect(sessionID, effectID, allow, true)
+}
+
+// ServerDecideEffect is reached only through a bound node-stream job. The
+// server must have authenticated the human approval before dispatching it.
+// It permits a phone decision without requiring a viewer connection.
+func (m *CobrowseSessionManager) ServerDecideEffect(sessionID, effectID string, allow bool) error {
+	return m.decideEffect(sessionID, effectID, allow, false)
+}
+
+func (m *CobrowseSessionManager) decideEffect(sessionID, effectID string, allow, requireViewer bool) error {
 	m.mu.Lock()
 	s := m.sessions[sessionID]
 	m.mu.Unlock()
@@ -467,7 +581,11 @@ func (m *CobrowseSessionManager) HumanDecideEffect(sessionID, effectID string, a
 		s.mu.Unlock()
 		return effectguard.ErrHeldUnavailable
 	}
-	if state != SessionAttached {
+	if state != SessionRunning && state != SessionAttached {
+		s.mu.Unlock()
+		return effectguard.ErrHeldUnavailable
+	}
+	if requireViewer && state != SessionAttached {
 		s.mu.Unlock()
 		return ErrEffectNoViewer
 	}
@@ -485,8 +603,14 @@ func (m *CobrowseSessionManager) HumanDecideEffect(sessionID, effectID string, a
 	// The CDP write runs with no manager or session lock held, so a slow
 	// browser stalls only this decision. The effect was already removed from
 	// the table, so it cannot be decided twice.
-	if _, err := w.send(method, p.SessionID, params); err != nil {
-		w.fail(err)
+	var sendErr error
+	if requireViewer {
+		_, sendErr = w.send(method, p.SessionID, params)
+	} else {
+		sendErr = w.sendAndAwait(method, p.SessionID, params)
+	}
+	if sendErr != nil {
+		w.fail(sendErr)
 		return errEffectWatcherUnavailable
 	}
 	return nil

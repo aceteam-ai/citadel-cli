@@ -1,0 +1,109 @@
+//go:build linux
+
+package platform
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
+)
+
+func TestCobrowseRealBrowserMidSessionEffectArmPreservesPage(t *testing.T) {
+	var posts atomic.Int64
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<input id="name"><button id="save" onclick="fetch('/save',{method:'POST',body:'value'})">Save</button>`)
+	}))
+	defer page.Close()
+	previous := startSessionEgressGuard
+	startSessionEgressGuard = func(onRefused func(string, string)) (*browserurl.EgressGuard, error) {
+		return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{
+			OnRefused: onRefused,
+			Resolve: func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
+			},
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, page.Listener.Addr().String())
+			},
+		})
+	}
+	t.Cleanup(func() { startSessionEgressGuard = previous })
+	m := newRealEnv(t).manager()
+	st, err := m.StartSessionWithEffectStandby("http://allowed.test/", nil, false, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Stop(st.ID) }()
+	if st.EffectGuard != "standby_v1" {
+		t.Fatalf("standby status = %q", st.EffectGuard)
+	}
+	if !waitEffectProbe(10*time.Second, func() bool {
+		got, err := m.ExtractBounded(st.ID, "#save", nil, 100)
+		return err == nil && got.Text == "Save"
+	}) {
+		t.Fatal("standby page did not load")
+	}
+	s, err := m.sessionForAction(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := s.pinAction()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtimeEvaluate(pin, `localStorage.setItem('login','alive')`); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	before := s.proc.browserPID
+	s.mu.Unlock()
+	armed, err := m.ArmEffectGuard(st.ID, map[string]struct{}{"http://allowed.test": {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	after := s.proc.browserPID
+	s.mu.Unlock()
+	if before != after || armed.EffectGuard != "held_effects_v1" {
+		t.Fatalf("arm restarted browser or did not enable guard: pid %d to %d, status %q", before, after, armed.EffectGuard)
+	}
+	pin, err = s.pinAction()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value, err := runtimeEvaluate(pin, `localStorage.getItem('login')`); err != nil || value != "alive" {
+		t.Fatalf("arm lost page state: %v, %v", value, err)
+	}
+	if _, err := m.Click(st.ID, "#save", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !waitEffectProbe(10*time.Second, func() bool {
+		got, ok := m.SessionStatus(st.ID)
+		return ok && len(got.HeldEffects) == 1
+	}) || posts.Load() != 0 {
+		t.Fatalf("post was not held after mid-session arm: %d", posts.Load())
+	}
+	held, _ := m.SessionStatus(st.ID)
+	if err := m.ServerDecideEffect(st.ID, held.HeldEffects[0].EffectID, false); err != nil {
+		t.Fatal(err)
+	}
+	if !waitEffectProbe(5*time.Second, func() bool {
+		got, ok := m.SessionStatus(st.ID)
+		return ok && len(got.HeldEffects) == 0
+	}) || posts.Load() != 0 {
+		t.Fatalf("denied post left the node: %d", posts.Load())
+	}
+}
