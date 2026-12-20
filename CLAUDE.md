@@ -3049,6 +3049,46 @@ Supporting the bridge becoming a first-class module (catalog entry
   the bespoke git-clone+`compose up` is skipped (env still persisted); the bespoke
   deploy is the fallback for lockfile-less/old nodes only.
 
+### CI runner role: native module, supervisor, handoff socket (citadel-cli#1536, S1 of #1532)
+
+Three processes, three accounts. The desired-module row keyed `ci-runner` is a
+NATIVE module: `liveModuleOps.Install/Uninstall/Start/Stop/ListInstalled` route
+it to `cmd/ci_runner_module.go` before any catalog resolve or manifest lookup,
+and its "install" is only a lockfile entry stamped `ManagedByDesiredState`
+(so an explicit `absent` really removes it) plus a stopped marker beside the
+lockfile. `cirunner.ParsePolicy` owns the flat config keys and refuses unknown
+ones. `cirunner.Controller` (started by `startCIRunnerController` in the
+worker only) reads that record every pass, asks the broker for one JIT config
+per warm slot (`redisapi.MintCIRunnerJIT`, which bypasses `doRequest` because
+that debug-logs bodies), and hands it to the supervisor over the handoff
+socket. `cirunner.Supervisor` runs as root under a root-owned unit, separate
+from the dedicated unprivileged CI job account. It drops to that account for
+every Podman operation and starts one attached,
+`--rm` runner container per slot through the `ContainerRuntime` seam
+(`cirunner.BuildRunArgs`); the JIT config reaches the container on stdin only
+(`handoffScript`), never argv, env flags, the engine's stored config or disk.
+`cirunner.Secret` redacts every rendering.
+
+Fail closed: the supervisor builds its runtime with `cirunner.PodmanRuntime`
+(never auto-detection, which can fall back to docker) and its `Preflight`
+(the firewall marker, `CheckRuntime`'s cgroup delegation check, the engine
+socket) gates every arm. `cirunner.RenderRuleset` confines EVERYTHING the CI
+account and its subordinate uids send, not the slot's own network, because a
+job can start sibling or host-network containers through the engine socket;
+`TestFirewallEnforcesInNetns` applies it in a throwaway namespace (root, opt-in
+env). The root-owned firewall oneshot is required before the CI account's
+user manager can start, including at boot. The handoff socket is root-owned,
+0660 with a dedicated group and checks the client uid (`SO_PEERCRED`); `Call`
+checks the server uid before sending JIT. Each job and supervisor start reset
+the complete job account, its home, runtime, Podman resources and slot work
+area before the next JIT can be minted. A failed reset keeps the supervisor
+unready and a visible unreconciled slot. Pilot capacity is one job. The
+heartbeat `ci` block is
+`ciStatusFrom`; `TestCIShapeParity` pins the per-job facts the savings ledger
+consumes. Container jobs (`container:`) and `ports:` plus localhost access to
+service containers are not supported by this layout; `docker exec` against a
+service container is.
+
 ### GPU Detection
 Status command detects NVIDIA GPUs using:
 1. `nvidia-smi` command output parsing

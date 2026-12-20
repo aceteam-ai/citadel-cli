@@ -40,6 +40,7 @@ var (
 	initVerbose            bool
 	initNetworkOnly        bool // Deprecated: kept for backwards compatibility
 	initProvision          bool
+	initCIRunner           bool // citadel-cli#1536: also provision the CI runner role
 	initRelogin            bool
 	initNewDevice          bool // Force fresh registration, ignoring existing machine mapping
 	initExpectedOrg        string
@@ -606,6 +607,20 @@ and system user configuration (requires sudo).`,
 					}{"NVIDIA CDI", "", configureNvidiaCDILinux},
 				)
 			}
+		}
+
+		// The CI runner role's one-time root step (citadel-cli#1536, D4) is
+		// opt-in: CI slots run only on dedicated CI nodes.
+		if initCIRunner && platform.IsLinux() {
+			provisionSteps = append(provisionSteps,
+				struct {
+					name     string
+					checkCmd string
+					run      func() error
+				}{"CI runner account", "", func() error {
+					return provisionCIRunner(ciProvisionOptions{WorkerUser: podmanServiceUser, MaxSlots: ciDefaultMaxSlots})
+				}},
+			)
 		}
 
 		// Note: Network connectivity is now handled via embedded tsnet library
@@ -2194,6 +2209,7 @@ func init() {
 	initCmd.Flags().BoolVar(&initTest, "test", true, "Run a diagnostic test after provisioning")
 	initCmd.Flags().BoolVar(&initVerbose, "verbose", false, "Show detailed output during provisioning")
 	initCmd.Flags().BoolVar(&initProvision, "provision", false, "Full provisioning with rootless Podman on Linux, NVIDIA toolkit, and services (requires sudo)")
+	initCmd.Flags().BoolVar(&initCIRunner, "ci-runner", false, "With --provision on Linux: also create the dedicated CI runner account and supervisor (dedicated CI nodes only)")
 	initCmd.Flags().BoolVar(&initRelogin, "relogin", false, "Force re-authentication while preserving IP address")
 	initCmd.Flags().BoolVar(&initNewDevice, "new-device", false, "Force fresh registration, ignoring existing machine mapping")
 	initCmd.Flags().StringVar(&initExpectedOrg, "org", "", "Require device authorization to return this organization ID")

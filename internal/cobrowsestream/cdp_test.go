@@ -39,6 +39,7 @@ type fakeChrome struct {
 	acks                int
 	mouse               []map[string]any
 	keys                []map[string]any
+	dialogCommands      []map[string]any
 	pastes              []string
 	conns               []*websocket.Conn
 	started             bool
@@ -249,6 +250,12 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 			if n < total && !emit {
 				f.sendFrame(conn, n+1)
 			}
+		case "Page.handleJavaScriptDialog":
+			f.mu.Lock()
+			f.dialogCommands = append(f.dialogCommands, msg.Params)
+			f.mu.Unlock()
+			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{}})
+			f.wJSON(conn, map[string]any{"method": "Page.javascriptDialogClosed", "params": map[string]any{}})
 		case "Input.dispatchMouseEvent":
 			f.mu.Lock()
 			f.mouse = append(f.mouse, msg.Params)
