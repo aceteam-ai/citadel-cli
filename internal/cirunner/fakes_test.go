@@ -13,12 +13,13 @@ import (
 
 // fakeEngine records engine calls and hands out controllable slot processes.
 type fakeEngine struct {
-	mu       sync.Mutex
-	starts   [][]string
-	runs     [][]string
-	procs    map[string]*fakeProc
-	startErr error
-	runErr   error
+	mu        sync.Mutex
+	starts    [][]string
+	runs      [][]string
+	procs     map[string]*fakeProc
+	startErr  error
+	runErr    error
+	stopBlock <-chan struct{}
 }
 
 func newFakeEngine() *fakeEngine { return &fakeEngine{procs: map[string]*fakeProc{}} }
@@ -97,6 +98,12 @@ func (e *fakeEngine) Start(ctx context.Context, args []string) (SlotProc, error)
 func (e *fakeEngine) Run(ctx context.Context, args ...string) error {
 	e.mu.Lock()
 	e.runs = append(e.runs, append([]string(nil), args...))
+	if len(args) > 0 && args[0] == "stop" && e.stopBlock != nil {
+		block := e.stopBlock
+		e.mu.Unlock()
+		<-block // Simulates a job helper holding the command pipe open past cancellation.
+		return nil
+	}
 	if e.runErr != nil {
 		err := e.runErr
 		e.mu.Unlock()

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 const sentinelJIT = "SENTINEL-JIT-7f3a-never-on-disk"
@@ -278,6 +277,7 @@ func TestSupervisorDisableResetsAndKeepsDirtySlotVisible(t *testing.T) {
 
 func TestSupervisorDeadlineResetsWhenJobBlocksPodmanStop(t *testing.T) {
 	eng := newFakeEngine()
+	eng.stopBlock = make(chan struct{})
 	var resets atomic.Int32
 	s, err := NewSupervisor(SupervisorConfig{
 		Engine: eng, SlotsRoot: t.TempDir(), EngineSocket: "/run/user/990/podman/podman.sock",
@@ -295,12 +295,46 @@ func TestSupervisorDeadlineResetsWhenJobBlocksPodmanStop(t *testing.T) {
 	if r := s.Handle(context.Background(), Request{Op: OpArm, Arm: armReq("slot01")}); !r.OK {
 		t.Fatal(r.Error)
 	}
-	eng.mu.Lock()
-	eng.runErr = errors.New("job redirected Podman to an unreachable engine")
-	eng.mu.Unlock()
-	s.stopSlot("slot01", time.Millisecond)
+	eng.proc("slot01").say("2026-12-19 10:00:05Z: Running job: Integration Tests")
+	waitFor(t, "busy slot", func() bool { st := s.Status(0); return len(st.Slots) == 1 && st.Slots[0].State == SlotBusy })
+	if r := s.Handle(context.Background(), Request{Op: OpRetire, SlotID: "slot01", DrainDeadlineSeconds: 1}); !r.OK {
+		t.Fatal(r.Error)
+	}
 	waitFor(t, "forced root reset", func() bool { return resets.Load() > 0 && len(s.Status(0).Slots) == 0 })
+	if eng.ranWith("stop") {
+		t.Fatal("deadline waited for job-controlled Podman stop")
+	}
 	if eng.ranWith("rm", "--force", "--ignore", ContainerName("slot01")) {
 		t.Fatal("deadline must not trust job-controlled Podman rm")
 	}
+}
+
+func TestSupervisorDeadlineRetriesFailedReset(t *testing.T) {
+	eng := newFakeEngine()
+	var resets atomic.Int32
+	s, err := NewSupervisor(SupervisorConfig{
+		Engine: eng, SlotsRoot: t.TempDir(), EngineSocket: "/run/user/990/podman/podman.sock",
+		MaxSlots: 1, Preflight: func() error { return nil },
+		Reset: func(context.Context) error {
+			if resets.Add(1) == 1 {
+				return errors.New("transient reset failure")
+			}
+			eng.proc("slot01").exitNow()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Shutdown(0) })
+	if r := s.Handle(context.Background(), Request{Op: OpArm, Arm: armReq("slot01")}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	eng.proc("slot01").say("2026-12-19 10:00:05Z: Running job: Integration Tests")
+	waitFor(t, "busy slot", func() bool { st := s.Status(0); return len(st.Slots) == 1 && st.Slots[0].State == SlotBusy })
+	if r := s.Handle(context.Background(), Request{Op: OpRetire, SlotID: "slot01", DrainDeadlineSeconds: 1}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	waitFor(t, "failed reset stays visible", func() bool { st := s.Status(0); return resets.Load() == 1 && !st.Ready && len(st.Slots) > 0 })
+	waitFor(t, "reset retried and slot cleared", func() bool { st := s.Status(0); return resets.Load() >= 2 && st.Ready && len(st.Slots) == 0 })
 }

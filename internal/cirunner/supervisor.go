@@ -499,7 +499,9 @@ func (s *Supervisor) retire(id string, drain time.Duration) error {
 	if busy {
 		sl.status.State = SlotDraining
 		if drain > 0 && sl.drainTimer == nil {
-			sl.drainTimer = time.AfterFunc(drain, func() { s.stopSlot(id, 30*time.Second) })
+			// The job owns Podman's configuration and can stall a stop command.
+			// The deadline must go straight to the root-owned account reset.
+			sl.drainTimer = time.AfterFunc(drain, func() { s.forceResetSlot(id) })
 		}
 		s.mu.Unlock()
 		return nil
@@ -552,10 +554,39 @@ func (s *Supervisor) stopSlot(id string, grace time.Duration) {
 		return
 	case <-time.After(2 * time.Second):
 	}
-	resetCtx, resetCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer resetCancel()
-	if err := s.reset(resetCtx); err != nil {
-		s.cfg.Log("ci-runner: forced account reset for slot %s failed: %v", id, err)
+	s.forceResetSlot(id)
+}
+
+// forceResetSlot retries until the account is clean or the slot finishes.
+// A failed reset leaves the supervisor unready, and the slot remains attached
+// while the next attempt is pending.
+func (s *Supervisor) forceResetSlot(id string) {
+	s.mu.Lock()
+	sl := s.slots[id]
+	s.mu.Unlock()
+	if sl == nil || s.cfg.Reset == nil {
+		return
+	}
+	for {
+		select {
+		case <-sl.done:
+			return
+		default:
+		}
+		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := s.reset(resetCtx)
+		cancel()
+		if err == nil {
+			return
+		}
+		s.cfg.Log("ci-runner: forced account reset for slot %s failed, retrying: %v", id, err)
+		select {
+		case <-sl.done:
+			return
+		case <-s.ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
 	}
 }
 

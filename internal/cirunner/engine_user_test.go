@@ -24,4 +24,7 @@ func TestPodmanEngineForUserDropsCredentials(t *testing.T) {
 	if strings.Contains(args, "--pipe") || strings.Contains(args, "--pty") {
 		t.Fatalf("scope cannot use systemd-run pipe or pty flags: %s", args)
 	}
+	if cmd.WaitDelay <= 0 {
+		t.Fatal("job command must bound inherited output pipe waits")
+	}
 }

@@ -383,19 +383,23 @@ func resetCIAccount(ctx context.Context, ci *user.User, slotsRoot string) error 
 	// malicious containers.conf can launch helper code in the supervisor unit.
 	// Stop the user manager and every process with any CI or subordinate uid
 	// first; wiping storage below removes all containers, pods and volumes.
-	if out, err := exec.CommandContext(ctx, "loginctl", "disable-linger", ciRunnerAccount).CombinedOutput(); err != nil {
+	if out, err := ciResetCommand(ctx, "loginctl", "disable-linger", ciRunnerAccount); err != nil {
 		return fmt.Errorf("disable CI linger: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.CommandContext(ctx, "systemctl", "stop", "user@"+ci.Uid+".service").CombinedOutput(); err != nil {
-		return fmt.Errorf("stop CI user manager: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	if _, err := exec.CommandContext(ctx, "loginctl", "show-user", ciRunnerAccount).CombinedOutput(); err == nil {
-		if out, err := exec.CommandContext(ctx, "loginctl", "terminate-user", ciRunnerAccount).CombinedOutput(); err != nil {
-			return fmt.Errorf("terminate CI user manager: %w: %s", err, strings.TrimSpace(string(out)))
-		}
-	}
+	// Kill the job cgroup before waiting on the user manager's graceful stop.
 	if err := killCIUserCgroup(ci.Uid); err != nil {
 		return err
+	}
+	if err := killCIProcesses(ctx, ci); err != nil {
+		return err
+	}
+	if out, err := ciResetCommand(ctx, "systemctl", "stop", "user@"+ci.Uid+".service"); err != nil {
+		return fmt.Errorf("stop CI user manager: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if _, err := ciResetCommand(ctx, "loginctl", "show-user", ciRunnerAccount); err == nil {
+		if out, err := ciResetCommand(ctx, "loginctl", "terminate-user", ciRunnerAccount); err != nil {
+			return fmt.Errorf("terminate CI user manager: %w: %s", err, strings.TrimSpace(string(out)))
+		}
 	}
 	if err := killCIProcesses(ctx, ci); err != nil {
 		return err
@@ -434,7 +438,7 @@ func resetCIAccount(ctx context.Context, ci *user.User, slotsRoot string) error 
 		{"loginctl", "enable-linger", ciRunnerAccount},
 		{"systemctl", "start", "user@" + ci.Uid + ".service"},
 	} {
-		out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
+		out, err := ciResetCommand(ctx, args[0], args[1:]...)
 		if err != nil {
 			return fmt.Errorf("restart isolated CI account: %w: %s", err, strings.TrimSpace(string(out)))
 		}
@@ -452,6 +456,12 @@ func resetCIAccount(ctx context.Context, ci *user.User, slotsRoot string) error 
 		}
 	}
 	return nil
+}
+
+func ciResetCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 2 * time.Second
+	return cmd.CombinedOutput()
 }
 
 func killCIUserCgroup(uid string) error {
@@ -588,6 +598,7 @@ func newCIUserCommand(ctx context.Context, ci *user.User, args ...string) *exec.
 		"--setenv=XDG_RUNTIME_DIR=/run/user/" + ci.Uid,
 		"--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + ci.Uid + "/bus", "--"}
 	cmd := exec.CommandContext(ctx, "systemd-run", append(prefix, args...)...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	return cmd
 }

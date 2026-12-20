@@ -38,4 +38,7 @@ func TestCIUserCommandUsesValidScopeOptions(t *testing.T) {
 	if strings.Contains(args, "--pipe") || strings.Contains(args, "--pty") {
 		t.Fatalf("systemd-run refuses pipe and pty with scope: %s", args)
 	}
+	if cmd.WaitDelay <= 0 {
+		t.Fatal("job command must bound inherited output pipe waits")
+	}
 }
