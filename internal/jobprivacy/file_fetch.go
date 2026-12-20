@@ -103,6 +103,10 @@ func CobrowseInputField(kind string, payload map[string]any) string {
 // true the caller must also drop the raw stream bytes, which hold the same
 // fields. FILE_FETCH is handled separately: its whole payload is withheld.
 func Retained(kind string, payload map[string]any) (map[string]any, bool) {
+	if kind == "COBROWSE_TASK" {
+		// Goals, schemas, hints, and page context are task content, not logs.
+		return map[string]any{}, true
+	}
 	if out, changed := withoutVNCInput(kind, payload); changed {
 		return out, true
 	}

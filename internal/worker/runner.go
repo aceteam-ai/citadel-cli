@@ -747,7 +747,7 @@ func yieldsFineTune(t string) bool {
 		return true
 	}
 	switch t {
-	case JobTypeShellCommand, JobTypeTmuxSession, JobTypeCobrowse, JobTypeCobrowseSession,
+	case JobTypeShellCommand, JobTypeTmuxSession, JobTypeCobrowse, JobTypeCobrowseSession, JobTypeCobrowseTask,
 		JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions, JobTypeServiceStart,
 		JobTypeModuleSet, JobTypeExtraction, JobTypeTranscribeAudio, JobTypeMediaGenerate:
 		return true
