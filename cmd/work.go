@@ -1753,6 +1753,15 @@ func runWork(cmd *cobra.Command, args []string) {
 	integrationHealthFn := func() []status.IntegrationHealth {
 		return integrationMonitorState.health()
 	}
+	// CI runner role block (citadel-cli#1536). The controller is created
+	// later, once the device-authed client and node ID are known, so read it
+	// through the package pointer at collection time.
+	ciStatusFn := func() *status.CIStatus {
+		if c := ciController(); c != nil {
+			return ciStatusFrom(c.Snapshot())
+		}
+		return nil
+	}
 	// Pairing-display capability probe for the heartbeat (citadel-cli#659
 	// P0): can this node render a platform-pushed node:exec pairing code
 	// right now? Independent of the pairingdisplay.Manager singleton's
@@ -1842,6 +1851,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			AppPods:             appPodListings,
 			SandboxedModules:    sandboxedModuleCapability,
 			NVRHealth:           nvrHealthFn,
+			CIStatus:            ciStatusFn,
 			// The status process may run as a different user than an interactive
 			// invoker. Advertise the same machine-level policy the worker enforces.
 			PermissionsProvider: loadNodePermissions,
@@ -2217,6 +2227,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				AppPods:               appPodListings,
 				SandboxedModules:      sandboxedModuleCapability,
 				NVRHealth:             nvrHealthFn,
+				CIStatus:              ciStatusFn,
 				PermissionsProvider:   loadNodePermissions,
 				DocumentParseDefault:  nodeDocumentParseDefault,
 			})
@@ -2293,7 +2304,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				// nodestate.Emitter.reportOnce's doc comment.
 				if emitter := nodestate.New(nodestate.Config{
 					Poster:          apiSource.Client(),
-					Inspector:       nodestate.DockerInspector(),
+					Inspector:       newCIAwareInspector(nodestate.DockerInspector()),
 					BridgeEndpoints: bridgeEndpoints,
 					ConfigDir:       platform.ConfigDir(),
 					NodeID:          headscaleNodeID,
@@ -2319,6 +2330,15 @@ func runWork(cmd *cobra.Command, args []string) {
 				// report path is symmetric: the node-state worker re-resolves the
 				// reported id via `get_node_info`, which accepts the numeric ID, so
 				// reporting the numeric ID keys `node_module_state` correctly too.
+				// CI runner role controller (citadel-cli#1536). Wired here, beside
+				// the converge loop, because it needs the same device-authed client
+				// and Headscale node ID (the broker keys by node). On a node without
+				// the ci-runner module it reads the lockfile once per pass and
+				// reports nothing.
+				startCIRunnerController(ctx, apiSource.Client(), headscaleNodeID, func(format string, args ...any) {
+					fmt.Printf("   - "+format+"\n", args...)
+				})
+
 				if loop := newReconcileLoop(apiSource.Client(), headscaleNodeID, bridgeEndpoints); loop != nil {
 					nodeReconcileLoop.Store(loop)
 					// Publish the loop's HealthTracker for the heartbeat

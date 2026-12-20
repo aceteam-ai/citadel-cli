@@ -1,0 +1,65 @@
+{
+  "mint_request": {
+    "repo": "aceteam-ai/aceteam",
+    "slot": "a1b2c3",
+    "work_folder": "/srv/ci/work",
+    "os": "Linux",
+    "arch": "X64"
+  },
+  "mint_response": {
+    "encoded_jit_config": "synthetic-jit",
+    "runner_id": 4242,
+    "runner_name": "citadel-1314-sa1b2c3-abcd1234",
+    "labels": ["arc-runner-set", "site-home", "citadel"]
+  },
+  "release_request": {
+    "runner_id": 4242,
+    "reason": "arm_failed"
+  },
+  "desired_config": {
+    "policy_version": "1",
+    "policy": "{\"enabled\":true,\"guards\":{\"drain_deadline_minutes\":30,\"gpu_workload\":{\"pause_pools\":[]},\"memory_headroom_gb\":2.0,\"owner_active\":{\"idle_minutes\":10},\"thermal\":{\"cpu_max_c\":85,\"cpu_resume_c\":70,\"gpu_max_c\":83,\"gpu_resume_c\":70,\"required\":false},\"windows\":[]},\"max_jobs\":1,\"pools\":[\"arc-runner-set\"],\"quirks\":{\"apparmor\":\"default\"},\"repos\":[\"aceteam-ai/aceteam\"],\"role\":\"runner\",\"site\":\"home\"}"
+  },
+  "heartbeat_ci": {
+    "role": "runner",
+    "enabled": true,
+    "state": "active",
+    "pools": ["arc-runner-set"],
+    "site": "home",
+    "max_jobs": 1,
+    "provisioning": { "status": "provisioned" },
+    "slots": [
+      {
+        "id": "a1b2c3",
+        "state": "idle",
+        "kind": "container",
+        "runner_name": "citadel-1314-sa1b2c3-abcd1234",
+        "labels": ["arc-runner-set", "site-home", "citadel"],
+        "vcpu": 2,
+        "memory_mb": 4096,
+        "armed_at": "2026-12-20T00:00:00Z"
+      }
+    ],
+    "recent_jobs": [
+      {
+        "runner_id": 4242,
+        "runner_name": "citadel-1314-sa1b2c3-abcd1234",
+        "repo": "aceteam-ai/aceteam",
+        "workflow_run_id": 12,
+        "run_attempt": 1,
+        "job": "backend",
+        "job_id": 34,
+        "job_name": "backend",
+        "labels": ["arc-runner-set", "site-home", "citadel"],
+        "os": "Linux",
+        "arch": "X64",
+        "slot_vcpu": 2,
+        "slot_memory_mb": 4096,
+        "slot_kind": "container",
+        "started_at": "2026-12-20T00:00:00Z",
+        "finished_at": "2026-12-20T00:01:00Z",
+        "conclusion": "success"
+      }
+    ]
+  }
+}

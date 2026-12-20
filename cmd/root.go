@@ -140,6 +140,20 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isHarnessSeatCLI(cmd) {
 			return
 		}
+		// The CI runner supervisor runs as the dedicated CI account, and its
+		// provision/firewall leaves run as root from a unit or an operator.
+		// None of them may install CA trust, repair or check for an update, or
+		// touch node state (citadel-cli#1536).
+		if isCIRunnerCommand(cmd) {
+			return
+		}
+		// The workspace helper runs inside an isolated container and has no
+		// node identity or startup state. Its only transport is a mounted
+		// owner-only socket to the node's held egress guard. Profile admission
+		// above this guard still applies to the helper.
+		if isWorkspaceProxyShimCommand(cmd) {
+			return
+		}
 		// MCP command uses stdout as JSON-RPC transport -- any non-protocol
 		// output there corrupts the stream. Redirect debug to stderr FIRST,
 		// before any Log()/Debug() call in this function -- including
