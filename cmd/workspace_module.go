@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -140,14 +141,14 @@ func workspaceComposeFile(sourcePath string, config map[string]string, rt catalo
 	if err != nil {
 		return "", err
 	}
-	f, err := os.CreateTemp("", "citadel-workspace-*.yml")
+	dir, err := os.MkdirTemp("", "citadel-workspace-*")
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
-	if _, err := f.Write(data); err != nil {
-		os.Remove(f.Name())
+	path := filepath.Join(dir, "compose.yml")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		os.RemoveAll(dir)
 		return "", err
 	}
-	return f.Name(), nil
+	return path, nil
 }

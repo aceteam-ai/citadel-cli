@@ -179,7 +179,7 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 		if err != nil {
 			return err
 		}
-		defer os.Remove(generated)
+		defer os.RemoveAll(filepath.Dir(generated))
 		composeSrc = generated
 		copy := *manifest
 		copy.Requires.GPU = true
@@ -245,6 +245,14 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 			o.log("MODULE_SET: %q already installed; updating in place", manifest.Name)
 			if err := o.uninstallUnlocked(ctx, configDir, manifest.Name); err != nil {
 				return fmt.Errorf("update %q: uninstall existing: %w", manifest.Name, err)
+			}
+		}
+		if workspace {
+			// The workspace compose already contains its vetted GPU request. An
+			// override from a previous install must never be layered over it.
+			gpuOverride := catalog.GPUDeviceOverridePath(servicesDir, manifest.Name)
+			if err := os.Remove(gpuOverride); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove stale workspace GPU override: %w", err)
 			}
 		}
 
@@ -601,7 +609,7 @@ func (o *liveModuleOps) recordLock(src catalog.Source, resolved *catalog.Resolve
 // and env files from the services directory. Best-effort: missing files are fine.
 func (o *liveModuleOps) removeServiceFiles(configDir, name string) {
 	servicesDir := filepath.Join(configDir, "services")
-	for _, suffix := range []string{".yml", ".sandbox.yml", ".env"} {
+	for _, suffix := range []string{".yml", ".gpu.yml", ".sandbox.yml", ".env"} {
 		path := filepath.Join(servicesDir, name+suffix)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			o.log("MODULE_SET: could not remove %s: %v", path, err)

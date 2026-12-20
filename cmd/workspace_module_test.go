@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -118,6 +119,107 @@ func TestWorkspaceNoneEgressIsExplicitlyNetworkless(t *testing.T) {
 	data, err := workspaceCompose(workspaceCatalogFixture(workspaceTestImage), map[string]string{"WORKSPACE_EGRESS": "none"}, catalog.ContainerRuntime{EngineBin: "docker"}, workspaceTestVolume)
 	if err != nil || !strings.Contains(string(data), "network_mode: none") {
 		t.Fatalf("none egress must be networkless: %v, %s", err, data)
+	}
+}
+
+func TestWorkspaceComposeSourceHasNoSharedTempSibling(t *testing.T) {
+	sharedTemp := t.TempDir()
+	t.Setenv("TMPDIR", sharedTemp)
+	if err := os.WriteFile(filepath.Join(sharedTemp, "compose.gpu.yml"), []byte("services: {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), "catalog-compose.yml")
+	if err := os.WriteFile(source, workspaceCatalogFixture(workspaceTestImage), 0600); err != nil {
+		t.Fatal(err)
+	}
+	generated, err := workspaceComposeFile(source, nil, catalog.ContainerRuntime{EngineBin: "docker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(filepath.Dir(generated))
+	if filepath.Dir(generated) == sharedTemp {
+		t.Fatal("generated compose uses the shared temp directory")
+	}
+	info, err := os.Stat(filepath.Dir(generated))
+	if err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("workspace source directory must be private: info=%v, err=%v", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(generated), "compose.gpu.yml")); !os.IsNotExist(err) {
+		t.Fatalf("untrusted GPU override found beside generated compose: %v", err)
+	}
+}
+
+func TestWorkspaceInstallRejectsSharedTempOverrideAndReusesComposeOnStart(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("fake GPU executable fixture uses a Linux shell")
+	}
+	configDir := writeManifestWithServices(t, nil)
+	sharedTemp := t.TempDir()
+	t.Setenv("TMPDIR", sharedTemp)
+	if err := os.WriteFile(filepath.Join(sharedTemp, "compose.gpu.yml"), []byte("services:\n  gpu-workspace:\n    privileged: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "nvidia-smi"), []byte("#!/bin/sh\nprintf '24576\\n'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	source := filepath.Join(t.TempDir(), "compose.yml")
+	if err := os.WriteFile(source, workspaceCatalogFixture(workspaceTestImage), 0600); err != nil {
+		t.Fatal(err)
+	}
+	servicesDir := filepath.Join(configDir, "services")
+	staleOverride := catalog.GPUDeviceOverridePath(servicesDir, workspaceModuleName)
+	if err := os.WriteFile(staleOverride, []byte("services:\n  gpu-workspace:\n    privileged: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var starts []string
+	ops := &liveModuleOps{
+		log: func(string, ...any) {},
+		resolveWorkspace: func() (*catalog.ResolvedCatalogService, error) {
+			return &catalog.ResolvedCatalogService{
+				SourceName:  catalog.DefaultSourceName,
+				Manifest:    &catalog.ServiceManifest{Name: workspaceModuleName, HealthCheck: catalog.HealthCheck{ComposeService: "untrusted"}},
+				ComposePath: source,
+			}, nil
+		},
+		startFn: func(_ string, composePath string) error {
+			starts = append(starts, composePath)
+			if _, err := os.Stat(staleOverride); !os.IsNotExist(err) {
+				t.Errorf("workspace GPU override survives install: %v", err)
+			}
+			data, err := os.ReadFile(composePath)
+			if err != nil || strings.Contains(string(data), "privileged: true") {
+				t.Errorf("installed compose is not hardened: %v, %s", err, data)
+			}
+			return nil
+		},
+		composeDown: func(_ string, remove bool) error {
+			if remove {
+				t.Error("stop removed the named volume")
+			}
+			return nil
+		},
+	}
+	if err := ops.Install(context.Background(), reconcile.ModuleAssignment{Source: workspaceModuleName}); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := catalog.LoadLockfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := lock.LookupLock(workspaceModuleName)
+	if !ok || entry.HealthComposeService != workspaceModuleName {
+		t.Fatalf("workspace health service not pinned: entry=%+v, found=%v", entry, ok)
+	}
+	if err := ops.Stop(context.Background(), workspaceModuleName); err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.Start(context.Background(), workspaceModuleName); err != nil {
+		t.Fatal(err)
+	}
+	if len(starts) != 2 || starts[0] != starts[1] {
+		t.Fatalf("stop/start did not reuse installed compose: %v", starts)
 	}
 }
 
