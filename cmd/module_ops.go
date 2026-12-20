@@ -146,6 +146,20 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 	if err != nil {
 		return fmt.Errorf("resolve %q: %w", m.Source, err)
 	}
+	if m.Source == workspaceModuleName {
+		if src.Kind != catalog.KindCatalog || manifest == nil || manifest.Name != workspaceModuleName {
+			return fmt.Errorf("workspace requires the official catalog module")
+		}
+		generated, err := workspaceComposeFile(composeSrc, m.Config, catalog.SelectContainerRuntime())
+		if err != nil {
+			return err
+		}
+		defer os.Remove(generated)
+		composeSrc = generated
+		copy := *manifest
+		copy.Requires.GPU = true
+		manifest = &copy
+	}
 
 	configDir, err := localServiceConfigDir()
 	if err != nil {
@@ -230,7 +244,11 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 		// D1) -- making it, and only it, eligible for a later drift-uninstall. The
 		// manifest's health_check.compose_service (if any) is carried so ListInstalled
 		// resolves this module's health correctly (sub-collision 3).
-		o.recordLock(src, resolved, result, lockImages, m.Config, manifest.HealthCheck.ComposeService)
+		healthService := manifest.HealthCheck.ComposeService
+		if m.Source == workspaceModuleName {
+			healthService = workspaceModuleName
+		}
+		o.recordLock(src, resolved, result, lockImages, m.Config, healthService)
 
 		// A fresh install/update is RUNNING: clear any stale stopped marker, then
 		// compose up. (The engine will follow with Stop if desired is stopped.)

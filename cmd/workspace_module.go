@@ -1,0 +1,138 @@
+package cmd
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	"gopkg.in/yaml.v3"
+)
+
+const workspaceModuleName = "gpu-workspace"
+
+var workspaceImagePattern = regexp.MustCompile(`^ghcr\.io/aceteam-ai/gpu-workspace@sha256:[a-f0-9]{64}$`)
+var workspaceMemoryPattern = regexp.MustCompile(`^[1-9][0-9]*(?:[mMgG])$`)
+var workspaceVolumePattern = regexp.MustCompile(`^citadel-gpu-workspace-[a-f0-9]{16}$`)
+
+// workspaceCompose constructs the complete workspace service rather than
+// layering restrictions onto catalog compose. A compose merge could retain a
+// catalog host mount, capability, or network declaration.
+func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalog.ContainerRuntime, volume string) ([]byte, error) {
+	if !workspaceVolumePattern.MatchString(volume) {
+		return nil, fmt.Errorf("invalid workspace volume name")
+	}
+	var source struct {
+		Services map[string]struct {
+			Image string `yaml:"image"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(catalogCompose, &source); err != nil {
+		return nil, fmt.Errorf("parse workspace catalog compose: %w", err)
+	}
+	if len(source.Services) != 1 {
+		return nil, fmt.Errorf("workspace catalog compose must contain exactly one service")
+	}
+	var image string
+	for _, service := range source.Services {
+		image = service.Image
+	}
+	if !workspaceImagePattern.MatchString(image) {
+		return nil, fmt.Errorf("workspace image must be a digest-pinned allowlisted image")
+	}
+
+	cpus := "8"
+	memory := "16g"
+	pids := 512
+	if value := config["WORKSPACE_CPUS"]; value != "" {
+		parsed, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 1 || parsed > 64 {
+			return nil, fmt.Errorf("invalid WORKSPACE_CPUS")
+		}
+		cpus = value
+	}
+	if value := config["WORKSPACE_MEMORY"]; value != "" {
+		if !workspaceMemoryPattern.MatchString(value) {
+			return nil, fmt.Errorf("invalid WORKSPACE_MEMORY")
+		}
+		amount, err := strconv.ParseUint(value[:len(value)-1], 10, 32)
+		if err != nil || (strings.EqualFold(value[len(value)-1:], "g") && amount > 256) ||
+			(strings.EqualFold(value[len(value)-1:], "m") && (amount < 512 || amount > 262144)) {
+			return nil, fmt.Errorf("invalid WORKSPACE_MEMORY")
+		}
+		memory = strings.ToLower(value)
+	}
+	if value := config["WORKSPACE_PIDS"]; value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 32 || parsed > 4096 {
+			return nil, fmt.Errorf("invalid WORKSPACE_PIDS")
+		}
+		pids = parsed
+	}
+	if egress := config["WORKSPACE_EGRESS"]; egress != "" && egress != "public" {
+		return nil, fmt.Errorf("WORKSPACE_EGRESS requires the workspace egress guard")
+	}
+
+	service := map[string]any{
+		"image":        image,
+		"cap_drop":     []string{"ALL"},
+		"security_opt": []string{"no-new-privileges:true"},
+		"read_only":    true,
+		"tmpfs":        []string{"/tmp:rw,nosuid,nodev"},
+		"pids_limit":   pids,
+		"mem_limit":    memory,
+		"cpus":         cpus,
+		"volumes":      []string{volume + ":/workspace"},
+		"ports":        []string{"127.0.0.1::8888", "127.0.0.1::22"},
+	}
+	if rt.IsPodman() {
+		service["devices"] = []string{"nvidia.com/gpu=0"}
+	} else {
+		service["gpus"] = 1
+	}
+	return yaml.Marshal(map[string]any{
+		"services": map[string]any{workspaceModuleName: service},
+		"volumes":  map[string]any{volume: map[string]any{}},
+	})
+}
+
+func newWorkspaceVolumeName() (string, error) {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", fmt.Errorf("create workspace volume identity: %w", err)
+	}
+	return "citadel-gpu-workspace-" + hex.EncodeToString(suffix[:]), nil
+}
+
+// workspaceComposeFile materializes a short-lived source for the normal module
+// installer, which copies it into the durable services directory. The caller
+// removes the source after InstallFromManifest returns.
+func workspaceComposeFile(sourcePath string, config map[string]string, rt catalog.ContainerRuntime) (string, error) {
+	source, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return "", fmt.Errorf("read workspace catalog compose: %w", err)
+	}
+	volume, err := newWorkspaceVolumeName()
+	if err != nil {
+		return "", err
+	}
+	data, err := workspaceCompose(source, config, rt, volume)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp("", "citadel-workspace-*.yml")
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
