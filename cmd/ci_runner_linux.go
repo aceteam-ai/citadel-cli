@@ -30,6 +30,8 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
+func unprovisionCIRunner() error { return cirunner.ErrUnsupportedPlatform }
+
 // ciProvisionState is the worker's static view of the one-time root step.
 func ciProvisionState() cirunner.ProvisionState {
 	missing := func(detail string) cirunner.ProvisionState {
