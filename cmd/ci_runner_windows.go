@@ -17,7 +17,9 @@ import (
 type hostWSL struct{}
 
 func (hostWSL) Run(args ...string) (string, error) {
-	output, err := exec.Command("wsl.exe", args...).CombinedOutput()
+	command := exec.Command("wsl.exe", args...)
+	command.Env = append(os.Environ(), "WSL_UTF8=1")
+	output, err := command.CombinedOutput()
 	return platform.DecodeWindowsOutput(output), err
 }
 
@@ -60,7 +62,8 @@ func ciWSLInstallDir() (string, error) {
 
 func ciProvisionState() cirunner.ProvisionState {
 	command := "citadel ci-runner provision --rootfs <signed-tar> --checksums <checksums.txt> --signature <checksums.txt.sig> --release-tag <tag>"
-	if _, err := ciWSLInstallDir(); err != nil {
+	dir, err := ciWSLInstallDir()
+	if err != nil {
 		return cirunner.ProvisionState{Status: cirunner.ProvisionUnsupported, Detail: err.Error()}
 	}
 	if _, err := exec.LookPath("wsl.exe"); err != nil {
@@ -78,6 +81,9 @@ func ciProvisionState() cirunner.ProvisionState {
 	if err != nil || !cirunner.HardenedWSLConf(conf) {
 		return cirunner.ProvisionState{Status: cirunner.ProvisionMissing, Command: command, Detail: "the CI WSL2 distro is not hardened"}
 	}
+	if err := cirunner.OwnsWSLDistro(hostWSL{}, dir); err != nil {
+		return cirunner.ProvisionState{Status: cirunner.ProvisionMissing, Command: command, Detail: "the CI WSL2 distro is not owned by this installation"}
+	}
 	return cirunner.ProvisionState{Status: cirunner.ProvisionReady}
 }
 
@@ -93,10 +99,11 @@ func provisionCIRunner(opts ciProvisionOptions) error {
 }
 
 func unprovisionCIRunner() error {
-	if _, err := ciWSLInstallDir(); err != nil {
+	dir, err := ciWSLInstallDir()
+	if err != nil {
 		return err
 	}
-	return cirunner.UnprovisionWSL(hostWSL{})
+	return cirunner.UnprovisionWSL(hostWSL{}, dir)
 }
 
 func serveCIRunner(ciServeOptions) error { return cirunner.ErrUnsupportedPlatform }

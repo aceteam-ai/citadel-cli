@@ -1,6 +1,7 @@
 package cirunner
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 )
 
 const CIDistro = "citadel-ci"
+const wslOwnerFile = ".citadel-ci-owner"
 
 // WSLRunner is the small host boundary used by provisioning and its tests.
 type WSLRunner interface {
@@ -26,52 +28,82 @@ type WSLProvision struct {
 
 // VerifyWSLRootfs binds the tarball to a release-tagged, signed checksums file.
 func VerifyWSLRootfs(p WSLProvision) (int64, error) {
+	_, size, cleanup, err := stageVerifiedWSLRootfs(p)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	return size, err
+}
+
+// stageVerifiedWSLRootfs copies and hashes from one open source descriptor.
+// WSL imports only the private copy, so a changed source path cannot change
+// the archive after verification.
+func stageVerifiedWSLRootfs(p WSLProvision) (string, int64, func(), error) {
 	if p.Rootfs == "" || p.Checksums == "" || p.Signature == "" || !releasesig.ValidTag(p.ReleaseTag) {
-		return 0, fmt.Errorf("provide --rootfs, --checksums, --signature and a valid --release-tag")
+		return "", 0, nil, fmt.Errorf("provide --rootfs, --checksums, --signature and a valid --release-tag")
 	}
 	sums, err := readBoundedWSLFile(p.Checksums, releasesig.MaxChecksumsFileSize)
 	if err != nil {
-		return 0, err
+		return "", 0, nil, err
 	}
 	sig, err := readBoundedWSLFile(p.Signature, releasesig.MaxSignatureFileSize)
 	if err != nil {
-		return 0, err
+		return "", 0, nil, err
 	}
 	if _, err := releasesig.Verify(sums, sig); err != nil {
-		return 0, fmt.Errorf("rootfs release signature: %w", err)
+		return "", 0, nil, fmt.Errorf("rootfs release signature: %w", err)
 	}
 	digests, err := releasesig.ParseChecksums(sums, p.ReleaseTag)
 	if err != nil {
-		return 0, err
+		return "", 0, nil, err
 	}
 	name := filepath.Base(p.Rootfs)
 	if name != "citadel_"+p.ReleaseTag+"_wsl2_amd64.tar" {
-		return 0, fmt.Errorf("rootfs must be the WSL2 amd64 asset for %s", p.ReleaseTag)
+		return "", 0, nil, fmt.Errorf("rootfs must be the WSL2 amd64 asset for %s", p.ReleaseTag)
 	}
 	want, ok := digests[name]
 	if !ok {
-		return 0, fmt.Errorf("signed checksums do not list %s", name)
+		return "", 0, nil, fmt.Errorf("signed checksums do not list %s", name)
 	}
-	f, err := os.Open(p.Rootfs)
+	return copyCheckedWSLRootfs(p.Rootfs, name, want)
+}
+
+func copyCheckedWSLRootfs(source, name, want string) (string, int64, func(), error) {
+	f, err := os.Open(source)
 	if err != nil {
-		return 0, err
+		return "", 0, nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return 0, err
+		return "", 0, nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() <= 0 {
-		return 0, fmt.Errorf("rootfs must be a nonempty regular file")
+		return "", 0, nil, fmt.Errorf("rootfs must be a nonempty regular file")
+	}
+	dir, err := os.MkdirTemp("", "citadel-wsl-rootfs-")
+	if err != nil {
+		return "", 0, nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	staged := filepath.Join(dir, name)
+	out, err := os.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		cleanup()
+		return "", 0, nil, err
 	}
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return 0, err
+	n, copyErr := io.Copy(io.MultiWriter(out, h), f)
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil || n != info.Size() {
+		cleanup()
+		return "", 0, nil, fmt.Errorf("copy verified rootfs: copy=%v close=%v size=%d want=%d", copyErr, closeErr, n, info.Size())
 	}
 	if hex.EncodeToString(h.Sum(nil)) != want {
-		return 0, fmt.Errorf("rootfs SHA-256 does not match signed release")
+		cleanup()
+		return "", 0, nil, fmt.Errorf("rootfs SHA-256 does not match signed release")
 	}
-	return info.Size(), nil
+	return staged, n, cleanup, nil
 }
 
 func readBoundedWSLFile(path string, limit int64) ([]byte, error) {
@@ -135,10 +167,12 @@ func ProvisionWSL(r WSLRunner, p WSLProvision) error {
 	if p.InstallDir == "" {
 		return fmt.Errorf("WSL install directory is required")
 	}
-	size, err := VerifyWSLRootfs(p)
+	staged, size, cleanup, err := stageVerifiedWSLRootfs(p)
 	if err != nil {
 		return err
 	}
+	defer cleanup()
+	p.Rootfs = staged
 	return provisionVerifiedWSL(r, p, size)
 }
 
@@ -177,15 +211,39 @@ func provisionVerifiedWSL(r WSLRunner, p WSLProvision, size int64) error {
 	if err := os.MkdirAll(p.InstallDir, 0700); err != nil {
 		return err
 	}
+	if _, err := os.Lstat(filepath.Join(p.InstallDir, wslOwnerFile)); err == nil {
+		return fmt.Errorf("existing WSL2 ownership marker; refusing to replace it")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	token := make([]byte, 32)
+	if _, err := rand.Read(token); err != nil {
+		return err
+	}
+	owner := hex.EncodeToString(token)
 	if out, err := r.Run("--import", CIDistro, p.InstallDir, p.Rootfs, "--version", "2"); err != nil {
-		_, _ = r.Run("--unregister", CIDistro)
 		return fmt.Errorf("WSL2 import failed: %w: %s", err, out)
+	}
+	// Bind removal to this import. A reserved distro name alone is insufficient
+	// proof of ownership because a user may already have a distro by that name.
+	if _, err := r.Run("-d", CIDistro, "-u", "root", "--exec", "sh", "-c", "umask 077; printf '%s' '"+owner+"' > /etc/citadel-ci-owner"); err != nil {
+		return fmt.Errorf("record WSL2 distro ownership: %w", err)
+	}
+	marker, err := os.OpenFile(filepath.Join(p.InstallDir, wslOwnerFile), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("record WSL2 host ownership: %w", err)
+	}
+	if _, err := marker.WriteString(owner); err != nil {
+		_ = marker.Close()
+		return fmt.Errorf("record WSL2 host ownership: %w", err)
+	}
+	if err := marker.Close(); err != nil {
+		return fmt.Errorf("record WSL2 host ownership: %w", err)
 	}
 	valid := false
 	defer func() {
 		if !valid {
-			_, _ = r.Run("--terminate", CIDistro)
-			_, _ = r.Run("--unregister", CIDistro)
+			_ = UnprovisionWSL(r, p.InstallDir)
 		}
 	}()
 	list, err = r.Run("--list", "--verbose")
@@ -204,7 +262,23 @@ func provisionVerifiedWSL(r WSLRunner, p WSLProvision, size int64) error {
 	return nil
 }
 
-func UnprovisionWSL(r WSLRunner) error {
+// OwnsWSLDistro checks both sides of the random per-import ownership marker.
+func OwnsWSLDistro(r WSLRunner, installDir string) error {
+	marker, err := os.ReadFile(filepath.Join(installDir, wslOwnerFile))
+	if err != nil || len(marker) != 64 {
+		return fmt.Errorf("cannot prove ownership of %s", CIDistro)
+	}
+	if _, err := hex.DecodeString(string(marker)); err != nil {
+		return fmt.Errorf("invalid WSL2 ownership marker: %w", err)
+	}
+	remote, err := r.Run("-d", CIDistro, "-u", "root", "--exec", "cat", "/etc/citadel-ci-owner")
+	if err != nil || strings.TrimSpace(remote) != string(marker) {
+		return fmt.Errorf("cannot prove ownership of %s", CIDistro)
+	}
+	return nil
+}
+
+func UnprovisionWSL(r WSLRunner, installDir string) error {
 	list, err := r.Run("--list", "--verbose")
 	if err != nil && strings.TrimSpace(list) == "" {
 		return err
@@ -216,9 +290,15 @@ func UnprovisionWSL(r WSLRunner) error {
 	if _, exists := distros[CIDistro]; !exists {
 		return nil
 	}
+	if err := OwnsWSLDistro(r, installDir); err != nil {
+		return err
+	}
 	if _, err := r.Run("--terminate", CIDistro); err != nil {
 		return err
 	}
 	_, err = r.Run("--unregister", CIDistro)
+	if err == nil {
+		_ = os.Remove(filepath.Join(installDir, wslOwnerFile))
+	}
 	return err
 }
