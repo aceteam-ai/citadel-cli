@@ -889,29 +889,113 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 	if selector == "" && (x == nil || y == nil) {
 		return CobrowseSessionStatus{}, fmt.Errorf("scroll requires selector or x and y")
 	}
+	var before, after scrollPosition
 	st, err := s.runAction(b, p, "scroll", func(r *actionRun) error {
-		var cx, cy float64
-		if selector != "" {
-			var err error
-			cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
-			if err != nil {
-				return err
-			}
-		} else {
-			cx, cy = *x, *y
+		var err error
+		before, err = scrollPositionOn(r.conn, selector, x, y, false)
+		if err != nil {
+			return err
+		}
+		if !before.scrollable {
+			after = before
+			return nil
 		}
 		if err := r.fence(); err != nil {
 			return err
 		}
 		r.eff.Dispatched = true
-		_, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": cx, "y": cy, "deltaX": dx, "deltaY": dy})
+		if _, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": before.x, "y": before.y, "deltaX": dx, "deltaY": dy}); err != nil {
+			return err
+		}
+		if err := r.fence(); err != nil {
+			// Input has already been dispatched. Preserve an unknown partial
+			// outcome instead of reclassifying it as an untouched refusal.
+			return fmt.Errorf("scroll read-back unavailable after input")
+		}
+		after, err = scrollPositionOn(r.conn, selector, x, y, true)
 		return err
 	})
 	if err != nil {
 		return st, err
 	}
+	moved := before.top != after.top || before.left != after.left
+	st.Moved, st.ScrollTop = &moved, &after.top
 	s.markAction()
 	return st, nil
+}
+
+type scrollPosition struct {
+	x, y, top, left float64
+	scrollable      bool
+}
+
+// scrollPositionOn chooses the nearest scrollable ancestor under the pointer
+// or containing the selector. A selector with no scroll container does not
+// silently scroll the page beneath a dialog.
+func scrollPositionOn(c cdpCaller, selector string, x, y *float64, settle bool) (scrollPosition, error) {
+	px, py := 0.0, 0.0
+	if x != nil && y != nil {
+		px, py = *x, *y
+	}
+	wait := ""
+	if settle {
+		wait = "await new Promise(resolve => setTimeout(resolve, 80));"
+	}
+	expr := fmt.Sprintf(`(async function(){
+		%s
+		const chosen = %s ? document.querySelector(%s) : document.elementFromPoint(%g, %g);
+		if (!chosen) return {error: "scroll target not found"};
+		let el = chosen;
+		while (el) {
+			const style = getComputedStyle(el);
+			if ((el.scrollHeight > el.clientHeight && /^(auto|scroll|overlay)$/.test(style.overflowY)) ||
+				(el.scrollWidth > el.clientWidth && /^(auto|scroll|overlay)$/.test(style.overflowX))) break;
+			el = el.parentElement;
+		}
+		if (!el && !%s) el = document.scrollingElement;
+		if (!el) return {x: %g, y: %g, top: 0, left: 0, scrollable: false};
+		const r = el.getBoundingClientRect();
+		return {x: %s ? Math.max(0, Math.min(innerWidth-1, r.left+r.width/2)) : %g,
+			y: %s ? Math.max(0, Math.min(innerHeight-1, r.top+r.height/2)) : %g,
+			top: el.scrollTop, left: el.scrollLeft, scrollable: true};
+	})()`, wait, jsStringLiteral(selector), jsStringLiteral(selector), px, py,
+		jsStringLiteral(selector), px, py, jsStringLiteral(selector), px, jsStringLiteral(selector), py)
+	value, err := evaluateOn(c, expr, true)
+	if err != nil {
+		return scrollPosition{}, err
+	}
+	obj, ok := value.(map[string]any)
+	if !ok {
+		return scrollPosition{}, fmt.Errorf("scroll returned no target position")
+	}
+	if problem, _ := obj["error"].(string); problem != "" {
+		return scrollPosition{}, fmt.Errorf("scroll: %s", problem)
+	}
+	read := func(key string) (float64, error) {
+		v, ok := obj[key].(float64)
+		if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, fmt.Errorf("scroll returned invalid %s", key)
+		}
+		return v, nil
+	}
+	var out scrollPosition
+	if out.x, err = read("x"); err != nil {
+		return scrollPosition{}, err
+	}
+	if out.y, err = read("y"); err != nil {
+		return scrollPosition{}, err
+	}
+	if out.top, err = read("top"); err != nil {
+		return scrollPosition{}, err
+	}
+	if out.left, err = read("left"); err != nil {
+		return scrollPosition{}, err
+	}
+	out.scrollable, ok = obj["scrollable"].(bool)
+	if !ok {
+		return scrollPosition{}, fmt.Errorf("scroll returned no scrollable flag")
+	}
+	return out, nil
 }
 
 // Extract reads the text content (and, optionally, named attribute values) of
