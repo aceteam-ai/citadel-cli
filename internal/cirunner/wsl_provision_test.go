@@ -122,6 +122,9 @@ func TestWSLRejectsUnsafeTarBeforeImport(t *testing.T) {
 		"[automount]\nenabled=true\n[interop]\nenabled=false\nappendWindowsPath=false\n",
 		"[automount]\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=false\n[boot]\ncommand=echo unsafe\n",
 		"[automount]\nenabled=true\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=false\n",
+		"[automount]\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=false\n[boot] # comment\ncommand=echo unsafe\n",
+		"[automount]\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=false\n[automount] # comment\nenabled=true\n",
+		"\ufeff[automount]\nenabled=true\n[interop]\nenabled=false\nappendWindowsPath=false\n",
 	} {
 		f := &fakeWSL{list: "NAME STATE VERSION\nUbuntu Running 2\n", free: 40 << 30}
 		err := provisionVerifiedWSL(f, WSLProvision{Rootfs: writeWSLFixtureTar(t, conf), InstallDir: t.TempDir()}, 1<<30)
@@ -298,5 +301,24 @@ func TestWSLRootfsStagesVerifiedBytesPrivately(t *testing.T) {
 func TestWSLConfRequiresAllHardening(t *testing.T) {
 	if hardenedWSLConf("[automount]\nenabled=false\n[interop]\nenabled=false\n") {
 		t.Fatal("accepted Windows PATH injection")
+	}
+	good := "[automount]\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=false\n"
+	if !hardenedWSLConf("# full-line comment\r\n" + strings.ReplaceAll(good, "\n", "\r\n")) {
+		t.Fatal("rejected hardened config with full-line comments and CRLF")
+	}
+	for _, suffix := range []string{
+		"[boot] # comment\ncommand=echo unsafe\n",
+		"[automount] ; comment\nenabled=true\n",
+		"unparsed line\n",
+		"[network\n",
+		"[other]\nkey=value\n",
+		"[automount]\nenabled=false # comment\n",
+	} {
+		if hardenedWSLConf(good + suffix) {
+			t.Fatalf("accepted ambiguous WSL config suffix %q", suffix)
+		}
+	}
+	if hardenedWSLConf("\ufeff" + good) {
+		t.Fatal("accepted a leading UTF-8 BOM")
 	}
 }

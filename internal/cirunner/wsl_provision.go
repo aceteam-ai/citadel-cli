@@ -147,28 +147,47 @@ func WSLDistributions(output string) (map[string]string, error) {
 }
 
 func hardenedWSLConf(text string) bool {
+	// Ambiguous input must not make a bootable distro look hardened.
+	if strings.ContainsRune(text, '\ufeff') || strings.ContainsRune(text, '\x00') {
+		return false
+	}
 	section := ""
 	seen := map[string]bool{}
+	sections := map[string]bool{}
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
-			if strings.ContainsAny(section, "[]#;") || section == "boot" {
+		if strings.ContainsAny(line, "#;") {
+			return false
+		}
+		if strings.HasPrefix(line, "[") {
+			if !strings.HasSuffix(line, "]") || strings.Count(line, "[") != 1 || strings.Count(line, "]") != 1 {
 				return false
 			}
+			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			if (section != "automount" && section != "interop") || sections[section] {
+				return false
+			}
+			sections[section] = true
 			continue
 		}
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) == 2 {
-			key := section + "." + strings.ToLower(strings.TrimSpace(parts[0]))
-			if _, duplicate := seen[key]; duplicate {
-				return false
-			}
-			seen[key] = strings.EqualFold(strings.TrimSpace(parts[1]), "false")
+		if section == "" || strings.ContainsAny(line, "[]") {
+			return false
 		}
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) != 2 {
+			return false
+		}
+		key := section + "." + strings.ToLower(strings.TrimSpace(parts[0]))
+		if key != "automount.enabled" && key != "interop.enabled" && key != "interop.appendwindowspath" {
+			return false
+		}
+		if _, duplicate := seen[key]; duplicate {
+			return false
+		}
+		seen[key] = strings.EqualFold(strings.TrimSpace(parts[1]), "false")
 	}
 	return seen["automount.enabled"] && seen["interop.enabled"] && seen["interop.appendwindowspath"]
 }
