@@ -10,6 +10,9 @@ import (
 )
 
 func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[string]any, queue, messageID string) error {
+	if kind == JobTypeCobrowseTask {
+		return s.client.AckFileFetchJob(ctx, queue, messageID)
+	}
 	if kind == JobTypeFileFetch || kind == JobTypeObjectPull || jobprivacy.VNCInputField(kind) != "" {
 		return s.client.AckFileFetchJob(ctx, queue, messageID)
 	}

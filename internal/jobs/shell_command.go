@@ -59,6 +59,10 @@ type ShellRefusal struct {
 	Message string `json:"message"`
 }
 
+// SafeDiagnosticReason identifies a typed node gate refusal without exposing
+// its message, which may otherwise be echoed into retained job diagnostics.
+func (e *ShellRefusal) SafeDiagnosticReason() string { return e.Reason }
+
 // msgWorkflowPasscodeInvalid is the workflow-surface wording for
 // ReasonPasscodeInvalid: a workflow run presents the passcode in its own
 // top-level `passcode` field, not the SHELL_COMMAND payload.
