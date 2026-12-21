@@ -619,3 +619,16 @@ func TestSessionStatusResultCarriesURLAndTitle(t *testing.T) {
 		t.Fatalf("result = %s", out)
 	}
 }
+
+func TestCobrowseSession_FormSchemaRequiresLiveSession(t *testing.T) {
+	if _, err := runSession(t, map[string]string{"action": CobrowseSessionActionFormSchema}); err == nil || !strings.Contains(err.Error(), "session_id") {
+		t.Fatalf("missing session ID accepted: %v", err)
+	}
+	if _, err := runSession(t, map[string]string{"action": CobrowseSessionActionFormSchema, "session_id": "missing"}); err == nil || !strings.Contains(err.Error(), "no such browser session") {
+		t.Fatalf("unknown session accepted: %v", err)
+	}
+	out, err := runSession(t, map[string]string{"action": "capabilities"})
+	if err != nil || !strings.Contains(string(out), "cobrowse.form_schema.v1") || strings.Contains(string(out), "cobrowse.form_fill.v1") {
+		t.Fatalf("schema-only capability missing: %s, %v", out, err)
+	}
+}
