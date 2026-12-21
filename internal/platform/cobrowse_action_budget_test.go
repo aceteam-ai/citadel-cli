@@ -45,6 +45,12 @@ type latencyCDP struct {
 	// callHook answers any method before the default empty result; it runs
 	// outside the fake's lock.
 	callHook func(method string, params map[string]any) (map[string]any, bool)
+	// dialogOn makes one CDP call open a native dialog before its reply.
+	dialogOn             string
+	dialogType           string
+	dialogDismissed      bool
+	dialogViewerDecision bool
+	dialogResponseFirst  bool
 
 	discoveries atomic.Int64
 	dials       atomic.Int64
@@ -194,6 +200,53 @@ func startLatencyCDP(t *testing.T, mutate func(*latencyCDP)) *latencyCDP {
 			time.Sleep(delay)
 			if f.dropOn[msg.Method] {
 				return
+			}
+			f.mu.Lock()
+			dialog := msg.Method == f.dialogOn && f.dialogOn != ""
+			dialogType := f.dialogType
+			if dialogType == "" {
+				dialogType = "alert"
+			}
+			if dialog {
+				f.dialogOn = ""
+			}
+			f.mu.Unlock()
+			if dialog {
+				f.mu.Lock()
+				viewerDecision := f.dialogViewerDecision
+				responseFirst := f.dialogResponseFirst
+				f.mu.Unlock()
+				if responseFirst && !viewerDecision {
+					_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
+				}
+				if conn.WriteJSON(map[string]any{"method": "Page.javascriptDialogOpening", "params": map[string]any{"type": dialogType, "message": "hidden page content"}}) != nil {
+					return
+				}
+				if viewerDecision {
+					_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
+					continue
+				}
+				var answer struct {
+					ID     int            `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				for {
+					if conn.ReadJSON(&answer) != nil {
+						return
+					}
+					if answer.Method == "Page.handleJavaScriptDialog" {
+						break
+					}
+					_ = conn.WriteJSON(map[string]any{"id": answer.ID, "result": map[string]any{}})
+				}
+				f.mu.Lock()
+				f.dialogDismissed = answer.Method == "Page.handleJavaScriptDialog" && answer.Params["accept"] == false
+				f.mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{"id": answer.ID, "result": map[string]any{}})
+				if responseFirst {
+					continue
+				}
 			}
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
 		}
@@ -383,6 +436,95 @@ func TestSuccessfulActionReportsDoneAndEffects(t *testing.T) {
 	}
 	if st.URL != f.url {
 		t.Errorf("url %q", st.URL)
+	}
+}
+
+func TestUnattendedNativeDialogDismissesAndReportsIncomplete(t *testing.T) {
+	for _, kind := range []string{"alert", "confirm", "prompt"} {
+		t.Run(kind, func(t *testing.T) {
+			f := startLatencyCDP(t, func(f *latencyCDP) {
+				f.dialogOn = "Input.insertText"
+				f.dialogType = kind
+				f.focus = "textarea"
+			})
+			m, id := newBudgetSession(t, f)
+			st, err := m.Type(id, "sample")
+			ae, ok := AsActionIncomplete(err)
+			if !ok || !errors.Is(err, errNativeDialog) {
+				t.Fatalf("want incomplete native dialog result, got status=%+v err=%v", st, err)
+			}
+			if st.Done == nil || *st.Done || !ae.Effects.Dispatched {
+				t.Fatalf("dialog action reported success or no dispatch: status=%+v effects=%+v", st, ae.Effects)
+			}
+			f.mu.Lock()
+			dismissed := f.dialogDismissed
+			f.mu.Unlock()
+			if !dismissed || f.count("Page.enable") == 0 {
+				t.Fatal("action connection did not subscribe and dismiss the native dialog")
+			}
+		})
+	}
+}
+
+func TestAttachedViewerKeepsNativeDialogDecision(t *testing.T) {
+	f := startLatencyCDP(t, func(f *latencyCDP) {
+		f.dialogOn = "Input.insertText"
+		f.dialogViewerDecision = true
+		f.focus = "textarea"
+	})
+	m, id := newBudgetSession(t, f)
+	if !m.MarkAttached(id) {
+		t.Fatal("could not attach viewer")
+	}
+	_, err := m.Type(id, "sample")
+	if !errors.Is(err, errNativeDialog) {
+		t.Fatalf("want native dialog interruption, got %v", err)
+	}
+	f.mu.Lock()
+	dismissed := f.dialogDismissed
+	f.mu.Unlock()
+	if dismissed {
+		t.Fatal("agent dismissed a viewer-owned dialog")
+	}
+}
+
+func TestDialogDuringPreActionProbeDoesNotDispatchInput(t *testing.T) {
+	f := startLatencyCDP(t, nil)
+	m, id := newBudgetSession(t, f)
+	f.mu.Lock()
+	f.dialogOn = "Runtime.evaluate"
+	f.mu.Unlock()
+	x, y := 4.0, 5.0
+	_, err := m.Click(id, "", &x, &y)
+	if !errors.Is(err, errNativeDialog) {
+		t.Fatalf("want native dialog interruption, got %v", err)
+	}
+	if f.count("Input.dispatchMouseEvent") != 0 {
+		t.Fatal("input was dispatched after a pre-action dialog")
+	}
+}
+
+func TestUnattendedBeforeUnloadCancelsNavigation(t *testing.T) {
+	for _, responseFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint(responseFirst), func(t *testing.T) {
+			f := startLatencyCDP(t, nil)
+			m, id := newBudgetSession(t, f)
+			f.mu.Lock()
+			f.dialogOn = "Page.navigate"
+			f.dialogType = "beforeunload"
+			f.dialogResponseFirst = responseFirst
+			f.mu.Unlock()
+			_, err := m.Navigate(id, "http://example.test/next")
+			if !errors.Is(err, errNativeDialog) {
+				t.Fatalf("navigation should report the dismissed dialog, got %v", err)
+			}
+			f.mu.Lock()
+			dismissed := f.dialogDismissed
+			f.mu.Unlock()
+			if !dismissed || f.count("Page.navigate") != 1 {
+				t.Fatalf("navigation retried or left dialog open: dismissed=%v", dismissed)
+			}
+		})
 	}
 }
 
