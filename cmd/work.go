@@ -2048,6 +2048,7 @@ func runWork(cmd *cobra.Command, args []string) {
 
 		statusServer := status.NewServer(serverCfg, collector)
 		controlTLSProvider = statusServer.ControlTLS
+		registerCobrowseStageControlRoute(statusServer)
 
 		// Start the vendor-agents probe now that a pull surface exists (aceteam
 		// #8993 S2): async startup probe + hourly timer (CITADEL_AGENTS_PROBE_
