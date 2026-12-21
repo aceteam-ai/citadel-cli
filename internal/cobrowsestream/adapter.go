@@ -74,8 +74,12 @@ func (s managerSession) DecideHeldEffect(id, effectID string, allow bool) string
 	return platform.EffectDecisionFailureReason(s.m.HumanDecideEffect(id, effectID, allow))
 }
 
-func (s managerSession) MarkAttached(id string) bool     { return s.m.MarkAttached(id) }
-func (s managerSession) MarkDetached(id string) bool     { return s.m.MarkDetached(id) }
+func (s managerSession) MarkAttached(id string) bool { return s.m.MarkAttached(id) }
+func (s managerSession) MarkDetached(id string) bool { return s.m.MarkDetached(id) }
+func (s managerSession) StageFile(id, name string, data []byte) (platform.StagedFile, error) {
+	return s.m.StageFile(id, name, data)
+}
+func (s managerSession) CanStageFile(id string) bool     { return s.m.CanStageFile(id) }
 func (s managerSession) ViewerHasControl(id string) bool { return s.m.ViewerHasControl(id) }
 
 // LastActionAt implements SessionActivity. The manager records when the agent
