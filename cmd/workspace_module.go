@@ -37,6 +37,18 @@ func refuseDirectWorkspaceInstall(source string, manifest *catalog.ServiceManife
 // layering restrictions onto catalog compose. A compose merge could retain a
 // catalog host mount, capability, or network declaration.
 func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalog.ContainerRuntime, volume string) ([]byte, error) {
+	return workspaceComposeWithProxy(catalogCompose, config, rt, volume, nil)
+}
+
+// workspaceProxyMount is supplied only by the node-owned guard lifecycle.
+// A desired-state row cannot supply any of these host paths.
+type workspaceProxyMount struct {
+	directory string
+	binary    string
+	canaryURL string
+}
+
+func workspaceComposeWithProxy(catalogCompose []byte, config map[string]string, rt catalog.ContainerRuntime, volume string, proxy *workspaceProxyMount) ([]byte, error) {
 	if !workspaceVolumePattern.MatchString(volume) {
 		return nil, fmt.Errorf("invalid workspace volume name")
 	}
@@ -87,8 +99,15 @@ func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalo
 		}
 		pids = parsed
 	}
-	if egress := config["WORKSPACE_EGRESS"]; egress != "" && egress != "none" {
-		return nil, fmt.Errorf("WORKSPACE_EGRESS requires the workspace egress guard; only none is available")
+	egress := config["WORKSPACE_EGRESS"]
+	if egress != "" && egress != "none" && egress != "public" {
+		return nil, fmt.Errorf("invalid WORKSPACE_EGRESS")
+	}
+	if egress == "public" && (proxy == nil || !filepath.IsAbs(proxy.directory) || !filepath.IsAbs(proxy.binary) || proxy.canaryURL == "") {
+		return nil, fmt.Errorf("WORKSPACE_EGRESS requires a node-owned guard")
+	}
+	if egress != "public" && proxy != nil {
+		return nil, fmt.Errorf("workspace proxy is unavailable with no network")
 	}
 
 	service := map[string]any{
@@ -110,8 +129,28 @@ func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalo
 			"devices": []map[string]any{{"driver": "nvidia", "count": 1, "capabilities": []string{"gpu"}}},
 		}}}
 	}
+	services := map[string]any{workspaceModuleName: service}
+	if proxy != nil {
+		service["environment"] = map[string]string{
+			"HTTP_PROXY": "http://127.0.0.1:3128", "HTTPS_PROXY": "http://127.0.0.1:3128",
+			"ALL_PROXY": "http://127.0.0.1:3128", "NO_PROXY": "localhost,127.0.0.1,::1",
+		}
+		helper := map[string]any{
+			"image": image, "network_mode": "service:" + workspaceModuleName,
+			"depends_on": []string{workspaceModuleName},
+			"entrypoint": []string{"/run/citadel", "workspace-proxy-shim", "/run/workspace/egress.sock", proxy.canaryURL},
+			"user":       fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+			"volumes":    []string{proxy.directory + ":/run/workspace:ro", proxy.binary + ":/run/citadel:ro"},
+			"cap_drop":   []string{"ALL"}, "security_opt": []string{"no-new-privileges:true"},
+			"read_only": true,
+		}
+		if rt.IsPodman() {
+			helper["userns_mode"] = "keep-id"
+		}
+		services["workspace-proxy"] = helper
+	}
 	return yaml.Marshal(map[string]any{
-		"services": map[string]any{workspaceModuleName: service},
+		"services": services,
 		"volumes":  map[string]any{volume: map[string]any{}},
 	})
 }
