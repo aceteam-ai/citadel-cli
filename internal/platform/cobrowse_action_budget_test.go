@@ -51,6 +51,7 @@ type latencyCDP struct {
 	dialogDismissed      bool
 	dialogViewerDecision bool
 	dialogResponseFirst  bool
+	dialogDismissError   bool
 
 	discoveries atomic.Int64
 	dials       atomic.Int64
@@ -244,8 +245,13 @@ func startLatencyCDP(t *testing.T, mutate func(*latencyCDP)) *latencyCDP {
 				}
 				f.mu.Lock()
 				f.dialogDismissed = answer.Method == "Page.handleJavaScriptDialog" && answer.Params["accept"] == false
+				dismissError := f.dialogDismissError
 				f.mu.Unlock()
-				_ = conn.WriteJSON(map[string]any{"id": answer.ID, "result": map[string]any{}})
+				if dismissError {
+					_ = conn.WriteJSON(map[string]any{"id": answer.ID, "error": map[string]any{"message": "dismissal refused"}})
+				} else {
+					_ = conn.WriteJSON(map[string]any{"id": answer.ID, "result": map[string]any{}})
+				}
 				if responseFirst {
 					continue
 				}
@@ -527,6 +533,20 @@ func TestUnattendedBeforeUnloadCancelsNavigation(t *testing.T) {
 				t.Fatalf("navigation retried or left dialog open: dismissed=%v", dismissed)
 			}
 		})
+	}
+}
+
+func TestUnattendedDialogDismissalErrorIsReported(t *testing.T) {
+	f := startLatencyCDP(t, func(f *latencyCDP) {
+		f.dialogOn = "Page.navigate"
+		f.dialogType = "beforeunload"
+		f.dialogResponseFirst = true
+		f.dialogDismissError = true
+	})
+	m, id := newBudgetSession(t, f)
+	_, err := m.Navigate(id, "http://example.test/next")
+	if err == nil || !strings.Contains(err.Error(), "dismiss native browser dialog: CDP error") {
+		t.Fatalf("want dismissal error, got %v", err)
 	}
 }
 

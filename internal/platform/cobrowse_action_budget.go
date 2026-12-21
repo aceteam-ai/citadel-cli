@@ -299,6 +299,9 @@ func (c *cdpConn) CallContext(ctx context.Context, method string, params map[str
 		deadline = callDeadline
 	}
 	_ = c.ws.SetReadDeadline(deadline)
+	originalReplied := false
+	var dismissalID int
+	dismissalAcked := true
 	for {
 		var msg map[string]any
 		if err := c.ws.ReadJSON(&msg); err != nil {
@@ -313,10 +316,12 @@ func (c *cdpConn) CallContext(ctx context.Context, method string, params map[str
 		}
 		if msg["method"] == "Page.javascriptDialogOpening" && c.dialogGuard != nil {
 			c.dialogSeen = true
-			if !c.dialogGuard() {
+			if !c.dialogGuard() && dismissalAcked {
 				c.nextID++
+				dismissalID = c.nextID
+				dismissalAcked = false
 				_ = c.ws.SetWriteDeadline(deadline)
-				if err := c.ws.WriteJSON(map[string]any{"id": c.nextID, "method": "Page.handleJavaScriptDialog", "params": map[string]any{"accept": false}}); err != nil {
+				if err := c.ws.WriteJSON(map[string]any{"id": dismissalID, "method": "Page.handleJavaScriptDialog", "params": map[string]any{"accept": false}}); err != nil {
 					c.failed = true
 					return nil, fmt.Errorf("dismiss native browser dialog: %w", err)
 				}
@@ -324,14 +329,31 @@ func (c *cdpConn) CallContext(ctx context.Context, method string, params map[str
 			continue
 		}
 		idv, ok := msg["id"]
-		if !ok || fmt.Sprint(idv) != fmt.Sprint(id) {
+		if !ok {
 			continue
 		}
-		if e, ok := msg["error"]; ok {
-			return nil, fmt.Errorf("CDP error: %v", e)
+		if dismissalID != 0 && fmt.Sprint(idv) == fmt.Sprint(dismissalID) {
+			if e, ok := msg["error"]; ok {
+				return nil, fmt.Errorf("dismiss native browser dialog: CDP error: %v", e)
+			}
+			dismissalAcked = true
+			if originalReplied {
+				return nil, errNativeDialog
+			}
+			continue
+		}
+		if fmt.Sprint(idv) != fmt.Sprint(id) {
+			continue
+		}
+		if c.dialogSeen && !dismissalAcked {
+			originalReplied = true
+			continue
 		}
 		if c.dialogSeen {
 			return nil, errNativeDialog
+		}
+		if e, ok := msg["error"]; ok {
+			return nil, fmt.Errorf("CDP error: %v", e)
 		}
 		if res, ok := msg["result"].(map[string]any); ok {
 			return res, nil
