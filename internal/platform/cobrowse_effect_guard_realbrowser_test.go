@@ -176,6 +176,14 @@ func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	}) {
 		t.Fatal("POST did not enter the held table")
 	}
+	// This ordinary form fixture used three scripted inputs: focus, type,
+	// submit. It produced one human effect decision instead of three
+	// per-action approvals. This is fixture evidence, not a site-wide rate.
+	const formActions = 3
+	if status, ok := m.SessionStatus(st.ID); !ok || len(status.HeldEffects) != 1 || len(status.HeldEffects) >= formActions {
+		t.Fatalf("form flow did not reduce approval count: status=%+v", status)
+	}
+	t.Logf("ordinary form fixture: %d scripted actions, 1 held effect, versus %d per-action approvals", formActions, formActions)
 	if posts.Load() != 0 {
 		t.Fatalf("POST escaped before approval: %d", posts.Load())
 	}
