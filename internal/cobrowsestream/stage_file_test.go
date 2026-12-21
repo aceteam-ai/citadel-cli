@@ -6,8 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
@@ -18,6 +21,8 @@ type stageSession struct {
 	calls  int
 	lastID string
 }
+
+func (s *stageSession) CanStageFile(id string) bool { return id == "cb-owner" }
 
 func (s *stageSession) StageFile(id, name string, data []byte) (platform.StagedFile, error) {
 	s.calls++
@@ -110,5 +115,81 @@ func TestDirectSessionStageFile(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized file status = %d", resp.StatusCode)
+	}
+}
+
+type watchedBody struct {
+	read bool
+}
+
+func (b *watchedBody) Read(p []byte) (int, error) {
+	b.read = true
+	return 0, io.EOF
+}
+
+func (b *watchedBody) Close() error { return nil }
+
+func TestDirectSessionStageFileRejectsUnknownSessionBeforeRead(t *testing.T) {
+	srv := NewServer(Config{FilesAllowed: func() bool { return true }}, &stageSession{})
+	body := &watchedBody{}
+	r := httptest.NewRequest(http.MethodPost, StageFilePath+"?id=unknown&name=a.pdf", nil)
+	r.Body = body
+	r.Header.Set("Content-Type", "application/octet-stream")
+	w := httptest.NewRecorder()
+	srv.handleStageFile(w, r)
+	if w.Code != http.StatusConflict || body.read {
+		t.Fatalf("status = %d, body read = %t", w.Code, body.read)
+	}
+}
+
+type heldBody struct {
+	once    sync.Once
+	reading chan struct{}
+	release chan struct{}
+}
+
+func (b *heldBody) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.reading)
+		<-b.release
+	})
+	return 0, io.EOF
+}
+
+func (b *heldBody) Close() error { return nil }
+
+func TestDirectSessionStageFileBoundsConcurrentReads(t *testing.T) {
+	srv := NewServer(Config{FilesAllowed: func() bool { return true }}, &stageSession{})
+	start := func(body io.ReadCloser) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, StageFilePath+"?id=cb-owner&name=a.pdf", nil)
+		r.Body = body
+		r.Header.Set("Content-Type", "application/octet-stream")
+		return r
+	}
+	var held []*heldBody
+	var done []chan int
+	for range maxConcurrentStageFiles {
+		body := &heldBody{reading: make(chan struct{}), release: make(chan struct{})}
+		result := make(chan int, 1)
+		held = append(held, body)
+		done = append(done, result)
+		go func() {
+			w := httptest.NewRecorder()
+			srv.handleStageFile(w, start(body))
+			result <- w.Code
+		}()
+		<-body.reading
+	}
+	blocked := &watchedBody{}
+	w := httptest.NewRecorder()
+	srv.handleStageFile(w, start(blocked))
+	if w.Code != http.StatusTooManyRequests || blocked.read {
+		t.Fatalf("status = %d, rejected body read = %t", w.Code, blocked.read)
+	}
+	for i, body := range held {
+		close(body.release)
+		if code := <-done[i]; code != http.StatusBadRequest {
+			t.Fatalf("held request status = %d", code)
+		}
 	}
 }

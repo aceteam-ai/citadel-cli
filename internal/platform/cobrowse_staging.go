@@ -205,6 +205,22 @@ func (s *cobrowseSession) removeStagingDir() error {
 	return nil
 }
 
+// CanStageFile is a preflight for direct uploads. StageFile repeats its checks
+// under its own locks because a session may stop after this returns.
+func (m *CobrowseSessionManager) CanStageFile(id string) bool {
+	s, err := m.sessionForAction(id)
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	running := s.proc != nil
+	s.mu.Unlock()
+	s.stageMu.Lock()
+	open := !s.stageClosed
+	s.stageMu.Unlock()
+	return running && open
+}
+
 // StageFile writes data into the session's staging dir as name. It is
 // create-only (an existing name is refused, never overwritten) and never
 // follows a symlink at the leaf. It does not touch the browser, so it works

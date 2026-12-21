@@ -193,7 +193,8 @@ type Server struct {
 	extraListeners []net.Listener
 	// active maps a session id to the live viewer's claim so a second viewer of
 	// the same session is refused, and so Stop can proactively drop live viewers.
-	active map[string]*viewerClaim
+	active     map[string]*viewerClaim
+	stageSlots chan struct{}
 
 	activeConns int64
 	totalConns  int64
@@ -203,10 +204,11 @@ type Server struct {
 func NewServer(cfg Config, session Session) *Server {
 	cfg.applyDefaults()
 	s := &Server{
-		cfg:     cfg,
-		session: session,
-		logger:  &stdLogger{l: log.New(os.Stderr, "[cobrowse-stream] ", log.LstdFlags)},
-		active:  make(map[string]*viewerClaim),
+		cfg:        cfg,
+		session:    session,
+		logger:     &stdLogger{l: log.New(os.Stderr, "[cobrowse-stream] ", log.LstdFlags)},
+		active:     make(map[string]*viewerClaim),
+		stageSlots: make(chan struct{}, maxConcurrentStageFiles),
 	}
 	s.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,

@@ -15,8 +15,12 @@ import (
 // writes, metadata audit, and teardown.
 type FileStagingSession interface {
 	Session
+	CanStageFile(id string) bool
 	StageFile(id, name string, data []byte) (platform.StagedFile, error)
 }
+
+// Two uploads can each hold the maximum file size while their bodies are read.
+const maxConcurrentStageFiles = 2
 
 func (s *Server) handleStageFile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -44,6 +48,17 @@ func (s *Server) handleStageFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.ContentLength > platform.MaxCobrowseStagedFileBytes {
 		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	select {
+	case s.stageSlots <- struct{}{}:
+		defer func() { <-s.stageSlots }()
+	default:
+		http.Error(w, "file staging busy", http.StatusTooManyRequests)
+		return
+	}
+	if !stage.CanStageFile(id) {
+		http.Error(w, "session file staging refused", http.StatusConflict)
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, platform.MaxCobrowseStagedFileBytes+1))
