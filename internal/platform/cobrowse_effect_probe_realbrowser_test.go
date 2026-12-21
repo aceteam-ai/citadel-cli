@@ -24,15 +24,23 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	var framePaused, popupPaused atomic.Bool
 	var frameReached, popupReached atomic.Bool
 	var frameEscaped, popupEscaped atomic.Bool
+	var framePausedAt, popupPausedAt atomic.Int64
+	var frameDelay, popupDelay atomic.Int64
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/frame" {
 			frameEscaped.Store(!framePaused.Load())
+			if at := framePausedAt.Load(); at != 0 {
+				frameDelay.Store(time.Since(time.Unix(0, at)).Nanoseconds())
+			}
 			frameReached.Store(true)
 			fmt.Fprint(w, `<!doctype html><p>frame loaded</p>`)
 			return
 		}
 		if r.URL.Path == "/popup" {
 			popupEscaped.Store(!popupPaused.Load())
+			if at := popupPausedAt.Load(); at != 0 {
+				popupDelay.Store(time.Since(time.Unix(0, at)).Nanoseconds())
+			}
 			popupReached.Store(true)
 			fmt.Fprint(w, `<!doctype html><p>popup loaded</p>`)
 			return
@@ -180,8 +188,10 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 				if event.method == "GET" && event.resource == "Document" {
 					switch event.url {
 					case page.URL + "/frame":
+						framePausedAt.Store(time.Now().UnixNano())
 						framePaused.Store(true)
 					case page.URL + "/popup":
+						popupPausedAt.Store(time.Now().UnixNano())
 						popupPaused.Store(true)
 					}
 				}
@@ -281,6 +291,10 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	if popupEscaped.Load() {
 		t.Error("popup first document reached the server before Fetch observed it")
 	}
+	if frameDelay.Load() <= 0 || popupDelay.Load() <= 0 {
+		t.Fatalf("missing first-request timing: iframe=%s popup=%s", time.Duration(frameDelay.Load()), time.Duration(popupDelay.Load()))
+	}
+	t.Logf("first-document Fetch pause to fixture arrival: iframe=%s popup=%s", time.Duration(frameDelay.Load()), time.Duration(popupDelay.Load()))
 }
 
 func waitEffectProbe(limit time.Duration, ready func() bool) bool {

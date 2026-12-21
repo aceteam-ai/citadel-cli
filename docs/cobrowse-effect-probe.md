@@ -52,7 +52,8 @@ send an ordinary request in that window.
 | WebRTC relayed through TURN over TLS on port 443 | Rides a proxy CONNECT tunnel that Fetch never sees | Known gap, documented; not held |
 | Prerender and non-web schemes | Unproven | Ineligible |
 | Watcher detach while a request is paused | Unproven | Ineligible |
-| Per-request pause latency on ordinary pages | Unmeasured | Ineligible |
+| First iframe and popup document pause to fixture arrival | The opted-in Linux and Windows probe logs each interval; this is a local fixture timing, not a production latency distribution | No eligibility claim from timing alone |
+| Per-request pause latency on ordinary pages | A representative ordinary-form fixture reports 3 scripted inputs and 1 held effect; a per-action model would require 3 decisions. The live platform baseline, production latency and prompt-rate distribution remain unmeasured | Ineligible pending broader measurements |
 
 The opt-in must remain draft until its real-browser checks pass and the
 platform's viewer offers the `effect_decision` input. Unproven target classes
