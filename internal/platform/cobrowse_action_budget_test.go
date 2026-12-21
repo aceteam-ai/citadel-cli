@@ -161,6 +161,8 @@ func startLatencyCDP(t *testing.T, mutate func(*latencyCDP)) *latencyCDP {
 				}
 				switch {
 				case hooked:
+				case strings.Contains(expr, "const chosen ="):
+					val = map[string]any{"x": 10.0, "y": 10.0, "top": f.scrollY, "left": 0.0, "scrollable": true}
 				case strings.Contains(expr, "window.scrollX"):
 					f.probes++
 					if f.probes == 1 && f.stallFirstProbe > 0 {
@@ -792,8 +794,12 @@ func TestHandoffDuringInputSkipsReadBack(t *testing.T) {
 			if ae.Status.Done == nil || *ae.Status.Done {
 				t.Fatalf("status done = %v, want false", ae.Status.Done)
 			}
-			if n := f.count("Runtime.evaluate"); n != 1 {
-				t.Fatalf("%d evaluations; want only the pre-action probe after handoff", n)
+			want := 1
+			if name == "scroll" {
+				want++
+			} // target-container snapshot before the wheel
+			if n := f.count("Runtime.evaluate"); n != want {
+				t.Fatalf("%d evaluations; want %d pre-input reads and none after handoff", n, want)
 			}
 		})
 	}
