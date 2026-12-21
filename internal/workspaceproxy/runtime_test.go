@@ -7,11 +7,31 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+var pinnedWorkspaceImage = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-fA-F]{64}$`)
+
+func TestPinnedWorkspaceImage(t *testing.T) {
+	for _, tc := range []struct {
+		image string
+		valid bool
+	}{
+		{"registry.example/workspace@sha256:" + strings.Repeat("a", 64), true},
+		{"registry.example/workspace:latest", false},
+		{"registry.example/workspace@sha256:", false},
+		{"registry.example/workspace@sha256:xyz", false},
+		{"-bad@sha256:" + strings.Repeat("a", 64), false},
+	} {
+		if got := pinnedWorkspaceImage.MatchString(tc.image); got != tc.valid {
+			t.Errorf("image %q: valid=%v, want %v", tc.image, got, tc.valid)
+		}
+	}
+}
 
 // This opt-in fixture verifies that an unprivileged helper inside a networkless
 // container can reach an owner-only node socket. The release gate remains held
@@ -26,8 +46,11 @@ func TestRuntimeSocketCanary(t *testing.T) {
 	}
 	image := os.Getenv("WORKSPACE_PROXY_RUNTIME_IMAGE")
 	binary := os.Getenv("WORKSPACE_PROXY_BINARY")
-	if image == "" || binary == "" || !filepath.IsAbs(binary) {
+	if !pinnedWorkspaceImage.MatchString(image) || binary == "" || !filepath.IsAbs(binary) {
 		t.Fatal("a pinned image and absolute static Citadel binary are required")
+	}
+	if os.Getuid() <= 0 || os.Getgid() <= 0 {
+		t.Fatal("runtime fixture requires a non-root UID and GID")
 	}
 	if _, err := os.Stat(binary); err != nil {
 		t.Fatal(err)
@@ -35,12 +58,20 @@ func TestRuntimeSocketCanary(t *testing.T) {
 	if _, err := exec.LookPath(engine); err != nil {
 		t.Fatal(err)
 	}
+	if engine == "podman" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		rootless, err := exec.CommandContext(ctx, "podman", "info", "--format", "{{.Host.Security.Rootless}}").Output()
+		if err != nil || strings.TrimSpace(string(rootless)) != "true" {
+			t.Fatalf("Podman runtime fixture requires rootless Podman: %v", err)
+		}
+	}
 
 	guard, err := StartNodeGuard(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer guard.Close()
+	t.Cleanup(guard.Close)
 	info, err := os.Stat(guard.Directory())
 	if err != nil || info.Mode().Perm() != 0700 {
 		t.Fatalf("guard directory lost owner-only mode: %v, %v", info, err)
@@ -56,13 +87,14 @@ func TestRuntimeSocketCanary(t *testing.T) {
 	uid := strconv.Itoa(os.Getuid())
 	gid := strconv.Itoa(os.Getgid())
 	name := fmt.Sprintf("workspace-proxy-fixture-%d", time.Now().UnixNano())
-	args := []string{"run", "--rm", "--name", name, "--network", "none", "--user", uid + ":" + gid}
+	args := []string{"run", "--rm", "--name", name, "--network", "none", "--user", uid + ":" + gid,
+		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only"}
 	if engine == "podman" {
 		args = append(args, "--userns=keep-id")
 	}
 	args = append(args,
-		"--volume", guard.Directory()+":/run/workspace:ro",
-		"--volume", binary+":/run/citadel:ro",
+		"--mount", "type=bind,src="+guard.Directory()+",dst=/run/workspace,readonly",
+		"--mount", "type=bind,src="+binary+",dst=/run/citadel,readonly",
 		"--entrypoint", "/run/citadel", image,
 		"workspace-proxy-shim", "/run/workspace/egress.sock", guard.CanaryURL(),
 	)
