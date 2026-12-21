@@ -491,25 +491,33 @@ func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus
 	if err := p.check(); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), CobrowseActionDeadline)
-	defer cancel()
-	conn, err := openCDPConn(ctx, p)
-	if err != nil {
-		return CobrowseSessionStatus{}, err
-	}
-	defer conn.Close()
-	if err := conn.enableDialogGuard(ctx, s.viewerAttached); err != nil {
-		return CobrowseSessionStatus{}, err
-	}
-	s.noteEffectDispatch()
-	if _, err := conn.Call("Page.navigate", map[string]any{"url": url}); err != nil {
-		return CobrowseSessionStatus{}, err
-	}
-	// A beforeunload event can follow Page.navigate's response. Read one more
-	// command on this connection before reporting success so the dialog guard
-	// can dismiss and report that interruption.
-	if _, err := conn.Call("Page.getFrameTree", nil); err != nil {
-		return CobrowseSessionStatus{}, err
+	if p.refused {
+		// Navigation away is the only command allowed on a refused page.
+		// Subscribing to its dialog events would expose that page's contents.
+		s.noteEffectDispatch()
+		if _, err := p.cdp("Page.navigate", map[string]any{"url": url}); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), CobrowseActionDeadline)
+		defer cancel()
+		conn, err := openCDPConn(ctx, p)
+		if err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		defer conn.Close()
+		if err := conn.enableDialogGuard(ctx, s.viewerAttached); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		s.noteEffectDispatch()
+		if _, err := conn.Call("Page.navigate", map[string]any{"url": url}); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		// A beforeunload event can follow Page.navigate's response. Read one
+		// more command before reporting success so it can be dismissed.
+		if _, err := conn.Call("Page.getFrameTree", nil); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
 	}
 	if p.refused {
 		// Nothing is read from the refused page. Wait for the browser to report
