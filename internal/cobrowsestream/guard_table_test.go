@@ -69,9 +69,11 @@ func TestLocalhostRequestAllowedTable(t *testing.T) {
 		{"loopback origin", lo, "127.0.0.1:40000", "localhost:5911", "https://example.com", false},
 		{"loopback ipv6", lo6, "[::1]:40000", "localhost:5911", "", true},
 
-		// Mesh listener from a remote peer: unchanged (mesh is the trust boundary).
-		{"mesh remote peer any host origin", mesh, "100.64.0.9:40000", "100.64.0.5:5911", "https://example.com", true},
+		// A remote mesh relay sends no Origin, while browser WebSockets do.
+		{"mesh remote peer browser origin", mesh, "100.64.0.9:40000", "100.64.0.5:5911", "https://example.com", false},
 		{"mesh remote peer no host", mesh, "100.64.0.9:40000", "", "", true},
+		{"session bridge browser origin", mesh, "10.88.0.2:40000", "100.64.0.5:5911", "https://example.com", false},
+		{"session bridge no origin", mesh, "10.88.0.2:40000", "100.64.0.5:5911", "", true},
 		{"mesh unparseable remote", mesh, "not-an-address", "100.64.0.5:5911", "", true},
 
 		// #1872 P1: mesh listener dialed by the node itself (remote IP == local

@@ -210,10 +210,8 @@ func NewServer(cfg Config, session Session) *Server {
 	s.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
 		WriteBufferSize: 64 * 1024,
-		// Mesh-only exposure: the tsnet listener is the trust boundary, so accept
-		// any origin (CLI/native clients send none). The localhost listener is
-		// stricter: Start wraps the route in guardLocalhost, which refuses any
-		// Origin and any Host other than loopback:<port> before this runs.
+		// Start wraps both listeners in guardLocalhost, which refuses browser
+		// Origin before this upgrade. Mounted handlers supply their own policy.
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
 	return s

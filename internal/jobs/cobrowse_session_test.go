@@ -23,6 +23,25 @@ func TestCobrowseSession_MissingAction(t *testing.T) {
 	}
 }
 
+func TestCobrowseSession_AdvertisesEgressGuard(t *testing.T) {
+	out, err := runSession(t, map[string]string{"action": "capabilities"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Features []string `json:"features"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, feature := range got.Features {
+		if feature == "egress_guard" {
+			return
+		}
+	}
+	t.Fatalf("egress_guard missing from capabilities: %v", got.Features)
+}
+
 func TestCobrowseSession_UnknownAction(t *testing.T) {
 	_, err := runSession(t, map[string]string{"action": "frobnicate"})
 	if err == nil {
