@@ -1,0 +1,114 @@
+package cobrowsestream
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
+)
+
+type stageSession struct {
+	fakeSession
+	calls  int
+	lastID string
+}
+
+func (s *stageSession) StageFile(id, name string, data []byte) (platform.StagedFile, error) {
+	s.calls++
+	s.lastID = id
+	if id != "cb-owner" {
+		return platform.StagedFile{}, errors.New("no such session")
+	}
+	hash := sha256.Sum256(data)
+	return platform.StagedFile{Name: name, Size: int64(len(data)), SHA256: hex.EncodeToString(hash[:])}, nil
+}
+
+func TestDirectSessionStageFile(t *testing.T) {
+	allowed := true
+	sess := &stageSession{}
+	srv := NewServer(Config{Port: 0, FilesAllowed: func() bool { return allowed }}, sess)
+	srv.SetSilent()
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	endpoint := "http://" + srv.BoundAddr() + StageFilePath
+	post := func(id, name string, data []byte, contentType string, origin bool) *http.Response {
+		t.Helper()
+		u := endpoint + "?id=" + url.QueryEscape(id) + "&name=" + url.QueryEscape(name)
+		req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", contentType)
+		if origin {
+			req.Header.Set("Origin", "https://untrusted.example")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	resp := post("cb-owner", "filing.pdf", []byte("private bytes"), "application/octet-stream", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stage status = %d", resp.StatusCode)
+	}
+	var got platform.StagedFile
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("private bytes"))
+	if got.Name != "filing.pdf" || got.Size != 13 || got.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("stage metadata = %+v", got)
+	}
+
+	for _, tc := range []struct {
+		name, id, fileName, contentType string
+		origin                          bool
+		want                            int
+	}{
+		{"other session", "cb-other", "a.pdf", "application/octet-stream", false, http.StatusConflict},
+		{"invalid name", "cb-owner", "../a.pdf", "application/octet-stream", false, http.StatusBadRequest},
+		{"empty session", "", "a.pdf", "application/octet-stream", false, http.StatusBadRequest},
+		{"wrong type", "cb-owner", "a.pdf", "text/plain", false, http.StatusUnsupportedMediaType},
+		{"browser origin", "cb-owner", "a.pdf", "application/octet-stream", true, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := post(tc.id, tc.fileName, []byte("x"), tc.contentType, tc.origin)
+			if resp.StatusCode != tc.want {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+		})
+	}
+	allowed = false
+	if resp := post("cb-owner", "a.pdf", []byte("x"), "application/octet-stream", false); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("files off status = %d", resp.StatusCode)
+	}
+	allowed = true
+	if resp := post("cb-owner", "a.pdf", nil, "application/octet-stream", false); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty file status = %d", resp.StatusCode)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, endpoint+"?id=cb-owner&name=a.pdf", bytes.NewReader(bytes.Repeat([]byte("x"), platform.MaxCobrowseStagedFileBytes+1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized file status = %d", resp.StatusCode)
+	}
+}

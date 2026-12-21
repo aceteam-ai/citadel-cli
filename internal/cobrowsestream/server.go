@@ -118,12 +118,13 @@ func (n *noOpLogger) Printf(format string, v ...interface{}) {}
 
 // Config configures the co-browse stream server.
 type Config struct {
-	Host      string // bind host (default "127.0.0.1")
-	Port      int    // bind port (default services.CobrowseStreamPort, see cmd wiring)
-	Quality   int    // JPEG quality 1-100 (default 60)
-	MaxWidth  int    // screencast max width in px (default 1280)
-	MaxHeight int    // screencast max height in px (default 720)
-	EveryNth  int    // capture every Nth frame at the source (default 1)
+	Host         string      // bind host (default "127.0.0.1")
+	Port         int         // bind port (default services.CobrowseStreamPort, see cmd wiring)
+	FilesAllowed func() bool // live node Files permission; unset denies direct staging
+	Quality      int         // JPEG quality 1-100 (default 60)
+	MaxWidth     int         // screencast max width in px (default 1280)
+	MaxHeight    int         // screencast max height in px (default 720)
+	EveryNth     int         // capture every Nth frame at the source (default 1)
 	// MaxFPS caps frames sent per second while the stream is ACTIVE (the viewer
 	// sent input in the last 30s, or an agent session action ran in the last
 	// 5s). Default 10. A stream start may cap it further with a max_fps hint.
@@ -279,6 +280,7 @@ func (s *Server) Start() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(StreamPath, s.guardLocalhost(s.handleStream))
+	mux.HandleFunc(StageFilePath, s.guardLocalhost(s.handleStageFile))
 	// /health is guarded too (citadel-cli#1872): a DNS-rebinding page or a
 	// browser on the node must not read {"active":N}. Remote mesh peers still
 	// pass, exactly as for the stream route.
