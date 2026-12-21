@@ -15,13 +15,22 @@ func TestPreviewFormFieldNames(t *testing.T) {
 		want                    []string
 	}{
 		{"urlencoded", "application/x-www-form-urlencoded; charset=UTF-8", "email=private%40example.test&csrf_token=secret&email=again", []string{"csrf_token", "email"}},
+		{"encoded name", "application/x-www-form-urlencoded", "first+name=value", []string{"first name"}},
 		{"json is not a form", "application/json", `{"password":"secret"}`, nil},
+		{"json with form content type", "application/x-www-form-urlencoded", `{"password":"secret"}`, nil},
+		{"raw token with form content type", "application/x-www-form-urlencoded", "private-token", nil},
+		{"valueless second segment", "application/x-www-form-urlencoded", "name=value&private-token", nil},
+		{"empty segment", "application/x-www-form-urlencoded", "name=value&", nil},
+		{"semicolon separator", "application/x-www-form-urlencoded", "name=value;private-token", nil},
 		{"unknown encoding", "", "password=secret", nil},
 		{"malformed escape", "application/x-www-form-urlencoded", "name=%zz", nil},
+		{"malformed name escape", "application/x-www-form-urlencoded", "na%zzme=value", nil},
 		{"oversized", "application/x-www-form-urlencoded", "name=" + strings.Repeat("x", maxPreviewBodyBytes), nil},
 		{"oversized name", "application/x-www-form-urlencoded", strings.Repeat("x", maxPreviewFieldBytes+1) + "=value", nil},
 		{"control name", "application/x-www-form-urlencoded", "bad%0Aname=value", nil},
 		{"format name", "application/x-www-form-urlencoded", "bad%E2%80%AEname=value", nil},
+		{"line separator name", "application/x-www-form-urlencoded", "bad%E2%80%A8name=value", nil},
+		{"paragraph separator name", "application/x-www-form-urlencoded", "bad%E2%80%A9name=value", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := previewFormFieldNames(tc.contentType, []byte(tc.body)); !reflect.DeepEqual(got, tc.want) {

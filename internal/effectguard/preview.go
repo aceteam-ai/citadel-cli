@@ -49,12 +49,16 @@ func previewFormFieldNames(contentType string, body []byte) []string {
 	}
 	switch mediaType {
 	case "application/x-www-form-urlencoded":
-		values, err := url.ParseQuery(string(body))
-		if err != nil {
-			return nil
-		}
-		for name := range values {
-			if !add(name) {
+		for _, pair := range strings.Split(string(body), "&") {
+			if strings.Contains(pair, ";") {
+				return nil
+			}
+			rawName, rawValue, ok := strings.Cut(pair, "=")
+			if !ok || !validPreviewValueEscapes(rawValue) {
+				return nil
+			}
+			name, err := url.QueryUnescape(rawName)
+			if err != nil || !add(name) {
 				return nil
 			}
 		}
@@ -88,12 +92,31 @@ func previewFormFieldNames(contentType string, body []byte) []string {
 	return out
 }
 
+// Check value escapes without decoding or retaining the value. A malformed
+// form must not produce a partial field-name preview.
+func validPreviewValueEscapes(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] != '%' {
+			continue
+		}
+		if i+2 >= len(value) || !previewHex(value[i+1]) || !previewHex(value[i+2]) {
+			return false
+		}
+		i += 2
+	}
+	return true
+}
+
+func previewHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
 func validPreviewFieldName(name string) bool {
 	if len(name) == 0 || len(name) > maxPreviewFieldBytes || !utf8.ValidString(name) || strings.TrimSpace(name) == "" {
 		return false
 	}
 	for _, r := range name {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			return false
 		}
 	}

@@ -2,6 +2,11 @@ package platform
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +26,43 @@ func TestEffectContentTypeRequiresOneStringHeader(t *testing.T) {
 		if got := effectContentType(tc.headers); got != tc.want {
 			t.Fatalf("content type = %q, want %q", got, tc.want)
 		}
+	}
+}
+
+func TestViewerHeldEffectsOnlyCalledByStream(t *testing.T) {
+	callers := 0
+	err := filepath.WalkDir("..", func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			return err
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			selector, ok := call.Fun.(*ast.SelectorExpr)
+			if ok && selector.Sel.Name == "ViewerHeldEffects" {
+				callers++
+				if !strings.HasPrefix(filepath.ToSlash(path), "../cobrowsestream/") {
+					t.Errorf("viewer preview called outside cobrowsestream: %s", path)
+				}
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if callers == 0 {
+		t.Fatal("viewer preview has no stream caller")
 	}
 }
 
@@ -56,6 +98,11 @@ func TestViewerHeldEffectsRequiresAttachedHealthyCurrentSession(t *testing.T) {
 	if strings.Contains(string(b), "account") || strings.Contains(string(b), "private-value") || strings.Contains(string(b), "/private") {
 		t.Fatalf("status exposed viewer preview: %s", b)
 	}
+	s.explicitHandoff = true
+	if offers, active := m.ViewerHeldEffects("session"); active || len(offers) != 0 {
+		t.Fatalf("explicit handoff exposed preview: %+v, active=%v", offers, active)
+	}
+	s.explicitHandoff = false
 	s.generation++
 	if offers, _ := m.ViewerHeldEffects("session"); len(offers) != 0 {
 		t.Fatalf("replaced target exposed old preview: %+v", offers)
