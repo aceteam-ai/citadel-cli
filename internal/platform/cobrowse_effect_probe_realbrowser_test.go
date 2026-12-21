@@ -26,14 +26,14 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	var frameEscaped, popupEscaped atomic.Bool
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/frame" {
-			frameReached.Store(true)
 			frameEscaped.Store(!framePaused.Load())
+			frameReached.Store(true)
 			fmt.Fprint(w, `<!doctype html><p>frame loaded</p>`)
 			return
 		}
 		if r.URL.Path == "/popup" {
-			popupReached.Store(true)
 			popupEscaped.Store(!popupPaused.Load())
+			popupReached.Store(true)
 			fmt.Fprint(w, `<!doctype html><p>popup loaded</p>`)
 			return
 		}
