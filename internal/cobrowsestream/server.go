@@ -121,8 +121,8 @@ type Config struct {
 	Host      string // bind host (default "127.0.0.1")
 	Port      int    // bind port (default services.CobrowseStreamPort, see cmd wiring)
 	Quality   int    // JPEG quality 1-100 (default 60)
-	MaxWidth  int    // screencast max width in px (default 1280)
-	MaxHeight int    // screencast max height in px (default 720)
+	MaxWidth  int    // screencast max width in px (default 1440)
+	MaxHeight int    // screencast max height in px (default 900)
 	EveryNth  int    // capture every Nth frame at the source (default 1)
 	// MaxFPS caps frames sent per second while the stream is ACTIVE (the viewer
 	// sent input in the last 30s, or an agent session action ran in the last
@@ -156,10 +156,10 @@ func (c *Config) applyDefaults() {
 		c.Quality = 60
 	}
 	if c.MaxWidth <= 0 {
-		c.MaxWidth = 1280
+		c.MaxWidth = 1440
 	}
 	if c.MaxHeight <= 0 {
-		c.MaxHeight = 720
+		c.MaxHeight = 900
 	}
 	if c.EveryNth <= 0 {
 		c.EveryNth = 1
