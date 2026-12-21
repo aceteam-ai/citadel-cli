@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,7 +20,12 @@ type hostWSL struct{}
 func (hostWSL) Run(args ...string) (string, error) {
 	command := exec.Command("wsl.exe", args...)
 	command.Env = append(os.Environ(), "WSL_UTF8=1")
-	output, err := command.CombinedOutput()
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	output, err := command.Output()
+	if err != nil && stderr.Len() > 0 {
+		err = fmt.Errorf("%w: %s", err, strings.TrimSpace(platform.DecodeWindowsOutput(stderr.Bytes())))
+	}
 	return platform.DecodeWindowsOutput(output), err
 }
 
@@ -77,12 +83,12 @@ func ciProvisionState() cirunner.ProvisionState {
 	if err != nil || distros[cirunner.CIDistro] != "2" {
 		return cirunner.ProvisionState{Status: cirunner.ProvisionMissing, Command: command, Detail: "the dedicated CI WSL2 distro is missing"}
 	}
+	if err := cirunner.OwnsWSLDistro(hostWSL{}, dir); err != nil {
+		return cirunner.ProvisionState{Status: cirunner.ProvisionMissing, Command: command, Detail: "the CI WSL2 distro is not owned by this installation"}
+	}
 	conf, err := (hostWSL{}).Run("-d", cirunner.CIDistro, "-u", "root", "--exec", "cat", "/etc/wsl.conf")
 	if err != nil || !cirunner.HardenedWSLConf(conf) {
 		return cirunner.ProvisionState{Status: cirunner.ProvisionMissing, Command: command, Detail: "the CI WSL2 distro is not hardened"}
-	}
-	if err := cirunner.OwnsWSLDistro(hostWSL{}, dir); err != nil {
-		return cirunner.ProvisionState{Status: cirunner.ProvisionMissing, Command: command, Detail: "the CI WSL2 distro is not owned by this installation"}
 	}
 	return cirunner.ProvisionState{Status: cirunner.ProvisionReady}
 }

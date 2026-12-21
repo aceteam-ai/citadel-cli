@@ -1,9 +1,11 @@
 package cirunner
 
 import (
+	"archive/tar"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -147,20 +149,69 @@ func hardenedWSLConf(text string) bool {
 	section := ""
 	seen := map[string]bool{}
 	for _, raw := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(strings.SplitN(raw, "#", 2)[0])
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.ToLower(strings.Trim(line, "[]"))
+			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			if strings.ContainsAny(section, "[]#;") || section == "boot" {
+				return false
+			}
 			continue
 		}
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) == 2 {
-			seen[section+"."+strings.ToLower(strings.TrimSpace(parts[0]))] = strings.EqualFold(strings.TrimSpace(parts[1]), "false")
+			key := section + "." + strings.ToLower(strings.TrimSpace(parts[0]))
+			if _, duplicate := seen[key]; duplicate {
+				return false
+			}
+			seen[key] = strings.EqualFold(strings.TrimSpace(parts[1]), "false")
 		}
 	}
 	return seen["automount.enabled"] && seen["interop.enabled"] && seen["interop.appendwindowspath"]
 }
 
 func HardenedWSLConf(text string) bool { return hardenedWSLConf(text) }
+
+// verifyStagedWSLConf checks the signed archive before WSL can boot it.
+func verifyStagedWSLConf(archivePath string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	r := tar.NewReader(f)
+	found := false
+	for {
+		h, err := r.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read WSL2 rootfs archive: %w", err)
+		}
+		name := strings.TrimPrefix(h.Name, "./")
+		if name == "etc" && (h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeLink) {
+			return fmt.Errorf("rootfs /etc must not be a link")
+		}
+		if name != "etc/wsl.conf" {
+			continue
+		}
+		if found || (h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA) || h.Size <= 0 || h.Size > 64<<10 {
+			return fmt.Errorf("rootfs must contain one regular /etc/wsl.conf")
+		}
+		conf, err := io.ReadAll(io.LimitReader(r, 64<<10))
+		if err != nil || int64(len(conf)) != h.Size || !hardenedWSLConf(string(conf)) {
+			return fmt.Errorf("rootfs must disable automount, interop, Windows PATH and boot commands")
+		}
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("rootfs is missing /etc/wsl.conf")
+	}
+	return nil
+}
 
 // ProvisionWSL imports only the dedicated distro. A bad import is removed.
 func ProvisionWSL(r WSLRunner, p WSLProvision) error {
@@ -176,7 +227,12 @@ func ProvisionWSL(r WSLRunner, p WSLProvision) error {
 	return provisionVerifiedWSL(r, p, size)
 }
 
-func provisionVerifiedWSL(r WSLRunner, p WSLProvision, size int64) error {
+func provisionVerifiedWSL(r WSLRunner, p WSLProvision, size int64) (retErr error) {
+	if p.Rootfs != "" {
+		if err := verifyStagedWSLConf(p.Rootfs); err != nil {
+			return err
+		}
+	}
 	list, err := r.Run("--list", "--verbose")
 	if err != nil && strings.TrimSpace(list) == "" {
 		return fmt.Errorf("WSL2 unavailable; install WSL2 and reboot: %w", err)
@@ -224,6 +280,20 @@ func provisionVerifiedWSL(r WSLRunner, p WSLProvision, size int64) error {
 	if out, err := r.Run("--import", CIDistro, p.InstallDir, p.Rootfs, "--version", "2"); err != nil {
 		return fmt.Errorf("WSL2 import failed: %w: %s", err, out)
 	}
+	valid := false
+	defer func() {
+		if valid {
+			return
+		}
+		_, terminateErr := r.Run("--terminate", CIDistro)
+		_, unregisterErr := r.Run("--unregister", CIDistro)
+		if unregisterErr == nil {
+			if err := os.Remove(filepath.Join(p.InstallDir, wslOwnerFile)); err != nil && !os.IsNotExist(err) {
+				unregisterErr = fmt.Errorf("remove ownership marker: %w", err)
+			}
+		}
+		retErr = errors.Join(retErr, terminateErr, unregisterErr)
+	}()
 	// Bind removal to this import. A reserved distro name alone is insufficient
 	// proof of ownership because a user may already have a distro by that name.
 	if _, err := r.Run("-d", CIDistro, "-u", "root", "--exec", "sh", "-c", "umask 077; printf '%s' '"+owner+"' > /etc/citadel-ci-owner"); err != nil {
@@ -240,12 +310,6 @@ func provisionVerifiedWSL(r WSLRunner, p WSLProvision, size int64) error {
 	if err := marker.Close(); err != nil {
 		return fmt.Errorf("record WSL2 host ownership: %w", err)
 	}
-	valid := false
-	defer func() {
-		if !valid {
-			_ = UnprovisionWSL(r, p.InstallDir)
-		}
-	}()
 	list, err = r.Run("--list", "--verbose")
 	if err != nil {
 		return err

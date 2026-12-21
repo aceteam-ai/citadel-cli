@@ -1,41 +1,54 @@
 package cirunner
 
 import (
+	"archive/tar"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 type fakeWSL struct {
-	list      string
-	conf      string
-	owner     string
-	importErr error
-	free      uint64
-	calls     [][]string
+	list          string
+	conf          string
+	owner         string
+	importErr     error
+	ownerErr      error
+	postListErr   error
+	unregisterErr error
+	imported      bool
+	free          uint64
+	calls         [][]string
 }
 
 func (f *fakeWSL) Run(args ...string) (string, error) {
 	f.calls = append(f.calls, append([]string(nil), args...))
 	switch args[0] {
 	case "--list":
+		if f.imported && f.postListErr != nil {
+			return "", f.postListErr
+		}
 		return f.list, nil
 	case "--import":
 		if f.importErr != nil {
 			return "", f.importErr
 		}
 		f.list += "\n" + CIDistro + " Arrêté 2\n"
+		f.imported = true
 		return "", nil
 	case "-d":
 		if args[len(args)-1] == "/etc/citadel-ci-owner" {
 			return f.owner, nil
 		}
 		if len(args) > 6 && args[5] == "sh" {
+			if f.ownerErr != nil {
+				return "", f.ownerErr
+			}
 			parts := strings.Split(args[len(args)-1], "'")
 			if len(parts) > 3 {
 				f.owner = parts[3]
@@ -43,8 +56,73 @@ func (f *fakeWSL) Run(args ...string) (string, error) {
 			return "", nil
 		}
 		return f.conf, nil
+	case "--unregister":
+		return "", f.unregisterErr
 	default:
 		return "", nil
+	}
+}
+
+func writeWSLFixtureTar(t *testing.T, conf string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "rootfs.tar")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := tar.NewWriter(f)
+	if err := w.WriteHeader(&tar.Header{Name: "etc/wsl.conf", Mode: 0600, Size: int64(len(conf))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(conf)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestWSLRejectsUnsafeTarBeforeImport(t *testing.T) {
+	for _, conf := range []string{
+		"[automount]\nenabled=true\n[interop]\nenabled=false\nappendWindowsPath=false\n",
+		"[automount]\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=false\n[boot]\ncommand=echo unsafe\n",
+		"[automount]\nenabled=true\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=false\n",
+	} {
+		f := &fakeWSL{list: "NAME STATE VERSION\nUbuntu Running 2\n", free: 40 << 30}
+		err := provisionVerifiedWSL(f, WSLProvision{Rootfs: writeWSLFixtureTar(t, conf), InstallDir: t.TempDir()}, 1<<30)
+		if err == nil || len(f.calls) != 0 {
+			t.Fatalf("unsafe rootfs reached WSL: err=%v calls=%v", err, f.calls)
+		}
+	}
+	good := "[automount]\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=false\n"
+	if err := verifyStagedWSLConf(writeWSLFixtureTar(t, good)); err != nil {
+		t.Fatalf("rejected hardened archive: %v", err)
+	}
+}
+
+func TestWSLRollbackAfterPostImportFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		ownerErr    error
+		postListErr error
+	}{
+		{"owner marker", errors.New("cannot record owner"), nil},
+		{"post-import list", nil, errors.New("cannot list")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeWSL{list: "NAME STATE VERSION\nUbuntu Running 2\n", free: 40 << 30, ownerErr: tc.ownerErr, postListErr: tc.postListErr}
+			err := provisionVerifiedWSL(f, WSLProvision{InstallDir: t.TempDir()}, 1<<30)
+			if err == nil {
+				t.Fatal("accepted incomplete provisioning")
+			}
+			if got := f.calls[len(f.calls)-1]; !reflect.DeepEqual(got, []string{"--unregister", CIDistro}) {
+				t.Fatalf("did not roll back imported distro: %v", f.calls)
+			}
+		})
 	}
 }
 func (f *fakeWSL) AvailableDisk(string) (uint64, error) { return f.free, nil }
@@ -177,7 +255,7 @@ func TestWSLRootfsStagesVerifiedBytesPrivately(t *testing.T) {
 	if err != nil || string(got) != string(original) {
 		t.Fatalf("staged archive changed with the source: %q, %v", got, err)
 	}
-	if info, err := os.Stat(staged); err != nil || info.Mode().Perm() != 0600 {
+	if info, err := os.Stat(staged); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 		t.Fatalf("staged archive is not private: %v, %v", info, err)
 	}
 	cleanup()
