@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
@@ -61,6 +62,13 @@ func (s *Server) handleStageFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "session file staging refused", http.StatusConflict)
 		return
 	}
+	// This server has no global read timeout because WebSocket sessions are
+	// long-lived. Bound the upload body separately so stalled readers release
+	// the shared staging slots.
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(s.stageReadTimeout)); err != nil {
+		http.Error(w, "file staging unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, platform.MaxCobrowseStagedFileBytes+1))
 	if err != nil {
 		http.Error(w, "could not read file", http.StatusBadRequest)
@@ -74,6 +82,10 @@ func (s *Server) handleStageFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "file is empty", http.StatusBadRequest)
 		return
 	}
+	if !s.cfg.FilesAllowed() {
+		http.Error(w, "files permission required", http.StatusForbidden)
+		return
+	}
 	file, err := stage.StageFile(id, name, data)
 	if err != nil {
 		if errors.Is(err, platform.ErrStagedTooLarge) {
@@ -85,5 +97,7 @@ func (s *Server) handleStageFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_ = json.NewEncoder(w).Encode(file)
 }

@@ -1,17 +1,22 @@
 package cobrowsestream
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
@@ -129,13 +134,17 @@ func (b *watchedBody) Read(p []byte) (int, error) {
 
 func (b *watchedBody) Close() error { return nil }
 
+type stageTestWriter struct{ *httptest.ResponseRecorder }
+
+func (w *stageTestWriter) SetReadDeadline(time.Time) error { return nil }
+
 func TestDirectSessionStageFileRejectsUnknownSessionBeforeRead(t *testing.T) {
 	srv := NewServer(Config{FilesAllowed: func() bool { return true }}, &stageSession{})
 	body := &watchedBody{}
 	r := httptest.NewRequest(http.MethodPost, StageFilePath+"?id=unknown&name=a.pdf", nil)
 	r.Body = body
 	r.Header.Set("Content-Type", "application/octet-stream")
-	w := httptest.NewRecorder()
+	w := &stageTestWriter{httptest.NewRecorder()}
 	srv.handleStageFile(w, r)
 	if w.Code != http.StatusConflict || body.read {
 		t.Fatalf("status = %d, body read = %t", w.Code, body.read)
@@ -174,14 +183,14 @@ func TestDirectSessionStageFileBoundsConcurrentReads(t *testing.T) {
 		held = append(held, body)
 		done = append(done, result)
 		go func() {
-			w := httptest.NewRecorder()
+			w := &stageTestWriter{httptest.NewRecorder()}
 			srv.handleStageFile(w, start(body))
 			result <- w.Code
 		}()
 		<-body.reading
 	}
 	blocked := &watchedBody{}
-	w := httptest.NewRecorder()
+	w := &stageTestWriter{httptest.NewRecorder()}
 	srv.handleStageFile(w, start(blocked))
 	if w.Code != http.StatusTooManyRequests || blocked.read {
 		t.Fatalf("status = %d, rejected body read = %t", w.Code, blocked.read)
@@ -191,5 +200,85 @@ func TestDirectSessionStageFileBoundsConcurrentReads(t *testing.T) {
 		if code := <-done[i]; code != http.StatusBadRequest {
 			t.Fatalf("held request status = %d", code)
 		}
+	}
+}
+
+type heldPayloadBody struct {
+	reading chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *heldPayloadBody) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.reading)
+		<-b.release
+	})
+	if len(p) > 0 {
+		p[0] = 'x'
+		return 1, io.EOF
+	}
+	return 0, io.EOF
+}
+
+func (b *heldPayloadBody) Close() error { return nil }
+
+func TestDirectSessionStageFileRejectsRevokedPermissionBeforeWrite(t *testing.T) {
+	var allowed atomic.Bool
+	allowed.Store(true)
+	sess := &stageSession{}
+	srv := NewServer(Config{FilesAllowed: allowed.Load}, sess)
+	body := &heldPayloadBody{reading: make(chan struct{}), release: make(chan struct{})}
+	r := httptest.NewRequest(http.MethodPost, StageFilePath+"?id=cb-owner&name=a.pdf", nil)
+	r.Body = body
+	r.Header.Set("Content-Type", "application/octet-stream")
+	done := make(chan int, 1)
+	go func() {
+		w := &stageTestWriter{httptest.NewRecorder()}
+		srv.handleStageFile(w, r)
+		done <- w.Code
+	}()
+	<-body.reading
+	allowed.Store(false)
+	close(body.release)
+	if code := <-done; code != http.StatusForbidden || sess.calls != 0 {
+		t.Fatalf("status = %d, stage calls = %d", code, sess.calls)
+	}
+}
+
+func TestDirectSessionStageFileReadDeadlineReleasesSlot(t *testing.T) {
+	srv := NewServer(Config{Port: 0, FilesAllowed: func() bool { return true }}, &stageSession{})
+	srv.stageReadTimeout = 100 * time.Millisecond
+	srv.SetSilent()
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	for range maxConcurrentStageFiles {
+		conn, err := net.Dial("tcp", srv.BoundAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := fmt.Fprintf(conn, "POST %s?id=cb-owner&name=a.pdf HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\n", StageFilePath, srv.BoundAddr()); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("timed out upload status = %d", resp.StatusCode)
+		}
+	}
+	resp, err := http.Post("http://"+srv.BoundAddr()+StageFilePath+"?id=cb-owner&name=after.pdf", "application/octet-stream", bytes.NewReader([]byte("x")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload after stalled reads status = %d", resp.StatusCode)
 	}
 }

@@ -18,7 +18,8 @@ import "encoding/json"
 const StreamPath = "/cobrowse/stream"
 
 // StageFilePath accepts a bounded binary file into one running session's
-// private staging directory. It is reachable only through the mesh listener.
+// private staging directory. The loopback listener also serves it behind
+// guardLocalhost.
 const StageFilePath = "/cobrowse/stage-file"
 
 // HealthPath is a cheap liveness route mirroring the deskstream server.
