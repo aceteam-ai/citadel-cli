@@ -23,6 +23,13 @@ type FileStagingSession interface {
 // Two uploads can each hold the maximum file size while their bodies are read.
 const maxConcurrentStageFiles = 2
 
+// RegisterStageFileControlRoute serves uploads only behind the control
+// listener's verified coordinator identity gate. The stream listener never
+// mounts this mutating route.
+func (s *Server) RegisterStageFileControlRoute(mux *http.ServeMux, requireCoordinator func(http.HandlerFunc) http.HandlerFunc) {
+	mux.HandleFunc(StageFilePath, requireCoordinator(s.guardLocalhost(s.handleStageFile)))
+}
+
 func (s *Server) handleStageFile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)

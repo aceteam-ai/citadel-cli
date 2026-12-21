@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +26,20 @@ type stageSession struct {
 	fakeSession
 	calls  int
 	lastID string
+}
+
+func testStageControlServer(srv *Server) *httptest.Server {
+	mux := http.NewServeMux()
+	srv.RegisterStageFileControlRoute(mux, func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Coordinator") != "yes" {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			next(w, r)
+		}
+	})
+	return httptest.NewServer(mux)
 }
 
 func (s *stageSession) CanStageFile(id string) bool { return id == "cb-owner" }
@@ -43,12 +58,9 @@ func TestDirectSessionStageFile(t *testing.T) {
 	allowed := true
 	sess := &stageSession{}
 	srv := NewServer(Config{Port: 0, FilesAllowed: func() bool { return allowed }}, sess)
-	srv.SetSilent()
-	if err := srv.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Stop()
-	endpoint := "http://" + srv.BoundAddr() + StageFilePath
+	control := testStageControlServer(srv)
+	defer control.Close()
+	endpoint := control.URL + StageFilePath
 	post := func(id, name string, data []byte, contentType string, origin bool) *http.Response {
 		t.Helper()
 		u := endpoint + "?id=" + url.QueryEscape(id) + "&name=" + url.QueryEscape(name)
@@ -57,6 +69,7 @@ func TestDirectSessionStageFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("X-Test-Coordinator", "yes")
 		if origin {
 			req.Header.Set("Origin", "https://untrusted.example")
 		}
@@ -113,6 +126,7 @@ func TestDirectSessionStageFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Test-Coordinator", "yes")
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -120,6 +134,34 @@ func TestDirectSessionStageFile(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized file status = %d", resp.StatusCode)
+	}
+}
+
+func TestStageFileRequiresControlRoute(t *testing.T) {
+	srv := NewServer(Config{Port: 0, FilesAllowed: func() bool { return true }}, &stageSession{})
+	srv.SetSilent()
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	resp, err := http.Post("http://"+srv.BoundAddr()+StageFilePath+"?id=cb-owner&name=a.pdf", "application/octet-stream", bytes.NewReader([]byte("x")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("plaintext stream status = %d", resp.StatusCode)
+	}
+
+	control := testStageControlServer(srv)
+	defer control.Close()
+	resp, err = http.Post(control.URL+StageFilePath+"?id=cb-owner&name=a.pdf", "application/octet-stream", bytes.NewReader([]byte("x")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauthenticated control status = %d", resp.StatusCode)
 	}
 }
 
@@ -249,18 +291,16 @@ func TestDirectSessionStageFileRejectsRevokedPermissionBeforeWrite(t *testing.T)
 func TestDirectSessionStageFileReadDeadlineReleasesSlot(t *testing.T) {
 	srv := NewServer(Config{Port: 0, FilesAllowed: func() bool { return true }}, &stageSession{})
 	srv.stageReadTimeout = 100 * time.Millisecond
-	srv.SetSilent()
-	if err := srv.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Stop()
+	control := testStageControlServer(srv)
+	defer control.Close()
+	addr := strings.TrimPrefix(control.URL, "http://")
 	for range maxConcurrentStageFiles {
-		conn, err := net.Dial("tcp", srv.BoundAddr())
+		conn, err := net.Dial("tcp", addr)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer conn.Close()
-		if _, err := fmt.Fprintf(conn, "POST %s?id=cb-owner&name=a.pdf HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\n", StageFilePath, srv.BoundAddr()); err != nil {
+		if _, err := fmt.Fprintf(conn, "POST %s?id=cb-owner&name=a.pdf HTTP/1.1\r\nHost: %s\r\nX-Test-Coordinator: yes\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n\r\n", StageFilePath, addr); err != nil {
 			t.Fatal(err)
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -273,7 +313,13 @@ func TestDirectSessionStageFileReadDeadlineReleasesSlot(t *testing.T) {
 			t.Fatalf("timed out upload status = %d", resp.StatusCode)
 		}
 	}
-	resp, err := http.Post("http://"+srv.BoundAddr()+StageFilePath+"?id=cb-owner&name=after.pdf", "application/octet-stream", bytes.NewReader([]byte("x")))
+	req, err := http.NewRequest(http.MethodPost, control.URL+StageFilePath+"?id=cb-owner&name=after.pdf", bytes.NewReader([]byte("x")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Test-Coordinator", "yes")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
