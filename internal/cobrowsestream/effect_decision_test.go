@@ -21,7 +21,7 @@ type fakeEffectSession struct {
 	decisions []string
 	reason    string
 	active    bool
-	offers    []effectguard.HeldRequest
+	offers    []effectguard.ViewerHeldRequest
 }
 
 func (s *fakeEffectSession) HeldEffects(string) HeldEffectMessage {
@@ -29,14 +29,22 @@ func (s *fakeEffectSession) HeldEffects(string) HeldEffectMessage {
 	defer s.emu.Unlock()
 	return HeldEffectMessage{
 		Type: HeldEffectType, Active: s.active,
-		Effects: append([]effectguard.HeldRequest{}, s.offers...),
+		Effects: append([]effectguard.ViewerHeldRequest{}, s.offers...),
 	}
 }
 
 func (s *fakeEffectSession) setHeld(active bool, offers ...effectguard.HeldRequest) {
+	viewerOffers := make([]effectguard.ViewerHeldRequest, 0, len(offers))
+	for _, offer := range offers {
+		viewerOffers = append(viewerOffers, effectguard.ViewerHeldRequest{HeldRequest: offer})
+	}
+	s.setViewerHeld(active, viewerOffers...)
+}
+
+func (s *fakeEffectSession) setViewerHeld(active bool, offers ...effectguard.ViewerHeldRequest) {
 	s.emu.Lock()
 	s.active = active
-	s.offers = append([]effectguard.HeldRequest{}, offers...)
+	s.offers = append([]effectguard.ViewerHeldRequest{}, offers...)
 	s.emu.Unlock()
 }
 
@@ -84,11 +92,15 @@ func TestHeldEffectFramesTrackLiveOffersWithoutViewerControl(t *testing.T) {
 	}
 	id := strings.Repeat("ab", 16)
 	expires := time.Now().Add(2 * time.Minute).UTC()
-	sess.setHeld(true, effectguard.HeldRequest{EffectID: id,
-		Summary:   effectguard.Summarize(effectguard.RequestFacts{Method: "POST", URL: "https://example.com/private/path?token=submitted-value", ResourceType: "XHR", HasBody: true}),
-		ExpiresAt: expires})
+	sess.setViewerHeld(true, effectguard.ViewerHeldRequest{
+		HeldRequest: effectguard.HeldRequest{EffectID: id,
+			Summary:   effectguard.Summarize(effectguard.RequestFacts{Method: "POST", URL: "https://example.com/private/path?token=submitted-value", ResourceType: "XHR", HasBody: true}),
+			ExpiresAt: expires},
+		FormFieldNames: []string{"account", "csrf"},
+	})
 	offer := readHeldEffect(t, conn)
-	if !offer.Active || len(offer.Effects) != 1 || offer.Effects[0].EffectID != id || offer.Effects[0].Summary.Method != "POST" {
+	if !offer.Active || len(offer.Effects) != 1 || offer.Effects[0].EffectID != id || offer.Effects[0].Summary.Method != "POST" ||
+		len(offer.Effects[0].FormFieldNames) != 2 || offer.Effects[0].FormFieldNames[0] != "account" {
 		t.Fatalf("pending held offer = %+v", offer)
 	}
 	if b, err := json.Marshal(offer); err != nil || strings.Contains(string(b), "/private/path") || strings.Contains(string(b), "submitted-value") {
