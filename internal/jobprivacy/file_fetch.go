@@ -78,6 +78,17 @@ const CobrowseTask = "COBROWSE_TASK"
 const CobrowseTypeAction = "type"
 const CobrowseTypeTextKey = "text"
 
+const cobrowseTaskSetupPostureRefusal = `{"reason":"setup_posture","message":"job refused by node setup posture"}`
+
+// A typed gate refusal may carry a safe fixed reason. Its message is never
+// retained for browser tasks, even when the refusal is wrapped.
+type safeDiagnosticRefusal interface{ SafeDiagnosticReason() string }
+
+func cobrowseTaskSetupPosture(err error) bool {
+	var refusal safeDiagnosticRefusal
+	return errors.As(err, &refusal) && refusal.SafeDiagnosticReason() == "setup_posture"
+}
+
 const CobrowseKeyAction = "key"
 const CobrowseKeyValueKey = "key"
 
@@ -286,6 +297,9 @@ func Error(kind string, payload map[string]any, err error) error {
 		return nil
 	}
 	if kind == CobrowseTask {
+		if cobrowseTaskSetupPosture(err) {
+			return &redactedError{unwrap: func() error { return err }, text: cobrowseTaskSetupPostureRefusal}
+		}
 		return &redactedError{unwrap: func() error { return err }, text: Text(kind, payload, "")}
 	}
 	if IsPrivateMedia(kind, payload) {
@@ -343,6 +357,9 @@ func FailureData(kind string, payload map[string]any, err error, data map[string
 	}
 	fields := map[string]any{"error": message}
 	if kind == CobrowseTask {
+		if cobrowseTaskSetupPosture(err) {
+			fields["reason"] = "setup_posture"
+		}
 		if terminal, ok := data["terminal_failure"].(bool); ok {
 			fields["terminal_failure"] = terminal
 		}
