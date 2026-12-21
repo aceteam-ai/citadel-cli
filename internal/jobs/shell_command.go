@@ -2,6 +2,7 @@
 package jobs
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,6 +26,9 @@ const (
 	// Phase 0: a node accepts remote commands only after an operator explicitly
 	// enables the `shell` permission.
 	ReasonShellDisabled = "shell_disabled"
+	// ReasonPermissionRevoked means a running command was stopped after the
+	// local shell permission was disabled.
+	ReasonPermissionRevoked = "permission_revoked"
 	// ReasonPasscodeNotSet means shell is ENABLED but no node passcode is
 	// configured, so there is nothing to check the presented passcode against.
 	// Fails CLOSED: the operator must set a passcode before shell can run.
@@ -38,9 +42,10 @@ const (
 // so the handler and its tests agree on the wording without duplicating the
 // literals.
 const (
-	msgShellDisabled   = "shell command execution is not enabled on this node; enable Shell in the AceTeam control center or run `citadel permission shell enable` on the node (no worker restart is needed)"
-	msgPasscodeNotSet  = "shell command execution requires a node passcode, but none is set; set a node passcode (APPLY_DEVICE_CONFIG `nodePasscode` or the AceTeam control center) before dispatching shell commands"
-	msgPasscodeInvalid = "shell command execution requires the node passcode; present the correct passcode in the SHELL_COMMAND payload `passcode` field"
+	msgShellDisabled     = "shell command execution is not enabled on this node; enable Shell in the AceTeam control center or run `citadel permission shell enable` on the node (no worker restart is needed)"
+	msgPermissionRevoked = "shell command stopped because its node permission was revoked"
+	msgPasscodeNotSet    = "shell command execution requires a node passcode, but none is set; set a node passcode (APPLY_DEVICE_CONFIG `nodePasscode` or the AceTeam control center) before dispatching shell commands"
+	msgPasscodeInvalid   = "shell command execution requires the node passcode; present the correct passcode in the SHELL_COMMAND payload `passcode` field"
 )
 
 // ShellRefusal is the typed error returned when a SHELL_COMMAND is refused. Its
@@ -65,6 +70,8 @@ func shellCommandRefusalMessage(reason string) string {
 	switch reason {
 	case ReasonShellDisabled:
 		return msgShellDisabled
+	case ReasonPermissionRevoked:
+		return msgPermissionRevoked
 	case ReasonPasscodeNotSet:
 		return msgPasscodeNotSet
 	case ReasonPasscodeThrottled:
@@ -415,16 +422,41 @@ func (h *ShellCommandHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, e
 	}
 	ctx.Log("info", "     - [Job %s] Running shell command: '%s'", job.ID, cmdString)
 
-	// Bind the command to the job context so a per-job deadline / cancellation
-	// terminates the child process instead of leaking it (aceteam#6000).
-	// CommandContext sends Kill when ctx is done; WaitDelay bounds how long
-	// CombinedOutput waits on inherited stdio pipes afterwards, so a backgrounded
-	// grandchild holding the pipe can't keep the handler blocked indefinitely.
-	cmd := exec.CommandContext(ctx.Context(), "/bin/sh", "-c", cmdString)
+	// The live permission source is also checked while the command runs. The
+	// derived context stops the shell and its process group on a revoke.
+	runCtx, cancel := context.WithCancel(ctx.Context())
+	defer cancel()
+	revoked := make(chan struct{})
+	if h.Enabled != nil {
+		go func() {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if !h.Enabled() {
+					close(revoked)
+					cancel()
+					return
+				}
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	}
+	cmd := exec.CommandContext(runCtx, "/bin/sh", "-c", cmdString)
+	setShellProcessGroup(cmd)
 	cmd.WaitDelay = 10 * time.Second
 	cmd.Env = scrubEnv(os.Environ(), parseJobEnv(job))
 	if h.WorkspaceDir != "" {
 		cmd.Dir = h.WorkspaceDir
 	}
-	return cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	select {
+	case <-revoked:
+		return nil, &ShellRefusal{Reason: ReasonPermissionRevoked, Message: msgPermissionRevoked}
+	default:
+		return out, err
+	}
 }

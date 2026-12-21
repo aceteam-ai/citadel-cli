@@ -553,7 +553,7 @@ func (s *Server) permissionMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		if perms != nil {
+		if perms != nil && category != "" {
 			blocked := !config.CapabilityEnabled(perms, category)
 			if blocked {
 				w.Header().Set("Content-Type", "application/json")

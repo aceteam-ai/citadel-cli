@@ -5,8 +5,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 )
@@ -73,6 +76,49 @@ func TestShellCommand_BasicExecution(t *testing.T) {
 	}
 	if string(out) != "hello\n" {
 		t.Errorf("output = %q, want %q", string(out), "hello\n")
+	}
+}
+
+func TestShellCommand_RevocationStopsProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the /bin/sh handler is not registered on Windows")
+	}
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	childFinished := filepath.Join(dir, "child-finished")
+	var enabled atomic.Bool
+	enabled.Store(true)
+	h := &ShellCommandHandler{Enabled: enabled.Load, HasPasscode: passcodeIsSet, VerifyPasscode: allowPasscode}
+	job := &nexus.Job{ID: "revoke", Type: "SHELL_COMMAND", Payload: map[string]string{
+		"command": "printf ready > '" + started + "'; (sleep 2; printf escaped > '" + childFinished + "') & wait",
+	}}
+	done := make(chan error, 1)
+	go func() { _, err := h.Execute(JobContext{}, job); done <- err }()
+	deadline := time.After(2 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("command stopped before revoke: %v", err)
+		case <-deadline:
+			t.Fatal("command did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	enabled.Store(false)
+	select {
+	case err := <-done:
+		if got := refusalReason(t, err); got != ReasonPermissionRevoked {
+			t.Fatalf("reason = %q, want %q", got, ReasonPermissionRevoked)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("running command was not stopped after permission revoke")
+	}
+	time.Sleep(2200 * time.Millisecond)
+	if _, err := os.Stat(childFinished); !os.IsNotExist(err) {
+		t.Fatalf("child escaped the process group: %v", err)
 	}
 }
 
