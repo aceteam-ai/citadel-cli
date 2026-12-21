@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -191,7 +192,10 @@ func verifyStagedWSLConf(archivePath string) error {
 		if err != nil {
 			return fmt.Errorf("read WSL2 rootfs archive: %w", err)
 		}
-		name := strings.TrimPrefix(h.Name, "./")
+		name := path.Clean(h.Name)
+		if path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") {
+			return fmt.Errorf("rootfs contains an unsafe archive path")
+		}
 		if name == "etc" && (h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeLink) {
 			return fmt.Errorf("rootfs /etc must not be a link")
 		}

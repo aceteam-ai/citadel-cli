@@ -64,6 +64,15 @@ func (f *fakeWSL) Run(args ...string) (string, error) {
 }
 
 func writeWSLFixtureTar(t *testing.T, conf string) string {
+	return writeWSLFixtureTarEntries(t, []wslTarEntry{{name: "etc/wsl.conf", body: conf}})
+}
+
+type wslTarEntry struct {
+	name string
+	body string
+}
+
+func writeWSLFixtureTarEntries(t *testing.T, entries []wslTarEntry) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "rootfs.tar")
 	f, err := os.Create(path)
@@ -71,11 +80,13 @@ func writeWSLFixtureTar(t *testing.T, conf string) string {
 		t.Fatal(err)
 	}
 	w := tar.NewWriter(f)
-	if err := w.WriteHeader(&tar.Header{Name: "etc/wsl.conf", Mode: 0600, Size: int64(len(conf))}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte(conf)); err != nil {
-		t.Fatal(err)
+	for _, entry := range entries {
+		if err := w.WriteHeader(&tar.Header{Name: entry.name, Mode: 0600, Size: int64(len(entry.body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(entry.body)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
@@ -84,6 +95,26 @@ func writeWSLFixtureTar(t *testing.T, conf string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestWSLRejectsArchiveConfigAliasesBeforeImport(t *testing.T) {
+	good := "[automount]\nenabled=false\n[interop]\nenabled=false\nappendWindowsPath=false\n"
+	bad := "[automount]\nenabled=true\n[interop]\nenabled=false\nappendWindowsPath=false\n"
+	for _, alias := range []string{"etc/./wsl.conf", "./etc/wsl.conf", "etc//wsl.conf", "etc/../etc/wsl.conf", "/etc/wsl.conf", "../etc/wsl.conf"} {
+		t.Run(alias, func(t *testing.T) {
+			for _, entries := range [][]wslTarEntry{
+				{{name: "etc/wsl.conf", body: good}, {name: alias, body: bad}},
+				{{name: alias, body: bad}},
+			} {
+				archive := writeWSLFixtureTarEntries(t, entries)
+				f := &fakeWSL{list: "NAME STATE VERSION\nUbuntu Running 2\n", free: 40 << 30}
+				err := provisionVerifiedWSL(f, WSLProvision{Rootfs: archive, InstallDir: t.TempDir()}, 1<<30)
+				if err == nil || len(f.calls) != 0 {
+					t.Fatalf("archive alias reached WSL: err=%v calls=%v", err, f.calls)
+				}
+			}
+		})
+	}
 }
 
 func TestWSLRejectsUnsafeTarBeforeImport(t *testing.T) {
