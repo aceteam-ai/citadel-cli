@@ -13,6 +13,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsetask"
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
@@ -38,10 +39,11 @@ func TestCobrowseTaskUsesOnlyDiscoveredNodeModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := &Job{Type: JobTypeCobrowseTask, Source: "redis-api", SourceQueue: "jobs:v1:shell:org_example:node:node-1", Payload: map[string]any{
-		"goal": "return a name", "session_id": "fixture-session", "model": "fixture",
+		"goal": "return a name", "session_id": "fixture-session", "model": "fixture", "passcode": testNodePasscode,
 		"output_schema": map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []string{"name"}},
 	}}
 	h := &CobrowseTaskHandler{browser: &fixtureTaskBrowser{url: "https://example.test/"}, orgID: "example", nodeID: "node-1",
+		desktopEnabled: func() bool { return true }, passcode: jobs.ShellGate{State: passcodeState(true)},
 		engines: func(context.Context) []status.LocalEngine {
 			return []status.LocalEngine{{Name: "fixture", Port: port, Models: []string{"fixture"}}}
 		},
@@ -85,26 +87,51 @@ func (m *fixtureTaskModel) Next(context.Context, cobrowsetask.StepRequest) ([]by
 }
 
 func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
-	var registered bool
-	for _, handler := range CreateLegacyHandlersWithOpts(LegacyHandlerOpts{}) {
-		if handler.CanHandle(JobTypeCobrowseTask) {
-			registered = true
-			break
+	var desktop bool
+	var registered *CobrowseTaskHandler
+	for _, handler := range CreateLegacyHandlersWithOpts(LegacyHandlerOpts{
+		DesktopEnabled: func() bool { return desktop }, DesktopPasscodeState: passcodeState(true),
+	}) {
+		if task, ok := handler.(*CobrowseTaskHandler); ok {
+			registered = task
 		}
 	}
-	if !registered {
-		t.Fatal("COBROWSE_TASK is not registered")
+	if registered == nil || registered.CanHandle(JobTypeCobrowseTask) {
+		t.Fatal("COBROWSE_TASK was missing or advertised while Desktop was disabled")
+	}
+	desktop = true
+	if !registered.CanHandle(JobTypeCobrowseTask) {
+		t.Fatal("COBROWSE_TASK was not advertised after Desktop was enabled")
 	}
 	model := &fixtureTaskModel{}
-	handler := &CobrowseTaskHandler{browser: &fixtureTaskBrowser{url: "https://example.test/"}, model: model, orgID: "example", nodeID: "node-1"}
+	registered.browser = &fixtureTaskBrowser{url: "https://example.test/"}
+	registered.model = model
+	registered.orgID, registered.nodeID = "example", "node-1"
+	handler := registered
 	job := &Job{Type: JobTypeCobrowseTask, Source: "redis-api", SourceQueue: "jobs:v1:shell:org_example:node:node-1", Payload: map[string]any{
-		"goal": "return the person's name", "start_url": "https://example.test/", "model": "fixture",
+		"goal": "return the person's name", "start_url": "https://example.test/", "model": "fixture", "passcode": testNodePasscode,
 		"output_schema": map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []string{"name"}},
 	}}
 	result, err := handler.Execute(context.Background(), job, nil)
 	if err != nil || result.Status != JobStatusSuccess || result.Output["status"] != "done" || model.calls != 2 {
 		t.Fatalf("job result = %+v, error = %v", result, err)
 	}
+	if job.Payload["passcode"] != testNodePasscode {
+		t.Fatal("authorization mutated the delivered payload")
+	}
+	desktop = false
+	if handler.CanHandle(JobTypeCobrowseTask) {
+		t.Fatal("task remained advertised after Desktop was revoked")
+	}
+	if _, err := handler.Execute(context.Background(), job, nil); err == nil || model.calls != 2 {
+		t.Fatal("revoked task reached the model")
+	}
+	desktop = true
+	delete(job.Payload, "passcode")
+	if _, err := handler.Execute(context.Background(), job, nil); !isPasscodeRefusal(err) || model.calls != 2 {
+		t.Fatalf("task without passcode reached model: %v", err)
+	}
+	job.Payload["passcode"] = testNodePasscode
 	if retained, changed := jobprivacy.Retained(JobTypeCobrowseTask, job.Payload); !changed || len(retained) != 0 {
 		t.Fatal("task goal or schema survived retained job privacy")
 	}
@@ -127,5 +154,41 @@ func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
 	handler.browser = failedBrowser
 	if _, err := handler.Execute(context.Background(), job, nil); err == nil || failedBrowser.stopped != "fixture-session" {
 		t.Fatalf("failed task leaked its new session: stopped=%q, err=%v", failedBrowser.stopped, err)
+	}
+}
+
+func TestCobrowseTaskFailsClosedWithoutLiveDesktopAndPasscode(t *testing.T) {
+	job := &Job{Type: JobTypeCobrowseTask, Source: "redis-api", SourceQueue: "jobs:v1:shell:org_example:node:node-1", Payload: map[string]any{
+		"goal": "read a page", "session_id": "fixture-session", "passcode": testNodePasscode,
+	}}
+	for _, tc := range []struct {
+		name   string
+		opts   LegacyHandlerOpts
+		reason string
+	}{
+		{"unwired", LegacyHandlerOpts{}, "desktop_disabled"},
+		{"setup posture", LegacyHandlerOpts{SetupPostureEnabled: func() bool { return true }}, "desktop_disabled"},
+		{"missing state", LegacyHandlerOpts{DesktopEnabled: func() bool { return true }}, jobs.ReasonPasscodeUnavailable},
+		{"unconfigured", LegacyHandlerOpts{DesktopEnabled: func() bool { return true }, DesktopPasscodeState: passcodeState(false)}, jobs.ReasonPasscodeNotSet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var task *CobrowseTaskHandler
+			for _, handler := range CreateLegacyHandlersWithOpts(tc.opts) {
+				if candidate, ok := handler.(*CobrowseTaskHandler); ok {
+					task = candidate
+				}
+			}
+			if task == nil {
+				t.Fatal("task handler was not registered")
+			}
+			if got := task.CanHandle(JobTypeCobrowseTask); got != (tc.reason != "desktop_disabled") {
+				t.Fatalf("advertised = %v", got)
+			}
+			result, err := task.Execute(context.Background(), job, nil)
+			var refusal *jobs.ShellRefusal
+			if !errors.As(err, &refusal) || refusal.Reason != tc.reason || result == nil || result.Status != JobStatusFailure {
+				t.Fatalf("result = %+v, refusal = %v, want %s", result, err, tc.reason)
+			}
+		})
 	}
 }

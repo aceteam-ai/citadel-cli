@@ -774,7 +774,11 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		result[i] = h
 	}
 	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}),
-		&CobrowseTaskHandler{orgID: opts.CobrowseRecoveryOrgID, nodeID: opts.CobrowseRecoveryNodeID}, refusals)
+		&CobrowseTaskHandler{
+			orgID: opts.CobrowseRecoveryOrgID, nodeID: opts.CobrowseRecoveryNodeID,
+			desktopEnabled: opts.DesktopEnabled,
+			passcode:       jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle},
+		}, refusals)
 }
 
 // newMeetingJoinHandler wires opts.MeetingProfileDir into the handler so a
