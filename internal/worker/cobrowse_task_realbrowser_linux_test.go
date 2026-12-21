@@ -4,6 +4,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -58,6 +59,12 @@ func TestCobrowseRealBrowserTaskFixture(t *testing.T) {
 		case "/ada", "/grace", "/linus":
 			name := strings.TrimPrefix(r.URL.Path, "/")
 			fmt.Fprintf(w, `<title>%s</title><h1>%s</h1><p>Degree: BSc</p><p>Mutuals: 2</p>`, name, name)
+		case "/sensitive":
+			fmt.Fprint(w, `<h1>Private</h1><input type="text" autocomplete="one-time-code">`)
+		case "/frame":
+			fmt.Fprint(w, `<h1>Frame</h1><iframe srcdoc="<input type='password'>"></iframe>`)
+		case "/shadow":
+			fmt.Fprint(w, `<h1>Shadow</h1><div id="host"></div><script>const r=document.getElementById('host').attachShadow({mode:'closed'});r.innerHTML='<input type="password">';</script>`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -74,5 +81,17 @@ func TestCobrowseRealBrowserTaskFixture(t *testing.T) {
 	result, err := handler.Execute(context.Background(), job, nil)
 	if err != nil || result.Status != JobStatusSuccess || result.Output["status"] != "done" || model.step != 4 {
 		t.Fatalf("task result = %+v, error = %v, model steps = %d", result, err, model.step)
+	}
+	id, _ := result.Output["session_id"].(string)
+	if text, err := manager.TaskExtract(context.Background(), id, "h1"); err != nil || text != "linus" {
+		t.Fatalf("isolated visible extraction = %q, %v", text, err)
+	}
+	for _, path := range []string{"/sensitive", "/frame", "/shadow"} {
+		if _, err := manager.Navigate(id, server.URL+path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.TaskSnapshot(context.Background(), id); !errors.Is(err, cobrowsetask.ErrNeedsHuman) {
+			t.Fatalf("%s did not require human control: %v", path, err)
+		}
 	}
 }

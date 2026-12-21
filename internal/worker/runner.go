@@ -2235,6 +2235,10 @@ func buildUsageRecord(job *Job, status string, started, completed time.Time, res
 	// an unresolved identity-projection gate; these are not verified identities.
 	// Requested model/backend strings remain withheld from retained accounting.
 	attribution := job.Payload
+	if job.Type == JobTypeCobrowseTask {
+		// A task payload is untrusted browser/model context, not accounting metadata.
+		attribution = nil
+	}
 	if job.media != nil {
 		attribution = make(map[string]any)
 		for _, key := range []string{"flow_run_id", "flow_node_id", "delegated_node_id", "node_uid"} {

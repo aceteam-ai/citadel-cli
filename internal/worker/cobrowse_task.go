@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsetask"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
 // CobrowseTaskHandler executes a read-only goal against the node's existing
@@ -17,6 +19,7 @@ type CobrowseTaskHandler struct {
 	model   cobrowsetask.Model
 	orgID   string
 	nodeID  string
+	engines func(context.Context) []status.LocalEngine
 }
 
 func (h *CobrowseTaskHandler) CanHandle(kind string) bool { return kind == JobTypeCobrowseTask }
@@ -38,20 +41,37 @@ func (h *CobrowseTaskHandler) Execute(ctx context.Context, job *Job, _ StreamWri
 	if err := json.Unmarshal(raw, &input); err != nil {
 		return nil, errors.New("invalid cobrowse task input")
 	}
-	endpoint := ""
-	if value, found := job.Payload["endpoint"]; found {
-		var ok bool
-		endpoint, ok = value.(string)
-		if !ok {
-			return nil, errors.New("invalid local model endpoint")
-		}
+	if _, found := job.Payload["endpoint"]; found {
+		return nil, errors.New("task endpoint is controlled by this node")
 	}
 	if input.Model == "" {
 		input.Model = cobrowsetask.DefaultModelName
 	}
 	model := h.model
 	if model == nil {
-		model, err = cobrowsetask.NewLocalModel(endpoint, input.Model)
+		list := h.engines
+		if list == nil {
+			list = status.DiscoverLocalEngines
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		available := list(probeCtx)
+		cancel()
+		port := 0
+		for _, engine := range available {
+			for _, name := range engine.Models {
+				if name == input.Model && engine.Port > 0 && engine.Port <= 65535 {
+					port = engine.Port
+					break
+				}
+			}
+			if port != 0 {
+				break
+			}
+		}
+		if port == 0 {
+			return nil, errors.New("requested node-local model is unavailable")
+		}
+		model, err = cobrowsetask.NewLocalModel(fmt.Sprintf("http://127.0.0.1:%d", port), input.Model)
 		if err != nil {
 			return nil, err
 		}
@@ -62,6 +82,13 @@ func (h *CobrowseTaskHandler) Execute(ctx context.Context, job *Job, _ StreamWri
 	}
 	response, err := cobrowsetask.Run(ctx, input, browser, model)
 	if err != nil {
+		if input.StartURL != "" && response.SessionID != "" {
+			if stopper, ok := browser.(interface {
+				Stop(context.Context, string) error
+			}); ok {
+				_ = stopper.Stop(context.Background(), response.SessionID)
+			}
+		}
 		return nil, fmt.Errorf("cobrowse task: %w", err)
 	}
 	encoded, err := json.Marshal(response)
@@ -83,8 +110,12 @@ func (b taskSessionBrowser) Start(ctx context.Context, url string) (string, erro
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	status, err := b.manager.StartSession(url)
+	status, err := b.manager.StartSessionWithDownloadDeny(url, nil, nil, 0, 0)
 	return status.ID, err
+}
+
+func (b taskSessionBrowser) Stop(_ context.Context, id string) error {
+	return b.manager.Stop(id)
 }
 
 func (b taskSessionBrowser) Snapshot(ctx context.Context, id string) (cobrowsetask.Snapshot, error) {
@@ -113,9 +144,9 @@ func (b taskSessionBrowser) Extract(ctx context.Context, id, selector string) (s
 	if selector == "" {
 		selector = "body"
 	}
-	result, err := b.manager.ExtractBounded(id, selector, nil, 2048)
+	result, err := b.manager.TaskExtract(ctx, id, selector)
 	if errors.Is(err, platform.ErrHandedOff) || errors.Is(err, platform.ErrPasswordValue) {
 		return "", cobrowsetask.ErrNeedsHuman
 	}
-	return result.Text, err
+	return result, err
 }

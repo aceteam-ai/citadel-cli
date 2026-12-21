@@ -74,6 +74,7 @@ func withoutLLMInferenceContent(kind string, payload map[string]any) (map[string
 // A browser type action carries user-entered content, including credentials.
 // It is needed for execution only and must not survive in diagnostics.
 const CobrowseSession = "COBROWSE_SESSION"
+const CobrowseTask = "COBROWSE_TASK"
 const CobrowseTypeAction = "type"
 const CobrowseTypeTextKey = "text"
 
@@ -103,7 +104,7 @@ func CobrowseInputField(kind string, payload map[string]any) string {
 // true the caller must also drop the raw stream bytes, which hold the same
 // fields. FILE_FETCH is handled separately: its whole payload is withheld.
 func Retained(kind string, payload map[string]any) (map[string]any, bool) {
-	if kind == "COBROWSE_TASK" {
+	if kind == CobrowseTask {
 		// Goals, schemas, hints, and page context are task content, not logs.
 		return map[string]any{}, true
 	}
@@ -191,6 +192,9 @@ func Payload(kind string, payload map[string]any) map[string]any {
 // Text omits private-media diagnostics entirely. Other jobs retain the existing
 // reflected delivery-credential/passcode redaction and safe-reason behavior.
 func Text(kind string, payload map[string]any, text string) string {
+	if kind == CobrowseTask {
+		return "cobrowse task details redacted"
+	}
 	if IsPrivateMedia(kind, payload) {
 		// Do not parse tokens or guess their escaping here. Before minting is
 		// enabled, every private-media diagnostic must be static even if the
@@ -281,6 +285,9 @@ func Error(kind string, payload map[string]any, err error) error {
 	if err == nil {
 		return nil
 	}
+	if kind == CobrowseTask {
+		return &redactedError{unwrap: func() error { return err }, text: Text(kind, payload, "")}
+	}
 	if IsPrivateMedia(kind, payload) {
 		return &redactedError{unwrap: func() error { return err }, text: privateMediaDiagnostic}
 	}
@@ -335,6 +342,12 @@ func FailureData(kind string, payload map[string]any, err error, data map[string
 		message = Error(kind, payload, err).Error()
 	}
 	fields := map[string]any{"error": message}
+	if kind == CobrowseTask {
+		if terminal, ok := data["terminal_failure"].(bool); ok {
+			fields["terminal_failure"] = terminal
+		}
+		return fields
+	}
 	if _, _, ok := vncInput(kind, payload); ok {
 		// Keep the runner's fixed terminal marker without accepting arbitrary
 		// handler data, which could echo the input in another field.
