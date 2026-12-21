@@ -97,3 +97,21 @@ func TestBrowserJobsFailClosedWithoutGateWiring(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserJobsRequireConfiguredPasscode(t *testing.T) {
+	for _, jobType := range []string{JobTypeCobrowse, JobTypeCobrowseSession} {
+		handler := &recordingDesktopHandler{}
+		a := newBrowserLegacyHandlerAdapter(jobType, handler, LegacyHandlerOpts{
+			DesktopEnabled:       func() bool { return true },
+			DesktopPasscodeState: passcodeState(false),
+		})
+		_, err := a.Execute(context.Background(), &Job{ID: "no-pin", Type: jobType}, nil)
+		var refusal *jobs.ShellRefusal
+		if !errors.As(err, &refusal) || refusal.Reason != jobs.ReasonPasscodeNotSet {
+			t.Fatalf("%s without a configured passcode = %v, want passcode_not_set", jobType, err)
+		}
+		if len(handler.calls()) != 0 {
+			t.Fatalf("%s reached the handler without a passcode", jobType)
+		}
+	}
+}

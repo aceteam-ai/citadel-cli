@@ -79,12 +79,15 @@ func newBrowserLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, opt
 	}
 	desktopEnabled := func() bool { return opts.DesktopEnabled != nil && opts.DesktopEnabled() }
 	a := newGatedLegacyHandlerAdapter(jobType, handler, func() bool { return setupSession() || desktopEnabled() })
-	passcode := jobs.DesktopGate{Load: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle}
+	passcode := jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle}
 	a.passcodeGate = func(presented string) error {
 		if setupSession() {
 			return nil
 		}
-		if reason := jobs.DesktopGateReason(passcode, presented); reason != "" {
+		if passcode.State == nil {
+			return jobs.DesktopRefusal(jobs.ReasonPasscodeUnavailable)
+		}
+		if reason := jobs.ShellGateReason(passcode, presented); reason != "" {
 			return jobs.DesktopRefusal(reason)
 		}
 		return nil
