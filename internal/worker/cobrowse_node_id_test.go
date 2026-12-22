@@ -40,3 +40,29 @@ func TestCobrowseBackendNodeIDKeepsDecimalForm(t *testing.T) {
 		}
 	}
 }
+
+// chooser_id has the same decimal rule: a large generation sent as a JSON
+// number must not become "1e+06" and refuse the approved fill.
+func TestCobrowseChooserIDKeepsDecimalForm(t *testing.T) {
+	for _, tc := range []struct {
+		in   any
+		want string
+	}{
+		{float64(1000000), "1000000"},
+		{float64(42), "42"},
+		{float64(12345678901), "12345678901"},
+		{"9", "9"},
+	} {
+		h := &captureHandler{}
+		a := NewLegacyHandlerAdapter(JobTypeCobrowseSession, h)
+		_, err := a.Execute(context.Background(), &Job{Type: JobTypeCobrowseSession, Payload: map[string]any{
+			"action": "set_file_input", "backend_node_id": float64(7), "chooser_id": tc.in,
+		}}, &NoOpStreamWriter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := h.payload["chooser_id"]; got != tc.want {
+			t.Errorf("%v -> %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
