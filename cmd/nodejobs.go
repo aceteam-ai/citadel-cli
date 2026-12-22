@@ -101,7 +101,8 @@ type nodeJobHandlerOpts struct {
 	DesktopDisabled bool
 	// DesktopEnabled reloads the persisted desktop permission for each routing
 	// decision so configuration pushes take effect without a restart.
-	DesktopEnabled func() bool
+	DesktopEnabled      func() bool
+	SetupPostureEnabled func() bool
 	// DesktopPasscodeState gates desktop jobs on the node passcode, like
 	// SHELL_COMMAND. Required whenever desktop is enabled; nil refuses.
 	DesktopPasscodeState func() (jobs.PasscodeState, error)
@@ -166,6 +167,7 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 		ShellVerifyPasscode:       opts.ShellVerifyPasscode,
 		DesktopDisabled:           opts.DesktopDisabled,
 		DesktopEnabled:            opts.DesktopEnabled,
+		SetupPostureEnabled:       opts.SetupPostureEnabled,
 		DesktopPasscodeState:      opts.DesktopPasscodeState,
 		ShellPasscodeState:        opts.ShellPasscodeState,
 		PasscodeThrottle:          opts.PasscodeThrottle,
