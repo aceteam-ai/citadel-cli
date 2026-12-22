@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsetask"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
@@ -15,17 +16,27 @@ import (
 // CobrowseTaskHandler executes a read-only goal against the node's existing
 // browser session manager and a node-local text model.
 type CobrowseTaskHandler struct {
-	browser cobrowsetask.Browser
-	model   cobrowsetask.Model
-	orgID   string
-	nodeID  string
-	engines func(context.Context) []status.LocalEngine
+	browser        cobrowsetask.Browser
+	model          cobrowsetask.Model
+	orgID          string
+	nodeID         string
+	engines        func(context.Context) []status.LocalEngine
+	desktopEnabled func() bool
+	passcode       jobs.ShellGate
 }
 
-func (h *CobrowseTaskHandler) CanHandle(kind string) bool { return kind == JobTypeCobrowseTask }
+func (h *CobrowseTaskHandler) CanHandle(kind string) bool {
+	return kind == JobTypeCobrowseTask && h.desktopEnabled != nil && h.desktopEnabled()
+}
 
 func (h *CobrowseTaskHandler) Execute(ctx context.Context, job *Job, _ StreamWriter) (*JobResult, error) {
-	if job == nil || job.Payload == nil {
+	refuse := func(err error) (*JobResult, error) {
+		return &JobResult{Status: JobStatusFailure, Error: err}, err
+	}
+	if h.desktopEnabled == nil || !h.desktopEnabled() {
+		return refuse(legacyPermissionRefusal(JobTypeCobrowseTask))
+	}
+	if job == nil {
 		return nil, errors.New("missing cobrowse task payload")
 	}
 	if !inventoryQueueID.MatchString(h.orgID) || !inventoryQueueID.MatchString(h.nodeID) ||
@@ -33,7 +44,23 @@ func (h *CobrowseTaskHandler) Execute(ctx context.Context, job *Job, _ StreamWri
 		job.SourceQueue != "jobs:v1:shell:org_"+h.orgID+":node:"+h.nodeID {
 		return nil, errors.New("cobrowse task requires this node's own job stream")
 	}
-	raw, err := json.Marshal(job.Payload)
+	if job.Payload == nil {
+		return nil, errors.New("missing cobrowse task payload")
+	}
+	if h.passcode.State == nil {
+		return refuse(jobs.DesktopRefusal(jobs.ReasonPasscodeUnavailable))
+	}
+	presented, _ := job.Payload[jobs.ShellPasscodePayloadKey].(string)
+	if reason := jobs.ShellGateReason(h.passcode, presented); reason != "" {
+		return refuse(jobs.DesktopRefusal(reason))
+	}
+	payload := make(map[string]any, len(job.Payload))
+	for key, value := range job.Payload {
+		if key != jobs.ShellPasscodePayloadKey {
+			payload[key] = value
+		}
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil || len(raw) > 128<<10 {
 		return nil, errors.New("invalid cobrowse task payload")
 	}
