@@ -36,7 +36,15 @@ func (h *CobrowseTaskHandler) Execute(ctx context.Context, job *Job, _ StreamWri
 	if h.desktopEnabled == nil || !h.desktopEnabled() {
 		return refuse(legacyPermissionRefusal(JobTypeCobrowseTask))
 	}
-	if job == nil || job.Payload == nil {
+	if job == nil {
+		return nil, errors.New("missing cobrowse task payload")
+	}
+	if !inventoryQueueID.MatchString(h.orgID) || !inventoryQueueID.MatchString(h.nodeID) ||
+		(job.Source != "redis" && job.Source != "redis-api") ||
+		job.SourceQueue != "jobs:v1:shell:org_"+h.orgID+":node:"+h.nodeID {
+		return nil, errors.New("cobrowse task requires this node's own job stream")
+	}
+	if job.Payload == nil {
 		return nil, errors.New("missing cobrowse task payload")
 	}
 	if h.passcode.State == nil {
@@ -45,11 +53,6 @@ func (h *CobrowseTaskHandler) Execute(ctx context.Context, job *Job, _ StreamWri
 	presented, _ := job.Payload[jobs.ShellPasscodePayloadKey].(string)
 	if reason := jobs.ShellGateReason(h.passcode, presented); reason != "" {
 		return refuse(jobs.DesktopRefusal(reason))
-	}
-	if !inventoryQueueID.MatchString(h.orgID) || !inventoryQueueID.MatchString(h.nodeID) ||
-		(job.Source != "redis" && job.Source != "redis-api") ||
-		job.SourceQueue != "jobs:v1:shell:org_"+h.orgID+":node:"+h.nodeID {
-		return nil, errors.New("cobrowse task requires this node's own job stream")
 	}
 	payload := make(map[string]any, len(job.Payload))
 	for key, value := range job.Payload {

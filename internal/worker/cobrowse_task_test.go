@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsetask"
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
@@ -188,6 +189,39 @@ func TestCobrowseTaskFailsClosedWithoutLiveDesktopAndPasscode(t *testing.T) {
 			var refusal *jobs.ShellRefusal
 			if !errors.As(err, &refusal) || refusal.Reason != tc.reason || result == nil || result.Status != JobStatusFailure {
 				t.Fatalf("result = %+v, refusal = %v, want %s", result, err, tc.reason)
+			}
+		})
+	}
+}
+
+func TestCobrowseTaskWrongStreamDoesNotCheckPasscode(t *testing.T) {
+	state := passcodeState(true)
+	for _, tc := range []struct {
+		name, source, queue string
+	}{
+		{"other node", "redis-api", "jobs:v1:shell:org_example:node:other"},
+		{"shared source", "api", "jobs:v1:shell:org_example:node:node-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateCalls := 0
+			throttle := &jobs.PasscodeThrottle{MaxFailures: 1, Window: time.Minute, Cooldown: time.Minute}
+			h := &CobrowseTaskHandler{
+				orgID: "example", nodeID: "node-1", desktopEnabled: func() bool { return true },
+				passcode: jobs.ShellGate{State: func() (jobs.PasscodeState, error) {
+					stateCalls++
+					return state()
+				}, Throttle: throttle},
+			}
+			job := &Job{Type: JobTypeCobrowseTask, Source: tc.source, SourceQueue: tc.queue,
+				Payload: map[string]any{"passcode": "wrong"}}
+			if _, err := h.Execute(context.Background(), job, nil); err == nil || !strings.Contains(err.Error(), "own job stream") {
+				t.Fatalf("wrong-stream refusal = %v", err)
+			}
+			if stateCalls != 0 || throttle.Throttled() {
+				t.Fatalf("wrong-stream job checked passcode: state calls=%d, throttled=%v", stateCalls, throttle.Throttled())
+			}
+			if reason := jobs.ShellGateReason(h.passcode, testNodePasscode); reason != "" {
+				t.Fatalf("wrong-stream job affected the valid passcode: %s", reason)
 			}
 		})
 	}
