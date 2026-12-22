@@ -69,6 +69,9 @@ const (
 	CobrowseSessionActionSetViewport   = "set_viewport"
 	CobrowseSessionActionExtract       = "extract"
 	CobrowseSessionActionFormSchema    = "form_schema"
+	// CobrowseSessionActionFill fills up to 50 fields in one job
+	// (platform.BatchFillV1); see parseFillAction for the payload.
+	CobrowseSessionActionFill = "fill"
 	// Driver arbitration actions (issue #978): hand a session's scripting
 	// control to the human, or return it to the agent.
 	CobrowseSessionActionHandoff = "handoff"
@@ -148,7 +151,7 @@ func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.J
 	var err error
 	run := func() error { out, err = h.execute(ctx, job, mgr); return err }
 	switch action {
-	case CobrowseSessionActionNavigate, CobrowseSessionActionClick, CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll, CobrowseSessionActionHandoff, CobrowseSessionActionResume:
+	case CobrowseSessionActionNavigate, CobrowseSessionActionClick, CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll, CobrowseSessionActionHandoff, CobrowseSessionActionResume, CobrowseSessionActionFill:
 		if id != "" && (tracked || target != "") {
 			err = mgr.WithTargetAssertion(id, target, run)
 		} else {
@@ -231,6 +234,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
+		features = append(features, platform.BatchFillV1)
 		return json.Marshal(map[string]any{"features": features})
 	case CobrowseSessionActionStart:
 		return startSession(mgr, job)
@@ -470,6 +474,18 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
 		}
 		return sessionStatusResult(st)
+
+	case CobrowseSessionActionFill:
+		id, fields, opts, err := parseFillAction(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		opts.Budget = fillBudget(ctx, job.Payload)
+		res, err := mgr.Fill(id, fields, opts)
+		if err != nil {
+			return nil, err
+		}
+		return fillResult(res)
 
 	case CobrowseSessionActionSelect:
 		id, selector := job.Payload["session_id"], job.Payload["selector"]

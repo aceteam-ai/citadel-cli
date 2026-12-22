@@ -143,6 +143,9 @@ type CobrowseSessionStatus struct {
 	// and would append instead of replace. Reported only by non-tracking
 	// sessions, like FileUploadPageFence.
 	InputEdit string `json:"input_edit,omitempty"`
+	// BatchFill names the one-job batch fill contract (the fill action,
+	// BatchFillV1). Every session reports it, tracked or not.
+	BatchFill string `json:"batch_fill,omitempty"`
 	// Egress is public_only for a filtered proxy, proxy_only for an effect
 	// guard's routing proxy, and absent when the session has no proxy.
 	Egress string `json:"egress,omitempty"`
@@ -1386,6 +1389,8 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	} else {
 		st.Features = []string{"tabs"}
 	}
+	// Batch fill runs on tracked and untracked sessions alike.
+	st.BatchFill = BatchFillV1
 	if s.chooser != nil {
 		c := *s.chooser
 		st.FileChooser = &c
