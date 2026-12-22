@@ -303,10 +303,10 @@ func TestShellCommand_DisabledRefusesAndDoesNotExec(t *testing.T) {
 }
 
 func TestShellCommand_LivePermissionOverridesStartupSnapshot(t *testing.T) {
-	enabled := false
+	var enabled atomic.Bool
 	h := &ShellCommandHandler{
 		Disabled:       true,
-		Enabled:        func() bool { return enabled },
+		Enabled:        enabled.Load,
 		HasPasscode:    passcodeIsSet,
 		VerifyPasscode: allowPasscode,
 	}
@@ -317,7 +317,7 @@ func TestShellCommand_LivePermissionOverridesStartupSnapshot(t *testing.T) {
 
 	// Mutate only the live source. If Execute accidentally falls back to the
 	// stale Disabled snapshot, this second dispatch remains refused.
-	enabled = true
+	enabled.Store(true)
 	out, err := runShell(t, h, "echo live")
 	if err != nil {
 		t.Fatalf("live enabled permission should override stale startup snapshot: %v", err)
@@ -326,7 +326,7 @@ func TestShellCommand_LivePermissionOverridesStartupSnapshot(t *testing.T) {
 		t.Fatalf("output = %q, want %q", out, "live\\n")
 	}
 
-	enabled = false
+	enabled.Store(false)
 	if _, err := runShell(t, h, "echo blocked-again"); err == nil || refusalReason(t, err) != ReasonShellDisabled {
 		t.Fatalf("live re-disable: err = %v, want reason %q", err, ReasonShellDisabled)
 	}
