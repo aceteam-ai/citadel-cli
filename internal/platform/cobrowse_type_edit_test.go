@@ -30,6 +30,13 @@ type editFake struct {
 
 func newEditFake(t *testing.T, mutate ...func(*latencyCDP)) (*editFake, *CobrowseSessionManager, string) {
 	t.Helper()
+	return newEditFakeOn(t, newBudgetSession, mutate...)
+}
+
+// newEditFakeOn is newEditFake with the session built by build (for example a
+// page-tracking session).
+func newEditFakeOn(t *testing.T, build func(*testing.T, *latencyCDP) (*CobrowseSessionManager, string), mutate ...func(*latencyCDP)) (*editFake, *CobrowseSessionManager, string) {
+	t.Helper()
 	e := &editFake{
 		focusRes:  map[string]any{"type": "object", "subtype": "node", "objectId": "obj-1", "className": "HTMLInputElement"},
 		selectRes: map[string]any{"ok": true},
@@ -88,7 +95,7 @@ func newEditFake(t *testing.T, mutate ...func(*latencyCDP)) (*editFake, *Cobrows
 		e.record(method, params)
 	}
 	e.latencyCDP.mu.Unlock()
-	m, id := newBudgetSession(t, e.latencyCDP)
+	m, id := build(t, e.latencyCDP)
 	t.Cleanup(func() { _ = m.Stop(id) })
 	return e, m, id
 }

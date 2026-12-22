@@ -327,6 +327,16 @@ confirmation. Status `input_edit` (`InputEditV1`, non-tracking sessions only, li
 is the marker a caller checks first. Local mode does not pass the new fields.
 `TestCobrowseRealBrowserTypeEdit` pins it on Linux and Windows.
 
+`CobrowseSessionManager.Fill` owns the one-job batch fill (`action=fill`, status `batch_fill`,
+`platform.BatchFillV1`): fields run in order on one pinned page and one connection, text through the
+same `actionRun.typeEdit` as `TypeWith`, and every field must still be on the document the batch began
+on. `classifyFillError` decides each field's fixed error code and which failures stop the batch whatever
+`stop_on_error` says; results never carry a value or selector, and `safeFillTag` reduces the matched
+element to a fixed tag. `jobs.parseFillAction` owns the payload (exact keys only) and `jobs.fillBudget`
+the time, from `timeout_ms` bounded by the job deadline; without it the batch gets the single-action
+budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
+yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is
@@ -432,7 +442,10 @@ let both dispatch (the gap every agent action already has; `attachMu` only
 serializes human attaches). Files is read live (`SetFilesAllowed`, wired from `nodeFilesEnabled` in
 `startCobrowseStreamServer`, nil denies) on the offer, up front and again before
 dispatch. `HumanFileAttachSupported` is false for a page-tracking manager, so
-local mode never gets the `file_chooser` frame or handles the input. The audit is
+a tracking session never handles the `file_attach` input; its viewer still gets
+a read-only `file_chooser` frame (`targetManagerSession.FileChooser`, from
+`AIFileChooserOffer`) carrying the chooser and target ids and the full frame URL,
+query and fragment included, which an approved `set_file_input` fill names. The audit is
 a `[cobrowse] audit file_attach actor=human` log line (name, size, sha256), like
 `stage_file` and `set_file_input`; the target-event sink is local-mode only.
 Errors reach the viewer only as the fixed codes `AttachFailureReason` returns.
