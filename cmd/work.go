@@ -3109,6 +3109,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		ShellVerifyPasscode:       nodePasscodeVerifier,
 		DesktopDisabled:           !workPerms.Desktop,
 		DesktopEnabled:            nodeDesktopEnabled,
+		SetupPostureEnabled:       func() bool { return setupPostureHolds(nodePermissionsDir()) },
 		DesktopPasscodeState:      nodePasscodeState,
 		ShellPasscodeState:        nodePasscodeState,
 		PasscodeThrottle:          nodePasscodeThrottle,
