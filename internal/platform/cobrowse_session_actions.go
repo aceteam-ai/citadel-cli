@@ -443,17 +443,22 @@ func (m *CobrowseSessionManager) sessionForEffectAction(id string) (*cobrowseSes
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	gap := s.effectWanted && s.effectGap
-	reason := s.effectGapReason
-	s.mu.Unlock()
-	if gap {
-		if reason == "" {
-			return nil, ErrEffectGuardGap
-		}
-		return nil, fmt.Errorf("%w: %s", ErrEffectGuardGap, reason)
+	if err := s.effectGapRefusal(); err != nil {
+		return nil, err
 	}
 	return s, nil
+}
+
+func (s *cobrowseSession) effectGapRefusal() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.effectWanted && s.effectGap {
+		if s.effectGapReason != "" {
+			return fmt.Errorf("%w: %s", ErrEffectGuardGap, s.effectGapReason)
+		}
+		return ErrEffectGuardGap
+	}
+	return nil
 }
 
 var errNavigationOutcomeUnknown = errors.New("navigation was sent, but control left the agent before its outcome could be read")

@@ -327,6 +327,16 @@ confirmation. Status `input_edit` (`InputEditV1`, non-tracking sessions only, li
 is the marker a caller checks first. Local mode does not pass the new fields.
 `TestCobrowseRealBrowserTypeEdit` pins it on Linux and Windows.
 
+`CobrowseSessionManager.Fill` owns the one-job batch fill (`action=fill`, status `batch_fill`,
+`platform.BatchFillV1`): fields run in order on one pinned page and one connection, text through the
+same `actionRun.typeEdit` as `TypeWith`, and every field must still be on the document the batch began
+on. `classifyFillError` decides each field's fixed error code and which failures stop the batch whatever
+`stop_on_error` says; results never carry a value or selector, and `safeFillTag` reduces the matched
+element to a fixed tag. `jobs.parseFillAction` owns the payload (exact keys only) and `jobs.fillBudget`
+the time, from `timeout_ms` bounded by the job deadline; without it the batch gets the single-action
+budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
+yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is
