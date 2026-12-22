@@ -92,6 +92,10 @@ func cobrowseTaskSetupPosture(err error) bool {
 const CobrowseKeyAction = "key"
 const CobrowseKeyValueKey = "key"
 
+// A fill action's fields hold every value it types or selects.
+const CobrowseFillAction = "fill"
+const CobrowseFillFieldsKey = "fields"
+
 // CobrowseInputField returns the user content field for browser input actions.
 // A sequence of printable key actions can spell a password or code just as a
 // single type action can, so all key values are disposable after execution.
@@ -105,6 +109,8 @@ func CobrowseInputField(kind string, payload map[string]any) string {
 		return CobrowseTypeTextKey
 	case CobrowseKeyAction:
 		return CobrowseKeyValueKey
+	case CobrowseFillAction:
+		return CobrowseFillFieldsKey
 	default:
 		return ""
 	}
@@ -325,6 +331,11 @@ func safeCobrowseInputError(err error) string {
 			copy.Effects.FocusTag = "field" // The page supplied the tag.
 		}
 		return copy.Error()
+	}
+	// A fill refusal is a field index and a fixed reason.
+	var fillErr *platform.FillFieldError
+	if errors.As(err, &fillErr) {
+		return fillErr.Error()
 	}
 	for _, safe := range []error{
 		platform.ErrHandedOff, platform.ErrNotStarted, platform.ErrTargetChanged,
