@@ -118,6 +118,29 @@ func TestObjectPullAckRemovesPrivateStreamEntry(t *testing.T) {
 	}
 }
 
+func TestCobrowseTaskAckRemovesPrivateStreamEntry(t *testing.T) {
+	raw, url := fileFetchDisposableRedis(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	queue := "jobs:v1:privacy:node:fixture"
+	source := NewRedisSource(RedisSourceConfig{URL: url, QueueName: queue, ConsumerGroup: "workers", BlockMs: 1, LogFn: func(string, string) {}})
+	if err := source.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	id := enqueueTestJob(t, raw, queue, map[string]any{"jobId": "synthetic", "type": JobTypeCobrowseTask, "payload": `{"goal":"synthetic-page-secret"}`})
+	job, err := source.Next(ctx)
+	if err != nil || job == nil {
+		t.Fatal("delivery failed")
+	}
+	if err := source.Ack(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := raw.XRange(ctx, queue, id, id).Result(); err != nil || len(rows) != 0 {
+		t.Fatal("task payload remained in direct Redis stream after ACK")
+	}
+}
+
 // This starts an isolated real Redis process with no TCP listener or persistence.
 // It never contacts a node or an operator's Redis instance.
 func fileFetchDisposableRedis(t *testing.T) (*goredis.Client, string) {

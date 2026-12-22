@@ -68,6 +68,7 @@ const (
 	CobrowseSessionActionScroll        = "scroll"
 	CobrowseSessionActionSetViewport   = "set_viewport"
 	CobrowseSessionActionExtract       = "extract"
+	CobrowseSessionActionFormSchema    = "form_schema"
 	// Driver arbitration actions (issue #978): hand a session's scripting
 	// control to the human, or return it to the agent.
 	CobrowseSessionActionHandoff = "handoff"
@@ -153,7 +154,10 @@ func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.J
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget:
+	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget, CobrowseSessionActionFormSchema:
+		if action == CobrowseSessionActionFormSchema && target != "" {
+			return nil, fmt.Errorf("target_id is not supported for %s", action)
+		}
 		if id != "" && tracked {
 			err = mgr.WithTargetAssertion(id, "", run)
 		} else {
@@ -223,7 +227,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 
 	switch action {
 	case "capabilities":
-		features := []string{"viewport", "egress_guard"}
+		features := []string{"viewport", "egress_guard", "cobrowse.form_schema.v1"}
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
@@ -268,6 +272,17 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, fmt.Errorf("no such browser session: %q", id)
 		}
 		return sessionStatusResult(mgr.WithPageSignals(st))
+
+	case CobrowseSessionActionFormSchema:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("form_schema requires a 'session_id' field")
+		}
+		schema, err := mgr.FormSchema(id)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(schema)
 
 	case CobrowseSessionActionListDownloads:
 		id := job.Payload["session_id"]
