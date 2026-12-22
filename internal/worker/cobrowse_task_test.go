@@ -173,6 +173,8 @@ func TestCobrowseTaskFailsClosedWithoutLiveDesktopAndPasscode(t *testing.T) {
 		{"unconfigured", LegacyHandlerOpts{DesktopEnabled: func() bool { return true }, DesktopPasscodeState: passcodeState(false)}, jobs.ReasonPasscodeNotSet},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			tc.opts.CobrowseRecoveryOrgID = "example"
+			tc.opts.CobrowseRecoveryNodeID = "node-1"
 			var task *CobrowseTaskHandler
 			for _, handler := range CreateLegacyHandlersWithOpts(tc.opts) {
 				if candidate, ok := handler.(*CobrowseTaskHandler); ok {
