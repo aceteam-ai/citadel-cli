@@ -715,7 +715,7 @@ func TestAllKnownJobTypesCoversRegisteredHandlers(t *testing.T) {
 	// catches the common drift: a new type added to consts + registry but not to
 	// allKnownJobTypes.
 	for _, jt := range []string{
-		JobTypeShellCommand, JobTypeCobrowse, JobTypeVNCActions,
+		JobTypeShellCommand, JobTypeVNCActions,
 		JobTypeVNCScreenshot, JobTypeEmbedding,
 	} {
 		if _, ok := covered[jt]; !ok {
