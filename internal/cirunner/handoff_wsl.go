@@ -32,6 +32,7 @@ func callWSLRPC(ctx context.Context, run wslRPCFunc, req Request) (Response, err
 		return Response{}, errors.New("handoff request too large")
 	}
 	data = append(data, '\n')
+	defer clear(data)
 	output, err := run(ctx, wslRPCArgs(), data)
 	if ctx.Err() != nil {
 		return Response{}, ctx.Err()
