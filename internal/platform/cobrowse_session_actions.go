@@ -23,7 +23,8 @@ import (
 // ExtractResult is the outcome of a session `extract` action: the matched
 // element's text content plus any requested attribute values.
 type ExtractResult struct {
-	Text string `json:"text"`
+	Text         string `json:"text"`
+	DroppedNodes int    `json:"dropped_nodes,omitempty"`
 	// Attrs holds only the attribute names the caller asked for (issue #978's
 	// "extract (selector -> text/attrs)"), keyed by name. An attribute the
 	// element does not have decodes as an empty string (matching
@@ -1163,6 +1164,7 @@ func extractElement(p pin, selector string, attrNames []string) (ExtractResult, 
 		return ExtractResult{}, err
 	}
 	expr := fmt.Sprintf(`(function(){
+		%s
 		var el = document.querySelector(%s);
 		if (!el) return null;
 		var names = %s;
@@ -1170,11 +1172,11 @@ func extractElement(p pin, selector string, attrNames []string) (ExtractResult, 
 		for (var i = 0; i < names.length; i++) {
 			attrs[names[i]] = el.getAttribute(names[i]) || "";
 		}
-		var text = (el.innerText !== undefined ? el.innerText : el.textContent) || "";
-		return {text: text, attrs: attrs};
-	})()`, jsStringLiteral(selector), string(attrsJSON))
+		var visible = visibleText(el, 32768);
+		return {text: visible.text, attrs: attrs, dropped_nodes: visible.dropped, truncated: visible.truncated};
+	})()`, visibleTextScript, jsStringLiteral(selector), string(attrsJSON))
 
-	val, err := runtimeEvaluate(p, expr)
+	val, err := evaluateVisibleExtract(p, expr)
 	if err != nil {
 		return ExtractResult{}, err
 	}
@@ -1191,7 +1193,7 @@ func extractElementBounded(p pin, selector string, attrNames []string, maxChars 
 	if err != nil {
 		return ExtractResult{}, err
 	}
-	val, err := runtimeEvaluate(p, expr)
+	val, err := evaluateVisibleExtract(p, expr)
 	if err != nil {
 		return ExtractResult{}, err
 	}
@@ -1207,6 +1209,7 @@ func boundedExtractExpression(selector string, attrNames []string, maxChars int)
 		return "", err
 	}
 	expr := fmt.Sprintf(`(function(){
+		%s
 		var el = document.querySelector(%s);
 		if (!el) return null;
 		var names = %s;
@@ -1216,8 +1219,9 @@ func boundedExtractExpression(selector string, attrNames []string, maxChars int)
 		}
 		var max = %d;
 		var remaining = max > 0 ? max : -1;
-		var truncated = false;
-		var text = (el.innerText !== undefined ? el.innerText : el.textContent) || "";
+		var visible = visibleText(el, remaining >= 0 ? remaining+1 : 32768);
+		var truncated = visible.truncated;
+		var text = visible.text;
 		if (remaining >= 0 && text.length > remaining) {
 			text = text.slice(0, remaining);
 			truncated = true;
@@ -1237,8 +1241,8 @@ func boundedExtractExpression(selector string, attrNames []string, maxChars int)
 			}
 			attrs[names[j]] = v;
 		}
-		return {text: text, attrs: attrs, truncated: truncated};
-	})()`, jsStringLiteral(selector), string(attrsJSON), maxChars)
+		return {text: text, attrs: attrs, truncated: truncated, dropped_nodes: visible.dropped};
+	})()`, visibleTextScript, jsStringLiteral(selector), string(attrsJSON), maxChars)
 	return expr, nil
 }
 
@@ -1254,7 +1258,8 @@ func decodeExtractValue(selector string, val any) (ExtractResult, error) {
 	}
 	text, _ := obj["text"].(string)
 	truncated, _ := obj["truncated"].(bool)
-	result := ExtractResult{Text: text, Truncated: truncated}
+	dropped, _ := obj["dropped_nodes"].(float64)
+	result := ExtractResult{Text: text, Truncated: truncated, DroppedNodes: int(dropped)}
 	if rawAttrs, ok := obj["attrs"].(map[string]any); ok && len(rawAttrs) > 0 {
 		result.Attrs = make(map[string]string, len(rawAttrs))
 		for k, v := range rawAttrs {
