@@ -382,6 +382,7 @@ var allKnownJobTypes = []string{
 	JobTypeVNCActions,
 	JobTypeCobrowse,
 	JobTypeCobrowseSession,
+	JobTypeCobrowseTask,
 	JobTypeTranscribeAudio,
 	JobTypeSynthesizeSpeech,
 	JobTypeSynthesizeSpeechStream,
