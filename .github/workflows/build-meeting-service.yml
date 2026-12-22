@@ -36,8 +36,16 @@ env:
 
 jobs:
   build:
-    name: Build + push
-    runs-on: ubuntu-latest
+    name: Build + self-check (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -62,11 +70,11 @@ jobs:
         with:
           context: services/meeting-service
           file: services/meeting-service/Dockerfile
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           load: true
           tags: browser-runtime:probe
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=browser-runtime-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=browser-runtime-${{ matrix.arch }}
 
       - name: Read Chromium major
         id: major
@@ -79,11 +87,8 @@ jobs:
       # self-check with the run contract's hardening (the flags of
       # browserruntime.RunSpec.Args) under the pinned seccomp profile. The image
       # label aceteam.browser-runtime.sandbox is set (SANDBOX_VERIFIED=1) ONLY when
-      # it exits 0. A failing check never fails the workflow: the image is
-      # published exactly as before with the label empty (the catalog meeting
-      # module still pulls :latest), and a warning carries the reason. A negative
-      # control under the engine's DEFAULT seccomp must fail; if it passes, the
-      # check proves nothing and the job fails.
+      # it exits 0 on this native architecture. Failure blocks publication.
+      # A negative control under the engine's DEFAULT seccomp must fail too.
       - name: Sandbox self-check
         id: sandbox
         run: |
@@ -108,12 +113,11 @@ jobs:
               browser-runtime:probe \
               python3 /app/meetingd.py --sandbox-selfcheck
           }
-          echo "verified=" >> "$GITHUB_OUTPUT"
           out="$(check --security-opt "seccomp=$profile" 2>&1)" && rc=0 || rc=$?
           last="$(printf '%s\n' "$out" | tail -n 1 | tr -d '\r')"
           if [ "$rc" -ne 0 ]; then
-            echo "::warning::Sandbox self-check failed (exit $rc); publishing with an empty sandbox label. Reason: ${last}"
-            exit 0
+            echo "::error::Sandbox self-check failed on ${{ matrix.arch }} (exit $rc). Reason: ${last}"
+            exit "$rc"
           fi
           echo "self-check under the pinned profile: ${last}"
           # Negative control: the engine's default seccomp must NOT pass.
@@ -125,22 +129,73 @@ jobs:
           echo "negative control failed as expected (exit $nrc)"
           echo "verified=1" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push
+      - name: Audio canary on native architecture
+        run: |
+          set -euo pipefail
+          profile="$GITHUB_WORKSPACE/internal/browserruntime/seccomp.json"
+          uid=10001
+          owner="uid=$uid,gid=$uid"
+          docker run -d --name browser-runtime-audio-check \
+            --user "$uid:$uid" --cap-drop ALL \
+            --security-opt no-new-privileges --security-opt "seccomp=$profile" \
+            --read-only \
+            --tmpfs "/run:rw,size=64m,mode=0700,$owner" \
+            --tmpfs "/tmp:rw,size=512m,mode=1777,$owner" \
+            --tmpfs "/home/bot:rw,size=256m,mode=0700,$owner" \
+            --tmpfs "/profile:rw,size=512m,mode=0700,$owner" \
+            --shm-size 1g --cpus 1.5 --memory 1536m --pids-limit 1024 \
+            -e MEETING_BROWSER=chromium -e MEETING_REQUIRE_SANDBOX=1 \
+            browser-runtime:probe
+          trap 'docker rm -f browser-runtime-audio-check >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do
+            if docker exec browser-runtime-audio-check pactl info >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec browser-runtime-audio-check python3 -c \
+            'import sys; sys.path.insert(0,"/app"); import meetingd; result=meetingd.run_canary(); print(result); sys.exit(0 if result.ok else 1)'
+
+      - name: Build and push architecture child
         uses: docker/build-push-action@v6
         with:
           context: services/meeting-service
           file: services/meeting-service/Dockerfile
-          # v1 is amd64-only; the service.yaml declares arch: [amd64] to match.
-          # arm64 (multi-arch chromium + audio validation on arm) is a follow-up.
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           push: true
           build-args: |
             CHROMIUM_MAJOR=${{ steps.major.outputs.major }}
             SANDBOX_VERIFIED=${{ steps.sandbox.outputs.verified }}
           tags: |
-            ${{ github.ref == 'refs/heads/main' && format('{0}:latest', env.IMAGE) || '' }}
-            ${{ env.IMAGE }}:${{ github.sha }}
-            ${{ github.ref == 'refs/heads/main' && format('{0}:latest', env.LEGACY_IMAGE) || '' }}
-            ${{ env.LEGACY_IMAGE }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            ${{ env.IMAGE }}:${{ github.sha }}-${{ matrix.arch }}
+            ${{ env.LEGACY_IMAGE }}:${{ github.sha }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=browser-runtime-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=browser-runtime-${{ matrix.arch }}
+
+  publish:
+    name: Publish two-platform index
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish and inspect index
+        run: |
+          set -euo pipefail
+          tags=(--tag "$IMAGE:${{ github.sha }}" --tag "$LEGACY_IMAGE:${{ github.sha }}")
+          if [ "${{ github.ref }}" = refs/heads/main ]; then
+            tags+=(--tag "$IMAGE:latest" --tag "$LEGACY_IMAGE:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "$IMAGE:${{ github.sha }}-amd64" "$IMAGE:${{ github.sha }}-arm64"
+          docker buildx imagetools inspect "$IMAGE:${{ github.sha }}" --raw |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] |
+              (index("amd64") != null and index("arm64") != null)'

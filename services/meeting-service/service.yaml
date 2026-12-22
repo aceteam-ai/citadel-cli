@@ -25,10 +25,8 @@ homepage: https://github.com/aceteam-ai/citadel-cli/issues/514
 requires:
   # softwareGL under Xvfb; this stack never wants a GPU.
   gpu: false
-  # v1 image is built for amd64 only (see build-meeting-service.yml). arm64 is a
-  # follow-up: chromium arm64 exists, but the multi-arch build + audio validation
-  # on arm is out of scope for the vertical-slice PR.
-  arch: [amd64]
+  # Both image children pass sandbox and browser checks on native CI runners.
+  arch: [amd64, arm64]
 
 ports:
   # meetingd session/control API. host 8207 (registry) -> container 8102. Loopback
