@@ -9,6 +9,9 @@ func TestApplianceWindowSizeIsOptIn(t *testing.T) {
 	t.Setenv(EnvCobrowseResolution, "")
 	t.Cleanup(func() { SetBrowserWindowSize("") })
 	SetBrowserWindowSize("")
+	if got := xvfbResolution(); got != "1440x900x24" {
+		t.Fatalf("default managed display = %q, want 1440x900x24", got)
+	}
 	before := strings.Join(buildChromeArgs(cobrowseLaunchOptions{}), " ")
 	if !strings.Contains(before, "--start-maximized") || strings.Contains(before, "--window-size=") {
 		t.Fatal(before)
