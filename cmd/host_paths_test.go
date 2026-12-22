@@ -260,6 +260,9 @@ func TestDiagnosticHandlersUseExplicitFixtureInputs(t *testing.T) {
 	indexes := filepath.Join(t.TempDir(), "indexes")
 	for _, shellEnabled := range []bool{false, true} {
 		handlers := buildDiagnosticJobHandlers(shellEnabled, indexes)
+		if handlers["COBROWSE"] != nil || handlers["COBROWSE_SESSION"] != nil {
+			t.Fatal("diagnostic dispatch must not bypass the browser permission gate")
+		}
 		shell, ok := handlers["SHELL_COMMAND"].(*jobs.ShellCommandHandler)
 		if !ok || shell.Disabled == shellEnabled || shell.Enabled == nil || shell.State == nil || shell.Throttle != nodePasscodeThrottle {
 			t.Fatal("deferred construction changed the shell permission/passcode gate")
