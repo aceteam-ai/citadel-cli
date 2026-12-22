@@ -31,11 +31,17 @@ func TestEffectContentTypeRequiresOneStringHeader(t *testing.T) {
 
 func TestViewerHeldEffectsOnlyCalledByStream(t *testing.T) {
 	callers := 0
-	err := filepath.WalkDir("..", func(path string, entry fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir("../..", func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if entry.IsDir() {
+			if entry.Name() == ".git" || entry.Name() == "vendor" || entry.Name() == "node_modules" || entry.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
 		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
@@ -50,7 +56,8 @@ func TestViewerHeldEffectsOnlyCalledByStream(t *testing.T) {
 			selector, ok := call.Fun.(*ast.SelectorExpr)
 			if ok && selector.Sel.Name == "ViewerHeldEffects" {
 				callers++
-				if !strings.HasPrefix(filepath.ToSlash(path), "../cobrowsestream/") {
+				rel, err := filepath.Rel("../..", path)
+				if err != nil || !strings.HasPrefix(filepath.ToSlash(rel), "internal/cobrowsestream/") {
 					t.Errorf("viewer preview called outside cobrowsestream: %s", path)
 				}
 			}

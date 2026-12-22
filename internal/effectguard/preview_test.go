@@ -18,6 +18,8 @@ func TestPreviewFormFieldNames(t *testing.T) {
 		{"encoded name", "application/x-www-form-urlencoded", "first+name=value", []string{"first name"}},
 		{"json is not a form", "application/json", `{"password":"secret"}`, nil},
 		{"json with form content type", "application/x-www-form-urlencoded", `{"password":"secret"}`, nil},
+		{"json with equals in form content type", "application/x-www-form-urlencoded", `{"password":"abc=def"}`, nil},
+		{"raw control in value", "application/x-www-form-urlencoded", "field=secret\nvalue", nil},
 		{"raw token with form content type", "application/x-www-form-urlencoded", "private-token", nil},
 		{"valueless second segment", "application/x-www-form-urlencoded", "name=value&private-token", nil},
 		{"empty segment", "application/x-www-form-urlencoded", "name=value&", nil},
@@ -71,5 +73,8 @@ func TestPreviewMultipartFormNamesWithoutValuesOrFileNames(t *testing.T) {
 	}
 	if got := previewFormFieldNames("multipart/form-data", body.Bytes()); got != nil {
 		t.Fatalf("missing boundary yielded names: %q", got)
+	}
+	if got := previewFormFieldNames(w.FormDataContentType(), []byte("--"+w.Boundary()+"--\r\n")); got != nil {
+		t.Fatalf("empty multipart body yielded names: %q", got)
 	}
 }
