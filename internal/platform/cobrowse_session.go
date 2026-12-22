@@ -123,6 +123,10 @@ type CobrowseSessionStatus struct {
 	// it may have acted, and Effects says what happened (citadel-cli#1663).
 	Done    *bool          `json:"done,omitempty"`
 	Effects *ActionEffects `json:"effects,omitempty"`
+	// Scroll results describe the chosen scroll container, including a
+	// non-scrollable target (moved=false, scrollTop=0).
+	Moved     *bool    `json:"moved,omitempty"`
+	ScrollTop *float64 `json:"scrollTop,omitempty"`
 	// FileChooser is set while a page's file chooser is open and waiting: the
 	// session intercepts the dialog (headless, it never renders) and reports
 	// it so the file can be offered and set through set_file_input
