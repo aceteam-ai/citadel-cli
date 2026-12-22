@@ -432,7 +432,10 @@ let both dispatch (the gap every agent action already has; `attachMu` only
 serializes human attaches). Files is read live (`SetFilesAllowed`, wired from `nodeFilesEnabled` in
 `startCobrowseStreamServer`, nil denies) on the offer, up front and again before
 dispatch. `HumanFileAttachSupported` is false for a page-tracking manager, so
-local mode never gets the `file_chooser` frame or handles the input. The audit is
+a tracking session never handles the `file_attach` input; its viewer still gets
+a read-only `file_chooser` frame (`targetManagerSession.FileChooser`, from
+`AIFileChooserOffer`) carrying the chooser and target ids and the full frame URL,
+query and fragment included, which an approved `set_file_input` fill names. The audit is
 a `[cobrowse] audit file_attach actor=human` log line (name, size, sha256), like
 `stage_file` and `set_file_input`; the target-event sink is local-mode only.
 Errors reach the viewer only as the fixed codes `AttachFailureReason` returns.
