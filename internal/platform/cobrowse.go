@@ -83,7 +83,7 @@ const EnvCobrowseResolution = "CITADEL_COBROWSE_RESOLUTION"
 
 // defaultXvfbResolution is the managed virtual-display geometry when
 // EnvCobrowseResolution is unset.
-const defaultXvfbResolution = "1920x1080x24"
+const defaultXvfbResolution = "1440x900x24"
 
 // cobrowseLaunchOptions is the full input to buildChromeArgs. Keeping it a plain
 // struct (rather than an interface/registry) is deliberate: a future full
