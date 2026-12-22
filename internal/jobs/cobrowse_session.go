@@ -142,7 +142,10 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget:
+	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget, CobrowseSessionActionFormSchema:
+		if action == CobrowseSessionActionFormSchema && target != "" {
+			return nil, fmt.Errorf("target_id is not supported for %s", action)
+		}
 		if id != "" && tracked {
 			err = mgr.WithTargetAssertion(id, "", run)
 		} else {

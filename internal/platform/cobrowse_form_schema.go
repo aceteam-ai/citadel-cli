@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // FormField describes a control without disclosing its current value.
@@ -24,8 +25,27 @@ type FormSchemaResult struct {
 // only same-origin documents and open shadow roots. Values are never read.
 const formSchemaExpression = `(function(){
   const fields = [], maxFields = 100, maxNodes = 3000;
-  let nodes = 0, truncated = false;
+  let nodes = 0, truncated = false, exhausted = false;
   const clip = (s, n) => String(s || '').trim().slice(0, n);
+  function labelText(node) {
+    const parts = [];
+    function visit(current) {
+      if (current.nodeType === Node.TEXT_NODE) {
+        parts.push(current.nodeValue || '');
+        return;
+      }
+      if (current.nodeType !== Node.ELEMENT_NODE && current.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return;
+      if (current.nodeType === Node.ELEMENT_NODE) {
+        const tag = current.tagName.toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' ||
+            tag === 'script' || tag === 'style' || current.isContentEditable ||
+            current.hasAttribute('contenteditable')) return;
+      }
+      for (const child of current.childNodes) visit(child);
+    }
+    visit(node);
+    return clip(parts.join(' '), 160);
+  }
   function nameOf(el) {
     const direct = clip(el.getAttribute('aria-label'), 160);
     if (direct) return direct;
@@ -33,24 +53,25 @@ const formSchemaExpression = `(function(){
     if (refs.length) {
       const root = el.getRootNode();
       const text = refs.map(id => root.getElementById && root.getElementById(id))
-        .filter(Boolean).map(node => node.textContent || '').join(' ');
+        .filter(Boolean).map(labelText).join(' ');
       if (clip(text, 160)) return clip(text, 160);
     }
     if (el.labels && el.labels.length) {
-      const text = Array.from(el.labels).map(node => node.textContent || '').join(' ');
+      const text = Array.from(el.labels).map(labelText).join(' ');
       if (clip(text, 160)) return clip(text, 160);
     }
     return clip(el.getAttribute('title'), 160);
   }
   function walk(root, frame, depth) {
-    if (depth > 8 || truncated) { truncated = true; return; }
+    if (depth > 8) { truncated = true; return; }
+    if (exhausted) return;
     for (const el of Array.from(root.children || [])) {
-      if (++nodes > maxNodes) { truncated = true; return; }
+      if (++nodes > maxNodes) { truncated = exhausted = true; return; }
       const tag = el.tagName.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select') {
         const kind = tag === 'input' ? clip(el.type, 32).toLowerCase() : tag;
         if (kind !== 'hidden') {
-          if (fields.length === maxFields) { truncated = true; return; }
+          if (fields.length === maxFields) { truncated = exhausted = true; return; }
           fields.push({label: nameOf(el), kind, frame, required: !!el.required});
         }
       }
@@ -63,7 +84,7 @@ const formSchemaExpression = `(function(){
         } catch (_) { /* Cross-origin frames are never inspected. */ }
       }
       walk(el, frame, depth);
-      if (truncated) return;
+      if (exhausted) return;
     }
   }
   walk(document, '', 0);
@@ -90,13 +111,43 @@ func (m *CobrowseSessionManager) FormSchema(id string) (FormSchemaResult, error)
 	if err := s.fence(budget.op, p); err != nil {
 		return FormSchemaResult{}, err
 	}
-	value, err := evaluateOn(conn, formSchemaExpression, false)
+	tree, err := conn.Call("Page.getFrameTree", nil)
+	if err != nil {
+		return FormSchemaResult{}, err
+	}
+	frameID := rootFrameID(tree)
+	if frameID == "" {
+		return FormSchemaResult{}, ErrTargetChanged
+	}
+	if err := s.fence(budget.op, p); err != nil {
+		return FormSchemaResult{}, err
+	}
+	world, err := conn.Call("Page.createIsolatedWorld", map[string]any{"frameId": frameID, "worldName": "citadel-form-schema"})
+	if err != nil {
+		return FormSchemaResult{}, err
+	}
+	contextID, ok := world["executionContextId"].(float64)
+	if !ok || contextID <= 0 || contextID != float64(int(contextID)) {
+		return FormSchemaResult{}, ErrTargetChanged
+	}
+	if err := s.fence(budget.op, p); err != nil {
+		return FormSchemaResult{}, err
+	}
+	res, err := conn.Call("Runtime.evaluate", map[string]any{"expression": formSchemaExpression, "contextId": int(contextID), "returnByValue": true, "awaitPromise": false})
 	if err != nil {
 		return FormSchemaResult{}, err
 	}
 	if err := s.fence(budget.op, p); err != nil {
 		return FormSchemaResult{}, err
 	}
+	if res["exceptionDetails"] != nil {
+		return FormSchemaResult{}, fmt.Errorf("form schema could not be read")
+	}
+	remote, ok := res["result"].(map[string]any)
+	if !ok {
+		return FormSchemaResult{}, fmt.Errorf("form schema could not be read")
+	}
+	value := remote["value"]
 	return decodeFormSchema(value)
 }
 
@@ -132,7 +183,11 @@ func decodeFormSchema(value any) (FormSchemaResult, error) {
 func clipFormText(s string, max int) string {
 	s = strings.TrimSpace(s)
 	if len(s) > max {
-		return s[:max]
+		end := max
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		return s[:end]
 	}
 	return s
 }
