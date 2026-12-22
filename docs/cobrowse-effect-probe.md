@@ -41,7 +41,8 @@ send an ordinary request in that window.
 | Existing page target attaches through the browser CDP connection | Linux Chrome real-browser S1 CI passed | S2 real-browser CI pending |
 | A click-triggered page POST pauses before the server receives it and continues once | Linux Chrome real-browser S1 CI passed | S2 real-browser CI pending |
 | Top-level GET navigation reaches the same page target's Fetch handler | S1 fixture added | S2 real-browser CI pending |
-| Out-of-process iframe and popup first request | Unproven | A page or iframe target attached after arming reports `effect_guard_gap` and input actions are refused |
+| Same-process iframe and popup first document requests | A focused local Linux Chrome 125 probe observed both through Fetch before the fixture server received them; cross-platform CI is pending | The guard still refuses an unexpected target until its watcher is armed |
+| Out-of-process iframe first request | Unproven | An iframe target attached after arming reports `effect_guard_gap` and input actions are refused |
 | Dedicated worker POST after a click | Linux Chrome reports that the worker target has no Fetch domain; the follow-up fixture distinguishes paused traffic from a known coverage gap | Ineligible when worker traffic is not intercepted |
 | Shared and restored service worker requests | Unproven | Ineligible |
 | Keepalive after unload and background sync | Unproven | Ineligible |
@@ -51,7 +52,8 @@ send an ordinary request in that window.
 | WebRTC relayed through TURN over TLS on port 443 | Rides a proxy CONNECT tunnel that Fetch never sees | Known gap, documented; not held |
 | Prerender and non-web schemes | Unproven | Ineligible |
 | Watcher detach while a request is paused | Unproven | Ineligible |
-| Per-request pause latency on ordinary pages | Unmeasured | Ineligible |
+| First iframe and popup document pause to fixture arrival | The opted-in Linux and Windows probe logs each interval; this is a local fixture timing, not a production latency distribution | No eligibility claim from timing alone |
+| Per-request pause latency on ordinary pages | A representative ordinary-form fixture reports 3 scripted inputs and 1 held effect; a per-action model would require 3 decisions. The live platform baseline, production latency and prompt-rate distribution remain unmeasured | Ineligible pending broader measurements |
 
 The opt-in must remain draft until its real-browser checks pass and the
 platform's viewer offers the `effect_decision` input. Unproven target classes
