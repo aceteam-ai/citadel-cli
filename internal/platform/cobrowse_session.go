@@ -681,6 +681,15 @@ func (m *CobrowseSessionManager) StartSessionWithDownloadDeny(startURL string, p
 }
 
 func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, profile SessionProfile, effectSites map[string]struct{}, downloadDeny bool) (status CobrowseSessionStatus, err error) {
+	if effectSites != nil && !externalProtocolLaunchProven() {
+		if profile != nil {
+			_ = profile.Close()
+		}
+		return CobrowseSessionStatus{}, notLaunched(ErrExternalProtocolProofRequired)
+	}
+	// Interception cannot hold a browser download. Deny it at the browser
+	// policy before any page is opened and retain the watcher for its lifetime.
+	downloadDeny = downloadDeny || effectSites != nil
 	if err := ValidateCobrowseURL(startURL); err != nil {
 		if profile != nil {
 			profile.Close()

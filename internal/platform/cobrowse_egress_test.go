@@ -202,7 +202,7 @@ func TestEffectProxyKeepsNodePublicOnlyPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if lo.ProxyServer != guard.ProxyURL() || lo.Detach || lo.UseContainer {
+		if lo.ProxyServer != guard.ProxyURL() || lo.Detach || lo.UseContainer || !lo.Quiet {
 			t.Fatalf("guarded launch options: %+v", lo)
 		}
 		guard.Close()

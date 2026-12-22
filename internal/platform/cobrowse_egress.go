@@ -250,6 +250,11 @@ func startEgressForLaunch(id string, lo *LaunchOptions, effect, publicOnly bool)
 	lo.ProxyServer = g.ProxyURL()
 	lo.Detach = false
 	lo.UseContainer = false
+	if effect {
+		// A protected page may request speculative work without an action.
+		// Disable Chromium's own background network activity as well.
+		lo.Quiet = true
+	}
 	return g, nil
 }
 

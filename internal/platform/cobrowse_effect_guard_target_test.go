@@ -14,6 +14,7 @@ func TestBrowserInternalPausedTarget(t *testing.T) {
 		{name: "web UI target", targetType: "browser_ui", url: "https://example.test/", want: false},
 		{name: "page service worker", targetType: "service_worker", url: "https://example.test/sw.js"},
 		{name: "page dedicated worker", targetType: "worker", url: "https://example.test/worker.js"},
+		{name: "page prerender", targetType: "prerender", url: "https://example.test/next"},
 		{name: "unknown service worker", targetType: "service_worker"},
 		{name: "extension page", targetType: "page", url: "chrome-extension://example/page.html"},
 		{name: "malformed extension URL", targetType: "service_worker", url: "chrome-extension://"},

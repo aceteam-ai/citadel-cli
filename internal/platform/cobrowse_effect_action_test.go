@@ -20,6 +20,25 @@ func armedEffectSession(t *testing.T) *cobrowseSession {
 	return &cobrowseSession{id: "test", effectWanted: true, effectWatcher: w, generation: 1}
 }
 
+func TestEffectGuardRefusesHostWithoutExternalProtocolProof(t *testing.T) {
+	previous := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return false }
+	t.Cleanup(func() { externalProtocolLaunchProven = previous })
+	f := &fakeLauncher{}
+	f.install(t)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	sites := map[string]struct{}{"https://example.com": {}}
+	if _, err := m.StartSessionWithEffectGuard("https://example.com", nil, sites); !errors.Is(err, ErrExternalProtocolProofRequired) || !errors.Is(err, ErrSessionNotLaunched) {
+		t.Fatalf("unproven host start = %v", err)
+	}
+	if _, err := m.StartSessionWithDownloadDeny("https://example.com", nil, sites, 0, 0); !errors.Is(err, ErrExternalProtocolProofRequired) || !errors.Is(err, ErrSessionNotLaunched) {
+		t.Fatalf("unproven download-deny start = %v", err)
+	}
+	if f.n != 0 {
+		t.Fatalf("unproven host launched %d browsers", f.n)
+	}
+}
+
 func TestEffectActionApprovalRequiresArmedGuard(t *testing.T) {
 	s := &cobrowseSession{effectWanted: true}
 	if err := s.beginEffectAction(""); !errors.Is(err, ErrEffectGuardUnavailable) {
