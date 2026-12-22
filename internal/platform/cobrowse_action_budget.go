@@ -442,14 +442,15 @@ func applyProbe(eff *ActionEffects, before, after pageProbe) {
 
 // actionRun is the handle an action body uses.
 type actionRun struct {
-	s            *cobrowseSession
-	p            pin
-	ctx          context.Context
-	conn         *cdpConn
-	eff          *ActionEffects
-	before       pageProbe
-	frameID      string
-	frameContext int
+	s              *cobrowseSession
+	p              pin
+	ctx            context.Context
+	conn           *cdpConn
+	eff            *ActionEffects
+	before         pageProbe
+	frameID        string
+	frameContext   int
+	checkEffectGap bool
 	// pressed is true between a mousePressed being sent and its mouseReleased
 	// being acknowledged; px, py are where.
 	pressed bool
@@ -687,6 +688,9 @@ var errDriverLostMidAction = errors.New("control left the agent partway through 
 func (r *actionRun) midActionFence() error {
 	if err := r.s.driverFence(r.p); err != nil {
 		return fmt.Errorf("%w (%v)", errDriverLostMidAction, err)
+	}
+	if r.checkEffectGap {
+		return r.s.effectGapRefusal()
 	}
 	return nil
 }
