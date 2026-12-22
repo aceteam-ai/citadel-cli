@@ -177,14 +177,16 @@ def selected_keychain(runner):
 def notary_keychain_args(keychain):
     """Choose where notarytool looks up the stored profile.
 
-    A plain `notarytool store-credentials <profile>` saves the profile in the
-    default credential store, which `--keychain login.keychain-db` does not
-    search. The login keychain is part of the default search, so omit the flag
-    for it; a dedicated signing keychain keeps the explicit binding.
+    Always the default credential search: the user's keychain search list,
+    which holds the login keychain and, once set up, the dedicated signing
+    keychain (scripts/setup-macos-signing-keychain.sh appends it). The
+    profile is found wherever `notarytool store-credentials` saved it, so
+    moving the signing identity to the dedicated keychain does not force the
+    notary credentials to be entered again. `keychain` is the signing
+    keychain and is accepted only so callers keep one call shape.
     """
-    if pathlib.Path(keychain).name == 'login.keychain-db':
-        return []
-    return ['--keychain', keychain]
+    del keychain
+    return []
 
 
 def login_identity(runner, keychain=None):

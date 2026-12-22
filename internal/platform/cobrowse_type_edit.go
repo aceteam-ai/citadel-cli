@@ -411,102 +411,7 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 			}
 			r.frameID, r.frameContext = frame.id, frame.contextID
 		}
-		if err := r.fence(); err != nil {
-			return err
-		}
-		ran := false
-		between := func() error {
-			if !ran {
-				ran = true
-				return nil
-			}
-			return r.midActionFence()
-		}
-		var bind *editBinding
-		if o.Selector != "" || o.Clear || o.Frame != "" {
-			if err := between(); err != nil {
-				return err
-			}
-			var nb editBinding
-			var err error
-			if o.Selector != "" {
-				nb, err = r.resolveTarget(editFocusScript(o.Selector), true)
-			} else {
-				nb, err = r.resolveTarget(editActiveScript, false)
-			}
-			if err != nil {
-				return err
-			}
-			bind = &nb
-		}
-		if o.Clear {
-			if err := between(); err != nil {
-				return err
-			}
-			if _, err := r.boundStep(*bind, editSelectFn, true); err != nil {
-				return err
-			}
-		}
-		// Before anything destructive: the live driver, then the last awaited
-		// verify, then the driver again with nothing slow after it.
-		if err := between(); err != nil {
-			return err
-		}
-		if bind != nil {
-			if err := r.verifyBound(*bind, o.Clear); err != nil {
-				return err
-			}
-			if err := r.midActionFence(); err != nil {
-				return err
-			}
-		}
-		if text != "" {
-			r.s.noteEffectDispatch()
-			r.eff.Dispatched = true
-			r.eff.TypedLength, r.eff.TypedUnconfirmed = typedLength(text), true
-			if o.Clear {
-				r.eff.ClearedUnconfirmed = true
-			}
-			if _, err := r.conn.Call("Input.insertText", map[string]any{"text": text}); err != nil {
-				return err
-			}
-			r.eff.TypedUnconfirmed = false
-			if !o.Clear {
-				return nil
-			}
-			// Whatever the field type, the replace is confirmed only when the
-			// page holds exactly the typed text: a selection that collapsed
-			// after the verify, or a maxlength truncation, is not a clear.
-			if err := r.midActionFence(); err != nil {
-				return err
-			}
-			if obj, err := r.boundStep(*bind, editMatchFn, false, text); err == nil {
-				if match, _ := obj["match"].(bool); match {
-					r.eff.Cleared, r.eff.ClearedUnconfirmed = true, false
-				}
-			}
-			return nil
-		}
-		// Empty clear: delete the selection with a real Backspace, then check
-		// the field really is empty.
-		r.eff.ClearedUnconfirmed = true
-		if err := r.pressKey("Backspace", 0); err != nil {
-			return err
-		}
-		if err := r.midActionFence(); err != nil {
-			return err
-		}
-		obj, err := r.boundStep(*bind, editEmptyFn, false)
-		if err != nil {
-			return err
-		}
-		empty, _ := obj["empty"].(bool)
-		r.eff.ClearedUnconfirmed = false
-		if !empty {
-			return errors.New("the field was not emptied")
-		}
-		r.eff.Cleared = true
-		return nil
+		return r.typeEdit(text, o)
 	})
 	if err != nil {
 		return st, err
@@ -514,6 +419,111 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 	s.markAction()
 	return st, nil
 }
+
+// typeEdit is the body of TypeWith after any frame was prepared: the fence,
+// resolve and focus, select, verify, then the insert or delete. Batch fill runs
+// it once per text field on the batch's one connection.
+func (r *actionRun) typeEdit(text string, o TypeOptions) error {
+	if err := r.fence(); err != nil {
+		return err
+	}
+	ran := false
+	between := func() error {
+		if !ran {
+			ran = true
+			return nil
+		}
+		return r.midActionFence()
+	}
+	var bind *editBinding
+	if o.Selector != "" || o.Clear || o.Frame != "" {
+		if err := between(); err != nil {
+			return err
+		}
+		var nb editBinding
+		var err error
+		if o.Selector != "" {
+			nb, err = r.resolveTarget(editFocusScript(o.Selector), true)
+		} else {
+			nb, err = r.resolveTarget(editActiveScript, false)
+		}
+		if err != nil {
+			return err
+		}
+		bind = &nb
+	}
+	if o.Clear {
+		if err := between(); err != nil {
+			return err
+		}
+		if _, err := r.boundStep(*bind, editSelectFn, true); err != nil {
+			return err
+		}
+	}
+	// Before anything destructive: the live driver, then the last awaited
+	// verify, then the driver again with nothing slow after it.
+	if err := between(); err != nil {
+		return err
+	}
+	if bind != nil {
+		if err := r.verifyBound(*bind, o.Clear); err != nil {
+			return err
+		}
+		if err := r.midActionFence(); err != nil {
+			return err
+		}
+	}
+	if text != "" {
+		r.s.noteEffectDispatch()
+		r.eff.Dispatched = true
+		r.eff.TypedLength, r.eff.TypedUnconfirmed = typedLength(text), true
+		if o.Clear {
+			r.eff.ClearedUnconfirmed = true
+		}
+		if _, err := r.conn.Call("Input.insertText", map[string]any{"text": text}); err != nil {
+			return err
+		}
+		r.eff.TypedUnconfirmed = false
+		if !o.Clear {
+			return nil
+		}
+		// Whatever the field type, the replace is confirmed only when the
+		// page holds exactly the typed text: a selection that collapsed
+		// after the verify, or a maxlength truncation, is not a clear.
+		if err := r.midActionFence(); err != nil {
+			return err
+		}
+		if obj, err := r.boundStep(*bind, editMatchFn, false, text); err == nil {
+			if match, _ := obj["match"].(bool); match {
+				r.eff.Cleared, r.eff.ClearedUnconfirmed = true, false
+			}
+		}
+		return nil
+	}
+	// Empty clear: delete the selection with a real Backspace, then check
+	// the field really is empty.
+	r.eff.ClearedUnconfirmed = true
+	if err := r.pressKey("Backspace", 0); err != nil {
+		return err
+	}
+	if err := r.midActionFence(); err != nil {
+		return err
+	}
+	obj, err := r.boundStep(*bind, editEmptyFn, false)
+	if err != nil {
+		return err
+	}
+	empty, _ := obj["empty"].(bool)
+	r.eff.ClearedUnconfirmed = false
+	if !empty {
+		return errFieldNotEmptied
+	}
+	r.eff.Cleared = true
+	return nil
+}
+
+// errFieldNotEmptied is an empty clear whose field read back non-empty.
+var errFieldNotEmptied = errors.New("the field was not emptied")
 
 // KeyWith is Key with the CDP modifier bitmask (Alt=1, Ctrl=2, Meta=4,
 // Shift=8), limited to the CheckKeyChord allowlist. A refused chord sends
