@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -229,6 +230,121 @@ func TestFillHandoffBetweenFieldsStopsTheBatch(t *testing.T) {
 	}
 	if strings.Contains(ff.got(), "fill:checkbox") || strings.Count(ff.got(), "insert") != 1 {
 		t.Fatalf("acted after the handoff: %s", ff.got())
+	}
+}
+
+func setFillEffectGap(m *CobrowseSessionManager, id string) {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	s.mu.Lock()
+	s.effectWanted, s.effectGap = true, true
+	s.mu.Unlock()
+}
+
+func TestFillEffectGapBetweenFieldsStopsBeforeNextDispatch(t *testing.T) {
+	ff, m, id := newFillFake(t)
+	ff.fillHook = func(step string) {
+		if step == "select" {
+			setFillEffectGap(m, id)
+		}
+	}
+	fields := []FillField{{Kind: FillSelect, Selector: "#a", Value: "x"}, {Kind: FillCheckbox, Selector: "#b", Checked: true}, {Kind: FillSelect, Selector: "#c", Value: "y"}}
+	res, err := m.Fill(id, fields, FillOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != FillOutcomePartial || res.StoppedReason != "effect_guard_gap" || res.Results[0].Status != FillStatusFilled || res.Results[1].ErrorCode != "effect_guard_gap" || res.Results[1].Dispatched || res.Results[2].Status != FillStatusSkipped {
+		t.Fatalf("result = %+v", res)
+	}
+	if strings.Contains(ff.got(), "fill:checkbox") || strings.Count(ff.got(), "fill:select") != 1 {
+		t.Fatalf("acted after the gap: %s", ff.got())
+	}
+}
+
+func TestFillEffectGapBeforeFirstFieldReturnsRefusal(t *testing.T) {
+	ff, m, id := newFillFake(t)
+	ff.latencyCDP.mu.Lock()
+	prev := ff.latencyCDP.onCall
+	var once sync.Once
+	ff.latencyCDP.onCall = func(method string, params map[string]any) {
+		prev(method, params)
+		if method == "Page.getFrameTree" {
+			once.Do(func() { setFillEffectGap(m, id) })
+		}
+	}
+	ff.latencyCDP.mu.Unlock()
+	if _, err := m.Fill(id, []FillField{{Kind: FillCheckbox, Selector: "#a", Checked: true}}, FillOptions{}); !errors.Is(err, ErrEffectGuardGap) {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(ff.got(), "fill:checkbox") {
+		t.Fatalf("acted after the gap: %s", ff.got())
+	}
+}
+
+func TestFillEffectGapDuringTextPreparationStopsBeforeInsert(t *testing.T) {
+	ff, m, id := newFillFake(t)
+	ff.latencyCDP.mu.Lock()
+	prev := ff.latencyCDP.onCall
+	ff.latencyCDP.onCall = func(method string, params map[string]any) {
+		prev(method, params)
+		if method == "Runtime.callFunctionOn" {
+			fn, _ := params["functionDeclaration"].(string)
+			if strings.Contains(fn, "/*edit:verify*/") {
+				setFillEffectGap(m, id)
+			}
+		}
+	}
+	ff.latencyCDP.mu.Unlock()
+	res, err := m.Fill(id, []FillField{{Kind: FillText, Selector: "#a", Value: "secret", Clear: true}}, FillOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StoppedReason != "effect_guard_gap" || res.Results[0].ErrorCode != "effect_guard_gap" {
+		t.Fatalf("result = %+v", res)
+	}
+	if strings.Contains(ff.got(), "insert") {
+		t.Fatalf("inserted after the gap: %s", ff.got())
+	}
+}
+
+func TestFillReadBackDropsPageTitleAfterHandoff(t *testing.T) {
+	ff, m, id := newFillFake(t)
+	ff.latencyCDP.mu.Lock()
+	prev := ff.latencyCDP.onCall
+	ff.latencyCDP.onCall = func(method string, params map[string]any) {
+		prev(method, params)
+		if method == "Runtime.evaluate" {
+			expr, _ := params["expression"].(string)
+			if strings.Contains(expr, "readyState") {
+				forceHandoff(m, id)
+			}
+		}
+	}
+	ff.latencyCDP.mu.Unlock()
+	res, err := m.Fill(id, []FillField{{Kind: FillCheckbox, Selector: "#a", Checked: true}}, FillOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status.Title != "" || res.Status.Driver != "human" {
+		t.Fatalf("status after handoff = %+v", res.Status)
+	}
+}
+
+func TestFillReadBackDoesNotReconnectAfterHandoff(t *testing.T) {
+	ff, m, id := newFillFake(t)
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	p, err := s.pinActionCtx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	forceHandoff(m, id)
+	before := ff.dials.Load()
+	st := s.fillReadBack(actionBudget{op: context.Background()}, p, &cdpConn{failed: true})
+	if got := ff.dials.Load(); got != before || st.Title != "" {
+		t.Fatalf("dials = %d, want %d; status = %+v", got, before, st)
 	}
 }
 

@@ -181,6 +181,7 @@ var fillErrorMessages = map[string]string{
 	"selection_changed": "the selection changed before the edit",
 	"not_confirmed":     "the field did not read back as filled",
 	"page_changed":      "the page changed during the fill",
+	"effect_guard_gap":  "the browser effect guard cannot cover this page",
 	"handed_off":        "control left the agent",
 	"not_started":       "the browser session is not running",
 	"native_dialog":     "a native browser dialog interrupted the fill",
@@ -229,6 +230,8 @@ func classifyFillError(err error) (code string, fatal bool) {
 		return "not_started", true
 	case errors.Is(err, ErrTargetChanged), errors.Is(err, ErrPageRefused), errors.Is(err, errFillPageChanged):
 		return "page_changed", true
+	case errors.Is(err, ErrEffectGuardGap):
+		return "effect_guard_gap", true
 	case errors.Is(err, errNativeDialog):
 		return "native_dialog", true
 	case isTimeoutErr(err), errors.Is(err, context.Canceled):
@@ -313,7 +316,7 @@ func (m *CobrowseSessionManager) Fill(id string, fields []FillField, o FillOptio
 	if err := conn.enableDialogGuard(b.act, s.viewerAttached); err != nil {
 		return FillResult{}, err
 	}
-	run := &actionRun{s: s, p: p, ctx: b.act, conn: conn, eff: &ActionEffects{}}
+	run := &actionRun{s: s, p: p, ctx: b.act, conn: conn, eff: &ActionEffects{}, checkEffectGap: true}
 	if o.Frame != "" {
 		frame, err := prepareActionFrame(conn, o.Frame)
 		if err != nil {
@@ -346,7 +349,7 @@ func (m *CobrowseSessionManager) Fill(id string, fields []FillField, o FillOptio
 			res.FilledCount++
 			continue
 		}
-		if !dispatched && res.FilledCount == 0 && isActionRefusal(ferr) {
+		if !dispatched && res.FilledCount == 0 && (isActionRefusal(ferr) || errors.Is(ferr, ErrEffectGuardGap)) {
 			// Nothing has been sent in this batch: the refusal is the answer,
 			// exactly as for a single action.
 			return FillResult{}, ferr
@@ -393,6 +396,10 @@ func (m *CobrowseSessionManager) Fill(id string, fields []FillField, o FillOptio
 // fillReadBack reports where the page is after the batch, reading it only
 // while the agent still drives the pinned page, within the report reserve.
 func (s *cobrowseSession) fillReadBack(b actionBudget, p pin, conn *cdpConn) CobrowseSessionStatus {
+	// Refuse to reconnect to a page after ownership or the active target moved.
+	if s.fence(b.op, p) != nil {
+		return s.statusWithURL(b.op)
+	}
 	c := conn
 	if conn.failed || conn.dialogSeen || b.act.Err() != nil {
 		c = nil
@@ -404,8 +411,16 @@ func (s *cobrowseSession) fillReadBack(b actionBudget, p pin, conn *cdpConn) Cob
 		}
 	}
 	var ps PageState
-	if c != nil && pageActive(b.op, p) && s.driverFence(p) == nil {
+	if c != nil && s.fence(b.op, p) == nil {
 		ps, _ = readPageStateOn(c)
+		// A read can race with a target change or handoff. Discard every
+		// page-owned byte if the pinned page is no longer drivable.
+		if s.fence(b.op, p) != nil {
+			ps = PageState{}
+		}
+		if safe, ok := browserSigninURL(ps.URL); ok {
+			ps.URL, ps.Title = safe, ""
+		}
 	}
 	st := s.statusWithURL(b.op, ps.URL)
 	st.Title = ps.Title
@@ -416,6 +431,9 @@ func (s *cobrowseSession) fillReadBack(b actionBudget, p pin, conn *cdpConn) Cob
 // fillOne fills one field on the batch's connection. It returns the matched
 // tag, before any reduction to the safe set.
 func (r *actionRun) fillOne(f FillField, loader string) (string, error) {
+	if err := r.s.effectGapRefusal(); err != nil {
+		return "", err
+	}
 	// Every field must act on the document the batch began on.
 	cur, err := r.loaderID()
 	if err != nil {
@@ -435,6 +453,9 @@ func (r *actionRun) fillOne(f FillField, loader string) (string, error) {
 		expr = fillCheckboxScript(f.Selector, f.Checked)
 	}
 	if err := r.fence(); err != nil {
+		return "", err
+	}
+	if err := r.s.effectGapRefusal(); err != nil {
 		return "", err
 	}
 	r.s.noteEffectDispatch()
