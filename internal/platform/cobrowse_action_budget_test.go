@@ -496,6 +496,72 @@ func TestAttachedViewerKeepsNativeDialogDecision(t *testing.T) {
 	}
 }
 
+func TestExplicitHandoffKeepsNativeDialogDecisionWithoutViewer(t *testing.T) {
+	f := startLatencyCDP(t, func(f *latencyCDP) {
+		f.dialogOn = "Input.insertText"
+		f.dialogViewerDecision = true
+		f.focus = "textarea"
+	})
+	m, id := newBudgetSession(t, f)
+	f.mu.Lock()
+	f.onCall = func(method string, _ map[string]any) {
+		if method == "Input.insertText" {
+			forceHandoff(m, id)
+		}
+	}
+	f.mu.Unlock()
+	_, err := m.Type(id, "sample")
+	if !errors.Is(err, errNativeDialog) && !errors.Is(err, errReadBackNoDriver) {
+		t.Fatalf("want interrupted action after handoff, got %v", err)
+	}
+	if n := f.count("Page.handleJavaScriptDialog"); n != 0 {
+		t.Fatalf("agent sent %d dialog dismissals after explicit handoff without an attached viewer", n)
+	}
+}
+
+func TestNavigateHandoffAfterDialogSubscriptionRefusesDispatch(t *testing.T) {
+	f := startLatencyCDP(t, nil)
+	m, id := newBudgetSession(t, f)
+	f.mu.Lock()
+	f.onCall = func(method string, _ map[string]any) {
+		if method == "Page.enable" {
+			forceHandoff(m, id)
+		}
+	}
+	f.mu.Unlock()
+	_, err := m.Navigate(id, "http://example.test/next")
+	if !errors.Is(err, ErrHandedOff) {
+		t.Fatalf("navigate after handoff = %v, want ErrHandedOff", err)
+	}
+	if n := f.count("Page.navigate"); n != 0 {
+		t.Fatalf("navigation dispatched %d times after handoff", n)
+	}
+}
+
+func TestNavigateHandoffAfterDispatchSkipsFrameRead(t *testing.T) {
+	f := startLatencyCDP(t, nil)
+	m, id := newBudgetSession(t, f)
+	before := f.count("Page.getFrameTree")
+	f.mu.Lock()
+	f.onCall = func(method string, _ map[string]any) {
+		if method == "Page.navigate" {
+			forceHandoff(m, id)
+		}
+	}
+	f.mu.Unlock()
+	st, err := m.Navigate(id, "http://example.test/next")
+	ae, ok := AsActionIncomplete(err)
+	if !ok || errors.Is(err, ErrHandedOff) || !errors.Is(err, errNavigationOutcomeUnknown) || !ae.Effects.Dispatched || !ae.Effects.Unknown {
+		t.Fatalf("navigate after dispatch = %v, want incomplete effect", err)
+	}
+	if st.Done == nil || *st.Done || f.count("Page.navigate") != 1 {
+		t.Fatalf("navigate status=%+v, calls=%d", st, f.count("Page.navigate"))
+	}
+	if n := f.count("Page.getFrameTree"); n != before {
+		t.Fatalf("read frame tree %d times after handoff", n-before)
+	}
+}
+
 func TestDialogDuringPreActionProbeDoesNotDispatchInput(t *testing.T) {
 	f := startLatencyCDP(t, nil)
 	m, id := newBudgetSession(t, f)

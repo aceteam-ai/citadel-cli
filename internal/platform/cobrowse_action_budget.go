@@ -529,7 +529,7 @@ func (s *cobrowseSession) driverFence(p pin) error {
 func (s *cobrowseSession) viewerAttached() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state == SessionAttached
+	return s.state == SessionAttached || s.humanDrivingLocked()
 }
 
 func (r *actionRun) fence() error { return r.s.fence(r.ctx, r.p) }
