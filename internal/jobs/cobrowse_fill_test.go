@@ -92,6 +92,18 @@ func TestFillBudgetFollowsTimeoutMS(t *testing.T) {
 	if got := fillBudget(JobContext{}, map[string]string{"timeout_ms": "500"}); got <= 0 || got > time.Millisecond {
 		t.Fatalf("tiny timeout_ms: %v", got)
 	}
+	// fmt.Sprint renders a large JSON number in exponent form.
+	if got := fillBudget(JobContext{}, map[string]string{"timeout_ms": "1e+06"}); got != platform.MaxCobrowseFillBudget-time.Second {
+		t.Fatalf("exponent timeout_ms: %v", got)
+	}
+	if got := fillBudget(JobContext{}, map[string]string{"timeout_ms": "45000.5"}); got < 44*time.Second || got > 45*time.Second {
+		t.Fatalf("fractional timeout_ms: %v", got)
+	}
+	for _, bad := range []string{"-5", "0", "NaN", "+Inf"} {
+		if got := fillBudget(JobContext{}, map[string]string{"timeout_ms": bad}); got != 0 {
+			t.Fatalf("timeout_ms %q: %v", bad, got)
+		}
+	}
 }
 
 func TestCapabilitiesAdvertiseBatchFillNotIdempotency(t *testing.T) {

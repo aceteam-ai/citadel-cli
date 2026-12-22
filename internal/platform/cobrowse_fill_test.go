@@ -166,7 +166,12 @@ func TestFillNothingFilledIsFailed(t *testing.T) {
 
 func TestFillValidationRefusalSendsNothing(t *testing.T) {
 	ff, m, id := newFillFake(t)
-	before := len(ff.methods)
+	calls := func() int {
+		ff.latencyCDP.mu.Lock()
+		defer ff.latencyCDP.mu.Unlock()
+		return len(ff.latencyCDP.methods)
+	}
+	before := calls()
 	cases := [][]FillField{
 		nil,
 		make([]FillField, MaxCobrowseFillFields+1),
@@ -185,11 +190,23 @@ func TestFillValidationRefusalSendsNothing(t *testing.T) {
 			t.Fatalf("case %d: err = %v", i, err)
 		}
 	}
-	ff.mu.Lock()
-	after := len(ff.methods)
-	ff.mu.Unlock()
-	if after != before {
+	if after := calls(); after != before {
 		t.Fatalf("a refused batch sent %d CDP calls", after-before)
+	}
+}
+
+// A browser sign-in page reached during the batch reports no title.
+func TestFillReadBackBlanksAnInterstitialTitle(t *testing.T) {
+	ff, m, id := newFillFake(t)
+	ff.latencyCDP.mu.Lock()
+	ff.latencyCDP.url = "chrome://signin-email-confirmation/"
+	ff.latencyCDP.mu.Unlock()
+	res, err := m.Fill(id, []FillField{{Kind: FillCheckbox, Selector: "#a", Checked: true}}, FillOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status.Interstitial == "" || res.Status.Title != "" {
+		t.Fatalf("status = %+v", res.Status)
 	}
 }
 

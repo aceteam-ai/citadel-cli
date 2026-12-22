@@ -409,7 +409,8 @@ func (s *cobrowseSession) fillReadBack(b actionBudget, p pin, conn *cdpConn) Cob
 	}
 	st := s.statusWithURL(b.op, ps.URL)
 	st.Title = ps.Title
-	return st
+	// Last, so a browser sign-in page's title is blanked as for navigate.
+	return withBrowserInterstitial(st)
 }
 
 // fillOne fills one field on the batch's connection. It returns the matched

@@ -5,6 +5,7 @@ package jobs
 
 import (
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -151,9 +152,14 @@ func parseFillAction(payload map[string]string) (string, []platform.FillField, p
 // the job's own deadline and less fillReportMargin. Without timeout_ms it is
 // zero, which keeps the single-action budget a caller without one expects.
 func fillBudget(ctx JobContext, payload map[string]string) time.Duration {
-	ms, err := strconv.ParseInt(strings.TrimSpace(payload["timeout_ms"]), 10, 64)
-	if err != nil || ms <= 0 {
+	// A JSON number reaches a legacy handler through fmt.Sprint, so a large
+	// value can arrive as "1e+06"; the worker's own watchdog reads it as a number.
+	ms, err := strconv.ParseFloat(strings.TrimSpace(payload["timeout_ms"]), 64)
+	if err != nil || !(ms >= 1) || math.IsInf(ms, 0) {
 		return 0
+	}
+	if limit := float64(platform.MaxCobrowseFillBudget / time.Millisecond); ms > limit {
+		ms = limit
 	}
 	d := time.Duration(ms) * time.Millisecond
 	if deadline, ok := ctx.Context().Deadline(); ok {
