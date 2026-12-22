@@ -13,7 +13,7 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 	if kind == JobTypeCobrowseTask {
 		return s.client.AckFileFetchJob(ctx, queue, messageID)
 	}
-	if kind == JobTypeFileFetch || kind == JobTypeObjectPull || jobprivacy.VNCInputField(kind) != "" {
+	if jobprivacy.IsPrivatePayload(kind) || jobprivacy.VNCInputField(kind) != "" {
 		return s.client.AckFileFetchJob(ctx, queue, messageID)
 	}
 	if kind == JobTypeLaneOperation {
