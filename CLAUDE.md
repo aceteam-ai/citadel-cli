@@ -809,6 +809,18 @@ and `acp.support: yes` must agree. `TestRegistry*` in `seat_acp_test.go` and
 `TestLaneSeat*` in `internal/lanerun/seat_test.go` pin it; `docs/lane-run.md`
 records what was observed of the real CLI.
 
+`computeruse.ModelFace` (`internal/computeruse`, citadel-cli#2585, S7.4 of #1214) is the model side of the
+computer-use broker: a per-run `http.Handler` with no listener of its own. `NewModelFace` decides what a run may
+reach (an `http` loopback IP-literal gateway origin only, and a non-empty allowed model set), and `ServeHTTP` decides
+each request in a fixed order: the per-run stand-in credential (constant time, `Authorization` only), the one chat
+route, then `modelpin.Requested` against the allowed set. The upstream request is built fresh with no caller
+header and no credential (loopback is admitted by the gateway), redirects are never followed, and replies are
+flushed through. `forward` absorbs a `model_warming` 503 up to `WarmingRetries` and then hands the 503 to the
+caller unchanged; `usageTap` reads the engine's own usage block for the per-call `ModelReceipt`, and a missing
+block is `UsageKnown=false`, never zero. It reuses `modelpin` and copies the shape of `lanegateway.Forwarder`
+rather than importing it (that type owns a real key and one pinned model). Binding it to the per-run bridge
+address is S7.5's job. Tests: `internal/computeruse/modelface_test.go` with a fake gateway.
+
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
 **Key Components:**
