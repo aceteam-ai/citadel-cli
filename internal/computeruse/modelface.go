@@ -79,7 +79,7 @@ type ModelFaceConfig struct {
 }
 
 // ModelFace is the per-run model handler. It owns no listener; the run spec
-// binds it to the per-run bridge address.
+// (ListenBridge) binds it to the per-run bridge address.
 type ModelFace struct {
 	runID    string
 	models   map[string]bool
