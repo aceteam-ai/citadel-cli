@@ -76,6 +76,17 @@ cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit handle-free settlement may clear a pending run. No caller or
 timer currently invokes it, and no cache/worktree deletion is enabled.
 
+`computeruse.Allowed` owns the local `computer_use` gate for `citadel computer-use target add|check`
+(citadel-cli#2582, S7.1): a strict permissions load, so an unreadable file or a setup-posture PC reads as off,
+and `citadel permission computer-use` is the only writer (`savePermissionsChecked` and `writeSetupPosture`
+keep or clear it). `computeruse.Registry` owns the owner-only target records, `Target.Validate` what a target
+may name, and `computeruse.ReadToken` which token file may be read (no symlink, owner-only, checked on the
+descriptor, re-checked at every `check`). `computeruse.pinnedClient` decides trust: the leaf key pin is
+verified in the handshake, so no request or token reaches a guest that fails it. `Check` owns the per-service
+readiness route choice and `guest.screenshot` the saved image rules; the package never resolves the node
+config dir, cmd injects it. It runs no model and no container, and does not dial-filter own or
+hypervisor addresses yet (S7.3). Tests: `internal/computeruse/target_test.go`, `cmd/computer_use_test.go`.
+
 `streamserve.Run` (`internal/stream/serve`) owns the stream host behind `citadel stream serve`
 (#1353): `LoadDefinitions` decides which local definitions load (digest, this node's own org and
 fabric node id, the `stream.yaml` allowlist via `config.LoadStreamSettingsStrict`, a pinned local
