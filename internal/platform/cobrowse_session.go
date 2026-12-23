@@ -27,6 +27,15 @@
 // while only ciphertext lives at rest. The plaintext working copy is still just a
 // temp dir, so the existing crash-sweep and teardown removal keep the guarantee
 // that no plaintext profile is left behind.
+//
+// LockProfiles (cobrowse_lock_profiles.go, citadel-cli#2596) seals and stops
+// every running persistent-profile session at once. Two rules bind any later
+// suspend, resume or idle re-lock of a persistent profile (#1821, #1822):
+//   - Reopening a suspended persistent-profile session needs a fresh human
+//     unlock through the sealed unlock channel. It never uses a stored secret,
+//     and never a plain payload pin once the platform stops sending one.
+//   - The idle clock does not run while an unlock, grant or commit approval is
+//     pending, so a human is never cut off in the middle of an unlock.
 package platform
 
 import (
