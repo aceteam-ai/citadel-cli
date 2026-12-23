@@ -38,7 +38,8 @@ func (s *holderServers) accept() {
 			}
 			return
 		}
-		if _, err := sameUIDPeer(conn); err != nil {
+		peerPID, err := sameUIDPeer(conn)
+		if err != nil {
 			_ = conn.Close()
 			continue
 		}
@@ -61,7 +62,7 @@ func (s *holderServers) accept() {
 				delete(s.conns, conn)
 				s.mu.Unlock()
 			}()
-			s.serve(conn)
+			s.serve(conn, peerPID)
 		}()
 	}
 }
@@ -92,7 +93,7 @@ func (s *holderServers) ask(ctx context.Context, request holderRequest) (holderR
 	}
 }
 
-func (s *holderServers) serve(conn net.Conn) {
+func (s *holderServers) serve(conn net.Conn, peerPID int) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	f := &framedConn{conn: conn}
@@ -106,7 +107,7 @@ func (s *holderServers) serve(conn net.Conn) {
 			return
 		}
 		if request.Op == "attach" {
-			s.serveAttachment(ctx, cancel, f, request)
+			s.serveAttachment(ctx, cancel, f, request, peerPID)
 			return
 		}
 		sent := make(chan struct{})
@@ -123,13 +124,13 @@ func (s *holderServers) serve(conn net.Conn) {
 	}
 }
 
-func (s *holderServers) serveAttachment(ctx context.Context, cancel context.CancelFunc, f *framedConn, attach wireFrame) {
+func (s *holderServers) serveAttachment(ctx context.Context, cancel context.CancelFunc, f *framedConn, attach wireFrame, peerPID int) {
 	id, err := randomIdentity()
 	if err != nil {
 		return
 	}
 	disconnected := make(chan string, 1)
-	viewer := &holderViewer{id: id, queue: make(chan wireFrame, viewerQueueSize), cancel: cancel}
+	viewer := &holderViewer{id: id, peerPID: peerPID, queue: make(chan wireFrame, viewerQueueSize), cancel: cancel}
 	viewer.disconnect = func(reason string) {
 		if reason != "viewer_detached" {
 			select {

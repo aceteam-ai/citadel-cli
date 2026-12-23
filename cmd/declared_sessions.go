@@ -74,7 +74,10 @@ func nativeDeclaredManager(nodeDir string) (declaredLifecycle, func() error, err
 	if err != nil {
 		return nil, nil, err
 	}
-	return manager, store.Close, nil
+	return &declaredReadManager{declaredLifecycle: manager, config: store.LoadConfig,
+		container: func(ctx context.Context, declaration declaredsession.Declaration, screen bool) (declaredsession.ManagedStatus, declaredsession.ScreenSnapshot, error) {
+			return nativeContainerSessionRead(ctx, nodeDir, declaration, screen)
+		}}, store.Close, nil
 }
 
 func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
@@ -90,6 +93,7 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 	parent.AddCommand(newLaneInventoryCommand(&nodeDir, collectNativeLaneInventory))
 	parent.AddCommand(newSessionFindCommand(&nodeDir, sessionsearch.Native, collectNativeSessionPlacement))
 	parent.AddCommand(newSessionShowCommand(&nodeDir, openNativeTranscript, collectNativeSessionPlacement))
+	parent.AddCommand(newDeclaredScreenCommand(&nodeDir, open))
 	parent.AddCommand(newContainerSessionCommands(&nodeDir)...)
 	parent.AddCommand(newDeclaredToolchainCommand(&nodeDir))
 	for _, action := range []string{"list", "status", "start", "stop", "restart"} {
@@ -179,6 +183,42 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 	logs.Flags().IntVar(&maxBytes, "bytes", 64<<10, "Maximum bytes from the current log (1..4194304)")
 	parent.AddCommand(logs)
 	return parent
+}
+
+func newDeclaredScreenCommand(nodeDir *string, open declaredManagerFactory) *cobra.Command {
+	return &cobra.Command{
+		Use:          "screen <name>",
+		Short:        "Read one bounded local screen snapshot; output may contain sensitive text",
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, names []string) error {
+			if declaredsession.ValidateName(names[0]) != nil {
+				return declaredsession.ErrConfig
+			}
+			selected, err := selectedDeclaredNodeDir(cmd, *nodeDir)
+			if err != nil {
+				return err
+			}
+			manager, closeStore, err := open(selected)
+			if err != nil {
+				return err
+			}
+			reader, ok := manager.(interface {
+				Screen(context.Context, string) (declaredsession.ScreenSnapshot, error)
+			})
+			if !ok {
+				return errors.Join(declaredsession.ErrUnavailable, closeStore())
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Second)
+			defer cancel()
+			snapshot, err := reader.Screen(ctx, names[0])
+			if err != nil {
+				return errors.Join(err, closeStore()) // Never emit partial/stale text on refusal.
+			}
+			writeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(snapshot)
+			return errors.Join(writeErr, closeStore())
+		},
+	}
 }
 
 // runContainerHolderFn is the in-container holder entry; a seam for tests.
