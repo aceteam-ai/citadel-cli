@@ -56,6 +56,11 @@ type Permissions struct {
 	// config path sets it. File sources also need StreamSettings.AllowedPaths.
 	Streams bool `yaml:"streams,omitempty" json:"streams,omitempty"`
 
+	// ComputerUse lets this node register computer-use targets and probe
+	// them (citadel-cli#2582). Default off and local only: no remote config
+	// path sets it, and `citadel permission computer-use` is its only writer.
+	ComputerUse bool `yaml:"computer_use,omitempty" json:"computer_use,omitempty"`
+
 	// CobrowsePublicOnly runs every remote (node-wide) co-browse session behind
 	// an egress guard that refuses loopback, private, link-local and mesh
 	// addresses, so a remote agent cannot reach this machine's home network
