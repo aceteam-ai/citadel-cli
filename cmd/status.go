@@ -1231,6 +1231,9 @@ func printNetworkInfo(w *tabwriter.Writer, manifest *CitadelManifest) {
 		if org := statusOrganizationDisplay(manifest); org != "" {
 			fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Organization"), org)
 		}
+		if fp := browserUnlockKeyStatusLine(network.GetNodeConfigDir()); fp != "" {
+			fmt.Fprintf(w, "  %s:\t%s\n", labelColor.Sprint("Browser unlock key"), fp)
+		}
 		// Display node tags from manifest
 		if manifest != nil && len(manifest.Node.Tags) > 0 {
 			tagsStr := strings.Join(manifest.Node.Tags, ", ")
