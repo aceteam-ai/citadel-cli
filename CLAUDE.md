@@ -744,6 +744,19 @@ record and stops the ledger (`ErrLedgerFailed`). `Head` is what the task receipt
 off the end verifies, so only a held head hash catches it. Nothing calls it yet. Tests:
 `internal/computeruse/ledger_test.go`.
 
+`computeruse.ControllerFace` (`internal/computeruse/controllerface.go`, #2584, S7.3) is the guest side of the
+computer-use broker: a per-run `http.Handler` with no listener of its own. `ServeHTTP` decides each request in a
+fixed order: the per-run stand-in credential (constant time, `Authorization` only), the route (`ClassifyRoute`
+over `controllerRoutes`, an exact allowlist taken from the upstream controller routers; an unlisted route is
+refused, never guessed, and decides observe or act), `permit` (the approval mode and window), the real token
+through `ReadToken` on every call, and then `Ledger.Append`, which runs BEFORE the forward; an append error is a
+refusal and nothing is sent. The guest request is built fresh (no caller header survives) and goes through
+`pinnedClient` with `ControllerFace.dial`, the only dial: it refuses any host or port but the registered target's,
+and any resolved answer that `OwnAddr` (cmd passes `platformLocalAddress`) or `HypervisorAddrs` names. In `ask`
+mode an act-class call needs a window opened by `OpenApprovalWindow` (the hook the later job and CLI call after a
+human approves); `auto` is set per run by a human caller and cannot be reached from a request. `Close` ends the
+run. Nothing wires it yet. Tests: `internal/computeruse/controllerface_test.go` with fake guests.
+
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
 nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
