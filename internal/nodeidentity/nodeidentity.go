@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -503,6 +504,31 @@ func (s *Store) Sign(payload []byte) ([]byte, error) {
 		return nil, fmt.Errorf("sign payload: %w", err)
 	}
 	return sig, nil
+}
+
+// SignWithContext signs payload bound to a fixed context string: the signed
+// message is ContextMessage(context, payload), so a signature made for one
+// purpose cannot be presented as one for another. Like Sign, it creates the
+// key on first use.
+func (s *Store) SignWithContext(context string, payload []byte) ([]byte, error) {
+	msg, err := ContextMessage(context, payload)
+	if err != nil {
+		return nil, err
+	}
+	return s.Sign(msg)
+}
+
+// ContextMessage is the byte string SignWithContext signs: context, one zero
+// byte, then payload. A verifier rebuilds it and checks the ECDSA signature
+// over its SHA-256 digest. context must be non-empty and free of zero bytes.
+func ContextMessage(context string, payload []byte) ([]byte, error) {
+	if context == "" || strings.IndexByte(context, 0) >= 0 {
+		return nil, fmt.Errorf("invalid signing context")
+	}
+	msg := make([]byte, 0, len(context)+1+len(payload))
+	msg = append(msg, context...)
+	msg = append(msg, 0)
+	return append(msg, payload...), nil
 }
 
 // PublicKeyFingerprint returns a stable identifier for the node's public key
