@@ -757,6 +757,19 @@ mode an act-class call needs a window opened by `OpenApprovalWindow` (the hook t
 human approves); `auto` is set per run by a human caller and cannot be reached from a request. `Close` ends the
 run. Nothing wires it yet. Tests: `internal/computeruse/controllerface_test.go` with fake guests.
 
+`cmd.runComputerUseTask` (`cmd/computer_use_run.go`, citadel-cli#2587, S7.6 of #1214) owns the order of one
+`citadel computer-use run`: refusals first (permission via `computeruse.Allowed`, target, image pin through
+`RunSpec.Validate`, a terminal for ask mode, `cmd.cuGatewayOrigin`, the S7.1 readiness check), and only then
+the ledger, the two faces, `Engine.Prepare` and the container; it returns an exit code and never exits, so
+every deferred teardown (faces, listener, `Engine.Teardown` on a fresh context, the scratch dir holding the
+rendered stand-in credentials) has run when `RunE` calls `exit`. `cuGatewayOrigin` decides what "gateway
+running" means: the facts file the running gateway wrote, plain http only (the model face refuses https),
+and something answering on loopback. `cuApprover` is the pause the controller face does not have: only a
+request carrying the run's stand-in credential and classified act by `ClassifyRoute` can prompt, the prompt
+names service, method and path only, and a no (or end of input, a timeout, a cancel) leaves no window open so
+the face records the refusal. `--auto` and `--agent-image` are plain flags, never read from config or
+environment; `computeruse.PinnedAgentImage` stays empty. Tests: `cmd/computer_use_run_test.go`.
+
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
 nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
