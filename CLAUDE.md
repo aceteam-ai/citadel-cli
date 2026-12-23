@@ -735,6 +735,15 @@ only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
 the observed final URL is consumed for classification and dropped, and the
 navigation error text names no URL.
 
+`computeruse.Ledger` (`internal/computeruse/ledger.go`, #2583, S7.2) owns the per-task controller action
+ledger: `Open` resumes only a file that `Verify` accepts (a torn final line, edited record or broken link
+refuses), `Append` decides what may be recorded (closed token fields, a path with its query reduced to a hash,
+a body hash and length, never a body or typed text) and chains it with `aep.CanonicalizeJCS`. Any error from
+`Open` or `Append` is a refusal the caller must not forward past, and a failed write truncates the partial
+record and stops the ledger (`ErrLedgerFailed`). `Head` is what the task receipt binds; trimming whole records
+off the end verifies, so only a held head hash catches it. Nothing calls it yet. Tests:
+`internal/computeruse/ledger_test.go`.
+
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
 nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
