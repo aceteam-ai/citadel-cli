@@ -767,7 +767,9 @@ running" means: the facts file the running gateway wrote, plain http only (the m
 and something answering on loopback. `cuApprover` is the pause the controller face does not have: only a
 request carrying the run's stand-in credential and classified act by `ClassifyRoute` can prompt, the prompt
 names service, method and path only, and a no (or end of input, a timeout, a cancel) leaves no window open so
-the face records the refusal. `--auto` and `--agent-image` are plain flags, never read from config or
+the face records the refusal. `cuAnswer` owns what counts as success: only the agent's own `succeeded` task status, never just exit 0 or `ok`.
+`cuPrompter` discards a line typed before its question was shown, and `cuHypervisorAddrs` hands the saved Proxmox
+host to the controller face. `--auto` and `--agent-image` are plain flags, never read from config or
 environment; `computeruse.PinnedAgentImage` stays empty. Tests: `cmd/computer_use_run_test.go`.
 
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane

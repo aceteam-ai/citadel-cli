@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/computeruse"
+	"github.com/aceteam-ai/citadel-cli/internal/proxmox"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -43,8 +45,14 @@ const (
 	cuExitStopped = 3
 )
 
+// cuPromptTimeout stays under the agent's own 60 s request timeout (upstream
+// Settings.limits.request_timeout_seconds): a paused call that outlives it fails on
+// the agent side as an uncertain timeout while the operator is still reading.
+// A var so tests need not wait.
+var cuPromptTimeout = 45 * time.Second
+
 const (
-	cuPromptTimeout   = 2 * time.Minute
+	cuLogTimeout      = 30 * time.Second
 	cuTeardownTimeout = 60 * time.Second
 	cuAnswerCap       = 8000
 	cuLogCap          = 1 << 20
@@ -223,8 +231,12 @@ func runComputerUseTask(ctx context.Context, d cuRunDeps, o cuRunOpts) (code int
 		seq, head := led.Head()
 		say("Ledger: %s\nLedger head: seq %d hash %s", led.Path(), seq, head)
 	}()
+	hyper, err := cuHypervisorAddrs(ctx, d.configDir())
+	if err != nil {
+		return refuse(err)
+	}
 	ctrl, err := computeruse.NewControllerFace(computeruse.ControllerFaceConfig{
-		RunID: runID, Target: tg, Ledger: led, Mode: mode, OwnAddr: d.ownAddr, Now: d.now})
+		RunID: runID, Target: tg, Ledger: led, Mode: mode, OwnAddr: d.ownAddr, HypervisorAddrs: hyper, Now: d.now})
 	if err != nil {
 		return refuse(err)
 	}
@@ -270,7 +282,7 @@ func runComputerUseTask(ctx context.Context, d cuRunDeps, o cuRunOpts) (code int
 	if spec.ConfigDir, err = computeruse.WriteAgentConfig(scratch, cfg); err != nil {
 		return refuse(err)
 	}
-	spec.Command = []string{"run", "--task-id", runID, "--query", o.Task, "--mode", "sequential", "--approve-tools"}
+	spec.Command = []string{"run", "--task-id", runID, "--query=" + o.Task, "--mode", "sequential", "--approve-tools"}
 	say("Starting the agent (mode %s, run %s)...", mode, runID)
 	if _, err := eng.Start(ctx, spec); err != nil {
 		if ctx.Err() != nil {
@@ -284,20 +296,22 @@ func runComputerUseTask(ctx context.Context, d cuRunDeps, o cuRunOpts) (code int
 		seq, _ := led.Head()
 		say("  progress: %d ledger records, %d model requests", seq, len(model.Receipts()))
 	})
-	logs, _ := cuEngine(d, eng, context.Background(), "logs", "--tail", "50", spec.ContainerName())
-	answer, ok := cuAnswer(logs, model.Credential(), ctrl.Credential(), token)
+	lctx, lcancel := context.WithTimeout(context.Background(), cuLogTimeout)
+	logs, _ := cuEngine(d, eng, lctx, "logs", "--tail", "50", spec.ContainerName())
+	lcancel()
+	res := cuAnswer(logs, model.Credential(), ctrl.Credential(), token)
 	switch {
 	case ctx.Err() != nil:
 		say("Stopped by the operator.")
 		return cuExitStopped
-	case waitErr != nil || exitCode != 0 || !ok:
-		fmt.Fprintf(d.err, "Failed: the agent did not complete the task (exit %d).\n", exitCode)
-		if answer != "" {
-			say("%s", answer)
+	case waitErr != nil || exitCode != 0 || !res.Succeeded:
+		fmt.Fprintf(d.err, "Failed: the agent did not complete the task (exit %d, task status %q).\n", exitCode, res.Status)
+		if res.Text != "" {
+			say("%s", res.Text)
 		}
 		return cuExitFailed
 	}
-	say("Answer: %s", answer)
+	say("Task status: %s\nAnswer: %s", res.Status, res.Text)
 	say("Task state volume kept: %s", spec.VolumeName())
 	return cuExitOK
 }
@@ -355,68 +369,93 @@ func cuWait(ctx context.Context, d cuRunDeps, e computeruse.Engine, s computerus
 	}
 }
 
-// cuAnswer reads the agent's last JSON line ({"ok":..., "data"|"error":...})
-// out of its logs. The text is scrubbed of the run's credentials, stripped of
-// control characters and capped before it is shown. ok is false for an error
-// result; text that is not JSON is shown as is and counts as ok (the exit code decides).
-func cuAnswer(logs string, secrets ...string) (string, bool) {
+// cuResult is what the agent's last JSON line says about the task.
+type cuResult struct {
+	Status    string // the task status the agent reported, "" when none
+	Text      string // the final answer or error message, scrubbed and capped
+	Succeeded bool   // only the agent's own "succeeded" status counts
+}
+
+// cuAnswer reads the agent's last JSON line ({"ok":..., "data":{"status","final",...}}
+// or {"ok":false,"error":{...}}, NVIDIA/NOCA agent/src/noca_agent/cli.py and
+// store.read_task) out of its logs. Only status "succeeded" is success: a run can
+// return ok with waiting_approval, paused or another state. Output that is not
+// that shape is shown but never counts. The text is scrubbed of the run's
+// credentials, stripped of control characters and capped before it is shown.
+func cuAnswer(logs string, secrets ...string) cuResult {
 	line := ""
 	for _, l := range strings.Split(logs, "\n") {
 		if l = strings.TrimSpace(l); strings.HasPrefix(l, "{") {
 			line = l
 		}
 	}
-	if line == "" {
-		line = logs
-	}
-	ok := true
-	var res struct {
-		OK    bool            `json:"ok"`
-		Data  json.RawMessage `json:"data"`
+	var out cuResult
+	var env struct {
+		OK   bool `json:"ok"`
+		Data *struct {
+			Status string          `json:"status"`
+			Final  json.RawMessage `json:"final"`
+		} `json:"data"`
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if json.Unmarshal([]byte(line), &res) == nil && (res.Data != nil || res.Error != nil) {
-		ok = res.OK
-		if res.Error != nil {
-			line = res.Error.Message
-		} else {
-			line = string(res.Data)
+	text := line
+	if line != "" && json.Unmarshal([]byte(line), &env) == nil {
+		switch {
+		case env.Error != nil:
+			text = env.Error.Message
+		case env.Data != nil:
+			out.Status = env.Data.Status
+			text = string(env.Data.Final)
+			if text == "null" {
+				text = ""
+			}
+			out.Succeeded = env.OK && out.Status == "succeeded"
 		}
 	}
 	for _, s := range secrets {
 		if s != "" {
-			line = strings.ReplaceAll(line, s, "[redacted]")
+			text = strings.ReplaceAll(text, s, "[redacted]")
+			out.Status = strings.ReplaceAll(out.Status, s, "[redacted]")
 		}
 	}
-	line = strings.Map(func(r rune) rune {
+	text = strings.Map(func(r rune) rune {
 		if r < 0x20 && r != '\n' && r != '\t' || r == 0x7f {
 			return -1
 		}
 		return r
-	}, line)
-	if r := []rune(line); len(r) > cuAnswerCap {
-		line = string(r[:cuAnswerCap]) + "..."
+	}, text)
+	if r := []rune(text); len(r) > cuAnswerCap {
+		text = string(r[:cuAnswerCap]) + "..."
 	}
-	return line, ok
+	out.Text = text
+	return out
 }
 
 // cuPrompter reads operator answers from one persistent line reader, so a
-// timed-out prompt never leaves a second reader racing for the next line.
+// timed-out prompt never leaves a second reader racing for the next line. Each
+// line carries the time it was read: one typed before the question was shown
+// (type-ahead, or a late answer to an earlier question) is discarded, never
+// taken as the answer.
 type cuPrompter struct {
 	ctx   context.Context
 	out   io.Writer
-	lines chan string
+	lines chan cuLine
+}
+
+type cuLine struct {
+	text string
+	at   time.Time
 }
 
 func newCUPrompter(ctx context.Context, in io.Reader, out io.Writer) *cuPrompter {
-	p := &cuPrompter{ctx: ctx, out: out, lines: make(chan string)}
+	p := &cuPrompter{ctx: ctx, out: out, lines: make(chan cuLine)}
 	go func() {
 		sc := bufio.NewScanner(in)
 		for sc.Scan() {
 			select {
-			case p.lines <- sc.Text():
+			case p.lines <- cuLine{sc.Text(), time.Now()}:
 			case <-ctx.Done():
 				return
 			}
@@ -426,21 +465,33 @@ func newCUPrompter(ctx context.Context, in io.Reader, out io.Writer) *cuPrompter
 	return p
 }
 
-// ask returns true only for an explicit y or yes. End of input, a timeout or a
-// cancelled run is a no.
+// ask returns true only for an explicit y or yes typed after the question was
+// shown. End of input, a timeout or a cancelled run is a no.
 func (p *cuPrompter) ask(question string) bool {
 	fmt.Fprintf(p.out, "\n%s [y/N] ", question)
+	asked := time.Now()
 	t := time.NewTimer(cuPromptTimeout)
 	defer t.Stop()
-	select {
-	case l, ok := <-p.lines:
-		a := strings.ToLower(strings.TrimSpace(l))
-		return ok && (a == "y" || a == "yes")
-	case <-t.C:
-	case <-p.ctx.Done():
+	for {
+		select {
+		case l, ok := <-p.lines:
+			if !ok {
+				fmt.Fprintln(p.out)
+				return false
+			}
+			if l.at.Before(asked) {
+				continue
+			}
+			a := strings.ToLower(strings.TrimSpace(l.text))
+			return a == "y" || a == "yes"
+		case <-t.C:
+			fmt.Fprintln(p.out)
+			return false
+		case <-p.ctx.Done():
+			fmt.Fprintln(p.out)
+			return false
+		}
 	}
-	fmt.Fprintln(p.out)
-	return false
 }
 
 // cuApprover is the pause the controller face lacks: it answers the face's
@@ -489,4 +540,35 @@ func (a *cuApprover) decide(service, method, path string) {
 	}
 	a.until = time.Time{}
 	a.face.CloseApprovalWindow()
+}
+
+// cuHypervisorAddrs returns the addresses of the saved Proxmox API host, which
+// the controller face must never dial. No saved config means none. A host that
+// is configured but cannot be resolved refuses the run: the face would
+// otherwise be unable to refuse it.
+func cuHypervisorAddrs(ctx context.Context, configDir string) ([]netip.Addr, error) {
+	cfg, err := proxmox.LoadConfig(configDir)
+	if err != nil {
+		return nil, errors.New("the saved Proxmox settings are unreadable, so the hypervisor address cannot be excluded")
+	}
+	if cfg == nil || cfg.BaseURL == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(cfg.BaseURL)
+	if err != nil || u.Hostname() == "" {
+		return nil, errors.New("the saved Proxmox address is not a valid URL, so the hypervisor address cannot be excluded")
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(rctx, "ip", u.Hostname())
+	if err != nil || len(ips) == 0 {
+		return nil, errors.New("the saved Proxmox host does not resolve, so the hypervisor address cannot be excluded")
+	}
+	for i := range ips {
+		ips[i] = ips[i].Unmap()
+	}
+	return ips, nil
 }

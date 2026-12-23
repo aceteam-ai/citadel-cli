@@ -52,6 +52,20 @@ type cuHarness struct {
 	logs    string
 	runErr  error
 	scratch []string
+	stdin   *io.PipeWriter
+}
+
+// answerPrompts types each answer only once the matching question is on screen,
+// as a person would; a line typed earlier is type-ahead and must not count.
+func (h *cuHarness) answerPrompts(answers ...string) {
+	go func() {
+		for i, a := range answers {
+			for strings.Count(h.out.String(), "[y/N]") <= i {
+				time.Sleep(2 * time.Millisecond)
+			}
+			_, _ = h.stdin.Write([]byte(a + "\n"))
+		}
+	}()
 }
 
 func (h *cuHarness) called(prefix ...string) bool {
@@ -65,7 +79,7 @@ func (h *cuHarness) called(prefix ...string) bool {
 	return false
 }
 
-func newCUHarness(t *testing.T, stdin string) *cuHarness {
+func newCUHarness(t *testing.T) *cuHarness {
 	t.Helper()
 	dir := t.TempDir()
 	tokDir := t.TempDir()
@@ -84,8 +98,10 @@ func newCUHarness(t *testing.T, stdin string) *cuHarness {
 		ComputerPort: 1, BrowserPort: 2, TerminalPort: 3, LeafSPKISHA256: strings.Repeat("ab", 32), TokenFile: tok}); err != nil {
 		t.Fatal(err)
 	}
-	h := &cuHarness{t: t, out: &syncBuf{}, errw: &syncBuf{}, cfgDir: dir, started: make(chan struct{}),
-		release: make(chan struct{}), logs: `{"command":"run","ok":true,"data":{"status":"completed","result":"hello saved"}}`}
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { pw.Close() })
+	h := &cuHarness{t: t, stdin: pw, out: &syncBuf{}, errw: &syncBuf{}, cfgDir: dir, started: make(chan struct{}),
+		release: make(chan struct{}), logs: `{"command":"run","ok":true,"data":{"status":"succeeded","final":{"summary":"hello saved"}}}`}
 	h.opts = cuRunOpts{Target: "g1", Model: "m1", Task: "save hello.txt"}
 	h.d = cuRunDeps{
 		configDir: func() string { return dir },
@@ -106,7 +122,7 @@ func newCUHarness(t *testing.T, stdin string) *cuHarness {
 			return p, err
 		},
 		isTTY: func() bool { return true }, exit: func(int) {}, now: time.Now, owner: "citadel-test",
-		image: cuTestImage, tick: time.Hour, in: strings.NewReader(stdin), out: h.out, err: h.errw,
+		image: cuTestImage, tick: time.Hour, in: pr, out: h.out, err: h.errw,
 	}
 	t.Cleanup(func() {
 		for _, p := range h.scratch {
@@ -218,7 +234,7 @@ func TestComputerUseRunRefusalsStartNothing(t *testing.T) {
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
-			h := newCUHarness(t, "")
+			h := newCUHarness(t)
 			setup(h)
 			if code := h.run(context.Background()); code != cuExitRefused {
 				t.Fatalf("exit = %d, want refused; err=%q", code, h.errw.String())
@@ -231,7 +247,8 @@ func TestComputerUseRunRefusalsStartNothing(t *testing.T) {
 }
 
 func TestComputerUseAskModePromptsAndNoRefusesTheCall(t *testing.T) {
-	h := newCUHarness(t, "n\n")
+	h := newCUHarness(t)
+	h.answerPrompts("n")
 	ch := h.runAsync(context.Background())
 	if got := h.brokerCall("GET", "/computer/health/live"); got == http.StatusForbidden {
 		t.Fatalf("an observe call was refused: %d", got)
@@ -264,7 +281,8 @@ func (h *cuHarness) ledgerName() string {
 }
 
 func TestComputerUseAskModeYesOpensTheWindowOnce(t *testing.T) {
-	h := newCUHarness(t, "y\n")
+	h := newCUHarness(t)
+	h.answerPrompts("y")
 	ch := h.runAsync(context.Background())
 	// Past the gate the call is forwarded to the unreachable guest: 502, not 403.
 	for i := 0; i < 2; i++ {
@@ -281,7 +299,7 @@ func TestComputerUseAskModeYesOpensTheWindowOnce(t *testing.T) {
 }
 
 func TestComputerUseAutoNeverPrompts(t *testing.T) {
-	h := newCUHarness(t, "")
+	h := newCUHarness(t)
 	h.opts.Auto, h.d.isTTY = true, func() bool { return false }
 	ch := h.runAsync(context.Background())
 	if got := h.brokerCall("POST", "/computer/mouse/click"); got != http.StatusBadGateway {
@@ -294,7 +312,8 @@ func TestComputerUseAutoNeverPrompts(t *testing.T) {
 }
 
 func TestComputerUseUnauthenticatedCallNeverPrompts(t *testing.T) {
-	h := newCUHarness(t, "y\n")
+	h := newCUHarness(t)
+	h.answerPrompts("y")
 	ch := h.runAsync(context.Background())
 	<-h.started
 	h.mu.Lock()
@@ -314,7 +333,7 @@ func TestComputerUseUnauthenticatedCallNeverPrompts(t *testing.T) {
 }
 
 func TestComputerUseTeardownRunsOnStartFailure(t *testing.T) {
-	h := newCUHarness(t, "")
+	h := newCUHarness(t)
 	h.runErr = errors.New("engine refused")
 	if code := h.run(context.Background()); code != cuExitFailed {
 		t.Fatalf("exit = %d", code)
@@ -325,7 +344,7 @@ func TestComputerUseTeardownRunsOnStartFailure(t *testing.T) {
 }
 
 func TestComputerUseTeardownRunsOnCancel(t *testing.T) {
-	h := newCUHarness(t, "")
+	h := newCUHarness(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := h.runAsync(ctx)
 	<-h.started
@@ -355,7 +374,7 @@ func TestComputerUseTeardownRunsOnCancel(t *testing.T) {
 }
 
 func TestComputerUseNoRealSecretInConfigOrOutput(t *testing.T) {
-	h := newCUHarness(t, "")
+	h := newCUHarness(t)
 	h.opts.Auto = true
 	ch := h.runAsync(context.Background())
 	<-h.started
@@ -374,7 +393,7 @@ func TestComputerUseNoRealSecretInConfigOrOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An agent that echoes its credentials must not get them printed back.
-	h.logs = `{"ok":true,"data":"done ` + parsed.Services.Token + " " + parsed.Models["default"].APIKey + " " + cuTestToken + `"}`
+	h.logs = `{"ok":true,"data":{"status":"succeeded","final":"done ` + parsed.Services.Token + " " + parsed.Models["default"].APIKey + " " + cuTestToken + `"}}`
 	if strings.Contains(cfg, cuTestToken) || parsed.Services.Token == cuTestToken || parsed.Services.Token == "" {
 		t.Fatalf("config holds the real token or no stand-in: %q", cfg)
 	}
@@ -393,7 +412,7 @@ func TestComputerUseNoRealSecretInConfigOrOutput(t *testing.T) {
 }
 
 func TestComputerUseRunFailsOnAgentError(t *testing.T) {
-	h := newCUHarness(t, "")
+	h := newCUHarness(t)
 	h.opts.Auto = true
 	h.logs = `{"command":"run","ok":false,"error":{"code":"model_error","message":"model_error: reply cut"}}`
 	ch := h.runAsync(context.Background())
@@ -403,11 +422,54 @@ func TestComputerUseRunFailsOnAgentError(t *testing.T) {
 }
 
 func TestCuAnswerCleansText(t *testing.T) {
-	got, ok := cuAnswer("noise\n{\"ok\":true,\"data\":\"a\\u001b[31mb SECRET\"}", "SECRET")
-	if !ok || strings.ContainsRune(got, 0x1b) || strings.Contains(got, "SECRET") {
-		t.Fatalf("answer = %q ok=%v", got, ok)
+	got := cuAnswer("noise\n{\"ok\":true,\"data\":{\"status\":\"succeeded\",\"final\":\"a\\u001b[31mb SECRET\"}}", "SECRET")
+	if !got.Succeeded || strings.ContainsRune(got.Text, 0x1b) || strings.Contains(got.Text, "SECRET") {
+		t.Fatalf("answer = %+v", got)
 	}
-	if got, _ := cuAnswer(strings.Repeat("x", 20000)); len([]rune(got)) > cuAnswerCap+3 {
-		t.Fatalf("answer not capped: %d", len(got))
+	if got := cuAnswer(strings.Repeat("x", 20000)); len([]rune(got.Text)) > cuAnswerCap+3 {
+		t.Fatalf("answer not capped: %d", len(got.Text))
 	}
+}
+
+func TestCuAnswerOnlySucceededCounts(t *testing.T) {
+	for _, st := range []string{"waiting_approval", "paused", "failed", "stopped", "interrupted", ""} {
+		if r := cuAnswer(`{"ok":true,"data":{"status":"` + st + `","final":null}}`); r.Succeeded {
+			t.Fatalf("status %q counted as success", st)
+		}
+	}
+	if cuAnswer("not json at all").Succeeded || cuAnswer("").Succeeded {
+		t.Fatal("unparseable output counted as success")
+	}
+}
+
+func TestComputerUseRunWaitingApprovalIsNotSuccess(t *testing.T) {
+	h := newCUHarness(t)
+	h.opts.Auto = true
+	h.logs = `{"command":"run","ok":true,"data":{"status":"waiting_approval","final":null}}`
+	if code := h.finish(h.runAsync(context.Background())); code != cuExitFailed {
+		t.Fatalf("exit = %d, want failed", code)
+	}
+	if !strings.Contains(h.errw.String(), "waiting_approval") {
+		t.Fatalf("status not reported: %q", h.errw.String())
+	}
+}
+
+func TestComputerUseTypeAheadNeverApproves(t *testing.T) {
+	old := cuPromptTimeout
+	cuPromptTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { cuPromptTimeout = old })
+	h := newCUHarness(t)
+	go func() { _, _ = h.stdin.Write([]byte("y\n")) }() // typed before any question exists
+	time.Sleep(50 * time.Millisecond)
+	ch := h.runAsync(context.Background())
+	if got := h.brokerCall("POST", "/computer/mouse/click"); got != http.StatusForbidden {
+		t.Fatalf("act call after only type-ahead = %d, want 403", got)
+	}
+	// A late "y" after the timeout must not carry over to the next question either.
+	go func() { _, _ = h.stdin.Write([]byte("y\n")) }()
+	time.Sleep(50 * time.Millisecond)
+	if got := h.brokerCall("POST", "/computer/mouse/click"); got != http.StatusForbidden {
+		t.Fatalf("act call after a late answer = %d, want 403", got)
+	}
+	h.finish(ch)
 }
