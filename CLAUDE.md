@@ -76,6 +76,17 @@ cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit handle-free settlement may clear a pending run. No caller or
 timer currently invokes it, and no cache/worktree deletion is enabled.
 
+`computeruse.Allowed` owns the local `computer_use` gate for `citadel computer-use target add|check`
+(citadel-cli#2582, S7.1): a strict permissions load, so an unreadable file or a setup-posture PC reads as off,
+and `citadel permission computer-use` is the only writer (`savePermissionsChecked` and `writeSetupPosture`
+keep or clear it). `computeruse.Registry` owns the owner-only target records, `Target.Validate` what a target
+may name, and `computeruse.ReadToken` which token file may be read (no symlink, owner-only, checked on the
+descriptor, re-checked at every `check`). `computeruse.pinnedClient` decides trust: the leaf key pin is
+verified in the handshake, so no request or token reaches a guest that fails it. `Check` owns the per-service
+readiness route choice and `guest.screenshot` the saved image rules; the package never resolves the node
+config dir, cmd injects it. It runs no model and no container, and does not dial-filter own or
+hypervisor addresses yet (S7.3). Tests: `internal/computeruse/target_test.go`, `cmd/computer_use_test.go`.
+
 `streamserve.Run` (`internal/stream/serve`) owns the stream host behind `citadel stream serve`
 (#1353): `LoadDefinitions` decides which local definitions load (digest, this node's own org and
 fabric node id, the `stream.yaml` allowlist via `config.LoadStreamSettingsStrict`, a pinned local
@@ -724,6 +735,28 @@ only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
 the observed final URL is consumed for classification and dropped, and the
 navigation error text names no URL.
 
+`computeruse.Ledger` (`internal/computeruse/ledger.go`, #2583, S7.2) owns the per-task controller action
+ledger: `Open` resumes only a file that `Verify` accepts (a torn final line, edited record or broken link
+refuses), `Append` decides what may be recorded (closed token fields, a path with its query reduced to a hash,
+a body hash and length, never a body or typed text) and chains it with `aep.CanonicalizeJCS`. Any error from
+`Open` or `Append` is a refusal the caller must not forward past, and a failed write truncates the partial
+record and stops the ledger (`ErrLedgerFailed`). `Head` is what the task receipt binds; trimming whole records
+off the end verifies, so only a held head hash catches it. Nothing calls it yet. Tests:
+`internal/computeruse/ledger_test.go`.
+
+`computeruse.ControllerFace` (`internal/computeruse/controllerface.go`, #2584, S7.3) is the guest side of the
+computer-use broker: a per-run `http.Handler` with no listener of its own. `ServeHTTP` decides each request in a
+fixed order: the per-run stand-in credential (constant time, `Authorization` only), the route (`ClassifyRoute`
+over `controllerRoutes`, an exact allowlist taken from the upstream controller routers; an unlisted route is
+refused, never guessed, and decides observe or act), `permit` (the approval mode and window), the real token
+through `ReadToken` on every call, and then `Ledger.Append`, which runs BEFORE the forward; an append error is a
+refusal and nothing is sent. The guest request is built fresh (no caller header survives) and goes through
+`pinnedClient` with `ControllerFace.dial`, the only dial: it refuses any host or port but the registered target's,
+and any resolved answer that `OwnAddr` (cmd passes `platformLocalAddress`) or `HypervisorAddrs` names. In `ask`
+mode an act-class call needs a window opened by `OpenApprovalWindow` (the hook the later job and CLI call after a
+human approves); `auto` is set per run by a human caller and cannot be reached from a request. `Close` ends the
+run. Nothing wires it yet. Tests: `internal/computeruse/controllerface_test.go` with fake guests.
+
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
 nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
@@ -808,6 +841,18 @@ ACP support by naming a closed launch id; the argv is only the
 and `acp.support: yes` must agree. `TestRegistry*` in `seat_acp_test.go` and
 `TestLaneSeat*` in `internal/lanerun/seat_test.go` pin it; `docs/lane-run.md`
 records what was observed of the real CLI.
+
+`computeruse.ModelFace` (`internal/computeruse`, citadel-cli#2585, S7.4 of #1214) is the model side of the
+computer-use broker: a per-run `http.Handler` with no listener of its own. `NewModelFace` decides what a run may
+reach (an `http` loopback IP-literal gateway origin only, and a non-empty allowed model set), and `ServeHTTP` decides
+each request in a fixed order: the per-run stand-in credential (constant time, `Authorization` only), the one chat
+route, then `modelpin.Requested` against the allowed set. The upstream request is built fresh with no caller
+header and no credential (loopback is admitted by the gateway), redirects are never followed, and replies are
+flushed through. `forward` absorbs a `model_warming` 503 up to `WarmingRetries` and then hands the 503 to the
+caller unchanged; `usageTap` reads the engine's own usage block for the per-call `ModelReceipt`, and a missing
+block is `UsageKnown=false`, never zero. It reuses `modelpin` and copies the shape of `lanegateway.Forwarder`
+rather than importing it (that type owns a real key and one pinned model). Binding it to the per-run bridge
+address is S7.5's job. Tests: `internal/computeruse/modelface_test.go` with a fake gateway.
 
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
