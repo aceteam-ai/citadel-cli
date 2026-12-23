@@ -63,7 +63,9 @@ var (
 var routeIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // controllerRoutes is the exact allowlist, taken from the upstream controller
-// routers (NVIDIA/NOCA controllers/*/api and each service's main.py). A route
+// routers (NVIDIA/NOCA controllers/*/api and each service's main.py, read at
+// commit 0807956d52a0da2664259973ceb5d1e9122dd00f). Routes the allowlist leaves
+// out (/debug/*, /, /test, /status) are refused. A route
 // not listed is refused, never guessed. "observe" routes only read; "act"
 // routes can change the guest. {id} stands for one path segment.
 //   - computer: read_routes.py, health_routes.py, diagnostic_routes.py (observe);
@@ -123,7 +125,8 @@ func ClassifyRoute(service, method, path string) (class string, ok bool) {
 	return "", false
 }
 
-// ControllerFaceConfig is one run's controller face.
+// ControllerFaceConfig is one run's controller face. The agent's service URLs
+// carry the service as a path prefix (/computer, /browser, /terminal).
 type ControllerFaceConfig struct {
 	RunID  string
 	Target Target
@@ -136,7 +139,8 @@ type ControllerFaceConfig struct {
 	// OwnAddr reports whether an address belongs to this node (cmd passes
 	// platformLocalAddress). It is required and an error refuses the dial.
 	OwnAddr func(netip.Addr) (bool, error)
-	// HypervisorAddrs are addresses the guest face must never reach.
+	// HypervisorAddrs are addresses the guest face must never reach. They are IP
+	// addresses; a hypervisor configured by name is resolved by the caller.
 	HypervisorAddrs []netip.Addr
 	// Resolve looks up a host name target; nil uses the system resolver.
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -295,6 +299,16 @@ func (f *ControllerFace) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.refuse(w, http.StatusNotFound, "route_not_permitted")
 		return
 	}
+	// Every classified request counts, refused or forwarded, so a looping
+	// agent cannot grow the ledger without bound.
+	f.mu.Lock()
+	over := f.calls >= f.cfg.MaxCalls
+	f.calls++
+	f.mu.Unlock()
+	if over {
+		f.refuse(w, http.StatusTooManyRequests, "call_limit")
+		return
+	}
 	if ce := strings.TrimSpace(r.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
 		f.refuse(w, http.StatusUnsupportedMediaType, "content_encoding_not_permitted")
 		return
@@ -317,14 +331,6 @@ func (f *ControllerFace) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if refusal != "" {
 		f.recordRefusal(entry)
 		f.refuse(w, http.StatusForbidden, refusal)
-		return
-	}
-	f.mu.Lock()
-	over := f.calls >= f.cfg.MaxCalls
-	f.calls++
-	f.mu.Unlock()
-	if over {
-		f.refuse(w, http.StatusTooManyRequests, "call_limit")
 		return
 	}
 	token, err := ReadToken(f.cfg.Target.TokenFile)

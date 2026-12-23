@@ -454,3 +454,16 @@ func TestControllerFaceConfigRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestRefusedCallsCountTowardTheLimit(t *testing.T) {
+	e := newFaceEnv(t, func(c *ControllerFaceConfig) { c.MaxCalls = 2 })
+	for i := 0; i < 5; i++ {
+		e.do("POST", "/computer/mouse/click", "{}", nil)
+	}
+	if n := len(records(t, e.led.Path())); n != 4 {
+		t.Fatalf("%d ledger records after five refused calls with a limit of two, want 4", n)
+	}
+	if w := e.do("POST", "/computer/mouse/click", "{}", nil); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("status %d", w.Code)
+	}
+}
