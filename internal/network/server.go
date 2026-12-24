@@ -792,17 +792,23 @@ type NetworkStatus struct {
 
 // PeerInfo represents information about a peer node on the network.
 type PeerInfo struct {
-	Hostname   string  `json:"hostname"`
-	DNSName    string  `json:"dns_name,omitempty"`
-	IP         string  `json:"ip,omitempty"`
-	Online     bool    `json:"online"`
-	OS         string  `json:"os,omitempty"`
-	LastSeen   string  `json:"last_seen,omitempty"`
-	ExitNode   bool    `json:"exit_node,omitempty"`
-	ShareeFor  string  `json:"sharee_for,omitempty"` // If shared by another user
-	LatencyMs  float64 `json:"latency_ms,omitempty"` // Ping latency in milliseconds
-	Connection string  `json:"connection,omitempty"` // "direct" or "relay"
-	Relay      string  `json:"relay,omitempty"`      // DERP region code if relay
+	Hostname string `json:"hostname"`
+	DNSName  string `json:"dns_name,omitempty"`
+	IP       string `json:"ip,omitempty"`
+	Online   bool   `json:"online"`
+	OS       string `json:"os,omitempty"`
+	LastSeen string `json:"last_seen,omitempty"`
+	// ExitNode is true when this process currently routes through the peer
+	// as its exit node. ExitNodeOption is true when the peer offers to be an
+	// exit node and the coordination server approved that route, so it could
+	// be selected. Both come from the mesh library's status; citadel does not
+	// select or advertise exit nodes itself yet.
+	ExitNode       bool    `json:"exit_node,omitempty"`
+	ExitNodeOption bool    `json:"exit_node_option,omitempty"`
+	ShareeFor      string  `json:"sharee_for,omitempty"` // If shared by another user
+	LatencyMs      float64 `json:"latency_ms,omitempty"` // Ping latency in milliseconds
+	Connection     string  `json:"connection,omitempty"` // "direct" or "relay"
+	Relay          string  `json:"relay,omitempty"`      // DERP region code if relay
 	// Protocol is the WireGuard session protocol of this process's current
 	// session with the peer: "wg-v1" or "wg-v1-ts-pqh-v1" (hybrid
 	// post-quantum handshake). Empty when no session exists yet or the
@@ -815,12 +821,13 @@ type PeerInfo struct {
 // the caller's job; this only translates fields.
 func peerInfoFromStatus(peer *ipnstate.PeerStatus) PeerInfo {
 	info := PeerInfo{
-		Hostname: peer.HostName,
-		DNSName:  peer.DNSName,
-		Online:   peer.Online,
-		OS:       peer.OS,
-		ExitNode: peer.ExitNode,
-		Protocol: peer.Protocol,
+		Hostname:       peer.HostName,
+		DNSName:        peer.DNSName,
+		Online:         peer.Online,
+		OS:             peer.OS,
+		ExitNode:       peer.ExitNode,
+		ExitNodeOption: peer.ExitNodeOption,
+		Protocol:       peer.Protocol,
 	}
 
 	// Get the first IPv4 address if available
