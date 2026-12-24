@@ -2795,5 +2795,11 @@ func (h *ServiceHandler) cudaStartRefusal(name string) string {
 	if probe == nil {
 		probe = platform.NvidiaGPUCountForCompose
 	}
-	return embeddedservices.CUDAStartRefusal(name, runtime.GOOS, probe)
+	if reason := embeddedservices.CUDAStartRefusal(name, runtime.GOOS, probe); reason != "" {
+		return reason
+	}
+	return embeddedservices.ComputeCapStartRefusal(name, gpuComputeCapsFn)
 }
+
+// gpuComputeCapsFn is the compute-capability probe; a var so tests need no GPU.
+var gpuComputeCapsFn = platform.GPUComputeCapsCached
