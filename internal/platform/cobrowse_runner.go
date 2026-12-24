@@ -272,12 +272,13 @@ type xvfbRunner struct{}
 
 func (xvfbRunner) Name() string { return "xvfb" }
 
-func (xvfbRunner) Discover() (BrowserInfo, error) {
-	path, err := findChromium()
-	if err != nil {
-		return BrowserInfo{}, fmt.Errorf("%w: %v", ErrNoBrowser, err)
-	}
-	return BrowserInfo{Path: path, Kind: browserKindForPath(path)}, nil
+func (xvfbRunner) Discover() (BrowserInfo, error) { return findXvfbCobrowseBrowser() }
+
+// findXvfbCobrowseBrowser is the co-browse discovery for the Xvfb runner:
+// discoverLinuxBrowser over the real environment, so EnvCobrowseBrowser wins
+// and user-installed Chrome stable is preferred over Chromium.
+func findXvfbCobrowseBrowser() (BrowserInfo, error) {
+	return discoverLinuxBrowser(systemLinuxBrowserProbe())
 }
 
 // PrepareBaseDir is a no-op: on Linux the trust check runs in the sweep, which
@@ -316,10 +317,11 @@ func launchXvfbCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*cob
 
 // launchXvfbAttempt starts one session, in transient scopes when plan is set.
 func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scopePlan) (*cobrowseProc, error) {
-	chrome, err := findChromium()
+	info, err := findXvfbCobrowseBrowser()
 	if err != nil {
 		return nil, err
 	}
+	chrome := info.Path
 
 	debugPort, err := findFreeDebugPort()
 	if err != nil {
@@ -444,6 +446,62 @@ func browserDefaultUserAgent(debugPort int) (string, error) {
 		return "", err
 	}
 	return v.UserAgent, nil
+}
+
+// browserProductVersion reads the "Browser" field of a running browser's
+// loopback /json/version endpoint ("Chrome/131.0.6778.85") for session status.
+func browserProductVersion(debugPort int) (string, error) {
+	if debugPort <= 0 {
+		return "", errors.New("no debug port")
+	}
+	client := *cdpHTTPClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", debugPort))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("/json/version: %s", resp.Status)
+	}
+	var v struct {
+		Browser string `json:"Browser"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&v); err != nil {
+		return "", err
+	}
+	out := cleanBrowserVersion(v.Browser)
+	if out == "" {
+		return "", errors.New("/json/version: no usable Browser field")
+	}
+	return out, nil
+}
+
+// maxBrowserVersionLen bounds the product string reported in status.
+const maxBrowserVersionLen = 64
+
+// cleanBrowserVersion keeps a browser product string only when it has the
+// expected "Name/version" shape: letters, digits, spaces, '.', '_', '-' and one
+// '/', at most maxBrowserVersionLen bytes. Anything else is dropped (""), so a
+// hostile endpoint or a damaged record cannot put arbitrary text in status.
+func cleanBrowserVersion(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > maxBrowserVersionLen || strings.Count(s, "/") != 1 {
+		return ""
+	}
+	for _, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == ' ', c == '.', c == '_', c == '-', c == '/':
+		default:
+			return ""
+		}
+	}
+	name, ver, _ := strings.Cut(s, "/")
+	if strings.TrimSpace(name) == "" || ver == "" {
+		return ""
+	}
+	return s
 }
 
 // removeAllRetry removes dir, retrying briefly. On Windows a just-terminated
