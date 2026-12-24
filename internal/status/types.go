@@ -646,11 +646,19 @@ type NodeCapabilities struct {
 	Files   *bool `json:"files,omitempty"`
 	GPU     *bool `json:"gpu,omitempty"`
 
-	// H264 reports whether the node can serve an H.264 desktop video stream over
-	// the mesh (citadel-cli#338): ffmpeg + an H.264 encoder + an X display are
-	// available. Clients use it to choose H.264 streaming and fall back to noVNC
-	// when absent. Additive to the four flags above (aceteam#4250).
+	// H264 reports whether the node is serving an H.264 desktop video stream
+	// over the mesh (citadel-cli#338): ffmpeg, an H.264 encoder and an X display
+	// are available AND this process's stream server is running
+	// (deskstream.Serving). Clients use it to choose H.264 streaming and fall
+	// back to noVNC when absent. Additive to the four flags above (aceteam#4250).
+	// A node that could encode but runs no stream server (citadel work mode)
+	// reports false here (citadel-cli#2440).
 	H264 *bool `json:"h264,omitempty"`
+
+	// H264Capable reports only whether the node could encode H.264 (ffmpeg, an
+	// encoder and an X display), whether or not a stream server is running.
+	// Informational: clients choose H.264 from H264, never from this.
+	H264Capable *bool `json:"h264_capable,omitempty"`
 
 	// SandboxedModules advertises whether this node can run the generic
 	// sandboxed-module runtime (citadel-cli#1288): a container runtime that can
