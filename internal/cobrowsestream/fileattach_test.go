@@ -87,6 +87,79 @@ func TestFileAttachBusyWhileOneIsInFlight(t *testing.T) {
 	close(sess.block)
 }
 
+// ctxSession records the ctx an attach receives and whether it was already
+// cancelled when the stream detached the session.
+type ctxSession struct {
+	*fakeAttachSession
+	got           chan context.Context
+	doneAtDetach  chan bool
+	attachEntered chan struct{}
+}
+
+func (s *ctxSession) AttachStagedFile(ctx context.Context, id string, node int, name string) string {
+	s.got <- ctx
+	close(s.attachEntered)
+	<-ctx.Done()
+	return "viewer_gone"
+}
+
+func (s *ctxSession) MarkDetached(id string) bool {
+	select {
+	case ctx := <-s.got:
+		s.got <- ctx
+		s.doneAtDetach <- ctx.Err() != nil
+	default:
+		s.doneAtDetach <- false
+	}
+	return s.fakeAttachSession.MarkDetached(id)
+}
+
+// The attach runs on the viewer connection's ctx: when that viewer disconnects
+// the ctx is cancelled, and it is cancelled before the session is detached, so
+// a second viewer can never claim while the first one's attach can still pass
+// its fences.
+func TestFileAttachGetsConnectionContextCancelledOnDisconnect(t *testing.T) {
+	f := newFakeChrome()
+	defer f.close()
+	sess := &ctxSession{
+		fakeAttachSession: &fakeAttachSession{fakeSession: &fakeSession{port: 9222, attachable: true, humanControl: true}},
+		got:               make(chan context.Context, 1),
+		doneAtDetach:      make(chan bool, 1),
+		attachEntered:     make(chan struct{}),
+	}
+	ts := newHarness(t, sess, f)
+	conn, _, err := dialViewer(t, ts, "cb-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readFileChooser(t, conn, false)
+	sendAttach(t, conn, 7, "a.pdf")
+	select {
+	case <-sess.attachEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the attach never reached the session")
+	}
+	ctx := <-sess.got
+	sess.got <- ctx
+	if ctx.Err() != nil {
+		t.Fatal("the attach ctx is cancelled while the viewer is connected")
+	}
+	_ = conn.Close()
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the attach ctx was not cancelled when the viewer disconnected")
+	}
+	select {
+	case done := <-sess.doneAtDetach:
+		if !done {
+			t.Fatal("the session was detached before the attach ctx was cancelled")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session was never detached")
+	}
+}
+
 func (s *fakeAttachSession) attachCalls() []string {
 	s.amu.Lock()
 	defer s.amu.Unlock()

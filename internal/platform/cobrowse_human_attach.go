@@ -341,13 +341,12 @@ func (m *CobrowseSessionManager) HumanAttachStagedFile(ctx context.Context, id s
 			}
 			return s.humanAttachFence(ctx, chooser, port)
 		},
+		// A frame that is no longer where the chooser opened leaves a stale
+		// chooser, which fillFileInput then stops offering. Any other refusal
+		// (a transient node lookup failure included) keeps it for a retry.
+		chooser: chooser,
 	})
 	if err != nil {
-		// A frame that is no longer where the chooser opened leaves a stale
-		// chooser: stop offering it (only if it is still the captured one).
-		if errors.Is(err, ErrTargetChanged) {
-			s.clearChooserIf(chooser)
-		}
 		return StagedFile{}, err
 	}
 	log.Printf("[cobrowse] audit file_attach actor=human session=%s name=%q size=%d sha256=%s", id, file.Name, file.Size, file.SHA256)
