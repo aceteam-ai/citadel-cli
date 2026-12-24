@@ -30,8 +30,7 @@ const (
 	ciFirewallUnitPath    = "/etc/systemd/system/" + ciFirewallUnitName
 	ciRunnerUnitName      = "citadel-ci-runner.service"
 	ciRunnerUnitPath      = "/etc/systemd/system/" + ciRunnerUnitName
-	ciRunnerRunDir        = "/run/citadel-ci"
-	ciHandoffSocket       = ciRunnerRunDir + "/handoff.sock"
+	ciHandoffSocket       = cirunner.WSLHandoffSocket
 	ciDefaultMaxSlots     = 1
 )
 
@@ -125,6 +124,9 @@ var ciRunnerStatusCmd = &cobra.Command{
 		resp, err := cirunner.Call(ctx, ciHandoffSocket, cirunner.Request{Op: cirunner.OpStatus})
 		if err != nil {
 			return fmt.Errorf("the CI supervisor is not reachable (%v); is this node provisioned? (%s)", err, cirunner.ProvisionCommand)
+		}
+		if !resp.OK || resp.Status == nil {
+			return fmt.Errorf("the CI supervisor did not return a live status")
 		}
 		if ciRunnerJSON {
 			enc := json.NewEncoder(os.Stdout)
