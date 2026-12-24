@@ -151,9 +151,20 @@ func framePagePoint(c cdpCaller, f actionFrame, locate func() (float64, float64,
 			return 0, 0, ErrTargetChanged
 		}
 	}
+	if !affineQuad(q) {
+		return 0, 0, ErrTargetChanged
+	}
 	x := q[0] + localX/w*(q[2]-q[0]) + localY/h*(q[6]-q[0])
 	y := q[1] + localX/w*(q[3]-q[1]) + localY/h*(q[7]-q[1])
-	resolved, err := c.Call("DOM.resolveNode", ref)
+	// The hit test runs in an isolated world: page script can replace
+	// elementFromPoint in its own.
+	top, err := prepareActionFrame(c, "")
+	if err != nil {
+		return 0, 0, err
+	}
+	resolved, err := c.Call("DOM.resolveNode", map[string]any{
+		"backendNodeId": int(backend), "executionContextId": top.contextID,
+	})
 	if err != nil {
 		return 0, 0, err
 	}
@@ -177,4 +188,17 @@ func framePagePoint(c cdpCaller, f actionFrame, locate func() (float64, float64,
 		return 0, 0, err
 	}
 	return x, y, nil
+}
+
+// affineQuad reports whether three corners of q are enough to map a point
+// inside it. A perspective transform breaks that: the corners no longer form a
+// parallelogram, and inner points shift. The shift grows with the frame's
+// longest side over its area, so the tolerance does too; it keeps the error
+// under a pixel. A quad with no area is refused.
+func affineQuad(q []float64) bool {
+	ax, ay, bx, by := q[2]-q[0], q[3]-q[1], q[6]-q[0], q[7]-q[1]
+	skew := math.Hypot(q[0]+q[4]-q[2]-q[6], q[1]+q[5]-q[3]-q[7])
+	longest := math.Max(math.Hypot(ax, ay), math.Hypot(bx, by))
+	area := math.Abs(ax*by - ay*bx)
+	return area > 0 && skew*longest*longest <= area
 }

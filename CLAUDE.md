@@ -439,7 +439,9 @@ environment value or console output. See `docs/declared-session-reconcile.md`.
 world (#2655): `page_url` is then the frame's document, `top_url` the embedding page, and the frame and
 its `loaderId` are bound into the guard token. A frame target is never reported as a safe top-level GET.
 `ClickFrameGuarded` probes by frame id and maps the probed point through `framePagePoint`, before the
-move and again before the press. The `RealBrowserFrameGuard` tests pin it.
+move and again before the press. `framePagePoint` refuses a frame that `affineQuad` rejects (a
+perspective transform) and runs its overlay hit test in an isolated world, because the embedding page
+can replace `elementFromPoint` in its own. The `RealBrowserFrameGuard` tests pin it.
 
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,
