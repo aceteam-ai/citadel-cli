@@ -2,8 +2,9 @@ package platform
 
 // perceivableTextScript defines, for an isolated-world page read, which text a
 // person looking at the page could see (citadel-cli#2518 sets the rules). It
-// fails closed: text on a background image, or under a filter, mask or clip
-// path, is treated as hidden, because its contrast or extent cannot be proven.
+// fails closed: SVG text and text on a background image, or under a filter,
+// mask, clip path or 3D transform, is treated as hidden, because its contrast
+// or extent cannot be proven.
 // It cannot see text covered by another element.
 //
 // perceivable.text(node) returns the visible part of a text node, or "" and
@@ -17,6 +18,7 @@ var perceivable = (function(){
   }
   var DP = Document.prototype, NP = Node.prototype, EP = Element.prototype;
   var parentOf = getter(NP, "parentNode"), kids = getter(NP, "childNodes"), shadowOf = getter(EP, "shadowRoot");
+  var typeOf = getter(NP, "nodeType"), nsOf = getter(EP, "namespaceURI"), SVG = "http://www.w3.org/2000/svg";
   var slotOfEl = getter(EP, "assignedSlot"), slotOfText = getter(Text.prototype, "assignedSlot");
   var html = getter(DP, "documentElement")(document), body = getter(DP, "body")(document);
   var rectOf = function(e){ return EP.getBoundingClientRect.call(e); };
@@ -25,8 +27,8 @@ var perceivable = (function(){
   // flatParent is the parent in the rendered (composed) tree.
   function flatParent(n) {
     var p = (n.nodeType === 1 ? slotOfEl(n) : slotOfText(n)) || parentOf(n);
-    if (p && p.nodeType === 11) p = p.host || null;
-    return p && p.nodeType === 1 ? p : null;
+    if (p && typeOf(p) === 11) p = p.host || null;
+    return p && typeOf(p) === 1 ? p : null;
   }
   // Colors go through a canvas pixel so every CSS color space is read alike.
   var pixel = new OffscreenCanvas(1, 1).getContext("2d", {willReadFrequently: true}), colors = new Map();
@@ -56,6 +58,12 @@ var perceivable = (function(){
     t: fixedY ? 0 : -scrollY, b: fixedY ? innerHeight : docH - scrollY
   };
   function meet(a, b) { return {l: Math.max(a.l, b.l), t: Math.max(a.t, b.t), r: Math.min(a.r, b.r), b: Math.min(a.b, b.b)}; }
+  var view = {l: 0, t: 0, r: innerWidth, b: innerHeight};
+  // A 3D transform can turn a box's back to the viewer or put it behind the
+  // camera. The browser reports a flat one, such as translateZ(0), as matrix().
+  function is3D(cs) {
+    return /^matrix3d/.test(cs.transform) || (cs.rotate || "none").indexOf(" ") >= 0 || (cs.scale || "none").split(" ").length > 2;
+  }
   function box(r) { return {l: r.left, t: r.top, r: r.right, b: r.bottom}; }
 
   // info holds what an element and its rendered ancestors do to its content.
@@ -64,22 +72,35 @@ var perceivable = (function(){
     var chain = [];
     for (var x = e; x && !infos.has(x); x = flatParent(x)) chain.push(x);
     for (var n = chain.length - 1; n >= 0; n--) {
-      var el = chain[n], up = infos.get(flatParent(el)) || {dead: false, opacity: 1, clip: page, layer: null};
+      var el = chain[n], up = infos.get(flatParent(el)) || {dead: false, opacity: 1, clip: page, layer: null, inks: [], unproven: false};
       var cs = getComputedStyle(el), rect = box(rectOf(el));
-      var it = {cs: cs, dead: up.dead, opacity: up.opacity * Number(cs.opacity), clip: up.clip, layer: up.layer, up: up};
+      var it = {cs: cs, dead: up.dead, opacity: up.opacity * Number(cs.opacity), clip: up.clip, layer: up.layer, inks: up.inks, unproven: up.unproven};
       if (cs.display === "none" || cs.contentVisibility === "hidden" || it.opacity < 0.1 ||
           cs.clipPath !== "none" || cs.clip !== "auto" || (cs.maskImage || "none") !== "none" || cs.mixBlendMode !== "normal" ||
-          /opacity|brightness|contrast|invert|blur/.test(cs.filter)) it.dead = true;
+          /opacity|brightness|contrast|invert|blur/.test(cs.filter) || is3D(cs)) it.dead = true;
       // checkVisibility also sees ancestors inside closed shadow roots.
       if (cs.display !== "contents" && !el.checkVisibility({checkOpacity: true, opacityProperty: true})) it.dead = true;
+      // Scrolling the page never brings a fixed box into view.
+      if (cs.position === "fixed" && cs.display !== "contents") it.clip = meet(up.clip, view);
       if (el !== html && el !== scroller && cs.display !== "contents" && cs.display !== "inline") {
         var cut = {l: -Infinity, t: -Infinity, r: Infinity, b: Infinity};
         if (cs.overflowX !== "visible") { cut.l = rect.l; cut.r = rect.r; }
         if (cs.overflowY !== "visible") { cut.t = rect.t; cut.b = rect.b; }
-        it.clip = meet(up.clip, cut);
+        it.clip = meet(it.clip, cut);
       }
       var bg = color(cs.backgroundColor), image = cs.backgroundImage !== "none";
-      if (cs.display !== "contents" && (image || bg[3] > 0))
+      // ::first-line restyles text that inherits from this block. Which words it
+      // covers is not known here, so all of them must be readable in its color.
+      var line = cs.display !== "inline" && cs.display !== "contents" ? getComputedStyle(el, "::first-line") : null;
+      if (line && line.color) {
+        var ink = line.webkitTextFillColor || line.color;
+        if (ink !== (cs.webkitTextFillColor || cs.color)) it.inks = up.inks.concat([ink]);
+        if (parseFloat(line.fontSize) < 4 || line.backgroundImage !== "none" || color(line.backgroundColor)[3] > 0) it.unproven = true;
+      }
+      if (nsOf(el) === SVG) {
+        // CSS backgrounds are not painted inside an SVG, but its shapes are.
+        if (el.localName === "svg") it.layer = {under: up.layer, rect: rect, color: bg, alpha: 0, image: true};
+      } else if (cs.display !== "contents" && (image || bg[3] > 0))
         it.layer = {under: up.layer, rect: el === html ? null : rect, color: bg, alpha: bg[3] * it.opacity, image: image};
       infos.set(el, it);
     }
@@ -88,7 +109,7 @@ var perceivable = (function(){
   // contrastOK compares the text color with the background actually painted
   // under r. A layer that covers only part of the text proves nothing.
   function contrastOK(it, r) {
-    var fg = color(it.cs.webkitTextFillColor || it.cs.color), layers = [], bg = [255, 255, 255];
+    var layers = [], bg = [255, 255, 255];
     for (var l = it.layer; l; l = l.under) {
       if (l.rect) {
         var m = meet(l.rect, r);
@@ -100,8 +121,10 @@ var perceivable = (function(){
       if (l.alpha > 0.99) break;
     }
     while (layers.length) { var top = layers.pop(); bg = over(top.color, top.alpha, bg); }
-    var a = luminance(over(fg, fg[3] * it.opacity, bg)), b = luminance(bg);
-    return (Math.max(a, b)+0.05) / (Math.min(a, b)+0.05) >= 1.5;
+    return [it.cs.webkitTextFillColor || it.cs.color].concat(it.inks).every(function(ink) {
+      var fg = color(ink), a = luminance(over(fg, fg[3] * it.opacity, bg)), b = luminance(bg);
+      return (Math.max(a, b)+0.05) / (Math.min(a, b)+0.05) >= 1.5;
+    });
   }
   // shown is how much of r survives clipping: 0 none, 1 part, 2 (nearly) all.
   function shown(it, r) {
@@ -110,7 +133,7 @@ var perceivable = (function(){
     return m.r-m.l >= w-2 ? 2 : 1;
   }
   function styled(it) {
-    return !it.dead && it.cs.visibility === "visible" && parseFloat(it.cs.fontSize) >= 4 &&
+    return !it.dead && !it.unproven && it.cs.visibility === "visible" && parseFloat(it.cs.fontSize) >= 4 &&
       (it.cs.webkitTextSecurity || "none") === "none";
   }
   function rects(n, from, to) {
@@ -130,21 +153,23 @@ var perceivable = (function(){
   api.text = function(n) {
     var value = String(n.nodeValue || "");
     if (!/\S/.test(value)) return value;
-    var p = flatParent(n), it = p && info(p), out = "", all = true, any = null;
-    if (it && styled(it)) {
+    var p = flatParent(n), it = p && info(p), out = "", all = true, any = false;
+    // SVG text is painted with fill and stroke over shapes this does not read.
+    if (it && styled(it) && nsOf(p) !== SVG) {
       rects(n, 0, value.length).forEach(function(r) {
         var s = shown(it, r);
-        if (s && !any) any = r;
-        if (s !== 2) all = false;
+        if (s) any = true;
+        if (s !== 2 || !contrastOK(it, r)) all = false;
       });
-      if (any && contrastOK(it, any)) {
+      if (any) {
         if (all) return value;
-        // Partly clipped: keep only the words that are on screen.
+        // Keep only the words that are on screen and readable in full.
         var word = /\S+/g, m, left = 2000;
         while ((m = word.exec(value)) && left-- > 0) {
-          var ok = rects(n, m.index, m.index + m[0].length).some(function(r) {
+          var parts = rects(n, m.index, m.index + m[0].length);
+          var ok = parts.length > 0 && parts.every(function(r) {
             var c = meet(r, it.clip);
-            return shown(it, r) && c.r-c.l >= (r.r-r.l)/2;
+            return shown(it, r) && c.r-c.l >= (r.r-r.l)/2 && contrastOK(it, r);
           });
           if (ok) out += m[0] + " ";
         }

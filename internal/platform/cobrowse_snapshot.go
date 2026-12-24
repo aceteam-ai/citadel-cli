@@ -134,6 +134,8 @@ const pageNodesScript = `(function(opts){
       (inputType(e) === "image" ? clean(attr(e, "alt")) : "") || clean(attr(e, "title")) || (field ? clean(attr(e, "placeholder")) : "");
     return out ? {name: out, name_from: "attribute"} : {name: ""};
   }
+  // The getter comes from the prototype: a control named like it would shadow it.
+  var before = Object.getOwnPropertyDescriptor(EP, "previousElementSibling").get;
   // selectorOf is positional on purpose: ids, classes and custom tag names are
   // page-chosen strings that a person looking at the page never sees.
   function selectorOf(e) {
@@ -142,7 +144,7 @@ const pageNodesScript = `(function(opts){
       var up = P.parentOf(x);
       if (!up || up.nodeType !== 1) return "";
       var i = 1;
-      for (var s = x.previousElementSibling; s; s = s.previousElementSibling) i++;
+      for (var s = before.call(x); s; s = before.call(s)) i++;
       steps.unshift(":nth-child(" + i + ")");
     }
     var out = [":root"].concat(steps).join(">");

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +16,8 @@ import (
 // read must withhold (each marked HIDDEN) and field contents (marked SECRET).
 const snapshotPage = `<!doctype html><title>Fixture</title>
 <style>.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
-.grad{background:linear-gradient(white,white)}</style>
+.grad{background:linear-gradient(white,white)}
+.line-white::first-line{color:white}.line-paint::first-line{background:black}.line-red::first-line{color:darkred}</style>
 <main><h1>Account settings</h1>
 <div><span>Left part</span> <span>Right part</span></div>
 <p>Update your <b>profile</b> details.</p>
@@ -55,6 +57,22 @@ const snapshotPage = `<!doctype html><title>Fixture</title>
 <div id="closed"></div>
 <ignore-HIDDEN-tag id="HIDDEN-id" class="HIDDEN-class"><button>Plain</button></ignore-HIDDEN-tag>
 <iframe src="/frame" width="200" height="40"></iframe>
+<form><input type="hidden" name="previousElementSibling"><button type="button">Shadowed sibling</button></form>
+<svg width="300" height="80"><text y="15" fill="none">HIDDEN-svg-none</text><text y="30" fill-opacity="0">HIDDEN-svg-opacity</text>
+<text y="45" fill="white">HIDDEN-svg-white</text><rect y="50" width="300" height="30"/><foreignObject y="50" width="300" height="30"><p style="margin:0">HIDDEN-svg-shape</p></foreignObject></svg>
+<div style="width:300px;height:20px;line-height:20px;margin-bottom:30px;white-space:pre;color:white;background:black">On dark
+HIDDEN-overflowing-line</div>
+<div style="position:fixed;top:100vh"><p>HIDDEN-fixed-below</p></div>
+<div style="position:fixed;right:0;bottom:0">Pinned note</div>
+<div style="transform:rotateY(180deg);backface-visibility:hidden">HIDDEN-back-face</div>
+<div style="rotate:y 180deg;backface-visibility:hidden">HIDDEN-back-face-rotate</div>
+<div style="transform:rotateY(180deg);transform-style:preserve-3d"><div style="backface-visibility:hidden">HIDDEN-back-face-parent</div></div>
+<div style="transform:translateZ(0);backface-visibility:hidden">Flat layer</div>
+<p class="line-white">HIDDEN-first-line</p>
+<p class="line-white"><span>HIDDEN-first-line-inline</span></p>
+<p class="line-paint">HIDDEN-first-line-background</p>
+<p class="line-red">Styled first line</p>
+<div style="height:4000px"></div>
 </main>
 <script>
 document.getElementById("host").attachShadow({mode:"open"}).innerHTML = "<button>Shadow action</button>";
@@ -119,10 +137,8 @@ func assertNothingHidden(t *testing.T, value any) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, word := range []string{"HIDDEN", "SECRET", "hidden-"} {
-		if i := strings.Index(string(encoded), word); i >= 0 {
-			t.Errorf("leaked %q", string(encoded)[i:min(i+40, len(encoded))])
-		}
+	for _, leak := range regexp.MustCompile(`(HIDDEN|SECRET|hidden-)[\w-]*`).FindAllString(string(encoded), -1) {
+		t.Errorf("leaked %q", leak)
 	}
 }
 
@@ -145,6 +161,12 @@ func runSnapshotRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	findNode(t, got.Nodes, "text", "Update your profile details.")
 	findNode(t, got.Nodes, "text", "Card on gradient")
 	findNode(t, got.Nodes, "text", "Teaser")
+	for _, name := range []string{"On dark", "Pinned note", "Flat layer", "Styled first line"} {
+		findNode(t, got.Nodes, "text", name)
+	}
+	if n := findNode(t, got.Nodes, "button", "Shadowed sibling"); !strings.HasSuffix(n.Selector, ">:nth-child(2)") {
+		t.Errorf("shadowed sibling selector = %q", n.Selector)
+	}
 	findNode(t, got.Nodes, "button", "Modern colors")
 	findNode(t, got.Nodes, "button", "Save changes")
 	findNode(t, got.Nodes, "iframe", "")

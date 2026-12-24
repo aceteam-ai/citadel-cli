@@ -61,7 +61,9 @@ in the job payload like a selector does, so it must not be a secret.
 - Any field's value, including passwords and the content of editable elements.
 - Text that is not visible: hidden, transparent, clipped, off screen, too small,
   too low in contrast, or on a background whose contrast cannot be proven (for
-  example a background image). `dropped_nodes` counts these, without their text.
+  example a background image). SVG text and anything under a 3D transform are
+  withheld for the same reason. A `position: fixed` box counts only where it is
+  inside the viewport. `dropped_nodes` counts these, without their text.
   Elements with `display: none` are skipped and not counted.
 - Page-chosen identifiers (ids, classes, custom element names).
 
