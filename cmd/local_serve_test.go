@@ -162,6 +162,39 @@ func TestLocalMCPRefusesAForeignEndpoint(t *testing.T) {
 	}
 }
 
+// An agent app that opts out of uploads must not lose the opt-out by being
+// relayed to a serve started without it; the saved setting covers both.
+func TestLocalMCPRefusesToRelayPastAnUploadOptOut(t *testing.T) {
+	stateDir := shortStateDir(t)
+	oldDir, oldDial := localStateDir, localIPCDial
+	localStateDir = func() string { return stateDir }
+	localIPCDial = func(context.Context, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, server); _ = server.Close() }()
+		return client, nil
+	}
+	defer func() { localStateDir, localIPCDial = oldDir, oldDial }()
+
+	t.Setenv("CITADEL_LOCAL_UPLOADS", "off")
+	relayed, err := relayToLocalServe(strings.NewReader(""), io.Discard)
+	if relayed || err == nil || !strings.Contains(err.Error(), "config uploads off") {
+		t.Fatalf("want a refusal naming the saved setting, got relayed=%v err=%v", relayed, err)
+	}
+	if err := localcobrowse.WriteUploadSetting(stateDir, "off"); err != nil {
+		t.Fatal(err)
+	}
+	if relayed, err := relayToLocalServe(strings.NewReader(""), io.Discard); !relayed || err != nil {
+		t.Fatalf("saved setting off: want a relay, got relayed=%v err=%v", relayed, err)
+	}
+	t.Setenv("CITADEL_LOCAL_UPLOADS", "")
+	if err := localcobrowse.WriteUploadSetting(stateDir, "on"); err != nil {
+		t.Fatal(err)
+	}
+	if relayed, err := relayToLocalServe(strings.NewReader(""), io.Discard); !relayed || err != nil {
+		t.Fatalf("no opt-out: want a relay, got relayed=%v err=%v", relayed, err)
+	}
+}
+
 func TestRelayReportsAStoppedServe(t *testing.T) {
 	client, server := net.Pipe()
 	_ = server.Close()

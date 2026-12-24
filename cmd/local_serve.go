@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/localcobrowse"
 	"github.com/aceteam-ai/citadel-cli/internal/localipc"
 	"github.com/spf13/cobra"
 )
@@ -122,8 +123,27 @@ func relayToLocalServe(in io.Reader, out io.Writer) (relayed bool, err error) {
 	if err != nil {
 		return false, fmt.Errorf("refusing the local serve endpoint: %w", err)
 	}
+	if err := checkRelayEnvironment(localStateDir(), os.Getenv("CITADEL_LOCAL_UPLOADS")); err != nil {
+		_ = conn.Close()
+		return false, err
+	}
+	if os.Getenv("CITADEL_WORKSPACE") != "" {
+		fmt.Fprintln(os.Stderr, "Warning: CITADEL_WORKSPACE is ignored here; the file tools use the workspace citadel local serve was started with.")
+	}
 	fmt.Fprintln(os.Stderr, "Citadel local mode: connected to the running citadel local serve; browser sessions live there.")
 	return true, relayLocalMCP(in, out, conn)
+}
+
+// checkRelayEnvironment refuses to relay when this process's environment turns
+// uploads off but the saved setting, which the serve rereads, does not. The
+// serve keeps its own startup environment, so relaying would silently lose the
+// opt-out.
+func checkRelayEnvironment(stateDir, uploads string) error {
+	if localcobrowse.NewUploadSettings(stateDir, uploads).Status().Enabled ||
+		!localcobrowse.NewUploadSettings(stateDir, "").Status().Enabled {
+		return nil
+	}
+	return errors.New("CITADEL_LOCAL_UPLOADS turns uploads off for this agent app, but the running citadel local serve does not read it; run `citadel local config uploads off` to turn them off for every agent app, or stop the serve")
 }
 
 // relayLocalMCP copies MCP lines between the harness (in, out) and the serve
