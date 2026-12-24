@@ -22,6 +22,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
@@ -153,6 +154,24 @@ func buildAgentProviders(ctx context.Context, d agentProviderDeps) *status.Agent
 // without actually terminating the test binary.
 var processExiter = func(code int) { os.Exit(code) }
 
+// resetOwnRestartCounter is a seam over service.ResetOwnRestartCounter so tests
+// never run systemctl against the unit the test binary happens to be in.
+var resetOwnRestartCounter = service.ResetOwnRestartCounter
+
+// exitForIntentionalRestart is the exit behind a deliberate restart (remote
+// worker-restart, the worker-control restart job). It first clears this unit's
+// systemd restart counter, so the service manager restarts us after the base
+// RestartSec instead of a step of the crash backoff (citadel-cli#1557). A
+// failed reset is logged and the exit still happens: the restart then only
+// waits longer. Crash and wedge exits do not come through here, so a real
+// crash loop keeps its backoff.
+func exitForIntentionalRestart(code int) {
+	if err := resetOwnRestartCounter(context.Background()); err != nil {
+		Log("agent: restart counter not reset (%v); the service manager may apply its restart backoff", err)
+	}
+	processExiter(code)
+}
+
 // serviceRestartDelay is the grace window between returning the HTTP result and
 // exiting, so the restart acknowledgement flushes to the caller first.
 var serviceRestartDelay = 500 * time.Millisecond
@@ -166,7 +185,9 @@ var serviceRestartDelay = 500 * time.Millisecond
 // --background`, citadel-cli#1867) is the other such manager; it is recognised
 // by an explicit, verified check, never by faking INVOCATION_ID.
 func managedByServiceManager() bool {
-	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != "" || supervisedByUserSupervisor()
+	// A Windows service counts too: a non-zero exit runs the SCM's restart
+	// recovery action that install configures (citadel-cli#1579).
+	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != "" || supervisedByUserSupervisor() || update.ServiceControlManaged()
 }
 
 // agentWorkerRestart is the break-glass remote restart behind
@@ -188,7 +209,7 @@ func agentWorkerRestart() (any, error) {
 	Log("agent: remote worker-restart requested; exiting for service-manager restart in %s", serviceRestartDelay)
 	go func() {
 		time.Sleep(serviceRestartDelay) // let the HTTP acknowledgement flush first
-		processExiter(1)
+		exitForIntentionalRestart(1)
 	}()
 	return map[string]any{
 		"ok":         true,

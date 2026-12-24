@@ -288,8 +288,11 @@ func runWorkSupervisor() int {
 	// an earlier process that had it. One written since we took the lock is
 	// honoured below.
 	service.RemoveStaleStopRequests(nodeDir, self, beforeLock)
+	service.RemoveStaleRestartRequests(nodeDir, self, beforeLock)
 	stopPath := service.SupervisorStopPath(nodeDir, self)
 	defer func() { _ = os.Remove(stopPath) }()
+	restartPath := service.SupervisorRestartPath(nodeDir, self)
+	defer func() { _ = os.Remove(restartPath) }()
 
 	exe, err := citadelExecutable()
 	if err != nil {
@@ -316,6 +319,8 @@ func runWorkSupervisor() int {
 		logf("supervisor: stop requested")
 		cancel()
 	})
+	restarts := make(chan struct{}, 1)
+	go watchRestartFile(ctx, restartPath, supervisorStopPoll, restarts)
 
 	handover := service.SupervisorHandover{
 		Spawn: func() (int, error) {
@@ -347,6 +352,7 @@ func runWorkSupervisor() int {
 		Log:             logf,
 		RestartExitCode: update.SupervisorRestartExitCode,
 		Handover:        handover.Run,
+		RestartRequests: restarts,
 	})
 	if err != nil {
 		logf("supervisor: %v", err)
@@ -387,6 +393,30 @@ func watchStopFile(ctx context.Context, path string, interval time.Duration, onS
 		if _, err := os.Stat(path); err == nil {
 			onStop()
 			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// watchRestartFile turns each restart request file at path into one value on
+// requests (citadel-cli#1900), polling every interval until ctx ends. The file
+// is removed before the request is passed on: its removal is the requester's
+// acknowledgement, and a file that cannot be removed is not acted on, so it
+// can never fire twice. A request arriving while one is already pending is
+// folded into it.
+func watchRestartFile(ctx context.Context, path string, interval time.Duration, requests chan<- struct{}) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		if _, err := os.Stat(path); err == nil && os.Remove(path) == nil {
+			select {
+			case requests <- struct{}{}:
+			default:
+			}
 		}
 		select {
 		case <-ctx.Done():
