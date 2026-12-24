@@ -22,6 +22,7 @@ var (
 	socksAuth     string
 	socksMaxConns int
 	socksVerbose  bool
+	socksExit     string
 )
 
 var socksCmd = &cobra.Command{
@@ -38,6 +39,11 @@ and there's no need to set up a per-service port forward first.
 Unlike 'citadel proxy' (one fixed local port -> one fixed remote target),
 a SOCKS5 proxy lets the CLIENT pick a different destination per connection.
 
+With --exit <node>, every connection is instead handed to the egress relay on
+that node (see 'citadel egress-relay'), so traffic reaches the internet from
+that node, like 'ssh -D' to it. The relay must be enabled on that node and
+admits only callers from the same organization; DNS names resolve there.
+
 The proxy runs until interrupted (Ctrl+C).`,
 	Example: `  # Start a SOCKS5 proxy on the default port (1080)
   citadel socks
@@ -47,6 +53,9 @@ The proxy runs until interrupted (Ctrl+C).`,
 
   # Require SOCKS5 username/password auth
   citadel socks --auth alice:s3cret
+
+  # Reach the internet through another node's egress relay
+  citadel socks 1080 --exit gpu-node-1
 
   # Then point a client at it, e.g.:
   curl --socks5-hostname 127.0.0.1:1080 http://gpu-node-1:11434/v1/models
@@ -98,8 +107,34 @@ The proxy runs until interrupted (Ctrl+C).`,
 			fmt.Println()
 		}
 
+		dialer := socks.Dialer(firstPeerListDialer(network.Dial))
+		var exitLabel string
+		if socksExit != "" {
+			exitPeer, exitPort, err := parseExitTarget(socksExit)
+			if err != nil {
+				badColor.Println(err)
+				os.Exit(1)
+			}
+			ip, hostname, err := resolvePeer(exitPeer)
+			if err != nil {
+				badColor.Printf("Could not resolve exit node '%s': %v\n", exitPeer, err)
+				suggestAvailablePeers()
+				os.Exit(1)
+			}
+			relayAddr := net.JoinHostPort(ip, strconv.Itoa(exitPort))
+			dialer, err = exitRelayDialer(relayAddr, network.Dial)
+			if err != nil {
+				badColor.Printf("Failed to configure exit relay: %v\n", err)
+				os.Exit(1)
+			}
+			exitLabel = relayAddr
+			if hostname != "" {
+				exitLabel = fmt.Sprintf("%s (%s)", hostname, relayAddr)
+			}
+		}
+
 		srv, err := socks.New(socks.Options{
-			Dialer:   firstPeerListDialer(network.Dial),
+			Dialer:   dialer,
 			Username: username,
 			Password: password,
 			MaxConns: socksMaxConns,
@@ -125,6 +160,9 @@ The proxy runs until interrupted (Ctrl+C).`,
 		fmt.Println()
 		goodColor.Println("SOCKS5 proxy started!")
 		fmt.Printf("  Listening: %s\n", addr)
+		if exitLabel != "" {
+			fmt.Printf("  Exit:      %s\n", exitLabel)
+		}
 		if username != "" {
 			fmt.Println("  Auth:      username/password required")
 		} else {
@@ -168,5 +206,6 @@ func init() {
 	socksCmd.Flags().StringVar(&socksBind, "bind", "127.0.0.1", "Address to bind to (default localhost only)")
 	socksCmd.Flags().StringVar(&socksAuth, "auth", "", "Require SOCKS5 username/password auth: user:pass")
 	socksCmd.Flags().IntVar(&socksMaxConns, "max-conns", 0, "Maximum concurrent connections (0 = unlimited)")
+	socksCmd.Flags().StringVar(&socksExit, "exit", "", "Send all traffic out through the egress relay on this node (node or node:port)")
 	socksCmd.Flags().BoolVarP(&socksVerbose, "verbose", "v", false, "Show connection activity")
 }
