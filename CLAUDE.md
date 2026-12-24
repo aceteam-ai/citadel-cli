@@ -2165,6 +2165,15 @@ creation re-inspects the name and retries the exact atomic create+mark+lease
 queue directly only when no session exists. A racing unmarked session remains a
 collision, and a racing marked session is identity-bound before renewal.
 
+`cmd.ccApplyPermissionToggle` owns what a Control Center Built-in Services
+toggle does in the running process (citadel-cli#1502): Console starts or stops
+the terminal listener, Desktop the VNC and H.264 listeners, Shell and Files are
+already live because their job gates read the permission per job, and anything
+else is reported as restart pending. `ccSurfaceMu` serializes it with
+`ccStartPermittedSurfaces` (the network-connect start). The Control Center
+worker still has no status server, so remote introspection tools do not reach
+it.
+
 **Key Packages:**
 - **`internal/terminal/server.go`**: WebSocket server with rate limiting
 - **`internal/terminal/session.go`**: PTY session management (creack/pty)
