@@ -109,6 +109,17 @@ func (m *Manager) resumeRefusal(d Declaration, restart bool) string {
 }
 
 func transcriptPresent(harness, id string, env []string) bool {
+	key, dir, pattern := "CLAUDE_CONFIG_DIR", ".claude", filepath.Join("projects", "*", id+".jsonl")
+	if harness == "codex" {
+		key, dir, pattern = "CODEX_HOME", ".codex", filepath.Join("sessions", "*", "*", "*", "rollout-*"+id+".jsonl*")
+	}
+	matches, err := filepath.Glob(filepath.Join(harnessRoot(env, key, dir), pattern))
+	return err != nil || len(matches) != 0
+}
+
+// harnessRoot is where the harness keeps its state under the declared
+// environment: the directory key names, else dir under HOME.
+func harnessRoot(env []string, key, dir string) string {
 	lookup := func(key string) string {
 		for _, entry := range env {
 			if value, found := strings.CutPrefix(entry, key+"="); found {
@@ -117,14 +128,8 @@ func transcriptPresent(harness, id string, env []string) bool {
 		}
 		return ""
 	}
-	key, dir, pattern := "CLAUDE_CONFIG_DIR", ".claude", filepath.Join("projects", "*", id+".jsonl")
-	if harness == "codex" {
-		key, dir, pattern = "CODEX_HOME", ".codex", filepath.Join("sessions", "*", "*", "*", "rollout-*"+id+".jsonl*")
+	if root := lookup(key); root != "" {
+		return root
 	}
-	root := lookup(key)
-	if root == "" {
-		root = filepath.Join(lookup("HOME"), dir)
-	}
-	matches, err := filepath.Glob(filepath.Join(root, pattern))
-	return err != nil || len(matches) != 0
+	return filepath.Join(lookup("HOME"), dir)
 }

@@ -97,6 +97,11 @@ type LaunchOptions struct {
 	// the session dir) to run this session in a container. Only the node-wide
 	// manager sets it; local mode keeps the user's own host browser.
 	UseContainer bool
+	// Pipe drives the browser over a private pipe instead of a loopback TCP
+	// port any local process could attach to (citadel-cli#2597). The manager
+	// sets it for every saved-profile session where profilePipeRequired holds.
+	// A runner that cannot honor it refuses the launch.
+	Pipe bool
 }
 
 // devToolsActivePortFile is where a browser launched with
@@ -296,7 +301,7 @@ func (xvfbRunner) SweepOrphans(baseDir string) { sweepXvfbSessions(baseDir) }
 // Mirrors MeetingBrowser.Start's teardown-on-partial-failure, but the profile is
 // throwaway so a failed launch removal is handled by the caller.
 func launchXvfbCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*cobrowseProc, error) {
-	if !lo.Detach {
+	if !lo.Detach || lo.Pipe {
 		return launchXvfbAttempt(profileDir, startURL, lo, nil)
 	}
 	plan, reason := planCobrowseScope()
@@ -323,8 +328,17 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 	}
 	chrome := info.Path
 
-	debugPort, err := findFreeDebugPort()
-	if err != nil {
+	var debugPort int
+	var pipe *profilePipe
+	if lo.Pipe {
+		if chrome, err = pipeBrowserBinary(chrome); err != nil {
+			return nil, err
+		}
+		if pipe, err = newProfilePipe(); err != nil {
+			return nil, err
+		}
+		debugPort = pipe.broker.Handle()
+	} else if debugPort, err = findFreeDebugPort(); err != nil {
 		return nil, err
 	}
 
@@ -343,6 +357,7 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 	// launches never collide on one virtual display.
 	xvfb, display, err := startManagedXvfbWrapped(xvfbResolution(), wrapXvfb)
 	if err != nil {
+		pipe.Close()
 		return nil, err
 	}
 
@@ -358,7 +373,13 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 	cmd.Env = withDisplay(os.Environ(), display)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	if err := cmd.Start(); err != nil {
+	if pipe != nil {
+		cmd.ExtraFiles = pipe.child
+	}
+	err = cmd.Start()
+	pipe.closeChild()
+	if err != nil {
+		pipe.Close()
 		if xvfb.Process != nil {
 			_ = xvfb.Process.Kill()
 		}
@@ -370,6 +391,7 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 	exited := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
+		pipe.Close()
 		close(exited)
 	}()
 	xvfbExited := make(chan struct{})
@@ -380,6 +402,7 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 
 	proc := &cobrowseProc{
 		debugPort:  debugPort,
+		closePipe:  pipe.Close,
 		display:    display,
 		browser:    browserKindForPath(chrome),
 		browserPID: pidOf(cmd),
@@ -552,5 +575,6 @@ func buildXvfbChromeArgs(debugPort int, profileDir, startURL string, lo LaunchOp
 		proxyServer:        lo.ProxyServer,
 		quiet:              lo.Quiet,
 		passwordStoreBasic: true,
+		pipe:               lo.Pipe,
 	})
 }

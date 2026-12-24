@@ -381,9 +381,21 @@ session never looks like a clean exit), and no container with a volume is a deli
 `declaredsession.DialContainerHolder` owns host-side attach verification (the engine proves the
 incarnation and that the socket peer is the container's PID 1; the host holder's PID checks do not
 apply across the PID namespace). Known limit: on a kernel-TUN `citadel up` node the default bridge
-may NAT container traffic out as the host's mesh address, which `requireVPNOrAuth` admits; no
+may NAT container traffic out as the host's mesh address, which the expose self-origin gate (`requireSelfOrigin`) admits; no
 dedicated network is created yet. And
 `Manager` refuses container declarations with `ErrContainerSession`.
+
+`declaredsession.Reconciler` owns host-process declared sessions for the life of the worker (#1177,
+started by `cmd.startDeclaredReconciler` under the single-instance lock). `reconcileActionFor` decides
+from one observation; `Manager.Ensure` and `Manager.StopDisabled` then prove custody again before
+acting, so drift, an outdated holder and a stop marker are reports and never a restart. `Ensure` is the
+unattended start: unlike `Manager.Start` it never clears a stop marker, and only `retireAbsent` may
+close a record left by a reboot. The holder writes that marker for any exit that must stay down
+(`holder.writeExitMarker`); a signalled holder writes none, which is how a reboot stays
+distinguishable from an exit. `Manager.resumeRefusal` blocks an unattended start that would lose the
+session's conversation. `declaredsession.Report` is the only projection of these sessions that leaves
+the node (heartbeat `declared_sessions`): add a field there only if it cannot carry argv, a path, an
+environment value or console output. See `docs/declared-session-reconcile.md`.
 
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,
@@ -604,8 +616,8 @@ is a `localviewer.Server` with `Config.Setup` set, so it keeps the same guard,
 cookie, bearer and single-use `/open` code, but in its own `SetupDirName` private
 dir so it never replaces a running owner's token file. Connect is
 `cmd.setupConnect` over `mergeHarnessConfig`; the click consents only to adding
-the entry (a different existing `citadel` entry is declined and left to
-`local config --write`), and the request must name the file the page showed.
+the entry (a different existing `citadel` entry is declined unless a second
+dialog confirms replacing it), and the request must name the file the page showed.
 Sessions come from the owner through the token-authenticated `/api/summary`.
 `TestSetupRoutesAreGuarded` pins the boundary. Muse has no confirmed local
 config file, so it is not a harness; the page offers the generic entry.
@@ -634,6 +646,16 @@ read-only. `cmd.productionSetupWorkerState` returns nil when the worker's state
 is not known (Linux, an administrator's Windows install, unreadable launchd), and
 the page then makes no claim. Tests: `cmd/local_setup_state_test.go`,
 `internal/localviewer/setup_state_ui_test.go`.
+
+Its small actions keep the page from naming anything to run or open.
+`cmd.revealForSetup` resolves "Show in folder" from a fixed list of names, and
+`platform.RevealPath` never opens a file itself. A connect with `replace` needs a
+second field that repeats the shown path (`handleSetupConnect`), and only then
+does `cmd.setupConnect` overwrite a different entry, with a backup.
+`setupUpdateDeps.turnOn` is the human's explicit choice, so unlike `start` it
+replaces a saved "off", and it refuses a copy that cannot update itself.
+`TestNodePermissionGrantHasNoMCPPath` pins that no MCP path reaches them. Tests:
+`cmd/local_setup_actions_test.go`.
 
 The co-browse-only posture of a setup-page PC (#1867 C5) is
 `cmd.writeSetupPosture`, run by `setupEnroller` only after a successful
@@ -764,6 +786,18 @@ table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whe
 (only with a configured node id), `unlock_challenge` reserves the session id, and `sealedStart` launches
 under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
 Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
+
+`platform.profilePipeRequired` decides whether a saved-profile session is driven over a private pipe
+instead of a loopback TCP port (citadel-cli#2597, Linux only so far). `cdppipe.Broker` owns the pipe and
+serves the usual `/json` and `/devtools` endpoints in memory, so co-browse code still takes an int
+"debug port": a value for which `cdppipe.IsHandle` is true is a broker, is above every TCP port, and is
+reachable only through `cdppipe.DialContext`. New code that dials CDP must use `cdppipe.Dialer` or
+`cdppipe.Transport`, or it fails on a saved profile. There is no TCP fallback: such a session never runs in
+the container and never detaches, `defaultLaunchCobrowseProc` refuses a runner that ignored the pipe, and
+`pipeBrowserBinary` starts the browser executable itself because launcher scripts leak the pipe to helpers.
+The browser exits when the pipe closes. `platform.ProfileIsolation` stays `none` until the browser also
+runs as its own user: a process of the node's user can still read the working dir. Root is out of scope.
+`TestCobrowseRealBrowserProfilePipe` is the real-browser acceptance.
 
 `computeruse.Ledger` (`internal/computeruse/ledger.go`, #2583, S7.2) owns the per-task controller action
 ledger: `Open` resumes only a file that `Verify` accepts (a torn final line, edited record or broken link
@@ -2956,10 +2990,11 @@ algorithm is what went stale before.
 ### Status-server routes: mesh origin is not an identity (#5028, #1305, #1318)
 
 The status server's plaintext listener (LAN bind plus the tsnet VPN listener)
-gates feature routes with `requireVPNOrAuth`, which admits ANY `100.64.0.0/10`
-source with no token. On the flat mesh that means any peer. So
-`status.Server.AddRouteRegistrar` is only for routes that are safe to serve to
-every mesh peer. A route that mutates node state, runs code, or reads node
+hands `status.Server.AddRouteRegistrar` callbacks `requireAgentCaller` (a
+mesh peer the PeerVerifier vouches for, or a valid org token); no gate there
+trusts a `100.64.0.0/10` source by itself, and
+`TestRouteRegistrarGateDoesNotTrustMeshOrigin` pins that. Even so, a same-owner
+peer is not a coordinator. A route that mutates node state, runs code, or reads node
 content belongs on the mTLS control listener: register it with
 `status.Server.AddControlRouteRegistrar`, which hands it `requireCoordinator`
 (a verified fabric-CA coordinator client cert). Have the package's plain
@@ -5616,7 +5651,7 @@ async startup probe + hourly timer (`Start`), `force=false` for the endpoint's
 `cmd/work.go` (`agentsProbeResolver`/`agentsProbeDisabled`/`agentsProbeInterval`);
 `Start()` is called only inside the `workStatusPort > 0` block so a probe never
 runs with no reader. `GET /agent/vendor-agents` (`internal/status/agent.go`
-`handleVendorAgents`, behind `requireVPNOrAuth`, provider closure in
+`handleVendorAgents`, behind `requireAgentCaller`, provider closure in
 `cmd/agent_tools.go`) serves the snapshot; `node_agents_list` is the aceteam-side
 tool (#9157, not built here). Deferred (design §6): the `NodeStatus.VendorAgents`
 heartbeat mirror, `--target-user` on the operator command, the aceteam route.

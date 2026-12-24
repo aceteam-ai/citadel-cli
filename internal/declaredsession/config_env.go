@@ -26,6 +26,7 @@ type SpawnSpec struct {
 // supplies verified owning-user context and only essential launcher variables.
 // The returned Env contains secrets: never serialize it into logs/state/status.
 // Absent command_restart reuses command; it invents no harness resume argument.
+// The holder may add one per spawn for Claude Code (planClaudeResume, #1715).
 func (s *Store) BuildSpawn(d Declaration, restart bool, owner OwnerContext, essential map[string]string) (SpawnSpec, error) {
 	if d.Mode != "interactive" {
 		return SpawnSpec{}, ErrUnsupported
