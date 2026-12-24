@@ -117,6 +117,7 @@ func runStandardStatus(commandCtx context.Context) {
 	manifest, _, _ := findAndReadManifest()
 
 	printBackendRefusalBanner(w)
+	printCloneBanner(w)
 
 	headerColor.Fprintf(w, "--- 📊 Citadel Node Status (%s) ---\n", Version)
 	printStatusServer(w, authServiceURL)

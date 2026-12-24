@@ -5611,6 +5611,22 @@ on gating to keep it harmless.
 the resulting invariant (`InFlight>0 <=> OldestInFlightAt!=nil`, and the
 `Executing` analogue) under concurrent writers.
 
+### Cloned-machine detection (citadel-cli#2432, node half)
+
+`machineclone.Compare` owns whether this machine is the one that enrolled its
+credential: only identifiers both sides could read count, a differing hardware
+UUID or OS machine id is a mismatch, and MAC addresses decide only when neither
+id is comparable. `platform.ReadMachineIdentifiers` owns which identifiers are
+read. `cmd.recordEnrollmentMachine` writes the record at every enrollment
+(`saveDeviceConfigToDir`); `cmd.workerMachineReport` records it on a pre-#2432
+node's first worker start, backfills it on a match and never rewrites it on a
+mismatch. The heartbeat's `machine` block carries the fingerprint, a
+per-process `instance_id` and the verdict; `citadel status` prints the banner
+(`printCloneBanner`, read only). A byte-for-byte clone on identical virtual
+hardware matches locally, so seeing two live instance ids for one credential
+and refusing jobs to one copy is the backend's job and is not built here.
+Tests: `internal/machineclone`, `cmd/machine_clone_test.go`.
+
 ### Node self-identity and the missing numeric fabric ID (`citadel whoami`, aceteam #8139)
 
 `citadel whoami` (alias `id`, `cmd/whoami.go`) answers "am I on a Citadel node,
