@@ -12,6 +12,7 @@
 #       --endpoint URL --account NAME --profile NAME   # Windows-only Authenticode stage
 #   ./scripts/release.sh --sign-draft vX.Y.Z  # Sign the manifest; leave a draft
 #   ./scripts/release.sh --publish-draft vX.Y.Z # Verify and publish a signed draft
+#   ./scripts/release.sh --draft-status      # Read-only stage and age per draft
 #   ./scripts/release.sh --legacy ...        # Operator-only old-engine recovery
 #
 # Order: --cut, merge the bump PR into release/vX.Y.Z, CI draft, Apple stage,
@@ -76,6 +77,12 @@ if [[ "${1:-}" == "--cut" ]]; then
     exit 1
   fi
   exec python3 -I -B "$SCRIPT_DIR/release_draft.py" cut "$2"
+fi
+
+# Read-only draft status: each draft's stage and age. Exits 2 when a draft has
+# gone two hours without stage A, so the operator's loop can alert on it.
+if [[ "${1:-}" == "--draft-status" && "$#" -eq 1 ]]; then
+  exec python3 -I -B "$SCRIPT_DIR/release_draft.py" status
 fi
 
 # Primary release path: CI builds the unsigned draft; the operator performs
