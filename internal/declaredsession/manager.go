@@ -271,14 +271,17 @@ func (m *Manager) Inventory(ctx context.Context) ([]ManagedStatus, error) {
 }
 
 func (m *Manager) Start(ctx context.Context, name string) (ManagedStatus, error) {
-	return m.change(ctx, name, false)
+	return m.change(ctx, name, false, false)
 }
 
 func (m *Manager) Restart(ctx context.Context, name string) (ManagedStatus, error) {
-	return m.change(ctx, name, true)
+	return m.change(ctx, name, true, false)
 }
 
-func (m *Manager) change(ctx context.Context, name string, restart bool) (ManagedStatus, error) {
+// change is the one launch path. automatic marks an unattended reconcile: it
+// honors a stop marker instead of clearing it, retires a record only when the
+// old holder is proven absent, and applies the resume guard.
+func (m *Manager) change(ctx context.Context, name string, restart, automatic bool) (ManagedStatus, error) {
 	snapshot, declaration, err := m.declaration(name)
 	if errors.Is(err, ErrContainerSession) {
 		return ManagedStatus{Name: name, Classification: "container_runtime"}, err
@@ -326,6 +329,14 @@ func (m *Manager) change(ctx context.Context, name string, restart bool) (Manage
 		}
 		status, _, observeErr = m.observe(ctx, declaration, session)
 	}
+	if automatic {
+		if observeErr != nil && !status.StopMarker && m.retireAbsent(ctx, session) == nil {
+			status, _, observeErr = m.observe(ctx, declaration, session)
+		}
+		if status.StopMarker {
+			return status, observeErr
+		}
+	}
 	// A stop marker may have become durable immediately before a recovery
 	// state write failed. Only an explicit Stop retry may finish retiring this
 	// reservation; Start must not clear its veto while a late launcher can
@@ -358,6 +369,15 @@ func (m *Manager) change(ctx context.Context, name string, restart bool) (Manage
 			return status, ErrManager
 		}
 	}
+	if automatic {
+		// Recreating a session that already ran uses its restart argv, exactly
+		// as the holder's own respawn does: the first-run argv may mint an id.
+		restart = sessionHasRun(session, status.State)
+		if reason := m.resumeRefusal(declaration, restart); reason != "" {
+			status.Classification = reason
+			return status, ErrResume
+		}
+	}
 	owner, err := session.AcquireOwner(ctx)
 	if err != nil {
 		return ManagedStatus{Name: name, Classification: "holder_lost"}, ErrManager
@@ -366,7 +386,11 @@ func (m *Manager) change(ctx context.Context, name string, restart bool) (Manage
 	// Only this explicit local Start/Restart, after the gone proof above, clears it.
 	marker, present, err := session.ReadStopMarker()
 	if err == nil && present {
-		err = session.ClearStopMarker(guard, marker)
+		if automatic {
+			err = ErrConflict // Published since observation; never cleared unattended.
+		} else {
+			err = session.ClearStopMarker(guard, marker)
+		}
 	}
 	if closeErr := owner.Close(); err == nil {
 		err = closeErr
