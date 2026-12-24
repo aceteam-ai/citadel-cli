@@ -1196,6 +1196,17 @@ whose tag does not exist yet when an update omits `tag_name` (#2009). `windows_s
 signing and verification; the pinned jsign release, required environment and
 failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
 
+**Desktop app in the Windows setup.** `windows/installer.nsi` packs
+`citadel-desktop.exe` beside `citadel.exe` when built with `DESKTOP_EXE`, which
+only the amd64 setup is; it stays per-user (`RequestExecutionLevel user`). The
+draft job does not build the app: `release_draft.fetch_desktop_app` takes it from
+the `windows-desktop` job of the CI run named in the receipt, so that job must
+build and upload on every push, never behind a path filter. The Windows stage
+signs the app before it rebuilds the setup. Install and uninstall close a running
+app with `citadel-desktop.exe --quit`; the uninstaller removes a `CitadelDesktop`
+HKCU Run value only when it starts that installation's app, so app sign-in start
+must use that name. `scripts/test-windows-app-setup.ps1` covers this in CI.
+
 **Signed releases (aceteam#12089).** `update.Client.DownloadAndVerify`, the one
 download path behind auto-update, `citadel update install` and AGENT_UPDATE,
 refuses a release unless `checksums.txt.sig` verifies against the compiled key
