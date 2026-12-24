@@ -1,6 +1,7 @@
 package effectguard
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -9,6 +10,52 @@ import (
 
 func heldFacts() RequestFacts {
 	return RequestFacts{Method: "POST", URL: "https://example.com/private?token=secret", ResourceType: "XHR", HasBody: true, TopLevelKnown: true}
+}
+
+func TestHeldViewerPreviewStaysOutOfStatusAndExpiresWithRequest(t *testing.T) {
+	table, err := NewHeldTable("session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	facts := heldFacts()
+	facts.ContentType = "application/x-www-form-urlencoded"
+	p := PausedRequest{SessionID: "cdp-session", RequestID: "request"}
+	held, err := table.Hold(p, facts, []byte("account=private-value&csrf=another-secret"), 3, now, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _ := json.Marshal(table.List(now))
+	if strings.Contains(string(status), "account") || strings.Contains(string(status), "csrf") || strings.Contains(string(status), "private") {
+		t.Fatalf("status contains viewer preview: %s", status)
+	}
+	if got := table.ViewerList(now, 4); len(got) != 0 {
+		t.Fatalf("old generation exposed preview: %+v", got)
+	}
+	viewer := table.ViewerList(now, 3)
+	if len(viewer) != 1 || viewer[0].EffectID != held.EffectID || len(viewer[0].FormFieldNames) != 2 {
+		t.Fatalf("viewer preview = %+v", viewer)
+	}
+	message, _ := json.Marshal(viewer)
+	if strings.Contains(string(message), "private-value") || strings.Contains(string(message), "another-secret") || strings.Contains(string(message), "/private") {
+		t.Fatalf("viewer preview contains request content: %s", message)
+	}
+	if _, err := table.Decide(held.EffectID, 3, now); err != nil || len(table.ViewerList(now, 3)) != 0 {
+		t.Fatalf("decision retained preview: %v", err)
+	}
+	if _, err := table.Hold(p, facts, []byte("account=private-value"), 3, now, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.ViewerList(now.Add(31*time.Second), 3)) != 0 || len(table.Expire(now.Add(31*time.Second))) != 1 {
+		t.Fatal("expired preview remained visible")
+	}
+	if _, err := table.Hold(p, facts, []byte("account=private-value"), 3, now, false); err != nil {
+		t.Fatal(err)
+	}
+	table.Drain()
+	if len(table.ViewerList(now, 3)) != 0 {
+		t.Fatal("drained preview remained visible")
+	}
 }
 
 func TestHeldTableOneShotGenerationAndRedaction(t *testing.T) {

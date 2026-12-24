@@ -420,10 +420,30 @@ func TestTranscriptPiUnknownSchemaDegrades(t *testing.T) {
 			t.Fatalf("shape: %+v %v for %s", bp, err, line)
 		}
 	}
-	// A line that is not JSON at all is ignored.
-	junk := piSource("not json\n", piUser(1, "fine"))
-	if jp, _ := piReader(t, junk).Tail(context.Background()); jp.Degraded || strings.Join(turnsOf(jp), ",") != "fine" {
-		t.Fatalf("junk line degraded: %+v", jp)
+	// A complete line that does not decode could be a message, so it degrades
+	// the page instead of vanishing: plain junk, a value that is not an object,
+	// and a message nested past the decoder's depth limit. The turns around it
+	// are still returned and the raw line is never echoed.
+	deep := `{"type":"message","id":"x","message":` + strings.Repeat("[", 10001) + strings.Repeat("]", 10001) + `}`
+	for name, bad := range map[string]string{
+		"junk":       "not json SECRET-JUNK",
+		"not object": `["SECRET-JUNK"]`,
+		"too deep":   deep,
+	} {
+		src := piSource(bad+"\n", piUser(1, "fine"))
+		jp, err := piReader(t, src).Tail(context.Background())
+		raw, _ := json.Marshal(jp)
+		if err != nil || !jp.Degraded || jp.DegradedReason != ReasonShape || jp.Skipped < 1 || strings.Join(turnsOf(jp), ",") != "fine" {
+			t.Fatalf("%s line not degraded: %s %v", name, raw, err)
+		}
+		if strings.Contains(string(raw), "SECRET-JUNK") {
+			t.Fatalf("%s line echoed: %s", name, raw)
+		}
+	}
+	// A blank line is not a record.
+	blank := piSource("  \n", piUser(1, "fine"))
+	if bp, _ := piReader(t, blank).Tail(context.Background()); bp.Degraded || strings.Join(turnsOf(bp), ",") != "fine" {
+		t.Fatalf("blank line degraded: %+v", bp)
 	}
 }
 

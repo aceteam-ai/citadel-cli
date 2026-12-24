@@ -141,6 +141,62 @@ func TestCobrowseTaskAckRemovesPrivateStreamEntry(t *testing.T) {
 	}
 }
 
+func TestContainerJobsRemovePrivateStreamEntryAtTerminalDelivery(t *testing.T) {
+	kinds := []string{
+		JobTypeContainerCreate, JobTypeContainerStart, JobTypeContainerStop,
+		JobTypeContainerExec, JobTypeContainerFileList, JobTypeContainerFileRead,
+		JobTypeContainerFileWrite, JobTypeContainerUsage, JobTypeContainerExport,
+		JobTypeContainerImport, JobTypeContainerDestroy,
+	}
+	for _, mode := range []string{"ack", "fail", "max_attempts"} {
+		t.Run(mode, func(t *testing.T) {
+			raw, url := fileFetchDisposableRedis(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			queue := "jobs:v1:privacy:node:fixture"
+			cfg := RedisSourceConfig{URL: url, QueueName: queue, ConsumerGroup: "workers", BlockMs: 1, LogFn: func(string, string) {}}
+			if mode == "max_attempts" {
+				cfg.MaxAttempts = 1
+			}
+			source := NewRedisSource(cfg)
+			if err := source.Connect(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			for _, kind := range kinds {
+				id := enqueueTestJob(t, raw, queue, map[string]any{
+					"jobId": "synthetic", "type": kind,
+					"payload": `{"key_b64":"synthetic-secret","content_b64":"synthetic-private-bytes"}`,
+				})
+				job, err := source.Next(ctx)
+				if err != nil {
+					t.Fatalf("%s delivery: %v", kind, err)
+				}
+				if mode == "max_attempts" {
+					if job != nil {
+						t.Fatalf("%s max-attempts delivery reached a handler", kind)
+					}
+				} else {
+					if job == nil || job.Type != kind {
+						t.Fatalf("%s delivery was lost", kind)
+					}
+					if mode == "fail" {
+						err = source.Fail(ctx, job, errors.New("synthetic failure"), nil)
+					} else {
+						err = source.Ack(ctx, job)
+					}
+					if err != nil {
+						t.Fatalf("%s terminal delivery: %v", kind, err)
+					}
+				}
+				if rows, err := raw.XRange(ctx, queue, id, id).Result(); err != nil || len(rows) != 0 {
+					t.Fatalf("%s retained private stream entry after %s: %v", kind, mode, err)
+				}
+			}
+		})
+	}
+}
+
 // This starts an isolated real Redis process with no TCP listener or persistence.
 // It never contacts a node or an operator's Redis instance.
 func fileFetchDisposableRedis(t *testing.T) (*goredis.Client, string) {

@@ -44,6 +44,7 @@ import (
 const (
 	CobrowseSessionActionStart          = "start"
 	CobrowseSessionActionStatus         = "status"
+	CobrowseSessionActionResult         = "action_result"
 	CobrowseSessionActionStop           = "stop"
 	CobrowseSessionActionListDownloads  = "list_downloads"
 	CobrowseSessionActionReadDownload   = "read_download"
@@ -76,6 +77,9 @@ const (
 	// CobrowseSessionActionFill fills up to 50 fields in one job
 	// (platform.BatchFillV1); see parseFillAction for the payload.
 	CobrowseSessionActionFill = "fill"
+	// CobrowseSessionActionNetworkRead pages the session's redacted request log
+	// (platform.NetworkCaptureV1).
+	CobrowseSessionActionNetworkRead = "network_read"
 	// Driver arbitration actions (issue #978): hand a session's scripting
 	// control to the human, or return it to the agent.
 	CobrowseSessionActionHandoff = "handoff"
@@ -141,13 +145,30 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 	if mgr == nil {
 		mgr = platform.GetCobrowseSessionManager()
 	}
+	if actionID, present := job.Payload["action_id"]; present && job.Payload["action"] != CobrowseSessionActionResult {
+		if job.Payload["action"] != CobrowseSessionActionClick {
+			return nil, fmt.Errorf("action_id is unsupported for this action")
+		}
+		return mgr.RunActionOnce(job.Payload["session_id"], actionID, job.Payload,
+			func() ([]byte, error) { return h.executeWithManager(ctx, job, mgr) })
+	}
+	return h.executeWithManager(ctx, job, mgr)
+}
+
+func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.Job, mgr *platform.CobrowseSessionManager) ([]byte, error) {
 	action, id, target := job.Payload["action"], job.Payload["session_id"], job.Payload["target_id"]
 	tracked := id != "" && mgr.SessionTargetsEnabled(id)
 	var out []byte
 	var err error
 	run := func() error { out, err = h.execute(ctx, job, mgr); return err }
 	switch action {
-	case CobrowseSessionActionNavigate, CobrowseSessionActionClick, CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll, CobrowseSessionActionHandoff, CobrowseSessionActionResume, CobrowseSessionActionFill:
+	case CobrowseSessionActionNavigate, CobrowseSessionActionClick, CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll, CobrowseSessionActionFill:
+		if id != "" && (tracked || target != "" || job.Payload["approval"] != "" || mgr.SessionEffectGuardRequested(id)) {
+			err = mgr.WithEffectActionApproval(id, target, job.Payload["approval"], run)
+		} else {
+			err = run()
+		}
+	case CobrowseSessionActionHandoff, CobrowseSessionActionResume:
 		if id != "" && (tracked || target != "") {
 			err = mgr.WithTargetAssertion(id, target, run)
 		} else {
@@ -251,12 +272,32 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		}
 		features = append(features, platform.BatchFillV1)
 		out := map[string]any{}
+		out["profile_isolation"] = platform.ProfileIsolation()
 		out["features"] = h.sealedCapabilities(ctx, out, features)
 		return json.Marshal(out)
 	case CobrowseSessionActionUnlockChallenge:
 		return h.unlockChallenge(job)
 	case CobrowseSessionActionStart:
 		return startSession(mgr, job)
+	case CobrowseSessionActionResult:
+		id, actionID := job.Payload["session_id"], job.Payload["action_id"]
+		if id == "" || actionID == "" {
+			return nil, fmt.Errorf("action_result requires session_id and action_id")
+		}
+		result, actionErr, found, pending, err := mgr.ActionResult(id, actionID)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return json.Marshal(map[string]any{"found": false, "reason": "missing_or_evicted"})
+		}
+		if pending {
+			return json.Marshal(map[string]any{"found": true, "pending": true})
+		}
+		if actionErr != nil {
+			return json.Marshal(map[string]any{"found": true, "error": actionErr.Error()})
+		}
+		return json.Marshal(map[string]any{"found": true, "result": json.RawMessage(result)})
 
 	case CobrowseSessionActionStatus:
 		// With a session_id, report that one session. Without, list every session --
@@ -284,6 +325,17 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		return json.Marshal(schema)
+
+	case CobrowseSessionActionNetworkRead:
+		id, since, limit, err := parseNetworkRead(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		page, err := mgr.NetworkRead(id, since, limit)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(page)
 
 	case CobrowseSessionActionListDownloads:
 		id := job.Payload["session_id"]
@@ -732,6 +784,27 @@ func parseExtractMaxChars(payload map[string]string) (int, error) {
 		return 0, fmt.Errorf("extract 'max_chars' must be a non-negative integer")
 	}
 	return n, nil
+}
+
+// parseNetworkRead validates a network_read payload: session_id, and the
+// optional since_seq and limit.
+func parseNetworkRead(payload map[string]string) (string, uint64, int, error) {
+	id, since, limit := payload["session_id"], uint64(0), platform.DefaultNetworkReadLimit
+	if id == "" {
+		return "", 0, 0, fmt.Errorf("network_read requires a 'session_id' field")
+	}
+	var err error
+	if raw := payload["since_seq"]; raw != "" {
+		if since, err = strconv.ParseUint(raw, 10, 64); err != nil {
+			return "", 0, 0, fmt.Errorf("network_read 'since_seq' must be a non-negative integer")
+		}
+	}
+	if raw := payload["limit"]; raw != "" {
+		if limit, err = strconv.Atoi(raw); err != nil || limit < 1 {
+			return "", 0, 0, fmt.Errorf("network_read 'limit' must be a positive integer")
+		}
+	}
+	return id, since, limit, nil
 }
 
 // parseAttrNames splits the extract action's optional "attrs" field (a

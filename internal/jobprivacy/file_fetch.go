@@ -11,7 +11,12 @@ import (
 const FileFetch = "FILE_FETCH"
 const ObjectPull = "OBJECT_PULL"
 
-func IsPrivatePayload(kind string) bool { return kind == FileFetch || kind == ObjectPull }
+// FileWriteChunk carries raw file bytes in its content field.
+const FileWriteChunk = "FILE_WRITE_CHUNK"
+
+func IsPrivatePayload(kind string) bool {
+	return kind == FileFetch || kind == ObjectPull || kind == FileWriteChunk || strings.HasPrefix(kind, "CONTAINER_")
+}
 
 // LaneOperation's send payload carries literal text for an agent pane
 // (citadel-cli#1659). It is user content, so it is dropped from every retained
@@ -183,6 +188,12 @@ func Retained(kind string, payload map[string]any) (map[string]any, bool) {
 	return payload, false
 }
 
+// OmitPayload identifies envelopes whose diagnostic forms must omit decoded
+// payloads, original bytes and raw source fields. It never changes execution.
+func OmitPayload(kind string) bool {
+	return IsPrivatePayload(kind)
+}
+
 const MediaGenerate = "MEDIA_GENERATE"
 
 const privateMediaDiagnostic = "MEDIA_GENERATE input diagnostics omitted"
@@ -196,8 +207,8 @@ func IsPrivateMedia(kind string, payload map[string]any) bool {
 }
 
 // Payload is for retention/diagnostics only, never execution or redispatch.
-// It drops FILE_FETCH and private-media payloads entirely and removes the node
-// passcode field from every other job. Execution authority is never mutated.
+// It drops private file, container and media payloads entirely, and removes
+// the node passcode from other jobs. Execution authority is never mutated.
 func Payload(kind string, payload map[string]any) map[string]any {
 	if IsPrivatePayload(kind) || IsPrivateMedia(kind, payload) {
 		return nil
@@ -209,6 +220,9 @@ func Payload(kind string, payload map[string]any) map[string]any {
 // Text omits private-media diagnostics entirely. Other jobs retain the existing
 // reflected delivery-credential/passcode redaction and safe-reason behavior.
 func Text(kind string, payload map[string]any, text string) string {
+	if strings.HasPrefix(kind, "CONTAINER_") {
+		return "typed container operation failed"
+	}
 	if kind == CobrowseTask {
 		return "cobrowse task details redacted"
 	}
@@ -232,6 +246,9 @@ func Text(kind string, payload map[string]any, text string) string {
 		}
 		if rawURL, ok := payload["url"].(string); ok && rawURL != "" {
 			text = replaceAll(text, rawURL)
+		}
+		if content, ok := payload["content"].(string); ok && content != "" {
+			text = replaceAll(text, content)
 		}
 	}
 	if kind == LaneOperation {
@@ -298,6 +315,15 @@ func (e *redactedError) Unwrap() error {
 }
 
 // Error preserves classification/unwrapping and exposes only redacted text.
+// StaticError is implemented by errors whose text is fixed by code and never
+// carries payload data, such as a node posture refusal. Error keeps them as is,
+// so a typed refusal reason survives on job types whose other errors are
+// replaced wholesale.
+type StaticError interface {
+	error
+	StaticText() bool
+}
+
 func Error(kind string, payload map[string]any, err error) error {
 	if err == nil {
 		return nil
@@ -310,6 +336,10 @@ func Error(kind string, payload map[string]any, err error) error {
 	}
 	if IsPrivateMedia(kind, payload) {
 		return &redactedError{unwrap: func() error { return err }, text: privateMediaDiagnostic}
+	}
+	var static StaticError
+	if errors.As(err, &static) && static.StaticText() {
+		return err
 	}
 	if CobrowseInputField(kind, payload) != "" {
 		return &redactedError{unwrap: func() error { return err }, text: safeCobrowseInputError(err)}

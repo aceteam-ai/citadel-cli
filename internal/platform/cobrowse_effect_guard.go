@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
@@ -21,6 +22,9 @@ const effectAttributionWindow = 5 * time.Second
 
 var errEffectWatcherUnavailable = errors.New("browser effect guard is unavailable")
 
+var ErrEffectGuardUnavailable = errors.New("effect_guard_unavailable")
+var ErrEffectPending = errors.New("effect_pending")
+
 // ErrEffectGuardGap requires the caller to use individual action approval.
 var ErrEffectGuardGap = errors.New("browser effect guard cannot cover this page; use individual action approval")
 
@@ -29,6 +33,7 @@ type effectWatcher struct {
 	proxy   *browserurl.EgressGuard
 	table   *effectguard.HeldTable
 	session *cobrowseSession
+	capture *networkCapture
 	onFatal func()
 	writeMu sync.Mutex
 	nextID  atomic.Int64
@@ -68,7 +73,7 @@ func startEffectWatcher(s *cobrowseSession, proc *cobrowseProc, proxy *browserur
 	if !strings.HasPrefix(wsURL, prefix) || (proc.browserID != "" && wsURL != prefix+proc.browserID) {
 		return nil, errCDPImpostor
 	}
-	ws, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	ws, _, err := cdppipe.Dialer().DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("effect guard browser attach: %w", err)
 	}
@@ -78,7 +83,7 @@ func startEffectWatcher(s *cobrowseSession, proc *cobrowseProc, proxy *browserur
 		_ = ws.Close()
 		return nil, err
 	}
-	w := &effectWatcher{ws: ws, proxy: proxy, table: table, session: s, onFatal: onFatal, done: make(chan struct{}), ready: make(chan struct{}), failure: make(chan error, 1)}
+	w := &effectWatcher{ws: ws, proxy: proxy, table: table, session: s, capture: newNetworkCapture(), onFatal: onFatal, done: make(chan struct{}), ready: make(chan struct{}), failure: make(chan error, 1)}
 	go w.readLoop()
 	go w.expireLoop()
 	if _, err := w.send("Target.setAutoAttach", "", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}); err != nil {
@@ -258,6 +263,11 @@ func (w *effectWatcher) readLoop() {
 			w.fail(fmt.Errorf("%w: %s", ErrEffectGuardGap, msg.Method))
 			return
 		}
+		if strings.HasPrefix(msg.Method, "Network.") {
+			// Passive: no other Network event takes part in a guard decision.
+			w.capture.observe(msg.SessionID, msg.Method, msg.Params)
+			continue
+		}
 		switch msg.Method {
 		case "Target.attachedToTarget":
 			var p struct {
@@ -322,16 +332,18 @@ func (w *effectWatcher) readLoop() {
 			}
 			delete(rootFrame, p.SessionID)
 			delete(targetType, p.SessionID)
+			w.capture.detach(p.SessionID)
 		case "Fetch.requestPaused":
 			var p struct {
 				RequestID    string `json:"requestId"`
 				FrameID      string `json:"frameId"`
 				ResourceType string `json:"resourceType"`
 				Request      struct {
-					Method      string `json:"method"`
-					URL         string `json:"url"`
-					PostData    string `json:"postData"`
-					HasPostData bool   `json:"hasPostData"`
+					Method      string                     `json:"method"`
+					URL         string                     `json:"url"`
+					PostData    string                     `json:"postData"`
+					HasPostData bool                       `json:"hasPostData"`
+					Headers     map[string]json.RawMessage `json:"headers"`
 				} `json:"request"`
 			}
 			if json.Unmarshal(msg.Params, &p) != nil || p.RequestID == "" {
@@ -341,6 +353,7 @@ func (w *effectWatcher) readLoop() {
 			root, known := rootFrame[msg.SessionID]
 			facts := effectguard.RequestFacts{
 				Method: p.Request.Method, URL: p.Request.URL, ResourceType: p.ResourceType,
+				ContentType:   effectContentType(p.Request.Headers),
 				HasBody:       p.Request.HasPostData || p.Request.PostData != "",
 				TopLevel:      p.ResourceType == "Document" && targetType[msg.SessionID] == "page" && p.FrameID == root,
 				TopLevelKnown: known && p.FrameID != "" && p.ResourceType != "", GrantedSites: w.session.effectSites,
@@ -348,9 +361,10 @@ func (w *effectWatcher) readLoop() {
 			params := map[string]any{"requestId": p.RequestID}
 			w.session.mu.Lock()
 			viewerHasControl := w.session.viewerHasControlLocked()
+			humanUntil := w.session.effectHumanUntil
 			w.session.mu.Unlock()
 			decision := effectguard.Classify(facts)
-			if viewerHasControl && decision != effectguard.Refuse {
+			if passHumanApprovedEffect(viewerHasControl, humanUntil, time.Now(), decision) {
 				// The human drives: their own requests are not held. A request
 				// the classifier refuses (ping, reports, non-web schemes) stays
 				// refused, so a timer planted before the handoff cannot use it.
@@ -389,6 +403,21 @@ func (w *effectWatcher) readLoop() {
 	}
 }
 
+func effectContentType(headers map[string]json.RawMessage) string {
+	var contentType string
+	found := false
+	for name, raw := range headers {
+		if !strings.EqualFold(name, "Content-Type") {
+			continue
+		}
+		if found || json.Unmarshal(raw, &contentType) != nil {
+			return ""
+		}
+		found = true
+	}
+	return contentType
+}
+
 func (w *effectWatcher) generation() uint64 {
 	w.session.mu.Lock()
 	defer w.session.mu.Unlock()
@@ -399,7 +428,48 @@ func (s *cobrowseSession) noteEffectDispatch() {
 	s.mu.Lock()
 	if s.effectWatcher != nil {
 		s.effectActionUntil = time.Now().Add(effectAttributionWindow)
+		if s.effectApproval == "human" {
+			s.effectHumanUntil = s.effectActionUntil
+		}
 	}
+	s.mu.Unlock()
+}
+
+// beginEffectAction refuses before browser input when a requested guard is not
+// armed or another effect awaits a human. The caller holds actionMu until the
+// action returns so its approval cannot be borrowed by a concurrent job.
+func (s *cobrowseSession) beginEffectAction(approval string) error {
+	if approval != "" && approval != "effect_guard" && approval != "human" {
+		return fmt.Errorf("unsupported browser action approval %q", approval)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.effectWanted {
+		if approval == "effect_guard" {
+			return ErrEffectGuardUnavailable
+		}
+		return nil
+	}
+	w := s.effectWatcher
+	if w == nil || w.closed.Load() || !w.armed.Load() || s.effectGap {
+		return ErrEffectGuardUnavailable
+	}
+	if len(w.table.List(time.Now())) != 0 {
+		return ErrEffectPending
+	}
+	if approval == "" {
+		approval = "effect_guard"
+	}
+	s.effectApproval = approval
+	if approval != "human" {
+		s.effectHumanUntil = time.Time{}
+	}
+	return nil
+}
+
+func (s *cobrowseSession) endEffectAction() {
+	s.mu.Lock()
+	s.effectApproval = ""
 	s.mu.Unlock()
 }
 
@@ -407,6 +477,10 @@ func (w *effectWatcher) attributed(now time.Time) bool {
 	w.session.mu.Lock()
 	defer w.session.mu.Unlock()
 	return now.Before(w.session.effectActionUntil)
+}
+
+func passHumanApprovedEffect(viewerHasControl bool, humanUntil, now time.Time, decision effectguard.Decision) bool {
+	return decision != effectguard.Refuse && (viewerHasControl || now.Before(humanUntil))
 }
 
 func (w *effectWatcher) denyHeld() {
@@ -439,6 +513,30 @@ func browserInternalPausedTarget(targetType, rawURL string) bool {
 // ErrEffectNoViewer refuses a decision that does not come from an attached
 // viewer.
 var ErrEffectNoViewer = errors.New("held effect decision requires an attached viewer")
+
+// ViewerHeldEffects returns a separate preview only while the current session
+// has an attached viewer and a healthy guard. SessionStatus and audit never
+// call this method and retain their origin-only held summaries.
+func (m *CobrowseSessionManager) ViewerHeldEffects(sessionID string) ([]effectguard.ViewerHeldRequest, bool) {
+	m.mu.Lock()
+	s := m.sessions[sessionID]
+	m.mu.Unlock()
+	if s == nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.effectWatcher
+	if s.state != SessionAttached || s.proc == nil || s.effectGap || s.explicitHandoff || w == nil || w.closed.Load() || !w.armed.Load() {
+		return nil, false
+	}
+	select {
+	case <-s.proc.exited:
+		return nil, false
+	default:
+	}
+	return w.table.ViewerList(time.Now(), s.generation), true
+}
 
 // HumanDecideEffect resolves one browser-paused request. It is the only way a
 // held effect is released, and its only caller is the viewer stream adapter

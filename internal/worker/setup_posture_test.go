@@ -16,7 +16,7 @@ var wantSetupPostureAllowed = []string{
 	JobTypeApplyDeviceConfig, JobTypeAgentUpdate, JobTypeWorkerControl,
 	JobTypeShellCommand,
 	JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2,
-	JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileEdit,
+	JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileWriteChunk, JobTypeFileEdit,
 	JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch,
 }
 
@@ -29,6 +29,10 @@ var wantSetupPostureRefused = []string{
 	JobTypeExtraction, JobTypeHTTPProxy, JobTypeWebFetch,
 	JobTypeServiceStart, JobTypeServiceStop, JobTypeServiceStatus,
 	JobTypeSandboxSuspend, JobTypeSandboxResume, JobTypeModelCachePull, JobTypeModelCacheEvict,
+	// Typed container jobs start and run software on the PC.
+	JobTypeContainerCreate, JobTypeContainerStart, JobTypeContainerStop, JobTypeContainerExec,
+	JobTypeContainerFileList, JobTypeContainerFileRead, JobTypeContainerFileWrite, JobTypeContainerUsage,
+	JobTypeContainerExport, JobTypeContainerImport, JobTypeContainerDestroy,
 	JobTypeIOSBuild, JobTypeAndroidBuild, JobTypeGomobileBuild,
 	JobTypeFileScreenshot, JobTypeVNCScreenshot, JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions,
 	JobTypeCobrowse, JobTypeCobrowseTask, JobTypeTranscribeAudio, JobTypeSynthesizeSpeech, JobTypeSynthesizeSpeechStream, JobTypeMediaGenerate,

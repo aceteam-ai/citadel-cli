@@ -58,12 +58,24 @@ var SanottsCompose string
 //go:embed compose/granite-docling.yml
 var GraniteDoclingCompose string
 
+//go:embed compose/llamampere.yml
+var LlamAmpereCompose string
+
 // BonsaiDockerfile is the build-context Dockerfile for the bonsai service. It is
 // materialized to <config>/services/bonsai/Dockerfile (see WriteAuxFiles) so the
 // compose `build.context: ./bonsai` resolves on the node.
 //
 //go:embed compose/bonsai/Dockerfile
 var BonsaiDockerfile string
+
+//go:embed compose/basalt.yml
+var BasaltCompose string
+
+// BasaltDockerfile is the build-context Dockerfile for the basalt service; its
+// header says what it pins (citadel-cli#2613).
+//
+//go:embed compose/basalt/Dockerfile
+var BasaltDockerfile string
 
 // ServiceMap provides a lookup for pre-packaged service compose files. It is
 // the host-default slice of EngineVariants (services/variants.go): on darwin it
@@ -106,6 +118,9 @@ func buildServiceMap(goos string) map[string]string {
 var ServiceAuxFiles = map[string]map[string]string{
 	"bonsai": {
 		filepath.Join("bonsai", "Dockerfile"): BonsaiDockerfile,
+	},
+	"basalt": {
+		filepath.Join("basalt", "Dockerfile"): BasaltDockerfile,
 	},
 	"unlimited-ocr": {
 		filepath.Join("unlimited-ocr", "Dockerfile"): UnlimitedOCRDockerfile,

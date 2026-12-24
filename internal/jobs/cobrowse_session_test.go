@@ -42,10 +42,39 @@ func TestCobrowseSession_AdvertisesEgressGuard(t *testing.T) {
 	t.Fatalf("egress_guard missing from capabilities: %v", got.Features)
 }
 
+func TestCobrowseSession_ReportsProfileIsolation(t *testing.T) {
+	out, err := runSession(t, map[string]string{"action": "capabilities"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	// The pipe alone does not isolate a profile from the node's own user, so
+	// the platform must keep showing its warning.
+	if got["profile_isolation"] != "none" {
+		t.Fatalf("profile_isolation = %v, want none", got["profile_isolation"])
+	}
+}
+
 func TestCobrowseSession_UnknownAction(t *testing.T) {
 	_, err := runSession(t, map[string]string{"action": "frobnicate"})
 	if err == nil {
 		t.Fatal("expected error for unknown action")
+	}
+}
+
+func TestCobrowseSession_ActionResultRejectsMissingOrInvalidKey(t *testing.T) {
+	for _, payload := range []map[string]string{
+		{"action": CobrowseSessionActionResult, "session_id": "cb-missing"},
+		{"action": CobrowseSessionActionResult, "session_id": "cb-missing", "action_id": "bad/key"},
+		{"action": CobrowseSessionActionClick, "session_id": "cb-missing", "action_id": "bad/key", "selector": "#go"},
+		{"action": CobrowseSessionActionType, "session_id": "cb-missing", "action_id": "key-1", "text": "private"},
+	} {
+		if _, err := runSession(t, payload); err == nil {
+			t.Fatalf("unsafe action id accepted: %v", payload["action"])
+		}
 	}
 }
 

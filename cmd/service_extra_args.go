@@ -115,16 +115,51 @@ func requireComposeConsumesExtraArgs(serviceName, composeFilePath string) error 
 // override are injected so the start-path contract is testable without probing
 // the host (aceteam-ai/citadel-cli#2218).
 func requireComposeConsumesExtraArgsForHost(serviceName, composeFilePath, goos string, gpuCount func() int, override string) error {
+	ok, err := composeConsumesForHost(serviceName, composeFilePath, goos, gpuCount, override, func(content string) bool {
+		return svcports.ComposeConsumesExtraArgs(content, serviceName)
+	})
+	if err != nil || ok {
+		return err
+	}
+	return fmt.Errorf("extra_args is set but %s does not reference its extra-args variable (a hand-edited compose file); remove the edit so citadel can re-materialize it, or remove extra_args", filepath.Base(composeFilePath))
+}
+
+// requireComposeConsumesMemoryLimit makes sure the compose file about to be
+// used sets mem_limit and memswap_limit from the service's memory-cap variable
+// (aceteam-ai/citadel-cli#2171); a file that does not would silently run the
+// engine uncapped, or capped with swap. Same stale-template upgrade and
+// hand-edit refusal as requireComposeConsumesExtraArgs.
+func requireComposeConsumesMemoryLimit(serviceName, composeFilePath string) error {
+	return requireComposeConsumesMemoryLimitForHost(serviceName, composeFilePath, runtime.GOOS,
+		platform.NvidiaGPUCountForCompose, resolveNodeDirOverride())
+}
+
+// requireComposeConsumesMemoryLimitForHost is the hermetic core of
+// requireComposeConsumesMemoryLimit.
+func requireComposeConsumesMemoryLimitForHost(serviceName, composeFilePath, goos string, gpuCount func() int, override string) error {
+	ok, err := composeConsumesForHost(serviceName, composeFilePath, goos, gpuCount, override, func(content string) bool {
+		return svcports.ComposeConsumesMemoryLimit(content, serviceName)
+	})
+	if err != nil || ok {
+		return err
+	}
+	return fmt.Errorf("memory_limit is set but %s does not set mem_limit and memswap_limit from its memory-cap variable (a hand-edited compose file); remove the edit so citadel can re-materialize it, or remove memory_limit", filepath.Base(composeFilePath))
+}
+
+// composeConsumesForHost reports whether the compose file satisfies consumes,
+// first upgrading an unedited stale template of an embedded service in place.
+// A false result with a nil error means the file is genuinely hand-edited.
+func composeConsumesForHost(serviceName, composeFilePath, goos string, gpuCount func() int, override string, consumes func(content string) bool) (bool, error) {
 	read := func() (string, error) {
 		data, err := os.ReadFile(composeFilePath)
 		return string(data), err
 	}
 	content, err := read()
 	if err != nil {
-		return fmt.Errorf("cannot read %s: %w", composeFilePath, err)
+		return false, fmt.Errorf("cannot read %s: %w", composeFilePath, err)
 	}
-	if svcports.ComposeConsumesExtraArgs(content, serviceName) {
-		return nil
+	if consumes(content) {
+		return true, nil
 	}
 	if isEmbeddedService(serviceName) && filepath.Base(composeFilePath) == serviceName+".yml" &&
 		filepath.Base(filepath.Dir(composeFilePath)) == "services" {
@@ -142,15 +177,15 @@ func requireComposeConsumesExtraArgsForHost(serviceName, composeFilePath, goos s
 			}
 			for _, candidate := range candidates {
 				if _, err := compose.RefreshStaleKnownCompose(composeFilePath, serviceName, candidate, override); err != nil {
-					return fmt.Errorf("refresh stale compose file for %s: %w", serviceName, err)
+					return false, fmt.Errorf("refresh stale compose file for %s: %w", serviceName, err)
 				}
-				if content, err = read(); err == nil && svcports.ComposeConsumesExtraArgs(content, serviceName) {
-					return nil
+				if content, err = read(); err == nil && consumes(content) {
+					return true, nil
 				}
 			}
 		}
 	}
-	return fmt.Errorf("extra_args is set but %s does not reference its extra-args variable (a hand-edited compose file); remove the edit so citadel can re-materialize it, or remove extra_args", filepath.Base(composeFilePath))
+	return false, nil
 }
 
 // extraArgsSection prints one labeled block of the sorted entries whose

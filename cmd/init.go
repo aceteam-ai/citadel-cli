@@ -191,11 +191,36 @@ and system user configuration (requires sudo).`,
 			Debug("cleared saved config (network state preserved for IP retention)")
 		}
 
+		// Never trust a saved credential the server has rejected, and never
+		// reuse one for --new-device (citadel-cli#2431): either way, discard it
+		// and go straight to device authorization.
+		credState := savedCredentialNone
+		if authkey == "" && !initNewDevice && !initRelogin {
+			credState = checkSavedDeviceCredential(context.Background(), getDeviceConfigFromFile(), authServiceURL, probeDeviceCredential)
+		}
+		forceSignIn, reauthReason := initReauthDecision(authkey != "", initNewDevice, credState)
+		// tsnet resumes saved state unless told to log in with the new key.
+		replaceSavedState := false
+		if forceSignIn {
+			replaceSavedState = network.HasState()
+			if replaceSavedState {
+				if err := grantEnrollmentPrecheck(); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ %s, but %v\n", reauthReason, err)
+					os.Exit(1)
+				}
+			}
+			fmt.Println(reauthReason)
+			if network.IsGlobalConnected() {
+				_ = network.Disconnect()
+			}
+			clearSavedConfig()
+		}
+
 		Debug("checking network status...")
 		Debug("IsGlobalConnected: %v", network.IsGlobalConnected())
 		Debug("HasState: %v", network.HasState())
 
-		choice, key, err := nexus.GetNetworkChoice(authkey)
+		choice, key, err := nexus.GetNetworkChoiceOpts(authkey, forceSignIn)
 		Debug("network choice: %s", choice)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "❌ Canceled: %v\n", err)
@@ -320,7 +345,7 @@ and system user configuration (requires sudo).`,
 			reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, deviceEnrollmentHostname(deviceAuthResult, nodeName))
 
 			fmt.Printf("Connecting as '%s'...\n", nodeName)
-			if err := connectToNetworkAs(nodeName, deviceEnrollmentHostname(deviceAuthResult, nodeName), deviceAuthResult.Token.Authkey); err != nil {
+			if err := connectToNetworkAsOpts(nodeName, deviceEnrollmentHostname(deviceAuthResult, nodeName), deviceAuthResult.Token.Authkey, replaceSavedState); err != nil {
 				fmt.Fprintf(os.Stderr, "❌ Failed to connect to network: %v\n", err)
 				os.Exit(1)
 			}
@@ -789,6 +814,7 @@ func initialServiceOptionsForHost(goos string, gpuCount func() int, serving func
 		"vllm (High-throughput OpenAI-compatible API)",
 		"ollama (General purpose, easy to use)",
 		"llamacpp (Versatile GGUF server)",
+		"llamampere (GGUF server for NVIDIA RTX 30 series)",
 		"extraction (Entity/relation extraction, CPU-only)",
 		"diffusers (Text-to-image generation, GPU)",
 	} {
@@ -1366,6 +1392,10 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 		return fmt.Errorf("config verification failed after write: %w", err)
 	}
 
+	// Record which machine this credential belongs to, so a later copy of the
+	// disk on another machine is detectable (citadel-cli#2432).
+	recordEnrollmentMachine(globalConfigDir, time.Now())
+
 	// Fix ownership of the node config dir after a successful write (citadel-cli
 	// #878, follow-up to #845/#877): when this runs as root (e.g. `sudo citadel
 	// init` re-auth in the NetChoiceVerified branch, where Connect() is NOT
@@ -1730,11 +1760,15 @@ func runAsUser(username string, cmdString string) *exec.Cmd {
 	// commands run during Linux provisioning need that runtime directory too.
 	if platform.IsLinux() {
 		if owner, err := user.Lookup(username); err == nil {
-			return exec.Command("sudo", "-H", "-u", username, "env",
+			cmd := exec.Command("sudo", "-H", "-u", username, "env",
 				"-u", "SUDO_USER", "-u", "SUDO_UID", "-u", "SUDO_GID",
 				"XDG_RUNTIME_DIR=/run/user/"+owner.Uid,
 				"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/"+owner.Uid+"/bus",
 				"sh", "-c", cmdString)
+			// Run from the owner's home, not the caller's working directory,
+			// which the owner may be unable to enter (Podman then refuses).
+			cmd.Dir = owner.HomeDir
+			return cmd
 		}
 	}
 	// On macOS, use sudo to run as the original user.

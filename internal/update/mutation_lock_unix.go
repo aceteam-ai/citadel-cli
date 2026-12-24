@@ -180,6 +180,10 @@ func (l *mutationLock) Release() error {
 	return closeErr
 }
 
+func createStageFile(dir string, _ installedIdentity) (*os.File, error) {
+	return os.CreateTemp(dir, ".citadel-update-stage-")
+}
+
 func setStageOwner(file *os.File, identity installedIdentity) error {
 	if err := file.Chown(int(identity.uid), int(identity.gid)); err != nil {
 		return fmt.Errorf("preserve installed executable ownership: %w", err)
