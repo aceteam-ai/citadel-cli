@@ -177,3 +177,19 @@ func (b taskSessionBrowser) Extract(ctx context.Context, id, selector string) (s
 	}
 	return result, err
 }
+
+// taskScrollPoint is where the wheel event lands. The session manager scrolls
+// the nearest scrollable container under that point, else the page itself.
+const taskScrollPoint = 1.0
+
+func (b taskSessionBrowser) Scroll(ctx context.Context, id string, dy float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	x, y := taskScrollPoint, taskScrollPoint
+	_, err := b.manager.Scroll(id, "", &x, &y, 0, dy)
+	if errors.Is(err, platform.ErrHandedOff) {
+		return cobrowsetask.ErrNeedsHuman
+	}
+	return err
+}

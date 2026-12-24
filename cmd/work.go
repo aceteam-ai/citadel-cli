@@ -3433,8 +3433,10 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			}); err != nil {
 				// A GPU admission refusal leaves this one service down by
 				// design: a skip, not a failure.
+				// So is a GPU the engine's build does not support.
 				var refused *jobs.GPUAdmissionError
-				if errors.As(err, &refused) {
+				var unavailable *cudaServiceUnavailableError
+				if errors.As(err, &refused) || errors.As(err, &unavailable) {
 					skipped++
 					fmt.Printf("   - Not starting %s: %v\n", service.Name, err)
 					continue

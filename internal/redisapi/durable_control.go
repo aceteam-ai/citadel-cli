@@ -25,6 +25,16 @@ const durableControlReplyLimit = 4096
 const maxDurableLeaseMillis = 300000
 const maxDurableEpoch = 1<<53 - 1
 
+// MaxDurableResultBytes is the durable-results-v1 hard bound on the serialized
+// terminal body a node uploads for one dispatch. The worker checks it before
+// asking for completion and substitutes a small typed failure for a larger
+// result, so an oversize output never commits as a success with missing bytes.
+const MaxDurableResultBytes = 96 << 20
+
+// DurableResultTooLargeCode is the terminal error code committed in place of a
+// result whose serialized body exceeds MaxDurableResultBytes.
+const DurableResultTooLargeCode = "result_too_large"
+
 var errQueueProtocolMismatch = errors.New("queue protocol mismatch")
 
 var ErrDurableDelivery = errors.New("durable delivery refused or unconfirmed")
@@ -143,7 +153,7 @@ func (c *Client) CompleteDelivery(ctx context.Context, claim *DeliveryClaim, env
 	if err != nil {
 		return err
 	}
-	if len(envelope) == 0 || len(envelope) > 96<<20+1024 {
+	if len(envelope) == 0 || len(envelope) > MaxDurableResultBytes {
 		return ErrDurableDelivery
 	}
 	query := url.Values{"queue": {data.identity.Queue}, "messageId": {data.identity.MessageID}, "leaseEpoch": {strconv.FormatUint(data.identity.LeaseEpoch, 10)}}

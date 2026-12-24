@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
@@ -50,8 +51,20 @@ func defaultStoreRootFor(engine string) string {
 		return llamaCppCacheDirFn()
 	case "bonsai":
 		return defaultBonsaiCacheDir()
+	case "basalt":
+		return defaultBasaltCacheDir()
 	}
 	return ""
+}
+
+// defaultBasaltCacheDir is the Citadel-owned default ~/citadel-cache/basalt,
+// the directory services/compose/basalt.yml mounts at /models.
+func defaultBasaltCacheDir() string {
+	home, err := platform.UserHomeDir()
+	if err != nil {
+		return filepath.Join("citadel-cache", services.BasaltCacheDirName)
+	}
+	return filepath.Join(home, "citadel-cache", services.BasaltCacheDirName)
 }
 
 // modelStoreFor resolves an engine's store from the node manifest. It is the

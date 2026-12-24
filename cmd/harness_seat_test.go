@@ -219,11 +219,16 @@ func TestHarnessSeatCLILeavesSkipUnimplementedAndRetainsHPCPositiveList(t *testi
 		root.AddCommand(harness)
 		harness.AddCommand(seat)
 		seat.AddCommand(command)
-		if !isHarnessSeatCLI(command) || hpcProfileAllowsCommand(path) {
+		if !isHarnessLocalCLI(command) || hpcProfileAllowsCommand(path) {
 			t.Fatal("startup scope or HPC gate changed")
 		}
 	}
-	for _, path := range []string{"citadel harness", "citadel harness seat", "citadel harness seat probe", "citadel harness seat adopt", "citadel other seat list"} {
+	for path, want := range map[string]bool{
+		"citadel harness list": true,
+		"citadel harness":      false, "citadel harness seat": false, "citadel harness seat probe": false,
+		"citadel harness seat adopt": false, "citadel other seat list": false, "citadel other list": false,
+		"citadel harness list extra": false,
+	} {
 		root := &cobra.Command{Use: "citadel"}
 		parent := root
 		for _, name := range strings.Fields(path)[1:] {
@@ -231,10 +236,31 @@ func TestHarnessSeatCLILeavesSkipUnimplementedAndRetainsHPCPositiveList(t *testi
 			parent.AddCommand(command)
 			parent = command
 		}
-		if isHarnessSeatCLI(parent) {
-			t.Fatal("unknown path bypassed startup")
+		if isHarnessLocalCLI(parent) != want {
+			t.Fatalf("startup exemption scope changed for %q", path)
+		}
+		if hpcProfileAllowsCommand(path) {
+			t.Fatalf("HPC positive list admits %q", path)
 		}
 	}
+}
+
+// citadel-cli#2228: the read-only registry listing skips node startup (CA
+// trust, interrupted-update repair, update check) like the seat leaves.
+func TestHarnessListRootStartupDoesNotReadDeviceCredentialsOrRunUpdater(t *testing.T) {
+	t.Setenv(envProfile, "")
+	oldProfile := profileFlag
+	profileFlag = ""
+	t.Cleanup(func() { profileFlag = oldProfile })
+	oldConfig, oldUpdate := deviceConfigForCATrustFn, checkForUpdateOnStartupFn
+	t.Cleanup(func() { deviceConfigForCATrustFn = oldConfig; checkForUpdateOnStartupFn = oldUpdate })
+	deviceConfigForCATrustFn = func() *DeviceConfig { t.Fatal("harness list read device credentials"); return nil }
+	checkForUpdateOnStartupFn = func(bool) { t.Fatal("harness list started updater") }
+	command, _, err := rootCmd.Find([]string{"harness", "list"})
+	if err != nil || command.CommandPath() != "citadel harness list" {
+		t.Fatalf("harness list resolved to %v (%v)", command, err)
+	}
+	rootCmd.PersistentPreRun(command, nil)
 }
 
 func TestHarnessSeatCLIRootStartupDoesNotReadDeviceCredentialsOrRunUpdater(t *testing.T) {
