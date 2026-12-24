@@ -355,6 +355,17 @@ the time, from `timeout_ms` bounded by the job deadline; without it the batch ge
 budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
 yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
 
+`CobrowseSessionManager.SetDevice` owns `action=set_device` (status `device` and `device_presets`,
+`platform.DevicePresetsV1`, citadel-cli#2658): `devicePresets` is the fixed table and `desktop` clears all
+emulation, an explicit viewport included. A preset and `set_viewport` share one `emulation` value and one
+retained connection (`attachEmulation`), because Chrome ends an override when the connection that set it closes;
+each replaces the other, and `restoreEmulation` reapplies it after re-adoption. It belongs to one page:
+`deviceLocked` reports `desktop` while a popup is active. The page is not reloaded.
+`ScreenshotFullPage` owns `full_page: true` and `fullPageScale` its size bounds. `captureFullPage` must run on the
+retained connection when the page is emulated: a clipped capture from any other connection silently ends the
+emulation. Coordinates for click and scroll are in the status `viewport`, which on a page without a mobile
+viewport tag is wider than the image. `TestCobrowseRealBrowserDevicePresets` pins it on Linux and Windows.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is

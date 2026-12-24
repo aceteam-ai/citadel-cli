@@ -39,21 +39,26 @@ func (m *CobrowseSessionManager) SetViewport(id string, width, height int) (Cobr
 }
 
 // SetViewportForTarget serializes the resize with other scripted actions and
-// keeps the target assertion active through the page and driver fences.
+// keeps the target assertion active through the page and driver fences. It
+// replaces an active device preset.
 func (m *CobrowseSessionManager) SetViewportForTarget(id, target string, width, height int) (CobrowseSessionStatus, error) {
 	if err := ValidateCobrowseViewport(width, height); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	return m.setEmulation(id, target, emulation{width: width, height: height})
+}
+
+func (m *CobrowseSessionManager) setEmulation(id, target string, em emulation) (CobrowseSessionStatus, error) {
 	var status CobrowseSessionStatus
 	err := m.WithTargetAssertion(id, target, func() error {
-		var resizeErr error
-		status, resizeErr = m.setViewportAsserted(id, width, height)
-		return resizeErr
+		var err error
+		status, err = m.setEmulationAsserted(id, em)
+		return err
 	})
 	return status, err
 }
 
-func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height int) (CobrowseSessionStatus, error) {
+func (m *CobrowseSessionManager) setEmulationAsserted(id string, em emulation) (CobrowseSessionStatus, error) {
 	s, err := m.sessionForAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
@@ -64,132 +69,144 @@ func (m *CobrowseSessionManager) setViewportAsserted(id string, width, height in
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	s.emulationMu.Lock()
+	defer s.emulationMu.Unlock()
 	if err := s.fence(b.op, p); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	s.mu.Lock()
-	existingConn := s.viewportConn
-	samePage := existingConn != nil && (p.ws == "" || existingConn.target.WebSocketDebuggerURL == p.ws)
-	s.mu.Unlock()
-	if samePage && !existingConn.failed {
-		if _, err := existingConn.CallContext(b.act, "Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err == nil {
+	if em == (emulation{}) {
+		s.clearEmulation(b.act)
+		s.persistRecord()
+		s.markAction()
+		return s.statusCtx(b.op), nil
+	}
+	existingConn, current := s.emulationFor(p)
+	if existingConn != nil && !existingConn.failed {
+		if err := em.apply(b.act, existingConn, current.device != ""); err == nil {
 			if err := s.fence(b.op, p); err != nil {
 				return CobrowseSessionStatus{}, err
 			}
 			s.mu.Lock()
-			s.viewportWidth, s.viewportHeight = width, height
+			s.emulation = em
 			s.mu.Unlock()
 			s.persistRecord()
 			s.markAction()
 			return s.statusCtx(b.op), nil
 		}
 	}
-	if samePage {
-		s.mu.Lock()
-		oldCancel := s.viewportCancel
-		s.viewportConn, s.viewportCancel = nil, nil
-		s.viewportConfigured = false
-		s.viewportWidth, s.viewportHeight = 0, 0
-		s.mu.Unlock()
-		if oldCancel != nil {
-			oldCancel()
-		}
-		existingConn.Close()
+	if existingConn != nil {
+		s.dropEmulation()
 		s.persistRecord()
 		if err := b.act.Err(); err != nil {
 			return CobrowseSessionStatus{}, err
 		}
 	}
-	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
-	conn, err := openCDPConnWithLifetime(b.act, lifetimeCtx, p)
-	if err != nil {
-		lifetimeCancel()
+	if err := s.attachEmulation(b.act, p, em, func() error { return s.fence(b.op, p) }); err != nil {
 		return CobrowseSessionStatus{}, err
-	}
-	retain := false
-	defer func() {
-		if !retain {
-			lifetimeCancel()
-			conn.Close()
-		}
-	}()
-	if _, err := conn.CallContext(b.act, "Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err != nil {
-		return CobrowseSessionStatus{}, err
-	}
-	if err := s.fence(b.op, p); err != nil {
-		return CobrowseSessionStatus{}, err
-	}
-	s.mu.Lock()
-	previousConn, previousCancel := s.viewportConn, s.viewportCancel
-	s.viewportConn, s.viewportCancel = conn, lifetimeCancel
-	s.viewportConfigured = true
-	s.viewportWidth, s.viewportHeight = width, height
-	s.mu.Unlock()
-	retain = true
-	if previousCancel != nil {
-		previousCancel()
-	}
-	if previousConn != nil {
-		previousConn.Close()
 	}
 	s.persistRecord()
 	s.markAction()
 	return s.statusCtx(b.op), nil
 }
 
-func viewportOverride(width, height int) map[string]any {
-	return map[string]any{"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false}
-}
-
-// restoreViewport reattaches the CDP override after worker adoption. It
-// restores browser geometry already requested for this session, including
-// while the human driver has control.
-func (s *cobrowseSession) restoreViewport(width, height int) error {
-	if err := ValidateCobrowseViewport(width, height); err != nil {
+// attachEmulation applies em over a new connection to p's page and keeps that
+// connection: Chrome drops an override when the connection that set it closes.
+func (s *cobrowseSession) attachEmulation(ctx context.Context, p pin, em emulation, fence func() error) error {
+	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
+	conn, err := openCDPConnWithLifetime(ctx, lifetimeCtx, p)
+	if err != nil {
+		lifetimeCancel()
 		return err
 	}
-	s.actionMu.Lock()
-	defer s.actionMu.Unlock()
+	if err = em.apply(ctx, conn, false); err == nil && fence != nil {
+		err = fence()
+	}
+	if err != nil {
+		lifetimeCancel()
+		conn.Close()
+		return err
+	}
+	s.mu.Lock()
+	previousConn, previousCancel := s.viewportConn, s.viewportCancel
+	s.viewportConn, s.viewportCancel = conn, lifetimeCancel
+	s.emulation, s.emulationTarget = em, p.id
+	s.mu.Unlock()
+	if previousCancel != nil {
+		previousCancel()
+	}
+	if previousConn != nil {
+		previousConn.Close()
+	}
+	return nil
+}
+
+// emulationFor returns the retained connection and its override when they are
+// on p's page, or nil. The caller holds emulationMu.
+func (s *cobrowseSession) emulationFor(p pin) (*cdpConn, emulation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.viewportConn == nil || (p.ws != "" && s.viewportConn.target.WebSocketDebuggerURL != p.ws) {
+		return nil, emulation{}
+	}
+	return s.viewportConn, s.emulation
+}
+
+// dropEmulation closes the retained connection, which ends its override. The
+// caller holds emulationMu.
+func (s *cobrowseSession) dropEmulation() {
+	s.mu.Lock()
+	conn, cancel := s.viewportConn, s.viewportCancel
+	s.viewportConn, s.viewportCancel = nil, nil
+	s.emulation, s.emulationTarget = emulation{}, ""
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		conn.Close()
+	}
+}
+
+// restoreEmulation reattaches the CDP override after worker adoption. It
+// restores browser geometry already requested for this session, including
+// while the human driver has control.
+func (s *cobrowseSession) restoreEmulation(em emulation) error {
+	if em.device != "" {
+		preset, ok := devicePresets[em.device]
+		if !ok {
+			return errUnknownDevice
+		}
+		em.width, em.height = preset.width, preset.height
+	}
+	if err := ValidateCobrowseViewport(em.width, em.height); err != nil {
+		return err
+	}
+	s.emulationMu.Lock()
+	defer s.emulationMu.Unlock()
 	s.mu.Lock()
 	proc, tracking := s.proc, s.tracking
 	s.mu.Unlock()
 	if proc == nil {
 		return ErrNotStarted
 	}
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer dialCancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	p := pin{port: proc.debugPort}
 	if tracking {
 		var err error
-		p, err = pinForCtx(dialCtx, proc.debugPort)
+		p, err = pinForCtx(ctx, proc.debugPort)
 		if err != nil {
 			return err
 		}
 	}
-	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
-	conn, err := openCDPConnWithLifetime(dialCtx, lifetimeCtx, p)
-	if err != nil {
-		lifetimeCancel()
-		return err
-	}
-	if _, err := conn.CallContext(dialCtx, "Emulation.setDeviceMetricsOverride", viewportOverride(width, height)); err != nil {
-		lifetimeCancel()
-		conn.Close()
-		return err
-	}
-	s.mu.Lock()
-	s.viewportConn, s.viewportCancel = conn, lifetimeCancel
-	s.viewportConfigured = true
-	s.viewportWidth, s.viewportHeight = width, height
-	s.mu.Unlock()
-	return nil
+	return s.attachEmulation(ctx, p, em, nil)
 }
 
 // withViewportMetrics probes only explicitly resized sessions, so ordinary
 // status reads do not gain another browser round trip.
 func (s *cobrowseSession) withViewportMetrics(parent context.Context, port int, st *CobrowseSessionStatus) {
 	s.mu.Lock()
-	configured, tracking := s.viewportConfigured, s.tracking
+	configured, tracking := s.emulation != (emulation{}), s.tracking
 	s.mu.Unlock()
 	if !configured {
 		return

@@ -183,6 +183,10 @@ type CobrowseSessionStatus struct {
 	PageScroll *CobrowseDimensions `json:"page_scroll,omitempty"`
 	// ViewportControl lets older callers detect this node-side action contract.
 	ViewportControl string `json:"viewport_control,omitempty"`
+	// Device is the active page's device preset, DeviceDesktop when none.
+	Device string `json:"device,omitempty"`
+	// DevicePresets names the set_device and full_page contract (DevicePresetsV1).
+	DevicePresets string `json:"device_presets,omitempty"`
 	// EffectGuard is present only when the opt-in request interceptor is armed.
 	EffectGuard      string                    `json:"effect_guard,omitempty"`
 	EffectGuardArmed bool                      `json:"effect_guard_armed,omitempty"`
@@ -403,13 +407,16 @@ type cobrowseSession struct {
 	lastActionAt time.Time
 	// firstLoadPending marks a start URL whose navigation had not committed
 	// when StartSession returned; pendingOrigin is its origin only.
-	firstLoadPending   bool
-	pendingOrigin      string
-	viewportConfigured bool
-	viewportWidth      int
-	viewportHeight     int
-	viewportConn       *cdpConn
-	viewportCancel     context.CancelFunc
+	firstLoadPending bool
+	pendingOrigin    string
+	// emulation is the viewport or device override held by viewportConn on the
+	// page emulationTarget (empty without page tracking), all guarded by mu.
+	emulation       emulation
+	emulationTarget string
+	viewportConn    *cdpConn
+	viewportCancel  context.CancelFunc
+	// emulationMu serializes CDP calls on viewportConn. Taken before mu.
+	emulationMu sync.Mutex
 	// explicitHandoff blocks agent actions and enables viewer input until
 	// resume, even if the viewer temporarily disconnects.
 	explicitHandoff bool
@@ -1350,6 +1357,9 @@ func (s *cobrowseSession) statusProbed(parent context.Context) (st CobrowseSessi
 			st.Targets = snap.Targets
 			st.OpenTargets = len(snap.Targets)
 			st.ActiveTarget = snap.Active
+			s.mu.Lock()
+			st.Device = s.deviceLocked(snap.Active)
+			s.mu.Unlock()
 			for _, tg := range snap.Targets {
 				if tg.Active {
 					st.URL = tg.URL
@@ -1406,6 +1416,8 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		Generation:      s.generation,
 		Egress:          s.egress,
 		ViewportControl: CobrowseViewportV1,
+		Device:          s.deviceLocked(""),
+		DevicePresets:   DevicePresetsV1,
 	}
 	if s.effectWatcher != nil {
 		st.EffectGuard = "held_effects_v1"
@@ -1417,7 +1429,7 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		st.FileUploadPageFence = FileUploadPageFenceV1
 		st.InputEdit = InputEditV1
 	} else {
-		st.Features = []string{"tabs"}
+		st.Features = []string{"tabs", DevicePresetsV1}
 	}
 	// Batch fill runs on tracked and untracked sessions alike.
 	st.BatchFill = BatchFillV1
