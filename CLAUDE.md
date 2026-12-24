@@ -6638,6 +6638,19 @@ PYTHON=~/.venvs/winrm/bin/python3 ./scripts/windows-e2e-test.sh \
 - Cross-compilation: `GOOS=windows GOARCH=amd64 go build -o citadel.exe`
 - Release artifacts: `citadel_VERSION_windows_amd64.zip`
 
+### Desktop jobs and Windows session 0 (citadel-cli#1602, first slice)
+
+`session.DesktopRefusal` owns whether a desktop job (FILE_SCREENSHOT, VNC_*)
+can reach the console screen from this process, over a `session.ConsoleState`
+the Windows-only `probeConsole` fills. `newDesktopLegacyHandlerAdapter` runs it
+after the permission and passcode gates, so a worker in session 0 refuses at
+once with the terminal `session0_isolated`, or `no_interactive_session` when
+nobody is signed in, instead of timing out. An unreadable console user never
+becomes `no_interactive_session`. The heartbeat's `desktop.session` carries
+`console_session`, `console_user` and `session_helper_attached`. The per-user
+session helper that would carry jobs into the console session is not built yet,
+so `HelperAttached` is always false.
+
 ### Typed container host source boundaries
 
 `ContainerJobHandler` owns per-node/original-byte intake;
