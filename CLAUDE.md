@@ -3450,8 +3450,13 @@ preflight (`status.engineGPUBlockReason`) all ask it; a start refuses only on a 
 (`services.EngineCacheDirs`), so cache GC asks every engine mounting a GGUF directory before a delete
 (`jobs.newlyResidentEngine`); `model_store.llamampere` is still separate. Its extra flags are in
 `extraArgServiceAllowlist`, because stock llama-server exits on them. The compose file turns off the
-image's prompt-cache disk tier so prompts are not written to the node. Tests:
-`services/llamampere_test.go`, `TestRunCacheGCPass_SharedGGUFDirAsksEveryEngine`.
+image's prompt-cache disk tier so prompts are not written to the node.
+MODEL_CACHE_PULL and MODEL_CACHE_EVICT take the llamacpp path with the engine passed through;
+`jobs.parsePLEFile` owns the optional `ple_file` payload key, one extra GGUF from another repo for
+`--ple` (the flag itself still goes in `extra_args`). `services.PreferMainGGUF` sets drafter and
+embedding companions aside when a main model also matches, for every GGUF engine. Tests:
+`services/llamampere_test.go`, `internal/jobs/llamampere_test.go`,
+`TestRunCacheGCPass_SharedGGUFDirAsksEveryEngine`.
 
 ### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
 
