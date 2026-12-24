@@ -259,3 +259,15 @@ The invocation fence is based on the reviewed
 [invocation path generation](https://github.com/systemd/systemd/blob/v255/src/core/unit.c),
 and [object-label escaping](https://github.com/systemd/systemd/blob/v255/src/basic/bus-label.c).
 These references establish source semantics, not the installed fleet baseline.
+
+## Adopting live tmux panes (#1716, plan only)
+
+`citadel sessions adopt [--pane %N --name NAME]` prints a dry-run plan for moving
+live tmux harness panes into declared sessions. `sessionadopt.Build` owns the
+decision: a pane is ready only when its harness is Claude Code or Codex, it holds
+exactly one resume reference, it is not already inside a declared holder, the
+name is valid and not declared, and one capture of its screen shows an idle,
+empty input box (`laneop.ReadScreen`); a busy harness, an open prompt, unsent
+input or an unrecognized screen refuses. The command reads only: it writes no
+declaration, stops no harness and changes no pane. The cutover waits for the
+declared-session resume form (#1715), so `cutover_available` is false.

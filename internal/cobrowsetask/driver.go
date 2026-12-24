@@ -20,6 +20,8 @@ type Browser interface {
 	Snapshot(context.Context, string) (Snapshot, error)
 	Navigate(context.Context, string, string) error
 	Extract(context.Context, string, string) (string, error)
+	// Scroll moves the page viewport vertically by dy CSS pixels.
+	Scroll(context.Context, string, float64) error
 }
 
 type StepRequest struct {
@@ -169,6 +171,8 @@ func Run(ctx context.Context, input Input, browser Browser, model Model) (out Re
 			trace.Observation = cleanText(trace.Observation, 2048)
 		case "read":
 			trace.Observation = cleanText(snapshot.Text, 2048)
+		case "scroll":
+			err = browser.Scroll(ctx, out.SessionID, *action.DY)
 		}
 		if errors.Is(err, ErrNeedsHuman) {
 			out.Status, out.Reason = "needs_human", "browser requires human control"
