@@ -355,6 +355,14 @@ the time, from `timeout_ms` bounded by the job deadline; without it the batch ge
 budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
 yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
 
+`platform.networkCapture` owns a guarded session's request log (`action=network_read`, status `network_capture`,
+`platform.NetworkCaptureV1`): it is fed from the effect watcher's read loop, on the `Network.enable` that guard
+already sends, so a session without a running effect guard has no capture and does not report the capability
+(`networkCaptureLocked` decides both). `observe` returns nothing on purpose: no captured event may fail or steer the
+guard. `redactCapturedURL` runs before anything is stored and `networkEvent` never decodes headers or bodies. An entry
+gets its `seq` when the request ends, so it never changes after a read; a held request is not an entry yet. Memory
+only: never put it in the registry record or a log. Tests: `internal/platform/cobrowse_network_capture*_test.go`.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is
