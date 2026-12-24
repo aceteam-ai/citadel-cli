@@ -40,7 +40,8 @@ type PageNode struct {
 	// Selector is positional and valid for the top document as it was read.
 	// It is absent for an element inside a shadow root.
 	Selector string `json:"selector,omitempty"`
-	// X and Y are the center in viewport pixels, set when it is in view.
+	// X and Y are the center in viewport pixels, set when it is in view and
+	// either the node came from FindText or it has no selector.
 	X *int `json:"x,omitempty"`
 	Y *int `json:"y,omitempty"`
 
@@ -152,10 +153,22 @@ const pageNodesScript = `(function(opts){
     var r = P.rectOf(e), x = Math.round(r.left + r.width/2), y = Math.round(r.top + r.height/2);
     if ((always || !n.selector) && x >= 0 && y >= 0 && x < innerWidth && y < innerHeight) { n.x = x; n.y = y; }
   }
+  function matchAt(s) {
+    s = s.toLowerCase();
+    var q = clean(opts.find).toLowerCase();
+    return opts.exact ? (s === q ? 0 : -1) : s.indexOf(q);
+  }
   function add(n, e) {
     if (stop) return;
-    n.name = clip(n.name, n.role === "text" ? 500 : 160);
-    if (n.role !== "text") place(n, e, false);
+    var max = n.role === "text" ? 500 : 160;
+    if (opts.find) {
+      var at = matchAt(n.name);
+      if (at < 0) return;
+      // Keep the match itself inside a name that has to be cut.
+      if (at + opts.find.length > max) n.name = "\u2026" + n.name.slice(Math.max(0, at - 40));
+    }
+    n.name = clip(n.name, max);
+    if (opts.find || n.role !== "text") place(n, e, !!opts.find);
     var cost = n.name.length + (n.selector || "").length;
     if (nodes.length >= opts.nodes || chars + cost > opts.chars) { truncated = stop = true; return; }
     chars += cost;
@@ -172,11 +185,13 @@ const pageNodesScript = `(function(opts){
     else if (/^(input|textarea)$/.test(e.localName)) n.filled = e.value !== "";
   }
   // run is the text collected since the last block or control boundary.
-  var run = {el: null, text: ""};
+  var run = {el: null, text: "", parts: []};
   function flush(depth) {
-    var t = clean(run.text);
-    if (t) add({role: "text", name: t, depth: depth}, run.el);
-    run.text = "";
+    var t = clean(run.text), e = run.el;
+    // A match inside one inline element points at that element, not its block.
+    if (t && opts.find) run.parts.some(function(p){ if (matchAt(clean(p.text)) < 0) return false; e = p.el; return true; });
+    if (t) add({role: "text", name: t, depth: depth}, e);
+    run.text = ""; run.parts = [];
   }
   function walk(e, depth, level, quiet) {
     if (stop) return;
@@ -200,7 +215,7 @@ const pageNodesScript = `(function(opts){
     }
     if (!field && role !== "iframe") Array.prototype.forEach.call(children(e), function(c) {
       if (c.nodeType === 1) { if (c.localName === "br") run.text += " "; walk(c, inner, level+1, hush); }
-      else if (c.nodeType === 3 && !stop) { var t = seen(c); if (!hush) run.text += t; }
+      else if (c.nodeType === 3 && !stop) { var t = seen(c); if (!hush) { run.text += t; if (P.parentOf(c).nodeType === 1) run.parts.push({el: P.parentOf(c), text: t}); } }
     });
     if (role || block) { flush(inner); run.el = outer; }
   }
@@ -252,15 +267,20 @@ func decodePageNodes(value any, maxNodes int) (SnapshotResult, error) {
 	return result, nil
 }
 
-// cleanNodeName removes characters that render as nothing, so text cannot be
-// smuggled past the person watching, and caps the rest.
-func cleanNodeName(s string) string {
-	s = strings.Map(func(r rune) rune {
+// cleanNodeText removes characters that render as nothing, so text cannot be
+// smuggled past the person watching.
+func cleanNodeText(s string) string {
+	return strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.C, r) || unicode.Is(unicode.Variation_Selector, r) {
 			return -1
 		}
 		return r
 	}, s)
+}
+
+// cleanNodeName is cleanNodeText with the length cap.
+func cleanNodeName(s string) string {
+	s = cleanNodeText(s)
 	if runes := []rune(s); len(runes) > maxPageNodeName {
 		s = string(runes[:maxPageNodeName])
 	}

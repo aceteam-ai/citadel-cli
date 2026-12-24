@@ -77,6 +77,9 @@ const (
 	// CobrowseSessionActionSnapshot lists the page's visible controls, headings
 	// and text (platform.SnapshotV1).
 	CobrowseSessionActionSnapshot = "snapshot"
+	// CobrowseSessionActionFindText finds visible elements by their text
+	// (platform.FindTextV1).
+	CobrowseSessionActionFindText = "find_text"
 	// CobrowseSessionActionFill fills up to 50 fields in one job
 	// (platform.BatchFillV1); see parseFillAction for the payload.
 	CobrowseSessionActionFill = "fill"
@@ -174,8 +177,8 @@ func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.J
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget, CobrowseSessionActionFormSchema, CobrowseSessionActionSnapshot:
-		if (action == CobrowseSessionActionFormSchema || action == CobrowseSessionActionSnapshot) && target != "" {
+	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget, CobrowseSessionActionFormSchema, CobrowseSessionActionSnapshot, CobrowseSessionActionFindText:
+		if (action == CobrowseSessionActionFormSchema || action == CobrowseSessionActionSnapshot || action == CobrowseSessionActionFindText) && target != "" {
 			return nil, fmt.Errorf("target_id is not supported for %s", action)
 		}
 		if id != "" && tracked {
@@ -270,7 +273,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
-		features = append(features, platform.BatchFillV1, platform.SnapshotV1)
+		features = append(features, platform.BatchFillV1, platform.SnapshotV1, platform.FindTextV1)
 		out := map[string]any{}
 		out["profile_isolation"] = platform.ProfileIsolation()
 		out["features"] = h.sealedCapabilities(ctx, out, features)
@@ -339,6 +342,24 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		return json.Marshal(snapshot)
+
+	case CobrowseSessionActionFindText:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("find_text requires a 'session_id' field")
+		}
+		if job.Payload["frame"] != "" {
+			return nil, fmt.Errorf("frame is not supported for find_text")
+		}
+		exact := job.Payload["exact"]
+		if exact != "" && exact != "true" && exact != "false" {
+			return nil, fmt.Errorf("find_text 'exact' must be true or false")
+		}
+		found, err := mgr.FindText(id, job.Payload["text"], exact == "true")
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(found)
 
 	case CobrowseSessionActionListDownloads:
 		id := job.Payload["session_id"]
