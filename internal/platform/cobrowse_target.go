@@ -19,6 +19,9 @@ type TargetProbe struct {
 	Kind     string
 	Selector string
 	X, Y     *float64
+	// Frame names the iframe the target is in, as the actions do; empty is the
+	// top document. It cannot be combined with a point.
+	Frame string `json:"-"`
 }
 
 // TargetRect is the target's box in CSS pixels, with the viewport size.
@@ -51,9 +54,12 @@ type TargetInfo struct {
 	// Resolved is false when the target could not be identified (nothing at
 	// the point, a canvas, a nested frame). Callers must treat that as a
 	// commit: an unknown target is never assumed harmless.
-	Resolved  bool   `json:"resolved"`
-	Reason    string `json:"reason,omitempty"`
-	PageURL   string `json:"page_url,omitempty"`
+	Resolved bool   `json:"resolved"`
+	Reason   string `json:"reason,omitempty"`
+	PageURL  string `json:"page_url,omitempty"`
+	// TopURL is set for a target in an iframe: PageURL is then the frame's own
+	// document and TopURL the page that embeds it.
+	TopURL    string `json:"top_url,omitempty"`
 	Tag       string `json:"tag,omitempty"`
 	Role      string `json:"role,omitempty"`
 	InputType string `json:"input_type,omitempty"`
@@ -747,9 +753,20 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 	if frame == "" {
 		return TargetInfo{}, ErrTargetChanged
 	}
-	ft, _ := tree["frameTree"].(map[string]any)
-	root, _ := ft["frame"].(map[string]any)
-	loader, _ := root["loaderId"].(string)
+	topURL := ""
+	if p.Frame != "" {
+		if p.X != nil || p.Y != nil {
+			return TargetInfo{}, fmt.Errorf("a target in an iframe needs a selector, not a point")
+		}
+		if err := validateActionFrame(p.Frame); err != nil {
+			return TargetInfo{}, err
+		}
+		topURL, _ = frameURLFromTree(tree, frame)
+		if frame, err = resolveExtractFrame(c, tree, p.Frame); err != nil {
+			return TargetInfo{}, err
+		}
+	}
+	loader := extractFrameLoader(tree, frame)
 	key := formWorldKey{target: target, frame: frame, loader: loader}
 	contextID := cache.get(key)
 	if contextID == 0 {
@@ -814,6 +831,7 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 	if err := json.Unmarshal(raw, &hosts); err != nil {
 		return TargetInfo{}, err
 	}
+	info.TopURL = topURL
 	if info.Resolved && hosts.N > 0 {
 		closed, err := closedShadowOnPath(c, contextID, hostsID, hosts.N, fence)
 		if err != nil {
@@ -843,7 +861,11 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 		info.Disclosure, _ = val["disclosure"].(bool)
 		info.NativeEntry, _ = val["native_entry"].(bool)
 		info.NativeToggle, _ = val["native_toggle"].(bool)
-		if p.Kind == "click" {
+		if p.Frame != "" {
+			// The checks below read the top document, so a target in a frame
+			// never qualifies as a safe link.
+			info.LinkScript, info.ShadowUnsafe = true, true
+		} else if p.Kind == "click" {
 			// Page listeners are invisible from the isolated snapshot world. A
 			// failed or incomplete CDP inspection never licenses a safe click.
 			info.LinkScript = !pageListenersAllowed(c)

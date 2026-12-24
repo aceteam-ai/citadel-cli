@@ -53,10 +53,16 @@ Available services: %s`, strings.Join(services.GetAvailableServices(), ", ")),
   # Reserve the GPU exclusively for one service, evicting everything else non-pinned first
   citadel run bonsai --exclusive --detach=false
 
+  # Run a heavy command in the host's heavy slot (queues instead of stacking)
+  citadel run --class heavy -- go test ./...
+
   # Recommended: Start services + worker together
   citadel work --mode=nexus`,
-	Args: cobra.MaximumNArgs(1),
+	Args: runCmdArgs,
 	Run: func(cmd *cobra.Command, args []string) {
+		if runCmdDispatchClass(cmd, args) {
+			return
+		}
 		if runCmdDispatchExclusive(cmd, args) {
 			return
 		}

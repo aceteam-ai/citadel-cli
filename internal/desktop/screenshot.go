@@ -21,8 +21,7 @@ func CaptureScreenshot(ctx context.Context) ([]byte, error) {
 	case "linux":
 		return captureLinux(ctx)
 	case "darwin":
-		// TODO: screencapture -x -t png /dev/stdout
-		return nil, fmt.Errorf("screenshot not implemented on macOS")
+		return captureDarwin(ctx, execMacCapture)
 	case "windows":
 		// TODO: PowerShell Add-Type + System.Drawing to capture screen
 		return nil, fmt.Errorf("screenshot not implemented on Windows")
