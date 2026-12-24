@@ -28,7 +28,24 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 	"github.com/aceteam-ai/citadel-cli/internal/cirunner"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/spf13/cobra"
 )
+
+func init() {
+	ciRunnerCmd.AddCommand(&cobra.Command{
+		Use: "rpc-stdin", Hidden: true, Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if os.Geteuid() != 0 {
+				return errors.New("ci-runner rpc-stdin requires root")
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+			defer cancel()
+			return cirunner.BridgeStdin(ctx, os.Stdin, os.Stdout)
+		},
+	})
+}
+
+func unprovisionCIRunner() error { return cirunner.ErrUnsupportedPlatform }
 
 // ciProvisionState is the worker's static view of the one-time root step.
 func ciProvisionState() cirunner.ProvisionState {
