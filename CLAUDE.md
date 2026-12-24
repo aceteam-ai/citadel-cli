@@ -784,6 +784,15 @@ the face records the refusal. `cuAnswer` owns what counts as success: only the a
 host to the controller face. `--auto` and `--agent-image` are plain flags, never read from config or
 environment; `computeruse.PinnedAgentImage` stays empty. Tests: `cmd/computer_use_run_test.go`.
 
+`ghtoken.Cache` (`internal/ghtoken`, first slice of citadel-cli#1819) owns when a lane's GitHub
+installation token is reused, re-minted or revoked: memory only, re-minted once `RefreshBefore` or less
+of its life remains, one mint per lane at a time, and a mint failure is `ErrUnavailable` ("github token
+unavailable"), never a stale token. `Revoke` forgets the token even when the revoke call fails, and a
+`Get` that raced it refuses. `GitHubRevoker` is the `DELETE /installation/token` call (https or loopback
+only, no redirects, no token or body in errors). The broker `Minter` is an interface; the mint client,
+lane attribution, credential helper and `gh` wrapper are later slices and nothing wires the cache yet.
+Tests: `internal/ghtoken/cache_test.go` (fake clock, fake minter, httptest GitHub).
+
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
 nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
