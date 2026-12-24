@@ -1062,7 +1062,7 @@ func InferServiceType(serviceName string) string {
 	name := strings.ToLower(serviceName)
 
 	// LLM services
-	llmKeywords := []string{"vllm", "ollama", "llamacpp", "llama.cpp", "llm", "inference"}
+	llmKeywords := []string{"vllm", "ollama", "llamacpp", "llama.cpp", "llamampere", "llm", "inference"}
 	for _, keyword := range llmKeywords {
 		if strings.Contains(name, keyword) {
 			return ServiceTypeLLM
@@ -1162,6 +1162,7 @@ func InferServicePort(serviceName string) int {
 		"vllm":          services.VLLMHostPort,
 		"ollama":        11434,
 		"llamacpp":      services.LlamacppHostPort,
+		"llamampere":    services.LlamAmpereHostPort,
 		"postgres":      5432,
 		"mysql":         3306,
 		"redis":         6379,

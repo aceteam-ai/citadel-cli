@@ -199,6 +199,29 @@ func TestRunCacheGCPass_ResidentGGUFDirWholeDirExempt(t *testing.T) {
 	}
 }
 
+// llamampere mounts llamacpp's directory (citadel-cli#2612), so a file llamacpp
+// pulled must survive while llamampere serves, whether it was already running
+// at plan time or came up just before the delete.
+func TestRunCacheGCPass_SharedGGUFDirAsksEveryEngine(t *testing.T) {
+	for _, startsAt := range []int{1, 2} {
+		cacheRoot := t.TempDir()
+		store := openTestStore(t)
+		seedGGUFDirEntry(t, store, cacheRoot, services.LlamaCppCacheDirName, "llamacpp", "org/Old-GGUF", "old.gguf", time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))
+		deps := baseTestDeps(cacheRoot)
+		calls := 0
+		deps.EngineContainerRunning = func(engine string) bool {
+			if engine != "llamampere" {
+				return false
+			}
+			calls++
+			return calls >= startsAt
+		}
+		if got := runCacheGCPass(store, deps).EvictedCount; got != 0 {
+			t.Errorf("llamampere running from probe %d: evicted %d, want 0", startsAt, got)
+		}
+	}
+}
+
 // TestRunCacheGCPass_LiveRecheckCatchesResidencyMissedAtPlanTime pins the
 // independent Opus safety-review must-fix: buildGCResidencyExemptions'
 // engine probe runs ONCE per pass, so a container that reaches `running`
