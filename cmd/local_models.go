@@ -15,7 +15,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var localModelsVariant string
+var (
+	localModelsVariant string
+	localModelsAlias   string
+)
 
 var localModelsCmd = &cobra.Command{
 	Use:   "models",
@@ -102,28 +105,13 @@ var localModelsRunCmd = &cobra.Command{
 		if err != nil || !info.Mode().IsRegular() || filepath.Ext(model) != ".gguf" {
 			return fmt.Errorf("model must be an existing GGUF file")
 		}
-		variant := localModelsVariant
-		if variant == "auto" {
-			variant = localmodels.SelectWindowsEngineVariant(localmodels.ProbeWindowsGPU(cmd.Context()))
-		}
-		if _, ok := localmodels.WindowsEngineAssets()[variant]; !ok {
-			return fmt.Errorf("unknown Windows engine variant %q", variant)
-		}
-		root, err := localEngineRoot(platform.ConfigDir())
+		alias, err := localModelAlias(model, localModelsAlias)
 		if err != nil {
 			return err
 		}
-		if err := prepareLocalEngineParent(root); err != nil {
+		server, err := installedLocalEngine(cmd)
+		if err != nil {
 			return err
-		}
-		if err := platform.ValidatePrivateDir(root); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("verify private engine directory: %w", err)
-		}
-		server := filepath.Join(root,
-			localmodels.EngineBuild+"-"+variant, "bin", "llama-server.exe")
-		serverInfo, err := os.Stat(server)
-		if err != nil || !serverInfo.Mode().IsRegular() {
-			return fmt.Errorf("verified %s engine is not installed; run citadel local models engine install", variant)
 		}
 		stateDir := filepath.Join(localStateDir(), "models")
 		keyPath, err := createLocalEngineKey(stateDir)
@@ -141,13 +129,55 @@ var localModelsRunCmd = &cobra.Command{
 		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
-		return localmodels.RunWindowsEngine(ctx, server, model, keyPath, port, cmd.ErrOrStderr(),
+		return localmodels.RunWindowsEngine(ctx, server, model, alias, keyPath, port, cmd.ErrOrStderr(),
 			func() error {
 				_, err := fmt.Fprintf(cmd.OutOrStdout(),
-					"Local model endpoint: http://127.0.0.1:%d/v1\nAPI key file: %s\nPress Ctrl+C to stop.\n", port, keyPath)
+					"Local model endpoint: http://127.0.0.1:%d/v1\nModel: %s\nAPI key file: %s\nPress Ctrl+C to stop.\n",
+					port, alias, keyPath)
 				return err
 			})
 	},
+}
+
+// localModelAlias picks the served model id: the explicit --alias, else a
+// name derived from the GGUF file name, never the path.
+func localModelAlias(model, explicit string) (string, error) {
+	if explicit != "" {
+		if !localmodels.ValidModelAlias(explicit) {
+			return "", fmt.Errorf("--alias may use letters, digits, '.', '_' and '-' only")
+		}
+		return explicit, nil
+	}
+	return localmodels.ModelAliasForFile(model)
+}
+
+// installedLocalEngine resolves the verified installed engine binary for the
+// selected variant. It never consults PATH.
+func installedLocalEngine(cmd *cobra.Command) (string, error) {
+	variant := localModelsVariant
+	if variant == "auto" {
+		variant = localmodels.SelectWindowsEngineVariant(localmodels.ProbeWindowsGPU(cmd.Context()))
+	}
+	if _, ok := localmodels.WindowsEngineAssets()[variant]; !ok {
+		return "", fmt.Errorf("unknown Windows engine variant %q", variant)
+	}
+	root, err := localEngineRoot(platform.ConfigDir())
+	if err != nil {
+		return "", err
+	}
+	if err := prepareLocalEngineParent(root); err != nil {
+		return "", err
+	}
+	if err := platform.ValidatePrivateDir(root); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("verify private engine directory: %w", err)
+	}
+	server := filepath.Join(root,
+		localmodels.EngineBuild+"-"+variant, "bin", "llama-server.exe")
+	serverInfo, err := os.Stat(server)
+	if err != nil || !serverInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("verified %s engine is not installed; run citadel local models engine install", variant)
+	}
+	return server, nil
 }
 
 func localEngineRoot(configDir string) (string, error) {
@@ -213,6 +243,8 @@ func init() {
 	localModelsEngineCmd.AddCommand(localModelsEngineInstallCmd)
 	localModelsRunCmd.Flags().StringVar(&localModelsVariant, "variant", "auto",
 		"installed engine variant: auto, cuda-13.5, cuda-12.4, vulkan, or cpu")
+	localModelsRunCmd.Flags().StringVar(&localModelsAlias, "alias", "",
+		"model name to serve (default: derived from the file name)")
 	localModelsCmd.AddCommand(localModelsEngineCmd)
 	localModelsCmd.AddCommand(localModelsCatalogCmd)
 	localModelsCmd.AddCommand(localModelsRunCmd)

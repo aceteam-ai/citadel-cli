@@ -36,8 +36,11 @@ func fakeArg(name string) string {
 
 func runFakeEngine() error {
 	if fakeArg("--host") != "127.0.0.1" || fakeArg("--cors-origins") != "localhost" ||
-		fakeArg("--model") == "" || fakeArg("--api-key-file") == "" {
+		fakeArg("--model") == "" || fakeArg("--api-key-file") == "" || fakeArg("--alias") == "" {
 		return fmt.Errorf("missing fixed local launch settings")
+	}
+	if os.Getenv("CITADEL_LOCALMODELS_FAKE_ENGINE_OOM") == "1" {
+		return fmt.Errorf("ggml_backend_cuda_buffer_type_alloc_buffer: cudaMalloc failed: out of memory")
 	}
 	for _, flag := range []string{"--no-webui", "--no-agent", "--no-ui-mcp-proxy", "--no-cors-credentials"} {
 		if !strings.Contains(" "+strings.Join(os.Args, " ")+" ", " "+flag+" ") {
@@ -63,7 +66,12 @@ func runFakeEngine() error {
 		}
 		if r.URL.Path == "/v1/models" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"data":[{"id":"fixture-model"}]}`)
+			_, _ = io.WriteString(w, `{"data":[{"id":"`+fakeArg("--alias")+`"}]}`)
+			return
+		}
+		if r.URL.Path == "/v1/chat/completions" && r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"model":"`+fakeArg("--alias")+`","choices":[{"message":{"content":"fake reply"}}]}`)
 			return
 		}
 		http.NotFound(w, r)
@@ -98,7 +106,7 @@ func TestRunWindowsEngineFakeChildReadyAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() {
-		finished <- RunWindowsEngine(ctx, self, model, keyFile, port, io.Discard,
+		finished <- RunWindowsEngine(ctx, self, model, "fixture-model", keyFile, port, io.Discard,
 			func() error { close(ready); return nil })
 	}()
 	select {
