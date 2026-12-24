@@ -196,6 +196,11 @@ type CobrowseSessionStatus struct {
 	// NetworkCapture names the network_read contract (NetworkCaptureV1). Only a
 	// session with a running effect guard reports it.
 	NetworkCapture string `json:"network_capture,omitempty"`
+	// Throttle is the preset in force on the active page (ThrottleNone when
+	// there is none), and NetworkThrottle names the set_throttle contract
+	// (NetworkThrottleV1).
+	Throttle        string `json:"throttle,omitempty"`
+	NetworkThrottle string `json:"network_throttle,omitempty"`
 }
 
 // FirstLoadPending is the FirstLoad value while the start page has not landed.
@@ -418,6 +423,8 @@ type cobrowseSession struct {
 	viewportHeight     int
 	viewportConn       *cdpConn
 	viewportCancel     context.CancelFunc
+	// throttle holds the network throttle in force, nil when there is none.
+	throttle *throttleConn
 	// explicitHandoff blocks agent actions and enables viewer input until
 	// resume, even if the viewer temporarily disconnects.
 	explicitHandoff bool
@@ -1181,6 +1188,8 @@ func (s *cobrowseSession) teardown() error {
 	s.effectWatcher = nil
 	viewportConn, viewportCancel := s.viewportConn, s.viewportCancel
 	s.viewportConn, s.viewportCancel = nil, nil
+	throttle := s.throttle
+	s.throttle = nil
 	profile := s.profile
 	workDir := sealDir(profile, s.workDir)
 	enc := s.encProfile
@@ -1196,6 +1205,9 @@ func (s *cobrowseSession) teardown() error {
 	}
 	if viewportConn != nil {
 		viewportConn.Close()
+	}
+	if throttle != nil {
+		throttle.conn.Close()
 	}
 	s.quiesceStaging()
 	// A stopped session leaves no registry record: it did not "end" unexpectedly.
@@ -1358,6 +1370,12 @@ func (s *cobrowseSession) statusProbed(parent context.Context) (st CobrowseSessi
 			st.Targets = snap.Targets
 			st.OpenTargets = len(snap.Targets)
 			st.ActiveTarget = snap.Active
+			s.mu.Lock()
+			if s.throttle != nil && !strings.HasSuffix(s.throttle.page, "/"+snap.Active) {
+				// The throttle is on a page that is no longer the active one.
+				st.Throttle = ThrottleNone
+			}
+			s.mu.Unlock()
 			for _, tg := range snap.Targets {
 				if tg.Active {
 					st.URL = tg.URL
@@ -1414,6 +1432,8 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		Generation:      s.generation,
 		Egress:          s.egress,
 		ViewportControl: CobrowseViewportV1,
+		Throttle:        s.throttleLocked(),
+		NetworkThrottle: NetworkThrottleV1,
 	}
 	if s.effectWatcher != nil {
 		st.EffectGuard = "held_effects_v1"
