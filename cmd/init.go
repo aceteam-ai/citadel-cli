@@ -1756,11 +1756,15 @@ func runAsUser(username string, cmdString string) *exec.Cmd {
 	// commands run during Linux provisioning need that runtime directory too.
 	if platform.IsLinux() {
 		if owner, err := user.Lookup(username); err == nil {
-			return exec.Command("sudo", "-H", "-u", username, "env",
+			cmd := exec.Command("sudo", "-H", "-u", username, "env",
 				"-u", "SUDO_USER", "-u", "SUDO_UID", "-u", "SUDO_GID",
 				"XDG_RUNTIME_DIR=/run/user/"+owner.Uid,
 				"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/"+owner.Uid+"/bus",
 				"sh", "-c", cmdString)
+			// Run from the owner's home, not the caller's working directory,
+			// which the owner may be unable to enter (Podman then refuses).
+			cmd.Dir = owner.HomeDir
+			return cmd
 		}
 	}
 	// On macOS, use sudo to run as the original user.
