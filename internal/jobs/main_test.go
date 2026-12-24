@@ -11,5 +11,7 @@ import (
 // indexer starts by re-executing os.Executable.
 func TestMain(m *testing.M) {
 	doctext.RunChildIfRequested()
+	gpuComputeCapsFn = func() []string { return nil } // never query this machine's GPU
+	engineCacheBaseFn = func() string { return "" }   // never create dirs under the real home
 	os.Exit(m.Run())
 }

@@ -13,13 +13,14 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cdpdiscovery"
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 	"github.com/gorilla/websocket"
 )
 
 // cdpHTTPClient bounds the /json target probe so a wedged DevTools endpoint
 // cannot hang a viewer connection forever.
-var cdpHTTPClient = &http.Client{Timeout: 5 * time.Second}
+var cdpHTTPClient = &http.Client{Timeout: 5 * time.Second, Transport: cdppipe.Transport()}
 
 // cdpTargetURL remains an injection seam for fake Chrome WebSockets.
 var cdpTargetURL = defaultCDPTargetURL
@@ -158,7 +159,7 @@ func dialCDPURL(wsURL string, onFrame func(screencastFrame), readLimit int64) (*
 	// Gorilla's read limit counts compressed payload bytes, not expanded data.
 	// Pin compression off without changing the shared DefaultDialer or its other
 	// behavior, so fragmented uncompressed messages share one finite budget.
-	dialer := *websocket.DefaultDialer
+	dialer := *cdppipe.Dialer()
 	dialer.EnableCompression = false
 	conn, response, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {

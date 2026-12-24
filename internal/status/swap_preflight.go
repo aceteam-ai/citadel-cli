@@ -69,12 +69,19 @@ const diskPressureMinFreeGB = 5.0
 // disk_percent gate the citadel-cli#683 issue calls for explicitly.
 const diskPressurePercentThreshold = 90.0
 
-// engineGPUComputeCapsFn is injected by tests. Bonsai's embedded image is built
+// engineGPUComputeCapsFn is injected by tests. basalt and llamampere are
+// held to services.ComputeCapFitFor, the rule their advertisement and start use. Bonsai's embedded image is built
 // for CUDA architecture 86, so its default GPU selection must not advertise a
 // swap candidate until every reported device is known to support at least 8.6.
-var engineGPUComputeCapsFn = platform.GetGPUComputeCaps
+var engineGPUComputeCapsFn = platform.GPUComputeCapsCached
 
 func engineGPUBlockReason(name string) string {
+	switch services.ComputeCapFitFor(name, engineGPUComputeCapsFn) {
+	case services.ComputeCapUnknown:
+		return "gpu_capability_unknown"
+	case services.ComputeCapUnsupported:
+		return "gpu_unsupported"
+	}
 	if name != "bonsai" {
 		return ""
 	}

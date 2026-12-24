@@ -70,7 +70,9 @@ var engineReadyPath = map[string]string{
 	"unlimited-ocr":   "/v1/models",
 	"granite-docling": "/v1/models",
 	"llamacpp":        "/v1/models",
+	"llamampere":      "/v1/models",
 	"bonsai":          "/v1/models",
+	"basalt":          "/health", // 503 while loading (basalt.yml --health-loading)
 	"ollama":          "/api/tags",
 }
 
