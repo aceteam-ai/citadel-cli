@@ -831,3 +831,17 @@ func TestNeverPolicyExitIsDurableButSignalledStopIsNot(t *testing.T) {
 		}
 	}
 }
+
+func TestViewersOpCountsAttachedClients(t *testing.T) {
+	h, _ := holderFixture()
+	h.viewers["a"], h.viewers["b"] = testViewer("a", true), testViewer("b", false)
+	request := frame("viewers")
+	if !validClientFrame(request, false) || validClientFrame(request, true) {
+		t.Fatal("viewers op admitted in the wrong place")
+	}
+	reply := make(chan holderReply, 1)
+	h.request(holderRequest{frame: request, reply: reply})
+	if got := <-reply; got.err != nil || got.frame.Viewers == nil || *got.frame.Viewers != 2 {
+		t.Fatalf("%+v", got)
+	}
+}

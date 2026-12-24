@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,7 +21,8 @@ const (
 )
 
 type sessionManager interface {
-	Status(context.Context, string) (ManagedStatus, error)
+	Observe(context.Context, Declaration) (ManagedStatus, error)
+	Orphans(context.Context, Snapshot) []SessionReport
 	Ensure(context.Context, string) (ManagedStatus, error)
 	StopDisabled(context.Context, string) (ManagedStatus, error)
 }
@@ -45,6 +47,7 @@ type Reconciler struct {
 	lastGood Snapshot
 	reported map[string]string
 	retries  map[string]*retry
+	latest   atomic.Pointer[Report]
 }
 
 func NewReconciler(manager *Manager, logf func(string, ...any)) *Reconciler {
@@ -113,11 +116,13 @@ func (r *Reconciler) Pass(ctx context.Context) {
 	snapshot, err := r.load()
 	if err != nil {
 		r.report("", "config_error", err)
+		r.publish(ctx, r.observeLastGood(ctx), true)
 		return
 	}
 	r.report("", "", nil)
 	r.lastGood = snapshot
 	declared := map[string]bool{"": true}
+	sessions := make([]SessionReport, 0, len(snapshot.Sessions))
 	for _, d := range snapshot.Sessions {
 		if ctx.Err() != nil {
 			return
@@ -133,7 +138,9 @@ func (r *Reconciler) Pass(ctx context.Context) {
 			return
 		}
 		r.report(d.Name, status.Classification, err)
+		sessions = append(sessions, reportSession(d, status, r.now()))
 	}
+	r.publish(ctx, sessions, false)
 	// A removed declaration is not a stop request. Its holder keeps running.
 	for name := range r.reported {
 		if !declared[name] {
@@ -143,8 +150,32 @@ func (r *Reconciler) Pass(ctx context.Context) {
 	}
 }
 
+func (r *Reconciler) observeLastGood(ctx context.Context) []SessionReport {
+	var sessions []SessionReport
+	for _, d := range r.lastGood.Sessions {
+		if d.IsContainer() {
+			continue
+		}
+		status, _ := r.manager.Observe(ctx, d)
+		sessions = append(sessions, reportSession(d, status, r.now()))
+	}
+	return sessions
+}
+
+func (r *Reconciler) publish(ctx context.Context, sessions []SessionReport, configError bool) {
+	sessions = append(sessions, r.manager.Orphans(ctx, r.lastGood)...)
+	if ctx.Err() != nil {
+		return // A cancelled observation is not a state.
+	}
+	r.latest.Store(newReport(sessions, configError))
+}
+
+// Latest returns the report of the last pass, or nil when there is nothing to
+// say. It is a memory read, safe from the heartbeat goroutine.
+func (r *Reconciler) Latest() *Report { return r.latest.Load() }
+
 func (r *Reconciler) converge(ctx context.Context, d Declaration) (ManagedStatus, error) {
-	status, err := r.manager.Status(ctx, d.Name)
+	status, err := r.manager.Observe(ctx, d)
 	action := reconcileActionFor(d, status, err)
 	entry := r.retries[d.Name]
 	if entry == nil || entry.revision != d.Revision {
