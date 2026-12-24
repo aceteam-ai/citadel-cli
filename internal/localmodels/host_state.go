@@ -19,6 +19,10 @@ const (
 	HostStateFileName = "host.json"
 	HostKeyFileName   = "host-key"
 	HostLockFileName  = "host.lock"
+	// HostControlKeyFileName holds the key for the host's /control routes
+	// (unload, hold, release). It is never shown to apps, which get only
+	// HostKeyFileName's key.
+	HostControlKeyFileName = "host-control-key"
 )
 
 const maxHostStateBytes = 4 << 10
@@ -100,20 +104,31 @@ func ReadHostKey(path string) (string, error) {
 // EnsureHostKey returns the stable endpoint key, creating it on first use so
 // a connected app keeps working across host restarts.
 func EnsureHostKey(dir string) (string, string, error) {
-	path := filepath.Join(dir, HostKeyFileName)
+	return ensureKeyFile(dir, HostKeyFileName)
+}
+
+// EnsureHostControlKey returns the control key, creating it on first use.
+// Only this OS user's own tools (the CLI, the setup page, a GPU sharing
+// mode) read it.
+func EnsureHostControlKey(dir string) (string, string, error) {
+	return ensureKeyFile(dir, HostControlKeyFileName)
+}
+
+func ensureKeyFile(dir, name string) (string, string, error) {
+	path := filepath.Join(dir, name)
 	key, err := ReadHostKey(path)
 	if err == nil {
 		return key, path, nil
 	}
 	if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
-		return "", "", fmt.Errorf("model host key: %w", err)
+		return "", "", fmt.Errorf("model host key %s: %w", name, err)
 	}
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", "", err
 	}
 	key = hex.EncodeToString(random[:])
-	if err := writePrivateFileAtomic(dir, HostKeyFileName, []byte(key+"\n")); err != nil {
+	if err := writePrivateFileAtomic(dir, name, []byte(key+"\n")); err != nil {
 		return "", "", err
 	}
 	return key, path, nil

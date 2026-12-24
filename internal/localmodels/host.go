@@ -30,6 +30,8 @@ const (
 	HostReasonOutOfMemory  = "out_of_memory"
 	HostReasonCrashed      = "crashed"
 	HostReasonLaunchFailed = "launch_failed"
+	// HostReasonHeld means a GPU hold (for example game mode) refuses loads.
+	HostReasonHeld = "held"
 )
 
 const (
@@ -77,8 +79,12 @@ type HostConfig struct {
 	// Alias is the one model id this host serves.
 	Alias string
 	// Key is the bearer key callers must present.
-	Key    string
-	Launch EngineLauncher
+	Key string
+	// ControlKey, when set, enables the /control routes (unload, hold,
+	// release, status). It must differ from Key: apps that hold the
+	// inference key can use the model but can never unload or hold it.
+	ControlKey string
+	Launch     EngineLauncher
 	// IdleTimeout of zero means DefaultHostIdleTimeout; negative never unloads.
 	IdleTimeout    time.Duration
 	RestartLimit   int
@@ -93,6 +99,7 @@ type HostStatus struct {
 	Reason   string    `json:"reason,omitempty"`
 	Model    string    `json:"model"`
 	Restarts int       `json:"restarts"`
+	Held     bool      `json:"held,omitempty"`
 	LoadedAt time.Time `json:"loaded_at,omitzero"`
 	LastUsed time.Time `json:"last_used,omitzero"`
 }
@@ -107,6 +114,7 @@ type Host struct {
 
 	mu          sync.Mutex
 	closed      bool
+	held        bool
 	allowedHost string
 	state       string
 	reason      string
@@ -123,6 +131,9 @@ type Host struct {
 func NewHost(cfg HostConfig) (*Host, error) {
 	if !ValidModelAlias(cfg.Alias) || len(cfg.Key) < 32 || cfg.Launch == nil {
 		return nil, fmt.Errorf("invalid model host settings")
+	}
+	if cfg.ControlKey != "" && (len(cfg.ControlKey) < 32 || cfg.ControlKey == cfg.Key) {
+		return nil, fmt.Errorf("invalid model host control key")
 	}
 	if cfg.IdleTimeout == 0 {
 		cfg.IdleTimeout = DefaultHostIdleTimeout
@@ -186,14 +197,18 @@ func (h *Host) Status() HostStatus {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return HostStatus{State: h.state, Reason: h.reason, Model: h.cfg.Alias,
-		Restarts: h.restarts, LoadedAt: h.loadedAt, LastUsed: h.lastUsed}
+		Restarts: h.restarts, LoadedAt: h.loadedAt, LastUsed: h.lastUsed, Held: h.held}
 }
 
 // Load starts loading the engine unless it is already loading or loaded.
-// It also clears a failure, so it is the explicit human retry.
+// It also clears a failure, so it is the explicit human retry. It does
+// nothing while the GPU is held.
 func (h *Host) Load() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.held {
+		return
+	}
 	if h.state == HostFailed {
 		h.restarts = 0
 		h.reason = ""
@@ -214,13 +229,41 @@ func (h *Host) Close() {
 	}
 }
 
-// Unload stops the engine, or abandons a load in progress.
+// Unload stops the engine, or abandons a load in progress, and returns once
+// the engine has been stopped, so its GPU memory is free. The next request
+// loads the model again unless the GPU is held.
 func (h *Host) Unload() {
 	h.mu.Lock()
-	eng := h.resetLocked(HostUnloaded, "")
+	reason := ""
+	if h.held {
+		reason = HostReasonHeld
+	}
+	eng := h.resetLocked(HostUnloaded, reason)
+	h.restarts = 0
 	h.mu.Unlock()
 	if eng != nil {
 		eng.Stop()
+	}
+}
+
+// Hold unloads the model and refuses every load, including one a request
+// would start, until ReleaseHold. It is the GPU sharing hook: an app that
+// needs the whole GPU (game mode) holds the host and gets the memory back.
+func (h *Host) Hold() {
+	h.mu.Lock()
+	h.held = true
+	h.mu.Unlock()
+	h.Unload()
+}
+
+// ReleaseHold allows loads again. It loads nothing by itself: the next
+// request loads the model, as after an idle unload.
+func (h *Host) ReleaseHold() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.held = false
+	if h.state == HostUnloaded && h.reason == HostReasonHeld {
+		h.reason = ""
 	}
 }
 
@@ -238,8 +281,11 @@ func (h *Host) resetLocked(state, reason string) *RunningEngine {
 }
 
 func (h *Host) startLoadLocked(delay time.Duration) {
-	if h.closed {
+	if h.closed || h.held {
 		h.state = HostUnloaded
+		if h.held {
+			h.reason = HostReasonHeld
+		}
 		return
 	}
 	h.gen++
@@ -383,7 +429,11 @@ func (h *Host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeHostError(w, http.StatusForbidden, "host_refused", "unexpected Host header")
 		return
 	}
-	if !h.authorized(r.Header.Get("Authorization")) {
+	if strings.HasPrefix(r.URL.Path, "/control/") {
+		h.serveControl(w, r)
+		return
+	}
+	if !bearerMatches(r.Header.Get("Authorization"), h.cfg.Key) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeHostError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
 		return
@@ -399,12 +449,40 @@ func (h *Host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Host) authorized(header string) bool {
+func bearerMatches(header, key string) bool {
 	token, ok := strings.CutPrefix(header, "Bearer ")
-	if !ok {
+	if !ok || key == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(h.cfg.Key)) == 1
+	return subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1
+}
+
+// serveControl answers the human-only control routes. Only the control key
+// is accepted; the inference key that apps hold is refused.
+func (h *Host) serveControl(w http.ResponseWriter, r *http.Request) {
+	if h.cfg.ControlKey == "" {
+		writeHostError(w, http.StatusNotFound, "not_found", "unknown route")
+		return
+	}
+	if !bearerMatches(r.Header.Get("Authorization"), h.cfg.ControlKey) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeHostError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid control key")
+		return
+	}
+	switch {
+	case r.URL.Path == "/control/status" && r.Method == http.MethodGet:
+	case r.URL.Path == "/control/unload" && r.Method == http.MethodPost:
+		h.Unload()
+	case r.URL.Path == "/control/hold" && r.Method == http.MethodPost:
+		h.Hold()
+	case r.URL.Path == "/control/release" && r.Method == http.MethodPost:
+		h.ReleaseHold()
+	default:
+		writeHostError(w, http.StatusNotFound, "not_found", "unknown route")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(h.Status())
 }
 
 // serveModels answers from the host itself so listing never loads a model.
@@ -443,6 +521,11 @@ func (h *Host) serveInference(w http.ResponseWriter, r *http.Request) {
 	}
 	eng, status := h.acquire()
 	if eng == nil {
+		if status.Held {
+			writeHostError(w, http.StatusServiceUnavailable, "model_held",
+				"the GPU is reserved for another app; the model loads again once it is released")
+			return
+		}
 		if status.State == HostFailed {
 			writeHostError(w, http.StatusServiceUnavailable, "model_unavailable",
 				"the model is not running: "+status.Reason)
@@ -488,6 +571,9 @@ func (h *Host) acquire() (*RunningEngine, HostStatus) {
 		h.inflight++
 		h.lastUsed = h.cfg.Now()
 		return h.engine, HostStatus{}
+	}
+	if h.held {
+		return nil, HostStatus{State: h.state, Reason: h.reason, Held: true}
 	}
 	if h.state == HostUnloaded {
 		h.startLoadLocked(0)
