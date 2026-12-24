@@ -13,6 +13,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catrust"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/tmux"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/fatih/color"
@@ -134,10 +135,11 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isHousekeepingReadOnlyCommand(cmd) {
 			return
 		}
-		// Explicit owner-only seat metadata must not bootstrap CA trust, read
-		// device credentials, repair an update or start the updater/logging.
-		// This follows profile admission so HPC's positive list stays closed.
-		if isHarnessSeatCLI(cmd) {
+		// Explicit owner-only seat metadata and the read-only harness listing
+		// must not bootstrap CA trust, read device credentials, repair an update
+		// or start the updater/logging. This follows profile admission so HPC's
+		// positive list stays closed.
+		if isHarnessLocalCLI(cmd) {
 			return
 		}
 		// The CI runner supervisor runs as the dedicated CI account, and its
@@ -381,10 +383,23 @@ func Execute() {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(2)
 	}
-	err := rootCmd.Execute()
-	if err != nil {
-		os.Exit(1)
+	// Started by the Windows Service Control Manager: run the command under
+	// an SCM handler so the service reaches RUNNING and Stop/Shutdown take the
+	// graceful shutdown path (citadel-cli#1579). Any other launch runs as before.
+	if handled, code := service.RunAsWindowsService(executeRootCommand); handled {
+		os.Exit(code)
 	}
+	if code := executeRootCommand(); code != 0 {
+		os.Exit(code)
+	}
+}
+
+// executeRootCommand runs the cobra root command and returns its exit code.
+func executeRootCommand() int {
+	if err := rootCmd.Execute(); err != nil {
+		return 1
+	}
+	return 0
 }
 
 // GetRootCmd returns the root command for documentation generation.

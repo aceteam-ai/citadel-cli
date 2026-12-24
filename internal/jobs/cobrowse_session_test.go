@@ -42,6 +42,22 @@ func TestCobrowseSession_AdvertisesEgressGuard(t *testing.T) {
 	t.Fatalf("egress_guard missing from capabilities: %v", got.Features)
 }
 
+func TestCobrowseSession_ReportsProfileIsolation(t *testing.T) {
+	out, err := runSession(t, map[string]string{"action": "capabilities"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	// The pipe alone does not isolate a profile from the node's own user, so
+	// the platform must keep showing its warning.
+	if got["profile_isolation"] != "none" {
+		t.Fatalf("profile_isolation = %v, want none", got["profile_isolation"])
+	}
+}
+
 func TestCobrowseSession_UnknownAction(t *testing.T) {
 	_, err := runSession(t, map[string]string{"action": "frobnicate"})
 	if err == nil {

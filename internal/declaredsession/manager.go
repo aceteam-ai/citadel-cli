@@ -26,11 +26,16 @@ type ManagedStatus struct {
 	Classification string `json:"classification"`
 	State          State  `json:"state"`
 	StopMarker     bool   `json:"stop_marker"`
+	// Live is set only for an authenticated holder in its verified scope.
+	Live bool `json:"live"`
+	// Viewers is nil when the holder is not live or predates the count.
+	Viewers *int `json:"viewers,omitempty"`
 }
 
 type managerPeer interface {
 	Hello() Hello
 	Status(context.Context) (State, error)
+	Viewers(context.Context) (int, error)
 	Stop(context.Context, string) error
 	PrepareRestart(context.Context, string) error
 	Close() error
@@ -173,7 +178,10 @@ func (m *Manager) observe(ctx context.Context, declaration Declaration, session 
 			defer peer.Close()
 			live, liveErr := peer.Status(ctx)
 			if liveErr == nil && haveState && sameHolderRecord(stored, peer.Hello(), live, observation) {
-				result.State, result.Classification = live, live.Phase
+				result.State, result.Classification, result.Live = live, live.Phase, true
+				if count, err := peer.Viewers(ctx); err == nil {
+					result.Viewers = &count
+				}
 				if haveMarker {
 					result.Classification = "stopping"
 					if marker.DeclarationRevision != declaration.Revision {
@@ -234,6 +242,14 @@ func (m *Manager) Status(ctx context.Context, name string) (ManagedStatus, error
 	if err != nil {
 		return ManagedStatus{Name: name, Classification: "config_error"}, err
 	}
+	return m.Observe(ctx, declaration)
+}
+
+// Observe classifies one host-process declaration without reading the
+// configuration, so a last good declaration can still be reported while the
+// file on disk does not load.
+func (m *Manager) Observe(ctx context.Context, declaration Declaration) (ManagedStatus, error) {
+	name := declaration.Name
 	session, err := m.store.OpenSession(name, false)
 	if errors.Is(err, os.ErrNotExist) {
 		status, _, err := m.observe(ctx, declaration, nil)
@@ -271,14 +287,17 @@ func (m *Manager) Inventory(ctx context.Context) ([]ManagedStatus, error) {
 }
 
 func (m *Manager) Start(ctx context.Context, name string) (ManagedStatus, error) {
-	return m.change(ctx, name, false)
+	return m.change(ctx, name, false, false)
 }
 
 func (m *Manager) Restart(ctx context.Context, name string) (ManagedStatus, error) {
-	return m.change(ctx, name, true)
+	return m.change(ctx, name, true, false)
 }
 
-func (m *Manager) change(ctx context.Context, name string, restart bool) (ManagedStatus, error) {
+// change is the one launch path. automatic marks an unattended reconcile: it
+// honors a stop marker instead of clearing it, retires a record only when the
+// old holder is proven absent, and applies the resume guard.
+func (m *Manager) change(ctx context.Context, name string, restart, automatic bool) (ManagedStatus, error) {
 	snapshot, declaration, err := m.declaration(name)
 	if errors.Is(err, ErrContainerSession) {
 		return ManagedStatus{Name: name, Classification: "container_runtime"}, err
@@ -326,6 +345,14 @@ func (m *Manager) change(ctx context.Context, name string, restart bool) (Manage
 		}
 		status, _, observeErr = m.observe(ctx, declaration, session)
 	}
+	if automatic {
+		if observeErr != nil && !status.StopMarker && m.retireAbsent(ctx, session) == nil {
+			status, _, observeErr = m.observe(ctx, declaration, session)
+		}
+		if status.StopMarker {
+			return status, observeErr
+		}
+	}
 	// A stop marker may have become durable immediately before a recovery
 	// state write failed. Only an explicit Stop retry may finish retiring this
 	// reservation; Start must not clear its veto while a late launcher can
@@ -358,6 +385,15 @@ func (m *Manager) change(ctx context.Context, name string, restart bool) (Manage
 			return status, ErrManager
 		}
 	}
+	if automatic {
+		// Recreating a session that already ran uses its restart argv, exactly
+		// as the holder's own respawn does: the first-run argv may mint an id.
+		restart = sessionHasRun(session, status.State)
+		if reason := m.resumeRefusal(declaration, restart); reason != "" {
+			status.Classification = reason
+			return status, ErrResume
+		}
+	}
 	owner, err := session.AcquireOwner(ctx)
 	if err != nil {
 		return ManagedStatus{Name: name, Classification: "holder_lost"}, ErrManager
@@ -366,7 +402,11 @@ func (m *Manager) change(ctx context.Context, name string, restart bool) (Manage
 	// Only this explicit local Start/Restart, after the gone proof above, clears it.
 	marker, present, err := session.ReadStopMarker()
 	if err == nil && present {
-		err = session.ClearStopMarker(guard, marker)
+		if automatic {
+			err = ErrConflict // Published since observation; never cleared unattended.
+		} else {
+			err = session.ClearStopMarker(guard, marker)
+		}
 	}
 	if closeErr := owner.Close(); err == nil {
 		err = closeErr

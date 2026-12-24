@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
@@ -46,12 +47,24 @@ func currentModelStoreConfig() services.ModelStoreConfig {
 // defaultStoreRootFor is the Citadel-owned default directory for an engine.
 func defaultStoreRootFor(engine string) string {
 	switch engine {
-	case "llamacpp":
+	case "llamacpp", "llamampere": // one shared directory (services.EngineCacheDirs)
 		return llamaCppCacheDirFn()
 	case "bonsai":
 		return defaultBonsaiCacheDir()
+	case "basalt":
+		return defaultBasaltCacheDir()
 	}
 	return ""
+}
+
+// defaultBasaltCacheDir is the Citadel-owned default ~/citadel-cache/basalt,
+// the directory services/compose/basalt.yml mounts at /models.
+func defaultBasaltCacheDir() string {
+	home, err := platform.UserHomeDir()
+	if err != nil {
+		return filepath.Join("citadel-cache", services.BasaltCacheDirName)
+	}
+	return filepath.Join(home, "citadel-cache", services.BasaltCacheDirName)
 }
 
 // modelStoreFor resolves an engine's store from the node manifest. It is the
@@ -178,6 +191,47 @@ func refusePinnedPayloadWithoutStore(payload map[string]string, engine string) e
 	}
 	return fmt.Errorf("the payload pins %s, but no model_store is configured for %s so the pin cannot be verified or honored; configure a model store for %s to use revision and sha256 pins",
 		pinDescription(revision, len(pins)), engine, engine)
+}
+
+// checkDefaultCacheDirWritable refuses a pull into the Citadel-owned default
+// store when that directory exists but this process cannot write it, which is
+// what a container runtime leaves behind when it creates a missing bind source
+// as root (citadel-cli#682). The refusal names the directory and the fix
+// rather than letting the downloader fail with a bare permission error.
+func checkDefaultCacheDirWritable(ctx JobContext, jobID, dir string) error {
+	if err := services.CheckEngineCacheDirWritable(dir); err != nil {
+		ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL refused: %v", jobID, err)
+		return err
+	}
+	return nil
+}
+
+// engineCacheBaseFn resolves the ~/citadel-cache base the embedded compose files
+// mount from. A seam so tests never create directories under the real home;
+// "" skips the pre-create entirely.
+var engineCacheBaseFn = defaultEngineCacheBase
+
+func defaultEngineCacheBase() string {
+	home, err := platform.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "citadel-cache")
+}
+
+// ensureDefaultEngineCacheDir creates an embedded engine's default cache
+// directory before compose up, so the container runtime never creates it as
+// root (citadel-cli#682). It does nothing when the manifest configures a
+// model_store for the engine (that directory is mounted instead, and Citadel
+// never creates an operator store). Best effort: a failure is logged and the
+// start proceeds as it did before.
+func ensureDefaultEngineCacheDir(ctx JobContext, manifestPath, engine string) {
+	if _, custom := modelStoreConfigFromManifestFile(manifestPath).Roots[engine]; custom {
+		return
+	}
+	if _, err := services.EnsureEngineCacheDir(engineCacheBaseFn(), engine); err != nil {
+		ctx.Log("warn", "     - could not create the cache directory for %s before start: %v", engine, err)
+	}
 }
 
 func pinDescription(revision string, pinCount int) string {

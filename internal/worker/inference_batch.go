@@ -58,7 +58,7 @@ type InferenceConcurrency struct {
 //   - vllm: continuous batching is always on, so a small fixed default is safe
 //     on any card; raise it per node once the engine's max sequences and KV
 //     budget are known.
-//   - llamacpp / bonsai: the server runs one request at a time unless it was
+//   - llamacpp / llamampere / bonsai / basalt: the server runs one request at a time unless it was
 //     started with parallel slots, and Citadel does not start it with any, so
 //     the default is 1 (the single-job lane). Configure the limit to match the
 //     server's --parallel value.
@@ -67,9 +67,11 @@ type InferenceConcurrency struct {
 // completions path today; it stays on the single-job lane until it has a chat
 // path.
 var defaultBatchedConcurrency = map[string]int{
-	"vllm":     4,
-	"llamacpp": 1,
-	"bonsai":   1,
+	"vllm":       4,
+	"llamacpp":   1,
+	"llamampere": 1,
+	"bonsai":     1,
+	"basalt":     1,
 }
 
 // maxBatchedConcurrency caps any configured limit so a typo cannot open an

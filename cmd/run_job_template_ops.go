@@ -137,6 +137,8 @@ type liveTemplateRunOps struct {
 	// published node name, or the enrolled node id on the HPC profile). nil falls
 	// back to the signer's key fingerprint in aep.ResolveNodeID.
 	receiptNodeID func() string
+	// now stamps step-log times (citadel-cli#1445). nil is time.Now.
+	now func() time.Time
 }
 
 // receiptNodeIDValue returns the serving node id to sign into a receipt.
@@ -171,9 +173,36 @@ var templateGCMu sync.Mutex
 // the outputs as node-backed references, and (when enabled) attaches a signed
 // receipt. The worker handler has already checked the per-node gate, the manifest
 // hash, and that the runner is a builtin with a non-empty handler name.
+//
+// Every run records a step log (citadel-cli#1445). A failure returns a
+// *worker.TemplateRunError that wraps the original error and carries the log
+// up to the failed step plus a scrubbed tail of the failure text.
 func (o liveTemplateRunOps) Run(ctx context.Context, req worker.TemplateRunRequest) (*worker.TemplateRunResult, error) {
 	start := time.Now()
+	steps := newTemplateStepLog(o.now)
+	res, err := o.run(ctx, req, steps, start)
+	if err == nil {
+		return res, nil
+	}
+	steps.end(templateStepStatusFailed)
+	logged := steps.snapshot()
+	stepsSHA, _ := templateStepsSHA256(logged)
+	return nil, &worker.TemplateRunError{
+		Err:         err,
+		Steps:       logged,
+		StepsSHA256: stepsSHA,
+		DurationMs:  time.Since(start).Milliseconds(),
+		NodeVersion: Version,
+		NodeCommit:  templateNodeCommit(),
+		StderrTail:  templateStderrTail(err, steps.scrub),
+	}
+}
 
+func (o liveTemplateRunOps) run(ctx context.Context, req worker.TemplateRunRequest, steps *templateStepLog, start time.Time) (*worker.TemplateRunResult, error) {
+	steps.begin(templateStepValidate, map[string]any{
+		"template_key":     req.TemplateKey,
+		"template_version": int64(req.TemplateVersion),
+	})
 	if strings.TrimSpace(o.workspaceDir) == "" {
 		return nil, fmt.Errorf("workspace directory is not configured")
 	}
@@ -220,6 +249,7 @@ func (o liveTemplateRunOps) Run(ctx context.Context, req worker.TemplateRunReque
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace symlinks: %w", err)
 	}
+	steps.scrub = templateWorkspaceScrubber(workspaceDir)
 	workspaceRoot, err := os.OpenRoot(workspaceDir)
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root: %w", err)
@@ -239,6 +269,12 @@ func (o liveTemplateRunOps) Run(ctx context.Context, req worker.TemplateRunReque
 	relRun := filepath.Join("templates", sanitizeTemplateSegment(req.TemplateKey), sanitizeTemplateSegment(req.JobID), attempt)
 	relInputs := filepath.Join(relRun, "inputs")
 	relOut := filepath.Join(relRun, "out")
+	steps.set("handler", runner.Handler)
+	steps.set("attested", entry.attested != nil)
+	steps.begin(templateStepStageInputs, map[string]any{
+		"inputs":    int64(len(inputFiles)),
+		"input_dir": filepath.ToSlash(relInputs),
+	})
 	if err := workspaceRoot.MkdirAll(relInputs, 0o700); err != nil {
 		return nil, errors.Join(fmt.Errorf("create input staging directory: %w", err), removeTemplateAttempt(workspaceRoot, relRun))
 	}
@@ -258,6 +294,11 @@ func (o liveTemplateRunOps) Run(ctx context.Context, req worker.TemplateRunReque
 		return nil, errors.Join(fmt.Errorf("open output root: %w", err), cleanupTemplateAttempt(workspaceRoot, inputRoot, nil, relRun))
 	}
 
+	steps.begin(templateStepRunnerLaunch, map[string]any{
+		"handler":    runner.Handler,
+		"attested":   entry.attested != nil,
+		"output_dir": filepath.ToSlash(relOut),
+	})
 	var outRels []string
 	var attested *attestedTemplateResult
 	var runErr error
@@ -282,42 +323,94 @@ func (o liveTemplateRunOps) Run(ctx context.Context, req worker.TemplateRunReque
 	if runErr != nil {
 		return nil, errors.Join(fmt.Errorf("builtin %q: %w", runner.Handler, runErr), cleanupTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun))
 	}
+	steps.begin(templateStepVerifyInputs, map[string]any{"inputs": int64(len(inputRels))})
 	if err := verifyStagedTemplateInputs(ctx, inputRoot, inputRels, inputHashes); err != nil {
 		return nil, errors.Join(err, cleanupTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun))
 	}
 
+	steps.begin(templateStepWriteOutputs, map[string]any{
+		"outputs":    int64(len(outRels)),
+		"output_dir": filepath.ToSlash(relOut),
+	})
 	outputs, outputDigests, err := o.collectOutputs(ctx, outRoot, relOut, outRels, templateMaxOutputFiles, templateMaxOutputEntries, templateMaxOutputBytes)
 	if err != nil {
 		return nil, errors.Join(err, cleanupTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun))
 	}
-	var attestedReceipt, attestedUsage map[string]any
-	if attested != nil {
-		// Sign before the attempt is marked complete, so a signing failure
-		// leaves no retained output that could be read without a receipt.
-		attestedReceipt, attestedUsage, err = o.signAttestedReceipt(signer, req, attested, outputDigests)
-		if err != nil {
-			return nil, errors.Join(err, cleanupTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun))
-		}
+	var totalBytes int64
+	for _, out := range outputs {
+		totalBytes += out.Bytes
 	}
-	if err := finishTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun, relInputs); err != nil {
-		return nil, err
-	}
+	steps.set("bytes", totalBytes)
+	steps.set("paths", strings.Join(outRels, ","))
 
 	res := &worker.TemplateRunResult{
 		Outputs:     outputs,
-		DurationMs:  time.Since(start).Milliseconds(),
 		InputHashes: inputHashes,
+		NodeVersion: Version,
+		NodeCommit:  templateNodeCommit(),
 	}
 	if attested != nil {
+		// Sign before the attempt is marked complete, so a signing failure
+		// leaves no retained output that could be read without a receipt.
+		steps.begin(templateStepSignReceipt, map[string]any{"attested": true})
+		attestedReceipt, attestedUsage, err := o.signAttestedReceipt(signer, req, attested, outputDigests)
+		if err != nil {
+			return nil, errors.Join(err, cleanupTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun))
+		}
+		steps.end(templateStepStatusOK)
+		if err := o.attachSteps(res, steps, signer, attestedReceipt); err != nil {
+			// The binding is part of the attested contract: fail closed.
+			return nil, errors.Join(jobs.ErrReceiptSigningUnavailable, cleanupTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun))
+		}
+		if err := finishTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun, relInputs); err != nil {
+			return nil, err
+		}
 		res.Receipt = attestedReceipt
 		res.AEPReceipt = attestedReceipt
 		res.WorkReceipts = []map[string]any{attestedReceipt}
 		res.Usage = attestedUsage
 		res.Report = attested.Report
+		res.DurationMs = time.Since(start).Milliseconds()
 		return res, nil
 	}
-	res.Receipt = signRunJobTemplateReceipt(req, outputDigests, o.receiptNodeIDValue())
+	if err := finishTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun, relInputs); err != nil {
+		return nil, err
+	}
+	var receiptSigner aep.Signer
+	if update.IsTruthy(os.Getenv("CITADEL_SIGN_AEP_RECEIPTS")) {
+		steps.begin(templateStepSignReceipt, map[string]any{"attested": false})
+		receiptSigner = o.attestedSigner()
+		res.Receipt = signRunJobTemplateReceiptWith(receiptSigner, req, outputDigests, o.receiptNodeIDValue())
+		steps.set("signed", res.Receipt != nil)
+	}
+	steps.end(templateStepStatusOK)
+	if err := o.attachSteps(res, steps, receiptSigner, res.Receipt); err != nil {
+		// Fail open like the generic receipt: the run succeeded.
+		Log("template %q: steps binding not signed: %v", req.TemplateKey, err)
+	}
+	res.DurationMs = time.Since(start).Milliseconds()
 	return res, nil
+}
+
+// attachSteps puts the closed step log and its hash on res and, when receipt
+// is non-nil, the node-signed binding of that hash to receipt. The log is
+// attached even when the binding fails.
+func (o liveTemplateRunOps) attachSteps(res *worker.TemplateRunResult, steps *templateStepLog, signer aep.Signer, receipt map[string]any) error {
+	res.Steps = steps.snapshot()
+	stepsSHA, err := templateStepsSHA256(res.Steps)
+	if err != nil {
+		return fmt.Errorf("hash steps: %w", err)
+	}
+	res.StepsSHA256 = stepsSHA
+	if receipt == nil {
+		return nil
+	}
+	binding, err := signTemplateStepsBinding(signer, receipt, stepsSHA)
+	if err != nil {
+		return err
+	}
+	res.StepsBinding = binding
+	return nil
 }
 
 func (o liveTemplateRunOps) attestedSigner() aep.Signer {
@@ -674,7 +767,13 @@ func signRunJobTemplateReceipt(req worker.TemplateRunRequest, outputDigests []st
 	if len(servingNodeID) > 0 {
 		node = servingNodeID[0]
 	}
-	signer := nodeidentity.Convergent(network.GetNodeConfigDir())
+	return signRunJobTemplateReceiptWith(nodeidentity.Convergent(network.GetNodeConfigDir()), req, outputDigests, node)
+}
+
+// signRunJobTemplateReceiptWith is signRunJobTemplateReceipt with an explicit
+// signer, so the steps binding (citadel-cli#1445) is signed by the same key as
+// the receipt it binds. It does not check CITADEL_SIGN_AEP_RECEIPTS.
+func signRunJobTemplateReceiptWith(signer aep.Signer, req worker.TemplateRunRequest, outputDigests []string, node string) map[string]any {
 	nodeID, err := aep.ResolveNodeID(signer, node)
 	if err != nil {
 		Log("template %q: AEP receipt not signed (node id unresolved): %v", req.TemplateKey, err)

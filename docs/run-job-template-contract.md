@@ -107,6 +107,51 @@ manifest hash and ordered output digests, and remains fail-open for signing erro
 Runs retain serialized-lane routing and use the generous long-tier watchdog
 fallback when the payload does not provide `timeout_ms`.
 
+### Step log and signed step binding (citadel-cli#1445)
+
+Every result, success or failure, carries `steps`, `steps_sha256`,
+`node_version` (the running binary's version) and `node_commit` (its VCS
+revision, absent when the build recorded none). `cmd.templateStepLog` owns the
+record shape and its bounds: each step is `{name, started_at, ended_at, status,
+params}`, times are UTC RFC 3339 with nanoseconds, `status` is `ok` or `failed`,
+and at most 32 steps are kept. `params` holds at most 16 strings, integers or
+booleans; strings are scrubbed by `redact.Text`, cut to 256 bytes, and name paths
+relative to the job workspace. The adapter's step names are stable:
+`validate`, `stage_inputs`, `runner_launch`, `verify_inputs`, `write_outputs`
+and, when a receipt is signed, `sign_receipt`.
+
+`steps_sha256` is `"sha256:" + hex(sha256(canonical))`, where `canonical` is
+Python `json.dumps({"steps": steps}, sort_keys=True, separators=(",", ":"))`
+over the reported steps, so the platform recomputes it from what it received.
+
+The step hash is not a field of the v2 receipt (adding one would change the
+canonical form every verifier pins). Instead, whenever a receipt is signed the
+result also carries `steps_binding`, signed by the same node key:
+
+- `payload` is the canonical JSON (same rules) of the string object
+  `{job_id, node_id, output_sha256, receipt_signature, steps_sha256}`, each value
+  copied from the receipt except `steps_sha256`;
+- the node signs `nodeidentity.ContextMessage("citadel/run-job-template-steps/v1",
+  payload)` (context, one zero byte, payload) with ECDSA P-256 over its SHA-256;
+- `steps_binding` reports `context`, those five values,
+  `public_key_fingerprint` and the base64 `signature`.
+
+A verifier recomputes `steps_sha256` from `steps`, checks that it and
+`receipt_signature` match the binding, rebuilds the message and verifies the
+signature with the key registered for the receipt's fingerprint. Removing a step,
+changing a parameter or moving the binding onto another receipt fails one of
+those checks. An attested builtin fails closed when the binding cannot be signed;
+the generic receipt path stays fail-open and then omits `steps_binding`.
+
+A failed run reports the steps up to the failed one (marked `failed`),
+`duration_ms` and `stderr_tail`: the last 2048 bytes of the failure text with
+the workspace path removed and secrets scrubbed. `worker.TemplateRunError`
+carries these and unwraps to the original error, so retry classification is
+unchanged.
+
+Not reported yet: builtin-internal phases (capture, encode, mux), `queue_wait_ms`
+and the `peak_cpu_percent`, `peak_gpu_percent` and `peak_ram_bytes` samples.
+
 ## Compiled-in builtins
 
 `papercraft-render` accepts params `{}` or a finite `duration_seconds` in
