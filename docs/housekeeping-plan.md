@@ -84,6 +84,44 @@ An assume-unchanged or skip-worktree index marker also yields
 those markers. Oversized or unreadable index evidence fails the inspection.
 This remains advisory and never proves the worktree safe to remove.
 
+## Native package-manager prune (`housekeeping run`)
+
+`citadel housekeeping run` is the first executor. `housekeeping.RunNativePrune`
+owns its decisions and `housekeeping.NativePruneCommand` owns the only argv it
+runs: `uv cache prune --cache-dir ROOT` for `uv_cache` and
+`pnpm store prune --store-dir ROOT` for `pnpm_store`. Those commands remove
+only entries the tool itself considers unreferenced and coordinate with that
+tool's own writers, so the tool, not citadel, decides what is deleted. Every
+other kind (Go build cache, npm, Gradle, Docker builder, scratch, worktree)
+is reported as `native_prune_unsupported` and left alone, because removing
+whole entries still needs the producer exclusion described below.
+
+The command reads only the node policy at
+`<node config dir>/housekeeping/policy.json` and refuses to run as root, since
+it executes the tool found on `PATH`. Targets run in alias order. For each one,
+the guard reads available space on the target's filesystem and skips it when
+that is at or above `keep_free_bytes` (default 20 GiB), so a prune that frees
+enough space stops later targets on the same filesystem. A target is also
+skipped when its root is missing, a symlink or not owned by the effective
+user, when free space cannot be read, when a process is positively observed
+holding the root, or when the tool is not installed. Unknown open-handle
+evidence does not block a native prune; it must still block any whole-entry
+removal. The age threshold does not apply, because reachability, not age,
+decides what a native prune removes.
+
+Each prune is journaled in `<node config dir>/housekeeping/journal`, created
+private when absent. The pending marker is written before the tool runs and
+settled with the measured growth in available space afterwards. Other writers
+on the same filesystem can make that figure larger or smaller than what the
+tool removed. A failed or timed-out prune (ten minutes) keeps the pending hold
+and stops the run, so later runs refuse until an operator has inspected it.
+Skips appear in the command's JSON output but are not journaled, so repeated
+runs do not consume journal capacity. `housekeeping status --latest-receipt`
+and the doctor summary show the latest settled prune. The output never carries
+root paths, commands or tool output.
+
+There is no timer, install hook or platform trigger yet. Run it manually.
+
 ## Input contract
 
 The versioned metadata input is limited to 1 MiB and 256 targets. Unknown fields,

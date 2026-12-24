@@ -71,10 +71,15 @@ freshness attestation or launch authorization.
 `isHousekeepingPlanCommand` scopes its startup exemption after profile admission.
 It does not scan, inspect native handles/Git state, delete, install a timer or
 publish remote cleanup authority. See `docs/housekeeping-plan.md` for that boundary.
-`housekeeping.BeginCleanup` owns an unwired durable run journal, not native
+`housekeeping.BeginCleanup` owns a durable run journal, not native
 cleanup admission. Closing its process lock preserves unsettled receipts;
-only explicit handle-free settlement may clear a pending run. No caller or
-timer currently invokes it, and no cache/worktree deletion is enabled.
+only explicit settlement may clear a pending run.
+`housekeeping.RunNativePrune` (behind the manual, non-root `citadel housekeeping
+run`) is its only caller: below a target's keep-free threshold it runs the
+package manager's own prune, and `housekeeping.NativePruneCommand` owns which
+kinds have one (uv and pnpm only). A failed prune keeps the journal hold. No
+timer or platform trigger invokes it, and no whole-entry cache, scratch or
+worktree deletion is enabled.
 
 `computeruse.Allowed` owns the local `computer_use` gate for `citadel computer-use target add|check`
 (citadel-cli#2582, S7.1): a strict permissions load, so an unreadable file or a setup-posture PC reads as off,
