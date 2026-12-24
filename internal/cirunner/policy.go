@@ -34,6 +34,9 @@ type Policy struct {
 	Image   string
 	Guards  string
 	Quirks  string
+	// Thermal is the enforced thermal guard (nil when the policy has none).
+	// The other guards in Guards are carried but not yet enforced.
+	Thermal *ThermalGuard
 }
 
 var (
@@ -44,7 +47,8 @@ var (
 )
 
 // Strict wire types make new control-plane policy fields fail closed until
-// the node understands them. S1 carries guards but does not enforce them.
+// the node understands them. Only the thermal guard is enforced so far; the
+// other guards are carried but not acted on.
 type policyWire struct {
 	Role        string      `json:"role"`
 	Enabled     bool        `json:"enabled"`
@@ -139,6 +143,13 @@ func ParsePolicy(config map[string]string) (Policy, error) {
 		return Policy{}, fmt.Errorf("ci-runner policy: arc role needs pools")
 	}
 	p := Policy{Role: w.Role, Enabled: w.Enabled, Pools: w.Pools, MaxJobs: w.MaxJobs, Site: w.Site, Repos: w.Repos, Image: w.RunnerImage}
+	if w.Guards != nil && w.Guards.Thermal != nil {
+		t := w.Guards.Thermal
+		p.Thermal = &ThermalGuard{CPUMax: t.CPUMax, CPUResume: t.CPUResume, GPUMax: t.GPUMax, GPUResume: t.GPUResume, Required: t.Required}
+		if err := p.Thermal.validate(); err != nil {
+			return Policy{}, err
+		}
+	}
 	var raw map[string]json.RawMessage
 	_ = json.Unmarshal([]byte(config["policy"]), &raw)
 	p.Guards = string(raw["guards"])

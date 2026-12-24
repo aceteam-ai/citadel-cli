@@ -237,8 +237,17 @@ func ciStatusFrom(s *cirunner.Snapshot) *status.CIStatus {
 		return nil
 	}
 	state := s.State
-	if state == cirunner.StateError || state == cirunner.StateRefused {
+	switch state {
+	case cirunner.StateError, cirunner.StateRefused:
 		state = cirunner.StateDisabled
+	case cirunner.StatePaused:
+		// The S0 server has no paused state yet. A guard pause offers no new
+		// slot and lets busy ones finish, which is draining while a slot is
+		// left and disabled once none is; pause_reasons says why.
+		state = cirunner.StateDisabled
+		if len(s.Slots) > 0 {
+			state = cirunner.StateDraining
+		}
 	}
 	provisioning := "unknown"
 	switch s.Provisioning.Status {
@@ -269,6 +278,10 @@ func ciStatusFrom(s *cirunner.Snapshot) *status.CIStatus {
 	}
 	for _, j := range s.RecentJobs {
 		out.RecentJobs = append(out.RecentJobs, ciJobFactsFrom(j))
+	}
+	for _, r := range s.PauseReasons {
+		since := r.Since.UTC()
+		out.PauseReasons = append(out.PauseReasons, status.CIPauseReason{Guard: r.Guard, Reading: r.Reading, Since: &since})
 	}
 	return out
 }

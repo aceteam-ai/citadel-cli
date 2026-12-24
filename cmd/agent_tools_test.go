@@ -305,7 +305,9 @@ func TestAgentWorkerRestartServiceManaged(t *testing.T) {
 	origExit, origDelay := processExiter, serviceRestartDelay
 	processExiter = func(code int) { exited <- code }
 	serviceRestartDelay = 1 * time.Millisecond
-	defer func() { processExiter, serviceRestartDelay = origExit, origDelay }()
+	origReset := resetOwnRestartCounter
+	resetOwnRestartCounter = func(context.Context) error { return nil }
+	defer func() { processExiter, serviceRestartDelay, resetOwnRestartCounter = origExit, origDelay, origReset }()
 
 	res, err := buildAgentProviders(context.Background(), agentProviderDeps{state: state}).WorkerRestart()
 	if err != nil {
