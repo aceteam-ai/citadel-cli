@@ -10,17 +10,21 @@ import (
 // startDeclaredReconciler converges host-process declared sessions for the life
 // of the worker (#1177). The caller must hold the single-instance worker lock.
 // Cancelling ctx ends only the loop: holders live in their own scopes.
-func startDeclaredReconciler(ctx context.Context, nodeDir string) {
+// The result reads the last pass for the heartbeat; it is nil when this worker
+// supervises no declared sessions.
+func startDeclaredReconciler(ctx context.Context, nodeDir string) func() *declaredsession.Report {
 	store, manager, err := openDeclaredManager(nodeDir)
 	if errors.Is(err, declaredsession.ErrUnsupported) {
-		return
+		return nil
 	}
 	if err != nil {
 		Debug("declared sessions: not supervised by this worker: %v", err)
-		return
+		return nil
 	}
+	reconciler := declaredsession.NewReconciler(manager, Log)
 	go func() {
 		defer store.Close()
-		declaredsession.NewReconciler(manager, Log).Run(ctx)
+		reconciler.Run(ctx)
 	}()
+	return reconciler.Latest
 }

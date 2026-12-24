@@ -386,7 +386,9 @@ unattended start: unlike `Manager.Start` it never clears a stop marker, and only
 close a record left by a reboot. The holder writes that marker for any exit that must stay down
 (`holder.writeExitMarker`); a signalled holder writes none, which is how a reboot stays
 distinguishable from an exit. `Manager.resumeRefusal` blocks an unattended start that would lose the
-session's conversation. See `docs/declared-session-reconcile.md`.
+session's conversation. `declaredsession.Report` is the only projection of these sessions that leaves
+the node (heartbeat `declared_sessions`): add a field there only if it cannot carry argv, a path, an
+environment value or console output. See `docs/declared-session-reconcile.md`.
 
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,

@@ -76,6 +76,9 @@ type wireFrame struct {
 	Sequence    uint64 `json:"sequence,omitempty"`
 	Hello       *Hello `json:"hello,omitempty"`
 	State       *State `json:"state,omitempty"`
+	// Viewers answers only the "viewers" op, so a client that never asks never
+	// receives a field its strict decoder does not know.
+	Viewers *int `json:"viewers,omitempty"`
 }
 
 // Reject duplicate and noncanonical fields at every object depth before typed
@@ -236,7 +239,7 @@ func validDimensions(cols, rows uint16) bool {
 func validClientFrame(f wireFrame, attached bool) bool {
 	// No client-supplied state, hello, reason or sequence can become authority
 	// or a reflected diagnostic. Per-operation fields form a closed allowlist.
-	if f.State != nil || f.Hello != nil || f.Reason != "" || f.Sequence != 0 {
+	if f.State != nil || f.Hello != nil || f.Viewers != nil || f.Reason != "" || f.Sequence != 0 {
 		return false
 	}
 	switch f.Op {
@@ -248,7 +251,7 @@ func validClientFrame(f wireFrame, attached bool) bool {
 		return attached && f.Incarnation == "" && !f.ReadOnly && !f.TakeControl && len(f.Data) == 0 && validDimensions(f.Cols, f.Rows)
 	case "take_control", "detach", "ping":
 		return attached && f.Incarnation == "" && !f.ReadOnly && !f.TakeControl && f.Cols == 0 && f.Rows == 0 && len(f.Data) == 0
-	case "status":
+	case "status", "viewers":
 		return !attached && f.Incarnation == "" && !f.ReadOnly && !f.TakeControl && f.Cols == 0 && f.Rows == 0 && len(f.Data) == 0
 	case "stop", "restart", "reload":
 		return !attached && f.Incarnation != "" && !f.ReadOnly && !f.TakeControl && f.Cols == 0 && f.Rows == 0 && len(f.Data) == 0

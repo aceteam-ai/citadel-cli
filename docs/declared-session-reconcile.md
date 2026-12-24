@@ -39,3 +39,23 @@ declared command names `claude` or `codex` directly:
   `resume_missing`, never replaced by a fresh conversation.
 
 `citadel sessions start` is an operator action and does not apply these checks.
+
+## Status and heartbeat
+
+`citadel sessions status` with no name prints one summary per session, and the
+heartbeat carries the same shape as `declared_sessions`. `declaredsession.Report`
+owns the fields: state, mode, lane class, child PID, holder uptime, restarts,
+last exit, viewers and holder version. It never carries argv, paths, environment
+or console output. PID, uptime, viewers and version appear only for a holder that
+authenticated in its verified scope.
+
+- The heartbeat reads the reconciler's last pass from memory, so its viewer count
+  and uptime can be one safety interval old.
+- A node with no declared sessions omits the block.
+- `config_error` is set while `sessions.yaml` does not load. The worker keeps
+  reporting the last good set; the command, which has no history, lists none.
+- `orphan` is a live holder whose declaration was removed.
+- A holder older than the viewer count omits `viewers`.
+
+`class` is an optional declaration field, `build`, `chat` or `light`, so the
+control plane can count lanes for placement.

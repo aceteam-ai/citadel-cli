@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/pulse"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
@@ -101,6 +102,8 @@ type APIPublisher struct {
 	autoUpdateFn func() *status.AutoUpdateReport
 	controlTLSFn func() *status.ControlTLSReport
 
+	declaredSessionsFn func() *declaredsession.Report
+
 	// markerDir, when non-empty, is where the cross-process heartbeat
 	// freshness marker is written after every publish attempt (#726; see
 	// marker.go and RedisPublisher.markerDir's longer comment). Empty is the
@@ -129,6 +132,11 @@ func (p *APIPublisher) SetAutoUpdateProvider(fn func() *status.AutoUpdateReport)
 // not publish this evidence.
 func (p *APIPublisher) SetControlTLSProvider(fn func() *status.ControlTLSReport) {
 	p.controlTLSFn = fn
+}
+
+// SetDeclaredSessionsProvider mirrors RedisPublisher.SetDeclaredSessionsProvider.
+func (p *APIPublisher) SetDeclaredSessionsProvider(fn func() *declaredsession.Report) {
+	p.declaredSessionsFn = fn
 }
 
 // SetOnStatus registers a callback invoked with each collected status. Used to
@@ -323,6 +331,9 @@ func (p *APIPublisher) publishStatus(ctx context.Context) error {
 	}
 	if p.autoUpdateFn != nil {
 		msg.AutoUpdate = p.autoUpdateFn()
+	}
+	if p.declaredSessionsFn != nil {
+		msg.DeclaredSessions = p.declaredSessionsFn()
 	}
 	if p.controlTLSFn != nil {
 		msg.ControlTLS = p.controlTLSFn()
