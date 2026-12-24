@@ -805,13 +805,17 @@ func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, pr
 	m.mu.Unlock()
 
 	guarded := s.egressGuarded()
+	navigatePending := false
 	if (guarded || s.downloadDeny) && startURL != "" && !strings.EqualFold(startURL, "about:blank") {
 		// The browser launched on about:blank. The route check and download
 		// policy are complete before requesting the start URL exactly once.
 		nctx, ncancel := context.WithTimeout(context.Background(), egressFirstNavigateWait)
 		err := egressFirstNavigate(nctx, s, startURL)
 		ncancel()
-		if err != nil {
+		if errors.Is(err, errFirstLoadPending) {
+			// The request is out and may be single use: keep the session.
+			navigatePending = true
+		} else if err != nil {
 			_ = m.Stop(id)
 			if guarded {
 				return CobrowseSessionStatus{}, fmt.Errorf("guarded session could not open its start page: %w", err)
@@ -836,6 +840,10 @@ func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, pr
 		// once it observes a committed, non-blank URL.
 		s.setFirstLoadPending(startURL)
 		st.FirstLoad, st.PendingOrigin = FirstLoadPending, urlOrigin(startURL)
+		if navigatePending {
+			// The navigate wait already used the start-up time a slow page gets.
+			return withBrowserInterstitial(st), nil
+		}
 		if p, perr := s.pinActionCtx(pctx); perr == nil {
 			// The browser opens on about:blank, which already reads
 			// "complete", before the launch URL commits. Wait for the page to
@@ -932,6 +940,10 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	lo := m.launchOpts
 	tpolicy, tevent := m.targetPolicy, m.targetEvent
 	m.mu.Unlock()
+	localGuard := lo.EgressGuard
+	if localGuard != nil && (guardNeeded || lo.ProxyServer != localGuard.ProxyURL()) {
+		return nil, errors.New("local browser guard must match its configured proxy")
+	}
 	// A download-deny policy lives on this worker's CDP connection. Keep the
 	// browser in the worker's control group so every exit path stops it.
 	lo.Detach = m.useResolver && detachedWorker.Load() && !s.downloadDeny
@@ -948,7 +960,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// Guarded and download-deny browsers open on about:blank. The launcher
 	// arms their policies before the start URL is requested exactly once.
 	launchURL := startURL
-	if guard != nil || s.downloadDeny {
+	if guard != nil || localGuard != nil || s.downloadDeny {
 		launchURL = "about:blank"
 		if enc != nil {
 			// A restored profile could reopen its last tabs before policy setup.
@@ -988,8 +1000,12 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// it elsewhere). Stopping the proc also closes the guard. This runs
 	// before the page set below exists, so the canary's short-lived tab is
 	// never tracked (or picked as the active page).
-	if guard != nil {
-		if err := egressRouteCheck(proc, guard); err != nil {
+	if guard != nil || localGuard != nil {
+		routeGuard := guard
+		if routeGuard == nil {
+			routeGuard = localGuard
+		}
+		if err := egressRouteCheck(proc, routeGuard); err != nil {
 			dropTargetSet(proc.debugPort)
 			_ = proc.stop()
 			return nil, err
@@ -1020,6 +1036,8 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 		if nodePublicOnly {
 			s.egress = EgressPublicOnly
 		}
+	} else if localGuard != nil {
+		s.egress = EgressPublicOnly
 	}
 	s.mu.Unlock()
 	s.startChooserWatch(proc.debugPort)

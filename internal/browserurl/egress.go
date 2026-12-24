@@ -48,6 +48,7 @@ type EgressGuard struct {
 	// canaryHost is a random name the guard answers itself (VerifyRouted).
 	canaryHost     string
 	canarySeen     atomic.Bool
+	canaryProbes   map[string]*atomic.Bool
 	trafficAllowed atomic.Bool
 	// closing is set by Close; failed is closed when Serve exits without it.
 	closing atomic.Bool
@@ -150,6 +151,38 @@ func (g *EgressGuard) CanaryURL() string { return "http://" + g.canaryHost + "/"
 // CanarySeen reports whether a request for CanaryURL's host reached the guard.
 func (g *EgressGuard) CanarySeen() bool { return g.canarySeen.Load() }
 
+// CanaryProbe is a one-launch route check. A shared local proxy must not let
+// an earlier session's successful check prove a later browser's route.
+type CanaryProbe struct {
+	guard *EgressGuard
+	host  string
+	seen  *atomic.Bool
+}
+
+func (p *CanaryProbe) URL() string { return "http://" + p.host + "/" }
+func (p *CanaryProbe) Seen() bool  { return p.seen.Load() }
+func (p *CanaryProbe) Close() {
+	p.guard.mu.Lock()
+	delete(p.guard.canaryProbes, p.host)
+	p.guard.mu.Unlock()
+}
+
+func (g *EgressGuard) NewCanaryProbe() (*CanaryProbe, error) {
+	var token [12]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return nil, err
+	}
+	host := hex.EncodeToString(token[:]) + canarySuffix
+	seen := &atomic.Bool{}
+	g.mu.Lock()
+	if g.canaryProbes == nil {
+		g.canaryProbes = make(map[string]*atomic.Bool)
+	}
+	g.canaryProbes[host] = seen
+	g.mu.Unlock()
+	return &CanaryProbe{guard: g, host: host, seen: seen}, nil
+}
+
 // AllowTraffic opens the proxy after the browser interceptor is armed.
 func (g *EgressGuard) AllowTraffic() { g.trafficAllowed.Store(true) }
 
@@ -162,10 +195,18 @@ func (g *EgressGuard) isCanary(host string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	if strings.TrimSuffix(strings.ToLower(host), ".") != g.canaryHost {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == g.canaryHost {
+		g.canarySeen.Store(true)
+		return true
+	}
+	g.mu.Lock()
+	seen := g.canaryProbes[host]
+	g.mu.Unlock()
+	if seen == nil {
 		return false
 	}
-	g.canarySeen.Store(true)
+	seen.Store(true)
 	return true
 }
 

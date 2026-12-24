@@ -470,7 +470,9 @@ Before the session is usable, `verifyEgressRoute` opens the guard's random
 it (a managed proxy policy would otherwise route around it). Nothing loads
 before that check: a guarded browser launches on about:blank, a restored
 profile's saved tabs are removed first (`clearSessionRestore`), and
-`startSession` sends the start URL once afterwards (`egressFirstNavigate`).
+`startSession` sends the start URL once afterwards (`egressFirstNavigate`). A
+start page that has not answered within `egressFirstNavigateWait` keeps the
+session with `first_load: pending`; any other failure to open it stops the session.
 Besides `BlockedAddr`, the guard refuses this machine's own addresses and
 on-link networks (`ownNet`, refreshed every 30s, fail-closed with no list):
 `browserurl.DefaultInterfacePrefixes` owns that list, the interface masks plus

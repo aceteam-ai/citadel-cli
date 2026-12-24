@@ -88,6 +88,42 @@ func TestEgressGuardHoldsTrafficUntilArmed(t *testing.T) {
 	}
 }
 
+func TestEgressCanaryProbesAreIndependent(t *testing.T) {
+	g, err := StartEgressGuardWithOptions(EgressGuardOptions{HoldTraffic: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	first, err := g.NewCanaryProbe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := g.NewCanaryProbe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	pu, _ := url.Parse(g.ProxyURL())
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
+	response, err := client.Get(first.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if !first.Seen() || second.Seen() || g.CanarySeen() {
+		t.Fatal("one launch's canary was reused as another launch's proof")
+	}
+	response, err = client.Get(second.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if !second.Seen() {
+		t.Fatal("second launch did not get its own proof")
+	}
+}
+
 func TestEffectProxyAllowsPrivateOnlyAfterArming(t *testing.T) {
 	var hits atomic.Int64
 	fix := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
