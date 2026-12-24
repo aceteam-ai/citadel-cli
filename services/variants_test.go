@@ -110,7 +110,7 @@ func TestBuildServiceMapSelectsHostDefault(t *testing.T) {
 	if darwin["llamacpp"] != readComposeFile(t, "llamacpp.darwin.yml") {
 		t.Error("darwin ServiceMap[llamacpp] must be the CPU template")
 	}
-	for _, name := range []string{"vllm", "sglang", "bonsai", "diffusers", "unlimited-ocr", "omnivoice", "granite-docling"} {
+	for _, name := range []string{"vllm", "sglang", "bonsai", "diffusers", "unlimited-ocr", "omnivoice", "granite-docling", "llamampere"} {
 		if darwin[name] == "" || darwin[name] != linux[name] {
 			t.Errorf("darwin ServiceMap[%q] must retain the Linux base for file compatibility", name)
 		}

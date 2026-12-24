@@ -120,6 +120,36 @@ the tag, release ID, CI source commit and receipt digest. The signature has no
 private key material or credential in its arguments, output or draft asset.
 Consumers must require a successful stage A command exit.
 
+### Unattended stage A agent (one poll)
+
+`scripts/stage_a_agent.py run` performs one poll; a later slice installs it as a
+per-user LaunchAgent. Its state directory (default `~/.citadel-stage-a`) must be
+owned by the user with no group or other access. The gates run in this order,
+and each can only stop work:
+
+1. The `enabled` flag file in the state directory. Remove it to stop the agent.
+2. Any open issue in the repository labelled `release-hold`.
+3. The agent's own lock (separate from the stage A lock the child takes).
+4. Selection: exactly one draft whose tag is a stable `vX.Y.Z` above every
+   published release, with one CI receipt matching the draft target, the full
+   CI asset set and no stage A or manifest signature asset. More than one
+   such draft, or any malformed or partial draft, refuses.
+5. The ledger (`ledger.json`): a release ID with an entry is never tried again.
+   The entry is written before stage A starts; remove it by hand to allow a retry.
+6. The release-script pin (`release-scripts.pin`): the digest that
+   `scripts/stage_a_agent.py pin-digest <checkout>` prints for the reviewed
+   release scripts. A fresh clone of `origin/release/vX.Y.Z` with a different
+   digest refuses before any of its scripts run. The pin covers the Python and
+   shell release scripts, `scripts/releasesign` and `internal/releasesig`; other
+   packages compiled by `go run ./scripts/releasesign` rely on branch protection.
+
+It then runs the preflight and the Apple-only command from that clone with a
+scrubbed environment (`GOTOOLCHAIN=local`), records the outcome and removes the
+clone. Success requires exit 0 and a final `STAGE_A_SHA256` line. Each stage run
+writes one owner-only log of at most 256 KiB under `logs/`, and only the newest
+20 are kept. The agent reads only the hold-label issue query and the release list;
+it never edits a draft body, signs a manifest or publishes.
+
 ### Stage B: manifest signing, on the release machine
 
 ```bash
