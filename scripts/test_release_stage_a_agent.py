@@ -24,7 +24,7 @@ DIGEST = 'd' * 64
 def draft(tag='v2.300.0', release_id=300, **changes):
     names = release_draft.release_asset_names(tag) + ['checksums.txt']
     receipt = {'tag': tag, 'commit': COMMIT, 'run_id': 1, 'ci_run': 2, 'pr': 3,
-               'checksums_sha256': 'e' * 64}
+               'checksums_sha256': 'e' * 64, 'desktop_app_sha256': 'd' * 64}
     release = {
         'id': release_id,
         'tag_name': tag,
