@@ -814,6 +814,7 @@ func initialServiceOptionsForHost(goos string, gpuCount func() int, serving func
 		"vllm (High-throughput OpenAI-compatible API)",
 		"ollama (General purpose, easy to use)",
 		"llamacpp (Versatile GGUF server)",
+		"llamampere (GGUF server for NVIDIA RTX 30 series)",
 		"extraction (Entity/relation extraction, CPU-only)",
 		"diffusers (Text-to-image generation, GPU)",
 	} {

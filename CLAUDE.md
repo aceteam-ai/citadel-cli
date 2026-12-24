@@ -3450,7 +3450,7 @@ bridge stays `provisioned` with its QR). `TestForceRecreateBridgeStackPullsThenF
 ### Per-service llama-server `extra_args` (citadel-cli#2200, slice of #2171)
 
 `services.ValidateExtraArgs` owns which llama-server flags a manifest service
-may pass (`extra_args:` on `llamacpp` and `bonsai` only) and what it refuses:
+may pass (`extra_args:` on the services in `extraArgsEnv` only) and what it refuses:
 listen address, port, API key, model paths outside `/models`, network model
 downloads, non-CPU `-ot` targets, unknown flags, and any list element that is
 not exactly one compose-safe argument. Read the allowlist table there, not here.
@@ -3520,6 +3520,23 @@ it cannot hold the single swap slot past that ceiling. The pull is
 `tag@digest` by digest). Tests: `TestSwapImage_*`, `TestEngineImageState_*`,
 `TestEnsureEngineImagePulled*`, `TestSwap_ImagePull*`,
 `TestSwap_LongImagePullIsBoundedByTheCeiling`.
+
+### llamAmpere engine for Ampere cards (citadel-cli#2612)
+
+`llamampere` is a llama.cpp fork wired as its own engine with llamacpp's CLI, API and model
+selection. It passes the same compute-capability gate as Basalt (see "Basalt engine for Blackwell
+GPUs"), but its entry in `services.engineComputeCap` holds every GPU to the rule, because its compose
+file reserves them all. It deliberately shares llamacpp's default GGUF directory
+(`services.EngineCacheDirs`), so cache GC asks every engine mounting a GGUF directory before a delete
+(`jobs.newlyResidentEngine`); `model_store.llamampere` is still separate. Its extra flags are in
+`extraArgServiceAllowlist`, because stock llama-server exits on them. The compose file turns off the
+image's prompt-cache disk tier so prompts are not written to the node.
+MODEL_CACHE_PULL and MODEL_CACHE_EVICT take the llamacpp path with the engine passed through;
+`jobs.parsePLEFile` owns the optional `ple_file` payload key, one extra GGUF from another repo for
+`--ple` (the flag itself still goes in `extra_args`). `services.PreferMainGGUF` sets drafter and
+embedding companions aside when a main model also matches, for every GGUF engine. Tests:
+`services/llamampere_test.go`, `internal/jobs/llamampere_test.go`,
+`TestRunCacheGCPass_SharedGGUFDirAsksEveryEngine`.
 
 ### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
 
@@ -3805,8 +3822,9 @@ Basalt is an OpenAI-compatible engine built for one GPU generation. Three things
 set it apart from the llama-server engines.
 
 **It is gated on compute capability, not just on having a GPU.**
-`services.ComputeCapFitFor` is the one rule, and only the first GPU counts, since
-that is the one Basalt runs on by default. `services.FilterByComputeCap` applies
+`services.ComputeCapFitFor` is the one rule, reading each engine's entry in
+`services.engineComputeCap`. For Basalt only the first GPU counts, since that is
+the one it runs on by default. `services.FilterByComputeCap` applies
 it wherever the node lists what it can run (the heartbeat's
 `populateServices`, `controlCenterAvailableServicesForHost`), `ComputeCapStartRefusal`
 at the start gates, and `engineGPUBlockReason` for hotswap. Unknown evidence

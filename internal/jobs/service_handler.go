@@ -1581,9 +1581,10 @@ func buildPreemptCandidates(st *status.NodeStatus, exclude string, pinned map[st
 // status.EngineModelEnvVars lists the same variables for the hotswap resolver
 // (TestServiceModelEnvVarAgreesWithHotswap pins the agreement).
 var serviceModelEnvVar = map[string]string{
-	"vllm":     "VLLM_MODEL",
-	"llamacpp": "LLAMACPP_MODEL",
-	"bonsai":   "BONSAI_MODEL",
+	"vllm":       "VLLM_MODEL",
+	"llamacpp":   "LLAMACPP_MODEL",
+	"llamampere": "LLAMAMPERE_MODEL",
+	"bonsai":     "BONSAI_MODEL",
 	// citadel-cli#2298: how the 500M size is selected on a node.
 	"granite-docling": "GRANITE_DOCLING_MODEL",
 }
