@@ -548,6 +548,11 @@ const (
 	// TerminalPort/CobrowseStreamPort, the other mesh-only TCP listeners in
 	// this block.
 	EgressRelayPort = 7861
+	// ModelHostPort is the preferred loopback port of the per-user local model
+	// host (internal/modelhost). It is the next slot in the 8200 block but is
+	// citadel's own listener, not a module publish. The host falls back to a
+	// free port when this one is taken, so read the live port from its record.
+	ModelHostPort = 8220
 )
 
 // ReservedCitadelPorts is the set of host ports owned by citadel's own
@@ -573,6 +578,7 @@ var ReservedCitadelPorts = map[int]string{
 	LiveKitUDPMuxPort:  "livekit-udp-mux",
 	WyzeBridgeRTSPPort: "wyze-bridge-rtsp",
 	EgressRelayPort:    "egress-relay",
+	ModelHostPort:      "local-model-host",
 }
 
 // AppsPortRange is the inclusive range apps auto-allocate host ports from

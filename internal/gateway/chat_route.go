@@ -610,3 +610,17 @@ func writeChatError(w http.ResponseWriter, status int, typ, msg string) {
 		"error": map[string]string{"message": msg, "type": typ},
 	})
 }
+
+// WriteChatError and WriteChatWarming export the error and model_warming shapes
+// for the local model host (internal/modelhost), so a client sees one contract
+// whichever Citadel endpoint it calls. Zero-logic wrappers, like
+// ResolveChatModel.
+func WriteChatError(w http.ResponseWriter, status int, typ, msg string) {
+	writeChatError(w, status, typ, msg)
+}
+
+// WriteChatWarming: see WriteChatError. retryAfterSeconds <= 0 uses the
+// standard hint.
+func WriteChatWarming(w http.ResponseWriter, model string, etaSeconds, retryAfterSeconds int) {
+	writeChatWarming(w, model, etaSeconds, retryAfterSeconds, "")
+}
