@@ -66,10 +66,10 @@ func TestMidSessionArmRequiresBoundNodeStream(t *testing.T) {
 	}
 }
 
-// No job reaches a held effect: an agent action cannot claim to be the human's
-// decision, and there is no separate decision job type. The viewer stream is
-// the only caller (TestOnlyTheViewerStreamDecidesEffects in cobrowsestream).
-func TestNoJobResolvesHeldEffect(t *testing.T) {
+// A job outside the bound node stream cannot decide a held effect: an agent
+// action cannot claim to be the human's decision. Only the viewer stream and
+// the server's effect_decision action on the bound node stream can.
+func TestUnboundJobCannotResolveHeldEffect(t *testing.T) {
 	ordinary := NewCobrowseSessionHandler()
 	for _, action := range []string{"effect_decision", "decide_effect", "approve_effect"} {
 		payload := map[string]string{"action": action, "session_id": "s", "effect_id": strings.Repeat("a", 32), "decision": "allow"}

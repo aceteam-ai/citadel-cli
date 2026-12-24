@@ -752,6 +752,48 @@ func TestEgressPersistentProfileCannotRestoreTabs(t *testing.T) {
 	}
 }
 
+// TestStandbyRestoresTabsOnlyWithoutOtherPolicy: a standby session keeps its
+// saved tabs only when standby is the sole reason for its guard. With
+// download deny or a public-only node, a restored tab could load too early.
+func TestStandbyRestoresTabsOnlyWithoutOtherPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		publicOnly, downloadDeny bool
+		keepTabs                 bool
+	}{
+		{name: "standby only", keepTabs: true},
+		{name: "download deny", downloadDeny: true},
+		{name: "public only", publicOnly: true},
+		{name: "both", publicOnly: true, downloadDeny: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEgressEnv(t)
+			seen := map[string]bool{}
+			e.workDir = func(profileDir string) {
+				for _, p := range []string{"Default/Sessions", "Default/Current Tabs", "Default/Last Session", "Profile 1/Sessions", "Default/Cookies"} {
+					if _, err := os.Stat(filepath.Join(profileDir, p)); err == nil {
+						seen[p] = true
+					}
+				}
+			}
+			m := adoptMgr(trustedBaseDir(t))
+			defer m.StopAll()
+			m.SetEgressRequired(func() bool { return tc.publicOnly })
+			if _, err := m.StartSessionWithEffectStandby("", restoreProfile{}, tc.downloadDeny, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			if !seen["Default/Cookies"] {
+				t.Fatal("cookies removed")
+			}
+			for _, p := range []string{"Default/Sessions", "Default/Current Tabs", "Default/Last Session", "Profile 1/Sessions"} {
+				if seen[p] != tc.keepTabs {
+					t.Errorf("%s present=%v at launch, want %v", p, seen[p], tc.keepTabs)
+				}
+			}
+		})
+	}
+}
+
 // TestUnguardedSessionStoppedWhenPublicOnlyTurnsOn: a session launched
 // without a guard ends at its next action, or at the periodic sweep, once the
 // setting turns on.

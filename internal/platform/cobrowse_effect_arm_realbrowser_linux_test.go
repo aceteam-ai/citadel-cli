@@ -19,7 +19,9 @@ import (
 func TestCobrowseRealBrowserMidSessionEffectArmPreservesPage(t *testing.T) {
 	var posts atomic.Int64
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
+		// Every host dials this fixture, and Chrome's own background services
+		// POST too. Count only the page's request.
+		if r.Method == http.MethodPost && r.Host == "allowed.test" && r.URL.Path == "/save" {
 			posts.Add(1)
 			w.WriteHeader(http.StatusNoContent)
 			return

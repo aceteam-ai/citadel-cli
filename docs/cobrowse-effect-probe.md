@@ -14,12 +14,16 @@ without a body pass whatever their site, so data placed in a subresource URL
 not a same-site rule. Status reports an opaque effect id, method, resource
 type and origin, without a URL path, headers or body.
 
-Only the attached viewer releases a held request: an `effect_decision` input
-on the viewer stream (`HumanDecideEffect`, reached only from the stream
-adapter). It needs an attached viewer, not control, and refuses with
-`no_viewer` otherwise. No job type, MCP tool or session action can decide an
-effect, so knowing an effect id grants nothing. Denial, expiry, handoff and
-session stop fail the request.
+A held request is released in one of two ways. The attached viewer sends an
+`effect_decision` input on the viewer stream (`HumanDecideEffect`, reached only
+from the stream adapter); it needs an attached viewer, not control, and refuses
+with `no_viewer` otherwise. The server sends an `effect_decision` session
+action (`ServerDecideEffect`), accepted only from the bound node stream, and
+success means Chrome acknowledged the decision. The node checks the stream but
+cannot check that a person approved, so the server must authenticate the
+approval and keep `effect_decision` and `arm_effect_guard` away from agent
+tools. The same action from any other source is refused, so knowing an effect id
+grants nothing. Denial, expiry, handoff and session stop fail the request.
 
 The attached viewer's `held_effect` frame includes the site, method and up to
 16 bounded form field names when a small URL-encoded or multipart body can be

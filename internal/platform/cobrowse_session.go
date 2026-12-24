@@ -1003,8 +1003,11 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	launchURL := startURL
 	if guard != nil || s.downloadDeny {
 		launchURL = "about:blank"
-		if enc != nil && !s.effectStandby {
-			// A restored profile could reopen its last tabs before policy setup.
+		// A restored profile could reopen its last tabs before policy setup.
+		// Only a session guarded for standby alone keeps them: its proxy is
+		// open and no download or address policy waits to be armed.
+		standbyOnly := s.effectStandby && !nodePublicOnly && !s.downloadDeny && !s.effectWanted
+		if enc != nil && !standbyOnly {
 			if err := clearSessionRestore(workDir); err != nil {
 				if guard != nil {
 					guard.Close()
