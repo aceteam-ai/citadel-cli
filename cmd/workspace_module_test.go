@@ -109,7 +109,7 @@ func TestWorkspaceComposeRefusesUntrustedImageAndInvalidLimits(t *testing.T) {
 		{"WORKSPACE_CPUS": "1e1"}, {"WORKSPACE_CPUS": "0x1p2"}, {"WORKSPACE_CPUS": "1_0"},
 		{"WORKSPACE_MEMORY": "999g"}, {"WORKSPACE_MEMORY": "1m"},
 		{"WORKSPACE_PIDS": "0"}, {"WORKSPACE_PIDS": "99999"},
-		{"WORKSPACE_EGRESS": "public"}, {"WORKSPACE_EGRESS": "private"},
+		{"WORKSPACE_EGRESS": "private"}, {"WORKSPACE_EGRESS": "Public"},
 	} {
 		if _, err := workspaceCompose(workspaceCatalogFixture(workspaceTestImage), tc, catalog.ContainerRuntime{EngineBin: "docker"}, workspaceTestVolume); err == nil {
 			t.Errorf("accepted invalid workspace config %v", tc)
@@ -122,43 +122,76 @@ func TestWorkspaceNoneEgressIsExplicitlyNetworkless(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), "network_mode: none") {
 		t.Fatalf("none egress must be networkless: %v, %s", err, data)
 	}
+	if workspaceIsPublic(data) || strings.Contains(strings.ToLower(string(data)), "proxy") {
+		t.Fatalf("none egress carries a proxy setting: %s", data)
+	}
 }
 
 func TestWorkspacePublicComposeRequiresNodeGuardAndKeepsNetworkless(t *testing.T) {
-	proxy := &workspaceProxyMount{
+	proxy := workspaceProxyMount{
 		directory: "/run/private/workspace-1", binary: "/opt/citadel/bin/citadel",
 		canaryURL: "http://token.egress-canary.invalid/",
 	}
+	bind := func(source, target string) map[string]any {
+		return map[string]any{"type": "bind", "source": source, "target": target, "read_only": true}
+	}
 	for _, engine := range []string{"docker", "podman"} {
 		t.Run(engine, func(t *testing.T) {
-			data, err := workspaceComposeWithProxy(workspaceCatalogFixture(workspaceTestImage),
-				map[string]string{"WORKSPACE_EGRESS": "public"}, catalog.ContainerRuntime{EngineBin: engine},
-				workspaceTestVolume, proxy)
+			rt := catalog.ContainerRuntime{EngineBin: engine}
+			installed, err := workspaceCompose(workspaceCatalogFixture(workspaceTestImage),
+				map[string]string{"WORKSPACE_EGRESS": "public"}, rt, workspaceTestVolume)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var doc struct {
+			type document struct {
 				Services map[string]map[string]any `yaml:"services"`
+				Volumes  map[string]any            `yaml:"volumes"`
 			}
+			var before document
+			if err := yaml.Unmarshal(installed, &before); err != nil {
+				t.Fatal(err)
+			}
+			if len(before.Services) != 1 || before.Services[workspaceModuleName]["network_mode"] != "none" {
+				t.Fatalf("installed public compose is not a lone networkless service: %s", installed)
+			}
+			for _, name := range []string{"http_proxy", "https_proxy", "HTTPS_PROXY", "ALL_PROXY"} {
+				if env, _ := before.Services[workspaceModuleName]["environment"].(map[string]any); env[name] != workspaceProxyURL {
+					t.Errorf("%s = %v", name, env[name])
+				}
+			}
+
+			data, err := workspaceComposeWithHelper(installed, rt, workspaceProxyMount{
+				directory: "/run/private/old", binary: proxy.binary, canaryURL: "http://old.egress-canary.invalid/"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A restart replaces the previous guard's helper.
+			if data, err = workspaceComposeWithHelper(data, rt, proxy); err != nil {
+				t.Fatal(err)
+			}
+			var doc document
 			if err := yaml.Unmarshal(data, &doc); err != nil {
 				t.Fatal(err)
 			}
-			workspace, helper := doc.Services[workspaceModuleName], doc.Services["workspace-proxy"]
-			if len(doc.Services) != 2 || workspace["network_mode"] != "none" || helper["network_mode"] != "service:"+workspaceModuleName {
-				t.Fatalf("public compose added a direct network route: %s", data)
+			helper := doc.Services[workspaceProxyService]
+			if len(doc.Services) != 2 || !reflect.DeepEqual(doc.Services[workspaceModuleName], before.Services[workspaceModuleName]) ||
+				!reflect.DeepEqual(doc.Volumes, before.Volumes) || helper["network_mode"] != "service:"+workspaceModuleName {
+				t.Fatalf("helper changed the workload or added a network route: %s", data)
 			}
 			if _, ok := helper["ports"]; ok {
 				t.Fatal("proxy helper published a port")
 			}
-			if got := helper["volumes"]; !reflect.DeepEqual(got, []any{
-				proxy.directory + ":/run/workspace:ro", proxy.binary + ":/run/citadel:ro",
-			}) {
-				t.Fatalf("helper mounts = %#v", got)
-			}
-			if got := helper["entrypoint"]; !reflect.DeepEqual(got, []any{
-				"/run/citadel", "workspace-proxy-shim", "/run/workspace/egress.sock", proxy.canaryURL,
-			}) {
-				t.Fatalf("helper entrypoint = %#v", got)
+			for key, want := range map[string]any{
+				"volumes": []any{bind(proxy.directory, "/run/workspace"), bind(proxy.binary, "/run/citadel")},
+				"entrypoint": []any{
+					"/run/citadel", "workspace-proxy-shim", "/run/workspace/egress.sock", proxy.canaryURL,
+				},
+				"cap_drop": []any{"ALL"}, "security_opt": []any{"no-new-privileges:true"},
+				"read_only": true, "pids_limit": 128, "mem_limit": "256m", "cpus": "1",
+			} {
+				if !reflect.DeepEqual(helper[key], want) {
+					t.Errorf("helper %s = %#v, want %#v", key, helper[key], want)
+				}
 			}
 			if engine == "podman" && helper["userns_mode"] != "keep-id" {
 				t.Fatal("rootless helper lost keep-id")
@@ -166,11 +199,28 @@ func TestWorkspacePublicComposeRequiresNodeGuardAndKeepsNetworkless(t *testing.T
 			if engine == "docker" && helper["userns_mode"] != nil {
 				t.Fatal("Docker inherited Podman userns")
 			}
+			for _, bad := range []workspaceProxyMount{
+				{directory: "relative", binary: proxy.binary, canaryURL: proxy.canaryURL},
+				{directory: proxy.directory, binary: "relative", canaryURL: proxy.canaryURL},
+				{directory: proxy.directory, binary: proxy.binary},
+			} {
+				if _, err := workspaceComposeWithHelper(installed, rt, bad); err == nil {
+					t.Errorf("accepted incomplete guard mount %+v", bad)
+				}
+			}
+			routed := strings.Replace(string(installed), "network_mode: none", "network_mode: bridge", 1)
+			if _, err := workspaceComposeWithHelper([]byte(routed), rt, proxy); err == nil {
+				t.Error("helper added to a workspace with its own network")
+			}
 		})
 	}
-	if _, err := workspaceComposeWithProxy(workspaceCatalogFixture(workspaceTestImage),
-		map[string]string{"WORKSPACE_EGRESS": "none"}, catalog.ContainerRuntime{EngineBin: "docker"}, workspaceTestVolume, proxy); err == nil {
-		t.Fatal("none egress accepted a proxy mount")
+	none, err := workspaceCompose(workspaceCatalogFixture(workspaceTestImage),
+		map[string]string{"WORKSPACE_EGRESS": "none"}, catalog.ContainerRuntime{EngineBin: "docker"}, workspaceTestVolume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspaceComposeWithHelper(none, catalog.ContainerRuntime{EngineBin: "docker"}, proxy); err == nil {
+		t.Fatal("none egress accepted a helper")
 	}
 }
 
@@ -205,6 +255,7 @@ func TestWorkspaceInstallRejectsSharedTempOverrideAndReusesComposeOnStart(t *tes
 	if runtime.GOOS != "linux" {
 		t.Skip("fake GPU executable fixture uses a Linux shell")
 	}
+	t.Setenv(catalog.RuntimeOverrideEnv, "docker")
 	configDir := writeManifestWithServices(t, nil)
 	sharedTemp := t.TempDir()
 	t.Setenv("TMPDIR", sharedTemp)
