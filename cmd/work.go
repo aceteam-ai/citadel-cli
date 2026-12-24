@@ -1751,6 +1751,16 @@ func runWork(cmd *cobra.Command, args []string) {
 		}
 		return nvrHealthFrom(nvrMonitor.Snapshot())
 	}
+	// Radiology module Orthanc health (citadel-cli#1304). nil without the
+	// module; the provider then returns nil and NodeStatus.Radiology stays
+	// omitted. The heartbeat reads only the cached snapshot.
+	radiologyMonitor := newRadiologyHealthMonitor()
+	radiologyHealthFn := func() *status.RadiologyHealth {
+		if radiologyMonitor == nil {
+			return nil
+		}
+		return radiologyMonitor.Snapshot()
+	}
 	// Declared-integration monitor (citadel-cli#1598). Built lazily: with no
 	// declaration the provider returns nil and no goroutine starts. The monitor
 	// re-derives declarations from the provisioned-service registry and the
@@ -1861,6 +1871,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			AppPods:             appPodListings,
 			SandboxedModules:    sandboxedModuleCapability,
 			NVRHealth:           nvrHealthFn,
+			RadiologyHealth:     radiologyHealthFn,
 			CIStatus:            ciStatusFn,
 			// The status process may run as a different user than an interactive
 			// invoker. Advertise the same machine-level policy the worker enforces.
@@ -2239,6 +2250,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				AppPods:               appPodListings,
 				SandboxedModules:      sandboxedModuleCapability,
 				NVRHealth:             nvrHealthFn,
+				RadiologyHealth:       radiologyHealthFn,
 				CIStatus:              ciStatusFn,
 				PermissionsProvider:   loadNodePermissions,
 				DocumentParseDefault:  nodeDocumentParseDefault,
@@ -2453,6 +2465,11 @@ func runWork(cmd *cobra.Command, args []string) {
 						// at most one blocked goroutine, not one per tick.
 						apiPublisher.SetOnStatus(func(_ *status.NodeStatus) { go nvrMonitor.Reconcile(ctx) })
 					}
+					if radiologyMonitor != nil {
+						// Orthanc health probe (citadel-cli#1304), off the publish
+						// path; the monitor keeps one probe in flight.
+						apiPublisher.SetOnStatus(func(_ *status.NodeStatus) { go radiologyMonitor.Reconcile(ctx) })
+					}
 					if pulseStats != nil {
 						apiPublisher.SetStatsProvider(pulseStats.Latest)
 					}
@@ -2519,6 +2536,11 @@ func runWork(cmd *cobra.Command, args []string) {
 					// the monitor's own one-in-flight guard -- same reasoning as
 					// the API-mode registration above.
 					redisPublisher.SetOnStatus(func(_ *status.NodeStatus) { go nvrMonitor.Reconcile(ctx) })
+				}
+				if radiologyMonitor != nil {
+					// Orthanc health probe (citadel-cli#1304); same reasoning as
+					// the API-mode registration above.
+					redisPublisher.SetOnStatus(func(_ *status.NodeStatus) { go radiologyMonitor.Reconcile(ctx) })
 				}
 				if pulseStats != nil {
 					redisPublisher.SetStatsProvider(pulseStats.Latest)

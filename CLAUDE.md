@@ -111,6 +111,16 @@ is the path allowlist. The package has no logger and no network, `redact.Text` r
 before any clip, and an unsupported harness version sets `degraded` without echoing it.
 Its fixtures are synthetic. See `docs/session-transcript-reader.md`.
 
+`status.RadiologyMonitor` owns the radiology module's optional heartbeat health
+(citadel-cli#1304, C8 health half): an authenticated loopback `GET /system` with
+no proxy, no redirect and a bounded body, one probe in flight, driven from the
+heartbeat's `OnStatus` tick, with `Snapshot` the only thing the heartbeat reads.
+`radiologyReasons` is the closed set of reason tokens the block may carry, and the
+bridge is reported `absent`. `catalog.ReadModuleEnvValue` decides which module env
+file may be read for the secret. `cmd.newRadiologyHealthMonitor` gates it on the
+module. The FILE_READ_BYTES audit half is not built. Tests:
+`internal/status/radiology_test.go`.
+
 `status.collectCapacityMetrics` owns additive optional heartbeat placement
 signals and per-source unknown handling. `nativeCapacityProbes` owns the
 build-tagged OS readers; `TestCapacity*` exercises bounded procfs parsing and
