@@ -159,6 +159,8 @@ type CobrowseSessionStatus struct {
 	// BatchFill names the one-job batch fill contract (the fill action,
 	// BatchFillV1). Every session reports it, tracked or not.
 	BatchFill string `json:"batch_fill,omitempty"`
+	// ConsoleCapture names the console_read contract (ConsoleCaptureV1).
+	ConsoleCapture string `json:"console_capture,omitempty"`
 	// Egress is public_only for a filtered proxy, proxy_only for an effect
 	// guard's routing proxy, and absent when the session has no proxy.
 	Egress string `json:"egress,omitempty"`
@@ -446,6 +448,8 @@ type cobrowseSession struct {
 	watchOnce   sync.Once
 	// watchStopped makes a start after any stop a no-op.
 	watchStopped bool
+	// console holds the captured console entries, in memory only.
+	console consoleRing
 }
 
 var (
@@ -1417,10 +1421,11 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		st.FileUploadPageFence = FileUploadPageFenceV1
 		st.InputEdit = InputEditV1
 	} else {
-		st.Features = []string{"tabs"}
+		st.Features = []string{"tabs", ConsoleCaptureV1}
 	}
 	// Batch fill runs on tracked and untracked sessions alike.
 	st.BatchFill = BatchFillV1
+	st.ConsoleCapture = ConsoleCaptureV1
 	if s.chooser != nil {
 		c := *s.chooser
 		st.FileChooser = &c

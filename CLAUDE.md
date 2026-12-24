@@ -355,6 +355,15 @@ the time, from `timeout_ms` bounded by the job deadline; without it the batch ge
 budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
 yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
 
+`CobrowseSessionManager.ConsoleRead` owns `action=console_read` (status `console_capture`,
+`platform.ConsoleCaptureV1`, citadel-cli#2659). `cobrowseSession.watchConsole` starts and stops with the
+chooser watcher and keeps one connection per page the policy admits; `consoleTargets` decides which pages,
+never a refused page or a browser sign-in page. `consoleRing` is the only store: memory only, bounded, closed
+at session end. Its text is page content, so never log it or add it to the registry record. A new connection
+makes the browser replay a page's earlier events: `consoleCursor` drops the ones already recorded and
+`consoleRing.dropUntilNow` those printed while a human drove or before a re-adoption. `since_seq` is
+inclusive, so a caller passes back `next_seq`. Tests: `internal/platform/cobrowse_console*_test.go`.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is

@@ -1084,6 +1084,9 @@ func (m *CobrowseSessionManager) Resume(id string) (CobrowseSessionStatus, error
 		s.mu.Unlock()
 		return CobrowseSessionStatus{}, ErrNotStarted
 	}
+	if s.explicitHandoff {
+		s.console.dropUntilNow() // the human's turn stays out of the console capture
+	}
 	s.explicitHandoff = false
 	s.mu.Unlock()
 	s.persistRecord()

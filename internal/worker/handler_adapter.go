@@ -205,9 +205,9 @@ func (a *LegacyHandlerAdapter) Execute(ctx context.Context, job *Job, stream Str
 					continue
 				}
 			}
-			// A JSON number node id or chooser id must stay decimal ("1000000",
-			// not "1e+06"); set_file_input parses both with strconv.
-			if a.jobType == JobTypeCobrowseSession && (k == "backend_node_id" || k == "chooser_id") {
+			// A JSON number node id, chooser id or console position must stay
+			// decimal ("1000000", not "1e+06"); the actions parse them with strconv.
+			if a.jobType == JobTypeCobrowseSession && (k == "backend_node_id" || k == "chooser_id" || k == "since_seq" || k == "limit") {
 				if number, ok := v.(float64); ok {
 					nexusJob.Payload[k] = strconv.FormatFloat(number, 'f', -1, 64)
 					continue

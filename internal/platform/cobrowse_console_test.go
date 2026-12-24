@@ -1,0 +1,124 @@
+package platform
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func consoleCall(text string, at time.Time) map[string]any {
+	return map[string]any{"method": "Runtime.consoleAPICalled", "params": map[string]any{
+		"type": "log", "timestamp": float64(at.UnixMicro()) / 1000,
+		"args": []any{map[string]any{"type": "string", "value": text}},
+	}}
+}
+
+func waitConsole(t *testing.T, s *cobrowseSession, want ...string) {
+	t.Helper()
+	var got []string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		got = nil
+		for _, e := range s.console.read(0, 0).Entries {
+			got = append(got, e.Text)
+		}
+		if len(got) >= len(want) {
+			break
+		}
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("console = %q, want %q", got, want)
+	}
+}
+
+// One page, one browser: a reconnect replays old events, a human's turn is
+// never captured, an oversized message does not end the capture, and stopping
+// the session drops the buffer.
+func TestConsoleCaptureLifecycle(t *testing.T) {
+	f := startTrackCDP(t, "B1", [2]string{"a", "http://app.test/"})
+	s := &cobrowseSession{id: "con", state: SessionRunning, proc: &cobrowseProc{debugPort: f.port, browserID: "B1", exited: make(chan struct{})}}
+	chooserReconnectDelay.Store(int64(25 * time.Millisecond))
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); s.watchConsole(f.port, stop) }()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+		chooserReconnectDelay.Store(int64(time.Second))
+	})
+	push := f.pushChan("a" + consolePush)
+	base := time.Now()
+	push <- consoleCall("one", base)
+	waitConsole(t, s, "one")
+	push <- consoleCall(strings.Repeat("x", maxConsoleMessageBytes), base.Add(time.Millisecond))
+	push <- consoleCall("two", base.Add(2*time.Millisecond))
+	waitConsole(t, s, "one", "a console message was too large to capture", "two")
+
+	s.mu.Lock()
+	s.explicitHandoff = true
+	s.mu.Unlock()
+	push <- consoleCall("human", time.Now())
+	time.Sleep(200 * time.Millisecond)
+	m := newCobrowseSessionManager(t.TempDir(), 1)
+	m.sessions[s.id] = s
+	if _, err := m.ConsoleRead(s.id, 0, 0); err != ErrHandedOff {
+		t.Fatalf("read during a handoff = %v", err)
+	}
+	s.mu.Lock()
+	s.console.dropUntilNow() // what Resume does
+	s.explicitHandoff = false
+	s.mu.Unlock()
+
+	// The browser replays everything to a new connection.
+	f.mu.Lock()
+	conns := len(f.conns["a"+consolePush])
+	for _, c := range f.conns["a"+consolePush] {
+		_ = c.Close()
+	}
+	f.mu.Unlock()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		f.mu.Lock()
+		n := len(f.conns["a"+consolePush])
+		f.mu.Unlock()
+		if n > conns {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the capture did not reconnect")
+		}
+	}
+	// The dead connection's writer may still take an event, so replay twice.
+	for range 2 {
+		push <- consoleCall("one", base)
+	}
+	time.Sleep(200 * time.Millisecond)
+	s.console.add(ConsoleEntry{Text: "human replay"}, float64(base.UnixMilli()))
+	waitConsole(t, s, "one", "a console message was too large to capture", "two")
+
+	s.stopChooserWatch()
+	waitConsole(t, s)
+}
+
+// The buffer never reaches the status or the registry record.
+func TestConsoleStaysOutOfStatusAndRecord(t *testing.T) {
+	const secret = "console-sentinel-text"
+	dir := t.TempDir()
+	s := &cobrowseSession{id: "cb-con", state: SessionRunning, profile: filepath.Join(dir, "p"), proc: &cobrowseProc{debugPort: 1, exited: make(chan struct{})}}
+	s.console.add(ConsoleEntry{Text: secret}, 1)
+	st, _ := s.statusBase()
+	if st.ConsoleCapture != ConsoleCaptureV1 {
+		t.Fatalf("console_capture = %q", st.ConsoleCapture)
+	}
+	raw, err := json.Marshal(st)
+	if err != nil || strings.Contains(string(raw), secret) {
+		t.Fatalf("status leaks the console: %v", err)
+	}
+	s.persistRecord()
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, _ error) error {
+		if b, err := os.ReadFile(p); err == nil && strings.Contains(string(b), secret) {
+			t.Errorf("%s holds console text", p)
+		}
+		return nil
+	})
+}

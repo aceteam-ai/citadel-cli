@@ -74,6 +74,9 @@ const (
 	CobrowseSessionActionSetViewport   = "set_viewport"
 	CobrowseSessionActionExtract       = "extract"
 	CobrowseSessionActionFormSchema    = "form_schema"
+	// CobrowseSessionActionConsoleRead pages through the session's captured
+	// console (platform.ConsoleCaptureV1).
+	CobrowseSessionActionConsoleRead = "console_read"
 	// CobrowseSessionActionFill fills up to 50 fields in one job
 	// (platform.BatchFillV1); see parseFillAction for the payload.
 	CobrowseSessionActionFill = "fill"
@@ -267,7 +270,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
-		features = append(features, platform.BatchFillV1)
+		features = append(features, platform.BatchFillV1, platform.ConsoleCaptureV1)
 		out := map[string]any{}
 		out["profile_isolation"] = platform.ProfileIsolation()
 		out["features"] = h.sealedCapabilities(ctx, out, features)
@@ -322,6 +325,17 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		return json.Marshal(schema)
+
+	case CobrowseSessionActionConsoleRead:
+		id, since, limit, err := parseConsoleRead(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		page, err := mgr.ConsoleRead(id, since, limit)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(page)
 
 	case CobrowseSessionActionListDownloads:
 		id := job.Payload["session_id"]
@@ -1025,6 +1039,25 @@ func sessionListResult(list []platform.CobrowseSessionStatus) ([]byte, error) {
 	// host states what a session needs on this OS, so an empty list on a
 	// machine missing a browser still says what to install (citadel-cli#1548).
 	return json.Marshal(map[string]any{"sessions": sessions, "host": platform.CobrowseHostInfo()})
+}
+
+// parseConsoleRead validates a console_read payload: session_id and the optional
+// since_seq and limit. The node returns platform.MaxConsoleEntries at most.
+func parseConsoleRead(payload map[string]string) (id string, since uint64, limit int, err error) {
+	if id = payload["session_id"]; id == "" {
+		return "", 0, 0, fmt.Errorf("console_read requires a 'session_id' field")
+	}
+	if raw := payload["since_seq"]; raw != "" {
+		if since, err = strconv.ParseUint(raw, 10, 64); err != nil {
+			return "", 0, 0, fmt.Errorf("console_read 'since_seq' must be a non-negative integer")
+		}
+	}
+	if raw := payload["limit"]; raw != "" {
+		if limit, err = strconv.Atoi(raw); err != nil || limit <= 0 {
+			return "", 0, 0, fmt.Errorf("console_read 'limit' must be a positive integer")
+		}
+	}
+	return id, since, limit, nil
 }
 
 // parseTypeAction validates a type payload: session_id, text, and the optional

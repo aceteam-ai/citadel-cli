@@ -36,6 +36,9 @@ type trackCDP struct {
 	conns    map[string][]*websocket.Conn
 }
 
+// consolePush is added to a page id to reach its console connection.
+const consolePush = "/console"
+
 func startTrackCDP(t *testing.T, browserID string, pages ...[2]string) *trackCDP {
 	t.Helper()
 	f := &trackCDP{browser: browserID, pages: pages, pushes: map[string]chan map[string]any{}, trees: map[string]map[string]any{}, treeMode: map[string]string{}, conns: map[string][]*websocket.Conn{}}
@@ -57,9 +60,6 @@ func startTrackCDP(t *testing.T, browserID string, pages ...[2]string) *trackCDP
 			return
 		}
 		defer conn.Close()
-		f.mu.Lock()
-		f.conns[id] = append(f.conns[id], conn)
-		f.mu.Unlock()
 		var wmu sync.Mutex
 		write := func(v any) {
 			wmu.Lock()
@@ -68,10 +68,18 @@ func startTrackCDP(t *testing.T, browserID string, pages ...[2]string) *trackCDP
 		}
 		// The watcher's two setup calls come first.
 		for i := 0; i < 2; i++ {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
 				return
 			}
+			// The console capture has its own connection and its own events.
+			if i == 0 && strings.Contains(string(raw), `"Runtime.enable"`) {
+				id += consolePush
+			}
 		}
+		f.mu.Lock()
+		f.conns[id] = append(f.conns[id], conn)
+		f.mu.Unlock()
 		// Queued events go out as the test pushes them.
 		go func() {
 			for ev := range f.pushChan(id) {
