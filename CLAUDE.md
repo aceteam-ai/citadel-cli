@@ -617,6 +617,17 @@ before the save and the connect. The setup process skips
 private CA trust (local-mode pre-run), so a private-CA control plane cannot be
 enrolled from the page.
 
+The setup page decides from structured state, never from doctor prose (#2140 S2).
+`cmd.setupCheck` gives each doctor line its id and tone, and
+`cmd.workerCheckReason` the worker lines' reason codes; `assets/setup.js` owns
+the copy per reason. `SetupCheck.Detail` is raw doctor text that only "Copy
+report" uses. Doctor lines are cached, but `SetupConfig.Connection` and
+`SetupConfig.Worker` are read on every poll, so they must stay cheap and
+read-only. `cmd.productionSetupWorkerState` returns nil when the worker's state
+is not known (Linux, an administrator's Windows install, unreadable launchd), and
+the page then makes no claim. Tests: `cmd/local_setup_state_test.go`,
+`internal/localviewer/setup_state_ui_test.go`.
+
 The co-browse-only posture of a setup-page PC (#1867 C5) is
 `cmd.writeSetupPosture`, run by `setupEnroller` only after a successful
 enrollment (and by the page's Retry): every surface off, services/SSH/provision
