@@ -10,7 +10,6 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -18,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/agentsprobe"
@@ -51,6 +49,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/service"
 	internalServices "github.com/aceteam-ai/citadel-cli/internal/services"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
+	"github.com/aceteam-ai/citadel-cli/internal/stopsignal"
 	"github.com/aceteam-ai/citadel-cli/internal/terminal"
 	"github.com/aceteam-ai/citadel-cli/internal/tlscert"
 	"github.com/aceteam-ai/citadel-cli/internal/tmux"
@@ -590,7 +589,9 @@ func runWork(cmd *cobra.Command, args []string) {
 	// force-exits immediately — so a misbehaving goroutine can never leave an
 	// orphaned node holding the VPN identity or the terminal-server port.
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	// stopsignal also delivers a Windows service Stop/Shutdown request here.
+	stopsignal.Notify(sigs)
+	defer stopsignal.Stop(sigs)
 	go func() {
 		<-sigs
 		fmt.Println("\n   - Received shutdown signal...")
