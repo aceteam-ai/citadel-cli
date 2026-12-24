@@ -403,6 +403,13 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 		Log: opts.HandlerLog,
 	}))
 
+	// INTEGRATION_REAUTH_ARTIFACT (integration-hosts H6b): return a declared
+	// bridge's pending reauth artifact (the pairing QR image) from memory.
+	runner.RegisterHandler(worker.NewIntegrationReauthHandler(worker.IntegrationReauthConfig{
+		Fetch: fetchIntegrationReauth,
+		Log:   opts.HandlerLog,
+	}))
+
 	// MODULE_SET (aceteam#5280, interim): imperatively apply a single module's
 	// desired state (running/stopped/absent) on this node, reusing the tested
 	// reconcile engine scoped to one module and the live catalog/compose/lockfile
