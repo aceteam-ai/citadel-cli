@@ -24,7 +24,7 @@ opt-in through `EnableTargetTracking`.
 
 | Action | Meaning |
 | --- | --- |
-| `navigate`, `click`, `type`, `select`, `key`, `scroll`, `handoff`, `resume` | Assert the currently active page. A stale assertion returns `ErrTargetChanged`; it never selects another page. |
+| `navigate`, `click`, `type`, `select`, `key`, `scroll`, `fill`, `handoff`, `resume` | Assert the currently active page. A stale assertion returns `ErrTargetChanged`; it never selects another page. |
 | `screenshot`, `extract` | Read that approved page without selecting it. Omit the field to read the active page. |
 
 The handler serializes dispatched page actions per session and restores the prior

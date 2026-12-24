@@ -28,7 +28,9 @@ import (
 
 // FileChooserPending is a file chooser a page opened and nobody has answered.
 type FileChooserPending struct {
-	// BackendNodeID names the input; pass it to set_file_input as backend_node_id.
+	// BackendNodeID names the input. An approved set_file_input fill passes it
+	// as backend_node_id together with chooser_id, target_id and
+	// staged_sha256, on a page-tracking session; selector fills need none.
 	BackendNodeID int `json:"backend_node_id"`
 	// Multiple is true when the input accepts more than one file.
 	Multiple bool `json:"multiple"`
@@ -47,7 +49,9 @@ type FileChooserPending struct {
 	// FrameURL is the owning frame's URL as the browser reported it
 	// (Page.getFrameTree, url plus urlFragment) shortly after the chooser
 	// opened. Empty until that read returns. The human attach path compares it
-	// with the frame's URL just before dispatch. Never serialized.
+	// with the frame's URL just before dispatch. The JSON tag keeps it out of
+	// status results, but a page-tracking session's viewer gets the full URL
+	// (query and fragment included) in the file_chooser frame's frame_url.
 	FrameURL string `json:"-"`
 	// LoaderID is the owning frame's loaderId as the browser reported it with
 	// the frame URL. A same-URL reload changes it, which the URL alone would

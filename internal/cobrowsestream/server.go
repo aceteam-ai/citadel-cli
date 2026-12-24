@@ -125,12 +125,13 @@ func (n *noOpLogger) Printf(format string, v ...interface{}) {}
 
 // Config configures the co-browse stream server.
 type Config struct {
-	Host      string // bind host (default "127.0.0.1")
-	Port      int    // bind port (default services.CobrowseStreamPort, see cmd wiring)
-	Quality   int    // JPEG quality 1-100 (default 60)
-	MaxWidth  int    // screencast max width in px (default 1280)
-	MaxHeight int    // screencast max height in px (default 720)
-	EveryNth  int    // capture every Nth frame at the source (default 1)
+	Host         string      // bind host (default "127.0.0.1")
+	Port         int         // bind port (default services.CobrowseStreamPort, see cmd wiring)
+	FilesAllowed func() bool // live node Files permission; unset denies direct staging
+	Quality      int         // JPEG quality 1-100 (default 60)
+	MaxWidth     int         // screencast max width in px (default 1440)
+	MaxHeight    int         // screencast max height in px (default 900)
+	EveryNth     int         // capture every Nth frame at the source (default 1)
 	// MaxFPS caps frames sent per second while the stream is ACTIVE (the viewer
 	// sent input in the last 30s, or an agent session action ran in the last
 	// 5s). Default 10. A stream start may cap it further with a max_fps hint.
@@ -163,10 +164,10 @@ func (c *Config) applyDefaults() {
 		c.Quality = 60
 	}
 	if c.MaxWidth <= 0 {
-		c.MaxWidth = 1280
+		c.MaxWidth = 1440
 	}
 	if c.MaxHeight <= 0 {
-		c.MaxHeight = 720
+		c.MaxHeight = 900
 	}
 	if c.EveryNth <= 0 {
 		c.EveryNth = 1
@@ -199,7 +200,9 @@ type Server struct {
 	extraListeners []net.Listener
 	// active maps a session id to the live viewer's claim so a second viewer of
 	// the same session is refused, and so Stop can proactively drop live viewers.
-	active map[string]*viewerClaim
+	active           map[string]*viewerClaim
+	stageSlots       chan struct{}
+	stageReadTimeout time.Duration
 
 	activeConns int64
 	totalConns  int64
@@ -209,18 +212,18 @@ type Server struct {
 func NewServer(cfg Config, session Session) *Server {
 	cfg.applyDefaults()
 	s := &Server{
-		cfg:     cfg,
-		session: session,
-		logger:  &stdLogger{l: log.New(os.Stderr, "[cobrowse-stream] ", log.LstdFlags)},
-		active:  make(map[string]*viewerClaim),
+		cfg:              cfg,
+		session:          session,
+		logger:           &stdLogger{l: log.New(os.Stderr, "[cobrowse-stream] ", log.LstdFlags)},
+		active:           make(map[string]*viewerClaim),
+		stageSlots:       make(chan struct{}, maxConcurrentStageFiles),
+		stageReadTimeout: time.Minute,
 	}
 	s.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
 		WriteBufferSize: 64 * 1024,
-		// Mesh-only exposure: the tsnet listener is the trust boundary, so accept
-		// any origin (CLI/native clients send none). The localhost listener is
-		// stricter: Start wraps the route in guardLocalhost, which refuses any
-		// Origin and any Host other than loopback:<port> before this runs.
+		// Start wraps both listeners in guardLocalhost, which refuses browser
+		// Origin before this upgrade. Mounted handlers supply their own policy.
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
 	return s

@@ -251,6 +251,7 @@ const (
 	JobTypeVNCActions           = "VNC_ACTIONS"             // Execute pointer/keyboard actions (click, move, drag) on the node's display (issue #4180)
 	JobTypeCobrowse             = "COBROWSE"                // Human-in-the-loop co-browse over CDP (#4079)
 	JobTypeCobrowseSession      = "COBROWSE_SESSION"        // Isolated, concurrent interactive browser sessions (start/status/stop) (#793)
+	JobTypeCobrowseTask         = "COBROWSE_TASK"           // Bounded node-local read-only browser goal
 	JobTypeTranscribeAudio      = "TRANSCRIBE_AUDIO"        // Transcribe workspace audio node-locally via the faster-whisper sidecar
 	JobTypeSynthesizeSpeech     = "SYNTHESIZE_SPEECH"       // Synthesize speech node-locally via the kokoro TTS sidecar (aceteam#6104)
 	JobTypeMediaGenerate        = "MEDIA_GENERATE"          // Generate an image or video node-locally via the diffusers sidecar (issue #968/#970)
@@ -358,6 +359,7 @@ var allKnownJobTypes = []string{
 	JobTypeVNCActions,
 	JobTypeCobrowse,
 	JobTypeCobrowseSession,
+	JobTypeCobrowseTask,
 	JobTypeTranscribeAudio,
 	JobTypeSynthesizeSpeech,
 	JobTypeSynthesizeSpeechStream,
