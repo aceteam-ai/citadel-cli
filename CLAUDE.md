@@ -4747,6 +4747,21 @@ concurrent first opens). Fixtures come from `doctexttest`; the safety bounds are
 pinned by `child_test.go` and `doctext_test.go`, and any test package that
 indexes PDFs needs a `TestMain` calling `RunChildIfRequested`.
 
+### Heavy slot: `citadel run --class heavy -- <command>` (citadel-cli#2181)
+
+`heavyslot.Slots.Acquire` owns who may run a heavy command now: one OS file
+lock per slot under `network.HeavySlotsDir`, so concurrent heavy runs on one
+host queue instead of stacking, and a crashed holder's slot is freed by the
+kernel. `heavyslot.ResolveCount` owns the slot count (`CITADEL_HEAVY_SLOTS`,
+refused rather than defaulted when malformed). `heavyslot.Execute` returns the
+command's own exit code (128 plus the signal for a killed one) and appends a
+record to `heavyslot.Journal`, which carries the program's base name only,
+never argv. Peak memory is the kernel's rusage max RSS of the command, labeled
+by `peak_memory_source`; it is not a per-run cgroup figure yet. The worker
+heartbeat reads the journal through `cmd.heavyRunActivity` into
+`NodeStatus.HeavyRuns`. Locks are POSIX only; other platforms refuse. Tests:
+`internal/heavyslot`, `cmd/run_heavy_test.go`.
+
 ### Job-scoped GPU reserve/evict/restore (citadel #832)
 
 `internal/jobs.ServiceHandler.Reserve` / `.Release` / `.ReconcileOrphanedReservations`

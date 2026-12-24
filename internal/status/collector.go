@@ -49,6 +49,7 @@ type Collector struct {
 	reservations     func() []GPUReservation           // live job-scoped GPU reservations (citadel #832), optional
 	gpuArbitration   func() []GPUServiceState          // per-service GPU priority/reservation/preemption state, optional
 	laneActivity     func() []LaneActivity             // live bounded-execution-lane activity (citadel #908), optional
+	heavyRuns        func() *HeavyRunActivity          // heavy slot and recent heavy runs (citadel-cli#2181), optional
 	pairingDisplay   func() *PairingDisplayCapability  // live pairing-display capability probe (citadel #659), optional
 	cacheReport      func() *CacheReport               // live cache-index attribution (citadel #682 P3), optional
 	browseRecovery   func() bool                       // live scoped co-browse job-recovery support, optional
@@ -135,6 +136,10 @@ type CollectorConfig struct {
 	// dispatcher can see a saturated-but-healthy node. Optional: nil when no
 	// worker runner is wired (pure status node) or a legacy build.
 	LaneActivity func() []LaneActivity
+	// HeavyRuns, when set, returns the host's heavy slot count and recent
+	// heavy runs (citadel-cli#2181), attached as NodeStatus.HeavyRuns.
+	// Optional: nil leaves the field omitted.
+	HeavyRuns func() *HeavyRunActivity
 	// PairingDisplay, when set, returns the node's live pairing-display
 	// capability (citadel #659 P0), attached to each heartbeat as
 	// NodeStatus.PairingDisplay. The provider itself decides presence --
@@ -237,6 +242,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		reservations:     cfg.Reservations,
 		gpuArbitration:   cfg.GPUArbitration,
 		laneActivity:     cfg.LaneActivity,
+		heavyRuns:        cfg.HeavyRuns,
 		pairingDisplay:   cfg.PairingDisplay,
 		cacheReport:      cfg.CacheReport,
 		jobTypes:         cfg.JobTypes,
@@ -701,6 +707,9 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// leaves the field omitted exactly as before this change.
 	if c.laneActivity != nil {
 		status.Lanes = c.laneActivity()
+	}
+	if c.heavyRuns != nil {
+		status.HeavyRuns = c.heavyRuns()
 	}
 
 	// Attach the pairing-display capability probe (citadel-cli#659 P0): can
