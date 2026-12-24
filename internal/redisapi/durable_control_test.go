@@ -243,3 +243,14 @@ func TestDurableRenewalPreservesDifferentRelativeBudgets(t *testing.T) {
 		}
 	}
 }
+
+func TestDurableCompletionRefusesOversizeEnvelopeWithoutRequest(t *testing.T) {
+	client, claim, _ := controlFixture(t)
+	client.httpClient.Transport = durableRoundTripper(func(*http.Request) (*http.Response, error) {
+		t.Error("oversize envelope reached the completion route")
+		return nil, ErrDurableDelivery
+	})
+	if err := client.CompleteDelivery(context.Background(), claim, make([]byte, MaxDurableResultBytes+1)); err != ErrDurableDelivery {
+		t.Fatalf("oversize envelope accepted: %v", err)
+	}
+}

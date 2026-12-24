@@ -191,11 +191,36 @@ and system user configuration (requires sudo).`,
 			Debug("cleared saved config (network state preserved for IP retention)")
 		}
 
+		// Never trust a saved credential the server has rejected, and never
+		// reuse one for --new-device (citadel-cli#2431): either way, discard it
+		// and go straight to device authorization.
+		credState := savedCredentialNone
+		if authkey == "" && !initNewDevice && !initRelogin {
+			credState = checkSavedDeviceCredential(context.Background(), getDeviceConfigFromFile(), authServiceURL, probeDeviceCredential)
+		}
+		forceSignIn, reauthReason := initReauthDecision(authkey != "", initNewDevice, credState)
+		// tsnet resumes saved state unless told to log in with the new key.
+		replaceSavedState := false
+		if forceSignIn {
+			replaceSavedState = network.HasState()
+			if replaceSavedState {
+				if err := grantEnrollmentPrecheck(); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ %s, but %v\n", reauthReason, err)
+					os.Exit(1)
+				}
+			}
+			fmt.Println(reauthReason)
+			if network.IsGlobalConnected() {
+				_ = network.Disconnect()
+			}
+			clearSavedConfig()
+		}
+
 		Debug("checking network status...")
 		Debug("IsGlobalConnected: %v", network.IsGlobalConnected())
 		Debug("HasState: %v", network.HasState())
 
-		choice, key, err := nexus.GetNetworkChoice(authkey)
+		choice, key, err := nexus.GetNetworkChoiceOpts(authkey, forceSignIn)
 		Debug("network choice: %s", choice)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "❌ Canceled: %v\n", err)
@@ -320,7 +345,7 @@ and system user configuration (requires sudo).`,
 			reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, deviceEnrollmentHostname(deviceAuthResult, nodeName))
 
 			fmt.Printf("Connecting as '%s'...\n", nodeName)
-			if err := connectToNetworkAs(nodeName, deviceEnrollmentHostname(deviceAuthResult, nodeName), deviceAuthResult.Token.Authkey); err != nil {
+			if err := connectToNetworkAsOpts(nodeName, deviceEnrollmentHostname(deviceAuthResult, nodeName), deviceAuthResult.Token.Authkey, replaceSavedState); err != nil {
 				fmt.Fprintf(os.Stderr, "❌ Failed to connect to network: %v\n", err)
 				os.Exit(1)
 			}

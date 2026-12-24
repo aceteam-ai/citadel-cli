@@ -40,7 +40,8 @@ const (
 	// separate directories (see LlamaCppCacheDirName / BonsaiCacheDirName)
 	// because their model sets do not overlap and mixing them would make an
 	// eviction or disk-usage report unable to tell which engine a given file
-	// belongs to.
+	// belongs to. basalt uses it too: its .basalt packs are the same kind of
+	// flat, raw model files.
 	CacheFamilyGGUFDir CacheFamily = "gguf-dir"
 	// CacheFamilyNative is an engine-owned store whose internal layout this
 	// table does not model (ollama's content-addressed blob store, tei's
@@ -60,6 +61,7 @@ const (
 	HFHubCacheDirName    = "huggingface"
 	LlamaCppCacheDirName = "llamacpp"
 	BonsaiCacheDirName   = "bonsai"
+	BasaltCacheDirName   = "basalt"
 )
 
 // EngineCache names the canonical cache subdirectory and on-disk layout
@@ -103,6 +105,7 @@ var EngineCacheDirs = map[string]EngineCache{
 	// shared).
 	"llamacpp": {Dir: LlamaCppCacheDirName, Family: CacheFamilyGGUFDir},
 	"bonsai":   {Dir: BonsaiCacheDirName, Family: CacheFamilyGGUFDir},
+	"basalt":   {Dir: BasaltCacheDirName, Family: CacheFamilyGGUFDir},
 
 	// Native/engine-owned stores -- location only, not a MODEL_CACHE_PULL
 	// target this table's HF-hub or GGUF code paths route through.
