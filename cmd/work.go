@@ -796,6 +796,12 @@ func runWork(cmd *cobra.Command, args []string) {
 		}
 	}
 
+	// Host-process declared sessions (#1177). Same single-worker precondition,
+	// but independent of a service manifest: a node may only host sessions.
+	if workerLockHeld {
+		startDeclaredReconciler(ctx, network.GetNodeConfigDir())
+	}
+
 	// Pairing-display manager (citadel #659 P0): render a platform-pushed
 	// node:exec pairing code on this node's active text console. Configure
 	// the machine-convergent state dir (network.GetNodeConfigDir(), the same

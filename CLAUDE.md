@@ -378,6 +378,16 @@ may NAT container traffic out as the host's mesh address, which `requireVPNOrAut
 dedicated network is created yet. And
 `Manager` refuses container declarations with `ErrContainerSession`.
 
+`declaredsession.Reconciler` owns host-process declared sessions for the life of the worker (#1177,
+started by `cmd.startDeclaredReconciler` under the single-instance lock). `reconcileActionFor` decides
+from one observation; `Manager.Ensure` and `Manager.StopDisabled` then prove custody again before
+acting, so drift, an outdated holder and a stop marker are reports and never a restart. `Ensure` is the
+unattended start: unlike `Manager.Start` it never clears a stop marker, and only `retireAbsent` may
+close a record left by a reboot. The holder writes that marker for any exit that must stay down
+(`holder.writeExitMarker`); a signalled holder writes none, which is how a reboot stays
+distinguishable from an exit. `Manager.resumeRefusal` blocks an unattended start that would lose the
+session's conversation. See `docs/declared-session-reconcile.md`.
+
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,
 frame and loader context, invalidates a lost context without retrying the read,
