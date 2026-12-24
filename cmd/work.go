@@ -3351,7 +3351,7 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 		}
 
 		if serviceType == internalServices.ServiceTypeDocker {
-			if reason := services.CUDAStartRefusal(service.Name, runtime.GOOS, once); reason != "" {
+			if reason := gpuStartRefusal(service.Name, once); reason != "" {
 				if _, allow := status.AdoptableExternalEnginePort(service.Name); !allow || composeProjectOverride() != "" {
 					skipped++
 					fmt.Printf("   - %s\n", reason)
@@ -3388,7 +3388,7 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 				if nativeServing(service.Name) {
 					return nil
 				}
-				if reason := services.CUDAStartRefusal(service.Name, runtime.GOOS, once); reason != "" {
+				if reason := gpuStartRefusal(service.Name, once); reason != "" {
 					return fmt.Errorf("cannot start %s", reason)
 				}
 				var err error

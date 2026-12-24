@@ -58,6 +58,9 @@ var SanottsCompose string
 //go:embed compose/granite-docling.yml
 var GraniteDoclingCompose string
 
+//go:embed compose/llamampere.yml
+var LlamAmpereCompose string
+
 // BonsaiDockerfile is the build-context Dockerfile for the bonsai service. It is
 // materialized to <config>/services/bonsai/Dockerfile (see WriteAuxFiles) so the
 // compose `build.context: ./bonsai` resolves on the node.

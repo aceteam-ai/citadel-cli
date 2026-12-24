@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-var cudaOnlyFixture = []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice", "granite-docling"}
+var cudaOnlyFixture = []string{"bonsai", "unlimited-ocr", "vllm", "sglang", "diffusers", "omnivoice", "granite-docling", "llamampere"}
 
 func TestCUDAAvailabilitySkipsOnlyProvenAbsence(t *testing.T) {
 	for _, count := range []int{0, 1, -1} {

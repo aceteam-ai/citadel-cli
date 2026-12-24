@@ -78,6 +78,7 @@ var readyPathByEngine = map[string]string{
 	"unlimited-ocr":   "/v1/models",
 	"granite-docling": "/v1/models",
 	"llamacpp":        "/v1/models",
+	"llamampere":      "/v1/models",
 	"bonsai":          "/v1/models",
 	"ollama":          "/api/tags",
 }
@@ -99,6 +100,7 @@ var loadEstimateByEngine = map[string]time.Duration{
 	"sglang":          90 * time.Second,
 	"unlimited-ocr":   90 * time.Second,
 	"granite-docling": 90 * time.Second,
+	"llamampere":      90 * time.Second,
 	// The remaining ServiceMap engines (llamacpp, ollama, and the non-chat
 	// engines below) have no named case in the real switch, so they fall to its
 	// "default: 60s" branch -- translated verbatim, not applied selectively.
@@ -156,6 +158,7 @@ var dialectByEngine = map[string]RequestDialect{
 	"sglang":          CompletionsOnly,
 	"ollama":          OllamaNative,
 	"llamacpp":        OpenAIChat,
+	"llamampere":      OpenAIChat,
 	"bonsai":          OpenAIChat,
 	"unlimited-ocr":   OpenAIChat,
 	"granite-docling": OpenAIChat,

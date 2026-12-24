@@ -94,19 +94,20 @@ func TestHostPortForName_NonServiceMapEntry(t *testing.T) {
 // not load-bearing), per this function's own doc comment.
 func TestTypeFromName(t *testing.T) {
 	cases := map[string]string{
-		"vllm":             "vllm",
-		"citadel-vllm":     "vllm",
-		"ollama":           "ollama",
-		"OLLAMA-Big":       "ollama", // case-insensitive
-		"bonsai":           "bonsai",
-		"unlimited-ocr":    "unlimited-ocr",
-		"llamacpp":         "llamacpp",
-		"llama.cpp":        "llamacpp",
-		"llama-cpp-server": "llamacpp",
-		"sglang":           "sglang",
-		"citadel-sglang":   "sglang",
-		"postgres":         "",
-		"tei":              "", // not a managed-probe engine
+		"vllm":               "vllm",
+		"citadel-vllm":       "vllm",
+		"ollama":             "ollama",
+		"OLLAMA-Big":         "ollama", // case-insensitive
+		"bonsai":             "bonsai",
+		"citadel-llamampere": "llamampere",
+		"unlimited-ocr":      "unlimited-ocr",
+		"llamacpp":           "llamacpp",
+		"llama.cpp":          "llamacpp",
+		"llama-cpp-server":   "llamacpp",
+		"sglang":             "sglang",
+		"citadel-sglang":     "sglang",
+		"postgres":           "",
+		"tei":                "", // not a managed-probe engine
 	}
 	for in, want := range cases {
 		if got := TypeFromName(in); got != want {

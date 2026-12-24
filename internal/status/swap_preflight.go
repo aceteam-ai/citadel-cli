@@ -72,9 +72,13 @@ const diskPressurePercentThreshold = 90.0
 // engineGPUComputeCapsFn is injected by tests. Bonsai's embedded image is built
 // for CUDA architecture 86, so its default GPU selection must not advertise a
 // swap candidate until every reported device is known to support at least 8.6.
+// llamampere is stricter: exactly 8.6 (services.ComputeCapBlock).
 var engineGPUComputeCapsFn = platform.GetGPUComputeCaps
 
 func engineGPUBlockReason(name string) string {
+	if name == "llamampere" {
+		return services.ComputeCapBlock(name, engineGPUComputeCapsFn())
+	}
 	if name != "bonsai" {
 		return ""
 	}

@@ -519,11 +519,24 @@ type cudaServiceUnavailableError struct{ reason string }
 
 func (e *cudaServiceUnavailableError) Error() string { return "cannot start " + e.reason }
 
+// engineComputeCaps is the compute-capability source for engine choices and the
+// start refusal. A package var so tests never shell out to nvidia-smi.
+var engineComputeCaps = platform.GetGPUComputeCaps
+
+// gpuStartRefusal is the one GPU check every start path in cmd makes: no NVIDIA
+// GPU at all, then a GPU of the wrong compute capability.
+func gpuStartRefusal(name string, gpuCount func() int) string {
+	if reason := svcports.CUDAStartRefusal(name, runtime.GOOS, gpuCount); reason != "" {
+		return reason
+	}
+	return svcports.ComputeCapStartRefusal(name, engineComputeCaps)
+}
+
 // Admission is shared by the CLI, boot and Control Center paths. A validated
 // adopted record permits observation, not a competing managed launch; detached
 // or malformed records refuse. Unknown hardware never becomes proven absence.
 func serviceStartAdmissionForHost(serviceName string, probe func() int, adopt func(string) (string, bool)) (bool, error) {
-	reason := svcports.CUDAStartRefusal(serviceName, runtime.GOOS, probe)
+	reason := gpuStartRefusal(serviceName, probe)
 	if _, allow := status.AdoptableExternalEnginePort(serviceName); allow && composeProjectOverride() == "" {
 		record, err := externalengine.Load(network.GetNodeConfigDir())
 		if err != nil {

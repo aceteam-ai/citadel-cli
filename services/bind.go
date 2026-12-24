@@ -51,6 +51,7 @@ const (
 const (
 	EnvVLLMBind         = "CITADEL_VLLM_BIND"
 	EnvLlamacppBind     = "CITADEL_LLAMACPP_BIND"
+	EnvLlamAmpereBind   = "CITADEL_LLAMAMPERE_BIND"
 	EnvBonsaiBind       = "CITADEL_BONSAI_BIND"
 	EnvUnlimitedOCRBind = "CITADEL_UNLIMITED_OCR_BIND"
 	// citadel-cli#2298: the granite-docling document_parse engine.
@@ -75,6 +76,7 @@ const (
 var serviceBindEnv = map[string]string{
 	"vllm":            EnvVLLMBind,
 	"llamacpp":        EnvLlamacppBind,
+	"llamampere":      EnvLlamAmpereBind,
 	"bonsai":          EnvBonsaiBind,
 	"unlimited-ocr":   EnvUnlimitedOCRBind,
 	"granite-docling": EnvGraniteDoclingBind,

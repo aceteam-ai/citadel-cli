@@ -3368,7 +3368,7 @@ bridge stays `provisioned` with its QR). `TestForceRecreateBridgeStackPullsThenF
 ### Per-service llama-server `extra_args` (citadel-cli#2200, slice of #2171)
 
 `services.ValidateExtraArgs` owns which llama-server flags a manifest service
-may pass (`extra_args:` on `llamacpp` and `bonsai` only) and what it refuses:
+may pass (`extra_args:` on the services in `extraArgsEnv` only) and what it refuses:
 listen address, port, API key, model paths outside `/models`, network model
 downloads, non-CPU `-ot` targets, unknown flags, and any list element that is
 not exactly one compose-safe argument. Read the allowlist table there, not here.
@@ -3439,6 +3439,20 @@ it cannot hold the single swap slot past that ceiling. The pull is
 `TestEnsureEngineImagePulled*`, `TestSwap_ImagePull*`,
 `TestSwap_LongImagePullIsBoundedByTheCeiling`.
 
+### llamAmpere engine for Ampere cards (citadel-cli#2612)
+
+`llamampere` is a llama.cpp fork wired as its own engine with llamacpp's CLI, API and model
+selection. `services.ComputeCapBlock` owns where it may be offered: every GPU must have exactly the
+compute capability in `requiredComputeCap`, and an unreadable one blocks. The heartbeat's
+`available_services`, the Control Center choices (`services.FilterByComputeCap`) and the hotswap
+preflight (`status.engineGPUBlockReason`) all ask it; a start refuses only on a known wrong card
+(`services.ComputeCapStartRefusal`). It deliberately shares llamacpp's default GGUF directory
+(`services.EngineCacheDirs`), so cache GC asks every engine mounting a GGUF directory before a delete
+(`jobs.newlyResidentEngine`); `model_store.llamampere` is still separate. Its extra flags are in
+`extraArgServiceAllowlist`, because stock llama-server exits on them. The compose file turns off the
+image's prompt-cache disk tier so prompts are not written to the node. Tests:
+`services/llamampere_test.go`, `TestRunCacheGCPass_SharedGGUFDirAsksEveryEngine`.
+
 ### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
 
 `services.ResolveGGUFModel` owns how a SERVICE_START `model` for `llamacpp` or
@@ -3469,8 +3483,8 @@ file for these engines rather than the inference request's model string.
 
 ### Operator-configured model store root per engine (citadel-cli#2203, slice of #2174 and #682)
 
-The manifest's top-level `model_store:` (engine to absolute host path, `llamacpp`
-and `bonsai` only) moves the directory the engine mounts at `/models`, so weights
+The manifest's top-level `model_store:` (engine to absolute host path, the
+engines in `services.modelStoreEnv` only) moves the directory the engine mounts at `/models`, so weights
 already on a mounted shared cache are not copied. `model_store_allow_foreign_owner:`
 lists engines whose store may belong to another user. `services.ResolveModelStore`
 is the ONE authority for what a configured path means; the compose mount, the

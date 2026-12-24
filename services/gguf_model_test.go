@@ -199,7 +199,7 @@ func TestResolveGGUFModelMissingStoreAndFile(t *testing.T) {
 }
 
 func TestIsGGUFModelEngine(t *testing.T) {
-	for name, want := range map[string]bool{"llamacpp": true, "bonsai": true, "vllm": false, "ollama": false} {
+	for name, want := range map[string]bool{"llamacpp": true, "llamampere": true, "bonsai": true, "vllm": false, "ollama": false} {
 		if IsGGUFModelEngine(name) != want {
 			t.Errorf("IsGGUFModelEngine(%q) != %v", name, want)
 		}

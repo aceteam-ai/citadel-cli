@@ -46,7 +46,7 @@ func currentModelStoreConfig() services.ModelStoreConfig {
 // defaultStoreRootFor is the Citadel-owned default directory for an engine.
 func defaultStoreRootFor(engine string) string {
 	switch engine {
-	case "llamacpp":
+	case "llamacpp", "llamampere": // one shared directory (services.EngineCacheDirs)
 		return llamaCppCacheDirFn()
 	case "bonsai":
 		return defaultBonsaiCacheDir()

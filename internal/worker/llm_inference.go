@@ -164,9 +164,10 @@ func NewLLMInferenceHandler() *LLMInferenceHandler {
 			// vllm/llamacpp/bonsai host ports come from the citadel registry so a
 			// per-node CITADEL_*_HOST_PORT override is honored (same source the
 			// engines' compose publishes resolve).
-			"vllm":     externalengine.VLLMBaseURL(),
-			"llamacpp": fmt.Sprintf("http://localhost:%d", services.LlamacppHostPort),
-			"bonsai":   fmt.Sprintf("http://localhost:%d", services.BonsaiHostPort),
+			"vllm":       externalengine.VLLMBaseURL(),
+			"llamacpp":   fmt.Sprintf("http://localhost:%d", services.LlamacppHostPort),
+			"llamampere": fmt.Sprintf("http://localhost:%d", services.LlamAmpereHostPort),
+			"bonsai":     fmt.Sprintf("http://localhost:%d", services.BonsaiHostPort),
 			// unlimited-ocr (Baidu Unlimited-OCR) is served by vLLM on its own
 			// registry host port; route inference there (multimodal image content
 			// is carried by executeChatCompletionsAt via #625).
@@ -451,6 +452,9 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 		result, err = h.executeOllamaWithColdLoadProgress(ctx, stream, payload)
 	case "llamacpp":
 		result, err = h.executeLlamaCppAt(ctx, stream, payload, h.baseURL("llamacpp"), job.ID)
+	case "llamampere":
+		// llamAmpere is a llama.cpp fork serving the same API on its own port.
+		result, err = h.executeLlamaCppAt(ctx, stream, payload, h.baseURL("llamampere"), job.ID)
 	case "bonsai":
 		// Bonsai serves the identical llama.cpp-server API on its own host port
 		// (PrismML fork). Reuse the llama.cpp request/stream path pointed at it.

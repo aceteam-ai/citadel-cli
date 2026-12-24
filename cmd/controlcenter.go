@@ -223,7 +223,8 @@ func controlCenterAvailableServicesForHost(goos string, gpuCount func() int, ser
 			}
 		}
 	}
-	return services.AvailableServicesForHost(goos, func() int { return count }, observed...)
+	return services.FilterByComputeCap(
+		services.AvailableServicesForHost(goos, func() int { return count }, observed...), engineComputeCaps)
 }
 
 func externalEngineServingForChoices(_ context.Context, name string, _ int) ([]string, bool) {

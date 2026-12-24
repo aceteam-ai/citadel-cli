@@ -41,7 +41,7 @@ import (
 // managedProbeEngineNames lists the managed serving engines the heartbeat's
 // model/health probe iterates. Moved from internal/status's
 // managedProbeEngines (internal/status/engines.go).
-var managedProbeEngineNames = []string{"vllm", "ollama", "llamacpp", "bonsai", "unlimited-ocr", "sglang", "granite-docling"}
+var managedProbeEngineNames = []string{"vllm", "ollama", "llamacpp", "bonsai", "unlimited-ocr", "sglang", "granite-docling", "llamampere"}
 
 // idleCapableEngineNames lists the engines with a reliable SCRAPED
 // idle/request signal (currently only vLLM's Prometheus counters). Moved
@@ -86,6 +86,7 @@ var modelEnvVarsByEngine = map[string][]string{
 	"granite-docling": {"GRANITE_DOCLING_MODEL"},
 	"bonsai":          {"BONSAI_MODEL"},
 	"llamacpp":        {"LLAMACPP_MODEL"},
+	"llamampere":      {"LLAMAMPERE_MODEL"},
 }
 
 var defaultModelByEngine = map[string]string{
@@ -104,7 +105,10 @@ var vramEstimateMBByEngine = map[string]int{
 	"granite-docling": 10000,
 	"bonsai":          22000,
 	"llamacpp":        8000,
-	"ollama":          8000,
+	// llamampere: sized for the 24 GB Ampere builds it exists to serve
+	// (citadel-cli#2612). An estimate until a node measures the pair.
+	"llamampere": 22000,
+	"ollama":     8000,
 }
 
 // Granite Docling V2 model ids (citadel-cli#2298). The 2B is the default.
@@ -204,7 +208,7 @@ func ModelVRAMEstimateMB(engineName, model string) int {
 // is one line in each.
 // ---------------------------------------------------------------------------
 
-// roleByEngine declares a role for the engines that have one. The six chat
+// roleByEngine declares a role for the engines that have one. The chat
 // backends are exactly the llm_inference backends (dialectByEngine's keys);
 // unlimited-ocr is served through the same OpenAI chat surface but is a
 // document parser, so its role is RoleDocumentParse.
@@ -213,6 +217,7 @@ var roleByEngine = map[string]Role{
 	"sglang":          RoleChat,
 	"ollama":          RoleChat,
 	"llamacpp":        RoleChat,
+	"llamampere":      RoleChat,
 	"bonsai":          RoleChat,
 	"unlimited-ocr":   RoleDocumentParse,
 	"granite-docling": RoleDocumentParse,

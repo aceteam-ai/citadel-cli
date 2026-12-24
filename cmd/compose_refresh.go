@@ -262,6 +262,7 @@ var loopbackDriftEngines = map[string]struct{}{
 	"ollama":          {},
 	"vllm":            {},
 	"llamacpp":        {},
+	"llamampere":      {},
 	"bonsai":          {},
 	"unlimited-ocr":   {},
 	"granite-docling": {},

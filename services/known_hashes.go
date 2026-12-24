@@ -159,6 +159,10 @@ var KnownComposeHashes = map[string]map[string]bool{
 		// citadel-cli#1383: idle-unload and explicit image/video pin environment.
 		"f64ec83ab86d0070f289a39d93e30d9a1c841cfb4d7dae831986e8dd6d2225b1": true,
 	},
+	"llamampere": {
+		// aceteam-ai/citadel-cli#2612: first template.
+		"d6acfc2052ef9609f629e79d72a07b7b20066e1aeca863ca6d388852134b1bcc": true,
+	},
 	"bonsai": {
 		"124af757f45e93b689bc6a59f08187d48f59c0e62eb2d10c6a006c8ac4d24609": true,
 		"50132811ec60f1d628599cd0c971cb2732087ee11bca58a3bda1312a8ef13ff0": true,

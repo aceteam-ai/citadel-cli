@@ -28,8 +28,9 @@ import (
 // ggufModelEngines are the engines whose served model is a GGUF file under
 // their model store (EngineCacheDirs family CacheFamilyGGUFDir).
 var ggufModelEngines = map[string]bool{
-	"llamacpp": true,
-	"bonsai":   true,
+	"llamacpp":   true,
+	"llamampere": true,
+	"bonsai":     true,
 }
 
 // IsGGUFModelEngine reports whether name serves a GGUF file selected by a path

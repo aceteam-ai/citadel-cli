@@ -1581,9 +1581,10 @@ func buildPreemptCandidates(st *status.NodeStatus, exclude string, pinned map[st
 // status.EngineModelEnvVars lists the same variables for the hotswap resolver
 // (TestServiceModelEnvVarAgreesWithHotswap pins the agreement).
 var serviceModelEnvVar = map[string]string{
-	"vllm":     "VLLM_MODEL",
-	"llamacpp": "LLAMACPP_MODEL",
-	"bonsai":   "BONSAI_MODEL",
+	"vllm":       "VLLM_MODEL",
+	"llamacpp":   "LLAMACPP_MODEL",
+	"llamampere": "LLAMAMPERE_MODEL",
+	"bonsai":     "BONSAI_MODEL",
 	// citadel-cli#2298: how the 500M size is selected on a node.
 	"granite-docling": "GRANITE_DOCLING_MODEL",
 }
@@ -2790,10 +2791,17 @@ func boolToStatus(running bool) string {
 	return "stopped"
 }
 
+// engineComputeCaps is the compute-capability source for the start refusal. A
+// package var so tests never shell out to nvidia-smi.
+var engineComputeCaps = platform.GetGPUComputeCaps
+
 func (h *ServiceHandler) cudaStartRefusal(name string) string {
 	probe := h.gpuCount
 	if probe == nil {
 		probe = platform.NvidiaGPUCountForCompose
 	}
-	return embeddedservices.CUDAStartRefusal(name, runtime.GOOS, probe)
+	if reason := embeddedservices.CUDAStartRefusal(name, runtime.GOOS, probe); reason != "" {
+		return reason
+	}
+	return embeddedservices.ComputeCapStartRefusal(name, engineComputeCaps)
 }
