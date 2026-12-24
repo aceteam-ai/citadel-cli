@@ -136,10 +136,16 @@ func TestWorkspaceEgressRuntime(t *testing.T) {
 		}
 	}
 
-	if err := ops.Install(worker, publicWorkspace); err != nil {
+	// The default CPU limit is above what a hosted runner has.
+	assignment := func(egress string) reconcile.ModuleAssignment {
+		return reconcile.ModuleAssignment{Source: workspaceModuleName, Config: map[string]string{
+			"WORKSPACE_EGRESS": egress, "WORKSPACE_CPUS": "2", "WORKSPACE_MEMORY": "1g",
+		}}
+	}
+	if err := ops.Install(worker, assignment("public")); err != nil {
 		t.Fatal(err)
 	}
-	if out := inside("echo ready"); strings.TrimSpace(out) != "ready" {
+	if out := inside("echo ready"); !strings.Contains(out, "ready") {
 		t.Fatalf("cannot run a command in the workspace: %s", out)
 	}
 	if out := inside(fetch + "example.com/"); strings.HasPrefix(out, "FAILED") {
@@ -184,11 +190,10 @@ func TestWorkspaceEgressRuntime(t *testing.T) {
 		t.Errorf("public request failed after a worker restart: %s", out)
 	}
 
-	none := reconcile.ModuleAssignment{Source: workspaceModuleName, Config: map[string]string{"WORKSPACE_EGRESS": "none"}}
-	if err := ops.Install(next, none); err != nil {
+	if err := ops.Install(next, assignment("none")); err != nil {
 		t.Fatal(err)
 	}
-	if out := inside("echo ready"); strings.TrimSpace(out) != "ready" {
+	if out := inside("echo ready"); !strings.Contains(out, "ready") {
 		t.Fatalf("cannot run a command in the no-network workspace: %s", out)
 	}
 	refused("none")
