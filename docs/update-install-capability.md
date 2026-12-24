@@ -91,6 +91,40 @@ absence: after a binary swap it warns that the running worker may still use the
 old binary, and a requested restart fails with the cause. An unrequested restart
 remains unrequested.
 
+`update install --restart-if-updated` (citadel-cli#1576) restarts through the same
+verified, drained path only when this run swapped the binary. On an already-latest
+or superseded run it restarts nothing, unlike `--restart`, which also restarts on a
+no-op so a worker left on an older image is brought current. The two flags refuse
+together. This is what a root timer for a privilege-separated install should run;
+a minimal hourly unit pair is:
+
+```ini
+# /etc/systemd/system/citadel-update.service
+[Unit]
+Description=Citadel privileged updater
+[Service]
+Type=oneshot
+ExecStart=/opt/citadel-worker/citadel update install --restart-if-updated
+
+# /etc/systemd/system/citadel-update.timer
+[Unit]
+Description=Hourly Citadel privileged updater
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=10m
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+Enable with `systemctl daemon-reload && systemctl enable --now citadel-update.timer`.
+Revert with `systemctl disable --now citadel-update.timer`, then remove both unit
+files and run `systemctl daemon-reload`. Known limit: if the restart after a swap
+fails, the next run finds the binary current and does not retry; that run exits
+nonzero, so the unit shows failed. The packaged `service install --system
+--privileged-updater`, the handoff file, health-gated rollback and the
+`privileged_updater` heartbeat result are not built yet.
+
 `doctor` and successful returning manual installs report read-only install-layout
 evidence for each observed worker, using its configured account rather than the
 CLI invoker. They flag binary-owner mismatches and Unix directory mode bits that

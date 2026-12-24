@@ -180,6 +180,21 @@ func prepareCacheDirectories() error {
 	return nil
 }
 
+// ensureDefaultEngineCacheDir creates an embedded engine's default cache
+// directory as the invoking user before compose up (citadel-cli#682). Docker
+// creates a missing bind source as root, after which this user can never stage
+// a model into it. Best effort: a failure is a warning and the start proceeds
+// as before. Engines without an EngineCacheDirs entry are untouched.
+func ensureDefaultEngineCacheDir(serviceName string) {
+	base, err := cacheBaseDirectory()
+	if err != nil {
+		return
+	}
+	if _, err := svcports.EnsureEngineCacheDir(base, serviceName); err != nil {
+		fmt.Printf("   ⚠️  %v\n", err)
+	}
+}
+
 // Resolve without creating anything so fixtures can assert custody before I/O.
 func cacheBaseDirectory() (string, error) {
 	home, err := platform.HomeDir("")
@@ -257,10 +272,17 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
 		}
 	}
+	if manifestSvc.MemoryLimit != "" {
+		if err := requireComposeConsumesMemoryLimit(serviceName, composeFilePath); err != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, err)
+		}
+	}
 	if _, hasStore := storeCfg.Roots[serviceName]; hasStore {
 		if err := requireComposeConsumesModelStore(serviceName, composeFilePath); err != nil {
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
 		}
+	} else {
+		ensureDefaultEngineCacheDir(serviceName)
 	}
 	if composeContent, readErr := os.ReadFile(composeFilePath); readErr == nil {
 		if warning := engineBindExposureWarning(serviceName, string(composeContent), bindEnv); warning != "" {
@@ -421,6 +443,11 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 	requiredControllers, limitsErr := compose.RequiredLimitControllersFromFiles(composeFilePath, sandboxOverridePath)
 	if limitsErr != nil {
 		return fmt.Errorf("cannot inspect %s resource limits: %w", serviceName, limitsErr)
+	}
+	// citadel-cli#2171: the template's memory cap only becomes a limit when
+	// the manifest sets memory_limit, so the controller is required only then.
+	if manifestSvc.MemoryLimit != "" {
+		requiredControllers = compose.WithMemoryController(requiredControllers)
 	}
 	if limitsErr := rt.PreflightLimitControllers(requiredControllers...); limitsErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, limitsErr)
