@@ -483,7 +483,15 @@
         who.textContent = rec.actor === "user" ? "You" : (rec.agent || "Agent");
         const what = document.createElement("span");
         let detail = rec.url ? hostPath(rec.url) : (rec.selector || "");
-        if (rec.text_len) detail = rec.text_len + " characters";
+        if (rec.intended_action === "type") {
+          const what = rec.label ? "the contents of '" + rec.label + "'" : "the contents";
+          if (rec.text_len) {
+            detail = (rec.cleared ? "Replaced " : "Typed into ") + what + " (" + rec.text_len + " characters)";
+          } else if (rec.cleared) {
+            detail = "Cleared " + what;
+          }
+        }
+        if (rec.modifiers) detail = (detail ? detail + ", " : "") + "modifiers " + rec.modifiers;
         what.textContent = rec.intended_action + (detail ? " " + detail : "");
         const out = document.createElement("span");
         out.textContent = rec.resulting_action + (rec.error ? ": " + rec.error : "");
