@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
@@ -73,7 +74,7 @@ func startEffectWatcher(s *cobrowseSession, proc *cobrowseProc, proxy *browserur
 	if !strings.HasPrefix(wsURL, prefix) || (proc.browserID != "" && wsURL != prefix+proc.browserID) {
 		return nil, errCDPImpostor
 	}
-	ws, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	ws, _, err := cdppipe.Dialer().DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("effect guard browser attach: %w", err)
 	}

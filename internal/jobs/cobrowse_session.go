@@ -269,6 +269,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		}
 		features = append(features, platform.BatchFillV1)
 		out := map[string]any{}
+		out["profile_isolation"] = platform.ProfileIsolation()
 		out["features"] = h.sealedCapabilities(ctx, out, features)
 		return json.Marshal(out)
 	case CobrowseSessionActionUnlockChallenge:
