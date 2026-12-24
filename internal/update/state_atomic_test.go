@@ -32,7 +32,9 @@ func TestStateReplacementPreservesOpenReaderAndRestrictiveMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := os.Open(path)
+	// The production lock-free reader. On Windows a plain os.Open handle lacks
+	// FILE_SHARE_DELETE and would refuse the replacement.
+	reader, err := openStateForRead(path)
 	if err != nil {
 		t.Fatal(err)
 	}
