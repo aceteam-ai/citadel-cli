@@ -112,6 +112,12 @@ actual access:
 - **Fail-closed:** a surface that is enabled but has **no passcode set** stays
   denied. Enablement without a passcode never silently opens the surface.
 
+Dispatched `COBROWSE` and `COBROWSE_TASK` jobs require live Desktop permission
+and a configured node passcode in the job payload. `COBROWSE_SESSION` has the
+same gate, except that a locally enrolled setup-page posture can run session
+jobs with its public-only browser policy. That setup exception does not admit
+legacy browser or task jobs.
+
 ### Enforcement points (all must hold; each fails closed)
 
 1. **Advertisement** (`internal/status/capabilities_flags.go`): the heartbeat

@@ -118,12 +118,13 @@ func (n *noOpLogger) Printf(format string, v ...interface{}) {}
 
 // Config configures the co-browse stream server.
 type Config struct {
-	Host      string // bind host (default "127.0.0.1")
-	Port      int    // bind port (default services.CobrowseStreamPort, see cmd wiring)
-	Quality   int    // JPEG quality 1-100 (default 60)
-	MaxWidth  int    // screencast max width in px (default 1280)
-	MaxHeight int    // screencast max height in px (default 720)
-	EveryNth  int    // capture every Nth frame at the source (default 1)
+	Host         string      // bind host (default "127.0.0.1")
+	Port         int         // bind port (default services.CobrowseStreamPort, see cmd wiring)
+	FilesAllowed func() bool // live node Files permission; unset denies direct staging
+	Quality      int         // JPEG quality 1-100 (default 60)
+	MaxWidth     int         // screencast max width in px (default 1440)
+	MaxHeight    int         // screencast max height in px (default 900)
+	EveryNth     int         // capture every Nth frame at the source (default 1)
 	// MaxFPS caps frames sent per second while the stream is ACTIVE (the viewer
 	// sent input in the last 30s, or an agent session action ran in the last
 	// 5s). Default 10. A stream start may cap it further with a max_fps hint.
@@ -156,10 +157,10 @@ func (c *Config) applyDefaults() {
 		c.Quality = 60
 	}
 	if c.MaxWidth <= 0 {
-		c.MaxWidth = 1280
+		c.MaxWidth = 1440
 	}
 	if c.MaxHeight <= 0 {
-		c.MaxHeight = 720
+		c.MaxHeight = 900
 	}
 	if c.EveryNth <= 0 {
 		c.EveryNth = 1
@@ -191,7 +192,9 @@ type Server struct {
 	extraListeners []net.Listener
 	// active maps a session id to the newest viewer's claim. Stop can proactively
 	// drop live viewers, and old viewers cannot apply input after a takeover.
-	active map[string]*viewerClaim
+	active           map[string]*viewerClaim
+	stageSlots       chan struct{}
+	stageReadTimeout time.Duration
 
 	activeConns int64
 	totalConns  int64
@@ -201,10 +204,12 @@ type Server struct {
 func NewServer(cfg Config, session Session) *Server {
 	cfg.applyDefaults()
 	s := &Server{
-		cfg:     cfg,
-		session: session,
-		logger:  &stdLogger{l: log.New(os.Stderr, "[cobrowse-stream] ", log.LstdFlags)},
-		active:  make(map[string]*viewerClaim),
+		cfg:              cfg,
+		session:          session,
+		logger:           &stdLogger{l: log.New(os.Stderr, "[cobrowse-stream] ", log.LstdFlags)},
+		active:           make(map[string]*viewerClaim),
+		stageSlots:       make(chan struct{}, maxConcurrentStageFiles),
+		stageReadTimeout: time.Minute,
 	}
 	s.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
@@ -367,42 +372,66 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // the active map so release can drop only its OWN claim.
 type viewerClaim struct {
 	cancel     context.CancelFunc
-	superseded atomic.Bool
+	superseded atomic.Bool // a newer viewer took the stream
+	ended      atomic.Bool // the connection is tearing down
+	// gate is read-held while an action of this viewer runs and write-locked to
+	// drain them. It is per viewer, so a slow action never blocks another
+	// session, and the viewer's own reader can still answer "busy".
+	gate sync.RWMutex
 }
 
-// claim atomically replaces the prior viewer. The old stream is cancelled, but
-// the session stays attached so explicit driver handoff survives takeover.
+// drain returns once no action of this viewer is running. The caller has
+// already set superseded or ended, so no new one can start.
+func (vc *viewerClaim) drain() {
+	vc.gate.Lock()
+	defer vc.gate.Unlock()
+}
+
+// claim replaces the prior viewer. The old stream is cancelled, but the session
+// stays attached so explicit driver handoff survives takeover. It returns after
+// the old viewer's running actions finish, so none can land under the new one.
 func (s *Server) claim(id string, cancel context.CancelFunc) *viewerClaim {
+	vc := &viewerClaim{cancel: cancel}
+	// Held until the old viewer drains, so a third viewer taking over meanwhile
+	// waits for the first one too.
+	vc.gate.Lock()
+	defer vc.gate.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if old := s.active[id]; old != nil {
+	old := s.active[id]
+	if old != nil {
 		old.superseded.Store(true)
 		old.cancel()
 	} else {
 		s.session.MarkAttached(id)
 	}
-	vc := &viewerClaim{cancel: cancel}
 	s.active[id] = vc
+	s.mu.Unlock()
+	if old != nil {
+		old.drain()
+	}
 	return vc
 }
 
-// release detaches only the current viewer. An older stream's cleanup must not
-// undo the new viewer's attached state.
+// release detaches only the current viewer, after its running actions finish.
+// An older stream's cleanup must not undo the new viewer's attached state.
 func (s *Server) release(id string, vc *viewerClaim) {
+	vc.ended.Store(true)
+	vc.cancel()
+	vc.drain()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur, ok := s.active[id]; ok && cur == vc {
+	if s.active[id] == vc {
 		delete(s.active, id)
 		s.session.MarkDetached(id)
 	}
 }
 
-// withViewer serializes a viewer operation with takeover. Once claim replaces
-// the token, no input from the older connection can reach the session.
-func (s *Server) withViewer(id string, vc *viewerClaim, action func()) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active[id] != vc {
+// withViewer runs one action of this viewer, or returns false once the viewer
+// was replaced or ended. A takeover waits for running actions (viewerClaim.drain).
+func (s *Server) withViewer(vc *viewerClaim, action func()) bool {
+	vc.gate.RLock()
+	defer vc.gate.RUnlock()
+	if vc.superseded.Load() || vc.ended.Load() {
 		return false
 	}
 	action()

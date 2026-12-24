@@ -21,7 +21,32 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	var posts, workerPosts atomic.Int64
 	var documentSeen atomic.Bool
 	var workerFetchUnavailable atomic.Bool
+	var framePaused, popupPaused atomic.Bool
+	var frameReached, popupReached atomic.Bool
+	var frameEscaped, popupEscaped atomic.Bool
+	var framePausedAt, popupPausedAt atomic.Pointer[time.Time]
+	var frameDelay, popupDelay atomic.Pointer[time.Duration]
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/frame" {
+			frameEscaped.Store(!framePaused.Load())
+			if at := framePausedAt.Load(); at != nil {
+				delay := time.Since(*at)
+				frameDelay.Store(&delay)
+			}
+			frameReached.Store(true)
+			fmt.Fprint(w, `<!doctype html><p>frame loaded</p>`)
+			return
+		}
+		if r.URL.Path == "/popup" {
+			popupEscaped.Store(!popupPaused.Load())
+			if at := popupPausedAt.Load(); at != nil {
+				delay := time.Since(*at)
+				popupDelay.Store(&delay)
+			}
+			popupReached.Store(true)
+			fmt.Fprint(w, `<!doctype html><p>popup loaded</p>`)
+			return
+		}
 		if r.URL.Path == "/post" {
 			posts.Add(1)
 			w.WriteHeader(http.StatusNoContent)
@@ -38,7 +63,7 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprint(w, `<!doctype html><button id="post" onclick="fetch('/post',{method:'POST',body:'probe'})">send</button><button id="worker" onclick="const w=new Worker('/worker.js');w.postMessage('run')">worker</button>`)
+		fmt.Fprint(w, `<!doctype html><button id="post" onclick="fetch('/post',{method:'POST',body:'probe'})">send</button><button id="worker" onclick="const w=new Worker('/worker.js');w.postMessage('run')">worker</button><button id="frame" onclick="const f=document.createElement('iframe');f.src='/frame';document.body.append(f)">frame</button><button id="popup" onclick="window.open('/popup','probe-popup')">popup</button>`)
 	}))
 	defer page.Close()
 
@@ -162,6 +187,18 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 				if (event.url == page.URL || event.url == page.URL+"/") && event.method == "GET" && event.resource == "Document" {
 					documentSeen.Store(true)
 				}
+				if event.method == "GET" && event.resource == "Document" {
+					switch event.url {
+					case page.URL + "/frame":
+						at := time.Now()
+						framePausedAt.Store(&at)
+						framePaused.Store(true)
+					case page.URL + "/popup":
+						at := time.Now()
+						popupPausedAt.Store(&at)
+						popupPaused.Store(true)
+					}
+				}
 				if p.Request.Method == "POST" {
 					held <- event
 					continue
@@ -240,6 +277,29 @@ func runEffectProbeRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 		}
 		t.Log("dedicated worker target has no Fetch domain; effect guard must refuse worker-capable pages")
 	}
+	if _, err := m.Click(st.ID, "#frame", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !waitEffectProbe(10*time.Second, frameReached.Load) {
+		t.Fatal("iframe fixture did not load")
+	}
+	if frameEscaped.Load() {
+		t.Error("iframe first document reached the server before Fetch observed it")
+	}
+	if _, err := m.Click(st.ID, "#popup", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !waitEffectProbe(10*time.Second, popupReached.Load) {
+		t.Fatal("popup fixture did not load")
+	}
+	if popupEscaped.Load() {
+		t.Error("popup first document reached the server before Fetch observed it")
+	}
+	iframeDelay, windowDelay := frameDelay.Load(), popupDelay.Load()
+	if iframeDelay == nil || windowDelay == nil {
+		t.Fatalf("missing first-request timing: iframe=%v popup=%v", iframeDelay, windowDelay)
+	}
+	t.Logf("first-document Fetch pause to fixture arrival: iframe=%s popup=%s", *iframeDelay, *windowDelay)
 }
 
 func waitEffectProbe(limit time.Duration, ready func() bool) bool {

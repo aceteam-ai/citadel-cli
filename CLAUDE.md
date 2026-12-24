@@ -76,6 +76,17 @@ cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit handle-free settlement may clear a pending run. No caller or
 timer currently invokes it, and no cache/worktree deletion is enabled.
 
+`computeruse.Allowed` owns the local `computer_use` gate for `citadel computer-use target add|check`
+(citadel-cli#2582, S7.1): a strict permissions load, so an unreadable file or a setup-posture PC reads as off,
+and `citadel permission computer-use` is the only writer (`savePermissionsChecked` and `writeSetupPosture`
+keep or clear it). `computeruse.Registry` owns the owner-only target records, `Target.Validate` what a target
+may name, and `computeruse.ReadToken` which token file may be read (no symlink, owner-only, checked on the
+descriptor, re-checked at every `check`). `computeruse.pinnedClient` decides trust: the leaf key pin is
+verified in the handshake, so no request or token reaches a guest that fails it. `Check` owns the per-service
+readiness route choice and `guest.screenshot` the saved image rules; the package never resolves the node
+config dir, cmd injects it. It runs no model and no container, and does not dial-filter own or
+hypervisor addresses yet (S7.3). Tests: `internal/computeruse/target_test.go`, `cmd/computer_use_test.go`.
+
 `streamserve.Run` (`internal/stream/serve`) owns the stream host behind `citadel stream serve`
 (#1353): `LoadDefinitions` decides which local definitions load (digest, this node's own org and
 fabric node id, the `stream.yaml` allowlist via `config.LoadStreamSettingsStrict`, a pinned local
@@ -327,6 +338,16 @@ confirmation. Status `input_edit` (`InputEditV1`, non-tracking sessions only, li
 is the marker a caller checks first. Local mode does not pass the new fields.
 `TestCobrowseRealBrowserTypeEdit` pins it on Linux and Windows.
 
+`CobrowseSessionManager.Fill` owns the one-job batch fill (`action=fill`, status `batch_fill`,
+`platform.BatchFillV1`): fields run in order on one pinned page and one connection, text through the
+same `actionRun.typeEdit` as `TypeWith`, and every field must still be on the document the batch began
+on. `classifyFillError` decides each field's fixed error code and which failures stop the batch whatever
+`stop_on_error` says; results never carry a value or selector, and `safeFillTag` reduces the matched
+element to a fixed tag. `jobs.parseFillAction` owns the payload (exact keys only) and `jobs.fillBudget`
+the time, from `timeout_ms` bounded by the job deadline; without it the batch gets the single-action
+budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
+yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is
@@ -432,7 +453,10 @@ let both dispatch (the gap every agent action already has; `attachMu` only
 serializes human attaches). Files is read live (`SetFilesAllowed`, wired from `nodeFilesEnabled` in
 `startCobrowseStreamServer`, nil denies) on the offer, up front and again before
 dispatch. `HumanFileAttachSupported` is false for a page-tracking manager, so
-local mode never gets the `file_chooser` frame or handles the input. The audit is
+a tracking session never handles the `file_attach` input; its viewer still gets
+a read-only `file_chooser` frame (`targetManagerSession.FileChooser`, from
+`AIFileChooserOffer`) carrying the chooser and target ids and the full frame URL,
+query and fragment included, which an approved `set_file_input` fill names. The audit is
 a `[cobrowse] audit file_attach actor=human` log line (name, size, sha256), like
 `stage_file` and `set_file_input`; the target-event sink is local-mode only.
 Errors reach the viewer only as the fixed codes `AttachFailureReason` returns.
@@ -711,6 +735,55 @@ only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
 the observed final URL is consumed for classification and dropped, and the
 navigation error text names no URL.
 
+`cobrowseprofile.SealedUnlocker` owns the sealed unlock of a saved browser profile (citadel-cli#2595):
+`ChallengeTable.Take` consumes the challenge before anything is decrypted, `SealingKeyStore.OpenSealed`
+opens the browser's `sealed_unlock` and the platform's `sealed_share` (the construction and its committed
+vector are in `sealedunlock.go` and `testdata/sealed_unlock_vector.json`), and `SealedUnlocker.classify`
+decides the secret-free result code. A challenge or envelope failure never reaches the browser PIN lockout.
+`SealingKeyStore` creates the key on first use and replaces it only through `Rotate`
+(`citadel browser-unlock-key rotate`); a damaged key file is an error, never regenerated. The challenge
+table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whether the channel exists
+(only with a configured node id), `unlock_challenge` reserves the session id, and `sealedStart` launches
+under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
+Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
+
+`computeruse.Ledger` (`internal/computeruse/ledger.go`, #2583, S7.2) owns the per-task controller action
+ledger: `Open` resumes only a file that `Verify` accepts (a torn final line, edited record or broken link
+refuses), `Append` decides what may be recorded (closed token fields, a path with its query reduced to a hash,
+a body hash and length, never a body or typed text) and chains it with `aep.CanonicalizeJCS`. Any error from
+`Open` or `Append` is a refusal the caller must not forward past, and a failed write truncates the partial
+record and stops the ledger (`ErrLedgerFailed`). `Head` is what the task receipt binds; trimming whole records
+off the end verifies, so only a held head hash catches it. Nothing calls it yet. Tests:
+`internal/computeruse/ledger_test.go`.
+
+`computeruse.ControllerFace` (`internal/computeruse/controllerface.go`, #2584, S7.3) is the guest side of the
+computer-use broker: a per-run `http.Handler` with no listener of its own. `ServeHTTP` decides each request in a
+fixed order: the per-run stand-in credential (constant time, `Authorization` only), the route (`ClassifyRoute`
+over `controllerRoutes`, an exact allowlist taken from the upstream controller routers; an unlisted route is
+refused, never guessed, and decides observe or act), `permit` (the approval mode and window), the real token
+through `ReadToken` on every call, and then `Ledger.Append`, which runs BEFORE the forward; an append error is a
+refusal and nothing is sent. The guest request is built fresh (no caller header survives) and goes through
+`pinnedClient` with `ControllerFace.dial`, the only dial: it refuses any host or port but the registered target's,
+and any resolved answer that `OwnAddr` (cmd passes `platformLocalAddress`) or `HypervisorAddrs` names. In `ask`
+mode an act-class call needs a window opened by `OpenApprovalWindow` (the hook the later job and CLI call after a
+human approves); `auto` is set per run by a human caller and cannot be reached from a request. `Close` ends the
+run. Nothing wires it yet. Tests: `internal/computeruse/controllerface_test.go` with fake guests.
+
+`cmd.runComputerUseTask` (`cmd/computer_use_run.go`, citadel-cli#2587, S7.6 of #1214) owns the order of one
+`citadel computer-use run`: refusals first (permission via `computeruse.Allowed`, target, image pin through
+`RunSpec.Validate`, a terminal for ask mode, `cmd.cuGatewayOrigin`, the S7.1 readiness check), and only then
+the ledger, the two faces, `Engine.Prepare` and the container; it returns an exit code and never exits, so
+every deferred teardown (faces, listener, `Engine.Teardown` on a fresh context, the scratch dir holding the
+rendered stand-in credentials) has run when `RunE` calls `exit`. `cuGatewayOrigin` decides what "gateway
+running" means: the facts file the running gateway wrote, plain http only (the model face refuses https),
+and something answering on loopback. `cuApprover` is the pause the controller face does not have: only a
+request carrying the run's stand-in credential and classified act by `ClassifyRoute` can prompt, the prompt
+names service, method and path only, and a no (or end of input, a timeout, a cancel) leaves no window open so
+the face records the refusal. `cuAnswer` owns what counts as success: only the agent's own `succeeded` task status, never just exit 0 or `ok`.
+`cuPrompter` discards a line typed before its question was shown, and `cuHypervisorAddrs` hands the saved Proxmox
+host to the controller face. `--auto` and `--agent-image` are plain flags, never read from config or
+environment; `computeruse.PinnedAgentImage` stays empty. Tests: `cmd/computer_use_run_test.go`.
+
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
 nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
@@ -795,6 +868,31 @@ ACP support by naming a closed launch id; the argv is only the
 and `acp.support: yes` must agree. `TestRegistry*` in `seat_acp_test.go` and
 `TestLaneSeat*` in `internal/lanerun/seat_test.go` pin it; `docs/lane-run.md`
 records what was observed of the real CLI.
+
+`computeruse.ModelFace` (`internal/computeruse`, citadel-cli#2585, S7.4 of #1214) is the model side of the
+computer-use broker: a per-run `http.Handler` with no listener of its own. `NewModelFace` decides what a run may
+reach (an `http` loopback IP-literal gateway origin only, and a non-empty allowed model set), and `ServeHTTP` decides
+each request in a fixed order: the per-run stand-in credential (constant time, `Authorization` only), the one chat
+route, then `modelpin.Requested` against the allowed set. The upstream request is built fresh with no caller
+header and no credential (loopback is admitted by the gateway), redirects are never followed, and replies are
+flushed through. `forward` absorbs a `model_warming` 503 up to `WarmingRetries` and then hands the 503 to the
+caller unchanged; `usageTap` reads the engine's own usage block for the per-call `ModelReceipt`, and a missing
+block is `UsageKnown=false`, never zero. It reuses `modelpin` and copies the shape of `lanegateway.Forwarder`
+rather than importing it (that type owns a real key and one pinned model). `computeruse.ListenBridge` binds it
+(with the controller face, behind one mux) to the per-run bridge address. Tests: `internal/computeruse/modelface_test.go`
+with a fake gateway.
+
+`computeruse.RunSpec` (`runspec.go`, citadel-cli#2586, S7.5 of #1214) owns the per-run agent container's argv, and
+`computeruse.Engine` runs it through the `catalog.ContainerRuntime` seam. `RunSpec.Validate` refuses first (unpinned
+image: `PinnedAgentImage` is empty until a release pins one), then `Engine.Prepare` proves the cpu, memory and pids
+controllers, creates the internal per-run network fresh (an existing one is a failure, never reused) and reads its
+gateway; only a private IPv4 gateway counts. `ListenBridge` is the only place the broker binds, and a bind failure
+refuses the run on that runtime: nothing falls back to loopback, host networking or a wider bind (rootless Podman is
+the runtime expected to fail it, unproven). `RunSpec.RunArgs` publishes no port and puts no credential in argv; the
+stand-ins reach the container only through the read-only `agent.toml` that `WriteAgentConfig` writes under an
+owner-only parent. `RenderAgentConfig` (`render.go`) owns that file: its input has no target, token or guest address,
+and its keys are the ones NVIDIA/NOCA `agent/src/noca_agent/config.py` accepts at the commit named there. Tests:
+`runspec_test.go` (a fake engine behind `Engine.Exec`) and `render_test.go`.
 
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 

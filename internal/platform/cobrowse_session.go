@@ -27,6 +27,15 @@
 // while only ciphertext lives at rest. The plaintext working copy is still just a
 // temp dir, so the existing crash-sweep and teardown removal keep the guarantee
 // that no plaintext profile is left behind.
+//
+// LockProfiles (cobrowse_lock_profiles.go, citadel-cli#2596) seals and stops
+// every running persistent-profile session at once. Two rules bind any later
+// suspend, resume or idle re-lock of a persistent profile (#1821, #1822):
+//   - Reopening a suspended persistent-profile session needs a fresh human
+//     unlock through the sealed unlock channel. It never uses a stored secret,
+//     and never a plain payload pin once the platform stops sending one.
+//   - The idle clock does not run while an unlock, grant or commit approval is
+//     pending, so a human is never cut off in the middle of an unlock.
 package platform
 
 import (
@@ -143,6 +152,9 @@ type CobrowseSessionStatus struct {
 	// and would append instead of replace. Reported only by non-tracking
 	// sessions, like FileUploadPageFence.
 	InputEdit string `json:"input_edit,omitempty"`
+	// BatchFill names the one-job batch fill contract (the fill action,
+	// BatchFillV1). Every session reports it, tracked or not.
+	BatchFill string `json:"batch_fill,omitempty"`
 	// Egress is public_only for a filtered proxy, proxy_only for an effect
 	// guard's routing proxy, and absent when the session has no proxy.
 	Egress string `json:"egress,omitempty"`
@@ -331,10 +343,14 @@ type SessionProfile interface {
 // a status/stop of a sibling never blocks on this session's launch or CDP wait.
 type cobrowseSession struct {
 	// actionMu serializes dispatched assertions without changing viewer control.
-	actionMu  sync.Mutex
-	id        string
-	profile   string
-	startedAt time.Time
+	actionMu sync.Mutex
+	// replay is bounded, in-memory action-result state for this session only.
+	replayMu    sync.Mutex
+	replay      map[string]*cobrowseActionResult
+	replayOrder []string
+	id          string
+	profile     string
+	startedAt   time.Time
 	// egress records the proxy mode (set once at launch, guarded by mu).
 	egress            string
 	effectWanted      bool
@@ -1382,6 +1398,8 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	} else {
 		st.Features = []string{"tabs"}
 	}
+	// Batch fill runs on tracked and untracked sessions alike.
+	st.BatchFill = BatchFillV1
 	if s.chooser != nil {
 		c := *s.chooser
 		st.FileChooser = &c

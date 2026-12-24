@@ -1,6 +1,7 @@
 package cobrowsestream
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -396,7 +397,7 @@ func TestSupersededViewerCannotApplyInput(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if srv.withViewer("cb-1", old, func() { applied.Add(1) }) {
+			if srv.withViewer(old, func() { applied.Add(1) }) {
 				applied.Add(100)
 			}
 		}()
@@ -405,7 +406,7 @@ func TestSupersededViewerCannotApplyInput(t *testing.T) {
 	if applied.Load() != 0 {
 		t.Fatalf("superseded viewer applied input: %d", applied.Load())
 	}
-	if !srv.withViewer("cb-1", newViewer, func() { applied.Add(1) }) || applied.Load() != 1 {
+	if !srv.withViewer(newViewer, func() { applied.Add(1) }) || applied.Load() != 1 {
 		t.Fatal("new viewer could not apply input")
 	}
 	srv.release("cb-1", old)
@@ -413,6 +414,68 @@ func TestSupersededViewerCannotApplyInput(t *testing.T) {
 		t.Fatal("superseded release detached new viewer")
 	}
 	srv.release("cb-1", newViewer)
+}
+
+// A slow action must not block other sessions or the viewer's own reader, and
+// neither a takeover nor a teardown may complete while it can still land.
+func TestTakeoverWaitsOnlyForTheOldViewersRunningAction(t *testing.T) {
+	for _, end := range []string{"takeover", "release"} {
+		t.Run(end, func(t *testing.T) {
+			sess := &fakeSession{attachable: true}
+			srv := NewServer(Config{}, sess)
+			ctx, cancel := context.WithCancel(context.Background())
+			old := srv.claim("cb-1", cancel)
+			started, unblock := make(chan struct{}), make(chan struct{})
+			go srv.withViewer(old, func() { close(started); <-unblock })
+			<-started
+
+			// Same viewer and another session both proceed during the action.
+			free := make(chan bool, 1)
+			go func() {
+				other := srv.claim("cb-2", func() {})
+				free <- srv.withViewer(old, func() {}) && srv.withViewer(other, func() {})
+			}()
+			select {
+			case ok := <-free:
+				if !ok {
+					t.Fatal("a live viewer was refused")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("one slow action blocked the server")
+			}
+
+			done := make(chan *viewerClaim, 1)
+			go func() {
+				if end == "release" {
+					srv.release("cb-1", old)
+					done <- nil
+					return
+				}
+				done <- srv.claim("cb-1", func() {})
+			}()
+			<-ctx.Done() // the running action is told to stop
+			select {
+			case <-done:
+				t.Fatal("completed while the old action was still running")
+			case <-time.After(50 * time.Millisecond):
+			}
+			if _, d := sess.counts(); d != 0 {
+				t.Fatal("detached while the old action was still running")
+			}
+			close(unblock)
+			next := <-done
+			if srv.withViewer(old, func() {}) {
+				t.Fatal("the old viewer applied input afterwards")
+			}
+			srv.release("cb-1", old)
+			if _, d := sess.counts(); (d != 0) != (end == "release") {
+				t.Fatalf("detached = %d after %s", d, end)
+			}
+			if next != nil && !srv.withViewer(next, func() {}) {
+				t.Fatal("the new viewer was refused")
+			}
+		})
+	}
 }
 
 // TestViewerInputForwardedToCDP verifies observation is read only, explicit

@@ -170,3 +170,28 @@ func (s *Store) Forget() error {
 	}
 	return s.vault().Remove()
 }
+
+// ListProfiles returns owner's browser PIN profiles (those with a data key
+// wrap) and when each blob was last sealed. It reveals names and times only:
+// no PIN, share or key is needed or read.
+func (b *BrowserPINStore) ListProfiles(owner string) ([]BrowserProfileInfo, error) {
+	if err := validateOwner(owner); err != nil {
+		return nil, err
+	}
+	kf, err := b.readKeys(owner)
+	if errors.Is(err, ErrBrowserPINNotEnrolled) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BrowserProfileInfo, 0, len(kf.Profiles))
+	for _, n := range sortedProfileNames(kf) {
+		info := BrowserProfileInfo{Name: n}
+		if st, err := os.Lstat(storePathIn(b.blobDir(owner), n)); err == nil && st.Mode().IsRegular() {
+			info.LastSealed = st.ModTime().UTC()
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}

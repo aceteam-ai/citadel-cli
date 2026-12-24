@@ -252,7 +252,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 			if mt == websocket.TextMessage {
 				if m, ok := parseInputMessage(data); ok {
-					if !s.withViewer(id, vc, func() {}) {
+					if !s.withViewer(vc, func() {}) {
 						return
 					}
 					// Any recognized input marks the viewer ACTIVE for the pacing
@@ -287,7 +287,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						go func(m InputMessage) {
 							defer effectBusy.Store(false)
 							var reason string
-							if !s.withViewer(id, vc, func() { reason = esess.DecideHeldEffect(id, m.EffectID, m.Decision == "allow") }) {
+							if !s.withViewer(vc, func() { reason = esess.DecideHeldEffect(id, m.EffectID, m.Decision == "allow") }) {
 								return
 							}
 							if reason != "" {
@@ -303,7 +303,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						// answer one even while the agent holds page control.
 						go func(m InputMessage) {
 							result := DialogDecisionResult{Type: DialogDecisionResultType}
-							if !s.withViewer(id, vc, func() {
+							if !s.withViewer(vc, func() {
 								c := current.Load()
 								if c == nil {
 									result.Error = "page_unavailable"
@@ -326,7 +326,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 					controlled := false
-					if !s.withViewer(id, vc, func() { controlled = s.session.ViewerHasControl(id) }) || !controlled {
+					if !s.withViewer(vc, func() { controlled = s.session.ViewerHasControl(id) }) || !controlled {
 						continue
 					}
 					switch m.Type {
@@ -337,7 +337,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						}
 						var result map[string]any
 						var err error
-						if !s.withViewer(id, vc, func() { result, err = c.selectAt(m) }) {
+						if !s.withViewer(vc, func() { result, err = c.selectAt(m) }) {
 							return
 						}
 						if err != nil {
@@ -382,7 +382,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						go func(m InputMessage) {
 							defer attachBusy.Store(false)
 							var reason string
-							if !s.withViewer(id, vc, func() { reason = fsess.AttachStagedFile(ctx, id, m.BackendNodeID, m.StagedName) }) {
+							if !s.withViewer(vc, func() { reason = fsess.AttachStagedFile(ctx, id, m.BackendNodeID, m.StagedName) }) {
 								return
 							}
 							if reason != "" {
@@ -396,7 +396,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 							continue
 						}
 						var terr error
-						if !s.withViewer(id, vc, func() {
+						if !s.withViewer(vc, func() {
 							if m.Type == InputTypeTargetSwitch {
 								terr = tsess.SwitchTarget(id, m.Target)
 							} else {
@@ -413,7 +413,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						default:
 						}
 					default:
-						if !s.withViewer(id, vc, func() {
+						if !s.withViewer(vc, func() {
 							if c := current.Load(); c != nil {
 								s.dispatchInput(c, m)
 							}

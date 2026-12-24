@@ -74,11 +74,27 @@ func withoutLLMInferenceContent(kind string, payload map[string]any) (map[string
 // A browser type action carries user-entered content, including credentials.
 // It is needed for execution only and must not survive in diagnostics.
 const CobrowseSession = "COBROWSE_SESSION"
+const CobrowseTask = "COBROWSE_TASK"
 const CobrowseTypeAction = "type"
 const CobrowseTypeTextKey = "text"
 
+const cobrowseTaskSetupPostureRefusal = `{"reason":"setup_posture","message":"job refused by node setup posture"}`
+
+// A typed gate refusal may carry a safe fixed reason. Its message is never
+// retained for browser tasks, even when the refusal is wrapped.
+type safeDiagnosticRefusal interface{ SafeDiagnosticReason() string }
+
+func cobrowseTaskSetupPosture(err error) bool {
+	var refusal safeDiagnosticRefusal
+	return errors.As(err, &refusal) && refusal.SafeDiagnosticReason() == "setup_posture"
+}
+
 const CobrowseKeyAction = "key"
 const CobrowseKeyValueKey = "key"
+
+// A fill action's fields hold every value it types or selects.
+const CobrowseFillAction = "fill"
+const CobrowseFillFieldsKey = "fields"
 
 // CobrowseInputField returns the user content field for browser input actions.
 // A sequence of printable key actions can spell a password or code just as a
@@ -93,6 +109,8 @@ func CobrowseInputField(kind string, payload map[string]any) string {
 		return CobrowseTypeTextKey
 	case CobrowseKeyAction:
 		return CobrowseKeyValueKey
+	case CobrowseFillAction:
+		return CobrowseFillFieldsKey
 	default:
 		return ""
 	}
@@ -103,6 +121,10 @@ func CobrowseInputField(kind string, payload map[string]any) string {
 // true the caller must also drop the raw stream bytes, which hold the same
 // fields. FILE_FETCH is handled separately: its whole payload is withheld.
 func Retained(kind string, payload map[string]any) (map[string]any, bool) {
+	if kind == CobrowseTask {
+		// Goals, schemas, hints, and page context are task content, not logs.
+		return map[string]any{}, true
+	}
 	if out, changed := withoutVNCInput(kind, payload); changed {
 		return out, true
 	}
@@ -187,6 +209,9 @@ func Payload(kind string, payload map[string]any) map[string]any {
 // Text omits private-media diagnostics entirely. Other jobs retain the existing
 // reflected delivery-credential/passcode redaction and safe-reason behavior.
 func Text(kind string, payload map[string]any, text string) string {
+	if kind == CobrowseTask {
+		return "cobrowse task details redacted"
+	}
 	if IsPrivateMedia(kind, payload) {
 		// Do not parse tokens or guess their escaping here. Before minting is
 		// enabled, every private-media diagnostic must be static even if the
@@ -277,6 +302,12 @@ func Error(kind string, payload map[string]any, err error) error {
 	if err == nil {
 		return nil
 	}
+	if kind == CobrowseTask {
+		if cobrowseTaskSetupPosture(err) {
+			return &redactedError{unwrap: func() error { return err }, text: cobrowseTaskSetupPostureRefusal}
+		}
+		return &redactedError{unwrap: func() error { return err }, text: Text(kind, payload, "")}
+	}
 	if IsPrivateMedia(kind, payload) {
 		return &redactedError{unwrap: func() error { return err }, text: privateMediaDiagnostic}
 	}
@@ -300,6 +331,11 @@ func safeCobrowseInputError(err error) string {
 			copy.Effects.FocusTag = "field" // The page supplied the tag.
 		}
 		return copy.Error()
+	}
+	// A fill refusal is a field index and a fixed reason.
+	var fillErr *platform.FillFieldError
+	if errors.As(err, &fillErr) {
+		return fillErr.Error()
 	}
 	for _, safe := range []error{
 		platform.ErrHandedOff, platform.ErrNotStarted, platform.ErrTargetChanged,
@@ -331,6 +367,15 @@ func FailureData(kind string, payload map[string]any, err error, data map[string
 		message = Error(kind, payload, err).Error()
 	}
 	fields := map[string]any{"error": message}
+	if kind == CobrowseTask {
+		if cobrowseTaskSetupPosture(err) {
+			fields["reason"] = "setup_posture"
+		}
+		if terminal, ok := data["terminal_failure"].(bool); ok {
+			fields["terminal_failure"] = terminal
+		}
+		return fields
+	}
 	if _, _, ok := vncInput(kind, payload); ok {
 		// Keep the runner's fixed terminal marker without accepting arbitrary
 		// handler data, which could echo the input in another field.
