@@ -313,7 +313,7 @@ jobs:
 
       - name: Local model engine manager and foreground runner
         run: |
-          go test ./internal/localmodels/ -count=1
+          go test ./internal/localmodels/ ./internal/modelhost/ -count=1
           go test ./cmd/ -count=1 -run '^TestLocalModels'
 
       # Saved logins (aceteam#13503 S7): the profile store, its cross-process
