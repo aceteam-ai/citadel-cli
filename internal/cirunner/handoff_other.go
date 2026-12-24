@@ -1,15 +1,10 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package cirunner
 
 import (
 	"context"
-	"errors"
 )
-
-// ErrUnsupportedPlatform is returned on platforms without the CI runner role.
-// The handoff socket's peer check relies on Linux SO_PEERCRED.
-var ErrUnsupportedPlatform = errors.New("the ci-runner role is only supported on Linux")
 
 // HandoffServer is unavailable off Linux.
 type HandoffServer struct {

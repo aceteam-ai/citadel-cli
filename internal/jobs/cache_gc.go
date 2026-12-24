@@ -157,7 +157,7 @@ func deleteHFHubModelDir(modelName string) (string, error) {
 
 // deleteGGUFDirFile removes one file recorded in a gguf-dir entry's Files
 // list (llamacpp or bonsai), given its path relative to that cache_dir.
-// Unlike evictLlamaCppGGUF's job-payload path -- an operator-supplied
+// Unlike evictModelFile's job-payload path -- an operator-supplied
 // modelName, sanitized down to a bare filename because it is UNTRUSTED
 // external input -- this accepts a repo-relative path that may include
 // subdirectories, exactly what a real cache-index entry can record
