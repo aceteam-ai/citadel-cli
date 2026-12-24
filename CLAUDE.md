@@ -3751,6 +3751,16 @@ grammar and refusals as the GGUF resolver; split packs are `NAME-01.basalt` and 
 `pullBasalt` always narrows a repo to exactly one pack (`services.SelectBasaltPack`),
 since a repo holds several of tens of gigabytes each, and refuses an ambiguous
 reference. `evictModelFile` removes one by exact file name.
+**Windows has a second, native path, in the foreground only.**
+`localmodels.InstallWindowsBasalt` and `RunWindowsBasalt` sit beside the
+llama.cpp engine behind `citadel local models` and keep its rules: compiled pins,
+a private per-user directory, staging that is published only after a check
+(`basalt doctor`), a loopback port with a private API key, and a process whose
+lifetime the command owns. It is not in `services.NativeServices`, because
+stopping a native engine by verified PID is not implemented for Windows
+(`native_stop.go`), so the worker neither starts nor advertises it. See
+`docs/local-basalt-engine.md`.
+
 Not done: `extra_args`, a non-default GPU, and a variant for older GPUs. No
 Blackwell node has run this engine yet, so the first one is its acceptance test.
 

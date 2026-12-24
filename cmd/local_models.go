@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -33,6 +34,9 @@ var localModelsEngineInstallCmd = &cobra.Command{
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		variant := localModelsVariant
+		if variant == basaltVariant {
+			return installLocalBasalt(cmd)
+		}
 		if variant == "auto" {
 			variant = localmodels.SelectWindowsEngineVariant(localmodels.ProbeWindowsGPU(cmd.Context()))
 		}
@@ -87,9 +91,12 @@ never contacts the network and needs no AceTeam account.`,
 }
 
 var localModelsRunCmd = &cobra.Command{
-	Use:   "run <gguf file>",
+	Use:   "run <gguf or basalt file>",
 	Short: "Run an installed local model engine in the foreground",
-	Args:  cobra.ExactArgs(1),
+	Long: `Runs a model with an installed engine until you press Ctrl+C. A .gguf file
+uses the llama.cpp engine. A .basalt pack uses the Basalt engine, which needs an
+NVIDIA Blackwell GPU (RTX 50-series).`,
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 			return fmt.Errorf("the managed engine currently requires Windows x64")
@@ -99,8 +106,14 @@ var localModelsRunCmd = &cobra.Command{
 			return err
 		}
 		info, err := os.Stat(model)
-		if err != nil || !info.Mode().IsRegular() || filepath.Ext(model) != ".gguf" {
-			return fmt.Errorf("model must be an existing GGUF file")
+		if err != nil || !info.Mode().IsRegular() || filepath.Ext(model) != ".gguf" && filepath.Ext(model) != ".basalt" {
+			return fmt.Errorf("model must be an existing .gguf or .basalt file")
+		}
+		if filepath.Ext(model) == ".basalt" {
+			return runLocalBasalt(cmd, model)
+		}
+		if localModelsVariant == basaltVariant {
+			return fmt.Errorf("the basalt engine runs .basalt packs, not GGUF files")
 		}
 		variant := localModelsVariant
 		if variant == "auto" {
@@ -125,29 +138,36 @@ var localModelsRunCmd = &cobra.Command{
 		if err != nil || !serverInfo.Mode().IsRegular() {
 			return fmt.Errorf("verified %s engine is not installed; run citadel local models engine install", variant)
 		}
-		stateDir := filepath.Join(localStateDir(), "models")
-		keyPath, err := createLocalEngineKey(stateDir)
-		if err != nil {
-			return err
-		}
-		defer os.Remove(keyPath)
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return err
-		}
-		port := listener.Addr().(*net.TCPAddr).Port
-		if err := listener.Close(); err != nil {
-			return err
-		}
-		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
-		defer stop()
-		return localmodels.RunWindowsEngine(ctx, server, model, keyPath, port, cmd.ErrOrStderr(),
-			func() error {
-				_, err := fmt.Fprintf(cmd.OutOrStdout(),
-					"Local model endpoint: http://127.0.0.1:%d/v1\nAPI key file: %s\nPress Ctrl+C to stop.\n", port, keyPath)
-				return err
-			})
+		return runLocalEngine(cmd, func(ctx context.Context, keyPath string, port int, ready func() error) error {
+			return localmodels.RunWindowsEngine(ctx, server, model, keyPath, port, cmd.ErrOrStderr(), ready)
+		})
 	},
+}
+
+// runLocalEngine gives run a private API key and a free loopback port, and
+// prints the endpoint once the engine is ready. Ctrl+C ends the engine.
+func runLocalEngine(cmd *cobra.Command, run func(ctx context.Context, keyPath string, port int, ready func() error) error) error {
+	stateDir := filepath.Join(localStateDir(), "models")
+	keyPath, err := createLocalEngineKey(stateDir)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(keyPath)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+	defer stop()
+	return run(ctx, keyPath, port, func() error {
+		_, err := fmt.Fprintf(cmd.OutOrStdout(),
+			"Local model endpoint: http://127.0.0.1:%d/v1\nAPI key file: %s\nPress Ctrl+C to stop.\n", port, keyPath)
+		return err
+	})
 }
 
 func localEngineRoot(configDir string) (string, error) {
@@ -209,7 +229,7 @@ func createLocalEngineKey(stateDir string) (string, error) {
 
 func init() {
 	localModelsEngineInstallCmd.Flags().StringVar(&localModelsVariant, "variant", "auto",
-		"engine variant: auto, cuda-13.5, cuda-12.4, vulkan, or cpu")
+		"engine variant: auto, cuda-13.5, cuda-12.4, vulkan, cpu, or basalt (RTX 50-series)")
 	localModelsEngineCmd.AddCommand(localModelsEngineInstallCmd)
 	localModelsRunCmd.Flags().StringVar(&localModelsVariant, "variant", "auto",
 		"installed engine variant: auto, cuda-13.5, cuda-12.4, vulkan, or cpu")
