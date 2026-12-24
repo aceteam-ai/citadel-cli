@@ -108,6 +108,11 @@ var KnownComposeHashes = map[string]map[string]bool{
 		// then the shared CPU/darwin variant).
 		"f74436175f07a68980eeb1e098718e99530786e7297c8f7ba84567b3b99ed173": true,
 		"5f4ea6e2d4e41ae7946aca5055de614cca6369c7666a255129907d790828d486": true,
+		// aceteam-ai/citadel-cli#2171: manifest memory_limit via
+		// ${CITADEL_LLAMACPP_MEM_LIMIT:-0} (CUDA template, then the shared
+		// CPU/darwin variant).
+		"c808ccc66b880067ca8be99ae4c7005babc79e1f3c8cbdace85971c5fcdbaf54": true,
+		"db8dfca7bd16dd97a7c2dab0f4689c8dca38394f8f779d1af2605eaca20f9d81": true,
 	},
 	"sglang": {
 		"2531d9e78484785543f196082ce38e46ef21dd1d6cd380b69665c331bc21acfb": true,
@@ -162,6 +167,9 @@ var KnownComposeHashes = map[string]map[string]bool{
 	"llamampere": {
 		// aceteam-ai/citadel-cli#2612: first template.
 		"d6acfc2052ef9609f629e79d72a07b7b20066e1aeca863ca6d388852134b1bcc": true,
+		// aceteam-ai/citadel-cli#2171: manifest memory_limit via
+		// ${CITADEL_LLAMAMPERE_MEM_LIMIT:-0}.
+		"117c724bf30a64f666e55efe4ef15119719ad0508dca33edfedfea8d65da090f": true,
 	},
 	"bonsai": {
 		"124af757f45e93b689bc6a59f08187d48f59c0e62eb2d10c6a006c8ac4d24609": true,
@@ -178,6 +186,9 @@ var KnownComposeHashes = map[string]map[string]bool{
 		// aceteam-ai/citadel-cli#2203: operator-configurable model store via
 		// ${CITADEL_BONSAI_MODEL_STORE:-~/citadel-cache/bonsai}.
 		"9ffe1eb03eca71597eb27a4698e9bc17496ac77f0976ca8f43c4df90ff00a50c": true,
+		// aceteam-ai/citadel-cli#2171: manifest memory_limit via
+		// ${CITADEL_BONSAI_MEM_LIMIT:-0}.
+		"380edd68d54c01736297812b1c1058c305460364bdb27e7ca76c7c93872fd2b8": true,
 	},
 	"kokoro": {
 		"3ce764e232b286c75f776872bb3554e15b2e03b229863abce271324a815ab777": true,
