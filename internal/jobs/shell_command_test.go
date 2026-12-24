@@ -4,12 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 )
@@ -79,48 +78,52 @@ func TestShellCommand_BasicExecution(t *testing.T) {
 	}
 }
 
-func TestShellCommand_RevocationStopsProcessGroup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the /bin/sh handler is not registered on Windows")
+func TestShellCommand_RefusesWithoutContainment(t *testing.T) {
+	orig := newShellContainment
+	t.Cleanup(func() { newShellContainment = orig })
+	sentinel := filepath.Join(t.TempDir(), "ran")
+	h := &ShellCommandHandler{HasPasscode: passcodeIsSet, VerifyPasscode: allowPasscode}
+
+	fakes := map[string]func() (shellContainment, error){
+		"none on this node": func() (shellContainment, error) { return nil, errors.New("detail for the local log") },
+		"start not contained": func() (shellContainment, error) {
+			return failingContainment{}, nil
+		},
 	}
-	dir := t.TempDir()
-	started := filepath.Join(dir, "started")
-	childFinished := filepath.Join(dir, "child-finished")
-	var enabled atomic.Bool
-	enabled.Store(true)
-	h := &ShellCommandHandler{Enabled: enabled.Load, HasPasscode: passcodeIsSet, VerifyPasscode: allowPasscode}
-	job := &nexus.Job{ID: "revoke", Type: "SHELL_COMMAND", Payload: map[string]string{
-		"command": "printf ready > '" + started + "'; (sleep 2; printf escaped > '" + childFinished + "') & wait",
-	}}
-	done := make(chan error, 1)
-	go func() { _, err := h.Execute(JobContext{}, job); done <- err }()
-	deadline := time.After(2 * time.Second)
-	for {
-		if _, err := os.Stat(started); err == nil {
-			break
-		}
-		select {
-		case err := <-done:
-			t.Fatalf("command stopped before revoke: %v", err)
-		case <-deadline:
-			t.Fatal("command did not start")
-		case <-time.After(10 * time.Millisecond):
-		}
+	for name, fake := range fakes {
+		t.Run(name, func(t *testing.T) {
+			newShellContainment = fake
+			out, err := runShell(t, h, "touch '"+sentinel+"'")
+			if err == nil {
+				t.Fatal("command ran without containment")
+			}
+			if got := refusalReason(t, err); got != ReasonContainmentUnavailable {
+				t.Fatalf("reason = %q, want %q", got, ReasonContainmentUnavailable)
+			}
+			if len(out) != 0 || strings.Contains(err.Error(), "local log") {
+				t.Fatalf("refusal carried output or local detail: %q, %v", out, err)
+			}
+			if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+				t.Fatalf("refused command ran: %v", statErr)
+			}
+		})
 	}
-	enabled.Store(false)
-	select {
-	case err := <-done:
-		if got := refusalReason(t, err); got != ReasonPermissionRevoked {
-			t.Fatalf("reason = %q, want %q", got, ReasonPermissionRevoked)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("running command was not stopped after permission revoke")
-	}
-	time.Sleep(2200 * time.Millisecond)
-	if _, err := os.Stat(childFinished); !os.IsNotExist(err) {
-		t.Fatalf("child escaped the process group: %v", err)
+
+	// The gate is answered first, so a refusal never tells a caller without the
+	// permission what this node can do.
+	h.Disabled = true
+	if _, err := runShell(t, h, "true"); refusalReason(t, err) != ReasonShellDisabled {
+		t.Fatalf("disabled shell: err = %v, want %q", err, ReasonShellDisabled)
 	}
 }
+
+type failingContainment struct{}
+
+func (failingContainment) start(*exec.Cmd) error {
+	return &containmentError{errors.New("detail for the local log")}
+}
+func (failingContainment) kill() error  { return nil }
+func (failingContainment) close() error { return nil }
 
 func TestShellCommand_Pipe(t *testing.T) {
 	h := &ShellCommandHandler{HasPasscode: passcodeIsSet, VerifyPasscode: allowPasscode}

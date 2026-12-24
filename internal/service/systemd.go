@@ -132,6 +132,9 @@ RestartSteps=5
 RestartMaxDelaySec=300
 User=%s
 Group=%s
+# Shell jobs each run in a child cgroup, which a non-root worker can create only
+# in a delegated one.
+Delegate=yes
 Environment=HOME=%s
 Environment=CITADEL_SERVICE=true
 StandardOutput=journal+console

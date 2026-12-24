@@ -153,13 +153,15 @@ legacy browser or task jobs.
      {"reason":"<code>","message":"<human readable>"}
      ```
 
-     `reason` is exactly one of three codes, checked in this order:
+     The common `reason` codes, in the order they are checked:
 
      | `reason` | When | Frontend prompt |
      |----------|------|-----------------|
      | `shell_disabled` | The shell surface is off (`shell: false`). | Offer "enable Shell". |
      | `passcode_not_set` | Shell is enabled but **no** node passcode is configured, so there is nothing to check against. | Offer "set a node passcode". |
      | `passcode_invalid` | A passcode **is** configured but the payload passcode is absent or wrong. | Re-prompt for the correct passcode. |
+     | `containment_unavailable` | The node cannot contain every process a shell job starts, so the command did not run. Linux needs cgroup v2 on kernel 5.14 or later and a cgroup the worker owns; macOS is not supported. | Say that shell is unavailable on this node, and why. |
+     | `permission_revoked` | Shell was turned off while the command ran. The command and everything it started were killed. | Report the command as stopped. |
 
      The node distinguishes `passcode_not_set` from `passcode_invalid` via a
      `HasPasscode` signal (reports only whether a passcode exists, never the hash)
