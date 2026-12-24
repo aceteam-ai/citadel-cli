@@ -198,15 +198,15 @@ func TestResolveGGUFModelMissingStoreAndFile(t *testing.T) {
 	}
 }
 
-func TestIsGGUFModelEngine(t *testing.T) {
-	for name, want := range map[string]bool{"llamacpp": true, "llamampere": true, "bonsai": true, "vllm": false, "ollama": false} {
-		if IsGGUFModelEngine(name) != want {
-			t.Errorf("IsGGUFModelEngine(%q) != %v", name, want)
+func TestIsModelFileEngine(t *testing.T) {
+	for name, want := range map[string]bool{"llamacpp": true, "llamampere": true, "bonsai": true, "basalt": true, "vllm": false, "ollama": false} {
+		if IsModelFileEngine(name) != want {
+			t.Errorf("IsModelFileEngine(%q) != %v", name, want)
 		}
 	}
 	// Every GGUF engine must be a gguf-dir cache family, so the store resolved
 	// here is the one the compose file mounts at /models.
-	for name := range ggufModelEngines {
+	for name := range modelFileExts {
 		if EngineCacheDirs[name].Family != CacheFamilyGGUFDir {
 			t.Errorf("%s is not a gguf-dir engine", name)
 		}

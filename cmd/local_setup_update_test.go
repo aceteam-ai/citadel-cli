@@ -96,22 +96,18 @@ func TestManualUserWorkerUpdateNotice(t *testing.T) {
 	for _, goos := range []string{"windows", "darwin", "linux"} {
 		var out bytes.Buffer
 		printManualUserWorkerUpdateNotice(&out, goos)
-		if goos == "linux" {
+		// Windows finds and names the per-user supervisor in the restart gate
+		// instead (citadel-cli#1900), so only macOS prints this notice.
+		if goos != "darwin" {
 			if out.Len() != 0 {
 				t.Fatal(out.String())
 			}
 			continue
 		}
-		for _, want := range []string{"OLD version", "citadel worker stop", "current tasks finish", "sign out"} {
+		for _, want := range []string{"OLD version", "citadel worker stop", "current tasks finish", "sign out", "citadel worker start"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("%s missing %q: %s", goos, want, out.String())
 			}
-		}
-		if strings.Contains(out.String(), "work --background") != (goos == "windows") {
-			t.Fatal(out.String())
-		}
-		if strings.Contains(out.String(), "citadel worker start") != (goos == "darwin") {
-			t.Fatal(out.String())
 		}
 	}
 }
