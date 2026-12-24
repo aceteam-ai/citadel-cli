@@ -180,7 +180,7 @@ func TestHarnessSeatAndListResolveOnRealRoot(t *testing.T) {
 	}
 	for _, leaf := range []string{"init", "list", "add", "enable", "disable", "remove"} {
 		c, _, err := rootCmd.Find([]string{"harness", "seat", leaf})
-		if err != nil || c.CommandPath() != "citadel harness seat "+leaf || c.RunE == nil || !isHarnessSeatCLI(c) {
+		if err != nil || c.CommandPath() != "citadel harness seat "+leaf || c.RunE == nil || !isHarnessLocalCLI(c) {
 			t.Fatalf("harness seat %s resolved to %v (%v)", leaf, c, err)
 		}
 	}
