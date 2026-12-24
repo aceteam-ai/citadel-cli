@@ -838,7 +838,7 @@ table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whe
 under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
 Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
 
-`platform.profilePipeRequired` decides whether a saved-profile session is driven over a private pipe
+`platform.pipeRequiredFor` decides whether a saved-profile or local-mode (tracking, #1584) session is driven over a private pipe
 instead of a loopback TCP port (citadel-cli#2597, Linux only so far). `cdppipe.Broker` owns the pipe and
 serves the usual `/json` and `/devtools` endpoints in memory, so co-browse code still takes an int
 "debug port": a value for which `cdppipe.IsHandle` is true is a broker, is above every TCP port, and is

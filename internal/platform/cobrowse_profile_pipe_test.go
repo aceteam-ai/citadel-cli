@@ -65,6 +65,51 @@ func TestSavedProfileNeverRunsBehindATCPPort(t *testing.T) {
 	}
 }
 
+// TestLocalModeSessionNeverRunsBehindATCPPort pins #1584: a page-tracking
+// (local mode) session asks for the pipe even without a saved profile, and a
+// runner that hands back a TCP port is refused; a node-wide throwaway session
+// is unchanged.
+func TestLocalModeSessionNeverRunsBehindATCPPort(t *testing.T) {
+	r := &chooserRunner{}
+	prev := activeBrowserRunner
+	activeBrowserRunner = r
+	t.Cleanup(func() { activeBrowserRunner = prev })
+
+	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
+	m.SetEgressRequired(func() bool { return false })
+	m.EnableTargetTracking(nil, nil)
+	if _, err := m.StartSession(""); !errors.Is(err, errPipeRefused) || r.stops != 1 {
+		t.Fatalf("err = %v, stops = %d; want a refusal that stops the browser", err, r.stops)
+	}
+	if !r.got.Pipe || r.got.UseContainer || r.got.Detach {
+		t.Fatalf("local mode launch options = %+v", r.got)
+	}
+
+	// Pipe starts true so a runner that was never launched fails the check.
+	r2 := &chooserRunner{got: LaunchOptions{Pipe: true}}
+	activeBrowserRunner = r2
+	node := newCobrowseSessionManager(trustedBaseDir(t), 8)
+	node.SetEgressRequired(func() bool { return false })
+	// The fake browser answers nothing, so the start fails later; only the
+	// launch options matter here.
+	if _, err := node.StartSession(""); errors.Is(err, errPipeRefused) {
+		t.Fatalf("node-wide throwaway session refused for the pipe: %v", err)
+	}
+	if r2.got.Pipe {
+		t.Fatalf("node-wide throwaway session asked for the pipe: %+v", r2.got)
+	}
+}
+
+func TestPipeRequiredFor(t *testing.T) {
+	for _, c := range []struct{ saved, tracking, want bool }{
+		{false, false, false}, {true, false, true}, {false, true, true}, {true, true, true},
+	} {
+		if got := pipeRequiredFor(c.saved, c.tracking); got != c.want {
+			t.Errorf("pipeRequiredFor(%v, %v) = %v", c.saved, c.tracking, got)
+		}
+	}
+}
+
 func TestContainerLaunchRefusesAPipe(t *testing.T) {
 	s := &selectingRunner{host: xvfbRunner{}}
 	if _, err := s.Launch(t.TempDir(), "", LaunchOptions{Pipe: true, UseContainer: true}); !errors.Is(err, errPipeRefused) {

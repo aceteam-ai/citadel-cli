@@ -898,9 +898,10 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// and the chooser is not consulted at all, because consulting it first can
 	// pull an image the guarded session will never use (citadel-cli#1894).
 	// A saved profile runs on the host too: a container publishes the
-	// automation port on loopback, open to every local process.
+	// automation port on loopback, open to every local process. Local mode
+	// (tracking) gets the pipe for the same reason (citadel-cli#1584).
 	s.mu.Lock()
-	pipe := profilePipeRequired && s.encProfile != nil
+	pipe := pipeRequiredFor(s.encProfile != nil, s.tracking)
 	s.mu.Unlock()
 	nodePublicOnly := m.egressRequiredNow()
 	guardNeeded := nodePublicOnly || s.effectWanted
@@ -1468,7 +1469,7 @@ func defaultLaunchCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*
 		return nil, err
 	}
 	if lo.Pipe && !cdppipe.IsHandle(proc.debugPort) {
-		// Fail closed: never run a saved profile behind a TCP automation port.
+		// Fail closed: never run a pipe session behind a TCP automation port.
 		if proc.stop != nil {
 			_ = proc.stop()
 		}

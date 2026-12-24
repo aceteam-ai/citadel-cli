@@ -21,9 +21,19 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 )
 
-// profilePipeRequired makes the pipe mandatory for saved-profile sessions on
-// this OS. There is no TCP fallback: a launch that cannot use it is refused.
+// profilePipeRequired makes the pipe mandatory, on this OS, for saved-profile
+// sessions and for local mode's page-tracking sessions (citadel-cli#1584).
+// There is no TCP fallback: a launch that cannot use it is refused.
 const profilePipeRequired = cdppipe.Supported
+
+// pipeRequiredFor decides whether one launch must use the pipe: a saved
+// profile (any manager) or a local-mode session (tracking), so a session the
+// user drives on their own machine opens no TCP automation port at all. The
+// node-wide manager's throwaway sessions keep the TCP port, since they may run
+// in a container or a detached scope.
+func pipeRequiredFor(savedProfile, tracking bool) bool {
+	return profilePipeRequired && (savedProfile || tracking)
+}
 
 // ProfileIsolationNone means other processes of the node's user can still
 // reach an unlocked profile.
@@ -34,7 +44,7 @@ const ProfileIsolationNone = "none"
 // not switch off the platform's warning about local access.
 func ProfileIsolation() string { return ProfileIsolationNone }
 
-var errPipeRefused = errors.New("saved profile refused: this browser runner cannot use a private automation pipe")
+var errPipeRefused = errors.New("session refused: this browser runner cannot use a private automation pipe")
 
 // profilePipe is one launch's pipe. A nil *profilePipe is a TCP launch, and its
 // methods do nothing.
@@ -101,7 +111,7 @@ func pipeBrowserBinary(name string) (string, error) {
 			return c, nil
 		}
 	}
-	return "", fmt.Errorf("saved profile refused: %s is a launcher script; set %s to the browser executable it starts", path, EnvCobrowseBrowser)
+	return "", fmt.Errorf("session refused: %s is a launcher script; set %s to the browser executable it starts", path, EnvCobrowseBrowser)
 }
 
 func isELF(path string) bool {
