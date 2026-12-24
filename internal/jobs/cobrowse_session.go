@@ -53,6 +53,11 @@ const (
 	// master-PIN model a forgotten PIN can never unlock the profile again, so
 	// reset is the only escape hatch and must work without it.
 	CobrowseSessionActionReset = "reset"
+	// CobrowseSessionActionLockProfiles seals and stops every session on this
+	// node that runs a saved (persistent) profile, through the same custody
+	// stop a recovery stop uses. Throwaway sessions keep running. It needs no
+	// secret and is safe to repeat (citadel-cli#2596).
+	CobrowseSessionActionLockProfiles = "lock_profiles"
 
 	// Session-scoped CDP scripting actions (issue #978). Each requires
 	// "session_id"; see startSession's PIN handling note -- none of these read
@@ -104,6 +109,9 @@ type CobrowseSessionHandler struct {
 	recoveryOrgID  string
 	recoveryRoot   func() string
 	recoveryOps    func(*nexus.Job) recoveryBrowserOps
+
+	// sealed overrides the sealed unlock dependencies (tests).
+	sealed *sealedDeps
 }
 
 func (h *CobrowseSessionHandler) filesAllowed() bool {
@@ -183,6 +191,19 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 	return out, nil
 }
 
+// endedStatusResult is the status of a session that ended with a recorded
+// reason. A session sealed by lock_profiles also carries profile_locked_at.
+func endedStatusResult(id string, e platform.EndedSession) ([]byte, error) {
+	out := map[string]any{
+		"id": id, "state": "ended", "ended_reason": e.Reason,
+		"detail": e.Detail, "ended_at": e.At,
+	}
+	if e.ProfileLockedAt != "" {
+		out["profile_locked_at"] = e.ProfileLockedAt
+	}
+	return json.Marshal(out)
+}
+
 func decorateTargetResult(out []byte, st platform.CobrowseSessionStatus) ([]byte, error) {
 	if len(st.Features) == 0 {
 		return out, nil
@@ -212,6 +233,12 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 	// never logged here or passed anywhere but nodevault's Unlock.
 	ctx.Log("info", "     - [Job %s] browser-session action: %s", job.ID, action)
 
+	if action == CobrowseSessionActionStart && hasSealedFields(job) {
+		if hasRecoveryScope(job) {
+			return nil, fmt.Errorf("a sealed profile start does not support recovery scope yet")
+		}
+		return h.sealedStart(mgr, job)
+	}
 	if action == "job_status" || action == "stop_by_job_id" || (action == "start" && hasRecoveryScope(job)) {
 		return h.recoverJob(action, job, mgr)
 	}
@@ -223,7 +250,11 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			features = append(features, "tabs")
 		}
 		features = append(features, platform.BatchFillV1)
-		return json.Marshal(map[string]any{"features": features})
+		out := map[string]any{}
+		out["features"] = h.sealedCapabilities(ctx, out, features)
+		return json.Marshal(out)
+	case CobrowseSessionActionUnlockChallenge:
+		return h.unlockChallenge(job)
 	case CobrowseSessionActionStart:
 		return startSession(mgr, job)
 
@@ -237,10 +268,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		st, ok := mgr.SessionStatus(id)
 		if !ok {
 			if e, ended := mgr.EndedSession(id); ended {
-				return json.Marshal(map[string]any{
-					"id": id, "state": "ended", "ended_reason": e.Reason,
-					"detail": e.Detail, "ended_at": e.At,
-				})
+				return endedStatusResult(id, e)
 			}
 			return nil, fmt.Errorf("no such browser session: %q", id)
 		}
@@ -303,6 +331,10 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		st.Targets = nil
 		st.OpenTargets = 0
 		return decorateTargetResult(out, st)
+
+	case CobrowseSessionActionLockProfiles:
+		res := mgr.LockProfiles()
+		return json.Marshal(map[string]any{"stopped": res.Locked, "failed": res.Failed})
 
 	case CobrowseSessionActionReset:
 		name := job.Payload["profile"]
