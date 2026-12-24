@@ -17,7 +17,8 @@ import (
 const snapshotPage = `<!doctype html><title>Fixture</title>
 <style>.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
 .grad{background:linear-gradient(white,white)}
-.line-white::first-line{color:white}.line-paint::first-line{background:black}.line-red::first-line{color:darkred}</style>
+.line-white::first-line{color:white}.line-paint::first-line{background:black}.line-red::first-line{color:darkred}
+.box{position:relative;width:300px;height:40px}.box>*{position:absolute;margin:0;color:white}</style>
 <main><h1>Account settings</h1>
 <div><span>Left part</span> <span>Right part</span></div>
 <p>Update your <b>profile</b> details.</p>
@@ -72,6 +73,37 @@ HIDDEN-overflowing-line</div>
 <p class="line-white"><span>HIDDEN-first-line-inline</span></p>
 <p class="line-paint">HIDDEN-first-line-background</p>
 <p class="line-red">Styled first line</p>
+<div style="visibility:hidden;background:black"><p style="visibility:visible;color:white">HIDDEN-unpainted-parent</p></div>
+<div style="background:black;background-clip:text;color:white">HIDDEN-clip-text</div>
+<div style="background:black;background-clip:content-box;height:0;padding:30px;color:white"><div style="margin-top:-25px">HIDDEN-clip-content</div></div>
+<div class="box" style="height:200px;border-radius:200px;background:black"><p style="left:0;top:0">HIDDEN-round</p></div>
+<svg width="0" height="0"><filter id="nothing"><feFlood flood-opacity="0"/></filter></svg>
+<div style="filter:url(#nothing)">HIDDEN-url-filter</div>
+<div style="perspective:100px"><div style="translate:0 0 200px">HIDDEN-behind-camera</div></div>
+<div style="contain:paint;width:0;height:0">HIDDEN-contain-paint</div>
+<div style="contain:strict;width:0;height:0">HIDDEN-contain-strict</div>
+<div style="contain:content;height:0">HIDDEN-contain-content</div>
+<div style="-webkit-text-stroke:12px white">HIDDEN-stroke</div>
+<div style="width:0;height:0;border:60px solid transparent;overflow:hidden;font-size:8px">HIDDEN-cut</div>
+<div class="box" style="border:20px solid white;background:black"><p style="left:0;top:-19px">HIDDEN-on-border</p></div>
+<div style="background:black;box-shadow:inset 0 0 0 200px white;color:white">HIDDEN-inset-shadow</div>
+<div class="box" style="width:200px;height:200px;background:black;rotate:45deg"><p style="left:0;top:0;rotate:-45deg;translate:-60px 0">HIDDEN-rotated-corner</p></div>
+<div style="background:black;margin-top:60px;width:300px"><p style="position:relative;z-index:-1;color:white">HIDDEN-behind-parent</p></div>
+<div style="width:300px"><span style="position:relative;background:black;color:white">Hi<br>A much longer second line here<b style="position:absolute;left:100px;top:0">HIDDEN-gap</b></span></div>
+<div style="height:30px"></div>
+<div style="text-decoration:line-through white 30px">HIDDEN-struck-out</div>
+<div style="outline:40px solid white;outline-offset:-40px">HIDDEN-under-outline</div>
+<div style="text-shadow:0 0 4px black,0 0 4px black">HIDDEN-shadow-blob</div>
+<div style="letter-spacing:-.4em">HIDDEN-squeezed</div>
+<input type="submit" value="HIDDEN-indented" style="text-indent:-9999px">
+<div style="background:#036;color:white;border-radius:12px;padding:8px;box-shadow:0 1px 3px gray">Rounded card</div>
+<button type="button" style="background:#036;color:white;border:0;border-radius:999px;padding:8px 16px">Pill button</button>
+<button type="button" style="background:#036;color:white;border:1px solid #024;border-radius:50%;padding:12px 30px">Oval button</button>
+<div style="overflow:hidden;border-radius:8px;border:1px solid gray;padding:8px">Rounded clip</div>
+<div style="background:black;color:white;text-shadow:0 1px 2px black">Shadowed text</div>
+<div style="letter-spacing:-.05em">illicit till</div>
+<div style="writing-mode:vertical-rl">Upright</div>
+<table style="background:black;color:white"><tr style="background:#036"><td>Table cell</td></tr></table>
 <div style="height:4000px"></div>
 </main>
 <script>
@@ -83,6 +115,14 @@ Element.prototype.getBoundingClientRect = function(){ return {left:0,top:0,right
 window.getComputedStyle = function(){ return {display:"block",visibility:"visible",opacity:"1"}; };
 </script>`
 
+// schemePages paint something other than white under text that has no background
+// of its own. Each keeps one readable line.
+var schemePages = map[string]string{
+	"/dark":      `<style>:root{color-scheme:dark}</style><p style="color:#121212">HIDDEN-dark-canvas</p><p>Visible line</p>`,
+	"/dark-meta": `<meta name="color-scheme" content="dark"><p style="color:#121212">HIDDEN-dark-meta</p><p style="color:gray">Visible line</p>`,
+	"/canvas":    `<style>body{background:black;height:0;margin:0}</style><p style="color:black">HIDDEN-body-canvas</p><p style="color:white">Visible line</p>`,
+}
+
 func snapshotServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +133,10 @@ func snapshotServer(t *testing.T) *httptest.Server {
 		case "/long":
 			fmt.Fprint(w, `<!doctype html><body>`+strings.Repeat(`<p>Row of text</p><button>Go</button>`, 2000))
 		default:
+			if page, ok := schemePages[r.URL.Path]; ok {
+				fmt.Fprint(w, "<!doctype html>"+page)
+				return
+			}
 			fmt.Fprint(w, snapshotPage)
 		}
 	}))
@@ -161,13 +205,15 @@ func runSnapshotRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	findNode(t, got.Nodes, "text", "Update your profile details.")
 	findNode(t, got.Nodes, "text", "Card on gradient")
 	findNode(t, got.Nodes, "text", "Teaser")
-	for _, name := range []string{"On dark", "Pinned note", "Flat layer", "Styled first line"} {
+	for _, name := range []string{"On dark", "Pinned note", "Flat layer", "Styled first line", "Rounded card", "Rounded clip", "Shadowed text", "Table cell", "illicit till", "Upright"} {
 		findNode(t, got.Nodes, "text", name)
 	}
 	if n := findNode(t, got.Nodes, "button", "Shadowed sibling"); !strings.HasSuffix(n.Selector, ">:nth-child(2)") {
 		t.Errorf("shadowed sibling selector = %q", n.Selector)
 	}
-	findNode(t, got.Nodes, "button", "Modern colors")
+	for _, name := range []string{"Modern colors", "Pill button", "Oval button"} {
+		findNode(t, got.Nodes, "button", name)
+	}
 	findNode(t, got.Nodes, "button", "Save changes")
 	findNode(t, got.Nodes, "iframe", "")
 	if n := findNode(t, got.Nodes, "navigation", "Sections"); n.NameFrom != "attribute" {
@@ -198,6 +244,17 @@ func runSnapshotRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	}
 
 	assertFindText(t, m, id)
+
+	for path := range schemePages {
+		if _, err := m.Navigate(id, srv.URL+path); err != nil {
+			t.Fatal(err)
+		}
+		waitCond(t, 30*time.Second, path, func() bool {
+			got, err = m.Snapshot(id)
+			return err == nil && len(got.Nodes) == 1 && got.Nodes[0].Name == "Visible line"
+		})
+		assertNothingHidden(t, got)
+	}
 
 	if _, err := m.Navigate(id, srv.URL+"/long"); err != nil {
 		t.Fatal(err)

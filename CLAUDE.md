@@ -397,7 +397,9 @@ yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_f
 
 `CobrowseSessionManager.Snapshot` owns the visible-page read (`action=snapshot`, status `snapshot`,
 `platform.SnapshotV1`, `docs/cobrowse-snapshot.md`). `perceivableTextScript` decides which text a person
-could see and fails closed (unprovable contrast, SVG text, 3D transforms, filters and clip paths count as hidden); reuse it for any
+could see and fails closed: `unsure` names the effects that withhold text, and `layerOf` and `grounds` trust a
+background only where it is certainly painted, otherwise the text must be readable with and without it. Add a
+new CSS effect there with a fixture case. Reuse the script for any
 new page read an agent gets, and do not return ids, classes or tag names, which are page-chosen text nobody
 sees. Field contents are never walked, so no value can leak through a name. `readMainFrame` is the shared
 isolated-world read with the page and driver fence after every await; `FormSchema` uses it too. The bounds

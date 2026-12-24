@@ -60,13 +60,20 @@ in the job payload like a selector does, so it must not be a secret.
 
 - Any field's value, including passwords and the content of editable elements.
 - Text that is not visible: hidden, transparent, clipped, off screen, too small,
-  too low in contrast, or on a background whose contrast cannot be proven (for
-  example a background image). SVG text and anything under a 3D transform are
-  withheld for the same reason. A `position: fixed` box counts only where it is
-  inside the viewport. `dropped_nodes` counts these, without their text.
-  Elements with `display: none` are skipped and not counted.
+  squeezed together or too low in contrast.
+- Text whose visibility cannot be proven. That covers SVG text, text over a
+  background image, an inset shadow or a thick border, and text under a filter,
+  mask, rotation, 3D transform, paint containment or text stroke. Where it is not
+  certain that a background is painted (a rounded corner, `background-clip`, a
+  part of the box), the text must be readable both with and without it. With no
+  background, the page color follows the root's color scheme. A `position: fixed`
+  box counts only where it is inside the viewport.
 - Page-chosen identifiers (ids, classes, custom element names).
 
-Text covered by another element is not detected.
+`dropped_nodes` counts withheld text, without its content. Elements with
+`display: none` are skipped and not counted.
+
+Text covered by another element is not detected, and neither is text in a page
+font whose glyphs do not match its characters.
 
 Find cannot match withheld text either, so it cannot be used to test for it.
