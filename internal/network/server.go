@@ -185,7 +185,7 @@ func (s *NetworkServer) Connect(ctx context.Context, authKey string) error {
 	// this attaches to it rather than starting a second WireGuard endpoint on
 	// the same node key; otherwise it takes the state-dir lock and runs
 	// unprivileged tsnet, exactly as before. See SelectBackend.
-	mode, err := SelectBackend(s.stateDir)
+	mode, err := selectClientBackend(s.stateDir, preferWorkerSession.Load())
 	if err != nil {
 		return err
 	}
@@ -197,6 +197,9 @@ func (s *NetworkServer) Connect(ctx context.Context, authKey string) error {
 	switch mode {
 	case ModeAttached:
 		s.backend = newAttachedBackend(LocalAPISocketPath(s.stateDir))
+	case ModeWorkerSession:
+		// Rides the running worker's tsnet; writes nothing in its state dir.
+		s.backend = newWorkerSessionBackend(s.stateDir)
 	default:
 		// Record this process so `citadel up` can refuse to start alongside
 		// it. Purely advisory — it never blocks the userspace path.
@@ -226,8 +229,11 @@ func (s *NetworkServer) Connect(ctx context.Context, authKey string) error {
 	// Fix state file ownership after tsnet has written its initial state.
 	// When login runs as root (sudo or systemd), tsnet creates state files
 	// owned by root. The worker process runs as a non-root user and needs
-	// to read these files. See issue #176.
-	FixStatePermissions()
+	// to read these files. See issue #176. A worker-session client wrote
+	// nothing and must not touch the worker's files.
+	if mode != ModeWorkerSession {
+		FixStatePermissions()
+	}
 
 	s.connected = true
 	return nil
@@ -294,8 +300,11 @@ func (s *NetworkServer) Disconnect() error {
 	// tsnet rewrites tailscaled.state atomically (temp file + rename),
 	// so new root-owned files may have been created since Connect().
 	// This ensures the final on-disk state is accessible to the
-	// non-root worker process. See issue #176.
-	FixStatePermissions()
+	// non-root worker process. See issue #176. A worker-session client never
+	// wrote there.
+	if s.mode != ModeWorkerSession {
+		FixStatePermissions()
+	}
 
 	return err
 }

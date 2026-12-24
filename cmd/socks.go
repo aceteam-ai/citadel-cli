@@ -55,6 +55,9 @@ The proxy runs until interrupted (Ctrl+C).`,
   citadel socks --bind 0.0.0.0 --auth alice:s3cret`,
 	Args: cobra.MaximumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
+		// Ride a running worker's mesh rather than rewriting its state (#2351).
+		network.PreferWorkerSessionAttach()
+
 		port := 1080
 		if len(args) == 1 {
 			p, err := strconv.Atoi(args[0])
