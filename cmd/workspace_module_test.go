@@ -124,6 +124,56 @@ func TestWorkspaceNoneEgressIsExplicitlyNetworkless(t *testing.T) {
 	}
 }
 
+func TestWorkspacePublicComposeRequiresNodeGuardAndKeepsNetworkless(t *testing.T) {
+	proxy := &workspaceProxyMount{
+		directory: "/run/private/workspace-1", binary: "/opt/citadel/bin/citadel",
+		canaryURL: "http://token.egress-canary.invalid/",
+	}
+	for _, engine := range []string{"docker", "podman"} {
+		t.Run(engine, func(t *testing.T) {
+			data, err := workspaceComposeWithProxy(workspaceCatalogFixture(workspaceTestImage),
+				map[string]string{"WORKSPACE_EGRESS": "public"}, catalog.ContainerRuntime{EngineBin: engine},
+				workspaceTestVolume, proxy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc struct {
+				Services map[string]map[string]any `yaml:"services"`
+			}
+			if err := yaml.Unmarshal(data, &doc); err != nil {
+				t.Fatal(err)
+			}
+			workspace, helper := doc.Services[workspaceModuleName], doc.Services["workspace-proxy"]
+			if len(doc.Services) != 2 || workspace["network_mode"] != "none" || helper["network_mode"] != "service:"+workspaceModuleName {
+				t.Fatalf("public compose added a direct network route: %s", data)
+			}
+			if _, ok := helper["ports"]; ok {
+				t.Fatal("proxy helper published a port")
+			}
+			if got := helper["volumes"]; !reflect.DeepEqual(got, []any{
+				proxy.directory + ":/run/workspace:ro", proxy.binary + ":/run/citadel:ro",
+			}) {
+				t.Fatalf("helper mounts = %#v", got)
+			}
+			if got := helper["entrypoint"]; !reflect.DeepEqual(got, []any{
+				"/run/citadel", "workspace-proxy-shim", "/run/workspace/egress.sock", proxy.canaryURL,
+			}) {
+				t.Fatalf("helper entrypoint = %#v", got)
+			}
+			if engine == "podman" && helper["userns_mode"] != "keep-id" {
+				t.Fatal("rootless helper lost keep-id")
+			}
+			if engine == "docker" && helper["userns_mode"] != nil {
+				t.Fatal("Docker inherited Podman userns")
+			}
+		})
+	}
+	if _, err := workspaceComposeWithProxy(workspaceCatalogFixture(workspaceTestImage),
+		map[string]string{"WORKSPACE_EGRESS": "none"}, catalog.ContainerRuntime{EngineBin: "docker"}, workspaceTestVolume, proxy); err == nil {
+		t.Fatal("none egress accepted a proxy mount")
+	}
+}
+
 func TestWorkspaceComposeSourceHasNoSharedTempSibling(t *testing.T) {
 	sharedTemp := t.TempDir()
 	t.Setenv("TMPDIR", sharedTemp)

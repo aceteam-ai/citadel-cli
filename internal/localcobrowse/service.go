@@ -547,6 +547,7 @@ func (s *Service) start(ctx context.Context, startURL, goal, profile string, ev 
 	// before the browser runs, so the outcome links back to it (#1585).
 	if startURL != "about:blank" {
 		if err := s.beforeAction(ev); err != nil {
+			releaseNav()
 			return StartResult{}, err
 		}
 	}
