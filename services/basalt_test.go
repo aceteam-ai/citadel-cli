@@ -1,6 +1,9 @@
 package services
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -86,5 +89,63 @@ func TestComputeCapGate(t *testing.T) {
 	probe := func() []string { t.Error("probed for an engine with no requirement"); return nil }
 	if ComputeCapStartRefusal("vllm", probe) != "" || len(FilterByComputeCap([]string{"vllm"}, probe)) != 1 {
 		t.Error("an engine with no requirement was withheld")
+	}
+}
+
+func TestResolveBasaltPack(t *testing.T) {
+	store := t.TempDir()
+	for _, f := range []string{
+		"Qwen4-35B-A3B-NVFP4.basalt", "Qwen4-35B-A3B-MXFP8.basalt",
+		"big/Hy4-NVFP4-01.basalt", "big/Hy4-NVFP4-02.basalt",
+		"lost/Part-02.basalt", "notes.txt", ".cache/x/Hidden-NVFP4.basalt",
+	} {
+		p := filepath.Join(store, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo := func(name string) []string {
+		if name == "org/Qwen4-Basalt" {
+			return []string{"Qwen4-35B-A3B-NVFP4.basalt", "Qwen4-35B-A3B-MXFP8.basalt"}
+		}
+		return nil
+	}
+	for ref, want := range map[string]string{
+		"Qwen4-35B-A3B-NVFP4.basalt": "Qwen4-35B-A3B-NVFP4.basalt",
+		"org/Qwen4-Basalt:NVFP4":     "Qwen4-35B-A3B-NVFP4.basalt",
+		"Qwen4-35B-A3B:MXFP8":        "Qwen4-35B-A3B-MXFP8.basalt",
+		"Hy4":                        "big/Hy4-NVFP4-01.basalt",
+		"big":                        "big/Hy4-NVFP4-01.basalt",
+		"big/Hy4-NVFP4-01.basalt":    "big/Hy4-NVFP4-01.basalt",
+	} {
+		if got, err := ResolveModelFile("basalt", store, ref, repo); err != nil || got != want {
+			t.Errorf("%q = %q, %v; want %q", ref, got, err, want)
+		}
+	}
+	for ref, want := range map[string]error{
+		"org/Qwen4-Basalt":        ErrGGUFAmbiguous,
+		"org/Qwen4-Basalt:BF16":   ErrGGUFNotFound,
+		"big/Hy4-NVFP4-02.basalt": ErrGGUFInvalidRef,
+		"missing.basalt":          ErrGGUFNotFound,
+		"Hidden":                  ErrGGUFNotFound,
+		"lost":                    ErrGGUFIncomplete,
+		"../x.basalt":             ErrGGUFOutsideStore,
+	} {
+		if _, err := ResolveModelFile("basalt", store, ref, repo); !errors.Is(err, want) {
+			t.Errorf("%q: err = %v, want %v", ref, err, want)
+		}
+	}
+	outside := filepath.Join(t.TempDir(), "y.basalt")
+	if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(store, "link.basalt")); err != nil {
+		t.Skip("symlinks not available")
+	}
+	if _, err := ResolveModelFile("basalt", store, "link.basalt", nil); !errors.Is(err, ErrGGUFOutsideStore) {
+		t.Errorf("symlink out of the store: err = %v", err)
 	}
 }

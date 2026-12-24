@@ -452,7 +452,7 @@ func (m *CobrowseSessionManager) sessionForEffectAction(id string) (*cobrowseSes
 func (s *cobrowseSession) effectGapRefusal() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.effectWanted && s.effectGap {
+	if s.effectWanted && (s.effectGap || s.effectWatcher == nil) {
 		if s.effectGapReason != "" {
 			return fmt.Errorf("%w: %s", ErrEffectGuardGap, s.effectGapReason)
 		}
@@ -892,6 +892,11 @@ func browserKey(key string) (string, int, string, bool) {
 }
 
 func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, dy float64) (CobrowseSessionStatus, error) {
+	return m.ScrollOnSite(id, selector, x, y, dx, dy, "")
+}
+
+// ScrollOnSite is Scroll with an expected site; an empty site is no fence.
+func (m *CobrowseSessionManager) ScrollOnSite(id, selector string, x, y *float64, dx, dy float64, site string) (CobrowseSessionStatus, error) {
 	if math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
 		return CobrowseSessionStatus{}, fmt.Errorf("scroll deltas must be finite")
 	}
@@ -910,6 +915,12 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 	}
 	var before, after scrollPosition
 	st, err := s.runAction(b, p, "scroll", func(r *actionRun) error {
+		r.site = site
+		// A target that cannot scroll sends no input but is still refused on
+		// another site, so the site is checked before the target is resolved.
+		if err := r.siteFence(); err != nil {
+			return err
+		}
 		var err error
 		before, err = scrollPositionOn(r.conn, selector, x, y, false)
 		if err != nil {
@@ -920,6 +931,9 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 			return nil
 		}
 		if err := r.fence(); err != nil {
+			return err
+		}
+		if err := r.siteFence(); err != nil {
 			return err
 		}
 		r.eff.Dispatched = true

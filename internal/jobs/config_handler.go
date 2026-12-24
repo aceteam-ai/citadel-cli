@@ -764,6 +764,10 @@ type ManifestService struct {
 	// struct, so a field missing here is silently DROPPED on every
 	// APPLY_DEVICE_CONFIG.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// MemoryLimit mirrors cmd/manifest.go Service.MemoryLimit
+	// (aceteam-ai/citadel-cli#2171). It MUST be modeled here for the same
+	// #528/#850 reason as ExtraArgs above.
+	MemoryLimit string `yaml:"memory_limit,omitempty"`
 	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service (GPU
 	// arbitration). Modeled here for the same reason: a config apply must not
 	// drop a service's gpu block, or the marker that lets a preempted service
@@ -910,6 +914,12 @@ func deviceConfigServiceManifestEnv(env []string, manifestPath, svcName string) 
 	// aceteam-ai/citadel-cli#2200: the manifest's validated llama-server
 	// extra_args (llamacpp/bonsai), or an explicit empty entry so an ambient
 	// value cannot reach the engine. A refused list degrades to the empty entry.
+	// aceteam-ai/citadel-cli#2171: the manifest memory cap (explicit empty
+	// entry otherwise). A refused value starts uncapped here, logged.
+	env, mlErr := memoryLimitComposeEnvFromManifest(env, manifestPath, svcName)
+	if mlErr != nil {
+		clilog.Writef("warning", "memory_limit for %s ignored: %v", svcName, mlErr)
+	}
 	env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, svcName)
 	if eaErr != nil {
 		clilog.Writef("warning", "extra_args for %s ignored: %v", svcName, eaErr)

@@ -104,6 +104,14 @@ const (
 	// an engine's model_license (citadel-cli#1007). Short and non-fatal: the
 	// audio artifact is the primary result, this is advisory heartbeat metadata.
 	synthesizeInfoTimeout = 3 * time.Second
+
+	// synthesizeInfoPassthroughTimeout bounds the explicit `action: info`
+	// readiness request. Longer than the advisory probe above because the
+	// caller is waiting on this answer to choose a node per engine.
+	synthesizeInfoPassthroughTimeout = 10 * time.Second
+
+	// synthesizeInfoMaxBytes caps the /info body relayed by `action: info`.
+	synthesizeInfoMaxBytes = 1 << 16
 )
 
 // ttsBackendDefaults holds the voice and response_format a backend falls back
@@ -298,8 +306,15 @@ func (h *SynthesizeSpeechHandler) client() *http.Client {
 //     backend it is TRANSLATED to the module's `instruct` field (aceteam#10823);
 //     an explicit `instruct` payload wins. Omitted entirely when absent.
 //   - engine / language:  voice-clone ONLY (aceteam-ai/citadel-services#29),
-//     omit-if-empty. engine (chatterbox|omnivoice) picks the cloning engine
-//     WITHIN the voice-clone module — it is not the citadel `backend` selector.
+//     omit-if-empty. engine (chatterbox|omnivoice|audio8) picks the cloning
+//     engine WITHIN the voice-clone module; it is not the citadel `backend`
+//     selector. The value is forwarded as is: the module owns which engines
+//     exist and are enabled, and a disabled engine's refusal is returned
+//     unchanged (the node never falls back to another engine).
+//   - action:             optional. "info" skips synthesis and returns the
+//     backend's own GET /info body verbatim (per-engine enabled/loaded/license
+//     for voice-clone), so the platform can choose a node per engine. `text`
+//     is not required for it. Empty means synthesize; any other value fails.
 //   - word_timestamps:    optional boolean, supported by kokoro and voice-clone
 //     (see wordTimestampsCapableBackends). kokoro uses a separate
 //     /v1/audio/speech/captioned endpoint; voice-clone sends a `word_timestamps`
@@ -340,6 +355,14 @@ func (h *SynthesizeSpeechHandler) client() *http.Client {
 //	  "words": [{"word":"hello","start":0.1,"end":0.5}] // opt-in only
 //	}
 func (h *SynthesizeSpeechHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) {
+	switch action := job.Payload["action"]; action {
+	case "":
+	case "info":
+		return h.executeInfo(ctx, job)
+	default:
+		return nil, fmt.Errorf("unsupported SYNTHESIZE_SPEECH action %q (allowed: info)", action)
+	}
+
 	text := job.Payload["text"]
 	if text == "" {
 		text = job.Payload["input"]
@@ -528,6 +551,48 @@ func (h *SynthesizeSpeechHandler) Execute(ctx JobContext, job *nexus.Job) ([]byt
 		result["words"] = words
 	}
 	return json.Marshal(result)
+}
+
+// executeInfo relays the resolved backend's GET /info body unchanged. The body
+// must be a JSON object; it is returned byte for byte (nothing added, nothing
+// removed), so what the platform reads is exactly what the module reported.
+// It does not wait for the model to load: readiness is part of the answer.
+func (h *SynthesizeSpeechHandler) executeInfo(ctx JobContext, job *nexus.Job) ([]byte, error) {
+	backend := job.Payload["backend"]
+	if backend == "" {
+		backend = defaultSynthesizeBackend
+	}
+	serviceURL, ok := h.resolveServiceURL(backend)
+	if !ok {
+		return nil, fmt.Errorf("unsupported TTS backend %q (allowed: %s)", backend, strings.Join(sortedBackends(h.BaseURLs), ", "))
+	}
+	reqCtx, cancel := context.WithTimeout(ctx.Context(), synthesizeInfoPassthroughTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, serviceURL+"/info", nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build TTS info request: %w", err)
+	}
+	resp, err := h.client().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to TTS service: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, synthesizeInfoMaxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read TTS info response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("TTS info returned non-200 status: %s", resp.Status)
+	}
+	if len(body) > synthesizeInfoMaxBytes {
+		return nil, fmt.Errorf("TTS info response exceeds %d bytes", synthesizeInfoMaxBytes)
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(body, &probe); err != nil || probe == nil {
+		return nil, fmt.Errorf("TTS info response is not a JSON object")
+	}
+	ctx.Log("info", "     - [Job %s] SYNTHESIZE_SPEECH info backend=%s bytes=%d", job.ID, backend, len(body))
+	return body, nil
 }
 
 // recordModelLicense performs a best-effort GET <serviceURL>/info and, if it
