@@ -1940,7 +1940,12 @@ MEETING_JOIN has its own finite #1505 budget instead of the long tier, so the
 resolved floor is also never below `meetingReclaimFloor` (the largest valid
 meeting STUCK point plus the margin; `TestResolveStalePendingReclaimFloor`
 pins it). A redelivered MEETING_JOIN (delivery count above 1) is refused
-terminally rather than rejoined. Consequence: a crashed node's pending jobs
+terminally rather than rejoined. In API mode the same guard reads the
+proxy's optional message-level `deliveryCount` (`redisapi.deliveryAttempts`
+owns its parsing; `APISource.convertJob` maps it to `Metadata.Attempts`, never
+`MaxAttempts`). Absent or malformed reads as unknown and fails open, so the
+guard does nothing until the proxy sends the field (#1525,
+`TestAPIModeMeetingRedeliveryGuard`). Consequence: a crashed node's pending jobs
 now wait roughly 10.5h, not 4h10m, before a self-claim.
 
 With this in place: every job type with a BOUNDED per-job watchdog is
