@@ -42,6 +42,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
 	"github.com/aceteam-ai/citadel-cli/internal/mesh"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
@@ -84,6 +85,11 @@ type localMCPDeps struct {
 	// shared with the gateway's own chat route so both agree on what "locally
 	// served" means.
 	chatLister gateway.ChatModelLister
+
+	// modelHost returns this user's running local model host, or nil. It is
+	// separate from chatLister so that nothing that shares chatLister (module
+	// and reservation tools) mistakes the host for a managed engine.
+	modelHost func() (*localmodels.HostConnection, error)
 
 	// chatClient dials the resolved engine's OpenAI-compatible endpoint.
 	// Production wires a plain loopback dialer (no mesh, no central Redis);
@@ -130,6 +136,7 @@ func realLocalMCPDeps() localMCPDeps {
 	return localMCPDeps{
 		moduleControl:        runModuleControlCaptured,
 		chatLister:           newLocalChatLister(),
+		modelHost:            findModelHost,
 		chatClient:           mesh.NewClient((&net.Dialer{}).DialContext),
 		workspaceDir:         resolveWorkspaceDir(),
 		reservations:         realLocalReservationOps(),
@@ -392,7 +399,7 @@ func localListModelsCall(deps localMCPDeps) (string, error) {
 		Port   int      `json:"port"`
 		Models []string `json:"models"`
 	}
-	engines := deps.chatLister()
+	engines, _ := withModelHost(deps, deps.chatLister())
 	out := make([]modelInfo, 0, len(engines))
 	for _, e := range engines {
 		out = append(out, modelInfo{Engine: e.Engine, Port: e.Port, Models: e.Models})
@@ -402,6 +409,21 @@ func localListModelsCall(deps localMCPDeps) (string, error) {
 		return "", err
 	}
 	return string(data), nil
+}
+
+// modelHostToolWait is how long local_chat waits for a model to load before it
+// answers. A large model takes longer than a tool call should block.
+var modelHostToolWait = time.Minute
+
+func waitModelHostForTool(ctx context.Context, host *localmodels.HostConnection) error {
+	wait, cancel := context.WithTimeout(ctx, modelHostToolWait)
+	defer cancel()
+	progress := ""
+	err := host.WaitReady(wait, func(st localmodels.HostStatus) { progress = loadingText(st) })
+	if err != nil && wait.Err() != nil && ctx.Err() == nil {
+		return fmt.Errorf("the model is still loading (%s); call local_chat again in a minute", progress)
+	}
+	return err
 }
 
 func localChatCall(ctx context.Context, deps localMCPDeps, args json.RawMessage) (string, error) {
@@ -423,7 +445,7 @@ func localChatCall(ctx context.Context, deps localMCPDeps, args json.RawMessage)
 		return "", fmt.Errorf("either 'prompt' or 'messages' is required")
 	}
 
-	engines := deps.chatLister()
+	engines, host := withModelHost(deps, deps.chatLister())
 	port, engine, ok := gateway.ResolveChatModel(in.Model, engines)
 	if !ok {
 		if strings.TrimSpace(in.Model) == "" {
@@ -450,7 +472,15 @@ func localChatCall(ctx context.Context, deps localMCPDeps, args json.RawMessage)
 		return "", fmt.Errorf("build chat request: %w", err)
 	}
 
-	resp, err := deps.chatClient.ChatCompletion(ctx, "127.0.0.1", port, body)
+	var resp *http.Response
+	if host != nil && engine == localmodels.HostEngineName {
+		if err := waitModelHostForTool(ctx, host); err != nil {
+			return "", err
+		}
+		resp, err = host.ChatCompletion(ctx, body)
+	} else {
+		resp, err = deps.chatClient.ChatCompletion(ctx, "127.0.0.1", port, body)
+	}
 	if err != nil {
 		return "", fmt.Errorf("local engine %s (port %d) unreachable: %w", engine, port, err)
 	}
