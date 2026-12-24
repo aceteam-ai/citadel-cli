@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -50,11 +51,42 @@ func startKindProc(t *testing.T, name string, args ...string) kindProc {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
 	})
+	waitForImage(t, cmd.Process.Pid, cmd.Path, cmd.Args)
 	identity, ok := procIdentityAt(cmd.Process.Pid)
 	if !ok {
 		t.Fatal("no process identity")
 	}
 	return kindProc{pid: cmd.Process.Pid, cmd: cmd, identity: BoundIdentity{HarnessPID: strconv.Itoa(cmd.Process.Pid), HarnessStart: identity.start}}
+}
+
+// waitForImage waits until /proc shows pid running exe with exactly argv,
+// owned by this user. cmd.Start can return before the child's execve is
+// visible there: /proc/<pid>/exe and cmdline may still name the forked test
+// binary, and for a moment the new image is not yet dumpable, so /proc/<pid>
+// is owned by root. A resolve in that window identifies nothing, which made
+// TestSendKindRecordRefusesAnExecIntoAnotherImage fail "before the exec" now
+// and then (issue #2601). The argv in cmdline is written last of the three,
+// so seeing it with the right exe and owner means the exec has finished.
+func waitForImage(t *testing.T, pid int, exe string, argv []string) {
+	t.Helper()
+	want, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(os.Getuid())
+	proc := "/proc/" + strconv.Itoa(pid)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		owner, ok := procOwner("/proc", pid)
+		got, exeErr := os.Readlink(proc + "/exe")
+		cmdline, cmdErr := os.ReadFile(proc + "/cmdline")
+		if ok && owner == uid && exeErr == nil && got == want && cmdErr == nil &&
+			string(cmdline) == strings.Join(argv, "\x00")+"\x00" {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("process %d never finished its exec of %s", pid, exe)
 }
 
 func nativeTarget(t *testing.T, path string) installedHarness {
@@ -84,19 +116,6 @@ func testKindResolver(startup, repin map[string][]installedHarness, dir string) 
 		r.repin = func() map[string][]installedHarness { return repin }
 	}
 	return r
-}
-
-func waitForExe(t *testing.T, pid int, changed bool, path string) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
-		if err == nil && (exe == path) != changed {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("process image never changed")
 }
 
 func TestSendHarnessKindResolverOnRealProcessTree(t *testing.T) {
@@ -331,7 +350,7 @@ func TestSendKindRecordRefusesAnExecIntoAnotherImage(t *testing.T) {
 		if err := os.WriteFile(fifo, []byte("go\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		waitForExe(t, proc.pid, true, a)
+		waitForImage(t, proc.pid, b, []string{b, "-c", "sleep 300 & wait"})
 		if got := resolver.resolve(ctx, proc.identity); got != "" {
 			t.Fatalf("a process that exec'd into another executable kept kind %q", got)
 		}
@@ -358,13 +377,7 @@ func TestSendKindRecordRefusesAnExecIntoAnotherImage(t *testing.T) {
 		if err := os.WriteFile(fifo, []byte("go\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if got, ok := scriptPathAt(proc.pid); ok && got == other {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitForImage(t, proc.pid, node, []string{node, other})
 		if got := resolver.resolve(ctx, proc.identity); got != "" {
 			t.Fatalf("a process that exec'd into another script kept kind %q", got)
 		}

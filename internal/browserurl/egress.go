@@ -45,6 +45,11 @@ type EgressGuard struct {
 	mu      sync.Mutex
 	conns   map[net.Conn]struct{}
 
+	// slots bounds the requests and tunnels served at once; idle ends a tunnel
+	// that has moved no bytes in either direction for that long.
+	slots chan struct{}
+	idle  time.Duration
+
 	// canaryHost is a random name the guard answers itself (VerifyRouted).
 	canaryHost     string
 	canarySeen     atomic.Bool
@@ -81,7 +86,23 @@ type EgressGuardOptions struct {
 	// The default public-only policy remains in force when this is false.
 	// Use only with an armed browser effect guard on a node without public-only policy.
 	AllowAllAddresses bool
+	// MaxConns bounds the forwarded requests and CONNECT tunnels open at once;
+	// one more is refused with 503. Zero takes DefaultEgressMaxConns.
+	MaxConns int
+	// IdleTimeout closes a tunnel or a kept-alive proxy connection that has
+	// carried nothing for that long. Zero takes DefaultEgressIdleTimeout.
+	IdleTimeout time.Duration
 }
+
+// Defaults for EgressGuardOptions. A browser opens at most a few dozen
+// connections to one proxy, so the cap only stops a runaway local client.
+const (
+	DefaultEgressMaxConns    = 256
+	DefaultEgressIdleTimeout = 5 * time.Minute
+)
+
+// ErrEgressBusy is returned when the guard is at its connection cap.
+var ErrEgressBusy = errors.New("co-browse egress guard is at its connection limit")
 
 // StartEgressGuard listens on 127.0.0.1. resolve and dial default to the
 // system resolver and dialer.
@@ -121,6 +142,14 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 		failed:     make(chan struct{}),
 	}
 	g.trafficAllowed.Store(!o.HoldTraffic)
+	maxConns, idle := o.MaxConns, o.IdleTimeout
+	if maxConns <= 0 {
+		maxConns = DefaultEgressMaxConns
+	}
+	if idle <= 0 {
+		idle = DefaultEgressIdleTimeout
+	}
+	g.slots, g.idle = make(chan struct{}, maxConns), idle
 	g.fwd = &http.Transport{
 		Proxy:                 nil,
 		DialContext:           g.guardedDial,
@@ -129,7 +158,7 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
-	g.srv = &http.Server{Handler: g, ReadHeaderTimeout: 30 * time.Second}
+	g.srv = &http.Server{Handler: g, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: idle}
 	go func() {
 		_ = g.srv.Serve(ln)
 		if !g.closing.Load() {
@@ -298,8 +327,25 @@ func logHost(host string) string {
 	return b.String()
 }
 
+// acquire takes a connection slot without waiting; release returns it.
+func (g *EgressGuard) acquire() bool {
+	select {
+	case g.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *EgressGuard) release() { <-g.slots }
+
 // ServeHTTP handles CONNECT tunnels and absolute-URI HTTP requests.
 func (g *EgressGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !g.acquire() {
+		http.Error(w, "Citadel co-browse: "+ErrEgressBusy.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer g.release()
 	if r.Method == http.MethodConnect {
 		g.serveConnect(w, r)
 		return
@@ -374,19 +420,48 @@ func (g *EgressGuard) serveConnect(w http.ResponseWriter, r *http.Request) {
 	g.track(client, true)
 	g.track(upstream, true)
 	_, _ = client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	// Either direction moving bytes keeps the whole tunnel alive.
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
 	done := make(chan struct{}, 2)
 	go func() {
 		if buf != nil && buf.Reader.Buffered() > 0 {
 			_, _ = io.CopyN(upstream, buf, int64(buf.Reader.Buffered()))
 		}
-		_, _ = io.Copy(upstream, client)
+		_, _ = io.Copy(upstream, idleReader{client, &last, g.idle})
 		done <- struct{}{}
 	}()
-	go func() { _, _ = io.Copy(client, upstream); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(client, idleReader{upstream, &last, g.idle}); done <- struct{}{} }()
 	<-done
 	_ = client.Close()
 	_ = upstream.Close()
 	<-done
 	g.track(client, false)
 	g.track(upstream, false)
+}
+
+// idleReader reads from c with a deadline that bytes moving in either
+// direction of the tunnel push forward. A read that times out while the other
+// side moved recently is retried; one that times out after idle of silence
+// ends the copy, which closes the tunnel.
+type idleReader struct {
+	c    net.Conn
+	last *atomic.Int64
+	idle time.Duration
+}
+
+func (r idleReader) Read(p []byte) (int, error) {
+	for {
+		_ = r.c.SetReadDeadline(time.Unix(0, r.last.Load()).Add(r.idle))
+		n, err := r.c.Read(p)
+		if n > 0 {
+			r.last.Store(time.Now().UnixNano())
+		}
+		var ne net.Error
+		if n == 0 && errors.As(err, &ne) && ne.Timeout() &&
+			time.Since(time.Unix(0, r.last.Load())) < r.idle {
+			continue
+		}
+		return n, err
+	}
 }

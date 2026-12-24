@@ -11,8 +11,11 @@ import (
 const FileFetch = "FILE_FETCH"
 const ObjectPull = "OBJECT_PULL"
 
+// FileWriteChunk carries raw file bytes in its content field.
+const FileWriteChunk = "FILE_WRITE_CHUNK"
+
 func IsPrivatePayload(kind string) bool {
-	return kind == FileFetch || kind == ObjectPull || strings.HasPrefix(kind, "CONTAINER_")
+	return kind == FileFetch || kind == ObjectPull || kind == FileWriteChunk || strings.HasPrefix(kind, "CONTAINER_")
 }
 
 // LaneOperation's send payload carries literal text for an agent pane
@@ -243,6 +246,9 @@ func Text(kind string, payload map[string]any, text string) string {
 		}
 		if rawURL, ok := payload["url"].(string); ok && rawURL != "" {
 			text = replaceAll(text, rawURL)
+		}
+		if content, ok := payload["content"].(string); ok && content != "" {
+			text = replaceAll(text, content)
 		}
 	}
 	if kind == LaneOperation {

@@ -229,6 +229,7 @@ const (
 	JobTypeFileWriteBytes       = "FILE_WRITE_BYTES"        // Write a file from raw base64-encoded bytes (binary-safe)
 	JobTypeFileFetch            = "FILE_FETCH"              // Stage an exact coordinator capability into the workspace
 	JobTypeObjectPull           = "OBJECT_PULL"             // Stream a private HTTPS object into the workspace
+	JobTypeFileWriteChunk       = "FILE_WRITE_CHUNK"        // Assemble a large file from ordered chunks, then verify and publish it once
 	JobTypeFileEdit             = "FILE_EDIT"               // Edit (string replace) a file in the workspace
 	JobTypeFileList             = "FILE_LIST"               // List directory contents in the workspace
 	JobTypeFileSearch           = "FILE_SEARCH"             // Search for text across files in the workspace
@@ -308,6 +309,11 @@ const (
 	// dispatch to a compiled-in handler. See internal/worker/run_job_template.go.
 	JobTypeRunJobTemplate = "RUN_JOB_TEMPLATE" // Run one approved, content-hash-pinned platform job template
 
+	// Return a declared bridge's pending reauth artifact (the pairing QR image)
+	// from memory. Per-node stream only, fail closed. See
+	// internal/worker/integration_reauth.go.
+	JobTypeIntegrationReauthArtifact = "INTEGRATION_REAUTH_ARTIFACT"
+
 	// Fabric instance provisioning on a local hypervisor (aceteam#5963). These
 	// act on hypervisor VMs; JobTypeInstanceMessage above predates this family
 	// and addresses hosted agent instances, not VMs.
@@ -349,6 +355,7 @@ var allKnownJobTypes = []string{
 	JobTypeFileWriteBytes,
 	JobTypeFileFetch,
 	JobTypeObjectPull,
+	JobTypeFileWriteChunk,
 	JobTypeFileEdit,
 	JobTypeFileList,
 	JobTypeFileSearch,
@@ -390,6 +397,7 @@ var allKnownJobTypes = []string{
 	JobTypeAgentUpdate,
 	JobTypeWorkerControl,
 	JobTypeWhatsAppProvision,
+	JobTypeIntegrationReauthArtifact,
 	JobTypeResourceSnapshot,
 	JobTypeInstanceMessage,
 	JobTypeModuleSet,
@@ -474,6 +482,7 @@ var gatedJobTypeReasons = map[string]string{
 	JobTypeFileWriteIfUnchanged: "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileWriteBytes:       "this node has no workspace directory configured",
 	JobTypeFileFetch:            "FILE_FETCH requires supported Linux anonymous staging, a workspace, Files permission and a trusted HTTPS coordinator origin",
+	JobTypeFileWriteChunk:       "FILE_WRITE_CHUNK requires supported Linux create-only staging, a workspace and Files permission",
 	JobTypeObjectPull:           "OBJECT_PULL requires supported Linux anonymous staging, a workspace and Files permission",
 	JobTypeFileEdit:             "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileList:             "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",

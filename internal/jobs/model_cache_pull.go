@@ -170,9 +170,9 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 
 	// HuggingFace-backed pulls use model_name as a repo id and derive cache
 	// paths from it, so it must be a plain "org/name" (or "name").
-	if engine == "vllm" || engine == "llamacpp" || engine == "granite-docling" {
+	if engine == "vllm" || isLlamaCppPullEngine(engine) || engine == "granite-docling" {
 		repoID := modelName
-		if engine == "llamacpp" && strings.Contains(modelName, ":") {
+		if isLlamaCppPullEngine(engine) && strings.Contains(modelName, ":") {
 			// A llamacpp model may name one quantization of the repo
 			// (repo:QUANT). services owns the reference grammar so this pull and
 			// SERVICE_START accept exactly the same form.
@@ -199,6 +199,11 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 		return nil, ErrUnsafeModelArgument
 	}
 
+	ple, err := parsePLEFile(engine, job.Payload)
+	if err != nil {
+		return nil, err
+	}
+
 	switch engine {
 	case "ollama":
 		return h.pullOllama(ctx, job.ID, modelName)
@@ -211,16 +216,30 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 		// compose mounts a raw-GGUF directory, not the HuggingFace hub-cache
 		// layout pullHuggingFace writes -- see services/caches.go and
 		// pullLlamaCppGGUF's doc comment.
-		return h.pullLlamaCppGGUF(ctx, job.ID, modelName, job.Payload)
+		return h.pullLlamaCppGGUF(ctx, job.ID, modelName, engine, job.Payload)
+	case "llamampere":
+		// The same raw GGUF files in the same store as llamacpp, plus an
+		// optional side file (citadel-cli#2612).
+		out, err := h.pullLlamaCppGGUF(ctx, job.ID, modelName, engine, job.Payload)
+		if err != nil || ple == nil {
+			return out, err
+		}
+		return h.pullPLEFile(ctx, job.ID, engine, ple, job.Payload, out)
 	case "bonsai":
 		return h.pullBonsai(ctx, job.ID, job.Payload)
 	default:
 		if _, selfProvisioned := selfProvisioningEngines[engine]; selfProvisioned {
 			return skipSelfProvisioned(ctx, job.ID, engine, modelName)
 		}
-		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, granite-docling, llamacpp and bonsai; "+
+		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, granite-docling, llamacpp, llamampere and bonsai; "+
 			"engines whose compose owns its weights (%s) are a no-op", engine, strings.Join(sortedSelfProvisioningEngines(), ", "))
 	}
+}
+
+// isLlamaCppPullEngine reports whether engine pulls raw GGUF repos through
+// pullLlamaCppGGUF.
+func isLlamaCppPullEngine(engine string) bool {
+	return engine == "llamacpp" || engine == "llamampere"
 }
 
 // normalizeEngineToken canonicalizes engine spellings that the backend's
@@ -288,6 +307,9 @@ func (h *ModelCachePullHandler) pullBonsai(ctx JobContext, jobID string, payload
 		// payload revision or sha256 pin would be silently ignored, so refuse:
 		// the pins name content the default download cannot verify or honor.
 		if err := refusePinnedPayloadWithoutStore(payload, "bonsai"); err != nil {
+			return nil, err
+		}
+		if err := checkDefaultCacheDirWritable(ctx, jobID, store.Root); err != nil {
 			return nil, err
 		}
 	}
@@ -588,7 +610,10 @@ func runGGUFDiskPreflightIn(ctx JobContext, dir, modelName string, allowPatterns
 // repo:QUANT can resolve the file this pull recorded. A payload that also
 // carries allow_patterns has it replaced by those exact files and says so in
 // the log; ignore_patterns still apply and can drop a selected file.
-func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelName string, payload map[string]string) ([]byte, error) {
+//
+// engine is "llamacpp" or "llamampere": it selects the model store and labels
+// the result; the default store is one shared directory.
+func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelName, engine string, payload map[string]string) ([]byte, error) {
 	repo, quant := modelName, ""
 	if strings.Contains(modelName, ":") {
 		var parseErr error
@@ -602,7 +627,7 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 	// anything else, so a refused store fails the pull and a satisfied one is a
 	// no-op that needs no downloader. store.Root below is the only directory this
 	// pull writes; only a store Citadel owns is ever written.
-	store, storeErr := modelStoreFor("llamacpp")
+	store, storeErr := modelStoreFor(engine)
 	if storeErr != nil {
 		ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL refused for '%s': %v", jobID, modelName, storeErr)
 		return nil, storeErr
@@ -611,7 +636,10 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 	if !store.Custom {
 		// aceteam-ai/citadel-cli#2238: see pullBonsai -- a payload pin against the
 		// default store is refused, never silently ignored.
-		if err := refusePinnedPayloadWithoutStore(payload, "llamacpp"); err != nil {
+		if err := refusePinnedPayloadWithoutStore(payload, engine); err != nil {
+			return nil, err
+		}
+		if err := checkDefaultCacheDirWritable(ctx, jobID, store.Root); err != nil {
 			return nil, err
 		}
 	}
@@ -702,7 +730,7 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 		return nil, blockErr
 	}
 
-	ctx.Log("info", "     - [Job %s] Pulling llamacpp GGUF repo '%s' into %s via %s", jobID, modelName, localDir, bin)
+	ctx.Log("info", "     - [Job %s] Pulling %s GGUF repo '%s' into %s via %s", jobID, engine, modelName, localDir, bin)
 
 	// No-op detection (citadel #566, generalized) -- see llamaCppPullSucceeded's
 	// doc comment for why this gates on the directory's AFTER-pull total, not
@@ -725,14 +753,14 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 	// The cache index and GC resolve CacheDir against the default cache root, so
 	// a configured (operator-managed) store is never recorded in them.
 	if !store.Custom {
-		recordLlamaCppCacheIndexEntry(ctx, jobID, repo, finalAllow, finalIgnore, localDir, beforeFiles, sizeBytes)
+		recordLlamaCppCacheIndexEntry(ctx, jobID, engine, repo, finalAllow, finalIgnore, localDir, beforeFiles, sizeBytes)
 	}
 
 	result := modelCachePullResult{
 		Status:    "cached",
 		ModelName: modelName,
 		SizeBytes: sizeBytes,
-		Engine:    "llamacpp",
+		Engine:    engine,
 	}
 	return json.Marshal(result)
 }
@@ -783,6 +811,7 @@ func selectGGUFQuantPaths(ctx JobContext, jobID, repo, quant string, entries []h
 		return nil, fmt.Errorf("%w: quantization %q of %q matches no GGUF file; available .gguf files: %s%s; send <repo>:<QUANT> or an allow_patterns filter",
 			services.ErrGGUFNotFound, quant, repo, list, more)
 	}
+	selected = services.PreferMainGGUF(selected, func(p string) string { return p })
 	units := make(map[string]bool)
 	for _, p := range selected {
 		units[services.GGUFScopeKey(p)] = true
@@ -864,7 +893,7 @@ func listFilesRelative(dir string) map[string]bool {
 // specific repo's own files not something that happens in practice; this is
 // an honest degrade for a rare network hiccup, not a correctness gap this
 // handler can close for free.
-func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allowPatterns, ignorePatterns []string, dir string, beforeFiles map[string]bool, sizeBytes int64) {
+func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, engine, modelName string, allowPatterns, ignorePatterns []string, dir string, beforeFiles map[string]bool, sizeBytes int64) {
 	if cacheIndexFn() == nil {
 		return
 	}
@@ -948,11 +977,11 @@ func recordLlamaCppCacheIndexEntry(ctx JobContext, jobID, modelName string, allo
 		CacheDir:  services.LlamaCppCacheDirName,
 		Family:    services.CacheFamilyGGUFDir,
 		Model:     modelName,
-		Engine:    "llamacpp",
+		Engine:    engine,
 		Files:     files,
 		SizeBytes: sizeBytes,
 	}); err != nil {
-		ctx.Log("warn", "     - [Job %s] cache index update failed for llamacpp %q (pull still succeeded): %v", jobID, modelName, err)
+		ctx.Log("warn", "     - [Job %s] cache index update failed for %s %q (pull still succeeded): %v", jobID, engine, modelName, err)
 	}
 }
 
