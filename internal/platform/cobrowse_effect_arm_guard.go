@@ -44,8 +44,11 @@ func (m *CobrowseSessionManager) ArmEffectGuard(id, approvalID string, grantedSi
 	s.effectSites = sites
 	s.mu.Unlock()
 
-	proxy.HoldTraffic()
-	w, err := startEffectWatcher(s, proc, proxy, func() { _ = m.Stop(id) })
+	var w *effectWatcher
+	err := proxy.HoldTraffic()
+	if err == nil {
+		w, err = startEffectWatcher(s, proc, proxy, func() { _ = m.Stop(id) })
+	}
 	if err != nil {
 		proxy.Close()
 		go m.Stop(id)
