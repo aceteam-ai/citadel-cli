@@ -17,6 +17,7 @@ const snapshotPage = `<!doctype html><title>Fixture</title>
 <style>.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
 .grad{background:linear-gradient(white,white)}</style>
 <main><h1>Account settings</h1>
+<div><span>Left part</span> <span>Right part</span></div>
 <p>Update your <b>profile</b> details.</p>
 <nav aria-label="Sections"><a href="/a">Billing</a> <a>not a link</a></nav>
 <form id="f"><input name="parentNode" type="hidden" value="SECRET-hidden">
@@ -174,6 +175,8 @@ func runSnapshotRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 		t.Errorf("selector %q reads %+v, %v", link.Selector, res, err)
 	}
 
+	assertFindText(t, m, id)
+
 	if _, err := m.Navigate(id, srv.URL+"/long"); err != nil {
 		t.Fatal(err)
 	}
@@ -184,10 +187,51 @@ func runSnapshotRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	if len(got.Nodes) != MaxSnapshotNodes {
 		t.Errorf("long page: %d nodes", len(got.Nodes))
 	}
+	if found, err := m.FindText(id, "Row", false); err != nil || len(found.Matches) != MaxFindTextMatches || !found.Truncated {
+		t.Errorf("long page: %d matches, truncated=%v, %v", len(found.Matches), found.Truncated, err)
+	}
 	if _, err := m.Handoff(id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.Snapshot(id); !errors.Is(err, ErrHandedOff) {
 		t.Errorf("read during handoff: %v", err)
+	}
+}
+
+func assertFindText(t *testing.T, m *CobrowseSessionManager, id string) {
+	t.Helper()
+	find := func(text string, exact bool) []PageNode {
+		t.Helper()
+		got, err := m.FindText(id, text, exact)
+		if err != nil {
+			t.Fatalf("FindText(%q): %v", text, err)
+		}
+		assertNothingHidden(t, got)
+		return got.Matches
+	}
+	// Case and spacing do not matter, and inline markup does not split text.
+	if got := find("  YOUR   profile ", false); len(got) != 1 || got[0].Name != "Update your profile details." || got[0].Selector == "" || got[0].X == nil {
+		t.Errorf("text match = %+v", got)
+	}
+	// A match points at the inline element holding it, not the shared block.
+	got := find("right part", false)
+	if len(got) != 1 {
+		t.Fatalf("inline match = %+v", got)
+	}
+	if res, err := m.Extract(id, got[0].Selector, nil); err != nil || res.Text != "Right part" {
+		t.Errorf("inline selector reads %+v, %v", res, err)
+	}
+	if got := find("save changes", true); len(got) != 1 || got[0].Role != "button" {
+		t.Errorf("exact match = %+v", got)
+	}
+	if got := find("save", true); len(got) != 0 {
+		t.Errorf("exact matched part of a name: %+v", got)
+	}
+	// Hidden text and field values are not searchable, so a find cannot be
+	// used to test for them either.
+	for _, text := range []string{"HIDDEN", "SECRET"} {
+		if got := find(text, false); len(got) != 0 {
+			t.Errorf("%q matched %+v", text, got)
+		}
 	}
 }

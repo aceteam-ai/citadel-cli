@@ -162,6 +162,9 @@ type CobrowseSessionStatus struct {
 	// Snapshot names the page snapshot contract (the snapshot action,
 	// SnapshotV1). Every session reports it, tracked or not.
 	Snapshot string `json:"snapshot,omitempty"`
+	// FindText names the find by text contract (the find_text action,
+	// FindTextV1). Every session reports it, tracked or not.
+	FindText string `json:"find_text,omitempty"`
 	// Egress is public_only for a filtered proxy, proxy_only for an effect
 	// guard's routing proxy, and absent when the session has no proxy.
 	Egress string `json:"egress,omitempty"`
@@ -1422,9 +1425,10 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	} else {
 		st.Features = []string{"tabs"}
 	}
-	// Batch fill and snapshot run on tracked and untracked sessions alike.
+	// Batch fill, snapshot and find run on tracked and untracked sessions alike.
 	st.BatchFill = BatchFillV1
 	st.Snapshot = SnapshotV1
+	st.FindText = FindTextV1
 	if s.chooser != nil {
 		c := *s.chooser
 		st.FileChooser = &c
