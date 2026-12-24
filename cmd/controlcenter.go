@@ -1763,6 +1763,9 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				// No -p: the default compose project (dir basename, "services") is the
 				// standardized convention shared with the boot/run/stop/job paths and
 				// the no-`-p` status reads (#528).
+				if err := rt.PreflightNetworkNone(fullComposePath); err != nil {
+					return fmt.Errorf("cannot start %s: %w", name, err)
+				}
 				composeArgs := composeFileArgs(fullComposePath, fullComposePath)
 				composeArgs = append(composeArgs, "up", "-d")
 				// Warn (never refuse) when an embedded engine will be published on
@@ -1902,6 +1905,9 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 				// clear above already happened (it must run even when the compose
 				// call fails transiently).
 				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot restart %s: %w", name, err)
+				}
+				if err := rt.PreflightNetworkNone(fullComposePath); err != nil {
 					return fmt.Errorf("cannot restart %s: %w", name, err)
 				}
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")

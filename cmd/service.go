@@ -425,6 +425,9 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 	if limitsErr := rt.PreflightLimitControllers(requiredControllers...); limitsErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, limitsErr)
 	}
+	if err := rt.PreflightNetworkNone(composeFilePath); err != nil {
+		return fmt.Errorf("cannot start %s: %w", serviceName, err)
+	}
 
 	// A public workspace needs a live node guard and its helper around the
 	// compose up. begin rewrites the installed file, so it runs before any copy.

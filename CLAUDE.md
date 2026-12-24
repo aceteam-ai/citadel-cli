@@ -903,7 +903,8 @@ once by `runWork` under the single-instance lock and any other process is refuse
 `begin` (a raw compose up) leaves the workspace without a network. `close` runs on Stop, Uninstall, a failed start
 and worker exit; `watch` closes a guard whose server died. `listCatalogInstalled` reports a running workspace with
 no live guard or helper as `HealthError`, which makes the reconcile engine start it again and still lets a desired
-stop through (`transitionStep`). Tests: `cmd/workspace_egress_test.go` (real guard, fake engine) and
+stop through (`transitionStep`). `ContainerRuntime.PreflightNetworkNone` refuses any `network_mode: none` compose file on
+podman-compose, which can drop the setting silently; a new compose up site must call it. Tests: `cmd/workspace_egress_test.go` (real guard, fake engine) and
 `TestWorkspaceEgressRuntime`, which only `.github/workflows/workspace-egress.yml` runs, on real engines.
 
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.

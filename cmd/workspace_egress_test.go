@@ -43,6 +43,7 @@ func newWorkspaceEgressFixture(t *testing.T) *workspaceEgressFixture {
 	if runtime.GOOS != "linux" {
 		t.Skip("public workspace egress is Linux only")
 	}
+	t.Setenv(catalog.RuntimeOverrideEnv, "docker")
 	writeManifestWithServices(t, nil)
 	fakeBin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(fakeBin, "nvidia-smi"), []byte("#!/bin/sh\nprintf '24576\\n'\n"), 0700); err != nil {

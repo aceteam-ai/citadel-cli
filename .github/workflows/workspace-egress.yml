@@ -11,6 +11,7 @@ on:
       - 'cmd/module_ops.go'
       - 'cmd/service.go'
       - 'cmd/stop.go'
+      - 'internal/catalog/runtime*'
       - 'internal/workspaceproxy/**'
       - 'internal/browserurl/**'
   push:
@@ -21,6 +22,7 @@ on:
       - 'cmd/module_ops.go'
       - 'cmd/service.go'
       - 'cmd/stop.go'
+      - 'internal/catalog/runtime*'
       - 'internal/workspaceproxy/**'
       - 'internal/browserurl/**'
   workflow_dispatch:
@@ -43,6 +45,7 @@ jobs:
         include:
           - {name: docker, engine: docker}
           - {name: rootless podman, engine: podman}
+          # Expects a refusal: podman-compose can drop network_mode none.
           - {name: rootless podman-compose, engine: podman, provider: podman-compose}
     env:
       WORKSPACE_EGRESS_RUNTIME_ENGINE: ${{ matrix.engine }}

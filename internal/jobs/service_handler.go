@@ -699,6 +699,9 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if limitsErr := rt.PreflightLimitControllers(requiredControllers...); limitsErr != nil {
 			return nil, fmt.Errorf("cannot start %s: %w", svc.Name, limitsErr)
 		}
+		if netErr := rt.PreflightNetworkNone(composePath); netErr != nil {
+			return nil, fmt.Errorf("cannot start %s: %w", svc.Name, netErr)
+		}
 		actualComposePath := composePath
 		cleanupPodmanCompose := func() {}
 		if rt.EngineBin == "podman" {

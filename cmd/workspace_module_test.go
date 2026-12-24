@@ -255,6 +255,7 @@ func TestWorkspaceInstallRejectsSharedTempOverrideAndReusesComposeOnStart(t *tes
 	if runtime.GOOS != "linux" {
 		t.Skip("fake GPU executable fixture uses a Linux shell")
 	}
+	t.Setenv(catalog.RuntimeOverrideEnv, "docker")
 	configDir := writeManifestWithServices(t, nil)
 	sharedTemp := t.TempDir()
 	t.Setenv("TMPDIR", sharedTemp)

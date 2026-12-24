@@ -142,6 +142,19 @@ func TestWorkspaceEgressRuntime(t *testing.T) {
 			"WORKSPACE_EGRESS": egress, "WORKSPACE_CPUS": "2", "WORKSPACE_MEMORY": "1g",
 		}}
 	}
+	// podman-compose can drop `network_mode: none`, so nothing may be installed.
+	if os.Getenv("PODMAN_COMPOSE_PROVIDER") == "podman-compose" {
+		for _, egress := range []string{"public", "none"} {
+			err := ops.Install(worker, assignment(egress))
+			if err == nil || !strings.Contains(err.Error(), "podman-compose") {
+				t.Errorf("%s workspace on podman-compose: %v", egress, err)
+			}
+		}
+		if composePath != "" {
+			t.Error("a refused workspace reached its start")
+		}
+		return
+	}
 	if err := ops.Install(worker, assignment("public")); err != nil {
 		t.Fatal(err)
 	}

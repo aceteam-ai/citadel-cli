@@ -202,11 +202,17 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 		}
 	}
 	if workspace {
-		generated, err := workspaceComposeFile(composeSrc, m.Config, catalog.SelectContainerRuntime())
+		rt := catalog.SelectContainerRuntime()
+		generated, err := workspaceComposeFile(composeSrc, m.Config, rt)
 		if err != nil {
 			return err
 		}
 		defer os.RemoveAll(filepath.Dir(generated))
+		// Before any teardown, and so that no start path finds a workspace
+		// whose isolation this host would drop.
+		if err := rt.PreflightNetworkNone(generated); err != nil {
+			return fmt.Errorf("cannot install workspace: %w", err)
+		}
 		composeSrc = generated
 		copy := *manifest
 		copy.Requires.GPU = true
