@@ -788,6 +788,10 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// gets published (the container comes up with NetworkSettings.Ports == {}).
 		// Same treatment as llamacpp_inference.go's restart path. See citadel-cli#415.
 		composeArgs = append(composeArgs, "up", "-d", "--force-recreate")
+		// citadel-cli#682: create the engine's default cache directory as this
+		// user before compose up, or the runtime creates the bind source as root
+		// and a later MODEL_CACHE_PULL cannot stage weights into it.
+		ensureDefaultEngineCacheDir(ctx, filepath.Join(h.ConfigDir, "citadel.yaml"), svc.Name)
 		// Preflight (citadel #767): skip the exec ONLY when the engine CLI is
 		// missing (that exec would fail immediately anyway) and report a
 		// friendly diagnosis instead of the raw

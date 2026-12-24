@@ -180,6 +180,21 @@ func prepareCacheDirectories() error {
 	return nil
 }
 
+// ensureDefaultEngineCacheDir creates an embedded engine's default cache
+// directory as the invoking user before compose up (citadel-cli#682). Docker
+// creates a missing bind source as root, after which this user can never stage
+// a model into it. Best effort: a failure is a warning and the start proceeds
+// as before. Engines without an EngineCacheDirs entry are untouched.
+func ensureDefaultEngineCacheDir(serviceName string) {
+	base, err := cacheBaseDirectory()
+	if err != nil {
+		return
+	}
+	if _, err := svcports.EnsureEngineCacheDir(base, serviceName); err != nil {
+		fmt.Printf("   ⚠️  %v\n", err)
+	}
+}
+
 // Resolve without creating anything so fixtures can assert custody before I/O.
 func cacheBaseDirectory() (string, error) {
 	home, err := platform.HomeDir("")
@@ -261,6 +276,8 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 		if err := requireComposeConsumesModelStore(serviceName, composeFilePath); err != nil {
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
 		}
+	} else {
+		ensureDefaultEngineCacheDir(serviceName)
 	}
 	if composeContent, readErr := os.ReadFile(composeFilePath); readErr == nil {
 		if warning := engineBindExposureWarning(serviceName, string(composeContent), bindEnv); warning != "" {
