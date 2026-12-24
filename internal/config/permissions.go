@@ -61,6 +61,12 @@ type Permissions struct {
 	// path sets it, and `citadel permission computer-use` is its only writer.
 	ComputerUse bool `yaml:"computer_use,omitempty" json:"computer_use,omitempty"`
 
+	// WorkspaceUncappedDisk is the owner's opt-in to run a GPU workspace with
+	// no disk limit when the container storage cannot enforce one
+	// (citadel-cli#2505). Default off and local only: no remote config path
+	// sets it, since a workspace tenant must not lift their own limit.
+	WorkspaceUncappedDisk bool `yaml:"workspace_uncapped_disk,omitempty" json:"workspace_uncapped_disk,omitempty"`
+
 	// CobrowsePublicOnly runs every remote (node-wide) co-browse session behind
 	// an egress guard that refuses loopback, private, link-local and mesh
 	// addresses, so a remote agent cannot reach this machine's home network

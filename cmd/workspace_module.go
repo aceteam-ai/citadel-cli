@@ -36,8 +36,8 @@ func refuseDirectWorkspaceInstall(source string, manifest *catalog.ServiceManife
 // workspaceCompose constructs the complete workspace service rather than
 // layering restrictions onto catalog compose. A compose merge could retain a
 // catalog host mount, capability, or network declaration.
-func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalog.ContainerRuntime, volume string) ([]byte, error) {
-	return workspaceComposeWithProxy(catalogCompose, config, rt, volume, nil)
+func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalog.ContainerRuntime, volume string, disk workspaceDisk) ([]byte, error) {
+	return workspaceComposeWithProxy(catalogCompose, config, rt, volume, disk, nil)
 }
 
 // workspaceProxyMount is supplied only by the node-owned guard lifecycle.
@@ -48,27 +48,16 @@ type workspaceProxyMount struct {
 	canaryURL string
 }
 
-func workspaceComposeWithProxy(catalogCompose []byte, config map[string]string, rt catalog.ContainerRuntime, volume string, proxy *workspaceProxyMount) ([]byte, error) {
+func workspaceComposeWithProxy(catalogCompose []byte, config map[string]string, rt catalog.ContainerRuntime, volume string, disk workspaceDisk, proxy *workspaceProxyMount) ([]byte, error) {
 	if !workspaceVolumePattern.MatchString(volume) {
 		return nil, fmt.Errorf("invalid workspace volume name")
 	}
-	var source struct {
-		Services map[string]struct {
-			Image string `yaml:"image"`
-		} `yaml:"services"`
+	if err := disk.validate(); err != nil {
+		return nil, err
 	}
-	if err := yaml.Unmarshal(catalogCompose, &source); err != nil {
-		return nil, fmt.Errorf("parse workspace catalog compose: %w", err)
-	}
-	if len(source.Services) != 1 {
-		return nil, fmt.Errorf("workspace catalog compose must contain exactly one service")
-	}
-	var image string
-	for _, service := range source.Services {
-		image = service.Image
-	}
-	if !workspaceImagePattern.MatchString(image) {
-		return nil, fmt.Errorf("workspace image must be a digest-pinned allowlisted image")
+	image, err := workspaceCatalogImage(catalogCompose)
+	if err != nil {
+		return nil, err
 	}
 
 	cpus := "8"
@@ -110,10 +99,16 @@ func workspaceComposeWithProxy(catalogCompose []byte, config map[string]string, 
 		return nil, fmt.Errorf("workspace proxy is unavailable with no network")
 	}
 
+	securityOpt := []string{"no-new-privileges:true"}
+	volumeSpec := map[string]any{}
+	if !disk.uncapped {
+		securityOpt = append(securityOpt, "seccomp="+disk.seccompProfile)
+		volumeSpec = map[string]any{"driver": "local", "driver_opts": workspaceVolumeOptions(rt, disk.limitBytes)}
+	}
 	service := map[string]any{
 		"image":        image,
 		"cap_drop":     []string{"ALL"},
-		"security_opt": []string{"no-new-privileges:true"},
+		"security_opt": securityOpt,
 		"read_only":    true,
 		"tmpfs":        []string{"/tmp:rw,nosuid,nodev"},
 		"pids_limit":   pids,
@@ -151,8 +146,30 @@ func workspaceComposeWithProxy(catalogCompose []byte, config map[string]string, 
 	}
 	return yaml.Marshal(map[string]any{
 		"services": services,
-		"volumes":  map[string]any{volume: map[string]any{}},
+		"volumes":  map[string]any{volume: volumeSpec},
 	})
+}
+
+func workspaceCatalogImage(catalogCompose []byte) (string, error) {
+	var source struct {
+		Services map[string]struct {
+			Image string `yaml:"image"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(catalogCompose, &source); err != nil {
+		return "", fmt.Errorf("parse workspace catalog compose: %w", err)
+	}
+	if len(source.Services) != 1 {
+		return "", fmt.Errorf("workspace catalog compose must contain exactly one service")
+	}
+	var image string
+	for _, service := range source.Services {
+		image = service.Image
+	}
+	if !workspaceImagePattern.MatchString(image) {
+		return "", fmt.Errorf("workspace image must be a digest-pinned allowlisted image")
+	}
+	return image, nil
 }
 
 func newWorkspaceVolumeName() (string, error) {
@@ -166,16 +183,28 @@ func newWorkspaceVolumeName() (string, error) {
 // workspaceComposeFile materializes a short-lived source for the normal module
 // installer, which copies it into the durable services directory. The caller
 // removes the source after InstallFromManifest returns.
-func workspaceComposeFile(sourcePath string, config map[string]string, rt catalog.ContainerRuntime) (string, error) {
+func workspaceComposeFile(sourcePath string, config map[string]string, rt catalog.ContainerRuntime, decide func(limitBytes uint64) (workspaceDisk, error)) (string, error) {
 	source, err := os.ReadFile(sourcePath)
 	if err != nil {
 		return "", fmt.Errorf("read workspace catalog compose: %w", err)
+	}
+	// Check the image before decide, which asks the engine about its storage.
+	if _, err := workspaceCatalogImage(source); err != nil {
+		return "", err
+	}
+	limit, err := workspaceDiskLimit(config)
+	if err != nil {
+		return "", err
+	}
+	disk, err := decide(limit)
+	if err != nil {
+		return "", err
 	}
 	volume, err := newWorkspaceVolumeName()
 	if err != nil {
 		return "", err
 	}
-	data, err := workspaceCompose(source, config, rt, volume)
+	data, err := workspaceCompose(source, config, rt, volume, disk)
 	if err != nil {
 		return "", err
 	}
