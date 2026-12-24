@@ -29,6 +29,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 	"net/http"
 	"os"
@@ -41,7 +42,6 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cdpdiscovery"
-	"github.com/gorilla/websocket"
 )
 
 // DefaultCobrowseDebugPort is the CDP remote-debugging port the managed
@@ -90,7 +90,9 @@ const defaultXvfbResolution = "1440x900x24"
 // CloakBrowser launcher swaps in by constructing different options or by calling
 // a different builder, without any plugin abstraction to maintain here.
 type cobrowseLaunchOptions struct {
-	debugPort  int
+	debugPort int
+	// pipe drives the browser over descriptors 3 and 4 instead of debugPort.
+	pipe       bool
 	profileDir string
 	startURL   string
 	// stealth enables the anti-bot-detection launch flags (see buildChromeArgs).
@@ -205,14 +207,20 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 	args := []string{
 		fmt.Sprintf("--remote-debugging-port=%d", opts.debugPort),
 		"--remote-debugging-address=127.0.0.1",
-		"--user-data-dir=" + opts.profileDir,
+	}
+	if opts.pipe {
+		// Never both: with a port flag as well, the browser would listen too.
+		args = []string{"--remote-debugging-pipe"}
+	}
+	args = append(args,
+		"--user-data-dir="+opts.profileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
 		// Session-local: browser identity is never the site's SSO identity.
 		// Chromium's command-line refusal overrides restored sign-in prefs.
 		"--allow-browser-signin=false",
 		"--disable-sync",
-	}
+	)
 	if opts.headless {
 		args = append(args, "--headless=new")
 	} else {
@@ -880,7 +888,7 @@ type cdpTarget = cdpdiscovery.Target
 
 // cdpHTTPClient bounds the CDP HTTP probe so a hung DevTools endpoint cannot
 // block the manager mutex (and thus every subsequent co-browse job) forever.
-var cdpHTTPClient = &http.Client{Timeout: 5 * time.Second}
+var cdpHTTPClient = &http.Client{Timeout: 5 * time.Second, Transport: cdppipe.Transport()}
 
 // pickTarget returns the first "page" target's WebSocket URL from /json.
 func pickTarget(debugPort int) (cdpTarget, error) {
@@ -918,7 +926,7 @@ func cdpDialAndSend(wsURL, method string, params map[string]any) (map[string]any
 func cdpDialAndSendContext(parent context.Context, wsURL, method string, params map[string]any) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	conn, _, err := cdppipe.Dialer().DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("CDP dial: %w", err)
 	}

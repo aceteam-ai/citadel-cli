@@ -65,16 +65,16 @@ func (h *ModelCacheEvictHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 			return nil, ErrUnsafeModelPath
 		}
 		return h.evictHuggingFace(ctx, job.ID, modelName, engine)
-	case "llamacpp":
+	case "llamacpp", "llamampere":
 		// Routed separately from vllm (citadel #906 / #682 P1): llamacpp's
 		// cache is a flat directory of raw GGUF files, not the HF hub-cache
 		// blob layout evictHuggingFace resolves via hfCacheDir -- routing
 		// llamacpp through evictHuggingFace always failed with "not found in
 		// HuggingFace cache" (safe, but confusing, and doesn't actually free
 		// any space).
-		return h.evictLlamaCppGGUF(ctx, job.ID, modelName)
+		return h.evictLlamaCppGGUF(ctx, job.ID, modelName, engine)
 	default:
-		return nil, fmt.Errorf("unsupported engine %q: must be ollama, vllm, or llamacpp", engine)
+		return nil, fmt.Errorf("unsupported engine %q: must be ollama, vllm, llamacpp, or llamampere", engine)
 	}
 }
 
@@ -137,16 +137,16 @@ func (h *ModelCacheEvictHandler) evictHuggingFace(ctx JobContext, jobID, modelNa
 // compose mount expect. Anything else (an HF repo id with no matching bare
 // filename present) is a clear, honest error rather than a guess at which
 // file(s) to remove.
-func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelName string) ([]byte, error) {
+func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelName, engine string) ([]byte, error) {
 	// aceteam-ai/citadel-cli#2203: a configured model store is operator-managed.
 	// llamaCppCacheDir() would now point into it, so refuse before anything can
 	// be removed from a directory Citadel did not create.
-	store, storeErr := modelStoreFor("llamacpp")
+	store, storeErr := modelStoreFor(engine)
 	if storeErr != nil {
 		return nil, storeErr
 	}
 	if store.Custom {
-		return nil, fmt.Errorf("llamacpp uses the configured model store %s, which is operator-managed; citadel does not evict from it", store.Root)
+		return nil, fmt.Errorf("%s uses the configured model store %s, which is operator-managed; citadel does not evict from it", engine, store.Root)
 	}
 	// aceteam-ai/citadel-cli#2238, the delete-path twin of the pull fix:
 	// delete from the root the gate above approved, never a directory
@@ -167,12 +167,12 @@ func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelN
 		return nil, ErrUnsafeModelPath
 	}
 
-	ctx.Log("info", "     - [Job %s] Evicting GGUF file '%s' from llamacpp cache", jobID, base)
+	ctx.Log("info", "     - [Job %s] Evicting GGUF file '%s' from %s cache", jobID, base, engine)
 
 	fi, err := os.Stat(candidate)
 	if err != nil || fi.IsDir() {
-		return nil, fmt.Errorf("model %q not found as a file in the llamacpp GGUF cache (%s); "+
-			"llamacpp eviction only supports removing an exact cached filename", modelName, dir)
+		return nil, fmt.Errorf("model %q not found as a file in the %s GGUF cache (%s); "+
+			"eviction only supports removing an exact cached filename", modelName, engine, dir)
 	}
 
 	if err := os.Remove(candidate); err != nil {
@@ -201,7 +201,7 @@ func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelN
 	result := modelCacheEvictResult{
 		Status:    "evicted",
 		ModelName: modelName,
-		Engine:    "llamacpp",
+		Engine:    engine,
 	}
 	return json.Marshal(result)
 }

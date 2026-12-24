@@ -136,10 +136,11 @@ func (a *LaunchAgent) plistPath() string {
 	return filepath.Join(a.Home, "Library", "LaunchAgents", launchdLabel+".plist")
 }
 
-func (a *LaunchAgent) logDir() string { return filepath.Join(a.Home, "Library", "Logs", "citadel") }
+// LogDir is the folder launchd writes the worker's output to.
+func (a *LaunchAgent) LogDir() string { return filepath.Join(a.Home, "Library", "Logs", "citadel") }
 
 func (a *LaunchAgent) logFiles() []string {
-	return []string{filepath.Join(a.logDir(), "citadel.log"), filepath.Join(a.logDir(), "citadel-error.log")}
+	return []string{filepath.Join(a.LogDir(), "citadel.log"), filepath.Join(a.LogDir(), "citadel-error.log")}
 }
 
 func (a *LaunchAgent) domain() string { return launchdDomainTarget(true, a.UID) }
@@ -244,7 +245,7 @@ func (a *LaunchAgent) render(exe string) string {
 		ExecPath:  exe,
 		Args:      agentArgs,
 		HomeDir:   a.Home,
-		LogDir:    a.logDir(),
+		LogDir:    a.LogDir(),
 		RunAtLoad: true,
 		KeepAlive: true,
 		PathEnv:   launchdServicePATH,
@@ -283,8 +284,8 @@ func (a *LaunchAgent) Enable(exe string) error {
 	if err := os.MkdirAll(filepath.Dir(pp), 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", filepath.Dir(pp), err)
 	}
-	if err := os.MkdirAll(a.logDir(), 0o700); err != nil {
-		return fmt.Errorf("create %s: %w", a.logDir(), err)
+	if err := os.MkdirAll(a.LogDir(), 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", a.LogDir(), err)
 	}
 	if err := a.writePlist(pp, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", pp, err)
@@ -444,7 +445,7 @@ func (a *LaunchAgent) Start(ctx context.Context) error {
 }
 
 func (a *LaunchAgent) notRunning(cause error) error {
-	msg := fmt.Sprintf("launchd loaded the Citadel worker but it is not running; see %s", filepath.Join(a.logDir(), "citadel-error.log"))
+	msg := fmt.Sprintf("launchd loaded the Citadel worker but it is not running; see %s", filepath.Join(a.LogDir(), "citadel-error.log"))
 	if cause != nil {
 		return fmt.Errorf("%s (%w)", msg, cause)
 	}

@@ -192,9 +192,18 @@ func TestProvisionDoesNotGrantWorkerSudoOrUseInvokingOwner(t *testing.T) {
 	}
 	guard := strings.Index(code, "prepareLinuxPodmanProvision()")
 	identity := strings.Index(code, "ensureNodeIdentity(authServiceURL)")
-	auth := strings.Index(code, "nexus.GetNetworkChoice(authkey)")
-	if guard < 0 || identity < 0 || auth < 0 || guard > identity || guard > auth {
+	if guard < 0 || identity < 0 || guard > identity {
 		t.Fatal("legacy worker gate must precede identity and auth mutations")
+	}
+	for _, step := range []string{
+		"clearSavedConfig()",
+		"checkSavedDeviceCredential(",
+		"nexus.GetNetworkChoiceOpts(authkey, forceSignIn)",
+	} {
+		// The first occurrence is the earliest one, so it covers every call.
+		if at := strings.Index(code, step); at < 0 || guard > at {
+			t.Fatalf("legacy worker gate must precede %s", step)
+		}
 	}
 	worker, err := os.ReadFile("init_podman_linux.go")
 	if err != nil {
