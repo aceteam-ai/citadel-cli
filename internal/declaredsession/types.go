@@ -152,6 +152,10 @@ type State struct {
 	Guarantee           string          `json:"guarantee"`
 	ResolvedExecutable  string          `json:"resolved_executable,omitempty"`
 	EnvironmentHash     string          `json:"environment_hash,omitempty"`
+	// ResumeID is the harness conversation id the current child runs under
+	// (#1715); ResumeStatus says whether this spawn resumed it or could not.
+	ResumeID     string `json:"resume_id,omitempty"`
+	ResumeStatus string `json:"resume_status,omitempty"`
 }
 
 type StopMarker struct {

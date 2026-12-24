@@ -83,6 +83,9 @@ const (
 	// CobrowseSessionActionFill fills up to 50 fields in one job
 	// (platform.BatchFillV1); see parseFillAction for the payload.
 	CobrowseSessionActionFill = "fill"
+	// CobrowseSessionActionNetworkRead pages the session's redacted request log
+	// (platform.NetworkCaptureV1).
+	CobrowseSessionActionNetworkRead = "network_read"
 	// Driver arbitration actions (issue #978): hand a session's scripting
 	// control to the human, or return it to the agent.
 	CobrowseSessionActionHandoff = "handoff"
@@ -360,6 +363,17 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		return json.Marshal(found)
+
+	case CobrowseSessionActionNetworkRead:
+		id, since, limit, err := parseNetworkRead(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		page, err := mgr.NetworkRead(id, since, limit)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(page)
 
 	case CobrowseSessionActionListDownloads:
 		id := job.Payload["session_id"]
@@ -808,6 +822,27 @@ func parseExtractMaxChars(payload map[string]string) (int, error) {
 		return 0, fmt.Errorf("extract 'max_chars' must be a non-negative integer")
 	}
 	return n, nil
+}
+
+// parseNetworkRead validates a network_read payload: session_id, and the
+// optional since_seq and limit.
+func parseNetworkRead(payload map[string]string) (string, uint64, int, error) {
+	id, since, limit := payload["session_id"], uint64(0), platform.DefaultNetworkReadLimit
+	if id == "" {
+		return "", 0, 0, fmt.Errorf("network_read requires a 'session_id' field")
+	}
+	var err error
+	if raw := payload["since_seq"]; raw != "" {
+		if since, err = strconv.ParseUint(raw, 10, 64); err != nil {
+			return "", 0, 0, fmt.Errorf("network_read 'since_seq' must be a non-negative integer")
+		}
+	}
+	if raw := payload["limit"]; raw != "" {
+		if limit, err = strconv.Atoi(raw); err != nil || limit < 1 {
+			return "", 0, 0, fmt.Errorf("network_read 'limit' must be a positive integer")
+		}
+	}
+	return id, since, limit, nil
 }
 
 // parseAttrNames splits the extract action's optional "attrs" field (a

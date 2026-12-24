@@ -358,7 +358,7 @@ func TestLaunchdUserAgentStart(t *testing.T) {
 	t.Run("an oversize log is emptied", func(t *testing.T) {
 		a, _ := newTestAgent(t)
 		_ = a.Enable(testExe)
-		big := filepath.Join(a.logDir(), "citadel.log")
+		big := filepath.Join(a.LogDir(), "citadel.log")
 		if err := os.WriteFile(big, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -562,7 +562,7 @@ func TestLaunchdUserAgentRemoveAndState(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.loaded, f.pid, f.disabled = true, 31, true
-	if err := os.WriteFile(filepath.Join(a.logDir(), "citadel.log"), []byte("12345"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(a.LogDir(), "citadel.log"), []byte("12345"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	st = a.State(testExe)
