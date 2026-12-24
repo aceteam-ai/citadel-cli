@@ -130,6 +130,73 @@ func (l *Lockout) Attempt(check func() bool) error {
 	return recordSuccessAt(l.path)
 }
 
+// OpenLockoutAt returns a limiter with its own state file at path (a sibling
+// "<path>.lock" sidecar holds the cross-process lock). It applies the same
+// thresholds, backoff and rolling window as the vault's limiter but shares no
+// state with it, so a second secret (the per-person browser PIN,
+// citadel-cli#2594) never moves the master vault's counter. It does not touch
+// disk.
+func OpenLockoutAt(path string) *Lockout { return &Lockout{path: path} }
+
+// AttemptPrecounted is Attempt for a check that runs an expensive KDF: the
+// attempt is written to the state file as a failure BEFORE check runs, so a
+// crash or kill during the KDF still counts it. A true check then removes that
+// one pending failure (and any lockout window it alone started) and refreshes
+// the verification anchor; a false check leaves it recorded and returns
+// ErrWrongPIN. An active lockout refuses with *ErrLockedOut without running
+// check. The per-path mutex is held across check, as in Attempt; the OS lock
+// is held only for the two state writes, never during check.
+func (l *Lockout) AttemptPrecounted(check func() bool) error {
+	mu := lockoutMutex(l.path)
+	mu.Lock()
+	defer mu.Unlock()
+	if err := checkLockedAt(l.path); err != nil {
+		return err
+	}
+	pending := time.Now().Round(0)
+	var prevUntil, setUntil time.Time
+	if err := withLockoutFile(l.path, func() error {
+		s, err := loadLockoutAt(l.path, pending)
+		if err != nil {
+			return err
+		}
+		prevUntil = s.LockoutUntil
+		s.FailureTimes = append(s.FailureTimes, pending)
+		s = normalizeLockout(s, pending)
+		if s.FailedAttempts >= maxFreeAttempts {
+			if until := pending.Add(backoff(s.FailedAttempts)); until.After(s.LockoutUntil) {
+				s.LockoutUntil = until
+			}
+		}
+		setUntil = s.LockoutUntil
+		return writeLockoutAt(l.path, s)
+	}); err != nil {
+		return err
+	}
+	if !check() {
+		return ErrWrongPIN
+	}
+	return withLockoutFile(l.path, func() error {
+		now := time.Now()
+		s, err := loadLockoutAt(l.path, now)
+		if err != nil {
+			return err
+		}
+		for i, t := range s.FailureTimes {
+			if t.Equal(pending) {
+				s.FailureTimes = append(s.FailureTimes[:i:i], s.FailureTimes[i+1:]...)
+				break
+			}
+		}
+		s = normalizeLockout(s, now)
+		if !setUntil.Equal(prevUntil) && s.LockoutUntil.Equal(setUntil) {
+			s.LockoutUntil = prevUntil
+		}
+		s.LastVerifiedAt = now
+		return writeLockoutAt(l.path, s)
+	})
+}
+
 // Status returns a read-only availability/state snapshot, not a guarantee of
 // future transaction success or a check for current advisory-lock contention.
 func (l *Lockout) Status() LockoutStatus {
@@ -378,6 +445,15 @@ type LockoutStatus struct {
 	LastVerifiedAt time.Time
 
 	UnavailableReason LockoutUnavailableReason
+}
+
+// AttemptsBeforeLockout is how many more failures are allowed before a
+// lockout window starts (0 once one would).
+func (s LockoutStatus) AttemptsBeforeLockout() int {
+	if left := maxFreeAttempts - s.FailedAttempts; left > 0 {
+		return left
+	}
+	return 0
 }
 
 // LockoutStatus returns the current node-wide lockout state.
