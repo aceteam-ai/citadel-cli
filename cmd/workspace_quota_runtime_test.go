@@ -134,11 +134,9 @@ func TestRuntimeWorkspaceQuotaCapsWrites(t *testing.T) {
 		t.Errorf("host free space went from %d to %d with a %d byte cap", before, after, limit)
 	}
 
-	usage := runFixture(t, rt.EngineCommandContext(ctx, "system", "df", "-v"))
-	var printed strings.Builder
-	printWorkspaceUsage(&printed, usage)
-	if !strings.Contains(printed.String(), volume) {
-		t.Errorf("usage does not list %s: %s", volume, usage)
+	usage, err := workspaceUsage(ctx, rt)
+	if err != nil || !strings.Contains(usage, volume) {
+		t.Errorf("usage does not list %s: %q, %v", volume, usage, err)
 	}
 }
 
@@ -156,5 +154,17 @@ func TestRuntimeWorkspaceQuotaRefusesWithoutSupport(t *testing.T) {
 	disk, err := decideWorkspaceDisk(context.Background(), rt, 1<<30, "/unused", true, probeWorkspaceVolume)
 	if err != nil || !disk.uncapped {
 		t.Fatalf("owner opt-in: %+v, %v", disk, err)
+	}
+
+	// The opt-in is for visible usage, so the engine must report a size.
+	volume, err := newWorkspaceVolumeName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runFixture(t, rt.Volume(context.Background(), "create", volume))
+	defer func() { _ = rt.Volume(context.Background(), "rm", volume).Run() }()
+	usage, err := workspaceUsage(context.Background(), rt)
+	if err != nil || !strings.Contains(usage, volume+"\t0B") {
+		t.Fatalf("usage of an uncapped volume: %q, %v", usage, err)
 	}
 }

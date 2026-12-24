@@ -219,17 +219,15 @@ func TestPermissionWorkspaceUncappedDiskIsLocalAndSurvivesStaleSaves(t *testing.
 	}
 }
 
-func TestPrintWorkspaceUsage(t *testing.T) {
-	var out bytes.Buffer
-	printWorkspaceUsage(&out, "VOLUME NAME   LINKS  SIZE\n"+
-		"citadel-gpu-workspace_"+workspaceTestVolume+"   1   1.074GB\nother_data   0   5MB\n"+
-		"evil-"+workspaceTestVolume+"  0  1B\n")
-	if got, want := out.String(), "citadel-gpu-workspace_"+workspaceTestVolume+"\t1.074GB\n"; got != want {
+func TestFormatWorkspaceUsage(t *testing.T) {
+	uncapped, capped := "citadel-gpu-workspace_"+workspaceTestVolume, "citadel-gpu-workspace-8899aabbccddeeff"
+	got := formatWorkspaceUsage(strings.Join([]string{uncapped, capped, "other_data", "evil-" + workspaceTestVolume}, "\n"),
+		"VOLUME NAME   LINKS  SIZE\n"+uncapped+"   1   1.074GB\nother_data   0   5MB\n")
+	want := uncapped + "\t1.074GB\n" + capped + "\tsize not reported by the engine (disk limit set)\n"
+	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	out.Reset()
-	printWorkspaceUsage(&out, "")
-	if !strings.Contains(out.String(), "No GPU workspace") {
-		t.Fatalf("got %q", out.String())
+	if got := formatWorkspaceUsage("other_data\n", ""); !strings.Contains(got, "No GPU workspace") {
+		t.Fatalf("got %q", got)
 	}
 }

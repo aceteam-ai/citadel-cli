@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -280,29 +279,52 @@ var moduleWorkspaceUsageCmd = &cobra.Command{
 	Short: "Show the disk space used by GPU workspace volumes",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// Text output: podman refuses --format together with -v.
-		out, err := catalog.SelectContainerRuntime().EngineCommandContext(cmd.Context(), "system", "df", "-v").Output()
+		usage, err := workspaceUsage(cmd.Context(), catalog.SelectContainerRuntime())
 		if err != nil {
-			return fmt.Errorf("read volume usage: %w", err)
+			return err
 		}
-		printWorkspaceUsage(cmd.OutOrStdout(), string(out))
+		fmt.Fprint(cmd.OutOrStdout(), usage)
 		return nil
 	},
 }
 
-func printWorkspaceUsage(w io.Writer, engineOutput string) {
-	found := false
-	for _, line := range strings.Split(engineOutput, "\n") {
+func workspaceUsage(ctx context.Context, rt catalog.ContainerRuntime) (string, error) {
+	names, err := rt.Volume(ctx, "ls", "-q").Output()
+	if err != nil {
+		return "", fmt.Errorf("list volumes: %w", err)
+	}
+	// Text output: podman refuses --format together with -v.
+	sizes, err := rt.EngineCommandContext(ctx, "system", "df", "-v").Output()
+	if err != nil {
+		return "", fmt.Errorf("read volume usage: %w", err)
+	}
+	return formatWorkspaceUsage(string(names), string(sizes)), nil
+}
+
+func formatWorkspaceUsage(names, engineSizes string) string {
+	sizes := map[string]string{}
+	for _, line := range strings.Split(engineSizes, "\n") {
 		// VOLUME NAME, LINKS, SIZE
-		fields := strings.Fields(line)
-		if len(fields) == 3 && workspaceVolumeInUsage.MatchString(fields[0]) {
-			found = true
-			fmt.Fprintf(w, "%s\t%s\n", fields[0], fields[2])
+		if fields := strings.Fields(line); len(fields) == 3 {
+			sizes[fields[0]] = fields[2]
 		}
 	}
-	if !found {
-		fmt.Fprintln(w, "No GPU workspace volumes.")
+	var out strings.Builder
+	for _, name := range strings.Fields(names) {
+		if !workspaceVolumeInUsage.MatchString(name) {
+			continue
+		}
+		size := sizes[name]
+		if size == "" {
+			// Docker leaves volumes with driver options, so every capped one, out.
+			size = "size not reported by the engine (disk limit set)"
+		}
+		fmt.Fprintf(&out, "%s\t%s\n", name, size)
 	}
+	if out.Len() == 0 {
+		return "No GPU workspace volumes.\n"
+	}
+	return out.String()
 }
 
 func init() {
