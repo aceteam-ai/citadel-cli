@@ -21,6 +21,7 @@ func WindowsEngineRunArgs(model, keyFile string, port int) ([]string, error) {
 	}
 	return []string{
 		"--model", model,
+		"--alias", EngineModelAlias(model),
 		"--host", "127.0.0.1",
 		"--port", strconv.Itoa(port),
 		"--api-key-file", keyFile,

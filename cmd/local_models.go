@@ -141,10 +141,18 @@ var localModelsRunCmd = &cobra.Command{
 		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
+		record := localmodels.EngineRecord{Port: port, KeyFile: keyPath, Model: localmodels.EngineModelAlias(model)}
+		defer func() { _ = localmodels.RemoveEngineRecord(stateDir, record) }()
 		return localmodels.RunWindowsEngine(ctx, server, model, keyPath, port, cmd.ErrOrStderr(),
 			func() error {
+				// Published only once the engine answers, so local_list_models
+				// and local_chat never see an engine that is still loading.
+				if err := localmodels.WriteEngineRecord(stateDir, record); err != nil {
+					return fmt.Errorf("publish local engine for local tools: %w", err)
+				}
 				_, err := fmt.Fprintf(cmd.OutOrStdout(),
-					"Local model endpoint: http://127.0.0.1:%d/v1\nAPI key file: %s\nPress Ctrl+C to stop.\n", port, keyPath)
+					"Local model endpoint: http://127.0.0.1:%d/v1\nModel id: %s\nAPI key file: %s\nPress Ctrl+C to stop.\n",
+					port, record.Model, keyPath)
 				return err
 			})
 	},
