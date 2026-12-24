@@ -76,15 +76,16 @@ func (s managerSession) DecideHeldEffect(id, effectID string, allow bool) string
 	return platform.EffectDecisionFailureReason(s.m.HumanDecideEffect(id, effectID, allow))
 }
 
-// HeldEffects exposes only the status summary, never the paused request bytes.
+// HeldEffects exposes the attached-viewer projection, never paused request
+// bytes. The manager returns no preview after detachment or guard loss.
 func (s managerSession) HeldEffects(id string) HeldEffectMessage {
-	msg := HeldEffectMessage{Type: HeldEffectType, Effects: []effectguard.HeldRequest{}}
-	st, ok := s.m.SessionStatus(id)
-	if !ok || st.EffectGuard != "held_effects_v1" || st.EffectGuardGap {
+	msg := HeldEffectMessage{Type: HeldEffectType, Effects: []effectguard.ViewerHeldRequest{}}
+	effects, ok := s.m.ViewerHeldEffects(id)
+	if !ok {
 		return msg
 	}
 	msg.Active = true
-	msg.Effects = append(msg.Effects, st.HeldEffects...)
+	msg.Effects = append(msg.Effects, effects...)
 	sort.Slice(msg.Effects, func(i, j int) bool { return msg.Effects[i].EffectID < msg.Effects[j].EffectID })
 	return msg
 }

@@ -21,6 +21,12 @@ adapter). It needs an attached viewer, not control, and refuses with
 effect, so knowing an effect id grants nothing. Denial, expiry, handoff and
 session stop fail the request.
 
+The attached viewer's `held_effect` frame includes the site, method and up to
+16 bounded form field names when a small URL-encoded or multipart body can be
+parsed. It carries no path, query, field values, filename or raw body. Unknown
+or oversized bodies show no names. Status and audit retain the origin-only
+summary; names disappear when the held request is decided or removed.
+
 Dedicated workers are left paused where Fetch is unavailable and report
 `effect_guard_gap`; while it is set every input action (click, type, key,
 select, scroll, navigate, file input) is refused with `ErrEffectGuardGap`.
