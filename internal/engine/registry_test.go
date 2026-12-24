@@ -156,20 +156,15 @@ func TestRegistryEquivalence(t *testing.T) {
 				t.Errorf("SelfProvisioning = %v, want %v (jobs.IsSelfProvisioningEngine)", spec.SelfProvisioning, wantSelfProvisioning)
 			}
 
-			// ReadyPath: internal/worker.EngineReadyPath. An engine with no
-			// entry in the real table must translate to "".
+			// ReadyPath and LoadEstimate: since slice 3 internal/worker reads
+			// these from this registry, so the two checks below pin that the
+			// worker is wired to it (the pre-migration values are pinned in
+			// internal/worker's TestEngineReadinessTablesUnchangedByRegistryMove).
 			wantReadyPath, _ := worker.EngineReadyPath(name)
 			if spec.ReadyPath != wantReadyPath {
 				t.Errorf("ReadyPath = %q, want %q (worker.EngineReadyPath)", spec.ReadyPath, wantReadyPath)
 			}
 
-			// LoadEstimate: internal/worker.DefaultLoadEstimate. That function
-			// is a switch WITH A DEFAULT CASE -- a total function, so there is
-			// no "absent" value to carve out here (unlike ReadyPath, a real
-			// map lookup with genuine absences). Checked unconditionally for
-			// all twelve engines, including the six with no named case: the
-			// real switch still returns a value (60s) for them, and this
-			// spec's LoadEstimate must equal exactly that, not zero.
 			wantLoadEstimate := worker.DefaultLoadEstimate(name)
 			if spec.LoadEstimate != wantLoadEstimate {
 				t.Errorf("LoadEstimate = %v, want %v (worker.DefaultLoadEstimate)", spec.LoadEstimate, wantLoadEstimate)
