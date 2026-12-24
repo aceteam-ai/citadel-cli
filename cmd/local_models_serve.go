@@ -90,8 +90,12 @@ func serveLocalModelHost(ctx context.Context, stateDir, alias string, idle time.
 	if err != nil {
 		return err
 	}
+	controlKey, _, err := localmodels.EnsureHostControlKey(stateDir)
+	if err != nil {
+		return err
+	}
 	host, err := localmodels.NewHost(localmodels.HostConfig{
-		Alias: alias, Key: key, Launch: launch, IdleTimeout: idle,
+		Alias: alias, Key: key, ControlKey: controlKey, Launch: launch, IdleTimeout: idle,
 		Logf: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
 	})
 	if err != nil {
