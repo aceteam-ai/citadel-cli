@@ -676,6 +676,14 @@ type NodeCapabilities struct {
 	// Informational: clients choose H.264 from H264, never from this.
 	H264Capable *bool `json:"h264_capable,omitempty"`
 
+	// H264Gateway reports whether the node serves the H.264 desktop stream
+	// through the HTTPS gateway route /desktop/h264 (citadel-cli#501), the
+	// transport citadel work uses: the node can encode, a gateway-only stream
+	// server is running, and the desktop permission is on. The route takes the
+	// same desktop permission and node passcode as /vnc. Independent of H264,
+	// which describes the raw mesh port only.
+	H264Gateway *bool `json:"h264_gateway,omitempty"`
+
 	// SandboxedModules advertises whether this node can run the generic
 	// sandboxed-module runtime (citadel-cli#1288): a container runtime that can
 	// enforce the profile's no-network / read-only / cgroup-limited posture for

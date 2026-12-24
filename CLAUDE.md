@@ -6784,6 +6784,17 @@ PYTHON=~/.venvs/winrm/bin/python3 ./scripts/windows-e2e-test.sh \
 - Cross-compilation: `GOOS=windows GOARCH=amd64 go build -o citadel.exe`
 - Release artifacts: `citadel_VERSION_windows_amd64.zip`
 
+### H.264 desktop stream in work mode (citadel-cli#501, first slice)
+
+`cmd.startGatewayH264` owns the work-mode H.264 stream: with the desktop
+permission on, it starts a loopback `deskstream.Server` marked `GatewayOnly`
+and routes the gateway's `deskstream.StreamPath` to it, so the stream rides
+the gateway's TLS, desktop permission and passcode like `/vnc`, with no raw
+mesh listener. A `GatewayOnly` server counts toward `deskstream.GatewayServing`
+(heartbeat `h264_gateway`), never `deskstream.Serving` (heartbeat `h264`,
+which means the raw mesh port the control center binds). Not done: the
+platform viewer using `h264_gateway`, and a macOS VNC provider or status.
+
 ### Desktop jobs and Windows session 0 (citadel-cli#1602, first slice)
 
 `session.DesktopRefusal` owns whether a desktop job (FILE_SCREENSHOT, VNC_*)
