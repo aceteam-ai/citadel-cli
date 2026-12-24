@@ -328,10 +328,11 @@ func (w *effectWatcher) readLoop() {
 				FrameID      string `json:"frameId"`
 				ResourceType string `json:"resourceType"`
 				Request      struct {
-					Method      string `json:"method"`
-					URL         string `json:"url"`
-					PostData    string `json:"postData"`
-					HasPostData bool   `json:"hasPostData"`
+					Method      string            `json:"method"`
+					URL         string            `json:"url"`
+					PostData    string            `json:"postData"`
+					HasPostData bool              `json:"hasPostData"`
+					Headers     map[string]string `json:"headers"`
 				} `json:"request"`
 			}
 			if json.Unmarshal(msg.Params, &p) != nil || p.RequestID == "" {
@@ -344,6 +345,7 @@ func (w *effectWatcher) readLoop() {
 				HasBody:       p.Request.HasPostData || p.Request.PostData != "",
 				TopLevel:      p.ResourceType == "Document" && targetType[msg.SessionID] == "page" && p.FrameID == root,
 				TopLevelKnown: known && p.FrameID != "" && p.ResourceType != "", GrantedSites: w.session.effectSites,
+				ContentType: headerValue(p.Request.Headers, "Content-Type"),
 			}
 			params := map[string]any{"requestId": p.RequestID}
 			w.session.mu.Lock()
@@ -490,6 +492,39 @@ func (m *CobrowseSessionManager) HumanDecideEffect(sessionID, effectID string, a
 		return errEffectWatcherUnavailable
 	}
 	return nil
+}
+
+// headerValue reads one request header whatever its case. CDP reports header
+// names as the page or browser wrote them.
+func headerValue(headers map[string]string, name string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
+}
+
+// HeldEffectApprovals returns the viewer-only presentation (path with query,
+// field values with credentials masked, all bounded) of the session's live
+// held requests. Like HumanDecideEffect it answers only while a viewer is
+// attached, and its only caller is the viewer stream adapter
+// (TestOnlyTheViewerStreamReadsEffectApprovals). The result must not be
+// logged, audited or stored; session status keeps the origin-only summary.
+func (m *CobrowseSessionManager) HeldEffectApprovals(sessionID string) ([]effectguard.Approval, bool) {
+	m.mu.Lock()
+	s := m.sessions[sessionID]
+	m.mu.Unlock()
+	if s == nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.effectWatcher
+	if w == nil || w.closed.Load() || s.proc == nil || s.state != SessionAttached {
+		return nil, false
+	}
+	return w.table.Approvals(time.Now()), true
 }
 
 // EffectDecisionFailureReason maps a HumanDecideEffect error to a fixed code

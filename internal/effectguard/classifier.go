@@ -29,6 +29,9 @@ type RequestFacts struct {
 	TopLevelKnown bool
 	CORSPreflight bool
 	GrantedSites  map[string]struct{}
+	// ContentType is the request's Content-Type header. Only BuildApproval
+	// reads it, to parse the body for the viewer.
+	ContentType string
 }
 
 // Summary is safe for status and audit. It has no path, query, headers or body.

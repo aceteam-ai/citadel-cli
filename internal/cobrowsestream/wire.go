@@ -11,7 +11,11 @@
 // wire contract defined here.
 package cobrowsestream
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
+)
 
 // StreamPath is the WebSocket route the server serves. The session id is passed
 // as the "id" query parameter (e.g. ws://<mesh-ip>:5911/cobrowse/stream?id=cb-…).
@@ -112,6 +116,20 @@ type EffectDecisionResult struct {
 	EffectID string `json:"effect_id,omitempty"`
 	Decision string `json:"decision,omitempty"`
 	Error    string `json:"error,omitempty"`
+}
+
+// HeldEffectsType is the "type" of the TEXT frame that shows the attached
+// viewer what each held request would send. The server sends it when the set
+// changes, starting with the first held request.
+const HeldEffectsType = "held_effects"
+
+// HeldEffectsMessage lists the live held requests in a viewer-only form: the
+// origin, the path with its query and the body fields, with credential values
+// masked and every part bounded (see effectguard.Approval). It is sent only
+// to the viewer connection; status and audit keep the origin-only summary.
+type HeldEffectsMessage struct {
+	Type    string                 `json:"type"` // always "held_effects"
+	Effects []effectguard.Approval `json:"effects"`
 }
 
 // FileChooserType is the "type" of the TEXT frame that tells the viewer whether

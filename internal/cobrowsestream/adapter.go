@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
@@ -72,6 +73,12 @@ func (s managerSession) AttachTarget(id string) (int, bool) {
 // The manager refuses unless a viewer is attached and the effect is held.
 func (s managerSession) DecideHeldEffect(id, effectID string, allow bool) string {
 	return platform.EffectDecisionFailureReason(s.m.HumanDecideEffect(id, effectID, allow))
+}
+
+// HeldEffectApprovals implements EffectApprovalSession for every manager
+// wrapper. The manager answers only while a viewer is attached.
+func (s managerSession) HeldEffectApprovals(id string) ([]effectguard.Approval, bool) {
+	return s.m.HeldEffectApprovals(id)
 }
 
 func (s managerSession) MarkAttached(id string) bool { return s.m.MarkAttached(id) }

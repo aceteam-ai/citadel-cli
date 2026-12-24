@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
 
@@ -93,6 +94,14 @@ type EffectDecisionSession interface {
 	// DecideHeldEffect returns "" on success, else a fixed code (see
 	// EffectDecisionResult).
 	DecideHeldEffect(id, effectID string, allow bool) (reason string)
+}
+
+// EffectApprovalSession shows the attached viewer what each held request would
+// send (origin, path with query, field values with credentials masked), so the
+// human decides on the request itself. The presentation goes only to the
+// viewer connection: the stream never logs it.
+type EffectApprovalSession interface {
+	HeldEffectApprovals(id string) ([]effectguard.Approval, bool)
 }
 
 // TargetSnapshot is the pages of a session at one moment.

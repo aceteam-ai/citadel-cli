@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 )
@@ -26,7 +27,10 @@ type PausedRequest struct {
 }
 
 type heldEntry struct {
-	public     HeldRequest
+	public HeldRequest
+	// approval is the viewer-only presentation. It leaves this table only
+	// through Approvals and is dropped with the entry.
+	approval   Approval
 	paused     PausedRequest
 	generation uint64
 }
@@ -73,8 +77,11 @@ func (t *HeldTable) Hold(p PausedRequest, facts RequestFacts, body []byte, gener
 	_, _ = mac.Write(id[:])
 	_, _ = mac.Write(fingerprint[:])
 	effectID := hex.EncodeToString(mac.Sum(nil)[:16])
+	approval := BuildApproval(facts, body)
+	approval.EffectID, approval.ExpiresAt = effectID, now.Add(expiry)
 	entry := heldEntry{
 		public:     HeldRequest{EffectID: effectID, Summary: Summarize(facts), ExpiresAt: now.Add(expiry)},
+		approval:   approval,
 		paused:     p,
 		generation: generation,
 	}
@@ -135,5 +142,26 @@ func (t *HeldTable) List(now time.Time) []HeldRequest {
 			out = append(out, e.public)
 		}
 	}
+	return out
+}
+
+// Approvals returns the viewer-only presentation of every live held request,
+// soonest expiry first. Callers must deliver it only to an attached viewer and
+// must not log, audit or store it.
+func (t *HeldTable) Approvals(now time.Time) []Approval {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]Approval, 0, len(t.entries))
+	for _, e := range t.entries {
+		if now.Before(e.public.ExpiresAt) {
+			out = append(out, e.approval)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].ExpiresAt.Equal(out[j].ExpiresAt) {
+			return out[i].ExpiresAt.Before(out[j].ExpiresAt)
+		}
+		return out[i].EffectID < out[j].EffectID
+	})
 	return out
 }
