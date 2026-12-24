@@ -1002,7 +1002,9 @@ in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
 `--publish-draft`. The two platform stages may swap places, and neither is
 optional: `release_draft.sign_draft` validates a receipt from each
 (`apple_receipt_from`, `windows_receipt_from`) before it touches the
-manifest key, and there is no skip flag. `windows_sign.py` owns the Authenticode
+manifest key, and there is no skip flag. `release_draft.patch_draft` owns every
+PATCH of a draft release and restates its tag and target: GitHub renames a draft
+whose tag does not exist yet when an update omits `tag_name` (#2009). `windows_sign.py` owns the Authenticode
 signing and verification; the pinned jsign release, required environment and
 failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
 
