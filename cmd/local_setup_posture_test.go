@@ -514,7 +514,7 @@ func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 		"setupPostureQuarantine":       {"local_setup.go", "local_setup_posture.go"},
 		"savePermissionsChecked(":      {"node_permissions.go"},
 		"newNodePermissionHooks(":      {"local_setup.go", "local_setup_posture.go"},
-		"viewerNodePermissions(":       {"local.go", "local_setup_posture.go", "mcp.go"},
+		"viewerNodePermissions(":       {"local.go", "local_serve.go", "local_setup_posture.go", "mcp.go"},
 		"disconnectThisPC(":            {"local_disconnect.go", "local_setup.go"},
 		"revealForSetup(":              {"local_setup.go", "local_setup_reveal.go"},
 		"platform.RevealPath":          {"local_setup.go"},
@@ -549,7 +549,7 @@ func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 		}
 	}
 	// The viewer hook is passed only as the viewer's option, never to a tool.
-	for _, name := range []string{"mcp.go", "local.go"} {
+	for _, name := range []string{"mcp.go", "local.go", "local_serve.go"} {
 		src, _ := os.ReadFile(name)
 		for _, line := range strings.Split(string(src), "\n") {
 			if strings.Contains(line, "viewerNodePermissions(") && !strings.Contains(line, "nodePermissions: viewerNodePermissions()") {

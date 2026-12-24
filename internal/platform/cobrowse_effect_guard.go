@@ -33,6 +33,7 @@ type effectWatcher struct {
 	proxy   *browserurl.EgressGuard
 	table   *effectguard.HeldTable
 	session *cobrowseSession
+	capture *networkCapture
 	onFatal func()
 	writeMu sync.Mutex
 	acks    sync.Map
@@ -84,7 +85,7 @@ func startEffectWatcher(s *cobrowseSession, proc *cobrowseProc, proxy *browserur
 		_ = ws.Close()
 		return nil, err
 	}
-	w := &effectWatcher{ws: ws, proxy: proxy, table: table, session: s, onFatal: onFatal, done: make(chan struct{}), ready: make(chan struct{}), failure: make(chan error, 1)}
+	w := &effectWatcher{ws: ws, proxy: proxy, table: table, session: s, capture: newNetworkCapture(), onFatal: onFatal, done: make(chan struct{}), ready: make(chan struct{}), failure: make(chan error, 1)}
 	if _, err := w.send("Target.setAutoAttach", "", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}); err != nil {
 		w.Close()
 		return nil, err
@@ -363,6 +364,11 @@ func (w *effectWatcher) readLoop(snapshotID int64) {
 			w.fail(fmt.Errorf("%w: %s", ErrEffectGuardGap, msg.Method))
 			return
 		}
+		if strings.HasPrefix(msg.Method, "Network.") {
+			// Passive: no other Network event takes part in a guard decision.
+			w.capture.observe(msg.SessionID, msg.Method, msg.Params)
+			continue
+		}
 		switch msg.Method {
 		case "Target.attachedToTarget":
 			var p struct {
@@ -430,6 +436,7 @@ func (w *effectWatcher) readLoop(snapshotID int64) {
 			}
 			delete(rootFrame, p.SessionID)
 			delete(targetType, p.SessionID)
+			w.capture.detach(p.SessionID)
 			delete(requiredTargets, sessionTarget[p.SessionID])
 			delete(sessionTarget, p.SessionID)
 			maybeReady()

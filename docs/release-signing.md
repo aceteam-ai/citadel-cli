@@ -199,6 +199,32 @@ file and a container runtime. A failure blocks the release until the pin is
 fixed or bumped. The pin, its tests and the bump procedure are in
 [llama.cpp engine image pin](llamacpp-image-pin.md).
 
+### Enrollment smoke step
+
+A release whose changes touch any of these categories needs a clean-box
+enrollment smoke run of the release binary before it is published:
+
+- enrollment or device linking (`citadel init`, `citadel enroll`, the device
+  link and its rollback);
+- authentication (device authorization, tokens, saved credentials);
+- service units (systemd, launchd or Windows service install, rematerialization,
+  the worker's start path).
+
+Run `scripts/smoke-enroll.sh --host <proxmox-host> --ct <ctid> --binary <vX.Y.Z|path>`
+against a container created for that run. The script pushes the binary, runs
+`citadel init --new-device --verbose` under `systemd-run`, prints the device code
+(pass `--notify-cmd` to be told when one is waiting, since a code expires after
+about 10 minutes), and after approval reports PASS or FAIL for each assertion:
+init exited 0, the init log has no device link warning, the worker unit is
+active with no restarts after the settle time, its journal has no
+`read-only file system` lines, and `citadel status` shows the worker running and
+publishing. It refuses a container whose hostname is listed in the operator's
+known-nodes file (`--known-nodes`, default `~/.config/citadel/smoke-known-nodes`,
+which must exist) or that already holds citadel state. It ends by printing the
+network node id: delete that node from the platform and destroy the container.
+A FAIL blocks the release. The checks themselves are covered by
+`scripts/test-smoke-enroll.sh`, which runs without a container.
+
 ### Where tags are created
 
 The repository's `protect-release-tags` ruleset covers `refs/tags/v*`

@@ -12,10 +12,47 @@ import (
 	"strings"
 )
 
-// engineComputeCapMajor maps an engine to the compute-capability major version
-// its build targets. An engine absent here has no such requirement.
-var engineComputeCapMajor = map[string]int{
-	"basalt": 12, // Blackwell: 12.0 (x64 build) and 12.1 (arm64 build)
+// computeCapRule is the compute capability an engine's build targets.
+type computeCapRule struct {
+	major int
+	minor int // anyMinor accepts the whole major version
+	// everyGPU holds each GPU to the rule, for an engine whose compose file uses
+	// them all. Otherwise only the first counts: it is the one the engine runs
+	// on by default, so a matching second card does not help.
+	everyGPU bool
+}
+
+const anyMinor = -1
+
+// engineComputeCap maps an engine to its requirement. An engine absent here has
+// none.
+var engineComputeCap = map[string]computeCapRule{
+	// Blackwell: 12.0 (x64 build) and 12.1 (arm64 build).
+	"basalt": {major: 12, minor: anyMinor},
+	// Kernels compiled and tuned for Ampere sm_86; other cards keep the stock
+	// llamacpp engine (citadel-cli#2612).
+	"llamampere": {major: 8, minor: 6, everyGPU: true},
+}
+
+func (r computeCapRule) String() string {
+	if r.minor == anyMinor {
+		return fmt.Sprintf("%d.x", r.major)
+	}
+	return fmt.Sprintf("%d.%d", r.major, r.minor)
+}
+
+// judge compares one GPU's capability, as nvidia-smi prints it, to the rule.
+func (r computeCapRule) judge(capability string) ComputeCapFit {
+	majorText, minorText, _ := strings.Cut(capability, ".")
+	major, majorErr := strconv.Atoi(majorText)
+	minor, minorErr := strconv.Atoi(minorText)
+	if majorErr != nil || minorErr != nil {
+		return ComputeCapUnknown
+	}
+	if major != r.major || (r.minor != anyMinor && minor != r.minor) {
+		return ComputeCapUnsupported
+	}
+	return ComputeCapOK
 }
 
 // ComputeCapFit is what a node's compute capabilities say about an engine.
@@ -31,11 +68,10 @@ const (
 )
 
 // ComputeCapFitFor judges name against caps, the node's compute capabilities in
-// nvidia-smi order. Only the first GPU counts: it is the one such an engine
-// runs on by default, so a matching second card does not help. caps is called
-// only for an engine that has a requirement.
+// nvidia-smi order. A GPU known not to match outweighs one that could not be
+// read. caps is called only for an engine that has a requirement.
 func ComputeCapFitFor(name string, caps func() []string) ComputeCapFit {
-	want, required := engineComputeCapMajor[name]
+	rule, required := engineComputeCap[name]
 	if !required {
 		return ComputeCapOK
 	}
@@ -46,15 +82,19 @@ func ComputeCapFitFor(name string, caps func() []string) ComputeCapFit {
 	if len(list) == 0 {
 		return ComputeCapUnknown
 	}
-	major, minor, ok := strings.Cut(list[0], ".")
-	got, err := strconv.Atoi(major)
-	if _, minorErr := strconv.Atoi(minor); !ok || err != nil || minorErr != nil {
-		return ComputeCapUnknown
+	if !rule.everyGPU {
+		list = list[:1]
 	}
-	if got != want {
-		return ComputeCapUnsupported
+	fit := ComputeCapOK
+	for _, capability := range list {
+		switch rule.judge(capability) {
+		case ComputeCapUnsupported:
+			return ComputeCapUnsupported
+		case ComputeCapUnknown:
+			fit = ComputeCapUnknown
+		}
 	}
-	return ComputeCapOK
+	return fit
 }
 
 // FilterByComputeCap drops the engines the node's GPU is not known to support.
@@ -76,6 +116,10 @@ func ComputeCapStartRefusal(name string, caps func() []string) string {
 	if ComputeCapFitFor(name, caps) != ComputeCapUnsupported {
 		return ""
 	}
-	return fmt.Sprintf("%s requires an NVIDIA GPU with compute capability %d.x as the first GPU, not starting",
-		name, engineComputeCapMajor[name])
+	rule := engineComputeCap[name]
+	which := "as the first GPU"
+	if rule.everyGPU {
+		which = "on every GPU"
+	}
+	return fmt.Sprintf("%s requires NVIDIA compute capability %s %s, not starting", name, rule, which)
 }

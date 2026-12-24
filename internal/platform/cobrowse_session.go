@@ -190,6 +190,9 @@ type CobrowseSessionStatus struct {
 	EffectGuardArmed bool                      `json:"effect_guard_armed,omitempty"`
 	EffectGuardGap   bool                      `json:"effect_guard_gap,omitempty"`
 	HeldEffects      []effectguard.HeldRequest `json:"held_effects,omitempty"`
+	// NetworkCapture names the network_read contract (NetworkCaptureV1). Only a
+	// session with a running effect guard reports it.
+	NetworkCapture string `json:"network_capture,omitempty"`
 }
 
 // FirstLoadPending is the FirstLoad value while the start page has not landed.
@@ -1448,6 +1451,9 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		st.HeldEffects = s.effectWatcher.table.List(time.Now())
 	} else if s.effectStandby {
 		st.EffectGuard = "standby_v1"
+	}
+	if s.networkCaptureLocked() != nil {
+		st.NetworkCapture = NetworkCaptureV1
 	}
 	if !s.tracking {
 		st.FileUploadPageFence = FileUploadPageFenceV1

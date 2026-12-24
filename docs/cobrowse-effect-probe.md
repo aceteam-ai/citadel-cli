@@ -46,6 +46,14 @@ not held, but requests the classifier refuses (ping, reports, non-web
 schemes) stay refused. A timer the agent planted before the handoff can still
 send an ordinary request in that window.
 
+A guarded session also keeps its last finished requests in memory for the
+`network_read` action, and reports `network_capture: network_capture_v1`. The
+log reads the Network events the guard already enables and takes no part in
+its decisions. Unlike held-effect status, an entry has the URL path and the
+query, with credentials replaced on the node before storage; it never has
+headers or bodies. A credential placed in a path segment is not recognized. A
+session without the guard has no such log.
+
 | Browser behavior | Current evidence | Guard eligibility |
 | --- | --- | --- |
 | Existing page target attaches through the browser CDP connection | Linux Chrome real-browser S1 CI passed | S2 real-browser CI pending |
