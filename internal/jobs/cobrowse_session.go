@@ -80,6 +80,9 @@ const (
 	// CobrowseSessionActionNetworkRead pages the session's redacted request log
 	// (platform.NetworkCaptureV1).
 	CobrowseSessionActionNetworkRead = "network_read"
+	// CobrowseSessionActionSetThrottle applies one network preset to the active
+	// page (platform.NetworkThrottleV1).
+	CobrowseSessionActionSetThrottle = "set_throttle"
 	// Driver arbitration actions (issue #978): hand a session's scripting
 	// control to the human, or return it to the agent.
 	CobrowseSessionActionHandoff = "handoff"
@@ -324,6 +327,17 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		return json.Marshal(schema)
+
+	case CobrowseSessionActionSetThrottle:
+		id, preset := job.Payload["session_id"], job.Payload["preset"]
+		if id == "" || preset == "" {
+			return nil, fmt.Errorf("set_throttle requires session_id and preset")
+		}
+		st, err := mgr.SetThrottle(id, preset)
+		if err != nil {
+			return nil, err
+		}
+		return sessionStatusResult(st)
 
 	case CobrowseSessionActionNetworkRead:
 		id, since, limit, err := parseNetworkRead(job.Payload)

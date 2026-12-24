@@ -363,6 +363,14 @@ guard. `redactCapturedURL` runs before anything is stored and `networkEvent` nev
 gets its `seq` when the request ends, so it never changes after a read; a held request is not an entry yet. Memory
 only: never put it in the registry record or a log. Tests: `internal/platform/cobrowse_network_capture*_test.go`.
 
+`CobrowseSessionManager.SetThrottle` owns network throttling (`action=set_throttle`, status `throttle` and
+`network_throttle`, `platform.NetworkThrottleV1`); `throttlePresets` is the closed table, pinned by
+`TestThrottlePresets`. The browser drops the emulation when the DevTools connection that set it closes, so
+`throttleConn` stays open while a preset is in force and its `readLoop` withdraws the reported preset when that
+connection ends. Conditions belong to the page, not the connection, so one page never gets a second connection. It
+covers the active page only (not popups or workers), is not persisted, and needs no effect guard. Tests:
+`internal/platform/cobrowse_throttle*_test.go`.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is
