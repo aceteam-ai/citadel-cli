@@ -100,12 +100,15 @@ var EngineCacheDirs = map[string]EngineCache{
 	"omnivoice":       {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
 	"sanotts":         {Dir: HFHubCacheDirName, Family: CacheFamilyHFHub},
 
-	// GGUF engines: raw files, NOT the HF hub-cache layout. Each gets its own
-	// directory (see CacheFamilyGGUFDir's doc comment for why they are not
-	// shared).
+	// GGUF engines: raw files, NOT the HF hub-cache layout. llamacpp and
+	// bonsai get separate directories (see CacheFamilyGGUFDir's doc comment).
 	"llamacpp": {Dir: LlamaCppCacheDirName, Family: CacheFamilyGGUFDir},
 	"bonsai":   {Dir: BonsaiCacheDirName, Family: CacheFamilyGGUFDir},
-	"basalt":   {Dir: BasaltCacheDirName, Family: CacheFamilyGGUFDir},
+	// llamampere is a llama.cpp fork that loads the same bring-your-own GGUF
+	// files as llamacpp, so the two deliberately share one directory rather
+	// than keep a second copy of a 20 GB file (citadel-cli#2612).
+	"llamampere": {Dir: LlamaCppCacheDirName, Family: CacheFamilyGGUFDir},
+	"basalt":     {Dir: BasaltCacheDirName, Family: CacheFamilyGGUFDir},
 
 	// Native/engine-owned stores -- location only, not a MODEL_CACHE_PULL
 	// target this table's HF-hub or GGUF code paths route through.

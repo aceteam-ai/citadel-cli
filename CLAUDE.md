@@ -385,6 +385,14 @@ the time, from `timeout_ms` bounded by the job deadline; without it the batch ge
 budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
 yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
 
+`platform.networkCapture` owns a guarded session's request log (`action=network_read`, status `network_capture`,
+`platform.NetworkCaptureV1`): it is fed from the effect watcher's read loop, on the `Network.enable` that guard
+already sends, so a session without a running effect guard has no capture and does not report the capability
+(`networkCaptureLocked` decides both). `observe` returns nothing on purpose: no captured event may fail or steer the
+guard. `redactCapturedURL` runs before anything is stored and `networkEvent` never decodes headers or bodies. An entry
+gets its `seq` when the request ends, so it never changes after a read; a held request is not an entry yet. Memory
+only: never put it in the registry record or a log. Tests: `internal/platform/cobrowse_network_capture*_test.go`.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is
@@ -525,6 +533,22 @@ token. An unserved method or tool gets -32601 rather than the backend
 fallthrough, and `isLocalModeCommand` skips the root pre-run's CA trust and
 update check. `localcobrowse.AcquireOwner` enforces one co-browse owner per OS
 user. `TestLocalMCPStdioMakesNoOutboundCalls` pins the no-egress contract.
+
+`citadel local serve` (`cmd/local_serve.go`, first slice of S8) is the
+long-lived local owner: `runLocalServe` claims the owner lock at startup
+(`Service.ClaimOwner`), then `serveLocalMCP` runs one local-only bridge per
+connection over one shared runtime, so sessions outlive a harness restart.
+`internal/localipc` owns the per-user endpoint and decides who may use it in
+both directions (Unix: owner-only dir and socket plus a peer uid check, other
+Unix systems fail closed; Windows: a SID-named first-instance pipe with an
+owner-only DACL and a peer-process user check). `relayToLocalServe` makes
+`citadel local mcp` a relay when a serve answers; only `localipc.ErrNotServing`
+falls back to in-process, any other dial error is a refusal. It also refuses
+when only this process's `CITADEL_LOCAL_UPLOADS` turns uploads off
+(`checkRelayEnvironment`), since the serve keeps its own environment. The serve never
+updates or re-execs (a local-mode command, `TestLocalServeIsALocalModeCommand`).
+Not built yet: auto-spawn with idle exit and the loopback Streamable HTTP
+listener. Tests: `cmd/local_serve_test.go`, `internal/localipc`.
 
 The guard itself is `browserurl.EgressGuard` (the `localcobrowse` names are
 aliases), so remote sessions can use it too (citadel-cli#1867 C4b).
@@ -3463,7 +3487,7 @@ bridge stays `provisioned` with its QR). `TestForceRecreateBridgeStackPullsThenF
 ### Per-service llama-server `extra_args` (citadel-cli#2200, slice of #2171)
 
 `services.ValidateExtraArgs` owns which llama-server flags a manifest service
-may pass (`extra_args:` on `llamacpp` and `bonsai` only) and what it refuses:
+may pass (`extra_args:` on the services in `extraArgsEnv` only) and what it refuses:
 listen address, port, API key, model paths outside `/models`, network model
 downloads, non-CPU `-ot` targets, unknown flags, and any list element that is
 not exactly one compose-safe argument. Read the allowlist table there, not here.
@@ -3533,6 +3557,23 @@ it cannot hold the single swap slot past that ceiling. The pull is
 `tag@digest` by digest). Tests: `TestSwapImage_*`, `TestEngineImageState_*`,
 `TestEnsureEngineImagePulled*`, `TestSwap_ImagePull*`,
 `TestSwap_LongImagePullIsBoundedByTheCeiling`.
+
+### llamAmpere engine for Ampere cards (citadel-cli#2612)
+
+`llamampere` is a llama.cpp fork wired as its own engine with llamacpp's CLI, API and model
+selection. It passes the same compute-capability gate as Basalt (see "Basalt engine for Blackwell
+GPUs"), but its entry in `services.engineComputeCap` holds every GPU to the rule, because its compose
+file reserves them all. It deliberately shares llamacpp's default GGUF directory
+(`services.EngineCacheDirs`), so cache GC asks every engine mounting a GGUF directory before a delete
+(`jobs.newlyResidentEngine`); `model_store.llamampere` is still separate. Its extra flags are in
+`extraArgServiceAllowlist`, because stock llama-server exits on them. The compose file turns off the
+image's prompt-cache disk tier so prompts are not written to the node.
+MODEL_CACHE_PULL and MODEL_CACHE_EVICT take the llamacpp path with the engine passed through;
+`jobs.parsePLEFile` owns the optional `ple_file` payload key, one extra GGUF from another repo for
+`--ple` (the flag itself still goes in `extra_args`). `services.PreferMainGGUF` sets drafter and
+embedding companions aside when a main model also matches, for every GGUF engine. Tests:
+`services/llamampere_test.go`, `internal/jobs/llamampere_test.go`,
+`TestRunCacheGCPass_SharedGGUFDirAsksEveryEngine`.
 
 ### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
 
@@ -3818,8 +3859,9 @@ Basalt is an OpenAI-compatible engine built for one GPU generation. Three things
 set it apart from the llama-server engines.
 
 **It is gated on compute capability, not just on having a GPU.**
-`services.ComputeCapFitFor` is the one rule, and only the first GPU counts, since
-that is the one Basalt runs on by default. `services.FilterByComputeCap` applies
+`services.ComputeCapFitFor` is the one rule, reading each engine's entry in
+`services.engineComputeCap`. For Basalt only the first GPU counts, since that is
+the one it runs on by default. `services.FilterByComputeCap` applies
 it wherever the node lists what it can run (the heartbeat's
 `populateServices`, `controlCenterAvailableServicesForHost`), `ComputeCapStartRefusal`
 at the start gates, and `engineGPUBlockReason` for hotswap. Unknown evidence

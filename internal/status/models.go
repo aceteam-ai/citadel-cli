@@ -76,6 +76,7 @@ func EngineTypeFromName(name string) string {
 var engineDisplayLabel = map[string]string{
 	"vllm":            "vLLM",
 	"llamacpp":        "llama.cpp",
+	"llamampere":      "llamAmpere",
 	"bonsai":          "bonsai",
 	"basalt":          "Basalt",
 	"unlimited-ocr":   "Unlimited-OCR",
