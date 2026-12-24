@@ -146,3 +146,30 @@ func TestEgressGuardDefaultLimits(t *testing.T) {
 		t.Fatalf("kept-alive proxy connections have no idle timeout: %v", g.srv.IdleTimeout)
 	}
 }
+
+// A mid-session hold drains open tunnels together with their connection slots,
+// so a guard that was at its cap serves again as soon as it is reopened.
+func TestHoldTrafficReturnsConnectionSlots(t *testing.T) {
+	g := limitGuard(t, EgressGuardOptions{MaxConns: 1})
+	c, br, code := openTunnel(t, g)
+	if code != http.StatusOK {
+		t.Fatalf("first tunnel: status %d", code)
+	}
+	if err := echo(t, c, br, "before"); err != nil {
+		t.Fatal(err)
+	}
+	g.HoldTraffic()
+	if n := len(g.slots); n != 0 {
+		t.Fatalf("%d slots still taken after the hold drained", n)
+	}
+	if err := echo(t, c, br, "during"); err == nil {
+		t.Fatal("a tunnel survived the hold")
+	}
+	if _, _, code := openTunnel(t, g); code != http.StatusForbidden {
+		t.Fatalf("held guard: status %d, want 403", code)
+	}
+	g.AllowTraffic()
+	if _, _, code := openTunnel(t, g); code != http.StatusOK {
+		t.Fatalf("reopened guard: status %d, want 200", code)
+	}
+}

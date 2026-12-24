@@ -1,53 +1,13 @@
 package platform
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"strings"
-	"time"
 )
 
 func (m *CobrowseSessionManager) SelectFrame(id, frame, selector, value, label string) (SelectResult, error) {
-	if frame == "" {
-		return m.Select(id, selector, value, label)
-	}
-	if err := validateActionFrame(frame); err != nil {
-		return SelectResult{}, err
-	}
-	s, err := m.sessionForEffectAction(id)
-	if err != nil {
-		return SelectResult{}, err
-	}
-	p, err := s.pinAction()
-	if err != nil {
-		return SelectResult{}, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	conn, err := openCDPConn(ctx, p)
-	if err != nil {
-		return SelectResult{}, err
-	}
-	defer conn.Close()
-	frameRef, err := prepareActionFrame(conn, frame)
-	if err != nil {
-		return SelectResult{}, err
-	}
-	if err := p.check(); err != nil {
-		return SelectResult{}, err
-	}
-	result, err := evaluateOn(frameCaller{conn, frameRef.contextID}, selectExpression(selector, value, label), false)
-	if err != nil {
-		return SelectResult{}, err
-	}
-	if err := frameRef.check(conn); err != nil {
-		return SelectResult{}, err
-	}
-	if err := p.check(); err != nil {
-		return SelectResult{}, err
-	}
-	return decodeSelectResult(result)
+	return m.SelectOnSite(id, frame, selector, value, label, "")
 }
 
 type actionFrame struct {
@@ -63,6 +23,8 @@ func validateActionFrame(frame string) error {
 	return nil
 }
 
+// prepareActionFrame makes an isolated world in the frame selector names; an
+// empty selector is the top document.
 func prepareActionFrame(c cdpCaller, selector string) (actionFrame, error) {
 	if err := validateActionFrame(selector); err != nil {
 		return actionFrame{}, err
@@ -71,9 +33,11 @@ func prepareActionFrame(c cdpCaller, selector string) (actionFrame, error) {
 	if err != nil {
 		return actionFrame{}, err
 	}
-	id, err := resolveExtractFrame(c, tree, selector)
-	if err != nil {
-		return actionFrame{}, err
+	id := rootFrameID(tree)
+	if selector != "" {
+		if id, err = resolveExtractFrame(c, tree, selector); err != nil {
+			return actionFrame{}, err
+		}
 	}
 	loader := extractFrameLoader(tree, id)
 	if loader == "" {

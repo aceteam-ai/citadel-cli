@@ -30,8 +30,7 @@ const (
 	ciFirewallUnitPath    = "/etc/systemd/system/" + ciFirewallUnitName
 	ciRunnerUnitName      = "citadel-ci-runner.service"
 	ciRunnerUnitPath      = "/etc/systemd/system/" + ciRunnerUnitName
-	ciRunnerRunDir        = "/run/citadel-ci"
-	ciHandoffSocket       = ciRunnerRunDir + "/handoff.sock"
+	ciHandoffSocket       = cirunner.WSLHandoffSocket
 	ciDefaultMaxSlots     = 1
 )
 
@@ -41,6 +40,10 @@ var (
 	ciRunnerSlotsRoot  string
 	ciRunnerCIUser     string
 	ciRunnerJSON       bool
+	ciRootfsPath       string
+	ciChecksumsPath    string
+	ciSignaturePath    string
+	ciReleaseTag       string
 )
 
 var ciRunnerCmd = &cobra.Command{
@@ -52,20 +55,29 @@ turns the role on and off as a node module (ci-runner) and mints a single-use
 runner config for every slot; no registration token is ever handled on the
 node.
 
-A node needs a one-time root step before the role can run:
+A Linux node needs a one-time root step before the role can run:
 
   sudo citadel ci-runner provision
+
+On Windows, provision a dedicated WSL2 distribution from a release-signed
+rootfs tarball with --rootfs, --checksums, --signature and --release-tag.
+The Windows CI module is enabled in a later slice.
 
 Enabling and disabling afterwards need no root.`,
 }
 
 var ciRunnerProvisionCmd = &cobra.Command{
 	Use:   "provision",
-	Short: "One-time root step: create the CI account, its Podman socket and the supervisor unit",
+	Short: "Prepare the dedicated CI runtime for this platform",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return provisionCIRunner(ciProvisionOptions{WorkerUser: ciRunnerWorkerUser, MaxSlots: ciRunnerMaxSlots})
+		return provisionCIRunner(ciProvisionOptions{WorkerUser: ciRunnerWorkerUser, MaxSlots: ciRunnerMaxSlots, Rootfs: ciRootfsPath, Checksums: ciChecksumsPath, Signature: ciSignaturePath, ReleaseTag: ciReleaseTag})
 	},
+}
+
+var ciRunnerUnprovisionCmd = &cobra.Command{
+	Use: "unprovision", Short: "Remove the dedicated CI WSL2 distribution", Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error { return unprovisionCIRunner() },
 }
 
 var ciRunnerServeCmd = &cobra.Command{
@@ -113,6 +125,9 @@ var ciRunnerStatusCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("the CI supervisor is not reachable (%v); is this node provisioned? (%s)", err, cirunner.ProvisionCommand)
 		}
+		if !resp.OK || resp.Status == nil {
+			return fmt.Errorf("the CI supervisor did not return a live status")
+		}
 		if ciRunnerJSON {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
@@ -139,7 +154,7 @@ var ciRunnerStatusCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(ciRunnerCmd)
-	ciRunnerCmd.AddCommand(ciRunnerProvisionCmd, ciRunnerServeCmd, ciRunnerFirewallCmd, ciRunnerStatusCmd)
+	ciRunnerCmd.AddCommand(ciRunnerProvisionCmd, ciRunnerUnprovisionCmd, ciRunnerServeCmd, ciRunnerFirewallCmd, ciRunnerStatusCmd)
 	ciRunnerCmd.AddCommand(ciRunnerCheckRuntimeCmd)
 	ciRunnerFirewallCmd.AddCommand(ciRunnerFirewallApplyCmd)
 	ciRunnerFirewallCmd.AddCommand(ciRunnerFirewallProbeCmd)
@@ -148,6 +163,10 @@ func init() {
 		c.Flags().IntVar(&ciRunnerMaxSlots, "max-slots", ciDefaultMaxSlots, "supervisor cap on concurrent slots, independent of policy")
 	}
 	ciRunnerServeCmd.Flags().StringVar(&ciRunnerSlotsRoot, "slots-root", "", "root-owned directory for per-slot work folders")
+	ciRunnerProvisionCmd.Flags().StringVar(&ciRootfsPath, "rootfs", "", "signed release WSL2 rootfs tarball")
+	ciRunnerProvisionCmd.Flags().StringVar(&ciChecksumsPath, "checksums", "", "release checksums.txt")
+	ciRunnerProvisionCmd.Flags().StringVar(&ciSignaturePath, "signature", "", "release checksums.txt.sig")
+	ciRunnerProvisionCmd.Flags().StringVar(&ciReleaseTag, "release-tag", "", "release tag bound to the signed checksum file")
 	ciRunnerFirewallApplyCmd.Flags().StringVar(&ciRunnerCIUser, "ci-user", ciRunnerAccount, "the CI account to confine")
 	ciRunnerStatusCmd.Flags().BoolVar(&ciRunnerJSON, "json", false, "print the raw supervisor status")
 }
@@ -165,6 +184,10 @@ func isCIRunnerCommand(cmd *cobra.Command) bool {
 type ciProvisionOptions struct {
 	WorkerUser string
 	MaxSlots   int
+	Rootfs     string
+	Checksums  string
+	Signature  string
+	ReleaseTag string
 }
 
 type ciServeOptions struct {
