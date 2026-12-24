@@ -145,7 +145,7 @@ func newFakeDevTools(t *testing.T) *fakeDevTools {
 				"result": map[string]any{"value": map[string]any{"x": 10, "y": 10, "top": 0, "left": 0, "scrollable": true, "url": "http://app.test/", "ready": "complete", "title": "t", "text": id, "value": "v", "label": "V"}},
 			}
 			if msg.Method == "Page.getFrameTree" {
-				result["frameTree"] = map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}
+				result["frameTree"] = map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader", "url": f.pageURL(id)}}
 			}
 			if msg.Method == "Page.addScriptToEvaluateOnNewDocument" {
 				result["identifier"] = "synthetic"
@@ -176,6 +176,17 @@ func (f *fakeDevTools) set(pages ...[2]string) {
 			"webSocketDebuggerUrl": fmt.Sprintf("ws://127.0.0.1:%d/devtools/page/%s", f.port, p[0]),
 		})
 	}
+}
+
+func (f *fakeDevTools) pageURL(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.pages {
+		if p["id"] == id {
+			return p["url"]
+		}
+	}
+	return ""
 }
 
 func (f *fakeDevTools) closedIDs() []string {
