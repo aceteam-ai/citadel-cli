@@ -17,7 +17,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -51,6 +53,22 @@ func ExistingGPURAMOverride(servicesDir, name string) string {
 		return p
 	}
 	return ""
+}
+
+// reConditionalMemLimit matches the embedded engines' manifest memory-cap
+// interpolation (citadel-cli#2171, services/memory_limit.go), which resolves
+// to 0 (no limit) unless the manifest sets memory_limit. This package cannot
+// import services (services' own tests import catalog), so the shape is
+// repeated here; TestConditionalMemLimitAgreesWithServices pins that the two
+// agree.
+var reConditionalMemLimit = regexp.MustCompile(`^\$\{CITADEL_[A-Z0-9_]+_MEM_LIMIT:-0\}$`)
+
+// isConditionalMemLimit reports whether a base mem_limit value is that
+// interpolation. It is not an explicit prior choice: the start path skips this
+// override when the manifest does set a cap, so here it means "uncapped".
+func isConditionalMemLimit(v any) bool {
+	s, ok := v.(string)
+	return ok && reConditionalMemLimit.MatchString(strings.TrimSpace(s))
 }
 
 // GenerateGPUMemoryOverride builds a compose override that sets ONLY
@@ -102,7 +120,7 @@ func GenerateGPUMemoryOverride(baseComposeYAML string, memLimitBytes int64, host
 		if !hostHasGPU || !serviceRequestsGPU(base) {
 			continue
 		}
-		if _, set := base["mem_limit"]; set {
+		if v, set := base["mem_limit"]; set && !isConditionalMemLimit(v) {
 			continue // base (or an earlier override) already declares its own choice
 		}
 		out[name] = map[string]any{"mem_limit": fmt.Sprintf("%db", memLimitBytes)}
