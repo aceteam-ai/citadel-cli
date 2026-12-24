@@ -115,7 +115,7 @@ func TestSelfProvisioningEnginesMatchTheirComposeFiles(t *testing.T) {
 // turn a required download into a silent success and leave the engine starting
 // against weights that were never fetched.
 func TestPullEnginesAreNotOnTheSkipList(t *testing.T) {
-	for _, engine := range []string{"ollama", "vllm", "llamacpp", "bonsai"} {
+	for _, engine := range []string{"ollama", "vllm", "llamacpp", "llamampere", "bonsai"} {
 		if _, bad := selfProvisioningEngines[engine]; bad {
 			t.Errorf("%q has a real pull implementation and must not be on the self-provisioning list", engine)
 		}
