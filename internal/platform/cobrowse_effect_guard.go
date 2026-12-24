@@ -331,10 +331,11 @@ func (w *effectWatcher) readLoop() {
 				FrameID      string `json:"frameId"`
 				ResourceType string `json:"resourceType"`
 				Request      struct {
-					Method      string `json:"method"`
-					URL         string `json:"url"`
-					PostData    string `json:"postData"`
-					HasPostData bool   `json:"hasPostData"`
+					Method      string                     `json:"method"`
+					URL         string                     `json:"url"`
+					PostData    string                     `json:"postData"`
+					HasPostData bool                       `json:"hasPostData"`
+					Headers     map[string]json.RawMessage `json:"headers"`
 				} `json:"request"`
 			}
 			if json.Unmarshal(msg.Params, &p) != nil || p.RequestID == "" {
@@ -344,6 +345,7 @@ func (w *effectWatcher) readLoop() {
 			root, known := rootFrame[msg.SessionID]
 			facts := effectguard.RequestFacts{
 				Method: p.Request.Method, URL: p.Request.URL, ResourceType: p.ResourceType,
+				ContentType:   effectContentType(p.Request.Headers),
 				HasBody:       p.Request.HasPostData || p.Request.PostData != "",
 				TopLevel:      p.ResourceType == "Document" && targetType[msg.SessionID] == "page" && p.FrameID == root,
 				TopLevelKnown: known && p.FrameID != "" && p.ResourceType != "", GrantedSites: w.session.effectSites,
@@ -391,6 +393,21 @@ func (w *effectWatcher) readLoop() {
 			}
 		}
 	}
+}
+
+func effectContentType(headers map[string]json.RawMessage) string {
+	var contentType string
+	found := false
+	for name, raw := range headers {
+		if !strings.EqualFold(name, "Content-Type") {
+			continue
+		}
+		if found || json.Unmarshal(raw, &contentType) != nil {
+			return ""
+		}
+		found = true
+	}
+	return contentType
 }
 
 func (w *effectWatcher) generation() uint64 {
@@ -488,6 +505,30 @@ func browserInternalPausedTarget(targetType, rawURL string) bool {
 // ErrEffectNoViewer refuses a decision that does not come from an attached
 // viewer.
 var ErrEffectNoViewer = errors.New("held effect decision requires an attached viewer")
+
+// ViewerHeldEffects returns a separate preview only while the current session
+// has an attached viewer and a healthy guard. SessionStatus and audit never
+// call this method and retain their origin-only held summaries.
+func (m *CobrowseSessionManager) ViewerHeldEffects(sessionID string) ([]effectguard.ViewerHeldRequest, bool) {
+	m.mu.Lock()
+	s := m.sessions[sessionID]
+	m.mu.Unlock()
+	if s == nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.effectWatcher
+	if s.state != SessionAttached || s.proc == nil || s.effectGap || s.explicitHandoff || w == nil || w.closed.Load() || !w.armed.Load() {
+		return nil, false
+	}
+	select {
+	case <-s.proc.exited:
+		return nil, false
+	default:
+	}
+	return w.table.ViewerList(time.Now(), s.generation), true
+}
 
 // HumanDecideEffect resolves one browser-paused request. It is the only way a
 // held effect is released, and its only caller is the viewer stream adapter

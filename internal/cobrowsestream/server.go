@@ -95,6 +95,13 @@ type EffectDecisionSession interface {
 	DecideHeldEffect(id, effectID string, allow bool) (reason string)
 }
 
+// HeldEffectSession reports the live, redacted browser holds to an attached
+// viewer. A missing or inactive guard returns an empty offer.
+type HeldEffectSession interface {
+	Session
+	HeldEffects(id string) HeldEffectMessage
+}
+
 // TargetSnapshot is the pages of a session at one moment.
 type TargetSnapshot struct {
 	Active string
