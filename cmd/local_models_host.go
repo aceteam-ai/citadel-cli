@@ -10,15 +10,19 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
+	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/spf13/cobra"
 )
 
 // The per-user model host (#2153): `local models start` spawns the hidden
 // `local models serve`, which supervises the engine and serves the endpoint
-// until `local models stop`.
+// until `local models stop`. `--keep` brings it back at sign-in through the
+// per-user worker launcher (startKeptModelHost).
 
 var (
+	localModelsKeep       bool
 	localModelsStatusJSON bool
 )
 
@@ -62,7 +66,8 @@ OpenAI-compatible endpoint that only this computer can reach and that needs an
 API key. No AceTeam account is needed.
 
 An unused model leaves memory after --idle-timeout and loads again on the next
-request. It does not come back after you sign out or restart.`,
+request. It does not come back after you sign out or restart, unless you use
+--keep.`,
 	Args:         cobra.ExactArgs(1),
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -78,6 +83,14 @@ request. It does not come back after you sign out or restart.`,
 		connection, err := startModelHost(cmd.Context(), dir, choice)
 		if err != nil {
 			return err
+		}
+		if localModelsKeep {
+			err = keepModel(dir, choice)
+		} else {
+			err = forgetKeptModel(dir)
+		}
+		if err != nil {
+			return fmt.Errorf("the model is starting, but its sign-in setting was not saved: %w", err)
 		}
 		_, err = fmt.Fprintf(cmd.OutOrStdout(),
 			"Loading %s in the background.\nEndpoint: %s/v1\nAPI key file: %s\nSee progress with 'citadel local models status' and stop it with 'citadel local models stop'.\n",
@@ -148,7 +161,7 @@ func shutdownModelHost(ctx context.Context, dir string, connection *localmodels.
 
 var localModelsStopCmd = &cobra.Command{
 	Use:          "stop",
-	Short:        "Stop the running local model",
+	Short:        "Stop the running local model and forget --keep",
 	Args:         cobra.NoArgs,
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, _ []string) error {
@@ -162,6 +175,9 @@ var localModelsStopCmd = &cobra.Command{
 				return err
 			}
 		}
+		if err := forgetKeptModel(dir); err != nil {
+			return err
+		}
 		message := "No local model is running."
 		if connection != nil {
 			message = "Stopped " + connection.Model + "."
@@ -171,7 +187,8 @@ var localModelsStopCmd = &cobra.Command{
 	},
 }
 
-// stopModelHostForReplace stops a running host. The Windows installer calls 'citadel worker stop' before it replaces
+// stopModelHostForReplace stops a running host but keeps the user's --keep
+// choice. The Windows installer calls 'citadel worker stop' before it replaces
 // or removes the binary, which a running host would hold open.
 func stopModelHostForReplace(ctx context.Context, dir string, out io.Writer) error {
 	connection, err := localmodels.FindHost(dir)
@@ -211,8 +228,9 @@ var localModelsUnloadCmd = &cobra.Command{
 type modelHostReport struct {
 	Running bool `json:"running"`
 	*localmodels.HostStatus
-	Endpoint string `json:"endpoint,omitempty"`
-	KeyFile  string `json:"key_file,omitempty"`
+	Endpoint     string `json:"endpoint,omitempty"`
+	KeyFile      string `json:"key_file,omitempty"`
+	StartsAtSign bool   `json:"starts_at_sign_in"`
 }
 
 var localModelsStatusCmd = &cobra.Command{
@@ -227,6 +245,13 @@ var localModelsStatusCmd = &cobra.Command{
 			return err
 		}
 		var report modelHostReport
+		if kept, err := localmodels.LoadKeptModel(dir); err != nil {
+			return err
+		} else if kept != nil {
+			exe, _ := citadelExecutable()
+			entry, err := userAutostartStatus(exe)
+			report.StartsAtSign = err == nil && entry.Set && entry.PointsAtThis && !entry.DisabledByUser
+		}
 		if connection != nil {
 			st, err := connection.Status(cmd.Context())
 			if err != nil {
@@ -259,9 +284,83 @@ func printModelHostReport(out io.Writer, report modelHostReport) error {
 	case report.State == localmodels.HostUnloaded:
 		state += ". The next request loads it"
 	}
-	_, err := fmt.Fprintf(out, "Model: %s\nState: %s\nEndpoint: %s\nAPI key file: %s\n",
-		report.Model, state, report.Endpoint, report.KeyFile)
+	atSignIn := "no"
+	if report.StartsAtSign {
+		atSignIn = "yes"
+	}
+	_, err := fmt.Fprintf(out, "Model: %s\nState: %s\nEndpoint: %s\nAPI key file: %s\nStarts at sign-in: %s\n",
+		report.Model, state, report.Endpoint, report.KeyFile, atSignIn)
 	return err
+}
+
+// Seams over the one per-user sign-in entry and this PC's enrollment.
+var (
+	userAutostartStatus = service.UserAutostart
+	enableModelSignIn   = func(exe string) error {
+		return enableUserAutostart(exe, autostartExeOwnership, service.EnableUserAutostart)
+	}
+	disableModelSignIn = service.DisableUserAutostart
+	pcIsEnrolled       = network.HasState
+)
+
+// keepModel records the model and makes sure the sign-in entry that starts the
+// per-user launcher exists. There is one entry for the worker and the model
+// host, so uninstall and disconnect already know how to remove it.
+func keepModel(dir string, choice localmodels.KeptModel) error {
+	previous, err := localmodels.LoadKeptModel(dir)
+	if err != nil {
+		return err
+	}
+	choice.AddedAutostart = previous != nil && previous.AddedAutostart
+	exe, err := citadelExecutable()
+	if err != nil {
+		return err
+	}
+	entry, err := userAutostartStatus(exe)
+	if err != nil {
+		return err
+	}
+	if !entry.Set || !entry.PointsAtThis {
+		if err := enableModelSignIn(exe); err != nil {
+			return err
+		}
+		choice.AddedAutostart = choice.AddedAutostart || !entry.Set
+	}
+	return localmodels.SaveKeptModel(dir, choice)
+}
+
+// forgetKeptModel undoes keepModel. The sign-in entry goes only when keeping a
+// model created it and this PC has no worker that uses it by now.
+func forgetKeptModel(dir string) error {
+	kept, err := localmodels.LoadKeptModel(dir)
+	if err != nil {
+		return err
+	}
+	if kept != nil && kept.AddedAutostart && !pcIsEnrolled() {
+		if err := disableModelSignIn(); err != nil {
+			return err
+		}
+	}
+	return localmodels.ForgetKeptModel(dir)
+}
+
+// startKeptModelHost is the sign-in half of --keep, run by the per-user worker
+// launcher. It reports whether that is all the launcher has to do: a PC with a
+// kept model and no AceTeam registration has no worker to run.
+func startKeptModelHost(ctx context.Context, out io.Writer) (only bool) {
+	dir := modelHostDir()
+	kept, err := localmodels.LoadKeptModel(dir)
+	if err != nil {
+		fmt.Fprintf(out, "Warning: %v\n", err)
+		return false
+	}
+	if kept == nil {
+		return false
+	}
+	if _, err := startModelHost(ctx, dir, *kept); err != nil {
+		fmt.Fprintf(out, "Warning: the kept local model did not start: %v\n", err)
+	}
+	return !pcIsEnrolled()
 }
 
 func init() {
@@ -271,6 +370,7 @@ func init() {
 		"model name to serve (default: derived from the file name)")
 	localModelsStartCmd.Flags().DurationVar(&localModelsIdleTimeout, "idle-timeout", localmodels.DefaultHostIdleTimeout,
 		"free the model's memory after this long without requests (negative: never)")
+	localModelsStartCmd.Flags().BoolVar(&localModelsKeep, "keep", false, "start this model again when you sign in")
 	localModelsStatusCmd.Flags().BoolVar(&localModelsStatusJSON, "json", false, "print the status as JSON")
 	localModelsCmd.AddCommand(localModelsStartCmd, localModelsStopCmd,
 		localModelsUnloadCmd, localModelsStatusCmd)

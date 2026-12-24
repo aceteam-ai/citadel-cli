@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
+	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/spf13/cobra"
 )
 
@@ -78,17 +79,22 @@ func fakeChatEngine(key string) http.Handler {
 }
 
 type hostFixture struct {
-	dir    string
-	spawns int
+	dir       string
+	spawns    int
+	autostart service.UserAutostartStatus
+	enrolled  bool
+	enableErr error
 }
 
-// newHostFixture isolates the model host state and replaces the detached start.
+// newHostFixture isolates the model host state and replaces the detached start,
+// the sign-in entry and the enrollment check.
 func newHostFixture(t *testing.T) *hostFixture {
 	t.Helper()
 	f := &hostFixture{}
 	state := filepath.Join(t.TempDir(), "local")
 	oldState, oldResolve, oldSpawn := localStateDir, resolveLocalModelServe, spawnModelHost
-	oldJSON, oldIdle := localModelsStatusJSON, localModelsIdleTimeout
+	oldStatus, oldEnable, oldDisable, oldEnrolled := userAutostartStatus, enableModelSignIn, disableModelSignIn, pcIsEnrolled
+	oldKeep, oldJSON, oldIdle := localModelsKeep, localModelsStatusJSON, localModelsIdleTimeout
 	localStateDir = func() string { return state }
 	f.dir = modelHostDir()
 	resolveLocalModelServe = func(_ *cobra.Command, file string) (string, string, string, error) {
@@ -118,10 +124,20 @@ func newHostFixture(t *testing.T) *hostFixture {
 		t.Cleanup(func() { _ = helper.Process.Kill(); <-exited })
 		return nil
 	}
-	localModelsStatusJSON, localModelsIdleTimeout = false, localmodels.DefaultHostIdleTimeout
+	userAutostartStatus = func(string) (service.UserAutostartStatus, error) { return f.autostart, nil }
+	enableModelSignIn = func(string) error {
+		if f.enableErr == nil {
+			f.autostart = service.UserAutostartStatus{Set: true, PointsAtThis: true}
+		}
+		return f.enableErr
+	}
+	disableModelSignIn = func() error { f.autostart = service.UserAutostartStatus{}; return nil }
+	pcIsEnrolled = func() bool { return f.enrolled }
+	localModelsKeep, localModelsStatusJSON, localModelsIdleTimeout = false, false, localmodels.DefaultHostIdleTimeout
 	t.Cleanup(func() {
 		localStateDir, resolveLocalModelServe, spawnModelHost = oldState, oldResolve, oldSpawn
-		localModelsStatusJSON, localModelsIdleTimeout = oldJSON, oldIdle
+		userAutostartStatus, enableModelSignIn, disableModelSignIn, pcIsEnrolled = oldStatus, oldEnable, oldDisable, oldEnrolled
+		localModelsKeep, localModelsStatusJSON, localModelsIdleTimeout = oldKeep, oldJSON, oldIdle
 	})
 	return f
 }
@@ -166,6 +182,9 @@ func TestLocalModelsHostCommandsAreRegistered(t *testing.T) {
 			t.Errorf("local models %s would run the online startup hooks", name)
 		}
 	}
+	if keep := localModelsStartCmd.Flags().Lookup("keep"); keep == nil || keep.DefValue != "false" {
+		t.Fatal("a model must not come back at sign-in by default")
+	}
 }
 
 func TestLocalModelsHostStartStatusUnloadStop(t *testing.T) {
@@ -193,7 +212,7 @@ func TestLocalModelsHostStartStatusUnloadStop(t *testing.T) {
 	out, err = runHostCommand(t, localModelsStatusCmd)
 	var report map[string]any
 	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report["running"] != true ||
-		report["model"] != "Example-7B" || report["state"] != "ready" {
+		report["model"] != "Example-7B" || report["state"] != "ready" || report["starts_at_sign_in"] != false {
 		t.Fatalf("status = %s, %v", out, err)
 	}
 	if strings.Contains(out, connection.Key) || strings.Contains(out, connection.ControlToken) {
@@ -217,21 +236,6 @@ func TestLocalModelsHostStartStatusUnloadStop(t *testing.T) {
 	}
 }
 
-func TestLocalModelsHostStopsForAnInstaller(t *testing.T) {
-	f := newHostFixture(t)
-	if _, err := runHostCommand(t, localModelsStartCmd, "a.gguf"); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 { // the second call finds nothing to stop
-		if err := stopModelHostForReplace(t.Context(), f.dir, io.Discard); err != nil {
-			t.Fatal(err)
-		}
-		if localmodels.HostPID(f.dir) != 0 {
-			t.Fatal("the host still runs")
-		}
-	}
-}
-
 func TestLocalModelsHostReplacesAFailedModel(t *testing.T) {
 	f := newHostFixture(t)
 	if _, err := runHostCommand(t, localModelsStartCmd, "broken.gguf"); err != nil {
@@ -246,5 +250,83 @@ func TestLocalModelsHostReplacesAFailedModel(t *testing.T) {
 	}
 	if c := f.waitState(t, localmodels.HostReady); c.Model != "small" {
 		t.Fatalf("running model = %s", c.Model)
+	}
+}
+
+func TestLocalModelsHostKeepIsOptInAndReversible(t *testing.T) {
+	f := newHostFixture(t)
+	if _, err := runHostCommand(t, localModelsStartCmd, "a.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := localmodels.LoadKeptModel(f.dir); kept != nil || err != nil || f.autostart.Set {
+		t.Fatalf("a plain start was kept: %+v, %v, %+v", kept, err, f.autostart)
+	}
+	localModelsKeep = true
+	if _, err := runHostCommand(t, localModelsStartCmd, "a.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := localmodels.LoadKeptModel(f.dir)
+	if err != nil || kept == nil || filepath.Base(kept.Path) != "a.gguf" || !kept.AddedAutostart || !f.autostart.Set {
+		t.Fatalf("kept = %+v, %v, %+v", kept, err, f.autostart)
+	}
+
+	// The installer's 'worker stop' stops the host but keeps the choice, and
+	// the sign-in launcher brings the model back.
+	if err := stopModelHostForReplace(t.Context(), f.dir, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if localmodels.HostPID(f.dir) != 0 {
+		t.Fatal("the host still runs")
+	}
+	if only := startKeptModelHost(t.Context(), io.Discard); !only {
+		t.Fatal("a PC with no registration has no worker to start")
+	}
+	f.waitState(t, localmodels.HostReady)
+	f.enrolled = true
+	if only := startKeptModelHost(t.Context(), io.Discard); only || f.spawns != 2 {
+		t.Fatalf("enrolled launcher: only = %v, spawns = %d", only, f.spawns)
+	}
+
+	// An enrolled PC's worker uses the same entry, so stop leaves it.
+	if _, err := runHostCommand(t, localModelsStopCmd); err != nil {
+		t.Fatal(err)
+	}
+	if kept, _ := localmodels.LoadKeptModel(f.dir); kept != nil || !f.autostart.Set {
+		t.Fatalf("after stop: kept = %+v, entry = %+v", kept, f.autostart)
+	}
+	if startKeptModelHost(t.Context(), io.Discard) || f.spawns != 2 {
+		t.Fatal("a forgotten model came back")
+	}
+}
+
+func TestLocalModelsHostForgetRemovesOnlyItsOwnSignInEntry(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		f := newHostFixture(t)
+		if err := prepareModelHostDir(f.dir); err != nil {
+			t.Fatal(err)
+		}
+		f.autostart = service.UserAutostartStatus{Set: existing, PointsAtThis: existing}
+		path, _ := filepath.Abs("a.gguf")
+		if err := keepModel(f.dir, localmodels.KeptModel{Path: path, Alias: "a"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := forgetKeptModel(f.dir); err != nil {
+			t.Fatal(err)
+		}
+		if f.autostart.Set != existing {
+			t.Errorf("entry existed = %v, after forget = %v", existing, f.autostart.Set)
+		}
+	}
+}
+
+func TestLocalModelsHostKeepFailureIsReported(t *testing.T) {
+	f := newHostFixture(t)
+	f.enableErr = errors.New("registry refused")
+	localModelsKeep = true
+	if _, err := runHostCommand(t, localModelsStartCmd, "a.gguf"); err == nil || !strings.Contains(err.Error(), "registry refused") {
+		t.Fatalf("start --keep = %v", err)
+	}
+	if kept, _ := localmodels.LoadKeptModel(f.dir); kept != nil {
+		t.Fatal("recorded a kept model with no sign-in entry")
 	}
 }
