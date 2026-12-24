@@ -10,7 +10,6 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -18,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/agentsprobe"
@@ -29,6 +27,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/clockstate"
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
+	"github.com/aceteam-ai/citadel-cli/internal/deskstream"
 	"github.com/aceteam-ai/citadel-cli/internal/footprint"
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
 	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
@@ -51,6 +50,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/service"
 	internalServices "github.com/aceteam-ai/citadel-cli/internal/services"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
+	"github.com/aceteam-ai/citadel-cli/internal/stopsignal"
 	"github.com/aceteam-ai/citadel-cli/internal/terminal"
 	"github.com/aceteam-ai/citadel-cli/internal/tlscert"
 	"github.com/aceteam-ai/citadel-cli/internal/tmux"
@@ -590,7 +590,9 @@ func runWork(cmd *cobra.Command, args []string) {
 	// force-exits immediately — so a misbehaving goroutine can never leave an
 	// orphaned node holding the VPN identity or the terminal-server port.
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	// stopsignal also delivers a Windows service Stop/Shutdown request here.
+	stopsignal.Notify(sigs)
+	defer stopsignal.Stop(sigs)
 	go func() {
 		<-sigs
 		fmt.Println("\n   - Received shutdown signal...")
@@ -1750,6 +1752,16 @@ func runWork(cmd *cobra.Command, args []string) {
 		}
 		return nvrHealthFrom(nvrMonitor.Snapshot())
 	}
+	// Radiology module Orthanc health (citadel-cli#1304). nil without the
+	// module; the provider then returns nil and NodeStatus.Radiology stays
+	// omitted. The heartbeat reads only the cached snapshot.
+	radiologyMonitor := newRadiologyHealthMonitor()
+	radiologyHealthFn := func() *status.RadiologyHealth {
+		if radiologyMonitor == nil {
+			return nil
+		}
+		return radiologyMonitor.Snapshot()
+	}
 	// Declared-integration monitor (citadel-cli#1598). Built lazily: with no
 	// declaration the provider returns nil and no goroutine starts. The monitor
 	// re-derives declarations from the provisioned-service registry and the
@@ -1852,6 +1864,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			Reservations:        reservationsFn,
 			GPUArbitration:      gpuArbitrationFn,
 			LaneActivity:        laneActivityFn,
+			HeavyRuns:           heavyRunActivity,
 			PairingDisplay:      pairingDisplayFn,
 			CacheReport:         cacheReportFn,
 			JobTypes:            jobTypesFn,
@@ -1859,6 +1872,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			AppPods:             appPodListings,
 			SandboxedModules:    sandboxedModuleCapability,
 			NVRHealth:           nvrHealthFn,
+			RadiologyHealth:     radiologyHealthFn,
 			CIStatus:            ciStatusFn,
 			// The status process may run as a different user than an interactive
 			// invoker. Advertise the same machine-level policy the worker enforces.
@@ -2229,6 +2243,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				Reservations:          reservationsFn,
 				GPUArbitration:        gpuArbitrationFn,
 				LaneActivity:          laneActivityFn,
+				HeavyRuns:             heavyRunActivity,
 				PairingDisplay:        pairingDisplayFn,
 				CacheReport:           cacheReportFn,
 				JobTypes:              jobTypesFn,
@@ -2236,6 +2251,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				AppPods:               appPodListings,
 				SandboxedModules:      sandboxedModuleCapability,
 				NVRHealth:             nvrHealthFn,
+				RadiologyHealth:       radiologyHealthFn,
 				CIStatus:              ciStatusFn,
 				PermissionsProvider:   loadNodePermissions,
 				DocumentParseDefault:  nodeDocumentParseDefault,
@@ -2386,6 +2402,7 @@ func runWork(cmd *cobra.Command, args []string) {
 					NodeID:          nodeName,
 					HeadscaleNodeID: headscaleNodeID,
 					StableNodeID:    resolveStableNodeID(),
+					Machine:         startupMachineReport(),
 					OrgID:           orgID,
 					AgentVersion:    Version,
 					DebugFunc:       Debug,
@@ -2449,6 +2466,11 @@ func runWork(cmd *cobra.Command, args []string) {
 						// at most one blocked goroutine, not one per tick.
 						apiPublisher.SetOnStatus(func(_ *status.NodeStatus) { go nvrMonitor.Reconcile(ctx) })
 					}
+					if radiologyMonitor != nil {
+						// Orthanc health probe (citadel-cli#1304), off the publish
+						// path; the monitor keeps one probe in flight.
+						apiPublisher.SetOnStatus(func(_ *status.NodeStatus) { go radiologyMonitor.Reconcile(ctx) })
+					}
 					if pulseStats != nil {
 						apiPublisher.SetStatsProvider(pulseStats.Latest)
 					}
@@ -2479,6 +2501,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				NodeID:          nodeName,
 				HeadscaleNodeID: headscaleNodeID,
 				StableNodeID:    resolveStableNodeID(),
+				Machine:         startupMachineReport(),
 				DeviceCode:      deviceCode,
 				AgentVersion:    Version,
 				ChannelOverride: workStatusChannel,
@@ -2514,6 +2537,11 @@ func runWork(cmd *cobra.Command, args []string) {
 					// the monitor's own one-in-flight guard -- same reasoning as
 					// the API-mode registration above.
 					redisPublisher.SetOnStatus(func(_ *status.NodeStatus) { go nvrMonitor.Reconcile(ctx) })
+				}
+				if radiologyMonitor != nil {
+					// Orthanc health probe (citadel-cli#1304); same reasoning as
+					// the API-mode registration above.
+					redisPublisher.SetOnStatus(func(_ *status.NodeStatus) { go radiologyMonitor.Reconcile(ctx) })
 				}
 				if pulseStats != nil {
 					redisPublisher.SetStatsProvider(pulseStats.Latest)
@@ -2960,6 +2988,16 @@ func runWork(cmd *cobra.Command, args []string) {
 			StripPrefix: false,
 			WebSocket:   true,
 		})
+
+		// H.264 desktop stream through the gateway (citadel-cli#501): loopback
+		// server, no raw mesh listener, same desktop gate as /vnc.
+		if gatewayPerms.Desktop {
+			if err := startGatewayH264(ctx, gw, deskstream.DefaultPort); err != nil {
+				fmt.Printf("   - H.264 stream unavailable (VNC only): %v\n", err)
+			} else {
+				fmt.Printf("   - H.264 stream: gateway %s -> 127.0.0.1:%d (loopback only)\n", deskstream.StreamPath, deskstream.DefaultPort)
+			}
+		}
 
 		// Expose provisioned MODULES on the mesh through the gateway
 		// (aceteam-ai/citadel-cli#447), driven entirely by the provisioned-service

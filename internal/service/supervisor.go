@@ -75,6 +75,13 @@ type SupervisorConfig struct {
 	// otherwise its image stays mapped from the renamed old file, and the next
 	// update cannot delete that file.
 	Handover func() bool
+	// RestartRequests, when set, delivers a request from outside the worker to
+	// restart it onto the binary now on disk (`citadel update install
+	// --restart`, citadel-cli#1900). The running worker is stopped gracefully
+	// and then handled like a restart-code exit (Handover, else a relaunch
+	// here), whatever its exit code and uptime. A request while waiting out a
+	// backoff ends the wait the same way.
+	RestartRequests <-chan struct{}
 }
 
 // RunSupervisor starts the worker and keeps it running until it exits 0 or ctx
@@ -106,12 +113,17 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 		started := clock.Now()
 		child, err := cfg.Start()
 		code := -1
+		requested := false
 		if err != nil {
 			logf("supervisor: could not start the worker: %v", err)
 		} else {
 			select {
 			case <-child.Done():
 				code = child.ExitCode()
+			case <-cfg.RestartRequests:
+				logf("supervisor: restart requested; stopping the worker so it starts again from the binary on disk")
+				stopSupervisedChild(child, clock, grace, logf)
+				requested = true
 			case <-ctx.Done():
 				stopSupervisedChild(child, clock, grace, logf)
 				return nil
@@ -121,6 +133,12 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 
 		var delay time.Duration
 		switch {
+		case requested:
+			// Checked before a clean exit: an interrupted worker usually exits 0.
+			backoff = base
+			if requestedRestart(cfg, logf) {
+				return nil
+			}
 		case err == nil && code == 0:
 			logf("supervisor: worker exited cleanly; not restarting")
 			return nil
@@ -153,11 +171,33 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 		if delay > 0 {
 			select {
 			case <-clock.After(delay):
+			case <-cfg.RestartRequests:
+				backoff = base
+				if requestedRestart(cfg, logf) {
+					return nil
+				}
 			case <-ctx.Done():
 				return nil
 			}
 		}
 	}
+}
+
+// requestedRestart finishes an outside restart request once no worker runs: it
+// hands over when a Handover is configured and reports whether this supervisor
+// must stop. Otherwise, or when the handover fails, the caller relaunches the
+// worker at once.
+func requestedRestart(cfg SupervisorConfig, logf func(string, ...any)) bool {
+	if cfg.Handover == nil {
+		logf("supervisor: restart requested; relaunching the worker")
+		return false
+	}
+	logf("supervisor: restart requested; handing over to a fresh supervisor")
+	if cfg.Handover() {
+		return true
+	}
+	logf("supervisor: handover failed; relaunching the worker here")
+	return false
 }
 
 // stopSupervisedChild interrupts the worker, waits up to grace, then kills it

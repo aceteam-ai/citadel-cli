@@ -124,6 +124,16 @@ is the path allowlist. The package has no logger and no network, `redact.Text` r
 before any clip, and an unsupported harness version sets `degraded` without echoing it.
 Its fixtures are synthetic. See `docs/session-transcript-reader.md`.
 
+`status.RadiologyMonitor` owns the radiology module's optional heartbeat health
+(citadel-cli#1304, C8 health half): an authenticated loopback `GET /system` with
+no proxy, no redirect and a bounded body, one probe in flight, driven from the
+heartbeat's `OnStatus` tick, with `Snapshot` the only thing the heartbeat reads.
+`radiologyReasons` is the closed set of reason tokens the block may carry, and the
+bridge is reported `absent`. `catalog.ReadModuleEnvValue` decides which module env
+file may be read for the secret. `cmd.newRadiologyHealthMonitor` gates it on the
+module. The FILE_READ_BYTES audit half is not built. Tests:
+`internal/status/radiology_test.go`.
+
 `status.collectCapacityMetrics` owns additive optional heartbeat placement
 signals and per-source unknown handling. `nativeCapacityProbes` owns the
 build-tagged OS readers; `TestCapacity*` exercises bounded procfs parsing and
@@ -1607,7 +1617,10 @@ acceptance against a live Qwen Code is pending; see `docs/lane-binding.md`.
 `laneinventory.piThread` owns which pi session a lane is bound to: only a full
 lowercase UUID given as the separate argument after `--session` or `--session-id`,
 and nothing for `--fork`, `--continue`, `--resume`, `--no-session`, `--session-dir`,
-`--agent-dir`, an id prefix, a path or a custom id. `sessiontranscript.piCandidates`
+`--agent-dir` anywhere in the line (pi strips it before parsing), a leading bare word
+(a subcommand or a message), an id prefix, a path or a custom id. `sessionIDArg`
+exempts that id from the argv scrub only when the detected harness is pi and only in
+the separate form. `sessiontranscript.piCandidates`
 finds the file by exact name (`<timestamp>_<id>.jsonl`) under the one allowed
 sessions directory, in bounded name listings, and `piAdapter` maps schema version 3.
 pi sets its own process title, which on Linux under Node can leave
@@ -1953,7 +1966,12 @@ MEETING_JOIN has its own finite #1505 budget instead of the long tier, so the
 resolved floor is also never below `meetingReclaimFloor` (the largest valid
 meeting STUCK point plus the margin; `TestResolveStalePendingReclaimFloor`
 pins it). A redelivered MEETING_JOIN (delivery count above 1) is refused
-terminally rather than rejoined. Consequence: a crashed node's pending jobs
+terminally rather than rejoined. In API mode the same guard reads the
+proxy's optional message-level `deliveryCount` (`redisapi.deliveryAttempts`
+owns its parsing; `APISource.convertJob` maps it to `Metadata.Attempts`, never
+`MaxAttempts`). Absent or malformed reads as unknown and fails open, so the
+guard does nothing until the proxy sends the field (#1525,
+`TestAPIModeMeetingRedeliveryGuard`). Consequence: a crashed node's pending jobs
 now wait roughly 10.5h, not 4h10m, before a self-claim.
 
 With this in place: every job type with a BOUNDED per-job watchdog is
@@ -2172,6 +2190,15 @@ fleet unit is also covered. If a selected `systemd-run` fails at execution time,
 creation re-inspects the name and retries the exact atomic create+mark+lease
 queue directly only when no session exists. A racing unmarked session remains a
 collision, and a racing marked session is identity-bound before renewal.
+
+`cmd.ccApplyPermissionToggle` owns what a Control Center Built-in Services
+toggle does in the running process (citadel-cli#1502): Console starts or stops
+the terminal listener, Desktop the VNC and H.264 listeners, Shell and Files are
+already live because their job gates read the permission per job, and anything
+else is reported as restart pending. `ccSurfaceMu` serializes it with
+`ccStartPermittedSurfaces` (the network-connect start). The Control Center
+worker still has no status server, so remote introspection tools do not reach
+it.
 
 **Key Packages:**
 - **`internal/terminal/server.go`**: WebSocket server with rate limiting
@@ -2867,6 +2894,13 @@ until a release pins the engine image, so it refuses today. It runs only with
 the engine takes an endpoint and a per-run bridge forwarder exists. See
 `docs/local-flow-run.md` for the engine contract, binding and activation gates.
 
+`cmd.templateStepLog` owns the bounded RUN_JOB_TEMPLATE step log every result
+carries (#1445); `cmd.signTemplateStepsBinding` signs its hash, tied to the
+receipt's own signature, with the receipt's key, because the step hash is not a
+v2 receipt field. A failed run returns `worker.TemplateRunError`, which unwraps
+to the original error. The hash and verifier recipe are in
+`docs/run-job-template-contract.md`; tests in `cmd/run_job_template_steps_test.go`.
+
 `cmd/run_job_template_ops.go` remains the workspace/hash/receipt adapter;
 `cmd/template_builtin_papercraft.go`, `template_builtin_audio_mix.go`,
 `template_builtin_papercraft_scene.go`, `template_builtin_papercraft_scene_v2.go`
@@ -3510,6 +3544,26 @@ structs (the field-drop failure mode); `TestUpdateManifest_PreservesExtraArgs`
 pins it. `citadel services` and `citadel status` show the effective list or the
 refusal (`extraArgsSummary`). A change only applies at the next start: an
 already-running container is not recreated for an `extra_args` edit.
+
+### Per-service memory cap (citadel-cli#2171)
+
+`services.ParseMemoryLimit` owns which manifest `memory_limit:` values a
+service may set (the services in `memoryLimitEnv` only) and
+`services.MemoryLimitComposeEnv` turns it into one `CITADEL_<SVC>_MEM_LIMIT`
+entry, explicitly empty when unset, so an ambient value cannot cap or uncap an
+engine. The templates read that one variable for both `mem_limit` and
+`memswap_limit`, so a capped engine has no swap and an unset one resolves to 0
+(no limit). Because that interpolation is not a limit by itself,
+`compose.RequiredLimitControllers` and `catalog.GenerateGPUMemoryOverride` do
+not count it (`services.IsConditionalMemoryLimit`, and the catalog copy pinned
+by `TestConditionalMemLimitAgreesWithServices`); the strict start paths add the
+memory controller with `compose.WithMemoryController` when the manifest sets a
+cap, and `applyRAMIsolation` derives no ceiling then, so the manifest cap wins.
+The compose-up sites are the same as for `extra_args`, and a stale or
+hand-edited file is upgraded or refused through `ComposeConsumesMemoryLimit`.
+The field is modeled in `cmd/manifest.go` and both `internal/jobs` manifest
+structs. Tests: `services/memory_limit_test.go`, `cmd/service_memory_limit_test.go`,
+`internal/jobs/memory_limit_test.go`, `internal/compose/memory_limit_test.go`.
 
 ### llama.cpp engine image pin (citadel-cli#2202, slice of #2171)
 
@@ -4760,6 +4814,21 @@ concurrent first opens). Fixtures come from `doctexttest`; the safety bounds are
 pinned by `child_test.go` and `doctext_test.go`, and any test package that
 indexes PDFs needs a `TestMain` calling `RunChildIfRequested`.
 
+### Heavy slot: `citadel run --class heavy -- <command>` (citadel-cli#2181)
+
+`heavyslot.Slots.Acquire` owns who may run a heavy command now: one OS file
+lock per slot under `network.HeavySlotsDir`, so concurrent heavy runs on one
+host queue instead of stacking, and a crashed holder's slot is freed by the
+kernel. `heavyslot.ResolveCount` owns the slot count (`CITADEL_HEAVY_SLOTS`,
+refused rather than defaulted when malformed). `heavyslot.Execute` returns the
+command's own exit code (128 plus the signal for a killed one) and appends a
+record to `heavyslot.Journal`, which carries the program's base name only,
+never argv. Peak memory is the kernel's rusage max RSS of the command, labeled
+by `peak_memory_source`; it is not a per-run cgroup figure yet. The worker
+heartbeat reads the journal through `cmd.heavyRunActivity` into
+`NodeStatus.HeavyRuns`. Locks are POSIX only; other platforms refuse. Tests:
+`internal/heavyslot`, `cmd/run_heavy_test.go`.
+
 ### Job-scoped GPU reserve/evict/restore (citadel #832)
 
 `internal/jobs.ServiceHandler.Reserve` / `.Release` / `.ReconcileOrphanedReservations`
@@ -5623,6 +5692,22 @@ on gating to keep it harmless.
 `TestWorkerState_SnapshotInFlightPairingIsConsistent` (`state_test.go`) pins
 the resulting invariant (`InFlight>0 <=> OldestInFlightAt!=nil`, and the
 `Executing` analogue) under concurrent writers.
+
+### Cloned-machine detection (citadel-cli#2432, node half)
+
+`machineclone.Compare` owns whether this machine is the one that enrolled its
+credential: only identifiers both sides could read count, a differing hardware
+UUID or OS machine id is a mismatch, and MAC addresses decide only when neither
+id is comparable. `platform.ReadMachineIdentifiers` owns which identifiers are
+read. `cmd.recordEnrollmentMachine` writes the record at every enrollment
+(`saveDeviceConfigToDir`); `cmd.workerMachineReport` records it on a pre-#2432
+node's first worker start, backfills it on a match and never rewrites it on a
+mismatch. The heartbeat's `machine` block carries the fingerprint, a
+per-process `instance_id` and the verdict; `citadel status` prints the banner
+(`printCloneBanner`, read only). A byte-for-byte clone on identical virtual
+hardware matches locally, so seeing two live instance ids for one credential
+and refusing jobs to one copy is the backend's job and is not built here.
+Tests: `internal/machineclone`, `cmd/machine_clone_test.go`.
 
 ### Node self-identity and the missing numeric fabric ID (`citadel whoami`, aceteam #8139)
 
@@ -6776,6 +6861,17 @@ PYTHON=~/.venvs/winrm/bin/python3 ./scripts/windows-e2e-test.sh \
 - Packages using `.zip` instead of `.tar.gz`
 - Cross-compilation: `GOOS=windows GOARCH=amd64 go build -o citadel.exe`
 - Release artifacts: `citadel_VERSION_windows_amd64.zip`
+
+### H.264 desktop stream in work mode (citadel-cli#501, first slice)
+
+`cmd.startGatewayH264` owns the work-mode H.264 stream: with the desktop
+permission on, it starts a loopback `deskstream.Server` marked `GatewayOnly`
+and routes the gateway's `deskstream.StreamPath` to it, so the stream rides
+the gateway's TLS, desktop permission and passcode like `/vnc`, with no raw
+mesh listener. A `GatewayOnly` server counts toward `deskstream.GatewayServing`
+(heartbeat `h264_gateway`), never `deskstream.Serving` (heartbeat `h264`,
+which means the raw mesh port the control center binds). Not done: the
+platform viewer using `h264_gateway`, and a macOS VNC provider or status.
 
 ### Desktop jobs and Windows session 0 (citadel-cli#1602, first slice)
 

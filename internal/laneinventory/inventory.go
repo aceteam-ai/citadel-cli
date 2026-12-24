@@ -329,13 +329,27 @@ var piValueOptions = map[string]bool{
 //   - --session and --session-id together, or either with --continue or
 //     --resume, is an error in pi;
 //   - --agent-dir and --session-dir read another store than the one the
-//     reader opens.
+//     reader opens. pi removes --agent-dir and its value from the line before
+//     it parses anything else, so the value after an option such as --model
+//     can be a later word; an --agent-dir anywhere in the line, in any
+//     spelling, binds nothing rather than guessing that shift;
+//   - a bare word first is either a pi subcommand (install, remove and the
+//     like, which open no session) or a message; neither is told apart here,
+//     so it binds nothing. A message after the options is unaffected.
 //
 // A --session id that exists only under another working directory is offered
 // as a fork at a prompt, and a session can be switched inside the program
 // (/resume, /new, /fork). Neither is visible here, so a bound id can name the
 // parent of the live session.
 func piThread(args []string) string {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") && !strings.HasPrefix(args[0], "@") {
+		return ""
+	}
+	for _, arg := range args {
+		if arg == "--agent-dir" || strings.HasPrefix(arg, "--agent-dir=") {
+			return ""
+		}
+	}
 	var session, sessionID string
 	var haveSession, haveSessionID, refuse bool
 	for i := 0; i < len(args); i++ {
@@ -376,9 +390,6 @@ func piThread(args []string) string {
 				i++
 			}
 		case piValueOptions[arg]:
-			if arg == "--agent-dir" {
-				refuse = true
-			}
 			if i+1 < len(args) {
 				i++
 			}
@@ -421,12 +432,13 @@ func qwenOptionName(arg string) string {
 }
 
 func argvSecrets(argv []string) []string {
+	harness, _ := Detect(argv)
 	var result []string
 	for i, arg := range argv {
-		if key, value, ok := strings.Cut(arg, "="); ok && redact.IsSensitiveName(key) && key != "--session-id" && !sessionIDArg(key, value) && value != "" {
+		if key, value, ok := strings.Cut(arg, "="); ok && redact.IsSensitiveName(key) && key != "--session-id" && !opencodeSessionArg(key, value) && value != "" {
 			result = append(result, value)
 		}
-		if strings.HasPrefix(arg, "-") && redact.IsSensitiveName(arg) && arg != "--session-id" && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") && !sessionIDArg(arg, argv[i+1]) {
+		if strings.HasPrefix(arg, "-") && redact.IsSensitiveName(arg) && arg != "--session-id" && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") && !sessionIDArg(harness, arg, argv[i+1]) {
 			result = append(result, argv[i+1])
 		}
 	}
@@ -441,11 +453,14 @@ func opencodeSessionArg(option, value string) bool {
 	return (option == "--session" || option == "-s") && opencodeSession.MatchString(value)
 }
 
-// sessionIDArg reports whether an option and value are a session flag holding
-// an exact session id: opencode's, or pi's --session with a lowercase UUID.
-// Such a value is an identifier the inventory reports, not a credential.
-func sessionIDArg(option, value string) bool {
-	return opencodeSessionArg(option, value) || (option == "--session" && piSession.MatchString(value))
+// sessionIDArg reports whether an option and its separate value are a session
+// flag holding an exact session id: opencode's, or, only when the detected
+// harness is pi, pi's --session with a lowercase UUID. Such a value is an
+// identifier the inventory reports, not a credential. pi has no
+// "--session=<id>" form, so that spelling is never exempt for pi, and another
+// program's --session value is scrubbed whatever it looks like.
+func sessionIDArg(harness, option, value string) bool {
+	return opencodeSessionArg(option, value) || (harness == "pi" && option == "--session" && piSession.MatchString(value))
 }
 
 func clean(text string, secrets []string) string {

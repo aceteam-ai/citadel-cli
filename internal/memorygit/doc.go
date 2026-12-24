@@ -92,8 +92,25 @@
 // rejects a missing or different value. This is prepared source evidence, not
 // proof that an installed Git version implements the variable or native
 // partial-clone acceptance. See https://git-scm.com/docs/git for its contract.
-// Provisioning, attribute-source policy, paired identity and activation remain
+// Provisioning, paired identity and activation remain
 // separately reviewed gates. No lazy fetch is run to validate this source.
+//
+// # Minimum Git version and argv defenses (#1436, partial)
+//
+// The runner requires Git 2.44 or newer. Git before 2.44 silently ignores
+// GIT_NO_LAZY_FETCH, so the fixed argv also passes the global --no-lazy-fetch
+// option: an older Git rejects it (exit 129) and every request fails closed
+// with git_failed rather than losing the defense. The argv also passes
+// --attr-source with Git's SHA-1 empty tree (supported since 2.42), so a
+// committed .gitattributes cannot select diff drivers, textconv or filters,
+// including where attr.tree would read HEAD in a bare repository. The
+// repository's info/attributes stays subject to the existing metadata checks
+// and core.attributesFile=/dev/null. A SHA-256 repository cannot resolve that
+// tree and fails closed. The fake child argv fixture rejects either option
+// missing; tests that run the installed Git skip on an older Git locally and
+// fail under CI. Refusing include.path in .git/config and shadowing of short
+// hex revisions by hex-named refs remain open, as do provisioning and
+// registration.
 //
 // The first runner supports Linux only and fails closed elsewhere. It requires
 // a node-owned repository with a private .git directory and no metadata

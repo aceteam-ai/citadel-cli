@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
+	"github.com/aceteam-ai/citadel-cli/internal/machineclone"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/pulse"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
@@ -35,6 +36,7 @@ type APIPublisher struct {
 	nodeID          string
 	headscaleNodeID string // Headscale numeric node ID (e.g., "758")
 	stableNodeID    string // durable machine-convergent identity fingerprint (#1235)
+	machine         *machineclone.Report
 	orgID           string
 	agentVersion    string // citadel-cli binary version, reported as agent_version
 	interval        time.Duration
@@ -172,6 +174,8 @@ type APIPublisherConfig struct {
 	HeadscaleNodeID string
 	// StableNodeID is the durable machine-convergent identity fingerprint (#1235).
 	StableNodeID string
+	// Machine is the clone-detection block sent on every heartbeat (#2432).
+	Machine *machineclone.Report
 
 	// OrgID is the organization ID for channel scoping (required for API mode)
 	OrgID string
@@ -224,6 +228,7 @@ func NewAPIPublisher(cfg APIPublisherConfig, collector *status.Collector) (*APIP
 		nodeID:          cfg.NodeID,
 		headscaleNodeID: cfg.HeadscaleNodeID,
 		stableNodeID:    cfg.StableNodeID,
+		machine:         cfg.Machine,
 		orgID:           cfg.OrgID,
 		agentVersion:    cfg.AgentVersion,
 		interval:        cfg.Interval,
@@ -322,6 +327,7 @@ func (p *APIPublisher) publishStatus(ctx context.Context) error {
 		NodeID:          p.nodeID,
 		HeadscaleNodeID: p.headscaleNodeID,
 		StableNodeID:    p.stableNodeID,
+		Machine:         p.machine,
 		Status:          nodeStatus,
 		Permissions:     p.currentPermissions(),
 		AgentVersion:    p.agentVersion,

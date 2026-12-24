@@ -166,7 +166,9 @@ var serviceRestartDelay = 500 * time.Millisecond
 // --background`, citadel-cli#1867) is the other such manager; it is recognised
 // by an explicit, verified check, never by faking INVOCATION_ID.
 func managedByServiceManager() bool {
-	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != "" || supervisedByUserSupervisor()
+	// A Windows service counts too: a non-zero exit runs the SCM's restart
+	// recovery action that install configures (citadel-cli#1579).
+	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != "" || supervisedByUserSupervisor() || update.ServiceControlManaged()
 }
 
 // agentWorkerRestart is the break-glass remote restart behind
