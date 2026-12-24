@@ -803,27 +803,17 @@ func (cc *ControlCenter) executeServiceUninstall() {
 		return
 	}
 
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "linux":
-		cmd = exec.Command("sudo", exePath, "service", "uninstall")
-	case "darwin":
-		cmd = exec.Command(exePath, "service", "uninstall")
-	case "windows":
-		cmd = exec.Command(exePath, "service", "uninstall")
-	default:
+	argv := serviceCommandArgv(runtime.GOOS, exePath, "uninstall", platform.IsRoot())
+	if argv == nil {
 		cc.AddActivity("error", "Platform not supported")
 		return
 	}
 
-	output, err := cmd.CombinedOutput()
+	output, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
 	if err != nil {
 		cc.AddActivity("error", fmt.Sprintf("Uninstall failed: %v", err))
-		if len(output) > 0 {
-			lines := strings.Split(string(output), "\n")
-			if len(lines) > 0 && lines[0] != "" {
-				cc.AddActivity("error", lines[0])
-			}
+		for _, line := range commandFailureLines(output) {
+			cc.AddActivity("error", line)
 		}
 		return
 	}
@@ -842,35 +832,68 @@ func (cc *ControlCenter) executeServiceInstall() {
 		return
 	}
 
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "linux":
-		// Requires sudo on Linux
-		cmd = exec.Command("sudo", exePath, "service", "install")
-	case "darwin":
-		cmd = exec.Command(exePath, "service", "install")
-	case "windows":
-		cmd = exec.Command(exePath, "service", "install")
-	default:
+	argv := serviceCommandArgv(runtime.GOOS, exePath, "install", platform.IsRoot())
+	if argv == nil {
 		cc.AddActivity("error", "Platform not supported")
 		return
 	}
 
-	output, err := cmd.CombinedOutput()
+	output, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
 	if err != nil {
 		cc.AddActivity("error", fmt.Sprintf("Install failed: %v", err))
-		if len(output) > 0 {
-			// Log first line of output
-			lines := strings.Split(string(output), "\n")
-			if len(lines) > 0 && lines[0] != "" {
-				cc.AddActivity("error", lines[0])
-			}
+		for _, line := range commandFailureLines(output) {
+			cc.AddActivity("error", line)
 		}
 		return
 	}
 
 	cc.AddActivity("success", "Citadel service installed successfully")
 	cc.AddActivity("info", "Service will start automatically on boot")
+}
+
+// serviceCommandArgv builds the argv the Control Center runs for
+// `citadel service install|uninstall` (#1501). On Linux the Control Center
+// installs the system unit, so install always carries --system: a root TUI
+// runs the binary directly and a non-root one goes through sudo. Without
+// --system an elevated install could pick a user unit root cannot load.
+// Returns nil on an unsupported platform.
+func serviceCommandArgv(goos, exePath, verb string, isRoot bool) []string {
+	switch goos {
+	case "linux":
+		argv := []string{exePath, "service", verb}
+		if verb == "install" {
+			argv = append(argv, "--system")
+		}
+		if isRoot {
+			return argv
+		}
+		return append([]string{"sudo"}, argv...)
+	case "darwin", "windows":
+		return []string{exePath, "service", verb}
+	}
+	return nil
+}
+
+// maxFailureLines bounds how much of a failed command's output reaches the
+// activity log.
+const maxFailureLines = 12
+
+// commandFailureLines returns the trailing non-empty lines of a failed
+// command's combined output. The cause is usually printed last, after
+// progress lines such as "Created unit file", so logging only the first line
+// can hide it (#1501).
+func commandFailureLines(output []byte) []string {
+	var lines []string
+	for _, line := range strings.Split(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) > maxFailureLines {
+		lines = lines[len(lines)-maxFailureLines:]
+	}
+	return lines
 }
 
 // isServiceInstalled checks if citadel is installed as a system service.
