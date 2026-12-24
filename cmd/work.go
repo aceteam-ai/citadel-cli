@@ -771,6 +771,9 @@ func runWork(cmd *cobra.Command, args []string) {
 		// single-worker precondition: two workers must not race one wake.
 		if workerLockHeld {
 			reconcileContainerSessions(network.GetNodeConfigDir())
+			// Host-mode declarations (#1165 S2): start enabled holders a
+			// reboot or user-manager restart removed, stop disabled ones.
+			reconcileDeclaredHostSessions(ctx, network.GetNodeConfigDir())
 		}
 
 		// Default-serve reconcile (citadel-cli#628, appliance-mode opt-in):

@@ -378,6 +378,19 @@ may NAT container traffic out as the host's mesh address, which `requireVPNOrAut
 dedicated network is created yet. And
 `Manager` refuses container declarations with `ErrContainerSession`.
 
+`declaredsession.DecideHost` owns which host-mode (holder) declarations the
+worker starts or stops (#1165 S2); `declaredsession.HostReconciler.Pass` runs it
+over `Manager.Inventory`, and `cmd.reconcileDeclaredHostSessions` runs a pass at
+worker start (single-instance lock held, never as root) and on a slow interval.
+It starts only a never-started declaration or a holder that stopped without a
+stop marker (a `never` policy only after a reboot, by holder boot id), stops
+only a disabled declaration with an authenticated live holder, and acts on
+nothing that observed with an error (`holder_lost`, `starting`) or while
+`sessions.yaml` fails to load (`config_error`, last pass retained). Drift and
+outdated holders are left running; stop markers (clean exit, operator stop)
+stay down until an explicit `citadel sessions start`. Tests:
+`internal/declaredsession/reconcile_test.go`.
+
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,
 frame and loader context, invalidates a lost context without retrying the read,
