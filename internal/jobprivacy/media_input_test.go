@@ -13,6 +13,11 @@ const mediaFixtureSecret = "synthetic-media.signature"
 
 type privateValueError struct{ detail string }
 
+type privateStaticError struct{}
+
+func (privateStaticError) Error() string    { return "fixed media refusal" }
+func (privateStaticError) StaticText() bool { return true }
+
 func (e privateValueError) Error() string {
 	return e.detail
 }
@@ -139,6 +144,13 @@ func TestPrivateMediaNeverInvokesOriginalErrorFormatter(t *testing.T) {
 	safe := Error(MediaGenerate, payload, privatePanicError{})
 	if safe.Error() != privateMediaDiagnostic || !errors.Is(safe, context.Canceled) {
 		t.Fatal("private error was not sealed before formatting")
+	}
+}
+
+func TestPrivateMediaDiagnosticPrecedesStaticError(t *testing.T) {
+	safe := Error(MediaGenerate, map[string]any{"inputs": nil}, privateStaticError{})
+	if safe.Error() != privateMediaDiagnostic {
+		t.Fatalf("private-media diagnostic = %q", safe.Error())
 	}
 }
 

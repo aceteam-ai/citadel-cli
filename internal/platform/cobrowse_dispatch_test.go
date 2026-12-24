@@ -285,7 +285,7 @@ func TestTargetSetRemoteDispatchCapabilitiesAndStatusList(t *testing.T) {
 		t.Fatal(err)
 	}
 	features, ok := out["features"].([]any)
-	if !ok || len(features) != 2 || features[0] != "viewport" || features[1] != "tabs" {
+	if !ok || len(features) != 6 || features[0] != "viewport" || features[1] != platform.CobrowseActionReplayV1 || features[2] != "egress_guard" || features[3] != "cobrowse.form_schema.v1" || features[4] != "tabs" || features[5] != platform.BatchFillV1 {
 		t.Fatalf("capability report: %+v", out)
 	}
 	out, err = dispatch(t, h, "status", "", nil)

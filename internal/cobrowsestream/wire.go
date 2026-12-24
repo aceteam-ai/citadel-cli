@@ -17,6 +17,11 @@ import "encoding/json"
 // as the "id" query parameter (e.g. ws://<mesh-ip>:5911/cobrowse/stream?id=cb-…).
 const StreamPath = "/cobrowse/stream"
 
+// StageFilePath accepts a bounded binary file into one running session's
+// private staging directory. Only the coordinator mTLS control listener
+// serves this mutating route.
+const StageFilePath = "/cobrowse/stage-file"
+
 // HealthPath is a cheap liveness route mirroring the deskstream server.
 const HealthPath = "/health"
 
@@ -68,7 +73,31 @@ const (
 	// job or tool reaches it. It needs an attached viewer, not control, so the
 	// human can approve what the agent's action started.
 	InputTypeEffectDecision = "effect_decision"
+	// InputTypeDialogDecision answers one native JavaScript dialog. The id is
+	// specific to one page attachment and only the attached human may answer.
+	InputTypeDialogDecision = "dialog_decision"
 )
+
+const DialogType = "javascript_dialog"
+
+// DialogMessage is sent when a native JavaScript dialog opens or closes.
+// The page's message and default prompt are bounded before reaching the wire.
+type DialogMessage struct {
+	Type          string `json:"type"`
+	Pending       bool   `json:"pending"`
+	ID            string `json:"id,omitempty"`
+	DialogType    string `json:"dialog_type,omitempty"`
+	Message       string `json:"message,omitempty"`
+	DefaultPrompt string `json:"default_prompt,omitempty"`
+}
+
+const DialogDecisionResultType = "dialog_decision_result"
+
+type DialogDecisionResult struct {
+	Type  string `json:"type"`
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
 
 // EffectDecisionResultType is the "type" of the TEXT frame that answers an
 // effect_decision input.
@@ -192,6 +221,9 @@ type InputMessage struct {
 	// Effect decision fields (Type == "effect_decision").
 	EffectID string `json:"effect_id,omitempty"` // 32 hex characters from held_effects
 	Decision string `json:"decision,omitempty"`  // allow or deny
+	// Dialog decision fields (Type == "dialog_decision").
+	DialogID   string `json:"dialog_id,omitempty"`
+	PromptText string `json:"prompt_text,omitempty"`
 }
 
 func validEffectID(id string) bool {
@@ -231,6 +263,10 @@ func parseInputMessage(data []byte) (InputMessage, bool) {
 		}
 	case InputTypeEffectDecision:
 		if !validEffectID(m.EffectID) || (m.Decision != "allow" && m.Decision != "deny") {
+			return InputMessage{}, false
+		}
+	case InputTypeDialogDecision:
+		if !validEffectID(m.DialogID) || (m.Decision != "accept" && m.Decision != "dismiss") || len(m.PromptText) > 4096 {
 			return InputMessage{}, false
 		}
 	default:

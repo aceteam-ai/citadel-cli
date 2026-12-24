@@ -79,7 +79,7 @@ func TestLocalhostAllowsNoOriginLoopbackHost(t *testing.T) {
 	wantUpgraded(t, conn, resp, err)
 }
 
-func TestMeshListenerUnchanged(t *testing.T) {
+func TestMeshListenerRefusesBrowserOrigin(t *testing.T) {
 	f := newFakeChrome()
 	defer f.close()
 	withFakeCDP(t, f)
@@ -96,9 +96,13 @@ func TestMeshListenerUnchanged(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 
-	// Origin and a non-loopback Host are both still accepted there.
+	// A browser-origin WebSocket from a remote mesh address is refused.
 	conn, resp, err := dialAddr(strings.TrimPrefix(ts.URL, "http://"),
 		http.Header{"Origin": {"https://example.com"}, "Host": {"100.64.0.5:5911"}})
+	wantRefused(t, conn, resp, err)
+	// The relay's Origin-free WebSocket can still reach the mesh listener.
+	conn, resp, err = dialAddr(strings.TrimPrefix(ts.URL, "http://"),
+		http.Header{"Host": {"100.64.0.5:5911"}})
 	wantUpgraded(t, conn, resp, err)
 	deadline := time.Now().Add(5 * time.Second)
 	for srv.ActiveConnections() != 0 && time.Now().Before(deadline) {

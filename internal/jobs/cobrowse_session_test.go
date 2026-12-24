@@ -23,6 +23,25 @@ func TestCobrowseSession_MissingAction(t *testing.T) {
 	}
 }
 
+func TestCobrowseSession_AdvertisesEgressGuard(t *testing.T) {
+	out, err := runSession(t, map[string]string{"action": "capabilities"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Features []string `json:"features"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, feature := range got.Features {
+		if feature == "egress_guard" {
+			return
+		}
+	}
+	t.Fatalf("egress_guard missing from capabilities: %v", got.Features)
+}
+
 func TestCobrowseSession_UnknownAction(t *testing.T) {
 	_, err := runSession(t, map[string]string{"action": "frobnicate"})
 	if err == nil {
@@ -640,5 +659,21 @@ func TestSessionStatusResultCarriesURLAndTitle(t *testing.T) {
 	}
 	if got["url"] != "https://example.com/final" || got["title"] != "Final" {
 		t.Fatalf("result = %s", out)
+	}
+}
+
+func TestCobrowseSession_FormSchemaRequiresLiveSession(t *testing.T) {
+	if _, err := runSession(t, map[string]string{"action": CobrowseSessionActionFormSchema}); err == nil || !strings.Contains(err.Error(), "session_id") {
+		t.Fatalf("missing session ID accepted: %v", err)
+	}
+	if _, err := runSession(t, map[string]string{"action": CobrowseSessionActionFormSchema, "session_id": "missing"}); err == nil || !strings.Contains(err.Error(), "no such browser session") {
+		t.Fatalf("unknown session accepted: %v", err)
+	}
+	if _, err := runSession(t, map[string]string{"action": CobrowseSessionActionFormSchema, "session_id": "missing", "target_id": "other"}); err == nil || !strings.Contains(err.Error(), "target_id is not supported") {
+		t.Fatalf("form schema target ID accepted: %v", err)
+	}
+	out, err := runSession(t, map[string]string{"action": "capabilities"})
+	if err != nil || !strings.Contains(string(out), "cobrowse.form_schema.v1") || strings.Contains(string(out), "cobrowse.form_fill.v1") {
+		t.Fatalf("schema-only capability missing: %s, %v", out, err)
 	}
 }

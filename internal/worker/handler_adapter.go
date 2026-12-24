@@ -70,6 +70,31 @@ func newDesktopLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, ena
 	return a
 }
 
+// newBrowserLegacyHandlerAdapter applies the live desktop permission and node
+// passcode to dispatched browser jobs. A locally enrolled setup-page posture
+// grants only the session job; its public-only egress guard remains mandatory.
+func newBrowserLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, opts LegacyHandlerOpts) *LegacyHandlerAdapter {
+	setupSession := func() bool {
+		return jobType == JobTypeCobrowseSession && opts.SetupPostureEnabled != nil && opts.SetupPostureEnabled()
+	}
+	desktopEnabled := func() bool { return opts.DesktopEnabled != nil && opts.DesktopEnabled() }
+	a := newGatedLegacyHandlerAdapter(jobType, handler, func() bool { return setupSession() || desktopEnabled() })
+	passcode := jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle}
+	a.passcodeGate = func(presented string) error {
+		if setupSession() {
+			return nil
+		}
+		if passcode.State == nil {
+			return jobs.DesktopRefusal(jobs.ReasonPasscodeUnavailable)
+		}
+		if reason := jobs.ShellGateReason(passcode, presented); reason != "" {
+			return jobs.DesktopRefusal(reason)
+		}
+		return nil
+	}
+	return a
+}
+
 // NewLegacyHandlerAdapter creates an adapter for an existing job handler.
 func NewLegacyHandlerAdapter(jobType string, handler jobs.JobHandler) *LegacyHandlerAdapter {
 	return &LegacyHandlerAdapter{
@@ -168,8 +193,9 @@ func (a *LegacyHandlerAdapter) Execute(ctx context.Context, job *Job, stream Str
 					continue
 				}
 			}
-			// A JSON number node id must stay decimal ("1000000", not "1e+06").
-			if a.jobType == JobTypeCobrowseSession && k == "backend_node_id" {
+			// A JSON number node id or chooser id must stay decimal ("1000000",
+			// not "1e+06"); set_file_input parses both with strconv.
+			if a.jobType == JobTypeCobrowseSession && (k == "backend_node_id" || k == "chooser_id") {
 				if number, ok := v.(float64); ok {
 					nexusJob.Payload[k] = strconv.FormatFloat(number, 'f', -1, 64)
 					continue
@@ -366,6 +392,9 @@ type LegacyHandlerOpts struct {
 	// state cannot be read. Required whenever desktop handlers are registered:
 	// nil refuses every desktop job.
 	DesktopPasscodeState func() (jobs.PasscodeState, error)
+	// SetupPostureEnabled reports a locally enrolled, public-only browser posture.
+	// It permits COBROWSE_SESSION without Desktop, but never the legacy browser.
+	SetupPostureEnabled func() bool
 	// ShellPasscodeState, when set, replaces ShellHasPasscode and
 	// ShellVerifyPasscode for SHELL_COMMAND with one strict read of the node's
 	// passcode state (jobs.ShellGate.State).
@@ -481,12 +510,8 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		NewLegacyHandlerAdapter(JobTypeModelCacheEvict, &jobs.ModelCacheEvictHandler{}),
 		NewLegacyHandlerAdapter(JobTypeAndroidBuild, jobs.NewAndroidBuildHandler(opts.WorkspaceDir)),
 		NewLegacyHandlerAdapter(JobTypeGomobileBuild, jobs.NewGomobileBuildHandler(opts.WorkspaceDir)),
-		NewLegacyHandlerAdapter(JobTypeCobrowse, jobs.NewCobrowseHandler()),
-		// Interactive browser sessions (issue #793): isolated, concurrent
-		// start/status/stop sessions. Registered unconditionally like COBROWSE — the
-		// manager needs no workspace or config dir, and each action is a short
-		// lifecycle call against the node-local session manager.
-		NewLegacyHandlerAdapter(JobTypeCobrowseSession, cobrowseSessionHandlerFor(opts)),
+		newBrowserLegacyHandlerAdapter(JobTypeCobrowse, jobs.NewCobrowseHandler(), opts),
+		newBrowserLegacyHandlerAdapter(JobTypeCobrowseSession, cobrowseSessionHandlerFor(opts), opts),
 		// Resource snapshot (issue #427): returns the node's full GPU/host
 		// resource-consumer picture over the fabric. Registered unconditionally
 		// like the inference handlers — it needs no workspace sandbox, and gating
@@ -749,7 +774,13 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		h.refusal = func() *jobs.ShellRefusal { return refusals.RefusalFor(jobType) }
 		result[i] = h
 	}
-	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}), refusals)
+	result = append(result, newContainerJobHandlers(opts.PermissionsDir, goos)...)
+	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}),
+		&CobrowseTaskHandler{
+			orgID: opts.CobrowseRecoveryOrgID, nodeID: opts.CobrowseRecoveryNodeID,
+			desktopEnabled: opts.DesktopEnabled,
+			passcode:       jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle},
+		}, refusals)
 }
 
 // newMeetingJoinHandler wires opts.MeetingProfileDir into the handler so a

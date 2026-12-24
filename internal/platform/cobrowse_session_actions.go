@@ -443,18 +443,25 @@ func (m *CobrowseSessionManager) sessionForEffectAction(id string) (*cobrowseSes
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	gap := s.effectWanted && s.effectGap
-	reason := s.effectGapReason
-	s.mu.Unlock()
-	if gap {
-		if reason == "" {
-			return nil, ErrEffectGuardGap
-		}
-		return nil, fmt.Errorf("%w: %s", ErrEffectGuardGap, reason)
+	if err := s.effectGapRefusal(); err != nil {
+		return nil, err
 	}
 	return s, nil
 }
+
+func (s *cobrowseSession) effectGapRefusal() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.effectWanted && s.effectGap {
+		if s.effectGapReason != "" {
+			return fmt.Errorf("%w: %s", ErrEffectGuardGap, s.effectGapReason)
+		}
+		return ErrEffectGuardGap
+	}
+	return nil
+}
+
+var errNavigationOutcomeUnknown = errors.New("navigation was sent, but control left the agent before its outcome could be read")
 
 // Navigate drives one session's browser to a URL. Refused while the session is
 // handed off to a human (ErrHandedOff).
@@ -491,9 +498,45 @@ func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus
 	if err := p.check(); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	s.noteEffectDispatch()
-	if _, err := p.cdp("Page.navigate", map[string]any{"url": url}); err != nil {
-		return CobrowseSessionStatus{}, err
+	if p.refused {
+		// Navigation away is the only command allowed on a refused page.
+		// Subscribing to its dialog events would expose that page's contents.
+		s.noteEffectDispatch()
+		if _, err := p.cdp("Page.navigate", map[string]any{"url": url}); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), CobrowseActionDeadline)
+		defer cancel()
+		conn, err := openCDPConn(ctx, p)
+		if err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		defer conn.Close()
+		if err := conn.enableDialogGuard(ctx, s.viewerAttached); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		if err := s.fence(ctx, p); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		s.noteEffectDispatch()
+		if _, err := conn.Call("Page.navigate", map[string]any{"url": url}); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		if err := s.driverFence(p); err != nil {
+			// Navigation was already sent. Do not read the page after handoff,
+			// and do not return a refusal that implies nothing was dispatched.
+			eff := ActionEffects{Dispatched: true, Unknown: true}
+			st := s.statusNoProbe()
+			done := false
+			st.Done, st.Effects = &done, &eff
+			return st, &ActionIncompleteError{Action: "navigate", Effects: eff, Status: st, Cause: errNavigationOutcomeUnknown}
+		}
+		// A beforeunload event can follow Page.navigate's response. Read one
+		// more command before reporting success so it can be dismissed.
+		if _, err := conn.Call("Page.getFrameTree", nil); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
 	}
 	if p.refused {
 		// Nothing is read from the refused page. Wait for the browser to report

@@ -86,6 +86,9 @@ func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	if st.EffectGuard != "held_effects_v1" {
 		t.Fatalf("guard status = %q", st.EffectGuard)
 	}
+	if st.Egress != EgressProxyOnly {
+		t.Fatalf("egress status = %q, want %q", st.Egress, EgressProxyOnly)
+	}
 	if !waitEffectProbe(10*time.Second, func() bool {
 		got, err := m.ExtractBounded(st.ID, "#post", nil, 100)
 		return err == nil && got.Text == "send"
@@ -173,6 +176,14 @@ func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	}) {
 		t.Fatal("POST did not enter the held table")
 	}
+	// This ordinary form fixture used three scripted inputs: focus, type,
+	// submit. It produced one human effect decision. Three decisions would
+	// be needed under a per-action model; the live platform rate is not measured.
+	const formActions = 3
+	if status, ok := m.SessionStatus(st.ID); !ok || len(status.HeldEffects) != 1 || len(status.HeldEffects) >= formActions {
+		t.Fatalf("form flow did not reduce approval count: status=%+v", status)
+	}
+	t.Logf("ordinary form fixture: %d scripted actions, 1 held effect; a per-action model would require %d decisions", formActions, formActions)
 	if posts.Load() != 0 {
 		t.Fatalf("POST escaped before approval: %d", posts.Load())
 	}
