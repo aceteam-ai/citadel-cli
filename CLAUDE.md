@@ -372,6 +372,19 @@ confirmation. Status `input_edit` (`InputEditV1`, non-tracking sessions only, li
 is the marker a caller checks first. Local mode does not pass the new fields.
 `TestCobrowseRealBrowserTypeEdit` pins it on Linux and Windows.
 
+`browserurl.SiteKey` owns the site key and `treeOnSite` the `expected_site` fence on `type`, `select`,
+`key` and `scroll` (#2655): the page's site, read from `Page.getFrameTree` on the action's own page
+connection (so a tab action checks its tab), must equal the key right before the input. The top document
+counts, also for an action in an iframe. Another site or an unreadable page is `ErrTargetChanged` unchanged
+with no input sent, even when the edit already moved focus; `offSiteRefusal` maps an edit step that a
+redirect broke to the same refusal. In a bound edit the site and `loaderId` come from one tree read in
+`verifyBound`, before the element verify. `SelectOnSite` sets the option from an isolated world that dies
+with its document. One round trip remains between the last read and an unbound input. The platform computes
+the same key, so change `SiteKey` only together with it (`TestSiteKey` pins the rules). `parseExpectedSite`
+refuses an empty or malformed value, and refuses the field on `click`, `fill`, `navigate` and
+`set_file_input`, which do not enforce it. Status `write_site_fence` (`WriteSiteFenceV1`, every session) is
+the marker a caller checks first. `TestExpectedSiteFence*` and the `RealBrowserSiteFence` tests pin it.
+
 `CobrowseSessionManager.Fill` owns the one-job batch fill (`action=fill`, status `batch_fill`,
 `platform.BatchFillV1`): fields run in order on one pinned page and one connection, text through the
 same `actionRun.typeEdit` as `TypeWith`, and every field must still be on the document the batch began
@@ -392,6 +405,18 @@ are enforced in the page and again in `decodePageNodes`. `FindText` (`action=fin
 `platform.FindTextV1`) runs the same walk with a filter, so it can never match withheld text. `extract` and `page_text` do not use this filter
 yet (#2518). `runSnapshotRealBrowser` pins the hidden-text cases on Linux and Windows.
 
+`CobrowseSessionManager.SetDevice` owns `action=set_device` (status `device` and `device_presets`,
+`platform.DevicePresetsV1`, citadel-cli#2658): `devicePresets` is the fixed table and `desktop` clears all
+emulation, an explicit viewport included. A preset and `set_viewport` share one `emulation` value and one
+retained connection (`attachEmulation`), because Chrome ends an override when the connection that set it closes;
+each replaces the other, and `restoreEmulation` reapplies it after re-adoption. It belongs to one page:
+`deviceLocked` reports `desktop` while a popup is active. The page is not reloaded.
+`ScreenshotFullPage` owns `full_page: true` and `fullPageScale` its size bounds. `captureFullPage` must run on the
+retained connection when the page is emulated: a clipped capture from any other connection silently ends the
+emulation. It must also be the page `ScreenshotFullPage` masked and measured, so `emulationFor` always compares
+page URLs, untracked sessions included. Coordinates for click and scroll are in the status `viewport`, which on a page without a mobile
+viewport tag is wider than the image. `TestCobrowseRealBrowserDevicePresets` pins it on Linux and Windows.
+
 `platform.networkCapture` owns a guarded session's request log (`action=network_read`, status `network_capture`,
 `platform.NetworkCaptureV1`): it is fed from the effect watcher's read loop, on the `Network.enable` that guard
 already sends, so a session without a running effect guard has no capture and does not report the capability
@@ -399,6 +424,14 @@ already sends, so a session without a running effect guard has no capture and do
 guard. `redactCapturedURL` runs before anything is stored and `networkEvent` never decodes headers or bodies. An entry
 gets its `seq` when the request ends, so it never changes after a read; a held request is not an entry yet. Memory
 only: never put it in the registry record or a log. Tests: `internal/platform/cobrowse_network_capture*_test.go`.
+
+`CobrowseSessionManager.SetThrottle` owns network throttling (`action=set_throttle`, status `throttle` and
+`network_throttle`, `platform.NetworkThrottleV1`); `throttlePresets` is the closed table, pinned by
+`TestThrottlePresets`. The browser drops the emulation when the DevTools connection that set it closes, so
+`throttleConn` stays open while a preset is in force and its `readLoop` withdraws the reported preset when that
+connection ends. Conditions belong to the page, not the connection, so one page never gets a second connection. It
+covers the active page only (not popups or workers), is not persisted, and needs no effect guard. Tests:
+`internal/platform/cobrowse_throttle*_test.go`.
 
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
@@ -441,6 +474,14 @@ distinguishable from an exit. `Manager.resumeRefusal` blocks an unattended start
 session's conversation. `declaredsession.Report` is the only projection of these sessions that leaves
 the node (heartbeat `declared_sessions`): add a field there only if it cannot carry argv, a path, an
 environment value or console output. See `docs/declared-session-reconcile.md`.
+
+`TargetProbe.Frame` makes `inspectTargetCachedOn` read the target in the named iframe's own isolated
+world (#2655): `page_url` is then the frame's document, `top_url` the embedding page, and the frame and
+its `loaderId` are bound into the guard token. A frame target is never reported as a safe top-level GET.
+`ClickFrameGuarded` probes by frame id and maps the probed point through `framePagePoint`, before the
+move and again before the press. `framePagePoint` refuses a frame that `affineQuad` rejects (a
+perspective transform) and runs its overlay hit test in an isolated world, because the embedding page
+can replace `elementFromPoint` in its own. The `RealBrowserFrameGuard` tests pin it.
 
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,
@@ -585,7 +626,13 @@ IPv6 address is added (`ipv6Slash64s`, for an off-link prefix); a failed route
 read falls back to the masks. Linux reads only the main routing table. Hairpin
 NAT through the router's public IPv4 stays a known gap. The guard refuses
 past `EgressGuardOptions.MaxConns` (503) and closes a tunnel idle for
-`IdleTimeout` (`idleReader`); it has no proxy auth yet. A
+`IdleTimeout` (`idleReader`); it has no proxy auth yet.
+`EgressGuard.HoldTraffic` drains it before `ArmEffectGuard` attaches to a
+running session: it ends admitted work on both the upstream and the browser
+side, so a page that stops reading cannot stall the arm, and waits at most
+`HoldWait`. A hold that fails closes the guard for good (`AllowTraffic` is then
+a no-op) and `ArmEffectGuard` stops the session (`TestHoldTraffic*`,
+`TestArmEffectGuardFailureEndsTheSession`). A
 proxied browser also gets `--disable-extensions`, `--disable-quic`,
 `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1` and BOTH
 WebRTC policy spellings: Chrome 156 ignores `--force-webrtc-ip-handling-policy`
@@ -3639,7 +3686,7 @@ embedding companions aside when a main model also matches, for every GGUF engine
 ### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
 
 `services.ResolveGGUFModel` owns how a SERVICE_START `model` for `llamacpp` or
-`bonsai` (`services.IsGGUFModelEngine`) becomes the one GGUF file the container
+`bonsai` (`services.IsModelFileEngine`) becomes the one GGUF file the container
 loads; read it for the exact rules and refusals, they are not restated here.
 It decides: an exact relative `.gguf` path is used as is; a repo id (through the
 files its pull recorded in the cache index, since `--local-dir` pulls keep no
@@ -3789,7 +3836,7 @@ correctly here. Skipping this netting entirely was tried and reverted during
 review: it reintroduced, for llamacpp, the exact "redeploy of an
 already-cached model fails closed on the full repo size" regression #840's
 review caught and fixed for the HF-hub path. `MODEL_CACHE_EVICT` for llamacpp
-(`evictLlamaCppGGUF`, `internal/jobs/model_cache_evict.go`) is similarly
+(`evictModelFile`, `internal/jobs/model_cache_evict.go`) is similarly
 routed to the raw directory instead of falling through to
 `evictHuggingFace`'s HF hub-cache resolver (which always failed with "not
 found" for llamacpp — safe, but didn't free any space); for the same
@@ -3944,6 +3991,21 @@ own, so the worker sends no `model` (`omitModelForSinglePackEngine`). The gatewa
 forwards a request as it came, so callers there use the advertised id.
 
 Models are `.basalt` packs under `~/citadel-cache/basalt` or a `model_store`.
+`services.ResolveBasaltPack` resolves a SERVICE_START reference with the same
+grammar and refusals as the GGUF resolver; split packs are `NAME-01.basalt` and up.
+`pullBasalt` always narrows a repo to exactly one pack (`services.SelectBasaltPack`),
+since a repo holds several of tens of gigabytes each, and refuses an ambiguous
+reference. `evictModelFile` removes one by exact file name.
+**Windows has a second, native path, in the foreground only.**
+`localmodels.InstallWindowsBasalt` and `RunWindowsBasalt` sit beside the
+llama.cpp engine behind `citadel local models` and keep its rules: compiled pins,
+a private per-user directory, staging that is published only after a check
+(`basalt doctor`), a loopback port with a private API key, and a process whose
+lifetime the command owns. It is not in `services.NativeServices`, because
+stopping a native engine by verified PID is not implemented for Windows
+(`native_stop.go`), so the worker neither starts nor advertises it. See
+`docs/local-basalt-engine.md`.
+
 Not done: `extra_args`, a non-default GPU, and a variant for older GPUs. No
 Blackwell node has run this engine yet, so the first one is its acceptance test.
 
