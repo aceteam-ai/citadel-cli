@@ -3503,6 +3503,26 @@ pins it. `citadel services` and `citadel status` show the effective list or the
 refusal (`extraArgsSummary`). A change only applies at the next start: an
 already-running container is not recreated for an `extra_args` edit.
 
+### Per-service memory cap (citadel-cli#2171)
+
+`services.ParseMemoryLimit` owns which manifest `memory_limit:` values a
+service may set (the services in `memoryLimitEnv` only) and
+`services.MemoryLimitComposeEnv` turns it into one `CITADEL_<SVC>_MEM_LIMIT`
+entry, explicitly empty when unset, so an ambient value cannot cap or uncap an
+engine. The templates read that one variable for both `mem_limit` and
+`memswap_limit`, so a capped engine has no swap and an unset one resolves to 0
+(no limit). Because that interpolation is not a limit by itself,
+`compose.RequiredLimitControllers` and `catalog.GenerateGPUMemoryOverride` do
+not count it (`services.IsConditionalMemoryLimit`, and the catalog copy pinned
+by `TestConditionalMemLimitAgreesWithServices`); the strict start paths add the
+memory controller with `compose.WithMemoryController` when the manifest sets a
+cap, and `applyRAMIsolation` derives no ceiling then, so the manifest cap wins.
+The compose-up sites are the same as for `extra_args`, and a stale or
+hand-edited file is upgraded or refused through `ComposeConsumesMemoryLimit`.
+The field is modeled in `cmd/manifest.go` and both `internal/jobs` manifest
+structs. Tests: `services/memory_limit_test.go`, `cmd/service_memory_limit_test.go`,
+`internal/jobs/memory_limit_test.go`, `internal/compose/memory_limit_test.go`.
+
 ### llama.cpp engine image pin (citadel-cli#2202, slice of #2171)
 
 Both `llamacpp` compose files (the CUDA one and the shared CPU one) name their

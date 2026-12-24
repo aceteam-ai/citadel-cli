@@ -272,6 +272,11 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
 		}
 	}
+	if manifestSvc.MemoryLimit != "" {
+		if err := requireComposeConsumesMemoryLimit(serviceName, composeFilePath); err != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, err)
+		}
+	}
 	if _, hasStore := storeCfg.Roots[serviceName]; hasStore {
 		if err := requireComposeConsumesModelStore(serviceName, composeFilePath); err != nil {
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
@@ -438,6 +443,11 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 	requiredControllers, limitsErr := compose.RequiredLimitControllersFromFiles(composeFilePath, sandboxOverridePath)
 	if limitsErr != nil {
 		return fmt.Errorf("cannot inspect %s resource limits: %w", serviceName, limitsErr)
+	}
+	// citadel-cli#2171: the template's memory cap only becomes a limit when
+	// the manifest sets memory_limit, so the controller is required only then.
+	if manifestSvc.MemoryLimit != "" {
+		requiredControllers = compose.WithMemoryController(requiredControllers)
 	}
 	if limitsErr := rt.PreflightLimitControllers(requiredControllers...); limitsErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, limitsErr)
