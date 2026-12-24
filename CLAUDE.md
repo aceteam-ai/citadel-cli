@@ -2881,6 +2881,13 @@ until a release pins the engine image, so it refuses today. It runs only with
 the engine takes an endpoint and a per-run bridge forwarder exists. See
 `docs/local-flow-run.md` for the engine contract, binding and activation gates.
 
+`cmd.templateStepLog` owns the bounded RUN_JOB_TEMPLATE step log every result
+carries (#1445); `cmd.signTemplateStepsBinding` signs its hash, tied to the
+receipt's own signature, with the receipt's key, because the step hash is not a
+v2 receipt field. A failed run returns `worker.TemplateRunError`, which unwraps
+to the original error. The hash and verifier recipe are in
+`docs/run-job-template-contract.md`; tests in `cmd/run_job_template_steps_test.go`.
+
 `cmd/run_job_template_ops.go` remains the workspace/hash/receipt adapter;
 `cmd/template_builtin_papercraft.go`, `template_builtin_audio_mix.go`,
 `template_builtin_papercraft_scene.go`, `template_builtin_papercraft_scene_v2.go`
