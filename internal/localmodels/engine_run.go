@@ -21,6 +21,7 @@ func WindowsEngineRunArgs(model, keyFile string, port int) ([]string, error) {
 	}
 	return []string{
 		"--model", model,
+		"--alias", ServedModelName(model),
 		"--host", "127.0.0.1",
 		"--port", strconv.Itoa(port),
 		"--api-key-file", keyFile,
@@ -44,9 +45,13 @@ func RunWindowsEngine(ctx context.Context, server, model, keyFile string, port i
 	command := windowsEngineCommand(ctx, server, args...)
 	command.Stdout = output
 	command.Stderr = output
-	if err := command.Start(); err != nil {
+	// A process that keeps the output pipe open must not hold up Wait.
+	command.WaitDelay = 5 * time.Second
+	release, err := startEngine(command)
+	if err != nil {
 		return fmt.Errorf("start local engine: %w", err)
 	}
+	defer release()
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
 	if readyErr, exited := waitForWindowsEngine(ctx, port, done); readyErr != nil {
@@ -87,8 +92,12 @@ func windowsEngineCommand(ctx context.Context, server string, args ...string) *e
 	return command
 }
 
+// engineLoadTimeout bounds one model load. Reading tens of gigabytes from a
+// slow disk takes minutes, during which /health answers 503.
+const engineLoadTimeout = 15 * time.Minute
+
 func waitForWindowsEngine(ctx context.Context, port int, done <-chan error) (error, bool) {
-	deadline, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	deadline, cancel := context.WithTimeout(ctx, engineLoadTimeout)
 	defer cancel()
 	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	defer client.CloseIdleConnections()

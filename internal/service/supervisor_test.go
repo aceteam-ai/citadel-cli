@@ -284,3 +284,31 @@ func TestSupervisorRequiresStart(t *testing.T) {
 		t.Fatal("RunSupervisor with no Start returned nil")
 	}
 }
+
+func TestSupervisorGiveUpEndsSupervisionAfterAFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		code      int
+		giveUpAt  int
+		wantStart int
+	}{
+		{"first failure", 1, 1, 1},
+		{"third failure", 1, 3, 3},
+		{"clean exit never asks", 0, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			starts, asked := 0, 0
+			err := RunSupervisor(context.Background(), SupervisorConfig{
+				Clock:  &fakeClock{now: time.Unix(1_000_000, 0)},
+				Start:  func() (SupervisedChild, error) { starts++; return newFakeChild(tc.code, true), nil },
+				GiveUp: func() bool { asked++; return asked >= tc.giveUpAt },
+			})
+			if err != nil || starts != tc.wantStart {
+				t.Fatalf("starts = %d, err = %v; want %d starts", starts, err, tc.wantStart)
+			}
+			if tc.code == 0 && asked != 0 {
+				t.Fatal("GiveUp was asked after a clean exit")
+			}
+		})
+	}
+}

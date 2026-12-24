@@ -75,6 +75,10 @@ type SupervisorConfig struct {
 	// otherwise its image stays mapped from the renamed old file, and the next
 	// update cannot delete that file.
 	Handover func() bool
+	// GiveUp, when set, is asked after every failed start or non-zero exit.
+	// True ends supervision instead of restarting: the caller knows the next
+	// start would fail the same way (a model that does not fit in memory).
+	GiveUp func() bool
 }
 
 // RunSupervisor starts the worker and keeps it running until it exits 0 or ctx
@@ -135,6 +139,9 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 			} else {
 				logf("supervisor: worker asked for a restart; relaunching")
 			}
+		case cfg.GiveUp != nil && cfg.GiveUp():
+			logf("supervisor: not restarting after a failure that would repeat")
+			return nil
 		default:
 			if err == nil && uptime >= stableAfter {
 				backoff = base

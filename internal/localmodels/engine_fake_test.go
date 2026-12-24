@@ -36,7 +36,7 @@ func fakeArg(name string) string {
 
 func runFakeEngine() error {
 	if fakeArg("--host") != "127.0.0.1" || fakeArg("--cors-origins") != "localhost" ||
-		fakeArg("--model") == "" || fakeArg("--api-key-file") == "" {
+		fakeArg("--model") == "" || fakeArg("--alias") == "" || fakeArg("--api-key-file") == "" {
 		return fmt.Errorf("missing fixed local launch settings")
 	}
 	for _, flag := range []string{"--no-webui", "--no-agent", "--no-ui-mcp-proxy", "--no-cors-credentials"} {
@@ -63,7 +63,7 @@ func runFakeEngine() error {
 		}
 		if r.URL.Path == "/v1/models" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"data":[{"id":"fixture-model"}]}`)
+			_, _ = io.WriteString(w, `{"data":[{"id":"`+fakeArg("--alias")+`"}]}`)
 			return
 		}
 		http.NotFound(w, r)
