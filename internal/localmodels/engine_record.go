@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -33,8 +32,6 @@ const (
 	engineKeyPrefix      = "engine-key-"
 )
 
-var engineAlias = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-
 // EngineRecord says where the running engine listens, which key file it
 // accepts and which model id it serves. It never holds the key itself.
 type EngineRecord struct {
@@ -43,25 +40,11 @@ type EngineRecord struct {
 	Model   string `json:"model"`
 }
 
-// EngineModelAlias is the model id the engine is told to report: the GGUF
-// file name without its extension, or a fixed name when that is unusable.
-func EngineModelAlias(model string) string {
-	// The engine is Windows first; accept either separator on every OS.
-	base := model[strings.LastIndexAny(model, `/\`)+1:]
-	if strings.EqualFold(filepath.Ext(base), ".gguf") {
-		base = base[:len(base)-len(".gguf")]
-	}
-	if !engineAlias.MatchString(base) {
-		return "local-model"
-	}
-	return base
-}
-
 func (r EngineRecord) validate(stateDir string) error {
 	if r.Port < 1 || r.Port > 65535 {
 		return fmt.Errorf("invalid engine port")
 	}
-	if !engineAlias.MatchString(r.Model) {
+	if !ValidModelAlias(r.Model) {
 		return fmt.Errorf("invalid engine model id")
 	}
 	// The key must be one of the files run creates directly in the private

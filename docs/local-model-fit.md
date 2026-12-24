@@ -10,6 +10,6 @@ On Windows, the GPU probe reads the installed NVIDIA tool from standard location
 
 ## Using a running model from agent apps
 
-While `citadel local models run <gguf file>` is serving, it publishes an owner-only record (`engine.json`) in the local model state directory, naming the loopback port, the key file and the model id. The model id is the GGUF file name without its extension, passed to the engine as its alias. The run removes the record when it stops, unless another run has replaced it.
+While `citadel local models run <gguf file>` is serving, it publishes an owner-only record (`engine.json`) in the local model state directory, naming the loopback port, the key file and the model id. The model id is the one the engine serves: `--alias` when given, otherwise the GGUF file name without its extension or shard suffix. The run removes the record when it stops, unless another run has replaced it.
 
 `local_list_models` and `local_chat` (in `citadel local mcp` and `citadel mcp`) list this engine as `llamacpp-local` and call it with its key. A record counts only while the engine on the recorded port accepts that key and reports that model id, so a record left behind by a killed run is ignored. The key is sent only to that engine, never to other local engines, and never appears in a listing.

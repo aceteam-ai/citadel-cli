@@ -607,5 +607,6 @@ assert_contains "$readme" \
   'README headline rejects a second builder'
 
 "$script_dir/stage-sidecar-test.sh"
+"$script_dir/build-linux-bundles-test.sh"
 
 echo "macOS DMG entrypoint tests passed ($tests_run assertions)"

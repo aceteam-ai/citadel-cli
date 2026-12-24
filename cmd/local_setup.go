@@ -189,8 +189,12 @@ type localSetupDeps struct {
 	disconnect func() localviewer.SetupActionResult
 	worker     func(offered func() bool) setupWorkerDeps
 	updates    *setupUpdateDeps
-	appHosted  bool
-	focusApp   func() error
+	// connection and workerState are the page's live, read-only facts about
+	// this PC's registration and background worker.
+	connection  func() localviewer.SetupConnection
+	workerState func() *localviewer.SetupWorker
+	appHosted   bool
+	focusApp    func() error
 }
 
 // errDesktopAppUnavailable means no bundled desktop app binary is known (a
@@ -240,6 +244,8 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 		posture: func(dir string) error {
 			return writeSetupPosture(dir, platform.ConfigDir())
 		},
+		connection:  productionSetupConnection,
+		workerState: func() *localviewer.SetupWorker { return productionSetupWorkerState(runtime.GOOS, exe) },
 		nodePerms: func(busy func() bool) *localviewer.NodePermissionHooks {
 			return newNodePermissionHooks(productionNodePermissionDeps("setup_page", busy))
 		},
@@ -251,7 +257,7 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 			checks, _ := collectLocalDoctor(realLocalDoctorDeps(!full))
 			out := make([]localviewer.SetupCheck, len(checks))
 			for i, c := range checks {
-				out[i] = localviewer.SetupCheck(c)
+				out[i] = setupCheck(c)
 			}
 			return out
 		},
@@ -313,6 +319,9 @@ func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller)
 			return d.openURL(file)
 		},
 		GenericEntry: genericEntry(d.exe),
+		Version:      Version,
+		Connection:   d.connection,
+		Worker:       d.workerState,
 	}
 	var enroller *setupEnroller
 	if d.enroll != nil && d.enrollOptions != nil {

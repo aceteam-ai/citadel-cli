@@ -386,6 +386,14 @@ func (e *Entry) validate() error {
 	if !namePattern.MatchString(e.DisplayName) {
 		return errors.New("display_name is empty, too long or has unsupported characters")
 	}
+	// walkKeys refuses null, so a nil list here was absent. Every list is
+	// required (empty is spelled []), as in the schema.
+	if e.Aliases == nil {
+		return errors.New("aliases is missing")
+	}
+	if e.TestedVersions == nil {
+		return errors.New("tested_versions is missing")
+	}
 	if len(e.Aliases) > maxAliases {
 		return errors.New("too many aliases")
 	}
@@ -596,6 +604,9 @@ func (g Gateway) validate(id, wire string) error {
 	if !gatewayStatuses[g.Status] {
 		return fmt.Errorf("unknown status %q", g.Status)
 	}
+	if g.Models == nil {
+		return errors.New("models is missing")
+	}
 	if len(g.Models) > maxModels {
 		return errors.New("too many model bindings")
 	}
@@ -731,6 +742,9 @@ func (c ConfigIsolation) validate(id string) error {
 }
 
 func (i Instructions) validate(id string) error {
+	if i.Reads == nil {
+		return errors.New("reads is missing")
+	}
 	if len(i.Reads) > maxReads {
 		return errors.New("too many instruction files")
 	}
@@ -746,7 +760,9 @@ func (s Signal) validate() error {
 	if !signalSources[s.Source] {
 		return fmt.Errorf("unknown source %q", s.Source)
 	}
-	if s.Source == Verify && (len(s.ExitCodes) > 0 || len(s.StderrPatterns) > 0) {
+	// Presence, not length: the schema refuses either key on a VERIFY signal,
+	// even as an empty list (null was already refused by walkKeys).
+	if s.Source == Verify && (s.ExitCodes != nil || s.StderrPatterns != nil) {
 		return errors.New("a VERIFY signal carries no exit codes or patterns")
 	}
 	if len(s.ExitCodes) > maxExitCodes || len(s.StderrPatterns) > maxStderrPatterns {

@@ -145,6 +145,9 @@ type localDoctorCheck struct {
 	Status string `json:"status"`
 	What   string `json:"what"`
 	Detail string `json:"detail"`
+	// Reason is a code the setup page has its own copy for; the command does
+	// not print it.
+	Reason string `json:"reason,omitempty"`
 }
 
 func runLocalDoctor(d localDoctorDeps, out io.Writer) error {
@@ -167,6 +170,8 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 	ok := func(what, detail string) { line("ok", what, detail) }
 	warn := func(what, detail string) { line("note", what, detail) }
 	fail := func(what, detail string) { failed = true; line("FAIL", what, detail) }
+	// because sets the reason code of the line just added.
+	because := func(reason string) { checks[len(checks)-1].Reason = reason }
 	if d.uploads != nil {
 		st := d.uploads()
 		st.Reason += " (this shell's environment; a running owner keeps its startup environment)"
@@ -174,6 +179,7 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 			ok("Uploads", st.Reason)
 		} else {
 			warn("Uploads", st.Reason)
+			because(reasonUploadsOff)
 		}
 		if st.Warning != "" {
 			warn("Uploads env", st.Warning)
@@ -202,6 +208,9 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 				fix = "install Xvfb (e.g. apt-get install xvfb); a headless Linux runner is planned"
 			}
 			fail("Test launch", fmt.Sprintf("%v. Fix: %s", lerr, fix))
+			if errors.Is(lerr, platform.ErrBrowserAutomationBlocked) {
+				because(reasonPolicyBlocked)
+			}
 		} else if major := browserMajor(version); major > 0 && major < minHeadlessMajor {
 			fail("Test launch", fmt.Sprintf("%s %s is too old for hidden sessions (needs %d or newer). Fix: update the browser (Edge: Settings, About Microsoft Edge)", browserTitle(kind), version, minHeadlessMajor))
 		} else {
@@ -275,10 +284,14 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 
 	if d.userWorker != nil {
 		uw := d.userWorker()
+		first := len(checks)
 		if uw.Agent != nil {
 			agentChecks(uw, d.exe, ok, warn)
 		} else {
 			windowsWorkerChecks(uw, d.exe, ok, warn)
+		}
+		for i := first; i < len(checks); i++ {
+			checks[i].Reason = workerCheckReason(checks[i].What, uw)
 		}
 	}
 

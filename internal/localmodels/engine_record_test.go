@@ -37,21 +37,6 @@ func writeEngineKey(t *testing.T, dir string) (string, string) {
 	return path, key
 }
 
-func TestEngineModelAlias(t *testing.T) {
-	cases := map[string]string{
-		`C:\models\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`: "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002",
-		"/home/user/models/model.GGUF":                          "model",
-		`C:\models\bad name.gguf`:                               "local-model",
-		`C:\models\a,b.gguf`:                                    "local-model",
-		`C:\models\.gguf`:                                       "local-model",
-	}
-	for in, want := range cases {
-		if got := EngineModelAlias(in); got != want {
-			t.Errorf("EngineModelAlias(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestEngineRecordRoundTripAndScopedRemoval(t *testing.T) {
 	dir := engineStateDir(t)
 	if _, ok, err := ReadEngineRecord(dir); err != nil || ok {
