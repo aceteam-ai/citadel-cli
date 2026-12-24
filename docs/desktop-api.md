@@ -10,7 +10,9 @@ sudo apt-get install xdotool imagemagick
 # or: sudo apt-get install xdotool scrot
 ```
 
-**macOS/Windows:** Not yet implemented. Stubs exist with TODO notes for platform-specific tools (`screencapture`/`cliclick` on macOS, PowerShell on Windows).
+**macOS:** Screenshots use the system `/usr/sbin/screencapture` (no install needed). The citadel binary needs the Screen Recording permission (System Settings > Privacy & Security > Screen Recording); a refused capture returns an error that names it. Input actions are not implemented on macOS yet.
+
+**Windows:** Not yet implemented for these endpoints.
 
 ## Authentication
 

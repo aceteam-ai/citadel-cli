@@ -46,8 +46,8 @@ func DetectCapabilities() *Capabilities {
 		}
 		caps.VNCPort = detectVNCPort()
 	case "darwin":
-		// TODO: sw_vers for version, system_profiler SPDisplaysDataType for resolution
-		// screencapture for screenshots, cliclick for input actions
+		// Screenshots use screencapture (screenshot_darwin_logic.go); there is
+		// no input backend yet.
 		caps.OSVersion = "unknown"
 		caps.Display = displayFromSession(caps.Session)
 	case "windows":
