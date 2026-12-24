@@ -1393,8 +1393,9 @@ func (cc *ControlCenter) showDeviceAuthModal(config *DeviceAuthConfig) {
 		if event.Key() == tcell.KeyRune {
 			switch event.Rune() {
 			case 'b', 'B':
-				// Open browser with the verification URL
-				if err := platform.OpenURL(completeURL); err != nil {
+				// Open the bare verification page; the user code stays on
+				// screen, never on the opener's command line.
+				if err := platform.OpenURL(ui.BrowserVerificationURL(config.VerificationURI)); err != nil {
 					cc.AddActivity("warning", fmt.Sprintf("Failed to open browser: %v", err))
 				} else {
 					cc.AddActivity("info", "Opened browser")
