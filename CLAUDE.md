@@ -381,7 +381,7 @@ session never looks like a clean exit), and no container with a volume is a deli
 `declaredsession.DialContainerHolder` owns host-side attach verification (the engine proves the
 incarnation and that the socket peer is the container's PID 1; the host holder's PID checks do not
 apply across the PID namespace). Known limit: on a kernel-TUN `citadel up` node the default bridge
-may NAT container traffic out as the host's mesh address, which `requireVPNOrAuth` admits; no
+may NAT container traffic out as the host's mesh address, which the expose self-origin gate (`requireSelfOrigin`) admits; no
 dedicated network is created yet. And
 `Manager` refuses container declarations with `ErrContainerSession`.
 
@@ -2956,10 +2956,11 @@ algorithm is what went stale before.
 ### Status-server routes: mesh origin is not an identity (#5028, #1305, #1318)
 
 The status server's plaintext listener (LAN bind plus the tsnet VPN listener)
-gates feature routes with `requireVPNOrAuth`, which admits ANY `100.64.0.0/10`
-source with no token. On the flat mesh that means any peer. So
-`status.Server.AddRouteRegistrar` is only for routes that are safe to serve to
-every mesh peer. A route that mutates node state, runs code, or reads node
+hands `status.Server.AddRouteRegistrar` callbacks `requireAgentCaller` (a
+mesh peer the PeerVerifier vouches for, or a valid org token); no gate there
+trusts a `100.64.0.0/10` source by itself, and
+`TestRouteRegistrarGateDoesNotTrustMeshOrigin` pins that. Even so, a same-owner
+peer is not a coordinator. A route that mutates node state, runs code, or reads node
 content belongs on the mTLS control listener: register it with
 `status.Server.AddControlRouteRegistrar`, which hands it `requireCoordinator`
 (a verified fabric-CA coordinator client cert). Have the package's plain
@@ -5598,7 +5599,7 @@ async startup probe + hourly timer (`Start`), `force=false` for the endpoint's
 `cmd/work.go` (`agentsProbeResolver`/`agentsProbeDisabled`/`agentsProbeInterval`);
 `Start()` is called only inside the `workStatusPort > 0` block so a probe never
 runs with no reader. `GET /agent/vendor-agents` (`internal/status/agent.go`
-`handleVendorAgents`, behind `requireVPNOrAuth`, provider closure in
+`handleVendorAgents`, behind `requireAgentCaller`, provider closure in
 `cmd/agent_tools.go`) serves the snapshot; `node_agents_list` is the aceteam-side
 tool (#9157, not built here). Deferred (design §6): the `NodeStatus.VendorAgents`
 heartbeat mirror, `--target-user` on the operator command, the aceteam route.
