@@ -18,8 +18,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/gateway"
+	"github.com/aceteam-ai/citadel-cli/internal/localchat"
 	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
+	"github.com/aceteam-ai/citadel-cli/internal/mesh"
 	"github.com/aceteam-ai/citadel-cli/internal/service"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/spf13/cobra"
 )
 
@@ -328,5 +332,79 @@ func TestLocalModelsHostKeepFailureIsReported(t *testing.T) {
 	}
 	if kept, _ := localmodels.LoadKeptModel(f.dir); kept != nil {
 		t.Fatal("recorded a kept model with no sign-in entry")
+	}
+}
+
+// The host's engine and endpoint both refuse a request without their own key,
+// so an answer proves chat and the MCP tools found the host and sent it.
+func TestLocalModelsHostServesChatAndMCPTools(t *testing.T) {
+	f := newHostFixture(t)
+	if host, err := findModelHost(); host != nil || err != nil {
+		t.Fatalf("found a host before any start: %+v, %v", host, err)
+	}
+	if _, err := runHostCommand(t, localModelsStartCmd, "Example-7B.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	f.waitState(t, localmodels.HostReady)
+	host, err := findModelHost()
+	if err != nil || host == nil {
+		t.Fatalf("findModelHost = %+v, %v", host, err)
+	}
+	// Both tools must bring an unloaded model back by themselves.
+	unload := func() {
+		t.Helper()
+		if _, err := host.Unload(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	unload()
+	client, err := newChatClient(localchat.EngineChoice{Engine: localmodels.HostEngineName, Model: host.Model, Port: host.Port}, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.HealthCheck(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var answer strings.Builder
+	if err := client.Stream(t.Context(), []localchat.Message{{Role: "user", Content: "hi"}}, 0, func(c localchat.StreamChunk) {
+		answer.WriteString(c.Content)
+	}); err != nil || answer.String() != "hello from the host" {
+		t.Fatalf("chat = %q, %v", answer.String(), err)
+	}
+	client.APIKey = ""
+	if err := client.HealthCheck(t.Context()); err == nil {
+		t.Fatal("the host answered without its key")
+	}
+
+	deps := localMCPDeps{
+		chatLister: func() []gateway.ChatUpstream { return nil },
+		chatClient: mesh.NewClient((&net.Dialer{}).DialContext),
+		modelHost:  findModelHost,
+	}
+	listed, err := localListModelsCall(deps)
+	if err != nil || !strings.Contains(listed, `"engine":"local-model"`) || !strings.Contains(listed, `"Example-7B"`) ||
+		strings.Contains(listed, host.Key) {
+		t.Fatalf("local_list_models = %s, %v", listed, err)
+	}
+	unload()
+	reply, err := localChatCall(t.Context(), deps, json.RawMessage(`{"prompt":"hi"}`))
+	if err != nil || !strings.Contains(reply, "hello from the host") {
+		t.Fatalf("local_chat = %s, %v", reply, err)
+	}
+}
+
+// The model host must never reach what the mesh gateway, the GPU queues or the
+// heartbeat advertise.
+func TestLocalModelsHostIsNotAdvertised(t *testing.T) {
+	f := newHostFixture(t)
+	if _, err := runHostCommand(t, localModelsStartCmd, "Example-7B.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	host := f.waitState(t, localmodels.HostReady)
+	for _, engine := range status.DiscoverLocalEngines(t.Context()) {
+		if engine.Port == host.Port {
+			t.Fatalf("shared discovery reports the model host: %+v", engine)
+		}
 	}
 }
