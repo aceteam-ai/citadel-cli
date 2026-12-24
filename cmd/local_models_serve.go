@@ -30,22 +30,7 @@ var localModelsServeCmd = &cobra.Command{
 	Hidden: true,
 	Args:   cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
-			return fmt.Errorf("the managed engine currently requires Windows x64")
-		}
-		model, err := filepath.Abs(args[0])
-		if err != nil {
-			return err
-		}
-		info, err := os.Stat(model)
-		if err != nil || !info.Mode().IsRegular() || !strings.EqualFold(filepath.Ext(model), ".gguf") {
-			return fmt.Errorf("model must be an existing GGUF file")
-		}
-		alias, err := localModelAlias(model, localModelsAlias)
-		if err != nil {
-			return err
-		}
-		server, err := installedLocalEngine(cmd)
+		model, alias, server, err := resolveLocalModelServe(cmd, args[0])
 		if err != nil {
 			return err
 		}
@@ -70,6 +55,27 @@ var localModelsServeCmd = &cobra.Command{
 				return localmodels.LaunchEngine(ctx, spec)
 			}, cmd.OutOrStdout())
 	},
+}
+
+// resolveLocalModelServe checks a model file and finds its served name and the
+// verified engine that will run it. It is a variable so tests can run on an OS
+// without the engine.
+var resolveLocalModelServe = func(cmd *cobra.Command, file string) (model, alias, server string, err error) {
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+		return "", "", "", fmt.Errorf("the managed engine currently requires Windows x64")
+	}
+	if model, err = filepath.Abs(file); err != nil {
+		return "", "", "", err
+	}
+	info, err := os.Stat(model)
+	if err != nil || !info.Mode().IsRegular() || !strings.EqualFold(filepath.Ext(model), ".gguf") {
+		return "", "", "", fmt.Errorf("model must be an existing GGUF file")
+	}
+	if alias, err = localModelAlias(model, localModelsAlias); err != nil {
+		return "", "", "", err
+	}
+	server, err = installedLocalEngine(cmd)
+	return model, alias, server, err
 }
 
 // serveLocalModelHost runs one model host for this OS user until ctx ends:
