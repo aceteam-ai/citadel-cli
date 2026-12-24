@@ -393,6 +393,7 @@ func renderDoctorReport(w io.Writer, r doctorReport) {
 		for _, warning := range r.bindWarnings {
 			fmt.Fprintf(w, "  %s %s\n", warnColor.Sprint("[WARN]"), warning)
 		}
+		fmt.Fprintf(w, "  %s %s\n", warnColor.Sprint("[WARN]"), sandboxExposureDoctorNote)
 	}
 
 	headerColor.Fprintln(w, "\nSERVICE EXECUTABLE")

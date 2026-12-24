@@ -22,7 +22,10 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
+	"sync"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/services"
@@ -36,6 +39,59 @@ import (
 // terminal: a retry cannot fix it. The JSON body matches the shape of the other
 // node-permission sentinels so the control plane renders a consistent reason.
 var ErrSandboxedModuleUnavailable = errors.New(`{"reason":"sandboxed_module_unavailable","message":"This node cannot run the required sandboxed helper module. Either no container runtime can enforce the sandbox cgroup limits (rootless Podman needs cpu/memory/pids controller delegation; run 'citadel doctor'), the runtime is not reachable, or the module image is not present locally. A sandboxed module runs with no network and cannot pull its own image -- pre-pull it on the node, then retry."}`)
+
+// sandboxHostExposedError is the dispatch refusal for a node whose own engines
+// are published on all interfaces (citadel-cli#1293). A container on the
+// sandbox's internal bridge can still reach the bridge gateway, which is this
+// host, so a host service bound to 0.0.0.0 is reachable from the untrusted
+// parser. It is the same terminal refusal as ErrSandboxedModuleUnavailable
+// (errors.Is matches it, so the runner fails it on first delivery with reason
+// sandboxed_module_unavailable), with a message that names the cause.
+type sandboxHostExposedError struct {
+	services []string
+}
+
+func (e *sandboxHostExposedError) Error() string {
+	msg := "This node publishes an engine on all network interfaces (" + strings.Join(e.services, ", ") +
+		"). A sandboxed helper module can reach the host through its network gateway, so it would reach that engine. " +
+		"Set `bind: loopback` on those services in citadel.yaml (see 'citadel doctor'), restart them, then retry."
+	body, _ := json.Marshal(map[string]string{"reason": "sandboxed_module_unavailable", "message": msg})
+	return string(body)
+}
+
+func (e *sandboxHostExposedError) Is(target error) bool {
+	return target == ErrSandboxedModuleUnavailable
+}
+
+// SandboxHostExposureFunc lists this node's own services that are published on
+// all interfaces (empty when every one is loopback-only). An error means the
+// answer is unknown.
+type SandboxHostExposureFunc func() ([]string, error)
+
+var (
+	sandboxHostExposureMu  sync.RWMutex
+	sandboxHostExposureSrc SandboxHostExposureFunc
+)
+
+// SetSandboxHostExposureSource installs the host-exposure check the dispatch
+// guard consults. cmd wires it from the node manifest's bind resolution
+// (services/bind.go). With no source installed the guard refuses: an unknown
+// exposure is treated as exposed.
+func SetSandboxHostExposureSource(f SandboxHostExposureFunc) {
+	sandboxHostExposureMu.Lock()
+	defer sandboxHostExposureMu.Unlock()
+	sandboxHostExposureSrc = f
+}
+
+func currentSandboxHostExposure() ([]string, error) {
+	sandboxHostExposureMu.RLock()
+	f := sandboxHostExposureSrc
+	sandboxHostExposureMu.RUnlock()
+	if f == nil {
+		return nil, errors.New("no host exposure source installed")
+	}
+	return f()
+}
 
 // SandboxedRuntimeStatus is the generic (per-NODE, not per-module) availability
 // of the sandboxed runtime, reported on the heartbeat so a dispatcher routes
@@ -71,6 +127,7 @@ type sandboxRuntimeDeps struct {
 	preflight     func(rt catalog.ContainerRuntime) error
 	engineReady   func(ctx context.Context, rt catalog.ContainerRuntime) error
 	imagePresent  func(ctx context.Context, rt catalog.ContainerRuntime, ref string) bool
+	hostExposure  func() ([]string, error)
 }
 
 func defaultSandboxRuntimeDeps() sandboxRuntimeDeps {
@@ -88,6 +145,7 @@ func defaultSandboxRuntimeDeps() sandboxRuntimeDeps {
 		imagePresent: func(ctx context.Context, rt catalog.ContainerRuntime, ref string) bool {
 			return rt.EngineCommandContext(ctx, "image", "inspect", ref).Run() == nil
 		},
+		hostExposure: currentSandboxHostExposure,
 	}
 }
 
@@ -114,7 +172,10 @@ func ProbeSandboxedRuntime(ctx context.Context) SandboxedRuntimeStatus {
 // EnsureSandboxedModuleAvailable is the dispatch-time guard a handler calls
 // before running a job on a sandboxed module. It returns
 // ErrSandboxedModuleUnavailable (terminal, no retry) when the runtime is
-// unavailable OR the module's image is not present locally. On success the
+// unavailable, the module's image is not present locally, OR one of this node's
+// own engines is published on all interfaces (or that cannot be determined),
+// since the module could reach it through the bridge gateway
+// (citadel-cli#1293). On success the
 // caller may render + start the profile via the runtime seam.
 func EnsureSandboxedModuleAvailable(ctx context.Context, spec services.SandboxedModuleSpec) error {
 	return ensureSandboxedModuleAvailable(ctx, spec, defaultSandboxRuntimeDeps())
@@ -130,6 +191,16 @@ func ensureSandboxedModuleAvailable(ctx context.Context, spec services.Sandboxed
 	rt := d.selectRuntime()
 	if !d.imagePresent(ctx, rt, spec.Image) {
 		return ErrSandboxedModuleUnavailable
+	}
+	if d.hostExposure == nil {
+		return ErrSandboxedModuleUnavailable
+	}
+	exposed, err := d.hostExposure()
+	if err != nil {
+		return ErrSandboxedModuleUnavailable
+	}
+	if len(exposed) > 0 {
+		return &sandboxHostExposedError{services: exposed}
 	}
 	return nil
 }

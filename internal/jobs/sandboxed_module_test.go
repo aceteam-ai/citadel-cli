@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
@@ -22,7 +23,66 @@ func fakeDeps(preflightErr, engineErr error, imagePresent bool) sandboxRuntimeDe
 		preflight:     func(catalog.ContainerRuntime) error { return preflightErr },
 		engineReady:   func(context.Context, catalog.ContainerRuntime) error { return engineErr },
 		imagePresent:  func(context.Context, catalog.ContainerRuntime, string) bool { return imagePresent },
+		hostExposure:  func() ([]string, error) { return nil, nil },
 	}
+}
+
+// TestEnsureSandboxedModuleRefusesHostExposure pins the citadel-cli#1293
+// mitigation: a sandboxed module can reach the bridge gateway (this host), so
+// the guard refuses while any node engine is on all interfaces, and refuses
+// when that cannot be determined.
+func TestEnsureSandboxedModuleRefusesHostExposure(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("exposed engine -> terminal refusal naming it", func(t *testing.T) {
+		d := fakeDeps(nil, nil, true)
+		d.hostExposure = func() ([]string, error) { return []string{"ollama"}, nil }
+		err := ensureSandboxedModuleAvailable(ctx, okSpec(), d)
+		if !errors.Is(err, ErrSandboxedModuleUnavailable) {
+			t.Fatalf("err = %v, want a refusal matching ErrSandboxedModuleUnavailable", err)
+		}
+		var body struct {
+			Reason  string `json:"reason"`
+			Message string `json:"message"`
+		}
+		if jerr := json.Unmarshal([]byte(err.Error()), &body); jerr != nil {
+			t.Fatalf("refusal is not JSON: %v", jerr)
+		}
+		if body.Reason != "sandboxed_module_unavailable" {
+			t.Errorf("reason = %q", body.Reason)
+		}
+		if !strings.Contains(body.Message, "ollama") || !strings.Contains(body.Message, "bind: loopback") {
+			t.Errorf("message must name the service and the fix: %q", body.Message)
+		}
+	})
+
+	t.Run("exposure unknown -> refusal", func(t *testing.T) {
+		d := fakeDeps(nil, nil, true)
+		d.hostExposure = func() ([]string, error) { return nil, errors.New("manifest unreadable") }
+		if err := ensureSandboxedModuleAvailable(ctx, okSpec(), d); !errors.Is(err, ErrSandboxedModuleUnavailable) {
+			t.Fatalf("err = %v, want refusal", err)
+		}
+	})
+
+	t.Run("no exposure check wired -> refusal", func(t *testing.T) {
+		d := fakeDeps(nil, nil, true)
+		d.hostExposure = nil
+		if err := ensureSandboxedModuleAvailable(ctx, okSpec(), d); !errors.Is(err, ErrSandboxedModuleUnavailable) {
+			t.Fatalf("err = %v, want refusal", err)
+		}
+	})
+
+	t.Run("no source installed -> production seam refuses", func(t *testing.T) {
+		SetSandboxHostExposureSource(nil)
+		if _, err := currentSandboxHostExposure(); err == nil {
+			t.Fatal("an uninstalled source must read as unknown")
+		}
+		SetSandboxHostExposureSource(func() ([]string, error) { return nil, nil })
+		t.Cleanup(func() { SetSandboxHostExposureSource(nil) })
+		if got, err := currentSandboxHostExposure(); err != nil || len(got) != 0 {
+			t.Fatalf("installed source = %v, %v", got, err)
+		}
+	})
 }
 
 func TestSandboxedModuleCapabilitiesPreset(t *testing.T) {

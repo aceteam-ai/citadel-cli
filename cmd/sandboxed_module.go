@@ -41,3 +41,42 @@ func sandboxedModuleCapability() *status.SandboxedModuleCapability {
 	})
 	return sandboxCapVal
 }
+
+// citadel-cli#1293: a sandboxed module's internal bridge still routes to its
+// gateway, which is this host, so an engine published on all interfaces is
+// reachable from the untrusted parser. The dispatch guard refuses while any
+// is; this wires its answer from the same bind resolution `citadel doctor`
+// reports (engineExposedOnAllInterfaces).
+func init() {
+	jobs.SetSandboxHostExposureSource(sandboxHostExposedServices)
+}
+
+// sandboxExposureDoctorNote is the `citadel doctor` line printed under any
+// engine exposure warning, so the operator learns why sandboxed jobs refuse.
+const sandboxExposureDoctorNote = "sandboxed helper modules are refused on this node while an engine is published on all interfaces: " +
+	"a sandboxed container can reach the host through its network gateway."
+
+// sandboxHostExposedServices names the manifest engines published on all
+// interfaces. A manifest that cannot be read is an error, which the guard
+// treats as exposed.
+func sandboxHostExposedServices() ([]string, error) {
+	manifest, configDir, err := findAndReadManifest()
+	if err != nil {
+		return nil, err
+	}
+	return exposedManifestServices(manifest, configDir), nil
+}
+
+// exposedManifestServices is the hermetic core of sandboxHostExposedServices.
+func exposedManifestServices(manifest *CitadelManifest, configDir string) []string {
+	if manifest == nil {
+		return nil
+	}
+	var out []string
+	for _, s := range manifest.Services {
+		if serviceBindExposureWarning(s, configDir) != "" {
+			out = append(out, s.Name)
+		}
+	}
+	return out
+}
