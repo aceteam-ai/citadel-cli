@@ -20,24 +20,21 @@
 // relay for the TUI, wrong protocol and wrong directory. This is therefore
 // a dedicated, purpose-built Unix socket.
 //
-// # POSIX only -- this is NOT a cross-platform mechanism
+// # One access boundary per platform
 //
-// The real implementation (socket_posix.go, `//go:build !windows`) relies
-// on the socket file's `0600` permission bit as its ONLY access control:
-// only the same UID (or root) can connect. That is a real, kernel-enforced
-// boundary on Linux and macOS. It is NOT one on Windows: Go's `os.Chmod` on
-// Windows only toggles the read-only ATTRIBUTE, not a DACL, so a `0600`
-// unix socket there is reachable by any local account. Rather than serve a
-// socket with a false security guarantee, Windows gets a stub
-// (socket_windows.go) that never opens a socket at all and whose
-// `RequestPendingCode` fails honestly with ErrUnsupportedPlatform --
-// mirroring the existing posture for the P0 console renderer
-// (render_other.go, `unsupported_os`; Windows pairing-display end-to-end is
-// P3 in the design doc). A real Windows implementation needs a proper DACL
-// (see socket_windows.go's doc comment) and is tracked as a follow-up, not
-// built here.
+// On POSIX (socket_posix.go, `//go:build !windows`) the socket file's
+// `0600` permission bit is the ONLY access control: only the same UID (or
+// root) can connect, enforced by the kernel on Linux and macOS. That does
+// NOT carry over to Windows: Go's `os.Chmod` there only toggles the
+// read-only attribute and sets no DACL. So Windows (socket_windows.go,
+// citadel #962) serves the same one-shot protocol over a named pipe whose
+// protected DACL grants only the worker's account and elevated
+// Administrators, rejects remote clients, refuses to share a name another
+// account already holds, and is dialed at the Identification
+// impersonation level by a client that verifies the serving account. See
+// socket_windows.go's doc comment for the full rule.
 //
-// # Shape of the mechanism (POSIX)
+// # Shape of the mechanism (POSIX; Windows differs only as noted above)
 //
 //   - Path: <stateDir>/pairing.sock, where stateDir is the SAME
 //     network.GetNodeConfigDir() Configure() is pointed at -- the
@@ -56,40 +53,31 @@
 //   - Protocol: one-shot, unauthenticated-at-the-application-layer
 //     request/response. A client connects and reads until EOF; the server
 //     writes one JSON PendingCodeInfo and closes. There is no request to
-//     parse -- the socket's own file mode is the only access control this
-//     needs on POSIX (mirrors the design doc's explicit call-out that the
-//     TTY check on the CLI side is "cosmetic", not load-bearing).
+//     parse: the endpoint's own access boundary (file mode on POSIX, DACL
+//     on Windows) is the only access control this needs (mirrors the
+//     design doc's explicit call-out that the TTY check on the CLI side is
+//     "cosmetic", not load-bearing).
 package pairingdisplay
 
 import (
-	"errors"
 	"time"
 )
 
 // socketFileName is the pull-command socket's filename, written under the
 // same machine-convergent state dir as stateMarkerFile. Never contains the
-// code on disk -- on POSIX it is a Unix socket special file, not a regular
-// file with content; it is never created at all on Windows.
+// code on disk: on POSIX it is a Unix socket special file, not a regular
+// file with content; it is never created at all on Windows, which uses a
+// named pipe (pipeNameForStateDir) instead.
 const socketFileName = "pairing.sock"
 
-// ErrUnsupportedPlatform is returned by RequestPendingCode on a platform
-// where the pull-command socket provides no real access control (Windows --
-// see socket_windows.go). It is a distinct, non-nil error rather than a
-// silent Pending:false, because those two outcomes mean very different
-// things to an operator: "the platform pushed a code and you can't get it
-// this way yet" versus "nothing is pending." Conflating them would be
-// actively misleading, not just imprecise.
-var ErrUnsupportedPlatform = errors.New("pairing-code pull is not supported on this platform yet (tracked as a follow-up; use the console renderer or the operator's linked device instead)")
-
-// PendingCodeInfo is what the pairing.sock listener serves to
+// PendingCodeInfo is what the pull-command endpoint serves to
 // `citadel pairing-code` (cmd/pairing_code.go). Code is the one sensitive
-// field -- see the package doc's no-leak discipline: it must never be
-// logged or written to the crash marker, only served over this 0600,
-// same-UID-only socket (POSIX only -- see this file's package doc).
+// field (see the package doc's no-leak discipline): it must never be
+// logged or written to the crash marker, only served over the 0600 socket
+// (POSIX) or the owner-and-Administrators pipe (Windows).
 type PendingCodeInfo struct {
 	// Pending is false when nothing is currently pending (including "no
-	// worker process is running at all", or "this platform doesn't support
-	// the pull command" -- see RequestPendingCode).
+	// worker process is running at all"; see RequestPendingCode).
 	Pending        bool      `json:"pending"`
 	Code           string    `json:"code,omitempty"`
 	GrantRequestID string    `json:"grant_request_id,omitempty"`
