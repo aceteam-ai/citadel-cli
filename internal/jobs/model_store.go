@@ -193,6 +193,47 @@ func refusePinnedPayloadWithoutStore(payload map[string]string, engine string) e
 		pinDescription(revision, len(pins)), engine, engine)
 }
 
+// checkDefaultCacheDirWritable refuses a pull into the Citadel-owned default
+// store when that directory exists but this process cannot write it, which is
+// what a container runtime leaves behind when it creates a missing bind source
+// as root (citadel-cli#682). The refusal names the directory and the fix
+// rather than letting the downloader fail with a bare permission error.
+func checkDefaultCacheDirWritable(ctx JobContext, jobID, dir string) error {
+	if err := services.CheckEngineCacheDirWritable(dir); err != nil {
+		ctx.Log("error", "     - [Job %s] MODEL_CACHE_PULL refused: %v", jobID, err)
+		return err
+	}
+	return nil
+}
+
+// engineCacheBaseFn resolves the ~/citadel-cache base the embedded compose files
+// mount from. A seam so tests never create directories under the real home;
+// "" skips the pre-create entirely.
+var engineCacheBaseFn = defaultEngineCacheBase
+
+func defaultEngineCacheBase() string {
+	home, err := platform.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "citadel-cache")
+}
+
+// ensureDefaultEngineCacheDir creates an embedded engine's default cache
+// directory before compose up, so the container runtime never creates it as
+// root (citadel-cli#682). It does nothing when the manifest configures a
+// model_store for the engine (that directory is mounted instead, and Citadel
+// never creates an operator store). Best effort: a failure is logged and the
+// start proceeds as it did before.
+func ensureDefaultEngineCacheDir(ctx JobContext, manifestPath, engine string) {
+	if _, custom := modelStoreConfigFromManifestFile(manifestPath).Roots[engine]; custom {
+		return
+	}
+	if _, err := services.EnsureEngineCacheDir(engineCacheBaseFn(), engine); err != nil {
+		ctx.Log("warn", "     - could not create the cache directory for %s before start: %v", engine, err)
+	}
+}
+
 func pinDescription(revision string, pinCount int) string {
 	if revision != "" && pinCount > 0 {
 		return fmt.Sprintf("revision %q and %d sha256 pin(s)", revision, pinCount)
