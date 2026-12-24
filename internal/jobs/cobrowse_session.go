@@ -558,11 +558,14 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		}
 		var st platform.CobrowseSessionStatus
 		if frame := job.Payload["frame"]; frame != "" {
-			_, guarded := job.Payload["expected_target_token"]
-			if hasCoords || guarded {
-				return nil, fmt.Errorf("frame click requires a selector without coordinates or a target token")
+			if hasCoords {
+				return nil, fmt.Errorf("frame click requires a selector without coordinates")
 			}
-			st, err = mgr.ClickFrame(id, frame, selector)
+			if expected, guarded := job.Payload["expected_target_token"]; guarded {
+				st, err = mgr.ClickFrameGuarded(id, frame, selector, expected)
+			} else {
+				st, err = mgr.ClickFrame(id, frame, selector)
+			}
 		} else if expected, guarded := job.Payload["expected_target_token"]; guarded {
 			st, err = mgr.ClickGuarded(id, selector, x, y, expected)
 		} else {
@@ -593,7 +596,11 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if kind == "click" && (selector == "") == !hasCoords {
 			return nil, fmt.Errorf("inspect_target requires exactly one selector or coordinate pair")
 		}
-		info, err := mgr.InspectTarget(id, platform.TargetProbe{Kind: kind, Selector: selector, X: x, Y: y})
+		frame := job.Payload["frame"]
+		if frame != "" && hasCoords {
+			return nil, fmt.Errorf("inspect_target with a frame requires a selector without coordinates")
+		}
+		info, err := mgr.InspectTarget(id, platform.TargetProbe{Kind: kind, Selector: selector, X: x, Y: y, Frame: frame})
 		if err != nil {
 			return nil, err
 		}
