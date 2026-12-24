@@ -14,6 +14,8 @@ import (
 var (
 	ErrNativePruneInput  = errors.New("housekeeping_native_prune_input_invalid")
 	ErrNativePruneFailed = errors.New("housekeeping_native_prune_failed")
+
+	errNativePruneNotStore = errors.New("housekeeping_native_prune_root_not_a_store")
 )
 
 // NativePruneTimeout bounds one package-manager prune. A timeout is a failure
@@ -21,9 +23,10 @@ var (
 const NativePruneTimeout = 10 * time.Minute
 
 // NativePruneCommand returns the package manager's own prune for a target kind.
-// These commands remove only entries the tool itself considers unreferenced
-// and coordinate with that tool's own writers, so the tool, not this package,
-// decides what is deleted. Every other kind needs whole-entry removal, which
+// Inside a real store these commands remove only entries the tool considers
+// unreferenced and coordinate with that tool's own writers. In any other
+// directory they also delete files that are not theirs, so a caller must pass
+// CheckRoot first. Every other kind needs whole-entry removal, which
 // still lacks producer exclusion, and returns ok == false.
 func NativePruneCommand(kind, root string) (tool string, args []string, ok bool) {
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
@@ -46,7 +49,7 @@ type NativePruneEnv struct {
 	Run         func(ctx context.Context, path string, args []string) error
 	OpenHandles func(ctx context.Context, root string) State
 	Available   func(root string) (uint64, error)
-	CheckRoot   func(root string) error
+	CheckRoot   func(kind, root string) error
 }
 
 // DefaultNativePruneEnv is the production wiring.
@@ -131,10 +134,13 @@ func pruneOne(ctx context.Context, journal *os.Root, target PolicyTarget, env Na
 		result.Reason = "native_prune_unsupported"
 		return result, nil
 	}
-	if err := env.CheckRoot(target.Root); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	if err := env.CheckRoot(target.Kind, target.Root); err != nil {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
 			result.Reason = "target_missing"
-		} else {
+		case errors.Is(err, errNativePruneNotStore):
+			result.Reason = "root_not_a_store"
+		default:
 			result.Reason = "root_refused"
 		}
 		return result, nil

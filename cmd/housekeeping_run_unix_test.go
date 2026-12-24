@@ -45,7 +45,7 @@ func TestHousekeepingRunPrunesAndRecordsReceiptInStatus(t *testing.T) {
 		LookPath:    func(name string) (string, error) { return "/fixture/bin/" + name, nil },
 		OpenHandles: func(context.Context, string) housekeeping.State { return housekeeping.Unknown },
 		Available:   func(string) (uint64, error) { return free, nil },
-		CheckRoot:   func(string) error { return nil },
+		CheckRoot:   func(string, string) error { return nil },
 		Run: func(_ context.Context, path string, args []string) error {
 			calls = append(calls, append([]string{path}, args...))
 			free = 2000

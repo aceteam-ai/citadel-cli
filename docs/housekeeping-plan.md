@@ -89,9 +89,11 @@ This remains advisory and never proves the worktree safe to remove.
 `citadel housekeeping run` is the first executor. `housekeeping.RunNativePrune`
 owns its decisions and `housekeeping.NativePruneCommand` owns the only argv it
 runs: `uv cache prune --cache-dir ROOT` for `uv_cache` and
-`pnpm store prune --store-dir ROOT` for `pnpm_store`. Those commands remove
-only entries the tool itself considers unreferenced and coordinate with that
-tool's own writers, so the tool, not citadel, decides what is deleted. Every
+`pnpm store prune --store-dir ROOT` for `pnpm_store`. Inside a
+real store those commands remove only entries the tool considers unreferenced
+and coordinate with that tool's own writers. In any other directory they also
+delete unrelated files, so `looksLikeStore` first requires the root to be a
+store of the declared kind that holds nothing else. Every
 other kind (Go build cache, npm, Gradle, Docker builder, scratch, worktree)
 is reported as `native_prune_unsupported` and left alone, because removing
 whole entries still needs the producer exclusion described below.
@@ -106,7 +108,9 @@ skipped when its root is missing, a symlink or not owned by the effective
 user, when free space cannot be read, when a process is positively observed
 holding the root, or when the tool is not installed. Unknown open-handle
 evidence does not block a native prune; it must still block any whole-entry
-removal. The age threshold does not apply, because reachability, not age,
+removal. A root with any entry the check does not know, such as a parent of the
+store or a layout from a newer tool, is skipped as `root_not_a_store`; the tool
+never runs on it. The age threshold does not apply, because reachability, not age,
 decides what a native prune removes.
 
 Each prune is journaled in `<node config dir>/housekeeping/journal`, created

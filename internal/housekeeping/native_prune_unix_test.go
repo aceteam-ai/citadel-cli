@@ -56,7 +56,7 @@ func privateDir(t *testing.T) string {
 
 func TestNativePruneRunsToolBelowThresholdAndSettlesMeasuredBytes(t *testing.T) {
 	journal, now := journalFixture(t)
-	uvRoot, pnpmRoot := privateDir(t), privateDir(t)
+	uvRoot, pnpmRoot := storeFixture(t, "uv_cache"), storeFixture(t, "pnpm_store")
 	fake := &fakePrune{free: map[string]uint64{uvRoot: 100, pnpmRoot: 100}, after: 600, handles: Unknown}
 	policy := Policy{Version: 1, Targets: []PolicyTarget{
 		{ID: "uv-a", Kind: "uv_cache", Root: uvRoot, KeepFreeBytes: 500},
@@ -92,7 +92,7 @@ func TestNativePruneRunsToolBelowThresholdAndSettlesMeasuredBytes(t *testing.T) 
 
 func TestNativePruneGuardSkipsWithoutRunningOrJournaling(t *testing.T) {
 	journal, now := journalFixture(t)
-	root := privateDir(t)
+	root := storeFixture(t, "uv_cache")
 	cases := []struct {
 		name    string
 		target  PolicyTarget
@@ -130,7 +130,7 @@ func TestNativePruneGuardSkipsWithoutRunningOrJournaling(t *testing.T) {
 
 func TestNativePruneRefusesSymlinkAndForeignRoots(t *testing.T) {
 	journal, now := journalFixture(t)
-	real := privateDir(t)
+	real := storeFixture(t, "uv_cache")
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestNativePruneRefusesSymlinkAndForeignRoots(t *testing.T) {
 	}
 	if os.Geteuid() != 0 {
 		// The filesystem root is owned by root, never by an unprivileged test account.
-		if checkNativePruneRoot("/") == nil {
+		if checkNativePruneRoot("uv_cache", "/") != errNativePruneRoot {
 			t.Fatal("foreign-owned root admitted")
 		}
 	}
@@ -151,7 +151,7 @@ func TestNativePruneRefusesSymlinkAndForeignRoots(t *testing.T) {
 
 func TestNativePruneFailureKeepsHoldAndStopsLaterRuns(t *testing.T) {
 	journal, now := journalFixture(t)
-	first, second := privateDir(t), privateDir(t)
+	first, second := storeFixture(t, "uv_cache"), storeFixture(t, "uv_cache")
 	fake := &fakePrune{free: map[string]uint64{first: 1, second: 1}, handles: No, runErr: errors.New("fixture-private-output")}
 	policy := Policy{Version: 1, Targets: []PolicyTarget{
 		{ID: "a-uv", Kind: "uv_cache", Root: first, KeepFreeBytes: 10},

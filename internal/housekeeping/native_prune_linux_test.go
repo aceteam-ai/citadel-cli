@@ -13,8 +13,8 @@ import (
 // filesystem is below its threshold.
 func TestNativePruneLeavesStoreWithOpenHandleAlone(t *testing.T) {
 	journal, now := journalFixture(t)
-	root := privateDir(t)
-	held, err := os.Create(filepath.Join(root, "in-use"))
+	root := storeFixture(t, "pnpm_store")
+	held, err := os.Create(filepath.Join(root, "v10", "files", "0a", "in-use"))
 	if err != nil {
 		t.Fatal(err)
 	}

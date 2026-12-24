@@ -77,7 +77,8 @@ only explicit settlement may clear a pending run.
 `housekeeping.RunNativePrune` (behind the manual, non-root `citadel housekeeping
 run`) is its only caller: below a target's keep-free threshold it runs the
 package manager's own prune, and `housekeeping.NativePruneCommand` owns which
-kinds have one (uv and pnpm only). A failed prune keeps the journal hold. No
+kinds have one (uv and pnpm only). Both tools delete unrelated files in a directory
+that is not their store, so `looksLikeStore` must accept the root first. A failed prune keeps the journal hold. No
 timer or platform trigger invokes it, and no whole-entry cache, scratch or
 worktree deletion is enabled.
 
