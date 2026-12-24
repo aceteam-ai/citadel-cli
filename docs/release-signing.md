@@ -134,13 +134,19 @@ moving and cannot make an in-flight draft unsignable.
    CI verifies archive consistency and each CLI's recorded main package, exact
    version stamp and OS/architecture using that same parser. Each setup
    executable is bound to the successful CI build by its digest in the CI
-   receipt; the release verifier does not unpack its embedded binary. CI
+   receipt; the release verifier does not unpack its embedded binary. The
+   amd64 setup also carries the desktop app, which the draft job does not build:
+   `fetch_desktop_app` downloads the `citadel-desktop-windows-amd64` artifact by
+   ID from the same CI run the receipt names, and refuses unless the artifact's
+   run, commit and branch match, its digest matches the one recorded at upload,
+   and it holds exactly one unsigned amd64 executable. CI
    rechecks the fresh release branch and the gates, and creates an unsigned **draft** release whose tag name is
    the version and whose `target_commitish` is the exact source commit. CI
    pushes no tag (see "Where tags are created"). It never signs, publishes or
    updates Homebrew.
 3. CI prints a `CITADEL_DRAFT_RECEIPT` in its Actions log binding the tag,
-   source commit, merged PR, CI run and manifest SHA-256. The draft body holds
+   source commit, merged PR, CI run, manifest SHA-256 and the unsigned desktop
+   app's SHA-256 (`desktop_app_sha256`). The draft body holds
    a copy, but the signer requires equality with the successful workflow log.
    This prevents replacement of both the archives and unsigned manifest from
    being mistaken for the original CI output. Missing/deleted logs fail closed.
