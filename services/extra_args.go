@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -41,15 +42,17 @@ import (
 
 // Compose env var names the llamacpp/bonsai templates reference.
 const (
-	EnvLlamacppExtraArgs = "CITADEL_LLAMACPP_EXTRA_ARGS"
-	EnvBonsaiExtraArgs   = "CITADEL_BONSAI_EXTRA_ARGS"
+	EnvLlamacppExtraArgs   = "CITADEL_LLAMACPP_EXTRA_ARGS"
+	EnvBonsaiExtraArgs     = "CITADEL_BONSAI_EXTRA_ARGS"
+	EnvLlamAmpereExtraArgs = "CITADEL_LLAMAMPERE_EXTRA_ARGS"
 )
 
 // extraArgsEnv maps each service that honors `extra_args` to its compose var.
-// Both run the llama-server CLI; every other service refuses the field.
+// All run the llama-server CLI; every other service refuses the field.
 var extraArgsEnv = map[string]string{
-	"llamacpp": EnvLlamacppExtraArgs,
-	"bonsai":   EnvBonsaiExtraArgs,
+	"llamacpp":   EnvLlamacppExtraArgs,
+	"bonsai":     EnvBonsaiExtraArgs,
+	"llamampere": EnvLlamAmpereExtraArgs,
 }
 
 // extraArgsModelRoot is where the engine containers mount the model cache. A
@@ -128,14 +131,16 @@ func ComposeConsumesExtraArgs(composeContent, service string) bool {
 type extraArgKind int
 
 const (
-	kindSwitch    extraArgKind = iota // takes no value
-	kindInt                           // non-negative integer
-	kindGPULayer                      // integer (llama.cpp accepts -1), "auto" or "all"
-	kindFlash                         // on, off or auto; the value is required
-	kindEnum                          // one of enum
-	kindIdent                         // short lowercase identifier
-	kindModelPath                     // absolute path under /models
-	kindOverride                      // tensor override, CPU target only
+	kindSwitch        extraArgKind = iota // takes no value
+	kindInt                               // non-negative integer
+	kindGPULayer                          // integer (llama.cpp accepts -1), "auto" or "all"
+	kindFlash                             // on, off or auto; the value is required
+	kindEnum                              // one of enum
+	kindIdent                             // short lowercase identifier
+	kindModelPath                         // absolute path under /models
+	kindOverride                          // tensor override, CPU target only
+	kindModelPathList                     // comma-separated absolute paths under /models
+	kindIntOrEnum                         // non-negative integer or one of enum
 )
 
 type extraArgSpec struct {
@@ -178,6 +183,44 @@ var extraArgAllowlist = map[string]extraArgSpec{
 	"--load-mode":        {kind: kindIdent},
 }
 
+// extraArgServiceAllowlist adds flags only one service's llama-server build
+// has. llamacpp and bonsai would exit on an unknown flag, so these stay out of
+// the shared table (citadel-cli#2612). --spec-type and -md are shared already.
+var extraArgServiceAllowlist = map[string]map[string]extraArgSpec{
+	"llamampere": {
+		// Extra GGUF shards, used for the per-layer-embedding side file.
+		"--ple":         {kind: kindModelPathList},
+		"--preset":      {kind: kindEnum, enum: llamAmperePresets},
+		"--moe-ram-mib": {kind: kindIntOrEnum, enum: []string{"off", "auto"}},
+		"--moe-cache":   {kind: kindIntOrEnum, enum: []string{"auto", "on", "soft", "off"}},
+	},
+}
+
+// llamAmperePresets are the card profiles of the pinned llamAmpere build, each
+// also accepted with upstream's "-headless" suffix. Recheck on an image bump.
+var llamAmperePresets = withHeadless("auto",
+	"24dense", "16dense", "12dense", "10dense", "8dense",
+	"24ink", "24ink-mu4", "12ink", "10ink", "8ink",
+	"16qwen4", "12qwen4", "10qwen4", "8qwen4")
+
+func withHeadless(names ...string) []string {
+	out := make([]string, 0, 2*len(names))
+	for _, n := range names {
+		out = append(out, n, n+"-headless")
+	}
+	return out
+}
+
+// lookupExtraArg returns the spec for flag on service: the shared table, then
+// the service's own additions.
+func lookupExtraArg(service, flag string) (extraArgSpec, bool) {
+	if spec, ok := extraArgAllowlist[flag]; ok {
+		return spec, true
+	}
+	spec, ok := extraArgServiceAllowlist[service][flag]
+	return spec, ok
+}
+
 // extraArgRefusals names flags that are refused for a reason worth stating,
 // rather than the generic "not in the allowlist" message. Anything absent from
 // both tables is refused as unknown.
@@ -190,8 +233,8 @@ var extraArgRefusals = map[string]string{
 	"--api-key-file":       "changes the API key",
 	"--ssl-key-file":       "changes the TLS configuration",
 	"--ssl-cert-file":      "changes the TLS configuration",
-	"-m":                   "selects a model path (use LLAMACPP_MODEL / BONSAI_MODEL)",
-	"--model":              "selects a model path (use LLAMACPP_MODEL / BONSAI_MODEL)",
+	"-m":                   "selects a model path (use LLAMACPP_MODEL / LLAMAMPERE_MODEL / BONSAI_MODEL)",
+	"--model":              "selects a model path (use LLAMACPP_MODEL / LLAMAMPERE_MODEL / BONSAI_MODEL)",
 	"-mu":                  "downloads a model from a URL",
 	"--model-url":          "downloads a model from a URL",
 	"-hf":                  "downloads a model from the network",
@@ -288,9 +331,9 @@ func ValidateExtraArgs(service string, args []string) ([]string, error) {
 		if reason, refused := extraArgRefusals[flag]; refused {
 			return nil, fmt.Errorf("extra_args: flag %s is refused: it %s", flag, reason)
 		}
-		spec, ok := extraArgAllowlist[flag]
+		spec, ok := lookupExtraArg(service, flag)
 		if !ok {
-			return nil, fmt.Errorf("extra_args: flag %q is not in the allowlist (allowed: %s)", flag, strings.Join(allowedFlagNames(), " "))
+			return nil, fmt.Errorf("extra_args: flag %q is not in the allowlist (allowed: %s)", flag, strings.Join(allowedFlagNames(service), " "))
 		}
 		if spec.kind == kindSwitch {
 			continue
@@ -309,9 +352,12 @@ func ValidateExtraArgs(service string, args []string) ([]string, error) {
 
 func isFlashValue(v string) bool { return v == "on" || v == "off" || v == "auto" }
 
-func allowedFlagNames() []string {
+func allowedFlagNames(service string) []string {
 	names := make([]string, 0, len(extraArgAllowlist))
 	for name := range extraArgAllowlist {
+		names = append(names, name)
+	}
+	for name := range extraArgServiceAllowlist[service] {
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -373,6 +419,16 @@ func checkExtraArgValue(flag string, spec extraArgSpec, v string) error {
 		}
 	case kindModelPath:
 		return checkModelPath(flag, v)
+	case kindModelPathList:
+		for _, p := range strings.Split(v, ",") {
+			if err := checkModelPath(flag, p); err != nil {
+				return err
+			}
+		}
+	case kindIntOrEnum:
+		if !reUint.MatchString(v) && !slices.Contains(spec.enum, v) {
+			return bad("a non-negative integer, " + strings.Join(spec.enum, ", "))
+		}
 	case kindOverride:
 		return checkTensorOverride(flag, v)
 	}

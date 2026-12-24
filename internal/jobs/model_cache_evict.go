@@ -65,7 +65,7 @@ func (h *ModelCacheEvictHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 			return nil, ErrUnsafeModelPath
 		}
 		return h.evictHuggingFace(ctx, job.ID, modelName, engine)
-	case "llamacpp":
+	case "llamacpp", "llamampere":
 		// Routed separately from vllm (citadel #906 / #682 P1): llamacpp's
 		// cache is a flat directory of raw GGUF files, not the HF hub-cache
 		// blob layout evictHuggingFace resolves via hfCacheDir -- routing
@@ -76,7 +76,7 @@ func (h *ModelCacheEvictHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 	case "basalt":
 		return h.evictModelFile(ctx, job.ID, modelName, engine)
 	default:
-		return nil, fmt.Errorf("unsupported engine %q: must be ollama, vllm, llamacpp, or basalt", engine)
+		return nil, fmt.Errorf("unsupported engine %q: must be ollama, vllm, llamacpp, llamampere, or basalt", engine)
 	}
 }
 

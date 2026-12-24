@@ -402,7 +402,7 @@ func TestRecordLlamaCppCacheIndexEntry_TreeFetchSucceeds(t *testing.T) {
 		}, nil
 	}
 
-	recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "TheBloke/Some-GGUF", nil, nil, dir, map[string]bool{}, 100)
+	recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "llamacpp", "TheBloke/Some-GGUF", nil, nil, dir, map[string]bool{}, 100)
 
 	e, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, "TheBloke/Some-GGUF")
 	if !ok {
@@ -455,7 +455,7 @@ func TestRecordLlamaCppCacheIndexEntry_UsesStoreOpenAtWrite(t *testing.T) {
 			return []hfTreeEntry{{Type: "file", Path: "model.gguf", Size: 1}}, nil
 		}
 
-		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "llamacpp", "org/repo", nil, nil, dir, map[string]bool{}, 1)
 
 		if _, ok := fresh.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo"); !ok {
 			t.Fatal("entry was not written through the store current at write time")
@@ -478,7 +478,7 @@ func TestRecordLlamaCppCacheIndexEntry_UsesStoreOpenAtWrite(t *testing.T) {
 			return []hfTreeEntry{{Type: "file", Path: "model.gguf", Size: 1}}, nil
 		}
 
-		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "llamacpp", "org/repo", nil, nil, dir, map[string]bool{}, 1)
 
 		if _, ok := stale.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo"); ok {
 			t.Fatal("entry was written after the cache index was reset mid-fetch")
@@ -507,7 +507,7 @@ func TestRecordLlamaCppCacheIndexEntry_UsesStoreOpenAtWrite(t *testing.T) {
 			return nil, errors.New("network unavailable")
 		}
 
-		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "llamacpp", "org/repo", nil, nil, dir, map[string]bool{}, 1)
 
 		e, ok := stale.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo")
 		if !ok || len(e.Files) != 1 || e.Files[0] != "stale-only.gguf" {
@@ -542,7 +542,7 @@ func TestRecordLlamaCppCacheIndexEntry_UsesStoreOpenAtWrite(t *testing.T) {
 			return nil, errors.New("network unavailable")
 		}
 
-		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "org/repo", nil, nil, dir, map[string]bool{}, 1)
+		recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "llamacpp", "org/repo", nil, nil, dir, map[string]bool{}, 1)
 
 		e, ok := fresh.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo")
 		if !ok {
@@ -597,7 +597,7 @@ func TestRecordLlamaCppCacheIndexEntry_TreeFetchFailsFallsBackToDiff(t *testing.
 		return nil, errors.New("network unavailable")
 	}
 
-	recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "TheBloke/Some-GGUF", nil, nil, dir, beforeFiles, 200)
+	recordLlamaCppCacheIndexEntry(JobContext{}, "job-1", "llamacpp", "TheBloke/Some-GGUF", nil, nil, dir, beforeFiles, 200)
 
 	e, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, "TheBloke/Some-GGUF")
 	if !ok {

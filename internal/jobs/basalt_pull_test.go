@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -111,5 +112,26 @@ func TestBasaltPullRefusals(t *testing.T) {
 				t.Errorf("err = %v, want one containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// Like the GGUF engines, a pull into a default store this process cannot write
+// (a container runtime created it as root) is refused before any download.
+func TestBasaltPullRefusesUnwritableDefaultStore(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs directory permissions that apply to this user")
+	}
+	useModelStore(t, services.ModelStoreConfig{}, basaltTestTree, nil)
+	dir := defaultBasaltCacheDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	_, err := (&ModelCachePullHandler{}).Execute(JobContext{}, pullJob("basalt", basaltTestRepo+":NVFP4", nil))
+	if !errors.Is(err, services.ErrEngineCacheDirNotWritable) {
+		t.Fatalf("err = %v, want ErrEngineCacheDirNotWritable", err)
 	}
 }

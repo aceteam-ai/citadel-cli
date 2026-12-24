@@ -40,6 +40,9 @@ func (h *ModelCachePullHandler) pullBasalt(ctx JobContext, jobID, modelName stri
 		if err := refusePinnedPayloadWithoutStore(payload, "basalt"); err != nil {
 			return nil, err
 		}
+		if err := checkDefaultCacheDirWritable(ctx, jobID, store.Root); err != nil {
+			return nil, err
+		}
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx.Context(), hfMetadataTimeout)

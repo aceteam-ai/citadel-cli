@@ -193,9 +193,18 @@ func runLocalEngine(cmd *cobra.Command, served string, run func(ctx context.Cont
 	}
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 	defer stop()
+	record := localmodels.EngineRecord{Port: port, KeyFile: keyPath, Model: served}
+	defer func() { _ = localmodels.RemoveEngineRecord(stateDir, record) }()
 	return run(ctx, keyPath, port, func() error {
 		modelLine := ""
 		if served != "" {
+			// Published only once the engine answers, so local_list_models
+			// and local_chat never see an engine that is still loading. They
+			// match the engine by its served model name, so an engine whose
+			// name is not known is not published.
+			if err := localmodels.WriteEngineRecord(stateDir, record); err != nil {
+				return fmt.Errorf("publish local engine for local tools: %w", err)
+			}
 			modelLine = "Model: " + served + "\n"
 		}
 		_, err := fmt.Fprintf(cmd.OutOrStdout(),
