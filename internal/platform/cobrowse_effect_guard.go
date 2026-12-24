@@ -21,6 +21,9 @@ const effectAttributionWindow = 5 * time.Second
 
 var errEffectWatcherUnavailable = errors.New("browser effect guard is unavailable")
 
+var ErrEffectGuardUnavailable = errors.New("effect_guard_unavailable")
+var ErrEffectPending = errors.New("effect_pending")
+
 // ErrEffectGuardGap requires the caller to use individual action approval.
 var ErrEffectGuardGap = errors.New("browser effect guard cannot cover this page; use individual action approval")
 
@@ -348,9 +351,10 @@ func (w *effectWatcher) readLoop() {
 			params := map[string]any{"requestId": p.RequestID}
 			w.session.mu.Lock()
 			viewerHasControl := w.session.viewerHasControlLocked()
+			humanUntil := w.session.effectHumanUntil
 			w.session.mu.Unlock()
 			decision := effectguard.Classify(facts)
-			if viewerHasControl && decision != effectguard.Refuse {
+			if passHumanApprovedEffect(viewerHasControl, humanUntil, time.Now(), decision) {
 				// The human drives: their own requests are not held. A request
 				// the classifier refuses (ping, reports, non-web schemes) stays
 				// refused, so a timer planted before the handoff cannot use it.
@@ -399,7 +403,48 @@ func (s *cobrowseSession) noteEffectDispatch() {
 	s.mu.Lock()
 	if s.effectWatcher != nil {
 		s.effectActionUntil = time.Now().Add(effectAttributionWindow)
+		if s.effectApproval == "human" {
+			s.effectHumanUntil = s.effectActionUntil
+		}
 	}
+	s.mu.Unlock()
+}
+
+// beginEffectAction refuses before browser input when a requested guard is not
+// armed or another effect awaits a human. The caller holds actionMu until the
+// action returns so its approval cannot be borrowed by a concurrent job.
+func (s *cobrowseSession) beginEffectAction(approval string) error {
+	if approval != "" && approval != "effect_guard" && approval != "human" {
+		return fmt.Errorf("unsupported browser action approval %q", approval)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.effectWanted {
+		if approval == "effect_guard" {
+			return ErrEffectGuardUnavailable
+		}
+		return nil
+	}
+	w := s.effectWatcher
+	if w == nil || w.closed.Load() || !w.armed.Load() || s.effectGap {
+		return ErrEffectGuardUnavailable
+	}
+	if len(w.table.List(time.Now())) != 0 {
+		return ErrEffectPending
+	}
+	if approval == "" {
+		approval = "effect_guard"
+	}
+	s.effectApproval = approval
+	if approval != "human" {
+		s.effectHumanUntil = time.Time{}
+	}
+	return nil
+}
+
+func (s *cobrowseSession) endEffectAction() {
+	s.mu.Lock()
+	s.effectApproval = ""
 	s.mu.Unlock()
 }
 
@@ -407,6 +452,10 @@ func (w *effectWatcher) attributed(now time.Time) bool {
 	w.session.mu.Lock()
 	defer w.session.mu.Unlock()
 	return now.Before(w.session.effectActionUntil)
+}
+
+func passHumanApprovedEffect(viewerHasControl bool, humanUntil, now time.Time, decision effectguard.Decision) bool {
+	return decision != effectguard.Refuse && (viewerHasControl || now.Before(humanUntil))
 }
 
 func (w *effectWatcher) denyHeld() {
