@@ -411,8 +411,14 @@ class Fake(release.Runner):
                 del self.asset_ids[name]
                 self.sync_assets()
                 return ''
-            if any(item.startswith('body=') for item in argv):
-                self.release['body'] = next(item[5:] for item in argv if item.startswith('body='))
+            fields = dict(item.split('=', 1) for item in argv[5:] if '=' in item)
+            if 'body' in fields:
+                # GitHub renames a draft whose tag does not exist yet when an
+                # update omits tag_name.
+                self.release['tag_name'] = fields.get('tag_name', 'untagged-0123456789abcdef')
+                self.release['target_commitish'] = fields.get(
+                    'target_commitish', self.release['target_commitish'])
+                self.release['body'] = fields['body']
                 return ''
             self.release['draft'] = False
             self.tag_sha = self.created_tag_sha
@@ -459,12 +465,6 @@ class NotaryFake(Fake):
             del self.asset_ids[name]
             del self.bytes[name]
             self.sync_assets()
-            return ''
-        if argv[:4] == ['gh', 'api', '--method', 'PATCH'] and any(
-            item.startswith('body=') for item in argv
-        ):
-            self.calls.append(('run', argv))
-            self.release['body'] = next(item[5:] for item in argv if item.startswith('body='))
             return ''
         if argv[:3] == ['gh', 'release', 'upload'] and len(argv) > 7:
             self.calls.append(('run', argv))
@@ -568,9 +568,7 @@ class ReleaseDraftTests(unittest.TestCase):
                 release.sign_draft(self.fake, TAG, notarize=True)
         self.assertTrue(self.fake.release['draft'])
         self.assertFalse(self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh']))
-        self.assertFalse(self.fake.has_command(['gh', 'api', '--method', 'PATCH',
-                                                 'repos/aceteam-ai/citadel-cli/releases/8',
-                                                 '-F', 'draft=false']))
+        self.assertFalse(self.fake.has_command(['gh', 'api', '--method', 'PATCH']))
         self.assertEqual(release.receipt_from(self.fake.release['body']), self.fake.receipt)
         self.assertIsNone(release.notarized_manifest_digest(self.fake.release['body']))
         self.assertEqual(self.fake.bytes['checksums.txt'], original['checksums.txt'])
@@ -644,6 +642,39 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertEqual(self.fake.release['body'], body)
         self.assertFalse(any(kind == 'run' and any(i.startswith('body=') for i in argv)
                              for kind, argv in self.fake.calls))
+
+    def test_every_draft_patch_restates_tag_and_target(self):
+        self.staged_and_signed()
+        self.assertEqual(self.fake.release['tag_name'], TAG)
+        self.assertEqual(self.fake.release['target_commitish'], SHA)
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.sign_draft(self.fake, TAG, publish=True)
+        patches = [argv for kind, argv in self.fake.calls
+                   if kind == 'run' and argv[:4] == ['gh', 'api', '--method', 'PATCH']]
+        self.assertEqual(len(patches), 2)
+        self.assertTrue(any(item.startswith('body=') for item in patches[0]))
+        self.assertIn('draft=false', patches[1])
+        for argv in patches:
+            self.assertIn('tag_name=' + TAG, argv)
+            self.assertIn('target_commitish=' + SHA, argv)
+
+    def test_body_patch_without_tag_name_never_reaches_success(self):
+        stage_a(self.fake)
+        stage_w(self.fake)
+        original = self.fake.run
+
+        def drop_tag(argv, **kwargs):
+            if argv[:4] == ['gh', 'api', '--method', 'PATCH']:
+                at = argv.index('tag_name=' + TAG)
+                argv = argv[:at - 1] + argv[at + 1:]
+            return original(argv, **kwargs)
+
+        output = io.StringIO()
+        with mock.patch.object(self.fake, 'run', side_effect=drop_tag):
+            with self.assertRaisesRegex(release.Refused, 'metadata mismatch: tag_name'):
+                with contextlib.redirect_stdout(output):
+                    release.sign_draft(self.fake, TAG)
+        self.assertNotIn('Signed draft verified', output.getvalue())
 
     def test_signed_body_keeps_receipt_and_manifest_lines_byte_identical(self):
         draft = self.fake.release['body']

@@ -235,7 +235,13 @@ See `docs/browser-appliance.md`; tests use temporary config and fake probes.
 `platform.browserRunner` owns the per-OS half of a co-browse session:
 discovery, launch, owner-lifetime binding and the orphan sweep. The Linux
 `xvfbRunner` is the historical managed-Xvfb path, and its argument list is pinned
-by `TestBuildChromeArgs_LinuxArgsUnchanged`. `windowsHeadlessRunner` launches
+by `TestBuildChromeArgs_LinuxArgsUnchanged`. `discoverLinuxBrowser` owns its
+browser choice (citadel-cli#1806): user-installed Chrome stable before Chromium,
+and `CITADEL_COBROWSE_BROWSER` (a path, or `chrome`/`chromium`) wins without
+fallback; `findChromiumOnPath` (meeting bot, render builtins) uses the same order
+but ignores that override. `TestDiscover*Chrome*`/`TestDiscoverLinuxBrowser*` pin
+Chrome first on all three OSes. Session status carries `browser_version`, read by
+`fillBrowserVersion` after launch and filtered by `cleanBrowserVersion`. `windowsHeadlessRunner` launches
 Chrome or Edge headless inside a kill-on-close Job Object, and
 `discoverWindowsBrowser` owns the search order. On Windows the sweep never kills
 by PID: it removes only dirs whose owner PID plus creation time no longer
@@ -629,6 +635,17 @@ before the save and the connect. The setup process skips
 private CA trust (local-mode pre-run), so a private-CA control plane cannot be
 enrolled from the page.
 
+The setup page decides from structured state, never from doctor prose (#2140 S2).
+`cmd.setupCheck` gives each doctor line its id and tone, and
+`cmd.workerCheckReason` the worker lines' reason codes; `assets/setup.js` owns
+the copy per reason. `SetupCheck.Detail` is raw doctor text that only "Copy
+report" uses. Doctor lines are cached, but `SetupConfig.Connection` and
+`SetupConfig.Worker` are read on every poll, so they must stay cheap and
+read-only. `cmd.productionSetupWorkerState` returns nil when the worker's state
+is not known (Linux, an administrator's Windows install, unreadable launchd), and
+the page then makes no claim. Tests: `cmd/local_setup_state_test.go`,
+`internal/localviewer/setup_state_ui_test.go`.
+
 The co-browse-only posture of a setup-page PC (#1867 C5) is
 `cmd.writeSetupPosture`, run by `setupEnroller` only after a successful
 enrollment (and by the page's Retry): every surface off, services/SSH/provision
@@ -1014,7 +1031,9 @@ in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
 `--publish-draft`. The two platform stages may swap places, and neither is
 optional: `release_draft.sign_draft` validates a receipt from each
 (`apple_receipt_from`, `windows_receipt_from`) before it touches the
-manifest key, and there is no skip flag. `windows_sign.py` owns the Authenticode
+manifest key, and there is no skip flag. `release_draft.patch_draft` owns every
+PATCH of a draft release and restates its tag and target: GitHub renames a draft
+whose tag does not exist yet when an update omits `tag_name` (#2009). `windows_sign.py` owns the Authenticode
 signing and verification; the pinned jsign release, required environment and
 failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
 

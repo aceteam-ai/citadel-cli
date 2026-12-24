@@ -17,9 +17,34 @@ func (m *CobrowseSessionManager) SessionTargetsEnabled(id string) bool {
 	return err == nil && s.tracking
 }
 
+// SessionEffectGuardRequested reports whether this live session opted into
+// the node guard. It does not attest that interception is armed.
+func (m *CobrowseSessionManager) SessionEffectGuardRequested(id string) bool {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.effectWanted
+}
+
 // WithTargetAssertion serializes dispatched actions and scopes their assertion.
 // It never selects a page. Viewers may still switch pages, which the pin checks.
 func (m *CobrowseSessionManager) WithTargetAssertion(id, target string, action func() error) error {
+	return m.withTargetAssertion(id, target, "", false, action)
+}
+
+// WithEffectActionApproval binds one dispatched job to its approval mode while
+// holding the same action lock as its target assertion. An absent mode means
+// effect_guard on an opted-in session; old sessions keep their prior behavior.
+func (m *CobrowseSessionManager) WithEffectActionApproval(id, target, approval string, action func() error) error {
+	return m.withTargetAssertion(id, target, approval, true, action)
+}
+
+func (m *CobrowseSessionManager) withTargetAssertion(id, target, approval string, input bool, action func() error) error {
 	s, err := m.sessionForAction(id)
 	if err != nil {
 		return err
@@ -55,6 +80,12 @@ func (m *CobrowseSessionManager) WithTargetAssertion(id, target string, action f
 	s.expectTarget = target
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); s.expectTarget = previous; s.mu.Unlock() }()
+	if input {
+		if err := s.beginEffectAction(approval); err != nil {
+			return err
+		}
+		defer s.endEffectAction()
+	}
 	return action()
 }
 
