@@ -3650,7 +3650,7 @@ embedding companions aside when a main model also matches, for every GGUF engine
 ### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
 
 `services.ResolveGGUFModel` owns how a SERVICE_START `model` for `llamacpp` or
-`bonsai` (`services.IsGGUFModelEngine`) becomes the one GGUF file the container
+`bonsai` (`services.IsModelFileEngine`) becomes the one GGUF file the container
 loads; read it for the exact rules and refusals, they are not restated here.
 It decides: an exact relative `.gguf` path is used as is; a repo id (through the
 files its pull recorded in the cache index, since `--local-dir` pulls keep no
@@ -3800,7 +3800,7 @@ correctly here. Skipping this netting entirely was tried and reverted during
 review: it reintroduced, for llamacpp, the exact "redeploy of an
 already-cached model fails closed on the full repo size" regression #840's
 review caught and fixed for the HF-hub path. `MODEL_CACHE_EVICT` for llamacpp
-(`evictLlamaCppGGUF`, `internal/jobs/model_cache_evict.go`) is similarly
+(`evictModelFile`, `internal/jobs/model_cache_evict.go`) is similarly
 routed to the raw directory instead of falling through to
 `evictHuggingFace`'s HF hub-cache resolver (which always failed with "not
 found" for llamacpp — safe, but didn't free any space); for the same
@@ -3955,6 +3955,21 @@ own, so the worker sends no `model` (`omitModelForSinglePackEngine`). The gatewa
 forwards a request as it came, so callers there use the advertised id.
 
 Models are `.basalt` packs under `~/citadel-cache/basalt` or a `model_store`.
+`services.ResolveBasaltPack` resolves a SERVICE_START reference with the same
+grammar and refusals as the GGUF resolver; split packs are `NAME-01.basalt` and up.
+`pullBasalt` always narrows a repo to exactly one pack (`services.SelectBasaltPack`),
+since a repo holds several of tens of gigabytes each, and refuses an ambiguous
+reference. `evictModelFile` removes one by exact file name.
+**Windows has a second, native path, in the foreground only.**
+`localmodels.InstallWindowsBasalt` and `RunWindowsBasalt` sit beside the
+llama.cpp engine behind `citadel local models` and keep its rules: compiled pins,
+a private per-user directory, staging that is published only after a check
+(`basalt doctor`), a loopback port with a private API key, and a process whose
+lifetime the command owns. It is not in `services.NativeServices`, because
+stopping a native engine by verified PID is not implemented for Windows
+(`native_stop.go`), so the worker neither starts nor advertises it. See
+`docs/local-basalt-engine.md`.
+
 Not done: `extra_args`, a non-default GPU, and a variant for older GPUs. No
 Blackwell node has run this engine yet, so the first one is its acceptance test.
 
