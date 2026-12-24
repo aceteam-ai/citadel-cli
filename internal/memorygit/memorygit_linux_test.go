@@ -37,10 +37,19 @@ func TestMain(m *testing.M) {
 			if os.Getenv("GIT_NO_LAZY_FETCH") != "1" {
 				os.Exit(14)
 			}
+			if len(os.Args) < 4 || os.Args[2] != "--no-lazy-fetch" || os.Args[3] != "--attr-source="+emptyTreeSHA1 {
+				os.Exit(15)
+			}
 			for _, v := range os.Environ() {
 				if strings.Contains(v, "fixture-secret") {
 					os.Exit(12)
 				}
+			}
+			_, _ = os.Stdout.WriteString(strings.Repeat("a", 40) + "\n")
+		case "old-git":
+			// Models Git before 2.44, which rejects the unknown global option.
+			if os.Args[2] == "--no-lazy-fetch" {
+				os.Exit(129)
 			}
 			_, _ = os.Stdout.WriteString(strings.Repeat("a", 40) + "\n")
 		case "bad-git":
@@ -92,6 +101,21 @@ func fixture(t *testing.T) (*Engine, string, string, string) {
 		t.Fatal(err)
 	}
 	return engine, repo, old, newSHA
+}
+
+// requireSupportedGit is for tests that run the production argv against the
+// installed Git. Git older than 2.44 rejects --no-lazy-fetch, so those tests
+// skip locally but fail under CI, where a silent skip would hide coverage.
+func requireSupportedGit(t *testing.T, git string) {
+	t.Helper()
+	cmd := exec.Command(git, "--no-lazy-fetch", "version")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("installed Git lacks --no-lazy-fetch (needs 2.44 or newer): %v %s", err, out)
+		}
+		t.Skipf("installed Git lacks --no-lazy-fetch (needs 2.44 or newer): %s", bytes.TrimSpace(out))
+	}
 }
 
 func fixtureGitCommand(git, repo string, args ...string) *exec.Cmd {
@@ -200,6 +224,7 @@ func helper(t *testing.T, name string) (string, string) {
 
 func TestReadOperationsAndNoMutation(t *testing.T) {
 	e, repo, old, current := fixture(t)
+	requireSupportedGit(t, e.gitPath)
 	// Uncommitted content and another staged file must remain untouched.
 	path := filepath.Join(repo, "memories/person-fixture/_note.md")
 	if err := os.WriteFile(path, []byte("uncommitted\n"), 0600); err != nil {
@@ -349,6 +374,20 @@ func TestChildEnvironmentAndSanitizedErrors(t *testing.T) {
 	}
 }
 
+func TestGitWithoutNoLazyFetchFailsClosed(t *testing.T) {
+	e, _, _, _ := fixture(t)
+	r := request(Resolve)
+	r.Name = ""
+	r.Revision = "HEAD"
+	var marker string
+	e.gitPath, marker = helper(t, "old-git")
+	_, err := e.Execute(context.Background(), r)
+	assertCode(t, err, "git_failed")
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("old-git fixture never started")
+	}
+}
+
 func TestRepositoryAndBlobConfinement(t *testing.T) {
 	for _, mutation := range []string{"git-symlink", "alternate", "commondir", "world-writable", "metadata-symlink", "metadata-hardlink"} {
 		t.Run(mutation, func(t *testing.T) {
@@ -390,6 +429,7 @@ func TestRepositoryAndBlobConfinement(t *testing.T) {
 		})
 	}
 	e, repo, _, _ := fixture(t)
+	requireSupportedGit(t, e.gitPath)
 	path := filepath.Join(repo, "memories/person-fixture/link.md")
 	if err := os.Symlink("/outside/secret", path); err != nil {
 		t.Fatal(err)
@@ -424,6 +464,7 @@ func TestConfigurationCannotGrantPathsOutsideMemory(t *testing.T) {
 
 func TestPinnedRepositorySurvivesDirectoryReplacement(t *testing.T) {
 	e, repo, _, current := fixture(t)
+	requireSupportedGit(t, e.gitPath)
 	fd, err := openRepository(context.Background(), repo)
 	if err != nil {
 		t.Fatal(err)
@@ -443,6 +484,7 @@ func TestPinnedRepositorySurvivesDirectoryReplacement(t *testing.T) {
 
 func TestDiffNeverRunsConfiguredExternalDriver(t *testing.T) {
 	e, repo, old, current := fixture(t)
+	requireSupportedGit(t, e.gitPath)
 	driver, marker := helper(t, "driver")
 	fixtureGit(t, e.gitPath, repo, "config", "diff.memory.command", driver)
 	fixtureGit(t, e.gitPath, repo, "config", "diff.memory.textconv", driver)
@@ -463,8 +505,34 @@ func TestDiffNeverRunsConfiguredExternalDriver(t *testing.T) {
 	}
 }
 
+func TestCommittedAttributesDoNotApply(t *testing.T) {
+	e, repo, _, _ := fixture(t)
+	requireSupportedGit(t, e.gitPath)
+	// attr.tree asks Git (2.46+) to read HEAD's .gitattributes; the pinned
+	// --attr-source takes precedence. The argv oracle in TestMain pins the
+	// flag itself on Git versions that would not read tree attributes anyway.
+	fixtureGit(t, e.gitPath, repo, "config", "attr.tree", "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.md -diff\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(repo, "memories/person-fixture/_note.md")
+	if err := os.WriteFile(path, []byte("newer\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, e.gitPath, repo, "add", ".")
+	fixtureGit(t, e.gitPath, repo, "commit", "--quiet", "-m", "attributes")
+	r := request(Diff)
+	r.From = "HEAD~1"
+	r.To = "HEAD"
+	out, err := e.Execute(context.Background(), r)
+	if err != nil || !strings.Contains(out.Diff, "-new\n+newer\n") {
+		t.Fatalf("committed .gitattributes changed the diff: %+v %v", out, err)
+	}
+}
+
 func TestExportBytesAndBoundaryLimit(t *testing.T) {
 	e, repo, _, _ := fixture(t)
+	requireSupportedGit(t, e.gitPath)
 	path := filepath.Join(repo, "memories/person-fixture/_note.md")
 	for _, size := range []int{MaxOutputBytes, MaxOutputBytes + 1} {
 		content := bytes.Repeat([]byte{0, 255, 1, 128}, (size+3)/4)[:size]
