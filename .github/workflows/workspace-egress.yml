@@ -1,0 +1,83 @@
+name: Workspace egress runtime
+
+# Installs a workspace on real engines and checks its network from inside the
+# container (citadel-cli#2504). GitHub-hosted runners only: the job creates and
+# removes containers and must never run against a node's own engine.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/workspace-egress.yml'
+      - 'cmd/workspace_*'
+      - 'cmd/module_ops.go'
+      - 'cmd/service.go'
+      - 'cmd/stop.go'
+      - 'internal/workspaceproxy/**'
+      - 'internal/browserurl/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/workspace-egress.yml'
+      - 'cmd/workspace_*'
+      - 'cmd/module_ops.go'
+      - 'cmd/service.go'
+      - 'cmd/stop.go'
+      - 'internal/workspaceproxy/**'
+      - 'internal/browserurl/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    name: Workspace egress (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: docker, engine: docker}
+          - {name: rootless podman, engine: podman}
+          - {name: rootless podman-compose, engine: podman, provider: podman-compose}
+    env:
+      WORKSPACE_EGRESS_RUNTIME_ENGINE: ${{ matrix.engine }}
+      # Any pinned image with a long-running default command, a shell and wget.
+      WORKSPACE_EGRESS_RUNTIME_IMAGE: docker.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Prepare rootless Podman
+        if: matrix.engine == 'podman'
+        run: |
+          uid="$(id -u)"
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl restart "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+          {
+            echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+            echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+          } >> "$GITHUB_ENV"
+          systemctl --user start podman.socket
+          podman version
+          podman info
+      - name: Select podman-compose
+        if: matrix.provider == 'podman-compose'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq podman-compose
+          echo "PODMAN_COMPOSE_PROVIDER=podman-compose" >> "$GITHUB_ENV"
+      - name: Build the static helper
+        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/citadel" ./cmd/citadel
+      - name: Workspace egress on ${{ matrix.name }}
+        run: WORKSPACE_PROXY_BINARY="$RUNNER_TEMP/citadel" go test ./cmd -run '^TestWorkspaceEgressRuntime$' -count=1 -v -timeout 15m

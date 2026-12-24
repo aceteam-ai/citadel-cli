@@ -525,6 +525,11 @@ func runWork(cmd *cobra.Command, args []string) {
 			workerLockHeld = true
 		}
 	}
+	// Before any service start: a public workspace starts only in the process
+	// that owns its egress guard.
+	if workerLockHeld {
+		nodeWorkspaceEgress.enable(ctx)
+	}
 
 	// Managed services this worker started (populated by the async startup
 	// goroutine below, read by the shutdown hook). Guarded by a mutex because

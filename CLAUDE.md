@@ -894,6 +894,18 @@ owner-only parent. `RenderAgentConfig` (`render.go`) owns that file: its input h
 and its keys are the ones NVIDIA/NOCA `agent/src/noca_agent/config.py` accepts at the commit named there. Tests:
 `runspec_test.go` (a fake engine behind `Engine.Exec`) and `render_test.go`.
 
+`cmd.workspaceEgress` (`cmd/workspace_egress.go`, citadel-cli#2504) owns a public GPU workspace's only way out.
+The workload always runs with no network: `workspaceCompose` never emits a route, and `workspaceEgress.begin`,
+called from `startServiceForHostMode` around the compose up, starts a held `workspaceproxy.NodeGuard`, adds the
+transport helper to the installed compose file and releases traffic only after the helper's canary arrives. The
+guard decides and dials; the helper only copies bytes. The guard lives in the worker process, so `enable` is called
+once by `runWork` under the single-instance lock and any other process is refused a public start. A start that skips
+`begin` (a raw compose up) leaves the workspace without a network. `close` runs on Stop, Uninstall, a failed start
+and worker exit; `watch` closes a guard whose server died. `listCatalogInstalled` reports a running workspace with
+no live guard or helper as `HealthError`, which makes the reconcile engine start it again and still lets a desired
+stop through (`transitionStep`). Tests: `cmd/workspace_egress_test.go` (real guard, fake engine) and
+`TestWorkspaceEgressRuntime`, which only `.github/workflows/workspace-egress.yml` runs, on real engines.
+
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
 **Key Components:**

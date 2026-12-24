@@ -366,6 +366,9 @@ func (o *liveModuleOps) uninstallUnlocked(ctx context.Context, configDir, name s
 		return nil
 	}
 
+	if isWorkspaceName(name) {
+		nodeWorkspaceEgress.close()
+	}
 	// Compose down (stop + remove containers, keep named volumes). A missing
 	// compose file means the stack is already gone -> proceed to de-register. A
 	// real `docker compose down` failure (e.g. docker daemon down) is TRANSIENT:
@@ -442,6 +445,10 @@ func (o *liveModuleOps) Stop(ctx context.Context, name string) error {
 	// interrupted, a reboot will not resurrect the service.
 	if err := setServiceDesiredStatus(configDir, name, "stopped"); err != nil {
 		return err
+	}
+	// Cut a workspace's route first, so a failed compose down cannot keep it.
+	if isWorkspaceName(name) {
+		nodeWorkspaceEgress.close()
 	}
 	composePath := o.composePathFor(configDir, name)
 	if composePath == "" {
@@ -574,6 +581,13 @@ func (o *liveModuleOps) listCatalogInstalled(ctx context.Context) ([]reconcile.I
 		case e.HealthComposeService != "" && o.composeServiceRunning != nil:
 			if o.composeServiceRunning(composeProject, e.HealthComposeService) {
 				im.Health = reconcile.HealthRunning
+				if isWorkspaceName(e.Name) && e.Config["WORKSPACE_EGRESS"] == "public" && nodeWorkspaceEgress.owned() &&
+					(!nodeWorkspaceEgress.live() || !o.composeServiceRunning(composeProject, workspaceProxyService)) {
+					// Up but with no route: an error makes the engine start it
+					// again, and still lets a desired stop through.
+					im.Health = reconcile.HealthError
+					im.Error = "workspace egress is not running"
+				}
 			} else {
 				im.Health = reconcile.HealthStopped
 			}
