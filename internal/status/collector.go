@@ -58,6 +58,7 @@ type Collector struct {
 	appPods          func() []AppInfo                  // live hosted-app pod entries (CRAM A1, aceteam#9672), optional
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
+	radiologyHealth  func() *RadiologyHealth           // radiology module Orthanc health (citadel-cli#1304), optional
 	integrations     func() []IntegrationHealth        // declared integration health (citadel-cli#1598), optional
 	ciStatus         func() *CIStatus                  // CI runner role (citadel-cli#1536), optional
 	storageWorkspace string                            // storage profile: only workspace disk and file jobs
@@ -184,6 +185,10 @@ type CollectorConfig struct {
 	// Optional: nil on any node without the nvr module installed, with
 	// self-heal disabled, or a legacy build leaves NodeStatus.NVR omitted.
 	NVRHealth func() *NVRHealth
+	// RadiologyHealth, when set, returns the cached authenticated Orthanc probe
+	// (citadel-cli#1304), attached to NodeStatus.Radiology. It must not probe:
+	// RadiologyMonitor.Snapshot is a memory read. Nil leaves the field omitted.
+	RadiologyHealth func() *RadiologyHealth
 	// Integrations, when set, returns the declared integration health block
 	// (citadel-cli#1598), attached to NodeStatus.Integrations. Injected from cmd
 	// (projected from status.IntegrationMonitor.Snapshot) so internal/status stays
@@ -247,6 +252,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		appPods:          cfg.AppPods,
 		sandboxedModules: cfg.SandboxedModules,
 		nvrHealth:        cfg.NVRHealth,
+		radiologyHealth:  cfg.RadiologyHealth,
 		integrations:     cfg.Integrations,
 		ciStatus:         cfg.CIStatus,
 		memoryCgroups:    memoryCgroups,
@@ -723,6 +729,12 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// NodeStatus.NVR omitted exactly as before this change.
 	if c.nvrHealth != nil {
 		status.NVR = c.nvrHealth()
+	}
+
+	// Attach the radiology module's cached Orthanc health (citadel-cli#1304).
+	// Additive: a nil provider leaves NodeStatus.Radiology omitted.
+	if c.radiologyHealth != nil {
+		status.Radiology = c.radiologyHealth()
 	}
 
 	// Attach declared integration health (citadel-cli#1598). Additive: a nil

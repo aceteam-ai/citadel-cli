@@ -125,6 +125,10 @@ type NodeStatus struct {
 	// nvrHealthFrom (internal/status cannot import internal/nvr);
 	// TestNVRHealthShapeParity pins the two shapes.
 	NVR *NVRHealth `json:"nvr,omitempty"`
+	// Radiology carries the radiology module's cached authenticated Orthanc
+	// health and its bridge state, absent in this slice (citadel-cli#1304).
+	// Fixed tokens only. Additive/omitempty: nil without the module.
+	Radiology *RadiologyHealth `json:"radiology,omitempty"`
 	// Integrations carries the per-integration health of every bridge this node
 	// hosts (citadel-cli#1598). Each entry is integration-health/1 metadata only
 	// (no message text, contacts, numbers, or pairing secrets), plus this node's
