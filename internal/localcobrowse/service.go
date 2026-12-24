@@ -396,6 +396,11 @@ func (s *Service) attention(id, reason string) {
 // ensureOwner acquires the single-instance owner lock once.
 func (s *Service) ensureOwner() error { return s.ensureOwnerFor(false) }
 
+// ClaimOwner acquires the owner lock now instead of at the first co-browse
+// call. The long-lived `citadel local serve` owner uses it at startup, so a
+// second owner on the same account is refused before anything listens.
+func (s *Service) ClaimOwner() error { return s.ensureOwner() }
+
 // ensureOwnerFor skips Precheck for the human's safety controls (stop, take
 // control): an audit failure must never leave the user unable to stop or take
 // over a live session.

@@ -521,6 +521,22 @@ fallthrough, and `isLocalModeCommand` skips the root pre-run's CA trust and
 update check. `localcobrowse.AcquireOwner` enforces one co-browse owner per OS
 user. `TestLocalMCPStdioMakesNoOutboundCalls` pins the no-egress contract.
 
+`citadel local serve` (`cmd/local_serve.go`, first slice of S8) is the
+long-lived local owner: `runLocalServe` claims the owner lock at startup
+(`Service.ClaimOwner`), then `serveLocalMCP` runs one local-only bridge per
+connection over one shared runtime, so sessions outlive a harness restart.
+`internal/localipc` owns the per-user endpoint and decides who may use it in
+both directions (Unix: owner-only dir and socket plus a peer uid check, other
+Unix systems fail closed; Windows: a SID-named first-instance pipe with an
+owner-only DACL and a peer-process user check). `relayToLocalServe` makes
+`citadel local mcp` a relay when a serve answers; only `localipc.ErrNotServing`
+falls back to in-process, any other dial error is a refusal. It also refuses
+when only this process's `CITADEL_LOCAL_UPLOADS` turns uploads off
+(`checkRelayEnvironment`), since the serve keeps its own environment. The serve never
+updates or re-execs (a local-mode command, `TestLocalServeIsALocalModeCommand`).
+Not built yet: auto-spawn with idle exit and the loopback Streamable HTTP
+listener. Tests: `cmd/local_serve_test.go`, `internal/localipc`.
+
 The guard itself is `browserurl.EgressGuard` (the `localcobrowse` names are
 aliases), so remote sessions can use it too (citadel-cli#1867 C4b).
 `CobrowseSessionManager.egressRequiredNow` decides, at every session start,
