@@ -802,6 +802,15 @@ separate `bot-profiles/` directory, enforced by `DenyPath`, is the real barrier.
 The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `jobprivacy` redaction. `internal/botprofile` tests pin the construction.
 
+`internal/cobrowseclass` (citadel-cli#1674, first slice) owns the target-class rules the remote
+co-browse path will enforce: `Category` decides a field's `field_category` from input type,
+autofill token and the versioned keyword list (search controls are none unless a password),
+`DetectValue` the value detectors (an error means personal, via `ValueClass`), `ConsentControl`
+the consent-banner list, `Stricter` how a server and node disagreement resolves, `Unresolved`
+the class of an unidentified target, and `Refusal` the refusal payload. Bump `RuleVersion` when
+any of it changes. Nothing calls it yet: the probe descriptor fields, remote `allowed_classes`
+enforcement and the `target_classes` advertisement are later slices. Tests: `class_test.go`.
+
 `botprobe.Check` owns the bot_probe signed-in verdict (citadel-cli#1763, epic
 #1757 C5): one navigation to the provider's account page through a `Navigator`
 (C2's session runner wires it) and a tri-state verdict `signed_in` / `signed_out`

@@ -1,0 +1,181 @@
+package cobrowseclass
+
+import (
+	"errors"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+)
+
+// Detector names reported by DetectValue.
+const (
+	DetectEmail = "email"
+	DetectPhone = "phone"
+	DetectCard  = "card"
+	DetectIBAN  = "iban"
+	DetectSSN   = "ssn"
+	DetectSIN   = "sin"
+)
+
+// MaxDetectBytes bounds the value DetectValue reads. A longer value is an
+// error, which callers treat as personal.
+const MaxDetectBytes = 64 << 10
+
+// ErrDetect is returned when a value cannot be checked.
+var ErrDetect = errors.New("value could not be checked")
+
+var (
+	emailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+`)
+	// A digit run with the separators people type in numbers.
+	numberRe = regexp.MustCompile(`\+?\(?\d[\d \t().\-]{5,}\d`)
+	ibanRe   = regexp.MustCompile(`[A-Za-z]{2}\d{2}(?:[ ]?[A-Za-z0-9]){11,30}`)
+	ssnRe    = regexp.MustCompile(`^\d{3}[- ]?\d{2}[- ]?\d{4}$`)
+)
+
+// DetectValue reports which detectors fire on a field value, sorted and
+// without duplicates. It returns names only, never the matched text. An error
+// means the value was not checked; callers must treat it as personal.
+func DetectValue(v string) ([]string, error) {
+	if len(v) > MaxDetectBytes || !utf8.ValidString(v) {
+		return nil, ErrDetect
+	}
+	found := map[string]bool{}
+	if emailRe.MatchString(v) {
+		found[DetectEmail] = true
+	}
+	for _, m := range ibanRe.FindAllString(v, -1) {
+		if ibanAny(m) {
+			found[DetectIBAN] = true
+		}
+	}
+	for _, m := range numberRe.FindAllString(v, -1) {
+		m = strings.TrimSpace(m)
+		d := digitsOnly(m)
+		if len(d) >= 13 && len(d) <= 19 && luhn(d) {
+			found[DetectCard] = true
+		}
+		if len(d) == 9 {
+			if ssnRe.MatchString(m) && ssnValid(d) {
+				found[DetectSSN] = true
+			}
+			if sinValid(d) && sinShape(m) {
+				found[DetectSIN] = true
+			}
+		}
+		if phoneShape(m, d) {
+			found[DetectPhone] = true
+		}
+	}
+	out := make([]string, 0, len(found))
+	for _, n := range []string{DetectCard, DetectEmail, DetectIBAN, DetectPhone, DetectSIN, DetectSSN} {
+		if found[n] {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+// ValueClass is the class a typed or key-pressed value adds: personal when any
+// detector fires or the value cannot be checked, fill otherwise.
+func ValueClass(v string) Class {
+	hits, err := DetectValue(v)
+	if err != nil || len(hits) > 0 {
+		return ClassPersonal
+	}
+	return ClassFill
+}
+
+func digitsOnly(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func luhn(d string) bool {
+	sum := 0
+	double := false
+	for i := len(d) - 1; i >= 0; i-- {
+		n := int(d[i] - '0')
+		if double {
+			n *= 2
+			if n > 9 {
+				n -= 9
+			}
+		}
+		sum += n
+		double = !double
+	}
+	return sum%10 == 0
+}
+
+// ibanAny reports whether some prefix of the match is a valid IBAN. The match
+// can run into a following word ("... 3000 and"), so each length is tried.
+func ibanAny(m string) bool {
+	s := strings.ToUpper(strings.ReplaceAll(m, " ", ""))
+	for n := len(s); n >= 15; n-- {
+		if n <= 34 && ibanValid(s[:n]) {
+			return true
+		}
+	}
+	return false
+}
+
+// ibanValid checks length and the ISO 13616 mod-97 remainder.
+func ibanValid(s string) bool {
+	s = strings.ToUpper(strings.ReplaceAll(s, " ", ""))
+	if len(s) < 15 || len(s) > 34 {
+		return false
+	}
+	r := s[4:] + s[:4]
+	rem := 0
+	for _, c := range r {
+		switch {
+		case c >= '0' && c <= '9':
+			rem = (rem*10 + int(c-'0')) % 97
+		case c >= 'A' && c <= 'Z':
+			v := int(c-'A') + 10
+			rem = (rem*100 + v) % 97
+		default:
+			return false
+		}
+	}
+	return rem == 1
+}
+
+// ssnValid applies the issued-number rules: area not 000, 666 or 9xx, group
+// not 00, serial not 0000.
+func ssnValid(d string) bool {
+	area, group, serial := d[:3], d[3:5], d[5:]
+	return area != "000" && area != "666" && area[0] != '9' && group != "00" && serial != "0000"
+}
+
+// sinValid is a Canadian social insurance number: Luhn valid and a first digit
+// that is issued (not 0 or 8).
+func sinValid(d string) bool {
+	return d[0] != '0' && d[0] != '8' && luhn(d)
+}
+
+// sinShape accepts nine plain digits or the 3-3-3 grouping.
+func sinShape(m string) bool {
+	if len(m) == 9 {
+		return true
+	}
+	return len(m) == 11 && (m[3] == ' ' || m[3] == '-') && m[7] == m[3]
+}
+
+// phoneShape accepts 10 to 15 digits that are written as a phone number: a
+// leading +, parentheses or separators, or exactly ten or eleven plain digits.
+func phoneShape(m, d string) bool {
+	if len(d) < 10 || len(d) > 15 {
+		return false
+	}
+	if strings.HasPrefix(m, "+") || strings.ContainsAny(m, "() .-") {
+		// A card written in groups is a card, not a phone.
+		return !(len(d) >= 13 && luhn(d) && !strings.HasPrefix(m, "+"))
+	}
+	return len(d) == 10 || len(d) == 11
+}
