@@ -1594,7 +1594,10 @@ acceptance against a live Qwen Code is pending; see `docs/lane-binding.md`.
 `laneinventory.piThread` owns which pi session a lane is bound to: only a full
 lowercase UUID given as the separate argument after `--session` or `--session-id`,
 and nothing for `--fork`, `--continue`, `--resume`, `--no-session`, `--session-dir`,
-`--agent-dir`, an id prefix, a path or a custom id. `sessiontranscript.piCandidates`
+`--agent-dir` anywhere in the line (pi strips it before parsing), a leading bare word
+(a subcommand or a message), an id prefix, a path or a custom id. `sessionIDArg`
+exempts that id from the argv scrub only when the detected harness is pi and only in
+the separate form. `sessiontranscript.piCandidates`
 finds the file by exact name (`<timestamp>_<id>.jsonl`) under the one allowed
 sessions directory, in bounded name listings, and `piAdapter` maps schema version 3.
 pi sets its own process title, which on Linux under Node can leave
