@@ -53,8 +53,9 @@ The complete pre-mint privacy/ACK gates remain in
 `newHarnessSeatRoot` owns explicit local registry metadata commands; the owner
 resolver refuses privileged or mismatched callers. These commands do not probe
 or launch a harness. Add/enable require terminal input; add creates a disabled
-declaration and prints, never executes, login instructions. `isHarnessSeatCLI`
-scopes the startup exemption after run-profile admission. See
+declaration and prints, never executes, login instructions. `isHarnessLocalCLI`
+scopes the startup exemption (these leaves and `harness list`) after run-profile
+admission. See
 `internal/harnessseat/README.md` for the incomplete
 seat-registry boundary and focused tests.
 `seatCLIHoldReasons` keeps probe/admission holds explicit: initial seat identity
@@ -868,8 +869,9 @@ gateway run is observed. Anything unconfirmed is
 the literal VERIFY, which `Entry.VerifyPaths` reports. `registry.schema.json` is
 a shape check, not a mirror: `Parse` owns cross-entry and cross-field rules, and
 a test runs each bad-document case through both wherever the schema can express
-it. `cmd.newHarnessListCommand` is `citadel harness list`; it writes nothing and
-execs only a version query, though the root pre-run still happens.
+it; `TestParseAndSchemaAcceptObservedSignalsAndEmptyLists` pins the accepting
+side. `cmd.newHarnessListCommand` is `citadel harness list`; it writes nothing,
+execs only a version query and skips the root pre-run (`isHarnessLocalCLI`).
 `agentsprobe.OptionsForUID` decides its privilege rule (root resolves the node
 owner and drops to it, and runs nothing when that fails),
 `agentsprobe.ProbeBinary` is the hardened `--version` exec it shares with the
