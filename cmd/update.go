@@ -55,6 +55,20 @@ var updateCheckCmd = &cobra.Command{
 // to (see the warn-vs-restart split in installUpdate).
 var updateInstallRestart bool
 
+// updateInstallRestartIfUpdated is the --restart-if-updated flag (citadel-cli#1576).
+// It restarts the managed service only when this invocation replaced the
+// binary, so an hourly root timer can run it without restarting an
+// already-current worker every hour (unlike --restart, which also restarts
+// on a no-op so a worker left on an older image can be brought current).
+var updateInstallRestartIfUpdated bool
+
+// installRestartRequested decides whether `citadel update install` restarts
+// the managed service. applied is true only when this invocation swapped the
+// binary (update.Applied); a no-op or a swap done by another process is not.
+func installRestartRequested(restart, restartIfUpdated, applied bool) bool {
+	return restart || (restartIfUpdated && applied)
+}
+
 // rematerializeManagedUnitsFn is the managed-unit refresh, as a package var so
 // refreshManagedServiceUnits is unit-testable with a recorder (mirrors the
 // activeManagedUnitFn seam in cmd/service_cmd.go). Production wiring is
@@ -85,8 +99,13 @@ If citadel is running as a managed service (systemd/launchd/Windows
 service), swapping the binary on disk does NOT restart the already-running
 process -- it keeps executing the old code until something restarts it.
 This command detects that and warns loudly by default; pass
---restart to have it restart the managed service for you.`,
+--restart to have it restart the managed service for you, or
+--restart-if-updated to restart it only when this run installed a new
+binary (for unattended timers: an already-current node is not restarted).`,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if updateInstallRestart && updateInstallRestartIfUpdated {
+			return fmt.Errorf("--restart and --restart-if-updated cannot be used together")
+		}
 		return installUpdate()
 	},
 }
@@ -140,6 +159,9 @@ func init() {
 			"and this restarts immediately. Unlike the automatic AGENT_UPDATE/auto-updater "+
 			"paths, this is not a hard drain: it does not stop new jobs from being picked up while waiting.",
 			managedServiceDrainTimeout))
+	updateInstallCmd.Flags().BoolVar(&updateInstallRestartIfUpdated, "restart-if-updated", false,
+		"Like --restart, but restart the managed service only when this run installed a new binary. "+
+			"Nothing is restarted when already on the latest version, so an unattended timer can run it hourly.")
 
 	rootCmd.AddCommand(updateCmd)
 	updateCmd.AddCommand(updateCheckCmd)
@@ -182,7 +204,7 @@ func installUpdate() error {
 	// worker's ability to update its binary later.
 	defer func() {
 		checks, note := currentManagedUpdateDiagnostics()
-		reportManualManagedUpdateDiagnostics(os.Stderr, checks, note, updateInstallRestart)
+		reportManualManagedUpdateDiagnostics(os.Stderr, checks, note, updateInstallRestart || updateInstallRestartIfUpdated)
 	}()
 	// citadel#926: self-heal before attempting a new swap, in case a prior
 	// update was interrupted mid-swap (also checked in PersistentPreRun, but
@@ -215,7 +237,7 @@ func installUpdate() error {
 		// current is a clean no-op), so running it here is safe on every call.
 		// An explicit restart request still applies when this CLI is current:
 		// a separately running worker can remain on an older process image.
-		_, err := finishManualNoOp(update.ApplyResult{Disposition: update.AlreadyCurrent}, os.Stdout, updateInstallRestart, func() error { return warnOrRestartManagedService(true) })
+		_, err := finishManualNoOp(update.ApplyResult{Disposition: update.AlreadyCurrent}, os.Stdout, installRestartRequested(updateInstallRestart, updateInstallRestartIfUpdated, false), func() error { return warnOrRestartManagedService(true) })
 		return err
 	}
 
@@ -257,7 +279,7 @@ func installUpdate() error {
 		return err
 	}
 
-	if handled, restartErr := finishManualNoOp(applyResult, os.Stdout, updateInstallRestart, func() error { return warnOrRestartManagedService(true) }); handled {
+	if handled, restartErr := finishManualNoOp(applyResult, os.Stdout, installRestartRequested(updateInstallRestart, updateInstallRestartIfUpdated, false), func() error { return warnOrRestartManagedService(true) }); handled {
 		installSpinner.StopWithSuccess(fmt.Sprintf("You are running the latest version (%s)", applyResult.InstalledAfter))
 		return restartErr
 	}
@@ -288,7 +310,7 @@ func installUpdate() error {
 	// terms"); this is that "own terms" for the manual CLI path: warn loudly by
 	// default, or restart when the operator explicitly opted in via --restart.
 	printManualUserWorkerUpdateNotice(os.Stdout, runtime.GOOS)
-	return warnOrRestartManagedService(updateInstallRestart)
+	return warnOrRestartManagedService(installRestartRequested(updateInstallRestart, updateInstallRestartIfUpdated, true))
 }
 
 // A manual binary replacement does not restart a separate per-user worker.

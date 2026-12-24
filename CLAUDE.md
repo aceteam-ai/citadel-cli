@@ -385,6 +385,19 @@ confirmation. Status `input_edit` (`InputEditV1`, non-tracking sessions only, li
 is the marker a caller checks first. Local mode does not pass the new fields.
 `TestCobrowseRealBrowserTypeEdit` pins it on Linux and Windows.
 
+`browserurl.SiteKey` owns the site key and `treeOnSite` the `expected_site` fence on `type`, `select`,
+`key` and `scroll` (#2655): the page's site, read from `Page.getFrameTree` on the action's own page
+connection (so a tab action checks its tab), must equal the key right before the input. The top document
+counts, also for an action in an iframe. Another site or an unreadable page is `ErrTargetChanged` unchanged
+with no input sent, even when the edit already moved focus; `offSiteRefusal` maps an edit step that a
+redirect broke to the same refusal. In a bound edit the site and `loaderId` come from one tree read in
+`verifyBound`, before the element verify. `SelectOnSite` sets the option from an isolated world that dies
+with its document. One round trip remains between the last read and an unbound input. The platform computes
+the same key, so change `SiteKey` only together with it (`TestSiteKey` pins the rules). `parseExpectedSite`
+refuses an empty or malformed value, and refuses the field on `click`, `fill`, `navigate` and
+`set_file_input`, which do not enforce it. Status `write_site_fence` (`WriteSiteFenceV1`, every session) is
+the marker a caller checks first. `TestExpectedSiteFence*` and the `RealBrowserSiteFence` tests pin it.
+
 `CobrowseSessionManager.Fill` owns the one-job batch fill (`action=fill`, status `batch_fill`,
 `platform.BatchFillV1`): fields run in order on one pinned page and one connection, text through the
 same `actionRun.typeEdit` as `TypeWith`, and every field must still be on the document the batch began
@@ -586,8 +599,11 @@ the directly connected (no-gateway) routes read by the per-OS
 DHCPv6 or /32 address still covers its LAN, and the /64 around each global
 IPv6 address is added (`ipv6Slash64s`, for an off-link prefix); a failed route
 read falls back to the masks. Linux reads only the main routing table. Hairpin
-NAT through the router's public IPv4 stays a known gap. A
-proxied browser also gets `--disable-extensions`, `--disable-quic` and BOTH
+NAT through the router's public IPv4 stays a known gap. The guard refuses
+past `EgressGuardOptions.MaxConns` (503) and closes a tunnel idle for
+`IdleTimeout` (`idleReader`); it has no proxy auth yet. A
+proxied browser also gets `--disable-extensions`, `--disable-quic`,
+`--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1` and BOTH
 WebRTC policy spellings: Chrome 156 ignores `--force-webrtc-ip-handling-policy`
 and honors only `--webrtc-ip-handling-policy`. An unguarded session on a
 manager that reads the setting is stopped at its next action or by
@@ -3336,7 +3352,14 @@ area before the next JIT can be minted. A failed reset keeps the supervisor
 unready and a visible unreconciled slot. Pilot capacity is one job. The
 heartbeat `ci` block is
 `ciStatusFrom`; `TestCIShapeParity` pins the per-job facts the savings ledger
-consumes. Container jobs (`container:`) and `ports:` plus localhost access to
+consumes. `thermalState.evaluate` owns the thermal guard (the only enforced
+guard so far): a hot reading pauses (no new slot, idle registrations released,
+busy slots finish; never a kill), only consecutive cool readings from the
+sensors that tripped lift it, an absent reading never counts as cool, and a
+`required` guard with no CPU sensor refuses the role. `ReadCPUPackageTemp`
+decides which sysfs sensor is the CPU package. The S0 server has no `paused`
+state, so `ciStatusFrom` reports it as draining or disabled with
+`pause_reasons`. Container jobs (`container:`) and `ports:` plus localhost access to
 service containers are not supported by this layout; `docker exec` against a
 service container is.
 
@@ -5332,6 +5355,14 @@ aceteam MCP side already POSTs to this endpoint (no wiring change needed); it
 should render the new `{ok:true, restarting:true}` response instead of the old
 "not yet supported" guidance.
 
+`cmd.exitForIntentionalRestart` owns the exit of a deliberate restart (this
+endpoint and the worker-control restart job): it first runs
+`service.ResetOwnRestartCounter`, which decides from `/proc/self/cgroup` which
+unit is ours and whether we may reset it (user unit, or root in a system unit),
+because systemd clears the RestartSteps counter only on an explicit start or
+reset-failed, so every exit-restart otherwise climbs the crash backoff
+(citadel-cli#1557). Self-heal and crash exits do not reset it.
+
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `WORKER_JOB_TIMEOUT_SECONDS` | `3600` | Fallback per-job deadline for ordinary job types. `0` = unbounded. |
@@ -5992,6 +6023,18 @@ probes match explicit refusal wording only and run after the admitted probe
 fails, so an unknown page degrades to `admit_timeout`, never a false
 `denied`; the selectors are English-only and untuned live. Ctx cancellation
 (shutdown/deadline) remains the hard abort described below.
+
+### llm_inference liveness and mid-job cancel (citadel-cli#1571)
+
+`LLMInferenceHandler.startInferenceLiveness` owns the `progress` event an
+llm_inference job publishes while its engine request runs (every
+`inferenceLivenessEvery`): elapsed seconds and, only when the node observes it,
+a phase (`livenessStream` decides it from the writes it forwards). It never
+carries payload content, and it stops before Execute returns, so no tick
+follows the terminal event. `inferenceCancellable` decides which jobs the
+platform's cancel flag stops mid-run (every llm_inference job, batched or not),
+through the same watch, drain and partial-usage `cancelled` terminal as the
+batched lane. Tests: `internal/worker/inference_liveness_test.go`.
 
 ### Retained MEETING_JOIN terminal result (citadel-cli#1553)
 

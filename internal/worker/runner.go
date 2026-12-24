@@ -1442,9 +1442,10 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 			r.source.Ack(ctx, job)
 			return false
 		}
-		if cancelled && holdsBatchedSlot(ctx) {
-			// A batched inference job stopped mid-generation by the platform's
-			// cancel flag (aceteam-ai/aceteam#16052 C1). Canceling the handler
+		if cancelled && inferenceCancellable(ctx, job) {
+			// An inference job stopped mid-generation by the platform's cancel
+			// flag (aceteam-ai/aceteam#16052 C1; every llm_inference job since
+			// citadel-cli#1571). Canceling the handler
 			// context closed the engine request, so its lane slot is already
 			// free for the next queued job. The work done up to the stop is
 			// billed: the cancelled event carries the usage counted so far
@@ -1797,11 +1798,12 @@ func (r *Runner) deferHuddleTeardown(ctx context.Context, job *Job, err error) {
 // declares a cooperative (graceful) Stop: it leaves the call and still records
 // and transcribes what was captured (#1506).
 // SYNTHESIZE_SPEECH_STREAM uses the same hard cancellation with a shorter poll
-// interval so barge-in aborts the active sidecar request. Batched inference
-// jobs also stop when the platform cancel flag is set. Other job types retain
-// the existing pre-execution-only cancellation check.
+// interval so barge-in aborts the active sidecar request. Inference jobs,
+// batched or not (citadel-cli#1571), also stop when the platform cancel flag
+// is set: the engine request is aborted and the slot freed. Other job types
+// retain the existing pre-execution-only cancellation check.
 func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context.Context, func() bool) {
-	batched := holdsBatchedSlot(ctx)
+	batched := inferenceCancellable(ctx, job)
 	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream && !batched {
 		return ctx, func() bool { return false }
 	}

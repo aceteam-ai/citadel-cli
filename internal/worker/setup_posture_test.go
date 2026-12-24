@@ -36,7 +36,7 @@ var wantSetupPostureRefused = []string{
 	JobTypeIOSBuild, JobTypeAndroidBuild, JobTypeGomobileBuild,
 	JobTypeFileScreenshot, JobTypeVNCScreenshot, JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions,
 	JobTypeCobrowse, JobTypeCobrowseTask, JobTypeTranscribeAudio, JobTypeSynthesizeSpeech, JobTypeSynthesizeSpeechStream, JobTypeMediaGenerate,
-	JobTypeWhatsAppProvision, JobTypeResourceSnapshot, JobTypeInstanceMessage, JobTypeModuleSet, JobTypeReconcile,
+	JobTypeWhatsAppProvision, JobTypeIntegrationReauthArtifact, JobTypeResourceSnapshot, JobTypeInstanceMessage, JobTypeModuleSet, JobTypeReconcile,
 	JobTypeFineTuneStart, JobTypeExposeSet, JobTypeExposeList, JobTypeLaneInventory, JobTypeToolchainCheck, JobTypeToolchainEnsure, JobTypeLaneOperation, JobTypeSessionTranscriptRead, JobTypeSessionSearch, JobTypeUnexpose,
 	JobTypeMeetingJoin, JobTypeHuddleJoin, JobTypeHuddleTeardown, JobTypeDocumentRasterize, JobTypeDocumentParse,
 	JobTypeShowPairingCode, JobTypeClearPairingCode, JobTypeVoiceManage,
