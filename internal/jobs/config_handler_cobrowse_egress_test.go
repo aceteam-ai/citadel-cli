@@ -59,7 +59,7 @@ func TestApplyDeviceConfig_CobrowsePublicOnly(t *testing.T) {
 	h.PermissionsDir = workerDir
 	run := func(v any) string {
 		payload, _ := json.Marshal(map[string]any{"cobrowsePublicOnly": v})
-		out, err := h.Execute(JobContext{}, &nexus.Job{Type: "APPLY_DEVICE_CONFIG", Payload: map[string]string{"config": string(payload)}})
+		out, err := h.Execute(JobContext{}, &nexus.Job{Type: "APPLY_DEVICE_CONFIG", SourceQueue: perNodeStreamQueue, Payload: map[string]string{"config": string(payload)}})
 		if err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
@@ -101,7 +101,7 @@ func TestApplyDeviceConfig_DamagedPermissionsNotRewritten(t *testing.T) {
 	h := NewConfigHandler(workerDir)
 	h.PermissionsDir = workerDir
 	payload, _ := json.Marshal(map[string]any{"filesEnabled": true})
-	out, err := h.Execute(JobContext{}, &nexus.Job{Type: "APPLY_DEVICE_CONFIG", Payload: map[string]string{"config": string(payload)}})
+	out, err := h.Execute(JobContext{}, &nexus.Job{Type: "APPLY_DEVICE_CONFIG", SourceQueue: perNodeStreamQueue, Payload: map[string]string{"config": string(payload)}})
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}

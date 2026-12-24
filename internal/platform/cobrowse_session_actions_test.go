@@ -385,6 +385,10 @@ type fakeCDPServer struct {
 	listedURL func() string
 	// custom, when set, answers a method before the built-in responses.
 	custom func(method string, params map[string]any) (map[string]any, bool)
+	// withholdReply simulates a CDP command accepted without an answer.
+	withholdReply bool
+	// requireSameWorldConn rejects a context created on another WebSocket.
+	requireSameWorldConn bool
 }
 
 func startFakeCDPServer(t *testing.T) *fakeCDPServer {
@@ -414,6 +418,7 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 			return
 		}
 		defer conn.Close()
+		var worldContext float64
 		for {
 			var msg struct {
 				ID     int            `json:"id"`
@@ -424,7 +429,28 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 				return
 			}
 			f.record(msg.Method, msg.Params)
+			f.mu.Lock()
+			withhold := f.withholdReply && msg.Method == "Emulation.setDeviceMetricsOverride"
+			requireSameWorldConn := f.requireSameWorldConn
+			f.mu.Unlock()
+			if withhold {
+				// The client closes this socket when its action budget expires.
+				_ = conn.ReadJSON(&msg)
+				return
+			}
+			if requireSameWorldConn && msg.Method == "Runtime.evaluate" && msg.Params["contextId"] != nil && msg.Params["contextId"] != worldContext {
+				_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{"exceptionDetails": map[string]any{"text": "Cannot find context"}}})
+				continue
+			}
 			result := f.respond(msg.Method, msg.Params)
+			if requireSameWorldConn && msg.Method == "Page.createIsolatedWorld" {
+				worldContext, _ = result["executionContextId"].(float64)
+				if worldContext == 0 {
+					if id, ok := result["executionContextId"].(int); ok {
+						worldContext = float64(id)
+					}
+				}
+			}
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
 		}
 	})
@@ -501,6 +527,114 @@ func startSessionOnFakeCDP(t *testing.T) (*CobrowseSessionManager, CobrowseSessi
 		t.Fatalf("start session: %v", err)
 	}
 	return m, st, f
+}
+
+func TestCobrowseSessionViewportStatusAndHandoff(t *testing.T) {
+	f := startFakeCDPServer(t)
+	width, height := float64(1280), float64(720)
+	f.custom = func(method string, params map[string]any) (map[string]any, bool) {
+		switch method {
+		case "Emulation.setDeviceMetricsOverride":
+			f.mu.Lock()
+			width, height = params["width"].(float64), params["height"].(float64)
+			f.mu.Unlock()
+			return map[string]any{}, true
+		case "Page.getLayoutMetrics":
+			f.mu.Lock()
+			w, h := width, height
+			f.mu.Unlock()
+			return map[string]any{
+				"cssVisualViewport": map[string]any{"clientWidth": w, "clientHeight": h},
+				"cssContentSize":    map[string]any{"width": w + 100, "height": h + 200},
+			}, true
+		}
+		return nil, false
+	}
+	installFixedPortLauncher(t, f.port)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
+	st, err := m.StartSessionWithViewport("", nil, 390, 844)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	if st.Viewport == nil || *st.Viewport != (CobrowseDimensions{390, 844}) ||
+		st.PageScroll == nil || *st.PageScroll != (CobrowseDimensions{490, 1044}) {
+		t.Fatalf("start viewport metrics = %+v", st)
+	}
+	st, err = m.SetViewport(st.ID, 1024, 768)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Viewport == nil || *st.Viewport != (CobrowseDimensions{1024, 768}) {
+		t.Fatalf("resized viewport = %+v", st.Viewport)
+	}
+	queried, ok := m.SessionStatus(st.ID)
+	if !ok || queried.Viewport == nil || *queried.Viewport != (CobrowseDimensions{1024, 768}) ||
+		queried.PageScroll == nil || *queried.PageScroll != (CobrowseDimensions{1124, 968}) {
+		t.Fatalf("status viewport and scroll size = %+v, found=%v", queried, ok)
+	}
+	if _, err := m.SetViewport(st.ID, 100, 768); err == nil {
+		t.Fatal("out of range viewport accepted")
+	}
+	if len(f.callsFor("Emulation.setDeviceMetricsOverride")) != 2 {
+		t.Fatal("invalid viewport reached CDP")
+	}
+	if _, err := m.Handoff(st.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetViewport(st.ID, 800, 600); !errors.Is(err, ErrHandedOff) {
+		t.Fatalf("resize during handoff = %v, want ErrHandedOff", err)
+	}
+	if len(f.callsFor("Emulation.setDeviceMetricsOverride")) != 2 {
+		t.Fatal("handoff resize reached CDP")
+	}
+}
+
+func TestCobrowseViewportWithheldCDPReplyReleasesActionLock(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		name := "new connection"
+		if reuse {
+			name = "reused connection"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, st, f := startSessionOnFakeCDP(t)
+			t.Cleanup(func() { _ = m.StopAll() })
+			if reuse {
+				if _, err := m.SetViewport(st.ID, 800, 600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.mu.Lock()
+			f.withholdReply = true
+			f.mu.Unlock()
+			original := CobrowseActionDeadline
+			CobrowseActionDeadline = 150 * time.Millisecond
+			t.Cleanup(func() { CobrowseActionDeadline = original })
+			start := time.Now()
+			if _, err := m.SetViewport(st.ID, 1024, 768); err == nil {
+				t.Fatal("resize succeeded without a CDP reply")
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("resize exceeded action budget: %s", elapsed)
+			}
+			f.mu.Lock()
+			f.withholdReply = false
+			f.mu.Unlock()
+			done := make(chan error, 1)
+			go func() {
+				_, err := m.SetViewport(st.ID, 640, 480)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("resize after timeout: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("resize kept the action lock after timeout")
+			}
+		})
+	}
 }
 
 func TestCobrowseSessionActions_NavigateSendsPageNavigate(t *testing.T) {
@@ -770,6 +904,29 @@ func TestCobrowseSessionActions_ClickOffscreenSmoothPage(t *testing.T) {
 	if err != nil || value != float64(1) {
 		t.Fatalf("button click count = %v, error = %v", value, err)
 	}
+	// A fixed dialog covers the page; the wheel must move its inner container.
+	_, err = evaluatePinnedCDPTarget(context.Background(), wsURL, `(function(){
+		var modal = document.createElement("div");
+		modal.style.cssText = "position:fixed;inset:0;z-index:9999;background:white";
+		modal.innerHTML = '<div id="dialog-scroll" style="margin:100px;width:300px;height:220px;overflow:auto"><div style="height:1200px">Dialog content</div></div>';
+		document.body.appendChild(modal);
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	px, py := 150.0, 150.0
+	modalPin := pin{ws: wsURL}
+	before, err := scrollPositionOn(modalPin, "", &px, &py, false)
+	if err != nil || !before.scrollable || before.top != 0 {
+		t.Fatalf("modal scroll target = %+v, err = %v", before, err)
+	}
+	if _, err := modalPin.Call("Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": px, "y": py, "deltaX": 0, "deltaY": 180}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := scrollPositionOn(modalPin, "", &px, &py, true)
+	if err != nil || after.top <= before.top {
+		t.Fatalf("modal did not move: before=%+v after=%+v err=%v", before, after, err)
+	}
 	_, err = evaluatePinnedCDPTarget(context.Background(), wsURL, `(function(){ var cover = document.createElement("div"); cover.style.cssText = "position:fixed;inset:0;z-index:99999"; document.body.appendChild(cover); })()`)
 	if err != nil {
 		t.Fatal(err)
@@ -900,7 +1057,7 @@ func TestCobrowseSessionActions_SelectRespectsFieldsetDisabledState(t *testing.T
 	// to machine-wide paths under /tmp, which another user may already own, and
 	// the run then traps instead of dumping the DOM.
 	tmp := t.TempDir()
-	output, err := exec.CommandContext(ctx, chrome, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+	output, err := exec.CommandContext(ctx, chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
 		"--user-data-dir="+filepath.Join(tmp, "profile"), "--crash-dumps-dir="+filepath.Join(tmp, "crashes"),
 		"--dump-dom", pageURL).CombinedOutput()
 	if err != nil {
@@ -913,6 +1070,16 @@ func TestCobrowseSessionActions_SelectRespectsFieldsetDisabledState(t *testing.T
 
 func TestCobrowseSessionActions_KeyAndScrollSendRealInput(t *testing.T) {
 	m, st, f := startSessionOnFakeCDP(t)
+	snapshots := 0
+	f.mu.Lock()
+	f.evaluateValue = func(expr string) any {
+		if !strings.Contains(expr, "const chosen =") {
+			return nil
+		}
+		snapshots++
+		return map[string]any{"x": 10.0, "y": 20.0, "top": float64((snapshots - 1) * 180), "left": 0.0, "scrollable": true}
+	}
+	f.mu.Unlock()
 	if _, err := m.Key(st.ID, "ArrowDown"); err != nil {
 		t.Fatal(err)
 	}
@@ -921,12 +1088,41 @@ func TestCobrowseSessionActions_KeyAndScrollSendRealInput(t *testing.T) {
 		t.Fatalf("key events = %#v", keys)
 	}
 	x, y := 10.0, 20.0
-	if _, err := m.Scroll(st.ID, "", &x, &y, 0, 180); err != nil {
+	scrolled, err := m.Scroll(st.ID, "", &x, &y, 0, 180)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if scrolled.Moved == nil || !*scrolled.Moved || scrolled.ScrollTop == nil || *scrolled.ScrollTop != 180 {
+		t.Fatalf("scroll result = %+v", scrolled)
 	}
 	mouse := f.callsFor("Input.dispatchMouseEvent")
 	if len(mouse) != 1 || mouse[0].Params["type"] != "mouseWheel" || mouse[0].Params["deltaY"] != float64(180) {
 		t.Fatalf("wheel = %#v", mouse)
+	}
+}
+
+func TestCobrowseSessionActions_NonScrollableSelectorDoesNotWheel(t *testing.T) {
+	m, st, f := startSessionOnFakeCDP(t)
+	f.mu.Lock()
+	f.evaluateValue = func(expr string) any {
+		if strings.Contains(expr, "const chosen =") {
+			if !strings.Contains(expr, `document.querySelector("#static")`) {
+				t.Errorf("selector did not target chosen element: %s", expr)
+			}
+			return map[string]any{"x": 10.0, "y": 20.0, "top": 0.0, "left": 0.0, "scrollable": false}
+		}
+		return nil
+	}
+	f.mu.Unlock()
+	result, err := m.Scroll(st.ID, "#static", nil, nil, 0, 180)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Moved == nil || *result.Moved || result.ScrollTop == nil || *result.ScrollTop != 0 {
+		t.Fatalf("non-scrollable result = %+v", result)
+	}
+	if len(f.callsFor("Input.dispatchMouseEvent")) != 0 {
+		t.Fatal("non-scrollable selector dispatched wheel")
 	}
 }
 

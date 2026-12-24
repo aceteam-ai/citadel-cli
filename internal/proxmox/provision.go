@@ -13,6 +13,7 @@ package proxmox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -20,6 +21,10 @@ import (
 	"strings"
 	"time"
 )
+
+// errTaskFailed identifies a task that has stopped with a non-OK exit status.
+// A caller must not infer from other wait errors that the task has stopped.
+var errTaskFailed = errors.New("task failed")
 
 // put performs an authenticated PUT request with form data.
 func (c *Client) put(ctx context.Context, path string, form url.Values) (json.RawMessage, error) {
@@ -109,6 +114,28 @@ func (c *Client) ResizeDisk(ctx context.Context, node string, vmid int, disk, si
 	return err
 }
 
+// ConvertToTemplate turns a stopped VM into a template that can be cloned
+// ("qm template"). Returns the UPID of the asynchronous task, or "" when the
+// API answered synchronously (older PVE versions return null data).
+func (c *Client) ConvertToTemplate(ctx context.Context, node string, vmid int) (string, error) {
+	data, err := c.post(ctx, fmt.Sprintf("/nodes/%s/qemu/%d/template", node, vmid), nil)
+	if err != nil {
+		return "", err
+	}
+	// Older PVE versions answer null (no task): the conversion ran synchronously.
+	if len(data) == 0 || string(data) == "null" {
+		return "", nil
+	}
+	var upid string
+	if err := json.Unmarshal(data, &upid); err != nil {
+		return "", fmt.Errorf("parsing template task: %w", err)
+	}
+	if !strings.HasPrefix(upid, "UPID:") {
+		return "", fmt.Errorf("unexpected template response %q", upid)
+	}
+	return upid, nil
+}
+
 // DeleteVM destroys a VM and (with purge) all its references (backups, replication
 // jobs) and unreferenced disks. Returns the UPID of the asynchronous delete task.
 func (c *Client) DeleteVM(ctx context.Context, node string, vmid int, purge bool) (string, error) {
@@ -155,7 +182,7 @@ func (c *Client) WaitForTask(ctx context.Context, node, upid string, timeout tim
 		}
 		if ts.Status == "stopped" {
 			if ts.ExitStatus != "OK" {
-				return fmt.Errorf("task %s failed: %s", upid, ts.ExitStatus)
+				return fmt.Errorf("task %s failed: %s: %w", upid, ts.ExitStatus, errTaskFailed)
 			}
 			return nil
 		}
@@ -257,4 +284,13 @@ func parseUPID(data json.RawMessage) (string, error) {
 		return "", fmt.Errorf("unexpected task response %q", upid)
 	}
 	return upid, nil
+}
+
+// parseTaskUPID extracts a task UPID, tolerating the null data older PVE
+// versions return for calls they answer synchronously.
+func parseTaskUPID(data json.RawMessage) (string, error) {
+	if len(data) == 0 || string(data) == "null" {
+		return "", nil
+	}
+	return parseUPID(data)
 }

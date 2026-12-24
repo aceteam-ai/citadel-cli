@@ -177,3 +177,26 @@ func TestFileCommitCardNamesCannotHideExtension(t *testing.T) {
 		t.Fatalf("unreadable file card executed: %v", err)
 	}
 }
+
+func TestFileCommitAgentViewDropsModificationTime(t *testing.T) {
+	svc, fb, _, id := startGranted(t, nil)
+	target := sendTarget()
+	target.FormFiles = []platform.FormFile{{Field: "att", Name: "invoice.txt", Size: 8, Type: "text/plain", LastModified: 91234}}
+	fb.target = target
+	if _, err := svc.Click(ctx, id, "#send", nil, nil, "g"); !errors.Is(err, ErrCommitApprovalRequired) {
+		t.Fatal(err)
+	}
+	for _, requested := range []string{id, ""} {
+		views, err := svc.Status(ctx, requested)
+		if err != nil || len(views) != 1 || views[0].Commit == nil || len(views[0].Commit.Files) != 1 {
+			t.Fatalf("agent status: %+v %v", views, err)
+		}
+		if got := views[0].Commit.Files[0]; got.Name != "invoice.txt" || got.Size != 8 || got.LastModified != 0 {
+			t.Fatalf("agent view kept file modification time: %+v", got)
+		}
+	}
+	card := pendingView(t, svc, id)
+	if len(card.Files) != 1 || card.Files[0].LastModified != 91234 {
+		t.Fatalf("agent projection damaged viewer evidence: %+v", card)
+	}
+}

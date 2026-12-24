@@ -211,3 +211,158 @@ func TestResumeWaitsForTheUsersHandover(t *testing.T) {
 		t.Fatalf("resume after the user took control: %v", err)
 	}
 }
+
+// navCount is the number of page-load slots currently counted against the
+// owner-wide hourly budget.
+func navCount(svc *Service) int {
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	return len(svc.navs)
+}
+
+// Every path that reserves a page-load slot and then loads nothing must give
+// the slot back, or a run of failed actions uses up the owner's hourly budget.
+// Each case drives one failure path and checks the count is unchanged, so
+// dropping the release on any single path fails it (citadel-cli#2394).
+func TestPageLoadSlotReleasedOnEveryFailurePath(t *testing.T) {
+	cases := []struct {
+		name  string
+		mod   func(*Config)
+		setup func(t *testing.T, svc *Service, fb *fakeBrowser, id string)
+		run   func(svc *Service, id string) error
+		want  error // nil: any error
+		delta int   // change in the page-load count; 0 unless a page loaded
+	}{
+		{
+			name: "write budget refusal",
+			mod:  func(c *Config) { c.WritesPerMinute = 1 },
+			setup: func(t *testing.T, svc *Service, _ *fakeBrowser, id string) {
+				if _, err := svc.Click(ctx, id, "#x", nil, nil, "g"); err != nil {
+					t.Fatal(err) // uses the one write this minute
+				}
+			},
+			want: ErrRateLimited,
+		},
+		{
+			name: "audit precheck failure",
+			mod: func(c *Config) {
+				c.BeforeAction = func(Event) (int64, error) { return 0, errors.New("audit log unwritable") }
+			},
+		},
+		{
+			name: "re-probe mismatch",
+			setup: func(_ *testing.T, _ *Service, fb *fakeBrowser, _ string) {
+				n := 0
+				fb.onInspect = func() {
+					if n++; n == 2 {
+						fb.target = &platform.TargetInfo{Resolved: true, Tag: "div", Name: "changed"}
+					}
+				}
+			},
+			want: ErrPageChanged,
+		},
+		{
+			name: "re-probe target changed",
+			setup: func(_ *testing.T, _ *Service, fb *fakeBrowser, _ string) {
+				n := 0
+				fb.inspectErr = func() error {
+					if n++; n == 2 {
+						return platform.ErrTargetChanged
+					}
+					return nil
+				}
+			},
+			want: platform.ErrTargetChanged,
+		},
+		{
+			name: "dispatch error",
+			setup: func(_ *testing.T, _ *Service, fb *fakeBrowser, _ string) {
+				fb.clickErr = errors.New("CDP connection lost")
+			},
+		},
+		{
+			name: "partial result that stayed on the page",
+			setup: func(_ *testing.T, _ *Service, fb *fakeBrowser, _ string) {
+				fb.clickErr = incomplete(true, platform.ActionEffects{Dispatched: true, Clicked: true})
+			},
+		},
+		{
+			// Control: a partial result that did load a page keeps its slot,
+			// so a release that ran unconditionally would also fail here.
+			name: "partial result that loaded a page",
+			setup: func(_ *testing.T, _ *Service, fb *fakeBrowser, _ string) {
+				fb.clickNavigatesTo = "http://one.test/next"
+				fb.clickErr = incomplete(true, platform.ActionEffects{Dispatched: true, Clicked: true})
+			},
+			delta: 1,
+		},
+		{
+			name: "start failure",
+			setup: func(_ *testing.T, _ *Service, fb *fakeBrowser, _ string) {
+				fb.startErr = errors.New("browser failed to start")
+			},
+			run: func(svc *Service, _ string) error {
+				_, err := svc.Start(ctx, "http://two.test/", "g", "")
+				return err
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, fb, _ := newTestService(t, func(c *Config) {
+				c.NavigationsPerHour = 10
+				c.MaxSessions = 4
+				if tc.mod != nil {
+					tc.mod(c)
+				}
+			})
+			st, err := svc.Start(ctx, "http://one.test/", "g", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = svc.ApproveDomain(st.SessionID, "one.test", 0)
+			if tc.setup != nil {
+				tc.setup(t, svc, fb, st.SessionID)
+			}
+			run := tc.run
+			if run == nil {
+				run = func(svc *Service, id string) error {
+					_, err := svc.Click(ctx, id, "#x", nil, nil, "g")
+					return err
+				}
+			}
+			before := navCount(svc)
+			err = run(svc, st.SessionID)
+			if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("want error %v, got %v", tc.want, err)
+			}
+			if got := navCount(svc); got != before+tc.delta {
+				t.Fatalf("page-load count %d after the failure, want %d", got, before+tc.delta)
+			}
+		})
+	}
+}
+
+// A panic while the action is being dispatched must not leak the reserved
+// page-load slot until it ages out an hour later (citadel-cli#2394).
+func TestPageLoadSlotReleasedOnDispatchPanic(t *testing.T) {
+	svc, fb, _ := newTestService(t, func(c *Config) { c.NavigationsPerHour = 10 })
+	st, err := svc.Start(ctx, "http://one.test/", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = svc.ApproveDomain(st.SessionID, "one.test", 0)
+	fb.onClick = func() { panic("dispatch blew up") }
+	before := navCount(svc)
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("the dispatch did not panic")
+			}
+		}()
+		_, _ = svc.Click(ctx, st.SessionID, "#x", nil, nil, "g")
+	}()
+	if got := navCount(svc); got != before {
+		t.Fatalf("page-load count %d after a dispatch panic, want %d", got, before)
+	}
+}

@@ -33,4 +33,11 @@ func TestParseWindowsNVIDIAProbe(t *testing.T) {
 	if got := SelectWindowsEngineVariant(ParseWindowsNVIDIAProbe("N/A, N/A\n", true)); got != "vulkan" {
 		t.Fatalf("unknown NVIDIA row variant = %s, want vulkan", got)
 	}
+	probe = ParseWindowsNVIDIAProbe("621.01, 8.6, 8192\n621.01, 8.6, 20480\n621.01, 8.6, N/A\n", false)
+	if probe.FreeVRAMMiB != 20480 {
+		t.Fatalf("chosen free VRAM = %d MiB, want 20480", probe.FreeVRAMMiB)
+	}
+	if got := SelectWindowsEngineVariant(ParseWindowsNVIDIAProbe("621.01, 8.6, N/A\n", false)); got != "cuda-13.5" {
+		t.Fatalf("missing memory reading changed install variant to %q", got)
+	}
 }

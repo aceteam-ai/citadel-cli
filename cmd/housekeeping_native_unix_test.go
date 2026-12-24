@@ -352,6 +352,11 @@ func TestHousekeepingPlanExplicitWorktreeReportsLocalSafetyEvidence(t *testing.T
 	git("config", "user.name", "Fixture")
 	git("config", "user.email", "fixture@example.invalid")
 	git("config", "commit.gpgsign", "false")
+	// The plan walks the whole tree, .git included. A commit can start git's
+	// background auto-maintenance, which creates and removes files mid-walk and
+	// makes the inspection fail with housekeeping_tree_read_failed (#2470).
+	git("config", "gc.auto", "0")
+	git("config", "maintenance.auto", "false")
 	tracked := filepath.Join(root, "tracked")
 	if err := os.WriteFile(tracked, []byte("original"), 0600); err != nil {
 		t.Fatal(err)

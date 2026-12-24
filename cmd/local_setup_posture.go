@@ -68,6 +68,8 @@ func writeSetupPosture(permissionsDir, meetingDir string, source ...string) erro
 	}
 	p.Console, p.Desktop, p.Files, p.Shell = false, false, false, false
 	p.Harness = false
+	p.Streams = false
+	p.ComputerUse = false
 	p.Services, p.SSH, p.Provision = false, false, false
 	p.CobrowsePublicOnly = true
 	p.SetupPosture = config.SetupPostureCobrowseOnly

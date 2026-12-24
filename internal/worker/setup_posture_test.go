@@ -16,7 +16,7 @@ var wantSetupPostureAllowed = []string{
 	JobTypeApplyDeviceConfig, JobTypeAgentUpdate, JobTypeWorkerControl,
 	JobTypeShellCommand,
 	JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2,
-	JobTypeFileWrite, JobTypeFileWriteBytes, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileEdit,
+	JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileEdit,
 	JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch,
 }
 
@@ -31,14 +31,14 @@ var wantSetupPostureRefused = []string{
 	JobTypeSandboxSuspend, JobTypeSandboxResume, JobTypeModelCachePull, JobTypeModelCacheEvict,
 	JobTypeIOSBuild, JobTypeAndroidBuild, JobTypeGomobileBuild,
 	JobTypeFileScreenshot, JobTypeVNCScreenshot, JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions,
-	JobTypeCobrowse, JobTypeTranscribeAudio, JobTypeSynthesizeSpeech, JobTypeSynthesizeSpeechStream, JobTypeMediaGenerate,
-	JobTypeWhatsAppProvision, JobTypeResourceSnapshot, JobTypeInstanceMessage, JobTypeModuleSet,
-	JobTypeFineTuneStart, JobTypeExposeSet, JobTypeExposeList, JobTypeLaneInventory, JobTypeLaneOperation, JobTypeSessionTranscriptRead, JobTypeUnexpose,
+	JobTypeCobrowse, JobTypeCobrowseTask, JobTypeTranscribeAudio, JobTypeSynthesizeSpeech, JobTypeSynthesizeSpeechStream, JobTypeMediaGenerate,
+	JobTypeWhatsAppProvision, JobTypeResourceSnapshot, JobTypeInstanceMessage, JobTypeModuleSet, JobTypeReconcile,
+	JobTypeFineTuneStart, JobTypeExposeSet, JobTypeExposeList, JobTypeLaneInventory, JobTypeToolchainCheck, JobTypeToolchainEnsure, JobTypeLaneOperation, JobTypeSessionTranscriptRead, JobTypeSessionSearch, JobTypeUnexpose,
 	JobTypeMeetingJoin, JobTypeHuddleJoin, JobTypeHuddleTeardown, JobTypeDocumentRasterize, JobTypeDocumentParse,
 	JobTypeShowPairingCode, JobTypeClearPairingCode, JobTypeVoiceManage,
 	JobTypeAppDeploy, JobTypeAppStop, JobTypeAppStart, JobTypeAppStatus, JobTypeAppLogs, JobTypeAppDestroy,
 	JobTypeRunJobTemplate,
-	JobTypeInstanceProvision, JobTypeInstanceStart, JobTypeInstanceStop, JobTypeInstanceDestroy, JobTypeInstanceStatus,
+	JobTypeInstanceProvision, JobTypeInstanceStart, JobTypeInstanceStop, JobTypeInstanceSuspend, JobTypeInstanceResume, JobTypeInstanceSnapshot, JobTypeInstanceDestroy, JobTypeInstanceStatus,
 	// Registered outside this package (internal/workflow imports worker).
 	"WORKFLOW_RUN",
 }
@@ -137,6 +137,15 @@ func TestSetupPostureRefusesEverythingOutsideTheAllowlist(t *testing.T) {
 		}
 	}
 	for _, jt := range wantSetupPostureAllowed {
+		if jt == JobTypeWorkerControl {
+			// WORKER_CONTROL is declined on any unauthenticated delivery before
+			// the posture gate, so a mock source cannot run it. Assert the
+			// posture itself still allows it.
+			if err := setupPostureRefusal(jt); err != nil {
+				t.Errorf("allowed %s refused by the posture: %v", jt, err)
+			}
+			continue
+		}
 		if h, _, _, ok := run(jt); !ok || h.runs != 1 {
 			t.Errorf("allowed %s must still run on a posture PC: ok=%v runs=%d", jt, ok, h.runs)
 		}

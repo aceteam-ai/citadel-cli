@@ -306,6 +306,41 @@ func runControlCenter() {
 				return toggleNodePermission(nodePermissionsDir(), name, enabled)
 			},
 		},
+		Sharing: controlcenter.SharingCallbacks{
+			Load: func(ctx context.Context) (*controlcenter.SharingInfo, error) {
+				svc, err := sharingService(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sharing, err := svc.List(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return sharingInfoForUI(sharing), nil
+			},
+			Add: func(ctx context.Context, orgID string) (*controlcenter.SharingInfo, error) {
+				svc, err := sharingService(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sharing, err := svc.Add(ctx, orgID)
+				if err != nil {
+					return nil, err
+				}
+				return sharingInfoForUI(sharing), nil
+			},
+			Remove: func(ctx context.Context, orgID string) (*controlcenter.SharingInfo, error) {
+				svc, err := sharingService(ctx)
+				if err != nil {
+					return nil, err
+				}
+				sharing, err := svc.Remove(ctx, orgID)
+				if err != nil {
+					return nil, err
+				}
+				return sharingInfoForUI(sharing), nil
+			},
+		},
 		OnConnect:       ccOnNetworkConnect,
 		ConnectToPeerFn: ccConnectToPeer,
 		// Chat is seeded with the snapshot resolvable at startup, but a node that
@@ -391,7 +426,7 @@ func runControlCenter() {
 
 	// Show deferred update notification in TUI activity log (if any)
 	if deferredUpdateNotification != "" {
-		cc.AddActivity("info", fmt.Sprintf("Update available: %s -> %s (run 'citadel update install')", Version, deferredUpdateNotification))
+		cc.AddActivity("info", fmt.Sprintf("Update available: %s -> %s (run '%s')", Version, deferredUpdateNotification, update.ManualUpdateCommandFor(update.CurrentBinaryIsHomebrewManaged())))
 	}
 
 	// Set heartbeat callback so worker can update TUI
@@ -1709,6 +1744,13 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				if err := reconcileHostComposeForStart(name, filepath.Join(configDir, service.ComposeFile), gpuCount); err != nil {
 					return err
 				}
+				// A build-based embedded service needs its build context here too:
+				// reconcileHostComposeForStart returns early for CUDA-only services
+				// (unlimited-ocr), so this start path would otherwise compose-up
+				// against a missing services/<name>/ directory.
+				if err := ensureAuxFilesForStart(name, filepath.Join(configDir, service.ComposeFile)); err != nil {
+					return err
+				}
 				_ = setServiceDesiredStatus(configDir, name, "")
 				// Transitional (#528): drop any container still under the legacy
 				// "citadel-<name>" project so the no-`-p` up below does not conflict
@@ -1829,6 +1871,12 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 			return withLocalServiceStartGuard(configDir, name, func() error {
 				// Keep compose publication under the existing pointer/reservation locks.
 				if err := reconcileHostComposeForStart(name, filepath.Join(configDir, service.ComposeFile), gpuCount); err != nil {
+					return err
+				}
+				// Restart can hit the same build-based service as start: materialize
+				// the build context even though reconcileHostComposeForStart skipped
+				// this CUDA-only service.
+				if err := ensureAuxFilesForStart(name, filepath.Join(configDir, service.ComposeFile)); err != nil {
 					return err
 				}
 				_ = setServiceDesiredStatus(configDir, name, "")
@@ -1974,9 +2022,39 @@ func ccGetConfiguredServices() []string {
 // ccStartDeviceAuthFlow starts the device authorization flow and returns the config
 func ccStartDeviceAuthFlow() (*controlcenter.DeviceAuthConfig, error) {
 	client := nexus.NewDeviceAuthClient(authServiceURL)
-	return ccStartDeviceAuthFlowWith(func() (*nexus.DeviceCodeResponse, error) {
-		return client.StartFlow(nil)
-	}, time.Now)
+	return ccStartDeviceAuthIdentityFlowWith(func() (*nexus.DeviceCodeResponse, error) { return client.StartFlow(nil) }, time.Now, client.CheckTokenWithCSR,
+		func(token *nexus.TokenResponse, code string, attempt *deviceAuthIdentityAttempt) error {
+			return ccAcceptDeviceTokenWith(token, code, saveDeviceConfigToFile, func(accepted *nexus.TokenResponse, grant string) error {
+				return ccRegisterDeviceTokenAs(accepted, grant, attempt)
+			})
+		})
+}
+
+func ccStartDeviceAuthIdentityFlowWith(start func() (*nexus.DeviceCodeResponse, error), now func() time.Time,
+	check func(string, string) (*nexus.TokenResponse, error), connect func(*nexus.TokenResponse, string, *deviceAuthIdentityAttempt) error) (*controlcenter.DeviceAuthConfig, error) {
+	if check == nil || connect == nil {
+		return nil, errors.New("device identity authorization is unavailable")
+	}
+	config, err := ccStartDeviceAuthFlowWith(start, now)
+	if err != nil {
+		return nil, err
+	}
+	if config.DeviceCode == "" {
+		return nil, errors.New("device authorization grant is missing")
+	}
+	attempt := prepareDeviceAuthIdentity()
+	grant := config.DeviceCode
+	poll := nexus.NewCSRTokenPoller(grant, attempt.csr, check)
+	config.PollToken = func(code string, _ int) (*nexus.TokenResponse, error) { return ccPollDeviceAuthTokenWith(code, poll) }
+	config.Connect = func(token *nexus.TokenResponse, code string) error {
+		// The UI admits this callback only after its current/expiry/cancel fence.
+		if token == nil || token.Authkey == "" || code != grant || connect == nil {
+			return errors.New("current device authorization is missing")
+		}
+		accepted := *token
+		return connect(&accepted, code, attempt)
+	}
+	return config, nil
 }
 
 func ccStartDeviceAuthFlowWith(start func() (*nexus.DeviceCodeResponse, error), now func() time.Time) (*controlcenter.DeviceAuthConfig, error) {
@@ -2084,6 +2162,10 @@ func ccAcceptDeviceTokenWith(token *nexus.TokenResponse, deviceCode string, save
 }
 
 func ccRegisterDeviceToken(token *nexus.TokenResponse, deviceCode string) error {
+	return ccRegisterDeviceTokenAs(token, deviceCode, nil)
+}
+
+func ccRegisterDeviceTokenAs(token *nexus.TokenResponse, deviceCode string, attempt *deviceAuthIdentityAttempt) error {
 	// Get node name from manifest or hostname
 	nodeName := ""
 	if manifest, _, err := findAndReadManifest(); err == nil && manifest != nil {
@@ -2097,15 +2179,15 @@ func ccRegisterDeviceToken(token *nexus.TokenResponse, deviceCode string) error 
 	defer cancel()
 
 	config := network.ServerConfig{
-		Hostname:   nodeName,
+		Hostname:   deviceEnrollmentHostname(nil, nodeName),
 		ControlURL: nexusURL,
 		AuthKey:    token.Authkey,
 	}
 
-	err := ccConnectDeviceEnrollmentWith(token, deviceCode, func() error {
+	err := ccConnectDeviceEnrollmentWithIdentity(token, deviceCode, attempt, func() error {
 		_, err := network.Connect(ctx, config)
 		return err
-	}, linkDeviceEnrollment, network.Disconnect)
+	}, completeDeviceEnrollment, network.Disconnect)
 	if err != nil {
 		return err
 	}
@@ -2299,6 +2381,10 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// until a new worker confirms them after startup.
 	ccAppliedPermissions := loadNodePermissions()
 	deviceConfig := getDeviceConfigFromFile()
+	// ccWorkerState carries this worker's platform-health observations to the
+	// mesh healer's recovery gate. Without it the control-center worker would
+	// write no session marker and `citadel status` would always say unknown.
+	ccWorkerState := worker.NewWorkerState()
 	role, err := resolveWorkerRole(deviceConfig, "")
 	if err != nil {
 		return err
@@ -2396,14 +2482,15 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		ccQueueNames, ccMissingQueues := ccQueueResult.Queues, ccQueueResult.Missing
 
 		apiSource := worker.NewAPISource(worker.APISourceConfig{
-			PinnedQueue:   controlPinnedQueue(role, ccQueueNames),
-			BaseURL:       apiBaseURL,
-			Token:         deviceConfig.DeviceAPIToken,
-			QueueNames:    ccQueueNames,
-			ConsumerGroup: "",
-			BlockMs:       5000,
-			MaxAttempts:   3,
-			LogFn:         activity, // Route logs through TUI
+			PinnedQueue:      controlPinnedQueue(role, ccQueueNames),
+			BaseURL:          apiBaseURL,
+			Token:            deviceConfig.DeviceAPIToken,
+			QueueNames:       ccQueueNames,
+			ConsumerGroup:    "",
+			BlockMs:          5000,
+			MaxAttempts:      3,
+			LogFn:            activity, // Route logs through TUI
+			PlatformObserver: ccWorkerState.ObservePlatform,
 		})
 
 		if err := apiSource.Connect(ctx); err != nil {
@@ -2452,6 +2539,12 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		// Note: Direct Redis mode is only available via 'citadel work' command
 		return fmt.Errorf("no API token configured (complete device authorization first)")
 	}
+
+	// Record and self-heal this worker's control/map session, exactly as
+	// runWork does. This branch owns the single-instance lock (the monitor-only
+	// branch returned above), so no other process is re-dialing this node.
+	meshHealer := startMeshHealer(ctx, deviceConfig, ccWorkerState, true, ccWorkerLock != nil)
+	defer meshHealer.Stop()
 
 	// Get node name and Headscale node ID
 	nodeName := ""
@@ -2575,7 +2668,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 				// the server can re-derive org and ignore any payload org claim.
 				if emitter := nodestate.New(nodestate.Config{
 					Poster:    apiSource.Client(),
-					Inspector: nodestate.DockerInspector(),
+					Inspector: newCIAwareInspector(nodestate.DockerInspector()),
 					ConfigDir: platform.ConfigDir(),
 					NodeID:    headscaleNodeID,
 					Version:   Version,
@@ -2744,6 +2837,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		ShellVerifyPasscode:       nodePasscodeVerifier,
 		DesktopDisabled:           !ccPerms.Desktop,
 		DesktopEnabled:            nodeDesktopEnabled,
+		SetupPostureEnabled:       func() bool { return setupPostureHolds(nodePermissionsDir()) },
 		DesktopPasscodeState:      nodePasscodeState,
 		ShellPasscodeState:        nodePasscodeState,
 		PasscodeThrottle:          nodePasscodeThrottle,
@@ -2837,6 +2931,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// on the live runner, shared with runWork. This closes the "no handler" hazard for
 	// a control-center-only node.
 	registerPrivilegedNodeJobHandlers(runner, nodeJobOpts)
+	if ccWorkerLock != nil && deviceConfig != nil {
+		defer startWorkerControl(ctx, source, deviceConfig.OrgID, nodeJobOpts)()
+	}
 	go runLocalFlowCleanupReconciler(ctx, liveLocalFlowDeps(), time.Minute, func(err error) {
 		activity("error", fmt.Sprintf("local Flow container cleanup pending: %v", err))
 	})

@@ -20,6 +20,9 @@ type EndedSession struct {
 	Reason string `json:"ended_reason"`
 	Detail string `json:"detail,omitempty"`
 	At     string `json:"at,omitempty"`
+	// ProfileLockedAt is set when LockProfiles sealed the session (Reason
+	// EndedReasonLockAll); it equals At.
+	ProfileLockedAt string `json:"profile_locked_at,omitempty"`
 }
 
 // SessionEndedError is returned for an action on a session that ended with a
@@ -52,7 +55,11 @@ func (m *CobrowseSessionManager) EndedSession(id string) (EndedSession, bool) {
 	if t, err := time.Parse(time.RFC3339, rec.EndedAt); err != nil || time.Since(t) >= expiredRetention {
 		return EndedSession{}, false
 	}
-	return EndedSession{ID: id, Reason: rec.EndedReason, Detail: rec.EndedDetail, At: rec.EndedAt}, true
+	e := EndedSession{ID: id, Reason: rec.EndedReason, Detail: rec.EndedDetail, At: rec.EndedAt}
+	if e.Reason == EndedReasonLockAll {
+		e.ProfileLockedAt = e.At
+	}
+	return e, true
 }
 
 // BusySession names a session that should not be interrupted by a restart.
@@ -109,8 +116,8 @@ func PrepareSelfRestart(reason, detail string) {
 //   - Persistent (encrypted profile) sessions are sealed and stopped on EVERY OS
 //     while their key is still unlocked: the single-session lock is in memory,
 //     so a surviving one would let a second session open the same profile.
-//   - Public-only sessions are stopped on every OS: their egress guard runs in
-//     this process and cannot be re-armed for a browser that survives.
+//   - Public-only and download-deny sessions are stopped on every OS: their
+//     policy watchers run in this process and cannot protect a surviving browser.
 //   - Where adoption is unsupported every session is stopped cleanly.
 //   - Other sessions are left running with their record stamped with the reason
 //     they will end for if they do not survive.
@@ -125,9 +132,8 @@ func (m *CobrowseSessionManager) prepareSelfRestart(reason, detail string) {
 	m.mu.Unlock()
 	for _, s := range all {
 		s.mu.Lock()
-		// A public-only session's egress guard dies with this process, so it
-		// is stopped too (citadel-cli#1867 C4b).
-		stop := !adoptionSupported || s.persistent || s.encProfile != nil || s.egress != ""
+		// Policy watchers die with this process, so their sessions must stop.
+		stop := !adoptionSupported || s.persistent || s.encProfile != nil || s.egress != "" || s.downloadDeny
 		s.mu.Unlock()
 		if !stop {
 			_ = m.MarkSessionEnding(s, reason, detail)

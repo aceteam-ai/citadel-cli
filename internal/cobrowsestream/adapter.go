@@ -40,6 +40,18 @@ func NewManagerSessionFrom(m *platform.CobrowseSessionManager) Session {
 
 type targetManagerSession struct{ managerSession }
 
+// FileChooser reports a bound, read-only offer while the agent drives.
+func (s targetManagerSession) FileChooser(id string) (FileChooserMessage, bool) {
+	o, ok := s.m.AIFileChooserOffer(id)
+	if !ok {
+		return FileChooserMessage{}, false
+	}
+	return FileChooserMessage{Type: FileChooserType, Pending: true,
+		BackendNodeID: o.BackendNodeID, ChooserID: o.ChooserID, TargetID: o.TargetID,
+		FrameURL: o.FrameURL, FrameOrigin: o.FrameOrigin, Multiple: o.Multiple,
+		Staged: []StagedFileInfo{}}, true
+}
+
 func (s targetManagerSession) TracksTargets(id string) bool { return s.m.SessionTargetsEnabled(id) }
 
 // AttachTarget returns the session's CDP debug port when it is attachable: it
@@ -56,8 +68,18 @@ func (s managerSession) AttachTarget(id string) (int, bool) {
 	return st.DebugPort, true
 }
 
-func (s managerSession) MarkAttached(id string) bool     { return s.m.MarkAttached(id) }
-func (s managerSession) MarkDetached(id string) bool     { return s.m.MarkDetached(id) }
+// DecideHeldEffect implements EffectDecisionSession for every manager wrapper.
+// The manager refuses unless a viewer is attached and the effect is held.
+func (s managerSession) DecideHeldEffect(id, effectID string, allow bool) string {
+	return platform.EffectDecisionFailureReason(s.m.HumanDecideEffect(id, effectID, allow))
+}
+
+func (s managerSession) MarkAttached(id string) bool { return s.m.MarkAttached(id) }
+func (s managerSession) MarkDetached(id string) bool { return s.m.MarkDetached(id) }
+func (s managerSession) StageFile(id, name string, data []byte) (platform.StagedFile, error) {
+	return s.m.StageFile(id, name, data)
+}
+func (s managerSession) CanStageFile(id string) bool     { return s.m.CanStageFile(id) }
 func (s managerSession) ViewerHasControl(id string) bool { return s.m.ViewerHasControl(id) }
 
 // LastActionAt implements SessionActivity. The manager records when the agent

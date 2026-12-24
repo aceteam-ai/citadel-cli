@@ -449,6 +449,12 @@ func TestOllamaColdLoad_FailedRequestLeavesDefaultETA(t *testing.T) {
 // does not record a bogus load duration for future ETAs.
 func TestOllamaColdLoad_CancelledContextRecordsNothing(t *testing.T) {
 	const model = "gemma3:4b"
+	// The fake engine holds the cold-load request open, like a real load. It also
+	// unblocks on release at cleanup, so a client-side cancellation the server
+	// never observes cannot leave an active connection hanging ts.Close.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/tags":
@@ -456,12 +462,17 @@ func TestOllamaColdLoad_CancelledContextRecordsNothing(t *testing.T) {
 		case "/api/ps":
 			_, _ = w.Write([]byte(`{"models":[]}`))
 		case "/api/chat":
-			<-r.Context().Done()
+			startedOnce.Do(func() { close(started) })
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer ts.Close()
+	defer close(release)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -469,6 +480,14 @@ func TestOllamaColdLoad_CancelledContextRecordsNothing(t *testing.T) {
 	h := NewLLMInferenceHandler()
 	h.baseURLs["ollama"] = ts.URL
 	h.loadWait = func(context.Context, time.Duration) bool {
+		// Cancel only once the engine request is actually in flight, so this test
+		// always exercises a cancellation mid-load instead of the request being
+		// rejected before it is sent.
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Error("cold-load request never reached the engine")
+		}
 		cancel()
 		return false
 	}

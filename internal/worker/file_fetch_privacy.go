@@ -10,6 +10,9 @@ import (
 )
 
 func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[string]any, queue, messageID string) error {
+	if kind == JobTypeCobrowseTask {
+		return s.client.AckFileFetchJob(ctx, queue, messageID)
+	}
 	if kind == JobTypeFileFetch || kind == JobTypeObjectPull || jobprivacy.VNCInputField(kind) != "" {
 		return s.client.AckFileFetchJob(ctx, queue, messageID)
 	}
@@ -22,6 +25,16 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 	}
 	if kind == JobTypeSessionTranscriptRead {
 		return s.client.AckSessionTranscriptReadJob(ctx, queue, messageID)
+	}
+	// An inference entry carries the caller's conversation. Delete it at its
+	// terminal ACK, including a copy an unserved requeue added under a new id
+	// (aceteam-ai/aceteam#16052).
+	if kind == JobTypeLLMInference {
+		return s.client.AckFileFetchJob(ctx, queue, messageID)
+	}
+	// The request entry holds the search query and the node passcode.
+	if kind == JobTypeSessionSearch {
+		return s.client.AckSessionSearchJob(ctx, queue, messageID)
 	}
 	// File content and typed text are disposable after terminal ack. Retries
 	// remain pending in the stream until the job reaches a terminal outcome.
@@ -39,7 +52,7 @@ func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[
 func (job Job) MarshalJSON() ([]byte, error) {
 	type plain Job
 	safe := plain(job)
-	if jobprivacy.IsPrivatePayload(job.Type) {
+	if job.media != nil || jobprivacy.IsPrivatePayload(job.Type) || jobprivacy.IsPrivateMedia(job.Type, job.Payload) {
 		safe.Payload, safe.RawPayload = nil, nil
 	} else if retained, changed := jobprivacy.Retained(job.Type, job.Payload); changed {
 		// The raw stream bytes carry the same fields, so drop them.
@@ -50,6 +63,10 @@ func (job Job) MarshalJSON() ([]byte, error) {
 }
 
 func (job Job) Format(state fmt.State, verb rune) {
+	if job.media != nil || jobprivacy.IsPrivateMedia(job.Type, job.Payload) {
+		_, _ = io.WriteString(state, "<MEDIA_GENERATE job; payload omitted>")
+		return
+	}
 	if jobprivacy.IsPrivatePayload(job.Type) {
 		_, _ = io.WriteString(state, "<"+job.Type+" job; payload omitted>")
 		return

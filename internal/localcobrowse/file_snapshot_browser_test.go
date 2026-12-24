@@ -75,6 +75,11 @@ func TestRealBrowserCommitActionsFileSnapshots(t *testing.T) {
 <button id="replacecustom" type="button" onclick="document.querySelector('fixture-file').replaceFile()">Replace fixture</button>
 </form>
 <fixture-shadow id="shadowfile" style="display:block;width:250px;height:40px"></fixture-shadow>
+<label for="agree" id="shadowlabel"><span id="shadowlabeltext">Agree</span>
+<div id="shadowlabelhost" style="position:fixed;left:0;top:0;z-index:9;display:block;width:100px;height:40px"><template shadowrootmode="open"><span id="shadowlabelinner" style="display:block;width:100px;height:40px">Agree</span></template></div>
+</label>
+<input id="agree" type="checkbox">
+<button id="shadowbutton" type="submit" style="position:fixed;left:150px;top:0;z-index:9;display:block;width:100px;height:40px;padding:0;border:0"><div id="shadowbuttonhost" style="display:block;width:100px;height:40px"><template shadowrootmode="open"><span id="shadowbuttoninner" style="display:block;width:100px;height:40px">Submit</span></template></div></button>
 <script>
 customElements.define('fixture-file',class extends HTMLElement {
   static formAssociated=true;
@@ -170,6 +175,20 @@ Object.defineProperty(Blob.prototype,"type",{get(){return "spoof/type"}});
 	if ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", X: &x, Y: &y}); err != nil || !ti.Resolved || !ti.FileChooser || len(ti.FormFiles) != 1 || ti.FormFiles[0].Name != "shadow.txt" || Classify("click", "", ti).Class != ClassFill {
 		t.Fatalf("open-shadow file input was not inspected natively: %+v %v", ti, err)
 	}
+	// A coordinate click on content in a declarative shadow root under a label
+	// or a submit button crosses the shadow boundary in Chromium, so the outer
+	// control can activate. The probe must not describe either as a harmless
+	// fill. A label forwards the click to its control, so that point stays
+	// unresolved; the composed walk reaches the outer submit button, so that
+	// point is judged as the actionable button itself, a commit.
+	labelX, labelY := 50.0, 20.0
+	if ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", X: &labelX, Y: &labelY}); err != nil || ti.Resolved || ti.Reason == "" || Classify("click", "", ti).Class != ClassCommit {
+		t.Fatalf("shadow content under a label was not treated as unresolved: %+v %v", ti, err)
+	}
+	buttonX, buttonY := 200.0, 20.0
+	if ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", X: &buttonX, Y: &buttonY}); err != nil || !ti.Resolved || ti.Tag != "button" || !ti.Actionable || Classify("click", "", ti).Class != ClassCommit {
+		t.Fatalf("shadow content under a submit button was not judged as the actionable button: %+v %v", ti, err)
+	}
 	for _, selector := range []string{"#pointerchild", "#tabchild", "#checkchild", "#radiochild"} {
 		ti, err := m.InspectTarget(id, platform.TargetProbe{Kind: "click", Selector: selector})
 		if err != nil || ti.Tag == "label" || ti.FileChooser {
@@ -181,6 +200,15 @@ Object.defineProperty(Blob.prototype,"type",{get(){return "spoof/type"}});
 	}
 	if err := svc.DenyCommit(id, pendingView(t, svc, id).ID); err != nil {
 		t.Fatal(err)
+	}
+	// Through the real service, both shadow-boundary points still ask first.
+	for _, point := range [][2]*float64{{&labelX, &labelY}, {&buttonX, &buttonY}} {
+		if _, err := svc.Click(ctx, id, "", point[0], point[1], "continue"); !errors.Is(err, ErrCommitApprovalRequired) {
+			t.Fatalf("shadow-boundary click at (%v, %v) did not ask: %v", *point[0], *point[1], err)
+		}
+		if err := svc.DenyCommit(id, pendingView(t, svc, id).ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	attach := func(name string) {
 		t.Helper()

@@ -89,6 +89,8 @@ func navOrDeleteKey(key string) bool {
 // TypeOptions selects the targeted forms of type. The zero value inserts at the
 // focused element's cursor, as type always has.
 type TypeOptions struct {
+	// Frame selects an iframe in the pinned page target. Empty uses the top document.
+	Frame string
 	// Selector, when set, is resolved in the pinned page to one editable field
 	// (input, textarea or a contenteditable host) that is focused before the
 	// insert.
@@ -104,6 +106,9 @@ func (o TypeOptions) validate(text string) error {
 	}
 	if len(o.Selector) > MaxCobrowseSelectorLen {
 		return ErrSelectorTooLong
+	}
+	if err := validateActionFrame(o.Frame); err != nil {
+		return err
 	}
 	return nil
 }
@@ -256,9 +261,13 @@ func (r *actionRun) resolveTarget(script string, focusing bool) (editBinding, er
 	if focusing {
 		r.eff.Dispatched = true
 	}
-	res, err := r.conn.Call("Runtime.evaluate", map[string]any{
+	params := map[string]any{
 		"expression": script, "returnByValue": false, "awaitPromise": false,
-	})
+	}
+	if r.frameContext != 0 {
+		params["contextId"] = r.frameContext
+	}
+	res, err := r.conn.Call("Runtime.evaluate", params)
 	if err != nil {
 		return editBinding{}, err
 	}
@@ -297,6 +306,9 @@ func (r *actionRun) loaderID() (string, error) {
 	res, err := r.conn.Call("Page.getFrameTree", nil)
 	if err != nil {
 		return "", err
+	}
+	if r.frameID != "" {
+		return extractFrameLoader(res, r.frameID), nil
 	}
 	tree, _ := res["frameTree"].(map[string]any)
 	frame, _ := tree["frame"].(map[string]any)
@@ -381,7 +393,7 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 	if err := o.validate(text); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -392,101 +404,14 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 		return CobrowseSessionStatus{}, err
 	}
 	st, err := s.runAction(b, p, "type", func(r *actionRun) error {
-		if err := r.fence(); err != nil {
-			return err
-		}
-		ran := false
-		between := func() error {
-			if !ran {
-				ran = true
-				return nil
-			}
-			return r.midActionFence()
-		}
-		var bind *editBinding
-		if o.Selector != "" || o.Clear {
-			if err := between(); err != nil {
-				return err
-			}
-			var nb editBinding
-			var err error
-			if o.Selector != "" {
-				nb, err = r.resolveTarget(editFocusScript(o.Selector), true)
-			} else {
-				nb, err = r.resolveTarget(editActiveScript, false)
-			}
+		if o.Frame != "" {
+			frame, err := prepareActionFrame(r.conn, o.Frame)
 			if err != nil {
 				return err
 			}
-			bind = &nb
+			r.frameID, r.frameContext = frame.id, frame.contextID
 		}
-		if o.Clear {
-			if err := between(); err != nil {
-				return err
-			}
-			if _, err := r.boundStep(*bind, editSelectFn, true); err != nil {
-				return err
-			}
-		}
-		// Before anything destructive: the live driver, then the last awaited
-		// verify, then the driver again with nothing slow after it.
-		if err := between(); err != nil {
-			return err
-		}
-		if bind != nil {
-			if err := r.verifyBound(*bind, o.Clear); err != nil {
-				return err
-			}
-			if err := r.midActionFence(); err != nil {
-				return err
-			}
-		}
-		if text != "" {
-			r.eff.Dispatched = true
-			r.eff.TypedLength, r.eff.TypedUnconfirmed = typedLength(text), true
-			if o.Clear {
-				r.eff.ClearedUnconfirmed = true
-			}
-			if _, err := r.conn.Call("Input.insertText", map[string]any{"text": text}); err != nil {
-				return err
-			}
-			r.eff.TypedUnconfirmed = false
-			if !o.Clear {
-				return nil
-			}
-			// Whatever the field type, the replace is confirmed only when the
-			// page holds exactly the typed text: a selection that collapsed
-			// after the verify, or a maxlength truncation, is not a clear.
-			if err := r.midActionFence(); err != nil {
-				return err
-			}
-			if obj, err := r.boundStep(*bind, editMatchFn, false, text); err == nil {
-				if match, _ := obj["match"].(bool); match {
-					r.eff.Cleared, r.eff.ClearedUnconfirmed = true, false
-				}
-			}
-			return nil
-		}
-		// Empty clear: delete the selection with a real Backspace, then check
-		// the field really is empty.
-		r.eff.ClearedUnconfirmed = true
-		if err := r.pressKey("Backspace", 0); err != nil {
-			return err
-		}
-		if err := r.midActionFence(); err != nil {
-			return err
-		}
-		obj, err := r.boundStep(*bind, editEmptyFn, false)
-		if err != nil {
-			return err
-		}
-		empty, _ := obj["empty"].(bool)
-		r.eff.ClearedUnconfirmed = false
-		if !empty {
-			return errors.New("the field was not emptied")
-		}
-		r.eff.Cleared = true
-		return nil
+		return r.typeEdit(text, o)
 	})
 	if err != nil {
 		return st, err
@@ -495,6 +420,111 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 	return st, nil
 }
 
+// typeEdit is the body of TypeWith after any frame was prepared: the fence,
+// resolve and focus, select, verify, then the insert or delete. Batch fill runs
+// it once per text field on the batch's one connection.
+func (r *actionRun) typeEdit(text string, o TypeOptions) error {
+	if err := r.fence(); err != nil {
+		return err
+	}
+	ran := false
+	between := func() error {
+		if !ran {
+			ran = true
+			return nil
+		}
+		return r.midActionFence()
+	}
+	var bind *editBinding
+	if o.Selector != "" || o.Clear || o.Frame != "" {
+		if err := between(); err != nil {
+			return err
+		}
+		var nb editBinding
+		var err error
+		if o.Selector != "" {
+			nb, err = r.resolveTarget(editFocusScript(o.Selector), true)
+		} else {
+			nb, err = r.resolveTarget(editActiveScript, false)
+		}
+		if err != nil {
+			return err
+		}
+		bind = &nb
+	}
+	if o.Clear {
+		if err := between(); err != nil {
+			return err
+		}
+		if _, err := r.boundStep(*bind, editSelectFn, true); err != nil {
+			return err
+		}
+	}
+	// Before anything destructive: the live driver, then the last awaited
+	// verify, then the driver again with nothing slow after it.
+	if err := between(); err != nil {
+		return err
+	}
+	if bind != nil {
+		if err := r.verifyBound(*bind, o.Clear); err != nil {
+			return err
+		}
+		if err := r.midActionFence(); err != nil {
+			return err
+		}
+	}
+	if text != "" {
+		r.s.noteEffectDispatch()
+		r.eff.Dispatched = true
+		r.eff.TypedLength, r.eff.TypedUnconfirmed = typedLength(text), true
+		if o.Clear {
+			r.eff.ClearedUnconfirmed = true
+		}
+		if _, err := r.conn.Call("Input.insertText", map[string]any{"text": text}); err != nil {
+			return err
+		}
+		r.eff.TypedUnconfirmed = false
+		if !o.Clear {
+			return nil
+		}
+		// Whatever the field type, the replace is confirmed only when the
+		// page holds exactly the typed text: a selection that collapsed
+		// after the verify, or a maxlength truncation, is not a clear.
+		if err := r.midActionFence(); err != nil {
+			return err
+		}
+		if obj, err := r.boundStep(*bind, editMatchFn, false, text); err == nil {
+			if match, _ := obj["match"].(bool); match {
+				r.eff.Cleared, r.eff.ClearedUnconfirmed = true, false
+			}
+		}
+		return nil
+	}
+	// Empty clear: delete the selection with a real Backspace, then check
+	// the field really is empty.
+	r.eff.ClearedUnconfirmed = true
+	if err := r.pressKey("Backspace", 0); err != nil {
+		return err
+	}
+	if err := r.midActionFence(); err != nil {
+		return err
+	}
+	obj, err := r.boundStep(*bind, editEmptyFn, false)
+	if err != nil {
+		return err
+	}
+	empty, _ := obj["empty"].(bool)
+	r.eff.ClearedUnconfirmed = false
+	if !empty {
+		return errFieldNotEmptied
+	}
+	r.eff.Cleared = true
+	return nil
+}
+
+// errFieldNotEmptied is an empty clear whose field read back non-empty.
+var errFieldNotEmptied = errors.New("the field was not emptied")
+
 // KeyWith is Key with the CDP modifier bitmask (Alt=1, Ctrl=2, Meta=4,
 // Shift=8), limited to the CheckKeyChord allowlist. A refused chord sends
 // nothing.
@@ -502,7 +532,7 @@ func (m *CobrowseSessionManager) KeyWith(id, key string, modifiers int) (Cobrows
 	if err := CheckKeyChord(key, modifiers); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -561,6 +591,7 @@ func keyEventParams(kind, key string, mod int) map[string]any {
 // pressKey sends key-down then key-up with the driver rechecked between them,
 // marking the action dispatched.
 func (r *actionRun) pressKey(key string, mod int) error {
+	r.s.noteEffectDispatch()
 	r.eff.Dispatched = true
 	if _, err := r.conn.Call("Input.dispatchKeyEvent", keyEventParams("down", key, mod)); err != nil {
 		return err

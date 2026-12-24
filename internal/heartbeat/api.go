@@ -62,6 +62,11 @@ type APIPublisher struct {
 	// heartbeatCount tracks heartbeats to trigger keep-alive every 60s
 	heartbeatCount int
 
+	// lastRefusalStatus is the authorization status already alerted for this
+	// refusal episode. Zero means no alert is currently active, so a recovery
+	// re-arms the alert for a later episode without logging every publish.
+	lastRefusalStatus int
+
 	// pubSubHealth rate-limits the log noise from a failing best-effort
 	// pub/sub publish while keeping a sustained outage visible (#722).
 	pubSubHealth pubSubHealth
@@ -421,6 +426,7 @@ func (p *APIPublisher) publishMessage(ctx context.Context, msg StatusMessage, ti
 		} else {
 			_ = RecordFailure(p.markerDir, now, streamErr)
 		}
+		p.emitRefusalAlert(now)
 	}
 
 	// 2. Best-effort pub/sub for real-time UI updates. Attempted even when the
@@ -446,6 +452,24 @@ func (p *APIPublisher) publishMessage(ctx context.Context, msg StatusMessage, ti
 		return fmt.Errorf("failed to add to durable stream %s: %w", p.streamName, streamErr)
 	}
 	return nil
+}
+
+// emitRefusalAlert raises the node-side alert once when a persistent 401/403
+// refusal is first detected (and again if the status changes). It reads the
+// marker RecordFailure just wrote, so status and the worker agree on exactly
+// what counts as long-running. In TUI mode LogFn routes this to the activity
+// log; under `citadel work` it is a normal alert on stdout/stderr.
+func (p *APIPublisher) emitRefusalAlert(now time.Time) {
+	refusal, ok := DetectBackendRefusal(LoadMarker(p.markerDir), now)
+	if !ok {
+		p.lastRefusalStatus = 0
+		return
+	}
+	if p.lastRefusalStatus == refusal.StatusCode {
+		return
+	}
+	p.lastRefusalStatus = refusal.StatusCode
+	p.log("warning", "   - %s", refusal.AlertMessage())
 }
 
 // PublishOnce sends a single status update and returns.

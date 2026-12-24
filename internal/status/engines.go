@@ -105,6 +105,11 @@ func EmbeddingProbeServices() []string {
 // why order is load-bearing here).
 var managedProbeEngines = engine.ManagedProbeEngineNames()
 
+// externalServiceProcesses is the host-unit attribution seam (a var so tests
+// can fabricate ownership without reading /proc of a live node). Both
+// ServiceInfo.ExternalUnit and the external VRAM footprint come from it.
+var externalServiceProcesses = nativesvc.ExternalServiceProcesses
+
 // collectManagedEngineStatus reports running managed serving engines (from the
 // embedded services.ServiceMap) so their telemetry reaches the heartbeat even
 // when no manifest-driven service config was passed to the collector (the
@@ -151,6 +156,19 @@ func (c *Collector) collectManagedEngineStatus(running map[string]bool) []Servic
 			Status: ServiceStatusRunning,
 			Port:   port,
 			Health: HealthStatusOK,
+		}
+		// A host-managed engine (systemd ollama.service, an adopted vLLM, ...)
+		// is an external unit: reservation planning may evict it only when the
+		// node allowlists that exact unit (citadel-cli#2368). ExternalUnit is
+		// the allowlist key, so it comes ONLY from the reservation attribution
+		// (a single host system-manager unit owning the matching PIDs), never
+		// from the stop-guidance path, which also names per-user units. When
+		// the evidence is ambiguous (several units, a per-user or nested-guest
+		// unit) there is no unit to name, so the External flag keeps it out of
+		// managed preemption without inventing an allowlist key.
+		if unit, _, external := externalServiceProcesses(name); external {
+			info.External = true
+			info.ExternalUnit = unit
 		}
 		responded := false
 		probeAttempted := c.idleTracker != nil || c.modelDiscovery != nil

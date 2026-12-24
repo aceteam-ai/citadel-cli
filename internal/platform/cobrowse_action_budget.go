@@ -200,6 +200,20 @@ type cdpConn struct {
 	// failed is set when a call failed at the transport; the socket is then
 	// unusable (a read deadline poisons it) and must be replaced.
 	failed bool
+	// dialogGuard is set only for scripted actions. It returns true while a
+	// viewer owns the native-dialog decision path.
+	dialogGuard func() bool
+	dialogSeen  bool
+}
+
+var errNativeDialog = errors.New("a native browser dialog interrupted the action")
+
+func (c *cdpConn) enableDialogGuard(ctx context.Context, viewerAttached func() bool) error {
+	c.dialogGuard = viewerAttached
+	if _, err := c.CallContext(ctx, "Page.enable", nil); err != nil {
+		return fmt.Errorf("enable native dialog handling: %w", err)
+	}
+	return nil
 }
 
 // openCDPConn dials the page an action is pinned to. With page tracking the pin
@@ -207,23 +221,29 @@ type cdpConn struct {
 // ErrTargetChanged and ErrPageRefused are decided before any connection), and
 // no discovery happens here. Without tracking the first page is discovered once.
 func openCDPConn(ctx context.Context, p pin) (*cdpConn, error) {
+	return openCDPConnWithLifetime(ctx, ctx, p)
+}
+
+// openCDPConnWithLifetime bounds the initial dial independently of a socket
+// that must remain attached to a page after the action budget ends.
+func openCDPConnWithLifetime(dialCtx, lifetimeCtx context.Context, p pin) (*cdpConn, error) {
 	var target cdpTarget
 	target.WebSocketDebuggerURL = p.ws
 	if p.ws == "" {
 		var err error
-		target, err = pickTargetContext(ctx, p.port)
+		target, err = pickTargetContext(dialCtx, p.port)
 		if err != nil {
 			return nil, err
 		}
 	}
-	ws, _, err := websocket.DefaultDialer.DialContext(ctx, target.WebSocketDebuggerURL, nil)
+	ws, _, err := websocket.DefaultDialer.DialContext(dialCtx, target.WebSocketDebuggerURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("CDP dial: %w", err)
 	}
-	c := &cdpConn{ws: ws, ctx: ctx, target: target, stop: make(chan struct{})}
+	c := &cdpConn{ws: ws, ctx: lifetimeCtx, target: target, stop: make(chan struct{})}
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-lifetimeCtx.Done():
 			_ = ws.Close()
 		case <-c.stop:
 		}
@@ -241,14 +261,30 @@ func (c *cdpConn) Close() {
 // Call sends one method and waits for its response, bounded by the
 // connection's context.
 func (c *cdpConn) Call(method string, params map[string]any) (map[string]any, error) {
+	return c.CallContext(c.ctx, method, params)
+}
+
+// CallContext bounds one call without shortening the connection's lifetime.
+// A timed out socket is poisoned and must be closed before another call.
+func (c *cdpConn) CallContext(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if params == nil {
 		params = map[string]any{}
 	}
 	c.nextID++
 	id := c.nextID
-	_ = c.ws.SetWriteDeadline(contextDeadlineOr(c.ctx, 10*time.Second))
+	deadline := contextDeadlineOr(c.ctx, 10*time.Second)
+	if callDeadline := contextDeadlineOr(ctx, 10*time.Second); callDeadline.Before(deadline) {
+		deadline = callDeadline
+	}
+	_ = c.ws.SetWriteDeadline(deadline)
 	if err := c.ws.WriteJSON(map[string]any{"id": id, "method": method, "params": params}); err != nil {
 		c.failed = true
+		if ce := ctx.Err(); ce != nil {
+			return nil, fmt.Errorf("CDP write: %w", ce)
+		}
 		if ce := c.ctx.Err(); ce != nil {
 			return nil, fmt.Errorf("CDP write: %w", ce)
 		}
@@ -258,19 +294,63 @@ func (c *cdpConn) Call(method string, params map[string]any) (map[string]any, er
 	if c.readCap > 0 {
 		readFor = c.readCap
 	}
-	_ = c.ws.SetReadDeadline(contextDeadlineOr(c.ctx, readFor))
+	deadline = contextDeadlineOr(c.ctx, readFor)
+	if callDeadline := contextDeadlineOr(ctx, readFor); callDeadline.Before(deadline) {
+		deadline = callDeadline
+	}
+	_ = c.ws.SetReadDeadline(deadline)
+	originalReplied := false
+	var dismissalID int
+	dismissalAcked := true
 	for {
 		var msg map[string]any
 		if err := c.ws.ReadJSON(&msg); err != nil {
 			c.failed = true
+			if ce := ctx.Err(); ce != nil {
+				return nil, fmt.Errorf("CDP read: %w", ce)
+			}
 			if ce := c.ctx.Err(); ce != nil {
 				return nil, fmt.Errorf("CDP read: %w", ce)
 			}
 			return nil, fmt.Errorf("CDP read: %w", err)
 		}
-		idv, ok := msg["id"]
-		if !ok || fmt.Sprint(idv) != fmt.Sprint(id) {
+		if msg["method"] == "Page.javascriptDialogOpening" && c.dialogGuard != nil {
+			c.dialogSeen = true
+			if !c.dialogGuard() && dismissalAcked {
+				c.nextID++
+				dismissalID = c.nextID
+				dismissalAcked = false
+				_ = c.ws.SetWriteDeadline(deadline)
+				if err := c.ws.WriteJSON(map[string]any{"id": dismissalID, "method": "Page.handleJavaScriptDialog", "params": map[string]any{"accept": false}}); err != nil {
+					c.failed = true
+					return nil, fmt.Errorf("dismiss native browser dialog: %w", err)
+				}
+			}
 			continue
+		}
+		idv, ok := msg["id"]
+		if !ok {
+			continue
+		}
+		if dismissalID != 0 && fmt.Sprint(idv) == fmt.Sprint(dismissalID) {
+			if e, ok := msg["error"]; ok {
+				return nil, fmt.Errorf("dismiss native browser dialog: CDP error: %v", e)
+			}
+			dismissalAcked = true
+			if originalReplied {
+				return nil, errNativeDialog
+			}
+			continue
+		}
+		if fmt.Sprint(idv) != fmt.Sprint(id) {
+			continue
+		}
+		if c.dialogSeen && !dismissalAcked {
+			originalReplied = true
+			continue
+		}
+		if c.dialogSeen {
+			return nil, errNativeDialog
 		}
 		if e, ok := msg["error"]; ok {
 			return nil, fmt.Errorf("CDP error: %v", e)
@@ -362,12 +442,15 @@ func applyProbe(eff *ActionEffects, before, after pageProbe) {
 
 // actionRun is the handle an action body uses.
 type actionRun struct {
-	s      *cobrowseSession
-	p      pin
-	ctx    context.Context
-	conn   *cdpConn
-	eff    *ActionEffects
-	before pageProbe
+	s              *cobrowseSession
+	p              pin
+	ctx            context.Context
+	conn           *cdpConn
+	eff            *ActionEffects
+	before         pageProbe
+	frameID        string
+	frameContext   int
+	checkEffectGap bool
 	// pressed is true between a mousePressed being sent and its mouseReleased
 	// being acknowledged; px, py are where.
 	pressed bool
@@ -444,6 +527,12 @@ func (s *cobrowseSession) driverFence(p pin) error {
 	return nil
 }
 
+func (s *cobrowseSession) viewerAttached() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state == SessionAttached || s.humanDrivingLocked()
+}
+
 func (r *actionRun) fence() error { return r.s.fence(r.ctx, r.p) }
 
 // runAction runs body over one connection under the action budget and returns
@@ -465,9 +554,15 @@ func (s *cobrowseSession) runAction(a actionBudget, p pin, action string, body f
 	if err := pageActiveErr(ctx, p); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	if err := conn.enableDialogGuard(ctx, s.viewerAttached); err != nil {
+		return CobrowseSessionStatus{}, err
+	}
 	conn.readCap = beforeProbeLimit
 	run.before = probePage(conn)
 	conn.readCap = 0
+	if conn.dialogSeen {
+		return CobrowseSessionStatus{}, errNativeDialog
+	}
 	if !run.before.probeValid && conn.failed {
 		// The poisoned socket is replaced; the action proceeds with the
 		// before-state unknown.
@@ -477,16 +572,26 @@ func (s *cobrowseSession) runAction(a actionBudget, p pin, action string, body f
 			return CobrowseSessionStatus{}, err
 		}
 		conn, run.conn = nc, nc
+		if err := conn.enableDialogGuard(ctx, s.viewerAttached); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
 	}
 	bodyErr := body(run)
 
 	if bodyErr == nil {
 		after, rbErr := readBack(a.op, p, run, conn)
+		if errors.Is(rbErr, errNativeDialog) && !eff.Dispatched {
+			return CobrowseSessionStatus{}, rbErr
+		}
 		if rbErr != nil && eff.Dispatched {
 			// The input went out, then the agent lost control. The page is
 			// not read during human control, so the outcome is unknown.
 			eff.Unknown = true
-			ae := &ActionIncompleteError{Action: action, Effects: eff, Cause: errReadBackNoDriver}
+			cause := errReadBackNoDriver
+			if errors.Is(rbErr, errNativeDialog) {
+				cause = errNativeDialog
+			}
+			ae := &ActionIncompleteError{Action: action, Effects: eff, Cause: cause}
 			st := s.statusWithURL(a.op)
 			done := false
 			st.Done, st.Effects = &done, &eff
@@ -567,7 +672,11 @@ func readBack(ctx context.Context, p pin, run *actionRun, c *cdpConn) (pageProbe
 			return pageProbe{}, err
 		}
 	}
-	return probePage(c), nil
+	probe := probePage(c)
+	if c.dialogSeen {
+		return probe, errNativeDialog
+	}
+	return probe, nil
 }
 
 // errDriverLostMidAction is the cause when part of a multi-event input was sent
@@ -580,6 +689,9 @@ func (r *actionRun) midActionFence() error {
 	if err := r.s.driverFence(r.p); err != nil {
 		return fmt.Errorf("%w (%v)", errDriverLostMidAction, err)
 	}
+	if r.checkEffectGap {
+		return r.s.effectGapRefusal()
+	}
 	return nil
 }
 
@@ -591,6 +703,12 @@ var errReadBackNoDriver = errors.New("input was sent, but control left the agent
 // clickSequence sends move, press and release over the action's connection and
 // records the press so a timeout between press and release can be released.
 func (r *actionRun) clickSequence(x, y float64) error {
+	return r.clickSequenceWithCheck(x, y, nil)
+}
+
+// clickSequenceWithCheck rechecks a guarded target after the mouse move,
+// since hover handlers can change the click path before the press.
+func (r *actionRun) clickSequenceWithCheck(x, y float64, beforePress func() (float64, float64, error)) error {
 	if _, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{
 		"type": "mouseMoved", "x": x, "y": y, "button": "none",
 	}); err != nil {
@@ -602,6 +720,19 @@ func (r *actionRun) clickSequence(x, y float64) error {
 	if err := r.midActionFence(); err != nil {
 		return err
 	}
+	if beforePress != nil {
+		var err error
+		x, y, err = beforePress()
+		if err != nil {
+			return err
+		}
+		if err := r.midActionFence(); err != nil {
+			return err
+		}
+	}
+	// Timers, CSS transitions and inert event handlers can still change the
+	// hit path between this check and the press. The approval claim is scoped
+	// to the probed target; callers must treat later page effects as uncertain.
 	r.pressed, r.px, r.py = true, x, y
 	if _, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{
 		"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1,

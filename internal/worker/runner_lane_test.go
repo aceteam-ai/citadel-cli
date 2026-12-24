@@ -1074,9 +1074,11 @@ func TestRunnerInferenceQueueReturnsWarmingOnWaitExceeded(t *testing.T) {
 	// lane's queue wait).
 	handler := &blockingJobHandler{jobType: JobTypeLLMInference, release: release}
 
+	// ollama cannot batch, so these stay on the one-per-GPU inference lane
+	// (a vllm job would take a batched lane, inference_batch.go).
 	jobs := []*Job{
-		{ID: "inference-1", Type: JobTypeLLMInference, Payload: map[string]any{"model": "m"}},
-		{ID: "inference-2", Type: JobTypeLLMInference, Payload: map[string]any{"model": "m"}},
+		{ID: "inference-1", Type: JobTypeLLMInference, Payload: map[string]any{"model": "m", "backend": "ollama"}},
+		{ID: "inference-2", Type: JobTypeLLMInference, Payload: map[string]any{"model": "m", "backend": "ollama"}},
 	}
 	source := NewMockJobSource("test", jobs)
 	runner := NewRunner(source, []JobHandler{handler}, RunnerConfig{

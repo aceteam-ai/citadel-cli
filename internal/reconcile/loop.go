@@ -60,9 +60,9 @@ type Reconciler struct {
 	Node     string
 
 	// RefuseFullWipe is a safety belt against an empty/misconfigured control
-	// plane. When true, a SUCCESSFUL fetch that yields ZERO desired modules while
-	// the node still has installed modules is REFUSED (the pass errors and applies
-	// nothing) instead of letting the authoritative engine uninstall every module.
+	// plane. When true, a successful fetch that yields zero desired rows while
+	// the node still has installed modules is refused. Explicit tombstones are
+	// rows and remain actionable.
 	// A refused pass STILL reports its observed actual state (#733): the guard
 	// blocks the destructive apply, not the report.
 	// A fetch FAILURE is already safe (it aborts before the diff); this guards the
@@ -111,9 +111,9 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) (plan Plan, applyRes App
 		return Plan{}, ApplyResult{}, err
 	}
 
-	// Full-wipe guard: refuse to converge to an empty desired set while modules
-	// are installed (likely an empty/misconfigured control plane), rather than
-	// uninstalling everything the node runs.
+	// Full-wipe guard: refuse a desired response with no rows while modules
+	// are installed. An explicit absent row is a tombstone, so it passes this
+	// guard and can remove the matching managed module.
 	//
 	// An empty desired set with modules installed splits into two situations
 	// that must NOT be treated the same way (#733 root cause):
@@ -194,9 +194,8 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) (plan Plan, applyRes App
 }
 
 // Loop drives a Reconciler on a configurable pull interval and accepts push
-// nudges for an immediate pass. It is DISABLED BY DEFAULT via Config.Enabled
-// and is NOT started from the live worker path in this increment (wiring is a
-// documented TODO). Build/test it in isolation.
+// nudges for an immediate pass. Config.Enabled gates Run; the live worker
+// enables it when its pull prerequisites and kill switch permit.
 type Loop struct {
 	cfg  Config
 	rec  *Reconciler
@@ -257,9 +256,32 @@ func (l *Loop) Run(ctx context.Context, onPass func(Plan, ApplyResult, error)) e
 	ticker := time.NewTicker(l.cfg.interval())
 	defer ticker.Stop()
 
-	runPass := func() {
+	var delayed *time.Timer
+	var delayedC <-chan time.Time
+	defer func() {
+		if delayed != nil {
+			delayed.Stop()
+		}
+	}()
+	runPass := func(fromNudge bool) {
 		if !l.allow() {
+			// A nudge inside the debounce floor must still run after the floor.
+			// Dropping it here would defer a deploy until the next pull tick.
+			if fromNudge && delayed == nil {
+				delayed = time.NewTimer(l.delayUntilAllowed())
+				delayedC = delayed.C
+			}
 			return
+		}
+		if delayed != nil {
+			delayed.Stop()
+			delayed = nil
+			delayedC = nil
+		}
+		// Nudges already queued for this pass are satisfied by this pass.
+		select {
+		case <-l.nudg:
+		default:
 		}
 		plan, res, err := l.rec.ReconcileOnce(ctx)
 		if onPass != nil {
@@ -272,9 +294,13 @@ func (l *Loop) Run(ctx context.Context, onPass func(Plan, ApplyResult, error)) e
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			runPass()
+			runPass(false)
 		case <-l.nudg:
-			runPass()
+			runPass(true)
+		case <-delayedC:
+			delayed = nil
+			delayedC = nil
+			runPass(true)
 		}
 	}
 }
@@ -290,4 +316,14 @@ func (l *Loop) allow() bool {
 	}
 	l.lastPass = now
 	return true
+}
+
+func (l *Loop) delayUntilAllowed() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	remaining := l.lastPass.Add(l.cfg.minInterval()).Sub(l.now())
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
 }

@@ -14,7 +14,7 @@ func ParseWindowsNVIDIAProbe(output string, vulkan bool) WindowsGPUProbe {
 	}
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Split(strings.TrimSpace(line), ",")
-		if len(fields) != 2 {
+		if len(fields) != 2 && len(fields) != 3 {
 			continue
 		}
 		candidate := WindowsGPUProbe{
@@ -22,11 +22,22 @@ func ParseWindowsNVIDIAProbe(output string, vulkan bool) WindowsGPUProbe {
 			ComputeCapability: strings.TrimSpace(fields[1]),
 			VulkanAvailable:   vulkan,
 		}
+		if len(fields) == 3 {
+			free, err := strconv.ParseUint(strings.TrimSpace(fields[2]), 10, 64)
+			if err == nil && free > 0 && free <= 1<<20 {
+				candidate.FreeVRAMMiB = free
+			}
+		}
 		switch SelectWindowsEngineVariant(candidate) {
 		case "cuda-13.5":
-			return candidate
+			if SelectWindowsEngineVariant(chosen) != "cuda-13.5" || candidate.FreeVRAMMiB > chosen.FreeVRAMMiB {
+				chosen = candidate
+			}
 		case "cuda-12.4":
-			chosen = candidate
+			if SelectWindowsEngineVariant(chosen) != "cuda-13.5" &&
+				(SelectWindowsEngineVariant(chosen) != "cuda-12.4" || candidate.FreeVRAMMiB > chosen.FreeVRAMMiB) {
+				chosen = candidate
+			}
 		}
 	}
 	return chosen
@@ -38,6 +49,7 @@ type WindowsGPUProbe struct {
 	NVIDIADriver      string
 	ComputeCapability string
 	VulkanAvailable   bool
+	FreeVRAMMiB       uint64
 }
 
 // SelectWindowsEngineVariant chooses the strongest pinned build whose basic

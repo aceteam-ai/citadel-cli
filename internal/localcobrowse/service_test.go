@@ -34,7 +34,7 @@ type fakeBrowser struct {
 	docID       string
 	clickNewDoc bool
 	notReady    bool
-	// startErr fails StartSessionWithID; stopErr fails Stop.
+	// startErr fails StartSession and StartSessionWithID; stopErr fails Stop.
 	startErr error
 	stopErr  error
 	// target, when set, is what InspectTarget reports (default: a plain
@@ -95,6 +95,9 @@ func (f *fakeBrowser) drivable(id string) (*fakeSession, error) {
 func (f *fakeBrowser) StartSession(u string) (platform.CobrowseSessionStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.startErr != nil {
+		return platform.CobrowseSessionStatus{}, f.startErr
+	}
 	f.n++
 	id := fmt.Sprintf("cb-%d", f.n)
 	land := u

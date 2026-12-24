@@ -39,6 +39,9 @@ import (
 
 const sessionRecordVersion = 2
 
+// Serializes record replacement and conditional removal within one node process.
+var sessionRecordMu sync.Mutex
+
 // Registry record states. suspended is reserved for the suspend/resume feature:
 // nothing produces it yet, but the sweep must never delete such a record.
 const (
@@ -92,13 +95,14 @@ var sessionIDPattern = regexp.MustCompile(`^cb-[0-9a-f]+$`)
 // sessionRecord is what a later process needs to re-adopt a session. It holds
 // no credentials: the profile is referenced by path only.
 type sessionRecord struct {
-	Version    int    `json:"version"`
-	ID         string `json:"id"`
-	Profile    string `json:"profile"`
-	Persistent bool   `json:"persistent,omitempty"`
-	Browser    string `json:"browser,omitempty"`
-	Display    string `json:"display,omitempty"`
-	DebugPort  int    `json:"debug_port"`
+	Version      int    `json:"version"`
+	ID           string `json:"id"`
+	Profile      string `json:"profile"`
+	Persistent   bool   `json:"persistent,omitempty"`
+	DownloadDeny bool   `json:"download_deny,omitempty"`
+	Browser      string `json:"browser,omitempty"`
+	Display      string `json:"display,omitempty"`
+	DebugPort    int    `json:"debug_port"`
 	// BrowserID is the per-launch random id in the browser's CDP websocket URL
 	// (/devtools/browser/<id>). Adoption requires the recorded port to report it.
 	BrowserID    string `json:"browser_id,omitempty"`
@@ -121,13 +125,16 @@ type sessionRecord struct {
 	// Container sessions (runner "container"): the full container id, its
 	// StartedAt and the published control port. Adoption verifies all of them
 	// plus the CDP identity; there is no pid to check.
-	Runner         string `json:"runner,omitempty"`
-	ContainerID    string `json:"container_id,omitempty"`
-	ContainerStart string `json:"container_start,omitempty"`
-	ControlPort    int    `json:"control_port,omitempty"`
-	Tracking       bool   `json:"tracking,omitempty"`
-	// Egress records a public-only session. Its guard lives in the process
-	// that launched it, so such a record is never adopted.
+	Runner             string `json:"runner,omitempty"`
+	ContainerID        string `json:"container_id,omitempty"`
+	ContainerStart     string `json:"container_start,omitempty"`
+	ControlPort        int    `json:"control_port,omitempty"`
+	Tracking           bool   `json:"tracking,omitempty"`
+	ViewportConfigured bool   `json:"viewport_configured,omitempty"`
+	ViewportWidth      int    `json:"viewport_width,omitempty"`
+	ViewportHeight     int    `json:"viewport_height,omitempty"`
+	// Egress records a proxied session. Its guard lives in the launching
+	// process, so such a record is never adopted.
 	Egress string `json:"egress,omitempty"`
 
 	// State is live, suspended or expired. Generation increases on every
@@ -268,6 +275,8 @@ func writeFileAtomic(path string, data []byte) error {
 // saveRecord writes rec into regDir, creating it owner-only (with the Windows
 // DACL helper) if needed. The pure core: tests pass a temp dir.
 func saveRecord(regDir string, rec sessionRecord) error {
+	sessionRecordMu.Lock()
+	defer sessionRecordMu.Unlock()
 	if !sessionIDPattern.MatchString(rec.ID) {
 		return fmt.Errorf("bad session id")
 	}
@@ -329,7 +338,23 @@ func listRecords(regDir string) []sessionRecord {
 	return out
 }
 
-func deleteRecord(regDir, id string) { _ = os.Remove(recordFile(regDir, id)) }
+func deleteRecord(regDir, id string) {
+	sessionRecordMu.Lock()
+	defer sessionRecordMu.Unlock()
+	_ = os.Remove(recordFile(regDir, id))
+}
+
+// A previous owner can observe its browser exit after recovery has marked the
+// record expired or a newer owner has adopted it. Its teardown must not erase
+// that newer registry decision.
+func deleteLiveRecordGeneration(regDir, id string, generation uint64) {
+	sessionRecordMu.Lock()
+	defer sessionRecordMu.Unlock()
+	rec, err := loadRecord(regDir, id)
+	if err == nil && rec.State == RecordLive && rec.Generation == generation {
+		_ = os.Remove(recordFile(regDir, id))
+	}
+}
 
 // persistRecord writes (best-effort) the registry record for a live session.
 func (s *cobrowseSession) persistRecord() {
@@ -355,26 +380,30 @@ func (s *cobrowseSession) persistRecord() {
 	}
 	proc.browserID = browserID
 	rec := sessionRecord{
-		Version:      sessionRecordVersion,
-		BrowserID:    browserID,
-		ID:           s.id,
-		Profile:      s.profile,
-		Persistent:   s.persistent,
-		Browser:      proc.browser,
-		Display:      proc.display,
-		DebugPort:    proc.debugPort,
-		BrowserPID:   proc.browserPID,
-		XvfbPID:      proc.xvfbPID,
-		OwnerPID:     os.Getpid(),
-		BrowserScope: proc.browserScope,
-		XvfbScope:    proc.xvfbScope,
-		ScopeUser:    proc.scopeUser,
-		Handoff:      s.explicitHandoff,
-		Tracking:     s.tracking,
-		Egress:       s.egress,
-		State:        RecordLive,
-		Generation:   s.generation,
-		PendingEnd:   s.pendingEnd,
+		Version:            sessionRecordVersion,
+		BrowserID:          browserID,
+		ID:                 s.id,
+		Profile:            s.profile,
+		Persistent:         s.persistent,
+		DownloadDeny:       s.downloadDeny,
+		Browser:            proc.browser,
+		Display:            proc.display,
+		DebugPort:          proc.debugPort,
+		BrowserPID:         proc.browserPID,
+		XvfbPID:            proc.xvfbPID,
+		OwnerPID:           os.Getpid(),
+		BrowserScope:       proc.browserScope,
+		XvfbScope:          proc.xvfbScope,
+		ScopeUser:          proc.scopeUser,
+		Handoff:            s.explicitHandoff,
+		Tracking:           s.tracking,
+		ViewportConfigured: s.viewportConfigured,
+		ViewportWidth:      s.viewportWidth,
+		ViewportHeight:     s.viewportHeight,
+		Egress:             s.egress,
+		State:              RecordLive,
+		Generation:         s.generation,
+		PendingEnd:         s.pendingEnd,
 	}
 	regDir := s.regDir
 	if !s.startedAt.IsZero() {
@@ -420,11 +449,14 @@ func verifyAdoptable(baseDir, dir string, rec sessionRecord) error {
 	if rec.Persistent {
 		return fmt.Errorf("persistent profile sessions are sealed, not adopted")
 	}
+	if rec.DownloadDeny {
+		return errors.New("download deny session cannot be adopted without its policy watcher")
+	}
 	if rec.Egress != "" {
 		// The browser still points at the old process's loopback guard port.
 		// Whatever binds that port next would become its proxy, so such a
 		// browser is never taken over (citadel-cli#1867 C4b).
-		return fmt.Errorf("public-only sessions lose their egress guard on restart and are not adopted")
+		return fmt.Errorf("proxied sessions lose their egress guard on restart and are not adopted")
 	}
 	if rec.BrowserStart == 0 {
 		return fmt.Errorf("browser start time not recorded")
@@ -705,6 +737,11 @@ func (m *CobrowseSessionManager) recoverSessions() {
 			s.startedAt = t
 		}
 		sweepProtected.Store(dir, struct{}{})
+		if rec.ViewportConfigured {
+			if err := s.restoreViewport(rec.ViewportWidth, rec.ViewportHeight); err != nil {
+				log.Printf("[cobrowse] could not restore viewport for session %s: %v", rec.ID, err)
+			}
+		}
 		m.mu.Lock()
 		if _, exists := m.sessions[rec.ID]; !exists {
 			m.sessions[rec.ID] = s

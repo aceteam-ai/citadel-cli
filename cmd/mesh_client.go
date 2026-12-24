@@ -22,10 +22,12 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/mesh"
 	"github.com/aceteam-ai/citadel-cli/internal/meshclient"
 	"github.com/aceteam-ai/citadel-cli/internal/meshtransfer"
@@ -209,6 +211,16 @@ func planMeshChatHTTP(cfgDir string, supported bool) ([]meshChatHTTPPlan, string
 // model. table is the kernel socket table (nil means the real one; tests inject
 // one). It returns one channel per started listener (nil when none start).
 func startMeshChatClientHTTP(ctx context.Context, cfgDir string, handler http.Handler, table meshclient.SocketTable, logf func(string, ...any)) []<-chan error {
+	return startMeshChatClientHTTPWithHold(ctx, cfgDir, handler, table, logf, nil)
+}
+
+// startMeshChatClientHTTPWithHold is startMeshChatClientHTTP plus the local
+// job-scoped reservation lookup. When a lane's target is THIS node and its model
+// is held, the lane answers 503/model_held instead of forwarding into its own
+// evicted engine (citadel-cli#2368). A lane aimed at another peer always
+// forwards: this node's reservation says nothing about that peer's model. A nil
+// lookup leaves every lane's behavior unchanged.
+func startMeshChatClientHTTPWithHold(ctx context.Context, cfgDir string, handler http.Handler, table meshclient.SocketTable, logf func(string, ...any), held meshclient.ModelHoldFunc) []<-chan error {
 	plans, reason := planMeshChatHTTP(cfgDir, meshclient.Supported)
 	if len(plans) == 0 {
 		if reason != "" {
@@ -225,7 +237,7 @@ func startMeshChatClientHTTP(ctx context.Context, cfgDir string, handler http.Ha
 				Addr:        net.JoinHostPort("127.0.0.1", strconv.Itoa(p.Port)),
 				AllowedUIDs: p.UIDs,
 				Table:       table,
-				Handler:     meshclient.NewPinnedHandler(handler, p.Target, p.Model),
+				Handler:     meshclient.NewPinnedHandlerWithHold(handler, p.Target, p.Model, held),
 				Logf:        logf,
 
 				MaxInFlight:     p.MaxInFlight,
@@ -243,6 +255,40 @@ func startMeshChatClientHTTP(ctx context.Context, cfgDir string, handler http.Ha
 		}(p)
 	}
 	return dones
+}
+
+// modelHoldLookup adapts jobs.ServiceHandler.HeldModelForTarget to meshclient's
+// dependency-free hold type. Read errors degrade to "not held": a mesh lane
+// must not turn a transient manifest problem into a permanent 503, and the
+// forwarding path will still report the peer's real state.
+func modelHoldLookup(h *jobs.ServiceHandler) meshclient.ModelHoldFunc {
+	if h == nil {
+		return nil
+	}
+	self := meshSelfNames()
+	return func(target, model string) (meshclient.ModelHold, bool) {
+		hold, ok, err := h.HeldModelForTarget(target, model, self...)
+		if err != nil || !ok {
+			return meshclient.ModelHold{}, false
+		}
+		return meshclient.ModelHold{JobID: hold.JobID, Until: hold.Until}, true
+	}
+}
+
+// meshSelfNames are this node's mesh names that are not already in citadel.yaml
+// (the node name lives there). A lane target is a node name or stable node id,
+// so both the hostname and the durable identity fingerprint can name THIS node.
+func meshSelfNames() []string {
+	names := make([]string, 0, 2)
+	if host, err := os.Hostname(); err == nil {
+		if host = strings.TrimSpace(host); host != "" {
+			names = append(names, host)
+		}
+	}
+	if id := resolveStableNodeID(); id != "" {
+		names = append(names, id)
+	}
+	return names
 }
 
 // resolveMeshClientSocket picks the socket a caller should use: the --socket

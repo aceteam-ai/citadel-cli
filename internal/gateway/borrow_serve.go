@@ -208,6 +208,13 @@ func (s *Server) handleBorrow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
+		// Shed batch-class work before the receipt preflight or any upstream
+		// dial, so a shed call leaves no receipt and no work record.
+		release, _, admitted := s.admitComputeClass(w, r)
+		if !admitted {
+			return
+		}
+		defer release()
 		s.serveBorrowProxy(w, r, cfg, provider, sub, peer)
 		return
 	}

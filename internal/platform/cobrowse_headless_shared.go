@@ -20,7 +20,7 @@ import (
 
 // defaultHeadlessWindowSize is the fixed default viewport of a headless session.
 // It matches the screencast server's default maximum frame size.
-const defaultHeadlessWindowSize = "1280,720"
+const defaultHeadlessWindowSize = "1440,900"
 
 // headlessCDPReadyTimeout bounds how long a launch waits for the automation
 // endpoint before classifying the browser as blocked.

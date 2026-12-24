@@ -35,8 +35,22 @@ func NewFileReadBytesRangeV2Handler(workspace string) *FileReadBytesRangeV2Handl
 // Open through an authorized root as well as validating the path. A symlink
 // replacement between validation and open must not escape that authorization.
 func (h *FileReadBytesRangeV2Handler) openAuthorizedFile(validated string, roots []string) (rangeDescriptor, error) {
-	if h.AllowOutsideWorkspace {
-		return os.Open(validated)
+	file, err := openAuthorizedFile(h.WorkspaceDir, roots, h.AllowOutsideWorkspace, validated, os.O_RDONLY)
+	if err != nil {
+		// Return a literal nil: a nil *os.File in the interface is non-nil.
+		return nil, err
+	}
+	return file, nil
+}
+
+// openAuthorizedFile opens a path that already passed ValidateReadPathWithRoots
+// through an os.Root anchored at the workspace or the authorized root that
+// contains it. Validation returns the caller's unresolved spelling, so a plain
+// os.Open would follow a symlink swapped in after validation; the rooted open
+// refuses any component that leaves the root. flags are passed to OpenFile.
+func openAuthorizedFile(workspace string, roots []string, allowOutside bool, validated string, flags int) (*os.File, error) {
+	if allowOutside {
+		return os.OpenFile(validated, flags, 0)
 	}
 	// Compare target and root in resolved coordinates. The actual file open
 	// still goes through os.Root so a raced symlink cannot escape the root.
@@ -44,7 +58,7 @@ func (h *FileReadBytesRangeV2Handler) openAuthorizedFile(validated string, roots
 	if err != nil {
 		return nil, err
 	}
-	for _, rootPath := range append([]string{h.WorkspaceDir}, roots...) {
+	for _, rootPath := range append([]string{workspace}, roots...) {
 		absolute, err := filepath.Abs(rootPath)
 		if err != nil {
 			continue
@@ -61,7 +75,7 @@ func (h *FileReadBytesRangeV2Handler) openAuthorizedFile(validated string, roots
 		if err != nil {
 			return nil, err
 		}
-		file, openErr := root.Open(relative)
+		file, openErr := root.OpenFile(relative, flags, 0)
 		closeErr := root.Close()
 		if openErr != nil {
 			return nil, openErr
@@ -116,8 +130,8 @@ func (h *FileReadBytesRangeV2Handler) Execute(ctx JobContext, job *nexus.Job) ([
 		return nil, fmt.Errorf("invalid length")
 	}
 	if _, ok := p["max_bytes"]; ok {
-		cap, capErr := safeRangeInteger(p, "max_bytes")
-		if capErr != nil || cap <= 0 || cap > maxReadChunkBytes || length > cap {
+		ceiling, capErr := safeRangeInteger(p, "max_bytes")
+		if capErr != nil || ceiling <= 0 || ceiling > maxReadChunkBytes || length > ceiling {
 			return nil, fmt.Errorf("invalid max_bytes")
 		}
 	}

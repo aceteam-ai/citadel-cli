@@ -42,10 +42,16 @@ Windows comes first. See the
 Plain `citadel mcp` also serves the `local_cobrowse_*` tools for the machine it
 runs on.
 
+The Windows release zip contains an Authenticode-signed `citadel.exe` with
+publisher AceTeam. SmartScreen may still prompt while the signing certificate
+builds reputation. Check that Windows names AceTeam before choosing More info
+and Run anyway. If the publisher is missing or different, stop. Do not disable
+protection; ask your administrator if a policy blocks the install.
+
 **Known limits in this release:**
 
-- Releases are not code-signed yet. On first run, Windows SmartScreen asks you
-  to confirm (More info, then Run anyway).
+- The setup executable is signed, but its installed program and uninstaller
+  are not yet signed. Use the signed zip or PowerShell installer for now.
 - Third-party sign-in popups and extra tabs are not shown in the viewer.
 - Logins are not remembered between sessions yet. Each session uses a
   throwaway profile.

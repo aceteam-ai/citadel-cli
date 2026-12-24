@@ -32,11 +32,15 @@ func permissionEnabled(live func() bool, disabled bool) bool {
 
 func legacyPermissionRefusal(jobType string) *jobs.ShellRefusal {
 	switch jobType {
-	case JobTypeShellCommand:
+	case JobTypeShellCommand, JobTypeToolchainEnsure:
 		return jobs.WorkflowShellRefusal(jobs.ReasonShellDisabled)
 	case JobTypeFileScreenshot, JobTypeVNCScreenshot, JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions:
 		return &jobs.ShellRefusal{Reason: "desktop_disabled", Message: "desktop permission is disabled on this node; enable Desktop in the AceTeam control center or use citadel_set_desktop_permission with enabled=true and confirm=true, then retry"}
-	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull:
+	case JobTypeCobrowse, JobTypeCobrowseTask:
+		return &jobs.ShellRefusal{Reason: "desktop_disabled", Message: "browser jobs require the node's Desktop permission"}
+	case JobTypeCobrowseSession:
+		return &jobs.ShellRefusal{Reason: "desktop_disabled", Message: "browser sessions require the node's Desktop permission or a local co-browse-only setup posture"}
+	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull:
 		return &jobs.ShellRefusal{Reason: "files_disabled", Message: "files permission is disabled on this node; enable Files in the AceTeam control center or use citadel_set_files_permission with enabled=true and confirm=true, then retry"}
 	case JobTypeHuddleJoin, JobTypeMeetingJoin:
 		return &jobs.ShellRefusal{Reason: "meeting_disabled", Message: "meeting capability is disabled on this node; enable it before dispatching new joins"}
@@ -59,11 +63,22 @@ func (g *registrationRefusals) RefusalFor(jobType string) *jobs.ShellRefusal {
 		if !permissionEnabled(o.ShellEnabled, o.ShellDisabled) {
 			return legacyPermissionRefusal(jobType)
 		}
+	case JobTypeToolchainEnsure:
+		if !permissionEnabled(o.ShellEnabled, o.ShellDisabled) {
+			return legacyPermissionRefusal(jobType)
+		}
 	case JobTypeFileScreenshot, JobTypeVNCScreenshot, JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions:
 		if !permissionEnabled(o.DesktopEnabled, o.DesktopDisabled) {
 			return legacyPermissionRefusal(jobType)
 		}
-	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull, JobTypeMeetingJoin:
+	case JobTypeCobrowse, JobTypeCobrowseSession, JobTypeCobrowseTask:
+		if jobType == JobTypeCobrowseSession && o.SetupPostureEnabled != nil && o.SetupPostureEnabled() {
+			return nil
+		}
+		if o.DesktopEnabled == nil || !o.DesktopEnabled() {
+			return legacyPermissionRefusal(jobType)
+		}
+	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull, JobTypeMeetingJoin:
 		if o.WorkspaceDir == "" {
 			return &jobs.ShellRefusal{Reason: "workspace_not_configured", Message: "this node has no workspace directory configured; configure a workspace before dispatching this job"}
 		}

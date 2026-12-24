@@ -428,10 +428,10 @@ const jobTimeoutPayloadKey = "timeout_ms"
 // field, and job types that are legitimately unbounded (model download, build,
 // provision), are never capped -- there is deliberately no blanket ceiling.
 func jobExecTimeout(job *Job) (time.Duration, bool) {
-	if job == nil || job.Payload == nil {
+	if job == nil {
 		return 0, false
 	}
-	raw, ok := job.Payload[jobTimeoutPayloadKey]
+	raw, ok := job.executionField(jobTimeoutPayloadKey)
 	if !ok {
 		return 0, false
 	}
@@ -520,6 +520,10 @@ func completedHandlerResult(heavy bool, hardErr error, timeout time.Duration, re
 	return result, handlerErr
 }
 
+// batchedCancelDrainTimeout bounds how long a cancelled batched inference job's
+// handler may take to return its partial result.
+const batchedCancelDrainTimeout = 2 * time.Second
+
 // executeWithDeadline runs handler.Execute under a child context bounded by
 // timeout (aceteam#6000).
 //
@@ -579,6 +583,21 @@ func (r *Runner) executeWithDeadline(
 		}
 		return completedHandlerResult(retainActualExit, execCtx.Err(), timeout, hr.result, hr.err)
 	case <-execCtx.Done():
+		if !retainActualExit && holdsBatchedSlot(ctx) && errors.Is(context.Cause(execCtx), errJobCancelRequested) {
+			// A batched inference job stopped by the platform's cancel flag
+			// (aceteam-ai/aceteam#16052). Its handler closes the engine request
+			// and returns at once with the usage counted up to the stop, which
+			// the cancelled terminal carries so the work done is billed. Wait
+			// briefly for that result; past the drain the job is abandoned as
+			// before, with no usage.
+			timer := time.NewTimer(batchedCancelDrainTimeout)
+			select {
+			case hr := <-done:
+				timer.Stop()
+				return hr.result, hr.err
+			case <-timer.C:
+			}
+		}
 		if retainActualExit {
 			// A heavy handler owns the single dispatched-writer slot until its
 			// goroutine really exits. An uncooperative handler intentionally holds

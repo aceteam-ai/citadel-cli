@@ -214,6 +214,13 @@ type Server struct {
 	// is actually used in the routing decision.
 	modelSwapper ModelSwapper
 
+	// computeLoad counts in-flight calls on the compute routes by request class,
+	// so batch-class calls are shed while other work runs (batch_shed.go).
+	computeLoad computeLoad
+	// batchBusy, when set, reports load the gateway does not route itself; batch
+	// calls are shed while it is true. Set via SetBatchBusyProbe.
+	batchBusy func() bool
+
 	// started is set once Start has registered the proxy handlers for the routes
 	// present at that moment. It gates WireModuleRoute: a route added AFTER Start
 	// must have its proxy handler registered live (Start's registration loop has

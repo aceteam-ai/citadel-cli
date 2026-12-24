@@ -62,11 +62,21 @@ type Runner struct {
 	// on a node with no discrete GPU (GPUTracker nil or Total()<1), where
 	// GPU-bound jobs keep the pre-#908 inline/sequential fallback. See the lane
 	// routing in Run.
-	unboundedLane      *lane
-	inferenceLane      *lane
-	heavyLane          *lane
+	unboundedLane *lane
+	inferenceLane *lane
+	heavyLane     *lane
+	// batchedLanes holds the (engine, model) lanes that let a batching engine
+	// serve several llm_inference jobs at once (aceteam-ai/aceteam#16052 C1,
+	// inference_batch.go). Always non-nil; an engine whose resolved limit is 1
+	// never routes there.
+	batchedLanes       *batchedLaneSet
 	inferenceQueueWait time.Duration
 	huddleCancelPoll   time.Duration
+	// batchedCancelPoll is the mid-generation cancel poll interval for jobs on a
+	// batched inference lane. Zero uses the huddle default. NewRunner sets 2s:
+	// each poll is a source round trip per in-flight job, and a batched node can
+	// have dozens in flight, so this trades cancel latency for source load.
+	batchedCancelPoll time.Duration
 	// coopCancelPoll is the mid-job cooperative-cancel poll interval for
 	// cooperativeCancelJobTypes (FILE_INDEX). Defaults to 1s; tests shorten it.
 	coopCancelPoll time.Duration
@@ -144,6 +154,9 @@ type RunnerConfig struct {
 	WorkReceiptNodeID string
 	// ClockState is a cheap cached observation, not a probe or execution gate.
 	ClockState clockstate.Provider
+	// InferenceConcurrency sets per-engine and per-model concurrent job limits
+	// for batching engines (inference_batch.go). nil uses the defaults.
+	InferenceConcurrency *InferenceConcurrency
 }
 
 // NewRunner creates a new job runner.
@@ -161,6 +174,8 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 		gpuTracker:         config.GPUTracker,
 		state:              config.State,
 		inferenceQueueWait: resolveInferenceQueueWait(),
+		batchedLanes:       newBatchedLaneSet(config.InferenceConcurrency),
+		batchedCancelPoll:  2 * time.Second,
 		workReceiptSigner:  config.WorkReceiptSigner,
 		workReceiptNodeID:  config.WorkReceiptNodeID,
 	}
@@ -191,6 +206,12 @@ func NewRunner(source JobSource, handlers []JobHandler, config RunnerConfig) *Ru
 	if config.GPUTracker != nil && config.GPUTracker.Total() >= 1 {
 		total := config.GPUTracker.Total()
 		r.inferenceLane = newLane("inference", total*3, total, true)
+	}
+	// Floor the unconfigured vllm batched default at the GPU count so the batched
+	// lane never serves fewer concurrent requests than the per-GPU lane it
+	// replaced (inference_batch.go).
+	if config.GPUTracker != nil {
+		r.batchedLanes.gpuTotal = config.GPUTracker.Total()
 	}
 
 	return r
@@ -620,6 +641,7 @@ runLoop:
 			// OFF this goroutine (citadel-cli#908 §2b).
 			_, longSession := longSessionJobTypes[job.Type]
 			gpuBound := needsGPUSlot(job.Type) && r.gpuTracker != nil
+			batchEngine, batchModel, batched := r.batchedLanes.route(job)
 			switch {
 			case r.unboundedLane != nil && needsSerializedLane(job.Type):
 				// General unbounded lane (exec-concurrency 1): SERVICE_START,
@@ -628,6 +650,13 @@ runLoop:
 				// is the direct #908 fix: a long deploy no longer blocks the node
 				// from claiming a FILE_READ_BYTES behind it.
 				r.dispatchLane(ctx, r.unboundedLane, job, stream, startTime, &wg)
+			case batched:
+				// Batched inference lane (aceteam-ai/aceteam#16052 C1): an
+				// llm_inference job for a batching engine runs on its (engine,
+				// model) lane with up to the configured number of jobs at once,
+				// instead of one per GPU. Same admit/queue-wait/cancel semantics
+				// as the inference lane below.
+				r.dispatchBatched(ctx, batchEngine, batchModel, job, stream, startTime, &wg)
 			case r.inferenceLane != nil && gpuBound:
 				// Inference admission queue (aceteam#8254): bounded queue-on-full
 				// (returns model_warming, never a silent Nack) instead of the
@@ -718,7 +747,7 @@ func yieldsFineTune(t string) bool {
 		return true
 	}
 	switch t {
-	case JobTypeShellCommand, JobTypeTmuxSession, JobTypeCobrowse, JobTypeCobrowseSession,
+	case JobTypeShellCommand, JobTypeTmuxSession, JobTypeCobrowse, JobTypeCobrowseSession, JobTypeCobrowseTask,
 		JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions, JobTypeServiceStart,
 		JobTypeModuleSet, JobTypeExtraction, JobTypeTranscribeAudio, JobTypeMediaGenerate:
 		return true
@@ -867,6 +896,17 @@ func (r *Runner) exitJob(jobOK bool) {
 // fully handled the job (Ack + any terminal event) and the caller must stop.
 func (r *Runner) claimJob(ctx context.Context, job *Job) (proceed bool, stream StreamWriter, startTime time.Time) {
 	startTime = time.Now()
+	job.sealMedia()
+	payload, projectionErr := job.executionPayload()
+	if projectionErr != nil {
+		// An opaque/raw-only capture must never bypass routing or become a
+		// handler input. Fail this delivery without acquiring execution state.
+		stream = r.newStreamWriter(job)
+		_ = stream.WriteError(projectionErr, false)
+		_ = r.source.Fail(ctx, job, projectionErr, nil)
+		r.recordJob(buildUsageRecord(job, "failed", startTime, time.Now(), nil, projectionErr))
+		return false, nil, startTime
+	}
 	r.log("info", "Received job %s (type: %s)", job.ID, job.Type)
 	if job.delivery != nil {
 		job.delivery().followShutdown(ctx)
@@ -895,12 +935,16 @@ func (r *Runner) claimJob(ctx context.Context, job *Job) (proceed bool, stream S
 	// streams (aceteam#6889) remove most of the blast radius, but it still falls
 	// back to the shared stream during a mixed-version rollout, where this pin is
 	// the only thing routing the job.
-	if targetNode, ok := job.Payload["target_node"].(string); job.Type != JobTypeWorkerControl && ok && targetNode != "" && targetNode != r.config.NodeID {
+	if targetNode, ok := payload["target_node"].(string); job.Type != JobTypeWorkerControl && ok && targetNode != "" && targetNode != r.config.NodeID {
+		// Routing still uses the original projection. A payload-derived string
+		// is not diagnostic authority: malformed media can echo private input
+		// here, just as FILE_FETCH/passcode credentials can be reflected here.
+		diagnosticTarget := jobprivacy.Text(job.Type, job.diagnosticPayload(), targetNode)
 		if r.config.NodeID == "" {
 			r.log("warning", "Declining job %s: addressed to target_node=%s but this node's Headscale ID is unresolved, "+
-				"so it cannot claim addressed work", job.ID, targetNode)
+				"so it cannot claim addressed work", job.ID, diagnosticTarget)
 		} else {
-			r.log("info", "Skipping job %s: target_node=%s (this node=%s)", job.ID, targetNode, r.config.NodeID)
+			r.log("info", "Skipping job %s: target_node=%s (this node=%s)", job.ID, diagnosticTarget, r.config.NodeID)
 		}
 		if job.delivery != nil {
 			if r.config.NodeID == "" {
@@ -936,8 +980,31 @@ func (r *Runner) claimJob(ctx context.Context, job *Job) (proceed bool, stream S
 		job.clock = newDeliveryClock(r.clockNow, r.clockState)
 		stream = r.newStreamWriter(job)
 	}
-	if err := retryStreamWrite(ctx, func() error { return stream.WriteClaimed(r.agentVersion) }); err != nil {
+	// Never emit control claims/results over legacy Redis or a missing writer.
+	if job.Type == JobTypeWorkerControl && !authenticatedWorkerControlStream(job, stream) {
+		r.log("warning", "Declining WORKER_CONTROL %s without authenticated control delivery/results", job.ID)
+		return false, nil, startTime
+	}
+	claim := func() error { return stream.WriteClaimed(r.agentVersion) }
+	var claimErr error
+	if job.Type == JobTypeWorkerControl {
+		claimErr = claim()
+	} else {
+		claimErr = retryStreamWrite(ctx, claim)
+	}
+	if err := claimErr; err != nil {
 		r.log("warning", "Failed to publish claimed event for job %s: %v", job.ID, err)
+		if job.Type == JobTypeWorkerControl {
+			if job.controlSession != nil {
+				job.controlSession.Cancel()
+			}
+			if h, ok := r.findHandler(job.Type).(interface{ Abort(*Job) error }); ok {
+				if e := h.Abort(job); e != nil {
+					r.log("error", "WORKER_CONTROL claim cancellation persistence failed: %v", e)
+				}
+			}
+			return false, nil, startTime
+		}
 	}
 
 	// JQS-Core Section 5.6: Check cancellation before processing
@@ -962,16 +1029,39 @@ func (r *Runner) claimJob(ctx context.Context, job *Job) (proceed bool, stream S
 // executing) and releases it on return.
 func (r *Runner) dispatchLane(ctx context.Context, l *lane, job *Job, stream StreamWriter, startTime time.Time, wg *sync.WaitGroup) {
 	if !l.tryAdmit() {
-		// Admission bound reached: Nack now (non-terminal, no stream publish),
-		// exactly the shape of the #825 GPU-slot-full Nack. enterJob was NOT
-		// called, so no counter is left dangling.
-		r.log("warning", "%s lane saturated (job %s, type %s); nacking for redelivery", l.name, job.ID, job.Type)
-		r.source.Nack(ctx, job, errLaneSaturated)
-		r.drainMu.Lock()
-		r.dispatchingJobs--
-		r.drainMu.Unlock()
+		r.nackLaneSaturated(ctx, l, job)
 		return
 	}
+	r.startAdmittedLaneJob(ctx, l, job, stream, startTime, wg)
+}
+
+// dispatchBatched admits a claimed llm_inference job onto its (engine, model)
+// batched lane (inference_batch.go). The lane lookup and the admission
+// reservation are one step, so a lane is never pruned while a job is entering
+// it. At the admission bound the job is Nacked exactly like dispatchLane.
+func (r *Runner) dispatchBatched(ctx context.Context, engine, model string, job *Job, stream StreamWriter, startTime time.Time, wg *sync.WaitGroup) {
+	l, admitted := r.batchedLanes.admit(engine, model)
+	if !admitted {
+		r.nackLaneSaturated(ctx, l, job)
+		return
+	}
+	r.startAdmittedLaneJob(ctx, l, job, stream, startTime, wg)
+}
+
+// nackLaneSaturated Nacks a claimed job that a lane could not admit
+// (non-terminal, no stream publish), exactly the shape of the #825
+// GPU-slot-full Nack. enterJob was NOT called, so no counter is left dangling.
+func (r *Runner) nackLaneSaturated(ctx context.Context, l *lane, job *Job) {
+	r.log("warning", "%s lane saturated (job %s, type %s); nacking for redelivery", l.name, job.ID, job.Type)
+	r.source.Nack(ctx, job, errLaneSaturated)
+	r.drainMu.Lock()
+	r.dispatchingJobs--
+	r.drainMu.Unlock()
+}
+
+// startAdmittedLaneJob spawns the goroutine for a job already holding an
+// admission slot on l. The goroutine releases that slot on return.
+func (r *Runner) startAdmittedLaneJob(ctx context.Context, l *lane, job *Job, stream StreamWriter, startTime time.Time, wg *sync.WaitGroup) {
 	// Claim dispatch is synchronous. Reserve ordering before spawning, so the
 	// scheduler cannot let a later goroutine enter the execution slot first.
 	ticket := l.reserveExecTicket()
@@ -1092,6 +1182,9 @@ func (r *Runner) runLaneJob(ctx context.Context, l *lane, job *Job, stream Strea
 	defer l.endExec()
 
 	queueWaitMs := time.Since(queueStart).Milliseconds()
+	if l.batched {
+		ctx = withBatchedSlot(ctx)
+	}
 	// Only the inference lane emits per-request latency metrics (aceteam#8254 §3c).
 	return r.executeJob(ctx, job, stream, startTime, l.hasExecWait, queueWaitMs)
 }
@@ -1111,6 +1204,9 @@ func (r *Runner) runLaneJob(ctx context.Context, l *lane, job *Job, stream Strea
 // caller passes (false, 0) and executeJob's output is byte-identical to before.
 // Returns jobOK true only on a clean success.
 func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, startTime time.Time, emitLatency bool, queueWaitMs int64) (jobOK bool) {
+	if job.Type == JobTypeWorkerControl && !authenticatedWorkerControlStream(job, stream) {
+		return false
+	}
 	if job.delivery != nil {
 		var release func()
 		ctx, release = job.delivery().bind(ctx)
@@ -1172,10 +1268,14 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 	// real backpressure -- but it is retained so the job-type-scoped gate and
 	// specific-GPU assignment still work, and so a degenerate configuration
 	// (e.g. an externally-held tracker slot) still Nacks rather than mis-runs.
+	//
+	// A job on a batched lane skips this gate: its concurrency is bounded by its
+	// (engine, model) lane, several of its jobs share one GPU by design, and a
+	// tracker slot per job would cap it back to one job per GPU.
 	gpuIndex := -1
-	if r.gpuTracker != nil && needsGPUSlot(job.Type) {
+	if r.gpuTracker != nil && needsGPUSlot(job.Type) && !holdsBatchedSlot(ctx) {
 		// Check if job requests a specific GPU
-		if targetGpu, ok := job.Payload["targetGpu"]; ok {
+		if targetGpu, ok := job.executionField("targetGpu"); ok {
 			if idx, ok := targetGpu.(float64); ok {
 				gpuIdx := int(idx)
 				if !r.gpuTracker.AcquireSpecific(gpuIdx) {
@@ -1214,7 +1314,7 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		defer r.gpuTracker.Release(gpuIndex)
 		r.log("info", "Job %s assigned to GPU %d", job.ID, gpuIndex)
 		// Store GPU index in job payload for handler to use
-		job.Payload["_gpuIndex"] = gpuIndex
+		job.setGPUIndex(gpuIndex)
 	}
 
 	handlerCtx, timeout, bounded, budgetErr := r.resolveExecutionBudget(ctx, handler, job)
@@ -1239,7 +1339,9 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 		ticket = r.state.beginExecution(job.Type, executionStarted, specific)
 		handlerCtx = context.WithValue(handlerCtx, executionTicketKey{}, ticket)
 		defer ticket.pipelineFinished()
-		stream.WriteStart("Job processing started")
+		if job.Type != JobTypeWorkerControl {
+			stream.WriteStart("Job processing started")
+		}
 	}
 
 	// Per-job execution deadline (aceteam#6000). When the payload carries a
@@ -1306,9 +1408,9 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 	}
 	// Sanitize before any generic failure logging, usage record or retry/status
 	// publication. The handler still receives the original in-flight payload.
-	err = jobprivacy.Error(job.Type, job.Payload, err)
+	err = jobprivacy.Error(job.Type, job.diagnosticPayload(), err)
 	if result != nil {
-		result.Error = jobprivacy.Error(job.Type, job.Payload, result.Error)
+		result.Error = jobprivacy.Error(job.Type, job.diagnosticPayload(), result.Error)
 	}
 
 	endTime := time.Now()
@@ -1336,6 +1438,26 @@ func (r *Runner) executeJob(ctx context.Context, job *Job, stream StreamWriter, 
 			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
 			if e := stream.WriteCancelled("Speech synthesis cancelled"); e != nil {
 				r.log("warning", "Failed to publish speech cancellation for job %s: %v", job.ID, e)
+			}
+			r.source.Ack(ctx, job)
+			return false
+		}
+		if cancelled && holdsBatchedSlot(ctx) {
+			// A batched inference job stopped mid-generation by the platform's
+			// cancel flag (aceteam-ai/aceteam#16052 C1). Canceling the handler
+			// context closed the engine request, so its lane slot is already
+			// free for the next queued job. The work done up to the stop is
+			// billed: the cancelled event carries the usage counted so far
+			// (prompt only when the engine reported it), and none when the
+			// engine produced nothing.
+			var partial map[string]any
+			if u := partialUsage(result); u != nil {
+				partial = map[string]any{"usage": u}
+				result.Status = JobStatusCancelled
+			}
+			r.recordJob(buildUsageRecord(job, "cancelled", startTime, endTime, result, context.Canceled))
+			if e := writeCancelled(stream, "Inference cancelled", partial); e != nil {
+				r.log("warning", "Failed to publish inference cancellation for job %s: %v", job.ID, e)
 			}
 			r.source.Ack(ctx, job)
 			return false
@@ -1675,13 +1797,15 @@ func (r *Runner) deferHuddleTeardown(ctx context.Context, job *Job, err error) {
 // declares a cooperative (graceful) Stop: it leaves the call and still records
 // and transcribes what was captured (#1506).
 // SYNTHESIZE_SPEECH_STREAM uses the same hard cancellation with a shorter poll
-// interval so barge-in aborts the active sidecar request. Other job types retain
+// interval so barge-in aborts the active sidecar request. Batched inference
+// jobs also stop when the platform cancel flag is set. Other job types retain
 // the existing pre-execution-only cancellation check.
 func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context.Context, func() bool) {
-	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream {
+	batched := holdsBatchedSlot(ctx)
+	if job.Type != JobTypeHuddleJoin && job.Type != JobTypeSynthesizeSpeechStream && !batched {
 		return ctx, func() bool { return false }
 	}
-	execCtx, cancelExec := context.WithCancel(ctx)
+	execCtx, cancelExec := context.WithCancelCause(ctx)
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -1692,6 +1816,9 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 	}
 	if job.Type == JobTypeSynthesizeSpeechStream {
 		interval = 50 * time.Millisecond
+	}
+	if batched && r.batchedCancelPoll > 0 {
+		interval = r.batchedCancelPoll
 	}
 	go func() {
 		defer close(done)
@@ -1706,7 +1833,7 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 			case <-ticker.C:
 				if r.source.IsJobCancelled(watchCtx, job.ID) {
 					cancelled.Store(true)
-					cancelExec()
+					cancelExec(errJobCancelRequested)
 					return
 				}
 			}
@@ -1716,10 +1843,15 @@ func (r *Runner) watchHuddleCancellation(ctx context.Context, job *Job) (context
 		cancelWatch()
 		close(stop)
 		<-done
-		cancelExec()
+		cancelExec(nil)
 		return cancelled.Load()
 	}
 }
+
+// errJobCancelRequested is the cancel cause watchHuddleCancellation sets when
+// the platform's cancel flag stops a job, as distinct from a deadline or a
+// worker shutdown.
+var errJobCancelRequested = errors.New("job cancel requested")
 
 // watchCooperativeCancellation turns the platform's durable cancellation marker
 // into a GRACEFUL stop signal for job types declaring CooperativeCancel (FILE_INDEX, MEETING_JOIN). Unlike
@@ -1769,10 +1901,8 @@ func (r *Runner) watchCooperativeCancellation(ctx context.Context, job *Job) (co
 	}
 }
 
-// finishWorkerControl ACKs before reporting acceptance. Scheduling is prepared
-// behind a gate before the accepted event, and the gate opens only after that
-// event has been published. Thus neither an ACK nor scheduling failure can
-// produce an accepted result or initiate a restart.
+// finishWorkerControl verifies the durable logical ACK before preparation and
+// requires a correlated completion permit before opening the local gate.
 func (r *Runner) finishWorkerControl(ctx context.Context, job *Job, stream StreamWriter, handler JobHandler, result *JobResult, startTime, endTime time.Time) bool {
 	if result == nil {
 		r.source.Nack(ctx, job, errors.New("WORKER_CONTROL returned no result"))
@@ -1794,14 +1924,14 @@ func (r *Runner) finishWorkerControl(ctx context.Context, job *Job, stream Strea
 		r.publishWorkerControlRefusal(ctx, stream, "ack_failed", "worker restart queue acknowledgment failed")
 		return false
 	}
-	var commit func()
+	var commit, cancel func()
 	if accepted {
 		if !ok {
 			r.publishWorkerControlRefusal(ctx, stream, "schedule_failed", "worker restart scheduler is unavailable")
 			return false
 		}
 		var err error
-		commit, _, err = control.PrepareAfterAck(job)
+		commit, cancel, err = control.PrepareAfterAck(job)
 		if err != nil {
 			r.log("error", "WORKER_CONTROL %s restart preparation failed: %v", job.ID, err)
 			if abortErr := control.Abort(job); abortErr != nil {
@@ -1812,21 +1942,31 @@ func (r *Runner) finishWorkerControl(ctx context.Context, job *Job, stream Strea
 			return false
 		}
 	}
-	if err := retryStreamWrite(ctx, func() error { return stream.WriteEnd(result.Output) }); err != nil {
-		r.log("error", "WORKER_CONTROL %s result publish failed with uncertain delivery: %v", job.ID, err)
+	cancelPrepared := func() {
 		if accepted {
-			// A failed publish call may still have delivered the accepted event.
-			// Once publication has been attempted, cancelling the exit would
-			// leave that caller with accepted=true but no restart. Keep the
-			// prepared restart; an unseen result remains unconfirmed upstream.
-			commit()
+			cancel()
+			// Delivery uncertainty is never execution permission. Retain the
+			// reservation and record irreversible local cancellation.
+			if abortErr := control.Abort(job); abortErr != nil {
+				r.log("error", "WORKER_CONTROL %s cancellation persistence failed: %v", job.ID, abortErr)
+			}
 		}
+	}
+	if ctx.Err() != nil {
+		cancelPrepared()
+		return false
+	}
+	if err := stream.WriteEnd(result.Output); err != nil {
+		r.log("error", "WORKER_CONTROL %s result publish failed with uncertain delivery: %v", job.ID, err)
+		cancelPrepared()
 		return false
 	}
 	if accepted {
-		// Acceptance is already visible to the caller. Release the prepared
-		// restart gate before optional usage accounting, which may block or
-		// panic and must not strand an accepted restart.
+		if ctx.Err() != nil || job.controlSession == nil || !job.controlSession.CanCommit() {
+			cancelPrepared()
+			return false
+		}
+		// No optional work may intervene between the permit and the gate.
 		commit()
 	}
 	func() {
@@ -1842,7 +1982,7 @@ func (r *Runner) finishWorkerControl(ctx context.Context, job *Job, stream Strea
 
 func (r *Runner) publishWorkerControlRefusal(ctx context.Context, stream StreamWriter, code, message string) {
 	output := map[string]any{"action": "restart", "accepted": false, "restarting": false, "code": code, "message": message}
-	if err := retryStreamWrite(ctx, func() error { return stream.WriteEnd(output) }); err != nil {
+	if err := stream.WriteEnd(output); err != nil {
 		r.log("error", "WORKER_CONTROL refusal publish failed: %v", err)
 	}
 }
@@ -1888,7 +2028,8 @@ func (r *Runner) finishSuccess(ctx context.Context, job *Job, stream StreamWrite
 // whole in-lane life has been queue wait). Returns true (a warming answer is a
 // clean, Acked success from the node's bookkeeping perspective).
 func (r *Runner) finishQueueWaitExceeded(ctx context.Context, job *Job, stream StreamWriter, queueStart time.Time) bool {
-	model, _ := job.Payload["model"].(string)
+	modelValue, _ := job.executionField("model")
+	model, _ := modelValue.(string)
 	now := time.Now()
 	queueWaitMs := now.Sub(queueStart).Milliseconds()
 	r.log("info", "Job %s exceeded the inference queue-wait budget (%s); returning model_warming backpressure signal",
@@ -1932,7 +2073,8 @@ func (r *Runner) attachLatencyMetrics(result *JobResult, queueWaitMs int64, star
 // LaneSnapshots returns the current activity of this runner's execution lanes
 // for the heartbeat (citadel-cli#908 §4). Nil when no lanes have any relevant
 // state to report is not enforced here -- callers project onto omitempty. The
-// order is stable: unbounded first, then inference.
+// order is stable: unbounded, heavy, inference, then batched inference lanes
+// by name.
 func (r *Runner) LaneSnapshots() []LaneSnapshot {
 	var out []LaneSnapshot
 	if r.unboundedLane != nil {
@@ -1944,6 +2086,7 @@ func (r *Runner) LaneSnapshots() []LaneSnapshot {
 	if r.inferenceLane != nil {
 		out = append(out, r.inferenceLane.snapshot())
 	}
+	out = append(out, r.batchedLanes.snapshots()...)
 	return out
 }
 
@@ -2087,13 +2230,35 @@ func buildUsageRecord(job *Job, status string, started, completed time.Time, res
 		DurationMs:  completed.Sub(started).Milliseconds(),
 	}
 
-	// Extract backend and model from job payload
-	if v, ok := job.Payload["backend"]; ok {
+	// Project only explicit string identity scalars for private media, not the
+	// generic payloadString object-formatting fallback. String provenance remains
+	// an unresolved identity-projection gate; these are not verified identities.
+	// Requested model/backend strings remain withheld from retained accounting.
+	attribution := job.Payload
+	if job.Type == JobTypeCobrowseTask {
+		// A task payload is untrusted browser/model context, not accounting metadata.
+		attribution = nil
+	}
+	if job.media != nil {
+		attribution = make(map[string]any)
+		for _, key := range []string{"flow_run_id", "flow_node_id", "delegated_node_id", "node_uid"} {
+			if value, present := job.executionField(key); present {
+				if identity, ok := value.(string); ok {
+					attribution[key] = identity
+				}
+			}
+		}
+		// Retain the existing receipt-ID projection contract separately.
+		if value, present := job.executionField("receipt_ids"); present {
+			attribution["receipt_ids"] = value
+		}
+	}
+	if v, ok := attribution["backend"]; ok {
 		if s, ok := v.(string); ok {
 			r.Backend = s
 		}
 	}
-	if v, ok := job.Payload["model"]; ok {
+	if v, ok := attribution["model"]; ok {
 		if s, ok := v.(string); ok {
 			r.Model = s
 		}
@@ -2104,11 +2269,11 @@ func buildUsageRecord(job *Job, status string, started, completed time.Time, res
 	// producer spellings match the aceteam backend (flow_run_id / flow_node_id /
 	// delegated_node_id / node_uid / receipt_ids). These are read from the decoded
 	// payload; absent keys leave the record field empty.
-	r.FlowRunID = payloadString(job.Payload, "flow_run_id")
-	r.FlowNodeID = payloadString(job.Payload, "flow_node_id")
-	r.DelegatedNodeID = payloadString(job.Payload, "delegated_node_id")
-	r.NodeUID = payloadString(job.Payload, "node_uid")
-	r.ReceiptIDs = payloadStringSlice(job.Payload, "receipt_ids")
+	r.FlowRunID = payloadString(attribution, "flow_run_id")
+	r.FlowNodeID = payloadString(attribution, "flow_node_id")
+	r.DelegatedNodeID = payloadString(attribution, "delegated_node_id")
+	r.NodeUID = payloadString(attribution, "node_uid")
+	r.ReceiptIDs = payloadStringSlice(attribution, "receipt_ids")
 
 	// Extract usage metrics from result output (_usage_* keys). These are set
 	// directly on Output by NATIVE worker handlers (e.g. llm_inference).
@@ -2126,27 +2291,31 @@ func buildUsageRecord(job *Job, status string, started, completed time.Time, res
 		// aceteam#10876 C7); decode it and carry it onto the record. This is the
 		// "usage key fix": without it a FILE_INDEX/embedding job records zero
 		// tokens/bytes and no work attribution.
-		applyNestedUsage(&r, result.Output)
-		// A NATIVE handler (llm_inference, citadel-cli#1287) carries its `usage`
-		// object as a TOP-LEVEL map (not wrapped as a string). The runner-signed
-		// work-receipt path merges attribution into that same map, so decode it
-		// here too to carry origin/action/org_id/units/manifest onto the record.
-		if usg, ok := result.Output["usage"].(map[string]any); ok {
-			applyUsageMap(&r, usg)
-		}
+		if job.media == nil {
+			applyNestedUsage(&r, result.Output)
+			// A NATIVE handler (llm_inference, citadel-cli#1287) carries its `usage`
+			// object as a TOP-LEVEL map (not wrapped as a string). The runner-signed
+			// work-receipt path merges attribution into that same map, so decode it
+			// here too to carry origin/action/org_id/units/manifest onto the record.
+			if usg, ok := result.Output["usage"].(map[string]any); ok {
+				applyUsageMap(&r, usg)
+			}
 
-		// Signed work-receipt BODIES (aceteam#11146 / citadel-cli#1291): carry the
-		// full v2 AEP receipt maps the handler/runner already produced onto the
-		// record so central's verify_and_store_work_receipt() has the bytes to
-		// attest. Collected here (inside buildUsageRecord) so EVERY terminal branch
-		// — success, failed, retry, cancelled — is covered uniformly, with no
-		// per-branch wiring; in practice only a success carries receipts.
-		receipts := collectWorkReceipts(result.Output)
-		r.Receipts, r.ReceiptsTruncated = boundWorkReceipts(receipts)
+			// Signed work-receipt BODIES (aceteam#11146 / citadel-cli#1291): carry the
+			// full v2 AEP receipt maps the handler/runner already produced onto the
+			// record so central's verify_and_store_work_receipt() has the bytes to
+			// attest. Collected here (inside buildUsageRecord) so EVERY terminal branch
+			// (success, failed, retry, cancelled) is covered uniformly, with no
+			// per-branch wiring; in practice only a success carries receipts.
+			receipts := collectWorkReceipts(result.Output)
+			r.Receipts, r.ReceiptsTruncated = boundWorkReceipts(receipts)
+		}
+		// Input-bearing media has no reviewed typed receipt/usage output path
+		// yet. C5 must add it, not retain arbitrary handler maps or echo bodies.
 	}
 
 	if err != nil {
-		msg := err.Error()
+		msg := jobprivacy.Error(job.Type, job.diagnosticPayload(), err).Error()
 		if len(msg) > 1024 {
 			msg = msg[:1024]
 		}

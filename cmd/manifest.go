@@ -12,6 +12,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
+	"github.com/aceteam-ai/citadel-cli/internal/worker"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
@@ -49,6 +50,12 @@ type Service struct {
 	// then failed, leaving it still running and a preemption candidate) must
 	// not be silently flipped to start-on-boot by an unrelated reservation.
 	EvictedPriorStatus string `yaml:"evicted_prior_status,omitempty"`
+	// EvictedModels/EvictedUntil accompany the #832 tags (citadel-cli#2368):
+	// they tell this node's mesh client ports which model is held and, when the
+	// job declared a deadline, until when. Modeled for the same field-drop reason
+	// as the tags above.
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
 	// Bind is the aceteam-ai/citadel-cli#1023 per-service host-bind escape hatch
 	// for the no-auth inference engines that aceteam-ai/aceteam#9523 defaulted to
 	// loopback (vllm/llamacpp/bonsai/unlimited-ocr/sglang, plus ollama which
@@ -156,6 +163,18 @@ func refreshManifestService(configDir string, manifest *CitadelManifest, service
 	return manifest, service
 }
 
+// ExternalUnit is one host systemd unit in the node's evictable_external_units
+// allowlist (citadel-cli#2368). The evicted_* fields are written by
+// internal/jobs' reservation machinery via yaml.Node surgery; they are modeled
+// here only so a cmd-package full-struct manifest rewrite cannot silently drop
+// the durable hold (the #528/#850 field-drop failure mode).
+type ExternalUnit struct {
+	Unit          string   `yaml:"unit"`
+	EvictedByJob  string   `yaml:"evicted_by_job,omitempty"`
+	EvictedModels []string `yaml:"evicted_models,omitempty"`
+	EvictedUntil  string   `yaml:"evicted_until,omitempty"`
+}
+
 // serviceStartDisabled reports whether a service is marked "stopped" and must be
 // SKIPPED by the boot-time service-start paths (runAllServices in cmd/run.go and
 // startManagedServices in cmd/work.go). This is the single predicate both boot
@@ -194,6 +213,10 @@ type CitadelManifest struct {
 	// budget may durably stop non-pinned services to fit. Empty/absent =>
 	// preemption allowed for all services (the default).
 	PinnedServices []string `yaml:"pinned_services,omitempty"`
+	// EvictableExternalUnits is the explicit allowlist of host-managed systemd
+	// units a job-scoped reservation may stop (citadel-cli#2368). Absent units
+	// are never touched.
+	EvictableExternalUnits []ExternalUnit `yaml:"evictable_external_units,omitempty"`
 	// PinnedModels is a node-wide allowlist of cached model/repo ids (the
 	// cache-index Entry.Model value -- an HF repo id, or a bare GGUF filename
 	// for a backfilled gguf-dir entry) that P5 disk GC (citadel #682 P5,
@@ -236,6 +259,22 @@ type CitadelManifest struct {
 	// ModelStoreAllowForeignOwner lists engines whose model_store may be owned
 	// by another user. Citadel never writes such a store and mounts it read-only.
 	ModelStoreAllowForeignOwner []string `yaml:"model_store_allow_foreign_owner,omitempty"`
+	// InferenceConcurrency sets how many llm_inference jobs a batching engine
+	// (vLLM, llama.cpp with parallel slots) may serve at once, per engine and
+	// per model (aceteam-ai/aceteam#16052 C1). Absent => the worker's
+	// conservative defaults (worker.defaultBatchedConcurrency). Read once at
+	// `citadel work` startup. Mirrored in internal/jobs' manifest struct so an
+	// APPLY_DEVICE_CONFIG round-trip keeps it.
+	InferenceConcurrency *worker.InferenceConcurrency `yaml:"inference_concurrency,omitempty"`
+}
+
+// manifestInferenceConcurrency returns the batched inference limits for a
+// manifest, nil-safe like manifestPinnedServices.
+func manifestInferenceConcurrency(m *CitadelManifest) *worker.InferenceConcurrency {
+	if m == nil {
+		return nil
+	}
+	return m.InferenceConcurrency
 }
 
 // manifestPinnedServices returns the pinned_services allowlist for a manifest,
@@ -884,4 +923,25 @@ func reconcileHostComposeForStart(name, path string, gpuCount func() int) error 
 		return nil
 	}
 	return ensureComposeFileForHost(filepath.Dir(filepath.Dir(path)), name, runtime.GOOS, gpuCount)
+}
+
+// ensureAuxFilesForStart materializes the build-context files (for example a
+// Dockerfile) of an embedded service whose canonical compose file is already
+// on disk. Boot, module and manifest-wide starts bypass ensureComposeFile, and
+// the version-change refresh can rewrite a citadel-owned compose file from a
+// pulled image to a build-based template, so without this an upgraded node
+// would run `compose up` against a build context that does not exist.
+// Idempotent; a no-op for services without aux files, for custom compose
+// paths and when the compose file itself is absent.
+func ensureAuxFilesForStart(name, path string) error {
+	if !isEmbeddedService(name) || filepath.Base(path) != name+".yml" || filepath.Base(filepath.Dir(path)) != "services" {
+		return nil
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	if err := services.WriteAuxFiles(filepath.Dir(path), name); err != nil {
+		return fmt.Errorf("materialize build context for %q: %w", name, err)
+	}
+	return nil
 }

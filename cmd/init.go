@@ -40,6 +40,7 @@ var (
 	initVerbose            bool
 	initNetworkOnly        bool // Deprecated: kept for backwards compatibility
 	initProvision          bool
+	initCIRunner           bool // citadel-cli#1536: also provision the CI runner role
 	initRelogin            bool
 	initNewDevice          bool // Force fresh registration, ignoring existing machine mapping
 	initExpectedOrg        string
@@ -316,18 +317,19 @@ and system user configuration (requires sudo).`,
 
 			// Reclaim stale node with the same hostname before registering.
 			// This prevents duplicate nodes in the dashboard after live ISO reboots.
-			reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
+			reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, deviceEnrollmentHostname(deviceAuthResult, nodeName))
 
 			fmt.Printf("Connecting as '%s'...\n", nodeName)
-			if err := connectToNetwork(nodeName, deviceAuthResult.Token.Authkey); err != nil {
+			if err := connectToNetworkAs(nodeName, deviceEnrollmentHostname(deviceAuthResult, nodeName), deviceAuthResult.Token.Authkey); err != nil {
 				fmt.Fprintf(os.Stderr, "❌ Failed to connect to network: %v\n", err)
 				os.Exit(1)
 			}
-			if err := linkDeviceEnrollment(deviceAuthResult); err != nil {
+			if err := completeDeviceEnrollment(deviceAuthResult); err != nil {
 				_ = network.Disconnect()
 				fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
 				os.Exit(1)
 			}
+			offerSharingAfterEnrollment(context.Background(), enrollmentNodeID, deviceAuthResult.Token.OrgID)
 			ip, _ := network.GetGlobalIPv4()
 			printNetworkSuccessInfo(nodeName, ip)
 			earlyNetworkConnected = true
@@ -412,7 +414,7 @@ and system user configuration (requires sudo).`,
 					// (e.g. --relogin reconnected from preserved state). Register
 					// with the grant's key, keeping the machine key, and link that
 					// registration; a saved bearer is not a completed link.
-					if err := registerAndLinkGrantWith(deviceAuthResult, nodeName, grantEnrollmentPrecheck, enrollmentNodeID, network.Disconnect, connectToNetworkForceLogin, linkDeviceEnrollment); err != nil {
+					if err := registerAndLinkGrantWith(deviceAuthResult, nodeName, grantEnrollmentPrecheck, enrollmentNodeID, network.Disconnect, connectToNetworkForceLogin, completeDeviceEnrollment); err != nil {
 						fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
 						os.Exit(1)
 					}
@@ -459,11 +461,15 @@ and system user configuration (requires sudo).`,
 			if authkeyToUse != "" {
 				// Reclaim stale node before registering (if we have a device API token)
 				if deviceAuthResult != nil {
-					reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
+					reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, deviceEnrollmentHostname(deviceAuthResult, nodeName))
 				}
 
 				fmt.Printf("Connecting to AceTeam Network as '%s'...\n", nodeName)
-				if err := connectToNetwork(nodeName, authkeyToUse); err != nil {
+				servingName := nodeName
+				if choice == nexus.NetChoiceDevice {
+					servingName = deviceEnrollmentHostname(deviceAuthResult, nodeName)
+				}
+				if err := connectToNetworkAs(nodeName, servingName, authkeyToUse); err != nil {
 					fmt.Fprintf(os.Stderr, "❌ Failed to connect to network: %v\n", err)
 					os.Exit(1)
 				}
@@ -603,6 +609,20 @@ and system user configuration (requires sudo).`,
 			}
 		}
 
+		// The CI runner role's one-time root step (citadel-cli#1536, D4) is
+		// opt-in: CI slots run only on dedicated CI nodes.
+		if initCIRunner && platform.IsLinux() {
+			provisionSteps = append(provisionSteps,
+				struct {
+					name     string
+					checkCmd string
+					run      func() error
+				}{"CI runner account", "", func() error {
+					return provisionCIRunner(ciProvisionOptions{WorkerUser: podmanServiceUser, MaxSlots: ciDefaultMaxSlots})
+				}},
+			)
+		}
+
 		// Note: Network connectivity is now handled via embedded tsnet library
 		// No external Tailscale installation is needed
 
@@ -660,21 +680,16 @@ and system user configuration (requires sudo).`,
 
 		// Join the network if we have an authkey and haven't connected early
 		if !earlyNetworkConnected {
-			var authKey string
 			if choice == nexus.NetChoiceDevice {
-				authKey = deviceAuthResult.Token.Authkey
-			} else if key != "" {
-				authKey = key
-			}
-
-			if authKey != "" {
-				// Reclaim stale node before registering (if we have a device API token)
-				if deviceAuthResult != nil {
-					reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, nodeName)
-				}
-
+				reclaimEnrollmentNodes(initNewDevice, deviceAuthResult, deviceEnrollmentHostname(deviceAuthResult, nodeName))
 				fmt.Println("--- 🌐 Joining network ---")
-				loginArgs := []string{"login", "--authkey", authKey, "--node-name", nodeName}
+				if err := connectDeviceEnrollmentAsWith(deviceAuthResult, nodeName, connectToNetworkAs, completeDeviceEnrollment, network.Disconnect); err != nil {
+					fmt.Fprintf(os.Stderr, "❌ Enrollment incomplete: %v\n", err)
+					os.Exit(1)
+				}
+			} else if key != "" {
+				fmt.Println("--- 🌐 Joining network ---")
+				loginArgs := []string{"login", "--authkey", key, "--node-name", nodeName}
 				loginCmdString := fmt.Sprintf("%s %s", executablePath, strings.Join(loginArgs, " "))
 				loginCmd := exec.Command("sudo", "sh", "-c", loginCmdString)
 				loginCmd.Stdout = os.Stdout
@@ -1965,7 +1980,16 @@ func connectToNetworkForceLogin(nodeName, authKey string) error {
 }
 
 func connectToNetworkOpts(nodeName, authKey string, forceLogin bool) error {
-	ip, err := registerOnNetwork(nodeName, authKey, forceLogin)
+	return connectToNetworkAsOpts(nodeName, nodeName, authKey, forceLogin)
+}
+
+// Keep the operator's display/OS hostname separate from the verified mesh name.
+func connectToNetworkAs(nodeName, servingName, authKey string) error {
+	return connectToNetworkAsOpts(nodeName, servingName, authKey, false)
+}
+
+func connectToNetworkAsOpts(nodeName, servingName, authKey string, forceLogin bool) error {
+	ip, err := registerOnNetworkAsWith(nodeName, servingName, authKey, forceLogin, nexusURL, authServiceURL)
 	if err != nil {
 		return err
 	}
@@ -1987,6 +2011,12 @@ func registerOnNetwork(nodeName, authKey string, forceLogin bool) (string, error
 // persisted. It returns the network IP it was assigned, and prints nothing.
 // Every failure after the connection was established disconnects.
 func registerOnNetworkWith(nodeName, authKey string, forceLogin bool, controlURL, authURL string) (string, error) {
+	return registerOnNetworkAsWith(nodeName, nodeName, authKey, forceLogin, controlURL, authURL)
+}
+
+// registerOnNetworkAsWith is registerOnNetworkWith with the mesh serving name
+// kept separate from the operator's display/OS hostname.
+func registerOnNetworkAsWith(nodeName, servingName, authKey string, forceLogin bool, controlURL, authURL string) (string, error) {
 	// Record the pre-registration OS hostname (once) so it can be restored
 	// later via 'citadel rename'. saveOriginalHostnameToConfig is a no-op if an
 	// original hostname has already been recorded.
@@ -2005,7 +2035,7 @@ func registerOnNetworkWith(nodeName, authKey string, forceLogin bool, controlURL
 			Debug("system hostname set to %s", nodeName)
 		}
 	} else {
-		Debug("preserving existing OS hostname %q (registering as %q on network)", current, nodeName)
+		Debug("preserving existing OS hostname %q (registering as %q on network)", current, servingName)
 	}
 
 	// Persist the hostname to config so re-runs are stable
@@ -2017,7 +2047,7 @@ func registerOnNetworkWith(nodeName, authKey string, forceLogin bool, controlURL
 	defer cancel()
 
 	config := network.ServerConfig{
-		Hostname:   nodeName,
+		Hostname:   servingName,
 		ControlURL: controlURL,
 		AuthKey:    authKey,
 		ForceLogin: forceLogin,
@@ -2179,6 +2209,7 @@ func init() {
 	initCmd.Flags().BoolVar(&initTest, "test", true, "Run a diagnostic test after provisioning")
 	initCmd.Flags().BoolVar(&initVerbose, "verbose", false, "Show detailed output during provisioning")
 	initCmd.Flags().BoolVar(&initProvision, "provision", false, "Full provisioning with rootless Podman on Linux, NVIDIA toolkit, and services (requires sudo)")
+	initCmd.Flags().BoolVar(&initCIRunner, "ci-runner", false, "With --provision on Linux: also create the dedicated CI runner account and supervisor (dedicated CI nodes only)")
 	initCmd.Flags().BoolVar(&initRelogin, "relogin", false, "Force re-authentication while preserving IP address")
 	initCmd.Flags().BoolVar(&initNewDevice, "new-device", false, "Force fresh registration, ignoring existing machine mapping")
 	initCmd.Flags().StringVar(&initExpectedOrg, "org", "", "Require device authorization to return this organization ID")

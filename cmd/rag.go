@@ -154,7 +154,7 @@ func runRAGIndex(cmd *cobra.Command, args []string) error {
 	switch {
 	case res.Status == "cancelled":
 		status = color.YellowString("CANCELLED")
-	case res.FilesFailed > 0 || res.FilesSkippedTooLarge > 0:
+	case res.FilesFailed > 0 || res.FilesSkippedTooLarge > 0 || res.FilesNoTextLayer > 0:
 		status = color.YellowString("PARTIAL")
 	}
 	fmt.Printf("%s indexed %d file(s), skipped %d, failed %d, pruned %d (%d chunks embedded, dim %d)\n",
@@ -163,6 +163,14 @@ func runRAGIndex(cmd *cobra.Command, args []string) error {
 		fmt.Printf("%s\n", color.New(color.Faint).Sprintf(
 			"large files: %d truncated (head indexed), %d too large to index, %d hit the chunk cap — tune with CITADEL_INDEX_MAX_FILE_BYTES / CITADEL_INDEX_MAX_CHUNKS_PER_FILE",
 			res.FilesTruncated, res.FilesSkippedTooLarge, res.FilesChunkCapped))
+	}
+	if res.FilesNoTextLayer > 0 {
+		fmt.Printf("%s\n", color.YellowString(
+			"%d document(s) have no text layer (scanned or image-only) and were not indexed; OCR is not applied",
+			res.FilesNoTextLayer))
+	}
+	if pdfs, docx := res.FilesByExtraction["pdf_text_layer"], res.FilesByExtraction["docx_xml"]; pdfs+docx > 0 {
+		fmt.Printf("%s\n", color.New(color.Faint).Sprintf("documents: %d PDF, %d DOCX indexed from extracted text", pdfs, docx))
 	}
 	if res.Status == "cancelled" {
 		fmt.Printf("%s\n", color.New(color.Faint).Sprint("cancelled; the partial index is consistent — re-run to resume (unchanged files are skipped)"))

@@ -157,6 +157,11 @@ type RedisPublisher struct {
 	// heartbeatCount tracks heartbeats to trigger keep-alive every 60s
 	heartbeatCount int
 
+	// lastRefusalStatus is the authorization status already alerted for this
+	// refusal episode. Zero means no alert is currently active, so a recovery
+	// re-arms the alert for a later episode without logging every publish.
+	lastRefusalStatus int
+
 	// pubSubHealth rate-limits the log noise from a failing best-effort
 	// pub/sub publish while keeping a sustained outage visible (#722).
 	pubSubHealth pubSubHealth
@@ -486,6 +491,7 @@ func (p *RedisPublisher) publishMessage(ctx context.Context, msg StatusMessage, 
 		} else {
 			_ = RecordFailure(p.markerDir, now, streamErr)
 		}
+		p.emitRefusalAlert(now)
 	}
 
 	// Best-effort Pub/Sub for real-time UI updates. Never fatal.
@@ -523,6 +529,22 @@ func (p *RedisPublisher) getDeviceCode() string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.deviceCode
+}
+
+// emitRefusalAlert raises the node-side alert once when a persistent 401/403
+// refusal is first detected (and again if the status changes). See the API
+// publisher's identical helper for the rationale.
+func (p *RedisPublisher) emitRefusalAlert(now time.Time) {
+	refusal, ok := DetectBackendRefusal(LoadMarker(p.markerDir), now)
+	if !ok {
+		p.lastRefusalStatus = 0
+		return
+	}
+	if p.lastRefusalStatus == refusal.StatusCode {
+		return
+	}
+	p.lastRefusalStatus = refusal.StatusCode
+	p.log("warning", "   - %s", refusal.AlertMessage())
 }
 
 // PublishOnce sends a single status update and returns.

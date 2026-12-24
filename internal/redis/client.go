@@ -44,6 +44,7 @@ var ErrDurableControlRequired = errors.New("durable delivery requires authentica
 
 // Job represents a job read from Redis Streams.
 type Job struct {
+	media     *jobprivacy.MediaPayload
 	MessageID string
 	JobID     string
 	Type      string
@@ -584,7 +585,9 @@ func (c *Client) AckJobOnQueue(ctx context.Context, queue, messageID string) err
 // entry with its own), and leaving it would strand a second copy of the payload
 // for every hop. The stream has one consumer group, so the delete cannot take an
 // entry away from another group. It only acts on an entry still owned by this consumer, so a second
-// Nack cannot create a duplicate. Durable deliveries use the HTTP control
+// Nack cannot create a duplicate. An llm_inference copy still carries the
+// conversation, because the next node needs it to run the job; that copy is
+// deleted at its own terminal ACK (AckFileFetchJob), like the original would be. Durable deliveries use the HTTP control
 // path instead and must never call this method.
 func (c *Client) RequeueUnservedOnQueue(ctx context.Context, queue, messageID string) error {
 	if queue == "" {
@@ -649,7 +652,7 @@ func (c *Client) MoveToDLQFromQueue(ctx context.Context, queue string, job *Job,
 	fields := map[string]interface{}{
 		"original_message_id": job.MessageID,
 		"original_queue":      queue,
-		"reason":              jobprivacy.Text(job.Type, job.Payload, reason),
+		"reason":              jobprivacy.Text(job.Type, job.diagnosticPayload(), reason),
 		"moved_at":            time.Now().UTC().Format(time.RFC3339),
 		"worker_id":           c.workerID,
 		"jobId":               job.JobID,
@@ -662,7 +665,7 @@ func (c *Client) MoveToDLQFromQueue(ctx context.Context, queue string, job *Job,
 		fields["enqueuedAt"] = ea
 	}
 
-	if payloadBytes, err := json.Marshal(jobprivacy.Payload(job.Type, job.Payload)); err == nil {
+	if payloadBytes, err := json.Marshal(jobprivacy.Payload(job.Type, job.diagnosticPayload())); err == nil {
 		fields["payload"] = string(payloadBytes)
 	}
 
@@ -712,6 +715,9 @@ func (c *Client) parseMessage(msg redis.XMessage) (*Job, error) {
 	if payloadStr, ok := msg.Values["payload"].(string); ok {
 		var payload map[string]interface{}
 		if err := json.Unmarshal([]byte(payloadStr), &payload); err != nil {
+			if job.Type == "" || job.Type == jobprivacy.MediaGenerate || job.Type == jobprivacy.FileFetch {
+				return nil, jobprivacy.DeliveryErrorContext("failed to parse job payload", err)
+			}
 			return nil, fmt.Errorf("failed to parse job payload: %w", err)
 		}
 		job.Payload = payload
@@ -730,6 +736,7 @@ func (c *Client) parseMessage(msg redis.XMessage) (*Job, error) {
 		job.RawPayload = bytes.Clone(payloadBytes)
 	}
 
+	job.sealMedia()
 	return job, nil
 }
 
@@ -766,7 +773,7 @@ func (c *Client) MoveToDLQ(ctx context.Context, job *Job, reason string) error {
 	fields := map[string]interface{}{
 		"original_message_id": job.MessageID,
 		"original_queue":      c.queueName,
-		"reason":              jobprivacy.Text(job.Type, job.Payload, reason),
+		"reason":              jobprivacy.Text(job.Type, job.diagnosticPayload(), reason),
 		"moved_at":            time.Now().UTC().Format(time.RFC3339),
 		"worker_id":           c.workerID,
 		"jobId":               job.JobID,
@@ -780,7 +787,7 @@ func (c *Client) MoveToDLQ(ctx context.Context, job *Job, reason string) error {
 	}
 
 	// Include original payload
-	if payloadBytes, err := json.Marshal(jobprivacy.Payload(job.Type, job.Payload)); err == nil {
+	if payloadBytes, err := json.Marshal(jobprivacy.Payload(job.Type, job.diagnosticPayload())); err == nil {
 		fields["payload"] = string(payloadBytes)
 	}
 

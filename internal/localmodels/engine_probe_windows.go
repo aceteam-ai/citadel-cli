@@ -43,7 +43,7 @@ func ProbeWindowsGPU(ctx context.Context) WindowsGPUProbe {
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		output, err := exec.CommandContext(probeCtx, candidate,
-			"--query-gpu=driver_version,compute_cap", "--format=csv,noheader,nounits").Output()
+			"--query-gpu=driver_version,compute_cap,memory.free", "--format=csv,noheader,nounits").Output()
 		cancel()
 		if err != nil {
 			continue

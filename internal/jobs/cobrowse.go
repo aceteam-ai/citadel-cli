@@ -14,9 +14,20 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/aceteam-ai/citadel-cli/internal/botprofile"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
+
+// RestrictGenericCobrowse is the gate every generic co-browse surface runs on a
+// caller-supplied profile before it touches a browser (#1762). Generic
+// cobrowse_start and the cobrowse MCP tools never open a bot profile: a bot
+// identity must be reached through the purpose-gated opener
+// (botprofile.OpenFor), not by naming it here. The refusal is
+// botprofile.ErrBotProfileRestricted (wire text: bot_profile_restricted).
+func RestrictGenericCobrowse(profile string) error {
+	return botprofile.RestrictGenericCobrowse(profile)
+}
 
 // Co-browse job action types. A single COBROWSE job type carries an "action"
 // payload field, keeping the worker registration to one entry while supporting
@@ -48,6 +59,9 @@ func (h *CobrowseHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error
 
 	switch action {
 	case CobrowseActionStart:
+		if err := RestrictGenericCobrowse(job.Payload["profile"]); err != nil {
+			return nil, err
+		}
 		st, err := mgr.Start(job.Payload["profile"], job.Payload["url"], 0)
 		return statusResult(st, err)
 

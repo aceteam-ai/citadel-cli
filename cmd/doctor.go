@@ -18,6 +18,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/apps"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	"github.com/aceteam-ai/citadel-cli/internal/nodeidentity"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
@@ -51,6 +52,8 @@ import (
 //     in the node manifest. Unlike job routing, this is a standalone observable
 //     and therefore does affect the exit code.
 type doctorReport struct {
+	certificate *nodeidentity.CertificateStatus
+
 	dockerHealth platform.DockerHealth
 	doctor       map[string]any
 	cgroupHealth platform.CgroupDelegationHealth
@@ -175,6 +178,8 @@ func runPodmanGPUProbe(rt catalog.ContainerRuntime, lookPath func(string) (strin
 // hand-built doctorReport without touching a real docker/podman install.
 func runDoctorChecks() doctorReport {
 	r := runDoctorChecksFor(platform.IsDarwin(), currentManagedServiceHealth)
+	certificate := readNodeCertificateStatus()
+	r.certificate = &certificate
 	manifestNames := make([]string, 0, len(r.serviceHealth))
 	for _, check := range r.serviceHealth {
 		manifestNames = append(manifestNames, check.Name)
@@ -219,6 +224,7 @@ func managedUpdateDiagnostics(executable func() (string, error), discover func(s
 		checks = append(checks, diagnose(worker))
 	}
 	return checks, ""
+
 }
 
 // populateHardwareTarget detects the node's per-hardware target once and names
@@ -260,6 +266,7 @@ func runDoctorChecksFor(isDarwin bool, serviceHealthFn func() ([]managedServiceH
 // renderDoctorReport prints a human-readable report to w.
 func renderDoctorReport(w io.Writer, r doctorReport) {
 	headerColor.Fprintln(w, "--- 🩺 Citadel Doctor ---")
+	renderNodeCertificateStatus(w, r.certificate)
 	if r.webUINotice != "" {
 		headerColor.Fprintln(w, "\nAPP NETWORK")
 		fmt.Fprintln(w, "  [WARN] "+r.webUINotice)

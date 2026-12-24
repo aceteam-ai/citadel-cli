@@ -22,6 +22,8 @@ func defaultStatStoreDir(path string) (storeDirStat, error) {
 	if sys, ok := info.Sys().(*syscall.Stat_t); ok {
 		st.UID = int(sys.Uid)
 		st.OwnerKnown = true
+		st.GID = int(sys.Gid)
+		st.GroupKnown = true
 	}
 	return st, nil
 }

@@ -4,6 +4,7 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -207,6 +208,59 @@ func TestExistingManifestComposeUsesHostSelectionAtEveryStart(t *testing.T) {
 				t.Fatalf("custom compose changed: %v", err)
 			}
 		})
+	}
+}
+
+// A manifest-listed build-based service whose canonical compose file is
+// already on disk must get its build context on the worker SERVICE_START job
+// path, which prepareEmbeddedComposeForStart also covers for the
+// reservation-release restart. unlimited-ocr is CUDA-only (no CPU variant), so
+// the template is never reconciled here, but the Dockerfile is still required
+// before the compose up.
+func TestServiceStartJobMaterializesBuildContextForExistingCompose(t *testing.T) {
+	t.Setenv("CITADEL_NODE_DIR", "")
+	t.Setenv("CITADEL_CONTAINER_RUNTIME", "docker")
+	dir := t.TempDir()
+	manifest := "services:\n  - name: unlimited-ocr\n    type: docker\n    compose_file: services/unlimited-ocr.yml\n"
+	if err := os.WriteFile(filepath.Join(dir, "citadel.yaml"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	composePath := filepath.Join(dir, "services", "unlimited-ocr.yml")
+	if err := os.MkdirAll(filepath.Dir(composePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(composePath, []byte(embeddedservices.ServiceMap["unlimited-ocr"]), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dockerfile := filepath.Join(dir, "services", "unlimited-ocr", "Dockerfile")
+	if _, err := os.Stat(dockerfile); !os.IsNotExist(err) {
+		t.Fatalf("precondition: Dockerfile should be absent, stat err=%v", err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\nexit 37\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	h := NewServiceHandler(dir)
+	// CUDA-only admission needs GPU evidence; the fake engine then fails the
+	// compose up, but the build context must already be on disk.
+	h.gpuCount = func() int { return 1 }
+	h.dockerServiceRunningFn = func(string) bool { return false }
+	h.externalEngineServingFn = func(context.Context, string, int) ([]string, bool) { return nil, false }
+	out, err := h.Execute(testCtx(), &nexus.Job{ID: "aux-files", Type: "SERVICE_START", Payload: map[string]string{"service": "unlimited-ocr"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result serviceResult
+	if jsonErr := json.Unmarshal(out, &result); jsonErr != nil || result.Error == "" {
+		t.Fatalf("fake engine did not refuse the compose up: %s", out)
+	}
+	got, err := os.ReadFile(dockerfile)
+	if err != nil {
+		t.Fatalf("SERVICE_START did not materialize the build context: %v", err)
+	}
+	if string(got) != embeddedservices.UnlimitedOCRDockerfile {
+		t.Fatal("materialized Dockerfile differs from the embedded one")
 	}
 }
 

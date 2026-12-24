@@ -173,7 +173,7 @@ func checkForUpdate() {
 	fmt.Printf("\nUpdate available: %s -> %s\n", Version, release.TagName)
 	fmt.Printf("Release: %s\n", release.Name)
 	fmt.Printf("URL: %s\n", release.HTMLURL)
-	fmt.Println("\nRun 'citadel update install' to update.")
+	fmt.Printf("\nRun '%s' to update.\n", update.ManualUpdateCommandFor(update.CurrentBinaryIsHomebrewManaged()))
 }
 
 func installUpdate() error {
@@ -231,7 +231,7 @@ func installUpdate() error {
 		fmt.Println("citadel is installed via Homebrew. Update it through Homebrew so its")
 		fmt.Println("Cellar receipt stays consistent (an in-place binary swap would corrupt it):")
 		fmt.Println()
-		fmt.Printf("  brew upgrade citadel      # updates to %s\n", release.TagName)
+		fmt.Printf("  %s      # updates to %s\n", update.HomebrewUpdateCommand, release.TagName)
 		fmt.Println()
 		fmt.Println("If a managed launchd service is running, restart it afterward to load the")
 		fmt.Println("new binary:  citadel service stop && citadel service start")
@@ -445,7 +445,7 @@ func showUpdateStatus() {
 		fmt.Println("Update check:     up to date")
 	} else {
 		fmt.Printf("Update available: %s\n", release.TagName)
-		fmt.Println("\nRun 'citadel update install' to update.")
+		fmt.Printf("\nRun '%s' to update.\n", update.ManualUpdateCommandFor(update.CurrentBinaryIsHomebrewManaged()))
 	}
 }
 
@@ -804,5 +804,5 @@ func CheckForUpdateInBackground() {
 	}
 
 	// Notify user (don't auto-install)
-	fmt.Printf("   - Update available: %s (run 'citadel update install')\n", release.TagName)
+	fmt.Printf("   - Update available: %s (run '%s')\n", release.TagName, update.ManualUpdateCommandFor(update.CurrentBinaryIsHomebrewManaged()))
 }

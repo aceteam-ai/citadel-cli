@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-type fakeFrame struct{ ID, URL, Fragment string }
+type fakeFrame struct{ ID, URL, Fragment, LoaderID string }
 
 func frameTreeResult(frames []fakeFrame) map[string]any {
 	if len(frames) == 0 {
@@ -18,6 +18,9 @@ func frameTreeResult(frames []fakeFrame) map[string]any {
 		m := map[string]any{"id": f.ID, "url": f.URL}
 		if f.Fragment != "" {
 			m["urlFragment"] = f.Fragment
+		}
+		if f.LoaderID != "" {
+			m["loaderId"] = f.LoaderID
 		}
 		return m
 	}

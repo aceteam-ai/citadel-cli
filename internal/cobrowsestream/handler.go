@@ -180,7 +180,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	fsess, hasFileAttach := s.session.(FileAttachSession)
+	csess, hasChooser := s.session.(FileChooserSession)
 	var attachBusy atomic.Bool
+	esess, hasEffects := s.session.(EffectDecisionSession)
+	var effectBusy atomic.Bool
 	tsess, hasTargets := s.session.(TargetSession)
 	if mode, ok := s.session.(interface{ TracksTargets(string) bool }); ok {
 		hasTargets = hasTargets && mode.TracksTargets(id)
@@ -210,6 +213,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	current.Store(cdp)
 	defer func() {
 		if c := current.Load(); c != nil {
+			c.dismissDialog()
 			c.stopScreencast()
 			c.Close()
 		}
@@ -250,6 +254,65 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 					// Any recognized input marks the viewer ACTIVE for the pacing
 					// window, whether or not it has control (observing counts).
 					lastViewerInput.Store(time.Now().UnixNano())
+					if m.Type == InputTypeEffectDecision {
+						// The human answers a held request while the agent
+						// drives, so this needs the attached viewer, not
+						// control. One decision at a time, off the reader.
+						pushEffect := func(r EffectDecisionResult) {
+							b, merr := json.Marshal(r)
+							if merr != nil {
+								return
+							}
+							var msg map[string]any
+							if json.Unmarshal(b, &msg) != nil {
+								return
+							}
+							select {
+							case uiMessages <- msg:
+							case <-ctx.Done():
+							}
+						}
+						if !hasEffects {
+							pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, Error: "unsupported"})
+							continue
+						}
+						if !effectBusy.CompareAndSwap(false, true) {
+							pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, Error: "busy"})
+							continue
+						}
+						go func(m InputMessage) {
+							defer effectBusy.Store(false)
+							if reason := esess.DecideHeldEffect(id, m.EffectID, m.Decision == "allow"); reason != "" {
+								pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, Error: reason})
+								return
+							}
+							pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, OK: true, EffectID: m.EffectID, Decision: m.Decision})
+						}(m)
+						continue
+					}
+					if m.Type == InputTypeDialogDecision {
+						// Native dialogs block page input. The attached human can
+						// answer one even while the agent holds page control.
+						go func(m InputMessage) {
+							result := DialogDecisionResult{Type: DialogDecisionResultType}
+							c := current.Load()
+							if c == nil {
+								result.Error = "page_unavailable"
+							} else if reason := c.decideDialog(m.DialogID, m.Decision, m.PromptText); reason != "" {
+								result.Error = reason
+							} else {
+								result.OK = true
+							}
+							b, _ := json.Marshal(result)
+							var msg map[string]any
+							_ = json.Unmarshal(b, &msg)
+							select {
+							case uiMessages <- msg:
+							case <-ctx.Done():
+							}
+						}(m)
+						continue
+					}
 					if !s.session.ViewerHasControl(id) {
 						continue
 					}
@@ -359,7 +422,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	var fileTick <-chan time.Time
 	var lastFileChooser []byte
-	if hasFileAttach {
+	if hasChooser {
 		t := time.NewTicker(targetPollPeriod)
 		defer t.Stop()
 		fileTick = t.C
@@ -416,7 +479,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	// when they differ from the last frame sent (always once, so a viewer
 	// learns the node supports attach).
 	sendFileChooser := func() bool {
-		msg, ok := fsess.FileChooser(id)
+		msg, ok := csess.FileChooser(id)
 		if !ok {
 			msg = FileChooserMessage{Type: FileChooserType, Staged: []StagedFileInfo{}}
 		}
@@ -431,9 +494,34 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		lastFileChooser = b
 		return true
 	}
-	if hasFileAttach && !sendFileChooser() {
+	if hasChooser && !sendFileChooser() {
 		return
 	}
+	var lastDialog []byte
+	sendDialog := func() bool {
+		msg := DialogMessage{Type: DialogType}
+		if c := current.Load(); c != nil {
+			msg = c.dialogSnapshot()
+		}
+		b, merr := json.Marshal(msg)
+		if !msg.Pending && len(lastDialog) == 0 {
+			return true
+		}
+		if merr != nil || bytes.Equal(b, lastDialog) {
+			return true
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			return false
+		}
+		lastDialog = b
+		return true
+	}
+	if !sendDialog() {
+		return
+	}
+	dialogTick := time.NewTicker(200 * time.Millisecond)
+	defer dialogTick.Stop()
 	lastCaptureAvailable := true
 	sendCaptureState := func() bool {
 		c := current.Load()
@@ -472,6 +560,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			// reach the refused page while the write is in flight.
 			holder.advance()
 			if old := current.Swap(nil); old != nil {
+				old.dismissDialog()
 				old.stopScreencast()
 				old.Close()
 			}
@@ -485,6 +574,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			// mask pass leaves the viewer waiting rather than on the old page.
 			epoch = holder.advance()
 			if old := current.Swap(nil); old != nil {
+				old.dismissDialog()
 				old.stopScreencast()
 				old.Close()
 			}
@@ -517,6 +607,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-captureTick.C:
 			if !sendCaptureState() {
+				return
+			}
+		case <-dialogTick.C:
+			if !sendDialog() {
 				return
 			}
 		case msg := <-uiMessages:
@@ -735,30 +829,55 @@ func (s *Server) guardLocalhost(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// localhostRequestAllowed guards the loopback listener against a web page in the
-// user's own browser (or a page inside the session) opening the stream. The
-// listeners share one mux, so the decision is per connection: a request whose
-// local address is loopback must carry no Origin and a Host of 127.0.0.1:<port>
-// or localhost:<port>. Any other local address (the mesh listener) is untouched.
-// A request with no recoverable local address fails closed (guard applies).
+// localhostRequestAllowed refuses browser-origin requests on every listener,
+// including a session browser whose bridge address differs from the mesh IP.
+// Origin-free requests on a loopback listener must have a Host of
+// 127.0.0.1:<port> or localhost:<port>. An Origin-free remote mesh peer is
+// accepted (the mesh is the trust boundary). A mesh listener dialed by the node
+// ITSELF (remote IP == local IP,
+// as a browser or a DNS-rebinding page on the node reaches it, citadel-cli#1872)
+// is treated like a loopback request. A request with no recoverable local
+// address -- missing, unparseable, or with a non-IP host -- fails closed (the
+// guard applies).
 func localhostRequestAllowed(r *http.Request) bool {
-	var port string
-	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
-		host, p, err := net.SplitHostPort(la.String())
-		if err == nil {
-			ip := net.ParseIP(host)
-			if ip == nil || !ip.IsLoopback() {
-				return true // mesh/VPN listener: unchanged
-			}
-			port = p
-		}
-	}
+	// Browser WebSockets always carry Origin. A container bridge source cannot
+	// be identified by comparing its remote address to the mesh listener IP.
 	if len(r.Header.Values("Origin")) > 0 {
 		return false
 	}
-	if port == "" {
-		return false
+	var la net.Addr
+	if v, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		la = v
+	}
+	if la != nil {
+		host, _, err := net.SplitHostPort(la.String())
+		if err == nil {
+			if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !isSelfDial(r, ip) {
+				return true // Origin-free remote mesh peer
+			}
+		}
+	}
+	// The guard applies: loopback listener, mesh listener dialed by the node
+	// itself, or a local address we cannot parse.
+	if la == nil {
+		return false // no local address: no port can be verified
+	}
+	_, port, err := net.SplitHostPort(la.String())
+	if err != nil {
+		return false // unparseable local address: fails closed
 	}
 	h := strings.ToLower(r.Host)
 	return h == "127.0.0.1:"+port || h == "localhost:"+port
+}
+
+// isSelfDial reports whether the request's remote IP equals ip -- the peer is
+// the node itself, not a remote mesh peer. An unparseable RemoteAddr is not a
+// self-dial (real requests always carry one).
+func isSelfDial(r *http.Request, ip net.IP) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	remote := net.ParseIP(host)
+	return remote != nil && remote.Equal(ip)
 }

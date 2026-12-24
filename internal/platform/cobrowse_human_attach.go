@@ -21,8 +21,10 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net/url"
 	"os"
 	"sort"
+	"strings"
 )
 
 // Human attach refusals. Each is a fixed reason; none carries a path, URL or
@@ -71,8 +73,67 @@ type StagedFileInfo struct {
 // FileAttachOffer is the pending chooser and the files the viewer may pick.
 type FileAttachOffer struct {
 	BackendNodeID int
+	ChooserID     uint64
+	TargetID      string
+	FrameURL      string
+	FrameOrigin   string
 	Multiple      bool
 	Staged        []StagedFileInfo
+}
+
+// AIFileChooserOffer exposes only a verified chooser to the authenticated
+// viewer. It does not grant the viewer a file-attach action: an AI-driven fill
+// still needs the separately approved set_file_input job.
+func (m *CobrowseSessionManager) AIFileChooserOffer(id string) (FileAttachOffer, bool) {
+	if !m.filesPermitted() {
+		return FileAttachOffer{}, false
+	}
+	s, err := m.sessionForAction(id)
+	if err != nil {
+		return FileAttachOffer{}, false
+	}
+	s.mu.Lock()
+	p := s.chooser
+	var bound FileChooserPending
+	if p != nil {
+		bound = *p
+	}
+	port := 0
+	if s.proc != nil {
+		port = s.proc.debugPort
+	}
+	ready := s.tracking && !s.watchStopped && p != nil && s.watchTarget == bound.TargetID &&
+		bound.TargetID != "" && bound.ChooserID != 0 && bound.BackendNodeID > 0 &&
+		bound.FrameID != "" && bound.FrameURL != "" && bound.LoaderID != "" && !bound.CrossSite &&
+		!s.explicitHandoff && port != 0
+	s.mu.Unlock()
+	origin := verifiedChooserOrigin(bound.FrameURL)
+	if !ready || origin == "" || !s.browserAlive(port) {
+		return FileAttachOffer{}, false
+	}
+	targets, err := m.Targets(id)
+	if err != nil || targets.Active != bound.TargetID {
+		return FileAttachOffer{}, false
+	}
+	s.mu.Lock()
+	still := s.chooser == p && s.watchTarget == bound.TargetID && !s.watchStopped && !s.explicitHandoff
+	s.mu.Unlock()
+	if !still || !m.filesPermitted() || !s.browserAlive(port) {
+		return FileAttachOffer{}, false
+	}
+	return FileAttachOffer{BackendNodeID: bound.BackendNodeID, ChooserID: bound.ChooserID,
+		TargetID: bound.TargetID, FrameURL: bound.FrameURL, FrameOrigin: origin,
+		Multiple: bound.Multiple}, true
+}
+
+// verifiedChooserOrigin accepts only an ordinary web frame origin.
+func verifiedChooserOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Hostname() == "" ||
+		(u.Scheme != "http" && u.Scheme != "https") || strings.Contains(raw, "\\") {
+		return ""
+	}
+	return originOf(raw)
 }
 
 // HumanFileAttachOffer reports the pending chooser and the staged files, only

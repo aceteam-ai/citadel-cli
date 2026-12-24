@@ -136,6 +136,11 @@ func (s *RedisSource) log(level, format string, args ...interface{}) {
 
 // Connect establishes connection to Redis.
 func (s *RedisSource) Connect(ctx context.Context) error {
+	for _, queue := range s.snapshotQueues() {
+		if isWorkerControlQueue(queue) {
+			return fmt.Errorf("worker control requires authenticated API transport")
+		}
+	}
 	// Use first queue as the "primary" for the client config (backwards compat)
 	s.primaryQueue = s.queueNames[0]
 	s.client = redisclient.NewClient(redisclient.ClientConfig{
@@ -211,6 +216,11 @@ func (s *RedisSource) getWake() *wakePump {
 // core used by both the poll-only path and the wakePump's blocking/non-blocking
 // closures.
 func (s *RedisSource) readOnce(ctx context.Context, blockMs int) (*Job, error) {
+	for _, queue := range s.snapshotQueues() {
+		if isWorkerControlQueue(queue) {
+			return nil, fmt.Errorf("worker control requires authenticated API transport")
+		}
+	}
 	queues := s.beginPoll(time.Now())
 	defer s.endPoll(queues)
 	if len(queues) == 0 {
@@ -520,12 +530,16 @@ func (s *RedisSource) nextMulti(ctx context.Context, queues []string, blockMs in
 // convertJob converts a redis.Job to a worker.Job.
 func (s *RedisSource) convertJob(rj *redisclient.Job) *Job {
 	job := &Job{
+		media:      rj.PrivateMediaPayload(),
 		ID:         rj.JobID,
 		Type:       rj.Type,
 		Payload:    rj.Payload,
 		RawPayload: bytes.Clone(rj.RawPayload),
 		Source:     "redis",
 		MessageID:  rj.MessageID,
+	}
+	if job.media == nil {
+		job.media = jobprivacy.CaptureMedia(rj.Type, rj.Payload, rj.RawPayload, rj.RawData)
 	}
 	// Extract rayId: check RawData first (top-level stream field), then payload
 	if rayID, ok := rj.RawData["rayId"].(string); ok && rayID != "" {
@@ -535,6 +549,10 @@ func (s *RedisSource) convertJob(rj *redisclient.Job) *Job {
 			job.RayID = rayID
 		}
 	}
+	if job.media != nil {
+		job.RayID = privateMediaRayID(job.media)
+	}
+	job.sealMedia()
 	return job
 }
 
@@ -561,7 +579,7 @@ func (s *RedisSource) Nack(ctx context.Context, job *Job, err error) error {
 		}
 		return nil
 	}
-	s.client.SetJobStatus(ctx, job.ID, "failed", jobprivacy.FailureData(job.Type, job.Payload, err, nil))
+	s.client.SetJobStatus(ctx, job.ID, "failed", jobprivacy.FailureData(job.Type, job.diagnosticPayload(), err, nil))
 	// Don't ACK - let it retry or go to DLQ on next read
 	return nil
 }
@@ -601,7 +619,7 @@ func (s *RedisSource) DeferHuddleTerminalIntent(ctx context.Context, job *Job, e
 // failures that will never succeed on retry (e.g. an unsupported job type),
 // preventing the message from being redelivered and re-failing forever.
 func (s *RedisSource) Fail(ctx context.Context, job *Job, err error, data map[string]any) error {
-	status := jobprivacy.FailureData(job.Type, job.Payload, err, data)
+	status := jobprivacy.FailureData(job.Type, job.diagnosticPayload(), err, data)
 	s.client.SetJobStatus(ctx, job.ID, "failed", status)
 	return s.ackDelivery(ctx, job.Type, job.Payload, job.SourceQueue, job.MessageID)
 }
@@ -641,6 +659,9 @@ func (s *RedisSource) QueueNames() []string {
 // A blank or already-present queue is ignored. Returns an error only if the
 // consumer group cannot be created.
 func (s *RedisSource) AddQueue(ctx context.Context, queue string) error {
+	if isWorkerControlQueue(queue) {
+		return fmt.Errorf("worker control requires authenticated API transport")
+	}
 	if s.config.PinnedQueue != "" && queue != s.config.PinnedQueue {
 		return fmt.Errorf("control worker cannot subscribe to another stream")
 	}

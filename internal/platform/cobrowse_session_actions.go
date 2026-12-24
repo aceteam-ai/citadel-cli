@@ -8,6 +8,7 @@ package platform
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -175,6 +176,12 @@ func (s *cobrowseSession) humanDrivingLocked() bool {
 	return s.explicitHandoff
 }
 
+// A handoff alone does not prove that a viewer is present. Only an attached
+// viewer with an explicit handoff may drive requests without effect approval.
+func (s *cobrowseSession) viewerHasControlLocked() bool {
+	return s.state == SessionAttached && s.explicitHandoff
+}
+
 // ViewerHasControl gates input arriving over the stream. The check is repeated
 // for every input message so handback takes effect with the viewer still open.
 func (m *CobrowseSessionManager) ViewerHasControl(id string) bool {
@@ -186,7 +193,7 @@ func (m *CobrowseSessionManager) ViewerHasControl(id string) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state == SessionAttached && s.explicitHandoff
+	return s.viewerHasControlLocked()
 }
 
 // markAction records when the agent last ran an action on this session. It is
@@ -428,13 +435,41 @@ func (m *CobrowseSessionManager) sessionForAction(id string) (*cobrowseSession, 
 	return s, nil
 }
 
+// sessionForEffectAction resolves a session for an action that can send input
+// or start a request. A held-effects session that reported a coverage gap
+// refuses every such action, not only the guarded click.
+func (m *CobrowseSessionManager) sessionForEffectAction(id string) (*cobrowseSession, error) {
+	s, err := m.sessionForAction(id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.effectGapRefusal(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *cobrowseSession) effectGapRefusal() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.effectWanted && s.effectGap {
+		if s.effectGapReason != "" {
+			return fmt.Errorf("%w: %s", ErrEffectGuardGap, s.effectGapReason)
+		}
+		return ErrEffectGuardGap
+	}
+	return nil
+}
+
+var errNavigationOutcomeUnknown = errors.New("navigation was sent, but control left the agent before its outcome could be read")
+
 // Navigate drives one session's browser to a URL. Refused while the session is
 // handed off to a human (ErrHandedOff).
 func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus, error) {
 	if err := ValidateCobrowseURL(url); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -463,8 +498,45 @@ func (m *CobrowseSessionManager) Navigate(id, url string) (CobrowseSessionStatus
 	if err := p.check(); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	if _, err := p.cdp("Page.navigate", map[string]any{"url": url}); err != nil {
-		return CobrowseSessionStatus{}, err
+	if p.refused {
+		// Navigation away is the only command allowed on a refused page.
+		// Subscribing to its dialog events would expose that page's contents.
+		s.noteEffectDispatch()
+		if _, err := p.cdp("Page.navigate", map[string]any{"url": url}); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), CobrowseActionDeadline)
+		defer cancel()
+		conn, err := openCDPConn(ctx, p)
+		if err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		defer conn.Close()
+		if err := conn.enableDialogGuard(ctx, s.viewerAttached); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		if err := s.fence(ctx, p); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		s.noteEffectDispatch()
+		if _, err := conn.Call("Page.navigate", map[string]any{"url": url}); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		if err := s.driverFence(p); err != nil {
+			// Navigation was already sent. Do not read the page after handoff,
+			// and do not return a refusal that implies nothing was dispatched.
+			eff := ActionEffects{Dispatched: true, Unknown: true}
+			st := s.statusNoProbe()
+			done := false
+			st.Done, st.Effects = &done, &eff
+			return st, &ActionIncompleteError{Action: "navigate", Effects: eff, Status: st, Cause: errNavigationOutcomeUnknown}
+		}
+		// A beforeunload event can follow Page.navigate's response. Read one
+		// more command before reporting success so it can be dismissed.
+		if _, err := conn.Call("Page.getFrameTree", nil); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
 	}
 	if p.refused {
 		// Nothing is read from the refused page. Wait for the browser to report
@@ -606,7 +678,35 @@ func (m *CobrowseSessionManager) ScreenshotStatus(id string) (string, CobrowseSe
 // in, but this also refuses a call that supplies neither, so a direct caller
 // gets the same clear error rather than a confusing CDP failure.
 func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (CobrowseSessionStatus, error) {
-	s, err := m.sessionForAction(id)
+	return m.click(id, "", selector, x, y, "", false)
+}
+
+func (m *CobrowseSessionManager) ClickFrame(id, frame, selector string) (CobrowseSessionStatus, error) {
+	return m.click(id, frame, selector, nil, nil, "", false)
+}
+
+// ClickGuarded refuses unless the live target still matches a prior probe.
+// The legacy Click path remains available for actions approved individually.
+func (m *CobrowseSessionManager) ClickGuarded(id, selector string, x, y *float64, expected string) (CobrowseSessionStatus, error) {
+	return m.click(id, "", selector, x, y, expected, true)
+}
+
+func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64, expected string, guarded bool) (CobrowseSessionStatus, error) {
+	if err := validateActionFrame(frame); err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	if frame != "" && (selector == "" || x != nil || y != nil || guarded) {
+		return CobrowseSessionStatus{}, ErrTargetChanged
+	}
+	if guarded {
+		if len(expected) != 64 {
+			return CobrowseSessionStatus{}, ErrTargetChanged
+		}
+		if _, err := hex.DecodeString(expected); err != nil {
+			return CobrowseSessionStatus{}, ErrTargetChanged
+		}
+	}
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -621,14 +721,42 @@ func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (Cobr
 	}
 	st, err := s.runAction(b, p, "click", func(r *actionRun) error {
 		var cx, cy float64
+		var selectedFrame actionFrame
 		if selector != "" {
-			var err error
-			cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
-			if err != nil {
-				return err
+			if !guarded {
+				var err error
+				if frame != "" {
+					selectedFrame, err = prepareActionFrame(r.conn, frame)
+					if err == nil {
+						cx, cy, err = frameClickPoint(r.conn, selectedFrame, selector)
+					}
+				} else {
+					cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
+				}
+				if err != nil {
+					return err
+				}
 			}
 		} else {
 			cx, cy = *x, *y
+		}
+		probe := TargetProbe{Kind: "click", Selector: selector, X: x, Y: y}
+		targetKey := fmt.Sprintf("%d/%s/%s", p.port, p.id, p.ws)
+		checkTarget := func() (TargetInfo, error) {
+			info, probeErr := inspectTargetCachedOn(r.conn, TargetProbe{
+				Kind: probe.Kind, Selector: probe.Selector, X: probe.X, Y: probe.Y,
+			}, r.fence, &s.formWorld, targetKey)
+			if probeErr != nil || !info.Resolved || !info.GuardPoint || info.GuardToken != expected {
+				return TargetInfo{}, ErrTargetChanged
+			}
+			return info, nil
+		}
+		if guarded {
+			info, err := checkTarget()
+			if err != nil {
+				return err
+			}
+			cx, cy = info.GuardX, info.GuardY
 		}
 		// Selector settling awaits page JavaScript, during which a human can
 		// take control or the active page can change. The final fence checks
@@ -638,7 +766,19 @@ func (m *CobrowseSessionManager) Click(id, selector string, x, y *float64) (Cobr
 			return err
 		}
 		r.eff.Dispatched = true
-		if err := r.clickSequence(cx, cy); err != nil {
+		var beforePress func() (float64, float64, error)
+		if guarded {
+			beforePress = func() (float64, float64, error) {
+				info, err := checkTarget()
+				return info.GuardX, info.GuardY, err
+			}
+		} else if frame != "" {
+			beforePress = func() (float64, float64, error) {
+				return frameClickPoint(r.conn, selectedFrame, selector)
+			}
+		}
+		r.s.noteEffectDispatch()
+		if err := r.clickSequenceWithCheck(cx, cy, beforePress); err != nil {
 			return err
 		}
 		r.eff.Clicked = true
@@ -663,7 +803,7 @@ func (m *CobrowseSessionManager) Type(id, text string) (CobrowseSessionStatus, e
 // not receive forwarded CDP mouse clicks, so mouse coordinates cannot choose
 // an option reliably. The native setter and bubbling events update React forms.
 func (m *CobrowseSessionManager) Select(id, selector, value, label string) (SelectResult, error) {
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return SelectResult{}, err
 	}
@@ -671,7 +811,19 @@ func (m *CobrowseSessionManager) Select(id, selector, value, label string) (Sele
 	if err != nil {
 		return SelectResult{}, err
 	}
-	expr := fmt.Sprintf(`(function(){
+	expr := selectExpression(selector, value, label)
+	if err := p.check(); err != nil {
+		return SelectResult{}, err
+	}
+	result, err := runtimeEvaluate(p, expr)
+	if err != nil {
+		return SelectResult{}, err
+	}
+	return decodeSelectResult(result)
+}
+
+func selectExpression(selector, value, label string) string {
+	return fmt.Sprintf(`(function(){
 		const el = document.querySelector(%s);
 		if (!(el instanceof HTMLSelectElement)) return {error: "selector does not match a select"};
 		const options = Array.from(el.options);
@@ -683,13 +835,9 @@ func (m *CobrowseSessionManager) Select(id, selector, value, label string) (Sele
 		el.dispatchEvent(new Event("change", {bubbles: true}));
 		return {value: el.value, label: el.selectedOptions[0]?.label || ""};
 	})()`, jsStringLiteral(selector), jsStringLiteral(value), jsStringLiteral(value), jsStringLiteral(label))
-	if err := p.check(); err != nil {
-		return SelectResult{}, err
-	}
-	result, err := runtimeEvaluate(p, expr)
-	if err != nil {
-		return SelectResult{}, err
-	}
+}
+
+func decodeSelectResult(result any) (SelectResult, error) {
 	obj, ok := result.(map[string]any)
 	if !ok {
 		return SelectResult{}, fmt.Errorf("select returned no result")
@@ -747,7 +895,7 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 	if math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
 		return CobrowseSessionStatus{}, fmt.Errorf("scroll deltas must be finite")
 	}
-	s, err := m.sessionForAction(id)
+	s, err := m.sessionForEffectAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -760,29 +908,113 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 	if selector == "" && (x == nil || y == nil) {
 		return CobrowseSessionStatus{}, fmt.Errorf("scroll requires selector or x and y")
 	}
+	var before, after scrollPosition
 	st, err := s.runAction(b, p, "scroll", func(r *actionRun) error {
-		var cx, cy float64
-		if selector != "" {
-			var err error
-			cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
-			if err != nil {
-				return err
-			}
-		} else {
-			cx, cy = *x, *y
+		var err error
+		before, err = scrollPositionOn(r.conn, selector, x, y, false)
+		if err != nil {
+			return err
+		}
+		if !before.scrollable {
+			after = before
+			return nil
 		}
 		if err := r.fence(); err != nil {
 			return err
 		}
 		r.eff.Dispatched = true
-		_, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": cx, "y": cy, "deltaX": dx, "deltaY": dy})
+		if _, err := r.conn.Call("Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": before.x, "y": before.y, "deltaX": dx, "deltaY": dy}); err != nil {
+			return err
+		}
+		if err := r.fence(); err != nil {
+			// Input has already been dispatched. Preserve an unknown partial
+			// outcome instead of reclassifying it as an untouched refusal.
+			return fmt.Errorf("scroll read-back unavailable after input")
+		}
+		after, err = scrollPositionOn(r.conn, selector, x, y, true)
 		return err
 	})
 	if err != nil {
 		return st, err
 	}
+	moved := before.top != after.top || before.left != after.left
+	st.Moved, st.ScrollTop = &moved, &after.top
 	s.markAction()
 	return st, nil
+}
+
+type scrollPosition struct {
+	x, y, top, left float64
+	scrollable      bool
+}
+
+// scrollPositionOn chooses the nearest scrollable ancestor under the pointer
+// or containing the selector. A selector with no scroll container does not
+// silently scroll the page beneath a dialog.
+func scrollPositionOn(c cdpCaller, selector string, x, y *float64, settle bool) (scrollPosition, error) {
+	px, py := 0.0, 0.0
+	if x != nil && y != nil {
+		px, py = *x, *y
+	}
+	wait := ""
+	if settle {
+		wait = "await new Promise(resolve => setTimeout(resolve, 80));"
+	}
+	expr := fmt.Sprintf(`(async function(){
+		%s
+		const chosen = %s ? document.querySelector(%s) : document.elementFromPoint(%g, %g);
+		if (!chosen) return {error: "scroll target not found"};
+		let el = chosen;
+		while (el) {
+			const style = getComputedStyle(el);
+			if ((el.scrollHeight > el.clientHeight && /^(auto|scroll|overlay)$/.test(style.overflowY)) ||
+				(el.scrollWidth > el.clientWidth && /^(auto|scroll|overlay)$/.test(style.overflowX))) break;
+			el = el.parentElement;
+		}
+		if (!el && !%s) el = document.scrollingElement;
+		if (!el) return {x: %g, y: %g, top: 0, left: 0, scrollable: false};
+		const r = el.getBoundingClientRect();
+		return {x: %s ? Math.max(0, Math.min(innerWidth-1, r.left+r.width/2)) : %g,
+			y: %s ? Math.max(0, Math.min(innerHeight-1, r.top+r.height/2)) : %g,
+			top: el.scrollTop, left: el.scrollLeft, scrollable: true};
+	})()`, wait, jsStringLiteral(selector), jsStringLiteral(selector), px, py,
+		jsStringLiteral(selector), px, py, jsStringLiteral(selector), px, jsStringLiteral(selector), py)
+	value, err := evaluateOn(c, expr, true)
+	if err != nil {
+		return scrollPosition{}, err
+	}
+	obj, ok := value.(map[string]any)
+	if !ok {
+		return scrollPosition{}, fmt.Errorf("scroll returned no target position")
+	}
+	if problem, _ := obj["error"].(string); problem != "" {
+		return scrollPosition{}, fmt.Errorf("scroll: %s", problem)
+	}
+	read := func(key string) (float64, error) {
+		v, ok := obj[key].(float64)
+		if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, fmt.Errorf("scroll returned invalid %s", key)
+		}
+		return v, nil
+	}
+	var out scrollPosition
+	if out.x, err = read("x"); err != nil {
+		return scrollPosition{}, err
+	}
+	if out.y, err = read("y"); err != nil {
+		return scrollPosition{}, err
+	}
+	if out.top, err = read("top"); err != nil {
+		return scrollPosition{}, err
+	}
+	if out.left, err = read("left"); err != nil {
+		return scrollPosition{}, err
+	}
+	out.scrollable, ok = obj["scrollable"].(bool)
+	if !ok {
+		return scrollPosition{}, fmt.Errorf("scroll returned no scrollable flag")
+	}
+	return out, nil
 }
 
 // Extract reads the text content (and, optionally, named attribute values) of
@@ -831,7 +1063,11 @@ func (m *CobrowseSessionManager) Handoff(id string) (CobrowseSessionStatus, erro
 		return CobrowseSessionStatus{}, ErrNotStarted
 	}
 	s.explicitHandoff = true
+	w := s.effectWatcher
 	s.mu.Unlock()
+	if w != nil {
+		w.denyHeld()
+	}
 	s.persistRecord()
 	return s.status(), nil
 }
@@ -994,12 +1230,24 @@ func extractElement(p pin, selector string, attrNames []string) (ExtractResult, 
 // the job stream whole. Text is taken first, then attributes in the caller's
 // order. A password field's value is refused before anything is read.
 func extractElementBounded(p pin, selector string, attrNames []string, maxChars int) (ExtractResult, error) {
+	expr, err := boundedExtractExpression(selector, attrNames, maxChars)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	val, err := runtimeEvaluate(p, expr)
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	return decodeExtractValue(selector, val)
+}
+
+func boundedExtractExpression(selector string, attrNames []string, maxChars int) (string, error) {
 	if attrNames == nil {
 		attrNames = []string{}
 	}
 	attrsJSON, err := json.Marshal(attrNames)
 	if err != nil {
-		return ExtractResult{}, err
+		return "", err
 	}
 	expr := fmt.Sprintf(`(function(){
 		var el = document.querySelector(%s);
@@ -1034,12 +1282,7 @@ func extractElementBounded(p pin, selector string, attrNames []string, maxChars 
 		}
 		return {text: text, attrs: attrs, truncated: truncated};
 	})()`, jsStringLiteral(selector), string(attrsJSON), maxChars)
-
-	val, err := runtimeEvaluate(p, expr)
-	if err != nil {
-		return ExtractResult{}, err
-	}
-	return decodeExtractValue(selector, val)
+	return expr, nil
 }
 
 // decodeExtractValue turns the page's extract object into an ExtractResult. The

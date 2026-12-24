@@ -234,6 +234,12 @@ func connectWithBackoff(ctx context.Context, source apiConnector) error {
 // retry_after honored in full, ctx-aware chunked sleeps -- without its failures
 // reading as control-plane failures in the journal. One scheme, one place.
 func connectWithBackoffLabeled(ctx context.Context, label string, source apiConnector) error {
+	return connectWithBackoffLabeledAndLog(ctx, label, source, Log)
+}
+
+// The per-call logger keeps the actual retry-loop diagnostics testable without
+// opening the CLI's persistent log or changing process-global logging hooks.
+func connectWithBackoffLabeledAndLog(ctx context.Context, label string, source apiConnector, logf func(string, ...interface{})) error {
 	backoff := connectBackoffInitial
 	attempt := 0
 	authReported := false
@@ -246,7 +252,7 @@ func connectWithBackoffLabeled(ctx context.Context, label string, source apiConn
 		err := source.Connect(ctx)
 		if err == nil {
 			if attempt > 1 {
-				Log("connected to %s after %d attempt(s)", label, attempt)
+				logf("connected to %s after %d attempt(s)", label, attempt)
 			}
 			return nil
 		}
@@ -282,8 +288,8 @@ func connectWithBackoffLabeled(ctx context.Context, label string, source apiConn
 				wait = backoff
 			}
 			backoff = connectBackoffInitial
-			Log("%s rate limited (limit=%d window=%q); honoring server backoff of %s before retry: %v",
-				label, rle.Limit, rle.Window, wait, err)
+			logf("%s rate limited (limit=%d); honoring server backoff of %s before retry: %v",
+				label, rle.Limit, wait, err)
 			if !sleepUntilCtx(ctx, time.Now().Add(wait)) {
 				return ctx.Err()
 			}
@@ -292,7 +298,7 @@ func connectWithBackoffLabeled(ctx context.Context, label string, source apiConn
 
 		// Generic transient failure: exponential backoff with jitter.
 		sleep := jitter(backoff)
-		Log("%s connect failed (attempt %d), retrying in %s: %v", label, attempt, sleep, err)
+		logf("%s connect failed (attempt %d), retrying in %s: %v", label, attempt, sleep, err)
 		backoff *= 2
 		if backoff > connectBackoffMax {
 			backoff = connectBackoffMax
@@ -899,6 +905,11 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	// Load device config from file
 	deviceConfig := getDeviceConfigFromFile()
+	// Keep persisted identity separate from worker-config queue fallbacks.
+	localControlOrgID := ""
+	if deviceConfig != nil {
+		localControlOrgID = deviceConfig.OrgID
+	}
 	role, roleErr := resolveWorkerRole(deviceConfig, workRole)
 	if roleErr != nil {
 		fmt.Fprintln(os.Stderr, "Error:", roleErr)
@@ -985,6 +996,9 @@ func runWork(cmd *cobra.Command, args []string) {
 	// the reconcile loop (and its Health tracker) is constructed further down,
 	// so an unsynchronized plain var would race that later Store.
 	var nodeReconcileHealth atomic.Pointer[reconcile.HealthTracker]
+	// The job runner is created after the status callback starts the pull loop.
+	// Keep its nudge target behind the same atomic publication boundary.
+	var nodeReconcileLoop atomic.Pointer[reconcile.Loop]
 	// nodeRunner is the worker Runner (citadel-cli#908), constructed much later
 	// in this function (after the collector and status-publisher goroutines are
 	// already running). Same atomic-pointer reasoning as nodeSwapManager above:
@@ -1739,6 +1753,15 @@ func runWork(cmd *cobra.Command, args []string) {
 	integrationHealthFn := func() []status.IntegrationHealth {
 		return integrationMonitorState.health()
 	}
+	// CI runner role block (citadel-cli#1536). The controller is created
+	// later, once the device-authed client and node ID are known, so read it
+	// through the package pointer at collection time.
+	ciStatusFn := func() *status.CIStatus {
+		if c := ciController(); c != nil {
+			return ciStatusFrom(c.Snapshot())
+		}
+		return nil
+	}
 	// Pairing-display capability probe for the heartbeat (citadel-cli#659
 	// P0): can this node render a platform-pushed node:exec pairing code
 	// right now? Independent of the pairingdisplay.Manager singleton's
@@ -1828,6 +1851,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			AppPods:             appPodListings,
 			SandboxedModules:    sandboxedModuleCapability,
 			NVRHealth:           nvrHealthFn,
+			CIStatus:            ciStatusFn,
 			// The status process may run as a different user than an interactive
 			// invoker. Advertise the same machine-level policy the worker enforces.
 			PermissionsProvider: loadNodePermissions,
@@ -2024,6 +2048,7 @@ func runWork(cmd *cobra.Command, args []string) {
 
 		statusServer := status.NewServer(serverCfg, collector)
 		controlTLSProvider = statusServer.ControlTLS
+		registerCobrowseStageControlRoute(statusServer)
 
 		// Start the vendor-agents probe now that a pull surface exists (aceteam
 		// #8993 S2): async startup probe + hourly timer (CITADEL_AGENTS_PROBE_
@@ -2203,6 +2228,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				AppPods:               appPodListings,
 				SandboxedModules:      sandboxedModuleCapability,
 				NVRHealth:             nvrHealthFn,
+				CIStatus:              ciStatusFn,
 				PermissionsProvider:   loadNodePermissions,
 				DocumentParseDefault:  nodeDocumentParseDefault,
 			})
@@ -2279,7 +2305,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				// nodestate.Emitter.reportOnce's doc comment.
 				if emitter := nodestate.New(nodestate.Config{
 					Poster:          apiSource.Client(),
-					Inspector:       nodestate.DockerInspector(),
+					Inspector:       newCIAwareInspector(nodestate.DockerInspector()),
 					BridgeEndpoints: bridgeEndpoints,
 					ConfigDir:       platform.ConfigDir(),
 					NodeID:          headscaleNodeID,
@@ -2305,7 +2331,17 @@ func runWork(cmd *cobra.Command, args []string) {
 				// report path is symmetric: the node-state worker re-resolves the
 				// reported id via `get_node_info`, which accepts the numeric ID, so
 				// reporting the numeric ID keys `node_module_state` correctly too.
+				// CI runner role controller (citadel-cli#1536). Wired here, beside
+				// the converge loop, because it needs the same device-authed client
+				// and Headscale node ID (the broker keys by node). On a node without
+				// the ci-runner module it reads the lockfile once per pass and
+				// reports nothing.
+				startCIRunnerController(ctx, apiSource.Client(), headscaleNodeID, func(format string, args ...any) {
+					fmt.Printf("   - "+format+"\n", args...)
+				})
+
 				if loop := newReconcileLoop(apiSource.Client(), headscaleNodeID, bridgeEndpoints); loop != nil {
+					nodeReconcileLoop.Store(loop)
 					// Publish the loop's HealthTracker for the heartbeat
 					// (citadel-cli#742) BEFORE Run starts, so the very first pass's
 					// outcome is already visible to reconcileHealthFn.
@@ -2662,6 +2698,11 @@ func runWork(cmd *cobra.Command, args []string) {
 	// not connected to the AceTeam Network. Never fails the worker.
 	startEgressRelay(ctx)
 
+	// Supervise the stream host (citadel-cli#1353) while the Streams
+	// permission is on and a definition is in the local store. Never fails
+	// the worker; stops the host within one check when Streams turns off.
+	startStreamSupervisor(ctx)
+
 	// Dispatched work signs its receipts with the SAME machine-convergent node
 	// identity the AEP chat receipt + CSR path use (aceteam#10876 C7 / #1287).
 	// Constructed ONCE here, above the gateway block, so the serving-side borrow
@@ -2860,9 +2901,10 @@ func runWork(cmd *cobra.Command, args []string) {
 			return store.Snapshot(), cacheindex.DefaultCacheRoot()
 		})
 
-		// Peer-service borrowing — serving side (citadel-cli#1289). Opt-in
-		// (CITADEL_BORROW_SERVE, default OFF): when enabled, a same-owner mesh peer
-		// (or the platform infra identity) can borrow a loopback service
+		// Peer-service borrowing, serving side (citadel-cli#1289). Opt-in through
+		// borrow-serve.yaml (the deprecated CITADEL_BORROW_SERVE env var is honoured
+		// for one release when the file does not set it; default OFF): when enabled,
+		// a same-owner mesh peer (or the platform infra identity) can borrow a loopback service
 		// (embedding -> TEI, transcription -> whisper) over this same gateway, with
 		// a signed serving work receipt + work record. Reuses the mesh resolver +
 		// the machine-convergent signer wired above; the platform allowlist is the
@@ -2870,7 +2912,19 @@ func runWork(cmd *cobra.Command, args []string) {
 		// honor. A nil usage store leaves serving signing intact (still fails closed
 		// when unsigned) but writes no local ledger row. When off, SetBorrowServer
 		// is not called, so the /borrow/ routes are never registered.
-		if borrowServeEnabled() {
+		// Batch-class peer compute calls (aceteam#16045 S5) yield to the node's own
+		// dispatched work as well as to interactive gateway calls: while any worker
+		// job is in flight, a batch call is shed with 429 and the caller backs off.
+		gw.SetBatchBusyProbe(func() bool { return workerState.Snapshot().InFlight > 0 })
+
+		borrowOn, borrowSource := borrowServeEnabled(network.GetNodeConfigDir())
+		switch borrowSource {
+		case config.BorrowServeSourceEnv:
+			fmt.Printf("   - Peer-service borrowing: %s is deprecated; set enabled in %s instead (the file wins when set)\n", config.BorrowServeEnvVar, config.BorrowServeFile)
+		case config.BorrowServeSourceInvalid:
+			fmt.Printf("   - Peer-service borrowing: %s is unreadable or malformed; serving stays OFF\n", config.BorrowServeFile)
+		}
+		if borrowOn {
 			var borrowInsertUsage func(usage.UsageRecord) error
 			if usageStore != nil {
 				borrowInsertUsage = func(r usage.UsageRecord) error { return usageStore.Insert(r) }
@@ -3000,7 +3054,9 @@ func runWork(cmd *cobra.Command, args []string) {
 	meshChatHandler := newMeshClientHandler(meshGatewayPortFor(loadMeshChatQuiet(meshChatCfgDir)))
 	startMeshChatClientSocket(ctx, meshChatCfgDir, meshChatHandler, Log)
 	// Per-lane loopback HTTP endpoints (client_http), same lifecycle and handler.
-	startMeshChatClientHTTP(ctx, meshChatCfgDir, meshChatHandler, nil, Log)
+	// They share the reservation handler so a model this node has evicted answers
+	// 503/model_held instead of forwarding into a dead peer engine (#2368).
+	startMeshChatClientHTTPWithHold(ctx, meshChatCfgDir, meshChatHandler, nil, Log, modelHoldLookup(reservationHandler))
 
 	// Start usage syncer if store is available
 	if usageStore != nil {
@@ -3053,6 +3109,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		ShellVerifyPasscode:       nodePasscodeVerifier,
 		DesktopDisabled:           !workPerms.Desktop,
 		DesktopEnabled:            nodeDesktopEnabled,
+		SetupPostureEnabled:       func() bool { return setupPostureHolds(nodePermissionsDir()) },
 		DesktopPasscodeState:      nodePasscodeState,
 		ShellPasscodeState:        nodePasscodeState,
 		PasscodeThrottle:          nodePasscodeThrottle,
@@ -3119,6 +3176,8 @@ func runWork(cmd *cobra.Command, args []string) {
 		// the same convergent identity the handler-signed path uses above.
 		WorkReceiptSigner: workReceiptSigner,
 		WorkReceiptNodeID: workReceiptNodeID,
+		// Batched inference limits from citadel.yaml (aceteam-ai/aceteam#16052 C1).
+		InferenceConcurrency: manifestInferenceConcurrency(workManifest),
 	})
 	// Publish the runner so the heartbeat's laneActivityFn (running on the
 	// already-started status-publisher goroutines) can read its lane activity.
@@ -3137,6 +3196,10 @@ func runWork(cmd *cobra.Command, args []string) {
 	// Shared with the control-center TUI via registerPrivilegedNodeJobHandlers so a
 	// control-center-only node handles the same privileged set.
 	registerPrivilegedNodeJobHandlers(runner, nodeJobOpts)
+	registerWorkReconcileNudge(runner, nodeJobOpts.OrgID, nodeReconcileLoop.Load)
+	if workerLockHeld {
+		defer startWorkerControl(ctx, source, localControlOrgID, nodeJobOpts)()
+	}
 	go runLocalFlowCleanupReconciler(ctx, liveLocalFlowDeps(), time.Minute, func(err error) {
 		Log("local Flow container cleanup pending: %v", err)
 	})
@@ -3297,7 +3360,7 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 				fullComposePath, err := platform.ValidatePathWithinDir(configDir, service.ComposeFile)
 				if err == nil {
 					err = withLocalServiceStartGuard(configDir, service.Name, func() error {
-						return startServiceForHost(service.Name, fullComposePath, once, adopt)
+						return startServiceForHostUnattended(service.Name, fullComposePath, once, adopt)
 					})
 				}
 				var unavailable *cudaServiceUnavailableError
@@ -3356,7 +3419,7 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			fmt.Printf("   - Starting %s...\n", service.Name)
 			launched := false
 			if err := withLocalServiceStartGuard(configDir, service.Name, func() error {
-				return startServiceForHost(service.Name, fullComposePath, once, adopt, func() { launched = true })
+				return startServiceForHostUnattended(service.Name, fullComposePath, once, adopt, func() { launched = true })
 			}); err != nil {
 				// A GPU admission refusal leaves this one service down by
 				// design: a skip, not a failure.
@@ -4232,10 +4295,14 @@ type DeviceConfig struct {
 	DeviceAPIToken string            `yaml:"device_api_token"`
 	APIBaseURL     string            `yaml:"api_base_url"`
 	OrgID          string            `yaml:"org_id"`
-	OrgName        string            `yaml:"org_name"`
-	RedisURL       string            `yaml:"redis_url"`
-	UserEmail      string            `yaml:"user_email"`
-	UserName       string            `yaml:"user_name"`
+	// OwnerUserID is the local owner pin SESSION_SEARCH requires. Enrollment
+	// does not write it yet, so it is set by the node operator; a config
+	// without it refuses every remote session search.
+	OwnerUserID string `yaml:"owner_user_id,omitempty"`
+	OrgName     string `yaml:"org_name"`
+	RedisURL    string `yaml:"redis_url"`
+	UserEmail   string `yaml:"user_email"`
+	UserName    string `yaml:"user_name"`
 	// AceteamAPIKey is an optional user act_ API key for surfaces the
 	// device token cannot reach (Team Chat, MCP). Set manually by the user;
 	// device auth never writes it. See aceteam-ai/citadel-cli#495.
@@ -4259,6 +4326,15 @@ type DeviceConfig struct {
 	BrowserSlots      int    `yaml:"browser_slots"`
 	BrowserAppliance  bool   `yaml:"browser_appliance"`
 	BrowserWindowSize string `yaml:"browser_window_size"`
+}
+
+// sessionSearchPinnedOwner reads the owner pin without mutating the device
+// config. The handler refuses an empty or malformed value.
+func sessionSearchPinnedOwner(dc *DeviceConfig) string {
+	if dc == nil {
+		return ""
+	}
+	return dc.OwnerUserID
 }
 
 // getDeviceConfigFromFile reads device authentication config from the

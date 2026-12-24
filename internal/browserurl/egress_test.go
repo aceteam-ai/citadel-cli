@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -21,6 +22,138 @@ func testResolver(m map[string]string) Resolver {
 			return nil, fmt.Errorf("no such host %s", host)
 		}
 		return []netip.Addr{netip.MustParseAddr(a)}, nil
+	}
+}
+
+func TestEgressGuardHoldsTrafficUntilArmed(t *testing.T) {
+	var hits atomic.Int64
+	fix := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); w.WriteHeader(http.StatusNoContent) }))
+	defer fix.Close()
+	g, err := StartEgressGuardWithOptions(EgressGuardOptions{
+		HoldTraffic: true,
+		Resolve:     testResolver(map[string]string{"public.test": "203.0.113.10"}),
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, fix.Listener.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	pu, _ := url.Parse(g.ProxyURL())
+	c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{g.CanaryURL(), http.StatusNoContent},
+		{"http://public.test/submit", http.StatusForbidden},
+	} {
+		resp, err := c.Get(tc.raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("before arm %s: got %d, want %d", tc.raw, resp.StatusCode, tc.want)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("unarmed proxy sent %d requests", hits.Load())
+	}
+	conn, err := net.Dial("tcp", strings.TrimPrefix(g.ProxyURL(), "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(conn, "CONNECT public.test:443 HTTP/1.1\r\nHost: public.test:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	connect, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	_ = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = connect.Body.Close()
+	if connect.StatusCode != http.StatusForbidden || hits.Load() != 0 {
+		t.Fatalf("unarmed CONNECT: status=%d hits=%d", connect.StatusCode, hits.Load())
+	}
+	g.AllowTraffic()
+	resp, err := c.Get("http://public.test/submit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || hits.Load() != 1 {
+		t.Fatalf("armed proxy: status=%d hits=%d", resp.StatusCode, hits.Load())
+	}
+}
+
+func TestEffectProxyAllowsPrivateOnlyAfterArming(t *testing.T) {
+	var hits atomic.Int64
+	fix := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer fix.Close()
+	resolve := testResolver(map[string]string{"private.test": "10.0.0.7"})
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != "10.0.0.7:80" {
+			t.Errorf("unexpected dial %s", addr)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, fix.Listener.Addr().String())
+	}
+	for _, tc := range []struct {
+		name  string
+		allow bool
+		want  int
+	}{
+		{"public_only", false, http.StatusForbidden},
+		{"effect_proxy", true, http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := StartEgressGuardWithOptions(EgressGuardOptions{
+				Resolve: resolve, Dial: dial, HoldTraffic: true, AllowAllAddresses: tc.allow,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Close()
+			pu, _ := url.Parse(g.ProxyURL())
+			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
+			resp, err := client.Get("http://private.test/read")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden || hits.Load() != 0 {
+				t.Fatalf("unarmed request: status=%d hits=%d", resp.StatusCode, hits.Load())
+			}
+			g.AllowTraffic()
+			resp, err = client.Get("http://private.test/read")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("armed request: status=%d want=%d", resp.StatusCode, tc.want)
+			}
+		})
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("private upstream hits=%d, want 1", hits.Load())
+	}
+}
+
+func TestEffectProxyRefusesLoopToItsOwnListener(t *testing.T) {
+	g, err := StartEgressGuardWithOptions(EgressGuardOptions{AllowAllAddresses: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	ctx := context.Background()
+	_, err = g.guardedDial(ctx, "tcp", strings.TrimPrefix(g.ProxyURL(), "http://"))
+	if err != ErrEgressRefused {
+		t.Fatalf("self-proxy dial error = %v, want ErrEgressRefused", err)
 	}
 }
 

@@ -3,13 +3,16 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -197,7 +200,17 @@ func startService(serviceName, composeFilePath string, gpuCount ...func() int) e
 
 // launched is notified only after a successful compose-up, never for adoption
 // or an already-running shortcut. Boot uses it to record teardown ownership.
-func startServiceForHost(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), launched ...func()) (retErr error) {
+func startServiceForHost(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), launched ...func()) error {
+	return startServiceForHostMode(serviceName, composeFilePath, probe, adopt, false, launched...)
+}
+
+// Worker startup has no operator at stdin and must reconcile managed containers
+// without prompting. Explicit CLI starts retain the interactive confirmation.
+func startServiceForHostUnattended(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), launched ...func()) error {
+	return startServiceForHostMode(serviceName, composeFilePath, probe, adopt, true, launched...)
+}
+
+func startServiceForHostMode(serviceName, composeFilePath string, probe func() int, adopt func(string) (string, bool), unattended bool, launched ...func()) (retErr error) {
 	if adopted, err := serviceStartAdmissionForHost(serviceName, probe, adopt); adopted || err != nil {
 		return err
 	}
@@ -231,6 +244,9 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	if err := reconcileHostComposeForStart(serviceName, composeFilePath, platform.NvidiaGPUCountForCompose); err != nil {
 		return err
 	}
+	if err := ensureAuxFilesForStart(serviceName, composeFilePath); err != nil {
+		return err
+	}
 
 	// Warn (never refuse) when an embedded engine will be published on all
 	// interfaces (aceteam-ai/citadel-cli#1023) -- either an opt-in `bind: all` or
@@ -259,12 +275,9 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 
 	containerName := "citadel-" + serviceName
 
-	// forceRecreateForBindDrift is set when an already-running #1025 engine is
-	// found still published on all interfaces while its materialized template is
-	// loopback-only (aceteam-ai/citadel-cli#1030). It appends --force-recreate to
-	// the compose-up below so the loopback bind actually applies. See the running
-	// pre-flight branch and shouldRecreateForEngineBindDrift.
-	forceRecreateForBindDrift := false
+	// A running container is recreated through compose when its restart count
+	// rises or an old wildcard bind needs the loopback template applied.
+	recreateRunning := false
 
 	// Resolve the container runtime once (podman rootless preferred over docker;
 	// see catalog.SelectContainerRuntime) and drive every sub-command below
@@ -330,6 +343,13 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 			status := strings.TrimSpace(string(output))
 
 			if status == "running" {
+				// A container caught in a restart loop can look running for a
+				// moment. Sample the restart count twice before treating it as
+				// healthy during unattended worker reconciliation.
+				if unattended && managedContainerRestartCountRising(rt.EngineBin, containerName) {
+					fmt.Printf("   ♻️  Container %s is restarting; recreating it...\n", containerName)
+					recreateRunning = true
+				}
 				// One-time loopback-bind drift remediation (aceteam-ai/citadel-cli#1030):
 				// a node that took a #1025 binary via the re-exec auto-updater
 				// refreshed <svc>.yml on disk to the loopback template but left the
@@ -339,12 +359,13 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 				// on the #1025 engine set, the materialized file being loopback-only
 				// (loop guard), a live wildcard binding, and the
 				// CITADEL_COMPOSE_NO_RECREATE_ON_UPGRADE opt-out.
-				if shouldRecreateForEngineBindDrift(rt.EngineBin, serviceName, containerName, composeFilePath, bindEnv) {
+				if !recreateRunning && shouldRecreateForEngineBindDrift(rt.EngineBin, serviceName, containerName, composeFilePath, bindEnv) {
 					fmt.Printf("   ♻️  Container %s is published on all interfaces; recreating to apply the loopback bind...\n", containerName)
-					forceRecreateForBindDrift = true
+					recreateRunning = true
 					// Fall through to the compose-up below with --force-recreate.
-				} else {
-					// Container is already running - skip starting
+				}
+				if !recreateRunning {
+					// Container is already running - skip starting.
 					fmt.Printf("   ✅ Container %s is already running.\n", containerName)
 					return nil
 				}
@@ -353,8 +374,9 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 				// above falls through to the compose-up (with --force-recreate)
 				// instead of coming here, so a RUNNING container is never removed
 				// by this stale-container path.
-				if forceRecreate {
-					// Force mode: remove the old container and recreate
+				if forceRecreate || unattended {
+					// Worker startup and force mode remove the stale container
+					// without reading stdin; only an explicit start prompts.
 					fmt.Printf("   ♻️  Removing stale container %s...\n", containerName)
 					rmCmd := exec.Command(rt.EngineBin, "rm", "-f", containerName)
 					rmCmd.Run() // Ignore errors - container might already be gone
@@ -362,8 +384,12 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 					// Interactive mode: prompt user
 					fmt.Printf("   ⚠️  Container %s exists but is %s.\n", containerName, status)
 					fmt.Print("   Recreate container? (Y/n) ")
-					var response string
-					fmt.Scanln(&response)
+					response, err := bufio.NewReader(os.Stdin).ReadString('\n')
+					if errors.Is(err, io.EOF) && response == "" {
+						return fmt.Errorf("container %s needs recreation; run from an interactive terminal to confirm", containerName)
+					} else if err != nil && !errors.Is(err, io.EOF) {
+						return fmt.Errorf("read recreation confirmation: %w", err)
+					}
 					response = strings.TrimSpace(strings.ToLower(response))
 
 					if response != "" && response != "y" && response != "yes" {
@@ -437,9 +463,9 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	// derived from the ORIGINAL compose path, not actualComposePath -- on non-Linux
 	// the latter may be a GPU-stripped temp file in a different directory.
 	composeUpArgs := startServiceComposeArgs(composeFilePath, actualComposePath, rt.EngineBin)
-	if forceRecreateForBindDrift {
-		// Recreate the still-running container in place so the loopback publish
-		// applies. Graceful (compose stops then recreates) and on the sanctioned
+	if recreateRunning {
+		// Recreate the still-running container in place. Graceful (compose
+		// stops then recreates) and on the sanctioned
 		// compose path -- unlike a bare `docker rm -f`, which SIGKILLs a live
 		// engine and bypasses compose's stop.
 		composeUpArgs = append(composeUpArgs, "--force-recreate")
@@ -468,6 +494,25 @@ func startServiceForHost(serviceName, composeFilePath string, probe func() int, 
 	}
 	startOllamaPreload(serviceName, manifestSvc)
 	return nil
+}
+
+// managedContainerRestartCountRising checks a brief running state against a
+// second inspect. A stable nonzero restart count is not a restart loop.
+func managedContainerRestartCountRising(engineBin, containerName string) bool {
+	inspect := func() (int, error) {
+		out, err := exec.Command(engineBin, "inspect", "--format", "{{.RestartCount}}", containerName).Output()
+		if err != nil {
+			return 0, err
+		}
+		return strconv.Atoi(strings.TrimSpace(string(out)))
+	}
+	first, err := inspect()
+	if err != nil {
+		return false
+	}
+	time.Sleep(time.Second)
+	second, err := inspect()
+	return err == nil && second > first
 }
 
 type cudaServiceUnavailableError struct{ reason string }

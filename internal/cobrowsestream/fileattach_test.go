@@ -274,6 +274,66 @@ func TestManagerSessionOffersFileAttachOnlyToWiredNodeWideManager(t *testing.T) 
 	if _, ok := NewManagerSessionFrom(local).(FileAttachSession); ok {
 		t.Fatal("a tracking (local mode) manager must never offer file attach")
 	}
+	if _, ok := NewManagerSessionFrom(local).(FileChooserSession); !ok {
+		t.Fatal("a tracking manager must be able to report a read-only chooser")
+	}
+}
+
+// fakeChooserTargetSession has the shape of targetManagerSession: a page-tracking
+// session that reports a read-only chooser offer but cannot attach.
+type fakeChooserTargetSession struct {
+	*fakeTargetSession
+	offer FileChooserMessage
+}
+
+func (s *fakeChooserTargetSession) FileChooser(string) (FileChooserMessage, bool) {
+	return s.offer, true
+}
+
+// A page-tracking viewer gets the pending offer (chooser id, target id and the
+// full frame URL), and a file_attach input on that stream is ignored even from a
+// viewer in control: no file_attach_result frame is ever sent.
+func TestTrackingViewerGetsOfferButFileAttachIgnored(t *testing.T) {
+	if _, ok := any(targetManagerSession{}).(FileChooserSession); !ok {
+		t.Fatal("targetManagerSession must report a chooser offer")
+	}
+	if _, ok := any(targetManagerSession{}).(FileAttachSession); ok {
+		t.Fatal("targetManagerSession must not handle file_attach")
+	}
+	a := newFakeChrome()
+	defer a.close()
+	inner := &fakeTargetSession{fakeSession: &fakeSession{port: 9222, attachable: true, humanControl: true},
+		pages: map[string]*fakeChrome{"a": a}}
+	inner.set("a", "a")
+	const frameURL = "https://page.test/form?q=1#f"
+	sess := &fakeChooserTargetSession{fakeTargetSession: inner, offer: FileChooserMessage{
+		Type: FileChooserType, Pending: true, BackendNodeID: 7, ChooserID: 1000000, TargetID: "a",
+		FrameURL: frameURL, FrameOrigin: "https://page.test", Staged: []StagedFileInfo{}}}
+	ts := newHarness(t, sess, a)
+	conn, _, err := dialViewer(t, ts, "cb-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	m := readFileChooser(t, conn, true)
+	if m.ChooserID != 1000000 || m.TargetID != "a" || m.BackendNodeID != 7 || m.FrameURL != frameURL {
+		t.Fatalf("offer = %+v", m)
+	}
+	sendAttach(t, conn, 7, "a.pdf")
+	sess.waitInputChecks(t, 1)
+	data, _ := json.Marshal(InputMessage{Type: "paste", Text: "marker"})
+	_ = conn.WriteMessage(websocket.TextMessage, data)
+	sess.waitInputChecks(t, 2)
+	_ = conn.SetReadDeadline(time.Now().Add(1200 * time.Millisecond))
+	for {
+		mt, raw, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		if mt == websocket.TextMessage && strings.Contains(string(raw), FileAttachResultType) {
+			t.Fatalf("tracking session answered a file_attach: %s", raw)
+		}
+	}
 }
 
 // The viewer stream is the only caller of the human attach: no job action, MCP

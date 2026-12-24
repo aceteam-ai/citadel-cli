@@ -87,15 +87,15 @@ func TestBuildChromeArgs_Invariants(t *testing.T) {
 func TestBuildChromeArgs_StealthToggle(t *testing.T) {
 	on := buildChromeArgs(cobrowseLaunchOptions{debugPort: 9222, profileDir: "/p", stealth: true})
 	if !containsArg(on, "--disable-blink-features=AutomationControlled") {
-		t.Errorf("stealth on: missing --disable-blink-features=AutomationControlled in %v", on)
+		t.Errorf("stealth on: missing AutomationControlled flag in %v", on)
 	}
 	if !containsArg(on, "--lang=en-US") {
 		t.Errorf("stealth on: missing default --lang=en-US in %v", on)
 	}
 
 	off := buildChromeArgs(cobrowseLaunchOptions{debugPort: 9222, profileDir: "/p", stealth: false})
-	if containsArg(off, "--disable-blink-features=AutomationControlled") {
-		t.Errorf("stealth off: --disable-blink-features must be absent in %v", off)
+	if hasPrefixArg(off, "--disable-blink-features=") {
+		t.Errorf("stealth off: Blink feature flags must be absent in %v", off)
 	}
 	if hasPrefixArg(off, "--lang=") {
 		t.Errorf("stealth off: --lang must be absent in %v", off)

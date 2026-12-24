@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Maintainer-only Authenticode signing of the Windows assets in a verified CI draft.
+# Run from a clean checkout of fresh origin/release/<tag>; any other checkout is refused.
 set -euo pipefail
 
 usage() {

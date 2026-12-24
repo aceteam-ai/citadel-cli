@@ -179,7 +179,9 @@ func TestOllamaPolicyNormalizerWiredIntoEveryComposeUp(t *testing.T) {
 		needle string
 	}{
 		{"../cmd/service.go", "func startService(", "startServiceForHost"},
-		{"../cmd/service.go", "func startServiceForHost(", "composeEnvForStrictServiceStart"},
+		{"../cmd/service.go", "func startServiceForHost(", "startServiceForHostMode"},
+		{"../cmd/service.go", "func startServiceForHostUnattended(", "startServiceForHostMode"},
+		{"../cmd/service.go", "func startServiceForHostMode(", "composeEnvForStrictServiceStart"},
 		{"../cmd/service_ollama.go", "func composeEnvForStrictServiceStart(", "OllamaMaxLoadedModelsComposeEnv"},
 		{"../cmd/service_bind.go", "func composeEnvForServiceValues(", "OllamaMaxLoadedModelsComposeEnv"},
 		{"../internal/jobs/service_handler.go", "func (h *ServiceHandler) composeEnvForEngineStart(", "OllamaMaxLoadedModelsComposeEnv"},

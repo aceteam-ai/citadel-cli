@@ -43,6 +43,10 @@ type lane struct {
 	exec        chan struct{}
 	execCap     int
 	hasExecWait bool
+	// batched marks an (engine, model) batched inference lane
+	// (inference_batch.go): its jobs skip the GPUTracker slot and are watched
+	// for mid-generation cancellation.
+	batched bool
 
 	// admitted counts jobs currently holding an admit slot (queued + executing);
 	// executing counts jobs currently past the exec-acquire. queued for display

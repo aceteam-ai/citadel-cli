@@ -86,11 +86,11 @@ type Backend interface {
 	// backend's local API Start reconnects with its existing node key and
 	// prefs, so the machine key (and node IP) and open listeners survive.
 	//
-	// Redial never mints an authkey. If it returns an error, a caller may
-	// inspect Status and fall back to Reauth, but only when the backend
-	// reports NeedsLogin or an expired key. LocalBackend.Start does not error
-	// on NeedsLogin; it parks the backend there, which is why that fallback
-	// is a separate decision rather than an error type.
+	// Redial never mints an authkey. A caller checks Status after Redial and
+	// may fall back to Reauth when the backend reports NeedsLogin or an
+	// expired key. LocalBackend.Start does not error on NeedsLogin; it parks
+	// the backend there, so the fallback has to be a separate status-driven
+	// decision rather than an error type (including after a successful Start).
 	Redial(ctx context.Context) error
 
 	// Reauth applies a fresh authkey to the already-running backend,

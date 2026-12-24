@@ -12,7 +12,10 @@ package services
 // KnownComposeHashes is the historical-template allowlist (see file header).
 var KnownComposeHashes = map[string]map[string]bool{
 	"ollama": {
-		// Current loopback defaults (Linux and Darwin variants).
+		// Ollama image pinned by digest to 0.40.25 (Linux and Darwin variants).
+		"cbf3798f9ce4472e371ae0df4f5ca315df6fa1111224f09f42cf5bfa639e3dc4": true,
+		"1c2acf1fa0e8819d18550d5b7cf34d27e91c88aea178814bd067774e19a497a7": true,
+		// Loopback defaults on the floating :latest tag (Linux and Darwin variants).
 		"cabf98494c3df215ea365881724be09babe157458bb6eb310525d7a49d3b7d56": true,
 		"d8e6a39e54e2bd1504d42b71eadcb03495560cf4d7af0f87662944e678d45034": true,
 		// #1531 shared CPU template documentation, Linux and Darwin.
@@ -67,6 +70,9 @@ var KnownComposeHashes = map[string]map[string]bool{
 		"9237f28c7c3f0b2a210ca63ee5a871042e722ff226fa34473be0bc0280d34440": true,
 	},
 	"llamacpp": {
+		// Build b13499 pin (Muse Glimmer 1.5), CUDA and CPU.
+		"7b4226975b14a5da927ad447a075a195eddf17f8dd917739118fe035be1935eb": true,
+		"d650bc278a3e22c5e4644fac956dd2e3c13a5ec57a4111f2bae4a6d089d1df29": true,
 		// #1531 shared CPU template documentation, Linux and Darwin.
 		"e6050ee77a6341b40e63a5596ec1a1cc7b5507af69158c3dc9ab7d645e594372": true,
 		"03985065ef91d7ea3a512b3dc3029f08e57ca72a9d6ac96e5a6c3d52d1d9f249": true,
@@ -171,6 +177,8 @@ var KnownComposeHashes = map[string]map[string]bool{
 	},
 	"kokoro": {
 		"3ce764e232b286c75f776872bb3554e15b2e03b229863abce271324a815ab777": true,
+		// aceteam-ai/aceteam#12088: reviewed Kokoro OCI index digest pin.
+		"584f4f21e627ec4869bab8ec4263eaba5275d3e50bac8b69e4b320bdaac89575": true,
 	},
 	"tei": {
 		"274a82d682918124ae2472413b3a2246cd99c706b225cd6c4806505a230d44ca": true,
@@ -192,6 +200,9 @@ var KnownComposeHashes = map[string]map[string]bool{
 		"baa1d24e1729af469aaf3cd6b7e171b73dcf8e99dfce99cb8209fa83bbc9b387": true,
 		// citadel-cli#1188: explicit docker.io registry for Podman.
 		"a1d9dc59a39103e6a2fcc971a748ea7da3d070bca5927cb2c05a4dc8c209bf8c": true,
+		// citadel-cli#2347: build a derived image from the digest-pinned base
+		// and install the modeling code's missing addict/matplotlib packages.
+		"8dcd56ce662a1f640d578713b7ce30b093e0114199ea023751a77a8e8f3e8c2c": true,
 	},
 	"omnivoice": {
 		"5a58ceded5200f2dd1d67a199b407edddd3bfe1bd91dd2700cbbed55ee2abe39": true,

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
@@ -28,6 +27,10 @@ const maxReadChunkBytes int64 = 8 * 1024 * 1024
 // faithful bytes of PDFs/xlsx/CSV-with-NULs must cross the VPN mesh intact.
 type FileReadBytesHandler struct {
 	WorkspaceDir string
+	// MaxBytes, when positive, lowers the hard whole-file ceiling below the
+	// default 50 MiB. It cannot raise the ceiling. The storage profile uses
+	// 8 MiB so the platform binary-read route stays bounded on an appliance.
+	MaxBytes int64
 	// AllowOutsideWorkspace, when true, permits reading files outside the
 	// workspace sandbox. Bounded by OS file permissions and size caps.
 	AllowOutsideWorkspace bool
@@ -35,6 +38,10 @@ type FileReadBytesHandler struct {
 	// read may access in addition to the workspace (aceteam#10876 C6); see
 	// FileReadHandler.AuthorizedRoots. nil/empty means workspace-only.
 	AuthorizedRoots func() []string
+
+	// beforeOpen is a test seam that runs between path validation and the
+	// rooted open, so tests can swap a validated entry for a symlink.
+	beforeOpen func(validated string)
 }
 
 // NewFileReadBytesHandler creates a new FileReadBytesHandler rooted at workspace.
@@ -42,11 +49,21 @@ func NewFileReadBytesHandler(workspace string) *FileReadBytesHandler {
 	return &FileReadBytesHandler{WorkspaceDir: workspace}
 }
 
+// hardCap is the whole-file ceiling for this handler. The default contract is
+// 50 MiB; a positive MaxBytes may only tighten it.
+func (h *FileReadBytesHandler) hardCap() int64 {
+	if h.MaxBytes > 0 && h.MaxBytes < defaultMaxReadBytes {
+		return h.MaxBytes
+	}
+	return defaultMaxReadBytes
+}
+
 // Execute reads the requested file as raw bytes and returns it base64-encoded.
 //
 // Payload fields (all strings via nexus.Job):
 //   - path: absolute or workspace-relative path to read
-//   - max_bytes: requested size cap as a decimal string (hard limit 50 MiB)
+//   - max_bytes: requested size cap as a decimal string (hard limit 50 MiB, or
+//     a lower handler MaxBytes bound such as the storage profile's 8 MiB)
 //   - offset: optional zero-based byte offset; requires length
 //   - length: optional requested byte count, capped at 8 MB; requires offset
 //
@@ -63,28 +80,45 @@ func (h *FileReadBytesHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, 
 		return nil, fmt.Errorf("job payload missing 'path' field")
 	}
 
-	validated, err := ValidateReadPathWithRoots(h.WorkspaceDir, resolveAuthorizedRoots(h.AuthorizedRoots), path, h.AllowOutsideWorkspace)
+	roots := resolveAuthorizedRoots(h.AuthorizedRoots)
+	validated, err := ValidateReadPathWithRoots(h.WorkspaceDir, roots, path, h.AllowOutsideWorkspace)
 	if err != nil {
 		return nil, fmt.Errorf("path validation failed: %w", err)
 	}
 
-	maxBytes := defaultMaxReadBytes
+	ceiling := h.hardCap()
+	maxBytes := ceiling
 	if v, ok := job.Payload["max_bytes"]; ok && v != "" {
 		maxBytes, err = strconv.ParseInt(v, 10, 64)
 		if err != nil || maxBytes <= 0 {
 			return nil, fmt.Errorf("invalid max_bytes: %q", v)
 		}
 	}
-	if maxBytes > defaultMaxReadBytes {
-		maxBytes = defaultMaxReadBytes
+	if maxBytes > ceiling {
+		maxBytes = ceiling
 	}
 
-	info, err := os.Stat(validated)
+	if h.beforeOpen != nil {
+		h.beforeOpen(validated)
+	}
+	// Open through the workspace or authorized root (same opener as the V2
+	// range handler) so a symlink swapped in after validation cannot escape.
+	// Every check below uses the opened handle, never the path again.
+	file, err := openAuthorizedFile(h.WorkspaceDir, roots, h.AllowOutsideWorkspace, validated, wholeFileOpenFlags)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open file: %w", err)
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("failed to stat file: %w", err)
 	}
 	if info.IsDir() {
 		return nil, fmt.Errorf("path is a directory, not a file")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("path is not a regular file")
 	}
 
 	// Enforce the size cap before reading so we never load a huge file just to
@@ -118,12 +152,6 @@ func (h *FileReadBytesHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, 
 		}
 		data := make([]byte, readLength)
 		if readLength > 0 {
-			file, openErr := os.Open(validated)
-			if openErr != nil {
-				return nil, fmt.Errorf("failed to open file: %w", openErr)
-			}
-			defer file.Close()
-
 			bytesRead, readErr := file.ReadAt(data, offset)
 			if readErr != nil && readErr != io.EOF {
 				return nil, fmt.Errorf("failed to read file range: %w", readErr)
@@ -145,17 +173,12 @@ func (h *FileReadBytesHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, 
 
 	ctx.Log("info", "     - [Job %s] FILE_READ_BYTES %s (size=%d, max_bytes=%d)", job.ID, validated, info.Size(), maxBytes)
 
-	file, err := os.Open(validated)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read file: %w", err)
-	}
-	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 
-	// Guard against a race where the file grew between Stat and ReadFile.
+	// Guard against a race where the file grew between Stat and the read.
 	if int64(len(data)) > maxBytes {
 		return nil, fmt.Errorf("file size %d exceeds max_bytes %d", len(data), maxBytes)
 	}

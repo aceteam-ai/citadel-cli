@@ -7,14 +7,17 @@ name: CI
 # cross-compile smoke for every release target on every PR and push to main.
 on:
   push:
-    branches: [main]
+    # release/** branches carry one release each (see docs/release-signing.md);
+    # the push CI there is what release-draft.yml waits for.
+    branches: [main, 'release/**']
   pull_request:
     # Dependent PRs are stacked: a child opens against its parent's branch
     # and is retargeted to main before the parent merges. These patterns give
     # a stacked child the same gates as a PR against main, including the
-    # windows-latest job below. Other bases (for example a release or
-    # personal branch) still get no PR CI.
-    branches: [main, 'feat/**', 'fix/**', 'docs/**', 'chore/**', 'codex-citadel/**']
+    # windows-latest job below. release/** covers the VERSION bump PR and any
+    # release fix PR. Other bases (for example a personal branch) still get no
+    # PR CI.
+    branches: [main, 'release/**', 'feat/**', 'fix/**', 'docs/**', 'chore/**', 'codex-citadel/**']
 
 # Cancel superseded runs on the same branch/PR so a force-push or rapid pushes
 # don't leave stale jobs occupying the limited self-hosted ARC runner pool.
@@ -64,6 +67,14 @@ jobs:
         env:
           CITADEL_REQUIRE_POWERSHELL: pwsh
         run: python3 -I -B -m unittest discover -s scripts -p 'test_release_*.py'
+
+      - name: NSIS signed-input packaging smoke
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis 7zip
+          command -v makensis
+          command -v 7z
+          python3 -I -B -m unittest discover -s scripts -p 'test_windows_nsis_packaging.py'
 
       - name: Linux first-install signature flows
         run: python3 -I -B -m unittest discover -s scripts -p 'test_bootstrap_install_signature.py'

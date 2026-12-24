@@ -253,16 +253,23 @@ func (f *shadowCDPCaller) Call(method string, params map[string]any) (map[string
 	}
 	switch method {
 	case "Page.getFrameTree":
-		return frameTreeResult([]fakeFrame{{ID: "root", URL: "https://shadow.test"}}), nil
+		// A resolved target is bound to the document's loader.
+		result := frameTreeResult([]fakeFrame{{ID: "root", URL: "https://shadow.test"}})
+		result["frameTree"].(map[string]any)["frame"].(map[string]any)["loaderId"] = "loader"
+		return result, nil
 	case "Page.createIsolatedWorld":
 		return map[string]any{"executionContextId": 17.0}, nil
+	case "DOM.getDocument":
+		// Page listeners are not modelled here; an unreadable listener set only
+		// withholds the safe-link assertion.
+		return nil, errors.New("listeners not modelled")
 	case "Runtime.evaluate":
 		expr, _ := params["expression"].(string)
 		f.exprs = append(f.exprs, expr)
 		if params["returnByValue"] == true {
 			return map[string]any{"result": map[string]any{"value": map[string]any{
 				"resolved": true, "page_url": "https://shadow.test/", "tag": "span", "name": "Read more", "actionable": true,
-				"closed_host_candidates": float64(f.candidates),
+				"target_identity": 1.0, "closed_host_candidates": float64(f.candidates),
 			}}}, nil
 		}
 		if f.noArray {

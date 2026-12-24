@@ -279,19 +279,62 @@ func (h *ServiceHandler) Reserve(ctx JobContext, jobID string, requiredVRAMBytes
 		return nil, fmt.Errorf("reserve %s: failed to load manifest: %w", jobID, err)
 	}
 	pinned := manifest.pinnedSet()
+	allowlistedUnits := externalUnitAllowlist(manifest)
 
 	// No exclusion: unlike preemptForVRAM (which excludes the deploy target
 	// itself), a reservation is not necessarily a manifest service — it is a
 	// job-scoped VRAM hold. "" never matches a real service name.
 	candidates := buildPreemptCandidates(st, "", pinned)
+	// External engines contribute their live VRAM only to reservations, and only
+	// when the node explicitly allowlisted the exact host unit. Non-allowlisted
+	// units stay out of the plan; remember them so a budget that can only be met
+	// by touching one fails with an explicit refusal instead of silently not
+	// fitting (or, worse, being stopped).
+	externals := make(map[string]externalUnitCandidate)
+	blockedUnits := make(map[string]bool)
+	for i := range st.Services {
+		svc := &st.Services[i]
+		unit := strings.TrimSpace(svc.ExternalUnit)
+		if unit == "" || svc.Status != status.ServiceStatusRunning || pinned[svc.Name] {
+			continue
+		}
+		var vram uint64
+		if svc.Footprint != nil {
+			vram = svc.Footprint.VRAMBytes
+		}
+		if !allowlistedUnits[unit] {
+			if vram > 0 {
+				blockedUnits[unit] = true
+			}
+			continue
+		}
+		externals[svc.Name] = externalUnitCandidate{
+			Unit:   unit,
+			Models: append([]string(nil), svc.Models...),
+		}
+		candidates = append(candidates, status.PreemptCandidate{
+			Name:      svc.Name,
+			VRAMBytes: vram,
+			Idle:      !status.FootprintActive(svc.Footprint),
+		})
+	}
 	plan := status.PlanPreemption(candidates, requiredVRAMBytes, freeVRAM)
 	res.Reason = plan.Reason
 	if !plan.Fits {
+		if len(blockedUnits) > 0 {
+			blocked := make([]string, 0, len(blockedUnits))
+			for unit := range blockedUnits {
+				blocked = append(blocked, unit)
+			}
+			sort.Strings(blocked)
+			return nil, fmt.Errorf("cannot reserve for job %s: external systemd unit(s) %s hold VRAM but are not listed in evictable_external_units; refusing to stop a host unit citadel is not allowed to manage (%s)", jobID, strings.Join(blocked, ", "), plan.Reason)
+		}
 		return nil, fmt.Errorf("cannot reserve for job %s: %s", jobID, plan.Reason)
 	}
 	if len(plan.Stop) == 0 {
 		return res, nil // already fits; no eviction needed
 	}
+	until := reservationUntil(ctx)
 
 	// Look up each candidate's CURRENT desired_status so Release can restore
 	// that exact prior durable intent rather than unconditionally clearing it
@@ -308,7 +351,18 @@ func (h *ServiceHandler) Reserve(ctx JobContext, jobID string, requiredVRAMBytes
 		// between the tag write and the stop call, the tag alone is enough for
 		// ReconcileOrphanedReservations to notice and self-heal (a start on an
 		// already-running service is a harmless no-op).
-		if err := h.setEvictedMarkersInManifestFile(name, jobID, priorStatus[name]); err != nil {
+		if ext, ok := externals[name]; ok {
+			if err := h.setExternalUnitEvictionMarkersInManifestFile(ext.Unit, jobID, ext.Models, until); err != nil {
+				return res, fmt.Errorf("reserve %s: could not tag external unit %s as evicted: %w", jobID, ext.Unit, err)
+			}
+			if err := runExternalUnitAction(ctx, "stop", ext.Unit); err != nil {
+				return res, fmt.Errorf("reserve %s: failed to evict external unit %s: %w", jobID, ext.Unit, err)
+			}
+			res.Evicted = append(res.Evicted, ext.Unit)
+			ctx.Log("info", "     - [reserve %s] evicted external unit %s to free VRAM", jobID, ext.Unit)
+			continue
+		}
+		if err := h.setServiceHoldMarkersInManifestFile(name, jobID, priorStatus[name], modelsForService(st, name), until); err != nil {
 			return res, fmt.Errorf("reserve %s: could not tag %s as evicted: %w", jobID, name, err)
 		}
 		if err := h.setDesiredStatusInManifestFile(name, "stopped"); err != nil {
@@ -499,6 +553,30 @@ func (h *ServiceHandler) releaseReservation(ctx JobContext, jobID string) ([]str
 		restored = append(restored, name)
 		ctx.Log("info", "     - [release %s] restored %s", jobID, name)
 	}
+	// External host units carry the same durable hold in their own manifest
+	// entry. Start the unit, then clear its markers; a failed start keeps the
+	// tag so a retried Release or startup reconcile can finish the restore.
+	for _, ext := range manifest.EvictableExternalUnits {
+		if ext.EvictedByJob != jobID {
+			continue
+		}
+		unit := strings.TrimSpace(ext.Unit)
+		if unit == "" {
+			continue
+		}
+		if err := runExternalUnitAction(ctx, "start", unit); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", unit, err))
+			ctx.Log("warning", "     - [release %s] failed to restore external unit %s: %v", jobID, unit, err)
+			continue
+		}
+		if err := h.setExternalUnitEvictionMarkersInManifestFile(unit, "", nil, ""); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: could not clear reservation tag: %v", unit, err))
+			ctx.Log("warning", "     - [release %s] restarted %s but could not clear reservation tag: %v", jobID, unit, err)
+			continue
+		}
+		restored = append(restored, unit)
+		ctx.Log("info", "     - [release %s] restored external unit %s", jobID, unit)
+	}
 	if len(errs) > 0 {
 		return restored, fmt.Errorf("release %s: failed to restore: %s", jobID, strings.Join(errs, "; "))
 	}
@@ -560,6 +638,11 @@ func (h *ServiceHandler) ReconcileOrphanedReservations(ctx JobContext, holdsWork
 			jobIDs[s.EvictedByJob] = true
 		}
 	}
+	for _, ext := range manifest.EvictableExternalUnits {
+		if ext.EvictedByJob != "" {
+			jobIDs[ext.EvictedByJob] = true
+		}
+	}
 	if len(jobIDs) == 0 {
 		return nil, nil
 	}
@@ -605,6 +688,15 @@ func (h *ServiceHandler) ActiveReservations() ([]ReservationSummary, error) {
 			order = append(order, s.EvictedByJob)
 		}
 		byJob[s.EvictedByJob] = append(byJob[s.EvictedByJob], s.Name)
+	}
+	for _, ext := range manifest.EvictableExternalUnits {
+		if ext.EvictedByJob == "" {
+			continue
+		}
+		if _, seen := byJob[ext.EvictedByJob]; !seen {
+			order = append(order, ext.EvictedByJob)
+		}
+		byJob[ext.EvictedByJob] = append(byJob[ext.EvictedByJob], ext.Unit)
 	}
 	sort.Strings(order)
 	out := make([]ReservationSummary, 0, len(order))

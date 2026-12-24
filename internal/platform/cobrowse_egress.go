@@ -21,6 +21,10 @@ import (
 // (citadel-cli#1867 C4b).
 const EgressPublicOnly = "public_only"
 
+// EgressProxyOnly reports a browser routed through the effect guard's crash
+// kill-switch proxy without the node's public-only address restrictions.
+const EgressProxyOnly = "proxy_only"
+
 // nodeEgressRequired is the node's public-only setting for remote sessions,
 // read live at every session start. cmd installs it (SetNodeCobrowseEgressSource)
 // from the node permissions file; nil keeps today's behavior (no guard).
@@ -93,6 +97,16 @@ var startSessionEgressGuard = func(onRefused func(scheme, host string)) (*browse
 	return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{OnRefused: onRefused})
 }
 
+// Guarded effect sessions keep their proxy closed to real destinations until
+// Fetch interception is armed. Tests can replace the resolver and dialer here.
+var startSessionEffectProxy = func(onRefused func(scheme, host string)) (*browserurl.EgressGuard, error) {
+	return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{OnRefused: onRefused, HoldTraffic: true, AllowAllAddresses: true})
+}
+
+var startSessionPublicEffectProxy = func(onRefused func(scheme, host string)) (*browserurl.EgressGuard, error) {
+	return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{OnRefused: onRefused, HoldTraffic: true})
+}
+
 // egressAuditMaxHosts bounds the distinct destinations one session logs, so a
 // page cannot flood the log by requesting many hosts.
 const egressAuditMaxHosts = 32
@@ -130,7 +144,7 @@ func (a *egressAudit) refused(scheme, host string) {
 	}
 	a.seen[key] = struct{}{}
 	a.mu.Unlock()
-	log.Printf("[cobrowse] audit egress_refused session=%s dest=%s (public-only)", a.id, key)
+	log.Printf("[cobrowse] audit egress_refused session=%s dest=%s", a.id, key)
 }
 
 // guardProc ties a session's guard to its browser: the guard closes once the
@@ -175,7 +189,7 @@ const egressCanaryWait = 15 * time.Second
 
 // errEgressNotRouted refuses a session whose browser did not send the canary
 // through its guard: a managed policy or similar override routes it elsewhere.
-var errEgressNotRouted = errors.New("the browser did not route its traffic through the egress guard (a browser policy may override the proxy), so the public-only session was refused")
+var errEgressNotRouted = errors.New("the browser did not route its traffic through the egress guard (a browser policy may override the proxy), so the guarded session was refused")
 
 // egressRouteCheck verifies, after launch, that the browser really uses its
 // guard. A package var so unit tests without a browser substitute it.
@@ -221,10 +235,17 @@ var egressContainerNote sync.Once
 // loopback, which a container's network cannot reach) and directly, never in
 // a detached scope: its guard does not survive a worker restart, so neither
 // may the browser.
-func startEgressForLaunch(id string, lo *LaunchOptions) (*browserurl.EgressGuard, error) {
-	g, err := startSessionEgressGuard(newEgressAudit(id).refused)
+func startEgressForLaunch(id string, lo *LaunchOptions, effect, publicOnly bool) (*browserurl.EgressGuard, error) {
+	start := startSessionEgressGuard
+	if effect {
+		start = startSessionEffectProxy
+		if publicOnly {
+			start = startSessionPublicEffectProxy
+		}
+	}
+	g, err := start(newEgressAudit(id).refused)
 	if err != nil {
-		return nil, fmt.Errorf("this node allows public-only co-browsing, and the egress guard could not start, so the session was refused: %w", err)
+		return nil, fmt.Errorf("the egress guard could not start, so the session was refused: %w", err)
 	}
 	lo.ProxyServer = g.ProxyURL()
 	lo.Detach = false
@@ -249,9 +270,12 @@ func (m *CobrowseSessionManager) egressSwitchable() bool {
 }
 
 // stopIfUnguarded stops s, and refuses the action, when public-only is now on
-// and s runs without a guard: its pages still reach the local network.
+// and s lacks a public-only guard: a proxy-only session can reach local addresses.
 func (m *CobrowseSessionManager) stopIfUnguarded(s *cobrowseSession) error {
-	if s.egressGuarded() || !m.egressSwitchable() || !m.egressRequiredNow() {
+	s.mu.Lock()
+	publicOnlyGuarded := s.egress == EgressPublicOnly
+	s.mu.Unlock()
+	if publicOnlyGuarded || !m.egressSwitchable() || !m.egressRequiredNow() {
 		return nil
 	}
 	if m.stopUnguarded(s.id) {
@@ -277,7 +301,7 @@ func (m *CobrowseSessionManager) stopUnguarded(id string) bool {
 		if !ok {
 			return false
 		}
-		log.Printf("[cobrowse] stopping session %s: it has no egress guard and this node is now public-only", id)
+		log.Printf("[cobrowse] stopping session %s: it lacks a public-only guard and this node is now public-only", id)
 		// Recovery custody: an unconfirmed stop keeps the session for the
 		// next sweep and the journal's retry, and records no end reason yet.
 		if confirmed, _ := m.stopRecoveryCustody(id); !confirmed {
@@ -293,13 +317,13 @@ func (m *CobrowseSessionManager) stopUnguarded(id string) bool {
 	if !ok {
 		return false
 	}
-	log.Printf("[cobrowse] stopping session %s: it has no egress guard and this node is now public-only", id)
+	log.Printf("[cobrowse] stopping session %s: it lacks a public-only guard and this node is now public-only", id)
 	_ = s.teardown()
 	m.recordEnded(id, EndedReasonPublicOnly, publicOnlyEndedDetail)
 	return true
 }
 
-// sweepUnguarded stops every unguarded session when public-only is on.
+// sweepUnguarded stops every session without a public-only guard when that policy is on.
 func (m *CobrowseSessionManager) sweepUnguarded() {
 	if !m.egressSwitchable() || !m.egressRequiredNow() {
 		return
@@ -308,7 +332,7 @@ func (m *CobrowseSessionManager) sweepUnguarded() {
 	var ids []string
 	for id, s := range m.sessions {
 		s.mu.Lock()
-		unguarded := s.egress == "" && s.proc != nil
+		unguarded := s.egress != EgressPublicOnly && s.proc != nil
 		s.mu.Unlock()
 		if unguarded {
 			ids = append(ids, id)

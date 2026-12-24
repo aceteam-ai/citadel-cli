@@ -15,9 +15,25 @@ const PINKey = "pin"
 // in a dead-letter entry, a log line or a rendered job.
 const BytesKey = "bytes_b64"
 
+// JITConfigKey is the field name of a single-use CI runner config
+// (citadel-cli#1536). The node receives it from the runner broker over its
+// own request, never in a job payload; it is listed here so that if a payload
+// ever carries one, it is dropped from every retained copy like a credential.
+const JITConfigKey = "encoded_jit_config"
+
+// SealedUnlockKey and SealedShareKey are the COBROWSE_SESSION start fields
+// carrying the sealed browser PIN and the sealed platform share
+// (citadel-cli#2595). They are ciphertext, but they are still dropped from
+// every retained copy so an envelope never lands in a dead letter, log line
+// or rendered job.
+const (
+	SealedUnlockKey = "sealed_unlock"
+	SealedShareKey  = "sealed_share"
+)
+
 // secretKeys are the payload fields dropped from every retained copy (DLQ
 // entries, logs, Job JSON and fmt renderings), for every job type.
-var secretKeys = [...]string{PasscodeKey, PINKey, BytesKey}
+var secretKeys = [...]string{PasscodeKey, PINKey, BytesKey, JITConfigKey, SealedUnlockKey, SealedShareKey}
 
 // HasPasscode reports whether payload carries a passcode or pin field.
 func HasPasscode(payload map[string]any) bool {

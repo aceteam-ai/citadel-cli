@@ -374,6 +374,24 @@ func TestCanonicalScopeAndFramedDigest(t *testing.T) {
 		t.Fatal("canonical host/scheme mismatch")
 	}
 }
+
+func TestDigestBindsRequestedViewport(t *testing.T) {
+	base, err := Digest("https://example.test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Digest("https://example.test", "", "viewport:390:844")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Digest("https://example.test", "", "viewport:1024:768")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == base || b == base || a == b {
+		t.Fatal("viewport was not bound into the recovery digest")
+	}
+}
 func TestTerminalRetentionBeginsAfterConfirmedExit(t *testing.T) {
 	e, dir := testEngine(t)
 	clock := time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC)

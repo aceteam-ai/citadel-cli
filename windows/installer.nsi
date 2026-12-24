@@ -7,6 +7,11 @@ ShowInstDetails show
 ShowUninstDetails show
 SetDateSave off
 
+!ifdef EXPORT_UNINSTALLER
+  ; The signing stage copies this generated uninstaller out for signing.
+  !uninstfinalize 'python3 -I -B ../scripts/export-nsis-uninstaller.py "%1"' = 0
+!endif
+
 Section "Install"
   SetShellVarContext current
   ; An in-place install asks the old worker to stop before replacing its image.
@@ -24,7 +29,11 @@ install_files:
   File /oname=citadel.exe "${SOURCE_EXE}"
   IfErrors install_failed
   CreateShortCut "$SMPROGRAMS\Citadel.lnk" "$INSTDIR\citadel.exe" "local setup"
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  !ifdef SIGNED_UNINSTALLER
+    File /oname=Uninstall.exe "${SIGNED_UNINSTALLER}"
+  !else
+    WriteUninstaller "$INSTDIR\Uninstall.exe"
+  !endif
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel" "DisplayName" "Citadel"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel" "InstallLocation" "$INSTDIR"
@@ -45,6 +54,7 @@ Function .onInstSuccess
 done:
 FunctionEnd
 
+!ifndef SIGNED_UNINSTALLER
 Section "Uninstall"
   SetShellVarContext current
   ; Only disable autostart if this installation owns the Run entry.
@@ -85,3 +95,4 @@ uninstall_failed:
   Quit
 uninstall_done:
 SectionEnd
+!endif

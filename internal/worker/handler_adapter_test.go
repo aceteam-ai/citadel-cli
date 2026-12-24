@@ -389,7 +389,7 @@ func TestApplyDeviceConfigUpdatesLiveExecutionAndCapabilities(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		job := &Job{ID: "config", Type: JobTypeApplyDeviceConfig, Payload: map[string]any{"config": string(payload)}}
+		job := &Job{ID: "config", Type: JobTypeApplyDeviceConfig, SourceQueue: perNodeQueue, Payload: map[string]any{"config": string(payload)}}
 		if _, err := apply.Execute(context.Background(), job, &NoOpStreamWriter{}); err != nil {
 			t.Fatalf("APPLY_DEVICE_CONFIG: %v", err)
 		}
@@ -584,6 +584,7 @@ func TestCreateLegacyHandlersWithOpts_FileHandlers(t *testing.T) {
 	fileTypes := []string{
 		JobTypeFileRead,
 		JobTypeFileWrite,
+		JobTypeFileWriteIfUnchanged,
 		JobTypeFileEdit,
 		JobTypeFileList,
 		JobTypeFileSearch,
@@ -714,7 +715,7 @@ func TestAllKnownJobTypesCoversRegisteredHandlers(t *testing.T) {
 	// catches the common drift: a new type added to consts + registry but not to
 	// allKnownJobTypes.
 	for _, jt := range []string{
-		JobTypeShellCommand, JobTypeCobrowse, JobTypeVNCActions,
+		JobTypeShellCommand, JobTypeVNCActions,
 		JobTypeVNCScreenshot, JobTypeEmbedding,
 	} {
 		if _, ok := covered[jt]; !ok {

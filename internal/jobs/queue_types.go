@@ -22,12 +22,13 @@ const (
 	JobTypeExtraction = "EXTRACTION"
 
 	// File operation job types for agent workspace access
-	JobTypeFileRead      = "FILE_READ"
-	JobTypeFileReadBytes = "FILE_READ_BYTES"
-	JobTypeFileWrite     = "FILE_WRITE"
-	JobTypeFileEdit      = "FILE_EDIT"
-	JobTypeFileList      = "FILE_LIST"
-	JobTypeFileSearch    = "FILE_SEARCH"
+	JobTypeFileRead             = "FILE_READ"
+	JobTypeFileReadBytes        = "FILE_READ_BYTES"
+	JobTypeFileWrite            = "FILE_WRITE"
+	JobTypeFileWriteIfUnchanged = "FILE_WRITE_IF_UNCHANGED"
+	JobTypeFileEdit             = "FILE_EDIT"
+	JobTypeFileList             = "FILE_LIST"
+	JobTypeFileSearch           = "FILE_SEARCH"
 
 	// Model cache management job types
 	JobTypeModelCachePull  = "MODEL_CACHE_PULL"
@@ -44,11 +45,8 @@ const (
 	// immediate desired-state reconcile pass so /fabric actions feel instant
 	// (push accelerates; the periodic pull remains the source of truth).
 	//
-	// The handler is INERT unless the reconcile feature is explicitly enabled
-	// (reconcile.Config.Enabled, DISABLED BY DEFAULT) — an existing node that
-	// has not opted into remote management ignores this job. The worker dispatch
-	// is intentionally NOT wired in this increment to avoid touching the live
-	// worker path (see internal/reconcile.HandleReconcileJob).
+	// The worker handler routes only this node's own per-node stream and honors
+	// the desired-state pull kill switch. The periodic pull remains authoritative.
 	JobTypeReconcile = "RECONCILE"
 )
 

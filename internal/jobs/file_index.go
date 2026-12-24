@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/aep"
+	"github.com/aceteam-ai/citadel-cli/internal/doctext"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/nodeindex"
 )
@@ -166,6 +167,9 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 	// single file contributes.
 	maxFileBytes := resolveIndexMaxFileBytes(job.Payload)
 	maxChunks := resolveIndexMaxChunks(job.Payload)
+	// Raw-size cap for PDF/DOCX documents, which are parsed whole rather than
+	// head-read; the extracted text is still bounded by maxFileBytes.
+	maxDocBytes := resolveIndexMaxDocBytes(job.Payload)
 
 	// Work-receipt config (aceteam#10876 C7). Preflight the signer BEFORE the
 	// (potentially long) walk, so a keyless dispatched node fails in milliseconds
@@ -214,6 +218,11 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 	// (binary/empty head); truncated = large text files whose HEAD was indexed;
 	// chunkCapped = files that hit the per-file chunk cap.
 	var skippedTooLarge, truncated, chunkCapped int
+	// noTextLayer counts documents (PDF/DOCX) that parsed but held no text, such
+	// as scanned PDFs. They are reported explicitly and never OCRed here.
+	// byExtraction counts indexed files per recorded extraction method.
+	var noTextLayer int
+	byExtraction := map[string]int{}
 	// Per-stage work manifest accounting (aceteam#10876 C7): the indexed files
 	// (path + content hash) bind the receipt's input manifest, and bytesEmbedded
 	// is the typed byte unit on the record.
@@ -243,6 +252,7 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 				"skipped_too_large": skippedTooLarge,
 				"truncated":         truncated,
 				"chunk_capped":      chunkCapped,
+				"no_text_layer":     noTextLayer,
 			},
 		})
 	}
@@ -336,61 +346,153 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 		}
 		tooLarge := info.Size() > maxFileBytes
 		var content []byte
-		if tooLarge {
-			// Stream-read the first maxFileBytes bytes (bounded memory) and index
-			// that head instead of silently dropping the whole file (aceteam#10876
-			// C2). A byte cut can land mid-rune, so drop any invalid trailing bytes.
-			content, err = readIndexFileHead(p, maxFileBytes)
-			if err != nil {
-				if hardErr := ctx.Context().Err(); hardErr != nil {
-					return hardErr
-				}
-				failed++
-				ctx.Log("error", "     - [Job %s] Failed to read %s (%v); continuing", job.ID, p, err)
-				return finishDisposition(current)
-			}
-			content = []byte(strings.ToValidUTF8(string(content), ""))
-		} else {
-			content, err = os.ReadFile(p)
-			if err != nil {
-				if hardErr := ctx.Context().Err(); hardErr != nil {
-					return hardErr
-				}
-				// Previously a silent skip; now counted and logged (aceteam#10876 C2).
-				failed++
-				ctx.Log("error", "     - [Job %s] Failed to read %s (%v); continuing", job.ID, p, err)
-				return finishDisposition(current)
-			}
-		}
-		if len(content) == 0 || isBinaryContent(content) {
-			// A large file whose head is binary/empty is genuinely not indexable;
-			// report it explicitly (never folded into the generic skipped count).
-			if tooLarge {
+		var hash string
+		extraction := "text"
+		wasIndexed := false
+		hashChecked := false
+		if kind := doctext.KindOf(p); kind != "" {
+			// PDF/DOCX: parse the whole document (bounded) instead of reading raw
+			// bytes. The skip identity is the raw file hash, so an unchanged
+			// document is never re-parsed.
+			tooLarge = false
+			if info.Size() > maxDocBytes {
 				skippedTooLarge++
-			} else {
-				skipped++
+				return finishDisposition(current)
 			}
-			return finishDisposition(current)
-		}
+			rawHash, herr := hashFileSHA256(p)
+			if herr != nil {
+				if hardErr := ctx.Context().Err(); hardErr != nil {
+					return hardErr
+				}
+				failed++
+				ctx.Log("error", "     - [Job %s] Failed to read %s (%v); continuing", job.ID, p, herr)
+				return finishDisposition(current)
+			}
+			hash = hashDocumentIndexFile(rawHash)
+			var prev string
+			prev, wasIndexed, herr = store.FileHashContext(ctx.Context(), p)
+			if herr != nil {
+				return fmt.Errorf("read prior hash for %s: %w", p, herr)
+			}
+			if hardErr := ctx.Context().Err(); hardErr != nil {
+				return hardErr
+			}
+			if wasIndexed && prev == hash {
+				skipped++
+				return finishDisposition(current)
+			}
+			hashChecked = true
+			// A file that already failed or held no text, unchanged since, is
+			// not parsed again on every run.
+			if oc, same, oerr := store.DocumentOutcomeContext(ctx.Context(), p, hash, failedOutcomeTTL); oerr != nil {
+				return fmt.Errorf("read document outcome for %s: %w", p, oerr)
+			} else if same {
+				switch oc {
+				case nodeindex.OutcomeNoText:
+					noTextLayer++
+					return finishDisposition(current)
+				case nodeindex.OutcomeFailed:
+					failed++
+					ctx.Log("error", "     - [Job %s] %s failed text extraction earlier and is unchanged; not retrying", job.ID, current)
+					return finishDisposition(current)
+				}
+			}
+			maxText := int(maxFileBytes)
+			if int64(maxText) != maxFileBytes || maxText <= 0 {
+				maxText = int(^uint32(0) >> 1)
+			}
+			res, xerr := doctext.Extract(ctx.Context(), p, kind, doctext.Limits{MaxFileBytes: maxDocBytes, MaxTextBytes: maxText})
+			switch {
+			case xerr == nil:
+			case ctx.Context().Err() != nil:
+				return ctx.Context().Err()
+			case errors.Is(xerr, doctext.ErrNoText):
+				noTextLayer++
+				ctx.Log("warn", "     - [Job %s] No extractable text in %s (scanned or image-only?); not indexed", job.ID, current)
+				if wasIndexed {
+					// The file now positively has no text: drop rows from an
+					// earlier version so a search cannot return stale content.
+					if derr := store.DeleteFileContext(ctx.Context(), p); derr != nil {
+						return fmt.Errorf("drop stale index rows for %s: %w", p, derr)
+					}
+				}
+				rememberDocumentOutcome(ctx, store, job.ID, p, hash, nodeindex.OutcomeNoText)
+				return finishDisposition(current)
+			case errors.Is(xerr, doctext.ErrTooLarge):
+				skippedTooLarge++
+				return finishDisposition(current)
+			default:
+				failed++
+				ctx.Log("error", "     - [Job %s] Failed to extract text from %s (%v); continuing", job.ID, current, xerr)
+				// Only a deterministic property of the file is remembered (see
+				// doctext.Remember); a timeout, a signal death or a child that
+				// could not run says nothing about the file.
+				if doctext.Remember(xerr) {
+					rememberDocumentOutcome(ctx, store, job.ID, p, hash, nodeindex.OutcomeFailed)
+				}
+				return finishDisposition(current)
+			}
+			content = []byte(res.Text)
+			extraction = res.Method
+			tooLarge = res.Truncated // text head indexed; counted as truncated
+		} else {
+			if tooLarge {
+				// Stream-read the first maxFileBytes bytes (bounded memory) and index
+				// that head instead of silently dropping the whole file (aceteam#10876
+				// C2). A byte cut can land mid-rune, so drop any invalid trailing bytes.
+				content, err = readIndexFileHead(p, maxFileBytes)
+				if err != nil {
+					if hardErr := ctx.Context().Err(); hardErr != nil {
+						return hardErr
+					}
+					failed++
+					ctx.Log("error", "     - [Job %s] Failed to read %s (%v); continuing", job.ID, p, err)
+					return finishDisposition(current)
+				}
+				content = []byte(strings.ToValidUTF8(string(content), ""))
+			} else {
+				content, err = os.ReadFile(p)
+				if err != nil {
+					if hardErr := ctx.Context().Err(); hardErr != nil {
+						return hardErr
+					}
+					// Previously a silent skip; now counted and logged (aceteam#10876 C2).
+					failed++
+					ctx.Log("error", "     - [Job %s] Failed to read %s (%v); continuing", job.ID, p, err)
+					return finishDisposition(current)
+				}
+			}
+			if len(content) == 0 || isBinaryContent(content) {
+				// A large file whose head is binary/empty is genuinely not indexable;
+				// report it explicitly (never folded into the generic skipped count).
+				if tooLarge {
+					skippedTooLarge++
+				} else {
+					skipped++
+				}
+				return finishDisposition(current)
+			}
 
-		hash := hashContent(content)
-		if tooLarge {
-			// The indexed content is the head only, so a plain head hash would
-			// never notice a tail edit past the read budget (issue #1283).
-			// Bind the skip identity to the full size and mtime as well.
-			hash = hashTruncatedIndexFile(content, info.Size(), info.ModTime())
+			hash = hashContent(content)
+			if tooLarge {
+				// The indexed content is the head only, so a plain head hash would
+				// never notice a tail edit past the read budget (issue #1283).
+				// Bind the skip identity to the full size and mtime as well.
+				hash = hashTruncatedIndexFile(content, info.Size(), info.ModTime())
+			}
 		}
-
-		prev, wasIndexed, herr := store.FileHashContext(ctx.Context(), p)
-		if herr != nil {
-			return fmt.Errorf("read prior hash for %s: %w", p, herr)
-		}
-		if hardErr := ctx.Context().Err(); hardErr != nil {
-			return hardErr
-		}
-		if wasIndexed && prev == hash {
-			skipped++
-			return finishDisposition(current)
+		if !hashChecked {
+			prev, was, herr := store.FileHashContext(ctx.Context(), p)
+			if herr != nil {
+				return fmt.Errorf("read prior hash for %s: %w", p, herr)
+			}
+			if hardErr := ctx.Context().Err(); hardErr != nil {
+				return hardErr
+			}
+			if was && prev == hash {
+				skipped++
+				return finishDisposition(current)
+			}
 		}
 
 		chunks, capped := chunkTextLimited(string(content), chunkTargetBytes, maxChunks)
@@ -429,7 +531,7 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 		}
 		stage = ProgressStageUpsert
 		emitProgress(current, false, false)
-		if err := store.UpsertFileContext(ctx.Context(), p, hash, info.ModTime().Unix(), info.Size(), model, dim, idxChunks); err != nil {
+		if err := store.UpsertFileExtractedContext(ctx.Context(), p, hash, info.ModTime().Unix(), info.Size(), model, dim, extraction, idxChunks); err != nil {
 			return fmt.Errorf("upsert %s: %w", p, err)
 		}
 		if h.afterUpsert != nil {
@@ -439,6 +541,7 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 			return fmt.Errorf("upsert %s: %w", p, err)
 		}
 		indexed++
+		byExtraction[extraction]++
 		manifestFiles = append(manifestFiles, indexManifestFile{Path: p, SHA256: hash})
 		bytesEmbedded += int64(len(content))
 		if tooLarge {
@@ -510,6 +613,18 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 					return nil, fmt.Errorf("index prune cancelled: %w", err)
 				}
 			}
+			if !cancelled {
+				// Forget remembered document outcomes for files that vanished.
+				if err := store.PruneDocumentOutcomesContext(ctx.Context(), func(op string) bool {
+					if op != validated && !strings.HasPrefix(op, rootPrefix) {
+						return true
+					}
+					_, present := seen[op]
+					return present
+				}); err != nil {
+					return nil, fmt.Errorf("prune document outcomes: %w", err)
+				}
+			}
 		}
 	}
 	if err := observeCancellation(); err != nil {
@@ -538,6 +653,8 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 		"files_skipped_too_large": skippedTooLarge,
 		"files_truncated":         truncated,
 		"files_chunk_capped":      chunkCapped,
+		"files_no_text_layer":     noTextLayer,
+		"files_by_extraction":     byExtraction,
 		"chunks_upserted":         chunksUpserted,
 		"chunks_embedded":         embedded,
 		"model":                   model,
@@ -695,6 +812,42 @@ func hashTruncatedIndexFile(content []byte, size int64, modTime time.Time) strin
 	h := sha256.New()
 	fmt.Fprintf(h, "citadel:truncated-file-index:v1:%d:%d:", size, modTime.UnixNano())
 	h.Write(content)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// failedOutcomeTTL bounds how long a remembered "failed" outcome suppresses a
+// retry of an unchanged file, in case the cause was outside the file's bytes.
+const failedOutcomeTTL = 7 * 24 * time.Hour
+
+// rememberDocumentOutcome records a per-file extraction outcome. It is
+// best-effort: failing to remember only costs a re-parse on the next run.
+func rememberDocumentOutcome(ctx JobContext, store *nodeindex.Store, jobID, path, hash, outcome string) {
+	if err := store.SetDocumentOutcomeContext(ctx.Context(), path, hash, outcome); err != nil {
+		ctx.Log("warn", "     - [Job %s] could not remember extraction outcome for %s: %v", jobID, filepath.Base(path), err)
+	}
+}
+
+// hashFileSHA256 streams the file at path through SHA-256 (hex).
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// hashDocumentIndexFile is the skip identity of an extracted document: the raw
+// file hash bound to the extractor version, so a document is re-indexed when
+// extraction changes and is never re-parsed while the file is unchanged. The
+// domain separator keeps it distinct from hashContent over the same bytes.
+func hashDocumentIndexFile(rawSHA256 string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "citadel:document-index:v1:%s:%s", doctext.Version, rawSHA256)
 	return hex.EncodeToString(h.Sum(nil))
 }
 

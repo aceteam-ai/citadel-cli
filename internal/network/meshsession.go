@@ -8,6 +8,7 @@ package network
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -39,6 +40,13 @@ const (
 	meshHealRetryBase = time.Minute
 	meshHealRetryMax  = 15 * time.Minute
 
+	// meshHealReauthGrace is how long after applying a fresh authkey the
+	// healer waits before re-dialing again. LocalBackend.Start returns before
+	// the login has necessarily completed; a Redial in that window restarts
+	// the control client and discards the login. NetworkServer uses the same
+	// window so a Redial from anywhere (including keyrenew.go) respects it.
+	meshHealReauthGrace = meshHealStaleAfter
+
 	// meshHealTickTimeout bounds every backend call made by one Tick, so a
 	// hung LocalAPI request cannot wedge the healer forever.
 	meshHealTickTimeout = 30 * time.Second
@@ -51,6 +59,16 @@ const (
 	// treated as live. It covers the marker throttle plus two check intervals
 	// of scheduling jitter: with today's constants that is two minutes.
 	meshSessionMarkerRecent = meshHealMarkerInterval + 2*MeshHealCheckInterval
+
+	// meshSessionMarkerMaxBytes bounds the marker a reader will accept. The
+	// real marker is a few hundred bytes; anything larger is not ours.
+	meshSessionMarkerMaxBytes = 64 * 1024
+
+	// meshSessionMarkerClockSkew is the tolerance for a marker timestamp that
+	// is slightly ahead of the reader. Small negative scheduling jitter must
+	// still read as fresh. A larger future timestamp means the worker's clock
+	// stepped backwards and the marker cannot be trusted.
+	meshSessionMarkerClockSkew = 2 * time.Second
 
 	meshSessionMarkerFile = "mesh_session.json"
 )
@@ -87,6 +105,10 @@ type MeshSessionMarker struct {
 	UnhealthyFrom time.Time `json:"unhealthy_from,omitempty"`
 	// BackendState is the last observed ipn state, for diagnostics only.
 	BackendState string `json:"backend_state,omitempty"`
+	// StatusUnavailable says the worker's latest sample could not read the
+	// backend at all. That is not proof the session is stuck: a status call
+	// that keeps failing must not trigger a re-dial or read as "stale".
+	StatusUnavailable bool `json:"status_unavailable,omitempty"`
 	// UpdatedAt is when this marker file was last written. The writer throttles
 	// healthy rewrites against it.
 	UpdatedAt time.Time `json:"updated_at"`
@@ -95,9 +117,33 @@ type MeshSessionMarker struct {
 // LoadMeshSessionMarker reads the marker from dir. A missing, unreadable or
 // malformed file returns nil: callers must render that as "unknown", never as
 // connected. The marker contains no secrets.
+//
+// The marker is read on every healer tick and from `citadel status`, so it is
+// treated as untrusted input: only a regular file is accepted, symlinks are
+// not followed, a special file (FIFO, device) is never opened, and the read is
+// bounded even if the file grows after the size check.
 func LoadMeshSessionMarker(dir string) *MeshSessionMarker {
-	data, err := os.ReadFile(filepath.Join(dir, meshSessionMarkerFile))
-	if err != nil || len(data) > 64*1024 {
+	path := filepath.Join(dir, meshSessionMarkerFile)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > meshSessionMarkerMaxBytes {
+		return nil
+	}
+
+	f, err := openMeshSessionMarker(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	// Re-check the opened file: Lstat/Open is a TOCTOU window, and the open
+	// itself must not follow a symlink swapped in after the Lstat.
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() {
+		return nil
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, meshSessionMarkerMaxBytes+1))
+	if err != nil || len(data) > meshSessionMarkerMaxBytes {
 		return nil
 	}
 	var marker MeshSessionMarker
@@ -115,8 +161,23 @@ func MeshControlStateFor(marker *MeshSessionMarker, now time.Time) MeshControlSt
 	if marker == nil || marker.LastCheckAt.IsZero() {
 		return MeshControlUnknown
 	}
+	// A timestamp in the future means the worker's clock stepped backwards
+	// (or the marker was written by a different clock). Either way the
+	// freshness window is meaningless, so do not call a possibly dead worker
+	// connected.
+	if marker.LastCheckAt.Sub(now) > meshSessionMarkerClockSkew {
+		return MeshControlUnknown
+	}
 	if now.Sub(marker.LastCheckAt) > meshSessionMarkerRecent {
 		return MeshControlUnknown
+	}
+	if marker.StatusUnavailable {
+		return MeshControlUnknown
+	}
+	// A map update ahead of the reader by more than scheduling jitter cannot
+	// substantiate a live map session; do not read it as connected.
+	if !marker.LastMapUpdateAt.IsZero() && marker.LastMapUpdateAt.Sub(now) > meshSessionMarkerClockSkew {
+		return MeshControlStale
 	}
 	if !marker.UnhealthyFrom.IsZero() {
 		return MeshControlStale
@@ -127,15 +188,31 @@ func MeshControlStateFor(marker *MeshSessionMarker, now time.Time) MeshControlSt
 	return MeshControlConnected
 }
 
+// sanitizeMeshSessionTimestamps drops a map update or restarts an unhealthy
+// start that is further ahead of the observation's check time than clock skew
+// can explain. A backward clock step can otherwise carry a future timestamp
+// forward and keep a dead worker looking connected.
+func sanitizeMeshSessionTimestamps(m *MeshSessionMarker) {
+	if !m.LastMapUpdateAt.IsZero() && m.LastMapUpdateAt.Sub(m.LastCheckAt) > meshSessionMarkerClockSkew {
+		m.LastMapUpdateAt = time.Time{}
+	}
+	if !m.UnhealthyFrom.IsZero() && m.UnhealthyFrom.Sub(m.LastCheckAt) > meshSessionMarkerClockSkew {
+		m.UnhealthyFrom = m.LastCheckAt
+	}
+}
+
 // RecordMeshSessionObservation persists one healer observation. It is the only
 // writer of the marker.
 //
-// Writes are coalesced: a state change (healthy <-> unhealthy, or a different
-// backend state) is written immediately; otherwise a healthy observation is
-// written at most once per meshHealMarkerInterval. Timestamps never move
-// backwards, so a delayed or jittered later sample cannot make a newer marker
-// look older. The file is written to a temp file in the same directory and
-// renamed, so a concurrent reader sees either the old or the new marker.
+// Writes are coalesced: a state change (healthy <-> unhealthy, a different
+// backend state, or status becoming unavailable) is written immediately;
+// otherwise a healthy observation is written at most once per
+// meshHealMarkerInterval. Timestamps are kept monotonic across small negative
+// scheduling jitter, but a larger backwards clock step discards the previous
+// marker instead of preserving a future timestamp that could later make a dead
+// worker look connected. The file is written to a temp file in the same
+// directory and renamed, so a concurrent reader sees either the old or the new
+// marker.
 func RecordMeshSessionObservation(dir string, observation MeshSessionMarker) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("create mesh session marker directory: %w", err)
@@ -146,7 +223,13 @@ func RecordMeshSessionObservation(dir string, observation MeshSessionMarker) err
 	if next.LastCheckAt.IsZero() {
 		return fmt.Errorf("mesh session observation has no check time")
 	}
-	if previous != nil {
+
+	// A backwards clock step larger than the allowed skew makes every
+	// previous timestamp suspect: carrying it forward would leave the marker
+	// in the future, which only becomes "current" again much later. Drop the
+	// previous observation and write the new one immediately.
+	clockReset := previous != nil && previous.LastCheckAt.Sub(next.LastCheckAt) > meshSessionMarkerClockSkew
+	if previous != nil && !clockReset {
 		if previous.LastCheckAt.After(next.LastCheckAt) {
 			next.LastCheckAt = previous.LastCheckAt
 		}
@@ -157,10 +240,12 @@ func RecordMeshSessionObservation(dir string, observation MeshSessionMarker) err
 			next.UnhealthyFrom = previous.UnhealthyFrom
 		}
 	}
+	sanitizeMeshSessionTimestamps(&next)
 
-	stateChanged := previous == nil ||
+	stateChanged := previous == nil || clockReset ||
 		previous.UnhealthyFrom.IsZero() != next.UnhealthyFrom.IsZero() ||
-		previous.BackendState != next.BackendState
+		previous.BackendState != next.BackendState ||
+		previous.StatusUnavailable != next.StatusUnavailable
 	due := previous == nil || previous.UpdatedAt.IsZero() ||
 		next.LastCheckAt.Sub(previous.UpdatedAt) >= meshHealMarkerInterval
 	if !stateChanged && !due {

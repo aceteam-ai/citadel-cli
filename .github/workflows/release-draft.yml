@@ -1,12 +1,14 @@
 name: CI release draft
 
-# Only completed same-repository main push CI can initiate this write-capable
-# workflow. The helper repeats identity, merged-PR and all-check gates.
+# Only completed same-repository push CI on a release/** branch can initiate
+# this write-capable workflow (main never drafts a release). The helper derives
+# release/vX.Y.Z from the version in the commit and repeats the identity,
+# merged-PR and all-check gates against that exact branch.
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
-    branches: [main]
+    branches: ['release/**']
 
 permissions: {}
 concurrency:
@@ -19,6 +21,7 @@ jobs:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
+      startsWith(github.event.workflow_run.head_branch, 'release/') &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -36,6 +39,31 @@ jobs:
         run: |
           apt-get update -qq
           apt-get install -y -qq ca-certificates git gh python3 nsis=3.09-4ubuntu1 nsis-common=3.09-4ubuntu1
+      # This file loads from the default branch, so a pushed release branch
+      # cannot edit this step. It runs before any branch code is checked out:
+      # without the admin-set release/** ruleset, the branch's own scripts
+      # never run with contents: write.
+      - name: Require release branch protection
+        # The container's default shell is sh (dash), which rejects pipefail.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          rules="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/${HEAD_BRANCH}" --jq '.[].type')"
+          for needed in creation deletion non_fast_forward pull_request required_status_checks; do
+            printf '%s\n' "$rules" | grep -Fxq "$needed" || {
+              echo "release branch is not protected: missing ${needed} rule" >&2
+              exit 1
+            }
+          done
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/${HEAD_BRANCH}" \
+            --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context' \
+            | grep -Fxq 'Build + Test' || {
+              echo "release branch is not protected: Build + Test is not a required check" >&2
+              exit 1
+            }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
@@ -45,13 +73,26 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: Gate, build and draft (never sign or publish)
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
           CI_RUN_ID: ${{ github.event.workflow_run.id }}
           DRAFT_RUN_ID: ${{ github.run_id }}
+          CITADEL_CI_DARWIN_COPY_DIR: ${{ github.workspace }}/ci-darwin-originals
           GOMAXPROCS: '4'
           GOFLAGS: '-p=4'
         run: >-
           python3 -I -B scripts/release_draft.py ci
           --commit "$SOURCE_SHA" --ci-run "$CI_RUN_ID" --run "$DRAFT_RUN_ID"
+      # Only a release candidate copies the originals and sets this output; an
+      # ordinary main push drafts nothing and skips the upload.
+      - name: Retain original Darwin archives for stage B verification
+        if: steps.draft.outputs.darwin_originals == 'ready'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: darwin-ci-originals
+          path: ci-darwin-originals/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
