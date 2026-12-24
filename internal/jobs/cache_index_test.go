@@ -285,8 +285,8 @@ func TestEvictLlamaCppGGUF_UpdatesCacheIndex(t *testing.T) {
 		}
 
 		h := &ModelCacheEvictHandler{}
-		if _, err := h.evictLlamaCppGGUF(JobContext{}, "job-1", "model.gguf"); err != nil {
-			t.Fatalf("evictLlamaCppGGUF: %v", err)
+		if _, err := h.evictModelFile(JobContext{}, "job-1", "model.gguf", "llamacpp"); err != nil {
+			t.Fatalf("evictModelFile: %v", err)
 		}
 
 		if _, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, "TheBloke/Some-GGUF"); ok {
@@ -316,8 +316,8 @@ func TestEvictLlamaCppGGUF_UpdatesCacheIndex(t *testing.T) {
 		}
 
 		h := &ModelCacheEvictHandler{}
-		if _, err := h.evictLlamaCppGGUF(JobContext{}, "job-1", "a.gguf"); err != nil {
-			t.Fatalf("evictLlamaCppGGUF: %v", err)
+		if _, err := h.evictModelFile(JobContext{}, "job-1", "a.gguf", "llamacpp"); err != nil {
+			t.Fatalf("evictModelFile: %v", err)
 		}
 
 		e, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, "TheBloke/Multi-GGUF")
@@ -338,8 +338,8 @@ func TestEvictLlamaCppGGUF_UpdatesCacheIndex(t *testing.T) {
 		}
 
 		h := &ModelCacheEvictHandler{}
-		if _, err := h.evictLlamaCppGGUF(JobContext{}, "job-1", "untracked.gguf"); err != nil {
-			t.Fatalf("evictLlamaCppGGUF should still succeed on the filesystem op: %v", err)
+		if _, err := h.evictModelFile(JobContext{}, "job-1", "untracked.gguf", "llamacpp"); err != nil {
+			t.Fatalf("evictModelFile should still succeed on the filesystem op: %v", err)
 		}
 	})
 }
