@@ -27,7 +27,7 @@
     <div id="home-view">
       <section id="attention" class="card attention" hidden><h2>Needs attention</h2><ul id="attention-list" class="rows"></ul></section>
       <div class="first-cards">
-        <section class="card"><h2><svg class="icon"><use href="#i-app"></use></svg>Agent apps</h2><p class="muted">Connect an app so it can use Citadel's browser.</p><ul id="apps" class="rows"></ul><details id="other-apps"><summary id="other-apps-summary">More supported apps</summary><ul id="missing-apps" class="rows"></ul></details><p id="connect-result" role="status"></p></section>
+        <section class="card"><h2><svg class="icon"><use href="#i-app"></use></svg>Agent apps</h2><p class="muted">Connect an app so it can use Citadel's browser.</p><ul id="apps" class="rows"></ul><details id="other-apps"><summary id="other-apps-summary">More supported apps</summary><ul id="missing-apps" class="rows"></ul></details><p id="connect-result" role="status"></p><button id="connect-replace" hidden>Replace...</button></section>
         <section class="card"><h2><svg class="icon"><use href="#i-globe"></use></svg>Browser sessions</h2><ul id="sessions" class="rows"></ul><p id="sessions-note" class="muted"></p><p id="limit" class="muted small"></p><button id="open-viewer">Open viewer</button><p id="viewer-result" role="status"></p></section>
       </div>
       <section class="card" id="enroll" hidden>
@@ -46,16 +46,16 @@
         <h2><svg class="icon"><use href="#i-shield"></use></svg>What AceTeam agents may do</h2>
         <p class="permission-row">Browse public websites <span id="perm-browse-state" class="right">On</span></p><p class="muted">They can't reach your home network while the public-only setting is on.</p>
         <p class="permission-row"><label><input type="checkbox" role="switch" id="perm-files"> Use files</label></p><p class="muted">Read, create and overwrite files in the Citadel workspace, and upload them to web pages.</p>
-        <details><summary>Which folders</summary><p>Default workspace: <code id="perm-workspace"></code></p><p id="perm-read-folders"></p></details>
+        <details><summary>Which folders</summary><p>Default workspace: <code id="perm-workspace"></code> <button id="reveal-workspace" type="button">Show in folder</button> <span id="reveal-workspace-message" role="status"></span></p><p id="perm-read-folders"></p></details>
         <p class="permission-row"><label><input type="checkbox" role="switch" id="perm-shell"> Run commands</label></p><p class="muted">Commands can read, change or delete files. A node passcode is also required.</p>
         <p class="permission-row"><button id="perm-passcode" type="button">Set passcode...</button></p><p id="perm-passcode-state" class="muted">Set a passcode before allowing commands.</p>
         <p class="permission-row">Terminal and screen <span id="perm-other-state" class="right">Off</span></p><p id="node-perms-message" role="status"></p>
       </section>
-      <section class="card" id="setup-updates" hidden><h2><svg class="icon"><use href="#i-refresh"></use></svg>Updates</h2><p id="setup-updates-state" role="status"></p><button id="setup-updates-off" hidden>Turn off automatic updates</button><ul id="setup-updates-steps" class="rows"></ul><p id="setup-updates-message" role="status"></p></section>
+      <section class="card" id="setup-updates" hidden><h2><svg class="icon"><use href="#i-refresh"></use></svg>Updates</h2><p id="setup-updates-state" role="status"></p><button id="setup-updates-off" hidden>Turn off automatic updates</button><button id="setup-updates-on" hidden>Turn on automatic updates</button><ul id="setup-updates-steps" class="rows"></ul><p id="setup-updates-message" role="status"></p></section>
       <footer><p>Private by default: Citadel only connects to AceTeam when you ask it to. <button id="network-details" class="text-button">How Citadel uses the network</button></p><p id="setup-version"></p></footer>
     </div>
     <div id="details-view" hidden><button id="details-back" class="quiet">Back</button><h2>Details</h2>
-      <section class="card"><h2>Checks</h2><ul id="checks" class="rows"></ul><button id="full-check">Run the full check</button> <button id="copy-report">Copy report</button><p class="muted small">Starts a hidden browser for a few seconds.</p></section>
+      <section class="card"><h2>Checks</h2><ul id="checks" class="rows"></ul><button id="full-check">Run the full check</button> <button id="copy-report">Copy report</button> <button id="reveal-logs" hidden>Show log folder</button> <span id="reveal-logs-message" role="status"></span><p class="muted small">Starts a hidden browser for a few seconds.</p></section>
       <section class="card" id="network-section"><h2>Network</h2><p>In local mode Citadel makes no calls of its own: no account, update check or telemetry. The browser only reaches public websites through Citadel's local guard. Citadel contacts AceTeam when you press Connect. A connected PC's background worker talks to AceTeam while it runs.</p></section>
       <section class="card"><h2>Permission details</h2><p id="node-perms-posture"></p></section>
       <section class="card" id="advanced-enroll" hidden><h2>Advanced connection</h2><p>An administrator can connect this PC in a terminal:</p><code>citadel enroll</code> <button id="copy-enroll">Copy command</button></section>

@@ -597,8 +597,8 @@ is a `localviewer.Server` with `Config.Setup` set, so it keeps the same guard,
 cookie, bearer and single-use `/open` code, but in its own `SetupDirName` private
 dir so it never replaces a running owner's token file. Connect is
 `cmd.setupConnect` over `mergeHarnessConfig`; the click consents only to adding
-the entry (a different existing `citadel` entry is declined and left to
-`local config --write`), and the request must name the file the page showed.
+the entry (a different existing `citadel` entry is declined unless a second
+dialog confirms replacing it), and the request must name the file the page showed.
 Sessions come from the owner through the token-authenticated `/api/summary`.
 `TestSetupRoutesAreGuarded` pins the boundary. Muse has no confirmed local
 config file, so it is not a harness; the page offers the generic entry.
@@ -627,6 +627,16 @@ read-only. `cmd.productionSetupWorkerState` returns nil when the worker's state
 is not known (Linux, an administrator's Windows install, unreadable launchd), and
 the page then makes no claim. Tests: `cmd/local_setup_state_test.go`,
 `internal/localviewer/setup_state_ui_test.go`.
+
+Its small actions keep the page from naming anything to run or open.
+`cmd.revealForSetup` resolves "Show in folder" from a fixed list of names, and
+`platform.RevealPath` never opens a file itself. A connect with `replace` needs a
+second field that repeats the shown path (`handleSetupConnect`), and only then
+does `cmd.setupConnect` overwrite a different entry, with a backup.
+`setupUpdateDeps.turnOn` is the human's explicit choice, so unlike `start` it
+replaces a saved "off", and it refuses a copy that cannot update itself.
+`TestNodePermissionGrantHasNoMCPPath` pins that no MCP path reaches them. Tests:
+`cmd/local_setup_actions_test.go`.
 
 The co-browse-only posture of a setup-page PC (#1867 C5) is
 `cmd.writeSetupPosture`, run by `setupEnroller` only after a successful

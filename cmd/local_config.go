@@ -292,6 +292,12 @@ var errWriteDeclined = errors.New("nothing written")
 // errAlreadyConfigured means the file already has exactly this entry.
 var errAlreadyConfigured = errors.New("already configured")
 
+// entryDiffersError is a TOML file that already has a different citadel entry
+// and was not asked to replace it. Nothing was written.
+type entryDiffersError string
+
+func (e entryDiffersError) Error() string { return string(e) }
+
 // orderedObject is a JSON object kept as (key, raw value) pairs, so a merge
 // leaves every other value byte-for-byte (numbers, escapes) and key order.
 type orderedObject struct {
@@ -472,7 +478,7 @@ func mergeTOML(path string, old []byte, h harnessSpec, exe string, replace bool)
 				return nil, errAlreadyConfigured
 			}
 			if !replace {
-				return nil, fmt.Errorf("%s already defines mcp_servers.%s differently; edit it to match the block above, or re-run with --replace", path, localServerName)
+				return nil, entryDiffersError(fmt.Sprintf("%s already defines mcp_servers.%s differently; edit it to match the block above, or re-run with --replace", path, localServerName))
 			}
 			stripped, ok := stripTOMLServerTable(old)
 			if !ok {
