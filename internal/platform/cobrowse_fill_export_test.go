@@ -18,3 +18,18 @@ func NewFillFixture(t *testing.T) *FillFixture {
 	ff, m, id := newFillFake(t)
 	return &FillFixture{Manager: m, ID: id, Steps: ff.got, Dials: ff.dials.Load}
 }
+
+// RequestUnarmedEffectGuard marks the session as opted in to the effect guard
+// while its request interceptor is not running.
+func (f *FillFixture) RequestUnarmedEffectGuard(t *testing.T) {
+	t.Helper()
+	f.Manager.mu.Lock()
+	s := f.Manager.sessions[f.ID]
+	f.Manager.mu.Unlock()
+	if s == nil {
+		t.Fatal("fixture session is missing")
+	}
+	s.mu.Lock()
+	s.effectWanted, s.effectWatcher = true, nil
+	s.mu.Unlock()
+}

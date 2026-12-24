@@ -15,6 +15,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/session"
 )
 
 // LegacyHandlerAdapter wraps a jobs.JobHandler to implement worker.JobHandler.
@@ -65,10 +66,21 @@ func newDesktopLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, ena
 		if reason := jobs.DesktopGateReason(gate, presented); reason != "" {
 			return jobs.DesktopRefusal(reason)
 		}
+		// Only an authorized job learns whether the screen is reachable. A
+		// worker that cannot reach the console desktop (Windows session 0 with
+		// no session helper, or nobody signed in) refuses at once with a typed
+		// reason instead of letting the capture time out.
+		if reason, msg := desktopReachable(); reason != "" {
+			return &jobs.ShellRefusal{Reason: reason, Message: msg}
+		}
 		return nil
 	}
 	return a
 }
+
+// desktopReachable is the console reachability probe desktop jobs run after
+// their gates pass. A variable so tests can stand in for a Windows console.
+var desktopReachable = session.CheckDesktopReachable
 
 // newBrowserLegacyHandlerAdapter applies the live desktop permission and node
 // passcode to dispatched browser jobs. A locally enrolled setup-page posture
@@ -774,6 +786,7 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		h.refusal = func() *jobs.ShellRefusal { return refusals.RefusalFor(jobType) }
 		result[i] = h
 	}
+	result = append(result, newContainerJobHandlers(opts.PermissionsDir, goos)...)
 	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}),
 		&CobrowseTaskHandler{
 			orgID: opts.CobrowseRecoveryOrgID, nodeID: opts.CobrowseRecoveryNodeID,

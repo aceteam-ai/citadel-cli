@@ -119,6 +119,9 @@ type CobrowseSessionStatus struct {
 	Driver CobrowseDriver `json:"driver,omitempty"`
 	// Browser is the launched browser's kind ("chrome", "edge", "chromium").
 	Browser string `json:"browser,omitempty"`
+	// BrowserVersion is that browser's product and version as it reports
+	// them ("Chrome/131.0.6778.85"), omitted when it could not be read.
+	BrowserVersion string `json:"browser_version,omitempty"`
 	// ActiveTarget and Targets list the open pages (tabs and popups); the URL
 	// above is the active page's.
 	ActiveTarget string           `json:"active_target,omitempty"`
@@ -183,6 +186,7 @@ type CobrowseSessionStatus struct {
 	// interception covers the running browser.
 	EffectGuard      string                    `json:"effect_guard,omitempty"`
 	EffectApprovalID string                    `json:"effect_approval_id,omitempty"`
+	EffectGuardArmed bool                      `json:"effect_guard_armed,omitempty"`
 	EffectGuardGap   bool                      `json:"effect_guard_gap,omitempty"`
 	HeldEffects      []effectguard.HeldRequest `json:"held_effects,omitempty"`
 }
@@ -238,9 +242,12 @@ type cobrowseProc struct {
 	display   string
 	// browser is the launched browser's kind ("chrome", "edge", "chromium"),
 	// reported in status so a user can see which installed browser was used.
-	browser    string
-	browserPID int
-	xvfbPID    int
+	browser string
+	// browserVersion is the browser's own product string from /json/version
+	// ("Chrome/131.0.6778.85"), read once after launch; empty when unknown.
+	browserVersion string
+	browserPID     int
+	xvfbPID        int
 	// browserScope and xvfbScope name the transient systemd scopes the processes
 	// run in (empty when launched directly); scopeUser says which manager owns them.
 	browserScope, xvfbScope string
@@ -365,6 +372,8 @@ type cobrowseSession struct {
 	effectGap         bool
 	effectGapReason   string
 	effectActionUntil time.Time
+	effectApproval    string
+	effectHumanUntil  time.Time
 	// workDir is where the browser profile working copy lives: profile itself
 	// for host runners, <profile>/profile for a container session. Guarded by mu;
 	// empty means profile.
@@ -1420,6 +1429,7 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	if s.effectWatcher != nil {
 		st.EffectGuard = "held_effects_v1"
 		st.EffectApprovalID = s.effectApprovalID
+		st.EffectGuardArmed = s.effectWatcher.armed.Load() && !s.effectWatcher.closed.Load() && !s.effectGap
 		st.EffectGuardGap = s.effectGap
 		st.HeldEffects = s.effectWatcher.table.List(time.Now())
 	} else if s.effectStandby {
@@ -1445,6 +1455,7 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		st.DebugPort = s.proc.debugPort
 		st.Display = s.proc.display
 		st.Browser = s.proc.browser
+		st.BrowserVersion = s.proc.browserVersion
 		select {
 		case <-s.proc.exited:
 			// The browser died while we still track it: terminal state.
@@ -1478,7 +1489,20 @@ func defaultLaunchCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*
 		}
 		return nil, err
 	}
+	fillBrowserVersion(proc)
 	return proc, nil
+}
+
+// fillBrowserVersion records the launched browser's product version for status.
+// Best effort: a version that cannot be read is omitted, it never fails the
+// session.
+func fillBrowserVersion(proc *cobrowseProc) {
+	if proc == nil || proc.browserVersion != "" {
+		return
+	}
+	if v, err := browserProductVersion(proc.debugPort); err == nil {
+		proc.browserVersion = v
+	}
 }
 
 // configureSessionDownloads keeps Chrome's downloads inside the private working

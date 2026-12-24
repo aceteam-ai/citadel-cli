@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/bits"
 	"strings"
@@ -237,7 +238,15 @@ func (d *durableDelivery) finish(ctx context.Context, fallback error, code strin
 		}
 		var err error
 		d.intent, err = json.Marshal(payload)
+		if err == nil && len(d.intent) > redisapi.MaxDurableResultBytes {
+			// Enforce the serialized bound before success. A result the server
+			// cannot accept commits as a small typed failure; otherwise the
+			// lease would lapse and the job could run again for the same result.
+			terminal = oversizeDurableTerminal(len(d.intent))
+			d.intent, err = json.Marshal(map[string]any{"error": map[string]any{"code": redisapi.DurableResultTooLargeCode, "message": terminal.message}})
+		}
 		if err != nil {
+			d.intent = nil
 			d.mu.Unlock()
 			d.stop()
 			return redisapi.ErrDurableDelivery
@@ -297,6 +306,12 @@ func (d *durableDelivery) finish(ctx context.Context, fallback error, code strin
 			return raw.WriteError(errors.New(terminal.message), false)
 		}
 	})
+}
+
+// oversizeDurableTerminal names the refused size only; it never carries any of
+// the result bytes.
+func oversizeDurableTerminal(size int) *deliveryTerminal {
+	return &deliveryTerminal{kind: "error", message: fmt.Sprintf("terminal result is %d bytes, above the %d byte durable result limit", size, redisapi.MaxDurableResultBytes)}
 }
 
 type durableStream struct {

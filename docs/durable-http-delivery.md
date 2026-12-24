@@ -32,6 +32,12 @@ snapshot and validates the commit receipt before the raw publisher is allowed
 to send it. Durable completion already acknowledges atomically, so no legacy
 status, raw ACK, terminal lookup or repair path follows. An ambiguous completion
 response publishes nothing and lets server disposition handle the record.
+`durableDelivery.finish` enforces `redisapi.MaxDurableResultBytes` on the
+serialized terminal body before asking for completion: a larger result commits
+a small `result_too_large` error that names only the size, never a success with
+missing bytes and never a lapsed lease that would run the job again. Bounding
+each producer below that limit and recovering large artifacts through the
+authenticated manifest are separate S4 work.
 Terminal wake publication is bounded and retried only after the receipt; a
 failed wake cannot cause another execution.
 

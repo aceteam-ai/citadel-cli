@@ -52,11 +52,14 @@ func resolveSeatCLIProcessOwner(uid, euid int, lookup func(string) (*user.User, 
 	return seatCLIOwner{Name: target.Username, Home: target.HomeDir}, nil
 }
 
-// Only these offline metadata leaves skip ordinary node startup. Keep profile
-// admission before this exception; the HPC positive list is unchanged.
-func isHarnessSeatCLI(cmd *cobra.Command) bool {
+// Only these offline harness leaves skip ordinary node startup: the seat
+// metadata commands and the read-only `harness list`, which writes nothing and
+// contacts nothing. Keep profile admission before this exception; the HPC
+// positive list is unchanged.
+func isHarnessLocalCLI(cmd *cobra.Command) bool {
 	switch cmd.CommandPath() {
-	case "citadel harness seat init", "citadel harness seat list", "citadel harness seat add", "citadel harness seat enable", "citadel harness seat disable", "citadel harness seat remove":
+	case "citadel harness list",
+		"citadel harness seat init", "citadel harness seat list", "citadel harness seat add", "citadel harness seat enable", "citadel harness seat disable", "citadel harness seat remove":
 		return true
 	}
 	return false
