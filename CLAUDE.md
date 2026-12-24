@@ -5319,6 +5319,14 @@ aceteam MCP side already POSTs to this endpoint (no wiring change needed); it
 should render the new `{ok:true, restarting:true}` response instead of the old
 "not yet supported" guidance.
 
+`cmd.exitForIntentionalRestart` owns the exit of a deliberate restart (this
+endpoint and the worker-control restart job): it first runs
+`service.ResetOwnRestartCounter`, which decides from `/proc/self/cgroup` which
+unit is ours and whether we may reset it (user unit, or root in a system unit),
+because systemd clears the RestartSteps counter only on an explicit start or
+reset-failed, so every exit-restart otherwise climbs the crash backoff
+(citadel-cli#1557). Self-heal and crash exits do not reset it.
+
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `WORKER_JOB_TIMEOUT_SECONDS` | `3600` | Fallback per-job deadline for ordinary job types. `0` = unbounded. |
