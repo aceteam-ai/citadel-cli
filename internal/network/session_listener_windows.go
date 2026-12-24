@@ -4,7 +4,6 @@ package network
 
 import (
 	"context"
-	"fmt"
 	"net"
 
 	"github.com/tailscale/go-winio"
@@ -19,28 +18,11 @@ func dialLocalControlRaw(ctx context.Context, path string) (net.Conn, error) {
 }
 
 // The regular safesocket pipe has a Builtin Users RW ACE. Session stop is a
-// privileged local operation, so its instance at the SAME pipe name must be
-// limited to the owning account, SYSTEM and Administrators. Do not rely on
-// ProtectedPrefix alone: its policy varies across supported Windows releases.
-func sessionPipeSDDL() (string, error) {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return "", fmt.Errorf("read session owner SID: %w", err)
-	}
-	owner := user.User.Sid.String()
-	if owner == "" {
-		return "", fmt.Errorf("session owner SID is empty")
-	}
-	return "D:P(A;;GA;;;" + owner + ")(A;;GA;;;SY)(A;;GA;;;BA)", nil
-}
-
+// privileged local operation, so its instance at the SAME pipe name uses
+// sessionPipeSDDL: SYSTEM and Administrators only (admin-only attach, #1121).
 func listenSessionControlEndpoint(path string) (net.Listener, error) {
-	sddl, err := sessionPipeSDDL()
-	if err != nil {
-		return nil, err
-	}
 	return winio.ListenPipe(path, &winio.PipeConfig{
-		SecurityDescriptor: sddl,
+		SecurityDescriptor: sessionPipeSDDL,
 		InputBufferSize:    256 * 1024,
 		OutputBufferSize:   256 * 1024,
 	})
