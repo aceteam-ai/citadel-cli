@@ -1409,13 +1409,6 @@ func isValidUTF8(s string) bool {
 	return true
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // TestFileIndexTruncatedTailAppendReindexes is the regression test for issue
 // #1283: a file larger than the read budget is indexed by its head, and an
 // append to its tail (past the budget, head unchanged) must force a re-index

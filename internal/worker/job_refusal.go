@@ -40,7 +40,7 @@ func legacyPermissionRefusal(jobType string) *jobs.ShellRefusal {
 		return &jobs.ShellRefusal{Reason: "desktop_disabled", Message: "browser jobs require the node's Desktop permission"}
 	case JobTypeCobrowseSession:
 		return &jobs.ShellRefusal{Reason: "desktop_disabled", Message: "browser sessions require the node's Desktop permission or a local co-browse-only setup posture"}
-	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull:
+	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileWriteChunk:
 		return &jobs.ShellRefusal{Reason: "files_disabled", Message: "files permission is disabled on this node; enable Files in the AceTeam control center or use citadel_set_files_permission with enabled=true and confirm=true, then retry"}
 	case JobTypeHuddleJoin, JobTypeMeetingJoin:
 		return &jobs.ShellRefusal{Reason: "meeting_disabled", Message: "meeting capability is disabled on this node; enable it before dispatching new joins"}
@@ -78,7 +78,7 @@ func (g *registrationRefusals) RefusalFor(jobType string) *jobs.ShellRefusal {
 		if o.DesktopEnabled == nil || !o.DesktopEnabled() {
 			return legacyPermissionRefusal(jobType)
 		}
-	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull, JobTypeMeetingJoin:
+	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileWriteChunk, JobTypeMeetingJoin:
 		if o.WorkspaceDir == "" {
 			return &jobs.ShellRefusal{Reason: "workspace_not_configured", Message: "this node has no workspace directory configured; configure a workspace before dispatching this job"}
 		}
@@ -88,7 +88,7 @@ func (g *registrationRefusals) RefusalFor(jobType string) *jobs.ShellRefusal {
 			}
 		} else if !permissionEnabled(o.FilesEnabled, o.FilesDisabled) {
 			return legacyPermissionRefusal(jobType)
-		} else if jobType == JobTypeFileFetch || jobType == JobTypeObjectPull {
+		} else if jobType == JobTypeFileFetch || jobType == JobTypeObjectPull || jobType == JobTypeFileWriteChunk {
 			return &jobs.ShellRefusal{Reason: "capability_unavailable", Message: gatedJobTypeReasons[jobType]}
 		} else if jobType == JobTypeFileReadRangeV2 && g.goos != "linux" {
 			return &jobs.ShellRefusal{Reason: "platform_unsupported", Message: "conditional file ranges require Linux artifact observations; use a supported Linux node"}
