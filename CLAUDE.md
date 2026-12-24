@@ -72,10 +72,16 @@ freshness attestation or launch authorization.
 `isHousekeepingPlanCommand` scopes its startup exemption after profile admission.
 It does not scan, inspect native handles/Git state, delete, install a timer or
 publish remote cleanup authority. See `docs/housekeeping-plan.md` for that boundary.
-`housekeeping.BeginCleanup` owns an unwired durable run journal, not native
+`housekeeping.BeginCleanup` owns a durable run journal, not native
 cleanup admission. Closing its process lock preserves unsettled receipts;
-only explicit handle-free settlement may clear a pending run. No caller or
-timer currently invokes it, and no cache/worktree deletion is enabled.
+only explicit settlement may clear a pending run.
+`housekeeping.RunNativePrune` (behind the manual, non-root `citadel housekeeping
+run`) is its only caller: below a target's keep-free threshold it runs the
+package manager's own prune, and `housekeeping.NativePruneCommand` owns which
+kinds have one (uv and pnpm only). Both tools delete unrelated files in a directory
+that is not their store, so `looksLikeStore` must accept the root first. A failed prune keeps the journal hold. No
+timer or platform trigger invokes it, and no whole-entry cache, scratch or
+worktree deletion is enabled.
 
 `computeruse.Allowed` owns the local `computer_use` gate for `citadel computer-use target add|check`
 (citadel-cli#2582, S7.1): a strict permissions load, so an unreadable file or a setup-posture PC reads as off,
@@ -205,6 +211,17 @@ the node never needs the HMAC secret. Publication is FD-based and create-only;
 the platform supplies a unique staging destination and receives that exact
 relative path in the receipt. See `docs/file-fetch.md` for
 the contract.
+
+`jobs.FileWriteChunkHandler` owns chunked uploads (`FILE_WRITE_CHUNK`, citadel-cli#1831).
+The staged file's length is the only upload state: `store` decides append, duplicate,
+conflict or `out_of_order`, and `publish` rehashes the whole staged file before the
+create-only link, so there is no session record to lose on a restart.
+`openChunkStaging` owns the per-upload flock, the upload limit and the sweep of
+abandoned uploads; the FILE_INDEX and FILE_SEARCH walkers skip `fileWriteChunkDir`.
+Every refusal is terminal (`TerminalTransferRefusal`) because the sender owns retries.
+The chunk bytes make the whole payload private in `jobprivacy.IsPrivatePayload`.
+Tests: `internal/jobs/file_write_chunk_linux_test.go`,
+`internal/worker/file_write_chunk_test.go`. Contract: `docs/file-write-chunk.md`.
 
 `platform.containerRunner` (citadel-cli#1760) is the browserRunner that runs each node co-browse session in its own browser-runtime container. `selectingRunner.useContainer` is the one per-launch decision, made by `launch` before it lays out the session dir (`LaunchOptions.UseContainer`): only the node-wide manager, only while `containerRunner.healthy` holds (engine reachable, pinned image present or pulled, contract label AND the `browserruntime.ImageLabelSandbox` marker that #1788 must set, since the contract-1 image runs Chromium with `--no-sandbox`), otherwise the host runner, logged once per reason. The argv is only `browserruntime.RunSpec.Args` (name, owner label, pull policy, userns, cache env and the read-only staging bind are RunSpec fields); engine calls go through the `ContainerEngine` seam wired in `cmd.configureBrowserRuntime`, with output capped by `cappedBuffer`. Only `<session>/profile` (`containerProfileSubdir`) is mounted writable: the pidfile, `.citadel-profile` marker and `.citadel-stage` stay outside it, staging is bound read-only at `StageMountPath`, and `cobrowseProc.browserFilePath` fails closed for anything else. `Launch` owns the fresh per-session network, `checkIsolation`, and `cleanupFailedLaunch` (known id, else the deterministic name after a label check); `verifyCDPIdentity` compares the in-container and published-port browser ids; `containerIdentity` gives a Windows host (no uid) the image user. `ownerFor` (base dir, registry dir, uid) stamps the owner label, and `sweepContainers` removes only containers and networks matching owner, `purpose=cobrowse`, the name `aceteam-brc-<id>` and `sessionIDPattern`, skipping the rest. `adoptContainer` owns re-adoption (id, StartedAt, labels incl. owner, network, ports, CDP id); `recoverContainer` leaves a record on `errCDPCheck` or `errRecordNotOurs` (which includes an owner or purpose label mismatch, so another worker's container is never removed) and expires and discards one that fails verification; `discardContainer` removes a container only when `ownsLabels` (runtime, session, owner, purpose) holds and a network only when `networkOwned` finds the same labels on the network itself. `ShutdownSessions` retains container sessions like scoped ones. `browserruntime.PinnedImage` is empty until a release pins an image, which keeps host runners in charge. The slot count is `BrowserSlots` in device config via `platform.SetBrowserSlots`; `CITADEL_COBROWSE_MAX_SESSIONS` still wins. Tests: `internal/platform/cobrowse_container_test.go`.
 

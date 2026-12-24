@@ -53,6 +53,8 @@ reference. This typed job requires
 a short-lived coordinator capability and SHA-256; it streams into the workspace
 and atomically creates a new destination for the verified file, refusing an existing
 destination. See [the FILE_FETCH contract](docs/file-fetch.md).
+The same nodes accept large uploads as verified chunks through `FILE_WRITE_CHUNK`;
+see [its contract](docs/file-write-chunk.md).
 
 ## Documentation
 
