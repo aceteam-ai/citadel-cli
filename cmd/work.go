@@ -27,6 +27,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/clockstate"
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
+	"github.com/aceteam-ai/citadel-cli/internal/deskstream"
 	"github.com/aceteam-ai/citadel-cli/internal/footprint"
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
 	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
@@ -2987,6 +2988,16 @@ func runWork(cmd *cobra.Command, args []string) {
 			StripPrefix: false,
 			WebSocket:   true,
 		})
+
+		// H.264 desktop stream through the gateway (citadel-cli#501): loopback
+		// server, no raw mesh listener, same desktop gate as /vnc.
+		if gatewayPerms.Desktop {
+			if err := startGatewayH264(ctx, gw, deskstream.DefaultPort); err != nil {
+				fmt.Printf("   - H.264 stream unavailable (VNC only): %v\n", err)
+			} else {
+				fmt.Printf("   - H.264 stream: gateway %s -> 127.0.0.1:%d (loopback only)\n", deskstream.StreamPath, deskstream.DefaultPort)
+			}
+		}
 
 		// Expose provisioned MODULES on the mesh through the gateway
 		// (aceteam-ai/citadel-cli#447), driven entirely by the provisioned-service
