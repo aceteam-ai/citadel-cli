@@ -123,7 +123,7 @@ func (s *cobrowseSession) clearEmulation(ctx context.Context) {
 // when known: a preset belongs to one page, so a popup that became active is
 // reported as desktop. The caller holds s.mu.
 func (s *cobrowseSession) deviceLocked(active string) string {
-	if s.emulation.device == "" || (active != "" && s.emulationTarget != "" && active != s.emulationTarget) {
+	if s.emulation.device == "" || (active != "" && active != s.emulationTarget) {
 		return DeviceDesktop
 	}
 	return s.emulation.device
@@ -195,7 +195,7 @@ func (m *CobrowseSessionManager) ScreenshotFullPage(id, target string) (string, 
 	if err := p.check(); err != nil {
 		return "", info, err
 	}
-	data, err := s.captureFullPage(b.act, p, conn, size)
+	data, err := s.captureFullPage(b.act, conn, size)
 	if err != nil {
 		return "", info, err
 	}
@@ -209,11 +209,13 @@ func (m *CobrowseSessionManager) ScreenshotFullPage(id, target string) (string, 
 // then restores only the override of the connection that asked, so on an
 // emulated page it must run on the retained connection: from any other one it
 // would silently end the emulation (TestCobrowseRealBrowserDevicePresets).
-func (s *cobrowseSession) captureFullPage(ctx context.Context, p pin, conn *cdpConn, size CobrowseDimensions) (string, error) {
+// The caller masked and measured conn's page, so the retained connection is
+// used only when it is on that same page; a popup is captured over conn.
+func (s *cobrowseSession) captureFullPage(ctx context.Context, conn *cdpConn, size CobrowseDimensions) (string, error) {
 	s.emulationMu.Lock()
 	defer s.emulationMu.Unlock()
 	w, h := float64(size.Width), float64(size.Height)
-	retained, em := s.emulationFor(p)
+	retained, em := s.emulationFor(conn.target.WebSocketDebuggerURL)
 	if retained != nil {
 		conn = retained
 	}

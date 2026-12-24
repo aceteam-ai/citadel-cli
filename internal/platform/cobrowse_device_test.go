@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -97,5 +98,99 @@ func TestDeviceIsReportedForItsOwnPageOnly(t *testing.T) {
 	}
 	if got := s.deviceLocked("popup"); got != DeviceDesktop {
 		t.Fatalf("popup = %q", got)
+	}
+}
+
+// openFakePopup makes the fake browser list a popup first, which an untracked
+// session then drives.
+func openFakePopup(f *fakeCDPServer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.popup = true
+}
+
+// Without page tracking, the page masked and measured is the page captured,
+// also when the retained emulation connection is on the popup's opener.
+func TestUntrackedFullPageCapturesTheMaskedPage(t *testing.T) {
+	m, st, f := startSessionOnFakeCDP(t)
+	t.Cleanup(func() { _ = m.StopAll() })
+	f.mu.Lock()
+	f.screenshotData = base64.StdEncoding.EncodeToString([]byte("png"))
+	f.custom = func(method string, _ map[string]any) (map[string]any, bool) {
+		if method == "Page.getLayoutMetrics" {
+			return map[string]any{"cssContentSize": map[string]any{"width": 400.0, "height": 2000.0}}, true
+		}
+		return nil, false
+	}
+	f.mu.Unlock()
+	if _, err := m.SetDevice(st.ID, "", "iphone"); err != nil {
+		t.Fatal(err)
+	}
+	capture := func(page string, scale float64) {
+		t.Helper()
+		if _, _, err := m.ScreenshotFullPage(st.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		// The mask is the only script a capture evaluates.
+		masks, shots := f.callsFor("Runtime.evaluate"), f.callsFor("Page.captureScreenshot")
+		if len(masks) == 0 {
+			t.Fatal("no mask was installed")
+		}
+		mask, shot := masks[len(masks)-1], shots[len(shots)-1]
+		clip, _ := shot.Params["clip"].(map[string]any)
+		if mask.Page != page || shot.Page != page || clip["scale"] != scale {
+			t.Fatalf("masked %s, captured %s at scale %v; want %s at %v", mask.Page, shot.Page, clip["scale"], page, scale)
+		}
+	}
+	capture("/devtools/page/1", 1/devicePresets["iphone"].scale)
+	openFakePopup(f)
+	capture("/devtools/page/2", 1)
+}
+
+// Without page tracking, a popup is reported as desktop and a preset set then
+// goes to the popup, not to its opener.
+func TestUntrackedDeviceFollowsThePopup(t *testing.T) {
+	m, st, f := startSessionOnFakeCDP(t)
+	t.Cleanup(func() { _ = m.StopAll() })
+	if _, err := m.SetDevice(st.ID, "", "iphone"); err != nil {
+		t.Fatal(err)
+	}
+	openFakePopup(f)
+	if got, _ := m.SessionStatus(st.ID); got.Device != DeviceDesktop {
+		t.Fatalf("popup device = %q", got.Device)
+	}
+	got, err := m.SetDevice(st.ID, "", "pixel")
+	if err != nil || got.Device != "pixel" {
+		t.Fatalf("set on the popup: device=%q err=%v", got.Device, err)
+	}
+	calls := f.callsFor("Emulation.setDeviceMetricsOverride")
+	if page := calls[len(calls)-1].Page; page != "/devtools/page/2" {
+		t.Fatalf("preset sent to %s", page)
+	}
+}
+
+// A handoff that lands while a replacement preset is applied refuses the
+// action, but the session must still know which override the browser holds.
+func TestSetDeviceRecordsAnAppliedPresetWhenTheFenceRefuses(t *testing.T) {
+	m, st, f := startSessionOnFakeCDP(t)
+	t.Cleanup(func() { _ = m.StopAll() })
+	if _, err := m.SetDevice(st.ID, "", "iphone"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.custom = func(method string, _ map[string]any) (map[string]any, bool) {
+		if method == "Emulation.setTouchEmulationEnabled" { // the last call of apply
+			if _, err := m.Handoff(st.ID); err != nil {
+				t.Errorf("handoff: %v", err)
+			}
+		}
+		return nil, false
+	}
+	f.mu.Unlock()
+	if _, err := m.SetDevice(st.ID, "", "pixel"); !errors.Is(err, ErrHandedOff) {
+		t.Fatalf("set_device = %v, want ErrHandedOff", err)
+	}
+	if got, _ := m.SessionStatus(st.ID); got.Device != "pixel" {
+		t.Fatalf("status device = %q, want the applied pixel", got.Device)
 	}
 }

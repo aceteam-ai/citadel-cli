@@ -80,16 +80,27 @@ func (m *CobrowseSessionManager) setEmulationAsserted(id string, em emulation) (
 		s.markAction()
 		return s.statusCtx(b.op), nil
 	}
-	existingConn, current := s.emulationFor(p)
+	page := p
+	if page.ws == "" {
+		// Without page tracking the pin names no page; resolve the one driven
+		// now, so an override held on another page is not taken for its own.
+		t, err := pickTargetContext(b.act, p.port)
+		if err != nil {
+			return CobrowseSessionStatus{}, err
+		}
+		page.id, page.ws = t.ID, t.WebSocketDebuggerURL
+	}
+	existingConn, current := s.emulationFor(page.ws)
 	if existingConn != nil && !existingConn.failed {
 		if err := em.apply(b.act, existingConn, current.device != ""); err == nil {
-			if err := s.fence(b.op, p); err != nil {
-				return CobrowseSessionStatus{}, err
-			}
+			// The browser holds em now, whatever the fence says.
 			s.mu.Lock()
 			s.emulation = em
 			s.mu.Unlock()
 			s.persistRecord()
+			if err := s.fence(b.op, p); err != nil {
+				return CobrowseSessionStatus{}, err
+			}
 			s.markAction()
 			return s.statusCtx(b.op), nil
 		}
@@ -101,7 +112,7 @@ func (m *CobrowseSessionManager) setEmulationAsserted(id string, em emulation) (
 			return CobrowseSessionStatus{}, err
 		}
 	}
-	if err := s.attachEmulation(b.act, p, em, func() error { return s.fence(b.op, p) }); err != nil {
+	if err := s.attachEmulation(b.act, page, em, func() error { return s.fence(b.op, p) }); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
 	s.persistRecord()
@@ -130,6 +141,9 @@ func (s *cobrowseSession) attachEmulation(ctx context.Context, p pin, em emulati
 	previousConn, previousCancel := s.viewportConn, s.viewportCancel
 	s.viewportConn, s.viewportCancel = conn, lifetimeCancel
 	s.emulation, s.emulationTarget = em, p.id
+	if p.id == "" {
+		s.emulationTarget = conn.target.ID
+	}
 	s.mu.Unlock()
 	if previousCancel != nil {
 		previousCancel()
@@ -141,11 +155,11 @@ func (s *cobrowseSession) attachEmulation(ctx context.Context, p pin, em emulati
 }
 
 // emulationFor returns the retained connection and its override when they are
-// on p's page, or nil. The caller holds emulationMu.
-func (s *cobrowseSession) emulationFor(p pin) (*cdpConn, emulation) {
+// on the page whose debugger URL is ws, or nil. The caller holds emulationMu.
+func (s *cobrowseSession) emulationFor(ws string) (*cdpConn, emulation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.viewportConn == nil || (p.ws != "" && s.viewportConn.target.WebSocketDebuggerURL != p.ws) {
+	if s.viewportConn == nil || s.viewportConn.target.WebSocketDebuggerURL != ws {
 		return nil, emulation{}
 	}
 	return s.viewportConn, s.emulation

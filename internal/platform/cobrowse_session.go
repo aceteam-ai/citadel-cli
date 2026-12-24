@@ -413,7 +413,7 @@ type cobrowseSession struct {
 	firstLoadPending bool
 	pendingOrigin    string
 	// emulation is the viewport or device override held by viewportConn on the
-	// page emulationTarget (empty without page tracking), all guarded by mu.
+	// page emulationTarget, all guarded by mu.
 	emulation       emulation
 	emulationTarget string
 	viewportConn    *cdpConn
@@ -1385,6 +1385,9 @@ func (s *cobrowseSession) statusProbed(parent context.Context) (st CobrowseSessi
 	}
 	st.URL = t.URL
 	s.noteURL(t.URL)
+	s.mu.Lock()
+	st.Device = s.deviceLocked(t.ID)
+	s.mu.Unlock()
 	return st
 }
 
