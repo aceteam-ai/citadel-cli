@@ -616,7 +616,13 @@ IPv6 address is added (`ipv6Slash64s`, for an off-link prefix); a failed route
 read falls back to the masks. Linux reads only the main routing table. Hairpin
 NAT through the router's public IPv4 stays a known gap. The guard refuses
 past `EgressGuardOptions.MaxConns` (503) and closes a tunnel idle for
-`IdleTimeout` (`idleReader`); it has no proxy auth yet. A
+`IdleTimeout` (`idleReader`); it has no proxy auth yet.
+`EgressGuard.HoldTraffic` drains it before `ArmEffectGuard` attaches to a
+running session: it ends admitted work on both the upstream and the browser
+side, so a page that stops reading cannot stall the arm, and waits at most
+`HoldWait`. A hold that fails closes the guard for good (`AllowTraffic` is then
+a no-op) and `ArmEffectGuard` stops the session (`TestHoldTraffic*`,
+`TestArmEffectGuardFailureEndsTheSession`). A
 proxied browser also gets `--disable-extensions`, `--disable-quic`,
 `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1` and BOTH
 WebRTC policy spellings: Chrome 156 ignores `--force-webrtc-ip-handling-policy`
