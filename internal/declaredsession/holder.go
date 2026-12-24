@@ -101,7 +101,7 @@ type holder struct {
 	restartCommand bool
 	// resumes is resume.json; nil leaves argv selection exactly as declared.
 	resumes    resumeRecords
-	transcript func(home, cwd, id string) bool
+	transcript func(root, cwd, id string) bool
 	spawn      func(Declaration, []string, []string, uint64) (holderChild, error)
 	resolve    func(string, string, []string) (string, error)
 	await      func(context.Context, <-chan struct{}, time.Duration) error
@@ -402,16 +402,13 @@ func (h *holder) startChild() error {
 	if (h.restartCommand || h.state.ChildGeneration != 0) && len(h.declaration.CommandRestart) != 0 {
 		argv = append([]string(nil), h.declaration.CommandRestart...)
 	}
-	path, home := "", ""
+	path := ""
 	for _, entry := range h.environment.Env {
 		if value, found := strings.CutPrefix(entry, "PATH="); found {
 			path = value
 		}
-		if value, found := strings.CutPrefix(entry, "HOME="); found {
-			home = value
-		}
 	}
-	resume, err := h.planResume(home)
+	resume, err := h.planResume()
 	if err != nil {
 		return ErrUnavailable
 	}

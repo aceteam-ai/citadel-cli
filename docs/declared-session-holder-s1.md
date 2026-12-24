@@ -146,22 +146,23 @@ and nothing else, and logs the outcome rather than the build output.
 
 `planClaudeResume` decides the argv for a host `harness: claude-code`
 declaration with no `command_restart` whose command does not already choose a
-conversation (`-r`, `--resume`, `-c`, `--continue`, `--fork-session`, `-p`).
+conversation (`-r`, `--resume`, `-c`, `--continue`, `--fork-session`, `-p`) and
+names `claude` directly, with no wrapper and no `--`. A command that does choose
+one is covered by the unattended start check (`resumeRefusal`) instead.
 The conversation id is known exactly, never found by scanning transcripts: it is
 the id the command pins with `--session-id`, or one the holder assigns with
 `--session-id` on a fresh start. `SessionStore.WriteResume` makes it durable in
 `resume.json` before the child starts, so a crash cannot leave an older id to be
 resumed. On every later spawn (crash restart, or a holder started after a reboot)
 `claudeTranscriptPresent` checks the one transcript path that id names for the
-declared cwd. Present: the child starts with `--resume <id>` and `resume_status`
+declared cwd, under the declared `CLAUDE_CONFIG_DIR` if set. Present: the child starts with `--resume <id>` and `resume_status`
 is `resumed`. Absent: the plain declared command runs under a new id and the
 status is `resume_unavailable`; another session's id is never used. `state.json`
 carries `resume_id` and `resume_status`, which `citadel sessions status` shows,
 and the spawn event carries the same status as its reason.
 
 Not in this slice: Codex and other harnesses, sourcing the id from the
-harness's presence heartbeat, the S2 boot reconciler that starts declarations
-after a reboot without an operator, and a heartbeat projection.
+harness's presence heartbeat, and a heartbeat projection.
 
 ### Durable clean-stop overlay
 
@@ -280,3 +281,15 @@ The invocation fence is based on the reviewed
 [invocation path generation](https://github.com/systemd/systemd/blob/v255/src/core/unit.c),
 and [object-label escaping](https://github.com/systemd/systemd/blob/v255/src/basic/bus-label.c).
 These references establish source semantics, not the installed fleet baseline.
+
+## Adopting live tmux panes (#1716, plan only)
+
+`citadel sessions adopt [--pane %N --name NAME]` prints a dry-run plan for moving
+live tmux harness panes into declared sessions. `sessionadopt.Build` owns the
+decision: a pane is ready only when its harness is Claude Code or Codex, it holds
+exactly one resume reference, it is not already inside a declared holder, the
+name is valid and not declared, and one capture of its screen shows an idle,
+empty input box (`laneop.ReadScreen`); a busy harness, an open prompt, unsent
+input or an unrecognized screen refuses. The command reads only: it writes no
+declaration, stops no harness and changes no pane. The cutover waits for the
+declared-session resume form (#1715), so `cutover_available` is false.

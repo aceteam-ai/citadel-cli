@@ -208,6 +208,10 @@ func controlCenterAPIPublisherConfig(client *redisapi.Client, nodeID, headscaleN
 	}
 }
 
+// gpuComputeCapsFn is the compute-capability probe behind the service choices
+// and the start admission; a var so tests need no GPU.
+var gpuComputeCapsFn = platform.GPUComputeCapsCached
+
 // Keep a live, adoptable external engine visible without advertising a new
 // managed CUDA launch. An isolated node never observes the shared endpoint.
 func controlCenterAvailableServicesForHost(goos string, gpuCount func() int, serving func(context.Context, string, int) ([]string, bool)) []string {
@@ -223,7 +227,8 @@ func controlCenterAvailableServicesForHost(goos string, gpuCount func() int, ser
 			}
 		}
 	}
-	return services.AvailableServicesForHost(goos, func() int { return count }, observed...)
+	return services.FilterByComputeCap(
+		services.AvailableServicesForHost(goos, func() int { return count }, observed...), gpuComputeCapsFn)
 }
 
 func externalEngineServingForChoices(_ context.Context, name string, _ int) ([]string, bool) {

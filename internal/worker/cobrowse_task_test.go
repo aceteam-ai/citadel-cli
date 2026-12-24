@@ -76,6 +76,7 @@ func (b *fixtureTaskBrowser) Navigate(_ context.Context, _, url string) error {
 func (b *fixtureTaskBrowser) Extract(context.Context, string, string) (string, error) {
 	return "Ada", nil
 }
+func (b *fixtureTaskBrowser) Scroll(context.Context, string, float64) error { return nil }
 
 type fixtureTaskModel struct{ calls int }
 

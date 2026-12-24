@@ -134,10 +134,11 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isHousekeepingReadOnlyCommand(cmd) {
 			return
 		}
-		// Explicit owner-only seat metadata must not bootstrap CA trust, read
-		// device credentials, repair an update or start the updater/logging.
-		// This follows profile admission so HPC's positive list stays closed.
-		if isHarnessSeatCLI(cmd) {
+		// Explicit owner-only seat metadata and the read-only harness listing
+		// must not bootstrap CA trust, read device credentials, repair an update
+		// or start the updater/logging. This follows profile admission so HPC's
+		// positive list stays closed.
+		if isHarnessLocalCLI(cmd) {
 			return
 		}
 		// The CI runner supervisor runs as the dedicated CI account, and its

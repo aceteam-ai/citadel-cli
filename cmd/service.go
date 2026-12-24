@@ -524,6 +524,9 @@ func (e *cudaServiceUnavailableError) Error() string { return "cannot start " + 
 // or malformed records refuse. Unknown hardware never becomes proven absence.
 func serviceStartAdmissionForHost(serviceName string, probe func() int, adopt func(string) (string, bool)) (bool, error) {
 	reason := svcports.CUDAStartRefusal(serviceName, runtime.GOOS, probe)
+	if reason == "" {
+		reason = svcports.ComputeCapStartRefusal(serviceName, gpuComputeCapsFn)
+	}
 	if _, allow := status.AdoptableExternalEnginePort(serviceName); allow && composeProjectOverride() == "" {
 		record, err := externalengine.Load(network.GetNodeConfigDir())
 		if err != nil {
