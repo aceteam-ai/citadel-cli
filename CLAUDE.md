@@ -410,6 +410,12 @@ session's conversation. `declaredsession.Report` is the only projection of these
 the node (heartbeat `declared_sessions`): add a field there only if it cannot carry argv, a path, an
 environment value or console output. See `docs/declared-session-reconcile.md`.
 
+`TargetProbe.Frame` makes `inspectTargetCachedOn` read the target in the named iframe's own isolated
+world (#2655): `page_url` is then the frame's document, `top_url` the embedding page, and the frame and
+its `loaderId` are bound into the guard token. A frame target is never reported as a safe top-level GET.
+`ClickFrameGuarded` probes by frame id and maps the probed point through `framePagePoint`, before the
+move and again before the press. The `RealBrowserFrameGuard` tests pin it.
+
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,
 frame and loader context, invalidates a lost context without retrying the read,

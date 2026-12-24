@@ -289,15 +289,26 @@ func TestCobrowseSession_FrameActionsRejectInvalidFrameBeforeSessionLookup(t *te
 	}
 }
 
-func TestCobrowseSession_FrameClickRejectsCoordinatesAndTargetToken(t *testing.T) {
-	for _, extra := range []map[string]string{{"x": "1", "y": "2"}, {"expected_target_token": ""}} {
-		payload := map[string]string{"action": CobrowseSessionActionClick, "session_id": "missing", "frame": "0", "selector": "#go"}
-		for k, v := range extra {
-			payload[k] = v
+func TestCobrowseSession_FrameTargetRejectsCoordinates(t *testing.T) {
+	for _, action := range []string{CobrowseSessionActionClick, CobrowseSessionActionInspectTarget} {
+		_, err := runSession(t, map[string]string{
+			"action": action, "session_id": "missing", "frame": "0", "x": "1", "y": "2",
+		})
+		if err == nil || !strings.Contains(err.Error(), "requires a selector without coordinates") {
+			t.Fatalf("%s accepted coordinates with a frame: %v", action, err)
 		}
-		_, err := runSession(t, payload)
-		if err == nil || !strings.Contains(err.Error(), "frame click requires") {
-			t.Fatalf("frame click accepted conflicting target: %v", err)
+	}
+}
+
+// A malformed token on a frame click is refused, never treated as no token.
+func TestCobrowseSession_FrameClickChecksItsTargetToken(t *testing.T) {
+	for _, token := range []string{"", "abc", strings.Repeat("z", 64)} {
+		_, err := runSession(t, map[string]string{
+			"action": CobrowseSessionActionClick, "session_id": "missing", "frame": "0", "selector": "#go",
+			"expected_target_token": token,
+		})
+		if !errors.Is(err, platform.ErrTargetChanged) {
+			t.Fatalf("token %q: %v", token, err)
 		}
 	}
 }

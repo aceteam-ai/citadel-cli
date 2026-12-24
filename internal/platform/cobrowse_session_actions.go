@@ -691,11 +691,16 @@ func (m *CobrowseSessionManager) ClickGuarded(id, selector string, x, y *float64
 	return m.click(id, "", selector, x, y, expected, true)
 }
 
+// ClickFrameGuarded is ClickGuarded for a target in an iframe.
+func (m *CobrowseSessionManager) ClickFrameGuarded(id, frame, selector, expected string) (CobrowseSessionStatus, error) {
+	return m.click(id, frame, selector, nil, nil, expected, true)
+}
+
 func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64, expected string, guarded bool) (CobrowseSessionStatus, error) {
 	if err := validateActionFrame(frame); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	if frame != "" && (selector == "" || x != nil || y != nil || guarded) {
+	if frame != "" && (selector == "" || x != nil || y != nil) {
 		return CobrowseSessionStatus{}, ErrTargetChanged
 	}
 	if guarded {
@@ -722,14 +727,17 @@ func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64
 	st, err := s.runAction(b, p, "click", func(r *actionRun) error {
 		var cx, cy float64
 		var selectedFrame actionFrame
+		if frame != "" {
+			var err error
+			if selectedFrame, err = prepareActionFrame(r.conn, frame); err != nil {
+				return err
+			}
+		}
 		if selector != "" {
 			if !guarded {
 				var err error
 				if frame != "" {
-					selectedFrame, err = prepareActionFrame(r.conn, frame)
-					if err == nil {
-						cx, cy, err = frameClickPoint(r.conn, selectedFrame, selector)
-					}
+					cx, cy, err = frameClickPoint(r.conn, selectedFrame, selector)
 				} else {
 					cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
 				}
@@ -742,21 +750,28 @@ func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64
 		}
 		probe := TargetProbe{Kind: "click", Selector: selector, X: x, Y: y}
 		targetKey := fmt.Sprintf("%d/%s/%s", p.port, p.id, p.ws)
-		checkTarget := func() (TargetInfo, error) {
+		checkTarget := func() (float64, float64, error) {
 			info, probeErr := inspectTargetCachedOn(r.conn, TargetProbe{
-				Kind: probe.Kind, Selector: probe.Selector, X: probe.X, Y: probe.Y,
+				// The frame id, not the caller's selector: the probe must read
+				// the frame the point is mapped through.
+				Kind: probe.Kind, Selector: probe.Selector, X: probe.X, Y: probe.Y, Frame: selectedFrame.id,
 			}, r.fence, &s.formWorld, targetKey)
 			if probeErr != nil || !info.Resolved || !info.GuardPoint || info.GuardToken != expected {
-				return TargetInfo{}, ErrTargetChanged
+				return 0, 0, ErrTargetChanged
 			}
-			return info, nil
+			return info.GuardX, info.GuardY, nil
+		}
+		if guarded && frame != "" {
+			inFrame := checkTarget
+			checkTarget = func() (float64, float64, error) {
+				return framePagePoint(r.conn, selectedFrame, inFrame)
+			}
 		}
 		if guarded {
-			info, err := checkTarget()
-			if err != nil {
+			var err error
+			if cx, cy, err = checkTarget(); err != nil {
 				return err
 			}
-			cx, cy = info.GuardX, info.GuardY
 		}
 		// Selector settling awaits page JavaScript, during which a human can
 		// take control or the active page can change. The final fence checks
@@ -768,10 +783,7 @@ func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64
 		r.eff.Dispatched = true
 		var beforePress func() (float64, float64, error)
 		if guarded {
-			beforePress = func() (float64, float64, error) {
-				info, err := checkTarget()
-				return info.GuardX, info.GuardY, err
-			}
+			beforePress = checkTarget
 		} else if frame != "" {
 			beforePress = func() (float64, float64, error) {
 				return frameClickPoint(r.conn, selectedFrame, selector)

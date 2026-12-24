@@ -86,6 +86,14 @@ func (f frameCaller) Call(method string, params map[string]any) (map[string]any,
 // For now only direct child frames can be clicked; nested frame coordinates
 // need a separate owner-chain mapping and fail closed here.
 func frameClickPoint(c cdpCaller, f actionFrame, selector string) (float64, float64, error) {
+	return framePagePoint(c, f, func() (float64, float64, error) {
+		return resolveSelectorCenterOn(frameCaller{c, f.contextID}, selector)
+	})
+}
+
+// framePagePoint maps the in-frame point locate returns, which runs after the
+// iframe was scrolled into view.
+func framePagePoint(c cdpCaller, f actionFrame, locate func() (float64, float64, error)) (float64, float64, error) {
 	tree, err := c.Call("Page.getFrameTree", nil)
 	if err != nil {
 		return 0, 0, err
@@ -115,7 +123,7 @@ func frameClickPoint(c cdpCaller, f actionFrame, selector string) (float64, floa
 	if _, err := c.Call("DOM.scrollIntoViewIfNeeded", ref); err != nil {
 		return 0, 0, err
 	}
-	localX, localY, err := resolveSelectorCenterOn(frameCaller{c, f.contextID}, selector)
+	localX, localY, err := locate()
 	if err != nil {
 		return 0, 0, err
 	}
