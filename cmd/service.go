@@ -519,17 +519,13 @@ type cudaServiceUnavailableError struct{ reason string }
 
 func (e *cudaServiceUnavailableError) Error() string { return "cannot start " + e.reason }
 
-// engineComputeCaps is the compute-capability source for engine choices and the
-// start refusal. A package var so tests never shell out to nvidia-smi.
-var engineComputeCaps = platform.GetGPUComputeCaps
-
 // gpuStartRefusal is the one GPU check every start path in cmd makes: no NVIDIA
 // GPU at all, then a GPU of the wrong compute capability.
 func gpuStartRefusal(name string, gpuCount func() int) string {
 	if reason := svcports.CUDAStartRefusal(name, runtime.GOOS, gpuCount); reason != "" {
 		return reason
 	}
-	return svcports.ComputeCapStartRefusal(name, engineComputeCaps)
+	return svcports.ComputeCapStartRefusal(name, gpuComputeCapsFn)
 }
 
 // Admission is shared by the CLI, boot and Control Center paths. A validated

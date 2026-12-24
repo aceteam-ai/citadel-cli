@@ -80,6 +80,7 @@ var readyPathByEngine = map[string]string{
 	"llamacpp":        "/v1/models",
 	"llamampere":      "/v1/models",
 	"bonsai":          "/v1/models",
+	"basalt":          "/health",
 	"ollama":          "/api/tags",
 }
 
@@ -96,6 +97,7 @@ var readyPathByEngine = map[string]string{
 // named case the same way the real switch's fallthrough does.
 var loadEstimateByEngine = map[string]time.Duration{
 	"bonsai":          3 * time.Minute,
+	"basalt":          3 * time.Minute,
 	"vllm":            90 * time.Second,
 	"sglang":          90 * time.Second,
 	"unlimited-ocr":   90 * time.Second,
@@ -160,6 +162,7 @@ var dialectByEngine = map[string]RequestDialect{
 	"llamacpp":        OpenAIChat,
 	"llamampere":      OpenAIChat,
 	"bonsai":          OpenAIChat,
+	"basalt":          OpenAIChat,
 	"unlimited-ocr":   OpenAIChat,
 	"granite-docling": OpenAIChat,
 }

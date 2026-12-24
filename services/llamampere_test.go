@@ -60,30 +60,32 @@ func TestLlamAmpereExtraArgs(t *testing.T) {
 	}
 }
 
-func TestComputeCapGate(t *testing.T) {
+func TestLlamAmpereComputeCapGate(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		caps    []string
-		block   string
+		fit     ComputeCapFit
 		refused bool
 	}{
-		{"ampere", []string{"8.6"}, "", false},
-		{"two ampere", []string{"8.6", "8.6"}, "", false},
+		{"ampere", []string{"8.6"}, ComputeCapOK, false},
+		{"two ampere", []string{"8.6", "8.6"}, ComputeCapOK, false},
 		{"unknown", nil, ComputeCapUnknown, false},
 		{"a100", []string{"8.0"}, ComputeCapUnsupported, true},
 		{"ada", []string{"8.9"}, ComputeCapUnsupported, true},
 		{"mixed", []string{"8.6", "9.0"}, ComputeCapUnsupported, true},
+		{"one unreadable", []string{"8.6", "[N/A]"}, ComputeCapUnknown, false},
+		{"unreadable and ada", []string{"[N/A]", "8.9"}, ComputeCapUnsupported, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			caps := func() []string { return tc.caps }
-			if got := ComputeCapBlock("llamampere", tc.caps); got != tc.block {
-				t.Errorf("block = %q, want %q", got, tc.block)
+			if got := ComputeCapFitFor("llamampere", caps); got != tc.fit {
+				t.Errorf("fit = %v, want %v", got, tc.fit)
 			}
 			if got := ComputeCapStartRefusal("llamampere", caps); (got != "") != tc.refused {
 				t.Errorf("start refusal = %q, want refused=%v", got, tc.refused)
 			}
 			got := FilterByComputeCap([]string{"llamacpp", "llamampere", "vllm"}, caps)
-			if slices.Contains(got, "llamampere") != (tc.block == "") {
+			if slices.Contains(got, "llamampere") != (tc.fit == ComputeCapOK) {
 				t.Errorf("advertised = %v", got)
 			}
 			if !slices.Contains(got, "llamacpp") || !slices.Contains(got, "vllm") {

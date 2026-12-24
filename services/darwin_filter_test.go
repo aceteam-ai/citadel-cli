@@ -22,7 +22,7 @@ func TestAvailableServicesFor_DarwinFiltersCUDAEngines(t *testing.T) {
 	}
 
 	// CUDA-only engines are never advertised on darwin.
-	mustExclude := []string{"vllm", "sglang", "bonsai", "diffusers", "unlimited-ocr", "omnivoice", "granite-docling"}
+	mustExclude := []string{"vllm", "sglang", "bonsai", "diffusers", "unlimited-ocr", "omnivoice", "granite-docling", "basalt"}
 	for _, s := range mustExclude {
 		if inDarwin[s] {
 			t.Errorf("darwin available services must NOT advertise CUDA-only engine %q; got %v", s, darwin)

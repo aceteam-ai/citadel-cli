@@ -134,6 +134,9 @@ const (
 	// API on :8000), so `${CITADEL_GRANITE_DOCLING_HOST_PORT}` resolves at
 	// `docker compose up`.
 	EnvGraniteDoclingHostPort = "CITADEL_GRANITE_DOCLING_HOST_PORT"
+	// EnvBasaltHostPort carries the host port for the basalt engine (an embedded
+	// ServiceMap compose serving the OpenAI API on :8080).
+	EnvBasaltHostPort = "CITADEL_BASALT_HOST_PORT"
 )
 
 // Citadel-assigned host ports for the pre-packaged compose services. These are
@@ -250,9 +253,9 @@ const (
 	SanottsHostPort = 8219
 	// llamampere: the llama.cpp fork for NVIDIA Ampere (services/compose/
 	// llamampere.yml, citadel-cli#2612). Next free slot in the 8200 block after
-	// sanotts's 8219. host 8220 -> container 8080, loopback by default like
+	// basalt's 8220. host 8221 -> container 8080, loopback by default like
 	// llamacpp.
-	LlamAmpereHostPort = 8220
+	LlamAmpereHostPort = 8221
 	// voice-clone: the voice-cloning TTS module (Resemble AI Chatterbox, MIT, the
 	// default; opt-in k2-fsa OmniVoice CC-BY-NC voice design) --
 	// aceteam-ai/citadel-services#28/#29. Next free slot in the 8200 block after
@@ -279,6 +282,10 @@ const (
 	// bound to 127.0.0.1 only: no auth of its own, and its consumer is the
 	// node's own docparse adapter.
 	GraniteDoclingHostPort = 8218
+	// basalt: the Basalt engine for Blackwell GPUs (services/compose/basalt.yml,
+	// citadel-cli#2613). Next free slot after sanotts's 8219. Published on
+	// 127.0.0.1 only: no auth of its own, mesh reach is via the gateway.
+	BasaltHostPort = 8220
 )
 
 // defaultVLLMHostPort is the vLLM host port when CITADEL_VLLM_HOST_PORT is unset.
@@ -407,6 +414,7 @@ var ServiceHostPorts = map[string]int{
 	"radiology":       RadiologyHostPort,
 	"paw-compile":     PAWCompileHostPort,
 	"granite-docling": GraniteDoclingHostPort,
+	"basalt":          BasaltHostPort,
 }
 
 // serviceHostPortEnv maps each managed service to the compose env-var that
@@ -432,6 +440,7 @@ var serviceHostPortEnv = map[string]string{
 	"radiology":       EnvRadiologyHostPort,
 	"paw-compile":     EnvPAWCompileHostPort,
 	"granite-docling": EnvGraniteDoclingHostPort,
+	"basalt":          EnvBasaltHostPort,
 }
 
 // HostPortEnv returns "KEY=value" entries for every citadel-managed host port,

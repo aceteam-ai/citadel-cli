@@ -18,6 +18,13 @@ type HeldRequest struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// ViewerHeldRequest adds bounded form field names to one attached viewer
+// offer. Status and audit continue to use HeldRequest without these names.
+type ViewerHeldRequest struct {
+	HeldRequest
+	FormFieldNames []string `json:"form_field_names,omitempty"`
+}
+
 // PausedRequest is the CDP handle needed to resolve one paused request. The
 // request bytes remain in the browser, not in this table.
 type PausedRequest struct {
@@ -27,6 +34,7 @@ type PausedRequest struct {
 
 type heldEntry struct {
 	public     HeldRequest
+	fieldNames []string
 	paused     PausedRequest
 	generation uint64
 }
@@ -75,6 +83,7 @@ func (t *HeldTable) Hold(p PausedRequest, facts RequestFacts, body []byte, gener
 	effectID := hex.EncodeToString(mac.Sum(nil)[:16])
 	entry := heldEntry{
 		public:     HeldRequest{EffectID: effectID, Summary: Summarize(facts), ExpiresAt: now.Add(expiry)},
+		fieldNames: previewFormFieldNames(facts.ContentType, body),
 		paused:     p,
 		generation: generation,
 	}
@@ -133,6 +142,23 @@ func (t *HeldTable) List(now time.Time) []HeldRequest {
 	for _, e := range t.entries {
 		if now.Before(e.public.ExpiresAt) {
 			out = append(out, e.public)
+		}
+	}
+	return out
+}
+
+// ViewerList returns only current-generation offers for the attached viewer.
+// The names are stored with the held request and disappear on every path that
+// removes that request, including decision, expiry and drain.
+func (t *HeldTable) ViewerList(now time.Time, generation uint64) []ViewerHeldRequest {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]ViewerHeldRequest, 0, len(t.entries))
+	for _, e := range t.entries {
+		if generation == e.generation && now.Before(e.public.ExpiresAt) {
+			out = append(out, ViewerHeldRequest{
+				HeldRequest: e.public, FormFieldNames: append([]string(nil), e.fieldNames...),
+			})
 		}
 	}
 	return out

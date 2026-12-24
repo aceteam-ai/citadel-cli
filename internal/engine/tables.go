@@ -41,7 +41,7 @@ import (
 // managedProbeEngineNames lists the managed serving engines the heartbeat's
 // model/health probe iterates. Moved from internal/status's
 // managedProbeEngines (internal/status/engines.go).
-var managedProbeEngineNames = []string{"vllm", "ollama", "llamacpp", "bonsai", "unlimited-ocr", "sglang", "granite-docling", "llamampere"}
+var managedProbeEngineNames = []string{"vllm", "ollama", "llamacpp", "bonsai", "unlimited-ocr", "sglang", "granite-docling", "llamampere", "basalt"}
 
 // idleCapableEngineNames lists the engines with a reliable SCRAPED
 // idle/request signal (currently only vLLM's Prometheus counters). Moved
@@ -87,12 +87,14 @@ var modelEnvVarsByEngine = map[string][]string{
 	"bonsai":          {"BONSAI_MODEL"},
 	"llamacpp":        {"LLAMACPP_MODEL"},
 	"llamampere":      {"LLAMAMPERE_MODEL"},
+	"basalt":          {"BASALT_MODEL"},
 }
 
 var defaultModelByEngine = map[string]string{
 	"unlimited-ocr":   "baidu/Unlimited-OCR",
 	"granite-docling": GraniteDoclingModel2B,
 	"bonsai":          "Bonsai-27B-Q1_0.gguf",
+	"basalt":          "Qwen4-35B-A3B-NVFP4.basalt",
 }
 
 var vramEstimateMBByEngine = map[string]int{
@@ -108,7 +110,10 @@ var vramEstimateMBByEngine = map[string]int{
 	// llamampere: sized for the 24 GB Ampere builds it exists to serve
 	// (citadel-cli#2612). An estimate until a node measures the pair.
 	"llamampere": 22000,
-	"ollama":     8000,
+	// basalt sizes its expert cache to the free VRAM and keeps the rest in RAM,
+	// so this is a floor that lets it start on a 16 GB card, not a model size.
+	"basalt": 14000,
+	"ollama": 8000,
 }
 
 // Granite Docling V2 model ids (citadel-cli#2298). The 2B is the default.
@@ -219,6 +224,7 @@ var roleByEngine = map[string]Role{
 	"llamacpp":        RoleChat,
 	"llamampere":      RoleChat,
 	"bonsai":          RoleChat,
+	"basalt":          RoleChat,
 	"unlimited-ocr":   RoleDocumentParse,
 	"granite-docling": RoleDocumentParse,
 }

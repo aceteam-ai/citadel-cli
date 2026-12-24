@@ -100,6 +100,7 @@ func TestTypeFromName(t *testing.T) {
 		"OLLAMA-Big":         "ollama", // case-insensitive
 		"bonsai":             "bonsai",
 		"citadel-llamampere": "llamampere",
+		"basalt":             "basalt",
 		"unlimited-ocr":      "unlimited-ocr",
 		"llamacpp":           "llamacpp",
 		"llama.cpp":          "llamacpp",

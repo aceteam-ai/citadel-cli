@@ -43,6 +43,7 @@ var chatBackends = map[string]bool{
 	"llamacpp":      true,
 	"bonsai":        true,
 	"llamampere":    true,
+	"basalt":        true,
 	"unlimited-ocr": true,
 }
 

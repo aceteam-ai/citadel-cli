@@ -72,6 +72,7 @@ var engineReadyPath = map[string]string{
 	"llamacpp":        "/v1/models",
 	"llamampere":      "/v1/models",
 	"bonsai":          "/v1/models",
+	"basalt":          "/health", // 503 while loading (basalt.yml --health-loading)
 	"ollama":          "/api/tags",
 }
 

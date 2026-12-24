@@ -2791,10 +2791,6 @@ func boolToStatus(running bool) string {
 	return "stopped"
 }
 
-// engineComputeCaps is the compute-capability source for the start refusal. A
-// package var so tests never shell out to nvidia-smi.
-var engineComputeCaps = platform.GetGPUComputeCaps
-
 func (h *ServiceHandler) cudaStartRefusal(name string) string {
 	probe := h.gpuCount
 	if probe == nil {
@@ -2803,5 +2799,8 @@ func (h *ServiceHandler) cudaStartRefusal(name string) string {
 	if reason := embeddedservices.CUDAStartRefusal(name, runtime.GOOS, probe); reason != "" {
 		return reason
 	}
-	return embeddedservices.ComputeCapStartRefusal(name, engineComputeCaps)
+	return embeddedservices.ComputeCapStartRefusal(name, gpuComputeCapsFn)
 }
+
+// gpuComputeCapsFn is the compute-capability probe; a var so tests need no GPU.
+var gpuComputeCapsFn = platform.GPUComputeCapsCached

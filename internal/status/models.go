@@ -78,6 +78,7 @@ var engineDisplayLabel = map[string]string{
 	"llamacpp":        "llama.cpp",
 	"llamampere":      "llamAmpere",
 	"bonsai":          "bonsai",
+	"basalt":          "Basalt",
 	"unlimited-ocr":   "Unlimited-OCR",
 	"granite-docling": "Granite Docling",
 	"sglang":          "SGLang",
@@ -139,6 +140,13 @@ func (m *ModelDiscovery) DiscoverModels(ctx context.Context, serviceType string,
 			return nil, fmt.Errorf("adopted vllm model is not served")
 		}
 		return models, nil
+	}
+	// Basalt lists its model before the weights are loaded; every other engine
+	// reports one only once it can serve, which is what callers rely on.
+	if serviceType == "basalt" {
+		if health, err := m.checkHTTPHealth(ctx, port); err != nil || health != HealthStatusOK {
+			return nil, fmt.Errorf("%s is not serving yet (health: %s)", label, health)
+		}
 	}
 	return m.discoverOpenAIModels(ctx, label, port)
 }
