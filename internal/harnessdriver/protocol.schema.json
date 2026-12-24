@@ -80,7 +80,9 @@
     },
     "usage": {
       "type": "object", "additionalProperties": false, "required": ["model", "input_tokens", "output_tokens", "cached_tokens"],
-      "properties": {"model": {"$ref": "#/$defs/model"}, "seat_ref": {"$ref": "#/$defs/seat"}, "model_actual": {"$ref": "#/$defs/actualModel"}, "input_tokens": {"$ref": "#/$defs/nullableCount"}, "output_tokens": {"$ref": "#/$defs/nullableCount"}, "cached_tokens": {"$ref": "#/$defs/nullableCount"}},
+      "properties": {"model": {"$ref": "#/$defs/model"}, "seat_ref": {"$ref": "#/$defs/seat"}, "model_actual": {"$ref": "#/$defs/actualModel"}, "input_tokens": {"$ref": "#/$defs/nullableCount"}, "output_tokens": {"$ref": "#/$defs/nullableCount"}, "cached_tokens": {"$ref": "#/$defs/nullableCount"},
+        "context_tokens": {"$ref": "#/$defs/count"}, "context_window": {"$ref": "#/$defs/count"},
+        "cost": {"type": "object", "additionalProperties": false, "required": ["amount", "currency"], "properties": {"amount": {"type": "number", "minimum": 0, "maximum": 1000000000}, "currency": {"type": "string", "pattern": "^[A-Z]{3}$"}}}},
       "dependentRequired": {"model_actual": ["seat_ref"]}
     },
     "quota": {
@@ -129,7 +131,8 @@
     },
     "completed": {
       "type": "object", "additionalProperties": false, "required": ["outcome", "tool_errors", "denials"],
-      "properties": {"outcome": {"enum": ["completed", "interrupted", "failed", "unknown"]}, "tool_errors": {"$ref": "#/$defs/count"}, "denials": {"$ref": "#/$defs/count"}, "counts_scope": {"const": "observed_items"}}
+      "properties": {"outcome": {"enum": ["completed", "interrupted", "failed", "unknown"]}, "tool_errors": {"$ref": "#/$defs/count"}, "denials": {"$ref": "#/$defs/count"}, "counts_scope": {"const": "observed_items"}, "reason": {"enum": ["refusal", "max_tokens", "max_turn_requests"]}},
+      "if": {"required": ["reason"]}, "then": {"properties": {"outcome": {"const": "failed"}}}
     },
     "failure": {
       "type": "object", "additionalProperties": false, "required": ["code", "retryable"],
