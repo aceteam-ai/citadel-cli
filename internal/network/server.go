@@ -185,7 +185,7 @@ func (s *NetworkServer) Connect(ctx context.Context, authKey string) error {
 	// this attaches to it rather than starting a second WireGuard endpoint on
 	// the same node key; otherwise it takes the state-dir lock and runs
 	// unprivileged tsnet, exactly as before. See SelectBackend.
-	mode, err := SelectBackend(s.stateDir)
+	mode, err := selectClientBackend(s.stateDir, preferWorkerSession.Load())
 	if err != nil {
 		return err
 	}
@@ -197,6 +197,9 @@ func (s *NetworkServer) Connect(ctx context.Context, authKey string) error {
 	switch mode {
 	case ModeAttached:
 		s.backend = newAttachedBackend(LocalAPISocketPath(s.stateDir))
+	case ModeWorkerSession:
+		// Rides the running worker's tsnet; writes nothing in its state dir.
+		s.backend = newWorkerSessionBackend(s.stateDir)
 	default:
 		// Record this process so `citadel up` can refuse to start alongside
 		// it. Purely advisory — it never blocks the userspace path.
@@ -226,8 +229,11 @@ func (s *NetworkServer) Connect(ctx context.Context, authKey string) error {
 	// Fix state file ownership after tsnet has written its initial state.
 	// When login runs as root (sudo or systemd), tsnet creates state files
 	// owned by root. The worker process runs as a non-root user and needs
-	// to read these files. See issue #176.
-	FixStatePermissions()
+	// to read these files. See issue #176. A worker-session client wrote
+	// nothing and must not touch the worker's files.
+	if mode != ModeWorkerSession {
+		FixStatePermissions()
+	}
 
 	s.connected = true
 	return nil
@@ -294,8 +300,11 @@ func (s *NetworkServer) Disconnect() error {
 	// tsnet rewrites tailscaled.state atomically (temp file + rename),
 	// so new root-owned files may have been created since Connect().
 	// This ensures the final on-disk state is accessible to the
-	// non-root worker process. See issue #176.
-	FixStatePermissions()
+	// non-root worker process. See issue #176. A worker-session client never
+	// wrote there.
+	if s.mode != ModeWorkerSession {
+		FixStatePermissions()
+	}
 
 	return err
 }
@@ -792,17 +801,23 @@ type NetworkStatus struct {
 
 // PeerInfo represents information about a peer node on the network.
 type PeerInfo struct {
-	Hostname   string  `json:"hostname"`
-	DNSName    string  `json:"dns_name,omitempty"`
-	IP         string  `json:"ip,omitempty"`
-	Online     bool    `json:"online"`
-	OS         string  `json:"os,omitempty"`
-	LastSeen   string  `json:"last_seen,omitempty"`
-	ExitNode   bool    `json:"exit_node,omitempty"`
-	ShareeFor  string  `json:"sharee_for,omitempty"` // If shared by another user
-	LatencyMs  float64 `json:"latency_ms,omitempty"` // Ping latency in milliseconds
-	Connection string  `json:"connection,omitempty"` // "direct" or "relay"
-	Relay      string  `json:"relay,omitempty"`      // DERP region code if relay
+	Hostname string `json:"hostname"`
+	DNSName  string `json:"dns_name,omitempty"`
+	IP       string `json:"ip,omitempty"`
+	Online   bool   `json:"online"`
+	OS       string `json:"os,omitempty"`
+	LastSeen string `json:"last_seen,omitempty"`
+	// ExitNode is true when this process currently routes through the peer
+	// as its exit node. ExitNodeOption is true when the peer offers to be an
+	// exit node and the coordination server approved that route, so it could
+	// be selected. Both come from the mesh library's status; citadel does not
+	// select or advertise exit nodes itself yet.
+	ExitNode       bool    `json:"exit_node,omitempty"`
+	ExitNodeOption bool    `json:"exit_node_option,omitempty"`
+	ShareeFor      string  `json:"sharee_for,omitempty"` // If shared by another user
+	LatencyMs      float64 `json:"latency_ms,omitempty"` // Ping latency in milliseconds
+	Connection     string  `json:"connection,omitempty"` // "direct" or "relay"
+	Relay          string  `json:"relay,omitempty"`      // DERP region code if relay
 	// Protocol is the WireGuard session protocol of this process's current
 	// session with the peer: "wg-v1" or "wg-v1-ts-pqh-v1" (hybrid
 	// post-quantum handshake). Empty when no session exists yet or the
@@ -815,12 +830,13 @@ type PeerInfo struct {
 // the caller's job; this only translates fields.
 func peerInfoFromStatus(peer *ipnstate.PeerStatus) PeerInfo {
 	info := PeerInfo{
-		Hostname: peer.HostName,
-		DNSName:  peer.DNSName,
-		Online:   peer.Online,
-		OS:       peer.OS,
-		ExitNode: peer.ExitNode,
-		Protocol: peer.Protocol,
+		Hostname:       peer.HostName,
+		DNSName:        peer.DNSName,
+		Online:         peer.Online,
+		OS:             peer.OS,
+		ExitNode:       peer.ExitNode,
+		ExitNodeOption: peer.ExitNodeOption,
+		Protocol:       peer.Protocol,
 	}
 
 	// Get the first IPv4 address if available

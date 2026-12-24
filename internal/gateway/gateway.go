@@ -499,6 +499,11 @@ func categoryForPath(path string) string {
 	if path == "/vnc" || strings.HasPrefix(path, "/vnc/") {
 		return "desktop"
 	}
+	// H.264 desktop stream (citadel-cli#501): the work-mode deskstream server
+	// is loopback-only and reached solely through this route.
+	if path == "/desktop" || strings.HasPrefix(path, "/desktop/") {
+		return "desktop"
+	}
 	if path == "/api/screenshot" || strings.HasPrefix(path, "/api/screenshot/") {
 		return "desktop"
 	}

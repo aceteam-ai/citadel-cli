@@ -127,8 +127,8 @@ type ServerConfig struct {
 	PasscodeVerifier func(pin string) bool
 
 	// Agent, when set, registers the /agent/* introspection & control
-	// endpoints (issue #236). These are served over the same dual (LAN+VPN)
-	// listeners but gated by requireVPNOrAuth.
+	// endpoints (issue #236). registerAgentRoutes decides which listener and
+	// gate each one gets.
 	Agent *AgentProviders
 
 	// SelfMeshIPs returns this node's own AceTeam Network addresses. It backs
@@ -301,8 +301,10 @@ func (s *Server) buildControlMux() *http.ServeMux {
 }
 
 // AddRouteRegistrar registers a callback that will be invoked during Start to
-// install additional HTTP routes on the server's mux. The callback receives
-// the mux and the requireVPNOrAuth middleware for auth gating.
+// install additional HTTP routes on the server's PLAINTEXT mux. The callback
+// receives requireAgentCaller (a verified same-owner mesh identity or a valid
+// org token), never mesh origin alone (citadel-cli#1318). Routes that mutate
+// state or read node content belong on AddControlRouteRegistrar instead.
 // Must be called before Start.
 func (s *Server) AddRouteRegistrar(reg RouteRegistrar) {
 	s.routeRegistrars = append(s.routeRegistrars, reg)
@@ -362,7 +364,7 @@ func (s *Server) buildMux() *http.ServeMux {
 
 	// Invoke registered route registrars (e.g., provisioning API).
 	for _, reg := range s.routeRegistrars {
-		reg(mux, s.requireVPNOrAuth)
+		reg(mux, s.requireAgentCaller)
 	}
 
 	// Allow external packages to register extra routes (e.g., workflow API).

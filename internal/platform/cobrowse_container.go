@@ -1036,6 +1036,9 @@ func (s *selectingRunner) PrepareBaseDir(dir string) error { return s.host.Prepa
 
 func (s *selectingRunner) Launch(profileDir, startURL string, lo LaunchOptions) (*cobrowseProc, error) {
 	if lo.UseContainer {
+		if lo.Pipe {
+			return nil, errPipeRefused // a container publishes its automation port
+		}
 		c := s.cr()
 		if c == nil {
 			return nil, errNoContainerRuntime

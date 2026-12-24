@@ -138,6 +138,11 @@ type manifestService struct {
 	// services.ExtraArgsComposeEnv. Modeled here for the same #528/#850
 	// field-drop reason as Bind/Threads above.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// MemoryLimit mirrors cmd/manifest.go Service.MemoryLimit
+	// (aceteam-ai/citadel-cli#2171): the no-swap container memory cap, injected
+	// as CITADEL_<SVC>_MEM_LIMIT via services.MemoryLimitComposeEnv. Modeled
+	// here for the same #528/#850 field-drop reason as ExtraArgs above.
+	MemoryLimit string `yaml:"memory_limit,omitempty"`
 	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service: the
 	// per-service GPU arbitration block and the preemption markers that
 	// gpu_arbitration.go reads and writes (markers via yaml.Node surgery).
@@ -496,6 +501,9 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if len(svc.ExtraArgs) > 0 {
 			ctx.Log("warn", "     - extra_args is set but %s runs natively (no compose command to render into); pin `type: docker` to apply them", svc.Name)
 		}
+		if svc.MemoryLimit != "" {
+			ctx.Log("warn", "     - memory_limit is set but %s runs natively (no container to cap); pin `type: docker` to apply it", svc.Name)
+		}
 		pullModel := ""
 		if model != "" {
 			if svc.Name == "ollama" {
@@ -568,6 +576,11 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// fails the start naming the flag, before any engine-side effect.
 		if _, eaErr := embeddedservices.ValidateExtraArgs(svc.Name, svc.ExtraArgs); eaErr != nil {
 			err = fmt.Errorf("docker compose up failed: %s", eaErr)
+			break
+		}
+		// aceteam-ai/citadel-cli#2171: likewise a refused memory_limit.
+		if _, mlErr := embeddedservices.ParseMemoryLimit(svc.Name, svc.MemoryLimit); mlErr != nil {
+			err = fmt.Errorf("docker compose up failed: %s", mlErr)
 			break
 		}
 		if svc.Name == "vllm" {
@@ -666,6 +679,11 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 				return nil, eaErr
 			}
 		}
+		if svc.MemoryLimit != "" {
+			if mlErr := h.requireComposeConsumesMemoryLimit(svc.Name, composePath); mlErr != nil {
+				return nil, mlErr
+			}
+		}
 		// aceteam-ai/citadel-cli#2203: a configured model_store needs a compose
 		// file that mounts it, else the engine would serve the default directory
 		// while MODEL_CACHE_PULL fills the configured one.
@@ -685,6 +703,11 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		requiredControllers, limitsErr := compose.RequiredLimitControllersFromFiles(composePath, sandboxOverridePath)
 		if limitsErr != nil {
 			return nil, fmt.Errorf("cannot inspect %s resource limits: %w", svc.Name, limitsErr)
+		}
+		// citadel-cli#2171: the template's memory cap only becomes a limit when
+		// the manifest sets memory_limit, so the controller is required only then.
+		if svc.MemoryLimit != "" {
+			requiredControllers = compose.WithMemoryController(requiredControllers)
 		}
 		// Resource isolation may materialize a memory limit later in this start.
 		// Include it in the preflight now so a rootless Podman node fails before
@@ -788,6 +811,10 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// gets published (the container comes up with NetworkSettings.Ports == {}).
 		// Same treatment as llamacpp_inference.go's restart path. See citadel-cli#415.
 		composeArgs = append(composeArgs, "up", "-d", "--force-recreate")
+		// citadel-cli#682: create the engine's default cache directory as this
+		// user before compose up, or the runtime creates the bind source as root
+		// and a later MODEL_CACHE_PULL cannot stage weights into it.
+		ensureDefaultEngineCacheDir(ctx, filepath.Join(h.ConfigDir, "citadel.yaml"), svc.Name)
 		// Preflight (citadel #767): skip the exec ONLY when the engine CLI is
 		// missing (that exec would fail immediately anyway) and report a
 		// friendly diagnosis instead of the raw
@@ -1284,6 +1311,14 @@ func (h *ServiceHandler) applyRAMIsolation(ctx JobContext, svc manifestService, 
 		return "", fmt.Errorf("cannot start %s: %s", svc.Name, plan.Reason)
 	}
 
+	// citadel-cli#2171: the operator's manifest memory_limit is the explicit
+	// cap and wins. A derived ceiling layered on top would override mem_limit
+	// while memswap_limit kept the manifest value, which the engine refuses.
+	if svc.MemoryLimit != "" {
+		ctx.Log("info", "     - [ram] %s has a manifest memory_limit; not deriving a RAM ceiling", svc.Name)
+		return "", nil
+	}
+
 	// RAMBudgetBytes returns 0 when no safe ceiling can be derived (a
 	// transiently tight reading, e.g.) -- GenerateGPUMemoryOverride rejects a
 	// non-positive limit, which the genErr branch below treats as fail-open
@@ -1581,9 +1616,10 @@ func buildPreemptCandidates(st *status.NodeStatus, exclude string, pinned map[st
 // status.EngineModelEnvVars lists the same variables for the hotswap resolver
 // (TestServiceModelEnvVarAgreesWithHotswap pins the agreement).
 var serviceModelEnvVar = map[string]string{
-	"vllm":     "VLLM_MODEL",
-	"llamacpp": "LLAMACPP_MODEL",
-	"bonsai":   "BONSAI_MODEL",
+	"vllm":       "VLLM_MODEL",
+	"llamacpp":   "LLAMACPP_MODEL",
+	"llamampere": "LLAMAMPERE_MODEL",
+	"bonsai":     "BONSAI_MODEL",
 	// citadel-cli#2298: how the 500M size is selected on a node.
 	"granite-docling": "GRANITE_DOCLING_MODEL",
 }
@@ -2737,6 +2773,13 @@ func (h *ServiceHandler) composeEnvForEngineStart(serviceName, bind string, olla
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in.
 	// nil for every non-tei service, so this is a no-op elsewhere.
 	env = append(env, teiComposeEnvEntries(serviceName, threads)...)
+	// aceteam-ai/citadel-cli#2171: the manifest memory cap for the
+	// llama-server engines (explicit empty entry otherwise). A refused value
+	// fails the start rather than running the engine uncapped.
+	env, err = memoryLimitComposeEnvFromManifest(env, filepath.Join(h.ConfigDir, "citadel.yaml"), serviceName)
+	if err != nil {
+		return nil, err
+	}
 	// aceteam-ai/citadel-cli#2203: the manifest's model_store for
 	// llamacpp/bonsai (explicit empty entries otherwise). A refused store fails
 	// the start rather than mounting a directory the operator did not mean.

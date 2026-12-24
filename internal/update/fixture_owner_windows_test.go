@@ -15,8 +15,10 @@ import (
 // user, so fixtures must be owned by the current user. The production check is
 // untouched; only test fixtures are adjusted.
 func init() {
-	// Best effort: make files created later by this test process (fixtures and
-	// the update code's own stage files) default to the current user.
+	// Best effort: make fixtures created later by this test process default to
+	// the current user. The update code's own swap stage sets its owner
+	// explicitly (createStageFile); the per-user capability test switches the
+	// default back to Administrators to prove it.
 	var token windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT, &token); err != nil {
 		return

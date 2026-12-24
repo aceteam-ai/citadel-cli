@@ -50,12 +50,14 @@ import (
 // store. The path variable defaults (compose `:-`) to today's literal mount;
 // the mode variable is empty or "ro" and renders as an optional `:ro` suffix.
 const (
-	EnvLlamacppModelStore     = "CITADEL_LLAMACPP_MODEL_STORE"
-	EnvLlamacppModelStoreMode = "CITADEL_LLAMACPP_MODEL_STORE_MODE"
-	EnvBonsaiModelStore       = "CITADEL_BONSAI_MODEL_STORE"
-	EnvBonsaiModelStoreMode   = "CITADEL_BONSAI_MODEL_STORE_MODE"
-	EnvBasaltModelStore       = "CITADEL_BASALT_MODEL_STORE"
-	EnvBasaltModelStoreMode   = "CITADEL_BASALT_MODEL_STORE_MODE"
+	EnvLlamacppModelStore       = "CITADEL_LLAMACPP_MODEL_STORE"
+	EnvLlamAmpereModelStore     = "CITADEL_LLAMAMPERE_MODEL_STORE"
+	EnvLlamAmpereModelStoreMode = "CITADEL_LLAMAMPERE_MODEL_STORE_MODE"
+	EnvLlamacppModelStoreMode   = "CITADEL_LLAMACPP_MODEL_STORE_MODE"
+	EnvBonsaiModelStore         = "CITADEL_BONSAI_MODEL_STORE"
+	EnvBonsaiModelStoreMode     = "CITADEL_BONSAI_MODEL_STORE_MODE"
+	EnvBasaltModelStore         = "CITADEL_BASALT_MODEL_STORE"
+	EnvBasaltModelStoreMode     = "CITADEL_BASALT_MODEL_STORE_MODE"
 )
 
 type modelStoreVars struct{ path, mode string }
@@ -63,9 +65,10 @@ type modelStoreVars struct{ path, mode string }
 // modelStoreEnv maps each engine that honors `model_store` to its compose vars.
 // Each mounts one flat model directory at /models.
 var modelStoreEnv = map[string]modelStoreVars{
-	"llamacpp": {EnvLlamacppModelStore, EnvLlamacppModelStoreMode},
-	"bonsai":   {EnvBonsaiModelStore, EnvBonsaiModelStoreMode},
-	"basalt":   {EnvBasaltModelStore, EnvBasaltModelStoreMode},
+	"llamacpp":   {EnvLlamacppModelStore, EnvLlamacppModelStoreMode},
+	"llamampere": {EnvLlamAmpereModelStore, EnvLlamAmpereModelStoreMode},
+	"bonsai":     {EnvBonsaiModelStore, EnvBonsaiModelStoreMode},
+	"basalt":     {EnvBasaltModelStore, EnvBasaltModelStoreMode},
 }
 
 // ModelStoreEnvVarName returns the compose env var carrying an engine's store

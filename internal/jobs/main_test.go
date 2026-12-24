@@ -14,6 +14,7 @@ import (
 func TestMain(m *testing.M) {
 	doctext.RunChildIfRequested()
 	gpuComputeCapsFn = func() []string { return nil } // never query this machine's GPU
+	engineCacheBaseFn = func() string { return "" }   // never create dirs under the real home
 	// Tests of the gate and of command execution must run where the platform
 	// cannot contain a job (macOS, an undelegated CI cgroup). The containment
 	// itself is tested against openShellContainment, never against this stand-in.

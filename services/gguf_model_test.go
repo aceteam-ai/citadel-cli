@@ -199,7 +199,7 @@ func TestResolveGGUFModelMissingStoreAndFile(t *testing.T) {
 }
 
 func TestIsGGUFModelEngine(t *testing.T) {
-	for name, want := range map[string]bool{"llamacpp": true, "bonsai": true, "vllm": false, "ollama": false} {
+	for name, want := range map[string]bool{"llamacpp": true, "llamampere": true, "bonsai": true, "vllm": false, "ollama": false} {
 		if IsGGUFModelEngine(name) != want {
 			t.Errorf("IsGGUFModelEngine(%q) != %v", name, want)
 		}
@@ -354,5 +354,28 @@ func TestResolveGGUFModelStatErrorLabels(t *testing.T) {
 		if err == nil || errors.Is(err, ErrGGUFOutsideStore) || !strings.Contains(err.Error(), "permission") {
 			t.Errorf("permission error mislabeled: %v", err)
 		}
+	}
+}
+
+func TestResolveGGUFModelSetsCompanionsAside(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"M-ATX.gguf", "M-Dflash2-Q5_K_M.gguf", "m_ple_q8_0.gguf"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("GGUF"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := func(string) []string { return []string{"M-ATX.gguf", "M-Dflash2-Q5_K_M.gguf", "m_ple_q8_0.gguf"} }
+	for ref, want := range map[string]string{
+		"org/repo":              "M-ATX.gguf",
+		"org/repo:Q5_K_M":       "M-Dflash2-Q5_K_M.gguf", // only the companion matches
+		"M-Dflash2-Q5_K_M.gguf": "M-Dflash2-Q5_K_M.gguf",
+	} {
+		if got, err := ResolveGGUFModel(dir, ref, all); err != nil || got != want {
+			t.Errorf("%s = %q, %v; want %q", ref, got, err, want)
+		}
+	}
+	// "ple" only counts as a whole token.
+	if isGGUFCompanion("Apple-Simple-Q4_K_M.gguf") {
+		t.Error("a name merely containing ple was treated as a companion")
 	}
 }
