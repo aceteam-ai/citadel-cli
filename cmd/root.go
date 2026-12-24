@@ -13,6 +13,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catrust"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/tmux"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/fatih/color"
@@ -382,10 +383,23 @@ func Execute() {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(2)
 	}
-	err := rootCmd.Execute()
-	if err != nil {
-		os.Exit(1)
+	// Started by the Windows Service Control Manager: run the command under
+	// an SCM handler so the service reaches RUNNING and Stop/Shutdown take the
+	// graceful shutdown path (citadel-cli#1579). Any other launch runs as before.
+	if handled, code := service.RunAsWindowsService(executeRootCommand); handled {
+		os.Exit(code)
 	}
+	if code := executeRootCommand(); code != 0 {
+		os.Exit(code)
+	}
+}
+
+// executeRootCommand runs the cobra root command and returns its exit code.
+func executeRootCommand() int {
+	if err := rootCmd.Execute(); err != nil {
+		return 1
+	}
+	return 0
 }
 
 // GetRootCmd returns the root command for documentation generation.
