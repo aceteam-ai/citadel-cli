@@ -62,6 +62,10 @@ fn navigation(url: &Url, setup: Option<&Url>, dev: bool) -> Navigation {
     Navigation::Deny
 }
 
+// The setup page is laid out for a window at least this large.
+const MIN_WIDTH: f64 = 720.0;
+const MIN_HEIGHT: f64 = 560.0;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn hidden_command(cli: &Path, args: &[&str]) -> Command {
@@ -177,6 +181,7 @@ pub fn run() {
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("windows.html".into()))
                 .title("Citadel")
                 .inner_size(1040.0, 720.0)
+                .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
                 .on_navigation(move |url| {
                     let decision = allowed_for_nav.lock().ok().map_or(Navigation::Deny,
                         |slot| navigation(url, slot.as_ref(), cfg!(dev)));
