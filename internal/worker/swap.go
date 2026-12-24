@@ -329,7 +329,7 @@ func (m *SwapManager) ComposeDir() string {
 // others are cached-image loads of tens of seconds to a couple minutes.
 func defaultLoadEstimate(backend string) time.Duration {
 	switch backend {
-	case "bonsai":
+	case "bonsai", "basalt":
 		return 3 * time.Minute
 	case "vllm", "sglang", "unlimited-ocr", "granite-docling":
 		return 90 * time.Second

@@ -216,4 +216,8 @@ var KnownComposeHashes = map[string]map[string]bool{
 	"granite-docling": {
 		"257fc6b57c5e8fb8c60698054c6d1457f3d0742d4c5a0661d7bd81c727e10006": true,
 	},
+	// citadel-cli#2613: the basalt engine for Blackwell GPUs.
+	"basalt": {
+		"958a674e51f15ab3b326cff573ec5110ba8bef888805928512eea3b5a9c9d633": true,
+	},
 }

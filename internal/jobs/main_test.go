@@ -11,5 +11,6 @@ import (
 // indexer starts by re-executing os.Executable.
 func TestMain(m *testing.M) {
 	doctext.RunChildIfRequested()
+	gpuComputeCapsFn = func() []string { return nil } // never query this machine's GPU
 	os.Exit(m.Run())
 }

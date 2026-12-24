@@ -765,7 +765,8 @@ func populateServices(caps *NodeCapabilities, goos string, gpuCount func() int, 
 			serving = append(serving, svc.Name)
 		}
 	}
-	caps.AvailableServices = services.AvailableServicesForHost(goos, gpuCount, serving...)
+	caps.AvailableServices = services.FilterByComputeCap(
+		services.AvailableServicesForHost(goos, gpuCount, serving...), engineGPUComputeCapsFn)
 }
 
 // CollectCompact returns a minimal status suitable for heartbeats.

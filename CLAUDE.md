@@ -53,8 +53,9 @@ The complete pre-mint privacy/ACK gates remain in
 `newHarnessSeatRoot` owns explicit local registry metadata commands; the owner
 resolver refuses privileged or mismatched callers. These commands do not probe
 or launch a harness. Add/enable require terminal input; add creates a disabled
-declaration and prints, never executes, login instructions. `isHarnessSeatCLI`
-scopes the startup exemption after run-profile admission. See
+declaration and prints, never executes, login instructions. `isHarnessLocalCLI`
+scopes the startup exemption (these leaves and `harness list`) after run-profile
+admission. See
 `internal/harnessseat/README.md` for the incomplete
 seat-registry boundary and focused tests.
 `seatCLIHoldReasons` keeps probe/admission holds explicit: initial seat identity
@@ -623,6 +624,17 @@ before the save and the connect. The setup process skips
 private CA trust (local-mode pre-run), so a private-CA control plane cannot be
 enrolled from the page.
 
+The setup page decides from structured state, never from doctor prose (#2140 S2).
+`cmd.setupCheck` gives each doctor line its id and tone, and
+`cmd.workerCheckReason` the worker lines' reason codes; `assets/setup.js` owns
+the copy per reason. `SetupCheck.Detail` is raw doctor text that only "Copy
+report" uses. Doctor lines are cached, but `SetupConfig.Connection` and
+`SetupConfig.Worker` are read on every poll, so they must stay cheap and
+read-only. `cmd.productionSetupWorkerState` returns nil when the worker's state
+is not known (Linux, an administrator's Windows install, unreadable launchd), and
+the page then makes no claim. Tests: `cmd/local_setup_state_test.go`,
+`internal/localviewer/setup_state_ui_test.go`.
+
 The co-browse-only posture of a setup-page PC (#1867 C5) is
 `cmd.writeSetupPosture`, run by `setupEnroller` only after a successful
 enrollment (and by the page's Retry): every surface off, services/SSH/provision
@@ -802,6 +814,15 @@ the face records the refusal. `cuAnswer` owns what counts as success: only the a
 host to the controller face. `--auto` and `--agent-image` are plain flags, never read from config or
 environment; `computeruse.PinnedAgentImage` stays empty. Tests: `cmd/computer_use_run_test.go`.
 
+`ghtoken.Cache` (`internal/ghtoken`, first slice of citadel-cli#1819) owns when a lane's GitHub
+installation token is reused, re-minted or revoked: memory only, re-minted once `RefreshBefore` or less
+of its life remains, one mint per lane at a time, and a mint failure is `ErrUnavailable` ("github token
+unavailable"), never a stale token. `Revoke` forgets the token even when the revoke call fails, and a
+`Get` that raced it refuses. `GitHubRevoker` is the `DELETE /installation/token` call (https or loopback
+only, no redirects, no token or body in errors). The broker `Minter` is an interface; the mint client,
+lane attribution, credential helper and `gh` wrapper are later slices and nothing wires the cache yet.
+Tests: `internal/ghtoken/cache_test.go` (fake clock, fake minter, httptest GitHub).
+
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
 nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
@@ -860,8 +881,9 @@ gateway run is observed. Anything unconfirmed is
 the literal VERIFY, which `Entry.VerifyPaths` reports. `registry.schema.json` is
 a shape check, not a mirror: `Parse` owns cross-entry and cross-field rules, and
 a test runs each bad-document case through both wherever the schema can express
-it. `cmd.newHarnessListCommand` is `citadel harness list`; it writes nothing and
-execs only a version query, though the root pre-run still happens.
+it; `TestParseAndSchemaAcceptObservedSignalsAndEmptyLists` pins the accepting
+side. `cmd.newHarnessListCommand` is `citadel harness list`; it writes nothing,
+execs only a version query and skips the root pre-run (`isHarnessLocalCLI`).
 `agentsprobe.OptionsForUID` decides its privilege rule (root resolves the node
 owner and drops to it, and runs nothing when that fails),
 `agentsprobe.ProbeBinary` is the hardened `--version` exec it shares with the
@@ -3489,8 +3511,8 @@ file for these engines rather than the inference request's model string.
 
 ### Operator-configured model store root per engine (citadel-cli#2203, slice of #2174 and #682)
 
-The manifest's top-level `model_store:` (engine to absolute host path, `llamacpp`
-and `bonsai` only) moves the directory the engine mounts at `/models`, so weights
+The manifest's top-level `model_store:` (engine to absolute host path, for the
+engines `services.ModelStoreEngines` lists) moves the directory the engine mounts at `/models`, so weights
 already on a mounted shared cache are not copied. `model_store_allow_foreign_owner:`
 lists engines whose store may belong to another user. `services.ResolveModelStore`
 is the ONE authority for what a configured path means; the compose mount, the
@@ -3736,6 +3758,38 @@ shaped like:
 ```
 The `engine` must be `bonsai` so the node routes `MODEL_CACHE_PULL` to the
 single-file GGUF pull and `SERVICE_START` to `services/compose/bonsai.yml`.
+
+### Basalt engine for Blackwell GPUs (citadel-cli#2613)
+
+Basalt is an OpenAI-compatible engine built for one GPU generation. Three things
+set it apart from the llama-server engines.
+
+**It is gated on compute capability, not just on having a GPU.**
+`services.ComputeCapFitFor` is the one rule, and only the first GPU counts, since
+that is the one Basalt runs on by default. `services.FilterByComputeCap` applies
+it wherever the node lists what it can run (the heartbeat's
+`populateServices`, `controlCenterAvailableServicesForHost`), `ComputeCapStartRefusal`
+at the start gates, and `engineGPUBlockReason` for hotswap. Unknown evidence
+withholds the advertisement but does not refuse a start, the same split
+`CUDAStartRefusal` makes. The probe is `platform.GPUComputeCapsCached`.
+
+**Its image is built on the node.** Upstream publishes release archives and a
+Dockerfile, no image, so there is no upstream image digest to pin.
+`services/compose/basalt/Dockerfile` pins the base images by digest, the archive
+by sha256 and the Python packages through the archive's lock file. The image tag
+carries the engine version so a bump is not masked by the old image;
+`TestBasaltImageInputsArePinned` holds all of it. A bump also registers the new
+template hash in `KnownComposeHashes["basalt"]`.
+
+**It listens, and lists its model, before it can serve.** The compose passes
+`--health-loading 503`, so readiness is `/health`; `DiscoverModels` checks it
+before believing `/v1/models`. Basalt also answers 404 to any model name but its
+own, so the worker sends no `model` (`omitModelForSinglePackEngine`). The gateway
+forwards a request as it came, so callers there use the advertised id.
+
+Models are `.basalt` packs under `~/citadel-cache/basalt` or a `model_store`.
+Not done: `extra_args`, a non-default GPU, and a variant for older GPUs. No
+Blackwell node has run this engine yet, so the first one is its acceptance test.
 
 ### Depth point-cloud sequence proposal (citadel-cli#1385)
 
@@ -6627,6 +6681,19 @@ PYTHON=~/.venvs/winrm/bin/python3 ./scripts/windows-e2e-test.sh \
 - Packages using `.zip` instead of `.tar.gz`
 - Cross-compilation: `GOOS=windows GOARCH=amd64 go build -o citadel.exe`
 - Release artifacts: `citadel_VERSION_windows_amd64.zip`
+
+### Desktop jobs and Windows session 0 (citadel-cli#1602, first slice)
+
+`session.DesktopRefusal` owns whether a desktop job (FILE_SCREENSHOT, VNC_*)
+can reach the console screen from this process, over a `session.ConsoleState`
+the Windows-only `probeConsole` fills. `newDesktopLegacyHandlerAdapter` runs it
+after the permission and passcode gates, so a worker in session 0 refuses at
+once with the terminal `session0_isolated`, or `no_interactive_session` when
+nobody is signed in, instead of timing out. An unreadable console user never
+becomes `no_interactive_session`. The heartbeat's `desktop.session` carries
+`console_session`, `console_user` and `session_helper_attached`. The per-user
+session helper that would carry jobs into the console session is not built yet,
+so `HelperAttached` is always false.
 
 ### Typed container host source boundaries
 

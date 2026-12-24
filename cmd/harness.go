@@ -99,8 +99,9 @@ signed-in seat instead), how many registry facts are
 still marked VERIFY, and whether it is installed here with a version the
 registry has tested.
 
-The command itself writes no configuration and starts no harness (the root
-command's usual startup checks still run); the only exec is a bounded
+The command writes no configuration, starts no harness and skips the usual
+startup work (no CA trust setup, update repair or update check); the only exec
+is a bounded
 "<binary> --version". When run as root, that exec drops to the node owner's
 account, and nothing is run if that account cannot be resolved. Root with no
 drop refuses a binary that is not root-owned or is writable by others. A missing
